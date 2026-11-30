@@ -111,6 +111,12 @@ def _history_basis_changed(cached: pd.DataFrame, fresh: pd.DataFrame) -> bool:
     return False
 
 
+def _empty_history_namespace(namespace: str) -> str:
+    """``cache_entries`` namespace for ``get_history_incremental``'s
+    short-lived empty-history markers (br013)."""
+    return f"{namespace}__empty_history"
+
+
 def _normalize_history_index(df: pd.DataFrame) -> pd.DataFrame:
     df = df.copy()
     df.index = pd.to_datetime(df.index)
@@ -447,6 +453,11 @@ class Cache:
                 self._conn.execute(
                     "DELETE FROM history_cache WHERE namespace=?", (namespace,)
                 )
+                # The namespace's empty-history markers go with its history.
+                self._conn.execute(
+                    "DELETE FROM cache_entries WHERE namespace=?",
+                    (_empty_history_namespace(namespace),),
+                )
                 logger.info("Cache cleared for namespace=%s", namespace)
 
     # ------------------------------------------------------------------ #
@@ -463,7 +474,12 @@ class Cache:
         """Load OHLCV history for *symbol*, fetching only the delta on refresh.
 
         On the first call (cold cache) the full history is downloaded once via
-        ``fetch_fn(symbol)`` and persisted.  On subsequent calls only bars
+        ``fetch_fn(symbol)`` and persisted.  A full fetch that returns an empty
+        frame (e.g. a delisted symbol) is never persisted as history; instead a
+        marker in ``cache_entries`` (namespace ``f"{namespace}__empty_history"``)
+        answers with an empty frame for ``min(CADENCE_TTL[cadence],
+        EMPTY_RESULT_TTL)``, so the full history is not re-downloaded on every
+        call.  A ``None`` result (a failed fetch) caches nothing.  On subsequent calls only bars
         from ``HISTORY_OVERLAP_BARS`` bars before the last cached date are
         requested via ``fetch_fn(symbol, start="YYYY-MM-DD")``. The re-fetched
         bars that were already settled in the cache are compared with it: if
@@ -593,21 +609,46 @@ class Cache:
                 self._persist_history(symbol, namespace, cadence, merged, now)
             return merged
 
-        # Cold cache — full fetch.
+        # Cold cache. A live empty-history marker (a recent full fetch that
+        # came back empty, e.g. a delisted symbol) answers without a network
+        # call; it expires within EMPTY_RESULT_TTL, so it never pins "no data"
+        # for the cadence window.
+        marker_ns = _empty_history_namespace(namespace)
+        if self.get(marker_ns, symbol) is not None:
+            logger.info(
+                "Cache hit (empty-history marker): %s/%s — returning an empty frame",
+                namespace, symbol,
+            )
+            return pd.DataFrame()
+
+        # Full fetch.
         logger.info("Cold cache: full history fetch for %s (namespace=%s)", symbol, namespace)
         df = fetch_fn(symbol)
         if df is None:
-            df = pd.DataFrame()
-        else:
-            df = df.copy()
-            if not df.empty:
-                df.index = pd.to_datetime(df.index)
-                if df.index.tz is not None:
-                    df.index = df.index.tz_convert(None)
+            # None is the failed-fetch signal: nothing is cached, so the next
+            # call retries.
+            logger.warning("History fetch failed for %s (namespace=%s): not cached", symbol, namespace)
+            return pd.DataFrame()
+        df = df.copy()
+        if not df.empty:
+            df.index = pd.to_datetime(df.index)
+            if df.index.tz is not None:
+                df.index = df.index.tz_convert(None)
         if df.empty:
-            # An empty frame is a failed/empty fetch, not history: persisting it
-            # would pin "no data" for the whole cadence window.
-            logger.warning("Empty history fetch for %s (namespace=%s): not cached", symbol, namespace)
+            # A genuinely empty full history. The empty frame itself is never
+            # written to history_cache (that would serve "no data" for the
+            # whole cadence window and block the cold path: f0335). Only a
+            # short-lived marker is stored (br013), so a delisted symbol does
+            # not re-download its full history on every call.
+            ttl = min(CADENCE_TTL[cadence], EMPTY_RESULT_TTL)
+            self.set(
+                marker_ns, symbol, {"empty_history": True}, cadence,
+                expires_at=now + ttl,
+            )
+            logger.warning(
+                "Empty history fetch for %s (namespace=%s): not cached as history; "
+                "empty-history marker stored for %s", symbol, namespace, ttl,
+            )
             return df
         self._persist_history(symbol, namespace, cadence, df, now)
         return df
@@ -698,7 +739,8 @@ def _inject_cache(cache: Optional[Cache]) -> None:
 #: an empty-by-nature lookup does not hit the vendor on every call, short
 #: enough that an empty answer from a failed fetch heals within the hour
 #: instead of being served for the full 7/90/365-day TTL (the f0335 bug;
-#: batch review 13, br013).
+#: batch review 13, br013). ``Cache.get_history_incremental`` uses the same cap
+#: for its empty-history marker.
 EMPTY_RESULT_TTL = timedelta(hours=1)
 
 
