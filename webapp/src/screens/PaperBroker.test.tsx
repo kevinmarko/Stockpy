@@ -100,6 +100,7 @@ describe("PaperBroker", () => {
         market_value: 15500,
         unrealized_pl: 500,
         unrealized_pl_pct: 0.0333,
+        unpriced: false,
         strategy_id: "strategy_A",
         pilot_id: null,
         experiment_arm: null,

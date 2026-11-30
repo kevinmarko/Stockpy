@@ -20,7 +20,7 @@ from typing import Any, Dict, Optional
 
 from data.paper_account_store import PaperAccountStore
 from pilots.order_sizing import calculate_stock_sizing
-from pilots.price_provider import get_current_price
+from pilots.price_provider import get_checked_quote
 
 logger = logging.getLogger(__name__)
 
@@ -53,7 +53,7 @@ def execute_equity_order(
     Never raises. Returns ``{"ok", "order_id", "message"}``.
 
     Pricing: every order fills at the live quote from
-    ``pilots.price_provider.get_current_price``; a missing quote rejects the
+    ``pilots.price_provider.get_checked_quote``; a missing or stale quote rejects the
     order rather than filling at a fabricated price (CONSTRAINT #4). A
     ``limit`` order (``order_type="limit"`` or a positive ``limit_price``) is
     fill-or-reject at that quote, like ``execution.fmp_paper_broker``: a buy
@@ -96,16 +96,22 @@ def execute_equity_order(
     if is_limit and not (limit_price and limit_price > 0):
         return {"ok": False, "order_id": order_id, "message": "A limit order needs a positive limit price."}
 
-    quote = get_current_price(symbol)
+    # sw219 (2026-11): the same staleness rule the paper marking path uses; a
+    # frozen or undated quote rejects the order with the reason, never fills.
+    quote, quote_problem = get_checked_quote(symbol)
     try:
         fill_price = float(quote) if quote is not None else 0.0
     except (TypeError, ValueError):
         fill_price = 0.0
     if not math.isfinite(fill_price) or fill_price <= 0:
+        why = f" ({quote_problem})" if quote_problem else ""
         return {
             "ok": False,
             "order_id": order_id,
-            "message": f"No live quote available for {symbol}; order rejected rather than filled at a fabricated price.",
+            "message": (
+                f"No live quote available for {symbol}{why}; order rejected rather than "
+                "filled at a stale or fabricated price."
+            ),
         }
 
     if is_limit:

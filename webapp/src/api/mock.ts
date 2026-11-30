@@ -17907,13 +17907,14 @@ const MOCK_LAB_CONFIG = {
 const MOCK_PAPER_LAB_POSITIONS: PaperBrokerPosition[] = [
   {
     symbol: "MSFT", qty: 1.05, avg_cost: 476.2, current_price: 481.0, market_value: 505.05,
-    unrealized_pl: 5.04, unrealized_pl_pct: 0.0101, strategy_id: "lab/l1_momentum/managed",
+    unrealized_pl: 5.04, unrealized_pl_pct: 0.0101, unpriced: false, strategy_id: "lab/l1_momentum/managed",
     pilot_id: null, experiment_arm: null, entry_session: "regular", entry_session_source: "order_time",
     entry_ext_quote: null,
   },
   {
     symbol: "KO", qty: 7.2, avg_cost: 69.4, current_price: null, market_value: null,
-    unrealized_pl: null, unrealized_pl_pct: null, strategy_id: "lab/l6_low_volatility/low_vol",
+    // No live mark this cycle: price, value and P&L are null, never cost basis.
+    unrealized_pl: null, unrealized_pl_pct: null, unpriced: true, strategy_id: "lab/l6_low_volatility/low_vol",
     pilot_id: null, experiment_arm: null, entry_session: "regular", entry_session_source: "order_time",
     entry_ext_quote: null,
   },
@@ -19125,6 +19126,8 @@ function applyMockStockFill(params: {
         market_value: qty * fillPrice,
         unrealized_pl: 0,
         unrealized_pl_pct: 0,
+        // Every mock position is marked at its fill price.
+        unpriced: false,
         strategy_id: null,
         pilot_id: null,
         experiment_arm: null,

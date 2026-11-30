@@ -398,7 +398,14 @@ def size_position(
             final_weight = escalated
             constraints.append(ESCALATION)
             binding = ESCALATION
-            was_capped = True
+            # ``was_capped`` deliberately stays the PRE-escalation capped state
+            # (sw075, 2026-11). The audit log records ``was_capped`` and
+            # ``CapAuditStore.get_consecutive_capped_cycles`` counts it, so
+            # marking the escalation's own reduction as a cap event made the
+            # escalation feed its own streak: a name kept being halved every
+            # cycle after the original cap had stopped binding. The
+            # escalation is still visible as ``binding_constraint ==
+            # ESCALATION`` / ``escalation_applied``.
             escalation_applied = True
             logger.info(
                 "size_position: escalation applied (consecutive_capped_cycles=%d >= "

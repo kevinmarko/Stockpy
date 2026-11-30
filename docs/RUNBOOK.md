@@ -1963,6 +1963,33 @@ python scripts/rule_study_promotion.py --rollback <id>     # restores the previo
 The closes these keys make are real main_pipeline paper trades: they count toward the feature-freeze trade
 count and Kelly like any live exit. A rollback stops new ones; it does not undo closes already made.
 
+### 3.32 Meta-labeler retrain, EDGAR backfill and the PIT cleanup script (2026-11-30)
+
+Run these three only on a checkout that has the 2026-11-30 sweep fixes
+(`docs/known_issues/sweep_honesty_sizing_fixes_2026_11.md`):
+
+- **`scripts/train_meta_labelers.py`.** Before the fix a live run silently swapped any symbol whose fetch
+  failed (or had < 200 bars) for a synthetic random walk and still saved the model and its registry row,
+  and its CPCV annualized the 21-day barrier outcomes as if daily (Sharpe/DSR overstated). A run now drops
+  those symbols (the log names them) and declares the 21-day horizon. A `deployable` flag may flip at the
+  next retrain; that is the honest number.
+- **`scripts/cleanup_pit_fundamentals_noise.py` -- WARNING.** Before the fix the stored-date read had no
+  lower bound on `report_date`, so `--apply` flagged and DELETED every genuine `source='edgar'` row older
+  than `--since` (default 2015-01-01) for the tickers it was given -- e.g. JPM rows written by a
+  `backfill_edgar_fundamentals.py` run with an earlier `--since`. It now only judges rows inside the
+  `--since` window. **If a pre-fix `--apply` was ever run**, check the ticker's oldest EDGAR row and, if
+  history before `--since` is missing, re-run the backfill for that ticker with the earlier `--since`:
+
+  ```bash
+  sqlite3 ~/.stockpy_local/quant_platform.db \
+    "SELECT symbol, MIN(report_date), COUNT(*) FROM fundamentals_history WHERE source='edgar' AND symbol='JPM' GROUP BY symbol;"
+  python scripts/backfill_edgar_fundamentals.py --tickers JPM --since 2009-01-01   # use the --since the original backfill used
+  ```
+
+  Then always dry-run the cleanup first (no `--apply`) and read the flagged list.
+- **`scripts/backfill_edgar_fundamentals.py`.** Unchanged by this sweep, but run it before the cleanup
+  above, never after a pre-fix cleanup without the check.
+
 ## 4. Contacts
 
 | Role | Contact | Notes |

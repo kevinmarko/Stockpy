@@ -346,3 +346,91 @@ def test_a_joiner_fetches_on_its_own_when_the_shared_fetch_priced_nothing(monkey
     monkeypatch.setitem(pp_mod._IN_FLIGHT._calls, ("AAPL",), call)
     monkeypatch.setattr(pp_mod, "_fetch_latest_prices", lambda symbols: {"AAPL": 4.0})
     assert get_latest_prices(["AAPL"]) == {"AAPL": 4.0}
+
+
+# ---------------------------------------------------------------------------
+# sw219 (2026-11): the Quick Trade fill quote takes the marking path's
+# staleness rule
+# ---------------------------------------------------------------------------
+
+class TestGetCheckedQuote:
+    @pytest.fixture(autouse=True)
+    def _clean(self, monkeypatch):
+        import pilots.price_provider as pp
+        from settings import settings as live_settings
+
+        monkeypatch.setattr(live_settings, "PAPER_FILL_MAX_QUOTE_AGE_SECONDS", 900.0)
+        monkeypatch.setattr(live_settings, "PAPER_FILL_STALE_QUOTE_FALLBACK_ENABLED", False)
+        pp._reset_stale_quote_fallback_cache()
+        yield
+        pp._reset_stale_quote_fallback_cache()
+
+    @staticmethod
+    def _q(price, ts):
+        return Quote(symbol="ET", price=price, bid=None, ask=None,
+                     timestamp=ts, source="fmp", is_stale=False)
+
+    @patch("data.market_data.get_provider")
+    def test_current_quote_is_returned(self, mock_get_provider):
+        from pilots.price_provider import get_checked_quote
+
+        mock_get_provider.return_value.get_latest_quote.return_value = self._q(
+            20.0, datetime.now(timezone.utc))
+        assert get_checked_quote("et") == (20.0, None)
+
+    @patch("data.market_data.get_provider")
+    def test_frozen_quote_is_rejected_with_a_reason(self, mock_get_provider):
+        from pilots.price_provider import get_checked_quote
+
+        mock_get_provider.return_value.get_latest_quote.return_value = self._q(
+            20.245, datetime.now(timezone.utc) - timedelta(days=30))
+        price, reason = get_checked_quote("ET")
+        assert price is None
+        assert reason is not None and "stale" in reason
+
+    @patch("data.market_data.get_provider")
+    def test_undated_quote_is_rejected(self, mock_get_provider):
+        from pilots.price_provider import get_checked_quote
+
+        mock_get_provider.return_value.get_latest_quote.return_value = self._q(20.0, None)
+        price, reason = get_checked_quote("ET")
+        assert price is None and "timestamp" in reason
+
+    @patch("data.market_data.YFinanceProvider.get_latest_trade")
+    @patch("data.market_data.get_provider")
+    def test_fresh_fallback_trade_is_used_when_enabled(self, mock_get_provider, mock_trade, monkeypatch):
+        from pilots.price_provider import get_checked_quote
+        from settings import settings as live_settings
+
+        monkeypatch.setattr(live_settings, "PAPER_FILL_STALE_QUOTE_FALLBACK_ENABLED", True)
+        now = datetime.now(timezone.utc)
+        mock_get_provider.return_value.get_latest_quote.return_value = self._q(20.245, now - timedelta(days=30))
+        mock_trade.return_value = (19.21, now - timedelta(seconds=30))
+        assert get_checked_quote("ET") == (19.21, None)
+
+    @patch("data.market_data.get_provider")
+    def test_provider_failure_is_a_reason_not_a_raise(self, mock_get_provider):
+        from pilots.price_provider import get_checked_quote
+
+        mock_get_provider.return_value.get_latest_quote.side_effect = MarketDataError("down")
+        price, reason = get_checked_quote("ET")
+        assert price is None and "failed" in reason
+
+
+@patch("data.market_data.get_provider")
+def test_quick_trade_rejects_a_frozen_quote_with_the_reason(mock_get_provider, monkeypatch):
+    """sw219 end to end: execute_equity_order never fills at a frozen quote."""
+    import pilots.price_provider as pp
+    from pilots.paper_equity_order import execute_equity_order
+    from settings import settings as live_settings
+
+    monkeypatch.setattr(live_settings, "PAPER_FILL_MAX_QUOTE_AGE_SECONDS", 900.0)
+    monkeypatch.setattr(live_settings, "PAPER_FILL_STALE_QUOTE_FALLBACK_ENABLED", False)
+    pp._reset_stale_quote_fallback_cache()
+    mock_get_provider.return_value.get_latest_quote.return_value = Quote(
+        symbol="ET", price=20.245, bid=None, ask=None,
+        timestamp=datetime.now(timezone.utc) - timedelta(days=30), source="fmp", is_stale=False)
+    res = execute_equity_order("ET", side="buy", quantity=1)
+    pp._reset_stale_quote_fallback_cache()
+    assert res["ok"] is False
+    assert "stale" in res["message"]

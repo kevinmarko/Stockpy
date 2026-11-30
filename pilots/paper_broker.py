@@ -161,8 +161,16 @@ def get_positions(ledger: str = "main") -> List[Dict[str, Any]]:
     for p in snapshots:
         current_price = None
         unrealized_pl_pct = None
-        if p.market_value is not None and p.qty != 0:
-            current_price = p.market_value / p.qty
+        # sw217 (2026-11): a position the store could not mark carries a
+        # cost-basis fallback (mark_is_estimated) -- not a live price. Serve
+        # its price, value and P&L as null with ``unpriced`` set, the same
+        # rule pilots/paper_portfolio.py applies, never the cost basis
+        # dressed up as a market mark (CONSTRAINT #4).
+        unpriced = getattr(p, "mark_is_estimated", False) is True
+        market_value = None if unpriced else p.market_value
+        unrealized_pl = None if unpriced else p.unrealized_pl
+        if market_value is not None and p.qty != 0:
+            current_price = market_value / p.qty
         if p.avg_entry_price and p.avg_entry_price > 0 and current_price:
             unrealized_pl_pct = (current_price / p.avg_entry_price) - 1.0
 
@@ -171,9 +179,10 @@ def get_positions(ledger: str = "main") -> List[Dict[str, Any]]:
             "qty": p.qty,
             "avg_cost": p.avg_entry_price,
             "current_price": current_price,
-            "market_value": p.market_value,
-            "unrealized_pl": p.unrealized_pl,
+            "market_value": market_value,
+            "unrealized_pl": unrealized_pl,
             "unrealized_pl_pct": unrealized_pl_pct,
+            "unpriced": unpriced,
             "strategy_id": p.strategy_id,
             "pilot_id": p.pilot_id,
             "experiment_arm": p.experiment_arm,

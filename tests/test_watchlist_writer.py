@@ -239,3 +239,54 @@ def test_multiple_symbols_only_removes_the_ones_that_hit_the_threshold(tmp_path)
     assert "AAPL" in content
     assert "ZZZZ" not in content
     assert json.loads(failures.read_text(encoding="utf-8")) == {"AAPL": 1}
+
+
+# ---------------------------------------------------------------------------
+# sw206 (2026-11): WATCHLIST is unioned with the file, never a block
+# ---------------------------------------------------------------------------
+
+def test_append_is_not_refused_while_watchlist_setting_is_set(tmp_path, monkeypatch):
+    from pilots.watchlist_writer import append_symbols
+    from settings import settings
+
+    monkeypatch.setattr(settings, "WATCHLIST", "AAPL,MSFT")
+    wl = tmp_path / "watchlist.txt"
+    result = append_symbols(["NVDA"], path=wl)
+    assert result.added == ["NVDA"]
+    assert "NVDA" in wl.read_text().splitlines()
+
+
+def test_drop_warning_names_only_symbols_also_in_watchlist(tmp_path, monkeypatch, caplog):
+    import logging
+
+    from pilots.watchlist_writer import record_fetch_failures
+    from settings import settings
+
+    monkeypatch.setattr(settings, "WATCHLIST", "AAPL, ZZZ # comment")
+    wl = tmp_path / "watchlist.txt"
+    wl.write_text("ZZZ\nQQQX\n", encoding="utf-8")
+    fails = tmp_path / "watchlist_failures.json"
+    with caplog.at_level(logging.WARNING, logger="pilots.watchlist_writer"):
+        dropped = record_fetch_failures(
+            ["ZZZ", "QQQX"], watchlist_path=wl, failure_file_path=fails, max_failures=1,
+        )
+    assert sorted(dropped) == ["QQQX", "ZZZ"]
+    warnings = [r.getMessage() for r in caplog.records if "WATCHLIST" in r.getMessage()]
+    assert len(warnings) == 1
+    assert "['ZZZ']" in warnings[0] and "QQQX" not in warnings[0].split("but")[1]
+
+
+def test_no_drop_warning_when_watchlist_setting_is_unrelated(tmp_path, monkeypatch, caplog):
+    import logging
+
+    from pilots.watchlist_writer import record_fetch_failures
+    from settings import settings
+
+    monkeypatch.setattr(settings, "WATCHLIST", "AAPL")
+    wl = tmp_path / "watchlist.txt"
+    wl.write_text("QQQX\n", encoding="utf-8")
+    with caplog.at_level(logging.WARNING, logger="pilots.watchlist_writer"):
+        record_fetch_failures(
+            ["QQQX"], watchlist_path=wl, failure_file_path=tmp_path / "f.json", max_failures=1,
+        )
+    assert not [r for r in caplog.records if "WATCHLIST" in r.getMessage()]

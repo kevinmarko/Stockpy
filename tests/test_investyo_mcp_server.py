@@ -1448,51 +1448,72 @@ class TestUpdateUniverseTickers:
             raw = raw[1:-1]
         return json.loads(raw)
 
-    def test_add_with_no_env_file_uses_default_universe(self, monkeypatch, tmp_path):
+    def test_add_with_no_env_file_seeds_from_the_effective_setting(self, monkeypatch, tmp_path):
+        """sw081: with DEFAULT_TICKERS absent from .env the tool used to seed
+        from env_io's "[]" default, so an 'add' wrote a one-symbol list that
+        wiped the default universe. It now seeds from settings (the effective
+        value: env > runtime-flags store > .env > field default)."""
+        from settings import settings as live_settings
+
         env_file = self._redirect_env(monkeypatch, tmp_path)
+        monkeypatch.setattr(live_settings, "DEFAULT_TICKERS", ["AAPL", "MSFT", "JNJ", "AGNC"])
 
         result = srv.update_universe_tickers("add", "tsla")
 
         assert "TSLA" in result
         tickers = self._parse_default_tickers(env_file.read_text(encoding="utf-8"))
-        # No .env existed, so env_io.get_value's own default ("[]") applies --
-        # NOT the tool's old hand-rolled 4-ticker hardcoded fallback.
-        assert tickers == ["TSLA"]
+        assert tickers == ["AAPL", "MSFT", "JNJ", "AGNC", "TSLA"]
 
     def test_add_already_present(self, monkeypatch, tmp_path):
-        env_file = self._redirect_env(monkeypatch, tmp_path)
-        env_file.write_text('DEFAULT_TICKERS=["AAPL"]\n', encoding="utf-8")
+        from settings import settings as live_settings
 
-        assert "already in the trading universe" in srv.update_universe_tickers("add", "aapl")
+        self._redirect_env(monkeypatch, tmp_path)
+        monkeypatch.setattr(live_settings, "DEFAULT_TICKERS", ["AAPL"])
+
+        assert "already in DEFAULT_TICKERS" in srv.update_universe_tickers("add", "aapl")
 
     def test_remove_present_ticker(self, monkeypatch, tmp_path):
+        from settings import settings as live_settings
+
         env_file = self._redirect_env(monkeypatch, tmp_path)
-        env_file.write_text('DEFAULT_TICKERS=["AAPL", "MSFT"]\n', encoding="utf-8")
+        monkeypatch.setattr(live_settings, "DEFAULT_TICKERS", ["AAPL", "MSFT"])
 
         result = srv.update_universe_tickers("remove", "msft")
 
-        # NOTE: the source's f"Successfully {action_lower}ed ..." produces
-        # "Successfully removeed" (double e) for action="remove" -- a
-        # harmless grammar quirk, not asserted on here.
-        assert "MSFT" in result and "active universe" in result
+        assert "Removed MSFT from DEFAULT_TICKERS" in result
+        # sw081: the message no longer claims the symbol left "the active
+        # universe" -- DEFAULT_TICKERS is only the empty-universe fallback.
+        assert "active universe" not in result
+        assert "fallback" in result
         tickers = self._parse_default_tickers(env_file.read_text(encoding="utf-8"))
         assert tickers == ["AAPL"]
 
     def test_remove_absent_ticker(self, monkeypatch, tmp_path):
-        env_file = self._redirect_env(monkeypatch, tmp_path)
-        env_file.write_text('DEFAULT_TICKERS=["AAPL"]\n', encoding="utf-8")
+        from settings import settings as live_settings
 
-        assert "is not in the trading universe" in srv.update_universe_tickers("remove", "zzzz")
+        self._redirect_env(monkeypatch, tmp_path)
+        monkeypatch.setattr(live_settings, "DEFAULT_TICKERS", ["AAPL"])
 
-    def test_malformed_json_falls_back_to_comma_split(self, monkeypatch, tmp_path):
-        env_file = self._redirect_env(monkeypatch, tmp_path)
-        env_file.write_text("DEFAULT_TICKERS=AAPL,MSFT\n", encoding="utf-8")
+        assert "is not in DEFAULT_TICKERS" in srv.update_universe_tickers("remove", "zzzz")
+
+    def test_stored_runtime_flags_override_is_updated_too(self, monkeypatch, tmp_path):
+        """sw081: a stored runtime-flags override beats .env, so the tool must
+        rewrite it or the old list silently stays in force."""
+        import runtime_flags
+        import runtime_flags_writer
+        from settings import settings as live_settings
+
+        self._redirect_env(monkeypatch, tmp_path)
+        assert runtime_flags_writer.write_override(
+            "DEFAULT_TICKERS", ["AAPL", "MSFT"], actor="test").ok
+        monkeypatch.setattr(live_settings, "DEFAULT_TICKERS", ["AAPL", "MSFT"])
 
         result = srv.update_universe_tickers("add", "tsla")
 
-        assert "TSLA" in result
-        tickers = self._parse_default_tickers(env_file.read_text(encoding="utf-8"))
-        assert set(tickers) == {"AAPL", "MSFT", "TSLA"}
+        assert "override was updated" in result
+        flags, error = runtime_flags.load_store()
+        assert error is None
+        assert flags["DEFAULT_TICKERS"] == ["AAPL", "MSFT", "TSLA"]
 
     def test_invalid_action(self, monkeypatch, tmp_path):
         self._redirect_env(monkeypatch, tmp_path)
@@ -3094,6 +3115,22 @@ class TestTriggerForecastingInProcess:
 
         assert "AAPL" in result
         assert "123.45" in result or "123" in result
+
+    def test_never_persists_a_forecast(self, monkeypatch):
+        """sw080: an ad-hoc MCP forecast must pass persist_forecast=False
+        (like get_recommendation), or it appends forecast-ledger rows."""
+        import engine.advisory as adv_mod
+
+        seen = {}
+
+        def _capture(*a, **k):
+            seen.update(k)
+            return self._fake_rec()
+
+        monkeypatch.setattr(adv_mod, "evaluate", _capture)
+        _patch_advisory_inputs(monkeypatch)
+        srv.trigger_forecasting("AAPL")
+        assert seen.get("persist_forecast") is False
 
     def test_exception_degrades_gracefully(self, monkeypatch):
         import engine.advisory as adv_mod

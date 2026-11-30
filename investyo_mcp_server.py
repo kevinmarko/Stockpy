@@ -2258,58 +2258,83 @@ def update_watch_rules(
 @mcp.tool()
 def update_universe_tickers(action: str, symbol: str) -> str:
     """
-    Adds or removes a stock symbol from the active trading universe configured in the .env file.
+    Adds or removes a stock symbol from ``DEFAULT_TICKERS``: the FALLBACK
+    universe the pipeline tracks only when held positions, ``WATCHLIST``,
+    ``watchlist.txt`` and discovered scan candidates are all empty. To track a
+    symbol alongside an existing universe, add it to ``watchlist.txt``.
 
     Args:
         action: 'add' or 'remove'.
         symbol: The ticker symbol to modify (e.g. TSLA).
     """
-    import json
-
+    from settings import settings
     from shared import env_io
 
     symbol_upper = symbol.upper().strip()
     action_lower = action.lower().strip()
+    if action_lower not in ("add", "remove"):
+        return f"Invalid action: '{action}'. Must be one of: add, remove."
 
+    # sw081 (2026-11): seed from the EFFECTIVE value (settings: shell env >
+    # runtime-flags store > .env > field default). Reading .env alone ("[]"
+    # when the key is unset) made an 'add' write a one-symbol list that
+    # wiped the default universe.
     try:
-        raw_val = env_io.get_value("DEFAULT_TICKERS", "[]")
+        current_tickers = [str(t).strip().upper() for t in (settings.DEFAULT_TICKERS or []) if str(t).strip()]
     except Exception as e:
         return f"Failed to read DEFAULT_TICKERS setting: {e!s}"
 
-    try:
-        current_tickers = json.loads(raw_val)
-        if not isinstance(current_tickers, list):
-            current_tickers = [current_tickers]
-    except Exception:
-        current_tickers = [t.strip() for t in raw_val.split(",") if t.strip()]
-
-    current_tickers = [str(t).upper() for t in current_tickers]
-
     if action_lower == "add":
         if symbol_upper in current_tickers:
-            return f"{symbol_upper} is already in the trading universe."
+            return f"{symbol_upper} is already in DEFAULT_TICKERS."
         current_tickers.append(symbol_upper)
-    elif action_lower == "remove":
-        if symbol_upper not in current_tickers:
-            return f"{symbol_upper} is not in the trading universe."
-        current_tickers.remove(symbol_upper)
     else:
-        return f"Invalid action: '{action}'. Must be one of: add, remove."
+        if symbol_upper not in current_tickers:
+            return f"{symbol_upper} is not in DEFAULT_TICKERS."
+        current_tickers.remove(symbol_upper)
 
     # Dedup while preserving order
     deduped = list(dict.fromkeys(current_tickers))
 
     try:
         env_io.write_setting("DEFAULT_TICKERS", deduped)
-        return f"Successfully {action_lower}ed {symbol_upper} from the active universe. Current tickers: {deduped}"
     except env_io.SecretWriteError as e:
-        return f"Failed to update universe: DEFAULT_TICKERS write blocked ({e!s})."
+        return f"Failed to update DEFAULT_TICKERS: write blocked ({e!s})."
     except env_io.DisallowedKeyError as e:
-        return (
-            f"Failed to update universe: DEFAULT_TICKERS is not an allowed key ({e!s})."
-        )
+        return f"Failed to update DEFAULT_TICKERS: not an allowed key ({e!s})."
     except Exception as e:
         return f"Failed to write DEFAULT_TICKERS setting: {e!s}"
+
+    # A stored runtime-flags override beats .env, so rewrite it too or the
+    # old list silently stays in force (CLAUDE.md "Runtime flags store").
+    override_note = ""
+    try:
+        from runtime_flags_writer import sync_override_after_env_write
+
+        synced = sync_override_after_env_write(
+            "DEFAULT_TICKERS", deduped, actor="mcp:update_universe_tickers",
+        )
+        if synced is not None and not synced.ok:
+            override_note = (
+                " WARNING: the stored runtime-flags override of DEFAULT_TICKERS could not "
+                f"be updated ({synced.reason}); the stored list still wins."
+            )
+        elif synced is not None:
+            override_note = " The stored runtime-flags override was updated to match."
+    except Exception as e:  # noqa: BLE001 - the .env write stands
+        override_note = (
+            " WARNING: could not sync the runtime-flags override of DEFAULT_TICKERS "
+            f"({type(e).__name__}); a stored override, if any, still wins."
+        )
+
+    verb = "Added" if action_lower == "add" else "Removed"
+    prep = "to" if action_lower == "add" else "from"
+    return (
+        f"{verb} {symbol_upper} {prep} DEFAULT_TICKERS in .env: {deduped}.{override_note} "
+        "DEFAULT_TICKERS is only the fallback universe, used when holdings, WATCHLIST, "
+        "watchlist.txt and scan candidates are all empty; a running daemon picks the "
+        "new .env value up at its next restart."
+    )
 
 
 @mcp.tool(meta=_EQUITY_CURVE_UI)
@@ -2981,7 +3006,12 @@ def trigger_forecasting(symbol: str) -> str:
         from engine.advisory import evaluate
 
         sym = symbol.upper().strip()
-        rec = evaluate(sym, position=None, market=get_provider(), snapshot=None)
+        # persist_forecast=False (sw080, 2026-11): an ad-hoc MCP read must not
+        # append forecast-ledger rows, same as get_recommendation below.
+        rec = evaluate(
+            sym, position=None, market=get_provider(), snapshot=None,
+            persist_forecast=False,
+        )
 
         forecast_str = (
             f"${rec.forecast:,.2f}" if rec.forecast is not None else "unavailable"

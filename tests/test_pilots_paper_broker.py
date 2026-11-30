@@ -23,6 +23,40 @@ def test_get_account(mock_store, _row_ok):
     mock_instance.engine.dispose.assert_not_called()  # the shared engine stays open
 
 @patch("pilots.paper_broker.PaperAccountStore")
+def test_get_positions_estimated_mark_is_null_and_flagged_unpriced(mock_store):
+    """sw217: a position the store could not mark (cost-basis fallback,
+    mark_is_estimated) must not be served as a live price: price, value and
+    P&L are null and ``unpriced`` is set."""
+    mock_instance = mock_store.return_value
+    pos = MagicMock(
+        symbol="KO", qty=10, avg_entry_price=70.0, market_value=700.0, unrealized_pl=0.0,
+        strategy_id="main_pipeline", pilot_id=None, experiment_arm=None, mark_is_estimated=True,
+    )
+    mock_instance.get_open_positions.return_value = [pos]
+
+    row = get_positions()[0]
+
+    assert row["unpriced"] is True
+    assert row["current_price"] is None
+    assert row["market_value"] is None
+    assert row["unrealized_pl"] is None
+    assert row["unrealized_pl_pct"] is None
+    assert row["avg_cost"] == 70.0 and row["qty"] == 10
+
+
+@patch("pilots.paper_broker.PaperAccountStore")
+def test_get_positions_live_mark_is_not_flagged(mock_store):
+    mock_instance = mock_store.return_value
+    pos = MagicMock(
+        symbol="AAPL", qty=10, avg_entry_price=100.0, market_value=1500.0, unrealized_pl=500.0,
+        strategy_id="main_pipeline", pilot_id=None, experiment_arm=None, mark_is_estimated=False,
+    )
+    mock_instance.get_open_positions.return_value = [pos]
+    row = get_positions()[0]
+    assert row["unpriced"] is False and row["current_price"] == 150.0
+
+
+@patch("pilots.paper_broker.PaperAccountStore")
 def test_get_positions(mock_store):
     mock_instance = mock_store.return_value
     pos = MagicMock(

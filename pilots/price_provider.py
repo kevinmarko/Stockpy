@@ -331,9 +331,47 @@ def _fresh_fallback_mark(symbol: str, reason: str) -> Optional[float]:
     return price
 
 
+def get_checked_quote(symbol: str) -> Tuple[Optional[float], Optional[str]]:
+    """``(price, None)`` for a CURRENT quote, else ``(None, reason)``.
+
+    The fill price for a manual Quick Trade (``pilots/paper_equity_order.py``).
+    Applies the same staleness rule the paper marking path uses
+    (:func:`get_latest_prices`: :func:`_stale_quote_cutoff` /
+    :func:`_quote_staleness`, with the yfinance fresh-trade fallback when
+    ``PAPER_FILL_STALE_QUOTE_FALLBACK_ENABLED``). Before sw219 (2026-11) a
+    Quick Trade filled at whatever ``get_latest_quote`` returned, including a
+    frozen FMP quote days old. Never raises.
+    """
+    import math
+
+    from data.market_data import get_provider
+
+    sym = (symbol or "").strip().upper()
+    try:
+        quote = get_provider().get_latest_quote(sym)
+    except Exception as exc:  # noqa: BLE001 -- fail closed: no price
+        logger.warning("get_checked_quote: quote fetch for %s failed: %s", sym, exc)
+        return None, f"quote fetch failed ({type(exc).__name__})"
+    try:
+        price = float(getattr(quote, "price", None))
+    except (TypeError, ValueError):
+        return None, "the quote has no price"
+    if not (math.isfinite(price) and price > 0.0):
+        return None, "the quote has no positive price"
+    reason = _quote_staleness(quote, _stale_quote_cutoff())
+    if reason is None:
+        return price, None
+    fallback = _fresh_fallback_mark(sym, reason)
+    if fallback is not None and math.isfinite(fallback) and fallback > 0.0:
+        return float(fallback), None
+    return None, f"stale quote: {reason}"
+
+
 def get_current_price(symbol: str, fallback_price: Optional[float] = None) -> float:
     """
     Returns current stock price from FMP, falling back to previousClose or explicit fallback.
+
+    No staleness check: not a fill price. Fills use :func:`get_checked_quote`.
     """
     quote = get_stock_quote(symbol)
     price = quote.get("price", 0.0)

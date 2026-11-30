@@ -318,6 +318,11 @@ class MetaLabeler(Model):
             obj = pickle.load(f)  # nosec B301
         if not isinstance(obj, cls):
             raise TypeError(f"Loaded object is not MetaLabeler: {type(obj)}")
+        # The pickle this object came from, so ml/meta_bootstrap.py can check
+        # it is the artifact the registry row's deployable verdict was
+        # measured on (sw074, 2026-11). Set on every load, never trusted
+        # from the pickled state.
+        obj._loaded_artifact_file = Path(path).name
         return obj
 
     @classmethod

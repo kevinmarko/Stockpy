@@ -5245,12 +5245,15 @@ class TestAgenticWatchWrite:
         # NVDA still appears exactly once.
         assert wl.read_text().split().count("NVDA") == 1
 
-    def test_watchlist_env_precedence_returns_409(self, tmp_path):
+    def test_watch_works_while_watchlist_setting_is_set(self, tmp_path):
+        """sw206: the live universe builder UNIONS the WATCHLIST setting with
+        watchlist.txt, so a set WATCHLIST never makes the file ineffective.
+        This used to answer 409 watchlist_env_precedence (the archived
+        main.py's precedence rule) and write nothing."""
         resp = self._post("NVDA", tmp_path, env_watchlist="AAPL,MSFT")
-        assert resp.status_code == 409
-        assert resp.json()["detail"]["error"] == "watchlist_env_precedence"
-        # Nothing was written when the env var takes precedence.
-        assert not (tmp_path / "watchlist.txt").exists()
+        assert resp.status_code == 200
+        assert resp.json()["added"] == ["NVDA"]
+        assert "NVDA" in (tmp_path / "watchlist.txt").read_text().splitlines()
 
     def test_invalid_symbol_returns_422(self, tmp_path):
         resp = self._post("NOT A TICKER!", tmp_path)

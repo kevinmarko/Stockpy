@@ -3,8 +3,8 @@ pipeline starts (or stops) tracking them.
 
 Backs the Agentic Trading tab's Discovery "Watch" action: an operator taps a
 discovered candidate and ``append_symbols`` appends it to ``watchlist.txt``,
-the same file ``main._load_watchlist()`` reads when building the evaluation
-universe. It is the programmatic equivalent of the ``agentic-discovery``
+the same file ``pipeline.advisory_inputs.load_watchlist()`` reads when
+building the evaluation universe. It is the programmatic equivalent of the ``agentic-discovery``
 skill's step-7 "track a candidate" flow (see that skill's docstring) — same
 file, same uppercase/dedup/audit-comment conventions — so the two paths never
 diverge.
@@ -19,12 +19,15 @@ Design constraints (mirrors :mod:`pilots.scan_config_store`):
 
 * **Dependency-light** — stdlib only. Safe to import on the API path (never
   pulls in a heavy engine).
-* **No fabrication / honest failure** (CONSTRAINT #4) — the critical case is the
-  ``WATCHLIST`` env var: ``main._load_watchlist()`` gives ``WATCHLIST`` (an
-  ``.env`` / ``os.environ`` value) PRECEDENCE over ``watchlist.txt``. When it is
-  set, appending to the file is silently ineffective, so this module raises
-  :class:`WatchlistEnvPrecedenceError` rather than reporting a write that would
-  not take effect — the caller surfaces that honestly instead of lying.
+* **No fabrication / honest failure** (CONSTRAINT #4) — an invalid symbol is
+  refused before any write. The ``WATCHLIST`` setting does NOT shadow the
+  file: the live universe builder
+  (``pipeline.advisory_inputs.build_universe_detailed`` via
+  ``load_watchlist``) takes the UNION of ``WATCHLIST`` and ``watchlist.txt``.
+  The archived ``main.py`` gave ``WATCHLIST`` precedence, and this module used
+  to refuse every append while ``WATCHLIST`` was set on that basis (sw206,
+  2026-11); it no longer does. :class:`WatchlistEnvPrecedenceError` is kept
+  only so existing ``except`` clauses still import; nothing raises it.
 * Appending never places an order and is not retroactive — it takes effect on
   the next daemon / ``main_orchestrator.py`` universe build.
 """
@@ -70,8 +73,9 @@ class WatchlistWriteError(Exception):
 
 
 class WatchlistEnvPrecedenceError(WatchlistWriteError):
-    """``WATCHLIST`` env var is set, so ``watchlist.txt`` is ignored by the
-    universe builder — appending would be silently ineffective."""
+    """No longer raised (sw206, 2026-11): the live universe builder unions
+    ``WATCHLIST`` with ``watchlist.txt``, so the file is never ignored. Kept
+    so existing callers' ``except`` clauses still import."""
 
     tag = "watchlist_env_precedence"
 
@@ -127,10 +131,9 @@ def append_symbols(
         Override the target file (tests pass a ``tmp_path``). ``None`` ->
         :data:`DEFAULT_WATCHLIST_PATH`.
     watchlist_env:
-        Injectable override for the ``WATCHLIST`` env var (tests). ``None`` reads
-        ``settings.WATCHLIST`` — matching ``main._load_watchlist()`` exactly. When
-        non-empty, raises :class:`WatchlistEnvPrecedenceError` (the file would be
-        ignored) BEFORE touching the file.
+        Accepted for compatibility and ignored: ``WATCHLIST`` is unioned with
+        the file by the live universe builder, so it never blocks an append
+        (sw206, 2026-11).
     clock:
         Injectable zero-arg callable returning a ``datetime`` (tests), for a
         deterministic audit comment. ``None`` -> ``datetime.now(timezone.utc)``.
@@ -142,14 +145,7 @@ def append_symbols(
         (skipped as duplicates, case-insensitive) — never a fabricated success.
     """
     target = path if path is not None else DEFAULT_WATCHLIST_PATH
-
-    env_val = watchlist_env if watchlist_env is not None else settings.WATCHLIST
-    if env_val and env_val.strip():
-        raise WatchlistEnvPrecedenceError(
-            "The WATCHLIST environment variable is set, which takes precedence "
-            "over watchlist.txt — appending to the file would have no effect. "
-            "Clear WATCHLIST (or add the symbol there) to track it."
-        )
+    del watchlist_env  # sw206: WATCHLIST is unioned with the file, never a block
 
     normalized: List[str] = []
     for raw in symbols:
@@ -296,20 +292,25 @@ def record_fetch_failures(
         target_failures.parent.mkdir(parents=True, exist_ok=True)
         target_failures.write_text(json.dumps(failures, indent=2, sort_keys=True), encoding="utf-8")
 
-    # Actually remove the dropped symbols. Removing from watchlist.txt is
-    # silently ineffective while the WATCHLIST env var is set (it takes
-    # precedence over the file — see main._load_watchlist()); still perform
-    # the removal for consistency, but say so, matching this module's
-    # append_symbols honesty convention for the same precedence rule.
+    # Actually remove the dropped symbols. The universe builder unions the
+    # WATCHLIST setting with watchlist.txt (sw206, 2026-11), so the removal
+    # only stops tracking a symbol that is not ALSO listed in WATCHLIST; say
+    # so for exactly those symbols.
     if dropped_symbols:
         removed = remove_symbols(dropped_symbols, path=target_watchlist)
-        if settings.WATCHLIST.strip():
+        # Same token rule as data.portfolio_sync.load_env_watchlist.
+        env_symbols = {
+            _normalize(re.split(r"\s#", t, maxsplit=1)[0])
+            for t in str(settings.WATCHLIST or "").split(",")
+        } - {""}
+        still_tracked = sorted(set(dropped_symbols) & env_symbols)
+        if still_tracked:
             logger.warning(
                 "Removed %s from watchlist.txt after %d consecutive fetch "
-                "failures, but the WATCHLIST env var is set and takes "
-                "precedence — the pipeline will keep evaluating these "
-                "symbols until WATCHLIST is updated too.",
-                removed, max_failures,
+                "failures, but %s also appear in the WATCHLIST setting, which "
+                "the universe builder unions with the file -- the pipeline will "
+                "keep evaluating them until WATCHLIST is updated too.",
+                removed, max_failures, still_tracked,
             )
 
     return dropped_symbols

@@ -83,10 +83,18 @@ __all__ = [
     "pilot_trades",
 ]
 
-# Default on-disk locations (relative to the process CWD, matching the rest of
-# the pipeline's ``output/`` convention).
-_DEFAULT_SNAPSHOT_PATH = "output/state_snapshot.json"
-_DEFAULT_HISTORY_DIR = "output/history"
+# Default on-disk locations, resolved from live ``settings.OUTPUT_DIR`` at call
+# time (sw205, 2026-11). They used to be CWD-relative ``output/...`` literals,
+# so a caller that passed no path (``pilots/simulation.py``, ``api/data_api.py``,
+# ``api/metrics_api.py``) read a different file, or none, depending on where
+# the process was started.
+def _default_snapshot_path() -> Path:
+    return Path(settings.OUTPUT_DIR) / "state_snapshot.json"
+
+
+def _default_history_dir() -> Path:
+    return Path(settings.OUTPUT_DIR) / "history"
+
 
 # Below this absolute weight change a same-symbol day-over-day move is treated as
 # noise rather than a REWEIGHT event.
@@ -111,7 +119,7 @@ def load_snapshot(path: Optional[str] = None) -> Optional[dict]:
     returns its own structural copy, so a caller that edits the dict never
     touches the cache. A missing/unreadable/invalid file is never cached.
     """
-    target = Path(path) if path else Path(_DEFAULT_SNAPSHOT_PATH)
+    target = Path(path) if path else _default_snapshot_path()
     try:
         resolved = target.resolve()
         st = resolved.stat()
@@ -489,7 +497,7 @@ def pilot_trades_status(
         "snapshots_used": 0, "skipped_files": 0,
     }
     try:
-        directory = Path(history_dir) if history_dir else Path(_DEFAULT_HISTORY_DIR)
+        directory = Path(history_dir) if history_dir else _default_history_dir()
         if not directory.exists() or not directory.is_dir():
             out["reason"] = "No snapshot history yet; the trail starts after two daily snapshots."
             return out

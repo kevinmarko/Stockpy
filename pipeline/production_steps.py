@@ -54,6 +54,7 @@ from pipeline.synthetic_gate import (
     synthetic_reason,
 )
 from pipeline.cycle_abandon import abandon_reason, is_cycle_abandoned, should_persist
+from numeric_utils import finite_or_nan as _finite_or_nan_price
 from settings import settings
 class TelemetryProxy:
     def __getattr__(self, name):
@@ -1934,7 +1935,8 @@ class ForecastingStep(PipelineStep):
             if is_cycle_abandoned(ctx):  # pipeline/cycle_abandon.py: wind down
                 return ticker, None
             price = row['Price']
-            if not price or price == 0:
+            # NaN (no price, sw003) is truthy: check positive-finite instead.
+            if not (_finite_or_nan_price(price) > 0):
                 if ctx.progress is not None:
                     ctx.progress.advance_symbol(f"Forecasting: {ticker} (no price)")
                 return ticker, None

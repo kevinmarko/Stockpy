@@ -45,9 +45,29 @@ class TestLoadSnapshot:
         assert load_snapshot("/nonexistent/definitely/not/here.json") is None
 
     def test_default_path_missing_returns_none(self, tmp_path, monkeypatch):
-        # Run from a dir with no output/state_snapshot.json -> None, never raises.
-        monkeypatch.chdir(tmp_path)
+        # OUTPUT_DIR with no state_snapshot.json -> None, never raises.
+        monkeypatch.setattr(settings, "OUTPUT_DIR", tmp_path)
         assert load_snapshot(None) is None
+
+    def test_default_path_resolves_from_output_dir_not_cwd(self, tmp_path, monkeypatch):
+        """sw205: the default snapshot path follows settings.OUTPUT_DIR at
+        call time; a CWD that happens to hold an ``output/`` dir is ignored."""
+        out_dir = tmp_path / "live_output"
+        out_dir.mkdir()
+        (out_dir / "state_snapshot.json").write_text('{"source": "output_dir"}', encoding="utf-8")
+        cwd = tmp_path / "elsewhere"
+        (cwd / "output").mkdir(parents=True)
+        (cwd / "output" / "state_snapshot.json").write_text('{"source": "cwd"}', encoding="utf-8")
+        monkeypatch.chdir(cwd)
+        monkeypatch.setattr(settings, "OUTPUT_DIR", out_dir)
+        assert load_snapshot(None) == {"source": "output_dir"}
+
+    def test_default_history_dir_resolves_from_output_dir(self, tmp_path, monkeypatch):
+        from pilots import scoring as _scoring
+
+        monkeypatch.setattr(settings, "OUTPUT_DIR", tmp_path)
+        monkeypatch.chdir(tmp_path.parent)
+        assert _scoring._default_history_dir() == tmp_path / "history"
 
     def test_corrupt_json_returns_none(self, tmp_path):
         bad = tmp_path / "bad.json"
