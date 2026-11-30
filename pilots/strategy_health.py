@@ -60,6 +60,7 @@ from typing import Any, Dict, List, Optional
 from pilots.catalog import Pilot, list_pilots
 from pilots.performance import load_validation_summary
 from validation import thresholds
+from validation.pbo_basis import pbo_basis_of
 
 logger = logging.getLogger(__name__)
 
@@ -167,6 +168,7 @@ def _trend_points(rows: List[Dict[str, Any]], limit: int) -> List[Dict[str, Any]
         {
             "report_date": row.get("report_date"),
             "pbo": row.get("pbo"),
+            "pbo_basis": pbo_basis_of(row),
             "dsr": row.get("dsr"),
             "sharpe": row.get("sharpe"),
             "max_drawdown": row.get("max_drawdown"),
@@ -213,6 +215,7 @@ def pilot_strategy_health(
         "strategy_id": strategy_id,
         "deployable": None,
         "gates": [],
+        "pbo_basis": None,
         "is_options_selling": None,
         "stress_gate_passed": None,
         "report_date": None,
@@ -234,6 +237,9 @@ def pilot_strategy_health(
 
     base["deployable"] = summary.get("deployable")
     base["gates"] = _build_gates(summary)
+    # "single_trial": the PBO gate's value is the 0.0 convention (it still
+    # passes the gate), not a measurement -- validation/pbo_basis.py.
+    base["pbo_basis"] = pbo_basis_of(summary)
     base["is_options_selling"] = summary.get("is_options_selling")
     base["stress_gate_passed"] = summary.get("stress_gate_passed")
     base["report_date"] = summary.get("report_date")
@@ -281,6 +287,7 @@ def strategy_health_rows(
                     "strategy_id": pilot.validation_strategy_id,
                     "deployable": None,
                     "gates": [],
+                    "pbo_basis": None,
                     "is_options_selling": None,
                     "stress_gate_passed": None,
                     "report_date": None,

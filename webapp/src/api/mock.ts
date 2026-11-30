@@ -78,6 +78,7 @@ import type { EntryDecisionComparison, EntryDecisionGroup, EntryDecisionsRespons
   LatencyHeatmap,
   LatencySample,
   Headline,
+  PboBasis,
   Holding,
   IntervalUpdateResult,
   ExecutionModeUpdateRequest,
@@ -306,6 +307,10 @@ const SECTOR_SNAPSHOT: Record<string, { pe: number; change_pct: number }> = {
   Industrials: { pe: 20.5, change_pct: 0.0023 },
 };
 
+// `pboBasis` mirrors validation/pbo_basis.py: a measured PBO is "cpcv", no
+// backtest at all is null, and a one-trial adapter is "single_trial" with the
+// documented PBO 0.0 / DSR 1.0 convention (macd-trend below) -- the honest
+// "passes the gate but is not a measurement" shape the screens must label.
 function h(
   sharpe: number | null,
   dsr: number | null,
@@ -313,11 +318,13 @@ function h(
   dd: number | null,
   deployable: boolean,
   stress = true,
+  pboBasis: PboBasis | null = pbo == null ? null : "cpcv",
 ): Headline {
   return {
     sharpe,
     dsr,
     pbo,
+    pbo_basis: pboBasis,
     max_drawdown: dd,
     deployable,
     stress_gate_passed: stress,
@@ -548,7 +555,8 @@ const RAW: Array<{
     category: "Momentum",
     description:
       "MACD + Aroon trend confirmation with a chop filter to suppress false crossovers. Medium-horizon momentum with a volatility-aware corridor.",
-    headline: h(1.01, 0.965, 0.29, 0.21, true),
+    // Single-trial adapter: PBO 0.0 / DSR 1.0 are conventions, not measurements.
+    headline: h(1.01, 1.0, 0.0, 0.21, true, true, "single_trial"),
     long_only: false,
     hasCurve: true,
     drift: 0.12,
@@ -1963,7 +1971,7 @@ export function mockDynamicWeights(variant: DynamicWeightsVariant = "partial"): 
     multiplier: 0.61, pinned: false,
     gate: {
       verdict: "failed", strategy_id: "cross_sectional_momentum", proxy: false,
-      pbo: 0.867, dsr: 1.0, sharpe: 0.986, max_drawdown: 0.164, run_date: "2026-11-15", factor: 0.5,
+      pbo: 0.867, pbo_basis: "cpcv", dsr: 1.0, sharpe: 0.986, max_drawdown: 0.164, run_date: "2026-11-15", factor: 0.5,
     },
     ic: { status: "ok", mean_ic: -0.18, t_nw: -2.4, n_days: 61, n_eff: 6.1, horizon_days: 10, factor: 0.75 },
     lambda: 0.5,
@@ -1976,17 +1984,19 @@ export function mockDynamicWeights(variant: DynamicWeightsVariant = "partial"): 
   const trend: DynamicWeightsModule = {
     module: "aroon_trend", base_weight: 15, proposed_weight: 11.3, applied_weight: 15,
     multiplier: 0.75, pinned: false,
-    gate: { verdict: "never_validated", strategy_id: null, proxy: null, pbo: null, dsr: null, sharpe: null, max_drawdown: null, run_date: null, factor: 0.75 },
+    gate: { verdict: "never_validated", strategy_id: null, proxy: null, pbo: null, pbo_basis: null, dsr: null, sharpe: null, max_drawdown: null, run_date: null, factor: 0.75 },
     ic: { status: "immature", mean_ic: 0.02, t_nw: null, n_days: 22, n_eff: 2.2, horizon_days: 10, factor: null },
     lambda: 1.0,
     reasons: ["never validated alone: gate prior only", "IC immature (n_eff 2.2): not used yet"],
   };
   const value: DynamicWeightsModule = {
     // Illustrative numbers; module/verdict pairing matches the live registry
-    // (dividend_quality -> dividend_yield_edgar_pit is deployable).
+    // (dividend_quality -> dividend_yield_edgar_pit is deployable). A one-trial
+    // adapter: its PBO 0.0 passes the gate by convention and is rendered
+    // "— (single trial)", never as a measured 0.00.
     module: "dividend_quality", base_weight: 25, proposed_weight: 25, applied_weight: 25,
     multiplier: 1.0, pinned: false,
-    gate: { verdict: "deployable", strategy_id: "dividend_yield_edgar_pit", proxy: false, pbo: 0.31, dsr: 0.97, sharpe: 0.82, max_drawdown: 0.18, run_date: "2026-11-14", factor: 1.0 },
+    gate: { verdict: "deployable", strategy_id: "dividend_yield_edgar_pit", proxy: false, pbo: 0.0, pbo_basis: "single_trial", dsr: 1.0, sharpe: 0.82, max_drawdown: 0.18, run_date: "2026-11-14", factor: 1.0 },
     ic: { status: "ok", mean_ic: 0.01, t_nw: 0.3, n_days: 61, n_eff: 6.1, horizon_days: 10, factor: 1.0 },
     lambda: 0.5,
     reasons: ["gate deployable", "live IC indistinguishable from zero"],
@@ -5980,12 +5990,13 @@ function healthGates(
 }
 
 function healthTrend(
-  points: [string, number, number, number, number, boolean][],
+  points: [string, number, number, number, number, boolean, PboBasis?][],
 ): StrategyHealthTrendPoint[] {
   return points.map(
-    ([report_date, pbo, dsr, sharpe, max_drawdown, deployable]) => ({
+    ([report_date, pbo, dsr, sharpe, max_drawdown, deployable, pbo_basis = "cpcv"]) => ({
       report_date,
       pbo,
+      pbo_basis,
       dsr,
       sharpe,
       max_drawdown,
@@ -6001,6 +6012,7 @@ const STRATEGY_HEALTH_ROWS: StrategyHealthRow[] = [
     strategy_id: "timeseries_momentum",
     deployable: true,
     gates: healthGates(1.12, 0.972, 0.31, 0.19),
+    pbo_basis: "cpcv",
     is_options_selling: false,
     stress_gate_passed: true, // gate does not apply to non-options strategies -> trivially true
     report_date: "2026-07-11",
@@ -6017,10 +6029,31 @@ const STRATEGY_HEALTH_ROWS: StrategyHealthRow[] = [
     strategy_id: "rsi2_mean_reversion",
     deployable: true,
     gates: healthGates(0.83, 0.961, 0.38, 0.14),
+    pbo_basis: "cpcv",
     is_options_selling: false,
     stress_gate_passed: true,
     report_date: "2026-07-09",
     trend: [], // honest "no run-over-run history persisted yet"
+    reason: null,
+  },
+  {
+    pilot_id: "macd-trend",
+    pilot_name: "MACD Momentum",
+    strategy_id: "macd_trend",
+    // A one-trial adapter (the common STRATEGY_REGISTRY case): the PBO gate
+    // passes on the documented 0.0 convention, which is NOT a measurement --
+    // pbo_basis "single_trial" makes the screen render "— (single trial)".
+    // The trend's older run was a 3-variant CPCV (a real PBO) for contrast.
+    deployable: true,
+    gates: healthGates(1.01, 1.0, 0.0, 0.21),
+    pbo_basis: "single_trial",
+    is_options_selling: false,
+    stress_gate_passed: true,
+    report_date: "2026-07-10",
+    trend: healthTrend([
+      ["2026-06-02", 0.41, 0.93, 0.88, 0.24, false, "cpcv"],
+      ["2026-07-10", 0.0, 1.0, 1.01, 0.21, true, "single_trial"],
+    ]),
     reason: null,
   },
   {
@@ -6031,6 +6064,7 @@ const STRATEGY_HEALTH_ROWS: StrategyHealthRow[] = [
     // whole strategy is not deployable. A realistic "one gate blocks it" case.
     deployable: false,
     gates: healthGates(0.62, 0.958, 0.44, 0.34),
+    pbo_basis: "cpcv",
     is_options_selling: false,
     stress_gate_passed: true,
     report_date: "2026-07-08",
@@ -6047,6 +6081,7 @@ const STRATEGY_HEALTH_ROWS: StrategyHealthRow[] = [
     // SEPARATE, additional requirement for options-selling strategies.
     deployable: false,
     gates: healthGates(1.34, 0.981, 0.11, 0.09),
+    pbo_basis: "cpcv",
     is_options_selling: true,
     stress_gate_passed: false,
     report_date: "2026-07-05",
@@ -6062,6 +6097,7 @@ const STRATEGY_HEALTH_ROWS: StrategyHealthRow[] = [
     // (not deployable) because of it, same as the real harness's own AND gate.
     deployable: false,
     gates: healthGates(0.58, 0.957, 0.42, null),
+    pbo_basis: "cpcv",
     is_options_selling: false,
     stress_gate_passed: true,
     report_date: "2026-07-02",
@@ -6076,6 +6112,7 @@ const STRATEGY_HEALTH_ROWS: StrategyHealthRow[] = [
     // loosened to force a green badge.
     deployable: false,
     gates: healthGates(0.41, 0.72, 0.63, 0.34),
+    pbo_basis: "cpcv",
     is_options_selling: false,
     stress_gate_passed: true,
     report_date: "2026-06-20",
@@ -6091,6 +6128,7 @@ const STRATEGY_HEALTH_ROWS: StrategyHealthRow[] = [
     strategy_id: null,
     deployable: null,
     gates: [],
+    pbo_basis: null,
     is_options_selling: null,
     stress_gate_passed: null,
     report_date: null,
@@ -6106,6 +6144,7 @@ const STRATEGY_HEALTH_ROWS: StrategyHealthRow[] = [
     strategy_id: "forecast_direction_arima_hw",
     deployable: null,
     gates: [],
+    pbo_basis: null,
     is_options_selling: null,
     stress_gate_passed: null,
     report_date: null,
@@ -6127,6 +6166,7 @@ const VALIDATION_TREND_SNAPSHOT: ValidationTrendSnapshot = {
       strategy_id: "cross_sectional_momentum",
       deployable: true,
       pbo: 0.22,
+      pbo_basis: "cpcv",
       dsr: 0.961,
       sharpe: 0.78,
       max_drawdown: 0.18,
@@ -6138,12 +6178,27 @@ const VALIDATION_TREND_SNAPSHOT: ValidationTrendSnapshot = {
       strategy_id: "garch_vol_target",
       deployable: false,
       pbo: 0.62,
+      pbo_basis: "cpcv",
       dsr: 0.958,
       sharpe: 0.44,
       max_drawdown: 0.34,
       is_options_selling: false,
       stress_gate_passed: true,
       report_date: "2026-07-08",
+    },
+    {
+      // One-trial adapter: PBO 0.0 is the gate's convention, not a
+      // measurement (pbo_basis "single_trial" -> "— (single trial)").
+      strategy_id: "macd_trend",
+      deployable: true,
+      pbo: 0.0,
+      pbo_basis: "single_trial",
+      dsr: 1.0,
+      sharpe: 1.01,
+      max_drawdown: 0.21,
+      is_options_selling: false,
+      stress_gate_passed: true,
+      report_date: "2026-07-10",
     },
     {
       strategy_id: "multifactor_lowvol_size",
@@ -6153,6 +6208,7 @@ const VALIDATION_TREND_SNAPSHOT: ValidationTrendSnapshot = {
       // this section's whole reason for existing.
       deployable: false,
       pbo: 0.28,
+      pbo_basis: "cpcv",
       dsr: 0.93,
       sharpe: 0.61,
       max_drawdown: 0.22,
@@ -6164,6 +6220,7 @@ const VALIDATION_TREND_SNAPSHOT: ValidationTrendSnapshot = {
       strategy_id: "short_vol_condor_pit",
       deployable: false,
       pbo: 0.11,
+      pbo_basis: "cpcv",
       dsr: 0.981,
       sharpe: 1.34,
       max_drawdown: 0.09,
@@ -6175,6 +6232,7 @@ const VALIDATION_TREND_SNAPSHOT: ValidationTrendSnapshot = {
       strategy_id: "timeseries_momentum",
       deployable: true,
       pbo: 0.31,
+      pbo_basis: "cpcv",
       dsr: 0.972,
       sharpe: 1.12,
       max_drawdown: 0.19,
@@ -6189,6 +6247,7 @@ const VALIDATION_TREND_SNAPSHOT: ValidationTrendSnapshot = {
       {
         report_date: "2026-05-04",
         pbo: 0.34,
+        pbo_basis: "cpcv",
         dsr: 0.951,
         sharpe: 0.94,
         max_drawdown: 0.21,
@@ -6197,6 +6256,7 @@ const VALIDATION_TREND_SNAPSHOT: ValidationTrendSnapshot = {
       {
         report_date: "2026-06-01",
         pbo: 0.24,
+        pbo_basis: "cpcv",
         dsr: 0.964,
         sharpe: 1.03,
         max_drawdown: 0.2,
@@ -6205,6 +6265,7 @@ const VALIDATION_TREND_SNAPSHOT: ValidationTrendSnapshot = {
       {
         report_date: "2026-07-06",
         pbo: 0.31,
+        pbo_basis: "cpcv",
         dsr: 0.972,
         sharpe: 1.12,
         max_drawdown: 0.19,
@@ -6215,6 +6276,7 @@ const VALIDATION_TREND_SNAPSHOT: ValidationTrendSnapshot = {
       {
         report_date: "2026-06-10",
         pbo: 0.41,
+        pbo_basis: "cpcv",
         dsr: 0.89,
         sharpe: 0.42,
         max_drawdown: 0.27,
@@ -6223,6 +6285,7 @@ const VALIDATION_TREND_SNAPSHOT: ValidationTrendSnapshot = {
       {
         report_date: "2026-06-28",
         pbo: 0.33,
+        pbo_basis: "cpcv",
         dsr: 0.91,
         sharpe: 0.52,
         max_drawdown: 0.24,
@@ -6231,6 +6294,7 @@ const VALIDATION_TREND_SNAPSHOT: ValidationTrendSnapshot = {
       {
         report_date: "2026-07-14",
         pbo: 0.28,
+        pbo_basis: "cpcv",
         dsr: 0.93,
         sharpe: 0.61,
         max_drawdown: 0.22,
@@ -12636,6 +12700,7 @@ export const mockApi = {
           sharpe: 1.12,
           max_drawdown: 0.19,
           pbo: 0.31,
+          pbo_basis: "cpcv",
           dsr: 1.8,
           deployable: true,
           reason: null,
@@ -12671,6 +12736,7 @@ export const mockApi = {
           sharpe: null,
           max_drawdown: null,
           pbo: null,
+          pbo_basis: null,
           dsr: null,
           deployable: null,
           reason: "retired options pilot (options desk removed 2026-09)",
@@ -12706,6 +12772,7 @@ export const mockApi = {
           sharpe: 1.5,
           max_drawdown: 0.1,
           pbo: 0.1,
+          pbo_basis: "cpcv",
           dsr: 2.0,
           deployable: true,
           reason: null,
@@ -12740,6 +12807,7 @@ export const mockApi = {
           sharpe: null,
           max_drawdown: null,
           pbo: null,
+          pbo_basis: null,
           dsr: null,
           deployable: null,
           reason: "non-pilot bucket",
@@ -12774,11 +12842,14 @@ export const mockApi = {
         predicted: {
           sharpe: 2.1,
           max_drawdown: 0.05,
-          pbo: 0.15,
-          dsr: 2.5,
+          // One-trial adapter: PBO 0.0 is the gate's convention, not a
+          // measurement -> rendered "— (single trial)".
+          pbo: 0.0,
+          pbo_basis: "single_trial",
+          dsr: 1.0,
           deployable: true,
           reason: null,
-          n_trials: 800,
+          n_trials: 1,
           is_options_selling: false,
           stress_gate_passed: null,
           report_date: new Date().toISOString(),
@@ -12805,7 +12876,7 @@ export const mockApi = {
         category: "Other",
         is_pilot: false,
         predicted: {
-          sharpe: null, max_drawdown: null, pbo: null, dsr: null, deployable: null,
+          sharpe: null, max_drawdown: null, pbo: null, pbo_basis: null, dsr: null, deployable: null,
           reason: "non-pilot bucket", n_trials: null, is_options_selling: null,
           stress_gate_passed: null, report_date: null,
         },

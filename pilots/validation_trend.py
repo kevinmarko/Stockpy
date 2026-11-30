@@ -86,6 +86,7 @@ from typing import Any, Dict, List, Optional
 
 from settings import settings
 from scripts.snapshot_diff import list_rotated_snapshots, load_snapshot
+from validation.pbo_basis import pbo_basis_of
 
 logger = logging.getLogger(__name__)
 
@@ -239,6 +240,8 @@ def _clean_snapshot_row(s: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         "strategy_id": sid,
         "deployable": _clean_bool(s.get("deployable")),
         "pbo": _clean_float(s.get("pbo")),
+        # "single_trial": the pbo above is the 0.0 convention, not a measurement.
+        "pbo_basis": pbo_basis_of(s),
         "dsr": _clean_float(s.get("dsr")),
         "sharpe": _clean_float(s.get("sharpe")),
         "max_drawdown": _clean_float(s.get("max_drawdown")),
@@ -320,6 +323,7 @@ def _trend_point(r: Dict[str, Any]) -> Dict[str, Any]:
     return {
         "report_date": _clean_str(r.get("report_date")),
         "pbo": _clean_float(r.get("pbo")),
+        "pbo_basis": pbo_basis_of(r),
         "dsr": _clean_float(r.get("dsr")),
         "sharpe": _clean_float(r.get("sharpe")),
         "max_drawdown": _clean_float(r.get("max_drawdown")),

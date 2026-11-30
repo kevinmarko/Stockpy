@@ -37,6 +37,7 @@ from sqlalchemy import Boolean, Column, DateTime, Float, Integer, String, Text
 from sqlalchemy.orm import declarative_base, sessionmaker
 
 from db_config import create_db_engine, resolve_database_url, session_scope
+from validation.pbo_basis import pbo_basis_of
 
 logger = logging.getLogger(__name__)
 
@@ -205,4 +206,6 @@ def _row_to_dict(row: ValidationRun) -> Dict[str, Any]:
                 d.update(full)
         except (TypeError, ValueError) as exc:
             logger.debug("ValidationHistoryStore: corrupt summary_json for row %s: %s", row.id, exc)
+    # Derived for rows written before summaries carried it (None = unknown).
+    d["pbo_basis"] = pbo_basis_of(d)
     return d

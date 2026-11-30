@@ -119,10 +119,21 @@ export type PilotCategory =
  * (`false`). Treat both as "not deployable" for display; don't conflate them
  * with a strict `=== false` check.
  */
+/**
+ * What a recorded PBO is based on (validation/pbo_basis.py). `"single_trial"`:
+ * one trial (n_trials <= 1), so the PBO is the documented 0.0 convention — it
+ * still passes the PBO gate, but it is NOT a measurement; render
+ * "— (single trial)" (`format.ts::fmtPbo`), never 0.00. `"cpcv"`: a real CPCV
+ * rank statistic. `null`/absent: the trial count is unknown (an older record).
+ */
+export type PboBasis = "single_trial" | "cpcv";
+
 export interface Headline {
   sharpe: number | null;
   dsr: number | null;
   pbo: number | null;
+  /** See `PboBasis`. Absent/null = unknown. */
+  pbo_basis?: PboBasis | null;
   max_drawdown: number | null; // fraction, e.g. 0.18 = 18%
   deployable: boolean | null;
   stress_gate_passed?: boolean | null;
@@ -1716,6 +1727,8 @@ export interface DynamicWeightsGate {
   /** True when the verdict is from a proxy strategy, not the module itself. */
   proxy: boolean | null;
   pbo: number | null;
+  /** See `PboBasis`. Absent/null = unknown. */
+  pbo_basis?: PboBasis | null;
   dsr: number | null;
   sharpe: number | null;
   max_drawdown: number | null;
@@ -2039,6 +2052,8 @@ export interface StrategyHealthGate {
 export interface StrategyHealthTrendPoint {
   report_date: string | null;
   pbo: number | null;
+  /** See `PboBasis`. Absent/null = unknown. */
+  pbo_basis?: PboBasis | null;
   dsr: number | null;
   sharpe: number | null;
   max_drawdown: number | null;
@@ -2061,6 +2076,11 @@ export interface StrategyHealthRow {
   strategy_id: string | null;
   deployable: boolean | null;
   gates: StrategyHealthGate[];
+  /**
+   * Basis of the `pbo` gate's value (see `PboBasis`): "single_trial" means
+   * that gate passes on the 0.0 convention, not a measurement.
+   */
+  pbo_basis?: PboBasis | null;
   is_options_selling: boolean | null;
   stress_gate_passed: boolean | null;
   report_date: string | null;
@@ -2086,6 +2106,8 @@ export interface ValidationTrendStrategyRow {
   strategy_id: string;
   deployable: boolean | null;
   pbo: number | null;
+  /** See `PboBasis`. Absent/null = unknown. */
+  pbo_basis?: PboBasis | null;
   dsr: number | null;
   sharpe: number | null;
   max_drawdown: number | null;
@@ -2097,6 +2119,8 @@ export interface ValidationTrendStrategyRow {
 export interface ValidationTrendPoint {
   report_date: string | null;
   pbo: number | null;
+  /** See `PboBasis`. Absent/null = unknown. */
+  pbo_basis?: PboBasis | null;
   dsr: number | null;
   sharpe: number | null;
   max_drawdown: number | null;
@@ -4909,6 +4933,8 @@ export interface StrategyReportCardPredicted {
   sharpe: number | null;
   max_drawdown: number | null;
   pbo: number | null;
+  /** See `PboBasis`. Absent/null = unknown. */
+  pbo_basis?: PboBasis | null;
   dsr: number | null;
   deployable: boolean | null;
   reason: string | null;

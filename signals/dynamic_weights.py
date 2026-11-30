@@ -642,6 +642,15 @@ def gate_evidence(
     return out
 
 
+def _pbo_basis_of(row: Mapping[str, Any]) -> Optional[str]:
+    try:
+        from validation.pbo_basis import pbo_basis_of
+
+        return pbo_basis_of(row)
+    except Exception:  # noqa: BLE001 - a display label, never fatal
+        return None
+
+
 def _gate_record(verdict, sid, proxy, row, source, note) -> Dict[str, Any]:
     row = row or {}
     run_date = row.get("report_date") or row.get("recorded_at")
@@ -650,6 +659,9 @@ def _gate_record(verdict, sid, proxy, row, source, note) -> Dict[str, Any]:
         "strategy_id": sid,
         "proxy": bool(proxy),
         "pbo": _finite(row.get("pbo")),
+        # Display label only (never read by the gate factor): "single_trial"
+        # means that pbo is the 0.0 convention, not a measurement.
+        "pbo_basis": _pbo_basis_of(row),
         "dsr": _finite(row.get("dsr")),
         "sharpe": _finite(row.get("sharpe")),
         "max_drawdown": _finite(row.get("max_drawdown")),
@@ -1237,6 +1249,7 @@ def _compute_state(closes, *, today, now, base, off, prev, panel_loader, gate_lo
             "gate": None if rec["pinned"] and m in PINNED_MODULES else {
                 "verdict": g.get("verdict"), "strategy_id": g.get("strategy_id"),
                 "proxy": bool(g.get("proxy")), "pbo": _round(_finite(g.get("pbo"))),
+                "pbo_basis": g.get("pbo_basis"),
                 "dsr": _round(_finite(g.get("dsr"))), "sharpe": _round(_finite(g.get("sharpe"))),
                 "max_drawdown": _round(_finite(g.get("max_drawdown"))), "run_date": g.get("run_date"),
                 "source": g.get("source"), "factor": _round(rec["gate_factor"]),

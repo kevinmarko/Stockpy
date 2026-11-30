@@ -119,7 +119,7 @@ def test_pilots_list_headline_null_when_no_backtest(monkeypatch):
     # cross-sectional-momentum has validation_strategy_id=None -> honest nulls.
     csm = next(p for p in data if p["id"] == "cross-sectional-momentum")
     assert csm["headline"] == {
-        "sharpe": None, "dsr": None, "pbo": None,
+        "sharpe": None, "dsr": None, "pbo": None, "pbo_basis": None,
         "max_drawdown": None, "deployable": None,
     }
 
@@ -4140,6 +4140,8 @@ class TestStrategyValidationTrend:
             "strategy_id": "multifactor_lowvol_size",
             "deployable": False,
             "pbo": 0.28,
+            # Fixture n_trials 12: a measured CPCV PBO (validation/pbo_basis.py).
+            "pbo_basis": "cpcv",
             "dsr": 0.93,
             "sharpe": 0.61,
             "max_drawdown": 0.22,
