@@ -874,6 +874,14 @@ async def run_forward_tests(
                     # |held| == target its (strategy, symbol, side, qty) equal
                     # the close's, and the shared id would dedup it away.
                     coid_ts = now + timedelta(seconds=60) if (not o.closing and flipped) else now
+                    # Re-checked after the awaited session / exit-bid reads,
+                    # right before submission: a cycle abandoned during them
+                    # places nothing more.
+                    if may_persist is not None and not may_persist():
+                        results.setdefault(o.strategy_id, []).append(
+                            {"side": o.side, "qty": o.qty, "status": "skipped",
+                             "error": "cycle abandoned"})
+                        continue
                     res = await om.submit_order_with_idempotency(
                         intent, timestamp=coid_ts, risk_context=ctx)
                     results.setdefault(o.strategy_id, []).append(

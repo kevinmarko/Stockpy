@@ -185,3 +185,62 @@ def test_trade_quality_panel_turn_on_values_are_the_shipped_defaults():
             assert proposed == 5, key
             continue
         assert Settings.model_fields[key].default == proposed, key
+
+
+# ---------------------------------------------------------------------------
+# Opus API audit f0716 (2026-11-30): a /settings/* .env write also rewrites a
+# stored runtime-flags override of the same key (CLAUDE.md: precedence is
+# shell env > store > .env, so a stale stored value silently wins). Before,
+# only a key live-applied "immediately" touched the store.
+# ---------------------------------------------------------------------------
+_SYNC_KEY = "PAPER_PIPELINE_ATR_STOP_MULTIPLE"
+
+
+def _write_not_live(values, monkeypatch):
+    """The PUT path with .env mocked and the live apply reporting the key as
+    NOT applied immediately (not live-safe, env-pinned, or refused)."""
+    monkeypatch.setattr(pilots_api.env_io, "write_many_atomic", lambda *a, **k: None)
+    monkeypatch.setattr(
+        pilots_api, "_apply_live_overrides",
+        lambda to_write, actor=None: {k: "next_daemon_restart" for k in to_write},
+    )
+    return pilots_api._validate_and_write_payload(
+        values, pilots_api._FEATURE_FLAGS_INDEX, confirm={k: k for k in values}
+    )
+
+
+def test_env_write_rewrites_an_existing_store_override(monkeypatch):
+    import runtime_flags
+    import runtime_flags_writer
+
+    planted = runtime_flags_writer.write_override(_SYNC_KEY, 2.0, actor="test")
+    assert planted.ok, planted.reason
+    result = _write_not_live({_SYNC_KEY: 3.0}, monkeypatch)
+    flags, error = runtime_flags.load_store()
+    assert error is None
+    assert flags[_SYNC_KEY] == 3.0
+    assert result["store_conflict"] is None
+
+
+def test_env_write_without_a_store_override_leaves_the_store_alone(monkeypatch):
+    import runtime_flags
+
+    result = _write_not_live({_SYNC_KEY: 3.0}, monkeypatch)
+    flags, _error = runtime_flags.load_store()
+    assert _SYNC_KEY not in flags
+    assert result["store_conflict"] is None
+
+
+def test_store_override_that_cannot_be_rewritten_is_reported(monkeypatch):
+    import runtime_flags_writer
+
+    monkeypatch.setattr(
+        runtime_flags_writer, "sync_override_after_env_write",
+        lambda key, value, actor="", path=None: runtime_flags_writer.WriteResult(
+            key=key, ok=False, reason="refused for the test"),
+    )
+    result = _write_not_live({_SYNC_KEY: 3.0}, monkeypatch)
+    conflict = result["store_conflict"]
+    assert conflict["keys"] == [_SYNC_KEY]
+    assert conflict["reasons"][_SYNC_KEY] == "refused for the test"
+    assert "store" in result["note"].lower()

@@ -1764,3 +1764,21 @@ def test_the_rate_wait_is_bounded_by_the_deadline(paper_env):
     # Deferred legs still count as attempted in the coverage row.
     rows = {r["strategy_id"]: r for r in _cycle_rows(paper_env)}
     assert rows[sid("A")]["attempted"] == len(LIVE_TAKEN)
+
+
+def test_cycle_abandoned_during_rate_wait_places_nothing(paper_env):
+    """Opus API audit f0643 (2026-11-30): the abandon gate is re-checked after
+    the rate-limit wait, right before submission. Before, ``_send`` checked
+    nothing after the wait, so a cycle abandoned during it still traded."""
+    state = {"live": True}
+
+    class _AbandoningPacer:
+        async def wait_for_slot(self):
+            state["live"] = False
+
+    broker = _FakeBroker(PRICES)
+    report = _run(broker, pacer=_AbandoningPacer(), may_persist=lambda: state["live"])
+    assert broker.submitted == []
+    orders = [o for s in report.sleeves for o in s["orders"]]
+    assert orders and all(o["status"] == "skipped" for o in orders)
+    assert all(o["error"] == ras.SKIP_ABANDONED for o in orders)

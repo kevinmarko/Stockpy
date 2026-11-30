@@ -3628,6 +3628,9 @@ function applyTunablesGeneric(
     restart_required: pending.length > 0,
     restart_endpoint: "POST /daemon/restart",
     note,
+    // The mock store never holds a runtime-flags override, so a write can
+    // never be shadowed by one here.
+    store_conflict: null,
   };
 }
 
@@ -5338,6 +5341,9 @@ function applySettingsReference(
     restart_required: pending.length > 0,
     restart_endpoint: "POST /daemon/restart",
     note,
+    // The mock store never holds a runtime-flags override, so a write can
+    // never be shadowed by one here.
+    store_conflict: null,
   };
 }
 

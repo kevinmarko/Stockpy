@@ -771,3 +771,50 @@ def test_main_pipeline_risk_context_excludes_module_sleeves():
     assert [p.strategy_id for p in main_pipeline_risk_positions(book)] == ["main_pipeline", "Manual Trade"]
     own = "own_pos = [p for p in open_pos if p.strategy_id == PIPELINE_STRATEGY_ID]"
     assert own in src
+
+
+# ---------------------------------------------------------------------------
+# Opus API audit f0643 (2026-11-30): the abandon / deadline gate is re-checked
+# AFTER the rate-limit wait (up to a minute), right before submission. Before,
+# it ran only before the wait, so a cycle abandoned (or out of time) during it
+# still placed the paper order.
+# ---------------------------------------------------------------------------
+class _AbandoningPacer:
+    """The cycle is abandoned while the order waits for its rate slot."""
+
+    def __init__(self, state):
+        self.state = state
+
+    async def wait_for_slot(self):
+        self.state["live"] = False
+
+
+class _ClockJumpPacer:
+    """The step deadline runs out while the order waits for its rate slot."""
+
+    def __init__(self, clock_state):
+        self.clock_state = clock_state
+
+    async def wait_for_slot(self):
+        self.clock_state["t"] += 1000.0
+
+
+def test_cycle_abandoned_during_rate_wait_places_nothing(paper_env):
+    broker = _FakeBroker(QUOTES)
+    state = {"live": True}
+    report = _run(broker, pacer=_AbandoningPacer(state), may_persist=lambda: state["live"])
+    assert broker.submitted == []
+    statuses = [r["status"] for s in report.sleeves for r in s["orders"]]
+    errors = {r["error"] for s in report.sleeves for r in s["orders"]}
+    assert statuses and set(statuses) == {"skipped"}
+    assert errors == {"cycle abandoned"}
+
+
+def test_deadline_passed_during_rate_wait_defers_the_order(paper_env):
+    broker = _FakeBroker(QUOTES)
+    clk = {"t": 0.0}
+    report = _run(broker, pacer=_ClockJumpPacer(clk), clock=lambda: clk["t"], deadline_s=500.0)
+    assert broker.submitted == []
+    statuses = {r["status"] for s in report.sleeves for r in s["orders"]}
+    assert statuses == {"deferred"}
+    assert report.deferred >= 1

@@ -4,6 +4,8 @@ tests/test_order_sizing.py
 Tests for pilots/order_sizing.py sizing calculations and safe cash presets.
 """
 
+import pytest
+
 from pilots.order_sizing import (
     calculate_stock_sizing,
     calculate_option_sizing,
@@ -78,3 +80,19 @@ def test_calculate_multi_leg_option_sizing():
     # Insufficient budget: $100 budget on $200 contract -> 0 contracts
     assert calculate_multi_leg_option_sizing(100.0, 2.00) == 0
 
+
+
+@pytest.mark.parametrize("total,cash,pct", [
+    (float("nan"), 10000.0, 1.0),
+    (500.0, float("nan"), 1.0),
+    (500.0, 10000.0, float("nan")),
+    (float("inf"), 10000.0, 1.0),
+    (500.0, float("inf"), 1.0),
+    (500.0, 10000.0, float("inf")),
+])
+def test_validate_order_sizing_nonfinite_inputs_fail_closed(total, cash, pct):
+    """Opus API audit f0792 (2026-11-30): every ordered comparison with NaN is
+    False, so a NaN total, cash or cap used to fall through to (True, None)."""
+    valid, err = validate_order_sizing(total, cash, max_position_pct=pct)
+    assert valid is False
+    assert err is not None and "unavailable" in err

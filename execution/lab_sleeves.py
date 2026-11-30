@@ -588,6 +588,15 @@ async def run_lab_sleeves(
                 }
                 try:
                     await pacer.wait_for_slot()
+                    # Re-checked after the rate wait (up to a minute): it can
+                    # outlast the step or the cycle.
+                    if not _may_persist():
+                        rec["status"] = "skipped: cycle abandoned"
+                        continue
+                    if clock() - t0 > deadline_s:
+                        report.deferred += 1
+                        rec["status"] = "deferred: step deadline"
+                        continue
                     ts = now + timedelta(seconds=max(0.0, clock() - t0))
                     risk_ctx = RiskContext(
                         macro=macro_dto, open_positions=list(held_pos.values()), account=account,

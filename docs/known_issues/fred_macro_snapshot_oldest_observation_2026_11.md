@@ -105,7 +105,11 @@ write-up (`fred_limit_one_oldest_observation_2026_11.md`) was folded in here and
   threw all four real readings away (only VIX had its own sub-fallback). Now each series is read on
   its own. A series that errors, has no finite value, or is stale costs only its own key: FMP for
   T10Y2Y / UNRATE when `FMP_MACRO_ENABLED`, else its `_MACRO_HARDCODED_FALLBACK` placeholder,
-  reported fabricated with as-of None. The other keys keep their real, dated readings. An UNRATE
+  reported fabricated with as-of None. The other keys keep their real, dated readings.
+  (2026-11-30, Opus API audit f0036: the FMP fallback is held to the same
+  `FRED_MAX_OBSERVATION_AGE_DAYS` bound, on its newest dated row; before, any row in its 45-day
+  request window counted as current, so a weeks-old T10Y2Y could clear the kill switch's
+  data-unavailable check. A stale FMP row leaves the key fabricated.) An UNRATE
   gap (not a kill-switch input) no longer forces the kill switch on. A total outage still gives
   exactly the old all-placeholder result.
 - **`MacroRawSnapshot`.** `DataEngine.fetch_macro_raw_snapshot()` returns a frozen

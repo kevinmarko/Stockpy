@@ -100,3 +100,64 @@ def test_portfolio_vol_target_zero_positions_returns_zero():
     scaled = portfolio_vol_target(positions, cov, target_vol=0.10, max_leverage=2.0)
     assert scaled["A"] == 0.0
     assert scaled["B"] == 0.0
+
+
+# ---------------------------------------------------------------------------
+# Opus API audit f0190 / f0191 (2026-11-30): undefined portfolio risk never
+# sizes at max_leverage. Before, a NaN covariance entry or weight (NaN
+# variance), a materially negative w' Sigma w (non-PSD estimate), or a NaN
+# target_vol / max_leverage all scaled every position to the leverage cap.
+# ---------------------------------------------------------------------------
+
+_COV2 = pd.DataFrame([[0.04, 0.01], [0.01, 0.04]], index=["A", "B"], columns=["A", "B"])
+
+
+def _all_nan(d):
+    return all(math.isnan(v) for v in d.values())
+
+
+def test_portfolio_vol_target_nan_covariance_is_undefined_not_levered():
+    cov = _COV2.copy()
+    cov.loc["A", "B"] = float("nan")
+    out = portfolio_vol_target({"A": 0.5, "B": 0.5}, cov, target_vol=0.10, max_leverage=2.0)
+    assert _all_nan(out)
+
+
+def test_portfolio_vol_target_nan_weight_is_undefined_not_levered():
+    out = portfolio_vol_target({"A": float("nan"), "B": 0.5}, _COV2, target_vol=0.10, max_leverage=2.0)
+    assert _all_nan(out)
+
+
+def test_portfolio_vol_target_non_psd_is_undefined_not_levered():
+    non_psd = pd.DataFrame([[0.04, 0.10], [0.10, 0.04]], index=["A", "B"], columns=["A", "B"])
+    out = portfolio_vol_target({"A": 1.0, "B": -1.0}, non_psd, target_vol=0.10, max_leverage=2.0)
+    assert _all_nan(out)
+
+
+def test_portfolio_vol_target_missing_symbol_stays_zero_when_risk_undefined():
+    cov = _COV2.copy()
+    cov.loc["A", "A"] = float("nan")
+    out = portfolio_vol_target({"A": 0.5, "B": 0.5, "C": 0.5}, cov, target_vol=0.10, max_leverage=2.0)
+    assert math.isnan(out["A"]) and math.isnan(out["B"])
+    assert out["C"] == 0.0
+
+
+@pytest.mark.parametrize("target_vol,max_leverage", [
+    (float("nan"), 2.0), (0.10, float("nan")), (float("inf"), 2.0), (0.10, -1.0),
+])
+def test_portfolio_vol_target_unusable_parameters_are_undefined(target_vol, max_leverage):
+    out = portfolio_vol_target({"A": 0.5, "B": 0.5}, _COV2,
+                               target_vol=target_vol, max_leverage=max_leverage)
+    assert _all_nan(out)
+
+
+def test_portfolio_vol_target_finite_paths_unchanged():
+    # Same numbers as before the guard: PSD scaling, infinite-cap scaling,
+    # and the documented zero-vol saturation (no observed risk at all).
+    out = portfolio_vol_target({"A": 0.6, "B": 0.6}, _COV2, target_vol=0.10, max_leverage=2.0)
+    assert out["A"] == 0.6 * (0.10 / math.sqrt(0.036))
+    out_inf = portfolio_vol_target({"A": 0.1, "B": 0.1}, _COV2, target_vol=0.10,
+                                   max_leverage=float("inf"))
+    assert out_inf["A"] == 0.1 * (0.10 / math.sqrt(0.01 * 0.1))
+    zero_cov = pd.DataFrame(0.0, index=["A", "B"], columns=["A", "B"])
+    assert portfolio_vol_target({"A": 0.4, "B": 0.4}, zero_cov, 0.10, 2.0) == {"A": 0.8, "B": 0.8}

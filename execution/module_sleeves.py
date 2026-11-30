@@ -924,6 +924,16 @@ async def run_module_sleeves(
                         "decision_rationale": f"module sleeve {o.strategy_id}: {what}"[:500],
                     }
                 await pacer.wait_for_slot()
+                # Re-checked after the last await before submission: the
+                # rate wait (up to a minute) and the fresh exit-bid read can
+                # outlast the step or the cycle.
+                if not _may_persist():
+                    _note(o, "skipped", "cycle abandoned")
+                    continue
+                if clock() - t0 > deadline_s:
+                    report.deferred += 1
+                    _note(o, "deferred", "step deadline: retried next cycle")
+                    continue
                 ts = now + timedelta(seconds=max(0.0, clock() - t0))
                 risk_ctx = RiskContext(
                     macro=macro_dto,

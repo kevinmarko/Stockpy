@@ -197,26 +197,54 @@ def test_concurrent_submissions_of_same_intent_reach_broker_once():
     assert r2.status == OrderStatus.ACCEPTED
 
 
-def test_risk_gate_configured_without_context_logs_warning(caplog):
+def test_risk_gate_configured_without_context_fails_closed(caplog):
     """A risk gate configured on OrderManager but no risk_context supplied to
-    a given call silently skips ALL pre-trade checks -- this must log a
-    WARNING so the bypass is visible (Finding 5)."""
+    a call used to skip ALL pre-trade checks and submit anyway (only a
+    WARNING). Opus API audit f0571 (2026-11-30): it now fails closed -- an
+    ERROR result naming ``missing_context``, no broker call, and the coid is
+    NOT registered, so a later call that does pass a context can still submit.
+    """
     import logging
-    from execution.risk_gate import PreTradeRiskGate
+    from execution.risk_gate import PreTradeRiskGate, RiskContext
+
+    class _PassingGate(PreTradeRiskGate):
+        def run_all(self, intent, context, *, skip=()):
+            return True, []
 
     broker = MockBroker()
-    om = OrderManager(broker, dry_run=False, risk_gate=PreTradeRiskGate())
+    om = OrderManager(broker, dry_run=False, risk_gate=_PassingGate())
 
     with caplog.at_level(logging.WARNING, logger="execution.order_manager"):
         result = asyncio.run(
             om.submit_order_with_idempotency(_intent("AAPL"), timestamp=_FIXED_TS)
         )
 
-    assert result.status == OrderStatus.ACCEPTED  # gate is skipped, not enforced
-    warnings = [r.message for r in caplog.records if r.levelno == logging.WARNING]
-    assert any("risk_context" in msg.lower() or "risk gate" in msg.lower() for msg in warnings), (
-        f"Expected a WARNING about the skipped risk gate, got: {warnings}"
+    assert result.status == OrderStatus.ERROR
+    assert result.error_message.startswith("PRE-TRADE GATE [missing_context]")
+    assert broker.submitted == []
+    assert result.client_order_id not in om._submitted
+    errors = [r.message for r in caplog.records if r.levelno >= logging.WARNING]
+    assert any("risk_context" in msg.lower() for msg in errors), errors
+
+    # Not registered: the same order with a context goes through.
+    ok = asyncio.run(
+        om.submit_order_with_idempotency(
+            _intent("AAPL"), timestamp=_FIXED_TS, risk_context=RiskContext()
+        )
     )
+    assert ok.status == OrderStatus.ACCEPTED
+    assert len(broker.submitted) == 1
+
+
+def test_no_risk_gate_without_context_still_submits():
+    """The gate-less path (risk_gate=None) is unchanged: no context needed."""
+    broker = MockBroker()
+    om = OrderManager(broker, dry_run=False)
+    result = asyncio.run(
+        om.submit_order_with_idempotency(_intent("AAPL"), timestamp=_FIXED_TS)
+    )
+    assert result.status == OrderStatus.ACCEPTED
+    assert len(broker.submitted) == 1
 
 
 def test_risk_gate_configured_with_context_logs_no_warning(caplog):

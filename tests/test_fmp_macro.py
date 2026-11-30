@@ -27,6 +27,7 @@ All offline. Mocking follows this repo's convention:
 from __future__ import annotations
 
 import logging
+from datetime import datetime, timezone
 from unittest.mock import MagicMock, patch
 
 import pandas as pd
@@ -242,6 +243,15 @@ class _OrderFaithfulFred:
         return series
 
 
+def _pin_now_after_fixed_payload_dates(monkeypatch):
+    """The FMP payloads below are dated 2026-07; the fallback now applies
+    FRED_MAX_OBSERVATION_AGE_DAYS (Opus API audit f0036), so pin "now" to the
+    day after the newest one instead of letting the test age out."""
+    import data_engine as _de
+
+    monkeypatch.setattr(_de, "_utc_now", lambda: datetime(2026, 7, 16, 15, 0, tzinfo=timezone.utc))
+
+
 class TestFetchMacroRawFmpWiring:
     def _engine(self):
         # fred_api_key=None -> self.fred is None -> FRED "fails" immediately,
@@ -260,6 +270,7 @@ class TestFetchMacroRawFmpWiring:
 
     def test_flag_on_fmp_serves_t10y2y_and_unrate_only(self, monkeypatch, api_key):
         monkeypatch.setattr(settings, "FMP_MACRO_ENABLED", True)
+        _pin_now_after_fixed_payload_dates(monkeypatch)
 
         treasury_payload = [{"date": "2026-07-15", "year2": 4.0, "year10": 4.55}]
         unrate_payload = [{"name": "unemploymentRate", "date": "2026-06-01", "value": 4.2}]
@@ -363,6 +374,7 @@ class TestFetchMacroRawFabricatedKeys:
         treasury_payload = [{"date": "2026-07-15", "year2": 4.0, "year10": 4.55}]
         unrate_payload = [{"name": "unemploymentRate", "date": "2026-06-01", "value": 4.2}]
         engine = self._engine()
+        _pin_now_after_fixed_payload_dates(monkeypatch)
 
         with patch(
             "data.fmp_client.requests.get",
@@ -438,3 +450,54 @@ class TestFetchMacroRawFabricatedKeys:
 
         engine = MockDataEngine()
         assert engine.last_macro_raw_fabricated_keys == frozenset()
+
+
+# ---------------------------------------------------------------------------
+# Opus API audit f0036 (2026-11-30): the FMP fallback applies the same
+# staleness bound as FRED. Before, any row in the 45-day request window (and
+# an undated row) counted as a real reading, so the macro kill switch could
+# trust a T10Y2Y weeks old.
+# ---------------------------------------------------------------------------
+class TestFmpMacroFallbackStaleness:
+    _NOW = datetime(2026, 7, 16, 15, 0, tzinfo=timezone.utc)
+
+
+    def _detailed(self, monkeypatch, treasury_payload, unrate_payload):
+        import data_engine as _de
+
+        monkeypatch.setattr(settings, "FMP_MACRO_ENABLED", True)
+        monkeypatch.setattr(_de, "_utc_now", lambda: self._NOW)
+        engine = DataEngine(fred_api_key=None)
+        with patch(
+            "data.fmp_client.requests.get",
+            side_effect=[_resp(200, treasury_payload), _resp(200, unrate_payload)],
+        ):
+            return engine.fetch_macro_raw_detailed()
+
+    def test_stale_treasury_row_stays_fabricated(self, monkeypatch, api_key):
+        # 2026-06-20 is 26 days before "now": past T10Y2Y's 10-day bound.
+        treasury = [{"date": "2026-06-20", "year2": 4.0, "year10": 4.55}]
+        unrate = [{"name": "unemploymentRate", "date": "2026-06-01", "value": 4.2}]
+        result, fabricated = self._detailed(monkeypatch, treasury, unrate)
+        assert "T10Y2Y" in fabricated
+        assert result["T10Y2Y"] == _HARDCODED_FALLBACK["T10Y2Y"]
+        # UNRATE (100-day bound) is current and still served.
+        assert "UNRATE" not in fabricated
+        assert result["UNRATE"] == pytest.approx(4.2)
+
+    def test_current_treasury_row_is_served(self, monkeypatch, api_key):
+        treasury = [{"date": "2026-07-15", "year2": 4.0, "year10": 4.55}]
+        unrate = [{"name": "unemploymentRate", "date": "2026-06-01", "value": 4.2}]
+        result, fabricated = self._detailed(monkeypatch, treasury, unrate)
+        assert "T10Y2Y" not in fabricated
+        assert result["T10Y2Y"] == pytest.approx(0.55)
+
+    def test_newest_row_by_date_is_used(self, monkeypatch, api_key):
+        # fetch_treasury_curve sorts ascending; the newest row (07-15) wins.
+        treasury = [
+            {"date": "2026-07-15", "year2": 4.0, "year10": 4.55},
+            {"date": "2026-06-20", "year2": 4.0, "year10": 4.90},
+        ]
+        unrate = [{"name": "unemploymentRate", "date": "2026-06-01", "value": 4.2}]
+        result, fabricated = self._detailed(monkeypatch, treasury, unrate)
+        assert result["T10Y2Y"] == pytest.approx(0.55)

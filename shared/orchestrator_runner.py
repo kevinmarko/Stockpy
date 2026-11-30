@@ -323,10 +323,16 @@ def launch_orchestrator(dry_run: bool = False) -> RunHandle:
     spawning a second, parallel pipeline cycle; an in-flight run that is
     verifiably not a full cycle (a ``data``/``metrics`` sub-run) raises
     ``RuntimeError`` rather than being reported as this run or duplicated.
-    Falls back to the subprocess path below (unchanged) when the daemon is
-    unreachable, ``trigger_run()`` fails for any other reason,
-    a 409 yields no verifiable run id, or ``dry_run=True`` — CONSTRAINT #6,
-    this fast path degrades rather than ever blocking a manual run.
+    Falls back to the subprocess path below (unchanged) only when the daemon
+    is unreachable (``/health`` fails), the Control API answers 503 (no
+    daemon), a 409 yields no verifiable run id, or ``dry_run=True``. Any
+    other trigger failure raises ``RuntimeError`` (the
+    ``_daemon_trigger_failure_message`` text) instead of spawning: a
+    deliberate refusal (kill switch, ``command_disabled``, ``unauthorized``)
+    is never turned into a run outside the daemon, and an unconfirmed
+    trigger (``network_error`` / ``unexpected_response``: the daemon may
+    already have started the run) attaches to a verifiably in-flight run or
+    refuses, so it can never become a second, concurrent cycle.
 
     Subprocess path (default / fallback): the child inherits the current
     environment (so ``.env`` is loaded by the orchestrator itself via
@@ -370,20 +376,7 @@ def launch_orchestrator(dry_run: bool = False) -> RunHandle:
                     # rather than spawning a second, parallel pipeline cycle.
                     attach_run_id = result.existing_run_id or _inflight_daemon_run_id()
                     if attach_run_id:
-                        status = _daemon_run_status(attach_run_id)
-                        run_mode = status.get("mode") if isinstance(status, dict) else None
-                        # The daemon is single-flight ACROSS modes: a data/metrics
-                        # sub-run never runs the advisory/broker/queue/snapshot
-                        # steps, so neither report it as this run nor duplicate
-                        # it. An unverifiable mode attaches (as launch_daemon_cycle).
-                        if run_mode is not None and run_mode != "full":
-                            refusal = (
-                                f"A '{run_mode}' run ({attach_run_id}) is in flight on "
-                                "the orchestrator daemon. It does not run the "
-                                "advisory/broker/queue/snapshot steps, so this run was "
-                                "not attached to it. Wait for it to finish and retry."
-                            )
-                            attach_run_id = None
+                        attach_run_id, refusal = _full_run_or_refusal(attach_run_id)
                         if attach_run_id:
                             use_daemon = True
                             logger.info(
@@ -395,11 +388,33 @@ def launch_orchestrator(dry_run: bool = False) -> RunHandle:
                             "Daemon answered 409 already_running but no in-flight "
                             "run id could be verified; falling back to subprocess launch."
                         )
-                else:
+                elif result.error in ("network_error", "unexpected_response"):
+                    # No usable reply from a daemon that just answered /health:
+                    # a client timeout can fire AFTER it accepted the run, so a
+                    # subprocess here could be a second, concurrent cycle.
+                    # Attach to a verifiably in-flight run, else refuse.
+                    attach_run_id = _inflight_daemon_run_id()
+                    if attach_run_id:
+                        attach_run_id, refusal = _full_run_or_refusal(attach_run_id)
+                        if attach_run_id:
+                            use_daemon = True
+                            logger.info(
+                                "Daemon trigger unconfirmed (%s); attaching to in-flight "
+                                "run_id=%s", result.error, attach_run_id,
+                            )
+                    else:
+                        refusal = _daemon_trigger_failure_message(result)
+                elif result.error == "unavailable":
+                    # 503: the Control API has no daemon to run a cycle, so
+                    # nothing can start there.
                     logger.warning(
-                        "Daemon reachable but trigger_run failed (%s); falling back "
-                        "to subprocess launch.", result.error,
+                        "Daemon Control API answered 503 (no daemon); falling back "
+                        "to subprocess launch."
                     )
+                else:
+                    # A deliberate refusal (kill switch, missing/mismatched
+                    # token): never turned into a run outside the daemon.
+                    refusal = _daemon_trigger_failure_message(result)
                 if use_daemon:
                     return RunHandle(
                         pid=-1,  # no local process — the daemon owns this run
@@ -503,6 +518,27 @@ def _daemon_trigger_failure_message(result) -> str:
         f"The orchestrator daemon gave an unexpected reply to the cycle "
         f"trigger (error={err!r}); check the daemon's log."
     )
+
+
+def _full_run_or_refusal(run_id: str) -> tuple:
+    """``(run_id, None)`` to attach to an in-flight daemon run, or
+    ``(None, refusal)`` when that run is verifiably not a full cycle.
+
+    The daemon is single-flight ACROSS modes: a data/metrics sub-run never
+    runs the advisory/broker/queue/snapshot steps, so it is neither reported
+    as this run nor duplicated. An unverifiable mode attaches (as
+    :func:`launch_daemon_cycle`).
+    """
+    status = _daemon_run_status(run_id)
+    run_mode = status.get("mode") if isinstance(status, dict) else None
+    if run_mode is not None and run_mode != "full":
+        return None, (
+            f"A '{run_mode}' run ({run_id}) is in flight on "
+            "the orchestrator daemon. It does not run the "
+            "advisory/broker/queue/snapshot steps, so this run was "
+            "not attached to it. Wait for it to finish and retry."
+        )
+    return run_id, None
 
 
 def _inflight_daemon_run_id() -> Optional[str]:

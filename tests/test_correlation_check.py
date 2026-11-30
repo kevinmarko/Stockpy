@@ -237,3 +237,62 @@ def test_nan_correlation_fails_closed():
     result = gate.max_correlation_check(_buy("AAPL"), ctx)
     assert not result.passed
     assert "nan" in result.reason.lower()
+
+
+# ---------------------------------------------------------------------------
+# f0640 (Opus API audit 2026-11-30): risk-reducing orders skip the check
+# ---------------------------------------------------------------------------
+# A SELL that closes or trims a held long REDUCES the correlated exposure the
+# check exists to cap, so it must never be blocked by it -- not by a high
+# |r| with another holding and not by a NaN correlation. A risk-increasing
+# order (BUY, or a SELL that opens a short) is still judged exactly as before.
+
+
+def _sell(symbol: str = "AAPL", *, allow_short: bool = False,
+          strategy_id: str = "test", qty: float = 1.0) -> OrderIntent:
+    return OrderIntent(
+        strategy_id=strategy_id,
+        symbol=symbol,
+        side=OrderSide.SELL,
+        qty=qty,
+        order_type=OrderType.MARKET,
+        allow_short=allow_short,
+    )
+
+
+def test_sell_of_held_long_passes_despite_high_correlation():
+    gate = PreTradeRiskGate(max_correlation=0.85)
+    ctx = RiskContext(
+        open_positions=[_pos("AAPL"), _pos("MSFT")],
+        returns_df=_make_returns(0.95),
+    )
+    # The same frame blocks a BUY of AAPL ...
+    assert not gate.max_correlation_check(_buy("AAPL"), ctx).passed
+    # ... but the exit of the held AAPL long must pass.
+    result = gate.max_correlation_check(_sell("AAPL"), ctx)
+    assert result.passed
+    assert "risk-reducing" in result.reason
+
+
+def test_sell_of_held_long_passes_despite_nan_correlation():
+    gate = PreTradeRiskGate(max_correlation=0.85)
+    n = 60
+    df = pd.DataFrame({"AAPL": np.linspace(0.01, 0.02, n), "MSFT": np.zeros(n)})
+    ctx = RiskContext(open_positions=[_pos("AAPL"), _pos("MSFT")], returns_df=df)
+    assert not gate.max_correlation_check(_buy("AAPL"), ctx).passed  # NaN fails closed for a BUY
+    assert gate.max_correlation_check(_sell("AAPL"), ctx).passed
+
+
+def test_short_opening_sell_is_still_judged():
+    gate = PreTradeRiskGate(max_correlation=0.85)
+    ctx = RiskContext(open_positions=[_pos("MSFT")], returns_df=_make_returns(0.95))
+    result = gate.max_correlation_check(_sell("AAPL", allow_short=True), ctx)
+    assert not result.passed
+
+
+def test_buy_to_cover_short_passes():
+    gate = PreTradeRiskGate(max_correlation=0.85)
+    short = PositionSnapshot(symbol="AAPL", qty=-5.0, avg_entry_price=100.0,
+                             market_value=-500.0, unrealized_pl=0.0, strategy_id="test")
+    ctx = RiskContext(open_positions=[short, _pos("MSFT")], returns_df=_make_returns(0.95))
+    assert gate.max_correlation_check(_buy("AAPL"), ctx).passed

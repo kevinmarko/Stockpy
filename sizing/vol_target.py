@@ -14,6 +14,11 @@ import pandas as pd
 
 logger = logging.getLogger(__name__)
 
+#: Degenerate-std guard (CLAUDE.md): a computed vol below this is "no risk".
+_DEGENERATE_STD = 1e-12
+#: Relative tolerance for roundoff-negative variance on a singular PSD matrix.
+_NEG_VAR_TOL = 1e-12
+
 
 def volatility_target_weight(
     realized_vol: float,
@@ -106,6 +111,16 @@ def portfolio_vol_target(
         from ``cov_matrix`` are excluded from the volatility calculation and
         explicitly set to 0.0 (not fabricated -- logged as a warning) since
         their risk cannot be estimated.
+
+        Undefined portfolio risk is NaN for every covered symbol, never the
+        leverage cap: a NaN covariance entry or weight (NaN variance), a
+        materially negative ``w' Sigma w`` (a non-PSD estimate), a non-finite
+        ``target_vol``, or a NaN/negative ``max_leverage`` (``+inf`` still
+        means "no cap"). ``min(max_leverage, nan)`` is ``max_leverage``, so
+        each of these used to lever every position to the cap. A zero (or
+        roundoff-negative) variance is the documented degenerate case and
+        still saturates at ``max_leverage``, like
+        ``volatility_target_weight``'s zero-vol case.
     """
     symbols = [s for s in positions if s in cov_matrix.index and s in cov_matrix.columns]
     missing = sorted(set(positions) - set(symbols))
@@ -118,14 +133,36 @@ def portfolio_vol_target(
     if not symbols:
         return {s: 0.0 for s in positions}
 
+    def _undefined(reason: str) -> Dict[str, float]:
+        logger.warning("portfolio_vol_target: %s; covered weights are NaN (undefined).", reason)
+        out = {s: float("nan") for s in symbols}
+        for s in missing:
+            out[s] = 0.0
+        return out
+
+    try:
+        target_vol = float(target_vol)
+        max_leverage = float(max_leverage)
+    except (TypeError, ValueError):
+        return _undefined(f"unusable target_vol={target_vol!r} / max_leverage={max_leverage!r}")
+    if not math.isfinite(target_vol) or math.isnan(max_leverage) or max_leverage < 0.0:
+        return _undefined(f"unusable target_vol={target_vol!r} / max_leverage={max_leverage!r}")
+
     w = np.array([positions[s] for s in symbols], dtype=float)
     sub_cov = cov_matrix.loc[symbols, symbols].to_numpy(dtype=float)
     portfolio_variance = float(w @ sub_cov @ w)
+    if not math.isfinite(portfolio_variance):
+        return _undefined(f"non-finite portfolio variance={portfolio_variance!r}")
+    # Roundoff on a singular PSD matrix can leave a tiny negative variance;
+    # anything beyond that, relative to the book's scale, is a non-PSD estimate.
+    scale = float(np.abs(w) @ np.abs(sub_cov) @ np.abs(w))
+    if portfolio_variance < -_NEG_VAR_TOL * max(1.0, scale):
+        return _undefined(f"negative portfolio variance={portfolio_variance:.6g} (non-PSD covariance)")
     portfolio_vol = math.sqrt(max(portfolio_variance, 0.0))
 
-    if portfolio_vol <= 0 or math.isnan(portfolio_vol):
+    if portfolio_vol < _DEGENERATE_STD:
         logger.warning(
-            "portfolio_vol_target: non-positive/undefined portfolio_vol=%.6f; "
+            "portfolio_vol_target: degenerate portfolio_vol=%.6g; "
             "saturating scalar at max_leverage=%.2f.", portfolio_vol, max_leverage
         )
         scalar = float(max_leverage)

@@ -560,6 +560,7 @@ def apply_portfolio_gross_cap(
             binding_constraint=PORTFOLIO_GROSS, method="unusable_max_gross",
         )
 
+    scaled: Optional[Dict[str, float]] = None
     if cov_matrix is not None and target_vol is not None:
         # Reduction-only guard (see the "Reduction-only guarantee" section of
         # this function's docstring): bound the leverage ceiling handed to
@@ -574,7 +575,17 @@ def apply_portfolio_gross_cap(
             finite_weights, cov_matrix, target_vol=target_vol, max_leverage=cov_max_leverage
         )
         method = "cov_matrix_vol_target"
-    else:
+        if any(not math.isfinite(v) for v in scaled.values()):
+            # Undefined portfolio risk (NaN covariance, non-PSD estimate, bad
+            # target_vol): portfolio_vol_target returns NaN rather than the
+            # leverage cap. The cap degrades to its plain gross-exposure
+            # path below instead of NaN-ing every finite name.
+            logger.warning(
+                "apply_portfolio_gross_cap: covariance-based portfolio risk is undefined; "
+                "falling back to the sum-of-|weight| gross cap."
+            )
+            scaled = None
+    if scaled is None:
         gross = sum(abs(w) for w in finite_weights.values())
         scalar = 1.0 if gross <= 0 else min(1.0, max_gross / gross)
         scaled = {symbol: weight * scalar for symbol, weight in finite_weights.items()}

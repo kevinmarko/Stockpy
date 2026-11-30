@@ -489,3 +489,39 @@ def test_plan_targets_and_remaining_orders_pure():
     orders = ls_mod.remaining_orders({"A": 10.0, "C": 1.0}, {"A": 4.0, "B": 2.0}, {"A": 1.0, "B": 1.0, "C": 1.0})
     assert orders == [("B", "sell", 2.0), ("A", "buy", 6.0), ("C", "buy", 1.0)]
     assert ls_mod.remaining_orders({"A": 10.0000001}, {"A": 10.0}, {"A": 1.0}) == []
+
+
+# Opus API audit f0643 (2026-11-30): the abandon / deadline gate is re-checked
+# after the rate-limit wait, right before submission (it used to run only
+# before the wait, which can take up to a minute).
+class _AbandoningPacer:
+    def __init__(self, state):
+        self.state = state
+
+    async def wait_for_slot(self):
+        self.state["live"] = False
+
+
+class _ClockJumpPacer:
+    def __init__(self, clk):
+        self.clk = clk
+
+    async def wait_for_slot(self):
+        self.clk["t"] += 1000.0
+
+
+def test_cycle_abandoned_during_rate_wait_places_nothing(lab):
+    state = {"live": True}
+    rep = run(lab, pacer=_AbandoningPacer(state), may_persist=lambda: state["live"])
+    assert lab["broker"].orders == []
+    statuses = {o["status"] for s in rep.sleeves for o in s.get("orders", [])}
+    assert statuses == {"skipped: cycle abandoned"}
+
+
+def test_deadline_passed_during_rate_wait_defers_the_order(lab):
+    clk = {"t": 0.0}
+    rep = run(lab, pacer=_ClockJumpPacer(clk), clock=lambda: clk["t"], deadline_s=500.0)
+    assert lab["broker"].orders == []
+    statuses = {o["status"] for s in rep.sleeves for o in s.get("orders", [])}
+    assert statuses == {"deferred: step deadline"}
+    assert rep.deferred >= 1
