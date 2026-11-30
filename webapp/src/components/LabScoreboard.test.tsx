@@ -1,0 +1,281 @@
+/**
+ * LabScoreboard.test.tsx — the paper lab scoreboard: sections, per-row facts, the no-peek rules
+ * (counts and status only for rule-study and lab rows, a verdict only from a frozen read) and every
+ * degraded shape (a section whose source is down, unknown counts, the route's own fallback).
+ *
+ * The component fetches through `api.getLabScoreboard`, stubbed up front so the screen never races
+ * the mock client's artificial delay.
+ */
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { MemoryRouter } from "react-router";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { LabScoreboard } from "./LabScoreboard";
+import { Experiments } from "../screens/Experiments";
+import { api } from "../api/client";
+import {
+  MOCK_EXPERIMENTS,
+  MOCK_LAB_SCOREBOARD,
+  MOCK_LAB_SCOREBOARD_DEGRADED,
+  MOCK_LAB_SCOREBOARD_EMPTY,
+} from "../api/mock";
+import type { LabScoreboardSnapshot } from "../api/types";
+
+function stub(snapshot: LabScoreboardSnapshot) {
+  return vi.spyOn(api, "getLabScoreboard").mockResolvedValue(snapshot);
+}
+
+function renderBoard() {
+  return render(
+    <MemoryRouter>
+      <LabScoreboard />
+    </MemoryRouter>
+  );
+}
+
+afterEach(() => vi.restoreAllMocks());
+
+const row = (id: string) => screen.getByTestId(`sb-row-${id}`);
+
+describe("healthy scoreboard", () => {
+  it("renders the five sections in order with their rows", async () => {
+    stub(MOCK_LAB_SCOREBOARD);
+    renderBoard();
+    await screen.findByTestId("sb-section-main_pipeline");
+    const kinds = Array.from(document.querySelectorAll("[data-testid^='sb-section-']")).map((e) =>
+      e.getAttribute("data-testid")
+    );
+    expect(kinds).toEqual([
+      "sb-section-main_pipeline",
+      "sb-section-forward_test",
+      "sb-section-module_sleeve",
+      "sb-section-rule_study",
+      "sb-section-lab",
+    ]);
+    for (const s of MOCK_LAB_SCOREBOARD.sections) {
+      for (const r of s.rows) expect(screen.getByTestId(`sb-row-${r.id}`)).toBeInTheDocument();
+    }
+    expect(screen.getAllByRole("heading", { level: 2 }).map((h) => h.textContent)).toEqual(
+      expect.arrayContaining([expect.stringContaining("Rule studies"), expect.stringContaining("Paper lab")])
+    );
+  });
+
+  it("shows the track record tile and the no-peek note", async () => {
+    stub(MOCK_LAB_SCOREBOARD);
+    renderBoard();
+    const tile = await screen.findByTestId("sb-tile-track-record");
+    expect(tile).toHaveTextContent("38 / 50");
+    expect(screen.getByTestId("sb-no-peek-note")).toHaveTextContent(/counts and status only/i);
+  });
+
+  it("main pipeline: counts, sample against the target, P&L and the Kelly read date", async () => {
+    stub(MOCK_LAB_SCOREBOARD);
+    renderBoard();
+    await screen.findByTestId("sb-row-main_pipeline");
+    expect(screen.getByTestId("sb-counts-main_pipeline")).toHaveTextContent("38 closed · 2 open trades");
+    expect(screen.getByTestId("sb-sample-main_pipeline")).toHaveTextContent("38 / 50");
+    expect(screen.getByTestId("sb-pnl-main_pipeline")).toHaveTextContent("$212.40");
+    expect(screen.getByTestId("sb-readable-main_pipeline")).toHaveTextContent(/2026-12-18/);
+    expect(screen.getByTestId("sb-control-main_pipeline")).toHaveTextContent(/no control: it is the live strategy/);
+  });
+
+  it("forward tests are grouped by strategy and an unmeasured P&L is a dash with its reason", async () => {
+    stub(MOCK_LAB_SCOREBOARD);
+    renderBoard();
+    await screen.findByTestId("sb-section-forward_test");
+    expect(screen.getByTestId("sb-group-forward_test-macd_trend")).toBeInTheDocument();
+    expect(screen.getByTestId("sb-group-forward_test-rsi2_mean_reversion")).toBeInTheDocument();
+    const pnl = screen.getByTestId("sb-pnl-dip-buyer/RSI2_Gated");
+    expect(pnl).toHaveTextContent("—");
+    expect(pnl).toHaveTextContent("no closed trades yet");
+    expect(pnl).not.toHaveTextContent("$0");
+  });
+
+  it("module sleeves: the control, the skip reason, M1's plan and the withheld P&L", async () => {
+    stub(MOCK_LAB_SCOREBOARD);
+    renderBoard();
+    await screen.findByTestId("sb-section-module_sleeve");
+    expect(screen.getByTestId("sb-m1-line")).toHaveTextContent(/120 trips per sleeve/);
+    expect(screen.getByTestId("sb-control-module/momentum")).toHaveTextContent("module/control_random");
+    expect(within(row("module/quality")).getByTestId("sb-status-skipped")).toBeInTheDocument();
+    expect(screen.getByTestId("sb-skip-module/quality")).toHaveTextContent("no scored universe this cycle");
+    for (const id of ["module/momentum", "module/value", "module/quality", "module/control_random"]) {
+      const pnl = screen.getByTestId(`sb-pnl-${id}`);
+      expect(pnl).toHaveTextContent("—");
+      expect(pnl).toHaveTextContent(/withheld until M1's read is frozen/);
+    }
+    expect(within(row("module/control_random")).getByTestId("sb-status-control")).toBeInTheDocument();
+  });
+
+  it("rule studies: counts, control, read date and hard stop; the paused and queued states", async () => {
+    stub(MOCK_LAB_SCOREBOARD);
+    renderBoard();
+    await screen.findByTestId("sb-section-rule_study");
+    expect(screen.getByTestId("sb-slots")).toHaveTextContent("2 of 5");
+    expect(screen.getByTestId("sb-counts-s3_entry_rules")).toHaveTextContent("6 closed · 3 open legs");
+    expect(screen.getByTestId("sb-readable-s3_entry_rules")).toHaveTextContent(/too few sessions to project a date/);
+    expect(screen.getByTestId("sb-readable-s3_entry_rules")).toHaveTextContent(/Latest: 2027-05-26/);
+    expect(within(row("s3_entry_rules")).getByTestId("sb-status-paused")).toBeInTheDocument();
+    expect(within(row("s4_extended_hours_entries")).getByTestId("sb-status-ready")).toBeInTheDocument();
+    const queued = row("s6_sizing");
+    expect(within(queued).getByTestId("sb-status-not_started")).toBeInTheDocument();
+    expect(screen.getByTestId("sb-counts-s6_sizing")).toHaveTextContent("— closed · — open legs");
+    expect(screen.getByTestId("sb-counts-s6_sizing")).toHaveTextContent(/has not started/);
+    expect(screen.getByTestId("sb-control-s2_atr_stop")).toHaveTextContent(/arm A/);
+  });
+
+  it("no peeking: rule-study and lab rows never show a P&L, and a verdict appears only on the frozen study", async () => {
+    stub(MOCK_LAB_SCOREBOARD);
+    renderBoard();
+    await screen.findByTestId("sb-section-lab");
+    for (const sec of MOCK_LAB_SCOREBOARD.sections.filter((s) => s.kind === "rule_study" || s.kind === "lab")) {
+      for (const r of sec.rows) {
+        const pnl = screen.getByTestId(`sb-pnl-${r.id}`);
+        expect(pnl).toHaveTextContent("—");
+        expect(pnl).not.toHaveTextContent("$");
+        expect(pnl.textContent).toMatch(/withheld/);
+      }
+    }
+    // Only the decided (frozen) study shows verdicts; every other study's arms show none.
+    expect(screen.getByTestId("sb-arm-verdict-s2_atr_stop-B")).toHaveTextContent("NO_EDGE");
+    expect(document.querySelectorAll("[data-testid^='sb-arm-verdict-']")).toHaveLength(3);
+    expect(screen.queryByTestId("sb-verdict-s3_entry_rules")).toBeNull();
+  });
+
+  it("labs: every study and shared control, its control, planned n and both read dates", async () => {
+    stub(MOCK_LAB_SCOREBOARD);
+    renderBoard();
+    await screen.findByTestId("sb-section-lab");
+    for (let i = 1; i <= 9; i++) expect(screen.getByTestId(`sb-row-L${i}`)).toBeInTheDocument();
+    expect(screen.getByTestId("sb-row-lab/control/equal_weight")).toBeInTheDocument();
+    expect(screen.getByTestId("sb-control-L5")).toHaveTextContent("lab/control/equal_weight");
+    expect(screen.getByTestId("sb-readable-L1")).toHaveTextContent(/2027-02-26/);
+    expect(screen.getByTestId("sb-readable-L1")).toHaveTextContent(/fidelity read/);
+    expect(screen.getByTestId("sb-readable-L1")).toHaveTextContent(/Latest: 2027-11-30/);
+    expect(screen.getByTestId("sb-sample-L1")).toHaveTextContent(/Planned: the full backtest/);
+    expect(within(row("L9")).getByTestId("sb-status-backtest_only")).toBeInTheDocument();
+    expect(screen.getByTestId("sb-counts-L9")).toHaveTextContent("— closed · — open");
+    expect(screen.getByTestId("sb-lab-ledger")).toHaveTextContent(/not started, planned start 2026-12-01/);
+  });
+
+  it("each section names the setting that switches it, unknown when unreadable", async () => {
+    stub(MOCK_LAB_SCOREBOARD);
+    renderBoard();
+    await screen.findByTestId("sb-switches-lab");
+    expect(screen.getByTestId("sb-switches-forward_test")).toHaveTextContent("Forward-test sleeves: on");
+    expect(screen.getByTestId("sb-switches-lab")).toHaveTextContent("Lab sleeves: unknown");
+    expect(screen.queryByTestId("sb-switches-main_pipeline")).toBeNull();
+  });
+
+  it("an arm list opens to per-arm counts and the paper sleeve of an entry-rule arm", async () => {
+    stub(MOCK_LAB_SCOREBOARD);
+    renderBoard();
+    await screen.findByTestId("sb-row-s3_entry_rules");
+    const arm = screen.getByTestId("sb-arm-s3_entry_rules-B");
+    expect(arm).toHaveTextContent("5 closed · 2 open legs");
+    expect(arm).toHaveTextContent("rulearm/s3_entry_rules/B");
+  });
+});
+
+describe("degraded scoreboard", () => {
+  it("a section whose source is down says why and shows no rows; counts are dashes, never 0", async () => {
+    stub(MOCK_LAB_SCOREBOARD_DEGRADED);
+    renderBoard();
+    await screen.findByTestId("sb-section-forward_test");
+    expect(screen.getByTestId("sb-reason-forward_test")).toHaveTextContent(/Forward tests unavailable: .*database is locked/);
+    expect(screen.getByTestId("sb-reason-module_sleeve")).toHaveTextContent(/unavailable/);
+    expect(document.querySelectorAll("[data-testid^='sb-row-macd']")).toHaveLength(0);
+    expect(screen.getByTestId("sb-counts-main_pipeline")).toHaveTextContent("— closed · — open");
+    expect(screen.getByTestId("sb-counts-s2_atr_stop")).toHaveTextContent("— closed · — open legs");
+    expect(screen.getByTestId("sb-counts-s2_atr_stop")).not.toHaveTextContent(/\b0 closed/);
+    expect(screen.getByTestId("sb-counts-L1")).toHaveTextContent("— closed · — open trades");
+    expect(within(row("L1")).getByTestId("sb-status-unavailable")).toBeInTheDocument();
+    expect(within(row("L9")).getByTestId("sb-status-backtest_only")).toBeInTheDocument();
+    expect(screen.getByTestId("sb-tile-track-record")).toHaveTextContent("—");
+  });
+
+  it("names every failed source", async () => {
+    stub(MOCK_LAB_SCOREBOARD_DEGRADED);
+    renderBoard();
+    expect(await screen.findByTestId("sb-source-failed-experiments")).toHaveTextContent(/database is locked/);
+    expect(screen.queryByTestId("sb-source-failed-rule_studies")).toBeNull();
+  });
+
+  it("the route's own fallback: a warn notice and every section unavailable", async () => {
+    stub(MOCK_LAB_SCOREBOARD_EMPTY);
+    renderBoard();
+    expect(await screen.findByTestId("sb-error-notice")).toHaveTextContent(/lab scoreboard unavailable/);
+    for (const s of MOCK_LAB_SCOREBOARD_EMPTY.sections) {
+      expect(screen.getByTestId(`sb-reason-${s.kind}`)).toHaveTextContent(/unavailable/);
+    }
+    expect(screen.getByTestId("sb-tile-tests")).toHaveTextContent("0");
+  });
+
+  it("a failed request is the honest error state", async () => {
+    vi.spyOn(api, "getLabScoreboard").mockRejectedValue(new Error("boom"));
+    renderBoard();
+    expect(await screen.findByText(/boom/)).toBeInTheDocument();
+    expect(screen.queryByTestId("sb-section-lab")).toBeNull();
+  });
+});
+
+describe("fixtures", () => {
+  it("the summary matches the rows (controls excluded)", () => {
+    for (const snap of [MOCK_LAB_SCOREBOARD, MOCK_LAB_SCOREBOARD_DEGRADED]) {
+      const rows = snap.sections.flatMap((s) => s.rows).filter((r) => !r.is_control);
+      expect(snap.summary.tests).toBe(rows.length);
+      expect(Object.values(snap.summary.by_status).reduce((a, b) => a + (b ?? 0), 0)).toBe(rows.length);
+    }
+  });
+
+  it("no rule-study or lab fixture row carries a P&L or an unfrozen verdict", () => {
+    for (const snap of [MOCK_LAB_SCOREBOARD, MOCK_LAB_SCOREBOARD_DEGRADED]) {
+      for (const s of snap.sections.filter((x) => x.kind === "rule_study" || x.kind === "lab")) {
+        for (const r of s.rows) {
+          expect(r.realized_pnl).toBeNull();
+          expect(r.realized_pnl_reason).toBeTruthy();
+          if (r.status !== "decided" && r.status !== "adopted") {
+            expect(r.arms.every((a) => a.verdict == null)).toBe(true);
+          }
+        }
+      }
+    }
+  });
+
+  it("the healthy fixture's track record matches the Experiments mock", () => {
+    expect(MOCK_LAB_SCOREBOARD.track_record.closed).toBe(MOCK_EXPERIMENTS.track_record.closed);
+    expect(MOCK_LAB_SCOREBOARD.track_record.target).toBe(MOCK_EXPERIMENTS.track_record.target);
+  });
+});
+
+describe("Experiments view toggle", () => {
+  const showModal = vi.fn();
+  it("defaults to the leaderboard, switches to the scoreboard and back", async () => {
+    HTMLDialogElement.prototype.showModal = showModal as unknown as HTMLDialogElement["showModal"];
+    vi.spyOn(api, "getExperiments").mockResolvedValue(MOCK_EXPERIMENTS);
+    const sb = stub(MOCK_LAB_SCOREBOARD);
+    render(
+      <MemoryRouter initialEntries={["/strategies/experiments"]}>
+        <Experiments />
+      </MemoryRouter>
+    );
+    expect(await screen.findByTestId("experiments-table")).toBeInTheDocument();
+    expect(sb).not.toHaveBeenCalled(); // only the active view fetches
+    fireEvent.click(screen.getByTestId("experiments-view-scoreboard"));
+    expect(await screen.findByTestId("lab-scoreboard")).toBeInTheDocument();
+    await waitFor(() => expect(screen.getByTestId("sb-section-lab")).toBeInTheDocument());
+    expect(screen.queryByTestId("experiments-table")).toBeNull();
+    expect(screen.getByTestId("experiments-view-scoreboard")).toHaveAttribute("aria-pressed", "true");
+    fireEvent.click(screen.getByTestId("experiments-view-leaderboard"));
+    expect(await screen.findByTestId("experiments-table")).toBeInTheDocument();
+  });
+
+  it("opens on the scoreboard from ?view=scoreboard", async () => {
+    stub(MOCK_LAB_SCOREBOARD);
+    render(
+      <MemoryRouter initialEntries={["/strategies/experiments?view=scoreboard"]}>
+        <Experiments />
+      </MemoryRouter>
+    );
+    expect(await screen.findByTestId("sb-section-main_pipeline")).toBeInTheDocument();
+  });
+});

@@ -2335,3 +2335,46 @@ button:focus-visible {
     border-left: 0;
   }
 }
+
+/* ── Paper lab scoreboard (components/LabScoreboard.tsx) ─────────────────────
+   Rows are cards, not a table, so every fact wraps at phone width (no sideways scroll). */
+.sb-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: var(--s-2);
+}
+.sb-row {
+  min-width: 0;
+}
+.sb-facts {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 170px), 1fr));
+  gap: var(--s-2) var(--s-3);
+  margin: var(--s-2) 0 0;
+}
+.sb-fact {
+  min-width: 0;
+  font-size: var(--t-footnote);
+}
+.sb-fact dt {
+  color: var(--text-secondary);
+  font-weight: 600;
+  margin: 0 0 2px;
+}
+.sb-fact dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.sb-arms {
+  margin-top: var(--s-2);
+  font-size: var(--t-footnote);
+}
+.sb-arms summary {
+  cursor: pointer;
+  color: var(--accent);
+}
+.exp-view-toggle {
+  margin-bottom: var(--s-3);
+}

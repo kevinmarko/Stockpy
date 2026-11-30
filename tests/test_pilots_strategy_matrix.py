@@ -651,6 +651,11 @@ def test_pilots_read_helpers_stay_dependency_light(module_name):
         # strategy_id-filtered sqlalchemy text() queries. Every project import
         # is lazy, inside a function; datetime the timestamps.
         allowed = allowed | {"data", "datetime", "execution", "pilots", "sqlalchemy"}
+    if module_name == "lab_scoreboard":
+        # GET /strategy/lab-scoreboard: re-composes pilots.experiments / pilots.rule_studies
+        # (lazy, function-local) and reads the stdlib-only execution.lab_registry; datetime
+        # the timestamps. No store, no engine, no sqlalchemy.
+        allowed = allowed | {"datetime", "execution", "pilots"}
     if module_name == "prompt_registry":
         allowed = allowed | {"prompt_registry"}
     if module_name == "catalog":

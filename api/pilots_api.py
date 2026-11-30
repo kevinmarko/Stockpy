@@ -2543,6 +2543,37 @@ def get_strategy_experiment_detail(sleeve_id: str = "") -> Dict[str, Any]:
             "independence": {"effective_n": None, "n": None, "reason": reason},
             "backtest": {"sharpe": None, "win_rate": None, "reason": reason},
         }
+
+
+@app.get("/strategy/lab-scoreboard", dependencies=[Depends(require_read_token)])
+def get_strategy_lab_scoreboard() -> Dict[str, Any]:
+    """The paper lab scoreboard (``pilots/lab_scoreboard.py::compute_lab_scoreboard``): everything
+    the platform is paper-testing, in five sections (main pipeline, forward tests, module sleeves,
+    rule studies, paper lab), each row with what it tests, its control, status, closed / open counts
+    and when it becomes readable. It re-composes the Experiments hub, the rule-study cards and the
+    lab registry (no second computation) and keeps their no-peek rules: rule-study, shadow, rule-arm
+    and lab rows carry counts and status only (``realized_pnl`` null with a reason; a verdict only
+    from a frozen read), and a module sleeve's P&L stays hidden until M1's read is frozen. Each
+    section degrades on its own with a ``reason``. Fail-open read tier; lazy import; any failure is
+    an honest empty payload with ``error`` set, never a 500 (CONSTRAINT #6)."""
+    try:
+        from pilots import lab_scoreboard as _scoreboard
+
+        return _scoreboard.compute_lab_scoreboard()
+    except Exception as exc:  # noqa: BLE001 -- ImportError included; fail open
+        logger.warning("lab scoreboard unavailable: %s", exc)
+        reason = f"lab scoreboard unavailable: {type(exc).__name__}: {exc}"
+        return {
+            "generated_at": datetime.now(timezone.utc).isoformat(),
+            "no_peek_note": None,
+            "track_record": {"closed": None, "target": None, "kelly_pace": None, "reason": reason},
+            "summary": {"tests": 0, "by_status": {}},
+            "sections": [],
+            "sources": {},
+            "error": reason,
+        }
+
+
 # ── end BE-3: experiments hub ──
 
 

@@ -1,4 +1,5 @@
 import { useCallback, useMemo, useRef, useState } from "react";
+import { useSearchParams } from "react-router";
 import { api } from "../api/client";
 import type {
   ExperimentFamilyMeta,
@@ -11,6 +12,7 @@ import { useApi } from "../hooks/useApi";
 import { ErrorState, Loading, Notice, StaleDataNotice } from "../components/ui";
 import { SleeveDetailDrawer } from "../components/SleeveDetailDrawer";
 import { M1StudyPanel } from "../components/M1StudyPanel";
+import { LabScoreboard } from "../components/LabScoreboard";
 import { TabGuide } from "../components/TabGuide";
 import { fmtDate, fmtNum, fmtPct, fmtUsd, timeAgo } from "../format";
 import { theme } from "../theme";
@@ -236,7 +238,62 @@ function Runway({ rows }: { rows: ExperimentRow[] }) {
   );
 }
 
+export type ExperimentsView = "leaderboard" | "scoreboard";
+
+/** Experiments: two views of the same paper tests. "Leaderboard" (default) is the per-sleeve table;
+ *  "Scoreboard" is the paper lab scoreboard (components/LabScoreboard.tsx): everything being
+ *  tested, by kind, with its control, counts and read date. The view is the `?view=` query, so it
+ *  is linkable, and only the active view fetches. */
 export function Experiments() {
+  const [params, setParams] = useSearchParams();
+  const view: ExperimentsView = params.get("view") === "scoreboard" ? "scoreboard" : "leaderboard";
+  const setView = (v: ExperimentsView) =>
+    setParams(
+      (prev) => {
+        const next = new URLSearchParams(prev);
+        if (v === "scoreboard") next.set("view", v);
+        else next.delete("view");
+        return next;
+      },
+      { replace: true }
+    );
+  return (
+    <div className="screen" data-testid="experiments-screen">
+      <h1 className="screen-title">Experiments</h1>
+      <p className="screen-sub" style={{ marginBottom: "var(--s-4)" }}>
+        Every paper sleeve, rule-study arm and lab arm against its control. Nothing here counts toward the paper track
+        record or Kelly except the main pipeline’s own closed trades.
+      </p>
+
+      <TabGuide tabKey="experiments" />
+
+      <div className="segmented exp-view-toggle" role="group" aria-label="Experiments view" style={{ width: "auto", display: "inline-flex" }}>
+        {(
+          [
+            ["leaderboard", "Leaderboard"],
+            ["scoreboard", "Scoreboard"],
+          ] as const
+        ).map(([id, label]) => (
+          <button
+            key={id}
+            type="button"
+            className={view === id ? "on" : ""}
+            aria-pressed={view === id}
+            onClick={() => setView(id)}
+            data-testid={`experiments-view-${id}`}
+            style={{ padding: "0 var(--s-3)" }}
+          >
+            {label}
+          </button>
+        ))}
+      </div>
+
+      {view === "scoreboard" ? <LabScoreboard /> : <Leaderboard />}
+    </div>
+  );
+}
+
+function Leaderboard() {
   const q = useApi<ExperimentsSnapshot>(() => api.getExperiments(), []);
   const [filter, setFilter] = useState<LedgerFilter>("all");
   const [selected, setSelected] = useState<ExperimentRow | null>(null);
@@ -266,15 +323,7 @@ export function Experiments() {
   }, []);
 
   return (
-    <div className="screen" data-testid="experiments-screen">
-      <h1 className="screen-title">Experiments</h1>
-      <p className="screen-sub" style={{ marginBottom: "var(--s-4)" }}>
-        Every paper sleeve, rule-study arm and lab arm against its control, in one table. Nothing here counts toward the
-        paper track record or Kelly except the main pipeline’s own closed trades.
-      </p>
-
-      <TabGuide tabKey="experiments" />
-
+    <>
       {q.stale && <StaleDataNotice cachedAt={q.cachedAt} onRetry={q.reload} />}
       {q.loading && !data ? (
         <Loading lines={4} />
@@ -459,6 +508,6 @@ export function Experiments() {
       )}
 
       {selected && <SleeveDetailDrawer key={selected.sleeve_id} row={selected} onClose={closeDrawer} />}
-    </div>
+    </>
   );
 }
