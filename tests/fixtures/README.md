@@ -19,6 +19,15 @@ helper) is behavior-preserving to within `1e-12`. Its own `_meta` key documents 
 exact synthetic-input parameters and capture methodology. Regenerate only if the
 underlying P&L math is intentionally changed — never to make a failing test pass.
 
+A second machine-captured exception: `multifactor_capped_pre_change_golden.json` holds the
+multifactor factor values, scores and explanation text of the 33 names with a market cap in
+`tests/test_signals_sweep_operator_decisions.py::_universe()`, as `signals/multifactor.py`
+produced them before #1506. It replaced an exact sha256 digest that failed on macOS arm64
+(last-bit numpy differences); the test re-hashes the file to that original digest and compares
+the live run to it within `1e-12`. Its `_meta` key records where it came from. Regenerate only if
+the multifactor math is intentionally changed — never to make a failing test pass
+(`docs/known_issues/nightly_platform_and_timing_tests_2026_11.md`).
+
 ## Files
 
 ### `state_snapshot.json`
