@@ -97,7 +97,8 @@ function HonestyStrip({
         <Pair label="Batch status">
           {b ? (
             <>
-              {b.status} ({fmtInt(b.windows_fetched)}/{fmtInt(b.windows_expected)} windows)
+              {b.status} ({fmtInt(b.windows_fetched)}/{fmtInt(b.windows_expected)} windows
+              {b.kind === "incremental" ? ", incremental" : ""})
               {b.stale ? (
                 <span className="badge badge-warn" style={{ marginLeft: "var(--s-1-5)" }}>
                   stale
@@ -188,7 +189,21 @@ function SviBody({ svi, terms }: { svi: TrendsSviResponse; terms: TrendsTermsRes
       {rc && !rc.matches ? (
         <Notice variant="warn" data-testid="trends-mismatch-warning">
           The stored series does not match a fresh stitch of its own download (max difference{" "}
-          {fmtNum2(rc.max_abs_diff)} over {fmtInt(rc.compared_days)} days)
+          {fmtNum2(rc.max_abs_diff)} over {fmtInt(rc.compared_days)} days
+          {rc.scope === "before_first_splice" ? ", before the first incremental update" : ""})
+        </Notice>
+      ) : null}
+
+      {svi.incremental ? (
+        <Notice variant="info" data-testid="trends-incremental">
+          Updated incrementally {fmtInt(svi.incremental.splices_since_full)}{" "}
+          {svi.incremental.splices_since_full === 1 ? "time" : "times"} since the last full download.
+          The newest {fmtInt(svi.window_days)}-day window (from {svi.incremental.window_start ?? DASH})
+          was rescaled by{" "}
+          {fmtNum2(svi.incremental.factor)} to match the stored series over{" "}
+          {fmtInt(svi.incremental.overlap_days)} shared days. The raw windows and seams below are from
+          the last full download. The latest ASVI comes from the newest window alone, so the rescale
+          does not change it.
         </Notice>
       ) : null}
 

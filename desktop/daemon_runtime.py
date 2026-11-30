@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import hashlib
 import json
 import logging
 import threading
@@ -162,6 +163,72 @@ def _google_trends_due_terms(
         due.append((1, attempt or datetime.min, term))
     due.sort()
     return [term for _, _, term in due[: max(1, int(max_terms))]]
+
+
+#: Start of a failed incremental batch's ``reason`` when the splice itself
+#: failed (too little overlap, no volume in it). ``_google_trends_refresh_kind``
+#: reads it back: that term's next download is full. A rate-limited or empty
+#: incremental download does not use it, so it simply retries incrementally.
+INCREMENTAL_SPLICE_FAILED = "incremental splice failed"
+
+
+def _google_trends_full_refresh_period(term: str, full_refresh_days: int) -> timedelta:
+    """How long a term's full download stays current: between half of
+    ``full_refresh_days`` and all of it, fixed per term.
+
+    The same period for every term would bring every term's full download due
+    within the same few days, because they were first downloaded within the
+    same few days. That burst costs 6 requests a term again and puts gaps back
+    near 3 days (the 109-term simulation in
+    ``tests/test_google_trends_incremental_refresh.py`` showed 72 h). A
+    per-term period spreads them out after the first cycle. The spread comes
+    from a SHA-1 of the term, not ``hash()``, which changes on every process
+    start.
+    """
+    days = max(1, int(full_refresh_days))
+    digest = hashlib.sha1(term.encode("utf-8"), usedforsecurity=False).digest()
+    fraction = int.from_bytes(digest[:4], "big") / 0xFFFFFFFF
+    return timedelta(days=days * (0.5 + 0.5 * fraction))
+
+
+def _google_trends_refresh_kind(
+    *,
+    term: str,
+    enabled: bool,
+    last_full_complete: Optional[datetime],
+    stored_last_date: Optional[date],
+    latest_reason: Optional[str],
+    now: datetime,
+    full_refresh_days: int,
+    window_days: int,
+    min_overlap_days: int,
+) -> str:
+    """``"incremental"`` or ``"full"`` for one due term.
+
+    Incremental only when all of these hold; anything else is full, today's
+    download:
+
+    - ``GOOGLE_TRENDS_INCREMENTAL_REFRESH_ENABLED`` is on;
+    - the term has a complete full download younger than its own period,
+      between half of ``full_refresh_days`` and all of it
+      (``_google_trends_full_refresh_period``; the full download re-anchors
+      older history);
+    - its stored series reaches far enough forward that the newest window
+      (``now - window_days`` .. ``now``) shares at least ``min_overlap_days``
+      with it;
+    - its latest attempt was not an incremental splice that failed
+      (``INCREMENTAL_SPLICE_FAILED``), which asks for a full download.
+    """
+    if not enabled or last_full_complete is None or stored_last_date is None:
+        return "full"
+    if now - last_full_complete >= _google_trends_full_refresh_period(term, full_refresh_days):
+        return "full"
+    window_start = now.date() - timedelta(days=int(window_days))
+    if (stored_last_date - window_start).days + 1 < int(min_overlap_days):
+        return "full"
+    if latest_reason and latest_reason.startswith(INCREMENTAL_SPLICE_FAILED):
+        return "full"
+    return "incremental"
 
 #: US/Eastern -- the scheduled Robinhood login's wall-clock zone (same zone
 #: shared.market_hours' gates use; no holiday calendar).
@@ -1587,6 +1654,18 @@ class OrchestratorDaemon:
 
         If the client's 429 cooldown opens, the pass stops. The terms not
         reached stay due and are picked up on a later wake.
+
+        **Incremental refresh** (``GOOGLE_TRENDS_INCREMENTAL_REFRESH_ENABLED``,
+        default off). A due term whose full download is younger than its own
+        period (between half of ``GOOGLE_TRENDS_FULL_REFRESH_DAYS`` and all of
+        it, staggered per term) downloads only its newest window
+        (1 request instead of 6) and splices it onto the stored series
+        (``GoogleTrendsStitcher.splice_newest_window``); see
+        ``_google_trends_refresh_kind`` for the rule. Which terms are due,
+        and the rate-limit handling, are the same for both kinds. Google
+        allows about 36 full downloads a day, about 109 terms were tracked
+        in 2026-11, so full-only refreshes left each term about 3 days apart
+        (``docs/known_issues/google_trends_rate_limit_phase_lock_2026_11.md``).
         """
         if not getattr(settings, "GOOGLE_TRENDS_ENABLED", False):
             return
@@ -1603,10 +1682,13 @@ class OrchestratorDaemon:
             from data.trends_store import (
                 BATCH_COMPLETE,
                 BATCH_FAILED,
+                BATCH_KIND_FULL,
+                BATCH_KIND_INCREMENTAL,
                 BATCH_PARTIAL,
                 RATE_LIMIT_REASON,
                 TrendsStore,
                 batch_window_id,
+                new_batch_id,
             )
 
             store = self._trends_store
@@ -1636,10 +1718,46 @@ class OrchestratorDaemon:
             start_dt = end_dt - timedelta(days=365)
             start_date = start_dt.strftime("%Y-%m-%d")
             end_date = end_dt.strftime("%Y-%m-%d")
-            windows_expected = len(plan_windows(start_dt, end_dt, window_days, overlap_days))
+            windows_expected_full = len(plan_windows(start_dt, end_dt, window_days, overlap_days))
+            # The incremental download asks for exactly the newest window.
+            inc_start_dt = end_dt - timedelta(days=window_days)
+            inc_start_date = inc_start_dt.strftime("%Y-%m-%d")
+            windows_expected_inc = len(plan_windows(inc_start_dt, end_dt, window_days, overlap_days))
+
+            incremental_on = bool(getattr(settings, "GOOGLE_TRENDS_INCREMENTAL_REFRESH_ENABLED", False))
+            min_overlap_days = int(getattr(settings, "GOOGLE_TRENDS_INCREMENTAL_MIN_OVERLAP_DAYS", 30))
+            kinds: dict[str, str] = {}
+            if incremental_on:
+                full_completes = store.last_full_completes()
+                summary = store.stitched_summary()
+                for sym in due:
+                    # A term whose kind cannot be worked out gets a full
+                    # download (today's behaviour); it never stops the pass.
+                    try:
+                        latest = store.latest_batch(sym, complete_only=False)
+                        kinds[sym] = _google_trends_refresh_kind(
+                            term=sym,
+                            enabled=True,
+                            last_full_complete=full_completes.get(sym),
+                            stored_last_date=(summary.get(sym) or {}).get("last_date"),
+                            latest_reason=(latest or {}).get("reason"),
+                            now=now,
+                            full_refresh_days=int(settings.GOOGLE_TRENDS_FULL_REFRESH_DAYS),
+                            window_days=window_days,
+                            min_overlap_days=min_overlap_days,
+                        )
+                    except Exception as kind_exc:  # noqa: BLE001
+                        logger.warning(
+                            "maybe_refresh_google_trends: could not choose a refresh kind "
+                            "for %s (%s); doing a full download", sym, kind_exc,
+                        )
             logger.info(
                 "Google Trends refresh: %d due term(s) this pass (of %d tracked): %s",
-                len(due), len(universe), ", ".join(due),
+                len(due), len(universe),
+                ", ".join(
+                    f"{sym} (incremental)" if kinds.get(sym) == BATCH_KIND_INCREMENTAL else sym
+                    for sym in due
+                ),
             )
 
             # Each symbol is isolated in its own try/except so one bad symbol
@@ -1657,11 +1775,17 @@ class OrchestratorDaemon:
                         sym,
                     )
                     break
+                kind = kinds.get(sym, BATCH_KIND_FULL)
+                windows_expected = (
+                    windows_expected_inc if kind == BATCH_KIND_INCREMENTAL else windows_expected_full
+                )
                 try:
-                    batch_id = uuid.uuid4().hex
+                    batch_id = new_batch_id(kind)
                     started_at = datetime.now(timezone.utc).replace(tzinfo=None)
                     series_list = fetch_overlapping_windows(
-                        sym, start_date, end_date,
+                        sym,
+                        inc_start_date if kind == BATCH_KIND_INCREMENTAL else start_date,
+                        end_date,
                         window_days=window_days, overlap_days=overlap_days,
                     )
                     finished_at = datetime.now(timezone.utc).replace(tzinfo=None)
@@ -1683,7 +1807,31 @@ class OrchestratorDaemon:
 
                     cooling_down = is_in_cooldown()
                     stitched_rows: list[dict] = []
-                    if windows_expected and len(windows) == windows_expected:
+                    if kind == BATCH_KIND_INCREMENTAL and windows_expected and len(windows) == windows_expected:
+                        # Splice the newest window onto the stored series.
+                        # A splice that cannot be scaled is a failed batch
+                        # whose reason asks for a full download next.
+                        try:
+                            stored = GoogleTrendsStitcher.rows_to_series(store.get_stitched_series(sym))
+                            spliced, meta = GoogleTrendsStitcher.splice_newest_window(
+                                stored, clean_series[-1], min_overlap_days=min_overlap_days,
+                            )
+                            stitched_rows = [
+                                {"date": d.date(), "value": float(v)}
+                                for d, v in spliced.dropna().items()
+                            ]
+                            if stitched_rows:
+                                status = BATCH_COMPLETE
+                                reason = json.dumps({"incremental": meta}, sort_keys=True)
+                            else:
+                                status = BATCH_FAILED
+                                reason = f"{INCREMENTAL_SPLICE_FAILED}: splice produced no rows"
+                        except Exception as splice_exc:  # noqa: BLE001
+                            status = BATCH_FAILED
+                            reason = (
+                                f"{INCREMENTAL_SPLICE_FAILED}: {splice_exc}; full download next"
+                            )[:500]
+                    elif windows_expected and len(windows) == windows_expected:
                         # Stitch before recording, so a batch is only marked
                         # complete once its stitch exists. A stitch that
                         # raises (e.g. adjacent windows with no shared dates)
@@ -1761,7 +1909,7 @@ class OrchestratorDaemon:
                     try:
                         failed_at = datetime.now(timezone.utc).replace(tzinfo=None)
                         store.record_batch(
-                            batch_id=uuid.uuid4().hex,
+                            batch_id=new_batch_id(kind),
                             query_term=sym,
                             started_at=failed_at,
                             finished_at=failed_at,

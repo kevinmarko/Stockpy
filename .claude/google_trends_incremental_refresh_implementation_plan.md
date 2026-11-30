@@ -1,6 +1,8 @@
 # Google Trends incremental refresh: implementation plan
 
-**Status:** Approved by the operator (2026-11-30), with the recommended answers below. No code yet.
+**Status:** Approved by the operator (2026-11-30), with the recommended answers below. Built 2026-11-30; three
+deliberate changes from this plan are listed in the walkthrough
+(`.claude/google_trends_incremental_refresh_walkthrough.md`, "Changes from the plan").
 **Branch:** `claude/google-trends-svi-live-drw74r`.
 **Tier:** Data layer and daemon runtime. Display-only: nothing that scores, sizes or places trades
 reads Google Trends. Under the freeze it counts as an enhancement to an existing feature (operator

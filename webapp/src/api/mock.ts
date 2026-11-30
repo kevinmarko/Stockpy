@@ -9505,7 +9505,8 @@ function trendsBatch(
   status: TrendsBatch["status"],
   ageHours: number,
   fetched: number,
-  reason: string | null
+  reason: string | null,
+  kind: TrendsBatch["kind"] = "full"
 ): TrendsBatch {
   const fin = TRENDS_NOW_MS - ageHours * 3_600_000;
   return {
@@ -9514,8 +9515,9 @@ function trendsBatch(
     reason,
     started_at: trendsStamp(fin - 90_000),
     finished_at: trendsStamp(fin),
-    windows_expected: 6,
+    windows_expected: kind === "incremental" ? 1 : 6,
     windows_fetched: fetched,
+    kind,
     age_hours: ageHours,
     stale: ageHours > TRENDS_CONFIG.stale_after_hours,
   };
@@ -9543,6 +9545,7 @@ function trendsSviFor(termIn: string): TrendsSviResponse {
     stitched: null,
     recompute_check: null,
     asvi: null,
+    incremental: null,
   });
   if (term === "ZZZZ") return empty("disabled", "Trends refresh is disabled and no data is stored.", false);
   if (term === "ERR") return empty("error", "RuntimeError");
@@ -9599,13 +9602,32 @@ function trendsSviFor(termIn: string): TrendsSviResponse {
     points: trendsPoints(w),
   }));
   const mismatch = term === "AM";
+  // AAL has been refreshed incrementally since its last full download: the
+  // batch card shows the newest (one-window) splice, the windows and seams
+  // still come from the full download, and the recompute check covers only
+  // the days before the first splice.
+  const spliced = term === "AAL";
+  const incremental: TrendsSviResponse["incremental"] = spliced
+    ? {
+        splices_since_full: 3,
+        last_at: trendsStamp(TRENDS_NOW_MS - ageHours * 3_600_000),
+        factor: 0.8731,
+        overlap_days: 88,
+        window_start: "2026-07-13",
+        window_end: "2026-10-10",
+        earliest_window_start: "2026-07-11",
+      }
+    : null;
+  const latestBatch = spliced
+    ? trendsBatch("inc-mock-aal-4", "complete", ageHours, 1, JSON.stringify({ incremental: { f: 0.8731 } }), "incremental")
+    : trendsBatch(`mock-${term.toLowerCase()}-1`, "complete", ageHours, 6, null);
   return {
     ...TRENDS_CONFIG,
     term,
     status: "ok",
     reason: null,
-    batch: trendsBatch(`mock-${term.toLowerCase()}-1`, "complete", ageHours, 6, null),
-    latest_attempt: trendsBatch(`mock-${term.toLowerCase()}-1`, "complete", ageHours, 6, null),
+    batch: latestBatch,
+    latest_attempt: latestBatch,
     raw_windows: rawWindows,
     seams: built.seams,
     rescaled_windows: rescaled,
@@ -9615,8 +9637,10 @@ function trendsSviFor(termIn: string): TrendsSviResponse {
       max_abs_diff: mismatch ? 4.2 : 0,
       same_dates: true,
       matches: !mismatch,
+      scope: spliced ? "before_first_splice" : "whole_series",
     },
     asvi,
+    incremental,
   };
 }
 

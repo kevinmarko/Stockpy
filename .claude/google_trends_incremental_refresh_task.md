@@ -6,11 +6,11 @@ Plan: `.claude/google_trends_incremental_refresh_implementation_plan.md`
       `docs/known_issues/google_trends_rate_limit_phase_lock_2026_11.md` (2026-11-30)
 - [x] Draft the implementation plan
 - [x] Operator review of the plan: flag default off, full re-download every 14 days, low-volume terms out of scope (2026-11-30)
-- [ ] Store: `kind` column + migration, `record_batch(kind=)`, `last_full_completes`, prune per kind
-- [ ] Stitcher: `splice_newest_window`
-- [ ] Daemon: choose full vs incremental per term; incremental path
-- [ ] View/API/webapp: `incremental` block, recompute-check scope, one UI line + mock parity
-- [ ] Settings: three new fields; regenerate `docs/settings_liveness.json`
-- [ ] Tests (stitcher, store, daemon incl. 109-term capacity simulation, view, API, webapp)
-- [ ] Docs: signals/google_trends_asvi.md, architecture/data-layer.md, known-issue doc
+- [x] Store: batch kind via `inc-` id prefix (no migration), `last_full_completes`, `complete_incremental_batches_since`, prune per kind
+- [x] Stitcher: `splice_newest_window`
+- [x] Daemon: choose full vs incremental per term (staggered full period); incremental path
+- [x] View/API/webapp: `incremental` block, `batch.kind`, recompute-check scope, notice + mock parity, browser check
+- [x] Settings: three new fields (liveness file not regenerated; census/liveness tests pass)
+- [x] Tests (stitcher, store, daemon incl. 109-term capacity simulation, view, webapp)
+- [x] Docs: signals/google_trends_asvi.md, architecture/data-layer.md, HOW_TO_GUIDE.md, known-issue doc
 - [ ] `make local-ci`, walkthrough, PR

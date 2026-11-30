@@ -1360,6 +1360,8 @@ The **Search Attention** screen (`/research/trends`, under Research) shows how m
 
 **The recompute check.** For an `ok` term the screen re-runs the stitch from the saved raw windows and compares it day by day with the stitched series stored in the database. "Matches" means the same dates and values equal to within a rounding error, so what you see is exactly what the signal consumes. A mismatch means the stored series came from a different download than the latest complete one, or the stitching code changed since it was saved. It is a warning to look closer, not proof the numbers are wrong; the next complete download for the term replaces the stored series and normally clears it.
 
+**Incremental updates.** With `GOOGLE_TRENDS_INCREMENTAL_REFRESH_ENABLED` on, most refreshes download only the newest window (one request instead of six) and rescale it onto the stored series; a full download still runs every one to two weeks (`GOOGLE_TRENDS_FULL_REFRESH_DAYS`). On such a term the batch status reads `1/1 windows, incremental`, and a blue notice says how many incremental updates there have been since the last full download, the factor the newest window was rescaled by, and how many days it shared with the stored series. The raw windows and seams are still those of the last full download, and the recompute check covers only the days before the first incremental update (the updates replaced the newer days on purpose). The latest ASVI is computed entirely inside the newest window, so the rescale factor does not change it.
+
 **Two things that look like bugs but are not**
 
 - *The newest point is yesterday, not today.* Google reports the current day while it is still accumulating, so it is biased low; the downloader drops those *partial day* rows.

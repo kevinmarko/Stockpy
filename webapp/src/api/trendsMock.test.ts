@@ -24,6 +24,13 @@ describe("trends mock", () => {
       expect(seam.pair_factor).not.toBeNull();
     }
     expect(r.recompute_check?.matches).toBe(true);
+    // AAL is the incremental fixture: the batch card is the one-window
+    // splice, the raw windows still come from the full download.
+    expect(r.batch?.kind).toBe("incremental");
+    expect(r.batch?.windows_expected).toBe(1);
+    expect(r.recompute_check?.scope).toBe("before_first_splice");
+    expect(r.incremental?.splices_since_full).toBe(3);
+    expect(r.incremental?.factor).not.toBeNull();
     // Warm-up ASVI points are null (not 0).
     expect(r.asvi?.points.slice(0, 7).every((p) => p[1] === null)).toBe(true);
     expect(r.asvi?.latest).not.toBeNull();
@@ -47,6 +54,9 @@ describe("trends mock", () => {
     expect((await mockApi.getTrendsSvi("zzzz")).enabled).toBe(false);
     expect((await mockApi.getTrendsSvi("ABR")).batch?.stale).toBe(true);
     const am = await mockApi.getTrendsSvi("AM");
+    expect(am.incremental).toBeNull();
+    expect(am.batch?.kind).toBe("full");
+    expect(am.recompute_check?.scope).toBe("whole_series");
     expect(am.recompute_check?.matches).toBe(false);
     expect(am.recompute_check?.max_abs_diff).toBe(4.2);
   });

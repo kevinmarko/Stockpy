@@ -5427,9 +5427,14 @@ export interface TrendsBatch {
   finished_at: string | null;
   windows_expected: number | null;
   windows_fetched: number | null;
+  /** "full": the whole year as overlapping windows; "incremental": only the
+   * newest window, spliced onto the stored series. */
+  kind: TrendsBatchKind;
   age_hours: number | null;
   stale: boolean | null;
 }
+
+export type TrendsBatchKind = "full" | "incremental";
 
 export interface TrendsTermRow {
   term: string;
@@ -5497,6 +5502,20 @@ export interface TrendsRecomputeCheck {
   max_abs_diff: number | null;
   same_dates: boolean;
   matches: boolean;
+  /** "before_first_splice": incremental splices replaced the newer days, so
+   * only the days before the first splice's window are compared. */
+  scope: "whole_series" | "before_first_splice";
+}
+
+/** Incremental downloads since the last full one (data/trends_view.py::_incremental_view). */
+export interface TrendsIncremental {
+  splices_since_full: number;
+  last_at: string | null;
+  factor: number | null;
+  overlap_days: number | null;
+  window_start: string | null;
+  window_end: string | null;
+  earliest_window_start: string | null;
 }
 
 export interface TrendsAsvi {
@@ -5518,6 +5537,7 @@ export interface TrendsSviResponse extends TrendsConfig {
   stitched: TrendsStitched | null;
   recompute_check: TrendsRecomputeCheck | null;
   asvi: TrendsAsvi | null;
+  incremental: TrendsIncremental | null;
 }
 
 // ---- Paper outcomes (GET /strategy/paper-outcomes; pilots/paper_outcomes.py) ----
