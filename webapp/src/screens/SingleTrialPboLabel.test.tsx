@@ -15,6 +15,8 @@ import { ValidationTrend } from "../components/ValidationTrend";
 import { DynamicWeightsBody } from "../components/DynamicWeightsPanel";
 import { HonestyRow } from "../components/ui";
 import { mockDynamicWeights } from "../api/mock";
+import { api } from "../api/client";
+import type { StrategyHealthRow } from "../api/types";
 import { __resetThresholdsCache } from "../help/thresholds";
 
 const LABEL = "— (single trial)";
@@ -75,5 +77,56 @@ describe("single-trial PBO is labeled, not shown as a measurement", () => {
   it("Honesty row: an unknown basis keeps the recorded number", () => {
     render(<HonestyRow h={{ sharpe: 1, dsr: 0.97, pbo: 0.2, max_drawdown: 0.1, deployable: true }} />);
     expect(screen.getByText("PBO 0.20")).toHaveClass("badge-good");
+  });
+});
+
+// Batch review 13 (br012): a PBO that is null/NaN is unmeasured and failed the
+// gate closed. It is never labelled single-trial / "passes by convention",
+// even if a stale payload still carries pbo_basis "single_trial".
+describe("an unmeasured (null) PBO is never the single-trial convention", () => {
+  beforeEach(() => __resetThresholdsCache());
+  afterEach(() => vi.restoreAllMocks());
+
+  it("Strategy Health mock: the null-PBO card reads 'PBO —', neutral", async () => {
+    inRouter(<StrategyHealth />);
+    const card = await screen.findByTestId("strategy-health-card-deep-value");
+    const chip = within(card).getByText(/^PBO/);
+    expect(chip).toHaveTextContent("PBO —");
+    expect(chip).not.toHaveTextContent(LABEL);
+    expect(chip.closest(".badge")).toHaveClass("badge-neutral");
+  });
+
+  it("Strategy Health GateChip: a stale single_trial basis with a null value is not labelled", async () => {
+    const row: StrategyHealthRow = {
+      pilot_id: "stale-basis",
+      pilot_name: "Stale Basis",
+      strategy_id: "macd_trend",
+      deployable: false,
+      gates: [
+        { key: "pbo", label: "PBO", value: null, threshold: 0.5, direction: "below", passed: null },
+      ],
+      pbo_basis: "single_trial",
+      is_options_selling: false,
+      stress_gate_passed: true,
+      report_date: "2026-07-10",
+      trend: [],
+      reason: null,
+    };
+    vi.spyOn(api, "getStrategyHealth").mockResolvedValue([row]);
+    inRouter(<StrategyHealth />);
+    const card = await screen.findByTestId("strategy-health-card-stale-basis");
+    const chip = within(card).getByText(/^PBO/);
+    expect(chip).toHaveTextContent("PBO —");
+    expect(chip).not.toHaveTextContent(LABEL);
+  });
+
+  it("Honesty row: null PBO with a single_trial basis renders '—', not the label", () => {
+    render(
+      <HonestyRow
+        h={{ sharpe: 1.01, dsr: 1.0, pbo: null, pbo_basis: "single_trial", max_drawdown: 0.21, deployable: false }}
+      />,
+    );
+    expect(screen.queryByText(`PBO ${LABEL}`)).toBeNull();
+    expect(screen.getByText("PBO —")).toHaveClass("badge-neutral");
   });
 });

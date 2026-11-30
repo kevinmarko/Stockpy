@@ -1696,20 +1696,27 @@ _EDGAR_DATE_ONLY_STAMP_HOUR_ET = 20  # after the 16:00 close and the 17:30 EDGAR
 def _edgar_filing_stamp(date_str: Any, acceptance: Any = None) -> Optional[datetime]:
     """UTC as-of timestamp for an EDGAR filing, never earlier than it was public.
 
-    ``acceptance`` (the submissions feed's ``acceptanceDateTime``, UTC, e.g.
-    ``2026-11-02T21:05:33.000Z``) is the real moment the filing became public and
-    is used when present. A date-only ``filingDate`` / EFTS ``file_date`` is
+    ``acceptance`` (the submissions feed's ``acceptanceDateTime``, e.g.
+    ``2026-11-02T16:05:33.000Z``) is the moment the filing became public and is
+    used when present. Its timezone is not verified: SEC index pages show
+    acceptance times in Eastern time, and the feed may append ``Z`` to an ET
+    wall clock. The wall clock is therefore read both as America/New_York and
+    as UTC and the LATER instant is used, so the stamp can never precede
+    publication whichever convention the feed uses (an ET reading is the later
+    one for any US offset; batch review 13, br001). A date-only ``filingDate`` / EFTS ``file_date`` is
     stamped 20:00 America/New_York ON that date, not 00:00 UTC: midnight UTC is
     19:00/20:00 ET on the PREVIOUS day, i.e. before the filing existed, which
     leaks it into the prior session. Returns None when neither parses.
     """
     if isinstance(acceptance, str) and acceptance.strip():
         try:
-            return datetime.strptime(acceptance.strip()[:19], "%Y-%m-%dT%H:%M:%S").replace(
-                tzinfo=timezone.utc
-            )
+            wall = datetime.strptime(acceptance.strip()[:19], "%Y-%m-%dT%H:%M:%S")
         except ValueError:
-            pass
+            wall = None
+        if wall is not None:
+            as_utc = wall.replace(tzinfo=timezone.utc)
+            as_et = wall.replace(tzinfo=ZoneInfo("America/New_York")).astimezone(timezone.utc)
+            return max(as_utc, as_et)
     if not date_str or not isinstance(date_str, str):
         return None
     try:

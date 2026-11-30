@@ -857,3 +857,73 @@ class TestCachedDecoratorSkipsEmptyResults:
         assert _is_empty_result(pd.DataFrame())
         assert not _is_empty_result(pd.DataFrame({"a": [1]}))
         assert not _is_empty_result(0) and not _is_empty_result({"a": 1})
+
+
+class TestCachedDecoratorNegativeCachesEmptyAnswers:
+    """Batch review 13 (br013): a genuinely empty answer (a non-dividend payer,
+    no analyst ratings) is cached for a short negative TTL, not refetched on
+    every call; None (the failed-fetch signal) is still never stored, and an
+    empty answer is never held for the cadence's full TTL (f0335)."""
+
+    @pytest.mark.parametrize("empty", [{}, [], pd.DataFrame()])
+    def test_empty_answer_is_served_from_cache_within_the_negative_ttl(self, tmp_cache: Cache, empty) -> None:
+        from cache.cache_store import _inject_cache, cached
+
+        _inject_cache(tmp_cache)
+        try:
+            calls = {"n": 0}
+
+            @cached("t_dec_neg", Cadence.QUARTERLY)
+            def fetch(sym: str):
+                calls["n"] += 1
+                return empty
+
+            fetch("KO")
+            fetch("KO")
+            assert calls["n"] == 1  # the second call is a cache hit, not a vendor call
+        finally:
+            _inject_cache(None)
+
+    def test_empty_answer_ttl_is_short_not_the_cadence_ttl(self, tmp_cache: Cache) -> None:
+        from datetime import datetime, timezone
+
+        from cache.cache_store import CADENCE_TTL, EMPTY_RESULT_TTL, _inject_cache, cached
+
+        _inject_cache(tmp_cache)
+        try:
+            @cached("t_dec_neg_ttl", Cadence.YEARLY)
+            def fetch(sym: str):
+                return {}
+
+            before = datetime.now(timezone.utc)
+            fetch("KO")
+            row = tmp_cache._conn.execute(
+                "SELECT expires_at FROM cache_entries WHERE namespace = ?", ("t_dec_neg_ttl",)
+            ).fetchone()
+            expires = datetime.fromisoformat(row[0])
+            assert expires - before <= EMPTY_RESULT_TTL + timedelta(seconds=5)
+            assert EMPTY_RESULT_TTL < CADENCE_TTL[Cadence.YEARLY]
+        finally:
+            _inject_cache(None)
+
+    def test_expired_empty_answer_refetches(self, tmp_cache: Cache) -> None:
+        from cache.cache_store import _inject_cache, cached
+
+        _inject_cache(tmp_cache)
+        try:
+            calls = {"n": 0}
+
+            @cached("t_dec_neg_exp", Cadence.QUARTERLY)
+            def fetch(sym: str):
+                calls["n"] += 1
+                return {} if calls["n"] == 1 else {"v": 1}
+
+            assert fetch("KO") == {}
+            tmp_cache._conn.execute(
+                "UPDATE cache_entries SET expires_at = ? WHERE namespace = ?",
+                ("2000-01-01T00:00:00+00:00", "t_dec_neg_exp"),
+            )
+            assert fetch("KO") == {"v": 1}
+            assert calls["n"] == 2
+        finally:
+            _inject_cache(None)

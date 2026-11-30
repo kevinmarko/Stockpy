@@ -693,20 +693,25 @@ def compute_promotions(limit: int = 100) -> Dict[str, Any]:
     payload["rows"] = rows
     adopted = [r for r in rows if r["status"] in _ADOPTED_STATUSES]
     payload["adoptions"] = len(adopted)
-    survive = 1.0
+    # Σα capped at 1 (the union bound): valid whether or not the studies'
+    # samples are independent. Since 2026-11-30 S2, S4, S5 and S6 read the
+    # same main_pipeline entries concurrently, so the independence-only
+    # 1 − Π(1 − α) understated it (docs/experiments/README.md adoption
+    # ledger; batch review 13, br018).
+    total_alpha = 0.0
     missing = []
     for r in adopted:
         a = alphas.get(r["study_id"])
         if a is None:
             missing.append(r["study_id"])
             continue
-        survive *= 1.0 - a
+        total_alpha += a
     if missing:
         payload["bound_note"] = f"alpha unknown for {', '.join(sorted(set(missing)))}: bound unavailable"
     else:
-        payload["cumulative_false_adoption_bound"] = 1.0 - survive
+        payload["cumulative_false_adoption_bound"] = min(1.0, total_alpha)
         payload["bound_note"] = (
-            "1 − Π(1 − α) over every adoption so far (README adoption ledger); "
-            "0 while nothing has been adopted."
+            "Σα over every adoption so far, capped at 1 (README adoption ledger): the bound holds "
+            "whether or not the studies' samples are independent; 0 while nothing has been adopted."
         )
     return payload

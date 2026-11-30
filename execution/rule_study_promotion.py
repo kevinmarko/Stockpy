@@ -1495,6 +1495,15 @@ def _apply(study: RuleStudy, store: Any, d: _Decision, settings_obj: Any, flags_
         return _release(study, store, d, pid, token, S_REFUSED,
                         f"live_changed: {key}={live!r} != control arm {study.control_arm} {control!r}",
                         result, value_before=live)
+    # The rest of the baseline, re-checked on the fresh view too: _decide ran
+    # it against this process's settings, which may predate another study's
+    # adoption (e.g. S2 moving the ATR multiple under a pending S5 trailing
+    # stop, which would then run at a multiple S5 never measured; batch
+    # review 13, br017).
+    baseline = _baseline_reason(study, d.change, fresh)
+    if baseline is not None:
+        return _release(study, store, d, pid, token, S_REFUSED, f"baseline_changed:{baseline}",
+                        result, value_before=live)
     # Still this run's slot? A recovery may have re-claimed a slow run's row.
     cur = _safe_get(store, pid)
     if cur is None:

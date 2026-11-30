@@ -384,7 +384,7 @@ export function Comparison() {
                   // A single-trial PBO (the gate's 0.0 convention) is not a
                   // measurement, so it never wins the "best PBO" highlight.
                   const pbos = selectedPilots
-                    .filter(p => !isSingleTrialPbo(p.headline.pbo_basis))
+                    .filter(p => !isSingleTrialPbo(p.headline.pbo_basis, p.headline.pbo))
                     .map(p => p.headline.pbo)
                     .filter((v): v is number => v != null);
                   const minPbo = pbos.length > 0 ? Math.min(...pbos) : Infinity;
@@ -461,7 +461,7 @@ export function Comparison() {
                             className="num"
                             style={{
                               ...cellStyle,
-                              ...(isSingleTrialPbo(p.headline.pbo_basis) ? {} : getHeatmap(p.headline.pbo, minPbo)),
+                              ...(isSingleTrialPbo(p.headline.pbo_basis, p.headline.pbo) ? {} : getHeatmap(p.headline.pbo, minPbo)),
                             }}
                           >
                             {fmtPbo(p.headline.pbo, p.headline.pbo_basis, 2)}

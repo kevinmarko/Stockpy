@@ -9,7 +9,7 @@
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { MemoryRouter } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { LabScoreboard } from "./LabScoreboard";
+import { LabScoreboard, summaryParts } from "./LabScoreboard";
 import { Experiments } from "../screens/Experiments";
 import { api } from "../api/client";
 import {
@@ -277,5 +277,32 @@ describe("Experiments view toggle", () => {
       </MemoryRouter>
     );
     expect(await screen.findByTestId("sb-section-main_pipeline")).toBeInTheDocument();
+  });
+});
+
+// Batch review 13 (br008): the summary's breakdown lists every status the backend counts, so it
+// always sums to the tile's test count; an unknown future key is rendered, never dropped.
+describe("summary breakdown covers every counted status", () => {
+  it("lists adopted, rolled back and backtest-only rows and sums to the test count", async () => {
+    const snap: LabScoreboardSnapshot = {
+      ...MOCK_LAB_SCOREBOARD,
+      summary: {
+        tests: 7,
+        by_status: { collecting: 2, adopted: 1, rolled_back: 1, backtest_only: 1, unavailable: 1, not_started: 1 },
+      },
+    };
+    stub(snap);
+    renderBoard();
+    const tile = await screen.findByTestId("sb-tile-tests");
+    expect(tile).toHaveTextContent("1 adopted");
+    expect(tile).toHaveTextContent("1 rolled back");
+    expect(tile).toHaveTextContent("1 backtest only");
+    const breakdown = tile.lastElementChild?.textContent ?? "";
+    const sum = breakdown.split(" · ").map((part) => parseInt(part, 10));
+    expect(sum.reduce((a, b) => a + b, 0)).toBe(7);
+  });
+
+  it("renders a status key it does not know rather than dropping it", () => {
+    expect(summaryParts({ collecting: 1, brand_new_state: 2 })).toEqual(["1 collecting", "2 brand new state"]);
   });
 });

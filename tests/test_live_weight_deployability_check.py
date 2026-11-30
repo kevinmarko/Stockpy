@@ -148,3 +148,13 @@ def test_snapshot_field_null_when_evaluation_fails(monkeypatch):
     import shared.live_weight_deployability as m
     monkeypatch.setattr(m, "live_weight_deployability", lambda *a, **k: 1 / 0)
     assert mo._live_weight_deployability_for_snapshot() is None
+
+
+def test_preflight_nan_pbo_is_never_single_trial(tmp_path):
+    """Batch review 13 (br012): a single-trial run whose PBO is null failed the
+    gate closed on missing data; the preflight line must not call it the
+    single-trial convention."""
+    _write(tmp_path, "cross_sectional_momentum", pbo=None, n_trials=1, pbo_basis="single_trial")
+    r = check_live_weight_deployability(tmp_path)
+    assert "single trial" not in r.reason
+    assert "PBO n/a" in r.reason

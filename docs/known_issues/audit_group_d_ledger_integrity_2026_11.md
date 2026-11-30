@@ -26,7 +26,7 @@ Tests: `tests/test_audit_group_d_{daemon_dry_run,paper_reset,manual_trades_filte
 
 * **Root cause.** `global_meta_registry` is a process-global singleton; the bootstrap only called `register()`. The disabled path and the not-deployable / not-loadable paths left an earlier cycle's labeler in place, so in the warm daemon a revoked labeler kept gating sizing until restart.
 * **Fix.** Each call computes the ids it manages (`META_LABELED_SIGNAL_IDS` or the `signal_ids` override, plus `META_LABELING_BACKFILL_ELIGIBLE_SIGNALS`), and after the loads unregisters every managed id that did not pass; the disabled path clears them too. Unregistering after the loads (not before) means the registry is never empty while pickles are read, since an empty registry reads as `P=1.0` and bypasses the gate. Ids the bootstrap does not manage are never touched.
-* **Note.** Revocation also happens on a transient load failure (fail closed in the sense the brief asked for: do not keep gating from a labeler that this cycle could not confirm), which restores `P=1.0` for that signal until the next successful bootstrap.
+* **Note (superseded 2026-11-30, batch review 13 br003).** Revocation used to also happen on a transient load failure, which restored `P=1.0` (no gate) for that signal until the next successful bootstrap. It now happens only on definitive outcomes (flag off, a registry row read as non-deployable, no pickle on disk, incompatible features); a registry/pickle read error or a `register()` error keeps the earlier registration and logs a warning. See `docs/known_issues/batch_review_13_fixes_2026_11.md`.
 
 ## w217 - S5 adoption keys not matched or disclosed
 

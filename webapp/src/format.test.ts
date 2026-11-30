@@ -190,7 +190,16 @@ describe("fmtPbo (single-trial PBO labeling, validation/pbo_basis.py)", () => {
   it("labels a single-trial PBO whatever number was recorded", () => {
     expect(fmtPbo(0, "single_trial")).toBe("— (single trial)");
     expect(fmtPbo(0, "single_trial", 1, { asPct: true })).toBe("— (single trial)");
-    expect(isSingleTrialPbo("single_trial")).toBe(true);
+    expect(isSingleTrialPbo("single_trial", 0)).toBe(true);
+  });
+
+  it("checks finiteness first: a null/NaN PBO is never single-trial (br012)", () => {
+    expect(fmtPbo(null, "single_trial")).toBe("—");
+    expect(fmtPbo(undefined, "single_trial", 1, { asPct: true })).toBe("—");
+    expect(fmtPbo(Number.NaN, "single_trial")).toBe("—");
+    expect(isSingleTrialPbo("single_trial", null)).toBe(false);
+    expect(isSingleTrialPbo("single_trial", undefined)).toBe(false);
+    expect(isSingleTrialPbo("single_trial", Number.NaN)).toBe(false);
   });
 
   it("formats a measured or unknown-basis PBO as before", () => {
@@ -198,7 +207,7 @@ describe("fmtPbo (single-trial PBO labeling, validation/pbo_basis.py)", () => {
     expect(fmtPbo(0.31, null)).toBe("0.31");
     expect(fmtPbo(0.31, undefined, 1, { asPct: true })).toBe("31.0%");
     expect(fmtPbo(null, "cpcv")).toBe("—");
-    expect(isSingleTrialPbo("cpcv")).toBe(false);
-    expect(isSingleTrialPbo(null)).toBe(false);
+    expect(isSingleTrialPbo("cpcv", 0.31)).toBe(false);
+    expect(isSingleTrialPbo(null, 0.31)).toBe(false);
   });
 });

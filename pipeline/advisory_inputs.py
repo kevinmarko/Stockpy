@@ -1419,22 +1419,39 @@ def build_context_extras(
                 _intraday_provider = get_provider()
             except Exception:
                 _intraday_provider = None
+            from execution.model_trade_policy import filter_model_trades
+
             _excursion: Dict[str, Dict[str, float]] = {}
+            # One batch read and one model-trade filter per cycle, not one
+            # query + filter per symbol (CLAUDE.md "Per-symbol loops do
+            # per-symbol work only"; batch review 13, br019). The filter's
+            # exclusions and round-trip merges are keyed on the symbol, so
+            # filtering the combined frame equals filtering each symbol's.
+            # Model outcomes only (same rule as evaluate_portfolio): a manual
+            # MCP 'Manual Trade' row must not become the displayed MFE/MAE/
+            # Edge Ratio of this symbol. A failed read degrades to "no
+            # history" for every symbol, as the per-symbol read did.
+            _model_hist_by_symbol: Dict[str, pd.DataFrame] = {}
+            try:
+                _symbols = [s for s, d in bars_dict.items() if d is not None and not d.empty]
+                _batch = _store.get_trade_histories_batch(_symbols) if _symbols else {}
+                _frames = [f for f in (_batch or {}).values() if f is not None and not f.empty]
+                if _frames:
+                    _all_th = filter_model_trades(pd.concat(_frames, ignore_index=True))
+                    if not _all_th.empty:
+                        _model_hist_by_symbol = {
+                            str(k): g for k, g in _all_th.groupby(
+                                _all_th["symbol"].astype(str).str.strip().str.upper()
+                            )
+                        }
+            except Exception as _exc:  # noqa: BLE001 -- degrade, never crash the cycle
+                logger.debug("excursion: batch trade-history read failed (%s)", _exc)
+                _model_hist_by_symbol = {}
             for _s, _d in bars_dict.items():
                 if _d is None or _d.empty:
                     continue
-                try:
-                    _th = _store.get_trade_history(_s)
-                except Exception:
-                    continue
+                _th = _model_hist_by_symbol.get(str(_s).strip().upper())
                 if _th is None or _th.empty:
-                    continue
-                # Model outcomes only (same rule as evaluate_portfolio): a
-                # manual MCP 'Manual Trade' row must not become the displayed
-                # MFE/MAE/Edge Ratio of this symbol.
-                from execution.model_trade_policy import filter_model_trades
-                _th = filter_model_trades(_th)
-                if _th.empty:
                     continue
                 _th = _th.copy()
                 _th["entry_ts"] = pd.to_datetime(_th["entry_ts"])

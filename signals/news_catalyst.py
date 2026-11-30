@@ -275,8 +275,8 @@ def score_headlines(
       pipeline — the pipeline itself was already constructed with
       ``truncation=True, max_length=512`` (see ``_get_finbert_pipeline``);
       this mirrors that same limit at the call site.
-    - When ``use_cache`` and ``settings.FINBERT_SCORE_CACHE_ENABLED`` are
-      both true (and ``settings.HISTORICAL_STORE_ENABLED`` is true — the
+    - When ``pipeline`` is given and ``use_cache`` and
+      ``settings.FINBERT_SCORE_CACHE_ENABLED`` are both true (and ``settings.HISTORICAL_STORE_ENABLED`` is true — the
       DB-layer master switch), checks ``data/historical_store.py``'s
       ``finbert_score_cache`` (keyed by SHA-256 content hash — see
       ``_content_hash``) first; only cache MISSES are scored, and every
@@ -301,8 +301,13 @@ def score_headlines(
     hashes: List[str] = [_content_hash(h or "") for h in headlines]
 
     # ---- 1. Cache lookup (content-hash, per headline) ----
+    # The cache holds FinBERT scores only, so a lexicon pass (pipeline None:
+    # FINBERT_ENABLED off, or transformers not loading) neither reads nor
+    # writes it: a FinBERT row from an earlier cycle must never override the
+    # lexicon decision or mix two scorers in one cycle (batch review 13, br004).
     cache_enabled = (
         use_cache
+        and pipeline is not None
         and bool(getattr(_settings, "HISTORICAL_STORE_ENABLED", True))
         and bool(getattr(_settings, "FINBERT_SCORE_CACHE_ENABLED", True))
     )

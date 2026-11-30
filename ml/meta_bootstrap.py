@@ -286,18 +286,29 @@ def bootstrap_meta_registry(
         )
         return []
 
+    # Ids whose state this call could NOT read (registry/pickle read error,
+    # register() raising). Revocation is for definitive outcomes only (flag
+    # off, a registry row read as non-deployable, no pickle on disk, an
+    # incompatible feature schema): an empty registry reads as P=1.0 and
+    # bypasses meta_hard_gate, so a transient I/O error (registry.yaml being
+    # rewritten, a half-written pickle) must leave an earlier registration in
+    # place rather than loosen the sizing gate (CONSTRAINT #6; batch review
+    # 13, br003).
+    uncertain: set = set()
+    registry_unreadable = False
     try:
         from ml.registry_io import load_registry  # noqa: PLC0415
         registry_data = load_registry(registry_path)
     except Exception as exc:
-        # Fail closed (see _is_deployable's docstring): an unreadable registry
-        # means every signal_id below resolves to non-deployable, not "assume
-        # it's fine".
+        # Nothing NEW activates on an unreadable registry (see _is_deployable's
+        # docstring), but what an earlier cycle registered stays registered.
         logger.warning(
             "bootstrap_meta_registry: could not load ml/registry.yaml (%s) — "
-            "treating every meta-labeler as non-deployable.", exc,
+            "registering no new meta-labeler and keeping any existing "
+            "registration until the registry reads again.", exc,
         )
         registry_data = {}
+        registry_unreadable = True
 
     registered: List[str] = []
     for signal_id in ids:
@@ -307,8 +318,9 @@ def bootstrap_meta_registry(
             # A corrupt/incompatible pickle must not crash startup.
             logger.warning(
                 "bootstrap_meta_registry: failed to load meta-labeler for %r "
-                "(%s) — skipping.", signal_id, exc,
+                "(%s) — skipping; any existing registration is kept.", signal_id, exc,
             )
+            uncertain.add(signal_id)
             continue
 
         if labeler is None:
@@ -319,6 +331,10 @@ def bootstrap_meta_registry(
                 "bootstrap_meta_registry: no saved meta-labeler for %r — "
                 "leaving unregistered (signal treated as P=1.0).", signal_id,
             )
+            continue
+
+        if registry_unreadable:
+            uncertain.add(signal_id)
             continue
 
         deployable, dsr, pbo = _is_deployable(f"meta_labeler_{signal_id}", registry_data)
@@ -344,8 +360,9 @@ def bootstrap_meta_registry(
         except Exception as exc:
             logger.warning(
                 "bootstrap_meta_registry: failed to register meta-labeler for "
-                "%r (%s) — skipping.", signal_id, exc,
+                "%r (%s) — skipping; any existing registration is kept.", signal_id, exc,
             )
+            uncertain.add(signal_id)
             continue
 
     if getattr(settings, "META_LABELING_BACKFILL_BRIDGE_ENABLED", False):
@@ -359,11 +376,16 @@ def bootstrap_meta_registry(
             except Exception as exc:
                 logger.warning(
                     "bootstrap_meta_registry: failed to load backfill meta-labeler for %r "
-                    "(%s) — skipping.", signal_id, exc,
+                    "(%s) — skipping; any existing registration is kept.", signal_id, exc,
                 )
+                uncertain.add(signal_id)
                 continue
 
             if labeler is None:
+                continue
+
+            if registry_unreadable:
+                uncertain.add(signal_id)
                 continue
 
             deployable, dsr, pbo = _is_deployable(f"meta_labeler_backfill_{signal_id}", registry_data)
@@ -397,15 +419,17 @@ def bootstrap_meta_registry(
             except Exception as exc:
                 logger.warning(
                     "bootstrap_meta_registry: failed to register backfill meta-labeler for "
-                    "%r (%s) — skipping.", signal_id, exc,
+                    "%r (%s) — skipping; any existing registration is kept.", signal_id, exc,
                 )
+                uncertain.add(signal_id)
                 continue
 
-    # Revocation: a managed id that did not pass this call (model removed,
-    # made non-deployable, failed to load/register) must not keep gating from
-    # an earlier call. Done after the loads so the registry is never empty
-    # while pickles are read (a concurrent reader would see P=1.0).
-    _unregister_managed(managed_ids, keep=registered)
+    # Revocation: a managed id that definitively failed this call (model
+    # removed, read as non-deployable, incompatible features) must not keep
+    # gating from an earlier call. An id this call could not read (``uncertain``)
+    # keeps its earlier registration. Done after the loads so the registry is
+    # never empty while pickles are read (a concurrent reader would see P=1.0).
+    _unregister_managed(managed_ids, keep=set(registered) | uncertain)
 
     if registered:
         logger.info(

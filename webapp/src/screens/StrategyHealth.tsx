@@ -70,7 +70,7 @@ function getGateHeatmapStyle(gate: StrategyHealthGate): React.CSSProperties {
 function GateChip({ gate, pboBasis }: { gate: StrategyHealthGate; pboBasis?: string | null }) {
   // A single-trial PBO is the gate's 0.0 convention, not a measurement
   // (validation/pbo_basis.py): labeled, neutral, never a green "0.00".
-  const singleTrial = gate.key === "pbo" && isSingleTrialPbo(pboBasis);
+  const singleTrial = gate.key === "pbo" && isSingleTrialPbo(pboBasis, gate.value);
   const cls = singleTrial
     ? "badge badge-neutral"
     : gate.passed == null ? "badge badge-neutral" : gate.passed ? "badge badge-good" : "badge badge-bad";
@@ -143,7 +143,7 @@ function trendToCurve(row: StrategyHealthRow, metric: TrendMetricKey): CurvePoin
   return row.trend
     .filter((t): t is typeof t & { report_date: string } =>
       t.report_date != null && t[metric] != null &&
-      !(metric === "pbo" && isSingleTrialPbo(t.pbo_basis))
+      !(metric === "pbo" && isSingleTrialPbo(t.pbo_basis, t.pbo))
     )
     .map((t) => ({ date: t.report_date, value: t[metric] as number }));
 }

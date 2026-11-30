@@ -549,7 +549,8 @@ class ValidationReport:
             # What `pbo` is based on (validation/pbo_basis.py): "single_trial"
             # when n_trials <= 1 -- PBO is the documented 0.0 convention, not
             # a measurement, though it still passes the gate -- or "cpcv".
-            "pbo_basis": pbo_basis(self.n_trials),
+            # None when pbo itself is NaN (unmeasured; never labelled).
+            "pbo_basis": pbo_basis(self.n_trials, self.pbo),
             "dsr": _json_float(self.dsr),
             # Exact inputs behind `dsr` (see ValidationReport.dsr_inputs),
             # NaN-free, for the family-wise multiple-testing sweep.
@@ -1576,7 +1577,7 @@ class StrategyValidationHarness:
             paths=report.paths,
             distribution=report.distribution.tolist(),
             n_trials=report.n_trials,
-            pbo_basis=pbo_basis(report.n_trials),
+            pbo_basis=pbo_basis(report.n_trials, report.pbo),
             is_options_selling=report.is_options_selling,
             stress_gate_passed=report.stress_gate_passed,
             stress_summary=format_stress_summary(report.stress_test_results) if report.is_options_selling else "",
@@ -1640,7 +1641,7 @@ class StrategyValidationHarness:
             pbo=report.pbo,
             mean_oos_sharpe=report.mean_oos_sharpe,
             n_trials=report.n_trials,
-            pbo_basis=pbo_basis(report.n_trials),
+            pbo_basis=pbo_basis(report.n_trials, report.pbo),
             paths=report.paths,
             distribution=report.distribution.tolist(),
             ann_freq=ann_freq,

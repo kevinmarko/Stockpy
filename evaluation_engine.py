@@ -58,6 +58,16 @@ except ImportError:
     QUANTFAA_AVAILABLE = False
 
 
+
+def _heat_halted_advice(advice):
+    """Robinhood advice for a row the portfolio heat limit halted: no fresh
+    capital. ``N/A`` (no Robinhood position) stays as it is."""
+    if not isinstance(advice, str) or advice == "N/A":
+        return advice
+    if advice.startswith("No current position"):
+        return "No current position. Entry halted by the portfolio heat limit."
+    return "Fresh capital halted (portfolio heat limit): do not add; maintain the existing position."
+
 class EvaluationEngine:
     """
     Handles post-trade analytics, asset allocation optimization,
@@ -1336,11 +1346,22 @@ class EvaluationEngine:
             # Action_Signal_Pre_Macro (the paper ledger's pre-macro action,
             # PAPER_PIPELINE_SKIP_REGIME_GATES) gets the same halt: skipping
             # the regime vetoes on paper never skips the heat limit.
+            halted = (
+                df['Action Signal'].isin(["BUY", "STRONG BUY"])
+                if 'Action Signal' in df.columns else pd.Series(False, index=df.index)
+            )
             for _sig_col in ('Action Signal', 'Action_Signal_Pre_Macro'):
                 if _sig_col in df.columns:
                     df[_sig_col] = df[_sig_col].apply(
                         lambda s: "AVOID (HEAT LIMIT)" if s in ["BUY", "STRONG BUY"] else s
                     )
+            # 'Robinhood Advice' was written by evaluate_security from the
+            # pre-halt BUY ("Accumulate more"): rewrite it for the halted rows
+            # so it never contradicts the final AVOID (batch review 13, br005).
+            if 'Robinhood Advice' in df.columns and bool(halted.any()):
+                df.loc[halted, 'Robinhood Advice'] = df.loc[halted, 'Robinhood Advice'].apply(
+                    _heat_halted_advice
+                )
 
         # 3. Evaluate Brinson-Fachler Sector Attribution
         if 'sector' in df.columns and not benchmark_df.empty:

@@ -124,7 +124,9 @@ export type PilotCategory =
  * one trial (n_trials <= 1), so the PBO is the documented 0.0 convention — it
  * still passes the PBO gate, but it is NOT a measurement; render
  * "— (single trial)" (`format.ts::fmtPbo`), never 0.00. `"cpcv"`: a real CPCV
- * rank statistic. `null`/absent: the trial count is unknown (an older record).
+ * rank statistic. `null`/absent: the trial count is unknown (an older record)
+ * or the PBO itself is null/NaN (unmeasured: the gate failed closed, so it is
+ * never the single-trial convention; `isSingleTrialPbo` also checks the value).
  */
 export type PboBasis = "single_trial" | "cpcv";
 
@@ -6086,7 +6088,8 @@ export interface RuleStudyPromotionsResponse {
   rollback_writes_enabled: boolean | null;
   rows: RuleStudyPromotionRow[];
   adoptions: number | null;
-  /** 1 − Π(1 − α) over every adoption; null (with `bound_note`) when an alpha is unknown. */
+  /** Σα over every adoption, capped at 1 (valid for the concurrent studies' dependent samples;
+   *  pilots/rule_study_lab.py); null (with `bound_note`) when an alpha is unknown. */
   cumulative_false_adoption_bound: number | null;
   bound_note: string | null;
 }
