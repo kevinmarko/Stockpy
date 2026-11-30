@@ -615,11 +615,22 @@ class MacroEconomicDTO(BaseDTO):
         if not math.isfinite(self.sahm_rule_indicator):
             self.sahm_rule_indicator = float("nan")
             data_unavailable = True
-        self.yield_curve: float = self._to_float(yield_curve_10y_2y) # Yield spread (Negative = Inverted)
-        self.credit_spread: float = self._to_float(high_yield_oas)   # High-Yield OAS (Risk Indicator)
+        # The three other kill-switch / regime inputs get the same treatment
+        # (sw061): an explicit None, an unparsable value or a non-finite one
+        # is NaN and forces data_unavailable. They used to coerce None to a
+        # benign 0.0 and pass NaN through, and a NaN VIX makes ``vix > 30``
+        # False -- the kill switch failed OPEN on a missing VIX. (An omitted
+        # vix_value still takes its 15.0 default, the long-standing contract
+        # of the constructor's callers; production builders pass it.)
+        self.yield_curve: float = self._to_float(yield_curve_10y_2y, float("nan"))  # Yield spread (Negative = Inverted)
+        self.credit_spread: float = self._to_float(high_yield_oas, float("nan"))  # High-Yield OAS (Risk Indicator)
         self.inflation: float = self._to_float(inflation_rate)
         self.nominal_10y: float = self._to_float(nominal_10y)
-        self.vix: float = self._to_float(vix_value)
+        self.vix: float = self._to_float(vix_value, float("nan"))
+        for _attr in ("yield_curve", "credit_spread", "vix"):
+            if not math.isfinite(getattr(self, _attr)):
+                setattr(self, _attr, float("nan"))
+                data_unavailable = True
         # Second-opinion probability from regime/hmm_regime.py's
         # HMMRegimeDetector.predict_proba()['risk_on_probability']. None means
         # the HMM did not run this cycle (e.g. insufficient history) -- in

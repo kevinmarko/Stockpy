@@ -310,6 +310,24 @@ SAFETY_CRITICAL_KEY_REASONS: dict[str, str] = {
         "alongside ADVISORY_ONLY and the kill switch as one of the "
         "independent execution gates that must not be weakened."
     ),
+    "PAPER_TRADING": (
+        "The platform-wide paper/live posture. False is 'going live' "
+        "(execution/broker_selection.py::is_going_live): the automated "
+        "pipeline stops placing paper orders and real money moves only "
+        "through the Robinhood queue. It sits beside ADVISORY_ONLY and "
+        "DRY_RUN as one of the execution-posture switches, and CLAUDE.md "
+        "lists it among the real-money keys whose change needs the operator, "
+        "so a silent flip needs typed confirmation too (sw001, "
+        "docs/known_issues/sweep_safety_gate_fixes_2026_11.md)."
+    ),
+    "ROBINHOOD_MAX_NOTIONAL_PER_ORDER": (
+        "Dollar cap on every real-money Robinhood order the queue builds "
+        "(execution/queue_builder.py) and the agentic preflight checks; 0 = "
+        "unset, which makes the preflight veto every BUY. Raising it lets a "
+        "single real order grow, so it is the same risk class as "
+        "ROBINHOOD_MIN_NOTIONAL_PER_ORDER (already typed-confirmation) and "
+        "needs the same confirmation (sw001)."
+    ),
     "ROBINHOOD_MIN_NOTIONAL_PER_ORDER": (
         "Dollar floor for a real-money Robinhood BUY: the queue rounds a sized "
         "BUY below it UP to it when it fits under ROBINHOOD_MAX_NOTIONAL_PER_ORDER, "

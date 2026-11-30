@@ -5690,7 +5690,12 @@ class BrokerExecutionStep(PipelineStep):
             return
 
         # 6. Broker Execution
-        effective_dry_run = ctx.force_account # Or pass it in context
+        # ctx.force_account IS the cycle's effective dry run: main_orchestrator.
+        # _main_body_impl sets it from --dry-run OR settings.DRY_RUN, and it
+        # reaches OrderManager(dry_run=...) inside _execute_broker_orders
+        # (pinned end to end by tests/test_main_orchestrator.py::
+        # TestDryRunReachesTheRunContext, sw096).
+        effective_dry_run = ctx.force_account
 
         # Synthetic-data gate (Finding 1, pipeline/synthetic_gate.py): a cycle
         # on MockDataEngine data -- the engine itself (no FRED key, a failed

@@ -737,3 +737,56 @@ async def test_confirm_live_trade_start_of_day_with_an_unpriced_holding(
         assert json.loads(path.read_text())["unpriced_symbols"] == ["FUNR"]
     else:
         assert sod_value is None and not path.exists()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("status", [OrderStatus.REJECTED, OrderStatus.CANCELED])
+async def test_confirm_live_trade_non_accepted_status_marks_failed_not_executed(status):
+    """sw224 (docs/known_issues/sweep_safety_gate_fixes_2026_11.md): only
+    PENDING / ACCEPTED / PARTIALLY_FILLED / FILLED count as success. A
+    REJECTED or CANCELED result used to fall through to mark_executed and a
+    "success" reply."""
+    store = _store()
+    token = store.create_proposal(symbol="MSFT", side="buy", qty=5.0, order_type="market")
+    store.approve_proposal(token)
+
+    mock_om = AsyncMock()
+    mock_om.submit_order_with_idempotency.return_value = OrderResult(
+        client_order_id="client-123",
+        broker_order_id="broker-123",
+        status=status,
+        error_message=None,
+    )
+
+    with patch("broker_live_execution_mcp.OrderManager", return_value=mock_om), \
+         patch("broker_live_execution_mcp._get_broker", return_value=AsyncMock()):
+        data = json.loads(await confirm_live_trade(token))
+
+    assert data["status"] == "error"
+    assert data["order_status"] == status.value
+    assert status.value in data["message"]
+    row = store.get_by_token(token)
+    assert row.status == "failed"
+    assert row.status != "executed"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "status",
+    [OrderStatus.PENDING, OrderStatus.ACCEPTED, OrderStatus.PARTIALLY_FILLED, OrderStatus.FILLED],
+)
+async def test_confirm_live_trade_accepted_statuses_mark_executed(status):
+    store = _store()
+    token = store.create_proposal(symbol="MSFT", side="buy", qty=5.0, order_type="market")
+    store.approve_proposal(token)
+
+    mock_om = AsyncMock()
+    mock_om.submit_order_with_idempotency.return_value = OrderResult(
+        client_order_id="client-123", broker_order_id="broker-9", status=status,
+    )
+    with patch("broker_live_execution_mcp.OrderManager", return_value=mock_om), \
+         patch("broker_live_execution_mcp._get_broker", return_value=AsyncMock()):
+        data = json.loads(await confirm_live_trade(token))
+
+    assert data["status"] == "success"
+    assert store.get_by_token(token).status == "executed"

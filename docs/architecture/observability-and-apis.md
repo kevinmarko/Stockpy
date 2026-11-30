@@ -233,3 +233,16 @@ These reads pass a gap through as `None`/null with a reason, never as 0.0 (CONST
 - **`/ws/chat/live` idle bound (`api/ws_api.py`, 2026-11-20)** — `client_to_gemini()` waits for each client frame under `WS_LIVE_CHAT_IDLE_TIMEOUT_SECONDS` (module constant, 300 s, not a setting). An idle client is closed with code 1000 / reason "idle timeout" and the handler exits, tearing down the Gemini Live session. Pings reset the clock.
 
 - **Paper Broker `?ledger=` (2026-11-25)** — `GET /pilots/paper-broker/account`, `/positions`, `/orders` and `/closed-trades` take an optional `ledger` query parameter: `main` (default; the call and the response are exactly as before) or `lab`, the separate paper-lab ledger (`execution/paper_lab_ledger.py`); any other value is a 422. The lab account response adds `ledger`, `start_date`, `started`, `configured_starting_cash` and `arm_cash` (configuration, never shown as equity). A lab ledger that is disabled, has no safe database or is not created yet returns the account's all-null shape with the reason in `error`, and a 503 with the reason from the three list routes, never an empty list. Read helpers: `pilots/paper_broker.py` (`ledger=` on `get_account` / `get_positions` / `get_orders` / `get_closed_trades`, `LabLedgerUnavailable`). The write routes (`reset`, `order`) and the portfolio, session, detail and retrospective routes stay main-only. Tunables: a "Paper-lab ledger" group on `/settings/paper-broker`.
+
+- **Safety-gate sweep (2026-11-30, `docs/known_issues/sweep_safety_gate_fixes_2026_11.md`)** —
+  `PUT /llm/setting` writes only the AI Control Center's own keys
+  (`shared/ai_control_center.LIVE_PATCHABLE_KEYS`) and refuses every `settings_keysets.DANGEROUS_KEYS`
+  member with 403 before touching `.env` or the runtime-flags store (it used to accept any
+  `ALLOWED_KEYS` key, including `ADVISORY_ONLY`/`DRY_RUN`/`ROBINHOOD_EXECUTION_MODE`, with no
+  confirmation). MCP OAuth in multi-user mode refuses any access/refresh token or authorization code
+  whose `subject` is missing, unknown or inactive, and `McpOAuthStore.set_user_active(..., False)`
+  deletes that user's tokens and codes. `POST /data/sync` and the MCP `get_portfolio_coverage` tool
+  read the Robinhood snapshot with `allow_live_fetch=False` (never a device-approval login).
+  `shared/robinhood_execution_panel.derive_intent_status(..., queue_generated_at=...)` matches
+  receipts by `client_order_id` when present, else only receipts written since the queue was
+  generated; reconciliation consumes each placed receipt once.

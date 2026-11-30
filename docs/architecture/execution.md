@@ -180,3 +180,31 @@ guard still holds).
 
 `settings.BROKER_BACKEND` is `Literal["fmp_paper"]` today; it could eventually accept `"robinhood"` as a second value. A going-live run resolves to no broker (`resolve_broker_backend()` returns `None`) rather than falling through to a live broker in `main_orchestrator.py::_execute_broker_orders` and `broker_live_execution_mcp.py`'s broker-construction helper — so this is a **documentation reservation only, zero behavior change** until a `RobinhoodBroker` class actually exists and is wired into that branch. A future `RobinhoodBroker(BrokerBase)` would need to implement the same six abstract async methods `FMPPaperBroker` already implements (the archived `AlpacaBroker` did too) — `submit_order`, `cancel_order`, `get_open_positions`, `get_account`, `get_orders`, `stream_trade_updates` (see `execution/broker_base.py`'s `BrokerBase` class) — using `FMPPaperBroker` as the implementation template, and would plug into `main_orchestrator.py`'s fully-automated pathway (A) above exactly like it does. This is genuinely new, unstarted work, not a small wrapper: it requires real `robin_stocks` order-submission code that does not exist anywhere in this codebase today — every existing `data/robinhood_*.py` module (`robinhood_login.py`, `robinhood_session.py`, `robinhood_portfolio.py`) is read-only (account/portfolio snapshots and login), never order placement. Building this would also mean deciding how it coexists with pathway (B)'s human-confirmed queue+skill bridge above, which remains the only sanctioned way to place a real Robinhood order until this extension point is built out.
 
+
+## Safety-gate sweep (2026-11-30)
+
+Behaviour changed by the 2026-11 safety sweep (detail and tests:
+`docs/known_issues/sweep_safety_gate_fixes_2026_11.md`):
+
+- **Module and lab sleeves keep the macro check on missing macro data.** `execution/module_sleeves.py`
+  and `execution/lab_sleeves.py` build their `OrderManager` with
+  `forward_test_sleeves.sleeve_risk_skip_keeping_missing_macro(macro_dto)`: with
+  `FORWARD_TEST_SKIP_REGIME_GATES` on they still skip `hmm_regime` and `macro_kill_switch`, except
+  that `macro_kill_switch` stays when `MacroEconomicDTO.data_unavailable` is True — the carve-out
+  main_pipeline (`_paper_regime_skip`) and the rule-arm sleeves (`regime_risk_skip`) already make.
+  The SPY forward-test sleeves keep plain `sleeve_risk_skip()` (they read SPY closes only).
+- **`MacroEconomicDTO` fails closed on any missing kill-switch input.** An explicit `None`, unparsable
+  or non-finite `yield_curve_10y_2y`, `high_yield_oas` or `vix_value` is stored as NaN and sets
+  `data_unavailable` (so `killSwitch` is True), like the Sahm reading. An omitted `vix_value` keeps its
+  15.0 default.
+- **`broker_live_execution_mcp.confirm_live_trade`** counts only `PENDING`/`ACCEPTED`/
+  `PARTIALLY_FILLED`/`FILLED` as success; any other status marks the proposal failed.
+- **Kill-switch CLI** (`python -m execution.kill_switch`) rejects prefix abbreviations
+  (`allow_abbrev=False`), and the Commands screen's confirmation gate
+  (`shared/orchestrator_runner.py::_gate_arg_set`) treats a prefix or `--flag=value` spelling of
+  `--activate`/`--deactivate` as that flag.
+- **`DANGEROUS_KEYS` gained `PAPER_TRADING` and `ROBINHOOD_MAX_NOTIONAL_PER_ORDER`**
+  (`settings_keysets.SAFETY_CRITICAL_KEY_REASONS`). The `/settings/*` editors and Feature Flags
+  screen now ask for typed confirmation; `PUT /automation/execution-mode` keeps its own confirmation
+  set (`ADVISORY_ONLY`, plus `DRY_RUN` for a non-advisory mode), which already covers every mode
+  change that writes `PAPER_TRADING`.

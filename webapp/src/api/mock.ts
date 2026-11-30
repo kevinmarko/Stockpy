@@ -2297,6 +2297,10 @@ const MOCK_DANGEROUS_KEYS = new Set([
   "ROBINHOOD_EXECUTION_MODE",
   // 2026-11-25: real-money BUY round-up floor (never above the per-order cap).
   "ROBINHOOD_MIN_NOTIONAL_PER_ORDER",
+  // 2026-11-30 (safety sweep sw001): the paper/live posture and the real-money
+  // per-order cap.
+  "PAPER_TRADING",
+  "ROBINHOOD_MAX_NOTIONAL_PER_ORDER",
   "DAEMON_AGENTIC_QUEUE_MODE",
   // 2026-11-21: dynamic signal-weight mode (signals/dynamic_weights.py).
   "DYNAMIC_SIGNAL_WEIGHTS_MODE",
@@ -4452,6 +4456,26 @@ const FEATURE_FLAGS_TUNABLE_DEFS: MockTunableDef[] = [
     options: ["off", "review", "live"],
     description:
       "Moving this to 'live' is what lets the Robinhood execution bridge place real orders.",
+  },
+  {
+    group: "Write & Execution Gates",
+    key: "PAPER_TRADING",
+    type: "boolean",
+    value: true,
+    default: true,
+    description:
+      "Platform-wide paper/live posture. False = going live: the automated pipeline places no orders and real money moves only through the Robinhood queue.",
+  },
+  {
+    group: "Write & Execution Gates",
+    key: "ROBINHOOD_MAX_NOTIONAL_PER_ORDER",
+    type: "number",
+    value: 0,
+    default: 0,
+    min: 0,
+    step: 10,
+    description:
+      "Max USD notional per real-money Robinhood order when the queue is built. 0 = unset (the agentic preflight then vetoes every buy).",
   },
   {
     group: "Write & Execution Gates",
@@ -14101,7 +14125,8 @@ export const mockApi = {
     // Mirrors api/pilots_api.py's _require_dangerous_confirmation: every
     // settings_keysets.DANGEROUS_KEYS field this write is about to touch
     // (ADVISORY_ONLY always; DRY_RUN too when mode != "advisory" -- PAPER_TRADING
-    // is written but is NOT a DANGEROUS_KEYS member, so it needs no confirmation)
+    // is written and is a DANGEROUS_KEYS member since the 2026-11 sweep, but the
+    // endpoint covers it with the same mode change's DRY_RUN confirmation)
     // must be echoed in `confirm` mapped to its own name, or nothing is written
     // -- same all-or-nothing, same 422. Hardcoded rather than derived (this file
     // has no settings_keysets.py port) -- assumes these stay in DANGEROUS_KEYS,

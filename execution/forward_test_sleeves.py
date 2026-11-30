@@ -103,6 +103,30 @@ def sleeve_risk_skip() -> frozenset:
         return SLEEVE_SKIPPED_RISK_CHECKS
     return frozenset()
 
+
+def sleeve_risk_skip_keeping_missing_macro(macro_dto: Any) -> frozenset:
+    """:func:`sleeve_risk_skip`, except that ``macro_kill_switch`` stays ON
+    when the cycle's macro data is unavailable
+    (``MacroEconomicDTO.data_unavailable``): that block is a missing-data
+    fail-closed, not a regime veto (CONSTRAINT #6), the same carve-out
+    main_pipeline (``main_orchestrator._paper_regime_skip``) and the rule-arm
+    sleeves (``rule_arm_sleeves.regime_risk_skip``) already make. Used by the
+    module and lab sleeves, which trade single names off module scores
+    (sw111). The forward-test sleeves keep plain :func:`sleeve_risk_skip`:
+    they read SPY closes only (see the module docstring). An unreadable DTO
+    counts as unavailable; no DTO at all does not (the risk gate's own
+    macro check already passes on ``macro=None``)."""
+    skip = sleeve_risk_skip()
+    if "macro_kill_switch" not in skip:
+        return skip
+    try:
+        unavailable = getattr(macro_dto, "data_unavailable", False) is True
+    except Exception:  # noqa: BLE001 -- unreadable: treat as unavailable (fail closed)
+        unavailable = True
+    if unavailable:
+        return frozenset(skip - {"macro_kill_switch"})
+    return skip
+
 #: Cash kept back per $1 of a sleeve short's market value, on top of the $1
 #: that buys it back: room for the cover's commission and for SPY moving
 #: against the short before the next cycle covers it. Neither main_pipeline's

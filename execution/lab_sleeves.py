@@ -48,7 +48,8 @@ main_pipeline's risk context). ``OrderManager`` with the global kill switch and
 a ``PreTradeRiskGate`` whose ``RiskContext`` is the lab account, the sleeve's own
 lab positions and the lab start-of-day equity (``ledger="lab"``), with the
 lab-only order rate ``PAPER_LAB_MAX_ORDER_RATE_PER_MIN`` (the main
-``MAX_ORDER_RATE_PER_MIN`` is untouched) and the sleeves' regime-veto skip.
+``MAX_ORDER_RATE_PER_MIN`` is untouched) and the sleeves' regime-veto skip (which keeps
+the macro check on when the cycle's macro data is unavailable).
 Gates: ``LAB_SLEEVES_ENABLED``, ``ADVISORY_ONLY`` off, ``resolve_broker_backend()``
 (None when going live: nothing is placed), and ``may_persist`` re-checked before
 every write and every order (synthetic or abandoned cycle: nothing). Paper only.
@@ -367,7 +368,9 @@ async def run_lab_sleeves(
                 pos_by.setdefault(p.strategy_id, {})[str(p.symbol).upper()] = p
         ids = sorted(trading)
         stats = await asyncio.to_thread(store.closed_trade_stats_by_strategy, ids)
-        from execution.forward_test_sleeves import sleeve_income_by_strategy, sleeve_risk_skip
+        from execution.forward_test_sleeves import (
+            sleeve_income_by_strategy, sleeve_risk_skip_keeping_missing_macro,
+        )
 
         income = await asyncio.to_thread(sleeve_income_by_strategy, store, ids)
         arm_cash = float(settings.PAPER_LAB_ARM_CASH)
@@ -472,7 +475,7 @@ async def run_lab_sleeves(
 
             start_eq = await asyncio.to_thread(_record_sod)
         om = OrderManager(broker, dry_run=False, risk_gate=PreTradeRiskGate(max_order_rate_per_min=rate),
-                          risk_skip=sleeve_risk_skip())
+                          risk_skip=sleeve_risk_skip_keeping_missing_macro(macro_dto))
         pacer = pacer if pacer is not None else RateWindowPacer(rate)
         if deadline_s is None:
             deadline_s = _DEADLINE_FRACTION * float(getattr(settings, "PIPELINE_STEP_TIMEOUT_SECONDS", 1800) or 1800)

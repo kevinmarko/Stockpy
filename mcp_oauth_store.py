@@ -588,9 +588,17 @@ class McpOAuthStore:
 
     def set_user_active(self, username: str, is_active: bool) -> bool:
         """Returns ``True`` if ``username`` exists (and was updated), ``False``
-        if no such user is provisioned. Never hard-deletes -- deactivation
-        is reversible and preserves the audit trail on already-issued
-        tokens' ``subject``.
+        if no such user is provisioned. Never hard-deletes the user --
+        deactivation is reversible.
+
+        Deactivating (``is_active=False``) also revokes every access token,
+        refresh token and unredeemed authorization code issued to that user
+        (``subject == username``), in the same transaction (sw084): it used to
+        block only new logins while issued tokens kept working until they
+        expired. Reactivating does not bring revoked tokens back; the user
+        logs in again. (The provider additionally refuses any token whose
+        subject is inactive, so a token issued by a concurrent login is
+        refused too.)
         """
         with session_scope(self.Session) as session:
             row = session.query(OAuthUser).filter_by(username=username).first()
@@ -598,6 +606,10 @@ class McpOAuthStore:
                 return False
             row.is_active = is_active
             row.updated_at = time.time()
+            if not is_active:
+                session.query(OAuthAccessToken).filter_by(subject=username).delete()
+                session.query(OAuthRefreshToken).filter_by(subject=username).delete()
+                session.query(OAuthAuthorizationCode).filter_by(subject=username).delete()
             return True
 
     def update_user_password(self, username: str, password_hash: str) -> bool:

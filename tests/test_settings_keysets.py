@@ -569,3 +569,28 @@ def test_paper_pipeline_probe_weight_needs_typed_confirmation():
     from settings_keysets import DANGEROUS_KEYS
     assert "PAPER_PIPELINE_PROBE_WEIGHT" in DANGEROUS_KEYS
     assert "PAPER_TRADES_BRIDGE_TO_TRANSACTIONS_ENABLED" in DANGEROUS_KEYS
+
+
+def test_paper_posture_and_real_money_cap_need_typed_confirmation():
+    """sw001 (docs/known_issues/sweep_safety_gate_fixes_2026_11.md): the
+    paper/live posture and the real-money per-order cap sit beside
+    ADVISORY_ONLY/DRY_RUN and ROBINHOOD_MIN_NOTIONAL_PER_ORDER, which were
+    already typed-confirmation keys; both were missing."""
+    from settings_keysets import DANGEROUS_KEYS, SAFETY_CRITICAL_KEY_REASONS
+    from pilots.settings_meta import is_dangerous
+
+    for key in ("PAPER_TRADING", "ROBINHOOD_MAX_NOTIONAL_PER_ORDER"):
+        assert key in DANGEROUS_KEYS
+        assert SAFETY_CRITICAL_KEY_REASONS[key].strip()
+        assert is_dangerous(key)
+
+
+def test_feature_flags_screen_serves_the_new_keys_with_their_real_kinds():
+    """Joining DANGEROUS_KEYS exposes a key on the Feature Flags screen
+    (pilots/feature_flags.py inherits the set). The cap is a number, never
+    an on/off switch; the posture is a bool."""
+    import api.pilots_api as pilots_api
+
+    assert pilots_api._FEATURE_FLAGS_INDEX["PAPER_TRADING"][0] == "bool"
+    kind, extras = pilots_api._FEATURE_FLAGS_INDEX["ROBINHOOD_MAX_NOTIONAL_PER_ORDER"]
+    assert kind == "float"

@@ -297,23 +297,43 @@ def assess(*, mode: Any, cap: Any, queue_mode: Any, flags_refresh: Any,
 
 
 def readiness() -> Readiness:
-    """:func:`assess` fed from this Mac's live settings and kill switch."""
+    """:func:`assess` fed from this Mac's live settings and kill switch.
+
+    The settings and the kill-switch probe are read separately (sw269): a
+    kill-switch read error used to land in the same ``except`` as the
+    settings read, so the mode came back unknown (``None``) and
+    :func:`start_burnin`, which refused only ``mode == "live"``, carried on.
+    Now a failed kill-switch probe is reported as unknown (``None``) with a
+    problem line while the real settings still come through, and
+    :func:`start_burnin` refuses any mode it cannot read."""
     try:
         from settings import settings
-        from execution.kill_switch import GlobalKillSwitch
 
-        return assess(
+        values = dict(
             mode=settings.ROBINHOOD_EXECUTION_MODE,
             cap=settings.ROBINHOOD_MAX_NOTIONAL_PER_ORDER,
             queue_mode=settings.DAEMON_AGENTIC_QUEUE_MODE,
             flags_refresh=settings.RUNTIME_FLAGS_REFRESH_ENABLED,
-            kill_switch_active=GlobalKillSwitch().is_active(),
-            local_tz_matches_et=local_tz_matches_schedule(),
         )
     except Exception as exc:
         r = Readiness()
         r.problems.append(f"Settings could not be read ({type(exc).__name__}).")
         return r
+
+    kill_error: Optional[str] = None
+    try:
+        from execution.kill_switch import GlobalKillSwitch
+
+        kill_active: Optional[bool] = GlobalKillSwitch().is_active()
+    except Exception as exc:
+        kill_active, kill_error = None, type(exc).__name__
+
+    r = assess(kill_switch_active=kill_active,
+               local_tz_matches_et=local_tz_matches_schedule(), **values)
+    if kill_error is not None:
+        r.problems.append(f"The kill switch could not be read ({kill_error}); "
+                          "treat it as unknown, not off.")
+    return r
 
 
 # ---------------------------------------------------------------------------
@@ -335,6 +355,14 @@ def start_burnin(cap: Optional[float], *, confirm: Callable[[str], str],
             "The mode is live. --burnin won't change a live setup; set review yourself "
             "if you mean to restart the burn-in."
         ]
+    if current.mode not in ("off", "review"):
+        # Fail closed (sw269): an unreadable or unrecognised mode might be
+        # live, so nothing is written over it.
+        return False, [
+            f"The current ROBINHOOD_EXECUTION_MODE is {current.mode or 'unknown'} "
+            "(could not be read as off or review). --burnin changes nothing until it can; "
+            "check the settings, then run again."
+        ] + list(current.problems)
     if cap is not None and not _finite_positive(cap):
         return False, ["--cap must be a positive dollar amount."]
     new_cap = float(cap) if cap is not None else (current.cap or DEFAULT_BURNIN_CAP)

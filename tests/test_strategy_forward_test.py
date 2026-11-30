@@ -1054,7 +1054,8 @@ def test_global_kill_switch_still_blocks_sleeves(paper_env, monkeypatch):
 # skip set is pinned in tests/test_paper_pipeline_regime_skip.py).
 _RISK_SKIP_ALLOWED_FILES = frozenset({
     "execution/forward_test_sleeves.py",
-    # Paper-lab sleeves skip the same two regime vetoes (sleeve_risk_skip): the
+    # Paper-lab sleeves skip the same two regime vetoes (sleeve_risk_skip_keeping_missing_macro;
+    # the macro check stays when the macro data is missing): the
     # lab's backtests are not regime-gated, so the paper arm trades the same
     # rule as its read. Lab ledger only; never main_pipeline or real money.
     "execution/lab_sleeves.py",
@@ -1128,3 +1129,47 @@ def test_cycle_abandoned_during_the_pre_submit_session_read_places_nothing(paper
     orders = [o for s in report.sleeves for o in s.get("orders", [])]
     assert orders and all(o["status"] == "skipped" for o in orders)
     assert all(o["error"] == "cycle abandoned" for o in orders)
+
+
+# ---------------------------------------------------------------------------
+# sw111: the macro carve-out helper the module and lab sleeves use
+# ---------------------------------------------------------------------------
+
+class TestSleeveRiskSkipKeepingMissingMacro:
+    def _dto(self, unavailable):
+        from types import SimpleNamespace
+
+        return SimpleNamespace(data_unavailable=unavailable)
+
+    def test_measured_macro_skips_both_regime_vetoes(self, monkeypatch):
+        monkeypatch.setattr(settings, "FORWARD_TEST_SKIP_REGIME_GATES", True, raising=False)
+        assert fwd.sleeve_risk_skip_keeping_missing_macro(self._dto(False)) == \
+            frozenset({"hmm_regime", "macro_kill_switch"})
+        assert fwd.sleeve_risk_skip_keeping_missing_macro(None) == \
+            frozenset({"hmm_regime", "macro_kill_switch"})
+
+    def test_unavailable_macro_keeps_the_macro_check(self, monkeypatch):
+        monkeypatch.setattr(settings, "FORWARD_TEST_SKIP_REGIME_GATES", True, raising=False)
+        assert fwd.sleeve_risk_skip_keeping_missing_macro(self._dto(True)) == \
+            frozenset({"hmm_regime"})
+
+    def test_unreadable_macro_counts_as_unavailable(self, monkeypatch):
+        monkeypatch.setattr(settings, "FORWARD_TEST_SKIP_REGIME_GATES", True, raising=False)
+
+        class Boom:
+            @property
+            def data_unavailable(self):
+                raise RuntimeError("bad dto")
+
+        assert fwd.sleeve_risk_skip_keeping_missing_macro(Boom()) == frozenset({"hmm_regime"})
+
+    def test_flag_off_skips_nothing(self, monkeypatch):
+        monkeypatch.setattr(settings, "FORWARD_TEST_SKIP_REGIME_GATES", False, raising=False)
+        assert fwd.sleeve_risk_skip_keeping_missing_macro(self._dto(True)) == frozenset()
+        assert fwd.sleeve_risk_skip_keeping_missing_macro(self._dto(False)) == frozenset()
+
+    def test_forward_test_sleeves_keep_their_documented_skip(self, monkeypatch):
+        """The SPY forward-test sleeves still skip both (they read SPY closes
+        only; module docstring): only module and lab sleeves changed."""
+        monkeypatch.setattr(settings, "FORWARD_TEST_SKIP_REGIME_GATES", True, raising=False)
+        assert fwd.sleeve_risk_skip() == frozenset({"hmm_regime", "macro_kill_switch"})

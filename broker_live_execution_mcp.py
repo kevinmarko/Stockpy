@@ -10,11 +10,22 @@ import time
 import asyncio
 from typing import Optional
 from mcp.server.fastmcp import FastMCP
-from execution.broker_base import OrderIntent, OrderSide, OrderType
+from execution.broker_base import OrderIntent, OrderSide, OrderStatus, OrderType
 from execution.order_manager import OrderManager
 from execution.risk_gate import PreTradeRiskGate, RiskContext
 from execution.live_trade_proposals_store import LiveTradeProposalStore
+
 from settings import settings
+
+#: The only OrderResult statuses that mean the broker took the order. Anything
+#: else (REJECTED, CANCELED, ERROR -- every risk-gate / dry-run / missing-context
+#: refusal is ERROR) is a failure: the proposal is marked failed, never executed.
+_SUCCESS_STATUSES = frozenset({
+    OrderStatus.PENDING,
+    OrderStatus.ACCEPTED,
+    OrderStatus.PARTIALLY_FILLED,
+    OrderStatus.FILLED,
+})
 
 mcp = FastMCP("Broker Live Execution")
 
@@ -255,14 +266,21 @@ async def confirm_live_trade(confirmation_token: str) -> str:
         )
 
         result = await om.submit_order_with_idempotency(intent, risk_context=risk_context)
-        if result.status.value == "error":
+        # Only a status that means the broker took the order counts as
+        # success. REJECTED / CANCELED (and ERROR, which every gate block
+        # returns) used to fall through to mark_executed and a "success"
+        # reply (sw224 in docs/known_issues/sweep_safety_gate_fixes_2026_11.md).
+        if result.status not in _SUCCESS_STATUSES:
+            status_value = getattr(result.status, "value", str(result.status))
+            reason = result.error_message or f"order not accepted (status={status_value})"
             try:
-                store.mark_failed(confirmation_token, result.error_message or "unknown error")
+                store.mark_failed(confirmation_token, reason)
             except Exception:
                 pass  # marking-failed is best-effort; the real error is reported below
             return json.dumps({
                 "status": "error",
-                "message": result.error_message,
+                "order_status": status_value,
+                "message": reason,
             }, indent=2)
 
         try:

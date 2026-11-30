@@ -639,3 +639,58 @@ def test_launch_manifest_command_refresh_account_false_when_flag_absent(monkeypa
         )
     assert handle.refresh_account is False
     assert created[0].args == [sys.executable, "scripts/preflight_check.py"]
+
+
+@pytest.mark.parametrize("arg", ["--deactiv", "--deactivat", "--activat", "--deactivate=1"])
+def test_kill_switch_abbreviated_or_valued_flag_still_needs_confirmation(monkeypatch, arg):
+    """sw299: the gate used to compare raw argv strings exactly, so any
+    spelling argparse would expand to --activate/--deactivate (a prefix
+    abbreviation, ``--flag=value``) reached the subprocess unconfirmed. Today
+    argparse happens to call these ambiguous (the -soft-halt siblings share
+    the prefix), which is luck, not a gate."""
+    mock_popen = MagicMock()
+    monkeypatch.setattr(orchestrator_runner.subprocess, "Popen", mock_popen)
+    with _manifest_patch(), _enabled():
+        resp = client.post(
+            "/jobs",
+            json={
+                "job_type": "command",
+                "params": {"command": "execution.kill_switch", "args": [arg]},
+            },
+            headers=_HEADERS,
+        )
+    assert resp.status_code == 400
+    assert "confirmation required" in resp.json()["detail"].lower()
+    mock_popen.assert_not_called()
+
+
+def test_kill_switch_status_and_soft_halt_flags_are_not_over_gated(monkeypatch):
+    """--status and the soft-halt flags are not prefixes of a gated flag, so
+    the prefix-aware gate does not start asking for a confirmation there."""
+    created: list = []
+    monkeypatch.setattr(orchestrator_runner.subprocess, "Popen", _recording_popen(created))
+    with _manifest_patch(), _enabled():
+        for args in (["--status"], ["--activate-soft-halt"], ["--deactivate-soft-halt"]):
+            resp = client.post(
+                "/jobs",
+                json={"job_type": "command",
+                      "params": {"command": "execution.kill_switch", "args": args}},
+                headers=_HEADERS,
+            )
+            assert resp.status_code != 400, (args, resp.text)
+
+
+def test_kill_switch_cli_rejects_prefix_abbreviations():
+    """execution/kill_switch.py's parser sets allow_abbrev=False, so
+    ``--deactivate-s`` (an unambiguous prefix of --deactivate-soft-halt) is a
+    usage error, never a silent expansion."""
+    import subprocess
+    import sys as _sys
+
+    proc = subprocess.run(
+        [_sys.executable, "-m", "execution.kill_switch", "--deactivate-s"],
+        capture_output=True, text=True, timeout=120,
+        cwd=str(Path(__file__).resolve().parents[1]),
+    )
+    assert proc.returncode == 2, proc.stderr
+    assert "unrecognized arguments" in proc.stderr or "required" in proc.stderr

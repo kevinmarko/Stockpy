@@ -1174,6 +1174,28 @@ HIGH_STAKES_COMMANDS: Dict[str, Dict[frozenset, str]] = {
 DISALLOWED_EXECUTE_COMMANDS: frozenset = frozenset({"app_shell.py"})
 
 
+def _gate_arg_set(args: List[str], high_stakes: Dict[frozenset, str]) -> set:
+    """The argv tokens the confirmation gate compares against
+    ``HIGH_STAKES_COMMANDS``, with every spelling the target's argparse could
+    expand to a gated flag counted AS that flag: ``--flag=value`` and any
+    unambiguous-looking prefix (``--deactiv`` for ``--deactivate``). argparse
+    accepts prefix abbreviations unless a parser sets ``allow_abbrev=False``
+    (execution/kill_switch.py now does), so an exact-string check alone was
+    one renamed sibling flag away from a bypass (sw299). Over-matching only
+    asks for a confirmation that was not strictly needed; it never runs
+    anything."""
+    gated = {flag for flag_set in high_stakes for flag in flag_set}
+    out = set(args)
+    for tok in args:
+        if not isinstance(tok, str) or not tok.startswith("--") or len(tok) <= 2:
+            continue
+        name = tok.split("=", 1)[0]
+        for flag in gated:
+            if flag.startswith(name):
+                out.add(flag)
+    return out
+
+
 def launch_manifest_command(
     job_id: str,
     command_name: str,
@@ -1217,7 +1239,7 @@ def launch_manifest_command(
         raise ValueError(f"unknown command: {target_desc}")
 
     high_stakes = HIGH_STAKES_COMMANDS.get(command_name, {})
-    arg_set = set(args)
+    arg_set = _gate_arg_set(args, high_stakes)
     for flag_set, reason in high_stakes.items():
         if flag_set <= arg_set and not confirm:
             raise ValueError(f"confirmation required: {reason}")
