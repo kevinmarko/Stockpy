@@ -1990,8 +1990,8 @@ The daily advisory run is the always-on daemon now (§0.1, `com.investyo.stack`;
 The live `.env` had `ORCHESTRATOR_EXTENDED_HOURS_ONLY=false`, so the timer had been running 24/7,
 including nights and weekends. On 2026-11-30 the gate was turned back on as a runtime-flags store
 override (`ORCHESTRATOR_EXTENDED_HOURS_ONLY=true`, which beats `.env` and is picked up by the
-daemon's flags refresh without a restart). Flip the `.env` line to `true` the next time you edit
-it, so the two agree.
+daemon's flags refresh without a restart), and the `.env` line was set to `true` the same day
+through `shared/env_io.write_setting`, so the two agree.
 What the window means:
 - 16 automatic cycles a weekday (04:00 … 19:00 ET starts). They cover the pre-market,
   regular and after-hours paper sessions.
