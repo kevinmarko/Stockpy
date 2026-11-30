@@ -126,3 +126,6 @@ The strategy is registered in `scripts/refresh_validations.py` as `STRATEGY_REGI
 | **Max Drawdown** | 12.61% |
 | **Deployable** | ✅ True |
 
+## Module paper sleeve (`module/aroon_trend`)
+
+**2026-11-30: the sleeve now trades.** The module scores per stock +1 or -1 (live 2026-11-30: 27 positive, 100 negative of 127). Before this date `execution/module_sleeves.py::select_top_k` treated more than K tied positives as "no cross-sectional dispersion" and skipped the module, although its positives are a real selection against its negatives. Now only a module that scores every symbol the same is market-level; the K names are drawn from the tied top score, names the sleeve already holds first, then a per-session hash (the tie is disclosed in the selection's `note`). Paper only; the score itself is unchanged. See `.claude/module_sleeve_coverage_walkthrough.md`.

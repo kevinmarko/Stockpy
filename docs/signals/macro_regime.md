@@ -313,3 +313,7 @@ Exact values: `macro_regime_pit` sharpe 0.7391122, dsr 0.9996571, max_drawdown 0
 `universe_coverage_pct` was 1.0 for both, so neither is a partial-universe run. No gate or threshold
 changed and no verdict flipped. This supersedes the earlier "STALE until re-run" and "PENDING" notes in
 this section. Log: `docs/VALIDATION_STRATEGY_FIX_LOG.md` (2026-11-21 entry).
+
+## Module paper sleeve (`module/macro_regime`)
+
+A market-level regime overlay, not a stock picker: every name gets the same regime score, and the sector rotation (RECESSION / CREDIT EVENT only) only shades the penalty. Its sleeve is skipped as market-level (every scored symbol the same) or holds nothing (no positive score); since 2026-11-30 the skip reason carries `MacroRegimeSignal.sleeve_note`. Notes never change a selection.

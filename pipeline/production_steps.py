@@ -41,7 +41,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import numpy as np
 import pandas as pd
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional
 
 from pipeline.base import PipelineStep
 from pipeline.context import RunContext
@@ -3550,7 +3550,8 @@ def _refresh_dynamic_signal_weights(ctx: RunContext, *, persist: bool) -> Option
         return None
 
 
-def _module_score_rows(vectorized_results: Optional[dict]) -> list:
+def _module_score_rows(vectorized_results: Optional[dict],
+                       dropped: Optional[Dict[str, Dict[str, Any]]] = None) -> list:
     """``[(ticker, module, raw score)]`` for every finite per-module score in
     this cycle's vectorized results: what the ``signal_module_scores_daily``
     panel records and what the signal-module paper sleeves rank on.
@@ -3565,7 +3566,26 @@ def _module_score_rows(vectorized_results: Optional[dict]) -> list:
     (docs/known_issues/ic_panel_placeholder_scores_2026_11.md). A hook that
     raises drops that row too (never record a value we could not vouch for).
     Never raises.
+
+    ``dropped`` (optional, filled in place) gets, per module, why its rows
+    were left out: ``{"skipped": bool, "placeholder": n, "hook_failed": n,
+    "nonfinite": n, "explanations": {text: n}}`` -- read by
+    ``_module_unscored_reasons`` so a module with no rows says why.
     """
+    def _drop(module: str, kind: str, explanation: Any = None) -> None:
+        if dropped is None:
+            return
+        d = dropped.setdefault(module, {"skipped": False, "placeholder": 0, "hook_failed": 0,
+                                        "nonfinite": 0, "explanations": {}})
+        if kind == "skipped":
+            d["skipped"] = True
+            return
+        d[kind] += 1
+        if kind == "placeholder":
+            text = str(explanation or "").strip().splitlines()
+            key = text[0] if text else ""
+            d["explanations"][key] = d["explanations"].get(key, 0) + 1
+
     try:
         from signals.registry import global_registry
         skipped_modules = set(getattr(global_registry, "last_pre_compute_skipped", ()) or ())
@@ -3580,17 +3600,21 @@ def _module_score_rows(vectorized_results: Optional[dict]) -> list:
             outputs = result[4] if isinstance(result, tuple) and len(result) > 4 else {}
             for module, out in (outputs or {}).items():
                 if str(module) in skipped_modules:
+                    _drop(str(module), "skipped")
                     continue
                 score = getattr(out, "score", None)
                 if not _finite_number(score):
+                    _drop(str(module), "nonfinite")
                     continue
                 signal_module = modules.get(str(module))
                 if signal_module is not None:
                     try:
                         if signal_module.is_missing_input(str(ticker), out):
+                            _drop(str(module), "placeholder", getattr(out, "explanation", ""))
                             continue
                     except Exception as exc:  # noqa: BLE001 -- drop the row, keep the cycle
                         hook_failures.setdefault(str(module), str(exc))
+                        _drop(str(module), "hook_failed")
                         continue
                 rows.append((str(ticker), str(module), float(score)))
     except Exception as exc:  # noqa: BLE001 -- CONSTRAINT #6
@@ -3604,20 +3628,84 @@ def _module_score_rows(vectorized_results: Optional[dict]) -> list:
     return rows
 
 
+def _module_unscored_reasons(dropped: Mapping[str, Mapping[str, Any]],
+                             scored_modules: Iterable[str]) -> Dict[str, str]:
+    """``{module: reason}`` for every module that produced outputs this cycle
+    but no recordable score: why it has no rows (pre_compute skipped or
+    raised, every output its own missing-input placeholder -- with the
+    module's ``unscored_reason()`` or its placeholder text --, the
+    missing-input hook raised, or no finite score). Never raises."""
+    out: Dict[str, str] = {}
+    try:
+        from signals.registry import global_registry
+        modules = global_registry.get_all()
+        failed = set(getattr(global_registry, "last_pre_compute_failed", ()) or ())
+        skipped = set(getattr(global_registry, "last_pre_compute_skipped", ()) or ())
+    except Exception:  # noqa: BLE001 -- telemetry only
+        modules, failed, skipped = {}, set(), set()
+    scored = set(scored_modules)
+    dropped = dict(dropped or {})
+    # A module whose pre_compute was skipped or raised may have no outputs at
+    # all (the vectorized path leaves a failed module out): still say why.
+    for module in skipped | failed:
+        dropped.setdefault(str(module), {"skipped": True})
+    for module, d in sorted(dropped.items()):
+        if module in scored:
+            continue
+        try:
+            if d.get("skipped"):
+                out[module] = ("pre_compute raised this cycle" if module in failed
+                               else "operator-disabled (DISABLED_SIGNAL_MODULES)")
+                continue
+            n_ph = int(d.get("placeholder") or 0)
+            n_hook = int(d.get("hook_failed") or 0)
+            n_nan = int(d.get("nonfinite") or 0)
+            total = n_ph + n_hook + n_nan
+            parts = []
+            if n_ph:
+                why = None
+                mod = modules.get(module)
+                if mod is not None:
+                    try:
+                        why = mod.unscored_reason()
+                    except Exception:  # noqa: BLE001 -- fall back to the text
+                        why = None
+                if not why:
+                    texts = d.get("explanations") or {}
+                    top = max(texts.items(), key=lambda kv: (kv[1], kv[0]))[0] if texts else ""
+                    why = f"'{top}'" if top else "no reason text"
+                parts.append(f"{n_ph} of {total} outputs were missing-input placeholders: {why}")
+            if n_hook:
+                parts.append(f"{n_hook} dropped because is_missing_input raised")
+            if n_nan:
+                parts.append(f"{n_nan} non-finite scores")
+            if parts:
+                out[module] = "; ".join(parts)
+        except Exception:  # noqa: BLE001 -- one module's reason never blocks the rest
+            continue
+    return out
+
+
 def _publish_module_scores(ctx: "RunContext", vectorized_results: Optional[dict]) -> None:
     """Expose this cycle's raw per-module scores on ctx (and the frame's
     attrs, which RunPipelineStep lifts into the outer context) for
     ModuleSleeveStep. Nothing is attached when there are none (the per-ticker
     fallback path, an empty universe): the sleeves then report "no scores",
-    never a guess. Never raises."""
+    never a guess. A module that produced outputs but no recordable score
+    gets its reason under ``"unscored"`` (``_module_unscored_reasons``), which
+    the sleeves report as their skip reason. Never raises."""
     try:
-        rows = _module_score_rows(vectorized_results)
+        dropped: Dict[str, Dict[str, Any]] = {}
+        rows = _module_score_rows(vectorized_results, dropped)
         if not rows:
             return
         scores: Dict[str, Dict[str, float]] = {}
         for ticker, module, score in rows:
             scores.setdefault(module, {})[str(ticker).upper()] = score
         payload = {"as_of": datetime.now(timezone.utc).isoformat(), "scores": scores}
+        unscored = _module_unscored_reasons(dropped, scores)
+        if unscored:
+            payload["unscored"] = unscored
         ctx.context_extras[_SIGNAL_MODULE_SCORES_KEY] = payload
         df = getattr(ctx, "dashboard_df", None)
         if df is not None:

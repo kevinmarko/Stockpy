@@ -91,6 +91,10 @@ class RegimeMultiplierSignal(SignalModule):
 
     name = "regime_multiplier"
     required_features: list[str] = []
+    sleeve_note = (
+        "regime_multiplier is a sizing overlay: its score is always 0.0 by design "
+        "(it carries the HMM multiplier in confidence), so it never ranks names"
+    )
 
     def compute(self, row: pd.Series, context: SignalContext) -> SignalOutput:
         hmm_p = getattr(context.macro, "hmm_risk_on_probability", None)

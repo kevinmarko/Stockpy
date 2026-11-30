@@ -227,6 +227,25 @@ class SignalModule(ABC):
             } for r in results
         ], index=df.index)
 
+    # sleeve_note: one line, set only by a module whose score is NOT a
+    # stock-picking ranking by design (a market-level overlay, a sizing
+    # carrier, a risk penalty). The module paper sleeves
+    # (execution/module_sleeves.py) append it to a skip reason so the report
+    # says why that sleeve does not trade. It never changes a score or a
+    # selection: a module that does rank names positively still trades.
+    sleeve_note: str = ""
+
+    def unscored_reason(self) -> Optional[str]:
+        """Why this module measured nothing in its last ``pre_compute``, or
+        None (the default: no cycle-level reason known).
+
+        Read only by ``pipeline/production_steps.py::_publish_module_scores``
+        when every output of the module this cycle was a missing-input
+        placeholder (``is_missing_input``), so the module paper sleeves can
+        name the cause instead of a bare "no scores". Scoring never calls it.
+        """
+        return None
+
     def is_missing_input(self, ticker: str, output: "SignalOutput") -> bool:
         """True when ``output`` is this module's neutral placeholder for a
         ticker whose input was missing this cycle, not a measured score.

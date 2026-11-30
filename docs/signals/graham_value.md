@@ -217,3 +217,7 @@ Monthly refresh was overdue (last reports 2026-09-26), so `python -m scripts.ref
 Source for the 2026-09-26 column: `reports/history/deep_value_edgar_pit_validation_history.jsonl`, 2026-09-26 row (measured: PBO 0.0, DSR 0.9928, Sharpe 0.5281, MaxDD 0.22350).
 
 The only failing gate is Sharpe, by 0.006: it fell from 0.528 (passing by 0.028) to 0.494, with MaxDD also rising from 22.3% to 25.1% (still inside the gate). Reported honestly as `deployable=False`; the gate was not loosened.
+
+## Module paper sleeve (`module/graham_value`)
+
+**2026-11-30: the sleeve now trades.** The module scores +1 (undervalued), -0.67 (overvalued) or -0.33 (no Graham value) (live 2026-11-30: 33 positive, 89 negative of 122). Before this date `execution/module_sleeves.py::select_top_k` treated more than K tied positives as "no cross-sectional dispersion" and skipped the module, although its positives are a real selection against its negatives. Now only a module that scores every symbol the same is market-level; the K names are drawn from the tied top score, names the sleeve already holds first, then a per-session hash (the tie is disclosed in the selection's `note`). Paper only; the score itself is unchanged. See `.claude/module_sleeve_coverage_walkthrough.md`.

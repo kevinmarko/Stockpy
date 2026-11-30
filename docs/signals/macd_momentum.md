@@ -114,3 +114,7 @@ Monthly refresh was overdue (last reports 2026-09-26), so `python -m scripts.ref
 Source for the 2026-09-26 column: `reports/history/macd_trend_validation_history.jsonl`, 2026-09-26 row (measured: PBO 0.04444, DSR 0.95194, Sharpe 0.56774, MaxDD 0.15162).
 
 The only failing gate is DSR, by 0.0007 — a borderline miss, not a collapse. For context, the 2026-08-18 run above read DSR 0.9558 (Sharpe 0.5789, PBO 0.0444, MaxDD 14.80%), so DSR has read 0.9558 → 0.9519 → 0.9493 across the 2026-08-18, 2026-09-26 and 2026-11-15 runs with PBO unchanged at 0.0444. Reported honestly as `deployable=False`; the gate was not loosened.
+
+## Module paper sleeve (`module/macd_momentum`)
+
+**2026-11-30: the sleeve now trades.** The module scores per stock +1 or -1 (live 2026-11-30: 45 positive, 80 negative of 125). Before this date `execution/module_sleeves.py::select_top_k` treated more than K tied positives as "no cross-sectional dispersion" and skipped the module, although its positives are a real selection against its negatives. Now only a module that scores every symbol the same is market-level; the K names are drawn from the tied top score, names the sleeve already holds first, then a per-session hash (the tie is disclosed in the selection's `note`). Paper only; the score itself is unchanged. See `.claude/module_sleeve_coverage_walkthrough.md`.

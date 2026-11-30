@@ -27,7 +27,7 @@ from __future__ import annotations
 import logging
 import math
 from dataclasses import dataclass, field
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 import numpy as np
 import pandas as pd
@@ -78,6 +78,14 @@ class LGBMRankerSignal(SignalModule):
     # fallback (0.0 score), a placeholder: is_missing_input reads this.
     # Reset at the top of every pre_compute, so a stale cycle never leaks.
     _measured_tickers: frozenset = frozenset()
+    # Why the last pre_compute measured nothing (None: it measured, or it has
+    # not run). Disclosed by unscored_reason() to the module paper sleeves.
+    _unscored_reason: Optional[str] = None
+
+    def unscored_reason(self) -> Optional[str]:
+        """Why the last pre_compute predicted no ticker, or None
+        (``SignalModule.unscored_reason``)."""
+        return self._unscored_reason
 
     def is_missing_input(self, ticker: str, output: SignalOutput) -> bool:
         """True unless a real model predicted ``ticker`` this cycle
@@ -101,8 +109,10 @@ class LGBMRankerSignal(SignalModule):
 
         context.lgbm_scores = {}
         self._measured_tickers = frozenset()
+        self._unscored_reason = None
 
         if universe_df.empty:
+            self._unscored_reason = "empty universe"
             return
 
         # Key the cross-section by ticker. Both production callers pass a
@@ -120,6 +130,10 @@ class LGBMRankerSignal(SignalModule):
         # A non-deployable model must not move scores (CONSTRAINT #6, fail closed):
         # skip the feature build and predict entirely and stay neutral.
         if not _registry_deployable():
+            self._unscored_reason = (
+                "lgbm_ranker model is not deployable per ml/registry.yaml "
+                "(deployability gate not met): no predictions"
+            )
             if not _NON_DEPLOYABLE_LOGGED:
                 _NON_DEPLOYABLE_LOGGED = True
                 logger.info(
@@ -146,6 +160,7 @@ class LGBMRankerSignal(SignalModule):
         # No model → neutral for the whole cross-section; skip the (wasted)
         # feature build entirely.
         if ranker is None:
+            self._unscored_reason = "no persisted lgbm_ranker model could be loaded"
             return
 
         vix = getattr(getattr(context, "macro", None), "vix", None)
@@ -158,6 +173,7 @@ class LGBMRankerSignal(SignalModule):
             )
         except Exception as exc:
             logger.warning("LGBMRankerSignal.pre_compute: feature build failed: %s. Neutral.", exc)
+            self._unscored_reason = f"feature build failed ({type(exc).__name__})"
             return
 
         try:
@@ -167,9 +183,12 @@ class LGBMRankerSignal(SignalModule):
             measured = {t: v for t, v in scores.to_dict().items() if _finite_rank(v)}
         except Exception as exc:
             logger.warning("LGBMRankerSignal.pre_compute: predict_score failed: %s. Neutral.", exc)
+            self._unscored_reason = f"predict failed ({type(exc).__name__})"
             return
         context.lgbm_scores = measured
         self._measured_tickers = frozenset(str(t) for t in measured)
+        if not measured:
+            self._unscored_reason = "the model predicted no finite rank this cycle"
 
     def compute(self, row: pd.Series, context: SignalContext) -> SignalOutput:
         """Map pre-computed rank percentile to [-1, +1] signal score."""

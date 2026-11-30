@@ -262,3 +262,26 @@ verdict (`validation/harness.py`'s gate still applies).
     all its trips: every module and the control together, M1's sample included. They are not per
     module and not module against control. This was disclosed in review and accepted; it stays
     unblinded.
+- 2026-11-30: **Amendment, operator-approved 2026-11-30 (option "amend M1, deploy now"): the sleeves' selection now covers the
+  binary / few-valued stock pickers** (branch `module-sleeve-coverage`,
+  `.claude/module_sleeve_coverage_walkthrough.md`). No M1 outcome was read to write this note (the
+  diagnosis used only the latest day's score distribution per module, which is an input, and the
+  fact that five sleeves had never traded). Nothing above is edited by it.
+  - **Observed.** Only 8 of the 18 sleeves had ever traded. `aroon_trend`, `macd_momentum`,
+    `relative_strength` (+1/-1), `dividend_quality` (+0.4/0/-1) and `graham_value` (+1/-0.67/-0.33)
+    were skipped every session as "no cross-sectional dispersion": the rule compared the positive
+    scores only, which all tie, although these modules separate positives from zeros and negatives.
+  - **What now happens.** Only a module that scores EVERY symbol the same is market-level (the body's
+    note on `macro_regime` and `regime_multiplier` still holds). Otherwise the K names come from the
+    tied top score: names the sleeve already holds first, then the existing per-session hash. A held
+    name in an exact tie is kept first for every sleeve (it only matters on exact ties). The sleeves'
+    gross cap (`MODULE_SLEEVE_MAX_ACCOUNT_FRACTION`) now admits new orders round-robin by rank across
+    sleeves (the order loop already paid cash that way), so a tight cap no longer starves the sleeves
+    that sort last; this can change which entries a binding cap skips, for the control too. Skip
+    reasons now name why a sleeve did not trade (overlay notes, the `unscored` reason).
+  - **Unchanged.** m = 18 and the module list, the metric, the sample rule (trips entered on or after
+    2026-11-28), the read point, the hard stop, the bootstrap, Holm, the floor and the decision rule.
+    The five modules had no trips before this change, so for them the sample starts at the first
+    session after it is deployed; they reach 60 trips later than the others and may be UNDERPOWERED
+    at the read (p = 1). Trips entered between 2026-11-28 and the deployment were made under the
+    old rule; for the 13 other sleeves selection differs only on exact ties and under a binding cap.
