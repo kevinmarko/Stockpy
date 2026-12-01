@@ -21,6 +21,10 @@ The platform's entire fundamentals and price stack ran, until this integration, 
 
 The integration was planned and probed against a **Starter** plan.
 
+**2026-12-01 correction and bandwidth note.** The account hit Starter's 20 GB rolling-30-day bandwidth limit on 2026-11-30, and FMP refused every request until the operator added a 20 GB boost (the limit is now 40 GB). Read [`FMP_API_USAGE_GUIDE.md`](FMP_API_USAGE_GUIDE.md) before adding or changing any FMP call. It holds the plan limits, every endpoint we call with FMP's refresh cycle and the recommended cadence, and a review checklist. Two corrections to the list below:
+- `batch-quote` is **not** on Starter. FMP's pricing page lists all batch-quote endpoints as excluded, and live calls return HTTP 402 (98% of 109 calls in November).
+- Starter's documented historical range is **5 years**. Older EOD rows have been served so far (the 2008 probe below), but that is observed behaviour, not a plan guarantee.
+
 **Confirmed working on Starter:** `/quote` + `batch-quote`; EOD charts (confirmed back to 2008; a per-request observation, not a single-call completeness guarantee for a multi-decade window — see the Known Risks §6 entry on the 5,000-row cap) + intraday; `key-metrics-ttm`, `ratios-ttm`, `financial-scores` (note: `/income-statement-ttm` is Ultimate/Enterprise-only; `trailingEps` falls back to `ratios_ttm.netIncomePerShareTTM`); `/profile`, `/market-cap`, `/shares-float`, `/peers`; analyst `price-target-consensus`, `analyst-estimates`, `grades-summary`, `ratings-snapshot`; calendars (earnings/dividends/splits, including future-dated rows); `treasury-rates` (full curve, daily), `economic-indicators`, `economic-calendar` (the path is `economic-calendar`; `economics-calendar` returns 404, fixed 2026-11); `insider-trading/statistics`; `sector-pe-snapshot` + `sector-performance-snapshot` (date-parameterized); news; technical indicators.
 
 **Confirmed blocked — verified `ACCESS DENIED`, requires Ultimate/Enterprise:** ETF & mutual-fund holdings, and **Form 13F / institutional ownership**.
