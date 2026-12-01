@@ -175,6 +175,13 @@ LAB_STUDIES: Tuple[LabStudy, ...] = (
         "docs/experiments/l9_random_lottery.md", STATUS_BACKTEST_ONLY, "2026-11-25",
         (), None, None, None, None, None, None, None,
     ),
+    # Operator, 2026-12-01: "register L10", backtest only. No paper arm or sleeve id
+    # unless a dated amendment adds one after a pass.
+    LabStudy(
+        "L10", "l10_insider", "insider purchase and selling counts (entry tilt and exit flag)",
+        "docs/experiments/l10_insider.md", STATUS_BACKTEST_ONLY, "2026-12-01",
+        (), None, None, None, None, None, None, None,
+    ),
 )
 
 SHARED_CONTROLS: Tuple[SharedControl, ...] = (
