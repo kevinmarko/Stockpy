@@ -38,6 +38,7 @@ import concurrent.futures
 import hashlib
 import json
 import logging
+import math
 import threading
 import time
 import uuid
@@ -120,6 +121,21 @@ def _import_time_store_keys() -> tuple[Optional[str], set[str]]:
         return None, set()
 
 
+def _google_trends_hourly_cap(universe_size: int, interval_hours: float) -> Optional[int]:
+    """Most Google Trends terms that may start in one rolling hour:
+    ``ceil(universe_size * 1 h / interval_hours) + 1`` (the +1 absorbs rounding
+    so the universe still fits inside one interval). ``None`` (uncapped) when
+    ``interval_hours`` is not a positive finite number. Computed from the
+    universe and the interval, never a fixed number."""
+    try:
+        interval = float(interval_hours)
+    except (TypeError, ValueError):
+        return None
+    if not (interval > 0.0) or math.isinf(interval):
+        return None
+    return int(math.ceil(max(0, int(universe_size)) / interval)) + 1
+
+
 def _google_trends_due_terms(
     universe: list[str],
     last_attempts: dict[str, dict[str, Optional[datetime]]],
@@ -127,6 +143,8 @@ def _google_trends_due_terms(
     *,
     interval_hours: float,
     max_terms: int,
+    hourly_cap: Optional[int] = None,
+    started_last_hour: int = 0,
 ) -> list[str]:
     """The terms to download this pass, at most ``max_terms``.
 
@@ -145,11 +163,26 @@ def _google_trends_due_terms(
     and NTDOY failed 7 days out of 7 in the live DB, 2026-11). A
     rate-limited term is therefore due at once and goes first.
 
+    **Spread.** Due terms trickle out instead of bursting: with ``hourly_cap``
+    (``_google_trends_hourly_cap``: ``ceil(universe / interval_hours) + 1``, so
+    a 233-term universe on a 168 h interval starts about 3 an hour and covers
+    the whole universe in a week) at most ``hourly_cap - started_last_hour``
+    terms are returned. ``started_last_hour`` is how many batches already
+    started in the last hour (``TrendsStore.count_batches_since``). The cap also
+    bounds rate-limited terms, which stay due at once but no longer all retry
+    in one burst. ``hourly_cap=None`` (the default, and what an
+    ``interval_hours`` of 0 gives) is uncapped.
+
     Order: rate-limited terms first, then never-attempted, then oldest
     attempt; ties by name. A universe larger than the cap is covered
     round-robin. ``max_terms < 1`` is treated as 1.
     """
     interval = timedelta(hours=max(0.0, interval_hours))
+    limit = max(1, int(max_terms))
+    if hourly_cap is not None:
+        limit = min(limit, int(hourly_cap) - max(0, int(started_last_hour)))
+        if limit <= 0:
+            return []
     due: list[tuple[int, datetime, str]] = []
     for term in universe:
         info = last_attempts.get(term) or {}
@@ -162,7 +195,7 @@ def _google_trends_due_terms(
             continue
         due.append((1, attempt or datetime.min, term))
     due.sort()
-    return [term for _, _, term in due[: max(1, int(max_terms))]]
+    return [term for _, _, term in due[:limit]]
 
 
 #: Start of a failed incremental batch's ``reason`` when the splice itself
@@ -1655,11 +1688,15 @@ class OrchestratorDaemon:
 
         **Which terms.** The tracked universe (``_google_trends_universe``),
         not ``DEFAULT_TICKERS`` alone. A term is due when its last download
-        attempt is older than ``GOOGLE_TRENDS_REFRESH_INTERVAL_HOURS`` (see
-        ``_google_trends_due_terms``). Each pass takes at most
-        ``GOOGLE_TRENDS_MAX_TERMS_PER_PASS`` due terms, oldest attempt first,
-        so a large universe is covered over several wakes instead of one long
-        burst of requests to Google.
+        attempt is older than ``GOOGLE_TRENDS_REFRESH_INTERVAL_HOURS`` (default
+        168 h: about once a week per term; see ``_google_trends_due_terms``).
+        Each pass takes at most ``GOOGLE_TRENDS_MAX_TERMS_PER_PASS`` due terms,
+        oldest attempt first, and no more than the rolling hourly cap
+        (``ceil(universe / interval_hours) + 1`` starts in any hour, counted from
+        ``trends_download_batches``), so a large universe trickles out evenly over
+        the week instead of bursting. This method runs once per timer wake (the
+        orchestrator cycle, hourly by default), so the hourly cap is also about
+        the per-pass count.
 
         **Schedule survives restarts.** "Last downloaded" comes from the
         ``trends_download_batches`` table, not from process memory. The old
@@ -1723,12 +1760,25 @@ class OrchestratorDaemon:
             # The batch table stores naive UTC datetimes (SQLite DateTime has
             # no time zone), so every comparison here is naive UTC too.
             now = datetime.now(timezone.utc).replace(tzinfo=None)
+            started_last_hour = store.count_batches_since(now - timedelta(hours=1))
+            if started_last_hour is None:
+                # Cannot tell how many terms started this hour: fail closed
+                # (CONSTRAINT #6) rather than risk a burst at Google.
+                logger.warning(
+                    "maybe_refresh_google_trends: could not count this hour's "
+                    "downloads; skipping the pass."
+                )
+                return
             due = _google_trends_due_terms(
                 universe,
                 store.last_attempts(),
                 now,
                 interval_hours=float(settings.GOOGLE_TRENDS_REFRESH_INTERVAL_HOURS),
                 max_terms=int(settings.GOOGLE_TRENDS_MAX_TERMS_PER_PASS),
+                hourly_cap=_google_trends_hourly_cap(
+                    len(universe), float(settings.GOOGLE_TRENDS_REFRESH_INTERVAL_HOURS),
+                ),
+                started_last_hour=started_last_hour,
             )
             if not due:
                 return

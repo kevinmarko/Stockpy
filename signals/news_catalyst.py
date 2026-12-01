@@ -1085,6 +1085,11 @@ class NewsCatalystSignal(SignalModule):
             from data.sentiment_sources import get_sentiment_source
             source = get_sentiment_source()
             source.reset_cycle()
+            # Let a paced source (Yahoo RSS) pick the stalest due symbols of
+            # THIS cycle's universe instead of the first ones it reaches.
+            plan_cycle = getattr(source, "plan_cycle", None)
+            if callable(plan_cycle):
+                plan_cycle(symbols)
 
             def _ingest(symbol: str) -> None:
                 try:

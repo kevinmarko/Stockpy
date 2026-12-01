@@ -120,6 +120,11 @@ def test_restitch_replaces_old_orphan_days(trends_settings, store):
 def test_per_pass_cap_takes_stalest_terms_first(trends_settings, store, monkeypatch):
     monkeypatch.setattr(settings, "GOOGLE_TRENDS_MAX_TERMS_PER_PASS", 2)
     universe = ["AAA", "BBB", "CCC", "DDD"]
+    # This test is about the per-pass cap and round-robin order; the two passes
+    # run back to back, so take the rolling-hour spread cap (which would hold
+    # the second pass back by design) out of play. It has its own tests in
+    # tests/test_spread_refresh_trends_weekly.py.
+    monkeypatch.setattr(store, "count_batches_since", lambda since: 0)
     with patch("data.google_trends_client.fetch_overlapping_windows", side_effect=_complete_fetch) as fetch:
         _daemon(universe).maybe_refresh_google_trends()
         assert [c.args[0] for c in fetch.call_args_list] == ["AAA", "BBB"]
@@ -128,7 +133,10 @@ def test_per_pass_cap_takes_stalest_terms_first(trends_settings, store, monkeypa
         assert [c.args[0] for c in fetch.call_args_list] == ["CCC", "DDD"]
 
 
-def test_cooldown_stops_the_pass_and_leaves_the_rest_due(trends_settings, store):
+def test_cooldown_stops_the_pass_and_leaves_the_rest_due(trends_settings, store, monkeypatch):
+    # Two wakes back to back: take the rolling-hour spread cap out of play (it
+    # has its own tests in tests/test_spread_refresh_trends_weekly.py).
+    monkeypatch.setattr(store, "count_batches_since", lambda since: 0)
     # Closed before AAL's fetch, opened by it (the 429s happen inside the fetch).
     with patch("data.google_trends_client.fetch_overlapping_windows", return_value=[]) as fetch, \
          patch("data.google_trends_client.is_in_cooldown", side_effect=[False, True]):
