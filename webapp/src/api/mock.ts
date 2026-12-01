@@ -41,6 +41,7 @@ import type { EntryDecisionComparison, EntryDecisionGroup, EntryDecisionsRespons
   BrinsonFachlerSectorDetail,
   CommandManifest,
   CoverageStatus,
+  DiscoveryAutoWatch,
   DiscoveryCandidate,
   ExecutionQueue,
   ExecutionQueueParams,
@@ -8792,6 +8793,14 @@ function writeWatched(syms: string[]) {
   }
 }
 
+/** settings.py field defaults for the discovery auto-watch. */
+const MOCK_DISCOVERY_AUTO_WATCH: DiscoveryAutoWatch = {
+  enabled: true,
+  watchlist_env_set: false,
+  max_active: 250,
+  sell_days: 5,
+};
+
 /**
  * Honest fixture for GET /agentic/discovery. Exercises a scored candidate
  * (action/conviction populated from an advisory cross-reference) alongside
@@ -13819,6 +13828,9 @@ export const mockApi = {
       kelly_cap: 0.2,
       robinhood_max_notional_per_order: 0.0,
       agentic_max_candidates: 25,
+      // settings.DISCOVERY_AUTO_WATCH_MAX_ACTIVE / _SELL_DAYS field defaults.
+      discovery_auto_watch_max_active: MOCK_DISCOVERY_AUTO_WATCH.max_active,
+      discovery_auto_watch_sell_days: MOCK_DISCOVERY_AUTO_WATCH.sell_days,
       retrain_window_days: MODEL_RETRAIN_WINDOW_DAYS,
       // settings.FORECAST_NAIVE_GATE_MIN_IMPROVEMENT / _MIN_OBS field defaults.
       forecast_gate_min_improvement: 0.005,
@@ -15683,6 +15695,7 @@ export const mockApi = {
           "No scan candidates yet, and no scan configs are enabled. Add a scan config, then run the agentic-discovery skill.",
         writable,
         note,
+        auto_watch: MOCK_DISCOVERY_AUTO_WATCH,
       });
     }
     return delay({
@@ -15692,6 +15705,7 @@ export const mockApi = {
       reason: null,
       writable,
       note,
+      auto_watch: MOCK_DISCOVERY_AUTO_WATCH,
     });
   },
 

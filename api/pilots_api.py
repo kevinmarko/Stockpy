@@ -2179,6 +2179,9 @@ def get_thresholds() -> Dict[str, Optional[float]]:
         "kelly_cap": settings.KELLY_CAP,
         "robinhood_max_notional_per_order": settings.ROBINHOOD_MAX_NOTIONAL_PER_ORDER,
         "agentic_max_candidates": float(settings.AGENTIC_MAX_CANDIDATES),
+        # Discovery auto-watch limits, so the Agentic Trading help quotes them.
+        "discovery_auto_watch_max_active": _optional_float_setting("DISCOVERY_AUTO_WATCH_MAX_ACTIVE"),
+        "discovery_auto_watch_sell_days": _optional_float_setting("DISCOVERY_AUTO_WATCH_SELL_DAYS"),
         "retrain_window_days": float(MODEL_RETRAIN_WINDOW_DAYS),
         # Forecasting rebuild F6a: the F3 naive gate's live settings, so the
         # Forecasts screen's help text quotes them instead of literals.
@@ -3352,10 +3355,22 @@ def get_agentic_discovery() -> Dict[str, Any]:
     Adds ``writable`` (tracks ``AGENTIC_DISCOVERY_ENABLED``) on top of the pure
     reader's payload — same pattern as ``GET /strategy/matrix`` — so the PWA
     knows whether to render the scan-config write form before the operator
-    hits a 403 on ``PUT /agentic/scan-config``."""
+    hits a 403 on ``PUT /agentic/scan-config``.
+
+    ``auto_watch`` is the live state of the discovery auto-watch
+    (``pilots.discovery_watchlist_sync``, ``docs/RUNBOOK.md`` §3.36), so the
+    screen's wording follows the settings. ``watchlist_env_set`` means the
+    ``WATCHLIST`` env var is set: ``POST /agentic/watch`` answers 409 (it still
+    claims the name) while the auto-watch keeps managing the file."""
     payload = discovery_reader.discovery()
     writable = bool(settings.AGENTIC_DISCOVERY_ENABLED)
     payload["writable"] = writable
+    payload["auto_watch"] = {
+        "enabled": bool(settings.DISCOVERY_AUTO_WATCH_ENABLED),
+        "watchlist_env_set": bool((settings.WATCHLIST or "").strip()),
+        "max_active": int(settings.DISCOVERY_AUTO_WATCH_MAX_ACTIVE),
+        "sell_days": int(settings.DISCOVERY_AUTO_WATCH_SELL_DAYS),
+    }
     payload["note"] = (
         "Scan configs are saved immediately and take effect on the agentic-discovery "
         "skill's next run."

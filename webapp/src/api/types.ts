@@ -595,6 +595,9 @@ export interface Thresholds {
   robinhood_max_notional_per_order: number;
   /** Live settings.AGENTIC_MAX_CANDIDATES — cap on GET /agentic/discovery's candidate list. */
   agentic_max_candidates: number;
+  /** Live settings.DISCOVERY_AUTO_WATCH_MAX_ACTIVE / _SELL_DAYS. null/absent = unavailable, shown as "—". */
+  discovery_auto_watch_max_active?: number | null;
+  discovery_auto_watch_sell_days?: number | null;
   /**
    * Live shared.help_content.MODEL_RETRAIN_WINDOW_DAYS — the same constant
    * ml.meta_labeling.MetaLabeler.needs_retrain() uses. Display-text only: the
@@ -3876,6 +3879,17 @@ export interface ScanConfig {
   updated_at: string;
 }
 
+/** Live state of the discovery auto-watch (pilots/discovery_watchlist_sync.py,
+ *  docs/RUNBOOK.md §3.36). `watchlist_env_set` means the WATCHLIST env var is
+ *  set: Watch answers 409 (it still claims the name) while the auto-watch keeps
+ *  managing the file. */
+export interface DiscoveryAutoWatch {
+  enabled: boolean;
+  watchlist_env_set: boolean;
+  max_active: number;
+  sell_days: number;
+}
+
 /** GET /agentic/discovery — the Discovery section's data. Empty `candidates`
  *  + an honest `reason` when no scan has run yet (CONSTRAINT #4). `writable`
  *  tracks AGENTIC_DISCOVERY_ENABLED -- false means PUT /agentic/scan-config
@@ -3887,6 +3901,8 @@ export interface AgenticDiscovery {
   reason: string | null;
   writable: boolean;
   note: string;
+  /** Absent on a backend that predates the auto-watch: its state is unknown. */
+  auto_watch?: DiscoveryAutoWatch | null;
 }
 
 /** Body for PUT /agentic/scan-config. Create/replace ONE named scan config. */

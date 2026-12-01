@@ -2185,6 +2185,9 @@ any runtime-flags override.
 - **Keep a name for good:** list it again under your own comment line, move it out of the auto-watch
   block, tap Watch in the webapp, or ask the agentic-discovery skill to "track" it (both claim the
   name even when it is already listed).
+- **Current state in the webapp:** the Agentic Trading screen's Discovery section says whether the
+  auto-watch is on or off, whether `WATCHLIST` blocks its Watch button, and the live limits
+  (`auto_watch` in `GET /agentic/discovery`).
 - **What was removed and why:** `removed` in `OUTPUT_DIR/discovery_watchlist_state.json`.
 - **Turn it off:** set `DISCOVERY_AUTO_WATCH_ENABLED` to false (webapp settings or runtime flags
   store). Names already added stay.
