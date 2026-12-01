@@ -1580,13 +1580,21 @@ def income_statement(symbol: str, period: str = "quarter", limit: int = 4) -> An
     return _fmp_get("income-statement", {"symbol": _sym(symbol), "period": period, "limit": int(limit)})
 
 
-def dividends(symbol: str) -> Any:
-    """Historical dividend record (``/dividends``).
+def dividends(symbol: str, limit: Optional[int] = None) -> Any:
+    """Historical dividend record (``/dividends``), newest first.
 
     The real-history replacement for the fabricated 2% constant that
     ``dto_models.py`` currently falls back to for ``dividend_growth_rate``.
+
+    ``limit`` asks FMP for only that many rows (omitted when ``None``, the full
+    history the dividend-growth fundamentals need). Probed live 2026-12-01
+    (AAPL, ``limit=8``): exactly 8 rows, newest first. A caller that sends it
+    must still check the order (``data/fmp_recent_rows.py``).
     """
-    return _fmp_get("dividends", {"symbol": _sym(symbol)})
+    params: Dict[str, Any] = {"symbol": _sym(symbol)}
+    if limit is not None:
+        params["limit"] = int(limit)
+    return _fmp_get("dividends", params)
 
 
 def splits(symbol: str) -> Any:

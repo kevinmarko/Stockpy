@@ -589,6 +589,14 @@ CREATE TABLE IF NOT EXISTS finbert_score_cache (
 # NULL (read back as NaN, never 0.0 — CONSTRAINT #4) for any figure the vendor
 # did not report: "no coverage" and "a consensus target of zero" are different
 # facts.
+#
+# The six ``grade_*`` columns (the five raw FMP grade counts and FMP's
+# ``consensus`` label, FMP PR 6) follow the SAME forward-archive rule: they are
+# taken from the one ``/grades-consensus`` record the daemon already downloads
+# for ``grade_score`` (no extra request), stamped with our own observation date,
+# never backdated, and never inferred from ``grade_score`` -- a row written
+# before the columns existed keeps them NULL. Still nothing in signals/ or
+# dto_models.py may read them (tests/test_fmp_pr6_analyst_grade_counts.py).
 # ─────────────────────────────────────────────────────────────────────────────
 
 _ANALYST_HISTORY_DDL = """
@@ -602,9 +610,25 @@ CREATE TABLE IF NOT EXISTS analyst_history (
     grade_score       REAL,
     source            TEXT,
     fetched_at        TEXT NOT NULL,
+    grade_strong_buy  INTEGER,
+    grade_buy         INTEGER,
+    grade_hold        INTEGER,
+    grade_sell        INTEGER,
+    grade_strong_sell INTEGER,
+    grade_consensus   TEXT,
     PRIMARY KEY (symbol, as_of)
 )
 """
+
+# Columns added after the table first shipped (additive migration; FMP PR 6).
+_ANALYST_HISTORY_GRADE_COLUMNS = (
+    ("grade_strong_buy", "INTEGER"),
+    ("grade_buy", "INTEGER"),
+    ("grade_hold", "INTEGER"),
+    ("grade_sell", "INTEGER"),
+    ("grade_strong_sell", "INTEGER"),
+    ("grade_consensus", "TEXT"),
+)
 
 _ANALYST_HISTORY_INDEX_DDL = """
 CREATE INDEX IF NOT EXISTS idx_analyst_history_symbol
@@ -1193,6 +1217,7 @@ class HistoricalStore:
                 conn.commit()
                 self._migrate_add_report_date_column(conn)
                 cik_ok = self._migrate_add_insider_cik_column(conn)
+                self._migrate_add_analyst_grade_columns(conn)
                 self._migrate_add_verification_method_column(conn)
                 self._migrate_add_sentiment_doc_key(conn)
                 self._migrate_edgar_debt_to_equity_to_ratio(conn)
@@ -1307,6 +1332,52 @@ class HistoricalStore:
                 "HistoricalStore._migrate_add_insider_cik_column failed (non-fatal): %s", exc
             )
             return False
+
+    # Lazy re-migration of analyst_history's grade columns (per DB URL, shared by
+    # every store instance in the process): _ensure_tables memoises the schema,
+    # so a "database is locked" ALTER at construction would otherwise never be
+    # retried until the daemon restarts. upsert_analyst_snapshot retries it at
+    # most once per interval; the drop of the counts is logged once per DB.
+    _GRADE_MIGRATION_RETRY_SECONDS = 300.0
+    _grade_migration_retry_at: Dict[str, float] = {}
+    _grade_counts_drop_logged: set = set()
+
+    def _retry_analyst_grade_migration(self, conn: Any) -> bool:
+        """Try the grade-column migration again (bounded); True when the columns
+        are present afterwards. Never raises."""
+        key = str(getattr(self.engine, "url", "") or id(self))
+        now = time.monotonic()
+        if now < self._grade_migration_retry_at.get(key, 0.0):
+            return False
+        self._grade_migration_retry_at[key] = now + self._GRADE_MIGRATION_RETRY_SECONDS
+        self._migrate_add_analyst_grade_columns(conn)
+        try:
+            return self._analyst_grade_columns_present(conn)
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _migrate_add_analyst_grade_columns(self, conn: sqlite3.Connection) -> None:
+        """Additive migration: add the six ``analyst_history.grade_*`` columns
+        (raw grade counts + FMP consensus label) to a DB whose table predates
+        them. Idempotent (``PRAGMA table_info`` first) and never raises
+        (CONSTRAINT #6): a failed migration leaves the columns absent;
+        ``upsert_analyst_snapshot`` retries it (bounded) and meanwhile falls
+        back to the legacy column set.
+        """
+        try:
+            cols = {row[1] for row in conn.execute("PRAGMA table_info(analyst_history)").fetchall()}
+            added = False
+            for name, sql_type in _ANALYST_HISTORY_GRADE_COLUMNS:
+                if name not in cols:
+                    conn.execute(f"ALTER TABLE analyst_history ADD COLUMN {name} {sql_type}")  # nosec B608
+                    added = True
+            if added:
+                conn.commit()
+                logger.info("HistoricalStore: migrated analyst_history — added grade count columns.")
+        except Exception as exc:
+            logger.warning(
+                "HistoricalStore._migrate_add_analyst_grade_columns failed (non-fatal): %s", exc
+            )
 
     def _migrate_add_verification_method_column(self, conn: sqlite3.Connection) -> None:
         """Additive migration: add ``sentiment_ingestion_audit.verification_method``
@@ -3378,6 +3449,12 @@ class HistoricalStore:
         target_low: Optional[float] = None,
         grade_score: Optional[float] = None,
         source: Optional[str] = None,
+        grade_strong_buy: Optional[int] = None,
+        grade_buy: Optional[int] = None,
+        grade_hold: Optional[int] = None,
+        grade_sell: Optional[int] = None,
+        grade_strong_sell: Optional[int] = None,
+        grade_consensus: Optional[str] = None,
     ) -> int:
         """Archive ONE cycle's analyst consensus observation for *symbol*.
 
@@ -3389,37 +3466,73 @@ class HistoricalStore:
         revision date. ``INSERT OR REPLACE`` on ``(symbol, as_of)`` so a second
         cycle on the same day refreshes rather than duplicating.
 
+        The optional ``grade_*`` arguments are the raw FMP grade counts and the
+        consensus label from the same download (``None`` = not reported, never
+        0). A count that is negative, non-integral or non-finite is stored as
+        NULL.
+
         Returns 1 on write, 0 on skip or ANY failure (CONSTRAINT #6).
         """
         sym = (symbol or "").strip().upper()
         as_of_str = str(as_of or "").strip()
         if not sym or not as_of_str:
             return 0
+        counts = tuple(
+            self._clean_count(v)
+            for v in (grade_strong_buy, grade_buy, grade_hold, grade_sell, grade_strong_sell)
+        )
+        label = str(grade_consensus).strip()[:40] if grade_consensus else None
         try:
             from db_config import session_scope, get_dbapi_connection
             with self._lock:
                 with session_scope(self.Session) as session:
                     raw_conn = session.connection().connection
                     conn = get_dbapi_connection(raw_conn)
-                    conn.execute(
-                        """
-                        INSERT OR REPLACE INTO analyst_history
-                            (symbol, as_of, target_consensus, target_median,
-                             target_high, target_low, grade_score, source, fetched_at)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        """,
-                        (
-                            sym,
-                            as_of_str,
-                            self._nan_to_null(target_consensus),
-                            self._nan_to_null(target_median),
-                            self._nan_to_null(target_high),
-                            self._nan_to_null(target_low),
-                            self._nan_to_null(grade_score),
-                            str(source) if source else None,
-                            self._now_utc_iso(),
-                        ),
+                    base = (
+                        sym,
+                        as_of_str,
+                        self._nan_to_null(target_consensus),
+                        self._nan_to_null(target_median),
+                        self._nan_to_null(target_high),
+                        self._nan_to_null(target_low),
+                        self._nan_to_null(grade_score),
+                        str(source) if source else None,
+                        self._now_utc_iso(),
                     )
+                    if self._analyst_grade_columns_present(conn) or self._retry_analyst_grade_migration(conn):
+                        conn.execute(
+                            """
+                            INSERT OR REPLACE INTO analyst_history
+                                (symbol, as_of, target_consensus, target_median,
+                                 target_high, target_low, grade_score, source, fetched_at,
+                                 grade_strong_buy, grade_buy, grade_hold, grade_sell,
+                                 grade_strong_sell, grade_consensus)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            base + counts + (label,),
+                        )
+                    else:
+                        # Migration failed (read-only/locked DB): keep the
+                        # archive growing with the legacy columns, say once
+                        # per DB that the counts are being dropped.
+                        db_key = str(getattr(self.engine, "url", "") or id(self))
+                        if (any(c is not None for c in counts) or label) \
+                                and db_key not in self._grade_counts_drop_logged:
+                            self._grade_counts_drop_logged.add(db_key)
+                            logger.warning(
+                                "HistoricalStore: analyst_history has no grade columns (migration "
+                                "failed); the grade counts of %s are NOT stored until it succeeds "
+                                "(retried every %.0f s).", sym, self._GRADE_MIGRATION_RETRY_SECONDS,
+                            )
+                        conn.execute(
+                            """
+                            INSERT OR REPLACE INTO analyst_history
+                                (symbol, as_of, target_consensus, target_median,
+                                 target_high, target_low, grade_score, source, fetched_at)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            base,
+                        )
             return 1
         except Exception as exc:
             logger.warning(
@@ -3427,6 +3540,102 @@ class HistoricalStore:
             )
             self._safe_rollback()
             return 0
+
+    @staticmethod
+    def _clean_count(raw: Any) -> Optional[int]:
+        """A non-negative whole number or ``None`` (never 0 for a gap)."""
+        if raw is None or isinstance(raw, bool):
+            return None
+        try:
+            val = float(raw)
+        except (TypeError, ValueError):
+            return None
+        if val != val or val in (float("inf"), float("-inf")):
+            return None
+        if val < 0 or abs(val - round(val)) > 1e-9:
+            return None
+        return int(round(val))
+
+    @staticmethod
+    def _analyst_grade_columns_present(conn: Any) -> bool:
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(analyst_history)").fetchall()}
+        return all(name in cols for name, _t in _ANALYST_HISTORY_GRADE_COLUMNS)
+
+    def get_analyst_grade_history(
+        self, symbol: str, *, as_of: Optional[str] = None, limit: Optional[int] = None
+    ) -> List[Dict[str, Any]]:
+        """Archived analyst observations of *symbol* WITH the raw grade counts
+        and FMP consensus label, oldest first (``as_of ASC``).
+
+        ``as_of`` keeps rows dated ``<=`` the cutoff (point-in-time); ``limit``
+        keeps the NEWEST ``limit`` rows (still returned oldest first). ``[]``
+        when the grade columns are absent (a DB the daemon has not migrated
+        yet, e.g. a read-only reader) or on ANY failure (CONSTRAINT #6).
+        ``get_analyst_snapshot`` is deliberately separate and unchanged so the
+        dashboard read never depends on the migration.
+        """
+        sym = (symbol or "").strip().upper()
+        if not sym:
+            return []
+        try:
+            from db_config import session_scope, get_dbapi_connection
+
+            params: List[Any] = [sym]
+            date_clause = ""
+            if as_of:
+                date_clause = " AND as_of <= ?"
+                params.append(str(as_of))
+            limit_clause = ""
+            if limit is not None and int(limit) > 0:
+                limit_clause = " LIMIT ?"
+                params.append(int(limit))
+            with self._lock:
+                with session_scope(self.Session) as session:
+                    raw_conn = session.connection().connection
+                    conn = get_dbapi_connection(raw_conn)
+                    if not self._analyst_grade_columns_present(conn):
+                        return []
+                    rows = conn.execute(
+                        "SELECT symbol, as_of, fetched_at, target_consensus, target_median, "
+                        "target_high, target_low, grade_score, grade_strong_buy, grade_buy, "
+                        "grade_hold, grade_sell, grade_strong_sell, grade_consensus, source "
+                        f"FROM analyst_history WHERE symbol = ?{date_clause} "
+                        f"ORDER BY as_of DESC{limit_clause}",  # nosec B608
+                        tuple(params),
+                    ).fetchall()
+            keys = (
+                "symbol", "as_of", "fetched_at", "target_consensus", "target_median",
+                "target_high", "target_low", "grade_score", "grade_strong_buy", "grade_buy",
+                "grade_hold", "grade_sell", "grade_strong_sell", "grade_consensus", "source",
+            )
+            return [dict(zip(keys, r, strict=True)) for r in reversed(rows)]
+        except Exception as exc:
+            logger.warning("HistoricalStore.get_analyst_grade_history(%s) failed: %s", sym, exc)
+            return []
+
+    def analyst_symbols_with_grade_counts(self) -> List[str]:
+        """Symbols with at least one archived row carrying all five grade
+        counts (the report's default universe on the daemon side). ``[]`` when
+        the columns are absent or on ANY failure (CONSTRAINT #6)."""
+        try:
+            from db_config import session_scope, get_dbapi_connection
+
+            with self._lock:
+                with session_scope(self.Session) as session:
+                    raw_conn = session.connection().connection
+                    conn = get_dbapi_connection(raw_conn)
+                    if not self._analyst_grade_columns_present(conn):
+                        return []
+                    rows = conn.execute(
+                        "SELECT DISTINCT symbol FROM analyst_history "
+                        "WHERE grade_strong_buy IS NOT NULL AND grade_buy IS NOT NULL "
+                        "AND grade_hold IS NOT NULL AND grade_sell IS NOT NULL "
+                        "AND grade_strong_sell IS NOT NULL"
+                    ).fetchall()
+            return sorted(r[0] for r in rows if r[0])
+        except Exception as exc:
+            logger.warning("HistoricalStore.analyst_symbols_with_grade_counts failed: %s", exc)
+            return []
 
     def get_analyst_snapshot(
         self, symbol: str, *, as_of: Optional[str] = None

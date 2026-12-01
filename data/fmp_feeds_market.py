@@ -462,11 +462,13 @@ def fetch_volatility_benchmarks() -> Dict[str, Optional[float]]:
 # ``"{from_date}:{to_date}" -> (stored_at_monotonic, events)``. Bounded in time
 # and size (docs/known_issues/data_sweep_quotes_and_fmp_feeds_2026_11.md, P13):
 # a day's ``actual`` values arrive after the release, so an entry must expire
-# (1 h: the feed is one request per cycle and the releases it reports are
-# hours apart), and the daemon adds about one key per day, so only the newest
+# (12 h since FMP PR 6: the feed's one consumer is the "next high-impact US
+# event" column, which does not change intraday; the key carries today's ET
+# date, so the cache also rolls every day. It was 1 h, i.e. one ~95 KB request
+# per hourly cycle), and the daemon adds about one key per day, so only the newest
 # _ECON_CALENDAR_CACHE_MAX_KEYS keys are kept (insertion order = recency).
 _ECON_CALENDAR_CACHE: Dict[str, Any] = {}
-_ECON_CALENDAR_CACHE_TTL_SECONDS = 3600.0
+_ECON_CALENDAR_CACHE_TTL_SECONDS = 43200.0
 _ECON_CALENDAR_CACHE_MAX_KEYS = 32
 _ECON_CALENDAR_CACHE_LOCK = threading.Lock()
 _econ_cache_clock = time.monotonic

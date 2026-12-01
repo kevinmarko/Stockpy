@@ -418,7 +418,7 @@ def no_beta(monkeypatch):
 
 class TestStaticEndpoints:
     # FMP PR 4: key-metrics-ttm and ratios-ttm moved to the static cache.
-    STATIC = ("profile", "shares_float", "dividends", "key_metrics_ttm", "ratios_ttm")
+    STATIC = ("profile", "dividends", "key_metrics_ttm", "ratios_ttm")
     # income-statement-ttm is in fmp_client.NOT_IN_PLAN_PATHS: never requested.
     DYNAMIC = ("quote",)
 
@@ -445,8 +445,7 @@ class TestStaticEndpoints:
         provider.get_fundamentals("AAPL")
         clock["now"] += md._jittered_ttl("AAPL", 86_400) + 1
         provider.get_fundamentals("AAPL")
-        for name in ("profile", "shares_float"):
-            assert fmp_calls["counts"][name] == 2, name
+        assert fmp_calls["counts"]["profile"] == 2
         # FMP PR 3: dividends keep their own (weekly) TTL.
         assert fmp_calls["counts"]["dividends"] == 1
         clock["now"] += md._jittered_ttl("AAPL", 604_800)

@@ -87,6 +87,8 @@ _OVERRIDE_DOMAINS: Dict[str, str] = {
     "FMP_NEWS_INCREMENTAL_PAGE_LIMIT": "Market Data/DB",
     "FMP_NEWS_BATCH_SYMBOLS": "Market Data/DB",
     "FMP_NEWS_BATCH_PAGE_LIMIT": "Market Data/DB",
+    "FMP_EARNINGS_FETCH_LIMIT": "Market Data/DB",
+    "FMP_DIVIDENDS_RECENT_LIMIT_ENABLED": "Market Data/DB",
     "API_BAR_CACHE_TTL_SECONDS": "Market Data/DB",
     "MACRO_REFRESH_HOURS": "Market Data/DB",
     "BARS_BACKFILL_DAYS": "Market Data/DB",

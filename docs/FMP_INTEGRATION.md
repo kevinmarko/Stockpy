@@ -892,12 +892,13 @@ rule-study arm read a row fetched more than 72 h ago as `earnings_date_unavailab
 age is also bounded by `60 - hours until the next automatic window opens` (72 h minus a 12 h margin), from the
 first cycle where a fetch would satisfy it (16:00 ET on a Friday; the daemon must run a cycle between then and
 20:00 ET). The next window is the next weekday at 04:00 ET: the daemon's window gate has no holiday calendar,
-so it also runs on a holiday Monday. No `limit` on `earnings` (FMP's row order
-under `limit` is unverified).
+so it also runs on a holiday Monday. `earnings` was fetched without `limit` here (FMP's row order under
+`limit` was unverified); since PR 6 every daemon-side caller sends one (§19).
 
 **Dividends.** `/dividends` in the fundamentals static cache uses `FMP_DIVIDENDS_STATIC_TTL_SECONDS` (default
 604800, same -50%..0 jitter); profile and shares-float keep `FUNDAMENTALS_STATIC_TTL_SECONDS`, and 0 there
-still turns the whole static cache off. The paper corporate-actions step fetches its own ex-dates once per
+still turns the whole static cache off (PR 6 removed shares-float from the fundamentals fetch, §19; the
+corporate-actions step now asks for only the recent rows it reads, §19). The paper corporate-actions step fetches its own ex-dates once per
 ET session and is unchanged.
 
 Expected after deploy (to be measured from the ledger over two warm cycles, not yet measured): news from
@@ -1076,3 +1077,89 @@ database on first connect) the schema is not memoised and the next construction 
 Known limits left as they were: quarters are keyed by transaction date, not filing date; the table holds
 today's tracked universe (survivorship); no lag below 45 days is calibrated. Not changed: fetch cadence,
 scoring, sizing, exits.
+
+## 19. Analyst grade counts kept, one earnings download per symbol, dividends trimmed (2026-12-01, PR 6)
+
+Plan `.claude/fmp_pr6_analyst_counts_and_trim_implementation_plan.md`, walkthrough
+`.claude/fmp_pr6_analyst_counts_and_trim_walkthrough.md`. Operator principle: once history is stored,
+download only what changed; never download the same data twice; remove downloads nothing uses. This PR is
+about call counts and honesty more than bytes (estimates below are labelled; none is a measured saving).
+
+**Verified live 2026-12-01 (AAPL):** `earnings?symbol=AAPL&limit=12` returns exactly 12 rows, newest first (the
+first row is the next scheduled date, 2027-02-04, then reported quarters); `dividends?symbol=AAPL&limit=8`
+returns exactly 8 rows, newest first. So FMP honours `limit` on both and the order is descending.
+
+**Ledger correction to the planning numbers.** The usage ledger held about 4 hours (2026-12-01 12:38 to 16:33
+UTC, five daemon restarts), not a week: earnings 484 calls / 9.63 MB and dividends 265 / 5.67 MB are that
+window. After the 16:08 restart the earnings feed made 40 calls for 20 symbols, exactly 2 each, seconds apart.
+
+| Part | Before | Now |
+|------|--------|-----|
+| A. Analyst grade counts | `fetch_analyst_snapshot` read the five `/grades-consensus` counts, derived `grade_score` and discarded them; the `analyst_revisions` CLI downloaded the same two payloads again | `analyst_history` keeps `grade_strong_buy/buy/hold/sell/strong_sell` and `grade_consensus` (nullable columns, additive in-place migration, no extra request, same 24 h gate). `analyst_revisions snapshot` skips a symbol the daemon stored today (`skipped_daemon_recent`; `--force` is the explicit override) and `report` merges the daemon's rows with its own store |
+| B. Earnings | news-catalyst network fallback and `_apply_fmp_earnings` each fetched a symbol with no stored rows, same cycle; every call returned the full history (about 21 KB, 89% older than anything read) | one memoised payload per `(symbol, limit)` for 600 s with a per-key lock (failures never memoised); every daemon caller sends `limit=FMP_EARNINGS_FETCH_LIMIT` (default 12); `catalyst_calendar` uses the same memoised read |
+| C. Dividends | corporate actions fetched the full ~95-row history per held symbol per ET session to read 1 to 3 rows; `catalyst_calendar` likewise | corporate actions request `max(6, ceil(days_held/25) + 4)` rows, accept the page only when it covers the window, widen once, then ask for the full history; `FetchMemo` keeps the widest payload; `catalyst_calendar` asks for 8 (widened by one row per 25 days of window). The fundamentals static cache keeps the FULL history (dividend growth needs about 6.5 years) |
+| D. Inventory | economic calendar cached 1 h (one ~95 KB request per hourly cycle); `shares-float` fetched per fundamentals miss | economic calendar cached 12 h (the key carries today's date); `shares-float` no longer fetched by `get_fundamentals` |
+
+**Analyst counts follow the forward-archive rule.** Counts are stamped with OUR observation date and wall
+clock (`fetched_at`), never backdated, never inferred from `grade_score`; a row written before the columns
+existed keeps NULL counts. `get_analyst_snapshot` is unchanged (the dashboard read never depends on the
+migration); `get_analyst_grade_history` returns `[]` when the columns are absent. Nothing in `signals/` or
+`dto_models.py` may read the archive; `tests/test_fmp_pr6_analyst_grade_counts.py` pins it by source scan.
+Report adapter: a daemon row is an observation at its `fetched_at`; its grades leg is `ok` only with all five
+counts, else `unavailable` (`daemon_row_predates_grade_columns` or `daemon_row_leg_missing`); a
+`fmp-no-data` row is `empty`; on the same UTC date the revision store's row wins. `analyst_history` has no
+per-leg status and no sub-day history; the revision store stays the richer record.
+
+**Earnings details.** `FMP_EARNINGS_FETCH_LIMIT` (0 to 500, 0 = full history) is 12 = the next two scheduled
+dates plus about ten reported quarters. The archive is not trimmed (`INSERT OR REPLACE` touches only returned
+rows). The research scripts (`lab_backtest`, `backfill_news_history`) fetch the full history. Everything the
+paper earnings blackout, `Days_To_Earnings`, the trailing surprise and the news catalyst read sits in the
+newest 12 rows (`tests/test_fmp_pr6_earnings_dedupe_limit.py::TestConsumerEquivalence`).
+
+**Order guard (safety net).** With `limit` sent and a full page back, an oldest-first payload would drop the
+"next date" the blackout reads as "checked, none listed". `data/fmp_recent_rows.py::newest_first` checks it;
+an ascending page logs a WARNING and is refetched once without `limit` (earnings, dividends, catalyst
+calendar). Not a latch: if FMP ever served ascending pages the cost would be one extra call per fetch, loudly;
+set `FMP_EARNINGS_FETCH_LIMIT=0` / `FMP_DIVIDENDS_RECENT_LIMIT_ENABLED=false` to stop sending `limit`.
+
+**Dividends details.** `FMP_DIVIDENDS_RECENT_LIMIT_ENABLED` (default on) gates the trim for corporate
+actions and the catalyst calendar. A page "covers the window" when it is short (FMP returned all it has) or
+newest-first with its oldest ex-date at or before the position's anchor (older rows are ignored by the loop).
+Exactly-once booking is untouched: the applied markers, the anchor filter and the per-session check markers
+run on whatever rows arrive. Plain one-argument test fetchers keep working (`supports_limit` marks the
+limit-aware ones).
+
+**Failure handling.** A daemon analyst row skips the CLI only when it carries its grades leg (all five counts, or
+`grade_score`); a row whose `/grades-consensus` leg failed is refetched. If the grade columns are missing when
+`upsert_analyst_snapshot` runs (a locked migration at start-up), the migration is retried at most every 300 s and the
+drop of the counts is logged once. If a `limit=` dividends request fails, corporate actions fall back to one
+full-history request before reporting the failure; only a failed full-history fetch is memoised.
+
+**`shares-float` removal evidence.** Its only product was `sharesOutstanding` (`data/fmp_fundamentals.py`).
+Readers on the FMP path: none. `processing_engine.py` reads `info['sharesOutstanding']` only inside the
+`inst_change is None` short-interest proxy, which also needs `sharesShort` and `sharesShortPriorMonth`; no
+provider maps either (`data/fmp_fundamentals.py` and `data/yahoo_fundamentals.py` do not), so that proxy never
+computes. `data/market_data.py:731/735` read yfinance's own value. No webapp, report, or `config.COLUMN_SCHEMA`
+reader. The key stays in the fundamentals dict as NaN (and `/fundamentals` passes the dict through).
+`fmp_client.shares_float` stays for `data/fundamentals_crosscheck.py` and `scripts/refresh_validations.py`.
+Left in place: the dead proxy branch in `processing_engine.py` (pinned by `tests/test_processing_engine.py` and
+`tests/test_fundamentals_display_honesty.py`); a candidate for a later cleanup.
+
+**Defaults changed.** `FMP_EARNINGS_FETCH_LIMIT` new, 12 (was: full history on every call);
+`FMP_DIVIDENDS_RECENT_LIMIT_ENABLED` new, True (corporate actions and catalyst calendar send `limit`, the static
+cache does not); earnings fetch memo 600 s (constant); economic-calendar cache 3600 s to 43200 s;
+`analyst_revisions snapshot` skips symbols the daemon stored today; `shares-float` no longer fetched by
+`get_fundamentals`.
+
+**Expected effect (estimates, not measurements):** earnings about 3.3 MB/day to about 0.4 MB/day and no
+duplicate first-cycle pulls (measured: 40 calls for 20 new symbols today, now 20); corporate-action dividends
+about 0.55 MB per trading day; economic calendar about 1.3 MB/day (16 calls to 2); shares-float about 121
+calls and 30 KB/day; analyst: no new downloads, the CLI stops adding 2 per symbol. Total about 4.8 MB/day, about
+0.4% of the 40 GB window. Verify after two warm days of ledger: `SELECT caller, symbol, count(*) FROM requests
+WHERE path='earnings' GROUP BY 1,2`.
+
+**Flagged, not changed.** `profile` is fetched by both `fmp_client.profile` (static cache, 24 h) and
+`company_profile` (`execution/paper_liquidity.py`, per ET day, own cache): possible double pull of about 2.4 KB
+a call, not confirmed by the ledger (callers are NULL on most rows). `exchange-market-hours` (about 200 bytes)
+is polled by several processes with separate 60 s caches; the documented replacement is `holidays-by-exchange`.
+Largest remaining byte sinks: `news/stock` and `historical-price-eod/dividend-adjusted`.

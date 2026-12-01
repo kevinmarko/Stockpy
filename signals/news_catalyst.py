@@ -687,7 +687,7 @@ def _cached_earnings_rows(symbol: str) -> List[Dict[str, Any]]:
     existing "could not check" == "not near earnings" limit) and an
     exception propagates to the caller, which already swallows it.
     """
-    from data.fmp_feeds_company import fetch_earnings_rows
+    from data.fmp_feeds_company import earnings_fetch_limit, fetch_earnings_rows
 
     key = str(symbol).strip().upper()
     now = time.monotonic()
@@ -699,7 +699,7 @@ def _cached_earnings_rows(symbol: str) -> List[Dict[str, Any]]:
                 return list(hit[2])
             _EARNINGS_ROWS_CACHE.pop(key, None)
     # Fetch outside the lock so different symbols fetch concurrently.
-    rows = fetch_earnings_rows(symbol, strict=True)
+    rows = fetch_earnings_rows(symbol, strict=True, limit=earnings_fetch_limit())
     if rows is None:
         return []
     rows = list(rows)
