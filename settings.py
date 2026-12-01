@@ -2098,6 +2098,20 @@ class Settings(BaseSettings):
             "which no test catches. Delete price_bars and re-backfill instead."
         ),
     )
+    # 2026-12-01 (branch fmp-pr2b-eod-bar-store, plan .claude/fmp_bar_store_implementation_plan.md
+    # section 4.5): the one FMP daily-bar store for studies and bulk jobs. Ships on.
+    EOD_BAR_STORE_ENABLED: bool = Field(
+        default=True,
+        description=(
+            "Studies and bulk jobs (the paper lab, scripts/refresh_validations.py, the harness's "
+            "SPY overlay, the forecast backfill) read FMP daily-bar history through "
+            "data/eod_bar_store.py (LOCAL_DATA_ROOT/fmp_eod_bars.db), fetching only inside an "
+            "admitted job and only what the store lacks. False turns the store into a metered "
+            "pass-through (each job fetches its whole window again, nothing is stored) AND STOPS "
+            "THE LAB: lab reads and sleeve targets refuse to build without the store's complete "
+            "manifest. The daemon's own bars (price_bars) are unaffected."
+        ),
+    )
     FMP_ANALYST_REFRESH_HOURS: int = Field(
         default=24,
         description=(

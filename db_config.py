@@ -68,6 +68,8 @@ def resolve_database_url() -> str:
 
 PAPER_LAB_DB_FILENAME = "paper_lab.db"
 PAPER_SLEEVES_DB_FILENAME = "paper_sleeves.db"
+#: The FMP daily-bar store's own SQLite file (``data/eod_bar_store.py``).
+EOD_BAR_STORE_DB_FILENAME = "fmp_eod_bars.db"
 
 
 def same_database(url_a: str, url_b: str) -> bool:
@@ -181,6 +183,30 @@ def resolve_paper_sleeves_database_url(main_url: str | None = None) -> tuple[str
             "sleeves ledger unavailable: its database is the paper-lab ledger's database; "
             "the sleeves must use their own"
         )
+    return url, None
+
+
+def resolve_eod_bar_store_url(main_url: str | None = None) -> tuple[str | None, str | None]:
+    """``(url, None)`` for the FMP daily-bar store's database
+    (``data/eod_bar_store.py``), or ``(None, reason)`` when there is no safe
+    one (fail closed, CONSTRAINT #6).
+
+    Always the sibling SQLite file ``LOCAL_DATA_ROOT/fmp_eod_bars.db``, whatever
+    backend the main database uses: the store holds research history, not
+    trading state, and there is deliberately no URL override (plan
+    ``.claude/fmp_bar_store_implementation_plan.md`` section 4.5). It is never the main
+    database, the paper-lab ledger or the paper-sleeves ledger; a collision with
+    any of them (only possible when one of those is configured to this very
+    file) is refused. The reason strings never contain a URL.
+    """
+    url = f"sqlite:///{Path(settings.LOCAL_DATA_ROOT) / EOD_BAR_STORE_DB_FILENAME}"
+    main = main_url or resolve_database_url()
+    if same_database(url, main):
+        return None, "bar store unavailable: the main database is the bar store's file"
+    for setting in ("PAPER_LAB_DATABASE_URL", "PAPER_SLEEVES_DATABASE_URL"):
+        configured = getattr(settings, setting, None)
+        if configured and str(configured).strip() and same_database(url, str(configured).strip()):
+            return None, f"bar store unavailable: {setting} names the bar store's file"
     return url, None
 
 

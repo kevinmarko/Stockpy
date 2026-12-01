@@ -127,6 +127,12 @@ RESETTABLE: Tuple[ProcessCache, ...] = (
     ProcessCache("data.fmp_usage", "_PROC", "container", None),
     # FMP beta per (symbol, ET date): the value comes from the bars a test fakes.
     ProcessCache("data.market_data", "_BETA_DAY_CACHE", "container", None),
+    # FMP daily-bar store (data/eod_bar_store.py, PR 2b): the process store is
+    # rebuilt when the resolved path moves, but a test that installs its own
+    # EodBarStore (or a store whose path a later test reuses) must not leave it
+    # behind; the schema-ready set is keyed by path only.
+    ProcessCache("data.eod_bar_store", "_STORE", "attr", None),
+    ProcessCache("data.eod_bar_store", "_SCHEMA_READY", "container", None),
 )
 
 RESETTABLE_NAMES = frozenset(c.name for c in RESETTABLE)
@@ -256,6 +262,8 @@ _BENIGN_BY_REASON: Dict[str, Tuple[str, ...]] = {
         "data.historical_store:_SESSIONS_CACHE",
         "forecasting.forecast_tracker:_due_of_ts_str", "forecasting.forecast_tracker:_et_day_of_ts_str",
         "shared.research_diagnostics:_compute_locks",  # per-card-id lock registry: holds locks, never data
+        # per-(db path, variant, symbol) thread-lock registry: holds locks, never data
+        "data.eod_bar_store:_THREAD_LOCKS",
         "pilots.scan_config_store:_CONFIG_CACHE",  # key = file path, value stamped with (mtime, size)
         "pilots.settings_meta:_cache", "scripts.clean_forecast_ledger:_et_day_for_hour",
         "shared.observability_telemetry:_cached_process", "sizing.kelly:_BOOTSTRAP_MEMO",  # key = returns bytes + parameters
