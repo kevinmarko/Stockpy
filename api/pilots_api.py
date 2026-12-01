@@ -5747,6 +5747,16 @@ _PAPER_BROKER_GROUPS = [
         ],
     ),
     (
+        # The separate paper-sleeves ledger (execution/paper_sleeves_ledger.py,
+        # 2026-12-01). Starting cash gt=0 (settings.py). The switch date is a
+        # BOOTSTRAP key (.env + restart) and the DSN a secret: neither is here.
+        "Paper sleeves ledger",
+        [
+            ("PAPER_SLEEVES_LEDGER_ENABLED", "bool", {}),
+            ("PAPER_SLEEVES_STARTING_CASH", "float", {"min": 0.0, "max": 10000000.0, "step": 1000.0}),
+        ],
+    ),
+    (
         "Extended-hours paper fills",
         [
             # Bounds mirror settings.py: spread gt=0, buffers ge=0, age gt=0.

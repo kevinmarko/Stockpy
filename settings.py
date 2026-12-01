@@ -16,7 +16,7 @@ import logging
 import math
 import re
 from pathlib import Path
-from typing import Literal, Optional
+from typing import Any, Literal, Optional
 
 from pydantic import AliasChoices, Field, ValidationInfo, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict  # type: ignore
@@ -314,6 +314,74 @@ class Settings(BaseSettings):
             "credentials; never logged."
         ),
     )
+
+    # --- Paper-sleeves ledger (execution/paper_sleeves_ledger.py, 2026-12-01) ---
+    # The forward-test, signal-module and rule-arm paper sleeves move to their own
+    # paper ledger (own database file, own cash) from PAPER_SLEEVES_LEDGER_SWITCH_DATE.
+    # Until that date is set the ledger only exists (seeded at daemon start) and
+    # every sleeve keeps trading the main paper account as before. Paper only.
+    PAPER_SLEEVES_LEDGER_ENABLED: bool = Field(
+        default=True,
+        description=(
+            "Open the separate paper-sleeves ledger (execution/paper_sleeves_ledger.py): a "
+            "paper account in its own database file (default LOCAL_DATA_ROOT/paper_sleeves.db) "
+            "for the forward-test, signal-module and rule-arm sleeves. It accepts only sleeve "
+            "ids. Paper only: no real-money or Robinhood effect. False = no sleeves ledger is "
+            "opened; once the switch date has passed that means no new sleeve entries anywhere "
+            "(the main account refuses them) while exits of positions still on the main "
+            "account keep working."
+        ),
+    )
+    PAPER_SLEEVES_STARTING_CASH: float = Field(
+        default=1_000_000.0,
+        gt=0.0,
+        description=(
+            "Cash the paper-sleeves ledger starts with, seeded the first time the ledger is "
+            "created. Changing it never re-seeds an existing ledger "
+            "(scripts/paper_sleeves_ledger.py --set-starting-cash changes it, audited, only "
+            "before the ledger has traded). Default $1,000,000 (operator, 2026-11-30): about "
+            "14% headroom over the sleeves' peak use (forward tests ~$300k, module sleeves "
+            "~$285k, rule arms ~$270k). No cash is moved out of the main account."
+        ),
+    )
+    PAPER_SLEEVES_LEDGER_SWITCH_DATE: Optional[str] = Field(
+        default=None,
+        description=(
+            "ISO date (YYYY-MM-DD, ET session) from which paper-sleeve ENTRIES trade only on "
+            "the paper-sleeves ledger: the main account refuses a sleeve fill that opens or "
+            "adds exposure, while sleeve positions already on the main account still exit "
+            "there. None (default) = not switched: every sleeve trades the main account as "
+            "before. Once the first cycle on or after the date records its switch marker in "
+            "the main database, moving the date later or clearing it cannot reopen main "
+            "entries. Read at process start only (a change mid-session would split one "
+            "session's routing across two ledgers): set it in .env and restart the daemon "
+            "before the date; the webapp settings editors do not offer it."
+        ),
+    )
+    PAPER_SLEEVES_DATABASE_URL: Optional[str] = Field(
+        default=None,
+        description=(
+            "Optional SQLAlchemy URL for the paper-sleeves ledger's own database. None = "
+            "sqlite file LOCAL_DATA_ROOT/paper_sleeves.db when the main database is SQLite; "
+            "required when DATABASE_URL is Postgres (otherwise the sleeves ledger is "
+            "unavailable). Never the main or the paper-lab database: those URLs are refused. "
+            "May embed credentials; never logged."
+        ),
+    )
+
+    @field_validator("PAPER_SLEEVES_LEDGER_SWITCH_DATE", mode="before")
+    @classmethod
+    def _validate_paper_sleeves_switch_date(cls, v: Any) -> Optional[str]:
+        from datetime import date as _date
+
+        if v is None or not str(v).strip():
+            return None
+        try:
+            return _date.fromisoformat(str(v).strip()).isoformat()
+        except ValueError as exc:
+            raise ValueError(
+                f"PAPER_SLEEVES_LEDGER_SWITCH_DATE must be an ISO date (YYYY-MM-DD) or empty, got {v!r}"
+            ) from exc
 
     LAB_COVERAGE_COOLING_DAYS: int = Field(
         default=0,

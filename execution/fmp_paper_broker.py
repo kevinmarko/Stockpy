@@ -350,8 +350,9 @@ class FMPPaperBroker(BrokerBase):
         # private fallback book.
         self._quote_book = quote_book
         # ``ledger`` / ``starting_cash``: see PaperAccountStore.__init__. The
-        # paper-lab ledger is opened through execution/paper_lab_ledger.py,
-        # never by passing ledger="lab" by hand.
+        # paper-lab and paper-sleeves ledgers are opened through
+        # execution/paper_lab_ledger.py / execution/paper_sleeves_ledger.py,
+        # never by passing ledger="lab" / "sleeves" by hand.
         self.store = PaperAccountStore(db_url, readonly=readonly, ledger=ledger,
                                        starting_cash=starting_cash)
         self.cost_model = TieredCostModel()
@@ -422,6 +423,27 @@ class FMPPaperBroker(BrokerBase):
                     client_order_id, intent.symbol, stored.filled_qty, stored.filled_avg_price,
                 )
                 return stored
+
+        # 1c. Sleeves switch (execution/paper_sleeves_ledger.py): after the
+        # switch the MAIN ledger refuses a paper-sleeve order that would open
+        # or add exposure (legacy sleeve positions may still be reduced or
+        # closed here). Rejected with its real reason before any quote fetch;
+        # apply_fill repeats the check under the account lock. Dormant (no
+        # read) while the switch date is unset and no marker exists.
+        from execution.module_sleeve_ids import is_paper_sleeve_strategy
+
+        switch_refusal = None
+        if is_paper_sleeve_strategy(intent.strategy_id):
+            try:
+                switch_refusal = await asyncio.to_thread(
+                    self.store.ledger_refusal_for_intent,
+                    intent.strategy_id, intent.symbol, intent.side, intent.qty)
+            except Exception as exc:  # noqa: BLE001 -- apply_fill stays authoritative
+                logger.warning("FMPPaperBroker: sleeves-switch check for %s failed: %s", client_order_id, exc)
+                switch_refusal = None
+        if isinstance(switch_refusal, str) and switch_refusal:
+            logger.error("FMPPaperBroker: rejecting %s: %s", client_order_id, switch_refusal)
+            return self._error_result(client_order_id, switch_refusal, OrderStatus.REJECTED)
 
         # 2. Check quantity. `not (finite and > 0)`: a NaN qty is False for
         # `qty <= 0` too, and used to slip through to the fill.

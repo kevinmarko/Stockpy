@@ -173,6 +173,21 @@ BOOTSTRAP_KEY_REASONS: dict[str, str] = {
         "B, splitting one ledger's cash across two files with no error. SECRET "
         "too (a DSN may embed credentials)."
     ),
+    "PAPER_SLEEVES_DATABASE_URL": (
+        "Same split-brain as PAPER_LAB_DATABASE_URL, for the separate paper-sleeves "
+        "ledger (execution/paper_sleeves_ledger.py, 2026-12-01). Sleeves stores and "
+        "brokers are opened at different moments; a live change would split one "
+        "ledger's cash across two files with no error. SECRET too (a DSN may embed "
+        "credentials)."
+    ),
+    "PAPER_SLEEVES_LEDGER_SWITCH_DATE": (
+        "Decides which paper ledger a sleeve ENTRY may trade on, per ET session "
+        "(execution/paper_sleeves_ledger.py). A live change in the middle of a "
+        "session would route some of that session's sleeve orders to the main "
+        "account and the rest to the sleeves ledger, so one sleeve's same-day "
+        "orders, traded-today checks and idempotency keys would span two "
+        "databases. Set in .env and restart the daemon before the date."
+    ),
     "DB_POOL_SIZE": (
         "Consumed at the same one-shot site as DATABASE_URL "
         "(db_config.create_db_engine / create_readonly_db_engine, Postgres "

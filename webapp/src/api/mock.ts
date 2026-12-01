@@ -17679,6 +17679,27 @@ const PAPER_BROKER_TUNABLE_DEFS: MockTunableDef[] = [
     step: 1,
     description: "The lab ledger's own order-rate limit (orders per minute). The main account's limit is unchanged.",
   },
+  // "Paper sleeves ledger" group (api/pilots_api.py::_PAPER_BROKER_GROUPS),
+  // added with the paper-sleeves ledger infrastructure (2026-12-01).
+  {
+    group: "Paper sleeves ledger",
+    key: "PAPER_SLEEVES_LEDGER_ENABLED",
+    type: "boolean",
+    value: true,
+    default: true,
+    description: "Open the separate paper-sleeves ledger (its own database and cash) for the forward-test, module and rule-arm sleeves.",
+  },
+  {
+    group: "Paper sleeves ledger",
+    key: "PAPER_SLEEVES_STARTING_CASH",
+    type: "number",
+    value: 1000000.0,
+    default: 1000000.0,
+    min: 0,
+    max: 10000000,
+    step: 1000,
+    description: "Cash the paper-sleeves ledger starts with (seeded once; never re-seeds an existing ledger).",
+  },
   {
     group: "Extended-hours paper fills",
     key: "PAPER_EXT_MAX_SPREAD_BPS",

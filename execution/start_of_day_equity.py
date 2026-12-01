@@ -62,10 +62,12 @@ FILENAME = "start_of_day_equity.json"
 #: One file per paper ledger (2026-11-25): the paper-lab ledger
 #: (execution/paper_lab_ledger.py) has its own equity, so its daily loss
 #: limit must not read the main account's start-of-day value, or the reverse.
-#: "main" keeps the original file name.
+#: "main" keeps the original file name. The paper-sleeves ledger
+#: (execution/paper_sleeves_ledger.py, 2026-12-01) gets its own file too.
 LEDGER_FILENAMES = {
     "main": FILENAME,
     "lab": "start_of_day_equity_lab.json",
+    "sleeves": "start_of_day_equity_sleeves.json",
 }
 
 

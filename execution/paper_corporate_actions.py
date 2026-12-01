@@ -183,6 +183,48 @@ def _default_fetch_splits(symbol: str) -> Any:
     return fmp_client.splits(symbol)
 
 
+class FetchMemo:
+    """One FMP split/dividend fetch per symbol per memo, shared by every paper
+    ledger a cycle runs corporate actions for (main, sleeves, lab):
+    ``PaperCorporateActionsStep`` builds one per step run (2026-12-01,
+    ``execution/paper_sleeves_ledger.py``). A failed fetch is memoised too
+    (its exception is raised again), so a symbol FMP refused is not asked
+    for again by the next ledger in the same cycle; each ledger still records
+    the failure and retries next cycle. Thread-safe."""
+
+    def __init__(self, fetch_splits: Optional[Fetcher] = None,
+                 fetch_dividends: Optional[Fetcher] = None) -> None:
+        import threading
+
+        self._fetchers = {"split": fetch_splits or _default_fetch_splits,
+                          "dividend": fetch_dividends or _default_fetch_dividends}
+        self._memo: Dict[Tuple[str, str], Tuple[bool, Any]] = {}
+        self._lock = threading.Lock()
+        self.calls: Dict[str, int] = {"split": 0, "dividend": 0}
+
+    def _get(self, kind: str, symbol: str) -> Any:
+        key = (kind, str(symbol).upper())
+        with self._lock:
+            hit = self._memo.get(key)
+            if hit is None:
+                self.calls[kind] += 1
+                try:
+                    hit = (True, self._fetchers[kind](symbol))
+                except Exception as exc:  # noqa: BLE001 -- memoised and re-raised below
+                    hit = (False, exc)
+                self._memo[key] = hit
+        ok, value = hit
+        if not ok:
+            raise value
+        return value
+
+    def splits(self, symbol: str) -> Any:
+        return self._get("split", symbol)
+
+    def dividends(self, symbol: str) -> Any:
+        return self._get("dividend", symbol)
+
+
 def _fetch(fetcher: Fetcher, symbol: str) -> Tuple[Any, Optional[str]]:
     """``(payload, None)`` or ``(None, reason)``; never raises."""
     try:

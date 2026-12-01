@@ -5406,9 +5406,11 @@ class AgenticQueueStep(PipelineStep):
 
 class PaperCorporateActionsStep(PipelineStep):
     """Applies stock splits and cash dividends to the paper
-    ledger, and to the paper-lab ledger once that exists
-    (``execution/paper_corporate_actions.py``; the lab report goes to
-    ``context_extras["paper_corporate_actions_lab"]``), right after
+    ledger, and to the paper-lab and paper-sleeves ledgers once they exist
+    (``execution/paper_corporate_actions.py``; their reports go to
+    ``context_extras["paper_corporate_actions_lab"]`` / ``["..._sleeves"]``).
+    One ``FetchMemo`` per run: each symbol's splits and dividends are fetched
+    from FMP at most once per cycle across the three ledgers. Right after
     ``AsyncDataFetchStep``: the first point the cycle knows whether its data is
     synthetic, and before any step marks or trades the paper account.
 
@@ -5427,24 +5429,35 @@ class PaperCorporateActionsStep(PipelineStep):
         if not should_persist(ctx) or ctx.force_account:
             telemetry.info("Paper corporate actions skipped: synthetic, abandoned or dry-run cycle.")
             return
+        memo = self._fetch_memo()
         try:
             from data.paper_account_store import PaperAccountStore
             from execution.paper_corporate_actions import run_paper_corporate_actions
 
             def _run() -> Any:
                 return run_paper_corporate_actions(
-                    PaperAccountStore(), may_persist=lambda: should_persist(ctx))
+                    PaperAccountStore(), may_persist=lambda: should_persist(ctx),
+                    **self._memo_kwargs(run_paper_corporate_actions, memo))
 
             report = await asyncio.to_thread(_run)
         except Exception as exc:  # noqa: BLE001 -- CONSTRAINT #6: never crash the cycle
             telemetry.error(f"Paper corporate actions failed (nothing applied this cycle): {exc}")
             report = None
+        # The paper-sleeves ledger (execution/paper_sleeves_ledger.py) gets the
+        # same splits and dividends for the positions it holds; sleeve
+        # positions still on the main account keep the main run's. Its own
+        # store, so its own once-per-session check markers; the shared memo
+        # means no second FMP fetch for a symbol main already asked about.
+        sleeves_report = await asyncio.to_thread(self._run_sleeves, ctx, memo)
+        if sleeves_report is not None:
+            ctx.context_extras["paper_corporate_actions_sleeves"] = sleeves_report.to_dict()
+            self._log(sleeves_report, "sleeves ledger")
         # The paper-lab ledger gets the same splits and dividends (lab_README.md
         # phase 2 prerequisite, before the lab trades from 2026-12-01). Its own
         # store, so its own once-per-session FMP check markers; nothing held =
         # no FMP call. Independent of the main ledger's run: one failing never
         # skips the other.
-        lab_report = await asyncio.to_thread(self._run_lab, ctx)
+        lab_report = await asyncio.to_thread(self._run_lab, ctx, memo)
         if lab_report is not None:
             ctx.context_extras["paper_corporate_actions_lab"] = lab_report.to_dict()
             self._log(lab_report, "lab ledger")
@@ -5454,7 +5467,25 @@ class PaperCorporateActionsStep(PipelineStep):
         self._log(report, "main ledger")
 
     @staticmethod
-    def _run_lab(ctx: RunContext) -> Any:
+    def _fetch_memo() -> Any:
+        try:
+            from execution.paper_corporate_actions import FetchMemo
+
+            return FetchMemo()
+        except Exception as exc:  # noqa: BLE001 -- each ledger then fetches on its own
+            telemetry.warning(f"Paper corporate actions: no shared fetch memo ({exc}).")
+            return None
+
+    @staticmethod
+    def _memo_kwargs(fn: Any, memo: Any) -> Dict[str, Any]:
+        """The memo's fetchers, only for a runner that names those parameters
+        (a test stand-in keeps its call shape)."""
+        if memo is None or not (_accepts_kwarg(fn, "fetch_splits") and _accepts_kwarg(fn, "fetch_dividends")):
+            return {}
+        return {"fetch_splits": memo.splits, "fetch_dividends": memo.dividends}
+
+    @staticmethod
+    def _run_lab(ctx: RunContext, memo: Any = None) -> Any:
         """The lab ledger's corporate actions, or None when it is disabled, not
         created yet (never created here), or the run failed (logged)."""
         try:
@@ -5468,11 +5499,38 @@ class PaperCorporateActionsStep(PipelineStep):
             if store is None:
                 return None
             try:
-                return run_paper_corporate_actions(store, may_persist=lambda: should_persist(ctx))
+                return run_paper_corporate_actions(
+                    store, may_persist=lambda: should_persist(ctx),
+                    **PaperCorporateActionsStep._memo_kwargs(run_paper_corporate_actions, memo))
             finally:
                 store.release()
         except Exception as exc:  # noqa: BLE001 -- CONSTRAINT #6
             telemetry.error(f"Paper corporate actions (lab ledger) failed (nothing applied): {exc}")
+            return None
+
+    @staticmethod
+    def _run_sleeves(ctx: RunContext, memo: Any = None) -> Any:
+        """The paper-sleeves ledger's corporate actions, or None when it is
+        disabled, not created yet (never created here), or the run failed
+        (logged)."""
+        try:
+            from execution import paper_sleeves_ledger as _psl
+            from execution.paper_corporate_actions import run_paper_corporate_actions
+
+            url, _reason = _psl.sleeves_ledger_url()
+            if url is None or not _psl._database_exists(url):
+                return None
+            store = _psl.open_sleeves_store()
+            if store is None:
+                return None
+            try:
+                return run_paper_corporate_actions(
+                    store, may_persist=lambda: should_persist(ctx),
+                    **PaperCorporateActionsStep._memo_kwargs(run_paper_corporate_actions, memo))
+            finally:
+                store.release()
+        except Exception as exc:  # noqa: BLE001 -- CONSTRAINT #6
+            telemetry.error(f"Paper corporate actions (sleeves ledger) failed (nothing applied): {exc}")
             return None
 
     @staticmethod
@@ -5491,7 +5549,7 @@ class PaperCorporateActionsStep(PipelineStep):
             telemetry.warning(
                 "Paper corporate actions, %s: %d ledger item(s) need operator review (see "
                 "context paper_corporate_actions%s.attention).", which, len(report.attention),
-                "_lab" if which == "lab ledger" else "")
+                {"lab ledger": "_lab", "sleeves ledger": "_sleeves"}.get(which, ""))
 
 
 class BrokerExecutionStep(PipelineStep):

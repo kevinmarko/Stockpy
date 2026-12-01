@@ -692,6 +692,11 @@ ALLOWED_KEYS: tuple[str, ...] = (
     "LAB_COVERAGE_COOLING_DAYS",  # int — lab scheduler's coverage-to-read wait (#1531; was unclassified)
     "LAB_SLEEVES_ENABLED",  # bool — LabSleeveStep places lab-ledger paper orders (C1 PR 3, 2026-11-27)
     "PAPER_LAB_MAX_ORDER_RATE_PER_MIN",  # int — the lab ledger's own order-rate limit (2026-11-27)
+    # Paper-sleeves ledger (execution/paper_sleeves_ledger.py, 2026-12-01) — paper only.
+    # PAPER_SLEEVES_DATABASE_URL is NOT here (a DSN, in SECRET_KEYS below), and
+    # neither is PAPER_SLEEVES_LEDGER_SWITCH_DATE (EXCLUDED_FROM_GUI + BOOTSTRAP_KEYS).
+    "PAPER_SLEEVES_LEDGER_ENABLED",
+    "PAPER_SLEEVES_STARTING_CASH",
     # Fields flagged by scripts/auditor/stockpy_codebase_auditor.py's
     # undeclared_env_var check (2026-08) — non-secret tunables.
     "WATCHLIST",                # comma-separated ticker list; see main._load_watchlist()
@@ -812,6 +817,9 @@ SECRET_KEYS: tuple[str, ...] = (
     # The paper-lab ledger's own database (execution/paper_lab_ledger.py). Same
     # treatment as DATABASE_URL — may embed credentials, never GUI-writable.
     "PAPER_LAB_DATABASE_URL",
+    # The paper-sleeves ledger's own database (execution/paper_sleeves_ledger.py).
+    # Same treatment as DATABASE_URL.
+    "PAPER_SLEEVES_DATABASE_URL",
     "ALERT_WEBHOOK_URL",
     # Bearer token for the read-only State API (api/state_api.py). Treated like a
     # webhook/token secret — masked, never GUI-writable (CONSTRAINT #3).
@@ -950,6 +958,12 @@ EXCLUDED_FROM_GUI: frozenset[str] = frozenset(
         # Flags screen has no list/string kind to confirm them safely.
         "MODEL_TRADE_STRATEGIES",
         "KELLY_SAMPLE_START_DATE",
+        # --- Paper-sleeves ledger switch (2026-12-01) -------------------------
+        # Which paper ledger a sleeve ENTRY may trade on, per ET session
+        # (execution/paper_sleeves_ledger.py). Also BOOTSTRAP_KEYS: read at
+        # process start, set by hand in .env before a daemon restart; a GUI
+        # write mid-session would split one session's routing across ledgers.
+        "PAPER_SLEEVES_LEDGER_SWITCH_DATE",
     }
 )
 

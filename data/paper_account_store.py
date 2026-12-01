@@ -397,11 +397,13 @@ def _option_mark_per_share(
 
 Base = declarative_base()
 
-#: The two paper ledgers (``PaperAccountStore(ledger=...)``): the main FMP paper
-#: account and the separate paper-lab ledger (execution/paper_lab_ledger.py).
+#: The paper ledgers (``PaperAccountStore(ledger=...)``): the main FMP paper
+#: account, the separate paper-lab ledger (execution/paper_lab_ledger.py) and
+#: the separate paper-sleeves ledger (execution/paper_sleeves_ledger.py).
 LEDGER_MAIN = "main"
 LEDGER_LAB = "lab"
-_LEDGERS = frozenset({LEDGER_MAIN, LEDGER_LAB})
+LEDGER_SLEEVES = "sleeves"
+_LEDGERS = frozenset({LEDGER_MAIN, LEDGER_LAB, LEDGER_SLEEVES})
 
 class PaperAccount(Base):
     __tablename__ = 'paper_account'
@@ -857,6 +859,24 @@ _READ_INDEX_DDL = (
 )
 
 
+def _other_ledger_url(ledger: str) -> Optional[str]:
+    """The database URL the lab or sleeves ledger resolves to (through its
+    module's redirectable resolver), or None when it has none. Used only to
+    refuse building one separate ledger on the other's database. Never raises."""
+    try:
+        if ledger == LEDGER_LAB:
+            from execution.paper_lab_ledger import resolve_paper_lab_database_url as _r
+        elif ledger == LEDGER_SLEEVES:
+            from execution.paper_sleeves_ledger import resolve_paper_sleeves_database_url as _r
+        else:
+            return None
+        url, _reason = _r()
+        return url
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("paper store: %s ledger URL unresolved: %s", ledger, exc)
+        return None
+
+
 class PaperAccountStore:
 
     def __init__(self, db_url: Optional[str] = None, *, readonly: bool = False,
@@ -871,8 +891,14 @@ class PaperAccountStore:
         paper account, unchanged except that it refuses every ``lab/``
         strategy id. ``"lab"`` is the separate paper-lab ledger: it accepts
         ONLY ``lab/`` ids, never starts the transactions_store bridge, and may
-        not be built on the main database. Each ledger is its own database
-        file, so its one ``paper_account`` row is its own cash.
+        not be built on the main database. ``"sleeves"`` (2026-12-01,
+        ``execution/paper_sleeves_ledger.py``) is the separate paper-sleeves
+        ledger: it accepts ONLY paper-sleeve ids (forward-test, signal-module,
+        rule-arm), never starts the bridge, and may not be built on the main
+        or the lab database. From the sleeves switch, the main ledger refuses
+        a sleeve fill that opens or adds exposure (:meth:`_switch_refusal`).
+        Each ledger is its own database file, so its one ``paper_account``
+        row is its own cash.
 
         ``starting_cash`` seeds the ``paper_account`` row when it is first
         created (and is ``reset_account``'s default). None =
@@ -902,6 +928,23 @@ class PaperAccountStore:
                     "the lab ledger may not use the main paper database: its cash would be "
                     "the main account's cash"
                 )
+            _other = _other_ledger_url(LEDGER_SLEEVES)
+            if _other is not None and same_database(db_url, _other):
+                raise ValueError("the lab ledger may not use the paper-sleeves ledger's database")
+        if ledger == LEDGER_SLEEVES:
+            if not db_url:
+                raise ValueError(
+                    "the sleeves ledger needs an explicit db_url (execution/paper_sleeves_ledger.py)")
+            from db_config import same_database
+
+            if same_database(db_url, resolve_database_url()):
+                raise ValueError(
+                    "the sleeves ledger may not use the main paper database: its cash would be "
+                    "the main account's cash"
+                )
+            _other = _other_ledger_url(LEDGER_LAB)
+            if _other is not None and same_database(db_url, _other):
+                raise ValueError("the sleeves ledger may not use the paper-lab ledger's database")
         db_url = db_url or resolve_database_url()
         self._readonly = readonly
         self._shared_engine = shared_engine
@@ -943,15 +986,16 @@ class PaperAccountStore:
         if not readonly:
             self._ensure_account_exists()
             self._ensure_read_indexes()
-            # The lab ledger never feeds transactions_store (Kelly), whatever
-            # the bridge setting says: lab trades are not model outcomes.
+            # The lab and sleeves ledgers never feed transactions_store
+            # (Kelly), whatever the bridge setting says: their trades are not
+            # model outcomes.
             if (self._ledger == LEDGER_MAIN
                     and getattr(settings, "PAPER_TRADES_BRIDGE_TO_TRANSACTIONS_ENABLED", False)):
                 self._init_transactions_bridge(db_url)
 
     @property
     def ledger(self) -> str:
-        """``"main"`` or ``"lab"`` (see ``__init__``)."""
+        """``"main"``, ``"lab"`` or ``"sleeves"`` (see ``__init__``)."""
         return self._ledger
 
     def _seed_cash(self) -> float:
@@ -964,9 +1008,13 @@ class PaperAccountStore:
         """Why ``strategy_id`` may not trade on this ledger, or None.
 
         The main ledger refuses every ``lab/`` id; the lab ledger accepts only
-        ``lab/`` ids. Nothing is written for a refused order: a refused id
-        never leaves a row in the other ledger's database."""
+        ``lab/`` ids; the sleeves ledger accepts only paper-sleeve ids
+        (forward-test, signal-module, rule-arm). This is the structural check
+        only: the main ledger's date-keyed refusal of NEW sleeve exposure is
+        :meth:`_switch_refusal`. Nothing is written for a refused order: a
+        refused id never leaves a row in the other ledger's database."""
         from execution.lab_sleeve_ids import is_lab_strategy
+        from execution.module_sleeve_ids import is_paper_sleeve_strategy
 
         is_lab = is_lab_strategy(strategy_id)
         if self._ledger == LEDGER_MAIN and is_lab:
@@ -975,11 +1023,96 @@ class PaperAccountStore:
         if self._ledger == LEDGER_LAB and not is_lab:
             return (f"strategy_id {strategy_id!r} is not a lab sleeve; the paper-lab "
                     "ledger accepts only lab/<group>/<arm> ids")
+        if self._ledger == LEDGER_SLEEVES and (is_lab or not is_paper_sleeve_strategy(strategy_id)):
+            return (f"strategy_id {strategy_id!r} is not a paper sleeve; the paper-sleeves "
+                    "ledger accepts only forward-test, module/ and rulearm/ sleeve ids")
         return None
 
-    def _refuse_wrong_ledger(self, client_order_id: str, strategy_id: Optional[str]) -> bool:
-        """Log and return True when ``strategy_id`` is refused on this ledger."""
+    def _sleeve_entries_moved(self, strategy_id: Optional[str]) -> bool:
+        """True when this is the MAIN ledger, ``strategy_id`` is a paper sleeve
+        and sleeve entries have moved to the sleeves ledger
+        (``execution.paper_sleeves_ledger.entries_moved``: the switch date
+        reached, or the sticky marker in this database). False for every other
+        ledger or id, and while the switch is dormant. Never raises (an
+        unreadable marker reads as moved: fail closed)."""
+        if self._ledger != LEDGER_MAIN:
+            return False
+        from execution.module_sleeve_ids import is_paper_sleeve_strategy
+
+        if not is_paper_sleeve_strategy(strategy_id):
+            return False
+        try:
+            from execution import paper_sleeves_ledger as _psl
+
+            return bool(_psl.entries_moved(engine=self.engine))
+        except Exception as exc:  # noqa: BLE001 -- fail closed
+            logger.error("Paper main ledger: sleeve switch state unreadable (%s); "
+                         "treating sleeve entries as moved.", exc)
+            return True
+
+    def _switch_refusal(self, strategy_id: Optional[str], opening: bool) -> Optional[str]:
+        """Why a sleeve fill that ``opening`` (opens or adds exposure, flips
+        included) may not book on the main ledger after the sleeves switch,
+        or None. Reductions and closes of existing main positions are never
+        refused here: legacy sleeve positions wind down on main."""
+        if not opening or not self._sleeve_entries_moved(strategy_id):
+            return None
+        from execution.paper_sleeves_ledger import main_entry_refusal_reason
+
+        return f"strategy_id {strategy_id!r}: {main_entry_refusal_reason()}"
+
+    def _structural_sleeve_refusal(self, strategy_id: Optional[str]) -> Optional[str]:
+        """:meth:`_ledger_refusal` plus: the main ledger refuses every paper
+        sleeve id outright. For the paths no sleeve runner uses
+        (multi-leg, roll, retag): simpler than deciding what "opening" means
+        for them, and nothing on main needs them for a sleeve."""
         reason = self._ledger_refusal(strategy_id)
+        if reason is not None or self._ledger != LEDGER_MAIN:
+            return reason
+        from execution.module_sleeve_ids import is_paper_sleeve_strategy
+
+        if is_paper_sleeve_strategy(strategy_id):
+            return (f"strategy_id {strategy_id!r} is a paper sleeve; the main ledger does not "
+                    "book multi-leg, roll or retag operations for sleeves")
+        return None
+
+    def ledger_refusal_for_intent(self, strategy_id: Optional[str], symbol: Any,
+                                  side: Any, qty: Any) -> Optional[str]:
+        """The broker's pre-quote check (``FMPPaperBroker`` step 1c): why this
+        order may not trade on this ledger, or None. The structural check plus,
+        on the main ledger after the sleeves switch, whether the order would
+        open or add sleeve exposure, read WITHOUT a lock from the existing
+        (symbol, strategy_id) position. ``apply_fill`` repeats the check under
+        the account lock and stays authoritative. Never raises: a position
+        that cannot be read counts as none (the order is then an entry)."""
+        reason = self._ledger_refusal(strategy_id)
+        if reason is not None:
+            return reason
+        if not self._sleeve_entries_moved(strategy_id):
+            return None
+        side_s = str(getattr(side, "value", side) or "").lower().strip()
+        current = 0.0
+        try:
+            with session_scope(self.Session) as session:
+                pos = (session.query(PaperPosition)
+                       .filter_by(symbol=str(symbol).upper().strip(), strategy_id=strategy_id)
+                       .first())
+                current = float(pos.qty) if pos is not None else 0.0
+        except Exception as exc:  # noqa: BLE001 -- unknown position = treat as an entry
+            logger.warning("Paper main ledger: position read for %s/%s failed (%s); "
+                           "treated as an entry.", strategy_id, symbol, exc)
+            current = 0.0
+        from execution.paper_sleeves_ledger import opens_exposure
+
+        return self._switch_refusal(strategy_id, opens_exposure(current, side_s, qty))
+
+    def _refuse_wrong_ledger(self, client_order_id: str, strategy_id: Optional[str],
+                             *, structural_sleeves: bool = False) -> bool:
+        """Log and return True when ``strategy_id`` is refused on this ledger.
+        ``structural_sleeves`` also refuses every paper-sleeve id on the main
+        ledger (:meth:`_structural_sleeve_refusal`)."""
+        reason = (self._structural_sleeve_refusal(strategy_id) if structural_sleeves
+                  else self._ledger_refusal(strategy_id))
         if reason is None:
             return False
         logger.error("Paper %s ledger refused order %s: %s", self._ledger, client_order_id, reason)
@@ -2459,6 +2592,10 @@ class PaperAccountStore:
         if self._readonly:
             raise RuntimeError("Cannot record entry snapshot in readonly mode.")
         _refusal = self._ledger_refusal(strategy_id or "untagged")
+        if _refusal is None:
+            # An entry snapshot records an opening trade: after the sleeves
+            # switch the main ledger takes none for a sleeve.
+            _refusal = self._switch_refusal(strategy_id, True)
         if _refusal is not None:
             raise ValueError(f"paper {self._ledger} ledger: {_refusal}")
 
@@ -2590,6 +2727,9 @@ class PaperAccountStore:
             raise RuntimeError("Cannot apply fill in readonly mode.")
         if self._refuse_wrong_ledger(client_order_id, strategy_id):
             return False
+        # Sleeves switch (execution/paper_sleeves_ledger.py): read before the
+        # account lock; whether THIS fill opens exposure is decided under it.
+        sleeve_entries_moved = self._sleeve_entries_moved(strategy_id)
         close_reason_val = self._normalize_close_reason(close_reason, default="flatten")
             
         side = side.lower().strip()
@@ -2660,6 +2800,15 @@ class PaperAccountStore:
                     elif side == "sell" and untagged_pos.qty > _QTY_EPSILON:
                         pos = untagged_pos
             current_qty = pos.qty if pos else 0.0
+
+            if sleeve_entries_moved:
+                from execution.paper_sleeves_ledger import main_entry_refusal_reason, opens_exposure
+
+                if opens_exposure(current_qty, side, qty_val):
+                    _switch_reason = f"strategy_id {strategy_id!r}: {main_entry_refusal_reason()}"
+                    # Nothing written: a refused sleeve entry leaves no row on main.
+                    logger.error("Paper main ledger refused order %s: %s", client_order_id, _switch_reason)
+                    return False
 
             if side == "buy":
                 if pos and pos.qty < -_QTY_EPSILON:
@@ -2887,7 +3036,7 @@ class PaperAccountStore:
         """
         if self._readonly:
             raise RuntimeError("Cannot apply fill in readonly mode.")
-        if self._refuse_wrong_ledger(client_order_id, strategy_id):
+        if self._refuse_wrong_ledger(client_order_id, strategy_id, structural_sleeves=True):
             return False
 
         with session_scope(self.Session) as session:
@@ -3129,7 +3278,7 @@ class PaperAccountStore:
         """
         if self._readonly:
             raise RuntimeError("Cannot apply fill in readonly mode.")
-        if self._refuse_wrong_ledger(client_order_id, strategy_id):
+        if self._refuse_wrong_ledger(client_order_id, strategy_id, structural_sleeves=True):
             return False
 
         # Combine close and open legs
@@ -4852,7 +5001,7 @@ class PaperAccountStore:
         if self._readonly:
             raise RuntimeError("Cannot retag position in readonly mode.")
         for _sid in (from_strategy_id, to_strategy_id):
-            _refusal = self._ledger_refusal(_sid)
+            _refusal = self._structural_sleeve_refusal(_sid)
             if _refusal is not None:
                 raise ValueError(f"paper {self._ledger} ledger: {_refusal}")
 
