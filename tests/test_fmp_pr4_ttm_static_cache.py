@@ -80,6 +80,7 @@ def test_cached_price_ratios_follow_the_fresh_quote(fmp, clock):
     provider = md.FMPProvider(api_key="k")
     first = provider.get_fundamentals("AAPL")
     assert first["trailingPE"] == pytest.approx(20.0)
+    clock["now"] += 60  # past the shared /quote window (FMP PR 8): the next refresh asks FMP again
     fmp["payloads"]["quote"] = [{"price": 110.0, "marketCap": 2_200_000.0}]
     second = provider.get_fundamentals("AAPL")
     assert fmp["counts"]["ratios_ttm"] == 1
@@ -108,6 +109,7 @@ def test_quote_down_with_only_cached_ttm_falls_back_to_the_chain(fmp, clock, mon
     provider = md.FMPProvider(api_key="k")
     provider.get_fundamentals("AAPL")
 
+    clock["now"] += 60  # past the shared /quote window (FMP PR 8): the next refresh asks FMP again
     def _down(symbol):
         raise FMPUnavailable("down")
 
@@ -142,6 +144,7 @@ def test_a_split_sized_move_refetches_ratios_instead_of_rescaling(fmp, clock):
     # are on the old share basis, so rescaling P/E by 50/100 would be wrong.
     provider = md.FMPProvider(api_key="k")
     provider.get_fundamentals("AAPL")
+    clock["now"] += 60  # past the shared /quote window (FMP PR 8): the next refresh asks FMP again
     fmp["payloads"]["quote"] = [{"price": 50.0, "marketCap": 2_000_000.0}]
     fmp["payloads"]["ratios_ttm"] = [{"priceToEarningsRatioTTM": 20.0, "netIncomePerShareTTM": 2.5,
                                       "priceToBookRatioTTM": 4.0, "bookValuePerShareTTM": 12.5,
@@ -159,6 +162,7 @@ def test_a_split_sized_move_with_the_refetch_failing_drops_the_price_ratios(fmp,
 
     provider = md.FMPProvider(api_key="k")
     provider.get_fundamentals("AAPL")
+    clock["now"] += 60  # past the shared /quote window (FMP PR 8): the next refresh asks FMP again
     fmp["payloads"]["quote"] = [{"price": 50.0, "marketCap": 2_000_000.0}]
 
     def _down(symbol):

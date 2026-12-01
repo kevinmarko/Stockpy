@@ -1196,3 +1196,68 @@ the sentiment logic are untouched; only when the shared store is refreshed chang
 symbols; FMP answers only the first 25 listed), plus per-symbol requests only for cold, gap, lagging or
 full-walk-due symbols. Not yet measured live: re-run `fmp-usage-measure` on the first warm cycle after deploy and
 compare with the 108 requests above.
+
+## 21. Quote: one request seam per symbol, and the TTM store across a restart (2026-12-01, PR 8)
+
+Plan `.claude/fmp_pr8_quote_once_ttm_cache_implementation_plan.md`, walkthrough
+`.claude/fmp_pr8_quote_once_ttm_cache_walkthrough.md`.
+
+**Evidence (byte ledger, 2026-12-01, hourly cycles over ~240 symbols):** `quote` made about 280-350 calls an hour
+(`engine.advisory:evaluate` ~143, `pilots.price_provider:_fetch_latest_prices` ~97, `data_engine:_fetch_one` ~44), and
+about 45 symbols were quoted 2-5 times in the same hour. `ratios-ttm` and `key-metrics-ttm` went from 31 calls (warm) to
+96 each in the first cycle after a daemon restart.
+
+**Callers of `/quote` and which ones duplicate.**
+
+| Caller | Where | Why it asks | Duplicate of |
+|---|---|---|---|
+| Advisory overlay (`~143`/h) | `engine/advisory.py:1050` `market.get_latest_quote` -> `CompositeProvider` (30 s cache) -> `FMPProvider.get_latest_quote` | the live price the queue is sized on, once per symbol per cycle | none by design; its price must be fresh |
+| Position marks and Pilots API (`~97`/h) | `pilots/price_provider.py:168` `get_provider().get_quotes_batch` -> composite cache -> `FMPProvider._quotes_one_by_one` (`/batch-quote` is in `fmp_client.NOT_IN_PLAN_PATHS`, measured 98% refused) | marks open paper positions for the account, the webapp and the sleeves, several times an hour | the advisory quote of the same held symbol, minutes apart (different time, legitimate); and the retry below |
+| Fundamentals refresh (`~44`/h) | `data_engine.py:1029` `provider.get_fundamentals` -> `FMPProvider.get_fundamentals`, which called `fmp_client.quote` itself | stamps `ratios-ttm` with the price it was paired with and refreshes a cached profile's marketCap; runs when the composite's 3-6 h fundamentals cache expires | **yes**: it neither read nor filled the composite's 30 s quote cache, so a symbol marked or quoted seconds earlier was asked again |
+| Batch fallback retry | `CompositeProvider.get_quotes_batch` `still_missing` loop | a symbol FMP's one-by-one pass did not return | **yes**: for a symbol FMP had just *answered* with no usable price, the loop asked FMP `/quote` a second time and got the same answer |
+| Concurrent callers | advisory worker threads + Pilots API thread + data workers | the composite cache has no in-flight sharing | **yes**: two threads missing the cache for one symbol each sent a request |
+| Paper fills | `execution/fmp_paper_broker.py:651` and `:1417` | the price an order fills at, under `PAPER_FILL_MAX_QUOTE_AGE_SECONDS` | not changed, see "Not changed" |
+
+**Fix (`data/market_data.py`).**
+- `FMPProvider._quote_payload(symbol, reuse_seconds)` is now the only `/quote` call in the provider. Concurrent callers for
+  one symbol share one request (a failure is shared too, a joiner waits at most 30 s), and a *usable* answer (finite price
+  > 0 in the first row) is kept for a short window.
+- `get_fundamentals` reads that window with `reuse_seconds = MARKET_DATA_QUOTE_TTL_SECONDS` (30 s, the age the composite
+  cache already tolerates), so a quote fetched by anyone in the last 30 s is not fetched again. `get_latest_quote` passes 0:
+  the composite caches its result for 30 s, and reading an older row under that would age a quote past the limit; it only
+  joins a request already in flight.
+- `FMPQuoteUnusable` (a `MarketDataError`) marks "FMP answered, no usable price"; `FMPProvider.take_unusable_quotes()`
+  hands those symbols to `CompositeProvider.get_quotes_batch`, whose fallback skips FMP for them and goes to yfinance
+  directly. A failed request (timeout, HTTP error) keeps the old retry.
+- A missing, empty or failed answer is never stored or served in place of a quote (CONSTRAINT #4); consumer freshness
+  rules are unchanged (paper marks keep the frozen-quote cutoff, advisory sees a quote at most as old as before).
+
+**Not changed, and why.**
+- `/batch-quote` and a comma-separated `/quote`: `batch-quote` is refused on this plan (measured), so the per-symbol loop
+  stays; whether `/quote?symbol=A,B` is served was not tested (no network from this change).
+- Paper fills (`fmp_paper_broker.py:651`, `:1417`) fetch a fresh quote per order on purpose; reusing a cached one would
+  change fill prices. Position marks (`price_provider`) and the advisory quote of the same symbol are minutes apart in a
+  cycle; serving the earlier one to the later consumer would make its price older, which is not "same or fresher".
+  Extending the 30 s window for marks only (the frozen-quote cutoff is `PAPER_FILL_MAX_QUOTE_AGE_SECONDS`, 900 s) would
+  cut the repeated marks of held symbols but changes paper equity marks to older prices: an operator decision.
+- The Pilots API price provider serves the webapp between cycles; its cadence is the webapp's polling plus the 30 s cache,
+  and needs a fresh mark for open positions. It was not changed.
+
+**TTM across a restart.** The cache is not in-process only. `FMPProvider._static_payload` reads memory, then the on-disk
+static store (`LOCAL_DATA_ROOT/cache/fundamentals/static/<SYM>__<endpoint>.json`, written atomically on every cacheable
+fetch, `saved_at` kept), and applies the same jittered TTL (`FUNDAMENTALS_STATIC_TTL_SECONDS` 24 h x 0.5-1.0) to both. Nothing
+in the daemon clears it (`clear_fundamentals_cache` has no production caller). `tests/test_fmp_pr4_ttm_static_cache.py`
+already proved a new provider reads one symbol from disk; PR 8 adds the many-symbol restart simulation (zero TTM
+requests inside the TTL, and only entries past their own jittered TTL refetched). So no code change was needed or made:
+the extra 65 calls of the 96 are not explained by a lost cache. Candidate causes, to confirm with `fmp-usage-measure` on
+the next restart (ledger not available to this change): (1) the restart followed a long enough downtime that 12-24 h
+jittered TTLs had expired for ~40% of symbols (entries expire during downtime whether or not the process is up);
+(2) the restart was the deploy of PR 4 itself, whose store was empty; (3) symbols whose TTM payload is empty are never
+cached (`_static_payload_is_cacheable` -> `bool(payload)`), so each composite miss refetches them: constant, not
+restart-specific. Disk entries from before PR 4 do not exist, so a first restart after deploy is cold by construction.
+
+**Expected requests per warm cycle.** `quote`: removed are the fundamentals quotes that fall inside another fetch's 30 s
+window, joiners of an in-flight request, and the second FMP `/quote` for a symbol that answered unusably; the advisory
+and mark quotes of different times remain (about 143 + the marks). A measured figure needs the ledger: not yet measured
+live. TTM after a restart: 0 inside the TTL, then only the entries past their own jittered TTL (the warm rate, 31 an hour
+in the 12-01 ledger), not a function of the restart.

@@ -500,6 +500,7 @@ class TestStaticEndpoints:
         self, provider, fmp_calls, clock, no_beta, monkeypatch
     ):
         provider.get_fundamentals("AAPL")
+        clock["now"] += 60  # past the shared /quote window (FMP PR 8)
         # Quote now unavailable: a cached profile's day-old price must not
         # become currentPrice.
         from data import fmp_client

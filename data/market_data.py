@@ -67,6 +67,13 @@ class MarketDataError(Exception):
     """
 
 
+class FMPQuoteUnusable(MarketDataError):
+    """FMP SERVED a ``/quote`` answer that carries no usable price (an empty
+    payload, or a missing / non-finite / <= 0 ``price``). Distinct from a
+    failed request: asking FMP again for the same symbol seconds later returns
+    the same answer, so the batch fallback does not (FMP PR 8)."""
+
+
 class EmptyBarsPayload(MarketDataError):
     """FMP answered a daily-bars request with a literal empty list (``[]``):
     a definite "no data for this symbol and window", not an outage and not a
@@ -1121,6 +1128,31 @@ def reset_beta_day_cache() -> None:
         _BETA_DAY_CACHE.clear()
 
 
+class _QuoteFlight:
+    """One in-flight ``/quote`` request that concurrent callers join."""
+
+    __slots__ = ("done", "payload", "error")
+
+    def __init__(self) -> None:
+        self.done = threading.Event()
+        self.payload: Any = None
+        self.error: Optional[BaseException] = None
+
+
+# A joiner waits at most this long for the request already in flight; past it
+# the joiner pays for its own (the request client has its own timeout).
+_QUOTE_FLIGHT_WAIT_SECONDS = 30.0
+
+
+def _quote_reuse_seconds() -> float:
+    """How old a shared ``/quote`` answer a fundamentals refresh may reuse:
+    the composite quote cache's own TTL (``MARKET_DATA_QUOTE_TTL_SECONDS``)."""
+    try:
+        return max(0.0, float(settings.MARKET_DATA_QUOTE_TTL_SECONDS))
+    except (AttributeError, TypeError, ValueError):
+        return 0.0
+
+
 class FMPProvider(MarketDataProvider):
     """Financial Modeling Prep (FMP) market-data provider.
 
@@ -1198,6 +1230,12 @@ class FMPProvider(MarketDataProvider):
         # (symbol, endpoint) -> (raw payload, wall-clock saved_at)
         self._static_cache: Dict[Tuple[str, str], Tuple[Any, float]] = {}
         self._static_lock = threading.Lock()
+        # FMP PR 8: the one ``/quote`` seam. (symbol -> (raw payload, wall-clock
+        # fetched_at)) of USABLE answers, and the in-flight fetch per symbol.
+        self._quote_memo: Dict[str, Tuple[Any, float]] = {}
+        self._quote_flights: Dict[str, "_QuoteFlight"] = {}
+        self._quote_lock = threading.Lock()
+        self._quote_tls = threading.local()
         # (resolved DB url, readonly HistoricalStore) for stored-bar beta.
         self._bars_store_entry: Optional[Tuple[str, Any]] = None
         self._bars_store_lock = threading.Lock()
@@ -1368,6 +1406,74 @@ class FMPProvider(MarketDataProvider):
         except Exception:  # pragma: no cover - defensive
             return False
 
+    def _quote_payload(self, symbol: str, reuse_seconds: float = 0.0) -> Any:
+        """Raw ``/quote`` payload: the ONE place this provider calls FMP for a
+        quote (FMP PR 8; before it ``get_fundamentals`` made its own call that
+        neither read nor filled the quote caches).
+
+        * Concurrent callers for one symbol share a single request, and a
+          failure is shared too (a joiner would get the same answer); a joiner
+          waits at most ``_QUOTE_FLIGHT_WAIT_SECONDS``, past it it asks FMP
+          itself.
+        * ``reuse_seconds > 0`` serves a USABLE answer fetched at most that
+          many seconds ago (by any caller). Callers that feed the composite's
+          own quote cache pass 0: that cache already holds a quote for
+          ``MARKET_DATA_QUOTE_TTL_SECONDS``, and reusing an older row under it
+          would age the quote past that limit. The default is therefore "never
+          older than a fresh request, apart from one already in flight".
+        * Only usable answers (a finite, positive price in the first row) are
+          kept; a missing, empty or failed answer is never stored or served in
+          place of a quote (CONSTRAINT #4).
+        """
+        import copy
+
+        from data import fmp_client
+
+        self._ensure_local_caches()
+        sym = str(symbol).strip().upper()
+        now = _wall_clock()
+        if reuse_seconds > 0:
+            with self._quote_lock:
+                hit = self._quote_memo.get(sym)
+            if hit is not None and 0 <= now - hit[1] <= reuse_seconds:
+                return copy.deepcopy(hit[0])
+        with self._quote_lock:
+            flight = self._quote_flights.get(sym)
+            leader = flight is None
+            if leader:
+                flight = _QuoteFlight()
+                self._quote_flights[sym] = flight
+        if not leader:
+            if flight.done.wait(_QUOTE_FLIGHT_WAIT_SECONDS):
+                if flight.error is not None:
+                    raise flight.error
+                return copy.deepcopy(flight.payload)
+            return fmp_client.quote(symbol)
+        try:
+            payload = fmp_client.quote(symbol)
+            flight.payload = payload
+            row = _fmp_first_row(payload)
+            if row is not None and _usable_fmp_price(row.get("price")) is not None:
+                with self._quote_lock:
+                    self._quote_memo[sym] = (copy.deepcopy(payload), _wall_clock())
+            return payload
+        except BaseException as exc:
+            flight.error = exc
+            raise
+        finally:
+            with self._quote_lock:
+                self._quote_flights.pop(sym, None)
+            flight.done.set()
+
+    def take_unusable_quotes(self) -> set:
+        """Symbols the last per-symbol quote pass of THIS thread found FMP
+        answered with no usable price (see :class:`FMPQuoteUnusable`); cleared
+        on read. Empty when none ran."""
+        self._ensure_local_caches()
+        found = getattr(self._quote_tls, "unusable", None) or set()
+        self._quote_tls.unusable = set()
+        return found
+
     def get_latest_quote(self, symbol: str) -> Quote:
         """Fetch the latest quote via FMP's ``/quote`` endpoint.
 
@@ -1386,10 +1492,10 @@ class FMPProvider(MarketDataProvider):
         try:
             from data import fmp_client
 
-            payload = fmp_client.quote(symbol)
+            payload = self._quote_payload(symbol)
             row = _fmp_first_row(payload)
             if row is None:
-                raise MarketDataError(
+                raise FMPQuoteUnusable(
                     f"FMP returned an empty/malformed quote payload for {symbol}"
                 )
 
@@ -1399,7 +1505,7 @@ class FMPProvider(MarketDataProvider):
                 # the composite chain falls back and nothing is cached
                 # (CONSTRAINT #4; docs/known_issues/
                 # data_sweep_quotes_and_fmp_feeds_2026_11.md, P3).
-                raise MarketDataError(
+                raise FMPQuoteUnusable(
                     f"FMP quote payload for {symbol} has no usable 'price' "
                     f"(got {row.get('price')!r})"
                 )
@@ -1439,6 +1545,9 @@ class FMPProvider(MarketDataProvider):
         )
         deadline = time.monotonic() + budget
         out: Dict[str, Quote] = {}
+        self._ensure_local_caches()
+        unusable: set = set()
+        self._quote_tls.unusable = unusable
         for i, sym in enumerate(symbols):
             if time.monotonic() >= deadline:
                 logger.warning(
@@ -1449,6 +1558,8 @@ class FMPProvider(MarketDataProvider):
                 break
             try:
                 out[sym.upper()] = self.get_latest_quote(sym)
+            except FMPQuoteUnusable:
+                unusable.add(sym.upper())
             except Exception:  # noqa: BLE001 -- dead-letter per symbol, CONSTRAINT #6
                 continue
         return out
@@ -1480,6 +1591,8 @@ class FMPProvider(MarketDataProvider):
             return {}
         from data import fmp_client
 
+        self._ensure_local_caches()
+        self._quote_tls.unusable = set()  # a verdict never outlives its own pass
         # Plan fallback: some FMP plans (Starter) refuse /batch-quote with
         # HTTP 402 while serving /quote. batch-quote is in
         # fmp_client.NOT_IN_PLAN_PATHS (measured on this account), so this
@@ -1832,7 +1945,11 @@ class FMPProvider(MarketDataProvider):
                 except FMPUnavailable:
                     return None
 
-            quote = _safe(fmp_client.quote, symbol)
+            # The quote rides the provider's one /quote seam and may reuse a
+            # usable answer from the last MARKET_DATA_QUOTE_TTL_SECONDS (FMP
+            # PR 8): it only stamps ratios and refreshes cached marketCap, so
+            # the age the composite quote cache already tolerates is enough.
+            quote = _safe(self._quote_payload, symbol, _quote_reuse_seconds())
             # Slow-moving endpoints: cached for FUNDAMENTALS_STATIC_TTL_SECONDS
             # (dividends: FMP_DIVIDENDS_STATIC_TTL_SECONDS), memory + disk, so a
             # quote/TTM refresh does not refetch them.
@@ -2852,6 +2969,11 @@ class CompositeProvider(MarketDataProvider):
         if missing:
             provider = self._effective_quote_provider
             fetched = provider.get_quotes_batch(missing)
+            # Symbols FMP's per-symbol pass answered with no usable price: a
+            # second FMP /quote seconds later returns the same answer (FMP PR 8).
+            unusable = (
+                provider.take_unusable_quotes() if isinstance(provider, FMPProvider) else set()
+            )
             for sym, quote in fetched.items():
                 self._cache.put(quote)
                 out[sym.upper()] = quote
@@ -2866,7 +2988,9 @@ class CompositeProvider(MarketDataProvider):
                 include_fmp = bool(fetched)
                 for sym in still_missing:
                     try:
-                        quote = self._get_quote_via_fmp_chain(sym, include_primary=include_fmp)
+                        quote = self._get_quote_via_fmp_chain(
+                            sym, include_primary=include_fmp and sym.upper() not in unusable
+                        )
                     except MarketDataError as exc:
                         logger.warning(
                             "CompositeProvider: batch fallback chain also "
