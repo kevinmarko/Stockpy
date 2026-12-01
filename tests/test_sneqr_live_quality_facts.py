@@ -146,6 +146,10 @@ def edgar(monkeypatch):
 
     monkeypatch.setattr("data.edgar_fundamentals.get_cik", _get_cik)
     monkeypatch.setattr("data.edgar_fundamentals.fetch_companyfacts", _fetch)
+    # The filing-marker check (tests/test_edgar_no_refetch_cache.py pins it) is
+    # "unavailable" here: entries carry no marker and follow the 24 h rule these
+    # tests were written against, and nothing touches the network.
+    monkeypatch.setattr("data.edgar_fundamentals.fetch_submissions", lambda cik: {})
     return state
 
 
@@ -673,7 +677,9 @@ def test_trimmed_ifrs_payload_keeps_ifrs_tags_and_gives_identical_ratios():
     assert _row_bits(a) == _row_bits(b)
 
 
-def test_cache_schema_is_4_for_the_ifrs_tags():
-    # A schema-3 entry was trimmed to us-gaap only, so an IFRS filer's
-    # cached payload has no ifrs-full facts: it must re-fetch.
-    assert live.CACHE_SCHEMA_VERSION == 4
+def test_cache_schema_is_5_for_the_filing_marker():
+    # A schema-3 entry was trimmed to us-gaap only (no ifrs-full facts) and a
+    # schema-4 entry stores no filing marker: both must re-fetch. 5 keeps the
+    # IFRS tags (4) and adds the marker the no-refetch check keys on.
+    assert live.CACHE_SCHEMA_VERSION == 5
+    assert "ifrs-full" in live.SNEQR_CONCEPTS_BY_NAMESPACE
