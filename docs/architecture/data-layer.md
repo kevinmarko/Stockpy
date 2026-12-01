@@ -137,9 +137,10 @@ measured `not_in_plan` table are not outage causes. Full reference: `docs/FMP_IN
 
 ### FMP news store, stored earnings dates, dividends TTL: `data/fmp_news_store.py` (2026-12-01, PR 3)
 
-`FMPNewsStore.ensure_fresh(symbol, window_start, now=, deadline_exceeded=) -> NewsWindow` brings one symbol's
-stored news up to `now` and returns the stored articles published in `[window_start, now]` (newest first, never
-one after `now`). Tables `news_articles(symbol, ident, url, published_at_utc, title, site, fetched_at)` (PK
+`FMPNewsStore.ensure_fresh(symbol, window_start, now=, deadline_exceeded=, require_through=) -> NewsWindow`
+brings one symbol's stored news up to `now` and returns the stored articles published in `[window_start, now]`
+(newest first, at most `FMP_NEWS_PAGE_LIMIT x FMP_NEWS_MAX_PAGES`, never one after `now`);
+`[reached, complete_through]` is what is complete in them. Tables `news_articles(symbol, ident, url, published_at_utc, title, site, fetched_at)` (PK
 `(symbol, ident)`, ident = url else title, plus the publish epoch) and `news_coverage(symbol, covered_from_utc,
 covered_to_utc, last_full_walk_utc, capped, updated_at)`. Fetch decision under a per-symbol in-process lock:
 coverage current within 5 minutes -> no request; coverage reaching the window -> newest gap only
@@ -157,7 +158,8 @@ Earnings: `HistoricalStore.latest_fetch_earnings_dates(symbol, on_or_after)` (st
 returns the event dates of the symbol's latest fetch only; `signals/news_catalyst.py::_stored_earnings_rows`
 reads it before any network call. `pipeline/production_steps.py::_earnings_refetch_hours` sets the earnings
 feed's per-symbol refetch age (12 h within `FMP_EARNINGS_NEAR_EVENT_DAYS` of a stored event, else
-`FMP_EARNINGS_STALE_HOURS` <= 48, jittered). Dividends: `FMPProvider._static_payload` uses
+`FMP_EARNINGS_STALE_HOURS` <= 48, jittered, and before a weekend at most `60 - hours to the next 04:00 ET
+weekday window`). Dividends: `FMPProvider._static_payload` uses
 `FMP_DIVIDENDS_STATIC_TTL_SECONDS` (7 days) for `/dividends`. Full reference: `docs/FMP_INTEGRATION.md` §15.
 
 ### Rule study S4 tables and columns (2026-11-28)

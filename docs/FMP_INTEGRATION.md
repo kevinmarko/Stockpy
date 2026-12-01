@@ -844,22 +844,33 @@ catalyst signal (`signals/news_catalyst.py::_fetch_company_headlines_window`) an
 `FMPNewsSource.fetch_range` both call `FMPNewsStore.ensure_fresh(symbol, window_start)` and serve from the
 store. Per symbol, under an in-process lock:
 - coverage reaches the window and ended under 5 minutes ago (the other consumer fetched it this cycle): no
-  request;
+  request. "Complete" then means complete up to `covered_to`, not up to the call's `now`; a caller that needs
+  completeness through a later instant (`FMPNewsSource`, `require_through=until`) gets the newest gap instead.
+  `NewsCatalystSignal.pre_compute` runs the sentiment ingestion first, so the news catalyst is the one that
+  finds the symbol recent;
 - coverage reaches the window: the newest gap only, `limit=FMP_NEWS_INCREMENTAL_PAGE_LIMIT` (20) with
-  `from` = the UTC date of `covered_to - 1 day`, paging until a short page or a newest-first page holding an
-  article already stored inside the covered interval. A walk that pages through `FMP_NEWS_MAX_PAGES` without
-  getting there falls through to a full walk;
+  `from` = the US/Eastern date of `covered_to - 1 day`, paging until a short page or a page holding an article
+  already stored inside the covered interval while every page so far was newest-first and in order across page
+  boundaries. A walk that pages through `FMP_NEWS_MAX_PAGES` without getting there falls through to a full walk;
 - otherwise (no coverage, coverage short of the window, or the symbol's safety re-walk is due), a full walk:
-  `limit=FMP_NEWS_PAGE_LIMIT` pages from the window start until a short page.
+  `limit=FMP_NEWS_PAGE_LIMIT` pages from the US/Eastern date (FMP's clock) of the window start until a short page.
 `NEWS_HEADLINE_FULL_REFRESH_SECONDS` is now that safety re-walk (default **604800, was 21600**; jittered per
 symbol to 0.5-1.0x; 0 = every call is a full walk). The window both consumers share starts at the earlier of
-`now - NEWS_LOOKBACK_DAYS` and 00:00 ET of that UTC date, so neither re-walks what the other walked.
-Articles older than that window plus one day are pruned locally and never re-downloaded.
+`now - NEWS_LOOKBACK_DAYS` and 00:00 ET of that UTC date, so neither re-walks what the other walked. A call
+serves at most `FMP_NEWS_PAGE_LIMIT x FMP_NEWS_MAX_PAGES` articles, the newest (what one full fetch returns).
+Articles older than `max(NEWS_LOOKBACK_DAYS, 7)` days plus one day (and never inside the current request's
+window) are pruned locally and never re-downloaded; 7 is the fixed window of `engine/agent_sentiment.py` and the
+news-catalyst detail endpoint, and `FMPNewsSource` clamps to `NEWS_LOOKBACK_DAYS`, so no caller's window is
+pruned. With `NEWS_LOOKBACK_DAYS=0` nothing is pruned. A caller with a deadline waits for another thread's
+fetch of the same symbol only until that deadline, then gets the stored rows with no coverage claim.
 
 Honesty: coverage is recorded only for a walk that completed (a short or empty page), or, for a walk that hit
-`FMP_NEWS_MAX_PAGES`, only for the part it walked (`[oldest article reached, now]`, flagged `capped`, then kept
-current by the newest gap instead of re-walked every cycle). A walk cut by an FMP error or the caller's
-deadline records nothing. A failed fetch with nothing stored is **unavailable** (`available=False`,
+`FMP_NEWS_MAX_PAGES` with every page newest-first and in order, only for the part it walked (`[oldest article
+reached, now]`, flagged `capped`, then kept current by the newest gap instead of re-walked every cycle). A walk
+cut by an FMP error or the caller's deadline records nothing. `NewsWindow.reached`/`complete_through` say what
+is complete in what was served: a stored window that cannot be read is never reported as covered (the call
+serves its own walk with a walk-based `reached`, or is unavailable); a write failure still serves the stored
+window merged with the walk, but records nothing. A failed fetch with nothing stored is **unavailable** (`available=False`,
 `reached=None`): `FMPNewsSource` then reports no coverage, and the news catalyst logs it and reads it as "no
 measured headlines" (archive NaN), never as a neutral score. An article whose `publishedDate` does not parse
 is not stored. Nothing published after the caller's `now` is served (perturbation test). Known limit: an
@@ -876,7 +887,12 @@ earnings feed (`pipeline/production_steps.py::_earnings_refetch_hours`) refetche
 either side, and otherwise every `FMP_EARNINGS_STALE_HOURS` (default **and maximum 48 h**, jittered
 0.75-1.0x). The plan proposed 7 days; 48 h is the ceiling because the paper earnings blackout and its
 rule-study arm read a row fetched more than 72 h ago as `earnings_date_unavailable`
-(`execution/paper_entry_rules.py::EARNINGS_MAX_FETCH_AGE_HOURS`). No `limit` on `earnings` (FMP's row order
+(`execution/paper_entry_rules.py::EARNINGS_MAX_FETCH_AGE_HOURS`). The interval alone does not cover a weekend
+(a Thursday fetch is 80-92 h old by Monday 04:00 ET), so before a closed period longer than 12 h the allowed
+age is also bounded by `60 - hours until the next automatic window opens` (72 h minus a 12 h margin), from the
+first cycle where a fetch would satisfy it (16:00 ET on a Friday; the daemon must run a cycle between then and
+20:00 ET). The next window is the next weekday at 04:00 ET: the daemon's window gate has no holiday calendar,
+so it also runs on a holiday Monday. No `limit` on `earnings` (FMP's row order
 under `limit` is unverified).
 
 **Dividends.** `/dividends` in the fundamentals static cache uses `FMP_DIVIDENDS_STATIC_TTL_SECONDS` (default
