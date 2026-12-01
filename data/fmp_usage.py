@@ -119,7 +119,11 @@ ANCHOR_STALE_ALERT_DAYS = 7
 #: Trailing window of the non-job daily-rate estimate.
 NON_JOB_AVERAGE_DAYS = 7
 #: Below this much ledger coverage the non-job rate is unknown (jobs refused).
-MIN_RATE_COVERAGE_DAYS = 1.0
+#: Six hours: the rate is the measured bytes divided by the covered span, and
+#: the daemon runs 04:00-20:00 ET only, so a span measured during the day
+#: over-states the 24-hour rate (conservative). It lets the first evening's
+#: bulk window open on the day the ledger is deployed (coordinator, 12-01).
+MIN_RATE_COVERAGE_DAYS = 0.25
 #: Alert once per ET day when a boost ends within this many days.
 BOOST_END_ALERT_DAYS = 3
 #: Usage alerts / prune run at most this often per process.

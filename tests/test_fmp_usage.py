@@ -578,3 +578,22 @@ def test_nothing_is_written_under_the_real_local_data_root(meter):
     fmp_usage.record("quote", nbytes=1)
     real = Path(settings.LOCAL_DATA_ROOT) / "fmp_usage"
     assert fmp_usage.ledger_path().parent != real
+
+
+class TestRateCoverage:
+    """The non-job rate needs MIN_RATE_COVERAGE_DAYS (6 h) of ledger."""
+
+    def test_short_ledger_refuses_then_admits_after_six_hours(self, meter):
+        _ready(meter, anchor_mb=1000.0, started_days_ago=0.2)
+        job = fmp_usage.admit("cov", [("AAA", 1 * fmp_usage.MB)])
+        assert job.refused and "non-job rate unknown" in (job.reason or "")
+        _set_started(meter.now - 0.3 * DAY)
+        _row(meter.now - 0.1 * DAY, 30 * fmp_usage.MB)
+        job = fmp_usage.admit("cov", [("AAA", 1 * fmp_usage.MB)])
+        try:
+            assert job.complete
+            snap = fmp_usage.usage_snapshot()
+            # 30 MB over 0.3 days, extrapolated to 100 MB/day (an over-estimate)
+            assert snap.non_job_daily_bytes == pytest.approx(100 * fmp_usage.MB)
+        finally:
+            job.close()
