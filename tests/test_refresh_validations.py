@@ -22,7 +22,7 @@ import inspect
 import json
 import sys
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Tuple
 from unittest.mock import MagicMock, patch
 
 import zlib
@@ -2594,9 +2594,8 @@ class TestMainCLI:
 # `_download_ohlcv` WHOLESALE, so the real yfinance->FMP migration bodies
 # (`_fetch_fmp_ohlcv_batch` and its two thin wrappers, plus `_download_shares`)
 # have never actually been exercised. These tests instead mock at the
-# `data.fmp_client` / `data.market_data` boundary -- matching
-# tests/test_fmp_provider.py's own convention for this exact reshape helper --
-# so the real fetch/reshape/threading/dead-letter code runs for real.
+# `data.fmp_client` boundary (since PR 2b: the bar store's one FMP call plus a
+# fake usage ledger) so the real store/reshape/fail-closed code runs for real.
 
 class TestFmpBackedDownloadFunctions:
     @staticmethod
@@ -2624,21 +2623,37 @@ class TestFmpBackedDownloadFunctions:
         from data.market_data import reset_fmp_bars_adjustment_warning
         reset_fmp_bars_adjustment_warning()
 
+    # PR 2b: the bars come from the FMP bar store (data/eod_bar_store.py). FMP
+    # is faked at its one call (historical_eod_full_range with strict=/job=) and
+    # the PR 2a usage ledger by tests/_eod_bar_store_fakes.py; the store is the
+    # per-test temp database the root conftest provides.
+    @pytest.fixture(autouse=True)
+    def _fake_fmp_and_ledger(self, monkeypatch):
+        from tests._eod_bar_store_fakes import install_fake_usage
+
+        self.usage = install_fake_usage(monkeypatch)
+        self.calls: List[Tuple[str, str, str, str, Any]] = []
+        self.payloads: Dict[str, List[Dict[str, Any]]] = {}
+        self.errors: Dict[str, BaseException] = {}
+
+        def fake_full_range(symbol, *, variant, from_date, to_date, strict=None, job=None):
+            self.calls.append((symbol, variant, from_date, to_date, strict))
+            if symbol in self.errors:
+                raise self.errors[symbol]
+            return [r for r in self.payloads.get(symbol, []) if from_date <= r["date"] <= to_date]
+
+        monkeypatch.setattr("data.fmp_client.historical_eod_full_range", fake_full_range)
+
     # -- _download_closes -----------------------------------------------
 
     def test_download_closes_happy_path_multi_ticker(self) -> None:
         from scripts.refresh_validations import _download_closes
 
-        payloads = {
+        self.payloads = {
             "AAPL": self._fmp_eod_payload([100.0, 101.0, 102.0]),
             "MSFT": self._fmp_eod_payload([200.0, 201.0, 202.0]),
         }
-
-        def fake_historical_eod(symbol, *, variant, from_date=None, to_date=None):
-            return payloads[symbol]
-
-        with patch("data.fmp_client.historical_eod", side_effect=fake_historical_eod):
-            closes = _download_closes(["AAPL", "MSFT"], "2024-01-01", "2024-01-05")
+        closes = _download_closes(["AAPL", "MSFT"], "2024-01-01", "2024-01-05")
 
         assert list(closes.columns) == ["AAPL", "MSFT"]
         assert closes["AAPL"].tolist() == pytest.approx([100.0, 101.0, 102.0], abs=1e-5)
@@ -2649,148 +2664,92 @@ class TestFmpBackedDownloadFunctions:
     def test_download_closes_columns_follow_requested_order_not_fetch_order(self) -> None:
         from scripts.refresh_validations import _download_closes
 
-        payloads = {
+        self.payloads = {
             "MSFT": self._fmp_eod_payload([200.0, 201.0]),
             "AAPL": self._fmp_eod_payload([100.0, 101.0]),
             "GOOG": self._fmp_eod_payload([300.0, 301.0]),
         }
-
-        def fake_historical_eod(symbol, *, variant, from_date=None, to_date=None):
-            return payloads[symbol]
-
-        with patch("data.fmp_client.historical_eod", side_effect=fake_historical_eod):
-            closes = _download_closes(["MSFT", "AAPL", "GOOG"], "2024-01-01", "2024-01-05")
+        closes = _download_closes(["MSFT", "AAPL", "GOOG"], "2024-01-01", "2024-01-05")
 
         assert list(closes.columns) == ["MSFT", "AAPL", "GOOG"]
 
-    def test_download_closes_partial_failure_bad_ticker_silently_absent(self) -> None:
+    def test_a_ticker_not_fetched_fails_the_download_closed(self) -> None:
+        """PR 2b: an incomplete store manifest validates nothing on partial
+        data (it used to drop the failed ticker silently)."""
         from scripts.refresh_validations import _download_closes
 
-        good_payload = self._fmp_eod_payload([100.0, 101.0, 102.0])
-
-        def fake_historical_eod(symbol, *, variant, from_date=None, to_date=None):
-            if symbol == "BADCO":
-                raise RuntimeError("simulated FMP failure")
-            return good_payload
-
-        with patch("data.fmp_client.historical_eod", side_effect=fake_historical_eod):
-            closes = _download_closes(["AAPL", "BADCO", "MSFT"], "2024-01-01", "2024-01-05")
-
-        assert "BADCO" not in closes.columns
-        assert list(closes.columns) == ["AAPL", "MSFT"]
-        assert closes["AAPL"].tolist() == pytest.approx([100.0, 101.0, 102.0], abs=1e-5)
-        assert closes["MSFT"].tolist() == pytest.approx([100.0, 101.0, 102.0], abs=1e-5)
+        good = self._fmp_eod_payload([100.0, 101.0, 102.0])
+        self.payloads = {"AAPL": good, "MSFT": good}
+        self.errors = {"BADCO": RuntimeError("simulated FMP failure")}
+        with pytest.raises(RuntimeError, match="FMP bars unavailable for 1 of 3 tickers.*BADCO"):
+            _download_closes(["AAPL", "BADCO", "MSFT"], "2024-01-01", "2024-01-05")
 
     def test_download_closes_empty_payload_ticker_silently_absent(self) -> None:
-        """A ticker whose fetch returns an empty payload (not an exception)
-        must also be absent from the result, never fabricated."""
+        """A ticker FMP answers with an empty payload (a definite "no data",
+        not an exception) is absent from the result, never fabricated."""
         from scripts.refresh_validations import _download_closes
 
-        good_payload = self._fmp_eod_payload([100.0, 101.0])
-
-        def fake_historical_eod(symbol, *, variant, from_date=None, to_date=None):
-            if symbol == "EMPTY":
-                return []
-            return good_payload
-
-        with patch("data.fmp_client.historical_eod", side_effect=fake_historical_eod):
-            closes = _download_closes(["AAPL", "EMPTY"], "2024-01-01", "2024-01-05")
+        self.payloads = {"AAPL": self._fmp_eod_payload([100.0, 101.0]), "EMPTY": []}
+        closes = _download_closes(["AAPL", "EMPTY"], "2024-01-01", "2024-01-05")
 
         assert list(closes.columns) == ["AAPL"]
 
     def test_download_closes_total_failure_raises_runtime_error(self) -> None:
+        from data import fmp_client
         from scripts.refresh_validations import _download_closes
 
-        with patch("data.fmp_client.historical_eod", side_effect=RuntimeError("FMP is down")):
-            with pytest.raises(RuntimeError, match="Failed to download price data"):
-                _download_closes(["AAPL", "MSFT"], "2024-01-01", "2024-01-05")
+        self.errors = {s: fmp_client.FMPUnavailable("FMP is down", kind="http_5xx") for s in ("AAPL", "MSFT")}
+        with pytest.raises(RuntimeError, match="FMP bars unavailable for 2 of 2"):
+            _download_closes(["AAPL", "MSFT"], "2024-01-01", "2024-01-05")
+        # SPY rides along first (the harness overlay); the outage at AAPL stops the job.
+        assert [c[0] for c in self.calls] == ["SPY", "AAPL"]
 
-    def test_fetch_fmp_ohlcv_batch_pages_past_the_five_thousand_row_cap(self) -> None:
-        """End-to-end proof that ``_fetch_one``'s call-site switch to
-        ``historical_eod_full_range`` actually pages past a truncated FMP
-        response, through the REAL ``_download_closes`` -> ``_fetch_fmp_ohlcv_batch``
-        -> ``historical_eod_full_range`` -> ``historical_eod`` call chain --
-        not a direct call to ``historical_eod_full_range`` itself, since the
-        point is proving the two layers compose correctly.
-
-        Simulates FMP silently truncating a long window to its most recent
-        rows: the first ``historical_eod`` call (for the full requested
-        [2024-01-01, 2024-01-10] window) returns only the recent sub-window
-        (2024-01-08..10); ``historical_eod_full_range`` detects the earliest
-        returned date (2024-01-08) is still later than the requested
-        ``from_date`` (2024-01-01) and issues a follow-up call bounded to
-        [2024-01-01, 2024-01-07], which returns the older missing window
-        (2024-01-01..05). The merged result must span the FULL requested
-        range.
-        """
+    def test_refused_job_makes_no_request(self) -> None:
         from scripts.refresh_validations import _download_closes
 
-        older_payload = self._fmp_eod_payload([100.0, 101.0, 102.0, 103.0, 104.0], start="2024-01-01")
-        recent_payload = self._fmp_eod_payload([110.0, 111.0, 112.0], start="2024-01-08")
+        self.usage.refuse = "hours"
+        self.payloads = {"AAPL": self._fmp_eod_payload([100.0, 101.0])}
+        with pytest.raises(RuntimeError, match="refused:hours|not_fetched|uncovered"):
+            _download_closes(["AAPL"], "2024-01-01", "2024-01-05")
+        assert self.calls == []
 
-        def fake_historical_eod(symbol, *, variant, from_date=None, to_date=None):
-            assert symbol == "SPY"
-            if to_date == "2024-01-10":
-                # First call: the full requested window -- FMP "truncates"
-                # to only the recent sub-window.
-                return recent_payload
-            if to_date == "2024-01-07":
-                # Follow-up call: bounded to the still-missing older window.
-                return older_payload
-            raise AssertionError(f"unexpected to_date={to_date!r} in fake_historical_eod")
+    def test_store_fetches_strict_windows_once_then_serves_offline(self) -> None:
+        """The full window goes through the strict paginator once; a second
+        identical run issues zero FMP requests (the store is the cache)."""
+        from scripts.refresh_validations import _download_closes
 
-        with patch("data.fmp_client.historical_eod", side_effect=fake_historical_eod) as mock_eod:
-            closes = _download_closes(["SPY"], "2024-01-01", "2024-01-10")
-
-        assert mock_eod.call_count == 2, "pagination must have engaged (exactly one first call + one follow-up)"
-
-        assert list(closes.columns) == ["SPY"]
-        dates = {d.strftime("%Y-%m-%d") for d in closes.index}
-        # Both the recent sub-window and the older sub-window's dates must
-        # be present -- not just whichever page happened to be fetched last.
-        assert {"2024-01-01", "2024-01-02", "2024-01-03", "2024-01-04", "2024-01-05"} <= dates
-        assert {"2024-01-08", "2024-01-09", "2024-01-10"} <= dates
-        assert closes.index.is_monotonic_increasing
-        assert closes["SPY"].tolist() == pytest.approx(
-            [100.0, 101.0, 102.0, 103.0, 104.0, 110.0, 111.0, 112.0], abs=1e-5
-        )
+        self.payloads = {"SPY": self._fmp_eod_payload([100.0, 101.0, 102.0, 103.0, 104.0])}
+        first = _download_closes(["SPY"], "2024-01-01", "2024-01-05")
+        assert [(c[0], c[2], c[3], c[4]) for c in self.calls] == [("SPY", "2024-01-01", "2024-01-05", True)]
+        second = _download_closes(["SPY"], "2024-01-01", "2024-01-05")
+        assert len(self.calls) == 1
+        pd.testing.assert_frame_equal(first, second)
 
     # -- _download_ohlcv --------------------------------------------------
 
     def test_download_ohlcv_happy_path_column_shape(self) -> None:
         from scripts.refresh_validations import _download_ohlcv
 
-        payloads = {
+        self.payloads = {
             "AAPL": self._fmp_eod_payload([100.0, 101.0, 102.0]),
             "MSFT": self._fmp_eod_payload([200.0, 201.0, 202.0]),
         }
-
-        def fake_historical_eod(symbol, *, variant, from_date=None, to_date=None):
-            return payloads[symbol]
-
-        with patch("data.fmp_client.historical_eod", side_effect=fake_historical_eod):
-            ohlcv = _download_ohlcv(["AAPL", "MSFT"], "2024-01-01", "2024-01-05")
+        ohlcv = _download_ohlcv(["AAPL", "MSFT"], "2024-01-01", "2024-01-05")
 
         assert set(ohlcv.keys()) == {"AAPL", "MSFT"}
         for bars in ohlcv.values():
             assert list(bars.columns) == ["Open", "High", "Low", "Close", "Volume"]
             assert isinstance(bars.index, pd.DatetimeIndex)
         assert ohlcv["AAPL"]["Close"].tolist() == pytest.approx([100.0, 101.0, 102.0], abs=1e-5)
+        assert ohlcv["AAPL"]["High"].tolist() == pytest.approx([100.5, 101.5, 102.5], abs=1e-5)
 
-    def test_download_ohlcv_dead_letters_per_ticker_failure(self) -> None:
+    def test_download_ohlcv_fails_closed_on_a_ticker_not_fetched(self) -> None:
         from scripts.refresh_validations import _download_ohlcv
 
-        good_payload = self._fmp_eod_payload([100.0, 101.0])
-
-        def fake_historical_eod(symbol, *, variant, from_date=None, to_date=None):
-            if symbol == "BADCO":
-                raise RuntimeError("simulated FMP failure")
-            return good_payload
-
-        with patch("data.fmp_client.historical_eod", side_effect=fake_historical_eod):
-            ohlcv = _download_ohlcv(["AAPL", "BADCO"], "2024-01-01", "2024-01-05")
-
-        assert set(ohlcv.keys()) == {"AAPL"}
+        self.payloads = {"AAPL": self._fmp_eod_payload([100.0, 101.0])}
+        self.errors = {"BADCO": RuntimeError("simulated FMP failure")}
+        with pytest.raises(RuntimeError, match="BADCO"):
+            _download_ohlcv(["AAPL", "BADCO"], "2024-01-01", "2024-01-05")
 
     # -- _download_shares ---------------------------------------------------
 
@@ -2858,35 +2817,32 @@ class TestFmpBackedDownloadFunctions:
     # -- FMP_BARS_ADJUSTMENT variant plumbing --------------------------------
 
     def test_variant_sourced_from_settings_fmp_bars_adjustment(self) -> None:
-        """historical_eod must be called with variant=settings.FMP_BARS_ADJUSTMENT,
-        not a hardcoded literal."""
+        """The store is asked for variant=settings.FMP_BARS_ADJUSTMENT, not a
+        hardcoded literal."""
         from scripts.refresh_validations import _download_closes
 
-        payload = self._fmp_eod_payload([100.0, 101.0])
-        with patch("settings.settings.FMP_BARS_ADJUSTMENT", "full"), \
-             patch("data.fmp_client.historical_eod", return_value=payload) as mock_eod:
+        self.payloads = {"AAPL": self._fmp_eod_payload([100.0, 101.0])}
+        with patch("settings.settings.FMP_BARS_ADJUSTMENT", "full"):
             _download_closes(["AAPL"], "2024-01-01", "2024-01-05")
 
-        assert mock_eod.call_args.kwargs["variant"] == "full"
+        assert {c[1] for c in self.calls} == {"full"}
 
     def test_default_variant_is_dividend_adjusted(self) -> None:
         from scripts.refresh_validations import _download_closes
 
-        payload = self._fmp_eod_payload([100.0, 101.0])
-        with patch("settings.settings.FMP_BARS_ADJUSTMENT", "dividend-adjusted"), \
-             patch("data.fmp_client.historical_eod", return_value=payload) as mock_eod:
+        self.payloads = {"AAPL": self._fmp_eod_payload([100.0, 101.0])}
+        with patch("settings.settings.FMP_BARS_ADJUSTMENT", "dividend-adjusted"):
             _download_closes(["AAPL"], "2024-01-01", "2024-01-05")
 
-        assert mock_eod.call_args.kwargs["variant"] == "dividend-adjusted"
+        assert {c[1] for c in self.calls} == {"dividend-adjusted"}
 
     def test_mismatched_variant_triggers_mismatch_warning(self, caplog) -> None:
         import logging
 
         from scripts.refresh_validations import _download_closes
 
-        payload = self._fmp_eod_payload([100.0, 101.0])
+        self.payloads = {"AAPL": self._fmp_eod_payload([100.0, 101.0])}
         with patch("settings.settings.FMP_BARS_ADJUSTMENT", "full"), \
-             patch("data.fmp_client.historical_eod", return_value=payload), \
              caplog.at_level(logging.WARNING, logger="data.market_data"):
             _download_closes(["AAPL"], "2024-01-01", "2024-01-05")
 
@@ -2900,9 +2856,8 @@ class TestFmpBackedDownloadFunctions:
 
         from scripts.refresh_validations import _download_closes
 
-        payload = self._fmp_eod_payload([100.0, 101.0])
+        self.payloads = {"AAPL": self._fmp_eod_payload([100.0, 101.0])}
         with patch("settings.settings.FMP_BARS_ADJUSTMENT", "dividend-adjusted"), \
-             patch("data.fmp_client.historical_eod", return_value=payload), \
              caplog.at_level(logging.WARNING, logger="data.market_data"):
             _download_closes(["AAPL"], "2024-01-01", "2024-01-05")
 

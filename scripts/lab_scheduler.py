@@ -32,8 +32,11 @@ L9's own benchmark read is frozen once every group that can read has.
 Every run uses one universe and one end date per group: the candidate list is
 snapshot once to ``lab_studies/lab_candidates.txt`` (write-once), and the end
 is the last NYSE session before the pass's ET date (never a forming bar). Bars
-and facts caches are keyed by that end under ``LOCAL_DATA_ROOT/lab_caches/
-scheduler``.
+come from the FMP bar store (``data/eod_bar_store.py``, PR 2b; the pass runs
+at 02:30 ET, inside the bulk hours its admitted job needs): an incomplete
+manifest fails the run (exit 75 or 1), which is retried next pass. The
+per-family bar snapshots and the end-keyed facts caches live under
+``LOCAL_DATA_ROOT/lab_caches/scheduler``.
 
 Nothing here is adopted, ordered or sized: the reads write files under
 ``OUTPUT_DIR/lab_studies`` only, and the sleeve stage writes files under
@@ -260,7 +263,10 @@ class Scheduler:
         out = ["--study", study, "--end", e, "--json",
                "--candidates-file", str(self.candidates_file()),
                "--output-dir", str(self.output_dir),
-               "--bars-cache", str(Path(self.cache_dir) / f"{BARS_FAMILY[study]}_bars_{e}.pkl")]
+               # PR 2b: the bars come from the FMP bar store; this is only its
+               # snapshot (one per family, reused while the store's manifest is
+               # unchanged), shared with the sleeve builder.
+               "--bars-cache", str(Path(self.cache_dir) / f"{BARS_FAMILY[study]}_bars_snapshot.pkl")]
         if study in EXTRA_CACHES:
             flag, name = EXTRA_CACHES[study]
             out += [flag, str(Path(self.cache_dir) / f"{name}_{e}.pkl")]

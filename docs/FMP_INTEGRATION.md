@@ -743,3 +743,73 @@ seam (`historical_store._now_et`), and caches each symbol's beta per ET date (fi
 
 **Agents and the FMP MCP connector.** Connector calls bypass the ledger but count toward the limit. Agents may
 use the connector for quotes and small lookups, **never for bar history**; re-anchor after heavy agent use.
+
+## 14. The FMP daily-bar store for studies and bulk jobs (2026-12-01, PR 2b)
+
+Plan: `.claude/fmp_bar_store_implementation_plan.md` (sections 3, 6). Module: `data/eod_bar_store.py`.
+
+**What reads it.** The paper lab (`scripts/lab_backtest.py`, `lab_sleeve_build.py`, `lab_scheduler.py`),
+`scripts/refresh_validations.py`, the harness's SPY overlay (`validation/harness.py`) and the forecast
+backfill (`ml/forecast_backfill.py`). The daemon's bars stay in `price_bars` (PR 2c deferred). An AST guard
+(`tests/test_fmp_eod_single_store_guard.py`) allows `historical_eod*` / the `historical-price-eod` path only
+in `data/fmp_client.py`, `data/eod_bar_store.py`, `scripts/verify_fmp_bars.py` and `data/market_data.py`
+(pinned to its three daemon call sites).
+
+**Storage.** `LOCAL_DATA_ROOT/fmp_eod_bars.db` (`db_config.resolve_eod_bar_store_url()`, never the trading
+DB; WAL, 5 s busy timeout, 64 MB journal cap, TRUNCATE checkpoint when a job closes) and a lock folder
+`fmp_eod_bars.locks/` next to it. `eod_bars (variant, symbol, date, open, high, low, close, volume,
+fetched_at)` holds FMP answers only and only final bars (the `historical_store` rule: final once its ET
+date has passed, or from 16:30 ET on the day, half days included). A missing volume is NULL, never 0
+(`_fmp_bars_payload_to_df(missing_volume=None)`).
+
+**Two dates per (variant, symbol)** (`eod_coverage`): `last_bar`, the newest final bar FMP returned, and
+`checked_through`, the latest `end` a complete FMP answer covered. A halted or delisted name is complete
+without a bar on `end`; only SPY must end on `end`. Other columns: `covered_from`, `earliest_returned`
+(NULL = unknown), `history_exhausted` (the start of a window FMP explicitly answered empty), `ohlc_from`,
+`adjustment_epoch` (time of the last full fetch), `last_audit_utc`, `status` (`ok` | `rescale_pending` |
+`vendor_truncated`), `source` (`fmp` or `pickle:<file>`).
+
+**Strict pages.** The store's one FMP call is `historical_eod_full_range(..., strict=True, job=<admitted
+job>)` (§13): a failed follow-up page, a page with no earlier date or `max_requests` running out raises
+`FMPIncompletePages`, and a raised window writes nothing for that symbol (`not_fetched`). An EMPTY follow-up
+page is FMP's definite "nothing before this date": the window is returned, and when its earliest bar is later
+than the window's start the store sets `history_exhausted` to that start. That is the only thing that sets
+it; an import never does.
+
+**The two overlap rules.** A top-up fetches `[last_bar - 5 sessions, end]` and compares stored bars on
+shared dates exactly (`|delta| <= 1e-12 * |x|`, Close and OHLC where stored; a stored date FMP no longer
+returns counts as a mismatch). Rule 1: a mismatch on the newest stored bar alone is a late revision and is
+upserted. Rule 2: anything else is a full refetch of that symbol-variant in one transaction (new
+`adjustment_epoch`), within the job's 300 MB refetch allowance; past it the symbol goes `rescale_pending`
+with nothing appended and goes first next pass. A backward extension checks the seam
+`[covered_from, covered_from + 5 sessions]` the same way; `need_ohlc` fills OHLC and Volume on Close-only
+rows and requires Close to match. A full refetch whose earliest bar is later than the stored
+`covered_from` is `vendor_truncated`: nothing written, an alert (plan D4). Every mismatch is logged with its
+pattern (`newest_only`, `scattered`, `every_bar`) in `eod_mismatch_log`; the daily rate is in
+`eod_compare_log` (`python -m data.eod_bar_store status`) and above 20% (of at least 20 compared) the store
+alerts.
+
+**The weekly audit.** Once a week per symbol-variant, one random 20-bar window of older history (~2.8 KB)
+is compared exactly; a mismatch is a full refetch.
+
+**Jobs and the manifest.** `EodBarStore.run_job()` estimates (rows x 140 B; SPY first, then
+`rescale_pending`, then symbols with no work), admits through `data.fmp_usage.admit` (the largest prefix
+that fits; no work = no admission), ensures, closes. It stops on the first outage or refusal; the rest is
+`not_fetched`. The `Manifest` carries `universe_sha`, each symbol's `last_bar`, `epoch_sha` (a hash of the
+adjustment epochs) and `complete`. Studies build nothing from an incomplete manifest; sleeve targets and
+universe snapshots record `manifest_sha` and `epoch_sha`, so a later drift push can be traced to a
+re-adjustment. Reads (`read`, `read_wide`) are offline and raise only when `checked_through < end` or SPY
+has no bar on `end`; a refusal is "unavailable", never a yfinance fallback.
+
+**Seeding.** `python -m data.eod_bar_store import-pickle <path> [--dry-run]` imports the lab's bars
+pickles with no network (Close and the as-traded Volume only; `earliest_returned` unknown; a 0 volume
+imported as NULL; the end row dropped when the file predates 16:30 ET on it; overlapping pickles compared
+exactly, the newer file wins on a mismatch; idempotent; never over FMP rows). It refuses rehearsal and
+quarantine caches and `lab_2005_bars.pkl` (its last bar is mid-session).
+
+**Setting.** `EOD_BAR_STORE_ENABLED` (default `true`). `false` is a metered pass-through (each job fetches
+its whole window, nothing is stored) and **stops the lab**.
+
+**The 5-year question (D4).** If FMP serves only five years of EOD history on this plan, full refetches of
+older symbols come back short and are marked `vendor_truncated`, and the lab holds. The coordinator's SPY
+January 2005 probe decides; the store detects the truncation either way.

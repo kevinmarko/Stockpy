@@ -42,9 +42,13 @@ Each pass, in order:
 
 Inputs are the scheduler's write-once snapshots, ``lab_studies/lab_candidates.txt``
 and ``lab_studies/lab_exclusions.txt``, so the sleeves' universe is the reads'.
-Bars come from FMP only (``scripts/lab_backtest.py::fmp_fetch_bars``, the shared
-client and its rate limiter), cached under ``LOCAL_DATA_ROOT/lab_caches/scheduler``
-with the reads' cache names. Nothing here fetches anything until a sleeve trades.
+Bars come from the FMP bar store only (``data/eod_bar_store.py`` through
+``scripts/lab_backtest.py::load_bars``, PR 2b): one admitted job tops the store up,
+then an offline read. An incomplete manifest builds nothing ("no targets built;
+retried next pass"), and every target and universe record carries the store's
+``manifest_sha`` and ``epoch_sha``, so a later drift push can be traced to a
+re-adjustment. The snapshots under ``LOCAL_DATA_ROOT/lab_caches/scheduler`` share
+the reads' names. Nothing here fetches anything until a sleeve trades.
 
 ``--rehearse YYYY-MM-DD`` builds every C1 arm's target for that signal day into a
 scratch folder (default ``LOCAL_DATA_ROOT/lab_caches/rehearsal/<date>``),
@@ -214,6 +218,8 @@ def target_record(sleeve_id: str, signal_day: pd.Timestamp, fill_day: pd.Timesta
         "cadence": ARMS[sleeve_id].cadence, "family": fam["family"],
         "bars_end": data_end, "builder_version": BUILDER_VERSION,
         "rule": "the backtest's own schedule builder (lab_README evidence source (d): one code path)",
+        # PR 2b: the bar store state the target was built on.
+        "manifest_sha": fam.get("manifest_sha"), "epoch_sha": fam.get("epoch_sha"),
     }
     ud = universe_date_for(fam["universe"], signal_day)
     rec["universe_date"] = ud.date().isoformat() if ud is not None else None
@@ -232,7 +238,8 @@ def same_weights(a: Mapping[str, Any], b: Mapping[str, Any], tol: float = 1e-9) 
 
 
 def universe_snapshot(result: Any, *, signal_day: pd.Timestamp, data_end: str,
-                      candidates_sha: Optional[str]) -> Dict[str, Any]:
+                      candidates_sha: Optional[str], manifest_sha: Optional[str] = None,
+                      epoch_sha: Optional[str] = None) -> Dict[str, Any]:
     payload = result.to_snapshot()
     payload["source"] = ("FMP non-split-adjusted bars through lab_books.pit_universe -> "
                          "scripts/build_lab_universe.py::select_universe (lab_README 2026-11-27, operator "
@@ -240,6 +247,8 @@ def universe_snapshot(result: Any, *, signal_day: pd.Timestamp, data_end: str,
     payload["signal_day"] = signal_day.date().isoformat()
     payload["bars_end"] = data_end
     payload["candidates_sha256"] = candidates_sha
+    payload["manifest_sha"] = manifest_sha
+    payload["epoch_sha"] = epoch_sha
     return payload
 
 
@@ -299,6 +308,12 @@ def target_path(output_dir: Path, sleeve_id: str, signal_day: Any) -> Path:
     return sleeves_dir(output_dir) / TARGETS_DIRNAME / group / arm / f"{pd.Timestamp(signal_day).date().isoformat()}.json"
 
 
+def bars_snapshot_name(family: str) -> str:
+    """The bar store snapshot a family's reads and sleeves share (one file per
+    family, replaced atomically when the store's manifest changes; PR 2b)."""
+    return f"{family}_bars_snapshot.pkl"
+
+
 def universe_path(output_dir: Path, signal_day: Any) -> Path:
     return (sleeves_dir(output_dir) / UNIVERSE_DIRNAME
             / f"lab_universe_{pd.Timestamp(signal_day).date().isoformat()}.json")
@@ -328,7 +343,8 @@ class SleeveBuilder:
     candidates_file: Callable[[], Path]
     exclusions_file: Callable[[], Path]
     db: Optional[Path] = None
-    fetch: Callable[..., Dict[str, pd.DataFrame]] = bt.fmp_fetch_bars
+    #: None (production): the FMP bar store. A callable (tests) bypasses it.
+    fetch: Optional[Callable[..., Dict[str, pd.DataFrame]]] = None
     facts_fetch: Callable[[str], pd.DataFrame] = bt.edgar_fetch_facts
     sector_of: Optional[Dict[str, str]] = None
     cost_model: Any = None
@@ -401,8 +417,13 @@ class SleeveBuilder:
         like a month end."""
         study, cache_family = FAMILIES[family]
         e = end.isoformat()
-        data = bt.load_bars(symbols, bt.DEFAULT_STARTS[study], e, self.fetch,
-                            self.cache_dir / f"{cache_family}_bars_{e}.pkl", match_end=True)
+        try:
+            data = bt.load_bars(symbols, bt.DEFAULT_STARTS[study], e, self.fetch,
+                                self.cache_dir / bars_snapshot_name(cache_family), match_end=True,
+                                job_name=f"lab_sleeve_build:{family}")
+        except bt.BarsUnavailable as exc:
+            self.emit("error", family, f"{exc}: no targets built; retried next pass")
+            return None
         for col in ("adj_close", "raw_close"):
             frame = data.get(col)
             last = (frame[CALENDAR_SYMBOL].dropna().index.max()
@@ -415,6 +436,8 @@ class SleeveBuilder:
         fam = family_schedules(family, data, exclusions, ex_sha, self.cost_model, extra_sessions=[nxt], vix=vix,
                                l3_loader=self._l3_loader(e, symbols) if family == "l3" else None)
         fam["data_end"] = e
+        fam["manifest_sha"] = data.get("manifest_sha")
+        fam["epoch_sha"] = data.get("epoch_sha")
         return fam
 
     # -- the pass --------------------------------------------------------
@@ -561,7 +584,8 @@ class SleeveBuilder:
             pos = cal.get_loc(s)
             if pos + 1 >= len(cal) or pd.Timestamp(cal[pos + 1]) < first_fill:
                 continue
-            snap = universe_snapshot(result, signal_day=s, data_end=fam["data_end"], candidates_sha=candidates_sha)
+            snap = universe_snapshot(result, signal_day=s, data_end=fam["data_end"], candidates_sha=candidates_sha,
+                                     manifest_sha=fam.get("manifest_sha"), epoch_sha=fam.get("epoch_sha"))
             snap_sha[s] = snap["symbols_sha256"]
             path = universe_path(self.output_dir, s)
             if path.exists():
@@ -649,8 +673,13 @@ class SleeveBuilder:
         first = min(f for t in started.values() for f in t)
         start = (first - pd.Timedelta(days=14)).date().isoformat()
         e = pinned.isoformat()
-        data = bt.load_bars(sorted(names), start, e, self.fetch,
-                            self.cache_dir / f"lab_sleeves_recent_{e}.pkl", match_end=True)
+        try:
+            data = bt.load_bars(sorted(names), start, e, self.fetch,
+                                self.cache_dir / bars_snapshot_name("lab_sleeves_recent"), match_end=True,
+                                job_name="lab_sleeve_build:recent")
+        except bt.BarsUnavailable as exc:
+            self.emit("error", "lab", f"recent {exc}: no replay or marks this pass")
+            return
         adj, raw = data["adj_close"], data["raw_close"]
         if CALENDAR_SYMBOL not in adj.columns or pd.Timestamp(adj[CALENDAR_SYMBOL].dropna().index.max()).date() != pinned:
             self.emit("error", "lab", f"recent bars do not end on {e}; no replay or marks this pass")
@@ -759,7 +788,7 @@ def scheduler_stage(sched: Any) -> List[le.Event]:
 # ---------------------------------------------------------------------------
 
 def rehearse(signal_day: date, out_dir: Path, *, output_dir: Path, cache_dir: Path,
-             candidates: Path, exclusions: Path, fetch: Callable[..., Dict[str, pd.DataFrame]] = bt.fmp_fetch_bars,
+             candidates: Path, exclusions: Path, fetch: Optional[Callable[..., Dict[str, pd.DataFrame]]] = None,
              db: Optional[Path] = None, skip_l3: bool = False, cost_model: Any = None,
              is_trading_day: Optional[le.TradingDayFn] = None, vix_reader: Optional[Callable[[], pd.Series]] = None,
              facts_fetch: Callable[[str], pd.DataFrame] = bt.edgar_fetch_facts,
@@ -798,7 +827,9 @@ def rehearse(signal_day: date, out_dir: Path, *, output_dir: Path, cache_dir: Pa
             lab_files.replace_atomic(universe_path(out_dir, signal_day),
                                      lab_files.to_json(universe_snapshot(res, signal_day=pd.Timestamp(signal_day),
                                                                          data_end=fam["data_end"],
-                                                                         candidates_sha=cand_sha)) + "\n")
+                                                                         candidates_sha=cand_sha,
+                                                                         manifest_sha=fam.get("manifest_sha"),
+                                                                         epoch_sha=fam.get("epoch_sha"))) + "\n")
         for sid, spec in ARMS.items():
             if spec.family != family:
                 continue

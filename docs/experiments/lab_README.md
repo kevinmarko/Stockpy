@@ -808,3 +808,25 @@ on one bar series, with a re-score tool) once that lands.
   outage there are no target books for the 2026-12-01 start; that needs its own dated lab note once FMP is
   back. Unchanged: every group's arms, metrics, read dates, gates and stops. Nothing above is edited by this
   note.
+
+- 2026-12-01: **note only (the FMP bar store, PR 2b; plan `.claude/fmp_bar_store_implementation_plan.md`).**
+  The lab's bars now come from `data/eod_bar_store.py` (`LOCAL_DATA_ROOT/fmp_eod_bars.db`), not from a
+  direct FMP fetch per run: one admitted job (20:00-04:00 ET on weekdays, any time on weekends; the
+  scheduler's 02:30 ET pass is inside it) tops the store up with only what it lacks, then the read is
+  offline. **Hold:** the scheduler stays unloaded from the PR 2a deploy until PR 2b is merged and the store
+  is seeded from the scheduler's 2026-11-27 pickles (`python -m data.eod_bar_store import-pickle`,
+  `docs/RUNBOOK.md` §3.35; operator decision D3, "about a one-week hold" accepted, shortened by shipping 2a
+  and 2b together). **Manifest rule:** a read, a coverage pass or a sleeve target is built only from a
+  complete manifest: every symbol-variant answered by FMP through the pinned end (a halted or delisted name
+  is complete with its last bar; only SPY must end on the end date), none refused, `rescale_pending`,
+  `vendor_truncated` or not fetched. An incomplete manifest builds nothing ("no targets built; retried next
+  pass"). **Record hashes:** every target book and universe snapshot now records `manifest_sha` and
+  `epoch_sha`, and every read's `data` block records them too, so a later drift push can be traced to a
+  re-adjustment (a dividend or split refetch). The scheduler's bars cache is now one snapshot per family
+  (`from2005_bars_snapshot.pkl`, ...), reused only while the store's manifest is unchanged; the facts
+  caches are unchanged. `EOD_BAR_STORE_ENABLED=false` stops the lab. Same bars as before: the same two FMP
+  variants (`dividend-adjusted` for returns, `non-split-adjusted` for the universe, trade prices and
+  volume), final bars only, through the same pinned end. A missing as-traded volume is now NaN rather than
+  0; the books map NaN volume to 0 (`validation/lab_books.py`), so no universe changes. Unchanged: frozen
+  reads and coverages are never re-run or rewritten, and every group's arms, rules, metrics, read dates,
+  gates and stops. Nothing above is edited by this note.

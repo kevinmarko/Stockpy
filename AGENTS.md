@@ -421,6 +421,10 @@ Each rule is short; the pointer names where the detail or the enforcing test liv
 - **`FMP_BARS_ADJUSTMENT`** (default `"dividend-adjusted"`) must match the incumbent split+dividend
   adjusted convention; FMP's `light`/`full` variants are split-only and silently corrupt every return
   series. `scripts/verify_fmp_bars.py` must PASS before it changes. See `docs/FMP_INTEGRATION.md`.
+- **FMP daily-bar history for studies goes only through `data/eod_bar_store.py`** inside an admitted
+  job (AST-guarded: `tests/test_fmp_eod_single_store_guard.py`); study code reads it offline and never
+  falls back to yfinance on a refusal (`docs/FMP_INTEGRATION.md` §14). The daemon's `price_bars`
+  stores only primary-source frames (a fallback-served frame is served, never stored).
 - **Data-source policy for new features:** a new capability needing live data this codebase doesn't
   already have may depend only on **FMP or Yahoo (yfinance)**. Alpaca and Finnhub were
   removed (2026-09-30 / 2026-09). If neither source has the data, disclose the gap

@@ -225,3 +225,9 @@ rule.
   by the same amount (34 days, per the dates-move rule in lab_README.md):
   Fidelity read: 2027-02-26. Edge read: 2027-11-30. They replace 2027-04-01 and 2028-01-03
   above.
+
+- 2026-12-01 (the FMP bar store, PR 2b; nothing above is edited by this note): the bars cache named
+  above, `lab_caches/lab_2005_bars.pkl`, is **not** imported into the new store
+  (`data/eod_bar_store.py`): its last bar is mid-session. The store is seeded from the scheduler's
+  `from2005_bars_2026-11-27.pkl` instead, and later runs read the store (`docs/experiments/lab_README.md`,
+  2026-12-01). The frozen coverage and read above are unchanged and are not re-run.

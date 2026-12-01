@@ -4304,3 +4304,13 @@ false at the next retrain.
 `python scripts/train_meta_labelers.py` (or `python -m scripts.retrain_models` for both), and
 `python -m scripts.refresh_validations --strategies lgbm_ranker --workers 1`; record the results here
 and in [`signals/lgbm_ranker.md`](signals/lgbm_ranker.md).
+
+## 2026-12-01 — `refresh_validations` reads the FMP bar store; `bars_served_through` (PR 2b)
+
+`scripts/refresh_validations.py` now reads daily bars from `data/eod_bar_store.py` (one admitted job,
+`need_ohlc=True`, then offline reads; plan `.claude/fmp_bar_store_implementation_plan.md`). `--end` is
+clamped to the last FINAL NYSE session (an unfinished end bar is never served) and every result records it
+as `bars_served_through` (also in the `--json` line). An incomplete store manifest fails the price download
+closed ("Price download failed: FMP bars unavailable ..."); nothing is validated on partial data. The
+harness's SPY overlay reads the same store and is "unavailable" (no yfinance tier) when SPY is not covered.
+Daytime manual runs need `--force` (bulk hours). No gate threshold, strategy or verdict changed.

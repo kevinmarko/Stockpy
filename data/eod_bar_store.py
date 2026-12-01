@@ -50,7 +50,6 @@ import argparse
 import contextlib
 import fcntl
 import hashlib
-import importlib
 import json
 import logging
 import math
@@ -84,11 +83,12 @@ UNIVERSE_VARIANT = "non-split-adjusted"
 STORE_VARIANTS = frozenset({"dividend-adjusted", "non-split-adjusted", "full"})
 #: The calendar symbol: a read through ``end`` needs SPY's bar ON ``end``.
 CALENDAR_SYMBOL = "SPY"
-#: Budget per bar row in an FMP EOD answer [measured, guide section 3.2].
-ROW_BYTES_ESTIMATE = 140
-#: Bytes a job may spend on full refetches (rule 2) before a symbol goes
-#: ``rescale_pending`` instead (plan section 3.2 step 5).
-REFETCH_ALLOWANCE_MB = 300
+#: Budget per bar row and the per-job refetch allowance come from the usage
+#: ledger (``data/fmp_usage.py``, PR 2a), so admission and the store agree:
+#: 140 B a row [measured, guide section 3.2]; a job may spend 300 MB on full
+#: refetches (rule 2) before a symbol goes ``rescale_pending``.
+from data.fmp_usage import BYTES_PER_BAR_ROW as ROW_BYTES_ESTIMATE  # noqa: E402
+from data.fmp_usage import DEFAULT_REFETCH_ALLOWANCE_MB as REFETCH_ALLOWANCE_MB  # noqa: E402
 #: Sessions of overlap a top-up / seam check re-reads (plan I6).
 OVERLAP_SESSIONS = 5
 #: Bars in one weekly audit window (~2.8 KB).
@@ -130,7 +130,10 @@ STATUS_VENDOR_TRUNCATED = "vendor_truncated"
 #: parameter value); every other skip stops the job.
 _PER_SYMBOL_SKIP_CAUSES = frozenset({"dead_param_value"})
 #: ``FMPUnavailable.kind`` values that concern one symbol only.
-_PER_SYMBOL_KINDS = frozenset({"http_404", "param_value_refused", "http_400", "unparseable"})
+#: ``incomplete_pages`` is ``fmp_client.FMPIncompletePages`` (a failed or
+#: looping follow-up page under ``strict=True``): that symbol is not fetched.
+_PER_SYMBOL_KINDS = frozenset({"http_404", "param_value_refused", "http_400", "unparseable",
+                               "incomplete_pages"})
 
 _COLUMNS = ["Open", "High", "Low", "Close", "Volume"]
 _PRICE_COLUMNS = ["Open", "High", "Low", "Close"]
@@ -210,11 +213,14 @@ class EodBarsUnavailable(RuntimeError):
 
 
 class AdmissionRefused(RuntimeError):
-    """The usage ledger refused the whole job before any request."""
+    """The usage ledger refused the whole job before any request. ``job`` is the
+    refused ``data.fmp_usage.Job`` (callers raise ``fmp_usage.NotAdmitted(job)``
+    for exit 75)."""
 
-    def __init__(self, message: str, cause: str = "refused") -> None:
+    def __init__(self, message: str, cause: str = "refused", job: Any = None) -> None:
         super().__init__(message)
         self.cause = cause
+        self.job = job
 
 
 class _StopJob(Exception):
@@ -278,40 +284,28 @@ class JobHandle:
                 logger.warning("eod bar store: closing job %s failed: %s", self.name, exc)
 
 
-def _admit_job(name: str, estimates: Sequence[Tuple[str, int]], *, force: bool = False) -> JobHandle:
+def _admit_job(name: str, estimates: Sequence[Tuple[str, int]], *, force: bool = False,
+               echo: Any = None) -> JobHandle:
     """Admit a bulk job through the usage ledger (``data.fmp_usage.admit``,
     PR 2a, plan section 4.3).
 
     ``estimates`` is the ordered ``(symbol, bytes)`` list; the ledger admits its
-    largest prefix that fits. This is the ONE place the store talks to the
-    ledger, so a change to the PR 2a API is a change here only.
-
-    Raises :class:`AdmissionRefused` when the ledger is unavailable (fail
-    closed: no admission, no fetch) or refuses the whole list.
+    largest prefix that fits (``Job.admitted``) and never raises for budget. This
+    is the ONE place the store talks to the ledger. The job's reservation and
+    remaining budget (``Job.describe()``) are logged and echoed before anything
+    is fetched. Raises :class:`AdmissionRefused` (with the job and its reason)
+    when the whole list is refused: no request is ever sent for it.
     """
-    try:
-        fmp_usage = importlib.import_module("data.fmp_usage")
-    except ImportError as exc:
-        raise AdmissionRefused(f"the FMP usage ledger is unavailable ({exc})", "ledger_unavailable") from exc
-    try:
-        job = fmp_usage.admit(name, list(estimates), refetch_allowance_mb=REFETCH_ALLOWANCE_MB, force=force)
-    except Exception as exc:  # noqa: BLE001 -- any refusal before a request
-        raise AdmissionRefused(str(exc), str(getattr(exc, "cause", None) or "refused")) from exc
-    admitted_raw = getattr(job, "admitted", None)
-    symbols = [s for s, _ in estimates]
-    if isinstance(admitted_raw, int) and not isinstance(admitted_raw, bool):
-        admitted = symbols[: max(0, admitted_raw)]
-    elif admitted_raw is None:
-        admitted = []
-    else:
-        admitted = [str(s) for s in admitted_raw]
-    reserved = getattr(job, "reserved_bytes", None)
-    handle = JobHandle(name=name, job=job, admitted=admitted, requested=len(symbols),
-                       reserved_bytes=int(reserved) if isinstance(reserved, (int, float)) else None)
-    if not admitted:
-        handle.close()
-        raise AdmissionRefused(f"job {name}: the ledger admitted none of {len(symbols)} symbols", "no_headroom")
-    return handle
+    from data import fmp_usage
+
+    job = fmp_usage.admit(name, list(estimates), refetch_allowance_mb=REFETCH_ALLOWANCE_MB, force=force)
+    _echo(echo, job.describe())
+    if job.refused or not job.admitted:
+        job.close()
+        reason = job.reason or "the ledger admitted no symbol"
+        raise AdmissionRefused(f"job {name}: {reason}", reason, job=job)
+    return JobHandle(name=name, job=job, admitted=list(job.admitted), requested=len(job.requested),
+                     reserved_bytes=int(job.reserved_bytes))
 
 
 def _fetch_eod_rows(job: Any, symbol: str, variant: str, from_date: str, to_date: str) -> List[Dict[str, Any]]:
@@ -380,9 +374,18 @@ def session_on_or_before(day: Any) -> str:
     return _d(sess[-1])
 
 
-def _effective_end(end: Any, now_et: Optional[datetime] = None) -> str:
+def effective_end(end: Any, now_et: Optional[datetime] = None) -> str:
     """``end`` clamped to the last final session, then to a session."""
     return session_on_or_before(min(_d(end), last_final_session(now_et).isoformat()))
+
+
+def _estimate_bytes(start: Optional[str], end: Optional[str]) -> int:
+    """The usage ledger's estimate for one window (``fmp_usage.estimate_eod_bytes``)."""
+    from data import fmp_usage
+
+    if not start or not end or start > end:
+        return 0
+    return int(fmp_usage.estimate_eod_bytes(start, end))
 
 
 def _n_sessions(start: Optional[str], end: Optional[str]) -> int:
@@ -539,6 +542,9 @@ class Manifest:
     requests: int = 0
     refused: Optional[str] = None
     outcomes: List[Outcome] = field(default_factory=list)
+    #: The ``data.fmp_usage.Job`` this manifest's fetches ran in (or the refused
+    #: one); None when nothing needed fetching. Not part of ``manifest_sha``.
+    job: Any = None
 
     @property
     def manifest_sha(self) -> str:
@@ -846,7 +852,7 @@ class EodBarStore:
             if v not in STORE_VARIANTS:
                 raise ValueError(f"variant {v!r} is not stored (one of {sorted(STORE_VARIANTS)})")
         now = now_et or _now_et()
-        end_eff = _effective_end(end, now)
+        end_eff = effective_end(end, now)
         if start and start > end_eff:
             raise ValueError(f"start {start} is after the last final session {end_eff}")
         ctx = _JobContext(job=job, name=name, now_et=now, end=end_eff,
@@ -926,9 +932,8 @@ class EodBarStore:
         frame = self._fetch(ctx, variant, sym, start, end)
         now = _now_utc_iso()
         cov = Coverage(variant, sym, checked_through=end, adjustment_epoch=now, last_audit_utc=now, source="fmp")
-        if frame.empty:
-            cov.history_exhausted = start
-        else:
+        self._floor_from_answer(cov, start, frame)
+        if not frame.empty:
             cov.covered_from, cov.last_bar = _d(frame.index.min()), _d(frame.index.max())
             cov.earliest_returned = cov.covered_from
             complete = _ohlc_complete(frame)
@@ -937,36 +942,30 @@ class EodBarStore:
             if not frame.empty:
                 self._upsert(conn, variant, sym, frame, now)
             self._write_cov(conn, cov)
-        if not frame.empty and cov.covered_from > start:
-            self._probe_floor(conn, ctx, cov, start)
 
-    def _probe_floor(self, conn: sqlite3.Connection, ctx: _JobContext, cov: Coverage, start: str) -> None:
-        """B5: ``history_exhausted`` is set only by FMP's explicit empty answer
-        to ``[start, covered_from - 1]``."""
-        assert cov.covered_from is not None
-        hi = _day_before(cov.covered_from)
-        if hi < start:
-            return
-        frame = self._fetch(ctx, cov.variant, cov.symbol, start, hi)
-        if not frame.empty:
-            raise _SymbolFailed("history_probe_nonempty")
-        with self._tx(conn):
-            fresh = self._read_cov(conn, cov.variant, cov.symbol) or cov
-            fresh.history_exhausted = start
-            fresh.earliest_returned = fresh.earliest_returned or fresh.covered_from
-            self._write_cov(conn, fresh)
+    @staticmethod
+    def _floor_from_answer(cov: Coverage, lo: str, frame: pd.DataFrame) -> None:
+        """B5 with PR 2a's strict paginator: a window answered from ``lo`` whose
+        earliest bar is later than ``lo`` ended on FMP's explicit empty answer to
+        ``[lo, earliest - 1]`` (strict mode returns only then; a failed page
+        raises ``FMPIncompletePages`` and nothing is written). That is the only
+        thing that sets ``history_exhausted``."""
+        if frame.empty or _d(frame.index.min()) > lo:
+            if not cov.history_exhausted or lo < cov.history_exhausted:
+                cov.history_exhausted = lo
 
     def _extend_back(self, conn: sqlite3.Connection, ctx: _JobContext, cov: Coverage, start: str, end: str) -> None:
-        """``start < covered_from``: the floor probe first; when FMP has older
-        bars, the seam ``[covered_from, covered_from + 5 sessions]`` must match
-        exactly before they are inserted, else a full refetch (older data comes
-        on today's scale)."""
+        """``start < covered_from``: ask FMP for ``[start, covered_from - 1]``; an
+        empty answer (or one whose strict pages ended early) sets the history
+        floor. When FMP has older bars, the seam ``[covered_from, covered_from +
+        5 sessions]`` must match exactly before they are inserted, else a full
+        refetch (older data comes on today's scale)."""
         assert cov.covered_from is not None
         hi = _day_before(cov.covered_from)
         older = self._fetch(ctx, cov.variant, cov.symbol, start, hi) if hi >= start else _empty_frame()
         if older.empty:
             with self._tx(conn):
-                cov.history_exhausted = start
+                self._floor_from_answer(cov, start, older)
                 cov.earliest_returned = cov.earliest_returned or cov.covered_from
                 self._write_cov(conn, cov)
             return
@@ -986,9 +985,8 @@ class EodBarStore:
             cov.earliest_returned = cov.covered_from
             if cov.ohlc_from is not None and bool(_ohlc_complete(older).all()):
                 cov.ohlc_from = cov.covered_from
+            self._floor_from_answer(cov, start, older)
             self._write_cov(conn, cov)
-        if cov.covered_from > start:
-            self._probe_floor(conn, ctx, cov, start)
 
     def _fill_ohlc(self, conn: sqlite3.Connection, ctx: _JobContext, cov: Coverage, lo: str, end: str) -> None:
         """``need_ohlc``: fetch ``[lo, ohlc_from + 5 sessions]`` (the whole
@@ -1093,7 +1091,7 @@ class EodBarStore:
         lo = min(x for x in (start, cov.covered_from) if x) if (start or cov.covered_from) else None
         if lo is None:
             raise _SymbolFailed("no_window")
-        estimate = (_n_sessions(lo, end) + 1) * ROW_BYTES_ESTIMATE
+        estimate = _estimate_bytes(lo, end)
         if ctx.refetch_used + estimate > ctx.refetch_allowance:
             with self._tx(conn):
                 cov.status = STATUS_RESCALE_PENDING
@@ -1119,14 +1117,13 @@ class EodBarStore:
                        history_exhausted=cov.history_exhausted, adjustment_epoch=now, last_audit_utc=now,
                        status=STATUS_OK, source="fmp")
         new.ohlc_from = new.covered_from if bool(_ohlc_complete(frame).all()) else None
+        self._floor_from_answer(new, lo, frame)
         with self._tx(conn):
             conn.execute("DELETE FROM eod_bars WHERE variant = ? AND symbol = ?", (cov.variant, cov.symbol))
             self._upsert(conn, cov.variant, cov.symbol, frame, now)
             self._write_cov(conn, new)
         logger.info("eod bar store: %s %s refetched in full (%s): %d bars from %s", cov.symbol, cov.variant,
                     reason, len(frame), new.covered_from)
-        if start and new.covered_from > start and not new.exhausted_for(start):
-            self._probe_floor(conn, ctx, new, start)
         return True
 
     def _alert_on_mismatch_rate(self, ctx: _JobContext) -> None:
@@ -1182,46 +1179,50 @@ class EodBarStore:
         free: List[Tuple[str, int]] = []
         rest: List[Tuple[str, int]] = []
         for sym in dict.fromkeys(_sym(s) for s in symbols):
-            rows = 0
+            nbytes = 0
             is_pending = False
             for v in variants:
                 cov = covs[v].get(sym)
-                rows += self._rows_needed(cov, ctx, start, end, need_ohlc, audit_all)
+                nbytes += self._bytes_needed(cov, ctx, start, end, need_ohlc, audit_all)
                 is_pending = is_pending or bool(cov and cov.status == STATUS_RESCALE_PENDING)
-            item = (sym, int(rows * ROW_BYTES_ESTIMATE))
+            item = (sym, int(nbytes))
             if sym == CALENDAR_SYMBOL:
                 first.append(item)
             elif is_pending:
                 pending.append(item)
-            elif rows == 0:
+            elif nbytes == 0:
                 free.append(item)
             else:
                 rest.append(item)
         return first + pending + free + rest
 
-    def _rows_needed(self, cov: Optional[Coverage], ctx: _JobContext, start: Optional[str], end: str,
-                     need_ohlc: bool, audit_all: bool) -> int:
+    def _bytes_needed(self, cov: Optional[Coverage], ctx: _JobContext, start: Optional[str], end: str,
+                      need_ohlc: bool, audit_all: bool) -> int:
+        """Estimated FMP bytes to bring one symbol-variant up to date, from the
+        ledger's own estimator (``fmp_usage.estimate_eod_bytes``) for each window
+        the store will ask for."""
         if _needs_cold(cov, start, end):
-            return (_n_sessions(start, end) + 1) if start else 0
+            return _estimate_bytes(start, end) if start else 0
+        assert cov is not None
         if cov.status == STATUS_VENDOR_TRUNCATED:
             return 0
-        rows = 0
         if cov.status == STATUS_RESCALE_PENDING:
             lo = min(x for x in (start, cov.covered_from) if x) if (start or cov.covered_from) else None
-            return _n_sessions(lo, end) + 1
+            return _estimate_bytes(lo, end) if lo else 0
         if cov.last_bar is None:
             return 0
+        total = 0
         if start and cov.covered_from and start < cov.covered_from and not cov.exhausted_for(start):
-            rows += _n_sessions(start, cov.covered_from) + OVERLAP_SESSIONS + 1
+            total += _estimate_bytes(start, cov.covered_from) + OVERLAP_SESSIONS * ROW_BYTES_ESTIMATE
         if need_ohlc:
             lo = max(start or cov.covered_from, cov.covered_from)
             if cov.ohlc_from is None or cov.ohlc_from > lo:
-                rows += _n_sessions(lo, cov.ohlc_from or cov.last_bar) + OVERLAP_SESSIONS
+                total += _estimate_bytes(lo, cov.ohlc_from or cov.last_bar) + OVERLAP_SESSIONS * ROW_BYTES_ESTIMATE
         if not cov.checked_through or cov.checked_through < end:
-            rows += _n_sessions(cov.last_bar, end) + OVERLAP_SESSIONS + 1
+            total += _estimate_bytes(cov.last_bar, end) + OVERLAP_SESSIONS * ROW_BYTES_ESTIMATE
         if self._audit_due(cov, ctx, audit_all):
-            rows += AUDIT_WINDOW_BARS
-        return rows
+            total += AUDIT_WINDOW_BARS * ROW_BYTES_ESTIMATE
+        return int(total)
 
     def run_job(self, name: str, symbols: Sequence[str], variants: Sequence[str], start: Optional[str], end: str,
                 need_ohlc: bool = False, *, force: bool = False, now_et: Optional[datetime] = None,
@@ -1231,7 +1232,7 @@ class EodBarStore:
         work needs no admission. Never raises for a refusal: the manifest says
         what is missing."""
         now = now_et or _now_et()
-        end_eff = _effective_end(end, now)
+        end_eff = effective_end(end, now)
         syms = [_sym(s) for s in dict.fromkeys(symbols)]
         estimates = self.estimate(syms, variants, start, end_eff, need_ohlc, now_et=now, audit_all=audit_all)
         total = sum(b for _, b in estimates)
@@ -1240,20 +1241,15 @@ class EodBarStore:
             manifest.admitted = len(syms)
             return manifest
         try:
-            handle = _admit_job(name, estimates, force=force)
+            handle = _admit_job(name, estimates, force=force, echo=echo)
         except AdmissionRefused as exc:
             manifest = self.manifest(syms, variants, start, end_eff, need_ohlc)
             manifest.refused = exc.cause
             manifest.admitted = 0
-            logger.warning("eod bar store: job %s refused before any request (%s): %s", name, exc.cause, exc)
-            _echo(echo, f"job {name}: refused ({exc.cause}): {exc}")
+            manifest.job = exc.job
+            logger.warning("eod bar store: job %s refused before any request: %s", name, exc.cause)
             return manifest
         admitted = [s for s in handle.admitted if s in set(syms)]
-        reserved = handle.reserved_bytes if handle.reserved_bytes is not None else sum(
-            b for s, b in estimates if s in set(admitted))
-        _echo(echo, f"job {name}: admitted {len(admitted)} of {len(syms)} symbols; estimate "
-                    f"{reserved / 1e6:.1f} MB + {REFETCH_ALLOWANCE_MB} MB refetch allowance "
-                    f"(the ledger prints the remaining budget)")
         try:
             outcomes = self.ensure(handle.job, admitted, variants, start, end_eff, need_ohlc, name=name,
                                    now_et=now, audit_all=audit_all).outcomes
@@ -1266,6 +1262,7 @@ class EodBarStore:
         manifest.admitted = len(admitted)
         manifest.requests = sum(o.requests for o in outcomes)
         manifest.outcomes = list(outcomes) + skipped
+        manifest.job = handle.job
         return manifest
 
     # -- reads (offline) ---------------------------------------------------
@@ -1320,10 +1317,12 @@ class EodBarStore:
             more = f" (+{len(missing) - 5} more)" if len(missing) > 5 else ""
             raise EodBarsUnavailable("; ".join(missing[:5]) + more)
         col = column.lower()
-        frames = []
+        pieces: List[pd.DataFrame] = []
+        # Small symbol chunks, each pivoted at once: ~1,400 symbols x 20 years
+        # never sits in memory as one long table of Python tuples.
         with self._conn() as conn:
-            for i in range(0, len(syms), 400):
-                chunk = syms[i:i + 400]
+            for i in range(0, len(syms), 50):
+                chunk = syms[i:i + 50]
                 sql = (f"SELECT date, symbol, {col} FROM eod_bars WHERE variant = ? AND symbol IN "
                        f"({', '.join('?' * len(chunk))}) AND date <= ?")
                 args: List[Any] = [variant, *chunk, end]
@@ -1332,11 +1331,11 @@ class EodBarStore:
                     args.append(start)
                 rows = conn.execute(sql, args).fetchall()
                 if rows:
-                    frames.append(pd.DataFrame(rows, columns=["date", "symbol", "value"]))
-        if not frames:
+                    long = pd.DataFrame(rows, columns=["date", "symbol", "value"])
+                    pieces.append(long.pivot(index="date", columns="symbol", values="value"))
+        if not pieces:
             return pd.DataFrame()
-        long = pd.concat(frames, ignore_index=True)
-        out = long.pivot(index="date", columns="symbol", values="value")
+        out = pd.concat(pieces, axis=1, join="outer") if len(pieces) > 1 else pieces[0]
         out.index = pd.DatetimeIndex(pd.to_datetime(out.index))
         out.columns.name = None
         present = [s for s in syms if s in out.columns]
@@ -1599,6 +1598,9 @@ class LoadResult:
     served_through: Optional[str]
     manifest: Optional[Manifest]
     passthrough: bool = False
+    #: The ``data.fmp_usage.Job`` (refused, partial or complete); None when
+    #: nothing needed fetching.
+    job: Any = None
 
 
 def load_frames(name: str, symbols: Sequence[str], variant: str, start: str, end: str, *,
@@ -1611,7 +1613,7 @@ def load_frames(name: str, symbols: Sequence[str], variant: str, start: str, end
     admitted job and the same strict fetch, nothing stored."""
     syms = [_sym(s) for s in dict.fromkeys(symbols)]
     now = _now_et()
-    end_eff = _effective_end(end, now)
+    end_eff = effective_end(end, now)
     if not store_enabled():
         return _passthrough(name, syms, variant, start, end_eff, force=force, echo=echo)
     store = get_store()
@@ -1619,6 +1621,7 @@ def load_frames(name: str, symbols: Sequence[str], variant: str, start: str, end
         manifest = store.run_job(name, syms, [variant], start, end_eff, need_ohlc, force=force, now_et=now, echo=echo)
     except EodBarsUnavailable as exc:
         return LoadResult({}, {s: str(exc) for s in syms}, None, None)
+    job = manifest.job
     frames: Dict[str, pd.DataFrame] = {}
     unavailable: Dict[str, str] = {}
     for s in syms:
@@ -1633,25 +1636,32 @@ def load_frames(name: str, symbols: Sequence[str], variant: str, start: str, end
             continue
         if not frame.empty:
             frames[s] = frame
-    return LoadResult(frames, unavailable, end_eff, manifest)
+    return LoadResult(frames, unavailable, end_eff, manifest, job=job)
 
 
 def _passthrough(name: str, syms: Sequence[str], variant: str, start: str, end: str, *, force: bool,
                  echo: Any) -> LoadResult:
-    estimates = [(s, (_n_sessions(start, end) + 1) * ROW_BYTES_ESTIMATE) for s in syms]
+    """``EOD_BAR_STORE_ENABLED`` off: PR 2a's metered pass-through. The whole
+    list must be admitted (a prefix could not be kept without the store), the
+    same strict fetch runs inside the job, and nothing is stored."""
+    estimates = [(s, _estimate_bytes(start, end)) for s in syms]
     try:
-        handle = _admit_job(name, estimates, force=force)
+        handle = _admit_job(name, estimates, force=force, echo=echo)
     except AdmissionRefused as exc:
-        _echo(echo, f"job {name}: refused ({exc.cause}): {exc}")
-        return LoadResult({}, {s: f"refused:{exc.cause}" for s in syms}, None, None, passthrough=True)
+        return LoadResult({}, {s: f"refused:{exc.cause}" for s in syms}, None, None, passthrough=True,
+                          job=exc.job)
+    if len(handle.admitted) < len(syms):
+        handle.close()
+        return LoadResult({}, {s: "not_fetched:not_admitted_prefix" for s in syms}, None, None,
+                          passthrough=True, job=handle.job)
     ctx = _JobContext(job=handle.job, name=name, now_et=_now_et(), end=end, refetch_allowance=0)
     frames: Dict[str, pd.DataFrame] = {}
     unavailable: Dict[str, str] = {}
     stop: Optional[str] = None
     try:
         for s in syms:
-            if stop is not None or s not in set(handle.admitted):
-                unavailable[s] = f"not_fetched:{stop or 'not_admitted_prefix'}"
+            if stop is not None:
+                unavailable[s] = f"not_fetched:{stop}"
                 continue
             try:
                 frame = _fetch_frame(ctx, variant, s, start, end)
@@ -1666,7 +1676,7 @@ def _passthrough(name: str, syms: Sequence[str], variant: str, start: str, end: 
                 frames[s] = frame
     finally:
         handle.close()
-    return LoadResult(frames, unavailable, end, None, passthrough=True)
+    return LoadResult(frames, unavailable, end, None, passthrough=True, job=handle.job)
 
 
 # ---------------------------------------------------------------------------
