@@ -160,6 +160,13 @@ def _fetch(endpoint: str, call: Callable[[], Any], now_fn: Callable[[], datetime
 # Legs
 # ---------------------------------------------------------------------------
 
+#: Newest ``/dividends`` rows the calendar asks for: the window's ex and
+#: payment dates are the latest few rows (two announced, plus a monthly payer's);
+#: a longer ``--days`` window widens it by one row per 25 days.
+_DIVIDENDS_RECENT_ROWS = 8
+_DIVIDENDS_MAX_LIMITED_ROWS = 40  # wider than this, ask for the full history
+
+
 def earnings_leg(symbol: str, today: date, end: date, *,
                  now_fn: Callable[[], datetime] = lambda: datetime.now(timezone.utc)) -> Dict[str, Any]:
     """Next FMP earnings date on/after ``today`` for ``symbol``."""
@@ -212,7 +219,26 @@ def dividends_leg(symbol: str, today: date, end: date, *,
                   now_fn: Callable[[], datetime] = lambda: datetime.now(timezone.utc)) -> Dict[str, Any]:
     """Ex-dividend and payment dates for ``symbol`` falling in ``[today, end]``."""
     source = f"fmp:/{_EP_DIVIDENDS}"
-    as_of, payload, err = _fetch(_EP_DIVIDENDS, lambda: fmp_client.dividends(symbol), now_fn)
+    # The window is [today, today + days] (the newest few rows): ask for 8, not
+    # the full history, unless FMP_DIVIDENDS_RECENT_LIMIT_ENABLED is off.
+    from data.fmp_recent_rows import newest_first
+    from settings import settings
+
+    limit: Optional[int] = None
+    if getattr(settings, "FMP_DIVIDENDS_RECENT_LIMIT_ENABLED", True):
+        limit = max(_DIVIDENDS_RECENT_ROWS, -(-(end - today).days // 25) + 4)
+        if limit >= _DIVIDENDS_MAX_LIMITED_ROWS:
+            limit = None
+
+    def _call() -> Any:
+        payload = fmp_client.dividends(symbol, limit=limit) if limit else fmp_client.dividends(symbol)
+        if limit and isinstance(payload, list) and len(payload) >= limit and newest_first(payload) is False:
+            logger.warning("catalyst_calendar: /dividends for %s with limit=%d is oldest-first; "
+                           "refetching the full history", symbol, limit)
+            payload = fmp_client.dividends(symbol)
+        return payload
+
+    as_of, payload, err = _fetch(_EP_DIVIDENDS, _call, now_fn)
     if err is not None:
         return err
     if not isinstance(payload, list):

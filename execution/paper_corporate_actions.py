@@ -48,6 +48,10 @@ _ET = ZoneInfo("America/New_York")
 
 Fetcher = Callable[[str], Any]
 
+#: Above this many requested rows a ``limit`` buys nothing (a monthly payer's
+#: full history is about 100 rows); the full history is asked for instead.
+_DIVIDENDS_MAX_LIMITED_ROWS = 40
+
 
 @dataclass(frozen=True)
 class SplitEvent:
@@ -171,10 +175,15 @@ def parse_dividends(symbol: str, payload: Any) -> Tuple[Optional[List[DividendEv
     return [out[k] for k in sorted(out)], None
 
 
-def _default_fetch_dividends(symbol: str) -> Any:
+def _default_fetch_dividends(symbol: str, limit: Optional[int] = None) -> Any:
     from data import fmp_client
 
-    return fmp_client.dividends(symbol)
+    return fmp_client.dividends(symbol, limit=limit)
+
+
+# A fetcher that accepts ``limit=`` says so; plain one-argument fakes stay
+# unchanged and are always asked for the full history.
+_default_fetch_dividends.supports_limit = True  # type: ignore[attr-defined]
 
 
 def _default_fetch_splits(symbol: str) -> Any:
@@ -199,6 +208,10 @@ class FetchMemo:
         self._fetchers = {"split": fetch_splits or _default_fetch_splits,
                           "dividend": fetch_dividends or _default_fetch_dividends}
         self._memo: Dict[Tuple[str, str], Tuple[bool, Any]] = {}
+        # Dividends keep the WIDEST payload per symbol: (value, rows requested
+        # or None for the full history, complete). A ledger with an older
+        # anchor widens it at most once; one with a younger anchor reuses it.
+        self._div_memo: Dict[str, Tuple[Any, Optional[int], bool]] = {}
         self._lock = threading.Lock()
         self.calls: Dict[str, int] = {"split": 0, "dividend": 0}
 
@@ -221,8 +234,35 @@ class FetchMemo:
     def splits(self, symbol: str) -> Any:
         return self._get("split", symbol)
 
-    def dividends(self, symbol: str) -> Any:
-        return self._get("dividend", symbol)
+    def dividends(self, symbol: str, limit: Optional[int] = None) -> Any:
+        """The symbol's dividend payload, at least ``limit`` rows wide (``None``
+        = the full history). A fetcher without ``supports_limit`` is always
+        called with the symbol alone and its payload counts as the full
+        history. A failure is memoised for every width and re-raised."""
+        fetcher = self._fetchers["dividend"]
+        if not getattr(fetcher, "supports_limit", False):
+            limit = None
+        key = ("dividend", str(symbol).upper())
+        with self._lock:
+            failed = self._memo.get(key)
+            if failed is not None and not failed[0]:
+                raise failed[1]
+            hit = self._div_memo.get(key[1])
+            if hit is not None:
+                value, got, complete = hit
+                if complete or (limit is not None and got is not None and got >= limit):
+                    return value
+            self.calls["dividend"] += 1
+            try:
+                value = fetcher(symbol, limit=limit) if limit is not None else fetcher(symbol)
+            except Exception as exc:  # noqa: BLE001 -- memoised and re-raised
+                self._memo[key] = (False, exc)
+                raise
+            complete = limit is None or not isinstance(value, list) or len(value) < limit
+            self._div_memo[key[1]] = (value, limit, complete)
+            return value
+
+    dividends.supports_limit = True  # type: ignore[attr-defined]
 
 
 def _fetch(fetcher: Fetcher, symbol: str) -> Tuple[Any, Optional[str]]:
@@ -231,6 +271,72 @@ def _fetch(fetcher: Fetcher, symbol: str) -> Tuple[Any, Optional[str]]:
         return fetcher(symbol), None
     except Exception as exc:  # noqa: BLE001 -- FMPUnavailable and anything else: retry next cycle
         return None, f"{type(exc).__name__}: {exc}"[:200]
+
+
+def _dividends_rows_needed(anchor: datetime, today: str) -> int:
+    """Rows of newest-first dividend history that cover ``[anchor, today]``:
+    one a month at most (25 days per row), four spare for announced future
+    dates and a shifted ex-date, never fewer than six."""
+    try:
+        days = max(0, (date.fromisoformat(today) - anchor.date()).days)
+    except (TypeError, ValueError):
+        return _DIVIDENDS_MAX_LIMITED_ROWS
+    return max(6, math.ceil(days / 25) + 4)
+
+
+def _dividends_cover_window(store: Any, payload: Any, n: int, anchor: datetime) -> Optional[bool]:
+    """Whether a payload fetched with ``limit=n`` holds every row the loop can
+    use. ``True``: a short page (FMP returned its whole history) or a
+    newest-first page whose oldest ex-date is at or before the anchor (older
+    rows are ignored anyway). ``False``: a full page that stops short of the
+    anchor. ``None``: the page is oldest-first, so the newest rows are missing
+    and widening cannot help (only the full history will)."""
+    from data.fmp_recent_rows import newest_first
+
+    if not isinstance(payload, list) or len(payload) < n:
+        return True  # complete, or malformed (parse_dividends reports it)
+    order = newest_first(payload)
+    if order is False:
+        return None
+    dated = [ex for ex in (_iso_date(r.get("date")) for r in payload if isinstance(r, dict)) if ex]
+    if not dated:
+        return False
+    return store.ex_date_start_utc(min(dated)) <= anchor
+
+
+def _fetch_dividends_covering(store: Any, fetcher: Fetcher, sym: str, anchor: datetime,
+                              today: str) -> Tuple[Any, Optional[str]]:
+    """``(payload, None)`` or ``(None, reason)``: the dividend history asked for
+    only as far back as the position needs (FMP PR 6).
+
+    The loop reads only ex-dates after the symbol's earliest booked entry, so a
+    held-40-days position needs about six newest rows, not about 95. A page is
+    accepted only when it covers the window; otherwise the width doubles once
+    and then the full history is requested, so a short page can never lose an
+    ex-date. Exactly-once booking is untouched (the applied-marker and anchor
+    filters run on whatever rows arrive). Off, or for a fetcher without
+    ``supports_limit``: the single full-history call as before."""
+    from settings import settings
+
+    if not (getattr(fetcher, "supports_limit", False)
+            and getattr(settings, "FMP_DIVIDENDS_RECENT_LIMIT_ENABLED", True)):
+        return _fetch(fetcher, sym)
+    n = _dividends_rows_needed(anchor, today)
+    for width in (n, n * 2):
+        if width >= _DIVIDENDS_MAX_LIMITED_ROWS:
+            break
+        payload, err = _fetch(lambda s, _w=width: fetcher(s, limit=_w), sym)
+        if err is not None:
+            return None, err
+        covered = _dividends_cover_window(store, payload, width, anchor)
+        if covered:
+            return payload, None
+        if covered is None:
+            logger.warning(
+                "Paper corporate actions: FMP /dividends for %s with limit=%d is oldest-first; "
+                "fetching the full history instead.", sym, width)
+            break
+    return _fetch(fetcher, sym)
 
 
 def _apply_splits_for_symbol(store: Any, sym: str, anchor: datetime, today: str,
@@ -367,7 +473,7 @@ def _process_symbol(store: Any, sym: str, anchor: datetime, today: str, is_held:
         fetched["split"].append(sym)
     # 2. Dividends.
     if is_held and not divs_checked:
-        payload, err = _fetch(fetch_dividends, sym)
+        payload, err = _fetch_dividends_covering(store, fetch_dividends, sym, anchor, today)
         divs: Optional[List[DividendEvent]] = None
         if err is None:
             divs, err = parse_dividends(sym, payload)
