@@ -1365,7 +1365,9 @@ SECTION_HELP: Dict[str, Union[str, Callable[[], str]]] = {
     "robinhood_execution.intent_status": (
         "Per-intent status derived by cross-referencing the queue against the "
         "agent's receipts log (`output/execution_receipts.jsonl`), matched by "
-        "symbol + side. **queued** = waiting; **blocked** = the pre-trade risk "
+        "symbol + side and then by the order's client_order_id when the receipt "
+        "carries one, else only receipts written since this queue was generated "
+        "(an older receipt belongs to an earlier queue). **queued** = waiting; **blocked** = the pre-trade risk "
         "gate refused it (reasons shown); **previewed** = the agent ran a "
         "review-only preview; **skipped** = the operator declined it; "
         "**placed** = a real order was submitted. This panel only reads these "
@@ -1374,7 +1376,8 @@ SECTION_HELP: Dict[str, Union[str, Callable[[], str]]] = {
     "robinhood_execution.reconciliation": (
         "Cross-check of the append-only placement ledger "
         "(`output/execution_placed.jsonl`) against `placed` receipts, matched by "
-        "symbol + side. A non-zero 'Unmatched' count means the ledger recorded a "
+        "symbol + side (and client_order_id when both carry one); each receipt "
+        "confirms at most one ledger entry. A non-zero 'Unmatched' count means the ledger recorded a "
         "placement the receipts log doesn't confirm — investigate before the next "
         "run. The ledger is tolerated as absent (no placements yet)."
     ),
@@ -1625,7 +1628,8 @@ METRIC_HELP: Dict[str, Union[str, Callable[[], str]]] = {
     ),
     "robinhood_execution.matched": (
         "Placement-ledger entries that have a corresponding `placed` receipt "
-        "(matched by symbol + side).  A healthy run has matched == placed."
+        "(matched by symbol + side, and client_order_id when both carry one; "
+        "each receipt confirms at most one entry).  A healthy run has matched == placed."
     ),
     "robinhood_execution.unmatched": (
         "Placement-ledger entries with NO matching `placed` receipt — a possible "

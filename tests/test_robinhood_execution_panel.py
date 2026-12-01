@@ -705,6 +705,89 @@ class TestBuildReconciliationSummary:
         assert len(summary.unmatched) == 1
 
 
+class TestSweepReceiptMatching:
+    """sw301 (docs/known_issues/sweep_safety_gate_fixes_2026_11.md): receipts
+    were matched by symbol + side only, so an old ``placed`` receipt marked a
+    new queued intent placed, and one receipt confirmed any number of ledger
+    placements."""
+
+    QUEUE_TS = "2026-11-30T15:00:00+00:00"
+
+    def test_old_placed_receipt_does_not_mark_a_new_intent_placed(self):
+        intent = _make_intent(symbol="AAPL", side="buy", allow_place=True, client_order_id="new")
+        receipts = [{"ts": "2026-11-29T15:00:00+00:00", "symbol": "AAPL", "side": "buy",
+                     "action": "placed", "mcp_order_id": "old"}]
+        status = derive_intent_status(intent, receipts, queue_generated_at=self.QUEUE_TS)
+        assert status.status == STATUS_QUEUED
+
+    def test_receipt_written_after_the_queue_still_matches(self):
+        intent = _make_intent(symbol="AAPL", side="buy", allow_place=True)
+        receipts = [{"ts": "2026-11-30T15:05:00+00:00", "symbol": "AAPL", "side": "buy",
+                     "action": "placed", "mcp_order_id": "o1"}]
+        status = derive_intent_status(intent, receipts, queue_generated_at=self.QUEUE_TS)
+        assert status.status == STATUS_PLACED
+
+    def test_receipt_with_a_different_client_order_id_never_matches(self):
+        intent = _make_intent(symbol="AAPL", side="buy", allow_place=True, client_order_id="c-new")
+        receipts = [{"ts": "2026-11-30T15:05:00+00:00", "symbol": "AAPL", "side": "buy",
+                     "action": "placed", "client_order_id": "c-old"}]
+        assert derive_intent_status(intent, receipts, queue_generated_at=self.QUEUE_TS).status \
+            == STATUS_QUEUED
+        # The same id matches even when its ts predates the queue.
+        receipts[0]["client_order_id"] = "c-new"
+        receipts[0]["ts"] = "2026-11-29T00:00:00+00:00"
+        assert derive_intent_status(intent, receipts, queue_generated_at=self.QUEUE_TS).status \
+            == STATUS_PLACED
+
+    def test_unparsable_queue_time_or_receipt_time_matches_nothing_time_only(self):
+        intent = _make_intent(symbol="AAPL", side="buy", allow_place=True)
+        receipts = [{"symbol": "AAPL", "side": "buy", "action": "placed"}]
+        assert derive_intent_status(intent, receipts, queue_generated_at=self.QUEUE_TS).status \
+            == STATUS_QUEUED
+        receipts[0]["ts"] = "2026-11-30T16:00:00+00:00"
+        assert derive_intent_status(intent, receipts, queue_generated_at="not-a-time").status \
+            == STATUS_QUEUED
+
+    def test_one_placed_receipt_confirms_one_ledger_entry(self):
+        ledger = [
+            {"ts": "t1", "symbol": "AAPL", "side": "buy"},
+            {"ts": "t2", "symbol": "AAPL", "side": "buy"},
+        ]
+        receipts = [{"symbol": "AAPL", "side": "buy", "action": "placed"}]
+        summary = build_reconciliation_summary(ledger, receipts)
+        assert len(summary.matched) == 1
+        assert len(summary.unmatched) == 1
+
+    def test_id_matched_entry_keeps_its_receipt(self):
+        """An id-less entry must not take the receipt an id-matched entry needs."""
+        ledger = [
+            {"symbol": "AAPL", "side": "buy"},
+            {"symbol": "AAPL", "side": "buy", "client_order_id": "c1"},
+        ]
+        receipts = [{"symbol": "AAPL", "side": "buy", "action": "placed", "client_order_id": "c1"}]
+        summary = build_reconciliation_summary(ledger, receipts)
+        assert summary.matched == [ledger[1]]
+        assert summary.unmatched == [ledger[0]]
+
+    def test_exact_id_matches_are_claimed_before_id_less_receipts(self):
+        """Review follow-up: an id'd entry whose receipt carries a DIFFERENT
+        id took the first same symbol+side receipt, an id-less one, and left
+        the id'd receipt another entry needed -- a false "unmatched". Every
+        exact-id match is now taken first."""
+        ledger = [
+            {"symbol": "AAPL", "side": "buy", "client_order_id": "c1"},
+            {"symbol": "AAPL", "side": "buy", "client_order_id": "c2"},
+        ]
+        receipts = [
+            {"symbol": "AAPL", "side": "buy", "action": "placed"},
+            {"symbol": "AAPL", "side": "buy", "action": "placed", "client_order_id": "c1"},
+        ]
+        summary = build_reconciliation_summary(ledger, receipts)
+        # c1 takes its own receipt; c2 (no receipt of its own) takes the id-less one.
+        assert summary.unmatched == []
+        assert summary.matched == ledger
+
+
 # ---------------------------------------------------------------------------
 # Help-content keys for the new sections/metrics
 # ---------------------------------------------------------------------------

@@ -107,26 +107,43 @@ class TestDividendYieldBoundsMirror:
 # ---------------------------------------------------------------------------
 
 class TestMacroDataNullabilityMirror:
+    def test_none_inflation_is_coerced_never_propagates(self):
+        """inflation_rate is not a kill-switch / regime input; a None still
+        becomes a defined 0.0 there (never a raw None)."""
+        dto = MacroEconomicDTO(yield_curve_10y_2y=0.5, high_yield_oas=2.0, inflation_rate=None)
+        assert dto.inflation == 0.0
+        assert dto.data_unavailable is False
+
     @pytest.mark.parametrize("field_kwarg,dto_attr", [
         ("yield_curve_10y_2y", "yield_curve"),
         ("high_yield_oas", "credit_spread"),
-        ("inflation_rate", "inflation"),
         ("vix_value", "vix"),
     ])
-    def test_none_input_is_safely_coerced_never_propagates(self, field_kwarg, dto_attr):
-        """These four fields all route through BaseDTO._to_float(value,
-        default=0.0), so a None upstream value (e.g. a FRED series
-        temporarily unavailable) never reaches market_regime/killSwitch as
-        a raw None -- it becomes a defined, if conservative, 0.0."""
+    @pytest.mark.parametrize("missing", [None, float("nan"), float("inf"), "N/A", "garbage"])
+    def test_missing_kill_switch_input_fails_closed(self, field_kwarg, dto_attr, missing):
+        """sw061 (docs/known_issues/sweep_safety_gate_fixes_2026_11.md): these
+        three used to coerce None to a benign 0.0 and pass NaN through, so a
+        NaN VIX made ``vix > 30`` False and the kill switch failed OPEN. A
+        missing or non-finite reading is now NaN (never a fabricated 0.0) and
+        sets data_unavailable, like the Sahm reading below."""
         kwargs = {
             "yield_curve_10y_2y": 0.5, "high_yield_oas": 2.0, "inflation_rate": 2.0,
         }
-        kwargs[field_kwarg] = None
+        kwargs[field_kwarg] = missing
         dto = MacroEconomicDTO(**kwargs)
-        value = getattr(dto, dto_attr)
-        assert value is not None
-        assert not math.isnan(value)
-        assert value == 0.0
+        assert math.isnan(getattr(dto, dto_attr))
+        assert dto.data_unavailable is True
+        assert dto.market_regime == "RECESSION"
+        assert dto.killSwitch is True
+
+    def test_omitted_vix_keeps_its_default_and_stays_measured(self):
+        """An omitted vix_value keeps the constructor's 15.0 default (callers
+        that build a DTO without VIX are unchanged); only an explicit
+        missing value fails closed."""
+        dto = MacroEconomicDTO(yield_curve_10y_2y=0.5, high_yield_oas=2.0, inflation_rate=2.0)
+        assert dto.vix == 15.0
+        assert dto.data_unavailable is False
+        assert dto.killSwitch is False
 
     @pytest.mark.parametrize("missing", [None, float("nan"), float("inf"), "N/A", "garbage"])
     def test_missing_sahm_rule_indicator_fails_closed_without_raising(self, missing):

@@ -1054,7 +1054,8 @@ def test_global_kill_switch_still_blocks_sleeves(paper_env, monkeypatch):
 # skip set is pinned in tests/test_paper_pipeline_regime_skip.py).
 _RISK_SKIP_ALLOWED_FILES = frozenset({
     "execution/forward_test_sleeves.py",
-    # Paper-lab sleeves skip the same two regime vetoes (sleeve_risk_skip): the
+    # Paper-lab sleeves skip the same two regime vetoes (sleeve_risk_skip_keeping_missing_macro;
+    # the macro check stays when the macro data is missing): the
     # lab's backtests are not regime-gated, so the paper arm trades the same
     # rule as its read. Lab ledger only; never main_pipeline or real money.
     "execution/lab_sleeves.py",
@@ -1128,3 +1129,70 @@ def test_cycle_abandoned_during_the_pre_submit_session_read_places_nothing(paper
     orders = [o for s in report.sleeves for o in s.get("orders", [])]
     assert orders and all(o["status"] == "skipped" for o in orders)
     assert all(o["error"] == "cycle abandoned" for o in orders)
+
+
+# ---------------------------------------------------------------------------
+# sw111: the macro carve-out helper the module and lab sleeves use
+# ---------------------------------------------------------------------------
+
+class TestSleeveRiskSkipKeepingMissingMacro:
+    def _dto(self, unavailable):
+        from types import SimpleNamespace
+
+        return SimpleNamespace(data_unavailable=unavailable)
+
+    def test_measured_macro_skips_both_regime_vetoes(self, monkeypatch):
+        monkeypatch.setattr(settings, "FORWARD_TEST_SKIP_REGIME_GATES", True, raising=False)
+        assert fwd.sleeve_risk_skip_keeping_missing_macro(self._dto(False)) == \
+            frozenset({"hmm_regime", "macro_kill_switch"})
+        assert fwd.sleeve_risk_skip_keeping_missing_macro(None) == \
+            frozenset({"hmm_regime", "macro_kill_switch"})
+
+    def test_unavailable_macro_keeps_the_macro_check(self, monkeypatch):
+        monkeypatch.setattr(settings, "FORWARD_TEST_SKIP_REGIME_GATES", True, raising=False)
+        assert fwd.sleeve_risk_skip_keeping_missing_macro(self._dto(True)) == \
+            frozenset({"hmm_regime"})
+
+    def test_unreadable_macro_counts_as_unavailable(self, monkeypatch):
+        monkeypatch.setattr(settings, "FORWARD_TEST_SKIP_REGIME_GATES", True, raising=False)
+
+        class Boom:
+            @property
+            def data_unavailable(self):
+                raise RuntimeError("bad dto")
+
+        assert fwd.sleeve_risk_skip_keeping_missing_macro(Boom()) == frozenset({"hmm_regime"})
+
+    def test_flag_off_skips_nothing(self, monkeypatch):
+        monkeypatch.setattr(settings, "FORWARD_TEST_SKIP_REGIME_GATES", False, raising=False)
+        assert fwd.sleeve_risk_skip_keeping_missing_macro(self._dto(True)) == frozenset()
+        assert fwd.sleeve_risk_skip_keeping_missing_macro(self._dto(False)) == frozenset()
+
+    def test_plain_sleeve_risk_skip_is_unchanged(self, monkeypatch):
+        """The plain helper still names both regime vetoes; the forward-test
+        sleeves no longer use it directly (see the next test)."""
+        monkeypatch.setattr(settings, "FORWARD_TEST_SKIP_REGIME_GATES", True, raising=False)
+        assert fwd.sleeve_risk_skip() == frozenset({"hmm_regime", "macro_kill_switch"})
+
+
+def test_forward_test_sleeves_refuse_buys_while_macro_data_is_unavailable(paper_env, monkeypatch):
+    """Missing macro DATA is a fail-closed case, not a regime veto (CONSTRAINT
+    #6): the SPY forward-test sleeves keep ``macro_kill_switch`` on then, and
+    no BUY fills. (Before this change they skipped it and traded anyway.)"""
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(settings, "MACRO_REGIME_GATE_ENABLED", True, raising=False)
+    monkeypatch.setattr(settings, "FORWARD_TEST_SKIP_REGIME_GATES", True, raising=False)
+    exp = _expected_orders()
+    buyers = [sid for sid, e in exp.items() if e > 0]
+    assert buyers
+    broker = _FakeBroker()
+    macro = SimpleNamespace(killSwitch=True, data_unavailable=True, market_regime="RISK OFF",
+                            hmm_risk_on_probability=None, vix=20.0)
+    report = _run_with(broker, macro)
+    assert report.ran, report.reason
+    assert report.skipped_risk_checks == ["hmm_regime"]
+    for sid in buyers:
+        row = next(s for s in report.sleeves if s["strategy_id"] == sid)
+        assert all(o["status"] != "filled" for o in row["orders"] if o["side"] == "buy"), row
+    assert not [p for p in broker.store.get_open_positions() if p.qty > 0]

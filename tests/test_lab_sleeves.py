@@ -589,3 +589,38 @@ def test_lab_preview_with_an_unpriced_holding_writes_no_start_of_day(lab, monkey
     rep = run(lab, now=datetime(2027, 1, 2, 15, tzinfo=timezone.utc), broker=broker, preview=True)
     assert rep.ran and broker.orders == []
     assert _lab_sod(lab) is None
+
+
+# ---------------------------------------------------------------------------
+# sw111: missing macro data keeps the macro kill switch on for lab orders
+# ---------------------------------------------------------------------------
+
+def _unavailable_macro():
+    from dto_models import MacroEconomicDTO
+
+    nan = float("nan")
+    return MacroEconomicDTO(yield_curve_10y_2y=nan, high_yield_oas=nan, inflation_rate=nan,
+                            vix_value=nan, sahm_rule_indicator=nan, data_unavailable=True)
+
+
+def test_missing_macro_data_keeps_the_macro_check_and_blocks_lab_buys(lab, monkeypatch):
+    """The regime-veto skip used to drop macro_kill_switch even when the macro
+    data was missing, so lab BUYs went through a missing-data fail-closed
+    that main_pipeline and the rule-arm sleeves keep."""
+    monkeypatch.setattr(settings, "MACRO_REGIME_GATE_ENABLED", True, raising=False)
+    run(lab, macro_dto=_unavailable_macro())
+    assert held(lab["broker"], LOSERS) == {}
+    assert held(lab["broker"], EW) == {}
+
+
+def test_measured_macro_still_skips_the_regime_veto_for_lab_buys(lab, monkeypatch):
+    from dto_models import MacroEconomicDTO
+
+    monkeypatch.setattr(settings, "MACRO_REGIME_GATE_ENABLED", True, raising=False)
+    # Measured and in a kill-switch state (VIX 40): the paper regime skip
+    # still lets the lab trade, exactly as before.
+    stressed = MacroEconomicDTO(yield_curve_10y_2y=0.5, high_yield_oas=3.5, inflation_rate=2.0,
+                                vix_value=40.0, sahm_rule_indicator=0.0)
+    assert stressed.killSwitch and not stressed.data_unavailable
+    run(lab, macro_dto=stressed)
+    assert held(lab["broker"], LOSERS) == {"AAA": 25.0, "BBB": 50.0}

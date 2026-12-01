@@ -110,8 +110,9 @@ function SignalGenerationSection({
  * write in the whole settings surface" (settings_keysets.py) -- and any mode
  * other than "advisory" also writes DRY_RUN. Both are
  * `settings_keysets.DANGEROUS_KEYS` fields (PAPER_TRADING, also written for
- * non-advisory modes, is NOT -- it's the platform-wide paper/live posture
- * flag, not a quarantine, and deliberately left unhardened here), and the backend now rejects this write (422, nothing
+ * non-advisory modes, joined DANGEROUS_KEYS in the 2026-11 safety sweep, but
+ * this endpoint covers it with the DRY_RUN confirmation of the same mode
+ * change rather than a third typed field), and the backend now rejects this write (422, nothing
  * written) unless every one of them is echoed back in `confirm` -- the SAME
  * contract `PUT /settings/tunables` enforces for ADVISORY_ONLY/DRY_RUN via
  * its own `DangerousConfirmDialog` (GenericSettingsEditor.tsx). This helper

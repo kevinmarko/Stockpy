@@ -1713,7 +1713,13 @@ async def post_data_sync() -> Dict[str, Any]:
     echoing the request/computed value rather than the stale settings
     singleton)."""
     try:
-        snapshot = await asyncio.to_thread(fetch_account_snapshot, force=False)
+        # allow_live_fetch=False: this sync reads the cached snapshot only and
+        # never starts a Robinhood device-approval login, even with
+        # ROBINHOOD_AUTO_REFRESH_ENABLED on (sw152). A fresh login is
+        # POST /brokerage/refresh's job.
+        snapshot = await asyncio.to_thread(
+            fetch_account_snapshot, force=False, allow_live_fetch=False,
+        )
     except Exception as exc:  # noqa: BLE001
         logger.warning("data_api: account snapshot unavailable for sync: %s", exc)
         snapshot = None

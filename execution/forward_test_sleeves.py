@@ -37,9 +37,11 @@ Gates
     ``macro_kill_switch``) while ``FORWARD_TEST_SKIP_REGIME_GATES`` is on:
     no sleeve's backtest has one (operator, 2026-11-23). The global kill
     switch, daily-loss limit, market hours and order rate still apply.
-    Skipping ``macro_kill_switch`` also skips its missing-FRED fail-closed
-    block; sleeves read SPY closes only, so it has nothing to protect. The
-    pipeline step checks the synthetic /
+    The sleeves skip the macro *regime veto* only
+    (``sleeve_risk_skip_keeping_missing_macro``): missing macro *data*
+    (``MacroEconomicDTO.data_unavailable``) keeps ``macro_kill_switch`` on and
+    refuses BUYs, a fail-closed case (CONSTRAINT #6) like every other paper
+    family. The pipeline step checks the synthetic /
     abandoned-cycle gate. NaN exposure (too little history, no position on the
     last bar) means no trade, never a guess (CONSTRAINT #4). One failing sleeve
     never stops the others (CONSTRAINT #6).
@@ -102,6 +104,29 @@ def sleeve_risk_skip() -> frozenset:
     if bool(getattr(settings, "FORWARD_TEST_SKIP_REGIME_GATES", True)):
         return SLEEVE_SKIPPED_RISK_CHECKS
     return frozenset()
+
+
+def sleeve_risk_skip_keeping_missing_macro(macro_dto: Any) -> frozenset:
+    """:func:`sleeve_risk_skip`, except that ``macro_kill_switch`` stays ON
+    when the cycle's macro data is unavailable
+    (``MacroEconomicDTO.data_unavailable``): that block is a missing-data
+    fail-closed, not a regime veto (CONSTRAINT #6), the same carve-out
+    main_pipeline (``main_orchestrator._paper_regime_skip``) and the rule-arm
+    sleeves (``rule_arm_sleeves.regime_risk_skip``) already make. Used by the
+    forward-test, module and lab sleeves (sw111): they may skip the macro
+    regime veto, but missing macro data is a fail-closed case. An unreadable DTO
+    counts as unavailable; no DTO at all does not (the risk gate's own
+    macro check already passes on ``macro=None``)."""
+    skip = sleeve_risk_skip()
+    if "macro_kill_switch" not in skip:
+        return skip
+    try:
+        unavailable = getattr(macro_dto, "data_unavailable", False) is True
+    except Exception:  # noqa: BLE001 -- unreadable: treat as unavailable (fail closed)
+        unavailable = True
+    if unavailable:
+        return frozenset(skip - {"macro_kill_switch"})
+    return skip
 
 #: Cash kept back per $1 of a sleeve short's market value, on top of the $1
 #: that buys it back: room for the cover's commission and for SPY moving
@@ -759,7 +784,7 @@ async def run_forward_tests(
             is_premium_sell_strategy=False,
             paper_session=ext,
         )
-        risk_skip = sleeve_risk_skip()
+        risk_skip = sleeve_risk_skip_keeping_missing_macro(macro_dto)
         report.skipped_risk_checks = sorted(risk_skip)
         if risk_skip:
             logger.info("forward test: sleeve orders skip the risk checks %s "

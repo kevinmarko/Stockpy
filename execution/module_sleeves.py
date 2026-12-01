@@ -66,7 +66,10 @@ Gates
     ``ADVISORY_ONLY`` off, ``resolve_broker_backend()`` (None when going live:
     nothing is placed), regular US hours, then OrderManager + kill switch +
     PreTradeRiskGate per order, minus the regime vetoes while
-    ``FORWARD_TEST_SKIP_REGIME_GATES`` is on (``sleeve_risk_skip()``). Orders
+    ``FORWARD_TEST_SKIP_REGIME_GATES`` is on
+    (``sleeve_risk_skip_keeping_missing_macro``: the macro check stays on
+    when the cycle's macro data is unavailable, a missing-data fail-closed
+    rather than a regime veto, as for main_pipeline). Orders
     are paced under ``MAX_ORDER_RATE_PER_MIN`` (``RateWindowPacer``) and each
     is judged at its own submission time. The pipeline step checks the
     synthetic / abandoned-cycle gate. One failing order never stops the
@@ -108,7 +111,7 @@ from execution.forward_test_sleeves import (
     apply_gross_cap,
     sleeve_equity,
     sleeve_income_by_strategy,
-    sleeve_risk_skip,
+    sleeve_risk_skip_keeping_missing_macro,
     sleeve_short_reserve,
 )
 from execution.module_sleeve_ids import (
@@ -812,7 +815,8 @@ async def run_module_sleeves(
 
         start_of_day_equity = await asyncio.to_thread(_record_sod)
 
-        risk_skip = sleeve_risk_skip()
+        # Missing macro data keeps the macro check on (sw111).
+        risk_skip = sleeve_risk_skip_keeping_missing_macro(macro_dto)
         report.skipped_risk_checks = sorted(risk_skip)
         om = OrderManager(broker, dry_run=dry_run, risk_gate=PreTradeRiskGate(),
                           risk_skip=risk_skip)

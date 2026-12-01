@@ -757,8 +757,10 @@ class ExecutionModeUpdateRequest(BaseModel):
     must appear here mapped to ITS OWN NAME, e.g. ``{"ADVISORY_ONLY":
     "ADVISORY_ONLY"}`` — see ``_require_dangerous_confirmation``. Absent or
     wrong -> 422, and nothing is written. ``PAPER_TRADING`` (also written when
-    ``mode != "advisory"``) is NOT a ``DANGEROUS_KEYS`` member and needs no
-    confirmation."""
+    ``mode != "advisory"``) joined ``DANGEROUS_KEYS`` in the 2026-11 safety
+    sweep (sw001), but this endpoint keeps its existing confirmation set: the
+    mode change it belongs to is already typed-confirmed through
+    ``ADVISORY_ONLY``/``DRY_RUN`` (see ``update_execution_mode``)."""
     mode: Literal["live", "paper", "simulation", "advisory"]
     advisory_only: bool
     confirm: Dict[str, str] = Field(default_factory=dict, max_length=8)
@@ -3755,8 +3757,15 @@ def set_llm_setting(body: LlmSettingUpdateRequest) -> Dict[str, Any]:
     ``provider_selector_setting`` (str value) from ``GET /llm/status``'s
     ``capabilities`` rows — validated via
     ``ai_control_center.validate_toggle_write`` (CONSTRAINT #3: a secret key
-    is refused with 403, as is any key outside ``shared.env_io.ALLOWED_KEYS``)
-    before ``env_io.write_setting`` performs the actual (re-validated) write.
+    is refused with 403, as is any key outside ``shared.env_io.ALLOWED_KEYS``,
+    any key outside ``ai_control_center.LIVE_PATCHABLE_KEYS`` and any
+    ``settings_keysets.DANGEROUS_KEYS`` member -- this endpoint has no typed
+    confirmation, so ``ADVISORY_ONLY``/``DRY_RUN``/``ROBINHOOD_EXECUTION_MODE``
+    and the like are written only through their own editors; sw149 in
+    docs/known_issues/sweep_safety_gate_fixes_2026_11.md) before
+    ``env_io.write_setting`` performs the actual (re-validated) write. Every
+    accepted key is therefore live-patched; the ``next_daemon_restart``
+    branch below is kept only as a defensive fallback.
 
     Unlike ``PUT /strategy/modules`` (a multi-key sizing/signal-weight write
     where the "next restart" caveat is real — those values ARE captured into
@@ -4642,13 +4651,15 @@ def update_execution_mode(body: ExecutionModeUpdateRequest) -> Dict[str, Any]:
     with zero confirmation of any kind while ``PUT /settings/tunables``
     required one for the very same fields. The check runs, and raises 422,
     BEFORE any write -- a rejected call writes nothing, not even the
-    confirmed subset. ``PAPER_TRADING`` is written (see ``written`` below) but
-    NOT in ``settings_keysets.DANGEROUS_KEYS`` and so requires no
-    confirmation -- a paper-vs-live selector (paper = the pipeline trades
-    the FMP paper ledger; live = the pipeline places no orders at all, since
-    Alpaca was removed 2026-09-30), not a broker-agnostic quarantine like
-    ``ADVISORY_ONLY``/``DRY_RUN``, and
-    deliberately not hardened further here (operator decision, 2026-08-04).
+    confirmed subset. ``PAPER_TRADING`` is written (see ``written`` below)
+    and has been a ``settings_keysets.DANGEROUS_KEYS`` member since the
+    2026-11 safety sweep (sw001), which makes the generic settings editors
+    ask for it; this endpoint keeps its own, older confirmation set
+    (``ADVISORY_ONLY``, plus ``DRY_RUN`` for any non-advisory mode), because
+    every mode that writes ``PAPER_TRADING`` is already typed-confirmed
+    through ``DRY_RUN`` -- one atomic mode change, one confirmation (operator
+    decision 2026-08-04 not to harden it further here; revisit before going
+    live).
 
     After the ``.env`` write, every written key is ALSO written to the
     runtime-flags store (``_apply_execution_mode_to_store``), because a stored
@@ -5354,9 +5365,10 @@ def _validate_and_write_payload(
     name contract independently, via its own ``_require_dangerous_
     confirmation`` (below) rather than routing through this one — a
     single-purpose atomic action doesn't fit this function's per-key,
-    partial-success ``values``/``rejected`` shape. ``PAPER_TRADING`` is
-    written there but is NOT a ``DANGEROUS_KEYS`` member and needs no
-    confirmation on either path.
+    partial-success ``values``/``rejected`` shape. ``PAPER_TRADING`` became a
+    ``DANGEROUS_KEYS`` member in the 2026-11 safety sweep (sw001), so it needs
+    confirmation here; the execution-mode endpoint covers it with the
+    ``DRY_RUN`` confirmation of the same mode change.
 
     **2. Live apply.** Every accepted key is still written to ``.env`` exactly
     as before (durable across restarts, unchanged). Additionally, a key the

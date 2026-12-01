@@ -214,7 +214,10 @@ reads a gated execution queue the pipeline writes.
   risk context) → `ModuleSleeveStep` (each registered signal module, plus a seeded random
   control, holds its top-`MODULE_SLEEVE_TOP_K` names by raw module score as sleeve `"module/<name>"`,
   picked once per ET session from the cycle's scores, same gates and isolation as the forward-test
-  sleeves: `execution/module_sleeves.py`) → `RuleArmSleeveStep` (paper sleeves for the S3 arms
+  sleeves, i.e. the sleeve risk skip that drops the regime vetoes but keeps `macro_kill_switch` on
+  while macro data is unavailable, so a BUY is refused then
+  (`sleeve_risk_skip_keeping_missing_macro`; the forward-test, module and lab sleeves all use it):
+  `execution/module_sleeves.py`) → `RuleArmSleeveStep` (paper sleeves for the S3 arms
   that change an entry rule, `rulearm/<study>/<arm>`, after the other sleeves have claimed their
   cash, same gates and isolation: `execution/rule_arm_sleeves.py`) → `LabSleeveStep` (the paper
   lab's eligible arms, `lab/<group>/<arm>`, from `PAPER_LAB_START_DATE` 2026-12-01, toward the target
