@@ -3438,6 +3438,11 @@ def post_agentic_watch(body: WatchRequest) -> Dict[str, Any]:
             detail={"error": exc.tag, "message": redact_line(str(exc))},
         )
 
+    # A name the discovery auto-watch added is the operator's from now on.
+    from pilots.discovery_watchlist_sync import release
+
+    release([body.symbol])
+
     already = bool(result.already_present) and not result.added
     return {
         "symbol": body.symbol.strip().upper(),

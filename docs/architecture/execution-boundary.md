@@ -113,6 +113,15 @@ explicit actions: (a) adding it to `WATCHLIST` / `watchlist.txt`, (b) it
 already being held, or (c) it surfacing from an operator-run Robinhood broker
 scan via the agentic-discovery skill.
 
+**Since 2026-12-01 (operator instruction)** a scan candidate no longer needs a
+per-symbol action to stay in the universe: `DiscoveryWatchlistStep`
+(`pilots/discovery_watchlist_sync.py`, `DISCOVERY_AUTO_WATCH_ENABLED`, default
+on) appends every candidate of each new scan file, `SELL` and `HOLD` included,
+to `watchlist.txt`, and removes only names it added (a week of `SELL`, or
+rotation past the 400-active limit). The scan itself is still the only source:
+browsing the screener or Quick Trade still cannot put a symbol there. Rules and
+how to turn it off: `docs/RUNBOOK.md` §3.36.
+
 ## 3. Other automated-execution surfaces
 
 **[Traced against live code.]** `desktop/daemon_runtime.py::_timer_loop()`

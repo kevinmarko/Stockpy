@@ -229,10 +229,13 @@ or has no parseable `generated_at`, so always write `generated_at`.
   0.0, not a copied score from a similar symbol.
 - **Overwrite, don't merge, `<OUTPUT_DIR>/scan_candidates.json`.** Each run is a fresh
   snapshot; stale candidates from a prior run should not linger silently.
-- **Only add symbols to the tracked universe when the operator names them.**
-  A high score or `BUY` action is never sufficient justification on its own —
-  discovering and scoring a candidate is not the same as watching it. Step 7
-  only acts on symbols the operator explicitly named in this conversation.
+- **This skill adds symbols to the tracked universe only when the operator names
+  them.** A high score or `BUY` action is never sufficient justification on its
+  own, and step 7 only acts on symbols the operator explicitly named in this
+  conversation. Separately, the daemon's auto-watch
+  (`DISCOVERY_AUTO_WATCH_ENABLED`, `docs/RUNBOOK.md` §3.36) adds every candidate
+  of the file this skill writes to `watchlist.txt`; say so when you report, and
+  don't also append them yourself.
 - **Respect `AGENTIC_MAX_CANDIDATES`.** Don't write an unbounded candidate list.
 - **Don't confuse this skill with `skills/discovery_skill.py`.** That Python
   module (its `run_scan` is not the Robinhood scanner) only re-ranks symbols

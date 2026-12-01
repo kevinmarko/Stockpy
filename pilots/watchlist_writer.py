@@ -32,8 +32,12 @@ from __future__ import annotations
 
 import json
 import logging
-from settings import settings
+import os
 import re
+import shutil
+import tempfile
+import threading
+from settings import settings
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -48,6 +52,7 @@ __all__ = [
     "WatchlistAppendResult",
     "append_symbols",
     "remove_symbols",
+    "is_valid_symbol",
     "record_fetch_failures",
     "DEFAULT_WATCHLIST_PATH",
 ]
@@ -61,6 +66,11 @@ DEFAULT_WATCHLIST_PATH = Path("watchlist.txt")
 # universe builder trusts, so a malformed token is rejected, never sanitized
 # into something plausible (CONSTRAINT #4).
 _SYMBOL_RE = re.compile(r"^[A-Z]{1,6}([.\-][A-Z]{1,4})?$")
+
+
+# One process writes this file from two threads (the Pilots API's Watch action
+# and the daemon's discovery auto-watch step).
+_WRITE_LOCK = threading.Lock()
 
 
 class WatchlistWriteError(Exception):
@@ -95,6 +105,11 @@ def _normalize(symbol: str) -> str:
     return str(symbol or "").strip().upper()
 
 
+def is_valid_symbol(symbol: str) -> bool:
+    """True when ``symbol`` (any case) has the accepted ticker shape."""
+    return bool(_SYMBOL_RE.match(_normalize(symbol)))
+
+
 def _existing_tickers(path: Path) -> List[str]:
     """Uppercase tickers already in the file (non-comment, non-blank lines)."""
     if not path.exists():
@@ -114,6 +129,7 @@ def append_symbols(
     *,
     watchlist_env: Optional[str] = None,
     clock: Optional[object] = None,
+    label: str = "Agentic Trading (watch)",
 ) -> WatchlistAppendResult:
     """Append *symbols* to ``watchlist.txt`` (uppercase, deduped, audit-commented).
 
@@ -134,6 +150,8 @@ def append_symbols(
     clock:
         Injectable zero-arg callable returning a ``datetime`` (tests), for a
         deterministic audit comment. ``None`` -> ``datetime.now(timezone.utc)``.
+    label:
+        Who added the block, written into the audit comment.
 
     Returns
     -------
@@ -158,30 +176,30 @@ def append_symbols(
             raise InvalidSymbolError(f"{raw!r} is not a valid ticker symbol.")
         normalized.append(sym)
 
-    existing = set(_existing_tickers(target))
-    added: List[str] = []
-    already_present: List[str] = []
-    seen_this_call: set = set()
-    for sym in normalized:
-        if sym in existing or sym in seen_this_call:
-            already_present.append(sym)
-            continue
-        added.append(sym)
-        seen_this_call.add(sym)
+    with _WRITE_LOCK:
+        existing = set(_existing_tickers(target))
+        added: List[str] = []
+        already_present: List[str] = []
+        seen_this_call: set = set()
+        for sym in normalized:
+            if sym in existing or sym in seen_this_call:
+                already_present.append(sym)
+                continue
+            added.append(sym)
+            seen_this_call.add(sym)
 
-    if added:
-        now = (clock() if callable(clock) else datetime.now(timezone.utc))
-        stamp = now.strftime("%Y-%m-%d")
-        target.parent.mkdir(parents=True, exist_ok=True)
-        # Append (create if missing), preserving the file's existing
-        # ``#``-comment convention with an auditable provenance line.
-        needs_leading_newline = target.exists() and target.stat().st_size > 0
-        with target.open("a", encoding="utf-8") as fh:
-            if needs_leading_newline:
-                fh.write("\n")
-            fh.write(f"# added via Agentic Trading (watch) on {stamp} UTC\n")
-            for sym in added:
-                fh.write(f"{sym}\n")
+        if added:
+            now = (clock() if callable(clock) else datetime.now(timezone.utc))
+            stamp = now.strftime("%Y-%m-%d")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            # Append (create if missing), preserving the file's existing
+            # ``#``-comment convention with an auditable provenance line.
+            needs_leading_newline = target.exists() and target.stat().st_size > 0
+            block = ["\n"] if needs_leading_newline else []
+            block.append(f"# added via {label} on {stamp} UTC\n")
+            block.extend(f"{sym}\n" for sym in added)
+            with target.open("a", encoding="utf-8") as fh:
+                fh.write("".join(block))
 
     return WatchlistAppendResult(
         added=added,
@@ -207,25 +225,41 @@ def remove_symbols(
     if not target.exists() or not normalized:
         return []
 
-    lines = target.read_text(encoding="utf-8").splitlines()
-    new_lines = []
-    removed: set = set()
-    for line in lines:
-        stripped = line.strip()
-        if stripped and not stripped.startswith("#") and stripped.upper() in normalized:
-            removed.add(stripped.upper())
-            continue
-        new_lines.append(line)
+    with _WRITE_LOCK:
+        lines = target.read_text(encoding="utf-8").splitlines()
+        new_lines = []
+        removed: set = set()
+        for line in lines:
+            stripped = line.strip()
+            if stripped and not stripped.startswith("#") and stripped.upper() in normalized:
+                removed.add(stripped.upper())
+                continue
+            new_lines.append(line)
 
-    if not removed:
-        return []
+        if not removed:
+            return []
 
-    # Write back, ensure trailing newline
-    content = "\n".join(new_lines)
-    if content:
-        content += "\n"
-    target.write_text(content, encoding="utf-8")
+        # Write back, ensure trailing newline
+        content = "\n".join(new_lines)
+        if content:
+            content += "\n"
+        _replace_file(target, content)
     return sorted(removed)
+
+
+def _replace_file(target: Path, content: str) -> None:
+    """Atomically replace ``target`` (temp file + ``os.replace``), keeping its
+    mode and writing through a symlink rather than over it."""
+    real = Path(os.path.realpath(target))
+    fd, tmp = tempfile.mkstemp(dir=str(real.parent), prefix=real.name, suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(content)
+        shutil.copymode(real, tmp)
+        os.replace(tmp, real)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
 
 
 def record_fetch_failures(

@@ -5438,6 +5438,33 @@ class Settings(BaseSettings):
             "output/scan_candidates.json."
         ),
     )
+    # --- Discovery auto-watch (pilots/discovery_watchlist_sync.py) ---
+    DISCOVERY_AUTO_WATCH_ENABLED: bool = Field(
+        default=True,
+        description=(
+            "Each daemon cycle, add every candidate of a new scan_candidates.json "
+            "to watchlist.txt, and remove names it added that read SELL for "
+            "DISCOVERY_AUTO_WATCH_SELL_DAYS trading days or that the active-name "
+            "limit rotates out. Off: the file is never changed by this feature."
+        ),
+    )
+    DISCOVERY_AUTO_WATCH_MAX_ACTIVE: int = Field(
+        default=400,
+        ge=1,
+        description=(
+            "Most active (not rating-auto-dropped) watchlist names the discovery "
+            "auto-watch lets the file reach. Over it, names it added are removed "
+            "SELL first, then unscored, HOLD and BUY, oldest first."
+        ),
+    )
+    DISCOVERY_AUTO_WATCH_SELL_DAYS: int = Field(
+        default=5,
+        ge=1,
+        description=(
+            "Consecutive NYSE trading days a name added by the discovery "
+            "auto-watch must read SELL before it is removed from watchlist.txt."
+        ),
+    )
     # --- Multifactor signal (signals/multifactor.py) ---
     MULTIFACTOR_MICROCAP_THRESHOLD: float = Field(
         default=300_000_000.0,

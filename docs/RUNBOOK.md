@@ -2157,6 +2157,29 @@ backfill a metered pass-through (each run refetches its whole window, nothing st
 overlay uses the provider path, and **the lab stops** (no read, no targets). A `.env` write must also clear
 any runtime-flags override.
 
+### 3.36 Discovery auto-watch: names added to and removed from `watchlist.txt` (2026-12-01)
+
+`DiscoveryWatchlistStep` (near the end of each full daemon cycle) maintains the live checkout's
+`watchlist.txt` from `OUTPUT_DIR/scan_candidates.json`
+(`pilots/discovery_watchlist_sync.py`). A change applies from the next cycle's universe build.
+
+| Rule | Detail |
+|---|---|
+| Add | Every candidate of each new scan file, any action, under `# added via discovery auto-watch on <date> UTC`. Files older than 4 days are ignored. A name you delete stays deleted until a newer scan returns it |
+| SELL removal | `DISCOVERY_AUTO_WATCH_SELL_DAYS` (5) NYSE trading days in a row. BUY/HOLD resets; no-data readings and non-trading days change nothing. Not re-added for 5 sessions unless a new scan says BUY |
+| Limit | `DISCOVERY_AUTO_WATCH_MAX_ACTIVE` (400) listed, not rating-dropped names. Rotation order: SELL (longest first), unscored, HOLD, BUY; oldest first. No room: the best actions get in and one alert a day is sent |
+| Never removed | Anything it did not add (including every line present before 2026-12-01's merge), held names (main and Agentic accounts), open paper positions (main, lab and sleeves ledgers), and anything while holdings cannot be read |
+
+- **Keep a name for good:** list it again under your own comment line, move it out of the auto-watch
+  block, or tap Watch in the webapp.
+- **What was removed and why:** `removed` in `OUTPUT_DIR/discovery_watchlist_state.json`.
+- **Turn it off:** set `DISCOVERY_AUTO_WATCH_ENABLED` to false (webapp settings or runtime flags
+  store). Names already added stay.
+- **`discovery auto-watch: unreadable state`** in the log: nothing is added or removed. Repair or
+  delete the state file; deleting it makes every added name permanent, and re-imports the current
+  scan.
+- **`WATCHLIST` env var set:** the file is ignored by the universe builder, so the step does nothing.
+
 ## 4. Contacts
 
 | Role | Contact | Notes |
