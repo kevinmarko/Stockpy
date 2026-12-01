@@ -167,6 +167,11 @@ def retrain_all(
             # save_path/registry_path are left unset. Never for --offline:
             # synthetic-data models must not reach the shared registry.
             confirm_shared_write=not offline,
+            # FMP PR 4: bars come from an admitted FMP bar store job. The
+            # monthly launchd run starts at 04:00 local, at the edge of the
+            # daytime window, so it is forced (the ledger still checks the
+            # budget; force lifts only the bulk-hours rule).
+            force_admission=True,
         )
         logger.info(
             "LGBM ranker retrained: dsr=%s pbo=%s n_train=%s deployable=%s",
@@ -192,6 +197,7 @@ def retrain_all(
                 update_registry=True,
                 registry_path=registry_path,
                 models_dir=save_dir,
+                force_admission=True,  # FMP PR 4: see the LGBM call above
             )
             if path is None:
                 logger.warning(

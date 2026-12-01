@@ -62,7 +62,7 @@ import time
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Tuple
 
 if __package__ in (None, ""):  # pragma: no cover - direct script run
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -134,6 +134,10 @@ _PER_SYMBOL_SKIP_CAUSES = frozenset({"dead_param_value"})
 #: looping follow-up page under ``strict=True``): that symbol is not fetched.
 _PER_SYMBOL_KINDS = frozenset({"http_404", "param_value_refused", "http_400", "unparseable",
                                "incomplete_pages"})
+
+#: Other ``_SymbolFailed`` causes (a malformed answer, missing OHLC, no
+#: window): that symbol only. ``error:<type>`` is per symbol too.
+_PER_SYMBOL_FIXED_CAUSES = frozenset({"unparseable", "ohlc_incomplete", "no_window"})
 
 _COLUMNS = ["Open", "High", "Low", "Close", "Volume"]
 _PRICE_COLUMNS = ["Open", "High", "Low", "Close"]
@@ -235,6 +239,21 @@ class PartialAdmission(RuntimeError):
                          f"({getattr(job, 'reason', None) or 'budget'}); the fetched prefix is kept in the bar "
                          "store and the rest waits for a later pass")
         self.job = job
+
+
+class JobStopped(RuntimeError):
+    """An admitted job STOPPED part-way (an outage, a local refusal or a store
+    error: ``_StopJob``), so the symbols after the stop were never asked.
+    ``job.complete`` is about admission only and stays True. A job runner that
+    must not build on a partial set raises this from :func:`job_stop_cause`
+    (FMP PR 4 review). ``cause`` is the stop cause."""
+
+    def __init__(self, cause: str, unavailable: Optional[Mapping[str, str]] = None) -> None:
+        n = len(unavailable or {})
+        super().__init__(f"FMP bar store job stopped ({cause}); {n} symbol(s) not served; "
+                         "nothing is built from a partial set")
+        self.cause = cause
+        self.unavailable = dict(unavailable or {})
 
 
 class _StopJob(Exception):
@@ -1738,6 +1757,32 @@ class LoadResult:
     job: Any = None
 
 
+def _is_per_symbol_cause(cause: str) -> bool:
+    """True for a ``not_fetched:`` cause that concerns one symbol only
+    (``_SymbolFailed``); any other cause is a ``_StopJob`` stop."""
+    return (cause in _PER_SYMBOL_KINDS or cause in _PER_SYMBOL_FIXED_CAUSES
+            or cause in {f"skipped:{c}" for c in _PER_SYMBOL_SKIP_CAUSES}
+            or cause.startswith("error:"))
+
+
+def job_stop_cause(unavailable: Mapping[str, str]) -> Optional[str]:
+    """The cause the job STOPPED on, read from ``LoadResult.unavailable``, or
+    None when every unavailable symbol failed on its own (an isolated
+    per-symbol failure the caller may drop). A reason is
+    ``not_fetched:<cause>``, optionally followed by `` (<coverage reason>)``;
+    a ``store_unavailable:`` or ``refused:`` reason (the whole store or job)
+    counts as a stop too. Never raises."""
+    for reason in (unavailable or {}).values():
+        text = str(reason)
+        if text.startswith(("store_unavailable:", "refused:")):
+            return text
+        if text.startswith("not_fetched:"):
+            cause = text[len("not_fetched:"):].split(" (", 1)[0]
+            if not _is_per_symbol_cause(cause):
+                return cause
+    return None
+
+
 def load_frames(name: str, symbols: Sequence[str], variant: str, start: str, end: str, *,
                 need_ohlc: bool = False, force: bool = False, echo: Any = None) -> LoadResult:
     """For ``refresh_validations`` and the forecast backfill: run the admitted
@@ -1815,6 +1860,81 @@ def _passthrough(name: str, syms: Sequence[str], variant: str, start: str, end: 
     finally:
         handle.close()
     return LoadResult(frames, unavailable, end, None, passthrough=True, job=handle.job)
+
+
+# ---------------------------------------------------------------------------
+# Daemon reads of a few symbols' history (FMP PR 4)
+# ---------------------------------------------------------------------------
+
+#: ``(caller name, SYMBOL, variant) -> ET date`` of a refused or failed top-up:
+#: not retried (and not re-logged) until the next ET day. Process-global and
+#: RESETTABLE in tests/_process_global_caches.py.
+_DAEMON_READ_FAILED: Dict[Tuple[str, str, str], date] = {}
+_DAEMON_READ_LOCK = threading.Lock()
+
+
+def daemon_read(name: str, symbol: str, start: Any, end: Any, *,
+                variant: str = RETURNS_VARIANT) -> Optional[pd.DataFrame]:
+    """One symbol's final daily bars over ``[start, end]`` for a daemon-cycle
+    caller that used to download the whole window from FMP every cycle or
+    session (the forward-test sleeves' SPY, the dual-momentum proxies; FMP PR 4).
+
+    1. When the store already covers ``[start, last final session]`` the bars
+       are read offline: no ledger touch, no request.
+    2. Otherwise ONE single-symbol job tops the store up with only what it
+       lacks (:func:`load_frames` with ``force=True``: the ledger still admits
+       it against the budget; ``force`` lifts only the 20:00-04:00 bulk-hours
+       rule, since these are a few KB the daemon needs during the day), then
+       the bars are read.
+    3. A refusal or failure is latched per ``(name, symbol, variant)`` for the
+       rest of the ET day, so it is not retried every cycle.
+
+    ``None`` when the store is disabled, the variant is not stored, the store
+    cannot serve the window, or anything fails: the caller then uses its own
+    fallback. ``end`` is clamped to the last final session (an unfinished bar
+    is never served). Never raises (CONSTRAINT #6)."""
+    try:
+        if not store_enabled() or variant not in STORE_VARIANTS:
+            return None
+        sym = _sym(symbol)
+        now = _now_et()
+        end_eff = effective_end(end, now)
+        start_s = _d(start)
+        if start_s > end_eff:
+            return None
+        store = get_store()
+        cov = store.coverage(variant, sym)
+        if cov is not None and cov.incomplete_reason(start_s, end_eff, False) is None:
+            return store.read(sym, variant, start_s, end_eff)
+        key = (str(name), sym, str(variant))
+        today = now.date()
+        with _DAEMON_READ_LOCK:
+            if _DAEMON_READ_FAILED.get(key) == today:
+                return None
+        res = load_frames(name, [sym], variant, start_s, end_eff, force=True)
+        frame = res.frames.get(sym)
+        if frame is not None and not frame.empty:
+            return frame
+        why = res.unavailable.get(sym) or "no bars in the window"
+        logger.warning("eod bar store: %s could not serve %s %s %s..%s (%s); the caller falls back "
+                       "and this is not retried until the next ET day.", name, sym, variant, start_s,
+                       end_eff, why)
+        _latch_daemon_read_failure(key, today)
+        return None
+    except Exception as exc:  # noqa: BLE001 - the caller's fallback, never a crash
+        logger.warning("eod bar store: daemon_read(%s, %s) failed: %s", name, symbol, exc)
+        try:
+            _latch_daemon_read_failure((str(name), _sym(symbol), str(variant)), _now_et().date())
+        except Exception:  # noqa: BLE001
+            pass
+        return None
+
+
+def _latch_daemon_read_failure(key: Tuple[str, str, str], today: date) -> None:
+    with _DAEMON_READ_LOCK:
+        for stale in [k for k, d in _DAEMON_READ_FAILED.items() if d != today]:
+            _DAEMON_READ_FAILED.pop(stale, None)
+        _DAEMON_READ_FAILED[key] = today
 
 
 # ---------------------------------------------------------------------------

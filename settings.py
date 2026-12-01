@@ -1674,9 +1674,10 @@ class Settings(BaseSettings):
         ge=0,
         description=(
             "Cache TTL in seconds for the slow-moving FMP fundamentals endpoints "
-            "(profile, shares-float; dividends use FMP_DIVIDENDS_STATIC_TTL_SECONDS); "
-            "default 24 h. 0 disables the static cache (memory and disk) for all "
-            "three: every call fetches from FMP."
+            "(profile, shares-float, key-metrics-ttm, ratios-ttm; cached ratios-ttm price "
+            "ratios follow the fresh quote; dividends use FMP_DIVIDENDS_STATIC_TTL_SECONDS); "
+            "default 24 h. 0 disables the static cache (memory and disk) for all of them, "
+            "dividends included: every call fetches from FMP."
         ),
     )
     FMP_DIVIDENDS_STATIC_TTL_SECONDS: int = Field(

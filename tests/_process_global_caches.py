@@ -133,6 +133,16 @@ RESETTABLE: Tuple[ProcessCache, ...] = (
     # behind; the schema-ready set is keyed by path only.
     ProcessCache("data.eod_bar_store", "_STORE", "attr", None),
     ProcessCache("data.eod_bar_store", "_SCHEMA_READY", "container", None),
+    # FMP PR 4 (no re-downloads of stored history). Each is keyed by symbol /
+    # trade / ET date, not by the fake vendor or temp store a test installs:
+    # the closed-trade hourly fetch-failure latch, ...
+    ProcessCache("data.hold_window_bars", "_FETCH_FAILED", "container", None),
+    # ... the readonly bar store's per-symbol tail / whole-window cache, ...
+    ProcessCache("data.historical_store", "_READONLY_TAIL_CACHE", "container", None),
+    # ... the bar store's per-day daemon_read failure latch, and the dual
+    # momentum allocator's per-session provider fallback memo.
+    ProcessCache("data.eod_bar_store", "_DAEMON_READ_FAILED", "container", None),
+    ProcessCache("allocators.dual_momentum", "_PROVIDER_FALLBACK_CACHE", "container", None),
 )
 
 RESETTABLE_NAMES = frozenset(c.name for c in RESETTABLE)

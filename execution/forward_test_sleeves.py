@@ -548,8 +548,26 @@ def off_target_side(target_qty: float, held_qty: float) -> bool:
 
 
 def _default_fetch() -> Optional[pd.DataFrame]:
+    """SPY's long daily history for the sleeves' signals.
+
+    FMP PR 4: the FMP bar store first (``data.eod_bar_store.daemon_read``:
+    an offline read when the store already holds the window, else one small
+    admitted top-up, then the read), so a daemon restart or a new session no
+    longer re-downloads ~1,200 bars. The provider fetch runs only when the
+    store cannot serve ``MIN_HISTORY_BARS`` (store off, a refusal, an outage);
+    :func:`_spy_closes` keeps that once per session."""
+    from data import eod_bar_store
     from data.market_data import get_provider
 
+    try:
+        end = eod_bar_store._now_et().date()
+        start = end - timedelta(days=int(math.ceil(TOPUP_LOOKBACK_DAYS * 1.45)))
+        stored = eod_bar_store.daemon_read("forward_test_sleeves", SLEEVE_SYMBOL, start, end)
+    except Exception as exc:  # noqa: BLE001 - the provider below
+        logger.debug("forward test: bar store read for SPY failed (%s)", exc)
+        stored = None
+    if stored is not None and int(stored["Close"].notna().sum()) >= MIN_HISTORY_BARS:
+        return stored
     return get_provider().get_intraday_bars(SLEEVE_SYMBOL, lookback_days=TOPUP_LOOKBACK_DAYS)
 
 

@@ -204,19 +204,64 @@ class TestStoredBarBeta:
 
     # -- window / recency / gap / NULL-close guards (review findings 1-2) --
 
-    def test_store_not_reaching_window_start_falls_back(self, provider, eod_calls, monkeypatch):
-        """400 stored bars (>= 60 returns, but ~560 calendar days) do not reach
-        the ~806-day window start: both legs go to the network."""
+    def test_store_shorter_than_the_window_is_used_with_a_year_stored(
+        self, provider, eod_calls, monkeypatch
+    ):
+        """FMP PR 4: 400 stored bars (the live BARS_BACKFILL_DAYS, ~560
+        calendar days) no longer reach the ~806-day window start, but hold
+        >= 252 returns: beta is computed from them with NO network call, over
+        the stored span (the network leg on the same 400 bars gives the same
+        value)."""
         full = {"AAPL": _closes(600, 11), "SPY": _closes(600, 12, base=400.0)}
-        eod_calls["frames"] = full
         short = {k: v.tail(400) for k, v in full.items()}
+        eod_calls["frames"] = full
         _use_store(monkeypatch, provider, short)
         beta = provider._compute_beta("AAPL")
-        assert eod_calls["calls"] == ["AAPL", "SPY"]
+        assert eod_calls["calls"] == []
+        assert math.isfinite(beta)
 
+        md.reset_beta_day_cache()
+        eod_calls["frames"] = short
         reference = md.FMPProvider(api_key="test-key")
         _use_store(monkeypatch, reference, {})
         assert beta == pytest.approx(reference._compute_beta("AAPL"), abs=1e-12)
+
+    def test_less_than_a_year_stored_falls_back_to_the_network(self, provider, eod_calls, monkeypatch):
+        """200 stored bars (< 252 returns): the network leg, as before."""
+        full = {"AAPL": _closes(600, 21), "SPY": _closes(600, 22, base=400.0)}
+        eod_calls["frames"] = full
+        _use_store(monkeypatch, provider, {"AAPL": full["AAPL"].tail(200), "SPY": full["SPY"]})
+        provider._compute_beta("AAPL")
+        assert eod_calls["calls"] == ["AAPL"]
+
+    def test_stored_beta_is_lookahead_free(self, provider, eod_calls, monkeypatch):
+        """Perturbation: a row dated in the FUTURE (after today ET) in the
+        store, mutated wildly, leaves today's stored returns and beta
+        bit-identical (only closes dated on or before today are read)."""
+        closes = _closes(400, 31)
+        spy = _closes(400, 32, base=400.0)
+        eod_calls["frames"] = {}
+        _use_store(monkeypatch, provider, {"AAPL": closes, "SPY": spy})
+        base_rets = provider._stored_daily_returns("AAPL")
+        base_beta = provider._compute_beta("AAPL")
+        assert base_rets is not None and math.isfinite(base_beta)
+
+        md.reset_beta_day_cache()
+        future = pd.Timestamp(md._et_today()) + pd.Timedelta(days=3)
+        perturbed = pd.concat([closes, pd.Series([closes.iloc[-1] * 50.0], index=[future])])
+        spy_perturbed = pd.concat([spy, pd.Series([spy.iloc[-1] * 0.01], index=[future])])
+
+        class _FutureStore(_FakeStore):
+            def read_stored_bars(self, symbol, lookback_days=3650):
+                s = self.frames[symbol]
+                return pd.DataFrame({"Open": s, "High": s, "Low": s, "Close": s, "Volume": 1.0})
+
+        fresh = md.FMPProvider(api_key="test-key")
+        monkeypatch.setattr(fresh, "_bars_store",
+                            lambda: _FutureStore({"AAPL": perturbed, "SPY": spy_perturbed}))
+        pd.testing.assert_series_equal(fresh._stored_daily_returns("AAPL"), base_rets, check_freq=False)
+        assert fresh._compute_beta("AAPL") == base_beta
+        assert eod_calls["calls"] == []
 
     def test_stale_last_stored_bar_falls_back(self, provider, eod_calls, monkeypatch):
         full = {"AAPL": _closes(600, 13), "SPY": _closes(600, 14, base=400.0)}
@@ -372,9 +417,10 @@ def no_beta(monkeypatch):
 
 
 class TestStaticEndpoints:
-    STATIC = ("profile", "shares_float", "dividends")
+    # FMP PR 4: key-metrics-ttm and ratios-ttm moved to the static cache.
+    STATIC = ("profile", "shares_float", "dividends", "key_metrics_ttm", "ratios_ttm")
     # income-statement-ttm is in fmp_client.NOT_IN_PLAN_PATHS: never requested.
-    DYNAMIC = ("quote", "key_metrics_ttm", "ratios_ttm")
+    DYNAMIC = ("quote",)
 
     def test_static_not_refetched_within_ttl_quote_and_ttm_are(
         self, provider, fmp_calls, clock, no_beta, monkeypatch
@@ -447,7 +493,7 @@ class TestStaticEndpoints:
 
         cp.get_fundamentals("AAPL")
         assert fmp_calls["counts"]["quote"] == 2
-        assert fmp_calls["counts"]["ratios_ttm"] == 2
+        assert fmp_calls["counts"]["ratios_ttm"] == 1  # FMP PR 4: static now
         for name in self.STATIC:
             assert fmp_calls["counts"][name] == 1, name
 
@@ -464,8 +510,15 @@ class TestStaticEndpoints:
 
         monkeypatch.setattr(fmp_client, "quote", _down)
         out = provider.get_fundamentals("AAPL")
-        assert math.isnan(out["currentPrice"])
-        assert out["marketCap"] == 1_500_000.0  # cached real value kept
+        # FMP PR 4: the TTM endpoints are now cached too, so with the quote
+        # down there is no FRESH FMP data at all: {} and the fallback chain
+        # is tried (audit w336), which also never serves the stale price.
+        assert out == {}
+        # The cached-profile refresh itself still drops the price and keeps
+        # the cached real marketCap when no fresh quote is available.
+        refreshed = md.FMPProvider._refresh_cached_profile(fmp_calls["payloads"]["profile"], None)
+        assert "price" not in refreshed[0]
+        assert refreshed[0]["marketCap"] == 1_500_000.0  # cached real value kept
 
     def test_cached_profile_takes_market_cap_from_fresh_quote(
         self, provider, fmp_calls, clock, no_beta

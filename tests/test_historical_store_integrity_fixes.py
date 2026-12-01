@@ -601,20 +601,30 @@ class TestLookbackWindowUnits:
         ref._upsert_bars("REF", vendor.get_intraday_bars("REF", lookback_days=400), source="t")
         return ref._read_from_db("REF", self.LOOKBACK).index
 
-    def test_readonly_live_fetch_is_trimmed_to_the_read_window(self, tmp_path):
+    def test_readonly_top_up_fetches_only_the_tail_and_serves_the_read_window(self, tmp_path):
+        """FMP PR 4: a readonly store that is behind asks only the top-up
+        window (as the write path does) and serves stored rows + that tail,
+        trimmed to the calendar window; it no longer re-downloads the whole
+        window. A second read inside 55 minutes makes no call."""
         db, writer = _new_store(tmp_path)
-        seed_vendor = _Vendor(end=pd.Timestamp.now().normalize() - pd.offsets.BDay(10))
+        seed_end = pd.Timestamp.now().normalize() - pd.offsets.BDay(10)
+        seed_vendor = _Vendor(end=seed_end)
         writer._upsert_bars("RDTR", seed_vendor.get_intraday_bars("RDTR", lookback_days=50), source="t")
+        stored_last = HistoricalStore(db_path=db).latest_bar_date("RDTR")
 
         vendor = self._vendor_today()
         reader = HistoricalStore(db_path=db, readonly=True)
         result = reader.get_bars("RDTR", lookback_days=self.LOOKBACK, provider=vendor)
 
-        assert vendor.calls == [self.LOOKBACK]  # providers read it as a BAR count...
-        assert len(result) < self.LOOKBACK      # ...but the result is a calendar window
+        today = pd.Timestamp(hs._now_et().date())
+        expected_topup = max((today - stored_last).days + 5, 7)
+        assert vendor.calls == [expected_topup]
         assert result.index.min() >= pd.Timestamp(hs._bars_lookback_cutoff(self.LOOKBACK))
-        pd.testing.assert_index_equal(result.index, self._expected_window(tmp_path, vendor),
-                                      check_names=False)
+        assert result.index[-1] == vendor.get_intraday_bars("X", lookback_days=1).index[-1]
+        vendor.calls.clear()
+        again = reader.get_bars("RDTR", lookback_days=self.LOOKBACK, provider=vendor)
+        assert vendor.calls == []
+        pd.testing.assert_index_equal(again.index, result.index)
 
     def test_db_failure_fallback_is_trimmed_to_the_read_window(self, tmp_path):
         db, store = _new_store(tmp_path)
@@ -624,8 +634,8 @@ class TestLookbackWindowUnits:
 
         # (The DB path's strict latest-date lookup raises on the DB error, so
         # the outer fallback's live fetch is the only call; no cold-start
-        # fetch is attempted.)
-        assert vendor.calls[-1] == self.LOOKBACK
+        # fetch is attempted.) FMP PR 4: the request is a BAR count.
+        assert vendor.calls[-1] == hs._bar_count_for_calendar_window(self.LOOKBACK)
         assert len(result) < self.LOOKBACK
         pd.testing.assert_index_equal(result.index, self._expected_window(tmp_path, vendor),
                                       check_names=False)

@@ -133,7 +133,7 @@ class TestTransientLookupErrorNeverWrites:
         assert "LOCK" not in _check_rows(db)
         # The caller still gets bars: get_bars' DB-error fallback, one
         # unpersisted live fetch of the read window (no cold-start fetch).
-        assert vendor.calls == [_WIDE]
+        assert vendor.calls == [hs._bar_count_for_calendar_window(_WIDE)]  # FMP PR 4: a BAR count
         assert not result.empty
         assert result.index[-1] == pd.Timestamp("2026-11-18")
         for d, c in zip(result.index, result["Close"]):
@@ -155,7 +155,7 @@ class TestTransientLookupErrorNeverWrites:
 
         pd.testing.assert_frame_equal(_db_rows(db, "CHKD"), before)
         assert _check_rows(db)["CHKD"] == checked_before  # untouched
-        assert vendor.calls == [_WIDE]
+        assert vendor.calls == [hs._bar_count_for_calendar_window(_WIDE)]  # FMP PR 4: a BAR count
         assert not result.empty
 
     def test_lookup_error_and_provider_failure_returns_empty_and_writes_nothing(
@@ -218,7 +218,7 @@ class TestTransientLookupErrorNeverWrites:
 
         result = store.get_bars("TOPP", lookback_days=_WIDE, provider=vendor)
         expected_topup = max((pd.Timestamp("2026-11-18") - pd.Timestamp("2026-11-13")).days + 5, 7)
-        assert vendor.calls == [_WIDE, expected_topup]
+        assert vendor.calls == [hs._bar_count_for_calendar_window(_WIDE), expected_topup]
         stored = _db_rows(db, "TOPP")
         assert len(stored) == len(before) + 3  # Mon/Tue/Wed
         assert stored["date"].iloc[-1] == "2026-11-18"

@@ -1676,6 +1676,19 @@ def _isolate_eod_bar_store_in_tests(monkeypatch: pytest.MonkeyPatch, tmp_path) -
 
 
 @pytest.fixture(autouse=True)
+def _isolate_hold_window_bars_in_tests(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+    """Point the closed-trade hourly-bars cache (data/hold_window_bars.py, FMP
+    PR 4; default ``LOCAL_DATA_ROOT/cache/hold_window_bars_1h``) at a per-test
+    dir. ``LOCAL_DATA_ROOT`` is already a temp dir, but it is shared by every
+    test of the session, so a hold one test stored would be served to the next
+    (its in-process failure latch is RESETTABLE in
+    tests/_process_global_caches.py)."""
+    import data.hold_window_bars as _hwb
+
+    monkeypatch.setattr(_hwb, "cache_dir", lambda: tmp_path / "isolated_hold_window_bars_1h")
+
+
+@pytest.fixture(autouse=True)
 def _isolate_historical_store_db_in_tests(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
     """Redirect every bare ``HistoricalStore()`` (no explicit ``db_path``)
     to a private per-test temp file instead of the operator's real
