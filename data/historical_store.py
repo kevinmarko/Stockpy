@@ -90,6 +90,7 @@ etf_holdings        — NO LONGER CREATED OR READ (2026-09, step 4f). It held
 
 from __future__ import annotations
 
+import copy
 import functools
 import hashlib
 import json
@@ -873,6 +874,35 @@ _FROZEN_WARNED_LOCK = threading.Lock()
 # ``YFinanceProvider.SOURCE``). Stored as ``price_bars.source``.
 _BARS_SOURCE_ATTR = "source"
 
+# ``DataFrame.attrs`` keys ``CompositeProvider``'s FMP bars chain sets on every
+# frame it returns (PR 1b, 2026-12-01;
+# ``docs/known_issues/price_bars_unmarked_fallback_frames_2026_12.md``):
+#: the chain's PRIMARY bars backend (``FMPProvider.SOURCE`` = ``"fmp"``).
+BARS_PRIMARY_ATTR = "bars_primary"
+#: why the chain moved past the primary, set only on a frame another backend
+#: served: ``no_data`` (FMP answered a literal empty list), ``value_refused``
+#: (the request's symbol is latched as outside the plan, a ``dead_param_value``
+#: skip such as ``^VIX``), ``outage`` (rate limit, quota, 5xx, transport or an
+#: open cooldown), ``frozen`` (FMP's frame stopped updating) or ``error``
+#: (anything else, including a malformed payload).
+PRIMARY_SKIP_ATTR = "primary_skip"
+#: The only skip causes whose fallback frame ``price_bars`` may store: FMP has
+#: nothing for the symbol, so there is no FMP scale for the fallback's rows to
+#: be spliced onto. Every other non-primary frame is served and never stored.
+STORABLE_PRIMARY_SKIPS: frozenset = frozenset({"no_data", "value_refused"})
+
+#: How long an unstored fallback frame (a substitute, or a non-primary frame
+#: under the rule above) is re-served for the same ``(symbol, lookback_days)``
+#: before the store asks the provider again. During an FMP outage each symbol
+#: then costs at most one fallback window per hourly cycle instead of one per
+#: call. 55 minutes: shorter than the daemon's hourly cycle, so every cycle
+#: still retries the primary once. A fixed algorithm constant, not a setting.
+_FALLBACK_FRAME_CACHE_TTL_SECONDS = 55 * 60
+# (symbol, lookback_days) -> (epoch seconds stored, frame). Process-global and
+# RESETTABLE in tests/_process_global_caches.py.
+_FALLBACK_FRAME_CACHE: Dict[Tuple[str, int], Tuple[float, pd.DataFrame]] = {}
+_FALLBACK_FRAME_CACHE_LOCK = threading.Lock()
+
 # ET wall time from which a daily bar fetched on its own date counts as FINAL.
 # The regular session closes at 16:00 ET; vendors keep revising the day's
 # close/volume while the closing auction prints and consolidated volume
@@ -1393,6 +1423,21 @@ class HistoricalStore:
         writes NOTHING: no upsert, no drift/deep-scale-check repair, no
         scale-check record. ``_write_bars`` refuses such a frame outright.
         The stored FMP rows stay as they are until FMP serves fresh bars.
+
+        Primary-source frames only (PR 1b)
+        ----------------------------------
+        A frame the chain served from a backend other than its primary
+        (``attrs[BARS_PRIMARY_ATTR]`` names FMP, ``attrs["source"]`` is
+        yfinance: FMP had an outage or an error) is handled exactly like a
+        substituted frame: served whole, never stored. The one exception is a
+        skip in ``STORABLE_PRIMARY_SKIPS`` (FMP answered a literal empty list,
+        or the symbol is a latched out-of-plan value): FMP has nothing for the
+        symbol, so the fallback rows are stored. A served, unstored frame (a
+        substitute too) is re-served from an in-process cache for
+        ``_FALLBACK_FRAME_CACHE_TTL_SECONDS`` per ``(symbol, lookback_days)``
+        with no provider call. The drift check is unchanged: it compares a
+        top-up with stored rows whatever their label, which is what repairs
+        rows a fallback stored before this rule existed.
 
         Partial last bar
         ----------------
@@ -4804,6 +4849,22 @@ class HistoricalStore:
                 behind=topup_due, reason="no bars provider available",
             )
 
+        # A fallback frame served (never stored) for this window within the
+        # last _FALLBACK_FRAME_CACHE_TTL_SECONDS is served again with no
+        # network: during an FMP outage each symbol costs one fallback window
+        # per hourly cycle, not one per call.
+        cached = _fallback_frame_cache_get(symbol, lookback_days)
+        if cached is not None:
+            logger.debug(
+                "HistoricalStore: %s served from the unstored fallback-frame "
+                "cache (source=%s); no provider call.",
+                symbol, _attrs_source(cached),
+            )
+            return self._mark_if_behind(
+                cached, symbol, now_et, behind=True,
+                reason="the cached fallback bars frame is missing completed session(s)",
+            )
+
         # One-time deep scale check (write mode only; the readonly path
         # returned above). A fetch is happening anyway, so for a symbol whose
         # stored history has never been compared as a whole with the vendor's
@@ -4833,6 +4894,17 @@ class HistoricalStore:
             # against FMP-scale rows and would "repair" them onto the
             # fallback's scale). No scale-check row is recorded.
             return self._serve_substituted_bars(
+                symbol, raw_df, fetch_days, lookback_days, provider, now_et,
+                topup_due=topup_due,
+            )
+        if _is_unstorable_fallback(raw_df):
+            # The chain moved past the primary (FMP) for a reason that does
+            # not mean "FMP has no data for this symbol" (an outage, an error):
+            # the frame is on another vendor's adjustment scale. Same handling
+            # as a substitute: served whole, never stored, no drift repair, no
+            # scale-check record. Checked before the drift check, so a
+            # refused write never reaches get_bars' "DB path failed" fallback.
+            return self._serve_unstored_fallback(
                 symbol, raw_df, fetch_days, lookback_days, provider, now_et,
                 topup_due=topup_due,
             )
@@ -5023,9 +5095,60 @@ class HistoricalStore:
                     "substitute frame could not be re-fetched for the full window"
                 ),
             )
+        _fallback_frame_cache_put(symbol, lookback_days, frame)
         return self._mark_if_behind(
             frame, symbol, now_et, behind=True,
             reason="the substituted bars frame is also missing completed session(s)",
+        )
+
+    def _serve_unstored_fallback(
+        self,
+        symbol: str,
+        raw_df: pd.DataFrame,
+        fetch_days: int,
+        lookback_days: int,
+        provider,
+        now_et: datetime,
+        *,
+        topup_due: bool,
+    ) -> pd.DataFrame:
+        """Serve a non-primary frame (``_is_unstorable_fallback``) WITHOUT
+        writing it, exactly like :meth:`_serve_substituted_bars`.
+
+        When the store's own request (``fetch_days`` bars) was smaller than
+        the caller's window, the window is re-requested once, so the caller
+        gets one vendor's whole window, never a fallback tail on top of
+        stored FMP rows. The served frame is cached for
+        ``_FALLBACK_FRAME_CACHE_TTL_SECONDS``. When the re-request fails or
+        comes back as a frame the store may keep, the stored rows are served
+        under the normal stale rule (the next call tops up as usual).
+        """
+        attrs = getattr(raw_df, "attrs", None) or {}
+        logger.info(
+            "HistoricalStore: %s bars were served by %s, not the primary %s "
+            "(primary skipped: %s); serving them for this call only, NOT "
+            "writing them to price_bars.",
+            symbol, _attrs_source(raw_df) or "an unknown backend",
+            attrs.get(BARS_PRIMARY_ATTR), attrs.get(PRIMARY_SKIP_ATTR) or "unknown",
+        )
+        if int(fetch_days) >= int(lookback_days):
+            frame = raw_df
+        else:
+            frame = self._live_fetch(symbol, lookback_days, provider)
+        frame = _trim_to_lookback(frame, lookback_days)
+        if frame.empty or not _is_unstorable_fallback(frame):
+            return self._serve_db_bars(
+                symbol, lookback_days, now_et,
+                behind=topup_due,
+                reason=(
+                    "the primary bars vendor was skipped and the fallback frame "
+                    "could not be re-fetched for the full window"
+                ),
+            )
+        _fallback_frame_cache_put(symbol, lookback_days, frame)
+        return self._mark_if_behind(
+            frame, symbol, now_et, behind=True,
+            reason="the fallback bars frame is also missing completed session(s)",
         )
 
     def _alert_if_primary_frozen(self, symbol: str, info: Any, now_et: datetime) -> Optional[int]:
@@ -5324,6 +5447,15 @@ class HistoricalStore:
                 symbol, fresh.attrs.get(SUBSTITUTED_BARS_ATTR),
             )
             return False
+        if _is_unstorable_fallback(fresh):
+            logger.warning(
+                "HistoricalStore: adjustment re-backfill for %s was answered by %s, "
+                "not the primary %s (primary skipped: %s); it is never stored, so "
+                "the stored rows are kept.",
+                symbol, _attrs_source(fresh) or "an unknown backend",
+                fresh.attrs.get(BARS_PRIMARY_ATTR), fresh.attrs.get(PRIMARY_SKIP_ATTR),
+            )
+            return False
         try:
             self._replace_all_bars(symbol, fresh, source=_bars_source_label(fresh, provider))
         except Exception as exc:  # noqa: BLE001 - dead-letter: keep the old rows
@@ -5359,12 +5491,17 @@ class HistoricalStore:
             if df is None or df.empty:
                 return pd.DataFrame(columns=_DF_COLUMNS)
             source = _attrs_source(df)
-            substituted = (getattr(df, "attrs", None) or {}).get(SUBSTITUTED_BARS_ATTR)
+            in_attrs = getattr(df, "attrs", None) or {}
+            substituted = in_attrs.get(SUBSTITUTED_BARS_ATTR)
             out = self._normalize_shape(df)
             if source:
                 out.attrs[_BARS_SOURCE_ATTR] = source
             if substituted:
                 out.attrs[SUBSTITUTED_BARS_ATTR] = substituted
+            # Provenance the write gate reads (_is_unstorable_fallback).
+            for key in (BARS_PRIMARY_ATTR, PRIMARY_SKIP_ATTR):
+                if in_attrs.get(key):
+                    out.attrs[key] = in_attrs[key]
             return out
         except Exception as exc:
             logger.warning(
@@ -5391,6 +5528,17 @@ class HistoricalStore:
             raise ValueError(
                 f"refusing to store a substituted bars frame for {symbol} "
                 f"({df.attrs.get(SUBSTITUTED_BARS_ATTR)}) in price_bars"
+            )
+        # Likewise a frame the chain served from a non-primary backend for any
+        # reason but "the primary has no data for this symbol" (PR 1b). The
+        # read path never gets here with one (it serves it unstored); this is
+        # the backstop for any other caller.
+        if _is_unstorable_fallback(df):
+            raise ValueError(
+                f"refusing to store a non-primary bars frame for {symbol} "
+                f"(source={_attrs_source(df)!r}, primary="
+                f"{df.attrs.get(BARS_PRIMARY_ATTR)!r}, primary_skip="
+                f"{df.attrs.get(PRIMARY_SKIP_ATTR)!r}) in price_bars"
             )
         # fetched_at comes from the module clock seam (same instant as
         # datetime.now(timezone.utc) in production) so a test pinning
@@ -5572,6 +5720,91 @@ def _is_substituted(df) -> bool:
     """True when *df* is a substituted fallback frame (``SUBSTITUTED_BARS_ATTR``)."""
     attrs = getattr(df, "attrs", None) or {}
     return bool(isinstance(attrs, dict) and attrs.get(SUBSTITUTED_BARS_ATTR))
+
+
+def _is_unstorable_fallback(df) -> bool:
+    """True when *df* came from a backend other than its chain's primary
+    (``attrs[BARS_PRIMARY_ATTR]``) for any reason except one in
+    ``STORABLE_PRIMARY_SKIPS``: such a frame is served and never stored in
+    ``price_bars`` (PR 1b).
+
+    A frame with no ``BARS_PRIMARY_ATTR`` came from a provider with no chain
+    (a bare provider is its own primary) and is storable, as before. A frame
+    that names a primary but no matching source, or no skip reason, fails
+    closed (unstorable). Never raises.
+    """
+    try:
+        attrs = getattr(df, "attrs", None) or {}
+        if not isinstance(attrs, dict):
+            return False
+        primary = attrs.get(BARS_PRIMARY_ATTR)
+        if not primary:
+            return False
+        if _attrs_source(df) == str(primary):
+            return False
+        return attrs.get(PRIMARY_SKIP_ATTR) not in STORABLE_PRIMARY_SKIPS
+    except Exception as exc:  # noqa: BLE001 - fail closed: unstorable
+        logger.debug("_is_unstorable_fallback: unreadable attrs (%s); not storing.", exc)
+        return True
+
+
+def _fallback_cache_clock() -> float:
+    """The fallback-frame cache's clock: the bar store's own clock seam
+    (``_now_et``) as epoch seconds, so a test that pins the store's clock
+    pins the cache's too, and an entry never outlives the wall-clock TTL."""
+    return _now_et().timestamp()
+
+
+def _fallback_cache_entry_fresh(stored_at: float, now: float) -> bool:
+    """True while an entry stored at *stored_at* is younger than the TTL. An
+    entry from the future (the clock moved back) is not fresh."""
+    return 0.0 <= now - stored_at < _FALLBACK_FRAME_CACHE_TTL_SECONDS
+
+
+def _copy_bars_frame(df: pd.DataFrame) -> pd.DataFrame:
+    """A copy of *df* whose ``attrs`` are independent of the original's (a
+    caller marking the copy stale must not mark the cached frame)."""
+    out = df.copy()
+    out.attrs = copy.deepcopy(dict(df.attrs))
+    return out
+
+
+def _fallback_frame_cache_put(symbol: str, lookback_days: int, frame: pd.DataFrame) -> None:
+    """Remember an unstored fallback frame served for ``(symbol,
+    lookback_days)``; expired entries are pruned on the way. Never raises."""
+    try:
+        now = _fallback_cache_clock()
+        stored = _copy_bars_frame(frame)
+        stored.attrs.pop(STALE_BARS_ATTR, None)
+        with _FALLBACK_FRAME_CACHE_LOCK:
+            for key in [
+                k for k, (ts, _df) in _FALLBACK_FRAME_CACHE.items()
+                if not _fallback_cache_entry_fresh(ts, now)
+            ]:
+                _FALLBACK_FRAME_CACHE.pop(key, None)
+            _FALLBACK_FRAME_CACHE[(str(symbol).upper(), int(lookback_days))] = (now, stored)
+    except Exception as exc:  # noqa: BLE001 - a cache miss next time is harmless
+        logger.debug("_fallback_frame_cache_put(%s) failed: %s", symbol, exc)
+
+
+def _fallback_frame_cache_get(symbol: str, lookback_days: int) -> Optional[pd.DataFrame]:
+    """A copy of the cached fallback frame for ``(symbol, lookback_days)``
+    while it is younger than ``_FALLBACK_FRAME_CACHE_TTL_SECONDS``, else None.
+    Never raises (a failure reads as a miss)."""
+    key = (str(symbol).upper(), int(lookback_days))
+    try:
+        with _FALLBACK_FRAME_CACHE_LOCK:
+            entry = _FALLBACK_FRAME_CACHE.get(key)
+            if entry is None:
+                return None
+            ts, frame = entry
+            if not _fallback_cache_entry_fresh(ts, _fallback_cache_clock()):
+                _FALLBACK_FRAME_CACHE.pop(key, None)
+                return None
+            return _copy_bars_frame(frame)
+    except Exception as exc:  # noqa: BLE001 - a miss: the store fetches as usual
+        logger.debug("_fallback_frame_cache_get(%s) failed: %s", symbol, exc)
+        return None
 
 
 def _attrs_source(df) -> Optional[str]:

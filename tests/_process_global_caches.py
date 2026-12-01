@@ -117,6 +117,10 @@ RESETTABLE: Tuple[ProcessCache, ...] = (
     ProcessCache("execution.fmp_paper_broker", "_YAHOO_OUTAGE_MEMO", "container", None),
     ProcessCache("execution.fmp_paper_broker", "_YAHOO_OUTAGE_FETCHES", "container", None),
     ProcessCache("execution.fmp_paper_broker", "_YAHOO_OUTAGE_REJECTS", "container", None),
+    # Unstored fallback bars frames (PR 1b, 2026-12-01), keyed by (symbol,
+    # lookback_days) only, not by the patched vendor seams or temp DB a test uses:
+    # a cached frame would be served to a later test's get_bars with no fetch.
+    ProcessCache("data.historical_store", "_FALLBACK_FRAME_CACHE", "container", None),
 )
 
 RESETTABLE_NAMES = frozenset(c.name for c in RESETTABLE)

@@ -2851,3 +2851,196 @@ class TestYFinanceQuoteTimestampIsTheBarTime:
         assert q.price == 142.0
         assert q.timestamp == datetime(2026, 11, 19, 20, 59, tzinfo=timezone.utc)
         assert q.timestamp_unavailable_reason is None
+
+
+class TestFMPBarsPrimarySkipStamp:
+    """PR 1b (2026-12-01, docs/known_issues/price_bars_unmarked_fallback_frames_2026_12.md):
+    every frame the FMP bars chain returns names its primary
+    (``BARS_PRIMARY_ATTR``), and a frame a fallback served names why FMP was
+    passed over (``PRIMARY_SKIP_ATTR``). Only a literal ``[]`` (``no_data``)
+    and a latched out-of-plan value (``value_refused``) let the bar store keep
+    the fallback's rows; a malformed payload is never ``no_data``."""
+
+    NOW = (2026, 11, 19, 17, 0)  # Thu after the close
+
+    @pytest.fixture(autouse=True)
+    def _isolate(self, monkeypatch):
+        import data.historical_store as hs
+        import data.market_data as md
+
+        md.reset_provider_serve_counts()
+        md._SUBSTITUTION_REPORTS.clear()
+        moment = datetime(*self.NOW, tzinfo=hs._SENTIMENT_ET)
+        monkeypatch.setattr(hs, "_now_et", lambda: moment)
+        yield
+        md.reset_provider_serve_counts()
+        md._SUBSTITUTION_REPORTS.clear()
+
+    @staticmethod
+    def _bars(end: str = "2026-11-19", n: int = 10) -> pd.DataFrame:
+        idx = pd.bdate_range(end=end, periods=n)
+        close = [100.0 + i * 0.1 for i in range(n)]
+        return pd.DataFrame(
+            {"Open": close, "High": close, "Low": close, "Close": close, "Volume": [1000] * n},
+            index=idx,
+        )
+
+    @staticmethod
+    def _patched(**overrides):
+        base = dict(
+            MARKET_DATA_PROVIDER="fmp", FMP_API_KEY="a-real-looking-key",
+            FUNDAMENTALS_SOURCE="yahoo", FMP_FALLBACK_ENABLED=True,
+            FMP_QUOTES_ENABLED=True, FMP_BARS_ENABLED=True,
+        )
+        base.update(overrides)
+        return patch.multiple("settings.settings", **base)
+
+    def _chain(self, *, fmp, yf=None):
+        """Fetch through the real chain; ``fmp``/``yf`` are a frame or an exception."""
+        from data.market_data import CompositeProvider, FMPProvider, YFinanceProvider
+
+        def _kw(x):
+            return {"side_effect": x} if isinstance(x, BaseException) else {"return_value": x}
+
+        yf_answer = yf if yf is not None else self._bars()
+        with self._patched():
+            cp = CompositeProvider()
+            with patch.object(FMPProvider, "get_intraday_bars", **_kw(fmp)), \
+                 patch.object(YFinanceProvider, "get_intraday_bars", **_kw(yf_answer)):
+                return cp.get_intraday_bars("VABK", lookback_days=10)
+
+    @staticmethod
+    def _wrapped(inner: BaseException):
+        """What FMPProvider raises: its MarketDataError chained to the FMP error."""
+        from data.market_data import MarketDataError
+
+        try:
+            raise MarketDataError(f"FMP bars fetch failed: {inner}") from inner
+        except MarketDataError as exc:
+            return exc
+
+    # -- FMPProvider: only a literal [] is "no data" ------------------------
+    def test_fmp_provider_raises_empty_bars_payload_on_a_literal_empty_list(self):
+        from data.market_data import EmptyBarsPayload, FMPProvider
+
+        with self._patched(), patch("data.fmp_client.historical_eod", return_value=[]):
+            with pytest.raises(EmptyBarsPayload):
+                FMPProvider(api_key="a-real-looking-key").get_intraday_bars("VABK", lookback_days=10)
+
+    @pytest.mark.parametrize("payload", [{"Error Message": "x"}, [{"date": "2026-11-19"}], "junk", None])
+    def test_malformed_payload_is_a_plain_error_never_no_data(self, payload):
+        from data.market_data import EmptyBarsPayload, FMPProvider, MarketDataError
+
+        with self._patched(), patch("data.fmp_client.historical_eod", return_value=payload):
+            with pytest.raises(MarketDataError) as info:
+                FMPProvider(api_key="a-real-looking-key").get_intraday_bars("VABK", lookback_days=10)
+        assert not isinstance(info.value, EmptyBarsPayload)
+
+    # -- Chain stamps ----------------------------------------------------------
+    def test_fmp_frame_names_the_primary_and_no_skip(self):
+        from data.historical_store import BARS_PRIMARY_ATTR, PRIMARY_SKIP_ATTR
+
+        out = self._chain(fmp=self._bars())
+        assert out.attrs["source"] == "fmp"
+        assert out.attrs[BARS_PRIMARY_ATTR] == "fmp"
+        assert PRIMARY_SKIP_ATTR not in out.attrs
+
+    def test_literal_empty_list_end_to_end_is_no_data(self):
+        """Real FMPProvider over a patched fmp_client: FMP answered []."""
+        from data.historical_store import BARS_PRIMARY_ATTR, PRIMARY_SKIP_ATTR
+        from data.market_data import CompositeProvider, YFinanceProvider
+
+        with self._patched():
+            cp = CompositeProvider()
+            with patch("data.fmp_client.historical_eod", return_value=[]), \
+                 patch.object(YFinanceProvider, "get_intraday_bars", return_value=self._bars()):
+                out = cp.get_intraday_bars("VABK", lookback_days=10)
+        assert out.attrs["source"] == "yfinance"
+        assert out.attrs[BARS_PRIMARY_ATTR] == "fmp"
+        assert out.attrs[PRIMARY_SKIP_ATTR] == "no_data"
+
+    def test_latched_param_value_end_to_end_is_value_refused(self):
+        from data import fmp_client
+        from data.historical_store import PRIMARY_SKIP_ATTR
+        from data.market_data import CompositeProvider, YFinanceProvider
+
+        skip = fmp_client.FMPRequestSkipped("'^VIX' is outside the plan", "dead_param_value")
+        with self._patched():
+            cp = CompositeProvider()
+            with patch("data.fmp_client.historical_eod", side_effect=skip), \
+                 patch.object(YFinanceProvider, "get_intraday_bars", return_value=self._bars()):
+                out = cp.get_intraday_bars("^VIX", lookback_days=10)
+        assert out.attrs[PRIMARY_SKIP_ATTR] == "value_refused"
+
+    @pytest.mark.parametrize(
+        "make_inner, expected",
+        [
+            (lambda fc: fc.FMPUnavailable("429", kind="http_429"), "outage"),
+            (lambda fc: fc.FMPUnavailable("quota", kind="http_quota"), "outage"),
+            (lambda fc: fc.FMPUnavailable("net", kind="transport"), "outage"),
+            (lambda fc: fc.FMPRequestSkipped("cooldown open", "cooldown"), "outage"),
+            # A first-time value refusal is not latched yet: not storable.
+            (lambda fc: fc.FMPUnavailable("premium value", kind="param_value_refused"), "error"),
+            (lambda fc: fc.FMPUnavailable("bad key", kind="auth_401"), "error"),
+            (lambda fc: fc.FMPRequestSkipped("no key", "no_api_key"), "error"),
+            (lambda fc: fc.FMPRequestSkipped("dead", "dead_endpoint"), "error"),
+            (lambda fc: fc.FMPNotFound("404"), "error"),
+        ],
+    )
+    def test_skip_reason_for_each_fmp_failure(self, make_inner, expected):
+        from data import fmp_client
+        from data.historical_store import PRIMARY_SKIP_ATTR
+
+        out = self._chain(fmp=self._wrapped(make_inner(fmp_client)))
+        assert out.attrs["source"] == "yfinance"
+        assert out.attrs[PRIMARY_SKIP_ATTR] == expected
+
+    def test_malformed_payload_error_is_error_not_no_data(self):
+        from data.historical_store import PRIMARY_SKIP_ATTR
+        from data.market_data import MarketDataError
+
+        out = self._chain(fmp=MarketDataError("FMP returned an empty/malformed EOD bars payload"))
+        assert out.attrs[PRIMARY_SKIP_ATTR] == "error"
+
+    def test_value_refusal_only_counts_as_an_explicit_cause(self):
+        """An exception merely raised while handling a skip (``__context__``)
+        is not that skip."""
+        from data import fmp_client
+        from data.market_data import MarketDataError, _primary_bars_skip_reason
+
+        try:
+            try:
+                raise fmp_client.FMPRequestSkipped("x", "dead_param_value")
+            except fmp_client.FMPRequestSkipped:
+                raise MarketDataError("unrelated parse failure")
+        except MarketDataError as exc:
+            assert _primary_bars_skip_reason(exc) == "error"
+
+    def test_frozen_primary_substitute_is_stamped_frozen(self):
+        from data.historical_store import BARS_PRIMARY_ATTR, PRIMARY_SKIP_ATTR, SUBSTITUTED_BARS_ATTR
+
+        out = self._chain(fmp=self._bars(end="2026-11-11"), yf=self._bars(end="2026-11-19"))
+        assert SUBSTITUTED_BARS_ATTR in out.attrs
+        assert out.attrs[BARS_PRIMARY_ATTR] == "fmp"
+        assert out.attrs[PRIMARY_SKIP_ATTR] == "frozen"
+
+    def test_frozen_primary_kept_when_no_fresher_fallback_carries_no_skip(self):
+        from data.historical_store import PRIMARY_SKIP_ATTR
+
+        out = self._chain(fmp=self._bars(end="2026-11-11"), yf=self._bars(end="2026-11-11"))
+        assert out.attrs["source"] == "fmp"
+        assert PRIMARY_SKIP_ATTR not in out.attrs
+
+    def test_cached_frame_keeps_the_stamps(self):
+        from data.historical_store import BARS_PRIMARY_ATTR, PRIMARY_SKIP_ATTR
+        from data.market_data import CompositeProvider, FMPProvider, MarketDataError, YFinanceProvider
+
+        with self._patched():
+            cp = CompositeProvider()
+            with patch.object(FMPProvider, "get_intraday_bars", side_effect=MarketDataError("down")), \
+                 patch.object(YFinanceProvider, "get_intraday_bars", return_value=self._bars()) as yf:
+                cp.get_intraday_bars("VABK", lookback_days=10)
+                second = cp.get_intraday_bars("VABK", lookback_days=10)  # _BarsCache hit
+        assert yf.call_count == 1
+        assert second.attrs[BARS_PRIMARY_ATTR] == "fmp"
+        assert second.attrs[PRIMARY_SKIP_ATTR] == "error"
