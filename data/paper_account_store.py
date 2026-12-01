@@ -1727,10 +1727,9 @@ class PaperAccountStore:
 
     def all_open_position_symbols(self) -> set:
         """Symbols with a non-zero open position under any strategy id. Database
-        only. A missing table is empty; any read failure raises, so a caller
-        that protects held names can tell "none" from "unknown"."""
-        if self._readonly and not inspect(self.engine).has_table("paper_positions"):
-            return set()
+        only. Any read failure raises, a missing table included (an existing
+        ledger without one is damaged, not empty), so a caller that protects
+        held names can tell "none" from "unknown"."""
         with session_scope(self.Session) as session:
             rows = session.query(PaperPosition.symbol).filter(PaperPosition.qty != 0).all()
         return {str(r[0]).upper() for r in rows if r[0]}

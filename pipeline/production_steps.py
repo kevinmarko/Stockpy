@@ -6160,42 +6160,75 @@ class LabSleeveStep(PipelineStep):
 
 def _advisory_readings(recommendations: Any) -> Dict[str, Optional[str]]:
     """Symbol -> this cycle's advisory action, or None when it is not a
-    measurement: synthetic bars or no RSI is the engine's no-data HOLD."""
+    measurement: synthetic bars or no RSI is the engine's no-data HOLD; no
+    score components means the strategy engine produced no score (its failure
+    leaves a default HOLD beside a real RSI); a ``coverage_floor`` component is
+    its "HOLD (insufficient data)"."""
     readings: Dict[str, Optional[str]] = {}
     for rec in recommendations or []:
-        measured = not getattr(rec, "synthetic_inputs", False) and _finite_number(
-            (getattr(rec, "key_indicators", None) or {}).get("rsi")
+        measured = (
+            not getattr(rec, "synthetic_inputs", False)
+            and bool(getattr(rec, "score_components", None))
+            and "coverage_floor" not in rec.score_components
+            and _finite_number((getattr(rec, "key_indicators", None) or {}).get("rsi"))
         )
         readings[str(rec.symbol).strip().upper()] = str(rec.action) if measured else None
     return readings
 
 
+def _ledger_database_absent(url: str) -> bool:
+    """True only for a SQLite ledger file that was never created. Any other
+    failure to look at it raises: unknown is not empty."""
+    from db_config import sqlite_file_path
+
+    path = sqlite_file_path(url)
+    if path is None:
+        return False
+    try:
+        os.stat(path)
+    except FileNotFoundError:
+        return True
+    return False
+
+
 def _discovery_watch_protected(ctx: "RunContext") -> Optional[set]:
     """Every symbol held (main or Agentic account) or with an open position on a
-    paper ledger, or None when any of those cannot be read (the auto-watch then
-    removes nothing)."""
+    paper ledger, or None when any of those cannot be read or is too old to
+    trust (the auto-watch then removes nothing)."""
+    def unknown(why: str) -> None:
+        telemetry.warning(f"Discovery auto-watch: holdings unknown ({why}); nothing will be removed.")
+
     held = ctx.context_extras.get("robinhood_positions")
-    if held is None:  # the account snapshot failed this cycle
-        return None
+    if held is None or ctx.snapshot is None:  # the account snapshot failed this cycle
+        return unknown("no account snapshot")
     try:
         from data.paper_account_store import PaperAccountStore
         from execution import paper_lab_ledger as lab
         from execution import paper_sleeves_ledger as sleeves
-        from execution.agentic_holdings import load_agentic_positions
+        from execution.agentic_holdings import MAX_AGE_HOURS, read_held_symbols
 
-        symbols = set(held) | set(getattr(ctx.snapshot, "positions", None) or {})
-        symbols |= set(load_agentic_positions(settings.OUTPUT_DIR))
+        # The account fetch falls back to a cache of any age.
+        if ctx.snapshot.is_stale(MAX_AGE_HOURS):
+            return unknown(f"account snapshot is {ctx.snapshot.age_hours():.0f} h old")
+        agentic = read_held_symbols(settings.OUTPUT_DIR)
+        if agentic is None:
+            return unknown("Agentic holdings file is stale or unreadable")
+        symbols = set(held) | set(ctx.snapshot.positions or {}) | agentic
         stores = [PaperAccountStore(readonly=True)]
-        for url_of, exists, opener in (
-            (lab.lab_ledger_url, lab._lab_database_exists, lab.open_lab_store),
-            (sleeves.sleeves_ledger_url, sleeves._database_exists, sleeves.open_sleeves_store),
+        for enabled, url_of, opener in (
+            (lab.ledger_enabled, lab.lab_ledger_url, lab.open_lab_store),
+            (sleeves.ledger_enabled, sleeves.sleeves_ledger_url, sleeves.open_sleeves_store),
         ):
-            url = url_of()[0]
-            if url is None or not exists(url):
+            if not enabled():  # switched off on purpose
+                continue
+            url, reason = url_of()
+            if url is None:
+                return unknown(str(reason))
+            if _ledger_database_absent(url):
                 continue
             store = opener(readonly=True)
             if store is None:
-                return None
+                return unknown("a paper ledger could not be opened")
             stores.append(store)
         for store in stores:
             try:
@@ -6204,7 +6237,24 @@ def _discovery_watch_protected(ctx: "RunContext") -> Optional[set]:
                 store.release()
         return {str(s).strip().upper() for s in symbols}
     except Exception as exc:  # noqa: BLE001 -- unknown holdings: remove nothing
-        telemetry.warning(f"Discovery auto-watch: holdings unreadable ({exc}); nothing will be removed.")
+        return unknown(f"{type(exc).__name__}: {exc}")
+
+
+def _discovery_watch_excluded() -> Optional[set]:
+    """The rating-auto-dropped symbols (empty when auto-drop is off), or None
+    when the rating history cannot be read."""
+    if not settings.SYMBOL_RATING_AUTO_DROP_ENABLED:
+        return set()
+    try:
+        from rating.symbol_rating_store import SymbolRatingStore
+
+        found = SymbolRatingStore(readonly=True).get_excluded_symbols(
+            threshold_cycles=settings.SYMBOL_RATING_DROP_THRESHOLD_CYCLES,
+            raise_on_error=True,
+        )
+        return {str(s).upper() for s in found}
+    except Exception as exc:  # noqa: BLE001 -- unknown, never "nothing dropped"
+        telemetry.warning(f"Discovery auto-watch: rating-drop list unreadable ({type(exc).__name__}: {exc}).")
         return None
 
 
@@ -6231,17 +6281,10 @@ class DiscoveryWatchlistStep(PipelineStep):
         try:
             from pilots.discovery_watchlist_sync import sync
 
-            excluded: set = set()
-            if settings.SYMBOL_RATING_AUTO_DROP_ENABLED:
-                from rating.symbol_rating_store import SymbolRatingStore
-
-                excluded = SymbolRatingStore().get_excluded_symbols(
-                    threshold_cycles=settings.SYMBOL_RATING_DROP_THRESHOLD_CYCLES,
-                )
             report = sync(
                 readings=_advisory_readings(ctx.recommendations),
                 protected=_discovery_watch_protected(ctx),
-                excluded={str(s).upper() for s in excluded},
+                excluded=_discovery_watch_excluded(),
                 watchlist_path=Path(ctx.watchlist_file or "watchlist.txt"),
                 may_persist=lambda: should_persist(ctx),
             )

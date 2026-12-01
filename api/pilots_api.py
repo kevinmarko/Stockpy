@@ -923,10 +923,11 @@ class ScanConfigRequest(BaseModel):
 class WatchRequest(BaseModel):
     """Body for ``POST /agentic/watch``. Start tracking a discovered candidate by
     appending its symbol to ``watchlist.txt`` (via ``pilots.watchlist_writer``),
-    the same file ``main._load_watchlist()`` reads when building the evaluation
-    universe. NOT an ``.env`` write and NOT an order — it is not retroactive and
-    places nothing; the symbol enters the universe on the next pipeline run.
-    The symbol shape is validated in the writer (rejected, never sanitized)."""
+    the same file ``pipeline/advisory_inputs.py::load_watchlist()`` reads when
+    building the evaluation universe. NOT an ``.env`` write and NOT an order — it
+    is not retroactive and places nothing; the symbol enters the universe on the
+    next pipeline run. The symbol shape is validated in the writer (rejected,
+    never sanitized)."""
 
     symbol: str = Field(..., min_length=1, max_length=16)
 
@@ -3412,19 +3413,28 @@ def post_agentic_watch(body: WatchRequest) -> Dict[str, Any]:
     flow, so it rides the same flag rather than a new one. Places NO order and is
     NOT retroactive — ``applies`` is ``"next_pipeline_run"``.
 
+    Tapping Watch also claims the symbol from the discovery auto-watch
+    (``pilots.discovery_watchlist_sync.release``), so it is never removed
+    automatically. The claim is made before the append and stands even when the
+    append is refused.
+
     Honest-failure contract (CONSTRAINT #4): if the ``WATCHLIST`` env var is set,
-    ``watchlist.txt`` is ignored by the universe builder, so the write would be a
-    silent no-op — that returns 409 with a stable ``watchlist_env_precedence``
-    tag rather than a fake success. A malformed symbol returns 422
+    the writer appends nothing and this returns 409 with a stable
+    ``watchlist_env_precedence`` tag rather than a fake success (the universe is
+    the union of the variable and the file). A malformed symbol returns 422
     ``invalid_symbol`` (the writer rejects it, never sanitizes it). Echoes the
     writer's own result (``added`` vs ``already_present``), never a fabricated
     ``added`` list."""
+    from pilots.discovery_watchlist_sync import release
     from pilots.watchlist_writer import (
         InvalidSymbolError,
         WatchlistEnvPrecedenceError,
         append_symbols,
     )
 
+    # A name the discovery auto-watch added is the operator's from now on. Claim
+    # it BEFORE the append, so a concurrent sync cannot remove it in between.
+    release([body.symbol])
     try:
         result = append_symbols([body.symbol])
     except WatchlistEnvPrecedenceError as exc:
@@ -3438,9 +3448,7 @@ def post_agentic_watch(body: WatchRequest) -> Dict[str, Any]:
             detail={"error": exc.tag, "message": redact_line(str(exc))},
         )
 
-    # A name the discovery auto-watch added is the operator's from now on.
-    from pilots.discovery_watchlist_sync import release
-
+    # Again: a sync may have imported the name between the claim and the append.
     release([body.symbol])
 
     already = bool(result.already_present) and not result.added

@@ -15,8 +15,9 @@ secrets.py
 # `settings.LOCAL_DATA_ROOT` subsection for the full subfolder layout and why.
 
 # Operator-local ticker list (personal, not shared codebase state), plus its
-# 3-strike fetch-failure counter (pilots/watchlist_writer.py)
+# 3-strike fetch-failure counter and write-lock sidecar (pilots/watchlist_writer.py)
 watchlist.txt
+watchlist.txt.lock
 watchlist_failures.json
 
 # Python caching

@@ -515,12 +515,16 @@ def test_pilots_read_helpers_stay_dependency_light(module_name):
         allowed = allowed | {"cli_introspect"}
     if module_name == "watchlist_writer":
         # Stdlib-only append helper for watchlist.txt (no settings, no engines):
-        # os (WATCHLIST env precedence check, mirroring main._load_watchlist),
+        # os (lock/rewrite paths; the WATCHLIST env guard reads settings),
         # re (strict ticker-shape validation), dataclasses (result container),
         # datetime (audit-comment timestamp).
         # shutil/tempfile back the atomic rewrite on removal; threading the
-        # in-process write lock (all stdlib).
-        allowed = allowed | {"os", "re", "dataclasses", "datetime", "shutil", "tempfile", "threading"}
+        # in-process write lock; fcntl/contextlib/time the cross-process flock
+        # sidecar and its timeout (all stdlib).
+        allowed = allowed | {
+            "os", "re", "dataclasses", "datetime", "shutil", "tempfile", "threading",
+            "contextlib", "fcntl", "time",
+        }
     if module_name == "discovery_watchlist_sync":
         # The discovery auto-watch: stdlib file handling, pilots.discovery /
         # pilots.watchlist_writer, and shared.market_hours (stdlib-only calendar).

@@ -3,8 +3,8 @@ pipeline starts (or stops) tracking them.
 
 Backs the Agentic Trading tab's Discovery "Watch" action: an operator taps a
 discovered candidate and ``append_symbols`` appends it to ``watchlist.txt``,
-the same file ``main._load_watchlist()`` reads when building the evaluation
-universe. It is the programmatic equivalent of the ``agentic-discovery``
+the same file ``pipeline/advisory_inputs.py::load_watchlist()`` reads when
+building the evaluation universe. It is the programmatic equivalent of the ``agentic-discovery``
 skill's step-7 "track a candidate" flow (see that skill's docstring) — same
 file, same uppercase/dedup/audit-comment conventions — so the two paths never
 diverge.
@@ -19,17 +19,20 @@ Design constraints (mirrors :mod:`pilots.scan_config_store`):
 
 * **Dependency-light** — stdlib only. Safe to import on the API path (never
   pulls in a heavy engine).
-* **No fabrication / honest failure** (CONSTRAINT #4) — the critical case is the
-  ``WATCHLIST`` env var: ``main._load_watchlist()`` gives ``WATCHLIST`` (an
-  ``.env`` / ``os.environ`` value) PRECEDENCE over ``watchlist.txt``. When it is
-  set, appending to the file is silently ineffective, so this module raises
-  :class:`WatchlistEnvPrecedenceError` rather than reporting a write that would
-  not take effect — the caller surfaces that honestly instead of lying.
+* **The ``WATCHLIST`` env var** does not replace the file: the universe builder
+  (``data/portfolio_sync.py::load_env_watchlist``) takes the UNION of the two.
+  ``append_symbols`` still refuses by default while it is set
+  (:class:`WatchlistEnvPrecedenceError`, the Watch endpoint's 409 contract); a
+  caller that manages the file regardless passes ``watchlist_env=""``.
+* **Writes are locked across threads and processes** (:func:`file_lock`): the
+  daemon, the Pilots API and ``ml/forecast_backfill.py`` all rewrite this file.
 * Appending never places an order and is not retroactive — it takes effect on
   the next daemon / ``main_orchestrator.py`` universe build.
 """
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import json
 import logging
 import os
@@ -37,11 +40,12 @@ import re
 import shutil
 import tempfile
 import threading
+import time
 from settings import settings
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import List, Optional
+from typing import Any, Iterator, List, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -49,6 +53,9 @@ __all__ = [
     "WatchlistWriteError",
     "WatchlistEnvPrecedenceError",
     "InvalidSymbolError",
+    "WatchlistLockTimeoutError",
+    "file_lock",
+    "resolve_watchlist_path",
     "WatchlistAppendResult",
     "append_symbols",
     "remove_symbols",
@@ -68,9 +75,11 @@ DEFAULT_WATCHLIST_PATH = Path("watchlist.txt")
 _SYMBOL_RE = re.compile(r"^[A-Z]{1,6}([.\-][A-Z]{1,4})?$")
 
 
-# One process writes this file from two threads (the Pilots API's Watch action
-# and the daemon's discovery auto-watch step).
+# Threads of one process (the Pilots API's Watch action and the daemon's
+# discovery auto-watch step) queue here; other processes at the flock sidecar.
 _WRITE_LOCK = threading.Lock()
+_LOCK_TIMEOUT_SECONDS = 30.0
+_LOCK_POLL_SECONDS = 0.05
 
 
 class WatchlistWriteError(Exception):
@@ -80,8 +89,8 @@ class WatchlistWriteError(Exception):
 
 
 class WatchlistEnvPrecedenceError(WatchlistWriteError):
-    """``WATCHLIST`` env var is set, so ``watchlist.txt`` is ignored by the
-    universe builder — appending would be silently ineffective."""
+    """``WATCHLIST`` env var is set and the caller did not opt to write the file
+    anyway. The file is still read (the universe is the union of both)."""
 
     tag = "watchlist_env_precedence"
 
@@ -90,6 +99,12 @@ class InvalidSymbolError(WatchlistWriteError):
     """A submitted symbol does not match the accepted ticker shape."""
 
     tag = "invalid_symbol"
+
+
+class WatchlistLockTimeoutError(WatchlistWriteError):
+    """Another writer held the file's lock for longer than the timeout."""
+
+    tag = "watchlist_lock_timeout"
 
 
 @dataclass(frozen=True)
@@ -108,6 +123,39 @@ def _normalize(symbol: str) -> str:
 def is_valid_symbol(symbol: str) -> bool:
     """True when ``symbol`` (any case) has the accepted ticker shape."""
     return bool(_SYMBOL_RE.match(_normalize(symbol)))
+
+
+def resolve_watchlist_path(path: Optional[Path] = None) -> Path:
+    """The watchlist file a writer acts on: ``path``, else
+    :data:`DEFAULT_WATCHLIST_PATH`. Every read-before-write and write goes
+    through here, so the root ``conftest.py`` can keep tests off the real file."""
+    return Path(path) if path is not None else DEFAULT_WATCHLIST_PATH
+
+
+@contextlib.contextmanager
+def file_lock(target: Path, thread_lock: Any) -> Iterator[None]:
+    """Hold ``thread_lock`` and an exclusive ``fcntl.flock`` on the sidecar
+    ``<target>.lock`` (symlinks resolved). The sidecar, never ``target``, is
+    locked because ``target`` is replaced on rewrite. Not re-entrant. Raises
+    :class:`WatchlistLockTimeoutError` instead of waiting forever."""
+    lock_path = os.path.realpath(target) + ".lock"
+    os.makedirs(os.path.dirname(lock_path), exist_ok=True)
+    with thread_lock, open(lock_path, "a", encoding="utf-8") as handle:
+        deadline = time.monotonic() + _LOCK_TIMEOUT_SECONDS
+        while True:
+            try:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise WatchlistLockTimeoutError(
+                        f"{lock_path} stayed locked for {_LOCK_TIMEOUT_SECONDS:g}s."
+                    ) from None
+                time.sleep(_LOCK_POLL_SECONDS)
+        try:
+            yield
+        finally:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
 def _existing_tickers(path: Path) -> List[str]:
@@ -143,10 +191,10 @@ def append_symbols(
         Override the target file (tests pass a ``tmp_path``). ``None`` ->
         :data:`DEFAULT_WATCHLIST_PATH`.
     watchlist_env:
-        Injectable override for the ``WATCHLIST`` env var (tests). ``None`` reads
-        ``settings.WATCHLIST`` — matching ``main._load_watchlist()`` exactly. When
-        non-empty, raises :class:`WatchlistEnvPrecedenceError` (the file would be
-        ignored) BEFORE touching the file.
+        Override for the ``WATCHLIST`` env var. ``None`` reads
+        ``settings.WATCHLIST``. When non-empty, raises
+        :class:`WatchlistEnvPrecedenceError` BEFORE touching the file; ``""``
+        writes the file regardless of the env var.
     clock:
         Injectable zero-arg callable returning a ``datetime`` (tests), for a
         deterministic audit comment. ``None`` -> ``datetime.now(timezone.utc)``.
@@ -159,14 +207,14 @@ def append_symbols(
         ``added`` (newly written, in submission order) and ``already_present``
         (skipped as duplicates, case-insensitive) — never a fabricated success.
     """
-    target = path if path is not None else DEFAULT_WATCHLIST_PATH
+    target = resolve_watchlist_path(path)
 
     env_val = watchlist_env if watchlist_env is not None else settings.WATCHLIST
     if env_val and env_val.strip():
         raise WatchlistEnvPrecedenceError(
-            "The WATCHLIST environment variable is set, which takes precedence "
-            "over watchlist.txt — appending to the file would have no effect. "
-            "Clear WATCHLIST (or add the symbol there) to track it."
+            "The WATCHLIST environment variable is set, so nothing was appended "
+            "to watchlist.txt. Add the symbol to WATCHLIST, or clear WATCHLIST "
+            "and retry."
         )
 
     normalized: List[str] = []
@@ -176,7 +224,7 @@ def append_symbols(
             raise InvalidSymbolError(f"{raw!r} is not a valid ticker symbol.")
         normalized.append(sym)
 
-    with _WRITE_LOCK:
+    with file_lock(target, _WRITE_LOCK):
         existing = set(_existing_tickers(target))
         added: List[str] = []
         already_present: List[str] = []
@@ -220,12 +268,12 @@ def remove_symbols(
     (CONSTRAINT #4). A missing file or an empty/all-blank *symbols* list is
     also a no-op and returns ``[]``.
     """
-    target = path if path is not None else DEFAULT_WATCHLIST_PATH
+    target = resolve_watchlist_path(path)
     normalized = {_normalize(sym) for sym in symbols if _normalize(sym)}
     if not target.exists() or not normalized:
         return []
 
-    with _WRITE_LOCK:
+    with file_lock(target, _WRITE_LOCK):
         lines = target.read_text(encoding="utf-8").splitlines()
         new_lines = []
         removed: set = set()
@@ -290,7 +338,7 @@ def record_fetch_failures(
     if not symbols and not succeeded_symbols:
         return []
 
-    target_watchlist = watchlist_path if watchlist_path is not None else DEFAULT_WATCHLIST_PATH
+    target_watchlist = resolve_watchlist_path(watchlist_path)
     target_failures = (
         failure_file_path if failure_file_path is not None
         else target_watchlist.parent / "watchlist_failures.json"
@@ -330,19 +378,15 @@ def record_fetch_failures(
         target_failures.parent.mkdir(parents=True, exist_ok=True)
         target_failures.write_text(json.dumps(failures, indent=2, sort_keys=True), encoding="utf-8")
 
-    # Actually remove the dropped symbols. Removing from watchlist.txt is
-    # silently ineffective while the WATCHLIST env var is set (it takes
-    # precedence over the file — see main._load_watchlist()); still perform
-    # the removal for consistency, but say so, matching this module's
-    # append_symbols honesty convention for the same precedence rule.
+    # Actually remove the dropped symbols. A symbol also listed in the WATCHLIST
+    # env var stays in the universe (the builder unions both), so say so.
     if dropped_symbols:
         removed = remove_symbols(dropped_symbols, path=target_watchlist)
         if settings.WATCHLIST.strip():
             logger.warning(
                 "Removed %s from watchlist.txt after %d consecutive fetch "
-                "failures, but the WATCHLIST env var is set and takes "
-                "precedence — the pipeline will keep evaluating these "
-                "symbols until WATCHLIST is updated too.",
+                "failures. The WATCHLIST env var is also set: any of them "
+                "listed there stay in the universe until it is updated too.",
                 removed, max_failures,
             )
 

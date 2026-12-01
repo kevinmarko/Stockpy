@@ -5449,12 +5449,14 @@ class Settings(BaseSettings):
         ),
     )
     DISCOVERY_AUTO_WATCH_MAX_ACTIVE: int = Field(
-        default=400,
+        default=250,
         ge=1,
         description=(
             "Most active (not rating-auto-dropped) watchlist names the discovery "
-            "auto-watch lets the file reach. Over it, names it added are removed "
-            "SELL first, then unscored, HOLD and BUY, oldest first."
+            "auto-watch lets the file reach. At it, a new candidate only replaces "
+            "an added name rated the same or worse (SELL, unscored, HOLD, BUY), "
+            "oldest first. Starts at 250; raise it toward 400 once cycle timings "
+            "(DATA_FETCH_TASK_TIMEOUT_SECONDS) are measured to hold."
         ),
     )
     DISCOVERY_AUTO_WATCH_SELL_DAYS: int = Field(
