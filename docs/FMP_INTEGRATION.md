@@ -558,7 +558,9 @@ a dividend cut. `adjDividend` matches yfinance's split-adjusted
 - Option chains: `DataEngine.fetch_options_chain` and
   `YFinanceOptionsProvider`. FMP has no options-chain endpoint.
 - The paper broker's opt-in stale-quote fill fallback
-  (`FMPPaperBroker`, via `YFinanceProvider.get_latest_trade`).
+  (`FMPPaperBroker`, via `YFinanceProvider.get_latest_trade`), and its
+  FMP-outage fallback for regular-hours fills and sleeve sizing (default on,
+  §12).
 - One-off operator scripts under `scripts/` (e.g.
   `scripts/build_ticker_sector_map.py`, `scripts/verify_fmp_bars.py`, which
   compares the two sources on purpose). `scripts/train_meta_labelers.py` reads
@@ -584,3 +586,35 @@ non-`scripts/` code outside an allowlist with a reason per entry
 ### Intraday chart `extended` parameter (2026-11-26)
 
 `data/fmp_client.py::intraday(..., extended=False)` adds `extended=true` to `/historical-chart/{interval}` when asked, so the response also includes pre-market and after-hours bars. Default callers send no such parameter and are unchanged. Only `scripts/paper_cost_calibration.py --fetch` passes it, for symbol-days holding a fill outside 09:30-16:00 ET. The parameter is documented by FMP but was not live-probed on the Starter plan; if FMP ignores it, those fills stay listed as unmeasured with a reason.
+
+## 12. Outage fallback for paper fills (2026-12-01)
+
+FMP's data-usage limit was reached on 2026-11-30 and every regular-hours paper order was rejected
+(`docs/known_issues/fmp_data_usage_limit_2026_11.md`; playbook `docs/RUNBOOK.md` §3.33).
+
+**Outage vs setup problem.** `_fmp_get` now sets `FMPUnavailable.kind`. `fmp_client.is_outage(exc)` is
+True for `http_429`, `http_quota`, `http_5xx`, `http_402_quota`, `transport`, `retries_exhausted`
+(`OUTAGE_KINDS`) and for a `FMPRequestSkipped` with cause `cooldown` or `byte_budget`
+(`OUTAGE_SKIP_CAUSES`). It is False for `auth_401`, `entitlement`, `param_value_refused`, `http_404`
+(`FMPNotFound`), `unparseable`, a skip for `no_api_key` / `dead_endpoint` / `dead_param_value`, an
+exception with no kind and anything that is not an `FMPUnavailable`. A fallback may paper over an
+outage, never a setup problem.
+
+**"Limit reach" is a quota error, never a dead endpoint.** FMP's limit body ("Limit Reach . Please
+upgrade your plan …") contains "upgrade your plan", one of `_ACCESS_DENIED_MARKERS`. A short body (≤ 2,000
+chars, a bare string or a JSON object of ≤ 4 keys) containing "limit reach" is now caught before the
+402/403/200-entitlement paths, with any of those statuses: kind `http_quota`, counted toward the cooldown,
+never latched. With a 429 the kind is `http_quota` too. A long or list body (real data) is never read as one.
+
+**Paper fills.** `execution/fmp_paper_broker.py` prices a regular-hours order (and
+`get_live_quote_price`) at `YFinanceProvider.get_latest_trade` when the FMP `/quote` call fails with an
+outage, under the same freshness rule as an FMP quote (details and conditions in
+`docs/architecture/execution.md`). Settings: `PAPER_FILL_FMP_OUTAGE_YAHOO_FALLBACK_ENABLED` (default on),
+`PAPER_FILL_FMP_OUTAGE_YAHOO_MAX_FETCHES_PER_CYCLE` (default 400), and `FMP_FALLBACK_ENABLED` must be on.
+Fills are tagged `quote_source` (`fmp_quote`, `bid_ask_fallback`, `yfinance_stale_fallback`,
+`yahoo_fmp_unavailable`). Extended-hours fills, corporate actions, lab bars and every Robinhood / real-money
+path stay FMP-only or unchanged. Manual MCP paper orders (`broker_live_execution_mcp.py`) use the same
+broker, so they get the fallback too. Symbols with ~15-minute-delayed Yahoo data always fail the 900 s age
+limit and are rejected (a fail-closed selection effect, disclosed). A Yahoo fill has no market cap, so the
+cost model prices it at the `mid_cap` tier when the FMP profile is also unavailable (cost slightly
+overstated for a large cap; a yfinance market-cap fallback was not built).

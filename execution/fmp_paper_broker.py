@@ -27,6 +27,18 @@ submits equity market orders exclusively):
     the bid and a BUY at the ask (cost model once, spread_paid), recorded as
     price_source "bid_ask_fallback" with the quote age; else rejected as
     before (FMPPaperBroker._bid_ask_fallback).
+  - FMP unavailable (regular session, 2026-12-01): when FMP's /quote call
+    FAILS with an outage (429, usage-limit body, 5xx, transport error, open
+    cooldown: data/fmp_client.py::is_outage; never a bad key, an out-of-plan
+    endpoint or a bad symbol), the order (and get_live_quote_price, which the
+    sleeves size with) is priced at Yahoo's latest 1-minute trade, held to
+    PAPER_FILL_MAX_QUOTE_AGE_SECONDS and printed today since the 09:30 ET
+    open, only while the wall clock is in the regular session
+    (PAPER_FILL_FMP_OUTAGE_YAHOO_FALLBACK_ENABLED, default on, and
+    FMP_FALLBACK_ENABLED). Tagged quote_source "yahoo_fmp_unavailable"; else
+    rejected as before. Extended hours never use it (FMPPaperBroker.
+    _yahoo_outage_quote). Every regular fill's fill_context carries
+    quote_source.
   - Volume awareness (equity fills, 2026-11-25): an order above the
     participation cap (PAPER_FILL_MAX_ADV_PARTICIPATION x ADV in regular
     hours, PAPER_EXT_MAX_ADV_PARTICIPATION x ADV in extended hours; the
@@ -44,7 +56,9 @@ import asyncio
 import json
 import logging
 import math
+import threading
 import time
+import weakref
 from typing import AsyncIterator, Dict, Optional, List
 from datetime import datetime, timezone
 
@@ -206,7 +220,8 @@ _BID_ASK_FALLBACK_MAX_ENTRY_DRIFT_BPS = 100.0
 BID_ASK_FALLBACK_ENTRY_DRIFT = "entry_drift"
 
 
-def _with_fill_source(context_kwargs: dict, fallback_context: dict, decision_context) -> dict:
+def _with_fill_source(context_kwargs: dict, fallback_context: dict, decision_context,
+                      *, strict: bool = False) -> dict:
     """``context_kwargs`` plus the bid/ask-fallback price source: an entry
     snapshot gets ``key_indicators_json["fill_price_source"/"fallback_quote"]``,
     a closing fill's exit context ``exit_context_json[...]`` (same placement
@@ -227,8 +242,91 @@ def _with_fill_source(context_kwargs: dict, fallback_context: dict, decision_con
             out["exit_context_json"] = _merge_json(None, extra)
         return out
     except Exception as exc:  # noqa: BLE001 - telemetry only
+        if strict:
+            # A Yahoo-priced (FMP outage) fill must carry its source, or it is
+            # not booked at all (the caller rejects it).
+            raise
         logger.warning("FMPPaperBroker: bid/ask fallback source not recorded: %s", exc)
         return context_kwargs
+
+
+#: ``fill_context["quote_source"]`` of every regular-hours equity fill (and
+#: the ledger's ``fill_price_source`` for the fallbacks): which quote priced it.
+FMP_QUOTE_SOURCE = "fmp_quote"
+YFINANCE_STALE_FALLBACK_SOURCE = "yfinance_stale_fallback"
+#: Priced at Yahoo's latest 1-minute trade because FMP's /quote was
+#: unavailable (an outage, not a stale quote): FMPPaperBroker._yahoo_outage_quote.
+YAHOO_FMP_UNAVAILABLE_SOURCE = "yahoo_fmp_unavailable"
+
+#: A Yahoo quote fetched by the FMP-outage fallback is reused for this long
+#: (keyed by symbol, keeping the bar's ORIGINAL time, its age re-checked at
+#: every use), so an order is sized (get_live_quote_price) and filled
+#: (submit_order) off the same Yahoo trade with one fetch.
+_YAHOO_OUTAGE_MEMO_TTL_SECONDS = 60.0
+#: Split guard: a Yahoo-priced fill in a symbol with an open paper position
+#: whose split check has not succeeded this ET session is rejected when the
+#: Yahoo price is more than this fraction away from every open position's
+#: average entry (an unapplied split would look exactly like that).
+_YAHOO_SPLIT_GUARD_MAX_DEVIATION = 0.30
+#: A bar start this many seconds in the future is clock skew; beyond it the
+#: quote is rejected (its age is unknown).
+_YAHOO_MAX_FUTURE_SKEW_SECONDS = 60.0
+
+_YAHOO_OUTAGE_LOCK = threading.Lock()
+# symbol -> (price, traded_at_utc, stored_monotonic)
+_YAHOO_OUTAGE_MEMO: Dict[str, tuple] = {}
+# id(cycle owner: the shared quote book, else the broker) -> Yahoo fetches made.
+# The entry is dropped when its owner is garbage-collected (weakref.finalize),
+# so a recycled id never inherits an old cycle's count.
+_YAHOO_OUTAGE_FETCHES: Dict[int, int] = {}
+# reject reason code -> count this process (telemetry for the log lines).
+_YAHOO_OUTAGE_REJECTS: Dict[str, int] = {}
+
+
+def _yahoo_fetch_allowed(owner) -> bool:
+    """Take one Yahoo fetch from ``owner``'s per-cycle budget
+    (``PAPER_FILL_FMP_OUTAGE_YAHOO_MAX_FETCHES_PER_CYCLE``). False = over the
+    cap (or the cap is 0). Never raises."""
+    try:
+        cap = int(getattr(settings, "PAPER_FILL_FMP_OUTAGE_YAHOO_MAX_FETCHES_PER_CYCLE", 400) or 0)
+    except (TypeError, ValueError):
+        cap = 0
+    if cap <= 0:
+        return False
+    key = id(owner)
+    with _YAHOO_OUTAGE_LOCK:
+        n = _YAHOO_OUTAGE_FETCHES.get(key)
+        if n is None:
+            n = 0
+            try:
+                weakref.finalize(owner, _YAHOO_OUTAGE_FETCHES.pop, key, None)
+            except TypeError:  # not weak-referenceable: the count just lives on
+                pass
+        if n >= cap:
+            return False
+        _YAHOO_OUTAGE_FETCHES[key] = n + 1
+        return True
+
+
+def _note_yahoo_reject(code: str, symbol: str, detail: str) -> None:
+    """Count and log one FMP-outage fallback refusal (A7: log lines are the
+    telemetry). Never raises."""
+    try:
+        with _YAHOO_OUTAGE_LOCK:
+            n = _YAHOO_OUTAGE_REJECTS.get(code, 0) + 1
+            _YAHOO_OUTAGE_REJECTS[code] = n
+        logger.warning(
+            "FMPPaperBroker: FMP unavailable for %s; Yahoo fallback refused (%s, #%d this process): %s",
+            symbol, code, n, detail,
+        )
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def yahoo_outage_reject_counts() -> Dict[str, int]:
+    """Snapshot of the FMP-outage fallback's refusals by reason code."""
+    with _YAHOO_OUTAGE_LOCK:
+        return dict(_YAHOO_OUTAGE_REJECTS)
 
 
 def _wall_clock_utc() -> datetime:
@@ -500,6 +598,8 @@ class FMPPaperBroker(BrokerBase):
         order_kind = None
         spread_paid = False
         quote_context = None
+        # Which quote priced a regular-hours fill (fill_context["quote_source"]).
+        quote_source = None
         # Set only when a stale FMP quote was replaced by a fresh book bid/ask
         # (_bid_ask_fallback): the fill's price source, recorded on the result
         # and in the ledger's entry/exit context.
@@ -517,10 +617,13 @@ class FMPPaperBroker(BrokerBase):
             spread_paid = True
         else:
             # 4. Single equity order: Fetch live quote
+            quote_fetched = False
             try:
 
                 # quote() returns a list of dicts, e.g. [{"symbol": "AAPL", "price": 150.0, "marketCap": 2e9}]
                 resp = await asyncio.to_thread(fmp_client.quote, intent.symbol)
+                quote_fetched = True
+                quote_source = FMP_QUOTE_SOURCE
                 if not resp or not isinstance(resp, list):
                     logger.error(f"FMPPaperBroker: Empty or invalid quote for {intent.symbol}")
                     return self._error_result(client_order_id, "Quote not found or invalid format")
@@ -609,6 +712,10 @@ class FMPPaperBroker(BrokerBase):
                                 client_order_id, f"Stale quote: {reason}", OrderStatus.REJECTED
                             )
                         raw_price = fallback_price
+                        quote_source = (
+                            BID_ASK_FALLBACK_SOURCE if bid_ask is not None
+                            else YFINANCE_STALE_FALLBACK_SOURCE
+                        )
 
                 # marketCap is genuinely unmeasured when FMP omits it, not zero --
                 # a fabricated 0.0 previously routed straight into
@@ -630,8 +737,34 @@ class FMPPaperBroker(BrokerBase):
                     market_cap = None
 
             except Exception as e:
-                logger.error(f"FMPPaperBroker: Failed to fetch quote for {intent.symbol}: {e}")
-                return self._error_result(client_order_id, f"FMP quote failed: {e}")
+                # FMP unavailable (an outage, never a setup problem, and only
+                # when the /quote CALL itself failed): price a regular-hours
+                # order at Yahoo's latest trade under the same freshness rule
+                # (_yahoo_outage_quote). Anything else rejects as before.
+                yahoo, why = (None, None)
+                if not quote_fetched:
+                    yahoo, why = await self._yahoo_outage_quote(
+                        intent.symbol, e, intent_session=getattr(intent, "session", None),
+                    )
+                if yahoo is None:
+                    logger.error(f"FMPPaperBroker: Failed to fetch quote for {intent.symbol}: {e}")
+                    return self._error_result(
+                        client_order_id,
+                        f"FMP quote failed: {e}" + (f"; Yahoo fallback: {why}" if why else ""),
+                    )
+                raw_price, fallback_context = yahoo
+                quote_source = YAHOO_FMP_UNAVAILABLE_SOURCE
+                market_cap = None  # unknown: _volume_plan tries the profile, else the mid tier
+                # Split guard: a held symbol whose split check has not run this
+                # session must not book a split-distorted Yahoo price.
+                guard = await asyncio.to_thread(self._yahoo_split_guard, intent.symbol, raw_price)
+                if guard is not None:
+                    _note_yahoo_reject("split_guard", intent.symbol, guard)
+                    return self._error_result(
+                        client_order_id,
+                        f"FMP quote failed: {e}; Yahoo fallback: {guard}",
+                        OrderStatus.REJECTED,
+                    )
 
             # 4. Limit orders: no resting-order book in V1, so an order that
             # isn't marketable RIGHT NOW against the current quote is honestly
@@ -663,6 +796,16 @@ class FMPPaperBroker(BrokerBase):
             return plan
         fill_qty, market_cap, cost_kwargs, fill_context = plan
         partial = fill_qty < float(intent.qty) - 1e-12
+        yahoo_priced = quote_source == YAHOO_FMP_UNAVAILABLE_SOURCE
+        if quote_source is not None and isinstance(fill_context, dict):
+            # Which quote priced this regular-hours fill (stored in
+            # paper_orders.fill_context_json), so reads can split by source.
+            fill_context["quote_source"] = quote_source
+            if yahoo_priced and isinstance(fallback_context, dict):
+                fill_context["fmp_outage_fallback"] = {
+                    k: fallback_context.get(k)
+                    for k in ("fmp_error_kind", "yahoo_quote_ts", "quote_age_s")
+                }
 
         # 5. Calculate execution costs (on the quantity that fills)
         costs = self.cost_model.calculate_cost(
@@ -726,9 +869,15 @@ class FMPPaperBroker(BrokerBase):
                 context_kwargs, {"session": "regular"}, getattr(intent, "decision_context", None),
             )
         if fallback_context is not None:
-            context_kwargs = _with_fill_source(
-                context_kwargs, fallback_context, getattr(intent, "decision_context", None),
-            )
+            try:
+                context_kwargs = _with_fill_source(
+                    context_kwargs, fallback_context, getattr(intent, "decision_context", None),
+                    strict=yahoo_priced,
+                )
+            except Exception as tag_err:  # noqa: BLE001 - only a Yahoo-priced fill raises
+                msg = f"Yahoo-priced fill not booked: its price source could not be recorded ({tag_err})"
+                _note_yahoo_reject("tag_failed", intent.symbol, msg)
+                return self._error_result(client_order_id, msg, OrderStatus.REJECTED)
         # A/B/C rule-testing arm tag: forwarded only when set, so an untagged
         # intent makes exactly the apply_fill call it always made.
         _arm = getattr(intent, "experiment_arm", None)
@@ -741,6 +890,11 @@ class FMPPaperBroker(BrokerBase):
         # only when there is one; a failure to serialize is logged and the
         # fill goes ahead without it.
         _fc_json = _fill_context_json(fill_context)
+        if yahoo_priced and (not _fc_json or YAHOO_FMP_UNAVAILABLE_SOURCE not in _fc_json):
+            # Fail closed: a Yahoo-priced fill is only booked with its tag.
+            msg = "Yahoo-priced fill not booked: its fill context (quote_source) could not be stored"
+            _note_yahoo_reject("tag_failed", intent.symbol, msg)
+            return self._error_result(client_order_id, msg, OrderStatus.REJECTED)
         fc_kwargs = {"fill_context_json": _fc_json} if _fc_json else {}
         success = await asyncio.to_thread(
             self.store.apply_fill,
@@ -1208,11 +1362,24 @@ class FMPPaperBroker(BrokerBase):
         non-finite price, or older than ``PAPER_FILL_MAX_QUOTE_AGE_SECONDS``).
 
         Same ``fmp_client.quote`` call and the same validity/freshness rules as
-        ``submit_order`` (no new vendor path, and no yfinance fallback: a caller
-        sizing an order needs the price the fill will use). Never raises.
+        ``submit_order``. A stale FMP quote gets no fallback here (None). When
+        the FMP call itself FAILS with an outage, the same FMP-outage Yahoo
+        fallback as ``submit_order`` applies (:meth:`_yahoo_outage_quote`,
+        regular session only), and the quote is memoised for 60 s so the fill
+        uses the same Yahoo trade the order was sized on. Never raises.
         """
         try:
             resp = await asyncio.to_thread(fmp_client.quote, symbol)
+        except Exception as exc:  # noqa: BLE001
+            yahoo, why = await self._yahoo_outage_quote(symbol, exc)
+            if yahoo is not None:
+                return yahoo[0]
+            logger.warning(
+                f"FMPPaperBroker: live quote for {symbol} unavailable: {exc}"
+                + (f"; Yahoo fallback: {why}" if why else "")
+            )
+            return None
+        try:
             if not resp or not isinstance(resp, list):
                 return None
             quote_data = resp[0]
@@ -1230,6 +1397,172 @@ class FMPPaperBroker(BrokerBase):
         except Exception as exc:  # noqa: BLE001 - fail closed: no quote, no sizing
             logger.warning(f"FMPPaperBroker: live quote for {symbol} unavailable: {exc}")
             return None
+
+    async def _yahoo_outage_quote(self, symbol: str, fmp_exc: BaseException, *,
+                                  intent_session: Optional[str] = None):
+        """``((price, fallback_context), None)`` from Yahoo's latest 1-minute
+        trade when FMP's ``/quote`` call failed with an OUTAGE, else
+        ``(None, why)`` (``why`` None = not attempted: not an outage, so the
+        caller's FMP error stands alone).
+
+        All of these must hold (fail closed on every unknown):
+
+        * ``fmp_client.is_outage(fmp_exc)``: 429, a usage-limit body, 5xx,
+          transport error, retries exhausted, an open cooldown (or a future
+          byte-budget skip). A bad key, an out-of-plan endpoint or value, a
+          404, an unparseable body or a missing key never qualify.
+        * ``PAPER_FILL_FMP_OUTAGE_YAHOO_FALLBACK_ENABLED`` and
+          ``FMP_FALLBACK_ENABLED``.
+        * The intent's session is None / ``"regular"`` AND the wall clock's
+          paper session is ``"regular"`` (pre/post and closed: never).
+        * Yahoo's newest 1-minute bar (``YFinanceProvider.get_latest_trade``:
+          its close and its own start time) is from today, at or after
+          today's 09:30 ET open, at most ``PAPER_FILL_MAX_QUOTE_AGE_SECONDS``
+          old (the rule an FMP quote is held to), with a finite price > 0.
+        * Within the per-cycle fetch cap
+          (``PAPER_FILL_FMP_OUTAGE_YAHOO_MAX_FETCHES_PER_CYCLE``); a quote
+          memoised in the last 60 s is reused without a fetch, its age
+          re-checked now.
+
+        Never raises."""
+        try:
+            if not fmp_client.is_outage(fmp_exc):
+                return None, None
+            kind = fmp_client.outage_kind(fmp_exc)
+
+            def refuse(code: str, detail: str):
+                _note_yahoo_reject(code, symbol, f"{detail} (FMP: {kind})")
+                return None, detail
+
+            if not bool(getattr(settings, "PAPER_FILL_FMP_OUTAGE_YAHOO_FALLBACK_ENABLED", True)):
+                return None, "PAPER_FILL_FMP_OUTAGE_YAHOO_FALLBACK_ENABLED is off"
+            if not bool(getattr(settings, "FMP_FALLBACK_ENABLED", True)):
+                return None, "FMP_FALLBACK_ENABLED is off"
+            if intent_session not in (None, "regular"):
+                return refuse("not_regular_session", f"order session is '{intent_session}' (FMP-only)")
+
+            def _clock():
+                from shared.market_hours import paper_session, paper_session_window
+
+                now = _wall_clock_utc()
+                return now, paper_session(now), paper_session_window(now, "pre")
+
+            try:
+                now, session, pre = await asyncio.to_thread(_clock)
+            except Exception as exc:  # noqa: BLE001
+                return refuse("clock_failed", f"session clock unavailable: {exc}")
+            if session != "regular":
+                return refuse("not_regular_session", f"wall clock session is {session or 'closed'}")
+            if pre is None:
+                return refuse("open_unknown", "today's 09:30 ET open is unknown")
+            regular_open = pre[1]  # the pre-market window ends at the 09:30 ET open
+
+            sym = str(symbol).upper().strip()
+            memo_hit = False
+            trade = None
+            with _YAHOO_OUTAGE_LOCK:
+                cached = _YAHOO_OUTAGE_MEMO.get(sym)
+                if cached is not None:
+                    if time.monotonic() - cached[2] <= _YAHOO_OUTAGE_MEMO_TTL_SECONDS:
+                        trade, memo_hit = (cached[0], cached[1]), True
+                    else:
+                        _YAHOO_OUTAGE_MEMO.pop(sym, None)
+            if trade is None:
+                owner = self._quote_book if self._quote_book is not None else self
+                if not _yahoo_fetch_allowed(owner):
+                    return refuse("cycle_cap", "per-cycle Yahoo fetch cap reached")
+                try:
+                    from data.market_data import YFinanceProvider
+
+                    trade = await asyncio.to_thread(YFinanceProvider().get_latest_trade, sym, now=now)
+                except Exception as exc:  # noqa: BLE001
+                    return refuse("yahoo_failed", f"Yahoo quote failed: {exc}")
+                if trade is None:
+                    return refuse("no_trade_today", "Yahoo has no 1-minute trade today")
+                with _YAHOO_OUTAGE_LOCK:
+                    _YAHOO_OUTAGE_MEMO[sym] = (trade[0], trade[1], time.monotonic())
+
+            price = _finite_or_none(trade[0])
+            traded_at = trade[1]
+            if price is None or not price > 0:
+                return refuse("bad_price", f"Yahoo price {trade[0]!r} is not a positive number")
+            if not isinstance(traded_at, datetime) or traded_at.tzinfo is None:
+                return refuse("no_timestamp", "Yahoo trade has no usable timestamp")
+            if traded_at < regular_open:
+                return refuse("before_open", f"Yahoo trade at {traded_at.isoformat()} is before today's open")
+            age = (_wall_clock_utc() - traded_at).total_seconds()
+            if not math.isfinite(age) or age < -_YAHOO_MAX_FUTURE_SKEW_SECONDS:
+                return refuse("no_timestamp", f"Yahoo trade time {traded_at.isoformat()} is in the future")
+            age = max(0.0, age)
+            max_age = float(getattr(settings, "PAPER_FILL_MAX_QUOTE_AGE_SECONDS", 900) or 0)
+            if max_age > 0 and age > max_age:
+                return refuse("stale", f"Yahoo trade is {age:.0f}s old (max {max_age:.0f}s)")
+            context = {
+                "price_source": YAHOO_FMP_UNAVAILABLE_SOURCE,
+                "fmp_error_kind": kind,
+                "fmp_error": str(fmp_exc)[:200],
+                "yahoo_quote_ts": traded_at.astimezone(timezone.utc).isoformat(),
+                "quote_age_s": age,
+                "memo_hit": memo_hit,
+            }
+            logger.warning(
+                f"FMPPaperBroker: FMP unavailable ({kind}) for {sym}; pricing at Yahoo's last "
+                f"1-minute trade {price} ({age:.0f}s old) [{YAHOO_FMP_UNAVAILABLE_SOURCE}]"
+            )
+            return (float(price), context), None
+        except Exception as exc:  # noqa: BLE001 - fail closed, never crash the order path
+            logger.warning(f"FMPPaperBroker: Yahoo outage fallback for {symbol} failed: {exc}")
+            return None, f"Yahoo fallback failed: {exc}"
+
+    def _yahoo_split_guard(self, symbol: str, price: float) -> Optional[str]:
+        """Why a Yahoo-priced (FMP outage) fill in ``symbol`` must be refused
+        as a possible unapplied split, or None to go ahead.
+
+        Only a symbol with an OPEN paper position (any strategy) is checked.
+        If its split check has not succeeded this ET session (the
+        ``paper_corporate_action_checks`` marker
+        ``execution/paper_corporate_actions.py`` writes only after a
+        successful FMP fetch: an outage leaves it unwritten) and the price is
+        more than ``_YAHOO_SPLIT_GUARD_MAX_DEVIATION`` away from EVERY open
+        position's average entry, the fill is refused for operator review. A
+        ledger that cannot be read refuses too (fail closed). Blocking: call
+        via asyncio.to_thread."""
+        try:
+            from data.paper_account_store import PaperPosition, _QTY_EPSILON
+            from db_config import session_scope
+            from execution.paper_corporate_actions import et_session_date
+
+            sym = str(symbol).upper().strip()
+            with session_scope(self.store.Session) as session:
+                rows = (
+                    session.query(PaperPosition.qty, PaperPosition.avg_entry_price)
+                    .filter_by(symbol=sym)
+                    .all()
+                )
+            refs = [
+                float(avg) for qty, avg in rows
+                if qty is not None and abs(float(qty)) > _QTY_EPSILON
+                and _finite_or_none(avg) is not None and float(avg) > 0
+            ]
+            if not rows or not any(
+                qty is not None and abs(float(qty)) > _QTY_EPSILON for qty, _ in rows
+            ):
+                return None  # nothing held: no split can distort a held position
+            today = et_session_date(_wall_clock_utc())
+            if sym in self.store.corporate_action_checked_symbols(today, "split"):
+                return None
+            if not refs:
+                return f"held {sym} has no usable entry price and its split check has not run today"
+            deviation = min(abs(price / ref - 1.0) for ref in refs)
+        except Exception as exc:  # noqa: BLE001 - fail closed
+            return f"split guard could not read the paper ledger: {exc}"
+        if deviation > _YAHOO_SPLIT_GUARD_MAX_DEVIATION:
+            return (
+                f"Yahoo price {price} is {deviation:.0%} from every open {sym} position's entry "
+                f"and its split check has not succeeded today (possible unapplied split; "
+                "operator review)"
+            )
+        return None
 
     def _reduces_existing_position(self, intent: OrderIntent) -> bool:
         """True only when ``intent`` shrinks an existing paper position.

@@ -1076,6 +1076,32 @@ class Settings(BaseSettings):
             "order is rejected as before. False = never. Paper ledger only."
         ),
     )
+    # 2026-12-01 (branch fmp-outage-yahoo-fills): FMP's data-usage limit was
+    # hit on 2026-11-30 and every regular-hours paper order was rejected
+    # ("FMP quote failed"). Paper behavior, operator decision: ships on.
+    PAPER_FILL_FMP_OUTAGE_YAHOO_FALLBACK_ENABLED: bool = Field(
+        default=True,
+        description=(
+            "When FMP's /quote is unavailable (HTTP 429, 5xx, a usage-limit body, a transport "
+            "error, or an open FMP cooldown; never a bad key, an out-of-plan endpoint or a bad "
+            "symbol), FMPPaperBroker prices a REGULAR-hours paper order (and "
+            "get_live_quote_price, which sleeves size with) at Yahoo's latest 1-minute trade, "
+            "held to PAPER_FILL_MAX_QUOTE_AGE_SECONDS, printed today since the 09:30 ET open, "
+            "with FMP_FALLBACK_ENABLED on. Tagged quote_source 'yahoo_fmp_unavailable'. Never in "
+            "pre/post sessions (they stay FMP-only). False = reject as before. Paper ledger only."
+        ),
+    )
+    PAPER_FILL_FMP_OUTAGE_YAHOO_MAX_FETCHES_PER_CYCLE: int = Field(
+        default=400,
+        ge=0,
+        description=(
+            "Most Yahoo quote fetches the FMP-outage fallback "
+            "(PAPER_FILL_FMP_OUTAGE_YAHOO_FALLBACK_ENABLED) makes per daemon cycle (per shared "
+            "quote book; per broker when there is none). Past it, orders are rejected as before. "
+            "Quotes reused within 60 s (sizing then fill) do not count. 0 = no fallback fetches. "
+            "Paper ledger only."
+        ),
+    )
     PAPER_TRADES_BRIDGE_EXCLUDED_STRATEGIES: list[str] = Field(
         default_factory=lambda: ["Manual Trade", "Delta Hedge", "untagged"],
         description=(

@@ -296,3 +296,25 @@ verdict (`validation/harness.py`'s gate still applies).
   This applies to every module sleeve and the random control alike, so it changes no comparison rule.
   Unchanged: the groups, the metric, which trips count, n, the read point and the decision rule; a
   sleeve whose own holding is unpriced still makes no plan that cycle.
+
+- 2026-12-01: **note only (FMP outage fallback for paper fills).** From the deploy of the
+  `fmp-outage-yahoo-fills` change, a regular-hours paper fill whose FMP `/quote` call FAILS with an outage
+  (HTTP 429, a usage-limit body, 5xx, transport error, an open FMP cooldown; never a bad key, an out-of-plan
+  endpoint or a bad symbol) may be priced at Yahoo's latest 1-minute trade instead of being rejected
+  (`PAPER_FILL_FMP_OUTAGE_YAHOO_FALLBACK_ENABLED`, default on). The freshness rule is FMP's: at most
+  `PAPER_FILL_MAX_QUOTE_AGE_SECONDS` old and printed today since the 09:30 ET open. Such a fill is tagged
+  `quote_source: "yahoo_fmp_unavailable"` in `paper_orders.fill_context_json` and `fill_price_source` in the
+  entry/exit context; every other regular fill now carries `quote_source` too (`fmp_quote`,
+  `bid_ask_fallback`, `yfinance_stale_fallback`). Extended-hours fills stay FMP-only. Module sleeves (and the
+  random control) size through `get_live_quote_price`, which uses the same fallback, so "real quotes" for
+  costs may be Yahoo's last trade during an FMP outage. Reads: the primary read includes every fill, as
+  before. Every read ALSO reports a by-closed-trade read that excludes trades with any Yahoo-priced leg, plus
+  a period flag for the outage window(s) on any NAV-based sleeve figure. Gap: from 2026-11-30 ~12:27 ET (FMP
+  data-usage limit) until the deploy, regular-hours paper orders were rejected ("FMP quote failed"). Rejected
+  entries are a gap shared by all arms. Rejected EXITS are not arm-neutral: arms that carry stops were
+  affected differently from arms that do not, so exits delayed in that window are disclosed in the read rather
+  than treated as an arm effect. Yahoo's last trade and FMP's `/quote` can differ by a few bps (a small source
+  effect, measurable through the tag), and a Yahoo-priced fill's cost model prices an unknown market cap at
+  the mid_cap tier when the FMP profile is also unavailable (net-of-cost returns slightly lower than an
+  FMP-priced fill of a large cap). Unchanged: m, the module list, the metric, the sample rule, the read point,
+  the hard stop, the bootstrap, Holm and the decision rule. Nothing above is edited by this note.

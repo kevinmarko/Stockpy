@@ -225,7 +225,66 @@ class FMPUnavailable(Exception):
 
     CONSTRAINT #6: callers convert this to ``{}`` / ``[]`` / ``NaN``. It never
     escapes into the pipeline.
+
+    ``kind`` (2026-12-01) is a machine-readable cause set by ``_fmp_get``:
+    the outage kinds :data:`OUTAGE_KINDS` (``transport``, ``http_429``,
+    ``http_5xx``, ``http_402_quota``, ``http_quota``, ``retries_exhausted``)
+    or a setup/content kind (``auth_401``, ``entitlement``,
+    ``param_value_refused``, ``http_404``, ``unparseable``). None = not set
+    (an exception raised outside ``_fmp_get``). Read it through
+    :func:`is_outage`.
     """
+
+    def __init__(self, message: str = "", kind: Optional[str] = None) -> None:
+        super().__init__(message)
+        self.kind = kind
+
+
+#: ``FMPUnavailable.kind`` values that mean "FMP is not serving us right now"
+#: (rate limit, data-usage quota, server error, network) as opposed to a setup
+#: problem (bad key, out-of-plan endpoint, bad symbol) that a fallback must not
+#: paper over. ``http_quota`` is any response whose short body says
+#: "limit reach" (FMP's data-usage / rate-limit wording), whatever its status.
+OUTAGE_KINDS: frozenset = frozenset({
+    "transport", "http_429", "http_5xx", "http_402_quota", "http_quota", "retries_exhausted",
+})
+
+#: ``FMPRequestSkipped.cause`` values that are an outage, not a setup problem.
+#: ``byte_budget`` is reserved for the usage meter (a later change).
+OUTAGE_SKIP_CAUSES: frozenset = frozenset({"cooldown", "byte_budget"})
+
+
+def is_outage(exc: BaseException) -> bool:
+    """True when ``exc`` says FMP is temporarily not serving us (429, 5xx,
+    transport error, data-usage quota, an open cooldown or a byte-budget
+    skip), so a caller may use another source for the same fact.
+
+    False for everything else, including a rejected key (401), an out-of-plan
+    endpoint or value, a 404, an unparseable body, a skip for a missing key
+    or a dead endpoint, an exception that is not an :class:`FMPUnavailable`
+    and one with no ``kind``: those are setup or content problems and stay
+    fail-closed. Never raises."""
+    try:
+        if isinstance(exc, FMPRequestSkipped):
+            return getattr(exc, "cause", None) in OUTAGE_SKIP_CAUSES
+        if isinstance(exc, FMPNotFound):
+            return False
+        if isinstance(exc, FMPUnavailable):
+            return getattr(exc, "kind", None) in OUTAGE_KINDS
+    except Exception:  # noqa: BLE001
+        return False
+    return False
+
+
+def outage_kind(exc: BaseException) -> Optional[str]:
+    """``exc``'s kind for logs and fill tags (``skip_<cause>`` for a skip),
+    or None. Never raises."""
+    try:
+        if isinstance(exc, FMPRequestSkipped):
+            return f"skip_{getattr(exc, 'cause', None)}"
+        return getattr(exc, "kind", None)
+    except Exception:  # noqa: BLE001
+        return None
 
 
 class FMPRequestSkipped(FMPUnavailable):
@@ -240,7 +299,7 @@ class FMPRequestSkipped(FMPUnavailable):
     """
 
     def __init__(self, message: str, cause: str) -> None:
-        super().__init__(message)
+        super().__init__(message, kind="skipped")
         self.cause = cause
 
 
@@ -254,7 +313,7 @@ class FMPNotFound(FMPUnavailable):
     """
 
     def __init__(self, message: str, repeat: bool = False) -> None:
-        super().__init__(message)
+        super().__init__(message, kind="http_404")
         self.repeat = repeat
 
 
@@ -573,10 +632,56 @@ def _mark_param_value_dead(path: str, name: str, key: Optional[str]) -> None:
     )
 
 
+#: FMP's data-usage / rate-limit wording ("Limit Reach . Please upgrade your
+#: plan ..."). Matched case-insensitively on a SHORT body only.
+_QUOTA_LIMIT_MARKER = "limit reach"
+#: Longest body read as a possible quota message: FMP's refusal is one line;
+#: a real data response is longer, and a news article that happens to say
+#: "debt limit reached" must never read as a quota refusal.
+_QUOTA_BODY_MAX_CHARS = 2000
+
+
+def _is_quota_limit_response(resp: Any) -> bool:
+    """True when a response's short body is FMP's data-usage / rate-limit
+    refusal ("Limit Reach ..."), whatever its HTTP status.
+
+    That body also says "upgrade your plan", one of the entitlement markers,
+    so without this check a 200/402/403 carrying it latched the endpoint dead
+    for the life of the process (no recovery when the quota resets). Only a
+    string body of at most ``_QUOTA_BODY_MAX_CHARS`` that is a bare string or
+    a small JSON object (<= 4 keys) counts; a list (real data) never does.
+    Never raises."""
+    try:
+        # Raw byte length first: a real data response (often MBs) is never
+        # decoded a second time just to be ruled out.
+        raw = getattr(resp, "content", None)
+        if isinstance(raw, (bytes, bytearray)) and len(raw) > 4 * _QUOTA_BODY_MAX_CHARS:
+            return False
+        text = getattr(resp, "text", None)
+        if not isinstance(text, str) or not text or len(text) > _QUOTA_BODY_MAX_CHARS:
+            return False
+        if _QUOTA_LIMIT_MARKER not in text.lower():
+            return False
+        try:
+            parsed = json.loads(text)
+        except (TypeError, ValueError):
+            return True  # plain-text refusal
+        if isinstance(parsed, str):
+            return True
+        if isinstance(parsed, dict):
+            return len(parsed) <= 4
+        return False
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def _is_plan_restriction_402(resp: Any) -> bool:
     """True when a 402 body says the endpoint is outside this account's plan
     (FMP: "Restricted Endpoint: ... not available under your current
-    subscription"), as opposed to a billing/quota 402 that may clear."""
+    subscription"), as opposed to a billing/quota 402 that may clear. A
+    "limit reach" quota body is never a plan restriction."""
+    if _is_quota_limit_response(resp):
+        return False
     try:
         text = str(getattr(resp, "text", "") or "")[:2000].lower()
     except Exception:
@@ -815,7 +920,7 @@ def _fmp_get(path: str, params: Optional[Dict[str, Any]] = None) -> Any:
             # exception is reachable neither as ``__cause__`` nor as
             # ``__context__`` (an ``exc_info=True`` log or a chain walk would
             # otherwise print the key).
-            raise FMPUnavailable(transport_error) from None
+            raise FMPUnavailable(transport_error, kind="transport") from None
 
         try:
             status = int(getattr(resp, "status_code", 200))
@@ -825,7 +930,11 @@ def _fmp_get(path: str, params: Optional[Dict[str, Any]] = None) -> Any:
         if status == 429 or 500 <= status < 600:
             _fmp_note_failure(threshold, cooldown)
             _bump(path, "failures")
-            last_exc = FMPUnavailable(f"FMP returned HTTP {status} for '{path}'.")
+            if status == 429:
+                kind = "http_quota" if _is_quota_limit_response(resp) else "http_429"
+            else:
+                kind = "http_5xx"
+            last_exc = FMPUnavailable(f"FMP returned HTTP {status} for '{path}'.", kind=kind)
             if attempt >= max_retries or _fmp_in_cooldown():
                 break
             wait = _fmp_retry_after_seconds(resp, backoff * (2 ** attempt))
@@ -837,6 +946,21 @@ def _fmp_get(path: str, params: Optional[Dict[str, Any]] = None) -> Any:
                 time.sleep(wait)
             continue
 
+        if status in (200, 402, 403) and _is_quota_limit_response(resp):
+            # FMP's data-usage / rate-limit refusal ("Limit Reach . Please
+            # upgrade your plan ..."), whatever the status it came with. It
+            # also says "upgrade your plan", an entitlement marker, so it is
+            # caught HERE, before the 402/403/200-entitlement paths below
+            # would latch the endpoint dead for the life of the process: it is
+            # transient (counts toward the cooldown, never latched), so a
+            # long-lived daemon recovers once the quota resets (2026-12-01,
+            # docs/known_issues/fmp_data_usage_limit_2026_11.md).
+            _fmp_note_failure(threshold, cooldown)
+            _bump(path, "failures")
+            raise FMPUnavailable(
+                f"FMP refused '{path}' with a usage-limit body (HTTP {status}).", kind="http_quota",
+            )
+
         if status == 402 and not _is_plan_restriction_402(resp):
             # A 402 that is NOT a plan restriction (billing lapse, quota or
             # bandwidth limit) is transient: it counts toward the cooldown
@@ -844,7 +968,9 @@ def _fmp_get(path: str, params: Optional[Dict[str, Any]] = None) -> Any:
             # the process, so a long-lived daemon recovers once FMP does.
             _fmp_note_failure(threshold, cooldown)
             _bump(path, "failures")
-            raise FMPUnavailable(f"FMP returned HTTP 402 (not a plan restriction) for '{path}'.")
+            raise FMPUnavailable(
+                f"FMP returned HTTP 402 (not a plan restriction) for '{path}'.", kind="http_402_quota",
+            )
 
         # Everything below is a DEFINITE answer from a responsive host, so the
         # consecutive-failure run is cleared regardless of what the answer is.
@@ -863,7 +989,7 @@ def _fmp_get(path: str, params: Optional[Dict[str, Any]] = None) -> Any:
                     "degrade to its fallback/NaN path until the key is fixed "
                     "in .env. Logged once per process."
                 )
-            raise FMPUnavailable(f"FMP rejected the API key (HTTP 401) on '{path}'.")
+            raise FMPUnavailable(f"FMP rejected the API key (HTTP 401) on '{path}'.", kind="auth_401")
 
         if status in (402, 403):
             # FMP answers an out-of-plan endpoint with 402 "Restricted Endpoint"
@@ -878,10 +1004,11 @@ def _fmp_get(path: str, params: Optional[Dict[str, Any]] = None) -> Any:
                 _mark_param_value_dead(path, *refused)
                 raise FMPUnavailable(
                     f"FMP refused {refused[0] or 'a parameter'} value on '{path}' "
-                    f"(HTTP {status}); the endpoint stays live."
+                    f"(HTTP {status}); the endpoint stays live.",
+                    kind="param_value_refused",
                 )
             _mark_endpoint_dead(latch, f"HTTP {status}")
-            raise FMPUnavailable(f"FMP endpoint '{latch}' returned HTTP {status}.")
+            raise FMPUnavailable(f"FMP endpoint '{latch}' returned HTTP {status}.", kind="entitlement")
 
         if status == 404:
             # A bad symbol / bad query, not an unhealthy host. No retry, no
@@ -900,7 +1027,8 @@ def _fmp_get(path: str, params: Optional[Dict[str, Any]] = None) -> Any:
             _bump(path, "failures")
             raise FMPUnavailable(
                 f"FMP returned an unparseable body for '{path}': "
-                f"{type(exc).__name__}: {_redact_secrets(exc, api_key)}"
+                f"{type(exc).__name__}: {_redact_secrets(exc, api_key)}",
+                kind="unparseable",
             ) from None
 
         if _is_access_denied(payload):
@@ -913,11 +1041,12 @@ def _fmp_get(path: str, params: Optional[Dict[str, Any]] = None) -> Any:
                 _mark_param_value_dead(path, *refused)
                 raise FMPUnavailable(
                     f"FMP refused {refused[0] or 'a parameter'} value on '{path}' "
-                    "(HTTP 200 entitlement body); the endpoint stays live."
+                    "(HTTP 200 entitlement body); the endpoint stays live.",
+                    kind="param_value_refused",
                 )
             _mark_endpoint_dead(latch, "HTTP 200 with an entitlement error body")
             raise FMPUnavailable(
-                f"FMP endpoint '{latch}' returned an entitlement error body."
+                f"FMP endpoint '{latch}' returned an entitlement error body.", kind="entitlement",
             )
 
         # An empty [] / {} is returned as-is, NOT raised: "this symbol has no
@@ -928,7 +1057,7 @@ def _fmp_get(path: str, params: Optional[Dict[str, Any]] = None) -> Any:
 
     # Reached only when the retry budget was exhausted against a 429/5xx —
     # every one of those attempts already incremented `failures` above.
-    raise last_exc or FMPUnavailable(f"FMP request to '{path}' failed.")
+    raise last_exc or FMPUnavailable(f"FMP request to '{path}' failed.", kind="retries_exhausted")
 
 
 # ---------------------------------------------------------------------------

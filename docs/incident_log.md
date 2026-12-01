@@ -22,6 +22,28 @@ per-signal operator log.
 
 ## Entries
 
+### 2026-11-30 — FMP data-usage limit reached; every regular-hours paper order rejected
+
+- **Detected:** paper orders rejected with `FMP quote failed: …` from about 12:27 ET, and the
+  sleeves sizing nothing (`get_live_quote_price` returned None); seen by the operator.
+- **Symptom:** every regular-hours paper order (main_pipeline and every sleeve) rejected for the
+  rest of the session. Marks kept updating (they already fall back to yfinance). The main_pipeline
+  BUY freeze the same day had a separate cause (the unpriced-mark risk gate; PR #1590).
+- **Root cause:** FMP refused the account after its data-usage limit was reached (bulk history
+  reloads and full refetches 2026-11-27..11-30, per an operator audit; the byte figures are
+  estimates). The paper broker priced fills from FMP's `/quote` only, with no fallback for an
+  unavailable FMP. Latent: FMP's "Limit Reach … upgrade your plan" body matched an entitlement
+  marker and could latch an endpoint dead for the life of the daemon.
+- **Remediation:** branch `fmp-outage-yahoo-fills` (2026-12-01): regular-hours paper fills and
+  sleeve sizing fall back to Yahoo's latest 1-minute trade while FMP is unavailable (same freshness
+  rule, tagged, capped, split guard), and a "limit reach" body is a transient quota error that never
+  latches. Write-up: `docs/known_issues/fmp_data_usage_limit_2026_11.md`; playbook:
+  `docs/RUNBOOK.md` §3.33. Operator actions: lab scheduler kept unloaded, no bulk scripts, fewer
+  daemon restarts, `.env` news page limits reduced.
+- **Pause taken?** no (paper only; no real-money path affected).
+- **Follow-up:** FMP byte meter and budget guard, incremental lab bar store, daemon-side news and
+  earnings cuts (planned PRs); a dated lab note for the 2026-12-01 start with no target books.
+
 ### 2026-08-13 — ForecastTracker bypassed LOCAL_DATA_ROOT, split forecast_errors across two databases
 
 - **Detected:** direct manual inspection (comparing `lsof` output for the running

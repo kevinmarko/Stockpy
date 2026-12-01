@@ -1986,6 +1986,49 @@ queue never reports unpriced marks and skips these checks. To change the limit, 
 `RISK_GATE_MAX_UNPRICED_EQUITY_FRACTION` in the Settings editor ("Risk Gate"); keep it below
 `DAILY_LOSS_LIMIT_PCT`, because the daily loss check counts the unpriced value as a loss.
 
+### 3.33 FMP 429 / data-usage limit: what degrades, what still trades (2026-12-01)
+
+**Symptom.** Paper orders rejected with `FMP quote failed: FMP returned HTTP 429 …` (or `… usage-limit
+body …`, `… cooldown is open …`); `investyo.log` shows `FMP cooldown active`; the FMP dashboard shows the
+data-usage limit reached. First seen 2026-11-30 ~12:27 ET
+(`docs/known_issues/fmp_data_usage_limit_2026_11.md`).
+
+**What still works while FMP is down (no action needed).**
+
+- **Regular-hours paper fills** (main_pipeline and every sleeve, including sizing through
+  `get_live_quote_price`) are priced at Yahoo's latest 1-minute trade when the FMP `/quote` call fails
+  with an outage, under FMP's freshness rule (≤ `PAPER_FILL_MAX_QUOTE_AGE_SECONDS`, printed today since
+  09:30 ET). Each such fill logs `FMP unavailable (<kind>) for SYM; pricing at Yahoo's last 1-minute trade …`
+  and is tagged `quote_source: "yahoo_fmp_unavailable"` in `paper_orders.fill_context_json`. Switch:
+  `PAPER_FILL_FMP_OUTAGE_YAHOO_FALLBACK_ENABLED` (default on); cap: `PAPER_FILL_FMP_OUTAGE_YAHOO_MAX_FETCHES_PER_CYCLE`.
+- **Marks, bars and fundamentals** fall back through `CompositeProvider` to yfinance/Yahoo
+  (`FMP_FALLBACK_ENABLED`).
+
+**What degrades.**
+
+- **Extended-hours paper trading** (pre/post) stays FMP-only: those orders are rejected until FMP is back.
+- **Refusals** log `Yahoo fallback refused (<code>, #n this process)`: `stale` (Yahoo bar older than the max
+  age; symbols with ~15-min delayed Yahoo data always land here), `no_trade_today`, `cycle_cap`,
+  `split_guard` (held symbol, split check not done today, price >30% from every entry: **review by
+  hand**, the ex-date may need applying once FMP is back), `not_regular_session`, `tag_failed`.
+- **Corporate actions** (`/splits`, `/dividends`) are not applied; the check retries every cycle and
+  catches up when FMP answers.
+- **News, earnings, FMP-only feeds** come back empty (signals degrade to neutral).
+- **Robinhood / real money: no change.** The queue and live paths never use this fallback.
+
+**What to do.**
+
+1. Do not restart the daemon repeatedly (each restart refetches news/earnings). Keep
+   `com.investyo.lab-scheduler` unloaded and run no bulk scripts (`lab_backtest`, `lab_sleeve_build
+   --rehearse`, `refresh_validations`, history backfills, `repair_price_bars_adjustment`, `verify_fmp_*`).
+2. Check how many fills went to Yahoo: grep `investyo.log` for `yahoo_fmp_unavailable` and
+   `Yahoo fallback refused`; in the DB, `paper_orders.fill_context_json LIKE '%yahoo_fmp_unavailable%'`.
+3. Review every `split_guard` refusal by hand.
+4. When FMP answers again the cooldown closes by itself; a "limit reach" body no longer latches an
+   endpoint dead, so no restart is needed to recover.
+5. To turn the fallback off (reject as before): set `PAPER_FILL_FMP_OUTAGE_YAHOO_FALLBACK_ENABLED=false`
+   (web app Settings or `.env` + restart; a `.env` write must also clear any runtime-flags override).
+
 ## 4. Contacts
 
 | Role | Contact | Notes |
