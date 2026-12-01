@@ -256,12 +256,44 @@ def append_symbols(
     )
 
 
+def _drop_empty_header_blocks(lines: List[str], prefix: str) -> List[str]:
+    """*lines* without any comment line that starts with *prefix* and has no
+    ticker under it (its block runs to the next comment line or the end), and
+    without the single blank spacer line right before such a header. Every
+    other comment, blank line and ticker is kept as is."""
+    drop: set = set()
+    for i, line in enumerate(lines):
+        if not line.strip().startswith(prefix):
+            continue
+        has_ticker = False
+        for nxt in lines[i + 1:]:
+            stripped = nxt.strip()
+            if stripped.startswith("#"):
+                break
+            if stripped:
+                has_ticker = True
+                break
+        if has_ticker:
+            continue
+        drop.add(i)
+        if i > 0 and not lines[i - 1].strip():
+            drop.add(i - 1)
+    return [line for i, line in enumerate(lines) if i not in drop]
+
+
 def remove_symbols(
     symbols: List[str],
     path: Optional[Path] = None,
+    *,
+    empty_header_prefix: Optional[str] = None,
 ) -> List[str]:
     """Remove *symbols* from ``watchlist.txt``, preserving every comment and
     blank line. Symbols not present in the file are silently ignored.
+
+    ``empty_header_prefix``: when given, a write also drops each comment line
+    starting with it whose block has no ticker left (and its blank spacer), so
+    a caller's own ``# added via ...`` headers do not pile up empty. Nothing
+    else is touched, and with no symbol removed nothing is written.
 
     Returns the (normalized, deduped) subset of *symbols* that was actually
     present and removed — never a fabricated success for a no-op write
@@ -286,6 +318,9 @@ def remove_symbols(
 
         if not removed:
             return []
+
+        if empty_header_prefix:
+            new_lines = _drop_empty_header_blocks(new_lines, empty_header_prefix)
 
         # Write back, ensure trailing newline
         content = "\n".join(new_lines)

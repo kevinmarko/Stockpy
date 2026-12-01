@@ -273,7 +273,8 @@ _YAHOO_SPLIT_GUARD_MAX_DEVIATION = 0.30
 _YAHOO_MAX_FUTURE_SKEW_SECONDS = 60.0
 
 _YAHOO_OUTAGE_LOCK = threading.Lock()
-# symbol -> (price, traded_at_utc, stored_monotonic)
+# symbol -> (price, traded_at_utc, stored_monotonic), or for a memoised Yahoo miss
+# (None, None, stored_monotonic, reject_code, detail)
 _YAHOO_OUTAGE_MEMO: Dict[str, tuple] = {}
 # id(cycle owner: the shared quote book, else the broker) -> Yahoo fetches made.
 # The entry is dropped when its owner is garbage-collected (weakref.finalize),
@@ -1504,13 +1505,28 @@ class FMPPaperBroker(BrokerBase):
             sym = str(symbol).upper().strip()
             memo_hit = False
             trade = None
+            memoised_miss = None
             with _YAHOO_OUTAGE_LOCK:
                 cached = _YAHOO_OUTAGE_MEMO.get(sym)
                 if cached is not None:
                     if time.monotonic() - cached[2] <= _YAHOO_OUTAGE_MEMO_TTL_SECONDS:
-                        trade, memo_hit = (cached[0], cached[1]), True
+                        if cached[0] is None:
+                            # A memoised miss: (None, None, stored, code, detail).
+                            memoised_miss = (cached[3], cached[4])
+                        else:
+                            trade, memo_hit = (cached[0], cached[1]), True
                     else:
                         _YAHOO_OUTAGE_MEMO.pop(sym, None)
+            if memoised_miss is not None:
+                return refuse(memoised_miss[0], f"{memoised_miss[1]} (memoised)")
+
+            def _memo_miss(code: str, detail: str) -> None:
+                # Same TTL as a hit (batch review 14, br006): a dead name must
+                # not spend the cycle's Yahoo fetch cap on every lookup. A miss
+                # is a refusal, never a price.
+                with _YAHOO_OUTAGE_LOCK:
+                    _YAHOO_OUTAGE_MEMO[sym] = (None, None, time.monotonic(), code, detail)
+
             if trade is None:
                 owner = self._quote_book if self._quote_book is not None else self
                 if not _yahoo_fetch_allowed(owner):
@@ -1520,9 +1536,13 @@ class FMPPaperBroker(BrokerBase):
 
                     trade = await asyncio.to_thread(YFinanceProvider().get_latest_trade, sym, now=now)
                 except Exception as exc:  # noqa: BLE001
-                    return refuse("yahoo_failed", f"Yahoo quote failed: {exc}")
+                    detail = f"Yahoo quote failed: {exc}"
+                    _memo_miss("yahoo_failed", detail)
+                    return refuse("yahoo_failed", detail)
                 if trade is None:
-                    return refuse("no_trade_today", "Yahoo has no 1-minute trade today")
+                    detail = "Yahoo has no 1-minute trade today"
+                    _memo_miss("no_trade_today", detail)
+                    return refuse("no_trade_today", detail)
                 with _YAHOO_OUTAGE_LOCK:
                     _YAHOO_OUTAGE_MEMO[sym] = (trade[0], trade[1], time.monotonic())
 

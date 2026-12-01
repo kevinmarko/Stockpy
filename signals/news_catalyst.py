@@ -1034,10 +1034,15 @@ class NewsCatalystSignal(SignalModule):
         return True
 
     def _prefetch_for_cycle(self, symbols: List[str]) -> None:
-        """Run :func:`_prefetch_company_headlines` once for this cycle, before
-        the first per-symbol news reader (the multi-source ingestion), and
-        remember it so :meth:`_score_via_provider` does not repeat it. Same
-        window as the headline reader (``NEWS_LOOKBACK_DAYS``). Never raises."""
+        """Run :func:`_prefetch_company_headlines` for this cycle, before the
+        first per-symbol news reader (the multi-source ingestion). Same window
+        as the headline reader (``NEWS_LOOKBACK_DAYS``). Never raises.
+
+        It records nothing: :func:`_prefetch_company_headlines` swallows its own
+        failures, so "it returned" does not mean "it refreshed", and
+        :meth:`_score_via_provider` always runs its own pass afterwards (zero
+        requests when every symbol is still recent, a re-batch when a slow
+        ingestion let them age past ``RECENT_FETCH_SECONDS``)."""
         try:
             from settings import settings as _settings
 
@@ -1049,7 +1054,6 @@ class NewsCatalystSignal(SignalModule):
             _prefetch_company_headlines(
                 symbols, int(_settings.NEWS_LOOKBACK_DAYS), datetime.now(timezone.utc),
             )
-            self._headlines_prefetched = True
         except Exception as exc:  # CONSTRAINT #6: readers still fetch per symbol
             logger.warning("news catalyst cycle prefetch failed: %s", exc)
 
@@ -1178,7 +1182,6 @@ class NewsCatalystSignal(SignalModule):
         # first -- otherwise every warm symbol is fetched one by one, becomes
         # "recent", and the batch below finds nothing left to do (live
         # 2026-12-01: 101 single /news/stock requests + 7 batch ones).
-        self._headlines_prefetched = False
         self._prefetch_for_cycle(symbols)
         self._run_multi_source_ingestion(symbols)
         self._read_sentiment_credibility_aggregate()
@@ -1252,10 +1255,11 @@ class NewsCatalystSignal(SignalModule):
         # FMP PR 5: refresh the warm symbols' stored news with one merged
         # stream per batch first; the per-symbol reads below then find them
         # recent. Cold/gap/lagging symbols are left to the per-symbol path.
-        # (FMP PR 7: pre_compute already ran it before the sentiment ingestion
-        # that reads the store first; a second pass is skipped then.)
-        if not getattr(self, "_headlines_prefetched", False):
-            _prefetch_company_headlines(symbols, lookback, now)
+        # (FMP PR 7: pre_compute also ran it before the sentiment ingestion
+        # that reads the store first. This second pass always runs: it sends
+        # no request while every symbol is recent, and re-batches them when a
+        # slow ingestion outlasted RECENT_FETCH_SECONDS or the first failed.)
+        _prefetch_company_headlines(symbols, lookback, now)
         fetched = _fetch_symbol_inputs_all(symbols, lookback)
 
         # Phase 2 -- scoring (FinBERT is not shared across threads) and every

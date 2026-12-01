@@ -301,7 +301,8 @@ def test_step_passes_unknown_inputs_to_sync_as_none(files, monkeypatch):
 
     DiscoveryWatchlistStep().run(_ctx(files, robinhood_positions=None))
 
-    assert calls[0]["protected"] is None and calls[0]["excluded"] is None
+    # Lazy callables since batch review 14 (br009); their value is still None.
+    assert calls[0]["protected"]() is None and calls[0]["excluded"]() is None
 
 
 def test_all_open_position_symbols_spans_strategies(tmp_path):

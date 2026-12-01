@@ -6317,8 +6317,11 @@ class DiscoveryWatchlistStep(PipelineStep):
 
             report = sync(
                 readings=_advisory_readings(ctx.recommendations),
-                protected=_discovery_watch_protected(ctx),
-                excluded=_discovery_watch_excluded(),
+                # Lazy: the holdings and rating-drop reads run only when this
+                # cycle has a removal or an import to decide (batch review 14,
+                # br009); None still means unknown (nothing removed/imported).
+                protected=lambda: _discovery_watch_protected(ctx),
+                excluded=_discovery_watch_excluded,
                 watchlist_path=Path(ctx.watchlist_file or "watchlist.txt"),
                 may_persist=lambda: should_persist(ctx),
             )
