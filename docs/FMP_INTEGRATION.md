@@ -1163,3 +1163,31 @@ WHERE path='earnings' GROUP BY 1,2`.
 a call, not confirmed by the ledger (callers are NULL on most rows). `exchange-market-hours` (about 200 bytes)
 is polled by several processes with separate 60 s caches; the documented replacement is `holidays-by-exchange`.
 Largest remaining byte sinks: `news/stock` and `historical-price-eod/dividend-adjusted`.
+
+## 20. News: the batch refresh runs before the first per-symbol reader (2026-12-01, PR 7)
+
+Plan `.claude/fmp_pr7_news_batch_first_implementation_plan.md`, walkthrough
+`.claude/fmp_pr7_news_batch_first_walkthrough.md`.
+
+**Evidence (live 13:08 ET cycle, byte ledger + `investyo.log`):** `news/stock` made 108 requests (330 KB): 7 batched
+(`ET+19`-style ledger symbols) and 101 single-symbol, the singles between 13:14:43 and 13:15:4x, the batch at
+13:15:46 with `skipped {'recent': 101}`.
+
+**Cause.** `NewsCatalystSignal.pre_compute` (`signals/news_catalyst.py`) called `_run_multi_source_ingestion`
+first. With `fmp_news` in `SENTIMENT_SOURCES`, that runs `CompositeSentimentSource.fetch_and_archive` per symbol ->
+`FMPNewsSource.fetch_range` (`data/sentiment_sources.py`, `ensure_fresh`), one `/news/stock` request per warm symbol
+that moved its coverage to "now". The batch prefetch inside `_score_via_provider` ran afterwards and found those
+symbols "recent" (`RECENT_FETCH_SECONDS` = 300) and skipped them.
+
+**Fix.** `pre_compute` now calls `_prefetch_company_headlines` once (via `NewsCatalystSignal._prefetch_for_cycle`)
+before the ingestion, with the same window the headline reader uses (`NEWS_LOOKBACK_DAYS`). It records
+`_headlines_prefetched`, and `_score_via_provider` skips its own prefetch then (a direct caller still gets it).
+Gates are unchanged (`FMP_NEWS_ENABLED`, `FMP_API_KEY`, `FMP_NEWS_BATCH_SYMBOLS <= 1` no-op); the prefetch never
+raises, and a failed batch changes no coverage, so the per-symbol path still runs. Which articles are scored and
+the sentiment logic are untouched; only when the shared store is refreshed changed. No cycle deadline is passed
+(neither did the PR 5 call); the batch is bounded by `FMP_NEWS_MAX_PAGES`.
+
+**Expected requests per warm cycle.** About `ceil(warm symbols / 25)` batched requests (4 for about 100
+symbols; FMP answers only the first 25 listed), plus per-symbol requests only for cold, gap, lagging or
+full-walk-due symbols. Not yet measured live: re-run `fmp-usage-measure` on the first warm cycle after deploy and
+compare with the 108 requests above.
