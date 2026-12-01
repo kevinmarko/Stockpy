@@ -418,47 +418,67 @@ def store_bars(symbols: List[str], start: str, end: str, cache: Optional[Path], 
                job_name: str = "lab_backtest", force: bool = False) -> Dict[str, Any]:
     """The lab's bars from the FMP bar store: one admitted job tops the store up
     (only what it lacks), then an offline read. Raises :class:`BarsUnavailable`
-    unless the manifest is complete. ``cache`` is an atomic snapshot of the
-    store's data, reused only while the manifest is unchanged. ``"end"`` is the
+    unless the manifest is complete, and for any store failure (a busy or
+    broken store, no calendar): nothing is built and the next pass retries.
+    ``cache`` is an atomic snapshot of the store's data, reused only while the
+    manifest is unchanged; failing to write it only warns. ``"end"`` is the
     last final session served (an unfinished bar is never served)."""
+    import sqlite3 as _sqlite3
+
     from data import eod_bar_store as ebs
 
     if not ebs.store_enabled():
         raise BarsUnavailable("EOD_BAR_STORE_ENABLED is off: the lab is stopped (it reads bars only from the "
                               "FMP bar store)")
-    store = ebs.get_store()
     variants = [RETURNS_VARIANT, UNIVERSE_VARIANT]
-    manifest = store.run_job(job_name, symbols, variants, start, end, force=force, echo=logger.info)
-    if not manifest.complete:
-        raise BarsUnavailable(f"bars unavailable: {manifest.summary()}", refused=manifest.refused)
-    hashes = {"manifest_sha": manifest.manifest_sha, "epoch_sha": manifest.epoch_sha,
-              "universe_sha": manifest.universe_sha}
-    if cache is not None and Path(cache).exists():
-        try:
-            payload = pd.read_pickle(cache)  # nosec B301 - this script's own snapshot file
-        except Exception as exc:  # noqa: BLE001 -- an unreadable snapshot is rebuilt from the store
-            logger.warning("bars snapshot %s unreadable (%s); reading the store", cache, exc)
-            payload = None
-        if isinstance(payload, dict) and payload.get("kind") == SNAPSHOT_KIND \
-                and payload.get("manifest_sha") == manifest.manifest_sha:
-            logger.info("using the bars snapshot %s (manifest %s)", cache, manifest.manifest_sha[:12])
-            return dict(payload["data"])
-    e = manifest.end
-    adj = store.read_wide(symbols, RETURNS_VARIANT, start, e)
-    raw = store.read_wide(symbols, UNIVERSE_VARIANT, start, e)
-    data = {
-        "adj_close": adj,
-        "raw_close": raw,
-        "raw_volume": store.read_wide(symbols, UNIVERSE_VARIANT, start, e, column="Volume"),
-        "requested": len(symbols),
-        "fetched_returns": int(len(adj.columns)),
-        "fetched_universe": int(len(raw.columns)),
-        "end": e,
-        **hashes,
-    }
+    try:
+        store = ebs.get_store()
+        manifest = store.run_job(job_name, symbols, variants, start, end, force=force, echo=logger.info)
+        if not manifest.complete:
+            raise BarsUnavailable(f"bars unavailable: {manifest.summary()}", refused=manifest.refused)
+        if cache is not None and Path(cache).exists():
+            try:
+                payload = pd.read_pickle(cache)  # nosec B301 - this script's own snapshot file
+            except Exception as exc:  # noqa: BLE001 -- an unreadable snapshot is rebuilt from the store
+                logger.warning("bars snapshot %s unreadable (%s); reading the store", cache, exc)
+                payload = None
+            if isinstance(payload, dict) and payload.get("kind") == SNAPSHOT_KIND \
+                    and payload.get("manifest_sha") == manifest.manifest_sha:
+                logger.info("using the bars snapshot %s (manifest %s)", cache, manifest.manifest_sha[:12])
+                return dict(payload["data"])
+        e = manifest.end
+        data: Optional[Dict[str, Any]] = None
+        for _attempt in range(2):
+            adj = store.read_wide(symbols, RETURNS_VARIANT, start, e)
+            raw = store.read_wide(symbols, UNIVERSE_VARIANT, start, e)
+            vol = store.read_wide(symbols, UNIVERSE_VARIANT, start, e, column="Volume")
+            # The three reads are separate transactions: a concurrent full
+            # refetch could re-adjust a symbol between them. The manifest is
+            # recomputed after the read and must be unchanged (review finding f).
+            after = store.manifest(symbols, variants, start, e)
+            if after.complete and after.manifest_sha == manifest.manifest_sha:
+                data = {"adj_close": adj, "raw_close": raw, "raw_volume": vol, "requested": len(symbols),
+                        "fetched_returns": int(len(adj.columns)), "fetched_universe": int(len(raw.columns)),
+                        "end": e, "manifest_sha": manifest.manifest_sha, "epoch_sha": manifest.epoch_sha,
+                        "universe_sha": manifest.universe_sha}
+                break
+            logger.warning("the bar store changed during the read (manifest %s -> %s); reading again",
+                           manifest.manifest_sha[:12], after.manifest_sha[:12])
+            manifest = after
+            if not manifest.complete:
+                raise BarsUnavailable(f"bars unavailable: {manifest.summary()}")
+        if data is None:
+            raise BarsUnavailable("the bar store kept changing during the read; nothing built")
+    except BarsUnavailable:
+        raise
+    except (ebs.EodBarsUnavailable, _sqlite3.Error, RuntimeError, ValueError, OSError) as exc:
+        raise BarsUnavailable(f"bar store failure ({type(exc).__name__}: {exc})") from exc
     if cache is not None:
-        _write_pickle_atomic(Path(cache), {"kind": SNAPSHOT_KIND, "manifest_sha": manifest.manifest_sha,
-                                           "manifest": manifest.to_dict(), "data": data})
+        try:
+            _write_pickle_atomic(Path(cache), {"kind": SNAPSHOT_KIND, "manifest_sha": manifest.manifest_sha,
+                                               "manifest": manifest.to_dict(), "data": data})
+        except OSError as exc:  # the read is complete; the snapshot is only a convenience
+            logger.warning("bars snapshot %s not written (%s); the read stands", cache, exc)
     return data
 
 
@@ -1610,7 +1630,9 @@ def build_parser() -> argparse.ArgumentParser:
                    help="first day of data (default: 2009-01-01 for l3 and l8, 2004-01-01 for l7, "
                         "2005-01-01 for the others)")
     p.add_argument("--end", type=_parse_date, default=None,
-                   help="last day of bars (default today; with --bars-cache, the cached bars' end)")
+                   help=("last day of bars (default: the last final session; the bar store clamps a later "
+                         "date to it). An injected test fetcher with --bars-cache and no --end reuses the "
+                         "cached bars' end; pass --end for paired runs on the store path"))
     p.add_argument("--db", type=Path, default=None, help="local database (opened read-only)")
     p.add_argument("--candidates-file", type=Path, default=None, help="symbols to consider, instead of price_bars")
     p.add_argument("--exclude-file", type=Path, default=DEFAULT_EXCLUDE_FILE)

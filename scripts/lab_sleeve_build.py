@@ -71,6 +71,8 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, time, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+
+import sqlite3
 from zoneinfo import ZoneInfo
 
 if __package__ in (None, ""):
@@ -350,6 +352,8 @@ class SleeveBuilder:
     cost_model: Any = None
     is_trading_day: Optional[le.TradingDayFn] = None
     dry_run: bool = False
+    #: Run the bar store's job outside bulk hours (CLI ``--force``; the ledger logs it).
+    force: bool = False
     open_lab_store: Optional[Callable[..., Any]] = None
     guards_fn: Optional[Callable[[Path], Mapping[str, Any]]] = None
     vix_reader: Optional[Callable[[], pd.Series]] = None
@@ -420,9 +424,11 @@ class SleeveBuilder:
         try:
             data = bt.load_bars(symbols, bt.DEFAULT_STARTS[study], e, self.fetch,
                                 self.cache_dir / bars_snapshot_name(cache_family), match_end=True,
-                                job_name=f"lab_sleeve_build:{family}")
-        except bt.BarsUnavailable as exc:
-            self.emit("error", family, f"{exc}: no targets built; retried next pass")
+                                job_name=f"lab_sleeve_build:{family}", force=self.force)
+        except (bt.BarsUnavailable, sqlite3.Error, OSError, RuntimeError, ValueError) as exc:
+            # Any bar-store failure (an incomplete manifest, a busy store, no
+            # calendar, a snapshot I/O error) builds nothing; the next pass retries.
+            self.emit("error", family, f"{type(exc).__name__}: {exc}: no targets built; retried next pass")
             return None
         for col in ("adj_close", "raw_close"):
             frame = data.get(col)
@@ -676,9 +682,9 @@ class SleeveBuilder:
         try:
             data = bt.load_bars(sorted(names), start, e, self.fetch,
                                 self.cache_dir / bars_snapshot_name("lab_sleeves_recent"), match_end=True,
-                                job_name="lab_sleeve_build:recent")
-        except bt.BarsUnavailable as exc:
-            self.emit("error", "lab", f"recent {exc}: no replay or marks this pass")
+                                job_name="lab_sleeve_build:recent", force=self.force)
+        except (bt.BarsUnavailable, sqlite3.Error, OSError, RuntimeError, ValueError) as exc:
+            self.emit("error", "lab", f"recent bars: {type(exc).__name__}: {exc}: no replay or marks this pass")
             return
         adj, raw = data["adj_close"], data["raw_close"]
         if CALENDAR_SYMBOL not in adj.columns or pd.Timestamp(adj[CALENDAR_SYMBOL].dropna().index.max()).date() != pinned:
@@ -775,11 +781,12 @@ def _default_guards(output_dir: Path) -> Mapping[str, Any]:
 # The scheduler stage
 # ---------------------------------------------------------------------------
 
-def scheduler_stage(sched: Any) -> List[le.Event]:
-    """Run one builder pass from a ``scripts/lab_scheduler.py::Scheduler``."""
+def scheduler_stage(sched: Any, *, force: bool = False) -> List[le.Event]:
+    """Run one builder pass from a ``scripts/lab_scheduler.py::Scheduler``
+    (``force`` only from this CLI's ``--run --force``; the scheduler never forces)."""
     builder = SleeveBuilder(output_dir=sched.output_dir, cache_dir=sched.cache_dir, now_utc=sched.now_utc,
                             candidates_file=sched.candidates_file, exclusions_file=sched.exclusions_file,
-                            db=sched.db, dry_run=sched.dry_run)
+                            db=sched.db, dry_run=sched.dry_run, force=force)
     return builder.run()
 
 
@@ -793,7 +800,7 @@ def rehearse(signal_day: date, out_dir: Path, *, output_dir: Path, cache_dir: Pa
              is_trading_day: Optional[le.TradingDayFn] = None, vix_reader: Optional[Callable[[], pd.Series]] = None,
              facts_fetch: Callable[[str], pd.DataFrame] = bt.edgar_fetch_facts,
              fundamentals_reader: Optional[Callable[[Sequence[str]], Dict[str, pd.DataFrame]]] = None,
-             sector_of: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
+             sector_of: Optional[Dict[str, str]] = None, force: bool = False) -> Dict[str, Any]:
     """Every C1 arm's target for ``signal_day`` (its bars end that day), into
     ``out_dir``; eligibility is ignored. Refuses an ``out_dir`` inside
     ``OUTPUT_DIR/lab_sleeves``."""
@@ -804,7 +811,8 @@ def rehearse(signal_day: date, out_dir: Path, *, output_dir: Path, cache_dir: Pa
     b = SleeveBuilder(output_dir=out_dir, cache_dir=cache_dir, now_utc=datetime.now(timezone.utc),
                       candidates_file=lambda: candidates, exclusions_file=lambda: exclusions, db=db,
                       fetch=fetch, cost_model=cost_model, is_trading_day=is_trading_day, vix_reader=vix_reader,
-                      facts_fetch=facts_fetch, fundamentals_reader=fundamentals_reader, sector_of=sector_of)
+                      facts_fetch=facts_fetch, fundamentals_reader=fundamentals_reader, sector_of=sector_of,
+                      force=force)
     ok = b.is_trading_day(signal_day)
     if not ok:
         raise ValueError(f"{signal_day} is not an NYSE session")
@@ -890,6 +898,9 @@ def build_parser() -> argparse.ArgumentParser:
     mode.add_argument("--rehearse", type=date.fromisoformat, metavar="YYYY-MM-DD",
                       help="build every arm's target for this signal day into a scratch folder")
     p.add_argument("--dry-run", action="store_true", help="with --run: compute, write and push nothing")
+    p.add_argument("--force", action="store_true",
+                   help="--run / --rehearse: run the bar store's job outside bulk hours (20:00-04:00 ET on "
+                        "weekdays); logged by the usage ledger")
     p.add_argument("--out", type=Path, default=None, help="--rehearse: the scratch folder")
     p.add_argument("--skip-l3", action="store_true", help="--rehearse: leave out L3 (EDGAR fetches)")
     p.add_argument("--output-dir", type=Path, default=None)
@@ -916,7 +927,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             excl = bt.DEFAULT_EXCLUDE_FILE
         out = args.out or caches / "rehearsal" / args.rehearse.isoformat()
         summary = rehearse(args.rehearse, out, output_dir=output_dir, cache_dir=cache_dir, candidates=cand,
-                           exclusions=excl, db=args.db, skip_l3=args.skip_l3)
+                           exclusions=excl, db=args.db, skip_l3=args.skip_l3, force=args.force)
         print(json.dumps(summary, indent=2, sort_keys=True, default=str))
         return 0
     if args.run:
@@ -924,7 +935,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
         sched = lab_scheduler.Scheduler(output_dir=Path(output_dir), cache_dir=Path(cache_dir),
                                         db=args.db, dry_run=args.dry_run)
-        events = scheduler_stage(sched)
+        events = scheduler_stage(sched, force=args.force)
         for e in events:
             print(f"{e.subject}: {e.kind}: {e.detail}" + (f" ({e.path})" if e.path else ""))
         return 1 if any(e.kind == "error" for e in events) else 0

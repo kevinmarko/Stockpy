@@ -23,7 +23,9 @@ START, END = "2026-10-01", "2026-11-30"
 
 @pytest.fixture(autouse=True)
 def clock(monkeypatch):
-    pin_clock(monkeypatch, et(2026, 11, 30, 20))
+    # The next morning: END (11-30) is a past session, so a missing bar on it is
+    # a definite answer (on the day itself it may only be unpublished).
+    pin_clock(monkeypatch, et(2026, 12, 1, 2, 30))
 
 
 @pytest.fixture

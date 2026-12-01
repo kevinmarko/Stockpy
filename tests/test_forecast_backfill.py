@@ -553,6 +553,9 @@ def stub_provider(monkeypatch):
     import data.market_data as market_data
 
     monkeypatch.setattr(market_data, "CompositeProvider", _StubCompositeProvider)
+    # A provider-only run (use_fmp=False) is refused while the FMP bar store is
+    # on (PR 2b); these tests exercise the provider path with the store off.
+    monkeypatch.setattr(settings, "EOD_BAR_STORE_ENABLED", False)
 
 
 # ---------------------------------------------------------------------------

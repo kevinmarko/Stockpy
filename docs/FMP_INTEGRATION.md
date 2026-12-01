@@ -789,6 +789,14 @@ pattern (`newest_only`, `scattered`, `every_bar`) in `eod_mismatch_log`; the dai
 `eod_compare_log` (`python -m data.eod_bar_store status`) and above 20% (of at least 20 compared) the store
 alerts.
 
+**Empty answers and today's bar (review fixes).** FMP's definite empty answer for a symbol the store
+holds (a delisted name) keeps the stored rows and is a definite "no newer data" answer: the symbol is
+complete, never `vendor_truncated`, and an empty audit window is not a mismatch. `vendor_truncated` (FMP now
+starts later than the stored history) alerts with its remedy: `python -m data.eod_bar_store
+clear-truncated <SYMBOL>` or the lab exclusion list. `checked_through` never claims a bar FMP has not
+published: when `end` is today's session and its bar is absent, coverage stops at the previous session
+and the next run retries. A store error (busy, locked) stops the job with an incomplete manifest.
+
 **The weekly audit.** Once a week per symbol-variant, one random 20-bar window of older history (~2.8 KB)
 is compared exactly; a mismatch is a full refetch.
 

@@ -2120,7 +2120,18 @@ nothing written, retried next pass. `1` = an incomplete manifest (an outage, a s
 
 **One stuck symbol holds the lab for a night** by design (fail closed); pending symbols go first next
 night. `status` lists every symbol whose status is not `ok`. `vendor_truncated` is sticky: it means FMP
-stopped serving history the store holds (plan D4) and needs the operator's decision, not a retry.
+now serves a symbol's history from a later date than the store holds (plan D4) and needs the operator's
+decision, not a retry: `python -m data.eod_bar_store clear-truncated <SYMBOL> [--variant V]` keeps the
+stored rows and resumes top-ups, or add the symbol to the lab exclusion list. A symbol FMP answers with no
+bars at all (delisted) is NOT truncated: its stored rows are kept and it is complete.
+
+**Today's bar.** A run after 16:30 ET on a session counts that session as final, but a symbol whose bar FMP
+has not published yet is checked only through the previous session, so the manifest stays incomplete
+and the next run fetches it (the scheduler's 02:30 ET pass reads the previous session and is unaffected).
+
+**The sleeve builder.** `python -m scripts.lab_sleeve_build --run --force` / `--rehearse ... --force`
+runs its bar job in daytime (logged). Any bar-store failure (an incomplete manifest, a busy store, no
+calendar) is "no targets built; retried next pass".
 
 **First-week mismatch review.** Read `python -m data.eod_bar_store status` daily for the first week: the
 mismatch rate and patterns. Mostly `every_bar` (dividends, splits) is expected; many `scattered` or a rate

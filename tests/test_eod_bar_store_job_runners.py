@@ -159,7 +159,8 @@ def test_snapshot_is_reused_only_for_the_same_manifest_and_written_atomically(wo
     # a different request (another symbol set) is a different manifest: rebuilt
     d2 = bt.load_bars(["SPY", "AAA"], START, "2026-11-30", None, cache)
     assert list(d2["adj_close"].columns) == ["SPY", "AAA"] and cache.read_bytes() != before
-    # a failed write leaves the previous snapshot whole and no temp file
+    # a failed write leaves the previous snapshot whole and no temp file, and the
+    # complete read is still returned (it only warns)
     good = cache.read_bytes()
 
     def broken(obj, path, *a, **k):
@@ -167,8 +168,8 @@ def test_snapshot_is_reused_only_for_the_same_manifest_and_written_atomically(wo
         raise OSError("disk full")
 
     monkeypatch.setattr(pd, "to_pickle", broken)
-    with pytest.raises(OSError):
-        bt.load_bars(SYMS, START, "2026-11-30", None, cache)
+    d3 = bt.load_bars(SYMS, START, "2026-11-30", None, cache)
+    assert list(d3["adj_close"].columns) == SYMS
     assert cache.read_bytes() == good and [p.name for p in cache.parent.iterdir()] == ["snap.pkl"]
     del d1
 

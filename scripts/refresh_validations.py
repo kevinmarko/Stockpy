@@ -2213,6 +2213,12 @@ def _is_not_admitted(exc: BaseException) -> bool:
     return isinstance(exc, NotAdmitted)
 
 
+#: Store outcome causes that are FMP's definite per-symbol answer (the symbol
+#: is unknown, or its parameter value is refused), not a transient failure.
+_DEFINITE_SYMBOL_REFUSALS = ("not_fetched:http_404", "not_fetched:param_value_refused",
+                             "not_fetched:skipped:dead_param_value")
+
+
 def _fetch_fmp_ohlcv_batch(
     tickers: List[str], start_date: str, end_date: str, *, force: bool = False
 ) -> Dict[str, pd.DataFrame]:
@@ -2265,12 +2271,23 @@ def _fetch_fmp_ohlcv_batch(
                                     echo=lambda line: print(line, file=sys.stderr))
     missing = {t: why for t, why in res.unavailable.items() if t in set(ordered)}
     job = res.job
-    if missing and job is not None and not job.complete:
-        # Refused, or admitted for a prefix only (whatever the prefix fetched is
-        # kept in the store for the next run): the PR 2a refusal path, exit 75.
+    if missing and job is not None and job.refused:
+        # Refused before any request: PR 2a's refusal path (exit 75).
         from data.fmp_usage import NotAdmitted
 
         raise NotAdmitted(job)
+    if missing and job is not None and not job.complete:
+        # Admitted for a prefix only: what it fetched is kept in the store, but
+        # nothing is validated on a partial set. Not a refusal (exit 1).
+        raise eod_bar_store.PartialAdmission(job)
+    # A definite per-symbol vendor answer (a 404 or a refused parameter value)
+    # is recorded and the ticker is absent, as for a definite empty answer;
+    # outages, refusals, lock contention and incomplete pages stay fail-closed.
+    vendor_refused = {t: why for t, why in missing.items() if any(k in why for k in _DEFINITE_SYMBOL_REFUSALS)}
+    if vendor_refused:
+        logger.warning("_fetch_fmp_ohlcv_batch: FMP refused %d ticker(s) outright; they are absent from this "
+                       "run: %s", len(vendor_refused), vendor_refused)
+    missing = {t: why for t, why in missing.items() if t not in vendor_refused}
     if missing:
         shown = "; ".join(f"{t}: {why}" for t, why in sorted(missing.items())[:5])
         more = f" (+{len(missing) - 5} more)" if len(missing) > 5 else ""

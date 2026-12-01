@@ -223,6 +223,20 @@ class AdmissionRefused(RuntimeError):
         self.job = job
 
 
+class PartialAdmission(RuntimeError):
+    """The ledger admitted only a prefix of the job's symbols (budget). What the
+    prefix fetched is kept in the store; the job runner builds nothing from a
+    partial set and is not a refusal (``fmp_usage.NotAdmitted``, exit 75, is
+    only for ``job.refused``)."""
+
+    def __init__(self, job: Any) -> None:
+        n, k = len(getattr(job, "requested", []) or []), len(getattr(job, "admitted", []) or [])
+        super().__init__(f"FMP bulk budget admitted only {k} of {n} symbols "
+                         f"({getattr(job, 'reason', None) or 'budget'}); the fetched prefix is kept in the bar "
+                         "store and the rest waits for a later pass")
+        self.job = job
+
+
 class _StopJob(Exception):
     """Internal: an outage or a refusal; the rest of the job is not fetched."""
 
@@ -377,6 +391,17 @@ def session_on_or_before(day: Any) -> str:
 def effective_end(end: Any, now_et: Optional[datetime] = None) -> str:
     """``end`` clamped to the last final session, then to a session."""
     return session_on_or_before(min(_d(end), last_final_session(now_et).isoformat()))
+
+
+def _covered_through(end: str, frame: pd.DataFrame, now_et: datetime) -> str:
+    """How far a successful answer for a window ending on ``end`` definitively
+    reaches. A past ``end`` with no bar is a definite answer (a halted or
+    delisted name, B3). But ``end`` = today's session at/after 16:30 ET may
+    simply not be published yet: without the bar, coverage stops at the
+    previous session, so a later run retries (review finding d)."""
+    if end == now_et.date().isoformat() and pd.Timestamp(end) not in frame.index:
+        return _shift_sessions(end, -1)
+    return end
 
 
 def _estimate_bytes(start: Optional[str], end: Optional[str]) -> int:
@@ -877,6 +902,13 @@ class EodBarStore:
                 except _SymbolFailed as exc:
                     outcomes.append(Outcome(variant, sym, False, f"not_fetched:{exc.cause}", ctx.requests - before))
                     logger.warning("eod bar store: %s %s not fetched: %s", sym, variant, exc.cause)
+                except sqlite3.Error as exc:
+                    # A busy or broken store (e.g. BEGIN IMMEDIATE past the busy
+                    # timeout) stops the job: an incomplete manifest, never a raise.
+                    stop = f"store_error:{type(exc).__name__}"
+                    outcomes.append(Outcome(variant, sym, False, f"not_fetched:{stop}", ctx.requests - before))
+                    logger.error("eod bar store: job %s stopped at %s %s by a store error: %s", name, sym,
+                                 variant, exc)
         self._alert_on_mismatch_rate(ctx)
         manifest = self.manifest(symbols, variants, start, end_eff, need_ohlc, outcomes=outcomes)
         manifest.requests = ctx.requests
@@ -931,7 +963,8 @@ class EodBarStore:
     def _cold(self, conn: sqlite3.Connection, ctx: _JobContext, variant: str, sym: str, start: str, end: str) -> None:
         frame = self._fetch(ctx, variant, sym, start, end)
         now = _now_utc_iso()
-        cov = Coverage(variant, sym, checked_through=end, adjustment_epoch=now, last_audit_utc=now, source="fmp")
+        cov = Coverage(variant, sym, checked_through=_covered_through(end, frame, ctx.now_et),
+                       adjustment_epoch=now, last_audit_utc=now, source="fmp")
         self._floor_from_answer(cov, start, frame)
         if not frame.empty:
             cov.covered_from, cov.last_bar = _d(frame.index.min()), _d(frame.index.max())
@@ -1021,6 +1054,16 @@ class EodBarStore:
         assert cov.last_bar is not None
         lo = _shift_sessions(cov.last_bar, -OVERLAP_SESSIONS)
         fetched = self._fetch(ctx, cov.variant, cov.symbol, lo, end)
+        if fetched.empty:
+            # FMP's definite "nothing in this window" for a symbol we hold (a
+            # delisted name FMP no longer serves): keep the stored rows; it is a
+            # definite "no newer data" answer through ``end`` (review finding b).
+            logger.info("eod bar store: %s %s: FMP answered no bars for %s..%s; stored rows kept, checked "
+                        "through %s", cov.symbol, cov.variant, lo, end, end)
+            with self._tx(conn):
+                cov.checked_through = _covered_through(end, fetched, ctx.now_et)
+                self._write_cov(conn, cov)
+            return
         stored = self._stored(conn, cov.variant, cov.symbol, lo, cov.last_bar)
         bad, n = _mismatched_dates(stored, fetched)
         pattern = _pattern(bad, n, cov.last_bar)
@@ -1038,7 +1081,7 @@ class EodBarStore:
             self._insert_new(conn, cov.variant, cov.symbol, fetched, now)
             first, last = self._bounds(conn, cov.variant, cov.symbol)
             cov.covered_from, cov.last_bar = first, last
-            cov.checked_through = end
+            cov.checked_through = _covered_through(end, fetched, ctx.now_et)
             self._write_cov(conn, cov)
 
     def _audit_due(self, cov: Coverage, ctx: _JobContext, audit_all: bool) -> bool:
@@ -1070,7 +1113,9 @@ class EodBarStore:
             lo, hi = dates[i], dates[i + AUDIT_WINDOW_BARS - 1]
             fetched = self._fetch(ctx, cov.variant, cov.symbol, lo, hi)
             stored = self._stored(conn, cov.variant, cov.symbol, lo, hi)
-            bad, n = _mismatched_dates(stored, fetched)
+            # An empty answer (a delisted name FMP no longer serves) cannot be
+            # compared and is not a re-adjustment: the stored rows stand.
+            bad, n = _mismatched_dates(stored, fetched) if not fetched.empty else ([], 0)
             self._log_compare(conn, ctx, cov.variant, cov.symbol, "audit", bad, n, None,
                               "full_refetch" if bad else "ok")
             if bad:
@@ -1102,18 +1147,32 @@ class EodBarStore:
             return False
         ctx.refetch_used += estimate
         frame = self._fetch(ctx, cov.variant, cov.symbol, lo, end)
-        if cov.covered_from and (frame.empty or _d(frame.index.min()) > cov.covered_from):
+        if frame.empty:
+            # A definite empty answer for a symbol we hold: FMP no longer serves
+            # it (delisted). Keep the stored rows, no newer data through ``end``
+            # (review finding b); never vendor_truncated on this alone.
+            logger.warning("eod bar store: %s %s: a full refetch (%s) came back empty; stored rows kept",
+                           cov.symbol, cov.variant, reason)
+            with self._tx(conn):
+                cov.status = STATUS_OK
+                cov.checked_through = _covered_through(end, frame, ctx.now_et)
+                self._write_cov(conn, cov)
+            return True
+        if cov.covered_from and _d(frame.index.min()) > cov.covered_from:
             with self._tx(conn):
                 cov.status = STATUS_VENDOR_TRUNCATED
                 self._write_cov(conn, cov)
-            earliest = _d(frame.index.min()) if not frame.empty else "nothing"
             _alert("FMP history truncated",
-                   f"{cov.symbol} {cov.variant}: a full refetch from {lo} starts at {earliest}, after the stored "
-                   f"{cov.covered_from}. Nothing was written; the symbol is vendor_truncated (plan D4).")
+                   f"{cov.symbol} {cov.variant}: a full refetch from {lo} starts at {_d(frame.index.min())}, after "
+                   f"the stored {cov.covered_from}. Nothing was written; the symbol is vendor_truncated (plan D4) "
+                   "and every manifest naming it stays incomplete. Remedy: decide D4, then `python -m "
+                   f"data.eod_bar_store clear-truncated {cov.symbol} --variant {cov.variant}` (keep the stored "
+                   "rows and resume top-ups), or add the symbol to the lab exclusion list.")
             return False
         now = _now_utc_iso()
         new = Coverage(cov.variant, cov.symbol, covered_from=_d(frame.index.min()), last_bar=_d(frame.index.max()),
-                       checked_through=end, earliest_returned=_d(frame.index.min()),
+                       checked_through=_covered_through(end, frame, ctx.now_et),
+                       earliest_returned=_d(frame.index.min()),
                        history_exhausted=cov.history_exhausted, adjustment_epoch=now, last_audit_utc=now,
                        status=STATUS_OK, source="fmp")
         new.ohlc_from = new.covered_from if bool(_ohlc_complete(frame).all()) else None
@@ -1344,6 +1403,19 @@ class EodBarStore:
     # -- seeding -----------------------------------------------------------
     def import_pickles(self, paths: Sequence[Path], *, dry_run: bool = False) -> Dict[str, Any]:
         return import_pickles(self, paths, dry_run=dry_run)
+
+    def clear_truncated(self, symbol: str, variants: Optional[Sequence[str]] = None) -> int:
+        """Operator decision (plan D4): set ``vendor_truncated`` back to ``ok`` for
+        one symbol, keeping its stored rows; the next job tops it up. Returns the
+        rows changed."""
+        sym = _sym(symbol)
+        with self._conn() as conn, self._tx(conn):
+            sql = "UPDATE eod_coverage SET status = 'ok', updated_at = ? WHERE symbol = ? AND status = ?"
+            args: List[Any] = [_now_utc_iso(), sym, STATUS_VENDOR_TRUNCATED]
+            if variants:
+                sql += f" AND variant IN ({', '.join('?' * len(variants))})"
+                args += list(variants)
+            return int(conn.execute(sql, args).rowcount or 0)
 
     # -- status ------------------------------------------------------------
     def status(self, days: int = 7) -> Dict[str, Any]:
@@ -1619,8 +1691,8 @@ def load_frames(name: str, symbols: Sequence[str], variant: str, start: str, end
     store = get_store()
     try:
         manifest = store.run_job(name, syms, [variant], start, end_eff, need_ohlc, force=force, now_et=now, echo=echo)
-    except EodBarsUnavailable as exc:
-        return LoadResult({}, {s: str(exc) for s in syms}, None, None)
+    except (EodBarsUnavailable, sqlite3.Error) as exc:
+        return LoadResult({}, {s: f"store_unavailable:{exc}" for s in syms}, None, None)
     job = manifest.job
     frames: Dict[str, pd.DataFrame] = {}
     unavailable: Dict[str, str] = {}
@@ -1631,7 +1703,7 @@ def load_frames(name: str, symbols: Sequence[str], variant: str, start: str, end
             continue
         try:
             frame = store.read(s, variant, start, end_eff)
-        except EodBarsUnavailable as exc:
+        except (EodBarsUnavailable, sqlite3.Error) as exc:
             unavailable[s] = str(exc)
             continue
         if not frame.empty:
@@ -1708,6 +1780,10 @@ def build_parser() -> argparse.ArgumentParser:
     seed.add_argument("--variant", action="append", default=None)
     seed.add_argument("--need-ohlc", action="store_true")
     seed.add_argument("--force", action="store_true", help="run outside bulk hours (logged by the ledger)")
+    ct = sub.add_parser("clear-truncated", help="operator decision: set a vendor_truncated symbol back to ok "
+                                                "(stored rows kept; top-ups resume)")
+    ct.add_argument("symbol")
+    ct.add_argument("--variant", action="append", default=None, help="default: every variant")
     au = sub.add_parser("audit", help="an admitted job that audits every stored symbol-variant now")
     au.add_argument("--force", action="store_true")
     return p
@@ -1749,6 +1825,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                                  force=args.force, echo=print)
         print(manifest.summary())
         return 0 if manifest.complete else (EXIT_REFUSED if manifest.refused else 1)
+    if args.cmd == "clear-truncated":
+        cleared = store.clear_truncated(args.symbol, args.variant)
+        print(f"cleared {cleared} vendor_truncated row(s) for {_sym(args.symbol)}")
+        logger.warning("eod bar store: operator cleared vendor_truncated for %s (%s)", _sym(args.symbol),
+                       args.variant or "all variants")
+        return 0 if cleared else 1
     if args.cmd == "audit":
         manifest_parts = []
         for v in PICKLE_VARIANTS + sorted(set(STORE_VARIANTS) - set(PICKLE_VARIANTS)):

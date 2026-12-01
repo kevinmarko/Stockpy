@@ -192,7 +192,7 @@ def test_past_the_allowance_goes_rescale_pending_with_no_append(store, vendor, m
 def test_halted_name_is_complete_without_an_end_bar(store, vendor, monkeypatch):
     vendor.set(DIV, "HALT", make_bars(START, "2026-11-20", seed=5))
     vendor.set(DIV, "SPY", make_bars(START, "2026-12-01", seed=6))
-    pin_clock(monkeypatch, et(2026, 12, 1, 20))
+    pin_clock(monkeypatch, et(2026, 12, 2, 2, 30))  # the next morning: 12-01 is past (finding d)
     m = _ensure(store, ["SPY", "HALT"], end="2026-12-01")
     assert m.complete, m.incomplete
     cov = store.coverage(DIV, "HALT")
@@ -346,6 +346,7 @@ def test_half_day_bar_is_not_final_before_the_cutoff(store, vendor, monkeypatch)
 def test_read_raises_only_when_not_checked_through_end_or_spy_lacks_the_end_bar(store, vendor, monkeypatch):
     vendor.set(DIV, "SPY", make_bars(START, "2026-11-25", seed=12))
     vendor.set(DIV, "AAA", make_bars(START, "2026-11-25", seed=13))
+    pin_clock(monkeypatch, et(2026, 12, 1, 2, 30))  # 11-30 is past: a missing bar on it is definite
     _ensure(store, ["SPY", "AAA"])
     assert store.read("AAA", DIV, START, "2026-11-30").index.max() == pd.Timestamp("2026-11-25")
     with pytest.raises(ebs.EodBarsUnavailable, match="no bar on 2026-11-30"):
@@ -561,7 +562,8 @@ def test_estimate_orders_spy_then_pending_then_free_then_rest(store, vendor):
     assert dict(est)["AAA"] == 0 and dict(est)["ZZZ"] > 0
 
 
-def test_read_wide_matches_reads(store, vendor):
+def test_read_wide_matches_reads(store, vendor, monkeypatch):
+    pin_clock(monkeypatch, et(2026, 12, 1, 2, 30))  # 11-30 is past: EMPTY's empty answer is definite
     for i, s in enumerate(["SPY", "AAA", "BBB"]):
         vendor.set(DIV, s, make_bars(START, "2026-11-30", seed=30 + i))
     vendor.set(DIV, "EMPTY", make_bars(START, "2026-11-30").iloc[:0])

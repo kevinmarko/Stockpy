@@ -283,8 +283,16 @@ class AgenticForecastBackfiller:
         # watchlist strike and gets no CompositeProvider/yfinance fallback: it
         # is dropped from this run only.
         unavailable: Dict[str, str] = {}
+        from data import eod_bar_store
+
+        store_on = eod_bar_store.store_enabled()
+        if store_on and not self.use_fmp:
+            # While the store is on, no EOD history is fetched outside it or
+            # without admission (review finding e): a provider-only run is refused.
+            raise RuntimeError(
+                "forecast backfill: use_fmp=False is refused while EOD_BAR_STORE_ENABLED is on (daily bars "
+                "come only from the FMP bar store); run with FMP, or switch the store off for a provider run")
         if self.use_fmp:
-            from data import eod_bar_store
             from data.fmp_usage import NotAdmitted
 
             try:
@@ -302,6 +310,10 @@ class AgenticForecastBackfiller:
             if res is not None:
                 if res.job is not None and res.job.refused:
                     raise NotAdmitted(res.job)
+                if res.job is not None and not res.job.complete:
+                    # Never train on a budget-truncated prefix (plan section 4.3); the
+                    # prefix's bars stay in the store for the next run.
+                    raise eod_bar_store.PartialAdmission(res.job)
                 for ticker, frame in res.frames.items():
                     close = frame["Close"].dropna()
                     if close.empty:
@@ -309,6 +321,12 @@ class AgenticForecastBackfiller:
                     price_dict[ticker] = close.rename(ticker)
                     volume_dict[ticker] = frame["Volume"].rename(ticker)
                 unavailable = dict(res.unavailable)
+                if store_on:
+                    # A definite empty store answer: dropped with no strike, and no
+                    # other provider is asked (review finding e).
+                    for t in self.tickers:
+                        if t not in price_dict and t not in unavailable:
+                            unavailable[t] = "no FMP bars in the window"
             refused = [t for t in self.tickers if t in unavailable]
             if refused:
                 logger.warning(
@@ -323,8 +341,8 @@ class AgenticForecastBackfiller:
             self.dropped_tickers = list(refused)
 
         # Fallback to CompositeProvider / HistoricalStore if FMP returned partial/no data
-        missing_tickers = [t for t in self.tickers
-                           if (t not in price_dict or price_dict[t].empty) and t not in refused]
+        missing_tickers = [] if store_on else [t for t in self.tickers
+                                               if (t not in price_dict or price_dict[t].empty) and t not in refused]
         if missing_tickers:
             try:
                 from data.market_data import CompositeProvider, MarketDataError
