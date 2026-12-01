@@ -284,7 +284,8 @@ def test_experiments_source_down_degrades_hub_sections_but_not_rule_studies():
     assert rules["available"] and rules["rows"] and "need the Experiments sources" in rules["reason"]
     assert all(r["n_closed"] is None for r in rules["rows"])  # unknown, never 0
     lab = _sec(b, "lab")
-    assert all(r["status"] == "unavailable" for r in lab["rows"] if r["id"] != "L9")  # L9 is backtest only
+    backtest_only = {st.study_id for st in lr.LAB_STUDIES if st.status == lr.STATUS_BACKTEST_ONLY}
+    assert all(r["status"] == "unavailable" for r in lab["rows"] if r["id"] not in backtest_only)
     assert all(r["n_closed"] is None for r in lab["rows"])
     assert b["sources"]["experiments"]["ok"] is False
     json.dumps(b, allow_nan=False)

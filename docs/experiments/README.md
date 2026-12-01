@@ -187,3 +187,6 @@ quality, L4 ETF trend (proposed), F1 volatility and F2 bands. L5 short-term
 reversal, L6 low volatility, L7 earnings drift, L8 value and L9 the
 random-strategy lottery (a luck benchmark, never adopted) were added on
 2026-11-25.
+L10 insider (a purchase-count entry tilt and an abnormal-selling exit flag on
+FMP's quarterly counts; backtest only, no paper arm) was registered on
+2026-12-01: [l10_insider.md](l10_insider.md).

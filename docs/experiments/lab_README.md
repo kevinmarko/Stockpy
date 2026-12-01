@@ -177,6 +177,7 @@ README.md ledger.
 | L7 | Top positive earnings surprises vs all recent reporters | lab sleeves + backtest | registered 2026-11-25 (added later); window set by a coverage pass | [l7_earnings_drift.md](l7_earnings_drift.md) |
 | L8 | Sector-neutral earnings yield vs the equal-weight universe | lab sleeves + backtest | registered 2026-11-25 (added later) | [l8_value.md](l8_value.md) |
 | L9 | 20 seeded random strategies: the luck benchmark, never adopted | backtest only | registered 2026-11-25 (added later) | [l9_random_lottery.md](l9_random_lottery.md) |
+| L10 | Insider purchase-count entry tilt and abnormal-selling exit flag, from FMP quarterly counts | backtest only | registered 2026-12-01; no paper arm unless a later amendment after a pass says so | [l10_insider.md](l10_insider.md) |
 
 F3 (does the forecast-alignment signal earn its weight) is not a lab study:
 it is answered by the forecast scoring work in PR #1376 (forecast scoring
@@ -832,3 +833,5 @@ on one bar series, with a re-score tool) once that lands.
   gates and stops. Nothing above is edited by this note.
 
 - 2026-11-30 (safety-gate sweep, review follow-up; no lab data was read): from this change a BUY is refused while macro data is unavailable (the macro kill switch fails closed; lab sleeves skip only the regime veto, never the missing-data block). The arms, metric and read rule are unchanged.
+
+- 2026-12-01 (L10 registered, backtest only; operator decision "register L10"; nothing above is edited by this note). [l10_insider.md](l10_insider.md): insider purchase-count entry tilt and abnormal-selling exit flag on FMP's quarterly counts. It has no paper arm, adopts nothing on a pass, and is not part of the guard's m = 8 family (L1 to L8, the groups that can adopt). Its two primary tests (one-sided 0.025 each, `n_trials = 2`) are noted in the ledger as tests, not adoptions. No data was read.
