@@ -114,6 +114,19 @@ PR 4, after each coverage table is recorded in its study file.
   universe. Prints E/P coverage by year and by sector, and the multi-class
   and IFRS-without-dei filers that are not ranked.
 
+Study L10 (``--study l10 --coverage-only``)
+-------------------------------------------
+Coverage only, from a frozen CSV export of the ``insider_stats`` archive
+(``docs/experiments/l10_insider.md``, ``validation/lab_insider.py``):
+``--insider-export CSV --insider-export-sha256 HEX``. The hash is checked
+before anything is read (a mismatch exits 1); no database is opened for the
+export. Prints, by year, the share of universe names with a real row, the
+shares of measured symbol-quarters with a purchase and with each flag, the
+flagged names per rebalance, the junk-filter drops by reason, the fetch-date
+distribution, whether FMP omits no-transaction quarters, and the registered
+STOP verdict. It reads only ``total_purchases`` and ``total_sales`` and
+computes no return and no momentum. Without ``--coverage-only`` it exits 1.
+
 Study L9 (``--study l9``)
 -------------------------
 The luck benchmark (``docs/experiments/l9_random_lottery.md``,
@@ -206,6 +219,7 @@ from scripts.build_lab_universe import (  # noqa: E402
 )
 from validation import lab_books, lab_events, lab_price_books, lab_quality, lab_stats, lab_value  # noqa: E402
 from validation import lab_lottery  # noqa: E402
+from validation import lab_insider  # noqa: E402
 from scripts import lab_guards  # noqa: E402
 
 logger = logging.getLogger("lab_backtest")
@@ -232,6 +246,13 @@ COVERAGE_STUDIES += ("l9",)
 LOTTERY_GROUP_FILES = ("l1_momentum", "l2_ml_ranker", "l3_quality", "l4_etf_trend",
                        "l5_short_term_reversal", "l6_low_volatility", "l7_earnings_drift", "l8_value")
 # --- end L9
+# --- L10 (insider purchase and selling counts): coverage only, from a frozen
+# CSV export; no read, no freeze, no scheduler entry (docs/experiments/l10_insider.md).
+STUDIES += ("l10",)
+STUDY_FILES["l10"] = "l10_insider"
+DEFAULT_STARTS["l10"] = "2004-01-01"
+COVERAGE_STUDIES += ("l10",)
+# --- end L10
 #: Price-only studies (``validation/lab_price_books.py``): treatment arm name.
 PRICE_STUDIES = {"l5": "losers", "l6": "low_vol"}
 DEFAULT_START = DEFAULT_STARTS["l1"]
@@ -1231,6 +1252,114 @@ def run_l8_coverage(data: Dict[str, Any], u: Dict[str, Any], facts: Dict[str, An
     }
 
 
+def l10_universe(data: Dict[str, Any], exclusions: Iterable[str], exclusions_sha: Optional[str],
+                 rule: UniverseRule = UniverseRule(),
+                 params: lab_insider.L10Params = lab_insider.L10Params()) -> Dict[str, Any]:
+    """L10's calendar, rebalance days (first session on or after each calendar
+    quarter end plus 45 days) and the lab universe rebuilt on those days (lab
+    rule 1: top 500 by 60-session dollar volume). Dollar volume is not a return."""
+    calendar = lab_calendar(data)
+    first_ok = calendar[min(len(calendar) - 1, rule.window)]
+    signals = lab_insider.rebalance_days(calendar, min_lag_days=params.min_lag_days, start=first_ok)
+    universe, diag = lab_books.pit_universe(
+        data["raw_close"], data["raw_volume"], calendar, signals,
+        rule=rule, exclusions=exclusions, exclusions_sha256=exclusions_sha,
+    )
+    members = sorted({m for v in universe.values() for m in v})
+    return {"calendar": calendar, "signals": signals, "universe": universe, "diagnostics": diag,
+            "members": members, "rule": rule, "exclusions_sha256": exclusions_sha}
+
+
+def run_l10_coverage(export: pd.DataFrame, u: Dict[str, Any], *, export_sha256: Optional[str] = None,
+                     sha256_verified: bool = False, export_path: Optional[str] = None,
+                     params: lab_insider.L10Params = lab_insider.L10Params()) -> Dict[str, Any]:
+    """L10's coverage pass over a frozen insider-count export: junk-filter
+    drops, coverage and flags by year, the fetch-date distribution, whether FMP
+    omits no-transaction quarters, and the STOP rule. No book, no return, no
+    momentum, and no database is opened."""
+    cal = u["calendar"]
+    as_of = pd.Timestamp(cal[-1])
+    reasons = lab_insider.classify_rows(export, as_of, params)
+    rows = lab_insider.coverage_by_rebalance(export, u["universe"], params)
+    by_year = lab_insider.coverage_by_year(rows)
+    return {
+        "study": STUDY_FILES["l10"],
+        "coverage_only": True,
+        "labels": {"treatment": "net_buying", "control": "matched"},
+        "insider_coverage": by_year,
+        "insider_by_rebalance": rows,
+        "drops_by_year": lab_insider.drops_by_year(export, reasons),
+        "drops_total": {why: int((reasons == why).sum()) for why in lab_insider.DROP_REASONS},
+        "kept_rows": int((reasons == "").sum()),
+        "duplicate_kept_rows": lab_insider.duplicate_count(export, as_of, params),
+        "fetch_distribution": lab_insider.fetch_distribution(export, reasons),
+        "omission": lab_insider.omission_check(export, as_of, params),
+        "stop": lab_insider.stop_rule(rows, by_year),
+        "insider_export": {"path": export_path, "sha256": export_sha256, "sha256_verified": bool(sha256_verified),
+                           "drop_as_of": as_of.strftime("%Y-%m-%d"),
+                           **lab_insider.export_summary(export)},
+        "params": asdict(params),
+        "universe": _universe_block(u),
+    }
+
+
+def insider_coverage_lines(report: Dict[str, Any]) -> List[str]:
+    """L10's coverage tables and the STOP verdict. No returns."""
+    e = report["insider_export"]
+    lines = [f"Study {report['study']}: insider-count coverage (no returns computed)",
+             f"Export: {e['rows']} rows, {e['symbols']} symbols, {e['sentinel_rows']} sentinel rows; "
+             f"SHA-256 {e['sha256']} ({'matched the expected hash' if e['sha256_verified'] else 'NOT checked against an expected hash'})",
+             "By year (share of names: any real row, measured; share of measured symbol-quarters: purchase, "
+             "net buying, abnormal selling; flagged names per rebalance: net-buying mean/median, selling mean/median)",
+             "year  rebal  any-row  measured  purchase  net-buy  ab-sell  nb mean/med  sell mean/med"]
+    for r in report["insider_coverage"]:
+        lines.append(
+            f"{r['year']}  {r['rebalances']:>5}  {_fmt(r['with_real_row'], pct=True):>7}  "
+            f"{_fmt(r['measured_share'], pct=True):>8}  {_fmt(r['purchase'], pct=True):>8}  "
+            f"{_fmt(r['net_buying'], pct=True):>7}  {_fmt(r['abnormal_selling'], pct=True):>7}  "
+            f"{r['net_buying_per_rebalance_mean']:>6.1f}/{r['net_buying_per_rebalance_median']:<5.1f}  "
+            f"{r['abnormal_selling_per_rebalance_mean']:>6.1f}/{r['abnormal_selling_per_rebalance_median']:<5.1f}")
+    heads = ("rows", "kept") + lab_insider.DROP_REASONS
+    lines.append("Junk-filter drops by row year (each row under the first rule it fails; rule 4 judged at the "
+                 f"last bar, {e['drop_as_of']}): year  " + "  ".join(heads))
+    for r in report["drops_by_year"]:
+        lines.append(f"{r['year']}  " + "  ".join(str(r[h]) for h in heads))
+    t = report["drops_total"]
+    lines.append("Drops in total: " + ", ".join(f"{k} {v}" for k, v in t.items())
+                 + f"; kept {report['kept_rows']} (repeated symbol-quarters among them: {report['duplicate_kept_rows']})")
+    lines.append("Fetch dates (fetched_at by month): month  rows  kept")
+    for r in report["fetch_distribution"]:
+        lines.append(f"{r['month']}  {r['rows']}  {r['kept']}")
+    o = report["omission"]
+    lines.append(f"Quarters inside each symbol's own span ({o['symbols']} symbols): {o['in_span']} in span, "
+                 f"{o['present']} with a row, {o['missing']} with none ({_fmt(o['missing_share'], pct=True)}); "
+                 f"{o['present_zero']} rows state zero purchases and zero sales "
+                 f"({_fmt(o['present_zero_share'], pct=True)} of rows); {o['present_nan_counts']} rows have a NULL count")
+    lines.append("FMP omits quarters with no transactions: "
+                 + ("cannot tell (no symbol has a row)" if not o["symbols"] else
+                    "yes, the missing quarters are not stored as zero rows" if o["missing"] and not o["present_zero"] else
+                    "partly: zero-count rows exist and so do missing quarters" if o["missing"] else
+                    "no missing quarters inside any span"))
+    s = report["stop"]
+    lines.append(f"Usable years (every rebalance has a measured name): {s['usable_years']} "
+                 f"({', '.join(str(y) for y in s['usable_year_list'])}); registered minimum {s['min_usable_years']}")
+    lines.append(f"Median flagged names per quarter over {s['rebalances']} rebalances: net buying "
+                 f"{_fmt(s['net_buying_median_per_quarter'], digits=1)} "
+                 f"({'below' if s['entry_flag_median_below_25'] else 'at or above'} {s['min_flagged_median']}), "
+                 f"abnormal selling {_fmt(s['abnormal_selling_median_per_quarter'], digits=1)} "
+                 f"({'below' if s['exit_flag_median_below_25'] else 'at or above'} {s['min_flagged_median']}, "
+                 "informational: the registered 25 is the entry tilt's)")
+    lines.append(f"Flag rates (share of measured symbol-quarters): net buying {_fmt(s['net_buying_rate'], pct=True)}, "
+                 f"abnormal selling {_fmt(s['abnormal_selling_rate'], pct=True)} "
+                 f"(exit flag kill rule: outside 1% to 25%: {'yes' if s['exit_flag_rate_outside_1_to_25_percent'] else 'no'})")
+    lines.append("STOP: " + ("YES, " + "; ".join(s["reasons"]) if s["stop"] else
+                             "no (8 or more usable years and a net-buying median of 25 or more)"))
+    u = report["universe"]
+    lines.append(f"Universe: {u['rebalances']} rebalances, {u['short_rebalances']} short of {u['rule']['size']} (smallest {u['min_size']})")
+    lines.extend(_data_lines(report))
+    return lines
+
+
 def events_coverage_lines(report: Dict[str, Any]) -> List[str]:
     """L7's coverage table, window, drops and split check. No returns."""
     lines = [f"Study {report['study']}: usable-event coverage by year (no returns computed)",
@@ -1482,6 +1611,8 @@ def summary_lines(report: Dict[str, Any]) -> List[str]:
             return events_coverage_lines(report)
         if "value_coverage" in report:
             return value_coverage_lines(report)
+        if "insider_coverage" in report:
+            return insider_coverage_lines(report)
         return membership_lines(report) if "membership" in report else coverage_lines(report)
     trt, ctl = report["labels"]["treatment"], report["labels"]["control"]
     p = report["primary_read"]
@@ -1646,10 +1777,15 @@ def build_parser() -> argparse.ArgumentParser:
                    help="l3, l8: pickle to reuse EDGAR facts across runs (one file per study)")
     p.add_argument("--events-cache", type=Path, default=None,
                    help="l7: pickle to reuse FMP /earnings rows across runs (never the earnings_events table)")
+    p.add_argument("--insider-export", type=Path, default=None, metavar="CSV",
+                   help="l10: the frozen insider_stats CSV export (read as a file; no database is opened for it)")
+    p.add_argument("--insider-export-sha256", default=None, metavar="HEX",
+                   help="l10: the export's expected SHA-256; a mismatch refuses the run before anything is read")
     p.add_argument("--coverage-only", action="store_true",
                    help="l3: print each input's coverage by year; l5, l6, l9: print each arm's membership "
                         "counts and name turnover; l7: usable-event coverage and the backtest window; "
-                        "l8: E/P coverage by year and sector. Stops before any return is computed")
+                        "l8: E/P coverage by year and sector; l10: insider-count coverage, flags and the STOP rule. "
+                        "Stops before any return is computed")
     p.add_argument("--guard-window-start", type=_parse_date, default=None, metavar="YYYY-MM-DD",
                    help=("L9's common start (from L9's frozen coverage): guard B's e_t against "
                          "lab/control/equal_weight is computed from the later of this and the read's "
@@ -1682,6 +1818,26 @@ def main(argv: Optional[Sequence[str]] = None, *, fetch: Optional[BarsFetcher] =
     if args.study in COVERAGE_ONLY_STUDIES and not args.coverage_only:
         print(f"--study {args.study}: the return books are not built yet (lab plan PR 4); "
               "only --coverage-only runs", file=sys.stderr)
+        return 1
+    if args.study == "l10" and not args.coverage_only:
+        print("--study l10: only --coverage-only runs (a backtest, if any, needs a dated amendment "
+              "after the coverage note)", file=sys.stderr)
+        return 1
+    export_sha: Optional[str] = None
+    if args.study == "l10":
+        if args.insider_export is None:
+            print("--study l10 needs --insider-export CSV (the frozen export)", file=sys.stderr)
+            return 1
+        try:
+            export_sha = lab_insider.verify_export(args.insider_export, args.insider_export_sha256)
+        except lab_insider.ExportHashMismatch as exc:
+            print(f"lab backtest: {exc}; nothing read", file=sys.stderr)
+            return 1
+        except OSError as exc:
+            print(f"lab backtest: cannot read the export: {exc}", file=sys.stderr)
+            return 1
+    elif args.insider_export is not None or args.insider_export_sha256 is not None:
+        print("--insider-export and --insider-export-sha256 are for --study l10", file=sys.stderr)
         return 1
     if args.start >= args.end:
         print("--start must be before --end", file=sys.stderr)
@@ -1755,6 +1911,12 @@ def main(argv: Optional[Sequence[str]] = None, *, fetch: Optional[BarsFetcher] =
                                        kind="fmp_earnings_rows", as_of=args.end,
                                        keep=lambda rows: rows is not None)
             report = run_l7_coverage(data, u, events)
+        elif args.study == "l10":
+            u = l10_universe(data, exclusions, ex_sha)
+            report = run_l10_coverage(lab_insider.read_export(args.insider_export), u,
+                                      export_sha256=export_sha,
+                                      sha256_verified=args.insider_export_sha256 is not None,
+                                      export_path=str(args.insider_export))
         elif args.study == "l8":
             u = l8_universe(data, exclusions, ex_sha)
             facts = load_symbol_cache(u["members"], value_facts_fetch or edgar_fetch_value_facts,

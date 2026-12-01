@@ -2344,6 +2344,23 @@ cp scripts/com.investyo.lab-scheduler.plist ~/Library/LaunchAgents/
 launchctl load ~/Library/LaunchAgents/com.investyo.lab-scheduler.plist
 ```
 
+#### 5.1d L10 insider coverage pass (manual, once)
+
+L10 (`docs/experiments/l10_insider.md`) has no scheduler entry and no read: only its coverage-only pass
+exists, run by hand on the Mac after the PR merges. It reads the frozen `insider_stats` CSV export (never
+the live table), refuses a file whose SHA-256 differs from `--insider-export-sha256`, computes no return,
+and prints the by-year coverage, flags, drops, fetch dates, quarter omission and the STOP verdict. Its bars
+come from the bar store, so it is a bulk job: run it after 20:00 ET (or pass `--force`, logged), with the
+daemon idle. Drop `--json` for the text tables; paste them into a dated note in the study file before any
+return is computed.
+
+```bash
+cd /Users/kevinlee/Stockpy-live && python3 scripts/lab_backtest.py --study l10 --coverage-only \
+  --insider-export ~/.stockpy_local/lab_caches/l10/insider_stats_export_2026-12-01.csv \
+  --insider-export-sha256 873552d70a2aa5a6eafde7c23f319e3cd1c01e346c70004cbdab2eb821eaf11f \
+  --json > ~/.stockpy_local/lab_caches/l10/l10_coverage_2026-12.json
+```
+
 #### 5.1b Nightly local CI (optional timer)
 
 `scripts/com.investyo.nightly-local-ci.plist` runs `scripts/nightly_local_ci.sh` every day at
