@@ -129,11 +129,21 @@ def within_hourly_window(entry_ts: Any, now: Optional[datetime] = None) -> bool:
         return False
 
 
-def frame_covers_hold(index: Any, entry_ts: Any, exit_ts: Any) -> bool:
+_HOURLY_BAR = pd.Timedelta(hours=1)
+
+
+def frame_covers_hold(
+    index: Any, entry_ts: Any, exit_ts: Any, now: Optional[datetime] = None
+) -> bool:
     """True when a fetched hourly frame (its ``DatetimeIndex``, same naive-UTC
     convention as the hold's timestamps) demonstrably spans the hold: its
     first bar is at or before the entry, or on an earlier ET date, and its
-    last bar is at or after the exit, or on a later ET date.
+    last bar is at or after the exit, or on a later ET date, or (once the hold
+    is final, :func:`hold_is_final`) its last bar's one-hour interval contains
+    the exit: vendors stamp an hourly bar at its START, so an exit at 15:45 ET
+    sits inside the 15:30 bar, the session's last, and no later bar exists.
+    Before the hold is final that bar may still be forming, so it does not
+    count (lookahead-safe).
     A frame starting after the entry (a shorter fallback window, a capped
     answer) or ending before the exit's session would slice a TRUNCATED hold,
     so it is neither stored nor used. An empty or unreadable index is False.
@@ -146,6 +156,8 @@ def frame_covers_hold(index: Any, entry_ts: Any, exit_ts: Any) -> bool:
         entry, exit_ = pd.Timestamp(entry_ts), pd.Timestamp(exit_ts)
         starts = first <= entry or _et_date(first) < _et_date(entry)
         ends = last >= exit_ or _et_date(last) > _et_date(exit_)
+        if not ends and last < exit_ < last + _HOURLY_BAR:
+            ends = hold_is_final(exit_, now)
         return bool(starts and ends)
     except Exception:  # noqa: BLE001 - unknown coverage: not used, not stored
         return False

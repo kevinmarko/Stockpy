@@ -216,11 +216,32 @@ def release(symbols: Iterable[str], state_path: Optional[Path] = None) -> List[s
         return []
 
 
+class _Deferred:
+    """A value, or a zero-arg callable computed at most once and only when
+    :meth:`get` is first called (batch review 14, br009: the holdings and the
+    rating-drop list cost several store reads and are needed only when a name
+    is due for removal or a scan is to be imported). A set or None passes
+    through unchanged, so None still means "unknown"."""
+
+    __slots__ = ("_source", "_done", "_value")
+
+    def __init__(self, source: Any) -> None:
+        self._source = source
+        self._done = not callable(source)
+        self._value = None if callable(source) else source
+
+    def get(self) -> Any:
+        if not self._done:
+            self._value = self._source()
+            self._done = True
+        return self._value
+
+
 def sync(
     *,
     readings: Mapping[str, Optional[str]],
-    protected: Optional[Set[str]],
-    excluded: Optional[Set[str]],
+    protected: Any,
+    excluded: Any,
     now: Optional[datetime] = None,
     watchlist_path: Optional[Path] = None,
     candidates_path: Optional[Path] = None,
@@ -234,9 +255,12 @@ def sync(
     ``excluded`` holds the rating-auto-dropped symbols (not counted as active),
     or None when that list could not be read: SELL-count removals still run, but
     nothing is imported, rotated out or removed for a rating drop.
+    Either may instead be a zero-arg callable returning that value, evaluated
+    at most once and only when this cycle has a removal or an import to decide.
     ``may_persist`` is asked again before every write.
     """
     report = SyncReport()
+    protected_d, excluded_d = _Deferred(protected), _Deferred(excluded)
     now = now or datetime.now(timezone.utc)
     today = et_session_date(now)
     watchlist = watchlist_writer.resolve_watchlist_path(watchlist_path)
@@ -295,19 +319,28 @@ def sync(
         # 3. Remove names that read SELL for long enough and still do, plus
         #    rating-dropped names (no more readings) that last read SELL.
         needed = int(settings.DISCOVERY_AUTO_WATCH_SELL_DAYS)
-        if trading_day and protected is not None:
-            due = {
-                s for s, e in managed.items()
-                if s not in protected and len(e["sell_days"]) >= needed
-                and _action(readings.get(s)) == "SELL"
-            }
+        # Only a name that could be removed makes the holdings / rating-drop
+        # lists matter; with none, neither is built this cycle.
+        sell_due = {
+            s for s, e in managed.items()
+            if len(e["sell_days"]) >= needed and _action(readings.get(s)) == "SELL"
+        }
+        maybe_dropped = {
+            s for s, e in managed.items()
+            if s not in sell_due and _action(e.get("last_action")) == "SELL"
+        }
+        protected_now = protected_d.get() if trading_day and (sell_due or maybe_dropped) else None
+        if trading_day and protected_now is not None:
+            due = {s for s in sell_due if s not in protected_now}
+            excluded_now = excluded_d.get() if maybe_dropped else None
             dropped = {
-                s for s, e in managed.items()
-                if excluded is not None and s in excluded and s not in protected
-                and s not in due and _action(e.get("last_action")) == "SELL"
+                s for s in maybe_dropped
+                if excluded_now is not None and s in excluded_now and s not in protected_now
             }
             if due or dropped:
-                report.removed_sell = remove_symbols(sorted(due | dropped), path=watchlist)
+                report.removed_sell = remove_symbols(
+                    sorted(due | dropped), path=watchlist, empty_header_prefix=_HEADER_PREFIX,
+                )
                 for symbol in report.removed_sell:
                     managed.pop(symbol, None)
                     state["cooldown"][symbol] = today.isoformat()
@@ -321,8 +354,8 @@ def sync(
         if may_persist():
             _import_scan(
                 state, report, state_file=state_file, watchlist=watchlist,
-                candidates_path=candidates_path, protected=protected,
-                excluded=excluded, now=now, today=today,
+                candidates_path=candidates_path, protected=protected_d,
+                excluded=excluded_d, now=now, today=today,
             )
     return report
 
@@ -334,8 +367,8 @@ def _import_scan(
     state_file: Path,
     watchlist: Path,
     candidates_path: Optional[Path],
-    protected: Optional[Set[str]],
-    excluded: Optional[Set[str]],
+    protected: "_Deferred",
+    excluded: "_Deferred",
     now: datetime,
     today: date,
 ) -> None:
@@ -354,7 +387,8 @@ def _import_scan(
     age = now - stamp
     if age > _MAX_FILE_AGE or age < -timedelta(days=1):
         return
-    if excluded is None:
+    excluded_set = excluded.get()
+    if excluded_set is None:
         # Without the drop list neither the active count nor the additions are known.
         report.deferred = True
         logger.warning(
@@ -377,17 +411,18 @@ def _import_scan(
     listed = {s for s, _ in _read_watchlist(watchlist)}
     new = [
         s for s, action in scan.items()
-        if s not in listed and s not in excluded
+        if s not in listed and s not in excluded_set
         and (action == "BUY" or s not in state["cooldown"])
     ]
 
-    active = listed - excluded
+    active = listed - excluded_set
     cap = int(settings.DISCOVERY_AUTO_WATCH_MAX_ACTIVE)
     ordered = sorted(new, key=lambda s: _ADD_RANK[scan[s]])
     if len(active) + len(new) <= cap:
         to_add = ordered
     else:
-        if protected is None:
+        protected_set = protected.get()
+        if protected_set is None:
             report.deferred = True
             logger.warning(
                 "discovery auto-watch: at the %d-name limit with holdings unknown; "
@@ -400,7 +435,7 @@ def _import_scan(
 
         # Worst first.
         evictable = sorted(
-            (s for s in managed if s in active and s not in protected and s not in scan),
+            (s for s in managed if s in active and s not in protected_set and s not in scan),
             key=lambda s: (
                 rank(s),
                 -len(managed[s]["sell_days"]),
@@ -424,7 +459,7 @@ def _import_scan(
                 continue
             to_add.append(symbol)
         if evict:
-            report.removed_cap = remove_symbols(evict, path=watchlist)
+            report.removed_cap = remove_symbols(evict, path=watchlist, empty_header_prefix=_HEADER_PREFIX)
             for symbol in report.removed_cap:
                 managed.pop(symbol, None)
             _log_removals(state, report.removed_cap, today, "limit")

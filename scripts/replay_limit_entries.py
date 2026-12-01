@@ -726,6 +726,9 @@ def fetch_missing_bars(bars: Dict[str, pd.DataFrame], need: Mapping[str, Tuple[d
     """``--no-offline`` only: for a symbol whose stored bars do not cover its
     window, fetch daily bars through the composite provider (FMP first) IN
     MEMORY and fill only the dates the store lacks. Never writes a store.
+    A deliberate one-shot (this is a read-only replay tool): the same bars are
+    downloaded again on every ``--no-offline`` run; to keep them, let the
+    daemon's own top-up store them (``price_bars``) before replaying offline.
     Returns ``{symbol: note}``."""
     notes: Dict[str, str] = {}
     try:
@@ -1053,7 +1056,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--offline", dest="offline", action="store_true", default=True,
                     help="no network: a missing bar is reported, never fetched (default)")
     ap.add_argument("--no-offline", dest="offline", action="store_false",
-                    help="fetch bars the store lacks through the composite provider, in memory only")
+                    help="fetch bars the store lacks through the composite provider, in memory only: a "
+                         "one-shot, nothing is stored, so every such run downloads them again")
     ap.add_argument("--bootstrap", type=int, default=DEFAULT_BOOTSTRAP)
     ap.add_argument("--seed", type=int, default=DEFAULT_SEED)
     ap.add_argument("--json", action="store_true", help="print the JSON results instead of the markdown")

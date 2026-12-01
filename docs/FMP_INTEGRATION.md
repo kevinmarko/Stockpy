@@ -1180,8 +1180,13 @@ that moved its coverage to "now". The batch prefetch inside `_score_via_provider
 symbols "recent" (`RECENT_FETCH_SECONDS` = 300) and skipped them.
 
 **Fix.** `pre_compute` now calls `_prefetch_company_headlines` once (via `NewsCatalystSignal._prefetch_for_cycle`)
-before the ingestion, with the same window the headline reader uses (`NEWS_LOOKBACK_DAYS`). It records
-`_headlines_prefetched`, and `_score_via_provider` skips its own prefetch then (a direct caller still gets it).
+before the ingestion, with the same window the headline reader uses (`NEWS_LOOKBACK_DAYS`). `_score_via_provider` still
+runs its own prefetch afterwards: it sends no request while every symbol is recent, and re-batches them when a slow
+ingestion outlasted `RECENT_FETCH_SECONDS` (batch review 14, br001/br002: an earlier `_headlines_prefetched` flag
+suppressed that pass, and was set even when the early prefetch had failed and been swallowed; it was removed).
+Live 2026-12-01 14:15 ET (br010): the sentiment ingestion's `FMPNewsSource` still fetched 77 symbols one by one a minute after
+the batch, because it required coverage through `until`; it now accepts coverage within `RECENT_FETCH_SECONDS` of `until`
+and the composite persists the time actually covered (`SentimentSource.covered_through`), so the next ingestion re-asks from there.
 Gates are unchanged (`FMP_NEWS_ENABLED`, `FMP_API_KEY`, `FMP_NEWS_BATCH_SYMBOLS <= 1` no-op); the prefetch never
 raises, and a failed batch changes no coverage, so the per-symbol path still runs. Which articles are scored and
 the sentiment logic are untouched; only when the shared store is refreshed changed. No cycle deadline is passed

@@ -155,7 +155,9 @@ python scripts/replay_limit_entries.py --since 2026-10-01 --k 0.25 0.5 --json --
 
 `--offline` is the default: a missing bar is reported, never fetched.
 `--no-offline` fetches only the bars the store lacks through the composite
-provider (FMP first), in memory, and never writes them to the store.
+provider (FMP first), in memory, and never writes them to the store: it is a
+one-shot, so every `--no-offline` run downloads the same bars again (the replay
+is a read-only tool; the daemon's own top-up is what fills `price_bars`).
 
 ## What would stop a forward study
 

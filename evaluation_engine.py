@@ -150,7 +150,7 @@ class EvaluationEngine:
                 hourly_df = hourly_df.copy()
                 hourly_df.index = hourly_df.index.tz_convert(None)
 
-            if not _hwb.frame_covers_hold(hourly_df.index, entry_ts, exit_ts):
+            if not _hwb.frame_covers_hold(hourly_df.index, entry_ts, exit_ts, now):
                 # A frame that does not span the hold (it starts after the
                 # entry or ends before the exit's session) would slice a
                 # truncated hold: neither stored nor used (daily bars), and

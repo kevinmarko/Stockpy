@@ -637,7 +637,7 @@ class TestReviewRoundRecentContract:
         assert [c["limit"] for c in feed.calls] == [20]
         assert win.complete_through == later
 
-    def test_news_catalyst_first_then_sentiment_source_costs_one_small_request(self, feed):
+    def test_news_catalyst_first_then_sentiment_source_costs_no_request_and_marks_the_covered_time(self, feed):
         import data.sentiment_sources as ss
         import signals.news_catalyst as nc
 
@@ -645,9 +645,14 @@ class TestReviewRoundRecentContract:
         _seed(feed, "AAPL", count=10, until=real_now)
         nc._fetch_company_headlines_window("AAPL", 7, now_utc=real_now - timedelta(seconds=30))
         feed.calls.clear()
-        docs, reached = ss.FMPNewsSource().fetch_range("AAPL", real_now - timedelta(days=7), real_now)
-        assert [c["limit"] for c in feed.calls] == [20]  # honest: not served as recent
+        src = ss.FMPNewsSource()
+        docs, reached = src.fetch_range("AAPL", real_now - timedelta(days=7), real_now)
+        # Batch review 14 br010: coverage 30 s old is within RECENT_FETCH_SECONDS, so no
+        # request is made; the composite is told the covered time, not `until`, so the
+        # last 30 s are asked again next ingestion (never skipped).
+        assert feed.calls == []
         assert reached == real_now - timedelta(days=7)
+        assert src.covered_through("AAPL", real_now) == real_now - timedelta(seconds=30)
 
 
 class TestReviewRoundOrdering:

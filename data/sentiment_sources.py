@@ -305,6 +305,14 @@ class SentimentSource(ABC):
         """
         raise NotImplementedError(f"{type(self).__name__} does not report fetch coverage")
 
+    def covered_through(self, symbol: str, until: datetime) -> datetime:
+        """The newest instant the LAST ``fetch_range(symbol, ..., until)`` call
+        actually covered: ``until`` unless the source served coverage that
+        ends a little before it. The composite persists this, not ``until``, as
+        the fetched-through mark, so what lies between is asked again next time
+        and never skipped (batch review 14, br010)."""
+        return until
+
 
 # ---------------------------------------------------------------------------
 # Financial Modeling Prep (FMP) — company news, opt-in primary source.
@@ -346,6 +354,22 @@ class FMPNewsSource(SentimentSource):
     # interval for this source and re-requests the older remainder later,
     # instead of the newest-archived-document mark skipping it for good.
     reports_coverage = True
+
+    def __init__(self) -> None:
+        self._through: Dict[str, datetime] = {}
+        self._through_lock = threading.Lock()
+
+    def covered_through(self, symbol: str, until: datetime) -> datetime:
+        with self._through_lock:
+            through = self._through.get(str(symbol).strip().upper())
+        return until if through is None else min(until, through)
+
+    def _note_through(self, symbol: str, through: Optional[datetime]) -> None:
+        with self._through_lock:
+            if through is None:
+                self._through.pop(str(symbol).strip().upper(), None)
+            else:
+                self._through[str(symbol).strip().upper()] = through
 
     def fetch(self, symbol: str, since: datetime) -> List[SentimentDocument]:
         docs, _ = self.fetch_range(symbol, since, datetime.now(timezone.utc))
@@ -400,22 +424,35 @@ class FMPNewsSource(SentimentSource):
             if since > until:
                 return [], requested_since
 
+            # Coverage that ends within RECENT_FETCH_SECONDS of ``until`` (the
+            # batched refresh a minute earlier) is served as it is, instead of
+            # one incremental request per symbol every cycle (batch review 14,
+            # br010). Nothing is lost: the stretch up to ``until`` is reported
+            # through ``covered_through``, so the composite persists the
+            # actually covered time and the next ingestion asks from there.
+            from data import fmp_news_store as _fns
+
+            grace = timedelta(seconds=float(_fns.RECENT_FETCH_SECONDS))
+            required = until - grace
+            self._note_through(symbol, None)
             window = get_news_store().ensure_fresh(
                 symbol, since, now=now, deadline_exceeded=self.deadline_exceeded,
-                require_through=until,
+                require_through=required,
             )
             # [window.reached, window.complete_through] is complete in what the
-            # store served; the contract here is [reached, until].
+            # store served; the contract here is [reached, covered_through].
             if (
                 window.reached is None
                 or window.complete_through is None
-                or window.complete_through.timestamp() < int(until.timestamp())
+                or window.complete_through.timestamp() < int(required.timestamp())
             ):
                 reached: Optional[datetime] = None
             elif window.reached <= since:
                 reached = requested_since
             else:
                 reached = min(window.reached, until)
+            if reached is not None and window.complete_through is not None:
+                self._note_through(symbol, min(window.complete_through, until))
 
             until_ts = until.timestamp()
             articles = [
@@ -2164,6 +2201,19 @@ _SOURCE_REGISTRY: Dict[str, Type[SentimentSource]] = {
 }
 
 
+def _covered_through(source: Any, symbol: str, now: datetime) -> datetime:
+    """What the source's last ``fetch_range`` covered, never later than ``now``
+    and never missing: a source without the hook (or a failing one) covered
+    through ``now`` as before."""
+    try:
+        through = source.covered_through(symbol, now)
+        if isinstance(through, datetime) and through.tzinfo is not None:
+            return min(through, now)
+    except Exception:  # noqa: BLE001
+        pass
+    return now
+
+
 class CompositeSentimentSource:
     """Fans out to every enabled source (``settings.SENTIMENT_SOURCES``),
     applies shared preprocessing (trading-day roll, dedup, optional
@@ -2301,20 +2351,23 @@ class CompositeSentimentSource:
                 record = None
         if record is None:
             docs, reached = source.fetch_range(symbol, lookback_start, now)
-            return list(docs), ((reached, now) if reached is not None else None)
+            through = _covered_through(source, symbol, now)
+            return list(docs), ((reached, through) if reached is not None else None)
 
         lo, hi = record
         docs: List[SentimentDocument] = []
         newest_since = max(lookback_start, hi - overlap)
         if newest_since < now:
             new_docs, reached = source.fetch_range(symbol, newest_since, now)
+            through = _covered_through(source, symbol, now)  # before the older call below
             docs.extend(new_docs)
         else:
             reached = now
+            through = now
         if reached is None:
             return docs, None
         if reached > hi:
-            return docs, (reached, now)
+            return docs, (reached, through)
         covered_from = min(lo, reached)
         if covered_from > lookback_start and not source.deadline_exceeded():
             older_until = min(now, covered_from + overlap)
@@ -2322,7 +2375,7 @@ class CompositeSentimentSource:
             docs.extend(old_docs)
             if older_reached is not None and older_reached <= older_until:
                 covered_from = min(covered_from, older_reached)
-        return docs, (covered_from, now)
+        return docs, (covered_from, max(hi, through))
 
     def _persist_fetch_coverage(
         self, updates: Dict[Tuple[str, str], Tuple[datetime, datetime]],

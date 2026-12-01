@@ -98,7 +98,7 @@ class TestBatchRunsBeforeFirstReader:
         assert len(feed.batch_calls()) >= 1
         assert len(feed.calls) == len(feed.batch_calls()) <= 2
 
-    def test_prefetch_runs_once_and_before_the_ingestion(self, feed, warm, monkeypatch):
+    def test_prefetch_runs_before_the_ingestion_and_again_after_it(self, feed, warm, monkeypatch):
         sig = _signal(monkeypatch)
         events: List[str] = []
         real_prefetch = nc._prefetch_company_headlines
@@ -112,8 +112,9 @@ class TestBatchRunsBeforeFirstReader:
             lambda self, syms: (events.append("ingest"), real_ingest(self, syms))[1],
         )
         _run_pre_compute(sig, warm)
-        # once per cycle (_score_via_provider does not repeat it), and first
-        assert events == ["prefetch", "ingest"]
+        # first, before the ingestion; _score_via_provider always runs its own
+        # pass after it (no requests when all are recent: batch review 14 br001)
+        assert events == ["prefetch", "ingest", "prefetch"]
 
     def test_second_prefetch_pass_is_a_noop_on_requests(self, feed, warm):
         now = datetime.now(timezone.utc)

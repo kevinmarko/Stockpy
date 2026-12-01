@@ -109,13 +109,54 @@ def _et_today() -> datetime:
     return datetime.now(timezone.utc).astimezone(ZoneInfo("America/New_York"))
 
 
-def _fetch_daily_bars(symbol: str):
-    """Daily OHLCV ending yesterday (ET). Seam: the root conftest stubs it."""
-    from data.market_data import get_provider
+# A stored frame whose last bar is older than this many calendar days before
+# the window's end (a long weekend is 4) is stale: the provider is asked instead.
+_STORED_MAX_LAST_BAR_AGE_DAYS = 5
 
+
+def _stored_daily_bars(symbol: str, start, end):
+    """The symbol's STORED daily bars in ``[start, end]`` (offline, no network,
+    no write: ``HistoricalStore.read_stored_bars``) when they can serve the
+    liquidity read -- at least ``MIN_SESSIONS + 1`` bars with the last one
+    recent -- else ``None`` (the provider then answers). Never raises."""
+    try:
+        import pandas as pd
+
+        from data.historical_store import HistoricalStore
+
+        lookback = (_et_today().date() - start).days + 1
+        bars = HistoricalStore(readonly=True).read_stored_bars(symbol, lookback_days=lookback)
+        if bars is None or len(bars) == 0 or "Close" not in bars.columns:
+            return None
+        idx = pd.DatetimeIndex(bars.index)
+        if idx.tz is not None:
+            idx = idx.tz_convert(None)
+        bars = bars.set_axis(idx)
+        bars = bars[(idx.normalize() >= pd.Timestamp(start)) & (idx.normalize() <= pd.Timestamp(end))]
+        if len(bars) < MIN_SESSIONS + 1:
+            return None
+        if (pd.Timestamp(end) - pd.DatetimeIndex(bars.index).max().normalize()).days > _STORED_MAX_LAST_BAR_AGE_DAYS:
+            return None
+        return bars.sort_index()
+    except Exception as exc:  # noqa: BLE001 - the provider below
+        logger.debug("paper liquidity: stored bars for %s unreadable: %s", symbol, exc)
+        return None
+
+
+def _fetch_daily_bars(symbol: str):
+    """Daily OHLCV ending yesterday (ET). Seam: the root conftest stubs it.
+
+    The stored bars first (batch review 14, br004: the 45-day provider window
+    per symbol was re-downloaded after every daemon restart, the cache here
+    being in-memory only); the provider only when the store cannot serve."""
     today = _et_today().date()
     end = today - timedelta(days=1)
     start = end - timedelta(days=_BARS_LOOKBACK_CALENDAR_DAYS)
+    stored = _stored_daily_bars(symbol, start, end)
+    if stored is not None:
+        return stored
+    from data.market_data import get_provider
+
     return get_provider().get_daily_bars_between(symbol, start, end)
 
 

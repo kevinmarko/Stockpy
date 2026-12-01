@@ -883,6 +883,10 @@ def reset_schema_ensure_cache() -> None:
         _ENSURED_DB_PATHS.clear()
     with _ENGINES_LOCK:
         _ENGINES.clear()
+    # A new DB has not been deep-checked either (br005's per-day deferral keys).
+    with _FROZEN_WARNED_LOCK:
+        for key in [k for k in _FROZEN_WARNED if k and k[0] == "deep_scale_check"]:
+            _FROZEN_WARNED.discard(key)
 
 
 def _is_memory_db(db_path: str) -> bool:
@@ -5571,7 +5575,11 @@ class HistoricalStore:
         # splice stored before the drift check existed sits deep in history
         # where the short top-up window never looks. Already-checked symbols
         # keep the short window (no extra cost).
-        deep_check = max_date is not None and not self._scale_checked(symbol)
+        deep_check = (
+            max_date is not None
+            and not self._scale_checked(symbol)
+            and not _deep_check_deferred(symbol, now_et)
+        )
         if deep_check:
             fetch_days = self._scale_check_bars(symbol, today, backfill_bars)
             logger.info(
@@ -5591,7 +5599,12 @@ class HistoricalStore:
             # fresher fallback frame whole. Serve it for this call, never
             # store it, and skip the drift / deep scale checks (they compare
             # against FMP-scale rows and would "repair" them onto the
-            # fallback's scale). No scale-check row is recorded.
+            # fallback's scale). No scale-check row is recorded -- nothing was
+            # compared with real primary data, so it is not marked passed --
+            # but the deep fetch is not repeated every top-up while the
+            # primary stays frozen: deferred to the next ET day.
+            if deep_check:
+                _defer_deep_check(symbol, now_et)
             return self._serve_substituted_bars(
                 symbol, raw_df, fetch_days, lookback_days, provider, now_et,
                 topup_due=topup_due,
@@ -6662,6 +6675,31 @@ def _entry_age_ok(stored_at: float, now: float, max_age: float) -> bool:
     """True while an entry is younger than *max_age*; never for an entry from
     the future (the clock moved back)."""
     return 0.0 <= now - stored_at < max_age
+
+
+def _deep_check_key(symbol: str, now_et: datetime) -> tuple:
+    return ("deep_scale_check", str(symbol).upper(), now_et.date().isoformat())
+
+
+def _deep_check_deferred(symbol: str, now_et: datetime) -> bool:
+    """True when *symbol*'s one-time deep scale check already ran today and was
+    answered by a substituted frame (the primary vendor is frozen): the check
+    compared nothing, so it stays unrecorded, but it is not re-fetched on every
+    top-up (batch review 14, br005). Keys live in ``_FROZEN_WARNED``, the
+    process-wide once-per-ET-day set. Never raises."""
+    try:
+        with _FROZEN_WARNED_LOCK:
+            return _deep_check_key(symbol, now_et) in _FROZEN_WARNED
+    except Exception:  # noqa: BLE001 - not deferred: the check runs as before
+        return False
+
+
+def _defer_deep_check(symbol: str, now_et: datetime) -> None:
+    try:
+        with _FROZEN_WARNED_LOCK:
+            _FROZEN_WARNED.add(_deep_check_key(symbol, now_et))
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def _fallback_frame_cache_put(symbol: str, lookback_days: int, frame: pd.DataFrame) -> None:
