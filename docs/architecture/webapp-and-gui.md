@@ -254,6 +254,19 @@ A `NetworkFirst` runtime caching rule is configured for API `GET` requests (excl
   `MOCK_LAB_SCOREBOARD_EMPTY` (the route's fallback); in mock mode `localStorage["stockpy.mock.lab_scoreboard"]` = `"degraded"` or
   `"empty"` serves the others. Tests: `components/LabScoreboard.test.tsx`, `tests/test_pilots_lab_scoreboard.py`,
   `tests/test_pilots_api_lab_scoreboard.py`.
+- **Testing health strip (2026-11-30)**. `components/TestingHealthStrip.tsx` (`GET /system/testing-health`,
+  `pilots/testing_health.py`) shows whether the testing machinery runs: Nightly CI, Track record, Lab scheduler and Batch review
+  tiles, each with a dot (the cockpit `StateDot`: green ok, red bad, grey "?" unknown; an amber "!" for warn, e.g. a deferred
+  nightly run, which is never green), and a line of the last cycle's experiment steps. Null counts render "—", never 0. One fetch
+  on mount, no polling. Mounted twice: on the Experiments tab under the TabGuide and above the Leaderboard / Scoreboard toggle
+  (`variant="full"`, 2x2 on a phone, one row of four from 1024 px, one column under 380 px), and on Today as its own cockpit card
+  "Testing health" (`widget-testing-health`, `variant="compact"`: no track-record tile, since Today has the Paper track record
+  card; `SystemHealthWidget` is unchanged). Mock fixtures: `MOCK_TESTING_HEALTH`, `MOCK_TESTING_HEALTH_DEGRADED` (failed CI,
+  held + errored lab reads, track record and batch doc unavailable), `MOCK_TESTING_HEALTH_DEFERRED` (deferred CI, a paused lab
+  sleeve with no detail) and `MOCK_TESTING_HEALTH_EMPTY` (the route's fallback); in mock mode
+  `localStorage["stockpy.mock.testing_health"]` = `"degraded"`, `"deferred"` or `"empty"` serves them. Tests:
+  `components/TestingHealthStrip.test.tsx`, `Experiments.test.tsx` and `Dashboard.test.tsx` (both stub `getTestingHealth` in
+  `beforeEach`), `api/mock.test.ts`.
   **Batch review 11 (2026-11-29)** closed three more paths with `pilots/m1_blind.py` (fail closed: a failed check withholds every
   `module/*` trip, as `pilots/paper_broker.py` does): `GET /pilots/paper-broker/trades/{id}/retrospective` keeps its shape for a
   withheld trip (outcome, excursion `evaluation_status: "withheld"`, exit context and narrative withheld, `outcome_withheld`);

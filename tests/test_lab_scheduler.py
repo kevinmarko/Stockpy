@@ -351,3 +351,94 @@ def test_window_runs_and_the_l9_read_get_the_right_flags(sched):
     sched["make"]().run_pass()
     window_runs = [c for c in sched["runner"].calls if "--lottery-window-for" in c]
     assert window_runs and all("--freeze" not in c for c in window_runs)
+
+
+# -- the last-pass record (testing health strip) ---------------------------
+
+def _record(out):
+    return json.loads((out / "lab_studies" / ls.LAST_PASS_FILE).read_text(encoding="utf-8"))
+
+
+def test_main_writes_the_last_pass_record_with_exit_code_and_events(sched, tmp_path):
+    sched["runner"].fail = {"l3"}
+    code = ls.main(["--output-dir", str(sched["out"]), "--cache-dir", str(tmp_path / "c")],
+                   runner=sched["runner"], notifier=lambda *a: None, now_utc=NOW,
+                   candidates_reader=lambda: ["AAA"])
+    rec = _record(sched["out"])
+    assert code == 1 and rec["exit_code"] == 1
+    assert set(rec) == {"started_at", "finished_at", "exit_code", "events"}
+    assert rec["started_at"] <= rec["finished_at"]
+    assert any(e["study"] == "l3" and e["kind"] == "error" for e in rec["events"])
+    assert all(set(e) == {"study", "kind", "detail", "path"} for e in rec["events"])
+    # atomic: no temp file is left beside it
+    assert not [p for p in (sched["out"] / "lab_studies").iterdir() if p.name.endswith(".tmp")]
+
+
+def test_a_clean_pass_records_its_exit_code(sched, tmp_path):
+    code = ls.main(["--output-dir", str(sched["out"]), "--cache-dir", str(tmp_path / "c")],
+                   runner=sched["runner"], notifier=lambda *a: None, now_utc=NOW,
+                   candidates_reader=lambda: ["AAA"])
+    assert _record(sched["out"])["exit_code"] == code
+
+
+def test_the_record_is_replaced_atomically(sched, monkeypatch):
+    seen = []
+    real_replace = ls.os.replace
+
+    def spy(src, dst):
+        seen.append((Path(src).name, Path(dst).name))
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(ls.os, "replace", spy)
+    ls.write_last_pass(sched["out"], started_at=NOW, finished_at=NOW, exit_code=0,
+                       events=[ls.Event("l5", "waiting", "w", push=False)])
+    assert seen and seen[-1][1] == ls.LAST_PASS_FILE and seen[-1][0].endswith(".tmp")
+    assert _record(sched["out"])["events"] == [{"study": "l5", "kind": "waiting", "detail": "w", "path": None}]
+
+
+def test_a_failed_record_write_never_fails_the_pass(sched, monkeypatch):
+    def boom(*a, **k):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(ls.os, "replace", boom)
+    assert ls.write_last_pass(sched["out"], started_at=NOW, finished_at=NOW, exit_code=0, events=[]) is None
+    assert not (sched["out"] / "lab_studies" / ls.LAST_PASS_FILE).exists()
+    assert not [p for p in (sched["out"] / "lab_studies").iterdir() if p.name.endswith(".tmp")]
+
+
+def test_no_record_on_dry_run(sched, tmp_path):
+    ls.main(["--output-dir", str(sched["out"]), "--cache-dir", str(tmp_path / "c"), "--dry-run"],
+            runner=sched["runner"], notifier=lambda *a: None, now_utc=NOW, candidates_reader=lambda: ["AAA"])
+    assert not (sched["out"] / "lab_studies" / ls.LAST_PASS_FILE).exists()
+
+
+def test_no_record_on_release_short(sched):
+    ls.main(["--output-dir", str(sched["out"]), "--release-short", "l5"], now_utc=NOW)
+    assert (sched["out"] / "lab_studies" / ls.RELEASES_FILE).exists()
+    assert not (sched["out"] / "lab_studies" / ls.LAST_PASS_FILE).exists()
+
+
+def test_no_record_when_the_lock_is_held(sched, tmp_path):
+    import fcntl
+
+    out = sched["out"]
+    (out / "lab_studies").mkdir(parents=True)
+    with open(out / "lab_studies" / ".lab_scheduler.lock", "w") as fh:
+        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        ls.main(["--output-dir", str(out), "--cache-dir", str(tmp_path / "c")],
+                runner=sched["runner"], notifier=lambda *a: None, now_utc=NOW)
+    assert not (out / "lab_studies" / ls.LAST_PASS_FILE).exists()
+
+
+def test_a_pass_that_raises_still_records_an_error(sched, tmp_path, monkeypatch):
+    def boom(self):
+        raise RuntimeError("disk gone")
+
+    monkeypatch.setattr(ls.Scheduler, "run_pass", boom)
+    with pytest.raises(RuntimeError):
+        ls.main(["--output-dir", str(sched["out"]), "--cache-dir", str(tmp_path / "c")],
+                runner=sched["runner"], notifier=lambda *a: None, now_utc=NOW)
+    rec = _record(sched["out"])
+    assert rec["exit_code"] == 1
+    assert rec["events"][-1] == {"study": "scheduler", "kind": "error", "detail": "RuntimeError: disk gone",
+                                 "path": None}

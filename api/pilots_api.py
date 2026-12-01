@@ -4327,6 +4327,43 @@ def get_system_cron_status() -> Dict[str, Any]:
     return run_status.parse_crontab_status()
 
 
+@app.get("/system/testing-health", dependencies=[Depends(require_read_token)])
+def get_system_testing_health() -> Dict[str, Any]:
+    """Is the testing machinery running? (``pilots/testing_health.py``): the last nightly
+    local-CI run (``LOCAL_DATA_ROOT/logs/nightly_ci/last_status`` and its log's summary), the
+    paper track-record count, the paper lab scheduler's last pass
+    (``OUTPUT_DIR/lab_studies/lab_scheduler_last_pass.json``), the last cycle's experiment steps
+    and the newest batch-review doc. Each block degrades alone with a reason; an unknown state is
+    ``"unknown"``, never ``"ok"``, and no blinded lab or rule-study figure is passed on (the
+    scheduler's events are counted by kind, their text copied only for operational kinds).
+    Fail-open read tier; lazy import; any failure is the empty shape with ``error`` set, never a
+    500 (CONSTRAINT #6)."""
+    try:
+        from pilots import testing_health as _testing_health
+
+        return _testing_health.compute_testing_health()
+    except Exception as exc:  # noqa: BLE001 -- ImportError included; fail open
+        logger.warning("testing health unavailable: %s", exc)
+        reason = f"testing health unavailable: {type(exc).__name__}: {exc}"
+        unknown = {"state": "unknown", "reason": reason}
+        return {
+            "generated_at": datetime.now(timezone.utc).isoformat(),
+            "nightly_ci": {**unknown, "result": "unknown", "exit_code": None, "stamp_local": None,
+                           "age_hours": None, "in_progress": None, "log_name": None, "failed_steps": None,
+                           "steps": None, "settings_artifacts": {"result": None, "reason": reason}},
+            "track_record": {"closed": None, "target": None, "open": None, "kelly_projected_date": None,
+                             "reason": reason},
+            "lab_scheduler": {**unknown, "started_at": None, "finished_at": None, "exit_code": None,
+                              "age_hours": None, "counts": {}, "attention": [], "guards_log_last_at": None},
+            "experiment_steps": {"available": False, "reason": reason, "cycle_finished_at": None, "steps": []},
+            "batch_review": {"available": False, "reason": reason, "number": None, "date": None, "path": None,
+                             "findings_raised": None, "findings_listed": None, "open": None,
+                             "open_reason": None},
+            "sources": {},
+            "error": reason,
+        }
+
+
 # ---------------------------------------------------------------------------
 # Data & Automation — WRITE endpoints (Phase 3). Auth posture, per endpoint:
 #

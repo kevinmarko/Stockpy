@@ -945,6 +945,22 @@ and obeys the same no-peek rule: rule-study and lab rows show counts and status 
 verdict appears only from a frozen read, and module-sleeve P&L stays hidden until M1's read is frozen. A section whose source
 cannot be read says so and shows no rows; unknown counts are "—", never 0.
 
+**The Testing health strip.** Above the Leaderboard / Scoreboard buttons, four tiles say whether the testing machinery itself is
+running (Today shows the same strip, minus the track record, as its "Testing health" card):
+
+- **Nightly CI**: the last nightly full-suite run (RUNBOOK §5.1b). Green "Passed", red "Failed" with the failing steps, or an
+  amber "!" "Deferred (nothing ran)" when the Mac had no free memory that night; a deferred run is never green. A pass older than
+  a day and a half is amber too (is the timer still running?). "A run is in progress" appears while tonight's run is going.
+- **Track record**: closed main-pipeline paper trades against the target, open positions and the projected Kelly sample date.
+- **Lab scheduler**: the paper lab scheduler's last pass (RUNBOOK §3.25): how many studies are waiting, held or failed, and a
+  line for each held read, error or paused lab sleeve. It never shows a lab result; a paused sleeve's reason is on the
+  Scoreboard and in the push.
+- **Batch review**: the newest batch review (its number and date, findings raised and listed, and how many are still open). The
+  open count shows "—" until the review doc carries a machine-readable footer.
+
+A grey "?" means the source could not be read (the reason is under it), never that all is well. Under the tiles, the last
+cycle's experiment steps (rule shadow, forward test, module sleeves, rule-arm sleeves, lab sleeves) show ran, skipped or failed.
+
 **Why a value is "—".** The platform shows a dash, never a zero, when it could not measure something: too few closed trades,
 a control that has not traded, a source that failed to load (a notice names it), or fill impact that is not recorded per order yet.
 

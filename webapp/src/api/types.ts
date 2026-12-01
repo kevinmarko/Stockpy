@@ -6553,6 +6553,89 @@ export interface LabScoreboardSnapshot {
   error: string | null;
 }
 
+// ── GET /system/testing-health (pilots/testing_health.py) ───────────────────────
+/** "unknown" is never green: a source that could not be read, or a run whose age is unknown. */
+export type TestingHealthState = "ok" | "bad" | "warn" | "unknown";
+/** Lab scheduler event kinds the strip calls out (`pilots/testing_health.py::ATTENTION_KINDS`). */
+export type TestingHealthAttentionKind = "held" | "error" | "sleeves_paused" | "sleeves_error";
+
+export interface TestingHealthNightlyCi {
+  state: TestingHealthState;
+  /** `deferred`: the memory precheck never passed, nothing ran (state `warn`, never `ok`). */
+  result: "passed" | "failed" | "deferred" | "unknown";
+  exit_code: number | null;
+  /** The wrapper's stamp in the Mac's local time, no zone (`YYYY-MM-DDTHH:MM:SS`). */
+  stamp_local: string | null;
+  age_hours: number | null;
+  /** A newer run log without its end line; null when the directory could not be read. */
+  in_progress: boolean | null;
+  /** Basename of the run log (never a path). */
+  log_name: string | null;
+  /** From the log's `local_ci.py` summary; null when there is no summary (not []). */
+  failed_steps: string[] | null;
+  steps: { id: string; status: string }[] | null;
+  /** `scripts/regenerate_settings_artifacts.py` before the suite: passed | failed | skipped | null. */
+  settings_artifacts: { result: string | null; reason: string | null };
+  reason: string | null;
+}
+
+export interface TestingHealthTrackRecord {
+  closed: number | null;
+  target: number | null;
+  /** Open main_pipeline positions; null when the read failed. */
+  open: number | null;
+  kelly_projected_date: string | null;
+  reason: string | null;
+}
+
+export interface TestingHealthLabScheduler {
+  state: TestingHealthState;
+  started_at: string | null;
+  finished_at: string | null;
+  exit_code: number | null;
+  age_hours: number | null;
+  /** Every event of the last pass, counted by kind. */
+  counts: Record<string, number>;
+  /** `detail` only for operational kinds (held, error); null for anything carrying blinded results. */
+  attention: { study: string; kind: TestingHealthAttentionKind; detail: string | null }[];
+  /** Fallback before the first last-pass record: the guard log's last `at` (nothing else from it). */
+  guards_log_last_at: string | null;
+  reason: string | null;
+}
+
+export interface TestingHealthExperimentSteps {
+  available: boolean;
+  reason: string | null;
+  cycle_finished_at: string | null;
+  steps: { name: string; status: string; error: string | null }[];
+}
+
+export interface TestingHealthBatchReview {
+  available: boolean;
+  reason: string | null;
+  number: number | null;
+  date: string | null;
+  /** Repo-relative path of the doc. */
+  path: string | null;
+  findings_raised: number | null;
+  findings_listed: number | null;
+  /** From the doc's `<!-- batch-review: raised=N fixed=N open=N -->` footer; null + open_reason without it. */
+  open: number | null;
+  open_reason: string | null;
+}
+
+export interface TestingHealth {
+  generated_at: string;
+  nightly_ci: TestingHealthNightlyCi;
+  track_record: TestingHealthTrackRecord;
+  lab_scheduler: TestingHealthLabScheduler;
+  experiment_steps: TestingHealthExperimentSteps;
+  batch_review: TestingHealthBatchReview;
+  sources: Record<string, { ok: boolean; reason: string | null }>;
+  /** Set when the whole route fell back to the empty payload. */
+  error: string | null;
+}
+
 export type M1ReadState = "collecting" | "frozen" | "frozen_unreadable" | "data_unavailable";
 export type M1VerdictLabel = "PASS" | "NOT_DETECTED" | "UNDERPOWERED";
 

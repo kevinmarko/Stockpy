@@ -1578,6 +1578,18 @@ nothing). **Turn it off:** unload the timer (§5.1). **Run now:**
 for three data families and EDGAR facts for L3 and L8, so it can take hours; later passes
 only check files.
 
+**The last-pass record (2026-11-30).** After every real pass the scheduler writes
+`OUTPUT_DIR/lab_studies/lab_scheduler_last_pass.json` atomically: `started_at`, `finished_at`,
+`exit_code` (1 when any event is an error) and every event of the pass. A dry run,
+`--release-short` and a pass that finds the lock held write none; a pass that raises still writes
+one, with a `scheduler` error event. The PWA's Testing health strip (Experiments tab, Today card;
+`GET /system/testing-health`) reads it: the counts per event kind and a line for each held read,
+error or paused lab sleeve. It passes on the text of held, waiting, error and coverage-frozen
+events only; a frozen read, a guard result or a sleeve event is counted, never shown (those carry
+results). Before the first record exists the strip shows "no last-pass record yet" and the last
+`at` stamp of `lab_guards_log.jsonl`. A pass older than 96 h (the timer skips Sunday and Monday)
+turns the tile amber.
+
 **Addendum: the paper-lab sleeve stage (C1 PR 1, 2026-11-27).** After the reads, each pass runs
 `scripts/lab_sleeve_build.py` (it places **no order**; the trading step is a later PR). It decides
 each group once, on the gate only, into `OUTPUT_DIR/lab_sleeves/eligibility/`; on signal nights it
@@ -2315,6 +2327,17 @@ out of RAM while test suites, webapp builds, the daemon and several agent sessio
 - **stops itself** if free memory stays under 1 GiB or pressure turns "critical" mid-run (every
   `local_ci.py` run does this, `--abort-below-gib`): the suite is killed and reported ERROR
   "aborted to protect the machine". A red CI run is cheap; a Mac that starts killing apps is not.
+
+**See it in the PWA (2026-11-30).** The Testing health strip (Experiments tab; Today's "Testing
+health" card; `GET /system/testing-health`) reads `last_status`: green for `exit=0`, red with the
+failing steps (from the run log's `local_ci.py` summary) for any other code, and amber "Deferred
+(nothing ran)" for `exit=deferred`: a deferred night is never shown green. A green run older than
+36 h turns amber (is the timer still loaded?), a missing or malformed `last_status` is a grey "?",
+and a run still going shows "A run is in progress". The settings-artifacts result is read from
+`settings_artifacts_status`. Until 2026-11-30 a deferred night was recorded as `exit=2`: `make`
+reports a recipe's exit 75 as its own exit 2, so the wrapper never saw 75 (sweep finding sw140).
+The wrapper now reads local_ci.py's `== deferred, nothing ran:` line from the run log and records
+`exit=deferred`. Older `exit=2` nights whose log has that line were deferrals, not red runs.
 
 To change a threshold, add it to the installed plist's `EnvironmentVariables` (e.g.
 `NIGHTLY_CI_MAX_WORKERS`) and `launchctl unload` / `load` it again.

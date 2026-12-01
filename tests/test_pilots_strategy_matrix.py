@@ -656,6 +656,12 @@ def test_pilots_read_helpers_stay_dependency_light(module_name):
         # (lazy, function-local) and reads the stdlib-only execution.lab_registry; datetime
         # the timestamps. No store, no engine, no sqlalchemy.
         allowed = allowed | {"datetime", "execution", "pilots"}
+    if module_name == "testing_health":
+        # GET /system/testing-health: stdlib re (the last_status / summary / batch-review
+        # formats), time (file mtimes) and datetime (timestamps); `pilots` for the lazy,
+        # function-local pilots.readiness.cached_readiness and pilots.cycle_steps.last_cycle.
+        # No store, no engine, no sqlalchemy, no subprocess.
+        allowed = allowed | {"datetime", "pilots", "re", "time"}
     if module_name == "prompt_registry":
         allowed = allowed | {"prompt_registry"}
     if module_name == "catalog":

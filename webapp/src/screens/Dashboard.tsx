@@ -16,6 +16,7 @@ import { TodayDecisionsWidget } from "../components/cockpit/TodayDecisionsWidget
 import { FreezeProgressWidget } from "../components/cockpit/FreezeProgressWidget";
 import { CycleStepsWidget } from "../components/cockpit/CycleStepsWidget";
 import { ChangeFeedWidget } from "../components/cockpit/ChangeFeedWidget";
+import { TestingHealthStrip } from "../components/TestingHealthStrip";
 import { theme } from "../theme";
 import { fmtUsd, fmtSignedUsd, timeAgo } from "../format";
 import { lazyNamed } from "../lazyScreen";
@@ -184,6 +185,9 @@ function DashboardBody() {
         </CockpitCard>
         <CockpitCard title="Today's decisions" testId="widget-today-decisions">
           <TodayDecisionsWidget />
+        </CockpitCard>
+        <CockpitCard title="Testing health" testId="widget-testing-health">
+          <TestingHealthStrip variant="compact" />
         </CockpitCard>
       </div>
 

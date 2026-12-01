@@ -11,7 +11,7 @@ import { MOCK_MODE } from "./mockMode";
 import { ApiError, ForecastBackfillConflictError, JobConflictError, JobsListResponse } from "./types";
 import type {
   DiagnosticCard, DiagnosticsIndex, ExperimentCurvePoint, ExperimentDetail, ExperimentRow, ExperimentTrade, ExperimentsSnapshot,
-  LabScoreboardRow, LabScoreboardSection, LabScoreboardSnapshot,
+  LabScoreboardRow, LabScoreboardSection, LabScoreboardSnapshot, TestingHealth,
   M1Block, M1Blinding, RuleStudyPreregistered, RuleStudyQueueRow, RuleStudySlots,
 } from "./types"; // FE-2
 import type { EntryDecisionComparison, EntryDecisionGroup, EntryDecisionsResponse, RuleStudiesResponse, RuleStudy, RuleStudySampleEta, SampleEtaRow, RuleStudyDetailResponse, RuleStudyEntryRow, RuleStudyPromotionsResponse, RuleStudyRollbackResult, ForwardTestSnapshot, KellyPace, PaperOutcomesSnapshot, StrategyReportCardSnapshot,
@@ -12569,7 +12569,149 @@ function labScoreboardMockVariant(): LabScoreboardSnapshot {
   return MOCK_LAB_SCOREBOARD;
 }
 
+// ── GET /system/testing-health (pilots/testing_health.py) ─────────────────────
+// Honest fixtures: the healthy one still has a null open count (batch review 13 has no footer),
+// the degraded ones carry a failed and a deferred nightly run, a held and an errored lab read,
+// a paused lab sleeve whose detail is null (the backend never passes its text on), an
+// unavailable track record and a missing batch-review doc; the empty one is the route's own
+// fallback (every block unknown with a reason). Step ids are local_ci.py's real ones.
+const thAgo = (hours: number) => new Date(Date.now() - hours * 3600 * 1000).toISOString();
+const TH_NO_FOOTER = "the doc has no machine-readable open count";
+
+export const MOCK_TESTING_HEALTH: TestingHealth = {
+  generated_at: thAgo(0),
+  nightly_ci: {
+    state: "ok", result: "passed", exit_code: 0, stamp_local: "2026-11-29T20:30:00", age_hours: 9.2,
+    in_progress: false, log_name: "nightly_ci_20261129_203000.log", failed_steps: [],
+    steps: [{ id: "nightly", status: "PASS" }],
+    settings_artifacts: { result: "passed", reason: null }, reason: null,
+  },
+  track_record: { closed: 38, target: 50, open: 4, kelly_projected_date: "2027-01-19", reason: null },
+  lab_scheduler: {
+    state: "ok", started_at: thAgo(12.6), finished_at: thAgo(12.5), exit_code: 0, age_hours: 12.5,
+    counts: { waiting: 6, sleeves_targets_written: 1 }, attention: [], guards_log_last_at: null, reason: null,
+  },
+  experiment_steps: {
+    available: true, reason: null, cycle_finished_at: thAgo(0.4),
+    steps: ["rule_shadow", "forward_test", "module_sleeves", "rule_arm_sleeves", "lab_sleeves"].map((name) => ({
+      name, status: "ran", error: null,
+    })),
+  },
+  batch_review: {
+    available: true, reason: null, number: 13, date: "2026-11-30",
+    path: "docs/known_issues/batch_review_13_fixes_2026_11.md",
+    findings_raised: 19, findings_listed: 18, open: null, open_reason: TH_NO_FOOTER,
+  },
+  sources: {
+    nightly_ci: { ok: true, reason: null }, track_record: { ok: true, reason: null },
+    lab_scheduler: { ok: true, reason: null }, experiment_steps: { ok: true, reason: null },
+    batch_review: { ok: true, reason: null },
+  },
+  error: null,
+};
+
+const TH_TRACK_UNAVAILABLE = "track-record gate failed (OperationalError: database is locked)";
+const TH_BATCH_MISSING = "no batch review doc found (docs/known_issues/batch_review_<N>_fixes_<YYYY>_<MM>.md)";
+
+export const MOCK_TESTING_HEALTH_DEGRADED: TestingHealth = {
+  ...MOCK_TESTING_HEALTH,
+  nightly_ci: {
+    state: "bad", result: "failed", exit_code: 2, stamp_local: "2026-11-29T20:30:00", age_hours: 9.2,
+    in_progress: false, log_name: "nightly_ci_20261129_203000.log", failed_steps: ["nightly"],
+    steps: [{ id: "nightly", status: "FAIL" }],
+    settings_artifacts: { result: "failed", reason: "exit 4" }, reason: "the nightly suite exited 2",
+  },
+  track_record: { closed: null, target: null, open: null, kelly_projected_date: null, reason: TH_TRACK_UNAVAILABLE },
+  lab_scheduler: {
+    state: "bad", started_at: thAgo(12.6), finished_at: thAgo(12.5), exit_code: 1, age_hours: 12.5,
+    counts: { held: 1, error: 1, waiting: 4 },
+    attention: [
+      { study: "l5", kind: "held", detail: "coverage frozen (end 2026-11-27, 3 rebalances short of 500); no return computed" },
+      { study: "l7", kind: "error", detail: "coverage pass failed (exit 2); retried next pass" },
+    ],
+    guards_log_last_at: null, reason: "the last pass reported an error",
+  },
+  experiment_steps: {
+    available: true, reason: null, cycle_finished_at: thAgo(0.4),
+    steps: [
+      { name: "rule_shadow", status: "ran", error: null },
+      { name: "forward_test", status: "failed", error: "OperationalError: database is locked" },
+      { name: "module_sleeves", status: "ran", error: null },
+      { name: "rule_arm_sleeves", status: "skipped", error: null },
+      { name: "lab_sleeves", status: "not_reached", error: null },
+    ],
+  },
+  batch_review: {
+    available: false, reason: TH_BATCH_MISSING, number: null, date: null, path: null,
+    findings_raised: null, findings_listed: null, open: null, open_reason: null,
+  },
+  sources: {
+    ...MOCK_TESTING_HEALTH.sources,
+    track_record: { ok: false, reason: TH_TRACK_UNAVAILABLE },
+    batch_review: { ok: false, reason: TH_BATCH_MISSING },
+  },
+};
+
+/** A deferred nightly run (warn, never green), a paused lab sleeve (detail withheld) and a
+ *  stale scheduler pass. */
+export const MOCK_TESTING_HEALTH_DEFERRED: TestingHealth = {
+  ...MOCK_TESTING_HEALTH,
+  nightly_ci: {
+    state: "warn", result: "deferred", exit_code: null, stamp_local: "2026-11-29T20:30:00", age_hours: 9.2,
+    in_progress: false, log_name: "nightly_ci_20261129_203000.log", failed_steps: null, steps: null,
+    settings_artifacts: { result: "skipped", reason: "disabled" },
+    reason: "deferred: the memory precheck never passed, so nothing ran",
+  },
+  lab_scheduler: {
+    state: "warn", started_at: thAgo(12.6), finished_at: thAgo(12.5), exit_code: 0, age_hours: 12.5,
+    counts: { waiting: 5, sleeves_paused: 1 },
+    attention: [{ study: "sleeves", kind: "sleeves_paused", detail: null }],
+    guards_log_last_at: "2026-11-28T07:31:00+00:00", reason: "a read is held or a lab sleeve is paused",
+  },
+};
+
+const TH_EMPTY_REASON = "testing health unavailable: RuntimeError: boom";
+
+/** The route's own fallback (api/pilots_api.py::get_system_testing_health). */
+export const MOCK_TESTING_HEALTH_EMPTY: TestingHealth = {
+  generated_at: "2026-11-30T15:00:00+00:00",
+  nightly_ci: {
+    state: "unknown", result: "unknown", exit_code: null, stamp_local: null, age_hours: null, in_progress: null,
+    log_name: null, failed_steps: null, steps: null,
+    settings_artifacts: { result: null, reason: TH_EMPTY_REASON }, reason: TH_EMPTY_REASON,
+  },
+  track_record: { closed: null, target: null, open: null, kelly_projected_date: null, reason: TH_EMPTY_REASON },
+  lab_scheduler: {
+    state: "unknown", started_at: null, finished_at: null, exit_code: null, age_hours: null, counts: {},
+    attention: [], guards_log_last_at: null, reason: TH_EMPTY_REASON,
+  },
+  experiment_steps: { available: false, reason: TH_EMPTY_REASON, cycle_finished_at: null, steps: [] },
+  batch_review: {
+    available: false, reason: TH_EMPTY_REASON, number: null, date: null, path: null,
+    findings_raised: null, findings_listed: null, open: null, open_reason: null,
+  },
+  sources: {},
+  error: TH_EMPTY_REASON,
+};
+
+/** Browser-check switch: `localStorage.setItem("stockpy.mock.testing_health", "degraded" | "deferred" | "empty")`. */
+export function testingHealthMockVariant(): TestingHealth {
+  try {
+    const v = localStorage.getItem("stockpy.mock.testing_health");
+    if (v === "degraded") return MOCK_TESTING_HEALTH_DEGRADED;
+    if (v === "deferred") return MOCK_TESTING_HEALTH_DEFERRED;
+    if (v === "empty") return MOCK_TESTING_HEALTH_EMPTY;
+  } catch {
+    /* storage blocked: the healthy fixture */
+  }
+  return MOCK_TESTING_HEALTH;
+}
+
 const fe2MockApi = {
+  getTestingHealth: async (): Promise<TestingHealth> => {
+    await delay(260);
+    return testingHealthMockVariant();
+  },
   getExperiments: async (): Promise<ExperimentsSnapshot> => {
     await delay(300);
     return MOCK_EXPERIMENTS;
