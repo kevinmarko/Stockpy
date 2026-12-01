@@ -225,3 +225,43 @@ read dates or gates change.
   `aa207240`; one symbol (AAPL) was checked against FMP's transaction rows and
   live-table counts were read read-only. No price or return was read. The
   coverage-only pass has not run.
+- 2026-12-01 (coverage pass built; the three matching measures fixed before any return was read; append-only).
+  The coverage-only pass (`scripts/lab_backtest.py --study l10 --coverage-only`, `validation/lab_insider.py`)
+  reads the frozen export `insider_stats_export_2026-12-01.csv` (33,509 rows, SHA-256
+  `873552d70a2aa5a6eafde7c23f319e3cd1c01e346c70004cbdab2eb821eaf11f`, taken 2026-12-01T22:40:12Z on the
+  operator's Mac; the pass refuses a file with another hash and never opens `insider_stats`). It reads only
+  `total_purchases` and `total_sales`, an empty cell is NULL, and it computes no return and no momentum.
+  Readings the registration left open, fixed with that code before any data was read:
+  (1) the universe is lab rule 1 (top 500 by 60-session dollar volume) rebuilt on each rebalance date, the first
+  session on or after each calendar quarter end plus 45 days (a date is kept only if a later session exists);
+  (2) a **real row** passes junk-filter rules 1 to 3 and is usable on the date; a row with a NULL count is real
+  (it shows coverage) but its quarter is unmeasured; a sentinel (`fmp-no-data`) fails rule 1, which comes first, so
+  the registration's remark that rule 4 "also drops the sentinels" is overtaken by the stated order (each row under
+  the first rule it fails) and is reported under rule 1; the by-year drop table judges rule 4 at the last bar;
+  (3) the sparsity rule: for the newest usable quarter Q, a quarter with no row is a measured "no activity" only if
+  the symbol has a real row in Q-8 to Q-1, else the name is unmeasured and left out of every share;
+  (4) the abnormal-selling baseline is the median of `total_sales` over Q-8 to Q-1 with a missing quarter read as 0
+  (the symbol passed the sparsity rule) and a NULL-count row left out; a symbol with no real row in Q-8 to Q-1 has no
+  baseline and cannot be flagged; (5) the STOP rule: the registration's "usable year" is not defined, so a usable
+  year is a rebalance year in which every rebalance has at least one measured symbol-quarter, and the median is over
+  all rebalances of the flagged names per quarter; the 25 decides on the net-buying flag and is stated for the
+  abnormal-selling flag too (informational, the exit flag's own kill rule is its firing rate, reported).
+  **Matching measures for the later backtest** (fixed now, not tuned): **sector** = `default_sector_map()` labels
+  (`forecasting/data/ticker_sectors.csv`, today's labels on old dates, disclosed in weakness 5; a name with no label
+  is its own "(no label)" group and has no match from another sector); **size** = tercile of the 60-session
+  dollar-volume (the universe rule's own measure) within the rebalance universe on the signal date, because no
+  point-in-time market capitalisation series covers 2005 to 2026 (`fundamentals_history.market_cap` is an archive of
+  recent snapshots, and share counts reach back only through EDGAR from about 2009; not checked against the live
+  database in this pass); **momentum** = 12-1, close 21 sessions before the signal date divided by the close 252
+  sessions before it, minus 1, on dividend-adjusted closes, tercile within the rebalance universe (a name without 252
+  sessions of history has no momentum and is unmatched). Terciles are cut on the whole rebalance universe, not on the
+  measured names. **What is unchanged:** the question, flags, junk filter, point-in-time join, arms, primary metric,
+  inference, multiple-testing budget, pass and kill rules, the two primary tests and the four named exploratory
+  variants are exactly as registered; no return, momentum or book was computed or read; there is still no paper arm.
+  The coverage table from the Mac run goes in a later dated note, before any return is computed.
+- 2026-12-01 (second note, same day, still before any data or return was read): the "usable year" in the STOP
+  rule is tightened. A usable year is a rebalance year in which **at least half of the rebalance universe is
+  measured (sparsity rule) at every rebalance** that year (`STOP_MIN_MEASURED_SHARE = 0.5`), replacing "at least one
+  measured symbol-quarter", which one name in 500 would satisfy and so could never stop the study. Nothing else
+  changes: the 8-year floor, the 25-name median on the net-buying flag, the flags, the junk filter, the
+  point-in-time join, the matching measures, the arms, the tests, alpha and the pass criteria are as registered.
