@@ -215,6 +215,28 @@ class TestStopRule:
         assert len(feed.calls) == 1 and sorted(res.refreshed) == SYMS3
 
 
+class TestStopRuleBAlone:
+    def test_short_page_with_no_known_article_ends_the_walk_in_one_request(self, feed):
+        """Only rule (b) can end this walk: the page holds two new articles and
+        no stored article at or before the cursor (the stored ones are older
+        than the stream's ``from`` date). Without (b) the walk would ask again."""
+        store = fns.FMPNewsStore()
+        at = NOW - HOUR
+        for sym in SYMS3:  # every stored article is older than the stream's ``from`` date
+            for i in range(3):
+                feed.add(sym, at - timedelta(days=3, hours=i), i)
+            store.ensure_fresh(sym, at - timedelta(days=7), now=at)
+        feed.calls.clear()
+        feed.add("AAPL", NOW - timedelta(minutes=5), 801)
+        feed.add("NVDA", NOW - timedelta(minutes=9), 802)
+        res = _refresh(store, SYMS3)
+        assert len(feed.calls) == 1 and res.requests == 1  # 2 rows < limit 20
+        assert sorted(res.refreshed) == SYMS3
+        for sym in SYMS3:
+            assert store.coverage(sym)[1] == NOW
+        assert len(_stored(store, "AAPL")) == 4 and len(_stored(store, "NVDA")) == 4
+
+
 # ---------------------------------------------------------------------------
 # 4. Incomplete walks claim nothing
 # ---------------------------------------------------------------------------
@@ -438,6 +460,33 @@ class TestChunking:
         assert store.coverage("S000")[1] == NOW - HOUR
 
 
+class TestOneBadBatchDoesNotAbortTheRest:
+    def test_an_error_in_batch_one_still_refreshes_batch_two(self, feed, monkeypatch, caplog):
+        monkeypatch.setattr(settings, "FMP_NEWS_BATCH_SYMBOLS", 25)
+        store = fns.FMPNewsStore()
+        symbols = [f"S{i:03d}" for i in range(60)]
+        for i, sym in enumerate(symbols):
+            _direct_cov(store, sym, NOW - HOUR - timedelta(seconds=i))
+        real = feed.__call__
+
+        def flaky(syms, **kw):
+            if "S000" in str(syms).split(","):
+                raise RuntimeError("batch one exploded")
+            return real(syms, **kw)
+
+        monkeypatch.setattr("data.fmp_client.stock_news", flaky)
+        with caplog.at_level("WARNING", logger="data.fmp_news_store"):
+            res = _refresh(store, symbols)
+        assert res.skipped == {"batch_error": 25}
+        assert res.refreshed == symbols[25:]
+        assert store.coverage("S000")[1] == NOW - HOUR and store.coverage("S030")[1] == NOW
+        assert any("batch of 25 failed" in r.message for r in caplog.records)
+        for sym in symbols:
+            lock = fns._symbol_lock(sym)
+            assert lock.acquire(blocking=False)
+            lock.release()
+
+
 # ---------------------------------------------------------------------------
 # 8. Foreign symbols and future rows
 # ---------------------------------------------------------------------------
@@ -454,6 +503,30 @@ class TestForeignAndFutureRows:
         for sym in SYMS3:
             assert store.coverage(sym)[1] == NOW - HOUR
         assert _stored(store, "ZZZ") == [] and store.coverage("ZZZ") is None
+
+    @pytest.mark.parametrize("label", ["BRK.B", ""])
+    def test_a_mislabelled_member_row_excludes_the_batch_for_the_et_day(self, feed, caplog, label):
+        syms = ["AAPL", "BRK-B"]
+        store = fns.FMPNewsStore()
+        _warm(feed, store, syms, NOW - HOUR)
+        feed.add("BRK-B", NOW - timedelta(minutes=5), 850)
+        feed.articles["BRK-B"][-1]["symbol"] = label  # FMP labels the row differently
+        with caplog.at_level("WARNING", logger="data.fmp_news_store"):
+            res = _refresh(store, syms)
+        assert res.refreshed == [] and res.skipped == {"incomplete_walk": 2}
+        for sym in syms:
+            assert store.coverage(sym)[1] == NOW - HOUR
+        assert any(repr(label) in r.message and "AAPL" in r.message for r in caplog.records)
+
+        feed.calls.clear()  # same ET day: the members go per-symbol
+        again = _refresh(store, syms)
+        assert feed.calls == [] and again.skipped == {"foreign_label": 2}
+        for sym in syms:
+            win = _ensure(store, sym)
+            assert win.mode == "incremental" and win.complete and win.requests >= 1
+            assert store.coverage(sym)[1] == NOW
+        assert {c["symbols"][0] for c in feed.calls} == set(syms)
+        assert all(len(c["symbols"]) == 1 for c in feed.calls)
 
     def test_rows_published_after_now_are_never_stored_or_served(self, feed, monkeypatch, tmp_path):
         def run(root, with_future: bool):
@@ -479,6 +552,46 @@ class TestForeignAndFutureRows:
         assert all(t <= NOW.timestamp() + fns._FUTURE_SKEW_SECONDS for t in stamps)
         assert NOW.timestamp() + 7200 not in stamps
         assert all(a["datetime"] <= NOW.timestamp() for a in win_b.articles)
+
+
+class TestRealClientPath:
+    def test_merged_page_through_the_real_stock_news_is_stored_per_symbol(self, monkeypatch):
+        """``data.fmp_client.stock_news`` returns FMP's parsed JSON as is (no
+        filtering, de-duplication, capping or reordering), so a merged page
+        shorter than ``limit`` is every row of the stream. Only the HTTP layer
+        is faked here."""
+        import json
+        from unittest.mock import MagicMock, patch
+
+        monkeypatch.setattr(settings, "FMP_NEWS_ENABLED", True)
+        monkeypatch.setattr(settings, "FMP_API_KEY", "k")
+        monkeypatch.setattr(settings, "FMP_NEWS_BATCH_SYMBOLS", 20)
+        monkeypatch.setattr(settings, "FMP_NEWS_BATCH_PAGE_LIMIT", 20)
+        monkeypatch.setattr(settings, "FMP_NEWS_MAX_PAGES", 10)
+        monkeypatch.setattr(settings, "NEWS_LOOKBACK_DAYS", 7)
+        monkeypatch.setattr(settings, "NEWS_HEADLINE_FULL_REFRESH_SECONDS", 604800.0)
+        store = fns.FMPNewsStore()
+        for sym in SYMS3:
+            _direct_cov(store, sym, NOW - HOUR)
+        rows = [
+            _art("MSFT", NOW - timedelta(minutes=5), 1),
+            _art("AAPL", NOW - timedelta(minutes=9), 2),
+            _art("AAPL", NOW - timedelta(minutes=9), 2),  # a repeated row, as FMP can send
+            _art("NVDA", NOW - timedelta(minutes=20), 3),
+            _art("AAPL", NOW - timedelta(minutes=40), 4),
+        ]
+        body = json.dumps(rows).encode()
+        resp = MagicMock(status_code=200, content=body, headers={"Content-Length": str(len(body))})
+        resp.json.return_value = rows
+        with patch("data.fmp_client.requests.get", return_value=resp) as get:
+            res = _refresh(store, SYMS3)
+        assert get.call_count == 1
+        assert get.call_args.kwargs["params"]["symbols"] == "AAPL,MSFT,NVDA"
+        assert sorted(res.refreshed) == SYMS3 and res.requests == 1
+        assert len(_stored(store, "AAPL")) == 2  # the repeat is stored once
+        assert len(_stored(store, "MSFT")) == 1 and len(_stored(store, "NVDA")) == 1
+        for sym in SYMS3:
+            assert store.coverage(sym)[1] == NOW
 
 
 # ---------------------------------------------------------------------------
@@ -594,12 +707,22 @@ class TestCatalystIntegration:
     def test_prefetch_is_gated_like_the_per_symbol_fetch(self, feed, monkeypatch):
         import signals.news_catalyst as nc
 
+        touched: List[str] = []
+
+        def spy():
+            touched.append("get_news_store")
+            return fns.FMPNewsStore()
+
+        monkeypatch.setattr(fns, "get_news_store", spy)
         monkeypatch.setattr(settings, "FMP_NEWS_ENABLED", False)
         nc._prefetch_company_headlines(["AAPL", "MSFT"], 7, NOW)
         monkeypatch.setattr(settings, "FMP_NEWS_ENABLED", True)
         monkeypatch.setattr(settings, "FMP_API_KEY", "")
         nc._prefetch_company_headlines(["AAPL", "MSFT"], 7, NOW)
-        assert feed.calls == []
+        assert touched == [] and feed.calls == []
+        monkeypatch.setattr(settings, "FMP_API_KEY", "test-key")  # control: the gate opens
+        nc._prefetch_company_headlines(["AAPL", "MSFT"], 7, NOW)
+        assert touched == ["get_news_store"]
 
     def test_prefetch_never_raises(self, feed, monkeypatch):
         import signals.news_catalyst as nc

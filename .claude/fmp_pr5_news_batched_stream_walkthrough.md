@@ -53,3 +53,13 @@ Plan: `.claude/fmp_pr5_news_batched_stream_implementation_plan.md`. Tracker: `.c
 - F3: symbols whose batch hit `FMP_NEWS_MAX_PAGES` are excluded from batching for the rest of the ET day (`_BATCH_CAPPED_DAY`, reason `capped_today`), registered in `tests/_process_global_caches.py` as RESETTABLE (shared test infra touched). Chosen over shrinking the batch: simpler and equally effective. `TestCappedSymbolsLeaveTheBatchForTheDay`.
 - F4: documented (module docstring, section 17): a batch holds its members' locks across its pages; a concurrent deadline-bound `ensure_fresh` degrades to `lock_timeout`.
 - Each fix was checked by reverting only it: the named tests fail.
+
+## API review round (2026-12-01)
+
+- R1: a batch whose stream carried a mislabelled row (non-member or empty symbol) puts all its members on a per-ET-day exclusion (`_BATCH_FOREIGN_DAY`, reason `foreign_label`, WARNING with the label and first member); registered RESETTABLE in `tests/_process_global_caches.py` (shared test infra touched again).
+- R2: each batch is wrapped (`batch_error`), later batches still run.
+- R3: the gate test now spies on `get_news_store` (fails without the gate; control case opens it).
+- R4: `TestStopRuleBAlone` builds a page where only the short-page rule can end the walk (exact one request).
+- R5: `TestRealClientPath` runs the real `stock_news` over a patched HTTP layer. `stock_news` returns FMP's parsed JSON unchanged (no filter, de-duplication, cap or reordering); the store de-duplicates a repeated row itself.
+- R6: the lock note covers a no-deadline `ensure_fresh` too (module docstring and section 17).
+- Each fix was checked by reverting only it: the named tests fail.

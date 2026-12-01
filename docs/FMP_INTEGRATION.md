@@ -975,9 +975,16 @@ cycle by the news catalyst (`signals/news_catalyst.py::_prefetch_company_headlin
   rest of that ET day (`_BATCH_CAPPED_DAY`, in-process, skip reason `capped_today`) and uses the per-symbol path:
   the capped walk stores rows but no coverage, so batching it again every busy cycle would re-download them.
   Chosen over shrinking the batch because it needs no extra tuning and costs nothing on quiet days.
+- **Mislabelled stream rows:** a row labelled with a non-member symbol (or none) makes the walk incomplete; if FMP
+  labels a member that way persistently (BRK.B vs BRK-B, an empty symbol) the batch would fail every cycle, so
+  all members of that batch go per-symbol for the rest of the ET day (`_BATCH_FOREIGN_DAY`, skip reason
+  `foreign_label`, one WARNING naming the label and the batch's first member).
+- **Batch errors:** each batch runs in its own try/except (skip reason `batch_error`); a failing batch never stops
+  the batches after it.
 - **Locks:** a batch holds its members' per-symbol locks across its pages (up to `FMP_NEWS_MAX_PAGES` requests).
-  A concurrent deadline-bound `ensure_fresh` on one of them waits for its deadline and then serves the stored rows
-  with no coverage claim (`lock_timeout`). Batches run from the catalyst's `pre_compute`, before its own fan-out.
+  A concurrent `ensure_fresh` on one of them waits for the lock: with a deadline until the deadline, then it serves
+  the stored rows with no coverage claim (`lock_timeout`); without a deadline until the batch finishes (it then
+  finds the symbol recent). Batches run from the catalyst's `pre_compute`, before its own fan-out.
 - **Shared rules:** retention, prune, usable and the transactional write are single helpers
   (`_rules_for`, `_coverage_state`, `_write_many`) used by both paths.
 - **Ledger:** a merged request is recorded with `symbol` = first symbol plus the count of the others

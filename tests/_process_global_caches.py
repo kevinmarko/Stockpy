@@ -146,6 +146,7 @@ RESETTABLE: Tuple[ProcessCache, ...] = (
     # Symbols whose FMP news batch walk hit the page ceiling today (FMP PR 5): a
     # test's capped walk must not exclude the symbol from a later test's batch.
     ProcessCache("data.fmp_news_store", "_BATCH_CAPPED_DAY", "container", None),
+    ProcessCache("data.fmp_news_store", "_BATCH_FOREIGN_DAY", "container", None),
 )
 
 RESETTABLE_NAMES = frozenset(c.name for c in RESETTABLE)

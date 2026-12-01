@@ -30,13 +30,16 @@ stored.
    changes no coverage and those symbols fall through to the steps below,
    unchanged. Cold, gap, full-walk-due and lagging symbols are never
    batched, nor is a symbol whose batch walk hit ``FMP_NEWS_MAX_PAGES`` earlier
-   the same ET day (its rows would be re-downloaded every busy cycle). FMP
+   the same ET day (its rows would be re-downloaded every busy cycle), nor
+   the members of a batch whose stream carried a row labelled with a
+   non-member symbol (a persistent mislabel would fail it every cycle). FMP
    answers only for the first 25 symbols of ``symbols=``
    (:data:`FMP_NEWS_SYMBOLS_PER_REQUEST_MAX`), so a batch never exceeds that.
    A batch holds its members' locks across its pages (up to
-   ``FMP_NEWS_MAX_PAGES`` requests): a concurrent deadline-bound
-   :meth:`ensure_fresh` on one of them waits for its deadline and then serves
-   the stored rows with no coverage claim (``lock_timeout``).
+   ``FMP_NEWS_MAX_PAGES`` requests): a concurrent :meth:`ensure_fresh` on one
+   of them waits for the lock. With a deadline it waits until the deadline and
+   then serves the stored rows with no coverage claim (``lock_timeout``);
+   without one it waits for the batch to finish (then finds the symbol recent).
 
 Then, under a per-symbol lock (steps 1-3, the per-symbol path):
 
@@ -166,9 +169,18 @@ FMP_NEWS_SYMBOLS_PER_REQUEST_MAX = 25
 _BATCH_CAPPED_DAY: Dict[str, str] = {}
 
 
+#: Symbols whose batch stream carried a row labelled with a symbol outside the
+#: batch (or none) -> the ET date. If FMP labels one member differently every
+#: time (BRK.B vs BRK-B, an empty symbol), that batch would fail every cycle, so
+#: its members take the per-symbol path for the rest of that ET day (R1).
+_BATCH_FOREIGN_DAY: Dict[str, str] = {}
+
+
 def reset_batch_capped() -> None:
-    """Forget which symbols hit the batch page ceiling (tests; manual reset)."""
+    """Forget which symbols hit the batch page ceiling or were mislabelled
+    (tests; manual reset)."""
     _BATCH_CAPPED_DAY.clear()
+    _BATCH_FOREIGN_DAY.clear()
 
 
 _SCHEMA = (
@@ -310,6 +322,7 @@ class _Walk:
     # A batch stream row named a symbol outside the batch (or none): the stream
     # is not what was asked for, so nothing may be claimed from it.
     foreign: bool = False
+    foreign_symbol: Optional[str] = None  # the first offending label ("" when blank)
 
     def oldest(self) -> Optional[int]:
         stamps = [a["published"] for a in self.articles]
@@ -323,7 +336,8 @@ class BatchRefresh:
     ``refreshed``: symbols whose coverage advanced to ``now``. ``skipped``:
     ``{reason: count}`` for every other requested symbol (``cold_or_gap``,
     ``full_walk_due``, ``recent``, ``lagging``, ``lock_held``,
-    ``incomplete_walk``, ``capped_today``, ``write_failed``): each is left to
+    ``incomplete_walk``, ``capped_today``, ``foreign_label``, ``batch_error``,
+    ``write_failed``): each is left to
     :meth:`FMPNewsStore.ensure_fresh`, which handles it as it always has."""
 
     requests: int = 0
@@ -917,8 +931,11 @@ class FMPNewsStore:
             return "recent", cov
         if age > BATCH_MAX_LAG_SECONDS:
             return "lagging", cov
-        if _BATCH_CAPPED_DAY.get(sym) == _et_date(_to_dt(rules.now_ts)):  # type: ignore[arg-type]
+        today = _et_date(_to_dt(rules.now_ts))  # type: ignore[arg-type]
+        if _BATCH_CAPPED_DAY.get(sym) == today:
             return "capped_today", cov
+        if _BATCH_FOREIGN_DAY.get(sym) == today:
+            return "foreign_label", cov
         return None, cov
 
     def _refresh_batch(
@@ -968,9 +985,13 @@ class FMPNewsStore:
         max_pages = max(1, int(getattr(settings, "FMP_NEWS_MAX_PAGES", 10) or 10))
         for i in range(0, len(eligible), batch_n):
             chunk = [sym for sym, _cov in eligible[i:i + batch_n]]
-            self._refresh_one_batch(
-                result, chunk, rules, to_date, limit, max_pages, deadline_exceeded,
-            )
+            try:
+                self._refresh_one_batch(
+                    result, chunk, rules, to_date, limit, max_pages, deadline_exceeded,
+                )
+            except Exception as exc:  # CONSTRAINT #6: one bad batch never aborts the rest
+                logger.warning("FMPNewsStore.refresh_batch: batch of %d failed: %s", len(chunk), exc)
+                result.skip("batch_error", len(chunk))
 
     def _refresh_one_batch(
         self,
@@ -1015,10 +1036,19 @@ class FMPNewsStore:
                 )
             result.requests += walk.requests
             result.batches += 1
+            day = _et_date(_to_dt(rules.now_ts))  # type: ignore[arg-type]
             if walk.capped:
-                day = _et_date(_to_dt(rules.now_ts))  # type: ignore[arg-type]
                 for sym in ordered_members:
                     _BATCH_CAPPED_DAY[sym] = day
+            if walk.foreign:
+                for sym in ordered_members:
+                    _BATCH_FOREIGN_DAY[sym] = day
+                logger.warning(
+                    "FMPNewsStore: batch stream (first member %s) carried a row labelled %r, "
+                    "not a member: nothing claimed, the batch's %d symbols use the per-symbol "
+                    "path for the rest of the ET day",
+                    ordered_members[0], walk.foreign_symbol, len(ordered_members),
+                )
             by_symbol: Dict[str, List[Dict[str, Any]]] = {sym: [] for sym in ordered_members}
             for a in walk.articles:
                 by_symbol[a["symbol"]].append(a)
@@ -1103,10 +1133,12 @@ class FMPNewsStore:
                 walk.ordered = False
             if stamps:
                 last_stamp = stamps[-1]
-            if any(a["symbol"] not in members for a in items):
+            foreign = [a["symbol"] for a in items if a["symbol"] not in members]
+            if foreign:
                 # A row for a symbol nobody asked for (or none) means the stream
                 # is not the one requested: claim nothing from this walk.
                 walk.foreign = True
+                walk.foreign_symbol = foreign[0]
                 walk.cut = True
                 return walk
             kept = [a for a in items if a["published"] <= now_ts + _FUTURE_SKEW_SECONDS]
