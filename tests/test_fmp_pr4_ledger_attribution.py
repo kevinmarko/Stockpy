@@ -1,0 +1,112 @@
+"""FMP PR 4, item L: usage-ledger rows carry the request's symbol, its
+``from``/``to`` window and the calling code site (``data/fmp_usage.py``), so a
+one-bar top-up and a wide history pull can be told apart.
+
+Offline: the root conftest points the ledger at a per-test dir; ``requests.get``
+is patched. Plan: ``.claude/fmp_pr4_bars_no_refetch_implementation_plan.md``.
+"""
+from __future__ import annotations
+
+import contextlib
+import sqlite3
+from unittest.mock import MagicMock, patch
+
+import pytest
+
+from data import fmp_client, fmp_usage
+from settings import settings
+
+
+@pytest.fixture
+def meter(monkeypatch):
+    monkeypatch.setattr(settings, "FMP_USAGE_METER_ENABLED", True)
+    monkeypatch.setattr(settings, "FMP_API_KEY", "k")
+    monkeypatch.setattr(fmp_usage, "_maybe_housekeep", lambda: None)
+
+
+def _rows():
+    with contextlib.closing(fmp_usage._connect(fmp_usage.ADMISSION_BUSY_TIMEOUT_SECONDS)) as c:
+        return c.execute(
+            "SELECT path, bytes, symbol, from_date, to_date, caller FROM requests ORDER BY rowid"
+        ).fetchall()
+
+
+def _ok_response(body: bytes = b"[]"):
+    resp = MagicMock(status_code=200, content=body, headers={"Content-Length": str(len(body))})
+    resp.json.return_value = []
+    return resp
+
+
+def _caller_of_test():
+    """A non-plumbing caller frame (this test module)."""
+    return fmp_client.historical_eod("AAPL", variant="dividend-adjusted",
+                                     from_date="2026-11-20", to_date="2026-11-30")
+
+
+class TestAttributionColumns:
+    def test_eod_row_carries_symbol_window_and_caller(self, meter):
+        with patch("data.fmp_client.requests.get", return_value=_ok_response()):
+            _caller_of_test()
+        (path, nbytes, symbol, frm, to, caller), = _rows()
+        assert path.startswith("historical-price-eod/")
+        assert (symbol, frm, to) == ("AAPL", "2026-11-20", "2026-11-30")
+        assert caller == f"{__name__}:_caller_of_test"
+
+    def test_request_without_a_window_leaves_the_columns_null(self, meter):
+        with patch("data.fmp_client.requests.get", return_value=_ok_response()):
+            fmp_client.quote("MSFT")
+        (_path, _b, symbol, frm, to, caller), = _rows()
+        assert symbol == "MSFT" and frm is None and to is None
+        assert caller and caller.startswith(__name__ + ":")
+
+    def test_transport_error_row_is_attributed_too(self, meter):
+        with patch("data.fmp_client.requests.get", side_effect=OSError("down")):
+            with pytest.raises(fmp_client.FMPUnavailable):
+                fmp_client.intraday("SPY", "1hour", from_date="2026-11-01", to_date="2026-11-30")
+        (_path, nbytes, symbol, frm, to, _caller), = _rows()
+        assert nbytes is None and (symbol, frm, to) == ("SPY", "2026-11-01", "2026-11-30")
+
+
+class TestMigration:
+    def test_an_old_schema_ledger_gains_the_columns_and_keeps_its_rows(self, meter):
+        path = fmp_usage.ledger_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with contextlib.closing(sqlite3.connect(str(path))) as c:
+            c.execute("CREATE TABLE requests (ts REAL NOT NULL, pid INTEGER, label TEXT, job_id TEXT, "
+                      "path TEXT, bytes INTEGER, content_length INTEGER, status INTEGER, kind TEXT)")
+            c.execute("INSERT INTO requests VALUES (1.0, 1, 'daemon', NULL, 'quote', 10, 10, 200, NULL)")
+            c.commit()
+        fmp_usage.reset_state()
+        fmp_usage.record("profile", nbytes=5, status=200, symbol="AAPL", caller="x:y")
+        rows = _rows()
+        assert rows[0] == ("quote", 10, None, None, None, None)  # old row reads NULL
+        assert rows[1] == ("profile", 5, "AAPL", None, None, "x:y")
+
+    def test_migration_is_idempotent_and_tolerates_a_concurrent_add(self, meter):
+        with contextlib.closing(fmp_usage._connect()) as c:
+            fmp_usage._migrate_requests_columns(c)  # all present: a no-op
+            cols = [r[1] for r in c.execute("PRAGMA table_info(requests)")]
+        for col in fmp_usage._ATTRIBUTION_COLUMNS:
+            assert cols.count(col) == 1
+
+
+class TestNeverFailsARequest:
+    def test_a_ledger_error_drops_the_row_and_the_request_still_returns(self, meter, monkeypatch):
+        def _boom(*a, **k):
+            raise sqlite3.OperationalError("database is locked")
+
+        monkeypatch.setattr(fmp_usage, "_connect", _boom)
+        with patch("data.fmp_client.requests.get", return_value=_ok_response()):
+            assert fmp_client.quote("AAPL") == []
+
+    def test_caller_label_never_raises(self, monkeypatch):
+        def _no_frames(*a, **k):
+            raise ValueError("call stack is not deep enough")
+
+        monkeypatch.setattr(fmp_usage.sys, "_getframe", _no_frames)
+        assert fmp_usage.caller_label() is None
+
+    def test_long_values_are_bounded(self, meter):
+        fmp_usage.record("quote", nbytes=1, symbol="S" * 500, from_date="d" * 100, caller="c" * 999)
+        (_p, _b, symbol, frm, _to, caller), = _rows()
+        assert len(symbol) == 64 and len(frm) == 32 and len(caller) == 200

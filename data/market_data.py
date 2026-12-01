@@ -1269,6 +1269,12 @@ class FMPProvider(MarketDataProvider):
             return False
         if endpoint == "dividends":
             return isinstance(payload, list)
+        if endpoint == "ratios_ttm":
+            # Cached only with its quote-price stamp (FMP PR 4): without it a
+            # cached copy's P/E, P/B and yield could not follow the price and
+            # would be dropped for a day.
+            first = _fmp_first_row(payload)
+            return first is not None and _finite_or_none(first.get(_QUOTE_PRICE_STAMP)) is not None
         return bool(payload)
 
     @staticmethod
