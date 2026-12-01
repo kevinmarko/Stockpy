@@ -936,3 +936,48 @@ Findings that were checked and needed no change: `evaluate_portfolio` gets the c
 dict in the daemon (and one stored frame in the retrospective composer), so its `fetch_technical_raw`
 branch is not taken; `scripts/backfill_edgar_fundamentals.py` reads a write-mode store, which tops up only
 (a lookback longer than the stored history serves what is stored, it never re-fetches the window).
+
+## 17. News: one merged stream per batch (2026-12-01, PR 5)
+
+Plan `.claude/fmp_pr5_news_batched_stream_implementation_plan.md`, walkthrough
+`.claude/fmp_pr5_news_batched_stream_walkthrough.md`. Operator: "We don't need to look at the same articles
+twice." After PR 3 a warm hourly cycle still sent one `/news/stock` call per symbol (about 215), each
+re-downloading that symbol's newest articles since the previous ET day (about 520 articles in total for about
+10-55 genuinely new ones an hour).
+
+**Verified live 2026-12-01:** `/news/stock?symbols=A,B,C&from=&to=&page=N&limit=L` returns one newest-first
+stream across the listed symbols, consistent across pages, each row carrying its `symbol`.
+
+`FMPNewsStore.refresh_batch(symbols, window_start, now=, deadline_exceeded=)` (never raises) is called once per
+cycle by the news catalyst (`signals/news_catalyst.py::_prefetch_company_headlines`, same `FMP_NEWS_ENABLED` +
+`FMP_API_KEY` gate) before its per-symbol reads, which then find each refreshed symbol recent and send nothing.
+
+- **Eligible (warm):** usable coverage, `covered_to` not within `RECENT_FETCH_SECONDS` and not older than
+  `BATCH_MAX_LAG_SECONDS` (6 h, an algorithm constant: a laggard would drag the batch's cursor back). Cold, gap,
+  full-walk-due and lagging symbols are skipped and handled by `ensure_fresh` exactly as before.
+- **Batches:** sorted by `covered_to` descending, `FMP_NEWS_BATCH_SYMBOLS` (default 50; 1 or 0 disables) per
+  stream. Each symbol's lock is taken non-blocking (a held one is dropped from the batch) and released in a
+  `finally`.
+- **Walk:** `symbols=A,B,...`, `from` = the ET date of `min(covered_to) - 1 day`, `limit =
+  FMP_NEWS_BATCH_PAGE_LIMIT` (default 20), at most `FMP_NEWS_MAX_PAGES` pages. Complete only when every page is
+  newest-first and in order across pages AND a page holds an article already stored for its own symbol with a
+  publish time at or before the cursor, or a page is short or empty.
+- **Honesty:** coverage advances (to `now`) only for the symbols of a complete, ordered walk, in one transaction
+  for the batch; an FMP error, deadline cut, out-of-order stream, non-list body or the page ceiling changes no
+  coverage (the downloaded articles are kept) and those symbols take the unchanged per-symbol path. Rows for
+  symbols outside the batch and rows published after `now` plus 5 minutes of clock skew are dropped; the read
+  rule still never serves anything after `now`.
+- **Shared rules:** retention, prune, usable and the transactional write are single helpers
+  (`_rules_for`, `_coverage_state`, `_write_many`) used by both paths.
+- **Ledger:** a merged request is recorded with `symbol` = first symbol plus the count of the others
+  (`AAPL+49`), via `fmp_client._attribution_symbols`; a single `symbols=AAPL` request now records `AAPL` (news
+  rows had no symbol before, the `symbols` parameter was not read).
+- **Not changed:** `FMPNewsSource` passes `require_through`, so it still asks per symbol when it runs later (it
+  is not in the default `SENTIMENT_SOURCES`); the on-demand pilots and agent-sentiment reads are unchanged.
+
+Settings (ship on): `FMP_NEWS_BATCH_SYMBOLS=50`, `FMP_NEWS_BATCH_PAGE_LIMIT=20`; both GUI-writable. The four PR 3
+settings missing from the settings-domain overrides were added with them.
+
+Expected effect: about 215 calls and about 520 re-downloaded articles per warm cycle become about 5 calls
+carrying roughly the new articles plus one page of overlap per batch. Before/after numbers from the ledger:
+to be filled in after deploy.

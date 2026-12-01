@@ -170,6 +170,11 @@ coverage. Every operation opens its own SQLite connection (WAL, 5 s busy timeout
 articles the call fetched. Consumers: `signals/news_catalyst.py::_fetch_company_headlines_window` (replaces the
 in-memory `_HEADLINE_CACHE`) and `data/sentiment_sources.py::FMPNewsSource.fetch_range`.
 
+Batch refresh (PR 5): `FMPNewsStore.refresh_batch(symbols, window_start, now=)` refreshes the warm symbols with one
+merged `/news/stock?symbols=A,B,C` stream per `FMP_NEWS_BATCH_SYMBOLS` (the news catalyst calls it once per cycle);
+coverage advances only for a complete, in-order batch walk, everything else takes the per-symbol path above
+(`docs/FMP_INTEGRATION.md` section 17).
+
 Earnings: `HistoricalStore.latest_fetch_earnings_dates(symbol, on_or_after)` (strict: raises on a DB error)
 returns the event dates of the symbol's latest fetch only; `signals/news_catalyst.py::_stored_earnings_rows`
 reads it before any network call. `pipeline/production_steps.py::_earnings_refetch_hours` sets the earnings
