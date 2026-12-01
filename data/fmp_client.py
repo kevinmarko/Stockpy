@@ -989,6 +989,13 @@ def _fmp_get(path: str, params: Optional[Dict[str, Any]] = None, *, job: Any = N
     # and this function runs under an 8-thread pool (data_engine.py).
     query: Dict[str, Any] = dict(params or {})
     query["apikey"] = api_key
+    # Ledger attribution (FMP PR 4): the request's own symbol and window, and
+    # the code site that asked, so a top-up and a wide pull can be told apart.
+    _p = params or {}
+    attribution: Dict[str, Any] = {
+        "symbol": _p.get("symbol"), "from_date": _p.get("from"), "to_date": _p.get("to"),
+        "caller": fmp_usage.caller_label(),
+    }
 
     last_exc: Optional[Exception] = None
     for attempt in range(max(0, max_retries) + 1):
@@ -998,7 +1005,7 @@ def _fmp_get(path: str, params: Optional[Dict[str, Any]] = None, *, job: Any = N
         try:
             resp = requests.get(url, params=query, timeout=timeout)
         except Exception as exc:
-            fmp_usage.record(path, nbytes=None, status=None, kind="transport", job=job)
+            fmp_usage.record(path, nbytes=None, status=None, kind="transport", job=job, **attribution)
             # A transport error (read timeout / DNS / connection reset) is NOT
             # retried — an immediate retry of a timeout just times out again at
             # full cost — but it DOES count toward the cooldown, because from
@@ -1029,7 +1036,7 @@ def _fmp_get(path: str, params: Optional[Dict[str, Any]] = None, *, job: Any = N
         nbytes, content_length = fmp_usage.response_size(resp)
         is_quota = status in (200, 402, 403, 429) and _is_quota_limit_response(resp)
         fmp_usage.record(path, nbytes=nbytes, content_length=content_length, status=status,
-                         kind="http_quota" if is_quota else None, job=job)
+                         kind="http_quota" if is_quota else None, job=job, **attribution)
 
         if status == 429 or 500 <= status < 600:
             _fmp_note_failure(threshold, cooldown)

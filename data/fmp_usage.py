@@ -240,7 +240,8 @@ def process_label() -> str:
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS requests (
     ts REAL NOT NULL, pid INTEGER, label TEXT, job_id TEXT, path TEXT,
-    bytes INTEGER, content_length INTEGER, status INTEGER, kind TEXT
+    bytes INTEGER, content_length INTEGER, status INTEGER, kind TEXT,
+    symbol TEXT, from_date TEXT, to_date TEXT, caller TEXT
 );
 CREATE INDEX IF NOT EXISTS ix_requests_ts ON requests(ts);
 CREATE INDEX IF NOT EXISTS ix_requests_label_ts ON requests(label, ts);
@@ -272,6 +273,7 @@ def _connect(busy_timeout: float = LEDGER_BUSY_TIMEOUT_SECONDS) -> sqlite3.Conne
         if not ready:
             conn.execute("PRAGMA journal_mode=WAL")
             conn.executescript(_SCHEMA)
+            _migrate_requests_columns(conn)
             conn.execute("INSERT OR IGNORE INTO meta(key, value) VALUES ('ledger_started', ?)",
                          (repr(_clock()),))
             with _proc_lock:
@@ -280,6 +282,74 @@ def _connect(busy_timeout: float = LEDGER_BUSY_TIMEOUT_SECONDS) -> sqlite3.Conne
         conn.close()
         raise
     return conn
+
+
+#: Attribution columns added to ``requests`` after PR 2a (FMP PR 4): the
+#: request's ``symbol``, its ``from``/``to`` window and the calling code site,
+#: so a one-bar top-up and a wide history pull can be told apart. Nullable;
+#: rows written before the migration read NULL.
+_ATTRIBUTION_COLUMNS: Tuple[str, ...] = ("symbol", "from_date", "to_date", "caller")
+
+
+def _migrate_requests_columns(conn: sqlite3.Connection) -> None:
+    """Add any missing attribution column to an existing ``requests`` table.
+
+    ``ALTER TABLE ... ADD COLUMN`` of a nullable column with no default is a
+    schema-only change in SQLite (no table rewrite), so it is safe on the live
+    ledger. A concurrent process that added the column first ("duplicate
+    column name") is fine; any other error propagates to ``_connect`` (that row
+    is dropped and logged, and the next connection retries the migration)."""
+    have = {str(r[1]) for r in conn.execute("PRAGMA table_info(requests)").fetchall()}
+    for col in _ATTRIBUTION_COLUMNS:
+        if col in have:
+            continue
+        try:
+            conn.execute(f"ALTER TABLE requests ADD COLUMN {col} TEXT")  # nosec B608 - constant names
+        except sqlite3.OperationalError as exc:
+            if "duplicate column" not in str(exc).lower():
+                raise
+
+
+#: Modules whose frames are FMP plumbing, skipped when naming a request's caller
+#: (a module matches a prefix exactly or as a dotted parent).
+_PLUMBING_MODULES: Tuple[str, ...] = (
+    "data.fmp_client", "data.fmp_usage", "data.market_data", "data.historical_store",
+    "data.eod_bar_store", "data.fmp_fundamentals", "threading", "concurrent", "asyncio",
+    "functools", "contextlib",
+)
+#: Frames walked at most when naming a caller (the request hot path stays cheap).
+_CALLER_MAX_FRAMES = 25
+
+
+def _is_plumbing(module: str) -> bool:
+    return any(module == p or module.startswith(p + ".") for p in _PLUMBING_MODULES)
+
+
+def caller_label(skip: int = 1) -> Optional[str]:
+    """``module:function`` of the code that asked for an FMP request: the first
+    frame above the caller of this function (``skip`` frames up) that is not FMP
+    plumbing (``_PLUMBING_MODULES``), else the first frame outside
+    ``data.fmp_client``. Walks at most ``_CALLER_MAX_FRAMES`` frames (a few
+    microseconds). ``None`` on any error: never raises."""
+    first_outside: Optional[str] = None
+    frame: Any = None
+    try:
+        frame = sys._getframe(skip + 1)  # noqa: SLF001 - cheap, bounded stack walk
+        for _ in range(_CALLER_MAX_FRAMES):
+            if frame is None:
+                break
+            mod = str(frame.f_globals.get("__name__", "") or "")
+            label = f"{mod}:{frame.f_code.co_name}"
+            if mod and first_outside is None and not (mod == "data.fmp_client"):
+                first_outside = label
+            if mod and not _is_plumbing(mod):
+                return label[:200]
+            frame = frame.f_back
+    except Exception:  # noqa: BLE001 - attribution is best effort
+        pass
+    finally:
+        del frame
+    return first_outside[:200] if first_outside else None
 
 
 def _ledger_started(conn: sqlite3.Connection) -> Optional[float]:
@@ -300,12 +370,27 @@ def _log_rate_limited(key: str, level: int, msg: str, *args: Any, every: float =
     logger.log(level, msg, *args)
 
 
+def _short(value: Any, limit: int) -> Optional[str]:
+    """A bounded text value for an attribution column (None when blank)."""
+    if value is None:
+        return None
+    text = str(value).strip()
+    return text[:limit] if text else None
+
+
 def record(path: str, *, nbytes: Optional[int], content_length: Optional[int] = None,
-           status: Optional[int] = None, kind: Optional[str] = None, job: Optional["Job"] = None) -> None:
+           status: Optional[int] = None, kind: Optional[str] = None, job: Optional["Job"] = None,
+           symbol: Optional[str] = None, from_date: Optional[str] = None, to_date: Optional[str] = None,
+           caller: Optional[str] = None) -> None:
     """Write one ledger row for one FMP response (or transport error). Never
     raises; a row that cannot be written within the busy timeout is dropped and
     logged (rate-limited). A job's in-process byte count is updated first, so a
-    dropped row never lets a job overrun its reservation."""
+    dropped row never lets a job overrun its reservation.
+
+    ``symbol`` / ``from_date`` / ``to_date`` are the request's own parameters
+    and ``caller`` the code site that asked (:func:`caller_label`); all are
+    optional and nullable (FMP PR 4: a top-up and a wide pull are told apart by
+    their window)."""
     if job is not None:
         job._add(nbytes)
     if not meter_enabled():
@@ -313,10 +398,11 @@ def record(path: str, *, nbytes: Optional[int], content_length: Optional[int] = 
     try:
         with contextlib.closing(_connect()) as conn:
             conn.execute(
-                "INSERT INTO requests(ts, pid, label, job_id, path, bytes, content_length, status, kind) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO requests(ts, pid, label, job_id, path, bytes, content_length, status, kind, "
+                "symbol, from_date, to_date, caller) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (_clock(), os.getpid(), process_label(), job.job_id if (job is not None and job.metered) else None,
-                 str(path), nbytes, content_length, status, kind),
+                 str(path), nbytes, content_length, status, kind,
+                 _short(symbol, 64), _short(from_date, 32), _short(to_date, 32), _short(caller, 200)),
             )
     except Exception as exc:  # noqa: BLE001 -- the ledger must never block or break a fetch
         _log_rate_limited("log:record_failed", logging.WARNING,

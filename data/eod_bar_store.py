@@ -1818,6 +1818,81 @@ def _passthrough(name: str, syms: Sequence[str], variant: str, start: str, end: 
 
 
 # ---------------------------------------------------------------------------
+# Daemon reads of a few symbols' history (FMP PR 4)
+# ---------------------------------------------------------------------------
+
+#: ``(caller name, SYMBOL, variant) -> ET date`` of a refused or failed top-up:
+#: not retried (and not re-logged) until the next ET day. Process-global and
+#: RESETTABLE in tests/_process_global_caches.py.
+_DAEMON_READ_FAILED: Dict[Tuple[str, str, str], date] = {}
+_DAEMON_READ_LOCK = threading.Lock()
+
+
+def daemon_read(name: str, symbol: str, start: Any, end: Any, *,
+                variant: str = RETURNS_VARIANT) -> Optional[pd.DataFrame]:
+    """One symbol's final daily bars over ``[start, end]`` for a daemon-cycle
+    caller that used to download the whole window from FMP every cycle or
+    session (the forward-test sleeves' SPY, the dual-momentum proxies; FMP PR 4).
+
+    1. When the store already covers ``[start, last final session]`` the bars
+       are read offline: no ledger touch, no request.
+    2. Otherwise ONE single-symbol job tops the store up with only what it
+       lacks (:func:`load_frames` with ``force=True``: the ledger still admits
+       it against the budget; ``force`` lifts only the 20:00-04:00 bulk-hours
+       rule, since these are a few KB the daemon needs during the day), then
+       the bars are read.
+    3. A refusal or failure is latched per ``(name, symbol, variant)`` for the
+       rest of the ET day, so it is not retried every cycle.
+
+    ``None`` when the store is disabled, the variant is not stored, the store
+    cannot serve the window, or anything fails: the caller then uses its own
+    fallback. ``end`` is clamped to the last final session (an unfinished bar
+    is never served). Never raises (CONSTRAINT #6)."""
+    try:
+        if not store_enabled() or variant not in STORE_VARIANTS:
+            return None
+        sym = _sym(symbol)
+        now = _now_et()
+        end_eff = effective_end(end, now)
+        start_s = _d(start)
+        if start_s > end_eff:
+            return None
+        store = get_store()
+        cov = store.coverage(variant, sym)
+        if cov is not None and cov.incomplete_reason(start_s, end_eff, False) is None:
+            return store.read(sym, variant, start_s, end_eff)
+        key = (str(name), sym, str(variant))
+        today = now.date()
+        with _DAEMON_READ_LOCK:
+            if _DAEMON_READ_FAILED.get(key) == today:
+                return None
+        res = load_frames(name, [sym], variant, start_s, end_eff, force=True)
+        frame = res.frames.get(sym)
+        if frame is not None and not frame.empty:
+            return frame
+        why = res.unavailable.get(sym) or "no bars in the window"
+        logger.warning("eod bar store: %s could not serve %s %s %s..%s (%s); the caller falls back "
+                       "and this is not retried until the next ET day.", name, sym, variant, start_s,
+                       end_eff, why)
+        _latch_daemon_read_failure(key, today)
+        return None
+    except Exception as exc:  # noqa: BLE001 - the caller's fallback, never a crash
+        logger.warning("eod bar store: daemon_read(%s, %s) failed: %s", name, symbol, exc)
+        try:
+            _latch_daemon_read_failure((str(name), _sym(symbol), str(variant)), _now_et().date())
+        except Exception:  # noqa: BLE001
+            pass
+        return None
+
+
+def _latch_daemon_read_failure(key: Tuple[str, str, str], today: date) -> None:
+    with _DAEMON_READ_LOCK:
+        for stale in [k for k, d in _DAEMON_READ_FAILED.items() if d != today]:
+            _DAEMON_READ_FAILED.pop(stale, None)
+        _DAEMON_READ_FAILED[key] = today
+
+
+# ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
 

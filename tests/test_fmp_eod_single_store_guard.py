@@ -49,6 +49,10 @@ JOB_RUNNERS = frozenset({
     "scripts/lab_scheduler.py",
     "scripts/refresh_validations.py",
     "ml/forecast_backfill.py",
+    # FMP PR 4: the monthly trainers' panels (meta-labelers ten years, the
+    # LGBM ranker 504 bars per ticker).
+    "scripts/train_meta_labelers.py",
+    "scripts/train_lgbm.py",
 })
 
 FMP_HOST = "financialmodelingprep.com"

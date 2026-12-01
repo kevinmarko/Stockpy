@@ -365,6 +365,21 @@ class TestCalculateEdgeRatioIntradayOptIn:
     setting is True AND the caller supplies symbol + intraday_provider; any
     failure degrades to the existing daily history_df path."""
 
+    @pytest.fixture(autouse=True)
+    def _clock_just_after_the_trade(self, monkeypatch):
+        """FMP PR 4: an entry older than the vendor's 30-day hourly window is
+        never fetched, so the bar store's clock seam is pinned to the day
+        after these 2026-06 trades (the hourly window still reaches them)."""
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+
+        from data import historical_store
+
+        monkeypatch.setattr(
+            historical_store, "_now_et",
+            lambda: datetime(2026, 6, 25, 12, 0, tzinfo=ZoneInfo("America/New_York")),
+        )
+
     def _daily_history(self):
         idx = pd.date_range("2026-06-20", periods=5, freq="D")
         return _ohlc(
@@ -1756,6 +1771,22 @@ class TestMaybeFetchIntradayHoldPeriod:
 
     ENTRY = pd.Timestamp("2026-03-02 15:00")
     EXIT = pd.Timestamp("2026-03-02 18:00")
+
+    @pytest.fixture(autouse=True)
+    def _clock_on_the_exit_day(self, monkeypatch):
+        """FMP PR 4: pin the bar store's clock to the exit day before the
+        16:30 ET cutoff, inside the 30-day hourly window, so every call here
+        fetches (a hold is stored, and then served, only once it is final;
+        tests/test_fmp_pr4_hold_window_bars.py covers that)."""
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+
+        from data import historical_store
+
+        monkeypatch.setattr(
+            historical_store, "_now_et",
+            lambda: datetime(2026, 3, 2, 15, 0, tzinfo=ZoneInfo("America/New_York")),
+        )
 
     def _call(self, provider, symbol="AAPL"):
         return EvaluationEngine._maybe_fetch_intraday_hold_period(

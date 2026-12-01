@@ -2643,7 +2643,7 @@ class TestPrimarySourceOnlyWrites:
         assert out.index[-1] == pd.Timestamp("2026-11-19")
         expected = yf.frame(_WIDE_LOOKBACK_DAYS)
         pd.testing.assert_series_equal(out["Close"], expected.loc[out.index, "Close"], check_names=False)
-        assert yf.calls[-1] == _WIDE_LOOKBACK_DAYS
+        assert yf.calls[-1] == hs._bar_count_for_calendar_window(_WIDE_LOOKBACK_DAYS)  # FMP PR 4: bars
         # Nothing written: no upsert, no drift repair, no scale-check change.
         pd.testing.assert_frame_equal(_pr1b_rows(db), before)
         assert _pr1b_scale_checks(db) == 1
@@ -2713,13 +2713,21 @@ class TestPrimarySourceOnlyWrites:
         assert len(fmp.calls) > fmp_calls and len(yf.calls) > yf_calls
         assert set(_pr1b_rows(db)["source"]) == {"fmp"}
 
-    def test_cache_is_per_lookback_window(self, pr1b_seeded, monkeypatch):
+    def test_cache_is_one_entry_per_symbol_serving_narrower_windows(self, pr1b_seeded, monkeypatch):
+        """FMP PR 4: one entry per symbol (was one per (symbol, lookback)). The
+        frame kept for the wide window serves a narrower window, trimmed to it;
+        a frame kept for a narrow window never serves a wider one."""
         db, store = pr1b_seeded
         fmp = _PR1BVendor("2026-11-19", exc=_pr1b_fmp_error("outage"))
         yf = _PR1BVendor("2026-11-19", scale=0.97)
         _pr1b_get(store, monkeypatch, fmp, yf)
-        assert hs._fallback_frame_cache_get(_PR1B_SYM, _WIDE_LOOKBACK_DAYS) is not None
-        assert hs._fallback_frame_cache_get(_PR1B_SYM, 504) is None
+        wide = hs._fallback_frame_cache_get(_PR1B_SYM, _WIDE_LOOKBACK_DAYS)
+        narrow = hs._fallback_frame_cache_get(_PR1B_SYM, 504)
+        assert wide is not None and narrow is not None
+        assert narrow.index[0] >= pd.Timestamp(hs._bars_lookback_cutoff(504))
+        assert narrow.index[-1] == wide.index[-1]
+        hs._fallback_frame_cache_put("ZZZ", 10, _make_ohlcv(3))
+        assert hs._fallback_frame_cache_get("ZZZ", 20) is None
 
     def test_cache_entry_from_a_later_clock_is_not_served(self, monkeypatch):
         """An entry stamped after "now" (the clock moved back) is a miss."""

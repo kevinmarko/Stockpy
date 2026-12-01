@@ -153,6 +153,48 @@ def _synthetic_price_series(
     return pd.Series(np.exp(log_price), index=pd.DatetimeIndex(dates), name=symbol)
 
 
+def _load_store_closes(
+    universe: Tuple[str, ...], lookback_days: int, *, force: bool = False
+) -> Dict[str, pd.Series]:
+    """``{symbol: Close}`` for ``universe`` over the trailing
+    ``lookback_days`` calendar days, from the FMP bar store
+    (``data.eod_bar_store.load_frames``: an admitted job tops the store up
+    with only the missing bars, then each symbol is read offline). The
+    variant is ``settings.FMP_BARS_ADJUSTMENT`` (default dividend-adjusted).
+
+    Raises ``NotAdmitted`` when the whole job was refused before any request
+    and ``PartialAdmission`` when only a prefix fit the budget. A symbol the
+    store could not serve is simply absent (logged)."""
+    from datetime import timedelta
+
+    from data import eod_bar_store
+    from data.fmp_usage import NotAdmitted
+    from settings import settings
+
+    variant = str(getattr(settings, "FMP_BARS_ADJUSTMENT", "dividend-adjusted") or "dividend-adjusted")
+    end = datetime.now(timezone.utc).date()
+    start = end - timedelta(days=int(lookback_days))
+    res = eod_bar_store.load_frames(
+        "train_meta_labelers", list(universe), variant, start.isoformat(), end.isoformat(),
+        force=force, echo=lambda line: print(line, file=sys.stderr),
+    )
+    if res.job is not None and res.job.refused:
+        raise NotAdmitted(res.job)
+    if res.job is not None and not res.job.complete:
+        raise eod_bar_store.PartialAdmission(res.job)
+    out: Dict[str, pd.Series] = {}
+    for symbol, frame in res.frames.items():
+        close = frame["Close"].dropna() if "Close" in frame.columns else pd.Series(dtype=float)
+        if not close.empty:
+            out[symbol] = close
+    if res.unavailable:
+        logger.warning("FMP bar store could not serve %d symbol(s): %s",
+                       len(res.unavailable), res.unavailable)
+    logger.info("Read stored price history for %d/%d symbols (lookback=%d days).",
+                len(out), len(universe), lookback_days)
+    return out
+
+
 def _build_price_panel(
     universe: Tuple[str, ...],
     *,
@@ -160,15 +202,21 @@ def _build_price_panel(
     n_days: int = 900,
     lookback_days: int = _DEFAULT_LOOKBACK_DAYS,
     seed: int = 0,
+    force_admission: bool = False,
 ) -> Dict[str, pd.Series]:
     """Return ``{symbol: close_series}`` for the training universe.
 
-    Tries the live ``CompositeProvider`` first (yfinance, zero API key
-    required; routes through FMP instead when configured -- same provider
-    ``ml/forecast_backfill.py`` uses) for ``lookback_days`` calendar days of
-    history, then falls back to the deterministic synthetic panel. Never
-    raises: a per-symbol fetch failure degrades that symbol to the synthetic
-    series.
+    Live closes come from the FMP bar store (FMP PR 4,
+    :func:`_load_store_closes`): one admitted job tops the store up with
+    only what it lacks, then ``lookback_days`` calendar days are read
+    offline, so the monthly run (and the second signal of the same run) no
+    longer re-downloads ten years per symbol outside admission. A whole-list
+    refusal raises ``data.fmp_usage.NotAdmitted`` (CLI exit 75) and a
+    budget-truncated prefix ``eod_bar_store.PartialAdmission``, as the
+    forecast backfill does: no model is trained on a partial real panel.
+    ``force_admission`` (CLI ``--force``) lifts only the bulk-hours rule.
+    A symbol the store has no bars for degrades to the deterministic
+    synthetic series (unchanged).
 
     Previously used ``DataEngine.fetch_technical_raw()``, which hardcodes
     ``yf.Ticker(symbol).history(period="2y")`` -- there is no way to ask it
@@ -191,27 +239,7 @@ def _build_price_panel(
 
     live_frames: Dict[str, pd.Series] = {}
     if not force_synthetic:
-        try:
-            from data.market_data import CompositeProvider, MarketDataError  # noqa: PLC0415
-
-            provider = CompositeProvider()
-            for symbol in universe:
-                try:
-                    bars = provider.get_intraday_bars(
-                        symbol, lookback_days=lookback_days, interval="1d"
-                    )
-                    if isinstance(bars, pd.DataFrame) and not bars.empty and "Close" in bars.columns:
-                        live_frames[symbol] = bars["Close"].dropna()
-                except MarketDataError as exc:
-                    logger.warning("CompositeProvider bars fetch failed for %s (%s).", symbol, exc)
-            logger.info(
-                "Fetched live price history for %d/%d symbols (lookback=%d days).",
-                len(live_frames), len(universe), lookback_days,
-            )
-        except Exception as exc:
-            logger.warning(
-                "Live CompositeProvider unavailable (%s) — using synthetic panel.", exc
-            )
+        live_frames = _load_store_closes(universe, lookback_days, force=force_admission)
 
     for i, symbol in enumerate(universe):
         close = live_frames.get(symbol)
@@ -762,8 +790,12 @@ def train_signal(
     seed: int = 0,
     registry_path: Optional[Path] = None,
     models_dir: Optional[Path] = None,
+    force_admission: bool = False,
 ) -> Optional[Path]:
     """Train and persist a MetaLabeler for ``signal_id``.
+
+    ``force_admission`` runs the FMP bar store's admitted job outside bulk
+    hours (CLI ``--force``); a refusal raises ``NotAdmitted``.
 
     Returns the saved pickle path, or None if training was skipped (insufficient
     data). A training failure is logged and returns None.
@@ -796,7 +828,8 @@ def train_signal(
     # seed-only differentiation was a real bug on live-data runs).
     sig_seed = seed + (7 if signal_id == "cross_sectional_momentum" else 0)
     panel = _build_price_panel(
-        universe, force_synthetic=force_synthetic, lookback_days=lookback_days, seed=sig_seed
+        universe, force_synthetic=force_synthetic, lookback_days=lookback_days, seed=sig_seed,
+        force_admission=force_admission,
     )
 
     primary_series_by_symbol = _build_primary_signal_series(signal_id, panel)
@@ -911,6 +944,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         default=_DEFAULT_LOOKBACK_DAYS,
         help=f"Live-data lookback window in calendar days (default: {_DEFAULT_LOOKBACK_DAYS}).",
     )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Run the FMP bar store's admitted job outside bulk hours (20:00-04:00 ET weekdays).",
+    )
     args = parser.parse_args(argv)
 
     logging.basicConfig(
@@ -918,16 +956,29 @@ def main(argv: Optional[List[str]] = None) -> int:
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
     )
 
+    from data import eod_bar_store
+    from data.fmp_usage import EXIT_NOT_ADMITTED, NotAdmitted
+
     targets = [args.signal] if args.signal else list(META_LABELED_SIGNAL_IDS)
     trained: List[str] = []
     for signal_id in targets:
-        path = train_signal(
-            signal_id,
-            force_synthetic=args.synthetic,
-            update_registry=not args.no_registry,
-            lookback_days=args.lookback_days,
-            seed=args.seed,
-        )
+        try:
+            path = train_signal(
+                signal_id,
+                force_synthetic=args.synthetic,
+                update_registry=not args.no_registry,
+                lookback_days=args.lookback_days,
+                seed=args.seed,
+                force_admission=args.force,
+            )
+        except NotAdmitted as exc:
+            logger.error("FMP bar store job refused before any request (%s); nothing trained. "
+                         "Rerun after 20:00 ET or with --force.", exc)
+            return EXIT_NOT_ADMITTED
+        except eod_bar_store.PartialAdmission as exc:
+            logger.error("FMP bar store admitted only part of the universe (%s); nothing trained "
+                         "on a partial panel.", exc)
+            return 1
         if path is not None:
             trained.append(signal_id)
 

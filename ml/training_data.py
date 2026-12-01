@@ -126,6 +126,17 @@ def _bars_for_symbol(
         return pd.DataFrame()
 
 
+def _is_fmp_admission_refusal(exc: BaseException) -> bool:
+    """True for the FMP usage ledger's whole-job refusal (``NotAdmitted``) or
+    the bar store's budget-truncated job (``PartialAdmission``)."""
+    try:
+        from data.eod_bar_store import PartialAdmission
+        from data.fmp_usage import NotAdmitted
+    except Exception:  # noqa: BLE001 - cannot be one then
+        return False
+    return isinstance(exc, (NotAdmitted, PartialAdmission))
+
+
 def _bars_for_universe(
     universe: list,
     *,
@@ -154,6 +165,12 @@ def _bars_for_universe(
     try:
         raw = data_engine.fetch_technical_raw(list(universe)) or {}
     except Exception as exc:
+        if _is_fmp_admission_refusal(exc):
+            # FMP PR 4: a refused / budget-truncated FMP bar store job
+            # (scripts/train_lgbm.py's _StoreBarsDataEngine) must reach the
+            # caller; a per-symbol retry would only swallow it into an empty
+            # panel.
+            raise
         logger.warning(
             "training_data: batch bars fetch failed (%s) — retrying per-symbol.", exc
         )

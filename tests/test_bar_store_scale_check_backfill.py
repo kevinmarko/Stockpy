@@ -288,7 +288,9 @@ class TestReadonlyNeverDeepChecks:
         reader = HistoricalStore(db_path=db, readonly=True)
         reader.get_bars("RDON", lookback_days=400, provider=vendor)
 
-        assert vendor.calls == [400]  # the readonly live fetch only
+        # FMP PR 4: the readonly store asks only the top-up window (the
+        # splice is deep in history, outside it), never the deep-check span.
+        assert vendor.calls == [max((pd.Timestamp("2026-11-18") - pd.Timestamp("2026-11-13")).days + 5, 7)]
         pd.testing.assert_frame_equal(_db_rows(db, "RDON"), before)
         assert "RDON" not in _check_rows(db)
 

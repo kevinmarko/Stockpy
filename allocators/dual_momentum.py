@@ -51,6 +51,7 @@ absolute momentum <= the safe asset's return -- is unchanged.
 from __future__ import annotations
 
 import logging
+import threading
 from dataclasses import dataclass, field
 from datetime import date, timedelta
 from typing import Dict, List, Optional, Tuple
@@ -59,20 +60,53 @@ import pandas as pd
 
 logger = logging.getLogger(__name__)
 
+#: Provider fallback answers, ``(TICKER, start, end, ET date) -> frame``: when
+#: the FMP bar store cannot serve a proxy, its provider window is fetched once
+#: per ET day, not once per hourly cycle (FMP PR 4). Older days are dropped on
+#: write. RESETTABLE in tests/_process_global_caches.py.
+_PROVIDER_FALLBACK_CACHE: Dict[Tuple[str, str, str, str], pd.DataFrame] = {}
+_PROVIDER_FALLBACK_LOCK = threading.Lock()
+
+
 def _provider_daily_bars(ticker: str, start: date, end: date) -> pd.DataFrame:
     """Daily OHLCV for ``ticker`` over ``[start, end]`` (inclusive, tz-naive
-    index) via ``data.market_data.get_provider().get_daily_bars_between()``
-    -- the shared ``CompositeProvider`` (FMP dividend-adjusted bars first,
-    yfinance only as its logged fallback). Replaces the direct
-    ``yf.Ticker(...).history(start, end)`` calls this module made before
-    2026-11. Raises on provider failure (``MarketDataError``); the callers
-    isolate each ticker.
+    index).
+
+    FMP PR 4: the FMP bar store first (``data.eod_bar_store.daemon_read``,
+    dividend-adjusted, final bars only: an offline read once the store holds
+    the window, else one small admitted top-up), so the pipeline's every-cycle
+    call no longer re-downloads ~430 days of VEU/BIL. The decision cuts at
+    ``as_of - 1 BDay``, so serving final bars only changes no decision.
+
+    Fallback when the store cannot serve: ``data.market_data.get_provider()
+    .get_daily_bars_between()`` -- the shared ``CompositeProvider`` (FMP
+    first, yfinance only as its logged fallback), memoised per ET day.
+    Raises on provider failure (``MarketDataError``); the callers isolate
+    each ticker.
     """
+    from data import eod_bar_store
     from data.market_data import get_provider
 
+    stored = eod_bar_store.daemon_read("dual_momentum", ticker, start, end)
+    if stored is not None and not stored.empty:
+        return stored
+
+    try:
+        day = eod_bar_store._now_et().date().isoformat()
+    except Exception:  # noqa: BLE001
+        day = date.today().isoformat()
+    key = (str(ticker).upper(), str(start), str(end), day)
+    with _PROVIDER_FALLBACK_LOCK:
+        hit = _PROVIDER_FALLBACK_CACHE.get(key)
+    if hit is not None:
+        return hit.copy()
     df = get_provider().get_daily_bars_between(ticker, start, end)
     if df is None or df.empty:
         return pd.DataFrame()
+    with _PROVIDER_FALLBACK_LOCK:
+        for stale in [k for k in _PROVIDER_FALLBACK_CACHE if k[3] != day]:
+            _PROVIDER_FALLBACK_CACHE.pop(stale, None)
+        _PROVIDER_FALLBACK_CACHE[key] = df.copy()
     return df
 
 

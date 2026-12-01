@@ -47,6 +47,13 @@ from settings import settings
 
 logger = logging.getLogger(__name__)
 
+#: Calendar days of hourly history ``FMPProvider.get_intraday_bars(...,
+#: interval="1h")`` asks for at most (FMP's intraday history is bounded, unlike
+#: EOD). A caller asking fewer days gets fewer (FMP PR 4). A fixed algorithm
+#: constant, not a setting; ``evaluation_engine`` treats a trade entered before
+#: this window as having no hourly bars.
+FMP_HOURLY_HISTORY_DAYS = 30
+
 
 # ---------------------------------------------------------------------------
 # Typed exceptions
@@ -861,6 +868,42 @@ def _fmp_first_row(payload: Any) -> Optional[Dict[str, Any]]:
     return None
 
 
+#: Private key stamped on a freshly fetched ratios-ttm row: the quote price it
+#: was paired with (FMP PR 4), so a cached copy can be moved to a fresh price.
+_QUOTE_PRICE_STAMP = "_stockpyQuotePrice"
+#: ratios-ttm fields proportional to the share price (map_fundamentals'
+#: trailingPE / priceToBook) and inversely proportional to it (dividendYield).
+_PRICE_SCALED_RATIO_FIELDS: Tuple[str, ...] = ("priceToEarningsRatioTTM", "priceToBookRatioTTM")
+_PRICE_INVERSE_RATIO_FIELDS: Tuple[str, ...] = ("dividendYieldTTM",)
+
+
+def _finite_or_none(value: Any) -> Optional[float]:
+    try:
+        f = float(value)
+    except (TypeError, ValueError):
+        return None
+    return f if math.isfinite(f) else None
+
+
+def _stamp_quote_price(payload: Any, quote: Any) -> Any:
+    """``payload`` (a ratios-ttm answer) with its first row stamped with the
+    quote's finite price under ``_QUOTE_PRICE_STAMP``; unchanged when either is
+    missing. A copy: the caller's payload is never mutated. Never raises."""
+    try:
+        first = _fmp_first_row(payload)
+        q = _fmp_first_row(quote)
+        price = _finite_or_none(q.get("price")) if q is not None else None
+        if first is None or price is None:
+            return payload
+        row = dict(first)
+        row[_QUOTE_PRICE_STAMP] = price
+        if isinstance(payload, list):
+            return [row] + list(payload[1:])
+        return row
+    except Exception:  # pragma: no cover - defensive
+        return payload
+
+
 def parse_fmp_quote_timestamp(ts_raw: Any) -> Tuple[Optional[datetime], Optional[str]]:
     """Parse FMP's ``/quote`` ``timestamp`` field (Unix epoch seconds).
 
@@ -1052,9 +1095,10 @@ def _et_today() -> date:
 
 
 # Per-symbol beta for the current ET date and session state:
-# ``{(SYMBOL, et_date, after_close): beta}``. FMP beta costs two ~806-day EOD
-# windows (~550 rows) per fundamentals miss, every 2.5-5 h (FMP API usage guide
-# M3). Before the bar-finality cutoff (16:30 ET) the window ends in today's
+# ``{(SYMBOL, et_date, after_close): beta}``. A network beta leg costs a
+# ~806-day EOD window (~550 rows); since FMP PR 4 a symbol with a year of
+# stored closes reads ``price_bars`` instead, so the network leg is left for
+# symbols the store does not hold (FMP API usage guide M3). Before the bar-finality cutoff (16:30 ET) the window ends in today's
 # unfinished bar, so a beta cached then is reused only until the cutoff and
 # recomputed once with the final bar (batch review 2026-12-01). Only a finite beta is cached (a NaN from an outage is
 # retried); entries of earlier dates are dropped on write.
@@ -1123,15 +1167,18 @@ class FMPProvider(MarketDataProvider):
         self._init_local_caches()
 
     # Minimum overlapping daily returns data.fmp_fundamentals.compute_beta
-    # needs (its ``min_obs`` default). A stored-bars leg shorter than this
-    # falls back to the network fetch.
+    # needs (its ``min_obs`` default).
     _BETA_MIN_OBS = 60
-    # Stored-bar beta is used only when it matches the network window: the
-    # first stored close within this many days of the requested window start,
-    # the last stored close at most this old (calendar days; ~2 sessions over
+    # Stored-bar beta (FMP PR 4): the stored closes inside the network leg's
+    # calendar window are used once they hold at least this many daily returns
+    # (one year, the usual floor for a daily-return beta), even when the store
+    # does not reach back to the window start (BARS_BACKFILL_DAYS is shorter
+    # than the ~806-day window, so the old "reaches the window start" rule sent
+    # every symbol to the network). Fewer stored returns: the network leg.
+    _BETA_MIN_STORED_OBS = 252
+    # The last stored close at most this old (calendar days; ~2 sessions over
     # a long weekend), and no hole between consecutive closes wider than a
     # Fri->Tue holiday weekend.
-    _BETA_WINDOW_START_SLACK_DAYS = 7
     _BETA_MAX_LAST_BAR_AGE_DAYS = 4
     _BETA_MAX_INTERNAL_GAP_DAYS = 5
 
@@ -1246,6 +1293,38 @@ class FMPProvider(MarketDataProvider):
                 mc_f = float("nan")
             if math.isfinite(mc_f):
                 row["marketCap"] = mc_f
+        return [row]
+
+    @staticmethod
+    def _refresh_cached_ratios(ratios: Any, quote: Any) -> Any:
+        """A CACHED ratios-ttm payload (up to FUNDAMENTALS_STATIC_TTL_SECONDS
+        old) has its price-dependent ratios moved to the fresh quote price:
+        P/E and P/B scale with ``fresh / stamped`` price, dividend yield with
+        its inverse (the stamp is the quote price the payload was fetched
+        with, :func:`_stamp_quote_price`). Without a stamp or a finite,
+        positive fresh price those three fields are DROPPED (NaN downstream,
+        CONSTRAINT #4), never served at a day-old price. Filing-driven fields
+        (EPS, book value per share, margins, ...) are kept as cached."""
+        first = _fmp_first_row(ratios)
+        if first is None:
+            return ratios
+        row = dict(first)
+        stamped = _finite_or_none(row.pop(_QUOTE_PRICE_STAMP, None))
+        q = _fmp_first_row(quote)
+        fresh = _finite_or_none(q.get("price")) if q is not None else None
+        factor = None
+        if stamped is not None and fresh is not None and stamped >= 1e-12 and fresh >= 1e-12:
+            factor = fresh / stamped
+        for key in _PRICE_SCALED_RATIO_FIELDS:
+            if key not in row:
+                continue
+            val = _finite_or_none(row.get(key))
+            row[key] = val * factor if (val is not None and factor is not None) else None
+        for key in _PRICE_INVERSE_RATIO_FIELDS:
+            if key not in row:
+                continue
+            val = _finite_or_none(row.get(key))
+            row[key] = val / factor if (val is not None and factor is not None) else None
         return [row]
 
     def get_latest_quote(self, symbol: str) -> Quote:
@@ -1411,8 +1490,9 @@ class FMPProvider(MarketDataProvider):
         ``scripts/verify_fmp_bars.py``). The lookback window is
         ``date.today() - timedelta(days=ceil(lookback_days * 1.45))``, a
         calendar-to-trading-day buffer matching the plan's convention.
-        ``interval="1h"`` uses FMP's ``/historical-chart/1hour`` over a
-        bounded trailing ~30-calendar-day window (FMP intraday history is
+        ``interval="1h"`` uses FMP's ``/historical-chart/1hour`` over the
+        trailing ``lookback_days`` calendar days, capped at
+        ``FMP_HOURLY_HISTORY_DAYS`` (30; FMP intraday history is
         not unlimited, unlike EOD which goes back to 2008) — mirroring
         ``YFinanceProvider.get_intraday_bars``'s own bounded-hourly-window
         precedent. Any other ``interval`` raises ``MarketDataError``,
@@ -1466,8 +1546,16 @@ class FMPProvider(MarketDataProvider):
                 return df.tail(lookback_days)
 
             elif interval == "1h":
+                # ``lookback_days`` calendar days, capped at the bounded
+                # FMP_HOURLY_HISTORY_DAYS window (FMP PR 4: a caller that needs
+                # a few days no longer pulls 30 days every time).
                 to_date = _et_today()
-                from_date = to_date - timedelta(days=30)
+                try:
+                    hourly_days = int(lookback_days)
+                except (TypeError, ValueError):
+                    hourly_days = FMP_HOURLY_HISTORY_DAYS
+                hourly_days = max(1, min(FMP_HOURLY_HISTORY_DAYS, hourly_days))
+                from_date = to_date - timedelta(days=hourly_days)
                 payload = fmp_client.intraday(
                     symbol,
                     interval="1hour",
@@ -1556,14 +1644,19 @@ class FMPProvider(MarketDataProvider):
         is used only while that is ``dividend-adjusted`` -- the variant the
         network beta leg always requests.
 
-        The stored series is used only when it is equivalent to what the
-        network leg would return; otherwise ``None`` and the caller falls
-        back to the network exactly as before:
+        The stored series is used when (otherwise ``None`` and the caller
+        falls back to the network leg):
 
-        * it reaches back to the window start (first stored date no later
-          than ``_BETA_WINDOW_START_SLACK_DAYS`` after it) -- a store that
-          only covers the recent part of the window would compute beta over
-          a shorter sample than the network leg;
+        * it holds at least ``_BETA_MIN_STORED_OBS`` (252, one year) returns
+          inside the window. It need NOT reach back to the window start (FMP
+          PR 4): the daemon backfills ``BARS_BACKFILL_DAYS`` (400 bars live),
+          shorter than the ~806-calendar-day window, and the old "reaches the
+          window start" rule sent every symbol's beta to two ~806-day FMP
+          downloads per fundamentals miss. Beta is then measured over the
+          stored span (one year up to the full window as ``price_bars``
+          grows), a disclosed, shorter sample, not a fabricated one;
+        * only closes dated on or before today (ET) are read, so a
+          future-dated row can never enter today's beta (lookahead guard);
         * its last bar is recent (at most ``_BETA_MAX_LAST_BAR_AGE_DAYS``
           calendar days old, ~2 sessions over a long weekend);
         * NULL / non-numeric closes are DROPPED before the pct-change (the
@@ -1571,14 +1664,7 @@ class FMPProvider(MarketDataProvider):
           becomes a padded, fabricated 0.0 return;
         * no internal gap between consecutive closes exceeds
           ``_BETA_MAX_INTERNAL_GAP_DAYS`` calendar days (a hole in the
-          store, not a market holiday);
-        * at least ``_BETA_MIN_OBS`` returns.
-
-        In practice the pipeline backfills ``BARS_BACKFILL_DAYS`` (504
-        calendar days), shorter than the ~806-calendar-day beta window, so
-        the store will often fail the window-start check and beta goes to the
-        network. That is the honest outcome: a shorter stored sample is not
-        silently substituted for the requested one.
+          store, not a market holiday).
 
         Symbol and SPY legs are aligned on common dates by
         ``data.fmp_fundamentals.compute_beta``'s inner join, the same as the
@@ -1600,15 +1686,11 @@ class FMPProvider(MarketDataProvider):
             closes = pd.to_numeric(df["Close"], errors="coerce")
             closes = closes[~closes.index.duplicated(keep="last")].sort_index()
             closes = closes.astype("float64").replace([float("inf"), float("-inf")], float("nan")).dropna()
+            today = pd.Timestamp(_et_today())
+            closes = closes[pd.DatetimeIndex(closes.index).normalize() <= today]
             if len(closes) < 2:
                 return None
             idx = pd.DatetimeIndex(closes.index)
-            today = pd.Timestamp(_et_today())
-            window_start = today - pd.Timedelta(days=lookback)
-            if idx[0].normalize() > window_start + pd.Timedelta(
-                days=self._BETA_WINDOW_START_SLACK_DAYS
-            ):
-                return None
             if (today - idx[-1].normalize()).days > self._BETA_MAX_LAST_BAR_AGE_DAYS:
                 return None
             gaps = idx.normalize().to_series().diff().dropna()
@@ -1617,7 +1699,7 @@ class FMPProvider(MarketDataProvider):
             ):
                 return None
             rets = closes.pct_change(fill_method=None).dropna()
-            if len(rets) < self._BETA_MIN_OBS:
+            if len(rets) < max(self._BETA_MIN_OBS, self._BETA_MIN_STORED_OBS):
                 return None
             return rets.astype("float64")
         except Exception as exc:  # noqa: BLE001 - fall back to the network leg
@@ -1716,8 +1798,20 @@ class FMPProvider(MarketDataProvider):
             profile, profile_cached = self._static_payload(symbol, "profile", fmp_client.profile)
             if profile_cached:
                 profile = self._refresh_cached_profile(profile, quote)
-            key_metrics_ttm = _safe(fmp_client.key_metrics_ttm, symbol)
-            ratios_ttm = _safe(fmp_client.ratios_ttm, symbol)
+            # The TTM endpoints change on filings, so they share the static
+            # cache (FMP PR 4). ratios-ttm also carries price-dependent ratios
+            # (P/E, P/B, dividend yield): the fresh fetch is stamped with the
+            # quote price it was paired with, and a cached copy is rescaled to
+            # the fresh quote (or those fields dropped), never served day-old.
+            key_metrics_ttm, km_cached = self._static_payload(
+                symbol, "key_metrics_ttm", fmp_client.key_metrics_ttm
+            )
+            ratios_ttm, ratios_cached = self._static_payload(
+                symbol, "ratios_ttm",
+                lambda s: _stamp_quote_price(fmp_client.ratios_ttm(s), quote),
+            )
+            if ratios_cached:
+                ratios_ttm = self._refresh_cached_ratios(ratios_ttm, quote)
             # income-statement-ttm is not on this plan (measured 402s; it is in
             # fmp_client.NOT_IN_PLAN_PATHS), so it is not requested at all:
             # map_fundamentals takes trailing EPS from ratios-ttm's
@@ -1730,10 +1824,13 @@ class FMPProvider(MarketDataProvider):
             # still maps to a non-empty dict (shortName, sector 'N/A', NaN
             # metrics, plus whatever the static cache holds), which read as a
             # positive hit: the Yahoo fallback was never tried and the shell
-            # was cached under the long TTL (audit w336). When the quote and
-            # both TTM endpoints all failed there is no fresh FMP data at all,
-            # so return {} and let the chain fall back.
-            if quote is None and key_metrics_ttm is None and ratios_ttm is None:
+            # was cached under the long TTL (audit w336). When the quote failed
+            # and neither TTM endpoint was FRESHLY fetched (failed, or served
+            # from the static cache) there is no fresh FMP data at all, so
+            # return {} and let the chain fall back.
+            km_fresh = key_metrics_ttm is not None and not km_cached
+            ratios_fresh = ratios_ttm is not None and not ratios_cached
+            if quote is None and not km_fresh and not ratios_fresh:
                 logger.warning(
                     "FMPProvider.get_fundamentals(%s): quote, key-metrics-ttm and "
                     "ratios-ttm all failed -- returning empty so the fallback "
@@ -2136,11 +2233,13 @@ def _fund_disk_clear() -> None:
 # FMP_DIVIDENDS_STATIC_TTL_SECONDS, default 7 days; same per-symbol jitter), in
 # memory on the FMPProvider instance and here on disk (raw FMP JSON, one file
 # per symbol+endpoint under the fundamentals disk-cache dir's ``static/``
-# subdir, so the per-test redirect of ``_fund_disk_dir`` covers it). Quote and
-# the TTM endpoints are still fetched on every refresh. A failed fetch (None)
-# is never cached.
+# subdir, so the per-test redirect of ``_fund_disk_dir`` covers it). The quote
+# is still fetched on every refresh. A failed fetch (None) is never cached.
+# FMP PR 4: key-metrics-ttm and ratios-ttm (filing-driven) are cached the same
+# way; ratios-ttm's price ratios follow the fresh quote (_refresh_cached_ratios).
 
-_FMP_STATIC_ENDPOINTS: Tuple[str, ...] = ("profile", "shares_float", "dividends")
+_FMP_STATIC_ENDPOINTS: Tuple[str, ...] = ("profile", "shares_float", "dividends",
+                                          "key_metrics_ttm", "ratios_ttm")
 
 
 def _wall_clock() -> float:

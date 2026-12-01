@@ -910,16 +910,30 @@ PRIMARY_SKIP_ATTR = "primary_skip"
 STORABLE_PRIMARY_SKIPS: frozenset = frozenset({"no_data", "value_refused"})
 
 #: How long an unstored fallback frame (a substitute, or a non-primary frame
-#: under the rule above) is re-served for the same ``(symbol, lookback_days)``
+#: under the rule above) is re-served for the symbol, for any window it covers,
 #: before the store asks the provider again. During an FMP outage each symbol
-#: then costs at most one fallback window per hourly cycle instead of one per
+#: then costs at most one small top-up per hourly cycle instead of one per
 #: call. 55 minutes: shorter than the daemon's hourly cycle, so every cycle
 #: still retries the primary once. A fixed algorithm constant, not a setting.
 _FALLBACK_FRAME_CACHE_TTL_SECONDS = 55 * 60
-# (symbol, lookback_days) -> (epoch seconds stored, frame). Process-global and
-# RESETTABLE in tests/_process_global_caches.py.
-_FALLBACK_FRAME_CACHE: Dict[Tuple[str, int], Tuple[float, pd.DataFrame]] = {}
+#: How long a served fallback frame is KEPT for reuse after it stops being
+#: fresh (FMP PR 4): the next cycle's small top-up, when it comes from the same
+#: vendor and agrees with the kept frame on their common dates, is spliced on
+#: instead of re-requesting the caller's whole window. A fixed constant.
+_FALLBACK_FRAME_REUSE_SECONDS = 24 * 3600
+# SYMBOL -> (epoch seconds stored, covers_from "YYYY-MM-DD", frame): ONE entry
+# per symbol holding the window it was fetched for, served for any narrower
+# window. Process-global and RESETTABLE in tests/_process_global_caches.py.
+_FALLBACK_FRAME_CACHE: Dict[str, Tuple[float, str, pd.DataFrame]] = {}
 _FALLBACK_FRAME_CACHE_LOCK = threading.Lock()
+# Readonly stores (API / pilots readers, FMP PR 4): SYMBOL -> (epoch seconds
+# stored, the DB's last stored bar date or None, kind, frame, covers_from).
+# kind "tail" = rows fetched past the stored history, merged onto a fresh DB
+# read for any window; kind "whole" = a whole-window frame served alone for
+# any window it covers. Valid for _FALLBACK_FRAME_CACHE_TTL_SECONDS and only
+# while the DB's last bar is unchanged. RESETTABLE in the test registry.
+_READONLY_TAIL_CACHE: Dict[str, Tuple[float, Optional[str], str, pd.DataFrame, Optional[str]]] = {}
+_READONLY_TAIL_CACHE_LOCK = threading.Lock()
 
 # ET wall time from which a daily bar fetched on its own date counts as FINAL.
 # The regular session closes at 16:00 ET; vendors keep revising the day's
@@ -1490,7 +1504,8 @@ class HistoricalStore:
                 symbol, exc,
             )
             return _trim_to_lookback(
-                self._live_fetch(symbol, lookback_days, _provider), lookback_days
+                self._live_fetch(symbol, _bar_count_for_calendar_window(lookback_days), _provider),
+                lookback_days,
             )
 
     def read_stored_bars(self, symbol: str, lookback_days: int = 3650) -> pd.DataFrame:
@@ -4932,44 +4947,30 @@ class HistoricalStore:
         # A readonly instance can never persist a top-up -- self._upsert_bars
         # below would always raise OperationalError ("attempt to write a
         # readonly database"), caught only by get_bars()'s own outer
-        # try/except, which then falls back to ANOTHER, WIDER live fetch
-        # (lookback_days, not fetch_days) to actually satisfy the caller. So
-        # skip straight to that same wider fetch: identical data returned to
-        # every readonly caller (pilots/rolling_beta.py,
-        # gui/panels/sentiment_dynamics.py, api/metrics_api.py,
-        # api/data_api.py, api/pilots_api.py's attribution helper), just
-        # without wasting a fetch_days-wide round-trip on a write that was
-        # never going to succeed, or logging a WARNING for an outcome this
-        # is not actually surprising. This does NOT change the documented,
-        # intentional fact that get_bars() defeats its own cache for a
-        # readonly store with a stale cache -- a caller that wants real
-        # caching still needs a write-mode store (see
-        # evaluation_engine.py's recommendation_tracking_report); see
-        # tests/test_historical_store.py's "NOT-a-safe-hardening-target"
-        # comment. The live frame is trimmed to the same calendar window
-        # _read_from_db serves (providers read lookback_days as a BAR count).
+        # try/except, which then fell back to ANOTHER, WIDER live fetch of the
+        # whole window. So the readonly path never attempts the write. Since
+        # FMP PR 4 it fetches only the same top-up window the write path
+        # would (fetch_days bars) and serves the stored rows plus that tail,
+        # cached per symbol for 55 minutes while the DB's last bar is
+        # unchanged (_serve_readonly_with_tail), for every readonly caller
+        # (pilots/rolling_beta.py, api/metrics_api.py, api/data_api.py,
+        # api/pilots_api.py's attribution helper, pilots/simulation.py,
+        # pilots/calibration.py, pipeline/advisory_inputs.py). A tail that
+        # cannot be spliced (drift, substitute, non-primary) and a symbol with
+        # no stored rows still get one whole-window fetch, asked as a BAR
+        # count (_bar_count_for_calendar_window) and trimmed to the calendar
+        # window _read_from_db serves.
         if self._readonly:
             if provider is not None:
                 logger.debug(
                     "HistoricalStore.get_bars(%s): readonly store, cache "
                     "needs a top-up it can't persist -- skipping the write "
-                    "attempt, live-fetching directly.",
+                    "attempt, serving stored rows plus the missing tail.",
                     symbol,
                 )
-                live = _trim_to_lookback(
-                    self._live_fetch(symbol, lookback_days, provider), lookback_days
-                )
-                if not live.empty:
-                    return self._mark_if_behind(
-                        live, symbol, now_et, behind=topup_due,
-                        reason="the bars provider returned no bar for the missing session(s)",
-                    )
-                # The live fetch failed: serve the stored rows (marked stale
-                # under the same rule as a write-mode store) rather than an
-                # empty frame while the store holds the symbol's history.
-                return self._serve_db_bars(
-                    symbol, lookback_days, now_et,
-                    behind=topup_due, reason="the bars provider failed or returned no bars",
+                return self._serve_readonly_with_tail(
+                    symbol, lookback_days, provider, now_et,
+                    max_date=max_date, fetch_days=fetch_days, topup_due=topup_due,
                 )
             return self._serve_db_bars(
                 symbol, lookback_days, now_et,
@@ -5138,6 +5139,103 @@ class HistoricalStore:
             reason="the bars provider returned no bar for the missing session(s)",
         )
 
+    def _merge_tail(self, symbol: str, lookback_days: int, tail: pd.DataFrame) -> pd.DataFrame:
+        """The stored window plus *tail* (rows a readonly store fetched but
+        cannot persist): the tail's rows win on any date both hold, exactly
+        as a write-mode upsert would leave the table. Trimmed to the window."""
+        db = self._read_from_db(symbol, lookback_days)
+        if tail is None or tail.empty:
+            return db
+        t = tail.copy()
+        t.index = pd.DatetimeIndex(t.index)
+        t = t[[c for c in _DF_COLUMNS if c in t.columns]]
+        if db.empty:
+            out = t
+        else:
+            keep = db[~db.index.normalize().isin(t.index.normalize())]
+            out = pd.concat([keep, t]).sort_index()
+        out.attrs = {}
+        return _trim_to_lookback(out, lookback_days)
+
+    def _serve_readonly_with_tail(
+        self,
+        symbol: str,
+        lookback_days: int,
+        provider,
+        now_et: datetime,
+        *,
+        max_date: Optional[pd.Timestamp],
+        fetch_days: int,
+        topup_due: bool,
+    ) -> pd.DataFrame:
+        """A readonly store that is behind (FMP PR 4): serve the stored rows
+        plus at most the missing tail, never the whole window again.
+
+        * A fresh per-symbol entry (``_READONLY_TAIL_CACHE``, 55 min, only
+          while the DB's last bar is unchanged: a daemon top-up invalidates
+          it) is served with no provider call, for any window.
+        * With history stored, only the top-up window (*fetch_days* bars, the
+          same request the write path makes) is fetched. It is merged onto the
+          stored rows when it is a primary-source frame that agrees with the
+          stored closes (the same ``_adjustment_drift`` check, a read).
+        * A drifted, substituted or non-primary tail is never spliced onto
+          stored rows: the whole window is fetched (with the right BAR count,
+          ``_bar_count_for_calendar_window``) and served alone, as before; so
+          is a symbol with no stored rows. That frame is cached too.
+        * A failed fetch serves the stored rows under the stale rule.
+        """
+        cached = _readonly_cache_get(symbol, lookback_days, max_date)
+        if cached is not None:
+            kind, frame = cached
+            served = (
+                self._merge_tail(symbol, lookback_days, frame) if kind == "tail"
+                else _trim_to_lookback(frame, lookback_days)
+            )
+            if not served.empty:
+                return self._mark_if_behind(
+                    served, symbol, now_et, behind=topup_due,
+                    reason="the bars provider returned no bar for the missing session(s)",
+                )
+        if max_date is not None:
+            tail = self._live_fetch(symbol, fetch_days, provider)
+            if tail.empty:
+                return self._serve_db_bars(
+                    symbol, lookback_days, now_et,
+                    behind=topup_due, reason="the bars provider failed or returned no bars",
+                )
+            if (
+                not _is_substituted(tail) and not _is_unstorable_fallback(tail)
+                and self._adjustment_drift(symbol, tail) is None
+            ):
+                _readonly_cache_put(symbol, max_date, "tail", tail, None)
+                return self._mark_if_behind(
+                    self._merge_tail(symbol, lookback_days, tail), symbol, now_et,
+                    behind=topup_due,
+                    reason="the bars provider returned no bar for the missing session(s)",
+                )
+            logger.info(
+                "HistoricalStore: readonly top-up for %s is not spliceable onto the "
+                "stored rows (drift, substitute or non-primary source); fetching the "
+                "whole window instead.", symbol,
+            )
+        live = _trim_to_lookback(
+            self._live_fetch(symbol, _bar_count_for_calendar_window(lookback_days), provider),
+            lookback_days,
+        )
+        if not live.empty:
+            _readonly_cache_put(symbol, max_date, "whole", live, _bars_lookback_cutoff(lookback_days))
+            return self._mark_if_behind(
+                live, symbol, now_et, behind=topup_due,
+                reason="the bars provider returned no bar for the missing session(s)",
+            )
+        # The live fetch failed: serve the stored rows (marked stale under the
+        # same rule as a write-mode store) rather than an empty frame while
+        # the store holds the symbol's history.
+        return self._serve_db_bars(
+            symbol, lookback_days, now_et,
+            behind=topup_due, reason="the bars provider failed or returned no bars",
+        )
+
     def _mark_if_partial(
         self, df: pd.DataFrame, symbol: str, now_et: datetime
     ) -> pd.DataFrame:
@@ -5183,6 +5281,39 @@ class HistoricalStore:
             logger.debug("_mark_if_partial(%s) failed: %s", symbol, exc)
         return df
 
+    def _fallback_window(
+        self, symbol: str, raw_df: pd.DataFrame, fetch_days: int, lookback_days: int, provider,
+    ) -> pd.DataFrame:
+        """The caller's whole window from ONE vendor for an unstored fallback
+        frame (*raw_df* answered the store's own *fetch_days*-bar request).
+
+        * *raw_df* already covers the window: it is used as is.
+        * FMP PR 4: a frame kept from an earlier cycle (up to
+          ``_FALLBACK_FRAME_REUSE_SECONDS``) for this symbol, from the same
+          vendor and agreeing with *raw_df* on their common dates, gets
+          *raw_df* spliced on (:func:`_splice_same_vendor_tail`): only the
+          missing tail was requested.
+        * Otherwise the whole window is re-requested, with the right BAR
+          count (``_bar_count_for_calendar_window``).
+        Trimmed to the calendar window."""
+        if int(fetch_days) >= int(lookback_days):
+            frame = raw_df
+        else:
+            frame = _splice_same_vendor_tail(
+                _fallback_frame_cache_reusable(symbol, lookback_days), raw_df
+            )
+            if frame is not None:
+                logger.info(
+                    "HistoricalStore: %s fallback frame extended with this cycle's top-up "
+                    "(same vendor, closes agree); the whole window was not re-requested.",
+                    symbol,
+                )
+            else:
+                frame = self._live_fetch(
+                    symbol, _bar_count_for_calendar_window(lookback_days), provider
+                )
+        return _trim_to_lookback(frame, lookback_days)
+
     def _serve_substituted_bars(
         self,
         symbol: str,
@@ -5214,11 +5345,7 @@ class HistoricalStore:
             symbol, info,
         )
         self._alert_if_primary_frozen(symbol, info, now_et)
-        if int(fetch_days) >= int(lookback_days):
-            frame = raw_df
-        else:
-            frame = self._live_fetch(symbol, lookback_days, provider)
-        frame = _trim_to_lookback(frame, lookback_days)
+        frame = self._fallback_window(symbol, raw_df, fetch_days, lookback_days, provider)
         if frame.empty or not _is_substituted(frame):
             return self._serve_db_bars(
                 symbol, lookback_days, now_et,
@@ -5264,11 +5391,7 @@ class HistoricalStore:
             symbol, _attrs_source(raw_df) or "an unknown backend",
             attrs.get(BARS_PRIMARY_ATTR), attrs.get(PRIMARY_SKIP_ATTR) or "unknown",
         )
-        if int(fetch_days) >= int(lookback_days):
-            frame = raw_df
-        else:
-            frame = self._live_fetch(symbol, lookback_days, provider)
-        frame = _trim_to_lookback(frame, lookback_days)
+        frame = self._fallback_window(symbol, raw_df, fetch_days, lookback_days, provider)
         if frame.empty or not _is_unstorable_fallback(frame):
             return self._serve_db_bars(
                 symbol, lookback_days, now_et,
@@ -5902,41 +6025,199 @@ def _copy_bars_frame(df: pd.DataFrame) -> pd.DataFrame:
     return out
 
 
+def _entry_age_ok(stored_at: float, now: float, max_age: float) -> bool:
+    """True while an entry is younger than *max_age*; never for an entry from
+    the future (the clock moved back)."""
+    return 0.0 <= now - stored_at < max_age
+
+
 def _fallback_frame_cache_put(symbol: str, lookback_days: int, frame: pd.DataFrame) -> None:
-    """Remember an unstored fallback frame served for ``(symbol,
-    lookback_days)``; expired entries are pruned on the way. Never raises."""
+    """Remember an unstored fallback frame served for *symbol*'s trailing
+    *lookback_days* window (one entry per symbol: a wider kept frame of the
+    same vendor whose last bar is at least as recent is kept instead). Entries
+    past ``_FALLBACK_FRAME_REUSE_SECONDS`` are pruned on the way. Never raises."""
     try:
         now = _fallback_cache_clock()
+        covers_from = _bars_lookback_cutoff(int(lookback_days))
         stored = _copy_bars_frame(frame)
         stored.attrs.pop(STALE_BARS_ATTR, None)
+        sym = str(symbol).upper()
         with _FALLBACK_FRAME_CACHE_LOCK:
             for key in [
-                k for k, (ts, _df) in _FALLBACK_FRAME_CACHE.items()
-                if not _fallback_cache_entry_fresh(ts, now)
+                k for k, (ts, _cf, _df) in _FALLBACK_FRAME_CACHE.items()
+                if not _entry_age_ok(ts, now, _FALLBACK_FRAME_REUSE_SECONDS)
             ]:
                 _FALLBACK_FRAME_CACHE.pop(key, None)
-            _FALLBACK_FRAME_CACHE[(str(symbol).upper(), int(lookback_days))] = (now, stored)
+            old = _FALLBACK_FRAME_CACHE.get(sym)
+            if (
+                old is not None and _fallback_cache_entry_fresh(old[0], now)
+                and old[1] < covers_from and not old[2].empty and not stored.empty
+                and _attrs_source(old[2]) == _attrs_source(stored)
+                and old[2].index[-1] >= stored.index[-1]
+            ):
+                return
+            _FALLBACK_FRAME_CACHE[sym] = (now, covers_from, stored)
     except Exception as exc:  # noqa: BLE001 - a cache miss next time is harmless
         logger.debug("_fallback_frame_cache_put(%s) failed: %s", symbol, exc)
 
 
-def _fallback_frame_cache_get(symbol: str, lookback_days: int) -> Optional[pd.DataFrame]:
-    """A copy of the cached fallback frame for ``(symbol, lookback_days)``
-    while it is younger than ``_FALLBACK_FRAME_CACHE_TTL_SECONDS``, else None.
+def _fallback_frame_cache_lookup(
+    symbol: str, lookback_days: int, max_age: float
+) -> Optional[pd.DataFrame]:
+    """A trimmed copy of *symbol*'s kept fallback frame when it is younger
+    than *max_age* and covers the trailing *lookback_days* window, else None.
     Never raises (a failure reads as a miss)."""
-    key = (str(symbol).upper(), int(lookback_days))
+    sym = str(symbol).upper()
     try:
         with _FALLBACK_FRAME_CACHE_LOCK:
-            entry = _FALLBACK_FRAME_CACHE.get(key)
+            entry = _FALLBACK_FRAME_CACHE.get(sym)
             if entry is None:
                 return None
-            ts, frame = entry
-            if not _fallback_cache_entry_fresh(ts, _fallback_cache_clock()):
-                _FALLBACK_FRAME_CACHE.pop(key, None)
+            ts, covers_from, frame = entry
+            if not _entry_age_ok(ts, _fallback_cache_clock(), max_age):
+                if max_age >= _FALLBACK_FRAME_REUSE_SECONDS:
+                    _FALLBACK_FRAME_CACHE.pop(sym, None)
                 return None
-            return _copy_bars_frame(frame)
+            if covers_from > _bars_lookback_cutoff(int(lookback_days)):
+                return None  # kept for a narrower window than this caller's
+            out = _copy_bars_frame(frame)
+        return _trim_to_lookback(out, lookback_days)
     except Exception as exc:  # noqa: BLE001 - a miss: the store fetches as usual
-        logger.debug("_fallback_frame_cache_get(%s) failed: %s", symbol, exc)
+        logger.debug("_fallback_frame_cache_lookup(%s) failed: %s", symbol, exc)
+        return None
+
+
+def _fallback_frame_cache_get(symbol: str, lookback_days: int) -> Optional[pd.DataFrame]:
+    """A copy of *symbol*'s cached fallback frame, trimmed to the trailing
+    *lookback_days* window, while it is younger than
+    ``_FALLBACK_FRAME_CACHE_TTL_SECONDS`` and was fetched for a window at least
+    that wide, else None. Never raises."""
+    return _fallback_frame_cache_lookup(symbol, lookback_days, _FALLBACK_FRAME_CACHE_TTL_SECONDS)
+
+
+def _fallback_frame_cache_reusable(symbol: str, lookback_days: int) -> Optional[pd.DataFrame]:
+    """Like :func:`_fallback_frame_cache_get` but up to
+    ``_FALLBACK_FRAME_REUSE_SECONDS`` old: a frame to splice a same-vendor
+    top-up onto (:func:`_splice_same_vendor_tail`), never served as is."""
+    return _fallback_frame_cache_lookup(symbol, lookback_days, _FALLBACK_FRAME_REUSE_SECONDS)
+
+
+def _closes_agree(a: pd.DataFrame, b: pd.DataFrame) -> Optional[bool]:
+    """On the dates *a* and *b* share: True when every Close agrees within the
+    adjustment-drift tolerance, False on a breach, None when they share no
+    date with a usable Close (nothing to compare)."""
+    try:
+        ca = pd.to_numeric(a["Close"], errors="coerce")
+        cb = pd.to_numeric(b["Close"], errors="coerce")
+        ca.index = pd.DatetimeIndex(ca.index).normalize()
+        cb.index = pd.DatetimeIndex(cb.index).normalize()
+        ca = ca[~ca.index.duplicated(keep="last")]
+        cb = cb[~cb.index.duplicated(keep="last")]
+        common = ca.index.intersection(cb.index)
+        if common.empty:
+            return None
+        x, y = ca.loc[common], cb.loc[common]
+        ok = x.notna() & y.notna() & (x.abs() >= 1e-12)
+        x, y = x[ok], y[ok]
+        if x.empty:
+            return None
+        abs_gap = (y - x).abs()
+        rel_gap = abs_gap / x.abs()
+        breach = (rel_gap > _ADJUSTMENT_DRIFT_TOLERANCE) & (abs_gap > _ADJUSTMENT_DRIFT_ABS_FLOOR)
+        return not bool(breach.any())
+    except Exception:  # noqa: BLE001 - unknown: treated as a disagreement
+        return False
+
+
+def _splice_same_vendor_tail(kept: pd.DataFrame, tail: pd.DataFrame) -> Optional[pd.DataFrame]:
+    """*kept* (an earlier fallback frame) with *tail* (a fresh small top-up)
+    spliced on, when both come from the SAME vendor and agree on every common
+    date within the drift tolerance; the tail's rows win on the common dates
+    and the result carries the tail's ``attrs``. None otherwise (no overlap, a
+    mismatch such as a dividend re-adjustment, another vendor): the caller then
+    re-requests the whole window. Never raises."""
+    try:
+        if kept is None or tail is None or kept.empty or tail.empty:
+            return None
+        if _attrs_source(kept) is None or _attrs_source(kept) != _attrs_source(tail):
+            return None
+        if _closes_agree(kept, tail) is not True:
+            return None
+        k = kept.copy()
+        k.index = pd.DatetimeIndex(k.index)
+        t = tail.copy()
+        t.index = pd.DatetimeIndex(t.index)
+        out = pd.concat([k[~k.index.normalize().isin(t.index.normalize())], t]).sort_index()
+        out.attrs = copy.deepcopy(dict(tail.attrs))
+        return out
+    except Exception as exc:  # noqa: BLE001 - re-request instead
+        logger.debug("_splice_same_vendor_tail failed: %s", exc)
+        return None
+
+
+def _bar_count_for_calendar_window(lookback_days: int) -> int:
+    """The BAR count a provider needs to cover the trailing *lookback_days*
+    CALENDAR days: the NYSE sessions in that window plus 2. Providers read
+    their ``lookback_days`` argument as a bar count (FMP then asks
+    ``ceil(bars * 1.45)`` calendar days), so passing calendar days asked
+    ~1.45x the window (FMP PR 4). Falls back to *lookback_days* (the old,
+    wider request) if the calendar cannot be read. Never raises."""
+    try:
+        days = int(lookback_days)
+        today = pd.Timestamp(_now_et().date())
+        start = pd.Timestamp(_bars_lookback_cutoff(days))
+        return max(1, int(len(_nyse_sessions(start, today))) + 2)
+    except Exception as exc:  # noqa: BLE001 - the old (wider) request
+        logger.debug("_bar_count_for_calendar_window(%s) failed: %s", lookback_days, exc)
+        try:
+            return max(1, int(lookback_days))
+        except (TypeError, ValueError):
+            return 1
+
+
+def _readonly_cache_put(symbol: str, db_last_bar: Optional[pd.Timestamp], kind: str,
+                        frame: pd.DataFrame, covers_from: Optional[str]) -> None:
+    """Remember what a readonly store fetched for *symbol* (one entry per
+    symbol). Expired entries are pruned on the way. Never raises."""
+    try:
+        now = _fallback_cache_clock()
+        last = pd.Timestamp(db_last_bar).strftime("%Y-%m-%d") if db_last_bar is not None else None
+        stored = _copy_bars_frame(frame)
+        stored.attrs.pop(STALE_BARS_ATTR, None)
+        with _READONLY_TAIL_CACHE_LOCK:
+            for key in [
+                k for k, entry in _READONLY_TAIL_CACHE.items()
+                if not _fallback_cache_entry_fresh(entry[0], now)
+            ]:
+                _READONLY_TAIL_CACHE.pop(key, None)
+            _READONLY_TAIL_CACHE[str(symbol).upper()] = (now, last, kind, stored, covers_from)
+    except Exception as exc:  # noqa: BLE001 - a miss next time is harmless
+        logger.debug("_readonly_cache_put(%s) failed: %s", symbol, exc)
+
+
+def _readonly_cache_get(
+    symbol: str, lookback_days: int, db_last_bar: Optional[pd.Timestamp]
+) -> Optional[Tuple[str, pd.DataFrame]]:
+    """``(kind, frame copy)`` for *symbol* while the entry is fresh, the DB's
+    last stored bar is the one it was fetched against, and (kind ``whole``) it
+    covers the trailing *lookback_days* window. Else None. Never raises."""
+    sym = str(symbol).upper()
+    try:
+        last = pd.Timestamp(db_last_bar).strftime("%Y-%m-%d") if db_last_bar is not None else None
+        with _READONLY_TAIL_CACHE_LOCK:
+            entry = _READONLY_TAIL_CACHE.get(sym)
+            if entry is None:
+                return None
+            ts, entry_last, kind, frame, covers_from = entry
+            if not _fallback_cache_entry_fresh(ts, _fallback_cache_clock()) or entry_last != last:
+                _READONLY_TAIL_CACHE.pop(sym, None)
+                return None
+            if kind == "whole" and (covers_from is None
+                                    or covers_from > _bars_lookback_cutoff(int(lookback_days))):
+                return None
+            return kind, _copy_bars_frame(frame)
+    except Exception as exc:  # noqa: BLE001 - a miss
+        logger.debug("_readonly_cache_get(%s) failed: %s", symbol, exc)
         return None
 
 

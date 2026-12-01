@@ -525,12 +525,11 @@ class TestSyntheticDataNeverWritesSharedState:
             )
 
     def test_live_engine_fallback_to_synthetic_refuses(self, monkeypatch):
-        import data_engine
-
         def _unavailable(*a, **k):
             raise RuntimeError("no live engine")
 
-        monkeypatch.setattr(data_engine, "DataEngine", _unavailable)
+        # FMP PR 4: the live engine is the FMP bar store adapter.
+        monkeypatch.setattr(train_lgbm, "_StoreBarsDataEngine", _unavailable)
         monkeypatch.setattr(train_lgbm, "build_training_panel",
                             lambda *a, **k: pytest.fail("trained on synthetic data"))
         with pytest.raises(ValueError, match="SYNTHETIC"):
