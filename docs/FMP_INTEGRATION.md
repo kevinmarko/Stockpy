@@ -1292,7 +1292,7 @@ refresh), so the window restarts from each refresh and survives a restart.
 Consumers of today's bar see a close up to 3 hours old intraday (it was up to 1 hour); the final bar after 16:30 ET is
 unchanged. Tests: `tests/test_spread_refresh_intraday_bar_refresh.py`.
 
-## 19. Advisory live quotes only for symbols we might trade (2026-12-01)
+## 23. Advisory live quotes only for symbols we might trade (2026-12-01)
 
 The advisory step called `/quote` for every universe symbol each cycle (about 146 of ~300 `/quote` calls per hourly
 cycle on a ~235-symbol universe; FMP has no multi-symbol quote on this plan). With
