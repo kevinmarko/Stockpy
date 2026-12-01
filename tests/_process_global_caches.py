@@ -104,6 +104,12 @@ RESETTABLE: Tuple[ProcessCache, ...] = (
     # (symbol, ET date), not by the stubbed seams a test installs.
     ProcessCache("execution.paper_liquidity", "_CACHE", "container", None),
     ProcessCache("execution.paper_liquidity", "_KEY_LOCKS", "container", None),
+    # FMP-outage Yahoo fallback (2026-12-01): the 60 s per-symbol quote memo is
+    # keyed by symbol only (not the patched Yahoo seam), the per-cycle fetch
+    # counts by owner id, and the refusal tally by reason code.
+    ProcessCache("execution.fmp_paper_broker", "_YAHOO_OUTAGE_MEMO", "container", None),
+    ProcessCache("execution.fmp_paper_broker", "_YAHOO_OUTAGE_FETCHES", "container", None),
+    ProcessCache("execution.fmp_paper_broker", "_YAHOO_OUTAGE_REJECTS", "container", None),
 )
 
 RESETTABLE_NAMES = frozenset(c.name for c in RESETTABLE)

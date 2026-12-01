@@ -759,6 +759,8 @@ ALLOWED_KEYS: tuple[str, ...] = (
     "PAPER_FILL_MAX_QUOTE_AGE_SECONDS",
     "PAPER_FILL_STALE_QUOTE_FALLBACK_ENABLED",  # bool — opt-in yfinance fallback for a stale FMP paper-fill quote (2026-11-16)
     "PAPER_FILL_STALE_QUOTE_BOOK_FALLBACK_ENABLED",  # bool — price a stale-quote paper order at the cycle quote book's fresh bid/ask (2026-11-25)
+    "PAPER_FILL_FMP_OUTAGE_YAHOO_FALLBACK_ENABLED",  # bool — regular-hours paper fills at Yahoo's last trade while FMP is unavailable (2026-12-01)
+    "PAPER_FILL_FMP_OUTAGE_YAHOO_MAX_FETCHES_PER_CYCLE",  # int — cap on that fallback's Yahoo fetches per cycle (2026-12-01)
     "PAPER_EXT_MAX_SPREAD_BPS",  # float — extended-hours paper fills skip quotes wider than this (bps over the mid)
     "PAPER_EXT_LIMIT_BUFFER_BPS",  # float — extended-hours paper LIMIT price buffer beyond the ask/bid (bps)
     "PAPER_EXT_EXIT_LIMIT_BUFFER_BPS",  # float — wider extended-hours paper buffer below the bid for exits (bps)

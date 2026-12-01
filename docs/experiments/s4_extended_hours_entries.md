@@ -319,3 +319,11 @@ from activation, and this file's power math assumes that.
   legs use no capital, so concurrency does not change the entry rate; the planned n, alpha, read points and hard
   stops above are unchanged. S4 needs 80 extended-session entries and will likely run to its hard stop. S4 is
   report-only, so it never adopts anything, but a frozen S5 ADOPT defers while S4 is unsettled (see the S5 note).
+- 2026-12-01: **note only, no change for S4.** Regular-hours paper fills may now be priced at Yahoo's latest
+  1-minute trade when FMP's `/quote` is unavailable (`fmp-outage-yahoo-fills`; tagged `quote_source:
+  "yahoo_fmp_unavailable"`). Extended-hours (pre/post) fills, which S4 studies, stay FMP-only: they price off
+  the cycle's FMP `/aftermarket-quote` book and never use the Yahoo fallback (pinned by
+  `tests/test_fmp_paper_broker_fmp_outage_yahoo_fallback.py`). While FMP is down, extended-session entries are
+  rejected, a gap shared by both arms. Regular-session comparison entries may be Yahoo-priced; reads ALSO
+  report a by-closed-trade read excluding trades with any Yahoo-priced leg. Unchanged: S4's arms, metric, read
+  point and decision rule. Nothing above is edited by this note.
