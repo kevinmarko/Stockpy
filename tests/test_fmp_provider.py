@@ -445,14 +445,16 @@ class TestGetFundamentals:
              }]), \
              patch("data.fmp_client.income_statement_ttm", return_value=[{"epsDiluted": 10.0}]), \
              patch("data.fmp_client.dividends", return_value=[]), \
-             patch("data.fmp_client.shares_float", return_value=[{"outstandingShares": 100_000.0}]), \
+             patch("data.fmp_client.shares_float", return_value=[{"outstandingShares": 100_000.0}]) as sf, \
              patch("data.fmp_client.historical_eod", side_effect=_raise):
             result = provider.get_fundamentals("AAPL")
+
+        sf.assert_not_called()  # FMP PR 6: /shares-float is no longer requested
 
         assert math.isnan(result["returnOnEquity"])  # the failed endpoint
         assert result["currentPrice"] == pytest.approx(150.0)  # unaffected sibling
         assert result["debtToEquity"] == pytest.approx(150.0)  # unaffected sibling
-        assert result["sharesOutstanding"] == pytest.approx(100_000.0)
+        assert math.isnan(result["sharesOutstanding"])  # unread, so not fetched (FMP PR 6)
         assert math.isnan(result["beta"])  # historical_eod failed -> beta NaN
 
     def test_end_to_end_delegates_to_map_fundamentals_correctly(self):
@@ -483,9 +485,10 @@ class TestGetFundamentals:
              patch("data.fmp_client.ratios_ttm", return_value=ratios_payload), \
              patch("data.fmp_client.income_statement_ttm", return_value=income_payload) as ttm, \
              patch("data.fmp_client.dividends", return_value=[]), \
-             patch("data.fmp_client.shares_float", return_value=shares_payload), \
+             patch("data.fmp_client.shares_float", return_value=shares_payload) as sf, \
              patch.object(provider, "_compute_beta", return_value=1.1):
             result = provider.get_fundamentals("AAPL")
+        sf.assert_not_called()  # FMP PR 6: /shares-float is no longer requested
         # income-statement-ttm is not on this plan (fmp_client.NOT_IN_PLAN_PATHS):
         # never requested; trailing EPS comes from ratios-ttm instead.
         ttm.assert_not_called()
@@ -495,7 +498,7 @@ class TestGetFundamentals:
             "AAPL",
             quote=quote_payload, profile=profile_payload,
             key_metrics_ttm=km_payload, ratios_ttm=ratios_payload,
-            income_statement_ttm=income_payload, shares_float=shares_payload,
+            income_statement_ttm=income_payload,
             dividends=[], beta=1.1,
         )
         # Pop the pandas Series before a dict == comparison (Series equality

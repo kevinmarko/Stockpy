@@ -1665,7 +1665,7 @@ class Settings(BaseSettings):
         description="In-process NEGATIVE (empty) fundamentals cache TTL in seconds (default 15 min).",
     )
     # TTL for the slow-moving FMP fundamentals endpoints (/profile,
-    # /shares-float, /dividends), cached separately (memory + disk) by
+    # /dividends, TTM ratios), cached separately (memory + disk) by
     # data/market_data.py::FMPProvider so a quote/TTM refresh does not refetch
     # them. Each symbol's TTL gets the same deterministic -50%..0 jitter as
     # FUNDAMENTALS_CACHE_TTL_SECONDS. 0 disables the static cache.
@@ -1674,7 +1674,7 @@ class Settings(BaseSettings):
         ge=0,
         description=(
             "Cache TTL in seconds for the slow-moving FMP fundamentals endpoints "
-            "(profile, shares-float, key-metrics-ttm, ratios-ttm; cached ratios-ttm price "
+            "(profile, key-metrics-ttm, ratios-ttm; cached ratios-ttm price "
             "ratios follow the fresh quote; dividends use FMP_DIVIDENDS_STATIC_TTL_SECONDS); "
             "default 24 h. 0 disables the static cache (memory and disk) for all of them, "
             "dividends included: every call fetches from FMP."

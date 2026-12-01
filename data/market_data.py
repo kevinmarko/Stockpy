@@ -1276,7 +1276,7 @@ class FMPProvider(MarketDataProvider):
     @staticmethod
     def _static_payload_is_cacheable(endpoint: str, payload: Any) -> bool:
         """An empty /dividends list is a real answer ("no dividends"); an
-        empty profile / shares-float payload may be a transient vendor glitch
+        empty profile payload may be a transient vendor glitch
         and is refetched next time rather than pinned for a day."""
         if payload is None:
             return False
@@ -1867,7 +1867,10 @@ class FMPProvider(MarketDataProvider):
             # netIncomePerShareTTM instead (data/fmp_fundamentals.py).
             income_statement_ttm = None
             dividends, _ = self._static_payload(symbol, "dividends", fmp_client.dividends)
-            shares_float, _ = self._static_payload(symbol, "shares_float", fmp_client.shares_float)
+            # /shares-float is no longer requested (FMP PR 6): its only product,
+            # ``sharesOutstanding``, is read by nothing on the FMP path (the one
+            # reader, processing_engine's short-interest proxy, needs
+            # sharesShort fields no provider maps). map_fundamentals gives NaN.
 
             # An FMP outage (every per-symbol fetch raised FMPUnavailable)
             # still maps to a non-empty dict (shortName, sector 'N/A', NaN
@@ -1896,7 +1899,6 @@ class FMPProvider(MarketDataProvider):
                 key_metrics_ttm=key_metrics_ttm,
                 ratios_ttm=ratios_ttm,
                 income_statement_ttm=income_statement_ttm,
-                shares_float=shares_float,
                 dividends=dividends,
                 beta=beta,
             )
@@ -2272,12 +2274,12 @@ def _fund_disk_clear() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Slow-moving FMP endpoints cache (profile / shares-float / dividends)
+# Slow-moving FMP endpoints cache (profile / dividends / TTM ratios)
 # ---------------------------------------------------------------------------
 #
-# FMPProvider.get_fundamentals makes seven FMP calls per symbol. Three of them
-# change on a quarterly-or-slower clock (company profile, share counts,
-# dividend history) and are cached per (symbol, endpoint) for
+# FMPProvider.get_fundamentals makes six FMP calls per symbol (shares-float was
+# dropped in FMP PR 6). Two of them change on a quarterly-or-slower clock
+# (company profile, dividend history) and are cached per (symbol, endpoint) for
 # FUNDAMENTALS_STATIC_TTL_SECONDS (default 24 h; dividends use
 # FMP_DIVIDENDS_STATIC_TTL_SECONDS, default 7 days; same per-symbol jitter), in
 # memory on the FMPProvider instance and here on disk (raw FMP JSON, one file
@@ -2287,7 +2289,7 @@ def _fund_disk_clear() -> None:
 # FMP PR 4: key-metrics-ttm and ratios-ttm (filing-driven) are cached the same
 # way; ratios-ttm's price ratios follow the fresh quote (_refresh_cached_ratios).
 
-_FMP_STATIC_ENDPOINTS: Tuple[str, ...] = ("profile", "shares_float", "dividends",
+_FMP_STATIC_ENDPOINTS: Tuple[str, ...] = ("profile", "dividends",
                                           "key_metrics_ttm", "ratios_ttm")
 
 
