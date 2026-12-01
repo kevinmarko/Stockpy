@@ -402,8 +402,15 @@ class FMPNewsSource(SentimentSource):
 
             window = get_news_store().ensure_fresh(
                 symbol, since, now=now, deadline_exceeded=self.deadline_exceeded,
+                require_through=until,
             )
-            if window.reached is None:
+            # [window.reached, window.complete_through] is complete in what the
+            # store served; the contract here is [reached, until].
+            if (
+                window.reached is None
+                or window.complete_through is None
+                or window.complete_through.timestamp() < int(until.timestamp())
+            ):
                 reached: Optional[datetime] = None
             elif window.reached <= since:
                 reached = requested_since

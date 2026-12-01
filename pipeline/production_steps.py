@@ -41,7 +41,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import numpy as np
 import pandas as pd
-from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Tuple
 
 from pipeline.base import PipelineStep
 from pipeline.context import RunContext
@@ -2923,7 +2923,51 @@ def _apply_fmp_analyst(dashboard_df: pd.DataFrame, deadline: Optional[float] = N
             dashboard_df[col] = float('nan')
 
 
-def _earnings_refetch_hours(store: Any, symbol: str, as_of: str, refresh_hours: float) -> float:
+#: Hours of headroom kept below the paper earnings blackout's freshness limit
+#: (``execution/paper_entry_rules.py::EARNINGS_MAX_FETCH_AGE_HOURS``, 72 h)
+#: across a closed period: a row must be at most 72 - 12 = 60 h old when the
+#: next automatic cycle can run, so that cycle's BUYs read it as fresh even if
+#: its own earnings refetch runs late or out of budget.
+_EARNINGS_GAP_MARGIN_HOURS = 12.0
+
+#: A closed period shorter than this (the weekday 20:00 -> 04:00 ET night,
+#: 8 h) needs no special rule: the stale interval (<= 48 h) plus a night stays
+#: well under the limit.
+_EARNINGS_LONG_GAP_HOURS = 12.0
+
+
+def _next_automatic_window_open(now_utc: datetime) -> Tuple[datetime, datetime]:
+    """``(end of the current automatic window, start of the next one)`` in UTC.
+
+    The daemon's automatic cycles run in the 04:00-20:00 ET weekday window
+    (``shared.market_hours.is_automatic_run_gated``, which has no holiday
+    calendar: the daemon also runs on market holidays, so the next window is
+    the next weekday, not the next NYSE session). Outside a window the "end"
+    is ``now_utc`` itself."""
+    from zoneinfo import ZoneInfo
+
+    et = ZoneInfo("America/New_York")
+    now_et = now_utc.astimezone(et)
+    in_window = now_et.weekday() < 5 and 4 <= now_et.hour < 20
+    end = (
+        now_et.replace(hour=20, minute=0, second=0, microsecond=0) if in_window else now_et
+    )
+    day = now_et.date()
+    if not (now_et.weekday() < 5 and now_et.hour < 4):
+        day = day + timedelta(days=1)
+    while day.weekday() >= 5:
+        day = day + timedelta(days=1)
+    nxt = datetime(day.year, day.month, day.day, 4, 0, tzinfo=et)
+    return end.astimezone(timezone.utc), nxt.astimezone(timezone.utc)
+
+
+def _earnings_refetch_hours(
+    store: Any,
+    symbol: str,
+    as_of: str,
+    refresh_hours: float,
+    now_utc: Optional[datetime] = None,
+) -> float:
     """How old (hours) ``symbol``'s stored FMP earnings rows may get before
     :func:`_apply_fmp_earnings` fetches them again (FMP PR 3).
 
@@ -2932,9 +2976,15 @@ def _earnings_refetch_hours(store: Any, symbol: str, as_of: str, refresh_hours: 
       date can still move, and the reported actual lands after the report.
     * Otherwise ``FMP_EARNINGS_STALE_HOURS`` (FMP can reschedule a date) times
       a fixed per-symbol factor in [0.75, 1.0], so a universe fetched in one
-      cycle does not come due in one cycle. Never longer than the setting,
-      which is capped at 48 h because the paper earnings blackout reads a row
-      older than 72 h as unavailable.
+      cycle does not come due in one cycle. Never longer than the setting
+      (at most 48 h).
+    * Before a long closed period (a weekend; a run outside the window): the
+      row must be at most ``72 - 12 = 60`` h old when the next automatic window
+      opens (the paper earnings blackout reads a row older than
+      ``EARNINGS_MAX_FETCH_AGE_HOURS`` = 72 h as unavailable), so once a fetch
+      now would satisfy that (from 16:00 ET on a Friday), the allowed age is
+      ``60 - hours until that window opens``. A row fetched then needs no second
+      fetch before the weekend: its age plus the hours left stays 60 or less.
 
     A failed read of the stored rows uses ``refresh_hours`` (the old cadence:
     refetching more often is the safe side). Never raises."""
@@ -2952,17 +3002,35 @@ def _earnings_refetch_hours(store: Any, symbol: str, as_of: str, refresh_hours: 
         stale_hours = refresh_hours
     frac = zlib.crc32(str(symbol).upper().encode("utf-8")) / float(0xFFFFFFFF)
     stale = stale_hours * (0.75 + 0.25 * frac)
+
+    # Long closed period ahead: bound the age at the next window's open.
+    try:
+        from execution.paper_entry_rules import EARNINGS_MAX_FETCH_AGE_HOURS
+
+        now = now_utc if now_utc is not None else datetime.now(timezone.utc)
+        if now.tzinfo is None:
+            now = now.replace(tzinfo=timezone.utc)
+        window_end, next_open = _next_automatic_window_open(now)
+        gap_h = (next_open - window_end).total_seconds() / 3600.0
+        if gap_h > _EARNINGS_LONG_GAP_HOURS:
+            budget = float(EARNINGS_MAX_FETCH_AGE_HOURS) - _EARNINGS_GAP_MARGIN_HOURS
+            hours_to_open = (next_open - now).total_seconds() / 3600.0
+            if hours_to_open <= budget:
+                stale = min(stale, budget - hours_to_open)
+    except Exception:  # noqa: BLE001 - the plain stale interval still applies
+        pass
+
     try:
         today = datetime.strptime(str(as_of)[:10], "%Y-%m-%d").date()
         lower = (today - timedelta(days=near_days + 1)).isoformat()
         rows = store.get_earnings_events(symbol, after=lower, limit=1)
     except Exception:  # noqa: BLE001 - refetch on the old cadence
-        return float(refresh_hours)
+        return float(min(refresh_hours, stale))
     if rows:
         try:
             event = datetime.strptime(str(rows[0].get("event_date"))[:10], "%Y-%m-%d").date()
         except (TypeError, ValueError):
-            return float(refresh_hours)
+            return float(min(refresh_hours, stale))
         if abs((event - today).days) <= near_days:
             return float(min(refresh_hours, stale))
     return float(stale)
@@ -3061,7 +3129,7 @@ def _apply_fmp_earnings(dashboard_df: pd.DataFrame, deadline: Optional[float] = 
             # the actual lands after the report) every FMP_EARNINGS_REFRESH_HOURS,
             # otherwise every FMP_EARNINGS_STALE_HOURS (jittered).
             fresh_enough = age_hours is not None and 0.0 <= age_hours < _earnings_refetch_hours(
-                store, sym, as_of, refresh_hours,
+                store, sym, as_of, refresh_hours, datetime.now(timezone.utc),
             )
 
             if not fresh_enough and not budget_exhausted:

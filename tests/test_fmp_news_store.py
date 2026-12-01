@@ -402,8 +402,9 @@ class TestConsumersShareTheStore:
     SYMBOLS = ["AAPL", "MSFT", "NVDA", "AMZN", "META", "GOOG"]
 
     def _cycle(self, now: datetime) -> None:
-        """One cycle's two consumers on 4 threads each, interleaved (the
-        sentiment ingestion and the news catalyst pre_compute)."""
+        """One cycle's two consumers in NewsCatalystSignal.pre_compute's order:
+        the sentiment ingestion (FMPNewsSource, 4 threads) first, then the news
+        catalyst's headline fetch (4 threads)."""
         import data.sentiment_sources as ss
         import signals.news_catalyst as nc
 
@@ -413,11 +414,10 @@ class TestConsumersShareTheStore:
         def _n2(sym):
             return ss.FMPNewsSource().fetch_range(sym, now - timedelta(days=7), now)
 
-        with ThreadPoolExecutor(max_workers=8) as pool:
-            futs = [pool.submit(_n2, s) for s in self.SYMBOLS]
-            futs += [pool.submit(_n1, s) for s in self.SYMBOLS]
-            for f in futs:
-                f.result()
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            list(pool.map(_n2, self.SYMBOLS))
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            list(pool.map(_n1, self.SYMBOLS))
 
     def test_warm_cycle_sends_at_most_one_small_call_per_symbol(self, feed):
         real_now = datetime.now(timezone.utc).replace(microsecond=0)
@@ -509,3 +509,293 @@ class TestStorePlumbing:
         bad.write_bytes(b"this is not sqlite" * 100)
         win = _ensure(fns.FMPNewsStore(bad), NOW)
         assert win.available and len(win.articles) > 0
+
+
+# ---------------------------------------------------------------------------
+# Review round (2026-12-01): regression tests per finding
+# ---------------------------------------------------------------------------
+
+
+class TestReviewRoundReadAndWriteFailures:
+    """Items 1 and 2: a failed read never becomes "complete, no news"; a failed
+    write still serves the stored window plus this call's walk."""
+
+    def test_recent_mode_with_an_unreadable_window_is_unavailable(self, feed, monkeypatch):
+        _seed(feed)
+        store = fns.FMPNewsStore()
+        _ensure(store, NOW)
+        monkeypatch.setattr(store, "_read_rows", lambda *a, **k: None)
+        win = _ensure(store, NOW + timedelta(seconds=30))
+        assert win.mode == "failed"
+        assert win.available is False and win.reached is None and win.complete is False
+        assert win.articles == [] and win.covered_from is None
+
+    def test_incremental_read_failure_serves_the_walk_with_walk_based_reached(self, feed, monkeypatch):
+        _seed(feed)
+        store = fns.FMPNewsStore()
+        _ensure(store, NOW)
+        later = NOW + timedelta(hours=1)
+        feed.add("AAPL", later - timedelta(minutes=10), 100)
+        monkeypatch.setattr(store, "_read_rows", lambda *a, **k: None)
+        win = _ensure(store, later)
+        assert win.available is True
+        assert win.complete is False and win.covered_from is None  # no coverage with an unread window
+        served = {a["headline"] for a in win.articles}
+        assert "AAPL headline 100" in served
+        oldest = min(a["datetime"] for a in win.articles)
+        assert win.reached == datetime.fromtimestamp(oldest, tz=timezone.utc)  # not the stored coverage
+        assert win.reached > store.coverage("AAPL")[0]
+
+    def test_sentiment_source_never_claims_coverage_over_an_unread_window(self, feed, monkeypatch):
+        import data.sentiment_sources as ss
+
+        real_now = datetime.now(timezone.utc).replace(microsecond=0)
+        _seed(feed, "AAPL", count=10, until=real_now)
+        since = real_now - timedelta(days=7)
+        ss.FMPNewsSource().fetch_range("AAPL", since, real_now)  # fills the store
+        monkeypatch.setattr(fns.FMPNewsStore, "_read_rows", lambda *a, **k: None)
+        docs, reached = ss.FMPNewsSource().fetch_range("AAPL", since, real_now)
+        assert reached != since  # the stored part was not read: not "whole range"
+
+    def test_write_failure_in_incremental_mode_keeps_the_stored_window(self, feed, monkeypatch):
+        _seed(feed)
+        store = fns.FMPNewsStore()
+        before = _ensure(store, NOW).articles
+        later = NOW + timedelta(hours=1)
+        feed.add("AAPL", later - timedelta(minutes=10), 100)
+        monkeypatch.setattr(store, "_store_best_effort", lambda *a, **k: False)
+        win = _ensure(store, later)
+        headlines = [a["headline"] for a in win.articles]
+        assert headlines[0] == "AAPL headline 100"
+        # Merged with the stored window and deduped (the walk's page also held
+        # stored articles); nothing older than the window is served.
+        assert headlines[1:] == [
+            a["headline"] for a in before if a["datetime"] >= (later - timedelta(days=7)).timestamp()
+        ]
+        assert win.available is True
+        assert win.complete is False  # nothing persisted
+        assert store.coverage("AAPL")[1] == NOW  # not advanced
+        assert win.reached == store.coverage("AAPL")[0]  # the stored part was read
+
+    def test_write_and_read_failure_serves_the_walk_only_and_not_complete(self, feed, monkeypatch):
+        _seed(feed)
+        store = fns.FMPNewsStore()
+        _ensure(store, NOW)
+        later = NOW + timedelta(hours=1)
+        feed.add("AAPL", later - timedelta(minutes=10), 100)
+        monkeypatch.setattr(store, "_store_best_effort", lambda *a, **k: False)
+        monkeypatch.setattr(store, "_read_rows", lambda *a, **k: None)
+        win = _ensure(store, later)
+        assert win.complete is False
+        assert win.articles and win.articles[0]["headline"] == "AAPL headline 100"
+        assert win.reached is None or win.reached > store.coverage("AAPL")[0]
+
+
+class TestReviewRoundEtDates:
+    """Item 3: ``from`` is the US/Eastern date of the window start, so the
+    oldest ET evening hours a 19:00-20:00 ET cycle covers are requested."""
+
+    def test_full_walk_from_is_the_et_date_and_the_evening_article_is_served(self, feed):
+        now = datetime(2026, 12, 1, 0, 30, tzinfo=timezone.utc)  # 19:30 ET Nov 30
+        lb = now - timedelta(days=7)  # 19:30 ET Nov 23 = Nov 24 00:30 UTC
+        feed.add("AAPL", lb + timedelta(hours=1), 1)  # 20:30 ET Nov 23: inside the window
+        feed.add("AAPL", now - timedelta(hours=1), 2)
+        win = fns.FMPNewsStore().ensure_fresh("AAPL", lb, now=now)
+        assert feed.calls[0]["from"] == "2026-11-23"  # ET date, not the UTC 2026-11-24
+        assert {a["headline"] for a in win.articles} == {"AAPL headline 1", "AAPL headline 2"}
+
+    def test_incremental_from_is_the_et_date_of_coverage_end_minus_a_day(self, feed):
+        now = datetime(2026, 12, 1, 0, 30, tzinfo=timezone.utc)
+        _seed(feed, until=now)
+        store = fns.FMPNewsStore()
+        store.ensure_fresh("AAPL", now - timedelta(days=7), now=now)
+        feed.calls.clear()
+        store.ensure_fresh("AAPL", now - timedelta(days=7), now=now + timedelta(hours=1))
+        assert feed.calls[0]["from"] == "2026-11-29"  # ET date of (Nov 30 19:30 ET - 1 day)
+
+
+class TestReviewRoundRecentContract:
+    """Item 4: [reached, complete_through] is what is complete; "recent" ends at
+    covered_to, and a caller needing completeness through a later instant
+    (FMPNewsSource) gets the newest gap instead."""
+
+    def test_recent_reports_completeness_only_up_to_covered_to(self, feed):
+        _seed(feed)
+        store = fns.FMPNewsStore()
+        _ensure(store, NOW)
+        win = _ensure(store, NOW + timedelta(seconds=60))
+        assert win.mode == "recent"
+        assert win.complete_through == NOW  # not the call's now
+
+    def test_require_through_past_coverage_fetches_the_newest_gap(self, feed):
+        _seed(feed)
+        store = fns.FMPNewsStore()
+        _ensure(store, NOW)
+        feed.calls.clear()
+        later = NOW + timedelta(seconds=60)
+        win = _ensure(store, later, require_through=later)
+        assert [c["limit"] for c in feed.calls] == [20]
+        assert win.complete_through == later
+
+    def test_news_catalyst_first_then_sentiment_source_costs_one_small_request(self, feed):
+        import data.sentiment_sources as ss
+        import signals.news_catalyst as nc
+
+        real_now = datetime.now(timezone.utc).replace(microsecond=0)
+        _seed(feed, "AAPL", count=10, until=real_now)
+        nc._fetch_company_headlines_window("AAPL", 7, now_utc=real_now - timedelta(seconds=30))
+        feed.calls.clear()
+        docs, reached = ss.FMPNewsSource().fetch_range("AAPL", real_now - timedelta(days=7), real_now)
+        assert [c["limit"] for c in feed.calls] == [20]  # honest: not served as recent
+        assert reached == real_now - timedelta(days=7)
+
+
+class TestReviewRoundOrdering:
+    """Item 5: partial coverage only from walks whose pages were all
+    newest-first and in order across page boundaries."""
+
+    def test_capped_walk_out_of_order_records_nothing(self, feed, monkeypatch):
+        monkeypatch.setattr(settings, "FMP_NEWS_PAGE_LIMIT", 5)
+        monkeypatch.setattr(settings, "FMP_NEWS_MAX_PAGES", 2)
+        _seed(feed, count=30)
+        feed.oldest_first = True
+        store = fns.FMPNewsStore()
+        win = _ensure(store, NOW)
+        assert store.coverage("AAPL") is None
+        assert win.reached is None and win.complete is False
+
+    def test_order_broken_across_a_page_boundary_records_nothing(self, feed, monkeypatch):
+        monkeypatch.setattr(settings, "FMP_NEWS_PAGE_LIMIT", 3)
+        monkeypatch.setattr(settings, "FMP_NEWS_MAX_PAGES", 2)
+        pages = [
+            [_art("AAPL", NOW - timedelta(hours=h), h) for h in (10, 11, 12)],  # newest-first
+            [_art("AAPL", NOW - timedelta(hours=h), h) for h in (1, 2, 3)],  # newer than page 0's last
+        ]
+        monkeypatch.setattr("data.fmp_client.stock_news", lambda *a, page=0, **k: pages[page])
+        store = fns.FMPNewsStore()
+        win = _ensure(store, NOW)
+        assert store.coverage("AAPL") is None and win.reached is None
+
+    def test_cut_out_of_order_walk_claims_nothing(self, feed, monkeypatch):
+        monkeypatch.setattr(settings, "FMP_NEWS_PAGE_LIMIT", 5)
+        _seed(feed, count=12)
+        feed.oldest_first = True
+        feed.fail = lambda call: call["page"] == 1
+        win = _ensure(fns.FMPNewsStore(), NOW)
+        assert win.reached is None and len(win.articles) == 5
+
+
+class TestReviewRoundServeCap:
+    """Item 6: never more than FMP_NEWS_PAGE_LIMIT x FMP_NEWS_MAX_PAGES articles,
+    the newest -- what a full fetch returns."""
+
+    def test_incremental_equals_full_fetch_under_a_small_page_cap(self, feed, monkeypatch, tmp_path):
+        monkeypatch.setattr(settings, "FMP_NEWS_PAGE_LIMIT", 3)
+        monkeypatch.setattr(settings, "FMP_NEWS_MAX_PAGES", 2)
+        monkeypatch.setattr(settings, "FMP_NEWS_INCREMENTAL_PAGE_LIMIT", 2)
+        _seed(feed, count=8, step=timedelta(minutes=10))
+        store = fns.FMPNewsStore()
+        now = NOW
+        first = _ensure(store, now)
+        assert len(first.articles) == 6
+        for cycle in range(1, 5):
+            now = now + timedelta(minutes=10)
+            feed.add("AAPL", now - timedelta(minutes=1), 100 + cycle)
+            feed.calls.clear()
+            incremental = _ensure(store, now)
+            assert [c["limit"] for c in feed.calls] == [2]  # stayed incremental
+            full = _ensure(fns.FMPNewsStore(tmp_path / f"full_{cycle}.db"), now)
+            assert incremental.articles == full.articles
+            assert len(incremental.articles) == 6
+            assert incremental.articles[0]["headline"] == f"AAPL headline {100 + cycle}"
+            # Completeness never claimed below the oldest served article.
+            assert incremental.reached.timestamp() >= incremental.articles[-1]["datetime"]
+
+    def test_served_list_capped_when_the_stored_window_outgrows_a_full_fetch(self, feed, monkeypatch):
+        _seed(feed, count=40, step=timedelta(hours=1))
+        store = fns.FMPNewsStore()
+        _ensure(store, NOW)  # page limit 50: all 40 stored
+        monkeypatch.setattr(settings, "FMP_NEWS_PAGE_LIMIT", 5)
+        monkeypatch.setattr(settings, "FMP_NEWS_MAX_PAGES", 2)
+        win = _ensure(store, NOW + timedelta(seconds=10))
+        assert len(win.articles) == 10
+        assert win.reached.timestamp() == win.articles[-1]["datetime"]
+
+
+class TestReviewRoundLockDeadline:
+    """Item 7: waiting for another thread's fetch of the same symbol respects
+    the caller's deadline."""
+
+    def test_deadline_while_waiting_serves_stored_rows_without_a_claim(self, feed):
+        _seed(feed)
+        store = fns.FMPNewsStore()
+        stored = _ensure(store, NOW).articles
+        lock = fns._symbol_lock("AAPL")
+        lock.acquire()
+        try:
+            feed.calls.clear()
+            win = _ensure(store, NOW + timedelta(hours=1), deadline_exceeded=lambda: True)
+        finally:
+            lock.release()
+        assert win.mode == "lock_timeout"
+        assert feed.calls == []
+        assert win.reached is None and win.complete is False
+        assert win.available is True
+        later_window_start = (NOW + timedelta(hours=1) - timedelta(days=7)).timestamp()
+        assert [a["headline"] for a in win.articles] == [
+            a["headline"] for a in stored if a["datetime"] >= later_window_start
+        ]
+
+    def test_uncontended_lock_never_calls_the_deadline_while_acquiring(self, feed):
+        calls = {"n": 0}
+
+        def _deadline() -> bool:
+            calls["n"] += 1
+            return False
+
+        _seed(feed, count=3)
+        _ensure(fns.FMPNewsStore(), NOW, deadline_exceeded=_deadline)
+        assert calls["n"] == 1  # once, before the one page
+
+
+class TestReviewRoundRetention:
+    """Item 8: callers ask for at most max(NEWS_LOOKBACK_DAYS, 7) days (the
+    sentiment source clamps to NEWS_LOOKBACK_DAYS; the fixed callers read 7),
+    and prune keeps that, so no caller's window is pruned away."""
+
+    def test_short_lookback_setting_does_not_prune_the_seven_day_callers(self, feed, monkeypatch):
+        monkeypatch.setattr(settings, "NEWS_LOOKBACK_DAYS", 3)
+        _seed(feed, count=40, step=timedelta(hours=4))  # ~6.7 days
+        store = fns.FMPNewsStore()
+        seven = _ensure(store, NOW, days=7)
+        _ensure(store, NOW + timedelta(hours=1), days=3)  # a 3-day call prunes
+        feed.calls.clear()
+        again = _ensure(store, NOW + timedelta(hours=2), days=7)
+        assert [c["limit"] for c in feed.calls] == [20]  # still covered: no re-walk
+        assert {a["headline"] for a in seven.articles} <= {a["headline"] for a in again.articles}
+
+    def test_zero_lookback_prunes_nothing(self, feed, monkeypatch):
+        monkeypatch.setattr(settings, "NEWS_LOOKBACK_DAYS", 0)
+        _seed(feed, count=10, step=timedelta(days=5))
+        store = fns.FMPNewsStore()
+        _ensure(store, NOW, days=60)
+        _ensure(store, NOW + timedelta(hours=1), days=1)
+        with sqlite3.connect(str(store.path)) as conn:
+            n = conn.execute("SELECT COUNT(*) FROM news_articles").fetchone()[0]
+        assert n == 10
+
+    def test_sentiment_source_window_never_exceeds_news_lookback(self, feed, monkeypatch):
+        import data.sentiment_sources as ss
+
+        monkeypatch.setattr(settings, "NEWS_LOOKBACK_DAYS", 7)
+        seen = []
+        real = fns.FMPNewsStore.ensure_fresh
+
+        def _spy(self, symbol, window_start, **kw):
+            seen.append(window_start)
+            return real(self, symbol, window_start, **kw)
+
+        monkeypatch.setattr(fns.FMPNewsStore, "ensure_fresh", _spy)
+        now = datetime.now(timezone.utc)
+        ss.FMPNewsSource().fetch_range("AAPL", now - timedelta(days=400), now)
+        assert seen and seen[0] >= now - timedelta(days=7, seconds=5)

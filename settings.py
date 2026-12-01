@@ -2170,9 +2170,14 @@ class Settings(BaseSettings):
             "(FMP can reschedule a date). Jittered per symbol to 0.75-1.0x. At "
             "most 48: the paper earnings blackout and its rule-study arm read a "
             "row last fetched more than 72 h ago as earnings_date_unavailable "
-            "(execution/paper_entry_rules.py::EARNINGS_MAX_FETCH_AGE_HOURS), so "
-            "a longer interval would withhold every BUY. Only consulted when "
-            "FMP_EARNINGS_ENABLED is True."
+            "(execution/paper_entry_rules.py::EARNINGS_MAX_FETCH_AGE_HOURS). "
+            "The interval alone does not cover a weekend (a Thursday fetch "
+            "would be 80-92 h old by Monday 04:00 ET), so before a long closed "
+            "period the earnings feed also refetches any row that would be "
+            "over 60 h old when the next automatic window opens, from the "
+            "first cycle where a fetch would satisfy that (16:00 ET on a "
+            "Friday; the daemon must run a cycle between then and 20:00 ET). "
+            "Only consulted when FMP_EARNINGS_ENABLED is True."
         ),
     )
     FMP_INSIDER_REFRESH_DAYS: int = Field(

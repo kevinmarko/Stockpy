@@ -21,33 +21,45 @@ stored. Then, under a per-symbol lock:
 
 1. **Recent** -- coverage reaches the window and ended less than
    :data:`RECENT_FETCH_SECONDS` ago (the other consumer fetched it this
-   cycle): no request at all.
+   cycle): no request at all. A caller that needs completeness through a later
+   instant (``require_through``, ``FMPNewsSource``) skips this step when the
+   coverage ends before that instant.
 2. **Newest gap** -- coverage reaches the window: one small page
-   (``FMP_NEWS_INCREMENTAL_PAGE_LIMIT``, default 20) with ``from`` = the UTC
-   date of ``covered_to - 1 day``. Paging stops at the first page that is short,
-   or that is newest-first and holds an article already stored *inside* the
-   covered interval (everything older is covered). A walk that pages through
-   ``FMP_NEWS_MAX_PAGES`` without reaching the covered interval falls through to
-   a full walk.
+   (``FMP_NEWS_INCREMENTAL_PAGE_LIMIT``, default 20) with ``from`` = the US/
+   Eastern date of ``covered_to - 1 day``. Paging stops at the first page that is
+   short, or at a page holding an article already stored *inside* the covered
+   interval while every page so far has been newest-first and in order across
+   page boundaries (then everything older is covered). A walk that pages
+   through ``FMP_NEWS_MAX_PAGES`` without getting there falls through to a full
+   walk.
 3. **Full walk** -- no coverage, coverage that does not reach the window, or
    the symbol's safety re-walk is due (``NEWS_HEADLINE_FULL_REFRESH_SECONDS``,
    jittered per symbol to 0.5-1.0x, default weekly, to pick up articles FMP
-   indexes late or edits): ``FMP_NEWS_PAGE_LIMIT`` pages from the window start
-   until a short page. Coverage is recorded only for a walk that completed (a
-   short or empty page), or, for a walk that hit ``FMP_NEWS_MAX_PAGES``, for the
+   indexes late or edits): ``FMP_NEWS_PAGE_LIMIT`` pages from the US/Eastern
+   date of the window start until a short page. Coverage is recorded only for a
+   walk that completed (a short or empty page), or, for a walk that hit
+   ``FMP_NEWS_MAX_PAGES`` with every page newest-first and in order, for the
    part it did walk (``[oldest article reached, now]``, flagged ``capped``; the
    newest-gap step then keeps that bounded window current instead of re-walking
    it every cycle). A walk cut by an FMP error or the caller's deadline records
    nothing new.
 
-Articles older than the retention window (the larger of the request's window
-and ``NEWS_LOOKBACK_DAYS``, plus a day) are pruned locally; the store never
-re-downloads them.
+A call serves at most ``FMP_NEWS_PAGE_LIMIT x FMP_NEWS_MAX_PAGES`` articles, the
+newest -- what one full fetch could return -- so a symbol whose stored window
+grows past that does not hand its consumers more than a full fetch would.
+
+Articles older than the store's retention (``max(NEWS_LOOKBACK_DAYS,``
+:data:`MIN_RETENTION_DAYS` ``)`` days, and never inside the current request's
+window, plus a day) are pruned locally; the store never re-downloads them.
+With ``NEWS_LOOKBACK_DAYS=0`` (no fixed window) nothing is pruned.
 
 Honesty (CONSTRAINT #4 / #6)
 ----------------------------
-* A failed fetch with nothing stored is *unavailable* (``available=False``,
-  ``reached=None``), never "no news".
+* A failed fetch with nothing stored -- or a stored window that cannot be read
+  -- is *unavailable* (``available=False``, ``reached=None``), never "no news".
+* ``reached`` / ``complete_through``: ``[reached, complete_through]`` is
+  complete in what this call served. Coverage is never reported for a window
+  that was not read.
 * Coverage is recorded only where a walk completed (or the capped part above).
 * An article whose ``publishedDate`` does not parse is not stored: it cannot be
   placed in a window or proven to be in the past.
@@ -59,8 +71,10 @@ Honesty (CONSTRAINT #4 / #6)
 Concurrency: the news catalyst's ``pre_compute`` and the sentiment ingestion
 each fan out over 4 threads. A per-symbol in-process lock serialises the two
 consumers on one symbol (the second then finds it recent), and is never held
-across another symbol's request. SQLite runs in WAL mode with a busy timeout;
-every operation opens its own short-lived connection.
+across another symbol's request. A caller with a deadline waits for the lock
+only until its deadline, then gets the stored rows with no coverage claim.
+SQLite runs in WAL mode with a busy timeout; every operation opens its own
+short-lived connection.
 """
 
 from __future__ import annotations
@@ -96,6 +110,16 @@ RECENT_FETCH_SECONDS = 300.0
 
 #: Kept past the retention window when pruning (FMP's ``from`` is date-granular).
 PRUNE_MARGIN = timedelta(days=1)
+
+#: Shortest retention, in days, whatever ``NEWS_LOOKBACK_DAYS`` is: the longest
+#: fixed window a caller asks for (``engine/agent_sentiment.py`` and
+#: ``get_symbol_news_catalyst_details`` read 7 days), so a short
+#: ``NEWS_LOOKBACK_DAYS`` never prunes what those callers read.
+MIN_RETENTION_DAYS = 7
+
+#: How often a caller waiting on another thread's fetch of the same symbol
+#: re-checks its deadline.
+_LOCK_POLL_SECONDS = 0.25
 
 #: Coverage ending this far after ``now`` is corrupt (clock skew) and ignored.
 _FUTURE_SKEW_SECONDS = 300
@@ -181,28 +205,39 @@ def _to_dt(epoch: Optional[int]) -> Optional[datetime]:
     return datetime.fromtimestamp(int(epoch), tz=timezone.utc)
 
 
+def _et_date(moment: datetime) -> str:
+    """US/Eastern calendar date of ``moment`` (FMP's own clock for
+    ``publishedDate``, so its ``from``/``to`` dates are read the same way)."""
+    from data.fmp_client import NEWS_TZ
+
+    return moment.astimezone(NEWS_TZ).date().isoformat()
+
+
 @dataclass
 class NewsWindow:
     """What :meth:`FMPNewsStore.ensure_fresh` served for one symbol.
 
     ``articles``: newest first, each ``{"headline", "datetime" (epoch s, UTC),
-    "url", "source", "_provider": "fmp"}``, published in ``[window_start, now]``.
-    ``available``: False when the store holds no coverage for the symbol and this
-    call's fetch did not complete -- "unavailable", not "no news".
-    ``reached``: the oldest instant ``c`` such that ``[c, now]`` is complete
-    (stored coverage that is current, else the part a newest-first walk reached
-    this call), or ``None`` when nothing is.
+    "url", "source", "_provider": "fmp"}``, published in ``[window_start, now]``,
+    at most ``FMP_NEWS_PAGE_LIMIT x FMP_NEWS_MAX_PAGES`` of them.
+    ``available``: False when nothing real could be served -- the store holds no
+    coverage for the symbol and this call's fetch did not complete, or the
+    stored window could not be read -- "unavailable", not "no news".
+    ``reached`` / ``complete_through``: ``[reached, complete_through]`` is
+    complete in ``articles`` (both ``None`` when nothing is). ``covered_from``/
+    ``covered_to`` are set only when this call leaves current stored coverage.
     """
 
     symbol: str
     articles: List[Dict[str, Any]] = field(default_factory=list)
     available: bool = False
     reached: Optional[datetime] = None
+    complete_through: Optional[datetime] = None
     covered_from: Optional[datetime] = None
     covered_to: Optional[datetime] = None
     capped: bool = False
-    mode: str = "none"  # recent | incremental | full_walk | failed
-    complete: bool = False  # this call left current coverage of the window
+    mode: str = "none"  # recent | incremental | full_walk | failed | lock_timeout
+    complete: bool = False  # this call left current stored coverage of the window
     requests: int = 0
 
 
@@ -222,6 +257,13 @@ class _Walk:
     complete: bool = False  # ended on its own (short/empty page or reached coverage)
     capped: bool = False  # paged through FMP_NEWS_MAX_PAGES without ending
     cut: bool = False  # an FMP error, a bad payload or the deadline stopped it
+    # Every page newest-first and in order across page boundaries: only then
+    # is "[oldest article reached, now] is complete" true of a partial walk.
+    ordered: bool = True
+
+    def oldest(self) -> Optional[int]:
+        stamps = [a["published"] for a in self.articles]
+        return min(stamps) if stamps else None
 
 
 class FMPNewsStore:
@@ -331,23 +373,28 @@ class FMPNewsStore:
                 conn.execute("ROLLBACK")
                 raise
 
-    def read_window(self, symbol: str, since: datetime, until: datetime) -> List[Dict[str, Any]]:
-        """Stored articles for ``symbol`` published in ``[since, until]``,
-        newest first (see :class:`NewsWindow` for the dict shape). ``[]`` on a
-        read failure (logged)."""
-        sym = str(symbol).strip().upper()
+    def _read_rows(self, symbol: str, since: datetime, until: datetime) -> Optional[List[Dict[str, Any]]]:
+        """Stored articles published in ``[since, until]``, newest first, or
+        ``None`` when the read failed (never ``[]`` for a failure)."""
         try:
             with self._connect() as conn:
                 rows = conn.execute(
                     "SELECT title, published_at_utc, url, site FROM news_articles "
                     "WHERE symbol = ? AND published_at_utc >= ? AND published_at_utc <= ? "
                     "ORDER BY published_at_utc DESC, ident ASC",
-                    (sym, int(since.timestamp()), int(until.timestamp())),
+                    (symbol, int(since.timestamp()), int(until.timestamp())),
                 ).fetchall()
         except sqlite3.Error as exc:
-            logger.warning("FMPNewsStore.read_window(%s) failed: %s", sym, exc)
-            return []
+            logger.warning("FMPNewsStore: window read for %s failed: %s", symbol, exc)
+            return None
         return [_public(title, ts, url, site) for title, ts, url, site in rows]
+
+    def read_window(self, symbol: str, since: datetime, until: datetime) -> List[Dict[str, Any]]:
+        """Stored articles for ``symbol`` published in ``[since, until]``,
+        newest first (see :class:`NewsWindow` for the dict shape). ``[]`` on a
+        read failure (logged); :meth:`ensure_fresh` tells the two apart."""
+        rows = self._read_rows(str(symbol).strip().upper(), since, until)
+        return rows if rows is not None else []
 
     # ------------------------------------------------------------- fetching
     @staticmethod
@@ -398,11 +445,13 @@ class FMPNewsStore:
         stop_on_covered: Optional[Tuple[sqlite3.Connection, int]] = None,
     ) -> _Walk:
         """Page newest-first from page 0. ``stop_on_covered=(conn, covered_to)``
-        also ends the walk at a newest-first page holding an article already
-        stored with a publish time at or before ``covered_to``."""
+        also ends the walk at a page holding an article already stored with a
+        publish time at or before ``covered_to``, provided every page so far was
+        newest-first and in order across page boundaries."""
         from data.fmp_client import FMPUnavailable
 
         walk = _Walk()
+        last_stamp: Optional[int] = None
         for page in range(max(1, int(max_pages))):
             if deadline_exceeded is not None and deadline_exceeded():
                 walk.cut = True
@@ -423,15 +472,17 @@ class FMPNewsStore:
                 return walk
             items = self._parse_page(batch)
             walk.articles.extend(items)
-            if stop_on_covered is not None:
+            stamps = [a["published"] for a in items]
+            if not _page_is_newest_first(stamps) or (
+                last_stamp is not None and stamps and stamps[0] > last_stamp
+            ):
+                walk.ordered = False
+            if stamps:
+                last_stamp = stamps[-1]
+            if stop_on_covered is not None and walk.ordered:
                 conn, covered_to = stop_on_covered
                 inside = [a["ident"] for a in items if a["published"] <= covered_to]
-                stamps = [a["published"] for a in items]
-                if (
-                    inside
-                    and _page_is_newest_first(stamps)
-                    and self._known_covered(conn, symbol, inside)
-                ):
+                if inside and self._known_covered(conn, symbol, inside):
                     walk.complete = True
                     return walk
             if len(batch) < limit:
@@ -447,25 +498,59 @@ class FMPNewsStore:
         *,
         now: Optional[datetime] = None,
         deadline_exceeded: Optional[Callable[[], bool]] = None,
+        require_through: Optional[datetime] = None,
     ) -> NewsWindow:
         """Bring ``symbol``'s stored news up to ``now`` (fetching only what can
         have changed, see the module docstring) and return the stored articles
         published in ``[window_start, now]``. Never raises.
 
         The caller gates on ``FMP_NEWS_ENABLED`` + ``FMP_API_KEY``.
-        ``deadline_exceeded`` is called once before each page request."""
+        ``deadline_exceeded`` is called once before each page request (and, only
+        while another thread holds this symbol's lock, while waiting for it).
+        ``require_through``: the caller needs ``[reached, require_through]``
+        complete, so coverage ending before it is never served as "recent"."""
         sym = str(symbol).strip().upper()
         now = now if now is not None else datetime.now(timezone.utc)
         if now.tzinfo is None:
             now = now.replace(tzinfo=timezone.utc)
         if window_start.tzinfo is None:
             window_start = window_start.replace(tzinfo=timezone.utc)
+        if require_through is not None and require_through.tzinfo is None:
+            require_through = require_through.replace(tzinfo=timezone.utc)
         try:
-            with _symbol_lock(sym):
-                return self._ensure_fresh_locked(sym, window_start, now, deadline_exceeded)
+            lock = _symbol_lock(sym)
+            if not lock.acquire(blocking=False):
+                if deadline_exceeded is None:
+                    lock.acquire()
+                else:
+                    while not lock.acquire(timeout=_LOCK_POLL_SECONDS):
+                        if deadline_exceeded():
+                            return self._serve_stored(sym, window_start, now, mode="lock_timeout")
+            try:
+                return self._ensure_fresh_locked(
+                    sym, window_start, now, deadline_exceeded, require_through,
+                )
+            finally:
+                lock.release()
         except Exception as exc:  # CONSTRAINT #6
             logger.warning("FMPNewsStore.ensure_fresh(%s) failed: %s", sym, exc)
             return NewsWindow(symbol=sym, mode="failed")
+
+    def _serve_stored(self, sym: str, window_start: datetime, now: datetime, *, mode: str) -> NewsWindow:
+        """The stored rows with no fetch and no coverage claim (``reached`` is
+        None): the caller ran out of time waiting for another thread's fetch."""
+        window = NewsWindow(symbol=sym, mode=mode)
+        try:
+            with self._connect() as conn:
+                cov = self._read_coverage(conn, sym)
+        except sqlite3.Error:
+            return window
+        rows = self._read_rows(sym, window_start, now)
+        if rows is None:
+            return window
+        window.articles = rows[: _serve_cap()]
+        window.available = cov is not None
+        return window
 
     def _ensure_fresh_locked(
         self,
@@ -473,12 +558,15 @@ class FMPNewsStore:
         window_start: datetime,
         now: datetime,
         deadline_exceeded: Optional[Callable[[], bool]],
+        require_through: Optional[datetime],
     ) -> NewsWindow:
         from settings import settings
 
         now_ts = int(now.timestamp())
+        ws_ts = int(window_start.timestamp())
         news_days = int(getattr(settings, "NEWS_LOOKBACK_DAYS", 0) or 0)
         retention_start = window_start
+        prune_before: Optional[int] = None
         if news_days > 0:
             # One canonical start for every consumer of NEWS_LOOKBACK_DAYS: the
             # earlier of ``now - days`` (FMPNewsSource's window) and 00:00 US/
@@ -492,8 +580,12 @@ class FMPNewsStore:
                 lb.astimezone(timezone.utc).date(), dt_time(0, 0), tzinfo=NEWS_TZ,
             ).astimezone(timezone.utc)
             retention_start = min(window_start, lb, et_midnight)
+            # A fixed retention (the longest consumer window), never inside
+            # this request's own window.
+            fixed = now - timedelta(days=max(news_days, MIN_RETENTION_DAYS))
+            prune_before = int((min(fixed, retention_start) - PRUNE_MARGIN).timestamp())
         retention_ts = int(retention_start.timestamp())
-        to_date = now.astimezone(timezone.utc).date().isoformat()
+        to_date = now.astimezone(timezone.utc).date().isoformat()  # >= the ET date: never narrower
         page_limit = max(1, int(getattr(settings, "FMP_NEWS_PAGE_LIMIT", 100) or 100))
         inc_limit = max(1, int(getattr(settings, "FMP_NEWS_INCREMENTAL_PAGE_LIMIT", 20) or 20))
         max_pages = max(1, int(getattr(settings, "FMP_NEWS_MAX_PAGES", 10) or 10))
@@ -527,16 +619,19 @@ class FMPNewsStore:
             )
         reaches = cov is not None and (cov.covered_from <= retention_ts or cov.capped)
         usable = cov is not None and reaches and cov.covered_to >= retention_ts and not full_walk_due
+        through_ok = require_through is None or (
+            cov is not None and cov.covered_to >= int(require_through.timestamp())
+        )
 
         window = NewsWindow(symbol=sym)
         walk: Optional[_Walk] = None
         new_cov: Optional[_Coverage] = None
 
-        if usable and now_ts - cov.covered_to < RECENT_FETCH_SECONDS:  # type: ignore[union-attr]
+        if usable and through_ok and now_ts - cov.covered_to < RECENT_FETCH_SECONDS:  # type: ignore[union-attr]
             window.mode = "recent"
         elif usable and db_ok:
             window.mode = "incremental"
-            from_date = (_to_dt(cov.covered_to) - timedelta(days=1)).date().isoformat()  # type: ignore[union-attr,operator]
+            from_date = _et_date(_to_dt(cov.covered_to) - timedelta(days=1))  # type: ignore[union-attr,operator]
             with self._connect() as conn:
                 walk = self._walk(
                     sym, from_date=from_date, to_date=to_date, limit=inc_limit,
@@ -555,71 +650,90 @@ class FMPNewsStore:
                 walk = None
         if window.mode not in ("recent", "incremental"):
             window.mode = "full_walk"
-            from_date = retention_start.astimezone(timezone.utc).date().isoformat()
             walk = self._walk(
-                sym, from_date=from_date, to_date=to_date, limit=page_limit,
+                sym, from_date=_et_date(retention_start), to_date=to_date, limit=page_limit,
                 max_pages=max_pages, deadline_exceeded=deadline_exceeded,
             )
             window.requests += walk.requests
             if walk.complete:
                 new_cov = _Coverage(retention_ts, now_ts, now_ts, False)
-            elif walk.capped:
-                stamps = [a["published"] for a in walk.articles]
-                if stamps:
-                    oldest = max(min(stamps), retention_ts)
-                    new_cov = _Coverage(min(oldest, now_ts), now_ts, now_ts, True)
+            elif walk.capped and walk.ordered and walk.oldest() is not None:
+                oldest = max(int(walk.oldest()), retention_ts)  # type: ignore[arg-type]
+                new_cov = _Coverage(min(oldest, now_ts), now_ts, now_ts, True)
 
+        wrote = False
         if walk is not None and db_ok:
-            prune_before = int((retention_start - PRUNE_MARGIN).timestamp())
-            if new_cov is not None and new_cov.covered_from < prune_before:
+            if new_cov is not None and prune_before is not None and new_cov.covered_from < prune_before:
                 new_cov.covered_from = prune_before  # nothing older is kept
-            if not self._store_best_effort(sym, walk.articles, new_cov, prune_before, now_ts):
-                db_ok = False
-                new_cov = None  # not recorded: claim nothing beyond this walk
-        final_cov = new_cov if new_cov is not None else cov
+            wrote = self._store_best_effort(sym, walk.articles, new_cov, prune_before, now_ts)
 
-        # ---- serve ---------------------------------------------------------
-        if db_ok:
-            articles = self.read_window(sym, window_start, now)
+        # ---- serve: the stored window (plus this call's walk if it could not
+        # be written), or the walk alone if the stored window cannot be read.
+        stored = self._read_rows(sym, window_start, now) if db_ok else None
+        walk_rows: List[Dict[str, Any]] = []
+        if walk is not None:
+            for a in walk.articles:
+                if ws_ts <= a["published"] <= now_ts:
+                    walk_rows.append(_public(a["title"], a["published"], a["url"], a["site"]))
+        if stored is not None:
+            articles = stored if (walk is None or wrote) else _merge(stored, walk_rows)
         else:
-            articles = []
-        if not db_ok and walk is not None:
-            # The store is unusable: serve this call's own (real) walk.
-            lo, hi = int(window_start.timestamp()), now_ts
-            seen = set()
-            rows = []
-            for a in sorted(walk.articles, key=lambda r: (-r["published"], r["ident"])):
-                if lo <= a["published"] <= hi and a["ident"] not in seen:
-                    seen.add(a["ident"])
-                    rows.append(_public(a["title"], a["published"], a["url"], a["site"]))
-            articles = rows
-        window.articles = articles
+            articles = _merge([], walk_rows)
 
-        current = final_cov is not None and (
-            window.mode == "recent" or new_cov is not None
-        )
-        if current:
+        # ---- what is complete in what is served
+        reached: Optional[int] = None
+        through: Optional[int] = None
+        if window.mode == "recent":
+            if stored is not None:
+                reached, through = cov.covered_from, cov.covered_to  # type: ignore[union-attr]
+        elif walk is not None and new_cov is not None:
+            through = now_ts
+            if window.mode == "incremental":
+                # The newest gap joins the old coverage only if that stored
+                # part was read; else just the walk (newest-first) stands.
+                if stored is not None:
+                    reached = cov.covered_from  # type: ignore[union-attr]
+                elif walk.ordered and walk.oldest() is not None:
+                    reached = max(int(walk.oldest()), ws_ts)  # type: ignore[arg-type]
+            else:
+                reached = new_cov.covered_from
+        elif walk is not None and walk.pages_ok > 0 and walk.ordered and walk.oldest() is not None:
+            # Cut part-way: an in-order newest-first stream is complete from the
+            # oldest article it reached up to now (nothing recorded in the store).
+            reached, through = max(int(walk.oldest()), ws_ts), now_ts  # type: ignore[arg-type]
+        if reached is None:
+            through = None
+
+        cap = _serve_cap()
+        if len(articles) > cap:
+            articles = articles[:cap]
+            if reached is not None:
+                # Only the newest ``cap`` are served: claim no further back.
+                reached = max(reached, int(articles[-1]["datetime"]))
+        window.articles = articles
+        if reached is not None:
+            window.reached = _to_dt(reached)
+            window.complete_through = _to_dt(through)
+
+        persisted = new_cov is not None and wrote
+        # Coverage is reported only alongside a window that was actually read.
+        if stored is not None and (window.mode == "recent" or persisted):
+            final = cov if window.mode == "recent" else new_cov
             window.complete = True
-            window.covered_from = _to_dt(final_cov.covered_from)  # type: ignore[union-attr]
-            window.covered_to = _to_dt(final_cov.covered_to)  # type: ignore[union-attr]
-            window.capped = bool(final_cov.capped)  # type: ignore[union-attr]
-            window.reached = window.covered_from
-        elif walk is not None and walk.complete and window.mode == "full_walk":
-            # A complete walk the store could not record still covered it.
-            window.reached = retention_start
-        elif walk is not None and walk.pages_ok > 0:
-            # Cut part-way: a newest-first stream is complete from the oldest
-            # article it reached up to now (nothing is recorded in the store).
-            stamps = [a["published"] for a in walk.articles]
-            window.reached = _to_dt(max(min(stamps), int(window_start.timestamp()))) if stamps else None
-        # Available: the store has coverage for the symbol (current or not) or
-        # this call fetched something real. Otherwise: unavailable, not "no news".
-        window.available = bool(
-            final_cov is not None
-            or (walk is not None and (walk.complete or walk.capped or walk.articles))
-        )
+            window.covered_from = _to_dt(final.covered_from)  # type: ignore[union-attr]
+            window.covered_to = _to_dt(final.covered_to)  # type: ignore[union-attr]
+            window.capped = bool(final.capped)  # type: ignore[union-attr]
+
+        # Available: something real was served -- the stored window was read
+        # and the store covers the symbol (or this call fetched it), or this
+        # call's own walk got through. Otherwise: unavailable, not "no news".
+        walk_got_data = walk is not None and (walk.complete or walk.capped or bool(walk.articles))
+        if stored is not None:
+            window.available = bool(cov is not None or new_cov is not None or walk_got_data)
+        else:
+            window.available = walk_got_data
         if not window.available:
-            window.mode = "failed" if walk is not None else window.mode
+            window.mode = "failed"
         return window
 
     def _store_best_effort(
@@ -648,6 +762,30 @@ class FMPNewsStore:
                 logger.warning("FMPNewsStore: write for %s failed: %s", symbol, exc)
                 return False
         return False  # pragma: no cover
+
+
+def _serve_cap() -> int:
+    """At most what one full fetch can return (``FMP_NEWS_PAGE_LIMIT x
+    FMP_NEWS_MAX_PAGES``), so a consumer never gets more than a full fetch
+    would have handed it."""
+    from settings import settings
+
+    page_limit = max(1, int(getattr(settings, "FMP_NEWS_PAGE_LIMIT", 100) or 100))
+    max_pages = max(1, int(getattr(settings, "FMP_NEWS_MAX_PAGES", 10) or 10))
+    return page_limit * max_pages
+
+
+def _merge(stored: List[Dict[str, Any]], extra: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """``stored`` plus ``extra`` articles it lacks (by identity), newest first."""
+    seen = {article_ident(a.get("url"), a.get("headline"), a.get("datetime")) for a in stored}
+    out = list(stored)
+    for a in extra:
+        ident = article_ident(a.get("url"), a.get("headline"), a.get("datetime"))
+        if ident not in seen:
+            seen.add(ident)
+            out.append(a)
+    out.sort(key=lambda a: (-int(a["datetime"]), article_ident(a.get("url"), a.get("headline"), a.get("datetime"))))
+    return out
 
 
 def _public(title: Any, published: Any, url: Any, site: Any) -> Dict[str, Any]:
