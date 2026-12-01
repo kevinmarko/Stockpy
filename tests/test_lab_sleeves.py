@@ -591,6 +591,7 @@ def test_lab_preview_with_an_unpriced_holding_writes_no_start_of_day(lab, monkey
     assert _lab_sod(lab) is None
 
 
+# ---------------------------------------------------------------------------
 # sw111: missing macro data keeps the macro kill switch on for lab orders
 # ---------------------------------------------------------------------------
 
