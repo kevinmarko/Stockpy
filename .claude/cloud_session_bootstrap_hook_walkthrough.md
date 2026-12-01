@@ -25,7 +25,7 @@ builds them, and does nothing at all on the Mac.
   own default. With the fix, the same 37 pass with the copied `.env`.
 - **`.env.example` already existed** (993 lines, every credential blank, `PAPER_TRADING=true`,
   `ADVISORY_ONLY=true`, `ROBINHOOD_EXECUTION_MODE=off`, `DAEMON_AGENTIC_QUEUE_MODE=off`), so it was
-  kept as is rather than replaced.
+  kept (apart from that one line) rather than replaced.
 - **`requirements-optional.txt` (TensorFlow) stays opt-in**, as in `./setup.sh`: set
   `STOCKPY_CLOUD_INSTALL_OPTIONAL=1` in the environment's variables to install it.
 
