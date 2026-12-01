@@ -2395,6 +2395,54 @@ class PaperAccountStore:
         prices = self._resolve_position_prices(positions)
         return self._position_snapshots(positions, prices)
 
+    def get_open_positions_for_strategies(self, strategy_ids: Iterable[str]) -> List[PositionSnapshot]:
+        """``get_open_positions`` for the open rows of ``strategy_ids`` only:
+        marks just those symbols (the paper-sleeve runners read their legacy
+        rows on the main ledger without marking main_pipeline's whole book;
+        execution/sleeve_ledgers.py). [] when none."""
+        ids = [str(s) for s in strategy_ids]
+        if not ids:
+            return []
+        if self._readonly:
+            try:
+                if not inspect(self.engine).has_table("paper_positions"):
+                    return []
+            except Exception:
+                return []
+        self.last_unpriced_symbols = []
+        with session_scope(self.Session) as session:
+            positions = self._detach_positions(
+                session.query(PaperPosition)
+                .filter(PaperPosition.qty != 0, PaperPosition.strategy_id.in_(ids))
+                .all()
+            )
+        if not positions:
+            return []
+        prices = self._resolve_position_prices(positions)
+        return self._position_snapshots(positions, prices)
+
+    def open_strategy_ids(self) -> List[str]:
+        """Distinct ``strategy_id`` of every open position, from the table
+        only (no quote fetch). Raises on a database error; [] for a read-only
+        store with no table yet."""
+        if self._readonly and not inspect(self.engine).has_table("paper_positions"):
+            return []
+        with session_scope(self.Session) as session:
+            rows = (session.query(PaperPosition.strategy_id)
+                    .filter(PaperPosition.qty != 0).distinct().all())
+        return sorted({str(r[0]) for r in rows if r[0]})
+
+    def open_symbols(self) -> List[str]:
+        """Upper-case symbols of every open position, from the table only (no
+        quote fetch). Raises on a database error; [] for a read-only store
+        with no table yet."""
+        if self._readonly and not inspect(self.engine).has_table("paper_positions"):
+            return []
+        with session_scope(self.Session) as session:
+            rows = (session.query(PaperPosition.symbol)
+                    .filter(PaperPosition.qty != 0).distinct().all())
+        return sorted({str(r[0]).upper().strip() for r in rows if r[0]})
+
     def _position_snapshots(self, positions: List[Any], prices: Dict[str, float]) -> List[PositionSnapshot]:
         """``PositionSnapshot``s for detached ``positions`` marked at ``prices``
         (from ``_resolve_position_prices``, whose result's ``unpriced`` flags

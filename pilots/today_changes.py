@@ -143,7 +143,10 @@ def _src_corporate_actions(since: datetime) -> Tuple[List[Event], Optional[str]]
 
 def _src_partial_fills(since: datetime) -> Tuple[List[Event], Optional[str]]:
     """Partially filled paper orders since ``since``. Reads the MAIN paper
-    ledger only: sleeve, lab and shadow ledgers are not included."""
+    ledger only: the lab and shadow ledgers, and the paper-sleeves ledger
+    (where the paper sleeves trade from PAPER_SLEEVES_LEDGER_SWITCH_DATE;
+    their legacy exits on main are still listed), are not included
+    (disclosed; the Paper Broker screen's sleeves view is PR 3 of the switch)."""
     from sqlalchemy import func, inspect
 
     from data.paper_account_store import PaperOrder, session_scope

@@ -232,7 +232,15 @@ def strategy_report_card_rows() -> List[Dict[str, Any]]:
         
     # 2. Fetch Paper Trades
     try:
-        trades = PaperAccountStore(readonly=True).get_full_closed_trades(limit=5000)
+        main_store = PaperAccountStore(readonly=True)
+        trades = main_store.get_full_closed_trades(limit=5000)
+        # Paper sleeves' trades on the paper-sleeves ledger (from the switch;
+        # execution/paper_sleeves_ledger.py) count toward their buckets too.
+        from execution.paper_sleeves_ledger import sleeves_reader_store
+
+        sl = sleeves_reader_store(main_engine=getattr(main_store, "engine", None))
+        if sl is not None:
+            trades = list(trades) + list(sl.get_full_closed_trades(limit=5000))
     except Exception as e:
         logger.error(f"PaperAccountStore query failed: {e}")
         trades = []

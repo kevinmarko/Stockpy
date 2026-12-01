@@ -9,11 +9,12 @@ account's cash and caps. From the switch date, sleeve entries open only on this
 ledger; sleeve positions already on the main account wind down there (their
 exits keep working); nothing is migrated.
 
-This module is the infrastructure only (PR 1 of 3). The sleeve runners still
-trade the main account until PR 2 routes them here. While
-``PAPER_SLEEVES_LEDGER_SWITCH_DATE`` is unset (its default) every guard below is
-dormant and nothing changes, except that the daemon creates and seeds the
-ledger's database file at start.
+This module is the ledger and its switch (PR 1). The sleeve runners route
+through ``execution/sleeve_ledgers.py`` (PR 2): before the switch everything
+trades the main account as it always did; from
+``PAPER_SLEEVES_LEDGER_SWITCH_DATE`` (default 2026-12-07) sleeve entries open
+here, exits go to the ledger holding the position, and the first runner cycle
+records the sticky marker. Unset the date and every guard below is dormant.
 
 How it is kept separate (the same pattern as ``execution/paper_lab_ledger.py``)
 ------------------------------------------------------------------------------
@@ -97,6 +98,13 @@ def resolve_paper_sleeves_database_url() -> Tuple[Optional[str], Optional[str]]:
     return _resolve(_pas.resolve_database_url())
 
 
+def main_paper_database_url() -> str:
+    """The MAIN paper ledger's URL as the paper store resolves it."""
+    from data import paper_account_store as _pas
+
+    return _pas.resolve_database_url()
+
+
 def ledger_enabled() -> bool:
     """False only when the ledger is switched off on purpose. When True, a None
     URL from :func:`sleeves_ledger_url` means it could not be resolved."""
@@ -162,6 +170,142 @@ def open_sleeves_broker(*, quote_book: Any = None) -> Optional[Any]:
     except Exception as exc:  # noqa: BLE001 -- CONSTRAINT #6
         logger.warning("paper sleeves ledger: could not open its broker: %s: %s", type(exc).__name__, exc)
         return None
+
+
+# ---------------------------------------------------------------------------
+# Readers: one sleeve's history across both ledgers
+# ---------------------------------------------------------------------------
+
+#: Ledger names and their order in pooled reads (F4: main first on ties).
+MAIN_LEDGER = "main"
+LEDGER_ORDER = {MAIN_LEDGER: 0, LEDGER: 1}
+
+
+class SleevesLedgerUnreadable(RuntimeError):
+    """The switch is in effect but the sleeves ledger cannot be read: a pooled
+    read would undercount, so it fails instead (callers already turn a raised
+    read into "data unavailable")."""
+
+
+def ledger_rank(ledger: Any) -> int:
+    """Sort rank of a ledger name in pooled reads (main first, unknown last)."""
+    return LEDGER_ORDER.get(str(ledger or MAIN_LEDGER), 9)
+
+
+def sleeves_reader_store(*, main_engine: Any = None, shared_engine: bool = True) -> Optional[Any]:
+    """A READ-ONLY ``PaperAccountStore`` on the sleeves ledger for a reader that
+    pools a sleeve's history across both ledgers, or None when there is
+    nothing to read (the ledger was never created, or is off / unavailable
+    while the switch is not in effect: before it every sleeve row is on main).
+
+    Once the switch is in effect (date reached or marker recorded, read on
+    ``main_engine`` when given) an unavailable sleeves ledger raises
+    :class:`SleevesLedgerUnreadable` instead: the reader must report "data
+    unavailable", never a main-only undercount (CONSTRAINT #6)."""
+    url = sleeves_reader_url(main_engine=main_engine)
+    if url is None:
+        return None
+    try:
+        from data.paper_account_store import PaperAccountStore
+
+        return PaperAccountStore(url, readonly=True, shared_engine=shared_engine,
+                                 ledger=LEDGER, starting_cash=starting_cash())
+    except Exception as exc:  # noqa: BLE001
+        why = f"{type(exc).__name__}: {exc}"
+    if _switch_in_effect(main_engine):
+        raise SleevesLedgerUnreadable(f"paper-sleeves ledger unreadable after the switch: {why}")
+    logger.debug("paper sleeves ledger: not read (%s)", why)
+    return None
+
+
+def sleeves_reader_url(*, main_engine: Any = None) -> Optional[str]:
+    """The sleeves ledger's database URL for a pooled READ (raw-SQL readers),
+    or None when there is nothing to read; raises
+    :class:`SleevesLedgerUnreadable` once the switch is in effect and the
+    ledger is unavailable (see :func:`sleeves_reader_store`)."""
+    url, reason = sleeves_ledger_url()
+    try:
+        if url is not None and _database_exists(url):
+            return url
+        why = reason or "paper-sleeves ledger database missing"
+    except Exception as exc:  # noqa: BLE001
+        why = f"{type(exc).__name__}: {exc}"
+    # Nothing to read: fine before the switch, an undercount after it.
+    if _switch_in_effect(main_engine):
+        raise SleevesLedgerUnreadable(f"paper-sleeves ledger unreadable after the switch: {why}")
+    logger.debug("paper sleeves ledger: not read (%s)", why)
+    return None
+
+
+def _switch_in_effect(main_engine: Any = None) -> bool:
+    """Whether sleeve entries have moved (date reached, or the marker is
+    recorded), for a READER: never creates the main database (a read-only
+    engine on an existing file when no engine is given). An unreadable marker
+    leaves the decision to the date (logged)."""
+    if switch_date_reached():
+        return True
+    with _MARKERS_LOCK:
+        if _MARKERS_SEEN:
+            return True
+    if main_engine is not None:
+        try:
+            main_url = main_engine.url.render_as_string(hide_password=False)
+            if not _database_exists(main_url):
+                return False  # no main database yet: no marker
+            return _marker_row(main_engine) is not None
+        except Exception as exc:  # noqa: BLE001
+            # A reader cannot tell: the date (above) still decides. Only a
+            # date moved later after the switch could then undercount.
+            logger.warning("paper sleeves ledger: switch marker unreadable for a reader (%s)",
+                           type(exc).__name__)
+            return False
+    try:
+        from data import paper_account_store as _pas
+        from db_config import create_readonly_db_engine
+
+        main_url = _pas.resolve_database_url()
+        if not _database_exists(main_url):
+            return False
+        engine = create_readonly_db_engine(main_url)
+    except Exception:  # noqa: BLE001 -- as above: the date decides
+        return False
+    try:
+        return _marker_row(engine) is not None
+    except Exception:  # noqa: BLE001
+        return False
+    finally:
+        _dispose(engine)
+
+
+def reader_stores(main_store: Any = None, *, shared_engine: bool = True) -> List[Tuple[str, Any]]:
+    """``[("main", store), ("sleeves", store)]`` for a pooled sleeve read: the
+    given (or a new read-only) main store, plus the sleeves ledger when there
+    is one (:func:`sleeves_reader_store`, which raises once the switch is in
+    effect and the ledger cannot be read)."""
+    if main_store is None:
+        from data.paper_account_store import PaperAccountStore
+
+        main_store = PaperAccountStore(readonly=True, shared_engine=shared_engine)
+    out: List[Tuple[str, Any]] = [(MAIN_LEDGER, main_store)]
+    sl = sleeves_reader_store(main_engine=getattr(main_store, "engine", None),
+                              shared_engine=shared_engine)
+    if sl is not None:
+        out.append((LEDGER, sl))
+    return out
+
+
+def pooled_rows(method: str, *args: Any, main_store: Any = None, stores: Any = None,
+                **kwargs: Any) -> List[Dict[str, Any]]:
+    """``store.<method>(*args, **kwargs)`` (a list of row dicts) on every
+    ledger, each row a copy tagged ``"ledger"``; main's rows first. Raises
+    on any read error (the caller fails closed)."""
+    out: List[Dict[str, Any]] = []
+    for lg, st in (stores if stores is not None else reader_stores(main_store)):
+        for r in getattr(st, method)(*args, **kwargs) or []:
+            row = dict(r)
+            row["ledger"] = lg
+            out.append(row)
+    return out
 
 
 def ensure_sleeves_ledger() -> bool:
@@ -340,7 +484,16 @@ def _switch_table():
         Column("session_date", String(10), nullable=False),
         Column("switch_date", String(10), nullable=False),
         Column("actor", String(100), nullable=False),
+        # The wall clock when the row was inserted (naive UTC). ``switched_at``
+        # is the caller's ``now``; this is when the insert really happened,
+        # so ``--status`` and the study amendments can show both (PR 2).
+        Column("recorded_at", DateTime, nullable=True),
     )
+
+
+def _wall_clock_utc() -> datetime:
+    """The real time (UTC). Module level so tests can pin it."""
+    return datetime.now(timezone.utc)
 
 
 def _main_engine() -> Any:
@@ -360,21 +513,37 @@ def _engine_key(engine: Any) -> str:
 def _marker_row(engine: Any) -> Optional[Dict[str, Any]]:
     """The stored marker, or None when there is none. Raises on a database
     error (callers decide how to fail)."""
-    from sqlalchemy import inspect, select
+    from sqlalchemy import inspect
 
     if not inspect(engine).has_table(SWITCH_TABLE):
         return None
-    table = _switch_table()
+    from sqlalchemy import text
+
     with engine.connect() as conn:
-        row = conn.execute(select(table).where(table.c.ledger == LEDGER)).mappings().first()
+        # SELECT * so a table created before ``recorded_at`` existed still reads.
+        row = conn.execute(text(f"SELECT * FROM {SWITCH_TABLE} WHERE ledger = :l"),  # nosec B608 -- fixed name
+                           {"l": LEDGER}).mappings().first()
     if row is None:
         return None
-    ts = row["switched_at"]
-    if isinstance(ts, datetime) and ts.tzinfo is None:
-        ts = ts.replace(tzinfo=timezone.utc)
+    row = dict(row)
+    for col in ("switched_at", "recorded_at"):
+        v = row.get(col)
+        if isinstance(v, str):
+            try:
+                row[col] = datetime.fromisoformat(v)
+            except ValueError:
+                row[col] = None
+
+    def _iso(ts: Any) -> Optional[str]:
+        if isinstance(ts, datetime) and ts.tzinfo is None:
+            ts = ts.replace(tzinfo=timezone.utc)
+        return ts.isoformat() if isinstance(ts, datetime) else None
+
     return {
         "ledger": row["ledger"],
-        "switched_at_utc": ts.isoformat() if isinstance(ts, datetime) else None,
+        "switched_at_utc": _iso(row["switched_at"]),
+        # None on a table created before the column existed (never live).
+        "recorded_at_utc": _iso(row.get("recorded_at")),
         "session_date": row["session_date"],
         "switch_date": row["switch_date"],
         "actor": row["actor"],
@@ -499,16 +668,21 @@ def mark_switched(now: Optional[datetime] = None, *, actor: str,
     try:
         from sqlalchemy.exc import IntegrityError
 
+        from sqlalchemy import inspect as _inspect
+
         table = _switch_table()
         table.metadata.create_all(engine)
         existing = _marker_row(engine)
         if existing is None:
+            values = dict(ledger=LEDGER,
+                          switched_at=now.astimezone(timezone.utc).replace(tzinfo=None),
+                          session_date=session.isoformat(), switch_date=sd.isoformat(), actor=actor)
+            cols = {c["name"] for c in _inspect(engine).get_columns(SWITCH_TABLE)}
+            if "recorded_at" in cols:
+                values["recorded_at"] = _wall_clock_utc().astimezone(timezone.utc).replace(tzinfo=None)
             try:
                 with engine.begin() as conn:
-                    conn.execute(table.insert().values(
-                        ledger=LEDGER,
-                        switched_at=now.astimezone(timezone.utc).replace(tzinfo=None),
-                        session_date=session.isoformat(), switch_date=sd.isoformat(), actor=actor))
+                    conn.execute(table.insert().values(**values))
                 logger.info("paper sleeves ledger: switch marker recorded at %s by %s",
                             now.astimezone(timezone.utc).isoformat(), actor)
             except IntegrityError:
@@ -526,6 +700,30 @@ def mark_switched(now: Optional[datetime] = None, *, actor: str,
     finally:
         if own:
             _dispose(engine)
+
+
+def switch_overdue_warning(now: Optional[datetime] = None, *, engine: Any = None) -> Optional[str]:
+    """A warning when the switch date has passed (ET session) but no switch
+    marker is recorded yet, else None. The daemon logs it at start: the
+    sleeve runners record the marker on their first cycle on or after the
+    date, so a past date with no marker means no sleeve runner has run since
+    (or the ledger is unavailable). Never raises."""
+    try:
+        sd = switch_date()
+        if sd is None or not switch_date_reached(now):
+            return None
+        marker = switch_marker(engine=engine)
+        if marker is not None:
+            return None
+        url, reason = sleeves_ledger_url()
+        tail = "" if url is not None else f"; the sleeves ledger is unavailable ({reason})"
+        return (f"PAPER_SLEEVES_LEDGER_SWITCH_DATE {sd.isoformat()} has passed but no switch "
+                "marker is recorded in the main database: no sleeve runner has switched yet. "
+                "Sleeve entries are refused on the main account and go to the sleeves ledger "
+                f"from the next sleeve cycle{tail}. Check: python scripts/paper_sleeves_ledger.py "
+                "--status")
+    except Exception as exc:  # noqa: BLE001 -- a status helper never raises
+        return f"paper sleeves ledger: switch state unreadable at start ({type(exc).__name__})"
 
 
 def reset_marker_cache() -> None:
@@ -567,6 +765,12 @@ def main_entry_refusal_reason(kind: Optional[str] = None) -> str:
                 "execution/paper_sleeves_ledger.py); reductions and closes still book there")
     sd = switch_date()
     when = sd.isoformat() if sd is not None else "the recorded switch"
+    # Once the sticky marker is known in this process, cite its instant (the
+    # honest switch, PR 2): the date alone could have been moved since.
+    with _MARKERS_LOCK:
+        seen = next(iter(_MARKERS_SEEN.values()), None)
+    if seen and seen.get("switched_at_utc"):
+        when = f"{seen['switched_at_utc']} (switch marker)"
     return (f"sleeve entries trade only on the sleeves ledger since {when} "
             "(execution/paper_sleeves_ledger.py); positions already on the main account may only "
             "be reduced or closed there")

@@ -510,3 +510,40 @@ def test_main_pipeline_option_contract_counts_nowhere(scenario):
     assert main_orchestrator._model_paper_closed_count() == EXPECTED_FREEZE_COUNT
     _w, n_sample, n_all, _tag = aggregate_kelly_lower_bound(sc.trades_ledger(), fraction=0.5, cap=0.2)
     assert (n_sample, n_all) == (EXPECTED_KELLY_SAMPLE, EXPECTED_KELLY_ALL)
+
+
+# ---------------------------------------------------------------------------
+# Paper-sleeves ledger (2026-12, PR 2): sleeve trades on their own ledger
+# ---------------------------------------------------------------------------
+
+def test_sleeve_trades_on_the_sleeves_ledger_count_nowhere(scenario, monkeypatch):
+    """After the switch the forward-test, module and rule-arm sleeves trade the
+    separate paper-sleeves ledger. Their round trips there never reach the
+    track record, the orchestrator's model count, the trades ledger or Kelly,
+    and the main ledger still refuses a sleeve ENTRY (the switch guard)."""
+    import main_orchestrator
+    from execution import paper_sleeves_ledger as psl
+    from scripts.feature_freeze_status import collect_status
+    from settings import settings
+    from sizing.kelly import aggregate_kelly_lower_bound
+
+    sc = scenario
+    monkeypatch.setattr(settings, "PAPER_SLEEVES_LEDGER_ENABLED", True)
+    monkeypatch.setattr(settings, "PAPER_SLEEVES_LEDGER_SWITCH_DATE", "2026-11-26")
+    sleeves = psl.open_sleeves_store()
+    assert sleeves is not None
+    trades_before = len(sc.trades_ledger())
+    sc.at(2026, 11, 26, 15, 0)
+    for i, sid in enumerate((sc.FT, sc.MOD, sc.ARM)):
+        sym = "SPY" if sid == sc.FT else "KKK"
+        assert sleeves.apply_fill(f"slv-{i}-b", sym, "buy", 2, 30.0, 0.1, strategy_id=sid)
+        assert sleeves.apply_fill(f"slv-{i}-s", sym, "sell", 2, 33.0, 0.1, strategy_id=sid)
+        # The switch guard: main refuses the same entry.
+        assert not sc.store.apply_fill(f"main-{i}-b", sym, "buy", 2, 30.0, 0.1, strategy_id=sid)
+    assert {t["bridge_status"] for t in sleeves.get_full_closed_trades()} == {"excluded"}
+
+    assert collect_status()["closed_pipeline_trades"] == EXPECTED_FREEZE_COUNT
+    assert main_orchestrator._model_paper_closed_count() == EXPECTED_FREEZE_COUNT
+    assert len(sc.trades_ledger()) == trades_before
+    _w, n_sample, n_all, _tag = aggregate_kelly_lower_bound(sc.trades_ledger(), fraction=0.5, cap=0.2)
+    assert (n_sample, n_all) == (EXPECTED_KELLY_SAMPLE, EXPECTED_KELLY_ALL)

@@ -271,7 +271,10 @@ def test_contract_shape_and_json_safe():
     out = _build()
     assert set(out) == {"generated_at", "basis_note", "track_record", "ledgers", "families", "rows", "sources",
                         "m1"}
-    assert set(out["ledgers"]) == {"main", "lab", "shadow"}
+    # "sleeves": the paper-sleeves ledger's switch state (PR 2 of the ledger switch).
+    assert set(out["ledgers"]) == {"main", "lab", "shadow", "sleeves"}
+    assert set(out["ledgers"]["sleeves"]) == {"available", "reason", "switch_date", "switched",
+                                              "switched_at_utc"}
     assert set(out["ledgers"]["lab"]) == {"available", "reason", "started", "start_date", "arm_cash"}
     json.dumps(out, allow_nan=False)
     keys = set(ex._blank_row("x", "lab", None, "lab"))

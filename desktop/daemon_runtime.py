@@ -1248,6 +1248,11 @@ class OrchestratorDaemon:
                 "OrchestratorDaemon: paper-sleeves ledger switch date %s.",
                 sd.isoformat() if sd else "not set (sleeves trade the main account)",
             )
+            # The date has passed with no switch marker: say so loudly (the
+            # sleeve runners record it on their first cycle on or after it).
+            overdue = _psl.switch_overdue_warning()
+            if overdue:
+                logger.warning("OrchestratorDaemon: %s", overdue)
         except Exception as exc:  # noqa: BLE001 - CONSTRAINT #6
             logger.warning("OrchestratorDaemon: could not ensure the paper-sleeves ledger: %s", exc)
 
