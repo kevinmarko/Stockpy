@@ -828,3 +828,61 @@ its whole window, nothing is stored) and **stops the lab**.
 **The 5-year question (D4).** If FMP serves only five years of EOD history on this plan, full refetches of
 older symbols come back short and are marked `vendor_truncated`, and the lab holds. The coordinator's SPY
 January 2005 probe decides; the store detects the truncation either way.
+
+## 15. Event data fetched incrementally: news store, stored earnings, dividends TTL (2026-12-01, PR 3)
+
+Once history is stored, only what can change is downloaded. Plan:
+`.claude/fmp_pr3_event_data_incremental_implementation_plan.md`; walkthrough:
+`.claude/fmp_pr3_event_data_incremental_walkthrough.md`. Measured before (ledger, cold cycle after a restart):
+`news/stock` 348 calls / 17.2 MB (~49.5 KB a call), `earnings` 217 / 4.65 MB, `dividends` 121 / 2.84 MB.
+
+**News: one persisted store, shared by both consumers.** `data/fmp_news_store.py` keeps every fetched
+`/news/stock` article per symbol (title, url, site, publish time; not the body, which nothing read) in
+`LOCAL_DATA_ROOT/fmp_news/news.db` (own SQLite file, WAL, 5 s busy timeout), plus a per-symbol coverage
+interval `[covered_from, covered_to]`: every article FMP listed in it at `covered_to` is stored. The news
+catalyst signal (`signals/news_catalyst.py::_fetch_company_headlines_window`) and the sentiment ingestion's
+`FMPNewsSource.fetch_range` both call `FMPNewsStore.ensure_fresh(symbol, window_start)` and serve from the
+store. Per symbol, under an in-process lock:
+- coverage reaches the window and ended under 5 minutes ago (the other consumer fetched it this cycle): no
+  request;
+- coverage reaches the window: the newest gap only, `limit=FMP_NEWS_INCREMENTAL_PAGE_LIMIT` (20) with
+  `from` = the UTC date of `covered_to - 1 day`, paging until a short page or a newest-first page holding an
+  article already stored inside the covered interval. A walk that pages through `FMP_NEWS_MAX_PAGES` without
+  getting there falls through to a full walk;
+- otherwise (no coverage, coverage short of the window, or the symbol's safety re-walk is due), a full walk:
+  `limit=FMP_NEWS_PAGE_LIMIT` pages from the window start until a short page.
+`NEWS_HEADLINE_FULL_REFRESH_SECONDS` is now that safety re-walk (default **604800, was 21600**; jittered per
+symbol to 0.5-1.0x; 0 = every call is a full walk). The window both consumers share starts at the earlier of
+`now - NEWS_LOOKBACK_DAYS` and 00:00 ET of that UTC date, so neither re-walks what the other walked.
+Articles older than that window plus one day are pruned locally and never re-downloaded.
+
+Honesty: coverage is recorded only for a walk that completed (a short or empty page), or, for a walk that hit
+`FMP_NEWS_MAX_PAGES`, only for the part it walked (`[oldest article reached, now]`, flagged `capped`, then kept
+current by the newest gap instead of re-walked every cycle). A walk cut by an FMP error or the caller's
+deadline records nothing. A failed fetch with nothing stored is **unavailable** (`available=False`,
+`reached=None`): `FMPNewsSource` then reports no coverage, and the news catalyst logs it and reads it as "no
+measured headlines" (archive NaN), never as a neutral score. An article whose `publishedDate` does not parse
+is not stored. Nothing published after the caller's `now` is served (perturbation test). Known limit: an
+article FMP indexes late with a publish time below the newest stored article is not seen by the newest-gap
+fetch (it sorts below the stop point); the weekly re-walk picks it up.
+
+**Earnings: read the stored table, refetch only near an event.** The news catalyst's
+`fetch_next_earnings_any` reads `earnings_events` first (`HistoricalStore.latest_fetch_earnings_dates`: only
+the rows the symbol's latest fetch wrote, so a date FMP moved is not read as still scheduled), while that
+fetch is at most `max(FMP_EARNINGS_STALE_HOURS, FMP_EARNINGS_REFRESH_HOURS) + 24` h old; only a symbol the
+table does not hold goes to the network (its 6 h in-memory cache kept for that fallback). The pipeline's
+earnings feed (`pipeline/production_steps.py::_earnings_refetch_hours`) refetches a symbol every
+`FMP_EARNINGS_REFRESH_HOURS` (12 h) while a stored event is within `FMP_EARNINGS_NEAR_EVENT_DAYS` (2) of today
+either side, and otherwise every `FMP_EARNINGS_STALE_HOURS` (default **and maximum 48 h**, jittered
+0.75-1.0x). The plan proposed 7 days; 48 h is the ceiling because the paper earnings blackout and its
+rule-study arm read a row fetched more than 72 h ago as `earnings_date_unavailable`
+(`execution/paper_entry_rules.py::EARNINGS_MAX_FETCH_AGE_HOURS`). No `limit` on `earnings` (FMP's row order
+under `limit` is unverified).
+
+**Dividends.** `/dividends` in the fundamentals static cache uses `FMP_DIVIDENDS_STATIC_TTL_SECONDS` (default
+604800, same -50%..0 jitter); profile and shares-float keep `FUNDAMENTALS_STATIC_TTL_SECONDS`, and 0 there
+still turns the whole static cache off. The paper corporate-actions step fetches its own ex-dates once per
+ET session and is unchanged.
+
+Expected after deploy (to be measured from the ledger over two warm cycles, not yet measured): news from
+~100-160 MB a day to single-digit MB, earnings roughly a tenth, dividends under 1 MB a day.

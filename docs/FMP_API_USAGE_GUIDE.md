@@ -392,6 +392,18 @@ Fix:
   wrapper claims it does (`data/fmp_client.py:1475-1477`). Verify with one probe before batching
   symbols into one call.
 
+**M13 resolved (FMP PR 3, 2026-12-01).** `data/fmp_news_store.py` is the shared per-symbol article store
+(SQLite under `LOCAL_DATA_ROOT/fmp_news/`, no article `text`). Both the news catalyst and `FMPNewsSource`
+read it; once a symbol's window is stored, a cycle sends one `limit=20` (`FMP_NEWS_INCREMENTAL_PAGE_LIMIT`)
+newest-gap request with `from` = the date of the stored coverage end minus one day, shared by both
+consumers, and none when the other consumer fetched it in the last 5 minutes. A full walk runs only on a
+cold store, a coverage gap, or the weekly jittered safety re-walk (`NEWS_HEADLINE_FULL_REFRESH_SECONDS`,
+default 604800). A restart is warm. Symbols are still one per request (the comma-list probe was not run).
+See `docs/FMP_INTEGRATION.md` §15. The daemon half of M12 changed in the same PR: the news catalyst reads
+next earnings dates from `earnings_events` instead of the network, and the earnings feed refetches every
+12 h only within 2 days of a stored event, otherwise every 48 h. `catalyst_calendar` and Lab L7 are
+unchanged.
+
 **M14 — Wrong paths that are not in the measured table yet.**
 
 | Code | Wrong path | Documented path | On Starter? | Fix |

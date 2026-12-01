@@ -104,6 +104,7 @@
 | `fmp_eod_bars.db` (+ `-wal` / `-shm`) and `fmp_eod_bars.locks/` | The FMP daily-bar store for studies and bulk jobs (`data/eod_bar_store.py`, 2026-12-01, PR 2b): FMP answers only, final bars only, two variants for the lab. Re-creatable from FMP (and seedable from the lab's pickles), so a backup is a convenience, not a requirement | the lab's end-dated `*_bars_<end>.pkl` fetch caches |
 | `output/` | `state_snapshot.json`, `history/`, `daemon.json`, `decision_log.jsonl`, `runtime_flags.json`, `prompt_cache/`, `rag_index/index.faiss`, `sector_embedding_cache.json`, … (unchanged internal structure) | `settings.OUTPUT_DIR`'s old repo-root `output/` |
 | `fmp_usage/` (`ledger.db` + `-wal` / `-shm`, `jobs/<job_id>.lock`) | The FMP byte ledger, usage anchors and bulk-job reservations (`data/fmp_usage.py`, 2026-12-01, PR 2a): one row per FMP response, pruned after 35 days; a job's `fcntl` lock file lives as long as the job. Never the trading DB. Test isolation: `conftest.py::_isolate_fmp_usage_in_tests` and the session baseline | — (new) |
+| `fmp_news/` (`news.db` + `-wal` / `-shm`) | The persisted per-symbol FMP news store (`data/fmp_news_store.py`, 2026-12-01, PR 3): articles (title, url, site, publish time; no body) and per-symbol coverage, pruned to the news window plus a day. Shared by the news catalyst and `FMPNewsSource`. A vendor cache, never the trading DB; deleting it only costs one full walk per symbol. Test isolation: `conftest.py::_isolate_fmp_news_store_in_tests` and the session baseline | — (new) |
 | `logs/` | `investyo.log` (rotating handler) and other platform logs | `alerting._LOGS_DIR` at the repo root |
 | `ml_models/` (+ `ml_models/forecast_cache/`) | Trained `.pkl`/`.keras` model artifacts and the CNN-LSTM per-ticker forecast cache — see `docs/architecture/ml-and-reports.md` | `ml/lgbm_ranker._MODELS_DIR`, `ml/meta_labeling._MODELS_DIR`, `ml/forecast_backfill._MODELS_DIR`, `forecasting/model_persistence.MODELS_DIR` |
 | `ml_feature_cache/` | The PIT feature-engineering cache | `ml/data/store._CACHE_DIR` |
@@ -133,6 +134,31 @@ reader. `record_anchor` stores an FMP-dashboard reading. Read surfaces: `python 
 `observability/data_health.py` (`feeds.fmp.usage`). Refusal causes `not_admitted`, `local_cap` and the client's
 measured `not_in_plan` table are not outage causes. Full reference: `docs/FMP_INTEGRATION.md` §13; playbook
 `docs/RUNBOOK.md` §3.34.
+
+### FMP news store, stored earnings dates, dividends TTL: `data/fmp_news_store.py` (2026-12-01, PR 3)
+
+`FMPNewsStore.ensure_fresh(symbol, window_start, now=, deadline_exceeded=) -> NewsWindow` brings one symbol's
+stored news up to `now` and returns the stored articles published in `[window_start, now]` (newest first, never
+one after `now`). Tables `news_articles(symbol, ident, url, published_at_utc, title, site, fetched_at)` (PK
+`(symbol, ident)`, ident = url else title, plus the publish epoch) and `news_coverage(symbol, covered_from_utc,
+covered_to_utc, last_full_walk_utc, capped, updated_at)`. Fetch decision under a per-symbol in-process lock:
+coverage current within 5 minutes -> no request; coverage reaching the window -> newest gap only
+(`FMP_NEWS_INCREMENTAL_PAGE_LIMIT`, `from` = coverage end minus a day, stop at a short page or a newest-first
+page holding a stored article inside the coverage); otherwise, or when the jittered weekly safety re-walk
+(`NEWS_HEADLINE_FULL_REFRESH_SECONDS`) is due, a full walk (`FMP_NEWS_PAGE_LIMIT`). Coverage is written only for
+a complete walk (or, for a walk at `FMP_NEWS_MAX_PAGES`, the part it walked, flagged `capped`); a walk cut by
+an error or the deadline writes articles but no coverage. `NewsWindow.available=False` means a failed fetch
+with nothing stored (unavailable, not "no news"); `reached` is what `FMPNewsSource.fetch_range` reports as
+coverage. Every operation opens its own SQLite connection (WAL, 5 s busy timeout); a DB error degrades to the
+articles the call fetched. Consumers: `signals/news_catalyst.py::_fetch_company_headlines_window` (replaces the
+in-memory `_HEADLINE_CACHE`) and `data/sentiment_sources.py::FMPNewsSource.fetch_range`.
+
+Earnings: `HistoricalStore.latest_fetch_earnings_dates(symbol, on_or_after)` (strict: raises on a DB error)
+returns the event dates of the symbol's latest fetch only; `signals/news_catalyst.py::_stored_earnings_rows`
+reads it before any network call. `pipeline/production_steps.py::_earnings_refetch_hours` sets the earnings
+feed's per-symbol refetch age (12 h within `FMP_EARNINGS_NEAR_EVENT_DAYS` of a stored event, else
+`FMP_EARNINGS_STALE_HOURS` <= 48, jittered). Dividends: `FMPProvider._static_payload` uses
+`FMP_DIVIDENDS_STATIC_TTL_SECONDS` (7 days) for `/dividends`. Full reference: `docs/FMP_INTEGRATION.md` §15.
 
 ### Rule study S4 tables and columns (2026-11-28)
 
@@ -194,7 +220,8 @@ never `last_price`.
   `FUNDAMENTALS_CACHE_TTL_SECONDS` scaled by a deterministic per-symbol factor in (0.5, 1.0]
   (`_symbol_ttl_factor`, crc32), memory and disk alike, so a universe filled in one cycle doesn't expire in
   one. Profile, shares-float and dividends payloads use `FUNDAMENTALS_STATIC_TTL_SECONDS` (memory + disk
-  under `_fund_disk_dir()/static/`; 0 disables). A cached profile never supplies price; market cap comes
+  under `_fund_disk_dir()/static/`; 0 disables); since 2026-12-01 (FMP PR 3) dividends use their own
+  `FMP_DIVIDENDS_STATIC_TTL_SECONDS` (7 days). A cached profile never supplies price; market cap comes
   from the fresh quote.
 - **Beta** (`FMPProvider._compute_beta`) reads symbol and SPY daily closes from `HistoricalStore` when the
   stored series covers the beta window (see `_stored_daily_returns` for the coverage, staleness and gap
@@ -251,12 +278,10 @@ See `docs/known_issues/daemon_cycle_bottleneck_review_2026_11_24.md` for the mea
 - **Sector heat.** `compute_sector_heat_factors` is memoized per (sector, lookback, sigma, ET date) for
   `SECTOR_HEAT_CACHE_TTL_SECONDS`. Only finite values are cached. Reset it with
   `reset_sector_heat_cache()`.
-- **FMP headlines.** `signals/news_catalyst._fetch_company_headlines_fmp` keeps a per-(symbol, lookback)
-  cache (`reset_headline_cache()`).
-  - Within a per-symbol jittered 0.5–1.0x `NEWS_HEADLINE_FULL_REFRESH_SECONDS`, it pages only until a
-    newest-first page reaches a cached article, then merges, trims to the window and cuts to the newest
-    `FMP_NEWS_MAX_PAGES x FMP_NEWS_PAGE_LIMIT` (what a full fetch returns).
-  - A fetch with any failed page never replaces the cache.
+- **FMP headlines.** Superseded on 2026-12-01 (FMP PR 3): the in-memory per-(symbol, lookback) cache is
+  gone; `signals/news_catalyst._fetch_company_headlines_fmp` and `FMPNewsSource` read the persisted news
+  store `data/fmp_news_store.py` (section above), where `NEWS_HEADLINE_FULL_REFRESH_SECONDS` is the weekly
+  safety re-walk.
   - FinBERT cache lookups are one batched `HistoricalStore.get_finbert_scores(hashes)` read.
 - **Attention.**
   - The pytrends overlay is skipped while `google_trends_client.is_in_cooldown()` is true, or for 300 s
