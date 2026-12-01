@@ -149,14 +149,28 @@ class TestFetchInsiderStats:
         assert row["total_sales"] == 12
         assert row["source"] == "fmp"
 
-    def test_ratio_is_derived_when_the_vendor_field_is_absent(self, fmp_settings):
+    def test_ratio_is_derived_from_transaction_counts_when_the_vendor_field_is_absent(
+        self, fmp_settings,
+    ):
+        payload = [{
+            "symbol": "AAPL", "year": 2026, "quarter": 1,
+            "acquiredTransactions": 3, "disposedTransactions": 12,
+            "totalAcquired": 9000.0, "totalDisposed": 12000.0,
+        }]
+        with patch("data.fmp_client.requests.get", return_value=_resp(200, payload=payload)):
+            rows = fetch_insider_stats("AAPL")
+        # 3 / 12 transactions, NOT 9000 / 12000 shares (a different unit).
+        assert rows[0]["acquired_disposed_ratio"] == pytest.approx(0.25)
+
+    def test_ratio_is_nan_from_share_totals_alone(self, fmp_settings):
         payload = [{
             "symbol": "AAPL", "year": 2026, "quarter": 1,
             "totalAcquired": 3000.0, "totalDisposed": 12000.0,
         }]
         with patch("data.fmp_client.requests.get", return_value=_resp(200, payload=payload)):
             rows = fetch_insider_stats("AAPL")
-        assert rows[0]["acquired_disposed_ratio"] == pytest.approx(0.25)
+        ratio = rows[0]["acquired_disposed_ratio"]
+        assert ratio != ratio  # share totals never stand in for the txn ratio
 
     def test_ratio_is_nan_when_total_disposed_is_zero_and_no_vendor_ratio(self, fmp_settings):
         """Never a fabricated ratio (CONSTRAINT #4) -- a zero denominator

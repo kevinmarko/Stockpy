@@ -694,14 +694,65 @@ CREATE TABLE IF NOT EXISTS insider_stats (
     total_sales             INTEGER,
     source                  TEXT,
     fetched_at              TEXT    NOT NULL,
+    cik                     TEXT,
     PRIMARY KEY (symbol, year, quarter)
 )
 """
+
+# A DB created before ``cik`` was stored: added in place on first connect by
+# ``_migrate_add_insider_cik_column`` (a fresh DB's CREATE TABLE has it).
+_INSIDER_STATS_ADD_CIK_DDL = "ALTER TABLE insider_stats ADD COLUMN cik TEXT"
 
 _INSIDER_STATS_INDEX_DDL = """
 CREATE INDEX IF NOT EXISTS idx_insider_stats_symbol_period
     ON insider_stats (symbol, year, quarter)
 """
+
+# Append-only version history of ``insider_stats`` (NOT in COLUMN_SCHEMA).
+# ``upsert_insider_stats`` is INSERT OR REPLACE, so a vendor restatement would
+# overwrite our row with no trace. This table gets one row whenever a fetched
+# row is NEW or DIFFERS from the stored one, stamped with OUR UTC
+# ``observed_at``, so FMP's restatement rate becomes measurable.
+# ``change_kind``: ``new`` (first sighting), ``restated`` (values changed) or
+# ``baseline`` (a stored row that predates this table, captured the first time
+# it is restated, ``observed_at`` = its original ``fetched_at``). Rows are
+# never updated or deleted, including by ``prune_insider_junk``.
+_INSIDER_STATS_VERSIONS_DDL = """
+CREATE TABLE IF NOT EXISTS insider_stats_versions (
+    id                      INTEGER PRIMARY KEY AUTOINCREMENT,
+    symbol                  TEXT    NOT NULL,
+    year                    INTEGER NOT NULL,
+    quarter                 INTEGER NOT NULL,
+    change_kind             TEXT    NOT NULL,
+    acquired_transactions   INTEGER,
+    disposed_transactions   INTEGER,
+    acquired_disposed_ratio REAL,
+    total_acquired          REAL,
+    total_disposed          REAL,
+    total_purchases         INTEGER,
+    total_sales             INTEGER,
+    cik                     TEXT,
+    source                  TEXT,
+    observed_at             TEXT    NOT NULL
+)
+"""
+
+_INSIDER_STATS_VERSIONS_INDEX_DDL = """
+CREATE INDEX IF NOT EXISTS idx_insider_stats_versions_key
+    ON insider_stats_versions (symbol, year, quarter, observed_at)
+"""
+
+# Value columns a restatement is measured on (cik is handled separately).
+_INSIDER_VALUE_COLS = (
+    "acquired_transactions", "disposed_transactions", "acquired_disposed_ratio",
+    "total_acquired", "total_disposed", "total_purchases", "total_sales",
+)
+
+# Earliest year a real FMP quarter can carry (Form 4 e-filing starts 2003; the
+# live table has ~270 rows before 2000). Year 0 / year 24 rows are vendor junk.
+_INSIDER_MIN_PLAUSIBLE_YEAR = 1990
+
+_INSIDER_SENTINEL_SOURCE = "fmp-no-data"
 
 # ─────────────────────────────────────────────────────────────────────────────
 # DDL — sector_snapshots (FMP sector-PE + sector-performance snapshots)
@@ -1133,12 +1184,15 @@ class HistoricalStore:
                 conn.execute(_EARNINGS_EVENTS_INDEX_DDL)
                 conn.execute(_INSIDER_STATS_DDL)
                 conn.execute(_INSIDER_STATS_INDEX_DDL)
+                conn.execute(_INSIDER_STATS_VERSIONS_DDL)
+                conn.execute(_INSIDER_STATS_VERSIONS_INDEX_DDL)
                 conn.execute(_SECTOR_SNAPSHOTS_DDL)
                 conn.execute(_SECTOR_SNAPSHOTS_INDEX_DDL)
                 conn.execute(_SCHEMA_VERSION_DDL)
                 conn.execute(_DATA_MIGRATIONS_DDL)
                 conn.commit()
                 self._migrate_add_report_date_column(conn)
+                self._migrate_add_insider_cik_column(conn)
                 self._migrate_add_verification_method_column(conn)
                 self._migrate_add_sentiment_doc_key(conn)
                 self._migrate_edgar_debt_to_equity_to_ratio(conn)
@@ -1228,6 +1282,26 @@ class HistoricalStore:
         except Exception as exc:
             logger.warning(
                 "HistoricalStore._migrate_add_report_date_column failed (non-fatal): %s", exc
+            )
+
+    def _migrate_add_insider_cik_column(self, conn: sqlite3.Connection) -> None:
+        """Additive migration: add ``insider_stats.cik`` to a pre-existing DB.
+
+        Idempotent (probes ``PRAGMA table_info`` first; a fresh DB's CREATE
+        TABLE already has it). Never raises (CONSTRAINT #6): a failed
+        migration leaves ``cik`` unavailable and every other column intact,
+        but ``upsert_insider_stats`` would then fail on its ``cik`` write, so
+        the failure is logged loudly.
+        """
+        try:
+            cols = {row[1] for row in conn.execute("PRAGMA table_info(insider_stats)").fetchall()}
+            if "cik" not in cols:
+                conn.execute(_INSIDER_STATS_ADD_CIK_DDL)
+                conn.commit()
+                logger.info("HistoricalStore: migrated insider_stats -- added cik column.")
+        except Exception as exc:
+            logger.warning(
+                "HistoricalStore._migrate_add_insider_cik_column failed (non-fatal): %s", exc
             )
 
     def _migrate_add_verification_method_column(self, conn: sqlite3.Connection) -> None:
@@ -3699,14 +3773,21 @@ class HistoricalStore:
         Keys per dict: ``symbol``, ``year``, ``quarter``, plus any of
         ``acquired_transactions``, ``disposed_transactions``,
         ``acquired_disposed_ratio``, ``total_acquired``, ``total_disposed``,
-        ``total_purchases``, ``total_sales``, ``source``. A row without a
-        resolvable ``(symbol, year, quarter)`` is skipped, not defaulted.
+        ``total_purchases``, ``total_sales``, ``cik``, ``source``. A row
+        without a resolvable ``(symbol, year, quarter)`` is skipped, not
+        defaulted.
 
-        ``INSERT OR REPLACE`` is the right semantic here specifically BECAUSE a
-        quarter's aggregate keeps changing as late Form 4s land — the newest
-        read of a quarter supersedes the older one. That is also exactly why
-        consumers must apply the minimum-lag filter (see the DDL comment)
-        rather than reading the most recent quarter.
+        ``acquired_disposed_ratio`` is stored NULL whenever
+        ``disposed_transactions`` is not > 0: the vendor's ``0.0`` there means
+        "undefined", not "no buying" (CONSTRAINT #4).
+
+        ``INSERT OR REPLACE`` is the right semantic for the CURRENT row
+        specifically BECAUSE a quarter's aggregate keeps changing as late
+        Form 4s land. But a replace leaves no trace, so every row that is new
+        or differs from the stored one also appends a row to the append-only
+        ``insider_stats_versions`` table (our UTC ``observed_at``), in the
+        same transaction. Consumers still apply the minimum-lag filter (see
+        the DDL comment) rather than reading the most recent quarter.
 
         Returns rows written, or 0 on ANY failure (CONSTRAINT #6).
         """
@@ -3714,48 +3795,75 @@ class HistoricalStore:
             return 0
         try:
             now_ts = self._now_utc_iso()
-            prepared: List[tuple] = []
+            prepared: List[Dict[str, Any]] = []
             for row in rows:
                 sym = str(row.get("symbol") or "").strip().upper()
                 year = _int_or_none(row.get("year"))
                 quarter = _int_or_none(row.get("quarter"))
                 if not sym or year is None or quarter is None:
                     continue
-                prepared.append(
-                    (
-                        sym,
-                        year,
-                        quarter,
-                        _int_or_none(row.get("acquired_transactions")),
-                        _int_or_none(row.get("disposed_transactions")),
-                        self._nan_to_null(row.get("acquired_disposed_ratio")),
-                        self._nan_to_null(row.get("total_acquired")),
-                        self._nan_to_null(row.get("total_disposed")),
-                        _int_or_none(row.get("total_purchases")),
-                        _int_or_none(row.get("total_sales")),
-                        str(row["source"]) if row.get("source") else None,
-                        now_ts,
-                    )
-                )
+                disposed_tx = _int_or_none(row.get("disposed_transactions"))
+                cik = str(row.get("cik") or "").strip() or None
+                prepared.append({
+                    "symbol": sym,
+                    "year": year,
+                    "quarter": quarter,
+                    "acquired_transactions": _int_or_none(row.get("acquired_transactions")),
+                    "disposed_transactions": disposed_tx,
+                    "acquired_disposed_ratio": _insider_ratio_or_none(
+                        self._nan_to_null(row.get("acquired_disposed_ratio")), disposed_tx,
+                    ),
+                    "total_acquired": self._nan_to_null(row.get("total_acquired")),
+                    "total_disposed": self._nan_to_null(row.get("total_disposed")),
+                    "total_purchases": _int_or_none(row.get("total_purchases")),
+                    "total_sales": _int_or_none(row.get("total_sales")),
+                    "source": str(row["source"]) if row.get("source") else None,
+                    "cik": cik,
+                })
             if not prepared:
                 return 0
 
             from db_config import session_scope, get_dbapi_connection
+            value_cols = ", ".join(_INSIDER_VALUE_COLS)
+            n_vals = len(_INSIDER_VALUE_COLS)
             with self._lock:
                 with session_scope(self.Session) as session:
                     raw_conn = session.connection().connection
                     conn = get_dbapi_connection(raw_conn)
-                    conn.executemany(
-                        """
-                        INSERT OR REPLACE INTO insider_stats
-                            (symbol, year, quarter, acquired_transactions,
-                             disposed_transactions, acquired_disposed_ratio,
-                             total_acquired, total_disposed, total_purchases,
-                             total_sales, source, fetched_at)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        """,
-                        prepared,
-                    )
+                    for new in prepared:
+                        key = (new["symbol"], new["year"], new["quarter"])
+                        old = conn.execute(
+                            f"SELECT {value_cols}, cik, source, fetched_at "  # nosec B608
+                            "FROM insider_stats WHERE symbol = ? AND year = ? AND quarter = ?",
+                            key,
+                        ).fetchone()
+                        has_real_old = (
+                            old is not None and old[n_vals + 1] != _INSIDER_SENTINEL_SOURCE
+                        )
+                        kind = self._insider_change_kind(new, old, has_real_old)
+                        if kind is not None:
+                            if kind == "restated":
+                                self._insider_log_baseline(conn, key, old, now_ts)
+                            self._insider_insert_version(conn, new, kind, now_ts)
+                        old_cik = old[n_vals] if has_real_old else None
+                        conn.execute(
+                            """
+                            INSERT OR REPLACE INTO insider_stats
+                                (symbol, year, quarter, acquired_transactions,
+                                 disposed_transactions, acquired_disposed_ratio,
+                                 total_acquired, total_disposed, total_purchases,
+                                 total_sales, source, fetched_at, cik)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (
+                                new["symbol"], new["year"], new["quarter"],
+                                new["acquired_transactions"], new["disposed_transactions"],
+                                new["acquired_disposed_ratio"], new["total_acquired"],
+                                new["total_disposed"], new["total_purchases"],
+                                new["total_sales"], new["source"], now_ts,
+                                new["cik"] or old_cik,
+                            ),
+                        )
             logger.debug("HistoricalStore: upserted %d insider_stats rows.", len(prepared))
             return len(prepared)
         except Exception as exc:
@@ -3763,16 +3871,116 @@ class HistoricalStore:
             self._safe_rollback()
             return 0
 
+    @staticmethod
+    def _insider_same(a: Any, b: Any) -> bool:
+        if a is None or b is None:
+            return a is None and b is None
+        try:
+            fa, fb = float(a), float(b)
+        except (TypeError, ValueError):
+            return a == b
+        return abs(fa - fb) <= 1e-9 * max(1.0, abs(fa), abs(fb))
+
+    def _insider_change_kind(
+        self, new: Dict[str, Any], old: Optional[tuple], has_real_old: bool,
+    ) -> Optional[str]:
+        """``'new'`` / ``'restated'`` / ``None`` (unchanged) for one fetched row.
+
+        The stored side gets the same ratio normalisation as a write, so a
+        pre-fix 0.0 ratio (disposed = 0) is not a false restatement; ``cik``
+        filling in from NULL is not a restatement either.
+        """
+        if not has_real_old or old is None:
+            return "new"
+        n = len(_INSIDER_VALUE_COLS)
+        old_vals = dict(zip(_INSIDER_VALUE_COLS, old[:n]))
+        old_vals["acquired_disposed_ratio"] = _insider_ratio_or_none(
+            old_vals["acquired_disposed_ratio"], old_vals["disposed_transactions"],
+        )
+        for col in _INSIDER_VALUE_COLS:
+            if not self._insider_same(new[col], old_vals[col]):
+                return "restated"
+        old_cik = old[n]
+        if old_cik is not None and new["cik"] is not None and old_cik != new["cik"]:
+            return "restated"
+        return None
+
+    @staticmethod
+    def _insider_insert_version(
+        conn: Any, new: Dict[str, Any], kind: str, observed_at: str,
+    ) -> None:
+        conn.execute(
+            """
+            INSERT INTO insider_stats_versions
+                (symbol, year, quarter, change_kind, acquired_transactions,
+                 disposed_transactions, acquired_disposed_ratio, total_acquired,
+                 total_disposed, total_purchases, total_sales, cik, source,
+                 observed_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                new["symbol"], new["year"], new["quarter"], kind,
+                new["acquired_transactions"], new["disposed_transactions"],
+                new["acquired_disposed_ratio"], new["total_acquired"],
+                new["total_disposed"], new["total_purchases"], new["total_sales"],
+                new["cik"], new["source"], observed_at,
+            ),
+        )
+
+    @staticmethod
+    def _insider_log_baseline(
+        conn: Any, key: tuple, old: tuple, observed_at: str,
+    ) -> None:
+        """Capture a stored row that predates the version table, once, so the
+        first restatement of it keeps the value it replaced."""
+        exists = conn.execute(
+            "SELECT 1 FROM insider_stats_versions "
+            "WHERE symbol = ? AND year = ? AND quarter = ? LIMIT 1",
+            key,
+        ).fetchone()
+        if exists:
+            return
+        n = len(_INSIDER_VALUE_COLS)
+        vals = dict(zip(_INSIDER_VALUE_COLS, old[:n]))
+        vals["acquired_disposed_ratio"] = _insider_ratio_or_none(
+            vals["acquired_disposed_ratio"], vals["disposed_transactions"],
+        )
+        base = {"symbol": key[0], "year": key[1], "quarter": key[2],
+                "cik": old[n], "source": old[n + 1], **vals}
+        HistoricalStore._insider_insert_version(
+            conn, base, "baseline", str(old[n + 2] or observed_at),
+        )
+
     def get_insider_stats(
-        self, symbol: str, *, limit: Optional[int] = None
+        self,
+        symbol: str,
+        *,
+        limit: Optional[int] = None,
+        real_only: bool = True,
+        min_lag_days: Optional[int] = None,
+        as_of: Optional[Any] = None,
     ) -> List[Dict[str, Any]]:
         """Return *symbol*'s stored quarterly insider aggregates, newest first.
 
-        Deliberately does NOT apply the minimum-lag filter itself — that is a
-        consumer-side judgment call driven by ``settings.FMP_INSIDER_MIN_LAG_DAYS``
-        (see the DDL comment), and a storage helper that silently dropped rows
-        would make the archive un-auditable. Read what is stored; filter in the
-        feed module.
+        ``real_only`` (default True) returns real vendor rows only:
+        ``source = 'fmp'``, quarter 1-4, year >= 1990, and a quarter that has
+        not ended after ``as_of`` (default today). That excludes the year-0
+        ``fmp-no-data`` cadence sentinels, year-0/year-24 vendor junk and
+        future-dated rows, so ``limit=1`` is the newest REAL quarter, never a
+        junk row that sorts first. ``real_only=False`` is the raw archive read
+        (everything stored, for audits).
+
+        ``min_lag_days`` (default None = no lag) additionally drops quarters
+        that ended fewer than that many days before ``as_of``. It is optional
+        because the lag is a consumer-side judgment call
+        (``settings.FMP_INSIDER_MIN_LAG_DAYS``, see the DDL comment); callers
+        that feed a score or a flag should pass it. ``limit`` applies AFTER
+        every filter, so ``limit=1, min_lag_days=45`` is the latest usable
+        quarter.
+
+        ``acquired_disposed_ratio`` reads back NULL whenever
+        ``disposed_transactions`` is not > 0 (rows stored before the vendor-0.0
+        fix included).
 
         ``[]`` on an empty table OR any read failure (CONSTRAINT #6).
         """
@@ -3780,13 +3988,18 @@ class HistoricalStore:
         if not sym:
             return []
         try:
+            from datetime import date as _date
+
             from db_config import session_scope, get_dbapi_connection
 
+            today = as_of if as_of is not None else _date.today()
+            where = "symbol = ?"
             params: List[Any] = [sym]
-            limit_clause = ""
-            if limit is not None:
-                limit_clause = " LIMIT ?"
-                params.append(int(limit))
+            if real_only:
+                where += (
+                    " AND source = 'fmp' AND quarter BETWEEN 1 AND 4 AND year >= ?"
+                )
+                params.append(_INSIDER_MIN_PLAUSIBLE_YEAR)
 
             with self._lock:
                 with session_scope(self.Session) as session:
@@ -3795,32 +4008,152 @@ class HistoricalStore:
                     db_rows = conn.execute(
                         "SELECT symbol, year, quarter, acquired_transactions, "
                         "disposed_transactions, acquired_disposed_ratio, total_acquired, "
-                        "total_disposed, total_purchases, total_sales, source, fetched_at "
-                        "FROM insider_stats WHERE symbol = ? "
-                        f"ORDER BY year DESC, quarter DESC{limit_clause}",  # nosec B608
+                        "total_disposed, total_purchases, total_sales, source, fetched_at, "
+                        f"cik FROM insider_stats WHERE {where} "  # nosec B608
+                        "ORDER BY year DESC, quarter DESC",
                         tuple(params),
                     ).fetchall()
 
-            return [
-                {
+            out: List[Dict[str, Any]] = []
+            for r in db_rows:
+                if real_only or min_lag_days is not None:
+                    q_end = _insider_quarter_end(r[1], r[2])
+                    if q_end is None:
+                        continue
+                    if real_only and q_end > today:
+                        continue
+                    if min_lag_days is not None and (today - q_end).days < int(min_lag_days):
+                        continue
+                out.append({
                     "symbol": r[0],
                     "year": r[1],
                     "quarter": r[2],
                     "acquired_transactions": r[3],
                     "disposed_transactions": r[4],
-                    "acquired_disposed_ratio": r[5],
+                    "acquired_disposed_ratio": _insider_ratio_or_none(r[5], r[4]),
                     "total_acquired": r[6],
                     "total_disposed": r[7],
                     "total_purchases": r[8],
                     "total_sales": r[9],
                     "source": r[10],
                     "fetched_at": r[11],
-                }
-                for r in db_rows
-            ]
+                    "cik": r[12],
+                })
+                if limit is not None and len(out) >= int(limit):
+                    break
+            return out
         except Exception as exc:
             logger.warning("HistoricalStore.get_insider_stats(%s) failed: %s", sym, exc)
             return []
+
+    def prune_insider_junk(
+        self, *, dry_run: bool = True, as_of: Optional[Any] = None,
+    ) -> Dict[str, Any]:
+        """One-time cleanup of vendor junk in ``insider_stats``.
+
+        Junk = a non-sentinel row whose year is < 1990 (year 0, year 24), whose
+        quarter is not 1-4, or whose quarter ends after ``as_of`` (dated
+        2027-2031 by a mistyped transaction date). ``get_insider_stats`` already
+        excludes all of it; this only tidies the table.
+
+        NEVER touches the ``(symbol, 0, 0, 'fmp-no-data')`` sentinels: those are
+        how ``mark_insider_fetched`` tells the cadence gate "fetched, FMP has
+        nothing". If a deleted junk row held a symbol's freshest ``fetched_at``
+        the symbol's sentinel is re-stamped with it, so pruning never makes a
+        symbol look due early. Also NULLs the stored ratio where
+        ``disposed_transactions = 0`` (the vendor's undefined 0.0). The version
+        table is never modified. Idempotent: a second run finds nothing.
+
+        ``dry_run=True`` (the default) changes nothing and returns the report.
+        Never raises: a failure returns ``{"error": ...}``.
+        """
+        try:
+            from datetime import date as _date
+
+            from db_config import session_scope, get_dbapi_connection
+
+            today = as_of if as_of is not None else _date.today()
+            report: Dict[str, Any] = {
+                "dry_run": bool(dry_run), "scanned": 0, "junk_rows": 0,
+                "by_reason": {}, "symbols_affected": 0,
+                "sentinels_kept": 0, "cadence_restamped": 0,
+                "undefined_ratio_rows_nulled": 0, "examples": [],
+            }
+            with self._lock:
+                with session_scope(self.Session) as session:
+                    raw_conn = session.connection().connection
+                    conn = get_dbapi_connection(raw_conn)
+                    all_rows = conn.execute(
+                        "SELECT symbol, year, quarter, source, fetched_at, "
+                        "acquired_disposed_ratio, disposed_transactions "
+                        "FROM insider_stats"
+                    ).fetchall()
+                    report["scanned"] = len(all_rows)
+
+                    junk: List[tuple] = []
+                    kept_max: Dict[str, str] = {}
+                    undefined: List[tuple] = []
+                    for sym, year, quarter, source, fetched_at, ratio, disp_tx in all_rows:
+                        if year == 0 and quarter == 0 and source == _INSIDER_SENTINEL_SOURCE:
+                            report["sentinels_kept"] += 1
+                            kept_max[sym] = max(kept_max.get(sym, ""), fetched_at or "")
+                            continue
+                        reason = None
+                        if year is None or year < _INSIDER_MIN_PLAUSIBLE_YEAR:
+                            reason = "implausible_year"
+                        elif quarter is None or not 1 <= quarter <= 4:
+                            reason = "invalid_quarter"
+                        else:
+                            q_end = _insider_quarter_end(year, quarter)
+                            if q_end is None:
+                                reason = "implausible_year"
+                            elif q_end > today:
+                                reason = "future_quarter"
+                        if reason:
+                            junk.append((sym, year, quarter, reason, fetched_at))
+                            continue
+                        kept_max[sym] = max(kept_max.get(sym, ""), fetched_at or "")
+                        if ratio is not None and disp_tx == 0:
+                            undefined.append((sym, year, quarter))
+
+                    deleted_max: Dict[str, str] = {}
+                    for sym, year, quarter, reason, fetched_at in junk:
+                        report["by_reason"][reason] = report["by_reason"].get(reason, 0) + 1
+                        deleted_max[sym] = max(deleted_max.get(sym, ""), fetched_at or "")
+                        if len(report["examples"]) < 10:
+                            report["examples"].append(
+                                {"symbol": sym, "year": year, "quarter": quarter, "reason": reason}
+                            )
+                    restamp = {
+                        sym: ts for sym, ts in deleted_max.items()
+                        if ts and ts > kept_max.get(sym, "")
+                    }
+                    report["junk_rows"] = len(junk)
+                    report["symbols_affected"] = len(deleted_max)
+                    report["cadence_restamped"] = len(restamp)
+                    report["undefined_ratio_rows_nulled"] = len(undefined)
+
+                    if not dry_run:
+                        conn.executemany(
+                            "DELETE FROM insider_stats WHERE symbol = ? AND year = ? AND quarter = ?",
+                            [(j[0], j[1], j[2]) for j in junk],
+                        )
+                        conn.executemany(
+                            "INSERT OR REPLACE INTO insider_stats "
+                            "(symbol, year, quarter, fetched_at, source) "
+                            "VALUES (?, 0, 0, ?, ?)",
+                            [(sym, ts, _INSIDER_SENTINEL_SOURCE) for sym, ts in restamp.items()],
+                        )
+                        conn.executemany(
+                            "UPDATE insider_stats SET acquired_disposed_ratio = NULL "
+                            "WHERE symbol = ? AND year = ? AND quarter = ?",
+                            undefined,
+                        )
+            return report
+        except Exception as exc:
+            logger.warning("HistoricalStore.prune_insider_junk failed: %s", exc)
+            self._safe_rollback()
+            return {"error": str(exc)}
 
     def latest_insider_fetched_at(self, symbol: str) -> Optional[str]:
         """Most recent ``fetched_at`` across *symbol*'s insider rows.
@@ -5921,6 +6254,38 @@ def _int_or_none(v) -> Optional[int]:
         return None
 
 
+def _insider_quarter_end(year: Any, quarter: Any):
+    """Last calendar day of ``(year, quarter)``, or None when it cannot exist
+    (quarter outside 1-4, year outside 1-9999)."""
+    from datetime import date as _date
+
+    y, q = _int_or_none(year), _int_or_none(quarter)
+    if y is None or q is None or not 1 <= q <= 4:
+        return None
+    month, day = {1: (3, 31), 2: (6, 30), 3: (9, 30), 4: (12, 31)}[q]
+    try:
+        return _date(y, month, day)
+    except ValueError:
+        return None
+
+
+def _insider_ratio_or_none(ratio: Any, disposed_transactions: Any) -> Optional[float]:
+    """The stored acquired/disposed ratio, or None when it is undefined.
+
+    FMP writes ``0.0`` when there are no dispositions; that is "undefined", not
+    "no buying" (CONSTRAINT #4). Only a ratio with ``disposed_transactions > 0``
+    is a measurement; a missing disposed count with a non-zero ratio is kept
+    (a non-zero value cannot be the undefined-ratio 0.0).
+    """
+    value = _float_or_none(ratio)
+    if value is None:
+        return None
+    disposed = _int_or_none(disposed_transactions)
+    if disposed is None:
+        return value if value != 0.0 else None
+    return value if disposed > 0 else None
+
+
 # ── Bars: clock seam, calendar window, NYSE calendar, bar finality ──────────
 
 def _now_et() -> datetime:
@@ -6503,3 +6868,34 @@ def _source_name(provider, raw: Optional[Dict[str, Any]] = None) -> str:
         if embedded:
             return str(embedded)
     return getattr(provider, "source_name", type(provider).__name__.lower())
+
+
+def _main(argv: Optional[List[str]] = None) -> int:
+    """Maintenance entry: ``python -m data.historical_store prune-insider-junk``.
+
+    Dry-run unless ``--apply`` is given; prints the report as JSON.
+    """
+    import argparse
+
+    parser = argparse.ArgumentParser(prog="python -m data.historical_store")
+    sub = parser.add_subparsers(dest="command", required=True)
+    prune = sub.add_parser(
+        "prune-insider-junk",
+        help="delete junk insider_stats rows (year 0/24, bad quarter, future-dated); "
+             "never the fmp-no-data cadence sentinels",
+    )
+    mode = prune.add_mutually_exclusive_group()
+    mode.add_argument("--dry-run", action="store_true", help="report only (the default)")
+    mode.add_argument("--apply", action="store_true", help="actually delete (idempotent)")
+    prune.add_argument("--db-path", default=None, help="DB file (default: the live store)")
+    args = parser.parse_args(argv)
+
+    logging.basicConfig(level=logging.INFO)
+    store = HistoricalStore(db_path=args.db_path)
+    report = store.prune_insider_junk(dry_run=not args.apply)
+    print(json.dumps(report, indent=2, sort_keys=True))
+    return 1 if "error" in report else 0
+
+
+if __name__ == "__main__":  # pragma: no cover - thin CLI wrapper
+    raise SystemExit(_main())

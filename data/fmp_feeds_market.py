@@ -77,6 +77,7 @@ BOTH operands of the division (``total_acquired`` can independently be
 from __future__ import annotations
 
 import logging
+import math
 import threading
 import time
 from typing import Any, Dict, List, Optional
@@ -183,6 +184,38 @@ def _pct_to_fraction(value: Any) -> float:
     return raw / 100.0
 
 
+def _insider_ratio(
+    vendor_ratio: Any, acquired_tx: Optional[int], disposed_tx: Optional[int],
+) -> float:
+    """``acquired_transactions / disposed_transactions``, NaN when undefined.
+
+    FMP's ``acquiredDisposedRatio`` is a TRANSACTION-count ratio (it equals
+    ``acquiredTransactions / disposedTransactions`` on every stored row where
+    both are defined) and the vendor writes ``0.0`` when there are no
+    dispositions. That 0.0 means "undefined", not "no buying": the most
+    bullish quarter would read as the most bearish. So the vendor figure is
+    only believed when ``disposed_transactions > 0``. When the vendor figure
+    is absent the ratio is recomputed from the transaction counts (the same
+    unit), never from share totals (a different unit). Every other case is
+    NaN (CONSTRAINT #4).
+    """
+    if disposed_tx is not None and disposed_tx > 0:
+        if vendor_ratio is not None:
+            parsed = _safe_float(vendor_ratio)
+            if parsed is not None and math.isfinite(parsed):
+                return parsed
+        if acquired_tx is not None:
+            return acquired_tx / disposed_tx
+        return float("nan")
+    if disposed_tx is None and vendor_ratio is not None:
+        # Disposed count unreadable: a non-zero vendor ratio cannot be the
+        # undefined-ratio 0.0, so it is the only case that can be believed.
+        parsed = _safe_float(vendor_ratio)
+        if parsed is not None and math.isfinite(parsed) and parsed != 0.0:
+            return parsed
+    return float("nan")
+
+
 def fetch_insider_stats(
     symbol: str, *, strict: bool = False,
 ) -> Optional[List[Dict[str, Any]]]:
@@ -193,7 +226,7 @@ def fetch_insider_stats(
     ``HistoricalStore.upsert_insider_stats``'s row schema: ``symbol``,
     ``year``, ``quarter``, ``acquired_transactions``, ``disposed_transactions``,
     ``acquired_disposed_ratio``, ``total_acquired``, ``total_disposed``,
-    ``total_purchases``, ``total_sales``, ``source``.
+    ``total_purchases``, ``total_sales``, ``cik``, ``source``.
 
     Includes EVERY quarter the vendor returns — deliberately does NOT apply
     the minimum-lag filter here. That belongs downstream, in
@@ -205,15 +238,12 @@ def fetch_insider_stats(
     ``FMP_INSIDER_MIN_LAG_DAYS`` and recover the now-qualifying quarters
     without re-fetching from the vendor.
 
-    ``acquired_disposed_ratio`` is taken from FMP's own
-    ``acquiredDisposedRatio`` field when present; otherwise it is computed as
-    ``total_acquired / total_disposed`` when BOTH operands are present
-    (``_safe_float`` now returns ``None``, not NaN, for a missing/unparseable
-    one) and ``total_disposed > 0``, and NaN in every other case — never a
-    fabricated ratio (CONSTRAINT #4), and never a ``TypeError`` from dividing
-    by/with a ``None`` operand. A row missing ``year``/``quarter`` (the
-    primary-key fields) is dropped — it cannot be stored or lag-filtered
-    without them.
+    ``acquired_disposed_ratio`` is a TRANSACTION-count ratio, NaN whenever
+    ``disposed_transactions`` is not > 0 (FMP writes ``0.0`` there for
+    "undefined"; see ``_insider_ratio``). A row missing ``year``/``quarter``
+    (the primary-key fields) is dropped -- it cannot be stored or lag-filtered
+    without them. ``cik`` (the SEC issuer id, a string) is kept so a reused
+    ticker's history can be told apart.
 
     ``[]`` on ANY failure — a rejected key, a malformed response, a symbol
     with zero rows, or an unexpected exception. Never raises (CONSTRAINT #6).
@@ -259,25 +289,21 @@ def fetch_insider_stats(
 
             total_acquired = _safe_float(row.get("totalAcquired"))
             total_disposed = _safe_float(row.get("totalDisposed"))
+            acquired_tx = _safe_int(row.get("acquiredTransactions"))
+            disposed_tx = _safe_int(row.get("disposedTransactions"))
 
-            vendor_ratio = row.get("acquiredDisposedRatio")
-            if vendor_ratio is not None:
-                ratio = _safe_float(vendor_ratio)
-            elif (
-                total_disposed is not None
-                and total_disposed > 0
-                and total_acquired is not None
-            ):
-                ratio = total_acquired / total_disposed
-            else:
-                ratio = float("nan")
+            ratio = _insider_ratio(
+                row.get("acquiredDisposedRatio"), acquired_tx, disposed_tx,
+            )
+            cik = str(row.get("cik") or "").strip() or None
 
             rows_out.append({
                 "symbol": (str(row.get("symbol") or "").strip().upper() or sym),
                 "year": year,
                 "quarter": quarter,
-                "acquired_transactions": _safe_int(row.get("acquiredTransactions")),
-                "disposed_transactions": _safe_int(row.get("disposedTransactions")),
+                "cik": cik,
+                "acquired_transactions": acquired_tx,
+                "disposed_transactions": disposed_tx,
                 "acquired_disposed_ratio": ratio,
                 "total_acquired": total_acquired,
                 "total_disposed": total_disposed,
