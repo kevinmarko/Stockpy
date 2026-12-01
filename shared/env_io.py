@@ -420,6 +420,12 @@ ALLOWED_KEYS: tuple[str, ...] = (
     "FMP_RETRY_BACKOFF_SECONDS",          # float — exponential-backoff base
     "FMP_COOLDOWN_THRESHOLD",             # int  — consecutive failures that open the breaker
     "FMP_COOLDOWN_SECONDS",               # float — how long the breaker stays open
+    "FMP_USAGE_METER_ENABLED",            # bool — byte ledger + bulk admission + EOD runaway cap
+    "FMP_PLAN_30D_LIMIT_MB",              # int  — BASE plan 30-day data limit (MB)
+    "FMP_PLAN_BOOST_MB",                  # int  — temporary boost MB (0 = none)
+    "FMP_PLAN_BOOST_UNTIL",               # str  — ISO datetime the boost ends (naive = US/Eastern)
+    "FMP_BULK_DAILY_BUDGET_MB",           # int  — bulk-job MB per noon-to-noon ET day
+    "FMP_BULK_WEEKLY_BUDGET_MB",          # int  — bulk-job MB per trailing 7 days
     "FMP_QUOTES_ENABLED",                 # bool — also needs MARKET_DATA_PROVIDER=fmp
     "FMP_BARS_ENABLED",                   # bool — also needs MARKET_DATA_PROVIDER=fmp
     "FMP_FUNDAMENTALS_ENABLED",           # bool — also needs FUNDAMENTALS_SOURCE=fmp

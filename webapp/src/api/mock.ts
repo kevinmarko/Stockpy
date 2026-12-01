@@ -2340,6 +2340,13 @@ const MOCK_DANGEROUS_KEYS = new Set([
   "PROMPT_REGISTRY_WRITES_ENABLED",
   "RAG_QUERY_API_ENABLED",
   "STRATEGY_WRITES_ENABLED",
+  // 2026-12-01: FMP byte ledger and bulk-job admission (data/fmp_usage.py).
+  "FMP_USAGE_METER_ENABLED",
+  "FMP_PLAN_30D_LIMIT_MB",
+  "FMP_PLAN_BOOST_MB",
+  "FMP_PLAN_BOOST_UNTIL",
+  "FMP_BULK_DAILY_BUDGET_MB",
+  "FMP_BULK_WEEKLY_BUDGET_MB",
 ]);
 
 // ---------------------------------------------------------------------------
@@ -4466,6 +4473,70 @@ const FEATURE_FLAGS_TUNABLE_DEFS: MockTunableDef[] = [
     options: ["off", "shadow", "primary"],
     description:
       "Which process writes the Robinhood execution queue. 'shadow' writes a comparison copy under OUTPUT_DIR/shadow/ only; 'primary' (step 5.3) hands the real queue to the daemon.",
+  },
+  // FMP byte ledger and bulk-job admission (data/fmp_usage.py, PR 2a). The mock
+  // shows the defaults: no boost (FMP_PLAN_BOOST_UNTIL null, as the live API sends it).
+  {
+    group: "Write & Execution Gates",
+    key: "FMP_USAGE_METER_ENABLED",
+    type: "boolean",
+    value: true,
+    default: true,
+    description:
+      "Record every FMP response's bytes in the usage ledger and enforce bulk-job admission and the 500 MB/day EOD runaway cap. Off: nothing is metered and bulk jobs run unmetered.",
+  },
+  {
+    group: "Write & Execution Gates",
+    key: "FMP_PLAN_30D_LIMIT_MB",
+    type: "number",
+    value: 20000,
+    default: 20000,
+    min: 0,
+    step: 1000,
+    description:
+      "The BASE FMP plan's rolling 30-day data limit in MB. Never edited for a temporary boost: use FMP_PLAN_BOOST_MB / FMP_PLAN_BOOST_UNTIL, which end on their own.",
+  },
+  {
+    group: "Write & Execution Gates",
+    key: "FMP_PLAN_BOOST_MB",
+    type: "number",
+    value: 0,
+    default: 0,
+    min: 0,
+    step: 1000,
+    description:
+      "Extra 30-day MB a temporary FMP data boost adds until FMP_PLAN_BOOST_UNTIL. 0 = no boost. While active, downloads must still fit 0.9 x the base plan once the boost ends.",
+  },
+  {
+    group: "Write & Execution Gates",
+    key: "FMP_PLAN_BOOST_UNTIL",
+    type: "string",
+    value: null,
+    default: null,
+    description:
+      "When the FMP boost ends (ISO datetime; a naive value is US/Eastern). Empty = no boost. After it, the limit is the base plan again with no edit.",
+  },
+  {
+    group: "Write & Execution Gates",
+    key: "FMP_BULK_DAILY_BUDGET_MB",
+    type: "number",
+    value: 1500,
+    default: 1500,
+    min: 0,
+    step: 100,
+    description:
+      "MB admitted FMP bulk jobs may reserve per bulk day (noon ET to noon ET).",
+  },
+  {
+    group: "Write & Execution Gates",
+    key: "FMP_BULK_WEEKLY_BUDGET_MB",
+    type: "number",
+    value: 4000,
+    default: 4000,
+    min: 0,
+    step: 100,
+    description:
+      "MB admitted FMP bulk jobs may reserve over any trailing 7 days.",
   },
   {
     group: "Write & Execution Gates",

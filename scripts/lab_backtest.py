@@ -373,10 +373,12 @@ def default_sector_map() -> Dict[str, str]:
     return load_ticker_sectors()
 
 
-def fmp_fetch_bars(tickers: List[str], start: str, end: str, variant: str) -> Dict[str, pd.DataFrame]:
+def fmp_fetch_bars(tickers: List[str], start: str, end: str, variant: str,
+                   job: Any = None) -> Dict[str, pd.DataFrame]:
     """FMP daily OHLCV per symbol for one adjustment ``variant``, with the
     same reshape path ``scripts/refresh_validations.py`` uses. A symbol that
-    fails is logged and left out, never filled in."""
+    fails is logged and left out, never filled in. ``job`` is the admitted
+    ``data.fmp_usage.Job`` every request is charged to (``load_bars``)."""
     import concurrent.futures
 
     from data import fmp_client
@@ -384,7 +386,11 @@ def fmp_fetch_bars(tickers: List[str], start: str, end: str, variant: str) -> Di
 
     def one(sym: str) -> Tuple[str, Optional[pd.DataFrame]]:
         try:
-            payload = fmp_client.historical_eod_full_range(sym, variant=variant, from_date=start, to_date=end)
+            if job is not None:
+                payload = fmp_client.historical_eod_full_range(sym, variant=variant, from_date=start,
+                                                               to_date=end, job=job)
+            else:
+                payload = fmp_client.historical_eod_full_range(sym, variant=variant, from_date=start, to_date=end)
             frame = _fmp_bars_payload_to_df(payload)
             if frame is None or frame.empty:
                 return sym, None
@@ -411,6 +417,34 @@ def wide(bars: Dict[str, pd.DataFrame], column: str) -> pd.DataFrame:
     return pd.DataFrame(series).sort_index()
 
 
+def _accepts_job(fetch: Callable[..., Any]) -> bool:
+    import inspect
+
+    try:
+        params = inspect.signature(fetch).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    return any(p.name == "job" or p.kind is inspect.Parameter.VAR_KEYWORD for p in params)
+
+
+def admit_bars_job(name: str, symbols: Sequence[str], start: str, end: str, *, variants: int,
+                   force: bool = False) -> Any:
+    """Admit one FMP bulk job for ``symbols`` x ``variants`` daily-bar windows
+    (plan §4.3: symbols x variants x rows x 140 B, plus a 10% allowance for
+    estimate error). Prints the reservation and the remaining budget to stderr
+    before anything is fetched. Raises ``fmp_usage.NotAdmitted`` (exit 75)
+    unless the WHOLE list is admitted: without the bar store (PR 2b) a prefix
+    could not be kept, so fetching one would only spend budget."""
+    from data import fmp_usage
+
+    per_symbol = fmp_usage.estimate_eod_bytes(start, end, variants=variants)
+    estimates = {s: per_symbol for s in symbols}
+    allowance_mb = max(1.0, 0.1 * per_symbol * len(estimates) / fmp_usage.MB)
+    job = fmp_usage.admit(name, estimates, refetch_allowance_mb=allowance_mb, force=force)
+    print(job.describe(), file=sys.stderr)
+    return job.require_complete()
+
+
 def load_bars(
     symbols: List[str],
     start: str,
@@ -419,6 +453,7 @@ def load_bars(
     cache: Optional[Path],
     *,
     match_end: bool = True,
+    force: bool = False,
 ) -> Dict[str, Any]:
     """Return ``{"adj_close", "raw_close", "raw_volume", "requested",
     "fetched_returns", "fetched_universe", "end"}``, using ``cache`` when it
@@ -430,6 +465,11 @@ def load_bars(
     returned ``"end"`` is the cached one. Only a cache that was itself made
     without ``--end`` is reused this way: one made for an explicit end date
     (an old window, say) is kept for runs that ask for that date.
+
+    A fetch first needs an admitted FMP job for every symbol in both variants
+    (``admit_bars_job``; ``force`` lifts only the bulk-hours rule). A refusal
+    raises ``data.fmp_usage.NotAdmitted`` before any request, and nothing is
+    written.
     """
     key = {"symbols": symbols, "start": start, "end": end,
            "variants": [RETURNS_VARIANT, UNIVERSE_VARIANT]}
@@ -445,8 +485,13 @@ def load_bars(
             data["end"] = cached_key.get("end")
             return data
         logger.info("cache %s was made for a different request; refetching", cache)
-    adj = fetch(symbols, start, end, RETURNS_VARIANT)
-    raw = fetch(symbols, start, end, UNIVERSE_VARIANT)
+    job = admit_bars_job("lab_backtest.load_bars", symbols, start, end, variants=2, force=force)
+    try:
+        kw = {"job": job} if (job.metered and _accepts_job(fetch)) else {}
+        adj = fetch(symbols, start, end, RETURNS_VARIANT, **kw)
+        raw = fetch(symbols, start, end, UNIVERSE_VARIANT, **kw)
+    finally:
+        job.close()
     data = {
         "adj_close": wide(adj, "Close"),
         "raw_close": wide(raw, "Close"),
@@ -1529,6 +1574,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help=("--study l9 only: compute L9's distribution over one frozen group's window "
                          "(e.g. l5_short_term_reversal), for a group frozen after L9's own read "
                          "(l9_random_lottery.md item 14). Never frozen by this script."))
+    p.add_argument("--force", action="store_true",
+                   help="run an FMP bar fetch in daytime (04:00-20:00 ET weekdays); logged")
     p.add_argument("--n-draws", type=int, default=lab_stats.DEFAULT_N_DRAWS, help=argparse.SUPPRESS)
     return p
 
@@ -1588,7 +1635,7 @@ def main(argv: Optional[Sequence[str]] = None, *, fetch: Optional[BarsFetcher] =
         finally:
             conn.close()
         data = load_bars(symbols, args.start, args.end, fetch or fmp_fetch_bars, args.bars_cache,
-                         match_end=end_given)
+                         match_end=end_given, force=args.force)
         args.end = data.get("end") or args.end
         if cost_model is None:
             from execution.cost_model import TieredCostModel
@@ -1675,6 +1722,11 @@ def main(argv: Optional[Sequence[str]] = None, *, fetch: Optional[BarsFetcher] =
         print(str(exc), file=sys.stderr)
         return 1
     except Exception as exc:  # noqa: BLE001 -- top-level CLI error
+        from data.fmp_usage import NotAdmitted
+
+        if isinstance(exc, NotAdmitted):
+            print(f"FMP job not admitted; nothing fetched or written: {exc}", file=sys.stderr)
+            return exc.exit_code
         logger.error("lab backtest failed: %s", exc, exc_info=True)
         print(f"lab backtest failed: {exc}", file=sys.stderr)
         return 1

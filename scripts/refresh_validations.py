@@ -2202,6 +2202,15 @@ _AROON_LENGTH = 25
 _EWMA_VOL_ALPHA = 0.06  # RiskMetrics lambda=0.94, same as _build_garch_voltarget_adapter
 
 
+def _is_not_admitted(exc: BaseException) -> bool:
+    """True when ``exc`` is an FMP bulk-job refusal (``data.fmp_usage``)."""
+    try:
+        from data.fmp_usage import NotAdmitted
+    except Exception:  # noqa: BLE001
+        return False
+    return isinstance(exc, NotAdmitted)
+
+
 def _fetch_fmp_ohlcv_batch(
     tickers: List[str], start_date: str, end_date: str
 ) -> Dict[str, pd.DataFrame]:
@@ -2240,8 +2249,15 @@ def _fetch_fmp_ohlcv_batch(
     Returns a dict keyed by ticker, each value a DataFrame with columns
     exactly ``['Open', 'High', 'Low', 'Close', 'Volume']`` and a tz-naive,
     ascending-sorted ``DatetimeIndex``.
+
+    FMP bulk admission (``data/fmp_usage.py``, plan §4.3): the batch first
+    needs an admitted job for EVERY ticker (tickers x rows x 140 B plus a 10%
+    allowance), printed to stderr with the remaining budget. A refusal raises
+    ``data.fmp_usage.NotAdmitted`` before any request; the strategy then
+    reports the refusal (``fmp_not_admitted``) and the CLI exits 75. Bulk hours
+    are 20:00-04:00 ET on weekdays; ``--force`` lifts only that rule.
     """
-    from data import fmp_client
+    from data import fmp_client, fmp_usage
     from data.market_data import (
         _fmp_bars_payload_to_df,
         _warn_once_if_fmp_bars_adjustment_mismatched,
@@ -2256,11 +2272,24 @@ def _fetch_fmp_ohlcv_batch(
     variant = str(getattr(settings, "FMP_BARS_ADJUSTMENT", "dividend-adjusted") or "dividend-adjusted")
     _warn_once_if_fmp_bars_adjustment_mismatched(variant)
 
+    per_ticker = fmp_usage.estimate_eod_bytes(start_date, end_date)
+    job = fmp_usage.admit(
+        "refresh_validations.fetch_ohlcv", {t: per_ticker for t in ordered},
+        refetch_allowance_mb=max(1.0, 0.1 * per_ticker * len(ordered) / fmp_usage.MB),
+    )
+    print(job.describe(), file=sys.stderr)
+    job.require_complete()
+
     def _fetch_one(ticker: str) -> Tuple[str, Optional[pd.DataFrame]]:
         try:
-            payload = fmp_client.historical_eod_full_range(
-                ticker, variant=variant, from_date=start_date, to_date=end_date,
-            )
+            if job.metered:
+                payload = fmp_client.historical_eod_full_range(
+                    ticker, variant=variant, from_date=start_date, to_date=end_date, job=job,
+                )
+            else:
+                payload = fmp_client.historical_eod_full_range(
+                    ticker, variant=variant, from_date=start_date, to_date=end_date,
+                )
             sub = _fmp_bars_payload_to_df(payload)
             if sub is None or sub.empty:
                 return ticker, None
@@ -2275,10 +2304,13 @@ def _fetch_fmp_ohlcv_batch(
             return ticker, None
 
     workers = min(16, len(ordered))
-    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
-        for ticker, sub in executor.map(_fetch_one, ordered):
-            if sub is not None:
-                out[ticker] = sub
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
+            for ticker, sub in executor.map(_fetch_one, ordered):
+                if sub is not None:
+                    out[ticker] = sub
+    finally:
+        job.close()
     return out
 
 
@@ -5072,6 +5104,7 @@ def _validate_single_strategy(
             "strategy_id": name,
             "deployable": False,
             "error": str(exc),
+            **({"fmp_not_admitted": True} if _is_not_admitted(exc) else {}),
             "report_date": date.today().isoformat(),
         }
 
@@ -5193,6 +5226,7 @@ def run_validations(
                     "strategy_id": name,
                     "deployable": False,
                     "error": f"Price download failed: {exc}",
+                    **({"fmp_not_admitted": True} if _is_not_admitted(exc) else {}),
                     "report_date": date.today().isoformat(),
                 }
                 for name in strategies
@@ -5420,7 +5454,19 @@ def main(argv: Optional[List[str]] = None) -> int:
             "[, error]}. The human pass/fail table is still printed above it."
         ),
     )
+    parser.add_argument(
+        "--force", action="store_true",
+        help=(
+            "Let FMP bar downloads run in daytime (04:00-20:00 ET on weekdays). "
+            "Bulk FMP jobs otherwise run 20:00-04:00 ET on weekdays and any time "
+            "on weekends; the byte budget still applies. Logged."
+        ),
+    )
     args = parser.parse_args(argv)
+    if args.force:
+        from data import fmp_usage
+
+        fmp_usage.allow_daytime_bulk("scripts.refresh_validations --force")
 
     strats: Optional[List[str]] = (
         [s.strip() for s in args.strategies.split(",") if s.strip()]
@@ -5464,6 +5510,12 @@ def main(argv: Optional[List[str]] = None) -> int:
         }
         print(json.dumps(json_out))
 
+    if any(s.get("fmp_not_admitted") for s in results.values()):
+        from data.fmp_usage import EXIT_NOT_ADMITTED
+
+        print("FMP bulk job not admitted for at least one strategy (see the FMP job line above); "
+              "nothing was downloaded for it.", file=sys.stderr)
+        return EXIT_NOT_ADMITTED
     any_fail = any(
         "error" in s or not s.get("deployable", False) for s in results.values()
     )

@@ -15,6 +15,7 @@ import hashlib
 import logging
 import math
 import re
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal, Optional
 
@@ -1809,6 +1810,67 @@ class Settings(BaseSettings):
             "multi-hour daemon on the fallback after a single bad minute)."
         ),
     )
+    # ── FMP byte ledger and bulk-job admission (data/fmp_usage.py) ────────────
+    FMP_USAGE_METER_ENABLED: bool = Field(
+        default=True,
+        description=(
+            "Record every FMP response's bytes in LOCAL_DATA_ROOT/fmp_usage/ledger.db and "
+            "enforce bulk-job admission and the 500 MB/day EOD runaway cap per process "
+            "label. Off: nothing is metered, bulk jobs run unmetered (logged) and no cap "
+            "applies (docs/FMP_INTEGRATION.md §13)."
+        ),
+    )
+    FMP_PLAN_30D_LIMIT_MB: int = Field(
+        default=20000,
+        ge=0,
+        description=(
+            "The BASE FMP plan's rolling 30-day data limit, in MB (1 MB = 1,000,000 bytes). "
+            "Never edited for a temporary boost: use FMP_PLAN_BOOST_MB / "
+            "FMP_PLAN_BOOST_UNTIL, which end on their own. Bulk jobs may use at most 0.9 x "
+            "the limit in force, minus usage and 30 days of the non-job rate."
+        ),
+    )
+    FMP_PLAN_BOOST_MB: int = Field(
+        default=0,
+        ge=0,
+        description=(
+            "Extra 30-day MB a temporary FMP data boost adds to FMP_PLAN_30D_LIMIT_MB while "
+            "the time is before FMP_PLAN_BOOST_UNTIL. 0 = no boost. While a boost is active, "
+            "admission also requires the window projected to FMP_PLAN_BOOST_UNTIL to fit 0.9 x "
+            "the base plan, so what is downloaded during the boost still fits once it ends."
+        ),
+    )
+    FMP_PLAN_BOOST_UNTIL: Optional[datetime] = Field(
+        default=None,
+        description=(
+            "When the FMP boost ends (ISO datetime; a naive value is US/Eastern). None = no "
+            "boost. After this time the limit is the base plan again with no edit. If the "
+            "boost renews, move it forward by a month; if it is cancelled, leave it."
+        ),
+    )
+    FMP_BULK_DAILY_BUDGET_MB: int = Field(
+        default=1500,
+        ge=0,
+        description=(
+            "MB that admitted FMP bulk jobs (lab bar loads, refresh_validations, the forecast "
+            "backfill) may reserve per bulk day (noon ET to noon ET, so one evening+night "
+            "window is one day)."
+        ),
+    )
+    FMP_BULK_WEEKLY_BUDGET_MB: int = Field(
+        default=4000,
+        ge=0,
+        description="MB that admitted FMP bulk jobs may reserve over any trailing 7 days.",
+    )
+
+    @field_validator("FMP_PLAN_BOOST_UNTIL", mode="before")
+    @classmethod
+    def _blank_boost_until_is_none(cls, v: Any) -> Any:
+        """An empty .env value means no boost, not a parse error."""
+        if v is None or (isinstance(v, str) and not v.strip()):
+            return None
+        return v
+
     # ── FMP feed master gates (all default True by explicit operator decision) ───
     FMP_QUOTES_ENABLED: bool = Field(
         default=True,

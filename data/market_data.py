@@ -1020,6 +1020,50 @@ def reset_fmp_bars_adjustment_warning() -> None:
 _FMP_LAZY_INIT_LOCK = threading.Lock()
 
 
+def _et_after_bar_cutoff() -> bool:
+    """True once today's daily bar is final (``historical_store``'s 16:30 ET
+    cutoff), through the same clock seam as :func:`_et_today`. False when the
+    clock cannot be read (the cache then refreshes at the cutoff anyway)."""
+    try:
+        from data import historical_store as _hs
+
+        now = _hs._now_et()
+        return (now.hour, now.minute) >= tuple(_hs._BAR_FINAL_CUTOFF_ET)
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _et_today() -> date:
+    """Today's US/Eastern date through the bars store's clock seam
+    (``data.historical_store._now_et``), so FMPProvider's windows and the beta
+    day cache roll over at ET midnight, not at the host's local midnight.
+    Falls back to the ET wall clock if that module cannot be imported."""
+    try:
+        from data import historical_store as _hs
+
+        return _hs._now_et().date()
+    except Exception:  # noqa: BLE001
+        from zoneinfo import ZoneInfo
+
+        return datetime.now(ZoneInfo("America/New_York")).date()
+
+
+# Per-symbol beta for the current ET date and session state:
+# ``{(SYMBOL, et_date, after_close): beta}``. FMP beta costs two ~806-day EOD
+# windows (~550 rows) per fundamentals miss, every 2.5-5 h (FMP API usage guide
+# M3). Before the bar-finality cutoff (16:30 ET) the window ends in today's
+# unfinished bar, so a beta cached then is reused only until the cutoff and
+# recomputed once with the final bar (batch review 2026-12-01). Only a finite beta is cached (a NaN from an outage is
+# retried); entries of earlier dates are dropped on write.
+_BETA_DAY_CACHE: Dict[Tuple[str, date, bool], float] = {}
+_BETA_DAY_CACHE_LOCK = threading.Lock()
+
+
+def reset_beta_day_cache() -> None:
+    with _BETA_DAY_CACHE_LOCK:
+        _BETA_DAY_CACHE.clear()
+
+
 class FMPProvider(MarketDataProvider):
     """Financial Modeling Prep (FMP) market-data provider.
 
@@ -1306,7 +1350,9 @@ class FMPProvider(MarketDataProvider):
         from data import fmp_client
 
         # Plan fallback: some FMP plans (Starter) refuse /batch-quote with
-        # HTTP 402 while serving /quote. That is an entitlement, not an outage,
+        # HTTP 402 while serving /quote. batch-quote is in
+        # fmp_client.NOT_IN_PLAN_PATHS (measured on this account), so this
+        # branch is taken on the first call with no 402 request spent. That is an entitlement, not an outage,
         # so the "don't retry N single calls against a down host" rule below
         # does not apply -- resolve per symbol via /quote instead.
         if fmp_client.is_endpoint_out_of_plan("batch-quote"):
@@ -1383,7 +1429,7 @@ class FMPProvider(MarketDataProvider):
                 )
                 _warn_once_if_fmp_bars_adjustment_mismatched(variant)
 
-                to_date = date.today()
+                to_date = _et_today()
                 from_date = to_date - timedelta(days=math.ceil(lookback_days * 1.45))
                 payload = fmp_client.historical_eod(
                     symbol,
@@ -1409,7 +1455,7 @@ class FMPProvider(MarketDataProvider):
                 return df.tail(lookback_days)
 
             elif interval == "1h":
-                to_date = date.today()
+                to_date = _et_today()
                 from_date = to_date - timedelta(days=30)
                 payload = fmp_client.intraday(
                     symbol,
@@ -1458,7 +1504,7 @@ class FMPProvider(MarketDataProvider):
             from data import fmp_client
             from data.fmp_client import FMPUnavailable
 
-            to_date = date.today()
+            to_date = _et_today()
             from_date = to_date - timedelta(days=self._beta_lookback_calendar_days())
             payload = fmp_client.historical_eod(
                 symbol,
@@ -1546,7 +1592,7 @@ class FMPProvider(MarketDataProvider):
             if len(closes) < 2:
                 return None
             idx = pd.DatetimeIndex(closes.index)
-            today = pd.Timestamp(date.today())
+            today = pd.Timestamp(_et_today())
             window_start = today - pd.Timedelta(days=lookback)
             if idx[0].normalize() > window_start + pd.Timedelta(
                 days=self._BETA_WINDOW_START_SLACK_DAYS
@@ -1604,15 +1650,30 @@ class FMPProvider(MarketDataProvider):
         FMP EOD bars only when the stored history is too short
         (:meth:`_daily_returns`). Never fabricates a neutral 1.0 (or 0.0) on
         failure — degrades to NaN, which ``map_fundamentals`` also uses for a
-        missing beta."""
+        missing beta.
+
+        Cached per symbol per ET date (``_BETA_DAY_CACHE``): a finite beta is
+        reused for the rest of the ET day instead of re-reading two EOD
+        windows on every fundamentals refresh."""
+        key = (str(symbol).upper(), _et_today(), _et_after_bar_cutoff())
+        with _BETA_DAY_CACHE_LOCK:
+            cached = _BETA_DAY_CACHE.get(key)
+        if cached is not None:
+            return cached
         try:
             from data.fmp_fundamentals import compute_beta as _compute_beta_fn
 
             stock_returns = self._daily_returns(symbol)
             market_returns = self._spy_returns()
-            return _compute_beta_fn(stock_returns, market_returns)
+            beta = float(_compute_beta_fn(stock_returns, market_returns))
         except Exception:  # pragma: no cover - defensive
             return float("nan")
+        if math.isfinite(beta):
+            with _BETA_DAY_CACHE_LOCK:
+                for stale in [k for k in _BETA_DAY_CACHE if k[1] != key[1]]:
+                    _BETA_DAY_CACHE.pop(stale, None)
+                _BETA_DAY_CACHE[key] = beta
+        return beta
 
     def get_fundamentals(self, symbol: str) -> Dict[str, Any]:
         """Fetch every FMP fundamentals payload for ``symbol`` and delegate
@@ -1645,7 +1706,11 @@ class FMPProvider(MarketDataProvider):
                 profile = self._refresh_cached_profile(profile, quote)
             key_metrics_ttm = _safe(fmp_client.key_metrics_ttm, symbol)
             ratios_ttm = _safe(fmp_client.ratios_ttm, symbol)
-            income_statement_ttm = _safe(fmp_client.income_statement_ttm, symbol)
+            # income-statement-ttm is not on this plan (measured 402s; it is in
+            # fmp_client.NOT_IN_PLAN_PATHS), so it is not requested at all:
+            # map_fundamentals takes trailing EPS from ratios-ttm's
+            # netIncomePerShareTTM instead (data/fmp_fundamentals.py).
+            income_statement_ttm = None
             dividends, _ = self._static_payload(symbol, "dividends", fmp_client.dividends)
             shares_float, _ = self._static_payload(symbol, "shares_float", fmp_client.shares_float)
 

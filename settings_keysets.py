@@ -407,6 +407,31 @@ SAFETY_CRITICAL_KEY_REASONS: dict[str, str] = {
         "this against an existing DB SPLICES two adjustment conventions into "
         "one series at the cutover date — which no test catches."
     ),
+    "FMP_USAGE_METER_ENABLED": (
+        "Turns off the FMP byte ledger, bulk-job admission and the EOD runaway "
+        "cap together: bulk jobs then run unmetered against an account whose "
+        "rolling 30-day data limit cut off every feed on 2026-11-30."
+    ),
+    "FMP_PLAN_30D_LIMIT_MB": (
+        "The base plan limit admission budgets against. Too high lets bulk jobs "
+        "spend past FMP's data limit, which refuses every FMP feed (quotes, bars, "
+        "fundamentals) until the window rolls; a boost belongs in the boost pair."
+    ),
+    "FMP_PLAN_BOOST_MB": (
+        "Raises the limit in force until FMP_PLAN_BOOST_UNTIL; a wrong value lets "
+        "jobs spend a boost the account does not have."
+    ),
+    "FMP_PLAN_BOOST_UNTIL": (
+        "When the boost stops counting. A date later than the real end leaves "
+        "December's downloads in the window once the plan drops back to the base."
+    ),
+    "FMP_BULK_DAILY_BUDGET_MB": (
+        "Per-night cap on bulk FMP downloads; raising it lets one job spend days "
+        "of the 30-day data limit at once."
+    ),
+    "FMP_BULK_WEEKLY_BUDGET_MB": (
+        "Per-week cap on bulk FMP downloads; same risk as the daily budget."
+    ),
     "CORS_ALLOWED_ORIGINS": (
         "Security-relevant without being a credential: it decides which "
         "browser origins the State API and Pilots API accept requests from. "

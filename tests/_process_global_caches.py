@@ -121,6 +121,12 @@ RESETTABLE: Tuple[ProcessCache, ...] = (
     # lookback_days) only, not by the patched vendor seams or temp DB a test uses:
     # a cached frame would be served to a later test's get_bars with no fetch.
     ProcessCache("data.historical_store", "_FALLBACK_FRAME_CACHE", "container", None),
+    # FMP byte ledger process state (data/fmp_usage.py): the cached process
+    # label (a test may patch sys.argv), schema-ready ledger paths, the
+    # housekeeping clock, log-once latches and the CLI's daytime force.
+    ProcessCache("data.fmp_usage", "_PROC", "container", None),
+    # FMP beta per (symbol, ET date): the value comes from the bars a test fakes.
+    ProcessCache("data.market_data", "_BETA_DAY_CACHE", "container", None),
 )
 
 RESETTABLE_NAMES = frozenset(c.name for c in RESETTABLE)

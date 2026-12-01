@@ -3235,3 +3235,49 @@ class TestLgbmRankerAdapterPurgeT1:
             )
         assert captured["strategy_fn"] is _fn
         assert captured["t1"] is t1
+
+
+# ---------------------------------------------------------------------------
+# FMP bulk admission (data/fmp_usage.py, FMP plan PR 2a)
+# ---------------------------------------------------------------------------
+class TestFmpBulkAdmission:
+    @pytest.fixture()
+    def metered(self, monkeypatch):
+        from datetime import datetime as _dt
+
+        from data import fmp_usage
+        from settings import settings as _s
+
+        now = _dt.fromisoformat("2026-12-05T21:00:00-05:00").timestamp()
+        monkeypatch.setattr(_s, "FMP_USAGE_METER_ENABLED", True)
+        monkeypatch.setattr(_s, "FMP_API_KEY", "k")
+        monkeypatch.setattr(fmp_usage, "_clock", lambda: now)
+        monkeypatch.setattr(fmp_usage, "_maybe_housekeep", lambda: None)
+        return now
+
+    def test_a_refused_batch_raises_before_any_request(self, metered, capsys):
+        from unittest.mock import patch as _patch
+
+        from data.fmp_usage import NotAdmitted
+        from scripts import refresh_validations as rv
+
+        with _patch("data.fmp_client.requests.get") as get:
+            with pytest.raises(NotAdmitted):
+                rv._fetch_fmp_ohlcv_batch(["SPY", "QQQ"], "2005-01-01", "2026-12-04")
+        get.assert_not_called()
+        assert "refresh_validations.fetch_ohlcv" in capsys.readouterr().err
+
+    def test_main_exits_75_when_a_strategy_was_not_admitted(self, monkeypatch):
+        from scripts import refresh_validations as rv
+
+        monkeypatch.setattr(rv, "run_validations", lambda **kw: {
+            "s": {"strategy_id": "s", "deployable": False, "error": "refused", "fmp_not_admitted": True}})
+        assert rv.main(["--strategies", "s"]) == 75
+
+    def test_force_lifts_the_hours_rule_for_the_process(self, monkeypatch):
+        from data import fmp_usage
+        from scripts import refresh_validations as rv
+
+        monkeypatch.setattr(rv, "run_validations", lambda **kw: {})
+        rv.main(["--force"])
+        assert fmp_usage._PROC.get("force_daytime") is True

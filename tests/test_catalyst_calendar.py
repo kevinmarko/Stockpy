@@ -110,6 +110,13 @@ class TestHappyPath:
         cc.build_catalyst_calendar(["AAPL", "MSFT", "NVDA"], now=NOW)
         assert m.call_count == 1
 
+    def test_one_wanted_country_is_sent_as_fmps_filter(self, fmp_ok):
+        _, _, m = fmp_ok
+        cc.build_catalyst_calendar(["AAPL"], now=NOW)
+        assert m.call_args.kwargs["country"] == "US"
+        cc.build_catalyst_calendar(["AAPL"], now=NOW, macro_countries=None)
+        assert m.call_args.kwargs["country"] is None
+
     def test_all_countries(self, fmp_ok):
         rep = cc.build_catalyst_calendar(["AAPL"], now=NOW, macro_countries=None)
         assert {x["event"] for x in rep["macro"]["events"]} == {"CPI YoY", "German PPI"}

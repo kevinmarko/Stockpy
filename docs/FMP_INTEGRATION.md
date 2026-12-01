@@ -622,3 +622,124 @@ broker, so they get the fallback too. Symbols with ~15-minute-delayed Yahoo data
 limit and are rejected (a fail-closed selection effect, disclosed). A Yahoo fill has no market cap, so the
 cost model prices it at the `mid_cap` tier when the FMP profile is also unavailable (cost slightly
 overstated for a large cap; a yfinance market-cap fallback was not built).
+
+
+## 13. Byte ledger, bulk-job admission, runaway cap and the usage anchor (2026-12-01, PR 2a)
+
+FMP bills a rolling 30-day **byte** window (the dashboard's data usage). The account hit Starter's 20 GB on
+2026-11-30 and every FMP feed stopped (`docs/known_issues/fmp_data_usage_limit_2026_11.md`). Module:
+`data/fmp_usage.py` (stdlib only), called from `data/fmp_client.py::_fmp_get`. Status:
+`python -m data.fmp_usage` (`--json`), and the `usage` block of `python -m observability.data_health`.
+
+**The ledger.** One row per FMP response, written after it: time, pid, process label, job id, path,
+`len(resp.content)`, the `Content-Length` header, the status and a kind (`transport`, `http_quota`). Error
+bodies, retries and quota refusals are recorded; a transport error has unknown bytes (NULL, never 0). SQLite
+at `LOCAL_DATA_ROOT/fmp_usage/ledger.db` (never `quant_platform.db`), WAL, a 100 ms busy timeout: a row that
+cannot be written is logged (rate-limited) and dropped, so a quote never waits. Rows older than 35 days are
+pruned. The label comes from `sys.argv`/`__main__` (`daemon`, `uvicorn:<app>`, `script:<module>`), with no
+setter. 1 MB = 1,000,000 bytes (FMP's unit is not stated; decimal is the conservative reading). First week:
+compare `bytes` with `content_length` to confirm which one FMP counts.
+
+**Usage is an upper bound of what this machine knows.** Used = the anchor (counted in full for 30 days after
+its `as_of`, never split by day: CONSTRAINT #4) + ledger bytes after the anchor within the trailing 31 days
++ the unreleased part of live job reservations. The ledger cannot see the FMP MCP connector, cloud sessions,
+other machines or the nightly network tests. With no anchor in force and less than 31 days of ledger, usage is
+**unknown and jobs are refused** (unknown is not zero). Record a dashboard reading with
+`python -m data.fmp_usage anchor --mb <MB> --as-of <ISO time> --note "FMP dashboard"` (a naive time is US/Eastern);
+a new anchor replaces the old one and prints the dashboard delta next to the ledger delta as a calibration
+check. An anchor older than 7 days raises a once-per-ET-day alert.
+
+**Outside a job a request is never refused for budget**, with one exception: the EOD runaway cap,
+`EOD_RUNAWAY_CAP_MB = 500` bytes of `historical-price-eod/*` per process label per ET day. The daemon's bars
+are 3-5 MB a day plus beta; the cap is per day, so an 806-day beta window or a whole-span re-backfill always
+passes. A capped request raises `FMPRequestSkipped(cause="local_cap")`, logs ERROR and alerts **once per label
+per ET day**. If the ledger cannot be read the cap **fails open** with one ERROR line: the daemon's bars never
+stop because the meter broke. News, fundamentals and earnings are never refused; the 50/80/95% alerts report
+them.
+
+**Bulk work runs inside an admitted job.** `fmp_usage.admit(name, per_symbol_estimates,
+refetch_allowance_mb=300, force=False) -> Job` (estimates in bytes, `{symbol: bytes}` or `[(symbol, bytes)]`
+in processing order) runs in one `BEGIN IMMEDIATE` transaction and admits the **largest prefix** whose
+estimate plus the allowance fits under every term:
+- `0.9 x limit_in_force - used - 30 x (trailing-7-day non-job daily average)`; under one day of ledger the
+  rate is measured over the daemon's active hours only (04:00-20:00 ET weekdays, at least 6 of them) and scaled
+  to its 16 a day, an estimate (before that the rate is unknown and jobs are refused). An anchor taken before
+  the ledger started has its unmetered gap filled at that rate (`pre_ledger_used_estimate_mb`);
+- while a boost is active, `0.9 x base - projected_at_until` (below);
+- bulk bytes this bulk day (noon ET to noon ET, so one evening + night is one day) + the prefix
+  <= `FMP_BULK_DAILY_BUDGET_MB`, and the trailing 7 days <= `FMP_BULK_WEEKLY_BUDGET_MB`.
+It also needs no shared quota stop (an `http_quota` row in the last `FMP_COOLDOWN_SECONDS`) and **bulk hours:
+20:00-04:00 ET on weekdays, any time on weekends**; `force=True` (CLI `--force`, logged) lifts only the hours
+rule. Every admitted job prints its reservation and the remaining budget before it starts (`Job.describe()`).
+A job holds an `fcntl` lock on `fmp_usage/jobs/<job_id>.lock` for its whole life: whoever finds a reservation
+whose lock is free (a killed job) settles it to the bytes it used, so a dead job never blocks the day.
+`Job.close()` releases the unused part and runs a TRUNCATE checkpoint. Inside a job each request carries
+`job=` (`historical_eod*`), is tagged with its id, and is refused (`FMPRequestSkipped(cause="not_admitted")`)
+once the reservation is used or a quota stop is active. A job refused before any request: exit code **75**
+(`fmp_usage.EXIT_NOT_ADMITTED`), nothing written. With `FMP_USAGE_METER_ENABLED=false` nothing is metered and
+jobs run unmetered (logged).
+
+`local_cap`, `not_admitted` and `not_in_plan` are **not** outage causes (`OUTAGE_SKIP_CAUSES`), so PR 1's
+paper-fill fallback never fires on a local rule.
+
+**The three bulk callers (PR 2a).** `scripts/lab_backtest.py::load_bars` (both variants; also reached by
+`scripts/lab_sleeve_build.py`), `scripts/refresh_validations.py::_fetch_fmp_ohlcv_batch` and
+`ml/forecast_backfill.py::step_1_fetch_data` estimate `symbols x variants x rows x 140 B` plus a 10%
+allowance and need the **whole** list admitted: without the bar store (PR 2b) a prefix could not be kept, so
+fetching one would only spend budget. A refusal writes no pickle and builds nothing (`lab_backtest` exits 75;
+`refresh_validations` marks the strategy `fmp_not_admitted` and exits 75; the forecast backfill raises
+`NotAdmitted` before any request). A ticker refused inside a backfill job is dropped from that run with **no
+watchlist strike and no yfinance fallback**. `--force` is on `lab_backtest` and `refresh_validations`;
+`AgenticForecastBackfiller(force_fmp_admission=True)` for the backfill. The lab's full reload (~1.7 GB in two
+variants) exceeds the 1,500 MB daily budget, so the lab cannot reload until PR 2b's store.
+
+**Plan limit and the temporary boost: December must fit in 20 GB.** `FMP_PLAN_30D_LIMIT_MB` (default 20000)
+is the base plan and is never edited for a boost. `FMP_PLAN_BOOST_MB` (default 0) and `FMP_PLAN_BOOST_UNTIL`
+(an ISO datetime, naive = US/Eastern, default None) add a boost that ends on its own:
+`fmp_usage.limit_mb(at)` = base + boost while `at` < until, else base. Because every byte stays in FMP's
+window for 30 days, anything downloaded after `until - 30d` is still counted on the day the limit drops back,
+so while a boost is active admission also requires
+`projected_at_until = ledger bytes after (until - 30d) + unreleased reservations + non-job rate x days to until
++ non-job rate x the pre-ledger gap (until - 30d, ledger start] [an estimate: no bulk job ran before 2a]
++ the anchor, only if anchor.as_of + 30d > until AND the ledger started after until - 30d (then in full)`
+to stay under `0.9 x base`. Once the ledger covers `until - 30d`, every byte still in FMP's window at `until`
+is already a ledger row, so a weekly re-anchor in December does not count twice (batch review 2026-12-01). Once `now` >=
+until only the base term applies; nothing needs editing. Status shows base, boost, until and days left, and a
+once-per-ET-day alert fires when the boost ends within 3 days. A closing job books any bytes whose ledger
+row was dropped (busy ledger) as one `reconcile` row; a job's requests stop when the ledger cannot be read to
+check the shared quota stop (fail closed), while the daemon's non-job path fails open. Housekeeping (prune,
+alerts) runs on a background thread, off the request path. Operator values (2026-12-01): boost bought the
+morning of 12-01, `FMP_PLAN_BOOST_MB=20000`, `FMP_PLAN_BOOST_UNTIL=2027-01-01T00:00-05:00` (deliberately a
+few hours early); the 20,720 MB anchor of 2026-12-01T10:15-05:00 ages out at 12-31 10:15 ET, before until,
+so the projection leaves it out.
+
+**Measured out-of-plan table (`fmp_client.NOT_IN_PLAN_PATHS`).** Skipped with zero network as
+`FMPRequestSkipped(cause="not_in_plan")`; `is_endpoint_out_of_plan` is True for them. Each entry is a
+refusal measured on this account:
+
+| Endpoint | Measured refusal |
+|---|---|
+| `batch-quote` | 109 calls, 98% refused (dashboard, November) |
+| `income-statement-ttm` | HTTP 402 latched on 11-29 and 11-30 (`fmp_plan_skips.json`) |
+| `historical-chart/1min` | HTTP 402 on 11-26 |
+| `historical-sp500-constituent` / `historical-sp-500` | refused on the dashboard |
+
+Consequences: `FMPProvider.get_quotes_batch` resolves per symbol through `/quote` (bounded, as before);
+`get_fundamentals` no longer calls `income-statement-ttm` (trailing EPS from `ratios-ttm`'s
+`netIncomePerShareTTM`); `data/fmp_universe.py` uses its Wikipedia path. Refused on FMP's **pricing page
+only**, with no production caller and therefore not enforced: `batch-quote-short`, `batch-index-quotes`
+(`fetch_volatility_benchmarks`, unwired), the bulk endpoints.
+
+**Other client fixes.** An **HTTP 400** raises `FMPBadRequest(kind="http_400")`: an error, never data, not an
+outage, never latched (the latch key ignores symbol and date). 404 handling and the per-process 402/403
+latch are unchanged; a quota body never latches (pinned). `peers()` calls `/stock-peers` (re-probe before
+trusting the §2 claim about `/peers`); `historical_sp500_changes()` calls `/historical-sp500-constituent`;
+`standard_deviation` and `fmp_feeds_market.fetch_realized_volatility` are deleted (no production caller,
+wrong path). `economic-calendar` sends the documented `country=US` from the daemon step and the catalyst
+calendar (one wanted country), about 368 KB less per call. `historical_eod_full_range(strict=True)` raises
+`FMPIncompletePages` when a follow-up page fails, repeats dates or runs out of `max_requests` (an empty
+follow-up is a definite answer and is returned, not raised). `FMPProvider` reads "today" from the ET clock
+seam (`historical_store._now_et`), and caches each symbol's beta per ET date (finite values only).
+
+**Agents and the FMP MCP connector.** Connector calls bypass the ledger but count toward the limit. Agents may
+use the connector for quotes and small lookups, **never for bar history**; re-anchor after heavy agent use.

@@ -100,6 +100,7 @@
 | `paper_lab.db` (+ `-wal` / `-shm`) | The separate paper-lab ledger (`execution/paper_lab_ledger.py`, 2026-11-25): the same paper-account tables, its own cash. Created and seeded at daemon start. Back it up with `quant_platform.db` | — (new) |
 | `paper_sleeves.db` (+ `-wal` / `-shm`) | The separate paper-sleeves ledger (`execution/paper_sleeves_ledger.py`, 2026-12-01): the same paper-account tables, its own cash, for the forward-test/module/rule-arm sleeves from `PAPER_SLEEVES_LEDGER_SWITCH_DATE` (unset = unused). Created and seeded at daemon start. Back it up with `quant_platform.db` | — (new) |
 | `output/` | `state_snapshot.json`, `history/`, `daemon.json`, `decision_log.jsonl`, `runtime_flags.json`, `prompt_cache/`, `rag_index/index.faiss`, `sector_embedding_cache.json`, … (unchanged internal structure) | `settings.OUTPUT_DIR`'s old repo-root `output/` |
+| `fmp_usage/` (`ledger.db` + `-wal` / `-shm`, `jobs/<job_id>.lock`) | The FMP byte ledger, usage anchors and bulk-job reservations (`data/fmp_usage.py`, 2026-12-01, PR 2a): one row per FMP response, pruned after 35 days; a job's `fcntl` lock file lives as long as the job. Never the trading DB. Test isolation: `conftest.py::_isolate_fmp_usage_in_tests` and the session baseline | — (new) |
 | `logs/` | `investyo.log` (rotating handler) and other platform logs | `alerting._LOGS_DIR` at the repo root |
 | `ml_models/` (+ `ml_models/forecast_cache/`) | Trained `.pkl`/`.keras` model artifacts and the CNN-LSTM per-ticker forecast cache — see `docs/architecture/ml-and-reports.md` | `ml/lgbm_ranker._MODELS_DIR`, `ml/meta_labeling._MODELS_DIR`, `ml/forecast_backfill._MODELS_DIR`, `forecasting/model_persistence.MODELS_DIR` |
 | `ml_feature_cache/` | The PIT feature-engineering cache | `ml/data/store._CACHE_DIR` |
@@ -113,6 +114,22 @@
 **Incident note (2026-08, fixed in PR #720):** `forecasting/forecast_tracker.py`'s `ForecastTracker.__init__` was missed by the original migration inventory and kept a hardcoded, CWD-relative `db_path="quant_platform.db"` default that bypassed `db_config.resolve_database_url()` entirely, so its `forecast_errors` table kept writing to the old repo-relative location for hours after the live daemon restarted onto the merged migration. It now resolves its default the same way every sibling store does. See `docs/known_issues/forecast_tracker_local_data_root_split.md` for the full write-up.
 
 **`data/signal_score_panel_store.py` (2026-11)** — `signal_module_scores_daily(trading_date, symbol, module, raw_score, run_id, written_at)`, unique per (ET trading day, symbol, module), first write of the day wins, finite raw (pre-weight) scores only. Written by `StrategyEvalStep` (vectorized real-data cycles) and `scripts/backfill_signal_score_panel.py`; read by `signals/dynamic_weights.py`. Resolved through `db_config.py`; isolated in tests by `_isolate_signal_score_panel_db_in_tests` + the session baseline.
+
+### FMP byte ledger and bulk-job admission: `data/fmp_usage.py` (2026-12-01, PR 2a)
+
+Stdlib-only module called from `data/fmp_client.py::_fmp_get` on every request. `record(...)` writes one ledger
+row per FMP response (100 ms busy timeout; a row that cannot be written is dropped and logged, never waited for).
+`local_cap_refusal(path)` is the per-process-label EOD runaway cap (500 MB of `historical-price-eod/*` per ET
+day outside a job; fails open with one ERROR when the ledger is unreadable). `admit(name, per_symbol_estimates,
+refetch_allowance_mb=300, force=False) -> Job` admits a bulk job for the largest prefix that fits the 30-day
+headroom (anchor + ledger + live reservations, limit `limit_mb(now)` = base + an unexpired boost), the boost
+projection (`0.9 x base` at `FMP_PLAN_BOOST_UNTIL`), the daily/weekly bulk budgets, no shared quota stop and bulk
+hours (20:00-04:00 ET weekdays, any time weekends, or forced). `Job` is passed as `job=` to
+`fmp_client.historical_eod*`; it holds an `fcntl` lock so a killed job's reservation is released by the next
+reader. `record_anchor` stores an FMP-dashboard reading. Read surfaces: `python -m data.fmp_usage` and
+`observability/data_health.py` (`feeds.fmp.usage`). Refusal causes `not_admitted`, `local_cap` and the client's
+measured `not_in_plan` table are not outage causes. Full reference: `docs/FMP_INTEGRATION.md` §13; playbook
+`docs/RUNBOOK.md` §3.34.
 
 ### Rule study S4 tables and columns (2026-11-28)
 

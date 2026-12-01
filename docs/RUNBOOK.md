@@ -2029,6 +2029,72 @@ data-usage limit reached. First seen 2026-11-30 ~12:27 ET
 5. To turn the fallback off (reject as before): set `PAPER_FILL_FMP_OUTAGE_YAHOO_FALLBACK_ENABLED=false`
    (web app Settings or `.env` + restart; a `.env` write must also clear any runtime-flags override).
 
+### 3.34 FMP data budget: the ledger, the anchor, the boost and bulk jobs (2026-12-01, PR 2a)
+
+`data/fmp_usage.py` meters every FMP response and admits bulk downloads against the plan's rolling 30-day
+data limit (`docs/FMP_INTEGRATION.md` §13). Check it with `python -m data.fmp_usage` (`--json`) or the
+`usage` line of `python -m observability.data_health`.
+
+**Usage is an upper bound.** It is the last dashboard anchor plus this machine's ledger. The ledger cannot
+see the FMP MCP connector, cloud sessions, other machines or the nightly network tests, so re-anchor from the
+FMP dashboard **weekly** (an anchor older than 7 days alerts), after heavy agent use, and **on or before
+12-31** (the ledger starts at this deploy, so it covers 31 days only from about early January; with no anchor
+in force and a shorter ledger, bulk jobs are refused):
+
+```bash
+python -m data.fmp_usage anchor --mb <dashboard MB> --as-of <ISO time, e.g. 2026-12-08T09:00-05:00> --note "FMP dashboard"
+```
+
+**Plan limit and the boost (December must fit in 20 GB).** Leave `FMP_PLAN_30D_LIMIT_MB` at the base plan
+(20000). A paid boost goes in `FMP_PLAN_BOOST_MB` / `FMP_PLAN_BOOST_UNTIL`; the limit drops back to the base
+by itself at `until`, and while the boost is active admission also requires FMP's window **as it will stand
+at `until`** to fit 0.9 x the base plan, so December's downloads still fit once January's limit is 20 GB.
+Operator steps after PR 2a merges, in this order:
+
+1. Set `FMP_PLAN_BOOST_MB=20000` and `FMP_PLAN_BOOST_UNTIL=2027-01-01T00:00-05:00` (the boost was bought the
+   morning of 2026-12-01; the value is deliberately a few hours early). Both are typed-confirmation
+   (`DANGEROUS_KEYS`) settings.
+2. Record the anchor: `python -m data.fmp_usage anchor --mb 20720 --as-of 2026-12-01T10:15-05:00 --note "FMP dashboard"`.
+3. Check `python -m data.fmp_usage`: base 20000, boost 20000 until 2027-01-01, days left, and what a new job
+   may reserve now.
+
+The boost bills monthly until cancelled. **If it renews**, move `FMP_PLAN_BOOST_UNTIL` forward by one month.
+**If it is cancelled**, change nothing: the limit returns to the base on its own. A once-per-ET-day alert
+fires when the boost ends within 3 days.
+
+**Bulk jobs** (`scripts/lab_backtest.py`, `scripts/lab_sleeve_build.py` through it,
+`scripts/refresh_validations.py`, the forecast backfill) run **20:00-04:00 ET on weekdays and any time on
+weekends**. Daytime runs need `--force` (logged; the budget still applies). Each prints its reservation and
+the remaining budget before it fetches. The whole symbol list must fit; otherwise nothing is fetched or
+written and the CLI exits **75** (`EX_TEMPFAIL`: retry later, after 20:00 ET, after the bulk day rolls over at
+noon ET, or after re-anchoring). Budgets: `FMP_BULK_DAILY_BUDGET_MB` (1500 per noon-to-noon ET day),
+`FMP_BULK_WEEKLY_BUDGET_MB` (4000 per 7 days). The lab's full reload (~1.7 GB) exceeds the daily budget, so
+**keep `com.investyo.lab-scheduler` unloaded until PR 2b's bar store is merged and seeded**. A large
+"recheck everything" belongs in admitted jobs spread over several nights, never one run.
+
+**What each refusal cause means** (`FMPRequestSkipped.cause`; none of them is an FMP outage, so nothing falls
+back to Yahoo because of one):
+
+| Cause | Meaning | What to do |
+|---|---|---|
+| `not_in_plan` | The endpoint is in the measured out-of-plan table (`batch-quote`, `income-statement-ttm`, `historical-chart/1min`, the S&P 500 constituent history). Zero network. | Nothing; callers use their fallback. |
+| `not_admitted` | A request inside a bulk job after its reservation was used, or during a shared quota stop. | Rerun later; the job resumes from scratch until PR 2b. |
+| `local_cap` | One process label pulled 500 MB of EOD bars outside a job today (ET). One ERROR + one alert per label per ET day; that label's bars then come from yfinance (served, not stored after PR 1b) until ET midnight. | Find the label in `python -m data.fmp_usage` and move the work into an admitted job. |
+
+If the ledger is unreadable, the runaway cap **fails open** with one ERROR line (`FMP usage ledger
+unreadable`) and bulk jobs are refused until it can be read. `FMP_USAGE_METER_ENABLED=false` turns the
+ledger, admission and the cap off together (typed confirmation; jobs then run unmetered).
+
+**Agents:** the FMP MCP connector is fine for quotes and small lookups, never for bar history.
+
+**First week.** Compare `bytes` with `content_length` in `ledger.db` (`requests` table) to confirm which one
+FMP counts, and compare the dashboard with `python -m data.fmp_usage` at each re-anchor (the anchor command
+prints both deltas).
+
+**Rollback.** Reverting PR 2a removes the meter, admission and the plan table; set
+`FMP_USAGE_METER_ENABLED=false` first if only the budget rules must stop. `LOCAL_DATA_ROOT/fmp_usage/` can be
+deleted afterwards (it holds only the ledger, anchors and job locks).
+
 ## 4. Contacts
 
 | Role | Contact | Notes |

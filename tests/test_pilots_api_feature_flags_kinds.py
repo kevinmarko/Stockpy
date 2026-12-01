@@ -244,3 +244,34 @@ def test_store_override_that_cannot_be_rewritten_is_reported(monkeypatch):
     assert conflict["keys"] == [_SYNC_KEY]
     assert conflict["reasons"][_SYNC_KEY] == "refused for the test"
     assert "store" in result["note"].lower()
+
+
+def test_fmp_boost_until_is_served_as_an_iso_string(monkeypatch):
+    """FMP_PLAN_BOOST_UNTIL (Optional[datetime], DANGEROUS_KEYS) is a text field,
+    never a switch, and its value travels as ISO text (None = no boost)."""
+    from datetime import datetime
+
+    from settings import settings
+
+    assert _served_specs()["FMP_PLAN_BOOST_UNTIL"][0] == "str"
+    monkeypatch.setattr(settings, "FMP_PLAN_BOOST_UNTIL", datetime.fromisoformat("2027-01-01T00:00:00-05:00"))
+    payload = pilots_api._settings_editor_payload(
+        pilots_api._FEATURE_FLAGS_GROUPS, pilots_api._FEATURE_FLAGS_INDEX
+    )
+    fields = {f["key"]: f for g in payload["groups"] for f in g["fields"]}
+    assert fields["FMP_PLAN_BOOST_UNTIL"]["value"] == "2027-01-01T00:00:00-05:00"
+    assert fields["FMP_PLAN_BOOST_UNTIL"]["type"] == "string"
+    assert fields["FMP_PLAN_30D_LIMIT_MB"]["type"] == "number"
+
+
+def test_fmp_boost_until_validates_iso_text_and_blank():
+    """The runtime-flags write path validates through validate_assignment: an ISO
+    string parses (naive allowed; fmp_usage reads naive as US/Eastern) and a
+    blank value means no boost."""
+    from settings import settings
+
+    s = settings.model_copy()
+    Settings.__pydantic_validator__.validate_assignment(s, "FMP_PLAN_BOOST_UNTIL", "2027-01-01T00:00-05:00")
+    assert s.FMP_PLAN_BOOST_UNTIL.isoformat() == "2027-01-01T00:00:00-05:00"
+    Settings.__pydantic_validator__.validate_assignment(s, "FMP_PLAN_BOOST_UNTIL", "")
+    assert s.FMP_PLAN_BOOST_UNTIL is None

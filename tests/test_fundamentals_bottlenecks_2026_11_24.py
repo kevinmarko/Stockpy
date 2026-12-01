@@ -120,7 +120,9 @@ class TestStoredBarBeta:
         assert eod_calls["calls"] == ["AAPL", "SPY"]
         assert math.isfinite(network_beta)
 
-        # Stored path on the same closes: no network call at all.
+        # Stored path on the same closes: no network call at all. (The beta
+        # day cache would otherwise serve the first value without a read.)
+        md.reset_beta_day_cache()
         fresh = md.FMPProvider(api_key="test-key")
         store = _use_store(monkeypatch, fresh, frames)
         eod_calls["calls"].clear()
@@ -371,7 +373,8 @@ def no_beta(monkeypatch):
 
 class TestStaticEndpoints:
     STATIC = ("profile", "shares_float", "dividends")
-    DYNAMIC = ("quote", "key_metrics_ttm", "ratios_ttm", "income_statement_ttm")
+    # income-statement-ttm is in fmp_client.NOT_IN_PLAN_PATHS: never requested.
+    DYNAMIC = ("quote", "key_metrics_ttm", "ratios_ttm")
 
     def test_static_not_refetched_within_ttl_quote_and_ttm_are(
         self, provider, fmp_calls, clock, no_beta, monkeypatch
@@ -385,6 +388,7 @@ class TestStaticEndpoints:
             assert counts[name] == 1, name
         for name in self.DYNAMIC:
             assert counts[name] == 2, name
+        assert counts.get("income_statement_ttm", 0) == 0
         assert second["shortName"] == first["shortName"] == "Apple"
 
     def test_static_refetched_after_its_jittered_ttl(

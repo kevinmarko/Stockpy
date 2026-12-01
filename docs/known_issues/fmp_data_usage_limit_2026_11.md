@@ -3,7 +3,9 @@
 Status: **Mitigated in code (2026-12-01, branch `fmp-outage-yahoo-fills`, "PR 1" of the FMP usage
 plan).** Regular-hours paper fills and sleeve sizing fall back to Yahoo while FMP is unavailable.
 The underlying usage problem (no byte meter, no budget, bulk jobs refetching full histories) is
-**open**: a byte meter and budget guard ("PR 2") and daemon-side cuts ("PR 3") are planned, not built.
+**partly fixed (2026-12-01, PR 2a)**: a byte ledger, bulk-job admission, an EOD runaway cap, a usage
+anchor and a self-ending plan boost (see "Follow-up: PR 2a" below). The shared EOD bar store ("PR 2b")
+and daemon-side cuts ("PR 3") are still to come.
 
 ## What happened
 
@@ -86,6 +88,29 @@ The underlying usage problem (no byte meter, no budget, bulk jobs refetching ful
   split-distorted price; it does not apply the split.
 - **Not built tonight:** a `data_health` rule for these fills and a mark-source counter in
   `pilots/price_provider.py` (plan amendment A7); the log lines are the telemetry for now.
+
+## Follow-up: PR 2a, the byte ledger and job admission (2026-12-01)
+
+- **Ledger.** Every FMP response is now one row in `LOCAL_DATA_ROOT/fmp_usage/ledger.db`
+  (`data/fmp_usage.py`, from `fmp_client._fmp_get`), so the next spike is visible by process label and
+  path (`python -m data.fmp_usage`). Usage = the operator's dashboard anchor + the ledger after it: an
+  upper bound, since the ledger cannot see the FMP MCP connector, cloud sessions or other machines.
+- **Bulk work must be admitted.** The lab bar loads, `refresh_validations` and the forecast backfill
+  (the 11-27..11-30 spenders) now need an admitted job that fits the 30-day headroom and the
+  1,500 MB/day and 4,000 MB/week budgets, run only 20:00-04:00 ET on weekdays or at weekends unless
+  forced, and print their reservation first. A refusal fetches nothing and exits 75. The lab cannot
+  reload until PR 2b's store.
+- **Runaway cap.** Any process label is limited to 500 MB/day of EOD bars outside a job (one alert per
+  label per ET day; fails open if the ledger is unreadable).
+- **Boost.** The 20 GB boost bought on 12-01 is `FMP_PLAN_BOOST_MB` / `FMP_PLAN_BOOST_UNTIL`; the limit
+  returns to the 20 GB base by itself, and admission keeps December's downloads under 0.9 x 20 GB at the
+  boost's end.
+- **Fewer wasted requests.** `batch-quote`, `income-statement-ttm`, `historical-chart/1min` and the S&P 500
+  constituent history are skipped with zero network (measured refusals); `economic-calendar` asks for US
+  only (~368 KB less per call); beta is cached per symbol per ET day.
+
+Details: `docs/FMP_INTEGRATION.md` §13; playbook `docs/RUNBOOK.md` §3.34; tests
+`tests/test_fmp_usage.py`.
 
 ## Tests
 

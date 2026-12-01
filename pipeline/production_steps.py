@@ -3370,7 +3370,9 @@ def _apply_fmp_econ_calendar(dashboard_df: pd.DataFrame) -> None:
         # was never confirmed, and this feed defaults ON, so an explicit cap
         # avoids depending on an unverified vendor default.
         to_date_str = (today + timedelta(days=60)).isoformat()
-        events = fetch_economics_calendar(from_date=today_str, to_date=to_date_str)
+        # US only (FMP's documented country filter): only US releases are
+        # used below, and the unfiltered answer is ~368 KB larger per call.
+        events = fetch_economics_calendar(from_date=today_str, to_date=to_date_str, country="US")
         if not events:
             return
 

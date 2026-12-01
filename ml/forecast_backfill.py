@@ -45,6 +45,7 @@ from __future__ import annotations
 import json
 import logging
 import pickle
+import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
@@ -104,6 +105,7 @@ class AgenticForecastBackfiller:
         random_state: Optional[int] = None,
         classifier_type: Optional[str] = None,
         use_fmp: bool = True,
+        force_fmp_admission: bool = False,
         strategy_ids: Optional[List[str]] = None,
         theta_c: Optional[float] = None,
         on_combo_trained: Optional[Callable[[str, Dict[str, Dict[str, float]]], None]] = None,
@@ -168,6 +170,8 @@ class AgenticForecastBackfiller:
         self.random_state = random_state or getattr(settings, "FORECAST_BACKFILL_RANDOM_STATE", 42)
         self.classifier_type = (classifier_type or getattr(settings, "FORECAST_BACKFILL_CLASSIFIER_TYPE", "random_forest")).lower()
         self.use_fmp = use_fmp
+        # Lifts only the FMP bulk-hours rule (20:00-04:00 ET weekdays), never the budget.
+        self.force_fmp_admission = bool(force_fmp_admission)
         self.strategy_ids = strategy_ids
         self.theta_c = theta_c if theta_c is not None else getattr(settings, "META_LABEL_MIN_CONFIDENCE", 0.5)
         self.on_combo_trained = on_combo_trained
@@ -252,25 +256,53 @@ class AgenticForecastBackfiller:
             logger.debug("_mark_eligibility bookkeeping failed for %s: %s", name, exc)
 
     def step_1_fetch_data(self) -> pd.DataFrame:
-        """Step 1: Fetch daily OHLCV price and volume data using FMP or fallback providers."""
+        """Step 1: Fetch daily OHLCV price and volume data using FMP or fallback providers.
+
+        With ``use_fmp`` the FMP fetch is a bulk job (``data/fmp_usage.py``):
+        it needs admission for EVERY ticker first, printed with the remaining
+        budget. A refusal raises ``data.fmp_usage.NotAdmitted`` before any
+        request, records no watchlist strike and tries no other provider. A
+        ticker refused inside the job (its reservation used, or a shared quota
+        stop) is dropped from this run with no strike and no yfinance fallback:
+        a local budget rule is not evidence the symbol has no data."""
         logger.info("[*] Step 1: Fetching historical data for %d tickers...", len(self.tickers))
         price_dict: Dict[str, pd.Series] = {}
         volume_dict: Dict[str, pd.Series] = {}
+        refused: List[str] = []
 
         # Sourcing via FMP Provider
         if self.use_fmp:
+            from data import fmp_usage
+
+            per_ticker = fmp_usage.estimate_eod_bytes(self.start_date, self.end_date)
+            job = fmp_usage.admit(
+                "forecast_backfill", {t: per_ticker for t in self.tickers},
+                refetch_allowance_mb=max(1.0, 0.1 * per_ticker * len(self.tickers) / fmp_usage.MB),
+                force=bool(getattr(self, "force_fmp_admission", False)),
+            )
+            print(job.describe(), file=sys.stderr)
+            job.require_complete()
             try:
                 from data import fmp_client
-                from data.fmp_client import FMPUnavailable
+                from data.fmp_client import FMPRequestSkipped, FMPUnavailable
 
                 for ticker in self.tickers:
                     try:
-                        payload = fmp_client.historical_eod(
-                            ticker,
-                            variant="dividend-adjusted",
-                            from_date=self.start_date,
-                            to_date=self.end_date,
-                        )
+                        if job.metered:
+                            payload = fmp_client.historical_eod(
+                                ticker,
+                                variant="dividend-adjusted",
+                                from_date=self.start_date,
+                                to_date=self.end_date,
+                                job=job,
+                            )
+                        else:
+                            payload = fmp_client.historical_eod(
+                                ticker,
+                                variant="dividend-adjusted",
+                                from_date=self.start_date,
+                                to_date=self.end_date,
+                            )
                         if payload and isinstance(payload, list):
                             df_t = pd.DataFrame(payload)
                             if "date" in df_t.columns and "adjClose" in df_t.columns:
@@ -281,10 +313,25 @@ class AgenticForecastBackfiller:
                                 vol_col = "volume" if "volume" in df_t.columns else "unadjustedVolume"
                                 if vol_col in df_t.columns:
                                     volume_dict[ticker] = df_t[vol_col].rename(ticker)
+                    except FMPRequestSkipped as exc:
+                        if getattr(exc, "cause", None) in ("not_admitted", "local_cap"):
+                            refused.append(ticker)
+                            logger.warning("FMP refused %s by a local budget rule (%s); dropped from "
+                                           "this run with no strike and no fallback.", ticker, exc)
+                        else:
+                            logger.warning("FMP fetch failed for %s: %s", ticker, exc)
                     except Exception as exc:
                         logger.warning("FMP fetch failed for %s: %s", ticker, exc)
             except Exception as exc:
                 logger.warning("FMP client unavailable (%s). Falling back to CompositeProvider/Store.", exc)
+            finally:
+                job.close()
+
+        if refused:
+            for t in refused:
+                if t in self.tickers:
+                    self.tickers.remove(t)
+            self.dropped_tickers = list(refused)
 
         # Fallback to CompositeProvider / HistoricalStore if FMP returned partial/no data
         missing_tickers = [t for t in self.tickers if t not in price_dict or price_dict[t].empty]
@@ -327,7 +374,7 @@ class AgenticForecastBackfiller:
             logger.warning("Failed to record fetch failures or update watchlist.txt: %s", exc)
 
         if still_missing:
-            self.dropped_tickers = list(still_missing)
+            self.dropped_tickers = list(refused) + list(still_missing)
             logger.warning(
                 "No real data (FMP nor CompositeProvider) for %d ticker(s) — "
                 "dropping them from the current run: %s.",

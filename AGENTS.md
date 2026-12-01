@@ -408,6 +408,10 @@ Each rule is short; the pointer names where the detail or the enforcing test liv
   quote/bar/fundamentals fetches go through `data/market_data.py`'s `CompositeProvider`
   (`get_provider()`), which is FMP-primary with yfinance fallback. Never call `yfinance` or a
   vendor SDK directly from feature code.
+- **FMP data budget.** Every `_fmp_get` response is metered (`data/fmp_usage.py`); bulk history
+  downloads run only inside an admitted job (`fmp_usage.admit`, bulk hours, exit 75 on refusal;
+  `docs/FMP_INTEGRATION.md` §13). Agents may use the FMP MCP connector for quotes and small lookups,
+  never for bar history: connector bytes count toward the plan limit but the ledger cannot see them.
 - Technical/fundamental math is vectorized — no per-row Python loops or `iterrows` in core engines
   (`tests/test_no_iterrows_in_core_engines.py`, which also lists signal modules still using the
   per-row `compute_vectorized` fallback).

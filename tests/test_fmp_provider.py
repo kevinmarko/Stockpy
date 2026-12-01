@@ -481,11 +481,15 @@ class TestGetFundamentals:
              patch("data.fmp_client.profile", return_value=profile_payload), \
              patch("data.fmp_client.key_metrics_ttm", return_value=km_payload), \
              patch("data.fmp_client.ratios_ttm", return_value=ratios_payload), \
-             patch("data.fmp_client.income_statement_ttm", return_value=income_payload), \
+             patch("data.fmp_client.income_statement_ttm", return_value=income_payload) as ttm, \
              patch("data.fmp_client.dividends", return_value=[]), \
              patch("data.fmp_client.shares_float", return_value=shares_payload), \
              patch.object(provider, "_compute_beta", return_value=1.1):
             result = provider.get_fundamentals("AAPL")
+        # income-statement-ttm is not on this plan (fmp_client.NOT_IN_PLAN_PATHS):
+        # never requested; trailing EPS comes from ratios-ttm instead.
+        ttm.assert_not_called()
+        income_payload = None
 
         expected = map_fundamentals(
             "AAPL",

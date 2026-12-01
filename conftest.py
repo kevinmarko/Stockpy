@@ -593,6 +593,10 @@ _FEATURES_OFF_BASELINE_FOR_TESTS = {
     # Pinned ON by tests/test_rule_studies.py.
     "RULE_STUDIES_ENABLED": False,
     "RULE_STUDY_MAX_UNIVERSE_SYMBOLS": 0,
+    # FMP byte ledger (data/fmp_usage.py): off, so tests that fake
+    # requests.get never open a ledger or meet a budget refusal. Pinned ON by
+    # tests/test_fmp_usage.py, which turns it on against a per-test root.
+    "FMP_USAGE_METER_ENABLED": False,
 }
 
 
@@ -1256,6 +1260,19 @@ def _isolate_analyst_revision_db_in_tests(monkeypatch: pytest.MonkeyPatch, tmp_p
     monkeypatch.setattr(_ar, "resolve_database_url", _redirect_default_db_url(_ar, isolated_url))
 
 
+@pytest.fixture(autouse=True)
+def _isolate_fmp_usage_in_tests(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+    """Point the FMP byte ledger, its anchors and the job-lock directory
+    (``data/fmp_usage.py``, default ``LOCAL_DATA_ROOT/fmp_usage``) at a
+    per-test dir, and clear its in-process state. The meter is off in the
+    features-off baseline; a test that turns it on writes here, never into the
+    operator's real ledger (which the daemon's admission reads)."""
+    import data.fmp_usage as _fu
+
+    monkeypatch.setattr(_fu, "_root_override", tmp_path / "isolated_fmp_usage")
+    _fu.reset_state()
+
+
 @pytest.fixture(scope="session", autouse=True)
 def _session_baseline_store_isolation(tmp_path_factory) -> Any:
     """Session-wide baseline for the redirects the LOCAL_DATA_ROOT env var
@@ -1321,6 +1338,10 @@ def _session_baseline_store_isolation(tmp_path_factory) -> Any:
     import execution.paper_sleeves_ledger as _psl
     _session_sleeves_url = f"sqlite:///{base / 'session_paper_sleeves.db'}"
     mp.setattr(_psl, "resolve_paper_sleeves_database_url", lambda: (_session_sleeves_url, None))
+    # The FMP byte ledger (a module-scoped fixture that drives _fmp_get runs
+    # before the per-test redirect).
+    import data.fmp_usage as _fu
+    mp.setattr(_fu, "_root_override", base / "session_fmp_usage")
     try:
         yield
     finally:

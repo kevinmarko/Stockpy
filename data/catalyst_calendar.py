@@ -258,8 +258,14 @@ def macro_leg(today: date, end: date, *, countries: Optional[Sequence[str]] = DE
     * otherwise ``ok`` with ``partial: false``.
     """
     source = f"fmp:/{_EP_ECON}"
+    # One wanted country is sent as FMP's own filter (default US): the
+    # unfiltered answer is ~368 KB larger per call. Several countries, or all,
+    # are fetched unfiltered and filtered below as before.
+    wanted_list = sorted({c.strip().upper() for c in countries if c.strip()}) if countries else []
+    country = wanted_list[0] if len(wanted_list) == 1 else None
     as_of, payload, err = _fetch(
-        _EP_ECON, lambda: fmp_client.economics_calendar(from_date=today.isoformat(), to_date=end.isoformat()), now_fn)
+        _EP_ECON, lambda: fmp_client.economics_calendar(
+            from_date=today.isoformat(), to_date=end.isoformat(), country=country), now_fn)
     if err is not None:
         return err
     if not isinstance(payload, list):
@@ -317,6 +323,11 @@ def macro_leg(today: date, end: date, *, countries: Optional[Sequence[str]] = DE
     unclassified.sort(key=lambda e: (e["date"], e["datetime_raw"], e["event"]))
     partial = bool(unclassified)
     notes = ["event times are FMP's raw strings; their timezone is not verified"]
+    if country is not None:
+        # FMP applied the country filter, so rows with no country may never
+        # come back: n_without_country is then a lower bound (CONSTRAINT #4).
+        notes.append(f"FMP filtered rows to country={country} server-side, so rows with no "
+                     "country may not have been returned; n_without_country is a lower bound")
     if partial:
         notes.insert(0, f"PARTIAL: {len(unclassified)} in-window row(s) could not be classified "
                         "(see 'unclassified'); the high-impact list may be incomplete, so no events "
