@@ -674,6 +674,7 @@ def test_thresholds_shape_and_live_values(monkeypatch):
         "stress_max_drawdown", "kelly_fraction", "kelly_cap",
         "robinhood_max_notional_per_order",
         "agentic_max_candidates", "retrain_window_days",
+        "discovery_auto_watch_max_active", "discovery_auto_watch_sell_days",
         "forecast_gate_min_improvement", "forecast_gate_min_obs",
         "dynamic_weights_min_multiplier", "dynamic_weights_ic_horizon_days",
         "dynamic_weights_ic_window_days",
@@ -692,6 +693,8 @@ def test_thresholds_shape_and_live_values(monkeypatch):
     assert body["robinhood_max_notional_per_order"] == settings.ROBINHOOD_MAX_NOTIONAL_PER_ORDER
     assert "follow_min_amount" not in body  # Follow-a-Pilot archived (step 4c)
     assert body["agentic_max_candidates"] == float(settings.AGENTIC_MAX_CANDIDATES)
+    assert body["discovery_auto_watch_max_active"] == float(settings.DISCOVERY_AUTO_WATCH_MAX_ACTIVE)
+    assert body["discovery_auto_watch_sell_days"] == float(settings.DISCOVERY_AUTO_WATCH_SELL_DAYS)
     assert body["retrain_window_days"] == float(MODEL_RETRAIN_WINDOW_DAYS)
     assert body["forecast_gate_min_improvement"] == settings.FORECAST_NAIVE_GATE_MIN_IMPROVEMENT
     assert body["forecast_gate_min_obs"] == float(settings.FORECAST_NAIVE_GATE_MIN_OBS)
@@ -5027,6 +5030,30 @@ class TestAgenticDiscoveryRead:
         assert on["writable"] is True
         assert off["writable"] is False
         assert "AGENTIC_DISCOVERY_ENABLED=false" in off["note"]
+
+    def test_auto_watch_tracks_the_live_settings(self, tmp_path):
+        with mock.patch.object(settings, "STATE_API_TOKEN", None):
+            with mock.patch.object(settings, "OUTPUT_DIR", tmp_path):
+                with mock.patch.multiple(
+                    settings,
+                    DISCOVERY_AUTO_WATCH_ENABLED=True,
+                    DISCOVERY_AUTO_WATCH_MAX_ACTIVE=123,
+                    DISCOVERY_AUTO_WATCH_SELL_DAYS=7,
+                    WATCHLIST="",
+                ):
+                    on = client.get("/agentic/discovery").json()
+                with mock.patch.multiple(
+                    settings, DISCOVERY_AUTO_WATCH_ENABLED=False, WATCHLIST="AAPL,MSFT"
+                ):
+                    off = client.get("/agentic/discovery").json()
+        assert on["auto_watch"] == {
+            "enabled": True,
+            "watchlist_env_set": False,
+            "max_active": 123,
+            "sell_days": 7,
+        }
+        assert off["auto_watch"]["enabled"] is False
+        assert off["auto_watch"]["watchlist_env_set"] is True
 
     def test_fail_open_read_with_no_token(self, tmp_path):
         with mock.patch.object(settings, "STATE_API_TOKEN", None):

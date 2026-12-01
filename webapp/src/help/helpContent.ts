@@ -173,7 +173,11 @@ export const GLOSSARY: Record<string, GlossaryValue> = {
     return `The hard per-order USD ceiling the execution queue enforces before an intent is marked placeable: ${rendered}. An intent above the cap is blocked, never silently resized.`;
   },
   "opportunity scan": (t) =>
-    `A Robinhood broker scan run by the agentic-discovery skill, cross-referenced against this platform's own advisory engine — never run automatically. Results are capped at ${fmtNum(t?.agentic_max_candidates, 0)} candidates regardless of how many the scan matches; a candidate with no computed action shows '—', never a guessed one.`,
+    `A Robinhood broker scan run by the agentic-discovery skill in Claude Code (started by you or a scheduled task; this app never runs one), cross-referenced against this platform's own advisory engine. Results are capped at ${fmtNum(t?.agentic_max_candidates, 0)} candidates regardless of how many the scan matches; a candidate with no computed action shows '—', never a guessed one.`,
+  // Whether it is on is shown live on the Discovery section itself; the order of
+  // removal is a fixed rule of pilots/discovery_watchlist_sync.py, hence literal.
+  "discovery auto-watch": (t) =>
+    `A setting that, while on, makes a full pipeline cycle add every name in a new scan to watchlist.txt, whatever its action. It removes only names it added: after ${fmtNum(t?.discovery_auto_watch_sell_days, 0)} NYSE trading day(s) in a row at SELL, or to keep the list within ${fmtNum(t?.discovery_auto_watch_max_active, 0)} active names (SELL first, then unscored, HOLD and BUY, oldest first). It never removes a line it did not add, a held or paper-held name, or anything while holdings cannot be read. Tapping Watch makes a name yours, so it is not removed this way. Turning the setting off stops both adding and removing; names already added stay. The Discovery section shows its current state.`,
   "correlation cluster":
     // 30% concentration flag is a local frontend constant (Attribution.tsx's
     // HEAVY_CONCENTRATION_THRESHOLD), not a Thresholds API field.
@@ -459,6 +463,7 @@ export const TAB_HELP: Record<string, TabHelp> = {
       "kill switch",
       "notional cap",
       "opportunity scan",
+      "discovery auto-watch",
     ],
   },
   activity: {

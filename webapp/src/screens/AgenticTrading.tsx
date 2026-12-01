@@ -13,6 +13,7 @@ import type {
   AgenticStatus,
   BrokerageStatus,
   DecisionEntry,
+  DiscoveryAutoWatch,
   DiscoveryCandidate,
 } from "../api/types";
 import {
@@ -537,6 +538,25 @@ function scanConfigCommand(scanName: string): string {
   return `Run the agentic-discovery skill for just the '${scanName}' scan config in output/scan_configs.json — don't run the other enabled scans.`;
 }
 
+/**
+ * What happens to a scan's names, read from the live auto-watch settings
+ * (docs/RUNBOOK.md §3.36). The list below shows only BUY and unscored names,
+ * while the auto-watch adds every name in the scan file.
+ */
+function autoWatchNote(aw: DiscoveryAutoWatch | null | undefined): string {
+  if (!aw) {
+    return "Auto-watch status unavailable: this backend does not report it.";
+  }
+  if (aw.watchlist_env_set) {
+    return "The WATCHLIST environment variable is set, so watchlist.txt is ignored: the discovery auto-watch changes nothing and Watch cannot add a name.";
+  }
+  if (!aw.enabled) {
+    return "Auto-watch is off: a new scan changes nothing in watchlist.txt. Tap Watch to track a name. Names auto-watch added earlier stay listed; tap Watch to keep one even if it is turned back on.";
+  }
+  const days = aw.sell_days === 1 ? "1 trading day" : `${aw.sell_days} trading days in a row`;
+  return `Auto-watch is on: a full pipeline cycle adds every name in a new scan to watchlist.txt, including SELL and HOLD names not listed here. It removes only names it added, after ${days} at SELL or to hold the list to ${aw.max_active} active names. It keeps held and paper-held names. Tap Watch to keep a name yourself.`;
+}
+
 function DiscoverySection({ refreshToken }: { refreshToken: number }) {
   // `refreshToken` (from the parent's "Refresh all") is a useApi dependency so
   // this section refetches when the header's Refresh all is clicked -- it has
@@ -559,7 +579,7 @@ function DiscoverySection({ refreshToken }: { refreshToken: number }) {
   return (
     <SectionCard
       title="Discovery"
-      sub="Symbols surfaced by a Robinhood broker scan, cross-referenced against the platform's own advisory engine — run via the agentic-discovery skill in Claude Code, not automatically."
+      sub="Symbols surfaced by a Robinhood broker scan, cross-referenced against the platform's own advisory engine. Scans run through the agentic-discovery skill in Claude Code (started by you or a scheduled task); this app never runs one."
     >
       {discovery.stale && <StaleDataNotice cachedAt={discovery.cachedAt} onRetry={discovery.reload} />}
       {discovery.loading && !discovery.data && <Loading lines={2} />}
@@ -577,10 +597,16 @@ function DiscoverySection({ refreshToken }: { refreshToken: number }) {
               state below already covers that, so this renders nothing rather
               than a fabricated "as of never" line. */}
           {discovery.data.generated_at && (
-            <p style={{ color: theme.textMuted, fontSize: "var(--t-caption)", marginTop: -6, marginBottom: "var(--s-3)" }}>
+            <p style={{ color: theme.textMuted, fontSize: "var(--t-caption)", marginTop: 0, marginBottom: "var(--s-2)" }}>
               As of {timeAgo(discovery.data.generated_at)}
             </p>
           )}
+          <p
+            data-testid="discovery-auto-watch-note"
+            style={{ color: theme.textSecondary, fontSize: "var(--t-caption)", marginTop: 0, marginBottom: "var(--s-3)" }}
+          >
+            {autoWatchNote(discovery.data.auto_watch)}
+          </p>
           {discovery.data.candidates.length === 0 ? (
             <EmptyState
               title="No candidates yet"
@@ -781,7 +807,12 @@ function CandidateRow({ c }: { c: DiscoveryCandidate }) {
       )}
       {added && (
         <div style={{ color: theme.growth, fontSize: "var(--t-caption)", marginTop: "var(--s-1-5)" }}>
-          Added to your watchlist — the pipeline will evaluate it on the next run. No order was placed.
+          Added to your watchlist — the pipeline will evaluate it on the next run. Auto-watch will not remove it. No order was placed.
+        </div>
+      )}
+      {alreadyWatching && (
+        <div style={{ color: theme.textSecondary, fontSize: "var(--t-caption)", marginTop: "var(--s-1-5)" }}>
+          Already on your watchlist. It is now marked as yours, so auto-watch will not remove it. No order was placed.
         </div>
       )}
       {watch.error && (
