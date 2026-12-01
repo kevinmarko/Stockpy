@@ -1,10 +1,10 @@
 {
   "meta": {
-    "git_commit": "89bb46a9b6a2485808683a23ee2148204ac6aef3",
+    "git_commit": "fa89064d23df094724d20d53f43c258b15352446",
     "generator": "scripts/measure_settings_census.py"
   },
   "field_types": {
-    "total_fields": 481,
+    "total_fields": 484,
     "label_by_field": {
       "FRED_API_KEY": "str",
       "FRED_REQUEST_TIMEOUT_SECONDS": "float",
@@ -480,6 +480,9 @@
       "GOOGLE_TRENDS_MAX_SECONDS_PER_CYCLE": "float",
       "GOOGLE_TRENDS_RAW_RETENTION_BATCHES": "int",
       "GOOGLE_TRENDS_MAX_TERMS_PER_PASS": "int",
+      "GOOGLE_TRENDS_INCREMENTAL_REFRESH_ENABLED": "bool",
+      "GOOGLE_TRENDS_FULL_REFRESH_DAYS": "int",
+      "GOOGLE_TRENDS_INCREMENTAL_MIN_OVERLAP_DAYS": "int",
       "WATCHLIST": "str",
       "GCLOUD_BIN": "str",
       "GRAVITY_REQUIRE_NATIVE": "bool",
@@ -489,8 +492,8 @@
       "WEEKLY_DIGEST_INTERVAL_HOURS": "float"
     },
     "counts_by_label": {
-      "bool": 137,
-      "int": 122,
+      "bool": 138,
+      "int": 124,
       "float": 113,
       "str": 46,
       "Optional[str]": 42,
@@ -569,6 +572,7 @@
       "GEMINI_LIVE_CHAT_ENABLED",
       "GENERAL_SETTINGS_WRITES_ENABLED",
       "GOOGLE_TRENDS_ENABLED",
+      "GOOGLE_TRENDS_INCREMENTAL_REFRESH_ENABLED",
       "GRAVITY_AI_RUNNER_ENABLED",
       "HISTORICAL_STORE_ENABLED",
       "HMM_CREDIT_SPREAD_FEATURE_ENABLED",
@@ -644,7 +648,7 @@
       "WEEKLY_DIGEST_ENABLED",
       "WIKIPEDIA_ATTENTION_ENABLED"
     ],
-    "enabled_suffix_count": 119
+    "enabled_suffix_count": 120
   },
   "settings_source": {
     "fields_without_source_line": [],
@@ -1123,18 +1127,21 @@
       "GOOGLE_TRENDS_MAX_SECONDS_PER_CYCLE": 6303,
       "GOOGLE_TRENDS_RAW_RETENTION_BATCHES": 6317,
       "GOOGLE_TRENDS_MAX_TERMS_PER_PASS": 6328,
-      "WATCHLIST": 6377,
-      "GCLOUD_BIN": 6381,
-      "GRAVITY_REQUIRE_NATIVE": 6397,
-      "QDRANT_COLLECTION": 6401,
-      "QDRANT_URL": 6405,
-      "WEEKLY_DIGEST_ENABLED": 6410,
-      "WEEKLY_DIGEST_INTERVAL_HOURS": 6420
+      "GOOGLE_TRENDS_INCREMENTAL_REFRESH_ENABLED": 6338,
+      "GOOGLE_TRENDS_FULL_REFRESH_DAYS": 6350,
+      "GOOGLE_TRENDS_INCREMENTAL_MIN_OVERLAP_DAYS": 6362,
+      "WATCHLIST": 6411,
+      "GCLOUD_BIN": 6415,
+      "GRAVITY_REQUIRE_NATIVE": 6431,
+      "QDRANT_COLLECTION": 6435,
+      "QDRANT_URL": 6439,
+      "WEEKLY_DIGEST_ENABLED": 6444,
+      "WEEKLY_DIGEST_INTERVAL_HOURS": 6454
     }
   },
   "env_io_lists": {
-    "allowed_keys_len": 435,
-    "allowed_keys_unique_len": 435,
+    "allowed_keys_len": 438,
+    "allowed_keys_unique_len": 438,
     "allowed_keys_duplicates": {},
     "allowed_keys_duplicate_total_extra": 0,
     "secret_keys_len": 43,
@@ -1199,7 +1206,7 @@
   "partition": {
     "counts": {
       "SECRET": 35,
-      "IN_ALLOWED_KEYS": 435,
+      "IN_ALLOWED_KEYS": 438,
       "UNCLASSIFIED": 11
     },
     "secret": [
@@ -1415,6 +1422,9 @@
       "GOOGLE_TRENDS_COOLDOWN_SECONDS",
       "GOOGLE_TRENDS_COOLDOWN_THRESHOLD",
       "GOOGLE_TRENDS_ENABLED",
+      "GOOGLE_TRENDS_FULL_REFRESH_DAYS",
+      "GOOGLE_TRENDS_INCREMENTAL_MIN_OVERLAP_DAYS",
+      "GOOGLE_TRENDS_INCREMENTAL_REFRESH_ENABLED",
       "GOOGLE_TRENDS_MAX_RETRIES",
       "GOOGLE_TRENDS_MAX_SECONDS_PER_CYCLE",
       "GOOGLE_TRENDS_MAX_TERMS_PER_PASS",
@@ -1699,7 +1709,7 @@
       {
         "field": "GCLOUD_BIN",
         "in_excluded_from_gui": true,
-        "settings_py_line": 6381,
+        "settings_py_line": 6415,
         "description": "Path to the gcloud binary for environment integrations. NOTE: the LIVE read of this value (mcp_remote_adapter.py, a standalone stdio-proxy script) is deliberately a raw os.environ.get('GCLOUD_BIN')..."
       },
       {
@@ -2237,7 +2247,7 @@
         "route": "/strategy/rule-studies/promotions/{promotion_id}/rollback",
         "method": "POST",
         "function": "post_strategy_rule_study_rollback",
-        "line": 2611,
+        "line": 2642,
         "writes_env": false,
         "env_write_calls_direct": [],
         "env_write_calls_via_helper": [],
@@ -2254,7 +2264,7 @@
         "route": "/decisions",
         "method": "POST",
         "function": "create_decision",
-        "line": 2925,
+        "line": 2956,
         "writes_env": false,
         "env_write_calls_direct": [],
         "env_write_calls_via_helper": [],
@@ -2271,7 +2281,7 @@
         "route": "/agentic/scan-config",
         "method": "PUT",
         "function": "put_agentic_scan_config",
-        "line": 3341,
+        "line": 3372,
         "writes_env": false,
         "env_write_calls_direct": [],
         "env_write_calls_via_helper": [],
@@ -2292,7 +2302,7 @@
         "route": "/agentic/watch",
         "method": "POST",
         "function": "post_agentic_watch",
-        "line": 3370,
+        "line": 3401,
         "writes_env": false,
         "env_write_calls_direct": [],
         "env_write_calls_via_helper": [],
@@ -2313,7 +2323,7 @@
         "route": "/rlhf/proposals",
         "method": "POST",
         "function": "create_rlhf_proposal",
-        "line": 3498,
+        "line": 3529,
         "writes_env": false,
         "env_write_calls_direct": [],
         "env_write_calls_via_helper": [],
@@ -2330,7 +2340,7 @@
         "route": "/rlhf/proposals/{proposal_id}/review",
         "method": "POST",
         "function": "review_rlhf_proposal",
-        "line": 3564,
+        "line": 3595,
         "writes_env": false,
         "env_write_calls_direct": [],
         "env_write_calls_via_helper": [],
@@ -2347,7 +2357,7 @@
         "route": "/rlhf/export-sft",
         "method": "POST",
         "function": "export_rlhf_sft",
-        "line": 3613,
+        "line": 3644,
         "writes_env": false,
         "env_write_calls_direct": [],
         "env_write_calls_via_helper": [],
@@ -2364,7 +2374,7 @@
         "route": "/llm/setting",
         "method": "PUT",
         "function": "set_llm_setting",
-        "line": 3718,
+        "line": 3749,
         "writes_env": true,
         "env_write_calls_direct": [
           "write_setting"
@@ -2389,7 +2399,7 @@
         "route": "/brokerage/connect",
         "method": "POST",
         "function": "connect_brokerage",
-        "line": 3867,
+        "line": 3898,
         "writes_env": false,
         "env_write_calls_direct": [],
         "env_write_calls_via_helper": [],
@@ -2406,7 +2416,7 @@
         "route": "/brokerage/disconnect",
         "method": "POST",
         "function": "disconnect_brokerage",
-        "line": 3908,
+        "line": 3939,
         "writes_env": false,
         "env_write_calls_direct": [],
         "env_write_calls_via_helper": [],
@@ -2423,7 +2433,7 @@
         "route": "/brokerage/refresh",
         "method": "POST",
         "function": "refresh_brokerage",
-        "line": 3931,
+        "line": 3962,
         "writes_env": false,
         "env_write_calls_direct": [],
         "env_write_calls_via_helper": [],
@@ -2440,7 +2450,7 @@
         "route": "/brokerage/login/cancel/{job_id}",
         "method": "POST",
         "function": "cancel_brokerage_login",
-        "line": 3992,
+        "line": 4023,
         "writes_env": false,
         "env_write_calls_direct": [],
         "env_write_calls_via_helper": [],
@@ -2457,7 +2467,7 @@
         "route": "/automation/run",
         "method": "POST",
         "function": "trigger_automation_run",
-        "line": 4330,
+        "line": 4361,
         "writes_env": false,
         "env_write_calls_direct": [],
         "env_write_calls_via_helper": [],
@@ -2474,7 +2484,7 @@
         "route": "/automation/pause",
         "method": "POST",
         "function": "pause_automation",
-        "line": 4370,
+        "line": 4401,
         "writes_env": false,
         "env_write_calls_direct": [],
         "env_write_calls_via_helper": [],
@@ -2491,7 +2501,7 @@
         "route": "/automation/resume",
         "method": "POST",
         "function": "resume_automation",
-        "line": 4396,
+        "line": 4427,
         "writes_env": false,
         "env_write_calls_direct": [],
         "env_write_calls_via_helper": [],
@@ -2508,7 +2518,7 @@
         "route": "/automation/schedule/interval",
         "method": "PUT",
         "function": "set_automation_interval",
-        "line": 4427,
+        "line": 4458,
         "writes_env": true,
         "env_write_calls_direct": [
           "write_setting"
@@ -2535,7 +2545,7 @@
         "route": "/strategy/modules",
         "method": "PUT",
         "function": "set_strategy_modules",
-        "line": 4510,
+        "line": 4541,
         "writes_env": true,
         "env_write_calls_direct": [
           "write_many_atomic"
@@ -2558,7 +2568,7 @@
         "route": "/automation/execution-mode",
         "method": "PUT",
         "function": "update_execution_mode",
-        "line": 4597,
+        "line": 4628,
         "writes_env": true,
         "env_write_calls_direct": [
           "write_setting"
@@ -2577,7 +2587,7 @@
         "route": "/settings/tunables",
         "method": "PUT",
         "function": "put_settings_tunables",
-        "line": 5160,
+        "line": 5191,
         "writes_env": true,
         "env_write_calls_direct": [],
         "env_write_calls_via_helper": [
@@ -2596,7 +2606,7 @@
         "route": "/settings/tunables",
         "method": "PATCH",
         "function": "put_settings_tunables",
-        "line": 5160,
+        "line": 5191,
         "writes_env": true,
         "env_write_calls_direct": [],
         "env_write_calls_via_helper": [
@@ -2615,7 +2625,7 @@
         "route": "/settings/sentiment",
         "method": "PUT",
         "function": "put_settings_sentiment",
-        "line": 5773,
+        "line": 5874,
         "writes_env": true,
         "env_write_calls_direct": [],
         "env_write_calls_via_helper": [
@@ -2634,7 +2644,7 @@
         "route": "/settings/sentiment",
         "method": "PATCH",
         "function": "put_settings_sentiment",
-        "line": 5773,
+        "line": 5874,
         "writes_env": true,
         "env_write_calls_direct": [],
         "env_write_calls_via_helper": [
@@ -2653,7 +2663,7 @@
         "route": "/settings/sector-selection",
         "method": "PUT",
         "function": "put_settings_sector_selection",
-        "line": 5798,
+        "line": 5899,
         "writes_env": true,
         "env_write_calls_direct": [],
         "env_write_calls_via_helper": [
@@ -2672,7 +2682,7 @@
         "route": "/settings/sector-selection",
         "method": "PATCH",
         "function": "put_settings_sector_selection",
-        "line": 5798,
+        "line": 5899,
         "writes_env": true,
         "env_write_calls_direct": [],
         "env_write_calls_via_helper": [
@@ -2691,7 +2701,7 @@
         "route": "/settings/paper-broker",
         "method": "PUT",
         "function": "put_settings_paper_broker",
-        "line": 5821,
+        "line": 5922,
         "writes_env": true,
         "env_write_calls_direct": [],
         "env_write_calls_via_helper": [
@@ -2710,7 +2720,7 @@
         "route": "/settings/paper-broker",
         "method": "PATCH",
         "function": "put_settings_paper_broker",
-        "line": 5821,
+        "line": 5922,
         "writes_env": true,
         "env_write_calls_direct": [],
         "env_write_calls_via_helper": [
@@ -2729,7 +2739,7 @@
         "route": "/settings/feature-flags",
         "method": "PUT",
         "function": "put_feature_flags_settings",
-        "line": 5934,
+        "line": 6035,
         "writes_env": true,
         "env_write_calls_direct": [],
         "env_write_calls_via_helper": [
@@ -2748,7 +2758,7 @@
         "route": "/settings/feature-flags",
         "method": "PATCH",
         "function": "put_feature_flags_settings",
-        "line": 5934,
+        "line": 6035,
         "writes_env": true,
         "env_write_calls_direct": [],
         "env_write_calls_via_helper": [
@@ -2767,7 +2777,7 @@
         "route": "/settings/fmp",
         "method": "PUT",
         "function": "put_settings_fmp",
-        "line": 5963,
+        "line": 6064,
         "writes_env": true,
         "env_write_calls_direct": [],
         "env_write_calls_via_helper": [
@@ -2786,7 +2796,7 @@
         "route": "/settings/fmp",
         "method": "PATCH",
         "function": "put_settings_fmp",
-        "line": 5963,
+        "line": 6064,
         "writes_env": true,
         "env_write_calls_direct": [],
         "env_write_calls_via_helper": [
@@ -2805,7 +2815,7 @@
         "route": "/settings/reference",
         "method": "PUT",
         "function": "put_settings_reference",
-        "line": 6175,
+        "line": 6276,
         "writes_env": true,
         "env_write_calls_direct": [],
         "env_write_calls_via_helper": [
@@ -2824,7 +2834,7 @@
         "route": "/settings/reference",
         "method": "PATCH",
         "function": "put_settings_reference",
-        "line": 6175,
+        "line": 6276,
         "writes_env": true,
         "env_write_calls_direct": [],
         "env_write_calls_via_helper": [
@@ -2843,7 +2853,7 @@
         "route": "/dead-letter/retry",
         "method": "POST",
         "function": "post_dead_letter_retry",
-        "line": 6319,
+        "line": 6420,
         "writes_env": false,
         "env_write_calls_direct": [],
         "env_write_calls_via_helper": [],
@@ -2864,7 +2874,7 @@
         "route": "/prompts/pin",
         "method": "PUT",
         "function": "put_prompts_pin",
-        "line": 6516,
+        "line": 6617,
         "writes_env": true,
         "env_write_calls_direct": [
           "write_setting"
@@ -2887,7 +2897,7 @@
         "route": "/rag/query",
         "method": "POST",
         "function": "post_rag_query",
-        "line": 6607,
+        "line": 6708,
         "writes_env": false,
         "env_write_calls_direct": [],
         "env_write_calls_via_helper": [],
@@ -2904,7 +2914,7 @@
         "route": "/pilots/paper-broker/reset",
         "method": "POST",
         "function": "post_paper_broker_reset",
-        "line": 6939,
+        "line": 7040,
         "writes_env": false,
         "env_write_calls_direct": [],
         "env_write_calls_via_helper": [],
@@ -2921,7 +2931,7 @@
         "route": "/pilots/paper-broker/order",
         "method": "POST",
         "function": "post_paper_broker_equity_order",
-        "line": 6953,
+        "line": 7054,
         "writes_env": false,
         "env_write_calls_direct": [],
         "env_write_calls_via_helper": [],
@@ -2938,7 +2948,7 @@
         "route": "/pilots/execution/{token}/approve",
         "method": "POST",
         "function": "post_live_trade_approve",
-        "line": 6981,
+        "line": 7082,
         "writes_env": false,
         "env_write_calls_direct": [],
         "env_write_calls_via_helper": [],
@@ -2955,7 +2965,7 @@
         "route": "/pilots/execution/{token}/reject",
         "method": "POST",
         "function": "post_live_trade_reject",
-        "line": 7005,
+        "line": 7106,
         "writes_env": false,
         "env_write_calls_direct": [],
         "env_write_calls_via_helper": [],
@@ -2986,7 +2996,7 @@
           "route": "/run",
           "method": "POST",
           "function": "trigger_run",
-          "line": 360,
+          "line": 363,
           "writes_env": false,
           "env_write_calls_direct": [],
           "env_write_calls_via_helper": [],
@@ -3003,7 +3013,7 @@
           "route": "/pipeline/data",
           "method": "POST",
           "function": "trigger_pipeline_data",
-          "line": 439,
+          "line": 442,
           "writes_env": false,
           "env_write_calls_direct": [],
           "env_write_calls_via_helper": [],
@@ -3020,7 +3030,7 @@
           "route": "/pipeline/metrics",
           "method": "POST",
           "function": "trigger_pipeline_metrics",
-          "line": 445,
+          "line": 448,
           "writes_env": false,
           "env_write_calls_direct": [],
           "env_write_calls_via_helper": [],
@@ -3037,7 +3047,7 @@
           "route": "/interval",
           "method": "PUT",
           "function": "set_interval",
-          "line": 502,
+          "line": 505,
           "writes_env": false,
           "env_write_calls_direct": [],
           "env_write_calls_via_helper": [],
@@ -3054,7 +3064,7 @@
           "route": "/daemon/restart",
           "method": "POST",
           "function": "restart_daemon",
-          "line": 530,
+          "line": 533,
           "writes_env": false,
           "env_write_calls_direct": [],
           "env_write_calls_via_helper": [],
@@ -3071,7 +3081,7 @@
           "route": "/jobs",
           "method": "POST",
           "function": "create_job",
-          "line": 597,
+          "line": 600,
           "writes_env": false,
           "env_write_calls_direct": [],
           "env_write_calls_via_helper": [],
@@ -3088,7 +3098,7 @@
           "route": "/jobs/{job_id}/cancel",
           "method": "POST",
           "function": "cancel_job",
-          "line": 723,
+          "line": 726,
           "writes_env": false,
           "env_write_calls_direct": [],
           "env_write_calls_via_helper": [],
@@ -3267,7 +3277,7 @@
     }
   ],
   "read_forms": {
-    "files_scanned": 498,
+    "files_scanned": 499,
     "files_unparseable_count": 0,
     "files_unparseable": [],
     "distinct_settings_aliases_found": [
@@ -3301,8 +3311,8 @@
     ],
     "distinct_settings_alias_count": 27,
     "form_a_attribute": {
-      "total_reads": 932,
-      "distinct_fields": 287,
+      "total_reads": 936,
+      "distinct_fields": 288,
       "counts": {
         "OUTPUT_DIR": 147,
         "LOCAL_DATA_ROOT": 38,
@@ -3316,12 +3326,12 @@
         "BARS_BACKFILL_DAYS": 10,
         "FORECAST_SKILL_MIN_OBS": 9,
         "MAX_LEVERAGE": 8,
+        "DRY_RUN": 7,
         "HISTORICAL_STORE_ENABLED": 7,
         "KELLY_FRACTION": 7,
         "MAX_POSITION_WEIGHT": 7,
         "ORCHESTRATOR_API_PORT": 7,
         "VOL_TARGET": 7,
-        "DRY_RUN": 6,
         "FUNDAMENTALS_CACHE_TTL_SECONDS": 6,
         "FUNDAMENTALS_NEG_CACHE_TTL_SECONDS": 6,
         "HMM_CALIBRATION_TRANSITION_FLOOR": 6,
@@ -3341,6 +3351,7 @@
         "HMM_SIDEWAYS_RISK_WEIGHT": 5,
         "HMM_TOL": 5,
         "MAX_PORTFOLIO_HEAT": 5,
+        "NEWS_EARNINGS_SUPPRESS_HOURS": 5,
         "PAPER_TRADING": 5,
         "RATIONALE_VERBOSITY": 5,
         "ROBINHOOD_MAX_NOTIONAL_PER_ORDER": 5,
@@ -3357,7 +3368,7 @@
         "MCP_DATABASE_URL_RO": 4,
         "META_LABEL_MIN_CONFIDENCE": 4,
         "MULTIFACTOR_MICROCAP_THRESHOLD": 4,
-        "NEWS_EARNINGS_SUPPRESS_HOURS": 4,
+        "NEWS_EARNINGS_DAMPEN_DAYS": 4,
         "PROMPT_REGISTRY_ENABLED": 4,
         "PROMPT_REGISTRY_SIGNING_KEY": 4,
         "RH_LOGIN_DEADLINE_SECONDS": 4,
@@ -3389,7 +3400,6 @@
         "MACRO_REGIME_GATE_ENABLED": 3,
         "MAX_PORTFOLIO_GROSS": 3,
         "MCP_OAUTH_ISSUER_URL": 3,
-        "NEWS_EARNINGS_DAMPEN_DAYS": 3,
         "ORCHESTRATOR_EXTENDED_HOURS_ONLY": 3,
         "ORCHESTRATOR_INTERVAL_SECONDS": 3,
         "PAPER_LAB_ARM_CASH": 3,
@@ -3510,6 +3520,7 @@
         "FUNDAMENTALS_STATIC_TTL_SECONDS": 1,
         "GOOGLE_NEWS_LOOKBACK_WINDOW": 1,
         "GOOGLE_TRENDS_COOLDOWN_SECONDS": 1,
+        "GOOGLE_TRENDS_FULL_REFRESH_DAYS": 1,
         "GOOGLE_TRENDS_MAX_RETRIES": 1,
         "GOOGLE_TRENDS_MAX_SECONDS_PER_CYCLE": 1,
         "GOOGLE_TRENDS_MIN_REQUEST_INTERVAL_SECONDS": 1,
@@ -3594,8 +3605,8 @@
       }
     },
     "form_b_getattr_literal": {
-      "total_reads": 462,
-      "distinct_fields": 253,
+      "total_reads": 468,
+      "distinct_fields": 255,
       "counts": {
         "FMP_API_KEY": 15,
         "ADVISORY_ONLY": 10,
@@ -3637,8 +3648,10 @@
         "HISTORICAL_STORE_ENABLED": 3,
         "HMM_INFLATION_FEATURE_ENABLED": 3,
         "MAX_POSITION_WEIGHT": 3,
+        "META_LABELING_BACKFILL_ELIGIBLE_SIGNALS": 3,
         "PAPER_EXT_STOP_EXIT_OLD_QUOTE_ENABLED": 3,
         "PAPER_PIPELINE_ATR_STOP_MULTIPLE": 3,
+        "PAPER_PIPELINE_FLAT_PROBE_SIZING": 3,
         "PAPER_PIPELINE_SKIP_REGIME_GATES": 3,
         "PAPER_TRADES_BRIDGE_TO_TRANSACTIONS_ENABLED": 3,
         "RAG_PORTFOLIO_CONTEXT_ENABLED": 3,
@@ -3661,7 +3674,6 @@
         "LOCAL_LLM_MODEL": 2,
         "MAX_PORTFOLIO_GROSS": 2,
         "META_LABELING_BACKFILL_BRIDGE_ENABLED": 2,
-        "META_LABELING_BACKFILL_ELIGIBLE_SIGNALS": 2,
         "META_LABEL_MIN_CONFIDENCE": 2,
         "MODULE_SLEEVES_ENABLED": 2,
         "NEWS_LOOKBACK_DAYS": 2,
@@ -3669,7 +3681,6 @@
         "OPTIONS_RISK_FREE_RATE": 2,
         "PAPER_FILL_STALE_QUOTE_FALLBACK_ENABLED": 2,
         "PAPER_PIPELINE_EARNINGS_BLACKOUT_DAYS": 2,
-        "PAPER_PIPELINE_FLAT_PROBE_SIZING": 2,
         "PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY": 2,
         "PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR": 2,
         "PAPER_PIPELINE_MAX_RUNUP_20D": 2,
@@ -3677,6 +3688,8 @@
         "PAPER_PIPELINE_REGIME_MIN_SIZE_MULTIPLIER": 2,
         "PAPER_PIPELINE_REGIME_VETO_ENABLED": 2,
         "PAPER_PIPELINE_STOP_REENTRY_COOLDOWN_DAYS": 2,
+        "PAPER_PIPELINE_TIME_STOP_SESSIONS": 2,
+        "PAPER_PIPELINE_TRAILING_STOP_ENABLED": 2,
         "PAPER_TRADING": 2,
         "ROBINHOOD_MAX_NOTIONAL_PER_ORDER": 2,
         "RULE_ARM_SLEEVE_CASH": 2,
@@ -3774,6 +3787,8 @@
         "GEMINI_LIVE_CHAT_ENABLED": 1,
         "GEMINI_LIVE_CHAT_MODEL": 1,
         "GEMINI_LIVE_VOICE_NAME": 1,
+        "GOOGLE_TRENDS_INCREMENTAL_MIN_OVERLAP_DAYS": 1,
+        "GOOGLE_TRENDS_INCREMENTAL_REFRESH_ENABLED": 1,
         "HMM_CALIBRATION_TRANSITION_FLOOR": 1,
         "HMM_CREDIT_SPREAD_FEATURE_ENABLED": 1,
         "HMM_CREDIT_SPREAD_SERIES": 1,
@@ -3821,8 +3836,6 @@
         "PAPER_LAB_MAX_ORDER_RATE_PER_MIN": 1,
         "PAPER_OPTION_MARK_CACHE_SECONDS": 1,
         "PAPER_PIPELINE_PROBE_FLOOR_AFTER_KELLY": 1,
-        "PAPER_PIPELINE_TIME_STOP_SESSIONS": 1,
-        "PAPER_PIPELINE_TRAILING_STOP_ENABLED": 1,
         "PAPER_TRADES_BRIDGE_EXCLUDED_STRATEGIES": 1,
         "PAPER_TRADING_START_DATE": 1,
         "RAG_EMBEDDING_PROVIDER": 1,
@@ -3853,7 +3866,7 @@
       }
     },
     "form_c_getattr_dynamic": {
-      "total_sites": 35,
+      "total_sites": 36,
       "sites": [
         {
           "file": "Gravity AI Review Suite.py",
@@ -3882,22 +3895,22 @@
         },
         {
           "file": "api/pilots_api.py",
-          "line": 3787,
+          "line": 3818,
           "expr": "getattr(settings, body.key)"
         },
         {
           "file": "api/pilots_api.py",
-          "line": 5097,
+          "line": 5128,
           "expr": "getattr(settings, key, None)"
         },
         {
           "file": "api/pilots_api.py",
-          "line": 5202,
+          "line": 5233,
           "expr": "getattr(settings, key, None)"
         },
         {
           "file": "api/pilots_api.py",
-          "line": 6094,
+          "line": 6195,
           "expr": "getattr(settings, key, None)"
         },
         {
@@ -3927,67 +3940,67 @@
         },
         {
           "file": "execution/rule_studies.py",
-          "line": 258,
+          "line": 261,
           "expr": "getattr(settings_obj, PAPER_REGIME_FLOOR_KEY, None)"
         },
         {
           "file": "execution/rule_studies.py",
-          "line": 1223,
+          "line": 1227,
           "expr": "getattr(settings_obj, study.control_setting, None)"
         },
         {
           "file": "execution/rule_studies.py",
-          "line": 1251,
+          "line": 1255,
           "expr": "getattr(settings_obj, EXIT_RULES_TRAILING_KEY, False)"
         },
         {
           "file": "execution/rule_studies.py",
-          "line": 1254,
+          "line": 1258,
           "expr": "getattr(settings_obj, EXIT_RULES_TIME_STOP_KEY, 0)"
         },
         {
           "file": "execution/rule_studies.py",
-          "line": 1300,
+          "line": 1304,
           "expr": "getattr(settings_obj, DEFERRAL_LIVE_MULTIPLE_KEY, None)"
         },
         {
           "file": "execution/rule_studies.py",
-          "line": 1328,
+          "line": 1332,
           "expr": "getattr(settings_obj, SIZING_PROBE_KEY, None)"
         },
         {
           "file": "execution/rule_studies.py",
-          "line": 1405,
+          "line": 1409,
           "expr": "getattr(settings_obj, field_name)"
         },
         {
           "file": "execution/rule_studies.py",
-          "line": 1421,
+          "line": 1425,
           "expr": "getattr(settings_obj, name)"
         },
         {
           "file": "execution/rule_studies.py",
-          "line": 1433,
+          "line": 1437,
           "expr": "getattr(settings_obj, PAPER_REGIME_VETO_KEY, False)"
         },
         {
           "file": "execution/rule_study_queue.py",
-          "line": 166,
+          "line": 168,
           "expr": "getattr(settings_obj, rs.EXIT_RULES_MULTIPLE_KEY, None)"
         },
         {
           "file": "execution/rule_study_queue.py",
-          "line": 297,
+          "line": 299,
           "expr": "getattr(settings_obj, k, None)"
         },
         {
           "file": "execution/validation_owner.py",
-          "line": 243,
+          "line": 267,
           "expr": "getattr(settings_obj, setting, None)"
         },
         {
           "file": "execution/validation_owner.py",
-          "line": 268,
+          "line": 292,
           "expr": "getattr(settings_obj, setting, None)"
         },
         {
@@ -4004,6 +4017,11 @@
           "file": "pilots/experiments.py",
           "line": 193,
           "expr": "getattr(settings, name, None)"
+        },
+        {
+          "file": "pilots/lab_scoreboard.py",
+          "line": 713,
+          "expr": "getattr(_s, name, None)"
         },
         {
           "file": "runtime_flags_writer.py",
@@ -4043,7 +4061,7 @@
         "os.environ.get()": 2
       }
     },
-    "fields_reached_by_any_form": 472,
+    "fields_reached_by_any_form": 475,
     "fields_only_via_b_or_d": [
       "ADVISORY_MACRO_SCORE_PENALTY",
       "ADVISORY_MAX_CONCURRENCY",
@@ -4144,6 +4162,8 @@
       "GEMINI_LIVE_CHAT_ENABLED",
       "GEMINI_LIVE_CHAT_MODEL",
       "GEMINI_LIVE_VOICE_NAME",
+      "GOOGLE_TRENDS_INCREMENTAL_MIN_OVERLAP_DAYS",
+      "GOOGLE_TRENDS_INCREMENTAL_REFRESH_ENABLED",
       "GRAVITY_AI_RUNNER_ENABLED",
       "HMM_BEAR_MIN_SIZE_MULTIPLIER",
       "HMM_INFLATION_FEATURE_ENABLED",
@@ -4231,7 +4251,7 @@
       "VALIDATION_DSR_SINGLE_TRIAL_CORRECTION_ENABLED",
       "VALIDATION_HARNESS_OOS_GATE_ENABLED"
     ],
-    "fields_only_via_b_or_d_count": 185,
+    "fields_only_via_b_or_d_count": 187,
     "fields_only_via_b": [
       "ADVISORY_MACRO_SCORE_PENALTY",
       "ADVISORY_MAX_CONCURRENCY",
@@ -4331,6 +4351,8 @@
       "GEMINI_LIVE_CHAT_ENABLED",
       "GEMINI_LIVE_CHAT_MODEL",
       "GEMINI_LIVE_VOICE_NAME",
+      "GOOGLE_TRENDS_INCREMENTAL_MIN_OVERLAP_DAYS",
+      "GOOGLE_TRENDS_INCREMENTAL_REFRESH_ENABLED",
       "GRAVITY_AI_RUNNER_ENABLED",
       "HMM_BEAR_MIN_SIZE_MULTIPLIER",
       "HMM_INFLATION_FEATURE_ENABLED",
@@ -4437,7 +4459,7 @@
       {
         "field": "BROKER_BACKEND",
         "name_literal_sites": [
-          "api/pilots_api.py:5627",
+          "api/pilots_api.py:5728",
           "settings_keysets.py:355"
         ],
         "name_literal_site_count": 2,
@@ -4446,7 +4468,7 @@
       {
         "field": "CORRELATION_CLUSTER_LOOKBACK_DAYS",
         "name_literal_sites": [
-          "api/pilots_api.py:4845"
+          "api/pilots_api.py:4876"
         ],
         "name_literal_site_count": 1,
         "likely_dynamic_read": true
@@ -4454,7 +4476,7 @@
       {
         "field": "EDGAR_FULLTEXT_CHUNK_TOKENS",
         "name_literal_sites": [
-          "api/pilots_api.py:5578"
+          "api/pilots_api.py:5679"
         ],
         "name_literal_site_count": 1,
         "likely_dynamic_read": true
@@ -4462,7 +4484,7 @@
       {
         "field": "EDGAR_FULLTEXT_FORMS",
         "name_literal_sites": [
-          "api/pilots_api.py:5577"
+          "api/pilots_api.py:5678"
         ],
         "name_literal_site_count": 1,
         "likely_dynamic_read": true
@@ -4470,7 +4492,7 @@
       {
         "field": "FMP_ECON_INDICATORS",
         "name_literal_sites": [
-          "api/pilots_api.py:5732"
+          "api/pilots_api.py:5833"
         ],
         "name_literal_site_count": 1,
         "likely_dynamic_read": true
