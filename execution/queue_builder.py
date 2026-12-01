@@ -500,13 +500,27 @@ def _build_risk_context(snapshot: Any, now: datetime, *, macro_dto: Optional[Any
 QUEUE_DEFERRED_CHECKS = ACCOUNT_LEVEL_CHECKS
 ACCOUNT_CHECKS_OWNER = "agentic_preflight"
 
+#: Checks :func:`gate_intent` does not run: the deferred account-level ones plus
+#: ``max_order_rate``. The rate check is a SUBMISSION-rate limit (it counts an
+#: order each time an intent passes), but building the queue submits nothing:
+#: one shared gate evaluated every intent in a tight loop, so evaluations were
+#: counted as orders and intents 11+ (the alphabetical tail) always got
+#: ``allow_place=false`` ("10 orders in past 60 s", ~22 lines every cycle,
+#: 2026-12-01). Placement happens later, one order at a time by the rh-trader
+#: agent after a phone tap, which paces itself far below the cap. The paper
+#: submission paths (main orchestrator pacer, sleeves, lab) still run the
+#: check. Deliberately NOT part of ``deferred_account_checks`` in the payload:
+#: it is not an account-level check and nothing defers it to a later owner.
+QUEUE_SKIPPED_CHECKS = QUEUE_DEFERRED_CHECKS | frozenset({"max_order_rate"})
+
 
 def gate_intent(
     intent: OrderIntent,
     context: RiskContext,
     gate: Optional[PreTradeRiskGate] = None,
 ) -> Tuple[bool, List[str]]:
-    """Run the pre-trade risk gate for one intent, minus :data:`QUEUE_DEFERRED_CHECKS`.
+    """Run the pre-trade risk gate for one intent, minus :data:`QUEUE_SKIPPED_CHECKS`
+    (the deferred account-level checks and ``max_order_rate``).
 
     Returns ``(allowed, reasons)``.  ``reasons`` lists the failing checks when
     blocked, or is empty when allowed.  Any exception fails CLOSED — an intent
@@ -515,7 +529,7 @@ def gate_intent(
     """
     gate = gate or PreTradeRiskGate()
     try:
-        allowed, results = gate.run_all(intent, context, skip=QUEUE_DEFERRED_CHECKS)
+        allowed, results = gate.run_all(intent, context, skip=QUEUE_SKIPPED_CHECKS)
         reasons = [f"{r.check_name}: {r.reason}" for r in results if not r.passed]
         return bool(allowed), reasons
     except Exception as exc:

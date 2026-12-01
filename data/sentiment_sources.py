@@ -125,7 +125,7 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple, Type
+from typing import Any, Dict, Iterable, List, Optional, Tuple, Type
 from zoneinfo import ZoneInfo
 
 import requests
@@ -304,6 +304,21 @@ class SentimentSource(ABC):
         Only sources with ``reports_coverage = True`` implement it.
         """
         raise NotImplementedError(f"{type(self).__name__} does not report fetch coverage")
+
+    # Fetch pacing (2026-12-01). A source whose host rate-limits a per-symbol
+    # request every cycle can ask the composite to request each symbol at most
+    # once per ``min_refetch_interval()`` and at most ``max_symbols_per_cycle()``
+    # symbols per ingestion cycle. ``None`` (the default) = every cycle, as
+    # before. ``fetch_checked`` is ``fetch`` that can tell a failed request
+    # (``None``: the symbol stays due) from a genuinely empty feed (``[]``).
+    def min_refetch_interval(self) -> Optional[timedelta]:
+        return None
+
+    def max_symbols_per_cycle(self) -> int:
+        return 0
+
+    def fetch_checked(self, symbol: str, since: datetime) -> Optional[List[SentimentDocument]]:
+        return self.fetch(symbol, since)
 
     def covered_through(self, symbol: str, until: datetime) -> datetime:
         """The newest instant the LAST ``fetch_range(symbol, ..., until)`` call
@@ -548,12 +563,37 @@ class YahooRSSSource(SentimentSource):
     name = "yahoo_rss"
     _FEED_URL = "https://feeds.finance.yahoo.com/rss/2.0/headline"
 
+    def min_refetch_interval(self) -> Optional[timedelta]:
+        """``YAHOO_RSS_MIN_REFETCH_HOURS`` (default 24), ``None`` when 0 or
+        unreadable (= fetch every cycle, the pre-2026-12 behaviour)."""
+        try:
+            from settings import settings as _settings
+            hours = float(_settings.YAHOO_RSS_MIN_REFETCH_HOURS)
+        except Exception:  # noqa: BLE001 - CONSTRAINT #6
+            return None
+        if not (hours > 0.0) or math.isinf(hours):
+            return None
+        return timedelta(hours=hours)
+
+    def max_symbols_per_cycle(self) -> int:
+        try:
+            from settings import settings as _settings
+            return max(0, int(_settings.YAHOO_RSS_MAX_SYMBOLS_PER_CYCLE))
+        except Exception:  # noqa: BLE001 - CONSTRAINT #6
+            return 0
+
     def fetch(self, symbol: str, since: datetime) -> List[SentimentDocument]:
+        return self.fetch_checked(symbol, since) or []
+
+    def fetch_checked(self, symbol: str, since: datetime) -> Optional[List[SentimentDocument]]:
+        """Documents for ``symbol``, ``[]`` for a feed with nothing new, ``None``
+        when the request did not happen or failed (429 cooldown, HTTP error,
+        parse error): the composite then leaves the symbol due."""
         try:
             from bs4 import BeautifulSoup
             if not _yahoo_rss_acquire():
                 logger.debug("YahooRSSSource.fetch(%s) skipped: 429 cooldown open.", symbol)
-                return []
+                return None
             resp = requests.get(
                 self._FEED_URL,
                 params={"s": symbol, "region": "US", "lang": "en-US"},
@@ -577,7 +617,7 @@ class YahooRSSSource(SentimentSource):
             return docs
         except Exception as exc:
             logger.warning("YahooRSSSource.fetch(%s) failed: %s", symbol, exc)
-            return []
+            return None
 
     @staticmethod
     def _parse_pubdate(raw: str) -> Optional[datetime]:
@@ -2243,6 +2283,12 @@ class CompositeSentimentSource:
         # once per cycle; updated in place when ``fetch_and_archive`` persists
         # a new interval. ``None`` = not loaded yet.
         self._fetch_coverage: Optional[Dict[Tuple[str, str], Tuple[datetime, datetime]]] = None
+        # Per-cycle pacing state of the sources that ask for it
+        # (``SentimentSource.min_refetch_interval``): requests started this
+        # cycle per source, and the symbols ``plan_cycle`` allowed (stalest
+        # first). Cleared by ``reset_cycle``.
+        self._paced_attempts: Dict[str, int] = {}
+        self._paced_plan: Dict[str, set] = {}
 
     @staticmethod
     def _build_enabled_sources() -> Dict[str, SentimentSource]:
@@ -2290,6 +2336,104 @@ class CompositeSentimentSource:
         with self._state_lock:
             self._high_water_marks = None
             self._fetch_coverage = None
+            self._paced_attempts = {}
+            self._paced_plan = {}
+
+    @staticmethod
+    def _paced_last_fetch(
+        record: Optional[Tuple[datetime, datetime]], now: datetime,
+    ) -> Optional[datetime]:
+        """When a paced (symbol, source) was last fetched and archived: the
+        ``covered_to`` of its ``sentiment_fetch_coverage`` row. ``None`` (= due)
+        when there is no row or it is naive or in the future."""
+        if record is None:
+            return None
+        hi = record[1]
+        if not isinstance(hi, datetime) or hi.tzinfo is None or hi > now:
+            return None
+        return hi
+
+    def plan_cycle(self, symbols: Iterable[str]) -> None:
+        """Optional: announce this cycle's symbols (after ``reset_cycle``) so a
+        paced source (``SentimentSource.min_refetch_interval``) requests the
+        STALEST due symbols first, up to its ``max_symbols_per_cycle``, instead
+        of the first ones the caller happens to reach. Without it the cap is
+        first come, first served. Best-effort: never raises (CONSTRAINT #6)."""
+        try:
+            now = datetime.now(timezone.utc)
+            names = [str(sym).upper() for sym in symbols]
+            coverage = self._get_fetch_coverage()
+            for name, source in self._sources.items():
+                interval_fn = getattr(source, "min_refetch_interval", None)
+                interval = interval_fn() if callable(interval_fn) else None
+                if not isinstance(interval, timedelta):
+                    continue
+                source_name = getattr(source, "name", "") or name
+                due: List[Tuple[datetime, str]] = []
+                for key in dict.fromkeys(names):
+                    last = self._paced_last_fetch(coverage.get((key, source_name)), now)
+                    if last is None or now - last >= interval:
+                        due.append((last or datetime.min.replace(tzinfo=timezone.utc), key))
+                due.sort()
+                cap = int(source.max_symbols_per_cycle())
+                chosen = due if cap <= 0 else due[:cap]
+                with self._state_lock:
+                    self._paced_plan[name] = {key for _, key in chosen}
+                if len(chosen) < len(due):
+                    logger.info(
+                        "CompositeSentimentSource: %s paced to %d of %d due symbol(s) "
+                        "this cycle (stalest first); the rest wait for later cycles.",
+                        source_name, len(chosen), len(due),
+                    )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("CompositeSentimentSource.plan_cycle failed: %s", exc)
+
+    def _paced_fetch(
+        self,
+        name: str,
+        source: SentimentSource,
+        interval: timedelta,
+        symbol: str,
+        symbol_key: str,
+        since_src: datetime,
+        now_utc: datetime,
+    ) -> Tuple[List[SentimentDocument], Optional[Tuple[datetime, datetime]]]:
+        """Fetch a paced source for one symbol only when it is due and the
+        cycle's cap allows it. Returns ``(docs, new_marker)``; ``new_marker``
+        is ``(now, now)`` after a request that completed (``fetch_checked``
+        returned a list), persisted by ``fetch_and_archive`` after the archive
+        write. A symbol that is not due or over the cap makes NO request."""
+        source_name = getattr(source, "name", "") or name
+        last = self._paced_last_fetch(
+            self._get_fetch_coverage().get((symbol_key, source_name)), now_utc,
+        )
+        if last is not None and now_utc - last < interval:
+            logger.debug(
+                "CompositeSentimentSource: %s for %s fetched %s, not due for %.1f h; skipped.",
+                source_name, symbol_key, last.isoformat(timespec="seconds"),
+                (interval - (now_utc - last)).total_seconds() / 3600.0,
+            )
+            return [], None
+        cap = int(source.max_symbols_per_cycle())
+        with self._state_lock:
+            plan = self._paced_plan.get(name)
+            if plan is not None and symbol_key not in plan:
+                allowed = False
+            elif cap > 0 and self._paced_attempts.get(name, 0) >= cap:
+                allowed = False
+            else:
+                allowed = True
+                self._paced_attempts[name] = self._paced_attempts.get(name, 0) + 1
+        if not allowed:
+            logger.debug(
+                "CompositeSentimentSource: %s for %s is due but over this cycle's "
+                "cap (%d); skipped until a later cycle.", source_name, symbol_key, cap,
+            )
+            return [], None
+        docs = source.fetch_checked(symbol, since_src)
+        if docs is None:
+            return [], None  # the request failed: stays due
+        return list(docs), (now_utc, now_utc)
 
     def _get_fetch_coverage(self) -> Dict[Tuple[str, str], Tuple[datetime, datetime]]:
         """The persisted per-(symbol, source) fetched-through intervals, read
@@ -2559,7 +2703,19 @@ class CompositeSentimentSource:
                     since_src = self._since_for_source(
                         lookback_start, marks.get((symbol_key, source_name)), overlap, now_utc,
                     )
-                    docs = source.fetch(symbol, since_src)
+                    paced_fn = getattr(source, "min_refetch_interval", None)
+                    paced_interval = paced_fn() if callable(paced_fn) else None
+                    if not isinstance(paced_interval, timedelta):
+                        paced_interval = None
+                    if paced_interval is not None:
+                        docs, marker = self._paced_fetch(
+                            name, source, paced_interval, symbol, symbol_key,
+                            since_src, now_utc,
+                        )
+                        if marker is not None:
+                            coverage_updates[(symbol_key, source_name)] = marker
+                    else:
+                        docs = source.fetch(symbol, since_src)
                 with self._state_lock:
                     self._consecutive_failures[name] = 0
             except Exception as exc:

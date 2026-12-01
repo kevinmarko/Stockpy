@@ -5488,7 +5488,7 @@ class HistoricalStore:
                 # store keeps serving the DB: no network call from an API
                 # handler just to refresh an intraday bar.
                 if self._readonly or not self._last_bar_needs_refresh(
-                    symbol, max_date, today
+                    symbol, max_date, today, now_et=now_et
                 ):
                     logger.debug(
                         "HistoricalStore: skipping incremental top-up for %s. "
@@ -6106,11 +6106,24 @@ class HistoricalStore:
         return self._mark_if_behind(df, symbol, now_et, behind=True, reason=reason)
 
     def _last_bar_needs_refresh(
-        self, symbol: str, max_date: pd.Timestamp, today: pd.Timestamp
+        self,
+        symbol: str,
+        max_date: pd.Timestamp,
+        today: pd.Timestamp,
+        now_et: Optional[datetime] = None,
     ) -> bool:
         """True when the last stored bar (dated *max_date*, an NYSE session no
         later than *today*) was still in progress when it was stored: fetched
         on its own ET date before the final cutoff (``_bar_was_final``).
+
+        Refresh window (``settings.BARS_INTRADAY_REFRESH_MINUTES``, default
+        180; 0 = refresh every call, the behaviour before 2026-12): an
+        in-progress bar stored less than that many minutes ago is served from
+        the DB, so the hourly cycles do not refetch today's partial bar for
+        every symbol every hour. It never delays the post-close refresh: once
+        *now_et* is past the bar date's final cutoff, a bar stored before the
+        cutoff is refreshed whatever its age. A stored time that cannot be
+        read, or that lies in the future, falls back to refreshing.
         Never raises -- a failed lookup means no refresh (serve the DB)."""
         if max_date > today or not _is_nyse_session(max_date):
             return False
@@ -6126,7 +6139,38 @@ class HistoricalStore:
             return False
         if row is None:
             return False
-        return not _bar_was_final(max_date, row[0])
+        if _bar_was_final(max_date, row[0]):
+            return False
+        return not self._in_progress_bar_is_recent(max_date, row[0], now_et)
+
+    @staticmethod
+    def _in_progress_bar_is_recent(
+        bar_date: pd.Timestamp, fetched_at: Any, now_et: Optional[datetime],
+    ) -> bool:
+        """True when an in-progress bar was stored less than
+        ``BARS_INTRADAY_REFRESH_MINUTES`` ago and *now_et* is still before the
+        bar date's final cutoff (see ``_last_bar_needs_refresh``). Never raises;
+        any doubt is False (refresh)."""
+        try:
+            from settings import settings
+
+            window_min = float(settings.BARS_INTRADAY_REFRESH_MINUTES)
+            if not (window_min > 0.0):
+                return False
+            now = now_et if now_et is not None else _now_et()
+            bar_day = pd.Timestamp(bar_date).date()
+            if now.date() > bar_day or (
+                now.date() == bar_day and _past_bar_final_cutoff(now)
+            ):
+                return False  # the one post-close refresh is never deferred
+            fetched = datetime.fromisoformat(str(fetched_at))
+            if fetched.tzinfo is None:
+                fetched = fetched.replace(tzinfo=timezone.utc)
+            age_min = (now - fetched).total_seconds() / 60.0
+            return 0.0 <= age_min < window_min
+        except Exception as exc:  # noqa: BLE001 - doubt means refresh
+            logger.debug("_in_progress_bar_is_recent failed: %s", exc)
+            return False
 
     def _scale_checked(self, symbol: str) -> bool:
         """True when *symbol*'s whole stored history has been deep-checked at

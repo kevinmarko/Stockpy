@@ -307,6 +307,16 @@ class TestAdjustmentDriftRebackfill:
 class TestInProgressBarRefresh:
     WED = pd.Timestamp("2026-11-18")
 
+    @pytest.fixture(autouse=True)
+    def _refresh_every_call(self, monkeypatch):
+        # BARS_INTRADAY_REFRESH_MINUTES=0 is the pre-2026-12 "refresh on every
+        # call" behaviour these tests pin (what is refreshed, never stale, the
+        # post-close refresh). The default 180-minute window is covered by
+        # tests/test_spread_refresh_intraday_bar_refresh.py.
+        from settings import settings
+
+        monkeypatch.setattr(settings, "BARS_INTRADAY_REFRESH_MINUTES", 0.0)
+
     def test_preclose_partial_bar_is_refreshed_every_cycle_until_final(self, tmp_path, monkeypatch):
         db, store = _new_store(tmp_path)
         vendor = _Vendor(end=self.WED)

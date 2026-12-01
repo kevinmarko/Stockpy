@@ -4339,6 +4339,20 @@ class Settings(BaseSettings):
             "fetch for a symbol asks the provider for this many BARS (≈ 2 years). Subsequent fetches are incremental."
         ),
     )
+    BARS_INTRADAY_REFRESH_MINUTES: float = Field(
+        default=180.0,
+        ge=0.0,
+        description=(
+            "Minutes an in-progress daily bar (today's partial bar, stored "
+            "before the 16:30 ET final cutoff) is served from the DB before "
+            "HistoricalStore refetches it (default 180, since 2026-12-01). "
+            "Before this every hourly cycle refetched today's partial bar for "
+            "every symbol (~239 FMP calls a cycle, almost all of them this). "
+            "The first bar of the day, the one refresh after the 16:30 ET "
+            "cutoff, incremental top-ups and drift checks are unchanged. "
+            "0 = refresh on every call (the old behaviour)."
+        ),
+    )
     FUNDAMENTALS_REFRESH_DAYS: int = Field(
         default=1,
         description=(
@@ -4701,6 +4715,31 @@ class Settings(BaseSettings):
             "the remainder of the cycle while higher-priority sources "
             "(EDGAR) keep running; never touches order/broker code "
             "under any pressure condition."
+        ),
+    )
+    YAHOO_RSS_MIN_REFETCH_HOURS: float = Field(
+        default=24.0,
+        ge=0.0,
+        description=(
+            "Hours before the Yahoo RSS headline feed is requested again for "
+            "the same symbol (default 24: about once a day per symbol, since "
+            "2026-12-01; before it every symbol was fetched every hourly "
+            "cycle and Yahoo answered HTTP 429). The time of the last "
+            "successful, archived fetch is persisted in sentiment_fetch_coverage, "
+            "so it survives a daemon restart. 0 = every cycle (the old behaviour). "
+            "Other sentiment sources are unaffected."
+        ),
+    )
+    YAHOO_RSS_MAX_SYMBOLS_PER_CYCLE: int = Field(
+        default=20,
+        ge=0,
+        description=(
+            "Most symbols whose Yahoo RSS feed is requested in one ingestion "
+            "cycle (default 20; with hourly cycles over 16 h that covers ~320 "
+            "symbols a day). Due symbols are taken stalest first when the "
+            "caller announces the cycle's symbols (CompositeSentimentSource."
+            "plan_cycle), otherwise first come. 0 = no cap. Only counts when "
+            "YAHOO_RSS_MIN_REFETCH_HOURS is above 0."
         ),
     )
     SENTIMENT_INGESTION_MAX_SECONDS_PER_CYCLE: float = Field(
@@ -6603,8 +6642,13 @@ class Settings(BaseSettings):
 
     # --- 26. Google Trends ASVI ---
     GOOGLE_TRENDS_REFRESH_INTERVAL_HOURS: float = Field(
-        default=24.0,
-        description="Hours between automated Google Trends refreshes."
+        default=168.0,
+        description=(
+            "Hours between automated Google Trends refreshes of one term "
+            "(168 = about weekly, since 2026-12-01; was 24). Due terms are also "
+            "spread: at most ceil(universe / this) + 1 terms start in any "
+            "rolling hour."
+        ),
     )
     GOOGLE_TRENDS_ENABLED: bool = Field(
         default=False,
