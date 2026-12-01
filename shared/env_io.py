@@ -454,6 +454,8 @@ ALLOWED_KEYS: tuple[str, ...] = (
     "FMP_NEWS_PAGE_LIMIT",                # int  — articles per /news/stock page
     "FMP_NEWS_MAX_PAGES",                 # int  — pagination ceiling per symbol per call
     "FMP_NEWS_INCREMENTAL_PAGE_LIMIT",    # int  — articles per page for the news store's newest-gap fetch
+    "FMP_NEWS_BATCH_SYMBOLS",             # int  — symbols per merged news stream request (<= 1 disables batching)
+    "FMP_NEWS_BATCH_PAGE_LIMIT",          # int  — articles per page of the merged batch stream
     "NEWS_HEADLINE_FULL_REFRESH_SECONDS", # float — FMP news store safety re-walk period
     "FMP_MAX_SECONDS_PER_CYCLE",          # float — per-cycle wall-clock budget
     # Jules coding-agent API (data/jules_client.py). The credential itself

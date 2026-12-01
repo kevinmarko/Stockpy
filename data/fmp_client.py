@@ -905,6 +905,18 @@ def is_endpoint_out_of_plan(path: str) -> bool:
         return path in _fmp_dead_endpoints or base in _fmp_dead_endpoints
 
 
+def _attribution_symbols(value: Any) -> Optional[str]:
+    """Ledger ``symbol`` for a comma-separated ``symbols`` parameter (FMP PR 5's
+    merged news stream): one symbol as is, several as ``FIRST+N`` (N = the others)
+    so the column stays short; None when blank."""
+    if not value:
+        return None
+    parts = [p.strip() for p in str(value).split(",") if p.strip()]
+    if not parts:
+        return None
+    return parts[0] if len(parts) == 1 else f"{parts[0]}+{len(parts) - 1}"
+
+
 def _fmp_get(path: str, params: Optional[Dict[str, Any]] = None, *, job: Any = None) -> Any:
     """Issue one throttled, retrying, breaker-guarded GET against FMP.
 
@@ -993,7 +1005,8 @@ def _fmp_get(path: str, params: Optional[Dict[str, Any]] = None, *, job: Any = N
     # the code site that asked, so a top-up and a wide pull can be told apart.
     _p = params or {}
     attribution: Dict[str, Any] = {
-        "symbol": _p.get("symbol"), "from_date": _p.get("from"), "to_date": _p.get("to"),
+        "symbol": _p.get("symbol") or _attribution_symbols(_p.get("symbols")),
+        "from_date": _p.get("from"), "to_date": _p.get("to"),
         "caller": fmp_usage.caller_label(),
     }
 
