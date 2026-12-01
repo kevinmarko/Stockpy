@@ -2723,6 +2723,18 @@ const TUNABLE_DEFS: MockTunableDef[] = [
   },
   {
     group: "Risk Gate",
+    key: "RISK_GATE_MAX_UNPRICED_EQUITY_FRACTION",
+    type: "number",
+    value: 0.005,
+    default: 0.005,
+    min: 0,
+    max: 1,
+    step: 0.001,
+    description:
+      "Pre-trade risk gate, paper ledgers: the largest share of a ledger's equity that may sit in positions with no live quote (valued at cost by the paper store) while risk-increasing orders still trade. Up to it, the gate writes those positions down to $0 (sizes against equity minus their value, counts their cost as adverse heat, and measures the daily loss from equity minus their value) and start-of-day equity is still recorded; above it, or when one is short or its value cannot be measured, risk-increasing orders are blocked as before. Exits always run. A value equal to the limit passes. Default 0.005 (0.5%), below DAILY_LOSS_LIMIT_PCT, since the daily loss check counts the unpriced value as a loss (execution/unpriced_marks.py, 2026-11-30). Only the paper store reports unpriced marks; the Robinhood queue never does.",
+  },
+  {
+    group: "Risk Gate",
     key: "MAX_ORDER_RATE_PER_MIN",
     type: "number",
     value: 10,

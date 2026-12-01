@@ -237,16 +237,12 @@ async def confirm_live_trade(confirmation_token: str) -> str:
         # Start-of-day equity of the same paper ledger the pipeline trades
         # (execution/start_of_day_equity.py). The daily loss limit fails
         # closed for a BUY without it, so record this session's first
-        # reading here too (never from a book with a cost-basis mark).
+        # reading here too (a book with cost-basis marks only within
+        # RISK_GATE_MAX_UNPRICED_EQUITY_FRACTION: execution/unpriced_marks.py).
         start_of_day_equity = None
         try:
             from execution import start_of_day_equity as _sod_store
-            if account is not None and not any(
-                getattr(p, "mark_is_estimated", False) for p in open_positions
-            ):
-                start_of_day_equity = _sod_store.record_if_new_session(account.equity)
-            else:
-                start_of_day_equity = _sod_store.get()
+            start_of_day_equity = _sod_store.for_risk_gate(account, open_positions)
         except Exception:
             start_of_day_equity = None  # missing -> the gate blocks a BUY
 

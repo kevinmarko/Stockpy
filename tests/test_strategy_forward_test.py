@@ -232,7 +232,13 @@ class _FakeBroker:
                 for p in self.store.get_open_positions()]
 
     async def get_account(self):
-        return self.store.get_account()
+        # Marked like get_open_positions (every position priced): offline the
+        # store would flag the whole book unpriced (execution/unpriced_marks.py).
+        import dataclasses
+
+        return dataclasses.replace(self.store.get_account(), mark_is_estimated=False,
+                                   unpriced_value=0.0, unpriced_symbols=(),
+                                   unpriced_has_short=False)
 
     async def submit_order(self, intent):
         from execution.broker_base import OrderResult, OrderStatus
@@ -896,8 +902,8 @@ def test_start_of_day_write_rechecks_persist(paper_env, monkeypatch):
     import execution.start_of_day_equity as sod
 
     writes = []
-    monkeypatch.setattr(sod, "record_if_new_session", lambda eq, now: writes.append(eq) or eq)
-    monkeypatch.setattr(sod, "get", lambda now: None)
+    monkeypatch.setattr(sod, "record_if_new_session", lambda eq, now, **kw: writes.append(eq) or eq)
+    monkeypatch.setattr(sod, "get_record", lambda *a, **k: None)
     broker = _FakeBroker()
     _run(broker, may_persist=lambda: False)
     assert writes == []
@@ -1019,7 +1025,8 @@ def test_daily_loss_limit_still_blocks_sleeves(paper_env, monkeypatch):
     monkeypatch.setattr(settings, "FORWARD_TEST_SKIP_REGIME_GATES", True, raising=False)
     # Start-of-day equity far above the ledger's: a >2% intraday loss.
     monkeypatch.setattr(sod, "record_if_new_session", lambda *a, **k: 10_000_000.0)
-    monkeypatch.setattr(sod, "get", lambda *a, **k: 10_000_000.0)
+    monkeypatch.setattr(sod, "get_record",
+                        lambda *a, **k: {"equity": 10_000_000.0, "unpriced_symbols": ()})
     broker = _FakeBroker()
     report = _run_with(broker, _risk_off_macro())
     orders = [o for s in report.sleeves for o in s["orders"]]

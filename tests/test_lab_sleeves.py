@@ -525,3 +525,67 @@ def test_deadline_passed_during_rate_wait_defers_the_order(lab):
     statuses = {o["status"] for s in rep.sleeves for o in s.get("orders", [])}
     assert statuses == {"deferred: step deadline"}
     assert rep.deferred >= 1
+
+
+# ---------------------------------------------------------------------------
+# Unpriced marks on the lab ledger (execution/unpriced_marks.py, 2026-11-30)
+# ---------------------------------------------------------------------------
+
+class UnpricedLabBroker(FakeLabBroker):
+    """A lab book where ``ZZZ`` (another arm's holding) has no live quote: the
+    store values it at cost and flags it, account and position alike."""
+
+    def __init__(self, quotes, zzz_value):
+        super().__init__(quotes)
+        self.pos[("lab/control/other", "ZZZ")] = [zzz_value / 10.0, 10.0]
+        self.cash -= zzz_value
+
+    async def get_open_positions(self):
+        import dataclasses
+
+        return [dataclasses.replace(p, mark_is_estimated=True) if p.symbol == "ZZZ" else p
+                for p in await super().get_open_positions()]
+
+    async def get_account(self):
+        import dataclasses
+
+        acct = await super().get_account()
+        q, avg = self.pos[("lab/control/other", "ZZZ")]
+        return dataclasses.replace(acct, mark_is_estimated=True, unpriced_value=q * avg,
+                                   unpriced_symbols=("ZZZ",))
+
+
+def _lab_sod(lab):
+    from execution import start_of_day_equity as sod
+
+    path = Path(settings.OUTPUT_DIR) / sod.LEDGER_FILENAMES["lab"]
+    return json.loads(path.read_text()) if path.exists() else None
+
+
+def test_lab_records_start_of_day_and_buys_with_a_small_unpriced_holding(lab, monkeypatch):
+    monkeypatch.setattr(settings, "OUTPUT_DIR", lab["out"], raising=False)
+    broker = UnpricedLabBroker(lab["broker"].quotes, zzz_value=200.0)  # 0.2% of $100,000
+    rep = run(lab, broker=broker)
+    assert rep.ran
+    doc = _lab_sod(lab)
+    assert doc is not None and doc["equity"] == pytest.approx(100_000.0)
+    assert doc["unpriced_symbols"] == ["ZZZ"]
+    assert held(broker, LOSERS)  # the BUYs went through
+
+
+def test_lab_over_the_limit_records_nothing_and_blocks_buys(lab, monkeypatch):
+    monkeypatch.setattr(settings, "OUTPUT_DIR", lab["out"], raising=False)
+    broker = UnpricedLabBroker(lab["broker"].quotes, zzz_value=2_000.0)  # 2% > 0.5%
+    rep = run(lab, broker=broker)
+    assert rep.ran
+    assert _lab_sod(lab) is None
+    assert held(broker, LOSERS) == {}
+    assert all(i.side.value != "buy" for i in broker.orders)
+
+
+def test_lab_preview_with_an_unpriced_holding_writes_no_start_of_day(lab, monkeypatch):
+    monkeypatch.setattr(settings, "OUTPUT_DIR", lab["out"], raising=False)
+    broker = UnpricedLabBroker(lab["broker"].quotes, zzz_value=200.0)
+    rep = run(lab, now=datetime(2027, 1, 2, 15, tzinfo=timezone.utc), broker=broker, preview=True)
+    assert rep.ran and broker.orders == []
+    assert _lab_sod(lab) is None

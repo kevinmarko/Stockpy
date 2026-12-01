@@ -462,16 +462,15 @@ async def run_lab_sleeves(
 
         rate = int(getattr(settings, "PAPER_LAB_MAX_ORDER_RATE_PER_MIN", 60))
         if preview:
-            start_eq = None
-        elif account is not None and not any(getattr(p, "mark_is_estimated", False) for p in open_pos):
-            def _record_sod(eq_=account.equity):
-                if not _may_persist():
-                    return sod.get(now, ledger="lab")
-                return sod.record_if_new_session(eq_, now, ledger="lab")
+            start_eq = None  # a preview submits nothing and writes nothing
+        else:
+            # The lab ledger's own start-of-day equity, same rule as the main
+            # ledger (execution/unpriced_marks.py for cost-basis marks).
+            def _record_sod():
+                return sod.for_risk_gate(account, open_pos, now, ledger="lab",
+                                         record=bool(_may_persist()))
 
             start_eq = await asyncio.to_thread(_record_sod)
-        else:
-            start_eq = await asyncio.to_thread(lambda: sod.get(now, ledger="lab"))
         om = OrderManager(broker, dry_run=False, risk_gate=PreTradeRiskGate(max_order_rate_per_min=rate),
                           risk_skip=sleeve_risk_skip())
         pacer = pacer if pacer is not None else RateWindowPacer(rate)

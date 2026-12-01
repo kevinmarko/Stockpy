@@ -121,6 +121,7 @@ ALLOWED_KEYS: tuple[str, ...] = (
     # Risk gate
     "MAX_CORRELATION",
     "DAILY_LOSS_LIMIT_PCT",
+    "RISK_GATE_MAX_UNPRICED_EQUITY_FRACTION",  # float — unpriced paper marks written to $0 up to this share of equity (2026-11-30)
     "MAX_ORDER_RATE_PER_MIN",
     "EXECUTION_PRIORITY_QUEUE_ENABLED",
     "EXECUTION_QUEUE_LEAK_RATE_PER_SEC",

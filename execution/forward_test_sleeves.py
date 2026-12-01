@@ -739,16 +739,13 @@ async def run_forward_tests(
                     p.skip = "account equity unknown: no new sleeve exposure"
 
         # Same start-of-day rule as main_pipeline (usually already recorded
-        # by its order step earlier in this cycle).
-        if account is not None and not any(getattr(p, "mark_is_estimated", False) for p in open_pos):
-            def _record_sod(eq=account.equity):
-                if may_persist is not None and not may_persist():
-                    return sod.get(now)
-                return sod.record_if_new_session(eq, now)
+        # by its order step earlier in this cycle; execution/unpriced_marks.py
+        # for a book with cost-basis marks).
+        def _record_sod():
+            return sod.for_risk_gate(account, open_pos, now,
+                                     record=may_persist is None or bool(may_persist()))
 
-            start_of_day_equity = await asyncio.to_thread(_record_sod)
-        else:
-            start_of_day_equity = await asyncio.to_thread(sod.get, now)
+        start_of_day_equity = await asyncio.to_thread(_record_sod)
         # The sleeves' own risk context: only sleeve positions (the gate's
         # 10-orders-a-minute limit is per gate, so a busy day's last few
         # rebalances wait for the next cycle).

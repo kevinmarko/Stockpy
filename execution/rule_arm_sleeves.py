@@ -1708,15 +1708,12 @@ async def run_rule_arm_sleeves(
 
         async def _sod() -> Any:
             if "v" not in sod_cache:
-                if account is not None and not any(getattr(p, "mark_is_estimated", False) for p in open_pos):
-                    def _record(eq=getattr(account, "equity", None)):
-                        if not _may_persist():
-                            return sod.get(now)
-                        return sod.record_if_new_session(eq, now)
+                # Same start-of-day rule as main_pipeline
+                # (execution/unpriced_marks.py for a book with cost-basis marks).
+                def _record():
+                    return sod.for_risk_gate(account, open_pos, now, record=bool(_may_persist()))
 
-                    sod_cache["v"] = await asyncio.to_thread(_record)
-                else:
-                    sod_cache["v"] = await asyncio.to_thread(sod.get, now)
+                sod_cache["v"] = await asyncio.to_thread(_record)
             return sod_cache["v"]
 
         halted = {"on": False}

@@ -4928,6 +4928,7 @@ _TUNABLE_GROUPS: List[tuple] = [
         [
             ("MAX_CORRELATION", "float", {"min": 0.0, "max": 1.0, "step": 0.05}),
             ("DAILY_LOSS_LIMIT_PCT", "float", {"min": 0.0, "max": 1.0, "step": 0.005}),
+            ("RISK_GATE_MAX_UNPRICED_EQUITY_FRACTION", "float", {"min": 0.0, "max": 1.0, "step": 0.001}),
             ("MAX_ORDER_RATE_PER_MIN", "int", {"min": 1, "max": 1000, "step": 1}),
             ("RISK_GATE_ENFORCE_MARKET_HOURS", "bool", {}),
             ("META_LABEL_MIN_CONFIDENCE", "float", {"min": 0.0, "max": 1.0, "step": 0.05}),

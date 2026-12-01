@@ -332,7 +332,9 @@ class TestExistingEditorsAreNotBootstrap:
             # 83 -> 84: HMM_CALIBRATION_TRANSITION_FLOOR ("Regime Model",
             # the calibrated filter's transition floor, 2026-11-23).
             # 84 -> 85: HMM_CREDIT_SPREAD_SERIES ("Regime Model", 2026-11-23).
-            "_TUNABLE_INDEX": 85,
+            # 85 -> 86: RISK_GATE_MAX_UNPRICED_EQUITY_FRACTION ("Risk Gate",
+            # unpriced paper marks written down to $0, 2026-11-30).
+            "_TUNABLE_INDEX": 86,
             # 33 -> 31 (2026-09 vendor removal): REDDIT_BACKFILL_MAX_PAGES and
             # FINNHUB_RATE_LIMIT_PER_MIN retired with Reddit/Finnhub.
             "_SENTIMENT_INDEX": 31,
@@ -354,7 +356,8 @@ class TestExistingEditorsAreNotBootstrap:
         # 152 -> 155: the three HMM calibration tunables (Regime Model).
         # 155 -> 156: HMM_CALIBRATION_TRANSITION_FLOOR (Regime Model).
         # 156 -> 157: HMM_CREDIT_SPREAD_SERIES (Regime Model).
-        assert len(ALL_EDITOR_KEYS) == 157
+        # 157 -> 158: RISK_GATE_MAX_UNPRICED_EQUITY_FRACTION (Risk Gate, 2026-11-30).
+        assert len(ALL_EDITOR_KEYS) == 158
 
     def test_no_editor_exposes_a_bootstrap_key(self):
         offenders = {
