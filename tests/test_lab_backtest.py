@@ -497,3 +497,91 @@ def test_lottery_gate_basis_matches_the_runner():
 
     assert bt.LAB_GATE_BASIS is lab_stats.LAB_GATE_BASIS
     assert "lab_stats.LAB_GATE_BASIS" in __import__("inspect").getsource(lab_lottery.lottery_distribution)
+
+
+# ---------------------------------------------------------------------------
+# FMP bulk admission (data/fmp_usage.py, FMP plan PR 2a)
+# ---------------------------------------------------------------------------
+@pytest.fixture()
+def metered(monkeypatch):
+    """Meter on against the per-test ledger root, a Saturday-evening clock."""
+    from datetime import datetime
+
+    from data import fmp_usage
+    from settings import settings
+
+    now = datetime.fromisoformat("2026-12-05T21:00:00-05:00").timestamp()
+    monkeypatch.setattr(settings, "FMP_USAGE_METER_ENABLED", True)
+    monkeypatch.setattr(settings, "FMP_PLAN_BOOST_MB", 0)
+    monkeypatch.setattr(settings, "FMP_PLAN_BOOST_UNTIL", None)
+    monkeypatch.setattr(fmp_usage, "_clock", lambda: now)
+    monkeypatch.setattr(fmp_usage, "_maybe_housekeep", lambda: None)
+    return now
+
+
+def _anchor_now(now):
+    import contextlib
+    from datetime import datetime, timezone
+
+    from data import fmp_usage
+
+    with contextlib.closing(fmp_usage._connect()) as c:
+        c.execute("UPDATE meta SET value = ? WHERE key = 'ledger_started'", (repr(now - 10 * 86400),))
+    fmp_usage.record_anchor(0, datetime.fromtimestamp(now, timezone.utc).isoformat())
+
+
+def test_refused_bar_job_exits_75_before_any_fetch_and_writes_no_pickle(env, metered, capsys):
+    # No anchor and a fresh ledger: 30-day usage is unknown, so the job is refused.
+    cache = env["tmp"] / "bars.pkl"
+
+    def refuse(*a, **k):
+        raise AssertionError("nothing may be fetched for a refused job")
+
+    assert bt.main(_argv(env, "--no-gate", "--bars-cache", str(cache)), fetch=refuse) == 75
+    assert not cache.exists()
+    assert "FMP job 'lab_backtest.load_bars'" in capsys.readouterr().err
+
+
+def test_a_partly_admitted_bar_job_fetches_nothing(env, metered, monkeypatch):
+    from settings import settings
+
+    _anchor_now(metered)
+    monkeypatch.setattr(settings, "FMP_BULK_DAILY_BUDGET_MB", 3)  # ~1.5 MB each + 1 MB allowance: one fits
+
+    def refuse(*a, **k):
+        raise AssertionError("a prefix is never fetched before the bar store (PR 2b)")
+
+    with pytest.raises(Exception) as exc:
+        bt.load_bars(["SPY", "AAA", "BBB", "CCC"], "2005-01-01", "2026-12-04", refuse, None)
+    assert type(exc.value).__name__ == "NotAdmitted"
+    assert exc.value.job.admitted == ["SPY"] and exc.value.job.closed
+
+
+def test_admitted_bar_job_prints_its_reservation_and_passes_the_job(env, metered, capsys):
+    _anchor_now(metered)
+    seen = []
+
+    def fetch(tickers, start, end, variant, job=None):
+        seen.append(job)
+        return env["fetch"](tickers, start, end, variant)
+
+    data = bt.load_bars(["SPY", "S00"], "2015-01-01", "2018-06-30", fetch, None)
+    assert data["fetched_returns"] == 2
+    assert len(seen) == 2 and seen[0] is not None and seen[0] is seen[1] and seen[0].closed
+    err = capsys.readouterr().err
+    assert "reserved" in err and "bulk today" in err
+
+
+def test_daytime_needs_force(env, metered, monkeypatch):
+    from datetime import datetime
+
+    from data import fmp_usage
+
+    _anchor_now(metered)
+    day = datetime.fromisoformat("2026-12-07T11:00:00-05:00").timestamp()  # Monday 11:00 ET
+    monkeypatch.setattr(fmp_usage, "_clock", lambda: day)
+    with pytest.raises(Exception) as exc:
+        bt.load_bars(["SPY"], "2015-01-01", "2018-06-30", env["fetch"], None)
+    assert "20:00-04:00 ET" in str(exc.value)
+    data = bt.load_bars(["SPY"], "2015-01-01", "2018-06-30", env["fetch"], None, force=True)
+    assert data["fetched_returns"] == 1

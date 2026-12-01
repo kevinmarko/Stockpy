@@ -24,7 +24,7 @@ import math
 import os
 import sys
 import time
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from types import SimpleNamespace
 from typing import Any, Dict
 from unittest.mock import MagicMock, patch
@@ -2077,7 +2077,31 @@ class TestMarketDataProviderGetQuotesBatchDefault:
 
 class TestFMPProviderGetQuotesBatch:
     """FMPProvider's real override -- one call to fmp_client.batch_quote()
-    instead of N calls to fmp_client.quote()."""
+    instead of N calls to fmp_client.quote().
+
+    This account's plan refuses /batch-quote (it is in
+    ``fmp_client.NOT_IN_PLAN_PATHS``), so these tests take it out of the
+    table to exercise the batch mapping for a plan that serves it."""
+
+    @pytest.fixture(autouse=True)
+    def _plan_serves_batch_quote(self, monkeypatch):
+        from data import fmp_client
+
+        monkeypatch.delitem(fmp_client.NOT_IN_PLAN_PATHS, "batch-quote")
+
+    def test_default_plan_table_goes_straight_to_per_symbol_quotes(self, monkeypatch):
+        """With batch-quote in the measured table (the shipped state), no
+        /batch-quote request is ever made: every symbol goes through /quote."""
+        from data import fmp_client
+        from data.market_data import FMPProvider
+
+        monkeypatch.setitem(fmp_client.NOT_IN_PLAN_PATHS, "batch-quote", "measured")
+        monkeypatch.setattr("data.fmp_client.batch_quote",
+                            lambda symbols: (_ for _ in ()).throw(AssertionError("must not be called")))
+        monkeypatch.setattr(FMPProvider, "get_latest_quote",
+                            lambda self, symbol: _make_fake_quote(symbol.upper(), "fmp"))
+        out = FMPProvider(api_key="test-key-abc123").get_quotes_batch(["AAPL", "MSFT"])
+        assert set(out) == {"AAPL", "MSFT"}
 
     def test_resolves_all_symbols_via_one_batch_quote_call(self, monkeypatch):
         from data.market_data import FMPProvider
@@ -2636,7 +2660,10 @@ class TestFMPQuoteRejectsUnusablePrice:
 
     @pytest.mark.parametrize("bad", _BAD_FMP_PRICES)
     def test_batch_row_with_unusable_price_is_absent(self, monkeypatch, bad):
+        from data import fmp_client
         from data.market_data import FMPProvider
+
+        monkeypatch.delitem(fmp_client.NOT_IN_PLAN_PATHS, "batch-quote")  # a plan that serves it
 
         monkeypatch.setattr(
             "data.fmp_client.batch_quote",
@@ -3044,3 +3071,67 @@ class TestFMPBarsPrimarySkipStamp:
         assert yf.call_count == 1
         assert second.attrs[BARS_PRIMARY_ATTR] == "fmp"
         assert second.attrs[PRIMARY_SKIP_ATTR] == "error"
+# ---------------------------------------------------------------------------
+# FMP plan PR 2a: beta day cache and the ET clock
+# ---------------------------------------------------------------------------
+class TestFMPBetaDayCacheAndEtClock:
+    def _provider(self, monkeypatch, betas):
+        from data import fmp_fundamentals
+        from data.market_data import FMPProvider
+
+        provider = FMPProvider(api_key="test-key-abc123")
+        series = pd.Series([0.01, -0.02, 0.005])
+        monkeypatch.setattr(provider, "_daily_returns", lambda symbol: series)
+        monkeypatch.setattr(provider, "_spy_returns", lambda: series)
+        calls = []
+
+        def fake_beta(stock, market):
+            calls.append(1)
+            return betas.pop(0)
+
+        monkeypatch.setattr(fmp_fundamentals, "compute_beta", fake_beta)
+        return provider, calls
+
+    def test_beta_is_computed_once_per_symbol_per_et_date(self, monkeypatch):
+        import data.market_data as md
+
+        day = {"d": date(2026, 12, 1)}
+        monkeypatch.setattr(md, "_et_today", lambda: day["d"])
+        provider, calls = self._provider(monkeypatch, [1.2, 1.3])
+        assert provider._compute_beta("aapl") == pytest.approx(1.2)
+        assert provider._compute_beta("AAPL") == pytest.approx(1.2)
+        assert len(calls) == 1
+        day["d"] = date(2026, 12, 2)
+        assert provider._compute_beta("AAPL") == pytest.approx(1.3)
+        assert len(calls) == 2
+        assert all(k[1] == date(2026, 12, 2) for k in md._BETA_DAY_CACHE)  # old day dropped
+
+    def test_a_nan_beta_is_not_cached(self, monkeypatch):
+        import data.market_data as md
+
+        monkeypatch.setattr(md, "_et_today", lambda: date(2026, 12, 1))
+        provider, calls = self._provider(monkeypatch, [float("nan"), 0.9])
+        assert math.isnan(provider._compute_beta("MSFT"))
+        assert provider._compute_beta("MSFT") == pytest.approx(0.9)
+        assert len(calls) == 2
+
+    def test_eod_window_ends_on_the_et_date_not_the_host_date(self, monkeypatch):
+        from zoneinfo import ZoneInfo
+
+        import data.historical_store as hs
+        from data import fmp_client
+        from data.market_data import FMPProvider
+
+        # 23:30 ET on 12-01 is already 12-02 in UTC.
+        monkeypatch.setattr(hs, "_now_et", lambda: datetime(2026, 12, 1, 23, 30, tzinfo=ZoneInfo("America/New_York")))
+        seen = {}
+
+        def fake_eod(symbol, *, variant, from_date=None, to_date=None):
+            seen["to"] = to_date
+            return [{"date": "2026-12-01", "open": 1, "high": 1, "low": 1, "close": 1, "volume": 1}]
+
+        monkeypatch.setattr(fmp_client, "historical_eod", fake_eod)
+        FMPProvider(api_key="test-key-abc123").get_intraday_bars("SPY", lookback_days=5)
+        assert seen["to"] == "2026-12-01"
+        FMPProvider(api_key="test-key-abc123")._fetch_daily_returns("SPY")
+        assert seen["to"] == "2026-12-01"

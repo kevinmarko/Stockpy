@@ -5232,6 +5232,8 @@ def _build_groups_payload(groups_spec: List[tuple]) -> List[Dict[str, Any]]:
             default = _tunable_default(fi)
             description = (getattr(fi, "description", None) if fi is not None else None) or None
             value = getattr(settings, key, None)
+            if kind == "str" and isinstance(value, datetime):
+                value = value.isoformat()  # Optional[datetime] fields travel as ISO strings
             if kind == "json":
                 try:
                     value = json.dumps(value) if value is not None else None
@@ -5971,6 +5973,8 @@ _FEATURE_FLAGS_NON_BOOL_SPECS: Dict[str, tuple] = {
     # Optional[float]: None (served as null, an empty input) = use the shared
     # HMM_BEAR_MIN_SIZE_MULTIPLIER; written by rule-study auto-adoption (Stage 3).
     "PAPER_PIPELINE_REGIME_MIN_SIZE_MULTIPLIER": ("float", {"min": 0.0, "max": 1.0, "step": 0.05}),
+    # Optional[datetime] (data/fmp_usage.py boost end): an ISO string; empty = no boost.
+    "FMP_PLAN_BOOST_UNTIL": ("str", {}),
 }
 
 

@@ -180,13 +180,13 @@ class TestEndpointRefusalUnchanged:
     def test_restricted_endpoint_402_still_latches_the_endpoint(self, fmp):
         with _get(_resp(402, text=RESTRICTED_BODY)):
             with pytest.raises(FMPUnavailable, match="HTTP 402"):
-                _fmp_get("batch-quote", {"symbols": "SPY,AAPL"})
-        assert is_endpoint_out_of_plan("batch-quote")
+                _fmp_get("batch-aftermarket-quote", {"symbols": "SPY,AAPL"})
+        assert is_endpoint_out_of_plan("batch-aftermarket-quote")
         with _get(_resp(200)) as get:
             with pytest.raises(FMPUnavailable, match="out of plan"):
-                _fmp_get("batch-quote", {"symbols": "MSFT"})
+                _fmp_get("batch-aftermarket-quote", {"symbols": "MSFT"})
         assert get.call_count == 0
-        assert "batch-quote" in json.loads(fmp.read_text())["endpoints"]
+        assert "batch-aftermarket-quote" in json.loads(fmp.read_text())["endpoints"]
 
     def test_bare_403_still_latches_the_endpoint(self, fmp):
         with _get(_resp(403, text="Forbidden")):

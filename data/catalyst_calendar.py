@@ -258,8 +258,14 @@ def macro_leg(today: date, end: date, *, countries: Optional[Sequence[str]] = DE
     * otherwise ``ok`` with ``partial: false``.
     """
     source = f"fmp:/{_EP_ECON}"
+    # One wanted country is sent as FMP's own filter (default US): the
+    # unfiltered answer is ~368 KB larger per call. Several countries, or all,
+    # are fetched unfiltered and filtered below as before.
+    wanted_list = sorted({c.strip().upper() for c in countries if c.strip()}) if countries else []
+    country = wanted_list[0] if len(wanted_list) == 1 else None
     as_of, payload, err = _fetch(
-        _EP_ECON, lambda: fmp_client.economics_calendar(from_date=today.isoformat(), to_date=end.isoformat()), now_fn)
+        _EP_ECON, lambda: fmp_client.economics_calendar(
+            from_date=today.isoformat(), to_date=end.isoformat(), country=country), now_fn)
     if err is not None:
         return err
     if not isinstance(payload, list):

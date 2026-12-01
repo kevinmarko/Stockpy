@@ -58,6 +58,8 @@ value. This module was the one deferred copy of the F2 dedup — see
 ``numeric_utils.py``'s own docstring for the full investigation writeup —
 because it surfaced two real, disclosed risks that had to be fixed in the
 SAME commit as the migration, not after: (1) ``fetch_realized_volatility``'s
+(deleted 2026-12-01 with ``fmp_client.standard_deviation``: no production
+caller, and ``/standard-deviation`` was a wrong path)
 exception-path fallback already returned ``None`` for ``hv_10``/``hv_30``/
 ``hv_90``, while its happy path (via the old NaN-returning ``_safe_float``)
 returned ``float('nan')`` for the same "not reported" fact — an internal
@@ -431,27 +433,6 @@ def fetch_volatility_benchmarks() -> Dict[str, Optional[float]]:
         return {"VIX": None, "VVIX": None, "VXN": None, "SKEW": None}
 
 
-def fetch_realized_volatility(symbol: str) -> Dict[str, Optional[float]]:
-    """Fetch custom rolling realized volatility / standard deviation (``/standard-deviation``).
-
-    Returns Dict with keys 'hv_10', 'hv_30', 'hv_90'.
-    CONSTRAINT #6: Never raises.
-    """
-    try:
-        from data.fmp_client import FMPUnavailable, standard_deviation
-        payload = standard_deviation(symbol)
-        rows = _as_row_list(payload)
-        record = rows[0] if rows else {}
-        return {
-            "hv_10": _safe_float(record.get("stdDev10d")),
-            "hv_30": _safe_float(record.get("standardDeviation") or record.get("stdDev30d")),
-            "hv_90": _safe_float(record.get("stdDev90d")),
-        }
-    except Exception as exc:
-        logger.warning("fetch_realized_volatility(%s) failed: %s", symbol, exc)
-        return {"hv_10": None, "hv_30": None, "hv_90": None}
-
-
 # ``"{from_date}:{to_date}" -> (stored_at_monotonic, events)``. Bounded in time
 # and size (docs/known_issues/data_sweep_quotes_and_fmp_feeds_2026_11.md, P13):
 # a day's ``actual`` values arrive after the release, so an entry must expire
@@ -491,18 +472,23 @@ def _econ_cache_put(key: str, events: List[Dict[str, Any]]) -> None:
             _ECON_CALENDAR_CACHE.pop(next(iter(_ECON_CALENDAR_CACHE)), None)
 
 
-def fetch_economics_calendar(from_date: Optional[str] = None, to_date: Optional[str] = None) -> List[Dict[str, Any]]:
+def fetch_economics_calendar(
+    from_date: Optional[str] = None, to_date: Optional[str] = None, country: Optional[str] = None,
+) -> List[Dict[str, Any]]:
     """Fetch macroeconomic events (CPI, PPI, NFP, FOMC rate decisions) (``/economic-calendar``).
+
+    ``country`` (e.g. ``"US"``) is sent as FMP's own filter, so the response
+    carries only that country's rows (about 368 KB smaller per call).
 
     CONSTRAINT #6: Never raises.
     """
-    cache_key = f"{from_date}:{to_date}"
+    cache_key = f"{from_date}:{to_date}:{country or ''}"
     cached = _econ_cache_get(cache_key)
     if cached is not None:
         return cached
     try:
         from data.fmp_client import FMPUnavailable, economics_calendar
-        payload = economics_calendar(from_date=from_date, to_date=to_date)
+        payload = economics_calendar(from_date=from_date, to_date=to_date, country=country)
         rows = _as_row_list(payload)
         events: List[Dict[str, Any]] = []
         for row in rows:

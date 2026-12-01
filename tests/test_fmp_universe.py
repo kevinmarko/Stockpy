@@ -70,12 +70,28 @@ class TestHistoricalSp500Changes:
     cooldown/dead-endpoint state machine it runs through (``_fmp_get``) is
     not re-tested per-wrapper -- that's ``tests/test_fmp_client.py``'s job."""
 
-    def test_hits_the_historical_sp_500_path(self, api_key):
+    def test_hits_the_documented_constituent_path(self, api_key, monkeypatch):
+        from data import fmp_client
+
+        # A plan that serves it (this account's does not: see the next test).
+        monkeypatch.delitem(fmp_client.NOT_IN_PLAN_PATHS, "historical-sp500-constituent")
         with patch("data.fmp_client.requests.get", return_value=_resp()) as get:
             historical_sp500_changes()
-        assert get.call_args.args[0].endswith("/historical-sp-500")
+        assert get.call_args.args[0].endswith("/historical-sp500-constituent")
 
-    def test_returns_raw_parsed_json_list_unchanged(self, api_key):
+    def test_this_plan_skips_it_with_zero_network(self, api_key):
+        from data.fmp_client import FMPRequestSkipped
+
+        with patch("data.fmp_client.requests.get") as get:
+            with pytest.raises(FMPRequestSkipped) as exc:
+                historical_sp500_changes()
+        assert exc.value.cause == "not_in_plan"
+        get.assert_not_called()
+
+    def test_returns_raw_parsed_json_list_unchanged(self, api_key, monkeypatch):
+        from data import fmp_client
+
+        monkeypatch.delitem(fmp_client.NOT_IN_PLAN_PATHS, "historical-sp500-constituent")
         raw = [{"date": "2024-05-13", "symbol": "GDDY", "removedTicker": "SEDG"}]
         with patch("data.fmp_client.requests.get", return_value=_resp(200, payload=raw)):
             assert historical_sp500_changes() == raw

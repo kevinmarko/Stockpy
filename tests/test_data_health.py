@@ -153,6 +153,26 @@ def test_missing_everything_is_unknown(tmp_path):
     dh.format_report(r)  # text rendering never crashes on the empty report
 
 
+def test_fmp_usage_is_reported_and_never_changes_the_feed_status(tmp_path, monkeypatch):
+    from data import fmp_usage
+    from settings import settings
+
+    # Meter off (the test baseline): reported as unknown, with the reason.
+    r = dh.build_report(output_dir=tmp_path / "none", log_dir=tmp_path / "nolog", now=NOW, log_tz=UTC)
+    assert r["feeds"]["fmp"]["usage"]["status"] == "unknown"
+    # Meter on with a ledger and an anchor: the usage block, as an upper bound.
+    monkeypatch.setattr(settings, "FMP_USAGE_METER_ENABLED", True)
+    monkeypatch.setattr(fmp_usage, "_maybe_housekeep", lambda: None)
+    monkeypatch.setattr(fmp_usage, "_clock", lambda: datetime.fromisoformat("2026-12-02T12:00:00-05:00").timestamp())
+    fmp_usage.record("quote", nbytes=2 * fmp_usage.MB)
+    fmp_usage.record_anchor(1000, "2026-12-01T10:15-05:00")
+    r = dh.build_report(output_dir=tmp_path / "none", log_dir=tmp_path / "nolog", now=NOW, log_tz=UTC)
+    usage = r["feeds"]["fmp"]["usage"]
+    assert usage["status"] == "ok" and usage["plan"]["base_mb"] == settings.FMP_PLAN_30D_LIMIT_MB
+    assert r["feeds"]["fmp"]["status"] == "unknown"  # unchanged by the usage block
+    assert any("data usage (30 days, upper bound)" in line for line in dh.format_report(r))
+
+
 def test_log_without_a_cycle_is_unknown(tmp_path):
     r = _report(tmp_path, [_line("2026-11-16 17:00:00", "INFO", "x", "nothing")],
                 skips={"schema_version": 1, "endpoints": {}})
