@@ -35,6 +35,9 @@ EOD_ALLOWLIST: Dict[str, object] = {
     "data/eod_bar_store.py": None,       # the one store for studies and bulk jobs
     "scripts/verify_fmp_bars.py": None,  # a gate that needs a fresh vendor answer
     "data/market_data.py": 3,            # the daemon's bars (PR 2c deferred): three sites
+    # The usage ledger names the path only to classify metered rows for the EOD
+    # runaway cap (``EOD_PATH_PREFIX``); it fetches nothing. Pinned at 0 calls.
+    "data/fmp_usage.py": 0,
 }
 
 #: The store's job entry points, and the modules allowed to call them.

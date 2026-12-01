@@ -71,14 +71,15 @@ def test_cold_fetch_stores_fmp_rows_and_reads_them_back(store, vendor):
     cov = store.coverage(DIV, "SPY")
     assert (cov.covered_from, cov.last_bar, cov.checked_through) == (START, "2026-11-30", "2026-11-30")
     assert cov.ohlc_from == START and cov.source == "fmp" and cov.status == "ok"
-    assert len(vendor.calls) == 1 and vendor.calls[0].strict is True
+    assert len(vendor.calls) == 1 and vendor.range_calls[0].strict is True
 
 
 def test_adapter_passes_strict_and_the_job(store, vendor):
     vendor.set(DIV, "AAA", make_bars(START, "2026-11-30"))
     job = _job()
     store.ensure(job, ["AAA"], [DIV], START, "2026-11-30")
-    assert vendor.calls[0].strict is True and vendor.calls[0].job is job
+    assert vendor.range_calls[0].strict is True and vendor.range_calls[0].job is job
+    assert vendor.calls[0].job is job  # PR 2a's paginator hands the job to every page
 
 
 def test_second_run_issues_zero_requests(store, vendor, usage):
@@ -210,23 +211,43 @@ def test_failed_page_writes_nothing_and_never_sets_history_exhausted(store, vend
         assert conn.execute("SELECT COUNT(*) FROM eod_bars").fetchone()[0] == 0
 
 
-def test_only_an_explicit_empty_probe_sets_history_exhausted(store, vendor):
+def test_only_an_explicit_empty_follow_up_sets_history_exhausted(store, vendor):
+    """PR 2a's strict paginator returns on an EMPTY follow-up page (FMP's
+    definite "nothing before this date"); that alone sets the history floor."""
     vendor.set(DIV, "IPO", make_bars("2026-09-01", "2026-11-30", seed=7))
     m = _ensure(store, ["IPO"])
     assert m.complete
     cov = store.coverage(DIV, "IPO")
     assert cov.history_exhausted == START and cov.covered_from == "2026-09-01"
-    probe = vendor.calls[-1]
-    assert (probe.from_date, probe.to_date) == (START, "2026-08-31")
+    follow_up = vendor.calls[-1]
+    assert (follow_up.from_date, follow_up.to_date) == (START, "2026-08-31")
+    assert len(vendor.calls) == 2 and len(vendor.range_calls) == 1  # no separate probe
 
 
-def test_a_failed_probe_leaves_history_unknown(store, vendor):
+def test_a_failed_follow_up_page_writes_nothing_and_leaves_history_unknown(store, vendor):
+    """``FMPIncompletePages`` (a failed second page under strict=True): nothing
+    is written for that symbol and it stays out of the manifest."""
     vendor.set(DIV, "IPO", make_bars("2026-09-01", "2026-11-30", seed=7))
     vendor.errors[(DIV, "IPO")] = lambda call: RuntimeError("boom") if call.to_date == "2026-08-31" else None
     m = _ensure(store, ["IPO"])
-    cov = store.coverage(DIV, "IPO")
-    assert cov.history_exhausted is None and cov.last_bar == "2026-11-30"
-    assert not m.complete and m.incomplete[f"{DIV}:IPO"].endswith("(history_not_checked)")
+    assert store.coverage(DIV, "IPO") is None
+    assert m.outcomes[0].cause == "not_fetched:incomplete_pages"
+    assert not m.complete and f"{DIV}:IPO" in m.incomplete
+
+
+def test_capped_pages_are_stitched_and_a_failed_middle_page_writes_nothing(store, vendor):
+    """FMP caps a page at its newest rows; the strict paginator walks back."""
+    bars = make_bars(START, "2026-11-30", seed=8)
+    vendor.set(DIV, "AAA", bars)
+    vendor.set(DIV, "BBB", bars)
+    vendor.page_cap = 50
+    vendor.errors[(DIV, "BBB")] = lambda call: RuntimeError("page 2") if call.to_date != "2026-11-30" else None
+    m = _ensure(store, ["AAA", "BBB"])
+    pd.testing.assert_frame_equal(store.read("AAA", DIV, START, "2026-11-30"), bars, check_freq=False,
+                                  check_names=False)
+    assert len(vendor.calls_for("AAA")) == -(-len(bars) // 50)
+    assert store.coverage(DIV, "BBB") is None and m.incomplete[f"{DIV}:BBB"].startswith(
+        "not_fetched:incomplete_pages")
 
 
 def test_truncation_is_detected_and_nothing_is_written(store, vendor, monkeypatch):
@@ -375,7 +396,7 @@ import data.fmp_client as fc
 v = FakeVendor(delay=0.5)
 v.set(ebs.RETURNS_VARIANT, "AAA", make_bars("2026-06-01", "2026-11-30"))
 v.on_call = lambda c: open({count!r}, "a").write("x\n")
-fc.historical_eod_full_range = v
+fc.historical_eod = v
 ebs._now_et = lambda: et(2026, 11, 30, 20)
 s = ebs.EodBarStore(db_path=Path({db!r}))
 m = s.ensure(object(), ["AAA"], [ebs.RETURNS_VARIANT], "2026-06-01", "2026-11-30")
@@ -487,27 +508,49 @@ def test_mismatch_rate_above_twenty_percent_alerts(store, vendor, monkeypatch):
     assert store.status()["mismatch_rate"][-1]["mismatched"] == 8
 
 
-def test_admission_prefix_refusal_and_missing_ledger(store, vendor, monkeypatch):
-    for s in ("SPY", "AAA", "BBB"):
-        vendor.set(DIV, s, make_bars(START, "2026-11-30"))
-    # no ledger module at all: refused, zero calls
-    monkeypatch.setitem(sys.modules, "data.fmp_usage", None)
+def test_admission_prefix_and_refusal_with_the_fake_ledger(store, vendor, monkeypatch):
+    for s_ in ("SPY", "AAA", "BBB"):
+        vendor.set(DIV, s_, make_bars(START, "2026-11-30"))
+    usage = install_fake_usage(monkeypatch, FakeUsage(refuse="bulk jobs run 20:00-04:00 ET"))
     m = store.run_job("t", ["SPY", "AAA", "BBB"], [DIV], START, "2026-11-30")
-    assert m.refused == "ledger_unavailable" and not m.complete and vendor.calls == []
-    usage = install_fake_usage(monkeypatch, FakeUsage(refuse="hours"))
-    m = store.run_job("t", ["SPY", "AAA", "BBB"], [DIV], START, "2026-11-30")
-    assert m.refused == "hours" and vendor.calls == []
+    assert m.refused == "bulk jobs run 20:00-04:00 ET" and m.job.refused and vendor.calls == []
     usage.refuse, usage.admit_prefix = None, 2
     m = store.run_job("t", ["SPY", "AAA", "BBB"], [DIV], START, "2026-11-30")
     assert m.admitted == 2 and not m.complete and set(m.incomplete) == {f"{DIV}:BBB"}
     assert [c.symbol for c in vendor.calls] == ["SPY", "AAA"] and usage.jobs[-1].closed
     name, est, allowance, force = usage.requests[-1]
-    assert [s for s, _ in est] == ["SPY", "AAA", "BBB"] and allowance == ebs.REFETCH_ALLOWANCE_MB and not force
+    assert [s_ for s_, _ in est] == ["SPY", "AAA", "BBB"] and allowance == ebs.REFETCH_ALLOWANCE_MB and not force
+    from data import fmp_usage
+
+    assert est[0][1] == fmp_usage.estimate_eod_bytes(START, "2026-11-30")  # the ledger's own estimator
     usage.admit_prefix = None
     m = store.run_job("t", ["SPY", "AAA", "BBB"], [DIV], START, "2026-11-30", force=True)
     assert m.complete and [c.symbol for c in vendor.calls] == ["SPY", "AAA", "BBB"]  # resumed: no refetch
     assert usage.requests[-1][3] is True
-    assert [s for s, b in usage.requests[-1][1] if b > 0] == ["BBB"]
+    assert [s_ for s_, b in usage.requests[-1][1] if b > 0] == ["BBB"]
+
+
+def test_the_real_ledger_refuses_without_an_anchor_and_admits_a_prefix(store, vendor, monkeypatch):
+    """PR 2a's real ``fmp_usage.admit`` on the isolated per-test ledger."""
+    from datetime import datetime as _dt
+    from zoneinfo import ZoneInfo
+
+    from settings import settings
+    from tests._eod_bar_store_fakes import metered_ledger
+
+    for s_ in ("SPY", "AAA", "BBB"):
+        vendor.set(DIV, s_, make_bars("2016-01-04", "2026-11-30", seed=9))
+    saturday = _dt(2026, 12, 5, 21, 0, tzinfo=ZoneInfo("America/New_York"))
+    metered_ledger(monkeypatch, saturday, anchor=False)
+    m = store.run_job("t", ["SPY", "AAA", "BBB"], [DIV], "2016-01-04", "2026-11-30")
+    assert m.refused and m.job.refused and not m.job.admitted and vendor.calls == []
+    metered_ledger(monkeypatch, saturday, anchor=True)
+    one = ebs._estimate_bytes("2016-01-04", "2026-11-30")
+    monkeypatch.setattr(settings, "FMP_BULK_DAILY_BUDGET_MB", (2 * one) / 1e6 + ebs.REFETCH_ALLOWANCE_MB + 0.01)
+    m = store.run_job("t", ["SPY", "AAA", "BBB"], [DIV], "2016-01-04", "2026-11-30")
+    assert m.job.admitted == ["SPY", "AAA"] and not m.job.complete and m.job.closed
+    assert set(m.incomplete) == {f"{DIV}:BBB"} and {c.symbol for c in vendor.calls} == {"SPY", "AAA"}
+    assert all(c.job is m.job for c in vendor.calls)
 
 
 def test_estimate_orders_spy_then_pending_then_free_then_rest(store, vendor):

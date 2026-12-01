@@ -2707,10 +2707,13 @@ class TestFmpBackedDownloadFunctions:
     def test_refused_job_makes_no_request(self) -> None:
         from scripts.refresh_validations import _download_closes
 
+        from data.fmp_usage import NotAdmitted
+
         self.usage.refuse = "hours"
         self.payloads = {"AAPL": self._fmp_eod_payload([100.0, 101.0])}
-        with pytest.raises(RuntimeError, match="refused:hours|not_fetched|uncovered"):
+        with pytest.raises(NotAdmitted) as exc:  # PR 2a's refusal: the CLI exits 75
             _download_closes(["AAPL"], "2024-01-01", "2024-01-05")
+        assert exc.value.exit_code == 75 and exc.value.job.refused
         assert self.calls == []
 
     def test_store_fetches_strict_windows_once_then_serves_offline(self) -> None:
