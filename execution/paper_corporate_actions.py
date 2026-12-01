@@ -238,7 +238,8 @@ class FetchMemo:
         """The symbol's dividend payload, at least ``limit`` rows wide (``None``
         = the full history). A fetcher without ``supports_limit`` is always
         called with the symbol alone and its payload counts as the full
-        history. A failure is memoised for every width and re-raised."""
+        history. A failed FULL-history fetch is memoised for every width and
+        re-raised; a failed limited fetch is only re-raised (not memoised)."""
         fetcher = self._fetchers["dividend"]
         if not getattr(fetcher, "supports_limit", False):
             limit = None
@@ -255,8 +256,12 @@ class FetchMemo:
             self.calls["dividend"] += 1
             try:
                 value = fetcher(symbol, limit=limit) if limit is not None else fetcher(symbol)
-            except Exception as exc:  # noqa: BLE001 -- memoised and re-raised
-                self._memo[key] = (False, exc)
+            except Exception as exc:  # noqa: BLE001 -- re-raised
+                if limit is None:
+                    # Only the full-history outcome is final. A failed limited
+                    # request is not memoised: the caller falls back to the
+                    # full history, and a later width may still succeed.
+                    self._memo[key] = (False, exc)
                 raise
             complete = limit is None or not isinstance(value, list) or len(value) < limit
             self._div_memo[key[1]] = (value, limit, complete)
@@ -327,7 +332,12 @@ def _fetch_dividends_covering(store: Any, fetcher: Fetcher, sym: str, anchor: da
             break
         payload, err = _fetch(lambda s, _w=width: fetcher(s, limit=_w), sym)
         if err is not None:
-            return None, err
+            # FMP refusing or failing a limited request must not stop dividends
+            # being booked: try the full history once before reporting failure.
+            logger.warning(
+                "Paper corporate actions: FMP /dividends for %s with limit=%d failed (%s); "
+                "trying the full history.", sym, width, err)
+            break
         covered = _dividends_cover_window(store, payload, width, anchor)
         if covered:
             return payload, None

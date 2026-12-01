@@ -359,10 +359,12 @@ def _daemon_skip(sym: str, check_at: datetime, min_interval_hours: float) -> Opt
 
     Skip when that row's ``as_of`` is today's UTC date (the daemon's own gate
     fetches once per UTC day) or its ``fetched_at`` is within
-    ``min_interval_hours``. A row without grade counts (written before the
-    columns existed) still skips: one day of missing counts beats a second
-    download. A ``fmp-no-data`` sentinel never skips. Any read error returns
-    None so the symbol is fetched as before.
+    ``min_interval_hours``. The row must carry its grades leg (all five counts,
+    or at least the derived ``grade_score`` for a row written before the count
+    columns existed): a row whose ``/grades-consensus`` leg failed (counts and
+    score NULL) does NOT skip, so that leg is retried here as ``take_snapshots``
+    promises for an unsettled leg. A ``fmp-no-data`` sentinel never skips. Any
+    read error returns None so the symbol is fetched as before.
     """
     try:
         row = _daemon_store().get_analyst_snapshot(sym)
@@ -384,6 +386,8 @@ def _daemon_skip(sym: str, check_at: datetime, min_interval_hours: float) -> Opt
         has_counts = bool(latest) and all(latest[-1].get(f) is not None for f in GRADE_COUNT_FIELDS)
     except Exception:  # noqa: BLE001
         has_counts = False
+    if not (has_counts or row.get("grade_score") is not None):
+        return None
     return {"status": "skipped_daemon_recent", "daemon_as_of": row.get("as_of"),
             "daemon_fetched_at": row.get("fetched_at"), "has_grade_counts": has_counts}
 

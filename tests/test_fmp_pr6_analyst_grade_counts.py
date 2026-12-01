@@ -162,6 +162,46 @@ class TestSchema:
             "2026-11-02", "2026-11-03"]
 
 
+class TestLazyGradeMigration:
+    """A locked ALTER at construction must not drop the counts until the daemon restarts."""
+
+    def _regress(self, db: Path):
+        con = sqlite3.connect(db)
+        con.execute("DROP TABLE analyst_history")
+        con.execute(_OLD_DDL)
+        con.commit()
+        con.close()
+
+    def test_columns_absent_at_upsert_are_migrated_then_counts_are_stored(self, tmp_path):
+        db = tmp_path / "lazy.db"
+        store = HistoricalStore(db_path=str(db))   # migrated at construction
+        self._regress(db)                          # the construction-time ALTER "failed"
+        assert store.upsert_analyst_snapshot("AAPL", "2026-12-01", grade_buy=3, grade_consensus="Buy",
+                                             source="fmp") == 1
+        row = store.get_analyst_grade_history("AAPL")[0]
+        assert row["grade_buy"] == 3 and row["grade_consensus"] == "Buy"
+
+    def test_retry_is_bounded_and_the_drop_is_logged_once(self, tmp_path, monkeypatch, caplog):
+        db = tmp_path / "bounded.db"
+        store = HistoricalStore(db_path=str(db))
+        self._regress(db)
+        calls = []
+        monkeypatch.setattr(store, "_migrate_add_analyst_grade_columns", lambda conn: calls.append(1))
+        clock = [1000.0]
+        monkeypatch.setattr("data.historical_store.time.monotonic", lambda: clock[0])
+        with caplog.at_level("WARNING", logger="data.historical_store"):
+            for day in ("2026-12-01", "2026-12-02", "2026-12-03"):
+                assert store.upsert_analyst_snapshot("AAPL", day, grade_buy=3, target_consensus=1.0,
+                                                     source="fmp") == 1
+        assert len(calls) == 1                     # at most once per interval
+        assert sum("NOT stored" in m for m in caplog.messages) == 1
+        clock[0] += HistoricalStore._GRADE_MIGRATION_RETRY_SECONDS + 1
+        store.upsert_analyst_snapshot("AAPL", "2026-12-04", grade_buy=3, source="fmp")
+        assert len(calls) == 2
+        # the legacy columns were still archived meanwhile
+        assert store.get_analyst_snapshot("AAPL")["as_of"] == "2026-12-04"
+
+
 # ---------------------------------------------------------------------------
 # 3. _apply_fmp_analyst stores the counts and keeps its cadence
 # ---------------------------------------------------------------------------
@@ -232,19 +272,32 @@ class TestTakeSnapshotsSkipsDaemonRows:
     def test_daemon_row_for_today_skips_with_zero_calls(self, rev_store, daemon_store, monkeypatch):
         pt, gs = _fmp_ok(monkeypatch)
         daemon_store.upsert_analyst_snapshot("AAPL", _today(), target_consensus=1.0, source="fmp",
-                                             grade_buy=3)
+                                             grade_strong_buy=1, grade_buy=3, grade_hold=2, grade_sell=0,
+                                             grade_strong_sell=0)
         res = ar.take_snapshots(["AAPL"], rev_store)
         assert res["symbols"]["AAPL"]["status"] == "skipped_daemon_recent"
         assert pt.call_count == 0 and gs.call_count == 0
         assert res["counts"] == {"skipped_daemon_recent": 1}
 
-    def test_daemon_row_without_counts_still_skips(self, rev_store, daemon_store, monkeypatch):
+    def test_row_predating_the_count_columns_but_with_a_grade_score_still_skips(
+            self, rev_store, daemon_store, monkeypatch):
         pt, gs = _fmp_ok(monkeypatch)
-        daemon_store.upsert_analyst_snapshot("AAPL", _today(), target_consensus=1.0, source="fmp")
+        daemon_store.upsert_analyst_snapshot("AAPL", _today(), target_consensus=1.0, grade_score=0.4,
+                                             source="fmp")
         res = ar.take_snapshots(["AAPL"], rev_store)
         assert res["symbols"]["AAPL"]["status"] == "skipped_daemon_recent"
         assert res["symbols"]["AAPL"]["has_grade_counts"] is False
         assert pt.call_count == 0
+
+    def test_a_row_whose_grades_leg_failed_is_not_skipped_so_the_leg_is_retried(
+            self, rev_store, daemon_store, monkeypatch):
+        """The daemon's /grades-consensus leg failed transiently (counts and score NULL) while
+        the price-target leg worked: skipping would leave that day's grades leg never retried."""
+        pt, gs = _fmp_ok(monkeypatch)
+        daemon_store.upsert_analyst_snapshot("AAPL", _today(), target_consensus=1.0, source="fmp")
+        res = ar.take_snapshots(["AAPL"], rev_store)
+        assert res["symbols"]["AAPL"]["status"] == "stored"
+        assert gs.call_count == 1
 
     def test_old_daemon_row_beyond_interval_fetches(self, rev_store, daemon_store, monkeypatch):
         pt, gs = _fmp_ok(monkeypatch)
@@ -276,7 +329,8 @@ class TestTakeSnapshotsSkipsDaemonRows:
         assert res["symbols"]["AAPL"]["status"] == "stored" and pt.call_count == 1
 
     def test_cli_counts_daemon_skip_as_usable(self, monkeypatch, capsys, daemon_store, rev_store):
-        daemon_store.upsert_analyst_snapshot("AAPL", _today(), target_consensus=1.0, source="fmp")
+        daemon_store.upsert_analyst_snapshot("AAPL", _today(), target_consensus=1.0, grade_score=0.4,
+                                             source="fmp")
         monkeypatch.setattr(ar, "AnalystRevisionStore", lambda *a, **k: rev_store)
         assert ar.main(["snapshot", "--symbols", "AAPL", "--json"]) == 0
 

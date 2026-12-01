@@ -1129,6 +1129,12 @@ Exactly-once booking is untouched: the applied markers, the anchor filter and th
 run on whatever rows arrive. Plain one-argument test fetchers keep working (`supports_limit` marks the
 limit-aware ones).
 
+**Failure handling.** A daemon analyst row skips the CLI only when it carries its grades leg (all five counts, or
+`grade_score`); a row whose `/grades-consensus` leg failed is refetched. If the grade columns are missing when
+`upsert_analyst_snapshot` runs (a locked migration at start-up), the migration is retried at most every 300 s and the
+drop of the counts is logged once. If a `limit=` dividends request fails, corporate actions fall back to one
+full-history request before reporting the failure; only a failed full-history fetch is memoised.
+
 **`shares-float` removal evidence.** Its only product was `sharesOutstanding` (`data/fmp_fundamentals.py`).
 Readers on the FMP path: none. `processing_engine.py` reads `info['sharesOutstanding']` only inside the
 `inst_change is None` short-interest proxy, which also needs `sharesShort` and `sharesShortPriorMonth`; no

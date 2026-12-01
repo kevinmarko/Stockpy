@@ -1333,12 +1333,36 @@ class HistoricalStore:
             )
             return False
 
+    # Lazy re-migration of analyst_history's grade columns (per DB URL, shared by
+    # every store instance in the process): _ensure_tables memoises the schema,
+    # so a "database is locked" ALTER at construction would otherwise never be
+    # retried until the daemon restarts. upsert_analyst_snapshot retries it at
+    # most once per interval; the drop of the counts is logged once per DB.
+    _GRADE_MIGRATION_RETRY_SECONDS = 300.0
+    _grade_migration_retry_at: Dict[str, float] = {}
+    _grade_counts_drop_logged: set = set()
+
+    def _retry_analyst_grade_migration(self, conn: Any) -> bool:
+        """Try the grade-column migration again (bounded); True when the columns
+        are present afterwards. Never raises."""
+        key = str(getattr(self.engine, "url", "") or id(self))
+        now = time.monotonic()
+        if now < self._grade_migration_retry_at.get(key, 0.0):
+            return False
+        self._grade_migration_retry_at[key] = now + self._GRADE_MIGRATION_RETRY_SECONDS
+        self._migrate_add_analyst_grade_columns(conn)
+        try:
+            return self._analyst_grade_columns_present(conn)
+        except Exception:  # noqa: BLE001
+            return False
+
     def _migrate_add_analyst_grade_columns(self, conn: sqlite3.Connection) -> None:
         """Additive migration: add the six ``analyst_history.grade_*`` columns
         (raw grade counts + FMP consensus label) to a DB whose table predates
         them. Idempotent (``PRAGMA table_info`` first) and never raises
-        (CONSTRAINT #6): a failed migration leaves the columns absent, and
-        ``upsert_analyst_snapshot`` then falls back to the legacy column set.
+        (CONSTRAINT #6): a failed migration leaves the columns absent;
+        ``upsert_analyst_snapshot`` retries it (bounded) and meanwhile falls
+        back to the legacy column set.
         """
         try:
             cols = {row[1] for row in conn.execute("PRAGMA table_info(analyst_history)").fetchall()}
@@ -3475,7 +3499,7 @@ class HistoricalStore:
                         str(source) if source else None,
                         self._now_utc_iso(),
                     )
-                    if self._analyst_grade_columns_present(conn):
+                    if self._analyst_grade_columns_present(conn) or self._retry_analyst_grade_migration(conn):
                         conn.execute(
                             """
                             INSERT OR REPLACE INTO analyst_history
@@ -3489,7 +3513,17 @@ class HistoricalStore:
                         )
                     else:
                         # Migration failed (read-only/locked DB): keep the
-                        # archive growing with the legacy columns.
+                        # archive growing with the legacy columns, say once
+                        # per DB that the counts are being dropped.
+                        db_key = str(getattr(self.engine, "url", "") or id(self))
+                        if (any(c is not None for c in counts) or label) \
+                                and db_key not in self._grade_counts_drop_logged:
+                            self._grade_counts_drop_logged.add(db_key)
+                            logger.warning(
+                                "HistoricalStore: analyst_history has no grade columns (migration "
+                                "failed); the grade counts of %s are NOT stored until it succeeds "
+                                "(retried every %.0f s).", sym, self._GRADE_MIGRATION_RETRY_SECONDS,
+                            )
                         conn.execute(
                             """
                             INSERT OR REPLACE INTO analyst_history

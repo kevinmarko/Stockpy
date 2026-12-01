@@ -63,5 +63,20 @@ and `scripts/refresh_validations.py` (their own `shares_float` calls, kept). Not
 economic-calendar cache 3600 s to 43200 s; `analyst_revisions snapshot` skips symbols the daemon stored today;
 `get_fundamentals` no longer requests `shares-float` (`sharesOutstanding` is NaN on the FMP path).
 
+## Independent review round (no important bugs; three minors fixed in one commit)
+1. `analyst_revisions._daemon_skip` skipped a daemon row dated today even when its grades leg had failed (counts and
+   `grade_score` NULL), so that leg was never retried the same day. It now skips only a row carrying all five counts or at
+   least `grade_score`.
+2. `HistoricalStore._migrate_add_analyst_grade_columns` ran once at construction; a locked ALTER meant counts were silently
+   dropped until a daemon restart (`_ensure_tables` memoises the schema). `upsert_analyst_snapshot` now retries the migration
+   when the columns are absent, at most once per 300 s per DB (class-level, keyed by DB URL), and logs once per DB that counts
+   are not being stored. The legacy-column write still happens meanwhile.
+3. `paper_corporate_actions`: a failed `limit=` dividends fetch returned the error at once and `FetchMemo` memoised it for every
+   width, so a FMP that rejected `limit` would have booked no dividends. Now a failed limited fetch falls back to one
+   full-history fetch before reporting failure, and only a failed full-history fetch is memoised.
+Each fix has a test that fails on the previous commit (6 tests). Not fixed (optional nit): when `FetchMemo` wraps a one-argument
+fake that ignores `limit` and returns an oldest-first list, `_dividends_cover_window` can log a spurious "oldest-first" warning
+and refetch once; production fetchers honour `limit`, so it cannot occur there.
+
 ## Verification
 Results are in the PR hand-off report (targeted counts, the new tests' fail-on-main proof, and the `local_ci.py` table).

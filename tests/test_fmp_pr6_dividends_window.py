@@ -253,16 +253,76 @@ class TestFetchMemo:
         memo.dividends("X", limit=12)
         assert seen == ["X"]
 
-    def test_a_failure_is_memoised_for_every_width(self):
-        def boom(symbol, limit=None):
+    def test_a_failed_limited_fetch_is_not_memoised_but_a_failed_full_fetch_is(self):
+        def limited_refused(symbol, limit=None):
+            if limit is not None:
+                raise RuntimeError("limit rejected")
+            return _history("2026-05-11", 91, 30)
+
+        limited_refused.supports_limit = True  # type: ignore[attr-defined]
+        memo = FetchMemo(fetch_dividends=limited_refused)
+        with pytest.raises(RuntimeError):
+            memo.dividends("X", limit=6)
+        assert len(memo.dividends("X")) == 30      # the full history still works
+        assert len(memo.dividends("X", limit=6)) == 30   # and now serves every width
+
+        def down(symbol, limit=None):
             raise RuntimeError("down")
 
-        boom.supports_limit = True  # type: ignore[attr-defined]
-        memo = FetchMemo(fetch_dividends=boom)
-        for width in (6, 12, None):
+        down.supports_limit = True  # type: ignore[attr-defined]
+        memo2 = FetchMemo(fetch_dividends=down)
+        for width in (6, None, 12, None):
             with pytest.raises(RuntimeError):
-                memo.dividends("X", limit=width)
-        assert memo.calls["dividend"] == 1
+                memo2.dividends("X", limit=width)
+        assert memo2.calls["dividend"] == 2        # 6 (not memoised), None (memoised), then nothing
+
+
+class TestLimitRejectedFallsBackToFullHistory:
+    def _refusing(self, rows):
+        calls = []
+
+        def fetch(symbol, limit=None):
+            calls.append(limit)
+            if limit is not None:
+                raise RuntimeError("HTTP 400: limit not allowed")
+            return list(rows)
+
+        fetch.supports_limit = True  # type: ignore[attr-defined]
+        fetch.calls = calls  # type: ignore[attr-defined]
+        return fetch
+
+    def test_limited_fetch_raises_full_fetch_succeeds_books_exactly_once(self):
+        rows = _history("2026-05-11", 91, 30)
+        store = _store()
+        _open(store)
+        fetch = self._refusing(rows)
+        r = _run(store, fetch)
+        assert fetch.calls == [6, None] and r.fetch_failed == {}
+        assert _booked(store) == [("2026-02-09", "dividend")]
+        again = _run(store, self._refusing(rows), now=NOW + timedelta(days=1))
+        assert again.dividends == [] and _booked(store) == [("2026-02-09", "dividend")]
+
+    def test_through_the_shared_memo_two_ledgers_book_once_each(self):
+        rows = _history("2026-05-11", 91, 30)
+        fetch = self._refusing(rows)
+        memo = FetchMemo(fetch_dividends=fetch)
+        a, b = _store(), _store()
+        _open(a)
+        _open(b)
+        for s in (a, b):
+            _run(s, memo.dividends)
+        assert _booked(a) == _booked(b) == [("2026-02-09", "dividend")]
+        assert fetch.calls == [6, None]            # the second ledger reuses the full payload
+
+    def test_both_fail_is_reported_as_a_fetch_failure_and_books_nothing(self):
+        def down(symbol, limit=None):
+            raise RuntimeError("down")
+
+        down.supports_limit = True  # type: ignore[attr-defined]
+        store = _store()
+        _open(store)
+        r = _run(store, down)
+        assert list(r.fetch_failed) == ["dividend:X"] and _booked(store) == []
 
 
 # ---------------------------------------------------------------------------
