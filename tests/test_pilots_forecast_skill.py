@@ -27,6 +27,18 @@ from forecasting.forecast_tracker import ForecastTracker, MODEL_ARIMA, MODEL_MON
 from pilots import forecast_skill
 
 
+def _bdays_ago(n):
+    """A UTC timestamp at noon US/Eastern, ``n`` business days before today's ET date.
+
+    The tracker dates a forecast by its US/Eastern day. ``now(UTC) - BDay(n)``
+    lands on the wrong ET day between 00:00 and ~05:00 UTC (UTC is already on
+    the next calendar day), which made a row "due yesterday" come due today and
+    failed these tests whenever the suite ran in that window.
+    """
+    et_today = pd.Timestamp.now(tz="America/New_York").normalize()
+    return (et_today - pd.offsets.BDay(n) + pd.Timedelta(hours=12)).tz_convert("UTC").to_pydatetime()
+
+
 # ---------------------------------------------------------------------------
 # Fixture helpers
 # ---------------------------------------------------------------------------
@@ -53,7 +65,7 @@ def _seed_completed(db_path: str, symbol: str, horizon: int, model: str,
     # forecasting/forecast_tracker.py::update_actuals — so the seeded
     # forecast must be at least `horizon` TRADING days old, not just
     # `horizon` calendar days old, for update_actuals to match it below.
-    ts = datetime.now(timezone.utc) - pd.offsets.BDay(horizon + 5)
+    ts = _bdays_ago(horizon + 5)
     writer.record_forecasts(symbol, horizon, {model: forecast_price}, ts)
     writer.update_actuals(symbol, horizon, actual_price, datetime.now(timezone.utc))
 
@@ -277,7 +289,7 @@ import math  # noqa: E402
 def _seed_day(db: str, symbol: str, days_back: int, prices: dict, actual: float) -> None:
     """One cycle's rows (all models share forecast_ts) matured at ``actual``."""
     writer = ForecastTracker(db_path=db)
-    ts = datetime.now(timezone.utc) - pd.offsets.BDay(days_back)
+    ts = _bdays_ago(days_back)
     writer.record_forecasts(symbol, 30, dict(prices), ts)
     writer.update_actuals(symbol, 30, actual, datetime.now(timezone.utc))
 
