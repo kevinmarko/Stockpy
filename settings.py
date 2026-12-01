@@ -1986,7 +1986,8 @@ class Settings(BaseSettings):
         default=True,
         description=(
             "Master switch for the FMP insider-trading statistics feed "
-            "(diagnostic Insider_Buy_Sell_Ratio column). Defaults True by "
+            "(diagnostic Insider_Purchases_Q / Insider_Sales_Q / "
+            "Insider_Buy_Sell_Ratio columns). Defaults True by "
             "explicit operator decision. Gated by FMP_INSIDER_MIN_LAG_DAYS "
             "to avoid lookahead revisions. Single gate."
         ),

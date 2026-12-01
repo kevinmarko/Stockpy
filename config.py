@@ -237,7 +237,13 @@ COLUMN_SCHEMA = [
     {"header": "Days To Earnings", "key": "Days_To_Earnings", "format": "number"},
     {"header": "Last EPS Surprise %", "key": "Last_EPS_Surprise_Pct", "format": "percent"},
     # --- Insider (FMP_INSIDER_ENABLED) ---
-    {"header": "Insider Buy/Sell Ratio", "key": "Insider_Buy_Sell_Ratio", "format": "number"},
+    # Insider_Buy_Sell_Ratio is FMP's acquired/disposed TRANSACTION ratio: mostly
+    # awards, exercises and tax withholding, NOT buying versus selling, and NaN
+    # when there are no dispositions. The open-market counts are the two
+    # columns after it (same quarter, same lag rule).
+    {"header": "Insider Acq/Disp Txn Ratio", "key": "Insider_Buy_Sell_Ratio", "format": "number"},
+    {"header": "Insider Purchases (Latest Qtr)", "key": "Insider_Purchases_Q", "format": "number"},
+    {"header": "Insider Sales (Latest Qtr)", "key": "Insider_Sales_Q", "format": "number"},
     # --- Sector snapshot (FMP_SECTOR_SNAPSHOT_ENABLED) ---
     {"header": "Sector PE", "key": "Sector_PE", "format": "number"},
     {"header": "Sector 1D Change", "key": "Sector_1D_Change", "format": "percent"},

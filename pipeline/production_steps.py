@@ -2705,6 +2705,8 @@ _FMP_EARNINGS_COLUMNS = (
 
 _FMP_INSIDER_COLUMNS = (
     'Insider_Buy_Sell_Ratio',
+    'Insider_Purchases_Q',
+    'Insider_Sales_Q',
 )
 
 _FMP_SECTOR_COLUMNS = (
@@ -3211,8 +3213,29 @@ def _apply_fmp_earnings(dashboard_df: pd.DataFrame, deadline: Optional[float] = 
             dashboard_df[col] = float('nan')
 
 
+def _int_setting(name: str, default: int) -> int:
+    """Integer setting where ONLY a missing/invalid value falls back to
+    *default*. A legitimate ``0`` stays ``0`` (``int(x or default)`` would turn
+    a lag of 0 into the default)."""
+    value = getattr(settings, name, None)
+    if value is None or isinstance(value, bool):
+        return default
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
 def _apply_fmp_insider(dashboard_df: pd.DataFrame, deadline: Optional[float] = None) -> None:
-    """Populate ``Insider_Buy_Sell_Ratio`` from FMP insider-trading statistics.
+    """Populate the insider diagnostic columns from FMP insider-trading statistics.
+
+    Columns (all from the SAME stored quarter, the latest one usable under the
+    lag rule): ``Insider_Purchases_Q`` / ``Insider_Sales_Q`` (open-market
+    ``total_purchases`` / ``total_sales`` transaction counts, the real
+    buying-versus-selling signal) and ``Insider_Buy_Sell_Ratio`` (FMP's
+    acquired/disposed TRANSACTION ratio, which is mostly awards, exercises and
+    tax withholding rather than buying versus selling; kept for continuity,
+    NaN whenever there are no dispositions).
 
     Source: ``/insider-trading/statistics``, quarterly aggregates keyed
     ``(symbol, year, quarter)``, on a ``settings.FMP_INSIDER_REFRESH_DAYS``
@@ -3222,22 +3245,21 @@ def _apply_fmp_insider(dashboard_df: pd.DataFrame, deadline: Optional[float] = N
     KEEPS CHANGING after the quarter ends, because Form 4s continue to land
     (late filings, amendments) for weeks afterwards. Reading the most recent
     quarter therefore reads a number that did not exist in that form at the
-    time. The consumer must apply a minimum-lag filter -- only consume a
-    quarter that ended at least ``settings.FMP_INSIDER_MIN_LAG_DAYS`` (default
-    45) days ago -- rather than simply taking the latest stored quarter.
-    ``HistoricalStore.get_insider_stats`` deliberately does NOT apply that
-    filter itself (a storage helper that silently dropped rows would make the
-    archive un-auditable); it belongs here.
+    time. The read applies a minimum-lag filter -- only a quarter that ended
+    at least ``settings.FMP_INSIDER_MIN_LAG_DAYS`` (default 45; 0 is a valid
+    setting) days ago -- via ``HistoricalStore.get_insider_stats(
+    min_lag_days=...)``, which also drops sentinel, junk and future-dated rows.
 
     That 45 is a conservative judgment call, not a constant derived from any
     SEC rule. A symbol with no sufficiently-lagged quarter gets NaN, never a
-    fabricated ratio. Never raises (CONSTRAINT #6).
+    fabricated value. Never raises (CONSTRAINT #6).
 
     Wall-clock budget: ``settings.FMP_MAX_SECONDS_PER_CYCLE`` bounds the
-    whole per-symbol loop (measured via ``time.monotonic()``, matching the
-    ``legacy/data/etf_holdings.py`` precedent). Once the budget is spent the loop
-    stops outright and every symbol not yet reached that cycle stays NaN --
-    an honest gap, never a fabricated value.
+    NETWORK FETCH loop only (measured via ``time.monotonic()``, matching the
+    ``legacy/data/etf_holdings.py`` precedent). Once it is spent the fetch loop
+    stops, but EVERY symbol is then filled from the store: a symbol the budget
+    did not reach keeps its stored value (an honest, if older, read) and is
+    NaN only when nothing usable is stored.
     """
     for col in _FMP_INSIDER_COLUMNS:
         dashboard_df[col] = float('nan')
@@ -3249,7 +3271,6 @@ def _apply_fmp_insider(dashboard_df: pd.DataFrame, deadline: Optional[float] = N
 
     try:
         import time as _time
-        from datetime import date as _date
 
         from data.fmp_feeds_market import fetch_insider_stats
         from data.historical_store import HistoricalStore
@@ -3262,37 +3283,30 @@ def _apply_fmp_insider(dashboard_df: pd.DataFrame, deadline: Optional[float] = N
             return
 
         store = HistoricalStore()
-        refresh_days = int(getattr(settings, "FMP_INSIDER_REFRESH_DAYS", 7) or 7)
-        min_lag_days = int(getattr(settings, "FMP_INSIDER_MIN_LAG_DAYS", 45) or 45)
+        # Floor of 1 day: 0 would refetch every tracked symbol every cycle
+        # (about 555 requests). None/invalid fall back to the 7-day default.
+        refresh_days = max(1, _int_setting("FMP_INSIDER_REFRESH_DAYS", 7))
+        min_lag_days = max(0, _int_setting("FMP_INSIDER_MIN_LAG_DAYS", 45))
         max_seconds = float(getattr(settings, "FMP_MAX_SECONDS_PER_CYCLE", 120.0) or 120.0)
-        # (month, day) of the last calendar day of each fiscal quarter --
-        # the causal anchor the minimum-lag filter measures from.
-        quarter_end = {1: (3, 31), 2: (6, 30), 3: (9, 30), 4: (12, 31)}
 
-        def _to_int(value: Any) -> Optional[int]:
-            if value is None:
-                return None
-            try:
-                return int(value)
-            except (TypeError, ValueError):
-                return None
-
-        as_of = _date.today()
         if deadline is None:
             deadline = _time.monotonic() + max_seconds
-        ratio_map: dict = {}
 
+        # ── Phase 1: budgeted network fetch ─────────────────────────────────
+        reached = 0
         for sym in symbols:
             if _time.monotonic() >= deadline:
                 logger.warning(
                     "FMP insider feed: wall-clock ceiling (%.0fs) reached "
-                    "after %d/%d symbols; remaining symbols stay NaN this "
-                    "cycle.", max_seconds, len(ratio_map), len(symbols),
+                    "after fetching %d/%d symbols; the rest are read from "
+                    "the stored archive without a refresh this cycle.",
+                    max_seconds, reached, len(symbols),
                 )
                 break
+            reached += 1
 
-            # ── Cadence gate (per symbol, in DAYS -- not the hour-based
-            # cadence the analyst/earnings feeds use) ──────────────────────
+            # Cadence gate (per symbol, in DAYS -- not the hour-based
+            # cadence the analyst/earnings feeds use).
             due = True
             try:
                 last_fetched_str = store.latest_insider_fetched_at(sym)
@@ -3310,52 +3324,62 @@ def _apply_fmp_insider(dashboard_df: pd.DataFrame, deadline: Optional[float] = N
                 except Exception:
                     due = True
 
-            if due:
-                fetched_rows = fetch_insider_stats(sym, strict=True)
-                if fetched_rows:
-                    store.upsert_insider_stats(fetched_rows)
-                elif fetched_rows is not None:
-                    # FMP answered and lists no insider quarters: persist the
-                    # no-data sentinel so the cadence gate evaluates as fresh
-                    # on subsequent cycles -- prevents endlessly re-fetching
-                    # symbols with no insider data.
-                    store.mark_insider_fetched(sym)
-                else:
-                    # The fetch FAILED (None: an outage, a 429, a rejected
-                    # key, an unreadable payload). Stamp nothing: a stamp
-                    # would claim "checked" for an unchecked symbol and
-                    # suppress retries for FMP_INSIDER_REFRESH_DAYS. Archived
-                    # rows are still read back below; the next cycle retries.
-                    logger.info(
-                        "FMP insider feed: fetch failed for %s; not stamped "
-                        "fetched (retried next cycle).", sym,
-                    )
-
-            # ── Read back the FULL archive and apply the minimum-lag filter
-            # ourselves -- get_insider_stats() deliberately does not, so the
-            # archive stays a complete, auditable record of what was
-            # fetched. Rows come back newest-quarter-first, so the first row
-            # whose quarter ended >= min_lag_days ago IS the most recent
-            # surviving quarter. ──────────────────────────────────────────
-            stored_rows = store.get_insider_stats(sym)
-            for row in stored_rows:
-                month_day = quarter_end.get(_to_int(row.get('quarter')))
-                year = _to_int(row.get('year'))
-                if month_day is None or year is None:
-                    continue
-                try:
-                    q_end = _date(year, month_day[0], month_day[1])
-                except (TypeError, ValueError):
-                    continue
-                if (as_of - q_end).days >= min_lag_days:
-                    ratio = row.get('acquired_disposed_ratio')
-                    ratio_map[sym] = float(ratio) if ratio is not None else float('nan')
-                    break
+            if not due:
+                continue
+            fetched_rows = fetch_insider_stats(sym, strict=True)
+            if fetched_rows:
+                store.upsert_insider_stats(fetched_rows)
+            elif fetched_rows is not None:
+                # FMP answered and lists no insider quarters: persist the
+                # no-data sentinel so the cadence gate evaluates as fresh
+                # on subsequent cycles -- prevents endlessly re-fetching
+                # symbols with no insider data.
+                store.mark_insider_fetched(sym)
             else:
-                ratio_map[sym] = float('nan')
+                # The fetch FAILED (None: an outage, a 429, a rejected
+                # key, an unreadable payload). Stamp nothing: a stamp
+                # would claim "checked" for an unchecked symbol and
+                # suppress retries for FMP_INSIDER_REFRESH_DAYS. Archived
+                # rows are still read back below; the next cycle retries.
+                logger.info(
+                    "FMP insider feed: fetch failed for %s; not stamped "
+                    "fetched (retried next cycle).", sym,
+                )
+
+        # ── Phase 2: read EVERY symbol back from the store (no budget; a
+        # local SQLite read). get_insider_stats(min_lag_days=...) returns real
+        # rows only, newest first, lag-filtered, so limit=1 IS the most recent
+        # usable quarter. ───────────────────────────────────────────────────
+        ratio_map: dict = {}
+        purchases_map: dict = {}
+        sales_map: dict = {}
+        for sym in symbols:
+            try:
+                usable = store.get_insider_stats(
+                    sym, limit=1, min_lag_days=min_lag_days,
+                )
+            except Exception:
+                usable = []
+            row = usable[0] if usable else None
+
+            def _num(key: str) -> float:
+                value = row.get(key) if row else None
+                if value is None:
+                    return float('nan')
+                try:
+                    out = float(value)
+                except (TypeError, ValueError):
+                    return float('nan')
+                return out if out == out and abs(out) != float('inf') else float('nan')
+
+            ratio_map[sym] = _num('acquired_disposed_ratio')
+            purchases_map[sym] = _num('total_purchases')
+            sales_map[sym] = _num('total_sales')
 
         _upper = dashboard_df['Symbol'].astype(str).str.upper().str.strip()
         dashboard_df['Insider_Buy_Sell_Ratio'] = _upper.map(ratio_map)
+        dashboard_df['Insider_Purchases_Q'] = _upper.map(purchases_map)
+        dashboard_df['Insider_Sales_Q'] = _upper.map(sales_map)
     except Exception as exc:
         logger.warning("FMP insider feed failed (non-fatal): %s", exc)
         for col in _FMP_INSIDER_COLUMNS:

@@ -2206,27 +2206,38 @@ class TestInsiderStats:
         db = str(tmp_path / "t.db")
         store = HistoricalStore(db_path=db)
         store.upsert_insider_stats([
-            {"symbol": "AAPL", "year": 2026, "quarter": 1, "acquired_transactions": 12},
+            {"symbol": "AAPL", "year": 2026, "quarter": 1, "acquired_transactions": 12,
+             "source": "fmp"},
         ])
         store.upsert_insider_stats([
-            {"symbol": "AAPL", "year": 2026, "quarter": 1, "acquired_transactions": 15},
+            {"symbol": "AAPL", "year": 2026, "quarter": 1, "acquired_transactions": 15,
+             "source": "fmp"},
         ])
         with sqlite3.connect(db) as conn:
             assert conn.execute("SELECT COUNT(*) FROM insider_stats").fetchone()[0] == 1
         assert store.get_insider_stats("AAPL")[0]["acquired_transactions"] == 15
 
-    def test_reader_does_not_apply_the_min_lag_filter_itself(self, tmp_path):
+    def test_reader_does_not_apply_the_min_lag_filter_unless_asked(self, tmp_path):
         """The minimum-lag filter is a consumer-side judgment call
-        (settings.FMP_INSIDER_MIN_LAG_DAYS). A storage helper that silently
-        dropped rows would make the archive un-auditable."""
+        (settings.FMP_INSIDER_MIN_LAG_DAYS): the reader applies it only when
+        ``min_lag_days`` is passed. A quarter that has ENDED is returned
+        without it; one still accruing (ending after today) never is."""
+        from datetime import date as _d
         store = HistoricalStore(db_path=str(tmp_path / "t.db"))
-        now = datetime.now(timezone.utc)
         store.upsert_insider_stats([
-            {"symbol": "AAPL", "year": now.year, "quarter": ((now.month - 1) // 3) + 1,
-             "acquired_transactions": 3},
+            {"symbol": "AAPL", "year": 2026, "quarter": 1,
+             "acquired_transactions": 3, "source": "fmp"},
+            {"symbol": "AAPL", "year": 2026, "quarter": 2,
+             "acquired_transactions": 4, "source": "fmp"},
         ])
-        # The current (still-accruing) quarter IS returned by the storage read.
-        assert len(store.get_insider_stats("AAPL")) == 1
+        as_of = _d(2026, 7, 10)  # Q2 ended 10 days ago, Q1 100 days ago
+        no_lag = store.get_insider_stats("AAPL", as_of=as_of)
+        assert [(r["year"], r["quarter"]) for r in no_lag] == [(2026, 2), (2026, 1)]
+        lagged = store.get_insider_stats("AAPL", as_of=as_of, min_lag_days=45)
+        assert [(r["year"], r["quarter"]) for r in lagged] == [(2026, 1)]
+        # The quarter still accruing (ends 2026-09-30) is not a real row yet.
+        early = store.get_insider_stats("AAPL", as_of=_d(2026, 5, 1))
+        assert [(r["year"], r["quarter"]) for r in early] == [(2026, 1)]
 
     def test_rows_without_a_pk_anchor_are_skipped(self, tmp_path):
         store = HistoricalStore(db_path=str(tmp_path / "t.db"))
