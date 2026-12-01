@@ -119,11 +119,14 @@ ANCHOR_STALE_ALERT_DAYS = 7
 #: Trailing window of the non-job daily-rate estimate.
 NON_JOB_AVERAGE_DAYS = 7
 #: Below this much ledger coverage the non-job rate is unknown (jobs refused).
-#: Six hours: the rate is the measured bytes divided by the covered span, and
-#: the daemon runs 04:00-20:00 ET only, so a span measured during the day
-#: over-states the 24-hour rate (conservative). It lets the first evening's
-#: bulk window open on the day the ledger is deployed (coordinator, 12-01).
+#: Under one day, the rate is measured over the daemon's active hours only
+#: (04:00-20:00 ET on weekdays, ``MIN_ACTIVE_RATE_HOURS`` of them at least) and
+#: scaled to its 16 active hours a day, so a span that is mostly night cannot
+#: under-state it (batch review 2026-12-01). It lets the first evening's bulk
+#: window open on the day the ledger is deployed (coordinator, 12-01).
 MIN_RATE_COVERAGE_DAYS = 0.25
+MIN_ACTIVE_RATE_HOURS = 6.0
+DAEMON_ACTIVE_HOURS_PER_DAY = float(DAYTIME_END_HOUR_ET - DAYTIME_START_HOUR_ET)
 #: Alert once per ET day when a boost ends within this many days.
 BOOST_END_ALERT_DAYS = 3
 #: Usage alerts / prune run at most this often per process.
@@ -350,6 +353,23 @@ def _et(ts: float) -> datetime:
     return datetime.fromtimestamp(ts, ET)
 
 
+def _active_hours(start: float, end: float) -> float:
+    """Hours of ``(start, end]`` inside the daemon's active window
+    (04:00-20:00 ET, Monday-Friday). DST-correct: each ET day is walked."""
+    if end <= start:
+        return 0.0
+    total = 0.0
+    day = _et(start).date()
+    last = _et(end).date()
+    while day <= last:
+        if day.weekday() < 5:
+            lo = datetime(day.year, day.month, day.day, DAYTIME_START_HOUR_ET, tzinfo=ET).timestamp()
+            hi = datetime(day.year, day.month, day.day, DAYTIME_END_HOUR_ET, tzinfo=ET).timestamp()
+            total += max(0.0, min(hi, end) - max(lo, start))
+        day += timedelta(days=1)
+    return total / 3600.0
+
+
 def _et_day_start(ts: float) -> float:
     d = _et(ts)
     return d.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
@@ -545,6 +565,7 @@ class UsageSnapshot:
     unreleased_bytes: int = 0
     used_bytes: Optional[int] = None
     used_reason: Optional[str] = None
+    pre_ledger_used_estimate_bytes: Optional[float] = None
     non_job_daily_bytes: Optional[float] = None
     rate_reason: Optional[str] = None
     headroom_bytes: Optional[float] = None
@@ -608,6 +629,7 @@ class UsageSnapshot:
                                     else round(self.ledger_covered_days, 2)),
             "used_mb": _mb(self.used_bytes),
             "used_reason": self.used_reason,
+            "pre_ledger_used_estimate_mb": _mb(self.pre_ledger_used_estimate_bytes),
             "used_share_of_limit": (None if self.used_bytes is None or self.limit_mb <= 0
                                     else round(self.used_bytes / (self.limit_mb * MB), 4)),
             "ledger_window_mb": _mb(self.ledger_window_bytes),
@@ -669,10 +691,32 @@ def _snapshot(conn: sqlite3.Connection, now: float) -> UsageSnapshot:
     if covered is None or covered < MIN_RATE_COVERAGE_DAYS:
         snap.rate_reason = (f"the ledger covers {0.0 if covered is None else round(covered, 2)} days; "
                             f"at least {MIN_RATE_COVERAGE_DAYS:g} day is needed to estimate the non-job rate")
+    elif covered < 1.0 and started is not None:
+        active = _active_hours(started, now)
+        if active < MIN_ACTIVE_RATE_HOURS:
+            snap.rate_reason = (f"the ledger covers {active:.1f} of the daemon's active hours (04:00-20:00 ET "
+                                f"weekdays); at least {MIN_ACTIVE_RATE_HOURS:g} are needed to estimate the "
+                                "non-job rate")
+        else:
+            non_job = _sum(conn, "job_id IS NULL AND ts > ?", (started,))
+            # ESTIMATE: scaled from the active hours seen to the daemon's 16 a day.
+            snap.non_job_daily_bytes = non_job / active * DAEMON_ACTIVE_HOURS_PER_DAY
     else:
         span = min(float(NON_JOB_AVERAGE_DAYS), covered)
         non_job = _sum(conn, "job_id IS NULL AND ts > ?", (now - span * 86400.0,))
         snap.non_job_daily_bytes = non_job / span
+    # ESTIMATE: an anchor taken before the ledger started leaves (as_of, start]
+    # unmetered; it is filled at the non-job rate (no bulk job ran unmetered).
+    # Unknown rate with such a gap leaves usage unknown (jobs refused).
+    if (snap.used_bytes is not None and snap.anchor_active and anchor is not None
+            and started is not None and started > anchor.as_of):
+        if snap.non_job_daily_bytes is None:
+            snap.used_bytes = None
+            snap.used_reason = ("the ledger started after the anchor and the non-job rate needed to fill "
+                                "that gap is unknown; re-anchor after the ledger started")
+        else:
+            snap.pre_ledger_used_estimate_bytes = snap.non_job_daily_bytes * (started - anchor.as_of) / 86400.0
+            snap.used_bytes += int(snap.pre_ledger_used_estimate_bytes)
     if snap.used_bytes is not None and snap.non_job_daily_bytes is not None:
         snap.headroom_bytes = (HEADROOM_FACTOR * snap.limit_mb * MB - snap.used_bytes
                                - FMP_WINDOW_DAYS * snap.non_job_daily_bytes)
@@ -691,9 +735,16 @@ def _snapshot(conn: sqlite3.Connection, now: float) -> UsageSnapshot:
         # estimate, not a measurement.
         gap = rate * max(0.0, (started - cut)) / 86400.0 if started is not None and started > cut else 0.0
         # The anchor counts only if part of it can still be inside the window at
-        # `until`; then in full (conservative: it may overlap ledger rows), never
-        # split by day (CONSTRAINT #4).
-        anchor_included = bool(anchor is not None and anchor.as_of + FMP_WINDOW_DAYS * 86400.0 > until)
+        # `until` AND the ledger does not already cover that window's start: a
+        # dashboard reading covers (as_of - 30d, as_of], and once the ledger runs
+        # from before `cut`, every byte of it still in the window at `until` is
+        # already a ledger row (batch review 2026-12-01; otherwise each weekly
+        # re-anchor in December would refuse every job until the boost ended).
+        # When it is counted, it is counted in full, never split by day
+        # (CONSTRAINT #4).
+        anchor_included = bool(anchor is not None
+                               and anchor.as_of + FMP_WINDOW_DAYS * 86400.0 > until
+                               and (started is None or started > cut))
         anchor_bytes = int(anchor.mb * MB) if (anchor_included and anchor is not None) else 0
         projected = ledger_after + snap.unreleased_bytes + future + gap + anchor_bytes
         snap.projected_at_until_bytes = projected
@@ -790,20 +841,26 @@ def local_cap_refusal(path: str) -> Optional[str]:
     return msg
 
 
-def quota_stop_active() -> bool:
-    """True while a recent FMP usage-limit refusal stops new jobs and job
-    requests (``FMP_COOLDOWN_SECONDS``). False when unreadable. Never raises."""
+def _quota_stop_state() -> Tuple[bool, bool]:
+    """``(active, readable)`` of the shared quota stop. Never raises."""
     if not meter_enabled():
-        return False
+        return False, True
     try:
         with contextlib.closing(_connect()) as conn:
             row = conn.execute("SELECT MAX(ts) FROM requests WHERE kind = 'http_quota'").fetchone()
         if not row or row[0] is None:
-            return False
+            return False, True
         cooldown = float(getattr(_settings(), "FMP_COOLDOWN_SECONDS", 300.0) or 0.0)
-        return _clock() < float(row[0]) + cooldown
+        return _clock() < float(row[0]) + cooldown, True
     except Exception:  # noqa: BLE001
-        return False
+        return False, False
+
+
+def quota_stop_active() -> bool:
+    """True while a recent FMP usage-limit refusal stops new jobs and job
+    requests (``FMP_COOLDOWN_SECONDS``). False when unreadable (callers that
+    must fail closed use :func:`_quota_stop_state`). Never raises."""
+    return _quota_stop_state()[0]
 
 
 def job_request_refusal(job: "Job") -> Optional[str]:
@@ -824,10 +881,20 @@ def _maybe_housekeep() -> None:
         if last is not None and now_m - last < HOUSEKEEPING_INTERVAL_SECONDS:
             return
         _PROC["housekeep_at"] = now_m
+
+    def _run() -> None:
+        try:
+            housekeep()
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("FMP usage housekeeping skipped: %s", exc)
+
+    # Off the request path (batch review 2026-12-01): the prune, the snapshot
+    # and a possible alert push must not delay the FMP response that triggered
+    # them. One run per process per interval, as before.
     try:
-        housekeep()
+        threading.Thread(target=_run, name="fmp-usage-housekeep", daemon=True).start()
     except Exception as exc:  # noqa: BLE001
-        logger.debug("FMP usage housekeeping skipped: %s", exc)
+        logger.debug("FMP usage housekeeping thread not started: %s", exc)
 
 
 def housekeep() -> List[str]:
@@ -942,7 +1009,11 @@ class Job:
         if self.used_bytes >= self.reserved_bytes:
             return (f"FMP job {self.job_id} ({self.name}) has used its {self.reserved_bytes / MB:.1f} MB "
                     "reservation")
-        if quota_stop_active():
+        active, readable = _quota_stop_state()
+        if not readable:
+            # Bulk work fails closed (only the daemon's non-job path fails open).
+            return "the FMP usage ledger could not be read to check the shared quota stop"
+        if active:
             return "FMP answered with a usage-limit refusal recently; job requests are stopped"
         return None
 
@@ -964,6 +1035,18 @@ class Job:
         try:
             with contextlib.closing(_connect(ADMISSION_BUSY_TIMEOUT_SECONDS)) as conn:
                 settled = _job_settled(conn, self.job_id)
+                missing = self.used_bytes - settled
+                if missing > 0:
+                    # Rows record() could not write (busy ledger) would vanish from
+                    # every usage sum once the reservation closes: book them as one
+                    # reconciliation row (batch review 2026-12-01).
+                    conn.execute(
+                        "INSERT INTO requests(ts, pid, label, job_id, path, bytes, content_length, status, kind) "
+                        "VALUES (?, ?, ?, ?, 'job-reconcile', ?, NULL, NULL, 'reconcile')",
+                        (_clock(), os.getpid(), process_label(), self.job_id, int(missing)))
+                    logger.warning("FMP job %s: %.1f MB of dropped ledger rows booked at close.",
+                                   self.job_id, missing / MB)
+                    settled += int(missing)
                 conn.execute("UPDATE jobs SET closed = ?, settled_bytes = ? WHERE job_id = ? AND closed IS NULL",
                              (_clock(), settled, self.job_id))
                 with contextlib.suppress(Exception):

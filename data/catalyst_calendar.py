@@ -323,6 +323,11 @@ def macro_leg(today: date, end: date, *, countries: Optional[Sequence[str]] = DE
     unclassified.sort(key=lambda e: (e["date"], e["datetime_raw"], e["event"]))
     partial = bool(unclassified)
     notes = ["event times are FMP's raw strings; their timezone is not verified"]
+    if country is not None:
+        # FMP applied the country filter, so rows with no country may never
+        # come back: n_without_country is then a lower bound (CONSTRAINT #4).
+        notes.append(f"FMP filtered rows to country={country} server-side, so rows with no "
+                     "country may not have been returned; n_without_country is a lower bound")
     if partial:
         notes.insert(0, f"PARTIAL: {len(unclassified)} in-window row(s) could not be classified "
                         "(see 'unclassified'); the high-impact list may be incomplete, so no events "

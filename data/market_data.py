@@ -1020,6 +1020,19 @@ def reset_fmp_bars_adjustment_warning() -> None:
 _FMP_LAZY_INIT_LOCK = threading.Lock()
 
 
+def _et_after_bar_cutoff() -> bool:
+    """True once today's daily bar is final (``historical_store``'s 16:30 ET
+    cutoff), through the same clock seam as :func:`_et_today`. False when the
+    clock cannot be read (the cache then refreshes at the cutoff anyway)."""
+    try:
+        from data import historical_store as _hs
+
+        now = _hs._now_et()
+        return (now.hour, now.minute) >= tuple(_hs._BAR_FINAL_CUTOFF_ET)
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def _et_today() -> date:
     """Today's US/Eastern date through the bars store's clock seam
     (``data.historical_store._now_et``), so FMPProvider's windows and the beta
@@ -1035,12 +1048,14 @@ def _et_today() -> date:
         return datetime.now(ZoneInfo("America/New_York")).date()
 
 
-# Per-symbol beta for the current ET date: ``{(SYMBOL, et_date): beta}``.
-# FMP beta costs two ~806-day EOD windows (~550 rows) per fundamentals miss,
-# every 2.5-5 h (FMP API usage guide M3), and a daily-bar beta cannot change
-# within an ET day. Only a finite beta is cached (a NaN from an outage is
+# Per-symbol beta for the current ET date and session state:
+# ``{(SYMBOL, et_date, after_close): beta}``. FMP beta costs two ~806-day EOD
+# windows (~550 rows) per fundamentals miss, every 2.5-5 h (FMP API usage guide
+# M3). Before the bar-finality cutoff (16:30 ET) the window ends in today's
+# unfinished bar, so a beta cached then is reused only until the cutoff and
+# recomputed once with the final bar (batch review 2026-12-01). Only a finite beta is cached (a NaN from an outage is
 # retried); entries of earlier dates are dropped on write.
-_BETA_DAY_CACHE: Dict[Tuple[str, date], float] = {}
+_BETA_DAY_CACHE: Dict[Tuple[str, date, bool], float] = {}
 _BETA_DAY_CACHE_LOCK = threading.Lock()
 
 
@@ -1640,7 +1655,7 @@ class FMPProvider(MarketDataProvider):
         Cached per symbol per ET date (``_BETA_DAY_CACHE``): a finite beta is
         reused for the rest of the ET day instead of re-reading two EOD
         windows on every fundamentals refresh."""
-        key = (str(symbol).upper(), _et_today())
+        key = (str(symbol).upper(), _et_today(), _et_after_bar_cutoff())
         with _BETA_DAY_CACHE_LOCK:
             cached = _BETA_DAY_CACHE.get(key)
         if cached is not None:

@@ -661,8 +661,10 @@ them.
 refetch_allowance_mb=300, force=False) -> Job` (estimates in bytes, `{symbol: bytes}` or `[(symbol, bytes)]`
 in processing order) runs in one `BEGIN IMMEDIATE` transaction and admits the **largest prefix** whose
 estimate plus the allowance fits under every term:
-- `0.9 x limit_in_force - used - 30 x (trailing-7-day non-job daily average)`; the average needs at least one
-  day of ledger (before that the rate is unknown and jobs are refused);
+- `0.9 x limit_in_force - used - 30 x (trailing-7-day non-job daily average)`; under one day of ledger the
+  rate is measured over the daemon's active hours only (04:00-20:00 ET weekdays, at least 6 of them) and scaled
+  to its 16 a day, an estimate (before that the rate is unknown and jobs are refused). An anchor taken before
+  the ledger started has its unmetered gap filled at that rate (`pre_ledger_used_estimate_mb`);
 - while a boost is active, `0.9 x base - projected_at_until` (below);
 - bulk bytes this bulk day (noon ET to noon ET, so one evening + night is one day) + the prefix
   <= `FMP_BULK_DAILY_BUDGET_MB`, and the trailing 7 days <= `FMP_BULK_WEEKLY_BUDGET_MB`.
@@ -699,9 +701,14 @@ window for 30 days, anything downloaded after `until - 30d` is still counted on 
 so while a boost is active admission also requires
 `projected_at_until = ledger bytes after (until - 30d) + unreleased reservations + non-job rate x days to until
 + non-job rate x the pre-ledger gap (until - 30d, ledger start] [an estimate: no bulk job ran before 2a]
-+ the anchor, only if anchor.as_of + 30d > until (then in full)` to stay under `0.9 x base`. Once `now` >=
++ the anchor, only if anchor.as_of + 30d > until AND the ledger started after until - 30d (then in full)`
+to stay under `0.9 x base`. Once the ledger covers `until - 30d`, every byte still in FMP's window at `until`
+is already a ledger row, so a weekly re-anchor in December does not count twice (batch review 2026-12-01). Once `now` >=
 until only the base term applies; nothing needs editing. Status shows base, boost, until and days left, and a
-once-per-ET-day alert fires when the boost ends within 3 days. Operator values (2026-12-01): boost bought the
+once-per-ET-day alert fires when the boost ends within 3 days. A closing job books any bytes whose ledger
+row was dropped (busy ledger) as one `reconcile` row; a job's requests stop when the ledger cannot be read to
+check the shared quota stop (fail closed), while the daemon's non-job path fails open. Housekeeping (prune,
+alerts) runs on a background thread, off the request path. Operator values (2026-12-01): boost bought the
 morning of 12-01, `FMP_PLAN_BOOST_MB=20000`, `FMP_PLAN_BOOST_UNTIL=2027-01-01T00:00-05:00` (deliberately a
 few hours early); the 20,720 MB anchor of 2026-12-01T10:15-05:00 ages out at 12-31 10:15 ET, before until,
 so the projection leaves it out.

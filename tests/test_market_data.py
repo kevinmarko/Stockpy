@@ -3106,6 +3106,32 @@ class TestFMPBetaDayCacheAndEtClock:
         assert len(calls) == 2
         assert all(k[1] == date(2026, 12, 2) for k in md._BETA_DAY_CACHE)  # old day dropped
 
+    def test_a_beta_cached_before_the_close_is_recomputed_once_the_bar_is_final(self, monkeypatch):
+        """Batch review 2026-12-01: a mid-session beta includes today's
+        unfinished bar, so it is reused only until the 16:30 ET cutoff."""
+        import data.market_data as md
+
+        monkeypatch.setattr(md, "_et_today", lambda: date(2026, 12, 1))
+        state = {"after": False}
+        monkeypatch.setattr(md, "_et_after_bar_cutoff", lambda: state["after"])
+        provider, calls = self._provider(monkeypatch, [1.2, 1.25])
+        assert provider._compute_beta("AAPL") == pytest.approx(1.2)
+        assert provider._compute_beta("AAPL") == pytest.approx(1.2)
+        state["after"] = True
+        assert provider._compute_beta("AAPL") == pytest.approx(1.25)
+        assert provider._compute_beta("AAPL") == pytest.approx(1.25)
+        assert len(calls) == 2
+
+    def test_after_bar_cutoff_reads_the_store_clock(self, monkeypatch):
+        import data.historical_store as hs
+        import data.market_data as md
+
+        et = hs._SENTIMENT_ET
+        monkeypatch.setattr(hs, "_now_et", lambda: datetime(2026, 12, 1, 16, 29, tzinfo=et))
+        assert md._et_after_bar_cutoff() is False
+        monkeypatch.setattr(hs, "_now_et", lambda: datetime(2026, 12, 1, 16, 30, tzinfo=et))
+        assert md._et_after_bar_cutoff() is True
+
     def test_a_nan_beta_is_not_cached(self, monkeypatch):
         import data.market_data as md
 

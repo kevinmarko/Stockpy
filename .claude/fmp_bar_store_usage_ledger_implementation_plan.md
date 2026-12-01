@@ -1,5 +1,14 @@
 # Revised PR 2: one FMP bar store for bulk work, a byte ledger with job admission, and FMP client fixes
 
+> **Revision 3b, 2026-12-01 (binding; supersedes D1 and every "set `FMP_PLAN_30D_LIMIT_MB=40000`" step below).**
+> The boost lasts one month (bought 2026-12-01). `FMP_PLAN_30D_LIMIT_MB` stays the base plan (20000) and is never
+> edited for a boost. The operator sets `FMP_PLAN_BOOST_MB=20000` and `FMP_PLAN_BOOST_UNTIL=2027-01-01T00:00-05:00`.
+> `limit_mb()` drops back to the base on its own. While the boost is active, admission also requires that the window
+> projected to the boost's end fit 0.9 × the base, so December's downloads still fit once it ends.
+> The batch review (2026-12-01) found that projection counted every weekly re-anchor in full. The anchor now counts there
+> only when the ledger does not cover the projected window's start. The non-job rate needs 6 active daemon hours
+> (04:00-20:00 ET weekdays), not a full day. See RUNBOOK §3.34 and `.claude/fmp_pr2a_usage_ledger_walkthrough.md`.
+
 **Revision 3, 2026-12-01.** This revision folds in Fable's review of revision 2
 (`fmp_pr2_plan_fable_review.md`) and replaces revision 2 in full. Earlier inputs:
 `fmp_bar_store_fable_advice.md`, `fmp_api_usage_reference.md` (the "guide") and `fmp_usage_plan.md`.

@@ -581,19 +581,71 @@ def test_nothing_is_written_under_the_real_local_data_root(meter):
 
 
 class TestRateCoverage:
-    """The non-job rate needs MIN_RATE_COVERAGE_DAYS (6 h) of ledger."""
+    """Under one day, the non-job rate is measured over the daemon's active
+    hours only (04:00-20:00 ET weekdays, at least 6) and scaled to 16 a day."""
 
-    def test_short_ledger_refuses_then_admits_after_six_hours(self, meter):
-        _ready(meter, anchor_mb=1000.0, started_days_ago=0.2)
-        job = fmp_usage.admit("cov", [("AAA", 1 * fmp_usage.MB)])
+    def test_active_hours_skip_nights_and_weekends(self):
+        a = _ts("2026-12-01T18:00:00-05:00")  # Tue
+        assert fmp_usage._active_hours(a, _ts("2026-12-02T06:00:00-05:00")) == pytest.approx(4.0)
+        sat = _ts("2026-12-05T08:00:00-05:00")
+        assert fmp_usage._active_hours(sat, sat + 10 * 3600) == 0.0
+
+    def test_short_or_night_ledger_refuses_then_admits_after_six_active_hours(self, meter):
+        meter.set("2026-12-01T20:30:00-05:00")  # Tue evening: inside bulk hours
+        _ready(meter, anchor_mb=1000.0, started_days_ago=0.2)  # ~4.8 h, 4.3 of them active
+        job = fmp_usage.admit("cov", [("AAA", 1 * MB)])
         assert job.refused and "non-job rate unknown" in (job.reason or "")
-        _set_started(meter.now - 0.3 * DAY)
-        _row(meter.now - 0.1 * DAY, 30 * fmp_usage.MB)
-        job = fmp_usage.admit("cov", [("AAA", 1 * fmp_usage.MB)])
+        _set_started(_ts("2026-12-01T10:00:00-05:00"))  # 10 active hours
+        _row(_ts("2026-12-01T12:00:00-05:00"), 30 * MB)
+        job = fmp_usage.admit("cov", [("AAA", 1 * MB)])
         try:
             assert job.complete
-            snap = fmp_usage.usage_snapshot()
-            # 30 MB over 0.3 days, extrapolated to 100 MB/day (an over-estimate)
-            assert snap.non_job_daily_bytes == pytest.approx(100 * fmp_usage.MB)
+            # 30 MB over 10 active hours, scaled to 16 a day = 48 MB/day (an estimate)
+            assert fmp_usage.usage_snapshot().non_job_daily_bytes == pytest.approx(48 * MB)
+        finally:
+            job.close()
+
+
+class TestReviewFixes:
+    """Batch review 2026-12-01."""
+
+    def test_weekly_reanchor_in_december_does_not_refuse_every_job(self, boost):
+        boost.set("2026-12-08T21:00:00-05:00")
+        _set_started(_ts("2026-12-01T10:00:00-05:00"))  # the ledger predates until - 30d
+        fmp_usage.record_anchor(25000, "2026-12-08T10:00-05:00", "FMP dashboard, weekly")
+        snap = fmp_usage.usage_snapshot()
+        assert snap.projection["anchor_included"] is False
+        job = fmp_usage.admit("t", {"A": 500 * MB}, refetch_allowance_mb=0)
+        try:
+            assert job.complete
+        finally:
+            job.close()
+
+    def test_close_books_bytes_of_dropped_ledger_rows(self, meter):
+        _ready(meter, anchor_mb=0.0)
+        job = fmp_usage.admit("t", {"A": 50 * MB}, refetch_allowance_mb=0)
+        assert job.complete
+        _row(meter.now, 10 * MB, job_id=job.job_id, path="historical-price-eod/dividend-adjusted")
+        job._add(10 * MB)
+        job._add(5 * MB)  # this row's ledger write was dropped
+        job.close()
+        with contextlib.closing(_conn()) as c:
+            total = c.execute("SELECT SUM(bytes) FROM requests WHERE job_id = ?", (job.job_id,)).fetchone()[0]
+            kinds = {r[0] for r in c.execute("SELECT kind FROM requests WHERE job_id = ?", (job.job_id,))}
+        assert total == 15 * MB and "reconcile" in kinds
+
+    def test_job_requests_fail_closed_when_the_quota_state_is_unreadable(self, meter, monkeypatch):
+        _ready(meter, anchor_mb=0.0)
+        job = fmp_usage.admit("t", {"A": 50 * MB}, refetch_allowance_mb=0)
+        try:
+            assert job.request_refusal() is None
+
+            def boom(*a, **k):
+                raise sqlite3.OperationalError("database is locked")
+
+            with monkeypatch.context() as m:
+                m.setattr(fmp_usage, "_connect", boom)
+                assert "could not be read" in (job.request_refusal() or "")
+                assert fmp_usage.quota_stop_active() is False  # the non-job path still fails open
         finally:
             job.close()
