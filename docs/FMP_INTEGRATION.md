@@ -902,3 +902,37 @@ ET session and is unchanged.
 
 Expected after deploy (to be measured from the ledger over two warm cycles, not yet measured): news from
 ~100-160 MB a day to single-digit MB, earnings roughly a tenth, dividends under 1 MB a day.
+
+## 16. Fetch only what changes: no re-downloads of stored bar history (2026-12-01, PR 4)
+
+Plan `.claude/fmp_pr4_bars_no_refetch_implementation_plan.md`, walkthrough
+`.claude/fmp_pr4_bars_no_refetch_walkthrough.md`. Operator principle: once history is stored, ask FMP only
+for what changed. Measured before this PR, per hourly daemon cycle: `historical-chart/1hour` 30 calls /
+0.56 MB and daily EOD 19 calls / 1.28 MB (~68 KB a call: wide windows, not ~1-2 KB top-ups).
+
+| Path | Before | Now |
+|------|--------|-----|
+| Closed trades' hourly MFE/MAE (`EvaluationEngine._maybe_fetch_intraday_hold_period`, `EXCURSION_INTRADAY_ENABLED`) | trailing 30 days of 1h bars per symbol, every cycle | the hold's bars fetched once (entry..today) and kept per trade (`data/hold_window_bars.py`, `LOCAL_DATA_ROOT/cache/hold_window_bars_1h/`), stored only once the exit's session is final; an entry older than `FMP_HOURLY_HISTORY_DAYS` (30) with nothing stored uses daily bars and asks nothing; a failed fetch waits for the next ET day |
+| Beta (`FMPProvider._compute_beta`) | two ~806-calendar-day EOD windows per fundamentals miss (the stored-bar leg needed history back to the window start, never true at `BARS_BACKFILL_DAYS=400`) | stored dividend-adjusted closes once >= 252 returns are stored (`_BETA_MIN_STORED_OBS`); the network leg only for symbols the store does not hold, still day-cached |
+| Readonly `HistoricalStore.get_bars` (API and pilots readers) | the whole lookback on every read once a session elapsed, asked as a BAR count equal to the calendar days (~1.45x too wide) | stored rows + only the top-up window (the write path's request), one per-symbol 55-minute cache (`_READONLY_TAIL_CACHE`) invalidated by a daemon top-up; a whole-window fetch (cold symbol, drifted/substituted/non-primary tail) asks `_bar_count_for_calendar_window(lookback)` bars |
+| Unstored fallback frames (`_serve_substituted_bars`, `_serve_unstored_fallback`) | the whole window re-requested per affected symbol every 55 minutes | one kept frame per symbol (24 h); a same-vendor top-up that agrees on the common dates is spliced on; anything else re-requests the window |
+| Forward-test SPY (`execution/forward_test_sleeves.py::_default_fetch`) | ~1,200 bars once per session per process (lost on restart) | `eod_bar_store.daemon_read`: offline read of the bar store, else one forced single-symbol top-up job; the provider only when the store cannot serve 760 bars |
+| Dual-momentum VEU/BIL (`allocators/dual_momentum.py::_provider_daily_bars`) | ~432 days per proxy every cycle, uncached | `daemon_read` first; the provider fallback memoised per ET day |
+| `scripts/train_meta_labelers.py`, `scripts/train_lgbm.py` | 10 years (meta-labelers) / 504 bars (LGBM) per symbol per run, no admission | one admitted bar store job (`load_frames`), `--force` outside bulk hours, exit 75 on refusal; `scripts/retrain_models.py` (monthly, 04:00) forces |
+| `key-metrics-ttm`, `ratios-ttm` | every fundamentals miss (2.5-5 h) | the static cache (`FUNDAMENTALS_STATIC_TTL_SECONDS`, 24 h); a cached `ratios-ttm` carries the quote price it was fetched with and its P/E, P/B and dividend yield are rescaled to the fresh quote (dropped, never day-old, when that is impossible); an unstamped payload is not cached |
+
+`daemon_read(name, symbol, start, end)` forces only the bulk-hours rule: the ledger still admits the job
+against the budget, and a refusal (for example usage unknown before the first anchor) is latched per
+`(name, symbol)` for the ET day, the caller then using its old provider path.
+
+**Ledger attribution.** Each `requests` row now carries nullable `symbol`, `from_date`, `to_date` (the
+request's own parameters) and `caller` (`module:function` of the first non-plumbing frame,
+`fmp_usage.caller_label`). The columns are added in place on the first connection per process
+(`ALTER TABLE ... ADD COLUMN`, safe on the live ledger); older rows read NULL. A ledger error still never
+fails a request. Example: `SELECT caller, symbol, from_date, to_date, bytes FROM requests WHERE path LIKE
+'historical-price-eod/%' ORDER BY ts DESC LIMIT 50` tells a top-up from a wide pull.
+
+Findings that were checked and needed no change: `evaluate_portfolio` gets the cycle's store-backed bars
+dict in the daemon (and one stored frame in the retrospective composer), so its `fetch_technical_raw`
+branch is not taken; `scripts/backfill_edgar_fundamentals.py` reads a write-mode store, which tops up only
+(a lookback longer than the stored history serves what is stored, it never re-fetches the window).

@@ -133,7 +133,23 @@ hours (20:00-04:00 ET weekdays, any time weekends, or forced). `Job` is passed a
 reader. `record_anchor` stores an FMP-dashboard reading. Read surfaces: `python -m data.fmp_usage` and
 `observability/data_health.py` (`feeds.fmp.usage`). Refusal causes `not_admitted`, `local_cap` and the client's
 measured `not_in_plan` table are not outage causes. Full reference: `docs/FMP_INTEGRATION.md` §13; playbook
-`docs/RUNBOOK.md` §3.34.
+`docs/RUNBOOK.md` §3.34. FMP PR 4 adds nullable `symbol`, `from_date`, `to_date` and `caller` columns to
+`requests` (migrated in place on first connection; `caller_label()` names the first non-plumbing frame).
+
+### Fetch only what changes (2026-12-01, FMP PR 4)
+
+- **`data/hold_window_bars.py`** — closed trades' hourly hold-window bars, one JSON per
+  `(symbol, entry_ts, exit_ts)` under `LOCAL_DATA_ROOT/cache/hold_window_bars_1h/`, written once the exit's
+  session is final; a per-day fetch-failure latch. Used by `EvaluationEngine._maybe_fetch_intraday_hold_period`.
+  `FMPProvider.get_intraday_bars(..., "1h")` now honours `lookback_days` (capped at `FMP_HOURLY_HISTORY_DAYS`).
+- **Readonly `HistoricalStore`** — `_serve_readonly_with_tail`: stored rows + the top-up window only, one
+  per-symbol cache (`_READONLY_TAIL_CACHE`, 55 min, keyed to the DB's last bar); whole-window fetches ask
+  `_bar_count_for_calendar_window(lookback)` bars (the calendar-days-as-bars unit bug is fixed on every
+  live-fetch fallback). `_FALLBACK_FRAME_CACHE` is one entry per symbol, kept 24 h for
+  `_splice_same_vendor_tail`.
+- **`eod_bar_store.daemon_read`** — the forward-test SPY and the dual-momentum proxies read the FMP bar store
+  (offline once covered; else one forced single-symbol job; refusals latched per ET day). The meta-labeler and
+  LGBM trainers read it through an admitted `load_frames` job. Reference: `docs/FMP_INTEGRATION.md` §16.
 
 ### FMP news store, stored earnings dates, dividends TTL: `data/fmp_news_store.py` (2026-12-01, PR 3)
 
@@ -226,8 +242,15 @@ never `last_price`.
   `FMP_DIVIDENDS_STATIC_TTL_SECONDS` (7 days). A cached profile never supplies price; market cap comes
   from the fresh quote.
 - **Beta** (`FMPProvider._compute_beta`) reads symbol and SPY daily closes from `HistoricalStore` when the
-  stored series covers the beta window (see `_stored_daily_returns` for the coverage, staleness and gap
-  rules; only under `FMP_BARS_ADJUSTMENT="dividend-adjusted"`), else fetches as before. Missing → NaN.
+  store holds at least `_BETA_MIN_STORED_OBS` (252) returns inside the ~806-calendar-day beta window (FMP
+  PR 4: it no longer has to reach the window start, so at `BARS_BACKFILL_DAYS=400` beta is measured over the
+  stored span instead of two FMP downloads per fundamentals miss); closes dated after today (ET) are never
+  read; staleness and gap rules in `_stored_daily_returns`; only under
+  `FMP_BARS_ADJUSTMENT="dividend-adjusted"`. Fewer stored returns: the network leg as before. Missing → NaN.
+- **TTM fundamentals** (FMP PR 4): `key-metrics-ttm` and `ratios-ttm` share the static cache. A cached
+  `ratios-ttm` row carries the quote price it was fetched with (`_QUOTE_PRICE_STAMP`); its P/E, P/B and
+  dividend yield are rescaled to the fresh quote (`FMPProvider._refresh_cached_ratios`) or dropped. The
+  outage rule below treats a cached TTM payload as not fresh.
 - **API bar cache** (`shared/api_bar_cache.py`, API processes only, not the daemon path): per-(symbol,
   lookback, ET date) frames for `API_BAR_CACHE_TTL_SECONDS`, single-flight, copies in and out; never
   caches empty, stale (`STALE_BARS_ATTR`) or partial (`PARTIAL_BAR_ATTR`) frames. `invalidate_symbol()` is

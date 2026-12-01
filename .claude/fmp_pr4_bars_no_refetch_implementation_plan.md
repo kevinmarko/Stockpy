@@ -126,7 +126,11 @@ Line numbers below are on this branch (PR 2b), which is ~13 lines off origin/mai
   `NotAdmitted` (exit 75) on a whole refusal, `PartialAdmission` on a prefix, as the forecast backfill
   does. New `--force` flag. A symbol the store has no bars for keeps the existing per-symbol synthetic
   fallback (unchanged; flagged as an open question). Added to the single-store guard's `JOB_RUNNERS`.
-* `ml/training_data.py`: no change (finding wrong, above).
+* `ml/training_data.py`: **amended during the build**: the finding is partly right. Its own store path
+  is fine, but its `data_engine` path calls the uncached `DataEngine.fetch_technical_raw` (504 bars per
+  ticker from FMP), which `scripts/train_lgbm.py` passes. Fix: `train_lgbm._StoreBarsDataEngine` (one
+  admitted `load_frames` job, same window), `--force`, exit 75; `_bars_for_universe` re-raises a refusal;
+  `scripts/retrain_models.py` forces both trainers (its launchd run is at 04:00 local).
 
 ## Defaults changed (for the PR)
 * Beta: stored-close window (<= `BETA_LOOKBACK_DAYS` returns, >= 252) instead of a ~806-calendar-day

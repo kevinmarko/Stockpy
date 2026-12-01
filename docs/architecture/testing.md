@@ -285,3 +285,17 @@
 | `tests/_eod_bar_store_fakes.py` | the fake FMP (`FakeVendor`) and fake PR 2a ledger (`FakeUsage`) |
 | `tests/test_edgar_no_refetch_cache.py` | EDGAR no-refetch caching (2026-12-01): counting fakes prove a second companyfacts run makes zero downloads with no newer filing and one with a newer filing, the 30-day safety maximum, marker-unavailable/absent fallbacks, bit-identical ratios from a cached payload, `fetch_sneqr_quality_facts` equal to the math on the untrimmed payload, one CIK-map download across `get_cik` and `EdgarSource`, one submissions download per interval shared by `EdgarSource` and the filing check, and the weekly backfill's skip, widened-`--since`, `--recompute` and unreadable-marker cases |
 | `tests/test_fred_incremental_macro_history.py` | incremental FRED macro top-up through the real `DataEngine` and `HistoricalStore` with a fake FRED honouring `observation_start`: one explicit start, revised overlap values replacing stored ones, no gap, no stored real value nulled outside the window, full pulls for a missing series / a stale oldest row, engines without the parameter, readonly guard and optional series unchanged |
+
+FMP PR 4 (fetch only what changes, 2026-12-01; every file proves a second run asks FMP nothing, or only a tail,
+with a counting fake):
+
+| File | Covers |
+|---|---|
+| `tests/test_fmp_pr4_ledger_attribution.py` | ledger rows carry `symbol` / `from_date` / `to_date` / `caller`; in-place migration of an old-schema ledger; a ledger error never fails a request; bounded values |
+| `tests/test_fmp_pr4_ttm_static_cache.py` | `key-metrics-ttm` / `ratios-ttm` on the 24 h static cache; cached P/E, P/B, yield rescaled to the fresh quote or dropped; unstamped ratios not cached; the quote-down outage rule |
+| `tests/test_fmp_pr4_hold_window_bars.py` | closed trades' hourly bars fetched once and kept; unfinished holds not stored; entries older than 30 days never requested; per-day failure latch; `FMPProvider` 1h window honours `lookback_days` |
+| `tests/test_fmp_pr4_readonly_tail.py` | readonly store asks only the tail and caches per symbol (55 min, invalidated by a daemon top-up); drifted tail and cold symbol fetch the whole window as a BAR count; fallback frames spliced with a same-vendor top-up, re-requested on a rescale |
+| `tests/test_fmp_pr4_daemon_history_reads.py` | `eod_bar_store.daemon_read` (offline second read, tail top-up, clamp to the last final bar, refusal latch, store off); forward-test SPY and dual-momentum wiring; the meta-labeler and LGBM trainers' admitted jobs and exit 75 |
+
+Stored-bar beta (>= 252 stored returns, no network; < 252 the network leg; a lookahead perturbation test with a
+future-dated stored row) is in `tests/test_fundamentals_bottlenecks_2026_11_24.py::TestStoredBarBeta`.
