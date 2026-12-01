@@ -1292,3 +1292,26 @@ refresh), so the window restarts from each refresh and survives a restart.
 Consumers of today's bar see a close up to 3 hours old intraday (it was up to 1 hour); the final bar after 16:30 ET is
 unchanged. Tests: `tests/test_spread_refresh_intraday_bar_refresh.py`.
 
+## 23. Advisory live quotes only for symbols we might trade (2026-12-01)
+
+The advisory step called `/quote` for every universe symbol each cycle (about 146 of ~300 `/quote` calls per hourly
+cycle on a ~235-symbol universe; FMP has no multi-symbol quote on this plan). With
+`ADVISORY_LIVE_QUOTE_CANDIDATES_ONLY` (default on) it quotes only held symbols, symbols the pipeline marks
+actionable this cycle, symbols the advisory rated non-HOLD last cycle and symbols in `execution_queue.json`. Every
+other symbol is priced from the newest stored bar close and labelled `price_source="bar_close"` with the bar's date.
+
+| Case | Behaviour |
+|---|---|
+| Symbol in the live set | live quote, `price_source="live_quote"` (unchanged) |
+| Symbol outside the set, stored close usable | no `/quote`, `price_source="bar_close"` |
+| Outside the set, no usable close (missing, NaN, <= 0) | live quote after all |
+| Any set input unreadable (no snapshot, bad Agentic file, missing/stale/corrupt last-cycle or queue file) | one WARNING, live quote for everyone |
+| Live quote fails, bar close used | `price_source="bar_close"`, PARTIAL (`quote_unavailable`) as before |
+| `ADVISORY_LIVE_QUOTE_CANDIDATES_ONLY=false` | every symbol quoted, as before |
+
+**Staleness.** Intraday the stored close can be up to `BARS_INTRADAY_REFRESH_MINUTES` old (section 16), so a
+`bar_close` price is the last stored bar, not the market now. Scores do not depend on the label; an advisory-only
+candidate (a BUY/SELL from a bar-priced symbol) enters the last-cycle set and is quoted live from the next cycle.
+The Robinhood trader prices from a live Robinhood quote, so the queue carries `context.price_source` only as
+information. Not changed: `data_engine:_fetch_one` fundamentals quotes, `pilots.price_provider` position marks.
+Tests: `tests/test_advisory_quotes_candidates_only.py`.

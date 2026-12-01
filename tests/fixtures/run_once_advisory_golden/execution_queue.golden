@@ -71,7 +71,9 @@
         "sector": "Consumer Defensive",
         "sizing_binding_constraint": null,
         "regime": "RISK ON",
-        "news_sentiment": null
+        "news_sentiment": null,
+        "price_source": "live_quote",
+        "price_as_of": null
       },
       "exit_kind": "full"
     },
@@ -132,7 +134,9 @@
         "sector": "Technology",
         "sizing_binding_constraint": "cold_start_kelly_cap",
         "regime": "RISK ON",
-        "news_sentiment": null
+        "news_sentiment": null,
+        "price_source": "live_quote",
+        "price_as_of": null
       }
     },
     {
@@ -190,7 +194,9 @@
         "sector": "Energy",
         "sizing_binding_constraint": "cold_start_kelly_cap",
         "regime": "RISK ON",
-        "news_sentiment": null
+        "news_sentiment": null,
+        "price_source": "live_quote",
+        "price_as_of": null
       }
     }
   ],

@@ -4998,6 +4998,28 @@ class AdvisoryOverlayStep(PipelineStep):
             return
         ctx.context_extras["advisory_overlay_ok"] = True
 
+    @staticmethod
+    def _save_last_cycle_candidates(ctx: RunContext, symbols, recommendations, results_by_symbol) -> None:
+        """Persist this cycle's non-HOLD advisory symbols so an advisory-only candidate gets a
+        live quote from the next cycle on. A symbol whose evaluation failed keeps its previous
+        membership. Skipped on a synthetic or abandoned cycle. Never raises."""
+        try:
+            from pipeline.advisory_quote_set import read_last_cycle_candidates, save_last_cycle_candidates
+
+            if not should_persist(ctx):
+                return
+            actionable = {r.symbol.upper() for r in recommendations if str(r.action).upper() != "HOLD"}
+            failed = {s_.upper() for s_ in symbols if results_by_symbol.get(s_, ("", None))[0] == "err"}
+            if failed:
+                try:
+                    actionable |= failed & (read_last_cycle_candidates(settings.OUTPUT_DIR) or set())
+                except Exception:  # noqa: BLE001 -- nothing to carry over
+                    pass
+            if should_persist(ctx):  # re-check at write time
+                save_last_cycle_candidates(settings.OUTPUT_DIR, actionable)
+        except Exception as exc:  # noqa: BLE001
+            telemetry.warning("Advisory: could not save the last-cycle candidate set (non-critical): %s", exc)
+
     def _evaluate(self, ctx: RunContext, reuse_pipeline_compute: bool, max_workers: int) -> None:
         from concurrent.futures import ThreadPoolExecutor
 
@@ -5013,6 +5035,7 @@ class AdvisoryOverlayStep(PipelineStep):
         for col in _ADVISORY_NUMERIC_COLUMNS:
             dashboard_df[col] = float('nan')
 
+        snapshot_was_empty_fallback = ctx.snapshot is None
         if ctx.snapshot is None:
             telemetry.warning(
                 "Advisory: Robinhood account snapshot unavailable — evaluating "
@@ -5107,6 +5130,29 @@ class AdvisoryOverlayStep(PipelineStep):
                 if ticker:
                     rows_by_symbol[ticker] = row
 
+        # Live /quote only for symbols we might trade (ADVISORY_LIVE_QUOTE_CANDIDATES_ONLY);
+        # the rest are priced from their stored bar close. None = quote everyone
+        # (setting off, or an input could not be read: fail open).
+        live_quote_set = None
+        if bool(getattr(settings, "ADVISORY_LIVE_QUOTE_CANDIDATES_ONLY", False)):
+            from pipeline.advisory_quote_set import compute_live_quote_set
+
+            qs = compute_live_quote_set(
+                snapshot_known=not snapshot_was_empty_fallback,
+                main_positions=main_positions,
+                agentic_positions=agentic_positions,
+                dashboard_df=dashboard_df,
+                output_dir=settings.OUTPUT_DIR,
+            )
+            live_quote_set = qs.live
+            if qs.live is not None:
+                n_live = sum(1 for s_ in symbols if s_.upper() in qs.live)
+                telemetry.info(
+                    "Advisory live quotes: %d of %d symbols (held %d, pipeline-actionable %d, "
+                    "last-cycle advisory %d, queue %d); others priced from stored bar close.",
+                    n_live, len(symbols), qs.held, qs.pipeline_actionable, qs.last_cycle, qs.queue,
+                )
+
         if ctx.progress is not None:
             ctx.progress.start_stage("execution", symbols_total=len(symbols))
 
@@ -5119,6 +5165,13 @@ class AdvisoryOverlayStep(PipelineStep):
             try:
                 garch, forecast, forecast_is_fallback = _select_precomputed_for_row(
                     rows_by_symbol.get(symbol.upper()), reuse_pipeline_compute,
+                )
+                # The keyword is passed only for a symbol outside the live-quote set,
+                # so every other call keeps its exact old shape.
+                extra_kwargs = (
+                    {"live_quote": False}
+                    if live_quote_set is not None and symbol.upper() not in live_quote_set
+                    else {}
                 )
                 rec = _advisory_evaluate(
                     symbol=symbol,
@@ -5133,6 +5186,7 @@ class AdvisoryOverlayStep(PipelineStep):
                     precomputed_forecast_is_fallback=forecast_is_fallback,
                     # Per call: an abandoned cycle stops persisting at once.
                     persist_forecast=persist_forecast and not is_cycle_abandoned(ctx),
+                    **extra_kwargs,
                 )
                 if ctx.progress is not None:
                     ctx.progress.advance_symbol(f"Advisory: {symbol}")
@@ -5185,6 +5239,9 @@ class AdvisoryOverlayStep(PipelineStep):
                 'Advisory_Data_Quality': rec.data_quality,
             }
         ctx.recommendations = recommendations
+
+        if bool(getattr(settings, "ADVISORY_LIVE_QUOTE_CANDIDATES_ONLY", False)):
+            self._save_last_cycle_candidates(ctx, symbols, recommendations, results_by_symbol)
 
         for col in _ADVISORY_COLUMNS:
             blank = float('nan') if col in _ADVISORY_NUMERIC_COLUMNS else ""
