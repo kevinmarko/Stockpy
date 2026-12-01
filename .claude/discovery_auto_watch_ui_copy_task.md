@@ -5,5 +5,6 @@
 - [x] Screen wording and Watch result lines
 - [x] Help glossary
 - [x] Tests, typecheck, dev-server check (mock data)
-- [ ] Merge after PR 1603 lands (retarget to `main`)
+- [x] Merge `main` after PR 1603 and match its final rules
+- [ ] Merge this PR
 - [ ] Check against the live backend after the daemon restarts on the merged code

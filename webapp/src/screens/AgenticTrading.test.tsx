@@ -582,7 +582,8 @@ describe("Agentic Trading screen (real mock API)", () => {
       const note = await noteFor(live);
       expect(note).toContain("Auto-watch is on");
       expect(note).toContain("7 trading days in a row at SELL");
-      expect(note).toContain("123 active names");
+      expect(note).toContain("limit of 123 active names");
+      expect(note).not.toContain("WATCHLIST");
     });
 
     it("on with a one-day rule: singular wording", async () => {
@@ -595,10 +596,16 @@ describe("Agentic Trading screen (real mock API)", () => {
       expect(note).not.toContain("Auto-watch is on");
     });
 
-    it("WATCHLIST env set: says the file is ignored, whatever the setting", async () => {
+    it("WATCHLIST env set: still on, and says only the Watch button is blocked", async () => {
       const note = await noteFor({ ...live, watchlist_env_set: true });
-      expect(note).toContain("watchlist.txt is ignored");
-      expect(note).not.toContain("Auto-watch is on");
+      expect(note).toContain("Auto-watch is on");
+      expect(note).toContain("Watch cannot add a name");
+    });
+
+    it("off with WATCHLIST env set: both states are said", async () => {
+      const note = await noteFor({ ...live, enabled: false, watchlist_env_set: true });
+      expect(note).toContain("Auto-watch is off");
+      expect(note).toContain("Watch cannot add a name");
     });
 
     it("a backend that does not report it: unavailable, never assumed on or off", async () => {

@@ -397,35 +397,49 @@ def _isolate_validation_runs_db_in_tests(monkeypatch: pytest.MonkeyPatch) -> Non
 
 
 @pytest.fixture(autouse=True)
-def _isolate_repo_watchlist_in_tests(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Tests never read the operator's repo-root ``watchlist.txt``.
+def _isolate_repo_watchlist_in_tests(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
+    """Tests never read or write the operator's repo-root ``watchlist.txt``.
 
     ``RunContext.watchlist_file`` and ``pipeline.advisory_inputs.WATCHLIST_FILE``
     are the bare relative path ``"watchlist.txt"``, so under pytest started from
     a checkout that holds the operator's real (gitignored) watchlist the
     universe gained ~27 extra names and ``test_main_body_engine_injection``
     saw them instead of ``["AAPL"]`` (2026-11-23,
-    docs/known_issues/pytest_loads_live_dotenv_2026_11.md). Only a path that
-    is ``<repo>/watchlist.txt`` is redirected (to a file that does not
-    exist); a test's own tmp watchlist, or one written into a chdir'd tmp dir,
-    resolves elsewhere and is read as before.
+    docs/known_issues/pytest_loads_live_dotenv_2026_11.md). The writers
+    (``pilots.watchlist_writer``, the daemon's discovery auto-watch step) default
+    to the same relative path. Only a path that is ``<repo>/watchlist.txt`` is
+    redirected, for the loader and for every writer, to one per-test file that
+    does not exist until the test writes it; a test's own tmp watchlist, or one
+    in a chdir'd tmp dir, resolves elsewhere and is used as before.
     """
     from pathlib import Path
 
     import data.portfolio_sync as _ps
+    import pilots.watchlist_writer as _ww
 
-    _repo_watchlist = Path(os.path.abspath(os.path.dirname(__file__))) / "watchlist.txt"
-    _real = _ps.load_env_watchlist
+    _repo_watchlist = os.path.realpath(
+        os.path.join(os.path.dirname(os.path.abspath(__file__)), "watchlist.txt")
+    )
+    _isolated = Path(tmp_path) / "repo_watchlist_isolated" / "watchlist.txt"
+    _real_load = _ps.load_env_watchlist
+    _real_resolve = _ww.resolve_watchlist_path
 
-    def _load_env_watchlist(watchlist_file: Any) -> Any:
+    def _redirect(path: Any) -> Any:
         try:
-            if os.path.abspath(os.fspath(watchlist_file)) == str(_repo_watchlist):
-                watchlist_file = _repo_watchlist.with_name("watchlist.txt.absent-in-tests")
+            if os.path.realpath(os.fspath(path)) == _repo_watchlist:
+                return _isolated
         except (OSError, TypeError, ValueError):
             pass
-        return _real(watchlist_file)
+        return path
+
+    def _load_env_watchlist(watchlist_file: Any) -> Any:
+        return _real_load(_redirect(watchlist_file))
+
+    def _resolve_watchlist_path(path: Any = None) -> Any:
+        return _redirect(_real_resolve(path))
 
     monkeypatch.setattr(_ps, "load_env_watchlist", _load_env_watchlist)
+    monkeypatch.setattr(_ww, "resolve_watchlist_path", _resolve_watchlist_path)
 
 
 @pytest.fixture(autouse=True)

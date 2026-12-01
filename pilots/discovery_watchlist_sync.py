@@ -7,19 +7,30 @@ Run once per daemon cycle by ``pipeline/production_steps.py::DiscoveryWatchlistS
 * **Add** every candidate of each new ``scan_candidates.json``, whatever its
   action, once per ``generated_at`` (a name deleted by hand stays deleted).
 * **Remove** a name that read SELL on ``DISCOVERY_AUTO_WATCH_SELL_DAYS`` NYSE
-  trading days in a row. A measured BUY/HOLD resets the count; a missing or
-  no-data reading and a non-trading day change nothing.
+  trading days in a row, on a cycle that reads it SELL. A measured BUY/HOLD
+  resets the count, as does a gap of more than three sessions since the last
+  counted SELL day; a missing or no-data reading and a non-trading day change
+  nothing. A rating-auto-dropped name gets no more readings, so one whose last
+  reading was SELL is removed without waiting for the count.
 * **Limit** the active (not rating-auto-dropped) watchlist to
-  ``DISCOVERY_AUTO_WATCH_MAX_ACTIVE`` names. An import that would pass it evicts
-  SELL names first (longest streak first), then unscored, HOLD and BUY, oldest
-  first.
+  ``DISCOVERY_AUTO_WATCH_MAX_ACTIVE`` names. A new candidate then only replaces
+  a name rated the same or worse (worst to best: SELL, unscored, HOLD, BUY),
+  taking SELL names first (longest streak first), oldest first within a rating;
+  with only better names left it is skipped. A file already over the limit is
+  trimmed in the same order.
 
 Only names this module added can ever be removed ("managed" names), and only
 while the file still lists them exactly once, under this module's own header. A
-second line, a move under another header, or the webapp's Watch action
-(:func:`release`) hands the name back to the operator for good. Held names and
-names with an open paper position are never removed; when the caller cannot tell
-what is held (``protected=None``), nothing is removed at all.
+second line, a move under another header, or a claim (:func:`release`: the
+webapp's Watch action, the agentic-discovery skill's "track") hands the name
+back to the operator for good. Held names and names with an open paper position
+are never removed; when the caller cannot tell what is held
+(``protected=None``), nothing is removed at all.
+
+The state remembers which watchlist file it manages. A run pointed at another
+file, or one that finds the file missing while names are managed, does nothing.
+The ``WATCHLIST`` env var does not stop any of this: the universe is the union
+of the variable and the file, and this module touches only the file.
 
 Stdlib, ``settings``, ``shared.market_hours`` and ``pilots.*`` only: the caller
 gathers recommendations, holdings and rating drops.
@@ -36,13 +47,9 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Set, Tuple
 
+from pilots import watchlist_writer
 from pilots.discovery import _load_candidates_file
-from pilots.watchlist_writer import (
-    DEFAULT_WATCHLIST_PATH,
-    append_symbols,
-    is_valid_symbol,
-    remove_symbols,
-)
+from pilots.watchlist_writer import append_symbols, file_lock, is_valid_symbol, remove_symbols
 from settings import settings
 from shared.market_hours import et_session_date, is_nyse_trading_day, nyse_session_after
 
@@ -59,13 +66,16 @@ _MAX_FILE_AGE = timedelta(days=4)
 #: A name removed for SELL is not re-added for this many sessions unless a new
 #: scan rates it BUY.
 _COOLDOWN_SESSIONS = 5
+#: A SELL count starts again when the last counted day is more than this many
+#: NYSE sessions back (one or two unread days do not break "in a row").
+_MAX_SELL_GAP_SESSIONS = 3
 _REMOVAL_LOG_CAP = 500
 _ACTIONS = ("BUY", "SELL", "HOLD")
 _EVICTION_RANK = {"SELL": 0, None: 1, "HOLD": 2, "BUY": 3}
 _ADD_RANK = {"BUY": 0, None: 1, "HOLD": 2, "SELL": 3}
 
 # The daemon runs this on a step thread while the Pilots API (same process) may
-# call release().
+# call release(); file_lock() on the state file adds other processes.
 _LOCK = threading.RLock()
 
 
@@ -80,7 +90,8 @@ class SyncReport:
     released: List[str] = field(default_factory=list)
     #: Candidates left out because the limit had no room for them.
     over_cap: List[str] = field(default_factory=list)
-    #: True when an import waits for a later cycle (holdings unknown at the limit).
+    #: True when an import waits for a later cycle: rating drops unknown, or
+    #: holdings unknown at the limit.
     deferred: bool = False
 
 
@@ -93,7 +104,10 @@ def default_state_path() -> Path:
 
 
 def _empty_state() -> Dict[str, Any]:
-    return {"version": 1, "imported_generated_at": None, "managed": {}, "cooldown": {}, "removed": []}
+    return {
+        "version": 1, "watchlist_path": None, "imported_generated_at": None,
+        "managed": {}, "cooldown": {}, "removed": [],
+    }
 
 
 def _load_state(path: Path) -> Dict[str, Any]:
@@ -159,6 +173,15 @@ def _action(value: Any) -> Optional[str]:
     return text if text in _ACTIONS else None
 
 
+def _streak_broken(last_sell_day: Any, today: date) -> bool:
+    try:
+        end = nyse_session_after(date.fromisoformat(str(last_sell_day)), _MAX_SELL_GAP_SESSIONS)
+    except ValueError:
+        return True
+    # Unknown calendar: start again rather than remove on an unproven streak.
+    return end is None or today > end
+
+
 def _in_cooldown(removed_on: Any, today: date) -> bool:
     try:
         end = nyse_session_after(date.fromisoformat(str(removed_on)), _COOLDOWN_SESSIONS)
@@ -179,7 +202,7 @@ def release(symbols: Iterable[str], state_path: Optional[Path] = None) -> List[s
     be removed. Returns the ones that were managed. Never raises."""
     path = state_path or default_state_path()
     try:
-        with _LOCK:
+        with file_lock(path, _LOCK):
             state = _load_state(path)
             wanted = {str(s).strip().upper() for s in symbols}
             released = sorted(wanted & set(state["managed"]))
@@ -197,7 +220,7 @@ def sync(
     *,
     readings: Mapping[str, Optional[str]],
     protected: Optional[Set[str]],
-    excluded: Set[str],
+    excluded: Optional[Set[str]],
     now: Optional[datetime] = None,
     watchlist_path: Optional[Path] = None,
     candidates_path: Optional[Path] = None,
@@ -208,27 +231,42 @@ def sync(
 
     ``readings`` maps symbol to this cycle's measured action (None = no data).
     ``protected`` holds every held or paper-held symbol, or None when unknown.
-    ``excluded`` holds the rating-auto-dropped symbols (not counted as active).
+    ``excluded`` holds the rating-auto-dropped symbols (not counted as active),
+    or None when that list could not be read: SELL-count removals still run, but
+    nothing is imported, rotated out or removed for a rating drop.
     ``may_persist`` is asked again before every write.
     """
     report = SyncReport()
-    if settings.WATCHLIST and settings.WATCHLIST.strip():
-        report.reason = "watchlist_env_set"
-        logger.warning("discovery auto-watch: WATCHLIST is set, so watchlist.txt is not managed.")
-        return report
     now = now or datetime.now(timezone.utc)
     today = et_session_date(now)
-    watchlist = Path(watchlist_path or DEFAULT_WATCHLIST_PATH)
+    watchlist = watchlist_writer.resolve_watchlist_path(watchlist_path)
+    resolved = os.path.realpath(watchlist)
     state_file = Path(state_path or default_state_path())
-    with _LOCK:
+    with file_lock(state_file, _LOCK):
         try:
             state = _load_state(state_file)
         except _StateUnreadable as exc:
             report.reason = "state_unreadable"
             logger.warning("discovery auto-watch: unreadable state, nothing done (%s)", exc)
             return report
-        entries = _read_watchlist(watchlist)
         managed: Dict[str, Dict[str, Any]] = state["managed"]
+        # Another checkout's file would look like the operator deleted every name.
+        if state["watchlist_path"] not in (None, resolved):
+            report.reason = "watchlist_path_mismatch"
+            logger.warning(
+                "discovery auto-watch: %s manages %s, not %s; nothing done.",
+                state_file, state["watchlist_path"], resolved,
+            )
+            return report
+        if managed and not watchlist.exists():
+            report.reason = "watchlist_missing"
+            logger.warning(
+                "discovery auto-watch: %s is missing while %d names are managed; nothing done.",
+                resolved, len(managed),
+            )
+            return report
+        state["watchlist_path"] = resolved
+        entries = _read_watchlist(watchlist)
 
         # 1. Hand back anything the operator touched.
         report.released = sorted(set(managed) - _owned(entries))
@@ -246,25 +284,37 @@ def sync(
                 if action != "SELL":
                     entry["sell_days"] = []
                 elif today.isoformat() not in entry["sell_days"]:
+                    if entry["sell_days"] and _streak_broken(entry["sell_days"][-1], today):
+                        entry["sell_days"] = []
                     entry["sell_days"].append(today.isoformat())
 
         if not may_persist():
             report.reason = "may_not_persist"
             return report
 
-        # 3. Remove names that read SELL for long enough.
+        # 3. Remove names that read SELL for long enough and still do, plus
+        #    rating-dropped names (no more readings) that last read SELL.
         needed = int(settings.DISCOVERY_AUTO_WATCH_SELL_DAYS)
         if trading_day and protected is not None:
-            due = sorted(
+            due = {
                 s for s, e in managed.items()
-                if len(e["sell_days"]) >= needed and s not in protected
-            )
-            if due:
-                report.removed_sell = remove_symbols(due, path=watchlist)
+                if s not in protected and len(e["sell_days"]) >= needed
+                and _action(readings.get(s)) == "SELL"
+            }
+            dropped = {
+                s for s, e in managed.items()
+                if excluded is not None and s in excluded and s not in protected
+                and s not in due and _action(e.get("last_action")) == "SELL"
+            }
+            if due or dropped:
+                report.removed_sell = remove_symbols(sorted(due | dropped), path=watchlist)
                 for symbol in report.removed_sell:
                     managed.pop(symbol, None)
                     state["cooldown"][symbol] = today.isoformat()
-                _log_removals(state, report.removed_sell, today, f"sell_{needed}_days")
+                for names, why in ((due, f"sell_{needed}_days"), (dropped, "rating_dropped_sell")):
+                    _log_removals(
+                        state, [s for s in report.removed_sell if s in names], today, why,
+                    )
         _save_state(state_file, state)
 
         # 4. Import a new scan.
@@ -285,7 +335,7 @@ def _import_scan(
     watchlist: Path,
     candidates_path: Optional[Path],
     protected: Optional[Set[str]],
-    excluded: Set[str],
+    excluded: Optional[Set[str]],
     now: datetime,
     today: date,
 ) -> None:
@@ -303,6 +353,13 @@ def _import_scan(
         stamp = stamp.replace(tzinfo=timezone.utc)
     age = now - stamp
     if age > _MAX_FILE_AGE or age < -timedelta(days=1):
+        return
+    if excluded is None:
+        # Without the drop list neither the active count nor the additions are known.
+        report.deferred = True
+        logger.warning(
+            "discovery auto-watch: rating drops unreadable; import waits for a later cycle."
+        )
         return
 
     scan: Dict[str, Optional[str]] = {}
@@ -326,8 +383,10 @@ def _import_scan(
 
     active = listed - excluded
     cap = int(settings.DISCOVERY_AUTO_WATCH_MAX_ACTIVE)
-    need = len(active) + len(new) - cap
-    if need > 0:
+    ordered = sorted(new, key=lambda s: _ADD_RANK[scan[s]])
+    if len(active) + len(new) <= cap:
+        to_add = ordered
+    else:
         if protected is None:
             report.deferred = True
             logger.warning(
@@ -335,25 +394,41 @@ def _import_scan(
                 "import waits for a later cycle.", cap,
             )
             return
+
+        def rank(symbol: str) -> int:
+            return _EVICTION_RANK[_action(managed[symbol].get("last_action"))]
+
+        # Worst first.
         evictable = sorted(
             (s for s in managed if s in active and s not in protected and s not in scan),
             key=lambda s: (
-                _EVICTION_RANK[_action(managed[s].get("last_action"))],
+                rank(s),
                 -len(managed[s]["sell_days"]),
                 str(managed[s].get("added") or ""),
                 s,
             ),
-        )[:need]
-        if evictable:
-            report.removed_cap = remove_symbols(evictable, path=watchlist)
+        )
+        # Whatever is already over the limit goes first, then one-for-one
+        # replacements of names rated the same as the newcomer or worse.
+        excess = max(len(active) - cap, 0)
+        evict, spare = evictable[:excess], evictable[excess:]
+        room = cap - (len(active) - len(evict))
+        to_add = []
+        for symbol in ordered:
+            if room > 0:
+                room -= 1
+            elif room == 0 and spare and rank(spare[0]) <= _EVICTION_RANK[scan[symbol]]:
+                evict.append(spare.pop(0))
+            else:
+                report.over_cap.append(symbol)
+                continue
+            to_add.append(symbol)
+        if evict:
+            report.removed_cap = remove_symbols(evict, path=watchlist)
             for symbol in report.removed_cap:
                 managed.pop(symbol, None)
-            active -= set(report.removed_cap)
             _log_removals(state, report.removed_cap, today, "limit")
 
-    room = max(cap - len(active), 0)
-    ordered = sorted(new, key=lambda s: _ADD_RANK[scan[s]])
-    to_add, report.over_cap = ordered[:room], ordered[room:]
     # Ownership is saved BEFORE the append: if either write fails, the next cycle
     # releases an entry that is not in the file, or retries the import.
     for symbol in to_add:
@@ -361,7 +436,9 @@ def _import_scan(
         managed[symbol] = {"added": today.isoformat(), "sell_days": [], "last_action": scan[symbol]}
     _save_state(state_file, state)
     if to_add:
-        result = append_symbols(to_add, path=watchlist, label=SOURCE_LABEL, clock=lambda: now)
+        result = append_symbols(
+            to_add, path=watchlist, label=SOURCE_LABEL, clock=lambda: now, watchlist_env="",
+        )
         report.added = list(result.added)
         for symbol in result.already_present:
             managed.pop(symbol, None)

@@ -256,8 +256,8 @@ reads a gated execution queue the pipeline writes.
   **Scan candidates are added to `watchlist.txt` automatically** (operator, 2026-12-01;
   `DISCOVERY_AUTO_WATCH_ENABLED`, default on): every action, once per scan file. Only names that step
   added can leave again: after SELL on `DISCOVERY_AUTO_WATCH_SELL_DAYS` (5) trading days in a row,
-  or rotated out (SELL first, oldest first) past `DISCOVERY_AUTO_WATCH_MAX_ACTIVE` (400) active
-  names. Held and paper-held names and the operator's own lines are never removed
+  or, at `DISCOVERY_AUTO_WATCH_MAX_ACTIVE` (250) active names, replaced by a candidate rated the
+  same or better (SELL first, oldest first). Held and paper-held names and the operator's own lines are never removed
   (`docs/RUNBOOK.md` §3.36).
 
 ### Key documentation files

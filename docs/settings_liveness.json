@@ -49,35 +49,35 @@
     {
       "expr": "getattr(settings, name, None)",
       "file": "api/pilots_api.py",
-      "line": 2134,
+      "line": 2135,
       "resolved_by_factory": null,
       "rules": []
     },
     {
       "expr": "getattr(settings, body.key)",
       "file": "api/pilots_api.py",
-      "line": 3832,
+      "line": 3840,
       "resolved_by_factory": null,
       "rules": []
     },
     {
       "expr": "getattr(settings, key, None)",
       "file": "api/pilots_api.py",
-      "line": 5182,
+      "line": 5190,
       "resolved_by_factory": null,
       "rules": []
     },
     {
       "expr": "getattr(settings, key, None)",
       "file": "api/pilots_api.py",
-      "line": 5287,
+      "line": 5295,
       "resolved_by_factory": null,
       "rules": []
     },
     {
       "expr": "getattr(settings, key, None)",
       "file": "api/pilots_api.py",
-      "line": 6264,
+      "line": 6272,
       "resolved_by_factory": null,
       "rules": []
     },
@@ -702,7 +702,7 @@
   ],
   "poisoned_dynamic_sites": [],
   "read_forms": {
-    "attr": 1065,
+    "attr": 1063,
     "factory_param": 4,
     "getattr_const": 489,
     "os_environ": 2
@@ -733,7 +733,7 @@
         "rules": [
           "dynamic_name_literal_unattributable"
         ],
-        "site": "api/pilots_api.py:5785",
+        "site": "api/pilots_api.py:5793",
         "via": []
       },
       {
@@ -782,7 +782,7 @@
         "rules": [
           "dynamic_name_literal_unattributable"
         ],
-        "site": "api/pilots_api.py:4929",
+        "site": "api/pilots_api.py:4937",
         "via": []
       }
     ],
@@ -1004,7 +1004,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "rating/symbol_rating_store.py:120",
+        "site": "rating/symbol_rating_store.py:121",
         "via": []
       },
       {
@@ -1267,7 +1267,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "rating/symbol_rating_store.py:125",
+        "site": "rating/symbol_rating_store.py:126",
         "via": []
       },
       {
@@ -1276,7 +1276,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "rating/symbol_rating_store.py:127",
+        "site": "rating/symbol_rating_store.py:128",
         "via": []
       },
       {
@@ -1575,7 +1575,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "rating/symbol_rating_store.py:125",
+        "site": "rating/symbol_rating_store.py:126",
         "via": []
       },
       {
@@ -1584,7 +1584,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "rating/symbol_rating_store.py:127",
+        "site": "rating/symbol_rating_store.py:128",
         "via": []
       },
       {
@@ -1678,7 +1678,7 @@
         "rules": [
           "dynamic_name_literal_unattributable"
         ],
-        "site": "api/pilots_api.py:5736",
+        "site": "api/pilots_api.py:5744",
         "via": []
       }
     ],
@@ -1689,7 +1689,7 @@
         "rules": [
           "dynamic_name_literal_unattributable"
         ],
-        "site": "api/pilots_api.py:5735",
+        "site": "api/pilots_api.py:5743",
         "via": []
       }
     ],
@@ -1775,7 +1775,7 @@
         "rules": [
           "dynamic_name_literal_unattributable"
         ],
-        "site": "api/pilots_api.py:5900",
+        "site": "api/pilots_api.py:5908",
         "via": []
       }
     ],
@@ -1840,7 +1840,7 @@
         "rules": [
           "dynamic_name_literal_unattributable"
         ],
-        "site": "api/pilots_api.py:6031",
+        "site": "api/pilots_api.py:6039",
         "via": []
       },
       {
@@ -2600,7 +2600,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "rating/symbol_rating_store.py:125",
+        "site": "rating/symbol_rating_store.py:126",
         "via": []
       },
       {

@@ -3881,7 +3881,8 @@ export interface ScanConfig {
 
 /** Live state of the discovery auto-watch (pilots/discovery_watchlist_sync.py,
  *  docs/RUNBOOK.md §3.36). `watchlist_env_set` means the WATCHLIST env var is
- *  set: the auto-watch does nothing and Watch fails with a 409. */
+ *  set: Watch answers 409 (it still claims the name) while the auto-watch keeps
+ *  managing the file. */
 export interface DiscoveryAutoWatch {
   enabled: boolean;
   watchlist_env_set: boolean;

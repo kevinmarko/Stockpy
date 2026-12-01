@@ -88,11 +88,11 @@ describe("glossaryDef", () => {
   it("renders live values for discovery auto-watch", () => {
     const text = glossaryDef("discovery auto-watch", LIVE);
     expect(text).toContain("after 7 NYSE trading day(s)");
-    expect(text).toContain("within 123 active names");
+    expect(text).toContain("limit of 123 active names");
   });
 
   it("degrades discovery auto-watch to '—' when thresholds are null", () => {
-    expect(glossaryDef("discovery auto-watch", null)).toContain("within — active names");
+    expect(glossaryDef("discovery auto-watch", null)).toContain("limit of — active names");
   });
 
   it("degrades opportunity scan to '—' when thresholds are null", () => {

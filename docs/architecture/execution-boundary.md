@@ -117,8 +117,10 @@ scan via the agentic-discovery skill.
 per-symbol action to stay in the universe: `DiscoveryWatchlistStep`
 (`pilots/discovery_watchlist_sync.py`, `DISCOVERY_AUTO_WATCH_ENABLED`, default
 on) appends every candidate of each new scan file, `SELL` and `HOLD` included,
-to `watchlist.txt`, and removes only names it added (a week of `SELL`, or
-rotation past the 400-active limit). The scan itself is still the only source:
+to `watchlist.txt`, and removes only names it added (a week of `SELL`, a
+rating auto-drop whose last reading was `SELL`, or rotation at the active-name
+limit, 250 by default). A name the operator claims (the Watch button, or the skill's "track")
+is never removed. The scan itself is still the only source:
 browsing the screener or Quick Trade still cannot put a symbol there. Rules and
 how to turn it off: `docs/RUNBOOK.md` §3.36.
 

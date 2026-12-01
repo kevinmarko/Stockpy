@@ -802,3 +802,48 @@ class TestUnknownDividendsMatchZero:
                                            "sector": "Utilities"})
         assert rec.action == "HOLD"
         assert "cumulative dividends received unknown" in rec.rationale
+
+
+# ---------------------------------------------------------------------------
+# read_held_symbols: "holds nothing" vs "unknown" (discovery auto-watch)
+# ---------------------------------------------------------------------------
+
+def _write_raw(tmp_path, positions, fetched=NOW):
+    ah.write_holdings(
+        {"fetched_at": fetched.isoformat(), "source": "risk", "positions": positions}, tmp_path,
+    )
+
+
+def test_held_symbols_without_a_file_is_empty(tmp_path):
+    assert ah.read_held_symbols(tmp_path, now=NOW) == set()
+
+
+def test_held_symbols_include_unpriced_rows_and_skip_closed_ones(tmp_path):
+    _write_raw(tmp_path, {
+        "aaa": {"quantity": 1, "average_cost": None, "current_price": None},
+        "BBB": {"quantity": 0, "average_cost": 1.0, "current_price": 1.0},
+        "CCC": {"quantity": "2.5", "average_cost": 1.0, "current_price": 1.0},
+    })
+
+    assert ah.read_held_symbols(tmp_path, now=NOW) == {"AAA", "CCC"}
+
+
+@pytest.mark.parametrize("positions, fetched", [
+    ({}, NOW - timedelta(hours=ah.MAX_AGE_HOURS + 1)),
+    ({}, NOW + timedelta(hours=1)),
+    ({"AAA": {"quantity": None}}, NOW),
+    ({"AAA": "junk"}, NOW),
+])
+def test_held_symbols_unknown_for_an_untrustworthy_file(tmp_path, positions, fetched):
+    _write_raw(tmp_path, positions, fetched)
+
+    assert ah.read_held_symbols(tmp_path, now=NOW) is None
+
+
+def test_held_symbols_unknown_for_a_corrupt_file(tmp_path):
+    path = ah.holdings_path(tmp_path)
+    path.parent.mkdir(parents=True)
+    path.write_text("{not json", encoding="utf-8")
+
+    assert ah.read_held_symbols(tmp_path, now=NOW) is None
+    assert ah.load_agentic_positions(tmp_path, now=NOW) == {}

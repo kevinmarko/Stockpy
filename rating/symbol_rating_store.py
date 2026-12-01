@@ -44,7 +44,8 @@ expected to wrap them in its own best-effort try/except, exactly like
 can never affect the run's own scoring/sizing decisions -- only the durable
 rating history lags. Read methods (``get_consecutive_bad_cycles``,
 ``get_excluded_symbols``, ``get_recent``) degrade to ``0``/``set()``/``[]``
-and NEVER raise (CONSTRAINT #6) -- ``get_excluded_symbols`` in particular
+and never raise (CONSTRAINT #6; the one exception is an explicit
+``get_excluded_symbols(raise_on_error=True)``) -- ``get_excluded_symbols`` in particular
 sits on the universe-resolution hot path a downstream task will build, and a
 DB outage there must fail OPEN (return an empty exclusion set, i.e. exclude
 nobody) rather than fail closed and silently shrink the tracked universe.
@@ -265,6 +266,7 @@ class SymbolRatingStore:
 
     def get_excluded_symbols(
         self, *, threshold_cycles: int, known_symbols: Optional[Iterable[str]] = None,
+        raise_on_error: bool = False,
     ) -> "set[str]":
         """The set of symbols currently eligible for auto-drop: a
         consecutive-BAD streak of at least ``threshold_cycles`` AND a most
@@ -287,6 +289,10 @@ class SymbolRatingStore:
         same CONSTRAINT #4/#6 reasoning ``rating.symbol_rating.classify_tier``
         applies to a NaN score.
 
+        ``raise_on_error=True`` re-raises instead (a missing database or table
+        included), for a caller whose action on "nobody is excluded" cannot be
+        undone: the discovery auto-watch, which trims ``watchlist.txt``.
+
         Issues exactly ONE query (a ``ROW_NUMBER() OVER (PARTITION BY
         symbol ORDER BY id DESC)`` window function, filtered server-side to
         ``rn <= _MAX_STREAK_SCAN_ROWS``) instead of one query per symbol --
@@ -297,6 +303,14 @@ class SymbolRatingStore:
         history has accumulated for any one symbol.
         """
         try:
+            has_held_known = self._has_held_known
+            if raise_on_error and not has_held_known:
+                # The __init__ probe reads any failure as "no column", which
+                # would drop the holding-unknown guard: look again, raising.
+                has_held_known = any(
+                    c["name"] == "held_known"
+                    for c in inspect(self.engine).get_columns(SymbolRatingEvent.__tablename__)
+                )
             session = self.Session()
             try:
                 if known_symbols is not None:
@@ -315,7 +329,7 @@ class SymbolRatingStore:
                     .label("rn")
                 )
                 held_known_col = (
-                    SymbolRatingEvent.held_known if self._has_held_known
+                    SymbolRatingEvent.held_known if has_held_known
                     else literal(None)
                 ).label("held_known")
                 ranked_query = session.query(
@@ -371,6 +385,8 @@ class SymbolRatingStore:
             finally:
                 session.close()
         except Exception as exc:  # noqa: BLE001 - dead-letter: DB errors degrade to set() (fail open)
+            if raise_on_error:
+                raise
             logger.warning("SymbolRatingStore.get_excluded_symbols: %s", exc)
             return set()
 

@@ -8797,7 +8797,7 @@ function writeWatched(syms: string[]) {
 const MOCK_DISCOVERY_AUTO_WATCH: DiscoveryAutoWatch = {
   enabled: true,
   watchlist_env_set: false,
-  max_active: 400,
+  max_active: 250,
   sell_days: 5,
 };
 

@@ -547,14 +547,13 @@ function autoWatchNote(aw: DiscoveryAutoWatch | null | undefined): string {
   if (!aw) {
     return "Auto-watch status unavailable: this backend does not report it.";
   }
-  if (aw.watchlist_env_set) {
-    return "The WATCHLIST environment variable is set, so watchlist.txt is ignored: the discovery auto-watch changes nothing and Watch cannot add a name.";
-  }
-  if (!aw.enabled) {
-    return "Auto-watch is off: a new scan changes nothing in watchlist.txt. Tap Watch to track a name. Names auto-watch added earlier stay listed; tap Watch to keep one even if it is turned back on.";
-  }
   const days = aw.sell_days === 1 ? "1 trading day" : `${aw.sell_days} trading days in a row`;
-  return `Auto-watch is on: a full pipeline cycle adds every name in a new scan to watchlist.txt, including SELL and HOLD names not listed here. It removes only names it added, after ${days} at SELL or to hold the list to ${aw.max_active} active names. It keeps held and paper-held names. Tap Watch to keep a name yourself.`;
+  const state = aw.enabled
+    ? `Auto-watch is on: a full pipeline cycle adds the names in a new scan to watchlist.txt, including SELL and HOLD names not listed here (rating-dropped names excepted). It removes only names it added: after ${days} at SELL (sooner if the rating auto-drop excluded one last read as SELL), or at the limit of ${aw.max_active} active names, where a new name only replaces one rated the same or worse. It keeps held and paper-held names. Tap Watch to keep a name yourself.`
+    : "Auto-watch is off: a new scan changes nothing in watchlist.txt. Tap Watch to track a name. Names auto-watch added earlier stay listed; tap Watch to keep one even if it is turned back on.";
+  return aw.watchlist_env_set
+    ? `${state} The WATCHLIST environment variable is set, so Watch cannot add a name (it still keeps one auto-watch added).`
+    : state;
 }
 
 function DiscoverySection({ refreshToken }: { refreshToken: number }) {
