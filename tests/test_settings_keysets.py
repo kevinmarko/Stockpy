@@ -221,12 +221,15 @@ class TestSetRelationships:
         (bootstrap). Pinned exactly so another overlap has to be justified.
         The third, PAPER_LAB_DATABASE_URL (2026-11-25), is the separate
         paper-lab ledger's database (execution/paper_lab_ledger.py): the same
-        kind of DSN with the same split-brain risk.
+        kind of DSN with the same split-brain risk. The fourth,
+        PAPER_SLEEVES_DATABASE_URL (2026-12-01), is the paper-sleeves ledger's
+        (execution/paper_sleeves_ledger.py), for the same reason.
         """
         assert sorted(ks.BOOTSTRAP_KEYS & set(env_io.SECRET_KEYS)) == [
             "DATABASE_URL",
             "MCP_DATABASE_URL_RO",
             "PAPER_LAB_DATABASE_URL",
+            "PAPER_SLEEVES_DATABASE_URL",
         ]
 
     def test_hand_set_only_keys_are_absent_from_both_env_io_write_lists(self):
@@ -414,16 +417,29 @@ class TestLivenessCrossReference:
         # db_config.resolve_paper_lab_database_url is a fresh read per call
         # (live_safe to the classifier), but each lab store/broker binds its
         # engine when it is built, so a live change splits one ledger across
-        # two databases. Run locally, scripts/settings_liveness.py says
-        # live_safe for it.
+        # two databases. (Each resolver reads its DSN by literal name and
+        # passes the value into db_config._ledger_candidate_url: a
+        # getattr(settings, <variable>) there would be unattributable and
+        # classified restart_required for the wrong reason.)
         "PAPER_LAB_DATABASE_URL": "live_safe",
+        # 2026-12-01, the paper-sleeves ledger's DSN (execution/paper_sleeves_ledger.py):
+        # the same disagreement, for the same reason.
+        "PAPER_SLEEVES_DATABASE_URL": "live_safe",
+        # The switch date is read fresh on every guard check (live_safe to the
+        # classifier); it is bootstrap because a mid-session change would split
+        # one session's sleeve routing across two ledgers.
+        "PAPER_SLEEVES_LEDGER_SWITCH_DATE": "live_safe",
     }
 
     # Keys added after the committed docs/settings_liveness.json was generated.
     # PRs do not regenerate that file (scripts/regenerate_settings_artifacts.py
     # does, nightly on main), so until then it reports them "absent". Remove a
     # key from here once the nightly run has added it.
-    PENDING_NIGHTLY_REGEN = frozenset({"PAPER_LAB_DATABASE_URL"})
+    PENDING_NIGHTLY_REGEN = frozenset({
+        "PAPER_LAB_DATABASE_URL",
+        "PAPER_SLEEVES_DATABASE_URL",
+        "PAPER_SLEEVES_LEDGER_SWITCH_DATE",
+    })
 
     @staticmethod
     @pytest.fixture(scope="class")

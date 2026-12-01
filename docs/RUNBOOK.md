@@ -2442,6 +2442,22 @@ python scripts/paper_lab_ledger.py --status
 python scripts/paper_lab_ledger.py --set-starting-cash 100000 --reason "why"
 ```
 
+The paper-sleeves ledger (`execution/paper_sleeves_ledger.py`, 2026-12-01) is a third file,
+`~/.stockpy_local/paper_sleeves.db`, seeded at daemon start; back it up the same way. While
+`PAPER_SLEEVES_LEDGER_SWITCH_DATE` is unset (the default) nothing trades on it and every sleeve
+still trades the main account. The switch date is read at process start only: set it in `.env`
+and restart the daemon BEFORE the date (a change mid-session would split that session's sleeve
+routing). `--status` reads the databases only (no FMP call) and shows the switch date, whether
+the switch marker is recorded and its UTC instant, whether sleeve entries have moved off the
+main account, the ledger's cash and the sleeve positions per family on each ledger (at cost).
+Once the marker is recorded, moving or clearing the date does not reopen main entries.
+
+```bash
+cp ~/.stockpy_local/paper_sleeves.db ~/.stockpy_local/paper_sleeves_backup_$(date +%Y%m%d_%H%M%S).db
+python scripts/paper_sleeves_ledger.py --status
+python scripts/paper_sleeves_ledger.py --set-starting-cash 1000000 --reason "why"   # only before it has traded
+```
+
 ### Incident log
 
 Document every pause in `$LOCAL_DATA_ROOT/output/decision_log.jsonl` (default

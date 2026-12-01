@@ -70,6 +70,13 @@ RESETTABLE: Tuple[ProcessCache, ...] = (
     # Per-ET-session stale-quote reject tally (paper broker telemetry): a test's
     # rejects would raise a later test's counts and stuck-exit list.
     ProcessCache("execution.stale_quote_rejects", "_REJECTS", "container", None),
+    # Paper-sleeves switch markers already seen (execution/paper_sleeves_ledger.py),
+    # keyed by the main DB URL: a test that records a marker on its temp main DB
+    # must not leave the guard "switched" for a later test on a reused path.
+    ProcessCache("execution.paper_sleeves_ledger", "_MARKERS_SEEN", "container", None),
+    # Its last good "no marker" reads (same key): a test's dormant read must not
+    # let a later test on a reused path skip its own marker read.
+    ProcessCache("execution.paper_sleeves_ledger", "_NO_MARKER_SEEN", "container", None),
     # GET /strategy/rule-studies and /strategy/entry-decisions TTL caches: keyed by
     # (today, output_dir) / (since), not by the DB or settings a test redirects.
     ProcessCache("pilots.rule_studies", "_cache", "container", None),

@@ -1317,6 +1317,10 @@ def _session_baseline_store_isolation(tmp_path_factory) -> Any:
     import execution.paper_lab_ledger as _pll
     _session_lab_url = f"sqlite:///{base / 'session_paper_lab.db'}"
     mp.setattr(_pll, "resolve_paper_lab_database_url", lambda: (_session_lab_url, None))
+    # The separate paper-sleeves ledger (OrchestratorDaemon.start() seeds it too).
+    import execution.paper_sleeves_ledger as _psl
+    _session_sleeves_url = f"sqlite:///{base / 'session_paper_sleeves.db'}"
+    mp.setattr(_psl, "resolve_paper_sleeves_database_url", lambda: (_session_sleeves_url, None))
     try:
         yield
     finally:
@@ -1584,6 +1588,20 @@ def _isolate_paper_lab_db_in_tests(monkeypatch: pytest.MonkeyPatch, tmp_path) ->
 
     lab_url = f"sqlite:///{tmp_path / 'pytest_isolated_paper_lab.db'}"
     monkeypatch.setattr(_pll, "resolve_paper_lab_database_url", lambda: (lab_url, None))
+
+
+@pytest.fixture(autouse=True)
+def _isolate_paper_sleeves_db_in_tests(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+    """Point the paper-sleeves ledger (execution/paper_sleeves_ledger.py) at a
+    private per-test temp file, so no test can create or write the operator's
+    real ``LOCAL_DATA_ROOT/paper_sleeves.db``. Distinct from the per-test main
+    and lab files, so the three ledgers stay three databases in every test.
+    Tests of the resolver itself call
+    ``db_config.resolve_paper_sleeves_database_url`` directly."""
+    import execution.paper_sleeves_ledger as _psl
+
+    sleeves_url = f"sqlite:///{tmp_path / 'pytest_isolated_paper_sleeves.db'}"
+    monkeypatch.setattr(_psl, "resolve_paper_sleeves_database_url", lambda: (sleeves_url, None))
 
 
 @pytest.fixture(autouse=True)

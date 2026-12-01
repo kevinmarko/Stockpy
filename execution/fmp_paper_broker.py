@@ -350,8 +350,9 @@ class FMPPaperBroker(BrokerBase):
         # private fallback book.
         self._quote_book = quote_book
         # ``ledger`` / ``starting_cash``: see PaperAccountStore.__init__. The
-        # paper-lab ledger is opened through execution/paper_lab_ledger.py,
-        # never by passing ledger="lab" by hand.
+        # paper-lab and paper-sleeves ledgers are opened through
+        # execution/paper_lab_ledger.py / execution/paper_sleeves_ledger.py,
+        # never by passing ledger="lab" / "sleeves" by hand.
         self.store = PaperAccountStore(db_url, readonly=readonly, ledger=ledger,
                                        starting_cash=starting_cash)
         self.cost_model = TieredCostModel()
@@ -422,6 +423,31 @@ class FMPPaperBroker(BrokerBase):
                     client_order_id, intent.symbol, stored.filled_qty, stored.filled_avg_price,
                 )
                 return stored
+
+        # 1c. Sleeves switch (execution/paper_sleeves_ledger.py): after the
+        # switch the MAIN ledger refuses a paper-sleeve order that would open
+        # or add exposure (legacy sleeve positions may still be reduced or
+        # closed here). Rejected with its real reason before any quote fetch;
+        # apply_fill repeats the check under the account lock. While the
+        # switch date is unset this reads the main database's switch marker at
+        # most once a minute per database (a good "no marker" read is reused,
+        # and a failed read reuses it too); only a process that never read the
+        # marker successfully fails closed, with its own "marker unreadable"
+        # reason (execution/paper_sleeves_ledger.py::entries_moved_reason).
+        from execution.module_sleeve_ids import is_paper_sleeve_strategy
+
+        switch_refusal = None
+        if is_paper_sleeve_strategy(intent.strategy_id):
+            try:
+                switch_refusal = await asyncio.to_thread(
+                    self.store.ledger_refusal_for_intent,
+                    intent.strategy_id, intent.symbol, intent.side, intent.qty)
+            except Exception as exc:  # noqa: BLE001 -- apply_fill stays authoritative
+                logger.warning("FMPPaperBroker: sleeves-switch check for %s failed: %s", client_order_id, exc)
+                switch_refusal = None
+        if isinstance(switch_refusal, str) and switch_refusal:
+            logger.error("FMPPaperBroker: rejecting %s: %s", client_order_id, switch_refusal)
+            return self._error_result(client_order_id, switch_refusal, OrderStatus.REJECTED)
 
         # 2. Check quantity. `not (finite and > 0)`: a NaN qty is False for
         # `qty <= 0` too, and used to slip through to the fill.
@@ -916,6 +942,24 @@ class FMPPaperBroker(BrokerBase):
         )
         
         if not success:
+            # A ledger refusal (wrong ledger, or a sleeve entry on main after
+            # the sleeves switch) is reported with its real reason, not as a
+            # funds/inventory shortfall.
+            _ledger_reason = None
+            _pop = getattr(self.store, "pop_refusal_reason", None)
+            if callable(_pop):
+                try:
+                    _ledger_reason = _pop(client_order_id)
+                except Exception:  # noqa: BLE001 -- fall back to the generic reason
+                    _ledger_reason = None
+            if isinstance(_ledger_reason, str) and _ledger_reason:
+                return self._error_result(
+                    client_order_id, _ledger_reason, OrderStatus.REJECTED,
+                    quote_context=(
+                        {**quote_context, "reject_reason": _ext_codes().EXT_LEDGER_REFUSED}
+                        if quote_context is not None else None
+                    ),
+                )
             return self._error_result(
                 client_order_id, "Insufficient funds or inventory", OrderStatus.REJECTED,
                 quote_context=(

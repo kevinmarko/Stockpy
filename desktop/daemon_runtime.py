@@ -624,6 +624,7 @@ class OrchestratorDaemon:
         self._mark_interrupted_runs()
         self._ensure_live_trade_proposals_table()
         self._ensure_paper_lab_ledger()
+        self._ensure_paper_sleeves_ledger()
         self._start_finbert_preload()
         # Synthetic-data gate (pipeline/synthetic_gate.py): every cycle on this
         # engine computes but writes nothing (no queue, snapshot, dashboards,
@@ -1196,6 +1197,26 @@ class OrchestratorDaemon:
                 logger.info("OrchestratorDaemon: paper-lab ledger not opened (disabled or unavailable).")
         except Exception as exc:  # noqa: BLE001 - CONSTRAINT #6
             logger.warning("OrchestratorDaemon: could not ensure the paper-lab ledger: %s", exc)
+
+    @staticmethod
+    def _ensure_paper_sleeves_ledger() -> None:
+        """Create and seed the separate paper-sleeves ledger if it does not
+        exist yet (execution/paper_sleeves_ledger.py). Seeds
+        PAPER_SLEEVES_STARTING_CASH once, never re-seeds, places no orders and
+        does not route anything (the sleeves keep the main account until the
+        switch). Logs the switch state once. Paper only. Best-effort; never raises."""
+        try:
+            from execution import paper_sleeves_ledger as _psl
+
+            if not _psl.ensure_sleeves_ledger():
+                logger.info("OrchestratorDaemon: paper-sleeves ledger not opened (disabled or unavailable).")
+            sd = _psl.switch_date()
+            logger.info(
+                "OrchestratorDaemon: paper-sleeves ledger switch date %s.",
+                sd.isoformat() if sd else "not set (sleeves trade the main account)",
+            )
+        except Exception as exc:  # noqa: BLE001 - CONSTRAINT #6
+            logger.warning("OrchestratorDaemon: could not ensure the paper-sleeves ledger: %s", exc)
 
     @staticmethod
     def _ensure_live_trade_proposals_table() -> None:
