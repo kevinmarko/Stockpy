@@ -448,6 +448,8 @@ ALLOWED_KEYS: tuple[str, ...] = (
     "FMP_EARNINGS_REFRESH_HOURS",         # int  — earnings cadence gate (near a stored event)
     "FMP_EARNINGS_NEAR_EVENT_DAYS",       # int  — days either side of an event that use the near cadence
     "FMP_EARNINGS_STALE_HOURS",           # int  — earnings cadence away from an event (<= 48)
+    "FMP_EARNINGS_FETCH_LIMIT",           # int  — rows per /earnings call, newest first (0 = full history)
+    "FMP_DIVIDENDS_RECENT_LIMIT_ENABLED", # bool — /dividends limit=N for corporate actions + catalyst calendar
     "FMP_INSIDER_REFRESH_DAYS",           # int  — insider cadence gate
     "FMP_INSIDER_MIN_LAG_DAYS",           # int  — quarter-close lag before an aggregate is read
     "FMP_ECON_INDICATORS",                # str  — comma-separated series names (not JSON)

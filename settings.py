@@ -2182,6 +2182,35 @@ class Settings(BaseSettings):
             "Only consulted when FMP_EARNINGS_ENABLED is True."
         ),
     )
+    FMP_EARNINGS_FETCH_LIMIT: int = Field(
+        default=12,
+        ge=0,
+        le=500,
+        description=(
+            "FMP PR 6: rows requested per /earnings call (newest first). Default "
+            "12 = the next two scheduled dates plus about ten reported quarters "
+            "(2.5 years), which is everything the paper earnings blackout, "
+            "Days_To_Earnings, the trailing surprise and the news catalyst read "
+            "(about 89% fewer bytes than the full history). The stored "
+            "earnings_events archive is not trimmed. 0 = the old behaviour "
+            "(full history on every call). The research scripts "
+            "(lab_backtest, backfill_news_history) always fetch the full "
+            "history. Only consulted when FMP_EARNINGS_ENABLED is True or the "
+            "news catalyst / catalyst calendar fall back to FMP."
+        ),
+    )
+    FMP_DIVIDENDS_RECENT_LIMIT_ENABLED: bool = Field(
+        default=True,
+        description=(
+            "FMP PR 6: when True, the paper corporate-actions step and the "
+            "catalyst calendar ask FMP /dividends for only the recent rows they "
+            "read (limit=N, newest first; the paper step sizes N from the age "
+            "of the position and widens once if the page does not cover it) "
+            "instead of the full history. The fundamentals static cache always "
+            "keeps the full history (dividend growth needs about 6.5 years). "
+            "False = the old full-history call everywhere."
+        ),
+    )
     FMP_INSIDER_REFRESH_DAYS: int = Field(
         default=7,
         description=(

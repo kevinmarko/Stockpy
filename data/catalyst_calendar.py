@@ -164,7 +164,13 @@ def earnings_leg(symbol: str, today: date, end: date, *,
                  now_fn: Callable[[], datetime] = lambda: datetime.now(timezone.utc)) -> Dict[str, Any]:
     """Next FMP earnings date on/after ``today`` for ``symbol``."""
     source = f"fmp:/{_EP_EARNINGS}"
-    as_of, payload, err = _fetch(_EP_EARNINGS, lambda: fmp_client.earnings(symbol), now_fn)
+    # The shared, memoised read with the configured row limit (FMP PR 6): the
+    # same payload the pipeline's earnings feed and the news catalyst use, never
+    # a second uncached full-history download in one process.
+    from data.fmp_feeds_company import earnings_fetch_limit, earnings_payload
+
+    as_of, payload, err = _fetch(
+        _EP_EARNINGS, lambda: earnings_payload(symbol, limit=earnings_fetch_limit()), now_fn)
     if err is not None:
         return err
     if not isinstance(payload, list):

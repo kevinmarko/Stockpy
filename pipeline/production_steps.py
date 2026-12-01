@@ -3085,10 +3085,11 @@ def _apply_fmp_earnings(dashboard_df: pd.DataFrame, deadline: Optional[float] = 
     try:
         import time as _time
 
-        from data.fmp_feeds_company import fetch_earnings_rows
+        from data.fmp_feeds_company import earnings_fetch_limit, fetch_earnings_rows
         from data.historical_store import HistoricalStore
 
         store = HistoricalStore()
+        fetch_limit = earnings_fetch_limit()
         refresh_hours = float(getattr(settings, "FMP_EARNINGS_REFRESH_HOURS", 12) or 12)
         raw_budget = getattr(settings, "FMP_MAX_SECONDS_PER_CYCLE", None)
         max_seconds = max(0.0, float(120.0 if raw_budget is None else raw_budget))
@@ -3141,7 +3142,7 @@ def _apply_fmp_earnings(dashboard_df: pd.DataFrame, deadline: Optional[float] = 
             )
 
             if not fresh_enough and not budget_exhausted:
-                rows = fetch_earnings_rows(sym, strict=True)
+                rows = fetch_earnings_rows(sym, strict=True, limit=fetch_limit)
                 if rows:
                     store.upsert_earnings_events(rows)
                 elif rows is not None:
@@ -4117,10 +4118,13 @@ class StrategyEvalStep(PipelineStep):
         # behavior until an operator flips a flag in .env. Placed here, next
         # to the other _apply_* feature writers and AFTER the Earnings_Date
         # write-back above, because _apply_fmp_earnings becomes a SECOND
-        # source for that shared column. None of these eight is read by
-        # scoring, sizing, or execution -- see config.COLUMN_SCHEMA's "FMP
-        # DIAGNOSTIC FEEDS" section for why that is also the no-lookahead
-        # guarantee for this series.
+        # source for that shared column. Seven of these eight are read by
+        # nothing that scores, sizes or executes -- see config.COLUMN_SCHEMA's
+        # "FMP DIAGNOSTIC FEEDS" section for why that is also the no-lookahead
+        # guarantee for those series. The exception is the earnings feed: its
+        # ``earnings_events`` table gates paper BUYs (the earnings blackout,
+        # ``next_earnings_by_symbol``), so it is a gate input, not a display
+        # column.
         # Shared monotonic wall-clock budget for per-symbol FMP diagnostic
         # feeds, split via _fmp_next_feed_deadline (see its docstring) so
         # EVERY feed -- including the last-queued one -- is guaranteed at

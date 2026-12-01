@@ -147,6 +147,11 @@ RESETTABLE: Tuple[ProcessCache, ...] = (
     # test's capped walk must not exclude the symbol from a later test's batch.
     ProcessCache("data.fmp_news_store", "_BATCH_CAPPED_DAY", "container", None),
     ProcessCache("data.fmp_news_store", "_BATCH_FOREIGN_DAY", "container", None),
+    # FMP PR 6: the per-(symbol, limit) /earnings payload memo (10 min) and its
+    # per-key locks: the key does not capture the fake FMP a test patches, so a
+    # memoised payload would be served to a later test with no fetch.
+    ProcessCache("data.fmp_feeds_company", "_EARNINGS_MEMO", "container", None),
+    ProcessCache("data.fmp_feeds_company", "_EARNINGS_MEMO_KEY_LOCKS", "container", None),
 )
 
 RESETTABLE_NAMES = frozenset(c.name for c in RESETTABLE)
