@@ -136,9 +136,24 @@ Applies to whichever agent does the work — Claude Code or Antigravity — with
   open-ended re-prompt.
 - **Decompose isolated, mechanical subtasks to a subagent** (writing/extending a test file, a
   migration, a schema stub). `test-writer` (`.claude/agents/test-writer.md` /
-  `.agents/agents/test-writer.md`) is the ready-made subagent for "write tests for `<module>`." For
-  hard multi-file refactoring, don't default a subagent to a cheap model tier: Claude Code — leave
-  `model:` unset so it inherits the session's model; Antigravity — use `model: pro`.
+  `.agents/agents/test-writer.md`) is the ready-made subagent for "write tests for `<module>`."
+- **Model tier per subagent (operator, 2026-12-01): Sonnet by default, Opus only for the most
+  complex work.** Set the model on every subagent explicitly and say in chat which tier you chose
+  and why.
+  - *Sonnet* (`model: sonnet`): anything it can handle. That covers mechanical or well-specified
+    work: tests for a named module, docs, a migration or schema stub, applying a reviewed diff,
+    rebases, log and file searches, lint and CI fixes, wiring a fully specified plan, running and
+    reporting a check, and first-pass code review.
+  - *Opus* (`model: opus`): only the most complex work. That means a multi-file change to trading,
+    sizing, validation or data-integrity logic that needs judgment beyond its plan; subtle
+    concurrency, lookahead or quota/accounting reasoning; or a root-cause hunt with no clear lead.
+    The real-money `rh-*` agents keep their pinned `model: opus`.
+  - *Fable* is the advisor for the hardest design questions: give it the code and the question,
+    not your conclusion.
+  - If a Sonnet agent stalls or returns shallow work, re-run that piece on Opus and say so. Don't
+    start on Opus "to be safe".
+  - Antigravity's agent files keep their explicit `model: pro`; this rule covers Claude Code
+    subagents.
 - **`CLAUDE.md` and `AGENTS.md` are exact mirrors** (`AGENTS.md`'s first line is `# CLAUDE.md`).
   `.claude/hooks/sync_agent_docs.sh` / `.agents/hooks/sync_agent_docs.sh` copy whichever was just
   edited onto the other; `tests/test_agent_docs_sync.py` fails `make ci` if they differ.
