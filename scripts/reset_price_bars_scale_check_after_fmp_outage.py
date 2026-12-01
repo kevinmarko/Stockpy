@@ -21,9 +21,9 @@ in their history is never found.
 What it does
 ------------
 1. Finds every symbol with a ``price_bars`` row whose ``fetched_at`` is at or
-   after the outage start (``--since``, default ``2026-11-30T19:00Z``, the
-   start the plan gives; check it against the first FMP 429 in
-   ``investyo.log`` and pass the exact time if it differs).
+   after the outage start (``--since``, default ``2026-11-30T12:45Z``: the
+   first FMP HTTP 429 in the Mac's ``investyo.log`` is at 07:45:14 ET; an
+   earlier ``--since`` only selects more symbols).
    ``--fallback-only`` narrows that to symbols whose rows fetched since then
    include a non-``fmp`` source.
 2. Prints the symbol count and the one-time cost: the next write-mode top-up of
@@ -62,9 +62,9 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-#: Outage start from the plan (revision 3a, B1): the first FMP 429 of the
-#: 2026-11-30 outage. Pass ``--since`` with the exact log time if it differs.
-DEFAULT_OUTAGE_START_UTC = "2026-11-30T19:00:00+00:00"
+#: Outage start (plan revision 3a, B1): the first FMP HTTP 429 of the
+#: 2026-11-30 outage, 07:45:14 ET in the Mac's investyo.log (checked 12-01).
+DEFAULT_OUTAGE_START_UTC = "2026-11-30T12:45:00+00:00"
 #: Bytes FMP sends per daily bar (measured: FMP API usage guide, section 3.2).
 BYTES_PER_BAR = 140
 #: The per-process-label daily cap on FMP EOD bytes (plan section 4.2, PR 2a),

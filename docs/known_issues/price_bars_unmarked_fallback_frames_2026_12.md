@@ -67,9 +67,10 @@ set to symbols with a non-`fmp` row fetched since the start. No vendor call is m
 
 ## Operator steps
 
-1. Check the outage start. The script's default is **2026-11-30T19:00Z**, the start the plan gives.
-   `fmp_data_usage_limit_2026_11.md` puts the first refusals at about **12:27 ET (17:27Z)**, so take
-   the exact time of the first FMP 429 in `investyo.log` and pass it with `--since` if it differs.
+1. Check the outage start. The script's default is **2026-11-30T12:45Z**: the first FMP HTTP 429 in
+   the Mac's `investyo.log` is at 07:45:14 ET (on `news/stock`), earlier than the plan's 19:00Z and
+   the ~12:27 ET cooldown in `fmp_data_usage_limit_2026_11.md`. An earlier `--since` only selects
+   more symbols, so keep the default unless the log shows an even earlier failure.
    An earlier start only selects more symbols (a superset), so when in doubt use the earlier one.
 2. `python scripts/reset_price_bars_scale_check_after_fmp_outage.py --since <start>`: read the count
    and the estimate.

@@ -76,7 +76,7 @@ def _run(store, **kw):
 
 
 def test_default_outage_start_is_the_plans():
-    assert script.parse_since(script.DEFAULT_OUTAGE_START_UTC) == datetime(2026, 11, 30, 19, tzinfo=timezone.utc)
+    assert script.parse_since(script.DEFAULT_OUTAGE_START_UTC) == datetime(2026, 11, 30, 12, 45, tzinfo=timezone.utc)
 
 
 def test_dry_run_is_the_default_and_deletes_nothing(seeded):
