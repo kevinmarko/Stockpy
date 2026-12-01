@@ -67,6 +67,10 @@ FIRST_YEAR = 2004
 HISTORY_QUARTERS = 8
 STOP_MIN_USABLE_YEARS = 8
 STOP_MIN_FLAGGED_MEDIAN = 25
+#: A usable year needs at least this share of the rebalance universe measured at EVERY
+#: rebalance that year (fixed 2026-12-01, before any data was read; the registration
+#: left "usable year" undefined, and one measured name in 500 is not a cross-section).
+STOP_MIN_MEASURED_SHARE = 0.5
 EXPECTED_COLUMNS = ("symbol", "year", "quarter", "source", "fetched_at", "total_purchases", "total_sales")
 
 #: The junk filter's reasons, in the registered order.
@@ -369,6 +373,8 @@ def coverage_by_year(rows: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
             "abnormal_selling_per_rebalance_mean": float(np.mean([r["abnormal_selling"] for r in rs])),
             "abnormal_selling_per_rebalance_median": float(np.median([r["abnormal_selling"] for r in rs])),
             "every_rebalance_has_a_measured_name": all(r["measured"] > 0 for r in rs),
+            "every_rebalance_half_measured": all(
+                r["universe"] > 0 and r["measured"] / r["universe"] >= STOP_MIN_MEASURED_SHARE for r in rs),
         })
     return out
 
@@ -430,7 +436,7 @@ def stop_rule(rows: Sequence[Dict[str, Any]], by_year: Sequence[Dict[str, Any]])
     every rebalance. Also the exit-flag kill rule's firing rate (flagged share
     of measured symbol-quarters, pooled; the registration kills below 1% or
     above 25%)."""
-    usable_years = [y["year"] for y in by_year if y["every_rebalance_has_a_measured_name"]]
+    usable_years = [y["year"] for y in by_year if y["every_rebalance_half_measured"]]
     nb = [r["net_buying"] for r in rows]
     sl = [r["abnormal_selling"] for r in rows]
     nb_med = float(np.median(nb)) if nb else None
@@ -447,7 +453,8 @@ def stop_rule(rows: Sequence[Dict[str, Any]], by_year: Sequence[Dict[str, Any]])
     return {
         "stop": bool(reasons), "reasons": reasons,
         "usable_years": len(usable_years), "usable_year_list": usable_years,
-        "min_usable_years": STOP_MIN_USABLE_YEARS, "min_flagged_median": STOP_MIN_FLAGGED_MEDIAN,
+        "min_usable_years": STOP_MIN_USABLE_YEARS, "min_measured_share": STOP_MIN_MEASURED_SHARE,
+        "min_flagged_median": STOP_MIN_FLAGGED_MEDIAN,
         "net_buying_median_per_quarter": nb_med, "abnormal_selling_median_per_quarter": sl_med,
         "entry_flag_median_below_25": nb_med is None or nb_med < STOP_MIN_FLAGGED_MEDIAN,
         "exit_flag_median_below_25": sl_med is None or sl_med < STOP_MIN_FLAGGED_MEDIAN,

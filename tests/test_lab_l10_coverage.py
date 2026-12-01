@@ -261,27 +261,27 @@ def test_omission_check_counts_missing_and_zero_quarters_inside_each_span():
 
 
 def test_stop_rule():
-    ok = [_rec(y, 30, 25) for y in range(2005, 2015) for _ in range(4)]
+    ok = [_rec(y, 30, 25, measured=300) for y in range(2005, 2015) for _ in range(4)]
     s = li.stop_rule(ok, li.coverage_by_year(ok))
     assert not s["stop"] and s["usable_years"] == 10 and s["net_buying_median_per_quarter"] == 30
     assert not s["entry_flag_median_below_25"] and not s["exit_flag_median_below_25"]
     # fewer than 8 usable years
-    few = [_rec(y, 30, 30) for y in range(2005, 2012) for _ in range(4)]
+    few = [_rec(y, 30, 30, measured=300) for y in range(2005, 2012) for _ in range(4)]
     s = li.stop_rule(few, li.coverage_by_year(few))
     assert s["stop"] and s["usable_years"] == 7 and "fewer than 8 usable years" in s["reasons"][0]
     # a median under 25 net-buying names (a mean over 25 does not rescue it)
-    low = [_rec(y, nb, 30) for y in range(2005, 2015) for nb in (5, 5, 100, 5)]
+    low = [_rec(y, nb, 30, measured=300) for y in range(2005, 2015) for nb in (5, 5, 100, 5)]
     s = li.stop_rule(low, li.coverage_by_year(low))
     assert s["stop"] and s["entry_flag_median_below_25"] and s["net_buying_median_per_quarter"] == 5
     # exactly 25 is not under 25
-    edge = [_rec(y, 25, 25) for y in range(2005, 2015) for _ in range(4)]
+    edge = [_rec(y, 25, 25, measured=300) for y in range(2005, 2015) for _ in range(4)]
     assert not li.stop_rule(edge, li.coverage_by_year(edge))["stop"]
     # the selling median is stated separately and is informational
-    sell_low = [_rec(y, 30, 3) for y in range(2005, 2015) for _ in range(4)]
+    sell_low = [_rec(y, 30, 3, measured=300) for y in range(2005, 2015) for _ in range(4)]
     s = li.stop_rule(sell_low, li.coverage_by_year(sell_low))
     assert not s["stop"] and s["exit_flag_median_below_25"] and s["abnormal_selling_median_per_quarter"] == 3
     # a year with no measured name at one rebalance is not usable
-    gap = [_rec(y, 30, 30) for y in range(2005, 2015) for _ in range(4)]
+    gap = [_rec(y, 30, 30, measured=300) for y in range(2005, 2015) for _ in range(4)]
     gap[0] = _rec(2005, 30, 30, measured=0)
     assert li.stop_rule(gap, li.coverage_by_year(gap))["usable_years"] == 9
     # no rebalances at all: stop, with the medians unavailable
@@ -473,3 +473,18 @@ def test_lab_insider_imports_no_price_return_or_database_code_and_reads_only_the
 def test_the_study_file_notes_that_the_three_matching_measures_were_fixed_before_any_return():
     text = (REPO / "docs" / "experiments" / "l10_insider.md").read_text(encoding="utf-8")
     assert "- 2026-12-01 (coverage pass" in text and "before any return" in text
+
+
+def test_usable_year_needs_half_the_universe_measured_at_every_rebalance():
+    # 10 years, but every rebalance measures only 100 of 500 names: no usable year.
+    thin = [_rec(y, 30, 30, measured=100) for y in range(2005, 2015) for _ in range(4)]
+    s = li.stop_rule(thin, li.coverage_by_year(thin))
+    assert s["stop"] and s["usable_years"] == 0 and s["min_measured_share"] == 0.5
+    # one thin rebalance makes its whole year unusable
+    mixed = [_rec(y, 30, 30, measured=300) for y in range(2005, 2015) for _ in range(4)]
+    mixed[0] = _rec(2005, 30, 30, measured=249)
+    s = li.stop_rule(mixed, li.coverage_by_year(mixed))
+    assert s["usable_years"] == 9 and 2005 not in s["usable_year_list"]
+    # exactly half counts
+    edge = [_rec(y, 30, 30, measured=250) for y in range(2005, 2015) for _ in range(4)]
+    assert li.stop_rule(edge, li.coverage_by_year(edge))["usable_years"] == 10

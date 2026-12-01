@@ -259,3 +259,9 @@ read dates or gates change.
   inference, multiple-testing budget, pass and kill rules, the two primary tests and the four named exploratory
   variants are exactly as registered; no return, momentum or book was computed or read; there is still no paper arm.
   The coverage table from the Mac run goes in a later dated note, before any return is computed.
+- 2026-12-01 (second note, same day, still before any data or return was read): the "usable year" in the STOP
+  rule is tightened. A usable year is a rebalance year in which **at least half of the rebalance universe is
+  measured (sparsity rule) at every rebalance** that year (`STOP_MIN_MEASURED_SHARE = 0.5`), replacing "at least one
+  measured symbol-quarter", which one name in 500 would satisfy and so could never stop the study. Nothing else
+  changes: the 8-year floor, the 25-name median on the net-buying flag, the flags, the junk filter, the
+  point-in-time join, the matching measures, the arms, the tests, alpha and the pass criteria are as registered.
