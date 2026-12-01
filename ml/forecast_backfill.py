@@ -258,74 +258,81 @@ class AgenticForecastBackfiller:
     def step_1_fetch_data(self) -> pd.DataFrame:
         """Step 1: Fetch daily OHLCV price and volume data using FMP or fallback providers.
 
-        With ``use_fmp`` the FMP fetch is a bulk job (``data/fmp_usage.py``):
-        it needs admission for EVERY ticker first, printed with the remaining
-        budget. A refusal raises ``data.fmp_usage.NotAdmitted`` before any
-        request, records no watchlist strike and tries no other provider. A
-        ticker refused inside the job (its reservation used, or a shared quota
-        stop) is dropped from this run with no strike and no yfinance fallback:
-        a local budget rule is not evidence the symbol has no data."""
+        With ``use_fmp`` the bars come from the FMP bar store
+        (``data/eod_bar_store.py``) through a bulk job admitted by
+        ``data/fmp_usage.py``, printed with the remaining budget. A whole-list
+        refusal raises ``data.fmp_usage.NotAdmitted`` before any request,
+        records no watchlist strike and tries no other provider. A ticker the
+        job did not serve (outside the admitted prefix, refused inside the job,
+        an outage, not fetched) is dropped from this run with no strike and no
+        yfinance fallback: a local budget rule is not evidence the symbol has
+        no data."""
         logger.info("[*] Step 1: Fetching historical data for %d tickers...", len(self.tickers))
         price_dict: Dict[str, pd.Series] = {}
         volume_dict: Dict[str, pd.Series] = {}
         refused: List[str] = []
 
-        # Sourcing via FMP Provider
+        # Sourcing via the FMP bar store (PR 2b, plan
+        # .claude/fmp_bar_store_implementation_plan.md): one job admitted by
+        # data/fmp_usage.py tops the store up (only what it lacks), then each
+        # ticker is read offline; no plain historical_eod call (it was silently
+        # capped near 5,000 rows). need_ohlc also fills Volume on Close-only
+        # seeded rows (step 2 drops a row with no Volume). A whole-list refusal
+        # raises NotAdmitted before any request (PR 2a). A ticker the job could
+        # not serve (refused inside the job, an outage, not fetched) is not a
+        # watchlist strike and gets no CompositeProvider/yfinance fallback: it
+        # is dropped from this run only.
+        unavailable: Dict[str, str] = {}
+        from data import eod_bar_store
+
+        store_on = eod_bar_store.store_enabled()
+        if store_on and not self.use_fmp:
+            # While the store is on, no EOD history is fetched outside it or
+            # without admission (review finding e): a provider-only run is refused.
+            raise RuntimeError(
+                "forecast backfill: use_fmp=False is refused while EOD_BAR_STORE_ENABLED is on (daily bars "
+                "come only from the FMP bar store); run with FMP, or switch the store off for a provider run")
         if self.use_fmp:
-            from data import fmp_usage
+            from data.fmp_usage import NotAdmitted
 
-            per_ticker = fmp_usage.estimate_eod_bytes(self.start_date, self.end_date)
-            job = fmp_usage.admit(
-                "forecast_backfill", {t: per_ticker for t in self.tickers},
-                refetch_allowance_mb=max(1.0, 0.1 * per_ticker * len(self.tickers) / fmp_usage.MB),
-                force=bool(getattr(self, "force_fmp_admission", False)),
-            )
-            print(job.describe(), file=sys.stderr)
-            job.require_complete()
             try:
-                from data import fmp_client
-                from data.fmp_client import FMPRequestSkipped, FMPUnavailable
-
-                for ticker in self.tickers:
-                    try:
-                        if job.metered:
-                            payload = fmp_client.historical_eod(
-                                ticker,
-                                variant="dividend-adjusted",
-                                from_date=self.start_date,
-                                to_date=self.end_date,
-                                job=job,
-                            )
-                        else:
-                            payload = fmp_client.historical_eod(
-                                ticker,
-                                variant="dividend-adjusted",
-                                from_date=self.start_date,
-                                to_date=self.end_date,
-                            )
-                        if payload and isinstance(payload, list):
-                            df_t = pd.DataFrame(payload)
-                            if "date" in df_t.columns and "adjClose" in df_t.columns:
-                                df_t["date"] = pd.to_datetime(df_t["date"])
-                                df_t.set_index("date", inplace=True)
-                                df_t.sort_index(inplace=True)
-                                price_dict[ticker] = df_t["adjClose"].rename(ticker)
-                                vol_col = "volume" if "volume" in df_t.columns else "unadjustedVolume"
-                                if vol_col in df_t.columns:
-                                    volume_dict[ticker] = df_t[vol_col].rename(ticker)
-                    except FMPRequestSkipped as exc:
-                        if getattr(exc, "cause", None) in ("not_admitted", "local_cap"):
-                            refused.append(ticker)
-                            logger.warning("FMP refused %s by a local budget rule (%s); dropped from "
-                                           "this run with no strike and no fallback.", ticker, exc)
-                        else:
-                            logger.warning("FMP fetch failed for %s: %s", ticker, exc)
-                    except Exception as exc:
-                        logger.warning("FMP fetch failed for %s: %s", ticker, exc)
+                res = eod_bar_store.load_frames(
+                    "forecast_backfill", list(self.tickers), eod_bar_store.RETURNS_VARIANT,
+                    self.start_date, self.end_date, need_ohlc=True,
+                    force=bool(getattr(self, "force_fmp_admission", False)),
+                    echo=lambda line: print(line, file=sys.stderr),
+                )
             except Exception as exc:
-                logger.warning("FMP client unavailable (%s). Falling back to CompositeProvider/Store.", exc)
-            finally:
-                job.close()
+                # Our own failure is never the ticker's: no strike, no fallback.
+                logger.warning("FMP bar store unavailable (%s); no FMP bars this run.", exc)
+                res = None
+                unavailable = {t: f"error:{type(exc).__name__}" for t in self.tickers}
+            if res is not None:
+                if res.job is not None and res.job.refused:
+                    raise NotAdmitted(res.job)
+                if res.job is not None and not res.job.complete:
+                    # Never train on a budget-truncated prefix (plan section 4.3); the
+                    # prefix's bars stay in the store for the next run.
+                    raise eod_bar_store.PartialAdmission(res.job)
+                for ticker, frame in res.frames.items():
+                    close = frame["Close"].dropna()
+                    if close.empty:
+                        continue
+                    price_dict[ticker] = close.rename(ticker)
+                    volume_dict[ticker] = frame["Volume"].rename(ticker)
+                unavailable = dict(res.unavailable)
+                if store_on:
+                    # A definite empty store answer: dropped with no strike, and no
+                    # other provider is asked (review finding e).
+                    for t in self.tickers:
+                        if t not in price_dict and t not in unavailable:
+                            unavailable[t] = "no FMP bars in the window"
+            refused = [t for t in self.tickers if t in unavailable]
+            if refused:
+                logger.warning(
+                    "FMP bars unavailable for %d ticker(s) (no strike, no yfinance fallback): %s",
+                    len(refused), {t: unavailable[t] for t in refused},
+                )
 
         if refused:
             for t in refused:
@@ -334,7 +341,8 @@ class AgenticForecastBackfiller:
             self.dropped_tickers = list(refused)
 
         # Fallback to CompositeProvider / HistoricalStore if FMP returned partial/no data
-        missing_tickers = [t for t in self.tickers if t not in price_dict or price_dict[t].empty]
+        missing_tickers = [] if store_on else [t for t in self.tickers
+                                               if (t not in price_dict or price_dict[t].empty) and t not in refused]
         if missing_tickers:
             try:
                 from data.market_data import CompositeProvider, MarketDataError
@@ -364,7 +372,8 @@ class AgenticForecastBackfiller:
         succeeded = [t for t in self.tickers if t not in still_missing]
         try:
             from pilots.watchlist_writer import record_fetch_failures
-            permanently_removed = record_fetch_failures(still_missing, succeeded_symbols=succeeded)
+            permanently_removed = record_fetch_failures(
+                [t for t in still_missing if t not in refused], succeeded_symbols=succeeded)
             if permanently_removed:
                 logger.warning(
                     "Permanently removed %d ticker(s) from watchlist.txt due to 3 consecutive failures: %s",

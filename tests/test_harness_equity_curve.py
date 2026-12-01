@@ -199,8 +199,9 @@ class TestBuildMacroBenchmarkCurve:
 
 
 class TestSpyReturnSeriesFmpPrimary:
-    """``_spy_return_series`` is FMP-primary, yfinance-fallback (see
-    ``_spy_return_series_fmp``/``_spy_return_series_yfinance``). Both tiers
+    """``_spy_return_series`` reads the FMP bar store (``_spy_return_series_fmp``);
+    the provider tier (``_spy_return_series_yfinance``) runs only while the store
+    is switched off (PR 2b). Both tiers
     are patched directly by their exact qualified names -- the dispatcher
     itself (``_spy_return_series``) is what every OTHER test in this file
     patches wholesale, so those tests are unaffected by this internal split.
@@ -226,34 +227,23 @@ class TestSpyReturnSeriesFmpPrimary:
         assert result is not None
         pd.testing.assert_series_equal(result, fmp_series.reindex(idx), check_names=False)
 
-    def test_fmp_none_falls_back_to_yfinance(self, monkeypatch):
+    def test_store_miss_is_unavailable_and_never_yfinance(self, monkeypatch):
+        """PR 2b (plan I7): while the bar store is on, a SPY miss is "unavailable"."""
         idx = self._idx()
-        yf_series = pd.Series(0.0003, index=idx)
-        monkeypatch.setattr(
-            "validation.harness._spy_return_series_fmp",
-            lambda oos_index, s, e: None,
-        )
-        monkeypatch.setattr(
-            "validation.harness._spy_return_series_yfinance",
-            lambda oos_index, s, e: yf_series.reindex(oos_index),
-        )
-        result = _spy_return_series(idx, "2020-01-01", "2020-06-30")
-        assert result is not None
-        pd.testing.assert_series_equal(result, yf_series.reindex(idx), check_names=False)
-
-    def test_fmp_raises_falls_back_to_yfinance(self, monkeypatch):
-        # _spy_return_series_fmp itself never raises in practice (its own body
-        # is fully try/except-guarded per CONSTRAINT #6), but the dispatcher
-        # ALSO defensively wraps the FMP call (belt-and-suspenders) so a
-        # raising FMP tier -- however that might happen -- still falls back
-        # to yfinance instead of propagating.
-        idx = self._idx()
-        yf_series = pd.Series(0.0002, index=idx)
+        monkeypatch.setattr("validation.harness._spy_return_series_fmp", lambda oos_index, s, e: None)
 
         def _boom(oos_index, s, e):
-            raise RuntimeError("network boom")
+            raise AssertionError("no yfinance tier while the bar store is on")
 
-        monkeypatch.setattr("validation.harness._spy_return_series_fmp", _boom)
+        monkeypatch.setattr("validation.harness._spy_return_series_yfinance", _boom)
+        assert _spy_return_series(idx, "2020-01-01", "2020-06-30") is None
+
+    def test_store_off_uses_the_provider_path(self, monkeypatch):
+        from settings import settings
+
+        idx = self._idx()
+        yf_series = pd.Series(0.0003, index=idx)
+        monkeypatch.setattr(settings, "EOD_BAR_STORE_ENABLED", False)
         monkeypatch.setattr(
             "validation.harness._spy_return_series_yfinance",
             lambda oos_index, s, e: yf_series.reindex(oos_index),
@@ -262,8 +252,24 @@ class TestSpyReturnSeriesFmpPrimary:
         assert result is not None
         pd.testing.assert_series_equal(result, yf_series.reindex(idx), check_names=False)
 
-    def test_both_tiers_fail_yields_none(self, monkeypatch):
+    def test_store_tier_raising_is_unavailable(self, monkeypatch):
+        # _spy_return_series_fmp never raises in practice (its own body is
+        # try/except-guarded per CONSTRAINT #6); the dispatcher wraps it too.
         idx = self._idx()
+
+        def _boom(oos_index, s, e):
+            raise RuntimeError("boom")
+
+        monkeypatch.setattr("validation.harness._spy_return_series_fmp", _boom)
+        monkeypatch.setattr("validation.harness._spy_return_series_yfinance",
+                            lambda *a: (_ for _ in ()).throw(AssertionError("no yfinance")))
+        assert _spy_return_series(idx, "2020-01-01", "2020-06-30") is None
+
+    def test_both_tiers_fail_yields_none(self, monkeypatch):
+        from settings import settings
+
+        idx = self._idx()
+        monkeypatch.setattr(settings, "EOD_BAR_STORE_ENABLED", False)
         monkeypatch.setattr(
             "validation.harness._spy_return_series_fmp",
             lambda oos_index, s, e: None,
@@ -274,52 +280,33 @@ class TestSpyReturnSeriesFmpPrimary:
         )
         assert _spy_return_series(idx, "2020-01-01", "2020-06-30") is None
 
-    def test_fmp_tier_unset_api_key_degrades_to_none_not_a_raise(self, monkeypatch):
-        # historical_eod_full_range raises FMPUnavailable synchronously when
-        # FMP_API_KEY is unset -- confirm _spy_return_series_fmp swallows it
-        # (CONSTRAINT #6) rather than letting the dispatcher see an exception.
+    def test_store_tier_uncovered_spy_is_none_with_zero_requests(self, monkeypatch):
         from validation.harness import _spy_return_series_fmp
-        from data.fmp_client import FMPUnavailable
 
-        def _raise_unavailable(*args, **kwargs):
-            raise FMPUnavailable("FMP_API_KEY is not set")
-
-        monkeypatch.setattr(
-            "data.fmp_client.historical_eod_full_range", _raise_unavailable
-        )
+        calls = []
+        monkeypatch.setattr("data.fmp_client.historical_eod_full_range",
+                            lambda *a, **k: calls.append(a) or [])
         idx = self._idx()
         assert _spy_return_series_fmp(idx, "2020-01-01", "2020-06-30") is None
+        assert calls == []  # the harness never fetches
 
-    def test_fmp_tier_empty_payload_degrades_to_none(self, monkeypatch):
-        from validation.harness import _spy_return_series_fmp
-
-        monkeypatch.setattr(
-            "data.fmp_client.historical_eod_full_range", lambda *a, **k: []
-        )
-        idx = self._idx()
-        assert _spy_return_series_fmp(idx, "2020-01-01", "2020-06-30") is None
-
-    def test_fmp_tier_real_payload_builds_return_series(self, monkeypatch):
+    def test_store_tier_reads_stored_bars(self, monkeypatch):
+        from data import eod_bar_store as ebs
+        from tests._eod_bar_store_fakes import install_fake_vendor, make_bars
         from validation.harness import _spy_return_series_fmp
 
         idx = self._idx()
-        payload = [
-            {
-                "date": d.strftime("%Y-%m-%d"),
-                "open": 400.0 + i * 0.1,
-                "high": 401.0 + i * 0.1,
-                "low": 399.0 + i * 0.1,
-                "close": 400.0 + i * 0.2,
-                "volume": 1_000_000,
-            }
-            for i, d in enumerate(idx)
-        ]
-        monkeypatch.setattr(
-            "data.fmp_client.historical_eod_full_range", lambda *a, **k: payload
-        )
-        result = _spy_return_series_fmp(idx, "2020-01-01", "2020-06-30")
+        bars = make_bars("2020-01-02", "2020-03-25", seed=3)
+        vendor = install_fake_vendor(monkeypatch)
+        vendor.set(ebs.RETURNS_VARIANT, "SPY", bars)
+        m = ebs.get_store().ensure(object(), ["SPY"], [ebs.RETURNS_VARIANT], "2020-01-01", "2020-03-25")
+        assert m.complete
+        n = len(vendor.calls)
+        result = _spy_return_series_fmp(idx, "2020-01-01", "2020-03-25")
+        assert len(vendor.calls) == n
         assert result is not None
-        assert not result.dropna().empty
+        expected = bars["Close"].pct_change().reindex(idx)
+        pd.testing.assert_series_equal(result, expected, check_names=False, check_freq=False)
 
     def test_dispatcher_is_the_stable_patch_point_used_elsewhere_in_this_file(self):
         # Every other test class in this file patches

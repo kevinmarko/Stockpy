@@ -335,10 +335,36 @@ class FMPIncompletePages(FMPUnavailable):
     """``historical_eod_full_range(strict=True)``: a follow-up page failed,
     repeated dates without reaching earlier ones, or ``max_requests`` ran out
     before ``from_date``. Nothing gathered is returned (B5: a failed page must
-    never read as "history starts here"). Not an outage."""
+    never read as "history starts here"). Not an outage by itself:
+    ``page_error`` keeps the follow-up page's own exception (None when no page
+    raised), so a caller can tell an outage or a local refusal on that page
+    (``is_outage`` / ``FMPRequestSkipped.cause``) from a malformed answer."""
 
-    def __init__(self, message: str) -> None:
+    def __init__(self, message: str, page_error: Optional[BaseException] = None) -> None:
         super().__init__(message, kind="incomplete_pages")
+        self.page_error = page_error
+
+
+def _strict_page_rows(page: Any, symbol: str, variant: str, which: str) -> List[Dict[str, Any]]:
+    """Strict mode: only a literal ``[]`` is FMP's definite empty answer. A
+    non-list (``{}``, a dict, ``None``, a string) or a list holding any row
+    that is not a dict with a parseable ``YYYY-MM-DD`` date is ``unparseable``:
+    never read as "no data" (that would be taken as history ending)."""
+    if not isinstance(page, list):
+        raise FMPUnavailable(
+            f"historical_eod_full_range(strict): {which} page for {symbol} ({variant}) is a "
+            f"{type(page).__name__}, not a list", kind="unparseable")
+    for row in page:
+        d = row.get("date") if isinstance(row, dict) else None
+        try:
+            ok = isinstance(d, str) and datetime.strptime(d, "%Y-%m-%d") is not None
+        except ValueError:
+            ok = False
+        if not ok:
+            raise FMPUnavailable(
+                f"historical_eod_full_range(strict): {which} page for {symbol} ({variant}) has a row "
+                "with no parseable date", kind="unparseable")
+    return page
 
 
 class FMPNotFound(FMPUnavailable):
@@ -1304,7 +1330,10 @@ def historical_eod_full_range(
     that could be mistaken for a complete one: it raises
     :class:`FMPIncompletePages` when a follow-up page FAILS, when a follow-up
     returns rows but no earlier date, or when ``max_requests`` runs out before
-    ``from_date``. An EMPTY follow-up is a definite vendor answer ("nothing
+    ``from_date``. Only a literal ``[]`` is an empty answer in strict mode: a
+    non-list page (``{}``, ``None``) or a row with no parseable date raises
+    ``FMPUnavailable(kind="unparseable")``, first page or follow-up alike.
+    An EMPTY follow-up is a definite vendor answer ("nothing
     before this date"), so strict mode returns the rows gathered, exactly like
     the default: raising there would make every symbol listed after
     ``from_date`` permanently unfetchable. The caller tells "history starts
@@ -1316,6 +1345,8 @@ def historical_eod_full_range(
         return historical_eod(symbol, variant=variant, from_date=from_date, to_date=to)
 
     first_page = _page(to_date)
+    if strict:
+        _strict_page_rows(first_page, symbol, variant, "first")
     if not first_page:
         return []
 
@@ -1348,7 +1379,8 @@ def historical_eod_full_range(
             if strict:
                 raise FMPIncompletePages(
                     f"historical_eod_full_range(strict): follow-up page for {symbol} ({variant}) "
-                    f"before {earliest} failed after {requests_made} request(s): {_redact_secrets(exc)}"
+                    f"before {earliest} failed after {requests_made} request(s): {_redact_secrets(exc)}",
+                    page_error=exc,
                 ) from None
             logger.warning(
                 "historical_eod_full_range: follow-up request failed for %s "
@@ -1359,6 +1391,8 @@ def historical_eod_full_range(
             )
             break
         requests_made += 1
+        if strict:
+            _strict_page_rows(follow_up, symbol, variant, "follow-up")
 
         if not follow_up:
             logger.warning(

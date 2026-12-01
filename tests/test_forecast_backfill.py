@@ -553,6 +553,9 @@ def stub_provider(monkeypatch):
     import data.market_data as market_data
 
     monkeypatch.setattr(market_data, "CompositeProvider", _StubCompositeProvider)
+    # A provider-only run (use_fmp=False) is refused while the FMP bar store is
+    # on (PR 2b); these tests exercise the provider path with the store off.
+    monkeypatch.setattr(settings, "EOD_BAR_STORE_ENABLED", False)
 
 
 # ---------------------------------------------------------------------------
@@ -1619,7 +1622,10 @@ def test_a_ticker_refused_inside_the_job_is_dropped_without_strike_or_fallback(t
         if ticker == "MSFT":
             raise fmp_client.FMPRequestSkipped("reservation used", "not_admitted")
         bars = _synthetic_bars(seed=1)
-        return [{"date": d.strftime("%Y-%m-%d"), "adjClose": float(c), "volume": 1000.0}
+        # A full dividend-adjusted row (PR 2b: the bar store refuses a row
+        # without OHLC as unparseable rather than store a Close-only answer).
+        return [{"date": d.strftime("%Y-%m-%d"), "adjOpen": float(c), "adjHigh": float(c), "adjLow": float(c),
+                 "adjClose": float(c), "volume": 1000.0}
                 for d, c in bars["Close"].items()]
 
     monkeypatch.setattr(fmp_client, "historical_eod", fake_eod)

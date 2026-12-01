@@ -443,6 +443,7 @@ ALLOWED_KEYS: tuple[str, ...] = (
     "FMP_FALLBACK_ENABLED",               # bool — fall through to yfinance/Yahoo
     "FMP_QUOTES_REALTIME",                # bool — label FMP quotes real-time (unverified on Starter)
     "FMP_BARS_ADJUSTMENT",                # str  — EOD variant; 'dividend-adjusted' matches yfinance
+    "EOD_BAR_STORE_ENABLED",              # bool — studies read FMP bar history via data/eod_bar_store.py; false stops the lab
     "FMP_ANALYST_REFRESH_HOURS",          # int  — analyst cadence gate
     "FMP_EARNINGS_REFRESH_HOURS",         # int  — earnings cadence gate
     "FMP_INSIDER_REFRESH_DAYS",           # int  — insider cadence gate

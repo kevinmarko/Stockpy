@@ -1342,6 +1342,10 @@ def _session_baseline_store_isolation(tmp_path_factory) -> Any:
     # before the per-test redirect).
     import data.fmp_usage as _fu
     mp.setattr(_fu, "_root_override", base / "session_fmp_usage")
+    # The FMP daily-bar store (data/eod_bar_store.py): its DB and lock folder.
+    import data.eod_bar_store as _ebs
+    _session_eod_url = f"sqlite:///{base / 'session_fmp_eod_bars.db'}"
+    mp.setattr(_ebs, "_resolve_store_url", lambda: (_session_eod_url, None))
     try:
         yield
     finally:
@@ -1623,6 +1627,21 @@ def _isolate_paper_sleeves_db_in_tests(monkeypatch: pytest.MonkeyPatch, tmp_path
 
     sleeves_url = f"sqlite:///{tmp_path / 'pytest_isolated_paper_sleeves.db'}"
     monkeypatch.setattr(_psl, "resolve_paper_sleeves_database_url", lambda: (sleeves_url, None))
+
+
+@pytest.fixture(autouse=True)
+def _isolate_eod_bar_store_in_tests(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+    """Point the FMP daily-bar store (data/eod_bar_store.py, PR 2b) at a
+    private per-test temp file, so no test can create or write the operator's
+    real ``LOCAL_DATA_ROOT/fmp_eod_bars.db``. The store's lock folder sits next
+    to its database, so it moves too. The process store is rebuilt whenever the
+    resolved path changes (and is RESETTABLE in tests/_process_global_caches.py).
+    Tests of the resolver itself call ``db_config.resolve_eod_bar_store_url``
+    directly."""
+    import data.eod_bar_store as _ebs
+
+    eod_url = f"sqlite:///{tmp_path / 'pytest_isolated_fmp_eod_bars.db'}"
+    monkeypatch.setattr(_ebs, "_resolve_store_url", lambda: (eod_url, None))
 
 
 @pytest.fixture(autouse=True)

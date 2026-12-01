@@ -112,10 +112,12 @@ Design constraints
 * CONSTRAINT #4 — fabricated/synthetic returns are never passed to the harness;
   if the adapter cannot build valid X/y the strategy is skipped with an error.
   No fabricated point-in-time fundamentals (see the sections above).
-* CONSTRAINT #7 — price/shares fetching goes through FMP (``data/fmp_client.py``),
-  per-ticker, reusing ``data/market_data.py``'s existing adjustment-aware
-  ``_fmp_bars_payload_to_df`` reshape helper rather than reimplementing its
-  adjX/X field-name-fallback logic. Every request is paced by
+* CONSTRAINT #7 — daily bars come from the FMP bar store
+  (``data/eod_bar_store.py``, PR 2b: one admitted job, then offline reads,
+  through ``data/market_data.py``'s adjustment-aware
+  ``_fmp_bars_payload_to_df`` reshape helper); an incomplete store manifest
+  fails the price download closed. Shares go through ``data/fmp_client.py``
+  per ticker. Every request is paced by
   ``fmp_client``'s own module-level throttle/retry/circuit-breaker
   (``FMP_MIN_REQUEST_INTERVAL_SECONDS``/``FMP_MAX_RETRIES``/
   ``FMP_COOLDOWN_THRESHOLD``) — the same protection ``data/sentiment_sources.
@@ -2211,43 +2213,34 @@ def _is_not_admitted(exc: BaseException) -> bool:
     return isinstance(exc, NotAdmitted)
 
 
+#: Store outcome causes that are FMP's definite per-symbol answer (the symbol
+#: is unknown, or its parameter value is refused), not a transient failure.
+_DEFINITE_SYMBOL_REFUSALS = ("not_fetched:http_404", "not_fetched:param_value_refused",
+                             "not_fetched:skipped:dead_param_value")
+
+
 def _fetch_fmp_ohlcv_batch(
-    tickers: List[str], start_date: str, end_date: str
+    tickers: List[str], start_date: str, end_date: str, *, force: bool = False
 ) -> Dict[str, pd.DataFrame]:
-    """Fetch full OHLCV bars per ticker via FMP — the ONE shared fetch path
-    behind both ``_download_ohlcv`` (needs the full OHLCV shape) and
-    ``_download_closes`` (extracts just ``Close`` from what this returns).
+    """Full OHLCV bars per ticker from the FMP bar store -- the ONE shared
+    fetch path behind both ``_download_ohlcv`` and ``_download_closes``.
 
-    Factored out so the adjustment-convention-sensitive fetch/reshape logic
-    (``settings.FMP_BARS_ADJUSTMENT`` resolution + the once-per-process
-    mismatch warning + ``data.market_data._fmp_bars_payload_to_df``'s adjX/X
-    field-name fallback) lives in exactly ONE place rather than two
-    near-identical copies that could silently drift apart on a future edit —
-    this repo's own documentation calls an adjustment-convention mismatch the
-    single highest-risk class of bug in any FMP integration.
+    PR 2b (plan ``.claude/fmp_bar_store_implementation_plan.md``): the bars come from
+    ``data/eod_bar_store.py``. One admitted job (``eod_bar_store.load_frames``,
+    ``need_ohlc=True`` so the Aroon/OHLCV adapters need no second fetch) tops the
+    store up with only what it lacks, then each ticker is read offline. The
+    variant is ``settings.FMP_BARS_ADJUSTMENT`` (default ``"dividend-adjusted"``;
+    the once-per-process mismatch warning still fires). ``end_date`` is clamped to
+    the last FINAL session: an unfinished bar is never served.
 
-    Each ticker is fetched independently via ``data.fmp_client.historical_eod_full_range``
-    (variant = ``settings.FMP_BARS_ADJUSTMENT``, default ``"dividend-adjusted"``) —
-    which transparently pages past FMP's silent ~5,000-row-per-request cap on
-    this endpoint (see that function's own docstring) so a long ``--start``
-    window (this module's default is 2005-01-01) is actually honored instead
-    of silently truncated to the most recent ~19.8 years — and reshaped
-    through ``data.market_data._fmp_bars_payload_to_df`` — the
-    SAME adjustment-aware reshape helper ``FMPProvider.get_intraday_bars``
-    uses, reused rather than reimplemented so the adjX/X field-name fallback
-    (and thus the yfinance-equivalent adjustment convention) stays correct.
-    The per-ticker fetches run inside a bounded ``ThreadPoolExecutor`` to
-    overlap network latency across threads; ``fmp_client``'s own
-    module-level throttle lock still serializes actual request issuance
-    process-wide (``FMP_MIN_REQUEST_INTERVAL_SECONDS``/``FMP_MAX_RETRIES``/
-    ``FMP_COOLDOWN_THRESHOLD``), so this does not bypass FMP's rate limit.
-    Per-ticker failures (including ``FMPUnavailable`` when ``FMP_API_KEY`` is
-    unset) are logged and skipped (never abort the whole batch); a ticker
-    absent from the return dict simply has no data downstream (never
-    fabricated).
+    Fails closed: when the store's manifest is incomplete (a refusal, an outage,
+    a ticker not fetched) this raises ``RuntimeError`` and nothing is validated
+    on partial data; there is no yfinance fallback. A ticker FMP has no bars for
+    (a definite empty answer) is simply absent, never fabricated. ``force`` runs
+    the job outside bulk hours (``--force``).
 
-    Returns a dict keyed by ticker, each value a DataFrame with columns
-    exactly ``['Open', 'High', 'Low', 'Close', 'Volume']`` and a tz-naive,
+    Returns a dict keyed by ticker, each value a DataFrame with columns exactly
+    ``['Open', 'High', 'Low', 'Close', 'Volume']`` and a tz-naive,
     ascending-sorted ``DatetimeIndex``.
 
     FMP bulk admission (``data/fmp_usage.py``, plan §4.3): the batch first
@@ -2257,60 +2250,59 @@ def _fetch_fmp_ohlcv_batch(
     reports the refusal (``fmp_not_admitted``) and the CLI exits 75. Bulk hours
     are 20:00-04:00 ET on weekdays; ``--force`` lifts only that rule.
     """
-    from data import fmp_client, fmp_usage
-    from data.market_data import (
-        _fmp_bars_payload_to_df,
-        _warn_once_if_fmp_bars_adjustment_mismatched,
-    )
+    from data import eod_bar_store
+    from data.market_data import _warn_once_if_fmp_bars_adjustment_mismatched
     from settings import settings
 
-    out: Dict[str, pd.DataFrame] = {}
     ordered = list(dict.fromkeys(tickers))
     if not ordered:
-        return out
+        return {}
 
     variant = str(getattr(settings, "FMP_BARS_ADJUSTMENT", "dividend-adjusted") or "dividend-adjusted")
     _warn_once_if_fmp_bars_adjustment_mismatched(variant)
 
-    per_ticker = fmp_usage.estimate_eod_bytes(start_date, end_date)
-    job = fmp_usage.admit(
-        "refresh_validations.fetch_ohlcv", {t: per_ticker for t in ordered},
-        refetch_allowance_mb=max(1.0, 0.1 * per_ticker * len(ordered) / fmp_usage.MB),
-    )
-    print(job.describe(), file=sys.stderr)
-    job.require_complete()
+    # SPY rides along in the same job so the harness's macro overlay
+    # (validation/harness.py::_spy_return_series_fmp, an offline store read)
+    # finds it; it is returned only when asked for, and its absence alone
+    # never fails the download (the overlay is then "unavailable").
+    job_symbols = ordered + ([] if "SPY" in ordered else ["SPY"])
+    res = eod_bar_store.load_frames("refresh_validations.fetch_ohlcv", job_symbols, variant, start_date,
+                                    end_date, need_ohlc=True, force=force,
+                                    echo=lambda line: print(line, file=sys.stderr))
+    missing = {t: why for t, why in res.unavailable.items() if t in set(ordered)}
+    job = res.job
+    if missing and job is not None and job.refused:
+        # Refused before any request: PR 2a's refusal path (exit 75).
+        from data.fmp_usage import NotAdmitted
 
-    def _fetch_one(ticker: str) -> Tuple[str, Optional[pd.DataFrame]]:
-        try:
-            if job.metered:
-                payload = fmp_client.historical_eod_full_range(
-                    ticker, variant=variant, from_date=start_date, to_date=end_date, job=job,
-                )
-            else:
-                payload = fmp_client.historical_eod_full_range(
-                    ticker, variant=variant, from_date=start_date, to_date=end_date,
-                )
-            sub = _fmp_bars_payload_to_df(payload)
-            if sub is None or sub.empty:
-                return ticker, None
-            sub.index = sub.index.normalize()
-            sub.sort_index(inplace=True)
-            sub = sub.dropna(how="all")
-            if sub.empty:
-                return ticker, None
-            return ticker, sub
-        except Exception as exc:  # noqa: BLE001 -- per-ticker dead-letter
-            logger.warning("_fetch_fmp_ohlcv_batch: no data for %s: %s", ticker, exc)
-            return ticker, None
-
-    workers = min(16, len(ordered))
-    try:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
-            for ticker, sub in executor.map(_fetch_one, ordered):
-                if sub is not None:
-                    out[ticker] = sub
-    finally:
-        job.close()
+        raise NotAdmitted(job)
+    if missing and job is not None and not job.complete:
+        # Admitted for a prefix only: what it fetched is kept in the store, but
+        # nothing is validated on a partial set. Not a refusal (exit 1).
+        raise eod_bar_store.PartialAdmission(job)
+    # A definite per-symbol vendor answer (a 404 or a refused parameter value)
+    # is recorded and the ticker is absent, as for a definite empty answer;
+    # outages, refusals, lock contention and incomplete pages stay fail-closed.
+    vendor_refused = {t: why for t, why in missing.items() if any(k in why for k in _DEFINITE_SYMBOL_REFUSALS)}
+    if vendor_refused:
+        logger.warning("_fetch_fmp_ohlcv_batch: FMP refused %d ticker(s) outright; they are absent from this "
+                       "run: %s", len(vendor_refused), vendor_refused)
+    missing = {t: why for t, why in missing.items() if t not in vendor_refused}
+    if missing:
+        shown = "; ".join(f"{t}: {why}" for t, why in sorted(missing.items())[:5])
+        more = f" (+{len(missing) - 5} more)" if len(missing) > 5 else ""
+        raise RuntimeError(
+            f"FMP bars unavailable for {len(missing)} of {len(ordered)} tickers (the bar store's "
+            f"manifest is incomplete; nothing is validated on partial data): {shown}{more}"
+        )
+    out: Dict[str, pd.DataFrame] = {}
+    for ticker in ordered:
+        sub = res.frames.get(ticker)
+        if sub is None:
+            continue
+        sub = sub.dropna(how="all")
+        if not sub.empty:
+            out[ticker] = sub
     return out
 
 
@@ -4750,7 +4742,7 @@ def _registry_universe_is_fallback(name: str) -> bool:
 # =============================================================================
 
 def _download_closes(
-    tickers: List[str], start_date: str, end_date: str
+    tickers: List[str], start_date: str, end_date: str, *, force: bool = False
 ) -> pd.DataFrame:
     """Download adjusted closes for ``tickers`` via FMP.
 
@@ -4766,7 +4758,7 @@ def _download_closes(
     never fabricated). Raises ``RuntimeError`` if nothing downloads.
     """
     ordered = list(dict.fromkeys(tickers))  # dedupe, preserve order
-    ohlcv = _fetch_fmp_ohlcv_batch(ordered, start_date, end_date)
+    ohlcv = _fetch_fmp_ohlcv_batch(ordered, start_date, end_date, force=force)
 
     series_by_ticker: Dict[str, pd.Series] = {}
     for ticker, bars in ohlcv.items():
@@ -5117,6 +5109,7 @@ def run_validations(
     n_cpcv_splits: int = 10,
     n_test_splits: int = 2,
     max_workers: Optional[int] = 1,
+    force_fetch: bool = False,
 ) -> Dict[str, dict]:
     """Run walk-forward validation for each registered strategy.
 
@@ -5165,6 +5158,12 @@ def run_validations(
         rests on would no longer hold, and concurrent training calls have
         not been profiled beyond 10-way synthetic concurrency.
 
+    force_fetch:
+        Run the FMP bar store's admitted job outside bulk hours (CLI ``--force``).
+
+    ``end_date`` is clamped to the last FINAL NYSE session (PR 2b: an unfinished
+    bar is never served) and every summary records it as ``bars_served_through``.
+
     Returns
     -------
     dict mapping strategy_id → summary dict (same schema as
@@ -5179,6 +5178,20 @@ def run_validations(
 
     if strategies is None:
         strategies = list(STRATEGY_REGISTRY)
+
+    # PR 2b: never serve an unfinished end bar; record what was served.
+    from data.eod_bar_store import effective_end
+
+    try:
+        bars_served_through: Optional[str] = effective_end(end_date)
+    except Exception as exc:  # noqa: BLE001 -- no calendar, no honest end date (fail closed)
+        logger.error("Cannot pin the last final session: %s", exc)
+        return {
+            name: {"strategy_id": name, "deployable": False, "error": f"No final session: {exc}",
+                   "report_date": date.today().isoformat()}
+            for name in strategies
+        }
+    end_date = bars_served_through
 
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -5218,7 +5231,9 @@ def run_validations(
             ticker_union, start_date, end_date,
         )
         try:
-            closes_df = _download_closes(ticker_union, start_date, end_date)
+            # ``force`` only when asked, so a stand-in _download_closes needs no new keyword.
+            closes_df = _download_closes(ticker_union, start_date, end_date,
+                                         **({"force": True} if force_fetch else {}))
         except Exception as exc:
             logger.error("Cannot download price data: %s", exc)
             return {
@@ -5228,6 +5243,7 @@ def run_validations(
                     "error": f"Price download failed: {exc}",
                     **({"fmp_not_admitted": True} if _is_not_admitted(exc) else {}),
                     "report_date": date.today().isoformat(),
+                    "bars_served_through": bars_served_through,
                 }
                 for name in strategies
             }
@@ -5256,6 +5272,9 @@ def run_validations(
     # the ten paper_rules_* entries).
     with signal_replay_panel_memo():
         _run_strategy_workers(worker, strategies, workers, results)
+    for summary in results.values():
+        if isinstance(summary, dict):
+            summary.setdefault("bars_served_through", bars_served_through)
     return results
 
 
@@ -5504,6 +5523,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 "max_drawdown": s.get("max_drawdown"),
                 "universe_coverage_pct": (s.get("universe_coverage") or {}).get("coverage_pct"),
                 "universe_coverage_ok": s.get("universe_coverage_ok"),
+                "bars_served_through": s.get("bars_served_through"),
                 **({"error": s["error"]} if "error" in s else {}),
             }
             for sid, s in results.items()

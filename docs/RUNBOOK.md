@@ -2095,6 +2095,56 @@ prints both deltas).
 `FMP_USAGE_METER_ENABLED=false` first if only the budget rules must stop. `LOCAL_DATA_ROOT/fmp_usage/` can be
 deleted afterwards (it holds only the ledger, anchors and job locks).
 
+### 3.35 The FMP bar store: seeding, holds, refusals (`data/eod_bar_store.py`, PR 2b, 2026-12-01)
+
+The lab, `refresh_validations`, the harness's SPY overlay and the forecast backfill read FMP daily bars from
+`LOCAL_DATA_ROOT/fmp_eod_bars.db` (`docs/FMP_INTEGRATION.md` §14). Fetches happen only inside a job the
+usage ledger admitted (PR 2a): 20:00-04:00 ET on weekdays and any time on weekends; a daytime manual run
+needs `--force` (`lab_backtest`, `refresh_validations`, `python -m data.eod_bar_store seed/audit`), which
+the ledger logs.
+
+**Seeding (once, after the merge, no network).** Keep `com.investyo.lab-scheduler` unloaded until this is
+done.
+1. `python -m data.eod_bar_store import-pickle ~/.stockpy_local/lab_caches/scheduler/from2005_bars_2026-11-27.pkl
+   [from2009_... from2004_... when present] --dry-run`, read the counts, then run it without `--dry-run`.
+   Never import `rehearsal_cache`, `quarantine` or `lab_2005_bars.pkl` (refused anyway: its last bar is
+   mid-session).
+2. `python -m data.eod_bar_store status`.
+3. After 20:00 ET: `python -m scripts.lab_sleeve_build --rehearse <last session>`. Expect the admission
+   line, the history-floor extensions, top-ups and ex-dividend refetches; then check `python -m data.fmp_usage`.
+4. Reload `com.investyo.lab-scheduler` (its 02:30 ET pass is inside bulk hours).
+
+**Exit codes.** `75` = the job was refused before any request (bulk hours, budget, quota stop, no ledger):
+nothing written, retried next pass. `1` = an incomplete manifest (an outage, a symbol not fetched,
+`rescale_pending`, `vendor_truncated`): nothing built ("no targets built; retried next pass").
+
+**One stuck symbol holds the lab for a night** by design (fail closed); pending symbols go first next
+night. `status` lists every symbol whose status is not `ok`. `vendor_truncated` is sticky: it means FMP
+now serves a symbol's history from a later date than the store holds (plan D4) and needs the operator's
+decision, not a retry: `python -m data.eod_bar_store clear-truncated <SYMBOL> [--variant V]` keeps the
+stored rows and resumes top-ups, or add the symbol to the lab exclusion list. A symbol FMP answers with no
+bars at all (delisted) is NOT truncated: its stored rows are kept and it is complete.
+
+**Today's bar.** A run after 16:30 ET on a session counts that session as final, but a symbol whose bar FMP
+has not published yet is checked only through the previous session, so the manifest stays incomplete
+and the next run fetches it (the scheduler's 02:30 ET pass reads the previous session and is unaffected).
+
+**The sleeve builder.** `python -m scripts.lab_sleeve_build --run --force` / `--rehearse ... --force`
+runs its bar job in daytime (logged). Any bar-store failure (an incomplete manifest, a busy store, no
+calendar) is "no targets built; retried next pass".
+
+**First-week mismatch review.** Read `python -m data.eod_bar_store status` daily for the first week: the
+mismatch rate and patterns. Mostly `every_bar` (dividends, splits) is expected; many `scattered` or a rate
+above 20% (the store pushes an alert) means FMP revises more than the newest bar, and rule 1 needs review.
+
+**Recheck everything.** Stage it as an admitted multi-night job (`python -m data.eod_bar_store audit`), never
+a daytime `--force` loop: the daily and weekly bulk budgets bound it.
+
+**Turning the store off.** `EOD_BAR_STORE_ENABLED=false` makes `refresh_validations` and the forecast
+backfill a metered pass-through (each run refetches its whole window, nothing stored), the harness's SPY
+overlay uses the provider path, and **the lab stops** (no read, no targets). A `.env` write must also clear
+any runtime-flags override.
+
 ## 4. Contacts
 
 | Role | Contact | Notes |

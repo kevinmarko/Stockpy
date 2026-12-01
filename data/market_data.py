@@ -893,7 +893,7 @@ def parse_fmp_quote_timestamp(ts_raw: Any) -> Tuple[Optional[datetime], Optional
         return None, f"FMP quote timestamp is out of range ({ts_f!r})"
 
 
-def _fmp_bars_payload_to_df(payload: Any) -> Optional[pd.DataFrame]:
+def _fmp_bars_payload_to_df(payload: Any, missing_volume: Optional[float] = 0) -> Optional[pd.DataFrame]:
     """Reshape an FMP OHLCV payload (EOD or intraday chart — both are a list
     of per-bar dicts) into the ABC's bar-shape contract: columns exactly
     ``['Open', 'High', 'Low', 'Close', 'Volume']``. The index is left
@@ -924,9 +924,12 @@ def _fmp_bars_payload_to_df(payload: Any) -> Optional[pd.DataFrame]:
     plain ``open``/``high``/``low``/``close``/``volume``.
 
     ``Volume`` is used as-is from the ``volume`` field; a row with no volume
-    field falls back to ``0`` (matching ``YFinanceProvider.get_intraday_bars``'s
-    own precedent of filling an entirely-missing Volume column with ``0``
-    rather than NaN, since a bar's volume is a count, not a valuation input).
+    field falls back to ``missing_volume`` -- ``0`` by default (matching
+    ``YFinanceProvider.get_intraday_bars``'s own precedent of filling an
+    entirely-missing Volume column with ``0`` rather than NaN, since a bar's
+    volume is a count, not a valuation input). ``data/eod_bar_store.py`` passes
+    ``missing_volume=None`` so a missing volume is stored as NULL (NaN in the
+    frame), never as a fabricated 0 (CONSTRAINT #4).
     """
     try:
         if not isinstance(payload, list) or not payload:
@@ -953,7 +956,7 @@ def _fmp_bars_payload_to_df(payload: Any) -> Optional[pd.DataFrame]:
             highs.append(h)
             lows.append(l)
             closes.append(c)
-            vols.append(v if v is not None else 0)
+            vols.append(v if v is not None else missing_volume)
         if not dates:
             return None
         idx = pd.to_datetime(pd.Index(dates), errors="coerce")

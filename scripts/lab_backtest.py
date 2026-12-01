@@ -21,7 +21,12 @@ What it does, in order
    (Apple's 2005 close is about $1.30 after its later splits, though it
    traded near $40), so the rule's $5 price floor would wrongly drop large
    companies before their splits. The rule needs the price as traded.
-   ``--bars-cache`` saves both to one pickle so a re-run does not refetch.
+   Both come from the FMP bar store (``data/eod_bar_store.py``, PR 2b): one
+   admitted job tops the store up (only what it lacks), then the bars are read
+   offline. An incomplete manifest (a refusal, an outage, a symbol not
+   fetched) builds nothing (exit 75 when the job was refused before any
+   request, else 1). ``--bars-cache`` is an atomic snapshot of the store's
+   data, reused only while the store's manifest is unchanged.
 3. **VIX.** FRED ``VIXCLS`` from the local ``macro_history`` table, read-only.
 4. **Universe.** The phase 0 rule (``scripts/build_lab_universe.py``,
    rule version 1) rebuilt at every month end, point in time.
@@ -153,7 +158,8 @@ frozen read keeps one format:
 
 Usage
 -----
-    # Dry run: fetch, build, print. Needs FMP_API_KEY and the local DB.
+    # Dry run: fetch, build, print. Needs FMP_API_KEY, the local DB and (outside
+    # 20:00-04:00 ET on weekdays) --force for the bar job.
     python -m scripts.lab_backtest --study l1 --bars-cache ~/lab_l1_bars.pkl
 
     # Freeze the read once you are happy the run is clean.
@@ -166,7 +172,9 @@ Usage
         --facts-cache ~/lab_l3_facts.pkl
 
 Exit codes: 0 done, 1 error, 2 a gate or data-coverage problem worth a look
-(an arm failed the gate, or a rebalance had a universe short of 500).
+(an arm failed the gate, or a rebalance had a universe short of 500), 75 the
+bar job was refused before any request (bulk hours, budget; ``--force`` runs
+outside bulk hours).
 """
 from __future__ import annotations
 
@@ -174,12 +182,14 @@ import argparse
 import json
 import logging
 import math
+import os
 import sqlite3
 import sys
+import tempfile
 from dataclasses import asdict, replace
 from datetime import date
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence
 
 import numpy as np
 import pandas as pd
@@ -373,40 +383,103 @@ def default_sector_map() -> Dict[str, str]:
     return load_ticker_sectors()
 
 
-def fmp_fetch_bars(tickers: List[str], start: str, end: str, variant: str,
-                   job: Any = None) -> Dict[str, pd.DataFrame]:
-    """FMP daily OHLCV per symbol for one adjustment ``variant``, with the
-    same reshape path ``scripts/refresh_validations.py`` uses. A symbol that
-    fails is logged and left out, never filled in. ``job`` is the admitted
-    ``data.fmp_usage.Job`` every request is charged to (``load_bars``)."""
-    import concurrent.futures
+# --- PR 2b (plan .claude/fmp_bar_store_implementation_plan.md): bars come from
+# the FMP bar store (data/eod_bar_store.py), never from a direct FMP call.
+#: ``--bars-cache`` snapshot format: the store's data, keyed by its manifest.
+SNAPSHOT_KIND = "eod_store_snapshot"
 
-    from data import fmp_client
-    from data.market_data import _fmp_bars_payload_to_df
 
-    def one(sym: str) -> Tuple[str, Optional[pd.DataFrame]]:
+class BarsUnavailable(RuntimeError):
+    """The store could not deliver a complete manifest for this read: nothing
+    is built (fail closed). ``refused`` is the admission cause when the job was
+    refused before any request (exit 75)."""
+
+    def __init__(self, message: str, refused: Optional[str] = None) -> None:
+        super().__init__(message)
+        self.refused = refused
+
+
+def _write_pickle_atomic(path: Path, obj: Any) -> None:
+    """Temp file in the same folder, then ``os.replace``: a crash never leaves a
+    partial pickle behind."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    os.close(fd)
+    try:
+        pd.to_pickle(obj, tmp)
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+def store_bars(symbols: List[str], start: str, end: str, cache: Optional[Path], *,
+               job_name: str = "lab_backtest", force: bool = False) -> Dict[str, Any]:
+    """The lab's bars from the FMP bar store: one admitted job tops the store up
+    (only what it lacks), then an offline read. Raises :class:`BarsUnavailable`
+    unless the manifest is complete, and for any store failure (a busy or
+    broken store, no calendar): nothing is built and the next pass retries.
+    ``cache`` is an atomic snapshot of the store's data, reused only while the
+    manifest is unchanged; failing to write it only warns. ``"end"`` is the
+    last final session served (an unfinished bar is never served)."""
+    import sqlite3 as _sqlite3
+
+    from data import eod_bar_store as ebs
+
+    if not ebs.store_enabled():
+        raise BarsUnavailable("EOD_BAR_STORE_ENABLED is off: the lab is stopped (it reads bars only from the "
+                              "FMP bar store)")
+    variants = [RETURNS_VARIANT, UNIVERSE_VARIANT]
+    try:
+        store = ebs.get_store()
+        manifest = store.run_job(job_name, symbols, variants, start, end, force=force, echo=logger.info)
+        if not manifest.complete:
+            raise BarsUnavailable(f"bars unavailable: {manifest.summary()}", refused=manifest.refused)
+        if cache is not None and Path(cache).exists():
+            try:
+                payload = pd.read_pickle(cache)  # nosec B301 - this script's own snapshot file
+            except Exception as exc:  # noqa: BLE001 -- an unreadable snapshot is rebuilt from the store
+                logger.warning("bars snapshot %s unreadable (%s); reading the store", cache, exc)
+                payload = None
+            if isinstance(payload, dict) and payload.get("kind") == SNAPSHOT_KIND \
+                    and payload.get("manifest_sha") == manifest.manifest_sha:
+                logger.info("using the bars snapshot %s (manifest %s)", cache, manifest.manifest_sha[:12])
+                return dict(payload["data"])
+        e = manifest.end
+        data: Optional[Dict[str, Any]] = None
+        for _attempt in range(2):
+            adj = store.read_wide(symbols, RETURNS_VARIANT, start, e)
+            raw = store.read_wide(symbols, UNIVERSE_VARIANT, start, e)
+            vol = store.read_wide(symbols, UNIVERSE_VARIANT, start, e, column="Volume")
+            # The three reads are separate transactions: a concurrent full
+            # refetch could re-adjust a symbol between them. The manifest is
+            # recomputed after the read and must be unchanged (review finding f).
+            after = store.manifest(symbols, variants, start, e)
+            if after.complete and after.manifest_sha == manifest.manifest_sha:
+                data = {"adj_close": adj, "raw_close": raw, "raw_volume": vol, "requested": len(symbols),
+                        "fetched_returns": int(len(adj.columns)), "fetched_universe": int(len(raw.columns)),
+                        "end": e, "manifest_sha": manifest.manifest_sha, "epoch_sha": manifest.epoch_sha,
+                        "universe_sha": manifest.universe_sha}
+                break
+            logger.warning("the bar store changed during the read (manifest %s -> %s); reading again",
+                           manifest.manifest_sha[:12], after.manifest_sha[:12])
+            manifest = after
+            if not manifest.complete:
+                raise BarsUnavailable(f"bars unavailable: {manifest.summary()}")
+        if data is None:
+            raise BarsUnavailable("the bar store kept changing during the read; nothing built")
+    except BarsUnavailable:
+        raise
+    except (ebs.EodBarsUnavailable, _sqlite3.Error, RuntimeError, ValueError, OSError) as exc:
+        raise BarsUnavailable(f"bar store failure ({type(exc).__name__}: {exc})") from exc
+    if cache is not None:
         try:
-            if job is not None:
-                payload = fmp_client.historical_eod_full_range(sym, variant=variant, from_date=start,
-                                                               to_date=end, job=job)
-            else:
-                payload = fmp_client.historical_eod_full_range(sym, variant=variant, from_date=start, to_date=end)
-            frame = _fmp_bars_payload_to_df(payload)
-            if frame is None or frame.empty:
-                return sym, None
-            frame.index = pd.DatetimeIndex(frame.index).normalize()
-            frame = frame[~frame.index.duplicated(keep="last")].sort_index()
-            return sym, frame
-        except Exception as exc:  # noqa: BLE001 -- per-symbol dead-letter
-            logger.warning("no %s bars for %s: %s", variant, sym, exc)
-            return sym, None
-
-    out: Dict[str, pd.DataFrame] = {}
-    with concurrent.futures.ThreadPoolExecutor(max_workers=min(16, max(1, len(tickers)))) as pool:
-        for sym, frame in pool.map(one, tickers):
-            if frame is not None:
-                out[sym] = frame
-    return out
+            _write_pickle_atomic(Path(cache), {"kind": SNAPSHOT_KIND, "manifest_sha": manifest.manifest_sha,
+                                               "manifest": manifest.to_dict(), "data": data})
+        except OSError as exc:  # the read is complete; the snapshot is only a convenience
+            logger.warning("bars snapshot %s not written (%s); the read stands", cache, exc)
+    return data
 
 
 def wide(bars: Dict[str, pd.DataFrame], column: str) -> pd.DataFrame:
@@ -449,28 +522,37 @@ def load_bars(
     symbols: List[str],
     start: str,
     end: str,
-    fetch: BarsFetcher,
-    cache: Optional[Path],
+    fetch: Optional[BarsFetcher] = None,
+    cache: Optional[Path] = None,
     *,
     match_end: bool = True,
     force: bool = False,
+    job_name: str = "lab_backtest",
 ) -> Dict[str, Any]:
     """Return ``{"adj_close", "raw_close", "raw_volume", "requested",
-    "fetched_returns", "fetched_universe", "end"}``, using ``cache`` when it
-    exists and matches the request, and writing it after a fetch.
+    "fetched_returns", "fetched_universe", "end"}`` (plus the store's
+    ``manifest_sha`` / ``epoch_sha`` / ``universe_sha``).
 
-    ``match_end=False`` (the operator gave no ``--end``) reuses a cache made
-    for the same symbols, start and variants whatever day it ended on, so a
-    coverage run and the read made on a later day use the same bars; the
-    returned ``"end"`` is the cached one. Only a cache that was itself made
-    without ``--end`` is reused this way: one made for an explicit end date
-    (an old window, say) is kept for runs that ask for that date.
+    ``fetch=None`` (production) reads the FMP bar store (:func:`store_bars`):
+    the store is the cache, and ``cache`` is only its atomic snapshot. The
+    store's job is admitted through ``data.fmp_usage`` (PR 2a) for the largest
+    prefix that fits; anything short of a complete manifest raises
+    :class:`BarsUnavailable` and nothing is built.
 
-    A fetch first needs an admitted FMP job for every symbol in both variants
-    (``admit_bars_job``; ``force`` lifts only the bulk-hours rule). A refusal
-    raises ``data.fmp_usage.NotAdmitted`` before any request, and nothing is
-    written.
+    An injected ``fetch`` (tests) bypasses the store and keeps the old
+    request-keyed pickle: ``cache`` is used when it exists and matches the
+    request, and written (atomically) after a fetch. ``match_end=False`` (the
+    operator gave no ``--end``) reuses such a cache made for the same symbols,
+    start and variants whatever day it ended on, so a coverage run and the read
+    made on a later day use the same bars; the returned ``"end"`` is the cached
+    one. Only a cache that was itself made without ``--end`` is reused this way.
+    Such a fetch first needs an admitted FMP job for every symbol in both
+    variants (``admit_bars_job``; ``force`` lifts only the bulk-hours rule). A
+    refusal raises ``data.fmp_usage.NotAdmitted`` before any request, and
+    nothing is written.
     """
+    if fetch is None:
+        return store_bars(symbols, start, end, cache, job_name=job_name, force=force)
     key = {"symbols": symbols, "start": start, "end": end,
            "variants": [RETURNS_VARIANT, UNIVERSE_VARIANT]}
     if cache is not None and Path(cache).exists():
@@ -502,8 +584,7 @@ def load_bars(
         "end": end,
     }
     if cache is not None:
-        Path(cache).parent.mkdir(parents=True, exist_ok=True)
-        pd.to_pickle({"key": key, "data": data, "end_defaulted": not match_end}, cache)
+        _write_pickle_atomic(Path(cache), {"key": key, "data": data, "end_defaulted": not match_end})
     return data
 
 
@@ -1549,11 +1630,14 @@ def build_parser() -> argparse.ArgumentParser:
                    help="first day of data (default: 2009-01-01 for l3 and l8, 2004-01-01 for l7, "
                         "2005-01-01 for the others)")
     p.add_argument("--end", type=_parse_date, default=None,
-                   help="last day of bars (default today; with --bars-cache, the cached bars' end)")
+                   help=("last day of bars (default: the last final session; the bar store clamps a later "
+                         "date to it). An injected test fetcher with --bars-cache and no --end reuses the "
+                         "cached bars' end; pass --end for paired runs on the store path"))
     p.add_argument("--db", type=Path, default=None, help="local database (opened read-only)")
     p.add_argument("--candidates-file", type=Path, default=None, help="symbols to consider, instead of price_bars")
     p.add_argument("--exclude-file", type=Path, default=DEFAULT_EXCLUDE_FILE)
-    p.add_argument("--bars-cache", type=Path, default=None, help="pickle to reuse fetched bars across runs")
+    p.add_argument("--bars-cache", type=Path, default=None,
+                   help="atomic snapshot of the bar store's data, reused while its manifest is unchanged")
     p.add_argument("--output-dir", type=Path, default=None)
     p.add_argument("--no-gate", action="store_true", help="skip the harness gate (faster look at d_t)")
     p.add_argument("--freeze", action="store_true", help="save the read; refuses if one was saved already")
@@ -1634,8 +1718,14 @@ def main(argv: Optional[Sequence[str]] = None, *, fetch: Optional[BarsFetcher] =
             fundamentals = read_fundamentals(conn, symbols) if args.study == "l3" else {}
         finally:
             conn.close()
-        data = load_bars(symbols, args.start, args.end, fetch or fmp_fetch_bars, args.bars_cache,
-                         match_end=end_given, force=args.force)
+        try:
+            data = load_bars(symbols, args.start, args.end, fetch, args.bars_cache, match_end=end_given,
+                             force=args.force, job_name=f"lab_backtest:{args.study}")
+        except BarsUnavailable as exc:
+            print(f"lab backtest: {exc}; nothing built, retried next pass", file=sys.stderr)
+            from data.eod_bar_store import EXIT_REFUSED
+
+            return EXIT_REFUSED if exc.refused else 1
         args.end = data.get("end") or args.end
         if cost_model is None:
             from execution.cost_model import TieredCostModel
@@ -1715,6 +1805,9 @@ def main(argv: Optional[Sequence[str]] = None, *, fetch: Optional[BarsFetcher] =
             "symbols_with_return_bars": data["fetched_returns"],
             "symbols_with_universe_bars": data["fetched_universe"],
             "vix_days": int(len(vix)),
+            # PR 2b: which store state the read was built on (None for an injected fetcher).
+            "manifest_sha": data.get("manifest_sha"),
+            "epoch_sha": data.get("epoch_sha"),
             "candidates_source": str(args.candidates_file) if args.candidates_file else "price_bars",
             "survivorship": "candidates are symbols that exist today; see lab_README.md rule 1",
         }

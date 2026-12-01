@@ -42,9 +42,13 @@ Each pass, in order:
 
 Inputs are the scheduler's write-once snapshots, ``lab_studies/lab_candidates.txt``
 and ``lab_studies/lab_exclusions.txt``, so the sleeves' universe is the reads'.
-Bars come from FMP only (``scripts/lab_backtest.py::fmp_fetch_bars``, the shared
-client and its rate limiter), cached under ``LOCAL_DATA_ROOT/lab_caches/scheduler``
-with the reads' cache names. Nothing here fetches anything until a sleeve trades.
+Bars come from the FMP bar store only (``data/eod_bar_store.py`` through
+``scripts/lab_backtest.py::load_bars``, PR 2b): one admitted job tops the store up,
+then an offline read. An incomplete manifest builds nothing ("no targets built;
+retried next pass"), and every target and universe record carries the store's
+``manifest_sha`` and ``epoch_sha``, so a later drift push can be traced to a
+re-adjustment. The snapshots under ``LOCAL_DATA_ROOT/lab_caches/scheduler`` share
+the reads' names. Nothing here fetches anything until a sleeve trades.
 
 ``--rehearse YYYY-MM-DD`` builds every C1 arm's target for that signal day into a
 scratch folder (default ``LOCAL_DATA_ROOT/lab_caches/rehearsal/<date>``),
@@ -67,6 +71,8 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, time, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+
+import sqlite3
 from zoneinfo import ZoneInfo
 
 if __package__ in (None, ""):
@@ -214,6 +220,8 @@ def target_record(sleeve_id: str, signal_day: pd.Timestamp, fill_day: pd.Timesta
         "cadence": ARMS[sleeve_id].cadence, "family": fam["family"],
         "bars_end": data_end, "builder_version": BUILDER_VERSION,
         "rule": "the backtest's own schedule builder (lab_README evidence source (d): one code path)",
+        # PR 2b: the bar store state the target was built on.
+        "manifest_sha": fam.get("manifest_sha"), "epoch_sha": fam.get("epoch_sha"),
     }
     ud = universe_date_for(fam["universe"], signal_day)
     rec["universe_date"] = ud.date().isoformat() if ud is not None else None
@@ -232,7 +240,8 @@ def same_weights(a: Mapping[str, Any], b: Mapping[str, Any], tol: float = 1e-9) 
 
 
 def universe_snapshot(result: Any, *, signal_day: pd.Timestamp, data_end: str,
-                      candidates_sha: Optional[str]) -> Dict[str, Any]:
+                      candidates_sha: Optional[str], manifest_sha: Optional[str] = None,
+                      epoch_sha: Optional[str] = None) -> Dict[str, Any]:
     payload = result.to_snapshot()
     payload["source"] = ("FMP non-split-adjusted bars through lab_books.pit_universe -> "
                          "scripts/build_lab_universe.py::select_universe (lab_README 2026-11-27, operator "
@@ -240,6 +249,8 @@ def universe_snapshot(result: Any, *, signal_day: pd.Timestamp, data_end: str,
     payload["signal_day"] = signal_day.date().isoformat()
     payload["bars_end"] = data_end
     payload["candidates_sha256"] = candidates_sha
+    payload["manifest_sha"] = manifest_sha
+    payload["epoch_sha"] = epoch_sha
     return payload
 
 
@@ -299,6 +310,12 @@ def target_path(output_dir: Path, sleeve_id: str, signal_day: Any) -> Path:
     return sleeves_dir(output_dir) / TARGETS_DIRNAME / group / arm / f"{pd.Timestamp(signal_day).date().isoformat()}.json"
 
 
+def bars_snapshot_name(family: str) -> str:
+    """The bar store snapshot a family's reads and sleeves share (one file per
+    family, replaced atomically when the store's manifest changes; PR 2b)."""
+    return f"{family}_bars_snapshot.pkl"
+
+
 def universe_path(output_dir: Path, signal_day: Any) -> Path:
     return (sleeves_dir(output_dir) / UNIVERSE_DIRNAME
             / f"lab_universe_{pd.Timestamp(signal_day).date().isoformat()}.json")
@@ -328,12 +345,15 @@ class SleeveBuilder:
     candidates_file: Callable[[], Path]
     exclusions_file: Callable[[], Path]
     db: Optional[Path] = None
-    fetch: Callable[..., Dict[str, pd.DataFrame]] = bt.fmp_fetch_bars
+    #: None (production): the FMP bar store. A callable (tests) bypasses it.
+    fetch: Optional[Callable[..., Dict[str, pd.DataFrame]]] = None
     facts_fetch: Callable[[str], pd.DataFrame] = bt.edgar_fetch_facts
     sector_of: Optional[Dict[str, str]] = None
     cost_model: Any = None
     is_trading_day: Optional[le.TradingDayFn] = None
     dry_run: bool = False
+    #: Run the bar store's job outside bulk hours (CLI ``--force``; the ledger logs it).
+    force: bool = False
     open_lab_store: Optional[Callable[..., Any]] = None
     guards_fn: Optional[Callable[[Path], Mapping[str, Any]]] = None
     vix_reader: Optional[Callable[[], pd.Series]] = None
@@ -401,8 +421,15 @@ class SleeveBuilder:
         like a month end."""
         study, cache_family = FAMILIES[family]
         e = end.isoformat()
-        data = bt.load_bars(symbols, bt.DEFAULT_STARTS[study], e, self.fetch,
-                            self.cache_dir / f"{cache_family}_bars_{e}.pkl", match_end=True)
+        try:
+            data = bt.load_bars(symbols, bt.DEFAULT_STARTS[study], e, self.fetch,
+                                self.cache_dir / bars_snapshot_name(cache_family), match_end=True,
+                                job_name=f"lab_sleeve_build:{family}", force=self.force)
+        except (bt.BarsUnavailable, sqlite3.Error, OSError, RuntimeError, ValueError) as exc:
+            # Any bar-store failure (an incomplete manifest, a busy store, no
+            # calendar, a snapshot I/O error) builds nothing; the next pass retries.
+            self.emit("error", family, f"{type(exc).__name__}: {exc}: no targets built; retried next pass")
+            return None
         for col in ("adj_close", "raw_close"):
             frame = data.get(col)
             last = (frame[CALENDAR_SYMBOL].dropna().index.max()
@@ -415,6 +442,8 @@ class SleeveBuilder:
         fam = family_schedules(family, data, exclusions, ex_sha, self.cost_model, extra_sessions=[nxt], vix=vix,
                                l3_loader=self._l3_loader(e, symbols) if family == "l3" else None)
         fam["data_end"] = e
+        fam["manifest_sha"] = data.get("manifest_sha")
+        fam["epoch_sha"] = data.get("epoch_sha")
         return fam
 
     # -- the pass --------------------------------------------------------
@@ -561,7 +590,8 @@ class SleeveBuilder:
             pos = cal.get_loc(s)
             if pos + 1 >= len(cal) or pd.Timestamp(cal[pos + 1]) < first_fill:
                 continue
-            snap = universe_snapshot(result, signal_day=s, data_end=fam["data_end"], candidates_sha=candidates_sha)
+            snap = universe_snapshot(result, signal_day=s, data_end=fam["data_end"], candidates_sha=candidates_sha,
+                                     manifest_sha=fam.get("manifest_sha"), epoch_sha=fam.get("epoch_sha"))
             snap_sha[s] = snap["symbols_sha256"]
             path = universe_path(self.output_dir, s)
             if path.exists():
@@ -649,8 +679,13 @@ class SleeveBuilder:
         first = min(f for t in started.values() for f in t)
         start = (first - pd.Timedelta(days=14)).date().isoformat()
         e = pinned.isoformat()
-        data = bt.load_bars(sorted(names), start, e, self.fetch,
-                            self.cache_dir / f"lab_sleeves_recent_{e}.pkl", match_end=True)
+        try:
+            data = bt.load_bars(sorted(names), start, e, self.fetch,
+                                self.cache_dir / bars_snapshot_name("lab_sleeves_recent"), match_end=True,
+                                job_name="lab_sleeve_build:recent", force=self.force)
+        except (bt.BarsUnavailable, sqlite3.Error, OSError, RuntimeError, ValueError) as exc:
+            self.emit("error", "lab", f"recent bars: {type(exc).__name__}: {exc}: no replay or marks this pass")
+            return
         adj, raw = data["adj_close"], data["raw_close"]
         if CALENDAR_SYMBOL not in adj.columns or pd.Timestamp(adj[CALENDAR_SYMBOL].dropna().index.max()).date() != pinned:
             self.emit("error", "lab", f"recent bars do not end on {e}; no replay or marks this pass")
@@ -746,11 +781,12 @@ def _default_guards(output_dir: Path) -> Mapping[str, Any]:
 # The scheduler stage
 # ---------------------------------------------------------------------------
 
-def scheduler_stage(sched: Any) -> List[le.Event]:
-    """Run one builder pass from a ``scripts/lab_scheduler.py::Scheduler``."""
+def scheduler_stage(sched: Any, *, force: bool = False) -> List[le.Event]:
+    """Run one builder pass from a ``scripts/lab_scheduler.py::Scheduler``
+    (``force`` only from this CLI's ``--run --force``; the scheduler never forces)."""
     builder = SleeveBuilder(output_dir=sched.output_dir, cache_dir=sched.cache_dir, now_utc=sched.now_utc,
                             candidates_file=sched.candidates_file, exclusions_file=sched.exclusions_file,
-                            db=sched.db, dry_run=sched.dry_run)
+                            db=sched.db, dry_run=sched.dry_run, force=force)
     return builder.run()
 
 
@@ -759,12 +795,12 @@ def scheduler_stage(sched: Any) -> List[le.Event]:
 # ---------------------------------------------------------------------------
 
 def rehearse(signal_day: date, out_dir: Path, *, output_dir: Path, cache_dir: Path,
-             candidates: Path, exclusions: Path, fetch: Callable[..., Dict[str, pd.DataFrame]] = bt.fmp_fetch_bars,
+             candidates: Path, exclusions: Path, fetch: Optional[Callable[..., Dict[str, pd.DataFrame]]] = None,
              db: Optional[Path] = None, skip_l3: bool = False, cost_model: Any = None,
              is_trading_day: Optional[le.TradingDayFn] = None, vix_reader: Optional[Callable[[], pd.Series]] = None,
              facts_fetch: Callable[[str], pd.DataFrame] = bt.edgar_fetch_facts,
              fundamentals_reader: Optional[Callable[[Sequence[str]], Dict[str, pd.DataFrame]]] = None,
-             sector_of: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
+             sector_of: Optional[Dict[str, str]] = None, force: bool = False) -> Dict[str, Any]:
     """Every C1 arm's target for ``signal_day`` (its bars end that day), into
     ``out_dir``; eligibility is ignored. Refuses an ``out_dir`` inside
     ``OUTPUT_DIR/lab_sleeves``."""
@@ -775,7 +811,8 @@ def rehearse(signal_day: date, out_dir: Path, *, output_dir: Path, cache_dir: Pa
     b = SleeveBuilder(output_dir=out_dir, cache_dir=cache_dir, now_utc=datetime.now(timezone.utc),
                       candidates_file=lambda: candidates, exclusions_file=lambda: exclusions, db=db,
                       fetch=fetch, cost_model=cost_model, is_trading_day=is_trading_day, vix_reader=vix_reader,
-                      facts_fetch=facts_fetch, fundamentals_reader=fundamentals_reader, sector_of=sector_of)
+                      facts_fetch=facts_fetch, fundamentals_reader=fundamentals_reader, sector_of=sector_of,
+                      force=force)
     ok = b.is_trading_day(signal_day)
     if not ok:
         raise ValueError(f"{signal_day} is not an NYSE session")
@@ -798,7 +835,9 @@ def rehearse(signal_day: date, out_dir: Path, *, output_dir: Path, cache_dir: Pa
             lab_files.replace_atomic(universe_path(out_dir, signal_day),
                                      lab_files.to_json(universe_snapshot(res, signal_day=pd.Timestamp(signal_day),
                                                                          data_end=fam["data_end"],
-                                                                         candidates_sha=cand_sha)) + "\n")
+                                                                         candidates_sha=cand_sha,
+                                                                         manifest_sha=fam.get("manifest_sha"),
+                                                                         epoch_sha=fam.get("epoch_sha"))) + "\n")
         for sid, spec in ARMS.items():
             if spec.family != family:
                 continue
@@ -859,6 +898,9 @@ def build_parser() -> argparse.ArgumentParser:
     mode.add_argument("--rehearse", type=date.fromisoformat, metavar="YYYY-MM-DD",
                       help="build every arm's target for this signal day into a scratch folder")
     p.add_argument("--dry-run", action="store_true", help="with --run: compute, write and push nothing")
+    p.add_argument("--force", action="store_true",
+                   help="--run / --rehearse: run the bar store's job outside bulk hours (20:00-04:00 ET on "
+                        "weekdays); logged by the usage ledger")
     p.add_argument("--out", type=Path, default=None, help="--rehearse: the scratch folder")
     p.add_argument("--skip-l3", action="store_true", help="--rehearse: leave out L3 (EDGAR fetches)")
     p.add_argument("--output-dir", type=Path, default=None)
@@ -885,7 +927,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             excl = bt.DEFAULT_EXCLUDE_FILE
         out = args.out or caches / "rehearsal" / args.rehearse.isoformat()
         summary = rehearse(args.rehearse, out, output_dir=output_dir, cache_dir=cache_dir, candidates=cand,
-                           exclusions=excl, db=args.db, skip_l3=args.skip_l3)
+                           exclusions=excl, db=args.db, skip_l3=args.skip_l3, force=args.force)
         print(json.dumps(summary, indent=2, sort_keys=True, default=str))
         return 0
     if args.run:
@@ -893,7 +935,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
         sched = lab_scheduler.Scheduler(output_dir=Path(output_dir), cache_dir=Path(cache_dir),
                                         db=args.db, dry_run=args.dry_run)
-        events = scheduler_stage(sched)
+        events = scheduler_stage(sched, force=args.force)
         for e in events:
             print(f"{e.subject}: {e.kind}: {e.detail}" + (f" ({e.path})" if e.path else ""))
         return 1 if any(e.kind == "error" for e in events) else 0
