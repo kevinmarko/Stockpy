@@ -779,7 +779,7 @@ class EodBarStore:
 
     def _read_cov(self, conn: sqlite3.Connection, variant: str, symbol: str) -> Optional[Coverage]:
         row = conn.execute(
-            f"SELECT {', '.join(Coverage.FIELDS)} FROM eod_coverage WHERE variant = ? AND symbol = ?",
+            f"SELECT {', '.join(Coverage.FIELDS)} FROM eod_coverage WHERE variant = ? AND symbol = ?",  # nosec B608 - column names are the Coverage.FIELDS constant
             (variant, symbol)).fetchone()
         return self._row_to_cov(variant, symbol, row) if row else None
 
@@ -790,7 +790,7 @@ class EodBarStore:
     def coverage_many(self, variant: str, symbols: Optional[Iterable[str]] = None) -> Dict[str, Coverage]:
         with self._conn() as conn:
             rows = conn.execute(
-                f"SELECT symbol, {', '.join(Coverage.FIELDS)} FROM eod_coverage WHERE variant = ?",
+                f"SELECT symbol, {', '.join(Coverage.FIELDS)} FROM eod_coverage WHERE variant = ?",  # nosec B608 - column names are the Coverage.FIELDS constant
                 (variant,)).fetchall()
         out = {r[0]: self._row_to_cov(variant, r[0], r[1:]) for r in rows}
         if symbols is None:
