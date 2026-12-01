@@ -1261,3 +1261,34 @@ window, joiners of an in-flight request, and the second FMP `/quote` for a symbo
 and mark quotes of different times remain (about 143 + the marks). A measured figure needs the ledger: not yet measured
 live. TTM after a restart: 0 inside the TTL, then only the entries past their own jittered TTL (the warm rate, 31 an hour
 in the 12-01 ledger), not a function of the restart.
+
+## 22. Daily bars: today's in-progress bar is refetched at most every 3 hours (2026-12-01)
+
+Plan `.claude/fmp_spread_refresh_implementation_plan.md`, walkthrough `.claude/fmp_spread_refresh_walkthrough.md`.
+
+**Evidence (Mac daemon log, 2026-12-01, hourly cycles over ~235 symbols):** about 239 `historical-price-eod` calls
+(~486 KB) per cycle, nearly all of them `HistoricalStore` "refreshing in-progress bar <today> for <SYM> (stored before the
+16:30 ET final cutoff)": `_PARTIAL_BAR_REFRESH_BARS` bars refetched for every symbol every cycle. FMP has no
+multi-symbol bar endpoint on this plan (a comma `/quote` returned `[]`, `batch-quote` 402), so the lever is asking less often.
+
+**Rule (`data/historical_store.py::_last_bar_needs_refresh`, `settings.BARS_INTRADAY_REFRESH_MINUTES`, default 180).** The
+last stored bar is still refreshed when it was stored in progress (`_bar_was_final` false), unless it was stored less than
+the window ago AND the ET clock is still before that bar date's final cutoff, in which case the DB is served exactly as the
+no-session-elapsed branch already does. The stored time is the `price_bars.fetched_at` of that row (rewritten by every
+refresh), so the window restarts from each refresh and survives a restart.
+
+| Case | Behaviour |
+|---|---|
+| First bar of the day / any session elapsed since the last bar | incremental top-up, unchanged |
+| In-progress bar stored < 180 min ago, before 16:30 ET | served from the DB, no request |
+| In-progress bar stored >= 180 min ago | refreshed (one 7-bar request), window restarts |
+| 16:30 ET or later (or a later date) and the bar was stored before the cutoff | refreshed once whatever its age, then final |
+| Drift checks, deep scale check, partial-bar marker (`_mark_if_partial`) | unchanged |
+| Readonly store | unchanged (never refreshes) |
+| `BARS_INTRADAY_REFRESH_MINUTES=0` | refresh on every call (the old behaviour) |
+| `fetched_at` unreadable or in the future | refresh (doubt means refresh) |
+
+**Cost.** A symbol's intraday refreshes drop from one per hourly cycle (about 7 between the 09:30 open and 16:30) to about 3, plus the post-close one.
+Consumers of today's bar see a close up to 3 hours old intraday (it was up to 1 hour); the final bar after 16:30 ET is
+unchanged. Tests: `tests/test_spread_refresh_intraday_bar_refresh.py`.
+
