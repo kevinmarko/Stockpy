@@ -98,6 +98,20 @@ def _row(symbol="AAPL", year=2025, quarter=4, **kw):
     return base
 
 
+def _raw(store, symbol="AAPL", year=2025, quarter=4, source="fmp",
+         fetched_at="2026-11-01T00:00:00+00:00", **kw):
+    """Insert a row straight into SQL, bypassing ``upsert_insider_stats``'s
+    junk filter (how junk got into the live DB before the upsert refused it)."""
+    row = _row(symbol, year, quarter, source=source, **kw)
+    cols = [c for c in row if c != "symbol"]
+    with sqlite3.connect(_db(store)) as conn:
+        conn.execute(
+            f"INSERT OR REPLACE INTO insider_stats (symbol, fetched_at, {', '.join(cols)}) "
+            f"VALUES (?, ?, {', '.join('?' * len(cols))})",
+            (symbol, fetched_at, *[row[c] for c in cols]),
+        )
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # 1. undefined ratio is NaN, never 0.0 and never a share ratio
 # ─────────────────────────────────────────────────────────────────────────────
@@ -219,14 +233,12 @@ class TestPurchaseAndSaleColumns:
 
 class TestGetInsiderStatsRealRowsOnly:
     def _seed_junk(self, store):
-        store.upsert_insider_stats([
-            _row(year=0, quarter=1),        # year-0 vendor junk
-            _row(year=24, quarter=2),       # year-24 vendor junk
-            _row(year=2031, quarter=4),     # future-dated by a mistyped date
-            _row(year=2025, quarter=0),     # invalid quarter
-            _row(year=2025, quarter=5),     # invalid quarter
-            _row(year=2026, quarter=4, source="other"),  # not an FMP row
-        ])
+        _raw(store, year=0, quarter=1)        # year-0 vendor junk
+        _raw(store, year=24, quarter=2)       # year-24 vendor junk
+        _raw(store, year=2031, quarter=4)     # future-dated by a mistyped date
+        _raw(store, year=2025, quarter=0)     # invalid quarter
+        _raw(store, year=2025, quarter=5)     # invalid quarter
+        _raw(store, year=2026, quarter=4, source="other")  # not an FMP row
         store.mark_insider_fetched("AAPL")  # the year-0 'fmp-no-data' sentinel
 
     def test_junk_sentinels_and_future_rows_are_excluded(self, store):
@@ -249,7 +261,7 @@ class TestGetInsiderStatsRealRowsOnly:
         before = store.get_insider_stats("AAPL", as_of=as_of)
         before_limit = store.get_insider_stats("AAPL", limit=1, as_of=as_of)
         for year, quarter in [(2026, 2), (2026, 4), (2027, 1), (2031, 4), (9999, 4)]:
-            store.upsert_insider_stats([_row(year=year, quarter=quarter, total_purchases=777)])
+            _raw(store, year=year, quarter=quarter, total_purchases=777)
             assert store.get_insider_stats("AAPL", as_of=as_of) == before
             assert store.get_insider_stats("AAPL", limit=1, as_of=as_of) == before_limit
         assert all(r["total_purchases"] != 777 for r in before)
@@ -356,13 +368,24 @@ class TestZeroSettingIsHonored:
         _apply_fmp_insider(df)
         assert df["Insider_Purchases_Q"].iloc[0] == 3
 
-    def test_refresh_days_zero_refetches_every_cycle(self, fmp_on, real_store, monkeypatch):
+    def test_refresh_days_zero_is_floored_to_one_day_not_every_cycle(
+        self, fmp_on, real_store, monkeypatch,
+    ):
+        """0 would refetch ~555 symbols every cycle; it is floored to 1 day.
+        (None/invalid still give the 7-day default.)"""
         monkeypatch.setattr(settings, "FMP_INSIDER_REFRESH_DAYS", 0)
         real_store.upsert_insider_stats([_row(year=2020, quarter=1)])  # fetched just now
         df = pd.DataFrame({"Symbol": ["AAPL"]})
         with patch("data.fmp_feeds_market.fetch_insider_stats", return_value=None) as fetch:
             _apply_fmp_insider(df)
-        fetch.assert_called_once_with("AAPL", strict=True)  # 0 days: always due, not 7
+        fetch.assert_not_called()  # fresh: not due
+
+        two_days = (datetime.now(timezone.utc) - timedelta(days=2)).isoformat()
+        with sqlite3.connect(_db(real_store)) as conn:
+            conn.execute("UPDATE insider_stats SET fetched_at = ?", (two_days,))
+        with patch("data.fmp_feeds_market.fetch_insider_stats", return_value=None) as fetch:
+            _apply_fmp_insider(pd.DataFrame({"Symbol": ["AAPL"]}))
+        fetch.assert_called_once_with("AAPL", strict=True)  # >= 1 day: due
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -473,10 +496,26 @@ class TestVersionHistory:
         assert _q(store, _VERSIONS_SQL) == []
         assert store.get_insider_stats("AAPL")[0]["cik"] == "0000320193"
 
-    def test_a_row_dropped_from_the_sentinel_is_new_not_restated(self, store):
+    def test_a_real_row_next_to_a_sentinel_is_new_not_restated(self, store):
         store.mark_insider_fetched("AAPL")
-        store.upsert_insider_stats([_row(year=0, quarter=0)])
+        store.upsert_insider_stats([_row()])
         assert [r[3] for r in _q(store, _VERSIONS_SQL)] == ["new"]
+
+    def test_a_legacy_share_based_ratio_is_not_a_restatement(self, store):
+        """Old rows may hold total_acquired/total_disposed as the ratio; the
+        ratio is derived from the counts and is not compared."""
+        store.upsert_insider_stats([_row()])  # counts 4 / 8
+        with sqlite3.connect(_db(store)) as conn:
+            conn.execute("DELETE FROM insider_stats_versions")
+            conn.execute("UPDATE insider_stats SET acquired_disposed_ratio = 0.123")
+        store.upsert_insider_stats([_row()])  # same counts, ratio now 0.5
+        assert _q(store, _VERSIONS_SQL) == []
+        assert store.get_insider_stats("AAPL")[0]["acquired_disposed_ratio"] == pytest.approx(0.5)
+
+    def test_a_changed_count_is_still_a_restatement(self, store):
+        store.upsert_insider_stats([_row()])
+        store.upsert_insider_stats([_row(acquired_transactions=5)])
+        assert [r[3] for r in _q(store, _VERSIONS_SQL)] == ["new", "restated"]
 
     def test_the_table_is_not_part_of_column_schema(self):
         assert not any("version" in c["key"].lower() for c in config.COLUMN_SCHEMA)
@@ -492,12 +531,12 @@ class TestPruneInsiderJunk:
     def _seed(self, store):
         store.upsert_insider_stats([
             _row("AAPL", 2025, 4),                    # real
-            _row("AAPL", 0, 2),                       # year-0 junk
-            _row("AAPL", 24, 1),                      # year-24 junk
-            _row("AAPL", 2029, 3),                    # future-dated junk
             _row("MSFT", 2025, 4),                    # real
-            _row("MSFT", 2031, 4),                    # future-dated junk
         ])
+        _raw(store, "AAPL", 0, 2)                     # year-0 junk
+        _raw(store, "AAPL", 24, 1)                    # year-24 junk
+        _raw(store, "AAPL", 2029, 3)                  # future-dated junk
+        _raw(store, "MSFT", 2031, 4)                  # future-dated junk
         store.mark_insider_fetched("NVDA")            # cadence sentinel, no data
         store.mark_insider_fetched("AAPL")            # sentinel next to real rows
 
@@ -540,7 +579,7 @@ class TestPruneInsiderJunk:
 
     def test_the_cadence_gate_still_sees_a_fresh_stamp_after_the_prune(self, store):
         """A symbol whose only recent row is junk keeps its 'fetched' stamp."""
-        store.upsert_insider_stats([_row("ZZZ", 2031, 4)])
+        _raw(store, "ZZZ", 2031, 4)
         stamp = "2026-11-30T12:00:00+00:00"
         with sqlite3.connect(_db(store)) as conn:
             conn.execute("UPDATE insider_stats SET fetched_at = ?", (stamp,))
@@ -591,3 +630,74 @@ class TestPruneInsiderJunk:
         assert _main(["prune-insider-junk", "--apply", "--db-path", _db(store)]) == 0
         assert json.loads(capsys.readouterr().out)["dry_run"] is False
         assert self._snapshot(store) != before
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Review round: in-progress quarter, durable cleanup, cik migration failure
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestReviewRound:
+    AS_OF = date(2026, 12, 1)
+
+    def test_prune_keeps_the_in_progress_quarter_and_drops_a_not_yet_started_one(self, store):
+        _raw(store, "AAPL", 2026, 4)   # started 2026-10-01: real, in progress
+        _raw(store, "AAPL", 2027, 1)   # starts 2027-01-01: junk
+        report = store.prune_insider_junk(dry_run=False, as_of=self.AS_OF)
+        assert report["junk_rows"] == 1 and report["by_reason"] == {"future_quarter": 1}
+        left = store.get_insider_stats("AAPL", real_only=False)
+        assert [(r["year"], r["quarter"]) for r in left] == [(2026, 4)]
+
+    def test_the_default_read_withholds_the_in_progress_quarter_until_it_ends(self, store):
+        _raw(store, "AAPL", 2026, 4)
+        _raw(store, "AAPL", 2026, 3)
+        got = store.get_insider_stats("AAPL", as_of=self.AS_OF)
+        assert [(r["year"], r["quarter"]) for r in got] == [(2026, 3)]
+        assert store.get_insider_stats("AAPL", as_of=date(2026, 12, 31))[0]["quarter"] == 4
+
+    def test_upsert_never_stores_junk_so_the_cleanup_is_durable(self, store):
+        written = store.upsert_insider_stats([
+            _row(year=0, quarter=1), _row(year=24, quarter=2), _row(year=2025, quarter=0),
+            _row(year=2025, quarter=5), _row(year=2999, quarter=1), _row(year=2025, quarter=4),
+        ])
+        assert written == 1
+        assert _q(store, "SELECT year, quarter FROM insider_stats") == [(2025, 4)]
+        assert [r[3] for r in _q(store, _VERSIONS_SQL)] == ["new"]  # no junk versions
+
+    def test_upsert_stores_the_in_progress_quarter(self, store):
+        this_year = date.today().year
+        assert store.upsert_insider_stats([_row(year=this_year, quarter=1)]) == 1
+
+    def test_failed_cik_migration_is_not_memoised_and_is_retried(self, tmp_path, monkeypatch):
+        import data.historical_store as hs
+
+        db = str(tmp_path / "legacy_cik.db")
+        with sqlite3.connect(db) as conn:
+            conn.execute(
+                """CREATE TABLE insider_stats (
+                    symbol TEXT NOT NULL, year INTEGER NOT NULL, quarter INTEGER NOT NULL,
+                    acquired_transactions INTEGER, disposed_transactions INTEGER,
+                    acquired_disposed_ratio REAL, total_acquired REAL, total_disposed REAL,
+                    total_purchases INTEGER, total_sales INTEGER, source TEXT,
+                    fetched_at TEXT NOT NULL, PRIMARY KEY (symbol, year, quarter))"""
+            )
+        key = __import__("os").path.abspath(db)
+        monkeypatch.setattr(hs, "_INSIDER_STATS_ADD_CIK_DDL", "ALTER TABLE nope ADD COLUMN cik TEXT")
+        HistoricalStore(db_path=db)
+        assert key not in hs._ENSURED_DB_PATHS  # failure is not remembered
+        assert "cik" not in {r[1] for r in sqlite3.connect(db).execute(
+            "PRAGMA table_info(insider_stats)")}
+        monkeypatch.setattr(hs, "_INSIDER_STATS_ADD_CIK_DDL", "ALTER TABLE insider_stats ADD COLUMN cik TEXT")
+        retry = HistoricalStore(db_path=db)  # next construction retries and succeeds
+        assert "cik" in {r[1] for r in sqlite3.connect(db).execute("PRAGMA table_info(insider_stats)")}
+        assert retry.upsert_insider_stats([_row(cik="0000320193")]) == 1
+        hs._ENSURED_DB_PATHS.discard(key)
+
+    def test_cli_main_does_not_reconfigure_logging(self, store, capsys):
+        import logging
+
+        from data.historical_store import _main
+
+        before = (logging.getLogger().level, list(logging.getLogger().handlers))
+        _main(["prune-insider-junk", "--db-path", _db(store)])
+        capsys.readouterr()
+        assert (logging.getLogger().level, list(logging.getLogger().handlers)) == before

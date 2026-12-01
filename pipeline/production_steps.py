@@ -3283,7 +3283,9 @@ def _apply_fmp_insider(dashboard_df: pd.DataFrame, deadline: Optional[float] = N
             return
 
         store = HistoricalStore()
-        refresh_days = max(0, _int_setting("FMP_INSIDER_REFRESH_DAYS", 7))
+        # Floor of 1 day: 0 would refetch every tracked symbol every cycle
+        # (about 555 requests). None/invalid fall back to the 7-day default.
+        refresh_days = max(1, _int_setting("FMP_INSIDER_REFRESH_DAYS", 7))
         min_lag_days = max(0, _int_setting("FMP_INSIDER_MIN_LAG_DAYS", 45))
         max_seconds = float(getattr(settings, "FMP_MAX_SECONDS_PER_CYCLE", 120.0) or 120.0)
 

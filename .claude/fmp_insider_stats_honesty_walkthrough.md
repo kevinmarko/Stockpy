@@ -48,3 +48,27 @@ All eight defects were confirmed against the code. Corrections to the review:
 
 None. No setting default moved. Behavior changes: the honesty fixes above, and two new dashboard columns
 (NaN whenever `FMP_INSIDER_ENABLED` is off).
+
+## Review round
+
+An independent review found these; all are fixed in one follow-up commit, each with a test that fails
+without it (`TestReviewRound` and the updated tests in `tests/test_fmp_insider_stats_honesty.py`).
+
+1. **Prune deleted the in-progress quarter** (important). Junk used the quarter END, so every current-quarter
+   row looked "future". Junk is now a quarter that STARTS after today (`_insider_junk_reason`, shared by the
+   prune and the upsert). The default read still returns completed quarters only; the two meanings are
+   documented in `get_insider_stats` and `docs/FMP_INTEGRATION.md` section 18.
+2. **False restated/baseline pairs from legacy share-based ratios.** The ratio is derived from the counts, so
+   `_insider_change_kind` no longer compares it (a restated ratio always shows in the counts).
+3. **A failed `cik` ALTER was memoised.** `_migrate_add_insider_cik_column` returns a bool and
+   `_ensure_tables_once` returns False on failure, so the next construction retries. Reads and upserts do not
+   additionally probe for the column.
+4. **`FMP_INSIDER_REFRESH_DAYS = 0`** is floored to 1 day (0 would refetch about 555 symbols every cycle);
+   None or invalid gives the 7-day default. The LAG setting still honours 0.
+5. **The prune undid itself.** `upsert_insider_stats` now refuses junk (year < 1990, quarter outside 1-4, a
+   quarter starting after today) with a debug count and no version rows. The `fmp-no-data` sentinel path
+   (`mark_insider_fetched`) is unchanged. Tests that seeded junk through the upsert now insert it with SQL.
+6. **CLI logging.** `logging.basicConfig` moved under `if __name__ == "__main__"`; documented that the dry run
+   opens the DB normally (creates the version table and `cik` column).
+7. **Write lock.** `upsert_insider_stats` runs `BEGIN IMMEDIATE` before its first SELECT when the connection is
+   not already in a transaction. No dedicated test (a lock race is not reproducible offline).

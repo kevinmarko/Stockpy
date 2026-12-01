@@ -1192,14 +1192,14 @@ class HistoricalStore:
                 conn.execute(_DATA_MIGRATIONS_DDL)
                 conn.commit()
                 self._migrate_add_report_date_column(conn)
-                self._migrate_add_insider_cik_column(conn)
+                cik_ok = self._migrate_add_insider_cik_column(conn)
                 self._migrate_add_verification_method_column(conn)
                 self._migrate_add_sentiment_doc_key(conn)
                 self._migrate_edgar_debt_to_equity_to_ratio(conn)
                 self._ensure_schema_version(conn)
             finally:
                 raw_conn.close()
-            return True
+            return cik_ok
         except Exception as exc:
             logger.warning("HistoricalStore._ensure_tables failed: %s", exc)
             return False
@@ -1284,14 +1284,16 @@ class HistoricalStore:
                 "HistoricalStore._migrate_add_report_date_column failed (non-fatal): %s", exc
             )
 
-    def _migrate_add_insider_cik_column(self, conn: sqlite3.Connection) -> None:
+    def _migrate_add_insider_cik_column(self, conn: sqlite3.Connection) -> bool:
         """Additive migration: add ``insider_stats.cik`` to a pre-existing DB.
 
         Idempotent (probes ``PRAGMA table_info`` first; a fresh DB's CREATE
         TABLE already has it). Never raises (CONSTRAINT #6): a failed
         migration leaves ``cik`` unavailable and every other column intact,
         but ``upsert_insider_stats`` would then fail on its ``cik`` write, so
-        the failure is logged loudly.
+        the failure is logged loudly and returned as False: ``_ensure_tables``
+        then does not memoise the schema, and the next construction retries.
+        Returns True when the column exists.
         """
         try:
             cols = {row[1] for row in conn.execute("PRAGMA table_info(insider_stats)").fetchall()}
@@ -1299,10 +1301,12 @@ class HistoricalStore:
                 conn.execute(_INSIDER_STATS_ADD_CIK_DDL)
                 conn.commit()
                 logger.info("HistoricalStore: migrated insider_stats -- added cik column.")
+            return True
         except Exception as exc:
             logger.warning(
                 "HistoricalStore._migrate_add_insider_cik_column failed (non-fatal): %s", exc
             )
+            return False
 
     def _migrate_add_verification_method_column(self, conn: sqlite3.Connection) -> None:
         """Additive migration: add ``sentiment_ingestion_audit.verification_method``
@@ -3794,13 +3798,20 @@ class HistoricalStore:
         if not rows:
             return 0
         try:
+            from datetime import date as _date
+
             now_ts = self._now_utc_iso()
+            today = _date.today()
+            junk_skipped = 0
             prepared: List[Dict[str, Any]] = []
             for row in rows:
                 sym = str(row.get("symbol") or "").strip().upper()
                 year = _int_or_none(row.get("year"))
                 quarter = _int_or_none(row.get("quarter"))
                 if not sym or year is None or quarter is None:
+                    continue
+                if _insider_junk_reason(year, quarter, today) is not None:
+                    junk_skipped += 1
                     continue
                 disposed_tx = _int_or_none(row.get("disposed_transactions"))
                 cik = str(row.get("cik") or "").strip() or None
@@ -3820,6 +3831,12 @@ class HistoricalStore:
                     "source": str(row["source"]) if row.get("source") else None,
                     "cik": cik,
                 })
+            if junk_skipped:
+                logger.debug(
+                    "HistoricalStore: skipped %d junk insider_stats row(s) "
+                    "(year < 1990, quarter outside 1-4, or a quarter starting "
+                    "after today); never stored.", junk_skipped,
+                )
             if not prepared:
                 return 0
 
@@ -3830,6 +3847,11 @@ class HistoricalStore:
                 with session_scope(self.Session) as session:
                     raw_conn = session.connection().connection
                     conn = get_dbapi_connection(raw_conn)
+                    if not getattr(conn, "in_transaction", False):
+                        # Take the write lock before the first SELECT so the
+                        # compare-then-write below cannot interleave with
+                        # another writer.
+                        conn.execute("BEGIN IMMEDIATE")
                     for new in prepared:
                         key = (new["symbol"], new["year"], new["quarter"])
                         old = conn.execute(
@@ -3886,18 +3908,19 @@ class HistoricalStore:
     ) -> Optional[str]:
         """``'new'`` / ``'restated'`` / ``None`` (unchanged) for one fetched row.
 
-        The stored side gets the same ratio normalisation as a write, so a
-        pre-fix 0.0 ratio (disposed = 0) is not a false restatement; ``cik``
-        filling in from NULL is not a restatement either.
+        The ratio is DERIVED from the transaction counts, so it is not compared:
+        rows stored before the ratio fixes carry a vendor 0.0 or a share-based
+        ratio that would otherwise read as a false restatement against the
+        transaction-count ratio. A restated ratio always shows in the counts.
+        ``cik`` filling in from NULL is not a restatement either.
         """
         if not has_real_old or old is None:
             return "new"
         n = len(_INSIDER_VALUE_COLS)
         old_vals = dict(zip(_INSIDER_VALUE_COLS, old[:n]))
-        old_vals["acquired_disposed_ratio"] = _insider_ratio_or_none(
-            old_vals["acquired_disposed_ratio"], old_vals["disposed_transactions"],
-        )
         for col in _INSIDER_VALUE_COLS:
+            if col == "acquired_disposed_ratio":
+                continue
             if not self._insider_same(new[col], old_vals[col]):
                 return "restated"
         old_cik = old[n]
@@ -3969,6 +3992,13 @@ class HistoricalStore:
         future-dated rows, so ``limit=1`` is the newest REAL quarter, never a
         junk row that sorts first. ``real_only=False`` is the raw archive read
         (everything stored, for audits).
+
+        Semantics of "future": the READ returns COMPLETED quarters only (a
+        quarter still in progress, still accruing Form 4s, is withheld, as the
+        minimum-lag rule would withhold it anyway), while the junk rule used by
+        ``upsert_insider_stats`` and ``prune_insider_junk`` only rejects quarters
+        that START after today. An in-progress quarter is stored and kept, just
+        not returned until it ends.
 
         ``min_lag_days`` (default None = no lag) additionally drops quarters
         that ended fewer than that many days before ``as_of``. It is optional
@@ -4052,9 +4082,12 @@ class HistoricalStore:
         """One-time cleanup of vendor junk in ``insider_stats``.
 
         Junk = a non-sentinel row whose year is < 1990 (year 0, year 24), whose
-        quarter is not 1-4, or whose quarter ends after ``as_of`` (dated
-        2027-2031 by a mistyped transaction date). ``get_insider_stats`` already
-        excludes all of it; this only tidies the table.
+        quarter is not 1-4, or whose quarter STARTS after ``as_of`` (dated
+        2027-2031 by a mistyped transaction date). A quarter that has started
+        but not ended is real and is kept (the default READ withholds it until
+        it has ended, see ``get_insider_stats``). The reader already excludes
+        the junk; this only tidies the table. ``upsert_insider_stats`` no longer
+        stores such rows, so the cleanup stays done.
 
         NEVER touches the ``(symbol, 0, 0, 'fmp-no-data')`` sentinels: those are
         how ``mark_insider_fetched`` tells the cadence gate "fetched, FMP has
@@ -4098,17 +4131,7 @@ class HistoricalStore:
                             report["sentinels_kept"] += 1
                             kept_max[sym] = max(kept_max.get(sym, ""), fetched_at or "")
                             continue
-                        reason = None
-                        if year is None or year < _INSIDER_MIN_PLAUSIBLE_YEAR:
-                            reason = "implausible_year"
-                        elif quarter is None or not 1 <= quarter <= 4:
-                            reason = "invalid_quarter"
-                        else:
-                            q_end = _insider_quarter_end(year, quarter)
-                            if q_end is None:
-                                reason = "implausible_year"
-                            elif q_end > today:
-                                reason = "future_quarter"
+                        reason = _insider_junk_reason(year, quarter, today)
                         if reason:
                             junk.append((sym, year, quarter, reason, fetched_at))
                             continue
@@ -6269,6 +6292,41 @@ def _insider_quarter_end(year: Any, quarter: Any):
         return None
 
 
+def _insider_quarter_start(year: Any, quarter: Any):
+    """First calendar day of ``(year, quarter)``, or None when it cannot exist."""
+    from datetime import date as _date
+
+    y, q = _int_or_none(year), _int_or_none(quarter)
+    if y is None or q is None or not 1 <= q <= 4:
+        return None
+    try:
+        return _date(y, 3 * (q - 1) + 1, 1)
+    except ValueError:
+        return None
+
+
+def _insider_junk_reason(year: Any, quarter: Any, today: Any) -> Optional[str]:
+    """Why ``(year, quarter)`` can never be a real FMP quarter, else None.
+
+    Junk = year < 1990 (year 0, year 24), quarter outside 1-4, or a quarter
+    that STARTS after *today*. A quarter that has started but not ended is
+    real (an in-progress quarter FMP already reports) and is never junk; it is
+    only withheld from the default READ until it has ended
+    (``get_insider_stats``), which the minimum-lag rule would do anyway.
+    """
+    y, q = _int_or_none(year), _int_or_none(quarter)
+    if y is None or y < _INSIDER_MIN_PLAUSIBLE_YEAR:
+        return "implausible_year"
+    if q is None or not 1 <= q <= 4:
+        return "invalid_quarter"
+    start = _insider_quarter_start(y, q)
+    if start is None:
+        return "implausible_year"
+    if start > today:
+        return "future_quarter"
+    return None
+
+
 def _insider_ratio_or_none(ratio: Any, disposed_transactions: Any) -> Optional[float]:
     """The stored acquired/disposed ratio, or None when it is undefined.
 
@@ -6873,7 +6931,9 @@ def _source_name(provider, raw: Optional[Dict[str, Any]] = None) -> str:
 def _main(argv: Optional[List[str]] = None) -> int:
     """Maintenance entry: ``python -m data.historical_store prune-insider-junk``.
 
-    Dry-run unless ``--apply`` is given; prints the report as JSON.
+    Dry-run unless ``--apply`` is given; prints the report as JSON. The dry
+    run opens the DB normally, so it also creates the version table and the
+    ``cik`` column if missing (the daemon would do the same on its next start).
     """
     import argparse
 
@@ -6890,7 +6950,6 @@ def _main(argv: Optional[List[str]] = None) -> int:
     prune.add_argument("--db-path", default=None, help="DB file (default: the live store)")
     args = parser.parse_args(argv)
 
-    logging.basicConfig(level=logging.INFO)
     store = HistoricalStore(db_path=args.db_path)
     report = store.prune_insider_junk(dry_run=not args.apply)
     print(json.dumps(report, indent=2, sort_keys=True))
@@ -6898,4 +6957,5 @@ def _main(argv: Optional[List[str]] = None) -> int:
 
 
 if __name__ == "__main__":  # pragma: no cover - thin CLI wrapper
+    logging.basicConfig(level=logging.INFO)
     raise SystemExit(_main())

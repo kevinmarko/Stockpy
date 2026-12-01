@@ -1030,14 +1030,17 @@ today. The year-0 `fmp-no-data` sentinels, year-0/year-24 junk and the 2027-2031
 `limit=1` is the newest real quarter. `min_lag_days` is the optional lag filter (the pipeline passes
 `FMP_INSIDER_MIN_LAG_DAYS`); `limit` applies after it. `real_only=False` is the raw archive read. Behavior
 change for any caller: sentinel/junk/future rows no longer come back by default, and a quarter that has not
-ended yet is not returned (the old reader returned the still-accruing quarter).
+ended yet is not returned (the old reader returned the still-accruing quarter). "Future" therefore has two
+meanings: the READ returns completed quarters only, while the junk rule (upsert and prune) rejects only
+quarters that START after today, so a real in-progress quarter is stored and kept, just not read until it ends.
 
 **Budget.** `FMP_MAX_SECONDS_PER_CYCLE` bounds the network fetch loop only. Every symbol is then read from
 the store, so a symbol the budget did not reach keeps its stored value instead of NaN.
 
 **Settings of 0.** `FMP_INSIDER_MIN_LAG_DAYS = 0` (the settings editor allows 0) was silently turned into 45
-by `int(x or 45)`; only None or an invalid value falls back now. `FMP_INSIDER_REFRESH_DAYS = 0` likewise
-means "due every cycle" (the editor's minimum is 1).
+by `int(x or 45)`; only None or an invalid value falls back now. `FMP_INSIDER_REFRESH_DAYS` is floored
+at 1 day instead (0 would refetch every tracked symbol, about 555 requests, every cycle); None or an invalid
+value gives the 7-day default.
 
 **`cik`.** Stored in a nullable `insider_stats.cik` (added in place on first connect), so a reused ticker's
 history can be told apart. A refetch that omits it keeps the stored one.
@@ -1045,8 +1048,8 @@ history can be told apart. A refetch that omits it keeps the stored one.
 **Version history.** `insider_stats_versions` (not in `COLUMN_SCHEMA`) is append-only: a row, with our UTC
 `observed_at`, whenever a fetched row is new (`new`) or differs from the stored one (`restated`); a stored
 row that predates the table is captured once as `baseline` (observed at its original `fetched_at`) the first
-time it is restated. A `cik` filling in from NULL, or the legacy 0.0 ratio becoming NULL, is not a
-restatement. Restatement rate:
+time it is restated. The ratio is derived from the counts and is not compared (legacy rows hold
+a vendor 0.0 or a share-based ratio), and a `cik` filling in from NULL is not a restatement. Restatement rate:
 
 ```sql
 SELECT COUNT(DISTINCT symbol || year || quarter) FILTER (WHERE change_kind = 'restated') * 1.0
@@ -1060,13 +1063,15 @@ python -m data.historical_store prune-insider-junk            # dry run (default
 python -m data.historical_store prune-insider-junk --apply    # delete; idempotent
 ```
 
-It removes non-sentinel rows with year < 1990, quarter outside 1-4 or a quarter ending after today, and NULLs
+It removes non-sentinel rows with year < 1990, quarter outside 1-4 or a quarter that starts after today (an in-progress quarter is kept), and NULLs
 the stored ratio where `disposed_transactions = 0`. It never deletes the `(symbol, 0, 0, 'fmp-no-data')`
 sentinels `mark_insider_fetched` writes: the cadence gate reads them (a fresh sentinel stops a symbol with no
 insider data being re-fetched every cycle). If a deleted junk row held a symbol's freshest `fetched_at`, the
 symbol's sentinel is re-stamped with it so the cadence is unchanged. `insider_stats_versions` is never
-touched. A later refetch may re-insert vendor junk (the archive stores every quarter FMP returns); the reader
-ignores it either way.
+touched. `upsert_insider_stats` refuses the same junk (debug-logged count, no version rows), so the cleanup is
+durable. The dry run opens the DB normally, so it also creates the version table and the `cik` column if
+missing (the daemon does the same on its next start). If the `cik` migration fails (for example a busy
+database on first connect) the schema is not memoised and the next construction retries.
 
 Known limits left as they were: quarters are keyed by transaction date, not filing date; the table holds
 today's tracked universe (survivorship); no lag below 45 days is calibrated. Not changed: fetch cadence,
