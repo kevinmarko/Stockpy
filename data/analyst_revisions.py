@@ -17,11 +17,12 @@ CLI (what the ``rh-*`` agents call through Bash)::
   ``pipeline.advisory_inputs.build_universe_detailed()`` with a CACHE-ONLY
   Robinhood snapshot (``fetch_account_snapshot(allow_live_fetch=False)``): a
   headless run never triggers a Robinhood login. A symbol snapshotted within
-  ``--min-interval-hours`` is skipped (saves FMP budget) unless ``--force``.
+  ``--min-interval-hours``, or already stored by the daemon today, is skipped
+  (saves FMP budget) unless ``--force``.
 * ``report`` is read-only (database-level read-only engine). Default symbols =
-  every symbol in the store. It never reports a revision from a single
-  snapshot: with fewer than two usable snapshots for a leg, that leg is
-  ``insufficient_history``.
+  every symbol in the store plus every daemon symbol with grade counts. It
+  never reports a revision from a single snapshot: with fewer than two usable
+  snapshots for a leg, that leg is ``insufficient_history``.
 
 Exit codes: 0 when the JSON carries a usable answer (including an honest
 ``insufficient_history``); 2 on bad arguments, an unreadable store, a
@@ -33,10 +34,26 @@ Not scheduled by anything in this repo. See the walkthrough
 (``.claude/agent_tools_catalysts_and_revisions_walkthrough.md``) for the
 recommended scheduling options; the operator decides.
 
-Relationship to ``HistoricalStore.analyst_history``: that table is written by
-the pipeline only when ``FMP_ANALYST_ENABLED``, is ``INSERT OR REPLACE`` per day
-and keeps only a derived ``grade_score``. This store keeps every observation and
-the raw grade counts plus FMP's consensus label, which a revision report needs.
+Relationship to ``HistoricalStore.analyst_history`` (FMP PR 6): that table is
+written by the daemon's analyst feed (when ``FMP_ANALYST_ENABLED``, once per UTC
+day per symbol, ``INSERT OR REPLACE`` on ``(symbol, as_of)``) and now keeps the
+raw grade counts and FMP's consensus label too, from the same download. So:
+
+* ``snapshot`` does not download what the daemon already stored. A symbol whose
+  newest ``analyst_history`` row is a real FMP observation dated today (UTC), or
+  fetched within ``--min-interval-hours``, is skipped as
+  ``skipped_daemon_recent``; the daemon will not fetch it again until the next
+  UTC day, so a CLI fetch would be a second download of the same payload.
+  ``--force`` still downloads and is the explicit double-pull override. The
+  command is now mainly for symbols outside the daemon's dashboard universe.
+* ``report`` reads BOTH stores (this one and the daemon's table, merged by
+  ``_merged_history``): one observation per symbol per UTC day, this store
+  winning a same-day tie. A daemon row written before the grade columns existed
+  has no counts; its grades leg is ``unavailable`` (never inferred from
+  ``grade_score``) and so cannot produce a grade revision.
+
+This store keeps every observation (sub-day granularity, a per-leg status and
+reason) and remains the richer record.
 
 Honesty (CONSTRAINT #4 / #6): a leg FMP did not serve is stored as NULLs with a
 status and reason (``fmp_out_of_plan`` for a 402/403 plan restriction), never
@@ -319,6 +336,58 @@ def fetch_snapshot(symbol: str, *, now: Optional[datetime] = None) -> Dict[str, 
     return snap
 
 
+def _daemon_store() -> Any:
+    """Read-only handle on the daemon's ``analyst_history`` table. A function
+    so tests can substitute a store; raises on an unreadable DB (callers fall
+    through to the old path, CONSTRAINT #6)."""
+    from data.historical_store import HistoricalStore
+    return HistoricalStore(readonly=True)
+
+
+def _parse_utc(raw: Any) -> Optional[datetime]:
+    """An ISO timestamp as naive UTC, or None when unparseable."""
+    try:
+        dt = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return _to_naive_utc(dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc))
+
+
+def _daemon_skip(sym: str, check_at: datetime, min_interval_hours: float) -> Optional[Dict[str, Any]]:
+    """A ``skipped_daemon_recent`` result when the daemon's newest real FMP row
+    for ``sym`` makes a CLI download a double pull, else None.
+
+    Skip when that row's ``as_of`` is today's UTC date (the daemon's own gate
+    fetches once per UTC day) or its ``fetched_at`` is within
+    ``min_interval_hours``. A row without grade counts (written before the
+    columns existed) still skips: one day of missing counts beats a second
+    download. A ``fmp-no-data`` sentinel never skips. Any read error returns
+    None so the symbol is fetched as before.
+    """
+    try:
+        row = _daemon_store().get_analyst_snapshot(sym)
+    except Exception as exc:  # noqa: BLE001 -- CONSTRAINT #6
+        logger.info("analyst_revisions: daemon analyst_history unreadable for %s: %s", sym, exc)
+        return None
+    if not row or row.get("source") != SOURCE:
+        return None
+    now_naive = _to_naive_utc(check_at)
+    as_of = str(row.get("as_of") or "")[:10]
+    recent = as_of == now_naive.date().isoformat()
+    if not recent:
+        fetched = _parse_utc(row.get("fetched_at"))
+        recent = fetched is not None and timedelta(0) <= now_naive - fetched < timedelta(hours=min_interval_hours)
+    if not recent:
+        return None
+    try:
+        latest = _daemon_store().get_analyst_grade_history(sym, as_of=row.get("as_of"), limit=1)
+        has_counts = bool(latest) and all(latest[-1].get(f) is not None for f in GRADE_COUNT_FIELDS)
+    except Exception:  # noqa: BLE001
+        has_counts = False
+    return {"status": "skipped_daemon_recent", "daemon_as_of": row.get("as_of"),
+            "daemon_fetched_at": row.get("fetched_at"), "has_grade_counts": has_counts}
+
+
 def take_snapshots(symbols: Iterable[str], store: AnalystRevisionStore, *,
                    min_interval_hours: float = DEFAULT_MIN_INTERVAL_HOURS, force: bool = False,
                    now: Optional[datetime] = None) -> Dict[str, Any]:
@@ -339,6 +408,10 @@ def take_snapshots(symbols: Iterable[str], store: AnalystRevisionStore, *,
                 check_at = now if now is not None else _utcnow()
                 if last is not None and _to_naive_utc(check_at) - last < timedelta(hours=min_interval_hours):
                     results[sym] = {"status": "skipped_recent", "last_settled_observed_at": _iso(last)}
+                    continue
+                daemon = _daemon_skip(sym, check_at, min_interval_hours)
+                if daemon is not None:
+                    results[sym] = daemon
                     continue
             snap = fetch_snapshot(sym, now=now)
             observed = _iso(_to_naive_utc(snap["observed_at"]))
@@ -423,6 +496,97 @@ def _leg_report(rows: List[Mapping[str, Any]], leg: str, window_start: datetime)
     }
 
 
+def _daemon_row_to_observation(row: Mapping[str, Any]) -> Dict[str, Any]:
+    """One ``analyst_history`` row (``HistoricalStore.get_analyst_grade_history``)
+    shaped like an ``AnalystRevisionStore`` observation.
+
+    ``observed_at`` is the row's own ``fetched_at`` (our wall clock, UTC), never
+    the vendor date. The target leg is ``ok`` iff any target field is stored;
+    the grades leg is ``ok`` iff all five counts are, else ``unavailable`` with
+    the reason (counts are never inferred from ``grade_score``). A
+    ``fmp-no-data`` row is ``empty`` on both legs."""
+    fetched = datetime.fromisoformat(str(row.get("fetched_at")).replace("Z", "+00:00"))
+    if fetched.tzinfo is None:
+        fetched = fetched.replace(tzinfo=timezone.utc)
+    obs: Dict[str, Any] = {"symbol": row.get("symbol"), "observed_at": _iso(_to_naive_utc(fetched)),
+                           "source": f"analyst_history:{row.get('source')}",
+                           "grade_consensus": row.get("grade_consensus")}
+    for f in TARGET_FIELDS + GRADE_COUNT_FIELDS:
+        obs[f] = row.get(f)
+    if row.get("source") == "fmp-no-data":
+        obs.update(target_status=STATUS_EMPTY, target_reason="daemon recorded no FMP coverage",
+                   grades_status=STATUS_EMPTY, grades_reason="daemon recorded no FMP coverage")
+        return obs
+    has_target = any(obs[f] is not None for f in TARGET_FIELDS)
+    obs["target_status"] = STATUS_OK if has_target else STATUS_UNAVAILABLE
+    obs["target_reason"] = None if has_target else "daemon_row_leg_missing"
+    counts = [obs[f] for f in GRADE_COUNT_FIELDS]
+    if all(c is not None for c in counts):
+        obs.update(grades_status=STATUS_OK, grades_reason=None)
+    elif all(c is None for c in counts) and row.get("grade_score") is not None:
+        obs.update(grades_status=STATUS_UNAVAILABLE, grades_reason="daemon_row_predates_grade_columns")
+    else:
+        obs.update(grades_status=STATUS_UNAVAILABLE, grades_reason="daemon_row_leg_missing")
+    return obs
+
+
+def _merged_history(store: AnalystRevisionStore, sym: str, as_of: datetime) -> List[Dict[str, Any]]:
+    """This store's observations plus the daemon's ``analyst_history`` rows,
+    oldest first, all at or before ``as_of``.
+
+    One settled observation per symbol per UTC date: when both stores hold one
+    for the same date this store's row wins. A daemon-side read failure
+    degrades to this store alone. Raises only if THIS store is unreadable."""
+    rows = store.history(sym, as_of=as_of)
+    try:
+        daemon_rows = _daemon_store().get_analyst_grade_history(
+            sym, as_of=_to_naive_utc(as_of).date().isoformat())
+    except Exception as exc:  # noqa: BLE001 -- CONSTRAINT #6
+        logger.info("analyst_revisions: daemon history unavailable for %s: %s", sym, exc)
+        daemon_rows = []
+    settled = (STATUS_OK, STATUS_EMPTY)
+    own_days = {r["observed_at"][:10] for r in rows
+                if r.get("target_status") in settled and r.get("grades_status") in settled}
+    cutoff = _iso(_to_naive_utc(as_of))
+    merged = list(rows)
+    for drow in daemon_rows:
+        try:
+            obs = _daemon_row_to_observation(drow)
+        except (TypeError, ValueError):
+            continue
+        if obs["observed_at"] > cutoff or obs["observed_at"][:10] in own_days:
+            continue
+        merged.append(obs)
+    merged.sort(key=lambda r: r["observed_at"])
+    return merged
+
+
+class _EmptyRevisionStore:
+    """Stands in for ``AnalystRevisionStore`` when its table does not exist yet
+    but the daemon's ``analyst_history`` has rows to report from."""
+
+    def history(self, symbol: str, *, as_of: Optional[datetime] = None) -> List[Dict[str, Any]]:
+        return []
+
+    def symbols(self) -> List[str]:
+        return []
+
+
+def _daemon_has_rows(sym: str) -> bool:
+    try:
+        return bool(_daemon_store().get_analyst_grade_history(sym, limit=1))
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _daemon_report_symbols() -> List[str]:
+    try:
+        return list(_daemon_store().analyst_symbols_with_grade_counts())
+    except Exception as exc:  # noqa: BLE001
+        logger.info("analyst_revisions: daemon symbols unavailable: %s", exc)
+        return []
+
+
 def revision_report(store: AnalystRevisionStore, symbols: Iterable[str], *, days: int = DEFAULT_REPORT_DAYS,
                     as_of: Optional[datetime] = None) -> Dict[str, Any]:
     """Target/grade changes over ``[as_of - days, as_of]`` per symbol.
@@ -436,7 +600,7 @@ def revision_report(store: AnalystRevisionStore, symbols: Iterable[str], *, days
     out: Dict[str, Any] = {}
     for sym in dict.fromkeys(str(s).strip().upper() for s in symbols if s and str(s).strip()):
         try:
-            rows = store.history(sym, as_of=as_of_dt)
+            rows = _merged_history(store, sym, as_of_dt)
         except Exception as exc:  # noqa: BLE001
             out[sym] = {"status": "unavailable", "reason": f"store unreadable: {type(exc).__name__}: {exc}"[:300]}
             continue
@@ -448,7 +612,8 @@ def revision_report(store: AnalystRevisionStore, symbols: Iterable[str], *, days
             status = "ok"
         out[sym] = {"status": status, "n_snapshots_total": len(rows), "target": target, "grades": grades}
     return {"as_of": _iso(as_of_dt), "window": {"from": _iso(window_start), "to": _iso(as_of_dt), "days": days},
-            "source": f"{SOURCE}:/price-target-consensus + {SOURCE}:/grades-consensus (our dated snapshots)",
+            "source": (f"{SOURCE}:/price-target-consensus + {SOURCE}:/grades-consensus (our dated snapshots: "
+                       "analyst_revision_snapshots + the daemon's analyst_history)"),
             "symbols": out}
 
 
@@ -518,7 +683,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     s.add_argument("--symbols", help="comma-separated (default: the tracked universe)")
     s.add_argument("--min-interval-hours", type=float, default=DEFAULT_MIN_INTERVAL_HOURS,
                    help=f"skip a symbol observed within this many hours (default {DEFAULT_MIN_INTERVAL_HOURS:g})")
-    s.add_argument("--force", action="store_true", help="ignore --min-interval-hours")
+    s.add_argument("--force", action="store_true",
+                   help="ignore --min-interval-hours and download even a symbol the daemon stored today "
+                        "(an explicit double pull)")
     s.add_argument("--json", action="store_true")
     r = sub.add_parser("report", help="target/grade changes between stored snapshots")
     r.add_argument("--symbols", help="comma-separated (default: every symbol in the store)")
@@ -550,7 +717,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
               else "\n".join(f"{k}: {v['status']}" for k, v in result["symbols"].items()))
         # Exit 2 when no symbol was stored or legitimately skipped (every one
         # failed or had nothing): the JSON above still says why, per symbol.
-        usable = result["counts"].get("stored", 0) + result["counts"].get("skipped_recent", 0)
+        usable = (result["counts"].get("stored", 0) + result["counts"].get("skipped_recent", 0)
+                  + result["counts"].get("skipped_daemon_recent", 0))
         return 0 if usable else 2
 
     try:
@@ -574,6 +742,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         # "no history yet".
         print(json.dumps({"error": f"store unreadable: {store_error}", "status": "unavailable"}))
         return 2
+    explicit = _split(args.symbols)
+    daemon_known = set(_daemon_report_symbols()) | {s for s in explicit if _daemon_has_rows(s)}
+    if not has_table and daemon_known:
+        # The snapshots table is absent but the daemon's analyst_history has
+        # rows: report from those alone.
+        store = _EmptyRevisionStore()
+        has_table = True
     if not has_table:
         # Nothing has ever been snapshotted (or the DB cannot be opened): that is
         # "no history", said plainly, never an empty "no revisions".
@@ -585,7 +760,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                          indent=2, sort_keys=True))
         return 0
     try:
-        symbols = _split(args.symbols) or store.symbols()
+        symbols = explicit or sorted(set(store.symbols()) | daemon_known)
     except Exception as exc:  # noqa: BLE001
         print(json.dumps({"error": f"store unreadable: {type(exc).__name__}: {exc}", "status": "unavailable"}))
         return 2

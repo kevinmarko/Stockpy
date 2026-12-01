@@ -2865,6 +2865,12 @@ def _apply_fmp_analyst(dashboard_df: pd.DataFrame, deadline: Optional[float] = N
                         target_low=fetched.get("target_low"),
                         grade_score=fetched.get("grade_score"),
                         source=fetched.get("source", "fmp"),
+                        grade_strong_buy=fetched.get("grade_strong_buy"),
+                        grade_buy=fetched.get("grade_buy"),
+                        grade_hold=fetched.get("grade_hold"),
+                        grade_sell=fetched.get("grade_sell"),
+                        grade_strong_sell=fetched.get("grade_strong_sell"),
+                        grade_consensus=fetched.get("grade_consensus"),
                     )
                 else:
                     # ``{}`` means "no coverage" OR "the fetch failed"

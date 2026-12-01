@@ -102,6 +102,37 @@ def _derive_grade_score(record: Dict[str, Any]) -> Optional[float]:
 
 
 _GRADE_COUNT_FIELDS = ("strongBuy", "buy", "hold", "sell", "strongSell")
+# FMP record key -> ``analyst_history`` column / ``upsert_analyst_snapshot`` kwarg.
+_GRADE_COUNT_COLUMNS = {
+    "strongBuy": "grade_strong_buy",
+    "buy": "grade_buy",
+    "hold": "grade_hold",
+    "sell": "grade_sell",
+    "strongSell": "grade_strong_sell",
+}
+_GRADE_CONSENSUS_MAX_LEN = 40
+
+
+def _safe_count(raw: Any) -> Optional[int]:
+    """A non-negative whole-number analyst count, else ``None`` (a missing or
+    malformed count is unknown, never 0 -- CONSTRAINT #4)."""
+    val = _safe_float(raw)
+    if val is None or isinstance(raw, bool) or val < 0 or abs(val - round(val)) > 1e-9:
+        return None
+    return int(round(val))
+
+
+def _grade_counts_and_label(record: Dict[str, Any]) -> Dict[str, Any]:
+    """The five raw grade counts and FMP's ``consensus`` label from the SAME
+    grades-consensus record ``grade_score`` is derived from. Each is ``None``
+    when absent or malformed; the label is stripped and capped at 40 chars."""
+    out: Dict[str, Any] = {
+        col: _safe_count(record.get(key)) for key, col in _GRADE_COUNT_COLUMNS.items()
+    }
+    label = record.get("consensus")
+    label_str = str(label).strip() if label is not None else ""
+    out["grade_consensus"] = label_str[:_GRADE_CONSENSUS_MAX_LEN] or None
+    return out
 
 
 def fetch_analyst_snapshot(symbol: str) -> Dict[str, Any]:
@@ -115,7 +146,11 @@ def fetch_analyst_snapshot(symbol: str) -> Dict[str, Any]:
 
     Returns a dict with keys ``target_consensus``, ``target_median``,
     ``target_high``, ``target_low``, ``grade_score`` (each ``float`` or
-    ``None`` — never a fabricated ``0.0``), and ``source="fmp"``.
+    ``None`` — never a fabricated ``0.0``), the raw grade counts
+    ``grade_strong_buy`` / ``grade_buy`` / ``grade_hold`` / ``grade_sell`` /
+    ``grade_strong_sell`` (``int`` or ``None``) and ``grade_consensus`` (FMP's
+    label, ``str`` or ``None``) taken from the same grades-consensus record --
+    no extra request -- and ``source="fmp"``.
     """
     target_consensus: Optional[float] = None
     target_median: Optional[float] = None
@@ -134,10 +169,12 @@ def fetch_analyst_snapshot(symbol: str) -> Dict[str, Any]:
         logger.warning("FMP price-target-consensus fetch failed for %s: %s", symbol, exc)
 
     grade_score: Optional[float] = None
+    grade_extras: Dict[str, Any] = _grade_counts_and_label({})
     try:
         payload = fmp_client.grades_summary(symbol)
         record = _first_record(payload)
         grade_score = _derive_grade_score(record)
+        grade_extras = _grade_counts_and_label(record)
     except FMPUnavailable as exc:
         logger.info("FMP grades-consensus unavailable for %s: %s", symbol, exc)
     except Exception as exc:  # pragma: no cover - defensive, malformed payload
@@ -149,6 +186,7 @@ def fetch_analyst_snapshot(symbol: str) -> Dict[str, Any]:
         and target_high is None
         and target_low is None
         and grade_score is None
+        and all(v is None for v in grade_extras.values())
     ):
         return {}
 
@@ -158,6 +196,7 @@ def fetch_analyst_snapshot(symbol: str) -> Dict[str, Any]:
         "target_high": target_high,
         "target_low": target_low,
         "grade_score": grade_score,
+        **grade_extras,
         "source": "fmp",
     }
 
