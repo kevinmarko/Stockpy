@@ -345,8 +345,8 @@ verdict (`validation/harness.py`'s gate still applies).
     both ledgers' rows.
   - **Participation cap (F8).** The paper broker's per-day volume cap is per ledger, so a name can fill up to the
     cap on each ledger (legacy exits on main, entries on sleeves). Disclosed; it matters only for thin names.
-  - **The sleeves account endpoint shows the sleeves ledger's aggregate equity only** (F6): no per-sleeve or
-    per-module equity is derived from it.
+  - **The sleeves account endpoint will show the sleeves ledger's aggregate equity only** (F6), once PR 3 adds it
+    (the API ledger parameter is deferred): no per-sleeve or per-module equity will be derived from it.
   - Unchanged: m, the module list and the control, the metric, eligibility, the sample rule, the read point,
     the hard stop, the bootstrap, Holm, the floor, the decision rule and the blinding.
   - Threat added: the cash and cap environment changed mid-sample (more free cash, a new cap base) for every

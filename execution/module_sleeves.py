@@ -695,7 +695,7 @@ async def run_module_sleeves(
         mod_pos = [p for p in open_pos + by_ledger.get(slg.SLEEVES, [])
                    if is_module_sleeve_strategy(p.strategy_id)]
         held_ids = sorted({p.strategy_id for p in mod_pos})
-        entry_ts = await asyncio.to_thread(led.union_call, "open_position_entry_ts_by_strategy",
+        entry_ts = await asyncio.to_thread(led.union_call_guarded, "open_position_entry_ts_by_strategy",
                                            held_ids) or {}
         held_by_sleeve: Dict[str, Dict[str, Optional[datetime]]] = {}
         states: Dict[str, Dict[str, SleeveState]] = {}
@@ -750,7 +750,11 @@ async def run_module_sleeves(
             await asyncio.to_thread(write_targets_file, report, Path(output_dir))
 
         all_ids = sorted(selections)
-        stats = await asyncio.to_thread(led.union_call, "closed_trade_stats_by_strategy", all_ids) or {}
+        stats = await asyncio.to_thread(led.union_call_guarded, "closed_trade_stats_by_strategy", all_ids) or {}
+
+        # A guarded read may have blocked entries above: report the final mode.
+        report.ledger_mode = led.mode
+        report.ledger_blocked_reason = led.blocked_reason
 
         def _income() -> Dict[str, float]:
             out_: Dict[str, float] = {}

@@ -315,6 +315,34 @@ def _attribution(module: str, pairs: List[Tuple[float, float]]) -> Dict[str, Any
 # ---------------------------------------------------------------------------
 # DB reads
 # ---------------------------------------------------------------------------
+SLEEVES_UNREADABLE_REASON = "paper-sleeves ledger unreadable"
+_SLEEVE_FAMILIES = ("module_sleeve", "rule_arm", "forward_test")
+
+
+def _withhold_sleeve_rows(out: Dict[str, Any], reason: str) -> None:
+    """Mark every sleeve row (and module sleeve block) unavailable: its figures
+    would undercount without the sleeves ledger (CONSTRAINT #4); main_pipeline
+    and the other families stay as measured."""
+    for row in out.get("strategies", []):
+        if row.get("family") in _SLEEVE_FAMILIES:
+            for k in ("n_closed", "n_open", "win_rate", "expectancy_pct", "median_hold_days", "sharpe_proxy",
+                      "trades_per_day", "total_realized_pnl", "first_trade", "last_trade"):
+                if k in row:
+                    row[k] = None
+            row["reason"] = reason
+    for row in out.get("forward_tests", []):
+        for k in ("n_closed", "win_rate", "expectancy_pct", "sharpe_proxy"):
+            row[k] = None
+        row["reason"] = reason
+    for mod in out.get("modules", []):
+        sl = mod.get("sleeve")
+        if sl is not None:
+            for k in ("n_closed", "win_rate", "expectancy_pct", "excess_vs_control_pct"):
+                sl[k] = None
+            sl["reason"] = reason
+    out["sleeves_unavailable"] = reason
+
+
 def _read_all(db_url: Optional[str], since_naive: Optional[str]):
     """The main paper ledger's rows; with the default database (``db_url``
     None) the paper-sleeves ledger's sleeve rows too, each row tagged
@@ -322,6 +350,7 @@ def _read_all(db_url: Optional[str], since_naive: Optional[str]):
     ledgers (legacy on main, new on the sleeves ledger); main_pipeline is on
     main only. A sleeves ledger that must be read but cannot be raises (the
     caller reports the error, never a main-only undercount)."""
+    sleeves_error: Optional[str] = None
     closed, opened, snaps, valid, unreadable = _read_one(db_url, since_naive, main=True)
     for r in closed:
         r["ledger"] = "main"
@@ -330,15 +359,21 @@ def _read_all(db_url: Optional[str], since_naive: Optional[str]):
     if _is_main_default(db_url):
         from execution.paper_sleeves_ledger import sleeves_reader_url
 
-        s_url = sleeves_reader_url()
-        if s_url is not None:
-            s_closed, s_opened, _s, _v, s_unreadable = _read_one(s_url, since_naive, main=False)
-            closed += [dict(r, ledger="sleeves") for r in s_closed
-                       if r.get("strategy_id") != PIPELINE_STRATEGY_ID]
-            opened += [dict(r, ledger="sleeves") for r in s_opened
-                       if r.get("strategy_id") != PIPELINE_STRATEGY_ID]
-            unreadable = unreadable or s_unreadable
-    return closed, opened, snaps, valid, unreadable
+        # A sleeves read that fails must not blank main_pipeline's stats (main
+        # is already read): report it so only the sleeve rows are withheld.
+        try:
+            s_url = sleeves_reader_url()
+            if s_url is not None:
+                s_closed, s_opened, _s, _v, s_unreadable = _read_one(s_url, since_naive, main=False)
+                closed += [dict(r, ledger="sleeves") for r in s_closed
+                           if r.get("strategy_id") != PIPELINE_STRATEGY_ID]
+                opened += [dict(r, ledger="sleeves") for r in s_opened
+                           if r.get("strategy_id") != PIPELINE_STRATEGY_ID]
+                unreadable = unreadable or s_unreadable
+        except Exception as exc:  # noqa: BLE001 -- CONSTRAINT #6
+            logger.warning("paper outcomes: sleeves ledger unreadable: %s", exc)
+            sleeves_error = f"{SLEEVES_UNREADABLE_REASON} ({type(exc).__name__})"
+    return closed, opened, snaps, valid, unreadable, sleeves_error
 
 
 def _is_main_default(db_url: Optional[str]) -> bool:
@@ -490,8 +525,10 @@ def compute_paper_outcomes(since: Optional[str] = None, db_url: Optional[str] = 
             if dt is None:
                 return _empty(since, f"invalid since {since!r} (expected an ISO date or datetime)")
             since_naive = dt.replace(tzinfo=None).isoformat(sep=" ")
-        closed, opened, snaps, valid, exclusions_unreadable = _read_all(db_url, since_naive)
+        closed, opened, snaps, valid, exclusions_unreadable, sleeves_error = _read_all(db_url, since_naive)
         out = _build(since, closed, opened, snaps, valid, blind=blind)
+        if sleeves_error:
+            _withhold_sleeve_rows(out, sleeves_error)
         if exclusions_unreadable:
             out["exclusions_unreadable"] = True
     except Exception as exc:  # noqa: BLE001 -- CONSTRAINT #6

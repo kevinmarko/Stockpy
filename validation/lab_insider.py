@@ -41,7 +41,10 @@ The registered rules, and how each is read
   is left out); a quarter with no row contributes 0 because the symbol passed
   the sparsity rule. A symbol with no real row in Q-8 to Q-1 has no history of
   its own, so it cannot be flagged. (Reading fixed with this code, before any
-  data was read; see the dated note of 2026-12-01 in the study file.)
+  data was read; see the dated note of 2026-12-01 in the study file.) The
+  baseline also needs at least 4 real quarters with a finite ``total_sales``
+  in Q-8 to Q-1, else the symbol cannot be flagged for abnormal selling
+  (batch review 15, br15-006; a dated amendment before any return was read).
 * **Usable year** (the registration does not define one): a rebalance year in
   which every rebalance has at least one measured symbol-quarter.
 """
@@ -84,6 +87,11 @@ class L10Params:
     net_buy_min_purchases: int = 2
     abnormal_sell_min_sales: int = 5
     abnormal_sell_multiple: float = 3.0
+    #: br15-006 (operator, 2026-12-01, before any return was read): the selling
+    #: baseline needs at least this many real quarters with a finite
+    #: ``total_sales`` in Q-8 to Q-1; with fewer, missing quarters read as 0
+    #: would make the median 0 and the flag just "5+ sales, no purchases".
+    abnormal_sell_min_history_quarters: int = 4
     first_year: int = FIRST_YEAR
 
 
@@ -313,14 +321,17 @@ def _at_rebalance(panel: Optional[_Panel], names: Sequence[str], newest: int,
         net_buy += (pv >= params.net_buy_min_purchases) and (pv > sv)
         if has_prev and sv >= params.abnormal_sell_min_sales and pv == 0:
             window = []
+            real_quarters = 0
             for c in range(top - k, top):
                 if 0 <= c < panel.real.shape[1] and panel.real[r, c]:
                     v = panel.sales[r, c]
                     if math.isfinite(v):
                         window.append(float(v))
+                        real_quarters += 1
                 else:
                     window.append(0.0)  # measured no activity (the symbol passed the sparsity rule)
-            if window and sv >= params.abnormal_sell_multiple * float(np.median(window)):
+            if (window and real_quarters >= params.abnormal_sell_min_history_quarters
+                    and sv >= params.abnormal_sell_multiple * float(np.median(window))):
                 sell += 1
     return {"universe": n, "with_real_row": with_real, "measured": measured, "purchase": int(purchase),
             "net_buying": int(net_buy), "abnormal_selling": int(sell),

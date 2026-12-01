@@ -195,6 +195,16 @@ def _google_trends_due_terms(
             continue
         due.append((1, attempt or datetime.min, term))
     due.sort()
+    # br15-004: while Google keeps rate-limiting, the same rate-limited terms
+    # were due at once and sorted first, so they took every slot each pass and
+    # the never-attempted/stale terms behind them never got a turn. When a pass
+    # has room for two or more and both kinds are due, keep at least one slot
+    # for a term that is not a rate-limit retry.
+    limited = [term for kind, _, term in due if kind == 0]
+    rest = [term for kind, _, term in due if kind == 1]
+    if limit >= 2 and limited and rest:
+        take_limited = limited[: limit - 1]
+        return take_limited + rest[: limit - len(take_limited)]
     return [term for _, _, term in due[:limit]]
 
 
@@ -1765,7 +1775,10 @@ class OrchestratorDaemon:
             # The batch table stores naive UTC datetimes (SQLite DateTime has
             # no time zone), so every comparison here is naive UTC too.
             now = datetime.now(timezone.utc).replace(tzinfo=None)
-            started_last_hour = store.count_batches_since(now - timedelta(hours=1))
+            # br15-005: 55 minutes, not 60. Wakes come about an hour apart and can
+            # land a few seconds short of it, so a 60-minute window still saw the
+            # previous pass's batches and the cap skipped this pass entirely.
+            started_last_hour = store.count_batches_since(now - timedelta(minutes=55))
             if started_last_hour is None:
                 # Cannot tell how many terms started this hour: fail closed
                 # (CONSTRAINT #6) rather than risk a burst at Google.

@@ -827,15 +827,15 @@ async def run_forward_tests(
             account = await led.account(slg.SLEEVES)
         else:
             account = None
-        stats = await asyncio.to_thread(led.union_call, "closed_trade_stats_by_strategy", ids) or {}
+        stats = await asyncio.to_thread(led.union_call_guarded, "closed_trade_stats_by_strategy", ids) or {}
         start, end = _session_bounds_utc(session)
         traded_today = await asyncio.to_thread(
-            led.union_call, "strategies_with_orders_between", ids, start, end) or set()
+            led.union_call_guarded, "strategies_with_orders_between", ids, start, end) or set()
         # Sleeves with an order the paper participation cap cut short this
         # session (status partially_filled): they may finish it this session.
         try:
             capped_today = await asyncio.to_thread(
-                led.union_call, "strategies_with_partial_orders_between", ids, start, end) or set()
+                led.union_call_guarded, "strategies_with_partial_orders_between", ids, start, end) or set()
         except Exception as exc:  # noqa: BLE001 - unknown: keep once-per-session
             logger.warning("forward-test sleeves: partial-order lookup failed: %s", exc)
             capped_today = set()
@@ -860,6 +860,9 @@ async def run_forward_tests(
             for sid, st in states.items():
                 st.held_qty = slv_qty.get(sid, 0.0)
                 st.legacy_qty = main_qty.get(sid, 0.0)
+        # A guarded read may have blocked entries above: report the final mode.
+        report.ledger_mode = led.mode
+        report.ledger_blocked_reason = led.blocked_reason
         for sid, st in stats.items():
             states.setdefault(sid, SleeveState()).realized_pnl = float(st["realized_pnl"])
         income = await asyncio.to_thread(_union_income, led, ids)

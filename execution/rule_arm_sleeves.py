@@ -786,8 +786,11 @@ def _read_cycle_state(store: Any, sids: Sequence[str], held_sids: Sequence[str],
     try:
         out["income"] = _income_by_sid(store, ids, dict(since_by_sid or {}))
     except Exception as exc:  # noqa: BLE001 -- income unknown: equity on trades only, as before the ledger
-        logger.warning("rule-arm sleeves: dividend income unreadable (%s); equity uses trades only", exc)
-        out["income"] = {}
+        # None (never {}): a failed read is "unknown", so the equity is NaN and
+        # no new entry opens on it (the union below treats it the same way).
+        logger.warning("rule-arm sleeves: dividend income unreadable (%s); sleeve equity "
+                       "unknown this cycle", exc)
+        out["income"] = None
     try:
         # Filled BUYs this ET session, the sleeves' and main_pipeline's
         # (count_filled_buys_between's filter, with symbols and times).
@@ -898,8 +901,6 @@ def _read_cycle_state_union(led: Any, sids: Sequence[str], held_sids: Sequence[s
                  for k, vv in v.items()} if isinstance(v, dict) else v)
         out[key] = None if bad else merged
     out["indicators"] = out.get("indicators") or {}
-    if "income" in out and out["income"] is None:
-        out["income"] = {}
     out["main_open_ts"] = main.get("main_open_ts")
     out["no_row"] = main.get("no_row")
     return out
@@ -1620,7 +1621,7 @@ async def run_rule_arm_sleeves(
                            "(stops on the current row ATR)", exc)
             state = {"stats": None, "buys_today": None, "cooldown": None, "entry_fees": None,
                      "fees_by_pos": None, "indicators": {}, "main_open_ts": None,
-                     "sleeve_open_ts": None, "no_row": None}
+                     "sleeve_open_ts": None, "no_row": None, "income": None}
         stats, fees = state["stats"], state["entry_fees"]
         fees_by_pos = state.get("fees_by_pos")
         sleeve_open_ts = state.get("sleeve_open_ts")
@@ -1650,7 +1651,9 @@ async def run_rule_arm_sleeves(
             sl.unrealized, sl.gross, sl.study_gross = unreal, gross, own_gross
             sl.realized = (_float_or_nan((stats.get(sid) or {}).get("realized_pnl") or 0.0)
                            if stats is not None else nan)
-            sl.income = float((state.get("income") or {}).get(sid, 0.0))
+            income_map = state.get("income", {})  # absent: no read was asked for
+            # A failed income read (None) is unknown, never 0: NaN equity.
+            sl.income = nan if income_map is None else _float_or_nan(income_map.get(sid, 0.0))
             if fees is None:
                 sl.fees = nan
             elif not sl.pre_start:

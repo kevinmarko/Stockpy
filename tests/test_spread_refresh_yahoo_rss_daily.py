@@ -195,3 +195,25 @@ def test_yahoo_fetch_checked_distinguishes_failure_from_empty():
     with patch("data.sentiment_sources.requests.get", side_effect=RuntimeError("boom")):
         assert src.fetch_checked("AAPL", datetime.now(timezone.utc) - timedelta(days=1)) is None
         assert src.fetch("AAPL", datetime.now(timezone.utc) - timedelta(days=1)) == []
+
+
+def test_br15_003_a_symbol_that_keeps_failing_cannot_hog_the_capped_slots(monkeypatch):
+    """BAD fails every time and is never stamped; before the fix it sorted as
+    never-fetched (stalest) every cycle and took a capped slot forever. It now
+    stays due (retried) but sorts behind names that have not just failed."""
+    monkeypatch.setattr(settings, "YAHOO_RSS_MAX_SYMBOLS_PER_CYCLE", 1)
+
+    def _get(*_a, **kw):
+        if kw["params"]["s"] == "BAD":
+            raise RuntimeError("404")
+        return _feed()
+
+    with patch("data.sentiment_sources.requests.get", side_effect=_get) as get:
+        comp = _composite()
+        comp.plan_cycle(["BAD"])
+        comp.fetch_and_archive("BAD")                   # fails
+        comp.reset_cycle()                              # next hourly cycle
+        comp.plan_cycle(["BAD", "GOOD"])
+        comp.fetch_and_archive("BAD")
+        comp.fetch_and_archive("GOOD")
+    assert _requested(get) == ["BAD", "GOOD"]           # GOOD gets the slot, BAD waits a turn
