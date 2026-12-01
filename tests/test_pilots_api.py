@@ -5252,6 +5252,39 @@ class TestAgenticWatchWrite:
         # Nothing was written when the env var takes precedence.
         assert not (tmp_path / "watchlist.txt").exists()
 
+    def test_claims_the_symbol_before_and_after_the_append(self, tmp_path):
+        import pilots.discovery_watchlist_sync as dws
+        import pilots.watchlist_writer as writer
+
+        calls = []
+        real_append = writer.append_symbols
+
+        def _append(symbols, *args, **kwargs):
+            calls.append("append")
+            return real_append(symbols, *args, **kwargs)
+
+        with mock.patch.object(dws, "release", lambda s: calls.append(("release", list(s)))):
+            with mock.patch.object(writer, "append_symbols", _append):
+                assert self._post("NVDA", tmp_path).status_code == 200
+
+        assert calls == [("release", ["NVDA"]), "append", ("release", ["NVDA"])]
+
+    @pytest.mark.parametrize("env_watchlist, status", [("", 200), ("AAPL", 409)])
+    def test_watch_takes_the_name_over_from_auto_watch(self, tmp_path, env_watchlist, status):
+        import json
+
+        state = tmp_path / "discovery_watchlist_state.json"
+        state.write_text(
+            json.dumps({"managed": {"NVDA": {"sell_days": []}}}), encoding="utf-8"
+        )
+        (tmp_path / "watchlist.txt").write_text("NVDA\n", encoding="utf-8")
+
+        with mock.patch.object(settings, "OUTPUT_DIR", tmp_path):
+            resp = self._post("nvda", tmp_path, env_watchlist=env_watchlist)
+
+        assert resp.status_code == status
+        assert json.loads(state.read_text(encoding="utf-8"))["managed"] == {}
+
     def test_invalid_symbol_returns_422(self, tmp_path):
         resp = self._post("NOT A TICKER!", tmp_path)
         assert resp.status_code == 422

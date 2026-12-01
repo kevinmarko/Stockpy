@@ -6158,6 +6158,155 @@ class LabSleeveStep(PipelineStep):
             telemetry.error(f"Lab sleeves failed: {exc}")
 
 
+def _advisory_readings(recommendations: Any) -> Dict[str, Optional[str]]:
+    """Symbol -> this cycle's advisory action, or None when it is not a
+    measurement: synthetic bars or no RSI is the engine's no-data HOLD; no
+    score components means the strategy engine produced no score (its failure
+    leaves a default HOLD beside a real RSI); a ``coverage_floor`` component is
+    its "HOLD (insufficient data)"."""
+    readings: Dict[str, Optional[str]] = {}
+    for rec in recommendations or []:
+        measured = (
+            not getattr(rec, "synthetic_inputs", False)
+            and bool(getattr(rec, "score_components", None))
+            and "coverage_floor" not in rec.score_components
+            and _finite_number((getattr(rec, "key_indicators", None) or {}).get("rsi"))
+        )
+        readings[str(rec.symbol).strip().upper()] = str(rec.action) if measured else None
+    return readings
+
+
+def _ledger_database_absent(url: str) -> bool:
+    """True only for a SQLite ledger file that was never created. Any other
+    failure to look at it raises: unknown is not empty."""
+    from db_config import sqlite_file_path
+
+    path = sqlite_file_path(url)
+    if path is None:
+        return False
+    try:
+        os.stat(path)
+    except FileNotFoundError:
+        return True
+    return False
+
+
+def _discovery_watch_protected(ctx: "RunContext") -> Optional[set]:
+    """Every symbol held (main or Agentic account) or with an open position on a
+    paper ledger, or None when any of those cannot be read or is too old to
+    trust (the auto-watch then removes nothing)."""
+    def unknown(why: str) -> None:
+        telemetry.warning(f"Discovery auto-watch: holdings unknown ({why}); nothing will be removed.")
+
+    held = ctx.context_extras.get("robinhood_positions")
+    if held is None or ctx.snapshot is None:  # the account snapshot failed this cycle
+        return unknown("no account snapshot")
+    try:
+        from data.paper_account_store import PaperAccountStore
+        from execution import paper_lab_ledger as lab
+        from execution import paper_sleeves_ledger as sleeves
+        from execution.agentic_holdings import MAX_AGE_HOURS, read_held_symbols
+
+        # The account fetch falls back to a cache of any age.
+        if ctx.snapshot.is_stale(MAX_AGE_HOURS):
+            return unknown(f"account snapshot is {ctx.snapshot.age_hours():.0f} h old")
+        agentic = read_held_symbols(settings.OUTPUT_DIR)
+        if agentic is None:
+            return unknown("Agentic holdings file is stale or unreadable")
+        symbols = set(held) | set(ctx.snapshot.positions or {}) | agentic
+        stores = [PaperAccountStore(readonly=True)]
+        for enabled, url_of, opener in (
+            (lab.ledger_enabled, lab.lab_ledger_url, lab.open_lab_store),
+            (sleeves.ledger_enabled, sleeves.sleeves_ledger_url, sleeves.open_sleeves_store),
+        ):
+            if not enabled():  # switched off on purpose
+                continue
+            url, reason = url_of()
+            if url is None:
+                return unknown(str(reason))
+            if _ledger_database_absent(url):
+                continue
+            store = opener(readonly=True)
+            if store is None:
+                return unknown("a paper ledger could not be opened")
+            stores.append(store)
+        for store in stores:
+            try:
+                symbols |= store.all_open_position_symbols()
+            finally:
+                store.release()
+        return {str(s).strip().upper() for s in symbols}
+    except Exception as exc:  # noqa: BLE001 -- unknown holdings: remove nothing
+        return unknown(f"{type(exc).__name__}: {exc}")
+
+
+def _discovery_watch_excluded() -> Optional[set]:
+    """The rating-auto-dropped symbols (empty when auto-drop is off), or None
+    when the rating history cannot be read."""
+    if not settings.SYMBOL_RATING_AUTO_DROP_ENABLED:
+        return set()
+    try:
+        from rating.symbol_rating_store import SymbolRatingStore
+
+        found = SymbolRatingStore(readonly=True).get_excluded_symbols(
+            threshold_cycles=settings.SYMBOL_RATING_DROP_THRESHOLD_CYCLES,
+            raise_on_error=True,
+        )
+        return {str(s).upper() for s in found}
+    except Exception as exc:  # noqa: BLE001 -- unknown, never "nothing dropped"
+        telemetry.warning(f"Discovery auto-watch: rating-drop list unreadable ({type(exc).__name__}: {exc}).")
+        return None
+
+
+class DiscoveryWatchlistStep(PipelineStep):
+    """Adds each new discovery scan's candidates to ``watchlist.txt`` and removes
+    the ones it added that read SELL for ``DISCOVERY_AUTO_WATCH_SELL_DAYS``
+    trading days or that the ``DISCOVERY_AUTO_WATCH_MAX_ACTIVE`` limit rotates
+    out (``pilots/discovery_watchlist_sync.py``). Near the end of the cycle, so a
+    change takes effect at the NEXT universe build and never moves this cycle's
+    queue or orders. Writes nothing on a synthetic, abandoned, forced-account or
+    failed-advisory cycle. Never raises.
+    """
+    name = "discovery_watchlist"
+
+    def run(self, ctx: RunContext) -> None:
+        if not getattr(settings, "DISCOVERY_AUTO_WATCH_ENABLED", True):
+            return
+        if not should_persist(ctx) or ctx.force_account:
+            telemetry.info("Discovery auto-watch skipped: synthetic, abandoned or dry-run cycle.")
+            return
+        if not ctx.context_extras.get("advisory_overlay_ok"):
+            telemetry.info("Discovery auto-watch skipped: the advisory overlay did not complete.")
+            return
+        try:
+            from pilots.discovery_watchlist_sync import sync
+
+            report = sync(
+                readings=_advisory_readings(ctx.recommendations),
+                protected=_discovery_watch_protected(ctx),
+                excluded=_discovery_watch_excluded(),
+                watchlist_path=Path(ctx.watchlist_file or "watchlist.txt"),
+                may_persist=lambda: should_persist(ctx),
+            )
+            ctx.context_extras["discovery_watchlist"] = report
+            if report.added or report.removed_sell or report.removed_cap or report.released:
+                telemetry.info(
+                    f"Discovery auto-watch: added {report.added}, removed for SELL "
+                    f"{report.removed_sell}, rotated out {report.removed_cap}, handed back "
+                    f"{report.released}."
+                )
+            if report.over_cap:
+                from observability.daily_alert_guard import send_once_per_day
+
+                send_once_per_day(
+                    "discovery_watch_limit", "WARNING",
+                    f"Watchlist limit ({settings.DISCOVERY_AUTO_WATCH_MAX_ACTIVE} active) "
+                    f"reached: {len(report.over_cap)} scan candidate(s) were not added.",
+                )
+        except Exception as exc:  # noqa: BLE001 - never crash the cycle
+            telemetry.error(f"Discovery auto-watch failed: {exc}")
+
+
 class StateSnapshotStep(PipelineStep):
     """Saves state snapshots for telemetry and UI, and renders Jinja reports.
 

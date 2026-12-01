@@ -226,7 +226,9 @@ reads a gated execution queue the pipeline writes.
   lab's eligible arms, `lab/<group>/<arm>`, from `PAPER_LAB_START_DATE` 2026-12-01, toward the target
   books the nightly `lab_scheduler` stage froze (eligibility on the gate only), at the first
   regular-hours cycle of each fill day, held while a lab safety stop pauses a sleeve:
-  `execution/lab_sleeves.py`, `lab_eligibility.py`, `lab_safety_stops.py`) → `StateSnapshotStep`.
+  `execution/lab_sleeves.py`, `lab_eligibility.py`, `lab_safety_stops.py`) → `DiscoveryWatchlistStep`
+  (adds each new scan's candidates to `watchlist.txt` and trims only the names it added, effective
+  next cycle: `pilots/discovery_watchlist_sync.py`) → `StateSnapshotStep`.
   The paper lab's sleeves trade a **separate paper ledger**, not the
   main account: its own database file (`LOCAL_DATA_ROOT/paper_lab.db`) and cash ($100,000, $5,000 per
   arm), opened only through `execution/paper_lab_ledger.py`; the main store refuses `lab/` ids and
@@ -251,6 +253,12 @@ reads a gated execution queue the pipeline writes.
   positions (`CLOSED_POSITION_RETENTION_DAYS`) unioned last. Anything needing "the full tracked
   universe" must go through these functions, never an ad-hoc union. Symbols merely browsed in the
   Symbol Screener or Quick Trade never enter it — see `docs/architecture/execution-boundary.md`.
+  **Scan candidates are added to `watchlist.txt` automatically** (operator, 2026-12-01;
+  `DISCOVERY_AUTO_WATCH_ENABLED`, default on): every action, once per scan file. Only names that step
+  added can leave again: after SELL on `DISCOVERY_AUTO_WATCH_SELL_DAYS` (5) trading days in a row,
+  or, at `DISCOVERY_AUTO_WATCH_MAX_ACTIVE` (250) active names, replaced by a candidate rated the
+  same or better (SELL first, oldest first). Held and paper-held names and the operator's own lines are never removed
+  (`docs/RUNBOOK.md` §3.36).
 
 ### Key documentation files
 | File | Purpose |

@@ -1725,6 +1725,15 @@ class PaperAccountStore:
             )
         return {str(r[0]).upper() for r in rows if r[0]}
 
+    def all_open_position_symbols(self) -> set:
+        """Symbols with a non-zero open position under any strategy id. Database
+        only. Any read failure raises, a missing table included (an existing
+        ledger without one is damaged, not empty), so a caller that protects
+        held names can tell "none" from "unknown"."""
+        with session_scope(self.Session) as session:
+            rows = session.query(PaperPosition.symbol).filter(PaperPosition.qty != 0).all()
+        return {str(r[0]).upper() for r in rows if r[0]}
+
     def count_closed_trades(self, strategy_id: str) -> int:
         """Number of ``paper_closed_trades`` rows tagged ``strategy_id`` (database only)."""
         if self._readonly:

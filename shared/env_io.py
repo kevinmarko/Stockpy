@@ -619,6 +619,9 @@ ALLOWED_KEYS: tuple[str, ...] = (
     # after that merge (enforced by
     # tests/test_gui_env_io.py::test_every_settings_field_is_classified).
     "AGENTIC_MAX_CANDIDATES",
+    "DISCOVERY_AUTO_WATCH_ENABLED",  # bool: the daemon adds/trims watchlist.txt from the discovery scan
+    "DISCOVERY_AUTO_WATCH_MAX_ACTIVE",
+    "DISCOVERY_AUTO_WATCH_SELL_DAYS",
     "ALERT_CHANNELS",
     "ALERT_SMTP_PORT",
     "ALERT_EMAIL_SMTP_PORT",

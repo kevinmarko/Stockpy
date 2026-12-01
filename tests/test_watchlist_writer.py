@@ -10,9 +10,20 @@ CompositeProvider fallback returns real data for a ticker.
 indirectly via tests/test_pilots_api.py; these two functions have no such
 API-level caller and are covered here directly.
 """
+import fcntl
 import json
+import threading
+from pathlib import Path
 
-from pilots.watchlist_writer import record_fetch_failures, remove_symbols
+import pytest
+
+from pilots import watchlist_writer
+from pilots.watchlist_writer import (
+    WatchlistLockTimeoutError,
+    append_symbols,
+    record_fetch_failures,
+    remove_symbols,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -239,3 +250,87 @@ def test_multiple_symbols_only_removes_the_ones_that_hit_the_threshold(tmp_path)
     assert "AAPL" in content
     assert "ZZZZ" not in content
     assert json.loads(failures.read_text(encoding="utf-8")) == {"AAPL": 1}
+
+
+# ---------------------------------------------------------------------------
+# cross-process lock (an flock on a separate descriptor conflicts exactly as
+# another process's does)
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("write", [
+    lambda wl: append_symbols(["NVDA"], path=wl, watchlist_env=""),
+    lambda wl: remove_symbols(["AAPL"], path=wl),
+])
+def test_writers_give_up_while_another_process_holds_the_lock(tmp_path, monkeypatch, write):
+    wl = tmp_path / "watchlist.txt"
+    wl.write_text("AAPL\n", encoding="utf-8")
+    monkeypatch.setattr(watchlist_writer, "_LOCK_TIMEOUT_SECONDS", 0.1)
+
+    with open(f"{wl.resolve()}.lock", "a") as holder:
+        fcntl.flock(holder, fcntl.LOCK_EX)
+        with pytest.raises(WatchlistLockTimeoutError):
+            write(wl)
+        assert wl.read_text(encoding="utf-8") == "AAPL\n"
+    write(wl)
+
+    assert wl.read_text(encoding="utf-8") != "AAPL\n"
+
+
+def test_writer_waits_for_the_lock_through_a_symlink(tmp_path):
+    wl = tmp_path / "watchlist.txt"
+    wl.write_text("AAPL\n", encoding="utf-8")
+    link = tmp_path / "link.txt"
+    link.symlink_to(wl)
+
+    with open(f"{wl.resolve()}.lock", "a") as holder:
+        fcntl.flock(holder, fcntl.LOCK_EX)
+        worker = threading.Thread(target=remove_symbols, args=(["AAPL"],), kwargs={"path": link})
+        worker.start()
+        worker.join(0.3)
+        assert worker.is_alive()
+        assert wl.read_text(encoding="utf-8") == "AAPL\n"
+        fcntl.flock(holder, fcntl.LOCK_UN)
+    worker.join(10)
+
+    assert not worker.is_alive()
+    assert wl.read_text(encoding="utf-8") == ""
+    assert link.is_symlink()
+
+
+def test_append_with_empty_env_override_ignores_the_env_var(tmp_path, monkeypatch):
+    wl = tmp_path / "watchlist.txt"
+    monkeypatch.setattr(watchlist_writer.settings, "WATCHLIST", "SPY")
+
+    with pytest.raises(watchlist_writer.WatchlistEnvPrecedenceError):
+        append_symbols(["NVDA"], path=wl)
+    assert append_symbols(["NVDA"], path=wl, watchlist_env="").added == ["NVDA"]
+
+
+# ---------------------------------------------------------------------------
+# test isolation: no default or repo-root path reaches the real watchlist
+# ---------------------------------------------------------------------------
+
+def test_default_path_writers_stay_out_of_the_repo(monkeypatch):
+    from data.portfolio_sync import load_env_watchlist
+
+    repo = Path(__file__).resolve().parents[1]
+    repo_file = repo / "watchlist.txt"
+    monkeypatch.setattr(watchlist_writer.settings, "WATCHLIST", "")
+    monkeypatch.chdir(repo)
+    targets = {
+        watchlist_writer.resolve_watchlist_path(p)
+        for p in (None, "watchlist.txt", repo_file)
+    }
+    assert len(targets) == 1
+    target = targets.pop()
+    assert repo not in target.resolve().parents  # checked before anything is written
+    before = repo_file.read_bytes() if repo_file.exists() else None
+
+    result = append_symbols(["ZZTEST"])
+    assert result.watchlist_file == str(target)
+    assert load_env_watchlist("watchlist.txt") == ["ZZTEST"]
+    record_fetch_failures(["ZZTEST"], max_failures=2)
+    assert (target.parent / "watchlist_failures.json").exists()
+    assert remove_symbols(["ZZTEST"]) == ["ZZTEST"]
+
+    assert (repo_file.read_bytes() if repo_file.exists() else None) == before

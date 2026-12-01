@@ -2157,6 +2157,52 @@ backfill a metered pass-through (each run refetches its whole window, nothing st
 overlay uses the provider path, and **the lab stops** (no read, no targets). A `.env` write must also clear
 any runtime-flags override.
 
+### 3.36 Discovery auto-watch: names added to and removed from `watchlist.txt` (2026-12-01)
+
+`DiscoveryWatchlistStep` (near the end of each full daemon cycle) maintains the live checkout's
+`watchlist.txt` from `OUTPUT_DIR/scan_candidates.json`
+(`pilots/discovery_watchlist_sync.py`). A change applies from the next cycle's universe build.
+
+| Rule | Detail |
+|---|---|
+| Add | Every candidate of each new scan file, any action, under `# added via discovery auto-watch on <date> UTC`. Rating-dropped names are not added. Files older than 4 days are ignored. A name you delete stays deleted until a newer scan returns it |
+| SELL removal | `DISCOVERY_AUTO_WATCH_SELL_DAYS` (5) NYSE trading days in a row, on a cycle that reads the name SELL. BUY/HOLD resets; no-data readings and non-trading days change nothing, but the count starts again when the last counted day is more than 3 sessions back. Days keep counting while a name is held; once it is no longer held it leaves on the next SELL reading |
+| Rating-dropped SELL removal | A name the rating auto-drop excluded gets no more readings, so one whose last reading was SELL is removed on the next trading day without waiting for the count (reason `rating_dropped_sell`) |
+| After a removal | Either SELL removal: not re-added for 5 sessions unless a new scan says BUY |
+| Limit | `DISCOVERY_AUTO_WATCH_MAX_ACTIVE` (250) names listed in the file and not rating-dropped. At the limit a new candidate only replaces an added name rated the same or worse (worst to best: SELL, unscored, HOLD, BUY), SELL longest first, oldest first. Only better names left: the candidate is skipped (not retried) and one alert a day is sent. A file already over the limit is trimmed in the same order |
+| Never removed | Anything it did not add (including every line present before 2026-12-01's merge), names you claimed, held names (main and Agentic accounts), open paper positions (main, lab and sleeves ledgers), and anything while holdings are unknown |
+
+- **Holdings unknown** (nothing is removed, and an import that needs room waits): the account
+  snapshot failed or is stale, the Agentic holdings file is stale or corrupt, or a paper ledger
+  cannot be resolved or read.
+- **Rating drops unreadable:** SELL-count removals still run; nothing is imported or rotated out, no
+  rating-dropped removal happens, and the scan is imported by a later cycle.
+- **Raising the limit (250 → 400):** the operator chose to start at 250 (2026-12-01) because the
+  data step may outgrow `DATA_FETCH_TASK_TIMEOUT_SECONDS` (180 s): it took 137 s at 235 symbols.
+  The universe runs above the watchlist limit (held, discovery, paper and retained names), so check
+  the `data` step in `OUTPUT_DIR/cycle_steps.json` and the log for fetch timeouts at the new size
+  before raising it.
+- **Keep a name for good:** list it again under your own comment line, move it out of the auto-watch
+  block, tap Watch in the webapp, or ask the agentic-discovery skill to "track" it (both claim the
+  name even when it is already listed).
+- **What was removed and why:** `removed` in `OUTPUT_DIR/discovery_watchlist_state.json`.
+- **Turn it off:** set `DISCOVERY_AUTO_WATCH_ENABLED` to false (webapp settings or runtime flags
+  store). Names already added stay.
+- **`unreadable state`** in the log: nothing is added or removed. Repair or delete the state file;
+  deleting it makes every added name permanent, and re-imports the current scan.
+- **`<state> manages <file>, not <other file>`** (`watchlist_path_mismatch`): the state records the
+  watchlist it manages, so a run from another checkout does nothing. If the live checkout really
+  moved, set `watchlist_path` in the state file to the new file's full path (symlinks resolved).
+- **`<file> is missing while N names are managed`** (`watchlist_missing`): nothing is done. Restore
+  the file. To start over, delete the state file (every added name that you restore is then permanent).
+- **`WATCHLIST` env var set:** the universe is the union of the variable and the file
+  (`data/portfolio_sync.py::load_env_watchlist`), so the step manages the file as usual. Names listed
+  only in the variable do not count toward the limit, and one listed in both stays in the universe
+  after the step removes its file line. The webapp's Watch button answers 409 while the variable is
+  set (it still claims the name).
+- **Locks:** writers take `watchlist.txt.lock` (and the state file's `.lock`) for up to 30 s. A hand
+  edit or shell append takes no lock.
+
 ## 4. Contacts
 
 | Role | Contact | Notes |
