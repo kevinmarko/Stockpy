@@ -401,8 +401,9 @@ cold store, a coverage gap, or the weekly jittered safety re-walk (`NEWS_HEADLIN
 default 604800). A restart is warm. Symbols are still one per request (the comma-list probe was not run).
 See `docs/FMP_INTEGRATION.md` §15. The daemon half of M12 changed in the same PR: the news catalyst reads
 next earnings dates from `earnings_events` instead of the network, and the earnings feed refetches every
-12 h only within 2 days of a stored event, otherwise every 48 h. `catalyst_calendar` and Lab L7 are
-unchanged.
+12 h only within 2 days of a stored event, otherwise every 48 h. PR 6 (`docs/FMP_INTEGRATION.md` §19) resolved
+the rest for the daemon paths: one memoised download per symbol per cycle, `limit=12` on every daemon caller
+(`catalyst_calendar` included). Lab L7 and the research scripts still fetch full history.
 
 **M14 — Wrong paths that are not in the measured table yet.**
 
@@ -422,8 +423,9 @@ docs' path. Re-probe it before trusting that line.
   fallbacks (`engine/advisory.py:1089-1097`) go straight to the provider instead of `HistoricalStore`,
   so they re-download a year each time `_BarsCache` (15 min) expires. Route them through
   `HistoricalStore`.
-- `dividends`, `splits` and `earnings` all accept a documented `limit` (api-docs:862, 1115, 935) that
-  the code never sends.
+- `dividends`, `splits` and `earnings` all accept a documented `limit` (api-docs:862, 1115, 935). Resolved
+  for `earnings` and `dividends` in PR 6 (`docs/FMP_INTEGRATION.md` §19; probed live 2026-12-01: honoured,
+  newest first); `splits` is a handful of rows and unchanged.
 
 ---
 
