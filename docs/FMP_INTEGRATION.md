@@ -774,7 +774,14 @@ job>)` (§13): a failed follow-up page, a page with no earlier date or `max_requ
 `FMPIncompletePages`, and a raised window writes nothing for that symbol (`not_fetched`). An EMPTY follow-up
 page is FMP's definite "nothing before this date": the window is returned, and when its earliest bar is later
 than the window's start the store sets `history_exhausted` to that start. That is the only thing that sets
-it; an import never does.
+it; an import never does. Only a literal `[]` is an empty answer: in strict mode a non-list page (`{}`,
+`None`, an error object) or a row with no parseable date raises `FMPUnavailable(kind="unparseable")`, on the
+first page and on every follow-up page, a per-symbol failure that leaves the manifest incomplete. An
+`FMPIncompletePages` keeps the failed page's own exception (`page_error`): an outage or a local refusal on a
+follow-up page stops the job with that cause. `ohlc_from` is recomputed from the stored rows on every write
+(the earliest date from which every row through the last bar has full OHLC), a top-up refreshes the settled
+Volume (only) of the overlap dates it repeats, and a manifest records each symbol's last bar on or before
+`end`.
 
 **The two overlap rules.** A top-up fetches `[last_bar - 5 sessions, end]` and compares stored bars on
 shared dates exactly (`|delta| <= 1e-12 * |x|`, Close and OHLC where stored; a stored date FMP no longer

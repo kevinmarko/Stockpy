@@ -362,7 +362,7 @@ def last_final_session(now_et: Optional[datetime] = None) -> date:
     if len(sess) and sess[-1] == today and not _past_bar_final_cutoff(now):
         sess = sess[:-1]
     if not len(sess):
-        raise RuntimeError("no NYSE session in the last 20 days; the calendar is unavailable")
+        raise EodBarsUnavailable("no NYSE session in the last 20 days; the calendar is unavailable")
     return sess[-1].date()
 
 
@@ -384,7 +384,7 @@ def session_on_or_before(day: Any) -> str:
     d = pd.Timestamp(day).normalize()
     sess = _sessions(d - pd.Timedelta(days=_SESSION_SEARCH_DAYS), d)
     if not len(sess):
-        raise RuntimeError(f"no NYSE session in the 20 days before {_d(d)}; the calendar is unavailable")
+        raise EodBarsUnavailable(f"no NYSE session in the 20 days before {_d(d)}; the calendar is unavailable")
     return _d(sess[-1])
 
 
@@ -630,13 +630,30 @@ def _fetch_frame(ctx: "_JobContext", variant: str, symbol: str, lo: str, hi: str
             raise _SymbolFailed(cause) from exc
         raise _StopJob(cause) from exc
     except fmp_client.FMPUnavailable as exc:
+        page_error = getattr(exc, "page_error", None)
+        if isinstance(exc, fmp_client.FMPIncompletePages) and page_error is not None:
+            # A follow-up page failed: its own cause decides. An outage or a
+            # local refusal on that page stops the job with that cause; any other
+            # failure is per symbol (review round 3, item 4).
+            if isinstance(page_error, fmp_client.FMPRequestSkipped):
+                cause = f"skipped:{getattr(page_error, 'cause', None)}"
+                if getattr(page_error, "cause", None) not in _PER_SYMBOL_SKIP_CAUSES:
+                    raise _StopJob(cause) from exc
+                raise _SymbolFailed(cause) from exc
+            if fmp_client.is_outage(page_error):
+                raise _StopJob(f"incomplete_pages:{getattr(page_error, 'kind', None)}") from exc
         kind = getattr(exc, "kind", None) or "unavailable"
         if fmp_client.is_outage(exc) or kind not in _PER_SYMBOL_KINDS:
             raise _StopJob(str(kind)) from exc
         raise _SymbolFailed(str(kind)) from exc
     except Exception as exc:  # noqa: BLE001 -- one symbol's error never stops the others
         raise _SymbolFailed(f"error:{type(exc).__name__}") from exc
-    frame = _parse_payload(payload, ctx.end)
+    try:
+        frame = _parse_payload(payload, ctx.end)
+    except _SymbolFailed:
+        raise
+    except Exception as exc:  # noqa: BLE001 -- a malformed answer is that symbol's failure
+        raise _SymbolFailed("unparseable") from exc
     return frame[frame.index >= pd.Timestamp(lo)]
 
 
@@ -781,7 +798,22 @@ class EodBarStore:
         wanted = {_sym(s) for s in symbols}
         return {s: c for s, c in out.items() if s in wanted}
 
+    @staticmethod
+    def _honest_ohlc_from(conn: sqlite3.Connection, variant: str, symbol: str) -> Optional[str]:
+        """The earliest stored date from which EVERY stored row through the last
+        bar has full OHLC; None when the newest row lacks it (or no rows). Never
+        skips a Close-only gap (review round 3, item 5)."""
+        gap = conn.execute(
+            "SELECT MAX(date) FROM eod_bars WHERE variant = ? AND symbol = ? "
+            "AND (open IS NULL OR high IS NULL OR low IS NULL)", (variant, symbol)).fetchone()[0]
+        if gap is None:
+            return conn.execute("SELECT MIN(date) FROM eod_bars WHERE variant = ? AND symbol = ?",
+                                (variant, symbol)).fetchone()[0]
+        return conn.execute("SELECT MIN(date) FROM eod_bars WHERE variant = ? AND symbol = ? AND date > ?",
+                            (variant, symbol, gap)).fetchone()[0]
+
     def _write_cov(self, conn: sqlite3.Connection, cov: Coverage) -> None:
+        cov.ohlc_from = self._honest_ohlc_from(conn, cov.variant, cov.symbol)
         cols = ("variant", "symbol") + Coverage.FIELDS + ("updated_at",)
         vals = (cov.variant, cov.symbol) + tuple(getattr(cov, f) for f in Coverage.FIELDS) + (_now_utc_iso(),)
         conn.execute(
@@ -909,8 +941,17 @@ class EodBarStore:
                     outcomes.append(Outcome(variant, sym, False, f"not_fetched:{stop}", ctx.requests - before))
                     logger.error("eod bar store: job %s stopped at %s %s by a store error: %s", name, sym,
                                  variant, exc)
+                except Exception as exc:  # noqa: BLE001 -- a lock-file OSError, a calendar gap, a parse bug:
+                    # that symbol only, never the whole job and never a raise.
+                    outcomes.append(Outcome(variant, sym, False, f"not_fetched:error:{type(exc).__name__}",
+                                            ctx.requests - before))
+                    logger.warning("eod bar store: %s %s not fetched (%s: %s)", sym, variant,
+                                   type(exc).__name__, exc)
         self._alert_on_mismatch_rate(ctx)
-        manifest = self.manifest(symbols, variants, start, end_eff, need_ohlc, outcomes=outcomes)
+        try:
+            manifest = self.manifest(symbols, variants, start, end_eff, need_ohlc, outcomes=outcomes)
+        except sqlite3.Error as exc:
+            raise EodBarsUnavailable(f"bar store unreadable ({type(exc).__name__}: {exc})") from exc
         manifest.requests = ctx.requests
         manifest.outcomes = outcomes
         return manifest
@@ -1078,6 +1119,15 @@ class EodBarStore:
         with self._tx(conn):
             if bad:
                 self._upsert(conn, cov.variant, cov.symbol, fetched.loc[[pd.Timestamp(cov.last_bar)]], now)
+            # Consolidated volume settles after the close: refresh Volume, and
+            # only Volume, on the overlap dates the answer repeats (prices move
+            # only through rule 1 / rule 2). Review round 3, item 7.
+            overlap = fetched.loc[(fetched.index >= pd.Timestamp(lo)) & (fetched.index <= pd.Timestamp(cov.last_bar))]
+            conn.executemany(
+                "UPDATE eod_bars SET volume = ?, fetched_at = ? WHERE variant = ? AND symbol = ? AND date = ? "
+                "AND (volume IS NULL OR volume != ?)",
+                [(_num(v), now, cov.variant, cov.symbol, _d(t), _num(v))
+                 for t, v in overlap["Volume"].items() if _num(v) is not None])
             self._insert_new(conn, cov.variant, cov.symbol, fetched, now)
             first, last = self._bounds(conn, cov.variant, cov.symbol)
             cov.covered_from, cov.last_bar = first, last
@@ -1193,6 +1243,12 @@ class EodBarStore:
                    "newest bar (review rule 1, RUNBOOK).")
 
     # -- the manifest ------------------------------------------------------
+    def _last_bars_through(self, variant: str, end: str) -> Dict[str, str]:
+        with self._conn() as conn:
+            return {r[0]: r[1] for r in conn.execute(
+                "SELECT symbol, MAX(date) FROM eod_bars WHERE variant = ? AND date <= ? GROUP BY symbol",
+                (variant, end)).fetchall()}
+
     def _has_bar(self, variant: str, symbol: str, day: str) -> bool:
         with self._conn() as conn:
             return conn.execute("SELECT 1 FROM eod_bars WHERE variant = ? AND symbol = ? AND date = ?",
@@ -1207,10 +1263,13 @@ class EodBarStore:
         failed = {(o.variant, o.symbol): o.cause for o in outcomes if not o.ok}
         for v in variants:
             covs = self.coverage_many(v, syms)
+            served = self._last_bars_through(v, end)
             last_bars[v] = {}
             for s in syms:
                 cov = covs.get(s)
-                last_bars[v][s] = cov.last_bar if cov else None
+                # The newest bar on or before ``end`` (the data served), never a
+                # later stored bar: manifest_sha is a function of what is read.
+                last_bars[v][s] = served.get(s) if cov else None
                 epochs.append(f"{v}|{s}|{cov.adjustment_epoch if cov else None}")
                 reason = "uncovered" if cov is None else cov.incomplete_reason(start, end, need_ohlc)
                 if reason is None and s == CALENDAR_SYMBOL and not self._has_bar(v, s, end):
@@ -1278,7 +1337,11 @@ class EodBarStore:
             if cov.ohlc_from is None or cov.ohlc_from > lo:
                 total += _estimate_bytes(lo, cov.ohlc_from or cov.last_bar) + OVERLAP_SESSIONS * ROW_BYTES_ESTIMATE
         if not cov.checked_through or cov.checked_through < end:
-            total += _estimate_bytes(cov.last_bar, end) + OVERLAP_SESSIONS * ROW_BYTES_ESTIMATE
+            # A symbol FMP already answered past its last bar (halted, delisted)
+            # returns only the overlap plus any new days, so its reservation is
+            # sized from checked_through, not from a years-old last_bar (item 6).
+            since = max(cov.last_bar, cov.checked_through) if cov.checked_through else cov.last_bar
+            total += _estimate_bytes(since, end) + OVERLAP_SESSIONS * ROW_BYTES_ESTIMATE
         if self._audit_due(cov, ctx, audit_all):
             total += AUDIT_WINDOW_BARS * ROW_BYTES_ESTIMATE
         return int(total)
@@ -1685,7 +1748,10 @@ def load_frames(name: str, symbols: Sequence[str], variant: str, start: str, end
     admitted job and the same strict fetch, nothing stored."""
     syms = [_sym(s) for s in dict.fromkeys(symbols)]
     now = _now_et()
-    end_eff = effective_end(end, now)
+    try:
+        end_eff = effective_end(end, now)
+    except EodBarsUnavailable as exc:
+        return LoadResult({}, {s: f"store_unavailable:{exc}" for s in syms}, None, None)
     if not store_enabled():
         return _passthrough(name, syms, variant, start, end_eff, force=force, echo=echo)
     store = get_store()
