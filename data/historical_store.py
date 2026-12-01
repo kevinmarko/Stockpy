@@ -93,6 +93,7 @@ from __future__ import annotations
 import copy
 import functools
 import hashlib
+import inspect
 import json
 import logging
 import math
@@ -298,6 +299,23 @@ _MACRO_PENDING_MAX_GAP_DAYS = 5
 # Minimum age (hours) of the last fetch before a pending observation is
 # retried: at most one extra FRED request per hour while it stays pending.
 _MACRO_PENDING_RETRY_HOURS = 1.0
+
+# Incremental FRED top-up for get_macro() (2026-12-01). Once macro_history holds a
+# series, a refresh asks FRED only for the tail it lacks, not the whole history
+# (UNRATE goes back to 1948, T10Y2Y to 1976, nine series in all). The window starts
+# this many days before each series' newest real observation, because FRED revises
+# recent values (daily spreads are restated for days, BLS restates the two prior
+# months of a monthly series) and a revised overlap value must replace the stored
+# one. 120 days covers both with slack.
+_MACRO_REVISION_OVERLAP_DAYS = 120
+# Rows older than the overlap are never re-fetched incrementally, so a full pull is
+# forced once the OLDEST row's fetched_at is this many days old. That heals what an
+# overlap cannot reach: January's seasonal-adjustment revision of UNRATE (it restates
+# five years), a newly-available optional series' missing history, any gap.
+_MACRO_FULL_REFRESH_DAYS = 90
+# A series whose newest real value is older than this (a discontinued series) is left
+# out of the incremental window's start, or one dead series would widen every pull.
+_MACRO_LIVE_SERIES_MAX_AGE_DAYS = 400
 
 
 def _monotonic_now() -> float:
@@ -2359,9 +2377,15 @@ class HistoricalStore:
         1. Read all rows for *series_id* from ``macro_history``.
         2. If the most-recent row's ``fetched_at`` is less than
            ``settings.MACRO_REFRESH_HOURS`` old, return the cached series.
-        3. Otherwise call ``data_engine.fetch_macro_history()`` (fetches ALL FRED
-           series in one request — VIXCLS, T10Y2Y, etc.) and upsert every series
-           via INSERT OR REPLACE, then return the union for *series_id*.
+        3. Otherwise call ``data_engine.fetch_macro_history()`` (every FRED series
+           — VIXCLS, T10Y2Y, etc.) and upsert every series via INSERT OR REPLACE,
+           then return the union for *series_id*. Once the table holds every
+           series the call is INCREMENTAL (``observation_start`` = the stalest live
+           series' newest real date minus ``_MACRO_REVISION_OVERLAP_DAYS``): the
+           overlap's revised values replace the stored ones and nothing between
+           the stored tail and today is skipped. A full-history pull happens when
+           a required series has no rows, or the oldest row is more than
+           ``_MACRO_FULL_REFRESH_DAYS`` days past its fetch.
         4. If *lookback_days* is provided, slice the tail.
         5. Total failure → empty ``pd.Series`` (CONSTRAINT #6).
 
@@ -2471,7 +2495,7 @@ class HistoricalStore:
                 _de = self._resolve_data_engine(data_engine)
                 topup_attempted = _de is not None
                 if _de is not None:
-                    macro_df = _de.fetch_macro_history()
+                    macro_df = self._fetch_macro_frame(_de, self._macro_incremental_start())
                     if macro_df is not None and not macro_df.empty:
                         self._upsert_macro(macro_df, source="fred")
                         # Re-read after upsert
@@ -2805,6 +2829,73 @@ class HistoricalStore:
                 series_id, exc,
             )
             return None
+
+    def _macro_incremental_start(self) -> Optional[str]:
+        """``YYYY-MM-DD`` to pass FRED as ``observation_start`` for an incremental
+        top-up, or None for a full-history pull.
+
+        None when a required series (``FRED_MACRO_HISTORY_SERIES`` minus the
+        optional ones) has no real row yet, when the oldest ``fetched_at`` in the
+        table is more than ``_MACRO_FULL_REFRESH_DAYS`` old (see that constant),
+        when no series is live, or on any read error. Otherwise the earliest
+        ``newest real observation - _MACRO_REVISION_OVERLAP_DAYS`` among the live
+        series (newest real value within ``_MACRO_LIVE_SERIES_MAX_AGE_DAYS``). One
+        start for every series keeps the fetched frame dense inside the window, so
+        the INSERT OR REPLACE upsert never writes NaN over a stored real value.
+        """
+        try:
+            from data_engine import FRED_MACRO_HISTORY_OPTIONAL_SERIES, FRED_MACRO_HISTORY_SERIES
+
+            with self._lock:
+                conn = self._get_conn()
+                rows = conn.execute(
+                    """
+                    SELECT series_id,
+                           MAX(CASE WHEN value IS NOT NULL THEN date END),
+                           MIN(fetched_at)
+                    FROM macro_history GROUP BY series_id
+                    """
+                ).fetchall()
+            by_series = {str(r[0]): (r[1], r[2]) for r in rows}
+            now = datetime.now(timezone.utc)
+            live_starts = []
+            for sid in FRED_MACRO_HISTORY_SERIES:
+                last_real, oldest_fetch = by_series.get(sid, (None, None))
+                if last_real is None:
+                    if sid in FRED_MACRO_HISTORY_OPTIONAL_SERIES:
+                        continue  # never fetched (FRED fails it): not a reason to pull everything
+                    return None
+                fetched = datetime.fromisoformat(str(oldest_fetch))
+                if fetched.tzinfo is None:
+                    fetched = fetched.replace(tzinfo=timezone.utc)
+                if (now - fetched).days > _MACRO_FULL_REFRESH_DAYS:
+                    return None
+                last_day = datetime.fromisoformat(str(last_real)[:10]).replace(tzinfo=timezone.utc)
+                if (now - last_day).days <= _MACRO_LIVE_SERIES_MAX_AGE_DAYS:
+                    live_starts.append(last_day - timedelta(days=_MACRO_REVISION_OVERLAP_DAYS))
+            if not live_starts:
+                return None
+            return min(live_starts).strftime("%Y-%m-%d")
+        except Exception as exc:  # noqa: BLE001 -- fall back to the full pull (CONSTRAINT #6)
+            logger.debug(
+                "HistoricalStore._macro_incremental_start failed: %s; full macro pull.", exc,
+            )
+            return None
+
+    @staticmethod
+    def _fetch_macro_frame(data_engine, observation_start: Optional[str]):
+        """``data_engine.fetch_macro_history`` with ``observation_start`` when the
+        engine accepts it (the real ``DataEngine`` does); an engine without the
+        parameter (a test stand-in, an export shim) is called plainly and returns
+        its full frame, which the upsert handles the same way."""
+        if observation_start is not None:
+            try:
+                params = inspect.signature(data_engine.fetch_macro_history).parameters
+            except (TypeError, ValueError):
+                params = {}
+            if "observation_start" in params:
+                return data_engine.fetch_macro_history(observation_start=observation_start)
+        return data_engine.fetch_macro_history()
 
     def _latest_macro_fetched_at(self, series_id: str) -> Optional[str]:
         """Return the MAX(fetched_at) ISO string for *series_id*, or None."""

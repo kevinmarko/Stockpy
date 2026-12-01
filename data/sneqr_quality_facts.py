@@ -294,20 +294,27 @@ def fetch_sneqr_quality_facts(ticker: str, since: str = SNEQR_BACKTEST_START) ->
     columns ``accrual_ratio``/``gross_profitability`` (NaN where the
     underlying facts are unavailable -- never fabricated, CONSTRAINT #4).
     Empty DataFrame (never raises -- CONSTRAINT #6) when the ticker's CIK
-    can't be resolved or EDGAR returns no SNEQR facts in either taxonomy.
+    can't be resolved, the companyfacts are unavailable, or EDGAR returns no
+    SNEQR facts in either taxonomy.
 
     IFRS filers (no us-gaap SNEQR facts, ``ifrs-full`` instead) are read
     with the IFRS concept groups (:data:`SNEQR_IFRS_CONCEPTS`), in USD; see
     :func:`sneqr_taxonomy`.
     """
-    from data import edgar_fundamentals as ef
+    # The shared companyfacts cache of the live SNEQR path
+    # (data/sneqr_live_quality_facts.py): the payload is trimmed to
+    # SNEQR_CONCEPTS_BY_NAMESPACE, which is everything the math below reads,
+    # and an entry is re-downloaded only when the company files something
+    # new (or after 30 days). Before 2026-12-01 every call downloaded the full
+    # multi-MB companyfacts JSON, so a 100-name validation run, the Forecast
+    # Backfill and the lab each re-pulled ~100 unchanged payloads.
+    # Lazy import: that module imports this one at load time.
+    from data.sneqr_live_quality_facts import load_companyfacts
 
-    cik = ef.get_cik(ticker)
-    if not cik:
-        logger.warning("fetch_sneqr_quality_facts: no CIK for %s", ticker)
+    facts, source = load_companyfacts(ticker)
+    if facts is None:
+        logger.warning("fetch_sneqr_quality_facts: no companyfacts for %s (%s)", ticker, source)
         return pd.DataFrame(columns=["accrual_ratio", "gross_profitability"])
-
-    facts = ef.fetch_companyfacts(cik)
     namespace = sneqr_taxonomy(facts)
     if namespace is None:
         logger.warning("fetch_sneqr_quality_facts: no us-gaap or ifrs-full SNEQR facts for %s", ticker)

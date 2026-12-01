@@ -22,7 +22,7 @@ if str(_REPO_ROOT) not in sys.path:
 from scripts._bootstrap import bootstrap  # noqa: E402
 bootstrap()
 
-from data import edgar_fundamentals  # noqa: E402
+from data import edgar_disk_cache, edgar_fundamentals  # noqa: E402
 from data.historical_store import HistoricalStore  # noqa: E402
 from data.portfolio_sync import resolve_universe  # noqa: E402
 from settings import settings  # noqa: E402
@@ -71,6 +71,25 @@ def _process_one(symbol: str, store: HistoricalStore, since: str, recompute: boo
         if not cik:
             logger.warning("Could not resolve CIK for %s, skipping.", symbol)
             return (symbol, 0, 0, "no_cik")
+
+        # Companyfacts only change when the company files, so the 50-150 MB
+        # download is skipped when the company's newest relevant filing is the
+        # one the last successful run of this ticker already processed (same or
+        # a wider --since). The marker is read BEFORE the download so a filing
+        # that lands mid-run is picked up next time; an unreadable marker (SEC
+        # down) just downloads, as before. ``--recompute`` never skips.
+        marker = edgar_fundamentals.current_filing_marker(
+            cik, edgar_disk_cache.SUBMISSIONS_SENTIMENT_TTL_SECONDS,
+        )
+        prior_state = edgar_disk_cache.read_backfill_state(symbol)
+        if (not recompute and marker is not None and prior_state is not None
+                and prior_state["filing_marker"] == marker
+                and prior_state["since"] <= since):
+            logger.info(
+                "No new filing for %s since the last backfill (%s); skipping the "
+                "companyfacts download.", symbol, marker or "no filings",
+            )
+            return (symbol, 0, 0, None)
 
         facts = edgar_fundamentals.fetch_companyfacts(cik)
         if not facts:
@@ -130,6 +149,13 @@ def _process_one(symbol: str, store: HistoricalStore, since: str, recompute: boo
                 report_date=report_date,
                 source="edgar",
             )
+
+        if marker is not None:
+            # A narrower later run must not shrink what the state says was covered.
+            covered_since = since
+            if prior_state is not None and prior_state["filing_marker"] == marker:
+                covered_since = min(prior_state["since"], since)
+            edgar_disk_cache.write_backfill_state(symbol, covered_since, marker)
 
         n_written = len(pending)
         n_skipped = len(filed_dates) - n_written

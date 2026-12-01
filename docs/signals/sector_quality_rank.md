@@ -129,7 +129,7 @@ Two-phase hook pattern (`pre_compute` / `compute`), mirroring
 | Thin sector (< `MIN_SECTOR_SIZE` = 5 names this cycle) | Never ranked against too small a peer group. Its names join the small-sector pool, ranked when the pool has ≥ 5 names (`test_thin_sectors_are_pooled_and_ranked_together_when_pool_is_large_enough`) and left unranked otherwise (`test_thin_sector_excluded_from_ranking`, `test_pool_smaller_than_min_sector_size_stays_excluded`). |
 | A ticker's both raw inputs are `NaN` (present column, missing value) | Its composite z-score is `NaN` (skipna mean over an all-NaN row is `NaN`, not a fabricated 0); excluded from the rank by `unit_rank`'s NaN handling (and not counted in the sector's N). |
 | Ticker not present in `context.sector_quality_ranks` at `compute()` time | Neutral score (0.0), zero confidence, `WARNING:`-prefixed explanation — never a `KeyError`. |
-| Fundamentals staleness | With the flag on, the inputs are as fresh as the 24 h companyfacts cache (`data/sneqr_live_quality_facts.py::CACHE_TTL_SECONDS`) and the latest SEC filing allow. The live path also caps fact age: an `Assets` instant or twelve-month flow period that ended more than `LIVE_MAX_FACT_AGE_DAYS` (548, ~18 months) before the cycle date counts as missing, so a company that stopped filing gets NaN instead of years-old ratios. The offline backfill and validation harness keep no cap (they rebuild history filing by filing). This module does not refresh data, it only consumes `universe_df`. |
+| Fundamentals staleness | With the flag on, the inputs are as fresh as the company's latest SEC filing: the cached companyfacts are kept until a newer 10-Q/10-K/8-K/20-F/40-F/6-K (or amendment) appears in the company's `submissions` index, and re-downloaded after at most 30 days (`CACHE_MAX_AGE_SECONDS`) whatever the index says (`data/sneqr_live_quality_facts.py`). The live path also caps fact age: an `Assets` instant or twelve-month flow period that ended more than `LIVE_MAX_FACT_AGE_DAYS` (548, ~18 months) before the cycle date counts as missing, so a company that stopped filing gets NaN instead of years-old ratios. The offline backfill and validation harness keep no cap (they rebuild history filing by filing). This module does not refresh data, it only consumes `universe_df`. |
 | Sector misclassification | The sector field is whatever `FundamentalDataDTO.sector` (sourced from the fundamentals provider, e.g. yfinance's `info["sector"]`) reports; a misclassified ticker is ranked against the wrong peer group. No independent sector-taxonomy validation is performed here — this is an inherited data-quality risk shared with every other sector-aware module in this codebase (e.g. `sector_heat_factor`, `sector_selection`). |
 
 ---
@@ -154,15 +154,25 @@ cycle universe:
   `tests/test_sneqr_live_quality_facts.py::test_perturbing_facts_filed_after_as_of_is_bit_identical`
   (with two non-vacuity checks).
 - **Cache:** one `<TICKER>.json` per ticker under
-  `settings.LOCAL_DATA_ROOT/edgar_companyfacts_cache`, reused for 24 h, holding only the
+  `settings.LOCAL_DATA_ROOT/edgar_companyfacts_cache`, holding only the
   nine us-gaap tags the ratios read (`SNEQR_US_GAAP_CONCEPTS`; kilobytes, not the
-  multi-MB payload). Atomic writes (temp file + `os.replace`). A corrupt, malformed or
-  future-dated file is a miss (re-fetched); a failed fetch is not cached.
+  multi-MB payload) and the filing marker (newest `filingDate|acceptanceDateTime` of a
+  10-Q/10-K/8-K/20-F/40-F/6-K or amendment) seen when it was fetched. Companyfacts only
+  change when the company files, so an entry is **kept until a newer filing exists**
+  (checked against the per-CIK `submissions` index, `data/edgar_disk_cache.py`, at most
+  once a day per ticker and shared with the 8-K sentiment source), with a 30-day safety
+  maximum. An entry with no marker (the check was unavailable) follows the old 24 h rule;
+  an unreadable marker keeps the entry. Before 2026-12-01 the TTL was a flat 24 h. The
+  validation harness (`refresh_validations.py`) and the Forecast Backfill read the same
+  entries through `data/sneqr_quality_facts.py::fetch_sneqr_quality_facts`. Atomic writes
+  (temp file + `os.replace`). A corrupt, malformed or future-dated file is a miss
+  (re-fetched); a failed fetch is not cached (an older entry is served instead of NaN).
 - **EDGAR traffic:** through `data/edgar_fundamentals.py` only (the shared throttle,
-  breaker and 10 s timeout). A warm cache makes **zero** requests per cycle (keyed by
-  ticker, so no CIK lookup either). A cold cache makes one `company_tickers.json` request
-  per process plus one companyfacts request per ticker, so about one request per
-  ticker per day. Cache misses are fetched only within
+  breaker and 10 s timeout). A warm cache with no new filing makes **zero** companyfacts
+  requests per cycle and at most one small `submissions` request per ticker per day (none
+  when the sentiment source already refreshed it). A cold cache makes one
+  `company_tickers.json` request per day for the whole platform (shared on-disk CIK map)
+  plus one companyfacts request per ticker. Cache misses are fetched only within
   `PROCESSING_FUNDAMENTALS_MAX_SECONDS_PER_CYCLE` (its own clock); the rest stay NaN that
   cycle and are fetched later.
 - **Failures:** per ticker (no CIK, failed fetch, bad cache, an exception in the math) →

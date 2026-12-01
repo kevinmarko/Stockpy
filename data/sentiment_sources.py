@@ -1797,15 +1797,28 @@ class EdgarSource(SentimentSource):
             cik = self._lookup_cik(symbol, headers)
             if cik is None:
                 return []
-            # Every SEC request takes a turn on the one process-wide (and
-            # cross-process) EDGAR throttle; this always-on path used to skip it
+            # The submissions index is read through the on-disk cache shared with
+            # the companyfacts filing check (data/edgar_disk_cache.py): one
+            # download per symbol per SUBMISSIONS_SENTIMENT_TTL_SECONDS (4 h),
+            # not one per hourly cycle. Every SEC request still takes a turn on
+            # the one process-wide (and cross-process) EDGAR throttle; this
+            # always-on path used to skip it
             # (docs/known_issues/edgar_sentiment_source_unthrottled_requests_2026_11.md).
-            _throttle()
-            resp = requests.get(
-                self._SUBMISSIONS_URL.format(cik=cik), headers=headers, timeout=10,
+            from data import edgar_disk_cache
+
+            def _download(cik10: str) -> Any:
+                _throttle()
+                resp = requests.get(
+                    self._SUBMISSIONS_URL.format(cik=cik10), headers=headers, timeout=10,
+                )
+                resp.raise_for_status()
+                return resp.json()
+
+            payload = edgar_disk_cache.get_submissions(
+                cik, _download, edgar_disk_cache.SUBMISSIONS_SENTIMENT_TTL_SECONDS,
             )
-            resp.raise_for_status()
-            payload = resp.json()
+            if payload is None:
+                return []
             recent = payload.get("filings", {}).get("recent", {})
             forms = recent.get("form", [])
             dates = recent.get("filingDate", [])
@@ -1859,7 +1872,16 @@ class EdgarSource(SentimentSource):
             with self._ticker_to_cik_lock:
                 mapping = self._ticker_to_cik
                 if mapping is None:
+                    from data import edgar_disk_cache
                     from data.edgar_fundamentals import _throttle
+                    # One ticker map per day for the whole platform: a copy on
+                    # disk (written by get_cik or by an earlier call here)
+                    # replaces the multi-MB download.
+                    disk_map = edgar_disk_cache.read_cik_map()
+                    if disk_map:
+                        mapping = {t: str(int(c)) for t, c in disk_map.items()}
+                        self._ticker_to_cik = mapping
+                        return mapping.get(symbol.upper())
                     try:
                         _throttle()
                         resp = requests.get(self._TICKERS_URL, headers=headers, timeout=10)
@@ -1871,7 +1893,12 @@ class EdgarSource(SentimentSource):
                         }
                     except Exception as exc:
                         logger.warning("EdgarSource: Failed to fetch CIK mapping: %s", exc)
-                        return None
+                        stale_map = edgar_disk_cache.read_cik_map(allow_stale=True)
+                        if not stale_map:
+                            return None
+                        mapping = {t: str(int(c)) for t, c in stale_map.items()}
+                    else:
+                        edgar_disk_cache.write_cik_map(edgar_disk_cache.cik_map_from_payload(payload))
                     self._ticker_to_cik = mapping
         return mapping.get(symbol.upper())
 

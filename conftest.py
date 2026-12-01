@@ -1210,6 +1210,21 @@ def _isolate_sneqr_companyfacts_cache_in_tests(monkeypatch: pytest.MonkeyPatch, 
     monkeypatch.setattr(_sneqr_live, "_cache_dir_override", tmp_path / "isolated_sneqr_companyfacts_cache")
 
 
+@pytest.fixture(autouse=True)
+def _isolate_edgar_disk_cache_in_tests(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+    """Point the shared on-disk EDGAR state (``data/edgar_disk_cache.py``: the
+    ticker->CIK map, per-CIK submissions, the weekly backfill's per-ticker
+    state; default ``settings.LOCAL_DATA_ROOT / "edgar_cache"``) at a per-test
+    temp dir. Without it a test could read the operator's real CIK map or
+    submissions instead of its own mocked EDGAR responses, or write fixture
+    filings into them. A test that sets its own override still wins (its
+    monkeypatch runs after this one).
+    """
+    import data.edgar_disk_cache as _edgar_disk_cache
+
+    monkeypatch.setattr(_edgar_disk_cache, "_cache_root_override", tmp_path / "isolated_edgar_cache")
+
+
 def _redirect_default_db_url(module, isolated_url: str):
     """A ``resolve_database_url`` replacement for ``module`` that returns
     ``isolated_url`` only while the configured URL is still the real default.
