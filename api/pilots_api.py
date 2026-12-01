@@ -5733,12 +5733,12 @@ _PAPER_BROKER_GROUPS = [
     ),
     (
         # The separate paper-lab ledger (execution/paper_lab_ledger.py). Bounds
-        # mirror settings.py: starting cash gt=0, arm cash gt=0.
+        # mirror settings.py: starting cash gt=0, arm cash gt=0 (GUI min = one step).
         "Paper-lab ledger",
         [
             ("PAPER_LAB_LEDGER_ENABLED", "bool", {}),
-            ("PAPER_LAB_STARTING_CASH", "float", {"min": 0.0, "max": 10000000.0, "step": 500.0}),
-            ("PAPER_LAB_ARM_CASH", "float", {"min": 0.0, "max": 100000.0, "step": 500.0}),
+            ("PAPER_LAB_STARTING_CASH", "float", {"min": 500.0, "max": 10000000.0, "step": 500.0}),
+            ("PAPER_LAB_ARM_CASH", "float", {"min": 500.0, "max": 100000.0, "step": 500.0}),
             ("PAPER_LAB_START_DATE", "str", {}),
             # The lab sleeves (LabSleeveStep): on/off and the lab ledger's own
             # order rate (settings.py: ge=1, le=600).
@@ -5748,12 +5748,12 @@ _PAPER_BROKER_GROUPS = [
     ),
     (
         # The separate paper-sleeves ledger (execution/paper_sleeves_ledger.py,
-        # 2026-12-01). Starting cash gt=0 (settings.py). The switch date is a
+        # 2026-12-01). Starting cash gt=0 (settings.py; GUI min = one step). The switch date is a
         # BOOTSTRAP key (.env + restart) and the DSN a secret: neither is here.
         "Paper sleeves ledger",
         [
             ("PAPER_SLEEVES_LEDGER_ENABLED", "bool", {}),
-            ("PAPER_SLEEVES_STARTING_CASH", "float", {"min": 0.0, "max": 10000000.0, "step": 1000.0}),
+            ("PAPER_SLEEVES_STARTING_CASH", "float", {"min": 1000.0, "max": 10000000.0, "step": 1000.0}),
         ],
     ),
     (

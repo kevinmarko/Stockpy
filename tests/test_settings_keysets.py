@@ -413,16 +413,18 @@ class TestLivenessCrossReference:
         # the liveness classifier does not ask.
         "ORCHESTRATOR_API_PORT": "live_safe",
         "PILOTS_API_PORT": "live_safe",
-        # Was a knowing disagreement like the ports (2026-11-25: a fresh read
-        # per call, live_safe to the classifier, although each lab store/broker
-        # binds its engine when it is built). Since 2026-12-01 the paper store's
-        # constructor resolves the OTHER separate ledger's URL to refuse sharing
-        # a database (data/paper_account_store.py::_other_ledger_url), which the
-        # classifier sees as a capture site: it now agrees, restart_required.
-        "PAPER_LAB_DATABASE_URL": "restart_required",
+        # Same knowing disagreement as the ports (2026-11-25): the read in
+        # db_config.resolve_paper_lab_database_url is a fresh read per call
+        # (live_safe to the classifier), but each lab store/broker binds its
+        # engine when it is built, so a live change splits one ledger across
+        # two databases. (Each resolver reads its DSN by literal name and
+        # passes the value into db_config._ledger_candidate_url: a
+        # getattr(settings, <variable>) there would be unattributable and
+        # classified restart_required for the wrong reason.)
+        "PAPER_LAB_DATABASE_URL": "live_safe",
         # 2026-12-01, the paper-sleeves ledger's DSN (execution/paper_sleeves_ledger.py):
-        # captured the same way.
-        "PAPER_SLEEVES_DATABASE_URL": "restart_required",
+        # the same disagreement, for the same reason.
+        "PAPER_SLEEVES_DATABASE_URL": "live_safe",
         # The switch date is read fresh on every guard check (live_safe to the
         # classifier); it is bootstrap because a mid-session change would split
         # one session's sleeve routing across two ledgers.

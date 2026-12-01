@@ -25,6 +25,17 @@ Depends on #1590 (`unpriced-marks-haircut`); built on it, merges after it.
 - [x] Docs: execution.md, data-layer.md, testing.md, RUNBOOK
 - [x] Gates: targeted tests, `make local-ci ARGS="--profile quick"`, `make ci`
 
+### PR 1 review fixes (2026-12-01)
+- [x] Rebase onto main after #1590 / #1592 merged
+- [x] S1 dormant marker read never blocks entries on a transient error; own "unreadable" reason
+- [x] S2 multi-leg/roll/retag refusal listed as a live change in the PR body
+- [x] S4 broker reports apply_fill's ledger refusal reason
+- [x] S5 liveness attribution restored (lab DSN back to live_safe)
+- [x] N1 lab/sleeves collision refused on the sleeves side only
+- [x] N3 held positions under a retired label can still be reduced on the sleeves ledger
+- [x] N5 GUI min = one step for the starting-cash fields
+- [ ] S3 → PR 2 (listed in the walkthrough's "PR 2 must")
+
 ## PR 2 — the switch (not started)
 Runner routing (forward-test close-on-main + reopen-on-sleeves per Q3/F1), `SleeveLedgers`,
 `mark_switched` on the first cycle, union readers (F6/F7), cap base = sleeves equity and the

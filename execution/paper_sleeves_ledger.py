@@ -47,6 +47,7 @@ from __future__ import annotations
 import logging
 import math
 import threading
+import time
 from datetime import date, datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -65,6 +66,21 @@ SWITCH_TABLE = "paper_ledger_switches"
 #: is seen the guard skips the database read for the rest of the process.
 _MARKERS_SEEN: Dict[str, Dict[str, Any]] = {}
 _MARKERS_LOCK = threading.Lock()
+
+#: Last good "no marker recorded" read per main database (same key), as a
+#: ``time.monotonic()`` stamp. Used only while the switch date is UNSET: a read
+#: younger than :data:`_NO_MARKER_TTL_SECONDS` is reused without touching the
+#: database, and a read that FAILS reuses the last good answer whatever its age
+#: (a marker is written only by :func:`mark_switched`, which needs the date
+#: set, so a transient read error must not block sleeve entries while the
+#: switch is dormant). Never consulted once the date is set.
+_NO_MARKER_SEEN: Dict[str, float] = {}
+_NO_MARKER_TTL_SECONDS = 60.0
+
+#: Why sleeve entries are refused on main (:func:`entries_moved_reason`).
+MOVED_BY_DATE = "date"
+MOVED_BY_MARKER = "marker"
+MOVED_UNREADABLE = "unreadable"
 
 
 # ---------------------------------------------------------------------------
@@ -390,41 +406,63 @@ def switch_marker(*, engine: Any = None) -> Optional[Dict[str, Any]]:
     return row
 
 
-def entries_moved(now: Optional[datetime] = None, *, engine: Any = None) -> bool:
-    """Whether paper-sleeve ENTRIES belong to the sleeves ledger now: the
-    switch marker is recorded in the main database (sticky), or the switch
-    date is set and ``now``'s ET session is on or after it.
+def entries_moved_reason(now: Optional[datetime] = None, *, engine: Any = None) -> Optional[str]:
+    """Why paper-sleeve ENTRIES belong to the sleeves ledger now, or None when
+    they still trade on main (dormant): :data:`MOVED_BY_DATE` (the switch date
+    is set and ``now``'s ET session is on or after it), :data:`MOVED_BY_MARKER`
+    (the sticky switch marker is recorded in the main database) or
+    :data:`MOVED_UNREADABLE` (the marker could not be read and there is no good
+    earlier answer to reuse: fail closed).
 
     ``engine`` is the MAIN database's engine (a main store passes its own).
-    False while the date is unset and no marker exists (dormant). A marker
-    that cannot be read fails CLOSED (True: no sleeve entry on main), logged;
-    nothing is read while the date is unset and the marker table does not
-    exist. Never raises."""
+    While the date is unset, a good "no marker" read is reused for
+    :data:`_NO_MARKER_TTL_SECONDS` without a database read, and a failed read
+    reuses the last good "no marker" answer (whatever its age) instead of
+    blocking entries; only a process that never read the marker successfully
+    fails closed. Never raises."""
     if switch_date_reached(now):
-        return True
+        return MOVED_BY_DATE
+    date_unset = switch_date() is None
     own = engine is None
     try:
         engine = engine if engine is not None else _main_engine()
     except Exception as exc:  # noqa: BLE001 -- fail closed
         logger.error("paper sleeves ledger: main database unavailable; sleeve entries on main refused: %s", exc)
-        return True
+        return MOVED_UNREADABLE
     key = _engine_key(engine)
     try:
         with _MARKERS_LOCK:
             if key in _MARKERS_SEEN:
-                return True
-        row = _marker_row(engine)
-    except Exception as exc:  # noqa: BLE001 -- fail closed
-        logger.error("paper sleeves ledger: switch marker unreadable; sleeve entries on main refused: %s", exc)
-        return True
+                return MOVED_BY_MARKER
+            last_good = _NO_MARKER_SEEN.get(key) if date_unset else None
+        if last_good is not None and time.monotonic() - last_good < _NO_MARKER_TTL_SECONDS:
+            return None
+        try:
+            row = _marker_row(engine)
+        except Exception as exc:  # noqa: BLE001
+            if last_good is not None:
+                logger.warning("paper sleeves ledger: switch marker read failed (%s); the switch "
+                               "date is unset, reusing the last good 'no marker' read", exc)
+                return None
+            logger.error("paper sleeves ledger: switch marker unreadable; sleeve entries on main "
+                         "refused: %s", exc)
+            return MOVED_UNREADABLE
     finally:
         if own:
             _dispose(engine)
-    if row is None:
-        return False
     with _MARKERS_LOCK:
+        if row is None:
+            _NO_MARKER_SEEN[key] = time.monotonic()
+            return None
         _MARKERS_SEEN[key] = dict(row)
-    return True
+        _NO_MARKER_SEEN.pop(key, None)
+    return MOVED_BY_MARKER
+
+
+def entries_moved(now: Optional[datetime] = None, *, engine: Any = None) -> bool:
+    """Whether paper-sleeve ENTRIES belong to the sleeves ledger now
+    (:func:`entries_moved_reason` is not None). Never raises."""
+    return entries_moved_reason(now, engine=engine) is not None
 
 
 def mark_switched(now: Optional[datetime] = None, *, actor: str,
@@ -474,6 +512,7 @@ def mark_switched(now: Optional[datetime] = None, *, actor: str,
             return {"ok": False, "reason": "switch marker not readable after insert", "marker": None}
         with _MARKERS_LOCK:
             _MARKERS_SEEN[_engine_key(engine)] = dict(existing)
+            _NO_MARKER_SEEN.pop(_engine_key(engine), None)
         return {"ok": True, "reason": "recorded", "marker": existing}
     except Exception as exc:  # noqa: BLE001 -- CONSTRAINT #6
         logger.error("paper sleeves ledger: could not record the switch marker: %s", exc)
@@ -487,6 +526,7 @@ def reset_marker_cache() -> None:
     """Forget the in-process marker cache (tests)."""
     with _MARKERS_LOCK:
         _MARKERS_SEEN.clear()
+        _NO_MARKER_SEEN.clear()
 
 
 def opens_exposure(current_qty: Any, side: str, qty: Any) -> bool:
@@ -510,8 +550,15 @@ def opens_exposure(current_qty: Any, side: str, qty: Any) -> bool:
     return True
 
 
-def main_entry_refusal_reason() -> str:
-    """Why the main account refuses a sleeve entry after the switch."""
+def main_entry_refusal_reason(kind: Optional[str] = None) -> str:
+    """Why the main account refuses a sleeve entry after the switch.
+    ``kind`` is :func:`entries_moved_reason`'s answer; an unreadable marker
+    gets its own text (never "since the recorded switch", which would claim a
+    switch that may not have happened)."""
+    if kind == MOVED_UNREADABLE:
+        return ("the paper-sleeves switch marker could not be read from the main database, so "
+                "sleeve entries on the main account are refused (fail closed, "
+                "execution/paper_sleeves_ledger.py); reductions and closes still book there")
     sd = switch_date()
     when = sd.isoformat() if sd is not None else "the recorded switch"
     return (f"sleeve entries trade only on the sleeves ledger since {when} "

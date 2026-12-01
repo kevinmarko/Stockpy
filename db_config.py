@@ -87,14 +87,14 @@ def same_database(url_a: str, url_b: str) -> bool:
         return True
 
 
-def _ledger_candidate_url(setting: str, filename: str, main: str, what: str,
+def _ledger_candidate_url(configured: object, setting: str, filename: str, main: str, what: str,
                           ) -> tuple[str | None, str | None]:
     """The URL a separate paper ledger WOULD use before any sharing check:
-    ``settings.<setting>`` when set, else the sibling SQLite file
-    ``LOCAL_DATA_ROOT/<filename>`` when the main database is a SQLite file,
-    else ``(None, reason)``. Shared by the lab and sleeves resolvers so each
-    can refuse the other's database without calling the other resolver."""
-    configured = getattr(settings, setting, None)
+    ``configured`` (the caller's ``settings.<setting>`` value) when set, else
+    the sibling SQLite file ``LOCAL_DATA_ROOT/<filename>`` when the main
+    database is a SQLite file, else ``(None, reason)``. ``setting`` is only the
+    name used in the reason text. The caller reads the setting by its literal
+    name (scripts/settings_liveness.py attributes the read to that key)."""
     if configured and str(configured).strip():
         return str(configured).strip(), None
     try:
@@ -120,13 +120,16 @@ def resolve_paper_lab_database_url(main_url: str | None = None) -> tuple[str | N
 
     It never returns the main database: the lab ledger must not share the main
     paper account's ``paper_account`` row (``execution/paper_lab_ledger.py``).
-    Nor the paper-sleeves ledger's database (``execution/paper_sleeves_ledger.py``,
-    2026-12-01): each ledger's one ``paper_account`` row is its own cash.
+    A collision with the paper-sleeves ledger's database
+    (``execution/paper_sleeves_ledger.py``, 2026-12-01) is refused by the
+    sleeves resolver, not here, so the lab keeps working when the sleeves URL
+    is wrong.
     ``main_url`` defaults to :func:`resolve_database_url`. The reason strings
     never contain a URL (a DSN may embed credentials).
     """
     main = main_url or resolve_database_url()
     url, reason = _ledger_candidate_url(
+        getattr(settings, "PAPER_LAB_DATABASE_URL", None),
         "PAPER_LAB_DATABASE_URL", PAPER_LAB_DB_FILENAME, main, "lab ledger")
     if url is None:
         if "not a SQLite file" in (reason or ""):
@@ -140,13 +143,9 @@ def resolve_paper_lab_database_url(main_url: str | None = None) -> tuple[str | N
             "lab ledger unavailable: PAPER_LAB_DATABASE_URL names the main database; "
             "the lab must use its own"
         )
-    sleeves, _ = _ledger_candidate_url(
-        "PAPER_SLEEVES_DATABASE_URL", PAPER_SLEEVES_DB_FILENAME, main, "sleeves ledger")
-    if sleeves is not None and same_database(url, sleeves):
-        return None, (
-            "lab ledger unavailable: its database is the paper-sleeves ledger's database; "
-            "the lab must use its own"
-        )
+    # A collision with the paper-sleeves ledger's database is refused on the
+    # SLEEVES side only (resolve_paper_sleeves_database_url): a mistyped
+    # sleeves URL must not take the live lab ledger down with it.
     return url, None
 
 
@@ -165,6 +164,7 @@ def resolve_paper_sleeves_database_url(main_url: str | None = None) -> tuple[str
     """
     main = main_url or resolve_database_url()
     url, reason = _ledger_candidate_url(
+        getattr(settings, "PAPER_SLEEVES_DATABASE_URL", None),
         "PAPER_SLEEVES_DATABASE_URL", PAPER_SLEEVES_DB_FILENAME, main, "sleeves ledger")
     if url is None:
         return None, reason
@@ -174,6 +174,7 @@ def resolve_paper_sleeves_database_url(main_url: str | None = None) -> tuple[str
             "the sleeves must use their own"
         )
     lab, _ = _ledger_candidate_url(
+        getattr(settings, "PAPER_LAB_DATABASE_URL", None),
         "PAPER_LAB_DATABASE_URL", PAPER_LAB_DB_FILENAME, main, "lab ledger")
     if lab is not None and same_database(url, lab):
         return None, (

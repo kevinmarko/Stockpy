@@ -4,8 +4,10 @@ Infrastructure only: the sleeve runners still trade the main account. What is
 under test:
 
 * the sleeves ledger is its own database with its own cash, accepts only the
-  three sleeve families, never starts the Kelly bridge and refuses to open on
-  the main or the lab database (and the lab refuses the sleeves database);
+  three sleeve families (plus reductions of positions it already holds under
+  a retired label), never starts the Kelly bridge and refuses to open on the
+  main or the lab database (a collision is refused on the sleeves side only:
+  the lab keeps working);
 * with the switch date unset (the shipped default) every guard is dormant;
 * once the switch is in effect (date reached, or the sticky marker recorded)
   the MAIN ledger refuses any sleeve fill that opens or adds exposure, flips
@@ -130,6 +132,26 @@ class TestLedger:
         with pytest.raises(ValueError):
             sleeves_store.record_entry_snapshot("SPY", sid, datetime.now(timezone.utc), 1.0, "buy", 1.0)
 
+    def test_held_position_under_a_retired_label_can_still_be_reduced(self, sleeves_store, monkeypatch):
+        # Review N3: a forward-test variant removed from the labels must not
+        # strand the position the sleeves ledger already holds under it.
+        from execution import module_sleeve_ids
+
+        assert sleeves_store.apply_fill("h1", "SPY", "buy", 3.0, 100.0, 0.0, strategy_id=FWD_ID)
+        real = module_sleeve_ids.is_paper_sleeve_strategy
+        monkeypatch.setattr(module_sleeve_ids, "is_paper_sleeve_strategy",
+                            lambda sid: False if sid == FWD_ID else real(sid))
+        assert sleeves_store.ledger_refusal_for_intent(FWD_ID, "SPY", "sell", 1.0) is None
+        assert sleeves_store.apply_fill("h2", "SPY", "sell", 1.0, 100.0, 0.0, strategy_id=FWD_ID)
+        assert _qty(sleeves_store, FWD_ID) == 2.0
+        assert not sleeves_store.apply_fill("h3", "SPY", "buy", 1.0, 100.0, 0.0, strategy_id=FWD_ID)
+        assert "not a paper sleeve" in sleeves_store.pop_refusal_reason("h3")
+        assert not sleeves_store.apply_fill("h4", "SPY", "sell", 5.0, 100.0, 0.0, strategy_id=FWD_ID)
+        assert sleeves_store.apply_fill("h5", "SPY", "sell", 2.0, 100.0, 0.0, strategy_id=FWD_ID)
+        assert _qty(sleeves_store, FWD_ID) == 0.0
+        # Nothing held any more: the retired id is refused outright again.
+        assert not sleeves_store.apply_fill("h6", "SPY", "sell", 1.0, 100.0, 0.0, strategy_id=FWD_ID)
+
     def test_retag_on_sleeves_refuses_non_sleeve_ids(self, sleeves_store):
         sleeves_store.apply_fill("r1", "SPY", "buy", 1.0, 100.0, 0.0, strategy_id=MOD_ID)
         with pytest.raises(ValueError):
@@ -189,14 +211,16 @@ class TestResolver:
         url, reason = db_config.resolve_paper_sleeves_database_url(self.MAIN)
         assert url is None and "main database" in reason
 
-    def test_override_naming_the_lab_db_is_refused_both_ways(self, monkeypatch, tmp_path):
+    def test_override_naming_the_lab_db_refuses_only_the_sleeves_side(self, monkeypatch, tmp_path):
+        # Review N1: a sleeves URL that collides with the lab's database takes
+        # the sleeves ledger down, never the live lab ledger.
         shared = f"sqlite:///{tmp_path / 'shared.db'}"
         monkeypatch.setattr(settings, "PAPER_SLEEVES_DATABASE_URL", shared)
         monkeypatch.setattr(settings, "PAPER_LAB_DATABASE_URL", shared)
         url, reason = db_config.resolve_paper_sleeves_database_url(self.MAIN)
         assert url is None and "paper-lab" in reason
         url, reason = db_config.resolve_paper_lab_database_url(self.MAIN)
-        assert url is None and "paper-sleeves" in reason
+        assert url == shared and reason is None
 
     def test_default_lab_file_is_refused_as_a_sleeves_override(self, monkeypatch):
         monkeypatch.setattr(settings, "PAPER_LAB_DATABASE_URL", None)
@@ -224,13 +248,31 @@ class TestResolver:
         with pytest.raises(ValueError):
             PaperAccountStore(None, ledger="sleeves")
 
-    def test_store_on_the_lab_database_is_refused_both_ways(self):
+    def test_sleeves_store_on_the_lab_database_is_refused(self):
         lab_url, _ = paper_lab_ledger.lab_ledger_url()
-        sleeves_url, _ = psl.sleeves_ledger_url()
         with pytest.raises(ValueError):
             PaperAccountStore(lab_url, ledger="sleeves")
+
+    def test_sleeves_url_on_the_lab_file_leaves_the_lab_ledger_working(self, monkeypatch, tmp_path):
+        # Review N1: the lab's database mistyped as the sleeves URL. The real
+        # db_config resolvers (the conftest redirects the module-level ones).
+        from data import paper_account_store as pas
+
+        lab_url = f"sqlite:///{tmp_path / 'n1_lab.db'}"
+        monkeypatch.setattr(settings, "PAPER_LAB_DATABASE_URL", lab_url)
+        monkeypatch.setattr(settings, "PAPER_SLEEVES_DATABASE_URL", lab_url)
+        monkeypatch.setattr(paper_lab_ledger, "resolve_paper_lab_database_url",
+                            lambda: db_config.resolve_paper_lab_database_url(pas.resolve_database_url()))
+        monkeypatch.setattr(psl, "resolve_paper_sleeves_database_url",
+                            lambda: db_config.resolve_paper_sleeves_database_url(pas.resolve_database_url()))
+        url, reason = psl.sleeves_ledger_url()
+        assert url is None and "paper-lab" in reason
+        assert psl.open_sleeves_store() is None
+        assert paper_lab_ledger.lab_ledger_url() == (lab_url, None)
+        lab = PaperAccountStore(lab_url, ledger="lab")
+        assert lab.apply_fill("lab-n1", "SPY", "buy", 1.0, 100.0, 0.0, strategy_id=LAB_ID)
         with pytest.raises(ValueError):
-            PaperAccountStore(sleeves_url, ledger="lab")
+            PaperAccountStore(lab_url, ledger="sleeves")
 
     def test_no_test_opens_real_paper_sleeves_db(self):
         url, _ = psl.sleeves_ledger_url()
@@ -435,6 +477,46 @@ class TestMarker:
         assert not main_store.apply_fill("u1", "SPY", "buy", 1.0, 100.0, 0.0, strategy_id=MOD_ID)
         assert main_store.apply_fill("u2", "SPY", "buy", 1.0, 100.0, 0.0, strategy_id="main_pipeline")
 
+    def test_unreadable_marker_reason_is_its_own(self, main_store, monkeypatch):
+        def boom(engine):
+            raise RuntimeError("database is locked")
+
+        monkeypatch.setattr(psl, "_marker_row", boom)
+        reason = main_store.ledger_refusal_for_intent(MOD_ID, "SPY", "buy", 1.0)
+        assert "could not be read" in reason and "since" not in reason
+
+    def test_read_error_while_dormant_reuses_the_last_good_read(self, main_store, monkeypatch):
+        # Review S1: with the switch date unset, a failed marker read after a
+        # good "no marker" read must not block sleeve entries.
+        assert psl.entries_moved_reason(engine=main_store.engine) is None  # one good read
+        calls = []
+
+        def boom(engine):
+            calls.append(1)
+            raise RuntimeError("database is locked")
+
+        monkeypatch.setattr(psl, "_marker_row", boom)
+        monkeypatch.setattr(psl, "_NO_MARKER_TTL_SECONDS", 0.0)  # force a re-read
+        assert psl.entries_moved_reason(engine=main_store.engine) is None
+        assert calls, "the probe was not exercised"
+        assert main_store.ledger_refusal_for_intent(MOD_ID, "SPY", "buy", 1.0) is None
+        assert main_store.apply_fill("r1", "SPY", "buy", 1.0, 100.0, 0.0, strategy_id=MOD_ID)
+
+    def test_a_fresh_good_read_is_reused_without_a_database_read(self, main_store, monkeypatch):
+        assert psl.entries_moved_reason(engine=main_store.engine) is None
+        monkeypatch.setattr(psl, "_marker_row", lambda engine: pytest.fail("read"))
+        assert main_store.apply_fill("r2", "SPY", "buy", 1.0, 100.0, 0.0, strategy_id=MOD_ID)
+
+    def test_last_good_read_is_never_reused_once_the_date_is_set(self, main_store, monkeypatch):
+        assert psl.entries_moved_reason(engine=main_store.engine) is None
+        _switch(monkeypatch, FUTURE)
+
+        def boom(engine):
+            raise RuntimeError("database is locked")
+
+        monkeypatch.setattr(psl, "_marker_row", boom)
+        assert psl.entries_moved_reason(engine=main_store.engine) == psl.MOVED_UNREADABLE
+
     def test_no_marker_read_for_non_sleeve_ids(self, main_store, monkeypatch):
         monkeypatch.setattr(psl, "entries_moved", lambda *a, **k: pytest.fail("read"))
         assert main_store.apply_fill("n1", "SPY", "buy", 1.0, 100.0, 0.0, strategy_id="main_pipeline")
@@ -499,6 +581,32 @@ class TestBroker:
         assert result.status == OrderStatus.FILLED
         assert _cash(broker.store) < SLEEVES_CASH
         assert _cash(main_store) == MAIN_CASH
+
+    def test_apply_fill_switch_refusal_is_reported_with_its_real_reason(self, main_store, monkeypatch):
+        # Review S4: the pre-quote check passes (e.g. a stale unlocked read)
+        # but apply_fill refuses under the lock: the broker reports why.
+        from execution.fmp_paper_broker import FMPPaperBroker
+
+        _switch(monkeypatch)
+        broker = FMPPaperBroker()
+        monkeypatch.setattr(broker.store, "ledger_refusal_for_intent", lambda *a, **k: None)
+        with patch("data.fmp_client.quote", return_value=[{"symbol": "SPY", "price": 100.0}]):
+            result = asyncio.run(broker.submit_order(_intent(coid="rr1")))
+        assert result.status == OrderStatus.REJECTED
+        assert "sleeves ledger" in result.error_message
+        assert "Insufficient" not in result.error_message
+        assert broker.store.pop_refusal_reason("rr1") is None  # reported once
+        assert _cash(main_store) == MAIN_CASH
+
+    def test_funds_shortfall_keeps_the_generic_reason(self, main_store, monkeypatch):
+        from execution.fmp_paper_broker import FMPPaperBroker
+
+        broker = FMPPaperBroker()
+        with patch("data.fmp_client.quote", return_value=[{"symbol": "SPY", "price": 100.0}]):
+            result = asyncio.run(broker.submit_order(_intent(sid="main_pipeline", coid="rr2",
+                                                             qty=1_000_000.0)))
+        assert result.status == OrderStatus.REJECTED
+        assert result.error_message == "Insufficient funds or inventory"
 
     def test_sleeves_broker_rejects_main_pipeline_with_its_real_reason(self):
         broker = psl.open_sleeves_broker()

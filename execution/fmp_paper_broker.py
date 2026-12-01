@@ -428,8 +428,12 @@ class FMPPaperBroker(BrokerBase):
         # switch the MAIN ledger refuses a paper-sleeve order that would open
         # or add exposure (legacy sleeve positions may still be reduced or
         # closed here). Rejected with its real reason before any quote fetch;
-        # apply_fill repeats the check under the account lock. Dormant (no
-        # read) while the switch date is unset and no marker exists.
+        # apply_fill repeats the check under the account lock. While the
+        # switch date is unset this reads the main database's switch marker at
+        # most once a minute per database (a good "no marker" read is reused,
+        # and a failed read reuses it too); only a process that never read the
+        # marker successfully fails closed, with its own "marker unreadable"
+        # reason (execution/paper_sleeves_ledger.py::entries_moved_reason).
         from execution.module_sleeve_ids import is_paper_sleeve_strategy
 
         switch_refusal = None
@@ -938,6 +942,24 @@ class FMPPaperBroker(BrokerBase):
         )
         
         if not success:
+            # A ledger refusal (wrong ledger, or a sleeve entry on main after
+            # the sleeves switch) is reported with its real reason, not as a
+            # funds/inventory shortfall.
+            _ledger_reason = None
+            _pop = getattr(self.store, "pop_refusal_reason", None)
+            if callable(_pop):
+                try:
+                    _ledger_reason = _pop(client_order_id)
+                except Exception:  # noqa: BLE001 -- fall back to the generic reason
+                    _ledger_reason = None
+            if isinstance(_ledger_reason, str) and _ledger_reason:
+                return self._error_result(
+                    client_order_id, _ledger_reason, OrderStatus.REJECTED,
+                    quote_context=(
+                        {**quote_context, "reject_reason": _ext_codes().EXT_LEDGER_REFUSED}
+                        if quote_context is not None else None
+                    ),
+                )
             return self._error_result(
                 client_order_id, "Insufficient funds or inventory", OrderStatus.REJECTED,
                 quote_context=(
