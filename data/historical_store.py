@@ -3612,6 +3612,48 @@ class HistoricalStore:
                         }
         return out
 
+    def latest_fetch_earnings_dates(
+        self, symbol: str, on_or_after: str
+    ) -> Optional[Dict[str, Any]]:
+        """Event dates from *symbol*'s most recent earnings fetch (strict).
+
+        ``{"fetched_at": <MAX(fetched_at)>, "dates": [event_date >= on_or_after,
+        ascending]}``, reading only the rows that latest fetch wrote (every row
+        of one ``upsert_earnings_events`` call shares its ``fetched_at``), so a
+        date FMP has since moved -- an older row it no longer lists -- is not
+        read as still scheduled. The ``1900-01-01`` "fetched, none listed"
+        sentinel counts as a fetch with no dates. ``None`` when the symbol has
+        no rows at all ("never checked").
+
+        Used by ``signals/news_catalyst.py::fetch_next_earnings_any`` (FMP PR 3)
+        so the news catalyst reads the earnings calendar the pipeline's
+        earnings feed already stores instead of downloading it again. A DB
+        error RAISES (the caller falls back to the network).
+        """
+        sym = (symbol or "").strip().upper()
+        if not sym:
+            return None
+        from db_config import session_scope, get_dbapi_connection
+
+        with self._lock:
+            with session_scope(self.Session) as session:
+                raw_conn = session.connection().connection
+                conn = get_dbapi_connection(raw_conn)
+                row = conn.execute(
+                    "SELECT MAX(fetched_at) FROM earnings_events WHERE symbol = ?",
+                    (sym,),
+                ).fetchone()
+                fetched_at = row[0] if row else None
+                if fetched_at is None:
+                    return None
+                dates = conn.execute(
+                    "SELECT event_date FROM earnings_events "
+                    "WHERE symbol = ? AND fetched_at = ? AND event_date != '1900-01-01' "
+                    "AND event_date >= ? ORDER BY event_date ASC",
+                    (sym, fetched_at, str(on_or_after)),
+                ).fetchall()
+        return {"fetched_at": str(fetched_at), "dates": [str(d[0]) for d in dates]}
+
     def mark_earnings_fetched(self, symbol: str) -> None:
         """Record that *symbol* was fetched but FMP returned no earnings data.
 

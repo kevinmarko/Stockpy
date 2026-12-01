@@ -445,13 +445,16 @@ ALLOWED_KEYS: tuple[str, ...] = (
     "FMP_BARS_ADJUSTMENT",                # str  — EOD variant; 'dividend-adjusted' matches yfinance
     "EOD_BAR_STORE_ENABLED",              # bool — studies read FMP bar history via data/eod_bar_store.py; false stops the lab
     "FMP_ANALYST_REFRESH_HOURS",          # int  — analyst cadence gate
-    "FMP_EARNINGS_REFRESH_HOURS",         # int  — earnings cadence gate
+    "FMP_EARNINGS_REFRESH_HOURS",         # int  — earnings cadence gate (near a stored event)
+    "FMP_EARNINGS_NEAR_EVENT_DAYS",       # int  — days either side of an event that use the near cadence
+    "FMP_EARNINGS_STALE_HOURS",           # int  — earnings cadence away from an event (<= 48)
     "FMP_INSIDER_REFRESH_DAYS",           # int  — insider cadence gate
     "FMP_INSIDER_MIN_LAG_DAYS",           # int  — quarter-close lag before an aggregate is read
     "FMP_ECON_INDICATORS",                # str  — comma-separated series names (not JSON)
     "FMP_NEWS_PAGE_LIMIT",                # int  — articles per /news/stock page
     "FMP_NEWS_MAX_PAGES",                 # int  — pagination ceiling per symbol per call
-    "NEWS_HEADLINE_FULL_REFRESH_SECONDS", # float — incremental FMP headline cache full-refresh period
+    "FMP_NEWS_INCREMENTAL_PAGE_LIMIT",    # int  — articles per page for the news store's newest-gap fetch
+    "NEWS_HEADLINE_FULL_REFRESH_SECONDS", # float — FMP news store safety re-walk period
     "FMP_MAX_SECONDS_PER_CYCLE",          # float — per-cycle wall-clock budget
     # Jules coding-agent API (data/jules_client.py). The credential itself
     # (JULES_API_KEY) is in SECRET_KEYS — CONSTRAINT #3, never GUI-writable.
@@ -628,6 +631,7 @@ ALLOWED_KEYS: tuple[str, ...] = (
     "FUNDAMENTALS_CACHE_TTL_SECONDS",
     "FUNDAMENTALS_NEG_CACHE_TTL_SECONDS",
     "FUNDAMENTALS_STATIC_TTL_SECONDS",
+    "FMP_DIVIDENDS_STATIC_TTL_SECONDS",
     "HMM_N_STATES",
     "HMM_RETRAIN_FREQ_DAYS",
     "HMM_COVARIANCE_TYPE",

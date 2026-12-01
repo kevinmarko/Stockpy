@@ -98,6 +98,24 @@ separate `FMPNewsSource` multi-source participant (see
 [Multi-Source Credibility Blend](#multi-source-credibility-blend) below) — those are
 each independently opt-in via `SENTIMENT_SOURCES`.
 
+### Persisted news store and stored earnings dates (FMP PR 3, 2026-12-01)
+
+Headlines come from `data/fmp_news_store.py`, one persisted per-symbol article store
+(`LOCAL_DATA_ROOT/fmp_news/news.db`) shared with `FMPNewsSource`. It replaces the in-memory
+`_HEADLINE_CACHE` (lost on restart, full refetch every 3-6 h). Once a symbol's window is stored, a
+cycle asks FMP only for the newest gap: one `FMP_NEWS_INCREMENTAL_PAGE_LIMIT` (20) page from the
+date of the stored coverage end minus a day, paging on only while every row is new; nothing at all
+when `FMPNewsSource` fetched the symbol in the last 5 minutes. A full walk runs on a cold store, a
+coverage gap, or the jittered weekly safety re-walk (`NEWS_HEADLINE_FULL_REFRESH_SECONDS`, default
+604800, was 21600). The served window is unchanged: articles published from 00:00 ET of the UTC date
+`NEWS_LOOKBACK_DAYS` ago up to now, newest first, never one published after now. The article body
+(`summary`) is no longer kept or returned (nothing read it). Details: `docs/FMP_INTEGRATION.md` §15.
+
+`fetch_next_earnings_any` reads the `earnings_events` table the pipeline's earnings feed keeps
+current (only the rows of the symbol's latest fetch, and only while that fetch is at most
+`max(FMP_EARNINGS_STALE_HOURS, FMP_EARNINGS_REFRESH_HOURS) + 24` h old); a symbol the table does
+not hold falls back to `fetch_earnings_rows` behind its 6 h cache. The proximity math is unchanged.
+
 ---
 
 ## Regime Gate
@@ -292,7 +310,8 @@ Notes:
 | Failure | Behaviour |
 |---------|-----------|
 | `FMP_NEWS_ENABLED`+`FMP_API_KEY` not both set | `pre_compute` skips all provider calls; every symbol gets `sentiment = 0.0`. Module is informationless, not broken. |
-| `FMP_NEWS_ENABLED=True` but the FMP request fails/returns nothing for a symbol | `fetch_company_headlines`/`fetch_next_earnings_any` return `[]`/`None` for that symbol — never raises. |
+| `FMP_NEWS_ENABLED=True` but the FMP request fails/returns nothing for a symbol | `fetch_company_headlines`/`fetch_next_earnings_any` return `[]`/`None` for that symbol — never raises. Since FMP PR 3 a failed fetch serves what the news store already holds for the window; with nothing stored it is logged as unavailable (the store's `available=False`) and the symbol's archive score is NaN, not a neutral reading. |
+| News store DB unreadable | `ensure_fresh` logs it and serves the articles this call fetched (no coverage recorded); never raises. |
 | FMP request beyond `FMP_NEWS_MAX_PAGES` pages of real history in the window | Older articles past the page ceiling are an honest, logged gap (CONSTRAINT #4) — not silently treated as "no news". Only relevant to `scripts/backfill_news_history.py`'s wide historical windows; a live per-cycle `NEWS_LOOKBACK_DAYS`-day fetch rarely approaches the ceiling. |
 | `transformers` ImportError (no PyTorch) | Automatic fallback to lexicon. Logged at INFO, not WARNING — this is a supported configuration. |
 | FinBERT batch inference error/OOM on CPU | An exception inside `score_headlines()`'s batch call is caught; that whole batch falls back to the lexicon per-headline. |

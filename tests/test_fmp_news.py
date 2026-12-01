@@ -68,7 +68,9 @@ def _article(
         "site": "globenewswire.com",
         "title": title,
         "text": "body text",
-        "url": "https://example.test/article",
+        # One url per article: the FMP news store (FMP PR 3) dedupes by
+        # (url, publish time), as real FMP articles never share both.
+        "url": f"https://example.test/article/{title}",
     }
     base.update(overrides)
     return base
@@ -248,8 +250,16 @@ class TestFMPNewsSource:
         since = datetime.now(timezone.utc) - timedelta(days=400)
         with patch("data.fmp_client.stock_news", return_value=[]) as news:
             ss.FMPNewsSource().fetch("AAPL", since)
-        expected = (datetime.now(timezone.utc) - timedelta(days=60)).date().isoformat()
+        # The FMP news store (FMP PR 3) sends the US/Eastern date (FMP's own
+        # clock) of the window start: the earlier of now - 60 d and 00:00 ET of
+        # that UTC date. Never older than that.
+        from data.fmp_client import NEWS_TZ
+
+        lb = datetime.now(timezone.utc) - timedelta(days=60)
+        et_midnight = datetime.combine(lb.date(), datetime.min.time(), tzinfo=NEWS_TZ)
+        expected = min(lb, et_midnight).astimezone(NEWS_TZ).date().isoformat()
         assert news.call_args.kwargs["from_date"] == expected
+        assert news.call_args.kwargs["from_date"] >= (lb - timedelta(days=1)).date().isoformat()
 
     # --- Two-gate disable paths -----------------------------------------
 

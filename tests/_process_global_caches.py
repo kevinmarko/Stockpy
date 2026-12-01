@@ -264,6 +264,7 @@ _BENIGN_BY_REASON: Dict[str, Tuple[str, ...]] = {
         "shared.research_diagnostics:_compute_locks",  # per-card-id lock registry: holds locks, never data
         # per-(db path, variant, symbol) thread-lock registry: holds locks, never data
         "data.eod_bar_store:_THREAD_LOCKS",
+        "data.fmp_news_store:_SYMBOL_LOCKS",  # per-symbol lock registry: holds locks, never data
         "pilots.scan_config_store:_CONFIG_CACHE",  # key = file path, value stamped with (mtime, size)
         "pilots.settings_meta:_cache", "scripts.clean_forecast_ledger:_et_day_for_hour",
         "shared.observability_telemetry:_cached_process", "sizing.kelly:_BOOTSTRAP_MEMO",  # key = returns bytes + parameters
@@ -292,7 +293,7 @@ _BENIGN_BY_REASON: Dict[str, Tuple[str, ...]] = {
         "data.historical_store:_ENGINES", "data.historical_store:_ENSURED_DB_PATHS",
         "observability.daily_alert_guard:_inflight", "observability.daily_alert_guard:_memory_claims",
         "pilots.observability:_forecast_section_cache", "signals.news_catalyst:_EARNINGS_ROWS_CACHE",
-        "signals.news_catalyst:_HEADLINE_CACHE", "data.sentiment_sources:_sector_heat_cache",
+        "data.sentiment_sources:_sector_heat_cache",
         "shared.api_bar_cache:_cache", "shared.api_bar_cache:_inflight", "shared.api_bar_cache:_generation",
         "pilots.observability:_summary_cache", "pilots.observability:_summary_inflight",
         "pilots.scoring:_snapshot_cache",

@@ -10,9 +10,13 @@ Data sources
 ------------
 * **FMP stock news** (``data.fmp_client.stock_news``, gated by
   ``settings.FMP_NEWS_ENABLED`` + ``FMP_API_KEY``) — last
-  ``NEWS_LOOKBACK_DAYS`` calendar days of headlines.
-* **FMP earnings calendar** (``data.fmp_feeds_company.fetch_earnings_rows``)
-  — used to detect the 48h suppression and 7-day dampening windows.
+  ``NEWS_LOOKBACK_DAYS`` calendar days of headlines, served from the
+  persisted per-symbol news store (``data/fmp_news_store.py``), which asks FMP
+  only for the newest gap once a window is stored (FMP PR 3).
+* **FMP earnings calendar** — the ``earnings_events`` table the pipeline's
+  earnings feed keeps current (``data.fmp_feeds_company.fetch_earnings_rows``
+  only for a symbol it does not hold) — used to detect the 48h suppression
+  and 7-day dampening windows.
 
 Sentiment scorer
 ----------------
@@ -63,7 +67,6 @@ import math
 import time
 import re
 import threading
-import zlib
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, time as dt_time, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
@@ -466,241 +469,85 @@ def _earnings_proximity_multiplier(
 # FMP_API_KEY). Finnhub was removed 2026-09 (it was only ever the unreached
 # fallback on the live config). When FMP is off, unconfigured or returns
 # nothing, both functions degrade to [] / None -- never raise, never fabricate.
+#
+# Headlines come from the persisted per-symbol news store
+# (data/fmp_news_store.py, FMP PR 3), shared with the sentiment ingestion's
+# FMPNewsSource: once a symbol's window is stored, a cycle asks FMP only for
+# the newest gap (one small page) and the two consumers share that one fetch.
+# The in-memory window cache and its 3-6 h full refresh are gone;
+# NEWS_HEADLINE_FULL_REFRESH_SECONDS is now the store's (weekly) safety re-walk.
 
-# Per-(symbol, lookback_days) cache of the normalized headline window, so the
-# hourly cycle fetches only the newest pages instead of all of
-# FMP_NEWS_MAX_PAGES x FMP_NEWS_PAGE_LIMIT articles per symbol (measured
-# 17-33 s per cycle, 2026-11-24). Value: (fetched_at monotonic of the last
-# FULL fetch, normalized out-dicts in FMP's order). A full refetch happens when
-# the entry is older than the symbol's jittered refresh interval
-# (``_headline_full_refresh_seconds``: settings.NEWS_HEADLINE_FULL_REFRESH_SECONDS
-# times a fixed per-symbol factor in [0.5, 1.0]) or there is no entry. The
-# jitter spreads the full refreshes of a universe whose entries were all
-# filled in the same cycle; there is no ET-date-change trigger (it fired for
-# every symbol at once), because the lookback trim runs on every call and the
-# jittered TTL bounds how stale a late-added article can be. Only complete,
-# failure-free fetches are stored. Reset with reset_headline_cache().
-_HEADLINE_CACHE: Dict[Tuple[str, int], Tuple[float, List[Dict[str, Any]]]] = {}
-_HEADLINE_CACHE_LOCK = threading.Lock()
-
-
-def reset_headline_cache() -> None:
-    """Clear the FMP headline-window cache (tests / fresh start)."""
-    with _HEADLINE_CACHE_LOCK:
-        _HEADLINE_CACHE.clear()
-
-
-def _headline_now_monotonic() -> float:
-    return time.monotonic()
-
-
-def _headline_full_refresh_seconds(symbol: str, ttl: float) -> float:
-    """``ttl`` scaled by a deterministic per-symbol factor in [0.5, 1.0].
-
-    ``zlib.crc32`` (not ``hash()``, which is salted per process) so a symbol
-    keeps the same interval across daemon restarts and the spread does not
-    reshuffle. Never longer than ``ttl``, so the setting stays an upper bound
-    on how long a cached window can go without a full refetch."""
-    frac = zlib.crc32(str(symbol).upper().encode("utf-8")) / float(0xFFFFFFFF)
-    return ttl * (0.5 + 0.5 * frac)
-
-
-def _headline_identity(item: Dict[str, Any]) -> Tuple[Any, Any]:
-    """Dedup key for one normalized headline: (url, epoch datetime). Falls
-    back to the headline text when FMP sent no url."""
-    return (item.get("url") or item.get("headline"), item.get("datetime"))
-
-
-def _normalize_fmp_article(article: Any, parse_published: Any) -> Optional[Dict[str, Any]]:
-    if not isinstance(article, dict):
-        return None
-    headline = str(article.get("title", ""))
-    if not headline:
-        return None
-    as_of = parse_published(str(article.get("publishedDate", "")))
-    return {
-        "headline": headline,
-        "datetime": int(as_of.timestamp()) if as_of is not None else None,
-        "url": article.get("url"),
-        "source": article.get("site") or article.get("publisher") or "fmp",
-        "summary": article.get("text", ""),
-        "_provider": "fmp",
-    }
-
-
-def _page_is_newest_first(items: List[Dict[str, Any]]) -> bool:
-    """True when the page's known timestamps never increase down the page --
-    the ordering the incremental early stop relies on. A page we cannot show
-    is newest-first never ends an incremental fetch early."""
-    stamps = [it["datetime"] for it in items if isinstance(it.get("datetime"), (int, float))]
-    return all(a >= b for a, b in zip(stamps, stamps[1:]))
-
-
-def _trim_headlines_to_window(
-    items: List[Dict[str, Any]], from_date: str
-) -> List[Dict[str, Any]]:
-    """Drop items published (US/Eastern date, FMP's own clock) before
-    ``from_date`` -- what a fresh full fetch for the same window would no
-    longer return. Items with no parseable timestamp are kept (a full fetch
-    would have returned them too)."""
+def _news_window_start(now_utc: datetime, lookback_days: int) -> datetime:
+    """Start of the served headline window: 00:00 US/Eastern (FMP's own clock)
+    of the UTC date ``lookback_days`` before ``now_utc`` -- the ``from`` date a
+    full fetch for the window sends, read the way the old cache trimmed it."""
     from data.fmp_client import NEWS_TZ
 
-    kept: List[Dict[str, Any]] = []
-    for it in items:
-        ts = it.get("datetime")
-        if isinstance(ts, (int, float)):
-            et_day = datetime.fromtimestamp(float(ts), NEWS_TZ).strftime("%Y-%m-%d")
-            if et_day < from_date:
-                continue
-        kept.append(it)
-    return kept
+    from_day = (now_utc - timedelta(days=int(lookback_days))).astimezone(timezone.utc).date()
+    return datetime.combine(from_day, dt_time(0, 0), tzinfo=NEWS_TZ).astimezone(timezone.utc)
 
 
-def _fetch_company_headlines_fmp(symbol: str, lookback_days: int) -> List[Dict[str, Any]]:
-    """FMP half of :func:`fetch_company_headlines`. Paginates up to
-    ``settings.FMP_NEWS_MAX_PAGES`` pages, normalizing each article into the
-    ``headline``/``datetime``/``url``/``source``/``summary`` dict shape every
-    caller consumes. Returns ``[]`` on any failure or when FMP is not
-    configured -- never raises.
+def _fetch_company_headlines_window(
+    symbol: str, lookback_days: int, now_utc: Optional[datetime] = None
+) -> Tuple[List[Dict[str, Any]], bool]:
+    """``(items, available)`` for :func:`fetch_company_headlines`, from the
+    persisted per-symbol news store (``data/fmp_news_store.py``), which first
+    fetches only what can have changed since its stored coverage (FMP PR 3).
 
-    Incremental within the symbol's jittered full-refresh interval
-    (``_headline_full_refresh_seconds``): pages are fetched until one that is
-    newest-first (non-increasing timestamps) contains an article already
-    cached; the new articles are put in front of the cached window, which is
-    then trimmed to the lookback and cut to the newest
-    ``FMP_NEWS_MAX_PAGES x FMP_NEWS_PAGE_LIMIT`` -- the most a full fetch can
-    return, so the incremental window never grows past one. A failure mid-way
-    returns what was fetched plus the cache (never fabricated) and leaves the
-    cache as it was."""
+    ``available`` is False when FMP is off/unconfigured, or when nothing is
+    stored for the symbol and the fetch failed -- "unavailable", which the
+    caller must not read as "no news". Items are newest first, each
+    ``headline``/``datetime``/``url``/``source``/``_provider``, published from
+    the window start (:func:`_news_window_start`) up to ``now_utc`` -- never an
+    article published after ``now_utc`` (lookahead). Never raises."""
     from settings import settings as _settings
 
     if not getattr(_settings, "FMP_NEWS_ENABLED", False):
-        return []
+        return [], False
     if not getattr(_settings, "FMP_API_KEY", None):
-        return []
+        return [], False
 
-    from data.fmp_client import FMPUnavailable, parse_news_published_date, stock_news
+    from data.fmp_news_store import get_news_store
 
-    page_limit = int(getattr(_settings, "FMP_NEWS_PAGE_LIMIT", 100) or 100)
-    max_pages = int(getattr(_settings, "FMP_NEWS_MAX_PAGES", 10) or 10)
-    now_utc = datetime.now(timezone.utc)
-    from_date = (now_utc - timedelta(days=lookback_days)).strftime("%Y-%m-%d")
-    to_date = now_utc.strftime("%Y-%m-%d")
+    now = now_utc if now_utc is not None else datetime.now(timezone.utc)
+    # The store walks (and keeps) the larger of this window and
+    # NEWS_LOOKBACK_DAYS, and serves [window start, now].
+    window = get_news_store().ensure_fresh(
+        symbol, _news_window_start(now, lookback_days), now=now,
+    )
+    items = window.articles
+    if not window.available:
+        logger.info(
+            "fetch_company_headlines: FMP news unavailable for %s (fetch failed, nothing "
+            "stored) -- read as unavailable, not as no news.", symbol,
+        )
+    return [dict(it) for it in items], bool(window.available)
 
-    try:
-        ttl = float(getattr(_settings, "NEWS_HEADLINE_FULL_REFRESH_SECONDS", 21600.0))
-    except (TypeError, ValueError):
-        ttl = 0.0
-    if not math.isfinite(ttl):
-        ttl = 0.0
-    cache_on = ttl > 0.0
-    key = (str(symbol).upper(), int(lookback_days))
-    now_mono = _headline_now_monotonic()
-    refresh_after = _headline_full_refresh_seconds(key[0], ttl) if cache_on else 0.0
-    # A full fetch returns at most this many articles (newest first).
-    full_fetch_cap = max(1, page_limit) * max(1, max_pages)
 
-    cached_entry = None
-    if cache_on:
-        with _HEADLINE_CACHE_LOCK:
-            entry = _HEADLINE_CACHE.get(key)
-            if entry is not None and (
-                now_mono - entry[0] >= refresh_after or now_mono < entry[0]
-            ):
-                _HEADLINE_CACHE.pop(key, None)
-                entry = None
-            cached_entry = entry
-
-    cached_items: List[Dict[str, Any]] = list(cached_entry[1]) if cached_entry else []
-    known = {_headline_identity(it) for it in cached_items}
-    incremental = cached_entry is not None
-
-    fetched_all: List[Dict[str, Any]] = []  # every fetched article, FMP order
-    new_items: List[Dict[str, Any]] = []  # fetched articles not already cached
-    seen_new: set = set()
-    failed = False
-    reached_known = False
-    hit_ceiling = False
-    for page in range(max_pages):
-        try:
-            batch = stock_news(
-                symbol, from_date=from_date, to_date=to_date, page=page, limit=page_limit
-            )
-        except FMPUnavailable as exc:
-            logger.debug(
-                "fetch_company_headlines: FMP stock_news(%s) failed: %s", symbol, exc
-            )
-            failed = True
-            break
-        if not isinstance(batch, list):
-            failed = True
-            break
-        if not batch:
-            break
-        page_items = [
-            n for n in (_normalize_fmp_article(a, parse_news_published_date) for a in batch)
-            if n is not None
-        ]
-        fetched_all.extend(page_items)
-        page_hits_known = False
-        for it in page_items:
-            ident = _headline_identity(it)
-            if ident in known:
-                page_hits_known = True
-                continue
-            if incremental and ident in seen_new:
-                continue
-            seen_new.add(ident)
-            new_items.append(it)
-        if incremental and page_hits_known and _page_is_newest_first(page_items):
-            reached_known = True
-            break
-        if len(batch) < page_limit:
-            break  # short page -- no more to fetch
-    else:
-        hit_ceiling = True
-
-    if incremental and hit_ceiling and not reached_known:
-        # A whole FMP_NEWS_MAX_PAGES of new articles without reaching the
-        # cached ones: this IS what a full fetch returns now, so replace the
-        # cached window rather than splicing across a possible gap.
-        incremental = False
-        now_mono = _headline_now_monotonic()
-
-    if not incremental:
-        out = fetched_all
-        if cache_on and not failed:
-            with _HEADLINE_CACHE_LOCK:
-                _HEADLINE_CACHE[key] = (now_mono, [dict(it) for it in out])
-        return [dict(it) for it in out]
-
-    # Trim to the lookback, then keep the newest full-fetch-cap items: FMP's
-    # order is newest first and new_items go in front, so the head of the list
-    # is what a full fetch made now would return.
-    merged = _trim_headlines_to_window(new_items + cached_items, from_date)[:full_fetch_cap]
-    if not failed:
-        # Completed without a failure: we reached already-cached articles or
-        # the stream ended (short/empty page). The full-refresh clock keeps
-        # the original full fetch's time, so the TTL still forces a refetch.
-        with _HEADLINE_CACHE_LOCK:
-            current = _HEADLINE_CACHE.get(key)
-            if current is cached_entry:
-                _HEADLINE_CACHE[key] = (cached_entry[0], [dict(it) for it in merged])
-    return [dict(it) for it in merged]
+def _fetch_company_headlines_fmp(symbol: str, lookback_days: int) -> List[Dict[str, Any]]:
+    """FMP half of :func:`fetch_company_headlines`: the stored window (see
+    :func:`_fetch_company_headlines_window`). ``[]`` when FMP is not
+    configured, has nothing, or is unavailable with nothing stored -- never
+    raises, never fabricates."""
+    items, _available = _fetch_company_headlines_window(symbol, lookback_days)
+    return items
 
 
 def fetch_company_headlines(symbol: str, lookback_days: int) -> List[Dict[str, Any]]:
     """Company-headline fetch via FMP (when ``settings.FMP_NEWS_ENABLED`` and
     ``settings.FMP_API_KEY`` are set).
 
-    Returns a list of dicts with at least ``headline``/``datetime`` keys.
-    Never raises; ``[]`` when FMP is off, unconfigured, or has nothing.
+    Returns a list of dicts with ``headline``/``datetime``/``url``/``source``
+    keys, newest first, served from the persisted news store
+    (``data/fmp_news_store.py``). Never raises; ``[]`` when FMP is off,
+    unconfigured, or has nothing -- and also when FMP is unavailable with
+    nothing stored for the symbol (logged as unavailable; every caller already
+    reads ``[]`` as "no measured headlines", never as a neutral reading).
+    The article body (``summary``) is no longer kept: no caller read it.
 
     Each returned item carries an internal ``"_provider"`` key (``"fmp"``)
     tagging which provider served it -- consumed by
     :func:`get_symbol_news_catalyst_details` to report ``provider_used``.
-    Purely additive: callers that only read ``headline``/``datetime``/
-    ``url``/``source``/``summary`` are unaffected.
     """
     try:
         return _fetch_company_headlines_fmp(symbol, lookback_days)
@@ -744,9 +591,11 @@ def _parse_earnings_datetime(value: Any) -> Optional[datetime]:
 # ---------------------------------------------------------------------------
 # Earnings-rows cache (in-process, TTL)
 # ---------------------------------------------------------------------------
-# Earnings calendars change rarely (a date is announced weeks ahead), but
-# pre_compute asks FMP for every symbol every cycle. Cache the RAW rows per
-# symbol for this long; fetch_next_earnings_any still derives "next earnings"
+# Network fallback only (FMP PR 3): fetch_next_earnings_any reads the stored
+# earnings_events table first and comes here only for a symbol the table does
+# not hold from a recent fetch. Earnings calendars change rarely (a date is
+# announced weeks ahead), so cache the RAW rows per symbol for this long;
+# fetch_next_earnings_any still derives "next earnings"
 # against the call-time clock, so a cached row set never freezes "now".
 # An entry also expires when the US/Eastern date changes, so the first cycle
 # of each session (pre-market) always re-reads a date announced the day before.
@@ -838,12 +687,57 @@ def _cached_earnings_rows(symbol: str) -> List[Dict[str, Any]]:
     return list(rows)
 
 
+def _stored_earnings_rows(symbol: str) -> Optional[List[Dict[str, Any]]]:
+    """Event-date rows for ``symbol`` from the ``earnings_events`` table the
+    pipeline's FMP earnings feed maintains (``pipeline/production_steps.py::
+    _apply_fmp_earnings``), or ``None`` to fall back to the network (FMP PR 3).
+
+    Only the rows the latest fetch wrote are read
+    (``HistoricalStore.latest_fetch_earnings_dates``), and only while that
+    fetch is recent enough: at most ``max(FMP_EARNINGS_STALE_HOURS,
+    FMP_EARNINGS_REFRESH_HOURS) + 24`` hours old (the feed refetches well
+    inside that; with the feed off the table ages out and this falls back).
+    A symbol with no rows, an old or unparseable fetch time, or any read
+    error returns ``None``. Never raises."""
+    from settings import settings as _settings
+
+    try:
+        from data.historical_store import HistoricalStore
+
+        now = datetime.now(timezone.utc)
+        # Three days back covers the 24 h post-earnings window in any time zone;
+        # the caller applies the exact window.
+        on_or_after = (now - timedelta(days=3)).date().isoformat()
+        info = HistoricalStore(readonly=True).latest_fetch_earnings_dates(symbol, on_or_after)
+        if not info:
+            return None
+        fetched = datetime.fromisoformat(str(info.get("fetched_at")))
+        if fetched.tzinfo is None:
+            fetched = fetched.replace(tzinfo=timezone.utc)
+        max_age_h = max(
+            float(getattr(_settings, "FMP_EARNINGS_STALE_HOURS", 48) or 48),
+            float(getattr(_settings, "FMP_EARNINGS_REFRESH_HOURS", 12) or 12),
+        ) + 24.0
+        age_h = (now - fetched).total_seconds() / 3600.0
+        if not (-1.0 <= age_h <= max_age_h):
+            return None
+        return [{"event_date": d} for d in info.get("dates") or []]
+    except Exception as exc:  # noqa: BLE001 - fall back to the network
+        logger.debug("fetch_next_earnings_any: stored earnings read failed for %s: %s", symbol, exc)
+        return None
+
+
 def fetch_next_earnings_any(symbol: str) -> Optional[datetime]:
-    """Next-earnings-date fetch via FMP (``data.fmp_feeds_company.
-    fetch_earnings_rows``): a UTC-aware ``datetime`` of the soonest earnings
-    date that is in the future or at most 24h past (the post-earnings
-    window of :func:`_earnings_proximity_multiplier`), or ``None``. Never
-    raises; ``None`` when FMP is off, unconfigured or has no such date.
+    """Next-earnings-date read: a UTC-aware ``datetime`` of the soonest
+    earnings date that is in the future or at most 24h past (the
+    post-earnings window of :func:`_earnings_proximity_multiplier`), or
+    ``None``. Never raises; ``None`` when FMP is off, unconfigured or has no
+    such date.
+
+    Source (FMP PR 3): the stored ``earnings_events`` rows of the symbol's
+    latest recent fetch (:func:`_stored_earnings_rows`); only a symbol the
+    table does not hold falls back to FMP
+    (``data.fmp_feeds_company.fetch_earnings_rows`` behind a 6 h cache).
 
     Date-only rows are read as the end of that US session
     (:func:`_parse_earnings_datetime`).
@@ -857,9 +751,14 @@ def fetch_next_earnings_any(symbol: str) -> Optional[datetime]:
     if getattr(_settings, "FMP_NEWS_ENABLED", False) and getattr(_settings, "FMP_API_KEY", None):
         try:
             now_utc = datetime.now(timezone.utc)
-            # Raw rows come from a 12 h in-process cache (successful fetches
-            # only); the "next date" filter below always uses call-time now.
-            rows = _cached_earnings_rows(symbol)
+            # FMP PR 3: the stored earnings calendar first (the pipeline's
+            # earnings feed keeps it current); the network, behind its 6 h
+            # in-process cache (successful fetches only), only for a symbol the
+            # table does not hold recently. The "next date" filter below always
+            # uses call-time now.
+            rows = _stored_earnings_rows(symbol)
+            if rows is None:
+                rows = _cached_earnings_rows(symbol)
             future: List[datetime] = []
             for row in rows:
                 date_str = row.get("event_date") or row.get("date") or ""
