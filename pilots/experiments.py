@@ -1059,7 +1059,19 @@ def _sleeves_block(st: Optional[Mapping[str, Any]], err: Optional[str]) -> Dict[
         return {"available": False, "reason": err or "paper-sleeves ledger status unavailable",
                 "switch_date": None, "switched": None, "switched_at_utc": None}
     marker = st.get("switch_marker") if isinstance(st.get("switch_marker"), Mapping) else None
-    return {"available": bool(st.get("available")), "reason": st.get("reason"),
+    available, reason = bool(st.get("available")), st.get("reason")
+    # Once the switch is in effect (date reached or marker recorded) a missing
+    # sleeves database or a failed read means pooled sleeve figures undercount:
+    # the ledger is unavailable, not healthy. Before the switch a missing
+    # database is normal.
+    if available and (st.get("switch_date_reached") or marker):
+        ledger = st.get("sleeves_ledger")
+        errors = [str(e) for e in (st.get("errors") or [])]
+        if not isinstance(ledger, Mapping) or ledger.get("created") is False:
+            available, reason = False, "paper-sleeves ledger not created after the switch"
+        elif errors:
+            available, reason = False, "paper-sleeves ledger unreadable after the switch: " + "; ".join(errors)[:200]
+    return {"available": available, "reason": reason,
             "switch_date": st.get("switch_date"),
             "switched": bool(marker) if st.get("entries_moved") is not None or marker else None,
             "switched_at_utc": (marker or {}).get("switched_at_utc")}

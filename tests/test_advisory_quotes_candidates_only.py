@@ -333,3 +333,66 @@ class TestQueuePriceSource:
                               output_dir=tmp_path)
         tgt = read_source("advisory", output_dir=tmp_path).targets[0]
         assert tgt["context"]["price_source"] == "bar_close"
+
+
+# ---------------------------------------------------------------------------
+# Batch review 15: a first-time actionable name is never queued on a bar close
+# ---------------------------------------------------------------------------
+
+def _priced_evaluate(monkeypatch, actions, *, unavailable=()):
+    """An evaluate double that honours ``live_quote`` the way engine.advisory does:
+    bar close when False, live quote otherwise; ``unavailable`` symbols get the
+    no-price fallback HOLD."""
+    calls: List[Dict[str, Any]] = []
+
+    def _evaluate(**kw):
+        from engine.advisory import Recommendation
+
+        calls.append({"symbol": kw["symbol"], "live_quote": kw.get("live_quote", True),
+                      "persist_forecast": kw.get("persist_forecast", True)})
+        if kw["symbol"] in unavailable:
+            source, action = "unavailable", "HOLD"
+        else:
+            source = "live_quote" if kw.get("live_quote", True) else "bar_close"
+            action = actions.get(kw["symbol"], "HOLD")
+        return Recommendation(symbol=kw["symbol"], action=action, strategy="t", conviction=0.5,
+                              rationale="r", suggested_position_pct=0.0, forecast=None,
+                              key_indicators={}, data_quality="OK", price_source=source)
+
+    monkeypatch.setattr("engine.advisory.evaluate", _evaluate)
+    return calls
+
+
+class TestBatchReview15:
+    SIGNALS = {"BUYME": "BUY", "FLAT": "HOLD", "LAST": "HOLD", "NEWBUY": "HOLD"}
+
+    def test_br15_001_first_time_buy_outside_set_is_re_priced_live(self, step_env, monkeypatch):
+        """NEWBUY is not held, not pipeline-actionable, not last cycle, not queued, so it is
+        bar-priced; the advisory rates it BUY. Its rec must end up on a live quote (the
+        queue's decision_price feeds the agentic drift veto)."""
+        from pipeline.production_steps import AdvisoryOverlayStep
+
+        tmp, _ = step_env
+        _seed(tmp)
+        calls = _priced_evaluate(monkeypatch, {"BUYME": "BUY", "NEWBUY": "BUY"})
+        ctx = _step_ctx(list(self.SIGNALS), self.SIGNALS)
+        AdvisoryOverlayStep().run(ctx)
+        newbuy = [c for c in calls if c["symbol"] == "NEWBUY"]
+        assert [c["live_quote"] for c in newbuy] == [False, True]
+        assert newbuy[1]["persist_forecast"] is False  # the first pass already persisted
+        recs = {r.symbol: r for r in ctx.recommendations}
+        assert recs["NEWBUY"].price_source == "live_quote"
+        # A HOLD outside the set is still bar-priced and evaluated once (the saving stays).
+        assert [c["live_quote"] for c in calls if c["symbol"] == "FLAT"] == [False]
+        assert recs["FLAT"].price_source == "bar_close"
+
+    def test_br15_002_fallback_hold_keeps_last_cycle_membership(self, step_env, monkeypatch):
+        """LAST was a candidate last cycle; this cycle its quote failed and there was no bar
+        (fallback HOLD, price_source 'unavailable'). It must stay in the candidate file."""
+        from pipeline.production_steps import AdvisoryOverlayStep
+
+        tmp, _ = step_env
+        _seed(tmp)
+        _priced_evaluate(monkeypatch, {"BUYME": "BUY"}, unavailable=("LAST",))
+        AdvisoryOverlayStep().run(_step_ctx(list(self.SIGNALS), self.SIGNALS))
+        assert aq.read_last_cycle_candidates(tmp) == {"BUYME", "LAST"}

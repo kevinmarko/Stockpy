@@ -89,7 +89,10 @@ def test_rate_limited_terms_stay_due_at_once_but_respect_the_hourly_cap():
     got = _google_trends_due_terms(
         UNIVERSE, last, NOW, interval_hours=168.0, max_terms=10, hourly_cap=3, started_last_hour=0,
     )
-    assert len(got) == 3 and set(got) <= set(UNIVERSE[:20])  # first, but no burst of 10 or 20
+    # First, but no burst of 10 or 20; and (br15-004) one slot stays for a term that is
+    # not a rate-limit retry, so a long block cannot starve the rest of the universe.
+    assert len(got) == 3
+    assert got[:2] == UNIVERSE[:2] and got[2] not in UNIVERSE[:20]
 
 
 def test_max_terms_per_pass_stays_an_upper_bound():
@@ -198,3 +201,43 @@ def test_count_batches_since_counts_only_recent_batches(trends):
     now = datetime.now(timezone.utc).replace(tzinfo=None)
     assert trends.count_batches_since(now - timedelta(hours=1)) == 2
     assert trends.count_batches_since(now + timedelta(hours=1)) == 0
+
+
+# ── batch review 15 ──────────────────────────────────────────────────────────
+
+def test_br15_004_rate_limited_retries_cannot_take_every_slot():
+    """While Google keeps blocking, rate-limited terms stay due at once. Before the fix
+    they took every slot of every pass, so the never-attempted terms never got a turn."""
+    universe = [f"T{i:02d}" for i in range(12)]
+    last: dict = {}
+    attempted: set = set()
+    for hour in range(12):
+        now = NOW + timedelta(hours=hour)
+        due = _google_trends_due_terms(
+            universe, last, now, interval_hours=168.0, max_terms=10, hourly_cap=3,
+        )
+        for t in due:  # Google blocks everything: each attempt is rate-limited
+            last[t] = {"attempt": now, "complete": None, "rate_limited": True}
+            attempted.add(t)
+    assert attempted == set(universe)
+    # Only rate-limited terms due, or a 1-slot pass: unchanged.
+    only_limited = {t: {"attempt": NOW, "complete": None, "rate_limited": True} for t in universe[:3]}
+    assert _google_trends_due_terms(universe[:3], only_limited, NOW, interval_hours=168.0, max_terms=10) == universe[:3]
+    assert _google_trends_due_terms(universe, only_limited, NOW, interval_hours=168.0, max_terms=1) == universe[:1]
+
+
+def test_br15_005_previous_wake_a_little_under_an_hour_ago_does_not_skip_the_pass(trends, monkeypatch):
+    """Wakes come about an hour apart and can land seconds short of it. The window that
+    counts this hour's starts is 55 minutes, so the previous pass's batches are not
+    counted against this one."""
+    seen: list = []
+
+    def _count(since):
+        seen.append(since)
+        return 0
+
+    monkeypatch.setattr(trends, "count_batches_since", _count)
+    with patch("data.google_trends_client.fetch_overlapping_windows", side_effect=_fetch):
+        _daemon(["AAA"]).maybe_refresh_google_trends()
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    assert seen and timedelta(minutes=54) <= now - seen[0] <= timedelta(minutes=56)

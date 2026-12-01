@@ -118,8 +118,8 @@ Study L10 (``--study l10 --coverage-only``)
 -------------------------------------------
 Coverage only, from a frozen CSV export of the ``insider_stats`` archive
 (``docs/experiments/l10_insider.md``, ``validation/lab_insider.py``):
-``--insider-export CSV --insider-export-sha256 HEX``. The hash is checked
-before anything is read (a mismatch exits 1); no database is opened for the
+``--insider-export CSV --insider-export-sha256 HEX``, both required. The hash
+is checked before anything is read (a missing hash or a mismatch exits 1); no database is opened for the
 export. Prints, by year, the share of universe names with a real row, the
 shares of measured symbol-quarters with a purchase and with each flag, the
 flagged names per rebalance, the junk-filter drops by reason, the fetch-date
@@ -1780,7 +1780,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--insider-export", type=Path, default=None, metavar="CSV",
                    help="l10: the frozen insider_stats CSV export (read as a file; no database is opened for it)")
     p.add_argument("--insider-export-sha256", default=None, metavar="HEX",
-                   help="l10: the export's expected SHA-256; a mismatch refuses the run before anything is read")
+                   help="l10 (required): the export's expected SHA-256; a mismatch refuses the run before anything is read")
     p.add_argument("--coverage-only", action="store_true",
                    help="l3: print each input's coverage by year; l5, l6, l9: print each arm's membership "
                         "counts and name turnover; l7: usable-event coverage and the backtest window; "
@@ -1827,6 +1827,12 @@ def main(argv: Optional[Sequence[str]] = None, *, fetch: Optional[BarsFetcher] =
     if args.study == "l10":
         if args.insider_export is None:
             print("--study l10 needs --insider-export CSV (the frozen export)", file=sys.stderr)
+            return 1
+        if not args.insider_export_sha256:
+            # br15-007: the registration freezes one export by its hash and says the pass
+            # refuses any other file; without an expected hash any file was accepted.
+            print("--study l10 needs --insider-export-sha256 HEX (the frozen export's recorded hash)",
+                  file=sys.stderr)
             return 1
         try:
             export_sha = lab_insider.verify_export(args.insider_export, args.insider_export_sha256)

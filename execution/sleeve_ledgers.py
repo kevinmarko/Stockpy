@@ -112,6 +112,9 @@ class SleeveLedgers:
     actor: str = "sleeve_runner"
     dry_run: bool = False
     _oms: Dict[str, Any] = field(default_factory=dict)
+    #: A table read on the sleeves ledger raised this cycle: it is no longer read
+    #: (:meth:`stores`), and entries are blocked (:meth:`union_call_guarded`).
+    _sleeves_unreadable: bool = False
 
     # -- what goes where -----------------------------------------------------
     @property
@@ -147,7 +150,9 @@ class SleeveLedgers:
         return out
 
     def stores(self) -> List[Tuple[str, Any]]:
-        return [(lg, self.store(lg)) for lg in self.ledgers() if self.store(lg) is not None]
+        return [(lg, self.store(lg)) for lg in self.ledgers()
+                if self.store(lg) is not None
+                and not (lg == SLEEVES and self._sleeves_unreadable)]
 
     def entry_broker(self) -> Any:
         lg = self.entry_ledger
@@ -181,6 +186,18 @@ class SleeveLedgers:
         except Exception:  # noqa: BLE001 -- unknown: write nothing
             return None
         from execution import paper_sleeves_ledger as psl
+
+        main_engine = getattr(self.store(MAIN), "engine", None)
+        # Once recorded the marker is cached in-process (``switch_marker``): a
+        # known one means no write attempt (create_all + inspect + SELECT) per
+        # runner per cycle. A failed or empty read falls through to the insert.
+        try:
+            known = psl.switch_marker(engine=main_engine)
+        except Exception:  # noqa: BLE001 -- unknown: mark_switched is insert-once anyway
+            known = None
+        if known is not None:
+            self.marker = known
+            return self.marker
 
         res = psl.mark_switched(_wall_clock_utc(), actor=self.actor,
                                 engine=getattr(self.store(MAIN), "engine", None))
@@ -272,6 +289,24 @@ class SleeveLedgers:
             return
         self.mode = MODE_ENTRIES_BLOCKED
         self.blocked_reason = self.blocked_reason or reason
+
+    def union_call_guarded(self, method: str, *args: Any) -> Any:
+        """:meth:`union_call`, degrading when only the sleeves ledger is the
+        problem: a read that raises once the switch is in effect leaves the
+        sleeves ledger unread for the rest of the cycle, blocks entries
+        everywhere (fail closed) and returns what main alone answers, so exits
+        on main still run. A main failure still raises (as before)."""
+        try:
+            return self.union_call(method, *args)
+        except Exception as exc:  # noqa: BLE001 -- CONSTRAINT #6
+            if not (self.switched and self.sleeves is not None and not self._sleeves_unreadable):
+                raise
+            logger.warning("paper sleeves ledger: %s read failed (%s: %s); no sleeve entries "
+                           "this cycle, exits continue on what is readable", method,
+                           type(exc).__name__, exc)
+            self._sleeves_unreadable = True
+            self.block(f"sleeves ledger read failed: {type(exc).__name__}")
+            return self.union_call(method, *args)
 
     def union_call(self, method: str, *args: Any) -> Any:
         """Call ``store.<method>(*args)`` on every read ledger and merge:

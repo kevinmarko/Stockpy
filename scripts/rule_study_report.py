@@ -983,15 +983,27 @@ def main(argv=None) -> int:
     today = _today_et()
     entry_studies = [s for s in studies if s is not None and s.kind == KIND_ENTRY]
     deferral_studies = [s for s in studies if s is not None and s.kind in (KIND_DEFERRAL, KIND_SIZING)]
-    # ONE closed-trades read for the S2 agreement and every sleeve.
-    closed_ids = ["main_pipeline"] + [sid for s in entry_studies for sid in sleeve_strategy_ids(s)]
+    # main_pipeline's closes (the S2 agreement) and the sleeves' closes are read
+    # SEPARATELY: an unreadable paper-sleeves ledger pends only the studies that
+    # need sleeve closes, never S1/S2/sizing (main-only), and it is never
+    # reported as "real main_pipeline closes unreadable".
+    sleeve_ids = sorted({sid for s in entry_studies for sid in sleeve_strategy_ids(s)})
     closed_rows: Optional[List[Dict[str, Any]]] = None
     closed_error: Optional[str] = None
+    main_rows: Optional[List[Dict[str, Any]]] = None
     try:
-        closed_rows = _load_closed_trades(closed_ids)
+        main_rows = _load_closed_trades(["main_pipeline"])
     except Exception as exc:  # noqa: BLE001 -- agreement unavailable; sleeves pend
         closed_error = f"paper closed trades unreadable: {type(exc).__name__}: {exc}"
-    real = _load_real_closes(closed_rows)
+    if main_rows is not None:
+        if not sleeve_ids:
+            closed_rows = main_rows
+        else:
+            try:
+                closed_rows = main_rows + _load_closed_trades(sleeve_ids)
+            except Exception as exc:  # noqa: BLE001 -- sleeves pend, main_pipeline stays readable
+                closed_error = f"paper-sleeves closed trades unreadable: {type(exc).__name__}: {exc}"
+    real = _load_real_closes(main_rows)
     base_unavailable = legs_error or (None if real is not None else "real main_pipeline closes unreadable")
     decisions: Optional[pd.DataFrame] = None
     decisions_error: Optional[str] = None

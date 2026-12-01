@@ -5010,6 +5010,10 @@ class AdvisoryOverlayStep(PipelineStep):
                 return
             actionable = {r.symbol.upper() for r in recommendations if str(r.action).upper() != "HOLD"}
             failed = {s_.upper() for s_ in symbols if results_by_symbol.get(s_, ("", None))[0] == "err"}
+            # br15-002: a fallback HOLD (no price at all this cycle) is not a real HOLD rating:
+            # a transient quote outage must not drop a candidate from the live set.
+            failed |= {r.symbol.upper() for r in recommendations
+                       if getattr(r, "price_source", None) == "unavailable"}
             if failed:
                 try:
                     actionable |= failed & (read_last_cycle_candidates(settings.OUTPUT_DIR) or set())
@@ -5188,6 +5192,32 @@ class AdvisoryOverlayStep(PipelineStep):
                     persist_forecast=persist_forecast and not is_cycle_abandoned(ctx),
                     **extra_kwargs,
                 )
+                if (
+                    extra_kwargs
+                    and str(getattr(rec, "action", "HOLD")).upper() != "HOLD"
+                    and getattr(rec, "price_source", None) == "bar_close"
+                    and not is_cycle_abandoned(ctx)
+                ):
+                    # br15-001: a name the advisory rates actionable for the first time is
+                    # outside the live-quote set (the set is built before this cycle's
+                    # evaluation). Its bar close must never reach the queue's
+                    # decision_price: the agentic preflight's drift veto measures the ask
+                    # against it, and a stale-high close (gap down, old bar, unadjusted
+                    # split) loosens that veto. Re-evaluate on a live quote; the first
+                    # pass already persisted this symbol's forecast.
+                    rec = _advisory_evaluate(
+                        symbol=symbol,
+                        position=main_positions.get(symbol) or agentic_positions.get(symbol),
+                        market=market,
+                        snapshot=snapshot,
+                        macro_dto=cycle_macro_dto,
+                        macro_dto_is_fallback=cycle_macro_is_fallback,
+                        context_extras=context_extras,
+                        precomputed_garch=garch,
+                        precomputed_forecast=forecast,
+                        precomputed_forecast_is_fallback=forecast_is_fallback,
+                        persist_forecast=False,
+                    )
                 if ctx.progress is not None:
                     ctx.progress.advance_symbol(f"Advisory: {symbol}")
                 return "ok", rec

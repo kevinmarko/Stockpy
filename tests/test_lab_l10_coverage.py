@@ -229,6 +229,24 @@ def test_abnormal_selling_counts_a_missing_quarter_as_no_activity_and_skips_a_nu
     assert _flags(*h, row("A", 2016, 2, 0, NAN))["abnormal_selling"] == 0
 
 
+def test_br15_006_selling_baseline_needs_four_real_quarters():
+    """One real quarter in Q-8..Q-1 passes the sparsity rule, but its baseline is the
+    median of [x, 0 x7] = 0, so the flag degenerated to '5+ sales and no purchases'.
+    It now needs at least 4 real quarters with a finite sales count (operator,
+    2026-12-01, before any return was read)."""
+    one = [row("A", 2015, 4, 0, 1)]
+    assert _flags(*one, row("A", 2016, 2, 0, 5))["abnormal_selling"] == 0
+    three = [row("A", 2015, q, 0, 1) for q in (2, 3, 4)]
+    assert _flags(*three, row("A", 2016, 2, 0, 50))["abnormal_selling"] == 0
+    # A NULL-count row does not count toward the four.
+    three_and_null = three + [row("A", 2016, 1, 0, NAN)]
+    assert _flags(*three_and_null, row("A", 2016, 2, 0, 50))["abnormal_selling"] == 0
+    four = [row("A", 2015, q, 0, 1) for q in (1, 2, 3, 4)]  # window [1 x4, 0 x4]: median 0.5
+    assert _flags(*four, row("A", 2016, 2, 0, 5))["abnormal_selling"] == 1
+    # The name is still measured (net buying, purchase share) with a thin history.
+    assert _flags(*one, row("A", 2016, 2, 3, 0))["net_buying"] == 1
+
+
 # ---------------------------------------------------------------------------
 # Years, omission, STOP
 # ---------------------------------------------------------------------------
@@ -367,12 +385,13 @@ def test_runner_end_to_end_prints_the_tables_and_the_stop_verdict(env, tmp_path,
 
 def test_runner_json_report_shape_and_counts(env, tmp_path, capsys):  # noqa: F811
     export = _export(tmp_path)
-    code = bt.main(_argv(env, export, "--json"), fetch=env["fetch"])
+    sha = hashlib.sha256(export.read_bytes()).hexdigest()
+    code = bt.main(_argv(env, export, "--json", "--insider-export-sha256", sha), fetch=env["fetch"])
     rep = json.loads(capsys.readouterr().out)
     assert code == 2 and rep["coverage_only"] is True and rep["study"] == "l10_insider"
     assert rep["data"]["start"] == "2004-01-01"
     assert rep["insider_export"]["sha256"] == hashlib.sha256(export.read_bytes()).hexdigest()
-    assert rep["insider_export"]["sha256_verified"] is False  # no expected hash was given: recorded only
+    assert rep["insider_export"]["sha256_verified"] is True  # br15-007: the hash is required
     assert rep["insider_export"]["sentinel_rows"] == 1
     assert rep["drops_total"]["source_not_fmp"] == 1 and rep["drops_total"]["quarter_end_plus_45_after_as_of"] == 1
     assert rep["kept_rows"] == 20 * 16
@@ -388,6 +407,14 @@ def test_runner_refuses_a_mismatched_hash_before_anything_is_fetched(env, tmp_pa
     code = bt.main(_argv(env, export, "--insider-export-sha256", "0" * 64), fetch=env["fetch"])
     err = capsys.readouterr().err
     assert code == 1 and "expected 0000" in err and "nothing read" in err
+    assert not env["fetch"].calls and not (env["out"] / "lab_studies").exists()
+
+
+def test_br15_007_runner_refuses_an_export_without_its_expected_hash(env, tmp_path, capsys):  # noqa: F811
+    export = _export(tmp_path)
+    code = bt.main(_argv(env, export), fetch=env["fetch"])
+    err = capsys.readouterr().err
+    assert code == 1 and "--insider-export-sha256" in err
     assert not env["fetch"].calls and not (env["out"] / "lab_studies").exists()
 
 

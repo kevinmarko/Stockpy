@@ -265,3 +265,15 @@ read dates or gates change.
   measured symbol-quarter", which one name in 500 would satisfy and so could never stop the study. Nothing else
   changes: the 8-year floor, the 25-name median on the net-buying flag, the flags, the junk filter, the
   point-in-time join, the matching measures, the arms, the tests, alpha and the pass criteria are as registered.
+- 2026-12-01 (abnormal-selling baseline needs 4 real quarters; operator decision on batch review 15 finding br15-006,
+  made before any return or any coverage table was read; append-only). Reading (4) of the coverage-pass note let a
+  symbol with one real row in Q-8 to Q-1 be flagged: with the seven other quarters read as 0, its baseline median was
+  0, so the abnormal-selling flag reduced to "at least 5 sales and no purchases" for sparse and recently listed
+  names, a different signal from selling well above the name's own normal. From this note a symbol is flagged for
+  abnormal selling only when at least **4** quarters in Q-8 to Q-1 have a real row with a finite `total_sales`
+  (`L10Params.abnormal_sell_min_history_quarters`); a missing quarter still reads as 0 in the median, and a
+  NULL-count row is still left out and does not count toward the 4. A name below the 4 stays measured for the
+  net-buying flag and the purchase share; it just cannot carry the selling flag. The coverage pass started earlier
+  on 2026-12-01 was stopped before it printed anything and is re-run under this reading. Nothing else changes: the
+  sparsity rule, the net-buying flag, the 3x multiple, the 5-sale floor, the junk filter, the point-in-time join,
+  the usable-year rule, the STOP rule, the arms, the tests, alpha and the pass criteria are as registered.

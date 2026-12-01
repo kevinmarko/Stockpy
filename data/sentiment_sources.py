@@ -2289,6 +2289,11 @@ class CompositeSentimentSource:
         # first). Cleared by ``reset_cycle``.
         self._paced_attempts: Dict[str, int] = {}
         self._paced_plan: Dict[str, set] = {}
+        # br15-003: when a paced request last FAILED per (symbol, source), kept
+        # across cycles (not cleared by ``reset_cycle``). Ordering only: a name
+        # that keeps failing stays due but sorts behind never-fetched and older
+        # names, so it cannot take every capped slot forever.
+        self._paced_failed_at: Dict[Tuple[str, str], datetime] = {}
 
     @staticmethod
     def _build_enabled_sources() -> Dict[str, SentimentSource]:
@@ -2373,7 +2378,11 @@ class CompositeSentimentSource:
                 for key in dict.fromkeys(names):
                     last = self._paced_last_fetch(coverage.get((key, source_name)), now)
                     if last is None or now - last >= interval:
-                        due.append((last or datetime.min.replace(tzinfo=timezone.utc), key))
+                        order = last or datetime.min.replace(tzinfo=timezone.utc)
+                        failed_at = self._paced_failed_at.get((key, source_name))
+                        if failed_at is not None and failed_at > order:
+                            order = failed_at
+                        due.append((order, key))
                 due.sort()
                 cap = int(source.max_symbols_per_cycle())
                 chosen = due if cap <= 0 else due[:cap]
@@ -2432,7 +2441,11 @@ class CompositeSentimentSource:
             return [], None
         docs = source.fetch_checked(symbol, since_src)
         if docs is None:
-            return [], None  # the request failed: stays due
+            with self._state_lock:
+                self._paced_failed_at[(symbol_key, source_name)] = now_utc
+            return [], None  # the request failed: stays due (behind the others, br15-003)
+        with self._state_lock:
+            self._paced_failed_at.pop((symbol_key, source_name), None)
         return list(docs), (now_utc, now_utc)
 
     def _get_fetch_coverage(self) -> Dict[Tuple[str, str], Tuple[datetime, datetime]]:
