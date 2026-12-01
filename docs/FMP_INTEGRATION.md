@@ -955,8 +955,11 @@ cycle by the news catalyst (`signals/news_catalyst.py::_prefetch_company_headlin
 - **Eligible (warm):** usable coverage, `covered_to` not within `RECENT_FETCH_SECONDS` and not older than
   `BATCH_MAX_LAG_SECONDS` (6 h, an algorithm constant: a laggard would drag the batch's cursor back). Cold, gap,
   full-walk-due and lagging symbols are skipped and handled by `ensure_fresh` exactly as before.
-- **Batches:** sorted by `covered_to` descending, `FMP_NEWS_BATCH_SYMBOLS` (default 50; 1 or 0 disables) per
-  stream. Each symbol's lock is taken non-blocking (a held one is dropped from the batch) and released in a
+- **Batches:** sorted by `covered_to` descending, `FMP_NEWS_BATCH_SYMBOLS` (default 20, at most 25; 1 or 0
+  disables) per stream. **FMP answers only for the first 25 symbols of `symbols=`** (probed live on the real key
+  2026-12-01: 24 or 25 symbols return the last-listed symbol's articles, 26 or 50 silently drop every symbol past
+  position 25, no error, fewer rows), so `FMP_NEWS_SYMBOLS_PER_REQUEST_MAX = 25` caps the chunk in code whatever
+  the setting says; a larger batch would advance coverage for members FMP never answered for. Each symbol's lock is taken non-blocking (a held one is dropped from the batch) and released in a
   `finally`.
 - **Walk:** `symbols=A,B,...`, `from` = the ET date of `min(covered_to) - 1 day`, `limit =
   FMP_NEWS_BATCH_PAGE_LIMIT` (default 20), at most `FMP_NEWS_MAX_PAGES` pages. Complete only when every page is
@@ -964,9 +967,17 @@ cycle by the news catalyst (`signals/news_catalyst.py::_prefetch_company_headlin
   publish time at or before the cursor, or a page is short or empty.
 - **Honesty:** coverage advances (to `now`) only for the symbols of a complete, ordered walk, in one transaction
   for the batch; an FMP error, deadline cut, out-of-order stream, non-list body or the page ceiling changes no
-  coverage (the downloaded articles are kept) and those symbols take the unchanged per-symbol path. Rows for
-  symbols outside the batch and rows published after `now` plus 5 minutes of clock skew are dropped; the read
+  coverage (the downloaded articles are kept) and those symbols take the unchanged per-symbol path, as does a
+  stream containing a row for a symbol outside the batch (or with no symbol). Rows published after `now` plus 5
+  minutes of clock skew are dropped; the read
   rule still never serves anything after `now`.
+- **Page-capped batches:** a symbol whose batch walk hit `FMP_NEWS_MAX_PAGES` is kept out of batching for the
+  rest of that ET day (`_BATCH_CAPPED_DAY`, in-process, skip reason `capped_today`) and uses the per-symbol path:
+  the capped walk stores rows but no coverage, so batching it again every busy cycle would re-download them.
+  Chosen over shrinking the batch because it needs no extra tuning and costs nothing on quiet days.
+- **Locks:** a batch holds its members' per-symbol locks across its pages (up to `FMP_NEWS_MAX_PAGES` requests).
+  A concurrent deadline-bound `ensure_fresh` on one of them waits for its deadline and then serves the stored rows
+  with no coverage claim (`lock_timeout`). Batches run from the catalyst's `pre_compute`, before its own fan-out.
 - **Shared rules:** retention, prune, usable and the transactional write are single helpers
   (`_rules_for`, `_coverage_state`, `_write_many`) used by both paths.
 - **Ledger:** a merged request is recorded with `symbol` = first symbol plus the count of the others
@@ -975,9 +986,9 @@ cycle by the news catalyst (`signals/news_catalyst.py::_prefetch_company_headlin
 - **Not changed:** `FMPNewsSource` passes `require_through`, so it still asks per symbol when it runs later (it
   is not in the default `SENTIMENT_SOURCES`); the on-demand pilots and agent-sentiment reads are unchanged.
 
-Settings (ship on): `FMP_NEWS_BATCH_SYMBOLS=50`, `FMP_NEWS_BATCH_PAGE_LIMIT=20`; both GUI-writable. The four PR 3
+Settings (ship on): `FMP_NEWS_BATCH_SYMBOLS=20` (max 25), `FMP_NEWS_BATCH_PAGE_LIMIT=20`; both GUI-writable. The four PR 3
 settings missing from the settings-domain overrides were added with them.
 
-Expected effect: about 215 calls and about 520 re-downloaded articles per warm cycle become about 5 calls
+Expected effect: about 215 calls and about 520 re-downloaded articles per warm cycle become about 11 calls (215 symbols / 20)
 carrying roughly the new articles plus one page of overlap per batch. Before/after numbers from the ledger:
 to be filled in after deploy.

@@ -2240,13 +2240,16 @@ class Settings(BaseSettings):
         ),
     )
     FMP_NEWS_BATCH_SYMBOLS: int = Field(
-        default=50,
+        default=20,
         ge=0,
-        le=200,
+        le=25,
         description=(
             "FMP PR 5: warm symbols (news store coverage current, not "
             "recent, not lagging) are refreshed together, this many per "
             "/news/stock?symbols=A,B,C merged-stream request, instead of one "
+            "(max 25: FMP silently answers only for the first 25 listed "
+            "symbols, probed live 2026-12-01, so 20 leaves a margin; "
+            "data/fmp_news_store.py also caps the chunk at 25 in code). "
             "request per symbol (data/fmp_news_store.py::refresh_batch, called "
             "once per news catalyst cycle). Coverage advances only for a "
             "complete, in-order batch walk; every other symbol keeps the "

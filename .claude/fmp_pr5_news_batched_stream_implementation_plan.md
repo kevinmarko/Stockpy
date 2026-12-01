@@ -109,3 +109,14 @@ Paper behaviour: unchanged. The catalyst sees the same stored articles; only how
 - Targeted tests, then `make local-ci ARGS="--profile quick"` (runtime tier). It does not touch `conftest.py` or `tests/_*.py`; if it does, run the full gate.
 - An Opus batch review via the API (about $0.6), with the findings fixed.
 - Merge, deploy with a Mac fast-forward and a daemon restart between cycles, then compare the ledger.
+
+
+## Review round note (2026-12-01)
+
+Appended after review; the plan above is unchanged. FMP's `/news/stock` was probed live on the real key and answers
+only for the FIRST 25 symbols of `symbols=` (24 or 25 symbols: the last-listed symbol's articles come back; 26 or
+50: symbols past position 25 are silently dropped, no error). Therefore: the chunk is `min(FMP_NEWS_BATCH_SYMBOLS,
+25)` enforced in code, `FMP_NEWS_BATCH_SYMBOLS` defaults to 20 with `le=25` (replacing "50, le=200" in section C),
+the expected call count is about 11 per warm cycle, a stream row for a non-member symbol makes the walk
+incomplete, symbols whose batch hit the page ceiling leave batching for the rest of the ET day, and holding
+member locks across a batch's pages is documented.

@@ -143,6 +143,9 @@ RESETTABLE: Tuple[ProcessCache, ...] = (
     # momentum allocator's per-session provider fallback memo.
     ProcessCache("data.eod_bar_store", "_DAEMON_READ_FAILED", "container", None),
     ProcessCache("allocators.dual_momentum", "_PROVIDER_FALLBACK_CACHE", "container", None),
+    # Symbols whose FMP news batch walk hit the page ceiling today (FMP PR 5): a
+    # test's capped walk must not exclude the symbol from a later test's batch.
+    ProcessCache("data.fmp_news_store", "_BATCH_CAPPED_DAY", "container", None),
 )
 
 RESETTABLE_NAMES = frozenset(c.name for c in RESETTABLE)

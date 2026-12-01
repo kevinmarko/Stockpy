@@ -61,7 +61,9 @@ class FakeStream:
             self.calls.append(call)
         if self.fail is not None and self.fail(call):
             raise FMPUnavailable("simulated outage")
-        rows = [a for s in wanted for a in self.articles.get(s, [])] + list(self.foreign)
+        # FMP answers only for the FIRST 25 listed symbols (probed live 2026-12-01):
+        # the rest are silently dropped, no error.
+        rows = [a for s in wanted[:25] for a in self.articles.get(s, [])] + list(self.foreign)
         rows = [
             a for a in rows
             if (from_date is None or a["publishedDate"][:10] >= from_date)
@@ -82,7 +84,7 @@ def feed(monkeypatch):
     monkeypatch.setattr(settings, "FMP_API_KEY", "test-key")
     monkeypatch.setattr(settings, "FMP_NEWS_PAGE_LIMIT", 50)
     monkeypatch.setattr(settings, "FMP_NEWS_INCREMENTAL_PAGE_LIMIT", 20)
-    monkeypatch.setattr(settings, "FMP_NEWS_BATCH_SYMBOLS", 50)
+    monkeypatch.setattr(settings, "FMP_NEWS_BATCH_SYMBOLS", 20)
     monkeypatch.setattr(settings, "FMP_NEWS_BATCH_PAGE_LIMIT", 20)
     monkeypatch.setattr(settings, "FMP_NEWS_MAX_PAGES", 10)
     monkeypatch.setattr(settings, "NEWS_LOOKBACK_DAYS", 7)
@@ -281,6 +283,34 @@ class TestIncompleteWalksClaimNothing:
         assert store.coverage("AAPL")[1] == NOW - HOUR
 
 
+class TestCappedSymbolsLeaveTheBatchForTheDay:
+    def test_a_page_capped_batch_is_not_repeated_the_same_et_day(self, feed, monkeypatch):
+        monkeypatch.setattr(settings, "FMP_NEWS_BATCH_PAGE_LIMIT", 10)
+        store = fns.FMPNewsStore()
+        _warm(feed, store, SYMS3, NOW - HOUR)
+        for i in range(25):
+            feed.add(SYMS3[i % 3], NOW - timedelta(minutes=2 * (i + 1)), 100 + i)
+        monkeypatch.setattr(settings, "FMP_NEWS_MAX_PAGES", 2)
+        first = _refresh(store, SYMS3)
+        assert first.skipped.get("incomplete_walk") == 3 and len(feed.calls) == 2
+
+        feed.calls.clear()
+        second = _refresh(store, SYMS3)  # same ET day: no batch request at all
+        assert feed.calls == [] and second.skipped == {"capped_today": 3}
+
+        # A later ET day batches them again.
+        for sym in SYMS3:
+            fns._BATCH_CAPPED_DAY[sym] = "2000-01-01"
+        _refresh(store, SYMS3)
+        assert len(feed.batch_calls()) >= 1
+
+    def test_a_complete_walk_registers_nothing(self, feed):
+        store = fns.FMPNewsStore()
+        _warm(feed, store, SYMS3, NOW - HOUR)
+        _refresh(store, SYMS3)
+        assert fns._BATCH_CAPPED_DAY == {}
+
+
 # ---------------------------------------------------------------------------
 # 5. Eligibility
 # ---------------------------------------------------------------------------
@@ -368,16 +398,34 @@ class TestChunking:
         for i, sym in enumerate(self.SYMS):  # S000 is the newest-covered
             _direct_cov(store, sym, NOW - HOUR - timedelta(seconds=i))
 
-    def test_three_batches_ordered_by_covered_to_descending(self, feed):
+    def test_batches_ordered_by_covered_to_descending(self, feed, monkeypatch):
+        monkeypatch.setattr(settings, "FMP_NEWS_BATCH_SYMBOLS", 25)
         store = fns.FMPNewsStore()
         self._cover(store)
         res = _refresh(store, list(reversed(self.SYMS)))
         sizes = [len(c["symbols"]) for c in feed.calls]
-        assert sizes == [50, 50, 20] and res.batches == 3 and res.requests == 3
-        assert feed.calls[0]["symbols"] == self.SYMS[:50]
-        assert feed.calls[1]["symbols"] == self.SYMS[50:100]
-        assert feed.calls[2]["symbols"] == self.SYMS[100:]
+        assert sizes == [25, 25, 25, 25, 20] and res.batches == 5 and res.requests == 5
+        for i, call in enumerate(feed.calls):
+            assert call["symbols"] == self.SYMS[25 * i:25 * (i + 1)]
         assert len(res.refreshed) == 120
+
+    def test_configured_50_never_sends_more_than_25_symbols_per_request(self, feed, monkeypatch):
+        """FMP silently answers only for the first 25 listed symbols: a larger
+        configured batch is capped in code, and every coverage advance is backed
+        by a request that listed the symbol within the first 25."""
+        monkeypatch.setattr(settings, "FMP_NEWS_BATCH_SYMBOLS", 50)  # bypasses the le=25 bound
+        store = fns.FMPNewsStore()
+        symbols = self.SYMS[:60]
+        for i, sym in enumerate(symbols):
+            _direct_cov(store, sym, NOW - HOUR - timedelta(seconds=i))
+            feed.add(sym, NOW - timedelta(minutes=5 + i % 30), i)
+        res = _refresh(store, symbols)
+        assert feed.calls and max(len(c["symbols"]) for c in feed.calls) <= 25
+        answered = {s for c in feed.calls for s in c["symbols"][:25]}
+        assert set(res.refreshed) == set(symbols) == answered
+        for sym in symbols:
+            assert store.coverage(sym)[1] == NOW
+            assert len(_stored(store, sym)) == 1, sym  # the advance is backed by a real answer
 
     @pytest.mark.parametrize("value", [1, 0])
     def test_batching_off_makes_no_requests(self, feed, monkeypatch, value):
@@ -396,12 +444,15 @@ class TestChunking:
 
 
 class TestForeignAndFutureRows:
-    def test_rows_for_other_symbols_are_dropped(self, feed):
+    @pytest.mark.parametrize("symbol", ["ZZZ", ""])
+    def test_a_row_for_a_non_member_makes_the_walk_incomplete(self, feed, symbol):
         store = fns.FMPNewsStore()
         _warm(feed, store, SYMS3, NOW - HOUR)
-        feed.foreign.append(_art("ZZZ", NOW - timedelta(minutes=10), 1))
+        feed.foreign.append({**_art("ZZZ", NOW - timedelta(minutes=10), 1), "symbol": symbol})
         res = _refresh(store, SYMS3)
-        assert sorted(res.refreshed) == SYMS3
+        assert res.refreshed == [] and res.skipped.get("incomplete_walk") == 3
+        for sym in SYMS3:
+            assert store.coverage(sym)[1] == NOW - HOUR
         assert _stored(store, "ZZZ") == [] and store.coverage("ZZZ") is None
 
     def test_rows_published_after_now_are_never_stored_or_served(self, feed, monkeypatch, tmp_path):
@@ -526,13 +577,15 @@ class TestCatalystIntegration:
         sig._score_via_provider(symbols, ctx)
         return dict(sig._news_scores), list(feed.calls), symbols
 
-    def test_batched_cycle_makes_ceil_n_over_50_news_requests_with_identical_scores(
+    def test_batched_cycle_makes_ceil_n_over_the_effective_chunk_requests_with_identical_scores(
         self, feed, monkeypatch, tmp_path,
     ):
         batched_scores, batched_calls, symbols = self._cycle(feed, monkeypatch, tmp_path, "batched", 50)
         plain_scores, plain_calls, _ = self._cycle(feed, monkeypatch, tmp_path, "plain", 1)
-        assert len(batched_calls) == math.ceil(self.N / 50) == 2
-        assert all(len(c["symbols"]) > 1 for c in batched_calls)
+        chunk = fns.FMP_NEWS_SYMBOLS_PER_REQUEST_MAX  # a configured 50 is capped at 25
+        assert chunk == 25
+        assert len(batched_calls) == math.ceil(self.N / chunk) == 3
+        assert all(1 < len(c["symbols"]) <= chunk for c in batched_calls)
         assert len(plain_calls) == self.N
         assert set(batched_scores) == set(symbols)
         assert batched_scores == plain_scores
@@ -572,11 +625,13 @@ class TestSettingsAndLedger:
 
     def test_defaults_and_bounds(self):
         f = Settings.model_fields
-        assert f["FMP_NEWS_BATCH_SYMBOLS"].default == 50
+        assert f["FMP_NEWS_BATCH_SYMBOLS"].default == 20
+        assert fns.FMP_NEWS_SYMBOLS_PER_REQUEST_MAX == 25
+        assert "25" in (f["FMP_NEWS_BATCH_SYMBOLS"].description or "")
         assert f["FMP_NEWS_BATCH_PAGE_LIMIT"].default == 20
         assert "disables" in (f["FMP_NEWS_BATCH_SYMBOLS"].description or "")
         with pytest.raises(Exception):
-            Settings.__pydantic_validator__.validate_assignment(settings.model_copy(), "FMP_NEWS_BATCH_SYMBOLS", 201)
+            Settings.__pydantic_validator__.validate_assignment(settings.model_copy(), "FMP_NEWS_BATCH_SYMBOLS", 26)
         with pytest.raises(Exception):
             Settings.__pydantic_validator__.validate_assignment(settings.model_copy(), "FMP_NEWS_BATCH_PAGE_LIMIT", 0)
 

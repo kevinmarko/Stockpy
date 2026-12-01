@@ -45,3 +45,11 @@ Plan: `.claude/fmp_pr5_news_batched_stream_implementation_plan.md`. Tracker: `.c
 - Parallel pipelines: the catalyst prefetch runs before its own 4-thread per-symbol fan-out; a concurrent consumer holding a symbol's lock only drops that symbol from the batch.
 - If FMP's merged stream order ever changes, the ordering check refuses coverage and the per-symbol path takes over (cost only).
 - A symbol whose stored coverage is behind by more than 6 h is not batched until its per-symbol incremental catches it up.
+
+## Review round (2026-12-01)
+
+- F1 (important): FMP's `/news/stock` answers only for the first 25 symbols of `symbols=` (probed live: 24/25 symbols return the last symbol's articles, 26/50 silently drop members past 25). `FMP_NEWS_SYMBOLS_PER_REQUEST_MAX = 25` caps the chunk in code (`min(setting, 25)`); `FMP_NEWS_BATCH_SYMBOLS` default is now 20, `le=25`. The test fake models the cap; `test_configured_50_never_sends_more_than_25_symbols_per_request` and the catalyst test (now `ceil(N/25)`) fail without the cap.
+- F2: a row whose symbol is not a batch member (or blank) sets `walk.foreign`/`cut`: nothing is claimed. `test_a_row_for_a_non_member_makes_the_walk_incomplete`.
+- F3: symbols whose batch hit `FMP_NEWS_MAX_PAGES` are excluded from batching for the rest of the ET day (`_BATCH_CAPPED_DAY`, reason `capped_today`), registered in `tests/_process_global_caches.py` as RESETTABLE (shared test infra touched). Chosen over shrinking the batch: simpler and equally effective. `TestCappedSymbolsLeaveTheBatchForTheDay`.
+- F4: documented (module docstring, section 17): a batch holds its members' locks across its pages; a concurrent deadline-bound `ensure_fresh` degrades to `lock_timeout`.
+- Each fix was checked by reverting only it: the named tests fail.

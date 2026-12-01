@@ -28,7 +28,15 @@ stored.
    one walk replaces one request per symbol. Coverage advances for the symbols
    of a batch only when the walk was complete and in order; any other outcome
    changes no coverage and those symbols fall through to the steps below,
-   unchanged. Cold, gap, full-walk-due and lagging symbols are never batched.
+   unchanged. Cold, gap, full-walk-due and lagging symbols are never
+   batched, nor is a symbol whose batch walk hit ``FMP_NEWS_MAX_PAGES`` earlier
+   the same ET day (its rows would be re-downloaded every busy cycle). FMP
+   answers only for the first 25 symbols of ``symbols=``
+   (:data:`FMP_NEWS_SYMBOLS_PER_REQUEST_MAX`), so a batch never exceeds that.
+   A batch holds its members' locks across its pages (up to
+   ``FMP_NEWS_MAX_PAGES`` requests): a concurrent deadline-bound
+   :meth:`ensure_fresh` on one of them waits for its deadline and then serves
+   the stored rows with no coverage claim (``lock_timeout``).
 
 Then, under a per-symbol lock (steps 1-3, the per-symbol path):
 
@@ -142,6 +150,26 @@ _FUTURE_SKEW_SECONDS = 300
 #: member's request page that far. It is left to the per-symbol path. An
 #: algorithm constant (6 h: several missed hourly cycles), not a setting.
 BATCH_MAX_LAG_SECONDS = 6 * 3600.0
+
+#: FMP's ``/news/stock`` silently answers only for the FIRST 25 symbols of
+#: ``symbols=``. Probed live on the real key 2026-12-01 (FMP PR 5 review): with 24
+#: or 25 symbols the last-listed symbol's articles come back; with 26 or 50 the
+#: symbols past position 25 are dropped with no error and fewer rows. A batch
+#: larger than this would advance coverage for members FMP never answered for, so
+#: the chunk size is capped here whatever ``FMP_NEWS_BATCH_SYMBOLS`` says.
+FMP_NEWS_SYMBOLS_PER_REQUEST_MAX = 25
+
+#: Symbols whose batch walk hit ``FMP_NEWS_MAX_PAGES`` -> the ET date it happened.
+#: Such a symbol is left to the per-symbol path for the rest of that ET day: the
+#: capped batch stores rows but no coverage, so batching it again every busy cycle
+#: would only re-download the same rows (FMP PR 5 review, F3).
+_BATCH_CAPPED_DAY: Dict[str, str] = {}
+
+
+def reset_batch_capped() -> None:
+    """Forget which symbols hit the batch page ceiling (tests; manual reset)."""
+    _BATCH_CAPPED_DAY.clear()
+
 
 _SCHEMA = (
     """
@@ -279,6 +307,9 @@ class _Walk:
     # Every page newest-first and in order across page boundaries: only then
     # is "[oldest article reached, now] is complete" true of a partial walk.
     ordered: bool = True
+    # A batch stream row named a symbol outside the batch (or none): the stream
+    # is not what was asked for, so nothing may be claimed from it.
+    foreign: bool = False
 
     def oldest(self) -> Optional[int]:
         stamps = [a["published"] for a in self.articles]
@@ -292,7 +323,7 @@ class BatchRefresh:
     ``refreshed``: symbols whose coverage advanced to ``now``. ``skipped``:
     ``{reason: count}`` for every other requested symbol (``cold_or_gap``,
     ``full_walk_due``, ``recent``, ``lagging``, ``lock_held``,
-    ``incomplete_walk``, ``write_failed``): each is left to
+    ``incomplete_walk``, ``capped_today``, ``write_failed``): each is left to
     :meth:`FMPNewsStore.ensure_fresh`, which handles it as it always has."""
 
     requests: int = 0
@@ -886,6 +917,8 @@ class FMPNewsStore:
             return "recent", cov
         if age > BATCH_MAX_LAG_SECONDS:
             return "lagging", cov
+        if _BATCH_CAPPED_DAY.get(sym) == _et_date(_to_dt(rules.now_ts)):  # type: ignore[arg-type]
+            return "capped_today", cov
         return None, cov
 
     def _refresh_batch(
@@ -898,9 +931,11 @@ class FMPNewsStore:
     ) -> None:
         from settings import settings
 
-        batch_n = int(getattr(settings, "FMP_NEWS_BATCH_SYMBOLS", 50) or 0)
+        batch_n = int(getattr(settings, "FMP_NEWS_BATCH_SYMBOLS", 20) or 0)
         if batch_n <= 1:
             return
+        # FMP answers only for the first 25 listed symbols: never send more.
+        batch_n = min(batch_n, FMP_NEWS_SYMBOLS_PER_REQUEST_MAX)
         syms: List[str] = []
         seen: set = set()
         for raw in symbols:
@@ -980,6 +1015,10 @@ class FMPNewsStore:
                 )
             result.requests += walk.requests
             result.batches += 1
+            if walk.capped:
+                day = _et_date(_to_dt(rules.now_ts))  # type: ignore[arg-type]
+                for sym in ordered_members:
+                    _BATCH_CAPPED_DAY[sym] = day
             by_symbol: Dict[str, List[Dict[str, Any]]] = {sym: [] for sym in ordered_members}
             for a in walk.articles:
                 by_symbol[a["symbol"]].append(a)
@@ -1027,9 +1066,10 @@ class FMPNewsStore:
         holds an article already stored for its own symbol with a publish time
         at or before ``cursor``, or (b) a page is short or empty (the stream is
         exhausted back to ``from_date``). An FMP error, a bad payload, a
-        deadline cut or ``max_pages`` reached is not complete. Rows of other
-        symbols, and rows published after ``now`` (+ clock skew), are dropped;
-        every kept row carries its upper-cased ``symbol``."""
+        deadline cut or ``max_pages`` reached is not complete, and neither is a
+        stream with a row for a symbol outside the batch (or with none). Rows
+        published after ``now`` (+ clock skew) are dropped; every kept row
+        carries its upper-cased ``symbol``."""
         from data.fmp_client import FMPUnavailable
 
         members = set(batch)
@@ -1063,10 +1103,13 @@ class FMPNewsStore:
                 walk.ordered = False
             if stamps:
                 last_stamp = stamps[-1]
-            kept = [
-                a for a in items
-                if a["symbol"] in members and a["published"] <= now_ts + _FUTURE_SKEW_SECONDS
-            ]
+            if any(a["symbol"] not in members for a in items):
+                # A row for a symbol nobody asked for (or none) means the stream
+                # is not the one requested: claim nothing from this walk.
+                walk.foreign = True
+                walk.cut = True
+                return walk
+            kept = [a for a in items if a["published"] <= now_ts + _FUTURE_SKEW_SECONDS]
             walk.articles.extend(kept)
             if walk.ordered:
                 inside: Dict[str, List[str]] = {}
