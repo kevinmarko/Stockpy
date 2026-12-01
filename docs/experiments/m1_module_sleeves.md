@@ -320,3 +320,34 @@ verdict (`validation/harness.py`'s gate still applies).
   the hard stop, the bootstrap, Holm and the decision rule. Nothing above is edited by this note.
 
 - 2026-11-30 (safety-gate sweep, review follow-up; no M1 outcome was read): from this change a BUY is refused while macro data is unavailable (the macro kill switch fails closed; module sleeves already skipped only the regime veto, never the missing-data block). The arms, metric and read rule are unchanged.
+
+- 2026-12-01: **dated note: the module sleeves move to the paper-sleeves ledger (operator, 2026-11-30,
+  Q5; no M1 outcome was read; nothing above is edited).** From the ET session of
+  `PAPER_SLEEVES_LEDGER_SWITCH_DATE` (2026-12-07) every module sleeve and the random control open new
+  positions on a separate paper ledger (`execution/paper_sleeves_ledger.py`, `paper_sleeves.db`, its own
+  $1,000,000 of cash; plan `.claude/paper_sleeves_ledger_implementation_plan.md`). **The switch instant is
+  the sticky marker's `switched_at_utc`** (`paper_ledger_switches` in the main database, written once by the
+  first sleeve cycle on or after the date; `scripts/paper_sleeves_ledger.py --status`); the date alone may be
+  moved, the marker may not. What happens:
+  - Entries open on the sleeves ledger; names already held on the main account are not moved: they are sold
+    there by the same rules (left the top K, max hold counted from the original entry, so the legacy book is
+    gone within about 10 weekdays), and a name held on main is never bought again on the sleeves ledger.
+    Every sleeve and the control switch at the same instant, so the week-clustered pairing still holds.
+  - The gross cap is 0.40 × the sleeves ledger's equity (legacy gross on main included); new buys are paid
+    from the sleeves ledger's cash and no longer compete with main_pipeline for the main account's cash; the
+    account gates use the sleeves ledger.
+  - **The read pools both ledgers.** A trip is one position on one ledger (module sleeves never top up, so a
+    trip never spans ledgers). Rows are tagged with their ledger; trade ids are per ledger, so a trip's key is
+    `(ledger, trade_id)` and pooled trips are ordered `(exit_ts, ledger, trade_id)` with main first on a tie
+    (the read point's "n-th closed trip" uses that order, F4). Per-ledger counts may be shown as context; no
+    per-ledger mean is computed before the read. If the sleeves ledger cannot be read after the switch the read
+    is unavailable, never a main-only undercount. Blinding (`BLIND_CUTOFF`, `pilots/m1_blind.py`) applies to
+    both ledgers' rows.
+  - **Participation cap (F8).** The paper broker's per-day volume cap is per ledger, so a name can fill up to the
+    cap on each ledger (legacy exits on main, entries on sleeves). Disclosed; it matters only for thin names.
+  - **The sleeves account endpoint shows the sleeves ledger's aggregate equity only** (F6): no per-sleeve or
+    per-module equity is derived from it.
+  - Unchanged: m, the module list and the control, the metric, eligibility, the sample rule, the read point,
+    the hard stop, the bootstrap, Holm, the floor, the decision rule and the blinding.
+  - Threat added: the cash and cap environment changed mid-sample (more free cash, a new cap base) for every
+    sleeve and the control alike, at one instant.

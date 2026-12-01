@@ -1,6 +1,7 @@
 # S3: entry caps and regime levels
 
-Status: registered 2026-11-24, amended on 2026-11-24 and 2026-11-25 (see Amendments). **Re-based
+Status: registered 2026-11-24, amended on 2026-11-24, 2026-11-25 and 2026-12-01 (see Amendments; amendment 9
+moves the Stage 2 sleeves to the paper-sleeves ledger from 2026-12-07). **Re-based
 on 2026-11-25 (amendment 8, operator: no caps):** the study restarts inside ET session 2026-11-25 at
 the re-base instant (`RuleStudy.rebased_at`, `execution/rule_arm_voids.py::S3_REBASE_CUTOFF_UTC`)
 with the arms below (arm H, the earnings blackout, was added at the same
@@ -579,7 +580,10 @@ stop) as the shadow legs.
   shadow ledger or sleeve A unreadable) open nothing in a capped arm.
 - **Sizing.** qty = 0.25 × arm weight × `RULE_ARM_SLEEVE_CASH` ($45,000 since amendment 8; $5,000 before; $50,000 for part of 2026-11-25) / live quote, the same base in
   every sleeve; a sleeve's own equity caps its gross. Buys keep 10% of account
-  cash for main_pipeline, and all sleeves stay within 30% of equity.
+  cash for main_pipeline, and all sleeves stay within 30% of equity. (From the
+  paper-sleeves switch, amendment 9: entries are on the paper-sleeves ledger, with
+  no main_pipeline and no 10% reserve; the 30% is of that ledger's equity, legacy
+  gross on main included.)
   With H there are six sleeves: 6 × $45,000 = $270,000, about 10% under
   `RULE_ARM_MAX_ACCOUNT_FRACTION` (0.30) of the account (about $298.4k at the
   ~$994.6k book of 2026-11-25). At $50,000 the six sleeves ($300k) had no
@@ -1118,3 +1122,49 @@ Dated and append-only.
   the mid_cap tier when the FMP profile is also unavailable (net-of-cost returns slightly lower than an
   FMP-priced fill of a large cap). Unchanged: S3's arms, metric, power math, read point, decision rule and the
   shadow read. Nothing above is edited by this note.
+
+- **2026-12-01, amendment 9: the Stage 2 sleeves move to the paper-sleeves ledger; the 10% main-cash
+  reserve is dropped there (operator, 2026-11-30, Q4/Q5; Stage 2 only, the shadow read untouched).**
+  1. What changes. The operator moved the forward-test, module and rule-arm paper sleeves off the main
+     paper account onto a separate ledger (`execution/paper_sleeves_ledger.py`, `paper_sleeves.db`,
+     $1,000,000; plan `.claude/paper_sleeves_ledger_implementation_plan.md`). From the ET session of
+     `PAPER_SLEEVES_LEDGER_SWITCH_DATE` (2026-12-07) every S3 rule-arm sleeve opens new positions on
+     that ledger; positions already on main are never moved: they exit there under the same rules
+     (signal sell, ATR stop, voids), and a name held on main is not bought again on the sleeves ledger.
+     All arms switch at the same instant. **The switch instant is the sticky marker's
+     `switched_at_utc`** (`paper_ledger_switches` in the main database, written once by the first
+     sleeve cycle on or after the date, shown by `scripts/paper_sleeves_ledger.py --status`), like
+     `S3_REBASE_CUTOFF_UTC` for amendment 8; the date alone may be moved, the marker may not.
+  2. What now happens in Stage 2:
+     - Arm A still mirrors main_pipeline's book, read from the main account (open names, BUYs today,
+       the caps' live entries); only the sleeves' own state is pooled.
+     - **No main-cash reserve on the sleeves ledger.** Sleeve buys kept 10% of the main account's
+       cash for main_pipeline (`MAIN_PIPELINE_CASH_RESERVE_FRACTION`); on the sleeves ledger there is
+       no main_pipeline to leave it for, so the reserve is 0 there (`report.main_cash_reserve_fraction`)
+       and the `main_cash_reserve` capacity reason cannot occur after the switch.
+     - `RULE_ARM_MAX_ACCOUNT_FRACTION` (0.30) is of the sleeves ledger's equity; the gross it caps
+       includes the legacy positions still on main. Account gates (cash, start-of-day equity, unpriced
+       holdings) use the sleeves ledger for entries; a legacy exit on main is a reduction and is judged
+       without account context.
+     - Capacity rows (`capacity_skips.jsonl`) carry `ledger` ("main" before the switch, "sleeves"
+       after). The read's capacity check stays POOLED over both ledgers with the same 10% thresholds;
+       per-ledger-period counts are reported next to it as context only (F5), never as a separate test.
+     - **Pooled sleeve read (F4).** A sleeve's closed trades and open legs come from both ledgers, each
+       row tagged with its ledger. Trade ids and snapshot ids are per ledger, so a leg's key is
+       `(ledger, trade_id)` and pooled rows are ordered `(exit_ts, ledger, trade_id)` with main first on
+       a tie; partial closes merge into round trips within one ledger only. Legs, entry fees and
+       snapshots are read from the ledger that holds them. If the sleeves ledger cannot be read after
+       the switch the sleeve read is unavailable (never a main-only undercount).
+     - **Participation cap (F8).** The paper broker's per-day participation cap is per ledger, so from
+       the switch a name can fill up to the cap on each ledger (legacy exits on main, entries on
+       sleeves). Disclosed; it only matters for the thinnest names.
+     - Client order ids on the sleeves ledger are bucketed 366 days ahead (F9), so no id collides with
+       a main one.
+  3. What is unchanged: the arms, the primary metric, the power math, the read point, the hard stop,
+     the decision rule, the Holm steps, `SLEEVE_CONTRADICT_SE`, the voids, the sleeve-read method
+     (book weight, beta prior, costs), the recorded sessions, the shadow study and its read
+     (`execution/rule_shadow.py` places no orders and is not on either ledger), and Stage 3. The
+     sleeves' sizing base (`RULE_ARM_SLEEVE_CASH`) is unchanged. No sleeve return was read for this
+     change.
+  4. Threat added: the sleeves' cash and cap environment changes mid-sample (more free cash, no
+     reserve), for every arm and the control alike, at one instant.
