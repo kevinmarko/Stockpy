@@ -180,6 +180,13 @@ def _f(x: Any, default: float = 0.0) -> float:
 #:                             when the DTO is missing or flags data_unavailable,
 #:                             whose fail-closed "RECESSION" is not a measurement)
 #:   news_sentiment            rec.key_indicators["news_sentiment"]
+#:   price_source, price_as_of  rec.price_source ("live_quote" | "bar_close" | ...) and the
+#:                             bar's date for "bar_close"; INFORMATIONAL ONLY. The trader and the
+#:                             preflight size qty and set limit_price from a live Robinhood quote,
+#:                             never from this. (decision_price, buy_range and forecast_30d_pct
+#:                             are derived from the advisory's price, so for a "bar_close" rec they
+#:                             are bar-based: only the preflight's 3% drift veto reads
+#:                             decision_price.) Null on a source file written before these keys.
 CONTEXT_KEYS: Tuple[str, ...] = (
     "decision_price",
     "data_quality",
@@ -195,6 +202,8 @@ CONTEXT_KEYS: Tuple[str, ...] = (
     "sizing_binding_constraint",
     "regime",
     "news_sentiment",
+    "price_source",
+    "price_as_of",
 )
 
 _DATA_QUALITY_VALUES = ("OK", "STALE", "PARTIAL")
@@ -331,6 +340,8 @@ def build_decision_context(rec: Any, *, macro_dto: Any = None) -> Dict[str, Any]
         "sizing_binding_constraint": _opt_str(getattr(rec, "sizing_binding_constraint", None)),
         "regime": _regime(macro_dto),
         "news_sentiment": _opt_num(ki.get("news_sentiment")),
+        "price_source": _opt_str(getattr(rec, "price_source", None)),
+        "price_as_of": _opt_str(getattr(rec, "price_as_of", None)),
     }
     return _json_safe(ctx)
 

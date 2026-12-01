@@ -50,7 +50,9 @@
         "sector": null,
         "sizing_binding_constraint": null,
         "regime": "RISK ON",
-        "news_sentiment": null
+        "news_sentiment": null,
+        "price_source": null,
+        "price_as_of": null
       }
     },
     {
@@ -89,7 +91,9 @@
         "sector": null,
         "sizing_binding_constraint": null,
         "regime": "RISK ON",
-        "news_sentiment": null
+        "news_sentiment": null,
+        "price_source": null,
+        "price_as_of": null
       },
       "exit_kind": "full"
     },
@@ -129,7 +133,9 @@
         "sector": null,
         "sizing_binding_constraint": null,
         "regime": "RISK ON",
-        "news_sentiment": null
+        "news_sentiment": null,
+        "price_source": null,
+        "price_as_of": null
       }
     }
   ]
