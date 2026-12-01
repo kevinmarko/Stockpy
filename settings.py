@@ -1674,8 +1674,22 @@ class Settings(BaseSettings):
         ge=0,
         description=(
             "Cache TTL in seconds for the slow-moving FMP fundamentals endpoints "
-            "(profile, shares-float, dividends); default 24 h. 0 disables the "
-            "static cache (memory and disk): every call fetches from FMP."
+            "(profile, shares-float; dividends use FMP_DIVIDENDS_STATIC_TTL_SECONDS); "
+            "default 24 h. 0 disables the static cache (memory and disk) for all "
+            "three: every call fetches from FMP."
+        ),
+    )
+    FMP_DIVIDENDS_STATIC_TTL_SECONDS: int = Field(
+        default=604_800,
+        ge=0,
+        description=(
+            "FMP PR 3: cache TTL in seconds for the /dividends history in the "
+            "fundamentals static cache (memory + disk); default 7 days, with the "
+            "same per-symbol -50%..0 jitter. A dividend series changes at most "
+            "quarterly and feeds only the multi-year dividend-growth "
+            "fundamentals (data_engine.py::_dividends_for); the paper "
+            "corporate-actions step reads ex-dates itself, once per ET day, "
+            "outside this cache. 0 disables the cache for dividends only."
         ),
     )
     BETA_LOOKBACK_DAYS: int = Field(
@@ -2125,10 +2139,40 @@ class Settings(BaseSettings):
     FMP_EARNINGS_REFRESH_HOURS: int = Field(
         default=12,
         description=(
-            "Hours before a symbol's cached FMP earnings rows are re-fetched. "
+            "Hours before a symbol's cached FMP earnings rows are re-fetched "
+            "while a stored earnings date is within FMP_EARNINGS_NEAR_EVENT_DAYS "
+            "of today (FMP PR 3; other symbols use FMP_EARNINGS_STALE_HOURS). "
             "Shorter than the analyst cadence because a reported actual lands "
             "on a known day and is worth picking up the same session. Only "
             "consulted when FMP_EARNINGS_ENABLED is True."
+        ),
+    )
+    FMP_EARNINGS_NEAR_EVENT_DAYS: int = Field(
+        default=2,
+        ge=0,
+        le=30,
+        description=(
+            "FMP PR 3: a symbol whose stored next earnings date is within this "
+            "many days of today (either side) is re-fetched every "
+            "FMP_EARNINGS_REFRESH_HOURS, because the date can still move and the "
+            "reported actual lands after the report. Every other symbol is "
+            "re-fetched every FMP_EARNINGS_STALE_HOURS. Only consulted when "
+            "FMP_EARNINGS_ENABLED is True."
+        ),
+    )
+    FMP_EARNINGS_STALE_HOURS: int = Field(
+        default=48,
+        ge=1,
+        le=48,
+        description=(
+            "FMP PR 3: hours before a symbol with no earnings date near today "
+            "(FMP_EARNINGS_NEAR_EVENT_DAYS) has its FMP earnings rows re-fetched "
+            "(FMP can reschedule a date). Jittered per symbol to 0.75-1.0x. At "
+            "most 48: the paper earnings blackout and its rule-study arm read a "
+            "row last fetched more than 72 h ago as earnings_date_unavailable "
+            "(execution/paper_entry_rules.py::EARNINGS_MAX_FETCH_AGE_HOURS), so "
+            "a longer interval would withhold every BUY. Only consulted when "
+            "FMP_EARNINGS_ENABLED is True."
         ),
     )
     FMP_INSIDER_REFRESH_DAYS: int = Field(
@@ -2176,18 +2220,30 @@ class Settings(BaseSettings):
             "rows). Only consulted when FMP_NEWS_ENABLED is True."
         ),
     )
+    FMP_NEWS_INCREMENTAL_PAGE_LIMIT: int = Field(
+        default=20,
+        ge=1,
+        le=1000,
+        description=(
+            "FMP PR 3: articles per /news/stock page when the persisted news "
+            "store (data/fmp_news_store.py) already covers a symbol's window "
+            "and only the newest gap is fetched. Paging stops at a short page "
+            "or one that reaches an article already stored, so a quiet hour "
+            "costs one page of this size per symbol. Only consulted when "
+            "FMP_NEWS_ENABLED is True."
+        ),
+    )
     NEWS_HEADLINE_FULL_REFRESH_SECONDS: float = Field(
-        default=21600.0,
+        default=604800.0,
         ge=0.0,
         description=(
-            "How long signals/news_catalyst.py keeps a symbol's fetched FMP "
-            "headline window before refetching all of it. Each symbol's "
-            "interval is jittered deterministically to 0.5-1.0x this value "
-            "so the universe does not refresh in one cycle. Within it a "
-            "cycle fetches only the newest "
-            "pages until it reaches articles it already has, merges them "
-            "into the cached window and trims it to the lookback. 0 disables "
-            "the cache (every call is a full fetch)."
+            "Safety re-walk period of the persisted FMP news store "
+            "(data/fmp_news_store.py; default 7 days): after it, a symbol's "
+            "whole window is fetched again (FMP_NEWS_PAGE_LIMIT pages) to pick "
+            "up articles FMP indexed late or edited. Each symbol's interval is "
+            "jittered deterministically to 0.5-1.0x this value so the universe "
+            "does not re-walk in one cycle. Between re-walks a cycle fetches "
+            "only the newest gap. 0 makes every call a full walk."
         ),
     )
     FMP_ECON_INDICATORS: str = Field(
@@ -4338,16 +4394,11 @@ class Settings(BaseSettings):
             "_score_via_provider() -> signals.news_catalyst."
             "fetch_company_headlines() already calls the SAME data.fmp_client."
             "stock_news() endpoint FMP-first, per symbol, every cycle, whenever "
-            "FMP_NEWS_ENABLED+FMP_API_KEY are set -- adding 'fmp_news' here too "
-            "would fire a second /news/stock call per symbol per cycle for the "
-            "same headlines. This is a double-fetch, not a broader/different "
-            "data pull: FMPNewsSource.fetch() and _fetch_company_headlines_fmp() "
-            "both paginate the same stock_news(symbol, from_date, to_date, page, "
-            "limit) call with only a lookback-window difference (this composite "
-            "path's SENTIMENT_INGESTION_LOOKBACK_DAYS vs. the direct path's "
-            "NEWS_LOOKBACK_DAYS). Add it explicitly only if the direct FMP "
-            "headline path in news_catalyst.py is ever retired in favor of "
-            "this composite."
+            "FMP_NEWS_ENABLED+FMP_API_KEY are set. Since FMP PR 3 both read "
+            "one persisted per-symbol news store (data/fmp_news_store.py), so "
+            "adding 'fmp_news' no longer fires a second /news/stock call per "
+            "symbol per cycle (the two share one newest-gap fetch); it adds "
+            "the same headlines to the multi-source audit, not broader data."
         ),
     )
     SENTIMENT_COMMENT_SOURCES: str = Field(

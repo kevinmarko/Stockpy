@@ -395,11 +395,17 @@ class TestStaticEndpoints:
         self, provider, fmp_calls, clock, no_beta, monkeypatch
     ):
         monkeypatch.setattr(settings, "FUNDAMENTALS_STATIC_TTL_SECONDS", 86_400)
+        monkeypatch.setattr(settings, "FMP_DIVIDENDS_STATIC_TTL_SECONDS", 604_800)
         provider.get_fundamentals("AAPL")
         clock["now"] += md._jittered_ttl("AAPL", 86_400) + 1
         provider.get_fundamentals("AAPL")
-        for name in self.STATIC:
+        for name in ("profile", "shares_float"):
             assert fmp_calls["counts"][name] == 2, name
+        # FMP PR 3: dividends keep their own (weekly) TTL.
+        assert fmp_calls["counts"]["dividends"] == 1
+        clock["now"] += md._jittered_ttl("AAPL", 604_800)
+        provider.get_fundamentals("AAPL")
+        assert fmp_calls["counts"]["dividends"] == 2
 
     def test_static_served_from_disk_by_a_new_provider(
         self, provider, fmp_calls, clock, no_beta
@@ -501,6 +507,62 @@ class TestStaticEndpoints:
         fmp.get_fundamentals("AAPL")
         for name in self.STATIC:
             assert fmp_calls["counts"][name] == 2, name
+
+
+class TestDividendsStaticTtl:
+    """FMP PR 3: /dividends has its own static TTL
+    (FMP_DIVIDENDS_STATIC_TTL_SECONDS, default 7 days); profile and
+    shares-float keep FUNDAMENTALS_STATIC_TTL_SECONDS."""
+
+    def test_default_is_seven_days(self):
+        from settings import Settings
+
+        assert Settings.model_fields["FMP_DIVIDENDS_STATIC_TTL_SECONDS"].default == 604_800
+
+    def test_dividends_cached_past_the_general_ttl_until_their_own(
+        self, provider, fmp_calls, clock, no_beta, monkeypatch
+    ):
+        monkeypatch.setattr(settings, "FUNDAMENTALS_STATIC_TTL_SECONDS", 86_400)
+        monkeypatch.setattr(settings, "FMP_DIVIDENDS_STATIC_TTL_SECONDS", 604_800)
+        from data import fmp_client
+
+        provider._static_payload("AAPL", "dividends", fmp_client.dividends)
+        clock["now"] += 3 * 86_400  # past the 1-day TTL, inside 0.5 x 7 days
+        _, cached = provider._static_payload("AAPL", "dividends", fmp_client.dividends)
+        assert cached is True
+        assert fmp_calls["counts"]["dividends"] == 1
+        clock["now"] += md._jittered_ttl("AAPL", 604_800)
+        _, cached = provider._static_payload("AAPL", "dividends", fmp_client.dividends)
+        assert cached is False
+        assert fmp_calls["counts"]["dividends"] == 2
+
+    def test_disk_entry_honours_the_dividends_ttl_in_a_new_provider(
+        self, provider, fmp_calls, clock, no_beta, monkeypatch
+    ):
+        monkeypatch.setattr(settings, "FMP_DIVIDENDS_STATIC_TTL_SECONDS", 604_800)
+        provider.get_fundamentals("AAPL")
+        clock["now"] += 2 * 86_400
+        md.FMPProvider(api_key="test-key").get_fundamentals("AAPL")  # restart: disk
+        assert fmp_calls["counts"]["dividends"] == 1
+        assert fmp_calls["counts"]["profile"] == 2  # its 1-day TTL lapsed
+
+    def test_zero_dividends_ttl_disables_only_the_dividends_cache(
+        self, provider, fmp_calls, clock, no_beta, monkeypatch
+    ):
+        monkeypatch.setattr(settings, "FMP_DIVIDENDS_STATIC_TTL_SECONDS", 0)
+        provider.get_fundamentals("AAPL")
+        provider.get_fundamentals("AAPL")
+        assert fmp_calls["counts"]["dividends"] == 2
+        assert fmp_calls["counts"]["profile"] == 1
+
+    def test_zero_general_ttl_still_disables_dividends_too(
+        self, provider, fmp_calls, clock, no_beta, monkeypatch
+    ):
+        monkeypatch.setattr(settings, "FUNDAMENTALS_STATIC_TTL_SECONDS", 0)
+        monkeypatch.setattr(settings, "FMP_DIVIDENDS_STATIC_TTL_SECONDS", 604_800)
+        provider.get_fundamentals("AAPL")
+        provider.get_fundamentals("AAPL")
+        assert fmp_calls["counts"]["dividends"] == 2
 
 
 class TestStaticTtlSetting:

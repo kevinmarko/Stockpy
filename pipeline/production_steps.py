@@ -2923,6 +2923,51 @@ def _apply_fmp_analyst(dashboard_df: pd.DataFrame, deadline: Optional[float] = N
             dashboard_df[col] = float('nan')
 
 
+def _earnings_refetch_hours(store: Any, symbol: str, as_of: str, refresh_hours: float) -> float:
+    """How old (hours) ``symbol``'s stored FMP earnings rows may get before
+    :func:`_apply_fmp_earnings` fetches them again (FMP PR 3).
+
+    * A stored event date within ``FMP_EARNINGS_NEAR_EVENT_DAYS`` of ``as_of``
+      (either side): ``refresh_hours`` (``FMP_EARNINGS_REFRESH_HOURS``) -- the
+      date can still move, and the reported actual lands after the report.
+    * Otherwise ``FMP_EARNINGS_STALE_HOURS`` (FMP can reschedule a date) times
+      a fixed per-symbol factor in [0.75, 1.0], so a universe fetched in one
+      cycle does not come due in one cycle. Never longer than the setting,
+      which is capped at 48 h because the paper earnings blackout reads a row
+      older than 72 h as unavailable.
+
+    A failed read of the stored rows uses ``refresh_hours`` (the old cadence:
+    refetching more often is the safe side). Never raises."""
+    import zlib
+
+    try:
+        near_days = max(0, int(getattr(settings, "FMP_EARNINGS_NEAR_EVENT_DAYS", 2)))
+    except (TypeError, ValueError):
+        near_days = 2
+    try:
+        stale_hours = float(getattr(settings, "FMP_EARNINGS_STALE_HOURS", 48))
+    except (TypeError, ValueError):
+        stale_hours = 48.0
+    if not (stale_hours > 0.0):
+        stale_hours = refresh_hours
+    frac = zlib.crc32(str(symbol).upper().encode("utf-8")) / float(0xFFFFFFFF)
+    stale = stale_hours * (0.75 + 0.25 * frac)
+    try:
+        today = datetime.strptime(str(as_of)[:10], "%Y-%m-%d").date()
+        lower = (today - timedelta(days=near_days + 1)).isoformat()
+        rows = store.get_earnings_events(symbol, after=lower, limit=1)
+    except Exception:  # noqa: BLE001 - refetch on the old cadence
+        return float(refresh_hours)
+    if rows:
+        try:
+            event = datetime.strptime(str(rows[0].get("event_date"))[:10], "%Y-%m-%d").date()
+        except (TypeError, ValueError):
+            return float(refresh_hours)
+        if abs((event - today).days) <= near_days:
+            return float(min(refresh_hours, stale))
+    return float(stale)
+
+
 def _apply_fmp_earnings(dashboard_df: pd.DataFrame, deadline: Optional[float] = None) -> None:
     """Populate the FMP earnings columns.
 
@@ -3012,7 +3057,12 @@ def _apply_fmp_earnings(dashboard_df: pd.DataFrame, deadline: Optional[float] = 
             age_hours = (
                 _hours_since_fetched_at(latest_fetched_at) if latest_fetched_at else None
             )
-            fresh_enough = age_hours is not None and age_hours < refresh_hours
+            # FMP PR 3 refresh rule: near a stored event (the date can move and
+            # the actual lands after the report) every FMP_EARNINGS_REFRESH_HOURS,
+            # otherwise every FMP_EARNINGS_STALE_HOURS (jittered).
+            fresh_enough = age_hours is not None and 0.0 <= age_hours < _earnings_refetch_hours(
+                store, sym, as_of, refresh_hours,
+            )
 
             if not fresh_enough and not budget_exhausted:
                 rows = fetch_earnings_rows(sym, strict=True)

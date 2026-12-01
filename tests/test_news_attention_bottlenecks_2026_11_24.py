@@ -1,6 +1,6 @@
 """NewsCatalyst / Attention daemon bottleneck fixes (2026-11-24).
 
-- incremental FMP headline fetch (``signals.news_catalyst._fetch_company_headlines_fmp``)
+- incremental FMP headline fetch (moved to tests/test_fmp_news_store.py in FMP PR 3)
 - batched FinBERT cache read (``HistoricalStore.get_finbert_scores``)
 - pytrends overlay cooldowns (``data.attention_sources._fetch_pytrends_attention_score``)
 - Wikipedia 404 negative cache (``WikipediaPageviewsSource.fetch_daily_series``)
@@ -10,8 +10,7 @@ from __future__ import annotations
 
 import sys
 import types
-from datetime import date, datetime, timedelta, timezone
-from typing import Any, Dict, List
+from datetime import date
 from unittest.mock import MagicMock
 
 import pandas as pd
@@ -19,240 +18,19 @@ import pytest
 
 import data.attention_sources as attn
 import signals.news_catalyst as nc
-from data.fmp_client import FMPUnavailable, NEWS_TZ
 
 
 # ---------------------------------------------------------------------------
 # Incremental headline fetch
 # ---------------------------------------------------------------------------
-
-PAGE_LIMIT = 3
-
-
-def _article(i: int, base: datetime) -> Dict[str, Any]:
-    published = (base - timedelta(minutes=10 * i)).astimezone(NEWS_TZ)
-    return {
-        "title": f"Headline {i}",
-        "publishedDate": published.strftime("%Y-%m-%d %H:%M:%S"),
-        "url": f"https://example.test/a/{i}",
-        "site": "example",
-        "text": f"body {i}",
-    }
-
-
-class _FakeFeed:
-    """FMP stock_news stand-in: newest-first pages of ``PAGE_LIMIT``."""
-
-    def __init__(self, articles: List[Dict[str, Any]]):
-        self.articles = articles
-        self.calls: List[int] = []
-        self.fail_pages: set = set()
-
-    def __call__(self, symbol, *, from_date=None, to_date=None, page=0, limit=100):
-        self.calls.append(page)
-        if page in self.fail_pages:
-            raise FMPUnavailable("boom")
-        start = page * limit
-        return [dict(a) for a in self.articles[start:start + limit]]
-
-
-@pytest.fixture
-def headline_env(monkeypatch):
-    from settings import settings
-
-    nc.reset_headline_cache()
-    monkeypatch.setattr(settings, "FMP_NEWS_ENABLED", True)
-    monkeypatch.setattr(settings, "FMP_API_KEY", "test-key")
-    monkeypatch.setattr(settings, "FMP_NEWS_PAGE_LIMIT", PAGE_LIMIT)
-    monkeypatch.setattr(settings, "FMP_NEWS_MAX_PAGES", 10)
-    monkeypatch.setattr(settings, "NEWS_HEADLINE_FULL_REFRESH_SECONDS", 21600.0)
-    clock = {"t": 1000.0}
-    monkeypatch.setattr(nc, "_headline_now_monotonic", lambda: clock["t"])
-    base = datetime.now(timezone.utc).replace(microsecond=0, second=0)
-    feed = _FakeFeed([_article(i, base) for i in range(8)])  # 3 pages: 3, 3, 2
-    monkeypatch.setattr("data.fmp_client.stock_news", feed)
-    yield feed, clock, base
-    nc.reset_headline_cache()
-
-
-def _full_fetch_now(monkeypatch) -> List[Dict[str, Any]]:
-    from settings import settings
-
-    monkeypatch.setattr(settings, "NEWS_HEADLINE_FULL_REFRESH_SECONDS", 0.0)
-    try:
-        return nc._fetch_company_headlines_fmp("AAPL", 7)
-    finally:
-        monkeypatch.setattr(settings, "NEWS_HEADLINE_FULL_REFRESH_SECONDS", 21600.0)
-
-
-class TestIncrementalHeadlineFetch:
-    def test_stops_early_at_known_article_and_matches_full_fetch(self, headline_env, monkeypatch):
-        feed, clock, base = headline_env
-        first = nc._fetch_company_headlines_fmp("AAPL", 7)
-        assert feed.calls == [0, 1, 2]
-        assert len(first) == 8
-
-        # Two newer articles arrive at the top of the feed.
-        newer = [_article(-2, base), _article(-1, base)]
-        feed.articles = newer + feed.articles
-        feed.calls.clear()
-        clock["t"] += 3600.0
-
-        merged = nc._fetch_company_headlines_fmp("aapl", 7)
-        assert feed.calls == [0]  # page 0 holds a known article -> stop
-        assert [h["headline"] for h in merged[:2]] == ["Headline -2", "Headline -1"]
-
-        feed.calls.clear()
-        full = _full_fetch_now(monkeypatch)
-        assert merged == full
-
-    def test_mutating_the_result_does_not_touch_the_cache(self, headline_env):
-        feed, clock, _ = headline_env
-        out = nc._fetch_company_headlines_fmp("AAPL", 7)
-        out[0]["headline"] = "mutated"
-        clock["t"] += 60.0
-        again = nc._fetch_company_headlines_fmp("AAPL", 7)
-        assert again[0]["headline"] == "Headline 0"
-
-    def test_full_refresh_after_ttl(self, headline_env):
-        feed, clock, _ = headline_env
-        nc._fetch_company_headlines_fmp("AAPL", 7)
-        feed.calls.clear()
-        clock["t"] += 21600.0
-        nc._fetch_company_headlines_fmp("AAPL", 7)
-        assert feed.calls == [0, 1, 2]
-
-    def test_full_refresh_at_the_jittered_interval_not_before(self, headline_env):
-        feed, clock, _ = headline_env
-        refresh_after = nc._headline_full_refresh_seconds("AAPL", 21600.0)
-        nc._fetch_company_headlines_fmp("AAPL", 7)
-        feed.calls.clear()
-        clock["t"] += refresh_after - 1.0
-        nc._fetch_company_headlines_fmp("AAPL", 7)
-        assert feed.calls == [0]  # still incremental
-        feed.calls.clear()
-        clock["t"] += 1.0
-        nc._fetch_company_headlines_fmp("AAPL", 7)
-        assert feed.calls == [0, 1, 2]
-
-    def test_new_et_date_alone_does_not_force_a_full_refresh(self, headline_env, monkeypatch):
-        """The ET-date trigger fired for every symbol at once; it is gone.
-        Only the (jittered) TTL forces a full refetch."""
-        feed, clock, _ = headline_env
-        nc._fetch_company_headlines_fmp("AAPL", 7)
-        feed.calls.clear()
-        clock["t"] += 60.0
-        nc._fetch_company_headlines_fmp("AAPL", 7)
-        assert feed.calls == [0]
-
-    def test_partial_full_fetch_is_returned_but_not_cached(self, headline_env):
-        feed, clock, _ = headline_env
-        feed.fail_pages = {1}
-        partial = nc._fetch_company_headlines_fmp("AAPL", 7)
-        assert [h["headline"] for h in partial] == ["Headline 0", "Headline 1", "Headline 2"]
-        assert ("AAPL", 7) not in nc._HEADLINE_CACHE
-
-        feed.fail_pages = set()
-        feed.calls.clear()
-        clock["t"] += 60.0
-        full = nc._fetch_company_headlines_fmp("AAPL", 7)
-        assert feed.calls == [0, 1, 2]
-        assert len(full) == 8
-
-    def test_page0_failure_on_incremental_returns_cache_unchanged(self, headline_env):
-        feed, clock, _ = headline_env
-        first = nc._fetch_company_headlines_fmp("AAPL", 7)
-        feed.fail_pages = {0}
-        clock["t"] += 60.0
-        out = nc._fetch_company_headlines_fmp("AAPL", 7)
-        assert out == first
-
-    def test_unsorted_page_never_ends_the_fetch_early(self, headline_env):
-        feed, clock, base = headline_env
-        nc._fetch_company_headlines_fmp("AAPL", 7)
-        # Oldest-first ordering: page 0 contains known articles but ascends.
-        feed.articles = list(reversed(feed.articles))
-        feed.calls.clear()
-        clock["t"] += 60.0
-        nc._fetch_company_headlines_fmp("AAPL", 7)
-        assert feed.calls == [0, 1, 2]
-
-    def test_ttl_zero_disables_the_cache(self, headline_env, monkeypatch):
-        from settings import settings
-
-        feed, clock, _ = headline_env
-        monkeypatch.setattr(settings, "NEWS_HEADLINE_FULL_REFRESH_SECONDS", 0.0)
-        nc._fetch_company_headlines_fmp("AAPL", 7)
-        assert nc._HEADLINE_CACHE == {}
-
-    def test_fmp_disabled_caches_nothing(self, headline_env, monkeypatch):
-        from settings import settings
-
-        monkeypatch.setattr(settings, "FMP_NEWS_ENABLED", False)
-        assert nc._fetch_company_headlines_fmp("AAPL", 7) == []
-        assert nc._HEADLINE_CACHE == {}
-
-
-class TestHeadlineRefreshJitter:
-    def test_factor_is_deterministic_and_within_half_to_full_ttl(self):
-        symbols = [f"SYM{i}" for i in range(200)] + ["AAPL", "MSFT", "brk.b"]
-        for sym in symbols:
-            v = nc._headline_full_refresh_seconds(sym, 21600.0)
-            assert 10800.0 <= v <= 21600.0
-            assert v == nc._headline_full_refresh_seconds(sym.lower(), 21600.0)
-        # crc32 is stable across processes (unlike the salted hash()).
-        import zlib
-        expected = 21600.0 * (0.5 + 0.5 * zlib.crc32(b"AAPL") / float(0xFFFFFFFF))
-        assert nc._headline_full_refresh_seconds("AAPL", 21600.0) == expected
-
-    def test_intervals_are_spread_across_symbols(self):
-        values = {round(nc._headline_full_refresh_seconds(f"SYM{i}", 21600.0)) for i in range(50)}
-        assert len(values) > 40
-        assert max(values) - min(values) > 21600.0 * 0.3
-
-    def test_symbols_filled_together_refresh_at_different_times(self, headline_env):
-        feed, clock, _ = headline_env
-        a, b = "AAPL", "MSFT"
-        ra = nc._headline_full_refresh_seconds(a, 21600.0)
-        rb = nc._headline_full_refresh_seconds(b, 21600.0)
-        assert ra != rb
-        nc._fetch_company_headlines_fmp(a, 7)
-        nc._fetch_company_headlines_fmp(b, 7)
-        early, late = sorted([(ra, a), (rb, b)])
-        clock["t"] += early[0]
-        feed.calls.clear()
-        nc._fetch_company_headlines_fmp(early[1], 7)
-        assert feed.calls == [0, 1, 2]  # full refresh due
-        feed.calls.clear()
-        nc._fetch_company_headlines_fmp(late[1], 7)
-        assert feed.calls == [0]  # still inside its own interval
-
-
-class TestIncrementalWindowCap:
-    def test_incremental_equals_full_fetch_under_a_small_page_cap(
-        self, headline_env, monkeypatch,
-    ):
-        """With FMP_NEWS_MAX_PAGES x FMP_NEWS_PAGE_LIMIT = 6, a full fetch
-        returns the newest 6 articles. The incremental path must return the
-        same list after every cycle, never a growing union."""
-        from settings import settings
-
-        feed, clock, base = headline_env
-        monkeypatch.setattr(settings, "FMP_NEWS_MAX_PAGES", 2)
-        first = nc._fetch_company_headlines_fmp("AAPL", 7)
-        assert len(first) == 6
-        for cycle in range(1, 5):
-            # One newer article arrives at the top each cycle.
-            feed.articles = [_article(-cycle, base)] + feed.articles
-            clock["t"] += 600.0
-            feed.calls.clear()
-            incremental = nc._fetch_company_headlines_fmp("AAPL", 7)
-            assert feed.calls == [0]  # stayed incremental
-            full = _full_fetch_now(monkeypatch)
-            assert incremental == full
-            assert len(incremental) == 6
-            assert incremental[0]["headline"] == f"Headline {-cycle}"
-
+# The in-memory headline-window cache these tests pinned
+# (``_HEADLINE_CACHE``, ``_headline_full_refresh_seconds``) was replaced by the
+# persisted per-symbol news store in FMP PR 3. Its equivalents (stop at an
+# already-stored article, a partial walk records no coverage, a page-0 failure
+# serves what is stored, an unsorted page never ends the walk early, the
+# jittered weekly re-walk, re-walk 0 = full walk every call, FMP off = no
+# request, incremental window == full-fetch window) live in
+# tests/test_fmp_news_store.py.
 
 # ---------------------------------------------------------------------------
 # Batched FinBERT cache read

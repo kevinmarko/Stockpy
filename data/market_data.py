@@ -1172,6 +1172,14 @@ class FMPProvider(MarketDataProvider):
             base_ttl = int(settings.FUNDAMENTALS_STATIC_TTL_SECONDS)
         except (AttributeError, TypeError, ValueError):
             base_ttl = 0
+        if base_ttl > 0 and endpoint == "dividends":
+            # FMP PR 3: the dividend history changes at most quarterly, so it
+            # has its own (weekly) TTL; FUNDAMENTALS_STATIC_TTL_SECONDS=0 still
+            # turns the whole static cache off.
+            try:
+                base_ttl = int(settings.FMP_DIVIDENDS_STATIC_TTL_SECONDS)
+            except (AttributeError, TypeError, ValueError):
+                base_ttl = 0
         if base_ttl <= 0:
             # 0 (or an invalid value) disables the static cache: no memory or
             # disk read, no write -- every call fetches from FMP.
@@ -1703,7 +1711,8 @@ class FMPProvider(MarketDataProvider):
 
             quote = _safe(fmp_client.quote, symbol)
             # Slow-moving endpoints: cached for FUNDAMENTALS_STATIC_TTL_SECONDS
-            # (memory + disk) so a quote/TTM refresh does not refetch them.
+            # (dividends: FMP_DIVIDENDS_STATIC_TTL_SECONDS), memory + disk, so a
+            # quote/TTM refresh does not refetch them.
             profile, profile_cached = self._static_payload(symbol, "profile", fmp_client.profile)
             if profile_cached:
                 profile = self._refresh_cached_profile(profile, quote)
@@ -2123,7 +2132,8 @@ def _fund_disk_clear() -> None:
 # FMPProvider.get_fundamentals makes seven FMP calls per symbol. Three of them
 # change on a quarterly-or-slower clock (company profile, share counts,
 # dividend history) and are cached per (symbol, endpoint) for
-# FUNDAMENTALS_STATIC_TTL_SECONDS (default 24 h, same per-symbol jitter), in
+# FUNDAMENTALS_STATIC_TTL_SECONDS (default 24 h; dividends use
+# FMP_DIVIDENDS_STATIC_TTL_SECONDS, default 7 days; same per-symbol jitter), in
 # memory on the FMPProvider instance and here on disk (raw FMP JSON, one file
 # per symbol+endpoint under the fundamentals disk-cache dir's ``static/``
 # subdir, so the per-test redirect of ``_fund_disk_dir`` covers it). Quote and

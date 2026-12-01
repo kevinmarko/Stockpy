@@ -81,6 +81,7 @@ _OVERRIDE_DOMAINS: Dict[str, str] = {
     "FUNDAMENTALS_CACHE_TTL_SECONDS": "Market Data/DB",
     "FUNDAMENTALS_NEG_CACHE_TTL_SECONDS": "Market Data/DB",
     "FUNDAMENTALS_STATIC_TTL_SECONDS": "Market Data/DB",
+    "FMP_DIVIDENDS_STATIC_TTL_SECONDS": "Market Data/DB",
     "API_BAR_CACHE_TTL_SECONDS": "Market Data/DB",
     "MACRO_REFRESH_HOURS": "Market Data/DB",
     "BARS_BACKFILL_DAYS": "Market Data/DB",

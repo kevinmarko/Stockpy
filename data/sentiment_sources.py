@@ -327,13 +327,13 @@ class FMPNewsSource(SentimentSource):
     follower data) -- ``author_followers``/``account_age_days`` stay
     ``None``.
 
-    Paginates up to ``settings.FMP_NEWS_MAX_PAGES`` pages of
-    ``settings.FMP_NEWS_PAGE_LIMIT`` articles each, bounded by ``since`` on
-    the client side (FMP's own ``from``/``to`` params bound the window, but
-    a page may still straddle ``since`` at its tail, so each article is also
-    checked individually) and by ``deadline_exceeded()`` between pages so a
-    ``CompositeSentimentSource``-assigned wall-clock budget is respected
-    for a source that internally loops (same seam ``GDELTSource`` uses).
+    Articles come from the persisted per-symbol news store
+    (``data/fmp_news_store.py``) that the news catalyst signal shares: the
+    store pages ``/news/stock`` only for what can have changed (bounded by
+    ``FMP_NEWS_MAX_PAGES``), checking ``deadline_exceeded()`` before every
+    page so a ``CompositeSentimentSource``-assigned wall-clock budget is
+    respected (same seam ``GDELTSource`` uses), and each article is checked
+    against ``[since, until]`` individually.
     Scoring goes through the batched ``score_headlines()`` path (one FinBERT
     forward pass for the whole page, not one call per headline), matching
     ``NewsCatalystSignal.pre_compute()``'s convention.
@@ -355,15 +355,21 @@ class FMPNewsSource(SentimentSource):
         self, symbol: str, since: datetime, until: datetime,
     ) -> Tuple[List[SentimentDocument], Optional[datetime]]:
         """Articles published in ``[since, until]`` plus fetch coverage (see
-        ``SentimentSource.fetch_range``).
+        ``SentimentSource.fetch_range``), served from the persisted per-symbol
+        news store (``data/fmp_news_store.py``, FMP PR 3) that the news
+        catalyst signal shares.
 
-        Pages run newest-first. Pagination that ends on its own (a short or
-        empty page) covers the whole range and reports ``since``; that
-        includes the part older than ``NEWS_LOOKBACK_DAYS``, which this plan
-        does not serve, so there is nothing more to fetch there (GDELT's
-        floor rule). A run cut by the deadline, the page cap or an FMP error
-        reports the oldest ``publishedDate`` it reached; a failure on the
-        first page, or no FMP key, reports ``None`` (nothing claimed).
+        The store first fetches only what can have changed since its stored
+        coverage (one small newest-gap page once the window is stored, or
+        nothing at all when the news catalyst fetched the symbol this cycle),
+        so the composite's 24 h re-ask overlap costs nothing on the network.
+        The reported coverage is the store's: its complete interval when that
+        is current (``since`` itself when it reaches ``since``, as a complete
+        walk did before), the part a walk cut by the deadline, the page cap or
+        an FMP error reached, or ``None`` when nothing completed (FMP
+        unavailable with nothing stored, no FMP key). The part older than
+        ``NEWS_LOOKBACK_DAYS`` is not served on this plan and counts as
+        covered (GDELT's floor rule).
         """
         try:
             from settings import settings as _settings
@@ -373,15 +379,13 @@ class FMPNewsSource(SentimentSource):
             if not getattr(_settings, "FMP_API_KEY", None):
                 return [], None
 
-            from data.fmp_client import FMPUnavailable, parse_news_published_date, stock_news
+            from data.fmp_news_store import get_news_store
             from signals.news_catalyst import (
                 _distribution_to_signed,
                 _get_finbert_pipeline,
                 score_headlines,
             )
 
-            page_limit = int(getattr(_settings, "FMP_NEWS_PAGE_LIMIT", 100) or 100)
-            max_pages = int(getattr(_settings, "FMP_NEWS_MAX_PAGES", 10) or 10)
             now = datetime.now(timezone.utc)
             until = min(until, now)
             # Never ask further back than the headline signal's own window
@@ -395,63 +399,36 @@ class FMPNewsSource(SentimentSource):
                 since = max(since, now - timedelta(days=news_days))
             if since > until:
                 return [], requested_since
-            from_date = since.astimezone(timezone.utc).date().isoformat()
-            to_date = until.astimezone(timezone.utc).date().isoformat()
 
-            raw_articles: List[Dict[str, Any]] = []
-            complete = False
-            pages_ok = 0
-            for page in range(max_pages):
-                if self.deadline_exceeded():
-                    break
-                try:
-                    batch = stock_news(
-                        symbol,
-                        from_date=from_date,
-                        to_date=to_date,
-                        page=page,
-                        limit=page_limit,
-                    )
-                except FMPUnavailable as exc:
-                    logger.info("FMPNewsSource.fetch(%s) unavailable: %s", symbol, exc)
-                    break
-                if not isinstance(batch, list):
-                    break
-                pages_ok += 1
-                if not batch:
-                    complete = True
-                    break
-                raw_articles.extend(batch)
-                if len(batch) < page_limit:
-                    complete = True  # short page -- no more to fetch
-                    break
-
-            dated = [
-                (article, parse_news_published_date(str(article.get("publishedDate", ""))))
-                for article in raw_articles
-            ]
-            if complete:
-                reached: Optional[datetime] = requested_since
-            elif pages_ok == 0:
-                reached = None
+            window = get_news_store().ensure_fresh(
+                symbol, since, now=now, deadline_exceeded=self.deadline_exceeded,
+            )
+            if window.reached is None:
+                reached: Optional[datetime] = None
+            elif window.reached <= since:
+                reached = requested_since
             else:
-                stamps = [d for _, d in dated if d is not None]
-                # Oldest article reached, never claimed below the window.
-                reached = min(max(min(stamps), since), until) if stamps else None
+                reached = min(window.reached, until)
 
-            if not raw_articles:
+            until_ts = until.timestamp()
+            articles = [
+                a for a in window.articles
+                if isinstance(a.get("datetime"), (int, float)) and a["datetime"] <= until_ts
+            ]
+            if not articles:
                 return [], reached
 
             pipeline = _get_finbert_pipeline() if _settings.FINBERT_ENABLED else None
-            headlines = [str(a.get("title", "")) for a in raw_articles]
+            headlines = [str(a.get("headline", "")) for a in articles]
             scored = score_headlines(headlines, pipeline=pipeline)
 
             docs: List[SentimentDocument] = []
-            for (article, as_of), dist in zip(dated, scored):
-                title = str(article.get("title", ""))
+            for article, dist in zip(articles, scored):
+                title = str(article.get("headline", ""))
                 if not title:
                     continue
-                if as_of is None or as_of < since:
+                as_of = datetime.fromtimestamp(float(article["datetime"]), tz=timezone.utc)
+                if as_of < since:
                     continue
                 score = max(-1.0, min(1.0, _distribution_to_signed(dist)))
                 docs.append(SentimentDocument(

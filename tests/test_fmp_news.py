@@ -68,7 +68,9 @@ def _article(
         "site": "globenewswire.com",
         "title": title,
         "text": "body text",
-        "url": "https://example.test/article",
+        # One url per article: the FMP news store (FMP PR 3) dedupes by
+        # (url, publish time), as real FMP articles never share both.
+        "url": f"https://example.test/article/{title}",
     }
     base.update(overrides)
     return base

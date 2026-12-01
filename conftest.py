@@ -655,7 +655,6 @@ def _reset_network_source_caches_in_tests():
             ("data.attention_sources", "reset_attention_caches"),
             ("data.sentiment_sources", "reset_yahoo_rss_limiter"),
             ("signals.news_catalyst", "reset_earnings_rows_cache"),
-            ("signals.news_catalyst", "reset_headline_cache"),
             ("data.sentiment_sources", "reset_sector_heat_cache"),
             ("shared.api_bar_cache", "reset_api_bar_cache"),
             ("pilots.observability", "reset_observability_summary_cache"),
@@ -1288,6 +1287,19 @@ def _isolate_fmp_usage_in_tests(monkeypatch: pytest.MonkeyPatch, tmp_path) -> No
     _fu.reset_state()
 
 
+@pytest.fixture(autouse=True)
+def _isolate_fmp_news_store_in_tests(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+    """Point the persisted FMP news store (``data/fmp_news_store.py``, default
+    ``LOCAL_DATA_ROOT/fmp_news/news.db``) at a per-test dir. Both news
+    consumers (the news catalyst signal and ``FMPNewsSource``) write it on
+    every fetch, so without this a test's fake articles and coverage would
+    reach the operator's real store -- and one test's stored coverage would
+    make the next test's fetch "warm" (no request)."""
+    import data.fmp_news_store as _fns
+
+    monkeypatch.setattr(_fns, "_root_override", tmp_path / "isolated_fmp_news")
+
+
 @pytest.fixture(scope="session", autouse=True)
 def _session_baseline_store_isolation(tmp_path_factory) -> Any:
     """Session-wide baseline for the redirects the LOCAL_DATA_ROOT env var
@@ -1361,6 +1373,10 @@ def _session_baseline_store_isolation(tmp_path_factory) -> Any:
     import data.eod_bar_store as _ebs
     _session_eod_url = f"sqlite:///{base / 'session_fmp_eod_bars.db'}"
     mp.setattr(_ebs, "_resolve_store_url", lambda: (_session_eod_url, None))
+    # The FMP news store (a module-scoped cycle fixture runs the news catalyst
+    # before the per-test redirect).
+    import data.fmp_news_store as _fns
+    mp.setattr(_fns, "_root_override", base / "session_fmp_news")
     try:
         yield
     finally:
