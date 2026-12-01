@@ -60,6 +60,16 @@ class MarketDataError(Exception):
     """
 
 
+class EmptyBarsPayload(MarketDataError):
+    """FMP answered a daily-bars request with a literal empty list (``[]``):
+    a definite "no data for this symbol and window", not an outage and not a
+    malformed payload (a non-empty payload that does not parse raises a plain
+    :class:`MarketDataError`). ``CompositeProvider``'s bars chain reads it as
+    the ``no_data`` primary skip, the one cause besides a latched
+    out-of-plan value whose fallback frame ``price_bars`` may store (PR 1b).
+    """
+
+
 # ---------------------------------------------------------------------------
 # Quote dataclass
 # ---------------------------------------------------------------------------
@@ -1381,6 +1391,13 @@ class FMPProvider(MarketDataProvider):
                     from_date=from_date.isoformat(),
                     to_date=to_date.isoformat(),
                 )
+                if isinstance(payload, list) and not payload:
+                    # Only a literal [] is "no data"; anything else that does
+                    # not parse is malformed (a plain MarketDataError below).
+                    raise EmptyBarsPayload(
+                        f"FMP returned an empty EOD bars list for {symbol} "
+                        f"(variant={variant!r}, {from_date}..{to_date})"
+                    )
                 df = _fmp_bars_payload_to_df(payload)
                 if df is None or df.empty:
                     raise MarketDataError(
@@ -2786,11 +2803,43 @@ class CompositeProvider(MarketDataProvider):
         returned unchanged -- the store keeps reporting it as stale, since
         a frozen frame can also be a genuine halt. With the fallback tail
         disabled, or for intraday intervals, nothing here changes.
+
+        **Primary and skip stamps (PR 1b).** Every frame returned here also
+        carries ``attrs[BARS_PRIMARY_ATTR]`` (the primary's ``SOURCE``,
+        ``"fmp"``), and a frame a fallback served carries
+        ``attrs[PRIMARY_SKIP_ATTR]``: why FMP was passed over
+        (:func:`_primary_bars_skip_reason`: ``no_data``, ``value_refused``,
+        ``outage``, ``error``; ``frozen`` for a substitute).
+        ``HistoricalStore`` stores a non-primary frame only for ``no_data``
+        (a literal ``[]``) or ``value_refused`` (a ``dead_param_value``
+        skip); any other is served and never stored.
         """
-        chain: List[MarketDataProvider] = [self._quote_provider]
+        from data.historical_store import (
+            BARS_PRIMARY_ATTR,
+            PRIMARY_SKIP_ATTR,
+            SUBSTITUTED_BARS_ATTR,
+        )
+
+        primary = self._quote_provider
+        chain: List[MarketDataProvider] = [primary]
         tail = self._build_fmp_fallback_tail()
         chain.extend(tail)
         check_primary_staleness = bool(tail) and interval == "1d"
+        primary_source = str(getattr(primary, "SOURCE", type(primary).__name__.lower()))
+        # Why the chain moved past the primary (PR 1b): stamped on a frame a
+        # fallback serves, so the bar store can tell "FMP has no data for this
+        # symbol" (storable) from an outage or an error (served, never stored).
+        primary_skip: Optional[str] = None
+
+        def _stamp(frame: pd.DataFrame, served_by: MarketDataProvider) -> None:
+            _stamp_bars_source(frame, served_by)
+            if not isinstance(frame, pd.DataFrame):
+                return
+            frame.attrs[BARS_PRIMARY_ATTR] = primary_source
+            if served_by is primary:
+                frame.attrs.pop(PRIMARY_SKIP_ATTR, None)
+            else:
+                frame.attrs[PRIMARY_SKIP_ATTR] = primary_skip or "error"
 
         last_exc: Optional[BaseException] = None
         # (bars, provider, source, last bar day) of a primary frame judged
@@ -2804,6 +2853,8 @@ class CompositeProvider(MarketDataProvider):
                 )
             except Exception as exc:  # defense-in-depth; providers already dead-letter internally
                 last_exc = exc
+                if provider is primary:
+                    primary_skip = _primary_bars_skip_reason(exc)
                 logger.warning(
                     "CompositeProvider: bars provider %s raised for %s (%s); "
                     "trying next in chain.",
@@ -2811,7 +2862,7 @@ class CompositeProvider(MarketDataProvider):
                 )
                 continue
 
-            if check_primary_staleness and provider is self._quote_provider:
+            if check_primary_staleness and provider is primary:
                 last_day, missing = _primary_bars_staleness(bars)
                 if (
                     last_day is not None and missing is not None
@@ -2826,6 +2877,7 @@ class CompositeProvider(MarketDataProvider):
                         _PRIMARY_BARS_STALE_SESSIONS,
                     )
                     stale_primary = (bars, provider, source, last_day)
+                    primary_skip = "frozen"
                     continue
 
             if stale_primary is not None:
@@ -2846,10 +2898,8 @@ class CompositeProvider(MarketDataProvider):
                 # stored, so a mismatch cannot reach price_bars; that check is
                 # deferred to the PR that persists substitutes (after the
                 # 30/30 feature-freeze gate).
-                from data.historical_store import SUBSTITUTED_BARS_ATTR
-
                 _bump_provider_serve_count("bars", source)
-                _stamp_bars_source(bars, provider)
+                _stamp(bars, provider)
                 bars.attrs[SUBSTITUTED_BARS_ATTR] = {
                     "primary_source": p_source,
                     "primary_last_bar_date": p_last.strftime("%Y-%m-%d"),
@@ -2875,7 +2925,7 @@ class CompositeProvider(MarketDataProvider):
                 return bars
 
             _bump_provider_serve_count("bars", source)
-            _stamp_bars_source(bars, provider)
+            _stamp(bars, provider)
             return bars
 
         if stale_primary is not None:
@@ -2890,7 +2940,7 @@ class CompositeProvider(MarketDataProvider):
                 source,
             )
             _bump_provider_serve_count("bars", source)
-            _stamp_bars_source(bars, provider)
+            _stamp(bars, provider)
             return bars
 
         raise MarketDataError(
@@ -3296,6 +3346,47 @@ def _bump_provider_serve_count(kind: str, source: str) -> None:
     with _provider_serve_counts_lock:
         key = (kind, source)
         _PROVIDER_SERVE_COUNTS[key] = _PROVIDER_SERVE_COUNTS.get(key, 0) + 1
+
+
+def _primary_bars_skip_reason(exc: BaseException) -> str:
+    """Why the FMP bars chain moved past its primary, from the primary's
+    exception (``data.historical_store.PRIMARY_SKIP_ATTR``; PR 1b).
+
+    * ``no_data``: FMP answered a literal empty list (:class:`EmptyBarsPayload`).
+    * ``value_refused``: the request was skipped because its symbol is latched
+      as outside the plan (``FMPRequestSkipped`` with cause
+      ``dead_param_value``, e.g. ``^VIX``), anywhere in the exception chain.
+    * ``outage``: ``fmp_client.is_outage`` (rate limit, quota, 5xx,
+      transport, an open cooldown).
+    * ``error``: anything else, including a malformed payload, a rejected key
+      and a first-time value refusal that is not latched yet.
+
+    Only ``no_data`` and ``value_refused`` let the bar store keep the
+    fallback's rows. Never raises (an unreadable exception is ``error``).
+    """
+    try:
+        if isinstance(exc, EmptyBarsPayload):
+            return "no_data"
+        from data import fmp_client
+
+        chain: List[BaseException] = []
+        seen: set = set()
+        cur: Optional[BaseException] = exc
+        while cur is not None and id(cur) not in seen and len(chain) < 8:
+            seen.add(id(cur))
+            chain.append(cur)
+            cur = cur.__cause__  # explicit `raise ... from` links only
+        for err in chain:
+            if (
+                isinstance(err, fmp_client.FMPRequestSkipped)
+                and getattr(err, "cause", None) == "dead_param_value"
+            ):
+                return "value_refused"
+        if any(fmp_client.is_outage(err) for err in chain):
+            return "outage"
+    except Exception as classify_exc:  # noqa: BLE001 - unknown cause: never storable
+        logger.debug("_primary_bars_skip_reason: could not classify %r (%s).", exc, classify_exc)
+    return "error"
 
 
 def _stamp_bars_source(bars: Any, provider: Any) -> None:
