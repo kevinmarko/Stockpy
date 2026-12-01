@@ -1379,6 +1379,14 @@ def _session_baseline_store_isolation(tmp_path_factory) -> Any:
     import execution.paper_sleeves_ledger as _psl
     _session_sleeves_url = f"sqlite:///{base / 'session_paper_sleeves.db'}"
     mp.setattr(_psl, "resolve_paper_sleeves_database_url", lambda: (_session_sleeves_url, None))
+    # The paper-sleeves switch date ships set (2026-12-07). Most of the suite
+    # pins sleeve orders on the main account, and a clock past that date would
+    # route them to the sleeves ledger (and write the sticky switch marker), so
+    # the baseline is "not switched". Session-scoped, so module/session
+    # fixtures that run a cycle see it too; a test of the switch sets the date
+    # itself. The shipped default is pinned by tests/test_paper_sleeves_ledger.py.
+    from settings import settings as _settings_for_switch
+    mp.setattr(_settings_for_switch, "PAPER_SLEEVES_LEDGER_SWITCH_DATE", None)
     # The FMP byte ledger (a module-scoped fixture that drives _fmp_get runs
     # before the per-test redirect).
     import data.fmp_usage as _fu

@@ -63,12 +63,25 @@ differ in one exit rule only. `scripts/rule_study_report.py` reads it.
   `PAPER_PIPELINE_TIME_STOP_SESSIONS=20`.
 
 **(c) Paper-capital rule arms (used by S3).** A copy of main_pipeline with
-one rule changed, trading in the paper account under strategy id
+one rule changed, trading in the paper account (from 2026-12-07 on the separate
+paper-sleeves ledger, see below) under strategy id
 `rulearm/<study>/<arm>`, tagged with `experiment_arm`. The ids and the
 isolation from the track record and Kelly are in `execution/rule_arm_ids.py`;
 the runner is `execution/rule_arm_sleeves.py` (`RuleArmSleeveStep`), which
 trades S3's entry-rule arms. Use it only for entry or sizing rules where the
 shadow ledger cannot answer and an arm's book genuinely differs.
+
+**Paper sleeves trade their own ledger from 2026-12-07.** From the ET session of
+`PAPER_SLEEVES_LEDGER_SWITCH_DATE` the forward-test, module (M1) and rule-arm (S3)
+sleeves open new positions on the paper-sleeves ledger
+(`execution/paper_sleeves_ledger.py`, $1,000,000); positions already on the main
+account wind down there (the forward tests close theirs at the switch and reopen
+on the sleeves ledger). The switch instant is the sticky marker's `switched_at_utc`
+(`scripts/paper_sleeves_ledger.py --status`). Sleeve reads pool both ledgers, rows
+tagged by ledger and ordered `(exit_ts, ledger, trade_id)`, main first on a tie; an
+unreadable sleeves ledger after the switch makes the read unavailable. Dated notes:
+`m1_module_sleeves.md` (2026-12-01) and `s3_entry_rules.md` amendment 9. A later
+sleeve study starts on the sleeves ledger.
 
 **Showing up in the UI needs no extra step (2026-11-27).** A study registered in `execution/rule_studies.py::RULE_STUDIES` gets its shadow arms and, for an entry study, its rule-arm sleeves listed on the Experiments screen at once (0 closed until they trade); a new signal module's sleeve appears once the module-sleeve step has planned it; any other paper strategy id appears under "Other strategies" as soon as it trades; lab arms appear from the lab ledger, one block per group. `tests/test_pilots_experiments.py` and `webapp/src/screens/Experiments.test.tsx` guard it.
 

@@ -82,7 +82,9 @@ MODULE_TARGETS_DIRNAME = "module_sleeves"
 MODULE_TARGETS_FILENAME = "module_sleeve_targets.json"
 STATUSES = ("collecting", "ready", "decided", "adopted", "rolled_back", "control",
             "not_started", "unavailable")
-LEDGERS = ("main", "lab", "shadow")
+#: A row's ledger. "sleeves" / "main+sleeves": a paper sleeve's rows after the
+#: paper-sleeves switch (new trades on the sleeves ledger, legacy ones on main).
+LEDGERS = ("main", "lab", "shadow", "sleeves", "main+sleeves")
 N_UNITS = ("trades", "entries", "days", "legs")
 
 PIPELINE_ID = "main_pipeline"
@@ -267,6 +269,13 @@ def _load_forward_tests(db_url: Optional[str]) -> Dict[str, Any]:
         return forward_test_rows(store=store)
     finally:
         _release(store)
+
+
+def _load_sleeves_ledger(now: Optional[datetime]) -> Dict[str, Any]:
+    """The paper-sleeves ledger's switch state (database-only status)."""
+    from execution.paper_sleeves_ledger import sleeves_status
+
+    return sleeves_status(now)
 
 
 def _load_rule_studies() -> Dict[str, Any]:
@@ -506,6 +515,10 @@ def _blank_row(sleeve_id: str, family: str, group: Optional[str], ledger: str) -
         # M1's read is not frozen, withheld trip counts, M1 trips and the frozen verdict.
         "basis": None, "as_of_cutoff": None, "n_withheld": None,
         "m1_trips": None, "m1_verdict": None, "m1_verdict_reason": None,
+        # Paper sleeves (forward tests, module sleeves, rule arms): their
+        # positions still open on the main account after the paper-sleeves
+        # switch (a legacy tail winding down there); null elsewhere.
+        "legacy_open_on_main": None,
     }
 
 
@@ -1014,7 +1027,8 @@ def _apply_lab_registry(row: Dict[str, Any], p: Mapping[str, Any], today: Any, t
 
 
 def _ledgers(po_err: Optional[str], lab: Optional[Mapping[str, Any]], lab_err: Optional[str],
-             rs: Optional[Mapping[str, Any]], rs_err: Optional[str]) -> Dict[str, Any]:
+             rs: Optional[Mapping[str, Any]], rs_err: Optional[str],
+             sleeves: Optional[Mapping[str, Any]] = None, sleeves_err: Optional[str] = None) -> Dict[str, Any]:
     main = {"available": po_err is None, "reason": po_err}
     if lab is None:
         lab_block: Dict[str, Any] = {"available": False, "reason": lab_err or "lab ledger unavailable",
@@ -1030,7 +1044,43 @@ def _ledgers(po_err: Optional[str], lab: Optional[Mapping[str, Any]], lab_err: O
                      "arm_cash": _fin(st.get("arm_cash"))}
     shadow_err = rs_err or ((rs or {}).get("error") if rs is not None else "rule studies unavailable")
     shadow = {"available": shadow_err is None, "reason": shadow_err}
-    return {"main": main, "lab": lab_block, "shadow": shadow}
+    return {"main": main, "lab": lab_block, "shadow": shadow, "sleeves": _sleeves_block(sleeves, sleeves_err)}
+
+
+#: Sleeve families whose rows can span the main and paper-sleeves ledgers.
+_SLEEVE_FAMILIES = ("module_sleeve", "forward_test", "rule_arm")
+
+
+def _sleeves_block(st: Optional[Mapping[str, Any]], err: Optional[str]) -> Dict[str, Any]:
+    """The paper-sleeves ledger (``execution/paper_sleeves_ledger.py``): switch
+    date, the switch marker's instant once recorded (the honest switch time)
+    and availability. Database-only status; no equity (aggregate only)."""
+    if st is None:
+        return {"available": False, "reason": err or "paper-sleeves ledger status unavailable",
+                "switch_date": None, "switched": None, "switched_at_utc": None}
+    marker = st.get("switch_marker") if isinstance(st.get("switch_marker"), Mapping) else None
+    return {"available": bool(st.get("available")), "reason": st.get("reason"),
+            "switch_date": st.get("switch_date"),
+            "switched": bool(marker) if st.get("entries_moved") is not None or marker else None,
+            "switched_at_utc": (marker or {}).get("switched_at_utc")}
+
+
+def _tag_sleeve_ledgers(rows: List[Dict[str, Any]], by_sid: Mapping[str, Mapping[str, Any]]) -> None:
+    """Each sleeve row's ``ledger`` ("main", "sleeves" or "main+sleeves", from
+    the ledgers its paper rows are on) and ``legacy_open_on_main`` (its
+    positions still open on main while it also has rows on the sleeves
+    ledger). Rows with no paper rows keep "main"."""
+    for row in rows:
+        if row.get("family") not in _SLEEVE_FAMILIES:
+            continue
+        st = by_sid.get(str(row.get("sleeve_id")))
+        ledgers = [str(x) for x in (st or {}).get("ledgers") or []] if st else []
+        if not ledgers:
+            continue
+        row["ledger"] = "+".join(ledgers)
+        if "sleeves" in ledgers:
+            n = (st or {}).get("n_open_main")
+            row["legacy_open_on_main"] = int(n) if isinstance(n, int) and not isinstance(n, bool) else None
 
 
 def _track_record(freeze: Optional[Mapping[str, Any]], freeze_err: Optional[str]) -> Dict[str, Any]:
@@ -1104,6 +1154,10 @@ def build_experiments(payloads: Mapping[str, Any], errors: Mapping[str, Optional
             logger.warning("experiments: %s rows failed: %s", family, exc)
             family_errors[family] = _err(exc)
     rows.sort(key=lambda r: (_FAMILY_ORDER.get(r["family"], 99), r["sleeve_id"]))
+    try:
+        _tag_sleeve_ledgers(rows, by_sid)
+    except Exception as exc:  # noqa: BLE001 -- the rows keep "main"
+        logger.warning("experiments: sleeve ledger tags failed: %s", exc)
 
     sources = {name: _source(errors.get(name) is None and payloads.get(name) is not None, errors.get(name))
                for name in ("paper_outcomes", "readiness", "forward_tests", "rule_studies", "promotions", "lab",
@@ -1126,7 +1180,8 @@ def build_experiments(payloads: Mapping[str, Any], errors: Mapping[str, Optional
         "generated_at": now.astimezone(timezone.utc).isoformat(),
         "basis_note": BASIS_NOTE,
         "track_record": _track_record(freeze, freeze_err),
-        "ledgers": _ledgers(po_err, lab, lab_err, rs, rs_err),
+        "ledgers": _ledgers(po_err, lab, lab_err, rs, rs_err, payloads.get("sleeves_ledger"),
+                            errors.get("sleeves_ledger")),
         "families": _families(rows),
         "rows": rows,
         "sources": sources,
@@ -1142,7 +1197,8 @@ def _empty(reason: str, now: Optional[datetime] = None) -> Dict[str, Any]:
         "ledgers": {"main": {"available": False, "reason": reason},
                     "lab": {"available": False, "reason": reason, "started": None, "start_date": None,
                             "arm_cash": None},
-                    "shadow": {"available": False, "reason": reason}},
+                    "shadow": {"available": False, "reason": reason},
+                    "sleeves": _sleeves_block(None, reason)},
         "families": _families([]),
         "rows": [],
         "sources": {},
@@ -1167,6 +1223,7 @@ def compute_experiments(*, db_url: Optional[str] = None, now: Optional[datetime]
             "rule_arm_registry": _load_rule_arm_registry,
             "lab_registry": _load_lab_registry,
             "m1": lambda: _load_m1(db_url, now),
+            "sleeves_ledger": lambda: _load_sleeves_ledger(now),
         }
         payloads: Dict[str, Any] = {}
         errors: Dict[str, Optional[str]] = {}
@@ -1219,6 +1276,13 @@ def _closed_rows(engine: Any, sid: str) -> Tuple[List[Dict[str, Any]], bool]:
                 if r.get("trade_id") in unverified:
                     r["unverified_reason"] = unverified[r["trade_id"]]
         return rows, True
+
+
+def _num_or_str(v: Any) -> Tuple[int, Any]:
+    try:
+        return (0, float(v))
+    except (TypeError, ValueError):
+        return (1, str(v))
 
 
 def _has_any_rows(engine: Any, sid: str) -> bool:
@@ -1501,8 +1565,31 @@ def _detail(sleeve_id: Any, db_url: Optional[str]) -> Dict[str, Any]:
 
             store = PaperAccountStore(_main_db_url(db_url), readonly=True, shared_engine=True)
         engine = store.engine
+        # A paper sleeve's history spans both ledgers from the paper-sleeves
+        # switch: its closed trades (and the control's) are pooled from the
+        # sleeves ledger too. Partial fills and impact stay main-only here
+        # (disclosed in ``reason``).
+        s_engine = None
+        if family in _SLEEVE_FAMILIES and (db_url is None or _main_db_url(db_url) == _main_db_url(None)):
+            from execution.paper_sleeves_ledger import sleeves_reader_store
 
-        known = sid == PIPELINE_ID or _has_any_rows(engine, sid)
+            s_store = sleeves_reader_store(main_engine=engine)
+            s_engine = getattr(s_store, "engine", None)
+
+        def _closed(sid_: str) -> Tuple[List[Dict[str, Any]], bool]:
+            rows_, has_ = _closed_rows(engine, sid_)
+            if s_engine is None:
+                return rows_, has_
+            s_rows, s_has = _closed_rows(s_engine, sid_)
+            if not s_rows:
+                return rows_, has_ or s_has
+            pooled = [dict(r, ledger="main") for r in rows_] + [dict(r, ledger="sleeves") for r in s_rows]
+            pooled.sort(key=lambda r: (str(r.get("exit_ts") or ""), 0 if r["ledger"] == "main" else 1,
+                                       _num_or_str(r.get("trade_id"))))
+            return pooled, True
+
+        known = sid == PIPELINE_ID or _has_any_rows(engine, sid) or (
+            s_engine is not None and _has_any_rows(s_engine, sid))
         if not known and family == "forward_test":
             known = True  # a registered sleeve (family_of checked the registry): a real empty history
         if not known:
@@ -1519,7 +1606,7 @@ def _detail(sleeve_id: Any, db_url: Optional[str]) -> Dict[str, Any]:
             out["partial_fills"] = _partial_fills(engine, sid)
             out["impact"] = _impact(engine, sid)  # execution cost, not an outcome (like partial fills)
             return out
-        rows, has_table = _closed_rows(engine, sid)
+        rows, has_table = _closed(sid)
         blind = _m1_detail_blinding(family)
         withheld_closes = 0
         if blind is not None and blind.get("blinded"):
@@ -1560,12 +1647,15 @@ def _detail(sleeve_id: Any, db_url: Optional[str]) -> Dict[str, Any]:
         if blind is not None and blind.get("blinded"):
             notes.append(f"{withheld_closes} close(s) entered after {blind.get('as_of_cutoff')} withheld until "
                          "M1's read is frozen (M1's sample); trades and curves cover already-seen trips only")
+        if any(r.get("ledger") == "sleeves" for r in rows):
+            notes.append("trades and curves pool the main and paper-sleeves ledgers; partial fills and "
+                         "impact are the main ledger's only")
         out["reason"] = _join(*notes)
 
         control = _control_for(sid, family)
         out["control_sleeve_id"] = control
         if control is not None:
-            c_rows, _ = _closed_rows(engine, control)
+            c_rows, _ = _closed(control)
             if blind is not None and blind.get("blinded"):
                 c_rows, _c_withheld = _drop_withheld(control, c_rows, blind)
             c_curve, _ = _curve(c_rows)

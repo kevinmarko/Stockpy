@@ -211,8 +211,8 @@ reads a gated execution queue the pipeline writes.
   BUY candidates under its own caps/regime rules; no orders, no capital, never counts toward the
   paper track record or Kelly; `docs/experiments/`) →
   `StrategyForwardTestStep` (paper-trades every
-  variant of the SPY timing strategies as its own sleeve, `strategy_id` `"<pilot>/<variant>"`, in
-  the same paper account under the same gates: `execution/forward_test_sleeves.py`; sleeve trades
+  variant of the SPY timing strategies as its own sleeve, `strategy_id` `"<pilot>/<variant>"`, under
+  main_pipeline's gates, on the paper-sleeves ledger from the switch (below): `execution/forward_test_sleeves.py`; sleeve trades
   never count toward the paper track record, never reach `transactions_store` and never enter main_pipeline's
   risk context) → `ModuleSleeveStep` (each registered signal module, plus a seeded random
   control, holds its top-`MODULE_SLEEVE_TOP_K` names by raw module score as sleeve `"module/<name>"`,
@@ -229,11 +229,21 @@ reads a gated execution queue the pipeline writes.
   `execution/lab_sleeves.py`, `lab_eligibility.py`, `lab_safety_stops.py`) → `DiscoveryWatchlistStep`
   (adds each new scan's candidates to `watchlist.txt` and trims only the names it added, effective
   next cycle: `pilots/discovery_watchlist_sync.py`) → `StateSnapshotStep`.
-  The paper lab's sleeves trade a **separate paper ledger**, not the
-  main account: its own database file (`LOCAL_DATA_ROOT/paper_lab.db`) and cash ($100,000, $5,000 per
+  Two **separate paper ledgers** sit beside the main account. The paper lab's sleeves trade the lab
+  ledger: its own database file (`LOCAL_DATA_ROOT/paper_lab.db`) and cash ($100,000, $5,000 per
   arm), opened only through `execution/paper_lab_ledger.py`; the main store refuses `lab/` ids and
-  the lab store accepts nothing else, so lab trades never reach the paper track record, Kelly or
-  main_pipeline's risk context.
+  the lab store accepts nothing else. From `PAPER_SLEEVES_LEDGER_SWITCH_DATE` (2026-12-07, ET
+  session) the forward-test, module and rule-arm sleeves open new positions on the paper-sleeves
+  ledger (`LOCAL_DATA_ROOT/paper_sleeves.db`, $1,000,000, `execution/paper_sleeves_ledger.py`; each
+  runner routes through `execution/sleeve_ledgers.py`, one pacer and one price prewarm per cycle).
+  At the switch the forward tests close their SPY on main and reopen the target there once main reads
+  flat; module and rule-arm positions already on main wind down there (exits only), and the main
+  store refuses a sleeve entry. The first cycle on or after the date records a sticky switch marker
+  (the honest instant: `scripts/paper_sleeves_ledger.py --status`). An unavailable sleeves ledger
+  after the switch means no sleeve entries anywhere, exits still run. Sleeve readers (M1, S3, paper
+  outcomes, experiments, forward-test rows, the universe) pool both ledgers; the track record,
+  Kelly, readiness and the transactions bridge stay main-only. Neither ledger's trades reach the
+  paper track record, Kelly or main_pipeline's risk context.
 - **`settings.DAEMON_AGENTIC_QUEUE_MODE`** (`off` | `shadow` | `primary`, default `off`, a
   `DANGEROUS_KEYS` member) controls `AgenticQueueStep`. `shadow` writes the advisory source and
   `execution_queue.json` under `OUTPUT_DIR/shadow/` with no side effects; `primary` makes the daemon
@@ -303,7 +313,8 @@ priority now is **improving what the platform already has**, not adding new thin
 - **The paper track record still counts.** `python scripts/feature_freeze_status.py` (`--json`)
   still reports closed `main_pipeline` paper trades (target 50; manual, hedge, untagged,
   option-contract and operator-excluded trades in `EXCLUDED_TRADES` never count). Sleeves, shadow legs and rule arms
-  must keep staying out of that count and out of Kelly.
+  must keep staying out of that count and out of Kelly, on the main account and on the separate lab and
+  paper-sleeves ledgers alike.
 
 ## Frontend strategy: web app only
 

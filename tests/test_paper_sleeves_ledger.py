@@ -286,10 +286,12 @@ class TestResolver:
 # ---------------------------------------------------------------------------
 
 class TestDormantByDefault:
-    def test_switch_date_ships_unset(self):
+    def test_switch_date_ships_set_and_the_suite_baseline_is_unswitched(self):
+        # PR 2 ships the operator's date (2026-11-30: 2026-12-07); the root
+        # conftest pins the suite's baseline to "not switched".
         from settings import Settings
 
-        assert Settings.model_fields["PAPER_SLEEVES_LEDGER_SWITCH_DATE"].default is None
+        assert Settings.model_fields["PAPER_SLEEVES_LEDGER_SWITCH_DATE"].default == "2026-12-07"
         assert psl.switch_date() is None
         assert psl.entries_moved() is False
 
@@ -807,7 +809,7 @@ def test_settings_defaults():
     assert f["PAPER_SLEEVES_LEDGER_ENABLED"].default is True
     assert f["PAPER_SLEEVES_STARTING_CASH"].default == 1_000_000.0
     assert f["PAPER_SLEEVES_DATABASE_URL"].default is None
-    assert f["PAPER_SLEEVES_LEDGER_SWITCH_DATE"].default is None
+    assert f["PAPER_SLEEVES_LEDGER_SWITCH_DATE"].default == "2026-12-07"
 
 
 def test_keysets():

@@ -1061,6 +1061,9 @@ _RISK_SKIP_ALLOWED_FILES = frozenset({
     "execution/lab_sleeves.py",
     "execution/module_sleeves.py",
     "execution/rule_arm_sleeves.py",
+    # The paper-sleeves routing (PR 2): builds the per-ledger OrderManager for
+    # the three sleeve runners above, with the risk_skip each runner passes.
+    "execution/sleeve_ledgers.py",
     "main_orchestrator.py",
 })
 

@@ -85,6 +85,7 @@ Isolation from main_pipeline
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import hashlib
 import json
 import logging
@@ -442,6 +443,10 @@ class ModuleSleeveReport:
     sleeves: List[Dict[str, Any]] = field(default_factory=list)
     #: Paper session the orders were for: "regular" / "pre" / "post".
     paper_session: Optional[str] = None
+    #: execution/sleeve_ledgers.py mode: "main" (before the paper-sleeves
+    #: switch), "routed" or "entries_blocked" (with the reason).
+    ledger_mode: Optional[str] = None
+    ledger_blocked_reason: Optional[str] = None
 
 
 def targets_path(output_dir: Path) -> Path:
@@ -597,6 +602,7 @@ async def run_module_sleeves(
     deadline_s: Optional[float] = None,
     modules: Optional[Iterable[str]] = None,
     quote_book: Any = None,
+    sleeves_broker: Any = None,
 ) -> ModuleSleeveReport:
     """Select (or reuse the session's frozen selection) and place the paper
     orders. Never raises.
@@ -614,7 +620,17 @@ async def run_module_sleeves(
     ``may_persist`` (the step passes ``should_persist(ctx)``) is re-checked
     right before every write (the frozen selection, start-of-day equity, each
     paper order), so a run left going after a step timeout never writes or
-    trades for an abandoned cycle. ``output_dir`` None means no targets-file IO at all."""
+    trades for an abandoned cycle. ``output_dir`` None means no targets-file IO at all.
+
+    Ledgers (``execution/sleeve_ledgers.py``): before the paper-sleeves
+    switch everything trades ``broker`` (the main account) as before. From
+    the switch, buys open on the sleeves ledger (``sleeves_broker``, or the
+    one ``execution/paper_sleeves_ledger.py`` opens), a sell goes to the
+    ledger holding the name (legacy names on main wind down there, max-hold
+    counted from their original entry), the selection, max-hold and "never
+    re-buy a held name" read both ledgers, and the cash, the short reserve and
+    the gross cap's base are the sleeves ledger's (gross counts both).
+    Sleeves ledger unavailable: no buys anywhere, sells still run."""
     now = now or datetime.now(timezone.utc)
     report = ModuleSleeveReport(False, None, now.isoformat())
     t0 = clock()
@@ -659,20 +675,53 @@ async def run_module_sleeves(
             from execution.fmp_paper_broker import FMPPaperBroker
 
             broker = FMPPaperBroker(quote_book=quote_book)
-        store = broker.store
-        open_pos = await broker.get_open_positions()
-        mod_pos = [p for p in open_pos if is_module_sleeve_strategy(p.strategy_id)]
+        from execution import sleeve_ledgers as slg
+
+        # Which ledger(s) this cycle trades (execution/sleeve_ledgers.py).
+        led = await slg.resolve(now, main_broker=broker, sleeves_broker=sleeves_broker,
+                                quote_book=quote_book, actor="module_sleeves", dry_run=dry_run)
+        if led.routed:
+            # The first routed cycle records the sticky switch marker.
+            await asyncio.to_thread(led.ensure_marked, _may_persist)
+        report.ledger_mode = led.mode
+        report.ledger_blocked_reason = led.blocked_reason
+        legacy_ids = (await asyncio.to_thread(led.main_open_ids, is_module_sleeve_strategy)
+                      if led.switched else [])
+        by_ledger = await led.open_positions(legacy_ids)
+        open_pos = by_ledger.get(slg.MAIN, [])
+        # The book the start-of-day rule and the short reserve read: the main
+        # account before the switch, the sleeves ledger's after it.
+        ledger_book = open_pos if not led.switched else by_ledger.get(slg.SLEEVES, [])
+        mod_pos = [p for p in open_pos + by_ledger.get(slg.SLEEVES, [])
+                   if is_module_sleeve_strategy(p.strategy_id)]
         held_ids = sorted({p.strategy_id for p in mod_pos})
-        entry_ts = await asyncio.to_thread(store.open_position_entry_ts_by_strategy, held_ids)
+        entry_ts = await asyncio.to_thread(led.union_call, "open_position_entry_ts_by_strategy",
+                                           held_ids) or {}
         held_by_sleeve: Dict[str, Dict[str, Optional[datetime]]] = {}
         states: Dict[str, Dict[str, SleeveState]] = {}
+        #: (sleeve, SYMBOL) -> {ledger: qty}: where a sell has to go.
+        held_on: Dict[tuple, Dict[str, float]] = {}
         for p in mod_pos:
             sym = str(p.symbol).upper()
             held_by_sleeve.setdefault(p.strategy_id, {})[sym] = entry_ts.get((p.strategy_id, sym))
-            states.setdefault(p.strategy_id, {})[sym] = SleeveState(
-                held_qty=float(p.qty), avg_entry_price=float(p.avg_entry_price),
-                market_value=float(p.market_value), unrealized_pl=float(p.unrealized_pl),
-                mark_is_estimated=bool(getattr(p, "mark_is_estimated", False)))
+            lg = slg.ledger_of(p)
+            on = held_on.setdefault((p.strategy_id, sym), {})
+            on[lg] = on.get(lg, 0.0) + float(p.qty)
+            prev = states.setdefault(p.strategy_id, {}).get(sym)
+            if prev is None:
+                states[p.strategy_id][sym] = SleeveState(
+                    held_qty=float(p.qty), avg_entry_price=float(p.avg_entry_price),
+                    market_value=float(p.market_value), unrealized_pl=float(p.unrealized_pl),
+                    mark_is_estimated=bool(getattr(p, "mark_is_estimated", False)))
+            else:
+                # Held on both ledgers (never planned: a name held anywhere is
+                # never re-bought): one combined state, sold on each ledger.
+                logger.warning("module sleeves %s: %s is held on both ledgers", p.strategy_id, sym)
+                prev.held_qty += float(p.qty)
+                prev.market_value += float(p.market_value)
+                prev.unrealized_pl += float(p.unrealized_pl)
+                prev.mark_is_estimated = prev.mark_is_estimated or bool(
+                    getattr(p, "mark_is_estimated", False))
 
         selections = read_frozen_selections(output_dir, session)
         if selections:
@@ -701,8 +750,16 @@ async def run_module_sleeves(
             await asyncio.to_thread(write_targets_file, report, Path(output_dir))
 
         all_ids = sorted(selections)
-        stats = await asyncio.to_thread(store.closed_trade_stats_by_strategy, all_ids)
-        income = await asyncio.to_thread(sleeve_income_by_strategy, store, all_ids)
+        stats = await asyncio.to_thread(led.union_call, "closed_trade_stats_by_strategy", all_ids) or {}
+
+        def _income() -> Dict[str, float]:
+            out_: Dict[str, float] = {}
+            for _lg, st_ in led.stores():
+                for k_, v_ in sleeve_income_by_strategy(st_, all_ids).items():
+                    out_[k_] = out_.get(k_, 0.0) + float(v_)
+            return out_
+
+        income = await asyncio.to_thread(_income)
 
         # Live quotes only for names a sleeve may buy (the fill price).
         want = sorted({t["symbol"] for sid, sel in selections.items() for t in sel.targets
@@ -772,7 +829,20 @@ async def run_module_sleeves(
                     for n in p.notes
                 ]
 
-        account = await broker.get_account()
+        if not led.switched:
+            account = await broker.get_account()
+        elif led.sleeves is not None and slg.SLEEVES in by_ledger:
+            account = await led.account(slg.SLEEVES)
+        else:
+            account = None
+        if led.switched and not led.entries_allowed:
+            # Fail closed: no buys anywhere; sells still run where held.
+            for p in plans:
+                if any(not o.closing for o in p.orders):
+                    p.orders = [o for o in p.orders if o.closing]
+                    p.skip = f"no sleeve entries: {led.blocked_reason}"
+        # After the switch the cap's base is the sleeves ledger's equity and
+        # the gross counts both ledgers' module positions (legacy included).
         equity = float(getattr(account, "equity", float("nan")))
         current_gross = 0.0
         for p in mod_pos:
@@ -811,33 +881,55 @@ async def run_module_sleeves(
         # Same start-of-day rule as main_pipeline (execution/unpriced_marks.py
         # for a book with cost-basis marks).
         def _record_sod():
-            return sod.for_risk_gate(account, open_pos, now, record=bool(_may_persist()))
+            if account is None:
+                return None
+            kw = {} if not led.switched else {"ledger": slg.SLEEVES}
+            return sod.for_risk_gate(account, ledger_book, now, record=bool(_may_persist()), **kw)
 
         start_of_day_equity = await asyncio.to_thread(_record_sod)
 
         # Missing macro data keeps the macro check on (sw111).
         risk_skip = sleeve_risk_skip_keeping_missing_macro(macro_dto)
         report.skipped_risk_checks = sorted(risk_skip)
-        om = OrderManager(broker, dry_run=dry_run, risk_gate=PreTradeRiskGate(),
-                          risk_skip=risk_skip)
+        if not led.switched:
+            om_main = OrderManager(broker, dry_run=dry_run, risk_gate=PreTradeRiskGate(),
+                                   risk_skip=risk_skip)
+
+            def _om(_ledger: str) -> Any:
+                return om_main
+        else:
+            def _om(ledger_: str) -> Any:
+                return led.order_manager(ledger_, risk_skip=risk_skip)
+        # One pacer for the run, across both ledgers' gates.
         pacer = pacer if pacer is not None else RateWindowPacer(
             getattr(settings, "MAX_ORDER_RATE_PER_MIN", None))
         if deadline_s is None:
             deadline_s = _DEADLINE_FRACTION * float(
                 getattr(settings, "PIPELINE_STEP_TIMEOUT_SECONDS", 1800) or 1800)
-        pos_by_sleeve: Dict[str, list] = {}
+        pos_by_sleeve: Dict[tuple, list] = {}
         for p in mod_pos:
-            pos_by_sleeve.setdefault(p.strategy_id, []).append(p)
+            pos_by_sleeve.setdefault((p.strategy_id, slg.ledger_of(p)), []).append(p)
 
         try:
             cash_now = float(getattr(account, "cash", float("nan")))
         except (TypeError, ValueError):
             cash_now = float("nan")
-        _any_short, ft_reserve = sleeve_short_reserve(open_pos)
+        _any_short, ft_reserve = sleeve_short_reserve(ledger_book)
+        entry_ledger = led.entry_ledger or slg.SLEEVES
+
+        def _sell_legs(o: PlannedOrder) -> List[PlannedOrder]:
+            # Before the switch every sell is on main. After it, one sell per
+            # ledger holding the name, main (the legacy position) first.
+            if not led.switched:
+                return [o]
+            on = held_on.get((o.strategy_id, o.symbol)) or {}
+            legs = [dataclasses.replace(o, qty=_qty(q), meta={**(o.meta or {}), "ledger": lg})
+                    for lg in (slg.MAIN, slg.SLEEVES) for q in [on.get(lg, 0.0)] if q > 0]
+            return legs or [dataclasses.replace(o, meta={**(o.meta or {}), "ledger": entry_ledger})]
 
         # Exits first (they free cash and gross), then entries round-robin by
         # rank so no sleeve's whole book waits behind another's.
-        sells = [o for p in plans for o in p.orders if o.closing]
+        sells = [leg for p in plans for o in p.orders if o.closing for leg in _sell_legs(o)]
         buy_lists = [[o for o in p.orders if not o.closing] for p in plans]
         buys: List[PlannedOrder] = []
         for i in range(max((len(b) for b in buy_lists), default=0)):
@@ -850,7 +942,13 @@ async def run_module_sleeves(
             results.setdefault(o.strategy_id, []).append(
                 {"symbol": o.symbol, "side": o.side, "qty": o.qty, "status": status,
                  "error": error, **({"close_reason": o.meta.get("close_reason")}
-                                    if o.closing and o.meta else {})})
+                                    if o.closing and o.meta else {}),
+                 **({"ledger": _ledger_of_order(o)} if led.switched else {})})
+
+        def _ledger_of_order(o: PlannedOrder) -> str:
+            if not led.switched:
+                return slg.MAIN
+            return (o.meta or {}).get("ledger") or entry_ledger
 
         for o in sells + buys:
             if halted:
@@ -936,18 +1034,22 @@ async def run_module_sleeves(
                     _note(o, "deferred", "step deadline: retried next cycle")
                     continue
                 ts = now + timedelta(seconds=max(0.0, clock() - t0))
+                o_ledger = _ledger_of_order(o)
+                # A legacy sell on main after the switch: that sleeve's main
+                # rows, no account snapshot (only risk-increasing orders need one).
+                legacy_main = led.switched and o_ledger == slg.MAIN
                 risk_ctx = RiskContext(
                     macro=macro_dto,
-                    open_positions=pos_by_sleeve.get(o.strategy_id, []),
-                    account=account,
+                    open_positions=pos_by_sleeve.get((o.strategy_id, o_ledger), []),
+                    account=None if legacy_main else account,
                     current_prices={o.symbol: px} if math.isfinite(px) else {},
-                    start_of_day_equity=start_of_day_equity,
+                    start_of_day_equity=None if legacy_main else start_of_day_equity,
                     timestamp=ts,
                     is_premium_sell_strategy=False,
                     paper_session=ext,
                 )
-                res = await om.submit_order_with_idempotency(intent, timestamp=now,
-                                                             risk_context=risk_ctx)
+                res = await _om(o_ledger).submit_order_with_idempotency(
+                    intent, timestamp=slg.coid_timestamp(now, o_ledger), risk_context=risk_ctx)
                 _note(o, res.status.value, res.error_message)
                 status = str(res.status.value).lower()
                 try:
@@ -960,7 +1062,9 @@ async def run_module_sleeves(
                     fpx = px
                 ok = status in ("accepted", "filled", "partially_filled", "pending")
                 has_fill = math.isfinite(filled) and filled > 0
-                if o.side == "buy" and (ok or has_fill):
+                if legacy_main:
+                    pass  # main's cash, not the cash the sleeves' buys spend
+                elif o.side == "buy" and (ok or has_fill):
                     spent = max(o.qty * px, (filled if has_fill else 0.0) * fpx)
                     cash_now -= spent if math.isfinite(spent) else float("inf")
                 elif o.side == "sell" and has_fill and math.isfinite(fpx):

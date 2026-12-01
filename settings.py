@@ -318,9 +318,9 @@ class Settings(BaseSettings):
 
     # --- Paper-sleeves ledger (execution/paper_sleeves_ledger.py, 2026-12-01) ---
     # The forward-test, signal-module and rule-arm paper sleeves move to their own
-    # paper ledger (own database file, own cash) from PAPER_SLEEVES_LEDGER_SWITCH_DATE.
-    # Until that date is set the ledger only exists (seeded at daemon start) and
-    # every sleeve keeps trading the main paper account as before. Paper only.
+    # paper ledger (own database file, own cash) from PAPER_SLEEVES_LEDGER_SWITCH_DATE
+    # (default 2026-12-07, operator 2026-11-30). Before that date every sleeve keeps
+    # trading the main paper account as before. Paper only.
     PAPER_SLEEVES_LEDGER_ENABLED: bool = Field(
         default=True,
         description=(
@@ -346,13 +346,13 @@ class Settings(BaseSettings):
         ),
     )
     PAPER_SLEEVES_LEDGER_SWITCH_DATE: Optional[str] = Field(
-        default=None,
+        default="2026-12-07",
         description=(
             "ISO date (YYYY-MM-DD, ET session) from which paper-sleeve ENTRIES trade only on "
             "the paper-sleeves ledger: the main account refuses a sleeve fill that opens or "
             "adds exposure, while sleeve positions already on the main account still exit "
-            "there. None (default) = not switched: every sleeve trades the main account as "
-            "before. Once the first cycle on or after the date records its switch marker in "
+            "there. Default 2026-12-07 (operator, 2026-11-30); None/empty = not switched: "
+            "every sleeve trades the main account as before. Once the first cycle on or after the date records its switch marker in "
             "the main database, moving the date later or clearing it cannot reopen main "
             "entries. Read at process start only (a change mid-session would split one "
             "session's routing across two ledgers): set it in .env and restart the daemon "
@@ -450,7 +450,8 @@ class Settings(BaseSettings):
         description=(
             "Paper-trade every variant of the SPY timing strategies in "
             "STRATEGY_REGISTRY (execution/forward_test_sleeves.py) as its own "
-            "sleeve in the FMP paper account, strategy_id '<pilot>/<variant>'. "
+            "sleeve in the FMP paper account (the paper-sleeves ledger from "
+            "PAPER_SLEEVES_LEDGER_SWITCH_DATE), strategy_id '<pilot>/<variant>'. "
             "Paper only: same gates as main_pipeline's paper orders (never when "
             "going live, regular US hours only, kill switch, risk gate). Sleeve "
             "trades never count toward the feature freeze, never reach "
@@ -473,8 +474,11 @@ class Settings(BaseSettings):
         le=1.0,
         description=(
             "Ceiling on all forward-test sleeves' combined gross position value "
-            "as a fraction of paper account equity. An order that would add "
-            "exposure beyond it is skipped (main_pipeline trades first each cycle)."
+            "as a fraction of paper account equity: the main account's before "
+            "PAPER_SLEEVES_LEDGER_SWITCH_DATE, the paper-sleeves ledger's from it "
+            "(the gross then includes legacy sleeve positions still winding down "
+            "on the main account). An order that would add exposure beyond it is "
+            "skipped."
         ),
     )
     FORWARD_TEST_REBALANCE_BAND: float = Field(
@@ -507,7 +511,8 @@ class Settings(BaseSettings):
         default=True,
         description=(
             "Paper-trade every registered SignalModule (execution/module_sleeves.py) "
-            "as its own long-only sleeve in the FMP paper account, strategy_id "
+            "as its own long-only sleeve in the FMP paper account (the paper-sleeves "
+            "ledger from PAPER_SLEEVES_LEDGER_SWITCH_DATE), strategy_id "
             "'module/<module>', plus a random-pick control 'module/control_random'. "
             "Once per ET session each sleeve holds the MODULE_SLEEVE_TOP_K names with "
             "the highest positive raw module score. Paper only: same gates as the "
@@ -552,16 +557,20 @@ class Settings(BaseSettings):
         le=1.0,
         description=(
             "Ceiling on all signal-module sleeves' combined gross position value as "
-            "a fraction of paper account equity. An entry that would pass it is "
-            "skipped. main_pipeline and the forward-test sleeves trade earlier in "
-            "each cycle, so they get the account's cash first."
+            "a fraction of paper account equity: the main account's before "
+            "PAPER_SLEEVES_LEDGER_SWITCH_DATE, the paper-sleeves ledger's from it "
+            "(the gross then includes legacy positions still on the main account). "
+            "An entry that would pass it is skipped. The forward-test sleeves trade "
+            "earlier in each cycle (and, before the switch, main_pipeline), so they "
+            "get the ledger's cash first."
         ),
     )
     RULE_ARM_SLEEVES_ENABLED: bool = Field(
         default=True,
         description=(
             "Paper-trade every arm of each active entry-rule study (S3, "
-            "execution/rule_arm_sleeves.py) as its own sleeve in the FMP paper account, "
+            "execution/rule_arm_sleeves.py) as its own sleeve in the FMP paper account "
+            "(the paper-sleeves ledger from PAPER_SLEEVES_LEDGER_SWITCH_DATE), "
             "strategy_id 'rulearm/<study>/<arm>', arm A included as the like-for-like "
             "control. Entries come from the cycle's main_pipeline BUY candidates under "
             "the arm's rules; exits are the live ATR stop and signal exits. Paper only: "
@@ -608,13 +617,16 @@ class Settings(BaseSettings):
         le=1.0,
         description=(
             "Backstop ceiling on all rule-arm sleeves' combined gross position value as "
-            "a fraction of paper account equity (each sleeve is already limited to its "
-            "own equity, so with six run sleeves of RULE_ARM_SLEEVE_CASH, $270k of a "
-            "~$1M account, it binds only after the sleeves gain about 10%). An entry "
-            "that would pass it is skipped and counted as a capacity "
-            "skip. main_pipeline trades earlier in each cycle, so it gets the "
-            "account's cash first, and sleeve buys never take account cash below a "
-            "10% reserve."
+            "a fraction of paper account equity: the main account's before "
+            "PAPER_SLEEVES_LEDGER_SWITCH_DATE, the paper-sleeves ledger's from it (the "
+            "gross then includes legacy positions still on the main account). Each "
+            "sleeve is already limited to its own equity, so with six run sleeves of "
+            "RULE_ARM_SLEEVE_CASH, $270k of a ~$1M ledger, it binds only after the "
+            "sleeves gain about 10%. An entry that would pass it is skipped and counted "
+            "as a capacity skip. Before the switch main_pipeline trades earlier in each "
+            "cycle and sleeve buys never take the main account's cash below a 10% "
+            "reserve; on the sleeves ledger there is no main_pipeline and no reserve "
+            "(S3 amendment 9)."
         ),
     )
     RULE_STUDIES_ENABLED: bool = Field(

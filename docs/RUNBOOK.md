@@ -2206,6 +2206,53 @@ any runtime-flags override.
 - **Locks:** writers take `watchlist.txt.lock` (and the state file's `.lock`) for up to 30 s. A hand
   edit or shell append takes no lock.
 
+### 3.37 The paper-sleeves ledger switch (2026-12-07; `execution/sleeve_ledgers.py`, PR 2)
+
+From the ET session of `PAPER_SLEEVES_LEDGER_SWITCH_DATE` (default **2026-12-07**) the
+forward-test, module and rule-arm sleeves open new positions on the separate paper-sleeves ledger
+(`~/.stockpy_local/paper_sleeves.db`, $1,000,000). Nothing is migrated:
+
+| Family | At the switch | Afterwards |
+|---|---|---|
+| Forward tests (SPY) | Every SPY position on main closes (`close_reason` `ledger_switch`); the target reopens on the sleeves ledger once main reads flat for that sleeve. A capped close finishes first ("not flat yet"), the open follows next cycle. | Trade only the sleeves ledger. |
+| Module sleeves | Nothing is forced. | Buys on the sleeves ledger; names already on main are sold there (leaver, max hold from the original entry), never re-bought on the sleeves ledger. |
+| S3 rule arms | Nothing is forced. | Entries on the sleeves ledger, no 10% main-cash reserve (S3 amendment 9); legacy positions on main exit there on signal / ATR stop. |
+
+Each family's `*_MAX_ACCOUNT_FRACTION` is then of the sleeves ledger's equity (legacy gross on main
+counts in the gross). main_pipeline's book and the paper track record stay on main.
+
+**Before the date:** merge, deploy, and restart the daemon (the date is read at start). A daemon
+started on or after the date with no marker logs a WARNING (`... has passed but no switch marker is
+recorded ...`): run one cycle.
+
+**Switch-day checks** (after the first regular-hours cycle on the date):
+
+```bash
+python scripts/paper_sleeves_ledger.py --status
+```
+
+* `switch_marker` is set: `switched_at_utc` (the cycle's instant, the switch the M1 and S3
+  amendments cite) and `recorded_at_utc` (when it was written); `entries_moved` true.
+* The sleeves ledger shows forward-test SPY positions (the reopened targets) and, as the day goes,
+  module and rule-arm entries; on main, forward-test SPY rows are gone (closed `ledger_switch`),
+  module and rule-arm rows only shrink.
+* The step reports (`ledger_mode` `routed`; each order carries `ledger`) and the capacity log
+  (`rule_arm_sleeves/capacity_skips.jsonl`, rows carry `ledger`).
+
+**Unavailable sleeves ledger after the date** (disabled, missing, unreadable): `ledger_mode`
+`entries_blocked` with the reason. No sleeve entry is placed anywhere (main refuses them), legacy
+exits and reductions on main still run, the marker is not written. The pooled readers (M1 read, S3
+report, paper outcomes, experiments, forward-test rows) report the data as unavailable rather than a
+main-only count. Fix the ledger (`--status` says why) and the next cycle resumes.
+
+**A daemon restart on the switch day** never trades twice: positions, traded-today and BUYs-today
+are read from both ledgers, and the marker is insert-once.
+
+**Rollback** before the date: set `PAPER_SLEEVES_LEDGER_SWITCH_DATE=` (empty) and restart. After
+the marker is recorded the main account keeps refusing sleeve entries whatever the date: rolling
+back then means reverting the PR and clearing the marker row by hand (`paper_ledger_switches` in
+the main database), not a setting.
+
 ## 4. Contacts
 
 | Role | Contact | Notes |
@@ -2648,11 +2695,12 @@ python scripts/paper_lab_ledger.py --set-starting-cash 100000 --reason "why"
 ```
 
 The paper-sleeves ledger (`execution/paper_sleeves_ledger.py`, 2026-12-01) is a third file,
-`~/.stockpy_local/paper_sleeves.db`, seeded at daemon start; back it up the same way. While
-`PAPER_SLEEVES_LEDGER_SWITCH_DATE` is unset (the default) nothing trades on it and every sleeve
-still trades the main account. The switch date is read at process start only: set it in `.env`
-and restart the daemon BEFORE the date (a change mid-session would split that session's sleeve
-routing). `--status` reads the databases only (no FMP call) and shows the switch date, whether
+`~/.stockpy_local/paper_sleeves.db`, seeded at daemon start; back it up the same way. From
+`PAPER_SLEEVES_LEDGER_SWITCH_DATE` (default 2026-12-07; unset = nothing trades on it and every
+sleeve still trades the main account) the forward-test, module and rule-arm sleeves trade it: the
+switch, its checks and what an unavailable ledger does are in §3.37. The switch date is read at
+process start only: restart the daemon BEFORE the date (a change mid-session would split that
+session's sleeve routing). `--status` reads the databases only (no FMP call) and shows the switch date, whether
 the switch marker is recorded and its UTC instant, whether sleeve entries have moved off the
 main account, the ledger's cash and the sleeve positions per family on each ledger (at cost).
 Once the marker is recorded, moving or clearing the date does not reopen main entries.

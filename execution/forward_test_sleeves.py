@@ -306,6 +306,10 @@ class SleeveState:
     #: part of its equity, never a trade (kept apart from realized_pnl).
     income_pnl: float = 0.0
     mark_is_estimated: bool = False
+    #: After the paper-sleeves switch: the sleeve's legacy SPY quantity still
+    #: on the MAIN ledger (``held_qty`` is then the sleeves ledger's). Its
+    #: unrealized P&L is in ``unrealized_pl``. 0 before the switch.
+    legacy_qty: float = 0.0
 
 
 @dataclass
@@ -377,10 +381,11 @@ def plan_sleeve(
         return SleevePlan(sid, nan, nan, skip=target.reason or "exposure not measured")
     if not (math.isfinite(price) and price > 0):
         return SleevePlan(sid, nan, nan, skip="no usable SPY price")
-    if state.held_qty and state.mark_is_estimated:
+    holds = bool(state.held_qty or state.legacy_qty)
+    if holds and state.mark_is_estimated:
         return SleevePlan(sid, nan, nan, skip="position mark is estimated (no live quote)")
     equity = sleeve_equity(sleeve_cash, state.realized_pnl + state.income_pnl,
-                           state.unrealized_pl if state.held_qty else 0.0)
+                           state.unrealized_pl if holds else 0.0)
     if not (math.isfinite(equity) and equity > 0):
         return SleevePlan(sid, equity, nan, skip="sleeve equity is not positive")
     target_qty = _qty(target.exposure * equity / price)
@@ -488,6 +493,10 @@ class ForwardTestReport:
     paper_session: Optional[str] = None
     #: Extended sessions: the quote book's reason when SPY had no usable quote.
     ext_quote_reason: Optional[str] = None
+    #: execution/sleeve_ledgers.py mode: "main" (before the paper-sleeves
+    #: switch), "routed" or "entries_blocked" (with the reason).
+    ledger_mode: Optional[str] = None
+    ledger_blocked_reason: Optional[str] = None
 
 
 def _session_bounds_utc(session_date) -> Tuple[datetime, datetime]:
@@ -593,6 +602,75 @@ def _json_num(x: Any) -> Optional[float]:
     return f if math.isfinite(f) else None
 
 
+def _union_income(led: Any, ids: Any) -> Dict[str, float]:
+    """:func:`sleeve_income_by_strategy` summed over the ledgers ``led`` reads."""
+    out: Dict[str, float] = {}
+    for _lg, store in led.stores():
+        for sid, amt in sleeve_income_by_strategy(store, ids).items():
+            out[sid] = out.get(sid, 0.0) + float(amt)
+    return out
+
+
+def _split_by_ledger(orders: List[PlannedOrder], main_q: float, slv_q: float,
+                     led: Any) -> List[PlannedOrder]:
+    """After the switch: give every order its ledger (``meta["ledger"]``).
+    A reduction consumes the main (legacy) position first, then the sleeves
+    ledger's; anything opening goes to the sleeves ledger. An order that
+    already names its ledger (the switch close) keeps it and its quantity
+    leaves main. Pure."""
+    from execution import sleeve_ledgers as slg
+
+    eps = 1e-9
+    main_left = 0.0 if any((o.meta or {}).get("switch_close") for o in orders) else float(main_q)
+    slv_left = float(slv_q)
+    out: List[PlannedOrder] = []
+    for o in orders:
+        if (o.meta or {}).get("ledger"):
+            out.append(o)
+            continue
+        if not o.closing:
+            out.append(dataclasses.replace(o, meta={**(o.meta or {}), "ledger": slg.SLEEVES}))
+            continue
+        sign = 1.0 if o.side == "sell" else -1.0  # a sell reduces a long, a buy a short
+        need = float(o.qty)
+        for lg, have in ((slg.MAIN, main_left), (slg.SLEEVES, slv_left)):
+            avail = have * sign
+            if need <= eps or avail <= eps:
+                continue
+            take = _qty(min(need, avail))
+            if take <= 0:
+                continue
+            out.append(dataclasses.replace(o, qty=take, meta={**(o.meta or {}), "ledger": lg}))
+            need -= take
+            if lg == slg.MAIN:
+                main_left -= take * sign
+            else:
+                slv_left -= take * sign
+        if need > eps:
+            # More than either ledger holds (a stale read): the rest on the
+            # sleeves ledger, whose store refuses what it cannot book.
+            out.append(dataclasses.replace(o, qty=_qty(need), meta={**(o.meta or {}),
+                                                                     "ledger": slg.SLEEVES}))
+    return out
+
+
+def _main_flat(led: Any, strategy_id: str) -> Tuple[bool, str]:
+    """``(True, "")`` when the MAIN ledger's table holds no SPY for
+    ``strategy_id`` (F1: the sleeves ledger opens only after that), else
+    ``(False, why)``. An unreadable table is not flat (fail closed)."""
+    from execution import sleeve_ledgers as slg
+
+    try:
+        rows = (led.store(slg.MAIN).open_positions_by_strategy([strategy_id]) or {}).get(strategy_id, [])
+    except Exception as exc:  # noqa: BLE001
+        return False, f"main unreadable: {type(exc).__name__}"
+    left = sum(float(r.get("qty") or 0.0) for r in rows
+               if str(r.get("symbol") or "").upper() == SLEEVE_SYMBOL)
+    if abs(left) > 1e-9:
+        return False, f"{left:g} {SLEEVE_SYMBOL} left on main"
+    return True, ""
+
+
 async def run_forward_tests(
     *,
     bars_by_symbol: Optional[Mapping[str, pd.DataFrame]] = None,
@@ -604,6 +682,8 @@ async def run_forward_tests(
     market_open: Optional[Callable[[datetime], bool]] = None,
     may_persist: Optional[Callable[[], bool]] = None,
     quote_book: Any = None,
+    sleeves_broker: Any = None,
+    pacer: Any = None,
 ) -> ForwardTestReport:
     """Compute every sleeve's target and place the paper orders. Never raises.
 
@@ -620,7 +700,19 @@ async def run_forward_tests(
     ``may_persist`` (the step passes ``should_persist(ctx)``) is re-checked in
     the worker thread right before the start-of-day equity write and before
     every order, so a thread left running after a step timeout never writes or
-    trades for an abandoned cycle."""
+    trades for an abandoned cycle.
+
+    Ledgers (``execution/sleeve_ledgers.py``): before the paper-sleeves
+    switch everything trades ``broker`` (the main account) as before. From
+    the switch, entries open on the sleeves ledger (``sleeves_broker``, or
+    the one ``execution/paper_sleeves_ledger.py`` opens) and the sizing,
+    gross cap and short collateral use its equity and cash. A sleeve's
+    legacy SPY position on main is closed there and the target reopened on
+    the sleeves ledger in the same cycle, only once main reads flat for that
+    sleeve (operator Q3, F1); while its target cannot be measured it stays
+    on main. Sleeves ledger unavailable: no sleeve entry anywhere,
+    reductions still run where the position is. ``pacer`` (one per run)
+    spaces the orders across both ledgers' gates after the switch."""
     now = now or datetime.now(timezone.utc)
     t_start = _monotonic()
 
@@ -679,6 +771,18 @@ async def run_forward_tests(
             from execution.fmp_paper_broker import FMPPaperBroker
 
             broker = FMPPaperBroker(quote_book=quote_book)
+        from execution import sleeve_ledgers as slg
+
+        # Which ledger(s) this cycle trades (execution/sleeve_ledgers.py):
+        # before the switch the main account only, exactly as before.
+        led = await slg.resolve(now, main_broker=broker, sleeves_broker=sleeves_broker,
+                                quote_book=quote_book, actor="forward_test", dry_run=dry_run)
+        if led.routed:
+            # The first routed cycle records the sticky switch marker (the
+            # real wall clock), before any order.
+            await asyncio.to_thread(led.ensure_marked, may_persist)
+        report.ledger_mode = led.mode
+        report.ledger_blocked_reason = led.blocked_reason
         price = float("nan")
         buy_px = sell_px = float("nan")
         if ext is not None:
@@ -709,35 +813,56 @@ async def run_forward_tests(
             buy_px = sell_px = price
         report.price = _json_num(price)
         ids = all_sleeve_ids()
-        open_pos = await broker.get_open_positions()
-        sleeve_pos = [p for p in open_pos if p.strategy_id in set(ids)]
-        account = await broker.get_account()
-        store = broker.store
-        stats = await asyncio.to_thread(store.closed_trade_stats_by_strategy, ids)
+        idset = set(ids)
+        by_ledger = await led.open_positions(ids)
+        main_pos = by_ledger.get(slg.MAIN, [])
+        # Before the switch: the whole main book (the sleeves' SOD rule reads
+        # it, as always). After: the sleeves ledger's own book.
+        ledger_book = main_pos if not led.switched else by_ledger.get(slg.SLEEVES, [])
+        sleeve_pos = [p for p in main_pos if p.strategy_id in idset]
+        slv_pos = [p for p in by_ledger.get(slg.SLEEVES, []) if p.strategy_id in idset]
+        if not led.switched:
+            account = await broker.get_account()
+        elif led.sleeves is not None and slg.SLEEVES in by_ledger:
+            account = await led.account(slg.SLEEVES)
+        else:
+            account = None
+        stats = await asyncio.to_thread(led.union_call, "closed_trade_stats_by_strategy", ids) or {}
         start, end = _session_bounds_utc(session)
         traded_today = await asyncio.to_thread(
-            store.strategies_with_orders_between, ids, start, end)
+            led.union_call, "strategies_with_orders_between", ids, start, end) or set()
         # Sleeves with an order the paper participation cap cut short this
         # session (status partially_filled): they may finish it this session.
         try:
             capped_today = await asyncio.to_thread(
-                store.strategies_with_partial_orders_between, ids, start, end)
+                led.union_call, "strategies_with_partial_orders_between", ids, start, end) or set()
         except Exception as exc:  # noqa: BLE001 - unknown: keep once-per-session
             logger.warning("forward-test sleeves: partial-order lookup failed: %s", exc)
             capped_today = set()
 
+        # Per sleeve: SPY held on main (all of it before the switch; the
+        # legacy position after it) and on the sleeves ledger.
         states: Dict[str, SleeveState] = {}
-        for p in sleeve_pos:
+        main_qty: Dict[str, float] = {}
+        slv_qty: Dict[str, float] = {}
+        for p, book in [(p, main_qty) for p in sleeve_pos] + [(p, slv_qty) for p in slv_pos]:
             if p.symbol.upper() != SLEEVE_SYMBOL:
                 continue
-            states[p.strategy_id] = SleeveState(
-                held_qty=float(p.qty), avg_entry_price=float(p.avg_entry_price),
-                market_value=float(p.market_value), unrealized_pl=float(p.unrealized_pl),
-                mark_is_estimated=bool(getattr(p, "mark_is_estimated", False)),
-            )
+            st = states.setdefault(p.strategy_id, SleeveState())
+            book[p.strategy_id] = book.get(p.strategy_id, 0.0) + float(p.qty)
+            st.market_value += float(p.market_value)
+            st.unrealized_pl += float(p.unrealized_pl)
+            st.mark_is_estimated = st.mark_is_estimated or bool(getattr(p, "mark_is_estimated", False))
+            if book is main_qty and not led.switched:
+                st.held_qty = book[p.strategy_id]
+                st.avg_entry_price = float(p.avg_entry_price)
+        if led.switched:
+            for sid, st in states.items():
+                st.held_qty = slv_qty.get(sid, 0.0)
+                st.legacy_qty = main_qty.get(sid, 0.0)
         for sid, st in stats.items():
             states.setdefault(sid, SleeveState()).realized_pnl = float(st["realized_pnl"])
-        income = await asyncio.to_thread(sleeve_income_by_strategy, store, ids)
+        income = await asyncio.to_thread(_union_income, led, ids)
         for sid, amt in income.items():
             states.setdefault(sid, SleeveState()).income_pnl = amt
 
@@ -746,16 +871,37 @@ async def run_forward_tests(
         plans: List[SleevePlan] = []
         for t in targets:
             st = states.get(t.strategy_id, SleeveState())
+            legacy = st.legacy_qty
             if not math.isfinite(price):
                 plan = SleevePlan(t.strategy_id, float("nan"), float("nan"),
                                   skip="no live SPY quote")
+            elif led.switched and legacy and led.entries_allowed:
+                # The switch (operator Q3): close the legacy SPY position on
+                # main, then reopen the target on the sleeves ledger once main
+                # reads flat for this sleeve (F1). A forced re-establishment:
+                # no band, no once-per-session rule. Held on main while the
+                # target cannot be measured (never closed into a guess).
+                plan = plan_sleeve(t, st, price=price, sleeve_cash=sleeve_cash, band=0.0)
+                if plan.skip not in (None, "at target"):
+                    plan = SleevePlan(t.strategy_id, plan.sleeve_equity, plan.target_qty,
+                                      skip=f"switch: legacy SPY position held on main ({plan.skip})")
+                else:
+                    plan.skip = None
+                    plan.orders.insert(0, PlannedOrder(
+                        t.strategy_id, "sell" if legacy > 0 else "buy", abs(legacy), False, True,
+                        plan.target_qty, meta={"ledger": slg.MAIN, "switch_close": True}))
             else:
+                held_any = st.held_qty + st.legacy_qty
+                if led.switched and not led.entries_allowed:
+                    # Entries blocked: plan on everything the sleeve holds;
+                    # only reductions survive below, split main first.
+                    st = dataclasses.replace(st, held_qty=held_any, legacy_qty=0.0)
                 plan = plan_sleeve(t, st, price=price, sleeve_cash=sleeve_cash, band=band)
                 if t.strategy_id in traded_today:
                     # Once per session, except a sleeve left on the wrong side of
                     # its target (a flip whose close filled and whose open was
                     # rejected): it may retry this session.
-                    if plan.orders and off_target_side(plan.target_qty, st.held_qty):
+                    if plan.orders and off_target_side(plan.target_qty, held_any):
                         plan.skip = "retry: off target after an earlier order this session"
                     elif plan.orders and t.strategy_id in capped_today:
                         # The remainder of a capped (partially filled) order:
@@ -766,13 +912,24 @@ async def run_forward_tests(
                     else:
                         plan = SleevePlan(t.strategy_id, float("nan"), float("nan"),
                                           skip="already traded this session")
+            if led.switched and not led.entries_allowed:
+                # Fail closed: no sleeve entry anywhere; reductions of what a
+                # ledger holds still run there (main first), and a legacy
+                # position is never force-closed without a reopen.
+                plan.orders = [o for o in plan.orders if o.closing]
+                plan.skip = plan.skip or f"no sleeve entries: {led.blocked_reason}"
+            if led.switched:
+                plan.orders = _split_by_ledger(plan.orders, main_qty.get(t.strategy_id, 0.0),
+                                               slv_qty.get(t.strategy_id, 0.0), led)
             plans.append(plan)
 
         equity = float(getattr(account, "equity", float("nan")))
-        current_gross = sum(abs(float(p.market_value)) for p in sleeve_pos)
+        current_gross = sum(abs(float(p.market_value)) for p in sleeve_pos + slv_pos)
         if not math.isfinite(price):
             pass  # every plan is already skipped: "no live SPY quote"
         elif math.isfinite(equity) and equity > 0:
+            # After the switch the base is the sleeves ledger's equity and the
+            # gross counts both ledgers' sleeve positions (legacy included).
             apply_gross_cap(plans, current_gross=current_gross, price=price,
                             cap=float(settings.FORWARD_TEST_MAX_ACCOUNT_FRACTION) * equity)
         else:
@@ -783,10 +940,16 @@ async def run_forward_tests(
 
         # Same start-of-day rule as main_pipeline (usually already recorded
         # by its order step earlier in this cycle; execution/unpriced_marks.py
-        # for a book with cost-basis marks).
+        # for a book with cost-basis marks). After the switch: the sleeves
+        # ledger's own start-of-day file.
+        entry_ledger = led.entry_ledger or slg.SLEEVES
+
         def _record_sod():
-            return sod.for_risk_gate(account, open_pos, now,
-                                     record=may_persist is None or bool(may_persist()))
+            if account is None:
+                return None
+            kw = {} if not led.switched else {"ledger": slg.SLEEVES}
+            return sod.for_risk_gate(account, ledger_book, now,
+                                     record=may_persist is None or bool(may_persist()), **kw)
 
         start_of_day_equity = await asyncio.to_thread(_record_sod)
         # The sleeves' own risk context: only sleeve positions (the gate's
@@ -794,7 +957,7 @@ async def run_forward_tests(
         # rebalances wait for the next cycle).
         risk_ctx = RiskContext(
             macro=macro_dto,
-            open_positions=sleeve_pos,
+            open_positions=sleeve_pos if not led.switched else slv_pos,
             account=account,
             current_prices={SLEEVE_SYMBOL: price} if math.isfinite(price) else {},
             start_of_day_equity=start_of_day_equity,
@@ -802,24 +965,44 @@ async def run_forward_tests(
             is_premium_sell_strategy=False,
             paper_session=ext,
         )
+        # Legacy reductions on main after the switch: only that sleeve's main
+        # rows, no account snapshot (only risk-increasing orders need one, and
+        # main never gets one from a sleeve after the switch).
+        main_ctx = dataclasses.replace(risk_ctx, open_positions=sleeve_pos, account=None,
+                                       start_of_day_equity=None)
         risk_skip = sleeve_risk_skip_keeping_missing_macro(macro_dto)
         report.skipped_risk_checks = sorted(risk_skip)
         if risk_skip:
             logger.info("forward test: sleeve orders skip the risk checks %s "
                         "(FORWARD_TEST_SKIP_REGIME_GATES)", ", ".join(sorted(risk_skip)))
-        om = OrderManager(broker, dry_run=dry_run, risk_gate=PreTradeRiskGate(),
-                          risk_skip=risk_skip)
+        if not led.switched:
+            om_main = OrderManager(broker, dry_run=dry_run, risk_gate=PreTradeRiskGate(),
+                                   risk_skip=risk_skip)
+
+            def _om(_ledger: str) -> Any:
+                return om_main
+        else:
+            def _om(ledger_: str) -> Any:
+                return led.order_manager(ledger_, risk_skip=risk_skip)
+            # One pacer across both ledgers' gates (each gate counts its own
+            # orders): the sleeves' order rate stays what it was on one ledger.
+            if pacer is None:
+                from execution.priority_queue import RateWindowPacer
+
+                pacer = RateWindowPacer(getattr(settings, "MAX_ORDER_RATE_PER_MIN", None))
         results: Dict[str, List[Dict[str, Any]]] = {}
         # Short collateral: a new long BUY may spend only the cash beyond
         # every sleeve short's buy-back reserve, tracked through this run's
         # fills (a filled cover releases its reserve, a filled short adds one).
+        # After the switch: the sleeves ledger's cash and its own shorts (a
+        # legacy short on main is covered from main's cash by main's store).
         try:
             cash_now = float(getattr(account, "cash", float("nan")))
         except (TypeError, ValueError):
             cash_now = float("nan")
         reserves: Dict[str, float] = {}
         held_short: Dict[str, float] = {}
-        for p in sleeve_pos:
+        for p in (sleeve_pos if not led.switched else slv_pos):
             if p.symbol.upper() == SLEEVE_SYMBOL:
                 _any, r = sleeve_short_reserve([p])
                 if _any:
@@ -830,7 +1013,8 @@ async def run_forward_tests(
                         pass
         for plan in plans:
             flipped = False
-            for o in plan.orders:
+            for i_o, o in enumerate(plan.orders):
+                o_ledger = (o.meta or {}).get("ledger") or (slg.MAIN if not led.switched else entry_ledger)
                 if may_persist is not None and not may_persist():
                     # An abandoned cycle (step timeout, cycle ended) places
                     # nothing more: a paper order is a durable write too.
@@ -883,7 +1067,9 @@ async def run_forward_tests(
                     # The known session (the fill is tagged with it).
                     intent.session = ext or "regular"
                     intent.decision_context = (
-                        {"kind": "exit", "close_reason": "rebalance"} if o.closing else
+                        {"kind": "exit",
+                         "close_reason": ("ledger_switch" if (o.meta or {}).get("switch_close")
+                                          else "rebalance")} if o.closing else
                         {"kind": "entry", "provenance": "signal_driven",
                          "provenance_tag": f"forward_test:{o.strategy_id}"[:100],
                          "decision_rationale": (
@@ -891,14 +1077,15 @@ async def run_forward_tests(
                              f"{plan.target_qty * price / plan.sleeve_equity:+.3f} of sleeve equity"
                          )[:500]}
                     )
-                    ctx = dataclasses.replace(risk_ctx, timestamp=wall)
+                    base_ctx = risk_ctx if (not led.switched or o_ledger == slg.SLEEVES) else main_ctx
+                    ctx = dataclasses.replace(base_ctx, timestamp=wall)
                     if not o.closing and flipped:
                         # The flip's close filled: judge the open against the
                         # book without that position. With the stale snapshot
                         # a short->long open would look like a buy-to-cover
                         # and skip every risk-increasing check.
                         ctx = dataclasses.replace(ctx, open_positions=[
-                            p for p in risk_ctx.open_positions
+                            p for p in base_ctx.open_positions
                             if not (p.strategy_id == o.strategy_id
                                     and p.symbol.upper() == SLEEVE_SYMBOL)])
                     if o.side == "buy" and not o.closing:
@@ -912,8 +1099,12 @@ async def run_forward_tests(
                             break
                     # The flip's open gets its own client_order_id bucket: with
                     # |held| == target its (strategy, symbol, side, qty) equal
-                    # the close's, and the shared id would dedup it away.
+                    # the close's, and the shared id would dedup it away. A
+                    # sleeves-ledger order's bucket is offset again (F9).
                     coid_ts = now + timedelta(seconds=60) if (not o.closing and flipped) else now
+                    coid_ts = slg.coid_timestamp(coid_ts, o_ledger)
+                    if pacer is not None:
+                        await pacer.wait_for_slot()
                     # Re-checked after the awaited session / exit-bid reads,
                     # right before submission: a cycle abandoned during them
                     # places nothing more.
@@ -922,11 +1113,13 @@ async def run_forward_tests(
                             {"side": o.side, "qty": o.qty, "status": "skipped",
                              "error": "cycle abandoned"})
                         continue
-                    res = await om.submit_order_with_idempotency(
+                    res = await _om(o_ledger).submit_order_with_idempotency(
                         intent, timestamp=coid_ts, risk_context=ctx)
-                    results.setdefault(o.strategy_id, []).append(
-                        {"side": o.side, "qty": o.qty, "status": res.status.value,
-                         "error": res.error_message})
+                    row = {"side": o.side, "qty": o.qty, "status": res.status.value,
+                           "error": res.error_message}
+                    if led.switched:
+                        row["ledger"] = o_ledger
+                    results.setdefault(o.strategy_id, []).append(row)
                     status = str(res.status.value).lower()
                     try:
                         filled = float(res.filled_qty or 0.0)
@@ -938,14 +1131,16 @@ async def run_forward_tests(
                         fpx = price
                     ok = status in ("accepted", "filled", "partially_filled", "pending")
                     has_fill = math.isfinite(filled) and filled > 0
-                    if o.side == "buy" and (ok or has_fill):
+                    on_cash_ledger = not led.switched or o_ledger == slg.SLEEVES
+                    if on_cash_ledger and o.side == "buy" and (ok or has_fill):
                         # An accepted/pending BUY can still fill: charge the
                         # larger of its filled value and its intended cost.
                         spent = max(o.qty * buy_px, (filled if has_fill else 0.0) * fpx)
                         cash_now -= spent if math.isfinite(spent) else float("inf")
-                    elif o.side == "sell" and has_fill:
+                    elif on_cash_ledger and o.side == "sell" and has_fill:
                         cash_now += filled * fpx
-                    if has_fill and o.side == "buy" and o.closing and o.strategy_id in reserves:
+                    if on_cash_ledger and has_fill and o.side == "buy" and o.closing \
+                            and o.strategy_id in reserves:
                         # A cover releases its share of the reserve it set
                         # (by quantity, not by the fill's value).
                         held = held_short.get(o.strategy_id, 0.0)
@@ -953,7 +1148,7 @@ async def run_forward_tests(
                         left = reserves[o.strategy_id] * (1.0 - frac)
                         reserves[o.strategy_id] = 0.0 if frac >= 1.0 else left
                         held_short[o.strategy_id] = max(0.0, held - filled)
-                    elif has_fill and o.allow_short:
+                    elif on_cash_ledger and has_fill and o.allow_short:
                         reserves[o.strategy_id] = reserves.get(o.strategy_id, 0.0) + (
                             filled * fpx * (1.0 + SHORT_COLLATERAL_CUSHION))
                         held_short[o.strategy_id] = held_short.get(o.strategy_id, 0.0) + filled
@@ -962,6 +1157,22 @@ async def run_forward_tests(
                             # Never open the new side over a position the
                             # close failed to remove.
                             break
+                        if led.switched and o_ledger == slg.MAIN and \
+                                any(not x.closing or (x.meta or {}).get("ledger") == slg.SLEEVES
+                                    for x in plan.orders[i_o + 1:]):
+                            # F1: the sleeves ledger opens only after main
+                            # reads FLAT for this sleeve (a capped close can
+                            # leave a residual): re-read the main table.
+                            flat, why_not = await asyncio.to_thread(
+                                _main_flat, led, o.strategy_id)
+                            if not flat:
+                                results.setdefault(o.strategy_id, []).append(
+                                    {"side": "-", "qty": 0.0, "status": "skipped",
+                                     "error": f"switch: main legacy {SLEEVE_SYMBOL} position not "
+                                              f"flat yet ({why_not}); the sleeves ledger waits"})
+                                plan.skip = plan.skip or "switch: waiting for main to read flat"
+                                break
+                            continue  # a ledger move, not a flip: no coid bump
                         flipped = True
                 except KillSwitchActiveError as exc:
                     logger.critical("forward test %s: kill switch active (%s)", o.strategy_id, exc)
@@ -978,15 +1189,20 @@ async def run_forward_tests(
         for t in targets:
             p = by_id[t.strategy_id]
             st = states.get(t.strategy_id, SleeveState())
-            report.sleeves.append({
+            row = {
                 "strategy_id": t.strategy_id, "strategy": t.strategy, "variant": t.variant,
                 "exposure": _json_num(t.exposure), "as_of": t.as_of,
-                "target_reason": t.reason, "held_qty": _json_num(st.held_qty),
+                "target_reason": t.reason, "held_qty": _json_num(st.held_qty + st.legacy_qty),
                 "sleeve_equity": _json_num(p.sleeve_equity),
                 "income_pnl": _json_num(st.income_pnl),
                 "target_qty": _json_num(p.target_qty), "skip": p.skip,
                 "orders": results.get(t.strategy_id, []),
-            })
+            }
+            if led.switched:
+                # Per ledger at the start of the cycle (before this run's orders).
+                row["held_qty_by_ledger"] = {"main": _json_num(st.legacy_qty),
+                                             "sleeves": _json_num(st.held_qty)}
+            report.sleeves.append(row)
         report.ran = True
         n_orders = sum(len(v) for v in results.values())
         logger.info("forward test: %d sleeves, %d orders (session %s, SPY quote %.2f, signal close %.2f)",

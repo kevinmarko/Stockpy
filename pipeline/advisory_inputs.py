@@ -376,10 +376,23 @@ def _rule_arm_sleeve_symbols(studies: Iterable[Any]) -> Dict[str, List[str]]:
             return out
         from data.paper_account_store import PaperAccountStore
 
-        entry_ts = PaperAccountStore(readonly=True).open_position_entry_ts_by_strategy(list(ids))
+        main_store = PaperAccountStore(readonly=True)
+        entry_ts = dict(main_store.open_position_entry_ts_by_strategy(list(ids)) or {})
     except Exception as exc:  # noqa: BLE001 -- universe build must never fail on this
         logger.warning("Universe: could not read open rule-arm sleeve positions: %s", exc)
         return {sid: [] for sid in out}
+    # From the paper-sleeves switch new rule-arm positions open on the sleeves
+    # ledger (legacy ones wind down on main): both ledgers' holdings.
+    try:
+        from execution.paper_sleeves_ledger import sleeves_reader_store
+
+        sl_store = sleeves_reader_store(main_engine=getattr(main_store, "engine", None))
+        if sl_store is not None:
+            for k, ts in (sl_store.open_position_entry_ts_by_strategy(list(ids)) or {}).items():
+                entry_ts.setdefault(k, ts)
+    except Exception as exc:  # noqa: BLE001 -- main's holdings still count
+        logger.warning("Universe: could not read rule-arm sleeve positions on the paper-sleeves "
+                       "ledger: %s", exc)
     latest: Dict[str, Dict[str, float]] = {}
     for (strategy_id, sym), ts in (entry_ts or {}).items():
         sid = ids.get(str(strategy_id))
