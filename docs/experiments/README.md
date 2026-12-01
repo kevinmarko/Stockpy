@@ -173,6 +173,13 @@ dependence is k·α (25% at five studies at α = 0.05). An adopted effect is bia
 | S6 | Kelly lower-bound weight against the flat probe weight | shadow ledger (sizing pairs, `rule_shadow_sizing`) | registered 2026-11-27, queued (2nd; collection and read built 2026-11-28; started 2026-11-30 under the cap of 5, activates behind S4 on the same daily queue run; ADOPT writes `PAPER_PIPELINE_FLAT_PROBE_SIZING`) | [s6_sizing.md](s6_sizing.md) |
 | S5 | Trailing stop and time stop against the 2.5×ATR stop | shadow ledger (exit-rule legs, `kind="exit_rules"`) | registered 2026-11-27, queued (3rd; collection and read built 2026-11-29, started 2026-11-30 under the cap of 5, activates behind S6 on the same daily queue run (no longer waits for S2), at the ATR multiple then in force; held while that multiple is unusable; an ADOPT writes the arm's paper-only key: B `PAPER_PIPELINE_TRAILING_STOP_ENABLED`, C `PAPER_PIPELINE_TIME_STOP_SESSIONS`) | [s5_exit_rules.md](s5_exit_rules.md) |
 
+Pre-reads (replays over stored data that gate whether a study is worth
+registering; never a study's read, no verdict):
+
+| Pre-read | Question | Source | Status | File |
+|---|---|---|---|---|
+| Limit-entry replay | ATR-offset LIMIT entries (k × ATR below the decision price, then market at expiry) vs market entries, as implementation shortfall per signal | stored daily bars + past main_pipeline BUYs (`entry_decisions`, `paper_orders` or `paper_entry_snapshots`) | tooling built 2026-11-30; gates the draft limit-price study | [limit_entry_replay.md](limit_entry_replay.md) |
+
 Paper lab studies (strategy sleeves and forecast shadows, outside
 main_pipeline and outside `MAX_ACTIVE_STUDIES`) have their own rules and
 index in [lab_README.md](lab_README.md): L1 momentum, L2 ML ranker, L3
