@@ -131,3 +131,68 @@ def test_quote_down_with_fresh_ttm_still_maps(fmp, clock, monkeypatch):
     provider.get_fundamentals("AAPL")
     assert fmp["counts"]["ratios_ttm"] == 2
     assert fmp["counts"]["key_metrics_ttm"] == 1
+
+
+# ---------------------------------------------------------------------------
+# Review round F7 / F8
+# ---------------------------------------------------------------------------
+
+def test_a_split_sized_move_refetches_ratios_instead_of_rescaling(fmp, clock):
+    # F7: a 2:1 split halves the price; the cached payload's EPS / book value
+    # are on the old share basis, so rescaling P/E by 50/100 would be wrong.
+    provider = md.FMPProvider(api_key="k")
+    provider.get_fundamentals("AAPL")
+    fmp["payloads"]["quote"] = [{"price": 50.0, "marketCap": 2_000_000.0}]
+    fmp["payloads"]["ratios_ttm"] = [{"priceToEarningsRatioTTM": 20.0, "netIncomePerShareTTM": 2.5,
+                                      "priceToBookRatioTTM": 4.0, "bookValuePerShareTTM": 12.5,
+                                      "dividendYieldTTM": 0.02, "grossProfitMarginTTM": 0.4}]
+    out = provider.get_fundamentals("AAPL")
+    assert fmp["counts"]["ratios_ttm"] == 2  # refetched, not rescaled
+    assert out["trailingPE"] == pytest.approx(20.0)  # the new-basis answer
+    assert out["bookValue"] == pytest.approx(12.5)
+    provider.get_fundamentals("AAPL")  # the refetch re-stamped the cache at 50
+    assert fmp["counts"]["ratios_ttm"] == 2
+
+
+def test_a_split_sized_move_with_the_refetch_failing_drops_the_price_ratios(fmp, clock, monkeypatch):
+    from data import fmp_client
+
+    provider = md.FMPProvider(api_key="k")
+    provider.get_fundamentals("AAPL")
+    fmp["payloads"]["quote"] = [{"price": 50.0, "marketCap": 2_000_000.0}]
+
+    def _down(symbol):
+        raise FMPUnavailable("down")
+
+    monkeypatch.setattr(fmp_client, "ratios_ttm", _down)
+    out = provider.get_fundamentals("AAPL")
+    assert math.isnan(out["trailingPE"]) and math.isnan(out["priceToBook"])  # never 20 x 0.5
+    assert math.isnan(out["dividendYield"])
+
+
+def test_rescale_bound_unit():
+    stamped = [{"priceToEarningsRatioTTM": 20.0, md._QUOTE_PRICE_STAMP: 100.0}]
+    assert not md.FMPProvider._ratios_stamp_moved_too_far(stamped, [{"price": 124.0}])
+    assert md.FMPProvider._ratios_stamp_moved_too_far(stamped, [{"price": 126.0}])
+    assert md.FMPProvider._ratios_stamp_moved_too_far(stamped, [{"price": 50.0}])
+    assert not md.FMPProvider._ratios_stamp_moved_too_far(stamped, None)
+    out = md.FMPProvider._refresh_cached_ratios(stamped, [{"price": 50.0}])[0]
+    assert out["priceToEarningsRatioTTM"] is None  # out of bound: dropped, not rescaled
+    ok = md.FMPProvider._refresh_cached_ratios(stamped, [{"price": 120.0}])[0]
+    assert ok["priceToEarningsRatioTTM"] == pytest.approx(24.0)
+
+
+@pytest.mark.parametrize("bad_price", [0.0, -5.0])
+def test_a_non_positive_quote_price_is_not_stamped_or_cached(fmp, clock, bad_price):
+    # F8: a zero / negative quote price must not be stamped: the cached copy
+    # would then drop P/E, P/B and yield for a whole day.
+    fmp["payloads"]["quote"] = [{"price": bad_price, "marketCap": 2_000_000.0}]
+    provider = md.FMPProvider(api_key="k")
+    provider.get_fundamentals("AAPL")
+    fmp["payloads"]["quote"] = [{"price": 100.0, "marketCap": 2_000_000.0}]
+    out = provider.get_fundamentals("AAPL")
+    assert fmp["counts"]["ratios_ttm"] == 2  # not cached: fetched fresh
+    assert out["trailingPE"] == pytest.approx(20.0)
+    assert md._stamp_quote_price([{"a": 1}], [{"price": bad_price}]) == [{"a": 1}]
+    assert not md.FMPProvider._static_payload_is_cacheable(
+        "ratios_ttm", [{"a": 1, md._QUOTE_PRICE_STAMP: bad_price}])

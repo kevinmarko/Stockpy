@@ -98,8 +98,10 @@ class EvaluationEngine:
         hourly window (``FMP_HOURLY_HISTORY_DAYS``) with nothing stored has
         no hourly bars (None, no request: the old trailing-30-day window
         would have sliced a TRUNCATED hold whose first bar is not the entry
-        bar); a failed fetch is not retried for that trade until the next
-        ET day. The request covers entry..today, not a fixed 30 days.
+        bar); a fetched frame that does not span entry..exit
+        (``hold_window_bars.frame_covers_hold``) is neither used nor stored;
+        a failed fetch is not retried for that trade until the next ET day.
+        The request covers entry..today, not a fixed 30 days.
         """
         if symbol is None or intraday_provider is None:
             return None
@@ -148,6 +150,18 @@ class EvaluationEngine:
                 hourly_df = hourly_df.copy()
                 hourly_df.index = hourly_df.index.tz_convert(None)
 
+            if not _hwb.frame_covers_hold(hourly_df.index, entry_ts, exit_ts):
+                # A frame that does not span the hold (it starts after the
+                # entry or ends before the exit's session) would slice a
+                # truncated hold: neither stored nor used (daily bars), and
+                # latched like a failed fetch.
+                _hwb.mark_fetch_failed(sym, entry_ts, exit_ts, now)
+                telemetry.debug(json.dumps({
+                    "event": "intraday_excursion_unavailable",
+                    "symbol": sym,
+                    "reason": "hourly_frame_does_not_cover_hold",
+                }))
+                return None
             hourly_hold = hourly_df.loc[entry_ts:exit_ts]
             if _hwb.hold_is_final(exit_ts, now):
                 _hwb.save(sym, entry_ts, exit_ts, hourly_hold,

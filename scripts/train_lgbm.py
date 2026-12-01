@@ -517,9 +517,12 @@ class _StoreBarsDataEngine:
     bars are read offline. Replaces ``DataEngine.fetch_technical_raw``, which
     downloaded ~2 years per ticker from FMP on every run with no admission.
 
-    Raises ``NotAdmitted`` when the job was refused before any request and
-    ``PartialAdmission`` on a budget-truncated prefix: nothing is trained on a
-    partial real panel. A ticker the store could not serve is absent (logged).
+    Raises ``NotAdmitted`` when the job was refused before any request,
+    ``PartialAdmission`` on a budget-truncated prefix and
+    ``eod_bar_store.JobStopped`` when the admitted job stopped part-way (an
+    outage: the tickers after the stop were never asked): nothing is trained
+    on a partial real panel. A ticker that failed on its own (FMP has no
+    such symbol, a malformed answer) is absent (logged).
     """
 
     def __init__(self, *, force: bool = False) -> None:
@@ -547,8 +550,11 @@ class _StoreBarsDataEngine:
             raise NotAdmitted(res.job)
         if res.job is not None and not res.job.complete:
             raise eod_bar_store.PartialAdmission(res.job)
+        stop = eod_bar_store.job_stop_cause(res.unavailable)
+        if stop is not None:
+            raise eod_bar_store.JobStopped(stop, res.unavailable)
         if res.unavailable:
-            logger.warning("FMP bar store could not serve %d ticker(s): %s",
+            logger.warning("FMP bar store could not serve %d ticker(s) (per-ticker failures, dropped): %s",
                            len(res.unavailable), res.unavailable)
         return {s: f.tail(_STORE_BARS_PER_TICKER) for s, f in res.frames.items() if not f.empty}
 
@@ -787,6 +793,9 @@ def main(argv: Optional[list[str]] = None) -> int:
         return EXIT_NOT_ADMITTED
     except eod_bar_store.PartialAdmission as exc:
         logger.error("FMP bar store admitted only part of the tickers (%s); nothing trained.", exc)
+        return 1
+    except eod_bar_store.JobStopped as exc:
+        logger.error("%s; nothing trained. Rerun once FMP answers again.", exc)
         return 1
 
     print("\n=== LGBM Ranker Training Summary ===")

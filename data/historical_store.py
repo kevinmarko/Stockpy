@@ -5299,8 +5299,9 @@ class HistoricalStore:
         if int(fetch_days) >= int(lookback_days):
             frame = raw_df
         else:
-            frame = _splice_same_vendor_tail(
-                _fallback_frame_cache_reusable(symbol, lookback_days), raw_df
+            reusable = _fallback_frame_cache_reusable(symbol, lookback_days)
+            frame = None if reusable is None else _splice_same_vendor_tail(
+                reusable[1], raw_df, kept_stored_at=reusable[0]
             )
             if frame is not None:
                 logger.info(
@@ -6063,10 +6064,11 @@ def _fallback_frame_cache_put(symbol: str, lookback_days: int, frame: pd.DataFra
 
 def _fallback_frame_cache_lookup(
     symbol: str, lookback_days: int, max_age: float
-) -> Optional[pd.DataFrame]:
-    """A trimmed copy of *symbol*'s kept fallback frame when it is younger
-    than *max_age* and covers the trailing *lookback_days* window, else None.
-    Never raises (a failure reads as a miss)."""
+) -> Optional[Tuple[float, pd.DataFrame]]:
+    """``(epoch seconds stored, trimmed copy)`` of *symbol*'s kept fallback
+    frame when it is younger than *max_age* and covers the trailing
+    *lookback_days* window, else None. Never raises (a failure reads as a
+    miss)."""
     sym = str(symbol).upper()
     try:
         with _FALLBACK_FRAME_CACHE_LOCK:
@@ -6081,7 +6083,7 @@ def _fallback_frame_cache_lookup(
             if covers_from > _bars_lookback_cutoff(int(lookback_days)):
                 return None  # kept for a narrower window than this caller's
             out = _copy_bars_frame(frame)
-        return _trim_to_lookback(out, lookback_days)
+        return ts, _trim_to_lookback(out, lookback_days)
     except Exception as exc:  # noqa: BLE001 - a miss: the store fetches as usual
         logger.debug("_fallback_frame_cache_lookup(%s) failed: %s", symbol, exc)
         return None
@@ -6092,13 +6094,17 @@ def _fallback_frame_cache_get(symbol: str, lookback_days: int) -> Optional[pd.Da
     *lookback_days* window, while it is younger than
     ``_FALLBACK_FRAME_CACHE_TTL_SECONDS`` and was fetched for a window at least
     that wide, else None. Never raises."""
-    return _fallback_frame_cache_lookup(symbol, lookback_days, _FALLBACK_FRAME_CACHE_TTL_SECONDS)
+    hit = _fallback_frame_cache_lookup(symbol, lookback_days, _FALLBACK_FRAME_CACHE_TTL_SECONDS)
+    return None if hit is None else hit[1]
 
 
-def _fallback_frame_cache_reusable(symbol: str, lookback_days: int) -> Optional[pd.DataFrame]:
+def _fallback_frame_cache_reusable(
+    symbol: str, lookback_days: int
+) -> Optional[Tuple[float, pd.DataFrame]]:
     """Like :func:`_fallback_frame_cache_get` but up to
-    ``_FALLBACK_FRAME_REUSE_SECONDS`` old: a frame to splice a same-vendor
-    top-up onto (:func:`_splice_same_vendor_tail`), never served as is."""
+    ``_FALLBACK_FRAME_REUSE_SECONDS`` old, and with the epoch seconds it was
+    stored: a frame to splice a same-vendor top-up onto
+    (:func:`_splice_same_vendor_tail`), never served as is."""
     return _fallback_frame_cache_lookup(symbol, lookback_days, _FALLBACK_FRAME_REUSE_SECONDS)
 
 
@@ -6129,18 +6135,39 @@ def _closes_agree(a: pd.DataFrame, b: pd.DataFrame) -> Optional[bool]:
         return False
 
 
-def _splice_same_vendor_tail(kept: pd.DataFrame, tail: pd.DataFrame) -> Optional[pd.DataFrame]:
+def _first_unsettled_bar_date(stored_at: float) -> pd.Timestamp:
+    """The first bar date that was NOT final at epoch *stored_at*: the stored
+    ET date itself, or the next date once past ``_BAR_FINAL_CUTOFF_ET``."""
+    stored_et = datetime.fromtimestamp(float(stored_at), tz=_SENTIMENT_ET)
+    day = pd.Timestamp(stored_et.date())
+    return day + pd.Timedelta(days=1) if _past_bar_final_cutoff(stored_et) else day
+
+
+def _splice_same_vendor_tail(
+    kept: pd.DataFrame, tail: pd.DataFrame, kept_stored_at: Optional[float] = None
+) -> Optional[pd.DataFrame]:
     """*kept* (an earlier fallback frame) with *tail* (a fresh small top-up)
     spliced on, when both come from the SAME vendor and agree on every common
     date within the drift tolerance; the tail's rows win on the common dates
     and the result carries the tail's ``attrs``. None otherwise (no overlap, a
     mismatch such as a dividend re-adjustment, another vendor): the caller then
-    re-requests the whole window. Never raises."""
+    re-requests the whole window. Never raises.
+
+    *kept_stored_at* (epoch seconds the kept frame was stored): its rows dated
+    on or after the first bar date that was not final then
+    (:func:`_first_unsettled_bar_date`, e.g. today's bar kept at 10:00 ET)
+    were in progress, so they are left out of the agreement check and
+    dropped; the tail's rows serve those dates."""
     try:
         if kept is None or tail is None or kept.empty or tail.empty:
             return None
         if _attrs_source(kept) is None or _attrs_source(kept) != _attrs_source(tail):
             return None
+        if kept_stored_at is not None:
+            unsettled_from = _first_unsettled_bar_date(kept_stored_at)
+            kept = kept[pd.DatetimeIndex(kept.index).normalize() < unsettled_from]
+            if kept.empty:
+                return None
         if _closes_agree(kept, tail) is not True:
             return None
         k = kept.copy()
@@ -6195,6 +6222,28 @@ def _readonly_cache_put(symbol: str, db_last_bar: Optional[pd.Timestamp], kind: 
         logger.debug("_readonly_cache_put(%s) failed: %s", symbol, exc)
 
 
+def _in_progress_bar_now_final(stored_at: float, frame: pd.DataFrame, now: float) -> bool:
+    """True when *frame*, stored at epoch *stored_at*, holds a bar that was
+    still in progress then (dated on or after
+    :func:`_first_unsettled_bar_date`) and that bar's day is past its final
+    cutoff at *now*: the entry must not outlive the cutoff (a 15:45 ET tail
+    would otherwise serve its mid-session close until 16:40, unmarked). Never
+    raises; an unreadable entry counts as True (refetched)."""
+    try:
+        if frame is None or frame.empty:
+            return False
+        unsettled_from = _first_unsettled_bar_date(stored_at)
+        last_bar = pd.Timestamp(pd.DatetimeIndex(frame.index)[-1]).normalize()
+        if last_bar < unsettled_from:
+            return False
+        now_et = datetime.fromtimestamp(float(now), tz=_SENTIMENT_ET)
+        now_day = pd.Timestamp(now_et.date())
+        return now_day > last_bar or (now_day == last_bar and _past_bar_final_cutoff(now_et))
+    except Exception as exc:  # noqa: BLE001 - a miss: refetched
+        logger.debug("_in_progress_bar_now_final failed: %s", exc)
+        return True
+
+
 def _readonly_cache_get(
     symbol: str, lookback_days: int, db_last_bar: Optional[pd.Timestamp]
 ) -> Optional[Tuple[str, pd.DataFrame]]:
@@ -6209,7 +6258,11 @@ def _readonly_cache_get(
             if entry is None:
                 return None
             ts, entry_last, kind, frame, covers_from = entry
-            if not _fallback_cache_entry_fresh(ts, _fallback_cache_clock()) or entry_last != last:
+            now = _fallback_cache_clock()
+            if (
+                not _fallback_cache_entry_fresh(ts, now) or entry_last != last
+                or _in_progress_bar_now_final(ts, frame, now)
+            ):
                 _READONLY_TAIL_CACHE.pop(sym, None)
                 return None
             if kind == "whole" and (covers_from is None

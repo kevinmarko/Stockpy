@@ -26,6 +26,20 @@ from tests.test_historical_store import (  # noqa: F401 - pr1b_seeded is a fixtu
 from tests.test_historical_store_integrity_fixes import _WIDE, _Vendor, _new_store, _pin, _seed
 
 
+class _IntradayVendor(_PR1BVendor):
+    """``_PR1BVendor`` whose bar on ``end`` is the in-progress one: its price
+    is ``partial`` (when set), so two fetches in the same session disagree
+    on today's close only."""
+
+    partial = None
+
+    def frame(self, n: int) -> pd.DataFrame:
+        out = super().frame(n)
+        if self.partial is not None and len(out) and out.index[-1] == self.end:
+            out.loc[out.index[-1], ["Open", "High", "Low", "Close"]] = float(self.partial)
+        return out
+
+
 def _topup_bars(today: str, last: str) -> int:
     return max((pd.Timestamp(today) - pd.Timestamp(last)).days + 5, 7)
 
@@ -102,6 +116,25 @@ class TestReadonlyTail:
         reader.get_bars("RDT", lookback_days=500, provider=vendor)
         assert len(vendor.calls) == 4  # not a wider one
 
+    def test_a_tail_holding_todays_in_progress_bar_expires_at_the_final_cutoff(self, tmp_path, monkeypatch):
+        # Review round F2: a 15:45 ET tail carries today's mid-session bar; it
+        # must not be served from the 55-minute cache past 16:30 ET.
+        db, vendor = self._seeded(tmp_path, monkeypatch)
+        vendor.end = pd.Timestamp("2026-11-18")
+        _pin(monkeypatch, "2026-11-18", 15, 45)
+        reader = HistoricalStore(db_path=db, readonly=True)
+        first = reader.get_bars("RDT", lookback_days=_WIDE, provider=vendor)
+        assert first.index[-1] == pd.Timestamp("2026-11-18") and len(vendor.calls) == 1
+        _pin(monkeypatch, "2026-11-18", 16, 20)  # still before the cutoff: cached
+        reader.get_bars("RDT", lookback_days=_WIDE, provider=vendor)
+        assert len(vendor.calls) == 1
+        _pin(monkeypatch, "2026-11-18", 16, 35)  # past the cutoff: asked again
+        reader.get_bars("RDT", lookback_days=_WIDE, provider=vendor)
+        assert len(vendor.calls) == 2
+        _pin(monkeypatch, "2026-11-18", 17, 0)  # the post-cutoff tail is final: cached
+        reader.get_bars("RDT", lookback_days=_WIDE, provider=vendor)
+        assert len(vendor.calls) == 2
+
     def test_cold_readonly_symbol_whole_window_asks_a_bar_count(self, tmp_path, monkeypatch):
         db, _writer = _new_store(tmp_path)
         _pin(monkeypatch, "2026-11-18", 17, 30)
@@ -161,6 +194,36 @@ class TestFallbackTailReuse:
         ref = yf.frame(len(out) + 10)["Close"]
         pd.testing.assert_series_equal(out["Close"], ref.loc[out.index], check_names=False,
                                        check_freq=False)
+
+    def test_a_frame_kept_mid_session_is_extended_by_the_next_hours_top_up(self, pr1b_seeded, monkeypatch):
+        # Review round F1: the frame kept at 10:00 ET carries today's partial
+        # bar; an hour later the same vendor's top-up has a newer partial close
+        # for today. That bar was not final when kept, so it is not compared:
+        # the top-up is spliced on and the whole window is not re-requested.
+        db, store = pr1b_seeded
+        fmp = _PR1BVendor("2026-11-19", exc=_pr1b_fmp_error("outage"))
+        yf = _IntradayVendor("2026-11-19", scale=0.97)
+        yf.partial = 21.0
+        first = _pr1b_get(store, monkeypatch, fmp, yf, hour=10, minute=0)
+        assert first["Close"].iloc[-1] == pytest.approx(21.0)
+        assert len(yf.calls) == 2  # the top-up, then the whole window once
+        yf.partial = 21.5  # the session moved on
+        second = _pr1b_get(store, monkeypatch, fmp, yf, hour=11, minute=0)
+        assert len(yf.calls) == 3 and yf.calls[2] < 30, yf.calls
+        assert second.index[-1] == pd.Timestamp("2026-11-19")
+        assert second["Close"].iloc[-1] == pytest.approx(21.5)  # the tail's row wins
+        assert len(second) >= len(first)
+        assert set(_pr1b_rows(db)["source"]) == {"fmp"}  # still nothing stored
+
+    def test_a_frame_kept_mid_session_still_refuses_a_rescaled_final_history(self, pr1b_seeded, monkeypatch):
+        _db, store = pr1b_seeded
+        fmp = _PR1BVendor("2026-11-19", exc=_pr1b_fmp_error("outage"))
+        yf = _IntradayVendor("2026-11-19", scale=0.97)
+        yf.partial = 21.0
+        _pr1b_get(store, monkeypatch, fmp, yf, hour=10, minute=0)
+        yf.scale = 0.95  # re-adjusted final bars: still a disagreement
+        _pr1b_get(store, monkeypatch, fmp, yf, hour=11, minute=0)
+        assert len(yf.calls) == 4 and yf.calls[3] > 1000  # the whole window again
 
     def test_splice_helper_refuses_another_vendor_or_no_overlap(self):
         a = _PR1BVendor("2026-11-19").frame(10)

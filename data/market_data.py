@@ -875,6 +875,14 @@ _QUOTE_PRICE_STAMP = "_stockpyQuotePrice"
 #: trailingPE / priceToBook) and inversely proportional to it (dividendYield).
 _PRICE_SCALED_RATIO_FIELDS: Tuple[str, ...] = ("priceToEarningsRatioTTM", "priceToBookRatioTTM")
 _PRICE_INVERSE_RATIO_FIELDS: Tuple[str, ...] = ("dividendYieldTTM",)
+#: Largest relative move between a cached ratios-ttm payload's stamped price
+#: and the fresh quote that is still RESCALED (FMP PR 4 review). Past it the
+#: move is likely a split or similar (the payload's per-share EPS, book value
+#: and dividend are then on the old share basis, so P/E etc. would be off by
+#: the split factor): the payload is refetched instead, and if that fails the
+#: price ratios are dropped. A fixed algorithm constant: ordinary daily moves
+#: stay well inside 25%, and a refetch past it costs one call.
+_RATIOS_RESCALE_MAX_MOVE = 0.25
 
 
 def _finite_or_none(value: Any) -> Optional[float]:
@@ -887,12 +895,14 @@ def _finite_or_none(value: Any) -> Optional[float]:
 
 def _stamp_quote_price(payload: Any, quote: Any) -> Any:
     """``payload`` (a ratios-ttm answer) with its first row stamped with the
-    quote's finite price under ``_QUOTE_PRICE_STAMP``; unchanged when either is
-    missing. A copy: the caller's payload is never mutated. Never raises."""
+    quote's usable price (finite and > 0, :func:`_usable_price`) under
+    ``_QUOTE_PRICE_STAMP``; unchanged when either is missing or the price is
+    unusable (then it is not cached). A copy: the caller's payload is never
+    mutated. Never raises."""
     try:
         first = _fmp_first_row(payload)
         q = _fmp_first_row(quote)
-        price = _finite_or_none(q.get("price")) if q is not None else None
+        price = _usable_price(q.get("price")) if q is not None else None
         if first is None or price is None:
             return payload
         row = dict(first)
@@ -1204,10 +1214,13 @@ class FMPProvider(MarketDataProvider):
         with self._static_lock:
             self._static_cache.clear()
 
-    def _static_payload(self, symbol: str, endpoint: str, fetch_fn: Any) -> Any:
+    def _static_payload(self, symbol: str, endpoint: str, fetch_fn: Any, *,
+                        refresh: bool = False) -> Any:
         """Raw payload of one slow-moving endpoint, from memory, then disk,
         then FMP. ``None`` (never cached) when FMP is unavailable. Returns
-        ``(payload, from_cache)``."""
+        ``(payload, from_cache)``. ``refresh`` skips the memory and disk
+        reads (a cached copy known to be stale): FMP is asked, and a
+        cacheable answer replaces the cached one."""
         import copy
 
         from data.fmp_client import FMPUnavailable
@@ -1237,14 +1250,14 @@ class FMPProvider(MarketDataProvider):
         ttl = _jittered_ttl(sym, base_ttl)
         now = _wall_clock()
         with self._static_lock:
-            entry = self._static_cache.get(key)
+            entry = None if refresh else self._static_cache.get(key)
         if entry is not None:
             payload, saved_at = entry
             if 0 <= now - saved_at <= ttl:
                 return copy.deepcopy(payload), True
             with self._static_lock:
                 self._static_cache.pop(key, None)
-        on_disk = _fund_static_disk_get(sym, endpoint, ttl)
+        on_disk = None if refresh else _fund_static_disk_get(sym, endpoint, ttl)
         if on_disk is not None:
             payload, saved_at = on_disk
             with self._static_lock:
@@ -1274,7 +1287,7 @@ class FMPProvider(MarketDataProvider):
             # cached copy's P/E, P/B and yield could not follow the price and
             # would be dropped for a day.
             first = _fmp_first_row(payload)
-            return first is not None and _finite_or_none(first.get(_QUOTE_PRICE_STAMP)) is not None
+            return first is not None and _usable_price(first.get(_QUOTE_PRICE_STAMP)) is not None
         return bool(payload)
 
     @staticmethod
@@ -1308,9 +1321,12 @@ class FMPProvider(MarketDataProvider):
         P/E and P/B scale with ``fresh / stamped`` price, dividend yield with
         its inverse (the stamp is the quote price the payload was fetched
         with, :func:`_stamp_quote_price`). Without a stamp or a finite,
-        positive fresh price those three fields are DROPPED (NaN downstream,
-        CONSTRAINT #4), never served at a day-old price. Filing-driven fields
-        (EPS, book value per share, margins, ...) are kept as cached."""
+        positive fresh price, or when the price moved more than
+        ``_RATIOS_RESCALE_MAX_MOVE`` (a split: the caller refetches first,
+        :func:`_ratios_stamp_moved_too_far`), those three fields are DROPPED
+        (NaN downstream, CONSTRAINT #4), never served at a day-old price or
+        an old share basis. Filing-driven fields (EPS, book value per share,
+        margins, ...) are kept as cached."""
         first = _fmp_first_row(ratios)
         if first is None:
             return ratios
@@ -1321,6 +1337,8 @@ class FMPProvider(MarketDataProvider):
         factor = None
         if stamped is not None and fresh is not None and stamped >= 1e-12 and fresh >= 1e-12:
             factor = fresh / stamped
+            if abs(factor - 1.0) > _RATIOS_RESCALE_MAX_MOVE:
+                factor = None
         for key in _PRICE_SCALED_RATIO_FIELDS:
             if key not in row:
                 continue
@@ -1332,6 +1350,23 @@ class FMPProvider(MarketDataProvider):
             val = _finite_or_none(row.get(key))
             row[key] = val / factor if (val is not None and factor is not None) else None
         return [row]
+
+    @staticmethod
+    def _ratios_stamp_moved_too_far(ratios: Any, quote: Any) -> bool:
+        """True when a cached ratios-ttm payload's stamped price and the fresh
+        quote price are both usable and differ by more than
+        ``_RATIOS_RESCALE_MAX_MOVE`` (relative): the payload is stale (likely
+        a split) and must be refetched, not rescaled. Never raises."""
+        try:
+            first = _fmp_first_row(ratios)
+            q = _fmp_first_row(quote)
+            stamped = _usable_price(first.get(_QUOTE_PRICE_STAMP)) if first is not None else None
+            fresh = _usable_price(q.get("price")) if q is not None else None
+            if stamped is None or fresh is None:
+                return False
+            return abs(fresh / stamped - 1.0) > _RATIOS_RESCALE_MAX_MOVE
+        except Exception:  # pragma: no cover - defensive
+            return False
 
     def get_latest_quote(self, symbol: str) -> Quote:
         """Fetch the latest quote via FMP's ``/quote`` endpoint.
@@ -1812,10 +1847,18 @@ class FMPProvider(MarketDataProvider):
             key_metrics_ttm, km_cached = self._static_payload(
                 symbol, "key_metrics_ttm", fmp_client.key_metrics_ttm
             )
-            ratios_ttm, ratios_cached = self._static_payload(
-                symbol, "ratios_ttm",
-                lambda s: _stamp_quote_price(fmp_client.ratios_ttm(s), quote),
-            )
+            def _fetch_ratios(s):
+                return _stamp_quote_price(fmp_client.ratios_ttm(s), quote)
+
+            ratios_ttm, ratios_cached = self._static_payload(symbol, "ratios_ttm", _fetch_ratios)
+            if ratios_cached and self._ratios_stamp_moved_too_far(ratios_ttm, quote):
+                # The price moved past _RATIOS_RESCALE_MAX_MOVE since the
+                # cached payload was fetched (likely a split: its per-share
+                # figures are on the old basis). Refetch; if that fails, the
+                # cached copy's price ratios are dropped below, never rescaled.
+                refetched, _ = self._static_payload(symbol, "ratios_ttm", _fetch_ratios, refresh=True)
+                if refetched is not None:
+                    ratios_ttm, ratios_cached = refetched, False
             if ratios_cached:
                 ratios_ttm = self._refresh_cached_ratios(ratios_ttm, quote)
             # income-statement-ttm is not on this plan (measured 402s; it is in

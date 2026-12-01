@@ -392,12 +392,20 @@ class TestCalculateEdgeRatioIntradayOptIn:
     def _hourly_history_with_wider_extremes(self):
         # Same calendar window as _daily_history but with a same-day spike
         # that daily bars would never resolve (intraday High 120 / Low 90).
-        idx = pd.date_range("2026-06-20 09:00", periods=10, freq="h")
+        # FMP PR 4 review: one bar before the entry and one after the exit
+        # (both outside the hold, so they never move the extremes) make the
+        # frame span the hold, as a real entry..today answer does; a frame
+        # that does not is neither used nor stored.
+        idx = pd.DatetimeIndex(
+            [pd.Timestamp("2026-06-19 15:00")]
+            + list(pd.date_range("2026-06-20 09:00", periods=10, freq="h"))
+            + [pd.Timestamp("2026-06-25 14:00")]
+        )
         return _ohlc(
             idx,
-            highs=[100.0, 120.0, 115.0, 110.0, 108.0, 106.0, 105.0, 104.0, 103.0, 102.0],
-            lows=[100.0, 99.0, 98.0, 97.0, 96.0, 90.0, 95.0, 96.0, 97.0, 98.0],
-            closes=[100.0, 110.0, 105.0, 103.0, 102.0, 98.0, 100.0, 101.0, 100.5, 100.0],
+            highs=[100.0, 100.0, 120.0, 115.0, 110.0, 108.0, 106.0, 105.0, 104.0, 103.0, 102.0, 100.0],
+            lows=[100.0, 100.0, 99.0, 98.0, 97.0, 96.0, 90.0, 95.0, 96.0, 97.0, 98.0, 100.0],
+            closes=[100.0, 100.0, 110.0, 105.0, 103.0, 102.0, 98.0, 100.0, 101.0, 100.5, 100.0, 100.0],
         )
 
     def test_setting_disabled_ignores_symbol_and_provider(self, monkeypatch):

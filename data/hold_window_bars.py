@@ -19,8 +19,13 @@ Rules:
   is at/after the bar-finality cutoff (16:30 ET) on that date
   (``data.historical_store._past_bar_final_cutoff``), so an in-progress hour is
   never frozen.
-* A definite answer with no bar inside the hold is stored as ``empty`` (the
-  caller then uses daily bars), so it is not asked again either.
+* A fetched frame is used (and stored) only when it spans the hold
+  (:func:`frame_covers_hold`): a frame starting after the entry or ending
+  before the exit's session is treated as a failed fetch (daily bars, latched
+  for the ET day), never frozen as a truncated hold.
+* A definite answer with no bar inside the hold (a frame that spans it) is
+  stored as ``empty`` (the caller then uses daily bars), so it is not asked
+  again either.
 * A trade entered more than ``FMP_HOURLY_HISTORY_DAYS`` (30) calendar days ago
   with nothing stored has no hourly bars available from the vendor's bounded
   window: the caller uses daily bars and nothing is fetched.
@@ -121,6 +126,28 @@ def within_hourly_window(entry_ts: Any, now: Optional[datetime] = None) -> bool:
         now = now or now_et()
         return (now.date() - _et_date(entry_ts)).days <= hourly_history_days()
     except Exception:  # noqa: BLE001
+        return False
+
+
+def frame_covers_hold(index: Any, entry_ts: Any, exit_ts: Any) -> bool:
+    """True when a fetched hourly frame (its ``DatetimeIndex``, same naive-UTC
+    convention as the hold's timestamps) demonstrably spans the hold: its
+    first bar is at or before the entry, or on an earlier ET date, and its
+    last bar is at or after the exit, or on a later ET date.
+    A frame starting after the entry (a shorter fallback window, a capped
+    answer) or ending before the exit's session would slice a TRUNCATED hold,
+    so it is neither stored nor used. An empty or unreadable index is False.
+    Never raises."""
+    try:
+        idx = pd.DatetimeIndex(index)
+        if len(idx) == 0:
+            return False
+        first, last = idx.min(), idx.max()
+        entry, exit_ = pd.Timestamp(entry_ts), pd.Timestamp(exit_ts)
+        starts = first <= entry or _et_date(first) < _et_date(entry)
+        ends = last >= exit_ or _et_date(last) > _et_date(exit_)
+        return bool(starts and ends)
+    except Exception:  # noqa: BLE001 - unknown coverage: not used, not stored
         return False
 
 

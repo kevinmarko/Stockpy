@@ -62,7 +62,7 @@ import time
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Tuple
 
 if __package__ in (None, ""):  # pragma: no cover - direct script run
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -134,6 +134,10 @@ _PER_SYMBOL_SKIP_CAUSES = frozenset({"dead_param_value"})
 #: looping follow-up page under ``strict=True``): that symbol is not fetched.
 _PER_SYMBOL_KINDS = frozenset({"http_404", "param_value_refused", "http_400", "unparseable",
                                "incomplete_pages"})
+
+#: Other ``_SymbolFailed`` causes (a malformed answer, missing OHLC, no
+#: window): that symbol only. ``error:<type>`` is per symbol too.
+_PER_SYMBOL_FIXED_CAUSES = frozenset({"unparseable", "ohlc_incomplete", "no_window"})
 
 _COLUMNS = ["Open", "High", "Low", "Close", "Volume"]
 _PRICE_COLUMNS = ["Open", "High", "Low", "Close"]
@@ -235,6 +239,21 @@ class PartialAdmission(RuntimeError):
                          f"({getattr(job, 'reason', None) or 'budget'}); the fetched prefix is kept in the bar "
                          "store and the rest waits for a later pass")
         self.job = job
+
+
+class JobStopped(RuntimeError):
+    """An admitted job STOPPED part-way (an outage, a local refusal or a store
+    error: ``_StopJob``), so the symbols after the stop were never asked.
+    ``job.complete`` is about admission only and stays True. A job runner that
+    must not build on a partial set raises this from :func:`job_stop_cause`
+    (FMP PR 4 review). ``cause`` is the stop cause."""
+
+    def __init__(self, cause: str, unavailable: Optional[Mapping[str, str]] = None) -> None:
+        n = len(unavailable or {})
+        super().__init__(f"FMP bar store job stopped ({cause}); {n} symbol(s) not served; "
+                         "nothing is built from a partial set")
+        self.cause = cause
+        self.unavailable = dict(unavailable or {})
 
 
 class _StopJob(Exception):
@@ -1736,6 +1755,32 @@ class LoadResult:
     #: The ``data.fmp_usage.Job`` (refused, partial or complete); None when
     #: nothing needed fetching.
     job: Any = None
+
+
+def _is_per_symbol_cause(cause: str) -> bool:
+    """True for a ``not_fetched:`` cause that concerns one symbol only
+    (``_SymbolFailed``); any other cause is a ``_StopJob`` stop."""
+    return (cause in _PER_SYMBOL_KINDS or cause in _PER_SYMBOL_FIXED_CAUSES
+            or cause in {f"skipped:{c}" for c in _PER_SYMBOL_SKIP_CAUSES}
+            or cause.startswith("error:"))
+
+
+def job_stop_cause(unavailable: Mapping[str, str]) -> Optional[str]:
+    """The cause the job STOPPED on, read from ``LoadResult.unavailable``, or
+    None when every unavailable symbol failed on its own (an isolated
+    per-symbol failure the caller may drop). A reason is
+    ``not_fetched:<cause>``, optionally followed by `` (<coverage reason>)``;
+    a ``store_unavailable:`` or ``refused:`` reason (the whole store or job)
+    counts as a stop too. Never raises."""
+    for reason in (unavailable or {}).values():
+        text = str(reason)
+        if text.startswith(("store_unavailable:", "refused:")):
+            return text
+        if text.startswith("not_fetched:"):
+            cause = text[len("not_fetched:"):].split(" (", 1)[0]
+            if not _is_per_symbol_cause(cause):
+                return cause
+    return None
 
 
 def load_frames(name: str, symbols: Sequence[str], variant: str, start: str, end: str, *,

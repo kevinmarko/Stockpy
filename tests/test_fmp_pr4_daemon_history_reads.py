@@ -201,3 +201,73 @@ class TestTrainers:
         install_fake_usage(monkeypatch, FakeUsage(refuse="daytime"))
         with pytest.raises(NotAdmitted):
             training_data._bars_for_universe(["AAPL"], data_engine=train_lgbm._StoreBarsDataEngine())
+
+
+class TestTrainersReviewRound:
+    """Review round F4/F5: a refused or stopped FMP bar store job is never
+    turned into a partial training panel."""
+
+    def test_per_symbol_retry_does_not_swallow_a_refusal(self, vendor, monkeypatch):
+        # F4: the batch call fails with something else; the per-symbol retry
+        # launches one job per ticker, and its refusal must still reach the
+        # caller instead of becoming an empty frame.
+        from data.fmp_usage import NotAdmitted
+        from ml import training_data
+        from scripts import train_lgbm
+
+        install_fake_usage(monkeypatch, FakeUsage(refuse="daytime"))
+
+        class _BatchBroken(train_lgbm._StoreBarsDataEngine):
+            def fetch_technical_raw(self, tickers):
+                if len(tickers) > 1:
+                    raise OSError("batch transport error")
+                return super().fetch_technical_raw(tickers)
+
+        with pytest.raises(NotAdmitted):
+            training_data._bars_for_universe(["AAPL", "MSFT"], data_engine=_BatchBroken())
+
+    def test_a_job_stopped_by_an_outage_refuses_to_build_a_partial_panel(self, vendor, usage):
+        # F5: job.complete stays True after a _StopJob; the tickers after the
+        # stop were never asked, so the engine raises instead of dropping them.
+        from data.fmp_client import FMPUnavailable
+        from scripts import train_lgbm
+
+        vendor.errors[(DIV, "AAPL")] = FMPUnavailable("HTTP 429", kind="http_429")
+        with pytest.raises(ebs.JobStopped) as info:
+            train_lgbm._StoreBarsDataEngine().fetch_technical_raw(["AAPL", "MSFT"])
+        assert info.value.cause == "http_429"
+        assert set(info.value.unavailable) == {"AAPL", "MSFT"}
+
+    def test_an_isolated_symbol_failure_is_dropped_and_the_rest_served(self, vendor, usage):
+        from data.fmp_client import FMPUnavailable
+        from scripts import train_lgbm
+
+        vendor.errors[(DIV, "AAPL")] = FMPUnavailable("HTTP 404", kind="http_404")
+        out = train_lgbm._StoreBarsDataEngine().fetch_technical_raw(["AAPL", "MSFT"])
+        assert set(out) == {"MSFT"}
+
+    def test_cli_exits_nonzero_and_writes_nothing_when_the_job_stops(self, vendor, usage, tmp_path):
+        from data.fmp_client import FMPUnavailable
+        from scripts import train_lgbm
+
+        vendor.errors[(DIV, "AAPL")] = FMPUnavailable("HTTP 503", kind="http_5xx")
+        model, registry = tmp_path / "m.pkl", tmp_path / "registry.yaml"
+        rc = train_lgbm.main(["--tickers", "AAPL,MSFT", "--save-path", str(model),
+                              "--registry-path", str(registry)])
+        assert rc == 1
+        assert not model.exists() and not registry.exists()
+
+    @pytest.mark.parametrize("reason, stop", [
+        ("not_fetched:http_429 (uncovered)", "http_429"),
+        ("not_fetched:skipped:cooldown", "skipped:cooldown"),
+        ("not_fetched:incomplete_pages:http_429", "incomplete_pages:http_429"),
+        ("not_fetched:store_error:OperationalError", "store_error:OperationalError"),
+        ("store_unavailable:disk", "store_unavailable:disk"),
+        ("not_fetched:http_404 (uncovered)", None),
+        ("not_fetched:skipped:dead_param_value", None),
+        ("not_fetched:error:ValueError", None),
+        ("not_fetched:ohlc_incomplete", None),
+        ("AAPL: not in the bar store", None),
+    ])
+    def test_job_stop_cause_classifies_reasons(self, reason, stop):
+        assert ebs.job_stop_cause({"X": reason}) == stop

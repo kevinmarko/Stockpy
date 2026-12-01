@@ -89,11 +89,55 @@ class TestFetchedOnceAndKept:
 
     def test_a_definite_answer_with_no_bar_in_the_hold_is_stored_as_empty(self, enabled, monkeypatch):
         _pin(monkeypatch, 2026, 11, 20, 10)
-        provider = _CountingProvider(_hourly(start="2026-11-18 14:00"))  # nothing in the hold
+        # The frame spans the hold (bars before the entry and after the exit)
+        # but has no bar inside it: a definite empty answer.
+        frame = pd.concat([_hourly(start="2026-11-13 14:00", periods=3),
+                           _hourly(start="2026-11-18 14:00", periods=3)])
+        provider = _CountingProvider(frame)
         assert _call(provider) is None
         assert _call(provider) is None
         assert len(provider.calls) == 1
         assert hwb.load("AAPL", ENTRY, EXIT).empty
+
+
+class TestCoverage:
+    """Review round F6: a frame that does not span entry..exit is neither
+    stored nor used (it would freeze a truncated hold forever)."""
+
+    def test_a_frame_starting_after_the_entry_is_not_stored_or_used(self, enabled, monkeypatch):
+        _pin(monkeypatch, 2026, 11, 20, 10)
+        provider = _CountingProvider(_hourly(start="2026-11-16 17:00"))  # entry was 15:00
+        assert _call(provider) is None
+        assert hwb.load("AAPL", ENTRY, EXIT) is None
+        assert _call(provider) is None  # latched like a failed fetch for the ET day
+        assert len(provider.calls) == 1
+
+    def test_a_frame_starting_after_the_exit_is_not_frozen_as_empty(self, enabled, monkeypatch):
+        _pin(monkeypatch, 2026, 11, 20, 10)
+        provider = _CountingProvider(_hourly(start="2026-11-18 14:00"))  # starts after the exit
+        assert _call(provider) is None
+        assert hwb.load("AAPL", ENTRY, EXIT) is None  # never frozen as "empty"
+        _pin(monkeypatch, 2026, 11, 23, 10)  # next ET day: asked again
+        provider.frame = _hourly()
+        assert _call(provider) is not None
+        assert len(provider.calls) == 2
+
+    def test_a_frame_ending_before_the_exit_session_is_not_stored_or_used(self, enabled, monkeypatch):
+        _pin(monkeypatch, 2026, 11, 20, 10)
+        provider = _CountingProvider(_hourly(start="2026-11-13 14:00", periods=5))  # ends 11-13
+        assert _call(provider) is None
+        assert hwb.load("AAPL", ENTRY, EXIT) is None
+
+    def test_coverage_rule(self):
+        idx = _hourly().index  # 2026-11-16 14:00 .. 21:00 naive UTC
+        assert hwb.frame_covers_hold(idx, ENTRY, EXIT)
+        assert hwb.frame_covers_hold(idx[2:], ENTRY + pd.Timedelta(days=1), EXIT + pd.Timedelta(days=1)) is False
+        assert hwb.frame_covers_hold(idx[2:], ENTRY, EXIT) is False  # first bar 16:00 > entry 15:00
+        assert hwb.frame_covers_hold(idx[:7], ENTRY, EXIT)  # last bar 20:00 == exit
+        assert hwb.frame_covers_hold(idx[:3], ENTRY, EXIT) is False  # ends 16:00, exit 20:00
+        nxt = pd.DatetimeIndex([idx[0], pd.Timestamp("2026-11-17 15:00")])
+        assert hwb.frame_covers_hold(nxt, ENTRY, EXIT)  # a later ET date
+        assert hwb.frame_covers_hold(idx[:0], ENTRY, EXIT) is False
 
 
 class TestUnavailableNeverRefetched:
