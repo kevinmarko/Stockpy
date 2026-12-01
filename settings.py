@@ -2239,6 +2239,32 @@ class Settings(BaseSettings):
             "FMP_NEWS_ENABLED is True."
         ),
     )
+    FMP_NEWS_BATCH_SYMBOLS: int = Field(
+        default=50,
+        ge=0,
+        le=200,
+        description=(
+            "FMP PR 5: warm symbols (news store coverage current, not "
+            "recent, not lagging) are refreshed together, this many per "
+            "/news/stock?symbols=A,B,C merged-stream request, instead of one "
+            "request per symbol (data/fmp_news_store.py::refresh_batch, called "
+            "once per news catalyst cycle). Coverage advances only for a "
+            "complete, in-order batch walk; every other symbol keeps the "
+            "per-symbol path. 1 or 0 disables batching. Only consulted when "
+            "FMP_NEWS_ENABLED is True."
+        ),
+    )
+    FMP_NEWS_BATCH_PAGE_LIMIT: int = Field(
+        default=20,
+        ge=1,
+        le=250,
+        description=(
+            "FMP PR 5: articles per page of the merged batch news stream "
+            "(see FMP_NEWS_BATCH_SYMBOLS). Paging stops at a short page or one "
+            "that reaches an article already stored, so a quiet hour costs one "
+            "page per batch. Only consulted when FMP_NEWS_ENABLED is True."
+        ),
+    )
     NEWS_HEADLINE_FULL_REFRESH_SECONDS: float = Field(
         default=604800.0,
         ge=0.0,

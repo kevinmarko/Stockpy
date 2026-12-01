@@ -487,6 +487,27 @@ def _news_window_start(now_utc: datetime, lookback_days: int) -> datetime:
     return datetime.combine(from_day, dt_time(0, 0), tzinfo=NEWS_TZ).astimezone(timezone.utc)
 
 
+def _prefetch_company_headlines(symbols: List[str], lookback_days: int, now_utc: datetime) -> None:
+    """Refresh ``symbols``' stored FMP news in batches (one merged stream per
+    ``FMP_NEWS_BATCH_SYMBOLS``) before the per-symbol reads. Gated exactly like
+    :func:`_fetch_company_headlines_window`; never raises. Only the news store's
+    freshness changes -- the articles scored are the same."""
+    from settings import settings as _settings
+
+    if not getattr(_settings, "FMP_NEWS_ENABLED", False):
+        return
+    if not getattr(_settings, "FMP_API_KEY", None):
+        return
+    try:
+        from data.fmp_news_store import get_news_store
+
+        get_news_store().refresh_batch(
+            symbols, _news_window_start(now_utc, lookback_days), now=now_utc,
+        )
+    except Exception as exc:  # CONSTRAINT #6: the per-symbol path still runs
+        logger.warning("news catalyst batch prefetch failed: %s", exc)
+
+
 def _fetch_company_headlines_window(
     symbol: str, lookback_days: int, now_utc: Optional[datetime] = None
 ) -> Tuple[List[Dict[str, Any]], bool]:
@@ -1201,6 +1222,10 @@ class NewsCatalystSignal(SignalModule):
         # small thread pool: each symbol's two fetches are independent, and
         # FMP's own shared cross-process throttle (data/fmp_client.py) paces
         # the requests, so no extra courtesy delay is needed here.
+        # FMP PR 5: refresh the warm symbols' stored news with one merged
+        # stream per batch first; the per-symbol reads below then find them
+        # recent. Cold/gap/lagging symbols are left to the per-symbol path.
+        _prefetch_company_headlines(symbols, lookback, now)
         fetched = _fetch_symbol_inputs_all(symbols, lookback)
 
         # Phase 2 -- scoring (FinBERT is not shared across threads) and every

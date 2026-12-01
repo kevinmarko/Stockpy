@@ -17,7 +17,20 @@ How :meth:`FMPNewsStore.ensure_fresh` decides what to fetch
 ------------------------------------------------------------
 ``news_coverage`` keeps, per symbol, ``[covered_from, covered_to]``: every
 article FMP listed with a publish time in that interval at ``covered_to`` is
-stored. Then, under a per-symbol lock:
+stored.
+
+0. **Batch refresh** (FMP PR 5, :meth:`FMPNewsStore.refresh_batch`, called once
+   per cycle by the news catalyst before its per-symbol reads): the *warm*
+   symbols (usable coverage, not recent, not lagging more than
+   :data:`BATCH_MAX_LAG_SECONDS`) are refreshed together, ``FMP_NEWS_BATCH_SYMBOLS``
+   per request stream. FMP's ``/news/stock?symbols=A,B,C`` returns one
+   newest-first stream across the symbols (each row carries its ``symbol``), so
+   one walk replaces one request per symbol. Coverage advances for the symbols
+   of a batch only when the walk was complete and in order; any other outcome
+   changes no coverage and those symbols fall through to the steps below,
+   unchanged. Cold, gap, full-walk-due and lagging symbols are never batched.
+
+Then, under a per-symbol lock (steps 1-3, the per-symbol path):
 
 1. **Recent** -- coverage reaches the window and ended less than
    :data:`RECENT_FETCH_SECONDS` ago (the other consumer fetched it this
@@ -123,6 +136,12 @@ _LOCK_POLL_SECONDS = 0.25
 
 #: Coverage ending this far after ``now`` is corrupt (clock skew) and ignored.
 _FUTURE_SKEW_SECONDS = 300
+
+#: A symbol whose coverage ended longer ago than this is not batched: the batch
+#: walks back to the *oldest* member's coverage, so one laggard would make every
+#: member's request page that far. It is left to the per-symbol path. An
+#: algorithm constant (6 h: several missed hourly cycles), not a setting.
+BATCH_MAX_LAG_SECONDS = 6 * 3600.0
 
 _SCHEMA = (
     """
@@ -266,6 +285,100 @@ class _Walk:
         return min(stamps) if stamps else None
 
 
+@dataclass
+class BatchRefresh:
+    """What :meth:`FMPNewsStore.refresh_batch` did.
+
+    ``refreshed``: symbols whose coverage advanced to ``now``. ``skipped``:
+    ``{reason: count}`` for every other requested symbol (``cold_or_gap``,
+    ``full_walk_due``, ``recent``, ``lagging``, ``lock_held``,
+    ``incomplete_walk``, ``write_failed``): each is left to
+    :meth:`FMPNewsStore.ensure_fresh`, which handles it as it always has."""
+
+    requests: int = 0
+    batches: int = 0
+    refreshed: List[str] = field(default_factory=list)
+    skipped: Dict[str, int] = field(default_factory=dict)
+
+    def skip(self, reason: str, count: int = 1) -> None:
+        if count > 0:
+            self.skipped[reason] = self.skipped.get(reason, 0) + int(count)
+
+
+@dataclass
+class _Rules:
+    """Retention / prune / re-walk rules of one call, shared by the per-symbol
+    and the batch path so the two cannot drift."""
+
+    now_ts: int
+    ws_ts: int
+    retention_start: datetime
+    retention_ts: int
+    prune_before: Optional[int]
+    rewalk: float
+
+
+def _rules_for(window_start: datetime, now: datetime) -> _Rules:
+    from settings import settings
+
+    news_days = int(getattr(settings, "NEWS_LOOKBACK_DAYS", 0) or 0)
+    retention_start = window_start
+    prune_before: Optional[int] = None
+    if news_days > 0:
+        # One canonical start for every consumer of NEWS_LOOKBACK_DAYS: the
+        # earlier of ``now - days`` (FMPNewsSource's window) and 00:00 US/
+        # Eastern of that UTC date (the news catalyst's served window). Both
+        # consumers' windows then reach the same stored coverage, so neither
+        # re-walks what the other just walked.
+        from data.fmp_client import NEWS_TZ
+
+        lb = now - timedelta(days=news_days)
+        et_midnight = datetime.combine(
+            lb.astimezone(timezone.utc).date(), dt_time(0, 0), tzinfo=NEWS_TZ,
+        ).astimezone(timezone.utc)
+        retention_start = min(window_start, lb, et_midnight)
+        # A fixed retention (the longest consumer window), never inside
+        # this request's own window.
+        fixed = now - timedelta(days=max(news_days, MIN_RETENTION_DAYS))
+        prune_before = int((min(fixed, retention_start) - PRUNE_MARGIN).timestamp())
+    try:
+        rewalk = float(getattr(settings, "NEWS_HEADLINE_FULL_REFRESH_SECONDS", 0.0))
+    except (TypeError, ValueError):
+        rewalk = 0.0
+    if not (rewalk == rewalk) or rewalk in (float("inf"), float("-inf")):
+        rewalk = 0.0
+    return _Rules(
+        now_ts=int(now.timestamp()),
+        ws_ts=int(window_start.timestamp()),
+        retention_start=retention_start,
+        retention_ts=int(retention_start.timestamp()),
+        prune_before=prune_before,
+        rewalk=rewalk,
+    )
+
+
+def _coverage_state(
+    sym: str, cov: Optional[_Coverage], rules: _Rules,
+) -> Tuple[Optional[_Coverage], bool, bool]:
+    """``(cov, full_walk_due, usable)``: ``cov`` is None when absent, corrupt or
+    from a skewed clock; ``usable`` = coverage reaches retention, is current to
+    retention and no safety re-walk is due."""
+    now_ts = rules.now_ts
+    if cov is not None and not (cov.covered_from <= cov.covered_to <= now_ts + _FUTURE_SKEW_SECONDS):
+        cov = None  # corrupt or from a skewed clock: walk again
+    full_walk_due = rules.rewalk <= 0.0
+    if cov is not None and not full_walk_due:
+        last = cov.last_full_walk
+        full_walk_due = (
+            last is None
+            or last > now_ts + _FUTURE_SKEW_SECONDS
+            or now_ts - last >= full_walk_interval_seconds(sym, rules.rewalk)
+        )
+    reaches = cov is not None and (cov.covered_from <= rules.retention_ts or cov.capped)
+    usable = cov is not None and reaches and cov.covered_to >= rules.retention_ts and not full_walk_due
+    return cov, full_walk_due, bool(usable)
+
+
 class FMPNewsStore:
     """See the module docstring. Cheap to construct (resolves a path only)."""
 
@@ -333,45 +446,67 @@ class FMPNewsStore:
         prune_before: Optional[int],
         now_ts: int,
     ) -> None:
+        self._write_many([(symbol, articles, coverage, prune_before)], now_ts)
+
+    def _write_many(
+        self,
+        items: Sequence[Tuple[str, Sequence[Dict[str, Any]], Optional[_Coverage], Optional[int]]],
+        now_ts: int,
+    ) -> None:
+        """One ``BEGIN IMMEDIATE`` transaction over ``(symbol, articles,
+        coverage, prune_before)`` entries: the per-symbol write is the one-entry
+        case, the batch refresh writes the whole batch atomically."""
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
-                if articles:
-                    conn.executemany(
-                        "INSERT OR REPLACE INTO news_articles "
-                        "(symbol, ident, url, published_at_utc, title, site, fetched_at) "
-                        "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                        [
-                            (symbol, a["ident"], a["url"], a["published"], a["title"], a["site"], now_ts)
-                            for a in articles
-                        ],
-                    )
-                if coverage is not None:
-                    conn.execute(
-                        "INSERT OR REPLACE INTO news_coverage "
-                        "(symbol, covered_from_utc, covered_to_utc, last_full_walk_utc, capped, updated_at) "
-                        "VALUES (?, ?, ?, ?, ?, ?)",
-                        (
-                            symbol, int(coverage.covered_from), int(coverage.covered_to),
-                            coverage.last_full_walk, int(bool(coverage.capped)), now_ts,
-                        ),
-                    )
-                if prune_before is not None:
-                    conn.execute(
-                        "DELETE FROM news_articles WHERE symbol = ? AND published_at_utc < ?",
-                        (symbol, int(prune_before)),
-                    )
-                    # The store no longer holds anything older, so it no longer
-                    # claims to cover it either.
-                    conn.execute(
-                        "UPDATE news_coverage SET covered_from_utc = ? "
-                        "WHERE symbol = ? AND covered_from_utc < ?",
-                        (int(prune_before), symbol, int(prune_before)),
-                    )
+                for symbol, articles, coverage, prune_before in items:
+                    self._write_symbol(conn, symbol, articles, coverage, prune_before, now_ts)
                 conn.execute("COMMIT")
             except BaseException:
                 conn.execute("ROLLBACK")
                 raise
+
+    @staticmethod
+    def _write_symbol(
+        conn: sqlite3.Connection,
+        symbol: str,
+        articles: Sequence[Dict[str, Any]],
+        coverage: Optional[_Coverage],
+        prune_before: Optional[int],
+        now_ts: int,
+    ) -> None:
+        if articles:
+            conn.executemany(
+                "INSERT OR REPLACE INTO news_articles "
+                "(symbol, ident, url, published_at_utc, title, site, fetched_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                [
+                    (symbol, a["ident"], a["url"], a["published"], a["title"], a["site"], now_ts)
+                    for a in articles
+                ],
+            )
+        if coverage is not None:
+            conn.execute(
+                "INSERT OR REPLACE INTO news_coverage "
+                "(symbol, covered_from_utc, covered_to_utc, last_full_walk_utc, capped, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (
+                    symbol, int(coverage.covered_from), int(coverage.covered_to),
+                    coverage.last_full_walk, int(bool(coverage.capped)), now_ts,
+                ),
+            )
+        if prune_before is not None:
+            conn.execute(
+                "DELETE FROM news_articles WHERE symbol = ? AND published_at_utc < ?",
+                (symbol, int(prune_before)),
+            )
+            # The store no longer holds anything older, so it no longer
+            # claims to cover it either.
+            conn.execute(
+                "UPDATE news_coverage SET covered_from_utc = ? "
+                "WHERE symbol = ? AND covered_from_utc < ?",
+                (int(prune_before), symbol, int(prune_before)),
+            )
 
     def _read_rows(self, symbol: str, since: datetime, until: datetime) -> Optional[List[Dict[str, Any]]]:
         """Stored articles published in ``[since, until]``, newest first, or
@@ -414,6 +549,7 @@ class FMPNewsStore:
             published = int(as_of.timestamp())
             url = art.get("url") or None
             out.append({
+                "symbol": str(art.get("symbol") or "").strip().upper(),
                 "ident": article_ident(url, title, published),
                 "url": str(url) if url else None,
                 "published": published,
@@ -562,39 +698,15 @@ class FMPNewsStore:
     ) -> NewsWindow:
         from settings import settings
 
-        now_ts = int(now.timestamp())
-        ws_ts = int(window_start.timestamp())
-        news_days = int(getattr(settings, "NEWS_LOOKBACK_DAYS", 0) or 0)
-        retention_start = window_start
-        prune_before: Optional[int] = None
-        if news_days > 0:
-            # One canonical start for every consumer of NEWS_LOOKBACK_DAYS: the
-            # earlier of ``now - days`` (FMPNewsSource's window) and 00:00 US/
-            # Eastern of that UTC date (the news catalyst's served window). Both
-            # consumers' windows then reach the same stored coverage, so neither
-            # re-walks what the other just walked.
-            from data.fmp_client import NEWS_TZ
-
-            lb = now - timedelta(days=news_days)
-            et_midnight = datetime.combine(
-                lb.astimezone(timezone.utc).date(), dt_time(0, 0), tzinfo=NEWS_TZ,
-            ).astimezone(timezone.utc)
-            retention_start = min(window_start, lb, et_midnight)
-            # A fixed retention (the longest consumer window), never inside
-            # this request's own window.
-            fixed = now - timedelta(days=max(news_days, MIN_RETENTION_DAYS))
-            prune_before = int((min(fixed, retention_start) - PRUNE_MARGIN).timestamp())
-        retention_ts = int(retention_start.timestamp())
+        rules = _rules_for(window_start, now)
+        now_ts, ws_ts = rules.now_ts, rules.ws_ts
+        retention_start, retention_ts, prune_before = (
+            rules.retention_start, rules.retention_ts, rules.prune_before,
+        )
         to_date = now.astimezone(timezone.utc).date().isoformat()  # >= the ET date: never narrower
         page_limit = max(1, int(getattr(settings, "FMP_NEWS_PAGE_LIMIT", 100) or 100))
         inc_limit = max(1, int(getattr(settings, "FMP_NEWS_INCREMENTAL_PAGE_LIMIT", 20) or 20))
         max_pages = max(1, int(getattr(settings, "FMP_NEWS_MAX_PAGES", 10) or 10))
-        try:
-            rewalk = float(getattr(settings, "NEWS_HEADLINE_FULL_REFRESH_SECONDS", 0.0))
-        except (TypeError, ValueError):
-            rewalk = 0.0
-        if not (rewalk == rewalk) or rewalk in (float("inf"), float("-inf")):
-            rewalk = 0.0
 
         db_ok = True
         cov: Optional[_Coverage] = None
@@ -604,21 +716,7 @@ class FMPNewsStore:
         except sqlite3.Error as exc:
             logger.warning("FMPNewsStore: coverage read for %s failed: %s", sym, exc)
             db_ok = False
-        if cov is not None and not (
-            cov.covered_from <= cov.covered_to <= now_ts + _FUTURE_SKEW_SECONDS
-        ):
-            cov = None  # corrupt or from a skewed clock: walk again
-
-        full_walk_due = rewalk <= 0.0
-        if cov is not None and not full_walk_due:
-            last = cov.last_full_walk
-            full_walk_due = (
-                last is None
-                or last > now_ts + _FUTURE_SKEW_SECONDS
-                or now_ts - last >= full_walk_interval_seconds(sym, rewalk)
-            )
-        reaches = cov is not None and (cov.covered_from <= retention_ts or cov.capped)
-        usable = cov is not None and reaches and cov.covered_to >= retention_ts and not full_walk_due
+        cov, _full_walk_due, usable = _coverage_state(sym, cov, rules)
         through_ok = require_through is None or (
             cov is not None and cov.covered_to >= int(require_through.timestamp())
         )
@@ -735,6 +833,282 @@ class FMPNewsStore:
         if not window.available:
             window.mode = "failed"
         return window
+
+    # ------------------------------------------------------- batch refresh
+    def refresh_batch(
+        self,
+        symbols: Sequence[str],
+        window_start: datetime,
+        *,
+        now: Optional[datetime] = None,
+        deadline_exceeded: Optional[Callable[[], bool]] = None,
+    ) -> BatchRefresh:
+        """Refresh the *warm* ``symbols`` with one merged ``/news/stock`` stream
+        per batch of ``FMP_NEWS_BATCH_SYMBOLS`` (FMP PR 5), and leave every other
+        symbol to :meth:`ensure_fresh`, which then behaves exactly as before.
+        Never raises. ``FMP_NEWS_BATCH_SYMBOLS <= 1`` makes this a no-op.
+
+        A symbol's coverage advances to ``now`` only when its batch's walk was
+        complete and in order (see :meth:`_walk_batch`); an FMP error, a cut by
+        ``deadline_exceeded``, an out-of-order stream or ``FMP_NEWS_MAX_PAGES``
+        changes no coverage."""
+        result = BatchRefresh()
+        try:
+            now = now if now is not None else datetime.now(timezone.utc)
+            if now.tzinfo is None:
+                now = now.replace(tzinfo=timezone.utc)
+            if window_start.tzinfo is None:
+                window_start = window_start.replace(tzinfo=timezone.utc)
+            self._refresh_batch(result, symbols, window_start, now, deadline_exceeded)
+        except Exception as exc:  # CONSTRAINT #6
+            logger.warning("FMPNewsStore.refresh_batch failed: %s", exc)
+        if result.batches or result.skipped:
+            logger.info(
+                "FMPNewsStore.refresh_batch: %d request(s) in %d batch(es); refreshed %d; skipped %s",
+                result.requests, result.batches, len(result.refreshed),
+                dict(sorted(result.skipped.items())) or "none",
+            )
+        return result
+
+    @staticmethod
+    def _batch_reason(sym: str, cov: Optional[_Coverage], rules: _Rules) -> Tuple[Optional[str], Optional[_Coverage]]:
+        """``(skip_reason, cov)``: reason is None when ``sym`` is eligible for a
+        batch (warm: usable, not recent, not lagging)."""
+        cov, full_walk_due, usable = _coverage_state(sym, cov, rules)
+        if cov is None:
+            return "cold_or_gap", None
+        if full_walk_due:
+            return "full_walk_due", cov
+        if not usable:
+            return "cold_or_gap", cov
+        age = rules.now_ts - cov.covered_to
+        if age < RECENT_FETCH_SECONDS:
+            return "recent", cov
+        if age > BATCH_MAX_LAG_SECONDS:
+            return "lagging", cov
+        return None, cov
+
+    def _refresh_batch(
+        self,
+        result: BatchRefresh,
+        symbols: Sequence[str],
+        window_start: datetime,
+        now: datetime,
+        deadline_exceeded: Optional[Callable[[], bool]],
+    ) -> None:
+        from settings import settings
+
+        batch_n = int(getattr(settings, "FMP_NEWS_BATCH_SYMBOLS", 50) or 0)
+        if batch_n <= 1:
+            return
+        syms: List[str] = []
+        seen: set = set()
+        for raw in symbols:
+            sym = str(raw or "").strip().upper()
+            if sym and sym not in seen:
+                seen.add(sym)
+                syms.append(sym)
+        if not syms:
+            return
+        rules = _rules_for(window_start, now)
+        try:
+            with self._connect() as conn:
+                covs = {sym: self._read_coverage(conn, sym) for sym in syms}
+        except sqlite3.Error as exc:
+            logger.warning("FMPNewsStore.refresh_batch: coverage read failed: %s", exc)
+            result.skip("db_error", len(syms))
+            return
+        eligible: List[Tuple[str, _Coverage]] = []
+        for sym in syms:
+            reason, cov = self._batch_reason(sym, covs[sym], rules)
+            if reason is not None:
+                result.skip(reason)
+            else:
+                eligible.append((sym, cov))  # type: ignore[arg-type]
+        # Newest-covered first (symbol as a tiebreak): similar cursors share a
+        # batch, so the merged walk does not page back for a stale member.
+        eligible.sort(key=lambda sc: (-sc[1].covered_to, sc[0]))
+        to_date = now.astimezone(timezone.utc).date().isoformat()  # >= the ET date: never narrower
+        limit = max(1, int(getattr(settings, "FMP_NEWS_BATCH_PAGE_LIMIT", 20) or 20))
+        max_pages = max(1, int(getattr(settings, "FMP_NEWS_MAX_PAGES", 10) or 10))
+        for i in range(0, len(eligible), batch_n):
+            chunk = [sym for sym, _cov in eligible[i:i + batch_n]]
+            self._refresh_one_batch(
+                result, chunk, rules, to_date, limit, max_pages, deadline_exceeded,
+            )
+
+    def _refresh_one_batch(
+        self,
+        result: BatchRefresh,
+        chunk: Sequence[str],
+        rules: _Rules,
+        to_date: str,
+        limit: int,
+        max_pages: int,
+        deadline_exceeded: Optional[Callable[[], bool]],
+    ) -> None:
+        # A symbol another thread is fetching is dropped, never waited for.
+        locked: List[Tuple[str, threading.Lock]] = []
+        try:
+            for sym in chunk:
+                lock = _symbol_lock(sym)
+                if lock.acquire(blocking=False):
+                    locked.append((sym, lock))
+                else:
+                    result.skip("lock_held")
+            if not locked:
+                return
+            with self._connect() as conn:
+                # Re-read under the locks: another thread may have refreshed a
+                # symbol since the eligibility pass.
+                members: Dict[str, _Coverage] = {}
+                for sym, _lock in locked:
+                    reason, cov = self._batch_reason(sym, self._read_coverage(conn, sym), rules)
+                    if reason is not None:
+                        result.skip(reason)
+                    else:
+                        members[sym] = cov  # type: ignore[assignment]
+                if not members:
+                    return
+                cursor = min(c.covered_to for c in members.values())
+                from_date = _et_date(_to_dt(cursor) - timedelta(days=1))  # type: ignore[operator]
+                ordered_members = [sym for sym, _lock in locked if sym in members]
+                walk = self._walk_batch(
+                    conn, ordered_members, from_date=from_date, to_date=to_date, limit=limit,
+                    max_pages=max_pages, deadline_exceeded=deadline_exceeded,
+                    cursor=cursor, now_ts=rules.now_ts,
+                )
+            result.requests += walk.requests
+            result.batches += 1
+            by_symbol: Dict[str, List[Dict[str, Any]]] = {sym: [] for sym in ordered_members}
+            for a in walk.articles:
+                by_symbol[a["symbol"]].append(a)
+            if walk.complete and walk.ordered:
+                items = [
+                    (sym, self._dedupe(by_symbol[sym]),
+                     _Coverage(members[sym].covered_from, rules.now_ts,
+                               members[sym].last_full_walk, members[sym].capped),
+                     rules.prune_before)
+                    for sym in ordered_members
+                ]
+                if self._store_many_best_effort(items, rules.now_ts):
+                    result.refreshed.extend(ordered_members)
+                else:
+                    result.skip("write_failed", len(ordered_members))
+            else:
+                # Nothing claimed: keep what was downloaded, advance no coverage.
+                self._store_many_best_effort(
+                    [(sym, self._dedupe(by_symbol[sym]), None, None) for sym in ordered_members],
+                    rules.now_ts,
+                )
+                result.skip("incomplete_walk", len(ordered_members))
+        finally:
+            for _sym, lock in locked:
+                lock.release()
+
+    def _walk_batch(
+        self,
+        conn: sqlite3.Connection,
+        batch: Sequence[str],
+        *,
+        from_date: str,
+        to_date: str,
+        limit: int,
+        max_pages: int,
+        deadline_exceeded: Optional[Callable[[], bool]],
+        cursor: int,
+        now_ts: int,
+    ) -> _Walk:
+        """Page the merged newest-first stream of ``batch`` from page 0.
+
+        ``walk.complete`` only when everything newer than ``cursor`` (the oldest
+        coverage in the batch) has been walked for every symbol: (a) every page
+        so far is newest-first and in order across page boundaries AND a page
+        holds an article already stored for its own symbol with a publish time
+        at or before ``cursor``, or (b) a page is short or empty (the stream is
+        exhausted back to ``from_date``). An FMP error, a bad payload, a
+        deadline cut or ``max_pages`` reached is not complete. Rows of other
+        symbols, and rows published after ``now`` (+ clock skew), are dropped;
+        every kept row carries its upper-cased ``symbol``."""
+        from data.fmp_client import FMPUnavailable
+
+        members = set(batch)
+        param = ",".join(batch)
+        walk = _Walk()
+        last_stamp: Optional[int] = None
+        for page in range(max(1, int(max_pages))):
+            if deadline_exceeded is not None and deadline_exceeded():
+                walk.cut = True
+                return walk
+            walk.requests += 1
+            try:
+                raw = self._request(param, from_date, to_date, page, limit)
+            except FMPUnavailable as exc:
+                logger.info("FMPNewsStore: stock_news(batch of %d) page %d unavailable: %s", len(batch), page, exc)
+                walk.cut = True
+                return walk
+            if not isinstance(raw, list):
+                walk.cut = True
+                return walk
+            walk.pages_ok += 1
+            if not raw:
+                walk.complete = True
+                return walk
+            items = self._parse_page(raw)
+            # The stream's order is a property of every row it sent, kept or not.
+            stamps = [a["published"] for a in items]
+            if not _page_is_newest_first(stamps) or (
+                last_stamp is not None and stamps and stamps[0] > last_stamp
+            ):
+                walk.ordered = False
+            if stamps:
+                last_stamp = stamps[-1]
+            kept = [
+                a for a in items
+                if a["symbol"] in members and a["published"] <= now_ts + _FUTURE_SKEW_SECONDS
+            ]
+            walk.articles.extend(kept)
+            if walk.ordered:
+                inside: Dict[str, List[str]] = {}
+                for a in kept:
+                    if a["published"] <= cursor:
+                        inside.setdefault(a["symbol"], []).append(a["ident"])
+                if any(self._known_covered(conn, sym, idents) for sym, idents in inside.items()):
+                    walk.complete = True
+                    return walk
+            if len(raw) < limit:
+                walk.complete = True
+                return walk
+        walk.capped = True
+        return walk
+
+    @staticmethod
+    def _dedupe(articles: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        # Within the call (a page repeated by FMP) before writing.
+        uniq: Dict[str, Dict[str, Any]] = {}
+        for a in articles:
+            uniq.setdefault(a["ident"], a)
+        return list(uniq.values())
+
+    def _store_many_best_effort(
+        self,
+        items: Sequence[Tuple[str, Sequence[Dict[str, Any]], Optional[_Coverage], Optional[int]]],
+        now_ts: int,
+    ) -> bool:
+        for attempt in range(2):
+            try:
+                self._write_many(items, now_ts)
+                return True
+            except sqlite3.OperationalError as exc:
+                if attempt == 0 and "locked" in str(exc).lower():
+                    time.sleep(0.05)
+                    continue
+                logger.warning("FMPNewsStore: batch write of %d symbols failed: %s", len(items), exc)
+                return False
+            except sqlite3.Error as exc:
+                logger.warning("FMPNewsStore: batch write of %d symbols failed: %s", len(items), exc)
+                return False
+        return False  # pragma: no cover
 
     def _store_best_effort(
         self,
