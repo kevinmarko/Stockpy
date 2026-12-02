@@ -6635,10 +6635,16 @@ def _bars_lookback_cutoff(lookback_days: int) -> str:
     window every ``get_bars`` path serves. ``_read_from_db`` filters on it and
     the live-fetch fallbacks trim to it (``_trim_to_lookback``), because
     providers read ``lookback_days`` as a BAR count and would otherwise return
-    ~1.45x the window. Computation unchanged from the original
-    ``_read_from_db`` cutoff."""
+    ~1.45x the window.
+
+    Counted back from the ET date of the store's clock seam (``_now_et``), the
+    date FMPProvider windows its network requests from and
+    ``_bar_count_for_calendar_window`` counts sessions to. It used to count
+    from the host's naive local date, identical on an ET host and a day later
+    than ET on a UTC host from 00:00 to 05:00 UTC, so the stored window and
+    the network window of one beta computation started a day apart there."""
     return (
-        pd.Timestamp.now(tz=None) - pd.Timedelta(days=lookback_days)
+        pd.Timestamp(_now_et().date()) - pd.Timedelta(days=lookback_days)
     ).strftime("%Y-%m-%d")
 
 

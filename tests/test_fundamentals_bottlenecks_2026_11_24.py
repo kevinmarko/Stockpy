@@ -27,6 +27,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
+import data.historical_store as hs
 import data.market_data as md
 from data.fmp_client import FMPUnavailable
 from settings import settings
@@ -68,8 +69,11 @@ class _FakeStore:
         closes = self.frames.get(symbol)
         if closes is None:
             return pd.DataFrame(columns=["Open", "High", "Low", "Close", "Volume"])
-        cutoff = pd.Timestamp.now() - pd.Timedelta(days=lookback_days)
-        closes = closes[closes.index >= cutoff.normalize()]
+        # The real store's own window (_read_from_db), not a re-implementation:
+        # a private copy on the host clock drifted from the ET-dated network
+        # window by a day on a UTC host between 00:00 and 05:00 UTC.
+        cutoff = pd.Timestamp(hs._bars_lookback_cutoff(lookback_days))
+        closes = closes[closes.index >= cutoff]
         return pd.DataFrame(
             {"Open": closes, "High": closes, "Low": closes, "Close": closes, "Volume": 1000.0}
         )
