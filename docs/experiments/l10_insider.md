@@ -354,3 +354,26 @@ read dates or gates change.
   fill: if the repeated pass also says STOP, the kill rule applies as written and insider data is out of
   consideration for 12 months, with no further amendment to widen the data. Stated before the fetch: even with full
   coverage the net-buying median is expected near 20-25 per quarter, so a second STOP is likely.
+- 2026-12-02 (repeated coverage-only pass after the one-time gap fill: **STOP again; the kill rule applies**; no
+  return, momentum or book was computed or read; append-only). Done as the amendment above says, at `origin/main`
+  ccc35785 with `--end 2026-11-30`.
+  - **Fill.** The universe rebuilt as in the STOP run had 795 members, 360 of them already in the 2026-12-01 export;
+    the other 435 were fetched once inside an admitted `fmp_usage` job (`l10_insider_gapfill`, 10.4 MB): 398 came
+    back with rows (30,495 rows upserted), 37 with no FMP data (the daemon's `fmp-no-data` sentinel written), 0
+    failed. No existing row was re-pulled.
+  - **New export.** `insider_stats_export_2026-12-02.csv`, 64,041 rows, 1,008 symbols (89 sentinel rows), taken
+    2026-12-02T01:13:56Z, SHA-256 `1ec7841a1c8f9aff36587377a6ad40f00ec6719cfac1618fecd75a1a465c105d`, read-only.
+    Junk-filter drops: source not FMP 89, quarter not 1-4 0, year before 2004 3,058, quarter end + 45 days after
+    the as-of date 527; kept 60,367 (no repeated symbol-quarter). Quarter omission: 8.50% of quarters inside each
+    symbol's span have no row and 25.29% of rows state zero purchases and zero sales (FMP omits some empty
+    quarters and reports others as zero).
+  - **Coverage.** Universe names with a measured row per year: 79.9% (2004) rising to 95.2% (2026), never under
+    half at any rebalance, so all **23** years 2004-2026 are usable (8 required).
+  - **Flags.** Net-buying names per rebalance, median over the 91 rebalances: **23** (25 required); yearly
+    medians run from 13 (2024) to 40 (2009). Abnormal selling: median 50 per rebalance, flag rate 11.94% of
+    measured symbol-quarters, inside the exit flag's 1%-25% band (informational).
+  - **Verdict: STOP**, on the second condition alone (net-buying median 23 < 25). Under the amendment this was the
+    only fill, so the kill rule applies as written: **insider data is out of consideration until 2027-12-02**, and
+    this is not by itself a reason to build the transaction-level (Form 4) version. The two backtests do not run.
+    As stated before the fetch, a second STOP near 20-25 was the expected outcome. Nothing in the registration,
+    readings, pass or kill rules is changed by this note; L10 is closed.
