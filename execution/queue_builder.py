@@ -63,7 +63,7 @@ from execution.broker_base import (
 from execution.kill_switch import GlobalKillSwitch
 from execution.order_manager import make_client_order_id
 from execution.risk_gate import ACCOUNT_LEVEL_CHECKS, PreTradeRiskGate, RiskContext
-from execution.agentic_preflight import UNKNOWN_SECTOR_NAMES
+from execution.agentic_preflight import DECISION_PRICE_NOT_LIVE, UNKNOWN_SECTOR_NAMES
 
 logger = logging.getLogger(__name__)
 
@@ -187,6 +187,9 @@ def _f(x: Any, default: float = 0.0) -> float:
 #:                             are derived from the advisory's price, so for a "bar_close" rec they
 #:                             are bar-based: only the preflight's 3% drift veto reads
 #:                             decision_price.) Null on a source file written before these keys.
+#:                             Not informational for placement since batch review 16: an
+#:                             intent whose price_source is not "live_quote" (null included)
+#:                             is never allow_place (``decision_price_not_live``).
 CONTEXT_KEYS: Tuple[str, ...] = (
     "decision_price",
     "data_quality",
@@ -767,11 +770,25 @@ def _intent_dict(
     gate_allowed, gate_reasons = gate_intent(intent, context, gate)
 
     notional_cap_ok = max_notional > 0  # live REQUIRES a configured cap
+    # Batch review 16 (operator, 2026-12-02): decision_price anchors the agentic
+    # preflight's 3% drift veto. When the advisory priced this decision off a
+    # stored bar close (its live quote failed, or the name was outside the
+    # live-quote set and the re-evaluation's quote failed too), a stale anchor
+    # can hide or invent a day's move, so the intent is never placeable; the
+    # next cycle retries on a live quote. No recorded source (null) fails
+    # closed the same way. Every mode shows the reason; only live places.
+    price_source = decision_context.get("price_source")
+    decision_price_live = price_source == "live_quote"
+    if not decision_price_live:
+        gate_reasons = gate_reasons + [
+            f"{DECISION_PRICE_NOT_LIVE}: price_source={price_source or 'unknown'}"
+        ]
     allow_place = bool(
         mode == "live"
         and gate_allowed
         and not kill_switch_active
         and notional_cap_ok
+        and decision_price_live
     )
     if mode == "live" and not notional_cap_ok and "notional_cap_unset" not in gate_reasons:
         gate_reasons = gate_reasons + ["notional_cap_unset"]

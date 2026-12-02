@@ -11447,6 +11447,15 @@ export const MOCK_EXPERIMENTS: ExperimentsSnapshot = {
       arm_cash: 5000,
     },
     shadow: { available: true, reason: null },
+    // The paper-sleeves ledger after its switch (pilots/experiments.py::_sleeves_block): the
+    // marker's instant is the honest switch time, not the configured date.
+    sleeves: {
+      available: true,
+      reason: null,
+      switch_date: "2026-12-07",
+      switched: true,
+      switched_at_utc: "2026-12-07T14:31:05+00:00",
+    },
   },
   // pilots/experiments.py::FAMILY_META, in display order (the UI keeps no list of its own).
   families: [
@@ -11469,7 +11478,9 @@ export const MOCK_EXPERIMENTS: ExperimentsSnapshot = {
       status: "collecting", budget: null,
     }),
     fe2Row({
-      sleeve_id: "module/momentum", family: "module_sleeve", group: "modules", ledger: "main",
+      // Post-switch: new trips on the sleeves ledger, one legacy position still winding down on main.
+      sleeve_id: "module/momentum", family: "module_sleeve", group: "modules", ledger: "main+sleeves",
+      legacy_open_on_main: 1,
       n_closed: 31, n_open: 2, n_needed: 10, n_unit: "trades", n_needed_basis: "min_n.sharpe",
       progress: 1.0, eta_date: null, eta_reason: "reached",
       win_rate: 0.58, expectancy_pct: 0.009, sharpe_proxy: 1.31, total_realized_pnl: 212.4,
@@ -11516,7 +11527,9 @@ export const MOCK_EXPERIMENTS: ExperimentsSnapshot = {
       budget: 5000, ...M1_ROW_BLIND, n_withheld: 3, m1_trips: 14,
     }),
     fe2Row({
-      sleeve_id: "forward_test/spy_timing/trend_filter", family: "forward_test", group: "forward_tests", ledger: "main",
+      // Forward tests closed SPY on main at the switch and reopened on the sleeves ledger.
+      sleeve_id: "forward_test/spy_timing/trend_filter", family: "forward_test", group: "forward_tests", ledger: "sleeves",
+      legacy_open_on_main: 0,
       n_closed: 12, n_open: null, n_needed: 10, n_unit: "trades", n_needed_basis: "min_n.sharpe",
       progress: 1.0, eta_date: null, eta_reason: "reached",
       win_rate: 0.5, expectancy_pct: 0.002, sharpe_proxy: 0.7, total_realized_pnl: 33.0,
@@ -11623,7 +11636,7 @@ export const MOCK_EXPERIMENTS: ExperimentsSnapshot = {
       progress: null, eta_date: "2027-04-01", eta_reason: "L4 fidelity read (planned; a group whose backtest read is not written into its file by then starts on the first trading day of the month after its read, and its fidelity and edge reads move by the same amount.)",
       metrics_reason: "Lab arm results stay hidden until the group's pre-registered read (docs/experiments/lab_README.md, no-peeking rule).",
       control: { sleeve_id: "lab/l4_etf_trend/sixty_forty", excess_pct: null, reason: "L4 reads d_t against lab/l4_etf_trend/sixty_forty; withheld until the study's frozen read" },
-      status: "not_started", status_reason: "L4: This is a new strategy and Pilot, so per CLAUDE.md it needs the operator's OK before any code is built.", budget: 5000, doc_path: "docs/experiments/l4_etf_trend.md",
+      status: "not_started", status_reason: "L4: paper from 2027-01-04 if both arms pass the gate", budget: 5000, doc_path: "docs/experiments/l4_etf_trend.md",
     }),
     fe2Row({
       sleeve_id: "lab/l5_short_term_reversal/losers", family: "lab", group: "l5_short_term_reversal", ledger: "lab",
@@ -11704,6 +11717,7 @@ export const MOCK_EXPERIMENTS_EMPTY: ExperimentsSnapshot = {
     main: { available: false, reason: "paper ledger unreadable" },
     lab: { available: false, reason: "lab ledger unreadable", started: null },
     shadow: { available: false, reason: "shadow ledger unreadable" },
+    sleeves: { available: false, reason: "paper-sleeves ledger status unavailable", switch_date: null, switched: null, switched_at_utc: null },
   },
   rows: [],
   sources: { paper_outcomes: { ok: false, reason: "paper outcomes unavailable: OperationalError: no such table" } },
@@ -11720,6 +11734,14 @@ export const MOCK_EXPERIMENTS_LEDGER_STATES: ExperimentsSnapshot = {
     main: { available: false, reason: "paper ledger unreadable" },
     lab: { available: true, reason: null, started: null, start_date: null, arm_cash: null },
     shadow: { available: false, reason: "shadow ledger unreadable" },
+    // Disabled or unresolvable sleeves ledger (execution/paper_sleeves_ledger.py::sleeves_ledger_url).
+    sleeves: {
+      available: false,
+      reason: "sleeves ledger disabled (PAPER_SLEEVES_LEDGER_ENABLED=false)",
+      switch_date: "2026-12-07",
+      switched: null,
+      switched_at_utc: null,
+    },
   },
 };
 
@@ -12184,7 +12206,12 @@ const SB_LAB_ROWS: LabScoreboardRow[] = [
   }),
   sbLabStudy("L3", "a sector-neutral quality tilt", [["multifactor", "control"], ["quality", "treatment"]], "l3_quality", "lab/l3_quality/multifactor"),
   sbLabStudy("L4", "trend following across asset-class ETFs", [["sixty_forty", "control"], ["trend", "treatment"]], "l4_etf_trend", "lab/l4_etf_trend/sixty_forty", {
-    status_reason: "proposed: This is a new strategy and Pilot, so per CLAUDE.md it needs the operator's OK before any code is built.",
+    status_reason: "L4: paper from 2027-01-04 if both arms pass the gate",
+    readable_on: { date: "2027-04-01", kind: "fidelity read", latest: "2028-01-03", reason: SB_LAB_READ_REASON },
+    reads: [
+      { kind: "fidelity read", date: "2027-04-01" },
+      { kind: "edge read", date: "2028-01-03" },
+    ],
   }),
   sbLabStudy("L5", "short-term reversal", [["losers", "treatment"]], "l5_short_term_reversal", "lab/control/equal_weight"),
   sbLabStudy("L6", "low volatility", [["low_vol", "treatment"]], "l6_low_volatility", "lab/control/equal_weight"),
@@ -16462,6 +16489,7 @@ export const mockApi = {
 
   async getPaperBrokerAccount(ledger?: PaperLedger) {
     if (ledger === "lab") return delay(mockPaperLabAccount());
+    if (ledger === "sleeves") return delay(mockPaperSleevesAccount());
     // Seed on first read too: tickets gate orders on this cash figure, so an
     // unseeded $0 account made the very first mock order impossible.
     ensureMockPaperAccountSeeded();
@@ -16471,18 +16499,20 @@ export const mockApi = {
   },
   async getPaperBrokerPositions(ledger?: PaperLedger) {
     if (ledger === "lab") return delay(mockPaperLabRows("positions", MOCK_PAPER_LAB_POSITIONS));
+    if (ledger === "sleeves") return delay(mockPaperSleevesRows("positions", MOCK_PAPER_SLEEVES_POSITIONS));
     return paperPositions;
   },
   async getPaperBrokerSession() {
     return delay(structuredClone(mockPaperSession.current));
   },
   async getPaperPortfolio() {
-    return delay(MOCK_PAPER_PORTFOLIO);
+    return delay(mockPaperPortfolioFor(mockPaperSleeves.current));
   },
   async getPaperPositionDetail(symbol: string) {
     const sym = symbol.toUpperCase();
     if (sym === MOCK_PAPER_POSITION_DETAIL.symbol) return delay(MOCK_PAPER_POSITION_DETAIL);
-    const legs = MOCK_PAPER_PORTFOLIO.positions.filter((p) => p.symbol === sym);
+    // Main ledger only, as the live detail route (compute_position_detail reads the main store).
+    const legs = MOCK_PAPER_PORTFOLIO.positions.filter((p) => p.symbol === sym && (p.ledger ?? "main") === "main");
     if (legs.length === 0) return delay(mockPaperPositionNotHeld(sym));
     return delay({
       ...mockPaperPositionNotHeld(sym),
@@ -16495,10 +16525,15 @@ export const mockApi = {
   },
   async getPaperBrokerOrders(_limit?: number, ledger?: PaperLedger) {
     if (ledger === "lab") return delay(mockPaperLabRows("orders", MOCK_PAPER_LAB_ORDERS));
+    if (ledger === "sleeves") return delay(mockPaperSleevesRows("orders", MOCK_PAPER_SLEEVES_ORDERS));
     return paperOrders;
   },
   async getPaperBrokerClosedTrades(limit = 100, symbol?: string, ledger?: PaperLedger) {
     if (ledger === "lab") return delay(mockPaperLabRows("closed trades", MOCK_PAPER_LAB_CLOSED).slice(0, limit));
+    if (ledger === "sleeves") {
+      const rows = mockPaperSleevesRows("closed trades", MOCK_PAPER_SLEEVES_CLOSED);
+      return delay((symbol ? rows.filter((t) => t.symbol === symbol.toUpperCase()) : rows).slice(0, limit));
+    }
     const rows = symbol ? paperClosedTrades.filter(t => t.symbol === symbol.toUpperCase()) : paperClosedTrades;
     return rows.slice(0, limit);
   },
@@ -18260,6 +18295,116 @@ function mockPaperLabRows<T>(what: string, rows: T[]): T[] {
   return state === "running" ? structuredClone(rows) : [];
 }
 
+// ---- Paper-sleeves ledger (?ledger=sleeves, execution/paper_sleeves_ledger.py) --------
+// From PAPER_SLEEVES_LEDGER_SWITCH_DATE the forward-test, module and rule-arm sleeves open new
+// positions on this separate ledger ($1,000,000 of its own cash); legacy positions wind down on
+// main. Default "running" (the post-switch, mixed-ledger shape); tests and manual checks flip it,
+// e.g. `mockPaperSleeves.current = "unavailable"`. It also drives the portfolio's sleeves rows
+// and `ledgers.sleeves` block.
+export type MockPaperSleevesState = "running" | "not_created" | "unavailable";
+export const mockPaperSleeves: { current: MockPaperSleevesState } = { current: "running" };
+
+const MOCK_SLEEVES_STARTING_CASH = 1000000;
+const MOCK_SLEEVES_CONFIG = {
+  ledger: "sleeves" as const,
+  switch_date: "2026-12-07",
+  configured_starting_cash: MOCK_SLEEVES_STARTING_CASH,
+};
+
+// Honest states only: WMT is also a main_pipeline name on main (a different owner, so a
+// merge-by-symbol must NOT net the two accounts); XLE has no live mark (unpriced).
+const MOCK_PAPER_SLEEVES_POSITIONS: PaperBrokerPosition[] = [
+  {
+    symbol: "SPY", qty: 3, avg_cost: 591.2, current_price: 596.5, market_value: 1789.5,
+    unrealized_pl: 15.9, unrealized_pl_pct: 0.008965, strategy_id: "macd-trend/MACD_TrendFilter",
+    pilot_id: "macd-trend", experiment_arm: null, entry_session: "regular", entry_session_source: "entry_order",
+    entry_ext_quote: null,
+  },
+  {
+    symbol: "WMT", qty: 10, avg_cost: 101.3, current_price: 102.1, market_value: 1021,
+    unrealized_pl: 8, unrealized_pl_pct: 0.007897, strategy_id: "module/multifactor",
+    pilot_id: null, experiment_arm: null, entry_session: "regular", entry_session_source: "entry_snapshot",
+    entry_ext_quote: null,
+  },
+  {
+    symbol: "AVGO", qty: 2, avg_cost: 338.5, current_price: 335, market_value: 670,
+    unrealized_pl: -7, unrealized_pl_pct: -0.010340, strategy_id: "module/cross_sectional_momentum",
+    pilot_id: null, experiment_arm: null, entry_session: "regular", entry_session_source: "entry_snapshot",
+    entry_ext_quote: null,
+  },
+  {
+    symbol: "XLE", qty: 5, avg_cost: 88.4, current_price: null, market_value: null,
+    unrealized_pl: null, unrealized_pl_pct: null, strategy_id: "rulearm/s3_entry_rules/A",
+    pilot_id: null, experiment_arm: null, entry_session: null, entry_session_source: null,
+    entry_ext_quote: null,
+  },
+];
+
+const MOCK_PAPER_SLEEVES_ORDERS: PaperBrokerOrder[] = [
+  {
+    order_id: "sleeves-mock-1", symbol: "SPY", side: "BUY", qty: 3, price: 591.2, status: "filled",
+    filled_qty: 3, filled_avg_price: 591.2, created_at: "2026-12-07T14:31:40Z",
+    strategy_id: "macd-trend/MACD_TrendFilter", pilot_id: "macd-trend", experiment_arm: null, order_kind: null,
+    session: "regular", session_source: "order_time", ext_quote: null,
+  },
+  {
+    order_id: "sleeves-mock-2", symbol: "XLE", side: "BUY", qty: 5, price: 88.4, status: "filled",
+    filled_qty: 5, filled_avg_price: 88.4, created_at: "2026-12-07T14:32:10Z",
+    strategy_id: "rulearm/s3_entry_rules/A", pilot_id: null, experiment_arm: null, order_kind: null,
+    session: "regular", session_source: "order_time", ext_quote: null,
+  },
+];
+
+const MOCK_PAPER_SLEEVES_CLOSED: PaperBrokerClosedTrade[] = [
+  {
+    trade_id: 9101, strategy_id: "module/multifactor", pilot_id: null, experiment_arm: null,
+    symbol: "HD", side: "BUY", qty: 1, entry_ts: "2026-12-07T14:33:00Z", entry_price: 402.1,
+    exit_ts: "2026-12-09T14:33:00Z", exit_price: null, commission: 0.01, realized_pnl: null,
+    realized_pnl_pct: null, holding_period_days: 2, close_reason: "module_rank_exit", exit_context_json: null,
+    leg_group_id: null, entry_session: "regular", entry_session_source: "entry_order", entry_ext_quote: null,
+    exit_session: "regular", exit_session_source: "exit_context", exit_ext_quote: null,
+    // M1 blinding applies on this ledger too (pilots/paper_broker.py::blind_m1_closed_trades).
+    outcome_withheld: "M1 is collecting: module-sleeve outcomes after 2026-11-27 are withheld until its read freezes",
+  },
+];
+
+const MOCK_SLEEVES_UNREADABLE =
+  "sleeves ledger unavailable: the main database is not a SQLite file; set PAPER_SLEEVES_DATABASE_URL to a separate database";
+
+/** Cash and equity follow from the fixture rows (an unpriced position counts at cost, as the store does). */
+function mockSleevesTotals(): { cash: number; equity: number } {
+  const cost = MOCK_PAPER_SLEEVES_POSITIONS.reduce((a, p) => a + p.qty * p.avg_cost, 0);
+  const cash = MOCK_SLEEVES_STARTING_CASH - cost;
+  const equity = cash + MOCK_PAPER_SLEEVES_POSITIONS.reduce((a, p) => a + (p.market_value ?? p.qty * p.avg_cost), 0);
+  return { cash, equity };
+}
+
+function mockPaperSleevesAccount(): PaperBrokerAccount {
+  const state = mockPaperSleeves.current;
+  if (state !== "running") {
+    return {
+      equity: null, cash: null, buying_power: null, unpriced_symbols: null,
+      error: state === "not_created" ? "paper-sleeves ledger not created yet (or could not be opened)" : MOCK_SLEEVES_UNREADABLE,
+      ...MOCK_SLEEVES_CONFIG,
+      entries_moved: state === "not_created" ? false : null,
+      switched_at_utc: null,
+    };
+  }
+  const { cash, equity } = mockSleevesTotals();
+  return {
+    equity, cash, buying_power: cash, error: null, ...MOCK_SLEEVES_CONFIG,
+    unpriced_symbols: MOCK_PAPER_SLEEVES_POSITIONS.filter((p) => p.market_value == null).map((p) => p.symbol),
+    entries_moved: true, switched_at_utc: "2026-12-07T14:31:05+00:00",
+  };
+}
+
+function mockPaperSleevesRows<T>(what: string, rows: T[]): T[] {
+  const state = mockPaperSleeves.current;
+  if (state === "not_created") throw new ApiError(`paper ${what} unavailable: paper-sleeves ledger not created yet (or could not be opened)`, 503);
+  if (state === "unavailable") throw new ApiError(`paper ${what} unavailable: ${MOCK_SLEEVES_UNREADABLE}`, 503);
+  return structuredClone(rows);
+}
+
 /** What mockApi.getPaperBrokerSession serves; tests flip it (e.g. `mockPaperSession.current = MOCK_PAPER_SESSION_CLOSED`). */
 export const mockPaperSession: { current: PaperSessionStatus } = { current: MOCK_PAPER_SESSION_PRE };
 
@@ -18928,6 +19073,69 @@ export const MOCK_PAPER_PORTFOLIO: import("./types").PaperPortfolioResponse = {
  }
 };
 
+// From the paper-sleeves switch the live portfolio lists BOTH ledgers' legs, each tagged `ledger`
+// (pilots/paper_portfolio.py::compute_portfolio); account/owners/concentration stay main-only.
+for (const p of MOCK_PAPER_PORTFOLIO.positions) p.ledger = "main";
+
+type _Leg = import("./types").PaperPortfolioPosition;
+type _LedgerBlock = import("./types").PaperPortfolioLedgerBlock;
+
+/** pilots/paper_portfolio.py::_ledger_block, over the fixture's own rows. */
+function mockLedgerBlock(rows: _Leg[], equity: number | null, cash: number | null,
+                         available = true, reason: string | null = null): _LedgerBlock {
+  const long_value = rows.reduce((a, r) => a + (r.market_value != null && r.market_value > 0 ? r.market_value : 0), 0);
+  const short_value = rows.reduce((a, r) => a + (r.market_value != null && r.market_value < 0 ? r.market_value : 0), 0);
+  const gross = long_value - short_value;
+  const net = long_value + short_value;
+  const pct = (v: number) => (equity != null && Math.abs(equity) >= 1e-12 ? v / equity : null);
+  return { available, reason, equity, cash, long_value, short_value, gross_exposure: gross, net_exposure: net,
+           gross_pct: pct(gross), net_pct: pct(net), positions: rows.length,
+           unpriced_positions: rows.filter((r) => r.market_value == null).length };
+}
+
+const _OWNER_KIND: Record<string, import("./types").PaperOwnerKind> = { module: "module", rulearm: "rulearm" };
+
+/** The sleeves ledger's legs as portfolio rows: weights are against the SLEEVES ledger's equity. */
+function mockSleevesPortfolioRows(): _Leg[] {
+  const { equity } = mockSleevesTotals();
+  return MOCK_PAPER_SLEEVES_POSITIONS.map((p) => {
+    const sid = p.strategy_id ?? "untagged";
+    const prefix = sid.split("/")[0];
+    return {
+      symbol: p.symbol, strategy_id: p.strategy_id, owner_kind: _OWNER_KIND[prefix] ?? "pilot",
+      owner_label: prefix === "module" ? sid.slice("module/".length) : prefix === "rulearm" ? sid.slice("rulearm/".length) : sid,
+      counts_toward_track_record: false, side: p.qty < 0 ? "short" : "long", qty: p.qty, avg_cost: p.avg_cost,
+      current_price: p.current_price, market_value: p.market_value, unrealized_pl: p.unrealized_pl,
+      unrealized_pl_pct: p.unrealized_pl_pct,
+      pct_of_equity: p.market_value == null ? null : Math.abs(p.market_value) / equity,
+      entry_ts: p.symbol === "XLE" ? "2026-12-07T14:32:10+00:00" : "2026-12-07T14:31:40+00:00", holding_days: 2.0,
+      entry_session: p.entry_session, entry_session_source: p.entry_session_source, entry_ext_quote: p.entry_ext_quote,
+      ledger: "sleeves",
+    };
+  });
+}
+
+const _MAIN_ROWS = MOCK_PAPER_PORTFOLIO.positions.slice();
+const _MAIN_BLOCK = mockLedgerBlock(_MAIN_ROWS, MOCK_PAPER_PORTFOLIO.account!.equity, MOCK_PAPER_PORTFOLIO.account!.cash);
+
+/** The portfolio for a sleeves-ledger state: running = both ledgers' legs; otherwise main legs only,
+ *  with an unavailable `ledgers.sleeves` block (never a silent zero). */
+export function mockPaperPortfolioFor(state: MockPaperSleevesState): import("./types").PaperPortfolioResponse {
+  if (state === "running") {
+    const rows = mockSleevesPortfolioRows();
+    const { cash, equity } = mockSleevesTotals();
+    return { ...MOCK_PAPER_PORTFOLIO, positions: [..._MAIN_ROWS, ...rows],
+             ledgers: { main: _MAIN_BLOCK, sleeves: mockLedgerBlock(rows, equity, cash) } };
+  }
+  const reason = state === "not_created" ? "paper-sleeves ledger not created yet"
+    : `paper-sleeves ledger unreadable: SleevesLedgerUnreadable: paper-sleeves ledger unreadable after the switch: ${MOCK_SLEEVES_UNREADABLE}`;
+  return { ...MOCK_PAPER_PORTFOLIO, positions: [..._MAIN_ROWS],
+           ledgers: { main: _MAIN_BLOCK, sleeves: mockLedgerBlock([], null, null, false, reason) } };
+}
+
+// The default (post-switch, mixed-ledger) shape is what MOCK_PAPER_PORTFOLIO holds from here on.
+Object.assign(MOCK_PAPER_PORTFOLIO, mockPaperPortfolioFor("running"));
+
 export const MOCK_PAPER_POSITION_DETAIL: import("./types").PaperPositionDetailResponse = {
  "generated_at": "2026-11-25T15:00:00+00:00",
  "symbol": "MFIN",
@@ -19168,6 +19376,7 @@ export const MOCK_PAPER_PORTFOLIO_ERROR: import("./types").PaperPortfolioRespons
   unrealized_pl: null,
   unpriced_positions: 0,
   positions: [],
+  ledgers: null,
   owners: [],
   contributors: [],
   detractors: [],

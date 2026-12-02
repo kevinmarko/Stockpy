@@ -1067,10 +1067,16 @@ def _sleeves_block(st: Optional[Mapping[str, Any]], err: Optional[str]) -> Dict[
     if available and (st.get("switch_date_reached") or marker):
         ledger = st.get("sleeves_ledger")
         errors = [str(e) for e in (st.get("errors") or [])]
-        if not isinstance(ledger, Mapping) or ledger.get("created") is False:
+        # Sleeves-database read errors first: a failed read leaves ``ledger``
+        # None, which is "unreadable", not "not created". A main-database
+        # error is not a sleeves-ledger fault and is not reported as one.
+        s_errors = [e for e in errors if e.startswith("sleeves database")]
+        if s_errors:
+            available, reason = False, "paper-sleeves ledger unreadable after the switch: " + "; ".join(s_errors)[:200]
+        elif not isinstance(ledger, Mapping) or ledger.get("created") is False:
             available, reason = False, "paper-sleeves ledger not created after the switch"
         elif errors:
-            available, reason = False, "paper-sleeves ledger unreadable after the switch: " + "; ".join(errors)[:200]
+            available, reason = False, "paper-sleeves status read errors after the switch: " + "; ".join(errors)[:200]
     return {"available": available, "reason": reason,
             "switch_date": st.get("switch_date"),
             "switched": bool(marker) if st.get("entries_moved") is not None or marker else None,
@@ -1582,8 +1588,9 @@ def _detail(sleeve_id: Any, db_url: Optional[str]) -> Dict[str, Any]:
         # sleeves ledger too. Partial fills and impact stay main-only here
         # (disclosed in ``reason``).
         s_engine = None
-        if family in _SLEEVE_FAMILIES and (db_url is None or _main_db_url(db_url) == _main_db_url(None)):
-            from execution.paper_sleeves_ledger import sleeves_reader_store
+        from execution.paper_sleeves_ledger import is_main_database, sleeves_reader_store
+
+        if family in _SLEEVE_FAMILIES and is_main_database(db_url):
 
             s_store = sleeves_reader_store(main_engine=engine)
             s_engine = getattr(s_store, "engine", None)

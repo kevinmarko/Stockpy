@@ -169,3 +169,20 @@ runs 12 more months with no change and is read again by the same rule.
      partial first or last month counts the days it has) and `worst_month_period`, for the
      fidelity and edge reads and any later backtest. It remains exploratory and cannot change the
      decision.
+
+- 2026-12-02 (operator decision from batch review 16; no rule, arm, metric, gate or decision rule
+  changes, nothing above is edited, and the frozen backtest read is not re-run or rewritten).
+  **The wait for the signal day's VIX print is bounded.** The 2026-11-30 note above holds the
+  managed arm's target while SPY is below its level a year earlier and VIX has no finite print
+  dated on the signal day, and nothing ended that wait: a NULL FRED row (as on the 2026-11-27
+  half day) would have held the target forever, while the backtest's own rule (`lab_books._asof`,
+  at most 5 sessions old) would simply have used the last earlier print. Now the builder still
+  waits for the signal day's print, but once 2 NYSE sessions after the signal day have passed
+  (the build's bars end is at least the second session after it) with no finite print dated on it,
+  the target builds on the latest finite VIX print dated before the signal day, the backtest's
+  as-of rule with its 5-session staleness limit, and the target record, the rehearsal summary and
+  an info event carry `vix_asof_fallback` (the print's date and value). With no such earlier
+  print the target stays held (fail closed). Unchanged: everything else in the same-day VIX rule
+  (it applies only when SPY is below its level a year earlier; a NULL row counts as no print; the
+  raw arm never waits), the arms, the gate, the guards and the dates. SPY is above its level a
+  year earlier at this writing, so this changed no target so far.

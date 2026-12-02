@@ -247,7 +247,14 @@ REHEARSAL_WAIVABLE_GATE_CHECKS = frozenset({"hmm_regime"})
 #: is appended to every live intent when no per-order cap is configured,
 #: whatever ``gate_allowed`` says). They explain ``allow_place``, never a gate
 #: block. ``execution.agentic_cycle`` re-exports it.
-NON_RISK_GATE_REASONS = frozenset({"notional_cap_unset"})
+#:
+#: ``decision_price_not_live`` (batch review 16, operator 2026-12-02): the
+#: advisory priced the decision off a stored bar close (or no price source is
+#: recorded), so ``decision_price`` -- the anchor of this preflight's drift
+#: veto -- is not a live quote; the queue builder then holds ``allow_place``
+#: false whatever the gate says, and the next cycle retries on a live quote.
+DECISION_PRICE_NOT_LIVE = "decision_price_not_live"
+NON_RISK_GATE_REASONS = frozenset({"notional_cap_unset", DECISION_PRICE_NOT_LIVE})
 
 #: The macro regime labels ``dto_models.MacroEconomicDTO.market_regime`` can
 #: return, ranked from most risk-on (0) to most risk-off. A label not in this

@@ -196,6 +196,53 @@ def test_unfillable_name_spreads_its_weight_like_the_backtest(lab):
     assert plan["unfillable"] == ["BBB"] and plan["target_qty"] == {"AAA": 50.0}
 
 
+L4_TREND = "lab/l4_etf_trend/trend"
+L4_60_40 = "lab/l4_etf_trend/sixty_forty"
+
+
+def _enable_l4(lab):
+    edir = le.eligibility_dir(lab["out"])
+    (edir / "l4_etf_trend.json").write_text(json.dumps({
+        "group": "l4_etf_trend", "trades": True, "start": "2027-01-04",
+        "sleeves": {"trend": L4_TREND, "sixty_forty": L4_60_40}}))
+    write_target(lab["out"], L4_TREND, "2026-12-31", "2027-01-04", {"SPY": 0.5, "IEF": 0.3, "BIL": 0.2})
+    write_target(lab["out"], L4_60_40, "2026-12-31", "2027-01-04", {"SPY": 0.6, "IEF": 0.4})
+    lab["broker"].quotes.update({"SPY": 100.0, "IEF": 50.0, "BIL": 10.0})
+
+
+def test_l4_never_plans_a_degraded_book_when_a_name_has_no_quote(lab):
+    # Decision 5 (L4): a partial book is a different (levered) strategy, so no plan is written
+    # while any target name is unquoted; the plan is write-once, so a degraded one would stick.
+    _enable_l4(lab)
+    del lab["broker"].quotes["BIL"]
+    rep = run(lab)
+    row = next(r for r in rep.sleeves if r["strategy_id"] == L4_TREND)
+    assert "BIL" in row["skip"] and "next cycle" in row["skip"]
+    assert not ls_mod.plan_path(lab["out"], L4_TREND, FILL).exists()
+    assert held(lab["broker"], L4_TREND) == {}
+    # The 60/40 arm has every name quoted and plans as before.
+    assert ls_mod.plan_path(lab["out"], L4_60_40, FILL).exists()
+    # The quote returns at the next cycle: the full book is planned.
+    lab["broker"].quotes["BIL"] = 10.0
+    run(lab, now=datetime(2027, 1, 4, 16, 30, tzinfo=timezone.utc))
+    plan = json.loads(ls_mod.plan_path(lab["out"], L4_TREND, FILL).read_text())
+    assert plan["unfillable"] == [] and set(plan["target_qty"]) == {"SPY", "IEF", "BIL"}
+
+
+def test_l4_with_every_name_quoted_plans_as_before(lab):
+    _enable_l4(lab)
+    run(lab)
+    plan = json.loads(ls_mod.plan_path(lab["out"], L4_TREND, FILL).read_text())
+    assert plan["unfillable"] == [] and plan["target_qty"] == {"SPY": 25.0, "IEF": 30.0, "BIL": 100.0}
+
+
+def test_complete_book_rule_comes_from_the_registry_and_covers_only_l4():
+    from execution import lab_registry as lr
+
+    assert lr.requires_complete_book(L4_TREND) and lr.requires_complete_book(L4_60_40)
+    assert not lr.requires_complete_book(LOSERS) and not lr.requires_complete_book(EW)
+
+
 def test_lack_of_cash_is_skipped_and_recorded(lab):
     lab["broker"].cash = 1000.0
     run(lab)

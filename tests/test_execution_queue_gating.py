@@ -83,6 +83,9 @@ class _FakeRecommendation:
     suggested_position_pct: float = 0.05  # fraction of equity
     strategy: str = "test-strategy"
     rationale: str = "test rationale"
+    # engine.advisory.Recommendation's default (batch review 16: a decision not
+    # priced off a live quote is never allow_place).
+    price_source: str = "live_quote"
 
 
 @dataclass

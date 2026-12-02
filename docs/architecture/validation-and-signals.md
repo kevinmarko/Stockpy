@@ -109,3 +109,27 @@ day's own VIX print. `BookResult.summary` now also reports `worst_month` / `wors
 (the worst calendar month's compounded net return in the window; L1's exploratory "worst month",
 absent from its frozen read). `lab_backtest.lab_gate_verdict`'s relative drawdown leg has a 1e-12
 rounding guard, so exactly 15 points deeper than SPY passes; the other legs stay strict.
+
+**L4, ETF trend vs 60/40 (operator OK 2026-11-30).** `validation/lab_etf_trend.py` holds both arms'
+rules (`l4_schedules`: monthly, from the first month-end on which all ten ETFs have a 252-session
+total return and the nine risk ETFs a 60-session volatility; `trend_weights`: inverse-volatility
+slots, a slot out of trend goes to BIL) and `build_l4_books` (`lab_books.simulate_book`, net of
+`TieredCostModel`). `scripts/lab_backtest.py --study l4` loads the ten ETFs from the FMP bar store as their own job
+(snapshot `--etf-bars-cache`, `l4_etf_bars_snapshot.pkl`, shared with the sleeve builder) and still loads the stock bars, only for guard B's `lab/control/equal_weight`
+book; its read gates `trend` and `sixty_forty` and has no random control. The scheduler runs it after
+the stock groups (`GROUP_ORDER` + `l4`, so L9's read waits for it), the eligibility step decides it
+(`LIVE_GROUPS` + `l4_etf_trend`; it never triggers or serves a shared control) and the sleeve
+builder's `l4` family builds its targets from the same `l4_schedules` on the same ETF cache.
+Operator decisions of 2026-11-30 (the study file's second note of that day): the control
+`sixty_forty` is a 60/40 diluted with BIL to the trend book's trailing 60-session volatility at
+each signal day, capped at 100% 60/40 (`risk_matched_control`, `book_log_vol`), in the backtest and
+on paper; the unscaled 60/40 is the backtest-only secondary `sixty_forty_raw`. Guard B for L4 is
+20 seeded random in/out rules on trend's own slots (`random_rule_schedules`, `random_rule_guard`;
+`scripts/lab_guards.py::l4_random_rules_guard` reads the read's `guard_inputs.random_etf_rules`,
+never L9's equal-weight window). L4 starts on the first NYSE session after its read
+(`lab_eligibility.DAY_AFTER_FREEZE_GROUPS`; the record carries `first_fill` and the moved reads).
+The builder's `l4` family needs every ETF's signal-day bar (`l4_late_etfs`: drop the cache, fetch
+once more, then a retry event before the fill day's open and an error after) and never writes a
+gap month (`_l4_refuse_gap_months`).
+Choices: `docs/experiments/l4_etf_trend.md` (both 2026-11-30 notes). Tests: `tests/test_lab_etf_trend.py`,
+`tests/test_lab_backtest_l4.py`, `tests/test_lab_sleeve_build_l4.py`.

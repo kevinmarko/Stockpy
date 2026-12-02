@@ -5232,6 +5232,15 @@ class AdvisoryOverlayStep(PipelineStep):
                         precomputed_forecast_is_fallback=forecast_is_fallback,
                         persist_forecast=False,
                     )
+                    if getattr(rec, "price_source", None) != "live_quote":
+                        # Batch review 16: the retry found no live quote either. The
+                        # queue builder holds this intent out of placement
+                        # (decision_price_not_live); say so here, where the cause is.
+                        telemetry.warning(
+                            "Advisory %s %s: no live quote on re-evaluation (price_source=%s); "
+                            "the Robinhood queue holds it until a live quote prices it.",
+                            symbol, getattr(rec, "action", "?"), getattr(rec, "price_source", None),
+                        )
                 if ctx.progress is not None:
                     ctx.progress.advance_symbol(f"Advisory: {symbol}")
                 return "ok", rec

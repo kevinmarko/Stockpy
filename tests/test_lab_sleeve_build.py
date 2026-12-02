@@ -455,7 +455,10 @@ def test_rehearsal_builds_every_arm_and_never_writes_under_lab_sleeves(lab, tmp_
                           exclusions=out / "lab_studies" / "lab_exclusions.txt", fetch=lab["fetch"],
                           vix_reader=lambda: VIX, facts_fetch=lambda s: facts.get(s, pd.DataFrame()),
                           fundamentals_reader=lambda syms: fund, sector_of=sectors)
-    assert set(summary["arms"]) == set(sb.ARMS)
+    # This fixture has no L4 ETF bars, so the l4 family fails closed as one error (never a smaller book).
+    l4_arms = {sid for sid, spec in sb.ARMS.items() if spec.family == "l4"}
+    assert set(summary["arms"]) == (set(sb.ARMS) - l4_arms) | {"l4"}
+    assert "no finite" in summary["arms"]["l4"]["error"]
     assert all(v.get("n_names") for v in summary["arms"].values() if "n_names" in v)
     assert (scratch / "summary.json").exists()
     assert not (out / "lab_sleeves").exists()
@@ -594,9 +597,77 @@ def test_l1_vix_hold_reason_unit():
     assert sb.l1_vix_hold_reason({"calendar": cal, "extras": {}}, s) is not None  # fail closed
 
 
+def _vix_unit_fam(*, falling=True, data_end="2019-04-02", vix=None):
+    cal = pd.bdate_range("2018-01-01", "2019-04-05")
+    s = pd.Timestamp("2019-03-29")
+    line = np.linspace(300, 100, len(cal)) if falling else np.linspace(100, 300, len(cal))
+    fam = {"calendar": cal, "data_end": data_end,
+           "extras": {"spy_close": pd.Series(line, index=cal),
+                      "vix": pd.Series(30.0, index=cal[cal < s]) if vix is None else vix}}
+    return fam, s
+
+
+def test_l1_vix_wait_is_bounded_at_two_sessions_then_falls_back_to_the_asof_print():
+    """Operator decision 2026-12-02: the signal day's print is still waited for, but two NYSE
+    sessions after it (04-01, 04-02) with no finite print, the managed target builds on the latest
+    finite print dated before the signal day (lab_books._asof) and says so. A NULL row, as FRED left
+    2026-11-27, counts as no print."""
+    # Signal-day print present: nothing to wait for, no fallback recorded.
+    fam, s = _vix_unit_fam(vix=pd.Series(30.0, index=pd.bdate_range("2018-01-01", "2019-04-05")))
+    fb: dict = {}
+    assert sb.l1_vix_hold_reason(fam, s, fb) is None and fb == {}
+    # Missing, one session after (04-01): still held.
+    fam, s = _vix_unit_fam(data_end="2019-04-01")
+    fb = {}
+    assert "no print dated 2019-03-29" in sb.l1_vix_hold_reason(fam, s, fb) and fb == {}
+    # Missing, bars end the signal day itself: held.
+    fam, s = _vix_unit_fam(data_end="2019-03-29")
+    assert sb.l1_vix_hold_reason(fam, s) is not None
+    # Missing, two sessions after (04-02): falls back to the 03-28 print.
+    fam, s = _vix_unit_fam(data_end="2019-04-02")
+    fb = {}
+    assert sb.l1_vix_hold_reason(fam, s, fb) is None
+    assert fb["vix_asof_date"] == "2019-03-28" and fb["vix_asof_value"] == 30.0 and fb["sessions_waited"] == 2
+    # A NULL row for the signal day is the same as none.
+    nul = pd.Series(30.0, index=pd.bdate_range("2018-01-01", "2019-04-05"))
+    nul[s] = np.nan
+    fam, s = _vix_unit_fam(data_end="2019-04-03", vix=nul)
+    fb = {}
+    assert sb.l1_vix_hold_reason(fam, s, fb) is None and fb["vix_asof_date"] == "2019-03-28"
+    # Missing and no earlier print at all: fail closed, however long it has been.
+    fam, s = _vix_unit_fam(data_end="2019-04-05", vix=pd.Series(dtype=float))
+    assert sb.l1_vix_hold_reason(fam, s) is not None
+    # An earlier print too old for the backtest's as-of rule (more than 5 sessions) is no fallback.
+    old = pd.Series(30.0, index=pd.bdate_range("2019-03-01", "2019-03-08"))
+    fam, s = _vix_unit_fam(data_end="2019-04-05", vix=old)
+    assert sb.l1_vix_hold_reason(fam, s) is not None
+    # SPY above its level a year earlier: VIX cannot matter, whatever the wait.
+    fam, s = _vix_unit_fam(falling=False, data_end="2019-03-29")
+    assert sb.l1_vix_hold_reason(fam, s) is None
+
+
+def test_l1_managed_builds_on_the_asof_print_after_two_sessions_and_records_it(lab):
+    lab["fetch"].data = _with_spy(lab["data"], falling=True)
+    null_day = VIX.where(VIX.index != SIGNAL, np.nan)
+    out = lab["out"]
+    b1 = lab["builder"](datetime(2019, 4, 2, 6, 30, tzinfo=timezone.utc))      # bars end 04-01: one session
+    b1.vix_reader = lambda: null_day
+    b1.run()
+    assert not sb.target_path(out, L1_MANAGED, SIGNAL).exists()
+    b2 = lab["builder"](datetime(2019, 4, 3, 6, 30, tzinfo=timezone.utc))      # bars end 04-02: two sessions
+    b2.vix_reader = lambda: null_day
+    events = b2.run()
+    rec = json.loads(sb.target_path(out, L1_MANAGED, SIGNAL).read_text())
+    fb = rec["vix_asof_fallback"]
+    assert fb["signal_day"] == "2019-03-29" and fb["vix_asof_date"] < "2019-03-29"
+    info = [e for e in events if e.kind == "vix_asof_fallback"]
+    assert info and not info[0].push
+    assert not [e for e in events if e.kind == "error" and e.subject == L1_MANAGED]
+
+
 def test_targets_are_held_when_universe_names_lack_the_last_bar(lab):
     """lr020: SPY's last bar is there but a universe name's is not (above
-    STALE_LAST_BAR_MAX_FRAC of the names): no target is frozen, retried next
+    STALE_LAST_BAR_MAX_FRAC of the names): no target is frozen, held and re-checked at the next nightly
     pass. Before the fix only SPY's last bar was checked."""
     stale = dict(lab["data"])
     for k in ("adj_close", "raw_close"):
@@ -607,6 +678,8 @@ def test_targets_are_held_when_universe_names_lack_the_last_bar(lab):
     events = lab["builder"](NIGHT).run()
     errs = [e for e in events if e.kind == "error" and "have no 2019-03-29 bar" in e.detail]
     assert errs and "S05" in errs[0].detail
+    # Honest wording: the hold is re-evaluated at the next nightly pass; it is not a same-night retry.
+    assert "re-checked at the next nightly pass" in errs[0].detail and "retried" not in errs[0].detail
     assert not list((lab["out"] / "lab_sleeves").rglob("targets/*/*/*.json"))
     # The bar arrives: the next pass builds them.
     lab["fetch"].data = lab["data"]

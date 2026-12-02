@@ -136,12 +136,15 @@ LAB_STUDIES: Tuple[LabStudy, ...] = (
         "the 2010 to 2026 backtest, and 12 months of paper days",
     ),
     LabStudy(
+        # Registered on the operator's OK of 2026-11-30 (the study file's dated note). Its start is
+        # the session after its read freezes (second 2026-11-30 note;
+        # lab_eligibility.DAY_AFTER_FREEZE_GROUPS); a December 2026 freeze gives the first fill
+        # 2027-01-04 and the registered reads below. A later freeze moves them per DATES_MOVE_RULE
+        # (the eligibility record carries the moved dates).
         "L4", "l4_etf_trend", "trend following across asset-class ETFs", "docs/experiments/l4_etf_trend.md",
-        STATUS_PROPOSED, "2026-11-25",
+        STATUS_REGISTERED, "2026-11-30",
         (LabArm("sixty_forty", ROLE_CONTROL), LabArm("trend", ROLE_TREATMENT)),
-        "lab/l4_etf_trend/sixty_forty", None,
-        "This is a new strategy and Pilot, so per CLAUDE.md it needs the operator's OK before any code "
-        "is built.",
+        "lab/l4_etf_trend/sixty_forty", "if both arms pass the gate", None,
         _REGISTERED_START, _REGISTERED_FIDELITY, _REGISTERED_EDGE,
         "the backtest from the first full month, and 12 months of paper days",
     ),
@@ -256,6 +259,19 @@ def planned_sleeve_dicts() -> List[dict]:
     """:func:`planned_sleeves` as plain dicts (for read helpers that keep to the
     pilots dependency-light allowlist)."""
     return [asdict(p) for p in planned_sleeves()]
+
+
+#: Groups whose live target is never a degraded book (L4 decision 5, docs/experiments/l4_etf_trend.md):
+#: its ten ETFs carry the book (BIL alone can be up to 100%), so a plan that drops an unquoted name and
+#: grosses the rest up is a different, levered strategy. The sleeve runner writes no plan for such a
+#: group while any target name has no live quote, and looks again at the next cycle.
+COMPLETE_BOOK_GROUPS = frozenset({"l4_etf_trend"})
+
+
+def requires_complete_book(sleeve_id: str) -> bool:
+    """True when ``sleeve_id`` (``lab/<group>/<arm>``) belongs to a group in :data:`COMPLETE_BOOK_GROUPS`."""
+    parts = str(sleeve_id).split("/")
+    return len(parts) == 3 and parts[1] in COMPLETE_BOOK_GROUPS
 
 
 def study_for_sleeve(sleeve_id: str) -> Optional[LabStudy]:

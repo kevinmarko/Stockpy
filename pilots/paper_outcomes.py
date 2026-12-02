@@ -326,7 +326,10 @@ def _withhold_sleeve_rows(out: Dict[str, Any], reason: str) -> None:
     for row in out.get("strategies", []):
         if row.get("family") in _SLEEVE_FAMILIES:
             for k in ("n_closed", "n_open", "win_rate", "expectancy_pct", "median_hold_days", "sharpe_proxy",
-                      "trades_per_day", "total_realized_pnl", "first_trade", "last_trade"):
+                      "trades_per_day", "total_realized_pnl", "first_trade", "last_trade",
+                      # Counts and labels derived from the same (main-only,
+                      # undercounting) rows: a partial count must not read as real.
+                      "n_closed_total", "n_withheld", "basis", "as_of_cutoff", "ledgers", "n_open_main"):
                 if k in row:
                     row[k] = None
             row["reason"] = reason
@@ -337,8 +340,10 @@ def _withhold_sleeve_rows(out: Dict[str, Any], reason: str) -> None:
     for mod in out.get("modules", []):
         sl = mod.get("sleeve")
         if sl is not None:
-            for k in ("n_closed", "win_rate", "expectancy_pct", "excess_vs_control_pct"):
-                sl[k] = None
+            for k in ("n_closed", "win_rate", "expectancy_pct", "excess_vs_control_pct",
+                      "n_closed_total", "n_withheld", "control_n_withheld", "basis", "as_of_cutoff"):
+                if k in sl:
+                    sl[k] = None
             sl["reason"] = reason
     out["sleeves_unavailable"] = reason
 

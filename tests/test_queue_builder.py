@@ -45,6 +45,9 @@ class _Rec:
     suggested_position_pct: float = 0.0
     strategy: str = "Momentum"
     rationale: str = "because"
+    # engine.advisory.Recommendation's default. Batch review 16: an intent whose
+    # decision was not priced off a live quote is never allow_place.
+    price_source: str = "live_quote"
 
 
 @dataclass
@@ -689,8 +692,9 @@ class TestDecisionContext:
     def test_missing_fields_are_null_never_defaults(self, cap5k):
         # The bare duck-typed rec (no advisory fields at all) and no macro DTO:
         # every context value is null -- no 0.0, no 1.0, no False, no "".
-        rr = _rr([_Rec("NVDA", "SELL", 0.9),
-                  _Rec("AAPL", "BUY", 0.9, suggested_position_pct=0.05)])
+        # (price_source=None: the fake's live_quote default is itself an advisory field.)
+        rr = _rr([_Rec("NVDA", "SELL", 0.9, price_source=None),
+                  _Rec("AAPL", "BUY", 0.9, suggested_position_pct=0.05, price_source=None)])
         p = qb.build_execution_queue(rr, mode="review", now=_RTH)
         for i in p["intents"]:
             assert all(v is None for v in i["context"].values()), i["context"]

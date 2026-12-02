@@ -291,7 +291,9 @@ def _read_sleeve_trades_pooled(engine: Any, start: datetime, end: datetime,
     switch; ``execution/paper_sleeves_ledger.py``). Raises when the switch is
     in effect and the sleeves ledger cannot be read (no undercount)."""
     rows = _read_sleeve_trades(engine, start, end)
-    if db_url is not None:
+    from execution.paper_sleeves_ledger import is_main_database
+
+    if not is_main_database(db_url):
         return rows
     from db_config import create_readonly_db_engine
     from execution.paper_sleeves_ledger import sleeves_reader_url

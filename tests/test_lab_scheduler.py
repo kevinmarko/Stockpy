@@ -139,7 +139,7 @@ def test_a_pass_freezes_coverage_then_the_read_then_the_window_and_guards(sched)
     # The guard log: each group's "frozen" line is written when its read
     # freezes (it fixes the read date), then one line once L9's window exists.
     lines = [json.loads(x) for x in (out / ls.LOG_FILE).read_text().splitlines()]
-    groups = ("l1", "l3", "l5", "l6")
+    groups = ("l1", "l3", "l5", "l6", "l4")
     expect = [t for st in groups for t in (f"{ls.file_name(st)} frozen", f"{ls.file_name(st)} lottery window")]
     assert [x["trigger"] for x in lines] == expect + ["l9_random_lottery frozen"]
     g5 = lines[-1]["guards"]["groups"]["l5_short_term_reversal"]
@@ -228,6 +228,17 @@ def test_short_coverage_holds_the_read_pushes_once_and_release_lets_it_run(sched
     ls.release_short(sched["out"], "l5", NOW)
     sched["make"]().run_pass()
     assert (out / "l5_short_term_reversal_backtest.json").exists()
+
+
+def test_l4_coverage_messages_do_not_claim_a_500_name_universe(sched):
+    """L4 trades its ten ETFs: its "short" count is months with an ETF data gap."""
+    sched["runner"].short = 3
+    ev = sched["make"]().run_pass()
+    held = {e.study: e.detail for e in ev if e.kind == "held"}
+    frozen = {e.study: e.detail for e in ev if e.kind == "coverage_frozen"}
+    assert "500-name" in held["l5"] and "short of 500" in frozen["l5"]      # stock groups unchanged
+    assert "500" not in held["l4"] and "ten ETFs" in held["l4"]
+    assert "500" not in frozen["l4"] and "ETF data gap" in frozen["l4"]
 
 
 def test_cooling_days_delay_the_read_not_the_coverage(sched):

@@ -124,7 +124,13 @@ def is_main_database(db_url: Any) -> bool:
         make_url(str(db_url))
         make_url(str(main))
         return bool(same_database(str(db_url), str(main)))
-    except Exception:  # noqa: BLE001 -- an explicit other database: main only
+    except Exception as exc:  # noqa: BLE001 -- an explicit other database: main only
+        # Still False (br017), but loud: after the switch a reader that lands
+        # here silently drops the sleeves ledger and undercounts.
+        logger.warning(
+            "paper sleeves ledger: could not tell whether %r is the main database "
+            "(%s: %s); treating it as another database, so the sleeves ledger is not read",
+            str(db_url), type(exc).__name__, exc)
         return False
 
 

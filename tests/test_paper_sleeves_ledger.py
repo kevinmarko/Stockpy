@@ -802,6 +802,93 @@ class TestStatusAndCash:
         assert out["cash_changes"][0]["new_cash"] == 950_000.0
 
 
+
+# ---------------------------------------------------------------------------
+# PR 3: the Pilots API's ``?ledger=sleeves`` (pilots/paper_broker.py)
+# ---------------------------------------------------------------------------
+
+_READ = "sleeves-read-tok"
+
+
+@pytest.fixture
+def api(monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from api import pilots_api
+    from data.paper_account_store import reset_shared_readonly_engines
+
+    monkeypatch.setattr(settings, "STATE_API_TOKEN", _READ)
+    reset_shared_readonly_engines()
+    client = TestClient(pilots_api.app, client=("127.0.0.1", 54126))
+    yield lambda path: client.get(path, headers={"Authorization": f"Bearer {_READ}"})
+    reset_shared_readonly_engines()
+
+
+class TestApiSleevesLedger:
+    def test_main_account_shape_is_unchanged(self, api, main_store, sleeves_store):
+        body = api("/pilots/paper-broker/account").json()
+        assert set(body) == {"equity", "cash", "buying_power", "unpriced_symbols", "error"}
+        assert body["cash"] == MAIN_CASH
+
+    def test_sleeves_account(self, api, main_store, sleeves_store):
+        body = api("/pilots/paper-broker/account?ledger=sleeves").json()
+        assert body["error"] is None
+        assert body["cash"] == SLEEVES_CASH and body["equity"] == SLEEVES_CASH
+        assert body["ledger"] == "sleeves"
+        assert body["configured_starting_cash"] == SLEEVES_CASH
+        # Switch date unset (dormant): nothing moved, no marker instant.
+        assert body["switch_date"] is None and body["entries_moved"] is False
+        assert body["switched_at_utc"] is None
+
+    def test_switch_marker_is_shown(self, api, main_store, sleeves_store, monkeypatch):
+        _switch(monkeypatch)
+        t = datetime(2026, 12, 7, 14, 31, tzinfo=timezone.utc)
+        psl.mark_switched(t, actor="t")
+        body = api("/pilots/paper-broker/account?ledger=sleeves").json()
+        assert body["switch_date"] == PAST and body["entries_moved"] is True
+        assert body["switched_at_utc"] == t.isoformat()
+
+    def test_not_created_yet_is_honest(self, api):
+        body = api("/pilots/paper-broker/account?ledger=sleeves").json()
+        assert body["equity"] is None and body["cash"] is None
+        assert "not created yet" in body["error"]
+        assert body["ledger"] == "sleeves"
+        assert body["configured_starting_cash"] == SLEEVES_CASH  # configuration, not equity
+        for route in ("positions", "orders", "closed-trades"):
+            resp = api(f"/pilots/paper-broker/{route}?ledger=sleeves")
+            assert resp.status_code == 503 and "not created yet" in resp.json()["detail"]
+
+    def test_disabled_is_honest(self, api, monkeypatch):
+        monkeypatch.setattr(settings, "PAPER_SLEEVES_LEDGER_ENABLED", False)
+        body = api("/pilots/paper-broker/account?ledger=sleeves").json()
+        assert body["cash"] is None and "disabled" in body["error"]
+        for route in ("positions", "orders", "closed-trades"):
+            resp = api(f"/pilots/paper-broker/{route}?ledger=sleeves")
+            assert resp.status_code == 503 and "disabled" in resp.json()["detail"]
+
+    def test_sleeves_lists_only_sleeves_rows(self, api, main_store, sleeves_store):
+        sleeves_store.apply_fill("sv1", "AAPL", "buy", 1.0, 100.0, 0.0, strategy_id=MOD_ID)
+        main_store.apply_fill("mn1", "MSFT", "buy", 1.0, 100.0, 0.0, strategy_id="main_pipeline")
+        with patch("data.paper_account_store._fetch_stock_prices", return_value={}):
+            sl = api("/pilots/paper-broker/positions?ledger=sleeves").json()
+            main = api("/pilots/paper-broker/positions").json()
+        assert [(p["strategy_id"], p["symbol"]) for p in sl] == [(MOD_ID, "AAPL")]
+        assert [p["strategy_id"] for p in main] == ["main_pipeline"]
+        orders = api("/pilots/paper-broker/orders?ledger=sleeves").json()
+        assert {o.get("strategy_id") for o in orders} == {MOD_ID}
+
+    def test_closed_trades_on_sleeves(self, api, sleeves_store):
+        sleeves_store.apply_fill("ct1", "SPY", "buy", 2.0, 100.0, 0.0, strategy_id=FWD_ID)
+        sleeves_store.apply_fill("ct2", "SPY", "sell", 2.0, 101.0, 0.0, strategy_id=FWD_ID)
+        rows = api("/pilots/paper-broker/closed-trades?ledger=sleeves").json()
+        assert [(r["strategy_id"], r["symbol"]) for r in rows] == [(FWD_ID, "SPY")]
+        assert api("/pilots/paper-broker/closed-trades").json() == []  # nothing on main
+
+    @pytest.mark.parametrize("route", ["account", "positions", "orders", "closed-trades"])
+    def test_unknown_ledger_is_still_422(self, api, route):
+        assert api(f"/pilots/paper-broker/{route}?ledger=main+sleeves").status_code == 422
+
+
 def test_settings_defaults():
     from settings import Settings
 

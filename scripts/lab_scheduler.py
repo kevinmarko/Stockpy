@@ -83,6 +83,18 @@ BARS_FAMILY = {"l1": "from2005", "l5": "from2005", "l6": "from2005", "l9": "from
 EXTRA_CACHES = {"l3": ("--facts-cache", "l3_facts"), "l8": ("--facts-cache", "l8_facts"),
                 "l7": ("--events-cache", "l7_events")}
 
+# --- L4 (ETF trend vs 60/40; operator OK 2026-11-30), appended so the entries
+# above stay untouched. Its stock bars (guard B's equal-weight book) are the
+# from2005 cache L1, L5 and L6 share; its ten ETFs have their own cache, the
+# name scripts/lab_sleeve_build.py's l4 family reads too.
+GROUP_ORDER += ("l4",)
+BARS_FAMILY["l4"] = "from2005"
+#: Extra bars snapshots: (lab_backtest flag, snapshot family). Like ``--bars-cache``
+#: these are the FMP bar store's one-per-family snapshot (PR 2b), not a dated
+#: cache, so the sleeve builder's l4 family reads the same file.
+SNAPSHOT_CACHES: Dict[str, Tuple[str, str]] = {"l4": ("--etf-bars-cache", "l4_etf")}
+# --- end L4
+
 LOG_FILE = "lab_guards_log.jsonl"
 CANDIDATES_FILE = "lab_candidates.txt"
 EXCLUSIONS_FILE = "lab_exclusions.txt"
@@ -274,6 +286,9 @@ class Scheduler:
         if study in EXTRA_CACHES:
             flag, name = EXTRA_CACHES[study]
             out += [flag, str(Path(self.cache_dir) / f"{name}_{e}.pkl")]
+        if study in SNAPSHOT_CACHES:
+            flag, family = SNAPSHOT_CACHES[study]
+            out += [flag, str(Path(self.cache_dir) / f"{family}_bars_snapshot.pkl")]
         if self.db is not None:
             out += ["--db", str(self.db)]
         out += ["--exclude-file", str(self.exclusions_file())]
@@ -321,8 +336,11 @@ class Scheduler:
         path = self.coverage_path(study)
         if not write_once(path, json.dumps(bt._jsonable(record), indent=2, sort_keys=True)):
             return self.coverage_record(study)
+        # L4 trades its ten ETFs, not the 500-name stock universe: "short" is a month with an ETF data gap.
+        shortfall = ("rebalance months with an ETF data gap (its ten ETFs)" if study == "l4"
+                     else "rebalances short of 500")
         self.emit(Event(study, "coverage_frozen",
-                        f"coverage frozen (end {end}, {short} rebalances short of 500); no return computed",
+                        f"coverage frozen (end {end}, {short} {shortfall}); no return computed",
                         str(path)))
         return record
 
@@ -337,9 +355,11 @@ class Scheduler:
             # Pushed once (a write-once marker), then reported quietly each pass.
             first = self.dry_run or write_once(self.studies_dir / f".held_{file_name(study)}",
                                                self.now_utc.isoformat())
+            universe_what = ("its ten ETFs (a data gap in an ETF)" if study == "l4"
+                             else "the 500-name universe")
             self.emit(Event(study, "held", push=first, detail=
-                            f"coverage is short of the 500-name universe on {rec['short_rebalances']} "
-                            "rebalances; the read is held until the operator runs "
+                            f"coverage is short of {universe_what} on {rec['short_rebalances']} "
+                            f"{'rebalance months' if study == 'l4' else 'rebalances'}; the read is held until the operator runs "
                             f"--release-short {study}", path=str(self.coverage_path(study))))
             return None, "short coverage held"
         frozen_at = datetime.fromisoformat(rec["frozen_at"])

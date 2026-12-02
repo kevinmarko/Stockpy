@@ -169,7 +169,7 @@ README.md ledger.
 | L1 | Risk-managed vs raw momentum | lab sleeves + backtest | registered 2026-11-25 | [l1_momentum.md](l1_momentum.md) |
 | L2 | GBM ranker on a stacked panel vs equal-weight blend | lab sleeves + backtest | registered 2026-11-25; new model, needs operator OK before phase 4 | [l2_ml_ranker.md](l2_ml_ranker.md) |
 | L3 | Sector-neutral quality vs Multifactor | lab sleeves + backtest | registered 2026-11-25 | [l3_quality.md](l3_quality.md) |
-| L4 | ETF trend following vs 60/40 | lab sleeves + backtest | proposed 2026-11-25; new Pilot, needs operator OK | [l4_etf_trend.md](l4_etf_trend.md) |
+| L4 | ETF trend following vs 60/40 | lab sleeves + backtest | registered 2026-11-30 (operator OK; proposed 2026-11-25) | [l4_etf_trend.md](l4_etf_trend.md) |
 | F1 | HAR, GJR-GARCH or a blend vs EWMA volatility | replay + shadow | registered 2026-11-25 | [f1_volatility.md](f1_volatility.md) |
 | F2 | Adaptive conformal bands vs today's Monte Carlo bands | replay + shadow | registered 2026-11-25; waits on the Monte Carlo band fix | [f2_bands.md](f2_bands.md) |
 | L5 | Last week's biggest losers vs the equal-weight universe | lab sleeves + backtest | registered 2026-11-25 (added later the same day, see dated notes) | [l5_short_term_reversal.md](l5_short_term_reversal.md) |
@@ -908,3 +908,55 @@ on one bar series, with a re-score tool) once that lands.
       re-run. Their recorded drawdowns used the old rule, which differs only when a series' first
       day is a loss, by at most that one day's loss. That is disclosed here, and no read is
       re-decided. L4, L7 and L8 freeze with the corrected rule.
+- 2026-11-30 (operator decision: L4 approved; no L4 data had been read, and nothing above is edited
+  by this note except L4's index row). L4, ETF trend following vs 60/40, is **registered on
+  2026-11-30**; the OK and every choice its file left open are its own dated note
+  ([l4_etf_trend.md](l4_etf_trend.md)). What this changes in the shared rules, and what it does not:
+  1. **Schedule.** L4 follows the lab schedule like every other group: the scheduler freezes its
+     coverage and its backtest read on its first nightly pass after the code is merged; a read
+     frozen before 2027-01-04 starts paper trading then (fidelity read 2027-04-01, edge read
+     2028-01-03), a later one moves by the dates-move rule.
+  2. **Gate.** Rule 4 as settled by the "six places" note, item 1: both of L4's arms must pass.
+     L4 does not use the lab stock universe (rule 1, settled by item 4 of the same note) and is not
+     served by `lab/control/random` (rule 5 is a floor for the stock groups).
+  3. **Guards.** L4 was already counted in guard A's Holm family (m = 8) and in guard B. Its read
+     carries guard B's input, its trend arm's e_t against `lab/control/equal_weight` built on the
+     same stock bars as every other group's, over L9's window. L9's benchmark read now also waits for
+     L4's read, so L9 is still frozen after every group it benchmarks.
+  4. **Cash.** L4's two arms were already in the cash table ($10,000 of the $75,000 the 15 possible
+     paper arms commit out of the $100,000 ledger); nothing changes.
+  5. **Code.** `scripts/lab_backtest.py --study l4` with `validation/lab_etf_trend.py`; the
+     scheduler, the eligibility step and the sleeve builder now include L4
+     (`scripts/lab_scheduler.py`, `execution/lab_eligibility.py`, `scripts/lab_sleeve_build.py`,
+     `execution/lab_sleeves.py`); `execution/lab_registry.py` lists it as registered. Plan:
+     `.claude/lab_l4_etf_trend_implementation_plan.md`.
+
+- 2026-11-30 (operator decisions on L4's method after an independent review; no L4 data had
+  been read, and nothing above is edited). The detail is L4's own second 2026-11-30 note
+  ([l4_etf_trend.md](l4_etf_trend.md)); what it changes in the shared rules, for L4 only:
+  1. **Guard B.** L4 trades ten ETFs, so its guard B is no longer its trend arm's e_t against
+     `lab/control/equal_weight` placed in L9's distribution: it is the same bar (strictly above
+     the 90th percentile, so at least 18 of 20 beaten) over 20 seeded random in/out rules on its
+     own slots, each against its own primary control (`scripts/lab_guards.py::l4_random_rules_guard`).
+     L9 still computes an equal-weight window for L4, reported only. Guard A is unchanged (m = 8).
+  2. **Control.** L4's primary control `lab/l4_etf_trend/sixty_forty` is a 60/40 diluted with BIL
+     to the trend book's trailing 60-session volatility at each signal day (never above 100%
+     60/40), in the backtest and on paper; the unscaled 60/40 is a disclosed secondary.
+  3. **Start.** L4 starts on the first NYSE session after its read date (its first fill after the
+     read freezes and passes), and its reads count from its first fill
+     (`execution/lab_eligibility.py::DAY_AFTER_FREEZE_GROUPS`). The 2026-11-30 approval note's item 1
+     ("a read frozen before 2027-01-04 starts paper trading then") is replaced; a December 2026
+     freeze still gives the first fill 2027-01-04, fidelity read 2027-04-01 and edge read 2028-01-03.
+  4. **Live data.** L4's sleeve builder needs every one of its ten ETFs' signal-day bars, retries
+     until the fill day's session opens and then fails closed with an error; it never writes a
+     smaller book, and a gap month is never traded live (the operator decides).
+
+- 2026-12-02 (operator decision from batch review 16, L1 only; nothing above is edited; no rule,
+  arm, gate or date changes, and no frozen read is re-run). L1's wait for the signal day's own VIX
+  print (the 2026-11-30 same-day VIX rule) is now bounded: after 2 NYSE sessions past the signal
+  day with no finite print dated on it, the managed target builds on the latest finite VIX print
+  dated before the signal day (the backtest's as-of rule) and records `vix_asof_fallback`; with no
+  earlier print it stays held. Why: the hold had no end (a NULL FRED row, as on the 2026-11-27 half
+  day, held it forever) while the backtest would have used the earlier print. Unchanged: the rest of
+  the rule, L1's arms, the gate, the guards and the dates. Made while SPY is above its level a year
+  earlier, so it changed no target so far. Detail: [l1_momentum.md](l1_momentum.md), note of 2026-12-02.

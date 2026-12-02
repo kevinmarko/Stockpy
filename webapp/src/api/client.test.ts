@@ -772,3 +772,14 @@ describe("client.ts — live client (mocked fetch)", () => {
     });
   });
 });
+
+describe("ledgerQs (Paper Broker ?ledger=)", () => {
+  it("keeps the main account's URL unchanged and sends every separate ledger", async () => {
+    const { ledgerQs } = await import("./client");
+    expect(ledgerQs(undefined, "?")).toBe("");
+    expect(ledgerQs("main", "&")).toBe("");
+    expect(ledgerQs("lab", "?")).toBe("?ledger=lab");
+    // A dropped "sleeves" would silently serve the MAIN account under the sleeves ledger's name.
+    expect(ledgerQs("sleeves", "&")).toBe("&ledger=sleeves");
+  });
+});

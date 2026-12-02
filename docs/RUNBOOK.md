@@ -2238,6 +2238,13 @@ python scripts/paper_sleeves_ledger.py --status
   module and rule-arm rows only shrink.
 * The step reports (`ledger_mode` `routed`; each order carries `ledger`) and the capacity log
   (`rule_arm_sleeves/capacity_skips.jsonl`, rows carry `ledger`).
+* In the PWA: Paper Broker → **Sleeves ledger** (`?view=sleeves`) shows the ledger's own equity,
+  cash, positions, orders and closed trades and "Sleeve entries moved here at <switched_at_utc>".
+  The Portfolio position list stays main-account only (its Buy/Sell trade main) and says how many
+  sleeves-ledger positions it leaves out, or why the ledger is unavailable. Experiments has a
+  **Sleeves** chip; sleeves still winding down on main read "Main + Sleeves". The same reads are
+  `GET /pilots/paper-broker/{account,positions,orders,closed-trades}?ledger=sleeves` (unreadable:
+  `error` on account, 503 on the lists).
 
 **Unavailable sleeves ledger after the date** (disabled, missing, unreadable): `ledger_mode`
 `entries_blocked` with the reason. No sleeve entry is placed anywhere (main refuses them), legacy
