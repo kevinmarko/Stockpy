@@ -1,9 +1,15 @@
 """Which symbols get a live ``/quote`` in the advisory step (``ADVISORY_LIVE_QUOTE_CANDIDATES_ONLY``).
 
 The set is: held (Robinhood snapshot, Agentic holdings file, open ``main_pipeline`` paper positions)
-U pipeline-actionable this cycle (``dashboard_df["Action Signal"]`` not HOLD/blank)
-U advisory non-HOLD last cycle (``OUTPUT_DIR/advisory_last_candidates.json``)
+U pipeline buy-side this cycle (``dashboard_df["Action Signal"]`` not HOLD/blank and not a sell-side
+  label such as RISK REDUCE)
+U advisory buy-side last cycle (``OUTPUT_DIR/advisory_last_candidates.json``)
 U symbols in ``OUTPUT_DIR/execution_queue.json``.
+
+Sell-side signals are left out on purpose: a SELL can only act on a held symbol (the Robinhood
+queue builds SELL intents for held names only and paper closes only its own positions), and every
+held symbol is already in the set. A sell signal on a name nobody holds has no order to price, so
+its live quote bought nothing (2026-12-01: 109 of 129 RISK REDUCE names were unheld).
 
 Fail OPEN: any input that cannot be read returns ``live=None`` (everyone gets a live quote, today's
 behaviour) with one WARNING, so a held or candidate symbol is never left without a live price.
@@ -25,6 +31,16 @@ LAST_CANDIDATES_FILENAME = "advisory_last_candidates.json"
 #: Older than this (a long weekend is ~56 h) the last-cycle file is not trusted.
 LAST_CANDIDATES_MAX_AGE_SECONDS = 72 * 3600.0
 _NOT_ACTIONABLE = {"", "HOLD", "NAN", "NONE"}
+#: Sell-side labels (pipeline ``Action Signal`` and advisory ``action``). Only a held symbol can act on
+#: these, and held symbols are in the set already. Any label not listed here (and not HOLD) counts as
+#: buy-side, so an unknown new label keeps its live quote (fail wide).
+SELL_SIDE_ACTIONS = frozenset({"SELL", "STRONG SELL", "RISK REDUCE", "REDUCE", "TRIM", "EXIT"})
+
+
+def is_buy_side(action: Any) -> bool:
+    """True for a label that could open or add to a position (not HOLD/blank, not sell-side)."""
+    a = str(action).upper().strip()
+    return a not in _NOT_ACTIONABLE and a not in SELL_SIDE_ACTIONS
 
 
 @dataclass
@@ -49,7 +65,7 @@ def _norm(symbols: Iterable[Any]) -> Set[str]:
 
 
 def read_last_cycle_candidates(output_dir: Any, *, now: Optional[float] = None) -> Optional[Set[str]]:
-    """Symbols the advisory rated non-HOLD last cycle, or None when unreadable/missing/stale."""
+    """Symbols the advisory rated buy-side last cycle, or None when unreadable/missing/stale."""
     path = last_candidates_path(output_dir)
     doc = json.loads(path.read_text(encoding="utf-8"))  # raises -> caller fails open
     if not isinstance(doc, dict) or not isinstance(doc.get("symbols"), list):
@@ -61,7 +77,7 @@ def read_last_cycle_candidates(output_dir: Any, *, now: Optional[float] = None) 
 
 
 def save_last_cycle_candidates(output_dir: Any, symbols: Iterable[str]) -> None:
-    """Atomically write the non-HOLD advisory symbols. Caller checks ``should_persist``."""
+    """Atomically write the buy-side advisory symbols. Caller checks ``should_persist``."""
     from reporting.atomic_write import atomic_write_json
 
     Path(output_dir).mkdir(parents=True, exist_ok=True)
@@ -84,10 +100,10 @@ def read_queue_symbols(output_dir: Any) -> Set[str]:
 
 
 def pipeline_actionable_symbols(dashboard_df: Any) -> Set[str]:
-    """Symbols whose pipeline ``Action Signal`` this cycle is not HOLD. Raises if the column is absent."""
-    sig = dashboard_df["Action Signal"].astype(str).str.upper().str.strip()
+    """Symbols whose pipeline ``Action Signal`` this cycle is buy-side. Raises if the column is absent."""
+    sig = dashboard_df["Action Signal"].astype(str)
     syms = dashboard_df["Symbol"].astype(str)
-    return _norm(s for s, a in zip(syms, sig) if a not in _NOT_ACTIONABLE)
+    return _norm(s for s, a in zip(syms, sig) if is_buy_side(a))
 
 
 def paper_held_symbols() -> Set[str]:

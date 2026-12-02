@@ -1297,7 +1297,9 @@ unchanged. Tests: `tests/test_spread_refresh_intraday_bar_refresh.py`.
 The advisory step called `/quote` for every universe symbol each cycle (about 146 of ~300 `/quote` calls per hourly
 cycle on a ~235-symbol universe; FMP has no multi-symbol quote on this plan). With
 `ADVISORY_LIVE_QUOTE_CANDIDATES_ONLY` (default on) it quotes only held symbols, symbols the pipeline marks
-actionable this cycle, symbols the advisory rated non-HOLD last cycle and symbols in `execution_queue.json`. Every
+buy-side this cycle, symbols the advisory rated buy-side last cycle and symbols in `execution_queue.json`.
+(Sell-side labels such as RISK REDUCE count only through "held": on the first warm cycle, 2026-12-01 19:08 ET,
+109 of the 129 RISK REDUCE names were unheld and still got a live quote, so the set covered 213 of 235 symbols.) Every
 other symbol is priced from the newest stored bar close and labelled `price_source="bar_close"` with the bar's date.
 
 | Case | Behaviour |

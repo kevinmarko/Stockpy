@@ -3728,8 +3728,10 @@ class Settings(BaseSettings):
         description=(
             "Ships on (2026-12-01). AdvisoryOverlayStep fetches a live /quote only for symbols "
             "we might trade: held (Robinhood, Agentic, open main_pipeline paper positions), "
-            "pipeline-actionable this cycle (Action Signal not HOLD), advisory non-HOLD last "
-            "cycle, and symbols in execution_queue.json. Every other symbol is priced from its "
+            "pipeline buy-side this cycle (Action Signal not HOLD and not a sell-side label such "
+            "as RISK REDUCE), advisory buy-side last cycle, and symbols in execution_queue.json "
+            "(2026-12-01: a sell signal on a name nobody holds cannot become an order, so it no "
+            "longer buys a live quote). Every other symbol is priced from its "
             "newest stored bar close and labelled Recommendation.price_source='bar_close'. "
             "Scores are unchanged (price is the only differing input). An unreadable input "
             "fails open to live quotes for everyone. False = a live quote for every symbol."

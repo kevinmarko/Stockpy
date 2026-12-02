@@ -5000,15 +5000,20 @@ class AdvisoryOverlayStep(PipelineStep):
 
     @staticmethod
     def _save_last_cycle_candidates(ctx: RunContext, symbols, recommendations, results_by_symbol) -> None:
-        """Persist this cycle's non-HOLD advisory symbols so an advisory-only candidate gets a
+        """Persist this cycle's buy-side advisory symbols so an advisory-only candidate gets a
         live quote from the next cycle on. A symbol whose evaluation failed keeps its previous
         membership. Skipped on a synthetic or abandoned cycle. Never raises."""
         try:
-            from pipeline.advisory_quote_set import read_last_cycle_candidates, save_last_cycle_candidates
+            from pipeline.advisory_quote_set import (
+                is_buy_side,
+                read_last_cycle_candidates,
+                save_last_cycle_candidates,
+            )
 
             if not should_persist(ctx):
                 return
-            actionable = {r.symbol.upper() for r in recommendations if str(r.action).upper() != "HOLD"}
+            # Buy-side only: a SELL acts on a held symbol, and held symbols are in the live set.
+            actionable = {r.symbol.upper() for r in recommendations if is_buy_side(r.action)}
             failed = {s_.upper() for s_ in symbols if results_by_symbol.get(s_, ("", None))[0] == "err"}
             # br15-002: a fallback HOLD (no price at all this cycle) is not a real HOLD rating:
             # a transient quote outage must not drop a candidate from the live set.
@@ -5028,6 +5033,7 @@ class AdvisoryOverlayStep(PipelineStep):
         from concurrent.futures import ThreadPoolExecutor
 
         from data.market_data import get_provider as _get_market_provider
+        from pipeline.advisory_quote_set import is_buy_side as _is_buy_side
         from engine.advisory import evaluate as _advisory_evaluate
         from pipeline.advisory_inputs import build_context_extras, fetch_bars_for_universe
 
@@ -5197,6 +5203,14 @@ class AdvisoryOverlayStep(PipelineStep):
                     and str(getattr(rec, "action", "HOLD")).upper() != "HOLD"
                     and getattr(rec, "price_source", None) == "bar_close"
                     and not is_cycle_abandoned(ctx)
+                    # A sell-side rec on a symbol neither account holds can never become an
+                    # order (the queue builds SELLs for held names only), so it keeps its
+                    # bar close rather than buying a live quote nothing uses.
+                    and (
+                        _is_buy_side(getattr(rec, "action", "HOLD"))
+                        or symbol in main_positions
+                        or symbol in agentic_positions
+                    )
                 ):
                     # br15-001: a name the advisory rates actionable for the first time is
                     # outside the live-quote set (the set is built before this cycle's
