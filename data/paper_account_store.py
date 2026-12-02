@@ -3786,6 +3786,28 @@ class PaperAccountStore:
                 PaperCorporateAction, (symbol.upper().strip(), str(ex_date)[:10], action_type)
             ) is not None
 
+    def split_ex_dates(self, symbols: Iterable[str]) -> Dict[str, List[str]]:
+        """``{SYMBOL: [ex_date, ...]}`` of every split this ledger recorded for
+        the given symbols (ascending; symbols with none are absent). Read-only;
+        a ledger with no ``paper_corporate_actions`` table has none. Raises on
+        a database error (the caller fails closed). Batch review 16 br013: the
+        lab marks use it to tell a split the ledger knows from one it never
+        applied."""
+        syms = sorted({str(s).upper().strip() for s in symbols if s})
+        if not syms or not self._has_table("paper_corporate_actions"):
+            return {}
+        with session_scope(self.Session) as session:
+            rows = (
+                session.query(PaperCorporateAction.symbol, PaperCorporateAction.ex_date)
+                .filter(PaperCorporateAction.action_type == "split",
+                        PaperCorporateAction.symbol.in_(syms))
+                .all()
+            )
+        out: Dict[str, List[str]] = {}
+        for sym, ex in rows:
+            out.setdefault(str(sym).upper(), []).append(str(ex)[:10])
+        return {k: sorted(v) for k, v in out.items()}
+
     # How far back a fully closed position is still checked for a late-listed
     # split or a missed dividend (its closes are corrected / its dividend
     # booked). A design bound, not market data.

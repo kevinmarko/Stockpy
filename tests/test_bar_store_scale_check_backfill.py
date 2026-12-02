@@ -35,29 +35,9 @@ from tests.test_historical_store_integrity_fixes import (
     _new_store,
     _pin,
     _seed,
-    _Vendor,
+    _SessionVendor,
     _worst_abs_return,
 )
-
-
-class _SessionVendor(_Vendor):
-    """``_Vendor`` whose ``lookback_days`` BARS are the last NYSE sessions
-    ending at ``end`` (holidays skipped), like the real providers."""
-
-    def get_intraday_bars(self, symbol, lookback_days=252, interval="1d"):
-        n = int(lookback_days)
-        self.calls.append(n)
-        if self.fail_when is not None and self.fail_when(n):
-            raise RuntimeError("vendor outage")
-        if self.empty_when is not None and self.empty_when(n):
-            return pd.DataFrame()
-        idx = hs._nyse_sessions(self.end - pd.Timedelta(days=int(n * 1.6) + 10), self.end)[-n:]
-        close = [self.close_on(d) for d in idx]
-        return pd.DataFrame(
-            {"Open": close, "High": close, "Low": close, "Close": close,
-             "Volume": [1_000_000] * len(idx)},
-            index=idx,
-        )
 
 
 def _check_rows(db: str) -> dict:
