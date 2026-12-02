@@ -2391,7 +2391,14 @@ cp scripts/com.investyo.lab-scheduler.plist ~/Library/LaunchAgents/
 launchctl load ~/Library/LaunchAgents/com.investyo.lab-scheduler.plist
 ```
 
-#### 5.1d L10 insider coverage pass (manual, once)
+#### 5.1d L10 insider coverage pass (manual; finished 2026-12-02, do not re-run)
+
+**Status: finished.** The pass ran twice under the study's notes and the second run is final: STOP (23 usable
+years, but a net-buying median of 23 per quarter, under 25), so L10's kill rule applies and insider data is out of
+consideration until 2027-12-02. Record of both runs: `docs/experiments/l10_insider.md` (dated notes of 2026-12-01
+and 2026-12-02). The final export is `insider_stats_export_2026-12-02.csv` (SHA-256
+`1ec7841a1c8f9aff36587377a6ad40f00ec6719cfac1618fecd75a1a465c105d`), and the one-time gap fill's script and
+results are beside it in `~/.stockpy_local/lab_caches/l10/`. The section below is kept as the record of how it ran.
 
 L10 (`docs/experiments/l10_insider.md`) has no scheduler entry and no read: only its coverage-only pass
 exists, run by hand on the Mac after the PR merges. It reads the frozen `insider_stats` CSV export (never
@@ -2403,9 +2410,10 @@ return is computed.
 
 ```bash
 cd /Users/kevinlee/Stockpy-live && python3 scripts/lab_backtest.py --study l10 --coverage-only \
-  --insider-export ~/.stockpy_local/lab_caches/l10/insider_stats_export_2026-12-01.csv \
-  --insider-export-sha256 873552d70a2aa5a6eafde7c23f319e3cd1c01e346c70004cbdab2eb821eaf11f \
-  --json > ~/.stockpy_local/lab_caches/l10/l10_coverage_2026-12.json
+  --end 2026-11-30 \
+  --insider-export ~/.stockpy_local/lab_caches/l10/insider_stats_export_2026-12-02.csv \
+  --insider-export-sha256 1ec7841a1c8f9aff36587377a6ad40f00ec6719cfac1618fecd75a1a465c105d \
+  > ~/.stockpy_local/lab_caches/l10/coverage_2026-12-02_gapfill_end1130.txt
 ```
 
 #### 5.1b Nightly local CI (optional timer)
