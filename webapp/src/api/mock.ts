@@ -11623,7 +11623,7 @@ export const MOCK_EXPERIMENTS: ExperimentsSnapshot = {
       progress: null, eta_date: "2027-04-01", eta_reason: "L4 fidelity read (planned; a group whose backtest read is not written into its file by then starts on the first trading day of the month after its read, and its fidelity and edge reads move by the same amount.)",
       metrics_reason: "Lab arm results stay hidden until the group's pre-registered read (docs/experiments/lab_README.md, no-peeking rule).",
       control: { sleeve_id: "lab/l4_etf_trend/sixty_forty", excess_pct: null, reason: "L4 reads d_t against lab/l4_etf_trend/sixty_forty; withheld until the study's frozen read" },
-      status: "not_started", status_reason: "L4: This is a new strategy and Pilot, so per CLAUDE.md it needs the operator's OK before any code is built.", budget: 5000, doc_path: "docs/experiments/l4_etf_trend.md",
+      status: "not_started", status_reason: "L4: paper from 2027-01-04 if both arms pass the gate", budget: 5000, doc_path: "docs/experiments/l4_etf_trend.md",
     }),
     fe2Row({
       sleeve_id: "lab/l5_short_term_reversal/losers", family: "lab", group: "l5_short_term_reversal", ledger: "lab",
@@ -12184,7 +12184,12 @@ const SB_LAB_ROWS: LabScoreboardRow[] = [
   }),
   sbLabStudy("L3", "a sector-neutral quality tilt", [["multifactor", "control"], ["quality", "treatment"]], "l3_quality", "lab/l3_quality/multifactor"),
   sbLabStudy("L4", "trend following across asset-class ETFs", [["sixty_forty", "control"], ["trend", "treatment"]], "l4_etf_trend", "lab/l4_etf_trend/sixty_forty", {
-    status_reason: "proposed: This is a new strategy and Pilot, so per CLAUDE.md it needs the operator's OK before any code is built.",
+    status_reason: "L4: paper from 2027-01-04 if both arms pass the gate",
+    readable_on: { date: "2027-04-01", kind: "fidelity read", latest: "2028-01-03", reason: SB_LAB_READ_REASON },
+    reads: [
+      { kind: "fidelity read", date: "2027-04-01" },
+      { kind: "edge read", date: "2028-01-03" },
+    ],
   }),
   sbLabStudy("L5", "short-term reversal", [["losers", "treatment"]], "l5_short_term_reversal", "lab/control/equal_weight"),
   sbLabStudy("L6", "low volatility", [["low_vol", "treatment"]], "l6_low_volatility", "lab/control/equal_weight"),

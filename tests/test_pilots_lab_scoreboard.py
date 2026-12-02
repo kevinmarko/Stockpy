@@ -236,7 +236,10 @@ def test_lab_rows_cover_every_registered_study_and_shared_control():
     l9 = _row(b, "lab", "L9")
     assert l9["status"] == "backtest_only" and l9["control"]["id"] is None and l9["arms"] == []
     l4 = _row(b, "lab", "L4")
-    assert l4["status"] == "not_started" and "operator" in l4["status_reason"]
+    # L4 is registered (operator OK 2026-11-30): its paper condition and the
+    # registered reads, which hold while its read freezes in December 2026.
+    assert l4["status"] == "not_started" and l4["status_reason"] == "L4: paper from 2027-01-04 if both arms pass the gate"
+    assert [r["date"] for r in l4["reads"]] == ["2027-04-01", "2028-01-03"]
     l1 = _row(b, "lab", "L1")
     assert l1["control"]["id"] == "lab/l1_momentum/raw"
     assert [a["sleeve_id"] for a in l1["arms"]] == ["lab/l1_momentum/raw", "lab/l1_momentum/managed"]

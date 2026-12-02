@@ -90,6 +90,10 @@ CADENCE: Dict[str, str] = {
     "lab/control/equal_weight": "monthly",
     "lab/control/random": "monthly",
 }
+# --- L4 (ETF trend vs 60/40; operator OK 2026-11-30): "Both rebalance on the first
+# regular-hours cycle of each month" (docs/experiments/l4_etf_trend.md).
+CADENCE.update({"lab/l4_etf_trend/sixty_forty": "monthly", "lab/l4_etf_trend/trend": "monthly"})
+# --- end L4
 
 #: A remaining difference this small is done (shares; and notional dollars).
 QTY_TOL = 1e-6
