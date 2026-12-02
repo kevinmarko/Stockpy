@@ -277,3 +277,80 @@ read dates or gates change.
   on 2026-12-01 was stopped before it printed anything and is re-run under this reading. Nothing else changes: the
   sparsity rule, the net-buying flag, the 3x multiple, the 5-sale floor, the junk filter, the point-in-time join,
   the usable-year rule, the STOP rule, the arms, the tests, alpha and the pass criteria are as registered.
+- 2026-12-01 (coverage-only pass result: **STOP**; no return, momentum or book was computed or read; append-only).
+  Run on the operator's Mac at `2d815fe6` under every reading above (including the 4-real-quarter selling baseline):
+  `scripts/lab_backtest.py --study l10 --coverage-only --end 2026-11-30 --insider-export
+  insider_stats_export_2026-12-01.csv --insider-export-sha256 873552d7…eaf11f` (hash verified), output
+  `lab_caches/l10/coverage_2026-12-01_br15_end1130.json` (SHA-256 `a85a8f96…8a8a24`). `--end 2026-11-30` because a
+  run without it (bars through the last final session, 2026-12-01) refused to compute: 192 of 2,746 symbol-variants,
+  mostly thin OTC names whose end-of-day bars FMP publishes late, were checked only through 2026-11-30. Bars:
+  1,368 of 1,373 candidates; 91 rebalances, 2004-05 to 2026-11, every one a full 500-name universe; 795 names
+  were ever in it. Export: 33,509 rows, 573 symbols; kept 31,649; dropped: year before 2004 1,583, quarter end + 45
+  days after the as-of 225, source not FMP (the 52 `fmp-no-data` sentinels) 52, quarter not 1-4 0; 0 duplicates.
+  Fetch dates of the rows: 2026-08 17,144; 2026-09 88; 2026-10 858; 2026-11 6,882; 2026-12 8,537. Quarter omission:
+  of 35,933 symbol-quarters inside each symbol's span, 4,284 (11.9%) have no row and 8,723 present rows (27.6%)
+  have zero purchases and zero sales, so FMP does write zero rows for most quiet quarters.
+
+  | Year | Measured share of the universe | Purchase share | Net-buying share | Net-buying names per rebalance (median) | Abnormal-selling share | Abnormal-selling names per rebalance (median) |
+  |---|---|---|---|---|---|---|
+  | 2004 | 0.347 | 0.235 | 0.067 | 10.0 | 0.000 | 0.0 |
+  | 2005 | 0.341 | 0.199 | 0.048 | 8.0 | 0.172 | 36.5 |
+  | 2006 | 0.335 | 0.200 | 0.067 | 12.0 | 0.185 | 31.5 |
+  | 2007 | 0.339 | 0.199 | 0.047 | 6.5 | 0.192 | 35.0 |
+  | 2008 | 0.321 | 0.190 | 0.081 | 14.0 | 0.168 | 28.0 |
+  | 2009 | 0.330 | 0.223 | 0.111 | 16.0 | 0.079 | 12.5 |
+  | 2010 | 0.329 | 0.160 | 0.053 | 9.0 | 0.119 | 19.0 |
+  | 2011 | 0.328 | 0.198 | 0.061 | 8.0 | 0.153 | 28.0 |
+  | 2012 | 0.342 | 0.184 | 0.040 | 6.5 | 0.149 | 26.5 |
+  | 2013 | 0.345 | 0.174 | 0.062 | 10.5 | 0.164 | 26.5 |
+  | 2014 | 0.337 | 0.151 | 0.049 | 8.5 | 0.099 | 18.0 |
+  | 2015 | 0.340 | 0.193 | 0.060 | 8.0 | 0.090 | 17.0 |
+  | 2016 | 0.345 | 0.192 | 0.062 | 11.0 | 0.078 | 13.0 |
+  | 2017 | 0.349 | 0.184 | 0.049 | 7.5 | 0.100 | 16.0 |
+  | 2018 | 0.339 | 0.187 | 0.060 | 10.5 | 0.086 | 16.0 |
+  | 2019 | 0.351 | 0.208 | 0.060 | 11.5 | 0.091 | 17.0 |
+  | 2020 | 0.356 | 0.214 | 0.065 | 9.5 | 0.086 | 15.5 |
+  | 2021 | 0.337 | 0.153 | 0.039 | 6.5 | 0.120 | 21.0 |
+  | 2022 | 0.342 | 0.186 | 0.054 | 10.0 | 0.069 | 12.0 |
+  | 2023 | 0.347 | 0.127 | 0.046 | 8.0 | 0.081 | 14.5 |
+  | 2024 | 0.349 | 0.106 | 0.030 | 3.5 | 0.165 | 29.0 |
+  | 2025 | 0.368 | 0.129 | 0.035 | 6.5 | 0.127 | 24.0 |
+  | 2026 | 0.383 | 0.119 | 0.035 | 7.5 | 0.144 | 26.0 |
+
+  Shares other than "measured" are shares of measured symbol-quarters. Measured names per rebalance: 158 to 195 of
+  500 (median 171). **STOP verdict: stop.** (1) Usable years **0** of the 8 required: no rebalance had half its
+  universe measured. (2) Net-buying names per quarter, median **9**, under the 25 required (informational: the
+  abnormal-selling median is 18 and its rate 11.9%, inside the exit flag's 1%-25% band). Under "Order of work" the
+  two backtests do not run.
+
+  **Why coverage is low (read from the export, not from FMP).** The archive holds the symbols the daemon has
+  tracked, which this study disclosed under "Honest data gaps": at the newest rebalance (2026-11-16) 199 of the 500
+  universe names have any row, and of the 573 symbols in the export only 52 came back from FMP with no data. The
+  STOP therefore measures our archive, not FMP's coverage of the universe. Filling the gap is a new download and,
+  per "Honest data gaps", needs a dated amendment before it happens; whether to make one, or to apply the kill rule
+  as stated (insider data out of consideration for 12 months), is the operator's decision and is recorded in a later
+  note. Nothing in the registration, the readings above or the pass and kill rules is changed by this note.
+- 2026-12-02 (amendment: fill the archive gap once, then repeat the coverage pass; written before any download and
+  before any return was read; append-only). **Operator decision of 2026-12-01**, given on the STOP note above: fill
+  the gap and re-run the pass, rather than apply the kill rule now. What this changes:
+  1. **One new download, scoped to the gap.** FMP insider-trading statistics are fetched once for every symbol that
+     was ever a member of the L10 universe (the union of the point-in-time universe over every rebalance, as built
+     by `scripts/lab_backtest.py::l10_universe` from the same candidates, exclusions and bars as the STOP run) and
+     has **no row at all** in `insider_stats_export_2026-12-01.csv`. Symbols that already have rows, including the
+     52 that FMP answered with no data, are not fetched again, so no stored row is re-pulled or overwritten. The
+     fetch goes through the existing `data/fmp_feeds_market.py::fetch_insider_stats` and
+     `HistoricalStore.upsert_insider_stats` (append-only versions table) inside an admitted `fmp_usage` job; a
+     symbol that errors is listed as unmeasured, never filled with a default.
+  2. **A new frozen export** of `insider_stats`, taken with the same `sqlite3 -readonly` command under a new dated
+     name, hashed (`.sha256`), time-stamped (`.taken_at`) and made read-only (`chmod 444`). The 2026-12-01 export
+     and its hash stay as they are.
+  3. **The coverage-only pass is repeated once** on the new export, at the same code, universe, `--end 2026-11-30`
+     and STOP rule. Still no return, momentum or book is computed or read.
+
+  What stays unchanged: the registration, the junk filter, the point-in-time join, the sparsity rule, the arms, the
+  primary metric, inference, the multiple-testing budget, the STOP rule and its thresholds (8 usable years, half
+  the universe measured at every rebalance, a net-buying median of 25 per quarter), the pass criteria and the kill
+  rules. Rows refreshed in August 2026 are not refreshed (the stale-row gap above still holds). This is the only
+  fill: if the repeated pass also says STOP, the kill rule applies as written and insider data is out of
+  consideration for 12 months, with no further amendment to widen the data. Stated before the fetch: even with full
+  coverage the net-buying median is expected near 20-25 per quarter, so a second STOP is likely.
