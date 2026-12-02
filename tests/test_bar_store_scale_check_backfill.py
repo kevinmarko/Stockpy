@@ -35,29 +35,9 @@ from tests.test_historical_store_integrity_fixes import (
     _new_store,
     _pin,
     _seed,
-    _Vendor,
+    _SessionVendor,
     _worst_abs_return,
 )
-
-
-class _SessionVendor(_Vendor):
-    """``_Vendor`` whose ``lookback_days`` BARS are the last NYSE sessions
-    ending at ``end`` (holidays skipped), like the real providers."""
-
-    def get_intraday_bars(self, symbol, lookback_days=252, interval="1d"):
-        n = int(lookback_days)
-        self.calls.append(n)
-        if self.fail_when is not None and self.fail_when(n):
-            raise RuntimeError("vendor outage")
-        if self.empty_when is not None and self.empty_when(n):
-            return pd.DataFrame()
-        idx = hs._nyse_sessions(self.end - pd.Timedelta(days=int(n * 1.6) + 10), self.end)[-n:]
-        close = [self.close_on(d) for d in idx]
-        return pd.DataFrame(
-            {"Open": close, "High": close, "Low": close, "Close": close,
-             "Volume": [1_000_000] * len(idx)},
-            index=idx,
-        )
 
 
 def _check_rows(db: str) -> dict:
@@ -193,14 +173,24 @@ class TestCleanHistory:
 
     def test_partial_bar_refresh_also_runs_the_deep_check(self, tmp_path, monkeypatch):
         """No session elapsed but the last bar was stored in progress: the
-        refresh fetch is the one that carries the deep check."""
+        refresh fetch is the one that carries the deep check.
+
+        Since 2026-12-01 an in-progress bar younger than
+        ``BARS_INTRADAY_REFRESH_MINUTES`` is served from the DB, so the read
+        must come once that window has passed (210 min after the 11:00 seed,
+        window pinned to its shipped 180) for a refresh to be due at all; at
+        13:00 (120 min) it is correctly not, see
+        tests/test_spread_refresh_intraday_bar_refresh.py."""
+        from settings import settings
+
+        monkeypatch.setattr(settings, "BARS_INTRADAY_REFRESH_MINUTES", 180.0)
         db, store = _new_store(tmp_path)
         vendor = _SessionVendor(end="2026-11-18")
         _seed(store, vendor, monkeypatch, "PRTL", "2026-11-18", 11, 0)
         _forget_check(db, "PRTL")
         vendor.calls.clear()
 
-        _pin(monkeypatch, "2026-11-18", 13, 0)
+        _pin(monkeypatch, "2026-11-18", 14, 30)
         store.get_bars("PRTL", lookback_days=_WIDE, provider=vendor)
         assert len(vendor.calls) == 1
         assert vendor.calls[0] >= _backfill_bars()  # not _PARTIAL_BAR_REFRESH_BARS

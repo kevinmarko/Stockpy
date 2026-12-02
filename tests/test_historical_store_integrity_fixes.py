@@ -115,6 +115,26 @@ class _Vendor:
         return df
 
 
+class _SessionVendor(_Vendor):
+    """``_Vendor`` whose ``lookback_days`` BARS are the last NYSE sessions
+    ending at ``end`` (holidays skipped), like the real providers."""
+
+    def get_intraday_bars(self, symbol, lookback_days=252, interval="1d"):
+        n = int(lookback_days)
+        self.calls.append(n)
+        if self.fail_when is not None and self.fail_when(n):
+            raise RuntimeError("vendor outage")
+        if self.empty_when is not None and self.empty_when(n):
+            return pd.DataFrame()
+        idx = hs._nyse_sessions(self.end - pd.Timedelta(days=int(n * 1.6) + 10), self.end)[-n:]
+        close = [self.close_on(d) for d in idx]
+        return pd.DataFrame(
+            {"Open": close, "High": close, "Low": close, "Close": close,
+             "Volume": [1_000_000] * len(idx)},
+            index=idx,
+        )
+
+
 def _db_rows(db: str, symbol: str) -> pd.DataFrame:
     with sqlite3.connect(db) as conn:
         return pd.read_sql_query(
@@ -598,18 +618,42 @@ class TestStaleMarker:
 class TestLookbackWindowUnits:
     """Wall-clock based on purpose: the calendar cutoff under test is measured
     from the wall clock. Seeds end 10 business days back so a top-up is always
-    due, whatever day the suite runs."""
+    due, whatever day the suite runs.
+
+    The vendor must behave like the real ones, whatever day and host timezone
+    the suite runs in (both broke it on 2026-12-02): it serves NYSE sessions,
+    not every weekday (a weekday vendor spends the +2 bar margin of
+    ``_bar_count_for_calendar_window`` on holidays and comes up short once the
+    100-day window holds three, e.g. most days from 2027-01-01), and its last
+    session is the ET date the store counts sessions to, not the host's
+    naive local date (a UTC host is a calendar day ahead of New York from
+    00:00 to 05:00 UTC)."""
 
     LOOKBACK = 100
 
     def _vendor_today(self) -> _Vendor:
-        return _Vendor(end=pd.Timestamp.now().normalize())
+        return _SessionVendor(end=pd.Timestamp(hs._now_et().date()))
 
     def _expected_window(self, tmp_path, vendor: _Vendor) -> pd.DatetimeIndex:
         """What _read_from_db serves for the same vendor history."""
         _, ref = _new_store(tmp_path, "reference.db")
         ref._upsert_bars("REF", vendor.get_intraday_bars("REF", lookback_days=400), source="t")
         return ref._read_from_db("REF", self.LOOKBACK).index
+
+    def test_cutoff_is_measured_from_the_et_date_not_the_host_clock(self, monkeypatch):
+        """The window's first date counts back from the ET date of the store's
+        clock seam, the same date FMPProvider windows its network requests from
+        and ``_bar_count_for_calendar_window`` counts sessions to. A naive
+        host-clock cutoff is a day later than that on a UTC host between 00:00
+        and 05:00 UTC, which made the stored beta leg start a day after the
+        network leg ("the SAME calendar window") and mixed two dates inside
+        ``_bar_count_for_calendar_window``. 20:16 ET is the late-evening case:
+        its UTC date is already the next day."""
+        _pin(monkeypatch, "2026-03-10", 20, 16)
+        assert hs._bars_lookback_cutoff(100) == "2025-11-30"
+        _pin(monkeypatch, "2026-12-01", 20, 16)
+        assert hs._bars_lookback_cutoff(100) == "2026-08-23"
+        assert hs._bars_lookback_cutoff(0) == "2026-12-01"
 
     def test_readonly_top_up_fetches_only_the_tail_and_serves_the_read_window(self, tmp_path):
         """FMP PR 4: a readonly store that is behind asks only the top-up

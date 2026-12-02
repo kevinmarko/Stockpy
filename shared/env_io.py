@@ -324,6 +324,7 @@ ALLOWED_KEYS: tuple[str, ...] = (
     # Non-secret model-training tunable, no credential material.
     "LGBM_RANKER_NATIVE_MULTIINDEX_CV_ENABLED",  # bool — real t1-based purge instead of flatten+default-t1
     "ADVISORY_REUSE_PIPELINE_COMPUTE",     # bool — OUTPUT-CHANGING: reuse pipeline GARCH/forecast in advisory overlay
+    "ADVISORY_LIVE_QUOTE_CANDIDATES_ONLY",  # bool — live /quote only for symbols we might trade; the rest priced from the stored bar close (#1615, 2026-12-01). Non-secret; fails open to live quotes, so False only buys more quotes
     "FUNDAMENTALS_SOURCE",        # "yahoo" | "yfinance_info"
     "BETA_LOOKBACK_DAYS",         # int — beta computation lookback (days)
     "ADVISORY_ONLY",              # bool — execution quarantine
@@ -502,6 +503,7 @@ ALLOWED_KEYS: tuple[str, ...] = (
     # Historical persistence & DB controls
     "HISTORICAL_STORE_ENABLED",
     "BARS_BACKFILL_DAYS",
+    "BARS_INTRADAY_REFRESH_MINUTES",  # float >= 0 — minutes today's in-progress bar is served from the DB before a refetch; 0 = every call (#1613, 2026-12-01)
     "FUNDAMENTALS_REFRESH_DAYS",
     "MACRO_REFRESH_HOURS",
     "PIT_CAPTURE_ENABLED",
@@ -530,6 +532,10 @@ ALLOWED_KEYS: tuple[str, ...] = (
     "SENTIMENT_COMMENT_SOURCES",
     "SENTIMENT_MAX_DOCUMENTS_PER_CYCLE",
     "SENTIMENT_INGESTION_MAX_SECONDS_PER_CYCLE",
+    # Yahoo RSS download pacing (data/sentiment_sources.py, #1613, 2026-12-01).
+    # Non-secret throttles on an unauthenticated feed; 0 disables each cap.
+    "YAHOO_RSS_MIN_REFETCH_HOURS",  # float >= 0 — hours before the same symbol's feed is requested again
+    "YAHOO_RSS_MAX_SYMBOLS_PER_CYCLE",  # int >= 0 — symbols requested per ingestion cycle, stalest first
     "SENTIMENT_INGESTION_LOOKBACK_DAYS",
     "SENTIMENT_CIRCUIT_BREAKER_THRESHOLD",
     "SENTIMENT_PIT_MIN_MONTHS",
