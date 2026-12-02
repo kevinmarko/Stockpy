@@ -153,8 +153,9 @@ class TestQuoteSetComposition:
     def test_union_of_held_pipeline_last_cycle_and_queue(self, out):
         _seed(out)
         qs = _compute(out)
-        assert qs.live == {"HELD", "AGEN", "PAPR", "BUYME", "TRIM", "LAST", "QUEUED"}
-        assert (qs.held, qs.pipeline_actionable, qs.last_cycle, qs.queue) == (3, 2, 1, 1)
+        # TRIM's RISK REDUCE is sell-side on a name nobody holds: no order can use its quote.
+        assert qs.live == {"HELD", "AGEN", "PAPR", "BUYME", "LAST", "QUEUED"}
+        assert (qs.held, qs.pipeline_actionable, qs.last_cycle, qs.queue) == (3, 1, 1, 1)
         assert "FLAT" not in qs.live and "BLANK" not in qs.live
 
     def test_missing_queue_file_is_an_empty_queue_not_an_error(self, out):
@@ -396,3 +397,64 @@ class TestBatchReview15:
         _priced_evaluate(monkeypatch, {"BUYME": "BUY"}, unavailable=("LAST",))
         AdvisoryOverlayStep().run(_step_ctx(list(self.SIGNALS), self.SIGNALS))
         assert aq.read_last_cycle_candidates(tmp) == {"BUYME", "LAST"}
+
+
+class TestBuySideOnly:
+    """2026-12-01: 129 of 235 symbols carried RISK REDUCE and 109 of them were unheld; each
+    bought a live quote no order could use. Sell-side labels now count only through held."""
+
+    @pytest.mark.parametrize("label,expected", [
+        ("BUY", True), ("STRONG BUY", True), (" buy ", True), ("ACCUMULATE", True),
+        ("HOLD", False), ("", False), ("nan", False), ("None", False),
+        ("SELL", False), ("STRONG SELL", False), ("RISK REDUCE", False), ("risk reduce", False),
+        ("REDUCE", False), ("TRIM", False), ("EXIT", False),
+    ])
+    def test_is_buy_side(self, label, expected):
+        assert aq.is_buy_side(label) is expected
+
+    def test_held_sell_side_symbol_stays_live(self, out):
+        _seed(out, last=(), queue=())
+        qs = _compute(out, dashboard_df=_df({"HELD": "RISK REDUCE", "PAPR": "SELL", "AGEN": "RISK REDUCE",
+                                             "LOOSE": "RISK REDUCE"}))
+        assert qs.live == {"HELD", "AGEN", "PAPR"}
+        assert qs.pipeline_actionable == 0
+
+    def test_advisory_sell_is_not_saved_as_a_last_cycle_candidate(self, step_env, monkeypatch):
+        from pipeline.production_steps import AdvisoryOverlayStep
+
+        tmp, _ = step_env
+        _seed(tmp)
+        signals = {"BUYME": "BUY", "DUMP": "HOLD", "FLAT": "HOLD"}
+        _priced_evaluate(monkeypatch, {"BUYME": "BUY", "DUMP": "SELL"})
+        AdvisoryOverlayStep().run(_step_ctx(list(signals), signals))
+        assert aq.read_last_cycle_candidates(tmp) == {"BUYME"}
+
+    def test_unheld_sell_on_bar_close_is_not_re_priced(self, step_env, monkeypatch):
+        """br15-001 re-prices a first-time actionable rec live. An unheld SELL can never be
+        queued, so it keeps its bar close and is evaluated once."""
+        from pipeline.production_steps import AdvisoryOverlayStep
+
+        tmp, _ = step_env
+        _seed(tmp)
+        signals = {"BUYME": "BUY", "DUMP": "HOLD"}
+        calls = _priced_evaluate(monkeypatch, {"BUYME": "BUY", "DUMP": "SELL"})
+        ctx = _step_ctx(list(signals), signals)
+        AdvisoryOverlayStep().run(ctx)
+        assert [c["live_quote"] for c in calls if c["symbol"] == "DUMP"] == [False]
+        assert {r.symbol: r for r in ctx.recommendations}["DUMP"].price_source == "bar_close"
+
+    def test_held_sell_on_bar_close_is_still_re_priced(self, step_env, monkeypatch):
+        """A held name is in the live set, so a bar-close SELL on it means the set could not
+        see it (e.g. held in the snapshot only after the set was built). Re-price it."""
+        from pipeline.production_steps import AdvisoryOverlayStep
+
+        tmp, _ = step_env
+        _seed(tmp)
+        signals = {"BUYME": "BUY", "OWNED": "HOLD"}
+        calls = _priced_evaluate(monkeypatch, {"BUYME": "BUY", "OWNED": "SELL"})
+        ctx = _step_ctx(list(signals), signals)
+        monkeypatch.setattr(aq, "compute_live_quote_set",
+                            lambda **kw: aq.QuoteSet(live={"BUYME"}))
+        ctx.snapshot.positions = {"OWNED": mock.MagicMock()}
+        AdvisoryOverlayStep().run(ctx)
+        assert [c["live_quote"] for c in calls if c["symbol"] == "OWNED"] == [False, True]
