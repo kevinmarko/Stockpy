@@ -224,6 +224,13 @@ def signal_day_of(calendar: pd.DatetimeIndex, fill_day: pd.Timestamp) -> pd.Time
 #: close. A fixed builder constant (lab_README dated note of 2026-11-30), not a setting.
 STALE_LAST_BAR_MAX_FRAC: float = 0.02
 
+#: br016 (batch review 16, operator 2026-12-02): the stale-bar hold stays strict (a small group such
+#: as L4's ~8 ETFs allows zero stale names), but once a family has been held for that reason on this
+#: many consecutive nightly passes the pass sends ONE high-priority push naming the family and the
+#: stale names, so the operator decides (drop the name, wait, or amend). Never changes the hold.
+STALE_HOLD_ALERT_NIGHTS: int = 3
+STALE_HOLD_DIRNAME = "stale_holds"
+
 
 def stale_last_bars(data: Mapping[str, Any], names: Iterable[str], end: date) -> List[str]:
     """The names with no finite adjusted AND as-traded close on ``end``, sorted."""
@@ -623,8 +630,64 @@ class SleeveBuilder:
             self.emit("error", family, f"{len(stale)} of {len(names)} universe and held names have no {e} bar "
                                        f"(at most {allowed} may lack it): no targets built; held, re-checked at the next nightly pass. "
                                        f"First: {', '.join(stale[:10])}")
+            self._note_stale_hold(family, end, stale, len(names), allowed)
             return None
+        self._clear_stale_hold(family)
         return fam
+
+    # -- stale-bar hold streak (br016) -------------------------------------
+    def _stale_hold_path(self, family: str) -> Path:
+        return sleeves_dir(self.output_dir) / STALE_HOLD_DIRNAME / f"{family}.json"
+
+    def _read_stale_hold(self, family: str) -> Dict[str, Any]:
+        """The family's streak state; an unreadable file is an empty streak (a cache-like
+        counter, never a record: the worst case is a later alert, never a changed hold)."""
+        try:
+            rec = lab_files.read_json(self._stale_hold_path(family))
+        except (OSError, ValueError):
+            return {}
+        return rec if isinstance(rec, dict) else {}
+
+    def _clear_stale_hold(self, family: str) -> None:
+        """A family that passes the stale-bar check resets its streak (and the one-push latch)."""
+        if self.dry_run:
+            return
+        try:
+            self._stale_hold_path(family).unlink()
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            logger.warning("lab sleeves: stale-hold state for %s not cleared: %s", family, exc)
+
+    def _note_stale_hold(self, family: str, end: date, stale: Sequence[str], n_names: int, allowed: int) -> None:
+        """Count this pass's stale-bar hold; on the ``STALE_HOLD_ALERT_NIGHTS``-th consecutive
+        night emit ONE high-priority push (kind ``error``) for the streak. The state is a small JSON
+        file replaced atomically; a second pass on the same session never counts twice; a dry run
+        reads the state but writes and pushes nothing."""
+        rec = self._read_stale_hold(family)
+        e = end.isoformat()
+        count = int(rec.get("count") or 0)
+        pushed = bool(rec.get("pushed"))
+        if rec.get("last_end") != e:
+            count += 1
+        due = count >= STALE_HOLD_ALERT_NIGHTS and not pushed
+        if due:
+            names = ", ".join(stale)
+            self.emit("error", family,
+                      f"STALE-BAR HOLD for {count} consecutive nightly passes (since "
+                      f"{rec.get('first_end') or e}): {len(stale)} of {n_names} universe and held names "
+                      f"still have no {e} bar (at most {allowed} may lack it): {names}. The hold stays strict "
+                      "and no target is built; the operator decides (a delisted or halted name, wait, or an "
+                      "amendment). One push per streak.",
+                      push=not self.dry_run)
+        if self.dry_run:
+            return
+        try:
+            lab_files.replace_atomic(self._stale_hold_path(family), lab_files.to_json({
+                "family": family, "count": count, "first_end": rec.get("first_end") or e, "last_end": e,
+                "pushed": pushed or due, "stale": list(stale)}) + "\n")
+        except OSError as exc:
+            logger.warning("lab sleeves: stale-hold state for %s not written: %s", family, exc)
 
     def _drop_cache(self, cache: Path) -> None:
         """A bars cache whose day is incomplete is removed, so the retry next

@@ -1315,6 +1315,11 @@ def evaluate(
             # MC_DIVIDEND_DRIFT_ENABLED), so both paths agree.
             fc_row = pd.Series({"sector": fund_dto.sector, "Symbol": symbol,
                                 "Div Yield": fund_dto.dividend_yield})
+            # A persisted forecast is anchored on the price it was computed from: the bar
+            # close for a name outside the live-quote set. The live-quote re-evaluation in
+            # pipeline/production_steps.py (br15-001) passes persist_forecast=False on
+            # purpose and does not re-persist (operator 2026-12-02, batch review 16 br002:
+            # closed by design).
             fc_results = fe.generate_forecast(
                 row=fc_row,
                 current_price=current_price,

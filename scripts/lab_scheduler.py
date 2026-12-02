@@ -451,11 +451,22 @@ class Scheduler:
         window, the guard log, the push and the draft note, each once."""
         if self.note_path(study).exists():
             return
-        if not self.freeze_window(study):
+        if file_name(study) == lab_guards.L4_FILE:
+            # br018 (batch review 16, operator 2026-12-02): L4's guard B is its own 20 random
+            # in/out rules (lab_guards.l4_random_rules_guard) and never reads L9's window, so an
+            # L9 window failure must not hold L4's guard line and draft note. Only the L9 window
+            # build is skipped; the read's own readability check and the dry-run stop stay.
+            if self.dry_run:
+                return
+            rep0, err0 = lab_guards.read_frozen(self.output_dir, file_name(study))
+            if rep0 is None or err0:
+                return
+        elif not self.freeze_window(study):
             return
         frozen_trigger = f"{file_name(study)} frozen"
         # The freeze line was written when the read froze (freeze_read); this
-        # line carries the guards once L9's window for the group exists.
+        # line carries the guards once L9's window for the group exists (L4 has
+        # none, but keeps the same trigger label: log consumers read it by name).
         guards = self.log_guards(f"{file_name(study)} lottery window" if self.has_trigger(frozen_trigger)
                                  else frozen_trigger)
         rep, _ = lab_guards.read_frozen(self.output_dir, file_name(study))
