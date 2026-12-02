@@ -105,6 +105,41 @@ def main_paper_database_url() -> str:
     return _pas.resolve_database_url()
 
 
+def is_main_database(db_url: Any) -> bool:
+    """Whether ``db_url`` is the MAIN paper ledger (None, or the database the
+    paper store resolves): only then is the paper-sleeves ledger its
+    companion. A caller that passed another database (a test, an archive, a
+    copy) reads that database alone, never the production sleeves ledger
+    (batch review 15, br017). An unresolvable or unparsable URL is not main."""
+    if db_url is None:
+        return True
+    try:
+        from sqlalchemy.engine import make_url
+
+        from db_config import same_database
+
+        main = main_paper_database_url()
+        if str(db_url) == str(main):
+            return True
+        make_url(str(db_url))
+        make_url(str(main))
+        return bool(same_database(str(db_url), str(main)))
+    except Exception:  # noqa: BLE001 -- an explicit other database: main only
+        return False
+
+
+def is_main_store(store: Any) -> bool:
+    """:func:`is_main_database` for a store: None (the caller builds the
+    default main store) is main; a store is main only when its resolved
+    ``_db_url`` is (an object without one, e.g. a test fake, is not)."""
+    if store is None:
+        return True
+    url = getattr(store, "_db_url", None)
+    if not isinstance(url, str) or not url:
+        return False
+    return is_main_database(url)
+
+
 def ledger_enabled() -> bool:
     """False only when the ledger is switched off on purpose. When True, a None
     URL from :func:`sleeves_ledger_url` means it could not be resolved."""
@@ -281,12 +316,15 @@ def reader_stores(main_store: Any = None, *, shared_engine: bool = True) -> List
     """``[("main", store), ("sleeves", store)]`` for a pooled sleeve read: the
     given (or a new read-only) main store, plus the sleeves ledger when there
     is one (:func:`sleeves_reader_store`, which raises once the switch is in
-    effect and the ledger cannot be read)."""
+    effect and the ledger cannot be read) and the main store is the main
+    paper ledger (:func:`is_main_store`)."""
     if main_store is None:
         from data.paper_account_store import PaperAccountStore
 
         main_store = PaperAccountStore(readonly=True, shared_engine=shared_engine)
     out: List[Tuple[str, Any]] = [(MAIN_LEDGER, main_store)]
+    if not is_main_store(main_store):  # another database: no production sleeves (br017)
+        return out
     sl = sleeves_reader_store(main_engine=getattr(main_store, "engine", None),
                               shared_engine=shared_engine)
     if sl is not None:
