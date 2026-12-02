@@ -230,6 +230,17 @@ def test_short_coverage_holds_the_read_pushes_once_and_release_lets_it_run(sched
     assert (out / "l5_short_term_reversal_backtest.json").exists()
 
 
+def test_l4_coverage_messages_do_not_claim_a_500_name_universe(sched):
+    """L4 trades its ten ETFs: its "short" count is months with an ETF data gap."""
+    sched["runner"].short = 3
+    ev = sched["make"]().run_pass()
+    held = {e.study: e.detail for e in ev if e.kind == "held"}
+    frozen = {e.study: e.detail for e in ev if e.kind == "coverage_frozen"}
+    assert "500-name" in held["l5"] and "short of 500" in frozen["l5"]      # stock groups unchanged
+    assert "500" not in held["l4"] and "ten ETFs" in held["l4"]
+    assert "500" not in frozen["l4"] and "ETF data gap" in frozen["l4"]
+
+
 def test_cooling_days_delay_the_read_not_the_coverage(sched):
     ev = sched["make"](cooling_days=2).run_pass()
     out = sched["out"] / "lab_studies"

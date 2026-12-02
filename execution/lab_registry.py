@@ -261,6 +261,19 @@ def planned_sleeve_dicts() -> List[dict]:
     return [asdict(p) for p in planned_sleeves()]
 
 
+#: Groups whose live target is never a degraded book (L4 decision 5, docs/experiments/l4_etf_trend.md):
+#: its ten ETFs carry the book (BIL alone can be up to 100%), so a plan that drops an unquoted name and
+#: grosses the rest up is a different, levered strategy. The sleeve runner writes no plan for such a
+#: group while any target name has no live quote, and looks again at the next cycle.
+COMPLETE_BOOK_GROUPS = frozenset({"l4_etf_trend"})
+
+
+def requires_complete_book(sleeve_id: str) -> bool:
+    """True when ``sleeve_id`` (``lab/<group>/<arm>``) belongs to a group in :data:`COMPLETE_BOOK_GROUPS`."""
+    parts = str(sleeve_id).split("/")
+    return len(parts) == 3 and parts[1] in COMPLETE_BOOK_GROUPS
+
+
 def study_for_sleeve(sleeve_id: str) -> Optional[LabStudy]:
     """The study whose arm ``sleeve_id`` is, or None (a shared control or unknown id)."""
     sid = (sleeve_id or "").strip().lower()

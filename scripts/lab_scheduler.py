@@ -336,8 +336,11 @@ class Scheduler:
         path = self.coverage_path(study)
         if not write_once(path, json.dumps(bt._jsonable(record), indent=2, sort_keys=True)):
             return self.coverage_record(study)
+        # L4 trades its ten ETFs, not the 500-name stock universe: "short" is a month with an ETF data gap.
+        shortfall = ("rebalance months with an ETF data gap (its ten ETFs)" if study == "l4"
+                     else "rebalances short of 500")
         self.emit(Event(study, "coverage_frozen",
-                        f"coverage frozen (end {end}, {short} rebalances short of 500); no return computed",
+                        f"coverage frozen (end {end}, {short} {shortfall}); no return computed",
                         str(path)))
         return record
 
@@ -352,9 +355,11 @@ class Scheduler:
             # Pushed once (a write-once marker), then reported quietly each pass.
             first = self.dry_run or write_once(self.studies_dir / f".held_{file_name(study)}",
                                                self.now_utc.isoformat())
+            universe_what = ("its ten ETFs (a data gap in an ETF)" if study == "l4"
+                             else "the 500-name universe")
             self.emit(Event(study, "held", push=first, detail=
-                            f"coverage is short of the 500-name universe on {rec['short_rebalances']} "
-                            "rebalances; the read is held until the operator runs "
+                            f"coverage is short of {universe_what} on {rec['short_rebalances']} "
+                            f"{'rebalance months' if study == 'l4' else 'rebalances'}; the read is held until the operator runs "
                             f"--release-short {study}", path=str(self.coverage_path(study))))
             return None, "short coverage held"
         frozen_at = datetime.fromisoformat(rec["frozen_at"])

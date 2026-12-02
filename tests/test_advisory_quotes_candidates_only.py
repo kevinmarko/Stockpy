@@ -312,9 +312,11 @@ class TestQueuePriceSource:
 
     @pytest.mark.parametrize("action", ["BUY", "SELL"])
     def test_order_fields_do_not_depend_on_the_advisory_price(self, action, monkeypatch):
-        """qty, target_notional, limit_price, order type, gating and client_order_id are the same
-        whether the advisory priced the symbol from a live quote or a (different) bar close.
-        Only the informational context price fields move."""
+        """qty, target_notional, limit_price, order type, the gate's own verdict and
+        client_order_id are the same whether the advisory priced the symbol from a live quote
+        or a (different) bar close. Besides the context price fields, only the placeability
+        reason moves: since batch review 16 a bar-close decision carries
+        ``decision_price_not_live`` and is never allow_place (here: review mode, so neither is)."""
         live = _advisory_rec("NVDA", action)
         # A different advisory price shows up only as forecast_30d_pct (and so decision_price).
         bar = _advisory_rec("NVDA", action, price_source="bar_close", price_as_of="2026-06-26",
@@ -322,10 +324,14 @@ class TestQueuePriceSource:
         a, b = _queue(live, monkeypatch), _queue(bar, monkeypatch)
         assert a["context"]["decision_price"] != b["context"]["decision_price"]
         price_fields = {"decision_price", "forecast_30d_pct", "price_source", "price_as_of"}
-        strip = lambda i: {**{k: v for k, v in i.items() if k != "context"},  # noqa: E731
+        strip = lambda i: {**{k: v for k, v in i.items() if k not in ("context", "gate_reasons")},  # noqa: E731
                            "context": {k: v for k, v in i["context"].items() if k not in price_fields}}
         assert strip(a) == strip(b)
         assert a["limit_price"] is None and b["limit_price"] is None
+        not_live = [r for r in b["gate_reasons"] if r.startswith("decision_price_not_live")]
+        assert not_live == ["decision_price_not_live: price_source=bar_close"]
+        assert not [r for r in a["gate_reasons"] if r.startswith("decision_price_not_live")]
+        assert [r for r in a["gate_reasons"]] == [r for r in b["gate_reasons"] if r not in not_live]
 
     def test_composed_source_file_keeps_price_source(self, tmp_path):
         from execution.compose import read_source, write_advisory_source

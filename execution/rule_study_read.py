@@ -1828,10 +1828,10 @@ def sleeve_legs_from_rows(
     study: RuleStudy,
     closed_rows: Iterable[Mapping[str, Any]],
     open_by_sid: Mapping[str, List[Mapping[str, Any]]],
-    entry_ts_by_key: Mapping[Tuple[str, str], Any],
-    fees_by_key: Mapping[Tuple[str, str], Any],
-    market_cap_by_key: Optional[Mapping[Tuple[str, str], Any]] = None,
-    sleeve_cash_by_key: Optional[Mapping[Tuple[str, str], Any]] = None,
+    entry_ts_by_key: Mapping[Tuple[str, ...], Any],
+    fees_by_key: Mapping[Tuple[str, ...], Any],
+    market_cap_by_key: Optional[Mapping[Tuple[str, ...], Any]] = None,
+    sleeve_cash_by_key: Optional[Mapping[Tuple[str, ...], Any]] = None,
 ) -> Dict[str, List[Dict[str, Any]]]:
     """``{arm: [leg]}`` for each run arm's sleeve (``rulearm/<study>/<arm>``),
     in the shadow's leg shape: one leg per closed trade (its entry and exit

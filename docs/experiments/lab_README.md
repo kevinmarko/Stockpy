@@ -950,3 +950,13 @@ on one bar series, with a re-score tool) once that lands.
   4. **Live data.** L4's sleeve builder needs every one of its ten ETFs' signal-day bars, retries
      until the fill day's session opens and then fails closed with an error; it never writes a
      smaller book, and a gap month is never traded live (the operator decides).
+
+- 2026-12-02 (operator decision from batch review 16, L1 only; nothing above is edited; no rule,
+  arm, gate or date changes, and no frozen read is re-run). L1's wait for the signal day's own VIX
+  print (the 2026-11-30 same-day VIX rule) is now bounded: after 2 NYSE sessions past the signal
+  day with no finite print dated on it, the managed target builds on the latest finite VIX print
+  dated before the signal day (the backtest's as-of rule) and records `vix_asof_fallback`; with no
+  earlier print it stays held. Why: the hold had no end (a NULL FRED row, as on the 2026-11-27 half
+  day, held it forever) while the backtest would have used the earlier print. Unchanged: the rest of
+  the rule, L1's arms, the gate, the guards and the dates. Made while SPY is above its level a year
+  earlier, so it changed no target so far. Detail: [l1_momentum.md](l1_momentum.md), note of 2026-12-02.
