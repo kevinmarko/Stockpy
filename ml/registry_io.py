@@ -248,6 +248,17 @@ def load_registry(path: Optional[Path] = None) -> dict:
                     # repo's values win on conflicts, local-only keys survive.
                     merged_entry = dict(local_spec)
                     merged_entry.update(base_spec)
+                # Documentation fields are written by people in the git-tracked
+                # file, never by a retrain (update_model_metrics touches none of
+                # them), so the repo's copy always wins when it has one. Without
+                # this, a stale machine-global copy with an equal-or-newer
+                # trained_date re-imposed its old text on every retrain: the
+                # options_meta_labeler note truncated in 2026-09 came back into
+                # ml/registry.yaml on the 2026-12-01 retrain although the repo had
+                # restored it (nightly 2026-12-01).
+                for doc_key in _REPO_OWNED_FIELDS:
+                    if doc_key in base_spec:
+                        merged_entry[doc_key] = base_spec[doc_key]
                 merged_models[model_key] = merged_entry
 
     merged["models"] = merged_models
@@ -260,6 +271,12 @@ def load_registry(path: Optional[Path] = None) -> dict:
             logger.debug("Failed to sync merged registry to %s: %s", local_path, exc)
 
     return merged
+
+
+#: Per-model fields owned by the git-tracked ``ml/registry.yaml`` (people write
+#: them; retrains never do). ``load_registry``'s merge takes them from the repo
+#: copy whenever it has them, whatever the trained dates say.
+_REPO_OWNED_FIELDS = ("notes", "owner", "materiality_tier", "role")
 
 
 def update_model_metrics(
