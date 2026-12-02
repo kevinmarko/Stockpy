@@ -600,3 +600,50 @@ models:
     
     # AFML should be untouched
     assert data["models"]["meta_labeler_timeseries_momentum"]["cpcv_dsr"] == 0.99
+
+
+def test_repo_notes_win_over_a_stale_local_copy_with_the_same_trained_date(tmp_path, monkeypatch):
+    """Nightly 2026-12-01: the machine-global copy held the options_meta_labeler
+    note truncated in 2026-09; the repo had restored it. Both carried
+    trained_date '2026-08-22', so the equal-date rule let local win every field
+    and each retrain mirrored the truncated note back into ml/registry.yaml.
+    Documentation fields belong to the repo; trained values still follow the
+    newer source."""
+    from ml import registry_io
+    from ml.registry_io import load_registry
+    from settings import settings
+
+    fake_local = tmp_path / "stockpy_local"
+    models_dir = fake_local / "ml_models"
+    models_dir.mkdir(parents=True)
+    (models_dir / "registry.yaml").write_text(
+        """
+models:
+  options_meta_labeler:
+    role: options_meta_labeler
+    owner: stale-owner
+    trained_date: '2026-08-22'
+    n_train: 7
+    notes: Options meta labeler ... a fabricated 0.0/1.0 (CONSTRAINT
+""",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(settings, "LOCAL_DATA_ROOT", fake_local)
+    restored = 'Options meta labeler ... (CONSTRAINT #4); this is "not evaluated," not "evaluated and failed."'
+    fake_repo_data = {"models": {"options_meta_labeler": {
+        "role": "options_meta_labeler", "owner": "TBD", "materiality_tier": "experimental",
+        "trained_date": "2026-08-22", "n_train": 0, "notes": restored,
+    }}}
+    real = registry_io._load_yaml_file
+    monkeypatch.setattr(registry_io, "_load_yaml_file",
+                        lambda p: fake_repo_data if p == registry_io._DEFAULT_REGISTRY_PATH else real(p))
+
+    entry = load_registry()["models"]["options_meta_labeler"]
+    assert entry["notes"] == restored
+    assert entry["owner"] == "TBD"
+    assert entry["materiality_tier"] == "experimental"
+    # A trained value still follows the equal-or-newer local copy, as before.
+    assert entry["n_train"] == 7
+    # And the self-sync heals the machine-global copy.
+    healed = registry_io._load_yaml_file(models_dir / "registry.yaml")
+    assert healed["models"]["options_meta_labeler"]["notes"] == restored

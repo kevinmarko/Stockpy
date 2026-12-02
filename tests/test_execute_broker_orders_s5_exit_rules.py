@@ -36,6 +36,8 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from tests._repo_walk import iter_repo_files
+
 import main_orchestrator
 from execution.broker_base import OrderSide, OrderType, PositionSnapshot
 from tests.test_execute_broker_orders import MockBroker, _FakeKillSwitch, _PassThroughRiskGate, _make_ts_store
@@ -514,7 +516,7 @@ _ALLOWED_NAMERS = {"settings.py", "settings_keysets.py", "shared/env_io.py", "ma
 
 def test_only_the_paper_path_and_its_writers_name_the_keys():
     named = set()
-    for path in _REPO.rglob("*.py"):
+    for path in iter_repo_files("*.py", _REPO):
         rel = path.relative_to(_REPO).as_posix()
         if rel.startswith(("tests/", "legacy/", ".venv/", "node_modules/")) or "/node_modules/" in rel:
             continue

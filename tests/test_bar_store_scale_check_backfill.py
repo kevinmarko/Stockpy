@@ -200,6 +200,12 @@ class TestCleanHistory:
         _forget_check(db, "PRTL")
         vendor.calls.clear()
 
+        # #1613 refetches an in-progress bar at most every
+        # BARS_INTRADAY_REFRESH_MINUTES (180); 0 restores "refresh on every call"
+        # so this test keeps pinning that the refresh carries the deep check.
+        from settings import settings
+
+        monkeypatch.setattr(settings, "BARS_INTRADAY_REFRESH_MINUTES", 0.0)
         _pin(monkeypatch, "2026-11-18", 13, 0)
         store.get_bars("PRTL", lookback_days=_WIDE, provider=vendor)
         assert len(vendor.calls) == 1
