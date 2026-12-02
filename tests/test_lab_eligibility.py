@@ -206,7 +206,10 @@ def test_group_start_dates_move_rule():
     # Read after the start: the first session of the month after the read.
     assert le.group_start(date(2027, 1, 15), PAPER_START, weekdays) == date(2027, 2, 1)
     assert le.group_start(date(2027, 4, 2), PAPER_START, weekdays) == date(2027, 5, 3)  # May 1 is a Saturday
-    assert le.group_start(date(2027, 1, 4), PAPER_START, weekdays) == date(2027, 2, 1)  # on the start: moves
+    # On the start: moves. lab_README dated note of 2026-11-30 (later, live review fixes, item 6):
+    # "by then" means before the start date's first fill cycle; the code reads a freeze date as a
+    # whole ET date, the stricter form, so any read frozen on the start date moves (behavior kept).
+    assert le.group_start(date(2027, 1, 4), PAPER_START, weekdays) == date(2027, 2, 1)
     assert le.group_start(date(2027, 1, 15), PAPER_START, lambda d: None) is None
 
 

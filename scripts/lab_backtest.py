@@ -200,7 +200,7 @@ import sqlite3
 import sys
 import tempfile
 from dataclasses import asdict, replace
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence
 
@@ -582,6 +582,11 @@ def load_bars(
         same = cached_key == key
         if not same and not match_end and isinstance(cached_key, dict) and payload.get("end_defaulted"):
             same = {k: v for k, v in cached_key.items() if k != "end"} == {k: v for k, v in key.items() if k != "end"}
+        if same and match_end and not bars_reach(payload.get("data") or {}, end):
+            # lr030: a cache written before the fix could hold bars that stop short
+            # of the end it is named for; it is never served for that end.
+            logger.warning("cache %s does not reach %s's last session; refetching", cache, end)
+            same = False
         if same:
             logger.info("using cached bars from %s (ending %s)", cache, cached_key.get("end"))
             data = dict(payload["data"])
@@ -604,9 +609,44 @@ def load_bars(
         "fetched_universe": len(raw),
         "end": end,
     }
-    if cache is not None:
+    if cache is not None and match_end and not bars_reach(data, end):
+        # lr030: never cache under an end date the bars do not reach (a vendor
+        # lag, or a session still forming); the next run fetches again.
+        logger.warning("bars for %s do not reach its last session; %s not written", end, cache)
+    elif cache is not None:
         _write_pickle_atomic(Path(cache), {"key": key, "data": data, "end_defaulted": not match_end})
     return data
+
+
+def last_session_on_or_before(end: str) -> Optional[date]:
+    """The last NYSE session on or before ``end``; None when the holiday
+    calendar is unavailable."""
+    from shared.market_hours import is_nyse_trading_day
+
+    d = date.fromisoformat(str(end)[:10])
+    for _ in range(15):
+        ok = is_nyse_trading_day(d)
+        if ok is None:
+            return None
+        if ok:
+            return d
+        d -= timedelta(days=1)
+    return None
+
+
+def bars_reach(data: Mapping[str, Any], end: str) -> bool:
+    """Whether both close frames have a bar on the last NYSE session on or
+    before ``end``. False when the calendar is unavailable (nothing cached)."""
+    last = last_session_on_or_before(end)
+    if last is None:
+        return False
+    for col in ("adj_close", "raw_close"):
+        frame = data.get(col)
+        if not isinstance(frame, pd.DataFrame) or frame.empty:
+            return False
+        if pd.Timestamp(frame.index.max()).date() < last:
+            return False
+    return True
 
 
 # ---------------------------------------------------------------------------
@@ -682,6 +722,8 @@ def equal_weight_guard_input(treatment: "lab_books.BookResult", equal_weight: "l
 #: than this many points (as a fraction) deeper than SPY's over the same days.
 #: The same 15 points as the lab's paper safety stop against a control.
 LAB_RELATIVE_DRAWDOWN_POINTS: float = 0.15
+#: Float rounding guard at the relative leg's boundary (as the safety stops use).
+_BOUNDARY_TOL: float = 1e-12
 #: The words a lab gate verdict is read on (frozen reads carry them).
 LAB_GATE_BASIS = lab_stats.LAB_GATE_BASIS
 
@@ -728,7 +770,10 @@ def lab_gate_verdict(summary: Dict[str, Any], arm_returns: pd.Series,
         if arm_dd is None or bench_dd is None:
             rel_reason = "drawdown not measurable; only the absolute leg counts"
         else:
-            rel_pass = bool(arm_dd >= bench_dd - LAB_RELATIVE_DRAWDOWN_POINTS)
+            # "No more than 15 points deeper" passes at exactly 15: the 1e-12 guard
+            # keeps float rounding (-0.18 - 0.15 = -0.32999999999999996) from
+            # failing an arm exactly on the boundary (lr038).
+            rel_pass = bool(arm_dd >= bench_dd - LAB_RELATIVE_DRAWDOWN_POINTS - _BOUNDARY_TOL)
     dd_pass = abs_pass or rel_pass is True
     deployable = bool(dsr_pass and sharpe_pass and dd_pass
                       and summary.get("stress_gate_passed") is not False
@@ -1721,14 +1766,19 @@ def _jsonable(obj: Any) -> Any:
 
 
 def freeze(report: Dict[str, Any], path: Path) -> Path:
-    """Write the read once. Refuses to overwrite: a frozen read stays frozen."""
+    """Write the read once. Refuses to overwrite: a frozen read stays frozen.
+
+    ``execution.lab_files.write_once`` (a unique temp file, fsynced, then
+    hard-linked into place, which fails if the read exists): two concurrent
+    runs can never both write it, and a crash leaves no partial file (lr033;
+    the old exists-check then ``os.replace`` over a fixed temp name could
+    overwrite a read frozen in between). Raises ``FileExistsError`` when the
+    read is already frozen, whoever froze it."""
+    from execution import lab_files
+
     path = Path(path)
-    if path.exists():
+    if not lab_files.write_once(path, json.dumps(_jsonable(report), indent=2, sort_keys=True)):
         raise FileExistsError(f"{path} already exists; a frozen read is never rewritten")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(_jsonable(report), indent=2, sort_keys=True), encoding="utf-8")
-    tmp.replace(path)
     return path
 
 
@@ -2006,7 +2056,14 @@ def main(argv: Optional[Sequence[str]] = None, *, fetch: Optional[BarsFetcher] =
     if report.get("coverage_only"):
         return 2 if report["universe"]["short_rebalances"] > 0 else 0
     if args.freeze:
-        print(f"Frozen read saved to {freeze(report, frozen_path)}")
+        try:
+            print(f"Frozen read saved to {freeze(report, frozen_path)}")
+        except FileExistsError:
+            # Another run froze it while this one computed: that file stands and
+            # this run's result is discarded, never written over it (lr033).
+            print(f"{frozen_path} was frozen by another run while this one computed; this run's "
+                  "result was discarded and the frozen read is unchanged.", file=sys.stderr)
+            return 0
     gate_problem = any(not g.get("deployable") for g in (report.get("gate") or {}).values()
                        if isinstance(g, dict))
     short = report["universe"]["short_rebalances"] > 0

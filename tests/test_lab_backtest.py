@@ -8,6 +8,7 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
+from datetime import date
 from pathlib import Path
 
 import numpy as np
@@ -162,6 +163,43 @@ def test_freeze_writes_once_then_prints_the_frozen_read(env, capsys):
     assert "already frozen" in capsys.readouterr().err
 
 
+def test_freeze_never_overwrites_a_read_frozen_while_it_was_writing(tmp_path, monkeypatch):
+    """lr033: another run freezes the read between this run's check and its
+    write. The old exists-check then ``os.replace`` over a fixed temp name wrote
+    over it; ``lab_files.write_once`` (link, which fails if the file exists)
+    keeps the first and reports "already frozen"."""
+    path = tmp_path / "lab_studies" / "l1_momentum_backtest.json"
+    real = bt._jsonable
+
+    def racing(obj):
+        # The competitor finishes while this run serializes its report.
+        if not path.exists():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text('{"study": "l1_momentum", "winner": "the other run"}')
+        return real(obj)
+
+    monkeypatch.setattr(bt, "_jsonable", racing)
+    with pytest.raises(FileExistsError):
+        bt.freeze({"study": "l1_momentum", "winner": "this run"}, path)
+    assert json.loads(path.read_text())["winner"] == "the other run"
+    assert [p.name for p in path.parent.iterdir()] == [path.name]  # no temp file left behind
+
+
+def test_main_discards_its_result_when_another_run_froze_first(env, capsys, monkeypatch):
+    argv = [a for a in _argv(env, "--no-gate", "--freeze") if a not in ("--n-draws", "300")]
+    path = env["out"] / "lab_studies" / "l1_momentum_backtest.json"
+
+    def other_run_wins(report, p):
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text('{"study": "l1_momentum", "winner": "the other run"}')
+        raise FileExistsError(str(p))
+
+    monkeypatch.setattr(bt, "freeze", other_run_wins)
+    assert bt.main(argv, fetch=env["fetch"]) == 0
+    assert json.loads(path.read_text())["winner"] == "the other run"
+    assert "frozen by another run" in capsys.readouterr().err
+
+
 def test_freeze_refuses_a_non_registered_draw_count(env, capsys):
     assert bt.main(_argv(env, "--freeze"), fetch=env["fetch"]) == 1
     assert "10,000 draws" in capsys.readouterr().err
@@ -169,13 +207,37 @@ def test_freeze_refuses_a_non_registered_draw_count(env, capsys):
 
 def test_bars_cache_is_reused(env):
     cache = env["tmp"] / "bars.pkl"
-    bt.main(_argv(env, "--no-gate", "--bars-cache", str(cache)), fetch=env["fetch"])
+    # Bars through 2018-06-29, the last session on or before --end 2018-06-30.
+    reaching = FakeFetch(periods=911)
+    bt.main(_argv(env, "--no-gate", "--bars-cache", str(cache)), fetch=reaching)
     assert cache.exists()
 
     def refuse(*a, **k):
         raise AssertionError("should have used the cache")
 
     assert bt.main(_argv(env, "--no-gate", "--bars-cache", str(cache)), fetch=refuse) == 2
+
+
+def test_bars_that_stop_short_of_the_end_are_never_cached_under_it(env, tmp_path):
+    """lr030: a cache is named for its end date, so bars that stop before that
+    end's last session (a vendor lag, a forming bar) are never written there,
+    and an old cache that does not reach its end is not served."""
+    cache = tmp_path / "short.pkl"
+    short = FakeFetch()  # ends 2018-06-14, two weeks short of --end 2018-06-30
+    data = bt.load_bars(["AAA", "SPY"], "2015-01-01", "2018-06-30", short, cache, match_end=True)
+    assert pd.Timestamp(data["adj_close"].index.max()).date() == date(2018, 6, 14)
+    assert not cache.exists()
+    # A cache written before the fix, under the same key, is refetched, not served.
+    key = {"symbols": ["AAA", "SPY"], "start": "2015-01-01", "end": "2018-06-30",
+           "variants": [bt.RETURNS_VARIANT, bt.UNIVERSE_VARIANT]}
+    pd.to_pickle({"key": key, "data": data, "end_defaulted": False}, cache)
+    calls_before = len(short.calls)
+    bt.load_bars(["AAA", "SPY"], "2015-01-01", "2018-06-30", short, cache, match_end=True)
+    assert len(short.calls) == calls_before + 2  # both variants fetched again
+    # Bars that reach the end's last session are cached as before.
+    full = tmp_path / "full.pkl"
+    bt.load_bars(["AAA", "SPY"], "2015-01-01", "2018-06-30", FakeFetch(periods=911), full, match_end=True)
+    assert full.exists()
 
 
 def test_missing_db_and_bad_dates(env, capsys):
@@ -472,6 +534,56 @@ def test_relative_leg_never_fails_an_arm_the_absolute_leg_passes():
     # Shallow absolute drawdown, but deeper than a calm SPY by more than 15 points.
     v = bt.lab_gate_verdict(_summary(max_drawdown=0.25), _crash_path(0.25), _crash_path(0.05))
     assert v["drawdown_relative_pass"] is False and v["deployable"] is True
+
+
+# --- boundary of every gate leg (lr038, review 2026-11-30) ---------------------
+# Rule 4: DSR > 0.95, net Sharpe > 0.5 and max drawdown < 30% are strict; the
+# relative leg passes at "no more than 15 points deeper" than SPY.
+
+def _fixed_drawdowns(monkeypatch, arm_dd, bench_dd):
+    """lab_stats.max_drawdown answers ``arm_dd`` for the arm and ``bench_dd``
+    for SPY, so the relative leg is tested at its exact boundary."""
+    arm, spy = _crash_path(0.40), _crash_path(0.20)  # told apart by their day-110 return
+
+    def fake(series):
+        return bench_dd if float(series.iloc[110]) == float(spy.iloc[110]) else arm_dd
+
+    monkeypatch.setattr(bt.lab_stats, "max_drawdown", fake)
+    return arm, spy
+
+
+@pytest.mark.parametrize("dsr, ok", [(0.95, False), (0.9500001, True)])
+def test_dsr_boundary_is_strict(dsr, ok):
+    v = bt.lab_gate_verdict(_summary(dsr=dsr, max_drawdown=0.20), _crash_path(0.20), None)
+    assert v["dsr_pass"] is ok and v["deployable"] is ok
+
+
+@pytest.mark.parametrize("sharpe, ok", [(0.5, False), (0.5000001, True)])
+def test_net_sharpe_boundary_is_strict(sharpe, ok):
+    v = bt.lab_gate_verdict(_summary(sharpe=sharpe, max_drawdown=0.20), _crash_path(0.20), None)
+    assert v["sharpe_pass"] is ok and v["deployable"] is ok
+
+
+@pytest.mark.parametrize("dd, ok", [(0.30, False), (0.2999999, True)])
+def test_absolute_drawdown_boundary_is_strict(dd, ok):
+    v = bt.lab_gate_verdict(_summary(max_drawdown=dd), _crash_path(dd), None)
+    assert v["drawdown_absolute_pass"] is ok and v["deployable"] is ok
+
+
+@pytest.mark.parametrize("bench_dd", [-0.18, -0.20, -0.07, -0.33])
+def test_exactly_15_points_deeper_than_spy_passes(monkeypatch, bench_dd):
+    # -0.18 - 0.15 is -0.32999999999999996 in floats: without the rounding guard
+    # an arm exactly 15 points deeper failed (lr038).
+    arm, spy = _fixed_drawdowns(monkeypatch, round(bench_dd - 0.15, 10), bench_dd)
+    v = bt.lab_gate_verdict(_summary(max_drawdown=0.45), arm, spy)
+    assert v["drawdown_relative_pass"] is True and v["deployable"] is True
+
+
+@pytest.mark.parametrize("bench_dd", [-0.18, -0.20, -0.07, -0.33])
+def test_15_01_points_deeper_than_spy_fails(monkeypatch, bench_dd):
+    arm, spy = _fixed_drawdowns(monkeypatch, round(bench_dd - 0.1501, 10), bench_dd)
+    v = bt.lab_gate_verdict(_summary(max_drawdown=0.45), arm, spy)
+    assert v["drawdown_relative_pass"] is False and v["deployable"] is False
 
 
 def test_gate_book_records_harness_verdict_and_relative_leg(env):

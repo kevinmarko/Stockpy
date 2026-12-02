@@ -335,7 +335,9 @@ def test_h_sleeve_builder_force_reaches_admission(tmp_path, monkeypatch, vendor)
     usage = install_fake_usage(monkeypatch)
     _lab_world(vendor)
     monkeypatch.setattr(bt, "DEFAULT_STARTS", {**bt.DEFAULT_STARTS, "l5": START})
-    monkeypatch.setattr(sb, "family_schedules", lambda family, data, *a, **k: {"family": family})
+    # The real family_schedules always returns a "universe" (load_family reads it for
+    # the stale-last-bar hold, lr020); an empty one holds nothing.
+    monkeypatch.setattr(sb, "family_schedules", lambda family, data, *a, **k: {"family": family, "universe": {}})
     builder = sb.SleeveBuilder(output_dir=tmp_path / "out", cache_dir=tmp_path / "cache",
                                now_utc=datetime(2026, 12, 1, 7, tzinfo=timezone.utc),
                                candidates_file=lambda: tmp_path / "c.txt", exclusions_file=lambda: tmp_path / "x.txt",

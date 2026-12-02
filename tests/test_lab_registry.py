@@ -162,3 +162,26 @@ def test_registry_is_a_stdlib_leaf():
     roots = {(n.module or "").split(".")[0] for n in ast.walk(tree) if isinstance(n, ast.ImportFrom)}
     roots |= {a.name.split(".")[0] for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names}
     assert roots <= {"__future__", "dataclasses", "datetime", "typing"}
+
+
+def test_l3_reads_count_from_its_first_fill_per_the_2026_11_30_amendment():
+    """Operator, 2026-11-30 (l3_quality.md and lab_README.md dated notes): L3's
+    fidelity and edge reads count from its first paper fill. It rebalances
+    quarterly, so the first fill is 2027-01-04 and the registered 2027-04-01 /
+    2028-01-03 reads are restored. L1, L5 and L6 (first fills 12-01, and 12-07
+    for weekly L5) keep 2027-02-26 / 2027-11-30."""
+    by_id = {s.study_id: s for s in lr.LAB_STUDIES}
+    l3 = by_id["L3"]
+    assert (l3.planned_start, l3.fidelity_read, l3.edge_read) == ("2026-12-01", "2027-04-01", "2028-01-03")
+    assert lr._L3_FIRST_FILL == "2027-01-04"
+    for sid in ("L1", "L5", "L6"):
+        st = by_id[sid]
+        assert (st.planned_start, st.fidelity_read, st.edge_read) == ("2026-12-01", "2027-02-26", "2027-11-30")
+    q = next(x for x in lr.planned_sleeves() if x.sleeve_id == "lab/l3_quality/quality")
+    assert lr.next_read(q, date(2026, 12, 1)) == ("2027-04-01", "fidelity read")
+    assert lr.next_read(q, date(2027, 4, 2)) == ("2028-01-03", "edge read")
+    text = _norm(_doc(l3.doc_path))
+    assert "count from its first paper fill" in text and "2027-01-04" in text
+    readme = _norm(_doc(lr.LAB_README))
+    assert "L3's fidelity and edge reads count from its first paper fill" in readme
+    assert "L5's first weekly fill is 2026-12-07" in readme

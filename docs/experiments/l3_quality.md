@@ -222,3 +222,16 @@ rule.
   by the same amount (34 days, per the dates-move rule in lab_README.md):
   Fidelity read: 2027-02-26. Edge read: 2027-11-30. They replace 2027-04-01 and 2028-01-03
   above.
+
+- 2026-11-30, later (amendment, operator decision: L3's reads count from its first paper fill; no
+  rule, arm, gate, metric, statistic or decision rule changes, and the frozen backtest read is
+  untouched). L3 rebalances quarterly (first regular-hours cycle of January, April, July and
+  October), so the 2026-12-01 paper start gives it no fill before 2027-01-04 (signal day
+  2026-12-31). Counting its three-month fidelity read and twelve-month edge read from 2026-12-01
+  would read one month of a quarterly book at the fidelity read. So L3's fidelity and edge reads
+  count from its first paper fill, 2027-01-04, which restores the registered dates:
+  Fidelity read: 2027-04-01. Edge read: 2028-01-03. They replace 2027-02-26 and 2027-11-30 in the
+  note above. What does not change: L3 is still eligible from 2026-12-01 (its eligibility record
+  and `PAPER_LAB_START_DATE` stand), its targets, its safety stops (they start at its first fill,
+  as for every sleeve) and every other group's dates. `execution/lab_registry.py` carries the
+  restored dates; `tests/test_lab_registry.py` pins them.

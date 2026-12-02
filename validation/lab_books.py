@@ -366,6 +366,23 @@ def _asof(series: Optional[pd.Series], day: pd.Timestamp, calendar: pd.DatetimeI
     return float(s.iloc[-1])
 
 
+def spy_below_year_ago(spy_close: pd.Series, day: pd.Timestamp, calendar: pd.DatetimeIndex,
+                       params: L1Params = L1Params()) -> bool:
+    """The crash filter's market leg: SPY's close on ``day`` below its close
+    ``crash_lookback`` sessions earlier (both known). False when either is
+    unknown. Only when this is True can VIX change the managed arm's
+    exposure; the live builder uses it to decide whether it must wait for
+    the signal day's own VIX print (``scripts/lab_sleeve_build.py``, lr019)."""
+    day = pd.Timestamp(day)
+    spy = pd.Series(spy_close, dtype=float).reindex(calendar).ffill()
+    if day not in spy.index:
+        return False
+    i = spy.index.get_loc(day)
+    now = spy.iloc[i]
+    then = spy.iloc[i - params.crash_lookback] if i >= params.crash_lookback else np.nan
+    return bool(np.isfinite(now) and np.isfinite(then) and now < then)
+
+
 def managed_exposure(
     book_returns: pd.Series,
     day: pd.Timestamp,
@@ -399,14 +416,7 @@ def managed_exposure(
     if vol is None or vol < _DEGENERATE_STD:
         return out
     exposure = min(params.max_exposure, params.vol_target / vol)
-    spy = pd.Series(spy_close, dtype=float).reindex(calendar).ffill()
-    if day in spy.index:
-        i = spy.index.get_loc(day)
-        now = spy.iloc[i]
-        then = spy.iloc[i - params.crash_lookback] if i >= params.crash_lookback else np.nan
-        market_down = bool(np.isfinite(now) and np.isfinite(then) and now < then)
-    else:
-        market_down = False
+    market_down = spy_below_year_ago(spy_close, day, calendar, params)
     vix_now = _asof(vix, day, calendar, params.vix_max_staleness)
     out["vix_known"] = vix_now is not None
     out["vix"] = vix_now
@@ -470,6 +480,7 @@ class BookResult:
         cagr = growth ** (1.0 / years) - 1.0 if years > 0 and growth > 0 else None
         vol = float(r.std(ddof=1) * math.sqrt(TRADING_DAYS_PER_YEAR)) if len(r) > 1 else None
         names = [len(v) for v in holdings.values()]
+        worst = worst_calendar_month(r)
         return {
             "name": self.name,
             "start": str(r.index[0].date()) if len(r) else None,
@@ -486,7 +497,24 @@ class BookResult:
             "mean_exposure": float(self.exposure.loc[r.index].mean()) if len(r) else None,
             "unfillable": int(self.unfillable),
             "cost_price_fallbacks": int(self.cost_price_fallbacks),
+            # Exploratory (L1's registered "worst month", lr045): the worst calendar
+            # month's compounded net return in the window (a partial first or last
+            # month counts as the days it has); None when there are no days.
+            "worst_month": worst[1] if worst else None,
+            "worst_month_period": worst[0] if worst else None,
         }
+
+
+def worst_calendar_month(returns: pd.Series) -> Optional[Tuple[str, float]]:
+    """``("YYYY-MM", compounded net return)`` of the worst calendar month of
+    daily ``returns`` (NaN days dropped), or None when there is none."""
+    r = pd.Series(returns, dtype=float).replace([np.inf, -np.inf], np.nan).dropna()
+    if r.empty:
+        return None
+    idx = pd.DatetimeIndex(r.index)
+    monthly = (1.0 + r).groupby([idx.year, idx.month]).prod() - 1.0
+    (y, m), v = min(monthly.items(), key=lambda kv: kv[1])
+    return f"{int(y):04d}-{int(m):02d}", float(v)
 
 
 #: Sessions an as-traded close may be carried forward to price a trade
