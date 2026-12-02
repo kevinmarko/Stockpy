@@ -119,6 +119,9 @@ def test_a_pass_freezes_coverage_then_the_read_then_the_window_and_guards(sched)
         assert (out / f"{ls.file_name(st)}_backtest.json").exists()
         assert (out / "l9_windows" / f"{ls.file_name(st)}.json").exists()
         assert (out / f"{ls.file_name(st)}_note.md").exists()
+    # br018: L4's note is written but no L9 window is built for it (its guard B never reads one).
+    assert (out / f"{ls.file_name('l4')}_note.md").exists()
+    assert not (out / "l9_windows" / f"{ls.file_name('l4')}.json").exists()
     # L1 has no coverage pass; the others froze theirs first, ending on the pinned end.
     assert not (out / "l1_momentum_coverage.json").exists()
     cov = json.loads((out / "l5_short_term_reversal_coverage.json").read_text())
@@ -349,6 +352,38 @@ def test_real_runner_end_to_end_for_l5(tmp_path):
     guards = lab_guards.guard_report(out)
     b = guards["groups"]["l5_short_term_reversal"]["lottery"]
     assert b["measurable"], b
+
+
+def test_l4_writes_its_guard_line_and_note_without_an_l9_window_run(sched):
+    """br018 (batch review 16): L4's guard B is its own random-rule block, never
+    L9's window, so its note is written without the L9 window run. Every other
+    group still needs the window."""
+    class WindowFails(FakeRunner):
+        def __call__(self, argv):
+            if _flag(argv, "--lottery-window-for"):
+                self.calls.append(list(argv))
+                print("boom")
+                return 1
+            return super().__call__(argv)
+
+    runner = WindowFails(sched["out"])
+    events = sched["make"](runner=runner).run_pass()
+    out = sched["out"]
+    l4 = ls.file_name("l4")
+    assert lab_guards.frozen_path(out, l4).exists()
+    assert sched["make"]().note_path("l4").exists()
+    assert not (out / "lab_studies" / "l9_windows" / f"{l4}.json").exists()
+    window_groups = [_flag(c, "--lottery-window-for") for c in runner.calls if "--lottery-window-for" in c]
+    assert l4 not in window_groups and window_groups        # the other groups still ask for it
+    for st in ("l1", "l5"):                                 # unchanged: no window, no note
+        assert not sched["make"]().note_path(st).exists()
+    assert [e for e in events if e.study == "l4" and e.kind == "guards"]
+
+
+def test_l4_dry_run_writes_no_note(sched):
+    s = sched["make"](dry_run=True)
+    s.finish_group("l4")
+    assert not s.note_path("l4").exists()
 
 
 def test_a_missing_l9_coverage_holds_every_group_read(sched):

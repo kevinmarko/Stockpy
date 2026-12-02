@@ -5230,6 +5230,9 @@ class AdvisoryOverlayStep(PipelineStep):
                         precomputed_garch=garch,
                         precomputed_forecast=forecast,
                         precomputed_forecast_is_fallback=forecast_is_fallback,
+                        # Deliberately not re-persisted: the first pass already stored this
+                        # symbol's forecast, anchored on the bar close it was computed from
+                        # (operator 2026-12-02, batch review 16 br002, closed by design).
                         persist_forecast=False,
                     )
                     if getattr(rec, "price_source", None) != "live_quote":

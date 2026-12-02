@@ -25,6 +25,12 @@ Design rules
       deployable = (cpcv_dsr is not None and cpcv_dsr > 0.95
                     and pbo is not None and pbo < 0.5)
   This mirrors the platform-wide PBO < 0.5 AND DSR > 0.95 rule in CLAUDE.md.
+- Deleting a repo-owned field (``notes``/``owner``/``materiality_tier``/``role``):
+  set it to ``null`` in the repo's ``ml/registry.yaml``.  ``load_registry``'s merge
+  then removes the key from the merged entry, so the machine-global copy cannot
+  resurrect it (operator rule 2026-12-02, batch review 16 br011).  A missing key
+  keeps the local value; metrics (e.g. ``cpcv_mean_oos_max_dd``) are never
+  tombstoned -- null is a real value for them.
 - Honest metrics only: if a metric could not be computed, pass ``None`` and the
   gate resolves to ``deployable = False`` (never fabricated).
 """
@@ -256,9 +262,21 @@ def load_registry(path: Optional[Path] = None) -> dict:
                 # options_meta_labeler note truncated in 2026-09 came back into
                 # ml/registry.yaml on the 2026-12-01 retrain although the repo had
                 # restored it (nightly 2026-12-01).
+                #
+                # Tombstone (operator, 2026-12-02, batch review 16 br011): a
+                # repo-owned field the repo sets to an explicit ``null`` is
+                # DELETED from the merged entry, so a note removed from the repo
+                # cannot come back from the machine-global copy (which then loses
+                # it on the self-sync below). A MISSING key keeps the old
+                # behavior (the local value survives). Only _REPO_OWNED_FIELDS
+                # use this rule: metrics such as cpcv_mean_oos_max_dd use null
+                # meaningfully and are never touched.
                 for doc_key in _REPO_OWNED_FIELDS:
                     if doc_key in base_spec:
-                        merged_entry[doc_key] = base_spec[doc_key]
+                        if base_spec[doc_key] is None:
+                            merged_entry.pop(doc_key, None)
+                        else:
+                            merged_entry[doc_key] = base_spec[doc_key]
                 merged_models[model_key] = merged_entry
 
     merged["models"] = merged_models
@@ -275,7 +293,11 @@ def load_registry(path: Optional[Path] = None) -> dict:
 
 #: Per-model fields owned by the git-tracked ``ml/registry.yaml`` (people write
 #: them; retrains never do). ``load_registry``'s merge takes them from the repo
-#: copy whenever it has them, whatever the trained dates say.
+#: copy whenever it has them, whatever the trained dates say. To DELETE one, the
+#: repo sets it to ``null``: the merge then drops the key from the merged entry
+#: (and so from the machine-global copy on its self-sync). A missing key is not a
+#: deletion. A deleted field stays absent from the file after the next retrain
+#: write-back (``update_model_metrics`` dumps the merged entry).
 _REPO_OWNED_FIELDS = ("notes", "owner", "materiality_tier", "role")
 
 

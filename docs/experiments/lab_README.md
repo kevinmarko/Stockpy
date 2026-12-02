@@ -960,3 +960,10 @@ on one bar series, with a re-score tool) once that lands.
   day, held it forever) while the backtest would have used the earlier print. Unchanged: the rest of
   the rule, L1's arms, the gate, the guards and the dates. Made while SPY is above its level a year
   earlier, so it changed no target so far. Detail: [l1_momentum.md](l1_momentum.md), note of 2026-12-02.
+
+- 2026-12-02 (operator decision from batch review 16, br018, L4 only; nothing above is edited; no
+  read, gate, guard, arm, date or result changes and no frozen read is re-run). The scheduler's
+  `finish_group` no longer runs L9's `--lottery-window-for` build for L4, so an L9 window failure
+  cannot suppress L4's guards line or draft note. L4's guard B is its own random-rule block
+  (`l4_random_rules_guard`) and never read the window; every other group is unchanged. Detail:
+  [l4_etf_trend.md](l4_etf_trend.md), note of 2026-12-02.

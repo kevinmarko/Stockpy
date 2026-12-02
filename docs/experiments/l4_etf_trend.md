@@ -311,3 +311,13 @@ Anything else. Run 12 more months with no change, read again.
   6. **Worst months, item 17** (review finding lr041): the window's final
      month counts as complete when the data's last day is that month's last
      NYSE session. The worst-months table also shows the unscaled 60/40.
+
+- 2026-12-02 (operator decision from batch review 16, br018; nothing above is edited). The nightly
+  scheduler no longer builds L9's per-group lottery window for L4: `scripts/lab_scheduler.py::finish_group`
+  skips `freeze_window` for L4 only, so an L9 window failure can no longer hold L4's guards line and
+  its draft dated note. Why: L4's guard B is its own 20 seeded random in/out rules on its own slots
+  (`scripts/lab_guards.py::l4_random_rules_guard`, second 2026-11-30 note, item 1); it never reads
+  L9's window (checked in `guard_report`: the L4 branch does not call `read_lottery_window`), so the
+  window was a dependency with no reader. No read, gate, guard, arm, date or result changes: the
+  frozen read, guard A (m = 8) and guard B are computed exactly as before, and every other group
+  still needs its L9 window before its note. A dry run still writes nothing for L4.
