@@ -4601,8 +4601,10 @@ export interface PaperSessionStatus {
  * `equity` values those positions at cost basis.
  */
 /** Which paper ledger a Paper Broker read is for (`?ledger=`): the main FMP paper account
- *  (default) or the separate paper-lab ledger (execution/paper_lab_ledger.py). */
-export type PaperLedger = "main" | "lab";
+ *  (default), the separate paper-lab ledger (execution/paper_lab_ledger.py) or the separate
+ *  paper-sleeves ledger (execution/paper_sleeves_ledger.py), where the forward-test, module and
+ *  rule-arm sleeves open new positions from PAPER_SLEEVES_LEDGER_SWITCH_DATE. */
+export type PaperLedger = "main" | "lab" | "sleeves";
 
 export interface PaperBrokerAccount {
   equity: number | null;
@@ -4620,6 +4622,14 @@ export interface PaperBrokerAccount {
   configured_starting_cash?: number | null;
   /** PAPER_LAB_ARM_CASH: notional each lab arm starts with. */
   arm_cash?: number | null;
+  // ---- Sleeves ledger only (`?ledger=sleeves`); configured_starting_cash above is shared. ----
+  /** PAPER_SLEEVES_LEDGER_SWITCH_DATE (YYYY-MM-DD); null when unset (the switch is dormant). */
+  switch_date?: string | null;
+  /** Whether sleeve entries now go to this ledger (date reached or marker recorded); null = unknown
+   *  (the switch marker could not be read). */
+  entries_moved?: boolean | null;
+  /** The recorded switch instant (UTC ISO) — the honest switch time; null before it. */
+  switched_at_utc?: string | null;
 }
 
 export interface PaperBrokerPosition {
@@ -4734,6 +4744,32 @@ export interface PaperPortfolioPosition {
   entry_ext_quote: PaperExtQuote | null;
   /** Set when the session lookup failed. */
   session_error?: string | null;
+  /** Which paper ledger holds this leg. "sleeves" legs sit on the separate paper-sleeves ledger:
+   *  their `pct_of_equity` is against THAT ledger's equity, they are not in `account`/`owners`/
+   *  `concentration`, and the main Buy/Sell ticket never acts on them. Absent on backends from
+   *  before the sleeves ledger existed, when every leg was on main. */
+  ledger?: PaperPortfolioLedger;
+}
+
+/** The ledgers the portfolio lists positions from (`pilots/paper_portfolio.py`). */
+export type PaperPortfolioLedger = "main" | "sleeves";
+
+/** One ledger's own totals (`pilots/paper_portfolio.py::_ledger_block`). `available: false` with a
+ *  `reason` when it could not be read or does not exist yet: then the numbers are not a real zero. */
+export interface PaperPortfolioLedgerBlock {
+  available: boolean;
+  reason: string | null;
+  equity: number | null;
+  cash: number | null;
+  long_value: number;
+  /** Negative for shorts. */
+  short_value: number;
+  gross_exposure: number;
+  net_exposure: number;
+  gross_pct: number | null;
+  net_pct: number | null;
+  positions: number;
+  unpriced_positions: number;
 }
 
 export interface PaperPortfolioOwner {
@@ -4779,7 +4815,11 @@ export interface PaperPortfolioResponse {
   unrealized_pl: number | null;
   /** Positions with no current mark (excluded from P&L sums, counted here). */
   unpriced_positions: number;
+  /** Every ledger's open legs, each tagged `ledger`. Everything ELSE in this response (account,
+   *  unrealized_pl, owners, movers, concentration, realized) is the MAIN account only. */
   positions: PaperPortfolioPosition[];
+  /** Each ledger's own totals; null on the fallback shape (and absent on older backends). */
+  ledgers?: Record<PaperPortfolioLedger, PaperPortfolioLedgerBlock> | null;
   /** One row per owner kind present, main_pipeline first. */
   owners: PaperPortfolioOwner[];
   /** Top 5 by unrealized $ (positive only) / bottom 5 (negative only). */
@@ -6330,7 +6370,10 @@ export type KnownExperimentFamily =
 /** Open on purpose: a family the backend adds later still typechecks and renders (under its
  *  `families` label, or its id), so the UI never needs a new list entry. */
 export type ExperimentFamily = KnownExperimentFamily | (string & {});
-export type ExperimentLedger = "main" | "lab" | "shadow" | (string & {});
+/** A row's ledger. Paper sleeves after the paper-sleeves switch are "sleeves" (new trades there)
+ *  or "main+sleeves" (legacy positions still winding down on main): a "+"-joined row belongs to
+ *  each ledger it names (`experimentRowOnLedger`). */
+export type ExperimentLedger = "main" | "lab" | "shadow" | "sleeves" | "main+sleeves" | (string & {});
 /** `pilots/experiments.py::FAMILY_META` in display order, plus any family a row carries. */
 export interface ExperimentFamilyMeta {
   id: ExperimentFamily;
@@ -6395,6 +6438,9 @@ export interface ExperimentRow {
   /** M1's frozen verdict (PASS | NOT_DETECTED | UNDERPOWERED); null before the freeze. */
   m1_verdict?: string | null;
   m1_verdict_reason?: string | null;
+  /** Sleeves with rows on the paper-sleeves ledger only: positions still open on MAIN (legacy, winding
+   *  down there); null when unreadable. Absent otherwise. */
+  legacy_open_on_main?: number | null;
 }
 
 export interface ExperimentSourceStatus {
@@ -6409,6 +6455,12 @@ export interface ExperimentLedgerStatus {
   started?: boolean | null;
   start_date?: string | null;
   arm_cash?: number | null;
+  /** Sleeves ledger only: PAPER_SLEEVES_LEDGER_SWITCH_DATE (null when unset). */
+  switch_date?: string | null;
+  /** Sleeves ledger only: whether the switch marker is recorded; null = unknown. */
+  switched?: boolean | null;
+  /** Sleeves ledger only: the recorded switch instant (the honest switch time). */
+  switched_at_utc?: string | null;
 }
 
 export interface ExperimentsSnapshot {

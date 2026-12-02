@@ -12,6 +12,14 @@
  * backend's reason when it gives one), never 0. An unpriced position shows
  * "unpriced" and sorts last in the numeric sorts. A merged row's value / P&L is
  * null when any of its legs is unpriced -- a partial sum would look real.
+ *
+ * MAIN LEDGER ONLY. From the paper-sleeves switch `portfolio.positions` also holds
+ * the separate paper-sleeves ledger's legs (`ledger: "sleeves"`). They are left out
+ * of this list on purpose: their weights are against a different account's equity,
+ * the owner chips / "All" count / merge-by-symbol would add two accounts together,
+ * the detail route reads only the main ledger, and Buy/Sell here trades the MAIN
+ * account -- so a sleeves leg must never be selectable here. They are counted in a
+ * notice that links to the read-only Sleeves ledger view instead.
  */
 import { Fragment, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { CartesianGrid, Line, LineChart, ReferenceLine, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
@@ -50,6 +58,13 @@ export interface PositionWorkbenchProps {
   selectedSymbol: string | null;
   onSelect: (symbol: string | null) => void;
   onTrade?: (symbol: string, side: "buy" | "sell") => void;
+  /** Opens the read-only Sleeves ledger view (the notice's link); omitted = text only. */
+  onShowSleevesLedger?: () => void;
+}
+
+/** A leg on the main ledger (a leg from a backend older than the sleeves ledger has no tag: main). */
+export function isMainLedgerLeg(p: Pick<PaperPortfolioPosition, "ledger">): boolean {
+  return (p.ledger ?? "main") === "main";
 }
 
 // ---- formatting helpers (null -> "unavailable", never a dash or 0) ----------
@@ -98,8 +113,10 @@ interface ListRow {
   unpriced: boolean;
 }
 
-function legKey(p: PaperPortfolioPosition): string {
-  return `${p.symbol}::${p.strategy_id ?? "untagged"}`;
+/** Unique per leg: the same (symbol, strategy_id) can be open on two ledgers at once (a legacy
+ *  main leg winding down while the sleeve trades the sleeves ledger). */
+export function legKey(p: Pick<PaperPortfolioPosition, "symbol" | "strategy_id" | "ledger">): string {
+  return `${p.ledger ?? "main"}::${p.symbol}::${p.strategy_id ?? "untagged"}`;
 }
 
 function rowFromLeg(p: PaperPortfolioPosition): ListRow {
@@ -247,21 +264,58 @@ function Scroll({ children }: { children: ReactNode }) {
 
 // ---- list pane ----------------------------------------------------------------
 
+/** Where the sleeves ledger's legs went: counted (or its unreadable reason), never silently dropped. */
+function SleevesLedgerNotice({ portfolio, onShow }: { portfolio: PaperPortfolioResponse; onShow?: () => void }) {
+  const n = portfolio.positions.filter((p) => !isMainLedgerLeg(p)).length;
+  const block = portfolio.ledgers?.sleeves;
+  const unreadable = block != null && !block.available && n === 0;
+  // "not created yet" before the switch is the normal state: nothing to point at.
+  if (n === 0 && (!unreadable || /not created yet/i.test(block?.reason ?? ""))) return null;
+  const link = onShow ? (
+    <button
+      type="button"
+      onClick={onShow}
+      style={{ background: "none", border: "none", padding: 0, color: theme.accent, cursor: "pointer", font: "inherit" }}
+    >
+      Sleeves ledger
+    </button>
+  ) : (
+    "Sleeves ledger"
+  );
+  return (
+    <div data-testid="sleeves-ledger-notice" style={{ ...muted, lineHeight: 1.4 }}>
+      {unreadable ? (
+        <span style={{ color: theme.caution }}>
+          Paper-sleeves ledger unavailable: {block?.reason ?? "no reason given"}. Its positions are not shown.
+        </span>
+      ) : (
+        <>
+          {n} {n === 1 ? "position" : "positions"} on the separate paper-sleeves ledger {n === 1 ? "is" : "are"} not
+          listed here (its own cash; not traded from here): see {link}.
+        </>
+      )}
+    </div>
+  );
+}
+
 function PositionList({
   portfolio,
   ownerFilter,
   onOwnerFilter,
   selectedSymbol,
   onSelect,
+  onShowSleevesLedger,
 }: Omit<PositionWorkbenchProps, "onTrade">) {
   const [query, setQuery] = useState("");
   const [merge, setMerge] = useState(false);
   const [sort, setSort] = useState<SortKey>("value");
+  // account.equity is the MAIN account's: only main legs may be weighted or merged against it.
   const equity = portfolio.account?.equity ?? null;
+  const mainLegs = useMemo(() => portfolio.positions.filter(isMainLedgerLeg), [portfolio.positions]);
 
   const rows = useMemo(() => {
     const q = query.trim().toUpperCase();
-    const legs = portfolio.positions.filter(
+    const legs = mainLegs.filter(
       (p) => (ownerFilter == null || p.owner_kind === ownerFilter) && (q === "" || p.symbol.toUpperCase().includes(q))
     );
     let built: ListRow[];
@@ -277,9 +331,9 @@ function PositionList({
       built = legs.map(rowFromLeg);
     }
     return sortRows(built, sort);
-  }, [portfolio.positions, ownerFilter, query, merge, sort, equity]);
+  }, [mainLegs, ownerFilter, query, merge, sort, equity]);
 
-  const hasPositions = portfolio.positions.length > 0;
+  const hasPositions = mainLegs.length > 0;
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: "var(--s-2)", minWidth: 0 }}>
@@ -294,7 +348,7 @@ function PositionList({
       <div role="group" aria-label="Filter by owner" style={{ display: "flex", flexWrap: "wrap", gap: "var(--s-1)" }}>
         <FilterChip
           label="All"
-          count={portfolio.positions.length}
+          count={mainLegs.length}
           pressed={ownerFilter == null}
           onClick={() => onOwnerFilter(null)}
         />
@@ -325,8 +379,10 @@ function PositionList({
         </div>
       </div>
 
+      <SleevesLedgerNotice portfolio={portfolio} onShow={onShowSleevesLedger} />
+
       {!hasPositions ? (
-        <div style={muted}>No open paper positions.</div>
+        <div style={muted}>No open paper positions on the main account.</div>
       ) : rows.length === 0 ? (
         <div style={muted}>No positions match these filters.</div>
       ) : (
@@ -649,6 +705,7 @@ export function PositionWorkbench({
   selectedSymbol,
   onSelect,
   onTrade,
+  onShowSleevesLedger,
 }: PositionWorkbenchProps) {
   const wide = useMediaQuery("(min-width: 1100px)");
   // Stacked (narrow) layout: the detail sits below the whole list, so a tap on a row
@@ -683,6 +740,7 @@ export function PositionWorkbench({
           onOwnerFilter={onOwnerFilter}
           selectedSymbol={selectedSymbol}
           onSelect={selectAndReveal}
+          onShowSleevesLedger={onShowSleevesLedger}
         />
       </div>
       <div
