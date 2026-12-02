@@ -390,3 +390,26 @@ Anything else. Run 12 more months with no change, read again.
      year, which shrinks the ranked universe. **Pass** otherwise; a check with no cross-check in
      either period is "unmeasurable", never a pass. These numbers are
      `validation/lab_value.py::PIT_*`, pinned by a test, and are not tuned after the run.
+
+- 2026-12-02 (operator decision: the point-in-time check now gates L8's freeze; written before
+  the check was run, before any return of this group was computed and before the read froze).
+  The 2026-11-30 note above made the check a manual pre-merge run whose verdict was only printed.
+  It is replaced by this: the nightly freeze itself enforces it, so FMP's market values are
+  pulled once, by the scheduler, and no run on the operator's Mac is needed.
+  1. **The gate.** `scripts/lab_backtest.py --study l8 --freeze` computes `pit_verdict` from the
+     frozen inputs (the same cross-check rows the read records in `pit_check`) before any book,
+     return or gate, and refuses (nothing written) unless the verdict is `pass` or
+     `bring_to_operator`. `abort`, `unmeasurable`, a missing check or any other verdict refuses
+     (fail closed). `bring_to_operator` (only a coverage flag, item C) still freezes, as the
+     2026-11-30 note says it is not an abort; the read carries it in `pit_check`.
+  2. **Retry rule.** `unmeasurable` or a missing check (for example a fetch gap) exits 3, the same
+     refusal as a failed member fetch (decision 4(a)): the scheduler logs `"<group> freeze
+     refused"`, pushes an error and retries on the next pass. `abort` exits 4: it is a property of
+     FMP's data, so the scheduler records it once (a write-once `.pit_abort_<group>` marker, one
+     `"<group> freeze refused (pit abort)"` guard-log line, one error push) and later passes skip
+     the group without re-fetching. The operator reviews it; removing the marker is the only
+     retry. No `"<group> frozen"` line is written, so no read date is set.
+  3. **Unchanged.** The thresholds (`PIT_*`: 2 times, the 0.02 floor, 5%, 10%, 2010 to 2014
+     against 2021 on), the share-class screen and its 1.25 band, the universe, the E/P screen and
+     bands, the books, the gate (rule 4), the registered dates and the dates-move rule, the
+     controls and every other rule above.

@@ -32,11 +32,10 @@
 See the commit message / report: targeted tests and `scripts/local_ci.py --profile quick`.
 
 ## How to run on the Mac
-Do **not** run the L7 or L8 read (with or without `--freeze`) before it freezes: that computes the
-group's returns before the pre-registered read, and with the scheduler's cache paths it would also
-write into the scheduler's cache. The nightly scheduler freezes both reads on its first pass after
-merge. The only pre-merge run is L8's point-in-time check (`--coverage-only`, no return computed)
-on copies of the caches in an isolated folder; the exact command is in the PR body.
+Nothing is run on the Mac before merge (operator, 2026-12-02). Do **not** run the L7 or L8 read
+(with or without `--freeze`) before it freezes: that computes the group's returns before the
+pre-registered read. The nightly scheduler freezes both reads on its first pass after merge, and
+L8's freeze enforces the point-in-time check itself (below).
 
 ## Follow-up, 2026-11-30 (later): operator decisions 3 and 4, review fixes
 - **Start (decision 3).** `execution/lab_registry.py`: L7 and L8 carry `START_AFTER_FREEZE_RULE`
@@ -64,3 +63,16 @@ on copies of the caches in an isolated folder; the exact command is in the PR bo
   `lab-live-review-fixes`, which owns the scheduler's ET dates.
 - **Webapp.** `webapp/src/api/mock.ts`: L7/L8 scoreboard rows have no read date until decided
   (honest fixture); no type change.
+
+## Follow-up, 2026-12-02: the PIT check gates L8's freeze (operator decision)
+- `scripts/lab_backtest.py::_refuse_freeze_pit`: `--study l8 --freeze` computes `pit_verdict`
+  (via `run_l8_coverage`, before any book or gate) and refuses, writing nothing, unless it is
+  `pass` or `bring_to_operator`. `unmeasurable`, missing or unknown exits `FREEZE_REFUSED_EXIT`
+  (3, retried next pass); `abort` exits `PIT_ABORT_EXIT` (4).
+- `scripts/lab_scheduler.py::log_pit_abort`: an abort writes the `.pit_abort_<file>` marker, one
+  `"<file> freeze refused (pit abort)"` guards-log line and one push; later passes skip the group
+  (no re-fetch). Removing the marker is the retry.
+- Thresholds (`PIT_*`) unchanged. Tests: `tests/test_lab_backtest_l7_l8_books.py` (abort,
+  unmeasurable, real-check-unmeasurable, missing, pass, dry-run/L7 untouched) and
+  `tests/test_lab_scheduler.py` (abort recorded once and not retried; unmeasurable retried).
+- Docs: dated 2026-12-02 notes appended to `docs/experiments/l8_value.md` and `lab_README.md`.

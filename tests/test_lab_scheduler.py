@@ -220,6 +220,74 @@ def test_a_refused_freeze_logs_a_refusal_line_never_frozen_and_is_retried(sched)
     assert le.read_date(out, "l7_earnings_drift")[0] == date(2026, 12, 1)
 
 
+def _l8_refusing_runner(out, code, pit):
+    from scripts import lab_backtest as bt
+
+    class Runner(FakeRunner):
+        refuse = True
+
+        def __call__(self, argv):
+            if self.refuse and _flag(argv, "--study") == "l8" and "--freeze" in argv:
+                self.calls.append(list(argv))
+                print(json.dumps({"study": "l8_value", "freeze_refused": True, "pit_check": pit}))
+                return code
+            return super().__call__(argv)
+
+    return Runner(out), bt
+
+
+def _l8_freeze_calls(runner):
+    return [c for c in runner.calls if _flag(c, "--study") == "l8" and "--freeze" in c]
+
+
+def test_a_pit_abort_is_recorded_once_pushed_once_and_not_retried(sched):
+    # Operator decision, 2026-12-02: an L8 PIT abort is FMP's data, so the nightly pass records it
+    # once and stops re-fetching (the operator removes the marker to retry); nothing is frozen.
+    from execution import lab_eligibility as le
+    from scripts import lab_backtest as bt
+
+    pit = {"verdict": "abort", "reasons": ["B: 2012 mismatch rate 9.00% > 5%"]}
+    runner, _ = _l8_refusing_runner(sched["out"], bt.PIT_ABORT_EXIT, pit)
+    events = sched["make"](runner=runner).run_pass()
+    out = sched["out"]
+    assert not lab_guards.frozen_path(out, "l8_value").exists()
+    lines = [json.loads(x) for x in (out / "lab_studies" / ls.LOG_FILE).read_text().splitlines()]
+    aborted = [x for x in lines if x["trigger"] == "l8_value freeze refused (pit abort)"]
+    assert len(aborted) == 1 and aborted[0]["reasons"] == pit["reasons"]
+    assert not [x for x in lines if x["trigger"] == "l8_value frozen"]
+    assert le.read_date(out, "l8_value") == (None, None)
+    err = [e for e in events if e.study == "l8" and e.kind == "error"]
+    assert err and err[0].push and "point-in-time" in err[0].detail and "2012 mismatch rate" in err[0].detail
+    assert (out / "lab_studies" / ".pit_abort_l8_value").exists()
+    pushes = len(sched["pushes"])
+    # Next pass: no L8 freeze run (no re-fetch), no new log line, no new push.
+    runner.refuse = False
+    n = len(_l8_freeze_calls(runner))
+    again = sched["make"](runner=runner, now_utc=NOW + timedelta(days=1)).run_pass()
+    assert len(_l8_freeze_calls(runner)) == n
+    assert not lab_guards.frozen_path(out, "l8_value").exists()
+    lines = [json.loads(x) for x in (out / "lab_studies" / ls.LOG_FILE).read_text().splitlines()]
+    assert len([x for x in lines if x["trigger"] == "l8_value freeze refused (pit abort)"]) == 1
+    assert not [e for e in again if e.study == "l8" and e.kind == "error"]
+    assert len([p for p in sched["pushes"] if "L8" in p[0]]) == len([p for p in sched["pushes"][:pushes] if "L8" in p[0]])
+
+
+def test_an_unmeasurable_pit_refusal_is_retried_next_pass(sched):
+    from scripts import lab_backtest as bt
+
+    pit = {"verdict": "unmeasurable", "reasons": ["no market-value cross-check in 2010-2014"]}
+    runner, _ = _l8_refusing_runner(sched["out"], bt.FREEZE_REFUSED_EXIT, pit)
+    sched["make"](runner=runner).run_pass()
+    out = sched["out"]
+    assert not lab_guards.frozen_path(out, "l8_value").exists()
+    assert not (out / "lab_studies" / ".pit_abort_l8_value").exists()
+    n = len(_l8_freeze_calls(runner))
+    runner.refuse = False
+    sched["make"](runner=runner, now_utc=NOW + timedelta(days=1)).run_pass()
+    assert len(_l8_freeze_calls(runner)) == n + 1
+    assert lab_guards.frozen_path(out, "l8_value").exists()
+
+
 def test_a_second_pass_reruns_and_pushes_nothing(sched, monkeypatch):
     # About the read stage only: a start of 2026-12-01 would legitimately let the sleeve stage decide
     # the groups (and push "sleeves decided") on this second pass, so keep the start out of reach.

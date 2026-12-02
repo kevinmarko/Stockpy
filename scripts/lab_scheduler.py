@@ -363,6 +363,9 @@ class Scheduler:
             return False
         code, rep, _ = self.run(argv)
         if not self.read_path(study).exists():
+            if code == bt.PIT_ABORT_EXIT:
+                self.log_pit_abort(study, rep or {})
+                return False
             if code == bt.FREEZE_REFUSED_EXIT:
                 self.log_freeze_refused(study, rep or {})
                 return False
@@ -378,6 +381,31 @@ class Scheduler:
         except Exception as exc:  # noqa: BLE001 -- finish_group logs it again if this failed
             logger.error("%s: guard log line at freeze failed: %s", study, exc, exc_info=True)
         return True
+
+    def pit_abort_marker(self, study: str) -> Path:
+        return self.studies_dir / f".pit_abort_{file_name(study)}"
+
+    def log_pit_abort(self, study: str, rep: Dict[str, Any]) -> None:
+        """Operator decision, 2026-12-02: L8's point-in-time check aborted, so the
+        read is refused (nothing written). An abort is FMP's data, not a transient
+        gap, so it is recorded once (write-once marker, one guards-log line
+        ``"<file> freeze refused (pit abort)"``, one error push) and later passes
+        skip the group without re-fetching, until the operator removes the marker."""
+        pit = rep.get("pit_check") if isinstance(rep.get("pit_check"), dict) else {}
+        reasons = [str(r) for r in (pit.get("reasons") or [])]
+        first = False
+        if not self.dry_run:
+            first = write_once(self.pit_abort_marker(study), json.dumps(
+                {"at": self.now_utc.isoformat(), "verdict": "abort", "reasons": reasons}, sort_keys=True))
+            if first:
+                with open(self.studies_dir / LOG_FILE, "a", encoding="utf-8") as fh:
+                    fh.write(json.dumps({"at": self.now_utc.isoformat(),
+                                         "trigger": f"{file_name(study)} freeze refused (pit abort)",
+                                         "reasons": reasons}, sort_keys=True) + "\n")
+        self.emit(Event(study, "error", push=first, detail=(
+            "freeze refused: the point-in-time check of FMP's market values aborted "
+            f"({'; '.join(reasons) or 'no reason recorded'}); nothing frozen. Not retried automatically: "
+            "bring to the operator")))
 
     def log_freeze_refused(self, study: str, rep: Dict[str, Any]) -> None:
         """Operator decision 4(a), 2026-11-30: ``lab_backtest`` refused to freeze
@@ -502,6 +530,10 @@ class Scheduler:
                     continue
                 if study in bt.COVERAGE_ONLY_STUDIES:
                     self.emit(Event(study, "waiting", "return books not built yet (lab plan PR 4)", push=False))
+                    continue
+                if self.pit_abort_marker(study).exists():
+                    self.emit(Event(study, "waiting", "freeze refused by the point-in-time check; "
+                                    "with the operator", push=False))
                     continue
                 if guard_start is None:
                     # A read frozen without guard B's window could never pass it.

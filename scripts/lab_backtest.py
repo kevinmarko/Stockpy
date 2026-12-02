@@ -274,6 +274,13 @@ MarketCapFetcher = Callable[[str, str, str], Optional[List[Dict[str, Any]]]]
 #: fetch failed (operator decision 4(a), 2026-11-30): nothing is written, no
 #: return is computed, and the scheduler retries on its next pass.
 FREEZE_REFUSED_EXIT = 3
+#: Exit code of an L8 ``--freeze`` refused because the point-in-time check of
+#: FMP's market values (``lab_value.pit_verdict``) came out ``abort`` (operator
+#: decision, 2026-12-02). Nothing is written and no return or gate is computed.
+#: An abort is a property of FMP's data, not a transient gap, so the scheduler
+#: records it once and stops re-fetching; an ``unmeasurable`` or missing check
+#: exits with ``FREEZE_REFUSED_EXIT`` and is retried like a failed fetch.
+PIT_ABORT_EXIT = 4
 #: Studies whose read needs per-member vendor fetches (``report["fetch"]``
 #: keys). Their ``--freeze`` is also refused with ``--no-gate`` or a
 #: non-registered ``--start`` (review lr011; the reads of L1, L3, L5, L6 and L9
@@ -1856,6 +1863,33 @@ def _refuse_freeze(study: str, fetch_block: Mapping[str, Mapping[str, Any]], as_
     return True
 
 
+def _refuse_freeze_pit(study: str, pit: Any, as_json: bool) -> Optional[int]:
+    """Operator decision, 2026-12-02: L8's read is never frozen unless its
+    point-in-time check passed (or only flagged coverage for the operator, which
+    the read records in ``pit_check``). ``abort`` -> ``PIT_ABORT_EXIT``;
+    ``unmeasurable``, a missing check or any unknown verdict -> ``FREEZE_REFUSED_EXIT``
+    (fail closed); otherwise None (freeze may go ahead). Thresholds are the
+    registered ``lab_value.PIT_*``, unchanged."""
+    pit_d = pit if isinstance(pit, Mapping) else {}
+    verdict = pit_d.get("verdict")
+    if verdict in ("pass", "bring_to_operator"):
+        return None
+    reasons = [str(r) for r in (pit_d.get("reasons") or [])]
+    if verdict == "abort":
+        code, why, tail = PIT_ABORT_EXIT, "point-in-time check aborted", "not retried automatically"
+    else:
+        code, why, tail = FREEZE_REFUSED_EXIT, "point-in-time check unavailable", "retried on the next run"
+        verdict = verdict if isinstance(verdict, str) else "missing"
+    detail = f"verdict {verdict}" + (": " + "; ".join(reasons) if reasons else "")
+    if as_json:
+        print(json.dumps(_jsonable({"study": STUDY_FILES[study], "freeze_refused": True, "reason": why,
+                                    "pit_check": {"verdict": verdict, "reasons": reasons}}),
+                         indent=2, sort_keys=True))
+    print(f"--freeze refused for {STUDY_FILES[study]}: {why} ({detail}). Nothing written, no return or gate "
+          f"computed; {tail}.", file=sys.stderr)
+    return code
+
+
 def write_mv_table(report: Mapping[str, Any], path: Path) -> None:
     """The L8 market-value cross-check by year as CSV, plus the verdict line."""
     import csv
@@ -2063,6 +2097,15 @@ def main(argv: Optional[Sequence[str]] = None, *, fetch: Optional[BarsFetcher] =
             if args.freeze and _refuse_freeze(args.study, fetch_block, args.json):
                 return FREEZE_REFUSED_EXIT
             sectors = sector_of if sector_of is not None else default_sector_map()
+            if args.freeze:
+                # 2026-12-02: the PIT check gates the freeze, before any book or gate is computed.
+                pit_code = _refuse_freeze_pit(
+                    args.study,
+                    run_l8_coverage(data, u, facts, sectors, peer_groups_fn=peer_groups_fn,
+                                    market_caps=mcaps).get("pit_check"),
+                    args.json)
+                if pit_code is not None:
+                    return pit_code
             if args.coverage_only:
                 report = run_l8_coverage(data, u, facts, sectors, peer_groups_fn=peer_groups_fn,
                                          market_caps=mcaps)

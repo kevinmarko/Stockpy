@@ -6,6 +6,7 @@ A frozen read must be decidable by execution/lab_eligibility.py."""
 from __future__ import annotations
 
 import json
+from unittest import mock
 
 import pandas as pd
 import pytest
@@ -96,9 +97,12 @@ def test_a_frozen_read_is_decidable_by_lab_eligibility(env, capsys, study, arms)
     # A frozen read uses the registered 10,000 draws (no --n-draws).
     argv = ["--study", study, "--end", "2018-06-30", "--db", str(env["db"]), "--exclude-file",
             str(env["exclude"]), "--output-dir", str(env["out"]), "--freeze", "--json"]
-    code = bt.main(argv, fetch=env["fetch"], harness_cls=FakeHarness, events_fetch=DriftEvents(),
-                   value_facts_fetch=FakeValueFacts(), mcap_fetch=FakeMcaps(env["fetch"], NAMES),
-                   sector_of=_sectors(), peer_groups_fn=_groups)
+    # The synthetic bars start in 2015, so L8's real PIT check is unmeasurable (refused, see the
+    # 2026-12-02 tests below); this test is about the frozen read, so it sees a pass.
+    with mock.patch.object(bt.lab_value, "pit_verdict", lambda rows: {"verdict": "pass", "reasons": []}):
+        code = bt.main(argv, fetch=env["fetch"], harness_cls=FakeHarness, events_fetch=DriftEvents(),
+                       value_facts_fetch=FakeValueFacts(), mcap_fetch=FakeMcaps(env["fetch"], NAMES),
+                       sector_of=_sectors(), peer_groups_fn=_groups)
     capsys.readouterr()
     assert code == 2
     group = bt.STUDY_FILES[study]
@@ -145,12 +149,22 @@ def _freeze_argv(env, study, *extra):  # noqa: F811
             str(env["exclude"]), "--output-dir", str(env["out"]), "--freeze", "--json", *extra]
 
 
-def _freeze(env, study, *extra, **kw):  # noqa: F811
+PIT_PASS = {"verdict": "pass", "reasons": []}
+
+
+def _freeze(env, study, *extra, pit=PIT_PASS, **kw):  # noqa: F811
+    """``pit``: the L8 point-in-time verdict the freeze sees. The synthetic bars start in
+    2015, so the real check is "unmeasurable" here; a freeze test that is not about the
+    check stubs a pass. ``pit=None`` runs the real ``lab_value.pit_verdict``."""
     kw.setdefault("events_fetch", DriftEvents())
     kw.setdefault("value_facts_fetch", FakeValueFacts())
     kw.setdefault("mcap_fetch", FakeMcaps(env["fetch"], NAMES))
-    return bt.main(_freeze_argv(env, study, *extra), fetch=env["fetch"], harness_cls=FakeHarness,
-                   sector_of=_sectors(), peer_groups_fn=_groups, **kw)
+    run = lambda: bt.main(_freeze_argv(env, study, *extra), fetch=env["fetch"], harness_cls=FakeHarness,  # noqa: E731
+                          sector_of=_sectors(), peer_groups_fn=_groups, **kw)
+    if pit is None:
+        return run()
+    with mock.patch.object(bt.lab_value, "pit_verdict", lambda rows: dict(pit)):
+        return run()
 
 
 @pytest.mark.parametrize("study, kw", [
@@ -264,3 +278,65 @@ def test_edgar_value_facts_tell_a_failure_from_no_facts(monkeypatch):
     assert bt.edgar_fetch_value_facts("AAA") is None
     monkeypatch.setattr(ef, "_cik_cache", {})
     assert bt.edgar_fetch_value_facts("AAA") is None            # the ticker map did not load
+
+
+# ---------------------------------------------------------------------------
+# Operator decision of 2026-12-02: L8's point-in-time check gates the freeze.
+# abort -> exit PIT_ABORT_EXIT; unmeasurable or missing -> exit FREEZE_REFUSED_EXIT;
+# nothing written, no return or gate computed in any refusal.
+# ---------------------------------------------------------------------------
+
+def _assert_pit_refusal(env, capsys, code, want_code, verdict):  # noqa: F811
+    out = capsys.readouterr()
+    assert code == want_code
+    assert not le.frozen_read_path(env["out"], "l8_value").exists()
+    assert FakeHarness.instances == []          # no return and no gate was computed
+    refused = json.loads(out.out)
+    assert refused["freeze_refused"] is True and refused["pit_check"]["verdict"] == verdict
+    assert "refused" in out.err and verdict in out.err
+    return refused
+
+
+def test_an_l8_freeze_is_refused_on_a_pit_abort_with_its_reasons(env, capsys):  # noqa: F811
+    FakeHarness.instances.clear()
+    abort = {"verdict": "abort", "reasons": ["A: early median |ln| 0.2000 > 2 x late 0.0300"]}
+    code = _freeze(env, "l8", pit=abort)
+    refused = _assert_pit_refusal(env, capsys, code, bt.PIT_ABORT_EXIT, "abort")
+    assert refused["pit_check"]["reasons"] == abort["reasons"]
+    # A distinct exit code, so the scheduler records it once instead of retrying.
+    assert bt.PIT_ABORT_EXIT != bt.FREEZE_REFUSED_EXIT
+
+
+def test_an_l8_freeze_is_refused_when_the_pit_check_is_unmeasurable(env, capsys):  # noqa: F811
+    FakeHarness.instances.clear()
+    code = _freeze(env, "l8", pit={"verdict": "unmeasurable", "reasons": ["no market-value cross-check in 2010-2014"]})
+    _assert_pit_refusal(env, capsys, code, bt.FREEZE_REFUSED_EXIT, "unmeasurable")
+
+
+def test_the_real_pit_check_on_short_synthetic_history_is_unmeasurable_and_refuses(env, capsys):  # noqa: F811
+    FakeHarness.instances.clear()
+    code = _freeze(env, "l8", pit=None)
+    _assert_pit_refusal(env, capsys, code, bt.FREEZE_REFUSED_EXIT, "unmeasurable")
+
+
+def test_an_l8_freeze_is_refused_when_the_pit_check_is_missing(env, capsys):  # noqa: F811
+    FakeHarness.instances.clear()
+    code = _freeze(env, "l8", pit={})           # the read would carry no verdict at all
+    _assert_pit_refusal(env, capsys, code, bt.FREEZE_REFUSED_EXIT, "missing")
+    assert bt._refuse_freeze_pit("l8", None, False) == bt.FREEZE_REFUSED_EXIT
+    assert bt._refuse_freeze_pit("l8", {"verdict": "something_new"}, False) == bt.FREEZE_REFUSED_EXIT
+
+
+@pytest.mark.parametrize("verdict", ["pass", "bring_to_operator"])
+def test_an_l8_freeze_goes_ahead_on_a_pit_pass(env, capsys, verdict):  # noqa: F811
+    code = _freeze(env, "l8", pit={"verdict": verdict, "reasons": []})
+    capsys.readouterr()
+    assert code == 2 and le.frozen_read_path(env["out"], "l8_value").exists()
+
+
+def test_the_pit_gate_does_not_touch_a_dry_run_or_l7(env, capsys):  # noqa: F811
+    # A dry run (no --freeze) of L8 still prints its read when the check aborts; L7 has no PIT check.
+    with mock.patch.object(bt.lab_value, "pit_verdict", lambda rows: {"verdict": "abort", "reasons": ["B: x"]}):
+        code, rep = _read(env, capsys, "l8")
+    assert code == 2 and rep["pit_check"]["verdict"] == "abort" and "primary_read" in rep
+    assert _freeze(env, "l7", pit={"verdict": "abort", "reasons": []}) == 2

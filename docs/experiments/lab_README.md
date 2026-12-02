@@ -821,3 +821,13 @@ on one bar series, with a re-score tool) once that lands.
   4. **L7 exploratory bounded-split d_t** (decision 4(c)), never gating; **L7 estimate snapshots
      from merge** (decision 4(d)), not from L7's paper start.
 
+- 2026-12-02 (operator decision: L8's point-in-time check gates the freeze; no rule, arm, gate or
+  date of any group changes). A frozen read is write-once and can never be redone, so the
+  2026-11-30 note's pre-merge Mac run of the check is replaced by enforcement inside the nightly
+  freeze: `scripts/lab_backtest.py --study l8 --freeze` refuses, writing nothing, when the
+  registered `pit_verdict` is `abort`, `unmeasurable` or missing (`pass` and `bring_to_operator`
+  freeze). The thresholds are unchanged. `unmeasurable` or missing is retried next pass like a
+  failed fetch (exit 3); `abort` (exit 4) is logged once as `"l8_value freeze refused (pit
+  abort)"` with one push and not retried until the operator removes
+  `lab_studies/.pit_abort_l8_value`. L8's universe, screen, gate and the dates rules are unchanged.
+  Detail: `l8_value.md`, note of the same date.
