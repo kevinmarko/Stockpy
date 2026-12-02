@@ -8,12 +8,9 @@ A repo-owned field (`notes`, `owner`, `materiality_tier`, `role`) the repo sets 
 entry; a missing key keeps today's behavior; non-repo-owned nulls are untouched. `update_model_metrics` and
 `_dump_registry` write the merged entry back, so the key simply disappears from the file (no crash, no resurrection).
 
-## br016 stale-bar streak alert (`scripts/lab_sleeve_build.py::load_family`)
-The hold is unchanged. State design: no existing append-only record carries the stale-hold reason, so a small JSON
-file `lab_sleeves/stale_holds/<family>.json` ({count, first_end, last_end, pushed, stale}) is replaced atomically.
-One count per pinned session (`last_end`), reset (file removed) when the family passes the stale check, nothing read
-for writing on a dry run. The third consecutive held pass emits one `error` event (the scheduler pushes kind `error`
-at high priority), once per streak (`pushed` latch).
+## br016 (dropped)
+A streak alert was built and then dropped on the operator's decision (2026-12-02): the stale-bar hold
+already pushes at high priority every night it holds. No code change.
 
 ## br018 L4 without L9 (`scripts/lab_scheduler.py::finish_group`)
 Verified first: `scripts/lab_guards.py::guard_report` takes the `l4_random_rules_guard` branch for L4 and never calls
