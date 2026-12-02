@@ -173,24 +173,20 @@ class TestCleanHistory:
 
     def test_partial_bar_refresh_also_runs_the_deep_check(self, tmp_path, monkeypatch):
         """No session elapsed but the last bar was stored in progress: the
-        refresh fetch is the one that carries the deep check.
-
-        Since 2026-12-01 an in-progress bar younger than
-        ``BARS_INTRADAY_REFRESH_MINUTES`` is served from the DB, so the read
-        must come once that window has passed (210 min after the 11:00 seed,
-        window pinned to its shipped 180) for a refresh to be due at all; at
-        13:00 (120 min) it is correctly not, see
-        tests/test_spread_refresh_intraday_bar_refresh.py."""
-        from settings import settings
-
-        monkeypatch.setattr(settings, "BARS_INTRADAY_REFRESH_MINUTES", 180.0)
+        refresh fetch is the one that carries the deep check."""
         db, store = _new_store(tmp_path)
         vendor = _SessionVendor(end="2026-11-18")
         _seed(store, vendor, monkeypatch, "PRTL", "2026-11-18", 11, 0)
         _forget_check(db, "PRTL")
         vendor.calls.clear()
 
-        _pin(monkeypatch, "2026-11-18", 14, 30)
+        # #1613 refetches an in-progress bar at most every
+        # BARS_INTRADAY_REFRESH_MINUTES (180); 0 restores "refresh on every call"
+        # so this test keeps pinning that the refresh carries the deep check.
+        from settings import settings
+
+        monkeypatch.setattr(settings, "BARS_INTRADAY_REFRESH_MINUTES", 0.0)
+        _pin(monkeypatch, "2026-11-18", 13, 0)
         store.get_bars("PRTL", lookback_days=_WIDE, provider=vendor)
         assert len(vendor.calls) == 1
         assert vendor.calls[0] >= _backfill_bars()  # not _PARTIAL_BAR_REFRESH_BARS

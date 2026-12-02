@@ -841,3 +841,70 @@ on one bar series, with a re-score tool) once that lands.
 - 2026-12-02 (L10 coverage pass said STOP; operator decision to fill the gap once; nothing above is edited by this note; no return was read). [l10_insider.md](l10_insider.md)'s notes of 2026-12-01 and 2026-12-02 record the STOP (0 usable years, net-buying median 9: the archive held only tracked symbols) and the amendment: one fetch of FMP insider statistics for L10 universe members with no archived row, a new frozen export, and one repeat of the coverage-only pass under the same rules. If it says STOP again, L10's kill rule applies. No other group is affected.
 
 - 2026-12-02 (L10 closed: STOP after the gap fill; nothing above is edited by this note; no return was read). The repeated coverage-only pass on the filled export (64,041 rows, SHA-256 `1ec7841a…5c105d`) measured 80-95% of the universe in every year (23 usable years) but a median of 23 net-buying names per quarter, under the registered 25. L10's kill rule applies: insider data is out of consideration until 2027-12-02. Details in [l10_insider.md](l10_insider.md)'s note of this date. No other group is affected.
+- 2026-11-30, later (amendment, operator decision: L3's fidelity and edge reads count from its
+  first paper fill; no rule, arm, gate, metric or statistic changes, and no frozen read is
+  touched). L3's fidelity and edge reads count from its first paper fill. L3 is quarterly, so its
+  first fill is 2027-01-04 (signal day 2026-12-31), which restores its registered fidelity read
+  2027-04-01 and edge read 2028-01-03 (the note above had moved them to 2027-02-26 and
+  2027-11-30). L3 is still eligible from 2026-12-01; only its read dates change
+  ([l3_quality.md](l3_quality.md) has the amendment). In the same amendment: L5's first weekly
+  fill is 2026-12-07 (signal day Friday 2026-12-04, the last session of its first week); its read
+  dates do not change (fidelity 2027-02-26, edge 2027-11-30). L1, L6 and the two shared controls
+  first fill on 2026-12-01 from the 2026-11-30 month-end signal; their dates do not change either.
+
+- 2026-11-30, later (live review fixes, PR "lab live review fixes"; no rule, arm, gate threshold,
+  metric, statistic or decision rule changes, and no frozen read is re-run or rewritten; detail in
+  `docs/known_issues/lab_live_review_fixes_2026_11.md`). How these rules are read in code, fixed
+  before L5's first weekly fill and L3's first quarterly fill:
+  1. **Marks and corporate actions.** A nightly mark values the sleeve's positions at the pinned
+     session's close. The daemon applies splits and dividends to lab positions from 04:00 ET (and a
+     manual cycle at any hour), so a late pass could value post-split shares at the pre-split close
+     or count a dividend twice. A sleeve with a split or dividend effect whose ex-date is after the
+     pinned session gets no mark for it (a gap, never a guess); unreadable corporate-action records
+     mean no marks that pass. The marks rule ("taken before the next session opens") is unchanged.
+  2. **L1's same-day VIX** ([l1_momentum.md](l1_momentum.md), same date): the managed target waits
+     for the signal day's own VIX print only when the crash filter can bind.
+  3. **Incomplete vendor days.** Besides SPY's last bar, a family's targets are held (error,
+     retried next pass) when more than 2% of the signal day's universe and the names in each
+     sleeve's latest target have no bar on the pinned session (a builder constant,
+     `STALE_LAST_BAR_MAX_FRAC`, not a setting). The incomplete bars cache is then dropped, so the
+     retry fetches again.
+  4. **Rehearsals and bars caches.** A rehearsal (`scripts/lab_sleeve_build.py --rehearse`) has its
+     own bars cache and refuses the scheduler's, and refuses a signal day that is not a finished ET
+     session; the builder refuses to build from an unfinished session. A bars cache is never written
+     under an end date whose last session the bars do not reach, and such a cache is not served.
+  5. **The read date is fixed when the read freezes.** The `"<group> frozen"` guard-log line (the
+     read date of the dates-move rule) is written in the pass that froze the read, independent of
+     L9's window for it; the later line, once the window exists, is `"<group> lottery window"`. The
+     draft dated note is dated by the ET date, not the UTC one. A frozen read is written with the
+     lab's write-once file helper, so two runs can never both write it.
+  6. **"Not written into its file by then"** (the dates-move rule) means: a read frozen before the
+     start date's first fill cycle counts as by then. The code reads a freeze date as a whole ET
+     date and applies a stricter form: a read frozen at any time on the start date, before its
+     first fill cycle included, moves the group to the first session of the next month
+     (`execution/lab_eligibility.py::group_start`, pinned by `tests/test_lab_eligibility.py`). The
+     two differ only for a read frozen between 00:00 ET and the first fill cycle of the start date
+     (2026-12-01). No group can freeze then (L1, L3, L5 and L6 froze on 2026-11-28; L7's and L8's
+     books are not on main), so the behavior is left as it is and the difference is recorded here.
+  7. **The random control's seed.** Rule 5's "rebalance date" is the signal day (the month-end
+     session whose close picks the names), as `validation/lab_books.py::control_seed` and the frozen
+     reads already use. The seed is unchanged.
+  8. **No difference before a read date.** `scripts/lab_sleeves.py --status` shows the
+     worse-than-control stop as measured / tripped only, never its value (the treatment's drawdown
+     minus its control's), unless the sleeve has a pause row. The value stays in the stored
+     evaluation row for the safety stop and its evidence.
+  9. **Boundaries.** The gate's relative drawdown leg passes at exactly 15 points deeper than SPY
+     (a 1e-12 rounding guard, as the safety stops have: -0.18 - 0.15 is -0.32999999999999996 in
+     floats). DSR = 0.95, Sharpe = 0.5 and max drawdown = 30% still fail (strict, as registered).
+  10. **"Started"** in the lab status compares the ET date with `PAPER_LAB_START_DATE` (the UTC
+      date said "started" from 19:00 ET the evening before).
+  11. **Worst month.** Arm summaries now carry the worst calendar month's net return (L1's
+      registered exploratory "worst month", which its frozen read lacks: "not computed" there).
+  12. **A first-day loss is a drawdown.** `validation/lab_stats.py::max_drawdown` now starts the
+      running peak at the starting capital 1.0 (`equity.cummax().clip(lower=1.0)`), the same rule
+      as the harness's `compute_max_drawdown` (audit w043, fixed on main in #1578). Before, a loss on
+      the very first day of a series was not a drawdown, so the gate's relative drawdown leg and the
+      arm summaries could understate it. **Unchanged:** the frozen L1, L3, L5 and L6 reads are never
+      re-run. Their recorded drawdowns used the old rule, which differs only when a series' first
+      day is a loss, by at most that one day's loss. That is disclosed here, and no read is
+      re-decided. L4, L7 and L8 freeze with the corrected rule.

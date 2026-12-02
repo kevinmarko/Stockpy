@@ -71,11 +71,14 @@ def test_lgbm_ranker_adapter_returns_callable_strategy_fn(price_history, monkeyp
     import scripts.refresh_validations
     monkeypatch.setattr(scripts.refresh_validations, "_xsec_universe_capped", lambda: TICKERS)
     closes = _closes_frame(price_history)
-    X, y, strategy_fn = _build_lgbm_ranker_adapter(closes)
+    X, y, (strategy_fn, t1) = _build_lgbm_ranker_adapter(closes)
 
     assert not X.empty
     assert not y.empty
     assert callable(strategy_fn)
+    # Audit group F (#1579): the third element is (strategy_fn, t1), t1 being the
+    # real 21-day label end per outer date, so CPCV purges the true horizon.
+    assert t1.index.equals(X.index)
     # Outer contract: ONE row per unique date (harness.py's benchmark_curve
     # reindexes y against a unique-date index and raises InvalidIndexError
     # otherwise).
@@ -89,7 +92,7 @@ def test_lgbm_ranker_strategy_fn_produces_real_trades(price_history, monkeypatch
     import scripts.refresh_validations
     monkeypatch.setattr(scripts.refresh_validations, "_xsec_universe_capped", lambda: TICKERS)
     closes = _closes_frame(price_history)
-    X, y, strategy_fn = _build_lgbm_ranker_adapter(closes)
+    X, y, (strategy_fn, _t1) = _build_lgbm_ranker_adapter(closes)
     assert not X.empty
 
     split = int(len(X) * 0.7)
@@ -119,7 +122,7 @@ def test_lgbm_ranker_validation_harness_runs(price_history, monkeypatch, tmp_pat
     monkeypatch.setattr(scripts.refresh_validations, "_xsec_universe_capped", lambda: TICKERS)
     
     closes = _closes_frame(price_history)
-    X, y, strategy_fn = _build_lgbm_ranker_adapter(closes)
+    X, y, (strategy_fn, t1) = _build_lgbm_ranker_adapter(closes)
     assert not X.empty and not y.empty and callable(strategy_fn)
 
     cost_model = TieredCostModel()
@@ -141,6 +144,7 @@ def test_lgbm_ranker_validation_harness_runs(price_history, monkeypatch, tmp_pat
         end_date=str(X.index[-1].date()),
         X=X,
         y=y,
+        t1=t1,
         strategy_name="LGBM_Ranker_Registry_Harness_Test",
     )
 

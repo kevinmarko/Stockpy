@@ -210,3 +210,13 @@ def test_beats_lottery_is_strict_and_fails_closed():
         out = ls.beats_lottery(e, bar)
         assert out["passes"] is False and out["measurable"] is False
         assert out["reason"].startswith("unavailable")
+
+
+def test_max_drawdown_counts_a_first_day_loss():
+    """Audit w043 (2026-11-30): the running peak starts at the starting capital
+    1.0, so a loss on the very first day is a drawdown. ``equity.cummax()``
+    alone read ``[-0.60, 0.0, 0.001]`` as 0.0 (the peak started at 0.40)."""
+    dd = ls.max_drawdown(pd.Series([-0.60, 0.0, 0.001], index=_days(3)))
+    assert dd == pytest.approx(-0.60)
+    # A first-day gain keeps the old behaviour (the peak is above 1.0 anyway).
+    assert ls.max_drawdown(pd.Series([0.1, -0.5, 0.2], index=_days(3))) == pytest.approx(-0.5)

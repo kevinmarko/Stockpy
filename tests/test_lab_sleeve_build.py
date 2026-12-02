@@ -382,6 +382,9 @@ def test_marks_value_positions_at_the_as_traded_close(lab):
         def corporate_action_income_by_strategy(self, ids):
             return {"lab/l1_momentum/raw": 3.0}
 
+        def corporate_action_effects_after(self, ids, after):
+            return []
+
         def release(self):
             pass
 
@@ -509,3 +512,223 @@ def test_marks_not_written_when_the_first_ledger_read_fails(lab):
     events = b.run()
     assert any(e.kind == "error" and "no marks" in e.detail for e in events)
     assert lab_sleeve_store.read_marks(["lab/control/equal_weight"]) == []
+
+
+# ---------------------------------------------------------------------------
+# Live review fixes (2026-11-30): docs/known_issues/lab_live_review_fixes_2026_11.md
+# ---------------------------------------------------------------------------
+
+def _with_spy(data, falling: bool):
+    """The same bars with SPY a straight line down (below its level a year
+    earlier on every late session) or up."""
+    out = dict(data)
+    n = len(data["adj_close"])
+    line = np.linspace(400.0, 100.0, n) if falling else np.linspace(100.0, 400.0, n)
+    for k in ("adj_close", "raw_close"):
+        f = data[k].copy()
+        f["SPY"] = line
+        out[k] = f
+    return out
+
+
+L1_MANAGED = "lab/l1_momentum/managed"
+L1_RAW = "lab/l1_momentum/raw"
+
+
+def test_l1_managed_waits_for_the_signal_days_vix_when_the_crash_filter_can_bind(lab):
+    """lr019: SPY is below its level a year earlier on the signal day, so VIX
+    can halve the managed exposure; VIX has no print dated that day yet (the
+    02:30 ET pass runs before FRED publishes it). The managed target is held
+    with an error, the raw target is written; the next pass, with the print,
+    writes it (late). Before the fix the previous session's VIX was used."""
+    lab["fetch"].data = _with_spy(lab["data"], falling=True)
+    vix_now = {"series": VIX.drop(SIGNAL)}
+    b = lab["builder"](NIGHT)
+    b.vix_reader = lambda: vix_now["series"]
+    events = b.run()
+    out = lab["out"]
+    assert sb.target_path(out, L1_RAW, SIGNAL).exists()
+    assert not sb.target_path(out, L1_MANAGED, SIGNAL).exists()
+    held = [e for e in events if e.kind == "error" and e.subject == L1_MANAGED]
+    assert held and "no print dated 2019-03-29" in held[0].detail
+    # A NULL row for the signal day (as FRED left 2026-11-27) is the same as none.
+    vix_now["series"] = VIX.where(VIX.index != SIGNAL, np.nan)
+    b2 = lab["builder"](NIGHT)
+    b2.vix_reader = lambda: vix_now["series"]
+    b2.run()
+    assert not sb.target_path(out, L1_MANAGED, SIGNAL).exists()
+    # The next night the print is there: the target is written, marked late.
+    vix_now["series"] = VIX
+    b3 = lab["builder"](datetime(2019, 4, 2, 6, 30, tzinfo=timezone.utc))
+    b3.vix_reader = lambda: vix_now["series"]
+    b3.run()
+    rec = json.loads(sb.target_path(out, L1_MANAGED, SIGNAL).read_text())
+    assert rec["fill_day"] == "2019-04-01" and rec["written_late"] is True
+    assert rec["invested"] == pytest.approx(rec["exposure_log"]["exposure"], abs=1e-12)
+
+
+def test_l1_managed_does_not_wait_when_vix_cannot_change_the_target(lab):
+    """SPY above its level a year earlier: the filter cannot bind, so a missing
+    same-day VIX print holds nothing."""
+    lab["fetch"].data = _with_spy(lab["data"], falling=False)
+    b = lab["builder"](NIGHT)
+    b.vix_reader = lambda: VIX.drop(SIGNAL)
+    events = b.run()
+    assert sb.target_path(lab["out"], L1_MANAGED, SIGNAL).exists()
+    assert not [e for e in events if e.kind == "error"]
+
+
+def test_l1_vix_hold_reason_unit():
+    cal = pd.bdate_range("2018-01-01", "2019-04-01")
+    s = pd.Timestamp("2019-03-29")
+    down = {"calendar": cal, "extras": {"spy_close": pd.Series(np.linspace(300, 100, len(cal)), index=cal),
+                                        "vix": pd.Series(30.0, index=cal)}}
+    assert sb.l1_vix_hold_reason(down, s) is None                      # a print dated the signal day
+    down["extras"]["vix"] = pd.Series(30.0, index=cal[cal < s])
+    assert "no print dated 2019-03-29" in sb.l1_vix_hold_reason(down, s)
+    down["extras"]["vix"] = None
+    assert sb.l1_vix_hold_reason(down, s) is not None
+    up = {"calendar": cal, "extras": {"spy_close": pd.Series(np.linspace(100, 300, len(cal)), index=cal),
+                                      "vix": None}}
+    assert sb.l1_vix_hold_reason(up, s) is None
+    assert sb.l1_vix_hold_reason({"calendar": cal, "extras": {}}, s) is not None  # fail closed
+
+
+def test_targets_are_held_when_universe_names_lack_the_last_bar(lab):
+    """lr020: SPY's last bar is there but a universe name's is not (above
+    STALE_LAST_BAR_MAX_FRAC of the names): no target is frozen, retried next
+    pass. Before the fix only SPY's last bar was checked."""
+    stale = dict(lab["data"])
+    for k in ("adj_close", "raw_close"):
+        f = lab["data"][k].copy()
+        f.loc[SIGNAL, "S05"] = np.nan
+        stale[k] = f
+    lab["fetch"].data = stale
+    events = lab["builder"](NIGHT).run()
+    errs = [e for e in events if e.kind == "error" and "have no 2019-03-29 bar" in e.detail]
+    assert errs and "S05" in errs[0].detail
+    assert not list((lab["out"] / "lab_sleeves").rglob("targets/*/*/*.json"))
+    # The bar arrives: the next pass builds them.
+    lab["fetch"].data = lab["data"]
+    lab["builder"](NIGHT).run()
+    assert sb.target_path(lab["out"], "lab/control/equal_weight", SIGNAL).exists()
+
+
+def test_stale_last_bars_unit():
+    idx = pd.to_datetime(["2019-03-28", "2019-03-29"])
+    adj = pd.DataFrame({"A": [1.0, 1.0], "B": [1.0, np.nan], "C": [1.0, 1.0]}, index=idx)
+    raw = pd.DataFrame({"A": [1.0, 1.0], "B": [1.0, 1.0], "C": [1.0, np.nan]}, index=idx)
+    data = {"adj_close": adj, "raw_close": raw}
+    assert sb.stale_last_bars(data, ["A", "B", "C", "D"], date(2019, 3, 29)) == ["B", "C", "D"]
+    assert sb.stale_last_bars(data, ["A"], date(2019, 3, 29)) == []
+    assert sb.STALE_LAST_BAR_MAX_FRAC == 0.02
+
+
+def test_a_split_applied_after_the_close_leaves_a_gap_not_a_mark(lab):
+    """lr018: the daemon applied a split (ex-date after the pinned session) to a
+    lab position before the late pass marked it. Valuing the post-split qty at
+    the pre-split close would inflate the NAV (and a dividend would be counted
+    twice), so that sleeve gets no mark; others are marked."""
+    from data.paper_account_store import PaperCorporateActionEffect
+    from execution import paper_lab_ledger
+
+    b = lab["builder"](NIGHT)
+    store = paper_lab_ledger.open_lab_store()
+    with store.Session() as s:
+        s.add(PaperCorporateActionEffect(symbol="AAA", ex_date="2019-04-01", action_type="split",
+                                         strategy_id=L1_RAW, status="applied", qty_before=10.0,
+                                         qty_after=40.0, created_at=datetime(2019, 4, 1, 9)))
+        s.add(PaperCorporateActionEffect(symbol="BBB", ex_date="2019-03-29", action_type="dividend",
+                                         strategy_id=L1_MANAGED, status="accrued", amount=1.0,
+                                         created_at=datetime(2019, 3, 29, 9)))
+        s.commit()
+    store.release()
+    raw = pd.DataFrame({"AAA": [10.0], "BBB": [20.0]}, index=pd.to_datetime(["2019-03-29"]))
+    held = {L1_RAW: [{"symbol": "AAA", "qty": 40.0, "avg_entry_price": 2.5}],
+            L1_MANAGED: [{"symbol": "BBB", "qty": 10.0, "avg_entry_price": 20.0}]}
+    b.write_marks({L1_RAW: {}, L1_MANAGED: {}}, held, raw, date(2019, 3, 29), 5000.0)
+    marks = {m["sleeve_id"]: m for m in lab_sleeve_store.read_marks([L1_RAW, L1_MANAGED])}
+    assert L1_RAW not in marks                     # the split's ex-date is after 2019-03-29: a gap
+    assert L1_MANAGED in marks                     # an ex-date on the marked session is in its close
+    gaps = [e for e in b.events if e.kind == "mark_gap" and e.subject == L1_RAW]
+    assert gaps and "AAA split ex 2019-04-01" in gaps[0].detail
+
+
+def test_marks_fail_closed_when_corporate_actions_are_unreadable(lab):
+    b = lab["builder"](NIGHT)
+
+    class Store:
+        def closed_trade_stats_by_strategy(self, ids):
+            return {}
+
+        def corporate_action_income_by_strategy(self, ids):
+            return {}
+
+        def corporate_action_effects_after(self, ids, after):
+            raise RuntimeError("database is locked")
+
+        def release(self):
+            pass
+
+    b.open_lab_store = lambda **kw: Store()
+    raw = pd.DataFrame({"AAA": [10.0]}, index=pd.to_datetime(["2019-03-29"]))
+    b.write_marks({L1_RAW: {}}, {L1_RAW: [{"symbol": "AAA", "qty": 1.0, "avg_entry_price": 10.0}]}, raw,
+                  date(2019, 3, 29), 5000.0)
+    assert lab_sleeve_store.read_marks([L1_RAW]) == []
+    assert any(e.kind == "error" and "corporate actions could not be read" in e.detail for e in b.events)
+
+
+def test_a_rehearsal_never_uses_the_scheduler_cache_or_an_unfinished_session(lab, tmp_path):
+    """lr030: on 2026-11-30 a rehearsal of that day, run with the scheduler's
+    bars cache, wrote forming-bar data under the live pass's file names."""
+    from shared.market_hours import et_session_date
+
+    out = lab["out"]
+    kw = dict(output_dir=out, candidates=out / "lab_studies" / "lab_candidates.txt",
+              exclusions=out / "lab_studies" / "lab_exclusions.txt", fetch=lab["fetch"])
+    with pytest.raises(ValueError, match="scheduler's bars cache"):
+        sb.rehearse(SIGNAL.date(), tmp_path / "r1", cache_dir=sb.scheduler_cache_dir(), **kw)
+    with pytest.raises(ValueError, match="scheduler's bars cache"):
+        sb.rehearse(SIGNAL.date(), tmp_path / "r1", cache_dir=sb.scheduler_cache_dir() / "sub", **kw)
+    today = et_session_date(datetime.now(timezone.utc))
+    with pytest.raises(ValueError, match="not a finished ET session"):
+        sb.rehearse(today, tmp_path / "r2", cache_dir=tmp_path / "c", **kw)
+    assert lab["fetch"].calls == 0
+
+
+def test_the_rehearse_cli_defaults_to_its_own_cache(lab, monkeypatch):
+    seen = {}
+
+    def fake(day, out_dir, **kw):
+        seen.update(kw, out_dir=out_dir)
+        return {}
+
+    monkeypatch.setattr(sb, "rehearse", fake)
+    assert sb.main(["--rehearse", "2019-03-29", "--output-dir", str(lab["out"])]) == 0
+    _, caches = sb._default_paths()
+    assert seen["cache_dir"] == caches / sb.REHEARSAL_CACHE_DIRNAME
+    assert seen["cache_dir"] != sb.scheduler_cache_dir()
+
+
+def test_load_family_refuses_an_unfinished_session(lab):
+    b = lab["builder"](NIGHT)  # 2019-04-01 02:30 ET: the last finished session is 2019-03-29
+    with pytest.raises(ValueError, match="not a finished ET session"):
+        b.load_family("price", date(2019, 4, 1), date(2019, 4, 2), symbols=NAMES + ["SPY"],
+                      exclusions={"SPY"}, ex_sha=None)
+    assert lab["fetch"].calls == 0
+
+
+def test_a_missing_spy_bar_is_refetched_next_pass_not_read_back_from_the_cache(lab):
+    """Only SPY lacks the last bar (the other names reach it, so the bars cache
+    was written). The hold drops that cache, so the retry fetches again."""
+    gap = dict(lab["data"])
+    for k in ("adj_close", "raw_close"):
+        f = lab["data"][k].copy()
+        f.loc[SIGNAL, "SPY"] = np.nan
+        gap[k] = f
+    lab["fetch"].data = gap
+    events = lab["builder"](NIGHT).run()
+    assert any(e.kind == "error" and "SPY's" in e.detail for e in events)
+    lab["fetch"].data = lab["data"]
+    lab["builder"](NIGHT).run()
+    assert sb.target_path(lab["out"], "lab/control/equal_weight", SIGNAL).exists()

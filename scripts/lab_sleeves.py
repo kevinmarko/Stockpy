@@ -37,6 +37,25 @@ from execution import lab_safety_stops as ss  # noqa: E402
 from execution import lab_sleeve_ids  # noqa: E402
 
 
+#: lab_README "Before a read date": no treatment-versus-control difference is
+#: shown before a read. The worse-than-control stop's value IS that difference,
+#: so the status shows only whether it was measured and whether it tripped,
+#: unless the sleeve has a pause row (then the evidence is the point). The value
+#: stays in the stored evaluation row (lr043).
+_REDACTED = "hidden before a read date (lab_README no-peeking rule); measured and tripped are shown"
+
+
+def _no_peek(results: list, has_pause: bool) -> list:
+    if has_pause:
+        return results
+    out = []
+    for r in results:
+        if isinstance(r, dict) and r.get("stop") == ss.STOP_WORSE_THAN_CONTROL and r.get("measured"):
+            r = {**r, "value": None, "reason": _REDACTED}
+        out.append(r)
+    return out
+
+
 def status(output_dir: Path) -> Dict[str, Any]:
     trading = le.trading_sleeves(output_dir)
     ids = sorted(trading)
@@ -49,11 +68,14 @@ def status(output_dir: Path) -> Dict[str, Any]:
         for r in evals or []:
             if r.get("sleeve_id") == sid:
                 latest = r
+        # Unreadable pause table: show nothing that could be a difference.
+        has_pause = pauses is not None and any(p.get("sleeve_id") == sid for p in pauses)
         out["trading"][sid] = {
             "start": trading[sid].start.isoformat(),
             "paused": bool(pauses is not None and ss.open_pause(pauses, sid) is not None),
             "last_evaluation": ({"session_date": latest.get("session_date"), "current": latest.get("current"),
-                                 "results": json.loads(latest.get("results") or "[]")} if latest else None),
+                                 "results": _no_peek(json.loads(latest.get("results") or "[]"), has_pause)}
+                                if latest else None),
         }
     if pauses:
         out["open_pauses"] = [p for p in pauses if p.get("unpaused_at") is None]

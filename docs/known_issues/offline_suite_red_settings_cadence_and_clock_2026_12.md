@@ -1,17 +1,19 @@
-# Offline suite red on `main`: four unclassified settings, a stale cadence pin and two clock-fragile bar tests (2026-12)
+# Offline suite red on `main`: two clock-fragile bar tests (2026-12)
 
-**Status: fixed (2026-12-02).** One product change (a one-function clock fix, no behaviour
-change on an ET host); everything else is test or `ALLOWED_KEYS` classification. `make ci` was
-red on `origin/main` with four failures, none from an open PR.
+**Status: fixed (2026-12-02).** `make ci` was red on `origin/main` with four failures, none from an
+open PR. Failures 1 and 2 were fixed first, independently, by #1625
+(`nightly_2026_12_01_red_run.md`); this write-up records their causes for completeness, and the
+fixes for 3 and 4, which #1625 did not touch. One product change (a one-function clock fix, no
+behaviour change on an ET host); everything else is test.
 
 | # | Test | Cause | Code or test? |
 |---|---|---|---|
-| 1 | `tests/test_gui_env_io.py::test_every_settings_field_is_classified` | #1613 and #1615 added four settings and never classified them in `shared/env_io.py` | classification |
-| 2 | `tests/test_bar_store_scale_check_backfill.py::TestCleanHistory::test_partial_bar_refresh_also_runs_the_deep_check` | #1613's 180-minute in-progress-bar refresh window | test (stale pin) |
+| 1 | `tests/test_gui_env_io.py::test_every_settings_field_is_classified` | #1613 and #1615 added four settings and never classified them in `shared/env_io.py` | classification (fixed in #1625) |
+| 2 | `tests/test_bar_store_scale_check_backfill.py::TestCleanHistory::test_partial_bar_refresh_also_runs_the_deep_check` | #1613's 180-minute in-progress-bar refresh window | test, stale pin (fixed in #1625) |
 | 3 | `tests/test_fundamentals_bottlenecks_2026_11_24.py::TestStoredBarBeta::test_stored_bar_beta_equals_network_beta_on_same_data` | stored and network beta windows counted back from two different dates | code (one function) |
 | 4 | `tests/test_historical_store_integrity_fixes.py::TestLookbackWindowUnits::test_db_failure_fallback_is_trimmed_to_the_read_window` | fixture vendor served holidays and ended on the host's date, not ET's | test |
 
-## 1. Four settings missing from `shared/env_io.py`
+## 1. Four settings missing from `shared/env_io.py` (fixed in #1625)
 
 `ADVISORY_LIVE_QUOTE_CANDIDATES_ONLY` (#1615), `BARS_INTRADAY_REFRESH_MINUTES`,
 `YAHOO_RSS_MIN_REFETCH_HOURS` and `YAHOO_RSS_MAX_SYMBOLS_PER_CYCLE` (#1613). #1613's operator
@@ -19,20 +21,19 @@ notes said the three keys "are not in `ALLOWED_KEYS`; set them through `.env`", 
 `test_every_settings_field_is_classified` requires every field in exactly one of `ALLOWED_KEYS`,
 `SECRET_KEYS` or `EXCLUDED_FROM_GUI`, and `EXCLUDED_FROM_GUI` is reserved for filesystem paths.
 
-All four are non-secret tunables, so all four went into `ALLOWED_KEYS`. None is in
+All four are non-secret tunables, so all four belong in `ALLOWED_KEYS` (#1625 put them there). None is in
 `DANGEROUS_KEYS`: the three cadence knobs only throttle downloads, and
 `ADVISORY_LIVE_QUOTE_CANDIDATES_ONLY` fails open to live quotes (`False` only means more of them;
-a name nobody holds cannot become an order either way). The census and liveness files were not
-regenerated: since 2026-11-25 the nightly job owns them.
+a name nobody holds cannot become an order either way). The census and liveness files are not
+regenerated in a PR: since 2026-11-25 the nightly job owns them.
 
-## 2. `test_partial_bar_refresh_also_runs_the_deep_check`: the test, not the code
+## 2. `test_partial_bar_refresh_also_runs_the_deep_check`: the test, not the code (fixed in #1625)
 
 The test seeds an in-progress bar at 11:00 ET and reads at 13:00 ET, 120 minutes later. #1613
 serves an in-progress bar younger than `BARS_INTRADAY_REFRESH_MINUTES` (default 180) from the
 DB, so no refresh was due, no fetch happened and `vendor.calls == []`. The test file was not
-updated when `TestInProgressBarRefresh` was. The read now comes at 14:30 ET (210 minutes) with
-the window pinned to 180, so the test keeps proving that a due refresh carries the deep scale
-check under the shipped cadence, instead of switching the cadence off.
+updated when `TestInProgressBarRefresh` was. #1625 sets the window to 0 in this test, as that
+class does, so the test keeps pinning that a refresh carries the deep check.
 
 ## 3 and 4. Two clocks inside the bar store
 
@@ -68,5 +69,5 @@ Regression test:
 
 ## Verification
 
-All four tests alone, then the touched files with `TZ=UTC` and `TZ=America/New_York`, then
+Tests 3 and 4 alone, then the touched files with `TZ=UTC` and `TZ=America/New_York`, then
 `make ci` (see the PR for the result).
