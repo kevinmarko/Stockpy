@@ -115,16 +115,19 @@ def test_the_next_session_placeholder_equals_a_run_with_the_real_next_bar():
 
 
 def test_the_scheduler_and_the_builder_share_the_etf_bars_cache(tmp_path):
-    flag, name = ls.EXTRA_CACHES["l4"]
+    flag, family = ls.SNAPSHOT_CACHES["l4"]
     assert flag == "--etf-bars-cache" and ls.BARS_FAMILY["l4"] == "from2005"
+    assert "l4" not in ls.EXTRA_CACHES          # a bar-store snapshot, never a dated cache (PR 2b)
     assert "l4" in ls.GROUP_ORDER
     assert ls.build_parser().parse_args(["--release-short", "l4"]).release_short == "l4"  # a held gap
     sched = ls.Scheduler(output_dir=tmp_path / "out", cache_dir=tmp_path / "cache",
                          candidates_reader=lambda: ["AAA"], now_utc=datetime(2026, 12, 1, 7, tzinfo=timezone.utc))
     argv = sched.argv("l4", date(2026, 11, 30))
     cache = argv[argv.index(flag) + 1]
-    assert cache.endswith(f"{sb.FAMILIES['l4'][1]}_bars_2026-11-30.pkl")
-    assert argv[argv.index("--bars-cache") + 1].endswith("from2005_bars_2026-11-30.pkl")
+    # The builder's l4 family reads the very file the scheduler names.
+    assert family == sb.FAMILIES["l4"][1]
+    assert cache.endswith(sb.bars_snapshot_name(sb.FAMILIES["l4"][1]))
+    assert argv[argv.index("--bars-cache") + 1].endswith(sb.bars_snapshot_name("from2005"))
     # Same symbols and start in both, so the bars-cache key matches too.
     assert bt.DEFAULT_STARTS[sb.FAMILIES["l4"][0]] == bt.DEFAULT_STARTS["l4"]
 
@@ -170,7 +173,7 @@ def test_a_builder_pass_writes_the_l4_targets_once_and_nothing_for_the_stock_con
     assert not (le.eligibility_dir(out) / le.RANDOM_FILE).exists()
     assert not (le.eligibility_dir(out) / le.EQUAL_WEIGHT_FILE).exists()
     assert any(e.kind == "targets_written" for e in events)
-    assert (lab["cache"] / "l4_etf_bars_2019-03-29.pkl").exists()
+    assert (lab["cache"] / sb.bars_snapshot_name("l4_etf")).exists()
     # A second pass the same night writes nothing new and pushes nothing.
     before = {p: p.read_text() for p in (out / "lab_sleeves").rglob("*.json")}
     again = lab["builder"](NIGHT).run()
@@ -215,7 +218,7 @@ def test_a_late_etf_bar_is_retried_before_the_fill_and_no_target_is_written(late
     assert retry and "DBC" in retry[0].detail and "never a smaller book" in retry[0].detail
     assert not [e for e in events if e.kind == "error"]
     assert late_lab["late"].calls == 4               # fetched, then the cache dropped and fetched once more
-    assert not (late_lab["cache"] / "l4_etf_bars_2019-03-29.pkl").exists()
+    assert not (late_lab["cache"] / sb.bars_snapshot_name("l4_etf")).exists()
 
 
 def test_after_the_fill_cycle_opens_a_late_bar_is_an_error(late_lab):

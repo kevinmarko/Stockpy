@@ -152,3 +152,33 @@ Coverage only (computes no return, writes nothing under `OUTPUT_DIR/lab_studies`
 
 Do not run the read itself (without `--coverage-only`) before the scheduler freezes it: that is
 reading the data. `--freeze` is for the scheduler only.
+
+### Third pass: rebase onto the FMP bar store and the live-lab fixes (2026-12-02)
+
+Rebased onto d33a4c13 (after #1599, the FMP bar store, and #1575, the live-lab review fixes).
+L4 was written against the old dated-pickle bar caches, so the rebase changed how its ten ETFs load;
+the method, the arms and every rule are unchanged.
+
+- **A real crash fixed.** `lab_backtest --study l4` loaded the ETFs with `fetch or fmp_fetch_bars`.
+  #1599 removed `fmp_fetch_bars`, so in production (no injected fetch) the first nightly L4 read would
+  have raised `NameError`. Every existing test injected a fetch, so none saw it. The ETFs now load
+  through `load_bars(fetch=None)`, i.e. the bar store, as their own job (`lab_backtest:l4_etf`,
+  `--force` passed through), and a store refusal or failure exits like the stock bars do (nothing
+  built, `EXIT_REFUSED` on a refused job). Two new tests drive the production path; both fail on the
+  pre-fix line with that `NameError` (mutation proven) and pass now.
+- **One snapshot, shared.** The scheduler passed L4 a dated pickle (`l4_etf_bars_<date>.pkl`) through
+  `EXTRA_CACHES`. It now passes the store's per-family snapshot `l4_etf_bars_snapshot.pkl`
+  (`SNAPSHOT_CACHES`, in L4's appended block), the file the sleeve builder's `l4` family reads, as
+  `--bars-cache` already is for the stock bars.
+- **Sleeve builder.** `load_family` keeps main's order: the finished-session refusal (lr030), then the
+  store load inside main's fail-closed `except`. L4's ETF swap runs before the load, and
+  `_l4_complete_bars` (never a degraded book) runs inside the same `try`, so a store failure on its
+  retry also builds nothing. Its retry drops the snapshot with main's `_drop_cache` (dry-run aware)
+  and re-reads the store with a job name and `--force`. Main's stale-last-bar hold (lr020) sees L4's
+  empty stock universe, so it checks only held ETFs, which the completeness check already guarantees.
+- **Tests.** Two builder tests pinned the dated file name; they now pin `bars_snapshot_name(...)`
+  with every assertion kept (the shared cache, a complete pass leaving it, a late ETF dropping it).
+  `tests/test_lab_scheduler.py`'s guard-log order is main's newer contract with L4 in its group list.
+- **Docs.** `lab_README.md` kept both sides in commit order (L4's 2026-11-30 note after main's
+  12-01/12-02 L10 notes, as #1575 did); `validation-and-signals.md` and `testing.md` keep main's new
+  entries and L4's wording, with L4's sentence now naming the store snapshot.

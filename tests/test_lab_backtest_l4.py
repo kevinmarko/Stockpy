@@ -318,3 +318,37 @@ def test_l4_guard_b_never_falls_back_to_the_equal_weight_lottery():
     bad = {**ok, "passes": False, "reason": "unavailable: 19 of 20 random rules measurable"}
     b = lab_guards.l4_random_rules_guard({"guard_inputs": {"random_etf_rules": bad}})
     assert b["passes"] is False and "19 of 20" in b["reason"]
+
+
+# --- Rebase onto the FMP bar store (PR 2b, #1599): production L4 (no injected
+# fetch) loads its ten ETFs from the store as their own job, never a direct FMP
+# call. Every test above injects a fetch, so none of them reached this path.
+def _store_from(env, calls, refuse_job=None):  # noqa: F811
+    real = bt.load_bars
+
+    def fake_store(symbols, start, end, cache, *, job_name="lab_backtest", force=False):
+        calls.append((frozenset(symbols), job_name, force))
+        if job_name == refuse_job:
+            raise bt.BarsUnavailable("bulk hours only", refused="outside bulk hours")
+        return real(symbols, start, end, env["fetch"], cache, match_end=False)
+
+    return fake_store
+
+
+def test_production_l4_reads_its_etfs_from_the_bar_store_as_their_own_job(env, monkeypatch):  # noqa: F811
+    calls = []
+    monkeypatch.setattr(bt, "store_bars", _store_from(env, calls))
+    assert bt.main(_argv(env, "--coverage-only", "--force")) == 0           # fetch=None: production
+    etf = [c for c in calls if c[1] == "lab_backtest:l4_etf"]
+    assert len(etf) == 1 and etf[0][0] == frozenset(et.L4_BAR_SYMBOLS) and etf[0][2] is True
+    assert [c[1] for c in calls] == ["lab_backtest:l4", "lab_backtest:l4_etf"]   # stock bars unchanged
+
+
+def test_a_refused_etf_job_builds_nothing_and_exits_refused(env, monkeypatch, capsys):  # noqa: F811
+    from data.eod_bar_store import EXIT_REFUSED
+
+    calls = []
+    monkeypatch.setattr(bt, "store_bars", _store_from(env, calls, refuse_job="lab_backtest:l4_etf"))
+    assert bt.main(_argv(env, "--coverage-only", "--json")) == EXIT_REFUSED
+    assert "L4 ETF bars" in capsys.readouterr().err
+    assert not list((env["out"] / "lab_studies").glob("l4_*")) if (env["out"] / "lab_studies").exists() else True
