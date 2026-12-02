@@ -192,7 +192,9 @@ def test_sleeve_records_carry_the_manifest_hashes(world, tmp_path, monkeypatch):
 
     # load_family: the store's hashes reach the family; an incomplete manifest builds nothing.
     monkeypatch.setattr(bt, "DEFAULT_STARTS", {**bt.DEFAULT_STARTS, "l5": START})
-    monkeypatch.setattr(sb, "family_schedules", lambda family, data, *a, **k: {"family": family})
+    # The real family_schedules always returns a "universe" (load_family reads it for
+    # the stale-last-bar hold, lr020); an empty one holds nothing.
+    monkeypatch.setattr(sb, "family_schedules", lambda family, data, *a, **k: {"family": family, "universe": {}})
     builder = sb.SleeveBuilder(output_dir=tmp_path / "out", cache_dir=tmp_path / "cache",
                                now_utc=datetime(2026, 12, 1, 7, tzinfo=timezone.utc),
                                candidates_file=lambda: tmp_path / "c.txt", exclusions_file=lambda: tmp_path / "x.txt",
