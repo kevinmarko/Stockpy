@@ -327,11 +327,36 @@ def test_an_l8_freeze_is_refused_when_the_pit_check_is_missing(env, capsys):  # 
     assert bt._refuse_freeze_pit("l8", {"verdict": "something_new"}, False) == bt.FREEZE_REFUSED_EXIT
 
 
-@pytest.mark.parametrize("verdict", ["pass", "bring_to_operator"])
-def test_an_l8_freeze_goes_ahead_on_a_pit_pass(env, capsys, verdict):  # noqa: F811
-    code = _freeze(env, "l8", pit={"verdict": verdict, "reasons": []})
+def test_an_l8_freeze_goes_ahead_on_a_pit_pass(env, capsys):  # noqa: F811
+    code = _freeze(env, "l8", pit={"verdict": "pass", "reasons": []})
     capsys.readouterr()
     assert code == 2 and le.frozen_read_path(env["out"], "l8_value").exists()
+
+
+BRING = {"verdict": "bring_to_operator", "reasons": ["C: 2012 no-check rate 14.00% > 10%"]}
+
+
+def test_an_l8_freeze_is_held_on_bring_to_operator_without_a_release(env, capsys):  # noqa: F811
+    FakeHarness.instances.clear()
+    code = _freeze(env, "l8", pit=BRING)
+    refused = _assert_pit_refusal(env, capsys, code, bt.PIT_REVIEW_EXIT, "bring_to_operator")
+    assert refused["pit_check"]["reasons"] == BRING["reasons"] and "mv_check_by_year" in refused
+    assert len({bt.PIT_REVIEW_EXIT, bt.PIT_ABORT_EXIT, bt.FREEZE_REFUSED_EXIT}) == 3
+
+
+def test_an_operator_release_lets_bring_to_operator_freeze(env, capsys):  # noqa: F811
+    code = _freeze(env, "l8", "--accept-pit-coverage", pit=BRING)
+    capsys.readouterr()
+    assert code == 2 and le.frozen_read_path(env["out"], "l8_value").exists()
+
+
+@pytest.mark.parametrize("verdict, want", [("abort", bt.PIT_ABORT_EXIT), ("unmeasurable", bt.FREEZE_REFUSED_EXIT),
+                                           ("missing", bt.FREEZE_REFUSED_EXIT)])
+def test_a_release_never_overrides_abort_unmeasurable_or_missing(env, capsys, verdict, want):  # noqa: F811
+    FakeHarness.instances.clear()
+    pit = {} if verdict == "missing" else {"verdict": verdict, "reasons": ["x"]}
+    code = _freeze(env, "l8", "--accept-pit-coverage", pit=pit)
+    _assert_pit_refusal(env, capsys, code, want, verdict)
 
 
 def test_the_pit_gate_does_not_touch_a_dry_run_or_l7(env, capsys):  # noqa: F811

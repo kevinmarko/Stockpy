@@ -220,13 +220,15 @@ def test_a_refused_freeze_logs_a_refusal_line_never_frozen_and_is_retried(sched)
     assert le.read_date(out, "l7_earnings_drift")[0] == date(2026, 12, 1)
 
 
-def _l8_refusing_runner(out, code, pit):
+def _l8_refusing_runner(out, code, pit, *, honor_release=False):
     from scripts import lab_backtest as bt
 
     class Runner(FakeRunner):
         refuse = True
 
         def __call__(self, argv):
+            if honor_release and "--accept-pit-coverage" in argv:
+                return super().__call__(argv)
             if self.refuse and _flag(argv, "--study") == "l8" and "--freeze" in argv:
                 self.calls.append(list(argv))
                 print(json.dumps({"study": "l8_value", "freeze_refused": True, "pit_check": pit}))
@@ -286,6 +288,70 @@ def test_an_unmeasurable_pit_refusal_is_retried_next_pass(sched):
     sched["make"](runner=runner, now_utc=NOW + timedelta(days=1)).run_pass()
     assert len(_l8_freeze_calls(runner)) == n + 1
     assert lab_guards.frozen_path(out, "l8_value").exists()
+
+
+REVIEW_PIT = {"verdict": "bring_to_operator", "reasons": ["C: 2012 no-check rate 14.00% > 10%"]}
+REVIEW_TABLE = [{"year": 2012, "no_mv_check_rate": 0.14}]
+
+
+def _review_runner(out, **kw):
+    from scripts import lab_backtest as bt
+
+    runner, _ = _l8_refusing_runner(out, bt.PIT_REVIEW_EXIT, REVIEW_PIT, honor_release=True, **kw)
+    return runner
+
+
+def test_a_pit_coverage_flag_is_held_recorded_once_pushed_once_and_not_retried(sched):
+    runner = _review_runner(sched["out"])
+    events = sched["make"](runner=runner).run_pass()
+    out = sched["out"]
+    assert not lab_guards.frozen_path(out, "l8_value").exists()
+    lines = [json.loads(x) for x in (out / "lab_studies" / ls.LOG_FILE).read_text().splitlines()]
+    held = [x for x in lines if x["trigger"] == "l8_value freeze refused (pit coverage, with the operator)"]
+    assert len(held) == 1 and held[0]["reasons"] == REVIEW_PIT["reasons"]
+    marker = json.loads((out / "lab_studies" / ".pit_review_l8_value").read_text())
+    assert marker["verdict"] == "bring_to_operator" and marker["reasons"] == REVIEW_PIT["reasons"]
+    err = [e for e in events if e.study == "l8" and e.kind == "error"]
+    assert err and err[0].push and "2012 no-check rate" in err[0].detail and "--release-pit-coverage l8" in err[0].detail
+    n = len(_l8_freeze_calls(runner))
+    again = sched["make"](runner=runner, now_utc=NOW + timedelta(days=1)).run_pass()
+    assert len(_l8_freeze_calls(runner)) == n
+    assert not [e for e in again if e.study == "l8" and e.kind == "error"]
+    lines = [json.loads(x) for x in (out / "lab_studies" / ls.LOG_FILE).read_text().splitlines()]
+    assert len([x for x in lines if "pit coverage" in x["trigger"]]) == 1
+
+
+def test_after_the_operator_release_the_next_pass_freezes_l8(sched):
+    runner = _review_runner(sched["out"])
+    sched["make"](runner=runner).run_pass()
+    out = sched["out"]
+    path = ls.release_pit_coverage(out, "l8", NOW)
+    assert path == out / "lab_studies" / ".pit_release_l8_value" and path.exists()
+    first = path.read_text()
+    ls.release_pit_coverage(out, "l8", NOW + timedelta(days=3))
+    assert path.read_text() == first                      # write-once
+    sched["make"](runner=runner, now_utc=NOW + timedelta(days=1)).run_pass()
+    assert "--accept-pit-coverage" in _l8_freeze_calls(runner)[-1]
+    assert lab_guards.frozen_path(out, "l8_value").exists()
+
+
+def test_a_release_does_not_override_a_pit_abort(sched):
+    from scripts import lab_backtest as bt
+
+    runner, _ = _l8_refusing_runner(sched["out"], bt.PIT_ABORT_EXIT,
+                                    {"verdict": "abort", "reasons": ["B: x"]})
+    ls.release_pit_coverage(sched["out"], "l8", NOW)
+    sched["make"](runner=runner).run_pass()
+    out = sched["out"]
+    assert "--accept-pit-coverage" in _l8_freeze_calls(runner)[-1]
+    assert not lab_guards.frozen_path(out, "l8_value").exists()
+    assert (out / "lab_studies" / ".pit_abort_l8_value").exists()
+
+
+def test_the_release_flag_is_an_operator_only_cli_option(sched):
+    assert ls.build_parser().parse_args(["--release-pit-coverage", "l8"]).release_pit_coverage == "l8"
+    with pytest.raises(SystemExit):
+        ls.build_parser().parse_args(["--release-pit-coverage", "l7"])
 
 
 def test_a_second_pass_reruns_and_pushes_nothing(sched, monkeypatch):

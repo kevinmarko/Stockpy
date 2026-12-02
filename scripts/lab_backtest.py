@@ -281,6 +281,12 @@ FREEZE_REFUSED_EXIT = 3
 #: records it once and stops re-fetching; an ``unmeasurable`` or missing check
 #: exits with ``FREEZE_REFUSED_EXIT`` and is retried like a failed fetch.
 PIT_ABORT_EXIT = 4
+#: Exit code of an L8 ``--freeze`` refused because the PIT check came out
+#: ``bring_to_operator`` (thin market-value coverage, not an abort): the freeze
+#: is held until the operator releases it (``lab_scheduler --release-pit-coverage
+#: l8``, which makes the scheduler pass ``--accept-pit-coverage``). Operator
+#: decision on top of the 2026-12-02 gate, per the 2026-11-30 registration.
+PIT_REVIEW_EXIT = 5
 #: Studies whose read needs per-member vendor fetches (``report["fetch"]``
 #: keys). Their ``--freeze`` is also refused with ``--no-gate`` or a
 #: non-registered ``--start`` (review lr011; the reads of L1, L3, L5, L6 and L9
@@ -1863,27 +1869,33 @@ def _refuse_freeze(study: str, fetch_block: Mapping[str, Mapping[str, Any]], as_
     return True
 
 
-def _refuse_freeze_pit(study: str, pit: Any, as_json: bool) -> Optional[int]:
-    """Operator decision, 2026-12-02: L8's read is never frozen unless its
-    point-in-time check passed (or only flagged coverage for the operator, which
-    the read records in ``pit_check``). ``abort`` -> ``PIT_ABORT_EXIT``;
-    ``unmeasurable``, a missing check or any unknown verdict -> ``FREEZE_REFUSED_EXIT``
-    (fail closed); otherwise None (freeze may go ahead). Thresholds are the
-    registered ``lab_value.PIT_*``, unchanged."""
+def _refuse_freeze_pit(study: str, pit: Any, as_json: bool, *, accept_coverage: bool = False,
+                       mv_by_year: Any = None) -> Optional[int]:
+    """Operator decisions, 2026-12-02: L8's read is never frozen unless its
+    point-in-time check passed. ``pass`` -> None (freeze). ``abort`` ->
+    ``PIT_ABORT_EXIT``, never overridden. ``bring_to_operator`` ->
+    ``PIT_REVIEW_EXIT`` unless the operator released it (``accept_coverage``).
+    ``unmeasurable``, a missing check or any unknown verdict ->
+    ``FREEZE_REFUSED_EXIT`` (fail closed). Thresholds are the registered
+    ``lab_value.PIT_*``, unchanged."""
     pit_d = pit if isinstance(pit, Mapping) else {}
     verdict = pit_d.get("verdict")
-    if verdict in ("pass", "bring_to_operator"):
+    if verdict == "pass" or (verdict == "bring_to_operator" and accept_coverage):
         return None
     reasons = [str(r) for r in (pit_d.get("reasons") or [])]
     if verdict == "abort":
         code, why, tail = PIT_ABORT_EXIT, "point-in-time check aborted", "not retried automatically"
+    elif verdict == "bring_to_operator":
+        code, why, tail = (PIT_REVIEW_EXIT, "point-in-time check flagged thin market-value coverage",
+                           "held until the operator releases it")
     else:
         code, why, tail = FREEZE_REFUSED_EXIT, "point-in-time check unavailable", "retried on the next run"
         verdict = verdict if isinstance(verdict, str) else "missing"
     detail = f"verdict {verdict}" + (": " + "; ".join(reasons) if reasons else "")
     if as_json:
         print(json.dumps(_jsonable({"study": STUDY_FILES[study], "freeze_refused": True, "reason": why,
-                                    "pit_check": {"verdict": verdict, "reasons": reasons}}),
+                                    "pit_check": {"verdict": verdict, "reasons": reasons},
+                                    "mv_check_by_year": mv_by_year or []}),
                          indent=2, sort_keys=True))
     print(f"--freeze refused for {STUDY_FILES[study]}: {why} ({detail}). Nothing written, no return or gate "
           f"computed; {tail}.", file=sys.stderr)
@@ -1949,6 +1961,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--bars-cache", type=Path, default=None, help="pickle to reuse fetched bars across runs")
     p.add_argument("--output-dir", type=Path, default=None)
     p.add_argument("--no-gate", action="store_true", help="skip the harness gate (faster look at d_t)")
+    p.add_argument("--accept-pit-coverage", action="store_true",
+                   help="L8 --freeze only: accept a bring_to_operator PIT verdict (the operator's release); "
+                        "never overrides abort, unmeasurable or a missing check")
     p.add_argument("--freeze", action="store_true", help="save the read; refuses if one was saved already")
     p.add_argument("--json", action="store_true", help="print the whole read as JSON")
     p.add_argument("--facts-cache", type=Path, default=None,
@@ -2099,11 +2114,11 @@ def main(argv: Optional[Sequence[str]] = None, *, fetch: Optional[BarsFetcher] =
             sectors = sector_of if sector_of is not None else default_sector_map()
             if args.freeze:
                 # 2026-12-02: the PIT check gates the freeze, before any book or gate is computed.
-                pit_code = _refuse_freeze_pit(
-                    args.study,
-                    run_l8_coverage(data, u, facts, sectors, peer_groups_fn=peer_groups_fn,
-                                    market_caps=mcaps).get("pit_check"),
-                    args.json)
+                pit_report = run_l8_coverage(data, u, facts, sectors, peer_groups_fn=peer_groups_fn,
+                                             market_caps=mcaps)
+                pit_code = _refuse_freeze_pit(args.study, pit_report.get("pit_check"), args.json,
+                                              accept_coverage=args.accept_pit_coverage,
+                                              mv_by_year=pit_report.get("mv_check_by_year"))
                 if pit_code is not None:
                     return pit_code
             if args.coverage_only:

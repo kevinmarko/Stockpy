@@ -44,7 +44,7 @@ database. No real money, no Robinhood, no queue, no credentials, no ``.env``.
 
 Usage::
 
-    python -m scripts.lab_scheduler [--dry-run] [--json] [--release-short l5]
+    python -m scripts.lab_scheduler [--dry-run] [--json] [--release-short l5] [--release-pit-coverage l8]
 """
 from __future__ import annotations
 
@@ -358,6 +358,8 @@ class Scheduler:
 
     def freeze_read(self, study: str, end: date, guard_start: str) -> bool:
         argv = self.argv(study, end, "--freeze", "--guard-window-start", guard_start)
+        if self.pit_release_path(study).exists():
+            argv.append("--accept-pit-coverage")
         if self.dry_run:
             self.emit(Event(study, "waiting", f"would freeze the read: {' '.join(argv)}", push=False))
             return False
@@ -365,6 +367,9 @@ class Scheduler:
         if not self.read_path(study).exists():
             if code == bt.PIT_ABORT_EXIT:
                 self.log_pit_abort(study, rep or {})
+                return False
+            if code == bt.PIT_REVIEW_EXIT:
+                self.log_pit_review(study, rep or {})
                 return False
             if code == bt.FREEZE_REFUSED_EXIT:
                 self.log_freeze_refused(study, rep or {})
@@ -406,6 +411,38 @@ class Scheduler:
             "freeze refused: the point-in-time check of FMP's market values aborted "
             f"({'; '.join(reasons) or 'no reason recorded'}); nothing frozen. Not retried automatically: "
             "bring to the operator")))
+
+    def pit_review_marker(self, study: str) -> Path:
+        return self.studies_dir / f".pit_review_{file_name(study)}"
+
+    def pit_release_path(self, study: str) -> Path:
+        return self.studies_dir / f".pit_release_{file_name(study)}"
+
+    def log_pit_review(self, study: str, rep: Dict[str, Any]) -> None:
+        """L8's PIT check said ``bring_to_operator`` (thin market-value coverage): the
+        read is not frozen and is held for the operator. Recorded once (write-once
+        ``.pit_review_<file>`` marker with the verdict, reasons and the by-year table,
+        one ``"<file> freeze refused (pit coverage, with the operator)"`` guards-log
+        line, one error push naming the thin years); later passes skip the group
+        until ``--release-pit-coverage`` writes the release. Never released automatically."""
+        pit = rep.get("pit_check") if isinstance(rep.get("pit_check"), dict) else {}
+        reasons = [str(r) for r in (pit.get("reasons") or [])]
+        table = rep.get("mv_check_by_year") if isinstance(rep.get("mv_check_by_year"), list) else []
+        first = False
+        if not self.dry_run:
+            first = write_once(self.pit_review_marker(study), json.dumps(
+                {"at": self.now_utc.isoformat(), "verdict": "bring_to_operator", "reasons": reasons,
+                 "mv_check_by_year": table}, sort_keys=True))
+            if first:
+                with open(self.studies_dir / LOG_FILE, "a", encoding="utf-8") as fh:
+                    fh.write(json.dumps({"at": self.now_utc.isoformat(),
+                                         "trigger": f"{file_name(study)} freeze refused (pit coverage, "
+                                                    "with the operator)",
+                                         "reasons": reasons}, sort_keys=True) + "\n")
+        self.emit(Event(study, "error", push=first, detail=(
+            "freeze held: the point-in-time check flagged thin FMP market-value coverage "
+            f"({'; '.join(reasons) or 'no reason recorded'}); nothing frozen. Not retried until the "
+            f"operator runs --release-pit-coverage {study}")))
 
     def log_freeze_refused(self, study: str, rep: Dict[str, Any]) -> None:
         """Operator decision 4(a), 2026-11-30: ``lab_backtest`` refused to freeze
@@ -535,6 +572,10 @@ class Scheduler:
                     self.emit(Event(study, "waiting", "freeze refused by the point-in-time check; "
                                     "with the operator", push=False))
                     continue
+                if self.pit_review_marker(study).exists() and not self.pit_release_path(study).exists():
+                    self.emit(Event(study, "waiting", "freeze held by the point-in-time coverage flag; "
+                                    f"with the operator (--release-pit-coverage {study})", push=False))
+                    continue
                 if guard_start is None:
                     # A read frozen without guard B's window could never pass it.
                     self.emit(Event(study, "waiting", guard_why or "L9's common start unknown", push=False))
@@ -625,6 +666,15 @@ def release_short(output_dir: Path, study: str, now_utc: datetime) -> Path:
     return path
 
 
+def release_pit_coverage(output_dir: Path, study: str, now_utc: datetime) -> Path:
+    """The operator's release of a ``bring_to_operator`` PIT verdict: a write-once
+    file, so the next pass freezes with ``--accept-pit-coverage``. It never overrides
+    an abort, unmeasurable or missing check (``lab_backtest`` still refuses those)."""
+    path = Path(output_dir) / "lab_studies" / f".pit_release_{file_name(study)}"
+    write_once(path, json.dumps({"released_at": now_utc.isoformat(), "study": study}, sort_keys=True))
+    return path
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Freeze the paper lab's coverage passes and one-time reads, then push.")
     p.add_argument("--output-dir", type=Path, default=None)
@@ -635,6 +685,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--json", action="store_true")
     p.add_argument("--release-short", choices=GROUP_ORDER + (LOTTERY,), default=None,
                    help="let a study whose frozen coverage is short of 500 names be read")
+    p.add_argument("--release-pit-coverage", choices=("l8",), default=None,
+                   help="operator only: let L8's read freeze although its point-in-time check said "
+                        "bring_to_operator (thin market-value coverage); never overrides an abort")
     return p
 
 
@@ -646,6 +699,10 @@ def main(argv: Optional[Sequence[str]] = None, *, runner: Optional[Runner] = Non
 
     output_dir = args.output_dir or bt.default_output_dir()
     now = now_utc or _now_utc()
+    if args.release_pit_coverage:
+        print(f"released {args.release_pit_coverage}'s PIT coverage flag: "
+              f"{release_pit_coverage(output_dir, args.release_pit_coverage, now)}")
+        return 0
     if args.release_short:
         print(f"released {args.release_short}: {release_short(output_dir, args.release_short, now)}")
         return 0

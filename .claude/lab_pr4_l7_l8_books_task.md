@@ -25,7 +25,8 @@
 - [x] Decision 4(b): PIT thresholds registered in `l8_value.md` before any run;
       `mv_check_by_year` / `pit_verdict`; `--coverage-table`
 - [x] Decision 4(b), 2026-12-02: the PIT verdict gates `--freeze` (abort exit 4, scheduler records once and
-      stops; unmeasurable/missing exit 3, retried); the manual Mac pre-run is dropped
+      stops; unmeasurable/missing exit 3, retried; bring_to_operator exit 5, held until
+      `--release-pit-coverage l8`); the manual Mac pre-run is dropped
 - [x] Decision 4(c): exploratory bounded-split d_t (non-gating)
 - [x] Decision 4(d): L7 estimate snapshots every pass from merge
 - [x] Findings: lr004/lr028, lr007/lr023, lr008/lr022 (catch-up), lr009/lr024, lr010 (L7/L8

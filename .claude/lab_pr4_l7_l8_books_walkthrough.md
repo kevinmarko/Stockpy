@@ -76,3 +76,10 @@ L8's freeze enforces the point-in-time check itself (below).
   unmeasurable, real-check-unmeasurable, missing, pass, dry-run/L7 untouched) and
   `tests/test_lab_scheduler.py` (abort recorded once and not retried; unmeasurable retried).
 - Docs: dated 2026-12-02 notes appended to `docs/experiments/l8_value.md` and `lab_README.md`.
+- **Amendment (operator, same day).** `bring_to_operator` no longer freezes: `lab_backtest` exits
+  `PIT_REVIEW_EXIT` (5) unless `--accept-pit-coverage`; the scheduler records it once
+  (`.pit_review_<file>` marker with verdict, reasons and by-year table; guards-log line
+  `"<file> freeze refused (pit coverage, with the operator)"`; one push) and skips the group.
+  `python -m scripts.lab_scheduler --release-pit-coverage l8` writes the write-once
+  `.pit_release_<file>`; the next pass freezes with `--accept-pit-coverage`. A release never
+  overrides abort, unmeasurable or missing. Only `pass` freezes without a release.

@@ -825,8 +825,11 @@ on one bar series, with a re-score tool) once that lands.
   date of any group changes). A frozen read is write-once and can never be redone, so the
   2026-11-30 note's pre-merge Mac run of the check is replaced by enforcement inside the nightly
   freeze: `scripts/lab_backtest.py --study l8 --freeze` refuses, writing nothing, when the
-  registered `pit_verdict` is `abort`, `unmeasurable` or missing (`pass` and `bring_to_operator`
-  freeze). The thresholds are unchanged. `unmeasurable` or missing is retried next pass like a
+  registered `pit_verdict` is not `pass`: `abort`, `unmeasurable` and missing refuse, and
+  `bring_to_operator` holds the freeze (exit 5) until the operator runs
+  `python -m scripts.lab_scheduler --release-pit-coverage l8` (a write-once
+  `lab_studies/.pit_release_l8_value`; it never overrides an abort), per the 2026-11-30
+  registration's "bring it to the operator". The thresholds are unchanged. `unmeasurable` or missing is retried next pass like a
   failed fetch (exit 3); `abort` (exit 4) is logged once as `"l8_value freeze refused (pit
   abort)"` with one push and not retried until the operator removes
   `lab_studies/.pit_abort_l8_value`. L8's universe, screen, gate and the dates rules are unchanged.
