@@ -385,6 +385,15 @@ def test_marks_value_positions_at_the_as_traded_close(lab):
         def corporate_action_effects_after(self, ids, after):
             return []
 
+        def corporate_action_checked_symbols(self, session_date, action_type):
+            return {"AAA", "BBB", "ZZZ"}
+
+        def open_position_entry_ts_by_strategy(self, ids):
+            return {}
+
+        def split_ex_dates(self, symbols):
+            return {}
+
         def release(self):
             pass
 
@@ -715,6 +724,7 @@ def test_a_split_applied_after_the_close_leaves_a_gap_not_a_mark(lab):
                                          strategy_id=L1_MANAGED, status="accrued", amount=1.0,
                                          created_at=datetime(2019, 3, 29, 9)))
         s.commit()
+    store.mark_corporate_action_checked(["AAA", "BBB"], "2019-03-29", "split")  # br013's check
     store.release()
     raw = pd.DataFrame({"AAA": [10.0], "BBB": [20.0]}, index=pd.to_datetime(["2019-03-29"]))
     held = {L1_RAW: [{"symbol": "AAA", "qty": 40.0, "avg_entry_price": 2.5}],
@@ -805,3 +815,139 @@ def test_a_missing_spy_bar_is_refetched_next_pass_not_read_back_from_the_cache(l
     lab["fetch"].data = lab["data"]
     lab["builder"](NIGHT).run()
     assert sb.target_path(lab["out"], "lab/control/equal_weight", SIGNAL).exists()
+
+
+# --- batch review 16 br013: a split the lab ledger never applied -------------
+
+class _SplitFactsStore:
+    """A lab store whose split facts are set per test (br013)."""
+
+    def __init__(self, checked=(), entry_ts=None, split_ex=None, raise_on_checks=False):
+        self.checked, self.entry_ts = set(checked), dict(entry_ts or {})
+        self.split_ex, self.raise_on_checks = dict(split_ex or {}), raise_on_checks
+
+    def closed_trade_stats_by_strategy(self, ids):
+        return {}
+
+    def corporate_action_income_by_strategy(self, ids):
+        return {}
+
+    def corporate_action_effects_after(self, ids, after):
+        return []
+
+    def corporate_action_checked_symbols(self, session_date, action_type):
+        if self.raise_on_checks:
+            raise RuntimeError("database is locked")
+        assert action_type == "split"
+        return self.checked
+
+    def open_position_entry_ts_by_strategy(self, ids):
+        return self.entry_ts
+
+    def split_ex_dates(self, symbols):
+        return self.split_ex
+
+    def release(self):
+        pass
+
+
+_BR013_DAYS = pd.to_datetime(["2019-04-01", "2019-04-02", "2019-04-03"])
+_BR013_HELD = {L1_RAW: [{"symbol": "AAA", "qty": 100.0, "avg_entry_price": 10.0}]}
+
+
+def _br013_marks(lab, store, raw=None, adj=None):
+    b = lab["builder"](NIGHT)
+    b.open_lab_store = lambda **kw: store
+    raw = raw if raw is not None else pd.DataFrame({"AAA": [10.0, 10.5, 11.0]}, index=_BR013_DAYS)
+    b.write_marks({L1_RAW: {}}, _BR013_HELD, raw, date(2019, 4, 3), 5000.0, adj=adj)
+    gaps = [e.detail for e in b.events if e.kind == "mark_gap" and e.subject == L1_RAW]
+    return lab_sleeve_store.read_marks([L1_RAW]), gaps, b
+
+
+def test_br013_a_name_with_no_split_check_on_the_marked_session_is_a_gap(lab):
+    marks, gaps, _ = _br013_marks(lab, _SplitFactsStore(
+        checked=set(), entry_ts={(L1_RAW, "AAA"): datetime(2019, 4, 1, 15)}))
+    assert marks == []
+    assert gaps and "AAA had no successful split check on 2019-04-03" in gaps[0]
+
+
+def test_br013_a_checked_name_is_marked_as_before(lab):
+    marks, gaps, _ = _br013_marks(lab, _SplitFactsStore(
+        checked={"AAA"}, entry_ts={(L1_RAW, "AAA"): datetime(2019, 4, 1, 15)}))
+    assert gaps == []
+    assert marks and marks[0]["nav"] == pytest.approx(5000.0 + 100 * (11.0 - 10.0))
+
+
+def test_br013_a_name_bought_on_the_marked_session_needs_no_check(lab):
+    # 15:00 UTC on 2019-04-03 is 11:00 ET that session: bought at the as-traded price.
+    marks, gaps, _ = _br013_marks(lab, _SplitFactsStore(
+        checked=set(), entry_ts={(L1_RAW, "AAA"): datetime(2019, 4, 3, 15)}))
+    assert gaps == [] and len(marks) == 1
+
+
+def test_br013_an_unknown_entry_time_still_needs_the_check(lab):
+    marks, gaps, _ = _br013_marks(lab, _SplitFactsStore(checked=set(), entry_ts={(L1_RAW, "AAA"): None}))
+    assert marks == [] and gaps
+
+
+def test_br013_unreadable_split_checks_mean_no_marks_at_all(lab):
+    marks, gaps, b = _br013_marks(lab, _SplitFactsStore(raise_on_checks=True))
+    assert marks == []
+    assert any(e.kind == "error" and "split checks could not be read" in e.detail for e in b.events)
+
+
+def test_br013_bars_showing_a_split_the_ledger_never_recorded_are_a_gap(lab):
+    # A 2:1 split ex 2019-04-02 FMP had not listed: the as-traded close halves,
+    # the adjusted close does not. The ledger checked AAA (nothing listed then).
+    raw = pd.DataFrame({"AAA": [10.0, 5.1, 5.5]}, index=_BR013_DAYS)
+    adj = pd.DataFrame({"AAA": [5.0, 5.1, 5.5]}, index=_BR013_DAYS)
+    store = _SplitFactsStore(checked={"AAA"}, entry_ts={(L1_RAW, "AAA"): datetime(2019, 3, 29, 15)})
+    marks, gaps, _ = _br013_marks(lab, store, raw=raw, adj=adj)
+    assert marks == []
+    assert gaps and "AAA on 2019-04-02" in gaps[0] and "never recorded" in gaps[0]
+
+
+def test_br013_a_split_the_ledger_recorded_near_the_jump_is_marked(lab):
+    raw = pd.DataFrame({"AAA": [20.0, 10.5, 11.0]}, index=_BR013_DAYS)
+    adj = pd.DataFrame({"AAA": [10.0, 10.5, 11.0]}, index=_BR013_DAYS)
+    store = _SplitFactsStore(checked={"AAA"}, entry_ts={(L1_RAW, "AAA"): datetime(2019, 3, 29, 15)},
+                             split_ex={"AAA": ["2019-04-01"]})  # one day off the bar jump: within tolerance
+    marks, gaps, _ = _br013_marks(lab, store, raw=raw, adj=adj)
+    assert gaps == [] and len(marks) == 1
+
+
+def test_br013_a_dividend_sized_gap_between_the_series_is_not_a_split(lab):
+    raw = pd.DataFrame({"AAA": [10.0, 9.8, 10.0]}, index=_BR013_DAYS)  # 3% ex-dividend drop
+    adj = pd.DataFrame({"AAA": [9.7, 9.8, 10.0]}, index=_BR013_DAYS)
+    store = _SplitFactsStore(checked={"AAA"}, entry_ts={(L1_RAW, "AAA"): datetime(2019, 3, 29, 15)})
+    marks, gaps, _ = _br013_marks(lab, store, raw=raw, adj=adj)
+    assert gaps == [] and len(marks) == 1
+
+
+def test_br013_unrecorded_split_days_unit():
+    idx = pd.to_datetime(["2019-04-01", "2019-04-02", "2019-04-03", "2019-04-04"])
+    adj = pd.DataFrame({"S": [10.0, 10.0, 10.0, 10.0], "R": [10.0, 10.0, 10.0, 10.0],
+                        "N": [10.0, np.nan, 0.0, 10.0]}, index=idx)
+    raw = pd.DataFrame({"S": [10.0, 5.0, 5.0, 5.0], "R": [10.0, 10.0, 50.0, 50.0],
+                        "N": [10.0, 5.0, 5.0, 10.0]}, index=idx)
+    # Forward split on 04-02; a 1:5 reverse split on 04-03.
+    assert [d.isoformat() for d, _ in sb.unrecorded_split_days("S", adj, raw, None, date(2019, 4, 4), [])] == [
+        "2019-04-02"]
+    (d, r), = sb.unrecorded_split_days("R", adj, raw, None, date(2019, 4, 4), [])
+    assert d == date(2019, 4, 3) and r == pytest.approx(5.0)
+    # Only sessions after the position opened, and on or before the pinned one.
+    assert sb.unrecorded_split_days("S", adj, raw, date(2019, 4, 2), date(2019, 4, 4), []) == []
+    assert sb.unrecorded_split_days("R", adj, raw, None, date(2019, 4, 2), []) == []
+    # A recorded split within the tolerance accounts for it; outside it does not.
+    assert sb.unrecorded_split_days("S", adj, raw, None, date(2019, 4, 4), ["2019-04-05"]) == []
+    assert len(sb.unrecorded_split_days("S", adj, raw, None, date(2019, 4, 4), ["2019-04-10"])) == 1
+    # Missing, NaN and zero bars are skipped, never read as a move.
+    assert sb.unrecorded_split_days("N", adj, raw, None, date(2019, 4, 4), []) == []
+    assert sb.unrecorded_split_days("ZZZ", adj, raw, None, date(2019, 4, 4), []) == []
+
+
+def test_br013_entry_session_date_is_the_et_date():
+    assert sb.entry_session_date(datetime(2019, 4, 3, 3, 0)) == date(2019, 4, 2)  # 23:00 ET the day before
+    assert sb.entry_session_date(datetime(2019, 4, 3, 15, 0)) == date(2019, 4, 3)
+    assert sb.entry_session_date(None) is None
+    assert sb.entry_session_date(float("nan")) is None

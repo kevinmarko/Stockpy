@@ -446,6 +446,71 @@ def marks_allowed(now_utc: datetime, next_session_day: date) -> bool:
     return now_utc.astimezone(_ET) < opens
 
 
+#: A session whose as-traded move differs from its adjusted move by more than
+#: this factor (either way) is read as a split day. An ordinary cash dividend
+#: moves the two series apart by a few percent; a 5:4 split by 25%.
+SPLIT_EVIDENCE_FACTOR = 1.2
+#: A ledger split whose ex-date is within this many calendar days of the
+#: evidence day accounts for it (FMP's ex-date and the bar jump can differ by a
+#: weekend or a vendor day).
+SPLIT_EX_DATE_TOLERANCE_DAYS = 3
+
+
+def entry_session_date(entry_ts: Any) -> Optional[date]:
+    """The ET calendar date of a position's ``entry_ts`` (naive UTC, as the
+    ledger stores it), or None when it is unknown."""
+    if entry_ts is None:
+        return None
+    try:
+        ts = pd.Timestamp(entry_ts)
+    except (TypeError, ValueError):
+        return None
+    if pd.isna(ts):
+        return None
+    if ts.tzinfo is None:
+        ts = ts.tz_localize("UTC")
+    return ts.tz_convert(_ET).date()
+
+
+def unrecorded_split_days(symbol: str, adj: pd.DataFrame, raw: pd.DataFrame, since: Optional[date],
+                          pinned: date, recorded_ex_dates: Iterable[str]) -> List[Tuple[date, float]]:
+    """Sessions in ``(since, pinned]`` where the bars show a split the ledger
+    never recorded: ``[(session, as-traded move / adjusted move)]``.
+
+    A split moves the as-traded close by its ratio while the adjusted close is
+    continuous, so ``(raw_t/raw_t-1) / (adj_t/adj_t-1)`` lands far from 1;
+    a dividend keeps it within a few percent. ``since`` None scans the whole
+    frame. A missing, non-finite or non-positive bar is skipped (the marks'
+    missing-close gap covers the pinned day). Batch review 16 br013."""
+    if symbol not in adj.columns or symbol not in raw.columns:
+        return []
+    known = []
+    for ex in recorded_ex_dates:
+        try:
+            known.append(date.fromisoformat(str(ex)[:10]))
+        except ValueError:
+            continue
+    pair = pd.concat([pd.to_numeric(adj[symbol], errors="coerce").rename("a"),
+                      pd.to_numeric(raw[symbol], errors="coerce").rename("r")], axis=1)
+    pair = pair[(pair.index <= pd.Timestamp(pinned))]
+    pair = pair[np.isfinite(pair["a"]) & np.isfinite(pair["r"]) & (pair["a"] > 0) & (pair["r"] > 0)]
+    if len(pair) < 2:
+        return []
+    ratio = (pair["r"] / pair["r"].shift(1)) / (pair["a"] / pair["a"].shift(1))
+    bound = math.log(SPLIT_EVIDENCE_FACTOR)
+    out: List[Tuple[date, float]] = []
+    for ts, r in ratio.iloc[1:].items():
+        day = pd.Timestamp(ts).date()
+        if since is not None and day <= since:
+            continue
+        if not math.isfinite(float(r)) or abs(math.log(float(r))) <= bound:
+            continue
+        if any(abs((day - k).days) <= SPLIT_EX_DATE_TOLERANCE_DAYS for k in known):
+            continue
+        out.append((day, float(r)))
+    return out
+
+
 # ---------------------------------------------------------------------------
 # The builder
 # ---------------------------------------------------------------------------
@@ -987,10 +1052,11 @@ class SleeveBuilder:
         if not held_known:
             self.emit("error", "lab", "lab ledger unavailable: open positions unknown, no marks")
             return
-        self.write_marks(started, held, raw, pinned, arm_cash)
+        self.write_marks(started, held, raw, pinned, arm_cash, adj=adj)
 
     def write_marks(self, started: Mapping[str, Any], held: Mapping[str, List[Dict[str, Any]]],
-                    raw: pd.DataFrame, pinned: date, arm_cash: float) -> None:
+                    raw: pd.DataFrame, pinned: date, arm_cash: float,
+                    adj: Optional[pd.DataFrame] = None) -> None:
         from execution.forward_test_sleeves import sleeve_income_by_strategy
 
         store = self.open_lab_store(readonly=True)
@@ -1010,12 +1076,31 @@ class SleeveBuilder:
             except Exception as exc:  # noqa: BLE001 -- fail closed
                 logger.warning("lab sleeves: corporate-action effects unreadable (%s)", exc)
                 late = None
+            # br013: the opposite case -- a split on or before the pinned
+            # session the ledger never applied (that day's check failed, or
+            # FMP listed it late) would value the pre-split qty at the
+            # post-split close. Read what the ledger knows; unreadable = no
+            # marks at all.
+            split_facts: Optional[Tuple[set, Dict[Tuple[str, str], Any], Dict[str, List[str]]]] = None
+            if late is not None:
+                try:
+                    held_syms = {p["symbol"] for rows in held.values() for p in rows}
+                    split_facts = (store.corporate_action_checked_symbols(pinned.isoformat(), "split"),
+                                   store.open_position_entry_ts_by_strategy(list(started)),
+                                   store.split_ex_dates(held_syms))
+                except Exception as exc:  # noqa: BLE001 -- fail closed
+                    logger.warning("lab sleeves: split checks unreadable (%s)", exc)
         finally:
             store.release()
         if late is None:
             self.emit("error", "lab", f"the lab ledger's corporate actions could not be read: no {pinned} "
                                       "marks (a split or dividend after the close would be mixed in)")
             return
+        if split_facts is None:
+            self.emit("error", "lab", f"the lab ledger's split checks could not be read: no {pinned} marks "
+                                      "(an unapplied split could not be ruled out)")
+            return
+        checked, entry_ts, split_ex = split_facts
         late_by: Dict[str, List[str]] = {}
         for eff in late:
             late_by.setdefault(str(eff.get("strategy_id")), []).append(
@@ -1029,6 +1114,27 @@ class SleeveBuilder:
                                            "not the closing book (a gap, never a guess)", push=False)
                 continue
             positions = held.get(sid, [])
+            unchecked, evidence = [], []
+            for p in positions:
+                sym = p["symbol"]
+                opened = entry_session_date(entry_ts.get((sid, sym)))
+                if opened is not None and opened >= pinned:
+                    continue  # bought on the marked session at the as-traded price
+                if sym not in checked:
+                    unchecked.append(sym)
+                if adj is not None:
+                    for day, r in unrecorded_split_days(sym, adj, raw, opened, pinned, split_ex.get(sym, [])):
+                        evidence.append(f"{sym} on {day} (as-traded/adjusted move {r:.3f})")
+            if unchecked:
+                self.emit("mark_gap", sid, f"no {pinned} mark: {', '.join(sorted(unchecked))} had no successful "
+                                           f"split check on {pinned}, so an unapplied split cannot be ruled out "
+                                           "(a gap, never a guess)", push=False)
+                continue
+            if evidence:
+                self.emit("mark_gap", sid, f"no {pinned} mark: the bars show a split the lab ledger never "
+                                           f"recorded ({'; '.join(sorted(evidence))}), so the held qty may be "
+                                           "pre-split (a gap, never a guess)", push=False)
+                continue
             mv = 0.0
             unrealized = 0.0
             missing = []

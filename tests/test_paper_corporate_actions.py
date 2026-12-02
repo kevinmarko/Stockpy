@@ -1596,3 +1596,21 @@ class TestLabLedgerCorporateActions:
             assert _pos(lab, "X", "lab/control/a") == (pytest.approx(400.0), pytest.approx(25.0)), rep
         finally:
             lab.release()
+
+
+def test_split_ex_dates_lists_recorded_splits_per_symbol_only():
+    """Batch review 16 br013: the lab marks read which splits a ledger recorded."""
+    store = _store()
+    assert store.split_ex_dates(["X"]) == {}          # nothing recorded yet
+    assert store.split_ex_dates([]) == {}
+    with session_scope(store.Session) as s:
+        s.add(PaperCorporateAction(symbol="X", ex_date="2026-03-02", action_type="split",
+                                   numerator=2.0, denominator=1.0, ratio=2.0, applied_at=ENTRY))
+        s.add(PaperCorporateAction(symbol="X", ex_date="2025-06-02", action_type="split",
+                                   numerator=3.0, denominator=1.0, ratio=3.0, applied_at=ENTRY))
+        s.add(PaperCorporateAction(symbol="X", ex_date="2026-02-10", action_type="dividend",
+                                   amount_per_share=0.5, applied_at=ENTRY))
+        s.add(PaperCorporateAction(symbol="Y", ex_date="2026-01-05", action_type="split",
+                                   numerator=1.0, denominator=4.0, ratio=0.25, applied_at=ENTRY))
+    assert store.split_ex_dates(["x", "Z"]) == {"X": ["2025-06-02", "2026-03-02"]}
+    assert store.split_ex_dates(["X", "Y"]) == {"X": ["2025-06-02", "2026-03-02"], "Y": ["2026-01-05"]}
