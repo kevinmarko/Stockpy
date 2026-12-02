@@ -6869,13 +6869,14 @@ class RollOrderRequest(BaseModel):
 
 
 #: ``?ledger=`` on the Paper Broker read routes: "main" (default, the main FMP
-#: paper account, response unchanged) or "lab" (the separate paper-lab ledger,
-#: execution/paper_lab_ledger.py). Any other value is a 422.
-PaperLedgerParam = Literal["main", "lab"]
+#: paper account, response unchanged), "lab" (the separate paper-lab ledger,
+#: execution/paper_lab_ledger.py) or "sleeves" (the separate paper-sleeves
+#: ledger, execution/paper_sleeves_ledger.py). Any other value is a 422.
+PaperLedgerParam = Literal["main", "lab", "sleeves"]
 
 
 def _ledger_unavailable_503(what: str, exc: Exception) -> HTTPException:
-    """A lab ledger that cannot be read is a 503 with its honest reason."""
+    """A lab or sleeves ledger that cannot be read is a 503 with its honest reason."""
     return HTTPException(status_code=503, detail=f"{what} unavailable: {exc}")
 
 
@@ -6883,7 +6884,8 @@ def _ledger_unavailable_503(what: str, exc: Exception) -> HTTPException:
 def get_paper_broker_account(ledger: PaperLedgerParam = Query("main")) -> Dict[str, Any]:
     """Paper account totals (pilots/paper_broker.py::get_account). Never 500s: a
     failure is all-None numbers with ``error`` set, never a fabricated 0.
-    ``?ledger=lab`` reads the paper-lab ledger and adds its configuration."""
+    ``?ledger=lab`` / ``?ledger=sleeves`` read the paper-lab / paper-sleeves
+    ledger and add its configuration."""
     try:
         from pilots.paper_broker import get_account
         # The main call is exactly today's (no new argument).
@@ -6892,19 +6894,19 @@ def get_paper_broker_account(ledger: PaperLedgerParam = Query("main")) -> Dict[s
         logger.warning("GET /pilots/paper-broker/account failed: %s", exc)
         body = {"equity": None, "cash": None, "buying_power": None, "unpriced_symbols": None,
                 "error": f"paper account unavailable: {type(exc).__name__}: {exc}"}
-        if ledger == "lab":
-            body["ledger"] = "lab"
+        if ledger != "main":
+            body["ledger"] = ledger
         return body
 
 @app.get("/pilots/paper-broker/positions", dependencies=[Depends(require_read_token)])
 def get_paper_broker_positions(ledger: PaperLedgerParam = Query("main")) -> List[Dict[str, Any]]:
-    """Open paper positions (``?ledger=lab``: the paper-lab ledger's). A read
+    """Open paper positions (``?ledger=lab`` / ``?ledger=sleeves``: that ledger's). A read
     failure is a 503, never an empty list (which would claim "no positions")."""
     try:
-        from pilots.paper_broker import LabLedgerUnavailable, get_positions
+        from pilots.paper_broker import LedgerUnavailable, get_positions
         try:
             return get_positions() if ledger == "main" else get_positions(ledger)
-        except LabLedgerUnavailable as exc:
+        except LedgerUnavailable as exc:
             raise _ledger_unavailable_503("paper positions", exc) from exc
     except HTTPException:
         raise
@@ -6920,15 +6922,15 @@ def get_paper_broker_orders(
     ledger: PaperLedgerParam = Query("main"),
 ) -> List[Dict[str, Any]]:
     """Recent paper orders with their session (order_kind / order time) and fill quote
-    (``?ledger=lab``: the paper-lab ledger's). A read failure is a 503, never an
-    empty list (which would claim "no orders")."""
+    (``?ledger=lab`` / ``?ledger=sleeves``: that ledger's). A read failure is a 503,
+    never an empty list (which would claim "no orders")."""
     try:
-        from pilots.paper_broker import LabLedgerUnavailable, get_orders
+        from pilots.paper_broker import LedgerUnavailable, get_orders
         try:
             if ledger == "main":
                 return get_orders(status=status, limit=limit)
             return get_orders(status=status, limit=limit, ledger=ledger)
-        except LabLedgerUnavailable as exc:
+        except LedgerUnavailable as exc:
             raise _ledger_unavailable_503("paper orders", exc) from exc
     except HTTPException:
         raise
@@ -6944,16 +6946,16 @@ def get_paper_broker_closed_trades(
     ledger: PaperLedgerParam = Query("main"),
 ) -> List[Dict[str, Any]]:
     """Realized-PnL history for flattened/expired/rolled paper positions, with
-    each trade's entry and exit session (``?ledger=lab``: the paper-lab
-    ledger's). A read failure is a 503, never an empty list (which would claim
+    each trade's entry and exit session (``?ledger=lab`` / ``?ledger=sleeves``:
+    that ledger's). A read failure is a 503, never an empty list (which would claim
     "no closed trades")."""
     try:
-        from pilots.paper_broker import LabLedgerUnavailable, get_closed_trades
+        from pilots.paper_broker import LedgerUnavailable, get_closed_trades
         try:
             if ledger == "main":
                 return get_closed_trades(symbol=symbol, limit=limit)
             return get_closed_trades(symbol=symbol, limit=limit, ledger=ledger)
-        except LabLedgerUnavailable as exc:
+        except LedgerUnavailable as exc:
             raise _ledger_unavailable_503("paper closed trades", exc) from exc
     except HTTPException:
         raise

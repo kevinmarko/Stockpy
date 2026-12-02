@@ -7,9 +7,18 @@ import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { api } from "../../api/client";
-import { MOCK_PAPER_PORTFOLIO, MOCK_PAPER_POSITION_DETAIL, mockPaperPositionNotHeld } from "../../api/mock";
-import type { PaperOwnerKind, PaperPortfolioResponse } from "../../api/types";
-import { PositionWorkbench } from "./PositionWorkbench";
+import {
+  MOCK_PAPER_PORTFOLIO,
+  MOCK_PAPER_POSITION_DETAIL,
+  mockPaperPortfolioFor,
+  mockPaperPositionNotHeld,
+} from "../../api/mock";
+import type { PaperOwnerKind, PaperPortfolioPosition, PaperPortfolioResponse } from "../../api/types";
+import { isMainLedgerLeg, legKey, PositionWorkbench } from "./PositionWorkbench";
+
+/** The workbench lists the MAIN ledger only (the fixture also carries sleeves-ledger legs). */
+const MAIN = MOCK_PAPER_PORTFOLIO.positions.filter(isMainLedgerLeg);
+const SLEEVES = MOCK_PAPER_PORTFOLIO.positions.filter((p) => !isMainLedgerLeg(p));
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -21,6 +30,7 @@ function renderWb(
     ownerFilter: PaperOwnerKind | null;
     selectedSymbol: string | null;
     onTrade: (s: string, side: "buy" | "sell") => void;
+    onShowSleevesLedger: () => void;
   }> = {}
 ) {
   const onOwnerFilter = vi.fn();
@@ -33,6 +43,7 @@ function renderWb(
       selectedSymbol={over.selectedSymbol ?? null}
       onSelect={onSelect}
       onTrade={over.onTrade}
+      onShowSleevesLedger={over.onShowSleevesLedger}
     />
   );
   return { onOwnerFilter, onSelect };
@@ -46,9 +57,9 @@ function rowFor(symbol: string) {
 }
 
 describe("PositionWorkbench list", () => {
-  it("renders every fixture position and the select placeholder", () => {
+  it("renders every MAIN-ledger fixture position and the select placeholder", () => {
     renderWb();
-    expect(rows()).toHaveLength(MOCK_PAPER_PORTFOLIO.positions.length);
+    expect(rows()).toHaveLength(MAIN.length);
     expect(screen.getByText(/Select a position/)).toBeInTheDocument();
   });
 
@@ -63,7 +74,7 @@ describe("PositionWorkbench list", () => {
 
   it("with ownerFilter set only that owner's rows render", () => {
     renderWb({ ownerFilter: "manual" });
-    const manual = MOCK_PAPER_PORTFOLIO.positions.filter((p) => p.owner_kind === "manual");
+    const manual = MAIN.filter((p) => p.owner_kind === "manual");
     expect(rows()).toHaveLength(manual.length);
     for (const p of manual) expect(rowFor(p.symbol)).toHaveLength(1);
     expect(rowFor("MFIN")).toHaveLength(0);
@@ -80,7 +91,7 @@ describe("PositionWorkbench list", () => {
   });
 
   it("merge toggle collapses the two SPY legs into one row with '2 owners'", async () => {
-    const spyLegs = MOCK_PAPER_PORTFOLIO.positions.filter((p) => p.symbol === "SPY");
+    const spyLegs = MAIN.filter((p) => p.symbol === "SPY");
     expect(new Set(spyLegs.map((l) => l.strategy_id)).size).toBe(2);
     renderWb();
     expect(rowFor("SPY")).toHaveLength(2);
@@ -98,7 +109,7 @@ describe("PositionWorkbench list", () => {
 
   it("an unpriced row shows 'unpriced' and sorts last", () => {
     renderWb();
-    const unpriced = MOCK_PAPER_PORTFOLIO.positions.find((p) => p.market_value == null)!;
+    const unpriced = MAIN.find((p) => p.market_value == null)!;
     const r = rowFor(unpriced.symbol);
     expect(within(r[0]).getByText("unpriced")).toBeInTheDocument();
     expect(rows()[rows().length - 1]).toBe(r[0]);
@@ -113,8 +124,83 @@ describe("PositionWorkbench list", () => {
   });
 
   it("empty portfolio says so", () => {
-    renderWb({ portfolio: { ...MOCK_PAPER_PORTFOLIO, positions: [], owners: [] } });
-    expect(screen.getByText("No open paper positions.")).toBeInTheDocument();
+    renderWb({ portfolio: { ...MOCK_PAPER_PORTFOLIO, positions: [], owners: [], ledgers: null } });
+    expect(screen.getByText("No open paper positions on the main account.")).toBeInTheDocument();
+    expect(screen.queryByTestId("sleeves-ledger-notice")).not.toBeInTheDocument();
+  });
+});
+
+// batch review 15 br015: from the paper-sleeves switch `positions` mixes two accounts.
+describe("PositionWorkbench with the paper-sleeves ledger", () => {
+  it("the fixture really is mixed-ledger (guards the tests below)", () => {
+    expect(SLEEVES.length).toBeGreaterThan(0);
+    expect(SLEEVES.every((p) => p.ledger === "sleeves")).toBe(true);
+    // WMT is on both ledgers under different owners: the cross-account merge case.
+    expect(MAIN.some((p) => p.symbol === "WMT")).toBe(true);
+    expect(SLEEVES.some((p) => p.symbol === "WMT")).toBe(true);
+  });
+
+  it("never lists a sleeves-ledger leg, so one can never be selected or traded from here", () => {
+    renderWb();
+    const sleevesOnly = SLEEVES.filter((l) => !MAIN.some((m) => m.symbol === l.symbol));
+    expect(sleevesOnly.length).toBeGreaterThan(0);
+    for (const p of sleevesOnly) expect(rowFor(p.symbol)).toHaveLength(0); // AVGO, XLE
+  });
+
+  it("'All' counts main-ledger legs only", () => {
+    renderWb();
+    const group = screen.getByRole("group", { name: /filter by owner/i });
+    expect(within(group).getByRole("button", { name: /^All/ })).toHaveTextContent(`All ${MAIN.length}`);
+  });
+
+  it("says where the sleeves legs went and links to the Sleeves ledger view", async () => {
+    const onShowSleevesLedger = vi.fn();
+    renderWb({ onShowSleevesLedger });
+    const note = screen.getByTestId("sleeves-ledger-notice");
+    expect(note).toHaveTextContent(`${SLEEVES.length} positions on the separate paper-sleeves ledger are not listed here`);
+    await userEvent.click(within(note).getByRole("button", { name: "Sleeves ledger" }));
+    expect(onShowSleevesLedger).toHaveBeenCalledTimes(1);
+  });
+
+  it("merge-by-symbol never nets the two accounts, and weights stay against MAIN equity", async () => {
+    renderWb();
+    await userEvent.click(screen.getByRole("checkbox", { name: /merge same symbol/i }));
+    const wmt = rowFor("WMT");
+    expect(wmt).toHaveLength(1);
+    const mainWmt = MAIN.filter((p) => p.symbol === "WMT");
+    expect(mainWmt).toHaveLength(1);
+    // One owner (main_pipeline): the sleeves WMT leg is not merged in.
+    expect(within(wmt[0]).queryByText(/owners/)).not.toBeInTheDocument();
+    expect(within(wmt[0]).getByText(/main_pipeline/)).toBeInTheDocument();
+    const pct = mainWmt[0].pct_of_equity!;
+    expect(within(wmt[0]).getByText(`${(pct * 100).toFixed(1)}% of equity`)).toBeInTheDocument();
+  });
+
+  it("a legacy main leg and a sleeves leg with the same symbol and strategy get distinct keys", () => {
+    const base = MAIN.find((p) => p.owner_kind === "module" && p.market_value != null)!;
+    const legacy: PaperPortfolioPosition = { ...base, ledger: "main" };
+    const moved: PaperPortfolioPosition = { ...base, ledger: "sleeves", qty: base.qty * 2 };
+    expect(legKey(legacy)).not.toBe(legKey(moved));
+    // A leg from an older backend (no tag) is main.
+    expect(legKey({ ...base, ledger: undefined })).toBe(legKey(legacy));
+
+    const err = vi.spyOn(console, "error").mockImplementation(() => {});
+    renderWb({ portfolio: { ...MOCK_PAPER_PORTFOLIO, positions: [legacy, moved] } });
+    expect(rows()).toHaveLength(1); // only the main leg is listed
+    expect(err.mock.calls.some((c) => String(c[0]).includes("same key"))).toBe(false);
+  });
+
+  it("an unreadable sleeves ledger is named, never silently dropped", () => {
+    renderWb({ portfolio: mockPaperPortfolioFor("unavailable") });
+    const note = screen.getByTestId("sleeves-ledger-notice");
+    expect(note).toHaveTextContent(/Paper-sleeves ledger unavailable: paper-sleeves ledger unreadable/);
+    expect(note).toHaveTextContent(/Its positions are not shown/);
+    expect(rows()).toHaveLength(MAIN.length);
+  });
+
+  it("before the switch (ledger not created yet) there is no notice", () => {
+    renderWb({ portfolio: mockPaperPortfolioFor("not_created") });
+    expect(screen.queryByTestId("sleeves-ledger-notice")).not.toBeInTheDocument();
   });
 });
 
