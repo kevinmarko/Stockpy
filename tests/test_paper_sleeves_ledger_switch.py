@@ -135,8 +135,16 @@ def test_daemon_start_logs_the_overdue_warning(ledger_on, monkeypatch, caplog):
 # Readers: nothing to read before the switch, unavailable after it
 # ---------------------------------------------------------------------------
 
+def _as_main_ledger(monkeypatch, main):
+    """Declare ``main``'s temp database the main paper ledger: only then do
+    the pooled readers pair it with the sleeves ledger (batch review 15,
+    br017; another database is read alone)."""
+    monkeypatch.setattr(psl, "main_paper_database_url", lambda: main._db_url)
+
+
 def test_reader_store_is_none_before_the_switch_and_raises_after(ledger_on, monkeypatch):
     main = _main_store()
+    _as_main_ledger(monkeypatch, main)
     monkeypatch.setattr(settings, "PAPER_SLEEVES_LEDGER_ENABLED", False)
     assert psl.sleeves_reader_store(main_engine=main.engine) is None
     monkeypatch.setattr(settings, "PAPER_SLEEVES_LEDGER_SWITCH_DATE", "2020-01-06")
@@ -172,6 +180,7 @@ def test_module_study_without_a_readable_sleeves_ledger_after_the_switch_fails(l
     from execution import module_sleeve_study as mss
 
     main = _main_store()
+    _as_main_ledger(monkeypatch, main)
     monkeypatch.setattr(settings, "PAPER_SLEEVES_LEDGER_ENABLED", False)
     monkeypatch.setattr(settings, "PAPER_SLEEVES_LEDGER_SWITCH_DATE", "2020-01-06")
     with pytest.raises(psl.SleevesLedgerUnreadable):

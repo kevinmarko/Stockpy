@@ -61,7 +61,8 @@ def forward_test_rows(*, output_dir: Optional[Path] = None, store: Any = None,
     on the main account. Positions, closed trades, realized P&L and income
     are the sum over both ledgers (``ledgers`` lists the ledgers read; each
     row's ``held_qty_by_ledger`` splits the holding). ``store`` is the main
-    store, ``sleeves_store`` the sleeves one (tests)."""
+    store, ``sleeves_store`` the sleeves one (tests); a ``store`` on any other
+    database than the main paper ledger is read alone."""
     from execution.forward_test_ids import FORWARD_TEST_LABELS, all_sleeves
     from settings import settings
 
@@ -84,9 +85,12 @@ def forward_test_rows(*, output_dir: Optional[Path] = None, store: Any = None,
             store = PaperAccountStore(readonly=True)
         stores = [("main", store)]
         if sleeves_store is None:
-            from execution.paper_sleeves_ledger import sleeves_reader_store
+            from execution.paper_sleeves_ledger import is_main_store, sleeves_reader_store
 
-            sleeves_store = sleeves_reader_store(main_engine=getattr(store, "engine", None))
+            # Only the main paper ledger pools the production sleeves ledger; a
+            # store on another database is read alone (batch review 15, br017).
+            if is_main_store(store):
+                sleeves_store = sleeves_reader_store(main_engine=getattr(store, "engine", None))
         if sleeves_store is not None:
             stores.append(("sleeves", sleeves_store))
         for lg, st in stores:

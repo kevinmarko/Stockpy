@@ -379,14 +379,12 @@ def _read_all(db_url: Optional[str], since_naive: Optional[str]):
 def _is_main_default(db_url: Optional[str]) -> bool:
     """Whether ``db_url`` is the main paper ledger (None, or the URL the paper
     store resolves): only then is the sleeves ledger its companion."""
-    if db_url is None:
-        return True
     try:
-        from execution.paper_sleeves_ledger import main_paper_database_url
+        from execution.paper_sleeves_ledger import is_main_database
 
-        return str(db_url) == str(main_paper_database_url())
+        return is_main_database(db_url)
     except Exception:  # noqa: BLE001 -- an explicit other database: main only
-        return False
+        return db_url is None
 
 
 def _read_one(db_url: Optional[str], since_naive: Optional[str], *, main: bool):

@@ -377,7 +377,10 @@ def _rule_arm_sleeve_symbols(studies: Iterable[Any]) -> Dict[str, List[str]]:
         from data.paper_account_store import PaperAccountStore
 
         main_store = PaperAccountStore(readonly=True)
-        entry_ts = dict(main_store.open_position_entry_ts_by_strategy(list(ids)) or {})
+        # Keyed by (ledger, strategy_id, symbol) (batch review 15, br016): an
+        # arm holding one name on both ledgers is ranked by its NEWER entry.
+        entry_ts = {("main", k_sid, k_sym): ts for (k_sid, k_sym), ts in
+                    (main_store.open_position_entry_ts_by_strategy(list(ids)) or {}).items()}
     except Exception as exc:  # noqa: BLE001 -- universe build must never fail on this
         logger.warning("Universe: could not read open rule-arm sleeve positions: %s", exc)
         return {sid: [] for sid in out}
@@ -388,13 +391,13 @@ def _rule_arm_sleeve_symbols(studies: Iterable[Any]) -> Dict[str, List[str]]:
 
         sl_store = sleeves_reader_store(main_engine=getattr(main_store, "engine", None))
         if sl_store is not None:
-            for k, ts in (sl_store.open_position_entry_ts_by_strategy(list(ids)) or {}).items():
-                entry_ts.setdefault(k, ts)
+            for (k_sid, k_sym), ts in (sl_store.open_position_entry_ts_by_strategy(list(ids)) or {}).items():
+                entry_ts[("sleeves", k_sid, k_sym)] = ts
     except Exception as exc:  # noqa: BLE001 -- main's holdings still count
         logger.warning("Universe: could not read rule-arm sleeve positions on the paper-sleeves "
                        "ledger: %s", exc)
     latest: Dict[str, Dict[str, float]] = {}
-    for (strategy_id, sym), ts in (entry_ts or {}).items():
+    for (_ledger, strategy_id, sym), ts in (entry_ts or {}).items():
         sid = ids.get(str(strategy_id))
         if sid is None:
             continue

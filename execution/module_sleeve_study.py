@@ -155,7 +155,8 @@ def load_rows(store: Any = None, *, sleeves_store: Any = None) -> List[Dict[str,
     (``execution/paper_sleeves_ledger.py``) and legacy ones on main; the
     study pools both (operator Q5, 2026-11-30; dated note in
     docs/experiments/m1_module_sleeves.md). ``store`` is the main store;
-    ``sleeves_store`` overrides the sleeves ledger (tests). Raises on any
+    ``sleeves_store`` overrides the sleeves ledger (tests); a ``store`` on
+    any other database than the main paper ledger is read alone. Raises on any
     database error, or when the switch is in effect and the sleeves ledger
     cannot be read: the caller reports "data unavailable" and never freezes."""
     from execution import paper_sleeves_ledger as psl  # noqa: PLC0415
@@ -165,7 +166,9 @@ def load_rows(store: Any = None, *, sleeves_store: Any = None) -> List[Dict[str,
 
         store = PaperAccountStore(readonly=True)
     stores = [(psl.MAIN_LEDGER, store)]
-    if sleeves_store is None:
+    if sleeves_store is None and psl.is_main_store(store):
+        # Only the main paper ledger pools the production sleeves ledger; a
+        # store on another database is read alone (batch review 15, br017).
         sleeves_store = psl.sleeves_reader_store(main_engine=getattr(store, "engine", None))
     if sleeves_store is not None:
         stores.append((psl.LEDGER, sleeves_store))

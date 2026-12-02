@@ -1848,7 +1848,13 @@ def sleeve_legs_from_rows(
     a closed row's ``market_cap`` or ``market_cap_by_key[(strategy_id,
     SYMBOL)]`` for an open one. None only when it is truly unavailable (an
     entry before the runner recorded it, or a row without a market cap): the
-    cost model then uses its unknown-cap tier, as the shadow does."""
+    cost model then uses its unknown-cap tier, as the shadow does.
+
+    An open position tagged ``ledger`` (the pooled read tags every one) is
+    looked up in the ``*_by_key`` maps by ``(ledger, strategy_id, SYMBOL)``,
+    so the same arm holding the same name on the main and the paper-sleeves
+    ledger gets each position's own values (batch review 15, br016); an
+    untagged position (a single-ledger caller) by ``(strategy_id, SYMBOL)``."""
     from execution.rule_arm_ids import rule_arm_id
 
     out: Dict[str, List[Dict[str, Any]]] = {}
@@ -1880,18 +1886,20 @@ def sleeve_legs_from_rows(
         for p in open_by_sid.get(sid, []) or []:
             sym = str(p.get("symbol") or "").upper()
             qty, p0 = _finite(p.get("qty")), _finite(p.get("avg_entry_price"))
+            lg = p.get("ledger")
+            key = (str(lg), sid, sym) if lg else (sid, sym)
             legs.append({
                 "symbol": sym,
-                "source_entry_ts": entry_ts_by_key.get((sid, sym)),
+                "source_entry_ts": entry_ts_by_key.get(key),
                 "source_entry_price": p0,
                 "status": "open" if qty is not None and qty > 0 else "short position",
                 "exit_ts": None,
                 "exit_price": None,
                 "net_ret": None,
                 "qty": qty,
-                "market_cap": _finite((market_cap_by_key or {}).get((sid, sym))),
-                "sleeve_cash": _finite((sleeve_cash_by_key or {}).get((sid, sym))),
-                SLEEVE_ENTRY_FEES_KEY: _finite(fees_by_key.get((sid, sym))),
+                "market_cap": _finite((market_cap_by_key or {}).get(key)),
+                "sleeve_cash": _finite((sleeve_cash_by_key or {}).get(key)),
+                SLEEVE_ENTRY_FEES_KEY: _finite(fees_by_key.get(key)),
                 "notional": (p0 * qty) if p0 is not None and qty is not None and qty > 0 else None,
             })
         out[arm] = legs
@@ -4232,25 +4240,28 @@ def _load_sleeve_legs(
             stores.append(("sleeves", sl))
         mine = [r for r in closed_rows if str(r.get("strategy_id") or "") in id_set]
         opens: Dict[str, List[Any]] = {}
-        entry_ts: Dict[Tuple[str, str], Any] = {}
-        fees: Dict[Tuple[str, str], Optional[float]] = {}
-        caps: Dict[Tuple[str, str], Optional[float]] = {}
-        cash_key: Dict[Tuple[str, str], Optional[float]] = {}
+        # Keyed by (ledger, strategy_id, SYMBOL), each open position tagged with
+        # its ledger (batch review 15, br016): an arm holding one name on both
+        # ledgers keeps each leg's own entry time, fees, cap and cash.
+        entry_ts: Dict[Tuple[str, str, str], Any] = {}
+        fees: Dict[Tuple[str, str, str], Optional[float]] = {}
+        caps: Dict[Tuple[str, str, str], Optional[float]] = {}
+        cash_key: Dict[Tuple[str, str, str], Optional[float]] = {}
         snap_by_ledger: Dict[str, Tuple[Dict[str, Any], Dict[str, Any]]] = {}
         for ledger, st in stores:
             for sid_, lst in (st.open_positions_by_strategy(ids) or {}).items():
-                opens.setdefault(sid_, []).extend(list(lst or []))
-            for k, v in (st.open_position_entry_ts_by_strategy(ids) or {}).items():
-                entry_ts.setdefault(k, v)
-            for k, v in _open_entry_fees(st, ids).items():
-                fees.setdefault(k, v)
+                opens.setdefault(sid_, []).extend(dict(p, ledger=ledger) for p in lst or [])
+            for (k_sid, k_sym), v in (st.open_position_entry_ts_by_strategy(ids) or {}).items():
+                entry_ts[(ledger, str(k_sid), str(k_sym).upper())] = v
+            for (k_sid, k_sym), v in _open_entry_fees(st, ids).items():
+                fees[(ledger, k_sid, k_sym)] = v
             led_rows = [r for r in mine if str(r.get("ledger") or "main") == ledger]
             by_snap, caps_l, cash_snap, cash_key_l = _sleeve_snapshot_fields(
                 st, ids, (r.get("entry_snapshot_id") for r in led_rows))
-            for k, v in caps_l.items():
-                caps.setdefault(k, v)
-            for k, v in cash_key_l.items():
-                cash_key.setdefault(k, v)
+            for (k_sid, k_sym), v in caps_l.items():
+                caps[(ledger, k_sid, k_sym)] = v
+            for (k_sid, k_sym), v in cash_key_l.items():
+                cash_key[(ledger, k_sid, k_sym)] = v
             snap_by_ledger[ledger] = (by_snap, cash_snap)
         rows = []
         for r in mine:
