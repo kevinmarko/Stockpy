@@ -81,6 +81,7 @@ from zoneinfo import ZoneInfo
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+import numpy as np  # noqa: E402
 import pandas as pd  # noqa: E402
 
 from execution import lab_eligibility as le  # noqa: E402
@@ -289,7 +290,13 @@ def target_record(sleeve_id: str, signal_day: pd.Timestamp, fill_day: pd.Timesta
     return rec
 
 
-def l1_vix_hold_reason(fam: Mapping[str, Any], signal_day: Any) -> Optional[str]:
+#: Sessions after the signal day that may pass without a finite VIX print dated on it before L1's managed
+#: target falls back to the as-of print (operator decision 2026-12-02, batch review 16; l1_momentum.md).
+VIX_WAIT_SESSIONS = 2
+
+
+def l1_vix_hold_reason(fam: Mapping[str, Any], signal_day: Any, fallback_out: Optional[Dict[str, Any]] = None
+                       ) -> Optional[str]:
     """Why L1's managed target for ``signal_day`` must wait, or None (lr019).
 
     The backtest's crash filter reads VIX on the signal day itself. The live
@@ -299,8 +306,15 @@ def l1_vix_hold_reason(fam: Mapping[str, Any], signal_day: Any) -> Optional[str]
     VIX cannot change the target, so nothing waits. When SPY is below it, the
     target needs a finite VIX print dated on the signal day (a NULL row, as
     on the 2026-11-27 half day, counts as none); without one it is held and
-    retried next pass, as missing SPY bars are. The rule is unchanged
-    (l1_momentum.md dated note of 2026-11-30)."""
+    re-checked at the next pass, as missing SPY bars are. The rule is
+    unchanged (l1_momentum.md dated note of 2026-11-30) except that the wait
+    is bounded (operator, 2026-12-02): once ``VIX_WAIT_SESSIONS`` NYSE
+    sessions after the signal day have passed (the family calendar up to the
+    build's bars end) with no finite print for it, the target builds on the
+    latest finite print dated before the signal day, the backtest's as-of
+    rule (``lab_books._asof``, at most ``vix_max_staleness`` sessions old),
+    and ``fallback_out`` (when given) records the print used. With no such
+    earlier print either, the target stays held (fail closed)."""
     from validation import lab_books
 
     s = pd.Timestamp(signal_day).normalize()
@@ -312,17 +326,37 @@ def l1_vix_hold_reason(fam: Mapping[str, Any], signal_day: Any) -> Optional[str]
         return None
     vix = extras.get("vix")
     value = None
+    prior_day: Optional[pd.Timestamp] = None
     if vix is not None and len(vix):
-        v = pd.Series(vix, dtype=float)
+        v = pd.Series(vix, dtype=float).replace([np.inf, -np.inf], np.nan).dropna()
         v.index = pd.DatetimeIndex(v.index).normalize()
         hits = v[v.index == s]
-        if len(hits) and math.isfinite(float(hits.iloc[-1])):
+        if len(hits):
             value = float(hits.iloc[-1])
+        earlier = v[v.index < s]
+        if len(earlier):
+            prior_day = pd.Timestamp(earlier.index[-1])
     if value is not None:
         return None
-    return (f"SPY closed below its level a year earlier on {s.date()}, so the crash filter can bind, and VIX "
+    hold = (f"SPY closed below its level a year earlier on {s.date()}, so the crash filter can bind, and VIX "
             f"has no print dated {s.date()} yet (FRED publishes VIXCLS the next morning): the managed target "
-            "is held; retried next pass")
+            "is held; re-checked at the next pass")
+    data_end = fam.get("data_end")
+    if data_end is None or prior_day is None:
+        return hold
+    cal = pd.DatetimeIndex(fam["calendar"])
+    waited = int(((cal > s) & (cal <= pd.Timestamp(data_end).normalize())).sum())
+    if waited < VIX_WAIT_SESSIONS:
+        return hold
+    asof = lab_books._asof(pd.Series(vix, dtype=float), s - pd.Timedelta(days=1), cal,
+                           lab_books.L1Params().vix_max_staleness)
+    if asof is None:
+        return hold + (f"; {waited} sessions have passed, but no finite VIX print dated before {s.date()} is "
+                       f"fresh enough to fall back on (latest {prior_day.date()})")
+    if fallback_out is not None:
+        fallback_out.update({"signal_day": str(s.date()), "vix_asof_date": str(prior_day.date()),
+                             "vix_asof_value": float(asof), "sessions_waited": waited})
+    return None
 
 
 def l4_late_etfs(data: Mapping[str, Any], end: date) -> List[str]:
@@ -571,7 +605,7 @@ class SleeveBuilder:
             if last is None or pd.Timestamp(last).date() != end:
                 self._drop_cache(cache)
                 self.emit("error", family, f"SPY's {col} bars end {last}, not {e}: no targets built; "
-                                           "retried next pass")
+                                           "held, re-checked at the next nightly pass")
                 return None
         vix = self._vix() if family == "l1" else None
         fam = family_schedules(family, data, exclusions, ex_sha, self.cost_model, extra_sessions=[nxt], vix=vix,
@@ -587,7 +621,7 @@ class SleeveBuilder:
         if len(stale) > allowed:
             self._drop_cache(cache)
             self.emit("error", family, f"{len(stale)} of {len(names)} universe and held names have no {e} bar "
-                                       f"(at most {allowed} may lack it): no targets built; retried next pass. "
+                                       f"(at most {allowed} may lack it): no targets built; held, re-checked at the next nightly pass. "
                                        f"First: {', '.join(stale[:10])}")
             return None
         return fam
@@ -847,10 +881,17 @@ class SleeveBuilder:
                         self._drift(sid, path, f"the rebuilt target for {s.date()} differs from the frozen one")
                     continue
                 if sid == MANAGED_SLEEVE_ID:
-                    hold = l1_vix_hold_reason(fam, s)
+                    fb: Dict[str, Any] = {}
+                    hold = l1_vix_hold_reason(fam, s, fb)
                     if hold is not None:
                         self.emit("error", sid, hold)
                         continue
+                    if fb:
+                        rec["vix_asof_fallback"] = fb
+                        self.emit("vix_asof_fallback", sid,
+                                  f"no finite VIX print dated {fb['signal_day']} after {fb['sessions_waited']} "
+                                  f"sessions: the managed target uses the print dated {fb['vix_asof_date']} "
+                                  f"({fb['vix_asof_value']:.2f}), the backtest's as-of rule", push=False)
                 rec["written_late"] = f.date() <= pd.Timestamp(fam["data_end"]).date()
                 rec["created_at"] = self.now_utc.isoformat()
                 if not self.dry_run and lab_files.write_once_json(path, rec):
@@ -1120,7 +1161,9 @@ def rehearse(signal_day: date, out_dir: Path, *, output_dir: Path, cache_dir: Pa
                                     "exposure_log": rec.get("exposure_log")}
             if sid == MANAGED_SLEEVE_ID:
                 # What the live pass would do with this target tonight (lr019).
-                summary["arms"][sid]["vix_hold"] = l1_vix_hold_reason(fam, signal_day)
+                fb2: Dict[str, Any] = {}
+                summary["arms"][sid]["vix_hold"] = l1_vix_hold_reason(fam, signal_day, fb2)
+                summary["arms"][sid]["vix_asof_fallback"] = fb2 or None
     lab_files.replace_atomic(out_dir / "summary.json", lab_files.to_json(summary) + "\n")
     return summary
 

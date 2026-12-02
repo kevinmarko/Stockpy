@@ -69,6 +69,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from execution import lab_files
+from execution.lab_registry import requires_complete_book
 from settings import settings
 
 logger = logging.getLogger("LabSleeves")
@@ -508,6 +509,12 @@ async def run_lab_sleeves(
                 target_qty, unfillable = plan_targets(tgt["weights"], quotes, equity)
                 if tgt["weights"] and not target_qty:
                     row["skip"] = "no target name has a live quote: no plan this cycle"
+                    continue
+                if unfillable and requires_complete_book(sid):
+                    # A degraded book is a different strategy (L4 decision 5): write nothing (the
+                    # plan is write-once) and look again at the next cycle.
+                    row["skip"] = ("no live quote for " + ", ".join(unfillable)
+                                   + ": this group never trades a degraded book, no plan this cycle; retries next cycle")
                     continue
                 plan = {
                     "strategy_id": sid, "fill_day": fill.isoformat(), "signal_day": tgt.get("signal_day"),
