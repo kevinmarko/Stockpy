@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import uuid
 from datetime import date, datetime
 from typing import Any, Dict, List, Optional
 
@@ -43,6 +44,34 @@ class StitchedGoogleTrends(Base):
 BATCH_COMPLETE = "complete"
 BATCH_PARTIAL = "partial"
 BATCH_FAILED = "failed"
+
+#: Batch kinds. A ``full`` batch downloads the whole year as overlapping
+#: windows and is stitched from scratch. An ``incremental`` batch downloads
+#: only the newest window and splices it onto the stored series
+#: (``GoogleTrendsStitcher.splice_newest_window``).
+#:
+#: The kind is carried by the ``batch_id`` itself: an incremental batch's id
+#: starts with ``INCREMENTAL_BATCH_PREFIX`` (``new_batch_id``); every other id,
+#: including every row written before incremental refresh existed, is full.
+#: A column would need a migration, and the read-only stores (the Search
+#: Attention API, the pipeline's ASVI step) cannot run one, so a viewer
+#: started before the daemon migrated would fail every batch query.
+BATCH_KIND_FULL = "full"
+BATCH_KIND_INCREMENTAL = "incremental"
+INCREMENTAL_BATCH_PREFIX = "inc-"
+
+
+def new_batch_id(kind: str = BATCH_KIND_FULL) -> str:
+    """A fresh ``batch_id`` that encodes ``kind`` (see ``INCREMENTAL_BATCH_PREFIX``)."""
+    token = uuid.uuid4().hex
+    return INCREMENTAL_BATCH_PREFIX + token if kind == BATCH_KIND_INCREMENTAL else token
+
+
+def batch_kind(batch_id: Optional[str]) -> str:
+    """The kind a ``batch_id`` encodes: incremental or full."""
+    if batch_id and batch_id.startswith(INCREMENTAL_BATCH_PREFIX):
+        return BATCH_KIND_INCREMENTAL
+    return BATCH_KIND_FULL
 
 #: The text a batch ``reason`` carries when Google's rate limit cut the
 #: download short: ``"rate-limit cooldown"`` for a failed batch, and
@@ -260,11 +289,14 @@ class TrendsStore:
                     for row in rows
                 )
 
-    def latest_batch(self, query_term: str, *, complete_only: bool = True) -> Optional[dict]:
+    def latest_batch(
+        self, query_term: str, *, complete_only: bool = True, kind: Optional[str] = None,
+    ) -> Optional[dict]:
         """The most recent batch for a term as a dict, or ``None``.
 
-        ``complete_only`` skips partial and failed batches. Never raises: a
-        missing table or a DB error reads as ``None``.
+        ``complete_only`` skips partial and failed batches. ``kind`` limits the
+        search to one batch kind (see ``batch_kind``). Never raises: a missing
+        table or a DB error reads as ``None``.
         """
         try:
             session = self.Session()
@@ -272,6 +304,8 @@ class TrendsStore:
                 query = session.query(TrendsDownloadBatch).filter_by(query_term=query_term)
                 if complete_only:
                     query = query.filter(TrendsDownloadBatch.status == BATCH_COMPLETE)
+                if kind is not None:
+                    query = query.filter(_kind_filter(kind))
                 row = query.order_by(TrendsDownloadBatch.started_at.desc()).first()
                 return _batch_to_dict(row) if row is not None else None
             finally:
@@ -440,6 +474,84 @@ class TrendsStore:
             logger.warning("TrendsStore.last_attempts: %s", exc)
             return {}
 
+    def count_batches_since(self, since: datetime) -> Optional[int]:
+        """How many download batches (any status) started at or after ``since``.
+
+        The daemon's rolling-hour spread cap reads it, so the pacing survives a
+        restart. ``None`` on any error (the caller fails closed, never ``0``).
+        """
+        try:
+            session = self.Session()
+            try:
+                return int(
+                    session.query(func.count(TrendsDownloadBatch.batch_id))
+                    .filter(TrendsDownloadBatch.started_at >= since)
+                    .scalar() or 0
+                )
+            finally:
+                session.close()
+        except Exception as exc:
+            logger.warning("TrendsStore.count_batches_since: %s", exc)
+            return None
+
+    def complete_incremental_batches_since(
+        self, query_term: str, since: Optional[datetime],
+    ) -> list[dict]:
+        """A term's complete incremental batches that started after ``since``
+        (all of them when ``since`` is None), newest first, as
+        ``_batch_to_dict`` dicts. The Search Attention view uses them to show
+        how the stored series moved on from its last full download. ``[]`` on
+        any error.
+        """
+        try:
+            session = self.Session()
+            try:
+                query = (
+                    session.query(TrendsDownloadBatch)
+                    .filter_by(query_term=query_term)
+                    .filter(TrendsDownloadBatch.status == BATCH_COMPLETE)
+                    .filter(_kind_filter(BATCH_KIND_INCREMENTAL))
+                )
+                if since is not None:
+                    query = query.filter(TrendsDownloadBatch.started_at > since)
+                rows = query.order_by(TrendsDownloadBatch.started_at.desc()).all()
+                return [_batch_to_dict(r) for r in rows]
+            finally:
+                session.close()
+        except Exception as exc:
+            logger.warning("TrendsStore.complete_incremental_batches_since: %s", exc)
+            return []
+
+    def last_full_completes(self) -> dict[str, datetime]:
+        """Per term, the start time of its newest complete **full** batch.
+
+        The daemon uses it to decide whether a due term can be refreshed
+        incrementally or needs a full download (``GOOGLE_TRENDS_FULL_REFRESH_DAYS``).
+        A term with no complete full batch is absent. ``{}`` on any error, so
+        the daemon falls back to full downloads.
+        """
+        try:
+            session = self.Session()
+            try:
+                return {
+                    term: ts
+                    for term, ts in (
+                        session.query(
+                            TrendsDownloadBatch.query_term,
+                            func.max(TrendsDownloadBatch.started_at),
+                        )
+                        .filter(TrendsDownloadBatch.status == BATCH_COMPLETE)
+                        .filter(_kind_filter(BATCH_KIND_FULL))
+                        .group_by(TrendsDownloadBatch.query_term)
+                        .all()
+                    )
+                }
+            finally:
+                session.close()
+        except Exception as exc:
+            logger.warning("TrendsStore.last_full_completes: %s", exc)
+            return {}
+
     def list_terms_with_batches(self) -> list[str]:
         """Terms with at least one complete batch, sorted. ``[]`` on any error."""
         try:
@@ -461,7 +573,11 @@ class TrendsStore:
     def prune_raw_batches(self, query_term: str, keep: int) -> int:
         """Bound a term's raw data to its newest ``keep`` batches of each kind.
 
-        - Complete batches: the newest ``keep`` are kept.
+        - Complete batches: the newest ``keep`` **full** and the newest
+          ``keep`` **incremental** ones are kept, counted separately. Counted
+          together, two weeks of daily incremental batches would push out the
+          term's only full batch, which is what the Search Attention screen
+          draws its windows and seams from.
         - Partial/failed batches: the newest ``keep`` are kept, and once a
           complete batch exists, any older than the oldest kept complete one
           are dropped too. This bounds growth for a term that never completes
@@ -483,9 +599,12 @@ class TrendsStore:
                 .all()
             )
             complete = [b for b in batches if b.status == BATCH_COMPLETE]
+            full = [b for b in complete if _kind_of(b) == BATCH_KIND_FULL]
+            incremental = [b for b in complete if _kind_of(b) == BATCH_KIND_INCREMENTAL]
             other = [b for b in batches if b.status != BATCH_COMPLETE]
-            doomed = [b.batch_id for b in complete[keep:]]
-            cutoff = complete[: keep][-1].started_at if complete else None
+            kept_complete = full[:keep] + incremental[:keep]
+            doomed = [b.batch_id for b in full[keep:] + incremental[keep:]]
+            cutoff = min(b.started_at for b in kept_complete) if kept_complete else None
             for i, b in enumerate(other):
                 if i >= keep or (cutoff is not None and b.started_at < cutoff):
                     doomed.append(b.batch_id)
@@ -512,6 +631,17 @@ class TrendsStore:
             return deleted
 
 
+def _kind_of(row: TrendsDownloadBatch) -> str:
+    """A batch row's kind, read from its id (see ``batch_kind``)."""
+    return batch_kind(row.batch_id)
+
+
+def _kind_filter(kind: str):
+    """SQL filter for one batch kind (see ``INCREMENTAL_BATCH_PREFIX``)."""
+    is_incremental = TrendsDownloadBatch.batch_id.like(f"{INCREMENTAL_BATCH_PREFIX}%")
+    return is_incremental if kind == BATCH_KIND_INCREMENTAL else ~is_incremental
+
+
 def _batch_to_dict(row: TrendsDownloadBatch) -> dict[str, Any]:
     return {
         "batch_id": row.batch_id,
@@ -522,4 +652,5 @@ def _batch_to_dict(row: TrendsDownloadBatch) -> dict[str, Any]:
         "windows_fetched": row.windows_fetched,
         "status": row.status,
         "reason": row.reason,
+        "kind": _kind_of(row),
     }

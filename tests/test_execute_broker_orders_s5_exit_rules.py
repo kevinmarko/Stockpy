@@ -36,6 +36,8 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from tests._repo_walk import iter_repo_files
+
 import main_orchestrator
 from execution.broker_base import OrderSide, OrderType, PositionSnapshot
 from tests.test_execute_broker_orders import MockBroker, _FakeKillSwitch, _PassThroughRiskGate, _make_ts_store
@@ -507,12 +509,14 @@ def test_the_store_cooldown_query_reads_several_reasons():
 _ALLOWED_NAMERS = {"settings.py", "settings_keysets.py", "shared/env_io.py", "main_orchestrator.py",
                    "data/paper_account_store.py", "execution/trade_context.py",
                    "execution/rule_study_promotion.py", "execution/rule_studies.py", "execution/rule_shadow.py",
-                   "execution/rule_study_read.py", "scripts/rule_study_report.py", "pilots/rule_studies.py"}
+                   "execution/rule_study_read.py", "scripts/rule_study_report.py", "pilots/rule_studies.py",
+                   # Disclosure + deployable=False while active (audit group D, w217); sizes nothing.
+                   "execution/validation_owner.py"}
 
 
 def test_only_the_paper_path_and_its_writers_name_the_keys():
     named = set()
-    for path in _REPO.rglob("*.py"):
+    for path in iter_repo_files("*.py", _REPO):
         rel = path.relative_to(_REPO).as_posix()
         if rel.startswith(("tests/", "legacy/", ".venv/", "node_modules/")) or "/node_modules/" in rel:
             continue

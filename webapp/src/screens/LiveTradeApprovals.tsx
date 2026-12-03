@@ -35,13 +35,21 @@ export function LiveTradeApprovals() {
   const approveMutation = useMutation((token: string) => api.approveLiveTrade(token));
   const rejectMutation = useMutation((token: string) => api.rejectLiveTrade(token));
 
+  const openConfirm = (kind: "approve" | "reject", proposal: LiveTradeProposal) => {
+    approveMutation.reset();
+    rejectMutation.reset();
+    setConfirmAction({ kind, proposal });
+  };
+
   const activeMutation = confirmAction?.kind === "approve" ? approveMutation : rejectMutation;
 
   const handleConfirm = async () => {
     if (!confirmAction) return;
     const mutation = confirmAction.kind === "approve" ? approveMutation : rejectMutation;
-    await mutation.run(confirmAction.proposal.token);
-    if (!mutation.error) {
+    // run() resolves undefined on failure; `mutation.error` here is the previous
+    // render's snapshot, so it must not decide whether to close the modal.
+    const r = await mutation.run(confirmAction.proposal.token);
+    if (r !== undefined) {
       setConfirmAction(null);
       pending.reload();
     }
@@ -124,13 +132,13 @@ export function LiveTradeApprovals() {
                           <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
                             <Button
                               variant="primary"
-                              onClick={() => setConfirmAction({ kind: "approve", proposal: p })}
+                              onClick={() => openConfirm("approve", p)}
                             >
                               Approve
                             </Button>
                             <Button
                               variant="neutral"
-                              onClick={() => setConfirmAction({ kind: "reject", proposal: p })}
+                              onClick={() => openConfirm("reject", p)}
                             >
                               Reject
                             </Button>

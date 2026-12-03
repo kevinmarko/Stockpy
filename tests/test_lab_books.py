@@ -399,3 +399,65 @@ def test_realized_vol_treats_a_near_constant_book_as_degenerate():
     assert lb.realized_vol(flat, cal[-1], 126) is None
     out = lb.managed_exposure(flat, cal[-1], pd.Series(100.0, index=cal), None, cal)
     assert out["exposure"] is None
+
+
+# --- lr035 (review 2026-11-30): managed weights are the logged exposure -------
+
+@pytest.mark.parametrize("crash", [False, True], ids=["no_crash", "forced_crash"])
+def test_l1_managed_weights_sum_to_the_logged_exposure(crash):
+    """Every managed fill's weights add up to the exposure logged for its signal
+    day (the rest is cash), and a forced crash-filter month (SPY below its level
+    a year earlier and VIX above 25 on the signal day) halves it."""
+    cal, close, _spy = _panel(900, 40, seed=5)
+    close = 30.0 * (close / 30.0) ** 2.5  # a volatile book, so the vol target scales it below 1
+    spy = pd.Series(np.linspace(200.0, 100.0, len(cal)) if crash else np.linspace(100.0, 200.0, len(cal)),
+                    index=cal)
+    vix = pd.Series(40.0, index=cal)
+    out = _l1(close, spy, vix, cal)
+    fills = lb.fill_days(cal, sorted(pd.Timestamp(e["signal_day"]) for e in out["exposure_log"]), 1)
+    by_fill = {fills[pd.Timestamp(e["signal_day"])]: e for e in out["exposure_log"]
+               if pd.Timestamp(e["signal_day"]) in fills}
+    sched = out["schedules"]["managed"]
+    assert sched
+    for f, w in sched.items():
+        e = by_fill[f]
+        assert sum(w.values()) == pytest.approx(e["exposure"], abs=1e-12)
+        assert e["crash_filter"] is crash and e["vix_known"]
+        unscaled = min(1.0, lb.L1Params().vol_target / e["book_vol"])
+        assert e["exposure"] == pytest.approx(unscaled * (0.5 if crash else 1.0), abs=1e-12)
+    assert min(sum(w.values()) for w in sched.values()) < 0.9  # partly in cash, crash or not
+    if crash:
+        assert out["crash_filter_months"] == len(sched)
+        assert max(sum(w.values()) for w in sched.values()) <= 0.5 + 1e-12
+
+
+def test_spy_below_year_ago_is_the_crash_filters_market_leg():
+    cal = pd.bdate_range("2020-01-01", periods=300)
+    falling = pd.Series(np.linspace(200.0, 100.0, 300), index=cal)
+    rising = pd.Series(np.linspace(100.0, 200.0, 300), index=cal)
+    assert lb.spy_below_year_ago(falling, cal[-1], cal)
+    assert not lb.spy_below_year_ago(rising, cal[-1], cal)
+    assert not lb.spy_below_year_ago(falling, cal[100], cal)  # no close a year back: unknown, not down
+    assert not lb.spy_below_year_ago(falling, pd.Timestamp("2030-01-01"), cal)
+
+
+# --- lr045 (review 2026-11-30): the worst calendar month ------------------------
+
+def test_worst_calendar_month_is_compounded_within_each_month():
+    idx = pd.to_datetime(["2020-01-30", "2020-01-31", "2020-02-03", "2020-02-04", "2020-03-02"])
+    r = pd.Series([0.10, -0.05, -0.10, -0.10, np.nan], index=idx)
+    period, value = lb.worst_calendar_month(r)
+    assert period == "2020-02" and value == pytest.approx(0.9 * 0.9 - 1.0)
+    assert lb.worst_calendar_month(pd.Series([np.nan], index=idx[:1])) is None
+
+
+def test_summary_reports_the_worst_month_of_its_window():
+    cal = pd.bdate_range("2020-01-01", periods=200)
+    close = pd.DataFrame({"A": 100 * np.exp(np.linspace(0, 0.5, 200)), "B": 100.0}, index=cal)
+    close.loc[cal[120]:, "A"] *= 0.8  # a lasting 20% fall in one month
+    book = lb.simulate_book("t", close, {cal[1]: {"A": 1.0}}, ZeroCost())
+    s = book.summary()
+    want = lb.worst_calendar_month(book.returns)
+    assert (s["worst_month_period"], s["worst_month"]) == want and s["worst_month"] < 0
+    empty = lb.simulate_book("t", close, {}, ZeroCost()).summary()
+    assert empty["worst_month"] is None and empty["worst_month_period"] is None

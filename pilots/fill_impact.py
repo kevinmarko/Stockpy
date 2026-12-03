@@ -19,6 +19,11 @@ Honesty rules (CONSTRAINT #4):
 
 Stdlib only (``json``, ``math``, ``typing``), per the pilots dependency-light
 allowlist (``tests/test_pilots_strategy_matrix.py``).
+
+Ledger-agnostic: it summarizes the rows its caller read. Its callers read the
+MAIN paper ledger (or the lab's); a paper sleeve's fills on the paper-sleeves
+ledger (from PAPER_SLEEVES_LEDGER_SWITCH_DATE) are not in them yet (disclosed;
+the experiments detail says so in its ``reason``).
 """
 from __future__ import annotations
 

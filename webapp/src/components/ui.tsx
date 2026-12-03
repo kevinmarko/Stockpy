@@ -11,7 +11,7 @@ import {
   type TableHTMLAttributes,
 } from "react";
 import type { Headline, PilotCategory } from "../api/types";
-import { fmtNum, fmtPct, timeAgo } from "../format";
+import { fmtNum, fmtPbo, fmtPct, isSingleTrialPbo, timeAgo } from "../format";
 import { categoryColor, theme } from "../theme";
 
 /**
@@ -317,10 +317,12 @@ export function HonestyRow({ h }: { h: Headline }) {
         value={h.dsr == null ? "—" : fmtNum(h.dsr, 3)}
         good={h.dsr == null ? null : h.dsr > 0.95}
       />
+      {/* A single-trial PBO is the gate's 0.0 convention, not a measurement:
+          labeled and neutral, never a green "0.00". */}
       <MetricBadge
         label="PBO"
-        value={h.pbo == null ? "—" : fmtNum(h.pbo, 2)}
-        good={h.pbo == null ? null : h.pbo < 0.5}
+        value={fmtPbo(h.pbo, h.pbo_basis, 2)}
+        good={h.pbo == null || isSingleTrialPbo(h.pbo_basis, h.pbo) ? null : h.pbo < 0.5}
       />
       <MetricBadge
         label="Sharpe"

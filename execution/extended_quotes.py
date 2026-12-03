@@ -118,6 +118,9 @@ EXT_UNKNOWN_SESSION = "ext_unknown_session"
 EXT_CLOCK_FAILED = "ext_clock_failed"
 EXT_MULTI_LEG = "ext_multi_leg"
 EXT_INSUFFICIENT_FUNDS = "ext_insufficient_funds"
+#: The paper store refused the fill on ledger grounds (a sleeve entry on the
+#: main account after the paper-sleeves switch, or a wrong-ledger id).
+EXT_LEDGER_REFUSED = "ext_ledger_refused"
 #: A paper sleeve re-read the clock right before an order and the cycle's
 #: session was over (e.g. a run that began at 15:59:58 reaching 16:00).
 EXT_SESSION_ENDED = "ext_session_ended"

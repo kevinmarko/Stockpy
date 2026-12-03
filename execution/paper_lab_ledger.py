@@ -58,10 +58,16 @@ def resolve_paper_lab_database_url() -> Tuple[Optional[str], Optional[str]]:
     return _resolve(_pas.resolve_database_url())
 
 
+def ledger_enabled() -> bool:
+    """False only when the ledger is switched off on purpose. When True, a None
+    URL from :func:`lab_ledger_url` means it could not be resolved."""
+    return bool(getattr(settings, "PAPER_LAB_LEDGER_ENABLED", True))
+
+
 def lab_ledger_url() -> Tuple[Optional[str], Optional[str]]:
     """``(url, None)`` for the lab ledger's database, or ``(None, reason)``
     when the ledger is disabled or has no safe database. Never raises."""
-    if not bool(getattr(settings, "PAPER_LAB_LEDGER_ENABLED", True)):
+    if not ledger_enabled():
         return None, "lab ledger disabled (PAPER_LAB_LEDGER_ENABLED=false)"
     try:
         return resolve_paper_lab_database_url()
@@ -278,9 +284,13 @@ def start_date() -> Optional[date]:
 def lab_status(now: Optional[datetime] = None) -> Dict[str, Any]:
     """Configuration and availability for the API. No account numbers here:
     those come from the ledger itself, never from configuration."""
+    from shared.market_hours import et_session_date
+
     url, reason = lab_ledger_url()
     sd = start_date()
-    today = (now or datetime.now(timezone.utc)).date()
+    # lr034: the start date is an ET session date, so "started" compares the ET
+    # date (a UTC date says "started" from 19:00 ET the evening before).
+    today = et_session_date(now or datetime.now(timezone.utc))
     return {
         "ledger": LEDGER,
         "available": url is not None,

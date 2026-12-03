@@ -11,7 +11,7 @@ import { MOCK_MODE } from "./mockMode";
 import { ApiError, ForecastBackfillConflictError, JobConflictError, JobsListResponse } from "./types";
 import type {
   DiagnosticCard, DiagnosticsIndex, ExperimentCurvePoint, ExperimentDetail, ExperimentRow, ExperimentTrade, ExperimentsSnapshot,
-  LabScoreboardRow, LabScoreboardSection, LabScoreboardSnapshot,
+  LabScoreboardRow, LabScoreboardSection, LabScoreboardSnapshot, TestingHealth,
   M1Block, M1Blinding, RuleStudyPreregistered, RuleStudyQueueRow, RuleStudySlots,
 } from "./types"; // FE-2
 import type { EntryDecisionComparison, EntryDecisionGroup, EntryDecisionsResponse, RuleStudiesResponse, RuleStudy, RuleStudySampleEta, SampleEtaRow, RuleStudyDetailResponse, RuleStudyEntryRow, RuleStudyPromotionsResponse, RuleStudyRollbackResult, ForwardTestSnapshot, KellyPace, PaperOutcomesSnapshot, StrategyReportCardSnapshot,
@@ -41,6 +41,7 @@ import type { EntryDecisionComparison, EntryDecisionGroup, EntryDecisionsRespons
   BrinsonFachlerSectorDetail,
   CommandManifest,
   CoverageStatus,
+  DiscoveryAutoWatch,
   DiscoveryCandidate,
   ExecutionQueue,
   ExecutionQueueParams,
@@ -78,6 +79,7 @@ import type { EntryDecisionComparison, EntryDecisionGroup, EntryDecisionsRespons
   LatencyHeatmap,
   LatencySample,
   Headline,
+  PboBasis,
   Holding,
   IntervalUpdateResult,
   ExecutionModeUpdateRequest,
@@ -306,6 +308,10 @@ const SECTOR_SNAPSHOT: Record<string, { pe: number; change_pct: number }> = {
   Industrials: { pe: 20.5, change_pct: 0.0023 },
 };
 
+// `pboBasis` mirrors validation/pbo_basis.py: a measured PBO is "cpcv", no
+// backtest at all is null, and a one-trial adapter is "single_trial" with the
+// documented PBO 0.0 / DSR 1.0 convention (macd-trend below) -- the honest
+// "passes the gate but is not a measurement" shape the screens must label.
 function h(
   sharpe: number | null,
   dsr: number | null,
@@ -313,11 +319,13 @@ function h(
   dd: number | null,
   deployable: boolean,
   stress = true,
+  pboBasis: PboBasis | null = pbo == null ? null : "cpcv",
 ): Headline {
   return {
     sharpe,
     dsr,
     pbo,
+    pbo_basis: pboBasis,
     max_drawdown: dd,
     deployable,
     stress_gate_passed: stress,
@@ -548,7 +556,8 @@ const RAW: Array<{
     category: "Momentum",
     description:
       "MACD + Aroon trend confirmation with a chop filter to suppress false crossovers. Medium-horizon momentum with a volatility-aware corridor.",
-    headline: h(1.01, 0.965, 0.29, 0.21, true),
+    // Single-trial adapter: PBO 0.0 / DSR 1.0 are conventions, not measurements.
+    headline: h(1.01, 1.0, 0.0, 0.21, true, true, "single_trial"),
     long_only: false,
     hasCurve: true,
     drift: 0.12,
@@ -1963,7 +1972,7 @@ export function mockDynamicWeights(variant: DynamicWeightsVariant = "partial"): 
     multiplier: 0.61, pinned: false,
     gate: {
       verdict: "failed", strategy_id: "cross_sectional_momentum", proxy: false,
-      pbo: 0.867, dsr: 1.0, sharpe: 0.986, max_drawdown: 0.164, run_date: "2026-11-15", factor: 0.5,
+      pbo: 0.867, pbo_basis: "cpcv", dsr: 1.0, sharpe: 0.986, max_drawdown: 0.164, run_date: "2026-11-15", factor: 0.5,
     },
     ic: { status: "ok", mean_ic: -0.18, t_nw: -2.4, n_days: 61, n_eff: 6.1, horizon_days: 10, factor: 0.75 },
     lambda: 0.5,
@@ -1976,17 +1985,19 @@ export function mockDynamicWeights(variant: DynamicWeightsVariant = "partial"): 
   const trend: DynamicWeightsModule = {
     module: "aroon_trend", base_weight: 15, proposed_weight: 11.3, applied_weight: 15,
     multiplier: 0.75, pinned: false,
-    gate: { verdict: "never_validated", strategy_id: null, proxy: null, pbo: null, dsr: null, sharpe: null, max_drawdown: null, run_date: null, factor: 0.75 },
+    gate: { verdict: "never_validated", strategy_id: null, proxy: null, pbo: null, pbo_basis: null, dsr: null, sharpe: null, max_drawdown: null, run_date: null, factor: 0.75 },
     ic: { status: "immature", mean_ic: 0.02, t_nw: null, n_days: 22, n_eff: 2.2, horizon_days: 10, factor: null },
     lambda: 1.0,
     reasons: ["never validated alone: gate prior only", "IC immature (n_eff 2.2): not used yet"],
   };
   const value: DynamicWeightsModule = {
     // Illustrative numbers; module/verdict pairing matches the live registry
-    // (dividend_quality -> dividend_yield_edgar_pit is deployable).
+    // (dividend_quality -> dividend_yield_edgar_pit is deployable). A one-trial
+    // adapter: its PBO 0.0 passes the gate by convention and is rendered
+    // "— (single trial)", never as a measured 0.00.
     module: "dividend_quality", base_weight: 25, proposed_weight: 25, applied_weight: 25,
     multiplier: 1.0, pinned: false,
-    gate: { verdict: "deployable", strategy_id: "dividend_yield_edgar_pit", proxy: false, pbo: 0.31, dsr: 0.97, sharpe: 0.82, max_drawdown: 0.18, run_date: "2026-11-14", factor: 1.0 },
+    gate: { verdict: "deployable", strategy_id: "dividend_yield_edgar_pit", proxy: false, pbo: 0.0, pbo_basis: "single_trial", dsr: 1.0, sharpe: 0.82, max_drawdown: 0.18, run_date: "2026-11-14", factor: 1.0 },
     ic: { status: "ok", mean_ic: 0.01, t_nw: 0.3, n_days: 61, n_eff: 6.1, horizon_days: 10, factor: 1.0 },
     lambda: 0.5,
     reasons: ["gate deployable", "live IC indistinguishable from zero"],
@@ -2287,6 +2298,10 @@ const MOCK_DANGEROUS_KEYS = new Set([
   "ROBINHOOD_EXECUTION_MODE",
   // 2026-11-25: real-money BUY round-up floor (never above the per-order cap).
   "ROBINHOOD_MIN_NOTIONAL_PER_ORDER",
+  // 2026-11-30 (safety sweep sw001): the paper/live posture and the real-money
+  // per-order cap.
+  "PAPER_TRADING",
+  "ROBINHOOD_MAX_NOTIONAL_PER_ORDER",
   "DAEMON_AGENTIC_QUEUE_MODE",
   // 2026-11-21: dynamic signal-weight mode (signals/dynamic_weights.py).
   "DYNAMIC_SIGNAL_WEIGHTS_MODE",
@@ -2330,6 +2345,13 @@ const MOCK_DANGEROUS_KEYS = new Set([
   "PROMPT_REGISTRY_WRITES_ENABLED",
   "RAG_QUERY_API_ENABLED",
   "STRATEGY_WRITES_ENABLED",
+  // 2026-12-01: FMP byte ledger and bulk-job admission (data/fmp_usage.py).
+  "FMP_USAGE_METER_ENABLED",
+  "FMP_PLAN_30D_LIMIT_MB",
+  "FMP_PLAN_BOOST_MB",
+  "FMP_PLAN_BOOST_UNTIL",
+  "FMP_BULK_DAILY_BUDGET_MB",
+  "FMP_BULK_WEEKLY_BUDGET_MB",
 ]);
 
 // ---------------------------------------------------------------------------
@@ -2710,6 +2732,18 @@ const TUNABLE_DEFS: MockTunableDef[] = [
     step: 0.005,
     description:
       "Halt new BUY orders when intraday P&L drops below this fraction of start-of-day equity.",
+  },
+  {
+    group: "Risk Gate",
+    key: "RISK_GATE_MAX_UNPRICED_EQUITY_FRACTION",
+    type: "number",
+    value: 0.005,
+    default: 0.005,
+    min: 0,
+    max: 1,
+    step: 0.001,
+    description:
+      "Pre-trade risk gate, paper ledgers: the largest share of a ledger's equity that may sit in positions with no live quote (valued at cost by the paper store) while risk-increasing orders still trade. Up to it, the gate writes those positions down to $0 (sizes against equity minus their value, counts their cost as adverse heat, and measures the daily loss from equity minus their value) and start-of-day equity is still recorded; above it, or when one is short or its value cannot be measured, risk-increasing orders are blocked as before. Exits always run. A value equal to the limit passes. Default 0.005 (0.5%), below DAILY_LOSS_LIMIT_PCT, since the daily loss check counts the unpriced value as a loss (execution/unpriced_marks.py, 2026-11-30). Only the paper store reports unpriced marks; the Robinhood queue never does.",
   },
   {
     group: "Risk Gate",
@@ -4426,6 +4460,26 @@ const FEATURE_FLAGS_TUNABLE_DEFS: MockTunableDef[] = [
   },
   {
     group: "Write & Execution Gates",
+    key: "PAPER_TRADING",
+    type: "boolean",
+    value: true,
+    default: true,
+    description:
+      "Platform-wide paper/live posture. False = going live: the automated pipeline places no orders and real money moves only through the Robinhood queue.",
+  },
+  {
+    group: "Write & Execution Gates",
+    key: "ROBINHOOD_MAX_NOTIONAL_PER_ORDER",
+    type: "number",
+    value: 0,
+    default: 0,
+    min: 0,
+    step: 10,
+    description:
+      "Max USD notional per real-money Robinhood order when the queue is built. 0 = unset (the agentic preflight then vetoes every buy).",
+  },
+  {
+    group: "Write & Execution Gates",
     key: "ROBINHOOD_MIN_NOTIONAL_PER_ORDER",
     type: "number",
     value: 0,
@@ -4444,6 +4498,70 @@ const FEATURE_FLAGS_TUNABLE_DEFS: MockTunableDef[] = [
     options: ["off", "shadow", "primary"],
     description:
       "Which process writes the Robinhood execution queue. 'shadow' writes a comparison copy under OUTPUT_DIR/shadow/ only; 'primary' (step 5.3) hands the real queue to the daemon.",
+  },
+  // FMP byte ledger and bulk-job admission (data/fmp_usage.py, PR 2a). The mock
+  // shows the defaults: no boost (FMP_PLAN_BOOST_UNTIL null, as the live API sends it).
+  {
+    group: "Write & Execution Gates",
+    key: "FMP_USAGE_METER_ENABLED",
+    type: "boolean",
+    value: true,
+    default: true,
+    description:
+      "Record every FMP response's bytes in the usage ledger and enforce bulk-job admission and the 500 MB/day EOD runaway cap. Off: nothing is metered and bulk jobs run unmetered.",
+  },
+  {
+    group: "Write & Execution Gates",
+    key: "FMP_PLAN_30D_LIMIT_MB",
+    type: "number",
+    value: 20000,
+    default: 20000,
+    min: 0,
+    step: 1000,
+    description:
+      "The BASE FMP plan's rolling 30-day data limit in MB. Never edited for a temporary boost: use FMP_PLAN_BOOST_MB / FMP_PLAN_BOOST_UNTIL, which end on their own.",
+  },
+  {
+    group: "Write & Execution Gates",
+    key: "FMP_PLAN_BOOST_MB",
+    type: "number",
+    value: 0,
+    default: 0,
+    min: 0,
+    step: 1000,
+    description:
+      "Extra 30-day MB a temporary FMP data boost adds until FMP_PLAN_BOOST_UNTIL. 0 = no boost. While active, downloads must still fit 0.9 x the base plan once the boost ends.",
+  },
+  {
+    group: "Write & Execution Gates",
+    key: "FMP_PLAN_BOOST_UNTIL",
+    type: "string",
+    value: null,
+    default: null,
+    description:
+      "When the FMP boost ends (ISO datetime; a naive value is US/Eastern). Empty = no boost. After it, the limit is the base plan again with no edit.",
+  },
+  {
+    group: "Write & Execution Gates",
+    key: "FMP_BULK_DAILY_BUDGET_MB",
+    type: "number",
+    value: 1500,
+    default: 1500,
+    min: 0,
+    step: 100,
+    description:
+      "MB admitted FMP bulk jobs may reserve per bulk day (noon ET to noon ET).",
+  },
+  {
+    group: "Write & Execution Gates",
+    key: "FMP_BULK_WEEKLY_BUDGET_MB",
+    type: "number",
+    value: 4000,
+    default: 4000,
+    min: 0,
+    step: 100,
+    description:
+      "MB admitted FMP bulk jobs may reserve over any trailing 7 days.",
   },
   {
     group: "Write & Execution Gates",
@@ -5980,12 +6098,13 @@ function healthGates(
 }
 
 function healthTrend(
-  points: [string, number, number, number, number, boolean][],
+  points: [string, number, number, number, number, boolean, PboBasis?][],
 ): StrategyHealthTrendPoint[] {
   return points.map(
-    ([report_date, pbo, dsr, sharpe, max_drawdown, deployable]) => ({
+    ([report_date, pbo, dsr, sharpe, max_drawdown, deployable, pbo_basis = "cpcv"]) => ({
       report_date,
       pbo,
+      pbo_basis,
       dsr,
       sharpe,
       max_drawdown,
@@ -6001,6 +6120,7 @@ const STRATEGY_HEALTH_ROWS: StrategyHealthRow[] = [
     strategy_id: "timeseries_momentum",
     deployable: true,
     gates: healthGates(1.12, 0.972, 0.31, 0.19),
+    pbo_basis: "cpcv",
     is_options_selling: false,
     stress_gate_passed: true, // gate does not apply to non-options strategies -> trivially true
     report_date: "2026-07-11",
@@ -6017,10 +6137,49 @@ const STRATEGY_HEALTH_ROWS: StrategyHealthRow[] = [
     strategy_id: "rsi2_mean_reversion",
     deployable: true,
     gates: healthGates(0.83, 0.961, 0.38, 0.14),
+    pbo_basis: "cpcv",
     is_options_selling: false,
     stress_gate_passed: true,
     report_date: "2026-07-09",
     trend: [], // honest "no run-over-run history persisted yet"
+    reason: null,
+  },
+  {
+    pilot_id: "macd-trend",
+    pilot_name: "MACD Momentum",
+    strategy_id: "macd_trend",
+    // A one-trial adapter (the common STRATEGY_REGISTRY case): the PBO gate
+    // passes on the documented 0.0 convention, which is NOT a measurement --
+    // pbo_basis "single_trial" makes the screen render "— (single trial)".
+    // The trend's older run was a 3-variant CPCV (a real PBO) for contrast.
+    deployable: true,
+    gates: healthGates(1.01, 1.0, 0.0, 0.21),
+    pbo_basis: "single_trial",
+    is_options_selling: false,
+    stress_gate_passed: true,
+    report_date: "2026-07-10",
+    trend: healthTrend([
+      ["2026-06-02", 0.41, 0.93, 0.88, 0.24, false, "cpcv"],
+      ["2026-07-10", 0.0, 1.0, 1.01, 0.21, true, "single_trial"],
+    ]),
+    reason: null,
+  },
+  {
+    pilot_id: "deep-value",
+    pilot_name: "Deep Value",
+    strategy_id: "deep_value_edgar_pit",
+    // A one-trial adapter whose CPCV produced no measurable path: PBO is
+    // null (unmeasured), its gate's `passed` is null and the strategy fails
+    // closed. Never the single-trial 0.0 convention (batch review 13,
+    // br012): pilots/strategy_health.py derives pbo_basis null for a null
+    // PBO, so the chip reads "PBO —", never "— (single trial)".
+    deployable: false,
+    gates: healthGates(0.74, 0.962, null, 0.17),
+    pbo_basis: null,
+    is_options_selling: false,
+    stress_gate_passed: true,
+    report_date: "2026-07-07",
+    trend: [],
     reason: null,
   },
   {
@@ -6031,6 +6190,7 @@ const STRATEGY_HEALTH_ROWS: StrategyHealthRow[] = [
     // whole strategy is not deployable. A realistic "one gate blocks it" case.
     deployable: false,
     gates: healthGates(0.62, 0.958, 0.44, 0.34),
+    pbo_basis: "cpcv",
     is_options_selling: false,
     stress_gate_passed: true,
     report_date: "2026-07-08",
@@ -6047,6 +6207,7 @@ const STRATEGY_HEALTH_ROWS: StrategyHealthRow[] = [
     // SEPARATE, additional requirement for options-selling strategies.
     deployable: false,
     gates: healthGates(1.34, 0.981, 0.11, 0.09),
+    pbo_basis: "cpcv",
     is_options_selling: true,
     stress_gate_passed: false,
     report_date: "2026-07-05",
@@ -6062,6 +6223,7 @@ const STRATEGY_HEALTH_ROWS: StrategyHealthRow[] = [
     // (not deployable) because of it, same as the real harness's own AND gate.
     deployable: false,
     gates: healthGates(0.58, 0.957, 0.42, null),
+    pbo_basis: "cpcv",
     is_options_selling: false,
     stress_gate_passed: true,
     report_date: "2026-07-02",
@@ -6076,6 +6238,7 @@ const STRATEGY_HEALTH_ROWS: StrategyHealthRow[] = [
     // loosened to force a green badge.
     deployable: false,
     gates: healthGates(0.41, 0.72, 0.63, 0.34),
+    pbo_basis: "cpcv",
     is_options_selling: false,
     stress_gate_passed: true,
     report_date: "2026-06-20",
@@ -6091,6 +6254,7 @@ const STRATEGY_HEALTH_ROWS: StrategyHealthRow[] = [
     strategy_id: null,
     deployable: null,
     gates: [],
+    pbo_basis: null,
     is_options_selling: null,
     stress_gate_passed: null,
     report_date: null,
@@ -6106,6 +6270,7 @@ const STRATEGY_HEALTH_ROWS: StrategyHealthRow[] = [
     strategy_id: "forecast_direction_arima_hw",
     deployable: null,
     gates: [],
+    pbo_basis: null,
     is_options_selling: null,
     stress_gate_passed: null,
     report_date: null,
@@ -6127,6 +6292,7 @@ const VALIDATION_TREND_SNAPSHOT: ValidationTrendSnapshot = {
       strategy_id: "cross_sectional_momentum",
       deployable: true,
       pbo: 0.22,
+      pbo_basis: "cpcv",
       dsr: 0.961,
       sharpe: 0.78,
       max_drawdown: 0.18,
@@ -6138,12 +6304,27 @@ const VALIDATION_TREND_SNAPSHOT: ValidationTrendSnapshot = {
       strategy_id: "garch_vol_target",
       deployable: false,
       pbo: 0.62,
+      pbo_basis: "cpcv",
       dsr: 0.958,
       sharpe: 0.44,
       max_drawdown: 0.34,
       is_options_selling: false,
       stress_gate_passed: true,
       report_date: "2026-07-08",
+    },
+    {
+      // One-trial adapter: PBO 0.0 is the gate's convention, not a
+      // measurement (pbo_basis "single_trial" -> "— (single trial)").
+      strategy_id: "macd_trend",
+      deployable: true,
+      pbo: 0.0,
+      pbo_basis: "single_trial",
+      dsr: 1.0,
+      sharpe: 1.01,
+      max_drawdown: 0.21,
+      is_options_selling: false,
+      stress_gate_passed: true,
+      report_date: "2026-07-10",
     },
     {
       strategy_id: "multifactor_lowvol_size",
@@ -6153,6 +6334,7 @@ const VALIDATION_TREND_SNAPSHOT: ValidationTrendSnapshot = {
       // this section's whole reason for existing.
       deployable: false,
       pbo: 0.28,
+      pbo_basis: "cpcv",
       dsr: 0.93,
       sharpe: 0.61,
       max_drawdown: 0.22,
@@ -6164,6 +6346,7 @@ const VALIDATION_TREND_SNAPSHOT: ValidationTrendSnapshot = {
       strategy_id: "short_vol_condor_pit",
       deployable: false,
       pbo: 0.11,
+      pbo_basis: "cpcv",
       dsr: 0.981,
       sharpe: 1.34,
       max_drawdown: 0.09,
@@ -6175,6 +6358,7 @@ const VALIDATION_TREND_SNAPSHOT: ValidationTrendSnapshot = {
       strategy_id: "timeseries_momentum",
       deployable: true,
       pbo: 0.31,
+      pbo_basis: "cpcv",
       dsr: 0.972,
       sharpe: 1.12,
       max_drawdown: 0.19,
@@ -6189,6 +6373,7 @@ const VALIDATION_TREND_SNAPSHOT: ValidationTrendSnapshot = {
       {
         report_date: "2026-05-04",
         pbo: 0.34,
+        pbo_basis: "cpcv",
         dsr: 0.951,
         sharpe: 0.94,
         max_drawdown: 0.21,
@@ -6197,6 +6382,7 @@ const VALIDATION_TREND_SNAPSHOT: ValidationTrendSnapshot = {
       {
         report_date: "2026-06-01",
         pbo: 0.24,
+        pbo_basis: "cpcv",
         dsr: 0.964,
         sharpe: 1.03,
         max_drawdown: 0.2,
@@ -6205,6 +6391,7 @@ const VALIDATION_TREND_SNAPSHOT: ValidationTrendSnapshot = {
       {
         report_date: "2026-07-06",
         pbo: 0.31,
+        pbo_basis: "cpcv",
         dsr: 0.972,
         sharpe: 1.12,
         max_drawdown: 0.19,
@@ -6215,6 +6402,7 @@ const VALIDATION_TREND_SNAPSHOT: ValidationTrendSnapshot = {
       {
         report_date: "2026-06-10",
         pbo: 0.41,
+        pbo_basis: "cpcv",
         dsr: 0.89,
         sharpe: 0.42,
         max_drawdown: 0.27,
@@ -6223,6 +6411,7 @@ const VALIDATION_TREND_SNAPSHOT: ValidationTrendSnapshot = {
       {
         report_date: "2026-06-28",
         pbo: 0.33,
+        pbo_basis: "cpcv",
         dsr: 0.91,
         sharpe: 0.52,
         max_drawdown: 0.24,
@@ -6231,6 +6420,7 @@ const VALIDATION_TREND_SNAPSHOT: ValidationTrendSnapshot = {
       {
         report_date: "2026-07-14",
         pbo: 0.28,
+        pbo_basis: "cpcv",
         dsr: 0.93,
         sharpe: 0.61,
         max_drawdown: 0.22,
@@ -8603,6 +8793,14 @@ function writeWatched(syms: string[]) {
   }
 }
 
+/** settings.py field defaults for the discovery auto-watch. */
+const MOCK_DISCOVERY_AUTO_WATCH: DiscoveryAutoWatch = {
+  enabled: true,
+  watchlist_env_set: false,
+  max_active: 250,
+  sell_days: 5,
+};
+
 /**
  * Honest fixture for GET /agentic/discovery. Exercises a scored candidate
  * (action/conviction populated from an advisory cross-reference) alongside
@@ -9506,7 +9704,8 @@ function trendsBatch(
   status: TrendsBatch["status"],
   ageHours: number,
   fetched: number,
-  reason: string | null
+  reason: string | null,
+  kind: TrendsBatch["kind"] = "full"
 ): TrendsBatch {
   const fin = TRENDS_NOW_MS - ageHours * 3_600_000;
   return {
@@ -9515,8 +9714,9 @@ function trendsBatch(
     reason,
     started_at: trendsStamp(fin - 90_000),
     finished_at: trendsStamp(fin),
-    windows_expected: 6,
+    windows_expected: kind === "incremental" ? 1 : 6,
     windows_fetched: fetched,
+    kind,
     age_hours: ageHours,
     stale: ageHours > TRENDS_CONFIG.stale_after_hours,
   };
@@ -9544,6 +9744,7 @@ function trendsSviFor(termIn: string): TrendsSviResponse {
     stitched: null,
     recompute_check: null,
     asvi: null,
+    incremental: null,
   });
   if (term === "ZZZZ") return empty("disabled", "Trends refresh is disabled and no data is stored.", false);
   if (term === "ERR") return empty("error", "RuntimeError");
@@ -9600,13 +9801,32 @@ function trendsSviFor(termIn: string): TrendsSviResponse {
     points: trendsPoints(w),
   }));
   const mismatch = term === "AM";
+  // AAL has been refreshed incrementally since its last full download: the
+  // batch card shows the newest (one-window) splice, the windows and seams
+  // still come from the full download, and the recompute check covers only
+  // the days before the first splice.
+  const spliced = term === "AAL";
+  const incremental: TrendsSviResponse["incremental"] = spliced
+    ? {
+        splices_since_full: 3,
+        last_at: trendsStamp(TRENDS_NOW_MS - ageHours * 3_600_000),
+        factor: 0.8731,
+        overlap_days: 88,
+        window_start: "2026-07-13",
+        window_end: "2026-10-10",
+        earliest_window_start: "2026-07-11",
+      }
+    : null;
+  const latestBatch = spliced
+    ? trendsBatch("inc-mock-aal-4", "complete", ageHours, 1, JSON.stringify({ incremental: { f: 0.8731 } }), "incremental")
+    : trendsBatch(`mock-${term.toLowerCase()}-1`, "complete", ageHours, 6, null);
   return {
     ...TRENDS_CONFIG,
     term,
     status: "ok",
     reason: null,
-    batch: trendsBatch(`mock-${term.toLowerCase()}-1`, "complete", ageHours, 6, null),
-    latest_attempt: trendsBatch(`mock-${term.toLowerCase()}-1`, "complete", ageHours, 6, null),
+    batch: latestBatch,
+    latest_attempt: latestBatch,
     raw_windows: rawWindows,
     seams: built.seams,
     rescaled_windows: rescaled,
@@ -9616,8 +9836,10 @@ function trendsSviFor(termIn: string): TrendsSviResponse {
       max_abs_diff: mismatch ? 4.2 : 0,
       same_dates: true,
       matches: !mismatch,
+      scope: spliced ? "before_first_splice" : "whole_series",
     },
     asvi,
+    incremental,
   };
 }
 
@@ -10534,7 +10756,7 @@ export const MOCK_RULE_STUDY_PROMOTIONS: Record<"empty" | "history" | "error", R
   empty: {
     generated_at: RS_GENERATED_AT, error: null, auto_adopt_enabled: true, rollback_writes_enabled: true,
     rows: [], adoptions: 0, cumulative_false_adoption_bound: 0,
-    bound_note: "1 − Π(1 − α) over every adoption so far (README adoption ledger); 0 while nothing has been adopted.",
+    bound_note: "Σα over every adoption so far, capped at 1 (README adoption ledger): the bound holds whether or not the studies' samples are independent; 0 while nothing has been adopted.",
   },
   history: {
     generated_at: RS_GENERATED_AT, error: null, auto_adopt_enabled: true, rollback_writes_enabled: true,
@@ -10547,7 +10769,7 @@ export const MOCK_RULE_STUDY_PROMOTIONS: Record<"empty" | "history" | "error", R
         status_since: "2027-03-02T21:00:00+00:00", created_at: "2027-03-02T21:00:00+00:00", updated_at: "2027-03-02T21:00:00+00:00" },
     ],
     adoptions: 1, cumulative_false_adoption_bound: 0.025,
-    bound_note: "1 − Π(1 − α) over every adoption so far (README adoption ledger); 0 while nothing has been adopted.",
+    bound_note: "Σα over every adoption so far, capped at 1 (README adoption ledger): the bound holds whether or not the studies' samples are independent; 0 while nothing has been adopted.",
   },
   error: {
     generated_at: RS_GENERATED_AT, error: "promotion audit unreadable: OperationalError: no such column",
@@ -11225,6 +11447,15 @@ export const MOCK_EXPERIMENTS: ExperimentsSnapshot = {
       arm_cash: 5000,
     },
     shadow: { available: true, reason: null },
+    // The paper-sleeves ledger after its switch (pilots/experiments.py::_sleeves_block): the
+    // marker's instant is the honest switch time, not the configured date.
+    sleeves: {
+      available: true,
+      reason: null,
+      switch_date: "2026-12-07",
+      switched: true,
+      switched_at_utc: "2026-12-07T14:31:05+00:00",
+    },
   },
   // pilots/experiments.py::FAMILY_META, in display order (the UI keeps no list of its own).
   families: [
@@ -11247,7 +11478,9 @@ export const MOCK_EXPERIMENTS: ExperimentsSnapshot = {
       status: "collecting", budget: null,
     }),
     fe2Row({
-      sleeve_id: "module/momentum", family: "module_sleeve", group: "modules", ledger: "main",
+      // Post-switch: new trips on the sleeves ledger, one legacy position still winding down on main.
+      sleeve_id: "module/momentum", family: "module_sleeve", group: "modules", ledger: "main+sleeves",
+      legacy_open_on_main: 1,
       n_closed: 31, n_open: 2, n_needed: 10, n_unit: "trades", n_needed_basis: "min_n.sharpe",
       progress: 1.0, eta_date: null, eta_reason: "reached",
       win_rate: 0.58, expectancy_pct: 0.009, sharpe_proxy: 1.31, total_realized_pnl: 212.4,
@@ -11294,7 +11527,9 @@ export const MOCK_EXPERIMENTS: ExperimentsSnapshot = {
       budget: 5000, ...M1_ROW_BLIND, n_withheld: 3, m1_trips: 14,
     }),
     fe2Row({
-      sleeve_id: "forward_test/spy_timing/trend_filter", family: "forward_test", group: "forward_tests", ledger: "main",
+      // Forward tests closed SPY on main at the switch and reopened on the sleeves ledger.
+      sleeve_id: "forward_test/spy_timing/trend_filter", family: "forward_test", group: "forward_tests", ledger: "sleeves",
+      legacy_open_on_main: 0,
       n_closed: 12, n_open: null, n_needed: 10, n_unit: "trades", n_needed_basis: "min_n.sharpe",
       progress: 1.0, eta_date: null, eta_reason: "reached",
       win_rate: 0.5, expectancy_pct: 0.002, sharpe_proxy: 0.7, total_realized_pnl: 33.0,
@@ -11401,7 +11636,7 @@ export const MOCK_EXPERIMENTS: ExperimentsSnapshot = {
       progress: null, eta_date: "2027-04-01", eta_reason: "L4 fidelity read (planned; a group whose backtest read is not written into its file by then starts on the first trading day of the month after its read, and its fidelity and edge reads move by the same amount.)",
       metrics_reason: "Lab arm results stay hidden until the group's pre-registered read (docs/experiments/lab_README.md, no-peeking rule).",
       control: { sleeve_id: "lab/l4_etf_trend/sixty_forty", excess_pct: null, reason: "L4 reads d_t against lab/l4_etf_trend/sixty_forty; withheld until the study's frozen read" },
-      status: "not_started", status_reason: "L4: This is a new strategy and Pilot, so per CLAUDE.md it needs the operator's OK before any code is built.", budget: 5000, doc_path: "docs/experiments/l4_etf_trend.md",
+      status: "not_started", status_reason: "L4: paper from 2027-01-04 if both arms pass the gate", budget: 5000, doc_path: "docs/experiments/l4_etf_trend.md",
     }),
     fe2Row({
       sleeve_id: "lab/l5_short_term_reversal/losers", family: "lab", group: "l5_short_term_reversal", ledger: "lab",
@@ -11482,6 +11717,7 @@ export const MOCK_EXPERIMENTS_EMPTY: ExperimentsSnapshot = {
     main: { available: false, reason: "paper ledger unreadable" },
     lab: { available: false, reason: "lab ledger unreadable", started: null },
     shadow: { available: false, reason: "shadow ledger unreadable" },
+    sleeves: { available: false, reason: "paper-sleeves ledger status unavailable", switch_date: null, switched: null, switched_at_utc: null },
   },
   rows: [],
   sources: { paper_outcomes: { ok: false, reason: "paper outcomes unavailable: OperationalError: no such table" } },
@@ -11498,6 +11734,14 @@ export const MOCK_EXPERIMENTS_LEDGER_STATES: ExperimentsSnapshot = {
     main: { available: false, reason: "paper ledger unreadable" },
     lab: { available: true, reason: null, started: null, start_date: null, arm_cash: null },
     shadow: { available: false, reason: "shadow ledger unreadable" },
+    // Disabled or unresolvable sleeves ledger (execution/paper_sleeves_ledger.py::sleeves_ledger_url).
+    sleeves: {
+      available: false,
+      reason: "sleeves ledger disabled (PAPER_SLEEVES_LEDGER_ENABLED=false)",
+      switch_date: "2026-12-07",
+      switched: null,
+      switched_at_utc: null,
+    },
   },
 };
 
@@ -11964,7 +12208,12 @@ const SB_LAB_ROWS: LabScoreboardRow[] = [
   }),
   sbLabStudy("L3", "a sector-neutral quality tilt", [["multifactor", "control"], ["quality", "treatment"]], "l3_quality", "lab/l3_quality/multifactor"),
   sbLabStudy("L4", "trend following across asset-class ETFs", [["sixty_forty", "control"], ["trend", "treatment"]], "l4_etf_trend", "lab/l4_etf_trend/sixty_forty", {
-    status_reason: "proposed: This is a new strategy and Pilot, so per CLAUDE.md it needs the operator's OK before any code is built.",
+    status_reason: "L4: paper from 2027-01-04 if both arms pass the gate",
+    readable_on: { date: "2027-04-01", kind: "fidelity read", latest: "2028-01-03", reason: SB_LAB_READ_REASON },
+    reads: [
+      { kind: "fidelity read", date: "2027-04-01" },
+      { kind: "edge read", date: "2028-01-03" },
+    ],
   }),
   sbLabStudy("L5", "short-term reversal", [["losers", "treatment"]], "l5_short_term_reversal", "lab/control/equal_weight"),
   sbLabStudy("L6", "low volatility", [["low_vol", "treatment"]], "l6_low_volatility", "lab/control/equal_weight"),
@@ -12368,7 +12617,149 @@ function labScoreboardMockVariant(): LabScoreboardSnapshot {
   return MOCK_LAB_SCOREBOARD;
 }
 
+// ── GET /system/testing-health (pilots/testing_health.py) ─────────────────────
+// Honest fixtures: the healthy one still has a null open count (batch review 13 has no footer),
+// the degraded ones carry a failed and a deferred nightly run, a held and an errored lab read,
+// a paused lab sleeve whose detail is null (the backend never passes its text on), an
+// unavailable track record and a missing batch-review doc; the empty one is the route's own
+// fallback (every block unknown with a reason). Step ids are local_ci.py's real ones.
+const thAgo = (hours: number) => new Date(Date.now() - hours * 3600 * 1000).toISOString();
+const TH_NO_FOOTER = "the doc has no machine-readable open count";
+
+export const MOCK_TESTING_HEALTH: TestingHealth = {
+  generated_at: thAgo(0),
+  nightly_ci: {
+    state: "ok", result: "passed", exit_code: 0, stamp_local: "2026-11-29T20:30:00", age_hours: 9.2,
+    in_progress: false, log_name: "nightly_ci_20261129_203000.log", failed_steps: [],
+    steps: [{ id: "nightly", status: "PASS" }],
+    settings_artifacts: { result: "passed", reason: null }, reason: null,
+  },
+  track_record: { closed: 38, target: 50, open: 4, kelly_projected_date: "2027-01-19", reason: null },
+  lab_scheduler: {
+    state: "ok", started_at: thAgo(12.6), finished_at: thAgo(12.5), exit_code: 0, age_hours: 12.5,
+    counts: { waiting: 6, sleeves_targets_written: 1 }, attention: [], guards_log_last_at: null, reason: null,
+  },
+  experiment_steps: {
+    available: true, reason: null, cycle_finished_at: thAgo(0.4),
+    steps: ["rule_shadow", "forward_test", "module_sleeves", "rule_arm_sleeves", "lab_sleeves"].map((name) => ({
+      name, status: "ran", error: null,
+    })),
+  },
+  batch_review: {
+    available: true, reason: null, number: 13, date: "2026-11-30",
+    path: "docs/known_issues/batch_review_13_fixes_2026_11.md",
+    findings_raised: 19, findings_listed: 18, open: null, open_reason: TH_NO_FOOTER,
+  },
+  sources: {
+    nightly_ci: { ok: true, reason: null }, track_record: { ok: true, reason: null },
+    lab_scheduler: { ok: true, reason: null }, experiment_steps: { ok: true, reason: null },
+    batch_review: { ok: true, reason: null },
+  },
+  error: null,
+};
+
+const TH_TRACK_UNAVAILABLE = "track-record gate failed (OperationalError: database is locked)";
+const TH_BATCH_MISSING = "no batch review doc found (docs/known_issues/batch_review_<N>_fixes_<YYYY>_<MM>.md)";
+
+export const MOCK_TESTING_HEALTH_DEGRADED: TestingHealth = {
+  ...MOCK_TESTING_HEALTH,
+  nightly_ci: {
+    state: "bad", result: "failed", exit_code: 2, stamp_local: "2026-11-29T20:30:00", age_hours: 9.2,
+    in_progress: false, log_name: "nightly_ci_20261129_203000.log", failed_steps: ["nightly"],
+    steps: [{ id: "nightly", status: "FAIL" }],
+    settings_artifacts: { result: "failed", reason: "exit 4" }, reason: "the nightly suite exited 2",
+  },
+  track_record: { closed: null, target: null, open: null, kelly_projected_date: null, reason: TH_TRACK_UNAVAILABLE },
+  lab_scheduler: {
+    state: "bad", started_at: thAgo(12.6), finished_at: thAgo(12.5), exit_code: 1, age_hours: 12.5,
+    counts: { held: 1, error: 1, waiting: 4 },
+    attention: [
+      { study: "l5", kind: "held", detail: "coverage frozen (end 2026-11-27, 3 rebalances short of 500); no return computed" },
+      { study: "l7", kind: "error", detail: "coverage pass failed (exit 2); retried next pass" },
+    ],
+    guards_log_last_at: null, reason: "the last pass reported an error",
+  },
+  experiment_steps: {
+    available: true, reason: null, cycle_finished_at: thAgo(0.4),
+    steps: [
+      { name: "rule_shadow", status: "ran", error: null },
+      { name: "forward_test", status: "failed", error: "OperationalError: database is locked" },
+      { name: "module_sleeves", status: "ran", error: null },
+      { name: "rule_arm_sleeves", status: "skipped", error: null },
+      { name: "lab_sleeves", status: "not_reached", error: null },
+    ],
+  },
+  batch_review: {
+    available: false, reason: TH_BATCH_MISSING, number: null, date: null, path: null,
+    findings_raised: null, findings_listed: null, open: null, open_reason: null,
+  },
+  sources: {
+    ...MOCK_TESTING_HEALTH.sources,
+    track_record: { ok: false, reason: TH_TRACK_UNAVAILABLE },
+    batch_review: { ok: false, reason: TH_BATCH_MISSING },
+  },
+};
+
+/** A deferred nightly run (warn, never green), a paused lab sleeve (detail withheld) and a
+ *  stale scheduler pass. */
+export const MOCK_TESTING_HEALTH_DEFERRED: TestingHealth = {
+  ...MOCK_TESTING_HEALTH,
+  nightly_ci: {
+    state: "warn", result: "deferred", exit_code: null, stamp_local: "2026-11-29T20:30:00", age_hours: 9.2,
+    in_progress: false, log_name: "nightly_ci_20261129_203000.log", failed_steps: null, steps: null,
+    settings_artifacts: { result: "skipped", reason: "disabled" },
+    reason: "deferred: the memory precheck never passed, so nothing ran",
+  },
+  lab_scheduler: {
+    state: "warn", started_at: thAgo(12.6), finished_at: thAgo(12.5), exit_code: 0, age_hours: 12.5,
+    counts: { waiting: 5, sleeves_paused: 1 },
+    attention: [{ study: "sleeves", kind: "sleeves_paused", detail: null }],
+    guards_log_last_at: "2026-11-28T07:31:00+00:00", reason: "a read is held or a lab sleeve is paused",
+  },
+};
+
+const TH_EMPTY_REASON = "testing health unavailable: RuntimeError: boom";
+
+/** The route's own fallback (api/pilots_api.py::get_system_testing_health). */
+export const MOCK_TESTING_HEALTH_EMPTY: TestingHealth = {
+  generated_at: "2026-11-30T15:00:00+00:00",
+  nightly_ci: {
+    state: "unknown", result: "unknown", exit_code: null, stamp_local: null, age_hours: null, in_progress: null,
+    log_name: null, failed_steps: null, steps: null,
+    settings_artifacts: { result: null, reason: TH_EMPTY_REASON }, reason: TH_EMPTY_REASON,
+  },
+  track_record: { closed: null, target: null, open: null, kelly_projected_date: null, reason: TH_EMPTY_REASON },
+  lab_scheduler: {
+    state: "unknown", started_at: null, finished_at: null, exit_code: null, age_hours: null, counts: {},
+    attention: [], guards_log_last_at: null, reason: TH_EMPTY_REASON,
+  },
+  experiment_steps: { available: false, reason: TH_EMPTY_REASON, cycle_finished_at: null, steps: [] },
+  batch_review: {
+    available: false, reason: TH_EMPTY_REASON, number: null, date: null, path: null,
+    findings_raised: null, findings_listed: null, open: null, open_reason: null,
+  },
+  sources: {},
+  error: TH_EMPTY_REASON,
+};
+
+/** Browser-check switch: `localStorage.setItem("stockpy.mock.testing_health", "degraded" | "deferred" | "empty")`. */
+export function testingHealthMockVariant(): TestingHealth {
+  try {
+    const v = localStorage.getItem("stockpy.mock.testing_health");
+    if (v === "degraded") return MOCK_TESTING_HEALTH_DEGRADED;
+    if (v === "deferred") return MOCK_TESTING_HEALTH_DEFERRED;
+    if (v === "empty") return MOCK_TESTING_HEALTH_EMPTY;
+  } catch {
+    /* storage blocked: the healthy fixture */
+  }
+  return MOCK_TESTING_HEALTH;
+}
+
 const fe2MockApi = {
+  getTestingHealth: async (): Promise<TestingHealth> => {
+    await delay(260);
+    return testingHealthMockVariant();
+  },
   getExperiments: async (): Promise<ExperimentsSnapshot> => {
     await delay(300);
     return MOCK_EXPERIMENTS;
@@ -12648,6 +13039,7 @@ export const mockApi = {
           sharpe: 1.12,
           max_drawdown: 0.19,
           pbo: 0.31,
+          pbo_basis: "cpcv",
           dsr: 1.8,
           deployable: true,
           reason: null,
@@ -12683,6 +13075,7 @@ export const mockApi = {
           sharpe: null,
           max_drawdown: null,
           pbo: null,
+          pbo_basis: null,
           dsr: null,
           deployable: null,
           reason: "retired options pilot (options desk removed 2026-09)",
@@ -12718,6 +13111,7 @@ export const mockApi = {
           sharpe: 1.5,
           max_drawdown: 0.1,
           pbo: 0.1,
+          pbo_basis: "cpcv",
           dsr: 2.0,
           deployable: true,
           reason: null,
@@ -12752,6 +13146,7 @@ export const mockApi = {
           sharpe: null,
           max_drawdown: null,
           pbo: null,
+          pbo_basis: null,
           dsr: null,
           deployable: null,
           reason: "non-pilot bucket",
@@ -12786,11 +13181,14 @@ export const mockApi = {
         predicted: {
           sharpe: 2.1,
           max_drawdown: 0.05,
-          pbo: 0.15,
-          dsr: 2.5,
+          // One-trial adapter: PBO 0.0 is the gate's convention, not a
+          // measurement -> rendered "— (single trial)".
+          pbo: 0.0,
+          pbo_basis: "single_trial",
+          dsr: 1.0,
           deployable: true,
           reason: null,
-          n_trials: 800,
+          n_trials: 1,
           is_options_selling: false,
           stress_gate_passed: null,
           report_date: new Date().toISOString(),
@@ -12817,7 +13215,7 @@ export const mockApi = {
         category: "Other",
         is_pilot: false,
         predicted: {
-          sharpe: null, max_drawdown: null, pbo: null, dsr: null, deployable: null,
+          sharpe: null, max_drawdown: null, pbo: null, pbo_basis: null, dsr: null, deployable: null,
           reason: "non-pilot bucket", n_trials: null, is_options_selling: null,
           stress_gate_passed: null, report_date: null,
         },
@@ -13469,6 +13867,9 @@ export const mockApi = {
       kelly_cap: 0.2,
       robinhood_max_notional_per_order: 0.0,
       agentic_max_candidates: 25,
+      // settings.DISCOVERY_AUTO_WATCH_MAX_ACTIVE / _SELL_DAYS field defaults.
+      discovery_auto_watch_max_active: MOCK_DISCOVERY_AUTO_WATCH.max_active,
+      discovery_auto_watch_sell_days: MOCK_DISCOVERY_AUTO_WATCH.sell_days,
       retrain_window_days: MODEL_RETRAIN_WINDOW_DAYS,
       // settings.FORECAST_NAIVE_GATE_MIN_IMPROVEMENT / _MIN_OBS field defaults.
       forecast_gate_min_improvement: 0.005,
@@ -13917,7 +14318,8 @@ export const mockApi = {
     // Mirrors api/pilots_api.py's _require_dangerous_confirmation: every
     // settings_keysets.DANGEROUS_KEYS field this write is about to touch
     // (ADVISORY_ONLY always; DRY_RUN too when mode != "advisory" -- PAPER_TRADING
-    // is written but is NOT a DANGEROUS_KEYS member, so it needs no confirmation)
+    // is written and is a DANGEROUS_KEYS member since the 2026-11 sweep, but the
+    // endpoint covers it with the same mode change's DRY_RUN confirmation)
     // must be echoed in `confirm` mapped to its own name, or nothing is written
     // -- same all-or-nothing, same 422. Hardcoded rather than derived (this file
     // has no settings_keysets.py port) -- assumes these stay in DANGEROUS_KEYS,
@@ -15332,6 +15734,7 @@ export const mockApi = {
           "No scan candidates yet, and no scan configs are enabled. Add a scan config, then run the agentic-discovery skill.",
         writable,
         note,
+        auto_watch: MOCK_DISCOVERY_AUTO_WATCH,
       });
     }
     return delay({
@@ -15341,6 +15744,7 @@ export const mockApi = {
       reason: null,
       writable,
       note,
+      auto_watch: MOCK_DISCOVERY_AUTO_WATCH,
     });
   },
 
@@ -16097,6 +16501,7 @@ export const mockApi = {
 
   async getPaperBrokerAccount(ledger?: PaperLedger) {
     if (ledger === "lab") return delay(mockPaperLabAccount());
+    if (ledger === "sleeves") return delay(mockPaperSleevesAccount());
     // Seed on first read too: tickets gate orders on this cash figure, so an
     // unseeded $0 account made the very first mock order impossible.
     ensureMockPaperAccountSeeded();
@@ -16106,18 +16511,20 @@ export const mockApi = {
   },
   async getPaperBrokerPositions(ledger?: PaperLedger) {
     if (ledger === "lab") return delay(mockPaperLabRows("positions", MOCK_PAPER_LAB_POSITIONS));
+    if (ledger === "sleeves") return delay(mockPaperSleevesRows("positions", MOCK_PAPER_SLEEVES_POSITIONS));
     return paperPositions;
   },
   async getPaperBrokerSession() {
     return delay(structuredClone(mockPaperSession.current));
   },
   async getPaperPortfolio() {
-    return delay(MOCK_PAPER_PORTFOLIO);
+    return delay(mockPaperPortfolioFor(mockPaperSleeves.current));
   },
   async getPaperPositionDetail(symbol: string) {
     const sym = symbol.toUpperCase();
     if (sym === MOCK_PAPER_POSITION_DETAIL.symbol) return delay(MOCK_PAPER_POSITION_DETAIL);
-    const legs = MOCK_PAPER_PORTFOLIO.positions.filter((p) => p.symbol === sym);
+    // Main ledger only, as the live detail route (compute_position_detail reads the main store).
+    const legs = MOCK_PAPER_PORTFOLIO.positions.filter((p) => p.symbol === sym && (p.ledger ?? "main") === "main");
     if (legs.length === 0) return delay(mockPaperPositionNotHeld(sym));
     return delay({
       ...mockPaperPositionNotHeld(sym),
@@ -16130,10 +16537,15 @@ export const mockApi = {
   },
   async getPaperBrokerOrders(_limit?: number, ledger?: PaperLedger) {
     if (ledger === "lab") return delay(mockPaperLabRows("orders", MOCK_PAPER_LAB_ORDERS));
+    if (ledger === "sleeves") return delay(mockPaperSleevesRows("orders", MOCK_PAPER_SLEEVES_ORDERS));
     return paperOrders;
   },
   async getPaperBrokerClosedTrades(limit = 100, symbol?: string, ledger?: PaperLedger) {
     if (ledger === "lab") return delay(mockPaperLabRows("closed trades", MOCK_PAPER_LAB_CLOSED).slice(0, limit));
+    if (ledger === "sleeves") {
+      const rows = mockPaperSleevesRows("closed trades", MOCK_PAPER_SLEEVES_CLOSED);
+      return delay((symbol ? rows.filter((t) => t.symbol === symbol.toUpperCase()) : rows).slice(0, limit));
+    }
     const rows = symbol ? paperClosedTrades.filter(t => t.symbol === symbol.toUpperCase()) : paperClosedTrades;
     return rows.slice(0, limit);
   },
@@ -17523,7 +17935,7 @@ const PAPER_BROKER_TUNABLE_DEFS: MockTunableDef[] = [
     type: "number",
     value: 100000.0,
     default: 100000.0,
-    min: 0,
+    min: 500,
     max: 10000000,
     step: 500,
     description: "Cash the paper-lab ledger starts with (seeded once; never re-seeds an existing ledger).",
@@ -17534,7 +17946,7 @@ const PAPER_BROKER_TUNABLE_DEFS: MockTunableDef[] = [
     type: "number",
     value: 5000.0,
     default: 5000.0,
-    min: 0,
+    min: 500,
     max: 100000,
     step: 500,
     description: "Notional each lab arm starts with inside the paper-lab ledger.",
@@ -17565,6 +17977,27 @@ const PAPER_BROKER_TUNABLE_DEFS: MockTunableDef[] = [
     max: 600,
     step: 1,
     description: "The lab ledger's own order-rate limit (orders per minute). The main account's limit is unchanged.",
+  },
+  // "Paper sleeves ledger" group (api/pilots_api.py::_PAPER_BROKER_GROUPS),
+  // added with the paper-sleeves ledger infrastructure (2026-12-01).
+  {
+    group: "Paper sleeves ledger",
+    key: "PAPER_SLEEVES_LEDGER_ENABLED",
+    type: "boolean",
+    value: true,
+    default: true,
+    description: "Open the separate paper-sleeves ledger (its own database and cash) for the forward-test, module and rule-arm sleeves.",
+  },
+  {
+    group: "Paper sleeves ledger",
+    key: "PAPER_SLEEVES_STARTING_CASH",
+    type: "number",
+    value: 1000000.0,
+    default: 1000000.0,
+    min: 1000,
+    max: 10000000,
+    step: 1000,
+    description: "Cash the paper-sleeves ledger starts with (seeded once; never re-seeds an existing ledger).",
   },
   {
     group: "Extended-hours paper fills",
@@ -17872,6 +18305,116 @@ function mockPaperLabRows<T>(what: string, rows: T[]): T[] {
   if (state === "not_created") throw new ApiError(`paper ${what} unavailable: lab ledger not created yet`, 503);
   if (state === "unavailable") throw new ApiError(`paper ${what} unavailable: lab ledger unavailable`, 503);
   return state === "running" ? structuredClone(rows) : [];
+}
+
+// ---- Paper-sleeves ledger (?ledger=sleeves, execution/paper_sleeves_ledger.py) --------
+// From PAPER_SLEEVES_LEDGER_SWITCH_DATE the forward-test, module and rule-arm sleeves open new
+// positions on this separate ledger ($1,000,000 of its own cash); legacy positions wind down on
+// main. Default "running" (the post-switch, mixed-ledger shape); tests and manual checks flip it,
+// e.g. `mockPaperSleeves.current = "unavailable"`. It also drives the portfolio's sleeves rows
+// and `ledgers.sleeves` block.
+export type MockPaperSleevesState = "running" | "not_created" | "unavailable";
+export const mockPaperSleeves: { current: MockPaperSleevesState } = { current: "running" };
+
+const MOCK_SLEEVES_STARTING_CASH = 1000000;
+const MOCK_SLEEVES_CONFIG = {
+  ledger: "sleeves" as const,
+  switch_date: "2026-12-07",
+  configured_starting_cash: MOCK_SLEEVES_STARTING_CASH,
+};
+
+// Honest states only: WMT is also a main_pipeline name on main (a different owner, so a
+// merge-by-symbol must NOT net the two accounts); XLE has no live mark (unpriced).
+const MOCK_PAPER_SLEEVES_POSITIONS: PaperBrokerPosition[] = [
+  {
+    symbol: "SPY", qty: 3, avg_cost: 591.2, current_price: 596.5, market_value: 1789.5,
+    unrealized_pl: 15.9, unrealized_pl_pct: 0.008965, strategy_id: "macd-trend/MACD_TrendFilter",
+    pilot_id: "macd-trend", experiment_arm: null, entry_session: "regular", entry_session_source: "entry_order",
+    entry_ext_quote: null,
+  },
+  {
+    symbol: "WMT", qty: 10, avg_cost: 101.3, current_price: 102.1, market_value: 1021,
+    unrealized_pl: 8, unrealized_pl_pct: 0.007897, strategy_id: "module/multifactor",
+    pilot_id: null, experiment_arm: null, entry_session: "regular", entry_session_source: "entry_snapshot",
+    entry_ext_quote: null,
+  },
+  {
+    symbol: "AVGO", qty: 2, avg_cost: 338.5, current_price: 335, market_value: 670,
+    unrealized_pl: -7, unrealized_pl_pct: -0.010340, strategy_id: "module/cross_sectional_momentum",
+    pilot_id: null, experiment_arm: null, entry_session: "regular", entry_session_source: "entry_snapshot",
+    entry_ext_quote: null,
+  },
+  {
+    symbol: "XLE", qty: 5, avg_cost: 88.4, current_price: null, market_value: null,
+    unrealized_pl: null, unrealized_pl_pct: null, strategy_id: "rulearm/s3_entry_rules/A",
+    pilot_id: null, experiment_arm: null, entry_session: null, entry_session_source: null,
+    entry_ext_quote: null,
+  },
+];
+
+const MOCK_PAPER_SLEEVES_ORDERS: PaperBrokerOrder[] = [
+  {
+    order_id: "sleeves-mock-1", symbol: "SPY", side: "BUY", qty: 3, price: 591.2, status: "filled",
+    filled_qty: 3, filled_avg_price: 591.2, created_at: "2026-12-07T14:31:40Z",
+    strategy_id: "macd-trend/MACD_TrendFilter", pilot_id: "macd-trend", experiment_arm: null, order_kind: null,
+    session: "regular", session_source: "order_time", ext_quote: null,
+  },
+  {
+    order_id: "sleeves-mock-2", symbol: "XLE", side: "BUY", qty: 5, price: 88.4, status: "filled",
+    filled_qty: 5, filled_avg_price: 88.4, created_at: "2026-12-07T14:32:10Z",
+    strategy_id: "rulearm/s3_entry_rules/A", pilot_id: null, experiment_arm: null, order_kind: null,
+    session: "regular", session_source: "order_time", ext_quote: null,
+  },
+];
+
+const MOCK_PAPER_SLEEVES_CLOSED: PaperBrokerClosedTrade[] = [
+  {
+    trade_id: 9101, strategy_id: "module/multifactor", pilot_id: null, experiment_arm: null,
+    symbol: "HD", side: "BUY", qty: 1, entry_ts: "2026-12-07T14:33:00Z", entry_price: 402.1,
+    exit_ts: "2026-12-09T14:33:00Z", exit_price: null, commission: 0.01, realized_pnl: null,
+    realized_pnl_pct: null, holding_period_days: 2, close_reason: "module_rank_exit", exit_context_json: null,
+    leg_group_id: null, entry_session: "regular", entry_session_source: "entry_order", entry_ext_quote: null,
+    exit_session: "regular", exit_session_source: "exit_context", exit_ext_quote: null,
+    // M1 blinding applies on this ledger too (pilots/paper_broker.py::blind_m1_closed_trades).
+    outcome_withheld: "M1 is collecting: module-sleeve outcomes after 2026-11-27 are withheld until its read freezes",
+  },
+];
+
+const MOCK_SLEEVES_UNREADABLE =
+  "sleeves ledger unavailable: the main database is not a SQLite file; set PAPER_SLEEVES_DATABASE_URL to a separate database";
+
+/** Cash and equity follow from the fixture rows (an unpriced position counts at cost, as the store does). */
+function mockSleevesTotals(): { cash: number; equity: number } {
+  const cost = MOCK_PAPER_SLEEVES_POSITIONS.reduce((a, p) => a + p.qty * p.avg_cost, 0);
+  const cash = MOCK_SLEEVES_STARTING_CASH - cost;
+  const equity = cash + MOCK_PAPER_SLEEVES_POSITIONS.reduce((a, p) => a + (p.market_value ?? p.qty * p.avg_cost), 0);
+  return { cash, equity };
+}
+
+function mockPaperSleevesAccount(): PaperBrokerAccount {
+  const state = mockPaperSleeves.current;
+  if (state !== "running") {
+    return {
+      equity: null, cash: null, buying_power: null, unpriced_symbols: null,
+      error: state === "not_created" ? "paper-sleeves ledger not created yet (or could not be opened)" : MOCK_SLEEVES_UNREADABLE,
+      ...MOCK_SLEEVES_CONFIG,
+      entries_moved: state === "not_created" ? false : null,
+      switched_at_utc: null,
+    };
+  }
+  const { cash, equity } = mockSleevesTotals();
+  return {
+    equity, cash, buying_power: cash, error: null, ...MOCK_SLEEVES_CONFIG,
+    unpriced_symbols: MOCK_PAPER_SLEEVES_POSITIONS.filter((p) => p.market_value == null).map((p) => p.symbol),
+    entries_moved: true, switched_at_utc: "2026-12-07T14:31:05+00:00",
+  };
+}
+
+function mockPaperSleevesRows<T>(what: string, rows: T[]): T[] {
+  const state = mockPaperSleeves.current;
+  if (state === "not_created") throw new ApiError(`paper ${what} unavailable: paper-sleeves ledger not created yet (or could not be opened)`, 503);
+  if (state === "unavailable") throw new ApiError(`paper ${what} unavailable: ${MOCK_SLEEVES_UNREADABLE}`, 503);
+  return structuredClone(rows);
 }
 
 /** What mockApi.getPaperBrokerSession serves; tests flip it (e.g. `mockPaperSession.current = MOCK_PAPER_SESSION_CLOSED`). */
@@ -18542,6 +19085,69 @@ export const MOCK_PAPER_PORTFOLIO: import("./types").PaperPortfolioResponse = {
  }
 };
 
+// From the paper-sleeves switch the live portfolio lists BOTH ledgers' legs, each tagged `ledger`
+// (pilots/paper_portfolio.py::compute_portfolio); account/owners/concentration stay main-only.
+for (const p of MOCK_PAPER_PORTFOLIO.positions) p.ledger = "main";
+
+type _Leg = import("./types").PaperPortfolioPosition;
+type _LedgerBlock = import("./types").PaperPortfolioLedgerBlock;
+
+/** pilots/paper_portfolio.py::_ledger_block, over the fixture's own rows. */
+function mockLedgerBlock(rows: _Leg[], equity: number | null, cash: number | null,
+                         available = true, reason: string | null = null): _LedgerBlock {
+  const long_value = rows.reduce((a, r) => a + (r.market_value != null && r.market_value > 0 ? r.market_value : 0), 0);
+  const short_value = rows.reduce((a, r) => a + (r.market_value != null && r.market_value < 0 ? r.market_value : 0), 0);
+  const gross = long_value - short_value;
+  const net = long_value + short_value;
+  const pct = (v: number) => (equity != null && Math.abs(equity) >= 1e-12 ? v / equity : null);
+  return { available, reason, equity, cash, long_value, short_value, gross_exposure: gross, net_exposure: net,
+           gross_pct: pct(gross), net_pct: pct(net), positions: rows.length,
+           unpriced_positions: rows.filter((r) => r.market_value == null).length };
+}
+
+const _OWNER_KIND: Record<string, import("./types").PaperOwnerKind> = { module: "module", rulearm: "rulearm" };
+
+/** The sleeves ledger's legs as portfolio rows: weights are against the SLEEVES ledger's equity. */
+function mockSleevesPortfolioRows(): _Leg[] {
+  const { equity } = mockSleevesTotals();
+  return MOCK_PAPER_SLEEVES_POSITIONS.map((p) => {
+    const sid = p.strategy_id ?? "untagged";
+    const prefix = sid.split("/")[0];
+    return {
+      symbol: p.symbol, strategy_id: p.strategy_id, owner_kind: _OWNER_KIND[prefix] ?? "pilot",
+      owner_label: prefix === "module" ? sid.slice("module/".length) : prefix === "rulearm" ? sid.slice("rulearm/".length) : sid,
+      counts_toward_track_record: false, side: p.qty < 0 ? "short" : "long", qty: p.qty, avg_cost: p.avg_cost,
+      current_price: p.current_price, market_value: p.market_value, unrealized_pl: p.unrealized_pl,
+      unrealized_pl_pct: p.unrealized_pl_pct,
+      pct_of_equity: p.market_value == null ? null : Math.abs(p.market_value) / equity,
+      entry_ts: p.symbol === "XLE" ? "2026-12-07T14:32:10+00:00" : "2026-12-07T14:31:40+00:00", holding_days: 2.0,
+      entry_session: p.entry_session, entry_session_source: p.entry_session_source, entry_ext_quote: p.entry_ext_quote,
+      ledger: "sleeves",
+    };
+  });
+}
+
+const _MAIN_ROWS = MOCK_PAPER_PORTFOLIO.positions.slice();
+const _MAIN_BLOCK = mockLedgerBlock(_MAIN_ROWS, MOCK_PAPER_PORTFOLIO.account!.equity, MOCK_PAPER_PORTFOLIO.account!.cash);
+
+/** The portfolio for a sleeves-ledger state: running = both ledgers' legs; otherwise main legs only,
+ *  with an unavailable `ledgers.sleeves` block (never a silent zero). */
+export function mockPaperPortfolioFor(state: MockPaperSleevesState): import("./types").PaperPortfolioResponse {
+  if (state === "running") {
+    const rows = mockSleevesPortfolioRows();
+    const { cash, equity } = mockSleevesTotals();
+    return { ...MOCK_PAPER_PORTFOLIO, positions: [..._MAIN_ROWS, ...rows],
+             ledgers: { main: _MAIN_BLOCK, sleeves: mockLedgerBlock(rows, equity, cash) } };
+  }
+  const reason = state === "not_created" ? "paper-sleeves ledger not created yet"
+    : `paper-sleeves ledger unreadable: SleevesLedgerUnreadable: paper-sleeves ledger unreadable after the switch: ${MOCK_SLEEVES_UNREADABLE}`;
+  return { ...MOCK_PAPER_PORTFOLIO, positions: [..._MAIN_ROWS],
+           ledgers: { main: _MAIN_BLOCK, sleeves: mockLedgerBlock([], null, null, false, reason) } };
+}
+
+// The default (post-switch, mixed-ledger) shape is what MOCK_PAPER_PORTFOLIO holds from here on.
+Object.assign(MOCK_PAPER_PORTFOLIO, mockPaperPortfolioFor("running"));
+
 export const MOCK_PAPER_POSITION_DETAIL: import("./types").PaperPositionDetailResponse = {
  "generated_at": "2026-11-25T15:00:00+00:00",
  "symbol": "MFIN",
@@ -18782,6 +19388,7 @@ export const MOCK_PAPER_PORTFOLIO_ERROR: import("./types").PaperPortfolioRespons
   unrealized_pl: null,
   unpriced_positions: 0,
   positions: [],
+  ledgers: null,
   owners: [],
   contributors: [],
   detractors: [],

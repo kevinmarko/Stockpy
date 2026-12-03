@@ -494,6 +494,55 @@ class TestSharedStateGuard:
         assert "registry_path" in calls and calls["registry_path"] is None
 
 
+class TestSyntheticDataNeverWritesSharedState:
+    """Audit w137 (2026-11-30): a synthetic-data training run must never
+    write into the shared model dir/registry, even with
+    ``confirm_shared_write=True`` (CLAUDE.md's synthetic-data gate)."""
+
+    def test_offline_with_confirm_and_no_paths_refuses_before_any_work(self, monkeypatch):
+        def _boom(*a, **k):
+            raise AssertionError("must refuse before building a data engine")
+
+        monkeypatch.setattr(train_lgbm, "_SyntheticDataEngine", _boom)
+        with pytest.raises(ValueError, match="SYNTHETIC"):
+            train_lgbm.run_training(_TICKERS, offline=True, confirm_shared_write=True)
+
+    def test_offline_with_only_save_path_refuses(self, tmp_path):
+        with pytest.raises(ValueError, match="SYNTHETIC"):
+            train_lgbm.run_training(
+                _TICKERS, offline=True, save_path=tmp_path / "m.pkl",
+                confirm_shared_write=True,
+            )
+
+    def test_injected_mock_engine_with_confirm_refuses(self, monkeypatch):
+        from data_engine import MockDataEngine
+
+        monkeypatch.setattr(train_lgbm, "build_training_panel",
+                            lambda *a, **k: pytest.fail("trained on synthetic data"))
+        with pytest.raises(ValueError, match="SYNTHETIC"):
+            train_lgbm.run_training(
+                _TICKERS, data_engine=MockDataEngine(), confirm_shared_write=True,
+            )
+
+    def test_live_engine_fallback_to_synthetic_refuses(self, monkeypatch):
+        def _unavailable(*a, **k):
+            raise RuntimeError("no live engine")
+
+        # FMP PR 4: the live engine is the FMP bar store adapter.
+        monkeypatch.setattr(train_lgbm, "_StoreBarsDataEngine", _unavailable)
+        monkeypatch.setattr(train_lgbm, "build_training_panel",
+                            lambda *a, **k: pytest.fail("trained on synthetic data"))
+        with pytest.raises(ValueError, match="SYNTHETIC"):
+            train_lgbm.run_training(_TICKERS, confirm_shared_write=True)
+
+    def test_offline_with_isolated_paths_still_runs(self, tmp_path, tmp_registry, skip_cpcv):
+        summary = train_lgbm.run_training(
+            _TICKERS, offline=True, save_path=tmp_path / "lgbm.pkl",
+            registry_path=tmp_registry,
+        )
+        assert summary["deployable"] in (True, False)
+
+
 def test_deployable_flag_matches_gate_exactly(trained_model_fixture):
     summary = trained_model_fixture["summary"]
     registry_path = trained_model_fixture["registry_path"]
@@ -564,14 +613,14 @@ def test_trained_model_is_loadable_and_non_neutral(trained_model_fixture):
 # threading contract the task requires:
 #   * flag on  -> run_cpcv_evaluation gets a real (non-None) t1, and the
 #                 MultiIndex panel is handed through un-flattened;
-#   * flag off -> run_cpcv_evaluation gets t1=None and a flattened,
-#                 date-indexed X carrying the legacy "_ticker" column --
-#                 byte-identical to the pre-existing behavior;
+#   * flag off -> run_cpcv_evaluation gets a flattened, date-indexed X
+#                 carrying the "_ticker" column AND the date-level label end
+#                 as t1 (audit w011, 2026-11-30: it used to get t1=None, so
+#                 the 21-day labels were never purged);
 #   * flag on  -> the fold-level strategy_fn's inner ranker.train() call
 #                 receives a non-None t1 and use_native_multiindex_cv=True;
-#   * flag off -> the inner ranker.train() call receives no t1 / no
-#                 use_native_multiindex_cv kwarg at all (matches the
-#                 pre-existing `ranker.train(X_tr_mi, y_tr_al)` call shape).
+#   * flag off -> the inner ranker.train() call receives the date-level t1
+#                 and use_native_multiindex_cv=False.
 
 
 def _make_multiindex_training_panel(
@@ -631,7 +680,10 @@ class TestNativeMultiIndexT1Threading:
             captured["t1"].sort_index(), panel.t1.sort_index(), check_names=False,
         )
 
-    def test_flag_off_passes_t1_none_to_run_cpcv_evaluation(self, monkeypatch):
+    def test_flag_off_passes_date_level_t1_to_run_cpcv_evaluation(self, monkeypatch):
+        """Audit w011: the default flatten path used to hand CPCV t1=None,
+        so the splitter synthesized a "next row" end and the forward-return
+        labels were never purged. It now gets each date's real label end."""
         panel = _make_multiindex_training_panel()
         monkeypatch.setattr(
             "settings.settings.LGBM_RANKER_NATIVE_MULTIINDEX_CV_ENABLED", False
@@ -645,11 +697,16 @@ class TestNativeMultiIndexT1Threading:
         monkeypatch.setattr(train_lgbm, "run_cpcv_evaluation", _fake_run_cpcv_evaluation)
         train_lgbm.compute_cpcv_metrics(panel)
 
-        assert captured["t1"] is None
-        # Flatten path -- date-only index, legacy "_ticker" column present,
-        # exactly the pre-existing construction.
+        # Flatten path -- date-only index, "_ticker" column present.
         assert not isinstance(captured["X"].index, pd.MultiIndex)
         assert "_ticker" in captured["X"].columns
+        t1 = captured["t1"]
+        assert t1 is not None, "flatten path must purge on the real label end"
+        assert len(t1) == len(captured["X"])
+        assert (t1.index == captured["X"].index).all()
+        expected = panel.t1.groupby(level=0).max()
+        for date, end in zip(t1.index, t1.to_numpy()):
+            assert pd.Timestamp(end) == expected.loc[date]
 
     def test_flag_on_threads_t1_into_inner_ranker_train_call(self, monkeypatch):
         """The fold-level strategy_fn's inner ranker.train() call receives a
@@ -687,10 +744,10 @@ class TestNativeMultiIndexT1Threading:
             assert call["t1"] is not None
             assert call["use_native_multiindex_cv"] is True
 
-    def test_flag_off_inner_ranker_train_call_has_no_t1(self, monkeypatch):
-        """Byte-identical-when-off contract: the inner ranker.train() call
-        keeps the exact pre-existing shape -- no t1, no
-        use_native_multiindex_cv kwarg -- when the flag is off."""
+    def test_flag_off_inner_ranker_train_call_gets_date_level_t1(self, monkeypatch):
+        """Flag off: the inner ranker.train() call purges its early-stopping
+        sub-CV on the same date-level label end (audit w011; it used to get
+        no t1 at all) and stays on the flatten path."""
         panel = _make_multiindex_training_panel()
         monkeypatch.setattr(
             "settings.settings.LGBM_RANKER_NATIVE_MULTIINDEX_CV_ENABLED", False
@@ -720,9 +777,89 @@ class TestNativeMultiIndexT1Threading:
         captured["fn"](X_tr, y_tr, X_te, y_te)
 
         assert train_calls, "strategy_fn never invoked ranker.train()"
+        expected = panel.t1.groupby(level=0).max()
         for call in train_calls:
-            assert call["t1"] is None
-            assert call["use_native_multiindex_cv"] is None
+            assert call["use_native_multiindex_cv"] is False
+            t1_tr = call["t1"]
+            assert t1_tr is not None
+            assert isinstance(t1_tr.index, pd.MultiIndex)
+            assert t1_tr.notna().all()
+            for (date, _ticker), end in t1_tr.items():
+                assert pd.Timestamp(end) == expected.loc[date]
+
+
+def _flat_cpcv_split_inputs(monkeypatch, panel, native: bool):
+    """Capture exactly what compute_cpcv_metrics hands run_cpcv_evaluation."""
+    monkeypatch.setattr(
+        "settings.settings.LGBM_RANKER_NATIVE_MULTIINDEX_CV_ENABLED", native
+    )
+    captured = {}
+
+    def _fake(*, strategy_fn, X, y, t1, n_splits, n_test_splits, **_kw):
+        captured.update(X=X, y=y, t1=t1, n_splits=n_splits, n_test_splits=n_test_splits)
+        return {"paths": []}
+
+    monkeypatch.setattr(train_lgbm, "run_cpcv_evaluation", _fake)
+    train_lgbm.compute_cpcv_metrics(panel)
+    return captured
+
+
+def _overlapping_label_panel(n_dates: int = 36, n_tickers: int = 4):
+    """Dates every 5 business days, labels ending 21 business days later --
+    the real lgbm_ranker geometry (each label spans ~4 later sampled dates)."""
+    from ml.feature_engineering import FEATURE_COLUMNS
+
+    rng = np.random.default_rng(11)
+    dates = pd.bdate_range("2021-01-04", periods=n_dates * 5)[::5]
+    tickers = [f"T{i}" for i in range(n_tickers)]
+    idx = pd.MultiIndex.from_product([dates, tickers], names=["date", "ticker"])
+    X = pd.DataFrame(rng.normal(size=(len(idx), len(FEATURE_COLUMNS))),
+                     index=idx, columns=FEATURE_COLUMNS)
+    y = pd.Series(rng.uniform(size=len(idx)), index=idx)
+    t1 = pd.Series(idx.get_level_values(0) + pd.offsets.BDay(21), index=idx)
+    return train_lgbm.TrainingPanel(X=X, y=y, t1=t1, n_dates=n_dates,
+                                    horizon_days=21, step_days=5)
+
+
+class TestRegistryCpcvPurgesOverlappingLabels:
+    """Audit w011 regression: with the CPCV inputs compute_cpcv_metrics
+    builds, the REAL CombinatorialPurgedCV must leave no training row whose
+    21-day label window overlaps a test block. On the old flatten path
+    (t1=None) the ~4 sampled dates before every test block survived."""
+
+    @staticmethod
+    def _leaks(X, t1, n_splits, n_test_splits):
+        from validation.purged_cv import CombinatorialPurgedCV
+
+        cv = CombinatorialPurgedCV(n_splits=n_splits, n_test_splits=n_test_splits)
+        times = (X.index.get_level_values(0) if isinstance(X.index, pd.MultiIndex)
+                 else X.index).to_numpy()
+        # What the label of every row really spans (independent of what CPCV
+        # was handed): [date, date + 21 business days].
+        true_end = (pd.DatetimeIndex(times) + pd.offsets.BDay(21)).to_numpy()
+        leaks = 0
+        for train_idx, test_idx, _ in cv.split(X, None, t1):
+            te_start, te_end = times[test_idx], true_end[test_idx]
+            for tr in train_idx:
+                # A training row leaks when its label window overlaps any test
+                # row's label window (either direction).
+                if ((times[tr] <= te_end) & (te_start <= true_end[tr])).any():
+                    leaks += 1
+        return leaks
+
+    @pytest.mark.parametrize("native", [False, True])
+    def test_no_training_label_overlaps_a_test_block(self, monkeypatch, native):
+        panel = _overlapping_label_panel()
+        kw = _flat_cpcv_split_inputs(monkeypatch, panel, native)
+        assert kw["t1"] is not None
+        assert self._leaks(kw["X"], kw["t1"], kw["n_splits"], kw["n_test_splits"]) == 0
+
+    def test_old_none_t1_on_the_flat_index_did_leak(self, monkeypatch):
+        """Pins the failure mode the fix removes: the same flattened panel
+        split with t1=None (the pre-fix default) keeps overlapping rows."""
+        panel = _overlapping_label_panel()
+        kw = _flat_cpcv_split_inputs(monkeypatch, panel, native=False)
+        assert self._leaks(kw["X"], None, kw["n_splits"], kw["n_test_splits"]) > 0
 
 
 class TestRegistryCpcvDeclaresReturnHorizon:

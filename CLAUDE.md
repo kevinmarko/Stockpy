@@ -115,7 +115,10 @@ Applies to whichever agent does the work — Claude Code or Antigravity — with
   `.claude/hooks/block_env_write.sh` (`PreToolUse` on `Edit|Write`) hard-denies any write to a file
   named exactly `.env`. `.claude/hooks/webapp_typecheck.sh` (`PostToolUse` on `Edit|Write`) runs
   `npm run --prefix webapp -s typecheck` after any edit under `webapp/src/**` — the mock/live API
-  parity gate.
+  parity gate. `.claude/hooks/cloud_bootstrap.sh` (`SessionStart` on `startup|resume`) builds `.venv` and a
+  `.env` from `.env.example` in Claude Code cloud sessions only (`CLAUDE_CODE_REMOTE=true`; it exits
+  at once on the Mac), reinstalling only when a dependency file changes
+  (`tests/test_cloud_bootstrap_hook.py`).
 - **Antigravity has no equivalent automatic blocking gate.** Its `Stop` hook has no "force
   continuation" semantics and its `PreToolUse`/`PostToolUse` shell hooks do not intercept the IDE's
   file-editing tools, so "don't mark a task done until tests pass" is **policy-only** there — a
@@ -136,9 +139,24 @@ Applies to whichever agent does the work — Claude Code or Antigravity — with
   open-ended re-prompt.
 - **Decompose isolated, mechanical subtasks to a subagent** (writing/extending a test file, a
   migration, a schema stub). `test-writer` (`.claude/agents/test-writer.md` /
-  `.agents/agents/test-writer.md`) is the ready-made subagent for "write tests for `<module>`." For
-  hard multi-file refactoring, don't default a subagent to a cheap model tier: Claude Code — leave
-  `model:` unset so it inherits the session's model; Antigravity — use `model: pro`.
+  `.agents/agents/test-writer.md`) is the ready-made subagent for "write tests for `<module>`."
+- **Model tier per subagent (operator, 2026-12-01): Sonnet by default, Opus only for the most
+  complex work.** Set the model on every subagent explicitly and say in chat which tier you chose
+  and why.
+  - *Sonnet* (`model: sonnet`): anything it can handle. That covers mechanical or well-specified
+    work: tests for a named module, docs, a migration or schema stub, applying a reviewed diff,
+    rebases, log and file searches, lint and CI fixes, wiring a fully specified plan, running and
+    reporting a check, and first-pass code review.
+  - *Opus* (`model: opus`): only the most complex work. That means a multi-file change to trading,
+    sizing, validation or data-integrity logic that needs judgment beyond its plan; subtle
+    concurrency, lookahead or quota/accounting reasoning; or a root-cause hunt with no clear lead.
+    The real-money `rh-*` agents keep their pinned `model: opus`.
+  - *Fable* is the advisor for the hardest design questions: give it the code and the question,
+    not your conclusion.
+  - If a Sonnet agent stalls or returns shallow work, re-run that piece on Opus and say so. Don't
+    start on Opus "to be safe".
+  - Antigravity's agent files keep their explicit `model: pro`; this rule covers Claude Code
+    subagents.
 - **`CLAUDE.md` and `AGENTS.md` are exact mirrors** (`AGENTS.md`'s first line is `# CLAUDE.md`).
   `.claude/hooks/sync_agent_docs.sh` / `.agents/hooks/sync_agent_docs.sh` copy whichever was just
   edited onto the other; `tests/test_agent_docs_sync.py` fails `make ci` if they differ.
@@ -193,24 +211,39 @@ reads a gated execution queue the pipeline writes.
   BUY candidates under its own caps/regime rules; no orders, no capital, never counts toward the
   paper track record or Kelly; `docs/experiments/`) →
   `StrategyForwardTestStep` (paper-trades every
-  variant of the SPY timing strategies as its own sleeve, `strategy_id` `"<pilot>/<variant>"`, in
-  the same paper account under the same gates: `execution/forward_test_sleeves.py`; sleeve trades
+  variant of the SPY timing strategies as its own sleeve, `strategy_id` `"<pilot>/<variant>"`, under
+  main_pipeline's gates, on the paper-sleeves ledger from the switch (below): `execution/forward_test_sleeves.py`; sleeve trades
   never count toward the paper track record, never reach `transactions_store` and never enter main_pipeline's
   risk context) → `ModuleSleeveStep` (each registered signal module, plus a seeded random
   control, holds its top-`MODULE_SLEEVE_TOP_K` names by raw module score as sleeve `"module/<name>"`,
   picked once per ET session from the cycle's scores, same gates and isolation as the forward-test
-  sleeves: `execution/module_sleeves.py`) → `RuleArmSleeveStep` (paper sleeves for the S3 arms
+  sleeves, i.e. the sleeve risk skip that drops the regime vetoes but keeps `macro_kill_switch` on
+  while macro data is unavailable, so a BUY is refused then
+  (`sleeve_risk_skip_keeping_missing_macro`; the forward-test, module and lab sleeves all use it):
+  `execution/module_sleeves.py`) → `RuleArmSleeveStep` (paper sleeves for the S3 arms
   that change an entry rule, `rulearm/<study>/<arm>`, after the other sleeves have claimed their
   cash, same gates and isolation: `execution/rule_arm_sleeves.py`) → `LabSleeveStep` (the paper
   lab's eligible arms, `lab/<group>/<arm>`, from `PAPER_LAB_START_DATE` 2026-12-01, toward the target
   books the nightly `lab_scheduler` stage froze (eligibility on the gate only), at the first
   regular-hours cycle of each fill day, held while a lab safety stop pauses a sleeve:
-  `execution/lab_sleeves.py`, `lab_eligibility.py`, `lab_safety_stops.py`) → `StateSnapshotStep`.
-  The paper lab's sleeves trade a **separate paper ledger**, not the
-  main account: its own database file (`LOCAL_DATA_ROOT/paper_lab.db`) and cash ($100,000, $5,000 per
+  `execution/lab_sleeves.py`, `lab_eligibility.py`, `lab_safety_stops.py`) → `DiscoveryWatchlistStep`
+  (adds each new scan's candidates to `watchlist.txt` and trims only the names it added, effective
+  next cycle: `pilots/discovery_watchlist_sync.py`) → `StateSnapshotStep`.
+  Two **separate paper ledgers** sit beside the main account. The paper lab's sleeves trade the lab
+  ledger: its own database file (`LOCAL_DATA_ROOT/paper_lab.db`) and cash ($100,000, $5,000 per
   arm), opened only through `execution/paper_lab_ledger.py`; the main store refuses `lab/` ids and
-  the lab store accepts nothing else, so lab trades never reach the paper track record, Kelly or
-  main_pipeline's risk context.
+  the lab store accepts nothing else. From `PAPER_SLEEVES_LEDGER_SWITCH_DATE` (2026-12-07, ET
+  session) the forward-test, module and rule-arm sleeves open new positions on the paper-sleeves
+  ledger (`LOCAL_DATA_ROOT/paper_sleeves.db`, $1,000,000, `execution/paper_sleeves_ledger.py`; each
+  runner routes through `execution/sleeve_ledgers.py`, one pacer and one price prewarm per cycle).
+  At the switch the forward tests close their SPY on main and reopen the target there once main reads
+  flat; module and rule-arm positions already on main wind down there (exits only), and the main
+  store refuses a sleeve entry. The first cycle on or after the date records a sticky switch marker
+  (the honest instant: `scripts/paper_sleeves_ledger.py --status`). An unavailable sleeves ledger
+  after the switch means no sleeve entries anywhere, exits still run. Sleeve readers (M1, S3, paper
+  outcomes, experiments, forward-test rows, the universe) pool both ledgers; the track record,
+  Kelly, readiness and the transactions bridge stay main-only. Neither ledger's trades reach the
+  paper track record, Kelly or main_pipeline's risk context.
 - **`settings.DAEMON_AGENTIC_QUEUE_MODE`** (`off` | `shadow` | `primary`, default `off`, a
   `DANGEROUS_KEYS` member) controls `AgenticQueueStep`. `shadow` writes the advisory source and
   `execution_queue.json` under `OUTPUT_DIR/shadow/` with no side effects; `primary` makes the daemon
@@ -230,6 +263,12 @@ reads a gated execution queue the pipeline writes.
   positions (`CLOSED_POSITION_RETENTION_DAYS`) unioned last. Anything needing "the full tracked
   universe" must go through these functions, never an ad-hoc union. Symbols merely browsed in the
   Symbol Screener or Quick Trade never enter it — see `docs/architecture/execution-boundary.md`.
+  **Scan candidates are added to `watchlist.txt` automatically** (operator, 2026-12-01;
+  `DISCOVERY_AUTO_WATCH_ENABLED`, default on): every action, once per scan file. Only names that step
+  added can leave again: after SELL on `DISCOVERY_AUTO_WATCH_SELL_DAYS` (5) trading days in a row,
+  or, at `DISCOVERY_AUTO_WATCH_MAX_ACTIVE` (250) active names, replaced by a candidate rated the
+  same or better (SELL first, oldest first). Held and paper-held names and the operator's own lines are never removed
+  (`docs/RUNBOOK.md` §3.36).
 
 ### Key documentation files
 | File | Purpose |
@@ -274,7 +313,8 @@ priority now is **improving what the platform already has**, not adding new thin
 - **The paper track record still counts.** `python scripts/feature_freeze_status.py` (`--json`)
   still reports closed `main_pipeline` paper trades (target 50; manual, hedge, untagged,
   option-contract and operator-excluded trades in `EXCLUDED_TRADES` never count). Sleeves, shadow legs and rule arms
-  must keep staying out of that count and out of Kelly.
+  must keep staying out of that count and out of Kelly, on the main account and on the separate lab and
+  paper-sleeves ledgers alike.
 
 ## Frontend strategy: web app only
 
@@ -393,6 +433,10 @@ Each rule is short; the pointer names where the detail or the enforcing test liv
   quote/bar/fundamentals fetches go through `data/market_data.py`'s `CompositeProvider`
   (`get_provider()`), which is FMP-primary with yfinance fallback. Never call `yfinance` or a
   vendor SDK directly from feature code.
+- **FMP data budget.** Every `_fmp_get` response is metered (`data/fmp_usage.py`); bulk history
+  downloads run only inside an admitted job (`fmp_usage.admit`, bulk hours, exit 75 on refusal;
+  `docs/FMP_INTEGRATION.md` §13). Agents may use the FMP MCP connector for quotes and small lookups,
+  never for bar history: connector bytes count toward the plan limit but the ledger cannot see them.
 - Technical/fundamental math is vectorized — no per-row Python loops or `iterrows` in core engines
   (`tests/test_no_iterrows_in_core_engines.py`, which also lists signal modules still using the
   per-row `compute_vectorized` fallback).
@@ -402,6 +446,10 @@ Each rule is short; the pointer names where the detail or the enforcing test liv
 - **`FMP_BARS_ADJUSTMENT`** (default `"dividend-adjusted"`) must match the incumbent split+dividend
   adjusted convention; FMP's `light`/`full` variants are split-only and silently corrupt every return
   series. `scripts/verify_fmp_bars.py` must PASS before it changes. See `docs/FMP_INTEGRATION.md`.
+- **FMP daily-bar history for studies goes only through `data/eod_bar_store.py`** inside an admitted
+  job (AST-guarded: `tests/test_fmp_eod_single_store_guard.py`); study code reads it offline and never
+  falls back to yfinance on a refusal (`docs/FMP_INTEGRATION.md` §14). The daemon's `price_bars`
+  stores only primary-source frames (a fallback-served frame is served, never stored).
 - **Data-source policy for new features:** a new capability needing live data this codebase doesn't
   already have may depend only on **FMP or Yahoo (yfinance)**. Alpaca and Finnhub were
   removed (2026-09-30 / 2026-09). If neither source has the data, disclose the gap

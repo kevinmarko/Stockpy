@@ -541,6 +541,79 @@ describe("Agentic Trading screen (real mock API)", () => {
     expect(within(nvda).queryByText(/✓ Watching/)).not.toBeInTheDocument();
   });
 
+  it("a Watch on an already-listed name says auto-watch will not remove it now", async () => {
+    const user = userEvent.setup();
+    vi.spyOn(api, "watchCandidate").mockResolvedValueOnce({
+      symbol: "NVDA",
+      added: [],
+      already_present: ["NVDA"],
+      watchlist_file: "watchlist.txt",
+      applies: "next_pipeline_run",
+      note: "NVDA is already on the watchlist.",
+    });
+    renderScreen();
+    const rows = await screen.findAllByTestId("discovery-candidate-row");
+    const nvda = rows.find((r) => r.textContent?.includes("NVDA"))!;
+    await user.click(within(nvda).getByRole("button", { name: "Watch" }));
+
+    expect(await within(nvda).findByText("Already watching")).toBeInTheDocument();
+    expect(within(nvda).getByText(/auto-watch will not remove it/)).toBeInTheDocument();
+  });
+
+  describe("discovery auto-watch note (follows the live setting)", () => {
+    const payload = (auto_watch: AgenticDiscovery["auto_watch"]): AgenticDiscovery => ({
+      generated_at: null,
+      candidates: [],
+      scan_configs: [],
+      reason: "No scan has run yet.",
+      writable: true,
+      note: "",
+      auto_watch,
+    });
+    const live = { enabled: true, watchlist_env_set: false, max_active: 123, sell_days: 7 };
+
+    async function noteFor(auto_watch: AgenticDiscovery["auto_watch"]) {
+      vi.spyOn(api, "getAgenticDiscovery").mockResolvedValueOnce(payload(auto_watch));
+      renderScreen();
+      return (await screen.findByTestId("discovery-auto-watch-note")).textContent ?? "";
+    }
+
+    it("on: describes adding and removal with the served limits", async () => {
+      const note = await noteFor(live);
+      expect(note).toContain("Auto-watch is on");
+      expect(note).toContain("7 trading days in a row at SELL");
+      expect(note).toContain("limit of 123 active names");
+      expect(note).not.toContain("WATCHLIST");
+    });
+
+    it("on with a one-day rule: singular wording", async () => {
+      expect(await noteFor({ ...live, sell_days: 1 })).toContain("after 1 trading day at SELL");
+    });
+
+    it("off: says a scan changes nothing", async () => {
+      const note = await noteFor({ ...live, enabled: false });
+      expect(note).toContain("Auto-watch is off");
+      expect(note).not.toContain("Auto-watch is on");
+    });
+
+    it("WATCHLIST env set: still on, and says only the Watch button is blocked", async () => {
+      const note = await noteFor({ ...live, watchlist_env_set: true });
+      expect(note).toContain("Auto-watch is on");
+      expect(note).toContain("Watch cannot add a name");
+    });
+
+    it("off with WATCHLIST env set: both states are said", async () => {
+      const note = await noteFor({ ...live, enabled: false, watchlist_env_set: true });
+      expect(note).toContain("Auto-watch is off");
+      expect(note).toContain("Watch cannot add a name");
+    });
+
+    it("a backend that does not report it: unavailable, never assumed on or off", async () => {
+      const note = await noteFor(undefined);
+      expect(note).toContain("Auto-watch status unavailable");
+    });
+  });
+
   it("Log on a candidate opens the decision modal for that exact symbol", async () => {
     const user = userEvent.setup();
     renderScreen();

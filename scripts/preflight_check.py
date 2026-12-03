@@ -2001,12 +2001,24 @@ def check_live_weight_deployability(reports_dir: Optional[Path] = None) -> Check
     def _f(v, spec):
         return "n/a" if v is None else format(v, spec)
 
+    def _pbo(r):
+        # A single-trial PBO is the 0.0 convention, not a measurement. A
+        # null/NaN PBO is checked first: it failed the gate closed and is
+        # never that label (batch review 13, br012).
+        from validation.pbo_basis import is_finite_pbo  # noqa: PLC0415
+
+        if not is_finite_pbo(r.get("pbo")):
+            return "n/a"
+        if r.get("pbo_basis") == "single_trial":
+            return "unmeasured (single trial)"
+        return _f(r["pbo"], ".3f")
+
     parts = []
     for r in flagged:
         detail = r["note"] or ""
         if r["verdict"] == "failed":
             detail = (
-                f"PBO {_f(r['pbo'], '.3f')}, DSR {_f(r['dsr'], '.3f')}, "
+                f"PBO {_pbo(r)}, DSR {_f(r['dsr'], '.3f')}, "
                 f"Sharpe {_f(r['sharpe'], '.2f')}, MaxDD {_f(r['max_drawdown'], '.1%')}, "
                 f"run {r['report_date'] or 'n/a'}"
             )

@@ -34,8 +34,11 @@ L9's own benchmark read is frozen once every group that can read has.
 Every run uses one universe and one end date per group: the candidate list is
 snapshot once to ``lab_studies/lab_candidates.txt`` (write-once), and the end
 is the last NYSE session before the pass's ET date (never a forming bar). Bars
-and facts caches are keyed by that end under ``LOCAL_DATA_ROOT/lab_caches/
-scheduler``.
+come from the FMP bar store (``data/eod_bar_store.py``, PR 2b; the pass runs
+at 02:30 ET, inside the bulk hours its admitted job needs): an incomplete
+manifest fails the run (exit 75 or 1), which is retried next pass. The
+per-family bar snapshots and the end-keyed facts caches live under
+``LOCAL_DATA_ROOT/lab_caches/scheduler``.
 
 Nothing here is adopted, ordered or sized: the reads write files under
 ``OUTPUT_DIR/lab_studies`` only, and the sleeve stage writes files under
@@ -85,10 +88,26 @@ EXTRA_CACHES = {"l3": ("--facts-cache", "l3_facts"), "l8": ("--facts-cache", "l8
 #: share-class screen (l8_value.md, dated note of 2026-11-30).
 MORE_CACHES = {"l8": (("--mcap-cache", "l8_mcaps"),)}
 
+# --- L4 (ETF trend vs 60/40; operator OK 2026-11-30), appended so the entries
+# above stay untouched. Its stock bars (guard B's equal-weight book) are the
+# from2005 cache L1, L5 and L6 share; its ten ETFs have their own cache, the
+# name scripts/lab_sleeve_build.py's l4 family reads too.
+GROUP_ORDER += ("l4",)
+BARS_FAMILY["l4"] = "from2005"
+#: Extra bars snapshots: (lab_backtest flag, snapshot family). Like ``--bars-cache``
+#: these are the FMP bar store's one-per-family snapshot (PR 2b), not a dated
+#: cache, so the sleeve builder's l4 family reads the same file.
+SNAPSHOT_CACHES: Dict[str, Tuple[str, str]] = {"l4": ("--etf-bars-cache", "l4_etf")}
+# --- end L4
+
 LOG_FILE = "lab_guards_log.jsonl"
 CANDIDATES_FILE = "lab_candidates.txt"
 EXCLUSIONS_FILE = "lab_exclusions.txt"
 RELEASES_FILE = "lab_scheduler_releases.json"
+#: The last real pass's record (``OUTPUT_DIR/lab_studies/lab_scheduler_last_pass.json``):
+#: ``{started_at, finished_at, exit_code, events}``, read by ``pilots/testing_health.py``.
+#: Not written by a dry run, ``--release-short`` or a pass that found the lock held.
+LAST_PASS_FILE = "lab_scheduler_last_pass.json"
 
 Runner = Callable[[Sequence[str]], int]
 Notifier = Callable[[str, str, str], Any]
@@ -265,12 +284,18 @@ class Scheduler:
         out = ["--study", study, "--end", e, "--json",
                "--candidates-file", str(self.candidates_file()),
                "--output-dir", str(self.output_dir),
-               "--bars-cache", str(Path(self.cache_dir) / f"{BARS_FAMILY[study]}_bars_{e}.pkl")]
+               # PR 2b: the bars come from the FMP bar store; this is only its
+               # snapshot (one per family, reused while the store's manifest is
+               # unchanged), shared with the sleeve builder.
+               "--bars-cache", str(Path(self.cache_dir) / f"{BARS_FAMILY[study]}_bars_snapshot.pkl")]
         if study in EXTRA_CACHES:
             flag, name = EXTRA_CACHES[study]
             out += [flag, str(Path(self.cache_dir) / f"{name}_{e}.pkl")]
         for flag, name in MORE_CACHES.get(study, ()):
             out += [flag, str(Path(self.cache_dir) / f"{name}_{e}.pkl")]
+        if study in SNAPSHOT_CACHES:
+            flag, family = SNAPSHOT_CACHES[study]
+            out += [flag, str(Path(self.cache_dir) / f"{family}_bars_snapshot.pkl")]
         if self.db is not None:
             out += ["--db", str(self.db)]
         out += ["--exclude-file", str(self.exclusions_file())]
@@ -318,8 +343,11 @@ class Scheduler:
         path = self.coverage_path(study)
         if not write_once(path, json.dumps(bt._jsonable(record), indent=2, sort_keys=True)):
             return self.coverage_record(study)
+        # L4 trades its ten ETFs, not the 500-name stock universe: "short" is a month with an ETF data gap.
+        shortfall = ("rebalance months with an ETF data gap (its ten ETFs)" if study == "l4"
+                     else "rebalances short of 500")
         self.emit(Event(study, "coverage_frozen",
-                        f"coverage frozen (end {end}, {short} rebalances short of 500); no return computed",
+                        f"coverage frozen (end {end}, {short} {shortfall}); no return computed",
                         str(path)))
         return record
 
@@ -334,9 +362,11 @@ class Scheduler:
             # Pushed once (a write-once marker), then reported quietly each pass.
             first = self.dry_run or write_once(self.studies_dir / f".held_{file_name(study)}",
                                                self.now_utc.isoformat())
+            universe_what = ("its ten ETFs (a data gap in an ETF)" if study == "l4"
+                             else "the 500-name universe")
             self.emit(Event(study, "held", push=first, detail=
-                            f"coverage is short of the 500-name universe on {rec['short_rebalances']} "
-                            "rebalances; the read is held until the operator runs "
+                            f"coverage is short of {universe_what} on {rec['short_rebalances']} "
+                            f"{'rebalance months' if study == 'l4' else 'rebalances'}; the read is held until the operator runs "
                             f"--release-short {study}", path=str(self.coverage_path(study))))
             return None, "short coverage held"
         frozen_at = datetime.fromisoformat(rec["frozen_at"])
@@ -513,11 +543,22 @@ class Scheduler:
         window, the guard log, the push and the draft note, each once."""
         if self.note_path(study).exists():
             return
-        if not self.freeze_window(study):
+        if file_name(study) == lab_guards.L4_FILE:
+            # br018 (batch review 16, operator 2026-12-02): L4's guard B is its own 20 random
+            # in/out rules (lab_guards.l4_random_rules_guard) and never reads L9's window, so an
+            # L9 window failure must not hold L4's guard line and draft note. Only the L9 window
+            # build is skipped; the read's own readability check and the dry-run stop stay.
+            if self.dry_run:
+                return
+            rep0, err0 = lab_guards.read_frozen(self.output_dir, file_name(study))
+            if rep0 is None or err0:
+                return
+        elif not self.freeze_window(study):
             return
         frozen_trigger = f"{file_name(study)} frozen"
         # The freeze line was written when the read froze (freeze_read); this
-        # line carries the guards once L9's window for the group exists.
+        # line carries the guards once L9's window for the group exists (L4 has
+        # none, but keeps the same trigger label: log consumers read it by name).
         guards = self.log_guards(f"{file_name(study)} lottery window" if self.has_trigger(frozen_trigger)
                                  else frozen_trigger)
         rep, _ = lab_guards.read_frozen(self.output_dir, file_name(study))
@@ -642,8 +683,12 @@ def guard_summary(g: Dict[str, Any]) -> str:
 
 
 def draft_note(study: str, rep: Dict[str, Any], g: Dict[str, Any], path: Path, now_utc: datetime) -> str:
+    """The draft dated note, dated by the pass's ET date (lr021: the lab's dates
+    are ET dates, and ``lab_eligibility.read_date`` falls back to this date)."""
+    from shared.market_hours import et_session_date
+
     data = rep.get("data") or {}
-    return (f"- {now_utc.date().isoformat()} (backtest read, frozen by scripts/lab_scheduler.py): "
+    return (f"- {et_session_date(now_utc).isoformat()} (backtest read, frozen by scripts/lab_scheduler.py): "
             f"`python -m scripts.lab_backtest --study {study} --freeze`, data {data.get('start')} to "
             f"{data.get('end')}, comparison from {rep.get('comparison_start')}. Frozen file: "
             f"`{path}`.\n  {read_summary(rep)}.\n  Guards: {guard_summary(g)}.\n")
@@ -673,6 +718,33 @@ def release_pit_coverage(output_dir: Path, study: str, now_utc: datetime) -> Pat
     path = Path(output_dir) / "lab_studies" / f".pit_release_{file_name(study)}"
     write_once(path, json.dumps({"released_at": now_utc.isoformat(), "study": study}, sort_keys=True))
     return path
+
+
+def write_last_pass(output_dir: Path, *, started_at: datetime, finished_at: datetime, exit_code: int,
+                    events: Sequence[Event]) -> Optional[Path]:
+    """Write the last-pass record atomically (temp file + ``os.replace``). The events are the
+    pass's own (their ``detail`` can carry frozen-read figures: the file stays under
+    ``OUTPUT_DIR`` and the testing-health reader passes on only operational kinds' text).
+    A failed write is logged and returns None; it never fails the pass."""
+    path = Path(output_dir) / "lab_studies" / LAST_PASS_FILE
+    record = {"started_at": started_at.isoformat(), "finished_at": finished_at.isoformat(),
+              "exit_code": int(exit_code), "events": [e.as_dict() for e in events]}
+    tmp: Optional[str] = None
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=".lab_scheduler_last_pass.", suffix=".tmp")
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(bt._jsonable(record), indent=2, sort_keys=True))
+        os.replace(tmp, path)
+        tmp = None
+        return path
+    except Exception as exc:  # noqa: BLE001 -- the record never fails the pass
+        logger.warning("last-pass record not written: %s", exc)
+        return None
+    finally:
+        if tmp is not None:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -724,13 +796,25 @@ def main(argv: Optional[Sequence[str]] = None, *, runner: Optional[Runner] = Non
                           runner=runner or bt.main, notifier=notifier, db=args.db,
                           exclude_file=args.exclude_file, dry_run=args.dry_run,
                           candidates_reader=candidates_reader)
-        events = sched.run_pass()
+        started_at = _now_utc()
+        try:
+            events = sched.run_pass()
+        except BaseException as exc:
+            if not args.dry_run:
+                write_last_pass(output_dir, started_at=started_at, finished_at=_now_utc(), exit_code=1,
+                                events=[*sched.events,
+                                        Event("scheduler", "error", f"{type(exc).__name__}: {exc}")])
+            raise
+        exit_code = 1 if any(e.kind == "error" for e in events) else 0
+        if not args.dry_run:
+            write_last_pass(output_dir, started_at=started_at, finished_at=_now_utc(),
+                            exit_code=exit_code, events=events)
     if args.json:
         print(json.dumps([e.as_dict() for e in events], indent=2))
     else:
         for e in events:
             print(f"{e.study}: {e.kind}: {e.detail}" + (f" ({e.path})" if e.path else ""))
-    return 1 if any(e.kind == "error" for e in events) else 0
+    return exit_code
 
 
 if __name__ == "__main__":

@@ -47,6 +47,7 @@ from __future__ import annotations
 
 import calendar
 import inspect
+import json
 import logging
 import math
 import re
@@ -56,6 +57,7 @@ from typing import Any, Iterable, Optional
 import pandas as pd
 
 from data.trends_stitcher import ASVICalculator, GoogleTrendsStitcher
+from data.trends_store import BATCH_KIND_FULL
 from settings import settings
 
 logger = logging.getLogger(__name__)
@@ -161,6 +163,7 @@ def empty_svi(term: str, status: str, reason: Optional[str]) -> dict:
         "stitched": None,
         "recompute_check": None,
         "asvi": None,
+        "incremental": None,
     }
 
 
@@ -177,6 +180,7 @@ def _batch_view(batch: Optional[dict], now: datetime) -> Optional[dict]:
         "finished_at": _iso_dt(batch.get("finished_at")),
         "windows_expected": batch.get("windows_expected"),
         "windows_fetched": batch.get("windows_fetched"),
+        "kind": batch.get("kind") or BATCH_KIND_FULL,
         "age_hours": age,
         "stale": stale,
     }
@@ -333,10 +337,19 @@ def _walk_chain(windows: list) -> tuple:
     return seams, rescaled, stitched
 
 
-def _recompute_check(stitched: pd.Series, rows: list) -> dict:
-    """Compare a fresh stitch of the stored raw windows with the stored series."""
+def _recompute_check(stitched: pd.Series, rows: list, *, before: Optional[date] = None) -> dict:
+    """Compare a fresh stitch of the stored raw windows with the stored series.
+
+    ``before`` limits both sides to earlier dates: incremental splices have
+    replaced the stored days from the earliest splice's window onward, so
+    those days are not expected to match the full download's stitch.
+    ``scope`` says which comparison was made.
+    """
     fresh = {_as_date(d): float(v) for d, v in stitched.dropna().items()}
     stored = {r["date"]: float(r["value"]) for r in rows}
+    if before is not None:
+        fresh = {d: v for d, v in fresh.items() if d < before}
+        stored = {d: v for d, v in stored.items() if d < before}
     common = sorted(set(fresh) & set(stored))
     diffs = [abs(fresh[d] - stored[d]) for d in common]
     max_diff = _num(max(diffs)) if diffs else None
@@ -346,6 +359,46 @@ def _recompute_check(stitched: pd.Series, rows: list) -> dict:
         "max_abs_diff": max_diff,
         "same_dates": same_dates,
         "matches": bool(same_dates and max_diff is not None and max_diff < _SUM_EPS),
+        "scope": "before_first_splice" if before is not None else "whole_series",
+    }
+
+
+def _parse_iso_date(value: Any) -> Optional[date]:
+    if not value:
+        return None
+    try:
+        return date.fromisoformat(str(value))
+    except ValueError:
+        return None
+
+
+def _incremental_view(splices: list) -> Optional[dict]:
+    """Summary of the complete incremental downloads since the last full one
+    (``splices`` newest first), or ``None`` when there are none.
+
+    Each incremental batch's ``reason`` holds its splice metadata as JSON
+    (``{"incremental": {"f", "overlap_days", "window_start", ...}}``). A
+    batch whose metadata cannot be read still counts; its numbers are None.
+    """
+    if not splices:
+        return None
+    metas = []
+    for batch in splices:
+        try:
+            meta = json.loads(batch.get("reason") or "{}").get("incremental") or {}
+        except (ValueError, AttributeError):
+            meta = {}
+        metas.append(meta if isinstance(meta, dict) else {})
+    latest_batch, latest = splices[0], metas[0]
+    starts = [m.get("window_start") for m in metas if m.get("window_start")]
+    return {
+        "splices_since_full": len(splices),
+        "last_at": _iso_dt(latest_batch.get("finished_at") or latest_batch.get("started_at")),
+        "factor": _num(latest.get("f")),
+        "overlap_days": latest.get("overlap_days"),
+        "window_start": latest.get("window_start"),
+        "window_end": latest.get("window_end"),
+        "earliest_window_start": min(starts) if starts else None,
     }
 
 
@@ -405,8 +458,20 @@ def build_svi_view(store: Any, term: str, *, now: Optional[datetime] = None) -> 
                 )
             return out
 
+        # Raw windows and seams always come from the newest complete FULL
+        # download. An incremental download (one newest window spliced onto
+        # the stored series) has no seams of its own; it is summarised in
+        # ``out["incremental"]`` instead.
+        full = complete
+        if complete.get("kind") != BATCH_KIND_FULL:
+            full = store.latest_batch(term, complete_only=True, kind=BATCH_KIND_FULL)
+            if full is None:
+                return empty_svi(term, "error", "no complete full download batch is stored")
+        splices = store.complete_incremental_batches_since(term, full.get("started_at"))
+        out["incremental"] = _incremental_view(splices)
+
         grouped = GoogleTrendsStitcher.group_raw_windows_into_series(
-            store.load_batch_windows(complete["batch_id"])
+            store.load_batch_windows(full["batch_id"])
         )
         if not grouped:
             return empty_svi(term, "error", "complete batch has no raw rows stored")
@@ -428,7 +493,11 @@ def build_svi_view(store: Any, term: str, *, now: Optional[datetime] = None) -> 
         out["seams"] = seams
         out["rescaled_windows"] = rescaled
         if rows:
-            out["recompute_check"] = _recompute_check(stitched, rows)
+            # After a splice the stored series differs from a fresh stitch of
+            # the full download by design, from the earliest splice's window
+            # onward. Compare only the days before it.
+            cutoff = _parse_iso_date((out["incremental"] or {}).get("earliest_window_start"))
+            out["recompute_check"] = _recompute_check(stitched, rows, before=cutoff)
         return out
     except Exception as exc:
         logger.warning("build_svi_view(%s) failed: %s", term, type(exc).__name__)

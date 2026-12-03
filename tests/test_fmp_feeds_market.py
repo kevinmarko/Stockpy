@@ -44,7 +44,6 @@ from data.fmp_feeds_market import (
     fetch_economics_calendar,
     fetch_insider_stats,
     fetch_peer_group,
-    fetch_realized_volatility,
     fetch_sector_snapshot,
 )
 from pipeline.production_steps import (
@@ -150,14 +149,28 @@ class TestFetchInsiderStats:
         assert row["total_sales"] == 12
         assert row["source"] == "fmp"
 
-    def test_ratio_is_derived_when_the_vendor_field_is_absent(self, fmp_settings):
+    def test_ratio_is_derived_from_transaction_counts_when_the_vendor_field_is_absent(
+        self, fmp_settings,
+    ):
+        payload = [{
+            "symbol": "AAPL", "year": 2026, "quarter": 1,
+            "acquiredTransactions": 3, "disposedTransactions": 12,
+            "totalAcquired": 9000.0, "totalDisposed": 12000.0,
+        }]
+        with patch("data.fmp_client.requests.get", return_value=_resp(200, payload=payload)):
+            rows = fetch_insider_stats("AAPL")
+        # 3 / 12 transactions, NOT 9000 / 12000 shares (a different unit).
+        assert rows[0]["acquired_disposed_ratio"] == pytest.approx(0.25)
+
+    def test_ratio_is_nan_from_share_totals_alone(self, fmp_settings):
         payload = [{
             "symbol": "AAPL", "year": 2026, "quarter": 1,
             "totalAcquired": 3000.0, "totalDisposed": 12000.0,
         }]
         with patch("data.fmp_client.requests.get", return_value=_resp(200, payload=payload)):
             rows = fetch_insider_stats("AAPL")
-        assert rows[0]["acquired_disposed_ratio"] == pytest.approx(0.25)
+        ratio = rows[0]["acquired_disposed_ratio"]
+        assert ratio != ratio  # share totals never stand in for the txn ratio
 
     def test_ratio_is_nan_when_total_disposed_is_zero_and_no_vendor_ratio(self, fmp_settings):
         """Never a fabricated ratio (CONSTRAINT #4) -- a zero denominator
@@ -339,70 +352,6 @@ class TestFetchSectorSnapshot:
 
 
 # ─────────────────────────────────────────────────────────────────────────
-# data/fmp_feeds_market.py::fetch_realized_volatility
-# (options-matrix FMP health overlay -- settings.FMP_OPTIONS_HEALTH_ENABLED,
-# wired by reporting/options_snapshot.py::write_options_matrix, surfaced as
-# the diagnostic-only Realized_Vol_30D passthrough field on build_premium_
-# directive's row -- never used as an IVR-rank fallback, see
-# technical_options_engine.py's build_premium_directive step-5 comment)
-# ─────────────────────────────────────────────────────────────────────────
-
-class TestFetchRealizedVolatility:
-    def test_happy_path_maps_all_three_windows(self, fmp_settings):
-        def _get(url, params=None, timeout=None):
-            assert "standard-deviation" in url
-            return _resp(payload=[{
-                "stdDev10d": 0.31, "standardDeviation": 0.22, "stdDev90d": 0.19,
-            }])
-
-        with patch("data.fmp_client.requests.get", side_effect=_get):
-            out = fetch_realized_volatility("aapl")
-
-        assert out["hv_10"] == pytest.approx(0.31)
-        assert out["hv_30"] == pytest.approx(0.22)
-        assert out["hv_90"] == pytest.approx(0.19)
-
-    def test_hv_30_falls_back_to_stddev30d_key_when_standarddeviation_absent(self, fmp_settings):
-        with patch("data.fmp_client.requests.get", return_value=_resp(payload=[{"stdDev30d": 0.27}])):
-            out = fetch_realized_volatility("MSFT")
-        assert out["hv_30"] == pytest.approx(0.27)
-
-    def test_empty_payload_degrades_to_all_none_never_raises(self, fmp_settings):
-        """``fetch_realized_volatility``'s numeric coercion now delegates to
-        ``numeric_utils.safe_float``, which returns ``None`` (never
-        ``float('nan')``) for a missing/unparseable value -- matching this
-        function's own exception-path fallback below, and matching the
-        `hv_30 is not None` gate real downstream consumers
-        (``pilots/unusual_options_flow.py``, ``pilots/options_alerts.py``)
-        depend on to distinguish "measured" from "not reported". Before this
-        fix, an empty vendor response silently passed that gate as NaN."""
-        with patch("data.fmp_client.requests.get", return_value=_resp(payload=[])):
-            out = fetch_realized_volatility("NEWCO")
-        assert out == {"hv_10": None, "hv_30": None, "hv_90": None}
-
-    def test_unparseable_value_degrades_to_none_not_nan(self, fmp_settings):
-        """A field the vendor reported but with a non-numeric value must
-        degrade the same way an absent field does -- None, not NaN -- so a
-        downstream `hv_30 is not None` gate cannot be silently fooled."""
-        payload = [{"stdDev10d": "not-a-number", "standardDeviation": 0.22, "stdDev90d": None}]
-        with patch("data.fmp_client.requests.get", return_value=_resp(payload=payload)):
-            out = fetch_realized_volatility("AAPL")
-        assert out["hv_10"] is None
-        assert out["hv_30"] == pytest.approx(0.22)
-        assert out["hv_90"] is None
-
-    def test_total_failure_no_api_key_degrades_to_none_never_raises(self, monkeypatch):
-        monkeypatch.setattr(settings, "FMP_API_KEY", None)
-        out = fetch_realized_volatility("AAPL")
-        assert out == {"hv_10": None, "hv_30": None, "hv_90": None}
-
-    def test_transport_error_degrades_to_none_never_raises(self, fmp_settings):
-        with patch("data.fmp_client.requests.get", side_effect=ConnectionError("boom")):
-            out = fetch_realized_volatility("AAPL")
-        assert out == {"hv_10": None, "hv_30": None, "hv_90": None}
-
-
-# ─────────────────────────────────────────────────────────────────────────
 # data/fmp_feeds_market.py::_pct_to_fraction
 #
 # Live-verified 2026-07-31: FMP's sector-performance-snapshot `averageChange`
@@ -469,7 +418,7 @@ class TestFetchPeerGroup:
             result = fetch_peer_group("aapl")
 
         assert get.call_count == 1
-        assert get.call_args.args[0].endswith("/peers")
+        assert get.call_args.args[0].endswith("/stock-peers")
         assert get.call_args.kwargs["params"]["symbol"] == "AAPL"
         assert result == ["MSFT", "GOOGL", "AMZN"]
 
@@ -867,8 +816,8 @@ class TestEconCalendarCacheTtlAndBound:
                 fetch_economics_calendar(from_date=f"2026-08-{i:03d}")
         assert len(feeds._ECON_CALENDAR_CACHE) == max_keys
         # The newest keys survive; the oldest were evicted.
-        assert f"2026-08-{n - 1:03d}:None" in feeds._ECON_CALENDAR_CACHE
-        assert "2026-08-000:None" not in feeds._ECON_CALENDAR_CACHE
+        assert f"2026-08-{n - 1:03d}:None:" in feeds._ECON_CALENDAR_CACHE
+        assert "2026-08-000:None:" not in feeds._ECON_CALENDAR_CACHE
         feeds.reset_econ_calendar_cache()
         assert feeds._ECON_CALENDAR_CACHE == {}
 

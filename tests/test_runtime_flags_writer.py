@@ -353,6 +353,7 @@ class TestBootstrapRefusal:
             "DATABASE_URL",
             "MCP_DATABASE_URL_RO",
             "PAPER_LAB_DATABASE_URL",
+            "PAPER_SLEEVES_DATABASE_URL",
         ]
 
     def test_a_bootstrap_refusal_does_not_disturb_an_existing_store(

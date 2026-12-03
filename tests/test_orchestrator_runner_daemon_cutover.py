@@ -294,19 +294,33 @@ class TestLaunchOrchestratorDaemonFastPath:
         assert handle.backend == "daemon"
         assert handle.daemon_run_id == "run-latest"
 
-    def test_409_without_any_verifiable_run_id_falls_back(self, monkeypatch, runner):
-        """No id in the 409 body and /run/latest is not queued/running: nothing
-        to attach to, so the pre-existing subprocess fallback applies."""
+    def test_409_without_any_verifiable_run_id_refuses(self, monkeypatch, runner):
+        """No id in the 409 body and /run/latest is not queued/running. The
+        daemon has still said a cycle is in flight, so a subprocess would be a
+        second, concurrent cycle: refuse, as launch_daemon_cycle does (batch
+        review 13, br011; this used to fall back to the subprocess)."""
         self._patch_fast_path(
             monkeypatch, runner,
             _trigger_response(error="already_running", existing_run_id=None),
             latest={"run_id": "run-old", "state": "succeeded"},
-            allow_popen=True,
         )
 
-        handle = runner.launch_orchestrator()
+        with pytest.raises(RuntimeError, match="already running"):
+            runner.launch_orchestrator()
 
-        assert handle.backend == "subprocess"
+    def test_409_with_unreadable_latest_refuses(self, monkeypatch, runner):
+        """409 with no id and a /run/latest read that fails (daemon_client
+        returns None): still refuse."""
+        import shared.daemon_client as daemon_client
+
+        self._patch_fast_path(
+            monkeypatch, runner,
+            _trigger_response(error="already_running", existing_run_id=None),
+        )
+        monkeypatch.setattr(daemon_client, "get_latest_run", lambda timeout=2.0: None)
+
+        with pytest.raises(RuntimeError, match="already running"):
+            runner.launch_orchestrator()
 
     @pytest.mark.parametrize("sub_mode", ["data", "metrics"])
     def test_409_on_a_non_full_run_refuses_without_spawning(

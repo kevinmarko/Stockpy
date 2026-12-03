@@ -553,6 +553,9 @@ def stub_provider(monkeypatch):
     import data.market_data as market_data
 
     monkeypatch.setattr(market_data, "CompositeProvider", _StubCompositeProvider)
+    # A provider-only run (use_fmp=False) is refused while the FMP bar store is
+    # on (PR 2b); these tests exercise the provider path with the store off.
+    monkeypatch.setattr(settings, "EOD_BAR_STORE_ENABLED", False)
 
 
 # ---------------------------------------------------------------------------
@@ -1413,6 +1416,79 @@ class TestForecastBackfillStep7:
         assert metrics["timeseries_momentum_10d"]["cpcv_dsr"] is None
         
 
+    def _step7_engine(self, monkeypatch, cpcv_result):
+        from settings import settings
+        from ml.forecast_backfill import AgenticForecastBackfiller
+        import ml.forecast_backfill_registry_bridge as bridge
+        from sklearn.ensemble import RandomForestClassifier
+        import numpy as np
+        import pandas as pd
+
+        monkeypatch.setattr(settings, "META_LABELING_BACKFILL_BRIDGE_ENABLED", True)
+        monkeypatch.setattr(settings, "META_LABELING_BACKFILL_ELIGIBLE_SIGNALS", ["timeseries_momentum"])
+        rng = np.random.default_rng(0)
+        n = 80
+        X = pd.DataFrame({"feat1": rng.normal(size=n), "feat2": rng.normal(size=n)})
+        y = pd.Series((X["feat1"] > 0).astype(int))
+        dates = pd.Series(pd.bdate_range("2021-01-04", periods=n))
+        engine = AgenticForecastBackfiller()
+        engine.active_strategies = ["timeseries_momentum"]
+        # step 5's diagnostic clf_final: sklearn's default min_samples_leaf=1.
+        clf_final = RandomForestClassifier(
+            n_estimators=engine.n_estimators, max_depth=engine.max_depth,
+            random_state=engine.random_state,
+        ).fit(X, y)
+        engine.models = {"timeseries_momentum_10d": clf_final}
+        engine._training_sets = {"timeseries_momentum_10d": (X, y, dates, ["feat1", "feat2"])}
+        engine.data = pd.DataFrame({"timeseries_momentum_Signal": np.ones(n)})
+        engine.metrics = {"timeseries_momentum_10d": {}}
+        engine.prices = pd.DataFrame(index=pd.bdate_range("2021-01-04", periods=n + 20))
+
+        registered = {}
+
+        def mock_register(**kwargs):
+            registered.update(kwargs)
+            return True, None
+
+        monkeypatch.setattr(bridge, "compute_backfill_cpcv_metrics", lambda *a, **k: dict(cpcv_result))
+        monkeypatch.setattr(bridge, "register_backfill_model", mock_register)
+        return engine, clf_final, registered
+
+    def test_step_7_registers_the_dsr_selected_candidate_not_clf_final(self, monkeypatch):
+        """Audit w295: DSR/PBO are measured on RandomForests with
+        min_samples_leaf 5/10/20; the registered model must be the selected
+        one refit on all data, not step 5's min_samples_leaf=1 clf_final."""
+        engine, clf_final, registered = self._step7_engine(monkeypatch, {
+            "cpcv_dsr": 0.97, "pbo": 0.2, "mean_oos_sharpe": 1.1,
+            "selected_params": {"min_samples_leaf": 10},
+        })
+        engine.step_7_register_live_meta_labelers()
+
+        model = registered["model"]
+        assert model is not clf_final
+        assert model.min_samples_leaf == 10
+        assert model.n_estimators == engine.n_estimators
+        assert model.max_depth == engine.max_depth
+        assert model.random_state == engine.random_state
+        assert hasattr(model, "classes_"), "the selected candidate must be fit"
+        hp = registered["hyperparameters"]
+        assert hp["min_samples_leaf"] == 10
+        assert hp["n_estimators"] == engine.n_estimators
+        assert registered["cpcv_result"]["cpcv_dsr"] == 0.97
+
+    def test_step_7_without_a_selected_candidate_registers_no_metrics(self, monkeypatch):
+        """Metrics that do not name the configuration they measured are never
+        attached to a model (fails closed: the row stays non-deployable)."""
+        engine, clf_final, registered = self._step7_engine(monkeypatch, {
+            "cpcv_dsr": 0.99, "pbo": 0.1, "mean_oos_sharpe": 1.0,
+        })
+        engine.step_7_register_live_meta_labelers()
+
+        assert registered["model"] is clf_final
+        assert registered["cpcv_result"]["cpcv_dsr"] is None
+        assert registered["cpcv_result"]["pbo"] is None
+        assert registered["hyperparameters"]["min_samples_leaf"] == 1
+
     def test_step_5_never_writes_meta_prefixed_pickle_regression(self, tmp_path, monkeypatch):
         from ml.forecast_backfill import AgenticForecastBackfiller
         import ml.forecast_backfill as module
@@ -1493,3 +1569,70 @@ def test_forecast_backfill_never_runs_retired_options_flow_sentiment():
         assert entry is not None
         assert entry["trained"] is True
         assert entry["reason"] is None
+
+
+# ---------------------------------------------------------------------------
+# FMP bulk admission (data/fmp_usage.py, FMP plan PR 2a): a refusal is never a
+# watchlist strike and never falls back to yfinance.
+# ---------------------------------------------------------------------------
+class _NoFallbackProvider:
+    def get_intraday_bars(self, ticker, lookback_days=3000, interval="1d"):
+        raise AssertionError(f"no fallback may be tried for a refused ticker ({ticker})")
+
+
+@pytest.fixture
+def metered(monkeypatch):
+    import contextlib
+    from datetime import datetime as _dt
+
+    import data.market_data as market_data
+    from data import fmp_usage
+
+    now = _dt.fromisoformat("2026-12-05T21:00:00-05:00").timestamp()
+    monkeypatch.setattr(settings, "FMP_USAGE_METER_ENABLED", True)
+    monkeypatch.setattr(fmp_usage, "_clock", lambda: now)
+    monkeypatch.setattr(fmp_usage, "_maybe_housekeep", lambda: None)
+    monkeypatch.setattr(market_data, "CompositeProvider", _NoFallbackProvider)
+
+    def anchor():
+        with contextlib.closing(fmp_usage._connect()) as c:
+            c.execute("UPDATE meta SET value = ? WHERE key = 'ledger_started'", (repr(now - 10 * 86400),))
+        fmp_usage.record_anchor(0, _dt.fromtimestamp(now).astimezone().isoformat())
+
+    return anchor
+
+
+def test_a_refused_backfill_fetches_nothing_and_records_no_strike(tmp_path, metered):
+    from data.fmp_usage import NotAdmitted
+
+    engine = AgenticForecastBackfiller(tickers=["AAPL", "MSFT"], start_date="2020-01-01",
+                                       end_date="2022-01-01", horizons=[10], use_fmp=True)
+    with pytest.raises(NotAdmitted):
+        engine.step_1_fetch_data()
+    assert not (tmp_path / "watchlist_failures.json").exists()
+
+
+def test_a_ticker_refused_inside_the_job_is_dropped_without_strike_or_fallback(tmp_path, metered, monkeypatch):
+    from data import fmp_client
+
+    metered()
+
+    def fake_eod(ticker, *, variant, from_date=None, to_date=None, job=None):
+        assert job is not None and job.metered
+        if ticker == "MSFT":
+            raise fmp_client.FMPRequestSkipped("reservation used", "not_admitted")
+        bars = _synthetic_bars(seed=1)
+        # A full dividend-adjusted row (PR 2b: the bar store refuses a row
+        # without OHLC as unparseable rather than store a Close-only answer).
+        return [{"date": d.strftime("%Y-%m-%d"), "adjOpen": float(c), "adjHigh": float(c), "adjLow": float(c),
+                 "adjClose": float(c), "volume": 1000.0}
+                for d, c in bars["Close"].items()]
+
+    monkeypatch.setattr(fmp_client, "historical_eod", fake_eod)
+    engine = AgenticForecastBackfiller(tickers=["AAPL", "MSFT"], start_date="2020-01-01",
+                                       end_date="2022-01-01", horizons=[10], use_fmp=True)
+    engine.step_1_fetch_data()
+    assert engine.tickers == ["AAPL"]
+    assert engine.dropped_tickers == ["MSFT"]
+    failures = tmp_path / "watchlist_failures.json"
+    assert not failures.exists() or "MSFT" not in json.loads(failures.read_text(encoding="utf-8"))

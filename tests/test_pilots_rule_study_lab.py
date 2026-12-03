@@ -186,6 +186,23 @@ def test_promotions_empty():
     assert out["cumulative_false_adoption_bound"] == 0.0 and out["error"] is None
 
 
+def test_promotions_bound_is_capped_at_one(monkeypatch):
+    """br018: Σα over the adoptions never reports a probability above 1."""
+    from types import SimpleNamespace
+
+    from execution import rule_studies as _rs
+
+    monkeypatch.setattr(_rs, "RULE_STUDIES", [
+        SimpleNamespace(study_id="s2_atr_stop", one_sided_alpha=0.6),
+        SimpleNamespace(study_id="s3_entry_rules", one_sided_alpha=0.6),
+    ])
+    _seed_promotion("s2_atr_stop", "applied")
+    _seed_promotion("s3_entry_rules", "applied")
+    out = lab.compute_promotions()
+    assert out["adoptions"] == 2
+    assert out["cumulative_false_adoption_bound"] == 1.0
+
+
 def test_promotions_bound_counts_applied_and_rolled_back_not_refused(monkeypatch):
     monkeypatch.setattr(settings, "RULE_STUDY_AUTO_ADOPT_ENABLED", True)
     monkeypatch.setattr(settings, "GENERAL_SETTINGS_WRITES_ENABLED", False)
@@ -194,7 +211,11 @@ def test_promotions_bound_counts_applied_and_rolled_back_not_refused(monkeypatch
     out = lab.compute_promotions()
     assert out["adoptions"] == 2 and len(out["rows"]) == 2
     a3 = rs.get_study("s3_entry_rules").one_sided_alpha
-    assert out["cumulative_false_adoption_bound"] == pytest.approx(1 - (1 - 0.025) * (1 - a3), abs=1e-12)
+    # Σα capped at 1 (batch review 13, br018), not the independence-only
+    # 1 − Π(1 − α): the concurrent studies' samples are dependent.
+    assert out["cumulative_false_adoption_bound"] == pytest.approx(0.025 + a3, abs=1e-12)
+    assert out["cumulative_false_adoption_bound"] > 1 - (1 - 0.025) * (1 - a3)
+    assert "Σα" in out["bound_note"]
     assert out["auto_adopt_enabled"] is True and out["rollback_writes_enabled"] is False
     assert all(r["value_before"] == 2.5 for r in out["rows"])  # JSON-decoded
 

@@ -27,6 +27,8 @@ import pathlib
 
 import pytest
 
+from tests._repo_walk import iter_repo_files
+
 import main_orchestrator
 from data.entry_decision_store import EntryDecisionStore
 from tests.test_execute_broker_orders import (
@@ -217,12 +219,15 @@ def test_would_be_weight_follows_flat_sizing():
 #: registry, read and report name it in docstrings / the adoption note only.
 _ALLOWED_READERS = {"settings.py", "settings_keysets.py", "shared/env_io.py", "main_orchestrator.py",
                     "execution/rule_study_promotion.py", "execution/rule_study_read.py",
-                    "execution/rule_studies.py", "scripts/rule_study_report.py"}
+                    "execution/rule_studies.py", "scripts/rule_study_report.py",
+                    # Disclosure only: the paper-rules validation owner lists the key as
+                    # not replayed (audit group D, w217); it never sizes anything.
+                    "execution/validation_owner.py"}
 
 
 def test_only_the_paper_path_and_its_writers_name_the_key():
     named = set()
-    for path in _REPO.rglob("*.py"):
+    for path in iter_repo_files("*.py", _REPO):
         rel = path.relative_to(_REPO).as_posix()
         if rel.startswith(("tests/", "legacy/", ".venv/", "node_modules/")) or "/node_modules/" in rel:
             continue

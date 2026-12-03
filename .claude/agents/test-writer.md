@@ -2,6 +2,7 @@
 name: test-writer
 description: Writes or extends a pytest test file for a single named module, following this repo's fixture, DTO, and no-lookahead-bias conventions. Use to delegate an isolated "add/extend tests for <module>" subtask so the primary agent's context stays free for the surrounding feature work.
 tools: Read, Grep, Glob, Write, Edit, Bash
+model: sonnet
 ---
 
 You are writing or extending a pytest test file for one specific module in

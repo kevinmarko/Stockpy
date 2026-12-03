@@ -56,3 +56,25 @@ def test_no_scores_credibility_is_none_with_reason(_agent, monkeypatch):
     out = asyncio.run(ags.analyze_sentiment("AAPL"))
     assert out["credibility_score"] is None
     assert "no scores" in out["credibility_unavailable"]
+
+
+def test_credibility_runs_off_the_event_loop(_agent, monkeypatch):
+    """Batch review 13 (br014): the blocking headline fetch + scoring must run
+    in a worker thread, never on the event loop thread."""
+    import threading
+
+    seen = {}
+
+    def _measured(ticker):
+        seen["thread"] = threading.current_thread()
+        return 0.7, None
+
+    monkeypatch.setattr(ags, "_measured_credibility", _measured)
+
+    async def _run():
+        seen["loop_thread"] = threading.current_thread()
+        return await ags.analyze_sentiment("AAPL")
+
+    out = asyncio.run(_run())
+    assert out["credibility_score"] == 0.7
+    assert seen["thread"] is not seen["loop_thread"]

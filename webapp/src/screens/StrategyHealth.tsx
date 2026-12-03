@@ -18,7 +18,7 @@ import { Sparkline } from "../components/charts";
 import { TabGuide } from "../components/TabGuide";
 import { ValidationTrend } from "../components/ValidationTrend";
 import { loadThresholds } from "../help/thresholds";
-import { fmtNum, fmtPct, timeAgo } from "../format";
+import { PBO_SINGLE_TRIAL_TEXT, fmtNum, fmtPct, isSingleTrialPbo, timeAgo } from "../format";
 import { theme } from "../theme";
 
 /**
@@ -67,14 +67,23 @@ function getGateHeatmapStyle(gate: StrategyHealthGate): React.CSSProperties {
   }
 }
 
-function GateChip({ gate }: { gate: StrategyHealthGate }) {
-  const cls =
-    gate.passed == null ? "badge badge-neutral" : gate.passed ? "badge badge-good" : "badge badge-bad";
-  const valueStr = gate.value == null ? "—" : formatGateNumber(gate, gate.value);
-  const heatmapStyle = getGateHeatmapStyle(gate);
-  
+function GateChip({ gate, pboBasis }: { gate: StrategyHealthGate; pboBasis?: string | null }) {
+  // A single-trial PBO is the gate's 0.0 convention, not a measurement
+  // (validation/pbo_basis.py): labeled, neutral, never a green "0.00".
+  const singleTrial = gate.key === "pbo" && isSingleTrialPbo(pboBasis, gate.value);
+  const cls = singleTrial
+    ? "badge badge-neutral"
+    : gate.passed == null ? "badge badge-neutral" : gate.passed ? "badge badge-good" : "badge badge-bad";
+  const valueStr = singleTrial
+    ? PBO_SINGLE_TRIAL_TEXT
+    : gate.value == null ? "—" : formatGateNumber(gate, gate.value);
+  const heatmapStyle = singleTrial ? {} : getGateHeatmapStyle(gate);
+  const tip = singleTrial
+    ? `${gate.label}: unmeasured (single trial). One specification was tested, so there is no peer set to overfit across; the gate records 0 by convention and passes it.`
+    : gate.label;
+
   return (
-    <InfoTip triggerClassName={cls} triggerStyle={heatmapStyle} content={gate.label}>
+    <InfoTip triggerClassName={cls} triggerStyle={heatmapStyle} content={tip}>
       {GATE_SHORT_LABEL[gate.key]} {valueStr}{" "}
       <span style={{ opacity: 0.75 }}>
         ({directionGlyph(gate.direction)} {formatGateNumber(gate, gate.threshold)})
@@ -127,11 +136,14 @@ const TREND_METRIC_OPTIONS: { value: TrendMetricKey; label: string }[] = (
   Object.keys(GATE_SHORT_LABEL) as TrendMetricKey[]
 ).map((key) => ({ value: key, label: GATE_SHORT_LABEL[key] }));
 
-/** Run-over-run values for the selected metric, as a tiny sparkline. */
+/** Run-over-run values for the selected metric, as a tiny sparkline. A
+ *  single-trial run's PBO (the 0.0 convention) is left out of the PBO line:
+ *  it was never measured. */
 function trendToCurve(row: StrategyHealthRow, metric: TrendMetricKey): CurvePoint[] {
   return row.trend
     .filter((t): t is typeof t & { report_date: string } =>
-      t.report_date != null && t[metric] != null
+      t.report_date != null && t[metric] != null &&
+      !(metric === "pbo" && isSingleTrialPbo(t.pbo_basis, t.pbo))
     )
     .map((t) => ({ date: t.report_date, value: t[metric] as number }));
 }
@@ -176,7 +188,7 @@ function HealthCard({
         <>
           <div style={{ display: "grid", gridTemplateColumns: "repeat(2, 1fr)", gap: "var(--s-2)", marginTop: "var(--s-3)", flex: 1 }}>
             {row.gates.map((g) => (
-              <GateChip key={g.key} gate={g} />
+              <GateChip key={g.key} gate={g} pboBasis={row.pbo_basis} />
             ))}
             {row.is_options_selling === true && (
               <StressGateChip

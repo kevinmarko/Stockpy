@@ -39,6 +39,25 @@ describe("TrendsAttention screen (mock API)", () => {
     expect(screen.getByText("90 d / 30 d")).toBeInTheDocument();
   });
 
+  it("AAL (refreshed incrementally) explains the splice and labels the batch", async () => {
+    await renderScreen();
+    const n = await screen.findByTestId("trends-incremental");
+    expect(n).toHaveTextContent("Updated incrementally 3 times since the last full download");
+    expect(n).toHaveTextContent("90-day window (from 2026-07-13)");
+    expect(n).toHaveTextContent("0.87");
+    expect(n).toHaveTextContent("88 shared days");
+    expect(within(screen.getByTestId("trends-honesty-strip")).getByText(/1\/1 windows\s*, incremental/)).toBeInTheDocument();
+    // The splice is expected to differ from the full stitch: no false warning.
+    expect(screen.queryByTestId("trends-mismatch-warning")).toBeNull();
+  });
+
+  it("a term with no incremental updates shows no splice notice", async () => {
+    await renderScreen();
+    await pick("AM");
+    await screen.findByTestId("trends-mismatch-warning");
+    expect(screen.queryByTestId("trends-incremental")).toBeNull();
+  });
+
   it("switching to AM shows the recompute mismatch warning", async () => {
     await renderScreen();
     await pick("AM");

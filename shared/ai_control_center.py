@@ -446,12 +446,21 @@ def validate_toggle_write(key: str) -> None:
 
     * A secret key (in ``shared.env_io.SECRET_KEYS``) raises ``SecretWriteError``.
     * A key outside ``shared.env_io.ALLOWED_KEYS`` raises ``DisallowedKeyError``.
+    * A key outside this module's own :data:`LIVE_PATCHABLE_KEYS` (the AI
+      capabilities' ``toggle_key``/``provider_selector_setting`` keys plus
+      ``OPAL_RESEARCH_MODEL``) raises ``DisallowedKeyError``, and so does any
+      ``settings_keysets.DANGEROUS_KEYS`` member. ``ALLOWED_KEYS`` alone is far
+      too wide for this endpoint: it holds ``ADVISORY_ONLY``, ``DRY_RUN``,
+      ``ROBINHOOD_EXECUTION_MODE`` and other typed-confirmation keys, which
+      ``PUT /llm/setting`` used to write with no confirmation at all
+      (docs/known_issues/sweep_safety_gate_fixes_2026_11.md, sw149).
 
     The actual write still goes through :func:`shared.env_io.write_setting` (which
     re-checks); this is a pre-flight guard so the panel can refuse a bad toggle
     before touching ``.env``.
     """
     from shared.env_io import ALLOWED_KEYS, SECRET_KEYS, DisallowedKeyError, SecretWriteError  # noqa: PLC0415
+    from settings_keysets import DANGEROUS_KEYS  # noqa: PLC0415
 
     if key in SECRET_KEYS:
         raise SecretWriteError(
@@ -459,6 +468,11 @@ def validate_toggle_write(key: str) -> None:
         )
     if key not in ALLOWED_KEYS:
         raise DisallowedKeyError(f"{key} is not a Control-Center-writable toggle.")
+    if key in DANGEROUS_KEYS or key not in LIVE_PATCHABLE_KEYS:
+        raise DisallowedKeyError(
+            f"{key} is not an AI Control Center toggle or provider selector; "
+            "write it through its own settings editor."
+        )
 
 
 def opal_built() -> bool:

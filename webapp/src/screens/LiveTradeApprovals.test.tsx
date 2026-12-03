@@ -154,4 +154,50 @@ describe("LiveTradeApprovals", () => {
       expect(api.rejectLiveTrade).toHaveBeenCalledWith("ltp_test1");
     });
   });
+  it("keeps the modal open and shows the error when the approve call fails (sweep-fixes-webapp sw291)", async () => {
+    vi.mocked(api.getPendingLiveTrades).mockResolvedValue({ proposals: [PROPOSAL] });
+    vi.mocked(api.approveLiveTrade).mockRejectedValue(new Error("broker said no"));
+    render(
+      <MemoryRouter>
+        <LiveTradeApprovals />
+      </MemoryRouter>
+    );
+    expect(await screen.findByText("AAPL")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Approve" }));
+    expect(await screen.findByText("Approve AAPL BUY", { selector: "h2" })).toBeInTheDocument();
+    const confirmButtons = screen.getAllByRole("button", { name: "Approve" });
+    fireEvent.click(confirmButtons[confirmButtons.length - 1]);
+    expect(await screen.findByText("broker said no")).toBeInTheDocument();
+    expect(screen.getByText("Approve AAPL BUY", { selector: "h2" })).toBeInTheDocument();
+    // Failure must not reload the list.
+    expect(api.getPendingLiveTrades).toHaveBeenCalledTimes(1);
+  });
+
+  it("clears a stale error when the modal is reopened and closes after a later success (sw291)", async () => {
+    vi.mocked(api.getPendingLiveTrades)
+      .mockResolvedValueOnce({ proposals: [PROPOSAL] })
+      .mockResolvedValue({ proposals: [PROPOSAL] });
+    vi.mocked(api.approveLiveTrade)
+      .mockRejectedValueOnce(new Error("first attempt failed"))
+      .mockResolvedValueOnce({ ...PROPOSAL, status: "approved", approved_at: "2026-08-12T00:05:00Z", approved_by: "operator" });
+    render(
+      <MemoryRouter>
+        <LiveTradeApprovals />
+      </MemoryRouter>
+    );
+    expect(await screen.findByText("AAPL")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Approve" }));
+    let buttons = await screen.findAllByRole("button", { name: "Approve" });
+    fireEvent.click(buttons[buttons.length - 1]);
+    expect(await screen.findByText("first attempt failed")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByText("Approve AAPL BUY", { selector: "h2" })).not.toBeInTheDocument());
+    // Reopen: the old error must be gone.
+    fireEvent.click(screen.getByRole("button", { name: "Approve" }));
+    expect(await screen.findByText("Approve AAPL BUY", { selector: "h2" })).toBeInTheDocument();
+    expect(screen.queryByText("first attempt failed")).not.toBeInTheDocument();
+    buttons = screen.getAllByRole("button", { name: "Approve" });
+    fireEvent.click(buttons[buttons.length - 1]);
+    await waitFor(() => expect(screen.queryByText("Approve AAPL BUY", { selector: "h2" })).not.toBeInTheDocument());
+  });
 });

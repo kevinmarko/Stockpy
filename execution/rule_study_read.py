@@ -1828,10 +1828,10 @@ def sleeve_legs_from_rows(
     study: RuleStudy,
     closed_rows: Iterable[Mapping[str, Any]],
     open_by_sid: Mapping[str, List[Mapping[str, Any]]],
-    entry_ts_by_key: Mapping[Tuple[str, str], Any],
-    fees_by_key: Mapping[Tuple[str, str], Any],
-    market_cap_by_key: Optional[Mapping[Tuple[str, str], Any]] = None,
-    sleeve_cash_by_key: Optional[Mapping[Tuple[str, str], Any]] = None,
+    entry_ts_by_key: Mapping[Tuple[str, ...], Any],
+    fees_by_key: Mapping[Tuple[str, ...], Any],
+    market_cap_by_key: Optional[Mapping[Tuple[str, ...], Any]] = None,
+    sleeve_cash_by_key: Optional[Mapping[Tuple[str, ...], Any]] = None,
 ) -> Dict[str, List[Dict[str, Any]]]:
     """``{arm: [leg]}`` for each run arm's sleeve (``rulearm/<study>/<arm>``),
     in the shadow's leg shape: one leg per closed trade (its entry and exit
@@ -1848,7 +1848,13 @@ def sleeve_legs_from_rows(
     a closed row's ``market_cap`` or ``market_cap_by_key[(strategy_id,
     SYMBOL)]`` for an open one. None only when it is truly unavailable (an
     entry before the runner recorded it, or a row without a market cap): the
-    cost model then uses its unknown-cap tier, as the shadow does."""
+    cost model then uses its unknown-cap tier, as the shadow does.
+
+    An open position tagged ``ledger`` (the pooled read tags every one) is
+    looked up in the ``*_by_key`` maps by ``(ledger, strategy_id, SYMBOL)``,
+    so the same arm holding the same name on the main and the paper-sleeves
+    ledger gets each position's own values (batch review 15, br016); an
+    untagged position (a single-ledger caller) by ``(strategy_id, SYMBOL)``."""
     from execution.rule_arm_ids import rule_arm_id
 
     out: Dict[str, List[Dict[str, Any]]] = {}
@@ -1880,18 +1886,20 @@ def sleeve_legs_from_rows(
         for p in open_by_sid.get(sid, []) or []:
             sym = str(p.get("symbol") or "").upper()
             qty, p0 = _finite(p.get("qty")), _finite(p.get("avg_entry_price"))
+            lg = p.get("ledger")
+            key = (str(lg), sid, sym) if lg else (sid, sym)
             legs.append({
                 "symbol": sym,
-                "source_entry_ts": entry_ts_by_key.get((sid, sym)),
+                "source_entry_ts": entry_ts_by_key.get(key),
                 "source_entry_price": p0,
                 "status": "open" if qty is not None and qty > 0 else "short position",
                 "exit_ts": None,
                 "exit_price": None,
                 "net_ret": None,
                 "qty": qty,
-                "market_cap": _finite((market_cap_by_key or {}).get((sid, sym))),
-                "sleeve_cash": _finite((sleeve_cash_by_key or {}).get((sid, sym))),
-                SLEEVE_ENTRY_FEES_KEY: _finite(fees_by_key.get((sid, sym))),
+                "market_cap": _finite((market_cap_by_key or {}).get(key)),
+                "sleeve_cash": _finite((sleeve_cash_by_key or {}).get(key)),
+                SLEEVE_ENTRY_FEES_KEY: _finite(fees_by_key.get(key)),
                 "notional": (p0 * qty) if p0 is not None and qty is not None and qty > 0 else None,
             })
         out[arm] = legs
@@ -1926,6 +1934,12 @@ def _capacity_by_arm(study: RuleStudy, capacity: Iterable[Mapping[str, Any]],
     covered: Dict[str, set] = {a: set() for a in by_sid.values()}
     attempted: Dict[str, int] = {a: 0 for a in by_sid.values()}
     skip_rows: Dict[str, List[Tuple[str, str, int]]] = {a: [] for a in by_sid.values()}
+    # Context only (S3 amendment 9, F5): the same counts per ledger period
+    # (rows written before the paper-sleeves switch carry no ledger: main).
+    # The pooled share below stays the read's test.
+    led_att: Dict[str, Dict[str, int]] = {a: {} for a in by_sid.values()}
+    led_cov: Dict[str, Dict[str, set]] = {a: {} for a in by_sid.values()}
+    led_skip: Dict[str, List[Tuple[str, str, int]]] = {a: [] for a in by_sid.values()}
     from execution.rule_studies import study_rebased_at, study_starts_at
 
     starts = study_starts_at(study)
@@ -1950,10 +1964,14 @@ def _capacity_by_arm(study: RuleStudy, capacity: Iterable[Mapping[str, Any]],
                 continue
             covered[arm].add(day)
             attempted[arm] += n
+            lg = str(rec.get("ledger") or "main")
+            led_cov[arm].setdefault(lg, set()).add(day)
+            led_att[arm][lg] = led_att[arm].get(lg, 0) + n
             continue
         n = _int_count(rec.get("count"))
         if n:
             skip_rows[arm].append((day, reason, n))
+            led_skip[arm].append((day, str(rec.get("ledger") or "main"), n))
     out: Dict[str, Dict[str, Any]] = {}
     for arm in by_sid.values():
         skips: Dict[str, int] = {}
@@ -1972,6 +1990,13 @@ def _capacity_by_arm(study: RuleStudy, capacity: Iterable[Mapping[str, Any]],
             "bound": bool(share > SLEEVE_MAX_CAPACITY_SKIP_SHARE) if share is not None else skipped > 0,
             "covered": len(covered[arm]),
             "gaps": len(days - covered[arm]),
+            "by_ledger": {
+                lg: {"attempted": led_att[arm].get(lg, 0),
+                     "skipped": sum(n for d, l2, n in led_skip[arm]
+                                    if l2 == lg and d in led_cov[arm].get(lg, set())),
+                     "covered": len(led_cov[arm].get(lg, set()))}
+                for lg in sorted(set(led_att[arm]) | {l2 for _d, l2, _n in led_skip[arm]})
+            },
         }
     return out
 
@@ -4026,27 +4051,50 @@ def _load_closed_trades(strategy_ids: Iterable[str]) -> List[Dict[str, Any]]:
     if not ids:
         return []
     store = PaperAccountStore(readonly=True)
-    try:
-        has_table = sa_inspect(store.engine).has_table("paper_closed_trades")
-    except Exception:  # noqa: BLE001 -- as get_full_closed_trades' read-only cold start: none yet
-        return []
-    if not has_table:
-        return []
+    stores: List[Tuple[str, Any]] = [("main", store)]
+    if any(i != "main_pipeline" for i in ids):
+        # Sleeve trades close on BOTH ledgers from the paper-sleeves switch
+        # (legacy on main, new on the sleeves ledger; S3 amendment 9). Pooled,
+        # each row tagged with its ledger; main_pipeline is on main only.
+        from execution.paper_sleeves_ledger import sleeves_reader_store
+
+        sl = sleeves_reader_store(main_engine=store.engine)
+        if sl is not None:
+            stores.append(("sleeves", sl))
     out: List[Dict[str, Any]] = []
-    with session_scope(store.Session) as session:
-        q = (store.query_closed_trades(session)
-             .filter(PaperClosedTrade.strategy_id.in_(ids))
-             .order_by(PaperClosedTrade.exit_ts.desc()))
-        for t in q.all():
-            out.append({
-                "trade_id": t.trade_id, "strategy_id": t.strategy_id, "symbol": t.symbol,
-                "side": (t.side or "").upper(), "qty": t.qty,
-                "entry_ts": _iso_utc(t.entry_ts), "entry_price": t.entry_price,
-                "exit_ts": _iso_utc(t.exit_ts), "exit_price": t.exit_price,
-                "commission": t.commission, "realized_pnl": t.realized_pnl,
-                "realized_pnl_pct": t.realized_pnl_pct, "close_reason": t.close_reason,
-                "entry_snapshot_id": getattr(t, "entry_snapshot_id", None),
-            })
+    for ledger, st in stores:
+        want = ids if ledger == "main" else [i for i in ids if i != "main_pipeline"]
+        try:
+            has_table = sa_inspect(st.engine).has_table("paper_closed_trades")
+        except Exception:  # noqa: BLE001 -- as get_full_closed_trades' read-only cold start: none yet
+            if ledger == "main":
+                return []
+            raise
+        if not has_table or not want:
+            continue
+        with session_scope(st.Session) as session:
+            q = (st.query_closed_trades(session)
+                 .filter(PaperClosedTrade.strategy_id.in_(want))
+                 .order_by(PaperClosedTrade.exit_ts.desc()))
+            for t in q.all():
+                out.append({
+                    "trade_id": t.trade_id, "strategy_id": t.strategy_id, "symbol": t.symbol,
+                    "side": (t.side or "").upper(), "qty": t.qty,
+                    "entry_ts": _iso_utc(t.entry_ts), "entry_price": t.entry_price,
+                    "exit_ts": _iso_utc(t.exit_ts), "exit_price": t.exit_price,
+                    "commission": t.commission, "realized_pnl": t.realized_pnl,
+                    "realized_pnl_pct": t.realized_pnl_pct, "close_reason": t.close_reason,
+                    "entry_snapshot_id": getattr(t, "entry_snapshot_id", None),
+                    "ledger": ledger,
+                })
+    if len(stores) > 1:
+        def _tid_key(v: Any) -> Tuple[int, Any]:
+            f = _finite(v)
+            return (0, f) if f is not None else (1, str(v))
+
+        # Newest exit first; on a tie main before sleeves, then trade id (F4).
+        out.sort(key=lambda r: (0 if r["ledger"] == "main" else 1, _tid_key(r.get("trade_id"))))
+        out.sort(key=lambda r: r.get("exit_ts") or "", reverse=True)
     return out
 
 
@@ -4178,17 +4226,48 @@ def _load_sleeve_legs(
     try:
         from data.paper_account_store import PaperAccountStore
 
+        from execution.paper_sleeves_ledger import sleeves_reader_store
+
         ids = sleeve_strategy_ids(study)
         id_set = set(ids)
         store = PaperAccountStore(readonly=True)
-        opens = store.open_positions_by_strategy(ids)
-        entry_ts = store.open_position_entry_ts_by_strategy(ids)
-        fees = _open_entry_fees(store, ids)
+        # Both ledgers from the paper-sleeves switch (legacy legs on main, new
+        # ones on the sleeves ledger); each closed row's entry snapshot is
+        # read from the ledger that row came from.
+        stores = [("main", store)]
+        sl = sleeves_reader_store(main_engine=store.engine)
+        if sl is not None:
+            stores.append(("sleeves", sl))
         mine = [r for r in closed_rows if str(r.get("strategy_id") or "") in id_set]
-        by_snap, caps, cash_snap, cash_key = _sleeve_snapshot_fields(
-            store, ids, (r.get("entry_snapshot_id") for r in mine))
-        rows = [dict(r, market_cap=by_snap.get(str(r.get("entry_snapshot_id") or "")),
-                     sleeve_cash=cash_snap.get(str(r.get("entry_snapshot_id") or ""))) for r in mine]
+        opens: Dict[str, List[Any]] = {}
+        # Keyed by (ledger, strategy_id, SYMBOL), each open position tagged with
+        # its ledger (batch review 15, br016): an arm holding one name on both
+        # ledgers keeps each leg's own entry time, fees, cap and cash.
+        entry_ts: Dict[Tuple[str, str, str], Any] = {}
+        fees: Dict[Tuple[str, str, str], Optional[float]] = {}
+        caps: Dict[Tuple[str, str, str], Optional[float]] = {}
+        cash_key: Dict[Tuple[str, str, str], Optional[float]] = {}
+        snap_by_ledger: Dict[str, Tuple[Dict[str, Any], Dict[str, Any]]] = {}
+        for ledger, st in stores:
+            for sid_, lst in (st.open_positions_by_strategy(ids) or {}).items():
+                opens.setdefault(sid_, []).extend(dict(p, ledger=ledger) for p in lst or [])
+            for (k_sid, k_sym), v in (st.open_position_entry_ts_by_strategy(ids) or {}).items():
+                entry_ts[(ledger, str(k_sid), str(k_sym).upper())] = v
+            for (k_sid, k_sym), v in _open_entry_fees(st, ids).items():
+                fees[(ledger, k_sid, k_sym)] = v
+            led_rows = [r for r in mine if str(r.get("ledger") or "main") == ledger]
+            by_snap, caps_l, cash_snap, cash_key_l = _sleeve_snapshot_fields(
+                st, ids, (r.get("entry_snapshot_id") for r in led_rows))
+            for (k_sid, k_sym), v in caps_l.items():
+                caps[(ledger, k_sid, k_sym)] = v
+            for (k_sid, k_sym), v in cash_key_l.items():
+                cash_key[(ledger, k_sid, k_sym)] = v
+            snap_by_ledger[ledger] = (by_snap, cash_snap)
+        rows = []
+        for r in mine:
+            by_snap, cash_snap = snap_by_ledger.get(str(r.get("ledger") or "main"), ({}, {}))
+            snap = str(r.get("entry_snapshot_id") or "")
+            rows.append(dict(r, market_cap=by_snap.get(snap), sleeve_cash=cash_snap.get(snap)))
         return sleeve_legs_from_rows(study, rows, opens, entry_ts, fees, caps, cash_key), None
     except Exception as exc:  # noqa: BLE001 -- the sleeve read pends; never the shadow read
         logger.warning("rule study: sleeve positions unreadable: %s", exc)

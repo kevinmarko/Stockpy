@@ -35,29 +35,9 @@ from tests.test_historical_store_integrity_fixes import (
     _new_store,
     _pin,
     _seed,
-    _Vendor,
+    _SessionVendor,
     _worst_abs_return,
 )
-
-
-class _SessionVendor(_Vendor):
-    """``_Vendor`` whose ``lookback_days`` BARS are the last NYSE sessions
-    ending at ``end`` (holidays skipped), like the real providers."""
-
-    def get_intraday_bars(self, symbol, lookback_days=252, interval="1d"):
-        n = int(lookback_days)
-        self.calls.append(n)
-        if self.fail_when is not None and self.fail_when(n):
-            raise RuntimeError("vendor outage")
-        if self.empty_when is not None and self.empty_when(n):
-            return pd.DataFrame()
-        idx = hs._nyse_sessions(self.end - pd.Timedelta(days=int(n * 1.6) + 10), self.end)[-n:]
-        close = [self.close_on(d) for d in idx]
-        return pd.DataFrame(
-            {"Open": close, "High": close, "Low": close, "Close": close,
-             "Volume": [1_000_000] * len(idx)},
-            index=idx,
-        )
 
 
 def _check_rows(db: str) -> dict:
@@ -200,6 +180,12 @@ class TestCleanHistory:
         _forget_check(db, "PRTL")
         vendor.calls.clear()
 
+        # #1613 refetches an in-progress bar at most every
+        # BARS_INTRADAY_REFRESH_MINUTES (180); 0 restores "refresh on every call"
+        # so this test keeps pinning that the refresh carries the deep check.
+        from settings import settings
+
+        monkeypatch.setattr(settings, "BARS_INTRADAY_REFRESH_MINUTES", 0.0)
         _pin(monkeypatch, "2026-11-18", 13, 0)
         store.get_bars("PRTL", lookback_days=_WIDE, provider=vendor)
         assert len(vendor.calls) == 1
@@ -288,7 +274,9 @@ class TestReadonlyNeverDeepChecks:
         reader = HistoricalStore(db_path=db, readonly=True)
         reader.get_bars("RDON", lookback_days=400, provider=vendor)
 
-        assert vendor.calls == [400]  # the readonly live fetch only
+        # FMP PR 4: the readonly store asks only the top-up window (the
+        # splice is deep in history, outside it), never the deep-check span.
+        assert vendor.calls == [max((pd.Timestamp("2026-11-18") - pd.Timestamp("2026-11-13")).days + 5, 7)]
         pd.testing.assert_frame_equal(_db_rows(db, "RDON"), before)
         assert "RDON" not in _check_rows(db)
 

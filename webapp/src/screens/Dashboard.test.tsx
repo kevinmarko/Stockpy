@@ -1,6 +1,6 @@
 import { render, screen, within } from "@testing-library/react";
 import { MemoryRouter } from "react-router";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Dashboard, executionModeLabel } from "./Dashboard";
 import { api } from "../api/client";
 import { ApiError, type ObservabilitySummary } from "../api/types";
@@ -11,6 +11,7 @@ import {
   mockSizingCapAuditDisabled,
   mockStrategyPnlEmpty,
   mockSystemTelemetryUnavailable,
+  MOCK_TESTING_HEALTH,
 } from "../api/mock";
 
 // A fully cold-start / all-clear summary -- independent copy of
@@ -60,6 +61,11 @@ function renderDashboard() {
 }
 
 describe("Dashboard screen (R1)", () => {
+  beforeEach(() => {
+    // The Testing health card fetches on its own: stub it so it is present from the first render.
+    vi.spyOn(api, "getTestingHealth").mockResolvedValue(MOCK_TESTING_HEALTH);
+  });
+
   afterEach(() => {
     vi.restoreAllMocks();
     localStorage.clear();
@@ -97,6 +103,20 @@ describe("Dashboard screen (R1)", () => {
       grid.compareDocumentPosition(screen.getByTestId("widget-portfolio-summary")) &
         Node.DOCUMENT_POSITION_FOLLOWING
     ).toBeTruthy();
+  });
+
+  it("shows a separate compact Testing health card in the cockpit grid (no track-record tile)", async () => {
+    renderDashboard();
+    const grid = await screen.findByTestId("cockpit-grid");
+    const card = within(grid).getByTestId("widget-testing-health");
+    const strip = await within(card).findByTestId("testing-health-strip");
+    expect(strip).toHaveAttribute("data-variant", "compact");
+    expect(within(strip).getByTestId("th-tile-nightly")).toBeInTheDocument();
+    expect(within(strip).getByTestId("th-tile-lab")).toBeInTheDocument();
+    expect(within(strip).getByTestId("th-tile-batch")).toBeInTheDocument();
+    expect(within(strip).queryByTestId("th-tile-track")).toBeNull();
+    // System health keeps its own card and meaning.
+    expect(within(within(grid).getByTestId("widget-system-health")).queryByTestId("testing-health-strip")).toBeNull();
   });
 
   it("Top Pilots moved off home: only a link card to the marketplace and Compare remains", async () => {

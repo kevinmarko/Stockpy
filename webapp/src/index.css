@@ -1780,6 +1780,28 @@ button:focus-visible {
   }
 }
 
+/* ---- Testing health strip (components/TestingHealthStrip.tsx) ----
+   Full (Experiments): 2x2 on a phone, one row of four from 1024px, one column under 380px.
+   Compact (Today card, three tiles): one column, the card is already narrow. */
+.testing-health-grid {
+  display: grid;
+  gap: var(--s-2);
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+.testing-health-grid.testing-health-compact {
+  grid-template-columns: minmax(0, 1fr);
+}
+@media (min-width: 1024px) {
+  .testing-health-grid.testing-health-full {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+}
+@media (max-width: 379px) {
+  .testing-health-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
 /* ---- FE-1: Today cycle story — native <progress> bars, cycle strip, change feed ----
    Progress bars are native <progress max value> elements with an accessible label. Custom
    styling needs `appearance: none` plus the track on the element itself; the fill is styled

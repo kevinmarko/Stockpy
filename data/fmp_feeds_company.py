@@ -55,13 +55,93 @@ so an unexpected payload still degrades to an honest NaN (CONSTRAINT #4).
 from __future__ import annotations
 
 import logging
-from typing import Any, Dict, List, Optional
+import threading
+import time
+from typing import Any, Dict, List, Optional, Tuple
 
 from data import fmp_client
 from data.fmp_client import FMPUnavailable
+from data.fmp_recent_rows import newest_first
 from numeric_utils import safe_float as _safe_float
 
 logger = logging.getLogger(__name__)
+
+# One /earnings download per (symbol, limit) per cycle (FMP PR 6). The news
+# catalyst's network fallback (``run_pre_compute``) and the pipeline's earnings
+# feed (``_apply_fmp_earnings``) both ask for a symbol with no stored rows in the
+# same cycle, seconds apart; before this memo that was two identical downloads.
+# 600 s is far longer than the gap between the two steps and far shorter than the
+# 12 h refresh cadence, so the memo can never serve a payload the cadence gate
+# would have refreshed. Successes only: a failed call is never memoised, so the
+# next caller retries; an honest empty list is.
+_EARNINGS_MEMO_SECONDS = 600.0
+_EARNINGS_MEMO: Dict[Tuple[str, Optional[int]], Tuple[float, List[Any]]] = {}
+_EARNINGS_MEMO_KEY_LOCKS: Dict[Tuple[str, Optional[int]], threading.Lock] = {}
+_EARNINGS_MEMO_LOCK = threading.Lock()
+
+
+def reset_earnings_fetch_memo() -> None:
+    """Drop every memoised ``/earnings`` payload (tests; manual refresh)."""
+    with _EARNINGS_MEMO_LOCK:
+        _EARNINGS_MEMO.clear()
+        _EARNINGS_MEMO_KEY_LOCKS.clear()
+
+
+def earnings_fetch_limit() -> Optional[int]:
+    """Rows to request per ``/earnings`` call: ``settings.FMP_EARNINGS_FETCH_LIMIT``
+    (default 12 = the next two scheduled dates plus about ten reported quarters),
+    or ``None`` (the old full-history call) when it is 0, unreadable or negative.
+    """
+    try:
+        from settings import settings
+
+        n = int(getattr(settings, "FMP_EARNINGS_FETCH_LIMIT", 12))
+    except Exception:  # noqa: BLE001 - CONSTRAINT #6: fall back to the full call
+        return None
+    return n if n > 0 else None
+
+
+def earnings_payload(symbol: str, *, limit: Optional[int] = None) -> List[Any]:
+    """The raw ``/earnings`` list for ``symbol``, memoised per cycle.
+
+    Raises whatever ``fmp_client.earnings`` raises (``FMPUnavailable`` ...) and
+    for a non-list answer returns it unmemoised; callers keep their own
+    degrade-to-empty handling. Concurrent callers for one symbol wait on a
+    per-key lock so a second thread reuses the first one's download. The list
+    is shared with the memo: treat it as read-only.
+
+    Order safety: with ``limit`` sent and a full page back, an ASCENDING
+    payload would be the oldest rows (the "next date" would be missing), so it
+    is refetched once without ``limit`` (logged; set
+    ``FMP_EARNINGS_FETCH_LIMIT=0`` to stop sending it). Live probe 2026-12-01:
+    newest first.
+    """
+    key = (str(symbol).strip().upper(), limit)
+    with _EARNINGS_MEMO_LOCK:
+        key_lock = _EARNINGS_MEMO_KEY_LOCKS.setdefault(key, threading.Lock())
+    with key_lock:
+        now = time.monotonic()
+        hit = _EARNINGS_MEMO.get(key)
+        if hit is not None:
+            if now - hit[0] < _EARNINGS_MEMO_SECONDS:
+                return hit[1]
+            _EARNINGS_MEMO.pop(key, None)
+        payload = fmp_client.earnings(symbol, limit=limit)
+        if (
+            limit is not None
+            and isinstance(payload, list)
+            and len(payload) >= limit
+            and newest_first(payload) is False
+        ):
+            logger.warning(
+                "FMP earnings for %s: payload under limit=%d is oldest-first, so the newest "
+                "rows are missing; refetching without limit. Set FMP_EARNINGS_FETCH_LIMIT=0.",
+                symbol, limit,
+            )
+            payload = fmp_client.earnings(symbol)
+        if isinstance(payload, list):
+            _EARNINGS_MEMO[key] = (time.monotonic(), payload)
+        return payload
 
 
 def _first_record(payload: Any) -> Dict[str, Any]:
@@ -102,6 +182,37 @@ def _derive_grade_score(record: Dict[str, Any]) -> Optional[float]:
 
 
 _GRADE_COUNT_FIELDS = ("strongBuy", "buy", "hold", "sell", "strongSell")
+# FMP record key -> ``analyst_history`` column / ``upsert_analyst_snapshot`` kwarg.
+_GRADE_COUNT_COLUMNS = {
+    "strongBuy": "grade_strong_buy",
+    "buy": "grade_buy",
+    "hold": "grade_hold",
+    "sell": "grade_sell",
+    "strongSell": "grade_strong_sell",
+}
+_GRADE_CONSENSUS_MAX_LEN = 40
+
+
+def _safe_count(raw: Any) -> Optional[int]:
+    """A non-negative whole-number analyst count, else ``None`` (a missing or
+    malformed count is unknown, never 0 -- CONSTRAINT #4)."""
+    val = _safe_float(raw)
+    if val is None or isinstance(raw, bool) or val < 0 or abs(val - round(val)) > 1e-9:
+        return None
+    return int(round(val))
+
+
+def _grade_counts_and_label(record: Dict[str, Any]) -> Dict[str, Any]:
+    """The five raw grade counts and FMP's ``consensus`` label from the SAME
+    grades-consensus record ``grade_score`` is derived from. Each is ``None``
+    when absent or malformed; the label is stripped and capped at 40 chars."""
+    out: Dict[str, Any] = {
+        col: _safe_count(record.get(key)) for key, col in _GRADE_COUNT_COLUMNS.items()
+    }
+    label = record.get("consensus")
+    label_str = str(label).strip() if label is not None else ""
+    out["grade_consensus"] = label_str[:_GRADE_CONSENSUS_MAX_LEN] or None
+    return out
 
 
 def fetch_analyst_snapshot(symbol: str) -> Dict[str, Any]:
@@ -115,7 +226,11 @@ def fetch_analyst_snapshot(symbol: str) -> Dict[str, Any]:
 
     Returns a dict with keys ``target_consensus``, ``target_median``,
     ``target_high``, ``target_low``, ``grade_score`` (each ``float`` or
-    ``None`` — never a fabricated ``0.0``), and ``source="fmp"``.
+    ``None`` — never a fabricated ``0.0``), the raw grade counts
+    ``grade_strong_buy`` / ``grade_buy`` / ``grade_hold`` / ``grade_sell`` /
+    ``grade_strong_sell`` (``int`` or ``None``) and ``grade_consensus`` (FMP's
+    label, ``str`` or ``None``) taken from the same grades-consensus record --
+    no extra request -- and ``source="fmp"``.
     """
     target_consensus: Optional[float] = None
     target_median: Optional[float] = None
@@ -134,10 +249,12 @@ def fetch_analyst_snapshot(symbol: str) -> Dict[str, Any]:
         logger.warning("FMP price-target-consensus fetch failed for %s: %s", symbol, exc)
 
     grade_score: Optional[float] = None
+    grade_extras: Dict[str, Any] = _grade_counts_and_label({})
     try:
         payload = fmp_client.grades_summary(symbol)
         record = _first_record(payload)
         grade_score = _derive_grade_score(record)
+        grade_extras = _grade_counts_and_label(record)
     except FMPUnavailable as exc:
         logger.info("FMP grades-consensus unavailable for %s: %s", symbol, exc)
     except Exception as exc:  # pragma: no cover - defensive, malformed payload
@@ -149,6 +266,7 @@ def fetch_analyst_snapshot(symbol: str) -> Dict[str, Any]:
         and target_high is None
         and target_low is None
         and grade_score is None
+        and all(v is None for v in grade_extras.values())
     ):
         return {}
 
@@ -158,6 +276,7 @@ def fetch_analyst_snapshot(symbol: str) -> Dict[str, Any]:
         "target_high": target_high,
         "target_low": target_low,
         "grade_score": grade_score,
+        **grade_extras,
         "source": "fmp",
     }
 
@@ -187,6 +306,11 @@ def fetch_earnings_rows(
     ``[]`` on ANY failure, including a payload that isn't the expected list
     shape (CONSTRAINT #6: never raises).
 
+    ``limit`` asks FMP for only that many rows (newest first); ``None`` is the
+    full history, which the research scripts want and the pipeline does not
+    (``earnings_fetch_limit()``). The download is memoised per symbol and limit
+    for ``_EARNINGS_MEMO_SECONDS`` (see ``earnings_payload``).
+
     ``strict=True`` returns ``None`` instead of ``[]`` on a failure, so a
     caller can tell "the fetch failed" from "FMP lists no earnings" (an
     empty list from a successful call). The pipeline's earnings feed needs
@@ -197,7 +321,7 @@ def fetch_earnings_rows(
     """
     failed: Optional[List[Dict[str, Any]]] = None if strict else []
     try:
-        payload = fmp_client.earnings(symbol, limit=limit)
+        payload = earnings_payload(symbol, limit=limit)
     except FMPUnavailable as exc:
         logger.info("FMP earnings unavailable for %s: %s", symbol, exc)
         return failed

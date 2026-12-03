@@ -94,8 +94,11 @@ def _bars_for_symbol(
     """Return a tz-naive OHLCV DataFrame for *symbol* (or empty on any failure).
 
     Precedence: an injected ``data_engine`` (offline/testing) wins; otherwise
-    fall back to :meth:`HistoricalStore.get_bars`.  Never raises — returns an
-    empty frame so the caller can dead-letter the symbol.
+    fall back to :meth:`HistoricalStore.get_bars`.  Returns an empty frame on
+    a failure so the caller can dead-letter the symbol; the one exception is
+    an FMP bar store admission refusal / truncated / stopped job
+    (:func:`_is_fmp_admission_refusal`), which is re-raised so the run exits
+    instead of training on a partial panel (FMP PR 4).
 
     NOTE: this fetches ONE symbol at a time.  When ``data_engine`` is supplied,
     prefer :func:`_bars_for_universe` instead — some data providers'
@@ -122,8 +125,22 @@ def _bars_for_symbol(
             return pd.DataFrame()
         return _normalize_bars(df)
     except Exception as exc:  # pragma: no cover - defensive
+        if _is_fmp_admission_refusal(exc):
+            raise
         logger.warning("training_data: bars fetch failed for %s: %s", symbol, exc)
         return pd.DataFrame()
+
+
+def _is_fmp_admission_refusal(exc: BaseException) -> bool:
+    """True for the FMP usage ledger's whole-job refusal (``NotAdmitted``),
+    the bar store's budget-truncated job (``PartialAdmission``) or a job that
+    stopped part-way (``JobStopped``)."""
+    try:
+        from data.eod_bar_store import JobStopped, PartialAdmission
+        from data.fmp_usage import NotAdmitted
+    except Exception:  # noqa: BLE001 - cannot be one then
+        return False
+    return isinstance(exc, (NotAdmitted, PartialAdmission, JobStopped))
 
 
 def _bars_for_universe(
@@ -154,6 +171,12 @@ def _bars_for_universe(
     try:
         raw = data_engine.fetch_technical_raw(list(universe)) or {}
     except Exception as exc:
+        if _is_fmp_admission_refusal(exc):
+            # FMP PR 4: a refused / budget-truncated FMP bar store job
+            # (scripts/train_lgbm.py's _StoreBarsDataEngine) must reach the
+            # caller; a per-symbol retry would only swallow it into an empty
+            # panel.
+            raise
         logger.warning(
             "training_data: batch bars fetch failed (%s) — retrying per-symbol.", exc
         )

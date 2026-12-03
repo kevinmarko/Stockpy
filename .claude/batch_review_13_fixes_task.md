@@ -1,0 +1,26 @@
+# Batch review 13 fixes: task tracker
+
+- [x] Worktree `batch-review-13-fixes` from `origin/main`; rebased once onto #1578.
+- [x] br001 EDGAR acceptance stamp (later of ET/UTC readings)
+- [x] br002 stress replay union alignment, per-day coverage, fail closed
+- [x] br003 meta-labeler revocation only on definitive outcomes
+- [x] br004 lexicon pass skips the FinBERT cache
+- [x] br005 heat-halted rows' Robinhood Advice rewritten
+- [x] br006 f0080 test frames tagged, warning asserted (mutation-proven)
+- [x] br007 control label: registered value + live differs
+- [x] br008 summary lists every status, renders unknown keys
+- [x] br009 activation_* / cardless active rows unavailable
+- [x] br010 target interpolated
+- [x] br011 409 without a run id refuses
+- [x] br012 NaN PBO never single-trial (backend, templates, webapp)
+- [x] br013 `@cached` negative TTL (history marker deferred: off-limits function)
+- [x] br014 credibility via `asyncio.to_thread`
+- [ ] br015 skipped (PR #1575)
+- [x] br016 RUNBOOK start-day wording
+- [x] br017 baseline re-checked on the fresh view
+- [x] br018 Σα capped at 1
+- [x] br019 one batch read + one filter per cycle
+- [x] Docs: known issue + README row, architecture docs, testing index
+- [x] Targeted tests, webapp typecheck/vitest, Playwright mock check
+- [x] `scripts/local_ci.py --profile quick`
+- [x] Draft PR (not merged)

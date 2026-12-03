@@ -1,0 +1,307 @@
+{
+ "_meta": {
+  "what": "Per-name multifactor output for the 33 names WITH a market cap (microcap S05 excluded) in tests/test_signals_sweep_operator_decisions.py::_universe(): the five factor values from context.multifactor_scores plus SignalOutput.score and .explanation.",
+  "provenance": "Machine-captured on Linux x86_64 (numpy/OpenBLAS) on 2026-11-30 from origin/main ed860000. On that platform the same values hash to the digest #1506 (2719bc0c) pinned from the pre-change signals/multifactor.py (fdb80b7c...), so these are the pre-change numbers; the test re-hashes this file to prove it.",
+  "regenerate": "Only if the multifactor math is intentionally changed, never to make a failing test pass.",
+  "used_by": "tests/test_signals_sweep_operator_decisions.py::test_names_with_a_market_cap_are_bit_identical_to_before"
+ },
+ "names": {
+  "S00": {
+   "LowVol_Z": -0.9184177545794974,
+   "Multifactor_Composite": -0.29283961464216396,
+   "Quality_Z": -0.656749430316023,
+   "Size_Z": 1.179173948515747,
+   "Value_Z": -0.7753652221888826,
+   "explanation": "-2.2pts: Multifactor composite=-0.29 (Value=-0.78, Quality=-0.66, LowVol=-0.92, Size=+1.18) -> score=-0.145",
+   "score": -0.14538235009728878
+  },
+  "S01": {
+   "LowVol_Z": 0.986879827896453,
+   "Multifactor_Composite": 0.7150873660208297,
+   "Quality_Z": 0.7847886958866543,
+   "Size_Z": -0.391360438894565,
+   "Value_Z": 1.480041379194776,
+   "explanation": "+5.1pts: Multifactor composite=+0.72 (Value=+1.48, Quality=+0.78, LowVol=+0.99, Size=-0.39) -> score=+0.343",
+   "score": 0.34304861131947334
+  },
+  "S02": {
+   "LowVol_Z": -0.45109313879996904,
+   "Multifactor_Composite": -0.3271933742808914,
+   "Quality_Z": -0.8692308145233205,
+   "Size_Z": -0.6121203764329942,
+   "Value_Z": 0.6236708326327182,
+   "explanation": "-2.4pts: Multifactor composite=-0.33 (Value=+0.62, Quality=-0.87, LowVol=-0.45, Size=-0.61) -> score=-0.162",
+   "score": -0.1621526505603932
+  },
+  "S03": {
+   "LowVol_Z": 0.06659171674815993,
+   "Multifactor_Composite": 0.6095279094953034,
+   "Quality_Z": -0.22017612609007986,
+   "Size_Z": 2.716943523063485,
+   "Value_Z": -0.12524747574035144,
+   "explanation": "+4.4pts: Multifactor composite=+0.61 (Value=-0.13, Quality=-0.22, LowVol=+0.07, Size=+2.72) -> score=+0.296",
+   "score": 0.2956662086690669
+  },
+  "S04": {
+   "LowVol_Z": 0.516727193288091,
+   "Multifactor_Composite": 0.48214985411272576,
+   "Quality_Z": -0.3120979037180958,
+   "Size_Z": 1.0214540553932272,
+   "Value_Z": 0.7025160714876806,
+   "explanation": "+3.5pts: Multifactor composite=+0.48 (Value=+0.70, Quality=-0.31, LowVol=+0.52, Size=+1.02) -> score=+0.237",
+   "score": 0.2365108056805017
+  },
+  "S06": {
+   "LowVol_Z": -1.0413453073751768,
+   "Multifactor_Composite": 0.6165119290657439,
+   "Quality_Z": 1.3629333636716845,
+   "Size_Z": 1.8353270243942164,
+   "Value_Z": 0.3091326355722519,
+   "explanation": "+4.5pts: Multifactor composite=+0.62 (Value=+0.31, Quality=+1.36, LowVol=-1.04, Size=+1.84) -> score=+0.299",
+   "score": 0.2988496524249186
+  },
+  "S07": {
+   "LowVol_Z": 1.6636909559321706,
+   "Multifactor_Composite": 0.4134972936856889,
+   "Quality_Z": 0.11911404310413667,
+   "Size_Z": 1.1687408832445347,
+   "Value_Z": -1.2975567075380865,
+   "explanation": "+3.1pts: Multifactor composite=+0.41 (Value=-1.30, Quality=+0.12, LowVol=+1.66, Size=+1.17) -> score=+0.204",
+   "score": 0.20385233409956072
+  },
+  "S08": {
+   "LowVol_Z": -1.646852746418497,
+   "Multifactor_Composite": -0.6687570448516045,
+   "Quality_Z": 1.1589734221180703,
+   "Size_Z": -1.1543696727896302,
+   "Value_Z": -1.0327791823163612,
+   "explanation": "-4.8pts: Multifactor composite=-0.67 (Value=-1.03, Quality=+1.16, LowVol=-1.65, Size=-1.15) -> score=-0.322",
+   "score": -0.3224495698115562
+  },
+  "S09": {
+   "LowVol_Z": -0.789096659419203,
+   "Multifactor_Composite": -0.2603792130742981,
+   "Quality_Z": -0.39331996139234204,
+   "Size_Z": -0.6516981032130534,
+   "Value_Z": 0.792597871727406,
+   "explanation": "-1.9pts: Multifactor composite=-0.26 (Value=+0.79, Quality=-0.39, LowVol=-0.79, Size=-0.65) -> score=-0.129",
+   "score": -0.12945901698046816
+  },
+  "S10": {
+   "LowVol_Z": 0.051120972211659954,
+   "Multifactor_Composite": 0.050185946656770716,
+   "Quality_Z": 0.4735990162319494,
+   "Size_Z": -0.034775571333844735,
+   "Value_Z": -0.28920063048268174,
+   "explanation": "+0.4pts: Multifactor composite=+0.05 (Value=-0.29, Quality=+0.47, LowVol=+0.05, Size=-0.03) -> score=+0.025",
+   "score": 0.02508770799649081
+  },
+  "S11": {
+   "LowVol_Z": -1.8992866262134995,
+   "Multifactor_Composite": -0.9237902388617173,
+   "Quality_Z": -2.385674822995027,
+   "Size_Z": -0.4197271530805771,
+   "Value_Z": 1.0095276468422347,
+   "explanation": "-6.5pts: Multifactor composite=-0.92 (Value=+1.01, Quality=-2.39, LowVol=-1.90, Size=-0.42) -> score=-0.432",
+   "score": -0.4316275262454125
+  },
+  "S12": {
+   "LowVol_Z": -1.4262650136825683,
+   "Multifactor_Composite": -0.9703430972651115,
+   "Quality_Z": -1.5876396802179147,
+   "Size_Z": -0.7275000637694574,
+   "Value_Z": -0.13996763139050583,
+   "explanation": "-6.8pts: Multifactor composite=-0.97 (Value=-0.14, Quality=-1.59, LowVol=-1.43, Size=-0.73) -> score=-0.450",
+   "score": -0.4503757581402899
+  },
+  "S13": {
+   "LowVol_Z": 0.9886450105528327,
+   "Multifactor_Composite": 0.4584937066854007,
+   "Quality_Z": 1.0163628147457258,
+   "Size_Z": 0.3078684120120582,
+   "Value_Z": -0.4789014105690139,
+   "explanation": "+3.4pts: Multifactor composite=+0.46 (Value=-0.48, Quality=+1.02, LowVol=+0.99, Size=+0.31) -> score=+0.225",
+   "score": 0.22531356144691395
+  },
+  "S14": {
+   "LowVol_Z": 0.9307411213283509,
+   "Multifactor_Composite": 0.6005319692241278,
+   "Quality_Z": -0.5907314129735323,
+   "Size_Z": 1.1000209051663448,
+   "Value_Z": 0.9620972633753477,
+   "explanation": "+4.4pts: Multifactor composite=+0.60 (Value=+0.96, Quality=-0.59, LowVol=+0.93, Size=+1.10) -> score=+0.292",
+   "score": 0.29155600593636344
+  },
+  "S15": {
+   "LowVol_Z": 0.3803819417368991,
+   "Multifactor_Composite": 0.20569675794921136,
+   "Quality_Z": 0.7659196730149346,
+   "Size_Z": -0.9334578377926493,
+   "Value_Z": 0.6099432548376613,
+   "explanation": "+1.5pts: Multifactor composite=+0.21 (Value=+0.61, Quality=+0.77, LowVol=+0.38, Size=-0.93) -> score=+0.102",
+   "score": 0.10248727063624
+  },
+  "S16": {
+   "LowVol_Z": 1.3729281960453132,
+   "Multifactor_Composite": 0.41752515591080863,
+   "Quality_Z": 0.7223577188082555,
+   "Size_Z": -0.7409100669653705,
+   "Value_Z": 0.3157247757550363,
+   "explanation": "+3.1pts: Multifactor composite=+0.42 (Value=+0.32, Quality=+0.72, LowVol=+1.37, Size=-0.74) -> score=+0.206",
+   "score": 0.2057817800136404
+  },
+  "S17": {
+   "LowVol_Z": 0.8247117480438777,
+   "Multifactor_Composite": 0.6469635199145884,
+   "Quality_Z": 1.6266662310613245,
+   "Size_Z": -0.42202182701028906,
+   "Value_Z": 0.5584979275634407,
+   "explanation": "+4.7pts: Multifactor composite=+0.65 (Value=+0.56, Quality=+1.63, LowVol=+0.82, Size=-0.42) -> score=+0.313",
+   "score": 0.31265174593478545
+  },
+  "S18": {
+   "LowVol_Z": -0.8870615972779747,
+   "Multifactor_Composite": -0.46043930901170477,
+   "Quality_Z": 1.034851267812396,
+   "Size_Z": -0.9760964523360391,
+   "Value_Z": -1.0134504542452012,
+   "explanation": "-3.4pts: Multifactor composite=-0.46 (Value=-1.01, Quality=+1.03, LowVol=-0.89, Size=-0.98) -> score=-0.226",
+   "score": -0.22623677454475172
+  },
+  "S19": {
+   "LowVol_Z": 0.4099901693756693,
+   "Multifactor_Composite": 0.26018745712651115,
+   "Quality_Z": 1.2726954096346768,
+   "Size_Z": -0.5039493994566041,
+   "Value_Z": -0.13798635104769763,
+   "explanation": "+1.9pts: Multifactor composite=+0.26 (Value=-0.14, Quality=+1.27, LowVol=+0.41, Size=-0.50) -> score=+0.129",
+   "score": 0.12936474471677709
+  },
+  "S20": {
+   "LowVol_Z": -0.7322846900061878,
+   "Multifactor_Composite": -0.771579042257903,
+   "Quality_Z": -0.0359518349666858,
+   "Size_Z": -1.1947268886890823,
+   "Value_Z": -1.123352755369656,
+   "explanation": "-5.5pts: Multifactor composite=-0.77 (Value=-1.12, Quality=-0.04, LowVol=-0.73, Size=-1.19) -> score=-0.368",
+   "score": -0.36772474651794357
+  },
+  "S21": {
+   "LowVol_Z": 0.8034280137108425,
+   "Multifactor_Composite": 0.3372552965800905,
+   "Quality_Z": -0.7161112892645906,
+   "Size_Z": 0.6520129264170801,
+   "Value_Z": 0.60969153545703,
+   "explanation": "+2.5pts: Multifactor composite=+0.34 (Value=+0.61, Quality=-0.72, LowVol=+0.80, Size=+0.65) -> score=+0.167",
+   "score": 0.16704729595593068
+  },
+  "S22": {
+   "LowVol_Z": -0.5647148122799497,
+   "Multifactor_Composite": -0.3162217403666861,
+   "Quality_Z": -0.7546909350871951,
+   "Size_Z": -0.5139567602624358,
+   "Value_Z": 0.5684755461628361,
+   "explanation": "-2.4pts: Multifactor composite=-0.32 (Value=+0.57, Quality=-0.75, LowVol=-0.56, Size=-0.51) -> score=-0.157",
+   "score": -0.15680637273699638
+  },
+  "S23": {
+   "LowVol_Z": -1.4325228439581812,
+   "Multifactor_Composite": -0.5116357628254283,
+   "Quality_Z": -0.4723434928940956,
+   "Size_Z": -0.35368463299012487,
+   "Value_Z": 0.2120079185406883,
+   "explanation": "-3.8pts: Multifactor composite=-0.51 (Value=+0.21, Quality=-0.47, LowVol=-1.43, Size=-0.35) -> score=-0.250",
+   "score": -0.2503797142106792
+  },
+  "S24": {
+   "LowVol_Z": 1.2779471089915797,
+   "Multifactor_Composite": 0.25687261116693666,
+   "Quality_Z": -1.2164722866291466,
+   "Size_Z": 0.016341036140009375,
+   "Value_Z": 0.9496745861653042,
+   "explanation": "+1.9pts: Multifactor composite=+0.26 (Value=+0.95, Quality=-1.22, LowVol=+1.28, Size=+0.02) -> score=+0.128",
+   "score": 0.1277347110973193
+  },
+  "S25": {
+   "LowVol_Z": 0.5806616516772652,
+   "Multifactor_Composite": -0.39507593450014206,
+   "Quality_Z": -0.5412154233065056,
+   "Size_Z": -0.5924150580145756,
+   "Value_Z": -1.0273349083567522,
+   "explanation": "-2.9pts: Multifactor composite=-0.40 (Value=-1.03, Quality=-0.54, LowVol=+0.58, Size=-0.59) -> score=-0.195",
+   "score": -0.1950080553505403
+  },
+  "S26": {
+   "LowVol_Z": 0.7840679456262722,
+   "Multifactor_Composite": 0.13323235722511262,
+   "Quality_Z": -0.013803370764469462,
+   "Size_Z": 0.49017286206474403,
+   "Value_Z": -0.7275080080260963,
+   "explanation": "+1.0pts: Multifactor composite=+0.13 (Value=-0.73, Quality=-0.01, LowVol=+0.78, Size=+0.49) -> score=+0.067",
+   "score": 0.0665178120074203
+  },
+  "S27": {
+   "LowVol_Z": 0.09041912979982611,
+   "Multifactor_Composite": -0.17036665028381284,
+   "Quality_Z": 0.38526318491862804,
+   "Size_Z": -0.9546900288234801,
+   "Value_Z": -0.20245888703022547,
+   "explanation": "-1.3pts: Multifactor composite=-0.17 (Value=-0.20, Quality=+0.39, LowVol=+0.09, Size=-0.95) -> score=-0.085",
+   "score": -0.0849778856888947
+  },
+  "S28": {
+   "LowVol_Z": 0.9274701619859346,
+   "Multifactor_Composite": 0.2869951251051261,
+   "Quality_Z": -0.2994053224622018,
+   "Size_Z": -1.047790950171749,
+   "Value_Z": 1.5677066110685205,
+   "explanation": "+2.1pts: Multifactor composite=+0.29 (Value=+1.57, Quality=-0.30, LowVol=+0.93, Size=-1.05) -> score=+0.143",
+   "score": 0.14252066235353653
+  },
+  "S29": {
+   "LowVol_Z": -0.3283037705452266,
+   "Multifactor_Composite": -0.6016938263236328,
+   "Quality_Z": -2.1369195941025345,
+   "Size_Z": 1.1775258035006586,
+   "Value_Z": -1.1190777441474287,
+   "explanation": "-4.4pts: Multifactor composite=-0.60 (Value=-1.12, Quality=-2.14, LowVol=-0.33, Size=+1.18) -> score=-0.292",
+   "score": -0.29208746263585533
+  },
+  "S30": {
+   "LowVol_Z": 0.11363732073188729,
+   "Multifactor_Composite": 0.014112120247339488,
+   "Quality_Z": 0.009717691286140497,
+   "Size_Z": -0.3125245689189746,
+   "Value_Z": 0.24561803789030479,
+   "explanation": "+0.1pts: Multifactor composite=+0.01 (Value=+0.25, Quality=+0.01, LowVol=+0.11, Size=-0.31) -> score=+0.007",
+   "score": 0.00705594302366453
+  },
+  "S31": {
+   "LowVol_Z": -1.7723731816920103,
+   "Multifactor_Composite": -0.412338424676415,
+   "Quality_Z": 0.3548084248885685,
+   "Size_Z": 0.30012789362235454,
+   "Value_Z": -0.5319168355245728,
+   "explanation": "-3.0pts: Multifactor composite=-0.41 (Value=-0.53, Quality=+0.35, LowVol=-1.77, Size=+0.30) -> score=-0.203",
+   "score": -0.20329691290063545
+  },
+  "S32": {
+   "LowVol_Z": 0.0734445216749969,
+   "Multifactor_Composite": 0.4840206567151487,
+   "Quality_Z": 1.3509411708253696,
+   "Size_Z": 1.6585895091179383,
+   "Value_Z": -1.1468925747577101,
+   "explanation": "+3.6pts: Multifactor composite=+0.48 (Value=-1.15, Quality=+1.35, LowVol=+0.07, Size=+1.66) -> score=+0.237",
+   "score": 0.23739368752158646
+  },
+  "S33": {
+   "LowVol_Z": 1.0461334348898665,
+   "Multifactor_Composite": 0.1818907599597701,
+   "Quality_Z": 0.7635415736952456,
+   "Size_Z": -1.0865229317069574,
+   "Value_Z": 0.004410962960925802,
+   "explanation": "+1.4pts: Multifactor composite=+0.18 (Value=+0.00, Quality=+0.76, LowVol=+1.05, Size=-1.09) -> score=+0.091",
+   "score": 0.09069546846442467
+  }
+ }
+}

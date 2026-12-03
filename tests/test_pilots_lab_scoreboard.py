@@ -236,7 +236,10 @@ def test_lab_rows_cover_every_registered_study_and_shared_control():
     l9 = _row(b, "lab", "L9")
     assert l9["status"] == "backtest_only" and l9["control"]["id"] is None and l9["arms"] == []
     l4 = _row(b, "lab", "L4")
-    assert l4["status"] == "not_started" and "operator" in l4["status_reason"]
+    # L4 is registered (operator OK 2026-11-30): its paper condition and the
+    # registered reads, which hold while its read freezes in December 2026.
+    assert l4["status"] == "not_started" and l4["status_reason"] == "L4: paper from 2027-01-04 if both arms pass the gate"
+    assert [r["date"] for r in l4["reads"]] == ["2027-04-01", "2028-01-03"]
     l1 = _row(b, "lab", "L1")
     assert l1["control"]["id"] == "lab/l1_momentum/raw"
     assert [a["sleeve_id"] for a in l1["arms"]] == ["lab/l1_momentum/raw", "lab/l1_momentum/managed"]
@@ -313,7 +316,8 @@ def test_experiments_source_down_degrades_hub_sections_but_not_rule_studies():
     assert rules["available"] and rules["rows"] and "need the Experiments sources" in rules["reason"]
     assert all(r["n_closed"] is None for r in rules["rows"])  # unknown, never 0
     lab = _sec(b, "lab")
-    assert all(r["status"] == "unavailable" for r in lab["rows"] if r["id"] != "L9")  # L9 is backtest only
+    backtest_only = {st.study_id for st in lr.LAB_STUDIES if st.status == lr.STATUS_BACKTEST_ONLY}
+    assert all(r["status"] == "unavailable" for r in lab["rows"] if r["id"] not in backtest_only)
     assert all(r["n_closed"] is None for r in lab["rows"])
     assert b["sources"]["experiments"]["ok"] is False
     json.dumps(b, allow_nan=False)
@@ -398,3 +402,76 @@ def test_compute_real_helpers_on_the_temp_databases():
     assert _row(out, "main_pipeline", "main_pipeline")["id"] == "main_pipeline"
     json.dumps(out, allow_nan=False)
     assert _strategy  # fixture import sanity
+
+
+# ---------------------------------------------------------------------------
+# Batch review 13 (br007, br009, br010)
+# ---------------------------------------------------------------------------
+def _s2_with_control(live):
+    card = _s2_card()
+    card["preregistered"] = {**card["preregistered"], "control_setting": "PAPER_PIPELINE_ATR_STOP_MULTIPLE"}
+    card["live_control_value"] = live
+    return card
+
+
+def test_control_label_shows_the_registered_arm_value_not_the_live_setting():
+    """br007: paused on control_setting_changed (live 3.0, arm A registered
+    2.5): the label must say arm A = 2.5 and flag the live 3.0 as differing."""
+    rs = _rule_studies()
+    rs["studies"] = [_s2_with_control(3.0)]
+    label = _row(_board(rs=rs), "rule_study", "s2_atr_stop")["control"]["label"]
+    assert label == "arm A = PAPER_PIPELINE_ATR_STOP_MULTIPLE 2.5 (live: 3, differs)"
+    assert "(3)" not in label
+
+
+def test_control_label_does_not_flag_an_equal_live_value():
+    rs = _rule_studies()
+    rs["studies"] = [_s2_with_control(2.5)]
+    label = _row(_board(rs=rs), "rule_study", "s2_atr_stop")["control"]["label"]
+    assert label == "arm A = PAPER_PIPELINE_ATR_STOP_MULTIPLE 2.5"
+
+
+def test_control_label_for_a_sizing_study_labels_the_live_value_as_live():
+    """A sizing study's arm values are the identity-only ATR multiple, not
+    the probe setting's value: never shown as the arm's value."""
+    card = _s2_with_control(0.02)
+    card["kind"] = "sizing"
+    card["preregistered"]["control_setting"] = "PAPER_PIPELINE_PROBE_WEIGHT"
+    rs = _rule_studies()
+    rs["studies"] = [card]
+    label = _row(_board(rs=rs), "rule_study", "s2_atr_stop")["control"]["label"]
+    assert label == "arm A; live PAPER_PIPELINE_PROBE_WEIGHT: 0.02"
+    assert "2.5" not in label
+
+
+@pytest.mark.parametrize("state", ["activation_unreadable", "activation_stale", "activation_orphan",
+                                   "active", "something_new"])
+def test_broken_or_cardless_queue_rows_are_unavailable_not_not_started(state):
+    """br009: a broken activation holds a slot and collects nothing; an active
+    queue row without a card reports nothing. Neither is 'not started'."""
+    rs = _rule_studies()
+    rs["queue"] = [{"study_id": "s9_probe", "title": "S9", "doc_path": "d.md", "state": state,
+                    "reason": "activation record unreadable", "reasons": ["activation record unreadable"]}]
+    q = _row(_board(rs=rs), "rule_study", "s9_probe")
+    assert q["status"] == "unavailable"
+    assert f"queue state {state}" in q["status_reason"]
+    assert "activation record unreadable" in q["status_reason"]
+
+
+@pytest.mark.parametrize("state", ["queued", "due"])
+def test_waiting_queue_rows_stay_not_started(state):
+    rs = _rule_studies()
+    rs["queue"] = [{"study_id": "s9_probe", "title": "S9", "state": state, "reasons": []}]
+    assert _row(_board(rs=rs), "rule_study", "s9_probe")["status"] == "not_started"
+
+
+@pytest.mark.parametrize("target, expected", [(75, "the 75-trade target"), (None, "the track-record target")])
+def test_main_readable_on_reason_interpolates_the_live_target(target, expected):
+    """br010: the reason names the freeze target actually in force, never a
+    re-typed 50 (and no number when the target is unreadable)."""
+    rd = _payloads()["readiness"]
+    rd["freeze"]["kelly_pace"] = {"status": "projected", "projected_date": "2027-01-15", "reason": None}
+    rd["freeze"]["target_trades"] = target
+    r = _row(_board(_hub(readiness=rd)), "main_pipeline", "main_pipeline")
+    assert expected in r["readable_on"]["reason"]
+    assert "50-trade" not in r["readable_on"]["reason"]

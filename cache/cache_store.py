@@ -54,6 +54,79 @@ logger = logging.getLogger(__name__)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
+# INCREMENTAL-HISTORY OVERLAP CHECK
+# ─────────────────────────────────────────────────────────────────────────────
+
+#: Bars re-fetched behind the last cached bar on every delta refresh. They are
+#: compared with the cached values: a dividend-adjusted (or split-adjusted)
+#: series is restated backwards on every ex-date or split, so a delta fetched
+#: after one is on a different adjustment basis than the cached history, and
+#: concatenating the two would stitch two bases together (a split shows up as
+#: a fake return at the seam). Audit w214.
+HISTORY_OVERLAP_BARS: int = 5
+
+#: Relative tolerance for "the same bar": anything above float noise means
+#: the vendor restated history.
+HISTORY_OVERLAP_RTOL: float = 1e-6
+
+#: Price columns compared on the overlap (case-insensitive). When a frame has
+#: none of them, every numeric column the two frames share is compared.
+_HISTORY_PRICE_COLUMNS = frozenset(
+    {"open", "high", "low", "close", "adj close", "adj_close", "adjclose"}
+)
+
+
+def _overlap_columns(cached: pd.DataFrame, fresh: pd.DataFrame) -> list:
+    shared = [c for c in cached.columns if c in fresh.columns]
+    prices = [c for c in shared if str(c).strip().lower() in _HISTORY_PRICE_COLUMNS]
+    if prices:
+        return prices
+    return [
+        c for c in shared
+        if pd.api.types.is_numeric_dtype(cached[c]) and pd.api.types.is_numeric_dtype(fresh[c])
+    ]
+
+
+def _history_basis_changed(cached: pd.DataFrame, fresh: pd.DataFrame) -> bool:
+    """True when a re-fetched bar that was already complete in the cache
+    (every overlapping date except the last cached one, which may have been a
+    still-forming session) differs from its cached value beyond
+    ``HISTORY_OVERLAP_RTOL``. NaN on one side and a number on the other is a
+    difference; NaN on both is not."""
+    import numpy as np
+
+    if cached.empty or fresh.empty:
+        return False
+    settled = cached.index[:-1]
+    common = settled.intersection(fresh.index)
+    if len(common) == 0:
+        return False
+    for col in _overlap_columns(cached, fresh):
+        a = pd.to_numeric(cached.loc[common, col], errors="coerce").to_numpy(dtype=float)
+        b = pd.to_numeric(
+            fresh.loc[~fresh.index.duplicated(keep="last")].loc[common, col], errors="coerce"
+        ).to_numpy(dtype=float)
+        if not np.isclose(a, b, rtol=HISTORY_OVERLAP_RTOL, atol=0.0, equal_nan=True).all():
+            return True
+    return False
+
+
+def _empty_history_namespace(namespace: str) -> str:
+    """``cache_entries`` namespace for ``get_history_incremental``'s
+    short-lived empty-history markers (br013)."""
+    return f"{namespace}__empty_history"
+
+
+def _normalize_history_index(df: pd.DataFrame) -> pd.DataFrame:
+    df = df.copy()
+    df.index = pd.to_datetime(df.index)
+    # Strip timezone so index types are compatible for concat.
+    if df.index.tz is not None:
+        df.index = df.index.tz_convert(None)
+    return df
+
+
+# ─────────────────────────────────────────────────────────────────────────────
 # CADENCE DEFINITIONS  (single place to tune all TTLs)
 # ─────────────────────────────────────────────────────────────────────────────
 
@@ -380,6 +453,11 @@ class Cache:
                 self._conn.execute(
                     "DELETE FROM history_cache WHERE namespace=?", (namespace,)
                 )
+                # The namespace's empty-history markers go with its history.
+                self._conn.execute(
+                    "DELETE FROM cache_entries WHERE namespace=?",
+                    (_empty_history_namespace(namespace),),
+                )
                 logger.info("Cache cleared for namespace=%s", namespace)
 
     # ------------------------------------------------------------------ #
@@ -396,10 +474,20 @@ class Cache:
         """Load OHLCV history for *symbol*, fetching only the delta on refresh.
 
         On the first call (cold cache) the full history is downloaded once via
-        ``fetch_fn(symbol)`` and persisted.  On subsequent calls only bars
-        from the last cached date (inclusive) are requested via
-        ``fetch_fn(symbol, start="YYYY-MM-DD")``, merged onto the cached
-        series, de-duplicated on the DatetimeIndex, and re-persisted.
+        ``fetch_fn(symbol)`` and persisted.  A full fetch that returns an empty
+        frame (e.g. a delisted symbol) is never persisted as history; instead a
+        marker in ``cache_entries`` (namespace ``f"{namespace}__empty_history"``)
+        answers with an empty frame for ``min(CADENCE_TTL[cadence],
+        EMPTY_RESULT_TTL)``, so the full history is not re-downloaded on every
+        call.  A ``None`` result (a failed fetch) caches nothing.  On subsequent calls only bars
+        from ``HISTORY_OVERLAP_BARS`` bars before the last cached date are
+        requested via ``fetch_fn(symbol, start="YYYY-MM-DD")``. The re-fetched
+        bars that were already settled in the cache are compared with it: if
+        any price differs (the vendor restated an adjusted series after an
+        ex-date or split), the cache is discarded and the full history is
+        re-fetched; otherwise the delta is merged onto the cached series
+        (re-fetched bars win, so a partial last bar is replaced),
+        de-duplicated on the DatetimeIndex, and re-persisted.
 
         Parameters
         ----------
@@ -448,17 +536,24 @@ class Cache:
 
             # Cadence window elapsed: fetch only the delta.
             if last_bar_date_str:
-                # Start AT the last cached bar (inclusive), not the day after: a
-                # last bar cached while its session was still in progress is
-                # partial, and the keep="last" de-duplication below lets the
-                # re-fetched bar replace it. (Starting the day after never
-                # refreshed it.)
-                start_dt = pd.Timestamp(last_bar_date_str)
+                # Start HISTORY_OVERLAP_BARS bars BEFORE the last cached bar:
+                # the last bar itself may have been cached while its session
+                # was still in progress (partial), and the keep="last"
+                # de-duplication below lets the re-fetched bar replace it; the
+                # earlier, settled bars are compared with the cache to detect
+                # an adjustment-basis change (see _history_basis_changed).
+                sorted_cached = cached_df.sort_index()
+                if not sorted_cached.empty:
+                    k = min(HISTORY_OVERLAP_BARS + 1, len(sorted_cached))
+                    start_dt = pd.Timestamp(sorted_cached.index[-k])
+                else:
+                    start_dt = pd.Timestamp(last_bar_date_str)
                 start_str = start_dt.strftime("%Y-%m-%d")
                 logger.info(
                     "Fetching history delta from %s for %s (namespace=%s)",
                     start_str, symbol, namespace,
                 )
+                delta_is_full = False
                 try:
                     delta_df = fetch_fn(symbol, start=start_str)
                 except TypeError:
@@ -468,15 +563,36 @@ class Cache:
                         symbol,
                     )
                     delta_df = fetch_fn(symbol)
+                    delta_is_full = True
 
                 if delta_df is not None and not delta_df.empty:
-                    delta_df = delta_df.copy()
-                    delta_df.index = pd.to_datetime(delta_df.index)
-                    # Strip timezone so index types are compatible for concat.
-                    if delta_df.index.tz is not None:
-                        delta_df.index = delta_df.index.tz_convert(None)
-                    merged = pd.concat([cached_df, delta_df])
-                    merged = merged[~merged.index.duplicated(keep="last")].sort_index()
+                    delta_df = _normalize_history_index(delta_df)
+                    if _history_basis_changed(sorted_cached, delta_df):
+                        # The vendor restated history (ex-date / split): the
+                        # cache is on a stale adjustment basis. Discard it and
+                        # take one consistent full series instead of a stitch.
+                        logger.warning(
+                            "History basis changed for %s (namespace=%s): cached "
+                            "bars differ from the re-fetched overlap; discarding "
+                            "the cache and re-fetching the full history.",
+                            symbol, namespace,
+                        )
+                        full = delta_df if delta_is_full else fetch_fn(symbol)
+                        if full is None or full.empty:
+                            # Fail closed: never persist a stitched series. The
+                            # cache row is left untouched (last_fetched_at is
+                            # not advanced), so the next call retries.
+                            logger.warning(
+                                "Full re-fetch for %s (namespace=%s) returned no "
+                                "data; returning the cached series unchanged and "
+                                "not persisting.", symbol, namespace,
+                            )
+                            return cached_df
+                        merged = _normalize_history_index(full)
+                        merged = merged[~merged.index.duplicated(keep="last")].sort_index()
+                    else:
+                        merged = pd.concat([cached_df, delta_df])
+                        merged = merged[~merged.index.duplicated(keep="last")].sort_index()
                 else:
                     merged = cached_df
             else:
@@ -493,21 +609,46 @@ class Cache:
                 self._persist_history(symbol, namespace, cadence, merged, now)
             return merged
 
-        # Cold cache — full fetch.
+        # Cold cache. A live empty-history marker (a recent full fetch that
+        # came back empty, e.g. a delisted symbol) answers without a network
+        # call; it expires within EMPTY_RESULT_TTL, so it never pins "no data"
+        # for the cadence window.
+        marker_ns = _empty_history_namespace(namespace)
+        if self.get(marker_ns, symbol) is not None:
+            logger.info(
+                "Cache hit (empty-history marker): %s/%s — returning an empty frame",
+                namespace, symbol,
+            )
+            return pd.DataFrame()
+
+        # Full fetch.
         logger.info("Cold cache: full history fetch for %s (namespace=%s)", symbol, namespace)
         df = fetch_fn(symbol)
         if df is None:
-            df = pd.DataFrame()
-        else:
-            df = df.copy()
-            if not df.empty:
-                df.index = pd.to_datetime(df.index)
-                if df.index.tz is not None:
-                    df.index = df.index.tz_convert(None)
+            # None is the failed-fetch signal: nothing is cached, so the next
+            # call retries.
+            logger.warning("History fetch failed for %s (namespace=%s): not cached", symbol, namespace)
+            return pd.DataFrame()
+        df = df.copy()
+        if not df.empty:
+            df.index = pd.to_datetime(df.index)
+            if df.index.tz is not None:
+                df.index = df.index.tz_convert(None)
         if df.empty:
-            # An empty frame is a failed/empty fetch, not history: persisting it
-            # would pin "no data" for the whole cadence window.
-            logger.warning("Empty history fetch for %s (namespace=%s): not cached", symbol, namespace)
+            # A genuinely empty full history. The empty frame itself is never
+            # written to history_cache (that would serve "no data" for the
+            # whole cadence window and block the cold path: f0335). Only a
+            # short-lived marker is stored (br013), so a delisted symbol does
+            # not re-download its full history on every call.
+            ttl = min(CADENCE_TTL[cadence], EMPTY_RESULT_TTL)
+            self.set(
+                marker_ns, symbol, {"empty_history": True}, cadence,
+                expires_at=now + ttl,
+            )
+            logger.warning(
+                "Empty history fetch for %s (namespace=%s): not cached as history; "
+                "empty-history marker stored for %s", symbol, namespace, ttl,
+            )
             return df
         self._persist_history(symbol, namespace, cadence, df, now)
         return df
@@ -593,8 +734,19 @@ def _inject_cache(cache: Optional[Cache]) -> None:
 # @cached DECORATOR
 # ─────────────────────────────────────────────────────────────────────────────
 
+#: TTL for a genuinely empty ``@cached`` answer (a non-dividend payer, a name
+#: with no analyst ratings), capped at the cadence's own TTL. Long enough that
+#: an empty-by-nature lookup does not hit the vendor on every call, short
+#: enough that an empty answer from a failed fetch heals within the hour
+#: instead of being served for the full 7/90/365-day TTL (the f0335 bug;
+#: batch review 13, br013). ``Cache.get_history_incremental`` uses the same cap
+#: for its empty-history marker.
+EMPTY_RESULT_TTL = timedelta(hours=1)
+
+
 def _is_empty_result(value: Any) -> bool:
-    """True for None and empty frames/containers (never cached by ``@cached``)."""
+    """True for None and empty frames/containers (``@cached`` stores an empty
+    one only for ``EMPTY_RESULT_TTL``; None is never stored)."""
     if value is None:
         return True
     empty = getattr(value, "empty", None)
@@ -664,11 +816,21 @@ def cached(
                 logger.debug("Cache miss: %s/%s (cadence=%s)", namespace, key, cadence.name)
 
             value = fn(*args, **kwargs)
+            if value is None:
+                # None is the failed-fetch signal: never stored, so the next
+                # call retries.
+                logger.info("Cache skip (None result): %s/%s", namespace, key)
+                return value
             if _is_empty_result(value):
-                # A None/empty result is usually a failed or not-yet-available
-                # fetch: caching it would serve "nothing" for the full TTL
-                # (90/365 days for the slow cadences).
-                logger.info("Cache skip (empty result): %s/%s", namespace, key)
+                # A genuinely empty answer is cached, but only briefly
+                # (negative cache): never for the cadence's full 7/90/365-day
+                # TTL, where an empty answer from a failed fetch would be
+                # served as a hit for days (f0335), and never not at all,
+                # which re-hit the vendor on every call (br013).
+                ttl = min(CADENCE_TTL[cadence], EMPTY_RESULT_TTL)
+                logger.info("Cache store (empty result, %s TTL): %s/%s", ttl, namespace, key)
+                store.set(namespace, key, value, cadence,
+                          expires_at=datetime.now(timezone.utc) + ttl)
                 return value
             store.set(namespace, key, value, cadence)
             return value

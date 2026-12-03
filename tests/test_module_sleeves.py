@@ -818,3 +818,23 @@ def test_deadline_passed_during_rate_wait_defers_the_order(paper_env):
     statuses = {r["status"] for s in report.sleeves for r in s["orders"]}
     assert statuses == {"deferred"}
     assert report.deferred >= 1
+
+
+# ---------------------------------------------------------------------------
+# sw111: missing macro data keeps the macro kill switch on for module orders
+# ---------------------------------------------------------------------------
+
+def test_missing_macro_data_keeps_the_macro_check_for_module_sleeves(paper_env, monkeypatch, tmp_path):
+    from dto_models import MacroEconomicDTO
+
+    monkeypatch.setattr(settings, "MACRO_REGIME_GATE_ENABLED", True, raising=False)
+    nan = float("nan")
+    unavailable = MacroEconomicDTO(yield_curve_10y_2y=nan, high_yield_oas=nan, inflation_rate=nan,
+                                   vix_value=nan, sahm_rule_indicator=nan, data_unavailable=True)
+    broker = _FakeBroker(QUOTES)
+    report = asyncio.run(ms.run_module_sleeves(
+        scores_payload=SCORES, macro_dto=unavailable, now=NOW, broker=broker,
+        market_open=lambda _n: True, output_dir=tmp_path, pacer=_Pacer(),
+        modules=["graham_value", "rsi_extremes"]))
+    assert report.skipped_risk_checks == ["hmm_regime"]
+    assert _held(broker) == {}  # every BUY refused by the macro kill switch

@@ -248,7 +248,9 @@ def test_l8_coverage_only_writes_the_market_value_table_with_isolated_caches(env
     text = table.read_text()
     assert text.splitlines()[0].startswith("year,rebalances,checked,mv_mismatch,mismatch_rate")
     assert "verdict," in text
-    assert sorted(p.name for p in iso.iterdir()) == ["bars.pkl", "facts.pkl", "l8_mv_by_year.csv", "mcaps.pkl"]
+    # bars.pkl may be absent: the fixture's bars end before 2018-06-30's last session, and main's lr030
+    # rule never writes a bars cache the bars do not reach. Every cache this run wrote is under iso.
+    assert {p.name for p in iso.iterdir()} - {"bars.pkl"} == {"facts.pkl", "l8_mv_by_year.csv", "mcaps.pkl"}
 
 
 def test_coverage_table_is_for_l8_coverage_only(env, capsys, tmp_path):  # noqa: F811

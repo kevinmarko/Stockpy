@@ -77,3 +77,17 @@ def test_finbert_scores_are_still_cached(tmp_path, monkeypatch):
     nc.score_headlines([HEADLINE], pipeline=p)
     nc.score_headlines([HEADLINE], pipeline=p)
     assert len(calls) == 1
+
+
+def test_lexicon_pass_never_reads_a_cached_finbert_row(tmp_path, monkeypatch):
+    """Batch review 13 (br004): after a FinBERT run cached a headline, a
+    lexicon pass (pipeline=None: FINBERT_ENABLED off or transformers not
+    loading) must score it with the lexicon, not serve the FinBERT row."""
+    _store(tmp_path, monkeypatch)
+    calls = []
+    finbert = nc.score_headlines([HEADLINE], pipeline=_pipeline(0.99, calls))
+    assert calls and finbert[0]["positive"] == pytest.approx(0.99)
+    lexicon_only = nc.score_headlines([HEADLINE], pipeline=None, use_cache=False)
+    out = nc.score_headlines([HEADLINE], pipeline=None)
+    assert out == lexicon_only
+    assert out[0]["positive"] != pytest.approx(0.99)

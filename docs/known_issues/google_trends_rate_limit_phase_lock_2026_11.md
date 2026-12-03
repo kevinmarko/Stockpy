@@ -139,9 +139,12 @@ current series. That is honest, but each attempt still spends Google requests.
 
 **Options** (operator decision, 2026-11-30):
 
-- **A. Incremental refresh (chosen; being planned).** Download only the newest 90-day window on a
-  routine refresh and splice it onto the stored series, with a full 6-window re-download on a slower
-  schedule. Plan: [`.claude/google_trends_incremental_refresh_implementation_plan.md`](../../.claude/google_trends_incremental_refresh_implementation_plan.md).
+- **A. Incremental refresh (chosen; built 2026-12, off by default).** A routine refresh downloads only
+  the newest 90-day window and splices it onto the stored series; a full 6-window download runs per
+  term every 7–14 days (staggered). The operator turns it on with
+  `GOOGLE_TRENDS_INCREMENTAL_REFRESH_ENABLED=true` and a daemon restart. Plan:
+  [`.claude/google_trends_incremental_refresh_implementation_plan.md`](../../.claude/google_trends_incremental_refresh_implementation_plan.md);
+  walkthrough: [`.claude/google_trends_incremental_refresh_walkthrough.md`](../../.claude/google_trends_incremental_refresh_walkthrough.md).
 - **B. Stopgap setting.** `GOOGLE_TRENDS_REFRESH_INTERVAL_HOURS=72` matches the schedule to today's
   capacity and moves the staleness limit to 144 h.
 - **C. Trim the Trends universe.** Leave out terms that never complete.
@@ -165,3 +168,23 @@ current series. That is honest, but each attempt still spends Google requests.
   `test_is_rate_limited_reason`.
 - `tests/test_production_steps_google_trends.py::test_stale_series_yields_nan_not_its_old_value`
   (fresh, exactly-at-limit and just-over-limit stamps) and `test_unknown_age_yields_nan`.
+
+## Addendum 2026-12-01: weekly cadence, spread evenly
+
+Live evidence: about 233 tracked terms, 43-97 download batches a day, Google answering 429 every cycle with
+the cooldown opening each time. The operator asked for each term about once a week, spread over the week.
+
+- `GOOGLE_TRENDS_REFRESH_INTERVAL_HOURS` default 24 -> 168. Staleness (`2 x interval`) is now 14 days.
+- `_google_trends_due_terms` takes `hourly_cap` / `started_last_hour`: at most
+  `ceil(universe / interval_hours) + 1` terms start in a rolling hour (3 an hour for 233 terms on 168 h),
+  `started_last_hour` counted from `trends_download_batches` (`TrendsStore.count_batches_since`), so a restart
+  keeps the pacing. The cap also bounds rate-limited terms: they stay due at once and still go first, but no
+  longer retry in a burst. `GOOGLE_TRENDS_MAX_TERMS_PER_PASS` stays an upper bound; interval 0 is uncapped.
+  If the hourly count cannot be read the pass is skipped (fail closed).
+- `maybe_refresh_google_trends` runs once per timer wake, i.e. once per orchestrator cycle (hourly by default;
+  also while a long cycle is in flight), so the hourly cap is also about the per-pass count.
+- `GOOGLE_TRENDS_FULL_REFRESH_DAYS` stays 14: with a 7-day interval a term's full-download period (7-14 days)
+  is not shorter than the interval, so the incremental path (when enabled; the flag is still off) refreshes
+  incrementally between full downloads. Never set it below the interval in days.
+- Tests: `tests/test_spread_refresh_trends_weekly.py`.
+

@@ -1386,10 +1386,15 @@ class TestFmpOnlyDispatchers:
         assert result == []
 
     def test_headlines_fmp_enabled_returns_normalized_items(self):
+        # Published inside the 7-day window: the FMP news store (FMP PR 3)
+        # serves only [window start, now], as FMP's own from/to window would.
+        from data.fmp_client import NEWS_TZ
+
+        recent = (datetime.now(timezone.utc) - timedelta(days=1)).astimezone(NEWS_TZ)
         fmp_articles = [
             {
                 "title": "FMP: Apple beats and raises guidance",
-                "publishedDate": "2026-08-01 09:30:00",
+                "publishedDate": recent.strftime("%Y-%m-%d %H:%M:%S"),
                 "url": "https://example.com/aapl-1",
                 "site": "example.com",
                 "text": "Apple posted strong quarterly results.",

@@ -119,6 +119,9 @@ def test_a_pass_freezes_coverage_then_the_read_then_the_window_and_guards(sched)
         assert (out / f"{ls.file_name(st)}_backtest.json").exists()
         assert (out / "l9_windows" / f"{ls.file_name(st)}.json").exists()
         assert (out / f"{ls.file_name(st)}_note.md").exists()
+    # br018: L4's note is written but no L9 window is built for it (its guard B never reads one).
+    assert (out / f"{ls.file_name('l4')}_note.md").exists()
+    assert not (out / "l9_windows" / f"{ls.file_name('l4')}.json").exists()
     # L1 has no coverage pass; the others froze theirs first, ending on the pinned end.
     assert not (out / "l1_momentum_coverage.json").exists()
     cov = json.loads((out / "l5_short_term_reversal_coverage.json").read_text())
@@ -140,7 +143,7 @@ def test_a_pass_freezes_coverage_then_the_read_then_the_window_and_guards(sched)
     # The guard log: each group's "frozen" line is written when its read
     # freezes (it fixes the read date), then one line once L9's window exists.
     lines = [json.loads(x) for x in (out / ls.LOG_FILE).read_text().splitlines()]
-    groups = ("l1", "l3", "l5", "l6", "l7", "l8")
+    groups = ("l1", "l3", "l5", "l6", "l7", "l8", "l4")
     expect = [t for st in groups for t in (f"{ls.file_name(st)} frozen", f"{ls.file_name(st)} lottery window")]
     assert [x["trigger"] for x in lines] == expect + ["l9_random_lottery frozen"]
     g5 = lines[-1]["guards"]["groups"]["l5_short_term_reversal"]
@@ -152,10 +155,11 @@ def test_a_pass_freezes_coverage_then_the_read_then_the_window_and_guards(sched)
     assert "Lab L5: coverage frozen" in titles and "Lab L5: read frozen" in titles and "Lab L5: guards" in titles
 
 
-def test_a_failed_l9_window_neither_blocks_nor_moves_a_groups_read_date(sched, tmp_path):
-    # Lab plan PR 4 (coordinator's audit item): the read date
-    # (lab_eligibility.read_date: the first "<group> frozen" guard-log line) is
-    # written when the read freezes, before and independent of L9's window.
+def test_a_failed_l9_window_neither_blocks_nor_moves_a_groups_read_date(sched):
+    """lr031: the read date (lab_eligibility.read_date: the first "<group>
+    frozen" guard-log line) is written when the read freezes, before and
+    independent of L9's window. Before the fix a failed window held the line
+    back to a later pass, which could move a group's start by a month."""
     from execution import lab_eligibility as le
 
     class WindowFails(FakeRunner):
@@ -169,20 +173,21 @@ def test_a_failed_l9_window_neither_blocks_nor_moves_a_groups_read_date(sched, t
     runner = WindowFails(sched["out"])
     events = sched["make"](runner=runner).run_pass()
     out = sched["out"]
-    for st in ("l7", "l8"):
+    for st in ("l1", "l5", "l7", "l8"):
         assert lab_guards.frozen_path(out, ls.file_name(st)).exists()
         assert not (out / "lab_studies" / "l9_windows" / f"{ls.file_name(st)}.json").exists()
         assert le.read_date(out, ls.file_name(st)) == (date(2026, 11, 30), le.GUARDS_LOG)
-    assert "error" in _kinds(events, "l7")
+    assert "error" in _kinds(events, "l1") and "error" in _kinds(events, "l7")
     # A later pass whose window succeeds does not move the date, and adds the guard line once.
     later = NOW + timedelta(days=3)
     sched["make"](now_utc=later).run_pass()
-    for st in ("l7", "l8"):
+    for st in ("l1", "l5", "l7", "l8"):
         assert le.read_date(out, ls.file_name(st)) == (date(2026, 11, 30), le.GUARDS_LOG)
         assert (out / "lab_studies" / "l9_windows" / f"{ls.file_name(st)}.json").exists()
     triggers = [json.loads(x)["trigger"] for x in (out / "lab_studies" / ls.LOG_FILE).read_text().splitlines()]
-    assert triggers.count("l7_earnings_drift frozen") == 1
-    assert triggers.count("l7_earnings_drift lottery window") == 1
+    for name in ("l1_momentum", "l7_earnings_drift"):
+        assert triggers.count(f"{name} frozen") == 1
+        assert triggers.count(f"{name} lottery window") == 1
 
 
 def test_a_refused_freeze_logs_a_refusal_line_never_frozen_and_is_retried(sched):
@@ -354,6 +359,13 @@ def test_the_release_flag_is_an_operator_only_cli_option(sched):
         ls.build_parser().parse_args(["--release-pit-coverage", "l7"])
 
 
+def test_the_draft_note_is_dated_by_the_et_date():
+    """lr021: NOW is 2026-12-01 02:30 UTC, i.e. 2026-11-30 21:30 ET. The note
+    (read_date's fallback) carries the ET date, not the UTC one."""
+    text = ls.draft_note("l1", {"data": {}}, {}, Path("x.json"), NOW)
+    assert text.startswith("- 2026-11-30 (backtest read")
+
+
 def test_a_second_pass_reruns_and_pushes_nothing(sched, monkeypatch):
     # About the read stage only: a start of 2026-12-01 would legitimately let the sleeve stage decide
     # the groups (and push "sleeves decided") on this second pass, so keep the start out of reach.
@@ -390,6 +402,17 @@ def test_short_coverage_holds_the_read_pushes_once_and_release_lets_it_run(sched
     ls.release_short(sched["out"], "l5", NOW)
     sched["make"]().run_pass()
     assert (out / "l5_short_term_reversal_backtest.json").exists()
+
+
+def test_l4_coverage_messages_do_not_claim_a_500_name_universe(sched):
+    """L4 trades its ten ETFs: its "short" count is months with an ETF data gap."""
+    sched["runner"].short = 3
+    ev = sched["make"]().run_pass()
+    held = {e.study: e.detail for e in ev if e.kind == "held"}
+    frozen = {e.study: e.detail for e in ev if e.kind == "coverage_frozen"}
+    assert "500-name" in held["l5"] and "short of 500" in frozen["l5"]      # stock groups unchanged
+    assert "500" not in held["l4"] and "ten ETFs" in held["l4"]
+    assert "500" not in frozen["l4"] and "ETF data gap" in frozen["l4"]
 
 
 def test_cooling_days_delay_the_read_not_the_coverage(sched):
@@ -502,6 +525,38 @@ def test_real_runner_end_to_end_for_l5(tmp_path):
     assert b["measurable"], b
 
 
+def test_l4_writes_its_guard_line_and_note_without_an_l9_window_run(sched):
+    """br018 (batch review 16): L4's guard B is its own random-rule block, never
+    L9's window, so its note is written without the L9 window run. Every other
+    group still needs the window."""
+    class WindowFails(FakeRunner):
+        def __call__(self, argv):
+            if _flag(argv, "--lottery-window-for"):
+                self.calls.append(list(argv))
+                print("boom")
+                return 1
+            return super().__call__(argv)
+
+    runner = WindowFails(sched["out"])
+    events = sched["make"](runner=runner).run_pass()
+    out = sched["out"]
+    l4 = ls.file_name("l4")
+    assert lab_guards.frozen_path(out, l4).exists()
+    assert sched["make"]().note_path("l4").exists()
+    assert not (out / "lab_studies" / "l9_windows" / f"{l4}.json").exists()
+    window_groups = [_flag(c, "--lottery-window-for") for c in runner.calls if "--lottery-window-for" in c]
+    assert l4 not in window_groups and window_groups        # the other groups still ask for it
+    for st in ("l1", "l5"):                                 # unchanged: no window, no note
+        assert not sched["make"]().note_path(st).exists()
+    assert [e for e in events if e.study == "l4" and e.kind == "guards"]
+
+
+def test_l4_dry_run_writes_no_note(sched):
+    s = sched["make"](dry_run=True)
+    s.finish_group("l4")
+    assert not s.note_path("l4").exists()
+
+
 def test_a_missing_l9_coverage_holds_every_group_read(sched):
     sched["runner"].fail = {"l9"}
     ev = sched["make"]().run_pass()
@@ -557,3 +612,94 @@ def test_window_runs_and_the_l9_read_get_the_right_flags(sched):
     sched["make"]().run_pass()
     window_runs = [c for c in sched["runner"].calls if "--lottery-window-for" in c]
     assert window_runs and all("--freeze" not in c for c in window_runs)
+
+
+# -- the last-pass record (testing health strip) ---------------------------
+
+def _record(out):
+    return json.loads((out / "lab_studies" / ls.LAST_PASS_FILE).read_text(encoding="utf-8"))
+
+
+def test_main_writes_the_last_pass_record_with_exit_code_and_events(sched, tmp_path):
+    sched["runner"].fail = {"l3"}
+    code = ls.main(["--output-dir", str(sched["out"]), "--cache-dir", str(tmp_path / "c")],
+                   runner=sched["runner"], notifier=lambda *a: None, now_utc=NOW,
+                   candidates_reader=lambda: ["AAA"])
+    rec = _record(sched["out"])
+    assert code == 1 and rec["exit_code"] == 1
+    assert set(rec) == {"started_at", "finished_at", "exit_code", "events"}
+    assert rec["started_at"] <= rec["finished_at"]
+    assert any(e["study"] == "l3" and e["kind"] == "error" for e in rec["events"])
+    assert all(set(e) == {"study", "kind", "detail", "path"} for e in rec["events"])
+    # atomic: no temp file is left beside it
+    assert not [p for p in (sched["out"] / "lab_studies").iterdir() if p.name.endswith(".tmp")]
+
+
+def test_a_clean_pass_records_its_exit_code(sched, tmp_path):
+    code = ls.main(["--output-dir", str(sched["out"]), "--cache-dir", str(tmp_path / "c")],
+                   runner=sched["runner"], notifier=lambda *a: None, now_utc=NOW,
+                   candidates_reader=lambda: ["AAA"])
+    assert _record(sched["out"])["exit_code"] == code
+
+
+def test_the_record_is_replaced_atomically(sched, monkeypatch):
+    seen = []
+    real_replace = ls.os.replace
+
+    def spy(src, dst):
+        seen.append((Path(src).name, Path(dst).name))
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(ls.os, "replace", spy)
+    ls.write_last_pass(sched["out"], started_at=NOW, finished_at=NOW, exit_code=0,
+                       events=[ls.Event("l5", "waiting", "w", push=False)])
+    assert seen and seen[-1][1] == ls.LAST_PASS_FILE and seen[-1][0].endswith(".tmp")
+    assert _record(sched["out"])["events"] == [{"study": "l5", "kind": "waiting", "detail": "w", "path": None}]
+
+
+def test_a_failed_record_write_never_fails_the_pass(sched, monkeypatch):
+    def boom(*a, **k):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(ls.os, "replace", boom)
+    assert ls.write_last_pass(sched["out"], started_at=NOW, finished_at=NOW, exit_code=0, events=[]) is None
+    assert not (sched["out"] / "lab_studies" / ls.LAST_PASS_FILE).exists()
+    assert not [p for p in (sched["out"] / "lab_studies").iterdir() if p.name.endswith(".tmp")]
+
+
+def test_no_record_on_dry_run(sched, tmp_path):
+    ls.main(["--output-dir", str(sched["out"]), "--cache-dir", str(tmp_path / "c"), "--dry-run"],
+            runner=sched["runner"], notifier=lambda *a: None, now_utc=NOW, candidates_reader=lambda: ["AAA"])
+    assert not (sched["out"] / "lab_studies" / ls.LAST_PASS_FILE).exists()
+
+
+def test_no_record_on_release_short(sched):
+    ls.main(["--output-dir", str(sched["out"]), "--release-short", "l5"], now_utc=NOW)
+    assert (sched["out"] / "lab_studies" / ls.RELEASES_FILE).exists()
+    assert not (sched["out"] / "lab_studies" / ls.LAST_PASS_FILE).exists()
+
+
+def test_no_record_when_the_lock_is_held(sched, tmp_path):
+    import fcntl
+
+    out = sched["out"]
+    (out / "lab_studies").mkdir(parents=True)
+    with open(out / "lab_studies" / ".lab_scheduler.lock", "w") as fh:
+        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        ls.main(["--output-dir", str(out), "--cache-dir", str(tmp_path / "c")],
+                runner=sched["runner"], notifier=lambda *a: None, now_utc=NOW)
+    assert not (out / "lab_studies" / ls.LAST_PASS_FILE).exists()
+
+
+def test_a_pass_that_raises_still_records_an_error(sched, tmp_path, monkeypatch):
+    def boom(self):
+        raise RuntimeError("disk gone")
+
+    monkeypatch.setattr(ls.Scheduler, "run_pass", boom)
+    with pytest.raises(RuntimeError):
+        ls.main(["--output-dir", str(sched["out"]), "--cache-dir", str(tmp_path / "c")],
+                runner=sched["runner"], notifier=lambda *a: None, now_utc=NOW)
+    rec = _record(sched["out"])
+    assert rec["exit_code"] == 1
+    assert rec["events"][-1] == {"study": "scheduler", "kind": "error", "detail": "RuntimeError: disk gone",
+                                 "path": None}

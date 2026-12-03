@@ -2214,6 +2214,31 @@ class TestExitRulesAdoption:
         assert res.status == "refused" and "B and C combined was not tested" in res.reason
         assert store_flags() == {}
 
+    @pytest.mark.parametrize("arm", ["B", "C"])
+    def test_baseline_rechecked_on_the_fresh_view_after_the_slot(self, monkeypatch, s5_live, alerts, arm):
+        """Batch review 13 (br017): an overlapping run applied S2 (ATR 2.5 ->
+        3.5) after this run decided S5 on its stale settings (still 2.5). The
+        post-claim fresh view sees 3.5 != k_act: refused baseline_changed,
+        the S5 key is never written (no trailing stop at an unmeasured
+        multiple)."""
+        st = _s5(k_act=2.5)
+        _settle_s2_s3()
+        freeze_s5(st, arm)
+        real_view = rsp._fresh_view
+        moved = {"done": False}
+
+        def view_after_s2_applied(*a, **k):
+            if not moved["done"]:
+                moved["done"] = True
+                other_process_store(**{ATR: 3.5})
+            return real_view(*a, **k)
+
+        monkeypatch.setattr(rsp, "_fresh_view", view_after_s2_applied)
+        res = rsp.run_study(st)
+        assert res.status == "refused" and res.reason.startswith("baseline_changed:"), res.reason
+        assert ATR in res.reason and not res.wrote
+        assert store_flags() == {ATR: 3.5}  # only the other run's write; no S5 key
+
     def test_baseline_refuses_without_k_act(self, s5_live):
         st = dataclasses.replace(_s5(), activation_controls={})
         why = rsp._baseline_reason(st, rsp.Change(TRAIL, True, False), settings)

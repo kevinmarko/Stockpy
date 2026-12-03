@@ -187,17 +187,27 @@ def compute_cpcv_metrics(panel: TrainingPanel) -> dict:
     Returns metrics as ``None`` (honest) when the panel is too small to yield
     any CPCV path.
 
+    Purging uses the REAL label end on every path (audit w011, 2026-11-30).
+    Each row's target is a ``horizon_days`` (21) trading-day forward-return
+    rank sampled every ``step_days`` (5), so a training date up to ~4 sampled
+    dates before a test block carries test-period returns in its label. CPCV
+    must purge those rows, which it can only do from ``panel.t1`` (the
+    forward-window end ``ml/training_data.py`` computes). Until 2026-11-30
+    the default flatten path passed ``t1=None``, and the splitter's
+    synthesized "next row" default on a repeated-date index purged almost
+    nothing, so ``lgbm_ranker``'s registry DSR/PBO rested on leaky folds.
+
     ``settings.LGBM_RANKER_NATIVE_MULTIINDEX_CV_ENABLED`` (default ``False``)
-    gates a second, opt-in path (PR #648 / #650): instead of flattening the
-    panel to a date-only index before ``CombinatorialPurgedCV.split()`` --
-    which discards ``panel.t1`` (the real per-event forward-window end
-    timestamp ``ml/training_data.py`` already computed) in favour of the
-    splitter's own synthesized "next row" default -- the (date, ticker)
-    MultiIndex panel and its real ``t1`` are handed to the splitter directly,
-    and threaded into each fold's inner ``ranker.train(..., t1=...,
-    use_native_multiindex_cv=True)`` call too. Flag OFF reproduces today's
-    exact flatten-path behavior byte-for-byte (t1 stays discarded, exactly as
-    before this flag existed).
+    now only picks the index representation, not whether purging happens:
+
+    * flag ON (PR #648 / #650): the (date, ticker) MultiIndex panel and its
+      per-row ``t1`` go to the splitter directly, and each fold's inner
+      ``ranker.train(..., t1=..., use_native_multiindex_cv=True)``;
+    * flag OFF: the panel is flattened to a date-only index and ``t1`` is the
+      DATE-level label end, the latest forward-window end of any row on that
+      date (over-purging only drops training rows; under-purging leaks). The
+      inner ``ranker.train(..., t1=..., use_native_multiindex_cv=False)``
+      purges on the same date-level ``t1``.
     """
     empty = {"dsr": None, "pbo": None, "mean_oos_sharpe": None, "mean_oos_max_dd": None}
     if panel.X.empty or panel.n_dates < 6:
@@ -222,17 +232,26 @@ def compute_cpcv_metrics(panel: TrainingPanel) -> dict:
         y_for_cv = y.reindex(X_for_cv.index)
         t1_for_cv = panel.t1.reindex(X_for_cv.index)
     else:
-        # Flatten path (default / legacy): relabel the (date, ticker)
-        # MultiIndex panel to a date-only index the CV splitter understands --
-        # exactly as before this flag existed. t1 is never threaded on this
-        # path; CombinatorialPurgedCV synthesizes its own default.
+        # Flatten path (default): relabel the (date, ticker) MultiIndex panel
+        # to a date-only index the CV splitter understands. CPCV's contiguous
+        # blocks assume chronological row order, so a panel that is not
+        # date-sorted is sorted first (stable, rows within a date keep their
+        # order; the shared builder already emits date order).
+        if not X.index.get_level_values(0).is_monotonic_increasing:
+            X = X.sort_index(level=0, sort_remaining=False, kind="mergesort")
+            y = y.reindex(X.index)
         date_index = X.index.get_level_values(0)
         ticker_index = X.index.get_level_values(1)
         X_for_cv = X.set_axis(date_index)
         y_for_cv = pd.Series(y.values, index=date_index)
         # Keep ticker labels available for grouping inside strategy_fn.
         X_for_cv = X_for_cv.assign(_ticker=ticker_index.values)
-        t1_for_cv = None
+        # Date-level label end (audit w011): the latest forward-window end of
+        # any row on the date, so every row of a date purges as far as its
+        # longest label reaches. Never the splitter's synthesized "next row"
+        # default, which on this repeated-date index purged almost nothing.
+        t1_for_cv = _date_level_t1(panel.t1, date_index)
+        t1_by_date = t1_for_cv.groupby(level=0).max()
 
     # Multiple candidate hyper-parameter configs per fold so DSR/PBO actually
     # measure SELECTION BIAS (with a single candidate, n_trials=1 and DSR
@@ -262,17 +281,22 @@ def compute_cpcv_metrics(panel: TrainingPanel) -> dict:
             else:
                 X_tr_mi = _restore_multiindex(X_tr, feat_cols)
                 y_tr_al = pd.Series(y_tr.values, index=X_tr_mi.index)
-                t1_tr = None
+                # The same date-level label end the outer split purged on,
+                # so the inner early-stopping sub-CV purges too.
+                t1_tr = pd.Series(
+                    t1_by_date.reindex(X_tr_mi.index.get_level_values(0)).to_numpy(),
+                    index=X_tr_mi.index,
+                )
 
             trials = []
             for params in _CANDIDATE_PARAMS:
                 ranker = LGBMCrossSectionalRanker(
                     params=params, purged_kfold_splits=3, embargo_pct=0.0,
                 )
-                if use_native_multiindex_cv:
-                    ranker.train(X_tr_mi, y_tr_al, t1=t1_tr, use_native_multiindex_cv=True)
-                else:
-                    ranker.train(X_tr_mi, y_tr_al)
+                ranker.train(
+                    X_tr_mi, y_tr_al, t1=t1_tr,
+                    use_native_multiindex_cv=use_native_multiindex_cv,
+                )
                 if ranker._model is None:
                     continue
                 train_ret = _long_short_returns(ranker, X_tr, y_tr, feat_cols)
@@ -325,6 +349,19 @@ def compute_cpcv_metrics(panel: TrainingPanel) -> dict:
         # (scripts/refresh_validations.py::_build_lgbm_ranker_adapter).
         "mean_oos_max_dd": None,
     }
+
+
+def _date_level_t1(t1: pd.Series, date_index: pd.Index) -> pd.Series:
+    """Label end per DATE, aligned row-for-row to a flattened ``date_index``.
+
+    ``t1`` is the per-(date, ticker) forward-window end (MultiIndex, level 0 =
+    date). Each date takes the LATEST end of any of its rows; a date whose
+    rows all lack an end stays NaT, which ``CombinatorialPurgedCV`` treats as
+    running to the last observable time (always purged). Repeated labels are
+    kept, so the result lines up positionally with the flattened panel.
+    """
+    by_date = pd.to_datetime(t1).groupby(level=0).max()
+    return pd.Series(by_date.reindex(pd.Index(date_index)).to_numpy(), index=date_index)
 
 
 def _restore_multiindex(X_flat: pd.DataFrame, feat_cols: list[str]) -> pd.DataFrame:
@@ -458,6 +495,82 @@ class _SyntheticDataEngine:
         return out
 
 
+_SYNTHETIC_SHARED_WRITE_REFUSAL = (
+    "run_training() refuses to write a model trained on SYNTHETIC data into "
+    "the shared model dir/registry (offline run, injected MockDataEngine, or "
+    "the synthetic fallback when the live DataEngine is unavailable), even "
+    "with confirm_shared_write=True. Pass isolated save_path=... and "
+    "registry_path=..., or train on real data."
+)
+
+
+#: Bars per ticker the live panel reads: the same 504 trading days
+#: ``DataEngine.fetch_technical_raw`` returned (FMP PR 4 keeps the sample).
+_STORE_BARS_PER_TICKER = 504
+
+
+class _StoreBarsDataEngine:
+    """Live price source for the training panel (FMP PR 4): one admitted FMP
+    bar store job (``data.eod_bar_store.load_frames``, dividend-adjusted per
+    ``settings.FMP_BARS_ADJUSTMENT``, OHLCV) tops the store up with only the
+    bars it lacks, then each ticker's last ``_STORE_BARS_PER_TICKER`` final
+    bars are read offline. Replaces ``DataEngine.fetch_technical_raw``, which
+    downloaded ~2 years per ticker from FMP on every run with no admission.
+
+    Raises ``NotAdmitted`` when the job was refused before any request,
+    ``PartialAdmission`` on a budget-truncated prefix and
+    ``eod_bar_store.JobStopped`` when the admitted job stopped part-way (an
+    outage: the tickers after the stop were never asked): nothing is trained
+    on a partial real panel. A ticker that failed on its own (FMP has no
+    such symbol, a malformed answer) is absent (logged).
+    """
+
+    def __init__(self, *, force: bool = False) -> None:
+        self.force = bool(force)
+
+    def fetch_technical_raw(self, tickers: list) -> dict:
+        import math
+        from datetime import timedelta
+
+        from data import eod_bar_store
+        from data.fmp_usage import NotAdmitted
+        from settings import settings as _settings
+
+        syms = [str(t).upper() for t in dict.fromkeys(tickers)]
+        if not syms:
+            return {}
+        variant = str(getattr(_settings, "FMP_BARS_ADJUSTMENT", "dividend-adjusted") or "dividend-adjusted")
+        end = datetime.now(timezone.utc).date()
+        start = end - timedelta(days=int(math.ceil(_STORE_BARS_PER_TICKER * 1.45)))
+        res = eod_bar_store.load_frames(
+            "train_lgbm", syms, variant, start.isoformat(), end.isoformat(), need_ohlc=True,
+            force=self.force, echo=lambda line: print(line, file=sys.stderr),
+        )
+        if res.job is not None and res.job.refused:
+            raise NotAdmitted(res.job)
+        if res.job is not None and not res.job.complete:
+            raise eod_bar_store.PartialAdmission(res.job)
+        stop = eod_bar_store.job_stop_cause(res.unavailable)
+        if stop is not None:
+            raise eod_bar_store.JobStopped(stop, res.unavailable)
+        if res.unavailable:
+            logger.warning("FMP bar store could not serve %d ticker(s) (per-ticker failures, dropped): %s",
+                           len(res.unavailable), res.unavailable)
+        return {s: f.tail(_STORE_BARS_PER_TICKER) for s, f in res.frames.items() if not f.empty}
+
+
+def _is_synthetic_engine(engine) -> bool:
+    """True for this module's offline random-walk engine or any engine
+    ``data_engine.is_synthetic_provider`` classifies as synthetic."""
+    if isinstance(engine, _SyntheticDataEngine):
+        return True
+    try:
+        from data_engine import is_synthetic_provider
+    except Exception:  # noqa: BLE001 - an import failure cannot prove synthetic
+        return False
+    return bool(is_synthetic_provider(engine))
+
+
 def run_training(
     tickers: list[str],
     *,
@@ -467,8 +580,12 @@ def run_training(
     data_engine=None,
     historical_store=None,
     confirm_shared_write: bool = False,
+    force_admission: bool = False,
 ) -> dict:
     """End-to-end: build panel, train, CPCV-validate, persist, update registry.
+
+    ``force_admission`` runs the live path's FMP bar store job outside bulk
+    hours (CLI ``--force``; FMP PR 4).
 
     Returns a summary dict: {dsr, pbo, n_train, deployable, model_path}.
     An explicit ``data_engine`` (any object with ``fetch_technical_raw``) can be
@@ -508,7 +625,18 @@ def run_training(
     (isolated ``tmp_path`` locations) and is unaffected by this guard.
     Raises ``ValueError`` — before any network/training work starts — when
     the guard trips, rather than silently proceeding.
+
+    Synthetic-data guard (audit w137, 2026-11-30): a run on synthetic data
+    (``offline=True``, an injected ``MockDataEngine``, or the synthetic
+    engine this function falls back to when the live one is unavailable)
+    never writes into the shared model dir/registry, even with
+    ``confirm_shared_write=True`` -- CLAUDE.md's synthetic-data gate. It
+    raises ``ValueError`` unless both ``save_path`` and ``registry_path`` are
+    explicit; for ``offline=True`` before any work, for the live fallback
+    once the fallback happens (still before training).
     """
+    if offline and (save_path is None or registry_path is None):
+        raise ValueError(_SYNTHETIC_SHARED_WRITE_REFUSAL)
     if (save_path is None or registry_path is None) and not confirm_shared_write:
         raise ValueError(
             "run_training() called with save_path and/or registry_path left "
@@ -530,13 +658,12 @@ def run_training(
         de = _SyntheticDataEngine()
     else:
         try:
-            from data_engine import DataEngine
-            from settings import settings as _settings
-            # Read via the `settings` singleton, not os.environ —
-            # pydantic-settings loads .env into Settings only, never into the
-            # real process environment.
-            fred_key = _settings.FRED_API_KEY
-            de = DataEngine(fred_api_key=fred_key) if fred_key else DataEngine()
+            # FMP PR 4: the live bars come from the FMP bar store through an
+            # admitted job (only the missing bars are fetched; the rest is an
+            # offline read), not a ~2-year FMP download per ticker per run
+            # through DataEngine.fetch_technical_raw. A refusal raises
+            # NotAdmitted (CLI exit 75); nothing falls back to synthetic.
+            de = _StoreBarsDataEngine(force=force_admission)
         except Exception as exc:
             # No FRED key / live engine unavailable: fall back to the synthetic
             # engine (distinct per-ticker paths → honest, non-degenerate metrics),
@@ -544,6 +671,9 @@ def run_training(
             # degenerate all-tied cross-section).
             logger.error("Live DataEngine unavailable (%s) — using synthetic engine.", exc)
             de = _SyntheticDataEngine()
+
+    if _is_synthetic_engine(de) and (save_path is None or registry_path is None):
+        raise ValueError(_SYNTHETIC_SHARED_WRITE_REFUSAL)
 
     # 2. Panel
     # historical_store: explicit caller value wins; otherwise offline runs
@@ -627,6 +757,9 @@ def _parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     p.add_argument("--registry-path", type=str, default=None,
                    help="Override registry.yaml path (for tests).")
     p.add_argument("--log-level", type=str, default="INFO")
+    p.add_argument("--force", action="store_true",
+                   help="Run the FMP bar store's admitted job outside bulk hours "
+                        "(20:00-04:00 ET weekdays).")
     return p.parse_args(argv)
 
 
@@ -638,17 +771,32 @@ def main(argv: Optional[list[str]] = None) -> int:
     )
     tickers = [t.strip().upper() for t in args.tickers.split(",") if t.strip()]
 
-    summary = run_training(
-        tickers,
-        offline=args.offline,
-        save_path=Path(args.save_path) if args.save_path else None,
-        registry_path=Path(args.registry_path) if args.registry_path else None,
-        # This CLI's entire purpose is a genuine, intentional training run --
-        # confirm_shared_write=True is the deliberate opt-in run_training()
-        # requires whenever --save-path/--registry-path are left unset (see
-        # run_training()'s own docstring for why this guard exists).
-        confirm_shared_write=True,
-    )
+    from data import eod_bar_store
+    from data.fmp_usage import EXIT_NOT_ADMITTED, NotAdmitted
+
+    try:
+        summary = run_training(
+            tickers,
+            offline=args.offline,
+            save_path=Path(args.save_path) if args.save_path else None,
+            registry_path=Path(args.registry_path) if args.registry_path else None,
+            # This CLI's entire purpose is a genuine, intentional training run --
+            # confirm_shared_write=True is the deliberate opt-in run_training()
+            # requires whenever --save-path/--registry-path are left unset (see
+            # run_training()'s own docstring for why this guard exists).
+            confirm_shared_write=True,
+            force_admission=args.force,
+        )
+    except NotAdmitted as exc:
+        logger.error("FMP bar store job refused before any request (%s); nothing trained. "
+                     "Rerun after 20:00 ET or with --force.", exc)
+        return EXIT_NOT_ADMITTED
+    except eod_bar_store.PartialAdmission as exc:
+        logger.error("FMP bar store admitted only part of the tickers (%s); nothing trained.", exc)
+        return 1
+    except eod_bar_store.JobStopped as exc:
+        logger.error("%s; nothing trained. Rerun once FMP answers again.", exc)
+        return 1
 
     print("\n=== LGBM Ranker Training Summary ===")
     print(f"  DSR:            {summary['dsr']}")

@@ -160,11 +160,24 @@ def _fetch(endpoint: str, call: Callable[[], Any], now_fn: Callable[[], datetime
 # Legs
 # ---------------------------------------------------------------------------
 
+#: Newest ``/dividends`` rows the calendar asks for: the window's ex and
+#: payment dates are the latest few rows (two announced, plus a monthly payer's);
+#: a longer ``--days`` window widens it by one row per 25 days.
+_DIVIDENDS_RECENT_ROWS = 8
+_DIVIDENDS_MAX_LIMITED_ROWS = 40  # wider than this, ask for the full history
+
+
 def earnings_leg(symbol: str, today: date, end: date, *,
                  now_fn: Callable[[], datetime] = lambda: datetime.now(timezone.utc)) -> Dict[str, Any]:
     """Next FMP earnings date on/after ``today`` for ``symbol``."""
     source = f"fmp:/{_EP_EARNINGS}"
-    as_of, payload, err = _fetch(_EP_EARNINGS, lambda: fmp_client.earnings(symbol), now_fn)
+    # The shared, memoised read with the configured row limit (FMP PR 6): the
+    # same payload the pipeline's earnings feed and the news catalyst use, never
+    # a second uncached full-history download in one process.
+    from data.fmp_feeds_company import earnings_fetch_limit, earnings_payload
+
+    as_of, payload, err = _fetch(
+        _EP_EARNINGS, lambda: earnings_payload(symbol, limit=earnings_fetch_limit()), now_fn)
     if err is not None:
         return err
     if not isinstance(payload, list):
@@ -206,7 +219,26 @@ def dividends_leg(symbol: str, today: date, end: date, *,
                   now_fn: Callable[[], datetime] = lambda: datetime.now(timezone.utc)) -> Dict[str, Any]:
     """Ex-dividend and payment dates for ``symbol`` falling in ``[today, end]``."""
     source = f"fmp:/{_EP_DIVIDENDS}"
-    as_of, payload, err = _fetch(_EP_DIVIDENDS, lambda: fmp_client.dividends(symbol), now_fn)
+    # The window is [today, today + days] (the newest few rows): ask for 8, not
+    # the full history, unless FMP_DIVIDENDS_RECENT_LIMIT_ENABLED is off.
+    from data.fmp_recent_rows import newest_first
+    from settings import settings
+
+    limit: Optional[int] = None
+    if getattr(settings, "FMP_DIVIDENDS_RECENT_LIMIT_ENABLED", True):
+        limit = max(_DIVIDENDS_RECENT_ROWS, -(-(end - today).days // 25) + 4)
+        if limit >= _DIVIDENDS_MAX_LIMITED_ROWS:
+            limit = None
+
+    def _call() -> Any:
+        payload = fmp_client.dividends(symbol, limit=limit) if limit else fmp_client.dividends(symbol)
+        if limit and isinstance(payload, list) and len(payload) >= limit and newest_first(payload) is False:
+            logger.warning("catalyst_calendar: /dividends for %s with limit=%d is oldest-first; "
+                           "refetching the full history", symbol, limit)
+            payload = fmp_client.dividends(symbol)
+        return payload
+
+    as_of, payload, err = _fetch(_EP_DIVIDENDS, _call, now_fn)
     if err is not None:
         return err
     if not isinstance(payload, list):
@@ -258,8 +290,14 @@ def macro_leg(today: date, end: date, *, countries: Optional[Sequence[str]] = DE
     * otherwise ``ok`` with ``partial: false``.
     """
     source = f"fmp:/{_EP_ECON}"
+    # One wanted country is sent as FMP's own filter (default US): the
+    # unfiltered answer is ~368 KB larger per call. Several countries, or all,
+    # are fetched unfiltered and filtered below as before.
+    wanted_list = sorted({c.strip().upper() for c in countries if c.strip()}) if countries else []
+    country = wanted_list[0] if len(wanted_list) == 1 else None
     as_of, payload, err = _fetch(
-        _EP_ECON, lambda: fmp_client.economics_calendar(from_date=today.isoformat(), to_date=end.isoformat()), now_fn)
+        _EP_ECON, lambda: fmp_client.economics_calendar(
+            from_date=today.isoformat(), to_date=end.isoformat(), country=country), now_fn)
     if err is not None:
         return err
     if not isinstance(payload, list):
@@ -317,6 +355,11 @@ def macro_leg(today: date, end: date, *, countries: Optional[Sequence[str]] = DE
     unclassified.sort(key=lambda e: (e["date"], e["datetime_raw"], e["event"]))
     partial = bool(unclassified)
     notes = ["event times are FMP's raw strings; their timezone is not verified"]
+    if country is not None:
+        # FMP applied the country filter, so rows with no country may never
+        # come back: n_without_country is then a lower bound (CONSTRAINT #4).
+        notes.append(f"FMP filtered rows to country={country} server-side, so rows with no "
+                     "country may not have been returned; n_without_country is a lower bound")
     if partial:
         notes.insert(0, f"PARTIAL: {len(unclassified)} in-window row(s) could not be classified "
                         "(see 'unclassified'); the high-impact list may be incomplete, so no events "

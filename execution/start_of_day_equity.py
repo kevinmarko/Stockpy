@@ -13,6 +13,17 @@ closed for BUYs when it is missing.
   equity is never stored.
 * ``get(now)`` returns the saved value for ``now``'s ET session, or None
   (no value yet, a value from another session, or an unreadable file).
+* ``for_risk_gate(account, positions, now)`` is what the gate callers use
+  (2026-11-30, execution/unpriced_marks.py): it records the account's equity
+  when nothing is unpriced, or when the unpriced part is measurable, long and
+  within ``RISK_GATE_MAX_UNPRICED_EQUITY_FRACTION`` (it used to refuse on ANY
+  cost-basis mark, which left the daily loss check failing closed all day on
+  2026-11-30), and returns the saved value plus the above-cost gain of the
+  names that were unpriced when it was recorded and are priced now.
+
+The record also lists ``unpriced_symbols``: the names valued at cost when it
+was written (an additive field; a file written before 2026-11-30 reads as
+none, so it behaves exactly as before).
 
 The file is ``settings.OUTPUT_DIR / start_of_day_equity.json``, written
 atomically (temp file + ``os.replace``). It holds only the current session's
@@ -51,10 +62,12 @@ FILENAME = "start_of_day_equity.json"
 #: One file per paper ledger (2026-11-25): the paper-lab ledger
 #: (execution/paper_lab_ledger.py) has its own equity, so its daily loss
 #: limit must not read the main account's start-of-day value, or the reverse.
-#: "main" keeps the original file name.
+#: "main" keeps the original file name. The paper-sleeves ledger
+#: (execution/paper_sleeves_ledger.py, 2026-12-01) gets its own file too.
 LEDGER_FILENAMES = {
     "main": FILENAME,
     "lab": "start_of_day_equity_lab.json",
+    "sleeves": "start_of_day_equity_sleeves.json",
 }
 
 
@@ -90,11 +103,14 @@ def _positive_finite(value: Any) -> Optional[float]:
     return f if math.isfinite(f) and f > 0 else None
 
 
-def get(now: Optional[datetime] = None, *, output_dir: Optional[Any] = None,
-        ledger: str = "main") -> Optional[float]:
-    """The saved start-of-day equity for ``now``'s ET session on ``ledger``
-    ("main" or "lab"), else None. Never raises, except ValueError for an
-    unknown ledger (a programming error, not a data gap)."""
+def get_record(now: Optional[datetime] = None, *, output_dir: Optional[Any] = None,
+               ledger: str = "main") -> Optional[dict]:
+    """``{"equity": float, "unpriced_symbols": tuple[str, ...]}`` saved for
+    ``now``'s ET session on ``ledger``, else None. ``unpriced_symbols`` is
+    ``()`` for a file written before the field existed. An unreadable
+    ``unpriced_symbols`` makes the whole record unreadable (None: the gate
+    then fails closed for a BUY), never "none were unpriced". Never raises,
+    except ValueError for an unknown ledger (a programming error)."""
     _check_ledger(ledger)
     try:
         path = _path(output_dir, ledger)
@@ -103,10 +119,28 @@ def get(now: Optional[datetime] = None, *, output_dir: Optional[Any] = None,
         doc = json.loads(path.read_text(encoding="utf-8"))
         if not isinstance(doc, dict) or doc.get("session_date") != _session_key(_now(now)):
             return None
-        return _positive_finite(doc.get("equity"))
+        equity = _positive_finite(doc.get("equity"))
+        if equity is None:
+            return None
+        raw = doc.get("unpriced_symbols", [])
+        if raw is None:
+            raw = []
+        if not isinstance(raw, list) or not all(isinstance(x, str) for x in raw):
+            logger.warning("start_of_day_equity: unreadable unpriced_symbols %r; treated as missing.", raw)
+            return None
+        return {"equity": equity, "unpriced_symbols": tuple(x.upper().strip() for x in raw)}
     except Exception as exc:  # noqa: BLE001 -- unreadable = unknown, never a crash
         logger.warning("start_of_day_equity: could not read the saved value (%s); treated as missing.", exc)
         return None
+
+
+def get(now: Optional[datetime] = None, *, output_dir: Optional[Any] = None,
+        ledger: str = "main") -> Optional[float]:
+    """The saved start-of-day equity for ``now``'s ET session on ``ledger``
+    ("main" or "lab"), else None. Never raises, except ValueError for an
+    unknown ledger (a programming error, not a data gap)."""
+    rec = get_record(now, output_dir=output_dir, ledger=ledger)
+    return None if rec is None else rec["equity"]
 
 
 def record_if_new_session(
@@ -116,12 +150,15 @@ def record_if_new_session(
     synthetic: bool = False,
     output_dir: Optional[Any] = None,
     ledger: str = "main",
+    unpriced_symbols: Any = (),
 ) -> Optional[float]:
     """Save ``equity`` as this ET session's start-of-day equity if none is saved yet.
 
-    Returns the session's start-of-day equity after the call: the value
-    already saved, the one just saved, or None when there is none (equity
-    not finite/positive, a synthetic cycle, or a failed write). Never raises.
+    ``unpriced_symbols`` names the positions valued at cost in ``equity``
+    (saved with it; see ``for_risk_gate``). Returns the session's
+    start-of-day equity after the call: the value already saved, the one just
+    saved, or None when there is none (equity not finite/positive, a
+    synthetic cycle, or a failed write). Never raises.
     """
     now = _now(now)
     _check_ledger(ledger)  # ValueError for an unknown ledger, before any write
@@ -140,10 +177,12 @@ def record_if_new_session(
     try:
         from reporting.atomic_write import atomic_write_json
 
+        names = sorted({str(x).upper().strip() for x in (unpriced_symbols or ())})
         atomic_write_json(_path(output_dir, ledger), {
             "session_date": _session_key(now),
             "equity": value,
             "recorded_at": now.astimezone(timezone.utc).isoformat() if now.tzinfo else now.isoformat(),
+            "unpriced_symbols": names,
         })
     except Exception as exc:  # noqa: BLE001 -- a failed write leaves the value missing (gate fails closed)
         logger.warning("start_of_day_equity: could not save the start-of-day equity (%s).", exc)
@@ -151,3 +190,69 @@ def record_if_new_session(
     logger.info("start_of_day_equity: recorded %.2f for ET session %s (%s ledger).",
                 value, _session_key(now), ledger)
     return value
+
+
+def for_risk_gate(
+    account: Any,
+    positions: Any,
+    now: Optional[datetime] = None,
+    *,
+    record: bool = True,
+    synthetic: bool = False,
+    output_dir: Optional[Any] = None,
+    ledger: str = "main",
+    max_fraction: Optional[float] = None,
+) -> Optional[float]:
+    """The start-of-day equity a gate caller puts in ``RiskContext``.
+
+    ``positions`` is the WHOLE ledger's open positions (the same read as
+    ``account``). With ``record`` (and not ``synthetic``) the session's first
+    reading is saved when ``execution.unpriced_marks.sod_equity_to_record``
+    allows it: the reported equity when nothing is unpriced, or when the
+    unpriced part is measurable, long-only and at most ``max_fraction``
+    (default ``settings.RISK_GATE_MAX_UNPRICED_EQUITY_FRACTION``) of equity;
+    otherwise nothing is written and the saved value (if any) is only read,
+    as before. ``record=False`` only reads.
+
+    Returns the saved value plus ``unpriced_marks.repriced_gain``: the
+    above-cost unrealized gain of the names that were unpriced when it was
+    saved and are priced now (recorded at cost, so without this a gain they
+    made before the session could hide a loss made during it). None when
+    nothing is saved for the session, or that gain cannot be measured (the
+    daily loss check then fails closed for a BUY). A record without
+    ``unpriced_symbols`` (written before 2026-11-30) gets no adjustment.
+    Never raises, except ValueError for an unknown ledger.
+    """
+    _check_ledger(ledger)
+    now = _now(now)
+    try:
+        from execution import unpriced_marks
+
+        if max_fraction is None:
+            from settings import settings
+
+            max_fraction = getattr(settings, "RISK_GATE_MAX_UNPRICED_EQUITY_FRACTION", 0.0)
+        positions = list(positions or [])
+        if record and account is not None:
+            to_record = unpriced_marks.sod_equity_to_record(account, positions, max_fraction)
+            if to_record is not None:
+                exp = unpriced_marks.unpriced_exposure(account, positions)
+                record_if_new_session(
+                    to_record, now, synthetic=synthetic, output_dir=output_dir,
+                    ledger=ledger, unpriced_symbols=exp.symbols,
+                )
+        rec = get_record(now, output_dir=output_dir, ledger=ledger)
+        if rec is None:
+            return None
+        gain = unpriced_marks.repriced_gain(rec["unpriced_symbols"], positions)
+        if gain is None:
+            logger.warning(
+                "start_of_day_equity: the P&L of %s (unpriced at the start of the session) "
+                "cannot be read; no start-of-day equity this cycle (BUYs fail closed).",
+                list(rec["unpriced_symbols"]),
+            )
+            return None
+        return rec["equity"] + gain
+    except Exception as exc:  # noqa: BLE001 -- unknown = missing (the gate fails closed)
+        logger.warning("start_of_day_equity: for_risk_gate failed (%s); treated as missing.", exc)
+        return None

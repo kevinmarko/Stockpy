@@ -70,6 +70,13 @@ RESETTABLE: Tuple[ProcessCache, ...] = (
     # Per-ET-session stale-quote reject tally (paper broker telemetry): a test's
     # rejects would raise a later test's counts and stuck-exit list.
     ProcessCache("execution.stale_quote_rejects", "_REJECTS", "container", None),
+    # Paper-sleeves switch markers already seen (execution/paper_sleeves_ledger.py),
+    # keyed by the main DB URL: a test that records a marker on its temp main DB
+    # must not leave the guard "switched" for a later test on a reused path.
+    ProcessCache("execution.paper_sleeves_ledger", "_MARKERS_SEEN", "container", None),
+    # Its last good "no marker" reads (same key): a test's dormant read must not
+    # let a later test on a reused path skip its own marker read.
+    ProcessCache("execution.paper_sleeves_ledger", "_NO_MARKER_SEEN", "container", None),
     # GET /strategy/rule-studies and /strategy/entry-decisions TTL caches: keyed by
     # (today, output_dir) / (since), not by the DB or settings a test redirects.
     ProcessCache("pilots.rule_studies", "_cache", "container", None),
@@ -104,6 +111,47 @@ RESETTABLE: Tuple[ProcessCache, ...] = (
     # (symbol, ET date), not by the stubbed seams a test installs.
     ProcessCache("execution.paper_liquidity", "_CACHE", "container", None),
     ProcessCache("execution.paper_liquidity", "_KEY_LOCKS", "container", None),
+    # FMP-outage Yahoo fallback (2026-12-01): the 60 s per-symbol quote memo is
+    # keyed by symbol only (not the patched Yahoo seam), the per-cycle fetch
+    # counts by owner id, and the refusal tally by reason code.
+    ProcessCache("execution.fmp_paper_broker", "_YAHOO_OUTAGE_MEMO", "container", None),
+    ProcessCache("execution.fmp_paper_broker", "_YAHOO_OUTAGE_FETCHES", "container", None),
+    ProcessCache("execution.fmp_paper_broker", "_YAHOO_OUTAGE_REJECTS", "container", None),
+    # Unstored fallback bars frames (PR 1b, 2026-12-01), keyed by (symbol,
+    # lookback_days) only, not by the patched vendor seams or temp DB a test uses:
+    # a cached frame would be served to a later test's get_bars with no fetch.
+    ProcessCache("data.historical_store", "_FALLBACK_FRAME_CACHE", "container", None),
+    # FMP byte ledger process state (data/fmp_usage.py): the cached process
+    # label (a test may patch sys.argv), schema-ready ledger paths, the
+    # housekeeping clock, log-once latches and the CLI's daytime force.
+    ProcessCache("data.fmp_usage", "_PROC", "container", None),
+    # FMP beta per (symbol, ET date): the value comes from the bars a test fakes.
+    ProcessCache("data.market_data", "_BETA_DAY_CACHE", "container", None),
+    # FMP daily-bar store (data/eod_bar_store.py, PR 2b): the process store is
+    # rebuilt when the resolved path moves, but a test that installs its own
+    # EodBarStore (or a store whose path a later test reuses) must not leave it
+    # behind; the schema-ready set is keyed by path only.
+    ProcessCache("data.eod_bar_store", "_STORE", "attr", None),
+    ProcessCache("data.eod_bar_store", "_SCHEMA_READY", "container", None),
+    # FMP PR 4 (no re-downloads of stored history). Each is keyed by symbol /
+    # trade / ET date, not by the fake vendor or temp store a test installs:
+    # the closed-trade hourly fetch-failure latch, ...
+    ProcessCache("data.hold_window_bars", "_FETCH_FAILED", "container", None),
+    # ... the readonly bar store's per-symbol tail / whole-window cache, ...
+    ProcessCache("data.historical_store", "_READONLY_TAIL_CACHE", "container", None),
+    # ... the bar store's per-day daemon_read failure latch, and the dual
+    # momentum allocator's per-session provider fallback memo.
+    ProcessCache("data.eod_bar_store", "_DAEMON_READ_FAILED", "container", None),
+    ProcessCache("allocators.dual_momentum", "_PROVIDER_FALLBACK_CACHE", "container", None),
+    # Symbols whose FMP news batch walk hit the page ceiling today (FMP PR 5): a
+    # test's capped walk must not exclude the symbol from a later test's batch.
+    ProcessCache("data.fmp_news_store", "_BATCH_CAPPED_DAY", "container", None),
+    ProcessCache("data.fmp_news_store", "_BATCH_FOREIGN_DAY", "container", None),
+    # FMP PR 6: the per-(symbol, limit) /earnings payload memo (10 min) and its
+    # per-key locks: the key does not capture the fake FMP a test patches, so a
+    # memoised payload would be served to a later test with no fetch.
+    ProcessCache("data.fmp_feeds_company", "_EARNINGS_MEMO", "container", None),
+    ProcessCache("data.fmp_feeds_company", "_EARNINGS_MEMO_KEY_LOCKS", "container", None),
 )
 
 RESETTABLE_NAMES = frozenset(c.name for c in RESETTABLE)
@@ -233,6 +281,9 @@ _BENIGN_BY_REASON: Dict[str, Tuple[str, ...]] = {
         "data.historical_store:_SESSIONS_CACHE",
         "forecasting.forecast_tracker:_due_of_ts_str", "forecasting.forecast_tracker:_et_day_of_ts_str",
         "shared.research_diagnostics:_compute_locks",  # per-card-id lock registry: holds locks, never data
+        # per-(db path, variant, symbol) thread-lock registry: holds locks, never data
+        "data.eod_bar_store:_THREAD_LOCKS",
+        "data.fmp_news_store:_SYMBOL_LOCKS",  # per-symbol lock registry: holds locks, never data
         "pilots.scan_config_store:_CONFIG_CACHE",  # key = file path, value stamped with (mtime, size)
         "pilots.settings_meta:_cache", "scripts.clean_forecast_ledger:_et_day_for_hour",
         "shared.observability_telemetry:_cached_process", "sizing.kelly:_BOOTSTRAP_MEMO",  # key = returns bytes + parameters
@@ -261,7 +312,7 @@ _BENIGN_BY_REASON: Dict[str, Tuple[str, ...]] = {
         "data.historical_store:_ENGINES", "data.historical_store:_ENSURED_DB_PATHS",
         "observability.daily_alert_guard:_inflight", "observability.daily_alert_guard:_memory_claims",
         "pilots.observability:_forecast_section_cache", "signals.news_catalyst:_EARNINGS_ROWS_CACHE",
-        "signals.news_catalyst:_HEADLINE_CACHE", "data.sentiment_sources:_sector_heat_cache",
+        "data.sentiment_sources:_sector_heat_cache",
         "shared.api_bar_cache:_cache", "shared.api_bar_cache:_inflight", "shared.api_bar_cache:_generation",
         "pilots.observability:_summary_cache", "pilots.observability:_summary_inflight",
         "pilots.scoring:_snapshot_cache",

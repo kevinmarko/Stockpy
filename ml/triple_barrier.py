@@ -69,7 +69,7 @@ def get_volatility(close: pd.Series, span: int = 100) -> pd.Series:
 
 def cusum_filter(
     close: pd.Series,
-    threshold: float,
+    threshold: "float | pd.Series",
 ) -> pd.DatetimeIndex:
     """Symmetric CUSUM event filter (Lopez de Prado AFML §17.1).
 
@@ -88,31 +88,47 @@ def cusum_filter(
     ----------
     close : pd.Series
         Daily closing prices, DatetimeIndex.
-    threshold : float
+    threshold : float or pd.Series
         Crossing level in log-return units. Typically set to the EWMA
         volatility estimate (one sigma) so the sampler adapts to volatility.
+        A Series is a TIME-VARYING threshold aligned to ``close``'s index
+        (AFML's dynamic ``h``): the crossing test at bar t uses
+        ``threshold[t]``, so a threshold built only from data up to t keeps
+        the event set lookahead-free. While ``threshold[t]`` is missing or
+        not positive (e.g. a trailing estimate's warm-up), no event fires and
+        both cumulators stay reset.
 
     Returns
     -------
     pd.DatetimeIndex
         Sorted timestamps of sampled events. Empty if none found.
     """
-    if close.empty or threshold <= 0:
-        raise ValueError("close must be non-empty and threshold must be > 0.")
-
-    log_ret = np.log(close / close.shift(1)).dropna()
+    if isinstance(threshold, pd.Series):
+        if close.empty:
+            raise ValueError("close must be non-empty and threshold must be > 0.")
+        log_ret = np.log(close / close.shift(1)).dropna()
+        thr_vals = threshold.reindex(log_ret.index).to_numpy(dtype=float)
+    else:
+        if close.empty or threshold <= 0:
+            raise ValueError("close must be non-empty and threshold must be > 0.")
+        log_ret = np.log(close / close.shift(1)).dropna()
+        thr_vals = np.full(len(log_ret), float(threshold))
 
     s_pos = 0.0
     s_neg = 0.0
     events: list[pd.Timestamp] = []
 
-    for dt, r in log_ret.items():
+    for dt, r, thr in zip(log_ret.index, log_ret.to_numpy(), thr_vals):
+        if not (np.isfinite(thr) and thr > 0):
+            s_pos = 0.0
+            s_neg = 0.0
+            continue
         s_pos = max(0.0, s_pos + r)
         s_neg = min(0.0, s_neg + r)
-        if s_pos >= threshold:
+        if s_pos >= thr:
             s_pos = 0.0
             events.append(dt)
-        elif s_neg <= -threshold:
+        elif s_neg <= -thr:
             s_neg = 0.0
             events.append(dt)
 

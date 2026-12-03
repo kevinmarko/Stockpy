@@ -325,7 +325,9 @@ def launch_orchestrator(dry_run: bool = False) -> RunHandle:
     ``RuntimeError`` rather than being reported as this run or duplicated.
     Falls back to the subprocess path below (unchanged) only when the daemon
     is unreachable (``/health`` fails), the Control API answers 503 (no
-    daemon), a 409 yields no verifiable run id, or ``dry_run=True``. Any
+    daemon), or ``dry_run=True``. A 409 that yields no verifiable run id
+    raises ``RuntimeError`` (a cycle is positively in flight, so a subprocess
+    would run concurrently with it), matching :func:`launch_daemon_cycle`. Any
     other trigger failure raises ``RuntimeError`` (the
     ``_daemon_trigger_failure_message`` text) instead of spawning: a
     deliberate refusal (kill switch, ``command_disabled``, ``unauthorized``)
@@ -384,10 +386,11 @@ def launch_orchestrator(dry_run: bool = False) -> RunHandle:
                                 attach_run_id,
                             )
                     else:
-                        logger.warning(
-                            "Daemon answered 409 already_running but no in-flight "
-                            "run id could be verified; falling back to subprocess launch."
-                        )
+                        # The daemon has positively said a cycle is in flight;
+                        # a subprocess here would be a second, concurrent cycle
+                        # on the same paper ledger. Refuse, as
+                        # launch_daemon_cycle does (batch review 13, br011).
+                        refusal = _daemon_trigger_failure_message(result)
                 elif result.error in ("network_error", "unexpected_response"):
                     # No usable reply from a daemon that just answered /health:
                     # a client timeout can fire AFTER it accepted the run, so a
@@ -1140,6 +1143,7 @@ HIGH_STAKES_COMMANDS: Dict[str, Dict[frozenset, str]] = {
     "execution.kill_switch": {
         frozenset({"--activate"}): "This activates the platform's global kill switch -- it immediately blocks ALL order submission.",
         frozenset({"--deactivate"}): "This deactivates the platform's global kill switch -- order submission resumes.",
+        frozenset({"--deactivate-soft-halt"}): "This deactivates the platform's soft halt -- BUYs resume.",
     },
     # database_setup.py takes NO argv (see its own trivial argparse -- added
     # only so cli_introspect can capture a real parser instead of dead-
@@ -1169,6 +1173,28 @@ HIGH_STAKES_COMMANDS: Dict[str, Dict[frozenset, str]] = {
 # runs the API server -- not something a browser click can show or benefit
 # from. Stays copy-only; never dispatched through launch_manifest_command.
 DISALLOWED_EXECUTE_COMMANDS: frozenset = frozenset({"app_shell.py"})
+
+
+def _gate_arg_set(args: List[str], high_stakes: Dict[frozenset, str]) -> set:
+    """The argv tokens the confirmation gate compares against
+    ``HIGH_STAKES_COMMANDS``, with every spelling the target's argparse could
+    expand to a gated flag counted AS that flag: ``--flag=value`` and any
+    unambiguous-looking prefix (``--deactiv`` for ``--deactivate``). argparse
+    accepts prefix abbreviations unless a parser sets ``allow_abbrev=False``
+    (execution/kill_switch.py now does), so an exact-string check alone was
+    one renamed sibling flag away from a bypass (sw299). Over-matching only
+    asks for a confirmation that was not strictly needed; it never runs
+    anything."""
+    gated = {flag for flag_set in high_stakes for flag in flag_set}
+    out = set(args)
+    for tok in args:
+        if not isinstance(tok, str) or not tok.startswith("--") or len(tok) <= 2:
+            continue
+        name = tok.split("=", 1)[0]
+        for flag in gated:
+            if flag.startswith(name):
+                out.add(flag)
+    return out
 
 
 def launch_manifest_command(
@@ -1214,7 +1240,7 @@ def launch_manifest_command(
         raise ValueError(f"unknown command: {target_desc}")
 
     high_stakes = HIGH_STAKES_COMMANDS.get(command_name, {})
-    arg_set = set(args)
+    arg_set = _gate_arg_set(args, high_stakes)
     for flag_set, reason in high_stakes.items():
         if flag_set <= arg_set and not confirm:
             raise ValueError(f"confirmation required: {reason}")

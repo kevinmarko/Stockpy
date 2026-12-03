@@ -660,9 +660,14 @@ def test_is_external_address_handles_both_inet_tuple_shapes(monkeypatch):
 # --- httpx layer ------------------------------------------------------------
 def test_httpx_sync_to_a_non_loopback_host_is_refused():
     httpx = pytest.importorskip("httpx")
+    # Build the client before starting the clock: constructing it loads the CA
+    # bundle into an SSL context, which took ~3 s under a saturated 4-core xdist
+    # run (2026-12-01) and is not what this bound measures. The bound proves the
+    # request was refused at once rather than waiting out the 5 s timeout.
+    client = httpx.Client(timeout=5)
     start = time.monotonic()
     with pytest.raises(httpx.ConnectError) as excinfo:
-        httpx.Client(timeout=5).get("https://example.com/")
+        client.get("https://example.com/")
     # Exactly the transport wrapper's message: a refusal that fell through to the
     # socket layer would read "[Errno 111] ..." instead.
     assert str(excinfo.value) == guard._REFUSED

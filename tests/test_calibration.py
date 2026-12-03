@@ -49,6 +49,7 @@ def add_closed_trade(
         entry_ts=entry_ts,
         entry_price=entry_price,
         shares=1.0,
+        strategy="main_pipeline",
         conviction=conviction,
     )
     store.close_trade(tid, exit_ts=exit_ts, exit_price=exit_price)

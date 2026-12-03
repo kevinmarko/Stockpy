@@ -147,15 +147,32 @@ def today_et(now: Optional[datetime] = None) -> date:
     return now.astimezone(_et()).date()
 
 
-def load_rows(store: Any = None) -> List[Dict[str, Any]]:
-    """The 19 sleeves' closed-trade rows (one read-only query, partial-close
-    tags included). Raises on any database error: the caller reports "data
-    unavailable" and never freezes."""
+def load_rows(store: Any = None, *, sleeves_store: Any = None) -> List[Dict[str, Any]]:
+    """The 19 sleeves' closed-trade rows (one read-only query per ledger,
+    partial-close tags included), each tagged ``ledger`` ("main" / "sleeves").
+
+    From the paper-sleeves switch new trips close on the sleeves ledger
+    (``execution/paper_sleeves_ledger.py``) and legacy ones on main; the
+    study pools both (operator Q5, 2026-11-30; dated note in
+    docs/experiments/m1_module_sleeves.md). ``store`` is the main store;
+    ``sleeves_store`` overrides the sleeves ledger (tests); a ``store`` on
+    any other database than the main paper ledger is read alone. Raises on any
+    database error, or when the switch is in effect and the sleeves ledger
+    cannot be read: the caller reports "data unavailable" and never freezes."""
+    from execution import paper_sleeves_ledger as psl  # noqa: PLC0415
+
     if store is None:
         from data.paper_account_store import PaperAccountStore  # noqa: PLC0415
 
         store = PaperAccountStore(readonly=True)
-    return list(store.closed_trades_for_strategies(sleeve_ids()))
+    stores = [(psl.MAIN_LEDGER, store)]
+    if sleeves_store is None and psl.is_main_store(store):
+        # Only the main paper ledger pools the production sleeves ledger; a
+        # store on another database is read alone (batch review 15, br017).
+        sleeves_store = psl.sleeves_reader_store(main_engine=getattr(store, "engine", None))
+    if sleeves_store is not None:
+        stores.append((psl.LEDGER, sleeves_store))
+    return psl.pooled_rows("closed_trades_for_strategies", sleeve_ids(), stores=stores)
 
 
 # ---------------------------------------------------------------------------
@@ -234,7 +251,18 @@ def study_trips(rows: Iterable[Mapping[str, Any]]) -> Dict[str, Any]:
             keep.append(dict(r))
         elif sid.lower().startswith("module/"):
             not_registered[sid] = not_registered.get(sid, 0) + 1
-    for t in merge_round_trips(keep, strategy_key="strategy_id", qty_key="qty"):
+    # Round trips merge within one ledger only (each ledger has its own
+    # trade ids; a position never moves between ledgers).
+    by_ledger: Dict[str, List[Dict[str, Any]]] = {}
+    for r in keep:
+        by_ledger.setdefault(str(r.get("ledger") or "main"), []).append(r)
+    merged_rows: List[Dict[str, Any]] = []
+    for lg in sorted(by_ledger, key=_ledger_rank):
+        for t in merge_round_trips(by_ledger[lg], strategy_key="strategy_id", qty_key="qty"):
+            t = dict(t)
+            t["ledger"] = lg
+            merged_rows.append(t)
+    for t in merged_rows:
         sid = str(t.get("strategy_id"))
         entry = _utc(t.get("entry_ts"))
         if entry is None:
@@ -271,10 +299,22 @@ def study_trips(rows: Iterable[Mapping[str, Any]]) -> Dict[str, Any]:
             "pnl": _finite(t.get("realized_pnl")),
             "session": entry_session(entry),
             "rows": int(t.get("round_trip_rows") or 1),
+            "ledger": t["ledger"],
         })
     for lst in trips.values():
-        lst.sort(key=lambda x: (x["exit_ts"], _tid(x.get("trade_id"))))
+        lst.sort(key=_trip_order)
     return {"trips": trips, "dropped": dropped, "not_registered": not_registered}
+
+
+def _ledger_rank(ledger: Any) -> int:
+    """Main first, then the paper-sleeves ledger (F4)."""
+    return {"main": 0, "sleeves": 1}.get(str(ledger or "main"), 9)
+
+
+def _trip_order(x: Mapping[str, Any]) -> Tuple[Any, ...]:
+    """Pooled trips: ``(exit_ts, ledger, trade_id)``, main first on a tie
+    (trade ids are per ledger, so the ledger is part of a trip's key)."""
+    return (x["exit_ts"], _ledger_rank(x.get("ledger")), _tid(x.get("trade_id")))
 
 
 def _tid(v: Any) -> Tuple[int, Any]:
@@ -291,7 +331,7 @@ def read_point(control_trips: Sequence[Mapping[str, Any]], today: date) -> Dict[
     of the control's PLANNED_N-th measured trip (trips sorted by exit time,
     then trade_id). R = D* when D* <= HARD_STOP, else HARD_STOP; None while
     neither exists. ``reached`` = today is after R (R's own day is complete)."""
-    ordered = sorted(control_trips, key=lambda x: (x["exit_ts"], _tid(x.get("trade_id"))))
+    ordered = sorted(control_trips, key=_trip_order)
     d_star = ordered[PLANNED_N - 1]["exit_date"] if len(ordered) >= PLANNED_N else None
     if d_star is not None and d_star <= HARD_STOP:
         r, why = d_star, REASON_POINT

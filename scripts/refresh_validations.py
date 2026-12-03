@@ -24,7 +24,8 @@ Options
 --n-test-splits  N         Walk-forward test splits (default: 2).
 --json                     Also print ONE machine-readable JSON line (last line
                            of stdout) mapping strategy_id → {deployable, pbo,
-                           dsr, sharpe, max_drawdown[, error]} for GUI parsing.
+                           pbo_basis, dsr, sharpe, max_drawdown[, error]} for
+                           GUI parsing.
 
 Strategy registry shape
 -----------------------
@@ -111,10 +112,12 @@ Design constraints
 * CONSTRAINT #4 — fabricated/synthetic returns are never passed to the harness;
   if the adapter cannot build valid X/y the strategy is skipped with an error.
   No fabricated point-in-time fundamentals (see the sections above).
-* CONSTRAINT #7 — price/shares fetching goes through FMP (``data/fmp_client.py``),
-  per-ticker, reusing ``data/market_data.py``'s existing adjustment-aware
-  ``_fmp_bars_payload_to_df`` reshape helper rather than reimplementing its
-  adjX/X field-name-fallback logic. Every request is paced by
+* CONSTRAINT #7 — daily bars come from the FMP bar store
+  (``data/eod_bar_store.py``, PR 2b: one admitted job, then offline reads,
+  through ``data/market_data.py``'s adjustment-aware
+  ``_fmp_bars_payload_to_df`` reshape helper); an incomplete store manifest
+  fails the price download closed. Shares go through ``data/fmp_client.py``
+  per ticker. Every request is paced by
   ``fmp_client``'s own module-level throttle/retry/circuit-breaker
   (``FMP_MIN_REQUEST_INTERVAL_SECONDS``/``FMP_MAX_RETRIES``/
   ``FMP_COOLDOWN_THRESHOLD``) — the same protection ``data/sentiment_sources.
@@ -146,6 +149,7 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple, Union
 import numpy as np
 import pandas as pd
 
+from validation.pbo_basis import pbo_basis_of
 from validation.metrics import rolling_downside_deviation
 from validation.thresholds import (
     PBO_MAX,
@@ -1618,6 +1622,41 @@ def _asof_align(series: pd.Series, common_index: pd.DatetimeIndex) -> pd.Series:
     return aligned["value"]
 
 
+#: FRED publishes its daily series (VIXCLS, T10Y2Y, BAMLH0A0HYM2, BAA10Y) one to
+#: two business days after the observation date, so a value dated t is not
+#: known at t's close. The macro replays make each daily observation visible
+#: this many business days after its date -- the same lag the
+#: point-in-time HMM replay and the paper-rules replay apply
+#: (``validation/pit_hmm_regime.py::DEFAULT_MACRO_LAG_SESSIONS``, pinned equal
+#: by ``tests/test_refresh_validations_fred_release_lag.py``). Audit w013:
+#: both builders below used to align each series on its own observation date,
+#: a one-day lookahead.
+FRED_DAILY_RELEASE_LAG_SESSIONS: int = 1
+
+
+def _asof_align_released(
+    series: Optional[pd.Series],
+    common_index: pd.DatetimeIndex,
+    lag_sessions: int = FRED_DAILY_RELEASE_LAG_SESSIONS,
+) -> pd.Series:
+    """``_asof_align`` with a publication lag: each observation becomes
+    visible ``lag_sessions`` business days after its own date, so the value on
+    session t is the last observation dated on or before t minus that many
+    business days (for a regular week, the previous session -- the same cut
+    ``pit_hmm_regime`` and ``paper_rules_replay`` make on the trading
+    calendar). A date with nothing released yet is NaN (never back-filled --
+    CONSTRAINT #4)."""
+    lag = int(lag_sessions)
+    if lag < 0:
+        raise ValueError("lag_sessions must be >= 0")
+    if lag == 0 or series is None or series.empty:
+        return _asof_align(series, common_index)
+    released = series.sort_index()
+    released.index = pd.DatetimeIndex(released.index) + pd.offsets.BDay(lag)
+    released = released[~released.index.duplicated(keep="last")]
+    return _asof_align(released, common_index)
+
+
 # UNRATE reference months whose BLS Employment Situation release came out AFTER
 # the end of the following month, so the month-end rule in
 # ``_unrate_release_dates`` below would make them visible too early. Only
@@ -1702,6 +1741,7 @@ def _reconstruct_macro_regime_series(
     credit_spread: pd.Series,
     unrate: pd.Series,
     baa_spread: Optional[pd.Series] = None,
+    release_lag_sessions: int = FRED_DAILY_RELEASE_LAG_SESSIONS,
 ) -> pd.DataFrame:
     """Reconstruct the REAL ``dto_models.MacroEconomicDTO.market_regime`` /
     ``.killSwitch`` classification at every date in *common_index*, from raw
@@ -1722,6 +1762,11 @@ def _reconstruct_macro_regime_series(
     own walk-forward implementation — a materially larger, statistically
     delicate task deferred to a future v2.
 
+    Publication lag: each VIXCLS, T10Y2Y, BAMLH0A0HYM2 and BAA10Y observation
+    becomes visible ``release_lag_sessions`` business days after its date
+    (default ``FRED_DAILY_RELEASE_LAG_SESSIONS`` = 1), because FRED posts a
+    value dated t only after t's close.
+
     A date with any missing input series degrades to
     ``market_regime=None`` / ``kill_switch=False`` (never a fabricated
     classification — CONSTRAINT #4). When ``credit_spread`` (BAMLH0A0HYM2)
@@ -1738,10 +1783,17 @@ def _reconstruct_macro_regime_series(
     # Live Sahm formula, indexed by publication date (see _sahm_from_unrate).
     sahm = _sahm_from_unrate(unrate)
 
-    vix_daily = _asof_align(vix, common_index)
-    yc_daily = _asof_align(t10y2y, common_index)
-    oas_daily = _asof_align(credit_spread, common_index)
-    baa_daily = _asof_align(baa_spread, common_index) if baa_spread is not None else pd.Series(np.nan, index=common_index)
+    # Daily FRED series: visible `release_lag_sessions` business days after
+    # their date (the publication lag, see FRED_DAILY_RELEASE_LAG_SESSIONS).
+    # Sahm is already indexed by its release date.
+    lag = release_lag_sessions
+    vix_daily = _asof_align_released(vix, common_index, lag)
+    yc_daily = _asof_align_released(t10y2y, common_index, lag)
+    oas_daily = _asof_align_released(credit_spread, common_index, lag)
+    baa_daily = (
+        _asof_align_released(baa_spread, common_index, lag)
+        if baa_spread is not None else pd.Series(np.nan, index=common_index)
+    )
     sahm_daily = _asof_align(sahm, common_index)
 
     regimes: List[Optional[str]] = []
@@ -2152,83 +2204,105 @@ _AROON_LENGTH = 25
 _EWMA_VOL_ALPHA = 0.06  # RiskMetrics lambda=0.94, same as _build_garch_voltarget_adapter
 
 
+def _is_not_admitted(exc: BaseException) -> bool:
+    """True when ``exc`` is an FMP bulk-job refusal (``data.fmp_usage``)."""
+    try:
+        from data.fmp_usage import NotAdmitted
+    except Exception:  # noqa: BLE001
+        return False
+    return isinstance(exc, NotAdmitted)
+
+
+#: Store outcome causes that are FMP's definite per-symbol answer (the symbol
+#: is unknown, or its parameter value is refused), not a transient failure.
+_DEFINITE_SYMBOL_REFUSALS = ("not_fetched:http_404", "not_fetched:param_value_refused",
+                             "not_fetched:skipped:dead_param_value")
+
+
 def _fetch_fmp_ohlcv_batch(
-    tickers: List[str], start_date: str, end_date: str
+    tickers: List[str], start_date: str, end_date: str, *, force: bool = False
 ) -> Dict[str, pd.DataFrame]:
-    """Fetch full OHLCV bars per ticker via FMP — the ONE shared fetch path
-    behind both ``_download_ohlcv`` (needs the full OHLCV shape) and
-    ``_download_closes`` (extracts just ``Close`` from what this returns).
+    """Full OHLCV bars per ticker from the FMP bar store -- the ONE shared
+    fetch path behind both ``_download_ohlcv`` and ``_download_closes``.
 
-    Factored out so the adjustment-convention-sensitive fetch/reshape logic
-    (``settings.FMP_BARS_ADJUSTMENT`` resolution + the once-per-process
-    mismatch warning + ``data.market_data._fmp_bars_payload_to_df``'s adjX/X
-    field-name fallback) lives in exactly ONE place rather than two
-    near-identical copies that could silently drift apart on a future edit —
-    this repo's own documentation calls an adjustment-convention mismatch the
-    single highest-risk class of bug in any FMP integration.
+    PR 2b (plan ``.claude/fmp_bar_store_implementation_plan.md``): the bars come from
+    ``data/eod_bar_store.py``. One admitted job (``eod_bar_store.load_frames``,
+    ``need_ohlc=True`` so the Aroon/OHLCV adapters need no second fetch) tops the
+    store up with only what it lacks, then each ticker is read offline. The
+    variant is ``settings.FMP_BARS_ADJUSTMENT`` (default ``"dividend-adjusted"``;
+    the once-per-process mismatch warning still fires). ``end_date`` is clamped to
+    the last FINAL session: an unfinished bar is never served.
 
-    Each ticker is fetched independently via ``data.fmp_client.historical_eod_full_range``
-    (variant = ``settings.FMP_BARS_ADJUSTMENT``, default ``"dividend-adjusted"``) —
-    which transparently pages past FMP's silent ~5,000-row-per-request cap on
-    this endpoint (see that function's own docstring) so a long ``--start``
-    window (this module's default is 2005-01-01) is actually honored instead
-    of silently truncated to the most recent ~19.8 years — and reshaped
-    through ``data.market_data._fmp_bars_payload_to_df`` — the
-    SAME adjustment-aware reshape helper ``FMPProvider.get_intraday_bars``
-    uses, reused rather than reimplemented so the adjX/X field-name fallback
-    (and thus the yfinance-equivalent adjustment convention) stays correct.
-    The per-ticker fetches run inside a bounded ``ThreadPoolExecutor`` to
-    overlap network latency across threads; ``fmp_client``'s own
-    module-level throttle lock still serializes actual request issuance
-    process-wide (``FMP_MIN_REQUEST_INTERVAL_SECONDS``/``FMP_MAX_RETRIES``/
-    ``FMP_COOLDOWN_THRESHOLD``), so this does not bypass FMP's rate limit.
-    Per-ticker failures (including ``FMPUnavailable`` when ``FMP_API_KEY`` is
-    unset) are logged and skipped (never abort the whole batch); a ticker
-    absent from the return dict simply has no data downstream (never
-    fabricated).
+    Fails closed: when the store's manifest is incomplete (a refusal, an outage,
+    a ticker not fetched) this raises ``RuntimeError`` and nothing is validated
+    on partial data; there is no yfinance fallback. A ticker FMP has no bars for
+    (a definite empty answer) is simply absent, never fabricated. ``force`` runs
+    the job outside bulk hours (``--force``).
 
-    Returns a dict keyed by ticker, each value a DataFrame with columns
-    exactly ``['Open', 'High', 'Low', 'Close', 'Volume']`` and a tz-naive,
+    Returns a dict keyed by ticker, each value a DataFrame with columns exactly
+    ``['Open', 'High', 'Low', 'Close', 'Volume']`` and a tz-naive,
     ascending-sorted ``DatetimeIndex``.
+
+    FMP bulk admission (``data/fmp_usage.py``, plan §4.3): the batch first
+    needs an admitted job for EVERY ticker (tickers x rows x 140 B plus a 10%
+    allowance), printed to stderr with the remaining budget. A refusal raises
+    ``data.fmp_usage.NotAdmitted`` before any request; the strategy then
+    reports the refusal (``fmp_not_admitted``) and the CLI exits 75. Bulk hours
+    are 20:00-04:00 ET on weekdays; ``--force`` lifts only that rule.
     """
-    from data import fmp_client
-    from data.market_data import (
-        _fmp_bars_payload_to_df,
-        _warn_once_if_fmp_bars_adjustment_mismatched,
-    )
+    from data import eod_bar_store
+    from data.market_data import _warn_once_if_fmp_bars_adjustment_mismatched
     from settings import settings
 
-    out: Dict[str, pd.DataFrame] = {}
     ordered = list(dict.fromkeys(tickers))
     if not ordered:
-        return out
+        return {}
 
     variant = str(getattr(settings, "FMP_BARS_ADJUSTMENT", "dividend-adjusted") or "dividend-adjusted")
     _warn_once_if_fmp_bars_adjustment_mismatched(variant)
 
-    def _fetch_one(ticker: str) -> Tuple[str, Optional[pd.DataFrame]]:
-        try:
-            payload = fmp_client.historical_eod_full_range(
-                ticker, variant=variant, from_date=start_date, to_date=end_date,
-            )
-            sub = _fmp_bars_payload_to_df(payload)
-            if sub is None or sub.empty:
-                return ticker, None
-            sub.index = sub.index.normalize()
-            sub.sort_index(inplace=True)
-            sub = sub.dropna(how="all")
-            if sub.empty:
-                return ticker, None
-            return ticker, sub
-        except Exception as exc:  # noqa: BLE001 -- per-ticker dead-letter
-            logger.warning("_fetch_fmp_ohlcv_batch: no data for %s: %s", ticker, exc)
-            return ticker, None
+    # SPY rides along in the same job so the harness's macro overlay
+    # (validation/harness.py::_spy_return_series_fmp, an offline store read)
+    # finds it; it is returned only when asked for, and its absence alone
+    # never fails the download (the overlay is then "unavailable").
+    job_symbols = ordered + ([] if "SPY" in ordered else ["SPY"])
+    res = eod_bar_store.load_frames("refresh_validations.fetch_ohlcv", job_symbols, variant, start_date,
+                                    end_date, need_ohlc=True, force=force,
+                                    echo=lambda line: print(line, file=sys.stderr))
+    missing = {t: why for t, why in res.unavailable.items() if t in set(ordered)}
+    job = res.job
+    if missing and job is not None and job.refused:
+        # Refused before any request: PR 2a's refusal path (exit 75).
+        from data.fmp_usage import NotAdmitted
 
-    workers = min(16, len(ordered))
-    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
-        for ticker, sub in executor.map(_fetch_one, ordered):
-            if sub is not None:
-                out[ticker] = sub
+        raise NotAdmitted(job)
+    if missing and job is not None and not job.complete:
+        # Admitted for a prefix only: what it fetched is kept in the store, but
+        # nothing is validated on a partial set. Not a refusal (exit 1).
+        raise eod_bar_store.PartialAdmission(job)
+    # A definite per-symbol vendor answer (a 404 or a refused parameter value)
+    # is recorded and the ticker is absent, as for a definite empty answer;
+    # outages, refusals, lock contention and incomplete pages stay fail-closed.
+    vendor_refused = {t: why for t, why in missing.items() if any(k in why for k in _DEFINITE_SYMBOL_REFUSALS)}
+    if vendor_refused:
+        logger.warning("_fetch_fmp_ohlcv_batch: FMP refused %d ticker(s) outright; they are absent from this "
+                       "run: %s", len(vendor_refused), vendor_refused)
+    missing = {t: why for t, why in missing.items() if t not in vendor_refused}
+    if missing:
+        shown = "; ".join(f"{t}: {why}" for t, why in sorted(missing.items())[:5])
+        more = f" (+{len(missing) - 5} more)" if len(missing) > 5 else ""
+        raise RuntimeError(
+            f"FMP bars unavailable for {len(missing)} of {len(ordered)} tickers (the bar store's "
+            f"manifest is incomplete; nothing is validated on partial data): {shown}{more}"
+        )
+    out: Dict[str, pd.DataFrame] = {}
+    for ticker in ordered:
+        sub = res.frames.get(ticker)
+        if sub is None:
+            continue
+        sub = sub.dropna(how="all")
+        if not sub.empty:
+            out[ticker] = sub
     return out
 
 
@@ -2336,9 +2410,17 @@ def _build_replay_macro_dtos(
     credit_spread: pd.Series,
     unrate: pd.Series,
     baa_spread: Optional[pd.Series] = None,
+    release_lag_sessions: int = FRED_DAILY_RELEASE_LAG_SESSIONS,
 ) -> Dict[pd.Timestamp, Any]:
     """One point-in-time ``MacroEconomicDTO`` per date in *common_index* for
     ``_build_signal_replay_adapter``'s ``SignalContext.macro``.
+
+    Each daily FRED observation becomes visible ``release_lag_sessions``
+    business days after its date (default ``FRED_DAILY_RELEASE_LAG_SESSIONS``
+    = 1, the publication lag). ``release_lag_sessions=0`` gives OBSERVATION-dated DTOs:
+    only for a consumer that applies the lag itself
+    (``validation/paper_rules_replay.py::regime_inputs`` takes each DTO from
+    ``macro_lag_sessions`` sessions back), which would otherwise lag twice.
 
     The Sahm reading comes from ``_sahm_from_unrate`` -- the live formula
     with the UNRATE publication lag -- so this replay and
@@ -2364,13 +2446,16 @@ def _build_replay_macro_dtos(
     """
     from dto_models import MacroEconomicDTO
 
-    vix_daily = _asof_align(vix, common_index)
-    yc_daily = _asof_align(t10y2y, common_index)
-    oas_daily = _asof_align(credit_spread, common_index)
+    lag = release_lag_sessions
+    vix_daily = _asof_align_released(vix, common_index, lag)
+    yc_daily = _asof_align_released(t10y2y, common_index, lag)
+    oas_daily = _asof_align_released(credit_spread, common_index, lag)
     if baa_spread is not None:
         # Same substitution as _reconstruct_macro_regime_series: HY OAS when
         # present, else the Baa spread, else NaN (fails closed below).
-        oas_daily = oas_daily.where(oas_daily.notna(), _asof_align(baa_spread, common_index))
+        oas_daily = oas_daily.where(
+            oas_daily.notna(), _asof_align_released(baa_spread, common_index, lag)
+        )
     sahm_daily = _asof_align(_sahm_from_unrate(unrate), common_index)
 
     macro_dtos: Dict[pd.Timestamp, Any] = {}
@@ -2397,6 +2482,10 @@ class SignalReplayPanel:
     post-warm-up index, ticker); NaN where the close is missing, 50.0 where
     ``aggregate()`` raised (the replay's existing per-(ticker, date)
     dead-letter). ``returns``/``vol_proxy`` span ``common_index``.
+    ``macro_dtos`` are OBSERVATION-dated (``release_lag_sessions=0``): their
+    one consumer, the paper-rules ``regime_inputs``, applies the FRED
+    publication lag itself. ``raw_scores`` were computed on release-lagged
+    DTOs (``FRED_DAILY_RELEASE_LAG_SESSIONS``).
     """
 
     common_index: pd.DatetimeIndex
@@ -2537,8 +2626,16 @@ def _compute_signal_replay_panel(closes: pd.DataFrame) -> Optional["SignalReplay
     unrate = store.get_macro("UNRATE")
     # Same release-dated live Sahm (_sahm_from_unrate) and credit fallback as
     # macro_regime_pit; fail-closed DTOs on missing inputs.
-    macro_dtos = _build_replay_macro_dtos(
+    # Two DTO maps from the same inputs: the aggregator below reads
+    # release-lagged DTOs (a FRED value dated t is not known at t's close);
+    # the panel keeps OBSERVATION-dated DTOs for the paper-rules replays,
+    # whose regime_inputs applies the same lag itself (macro_lag_sessions).
+    signal_macro_dtos = _build_replay_macro_dtos(
         common_index, vix, t10y2y, credit_spread, unrate, baa_spread=baa_spread
+    )
+    macro_dtos = _build_replay_macro_dtos(
+        common_index, vix, t10y2y, credit_spread, unrate, baa_spread=baa_spread,
+        release_lag_sessions=0,
     )
 
     # --- Sector map + OHLCV + PIT fundamentals ------------------------------
@@ -2694,7 +2791,7 @@ def _compute_signal_replay_panel(closes: pd.DataFrame) -> Optional["SignalReplay
                 "XSec_12_1M": f.at[dt, "XSec_12_1M"],
             })
         universe_df = pd.DataFrame(universe_rows)
-        macro_dto = macro_dtos[dt]
+        macro_dto = signal_macro_dtos[dt]
 
         precompute_ctx = SignalContext(
             bar=MarketBarDTO(date=dt, ticker="_UNIVERSE_", open_price=0.0, high_price=0.0,
@@ -4004,6 +4101,12 @@ def _build_lgbm_ranker_adapter(
       ``docs/signals/lgbm_ranker.md``'s Backtest Validation section for
       whether a live run was able to measure it directly).
 
+    Returns ``(X_outer, y_outer, (strategy_fn, t1))``: ``t1`` is the outer
+    date's label end (its latest 21-trading-day forward-window end), which
+    the harness threads into CPCV so training dates whose labels overlap a
+    test block are purged (audit w011, 2026-11-30; before that the harness
+    got ``t1=None`` and purged one 5-day sampling step, not 21 days).
+
     Returns ``(X, y, {})`` on an empty/insufficient panel — the standard
     dead-letter shape every adapter here uses (``run_validations`` raises a
     per-strategy ``RuntimeError``, never crashes the whole sweep).
@@ -4153,7 +4256,21 @@ def _build_lgbm_ranker_adapter(
     strategy_fn.return_horizon_days = LGBM_RANKER_HORIZON_DAYS
     strategy_fn.sampling_step_days = LGBM_RANKER_STEP_DAYS
 
-    return X_outer, y_outer, strategy_fn
+    # Outer CPCV label ends (audit w011, 2026-11-30): each outer date's
+    # observation is a 21-TRADING-day forward return, so its label ends at
+    # the latest forward-window end (t1_panel, date + 21 trading rows of the
+    # panel's own price calendar) of any of that date's rows. Without this
+    # the harness got t1=None and CombinatorialPurgedCV synthesized a "next
+    # sampled date" end (5 trading days), so the ~4 training dates before
+    # each test block whose labels run into it were never purged. A date
+    # with no known end stays NaT, which the splitter purges as if it ran to
+    # the last observable time.
+    t1_outer = pd.Series(
+        pd.to_datetime(t1_panel).groupby(level=0).max().reindex(dates).to_numpy(),
+        index=dates,
+    )
+
+    return X_outer, y_outer, (strategy_fn, t1_outer)
 
 
 def _build_pairs_trading_adapter(
@@ -4625,7 +4742,7 @@ def _registry_universe_is_fallback(name: str) -> bool:
 # =============================================================================
 
 def _download_closes(
-    tickers: List[str], start_date: str, end_date: str
+    tickers: List[str], start_date: str, end_date: str, *, force: bool = False
 ) -> pd.DataFrame:
     """Download adjusted closes for ``tickers`` via FMP.
 
@@ -4641,7 +4758,7 @@ def _download_closes(
     never fabricated). Raises ``RuntimeError`` if nothing downloads.
     """
     ordered = list(dict.fromkeys(tickers))  # dedupe, preserve order
-    ohlcv = _fetch_fmp_ohlcv_batch(ordered, start_date, end_date)
+    ohlcv = _fetch_fmp_ohlcv_batch(ordered, start_date, end_date, force=force)
 
     series_by_ticker: Dict[str, pd.Series] = {}
     for ticker, bars in ohlcv.items():
@@ -4878,13 +4995,14 @@ def _validate_single_strategy(
         #    from the MultiIndex's Date level (X.index[0] is a tuple for
         #    a MultiIndex, so `.date()` would raise AttributeError).
         #    Checked FIRST since this shape is also callable.
-        # 2. precomputed is itself a ready-made strategy_fn callable
-        #    (currently only _build_lgbm_ranker_adapter — see its own
+        # 2. precomputed is itself a ready-made strategy_fn callable, or a
+        #    (strategy_fn, t1) pair for a flat-indexed adapter whose labels
+        #    span more than one row (_build_lgbm_ranker_adapter, see its
         #    docstring for why a static precomputed dict can't honestly
-        #    validate a trained model). X stays flat-indexed for this
-        #    adapter, so the plain X.index[0].date() derivation applies;
-        #    no t1 override (CombinatorialPurgedCV synthesizes its own
-        #    default for a flat index).
+        #    validate a trained model, and for its t1). X stays flat-indexed,
+        #    so the plain X.index[0].date() derivation applies. A bare
+        #    callable gets no t1 override (CombinatorialPurgedCV synthesizes
+        #    its own default for a flat index).
         # 3. Otherwise, the pre-existing Dict[str, pd.Series] convention
         #    every other adapter uses, wrapped via _make_strategy_fn.
         is_multiindex = isinstance(X.index, pd.MultiIndex)
@@ -4893,9 +5011,14 @@ def _validate_single_strategy(
             date_level = X.index.get_level_values(0)
             start_date_str = str(pd.Timestamp(date_level.min()).date())
             end_date_str = str(pd.Timestamp(date_level.max()).date())
-        elif callable(precomputed):
-            strategy_fn = precomputed
-            t1 = None
+        elif callable(precomputed) or (
+            isinstance(precomputed, tuple) and len(precomputed) == 2
+            and callable(precomputed[0])
+        ):
+            if callable(precomputed):
+                strategy_fn, t1 = precomputed, None
+            else:
+                strategy_fn, t1 = precomputed
             start_date_str = str(X.index[0].date())
             end_date_str = str(X.index[-1].date())
         else:
@@ -4973,6 +5096,7 @@ def _validate_single_strategy(
             "strategy_id": name,
             "deployable": False,
             "error": str(exc),
+            **({"fmp_not_admitted": True} if _is_not_admitted(exc) else {}),
             "report_date": date.today().isoformat(),
         }
 
@@ -4985,6 +5109,7 @@ def run_validations(
     n_cpcv_splits: int = 10,
     n_test_splits: int = 2,
     max_workers: Optional[int] = 1,
+    force_fetch: bool = False,
 ) -> Dict[str, dict]:
     """Run walk-forward validation for each registered strategy.
 
@@ -5033,6 +5158,12 @@ def run_validations(
         rests on would no longer hold, and concurrent training calls have
         not been profiled beyond 10-way synthetic concurrency.
 
+    force_fetch:
+        Run the FMP bar store's admitted job outside bulk hours (CLI ``--force``).
+
+    ``end_date`` is clamped to the last FINAL NYSE session (PR 2b: an unfinished
+    bar is never served) and every summary records it as ``bars_served_through``.
+
     Returns
     -------
     dict mapping strategy_id → summary dict (same schema as
@@ -5047,6 +5178,20 @@ def run_validations(
 
     if strategies is None:
         strategies = list(STRATEGY_REGISTRY)
+
+    # PR 2b: never serve an unfinished end bar; record what was served.
+    from data.eod_bar_store import effective_end
+
+    try:
+        bars_served_through: Optional[str] = effective_end(end_date)
+    except Exception as exc:  # noqa: BLE001 -- no calendar, no honest end date (fail closed)
+        logger.error("Cannot pin the last final session: %s", exc)
+        return {
+            name: {"strategy_id": name, "deployable": False, "error": f"No final session: {exc}",
+                   "report_date": date.today().isoformat()}
+            for name in strategies
+        }
+    end_date = bars_served_through
 
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -5086,7 +5231,9 @@ def run_validations(
             ticker_union, start_date, end_date,
         )
         try:
-            closes_df = _download_closes(ticker_union, start_date, end_date)
+            # ``force`` only when asked, so a stand-in _download_closes needs no new keyword.
+            closes_df = _download_closes(ticker_union, start_date, end_date,
+                                         **({"force": True} if force_fetch else {}))
         except Exception as exc:
             logger.error("Cannot download price data: %s", exc)
             return {
@@ -5094,7 +5241,9 @@ def run_validations(
                     "strategy_id": name,
                     "deployable": False,
                     "error": f"Price download failed: {exc}",
+                    **({"fmp_not_admitted": True} if _is_not_admitted(exc) else {}),
                     "report_date": date.today().isoformat(),
+                    "bars_served_through": bars_served_through,
                 }
                 for name in strategies
             }
@@ -5123,6 +5272,9 @@ def run_validations(
     # the ten paper_rules_* entries).
     with signal_replay_panel_memo():
         _run_strategy_workers(worker, strategies, workers, results)
+    for summary in results.values():
+        if isinstance(summary, dict):
+            summary.setdefault("bars_served_through", bars_served_through)
     return results
 
 
@@ -5248,7 +5400,7 @@ def _print_summary_table(results: Dict[str, dict]) -> None:
         print(
             f"  {name:<32} {status:<10} "
             f"{_fmt(s.get('sharpe')):>7} "
-            f"{_fmt(s.get('pbo')):>7} "
+            f"{('1-trial' if pbo_basis_of(s) == 'single_trial' else _fmt(s.get('pbo'))):>7} "
             f"{_fmt(s.get('dsr')):>7} "
             f"{_fmt_pct(s.get('max_drawdown')):>8} "
             f"{_fmt_coverage(s.get('universe_coverage')):>9}  "
@@ -5256,6 +5408,10 @@ def _print_summary_table(results: Dict[str, dict]) -> None:
         )
 
     print()
+    if any(pbo_basis_of(s) == "single_trial" for s in results.values()):
+        # validation/pbo_basis.py: one trial has no peer set to overfit
+        # across; its recorded PBO 0.0 passes the gate by convention.
+        print("  PBO '1-trial' = unmeasured (single trial): passes the PBO gate by convention.")
     if any_fail:
         print("⚠️  One or more strategies did not meet deployability thresholds.")
         print("   See reports/<strategy>_validation_summary.json for details.")
@@ -5317,7 +5473,19 @@ def main(argv: Optional[List[str]] = None) -> int:
             "[, error]}. The human pass/fail table is still printed above it."
         ),
     )
+    parser.add_argument(
+        "--force", action="store_true",
+        help=(
+            "Let FMP bar downloads run in daytime (04:00-20:00 ET on weekdays). "
+            "Bulk FMP jobs otherwise run 20:00-04:00 ET on weekdays and any time "
+            "on weekends; the byte budget still applies. Logged."
+        ),
+    )
     args = parser.parse_args(argv)
+    if args.force:
+        from data import fmp_usage
+
+        fmp_usage.allow_daytime_bulk("scripts.refresh_validations --force")
 
     strats: Optional[List[str]] = (
         [s.strip() for s in args.strategies.split(",") if s.strip()]
@@ -5349,17 +5517,25 @@ def main(argv: Optional[List[str]] = None) -> int:
             sid: {
                 "deployable": bool(s.get("deployable", False)),
                 "pbo": s.get("pbo"),
+                "pbo_basis": s.get("pbo_basis"),
                 "dsr": s.get("dsr"),
                 "sharpe": s.get("sharpe"),
                 "max_drawdown": s.get("max_drawdown"),
                 "universe_coverage_pct": (s.get("universe_coverage") or {}).get("coverage_pct"),
                 "universe_coverage_ok": s.get("universe_coverage_ok"),
+                "bars_served_through": s.get("bars_served_through"),
                 **({"error": s["error"]} if "error" in s else {}),
             }
             for sid, s in results.items()
         }
         print(json.dumps(json_out))
 
+    if any(s.get("fmp_not_admitted") for s in results.values()):
+        from data.fmp_usage import EXIT_NOT_ADMITTED
+
+        print("FMP bulk job not admitted for at least one strategy (see the FMP job line above); "
+              "nothing was downloaded for it.", file=sys.stderr)
+        return EXIT_NOT_ADMITTED
     any_fail = any(
         "error" in s or not s.get("deployable", False) for s in results.values()
     )

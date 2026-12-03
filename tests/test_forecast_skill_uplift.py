@@ -41,6 +41,18 @@ from forecasting.forecast_tracker import (
 )
 
 
+def _bdays_ago(n):
+    """A UTC timestamp at noon US/Eastern, ``n`` business days before today's ET date.
+
+    The tracker dates a forecast by its US/Eastern day. ``now(UTC) - BDay(n)``
+    lands on the wrong ET day between 00:00 and ~05:00 UTC (UTC is already on
+    the next calendar day), which made a row "due yesterday" come due today and
+    failed these tests whenever the suite ran in that window.
+    """
+    et_today = pd.Timestamp.now(tz="America/New_York").normalize()
+    return (et_today - pd.offsets.BDay(n) + pd.Timedelta(hours=12)).tz_convert("UTC").to_pydatetime()
+
+
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
@@ -84,7 +96,7 @@ def _warm_tracker(tracker: ForecastTracker, symbol: str,
             # One row every h business days: every outcome is non-overlapping,
             # so n_per_model rows are n_per_model independent observations
             # (the count get_skill_weights judges min_obs on).
-            ts = datetime.now(timezone.utc) - pd.offsets.BDay(h + 2 + i * h)
+            ts = _bdays_ago(h + 2 + i * h)
             tracker.record_forecasts(symbol, h, {
                 MODEL_ARIMA: base_price + 0.2,        # near-perfect → low RMSE
                 MODEL_MONTE_CARLO: base_price + 2.0,  # off by ~2 → higher RMSE

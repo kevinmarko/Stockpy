@@ -365,6 +365,21 @@ class TestCalculateEdgeRatioIntradayOptIn:
     setting is True AND the caller supplies symbol + intraday_provider; any
     failure degrades to the existing daily history_df path."""
 
+    @pytest.fixture(autouse=True)
+    def _clock_just_after_the_trade(self, monkeypatch):
+        """FMP PR 4: an entry older than the vendor's 30-day hourly window is
+        never fetched, so the bar store's clock seam is pinned to the day
+        after these 2026-06 trades (the hourly window still reaches them)."""
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+
+        from data import historical_store
+
+        monkeypatch.setattr(
+            historical_store, "_now_et",
+            lambda: datetime(2026, 6, 25, 12, 0, tzinfo=ZoneInfo("America/New_York")),
+        )
+
     def _daily_history(self):
         idx = pd.date_range("2026-06-20", periods=5, freq="D")
         return _ohlc(
@@ -377,12 +392,20 @@ class TestCalculateEdgeRatioIntradayOptIn:
     def _hourly_history_with_wider_extremes(self):
         # Same calendar window as _daily_history but with a same-day spike
         # that daily bars would never resolve (intraday High 120 / Low 90).
-        idx = pd.date_range("2026-06-20 09:00", periods=10, freq="h")
+        # FMP PR 4 review: one bar before the entry and one after the exit
+        # (both outside the hold, so they never move the extremes) make the
+        # frame span the hold, as a real entry..today answer does; a frame
+        # that does not is neither used nor stored.
+        idx = pd.DatetimeIndex(
+            [pd.Timestamp("2026-06-19 15:00")]
+            + list(pd.date_range("2026-06-20 09:00", periods=10, freq="h"))
+            + [pd.Timestamp("2026-06-25 14:00")]
+        )
         return _ohlc(
             idx,
-            highs=[100.0, 120.0, 115.0, 110.0, 108.0, 106.0, 105.0, 104.0, 103.0, 102.0],
-            lows=[100.0, 99.0, 98.0, 97.0, 96.0, 90.0, 95.0, 96.0, 97.0, 98.0],
-            closes=[100.0, 110.0, 105.0, 103.0, 102.0, 98.0, 100.0, 101.0, 100.5, 100.0],
+            highs=[100.0, 100.0, 120.0, 115.0, 110.0, 108.0, 106.0, 105.0, 104.0, 103.0, 102.0, 100.0],
+            lows=[100.0, 100.0, 99.0, 98.0, 97.0, 96.0, 90.0, 95.0, 96.0, 97.0, 98.0, 100.0],
+            closes=[100.0, 100.0, 110.0, 105.0, 103.0, 102.0, 98.0, 100.0, 101.0, 100.5, 100.0, 100.0],
         )
 
     def test_setting_disabled_ignores_symbol_and_provider(self, monkeypatch):
@@ -814,6 +837,31 @@ class TestPortfolioHeatBreach:
             "AVOID (HEAT LIMIT)", "AVOID (HEAT LIMIT)", "HOLD",
         ]
 
+    def test_breach_rewrites_the_robinhood_advice_of_halted_rows(self):
+        """Batch review 13 (br005): evaluate_security wrote 'Accumulate more'
+        from the pre-halt BUY; after the heat halt rewrites the signal to
+        AVOID, the advice must not still say accumulate."""
+        ee = _patched_ee()
+        df = self._df()
+        df["Robinhood Advice"] = [
+            "Accumulate more. Current position up 5.00% (adj. for divs).",
+            "No current position. Follow system signal for entry.",
+            "Maintain existing 10 shares. Up 2.00%.",
+        ]
+        result = ee.evaluate_portfolio(df, account_equity=self.EQUITY)
+        advice = dict(zip(result["Symbol"], result["Robinhood Advice"]))
+        assert "Accumulate" not in advice["AAPL"] and "heat limit" in advice["AAPL"]
+        assert advice["MSFT"] == "No current position. Entry halted by the portfolio heat limit."
+        assert advice["XOM"] == "Maintain existing 10 shares. Up 2.00%."  # HOLD row untouched
+
+    def test_no_breach_leaves_the_robinhood_advice(self):
+        ee = _patched_ee()
+        df = self._df()
+        df["stop_loss_pct"] = [0.02, 0.02, 0.02]
+        df["Robinhood Advice"] = ["Accumulate more. x", "N/A", "N/A"]
+        result = ee.evaluate_portfolio(df, account_equity=self.EQUITY)
+        assert result["Robinhood Advice"].tolist() == ["Accumulate more. x", "N/A", "N/A"]
+
     def test_same_book_in_a_large_account_does_not_breach(self):
         # 6000 / 1,000,000 = 0.006 < 0.06: the held VaR is small relative to
         # the account, so no halt (the old formula halted on 0.20 here).
@@ -967,6 +1015,7 @@ class TestEvaluatePortfolioWithHistory:
             entry_ts=entry_ts,
             entry_price=100.0,
             shares=50.0,
+            strategy="main_pipeline",
         )
 
         original_store_init = transactions_store.TransactionsStore.__init__
@@ -1019,7 +1068,7 @@ class TestEvaluatePortfolioWithHistory:
     def _run(side, highs, lows, entry_ts=datetime(2026, 6, 20, 14, 30, 0)):
         store = transactions_store.TransactionsStore(db_url="sqlite:///:memory:")
         store.record_trade(symbol="AAPL", side=side, entry_ts=entry_ts,
-                           entry_price=100.0, shares=50.0)
+                           entry_price=100.0, shares=50.0, strategy="main_pipeline")
         original_store_init = transactions_store.TransactionsStore.__init__
 
         def mock_init(self, db_url=None, *, readonly=False, **kwargs):
@@ -1463,6 +1512,7 @@ class TestCalibrationCurveEdges:
             "entry_price": [100.0, 100.0, 100.0, 100.0, 100.0],
             "exit_price": [110.0, 90.0, 95.0, 105.0, 120.0],
             "side": ["long", "short", "long", None, "long"],
+            "strategy": ["main_pipeline"] * 5,
         })
         out = calibration_curve(self._Store(df), n_bins=10, min_trades_per_bin=4)
         assert len(out) == 10
@@ -1730,6 +1780,22 @@ class TestMaybeFetchIntradayHoldPeriod:
     ENTRY = pd.Timestamp("2026-03-02 15:00")
     EXIT = pd.Timestamp("2026-03-02 18:00")
 
+    @pytest.fixture(autouse=True)
+    def _clock_on_the_exit_day(self, monkeypatch):
+        """FMP PR 4: pin the bar store's clock to the exit day before the
+        16:30 ET cutoff, inside the 30-day hourly window, so every call here
+        fetches (a hold is stored, and then served, only once it is final;
+        tests/test_fmp_pr4_hold_window_bars.py covers that)."""
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+
+        from data import historical_store
+
+        monkeypatch.setattr(
+            historical_store, "_now_et",
+            lambda: datetime(2026, 3, 2, 15, 0, tzinfo=ZoneInfo("America/New_York")),
+        )
+
     def _call(self, provider, symbol="AAPL"):
         return EvaluationEngine._maybe_fetch_intraday_hold_period(
             symbol, provider, self.ENTRY, self.EXIT)
@@ -1793,7 +1859,8 @@ class TestEvaluatePortfolioBranches:
 
     def _trade_df(self, exit_ts="2026-06-24"):
         return pd.DataFrame({"entry_ts": ["2026-06-20"], "exit_ts": [exit_ts],
-                             "entry_price": [100.0], "side": ["long"]})
+                             "entry_price": [100.0], "side": ["long"],
+                             "strategy": ["main_pipeline"]})
 
     def test_fetch_technical_raw_provider_and_attribution_and_covar(self):
         class _Provider:

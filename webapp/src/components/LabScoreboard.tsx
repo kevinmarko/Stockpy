@@ -265,15 +265,35 @@ function Section({ s }: { s: LabScoreboardSection }) {
   );
 }
 
+// Every status the backend counts (pilots/lab_scoreboard.py::STATUSES), so the breakdown always
+// sums to the tile's test count (batch review 13, br008). A key the backend adds later and this
+// list lacks is still rendered, after these, by `summaryParts`.
 const SUMMARY_ORDER: Array<[LabScoreboardStatus, string]> = [
   ["collecting", "Collecting"],
   ["ready", "Ready to read"],
   ["decided", "Decided"],
+  ["adopted", "Adopted"],
+  ["rolled_back", "Rolled back"],
+  ["backtest_only", "Backtest only"],
   ["not_started", "Not started"],
   ["skipped", "Skipped"],
   ["paused", "Paused"],
+  ["control", "Control"],
   ["unavailable", "Unavailable"],
 ];
+
+/** "N label" parts for every non-zero status in `by`: known ones in SUMMARY_ORDER, then any
+ *  unknown key verbatim (never dropped, so the parts always sum to the test count). */
+export function summaryParts(by: Record<string, number | undefined>): string[] {
+  const known = new Set<string>(SUMMARY_ORDER.map(([k]) => k));
+  const parts = SUMMARY_ORDER.filter(([k]) => (by[k] ?? 0) > 0).map(
+    ([k, label]) => `${by[k]} ${label.toLowerCase()}`
+  );
+  for (const [k, n] of Object.entries(by)) {
+    if (!known.has(k) && (n ?? 0) > 0) parts.push(`${n} ${k.replace(/_/g, " ")}`);
+  }
+  return parts;
+}
 
 function Summary({ data }: { data: LabScoreboardSnapshot }) {
   const tr = data.track_record;
@@ -289,9 +309,7 @@ function Summary({ data }: { data: LabScoreboardSnapshot }) {
         <div className="tile-label">Paper tests (ex. controls)</div>
         <div className="tile-value num">{data.summary.tests}</div>
         <div style={{ ...muted, marginTop: 4 }}>
-          {SUMMARY_ORDER.filter(([k]) => (by[k] ?? 0) > 0)
-            .map(([k, label]) => `${by[k]} ${label.toLowerCase()}`)
-            .join(" · ") || "None."}
+          {summaryParts(by).join(" · ") || "None."}
         </div>
       </div>
     </div>

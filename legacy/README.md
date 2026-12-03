@@ -9,6 +9,16 @@ one you need to put the moved module back first.
 
 Add to this directory only when archiving, and record each move below.
 
+## Forecast-ledger horizon repair script (2026-11)
+
+Why: the 2026-11 script audit (finding w004) showed `scripts/repair_forecast_errors_horizon.py` re-corrupts the ledger. It opened a literal `~/.stockpy_local` path, built a write-mode `HistoricalStore()` and called `get_bars` (which can fetch and write `price_bars` even in its dry run), and under `--apply` rewrote `actual_price`/`squared_error` from today's dividend re-adjusted bars while ignoring `unscorable_reason`, which undoes the origin-scale scores of `scripts/rescore_forecast_ledger.py`. Its two jobs are now done by `scripts/score_pending_forecasts.py` (pending rows) and `scripts/rescore_forecast_ledger.py` (scored rows), both through `ForecastTracker`'s own rule on stored bars only. One thing the old script did that they do not: NULL an actual that was stamped before its due date. That was a one-time repair for the 2026-08 early-actualization bug, fixed in the tracker. Nothing active referenced the script (`docs/known_issues/audit_group_g_scripts_2026_11.md`).
+
+| Moved | Why |
+|---|---|
+| `scripts/repair_forecast_errors_horizon.py` -> `legacy/scripts/repair_forecast_errors_horizon.py` | Superseded and unsafe (see above). It had no test. `tests/test_audit_group_g_repair_script_retired.py` pins that it stays out of `scripts/`. |
+
+To restore: `git mv` it back, and first fix it as the audit said (resolve the DB via `db_config`, `HistoricalStore(readonly=True).read_stored_bars`, skip `unscorable_reason` rows, origin-scale rule).
+
 ## Streamlit leftovers and the `streamlit` dependency (2026-11)
 
 Why: the Streamlit app was deleted in 2026-09, but `streamlit>=1.37.0` was still in

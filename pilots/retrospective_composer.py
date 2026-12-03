@@ -447,6 +447,9 @@ class RetrospectiveComposer:
                 # One closed trade is not a book: no heat, no halt, no
                 # cycle-level "account equity unknown" warning per trade.
                 assess_portfolio_heat=False,
+                # The iso store holds strictly this one trade, which may be a
+                # manual one the operator asked to review: measure it as given.
+                model_trades_only=False,
             )
 
             if eval_df is not None and not eval_df.empty:

@@ -31,6 +31,7 @@ from validation.stress_scenarios import (
     format_stress_summary,
     compute_max_drawdown,
 )
+from validation.pbo_basis import pbo_basis
 from validation.thresholds import (
     PBO_MAX,
     DSR_MIN,
@@ -115,8 +116,8 @@ def _spy_return_series_yfinance(
     Returns ``None`` (never raises, never fabricates — CONSTRAINT #6/#4) on
     any fetch failure or empty response.
 
-    This is the FALLBACK tier — see :func:`_spy_return_series` below, which
-    tries FMP first and only calls this when FMP is unconfigured/unavailable.
+    Used only while ``EOD_BAR_STORE_ENABLED`` is off (PR 2b) -- see
+    :func:`_spy_return_series` below.
     """
     try:
         from data.market_data import get_provider
@@ -136,80 +137,71 @@ def _spy_return_series_yfinance(
 def _spy_return_series_fmp(
     oos_index: "pd.Index", start_date: str, end_date: str
 ) -> Optional["pd.Series"]:
-    """Fetch SPY daily returns via FMP — the SAME provider the strategy's own
-    price fetch already uses (``scripts/refresh_validations.py::_fetch_fmp_ohlcv_batch``,
-    migrated off yfinance 2026-08-21), reindexed to ``oos_index``.
+    """SPY daily returns from the FMP bar store (``data/eod_bar_store.py``,
+    PR 2b), reindexed to ``oos_index``: an OFFLINE read of the same
+    ``FMP_BARS_ADJUSTMENT`` variant the strategy-side bars use
+    (``scripts/refresh_validations.py`` tops SPY up in its admitted job).
 
-    Mirrors ``_fetch_fmp_ohlcv_batch``'s per-ticker fetch/reshape exactly
-    (same ``FMP_BARS_ADJUSTMENT`` variant resolution, same
-    ``data.market_data._fmp_bars_payload_to_df`` reshape helper) rather than
-    reimplementing the adjustment-convention-sensitive logic a second time —
-    CONSTRAINT #7.
-
-    Returns ``None`` (never raises — CONSTRAINT #6) on ANY failure: no
-    ``FMP_API_KEY`` configured (``historical_eod_full_range``'s first inner
-    call raises ``FMPUnavailable`` *synchronously*, not an empty return — the
-    whole call must be guarded, not just checked for ``None``), a malformed/
-    empty payload, or an empty ``Close`` series after dropping NaNs. Any
-    non-``None`` result is used as-is by the dispatcher below — this function
-    never second-guesses whether the result is "complete enough".
+    The harness is study code: it never fetches. Returns ``None`` (never
+    raises, never fabricates -- CONSTRAINT #6/#4) when the store does not cover
+    SPY through ``end_date``, holds no SPY bar on it, is switched off, or
+    yields an empty ``Close`` series.
     """
     try:
-        from data import fmp_client
-        from data.market_data import (
-            _fmp_bars_payload_to_df,
-            _warn_once_if_fmp_bars_adjustment_mismatched,
-        )
+        from data import eod_bar_store
+        from data.market_data import _warn_once_if_fmp_bars_adjustment_mismatched
         from settings import settings as _settings
 
+        if not eod_bar_store.store_enabled():
+            return None
         variant = str(
             getattr(_settings, "FMP_BARS_ADJUSTMENT", "dividend-adjusted")
             or "dividend-adjusted"
         )
         _warn_once_if_fmp_bars_adjustment_mismatched(variant)
-
-        payload = fmp_client.historical_eod_full_range(
-            "SPY", variant=variant, from_date=start_date, to_date=end_date,
-        )
-        df = _fmp_bars_payload_to_df(payload)
-        if df is None or df.empty:
-            return None
-        df.index = df.index.normalize()
-        df.sort_index(inplace=True)
+        df = eod_bar_store.get_store().read("SPY", variant, start_date, end_date)
         close = df["Close"].dropna()
         if close.empty:
             return None
         return close.pct_change().reindex(oos_index)
-    except Exception as exc:  # pragma: no cover - network/parse defensive
-        logger.debug("_spy_return_series_fmp failed (%s); falling back", exc)
+    except Exception as exc:  # noqa: BLE001 -- unavailable, never a raise (CONSTRAINT #6)
+        logger.debug("_spy_return_series_fmp: SPY unavailable from the bar store (%s)", exc)
         return None
 
 
 def _spy_return_series(
     oos_index: "pd.Index", start_date: str, end_date: str
 ) -> Optional["pd.Series"]:
-    """Fetch SPY daily returns over ``[start_date, end_date]`` reindexed to
-    ``oos_index``. Two-tier: **FMP-primary** (matches the strategy-side price
-    fetch's own provider post the 2026-08-21 migration, removing the
-    two-different-providers mismatch that could otherwise leave
-    ``equity_curve``/``macro_benchmark_curve`` covering different real-world
-    date ranges — see ``docs/known_issues/sp500_macro_overlay_yfinance_truncation.md``),
-    **yfinance-fallback** (CONSTRAINT #7) when FMP is unconfigured or fails
-    for any reason. Returns ``None`` (never raises — CONSTRAINT #6/#4) only
-    when BOTH tiers fail. The FMP tier is called through a defensive
-    try/except here too (belt-and-suspenders on top of
-    ``_spy_return_series_fmp``'s own internal guard) so this dispatcher's own
-    "never raises" contract holds even if that guard is ever bypassed.
+    """SPY daily returns over ``[start_date, end_date]`` reindexed to
+    ``oos_index``, from the FMP bar store (the same provider and variant as the
+    strategy-side price fetch, so ``equity_curve`` and
+    ``macro_benchmark_curve`` cover the same real-world dates; see
+    ``docs/known_issues/sp500_macro_overlay_yfinance_truncation.md``).
+
+    PR 2b (plan I7): while ``EOD_BAR_STORE_ENABLED`` is on there is **no
+    yfinance tier** -- a store that cannot serve SPY means the overlay is
+    unavailable (``None``), never another vendor's series. With the store
+    switched off (a metered pass-through) the provider path
+    (:func:`_spy_return_series_yfinance`) is used. Never raises.
     """
     try:
         spy_ret = _spy_return_series_fmp(oos_index, start_date, end_date)
     except Exception as exc:  # pragma: no cover - defensive, see docstring
-        logger.debug("_spy_return_series: FMP tier raised (%s); yfinance fallback", exc)
+        logger.debug("_spy_return_series: bar store tier raised (%s)", exc)
         spy_ret = None
     if spy_ret is not None:
-        logger.debug("_spy_return_series: served by FMP")
+        logger.debug("_spy_return_series: served by the FMP bar store")
         return spy_ret
-    logger.debug("_spy_return_series: FMP unavailable/failed; yfinance fallback")
+    try:
+        from data import eod_bar_store
+
+        store_on = eod_bar_store.store_enabled()
+    except Exception:  # noqa: BLE001 -- unknown = on (no other vendor)
+        store_on = True
+    if store_on:
+        logger.debug("_spy_return_series: SPY not in the bar store; overlay unavailable")
+        return None
+    logger.debug("_spy_return_series: bar store off; provider path")
     return _spy_return_series_yfinance(oos_index, start_date, end_date)
 
 
@@ -545,6 +537,11 @@ class ValidationReport:
             # browser's JSON.parse rejects. `deployable` above already failed
             # closed on it.
             "pbo": _json_float(self.pbo),
+            # What `pbo` is based on (validation/pbo_basis.py): "single_trial"
+            # when n_trials <= 1 -- PBO is the documented 0.0 convention, not
+            # a measurement, though it still passes the gate -- or "cpcv".
+            # None when pbo itself is NaN (unmeasured; never labelled).
+            "pbo_basis": pbo_basis(self.n_trials, self.pbo),
             "dsr": _json_float(self.dsr),
             # Exact inputs behind `dsr` (see ValidationReport.dsr_inputs),
             # NaN-free, for the family-wise multiple-testing sweep.
@@ -1571,6 +1568,7 @@ class StrategyValidationHarness:
             paths=report.paths,
             distribution=report.distribution.tolist(),
             n_trials=report.n_trials,
+            pbo_basis=pbo_basis(report.n_trials, report.pbo),
             is_options_selling=report.is_options_selling,
             stress_gate_passed=report.stress_gate_passed,
             stress_summary=format_stress_summary(report.stress_test_results) if report.is_options_selling else "",
@@ -1634,6 +1632,7 @@ class StrategyValidationHarness:
             pbo=report.pbo,
             mean_oos_sharpe=report.mean_oos_sharpe,
             n_trials=report.n_trials,
+            pbo_basis=pbo_basis(report.n_trials, report.pbo),
             paths=report.paths,
             distribution=report.distribution.tolist(),
             ann_freq=ann_freq,

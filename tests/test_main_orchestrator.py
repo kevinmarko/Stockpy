@@ -1739,3 +1739,55 @@ class TestExecuteBrokerOrdersResidualBranches:
             rows = EntryDecisionStore().read_frame()
             aaa = rows[rows["symbol"] == "AAA"]
             assert list(zip(aaa["outcome"], aaa["reason"])) == [("skipped", "submit_error")]
+
+
+# ---------------------------------------------------------------------------
+# sw096: --dry-run / DRY_RUN reaches BrokerExecutionStep as an OrderManager
+# dry run. Pin for the one link no other test covered: _main_body_impl puts
+# the effective dry-run flag on RunContext.force_account, which
+# BrokerExecutionStep hands to _execute_broker_orders as ``dry_run``
+# (tests/test_production_steps_coverage_wave2.py) and _execute_broker_orders
+# hands to OrderManager (tests/test_execute_broker_orders.py::
+# test_dry_run_never_reaches_broker). main() merges --dry-run with
+# settings.DRY_RUN (TestMainEntryPoint above).
+# ---------------------------------------------------------------------------
+
+class TestDryRunReachesTheRunContext:
+    def _capture(self, monkeypatch, effective_dry_run, mode="full"):
+        import pipeline.runner as runner_mod
+        from pipeline import production_steps as ps
+
+        seen = {}
+
+        class _Runner:
+            def __init__(self, steps):
+                seen["steps"] = [type(s).__name__ for s in steps]
+
+            async def run(self, ctx, progress=None):
+                seen["ctx"] = ctx
+
+        monkeypatch.setattr(runner_mod, "AsyncPipelineRunner", _Runner)
+        monkeypatch.setattr(mo, "_dispatch_daily_summary", lambda ctx: None)
+        monkeypatch.setattr(mo, "telemetry", mock.MagicMock())
+        monkeypatch.setattr("pipeline.cycle_steps_record.write_cycle_steps",
+                            lambda *a, **k: None)
+        asyncio.run(mo._main_body_impl(effective_dry_run, data_engine=MockDataEngine(),
+                                       mode=mode, force=True))
+        assert ps.BrokerExecutionStep.__name__ in seen["steps"]
+        return seen["ctx"]
+
+    @pytest.mark.parametrize("flag", [True, False])
+    def test_effective_dry_run_is_the_contexts_force_account(self, monkeypatch, flag):
+        ctx = self._capture(monkeypatch, flag)
+        assert ctx.force_account is flag
+
+    def test_broker_step_passes_force_account_as_dry_run(self, monkeypatch):
+        """BrokerExecutionStep reads ctx.force_account as the dry-run flag
+        (``effective_dry_run = ctx.force_account``); pinned at the source so a
+        rename cannot silently drop it."""
+        import inspect
+        from pipeline import production_steps as ps
+
+        src = inspect.getsource(ps.BrokerExecutionStep.run)
+        assert "effective_dry_run = ctx.force_account" in src
+        assert "ctx.dashboard_df, effective_dry_run" in src

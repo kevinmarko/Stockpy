@@ -82,7 +82,7 @@ class TestBackfillBridgeOutcomeSignAndDateAggregation:
         out = compute_backfill_cpcv_metrics(
             X, sign, target, dates_s, horizon_days=10, theta_c=0.0, n_estimators=5,
         )
-        assert out == {"cpcv_dsr": None, "pbo": None, "mean_oos_sharpe": None}
+        assert out == {"cpcv_dsr": None, "pbo": None, "mean_oos_sharpe": None, "selected_params": None}
 
         # One CPCV row per DATE (40), not per event (200). Each per-date
         # outcome is a 10-trading-day result, so it is annualized with

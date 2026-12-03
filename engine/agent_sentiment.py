@@ -5,6 +5,7 @@ Processes and aggregates sentiment scores from multiple AI agent sources (e.g.,
 LLMs, RAG-based analysis) for a given universe of tickers. Used to augment
 the primary technical and fundamental signals in the strategy engine.
 """
+import asyncio
 import logging
 import pydantic
 from typing import Dict, Any
@@ -115,7 +116,10 @@ async def analyze_sentiment(ticker: str) -> Dict[str, Any]:
                 # means credibility is UNMEASURED: None + a reason, never a
                 # neutral-looking 0.5 (CONSTRAINT #4). The LLM's own
                 # self-reported credibility_score is not trusted as a measure.
-                avg_cred, reason = _measured_credibility(ticker)
+                # Off the event loop: a network headline fetch plus scoring
+                # (which may call an LLM verifier) blocks for seconds
+                # (CLAUDE.md "No blocking I/O in async def"; br014).
+                avg_cred, reason = await asyncio.to_thread(_measured_credibility, ticker)
                 result["credibility_score"] = avg_cred
                 if avg_cred is None:
                     result["credibility_unavailable"] = reason

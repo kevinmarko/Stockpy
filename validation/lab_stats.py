@@ -177,12 +177,19 @@ def annualized_sharpe(returns: pd.Series) -> Optional[float]:
 
 def max_drawdown(returns: pd.Series) -> Optional[float]:
     """Largest peak-to-trough fall of the compounded equity curve, as a
-    negative fraction (``-0.25`` is a 25% drawdown). ``None`` if empty."""
+    negative fraction (``-0.25`` is a 25% drawdown). ``None`` if empty.
+
+    The running peak starts at the starting capital 1.0, so a loss on the very
+    first day is a drawdown (audit w043, 2026-11-30: ``equity.cummax()`` alone
+    read returns ``[-0.60, 0.0]`` as no drawdown). Same rule as
+    ``validation/stress_scenarios.compute_max_drawdown`` and
+    ``validation/paper_rules_replay._max_drawdown``.
+    """
     x = _clean(returns)
     if x.empty:
         return None
     equity = (1.0 + x).cumprod()
-    peak = equity.cummax()
+    peak = equity.cummax().clip(lower=1.0)
     return float((equity / peak - 1.0).min())
 
 

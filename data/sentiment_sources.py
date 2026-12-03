@@ -125,7 +125,7 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple, Type
+from typing import Any, Dict, Iterable, List, Optional, Tuple, Type
 from zoneinfo import ZoneInfo
 
 import requests
@@ -305,6 +305,29 @@ class SentimentSource(ABC):
         """
         raise NotImplementedError(f"{type(self).__name__} does not report fetch coverage")
 
+    # Fetch pacing (2026-12-01). A source whose host rate-limits a per-symbol
+    # request every cycle can ask the composite to request each symbol at most
+    # once per ``min_refetch_interval()`` and at most ``max_symbols_per_cycle()``
+    # symbols per ingestion cycle. ``None`` (the default) = every cycle, as
+    # before. ``fetch_checked`` is ``fetch`` that can tell a failed request
+    # (``None``: the symbol stays due) from a genuinely empty feed (``[]``).
+    def min_refetch_interval(self) -> Optional[timedelta]:
+        return None
+
+    def max_symbols_per_cycle(self) -> int:
+        return 0
+
+    def fetch_checked(self, symbol: str, since: datetime) -> Optional[List[SentimentDocument]]:
+        return self.fetch(symbol, since)
+
+    def covered_through(self, symbol: str, until: datetime) -> datetime:
+        """The newest instant the LAST ``fetch_range(symbol, ..., until)`` call
+        actually covered: ``until`` unless the source served coverage that
+        ends a little before it. The composite persists this, not ``until``, as
+        the fetched-through mark, so what lies between is asked again next time
+        and never skipped (batch review 14, br010)."""
+        return until
+
 
 # ---------------------------------------------------------------------------
 # Financial Modeling Prep (FMP) — company news, opt-in primary source.
@@ -327,13 +350,13 @@ class FMPNewsSource(SentimentSource):
     follower data) -- ``author_followers``/``account_age_days`` stay
     ``None``.
 
-    Paginates up to ``settings.FMP_NEWS_MAX_PAGES`` pages of
-    ``settings.FMP_NEWS_PAGE_LIMIT`` articles each, bounded by ``since`` on
-    the client side (FMP's own ``from``/``to`` params bound the window, but
-    a page may still straddle ``since`` at its tail, so each article is also
-    checked individually) and by ``deadline_exceeded()`` between pages so a
-    ``CompositeSentimentSource``-assigned wall-clock budget is respected
-    for a source that internally loops (same seam ``GDELTSource`` uses).
+    Articles come from the persisted per-symbol news store
+    (``data/fmp_news_store.py``) that the news catalyst signal shares: the
+    store pages ``/news/stock`` only for what can have changed (bounded by
+    ``FMP_NEWS_MAX_PAGES``), checking ``deadline_exceeded()`` before every
+    page so a ``CompositeSentimentSource``-assigned wall-clock budget is
+    respected (same seam ``GDELTSource`` uses), and each article is checked
+    against ``[since, until]`` individually.
     Scoring goes through the batched ``score_headlines()`` path (one FinBERT
     forward pass for the whole page, not one call per headline), matching
     ``NewsCatalystSignal.pre_compute()``'s convention.
@@ -347,6 +370,22 @@ class FMPNewsSource(SentimentSource):
     # instead of the newest-archived-document mark skipping it for good.
     reports_coverage = True
 
+    def __init__(self) -> None:
+        self._through: Dict[str, datetime] = {}
+        self._through_lock = threading.Lock()
+
+    def covered_through(self, symbol: str, until: datetime) -> datetime:
+        with self._through_lock:
+            through = self._through.get(str(symbol).strip().upper())
+        return until if through is None else min(until, through)
+
+    def _note_through(self, symbol: str, through: Optional[datetime]) -> None:
+        with self._through_lock:
+            if through is None:
+                self._through.pop(str(symbol).strip().upper(), None)
+            else:
+                self._through[str(symbol).strip().upper()] = through
+
     def fetch(self, symbol: str, since: datetime) -> List[SentimentDocument]:
         docs, _ = self.fetch_range(symbol, since, datetime.now(timezone.utc))
         return docs
@@ -355,15 +394,21 @@ class FMPNewsSource(SentimentSource):
         self, symbol: str, since: datetime, until: datetime,
     ) -> Tuple[List[SentimentDocument], Optional[datetime]]:
         """Articles published in ``[since, until]`` plus fetch coverage (see
-        ``SentimentSource.fetch_range``).
+        ``SentimentSource.fetch_range``), served from the persisted per-symbol
+        news store (``data/fmp_news_store.py``, FMP PR 3) that the news
+        catalyst signal shares.
 
-        Pages run newest-first. Pagination that ends on its own (a short or
-        empty page) covers the whole range and reports ``since``; that
-        includes the part older than ``NEWS_LOOKBACK_DAYS``, which this plan
-        does not serve, so there is nothing more to fetch there (GDELT's
-        floor rule). A run cut by the deadline, the page cap or an FMP error
-        reports the oldest ``publishedDate`` it reached; a failure on the
-        first page, or no FMP key, reports ``None`` (nothing claimed).
+        The store first fetches only what can have changed since its stored
+        coverage (one small newest-gap page once the window is stored, or
+        nothing at all when the news catalyst fetched the symbol this cycle),
+        so the composite's 24 h re-ask overlap costs nothing on the network.
+        The reported coverage is the store's: its complete interval when that
+        is current (``since`` itself when it reaches ``since``, as a complete
+        walk did before), the part a walk cut by the deadline, the page cap or
+        an FMP error reached, or ``None`` when nothing completed (FMP
+        unavailable with nothing stored, no FMP key). The part older than
+        ``NEWS_LOOKBACK_DAYS`` is not served on this plan and counts as
+        covered (GDELT's floor rule).
         """
         try:
             from settings import settings as _settings
@@ -373,15 +418,13 @@ class FMPNewsSource(SentimentSource):
             if not getattr(_settings, "FMP_API_KEY", None):
                 return [], None
 
-            from data.fmp_client import FMPUnavailable, parse_news_published_date, stock_news
+            from data.fmp_news_store import get_news_store
             from signals.news_catalyst import (
                 _distribution_to_signed,
                 _get_finbert_pipeline,
                 score_headlines,
             )
 
-            page_limit = int(getattr(_settings, "FMP_NEWS_PAGE_LIMIT", 100) or 100)
-            max_pages = int(getattr(_settings, "FMP_NEWS_MAX_PAGES", 10) or 10)
             now = datetime.now(timezone.utc)
             until = min(until, now)
             # Never ask further back than the headline signal's own window
@@ -395,63 +438,56 @@ class FMPNewsSource(SentimentSource):
                 since = max(since, now - timedelta(days=news_days))
             if since > until:
                 return [], requested_since
-            from_date = since.astimezone(timezone.utc).date().isoformat()
-            to_date = until.astimezone(timezone.utc).date().isoformat()
 
-            raw_articles: List[Dict[str, Any]] = []
-            complete = False
-            pages_ok = 0
-            for page in range(max_pages):
-                if self.deadline_exceeded():
-                    break
-                try:
-                    batch = stock_news(
-                        symbol,
-                        from_date=from_date,
-                        to_date=to_date,
-                        page=page,
-                        limit=page_limit,
-                    )
-                except FMPUnavailable as exc:
-                    logger.info("FMPNewsSource.fetch(%s) unavailable: %s", symbol, exc)
-                    break
-                if not isinstance(batch, list):
-                    break
-                pages_ok += 1
-                if not batch:
-                    complete = True
-                    break
-                raw_articles.extend(batch)
-                if len(batch) < page_limit:
-                    complete = True  # short page -- no more to fetch
-                    break
+            # Coverage that ends within RECENT_FETCH_SECONDS of ``until`` (the
+            # batched refresh a minute earlier) is served as it is, instead of
+            # one incremental request per symbol every cycle (batch review 14,
+            # br010). Nothing is lost: the stretch up to ``until`` is reported
+            # through ``covered_through``, so the composite persists the
+            # actually covered time and the next ingestion asks from there.
+            from data import fmp_news_store as _fns
 
-            dated = [
-                (article, parse_news_published_date(str(article.get("publishedDate", ""))))
-                for article in raw_articles
-            ]
-            if complete:
-                reached: Optional[datetime] = requested_since
-            elif pages_ok == 0:
-                reached = None
+            grace = timedelta(seconds=float(_fns.RECENT_FETCH_SECONDS))
+            required = until - grace
+            self._note_through(symbol, None)
+            window = get_news_store().ensure_fresh(
+                symbol, since, now=now, deadline_exceeded=self.deadline_exceeded,
+                require_through=required,
+            )
+            # [window.reached, window.complete_through] is complete in what the
+            # store served; the contract here is [reached, covered_through].
+            if (
+                window.reached is None
+                or window.complete_through is None
+                or window.complete_through.timestamp() < int(required.timestamp())
+            ):
+                reached: Optional[datetime] = None
+            elif window.reached <= since:
+                reached = requested_since
             else:
-                stamps = [d for _, d in dated if d is not None]
-                # Oldest article reached, never claimed below the window.
-                reached = min(max(min(stamps), since), until) if stamps else None
+                reached = min(window.reached, until)
+            if reached is not None and window.complete_through is not None:
+                self._note_through(symbol, min(window.complete_through, until))
 
-            if not raw_articles:
+            until_ts = until.timestamp()
+            articles = [
+                a for a in window.articles
+                if isinstance(a.get("datetime"), (int, float)) and a["datetime"] <= until_ts
+            ]
+            if not articles:
                 return [], reached
 
             pipeline = _get_finbert_pipeline() if _settings.FINBERT_ENABLED else None
-            headlines = [str(a.get("title", "")) for a in raw_articles]
+            headlines = [str(a.get("headline", "")) for a in articles]
             scored = score_headlines(headlines, pipeline=pipeline)
 
             docs: List[SentimentDocument] = []
-            for (article, as_of), dist in zip(dated, scored):
-                title = str(article.get("title", ""))
+            for article, dist in zip(articles, scored):
+                title = str(article.get("headline", ""))
                 if not title:
                     continue
-                if as_of is None or as_of < since:
+                as_of = datetime.fromtimestamp(float(article["datetime"]), tz=timezone.utc)
+                if as_of < since:
                     continue
                 score = max(-1.0, min(1.0, _distribution_to_signed(dist)))
                 docs.append(SentimentDocument(
@@ -527,12 +563,37 @@ class YahooRSSSource(SentimentSource):
     name = "yahoo_rss"
     _FEED_URL = "https://feeds.finance.yahoo.com/rss/2.0/headline"
 
+    def min_refetch_interval(self) -> Optional[timedelta]:
+        """``YAHOO_RSS_MIN_REFETCH_HOURS`` (default 24), ``None`` when 0 or
+        unreadable (= fetch every cycle, the pre-2026-12 behaviour)."""
+        try:
+            from settings import settings as _settings
+            hours = float(_settings.YAHOO_RSS_MIN_REFETCH_HOURS)
+        except Exception:  # noqa: BLE001 - CONSTRAINT #6
+            return None
+        if not (hours > 0.0) or math.isinf(hours):
+            return None
+        return timedelta(hours=hours)
+
+    def max_symbols_per_cycle(self) -> int:
+        try:
+            from settings import settings as _settings
+            return max(0, int(_settings.YAHOO_RSS_MAX_SYMBOLS_PER_CYCLE))
+        except Exception:  # noqa: BLE001 - CONSTRAINT #6
+            return 0
+
     def fetch(self, symbol: str, since: datetime) -> List[SentimentDocument]:
+        return self.fetch_checked(symbol, since) or []
+
+    def fetch_checked(self, symbol: str, since: datetime) -> Optional[List[SentimentDocument]]:
+        """Documents for ``symbol``, ``[]`` for a feed with nothing new, ``None``
+        when the request did not happen or failed (429 cooldown, HTTP error,
+        parse error): the composite then leaves the symbol due."""
         try:
             from bs4 import BeautifulSoup
             if not _yahoo_rss_acquire():
                 logger.debug("YahooRSSSource.fetch(%s) skipped: 429 cooldown open.", symbol)
-                return []
+                return None
             resp = requests.get(
                 self._FEED_URL,
                 params={"s": symbol, "region": "US", "lang": "en-US"},
@@ -556,7 +617,7 @@ class YahooRSSSource(SentimentSource):
             return docs
         except Exception as exc:
             logger.warning("YahooRSSSource.fetch(%s) failed: %s", symbol, exc)
-            return []
+            return None
 
     @staticmethod
     def _parse_pubdate(raw: str) -> Optional[datetime]:
@@ -1696,20 +1757,27 @@ _EDGAR_DATE_ONLY_STAMP_HOUR_ET = 20  # after the 16:00 close and the 17:30 EDGAR
 def _edgar_filing_stamp(date_str: Any, acceptance: Any = None) -> Optional[datetime]:
     """UTC as-of timestamp for an EDGAR filing, never earlier than it was public.
 
-    ``acceptance`` (the submissions feed's ``acceptanceDateTime``, UTC, e.g.
-    ``2026-11-02T21:05:33.000Z``) is the real moment the filing became public and
-    is used when present. A date-only ``filingDate`` / EFTS ``file_date`` is
+    ``acceptance`` (the submissions feed's ``acceptanceDateTime``, e.g.
+    ``2026-11-02T16:05:33.000Z``) is the moment the filing became public and is
+    used when present. Its timezone is not verified: SEC index pages show
+    acceptance times in Eastern time, and the feed may append ``Z`` to an ET
+    wall clock. The wall clock is therefore read both as America/New_York and
+    as UTC and the LATER instant is used, so the stamp can never precede
+    publication whichever convention the feed uses (an ET reading is the later
+    one for any US offset; batch review 13, br001). A date-only ``filingDate`` / EFTS ``file_date`` is
     stamped 20:00 America/New_York ON that date, not 00:00 UTC: midnight UTC is
     19:00/20:00 ET on the PREVIOUS day, i.e. before the filing existed, which
     leaks it into the prior session. Returns None when neither parses.
     """
     if isinstance(acceptance, str) and acceptance.strip():
         try:
-            return datetime.strptime(acceptance.strip()[:19], "%Y-%m-%dT%H:%M:%S").replace(
-                tzinfo=timezone.utc
-            )
+            wall = datetime.strptime(acceptance.strip()[:19], "%Y-%m-%dT%H:%M:%S")
         except ValueError:
-            pass
+            wall = None
+        if wall is not None:
+            as_utc = wall.replace(tzinfo=timezone.utc)
+            as_et = wall.replace(tzinfo=ZoneInfo("America/New_York")).astimezone(timezone.utc)
+            return max(as_utc, as_et)
     if not date_str or not isinstance(date_str, str):
         return None
     try:
@@ -1790,15 +1858,28 @@ class EdgarSource(SentimentSource):
             cik = self._lookup_cik(symbol, headers)
             if cik is None:
                 return []
-            # Every SEC request takes a turn on the one process-wide (and
-            # cross-process) EDGAR throttle; this always-on path used to skip it
+            # The submissions index is read through the on-disk cache shared with
+            # the companyfacts filing check (data/edgar_disk_cache.py): one
+            # download per symbol per SUBMISSIONS_SENTIMENT_TTL_SECONDS (4 h),
+            # not one per hourly cycle. Every SEC request still takes a turn on
+            # the one process-wide (and cross-process) EDGAR throttle; this
+            # always-on path used to skip it
             # (docs/known_issues/edgar_sentiment_source_unthrottled_requests_2026_11.md).
-            _throttle()
-            resp = requests.get(
-                self._SUBMISSIONS_URL.format(cik=cik), headers=headers, timeout=10,
+            from data import edgar_disk_cache
+
+            def _download(cik10: str) -> Any:
+                _throttle()
+                resp = requests.get(
+                    self._SUBMISSIONS_URL.format(cik=cik10), headers=headers, timeout=10,
+                )
+                resp.raise_for_status()
+                return resp.json()
+
+            payload = edgar_disk_cache.get_submissions(
+                cik, _download, edgar_disk_cache.SUBMISSIONS_SENTIMENT_TTL_SECONDS,
             )
-            resp.raise_for_status()
-            payload = resp.json()
+            if payload is None:
+                return []
             recent = payload.get("filings", {}).get("recent", {})
             forms = recent.get("form", [])
             dates = recent.get("filingDate", [])
@@ -1852,7 +1933,16 @@ class EdgarSource(SentimentSource):
             with self._ticker_to_cik_lock:
                 mapping = self._ticker_to_cik
                 if mapping is None:
+                    from data import edgar_disk_cache
                     from data.edgar_fundamentals import _throttle
+                    # One ticker map per day for the whole platform: a copy on
+                    # disk (written by get_cik or by an earlier call here)
+                    # replaces the multi-MB download.
+                    disk_map = edgar_disk_cache.read_cik_map()
+                    if disk_map:
+                        mapping = {t: str(int(c)) for t, c in disk_map.items()}
+                        self._ticker_to_cik = mapping
+                        return mapping.get(symbol.upper())
                     try:
                         _throttle()
                         resp = requests.get(self._TICKERS_URL, headers=headers, timeout=10)
@@ -1864,7 +1954,12 @@ class EdgarSource(SentimentSource):
                         }
                     except Exception as exc:
                         logger.warning("EdgarSource: Failed to fetch CIK mapping: %s", exc)
-                        return None
+                        stale_map = edgar_disk_cache.read_cik_map(allow_stale=True)
+                        if not stale_map:
+                            return None
+                        mapping = {t: str(int(c)) for t, c in stale_map.items()}
+                    else:
+                        edgar_disk_cache.write_cik_map(edgar_disk_cache.cik_map_from_payload(payload))
                     self._ticker_to_cik = mapping
         return mapping.get(symbol.upper())
 
@@ -2146,6 +2241,19 @@ _SOURCE_REGISTRY: Dict[str, Type[SentimentSource]] = {
 }
 
 
+def _covered_through(source: Any, symbol: str, now: datetime) -> datetime:
+    """What the source's last ``fetch_range`` covered, never later than ``now``
+    and never missing: a source without the hook (or a failing one) covered
+    through ``now`` as before."""
+    try:
+        through = source.covered_through(symbol, now)
+        if isinstance(through, datetime) and through.tzinfo is not None:
+            return min(through, now)
+    except Exception:  # noqa: BLE001
+        pass
+    return now
+
+
 class CompositeSentimentSource:
     """Fans out to every enabled source (``settings.SENTIMENT_SOURCES``),
     applies shared preprocessing (trading-day roll, dedup, optional
@@ -2175,6 +2283,17 @@ class CompositeSentimentSource:
         # once per cycle; updated in place when ``fetch_and_archive`` persists
         # a new interval. ``None`` = not loaded yet.
         self._fetch_coverage: Optional[Dict[Tuple[str, str], Tuple[datetime, datetime]]] = None
+        # Per-cycle pacing state of the sources that ask for it
+        # (``SentimentSource.min_refetch_interval``): requests started this
+        # cycle per source, and the symbols ``plan_cycle`` allowed (stalest
+        # first). Cleared by ``reset_cycle``.
+        self._paced_attempts: Dict[str, int] = {}
+        self._paced_plan: Dict[str, set] = {}
+        # br15-003: when a paced request last FAILED per (symbol, source), kept
+        # across cycles (not cleared by ``reset_cycle``). Ordering only: a name
+        # that keeps failing stays due but sorts behind never-fetched and older
+        # names, so it cannot take every capped slot forever.
+        self._paced_failed_at: Dict[Tuple[str, str], datetime] = {}
 
     @staticmethod
     def _build_enabled_sources() -> Dict[str, SentimentSource]:
@@ -2222,6 +2341,112 @@ class CompositeSentimentSource:
         with self._state_lock:
             self._high_water_marks = None
             self._fetch_coverage = None
+            self._paced_attempts = {}
+            self._paced_plan = {}
+
+    @staticmethod
+    def _paced_last_fetch(
+        record: Optional[Tuple[datetime, datetime]], now: datetime,
+    ) -> Optional[datetime]:
+        """When a paced (symbol, source) was last fetched and archived: the
+        ``covered_to`` of its ``sentiment_fetch_coverage`` row. ``None`` (= due)
+        when there is no row or it is naive or in the future."""
+        if record is None:
+            return None
+        hi = record[1]
+        if not isinstance(hi, datetime) or hi.tzinfo is None or hi > now:
+            return None
+        return hi
+
+    def plan_cycle(self, symbols: Iterable[str]) -> None:
+        """Optional: announce this cycle's symbols (after ``reset_cycle``) so a
+        paced source (``SentimentSource.min_refetch_interval``) requests the
+        STALEST due symbols first, up to its ``max_symbols_per_cycle``, instead
+        of the first ones the caller happens to reach. Without it the cap is
+        first come, first served. Best-effort: never raises (CONSTRAINT #6)."""
+        try:
+            now = datetime.now(timezone.utc)
+            names = [str(sym).upper() for sym in symbols]
+            coverage = self._get_fetch_coverage()
+            for name, source in self._sources.items():
+                interval_fn = getattr(source, "min_refetch_interval", None)
+                interval = interval_fn() if callable(interval_fn) else None
+                if not isinstance(interval, timedelta):
+                    continue
+                source_name = getattr(source, "name", "") or name
+                due: List[Tuple[datetime, str]] = []
+                for key in dict.fromkeys(names):
+                    last = self._paced_last_fetch(coverage.get((key, source_name)), now)
+                    if last is None or now - last >= interval:
+                        order = last or datetime.min.replace(tzinfo=timezone.utc)
+                        failed_at = self._paced_failed_at.get((key, source_name))
+                        if failed_at is not None and failed_at > order:
+                            order = failed_at
+                        due.append((order, key))
+                due.sort()
+                cap = int(source.max_symbols_per_cycle())
+                chosen = due if cap <= 0 else due[:cap]
+                with self._state_lock:
+                    self._paced_plan[name] = {key for _, key in chosen}
+                if len(chosen) < len(due):
+                    logger.info(
+                        "CompositeSentimentSource: %s paced to %d of %d due symbol(s) "
+                        "this cycle (stalest first); the rest wait for later cycles.",
+                        source_name, len(chosen), len(due),
+                    )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("CompositeSentimentSource.plan_cycle failed: %s", exc)
+
+    def _paced_fetch(
+        self,
+        name: str,
+        source: SentimentSource,
+        interval: timedelta,
+        symbol: str,
+        symbol_key: str,
+        since_src: datetime,
+        now_utc: datetime,
+    ) -> Tuple[List[SentimentDocument], Optional[Tuple[datetime, datetime]]]:
+        """Fetch a paced source for one symbol only when it is due and the
+        cycle's cap allows it. Returns ``(docs, new_marker)``; ``new_marker``
+        is ``(now, now)`` after a request that completed (``fetch_checked``
+        returned a list), persisted by ``fetch_and_archive`` after the archive
+        write. A symbol that is not due or over the cap makes NO request."""
+        source_name = getattr(source, "name", "") or name
+        last = self._paced_last_fetch(
+            self._get_fetch_coverage().get((symbol_key, source_name)), now_utc,
+        )
+        if last is not None and now_utc - last < interval:
+            logger.debug(
+                "CompositeSentimentSource: %s for %s fetched %s, not due for %.1f h; skipped.",
+                source_name, symbol_key, last.isoformat(timespec="seconds"),
+                (interval - (now_utc - last)).total_seconds() / 3600.0,
+            )
+            return [], None
+        cap = int(source.max_symbols_per_cycle())
+        with self._state_lock:
+            plan = self._paced_plan.get(name)
+            if plan is not None and symbol_key not in plan:
+                allowed = False
+            elif cap > 0 and self._paced_attempts.get(name, 0) >= cap:
+                allowed = False
+            else:
+                allowed = True
+                self._paced_attempts[name] = self._paced_attempts.get(name, 0) + 1
+        if not allowed:
+            logger.debug(
+                "CompositeSentimentSource: %s for %s is due but over this cycle's "
+                "cap (%d); skipped until a later cycle.", source_name, symbol_key, cap,
+            )
+            return [], None
+        docs = source.fetch_checked(symbol, since_src)
+        if docs is None:
+            with self._state_lock:
+                self._paced_failed_at[(symbol_key, source_name)] = now_utc
+            return [], None  # the request failed: stays due (behind the others, br15-003)
+        with self._state_lock:
+            self._paced_failed_at.pop((symbol_key, source_name), None)
+        return list(docs), (now_utc, now_utc)
 
     def _get_fetch_coverage(self) -> Dict[Tuple[str, str], Tuple[datetime, datetime]]:
         """The persisted per-(symbol, source) fetched-through intervals, read
@@ -2283,20 +2508,23 @@ class CompositeSentimentSource:
                 record = None
         if record is None:
             docs, reached = source.fetch_range(symbol, lookback_start, now)
-            return list(docs), ((reached, now) if reached is not None else None)
+            through = _covered_through(source, symbol, now)
+            return list(docs), ((reached, through) if reached is not None else None)
 
         lo, hi = record
         docs: List[SentimentDocument] = []
         newest_since = max(lookback_start, hi - overlap)
         if newest_since < now:
             new_docs, reached = source.fetch_range(symbol, newest_since, now)
+            through = _covered_through(source, symbol, now)  # before the older call below
             docs.extend(new_docs)
         else:
             reached = now
+            through = now
         if reached is None:
             return docs, None
         if reached > hi:
-            return docs, (reached, now)
+            return docs, (reached, through)
         covered_from = min(lo, reached)
         if covered_from > lookback_start and not source.deadline_exceeded():
             older_until = min(now, covered_from + overlap)
@@ -2304,7 +2532,7 @@ class CompositeSentimentSource:
             docs.extend(old_docs)
             if older_reached is not None and older_reached <= older_until:
                 covered_from = min(covered_from, older_reached)
-        return docs, (covered_from, now)
+        return docs, (covered_from, max(hi, through))
 
     def _persist_fetch_coverage(
         self, updates: Dict[Tuple[str, str], Tuple[datetime, datetime]],
@@ -2488,7 +2716,19 @@ class CompositeSentimentSource:
                     since_src = self._since_for_source(
                         lookback_start, marks.get((symbol_key, source_name)), overlap, now_utc,
                     )
-                    docs = source.fetch(symbol, since_src)
+                    paced_fn = getattr(source, "min_refetch_interval", None)
+                    paced_interval = paced_fn() if callable(paced_fn) else None
+                    if not isinstance(paced_interval, timedelta):
+                        paced_interval = None
+                    if paced_interval is not None:
+                        docs, marker = self._paced_fetch(
+                            name, source, paced_interval, symbol, symbol_key,
+                            since_src, now_utc,
+                        )
+                        if marker is not None:
+                            coverage_updates[(symbol_key, source_name)] = marker
+                    else:
+                        docs = source.fetch(symbol, since_src)
                 with self._state_lock:
                     self._consecutive_failures[name] = 0
             except Exception as exc:

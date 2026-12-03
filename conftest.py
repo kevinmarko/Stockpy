@@ -397,35 +397,49 @@ def _isolate_validation_runs_db_in_tests(monkeypatch: pytest.MonkeyPatch) -> Non
 
 
 @pytest.fixture(autouse=True)
-def _isolate_repo_watchlist_in_tests(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Tests never read the operator's repo-root ``watchlist.txt``.
+def _isolate_repo_watchlist_in_tests(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
+    """Tests never read or write the operator's repo-root ``watchlist.txt``.
 
     ``RunContext.watchlist_file`` and ``pipeline.advisory_inputs.WATCHLIST_FILE``
     are the bare relative path ``"watchlist.txt"``, so under pytest started from
     a checkout that holds the operator's real (gitignored) watchlist the
     universe gained ~27 extra names and ``test_main_body_engine_injection``
     saw them instead of ``["AAPL"]`` (2026-11-23,
-    docs/known_issues/pytest_loads_live_dotenv_2026_11.md). Only a path that
-    is ``<repo>/watchlist.txt`` is redirected (to a file that does not
-    exist); a test's own tmp watchlist, or one written into a chdir'd tmp dir,
-    resolves elsewhere and is read as before.
+    docs/known_issues/pytest_loads_live_dotenv_2026_11.md). The writers
+    (``pilots.watchlist_writer``, the daemon's discovery auto-watch step) default
+    to the same relative path. Only a path that is ``<repo>/watchlist.txt`` is
+    redirected, for the loader and for every writer, to one per-test file that
+    does not exist until the test writes it; a test's own tmp watchlist, or one
+    in a chdir'd tmp dir, resolves elsewhere and is used as before.
     """
     from pathlib import Path
 
     import data.portfolio_sync as _ps
+    import pilots.watchlist_writer as _ww
 
-    _repo_watchlist = Path(os.path.abspath(os.path.dirname(__file__))) / "watchlist.txt"
-    _real = _ps.load_env_watchlist
+    _repo_watchlist = os.path.realpath(
+        os.path.join(os.path.dirname(os.path.abspath(__file__)), "watchlist.txt")
+    )
+    _isolated = Path(tmp_path) / "repo_watchlist_isolated" / "watchlist.txt"
+    _real_load = _ps.load_env_watchlist
+    _real_resolve = _ww.resolve_watchlist_path
 
-    def _load_env_watchlist(watchlist_file: Any) -> Any:
+    def _redirect(path: Any) -> Any:
         try:
-            if os.path.abspath(os.fspath(watchlist_file)) == str(_repo_watchlist):
-                watchlist_file = _repo_watchlist.with_name("watchlist.txt.absent-in-tests")
+            if os.path.realpath(os.fspath(path)) == _repo_watchlist:
+                return _isolated
         except (OSError, TypeError, ValueError):
             pass
-        return _real(watchlist_file)
+        return path
+
+    def _load_env_watchlist(watchlist_file: Any) -> Any:
+        return _real_load(_redirect(watchlist_file))
+
+    def _resolve_watchlist_path(path: Any = None) -> Any:
+        return _redirect(_real_resolve(path))
 
     monkeypatch.setattr(_ps, "load_env_watchlist", _load_env_watchlist)
+    monkeypatch.setattr(_ww, "resolve_watchlist_path", _resolve_watchlist_path)
 
 
 @pytest.fixture(autouse=True)
@@ -593,6 +607,10 @@ _FEATURES_OFF_BASELINE_FOR_TESTS = {
     # Pinned ON by tests/test_rule_studies.py.
     "RULE_STUDIES_ENABLED": False,
     "RULE_STUDY_MAX_UNIVERSE_SYMBOLS": 0,
+    # FMP byte ledger (data/fmp_usage.py): off, so tests that fake
+    # requests.get never open a ledger or meet a budget refusal. Pinned ON by
+    # tests/test_fmp_usage.py, which turns it on against a per-test root.
+    "FMP_USAGE_METER_ENABLED": False,
 }
 
 
@@ -651,7 +669,6 @@ def _reset_network_source_caches_in_tests():
             ("data.attention_sources", "reset_attention_caches"),
             ("data.sentiment_sources", "reset_yahoo_rss_limiter"),
             ("signals.news_catalyst", "reset_earnings_rows_cache"),
-            ("signals.news_catalyst", "reset_headline_cache"),
             ("data.sentiment_sources", "reset_sector_heat_cache"),
             ("shared.api_bar_cache", "reset_api_bar_cache"),
             ("pilots.observability", "reset_observability_summary_cache"),
@@ -1206,6 +1223,21 @@ def _isolate_sneqr_companyfacts_cache_in_tests(monkeypatch: pytest.MonkeyPatch, 
     monkeypatch.setattr(_sneqr_live, "_cache_dir_override", tmp_path / "isolated_sneqr_companyfacts_cache")
 
 
+@pytest.fixture(autouse=True)
+def _isolate_edgar_disk_cache_in_tests(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+    """Point the shared on-disk EDGAR state (``data/edgar_disk_cache.py``: the
+    ticker->CIK map, per-CIK submissions, the weekly backfill's per-ticker
+    state; default ``settings.LOCAL_DATA_ROOT / "edgar_cache"``) at a per-test
+    temp dir. Without it a test could read the operator's real CIK map or
+    submissions instead of its own mocked EDGAR responses, or write fixture
+    filings into them. A test that sets its own override still wins (its
+    monkeypatch runs after this one).
+    """
+    import data.edgar_disk_cache as _edgar_disk_cache
+
+    monkeypatch.setattr(_edgar_disk_cache, "_cache_root_override", tmp_path / "isolated_edgar_cache")
+
+
 def _redirect_default_db_url(module, isolated_url: str):
     """A ``resolve_database_url`` replacement for ``module`` that returns
     ``isolated_url`` only while the configured URL is still the real default.
@@ -1254,6 +1286,32 @@ def _isolate_analyst_revision_db_in_tests(monkeypatch: pytest.MonkeyPatch, tmp_p
 
     isolated_url = f"sqlite:///{tmp_path / 'isolated_analyst_revisions.db'}"
     monkeypatch.setattr(_ar, "resolve_database_url", _redirect_default_db_url(_ar, isolated_url))
+
+
+@pytest.fixture(autouse=True)
+def _isolate_fmp_usage_in_tests(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+    """Point the FMP byte ledger, its anchors and the job-lock directory
+    (``data/fmp_usage.py``, default ``LOCAL_DATA_ROOT/fmp_usage``) at a
+    per-test dir, and clear its in-process state. The meter is off in the
+    features-off baseline; a test that turns it on writes here, never into the
+    operator's real ledger (which the daemon's admission reads)."""
+    import data.fmp_usage as _fu
+
+    monkeypatch.setattr(_fu, "_root_override", tmp_path / "isolated_fmp_usage")
+    _fu.reset_state()
+
+
+@pytest.fixture(autouse=True)
+def _isolate_fmp_news_store_in_tests(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+    """Point the persisted FMP news store (``data/fmp_news_store.py``, default
+    ``LOCAL_DATA_ROOT/fmp_news/news.db``) at a per-test dir. Both news
+    consumers (the news catalyst signal and ``FMPNewsSource``) write it on
+    every fetch, so without this a test's fake articles and coverage would
+    reach the operator's real store -- and one test's stored coverage would
+    make the next test's fetch "warm" (no request)."""
+    import data.fmp_news_store as _fns
+
+    monkeypatch.setattr(_fns, "_root_override", tmp_path / "isolated_fmp_news")
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -1317,6 +1375,30 @@ def _session_baseline_store_isolation(tmp_path_factory) -> Any:
     import execution.paper_lab_ledger as _pll
     _session_lab_url = f"sqlite:///{base / 'session_paper_lab.db'}"
     mp.setattr(_pll, "resolve_paper_lab_database_url", lambda: (_session_lab_url, None))
+    # The separate paper-sleeves ledger (OrchestratorDaemon.start() seeds it too).
+    import execution.paper_sleeves_ledger as _psl
+    _session_sleeves_url = f"sqlite:///{base / 'session_paper_sleeves.db'}"
+    mp.setattr(_psl, "resolve_paper_sleeves_database_url", lambda: (_session_sleeves_url, None))
+    # The paper-sleeves switch date ships set (2026-12-07). Most of the suite
+    # pins sleeve orders on the main account, and a clock past that date would
+    # route them to the sleeves ledger (and write the sticky switch marker), so
+    # the baseline is "not switched". Session-scoped, so module/session
+    # fixtures that run a cycle see it too; a test of the switch sets the date
+    # itself. The shipped default is pinned by tests/test_paper_sleeves_ledger.py.
+    from settings import settings as _settings_for_switch
+    mp.setattr(_settings_for_switch, "PAPER_SLEEVES_LEDGER_SWITCH_DATE", None)
+    # The FMP byte ledger (a module-scoped fixture that drives _fmp_get runs
+    # before the per-test redirect).
+    import data.fmp_usage as _fu
+    mp.setattr(_fu, "_root_override", base / "session_fmp_usage")
+    # The FMP daily-bar store (data/eod_bar_store.py): its DB and lock folder.
+    import data.eod_bar_store as _ebs
+    _session_eod_url = f"sqlite:///{base / 'session_fmp_eod_bars.db'}"
+    mp.setattr(_ebs, "_resolve_store_url", lambda: (_session_eod_url, None))
+    # The FMP news store (a module-scoped cycle fixture runs the news catalyst
+    # before the per-test redirect).
+    import data.fmp_news_store as _fns
+    mp.setattr(_fns, "_root_override", base / "session_fmp_news")
     try:
         yield
     finally:
@@ -1584,6 +1666,48 @@ def _isolate_paper_lab_db_in_tests(monkeypatch: pytest.MonkeyPatch, tmp_path) ->
 
     lab_url = f"sqlite:///{tmp_path / 'pytest_isolated_paper_lab.db'}"
     monkeypatch.setattr(_pll, "resolve_paper_lab_database_url", lambda: (lab_url, None))
+
+
+@pytest.fixture(autouse=True)
+def _isolate_paper_sleeves_db_in_tests(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+    """Point the paper-sleeves ledger (execution/paper_sleeves_ledger.py) at a
+    private per-test temp file, so no test can create or write the operator's
+    real ``LOCAL_DATA_ROOT/paper_sleeves.db``. Distinct from the per-test main
+    and lab files, so the three ledgers stay three databases in every test.
+    Tests of the resolver itself call
+    ``db_config.resolve_paper_sleeves_database_url`` directly."""
+    import execution.paper_sleeves_ledger as _psl
+
+    sleeves_url = f"sqlite:///{tmp_path / 'pytest_isolated_paper_sleeves.db'}"
+    monkeypatch.setattr(_psl, "resolve_paper_sleeves_database_url", lambda: (sleeves_url, None))
+
+
+@pytest.fixture(autouse=True)
+def _isolate_eod_bar_store_in_tests(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+    """Point the FMP daily-bar store (data/eod_bar_store.py, PR 2b) at a
+    private per-test temp file, so no test can create or write the operator's
+    real ``LOCAL_DATA_ROOT/fmp_eod_bars.db``. The store's lock folder sits next
+    to its database, so it moves too. The process store is rebuilt whenever the
+    resolved path changes (and is RESETTABLE in tests/_process_global_caches.py).
+    Tests of the resolver itself call ``db_config.resolve_eod_bar_store_url``
+    directly."""
+    import data.eod_bar_store as _ebs
+
+    eod_url = f"sqlite:///{tmp_path / 'pytest_isolated_fmp_eod_bars.db'}"
+    monkeypatch.setattr(_ebs, "_resolve_store_url", lambda: (eod_url, None))
+
+
+@pytest.fixture(autouse=True)
+def _isolate_hold_window_bars_in_tests(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+    """Point the closed-trade hourly-bars cache (data/hold_window_bars.py, FMP
+    PR 4; default ``LOCAL_DATA_ROOT/cache/hold_window_bars_1h``) at a per-test
+    dir. ``LOCAL_DATA_ROOT`` is already a temp dir, but it is shared by every
+    test of the session, so a hold one test stored would be served to the next
+    (its in-process failure latch is RESETTABLE in
+    tests/_process_global_caches.py)."""
+    import data.hold_window_bars as _hwb
+
+    monkeypatch.setattr(_hwb, "cache_dir", lambda: tmp_path / "isolated_hold_window_bars_1h")
 
 
 @pytest.fixture(autouse=True)

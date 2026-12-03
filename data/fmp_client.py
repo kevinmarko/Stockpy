@@ -64,10 +64,12 @@ transport error (timeout/DNS/reset)    no       yes             ``FMPUnavailable
   entitlement/"ACCESS DENIED" error                             for the process; ERROR once per endpoint
 402/403/200 "Premium Query Parameter"  no       **no**          ``FMPUnavailable``; only that parameter
   (one VALUE off-plan, e.g. ^VIX)                               value skipped, endpoint stays live
+400                                    no       no              ``FMPBadRequest``; never latched, never data
 404                                    no       no              ``FMPUnavailable``
 200, empty ``[]`` / ``{}``             no       no              returned as-is; callers decide
 breaker open / no API key /            —        —               ``FMPRequestSkipped`` (an
-  dead endpoint                                                 ``FMPUnavailable``), ZERO network
+  dead endpoint / measured out-of-plan                          ``FMPUnavailable``), ZERO network
+  endpoint / job not admitted / EOD cap
 =====================================  =======  ==============  ==============================
 
 401 and 403 deliberately do NOT advance the breaker: neither is evidence that
@@ -225,7 +227,82 @@ class FMPUnavailable(Exception):
 
     CONSTRAINT #6: callers convert this to ``{}`` / ``[]`` / ``NaN``. It never
     escapes into the pipeline.
+
+    ``kind`` (2026-12-01) is a machine-readable cause set by ``_fmp_get``:
+    the outage kinds :data:`OUTAGE_KINDS` (``transport``, ``http_429``,
+    ``http_5xx``, ``http_402_quota``, ``http_quota``, ``retries_exhausted``)
+    or a setup/content kind (``auth_401``, ``entitlement``,
+    ``param_value_refused``, ``http_404``, ``unparseable``). None = not set
+    (an exception raised outside ``_fmp_get``). Read it through
+    :func:`is_outage`.
     """
+
+    def __init__(self, message: str = "", kind: Optional[str] = None) -> None:
+        super().__init__(message)
+        self.kind = kind
+
+
+#: ``FMPUnavailable.kind`` values that mean "FMP is not serving us right now"
+#: (rate limit, data-usage quota, server error, network) as opposed to a setup
+#: problem (bad key, out-of-plan endpoint, bad symbol) that a fallback must not
+#: paper over. ``http_quota`` is any response whose short body says
+#: "limit reach" (FMP's data-usage / rate-limit wording), whatever its status.
+OUTAGE_KINDS: frozenset = frozenset({
+    "transport", "http_429", "http_5xx", "http_402_quota", "http_quota", "retries_exhausted",
+})
+
+#: ``FMPRequestSkipped.cause`` values that are an outage, not a setup problem.
+#: ``byte_budget`` is reserved. The usage meter's local refusals
+#: (``not_admitted``, ``local_cap``) and the measured plan table
+#: (``not_in_plan``) are deliberately NOT here: a local rule is not an FMP
+#: outage, so PR 1's paper-fill fallback never fires on one.
+OUTAGE_SKIP_CAUSES: frozenset = frozenset({"cooldown", "byte_budget"})
+
+#: Endpoints this account's plan refuses, each MEASURED on this account
+#: (plan §5): skipped with zero network as ``FMPRequestSkipped("not_in_plan")``.
+#: Endpoints refused only on FMP's pricing page (no production caller) are
+#: listed in docs/FMP_INTEGRATION.md, not here. Add an entry only with a
+#: measurement.
+NOT_IN_PLAN_PATHS: Dict[str, str] = {
+    "batch-quote": "measured: 109 calls, 98% refused on the FMP dashboard",
+    "income-statement-ttm": "measured: HTTP 402 latched 2026-11-29 and 2026-11-30",
+    "historical-chart/1min": "measured: HTTP 402 on 2026-11-26",
+    "historical-sp500-constituent": "measured: refused on the FMP dashboard",
+    "historical-sp-500": "measured: refused on the FMP dashboard (old path)",
+}
+
+
+def is_outage(exc: BaseException) -> bool:
+    """True when ``exc`` says FMP is temporarily not serving us (429, 5xx,
+    transport error, data-usage quota, an open cooldown or a byte-budget
+    skip), so a caller may use another source for the same fact.
+
+    False for everything else, including a rejected key (401), an out-of-plan
+    endpoint or value, a 404, an unparseable body, a skip for a missing key
+    or a dead endpoint, an exception that is not an :class:`FMPUnavailable`
+    and one with no ``kind``: those are setup or content problems and stay
+    fail-closed. Never raises."""
+    try:
+        if isinstance(exc, FMPRequestSkipped):
+            return getattr(exc, "cause", None) in OUTAGE_SKIP_CAUSES
+        if isinstance(exc, FMPNotFound):
+            return False
+        if isinstance(exc, FMPUnavailable):
+            return getattr(exc, "kind", None) in OUTAGE_KINDS
+    except Exception:  # noqa: BLE001
+        return False
+    return False
+
+
+def outage_kind(exc: BaseException) -> Optional[str]:
+    """``exc``'s kind for logs and fill tags (``skip_<cause>`` for a skip),
+    or None. Never raises."""
+    try:
+        if isinstance(exc, FMPRequestSkipped):
+            return f"skip_{getattr(exc, 'cause', None)}"
+        return getattr(exc, "kind", None)
+    except Exception:  # noqa: BLE001
+        return None
 
 
 class FMPRequestSkipped(FMPUnavailable):
@@ -240,8 +317,54 @@ class FMPRequestSkipped(FMPUnavailable):
     """
 
     def __init__(self, message: str, cause: str) -> None:
-        super().__init__(message)
+        super().__init__(message, kind="skipped")
         self.cause = cause
+
+
+class FMPBadRequest(FMPUnavailable):
+    """HTTP 400 from FMP: a malformed request (bad date, parameter or path).
+    Its body is an error, never data. Not an outage (``kind="http_400"`` is
+    not in :data:`OUTAGE_KINDS`) and never latched: the latch key ignores
+    symbol and date, so one bad request must not switch off an endpoint."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, kind="http_400")
+
+
+class FMPIncompletePages(FMPUnavailable):
+    """``historical_eod_full_range(strict=True)``: a follow-up page failed,
+    repeated dates without reaching earlier ones, or ``max_requests`` ran out
+    before ``from_date``. Nothing gathered is returned (B5: a failed page must
+    never read as "history starts here"). Not an outage by itself:
+    ``page_error`` keeps the follow-up page's own exception (None when no page
+    raised), so a caller can tell an outage or a local refusal on that page
+    (``is_outage`` / ``FMPRequestSkipped.cause``) from a malformed answer."""
+
+    def __init__(self, message: str, page_error: Optional[BaseException] = None) -> None:
+        super().__init__(message, kind="incomplete_pages")
+        self.page_error = page_error
+
+
+def _strict_page_rows(page: Any, symbol: str, variant: str, which: str) -> List[Dict[str, Any]]:
+    """Strict mode: only a literal ``[]`` is FMP's definite empty answer. A
+    non-list (``{}``, a dict, ``None``, a string) or a list holding any row
+    that is not a dict with a parseable ``YYYY-MM-DD`` date is ``unparseable``:
+    never read as "no data" (that would be taken as history ending)."""
+    if not isinstance(page, list):
+        raise FMPUnavailable(
+            f"historical_eod_full_range(strict): {which} page for {symbol} ({variant}) is a "
+            f"{type(page).__name__}, not a list", kind="unparseable")
+    for row in page:
+        d = row.get("date") if isinstance(row, dict) else None
+        try:
+            ok = isinstance(d, str) and datetime.strptime(d, "%Y-%m-%d") is not None
+        except ValueError:
+            ok = False
+        if not ok:
+            raise FMPUnavailable(
+                f"historical_eod_full_range(strict): {which} page for {symbol} ({variant}) has a row "
+                "with no parseable date", kind="unparseable")
+    return page
 
 
 class FMPNotFound(FMPUnavailable):
@@ -254,7 +377,7 @@ class FMPNotFound(FMPUnavailable):
     """
 
     def __init__(self, message: str, repeat: bool = False) -> None:
-        super().__init__(message)
+        super().__init__(message, kind="http_404")
         self.repeat = repeat
 
 
@@ -335,6 +458,9 @@ def reset_fmp_rate_limiter() -> None:
         _fmp_not_found_paths.clear()
         _fmp_dead_param_values.clear()
         _fmp_call_stats.clear()
+    from data import fmp_usage
+
+    fmp_usage.reset_state()
 
 
 def get_fmp_call_stats() -> Dict[str, Dict[str, int]]:
@@ -573,10 +699,56 @@ def _mark_param_value_dead(path: str, name: str, key: Optional[str]) -> None:
     )
 
 
+#: FMP's data-usage / rate-limit wording ("Limit Reach . Please upgrade your
+#: plan ..."). Matched case-insensitively on a SHORT body only.
+_QUOTA_LIMIT_MARKER = "limit reach"
+#: Longest body read as a possible quota message: FMP's refusal is one line;
+#: a real data response is longer, and a news article that happens to say
+#: "debt limit reached" must never read as a quota refusal.
+_QUOTA_BODY_MAX_CHARS = 2000
+
+
+def _is_quota_limit_response(resp: Any) -> bool:
+    """True when a response's short body is FMP's data-usage / rate-limit
+    refusal ("Limit Reach ..."), whatever its HTTP status.
+
+    That body also says "upgrade your plan", one of the entitlement markers,
+    so without this check a 200/402/403 carrying it latched the endpoint dead
+    for the life of the process (no recovery when the quota resets). Only a
+    string body of at most ``_QUOTA_BODY_MAX_CHARS`` that is a bare string or
+    a small JSON object (<= 4 keys) counts; a list (real data) never does.
+    Never raises."""
+    try:
+        # Raw byte length first: a real data response (often MBs) is never
+        # decoded a second time just to be ruled out.
+        raw = getattr(resp, "content", None)
+        if isinstance(raw, (bytes, bytearray)) and len(raw) > 4 * _QUOTA_BODY_MAX_CHARS:
+            return False
+        text = getattr(resp, "text", None)
+        if not isinstance(text, str) or not text or len(text) > _QUOTA_BODY_MAX_CHARS:
+            return False
+        if _QUOTA_LIMIT_MARKER not in text.lower():
+            return False
+        try:
+            parsed = json.loads(text)
+        except (TypeError, ValueError):
+            return True  # plain-text refusal
+        if isinstance(parsed, str):
+            return True
+        if isinstance(parsed, dict):
+            return len(parsed) <= 4
+        return False
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def _is_plan_restriction_402(resp: Any) -> bool:
     """True when a 402 body says the endpoint is outside this account's plan
     (FMP: "Restricted Endpoint: ... not available under your current
-    subscription"), as opposed to a billing/quota 402 that may clear."""
+    subscription"), as opposed to a billing/quota 402 that may clear. A
+    "limit reach" quota body is never a plan restriction."""
+    if _is_quota_limit_response(resp):
+        return False
     try:
         text = str(getattr(resp, "text", "") or "")[:2000].lower()
     except Exception:
@@ -727,19 +899,40 @@ def is_endpoint_out_of_plan(path: str) -> bool:
     whole endpoint is latched).
     """
     base = str(path).split("?", 1)[0]
+    if base in NOT_IN_PLAN_PATHS:
+        return True
     with _fmp_state_lock:
         return path in _fmp_dead_endpoints or base in _fmp_dead_endpoints
 
 
-def _fmp_get(path: str, params: Optional[Dict[str, Any]] = None) -> Any:
+def _attribution_symbols(value: Any) -> Optional[str]:
+    """Ledger ``symbol`` for a comma-separated ``symbols`` parameter (FMP PR 5's
+    merged news stream): one symbol as is, several as ``FIRST+N`` (N = the others)
+    so the column stays short; None when blank."""
+    if not value:
+        return None
+    parts = [p.strip() for p in str(value).split(",") if p.strip()]
+    if not parts:
+        return None
+    return parts[0] if len(parts) == 1 else f"{parts[0]}+{len(parts) - 1}"
+
+
+def _fmp_get(path: str, params: Optional[Dict[str, Any]] = None, *, job: Any = None) -> Any:
     """Issue one throttled, retrying, breaker-guarded GET against FMP.
 
     Returns the parsed JSON payload (which may legitimately be an empty ``[]``
     or ``{}`` — callers decide what that means). Raises :class:`FMPUnavailable`
     for every failure mode; see the module docstring's status matrix.
+
+    Every response is written to the byte ledger (``data/fmp_usage.py``).
+    ``job`` is an admitted ``fmp_usage.Job``: its requests are tagged with its
+    id and refused once its reservation is used. Outside a job a request is
+    never refused for budget; only EOD bars are capped per process label per
+    ET day (``fmp_usage.EOD_RUNAWAY_CAP_MB``).
     """
     global _fmp_auth_error_logged
 
+    from data import fmp_usage
     from settings import settings as _settings
 
     api_key = getattr(_settings, "FMP_API_KEY", None)
@@ -750,6 +943,14 @@ def _fmp_get(path: str, params: Optional[Dict[str, Any]] = None) -> Any:
         _bump(path, "skipped")
         raise FMPRequestSkipped(
             "FMP_API_KEY is not set (settings.FMP_API_KEY); request skipped.", "no_api_key"
+        )
+
+    base_path = str(path).split("?", 1)[0]
+    if base_path in NOT_IN_PLAN_PATHS:
+        _bump(path, "skipped")
+        raise FMPRequestSkipped(
+            f"FMP endpoint '{base_path}' is not on this account's plan "
+            f"({NOT_IN_PLAN_PATHS[base_path]}); request skipped.", "not_in_plan"
         )
 
     latch = _latch_key(path, params)
@@ -775,6 +976,18 @@ def _fmp_get(path: str, params: Optional[Dict[str, Any]] = None) -> Any:
         _bump(path, "skipped")
         raise FMPRequestSkipped("FMP cooldown is open; request skipped.", "cooldown")
 
+    # Local budget rules (never an outage: see OUTAGE_SKIP_CAUSES).
+    if job is not None:
+        refusal = fmp_usage.job_request_refusal(job)
+        if refusal is not None:
+            _bump(path, "skipped")
+            raise FMPRequestSkipped(f"{refusal}; request skipped.", "not_admitted")
+    else:
+        refusal = fmp_usage.local_cap_refusal(path)
+        if refusal is not None:
+            _bump(path, "skipped")
+            raise FMPRequestSkipped(refusal, "local_cap")
+
     base = str(getattr(_settings, "FMP_BASE_URL", "")).rstrip("/")
     timeout = float(getattr(_settings, "FMP_TIMEOUT_SECONDS", 10.0))
     min_interval = float(getattr(_settings, "FMP_MIN_REQUEST_INTERVAL_SECONDS", 0.25))
@@ -788,6 +1001,14 @@ def _fmp_get(path: str, params: Optional[Dict[str, Any]] = None) -> Any:
     # and this function runs under an 8-thread pool (data_engine.py).
     query: Dict[str, Any] = dict(params or {})
     query["apikey"] = api_key
+    # Ledger attribution (FMP PR 4): the request's own symbol and window, and
+    # the code site that asked, so a top-up and a wide pull can be told apart.
+    _p = params or {}
+    attribution: Dict[str, Any] = {
+        "symbol": _p.get("symbol") or _attribution_symbols(_p.get("symbols")),
+        "from_date": _p.get("from"), "to_date": _p.get("to"),
+        "caller": fmp_usage.caller_label(),
+    }
 
     last_exc: Optional[Exception] = None
     for attempt in range(max(0, max_retries) + 1):
@@ -797,6 +1018,7 @@ def _fmp_get(path: str, params: Optional[Dict[str, Any]] = None) -> Any:
         try:
             resp = requests.get(url, params=query, timeout=timeout)
         except Exception as exc:
+            fmp_usage.record(path, nbytes=None, status=None, kind="transport", job=job, **attribution)
             # A transport error (read timeout / DNS / connection reset) is NOT
             # retried — an immediate retry of a timeout just times out again at
             # full cost — but it DOES count toward the cooldown, because from
@@ -815,17 +1037,28 @@ def _fmp_get(path: str, params: Optional[Dict[str, Any]] = None) -> Any:
             # exception is reachable neither as ``__cause__`` nor as
             # ``__context__`` (an ``exc_info=True`` log or a chain walk would
             # otherwise print the key).
-            raise FMPUnavailable(transport_error) from None
+            raise FMPUnavailable(transport_error, kind="transport") from None
 
         try:
             status = int(getattr(resp, "status_code", 200))
         except (TypeError, ValueError):
             status = 200
+        # One ledger row per response, error bodies and retries included. A
+        # usage-limit body is tagged: every process then stops new jobs and
+        # job requests for FMP_COOLDOWN_SECONDS (the shared quota stop).
+        nbytes, content_length = fmp_usage.response_size(resp)
+        is_quota = status in (200, 402, 403, 429) and _is_quota_limit_response(resp)
+        fmp_usage.record(path, nbytes=nbytes, content_length=content_length, status=status,
+                         kind="http_quota" if is_quota else None, job=job, **attribution)
 
         if status == 429 or 500 <= status < 600:
             _fmp_note_failure(threshold, cooldown)
             _bump(path, "failures")
-            last_exc = FMPUnavailable(f"FMP returned HTTP {status} for '{path}'.")
+            if status == 429:
+                kind = "http_quota" if _is_quota_limit_response(resp) else "http_429"
+            else:
+                kind = "http_5xx"
+            last_exc = FMPUnavailable(f"FMP returned HTTP {status} for '{path}'.", kind=kind)
             if attempt >= max_retries or _fmp_in_cooldown():
                 break
             wait = _fmp_retry_after_seconds(resp, backoff * (2 ** attempt))
@@ -837,6 +1070,21 @@ def _fmp_get(path: str, params: Optional[Dict[str, Any]] = None) -> Any:
                 time.sleep(wait)
             continue
 
+        if status in (200, 402, 403) and _is_quota_limit_response(resp):
+            # FMP's data-usage / rate-limit refusal ("Limit Reach . Please
+            # upgrade your plan ..."), whatever the status it came with. It
+            # also says "upgrade your plan", an entitlement marker, so it is
+            # caught HERE, before the 402/403/200-entitlement paths below
+            # would latch the endpoint dead for the life of the process: it is
+            # transient (counts toward the cooldown, never latched), so a
+            # long-lived daemon recovers once the quota resets (2026-12-01,
+            # docs/known_issues/fmp_data_usage_limit_2026_11.md).
+            _fmp_note_failure(threshold, cooldown)
+            _bump(path, "failures")
+            raise FMPUnavailable(
+                f"FMP refused '{path}' with a usage-limit body (HTTP {status}).", kind="http_quota",
+            )
+
         if status == 402 and not _is_plan_restriction_402(resp):
             # A 402 that is NOT a plan restriction (billing lapse, quota or
             # bandwidth limit) is transient: it counts toward the cooldown
@@ -844,7 +1092,9 @@ def _fmp_get(path: str, params: Optional[Dict[str, Any]] = None) -> Any:
             # the process, so a long-lived daemon recovers once FMP does.
             _fmp_note_failure(threshold, cooldown)
             _bump(path, "failures")
-            raise FMPUnavailable(f"FMP returned HTTP 402 (not a plan restriction) for '{path}'.")
+            raise FMPUnavailable(
+                f"FMP returned HTTP 402 (not a plan restriction) for '{path}'.", kind="http_402_quota",
+            )
 
         # Everything below is a DEFINITE answer from a responsive host, so the
         # consecutive-failure run is cleared regardless of what the answer is.
@@ -863,7 +1113,7 @@ def _fmp_get(path: str, params: Optional[Dict[str, Any]] = None) -> Any:
                     "degrade to its fallback/NaN path until the key is fixed "
                     "in .env. Logged once per process."
                 )
-            raise FMPUnavailable(f"FMP rejected the API key (HTTP 401) on '{path}'.")
+            raise FMPUnavailable(f"FMP rejected the API key (HTTP 401) on '{path}'.", kind="auth_401")
 
         if status in (402, 403):
             # FMP answers an out-of-plan endpoint with 402 "Restricted Endpoint"
@@ -878,10 +1128,18 @@ def _fmp_get(path: str, params: Optional[Dict[str, Any]] = None) -> Any:
                 _mark_param_value_dead(path, *refused)
                 raise FMPUnavailable(
                     f"FMP refused {refused[0] or 'a parameter'} value on '{path}' "
-                    f"(HTTP {status}); the endpoint stays live."
+                    f"(HTTP {status}); the endpoint stays live.",
+                    kind="param_value_refused",
                 )
             _mark_endpoint_dead(latch, f"HTTP {status}")
-            raise FMPUnavailable(f"FMP endpoint '{latch}' returned HTTP {status}.")
+            raise FMPUnavailable(f"FMP endpoint '{latch}' returned HTTP {status}.", kind="entitlement")
+
+        if status == 400:
+            # A malformed request: the body is an error message, never data,
+            # and not an outage. Never latched (the latch key ignores symbol
+            # and date, so one bad date would switch the endpoint off).
+            _bump(path, "failures")
+            raise FMPBadRequest(f"FMP returned HTTP 400 (bad request) for '{path}'.")
 
         if status == 404:
             # A bad symbol / bad query, not an unhealthy host. No retry, no
@@ -900,7 +1158,8 @@ def _fmp_get(path: str, params: Optional[Dict[str, Any]] = None) -> Any:
             _bump(path, "failures")
             raise FMPUnavailable(
                 f"FMP returned an unparseable body for '{path}': "
-                f"{type(exc).__name__}: {_redact_secrets(exc, api_key)}"
+                f"{type(exc).__name__}: {_redact_secrets(exc, api_key)}",
+                kind="unparseable",
             ) from None
 
         if _is_access_denied(payload):
@@ -913,11 +1172,12 @@ def _fmp_get(path: str, params: Optional[Dict[str, Any]] = None) -> Any:
                 _mark_param_value_dead(path, *refused)
                 raise FMPUnavailable(
                     f"FMP refused {refused[0] or 'a parameter'} value on '{path}' "
-                    "(HTTP 200 entitlement body); the endpoint stays live."
+                    "(HTTP 200 entitlement body); the endpoint stays live.",
+                    kind="param_value_refused",
                 )
             _mark_endpoint_dead(latch, "HTTP 200 with an entitlement error body")
             raise FMPUnavailable(
-                f"FMP endpoint '{latch}' returned an entitlement error body."
+                f"FMP endpoint '{latch}' returned an entitlement error body.", kind="entitlement",
             )
 
         # An empty [] / {} is returned as-is, NOT raised: "this symbol has no
@@ -928,7 +1188,7 @@ def _fmp_get(path: str, params: Optional[Dict[str, Any]] = None) -> Any:
 
     # Reached only when the retry budget was exhausted against a 429/5xx —
     # every one of those attempts already incremented `failures` above.
-    raise last_exc or FMPUnavailable(f"FMP request to '{path}' failed.")
+    raise last_exc or FMPUnavailable(f"FMP request to '{path}' failed.", kind="retries_exhausted")
 
 
 # ---------------------------------------------------------------------------
@@ -983,8 +1243,13 @@ def historical_eod(
     variant: str,
     from_date: Optional[str] = None,
     to_date: Optional[str] = None,
+    job: Any = None,
 ) -> Any:
     """Daily OHLCV bars (``/historical-price-eod/{variant}``).
+
+    ``job`` is an admitted ``data.fmp_usage.Job`` for bulk work (its
+    reservation is the limit); without one the request is daemon-class and
+    counts toward the per-label EOD runaway cap.
 
     ``variant`` is validated against :data:`_EOD_VARIANTS` rather than
     interpolated blind — a typo would otherwise build a path that 404s, which
@@ -1007,6 +1272,8 @@ def historical_eod(
         params["from"] = from_date
     if to_date:
         params["to"] = to_date
+    if job is not None:
+        return _fmp_get(f"historical-price-eod/{variant}", params, job=job)
     return _fmp_get(f"historical-price-eod/{variant}", params)
 
 
@@ -1017,6 +1284,8 @@ def historical_eod_full_range(
     from_date: str,
     to_date: str,
     max_requests: int = 10,
+    job: Any = None,
+    strict: bool = False,
 ) -> List[Dict[str, Any]]:
     """Full-range daily OHLCV bars, transparently paginating past FMP's
     undocumented, silent 5,000-row-per-request cap on
@@ -1074,10 +1343,30 @@ def historical_eod_full_range(
     this function must impose since it may merge multiple pages. An
     entirely-empty first-call result (nothing in range at all, not
     truncation) returns ``[]`` immediately, no follow-up call issued.
+
+    ``job`` is passed to every page's request (an admitted bulk job).
+
+    ``strict=True`` (the bar store, plan B5) never returns a partial window
+    that could be mistaken for a complete one: it raises
+    :class:`FMPIncompletePages` when a follow-up page FAILS, when a follow-up
+    returns rows but no earlier date, or when ``max_requests`` runs out before
+    ``from_date``. Only a literal ``[]`` is an empty answer in strict mode: a
+    non-list page (``{}``, ``None``) or a row with no parseable date raises
+    ``FMPUnavailable(kind="unparseable")``, first page or follow-up alike.
+    An EMPTY follow-up is a definite vendor answer ("nothing
+    before this date"), so strict mode returns the rows gathered, exactly like
+    the default: raising there would make every symbol listed after
+    ``from_date`` permanently unfetchable. The caller tells "history starts
+    here" from "complete" by comparing ``result[0]["date"]`` with ``from_date``.
     """
-    first_page = historical_eod(
-        symbol, variant=variant, from_date=from_date, to_date=to_date
-    )
+    def _page(to: str) -> Any:
+        if job is not None:
+            return historical_eod(symbol, variant=variant, from_date=from_date, to_date=to, job=job)
+        return historical_eod(symbol, variant=variant, from_date=from_date, to_date=to)
+
+    first_page = _page(to_date)
+    if strict:
+        _strict_page_rows(first_page, symbol, variant, "first")
     if not first_page:
         return []
 
@@ -1105,10 +1394,14 @@ def historical_eod_full_range(
             datetime.strptime(earliest, "%Y-%m-%d") - timedelta(days=1)
         ).strftime("%Y-%m-%d")
         try:
-            follow_up = historical_eod(
-                symbol, variant=variant, from_date=from_date, to_date=next_to
-            )
+            follow_up = _page(next_to)
         except Exception as exc:  # noqa: BLE001 -- partial result beats discarding it
+            if strict:
+                raise FMPIncompletePages(
+                    f"historical_eod_full_range(strict): follow-up page for {symbol} ({variant}) "
+                    f"before {earliest} failed after {requests_made} request(s): {_redact_secrets(exc)}",
+                    page_error=exc,
+                ) from None
             logger.warning(
                 "historical_eod_full_range: follow-up request failed for %s "
                 "(%s) after %d request(s); returning %d partial rows "
@@ -1118,6 +1411,8 @@ def historical_eod_full_range(
             )
             break
         requests_made += 1
+        if strict:
+            _strict_page_rows(follow_up, symbol, variant, "follow-up")
 
         if not follow_up:
             logger.warning(
@@ -1138,6 +1433,11 @@ def historical_eod_full_range(
             new_earliest = min(new_earliest, d)
 
         if new_earliest == earliest:
+            if strict:
+                raise FMPIncompletePages(
+                    f"historical_eod_full_range(strict): follow-up for {symbol} ({variant}) returned "
+                    f"rows but nothing before {earliest}"
+                )
             logger.warning(
                 "historical_eod_full_range: follow-up for %s (%s) returned "
                 "no new earlier dates (possible exhausted history or API "
@@ -1151,6 +1451,11 @@ def historical_eod_full_range(
         earliest = new_earliest
 
     if earliest > from_date and requests_made >= max_requests:
+        if strict:
+            raise FMPIncompletePages(
+                f"historical_eod_full_range(strict): max_requests={max_requests} ran out for {symbol} "
+                f"({variant}) at {earliest}, before {from_date}"
+            )
         logger.warning(
             "historical_eod_full_range: max_requests=%d exhausted for %s "
             "(%s); returning %d rows spanning %s..%s -- INCOMPLETE, still "
@@ -1306,13 +1611,21 @@ def historical_market_cap(symbol: str, *, from_date: str, to_date: str, chunk_ye
     return [rows[d] for d in sorted(rows)]
 
 
-def dividends(symbol: str) -> Any:
-    """Historical dividend record (``/dividends``).
+def dividends(symbol: str, limit: Optional[int] = None) -> Any:
+    """Historical dividend record (``/dividends``), newest first.
 
     The real-history replacement for the fabricated 2% constant that
     ``dto_models.py`` currently falls back to for ``dividend_growth_rate``.
+
+    ``limit`` asks FMP for only that many rows (omitted when ``None``, the full
+    history the dividend-growth fundamentals need). Probed live 2026-12-01
+    (AAPL, ``limit=8``): exactly 8 rows, newest first. A caller that sends it
+    must still check the order (``data/fmp_recent_rows.py``).
     """
-    return _fmp_get("dividends", {"symbol": _sym(symbol)})
+    params: Dict[str, Any] = {"symbol": _sym(symbol)}
+    if limit is not None:
+        params["limit"] = int(limit)
+    return _fmp_get("dividends", params)
 
 
 def splits(symbol: str) -> Any:
@@ -1504,9 +1817,17 @@ def financial_scores(symbol: str) -> Any:
 # fetch_stock_news() calls the one true stock_news(symbol, limit=limit) above.
 
 
-def economics_calendar(from_date: Optional[str] = None, to_date: Optional[str] = None) -> Any:
-    """Macroeconomic events calendar (``/economic-calendar``)."""
+def economics_calendar(
+    from_date: Optional[str] = None, to_date: Optional[str] = None, country: Optional[str] = None,
+) -> Any:
+    """Macroeconomic events calendar (``/economic-calendar``).
+
+    ``country`` (e.g. ``"US"``) is FMP's documented filter; the platform's
+    callers want US events only, and the unfiltered answer is about 368 KB
+    larger per call (FMP API usage guide §3.1)."""
     params: Dict[str, Any] = {}
+    if country:
+        params["country"] = country
     if from_date:
         params["from"] = from_date
     if to_date:
@@ -1522,7 +1843,9 @@ def batch_index_quotes() -> Any:
 
 def historical_sp500_changes() -> Any:
     """Full history of S&P 500 constituent additions/removals
-    (``/historical-sp-500``). Used by ``data/fmp_universe.py`` as the primary
+    (``/historical-sp500-constituent``, the documented path; the old
+    ``historical-sp-500`` was wrong). Both are in :data:`NOT_IN_PLAN_PATHS`
+    (refused on this account), so Starter never calls it. Used by ``data/fmp_universe.py`` as the primary
     source for ``universe_engine.py``'s point-in-time survivorship-bias
     reconstruction, with the legacy Wikipedia changes-table scrape demoted to
     a fallback. NOTE: the exact path segment and response field names
@@ -1530,17 +1853,13 @@ def historical_sp500_changes() -> Any:
     have not been confirmed against a live account in this environment — see
     ``docs/FMP_INTEGRATION.md`` §8 for verification status before relying on
     this as the *working* primary path rather than a safe no-op."""
-    return _fmp_get("historical-sp-500", {})
+    return _fmp_get("historical-sp500-constituent", {})
 
 
 def peers(symbol: str) -> Any:
-    """Stock peer group comparison tickers (``/peers``)."""
-    return _fmp_get("peers", {"symbol": _sym(symbol)})
-
-
-def standard_deviation(symbol: str) -> Any:
-    """Technical rolling standard deviation and realized volatility (``/standard-deviation``)."""
-    return _fmp_get("standard-deviation", {"symbol": _sym(symbol)})
+    """Stock peer group comparison tickers (``/stock-peers``, the documented
+    stable path; ``/peers`` was wrong, FMP API usage guide M14)."""
+    return _fmp_get("stock-peers", {"symbol": _sym(symbol)})
 
 
 def search_name(query: str, limit: Optional[int] = None) -> Any:

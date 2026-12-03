@@ -41,6 +41,8 @@ import math
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from validation.pbo_basis import pbo_basis_of
+
 logger = logging.getLogger(__name__)
 
 __all__ = [
@@ -145,7 +147,7 @@ def live_weight_deployability(
     "modules": [row, ...], "notes": [...]}`` where ``status`` is ``"ok"`` (no
     module flagged), ``"flagged"`` or ``"unavailable"``. Rows are sorted by
     weight descending; each carries ``module, weight, verdict, strategy_id,
-    deployable, pbo, dsr, sharpe, max_drawdown, report_date, flagged, note``.
+    deployable, pbo, pbo_basis, dsr, sharpe, max_drawdown, report_date, flagged, note``.
     Never raises.
     """
     try:
@@ -183,7 +185,7 @@ def live_weight_deployability(
                 continue
             row: Dict[str, Any] = {
                 "module": module, "weight": weight, "verdict": VERDICT_NEVER_VALIDATED,
-                "strategy_id": None, "deployable": None, "pbo": None, "dsr": None,
+                "strategy_id": None, "deployable": None, "pbo": None, "pbo_basis": None, "dsr": None,
                 "sharpe": None, "max_drawdown": None, "report_date": None,
                 "flagged": True, "note": None,
             }
@@ -206,6 +208,8 @@ def live_weight_deployability(
                     row.update(
                         deployable=dep,
                         pbo=_num(summary.get("pbo")),
+                        # "single_trial": that pbo is the 0.0 convention, not a measurement.
+                        pbo_basis=pbo_basis_of(summary),
                         dsr=_num(summary.get("dsr")),
                         sharpe=_num(summary.get("sharpe")),
                         max_drawdown=_num(summary.get("max_drawdown")),

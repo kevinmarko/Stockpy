@@ -62,14 +62,20 @@ def env(monkeypatch, tmp_path):
     (out / "rule_studies").mkdir(parents=True)
     monkeypatch.setattr(settings, "OUTPUT_DIR", out)
     monkeypatch.setenv(runtime_flags.PATH_OVERRIDE_ENV_VAR, str(tmp_path / "runtime_flags.json"))
-    for k, v in {
+    dot_env = {
         ATR: 2.5, SECTOR: 0, "PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY": 0,
         "PAPER_PIPELINE_MAX_RUNUP_20D": 0.0, "PAPER_PIPELINE_SKIP_REGIME_GATES": True,
         "HMM_REGIME_GATE_MODE": "size_down", "ENTRY_DECISION_LOG_ENABLED": True,
         "MACRO_REGIME_GATE_ENABLED": False,
         "RULE_STUDY_AUTO_ADOPT_ENABLED": True,
-    }.items():
+    }
+    for k, v in dot_env.items():
         monkeypatch.setattr(settings, k, v)
+    # These values stand for "the .env": a process started now (the fresh
+    # view, which since batch review 13 br017 also re-checks the rest of the
+    # baseline after the slot is claimed) must see them too, not the field
+    # defaults. The store is still applied on top by _fresh_view.
+    monkeypatch.setattr(rsp, "_baseline_settings", lambda _s: fresh.model_copy(update=dot_env))
     monkeypatch.setattr(rfw, "_is_env_pinned", lambda key: False)
     # The frozen reads are dated R.TODAY (S2) and R.ENT_TODAY (S3); run "today"
     # on the later one so neither is future-dated nor past the 30-session expiry.

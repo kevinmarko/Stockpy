@@ -49,6 +49,44 @@ def _poll_until(predicate, *, timeout: float = 3.0, interval: float = 0.02) -> b
     return False
 
 
+class _TestThreadClock:
+    """A fake ``time`` module for ``desktop.daemon_runtime``: on the thread
+    that created it, ``monotonic()`` only moves when that thread calls
+    ``sleep()`` (which returns at once and is recorded); every other thread,
+    and every other attribute, gets the real ``time``.
+
+    Lets a test pin how a deadline loop spends its budget without measuring
+    wall-clock time, which a loaded machine stretches (nightly 2026-11-28/29:
+    docs/known_issues/nightly_platform_and_timing_tests_2026_11.md). Other
+    threads (a run thread, leftovers from earlier tests) keep real time, so
+    they neither see nor move this clock.
+    """
+
+    def __init__(self, start: float = 1000.0) -> None:
+        self.now = start
+        self.sleeps: list = []
+        self._owner = threading.get_ident()
+
+    def _mine(self) -> bool:
+        return threading.get_ident() == self._owner
+
+    def monotonic(self) -> float:
+        return self.now if self._mine() else time.monotonic()
+
+    def sleep(self, seconds: float) -> None:
+        if not self._mine():
+            time.sleep(seconds)
+            return
+        self.sleeps.append(seconds)
+        self.now += seconds
+
+    def advance(self, seconds: float) -> None:
+        self.now += seconds
+
+    def __getattr__(self, name):
+        return getattr(time, name)
+
+
 @pytest.fixture(autouse=True)
 def _patch_data_engine_construction(monkeypatch):
     """Force the no-live-data branch so start() always builds a
@@ -636,33 +674,47 @@ class TestShutdownWaitsForInFlightRun:
         of `timeout` actually remained -- so a small timeout (e.g. 0.01s)
         could overshoot by up to 10x while still correctly reporting the run
         as in-flight. Each sleep slice must be clamped to what's left on the
-        deadline."""
-        import time as _time
+        deadline.
 
-        async def _never_finishes(*_a, **_k):
+        Measured on a fake clock, not the wall clock: the 2026-11-28/29
+        nightlies took ~0.20s here because the OS woke the 0.01s sleep late
+        (docs/known_issues/nightly_platform_and_timing_tests_2026_11.md),
+        which says nothing about the slices shutdown() asks for. The fake
+        clock records each requested sleep, so the pre-fix flat 0.1s slice
+        fails this test on any machine, loaded or not.
+        """
+        release = threading.Event()
+
+        async def _held_until_released(*_a, **_k):
             import asyncio
-            # Comfortably longer than the 0.01s shutdown timeout under test,
-            # but short enough not to leave a slow background worker thread
-            # lingering for the rest of the test session.
-            await asyncio.sleep(0.5)
+            # In flight for the whole shutdown() call, however slow the
+            # machine is; released (and joined) at the end of the test.
+            while not release.is_set():
+                await asyncio.sleep(0.01)
 
-        monkeypatch.setattr(main_orchestrator, "_main_body", _never_finishes)
+        monkeypatch.setattr(main_orchestrator, "_main_body", _held_until_released)
 
         d = OrchestratorDaemon()
         d.start()
         result = d.trigger_run(reason="manual")
         assert result.outcome == TriggerOutcome.ACCEPTED
+        try:
+            clock = _TestThreadClock()
+            with monkeypatch.context() as m:
+                m.setattr(daemon_runtime, "time", clock)
+                started = clock.monotonic()
+                d.shutdown(timeout=0.01)
+                elapsed = clock.monotonic() - started
 
-        started = _time.monotonic()
-        d.shutdown(timeout=0.01)
-        elapsed = _time.monotonic() - started
-
-        # Generous margin over the 0.01s budget -- this is a regression
-        # guard against a full extra 0.1s sleep slice, not a tight timing
-        # assertion. Before the fix this reliably took ~0.1s; after, it
-        # should return in a few milliseconds.
-        assert elapsed < 0.08
-        assert d.is_running is True  # the 0.5s run hasn't finished yet
+            assert d.is_running is True  # the held run hasn't finished
+            assert clock.sleeps, "the poll loop never slept while a run was in flight"
+            # No slice may be longer than the budget, and together they stay
+            # inside it (the pre-fix loop asked for one 0.1s slice here).
+            assert max(clock.sleeps) <= 0.01 + 1e-12
+            assert elapsed == pytest.approx(0.01, abs=1e-9)
+        finally:
+            release.set()
+            assert _poll_until(lambda: not d.is_running, timeout=10.0)
 
 
 class TestShutdownTimerJoinBudget:
@@ -2486,16 +2538,57 @@ class TestScheduledRobinhoodLogin:
             d.shutdown(timeout=2.0)
 
     def test_wait_out_interval_runs_the_hook_and_keeps_the_same_deadline(self, monkeypatch):
+        """Each early wake runs the scheduled-login hook, and the next wait is
+        sized from the ORIGINAL deadline (the hook never restarts the
+        interval), so the cadence stays ``interval`` long.
+
+        Driven by a fake clock and a fake ``_wake_event.wait`` that advances
+        it, not by real waits: on the loaded 2026-11-28/29 nightlies the
+        0.05s waits woke ~0.2s late, the 0.3s interval ran out after one wake
+        and the hook ran once
+        (docs/known_issues/nightly_platform_and_timing_tests_2026_11.md).
+        Binary-exact times (0.5s interval, 0.125s slices) keep the arithmetic
+        exact.
+        """
+        clock = _TestThreadClock()
+        monkeypatch.setattr(daemon_runtime, "time", clock)
         d = OrchestratorDaemon()
-        monkeypatch.setattr(d, "_bounded_wait_timeout", lambda base: min(base, 0.05))
-        hook = mock.MagicMock(return_value=None)
+        asked: list = []
+
+        def _bounded(base):
+            asked.append(base)
+            return min(base, 0.125)
+
+        monkeypatch.setattr(d, "_bounded_wait_timeout", _bounded)
+        waits: list = []
+
+        def _wait(timeout=None):
+            assert len(waits) < 50, "_wait_out_interval never reached its deadline"
+            waits.append(timeout)
+            clock.advance(timeout)
+            return False
+
+        monkeypatch.setattr(d._wake_event, "wait", _wait)
+        hook_times: list = []
+
+        def _hook(now_utc=None):
+            hook_times.append(clock.monotonic())
+
+        hook = mock.MagicMock(side_effect=_hook)
         monkeypatch.setattr(d, "maybe_run_scheduled_robinhood_login", hook)
-        t0 = time.monotonic()
-        woke = d._wait_out_interval(0.3)
-        elapsed = time.monotonic() - t0
+
+        t0 = clock.monotonic()
+        woke = d._wait_out_interval(0.5)
+
         assert woke is False
-        assert hook.call_count >= 2
-        assert 0.28 <= elapsed < 1.5
+        # Every wait is sized from the one deadline set on entry (a deadline
+        # restarted after the hook would ask for 0.5 again and never end).
+        assert asked == [0.5, 0.375, 0.25, 0.125]
+        assert waits == [0.125, 0.125, 0.125, 0.125]
+        # A hook run after each early wake, none after the final one.
+        assert hook.call_count == 3
+        assert hook_times == [t0 + 0.125, t0 + 0.25, t0 + 0.375]
+        assert clock.monotonic() - t0 == 0.5
 
     def test_wait_out_interval_returns_true_on_wake_event(self):
         d = OrchestratorDaemon()

@@ -168,20 +168,27 @@ def compute_max_drawdown(returns: pd.Series) -> float:
     """Max drawdown magnitude (positive fraction) of a daily-returns series.
 
     Returns NaN for an empty series (never fabricates 0.0, which would falsely
-    read as 'no drawdown'). Uses compounded equity, so a single -100% day
-    produces a 1.0 (total) drawdown.
+    read as 'no drawdown'). Uses compounded equity starting at 1.0, so a
+    single -100% day produces a 1.0 (total) drawdown and a loss on the first
+    day counts from the starting capital.
     """
     if returns is None or len(returns) == 0:
         return float("nan")
     equity = (1.0 + returns.astype(float)).cumprod()
-    running_max = equity.cummax()
+    # The peak starts at the starting capital 1.0, not at the first day's
+    # close: a loss on the very first bar is a drawdown from the capital the
+    # account started with. Without the floor, [-0.60, 0.0, 0.001] read as a
+    # 0.0 drawdown (audit w043; validation/paper_rules_replay._max_drawdown
+    # already seeds the peak the same way).
+    running_max = equity.cummax().clip(lower=1.0)
     # A zero running_max means the account was already wiped out (equity hit
     # exactly 0) as of the very first observation and has stayed there ever
     # since -- cummax of an all-zero-so-far series is 0, so the
     # (equity - running_max) / running_max division below is 0/0 and would
     # silently yield NaN instead of the correct 1.0 (total) drawdown. Guard
     # explicitly (CONSTRAINT #4: a real 100% loss must never read as
-    # "unmeasurable").
+    # "unmeasurable"). The 1.0 floor above already rules this out for finite
+    # input; the guard stays as defense in depth.
     zero_peak = running_max == 0.0
     with np.errstate(invalid="ignore", divide="ignore"):
         drawdown = (equity - running_max) / running_max

@@ -58,6 +58,16 @@ except ImportError:
     QUANTFAA_AVAILABLE = False
 
 
+
+def _heat_halted_advice(advice):
+    """Robinhood advice for a row the portfolio heat limit halted: no fresh
+    capital. ``N/A`` (no Robinhood position) stays as it is."""
+    if not isinstance(advice, str) or advice == "N/A":
+        return advice
+    if advice.startswith("No current position"):
+        return "No current position. Entry halted by the portfolio heat limit."
+    return "Fresh capital halted (portfolio heat limit): do not add; maintain the existing position."
+
 class EvaluationEngine:
     """
     Handles post-trade analytics, asset allocation optimization,
@@ -80,6 +90,18 @@ class EvaluationEngine:
         the feature is off, inputs are missing, or the fetch/slice fails or
         comes back empty -- callers must treat None as "fall back to the
         existing daily history_df", never as an error.
+
+        A closed hold's hourly bars never change, so they are fetched once
+        and kept (FMP PR 4, ``data/hold_window_bars.py``): a stored hold is
+        served with no request; a hold is stored only once it is final (the
+        exit's ET session is over); an entry older than the vendor's bounded
+        hourly window (``FMP_HOURLY_HISTORY_DAYS``) with nothing stored has
+        no hourly bars (None, no request: the old trailing-30-day window
+        would have sliced a TRUNCATED hold whose first bar is not the entry
+        bar); a fetched frame that does not span entry..exit
+        (``hold_window_bars.frame_covers_hold``) is neither used nor stored;
+        a failed fetch is not retried for that trade until the next ET day.
+        The request covers entry..today, not a fixed 30 days.
         """
         if symbol is None or intraday_provider is None:
             return None
@@ -91,12 +113,36 @@ class EvaluationEngine:
             return None
 
         try:
-            lookback_days = max(1, (pd.Timestamp.now().normalize() - entry_ts).days + 2)
+            from data import hold_window_bars as _hwb
+        except Exception:  # noqa: BLE001 - degrade to daily bars
+            return None
+        sym = str(symbol).strip().upper()
+        stored = _hwb.load(sym, entry_ts, exit_ts)
+        if stored is not None:
+            return None if stored.empty else stored
+        try:
+            now = _hwb.now_et()
+        except Exception:  # noqa: BLE001
+            return None
+        if not _hwb.within_hourly_window(entry_ts, now):
+            telemetry.debug(json.dumps({
+                "event": "intraday_excursion_unavailable",
+                "symbol": sym,
+                "reason": "entry_before_hourly_window",
+            }))
+            return None
+        if _hwb.fetch_failed_today(sym, entry_ts, exit_ts, now):
+            return None
+
+        try:
+            lookback_days = _hwb.lookback_days_for(entry_ts, now)
             hourly_df = intraday_provider.get_intraday_bars(
                 symbol, lookback_days=lookback_days, interval="1h"
             )
             if hourly_df is None or hourly_df.empty:
+                _hwb.mark_fetch_failed(sym, entry_ts, exit_ts, now)
                 return None
+            source = (getattr(hourly_df, "attrs", None) or {}).get("source")
             if not isinstance(hourly_df.index, pd.DatetimeIndex):
                 hourly_df = hourly_df.copy()
                 hourly_df.index = pd.to_datetime(hourly_df.index)
@@ -104,11 +150,27 @@ class EvaluationEngine:
                 hourly_df = hourly_df.copy()
                 hourly_df.index = hourly_df.index.tz_convert(None)
 
+            if not _hwb.frame_covers_hold(hourly_df.index, entry_ts, exit_ts, now):
+                # A frame that does not span the hold (it starts after the
+                # entry or ends before the exit's session) would slice a
+                # truncated hold: neither stored nor used (daily bars), and
+                # latched like a failed fetch.
+                _hwb.mark_fetch_failed(sym, entry_ts, exit_ts, now)
+                telemetry.debug(json.dumps({
+                    "event": "intraday_excursion_unavailable",
+                    "symbol": sym,
+                    "reason": "hourly_frame_does_not_cover_hold",
+                }))
+                return None
             hourly_hold = hourly_df.loc[entry_ts:exit_ts]
+            if _hwb.hold_is_final(exit_ts, now):
+                _hwb.save(sym, entry_ts, exit_ts, hourly_hold,
+                          source=source if isinstance(source, str) else None)
             if hourly_hold.empty:
                 return None
             return hourly_hold
         except Exception as exc:  # noqa: BLE001 - degrade to daily bars, never raise
+            _hwb.mark_fetch_failed(sym, entry_ts, exit_ts, now)
             telemetry.debug(json.dumps({
                 "event": "intraday_excursion_fetch_failed",
                 "symbol": symbol,
@@ -1028,6 +1090,7 @@ class EvaluationEngine:
         account_equity: Optional[float] = None,
         unmeasured_held_symbols: Optional[List[str]] = None,
         assess_portfolio_heat: bool = True,
+        model_trades_only: bool = True,
     ) -> pd.DataFrame:
         """
         Main execution method mapping MAE, MFE, Portfolio Heat, and Brinson-Fachler
@@ -1042,6 +1105,13 @@ class EvaluationEngine:
         equity unknown)", which flooded the daemon log
         (``docs/known_issues/paper_heat_account_equity_unknown_2026_11.md``).
         The pipeline's call keeps the default (True).
+
+        ``model_trades_only``: True (default) reads only MODEL outcomes from the
+        trade history (``execution.model_trade_policy.filter_model_trades``), so
+        a manual, caller-priced row (the MCP ``execute_paper_trade`` tool) never
+        drives the displayed MAE/MFE/Edge Ratio. False only for a caller that
+        injects a throwaway store holding strictly the one trade it wants
+        measured (``pilots/retrospective_composer.py``).
 
         ``account_equity``: the equity of the account whose holdings
         ``position_size`` describes -- the Portfolio Heat denominator (see
@@ -1181,6 +1251,14 @@ class EvaluationEngine:
                 if symbol_key is not None
                 else pd.DataFrame()
             )
+            # Model outcomes only (execution/model_trade_policy.py): the MCP
+            # execute_paper_trade tool writes caller-priced 'Manual Trade' rows
+            # into this ledger, and the latest trade of ANY strategy must not
+            # drive the displayed MAE/MFE/Edge Ratio. A symbol with only
+            # non-model history reads as "no history" (NaN, never a guess).
+            if model_trades_only and not trade_df.empty:
+                from execution.model_trade_policy import filter_model_trades
+                trade_df = filter_model_trades(trade_df).copy()
             # Internal history always wins -- the broker-trade fallback is
             # consulted ONLY when there is no internal trade for this symbol.
             if trade_df.empty and symbol_key is not None and symbol_key in broker_histories:
@@ -1320,11 +1398,22 @@ class EvaluationEngine:
             # Action_Signal_Pre_Macro (the paper ledger's pre-macro action,
             # PAPER_PIPELINE_SKIP_REGIME_GATES) gets the same halt: skipping
             # the regime vetoes on paper never skips the heat limit.
+            halted = (
+                df['Action Signal'].isin(["BUY", "STRONG BUY"])
+                if 'Action Signal' in df.columns else pd.Series(False, index=df.index)
+            )
             for _sig_col in ('Action Signal', 'Action_Signal_Pre_Macro'):
                 if _sig_col in df.columns:
                     df[_sig_col] = df[_sig_col].apply(
                         lambda s: "AVOID (HEAT LIMIT)" if s in ["BUY", "STRONG BUY"] else s
                     )
+            # 'Robinhood Advice' was written by evaluate_security from the
+            # pre-halt BUY ("Accumulate more"): rewrite it for the halted rows
+            # so it never contradicts the final AVOID (batch review 13, br005).
+            if 'Robinhood Advice' in df.columns and bool(halted.any()):
+                df.loc[halted, 'Robinhood Advice'] = df.loc[halted, 'Robinhood Advice'].apply(
+                    _heat_halted_advice
+                )
 
         # 3. Evaluate Brinson-Fachler Sector Attribution
         if 'sector' in df.columns and not benchmark_df.empty:
@@ -1665,6 +1754,15 @@ def calibration_curve(
         return _empty_calibration_df()
 
     if df.empty or "conviction" not in df.columns:
+        return _empty_calibration_df()
+
+    # Calibration measures the MODEL's conviction: keep model outcomes only
+    # (execution/model_trade_policy.py). Manual / caller-priced rows written by
+    # the MCP execute_paper_trade tool carry a conviction too but are not
+    # evidence about the model.
+    from execution.model_trade_policy import filter_model_trades
+    df = filter_model_trades(df)
+    if df.empty:
         return _empty_calibration_df()
 
     df = df.dropna(subset=["conviction", "entry_price", "exit_price"]).copy()

@@ -1177,7 +1177,7 @@ class TestTier4RealWorldScenarios:
         # tests/test_retrospective_composer.py::TestWPEMathematicalFidelity
         # for the sibling test this mirrors.
         with patch("transactions_store.resolve_database_url", return_value=isolated_db_url):
-            processed_df = ee.evaluate_portfolio(test_df, data_provider=data_provider)
+            processed_df = ee.evaluate_portfolio(test_df, data_provider=data_provider, model_trades_only=False)
         eval_mae = float(processed_df.iloc[0]["MAE"])
         eval_mfe = float(processed_df.iloc[0]["MFE"])
         eval_edge = float(processed_df.iloc[0]["Edge Ratio"])

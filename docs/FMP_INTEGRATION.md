@@ -21,6 +21,10 @@ The platform's entire fundamentals and price stack ran, until this integration, 
 
 The integration was planned and probed against a **Starter** plan.
 
+**2026-12-01 correction and bandwidth note.** The account hit Starter's 20 GB rolling-30-day bandwidth limit on 2026-11-30, and FMP refused every request until the operator added a 20 GB boost (the limit is now 40 GB). Read [`FMP_API_USAGE_GUIDE.md`](FMP_API_USAGE_GUIDE.md) before adding or changing any FMP call. It holds the plan limits, every endpoint we call with FMP's refresh cycle and the recommended cadence, and a review checklist. Two corrections to the list below:
+- `batch-quote` is **not** on Starter. FMP's pricing page lists all batch-quote endpoints as excluded, and live calls return HTTP 402 (98% of 109 calls in November).
+- Starter's documented historical range is **5 years**. Older EOD rows have been served so far (the 2008 probe below), but that is observed behaviour, not a plan guarantee.
+
 **Confirmed working on Starter:** `/quote` + `batch-quote`; EOD charts (confirmed back to 2008; a per-request observation, not a single-call completeness guarantee for a multi-decade window — see the Known Risks §6 entry on the 5,000-row cap) + intraday; `key-metrics-ttm`, `ratios-ttm`, `financial-scores` (note: `/income-statement-ttm` is Ultimate/Enterprise-only; `trailingEps` falls back to `ratios_ttm.netIncomePerShareTTM`); `/profile`, `/market-cap`, `/shares-float`, `/peers`; analyst `price-target-consensus`, `analyst-estimates`, `grades-summary`, `ratings-snapshot`; calendars (earnings/dividends/splits, including future-dated rows); `treasury-rates` (full curve, daily), `economic-indicators`, `economic-calendar` (the path is `economic-calendar`; `economics-calendar` returns 404, fixed 2026-11); `insider-trading/statistics`; `sector-pe-snapshot` + `sector-performance-snapshot` (date-parameterized); news; technical indicators.
 
 **Confirmed blocked — verified `ACCESS DENIED`, requires Ultimate/Enterprise:** ETF & mutual-fund holdings, and **Form 13F / institutional ownership**.
@@ -558,7 +562,9 @@ a dividend cut. `adjDividend` matches yfinance's split-adjusted
 - Option chains: `DataEngine.fetch_options_chain` and
   `YFinanceOptionsProvider`. FMP has no options-chain endpoint.
 - The paper broker's opt-in stale-quote fill fallback
-  (`FMPPaperBroker`, via `YFinanceProvider.get_latest_trade`).
+  (`FMPPaperBroker`, via `YFinanceProvider.get_latest_trade`), and its
+  FMP-outage fallback for regular-hours fills and sleeve sizing (default on,
+  §12).
 - One-off operator scripts under `scripts/` (e.g.
   `scripts/build_ticker_sector_map.py`, `scripts/verify_fmp_bars.py`, which
   compares the two sources on purpose). `scripts/train_meta_labelers.py` reads
@@ -584,3 +590,730 @@ non-`scripts/` code outside an allowlist with a reason per entry
 ### Intraday chart `extended` parameter (2026-11-26)
 
 `data/fmp_client.py::intraday(..., extended=False)` adds `extended=true` to `/historical-chart/{interval}` when asked, so the response also includes pre-market and after-hours bars. Default callers send no such parameter and are unchanged. Only `scripts/paper_cost_calibration.py --fetch` passes it, for symbol-days holding a fill outside 09:30-16:00 ET. The parameter is documented by FMP but was not live-probed on the Starter plan; if FMP ignores it, those fills stay listed as unmeasured with a reason.
+
+## 12. Outage fallback for paper fills (2026-12-01)
+
+FMP's data-usage limit was reached on 2026-11-30 and every regular-hours paper order was rejected
+(`docs/known_issues/fmp_data_usage_limit_2026_11.md`; playbook `docs/RUNBOOK.md` §3.33).
+
+**Outage vs setup problem.** `_fmp_get` now sets `FMPUnavailable.kind`. `fmp_client.is_outage(exc)` is
+True for `http_429`, `http_quota`, `http_5xx`, `http_402_quota`, `transport`, `retries_exhausted`
+(`OUTAGE_KINDS`) and for a `FMPRequestSkipped` with cause `cooldown` or `byte_budget`
+(`OUTAGE_SKIP_CAUSES`). It is False for `auth_401`, `entitlement`, `param_value_refused`, `http_404`
+(`FMPNotFound`), `unparseable`, a skip for `no_api_key` / `dead_endpoint` / `dead_param_value`, an
+exception with no kind and anything that is not an `FMPUnavailable`. A fallback may paper over an
+outage, never a setup problem.
+
+**"Limit reach" is a quota error, never a dead endpoint.** FMP's limit body ("Limit Reach . Please
+upgrade your plan …") contains "upgrade your plan", one of `_ACCESS_DENIED_MARKERS`. A short body (≤ 2,000
+chars, a bare string or a JSON object of ≤ 4 keys) containing "limit reach" is now caught before the
+402/403/200-entitlement paths, with any of those statuses: kind `http_quota`, counted toward the cooldown,
+never latched. With a 429 the kind is `http_quota` too. A long or list body (real data) is never read as one.
+
+**Paper fills.** `execution/fmp_paper_broker.py` prices a regular-hours order (and
+`get_live_quote_price`) at `YFinanceProvider.get_latest_trade` when the FMP `/quote` call fails with an
+outage, under the same freshness rule as an FMP quote (details and conditions in
+`docs/architecture/execution.md`). Settings: `PAPER_FILL_FMP_OUTAGE_YAHOO_FALLBACK_ENABLED` (default on),
+`PAPER_FILL_FMP_OUTAGE_YAHOO_MAX_FETCHES_PER_CYCLE` (default 400), and `FMP_FALLBACK_ENABLED` must be on.
+Fills are tagged `quote_source` (`fmp_quote`, `bid_ask_fallback`, `yfinance_stale_fallback`,
+`yahoo_fmp_unavailable`). Extended-hours fills, corporate actions, lab bars and every Robinhood / real-money
+path stay FMP-only or unchanged. Manual MCP paper orders (`broker_live_execution_mcp.py`) use the same
+broker, so they get the fallback too. Symbols with ~15-minute-delayed Yahoo data always fail the 900 s age
+limit and are rejected (a fail-closed selection effect, disclosed). A Yahoo fill has no market cap, so the
+cost model prices it at the `mid_cap` tier when the FMP profile is also unavailable (cost slightly
+overstated for a large cap; a yfinance market-cap fallback was not built).
+
+
+## 13. Byte ledger, bulk-job admission, runaway cap and the usage anchor (2026-12-01, PR 2a)
+
+FMP bills a rolling 30-day **byte** window (the dashboard's data usage). The account hit Starter's 20 GB on
+2026-11-30 and every FMP feed stopped (`docs/known_issues/fmp_data_usage_limit_2026_11.md`). Module:
+`data/fmp_usage.py` (stdlib only), called from `data/fmp_client.py::_fmp_get`. Status:
+`python -m data.fmp_usage` (`--json`), and the `usage` block of `python -m observability.data_health`.
+
+**The ledger.** One row per FMP response, written after it: time, pid, process label, job id, path,
+`len(resp.content)`, the `Content-Length` header, the status and a kind (`transport`, `http_quota`). Error
+bodies, retries and quota refusals are recorded; a transport error has unknown bytes (NULL, never 0). SQLite
+at `LOCAL_DATA_ROOT/fmp_usage/ledger.db` (never `quant_platform.db`), WAL, a 100 ms busy timeout: a row that
+cannot be written is logged (rate-limited) and dropped, so a quote never waits. Rows older than 35 days are
+pruned. The label comes from `sys.argv`/`__main__` (`daemon`, `uvicorn:<app>`, `script:<module>`), with no
+setter. 1 MB = 1,000,000 bytes (FMP's unit is not stated; decimal is the conservative reading). First week:
+compare `bytes` with `content_length` to confirm which one FMP counts.
+
+**Usage is an upper bound of what this machine knows.** Used = the anchor (counted in full for 30 days after
+its `as_of`, never split by day: CONSTRAINT #4) + ledger bytes after the anchor within the trailing 31 days
++ the unreleased part of live job reservations. The ledger cannot see the FMP MCP connector, cloud sessions,
+other machines or the nightly network tests. With no anchor in force and less than 31 days of ledger, usage is
+**unknown and jobs are refused** (unknown is not zero). Record a dashboard reading with
+`python -m data.fmp_usage anchor --mb <MB> --as-of <ISO time> --note "FMP dashboard"` (a naive time is US/Eastern);
+a new anchor replaces the old one and prints the dashboard delta next to the ledger delta as a calibration
+check. An anchor older than 7 days raises a once-per-ET-day alert.
+
+**Outside a job a request is never refused for budget**, with one exception: the EOD runaway cap,
+`EOD_RUNAWAY_CAP_MB = 500` bytes of `historical-price-eod/*` per process label per ET day. The daemon's bars
+are 3-5 MB a day plus beta; the cap is per day, so an 806-day beta window or a whole-span re-backfill always
+passes. A capped request raises `FMPRequestSkipped(cause="local_cap")`, logs ERROR and alerts **once per label
+per ET day**. If the ledger cannot be read the cap **fails open** with one ERROR line: the daemon's bars never
+stop because the meter broke. News, fundamentals and earnings are never refused; the 50/80/95% alerts report
+them.
+
+**Bulk work runs inside an admitted job.** `fmp_usage.admit(name, per_symbol_estimates,
+refetch_allowance_mb=300, force=False) -> Job` (estimates in bytes, `{symbol: bytes}` or `[(symbol, bytes)]`
+in processing order) runs in one `BEGIN IMMEDIATE` transaction and admits the **largest prefix** whose
+estimate plus the allowance fits under every term:
+- `0.9 x limit_in_force - used - 30 x (trailing-7-day non-job daily average)`; under one day of ledger the
+  rate is measured over the daemon's active hours only (04:00-20:00 ET weekdays, at least 6 of them) and scaled
+  to its 16 a day, an estimate (before that the rate is unknown and jobs are refused). An anchor taken before
+  the ledger started has its unmetered gap filled at that rate (`pre_ledger_used_estimate_mb`);
+- while a boost is active, `0.9 x base - projected_at_until` (below);
+- bulk bytes this bulk day (noon ET to noon ET, so one evening + night is one day) + the prefix
+  <= `FMP_BULK_DAILY_BUDGET_MB`, and the trailing 7 days <= `FMP_BULK_WEEKLY_BUDGET_MB`.
+It also needs no shared quota stop (an `http_quota` row in the last `FMP_COOLDOWN_SECONDS`) and **bulk hours:
+20:00-04:00 ET on weekdays, any time on weekends**; `force=True` (CLI `--force`, logged) lifts only the hours
+rule. Every admitted job prints its reservation and the remaining budget before it starts (`Job.describe()`).
+A job holds an `fcntl` lock on `fmp_usage/jobs/<job_id>.lock` for its whole life: whoever finds a reservation
+whose lock is free (a killed job) settles it to the bytes it used, so a dead job never blocks the day.
+`Job.close()` releases the unused part and runs a TRUNCATE checkpoint. Inside a job each request carries
+`job=` (`historical_eod*`), is tagged with its id, and is refused (`FMPRequestSkipped(cause="not_admitted")`)
+once the reservation is used or a quota stop is active. A job refused before any request: exit code **75**
+(`fmp_usage.EXIT_NOT_ADMITTED`), nothing written. With `FMP_USAGE_METER_ENABLED=false` nothing is metered and
+jobs run unmetered (logged).
+
+`local_cap`, `not_admitted` and `not_in_plan` are **not** outage causes (`OUTAGE_SKIP_CAUSES`), so PR 1's
+paper-fill fallback never fires on a local rule.
+
+**The three bulk callers (PR 2a).** `scripts/lab_backtest.py::load_bars` (both variants; also reached by
+`scripts/lab_sleeve_build.py`), `scripts/refresh_validations.py::_fetch_fmp_ohlcv_batch` and
+`ml/forecast_backfill.py::step_1_fetch_data` estimate `symbols x variants x rows x 140 B` plus a 10%
+allowance and need the **whole** list admitted: without the bar store (PR 2b) a prefix could not be kept, so
+fetching one would only spend budget. A refusal writes no pickle and builds nothing (`lab_backtest` exits 75;
+`refresh_validations` marks the strategy `fmp_not_admitted` and exits 75; the forecast backfill raises
+`NotAdmitted` before any request). A ticker refused inside a backfill job is dropped from that run with **no
+watchlist strike and no yfinance fallback**. `--force` is on `lab_backtest` and `refresh_validations`;
+`AgenticForecastBackfiller(force_fmp_admission=True)` for the backfill. The lab's full reload (~1.7 GB in two
+variants) exceeds the 1,500 MB daily budget, so the lab cannot reload until PR 2b's store.
+
+**Plan limit and the temporary boost: December must fit in 20 GB.** `FMP_PLAN_30D_LIMIT_MB` (default 20000)
+is the base plan and is never edited for a boost. `FMP_PLAN_BOOST_MB` (default 0) and `FMP_PLAN_BOOST_UNTIL`
+(an ISO datetime, naive = US/Eastern, default None) add a boost that ends on its own:
+`fmp_usage.limit_mb(at)` = base + boost while `at` < until, else base. Because every byte stays in FMP's
+window for 30 days, anything downloaded after `until - 30d` is still counted on the day the limit drops back,
+so while a boost is active admission also requires
+`projected_at_until = ledger bytes after (until - 30d) + unreleased reservations + non-job rate x days to until
++ non-job rate x the pre-ledger gap (until - 30d, ledger start] [an estimate: no bulk job ran before 2a]
++ the anchor, only if anchor.as_of + 30d > until AND the ledger started after until - 30d (then in full)`
+to stay under `0.9 x base`. Once the ledger covers `until - 30d`, every byte still in FMP's window at `until`
+is already a ledger row, so a weekly re-anchor in December does not count twice (batch review 2026-12-01). Once `now` >=
+until only the base term applies; nothing needs editing. Status shows base, boost, until and days left, and a
+once-per-ET-day alert fires when the boost ends within 3 days. A closing job books any bytes whose ledger
+row was dropped (busy ledger) as one `reconcile` row; a job's requests stop when the ledger cannot be read to
+check the shared quota stop (fail closed), while the daemon's non-job path fails open. Housekeeping (prune,
+alerts) runs on a background thread, off the request path. Operator values (2026-12-01): boost bought the
+morning of 12-01, `FMP_PLAN_BOOST_MB=20000`, `FMP_PLAN_BOOST_UNTIL=2027-01-01T00:00-05:00` (deliberately a
+few hours early); the 20,720 MB anchor of 2026-12-01T10:15-05:00 ages out at 12-31 10:15 ET, before until,
+so the projection leaves it out.
+
+**Measured out-of-plan table (`fmp_client.NOT_IN_PLAN_PATHS`).** Skipped with zero network as
+`FMPRequestSkipped(cause="not_in_plan")`; `is_endpoint_out_of_plan` is True for them. Each entry is a
+refusal measured on this account:
+
+| Endpoint | Measured refusal |
+|---|---|
+| `batch-quote` | 109 calls, 98% refused (dashboard, November) |
+| `income-statement-ttm` | HTTP 402 latched on 11-29 and 11-30 (`fmp_plan_skips.json`) |
+| `historical-chart/1min` | HTTP 402 on 11-26 |
+| `historical-sp500-constituent` / `historical-sp-500` | refused on the dashboard |
+
+Consequences: `FMPProvider.get_quotes_batch` resolves per symbol through `/quote` (bounded, as before);
+`get_fundamentals` no longer calls `income-statement-ttm` (trailing EPS from `ratios-ttm`'s
+`netIncomePerShareTTM`); `data/fmp_universe.py` uses its Wikipedia path. Refused on FMP's **pricing page
+only**, with no production caller and therefore not enforced: `batch-quote-short`, `batch-index-quotes`
+(`fetch_volatility_benchmarks`, unwired), the bulk endpoints.
+
+**Other client fixes.** An **HTTP 400** raises `FMPBadRequest(kind="http_400")`: an error, never data, not an
+outage, never latched (the latch key ignores symbol and date). 404 handling and the per-process 402/403
+latch are unchanged; a quota body never latches (pinned). `peers()` calls `/stock-peers` (re-probe before
+trusting the §2 claim about `/peers`); `historical_sp500_changes()` calls `/historical-sp500-constituent`;
+`standard_deviation` and `fmp_feeds_market.fetch_realized_volatility` are deleted (no production caller,
+wrong path). `economic-calendar` sends the documented `country=US` from the daemon step and the catalyst
+calendar (one wanted country), about 368 KB less per call. `historical_eod_full_range(strict=True)` raises
+`FMPIncompletePages` when a follow-up page fails, repeats dates or runs out of `max_requests` (an empty
+follow-up is a definite answer and is returned, not raised). `FMPProvider` reads "today" from the ET clock
+seam (`historical_store._now_et`), and caches each symbol's beta per ET date (finite values only).
+
+**Agents and the FMP MCP connector.** Connector calls bypass the ledger but count toward the limit. Agents may
+use the connector for quotes and small lookups, **never for bar history**; re-anchor after heavy agent use.
+
+## 14. The FMP daily-bar store for studies and bulk jobs (2026-12-01, PR 2b)
+
+Plan: `.claude/fmp_bar_store_implementation_plan.md` (sections 3, 6). Module: `data/eod_bar_store.py`.
+
+**What reads it.** The paper lab (`scripts/lab_backtest.py`, `lab_sleeve_build.py`, `lab_scheduler.py`),
+`scripts/refresh_validations.py`, the harness's SPY overlay (`validation/harness.py`) and the forecast
+backfill (`ml/forecast_backfill.py`). The daemon's bars stay in `price_bars` (PR 2c deferred). An AST guard
+(`tests/test_fmp_eod_single_store_guard.py`) allows `historical_eod*` / the `historical-price-eod` path only
+in `data/fmp_client.py`, `data/eod_bar_store.py`, `scripts/verify_fmp_bars.py` and `data/market_data.py`
+(pinned to its three daemon call sites).
+
+**Storage.** `LOCAL_DATA_ROOT/fmp_eod_bars.db` (`db_config.resolve_eod_bar_store_url()`, never the trading
+DB; WAL, 5 s busy timeout, 64 MB journal cap, TRUNCATE checkpoint when a job closes) and a lock folder
+`fmp_eod_bars.locks/` next to it. `eod_bars (variant, symbol, date, open, high, low, close, volume,
+fetched_at)` holds FMP answers only and only final bars (the `historical_store` rule: final once its ET
+date has passed, or from 16:30 ET on the day, half days included). A missing volume is NULL, never 0
+(`_fmp_bars_payload_to_df(missing_volume=None)`).
+
+**Two dates per (variant, symbol)** (`eod_coverage`): `last_bar`, the newest final bar FMP returned, and
+`checked_through`, the latest `end` a complete FMP answer covered. A halted or delisted name is complete
+without a bar on `end`; only SPY must end on `end`. Other columns: `covered_from`, `earliest_returned`
+(NULL = unknown), `history_exhausted` (the start of a window FMP explicitly answered empty), `ohlc_from`,
+`adjustment_epoch` (time of the last full fetch), `last_audit_utc`, `status` (`ok` | `rescale_pending` |
+`vendor_truncated`), `source` (`fmp` or `pickle:<file>`).
+
+**Strict pages.** The store's one FMP call is `historical_eod_full_range(..., strict=True, job=<admitted
+job>)` (§13): a failed follow-up page, a page with no earlier date or `max_requests` running out raises
+`FMPIncompletePages`, and a raised window writes nothing for that symbol (`not_fetched`). An EMPTY follow-up
+page is FMP's definite "nothing before this date": the window is returned, and when its earliest bar is later
+than the window's start the store sets `history_exhausted` to that start. That is the only thing that sets
+it; an import never does. Only a literal `[]` is an empty answer: in strict mode a non-list page (`{}`,
+`None`, an error object) or a row with no parseable date raises `FMPUnavailable(kind="unparseable")`, on the
+first page and on every follow-up page, a per-symbol failure that leaves the manifest incomplete. An
+`FMPIncompletePages` keeps the failed page's own exception (`page_error`): an outage or a local refusal on a
+follow-up page stops the job with that cause. `ohlc_from` is recomputed from the stored rows on every write
+(the earliest date from which every row through the last bar has full OHLC), a top-up refreshes the settled
+Volume (only) of the overlap dates it repeats, and a manifest records each symbol's last bar on or before
+`end`.
+
+**The two overlap rules.** A top-up fetches `[last_bar - 5 sessions, end]` and compares stored bars on
+shared dates exactly (`|delta| <= 1e-12 * |x|`, Close and OHLC where stored; a stored date FMP no longer
+returns counts as a mismatch). Rule 1: a mismatch on the newest stored bar alone is a late revision and is
+upserted. Rule 2: anything else is a full refetch of that symbol-variant in one transaction (new
+`adjustment_epoch`), within the job's 300 MB refetch allowance; past it the symbol goes `rescale_pending`
+with nothing appended and goes first next pass. A backward extension checks the seam
+`[covered_from, covered_from + 5 sessions]` the same way; `need_ohlc` fills OHLC and Volume on Close-only
+rows and requires Close to match. A full refetch whose earliest bar is later than the stored
+`covered_from` is `vendor_truncated`: nothing written, an alert (plan D4). Every mismatch is logged with its
+pattern (`newest_only`, `scattered`, `every_bar`) in `eod_mismatch_log`; the daily rate is in
+`eod_compare_log` (`python -m data.eod_bar_store status`) and above 20% (of at least 20 compared) the store
+alerts.
+
+**Empty answers and today's bar (review fixes).** FMP's definite empty answer for a symbol the store
+holds (a delisted name) keeps the stored rows and is a definite "no newer data" answer: the symbol is
+complete, never `vendor_truncated`, and an empty audit window is not a mismatch. `vendor_truncated` (FMP now
+starts later than the stored history) alerts with its remedy: `python -m data.eod_bar_store
+clear-truncated <SYMBOL>` or the lab exclusion list. `checked_through` never claims a bar FMP has not
+published: when `end` is today's session and its bar is absent, coverage stops at the previous session
+and the next run retries. A store error (busy, locked) stops the job with an incomplete manifest.
+
+**The weekly audit.** Once a week per symbol-variant, one random 20-bar window of older history (~2.8 KB)
+is compared exactly; a mismatch is a full refetch.
+
+**Jobs and the manifest.** `EodBarStore.run_job()` estimates (rows x 140 B; SPY first, then
+`rescale_pending`, then symbols with no work), admits through `data.fmp_usage.admit` (the largest prefix
+that fits; no work = no admission), ensures, closes. It stops on the first outage or refusal; the rest is
+`not_fetched`. The `Manifest` carries `universe_sha`, each symbol's `last_bar`, `epoch_sha` (a hash of the
+adjustment epochs) and `complete`. Studies build nothing from an incomplete manifest; sleeve targets and
+universe snapshots record `manifest_sha` and `epoch_sha`, so a later drift push can be traced to a
+re-adjustment. Reads (`read`, `read_wide`) are offline and raise only when `checked_through < end` or SPY
+has no bar on `end`; a refusal is "unavailable", never a yfinance fallback.
+
+**Seeding.** `python -m data.eod_bar_store import-pickle <path> [--dry-run]` imports the lab's bars
+pickles with no network (Close and the as-traded Volume only; `earliest_returned` unknown; a 0 volume
+imported as NULL; the end row dropped when the file predates 16:30 ET on it; overlapping pickles compared
+exactly, the newer file wins on a mismatch; idempotent; never over FMP rows). It refuses rehearsal and
+quarantine caches and `lab_2005_bars.pkl` (its last bar is mid-session).
+
+**Setting.** `EOD_BAR_STORE_ENABLED` (default `true`). `false` is a metered pass-through (each job fetches
+its whole window, nothing is stored) and **stops the lab**.
+
+**The 5-year question (D4).** If FMP serves only five years of EOD history on this plan, full refetches of
+older symbols come back short and are marked `vendor_truncated`, and the lab holds. The coordinator's SPY
+January 2005 probe decides; the store detects the truncation either way.
+
+## 15. Event data fetched incrementally: news store, stored earnings, dividends TTL (2026-12-01, PR 3)
+
+Once history is stored, only what can change is downloaded. Plan:
+`.claude/fmp_pr3_event_data_incremental_implementation_plan.md`; walkthrough:
+`.claude/fmp_pr3_event_data_incremental_walkthrough.md`. Measured before (ledger, cold cycle after a restart):
+`news/stock` 348 calls / 17.2 MB (~49.5 KB a call), `earnings` 217 / 4.65 MB, `dividends` 121 / 2.84 MB.
+
+**News: one persisted store, shared by both consumers.** `data/fmp_news_store.py` keeps every fetched
+`/news/stock` article per symbol (title, url, site, publish time; not the body, which nothing read) in
+`LOCAL_DATA_ROOT/fmp_news/news.db` (own SQLite file, WAL, 5 s busy timeout), plus a per-symbol coverage
+interval `[covered_from, covered_to]`: every article FMP listed in it at `covered_to` is stored. The news
+catalyst signal (`signals/news_catalyst.py::_fetch_company_headlines_window`) and the sentiment ingestion's
+`FMPNewsSource.fetch_range` both call `FMPNewsStore.ensure_fresh(symbol, window_start)` and serve from the
+store. Per symbol, under an in-process lock:
+- coverage reaches the window and ended under 5 minutes ago (the other consumer fetched it this cycle): no
+  request. "Complete" then means complete up to `covered_to`, not up to the call's `now`; a caller that needs
+  completeness through a later instant (`FMPNewsSource`, `require_through=until`) gets the newest gap instead.
+  `NewsCatalystSignal.pre_compute` runs the sentiment ingestion first, so the news catalyst is the one that
+  finds the symbol recent;
+- coverage reaches the window: the newest gap only, `limit=FMP_NEWS_INCREMENTAL_PAGE_LIMIT` (20) with
+  `from` = the US/Eastern date of `covered_to - 1 day`, paging until a short page or a page holding an article
+  already stored inside the covered interval while every page so far was newest-first and in order across page
+  boundaries. A walk that pages through `FMP_NEWS_MAX_PAGES` without getting there falls through to a full walk;
+- otherwise (no coverage, coverage short of the window, or the symbol's safety re-walk is due), a full walk:
+  `limit=FMP_NEWS_PAGE_LIMIT` pages from the US/Eastern date (FMP's clock) of the window start until a short page.
+`NEWS_HEADLINE_FULL_REFRESH_SECONDS` is now that safety re-walk (default **604800, was 21600**; jittered per
+symbol to 0.5-1.0x; 0 = every call is a full walk). The window both consumers share starts at the earlier of
+`now - NEWS_LOOKBACK_DAYS` and 00:00 ET of that UTC date, so neither re-walks what the other walked. A call
+serves at most `FMP_NEWS_PAGE_LIMIT x FMP_NEWS_MAX_PAGES` articles, the newest (what one full fetch returns).
+Articles older than `max(NEWS_LOOKBACK_DAYS, 7)` days plus one day (and never inside the current request's
+window) are pruned locally and never re-downloaded; 7 is the fixed window of `engine/agent_sentiment.py` and the
+news-catalyst detail endpoint, and `FMPNewsSource` clamps to `NEWS_LOOKBACK_DAYS`, so no caller's window is
+pruned. With `NEWS_LOOKBACK_DAYS=0` nothing is pruned. A caller with a deadline waits for another thread's
+fetch of the same symbol only until that deadline, then gets the stored rows with no coverage claim.
+
+Honesty: coverage is recorded only for a walk that completed (a short or empty page), or, for a walk that hit
+`FMP_NEWS_MAX_PAGES` with every page newest-first and in order, only for the part it walked (`[oldest article
+reached, now]`, flagged `capped`, then kept current by the newest gap instead of re-walked every cycle). A walk
+cut by an FMP error or the caller's deadline records nothing. `NewsWindow.reached`/`complete_through` say what
+is complete in what was served: a stored window that cannot be read is never reported as covered (the call
+serves its own walk with a walk-based `reached`, or is unavailable); a write failure still serves the stored
+window merged with the walk, but records nothing. A failed fetch with nothing stored is **unavailable** (`available=False`,
+`reached=None`): `FMPNewsSource` then reports no coverage, and the news catalyst logs it and reads it as "no
+measured headlines" (archive NaN), never as a neutral score. An article whose `publishedDate` does not parse
+is not stored. Nothing published after the caller's `now` is served (perturbation test). Known limit: an
+article FMP indexes late with a publish time below the newest stored article is not seen by the newest-gap
+fetch (it sorts below the stop point); the weekly re-walk picks it up.
+
+**Earnings: read the stored table, refetch only near an event.** The news catalyst's
+`fetch_next_earnings_any` reads `earnings_events` first (`HistoricalStore.latest_fetch_earnings_dates`: only
+the rows the symbol's latest fetch wrote, so a date FMP moved is not read as still scheduled), while that
+fetch is at most `max(FMP_EARNINGS_STALE_HOURS, FMP_EARNINGS_REFRESH_HOURS) + 24` h old; only a symbol the
+table does not hold goes to the network (its 6 h in-memory cache kept for that fallback). The pipeline's
+earnings feed (`pipeline/production_steps.py::_earnings_refetch_hours`) refetches a symbol every
+`FMP_EARNINGS_REFRESH_HOURS` (12 h) while a stored event is within `FMP_EARNINGS_NEAR_EVENT_DAYS` (2) of today
+either side, and otherwise every `FMP_EARNINGS_STALE_HOURS` (default **and maximum 48 h**, jittered
+0.75-1.0x). The plan proposed 7 days; 48 h is the ceiling because the paper earnings blackout and its
+rule-study arm read a row fetched more than 72 h ago as `earnings_date_unavailable`
+(`execution/paper_entry_rules.py::EARNINGS_MAX_FETCH_AGE_HOURS`). The interval alone does not cover a weekend
+(a Thursday fetch is 80-92 h old by Monday 04:00 ET), so before a closed period longer than 12 h the allowed
+age is also bounded by `60 - hours until the next automatic window opens` (72 h minus a 12 h margin), from the
+first cycle where a fetch would satisfy it (16:00 ET on a Friday; the daemon must run a cycle between then and
+20:00 ET). The next window is the next weekday at 04:00 ET: the daemon's window gate has no holiday calendar,
+so it also runs on a holiday Monday. `earnings` was fetched without `limit` here (FMP's row order under
+`limit` was unverified); since PR 6 every daemon-side caller sends one (§19).
+
+**Dividends.** `/dividends` in the fundamentals static cache uses `FMP_DIVIDENDS_STATIC_TTL_SECONDS` (default
+604800, same -50%..0 jitter); profile and shares-float keep `FUNDAMENTALS_STATIC_TTL_SECONDS`, and 0 there
+still turns the whole static cache off (PR 6 removed shares-float from the fundamentals fetch, §19; the
+corporate-actions step now asks for only the recent rows it reads, §19). The paper corporate-actions step fetches its own ex-dates once per
+ET session and is unchanged.
+
+Expected after deploy (to be measured from the ledger over two warm cycles, not yet measured): news from
+~100-160 MB a day to single-digit MB, earnings roughly a tenth, dividends under 1 MB a day.
+
+## 16. Fetch only what changes: no re-downloads of stored bar history (2026-12-01, PR 4)
+
+Plan `.claude/fmp_pr4_bars_no_refetch_implementation_plan.md`, walkthrough
+`.claude/fmp_pr4_bars_no_refetch_walkthrough.md`. Operator principle: once history is stored, ask FMP only
+for what changed. Measured before this PR, per hourly daemon cycle: `historical-chart/1hour` 30 calls /
+0.56 MB and daily EOD 19 calls / 1.28 MB (~68 KB a call: wide windows, not ~1-2 KB top-ups).
+
+| Path | Before | Now |
+|------|--------|-----|
+| Closed trades' hourly MFE/MAE (`EvaluationEngine._maybe_fetch_intraday_hold_period`, `EXCURSION_INTRADAY_ENABLED`) | trailing 30 days of 1h bars per symbol, every cycle | the hold's bars fetched once (entry..today) and kept per trade (`data/hold_window_bars.py`, `LOCAL_DATA_ROOT/cache/hold_window_bars_1h/`), stored only once the exit's session is final and only from a frame that spans the hold (`frame_covers_hold`: first bar at/before the entry or on an earlier ET date, last bar at/after the exit or on a later one; otherwise daily bars, latched like a failed fetch); an entry older than `FMP_HOURLY_HISTORY_DAYS` (30) with nothing stored uses daily bars and asks nothing; a failed fetch waits for the next ET day |
+| Beta (`FMPProvider._compute_beta`) | two ~806-calendar-day EOD windows per fundamentals miss (the stored-bar leg needed history back to the window start, never true at `BARS_BACKFILL_DAYS=400`) | stored dividend-adjusted closes once >= 252 returns are stored (`_BETA_MIN_STORED_OBS`); the network leg only for symbols the store does not hold, still day-cached |
+| Readonly `HistoricalStore.get_bars` (API and pilots readers) | the whole lookback on every read once a session elapsed, asked as a BAR count equal to the calendar days (~1.45x too wide) | stored rows + only the top-up window (the write path's request), one per-symbol 55-minute cache (`_READONLY_TAIL_CACHE`) invalidated by a daemon top-up and, when it holds a bar fetched before that day's 16:30 ET final cutoff, at the cutoff; a whole-window fetch (cold symbol, drifted/substituted/non-primary tail) asks `_bar_count_for_calendar_window(lookback)` bars |
+| Unstored fallback frames (`_serve_substituted_bars`, `_serve_unstored_fallback`) | the whole window re-requested per affected symbol every 55 minutes | one kept frame per symbol (24 h); a same-vendor top-up that agrees on the common dates is spliced on (the kept frame's bars that were still in progress when it was kept are not compared; the top-up serves them); anything else re-requests the window |
+| Forward-test SPY (`execution/forward_test_sleeves.py::_default_fetch`) | ~1,200 bars once per session per process (lost on restart) | `eod_bar_store.daemon_read`: offline read of the bar store, else one forced single-symbol top-up job; the provider only when the store cannot serve 760 bars |
+| Dual-momentum VEU/BIL (`allocators/dual_momentum.py::_provider_daily_bars`) | ~432 days per proxy every cycle, uncached | `daemon_read` first; the provider fallback memoised per ET day |
+| `scripts/train_meta_labelers.py`, `scripts/train_lgbm.py` | 10 years (meta-labelers) / 504 bars (LGBM) per symbol per run, no admission | one admitted bar store job (`load_frames`), `--force` outside bulk hours, exit 75 on refusal; `train_lgbm` exits 1 when the job stopped part-way (`eod_bar_store.JobStopped`, `job_stop_cause`: an outage, refusal or store error, not an isolated per-symbol failure, which is dropped); `scripts/retrain_models.py` (monthly, 04:00) forces |
+| `key-metrics-ttm`, `ratios-ttm` | every fundamentals miss (2.5-5 h) | the static cache (`FUNDAMENTALS_STATIC_TTL_SECONDS`, 24 h); a cached `ratios-ttm` carries the quote price it was fetched with (only a finite, positive price is stamped) and its P/E, P/B and dividend yield are rescaled to the fresh quote; past a 25% move (`_RATIOS_RESCALE_MAX_MOVE`, likely a split: per-share figures on the old basis) it is refetched instead, and if that fails the three are dropped (never day-old or off by a split factor); an unstamped payload is not cached |
+
+`daemon_read(name, symbol, start, end)` forces only the bulk-hours rule: the ledger still admits the job
+against the budget, and a refusal (for example usage unknown before the first anchor) is latched per
+`(name, symbol)` for the ET day, the caller then using its old provider path.
+
+**Ledger attribution.** Each `requests` row now carries nullable `symbol`, `from_date`, `to_date` (the
+request's own parameters) and `caller` (`module:function` of the first non-plumbing frame,
+`fmp_usage.caller_label`). The columns are added in place on the first connection per process
+(`ALTER TABLE ... ADD COLUMN`, safe on the live ledger); older rows read NULL. A ledger error still never
+fails a request. Example: `SELECT caller, symbol, from_date, to_date, bytes FROM requests WHERE path LIKE
+'historical-price-eod/%' ORDER BY ts DESC LIMIT 50` tells a top-up from a wide pull.
+
+Findings that were checked and needed no change: `evaluate_portfolio` gets the cycle's store-backed bars
+dict in the daemon (and one stored frame in the retrospective composer), so its `fetch_technical_raw`
+branch is not taken; `scripts/backfill_edgar_fundamentals.py` reads a write-mode store, which tops up only
+(a lookback longer than the stored history serves what is stored, it never re-fetches the window).
+
+## 17. News: one merged stream per batch (2026-12-01, PR 5)
+
+Plan `.claude/fmp_pr5_news_batched_stream_implementation_plan.md`, walkthrough
+`.claude/fmp_pr5_news_batched_stream_walkthrough.md`. Operator: "We don't need to look at the same articles
+twice." After PR 3 a warm hourly cycle still sent one `/news/stock` call per symbol (about 215), each
+re-downloading that symbol's newest articles since the previous ET day (about 520 articles in total for about
+10-55 genuinely new ones an hour).
+
+**Verified live 2026-12-01:** `/news/stock?symbols=A,B,C&from=&to=&page=N&limit=L` returns one newest-first
+stream across the listed symbols, consistent across pages, each row carrying its `symbol`.
+
+`FMPNewsStore.refresh_batch(symbols, window_start, now=, deadline_exceeded=)` (never raises) is called once per
+cycle by the news catalyst (`signals/news_catalyst.py::_prefetch_company_headlines`, same `FMP_NEWS_ENABLED` +
+`FMP_API_KEY` gate) before its per-symbol reads, which then find each refreshed symbol recent and send nothing.
+
+- **Eligible (warm):** usable coverage, `covered_to` not within `RECENT_FETCH_SECONDS` and not older than
+  `BATCH_MAX_LAG_SECONDS` (6 h, an algorithm constant: a laggard would drag the batch's cursor back). Cold, gap,
+  full-walk-due and lagging symbols are skipped and handled by `ensure_fresh` exactly as before.
+- **Batches:** sorted by `covered_to` descending, `FMP_NEWS_BATCH_SYMBOLS` (default 20, at most 25; 1 or 0
+  disables) per stream. **FMP answers only for the first 25 symbols of `symbols=`** (probed live on the real key
+  2026-12-01: 24 or 25 symbols return the last-listed symbol's articles, 26 or 50 silently drop every symbol past
+  position 25, no error, fewer rows), so `FMP_NEWS_SYMBOLS_PER_REQUEST_MAX = 25` caps the chunk in code whatever
+  the setting says; a larger batch would advance coverage for members FMP never answered for. Each symbol's lock is taken non-blocking (a held one is dropped from the batch) and released in a
+  `finally`.
+- **Walk:** `symbols=A,B,...`, `from` = the ET date of `min(covered_to) - 1 day`, `limit =
+  FMP_NEWS_BATCH_PAGE_LIMIT` (default 20), at most `FMP_NEWS_MAX_PAGES` pages. Complete only when every page is
+  newest-first and in order across pages AND a page holds an article already stored for its own symbol with a
+  publish time at or before the cursor, or a page is short or empty.
+- **Honesty:** coverage advances (to `now`) only for the symbols of a complete, ordered walk, in one transaction
+  for the batch; an FMP error, deadline cut, out-of-order stream, non-list body or the page ceiling changes no
+  coverage (the downloaded articles are kept) and those symbols take the unchanged per-symbol path, as does a
+  stream containing a row for a symbol outside the batch (or with no symbol). Rows published after `now` plus 5
+  minutes of clock skew are dropped; the read
+  rule still never serves anything after `now`.
+- **Page-capped batches:** a symbol whose batch walk hit `FMP_NEWS_MAX_PAGES` is kept out of batching for the
+  rest of that ET day (`_BATCH_CAPPED_DAY`, in-process, skip reason `capped_today`) and uses the per-symbol path:
+  the capped walk stores rows but no coverage, so batching it again every busy cycle would re-download them.
+  Chosen over shrinking the batch because it needs no extra tuning and costs nothing on quiet days.
+- **Mislabelled stream rows:** a row labelled with a non-member symbol (or none) makes the walk incomplete; if FMP
+  labels a member that way persistently (BRK.B vs BRK-B, an empty symbol) the batch would fail every cycle, so
+  all members of that batch go per-symbol for the rest of the ET day (`_BATCH_FOREIGN_DAY`, skip reason
+  `foreign_label`, one WARNING naming the label and the batch's first member).
+- **Batch errors:** each batch runs in its own try/except (skip reason `batch_error`); a failing batch never stops
+  the batches after it.
+- **Locks:** a batch holds its members' per-symbol locks across its pages (up to `FMP_NEWS_MAX_PAGES` requests).
+  A concurrent `ensure_fresh` on one of them waits for the lock: with a deadline until the deadline, then it serves
+  the stored rows with no coverage claim (`lock_timeout`); without a deadline until the batch finishes (it then
+  finds the symbol recent). Batches run from the catalyst's `pre_compute`, before its own fan-out.
+- **Shared rules:** retention, prune, usable and the transactional write are single helpers
+  (`_rules_for`, `_coverage_state`, `_write_many`) used by both paths.
+- **Ledger:** a merged request is recorded with `symbol` = first symbol plus the count of the others
+  (`AAPL+49`), via `fmp_client._attribution_symbols`; a single `symbols=AAPL` request now records `AAPL` (news
+  rows had no symbol before, the `symbols` parameter was not read).
+- **Not changed:** `FMPNewsSource` passes `require_through`, so it still asks per symbol when it runs later (it
+  is not in the default `SENTIMENT_SOURCES`); the on-demand pilots and agent-sentiment reads are unchanged.
+
+Settings (ship on): `FMP_NEWS_BATCH_SYMBOLS=20` (max 25), `FMP_NEWS_BATCH_PAGE_LIMIT=20`; both GUI-writable. The four PR 3
+settings missing from the settings-domain overrides were added with them.
+
+Expected effect: about 215 calls and about 520 re-downloaded articles per warm cycle become about 11 calls (215 symbols / 20)
+carrying roughly the new articles plus one page of overlap per batch. Before/after numbers from the ledger:
+to be filled in after deploy.
+
+## 18. Insider statistics: what the quarterly aggregate means, and the honesty fixes (2026-12-01)
+
+Plan `.claude/fmp_insider_stats_honesty_implementation_plan.md`, walkthrough
+`.claude/fmp_insider_stats_honesty_walkthrough.md`. Source of the findings: the 2026-12-01 insider study
+design review (live DB read-only). The feed is `/insider-trading/statistics`, one quarterly row per
+`(symbol, year, quarter)` in `insider_stats`, diagnostic-only (never a scored signal).
+
+**What the columns mean.**
+
+| Dashboard column | Meaning | NaN when |
+|---|---|---|
+| `Insider_Purchases_Q` / `Insider_Sales_Q` | open-market `total_purchases` / `total_sales` **transaction counts** of the latest quarter usable under the lag rule | no usable stored quarter, or the vendor left the count out |
+| `Insider_Buy_Sell_Ratio` | FMP's `acquiredDisposedRatio`, a **transaction-count** ratio. Mostly awards, option exercises and tax withholding: it measures the vesting calendar, not buying versus selling. Kept for continuity (header now "Insider Acq/Disp Txn Ratio") | no usable quarter, or `disposed_transactions` is not > 0 |
+
+All three come from the same stored quarter. `COLUMN_SCHEMA` gained the two count columns (108 -> 110);
+`database_setup.migrate_daily_signals_schema` adds them to an existing `DailySignals` in place (additive;
+the old column and its history are untouched).
+
+**The undefined ratio.** FMP writes `acquiredDisposedRatio = 0.0` when there are no dispositions (5,870 live
+rows). That means "undefined"; stored as 0.0 the most bullish quarter read as the most bearish. The ratio is
+now NaN/NULL unless `disposed_transactions > 0`, at parse, at write and at read (so already-stored 0.0 rows
+read back as NaN without a rewrite). The old fallback divided share totals, a different unit from the
+vendor's transaction ratio; it is gone (an absent vendor ratio is recomputed from the transaction counts).
+
+**`HistoricalStore.get_insider_stats(symbol, *, limit, real_only=True, min_lag_days=None, as_of=None)`.**
+Default `real_only` returns real rows only: `source = 'fmp'`, quarter 1-4, year >= 1990, quarter end not after
+today. The year-0 `fmp-no-data` sentinels, year-0/year-24 junk and the 2027-2031 rows are excluded, so
+`limit=1` is the newest real quarter. `min_lag_days` is the optional lag filter (the pipeline passes
+`FMP_INSIDER_MIN_LAG_DAYS`); `limit` applies after it. `real_only=False` is the raw archive read. Behavior
+change for any caller: sentinel/junk/future rows no longer come back by default, and a quarter that has not
+ended yet is not returned (the old reader returned the still-accruing quarter). "Future" therefore has two
+meanings: the READ returns completed quarters only, while the junk rule (upsert and prune) rejects only
+quarters that START after today, so a real in-progress quarter is stored and kept, just not read until it ends.
+
+**Budget.** `FMP_MAX_SECONDS_PER_CYCLE` bounds the network fetch loop only. Every symbol is then read from
+the store, so a symbol the budget did not reach keeps its stored value instead of NaN.
+
+**Settings of 0.** `FMP_INSIDER_MIN_LAG_DAYS = 0` (the settings editor allows 0) was silently turned into 45
+by `int(x or 45)`; only None or an invalid value falls back now. `FMP_INSIDER_REFRESH_DAYS` is floored
+at 1 day instead (0 would refetch every tracked symbol, about 555 requests, every cycle); None or an invalid
+value gives the 7-day default.
+
+**`cik`.** Stored in a nullable `insider_stats.cik` (added in place on first connect), so a reused ticker's
+history can be told apart. A refetch that omits it keeps the stored one.
+
+**Version history.** `insider_stats_versions` (not in `COLUMN_SCHEMA`) is append-only: a row, with our UTC
+`observed_at`, whenever a fetched row is new (`new`) or differs from the stored one (`restated`); a stored
+row that predates the table is captured once as `baseline` (observed at its original `fetched_at`) the first
+time it is restated. The ratio is derived from the counts and is not compared (legacy rows hold
+a vendor 0.0 or a share-based ratio), and a `cik` filling in from NULL is not a restatement. Restatement rate:
+
+```sql
+SELECT COUNT(DISTINCT symbol || year || quarter) FILTER (WHERE change_kind = 'restated') * 1.0
+     / COUNT(DISTINCT symbol || year || quarter) FROM insider_stats_versions;
+```
+
+**One-time cleanup (operator-run; the PR never writes to the live DB).**
+
+```bash
+python -m data.historical_store prune-insider-junk            # dry run (default): report only
+python -m data.historical_store prune-insider-junk --apply    # delete; idempotent
+```
+
+It removes non-sentinel rows with year < 1990, quarter outside 1-4 or a quarter that starts after today (an in-progress quarter is kept), and NULLs
+the stored ratio where `disposed_transactions = 0`. It never deletes the `(symbol, 0, 0, 'fmp-no-data')`
+sentinels `mark_insider_fetched` writes: the cadence gate reads them (a fresh sentinel stops a symbol with no
+insider data being re-fetched every cycle). If a deleted junk row held a symbol's freshest `fetched_at`, the
+symbol's sentinel is re-stamped with it so the cadence is unchanged. `insider_stats_versions` is never
+touched. `upsert_insider_stats` refuses the same junk (debug-logged count, no version rows), so the cleanup is
+durable. The dry run opens the DB normally, so it also creates the version table and the `cik` column if
+missing (the daemon does the same on its next start). If the `cik` migration fails (for example a busy
+database on first connect) the schema is not memoised and the next construction retries.
+
+Known limits left as they were: quarters are keyed by transaction date, not filing date; the table holds
+today's tracked universe (survivorship); no lag below 45 days is calibrated. Not changed: fetch cadence,
+scoring, sizing, exits.
+
+## 19. Analyst grade counts kept, one earnings download per symbol, dividends trimmed (2026-12-01, PR 6)
+
+Plan `.claude/fmp_pr6_analyst_counts_and_trim_implementation_plan.md`, walkthrough
+`.claude/fmp_pr6_analyst_counts_and_trim_walkthrough.md`. Operator principle: once history is stored,
+download only what changed; never download the same data twice; remove downloads nothing uses. This PR is
+about call counts and honesty more than bytes (estimates below are labelled; none is a measured saving).
+
+**Verified live 2026-12-01 (AAPL):** `earnings?symbol=AAPL&limit=12` returns exactly 12 rows, newest first (the
+first row is the next scheduled date, 2027-02-04, then reported quarters); `dividends?symbol=AAPL&limit=8`
+returns exactly 8 rows, newest first. So FMP honours `limit` on both and the order is descending.
+
+**Ledger correction to the planning numbers.** The usage ledger held about 4 hours (2026-12-01 12:38 to 16:33
+UTC, five daemon restarts), not a week: earnings 484 calls / 9.63 MB and dividends 265 / 5.67 MB are that
+window. After the 16:08 restart the earnings feed made 40 calls for 20 symbols, exactly 2 each, seconds apart.
+
+| Part | Before | Now |
+|------|--------|-----|
+| A. Analyst grade counts | `fetch_analyst_snapshot` read the five `/grades-consensus` counts, derived `grade_score` and discarded them; the `analyst_revisions` CLI downloaded the same two payloads again | `analyst_history` keeps `grade_strong_buy/buy/hold/sell/strong_sell` and `grade_consensus` (nullable columns, additive in-place migration, no extra request, same 24 h gate). `analyst_revisions snapshot` skips a symbol the daemon stored today (`skipped_daemon_recent`; `--force` is the explicit override) and `report` merges the daemon's rows with its own store |
+| B. Earnings | news-catalyst network fallback and `_apply_fmp_earnings` each fetched a symbol with no stored rows, same cycle; every call returned the full history (about 21 KB, 89% older than anything read) | one memoised payload per `(symbol, limit)` for 600 s with a per-key lock (failures never memoised); every daemon caller sends `limit=FMP_EARNINGS_FETCH_LIMIT` (default 12); `catalyst_calendar` uses the same memoised read |
+| C. Dividends | corporate actions fetched the full ~95-row history per held symbol per ET session to read 1 to 3 rows; `catalyst_calendar` likewise | corporate actions request `max(6, ceil(days_held/25) + 4)` rows, accept the page only when it covers the window, widen once, then ask for the full history; `FetchMemo` keeps the widest payload; `catalyst_calendar` asks for 8 (widened by one row per 25 days of window). The fundamentals static cache keeps the FULL history (dividend growth needs about 6.5 years) |
+| D. Inventory | economic calendar cached 1 h (one ~95 KB request per hourly cycle); `shares-float` fetched per fundamentals miss | economic calendar cached 12 h (the key carries today's date); `shares-float` no longer fetched by `get_fundamentals` |
+
+**Analyst counts follow the forward-archive rule.** Counts are stamped with OUR observation date and wall
+clock (`fetched_at`), never backdated, never inferred from `grade_score`; a row written before the columns
+existed keeps NULL counts. `get_analyst_snapshot` is unchanged (the dashboard read never depends on the
+migration); `get_analyst_grade_history` returns `[]` when the columns are absent. Nothing in `signals/` or
+`dto_models.py` may read the archive; `tests/test_fmp_pr6_analyst_grade_counts.py` pins it by source scan.
+Report adapter: a daemon row is an observation at its `fetched_at`; its grades leg is `ok` only with all five
+counts, else `unavailable` (`daemon_row_predates_grade_columns` or `daemon_row_leg_missing`); a
+`fmp-no-data` row is `empty`; on the same UTC date the revision store's row wins. `analyst_history` has no
+per-leg status and no sub-day history; the revision store stays the richer record.
+
+**Earnings details.** `FMP_EARNINGS_FETCH_LIMIT` (0 to 500, 0 = full history) is 12 = the next two scheduled
+dates plus about ten reported quarters. The archive is not trimmed (`INSERT OR REPLACE` touches only returned
+rows). The research scripts (`lab_backtest`, `backfill_news_history`) fetch the full history. Everything the
+paper earnings blackout, `Days_To_Earnings`, the trailing surprise and the news catalyst read sits in the
+newest 12 rows (`tests/test_fmp_pr6_earnings_dedupe_limit.py::TestConsumerEquivalence`).
+
+**Order guard (safety net).** With `limit` sent and a full page back, an oldest-first payload would drop the
+"next date" the blackout reads as "checked, none listed". `data/fmp_recent_rows.py::newest_first` checks it;
+an ascending page logs a WARNING and is refetched once without `limit` (earnings, dividends, catalyst
+calendar). Not a latch: if FMP ever served ascending pages the cost would be one extra call per fetch, loudly;
+set `FMP_EARNINGS_FETCH_LIMIT=0` / `FMP_DIVIDENDS_RECENT_LIMIT_ENABLED=false` to stop sending `limit`.
+
+**Dividends details.** `FMP_DIVIDENDS_RECENT_LIMIT_ENABLED` (default on) gates the trim for corporate
+actions and the catalyst calendar. A page "covers the window" when it is short (FMP returned all it has) or
+newest-first with its oldest ex-date at or before the position's anchor (older rows are ignored by the loop).
+Exactly-once booking is untouched: the applied markers, the anchor filter and the per-session check markers
+run on whatever rows arrive. Plain one-argument test fetchers keep working (`supports_limit` marks the
+limit-aware ones).
+
+**Failure handling.** A daemon analyst row skips the CLI only when it carries its grades leg (all five counts, or
+`grade_score`); a row whose `/grades-consensus` leg failed is refetched. If the grade columns are missing when
+`upsert_analyst_snapshot` runs (a locked migration at start-up), the migration is retried at most every 300 s and the
+drop of the counts is logged once. If a `limit=` dividends request fails, corporate actions fall back to one
+full-history request before reporting the failure; only a failed full-history fetch is memoised.
+
+**`shares-float` removal evidence.** Its only product was `sharesOutstanding` (`data/fmp_fundamentals.py`).
+Readers on the FMP path: none. `processing_engine.py` reads `info['sharesOutstanding']` only inside the
+`inst_change is None` short-interest proxy, which also needs `sharesShort` and `sharesShortPriorMonth`; no
+provider maps either (`data/fmp_fundamentals.py` and `data/yahoo_fundamentals.py` do not), so that proxy never
+computes. `data/market_data.py:731/735` read yfinance's own value. No webapp, report, or `config.COLUMN_SCHEMA`
+reader. The key stays in the fundamentals dict as NaN (and `/fundamentals` passes the dict through).
+`fmp_client.shares_float` stays for `data/fundamentals_crosscheck.py` and `scripts/refresh_validations.py`.
+Left in place: the dead proxy branch in `processing_engine.py` (pinned by `tests/test_processing_engine.py` and
+`tests/test_fundamentals_display_honesty.py`); a candidate for a later cleanup.
+
+**Defaults changed.** `FMP_EARNINGS_FETCH_LIMIT` new, 12 (was: full history on every call);
+`FMP_DIVIDENDS_RECENT_LIMIT_ENABLED` new, True (corporate actions and catalyst calendar send `limit`, the static
+cache does not); earnings fetch memo 600 s (constant); economic-calendar cache 3600 s to 43200 s;
+`analyst_revisions snapshot` skips symbols the daemon stored today; `shares-float` no longer fetched by
+`get_fundamentals`.
+
+**Expected effect (estimates, not measurements):** earnings about 3.3 MB/day to about 0.4 MB/day and no
+duplicate first-cycle pulls (measured: 40 calls for 20 new symbols today, now 20); corporate-action dividends
+about 0.55 MB per trading day; economic calendar about 1.3 MB/day (16 calls to 2); shares-float about 121
+calls and 30 KB/day; analyst: no new downloads, the CLI stops adding 2 per symbol. Total about 4.8 MB/day, about
+0.4% of the 40 GB window. Verify after two warm days of ledger: `SELECT caller, symbol, count(*) FROM requests
+WHERE path='earnings' GROUP BY 1,2`.
+
+**Flagged, not changed.** `profile` is fetched by both `fmp_client.profile` (static cache, 24 h) and
+`company_profile` (`execution/paper_liquidity.py`, per ET day, own cache): possible double pull of about 2.4 KB
+a call, not confirmed by the ledger (callers are NULL on most rows). `exchange-market-hours` (about 200 bytes)
+is polled by several processes with separate 60 s caches; the documented replacement is `holidays-by-exchange`.
+Largest remaining byte sinks: `news/stock` and `historical-price-eod/dividend-adjusted`.
+
+## 20. News: the batch refresh runs before the first per-symbol reader (2026-12-01, PR 7)
+
+Plan `.claude/fmp_pr7_news_batch_first_implementation_plan.md`, walkthrough
+`.claude/fmp_pr7_news_batch_first_walkthrough.md`.
+
+**Evidence (live 13:08 ET cycle, byte ledger + `investyo.log`):** `news/stock` made 108 requests (330 KB): 7 batched
+(`ET+19`-style ledger symbols) and 101 single-symbol, the singles between 13:14:43 and 13:15:4x, the batch at
+13:15:46 with `skipped {'recent': 101}`.
+
+**Cause.** `NewsCatalystSignal.pre_compute` (`signals/news_catalyst.py`) called `_run_multi_source_ingestion`
+first. With `fmp_news` in `SENTIMENT_SOURCES`, that runs `CompositeSentimentSource.fetch_and_archive` per symbol ->
+`FMPNewsSource.fetch_range` (`data/sentiment_sources.py`, `ensure_fresh`), one `/news/stock` request per warm symbol
+that moved its coverage to "now". The batch prefetch inside `_score_via_provider` ran afterwards and found those
+symbols "recent" (`RECENT_FETCH_SECONDS` = 300) and skipped them.
+
+**Fix.** `pre_compute` now calls `_prefetch_company_headlines` once (via `NewsCatalystSignal._prefetch_for_cycle`)
+before the ingestion, with the same window the headline reader uses (`NEWS_LOOKBACK_DAYS`). `_score_via_provider` still
+runs its own prefetch afterwards: it sends no request while every symbol is recent, and re-batches them when a slow
+ingestion outlasted `RECENT_FETCH_SECONDS` (batch review 14, br001/br002: an earlier `_headlines_prefetched` flag
+suppressed that pass, and was set even when the early prefetch had failed and been swallowed; it was removed).
+Live 2026-12-01 14:15 ET (br010): the sentiment ingestion's `FMPNewsSource` still fetched 77 symbols one by one a minute after
+the batch, because it required coverage through `until`; it now accepts coverage within `RECENT_FETCH_SECONDS` of `until`
+and the composite persists the time actually covered (`SentimentSource.covered_through`), so the next ingestion re-asks from there.
+Gates are unchanged (`FMP_NEWS_ENABLED`, `FMP_API_KEY`, `FMP_NEWS_BATCH_SYMBOLS <= 1` no-op); the prefetch never
+raises, and a failed batch changes no coverage, so the per-symbol path still runs. Which articles are scored and
+the sentiment logic are untouched; only when the shared store is refreshed changed. No cycle deadline is passed
+(neither did the PR 5 call); the batch is bounded by `FMP_NEWS_MAX_PAGES`.
+
+**Expected requests per warm cycle.** About `ceil(warm symbols / 25)` batched requests (4 for about 100
+symbols; FMP answers only the first 25 listed), plus per-symbol requests only for cold, gap, lagging or
+full-walk-due symbols. Not yet measured live: re-run `fmp-usage-measure` on the first warm cycle after deploy and
+compare with the 108 requests above.
+
+## 21. Quote: one request seam per symbol, and the TTM store across a restart (2026-12-01, PR 8)
+
+Plan `.claude/fmp_pr8_quote_once_ttm_cache_implementation_plan.md`, walkthrough
+`.claude/fmp_pr8_quote_once_ttm_cache_walkthrough.md`.
+
+**Evidence (byte ledger, 2026-12-01, hourly cycles over ~240 symbols):** `quote` made about 280-350 calls an hour
+(`engine.advisory:evaluate` ~143, `pilots.price_provider:_fetch_latest_prices` ~97, `data_engine:_fetch_one` ~44), and
+about 45 symbols were quoted 2-5 times in the same hour. `ratios-ttm` and `key-metrics-ttm` went from 31 calls (warm) to
+96 each in the first cycle after a daemon restart.
+
+**Callers of `/quote` and which ones duplicate.**
+
+| Caller | Where | Why it asks | Duplicate of |
+|---|---|---|---|
+| Advisory overlay (`~143`/h) | `engine/advisory.py:1050` `market.get_latest_quote` -> `CompositeProvider` (30 s cache) -> `FMPProvider.get_latest_quote` | the live price the queue is sized on, once per symbol per cycle | none by design; its price must be fresh |
+| Position marks and Pilots API (`~97`/h) | `pilots/price_provider.py:168` `get_provider().get_quotes_batch` -> composite cache -> `FMPProvider._quotes_one_by_one` (`/batch-quote` is in `fmp_client.NOT_IN_PLAN_PATHS`, measured 98% refused) | marks open paper positions for the account, the webapp and the sleeves, several times an hour | the advisory quote of the same held symbol, minutes apart (different time, legitimate); and the retry below |
+| Fundamentals refresh (`~44`/h) | `data_engine.py:1029` `provider.get_fundamentals` -> `FMPProvider.get_fundamentals`, which called `fmp_client.quote` itself | stamps `ratios-ttm` with the price it was paired with and refreshes a cached profile's marketCap; runs when the composite's 3-6 h fundamentals cache expires | **yes**: it neither read nor filled the composite's 30 s quote cache, so a symbol marked or quoted seconds earlier was asked again |
+| Batch fallback retry | `CompositeProvider.get_quotes_batch` `still_missing` loop | a symbol FMP's one-by-one pass did not return | **yes**: for a symbol FMP had just *answered* with no usable price, the loop asked FMP `/quote` a second time and got the same answer |
+| Concurrent callers | advisory worker threads + Pilots API thread + data workers | the composite cache has no in-flight sharing | **yes**: two threads missing the cache for one symbol each sent a request |
+| Paper fills | `execution/fmp_paper_broker.py:651` and `:1417` | the price an order fills at, under `PAPER_FILL_MAX_QUOTE_AGE_SECONDS` | not changed, see "Not changed" |
+
+**Fix (`data/market_data.py`).**
+- `FMPProvider._quote_payload(symbol, reuse_seconds)` is now the only `/quote` call in the provider. Concurrent callers for
+  one symbol share one request (a failure is shared too, a joiner waits at most 30 s), and a *usable* answer (finite price
+  > 0 in the first row) is kept for a short window.
+- `get_fundamentals` reads that window with `reuse_seconds = MARKET_DATA_QUOTE_TTL_SECONDS` (30 s, the age the composite
+  cache already tolerates), so a quote fetched by anyone in the last 30 s is not fetched again. `get_latest_quote` passes 0:
+  the composite caches its result for 30 s, and reading an older row under that would age a quote past the limit; it only
+  joins a request already in flight.
+- `FMPQuoteUnusable` (a `MarketDataError`) marks "FMP answered, no usable price"; `FMPProvider.take_unusable_quotes()`
+  hands those symbols to `CompositeProvider.get_quotes_batch`, whose fallback skips FMP for them and goes to yfinance
+  directly. A failed request (timeout, HTTP error) keeps the old retry.
+- A missing, empty or failed answer is never stored or served in place of a quote (CONSTRAINT #4); consumer freshness
+  rules are unchanged (paper marks keep the frozen-quote cutoff, advisory sees a quote at most as old as before).
+
+**Not changed, and why.**
+- `/batch-quote` and a comma-separated `/quote`: `batch-quote` is refused on this plan (measured), so the per-symbol loop
+  stays; whether `/quote?symbol=A,B` is served was not tested (no network from this change).
+- Paper fills (`fmp_paper_broker.py:651`, `:1417`) fetch a fresh quote per order on purpose; reusing a cached one would
+  change fill prices. Position marks (`price_provider`) and the advisory quote of the same symbol are minutes apart in a
+  cycle; serving the earlier one to the later consumer would make its price older, which is not "same or fresher".
+  Extending the 30 s window for marks only (the frozen-quote cutoff is `PAPER_FILL_MAX_QUOTE_AGE_SECONDS`, 900 s) would
+  cut the repeated marks of held symbols but changes paper equity marks to older prices: an operator decision.
+- The Pilots API price provider serves the webapp between cycles; its cadence is the webapp's polling plus the 30 s cache,
+  and needs a fresh mark for open positions. It was not changed.
+
+**TTM across a restart.** The cache is not in-process only. `FMPProvider._static_payload` reads memory, then the on-disk
+static store (`LOCAL_DATA_ROOT/cache/fundamentals/static/<SYM>__<endpoint>.json`, written atomically on every cacheable
+fetch, `saved_at` kept), and applies the same jittered TTL (`FUNDAMENTALS_STATIC_TTL_SECONDS` 24 h x 0.5-1.0) to both. Nothing
+in the daemon clears it (`clear_fundamentals_cache` has no production caller). `tests/test_fmp_pr4_ttm_static_cache.py`
+already proved a new provider reads one symbol from disk; PR 8 adds the many-symbol restart simulation (zero TTM
+requests inside the TTL, and only entries past their own jittered TTL refetched). So no code change was needed or made:
+the extra 65 calls of the 96 are not explained by a lost cache. Candidate causes, to confirm with `fmp-usage-measure` on
+the next restart (ledger not available to this change): (1) the restart followed a long enough downtime that 12-24 h
+jittered TTLs had expired for ~40% of symbols (entries expire during downtime whether or not the process is up);
+(2) the restart was the deploy of PR 4 itself, whose store was empty; (3) symbols whose TTM payload is empty are never
+cached (`_static_payload_is_cacheable` -> `bool(payload)`), so each composite miss refetches them: constant, not
+restart-specific. Disk entries from before PR 4 do not exist, so a first restart after deploy is cold by construction.
+
+**Expected requests per warm cycle.** `quote`: removed are the fundamentals quotes that fall inside another fetch's 30 s
+window, joiners of an in-flight request, and the second FMP `/quote` for a symbol that answered unusably; the advisory
+and mark quotes of different times remain (about 143 + the marks). A measured figure needs the ledger: not yet measured
+live. TTM after a restart: 0 inside the TTL, then only the entries past their own jittered TTL (the warm rate, 31 an hour
+in the 12-01 ledger), not a function of the restart.
+
+## 22. Daily bars: today's in-progress bar is refetched at most every 3 hours (2026-12-01)
+
+Plan `.claude/fmp_spread_refresh_implementation_plan.md`, walkthrough `.claude/fmp_spread_refresh_walkthrough.md`.
+
+**Evidence (Mac daemon log, 2026-12-01, hourly cycles over ~235 symbols):** about 239 `historical-price-eod` calls
+(~486 KB) per cycle, nearly all of them `HistoricalStore` "refreshing in-progress bar <today> for <SYM> (stored before the
+16:30 ET final cutoff)": `_PARTIAL_BAR_REFRESH_BARS` bars refetched for every symbol every cycle. FMP has no
+multi-symbol bar endpoint on this plan (a comma `/quote` returned `[]`, `batch-quote` 402), so the lever is asking less often.
+
+**Rule (`data/historical_store.py::_last_bar_needs_refresh`, `settings.BARS_INTRADAY_REFRESH_MINUTES`, default 180).** The
+last stored bar is still refreshed when it was stored in progress (`_bar_was_final` false), unless it was stored less than
+the window ago AND the ET clock is still before that bar date's final cutoff, in which case the DB is served exactly as the
+no-session-elapsed branch already does. The stored time is the `price_bars.fetched_at` of that row (rewritten by every
+refresh), so the window restarts from each refresh and survives a restart.
+
+| Case | Behaviour |
+|---|---|
+| First bar of the day / any session elapsed since the last bar | incremental top-up, unchanged |
+| In-progress bar stored < 180 min ago, before 16:30 ET | served from the DB, no request |
+| In-progress bar stored >= 180 min ago | refreshed (one 7-bar request), window restarts |
+| 16:30 ET or later (or a later date) and the bar was stored before the cutoff | refreshed once whatever its age, then final |
+| Drift checks, deep scale check, partial-bar marker (`_mark_if_partial`) | unchanged |
+| Readonly store | unchanged (never refreshes) |
+| `BARS_INTRADAY_REFRESH_MINUTES=0` | refresh on every call (the old behaviour) |
+| `fetched_at` unreadable or in the future | refresh (doubt means refresh) |
+
+**Cost.** A symbol's intraday refreshes drop from one per hourly cycle (about 7 between the 09:30 open and 16:30) to about 3, plus the post-close one.
+Consumers of today's bar see a close up to 3 hours old intraday (it was up to 1 hour); the final bar after 16:30 ET is
+unchanged. Tests: `tests/test_spread_refresh_intraday_bar_refresh.py`.
+
+## 23. Advisory live quotes only for symbols we might trade (2026-12-01)
+
+The advisory step called `/quote` for every universe symbol each cycle (about 146 of ~300 `/quote` calls per hourly
+cycle on a ~235-symbol universe; FMP has no multi-symbol quote on this plan). With
+`ADVISORY_LIVE_QUOTE_CANDIDATES_ONLY` (default on) it quotes only held symbols, symbols the pipeline marks
+buy-side this cycle, symbols the advisory rated buy-side last cycle and symbols in `execution_queue.json`.
+(Sell-side labels such as RISK REDUCE count only through "held": on the first warm cycle, 2026-12-01 19:08 ET,
+109 of the 129 RISK REDUCE names were unheld and still got a live quote, so the set covered 213 of 235 symbols.) Every
+other symbol is priced from the newest stored bar close and labelled `price_source="bar_close"` with the bar's date.
+
+| Case | Behaviour |
+|---|---|
+| Symbol in the live set | live quote, `price_source="live_quote"` (unchanged) |
+| Symbol outside the set, stored close usable | no `/quote`, `price_source="bar_close"` |
+| Outside the set, no usable close (missing, NaN, <= 0) | live quote after all |
+| Any set input unreadable (no snapshot, bad Agentic file, missing/stale/corrupt last-cycle or queue file) | one WARNING, live quote for everyone |
+| Live quote fails, bar close used | `price_source="bar_close"`, PARTIAL (`quote_unavailable`) as before |
+| `ADVISORY_LIVE_QUOTE_CANDIDATES_ONLY=false` | every symbol quoted, as before |
+
+**Staleness.** Intraday the stored close can be up to `BARS_INTRADAY_REFRESH_MINUTES` old (section 16), so a
+`bar_close` price is the last stored bar, not the market now. Scores do not depend on the label; an advisory-only
+candidate (a BUY/SELL from a bar-priced symbol) enters the last-cycle set and is quoted live from the next cycle.
+The Robinhood trader prices from a live Robinhood quote, so the queue carries `context.price_source` only as
+information. Not changed: `data_engine:_fetch_one` fundamentals quotes, `pilots.price_provider` position marks.
+Tests: `tests/test_advisory_quotes_candidates_only.py`.

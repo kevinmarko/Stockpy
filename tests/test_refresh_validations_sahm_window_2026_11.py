@@ -335,8 +335,12 @@ class TestBothSitesUseHelper:
                            return_value={"AAA": "Technology"}):
                     with patch("scripts.refresh_validations._download_ohlcv", return_value={}):
                         _build_signal_replay_adapter(closes)
-        assert len(seen) == 1
-        pd.testing.assert_series_equal(seen[0], store.get_macro("UNRATE"))
+        # Two DTO maps are built (release-lagged for the aggregator,
+        # observation-dated for the paper-rules replays, audit w013); each
+        # passes the raw UNRATE series to the helper.
+        assert len(seen) == 2
+        for got in seen:
+            pd.testing.assert_series_equal(got, store.get_macro("UNRATE"))
 
     def test_no_inline_sahm_window_formula_remains(self):
         """No function in refresh_validations.py does its own rolling-12

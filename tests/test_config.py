@@ -58,7 +58,7 @@ class TestColumnSchemaIntegrity:
     COLUMN_SCHEMA, that's exactly the drift this test exists to catch."""
 
     # Update deliberately, in the same commit as any COLUMN_SCHEMA change.
-    EXPECTED_COLUMN_COUNT = 108  # 116 -> 108: step 4f trimmed 8 dead options/ETF columns
+    EXPECTED_COLUMN_COUNT = 110  # 108 -> 110: insider purchase/sale count columns (116 -> 108: step 4f)
 
     def test_exact_column_count(self) -> None:
         assert len(config.COLUMN_SCHEMA) == self.EXPECTED_COLUMN_COUNT, (
@@ -182,6 +182,8 @@ class TestFMPDiagnosticColumns:
         "Days_To_Earnings": "number",
         "Last_EPS_Surprise_Pct": "percent",
         "Insider_Buy_Sell_Ratio": "number",
+        "Insider_Purchases_Q": "number",
+        "Insider_Sales_Q": "number",
         "Sector_PE": "number",
         "Sector_1D_Change": "percent",
         "Next_Macro_Event": "string",

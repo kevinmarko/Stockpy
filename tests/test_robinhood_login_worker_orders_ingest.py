@@ -216,7 +216,7 @@ class TestRunDispatch:
 
         class _FakeRP:
             @staticmethod
-            def fetch_account_snapshot(force=True):
+            def fetch_account_snapshot(force=True, **_kw):
                 if snapshot_raises:
                     raise RuntimeError("snapshot fetch failed")
                 return None

@@ -15,8 +15,9 @@ secrets.py
 # `settings.LOCAL_DATA_ROOT` subsection for the full subfolder layout and why.
 
 # Operator-local ticker list (personal, not shared codebase state), plus its
-# 3-strike fetch-failure counter (pilots/watchlist_writer.py)
+# 3-strike fetch-failure counter and write-lock sidecar (pilots/watchlist_writer.py)
 watchlist.txt
+watchlist.txt.lock
 watchlist_failures.json
 
 # Python caching
@@ -75,6 +76,10 @@ venv/
 # part 1; its mapping is frozen in forecasting_engine.py's
 # SECTOR_FORECAST_CONFIGS_FROZEN). Kept so legacy/ can be restored.
 !legacy/forecasting/sector_configs.json
+# Machine-captured golden of the pre-#1506 multifactor output, read by
+# tests/test_signals_sweep_operator_decisions.py (docs/known_issues/
+# nightly_platform_and_timing_tests_2026_11.md).
+!tests/fixtures/multifactor_capped_pre_change_golden.json
 # The committed CLI command manifest, produced offline by
 # scripts/build_command_manifest.py (subprocess-isolated argparse introspection)
 # and read by both scripts/generate_shell_completion.py and

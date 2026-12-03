@@ -119,7 +119,7 @@ def test_pilots_list_headline_null_when_no_backtest(monkeypatch):
     # cross-sectional-momentum has validation_strategy_id=None -> honest nulls.
     csm = next(p for p in data if p["id"] == "cross-sectional-momentum")
     assert csm["headline"] == {
-        "sharpe": None, "dsr": None, "pbo": None,
+        "sharpe": None, "dsr": None, "pbo": None, "pbo_basis": None,
         "max_drawdown": None, "deployable": None,
     }
 
@@ -674,6 +674,7 @@ def test_thresholds_shape_and_live_values(monkeypatch):
         "stress_max_drawdown", "kelly_fraction", "kelly_cap",
         "robinhood_max_notional_per_order",
         "agentic_max_candidates", "retrain_window_days",
+        "discovery_auto_watch_max_active", "discovery_auto_watch_sell_days",
         "forecast_gate_min_improvement", "forecast_gate_min_obs",
         "dynamic_weights_min_multiplier", "dynamic_weights_ic_horizon_days",
         "dynamic_weights_ic_window_days",
@@ -692,6 +693,8 @@ def test_thresholds_shape_and_live_values(monkeypatch):
     assert body["robinhood_max_notional_per_order"] == settings.ROBINHOOD_MAX_NOTIONAL_PER_ORDER
     assert "follow_min_amount" not in body  # Follow-a-Pilot archived (step 4c)
     assert body["agentic_max_candidates"] == float(settings.AGENTIC_MAX_CANDIDATES)
+    assert body["discovery_auto_watch_max_active"] == float(settings.DISCOVERY_AUTO_WATCH_MAX_ACTIVE)
+    assert body["discovery_auto_watch_sell_days"] == float(settings.DISCOVERY_AUTO_WATCH_SELL_DAYS)
     assert body["retrain_window_days"] == float(MODEL_RETRAIN_WINDOW_DAYS)
     assert body["forecast_gate_min_improvement"] == settings.FORECAST_NAIVE_GATE_MIN_IMPROVEMENT
     assert body["forecast_gate_min_obs"] == float(settings.FORECAST_NAIVE_GATE_MIN_OBS)
@@ -4140,6 +4143,8 @@ class TestStrategyValidationTrend:
             "strategy_id": "multifactor_lowvol_size",
             "deployable": False,
             "pbo": 0.28,
+            # Fixture n_trials 12: a measured CPCV PBO (validation/pbo_basis.py).
+            "pbo_basis": "cpcv",
             "dsr": 0.93,
             "sharpe": 0.61,
             "max_drawdown": 0.22,
@@ -5026,6 +5031,30 @@ class TestAgenticDiscoveryRead:
         assert off["writable"] is False
         assert "AGENTIC_DISCOVERY_ENABLED=false" in off["note"]
 
+    def test_auto_watch_tracks_the_live_settings(self, tmp_path):
+        with mock.patch.object(settings, "STATE_API_TOKEN", None):
+            with mock.patch.object(settings, "OUTPUT_DIR", tmp_path):
+                with mock.patch.multiple(
+                    settings,
+                    DISCOVERY_AUTO_WATCH_ENABLED=True,
+                    DISCOVERY_AUTO_WATCH_MAX_ACTIVE=123,
+                    DISCOVERY_AUTO_WATCH_SELL_DAYS=7,
+                    WATCHLIST="",
+                ):
+                    on = client.get("/agentic/discovery").json()
+                with mock.patch.multiple(
+                    settings, DISCOVERY_AUTO_WATCH_ENABLED=False, WATCHLIST="AAPL,MSFT"
+                ):
+                    off = client.get("/agentic/discovery").json()
+        assert on["auto_watch"] == {
+            "enabled": True,
+            "watchlist_env_set": False,
+            "max_active": 123,
+            "sell_days": 7,
+        }
+        assert off["auto_watch"]["enabled"] is False
+        assert off["auto_watch"]["watchlist_env_set"] is True
+
     def test_fail_open_read_with_no_token(self, tmp_path):
         with mock.patch.object(settings, "STATE_API_TOKEN", None):
             with mock.patch.object(settings, "OUTPUT_DIR", tmp_path):
@@ -5249,6 +5278,39 @@ class TestAgenticWatchWrite:
         assert resp.json()["detail"]["error"] == "watchlist_env_precedence"
         # Nothing was written when the env var takes precedence.
         assert not (tmp_path / "watchlist.txt").exists()
+
+    def test_claims_the_symbol_before_and_after_the_append(self, tmp_path):
+        import pilots.discovery_watchlist_sync as dws
+        import pilots.watchlist_writer as writer
+
+        calls = []
+        real_append = writer.append_symbols
+
+        def _append(symbols, *args, **kwargs):
+            calls.append("append")
+            return real_append(symbols, *args, **kwargs)
+
+        with mock.patch.object(dws, "release", lambda s: calls.append(("release", list(s)))):
+            with mock.patch.object(writer, "append_symbols", _append):
+                assert self._post("NVDA", tmp_path).status_code == 200
+
+        assert calls == [("release", ["NVDA"]), "append", ("release", ["NVDA"])]
+
+    @pytest.mark.parametrize("env_watchlist, status", [("", 200), ("AAPL", 409)])
+    def test_watch_takes_the_name_over_from_auto_watch(self, tmp_path, env_watchlist, status):
+        import json
+
+        state = tmp_path / "discovery_watchlist_state.json"
+        state.write_text(
+            json.dumps({"managed": {"NVDA": {"sell_days": []}}}), encoding="utf-8"
+        )
+        (tmp_path / "watchlist.txt").write_text("NVDA\n", encoding="utf-8")
+
+        with mock.patch.object(settings, "OUTPUT_DIR", tmp_path):
+            resp = self._post("nvda", tmp_path, env_watchlist=env_watchlist)
+
+        assert resp.status_code == status
+        assert json.loads(state.read_text(encoding="utf-8"))["managed"] == {}
 
     def test_invalid_symbol_returns_422(self, tmp_path):
         resp = self._post("NOT A TICKER!", tmp_path)

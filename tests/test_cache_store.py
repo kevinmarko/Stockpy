@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import Optional
 from unittest.mock import patch
 
+import numpy as np
 import pandas as pd
 import pytest
 
@@ -445,9 +446,11 @@ class TestHistoryIncremental:
 
         # Delta fetch should have been triggered.
         assert len(call_log) == 2
-        # f0334: the start arg is the last cached bar itself (inclusive), so a
-        # partial in-progress last bar gets refreshed (2024-01-05).
-        assert call_log[1]["start"] == "2024-01-05"
+        # f0334 + w214: the start arg reaches HISTORY_OVERLAP_BARS bars behind
+        # the last cached bar, so a partial in-progress last bar (2024-01-05)
+        # is refreshed and the settled bars before it can be compared. With
+        # only 5 cached bars the window starts at the first one.
+        assert call_log[1]["start"] == "2024-01-01"
         # Log should contain the "delta from" message.
         delta_logs = [r.message for r in caplog.records if "delta from" in r.message.lower()]
         assert delta_logs, "expected 'Fetching history delta from' log message"
@@ -476,8 +479,193 @@ class TestHistoryIncremental:
         assert result.loc["2024-01-05", "Close"] == 109.5
         assert len(result) == 6
 
+    # ── w214: adjustment-basis change on the overlap ─────────────────────── #
+
+    @staticmethod
+    def _expire(tmp_cache: Cache, namespace: str) -> None:
+        expired_ts = (datetime.now(timezone.utc) - timedelta(hours=25)).isoformat()
+        tmp_cache._conn.execute(
+            "UPDATE history_cache SET last_fetched_at=? WHERE symbol=? AND namespace=?",
+            (expired_ts, "AAPL", namespace),
+        )
+
+    def test_delta_window_starts_overlap_bars_before_the_last_bar(self, tmp_cache: Cache) -> None:
+        dates = pd.bdate_range("2024-01-01", periods=10)  # last bar 2024-01-12
+        initial = pd.DataFrame({"Close": np.arange(100.0, 110.0)}, index=dates)
+        starts: list = []
+
+        def fetch_fn(symbol: str, start: Optional[str] = None) -> pd.DataFrame:
+            starts.append(start)
+            return initial if start is None else initial.loc[start:]
+
+        tmp_cache.get_history_incremental("AAPL", fetch_fn, cadence=Cadence.DAILY, namespace="t_win")
+        self._expire(tmp_cache, "t_win")
+        tmp_cache.get_history_incremental("AAPL", fetch_fn, cadence=Cadence.DAILY, namespace="t_win")
+        # HISTORY_OVERLAP_BARS (5) settled bars + the last bar itself.
+        assert cs.HISTORY_OVERLAP_BARS == 5
+        assert starts[1] == dates[-6].strftime("%Y-%m-%d")
+
+    def test_adjustment_basis_change_triggers_a_full_refetch(self, tmp_cache: Cache) -> None:
+        """A 2:1 split after the cache was written: the vendor's adjusted
+        series halves every earlier close. Stitching the new delta onto the
+        old cache would show a fake -50% return at the seam; the cache must
+        be discarded and the full (consistent) history taken instead."""
+        dates = pd.bdate_range("2024-01-01", periods=8)
+        old_basis = pd.DataFrame({"Close": [200.0, 202.0, 204.0, 206.0, 208.0]}, index=dates[:5])
+        new_basis = pd.DataFrame(
+            {"Close": [100.0, 101.0, 102.0, 103.0, 104.0, 105.0, 106.0, 107.0]}, index=dates
+        )
+        calls: list = []
+
+        def fetch_fn(symbol: str, start: Optional[str] = None) -> pd.DataFrame:
+            calls.append(start)
+            if not calls[1:]:
+                return old_basis  # cold fetch
+            return new_basis if start is None else new_basis.loc[start:]
+
+        tmp_cache.get_history_incremental("AAPL", fetch_fn, cadence=Cadence.DAILY, namespace="t_split")
+        self._expire(tmp_cache, "t_split")
+        result = tmp_cache.get_history_incremental(
+            "AAPL", fetch_fn, cadence=Cadence.DAILY, namespace="t_split"
+        )
+        assert calls[-1] is None, "a full re-fetch must follow the basis change"
+        pd.testing.assert_series_equal(result["Close"], new_basis["Close"], check_freq=False)
+        rets = result["Close"].pct_change().dropna()
+        assert rets.abs().max() < 0.05, "no fake split return at a seam"
+        # The persisted copy is the consistent full series too.
+        self._expire(tmp_cache, "t_split")
+        again = tmp_cache.get_history_incremental(
+            "AAPL", lambda s, start=None: new_basis.loc[start:] if start else new_basis,
+            cadence=Cadence.DAILY, namespace="t_split",
+        )
+        pd.testing.assert_series_equal(again["Close"], new_basis["Close"], check_freq=False)
+
+    def test_basis_change_with_a_failed_full_refetch_is_not_persisted(self, tmp_cache: Cache) -> None:
+        dates = pd.bdate_range("2024-01-01", periods=6)
+        old_basis = pd.DataFrame({"Close": [200.0, 202.0, 204.0, 206.0, 208.0]}, index=dates[:5])
+        restated = pd.DataFrame({"Close": [100.0, 101.0, 102.0, 103.0, 104.0, 105.0]}, index=dates)
+        n = {"calls": 0}
+
+        def fetch_fn(symbol: str, start: Optional[str] = None) -> pd.DataFrame:
+            n["calls"] += 1
+            if n["calls"] == 1:
+                return old_basis
+            return restated.loc[start:] if start else pd.DataFrame()
+
+        tmp_cache.get_history_incremental("AAPL", fetch_fn, cadence=Cadence.DAILY, namespace="t_fail")
+        self._expire(tmp_cache, "t_fail")
+        before = tmp_cache._conn.execute(
+            "SELECT last_fetched_at, data FROM history_cache WHERE symbol='AAPL' AND namespace='t_fail'"
+        ).fetchone()
+        result = tmp_cache.get_history_incremental(
+            "AAPL", fetch_fn, cadence=Cadence.DAILY, namespace="t_fail"
+        )
+        after = tmp_cache._conn.execute(
+            "SELECT last_fetched_at, data FROM history_cache WHERE symbol='AAPL' AND namespace='t_fail'"
+        ).fetchone()
+        # Never a stitched series: the old (internally consistent) cache is
+        # served and the row is untouched, so the next call retries.
+        assert list(result["Close"]) == [200.0, 202.0, 204.0, 206.0, 208.0]
+        assert before == after
+
+    def test_clean_overlap_appends_without_a_full_refetch(self, tmp_cache: Cache) -> None:
+        dates = pd.bdate_range("2024-01-01", periods=8)
+        full = pd.DataFrame({"Close": np.arange(100.0, 108.0)}, index=dates)
+        calls: list = []
+
+        def fetch_fn(symbol: str, start: Optional[str] = None) -> pd.DataFrame:
+            calls.append(start)
+            if len(calls) == 1:
+                return full.iloc[:5]
+            return full.loc[start:]
+
+        tmp_cache.get_history_incremental("AAPL", fetch_fn, cadence=Cadence.DAILY, namespace="t_clean")
+        self._expire(tmp_cache, "t_clean")
+        result = tmp_cache.get_history_incremental(
+            "AAPL", fetch_fn, cadence=Cadence.DAILY, namespace="t_clean"
+        )
+        assert len(calls) == 2 and calls[1] is not None  # no full re-fetch
+        pd.testing.assert_series_equal(result["Close"], full["Close"], check_freq=False)
+
+    def test_forming_last_bar_difference_alone_is_not_a_basis_change(self, tmp_cache: Cache) -> None:
+        """Only the settled bars are compared: a last bar that was cached
+        mid-session legitimately differs from its final value."""
+        dates = pd.bdate_range("2024-01-01", periods=6)
+        cached = pd.DataFrame({"Close": [100.0, 101.0, 102.0, 103.0, 103.7]}, index=dates[:5])
+        fresh = pd.DataFrame({"Close": [100.0, 101.0, 102.0, 103.0, 104.0, 105.0]}, index=dates)
+        calls: list = []
+
+        def fetch_fn(symbol: str, start: Optional[str] = None) -> pd.DataFrame:
+            calls.append(start)
+            return cached if len(calls) == 1 else fresh.loc[start:]
+
+        tmp_cache.get_history_incremental("AAPL", fetch_fn, cadence=Cadence.DAILY, namespace="t_form")
+        self._expire(tmp_cache, "t_form")
+        result = tmp_cache.get_history_incremental(
+            "AAPL", fetch_fn, cadence=Cadence.DAILY, namespace="t_form"
+        )
+        assert len(calls) == 2  # merged, not re-fetched in full
+        assert result.loc["2024-01-05", "Close"] == 104.0
+        assert len(result) == 6
+
+    # ── Empty cold fetch: short-lived marker, never persisted history ──────
+    # f0335 (PR #1563): an empty frame must never be pinned in history_cache for
+    # the cadence window. br013 (batch review 13): but a genuinely empty full
+    # history (a delisted symbol) must not re-download on every call either, so
+    # a marker in cache_entries answers for min(cadence TTL, EMPTY_RESULT_TTL).
+
+    _EMPTY_NS = "t_empty"
+    _MARKER_NS = "t_empty__empty_history"
+
+    def _history_row_count(self, cache: Cache, namespace: str) -> int:
+        return cache._conn.execute(
+            "SELECT COUNT(*) FROM history_cache WHERE namespace=?", (namespace,)
+        ).fetchone()[0]
+
+    def _marker_row(self, cache: Cache, symbol: str):
+        return cache._conn.execute(
+            "SELECT fetched_at, expires_at FROM cache_entries WHERE namespace=? AND key=?",
+            (self._MARKER_NS, symbol),
+        ).fetchone()
+
     def test_empty_cold_history_fetch_is_not_persisted(self, tmp_cache: Cache) -> None:
-        """f0335: an empty frame must not be pinned for the cadence window."""
+        """f0335: the empty frame never reaches history_cache; br013: within the
+        marker's TTL the second call is served without a fetch."""
+        calls = {"n": 0}
+
+        def fetch_fn(symbol: str, start: Optional[str] = None) -> pd.DataFrame:
+            calls["n"] += 1
+            return pd.DataFrame()
+
+        first = tmp_cache.get_history_incremental("DLST", fetch_fn, cadence=Cadence.DAILY, namespace=self._EMPTY_NS)
+        assert first.empty
+        assert self._history_row_count(tmp_cache, self._EMPTY_NS) == 0  # f0335 kept
+        second = tmp_cache.get_history_incremental("DLST", fetch_fn, cadence=Cadence.DAILY, namespace=self._EMPTY_NS)
+        assert second.empty
+        assert calls["n"] == 1  # marker hit, no second full download
+        assert self._history_row_count(tmp_cache, self._EMPTY_NS) == 0
+
+    def test_empty_history_marker_ttl_is_capped(self, tmp_cache: Cache) -> None:
+        """The marker lives min(CADENCE_TTL[cadence], EMPTY_RESULT_TTL): never the
+        cadence's full 20h/7d/90d window (the f0335 failure mode), and never
+        longer than a short cadence's own TTL."""
+        from cache.cache_store import EMPTY_RESULT_TTL
+
+        for cadence in (Cadence.INTRADAY, Cadence.DAILY, Cadence.QUARTERLY):
+            sym = f"E_{cadence.name}"
+            tmp_cache.get_history_incremental(
+                sym, lambda s, start=None: pd.DataFrame(), cadence=cadence, namespace=self._EMPTY_NS
+            )
+            row = self._marker_row(tmp_cache, sym)
+            assert row is not None
+            ttl = datetime.fromisoformat(row[1]) - datetime.fromisoformat(row[0])
+            expected = min(CADENCE_TTL[cadence], EMPTY_RESULT_TTL)
+            assert abs((ttl - expected).total_seconds()) < 1, cadence
+        assert CADENCE_TTL[Cadence.INTRADAY] < EMPTY_RESULT_TTL < CADENCE_TTL[Cadence.DAILY]
+
+    def test_empty_history_marker_expiry_refetches(self, tmp_cache: Cache) -> None:
+        """Once the marker expires the full history is fetched again, and real
+        data then persists normally."""
         calls = {"n": 0}
         good = self._make_initial_df()
 
@@ -485,11 +673,64 @@ class TestHistoryIncremental:
             calls["n"] += 1
             return pd.DataFrame() if calls["n"] == 1 else good
 
-        first = tmp_cache.get_history_incremental("AAPL", fetch_fn, cadence=Cadence.DAILY, namespace="t_empty")
+        first = tmp_cache.get_history_incremental("RELIST", fetch_fn, cadence=Cadence.DAILY, namespace=self._EMPTY_NS)
         assert first.empty
-        second = tmp_cache.get_history_incremental("AAPL", fetch_fn, cadence=Cadence.DAILY, namespace="t_empty")
-        assert calls["n"] == 2  # not served from a cached empty frame
+        # Within the TTL the marker answers.
+        assert tmp_cache.get_history_incremental("RELIST", fetch_fn, cadence=Cadence.DAILY, namespace=self._EMPTY_NS).empty
+        assert calls["n"] == 1
+        # Expire the marker without sleeping.
+        past = (datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat()
+        tmp_cache._conn.execute(
+            "UPDATE cache_entries SET expires_at=? WHERE namespace=? AND key=?",
+            (past, self._MARKER_NS, "RELIST"),
+        )
+        tmp_cache._conn.commit()
+        second = tmp_cache.get_history_incremental("RELIST", fetch_fn, cadence=Cadence.DAILY, namespace=self._EMPTY_NS)
+        assert calls["n"] == 2
         assert len(second) == 5
+        assert self._history_row_count(tmp_cache, self._EMPTY_NS) == 1
+        # Warm path now: no further fetch.
+        third = tmp_cache.get_history_incremental("RELIST", fetch_fn, cadence=Cadence.DAILY, namespace=self._EMPTY_NS)
+        assert calls["n"] == 2
+        assert len(third) == 5
+
+    def test_none_cold_history_fetch_is_not_marked(self, tmp_cache: Cache) -> None:
+        """None is the failed-fetch signal: no marker, no history row, and the
+        next call retries the fetch."""
+        calls = {"n": 0}
+        good = self._make_initial_df()
+
+        def fetch_fn(symbol: str, start: Optional[str] = None) -> Optional[pd.DataFrame]:
+            calls["n"] += 1
+            return None if calls["n"] == 1 else good
+
+        first = tmp_cache.get_history_incremental("FAIL", fetch_fn, cadence=Cadence.DAILY, namespace=self._EMPTY_NS)
+        assert isinstance(first, pd.DataFrame) and first.empty
+        assert self._marker_row(tmp_cache, "FAIL") is None
+        assert self._history_row_count(tmp_cache, self._EMPTY_NS) == 0
+        second = tmp_cache.get_history_incremental("FAIL", fetch_fn, cadence=Cadence.DAILY, namespace=self._EMPTY_NS)
+        assert calls["n"] == 2
+        assert len(second) == 5
+
+    def test_empty_history_marker_is_per_namespace_and_cleared(self, tmp_cache: Cache) -> None:
+        """The marker is scoped to (namespace, symbol) and clear(namespace)
+        drops it with the namespace's history."""
+        calls = {"n": 0}
+
+        def fetch_fn(symbol: str, start: Optional[str] = None) -> pd.DataFrame:
+            calls["n"] += 1
+            return pd.DataFrame()
+
+        tmp_cache.get_history_incremental("DLST", fetch_fn, cadence=Cadence.DAILY, namespace=self._EMPTY_NS)
+        tmp_cache.get_history_incremental("DLST", fetch_fn, cadence=Cadence.DAILY, namespace="other_ns")
+        assert calls["n"] == 2  # a marker in one namespace does not answer another
+        tmp_cache.get_history_incremental("DLST", fetch_fn, cadence=Cadence.DAILY, namespace=self._EMPTY_NS)
+        tmp_cache.get_history_incremental("DLST", fetch_fn, cadence=Cadence.DAILY, namespace="other_ns")
+        assert calls["n"] == 2  # each namespace's own marker answers its repeat call
+        tmp_cache.clear(self._EMPTY_NS)
+        assert self._marker_row(tmp_cache, "DLST") is None
+        tmp_cache.get_history_incremental("DLST", fetch_fn, cadence=Cadence.DAILY, namespace=self._EMPTY_NS)
+        assert calls["n"] == 3
 
     def test_delta_merged_and_deduped(self, tmp_cache: Cache) -> None:
         initial = self._make_initial_df()
@@ -725,3 +966,73 @@ class TestCachedDecoratorSkipsEmptyResults:
         assert _is_empty_result(pd.DataFrame())
         assert not _is_empty_result(pd.DataFrame({"a": [1]}))
         assert not _is_empty_result(0) and not _is_empty_result({"a": 1})
+
+
+class TestCachedDecoratorNegativeCachesEmptyAnswers:
+    """Batch review 13 (br013): a genuinely empty answer (a non-dividend payer,
+    no analyst ratings) is cached for a short negative TTL, not refetched on
+    every call; None (the failed-fetch signal) is still never stored, and an
+    empty answer is never held for the cadence's full TTL (f0335)."""
+
+    @pytest.mark.parametrize("empty", [{}, [], pd.DataFrame()])
+    def test_empty_answer_is_served_from_cache_within_the_negative_ttl(self, tmp_cache: Cache, empty) -> None:
+        from cache.cache_store import _inject_cache, cached
+
+        _inject_cache(tmp_cache)
+        try:
+            calls = {"n": 0}
+
+            @cached("t_dec_neg", Cadence.QUARTERLY)
+            def fetch(sym: str):
+                calls["n"] += 1
+                return empty
+
+            fetch("KO")
+            fetch("KO")
+            assert calls["n"] == 1  # the second call is a cache hit, not a vendor call
+        finally:
+            _inject_cache(None)
+
+    def test_empty_answer_ttl_is_short_not_the_cadence_ttl(self, tmp_cache: Cache) -> None:
+        from datetime import datetime, timezone
+
+        from cache.cache_store import CADENCE_TTL, EMPTY_RESULT_TTL, _inject_cache, cached
+
+        _inject_cache(tmp_cache)
+        try:
+            @cached("t_dec_neg_ttl", Cadence.YEARLY)
+            def fetch(sym: str):
+                return {}
+
+            before = datetime.now(timezone.utc)
+            fetch("KO")
+            row = tmp_cache._conn.execute(
+                "SELECT expires_at FROM cache_entries WHERE namespace = ?", ("t_dec_neg_ttl",)
+            ).fetchone()
+            expires = datetime.fromisoformat(row[0])
+            assert expires - before <= EMPTY_RESULT_TTL + timedelta(seconds=5)
+            assert EMPTY_RESULT_TTL < CADENCE_TTL[Cadence.YEARLY]
+        finally:
+            _inject_cache(None)
+
+    def test_expired_empty_answer_refetches(self, tmp_cache: Cache) -> None:
+        from cache.cache_store import _inject_cache, cached
+
+        _inject_cache(tmp_cache)
+        try:
+            calls = {"n": 0}
+
+            @cached("t_dec_neg_exp", Cadence.QUARTERLY)
+            def fetch(sym: str):
+                calls["n"] += 1
+                return {} if calls["n"] == 1 else {"v": 1}
+
+            assert fetch("KO") == {}
+            tmp_cache._conn.execute(
+                "UPDATE cache_entries SET expires_at = ? WHERE namespace = ?",
+                ("2000-01-01T00:00:00+00:00", "t_dec_neg_exp"),
+            )
+            assert fetch("KO") == {"v": 1}
+            assert calls["n"] == 2
+        finally:
+            _inject_cache(None)

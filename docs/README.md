@@ -51,6 +51,7 @@ plans; kept up to date as each integration evolves.
 | File | Covers |
 |------|--------|
 | [`FMP_INTEGRATION.md`](FMP_INTEGRATION.md) | Financial Modeling Prep data layer — 28-setting reference, adjustment-mode gotchas, verification checklist |
+| [`FMP_API_USAGE_GUIDE.md`](FMP_API_USAGE_GUIDE.md) | How to call FMP inside the plan's 30-day bandwidth limit: plan limits, every endpoint we call with FMP's refresh cycle and the recommended cadence, mistakes found, bar-history rules, unused Starter data, review checklist |
 | [`JULES_INTEGRATION.md`](JULES_INTEGRATION.md) | Google Jules autonomous coding-agent integration |
 | [`GOOGLE_NOTEBOOK_INTEGRATION.md`](GOOGLE_NOTEBOOK_INTEGRATION.md) | Google NotebookLM modular knowledge-pack export (`scripts/export_notebooklm.py`) — 5 topic-scoped Markdown sources plus a consolidated file, for grounding NotebookLM's AI analysis/Audio Overview in the operator's live platform state; includes the mandatory privacy/data-handling disclosure |
 

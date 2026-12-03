@@ -376,12 +376,28 @@ def _rule_arm_sleeve_symbols(studies: Iterable[Any]) -> Dict[str, List[str]]:
             return out
         from data.paper_account_store import PaperAccountStore
 
-        entry_ts = PaperAccountStore(readonly=True).open_position_entry_ts_by_strategy(list(ids))
+        main_store = PaperAccountStore(readonly=True)
+        # Keyed by (ledger, strategy_id, symbol) (batch review 15, br016): an
+        # arm holding one name on both ledgers is ranked by its NEWER entry.
+        entry_ts = {("main", k_sid, k_sym): ts for (k_sid, k_sym), ts in
+                    (main_store.open_position_entry_ts_by_strategy(list(ids)) or {}).items()}
     except Exception as exc:  # noqa: BLE001 -- universe build must never fail on this
         logger.warning("Universe: could not read open rule-arm sleeve positions: %s", exc)
         return {sid: [] for sid in out}
+    # From the paper-sleeves switch new rule-arm positions open on the sleeves
+    # ledger (legacy ones wind down on main): both ledgers' holdings.
+    try:
+        from execution.paper_sleeves_ledger import sleeves_reader_store
+
+        sl_store = sleeves_reader_store(main_engine=getattr(main_store, "engine", None))
+        if sl_store is not None:
+            for (k_sid, k_sym), ts in (sl_store.open_position_entry_ts_by_strategy(list(ids)) or {}).items():
+                entry_ts[("sleeves", k_sid, k_sym)] = ts
+    except Exception as exc:  # noqa: BLE001 -- main's holdings still count
+        logger.warning("Universe: could not read rule-arm sleeve positions on the paper-sleeves "
+                       "ledger: %s", exc)
     latest: Dict[str, Dict[str, float]] = {}
-    for (strategy_id, sym), ts in (entry_ts or {}).items():
+    for (_ledger, strategy_id, sym), ts in (entry_ts or {}).items():
         sid = ids.get(str(strategy_id))
         if sid is None:
             continue
@@ -1419,14 +1435,38 @@ def build_context_extras(
                 _intraday_provider = get_provider()
             except Exception:
                 _intraday_provider = None
+            from execution.model_trade_policy import filter_model_trades
+
             _excursion: Dict[str, Dict[str, float]] = {}
+            # One batch read and one model-trade filter per cycle, not one
+            # query + filter per symbol (CLAUDE.md "Per-symbol loops do
+            # per-symbol work only"; batch review 13, br019). The filter's
+            # exclusions and round-trip merges are keyed on the symbol, so
+            # filtering the combined frame equals filtering each symbol's.
+            # Model outcomes only (same rule as evaluate_portfolio): a manual
+            # MCP 'Manual Trade' row must not become the displayed MFE/MAE/
+            # Edge Ratio of this symbol. A failed read degrades to "no
+            # history" for every symbol, as the per-symbol read did.
+            _model_hist_by_symbol: Dict[str, pd.DataFrame] = {}
+            try:
+                _symbols = [s for s, d in bars_dict.items() if d is not None and not d.empty]
+                _batch = _store.get_trade_histories_batch(_symbols) if _symbols else {}
+                _frames = [f for f in (_batch or {}).values() if f is not None and not f.empty]
+                if _frames:
+                    _all_th = filter_model_trades(pd.concat(_frames, ignore_index=True))
+                    if not _all_th.empty:
+                        _model_hist_by_symbol = {
+                            str(k): g for k, g in _all_th.groupby(
+                                _all_th["symbol"].astype(str).str.strip().str.upper()
+                            )
+                        }
+            except Exception as _exc:  # noqa: BLE001 -- degrade, never crash the cycle
+                logger.debug("excursion: batch trade-history read failed (%s)", _exc)
+                _model_hist_by_symbol = {}
             for _s, _d in bars_dict.items():
                 if _d is None or _d.empty:
                     continue
-                try:
-                    _th = _store.get_trade_history(_s)
-                except Exception:
-                    continue
+                _th = _model_hist_by_symbol.get(str(_s).strip().upper())
                 if _th is None or _th.empty:
                     continue
                 _th = _th.copy()

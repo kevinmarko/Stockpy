@@ -13,8 +13,9 @@ import { ErrorState, Loading, Notice, StaleDataNotice } from "../components/ui";
 import { SleeveDetailDrawer } from "../components/SleeveDetailDrawer";
 import { M1StudyPanel } from "../components/M1StudyPanel";
 import { LabScoreboard } from "../components/LabScoreboard";
+import { TestingHealthStrip } from "../components/TestingHealthStrip";
 import { TabGuide } from "../components/TabGuide";
-import { fmtDate, fmtNum, fmtPct, fmtUsd, timeAgo } from "../format";
+import { fmtDate, fmtDateTime, fmtNum, fmtPct, fmtUsd, timeAgo } from "../format";
 import { theme } from "../theme";
 
 /**
@@ -62,8 +63,22 @@ export function familyList(data: Pick<ExperimentsSnapshot, "families" | "rows">)
 }
 
 type LedgerFilter = "all" | ExperimentLedger;
-const LEDGER_ORDER = ["main", "lab", "shadow"];
-const LEDGER_LABEL: Record<string, string> = { main: "Main", lab: "Lab", shadow: "Shadow" };
+const LEDGER_ORDER = ["main", "sleeves", "lab", "shadow"];
+const LEDGER_LABEL: Record<string, string> = { main: "Main", sleeves: "Sleeves", lab: "Lab", shadow: "Shadow" };
+
+/** Whether a row belongs under a ledger chip. A "+"-joined ledger ("main+sleeves": a paper sleeve
+ *  with new trades on the sleeves ledger and legacy ones still on main) is on EACH ledger it names,
+ *  so it shows under both chips instead of only under "All". */
+export function experimentRowOnLedger(row: Pick<ExperimentRow, "ledger">, filter: LedgerFilter): boolean {
+  if (filter === "all") return true;
+  return String(row.ledger ?? "").split("+").includes(filter);
+}
+
+/** "main+sleeves" -> "Main + Sleeves"; unknown names pass through. */
+export function ledgerLabel(ledger: string | null | undefined): string {
+  if (!ledger) return "—";
+  return ledger.split("+").map((k) => LEDGER_LABEL[k] ?? k).join(" + ");
+}
 
 /** "All", then every ledger the API reports (known ones first), so a new ledger gets a chip. */
 export function ledgerFilters(ledgers: ExperimentsSnapshot["ledgers"]): Array<{ id: LedgerFilter; label: string }> {
@@ -267,6 +282,8 @@ export function Experiments() {
 
       <TabGuide tabKey="experiments" />
 
+      <TestingHealthStrip variant="full" />
+
       <div className="segmented exp-view-toggle" role="group" aria-label="Experiments view" style={{ width: "auto", display: "inline-flex" }}>
         {(
           [
@@ -302,7 +319,7 @@ function Leaderboard() {
 
   const data = q.data;
   const visible = useMemo(
-    () => (data ? data.rows.filter((r) => filter === "all" || r.ledger === filter) : []),
+    () => (data ? data.rows.filter((r) => experimentRowOnLedger(r, filter)) : []),
     [data, filter]
   );
   const families = useMemo(() => (data ? familyList(data) : FALLBACK_FAMILIES), [data]);
@@ -361,6 +378,26 @@ function Leaderboard() {
           {data.ledgers.lab.available && data.ledgers.lab.started === true && (
             <p className="muted" style={{ fontSize: "var(--t-footnote)", margin: "0 0 var(--s-3)" }} data-testid="lab-ledger-note">
               Lab arms trade a separate paper ledger ({fmtUsd(data.ledgers.lab.arm_cash)} per arm), not the main account.
+            </p>
+          )}
+
+          {data.ledgers.sleeves?.available && (
+            <p className="muted" style={{ fontSize: "var(--t-footnote)", margin: "0 0 var(--s-3)" }} data-testid="sleeves-ledger-note">
+              {data.ledgers.sleeves.switched === true
+                ? `Paper sleeves open new positions on a separate paper-sleeves ledger since ${
+                    data.ledgers.sleeves.switched_at_utc
+                      ? fmtDateTime(data.ledgers.sleeves.switched_at_utc)
+                      : data.ledgers.sleeves.switch_date
+                        ? fmtDate(data.ledgers.sleeves.switch_date)
+                        : "the switch"
+                  }; positions opened before it wind down on main. Their trips pool both ledgers.`
+                : data.ledgers.sleeves.switched === false
+                  ? // `switched` is the MARKER only: once the date is reached entries move by date even
+                    // before the first cycle records it, so say nothing about where they trade now.
+                    data.ledgers.sleeves.switch_date
+                    ? `No paper-sleeves ledger switch is recorded yet (switch date ${fmtDate(data.ledgers.sleeves.switch_date)}).`
+                    : "No paper-sleeves switch date is set: paper sleeves trade the main account."
+                  : "Whether paper sleeves have moved to the separate paper-sleeves ledger is unknown (switch marker unreadable)."}
             </p>
           )}
 
@@ -475,7 +512,18 @@ function Leaderboard() {
                             </span>
                           )}
                         </th>
-                        <td>{r.ledger}</td>
+                        <td data-testid={`ledger-${r.sleeve_id}`}>
+                          {ledgerLabel(r.ledger)}
+                          {r.legacy_open_on_main != null && r.legacy_open_on_main > 0 && (
+                            <span
+                              className="muted"
+                              title="Positions this sleeve opened before the paper-sleeves switch, still winding down on the main account."
+                              style={{ display: "block", fontSize: "var(--t-footnote)" }}
+                            >
+                              {r.legacy_open_on_main} legacy open on main
+                            </span>
+                          )}
+                        </td>
                         <td className="num" title={r.n_needed == null ? (r.eta_reason ?? undefined) : (r.n_needed_basis ?? undefined)}>
                           {closedNeeded(r)}
                         </td>

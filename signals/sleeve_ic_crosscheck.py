@@ -284,6 +284,30 @@ def _read_sleeve_trades(engine: Any, start: datetime, end: datetime) -> List[Dic
             {"a": _naive(start), "b": _naive(end)})]
 
 
+def _read_sleeve_trades_pooled(engine: Any, start: datetime, end: datetime,
+                               db_url: Optional[str]) -> List[Dict[str, Any]]:
+    """:func:`_read_sleeve_trades` on the main ledger plus, for the default
+    database, the paper-sleeves ledger (module sleeves trade there from the
+    switch; ``execution/paper_sleeves_ledger.py``). Raises when the switch is
+    in effect and the sleeves ledger cannot be read (no undercount)."""
+    rows = _read_sleeve_trades(engine, start, end)
+    from execution.paper_sleeves_ledger import is_main_database
+
+    if not is_main_database(db_url):
+        return rows
+    from db_config import create_readonly_db_engine
+    from execution.paper_sleeves_ledger import sleeves_reader_url
+
+    url = sleeves_reader_url()
+    if url is None:
+        return rows
+    s_engine = create_readonly_db_engine(url)
+    try:
+        return rows + _read_sleeve_trades(s_engine, start, end)
+    finally:
+        s_engine.dispose()
+
+
 def _read_closes(engine: Any, symbols: List[str], start: date, end: date):
     """Wide ``price_bars.close`` frame (index = session date, columns = symbols)."""
     import pandas as pd
@@ -334,7 +358,8 @@ def collect_crosscheck(
             from db_config import create_readonly_db_engine
 
             engine = create_readonly_db_engine(db_url)
-        trades = (sleeve_loader or (lambda a, b: _read_sleeve_trades(engine, a, b)))(start_dt, end_dt)
+        trades = (sleeve_loader or (lambda a, b: _read_sleeve_trades_pooled(engine, a, b, db_url)))(
+            start_dt, end_dt)
         panel = (panel_loader or _default_panel_loader)(start_dt.date(), end_dt.date(), [])
         symbols = sorted({str(s).upper() for s in panel["symbol"].dropna()}) if len(panel) else []
         closes = (closes_loader or (lambda s, a, b: _read_closes(engine, s, a, b)))(

@@ -88,39 +88,54 @@ export const EquityOrderTicket: React.FC<Props> = ({
     return () => { active = false; };
   }, []);
 
-  const defaultPrice = spotPrice || 10.0;
+  // A missing quote is "unavailable", never a made-up price (CONSTRAINT #4).
+  const knownPrice =
+    typeof spotPrice === 'number' && Number.isFinite(spotPrice) && spotPrice > 0 ? spotPrice : null;
 
-  // Initialize limit price when switching order type or price changes
+  // Seed the limit price from the FIRST real quote only; once seeded (or once
+  // the operator has typed their own) later quote refreshes never overwrite it.
+  const limitSeeded = useRef(false);
   useEffect(() => {
-    if (limitPrice === 0) {
-      setLimitPrice(+(defaultPrice).toFixed(2));
+    if (!limitSeeded.current && knownPrice !== null) {
+      limitSeeded.current = true;
+      setLimitPrice(+knownPrice.toFixed(2));
     }
-  }, [defaultPrice, limitPrice]);
+  }, [knownPrice]);
 
-  const effectivePrice = orderType === 'limit' && limitPrice > 0 ? limitPrice : defaultPrice;
+  const effectivePrice: number | null =
+    orderType === 'limit' && limitPrice > 0 ? limitPrice : knownPrice;
+  // No usable price: market orders need a quote, limit orders need a typed limit.
+  const priceUnavailable = orderType === 'limit' ? limitPrice <= 0 : knownPrice === null;
 
   // Sizing and derived calculations -- mirrors
   // pilots/paper_equity_order.py::execute_equity_order's fill math exactly
   // (dollar sizing -> fractional shares via calculate_stock_sizing;
   // commission $0.005/share, $1.00 minimum).
-  let derivedQuantity: number;
+  let derivedQuantity: number | null;
   if (sizingMode === 'dollar') {
-    derivedQuantity = Math.max(0.0001, +(dollarAmount / Math.max(0.01, effectivePrice)).toFixed(4));
+    derivedQuantity =
+      effectivePrice === null
+        ? null
+        : Math.max(0.0001, +(dollarAmount / Math.max(0.01, effectivePrice)).toFixed(4));
   } else {
     // Fractional shares allowed: dollar-sized buys create fractional
     // positions, and selling one outright needs a fractional quantity.
     derivedQuantity = Math.max(0.0001, +quantity.toFixed(4));
   }
-  const commission = Math.max(1.0, +(derivedQuantity * 0.005).toFixed(2));
+  const commission = derivedQuantity === null ? null : Math.max(1.0, +(derivedQuantity * 0.005).toFixed(2));
   const isSell = stockAction === 'Sell';
   // Matches the backend: a buy costs notional + commission; a sell yields
   // notional - commission.
-  const estimatedTotal = isSell
-    ? (derivedQuantity * effectivePrice) - commission
-    : (derivedQuantity * effectivePrice) + commission;
+  const estimatedTotal: number | null =
+    derivedQuantity === null || commission === null || effectivePrice === null
+      ? null
+      : isSell
+        ? (derivedQuantity * effectivePrice) - commission
+        : (derivedQuantity * effectivePrice) + commission;
+  const sharesLabel = derivedQuantity === null ? '—' : `${derivedQuantity} shares`;
 
   // Cash only gates buys -- a sell raises cash.
-  const isInsufficientCash = !isSell && !isLive && availableCash !== null && estimatedTotal > availableCash;
+  const isInsufficientCash = !isSell && !isLive && availableCash !== null && estimatedTotal !== null && estimatedTotal > availableCash;
 
   const title = `${stockAction} ${symbol} Stock`;
 
@@ -396,7 +411,7 @@ export const EquityOrderTicket: React.FC<Props> = ({
             <div style={{ fontSize: 12, color: theme.textSecondary, display: 'flex', justifyContent: 'space-between', marginTop: 2 }}>
               <span>
                 Calculated Sizing: <strong style={{ color: theme.textPrimary }}>
-                  {derivedQuantity} shares
+                  {sharesLabel}
                 </strong>
               </span>
               <span>
@@ -530,8 +545,13 @@ export const EquityOrderTicket: React.FC<Props> = ({
               <input
                 type="number"
                 step={0.01}
-                value={limitPrice}
-                onChange={(e) => setLimitPrice(Math.max(0.01, Number(e.target.value)))}
+                data-testid="equity-ticket-limit-price"
+                value={limitPrice > 0 ? limitPrice : ''}
+                placeholder="Enter limit price"
+                onChange={(e) => {
+                  limitSeeded.current = true;
+                  setLimitPrice(e.target.value === '' ? 0 : Math.max(0.01, Number(e.target.value)));
+                }}
                 style={{
                   flex: 1,
                   background: 'transparent',
@@ -572,6 +592,17 @@ export const EquityOrderTicket: React.FC<Props> = ({
         </div>
       </div>
 
+      {priceUnavailable && (
+        <div
+          data-testid="equity-ticket-no-quote"
+          style={{ fontSize: 12, color: theme.caution }}
+        >
+          {orderType === 'limit'
+            ? 'Quote unavailable. Type a limit price to size this order.'
+            : 'Quote unavailable. Estimates are shown as \u2014; switch to Limit and type a limit price to place an order.'}
+        </div>
+      )}
+
       {isInsufficientCash && (
         <div style={{
           padding: '8px 12px',
@@ -590,7 +621,7 @@ export const EquityOrderTicket: React.FC<Props> = ({
       <div style={{ display: 'flex', flexDirection: 'column', gap: 12, marginTop: 4 }}>
         <button
           onClick={handleSubmitClick}
-          disabled={isSubmitting || submitted || isInsufficientCash}
+          disabled={isSubmitting || submitted || isInsufficientCash || priceUnavailable}
           style={{
             background: submitted ? theme.growth : (isLive ? theme.decline : theme.growth),
             color: '#000',
@@ -599,7 +630,7 @@ export const EquityOrderTicket: React.FC<Props> = ({
             padding: '14px',
             fontSize: 15,
             fontWeight: 700,
-            cursor: (isSubmitting || submitted || isInsufficientCash) ? 'not-allowed' : 'pointer',
+            cursor: (isSubmitting || submitted || isInsufficientCash || priceUnavailable) ? 'not-allowed' : 'pointer',
             opacity: (isSubmitting || isInsufficientCash) ? 0.6 : 1,
             transition: 'background 0.2s',
             width: '100%',
@@ -611,7 +642,7 @@ export const EquityOrderTicket: React.FC<Props> = ({
               ? 'Processing Order...'
               : isLive
                 ? `Live ${stockAction} (Advisory Review)`
-                : `Paper ${stockAction} ${fmtUsd(estimatedTotal)} (${derivedQuantity} shares)`}
+                : `Paper ${stockAction} ${fmtUsd(estimatedTotal)} (${sharesLabel})`}
         </button>
 
         {submitError && (
@@ -750,7 +781,7 @@ export const EquityOrderTicket: React.FC<Props> = ({
             <h2 style={{ margin: 0, fontSize: 20 }}>Confirm Live Order</h2>
             <p style={{ margin: 0, color: theme.textSecondary, lineHeight: 1.5 }}>
               You are about to place a <strong>LIVE</strong> order to{' '}
-              <strong>{stockAction.toLowerCase()} {derivedQuantity} shares</strong> on {symbol}.
+              <strong>{stockAction.toLowerCase()} {sharesLabel}</strong> on {symbol}.
               <br/><br/>
               Total estimated notional: <strong>{fmtUsd(estimatedTotal)}</strong>.
               <br/><br/>

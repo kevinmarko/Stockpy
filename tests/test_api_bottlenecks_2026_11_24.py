@@ -143,8 +143,10 @@ class TestAsyncHandlersDoNotBlockTheLoop:
         loop_thread = threading.get_ident()
         seen = {}
 
-        def _fake_account_snapshot(force=False):
+        def _fake_account_snapshot(force=False, allow_live_fetch=True):
+            # allow_live_fetch=False since the 2026-11 safety sweep (sw152).
             seen["account"] = (threading.get_ident(), force)
+            seen["allow_live_fetch"] = allow_live_fetch
             return None
 
         def _fake_load_snapshot():
@@ -169,6 +171,7 @@ class TestAsyncHandlersDoNotBlockTheLoop:
 
         assert seen["account"][0] != loop_thread
         assert seen["account"][1] is False  # never force=True
+        assert seen["allow_live_fetch"] is False  # cache only, never a login
         assert seen["snapshot"] != loop_thread
         assert seen["forecast_symbols"] == ["AAPL"]
         assert out["default_tickers"] == ["AAPL"]
