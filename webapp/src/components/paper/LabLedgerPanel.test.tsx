@@ -59,6 +59,10 @@ describe("LabLedgerPanel", () => {
     const table = await screen.findByTestId("paper-lab-positions");
     expect(table.textContent).toContain("lab/l1_momentum/managed");
     expect(screen.getByTestId("paper-lab-unpriced").textContent).toContain("KO");
+    // sw217: an unpriced position's value and P&L render as dashes, never a cost-basis mark.
+    const koRow = Array.from(table.querySelectorAll("tr")).find((r) => r.textContent?.includes("KO"));
+    const cells = Array.from(koRow?.querySelectorAll("td") ?? []).map((c) => c.textContent);
+    expect(cells.slice(-2)).toEqual(["—", "—"]);
     expect(screen.getByTestId("paper-lab-config").textContent).toContain("started 2026-12-01");
     expect((await screen.findByTestId("paper-lab-closed")).textContent).toContain("INTC");
   });

@@ -401,12 +401,16 @@ def build_trade_narrative(
             b_cnt = None
 
     # Bridge Reached & Bars Available
+    # The excursion record's own bridge_reached wins over the trade's
+    # bridge_status: excursion is measured from the trade's own fields, not
+    # through the transactions_store bridge, so an unbridged trade can still
+    # have MAE/MFE (sw215, 2026-11).
     if "bridge_reached" in kwargs:
         b_reached = bool(kwargs["bridge_reached"])
+    elif exc.get("bridge_reached") is not None:
+        b_reached = bool(exc.get("bridge_reached"))
     elif "bridge_status" in rec:
         b_reached = (rec.get("bridge_status") == "bridged")
-    elif "bridge_reached" in exc:
-        b_reached = bool(exc.get("bridge_reached"))
     else:
         b_reached = bool(bridge_reached)
 

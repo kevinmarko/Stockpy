@@ -781,6 +781,41 @@ class TestHistoryIncremental:
         assert len(result) == 5  # same 5 bars, no new data
         assert call_count["n"] == 2
 
+    def test_failed_delta_is_not_cached_as_fresh(self, tmp_cache: Cache) -> None:
+        """sw255: a delta fetch returning None (failed) must serve the cached
+        series WITHOUT advancing last_fetched_at, so the next call retries
+        instead of treating the failure as fresh for the cadence window."""
+        initial = self._make_initial_df()
+        delta = self._make_delta_df()
+        state = {"fail": True, "calls": 0}
+
+        def fetch_fn(symbol: str, start: Optional[str] = None) -> Optional[pd.DataFrame]:
+            state["calls"] += 1
+            if start is None:
+                return initial
+            return None if state["fail"] else delta
+
+        tmp_cache.get_history_incremental("AAPL", fetch_fn, cadence=Cadence.DAILY, namespace="t_fail_delta")
+        expired_ts = (datetime.now(timezone.utc) - timedelta(hours=25)).isoformat()
+        tmp_cache._conn.execute(
+            "UPDATE history_cache SET last_fetched_at=? WHERE symbol=? AND namespace=?",
+            (expired_ts, "AAPL", "t_fail_delta"),
+        )
+        result = tmp_cache.get_history_incremental("AAPL", fetch_fn, cadence=Cadence.DAILY, namespace="t_fail_delta")
+        assert len(result) == 5
+        stored = tmp_cache._conn.execute(
+            "SELECT last_fetched_at FROM history_cache WHERE symbol=? AND namespace=?",
+            ("AAPL", "t_fail_delta"),
+        ).fetchone()[0]
+        assert stored == expired_ts, "a failed delta must not advance last_fetched_at"
+
+        # The next call retries immediately (no TTL hit) and picks up the delta.
+        state["fail"] = False
+        calls_before = state["calls"]
+        result = tmp_cache.get_history_incremental("AAPL", fetch_fn, cadence=Cadence.DAILY, namespace="t_fail_delta")
+        assert state["calls"] == calls_before + 1
+        assert len(result) == 8
+
     def test_fetch_fn_without_start_kwarg_falls_back_gracefully(
         self, tmp_cache: Cache
     ) -> None:

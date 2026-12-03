@@ -43,6 +43,10 @@ Safety rules (mirrors scripts/migrate_to_local_data_root.py's convention)
   skipped with a warning and the run continues -- it is never treated as "0
   legitimate rows -> delete everything" (that would be exactly the kind of
   failure-relaxes-a-check behavior CONSTRAINT #6 rules out).
+* Only rows with ``report_date >= --since`` are considered: the corrected set
+  is built over that window, so an older row can't be judged and is left
+  alone (sw268, 2026-11 -- before that fix a run with a later ``--since`` than
+  the backfill's deleted genuine pre-``since`` rows).
 * Only ``source='edgar'`` rows are ever considered. Other writers
   (``fmp``, ``yahoo_computed``, the daily ``_upsert_fundamentals`` snapshot,
   test fixtures like ``_fakemarket``/``audit_injection``) are out of scope for
@@ -90,18 +94,26 @@ class SymbolCleanupPlan:
     deleted: int = 0
 
 
-def _read_stored_edgar_dates(db_path: Path, symbol: str) -> List[str]:
+def _read_stored_edgar_dates(db_path: Path, symbol: str, since: str) -> List[str]:
     """Read-only: every ``report_date`` currently stored for *symbol* with
-    ``source='edgar'``. Opened via SQLite's ``mode=ro`` URI so this function
-    cannot write to the live shared DB even by accident."""
+    ``source='edgar'`` and ``report_date >= since``. Opened via SQLite's
+    ``mode=ro`` URI so this function cannot write to the live shared DB even
+    by accident.
+
+    The ``since`` lower bound is the same window ``get_all_filed_dates``
+    builds the corrected set over (sw268, 2026-11). Without it, every stored
+    row older than ``since`` (e.g. from a backfill run with an earlier
+    ``--since``) was missing from the corrected set by construction and was
+    flagged -- and, with ``--apply``, deleted -- as "stale"."""
     uri = f"file:{db_path}?mode=ro"
     conn = sqlite3.connect(uri, uri=True)
     try:
         rows = conn.execute(
             "SELECT report_date FROM fundamentals_history "
             "WHERE symbol = ? AND source = 'edgar' AND report_date IS NOT NULL "
+            "AND report_date >= ? "
             "ORDER BY report_date",
-            (symbol.upper(),),
+            (symbol.upper(), since),
         ).fetchall()
         return [r[0] for r in rows]
     finally:
@@ -112,7 +124,7 @@ def build_plan(symbol: str, db_path: Path, since: str) -> SymbolCleanupPlan:
     plan = SymbolCleanupPlan(symbol=symbol.upper())
 
     try:
-        plan.stored_dates = _read_stored_edgar_dates(db_path, plan.symbol)
+        plan.stored_dates = _read_stored_edgar_dates(db_path, plan.symbol, since)
     except Exception as exc:
         plan.action = "error"
         plan.error = f"DB read failed: {exc}"
@@ -130,7 +142,11 @@ def build_plan(symbol: str, db_path: Path, since: str) -> SymbolCleanupPlan:
 
     plan.correct_dates = get_all_filed_dates(facts, since)
     correct_set = set(plan.correct_dates)
-    plan.stale_dates = sorted(d for d in plan.stored_dates if d not in correct_set)
+    # Belt and braces for sw268: a date older than ``since`` is outside the
+    # window the corrected set covers, so it is never flagged.
+    plan.stale_dates = sorted(
+        d for d in plan.stored_dates if str(d) >= since and d not in correct_set
+    )
     plan.action = "dirty" if plan.stale_dates else "clean"
     return plan
 

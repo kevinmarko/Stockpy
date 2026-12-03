@@ -253,8 +253,63 @@ class TestSizePositionEscalation:
         )
         assert out.final_weight == pytest.approx(0.25, rel=1e-9)
         assert out.escalation_applied is True
-        assert out.was_capped is True
+        # sw075: was_capped is the PRE-escalation state (no ceiling bound
+        # here), so the escalation's own reduction never extends the streak.
+        assert out.was_capped is False
         assert out.binding_constraint == ESCALATION
+
+    def test_escalation_keeps_was_capped_when_a_real_ceiling_also_bound(self):
+        out = size_position(
+            0.90, regime_multiplier=1.0, meta_label_composite=1.0,
+            max_position_weight=0.20, raw_weight=0.90,
+            recent_cap_events=CapEventSummary(consecutive_capped_cycles=5),
+            escalation_threshold=5, escalation_factor=0.5,
+        )
+        assert out.escalation_applied is True
+        assert out.was_capped is True
+        assert out.final_weight == pytest.approx(0.10, rel=1e-9)
+
+    def test_escalation_does_not_feed_its_own_streak_across_cycles(self):
+        """sw075 regression, multi-cycle: a name capped for 5 cycles is
+        escalated once the streak reaches the threshold; when the original
+        ceiling stops binding, the escalation-only cycle must record
+        was_capped=False so the next cycle's streak resets and the name is
+        no longer halved. On the old code the escalation itself wrote
+        was_capped=True and the halving continued forever."""
+        from sizing.cap_audit_store import CapAuditStore
+
+        store = CapAuditStore(db_url="sqlite:///:memory:")
+        threshold, factor = 5, 0.5
+
+        def _cycle(pre_weight, raw_weight, max_w):
+            history = store.get_consecutive_capped_cycles("ESC")
+            out = size_position(
+                pre_weight, regime_multiplier=1.0, meta_label_composite=1.0,
+                max_position_weight=max_w, raw_weight=raw_weight,
+                recent_cap_events=history,
+                escalation_threshold=threshold, escalation_factor=factor,
+            )
+            store.record_cap_events([{
+                "symbol": "ESC", "raw_weight": raw_weight,
+                "final_weight": out.final_weight,
+                "binding_constraint": out.binding_constraint,
+                "was_capped": out.was_capped,
+            }])
+            return out
+
+        # Five cycles where MAX_POSITION_WEIGHT genuinely binds.
+        for _ in range(5):
+            out = _cycle(0.20, 0.90, 0.20)
+            assert out.was_capped is True
+        # The cap stops binding (raw weight now under the limit): this cycle
+        # is still escalated (the streak is 5) but is NOT a cap event.
+        out = _cycle(0.10, 0.10, 0.20)
+        assert out.escalation_applied is True
+        assert out.was_capped is False
+        # Next cycle: streak reset, no more halving.
+        out = _cycle(0.10, 0.10, 0.20)
+        assert out.escalation_applied is False
+        assert out.final_weight == pytest.approx(0.10, rel=1e-9)
 
     def test_no_escalation_below_threshold(self):
         out = size_position(

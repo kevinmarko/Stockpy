@@ -923,9 +923,14 @@ class ProcessingEngine:
             flat_data.update(tech_data.get(ticker, {}))
             flat_data.update(fund_data.get(ticker, {}))
             
-            pf = flat_data.get('Price_Fund', 0)
-            pt = flat_data.get('Price_Tech', 0)
-            flat_data['Price'] = pf if pf and pf > 0 else pt
+            # sw003 (2026-11): the first POSITIVE FINITE of the fundamental
+            # and technical prices, else NaN. It used to default both to 0
+            # and fall through to Price_Tech, so a symbol with no price got
+            # Price=0 (and a NaN Price_Fund was also passed over this way):
+            # a fabricated price downstream readers took as real (CONSTRAINT #4).
+            pf = _finite_or_nan(flat_data.get('Price_Fund'))
+            pt = _finite_or_nan(flat_data.get('Price_Tech'))
+            flat_data['Price'] = pf if pf > 0 else (pt if pt > 0 else float('nan'))
             
             flat_data['Macro Status'] = regime_data.get('Regime', 'Neutral')
             hmm_p = regime_data.get('HMM_Risk_On_Probability')

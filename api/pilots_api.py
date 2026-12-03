@@ -3433,10 +3433,13 @@ def post_agentic_watch(body: WatchRequest) -> Dict[str, Any]:
     automatically. The claim is made before the append and stands even when the
     append is refused.
 
-    Honest-failure contract (CONSTRAINT #4): if the ``WATCHLIST`` env var is set,
-    the writer appends nothing and this returns 409 with a stable
-    ``watchlist_env_precedence`` tag rather than a fake success (the universe is
-    the union of the variable and the file). A malformed symbol returns 422
+    Honest-failure contract (CONSTRAINT #4): the universe builder unions the
+    ``WATCHLIST`` setting with ``watchlist.txt``, so the append takes effect
+    whether or not ``WATCHLIST`` is set (sw206, 2026-11: this used to answer
+    409 ``watchlist_env_precedence`` whenever ``WATCHLIST`` was set, citing
+    the archived ``main.py``'s precedence rule; the 409 branch below is kept
+    for that exception class but the writer no longer raises it). A malformed
+    symbol returns 422
     ``invalid_symbol`` (the writer rejects it, never sanitizes it). Echoes the
     writer's own result (``added`` vs ``already_present``), never a fabricated
     ``added`` list."""

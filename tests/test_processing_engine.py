@@ -908,6 +908,29 @@ class TestCompileDashboard:
         row = df[df["Symbol"] == "AAPL"].iloc[0]
         assert row["Price"] == 99.0
 
+    def test_no_price_is_nan_not_a_fabricated_zero(self, engine):
+        """sw003: neither a fundamental nor a technical price -> NaN, never 0."""
+        df = engine.compile_dashboard({"AAPL": {"RSI": 50.0}}, {}, {"Regime": "RISK ON"})
+        assert math.isnan(df[df["Symbol"] == "AAPL"].iloc[0]["Price"])
+
+    def test_nan_fund_and_zero_tech_is_nan(self, engine):
+        df = engine.compile_dashboard(
+            {"AAPL": {"Price_Tech": 0.0}}, {"AAPL": {"Price_Fund": float("nan")}}, {"Regime": "RISK ON"}
+        )
+        assert math.isnan(df[df["Symbol"] == "AAPL"].iloc[0]["Price"])
+
+    def test_nan_fund_falls_back_to_positive_tech(self, engine):
+        df = engine.compile_dashboard(
+            {"AAPL": {"Price_Tech": 42.0}}, {"AAPL": {"Price_Fund": float("nan")}}, {"Regime": "RISK ON"}
+        )
+        assert df[df["Symbol"] == "AAPL"].iloc[0]["Price"] == 42.0
+
+    def test_negative_tech_price_is_not_used(self, engine):
+        df = engine.compile_dashboard(
+            {"AAPL": {"Price_Tech": -1.0}}, {"AAPL": {"Price_Fund": None}}, {"Regime": "RISK ON"}
+        )
+        assert math.isnan(df[df["Symbol"] == "AAPL"].iloc[0]["Price"])
+
     def test_hmm_probability_none_becomes_nan_not_fabricated(self, engine):
         df = engine.compile_dashboard(
             {"AAPL": {"Price_Tech": 100.0}}, {}, {"Regime": "RISK ON", "HMM_Risk_On_Probability": None}

@@ -416,6 +416,38 @@ def _json_safe(value: Any) -> Any:
 # ==============================================================================
 # 2. MAIN MACRO ENGINE IMPLEMENTATION
 # ==============================================================================
+_FAMA_FRENCH_KEYS = ("alpha", "beta_market", "beta_size", "beta_value", "p_value_alpha", "r_squared")
+
+# A calendar month counts as complete for the monthly Fama-French regression
+# once it holds this many daily observations (a full month has ~21).
+_MIN_DAYS_PER_MONTH = 15
+
+
+def _fama_french_unavailable(reason: str) -> Dict[str, Any]:
+    """Every regression output NaN plus ``unavailable_reason`` (sw086)."""
+    out: Dict[str, Any] = {k: float("nan") for k in _FAMA_FRENCH_KEYS}
+    out["unavailable_reason"] = f"Fama-French factors unavailable: {reason}"
+    return out
+
+
+def _compound_to_months(returns: pd.Series) -> pd.Series:
+    """Compound daily simple returns to month-start-indexed monthly returns,
+    keeping only months with at least ``_MIN_DAYS_PER_MONTH`` observations
+    (a partial first/last month is dropped, not compared with a full-month
+    factor return). A series that is already monthly or coarser is returned
+    unchanged."""
+    idx = pd.DatetimeIndex(returns.index)
+    if len(idx) > 1 and pd.Series(idx).diff().dt.days.median() >= 20:
+        return returns
+    r = pd.Series(returns.to_numpy(dtype=float), index=idx)
+    grouped = (1.0 + r).groupby(idx.to_period("M"))
+    monthly = grouped.prod() - 1.0
+    counts = grouped.count()
+    monthly = monthly[counts >= _MIN_DAYS_PER_MONTH]
+    monthly.index = monthly.index.to_timestamp()
+    return monthly
+
+
 class MacroEngine:
     """
     The orchestrator for macroeconomic risk mapping, multi-factor modeling,
@@ -1179,17 +1211,23 @@ class MacroEngine:
 
     def fetch_proxy_factors_offline(self, index: pd.Index) -> pd.DataFrame:
         """
-        Builds a stable, offline-compatible set of proxy factors when Tuck French 
-        or yfinance servers are unreachable. Prevents execution failures.
+        Builds a deterministic SYNTHETIC factor frame (random draws with
+        stylized historical parameters) for tests and offline examples.
+
+        Never a fallback for real factors: ``calculate_fama_french_alpha`` no
+        longer regresses on these when the Ken French fetch fails (sw086,
+        2026-11) -- an alpha against random factors is a fabricated number.
+        Uses a local seeded generator, so it no longer reseeds numpy's global
+        RNG for the whole process.
         """
-        logger.info("Generating synthetic Fama-French factors (Offline Fallback)...")
-        np.random.seed(42)  # Set seed for reproducible test suites
+        logger.info("Generating synthetic Fama-French factors (test/offline helper)...")
+        rng = np.random.default_rng(42)
         n = len(index)
 
         # Draw factors from stylized historical parameters
-        mkt_rf = np.random.normal(0.0003, 0.01, n)
-        smb = np.random.normal(0.0001, 0.005, n)
-        hml = np.random.normal(0.0001, 0.005, n)
+        mkt_rf = rng.normal(0.0003, 0.01, n)
+        smb = rng.normal(0.0001, 0.005, n)
+        hml = rng.normal(0.0001, 0.005, n)
         rf = np.ones(n) * 0.00015  # Approx 3.8% annualized rate
 
         return pd.DataFrame({
@@ -1203,47 +1241,58 @@ class MacroEngine:
         self,
         stock_returns: pd.Series,
         factors_df: Optional[pd.DataFrame] = None
-    ) -> Dict[str, float]:
+    ) -> Dict[str, Any]:
         """
         Implements the Fama-French 3-Factor regression model.
         Regresses the stock's excess returns against the Market Premium (Mkt-RF), 
         Size (SMB), and Value (HML) factors to extract Alpha (intercept).
         
         Formula: R_i - R_f = alpha + beta1*(R_m - R_f) + beta2*SMB + beta3*HML + error
+
+        With no ``factors_df`` it fetches Ken French's MONTHLY factors and
+        regresses calendar-month compounded stock returns on them. When the
+        factors can't be fetched it returns every output as NaN plus an
+        ``unavailable_reason`` -- never a regression on synthetic factors
+        (sw086, 2026-11). A caller-supplied ``factors_df`` is used as given,
+        aligned on the stock returns' own index.
         """
         # Ensure clean input data
         stock_returns = stock_returns.dropna()
         if len(stock_returns) < 5:
             raise ValueError(f"Insufficient stock return points for regression. Count: {len(stock_returns)}")
 
-        # If factors are not passed, fetch them using pandas_datareader if available
+        # If factors are not passed, fetch Ken French's monthly research factors.
         if factors_df is None:
-            if DATA_READER_AVAILABLE:
-                try:
-                    logger.info("Fetching Fama-French factors via pandas_datareader...")
-                    # Fetching 'F-F_Research_Data_Factors' from famafrench
-                    ff_dict = web.DataReader(
-                        'F-F_Research_Data_Factors', 
-                        'famafrench', 
-                        start=stock_returns.index.min(), 
-                        end=stock_returns.index.max()
-                    )
-                    # Extract the monthly factor DataFrame (Index 0)
-                    df = ff_dict[0]
-                    # Convert PeriodIndex to datetime index
-                    df.index = df.index.to_timestamp()
-                    # Rescale values to decimals (Ken French's data is formatted as percents, e.g. 1.2% = 1.2)
-                    df = df / 100.0
-                    
-                    # Align / resample monthly factors to match the stock returns timeline
-                    # Using forward-fill for daily alignment if stock returns are daily
-                    factors_df = df.reindex(stock_returns.index, method="ffill")
-                except Exception as e:
-                    logger.warning(f"Failed to fetch factors via pandas_datareader: {e}. Falling back to proxy factors.")
-            
-            # Fallback to local proxy / synthetic factors if fetching failed or datareader not available
-            if factors_df is None:
-                factors_df = self.fetch_proxy_factors_offline(stock_returns.index)
+            if not DATA_READER_AVAILABLE:
+                return _fama_french_unavailable("pandas_datareader is not installed")
+            try:
+                logger.info("Fetching Fama-French factors via pandas_datareader...")
+                ff_dict = web.DataReader(
+                    'F-F_Research_Data_Factors',
+                    'famafrench',
+                    start=stock_returns.index.min(),
+                    end=stock_returns.index.max()
+                )
+                # Monthly factor DataFrame (index 0), PeriodIndex -> month start.
+                df = ff_dict[0]
+                df.index = df.index.to_timestamp()
+                # Ken French's data is in percent (1.2 means 1.2%).
+                factors_df = df / 100.0
+            except Exception as e:
+                # sw086 (2026-11): no silent regression on random synthetic
+                # factors (which also reseeded the global RNG) -- an alpha
+                # against noise is a fabricated number (CONSTRAINT #4).
+                logger.warning(f"Failed to fetch Fama-French factors via pandas_datareader: {e}.")
+                return _fama_french_unavailable(f"factor fetch failed: {type(e).__name__}")
+            # The factors are MONTHLY. Forward-filling them onto daily returns
+            # regressed each day on its month's whole-month factor return
+            # (sw086); compound the stock's daily returns to calendar months
+            # instead and regress month on month.
+            stock_returns = _compound_to_months(stock_returns)
+            if len(stock_returns) < 5:
+                return _fama_french_unavailable(
+                    f"only {len(stock_returns)} complete month(s) of returns (< 5) for a monthly regression"
+                )
 
         # Align series to matching index dates
         combined = pd.concat([stock_returns, factors_df], axis=1, join="inner").dropna()

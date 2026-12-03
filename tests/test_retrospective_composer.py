@@ -1153,3 +1153,70 @@ class TestModuleLevelFunctions:
         """Module batch function passes through to composer method."""
         batch = compose_retrospectives_batch(limit=10, composer=composer)
         assert isinstance(batch, list)
+
+
+# =============================================================================
+# sw215 / sw216 (2026-11)
+# =============================================================================
+
+def test_unbridged_trade_with_measured_excursion_never_says_bridge_not_reached(composer, paper_store):
+    """sw215: excursion is measured from the trade's own fields, so a trade
+    with bridge_status 'disabled' and real hold-period bars has MAE/MFE; the
+    narrative used to say "did not reach evaluation bridge" anyway."""
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    entry_ts = now - timedelta(days=5)
+    with session_scope(paper_store.Session) as session:
+        session.add(PaperClosedTrade(
+            trade_id=990, strategy_id="breakout", symbol="NVDA", side="BUY", qty=10.0,
+            entry_ts=entry_ts, entry_price=100.0, exit_ts=now, exit_price=115.0,
+            commission=0.0, realized_pnl=150.0, realized_pnl_pct=0.15,
+            holding_period_days=5.0, close_reason="close", bridge_status="disabled",
+        ))
+    dates = pd.date_range(start=entry_ts - timedelta(days=1), periods=7, freq="D")
+    history = pd.DataFrame({
+        "High": [100.0, 105.0, 112.0, 118.0, 116.0, 120.0, 119.0],
+        "Low": [98.0, 96.0, 102.0, 110.0, 111.0, 114.0, 115.0],
+        "Close": [99.0, 104.0, 110.0, 115.0, 114.0, 118.0, 115.0],
+    }, index=dates)
+    rec = composer.compose_trade_retrospective(990, data_provider={"NVDA": history})
+    assert rec["excursion"]["evaluation_status"] == "available"
+    assert rec["excursion"]["mae"] is not None
+    assert "did not reach evaluation bridge" not in rec["narrative"]
+
+
+def test_dict_narrative_prefers_the_excursion_record_over_bridge_status():
+    record = {
+        "side": "buy", "entry_price": 100.0, "exit_price": 110.0, "realized_pnl": 10.0,
+        "bridge_status": "disabled",
+        "excursion": {"evaluation_status": "available", "bridge_reached": True,
+                      "mae": -0.02, "mfe": 0.12, "edge_ratio": 6.0},
+    }
+    assert "did not reach evaluation bridge" not in build_trade_narrative(record)
+
+
+def test_null_trade_fields_stay_none_not_a_fabricated_zero():
+    """sw216: a NULL realized_pnl / exit_price / entry_price / qty stays None,
+    so retrospective_insights can exclude the trade as unmeasurable instead
+    of counting a fabricated $0.00 break-even."""
+    from types import SimpleNamespace
+
+    row = SimpleNamespace(
+        trade_id=1, strategy_id="s", pilot_id=None, experiment_arm=None, symbol="X", side="buy",
+        qty=None, entry_ts=None, entry_price=None, exit_ts=None, exit_price=None,
+        commission=None, realized_pnl=None, realized_pnl_pct=None, holding_period_days=None,
+        close_reason=None, exit_context_json=None, leg_group_id=None, entry_snapshot_id=None,
+        bridge_status=None, bridged_trade_id=None, bridge_error=None, bridged_at=None,
+    )
+    d = RetrospectiveComposer._row_to_closed_trade_dict(row)
+    assert d["realized_pnl"] is None and d["exit_price"] is None
+    assert d["entry_price"] is None and d["qty"] is None
+
+    from pilots.retrospective_insights import _extract_pnl
+    assert _extract_pnl(d) is None
+
+    t_row = SimpleNamespace(
+        trade_id=2, strategy="s", symbol="X", side="buy", shares=None, entry_ts=None,
+        entry_price=None, exit_ts=None, exit_price=None, conviction=None,
+    )
+    t = RetrospectiveComposer._tx_row_to_closed_trade_dict(t_row)
+    assert t["realized_pnl"] is None and t["exit_price"] is None and t["qty"] is None

@@ -91,7 +91,11 @@ META_LABELED_SIGNAL_IDS: tuple[str, ...] = (
 
 
 
-def _is_deployable(model_key: str, registry_data: Dict[str, Any]) -> tuple[bool, Optional[float], Optional[float]]:
+def _is_deployable(
+    model_key: str,
+    registry_data: Dict[str, Any],
+    loaded_artifact: Optional[str] = None,
+) -> tuple[bool, Optional[float], Optional[float]]:
     """Read ``model_key``'s ``deployable``/``cpcv_dsr``/``pbo``
     fields out of an already-loaded ``ml/registry.yaml`` dict.
 
@@ -99,10 +103,25 @@ def _is_deployable(model_key: str, registry_data: Dict[str, Any]) -> tuple[bool,
     missing/non-bool ``deployable`` field all resolve to ``(False, None, None)``
     — a saved pickle with no accompanying deployability record is not evidence
     the model is fine; the absence of proof is treated as proof of absence.
+
+    ``loaded_artifact`` is the filename of the pickle the caller loaded. The
+    row's ``deployable`` verdict only covers the artifact it was measured on
+    (its ``artifact_file``), so a mismatch -- a newer pickle whose registry
+    update failed, leaving the previous run's ``deployable: true`` behind --
+    or a row with no ``artifact_file`` is NOT deployable (sw074, 2026-11).
     """
     row = (registry_data.get("models") or {}).get(model_key) or {}
     deployable = row.get("deployable")
-    return (deployable is True, row.get("cpcv_dsr"), row.get("pbo"))
+    dsr, pbo = row.get("cpcv_dsr"), row.get("pbo")
+    if deployable is True and row.get("artifact_file") != loaded_artifact:
+        logger.warning(
+            "bootstrap_meta_registry: %s is deployable:true for artifact %r but the "
+            "loaded pickle is %r -- the verdict does not cover this model; treated "
+            "as NOT deployable (fail closed).",
+            model_key, row.get("artifact_file"), loaded_artifact,
+        )
+        return (False, dsr, pbo)
+    return (deployable is True, dsr, pbo)
 
 
 # Hand-copied from strategy_engine.py::StrategyEngine.build_signal_row()'s
@@ -337,7 +356,10 @@ def bootstrap_meta_registry(
             uncertain.add(signal_id)
             continue
 
-        deployable, dsr, pbo = _is_deployable(f"meta_labeler_{signal_id}", registry_data)
+        deployable, dsr, pbo = _is_deployable(
+            f"meta_labeler_{signal_id}", registry_data,
+            getattr(labeler, "_loaded_artifact_file", None),
+        )
         if not deployable:
             logger.warning(
                 "bootstrap_meta_registry: meta-labeler for %r exists on disk "
@@ -388,7 +410,10 @@ def bootstrap_meta_registry(
                 uncertain.add(signal_id)
                 continue
 
-            deployable, dsr, pbo = _is_deployable(f"meta_labeler_backfill_{signal_id}", registry_data)
+            deployable, dsr, pbo = _is_deployable(
+                f"meta_labeler_backfill_{signal_id}", registry_data,
+                getattr(labeler, "_loaded_artifact_file", None),
+            )
             if not deployable:
                 logger.warning(
                     "bootstrap_meta_registry: backfill meta-labeler for %r exists on disk "

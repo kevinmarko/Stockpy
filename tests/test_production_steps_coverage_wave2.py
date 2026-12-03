@@ -2236,6 +2236,18 @@ class TestForecastingStep:
         funnel = ctx.context_extras["universe_funnel"]
         assert funnel["forecasted_count"] == 1 and funnel["skipped_missing_price_count"] == 1
 
+    def test_nan_price_row_is_skipped_like_a_zero_price(self):
+        """sw003: compile_dashboard now emits NaN (not 0) for a symbol with no
+        price. NaN is truthy, so the old ``not price`` guard would have
+        forecast it; it must be skipped exactly like a zero price."""
+        eng = _FakeForecastEngine()
+        rows = [{"Symbol": "AAPL", "Price": 100.0, "sector": "Technology"},
+                {"Symbol": "NOPX", "Price": float("nan"), "sector": "Technology"}]
+        ctx = self._ctx(eng, rows=rows, universe_funnel={})
+        ps.ForecastingStep().run(ctx)
+        assert [c[0] for c in eng.calls] == ["AAPL"]
+        assert pd.isna(ctx.dashboard_df.set_index("Symbol").loc["NOPX", "Forecast_30"])
+
     @pytest.mark.parametrize("gate", ["synthetic", "observe_pass"])
     def test_compute_only_cycles_do_not_persist(self, gate):
         eng = _FakeForecastEngine()

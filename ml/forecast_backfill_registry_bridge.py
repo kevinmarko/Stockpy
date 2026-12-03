@@ -388,20 +388,36 @@ def register_backfill_model(
 
         from ml.registry_io import update_model_metrics
 
-        update_model_metrics(
-            model_key=f"meta_labeler_backfill_{signal_id}",
-            trained_date=datetime.now(timezone.utc).strftime("%Y-%m-%d"),
-            cpcv_dsr=cpcv_result.get("cpcv_dsr"),
-            pbo=cpcv_result.get("pbo"),
-            n_train=n_train,
-            path=registry_path,
-            artifact_file=filename,
-            hyperparameters=hyperparameters,
-            train_window=train_window,
-            features=feature_names,
-            cpcv_mean_oos_sharpe=cpcv_result.get("mean_oos_sharpe"),
-            cpcv_mean_oos_max_dd=None,
-        )
+        try:
+            update_model_metrics(
+                model_key=f"meta_labeler_backfill_{signal_id}",
+                trained_date=datetime.now(timezone.utc).strftime("%Y-%m-%d"),
+                cpcv_dsr=cpcv_result.get("cpcv_dsr"),
+                pbo=cpcv_result.get("pbo"),
+                n_train=n_train,
+                path=registry_path,
+                artifact_file=filename,
+                hyperparameters=hyperparameters,
+                train_window=train_window,
+                features=feature_names,
+                cpcv_mean_oos_sharpe=cpcv_result.get("mean_oos_sharpe"),
+                cpcv_mean_oos_max_dd=None,
+            )
+        except Exception:
+            # sw074 (2026-11): the pickle was saved first, so a failed row
+            # update left an unvalidated newest pickle next to the previous
+            # run's deployable verdict. Remove it; meta_bootstrap also checks
+            # the row's artifact_file against the pickle it loads.
+            try:
+                filepath.unlink()
+            except OSError as unlink_exc:
+                logger.warning(
+                    "register_backfill_model: registry update failed and the new "
+                    "pickle %s could not be removed (%s); meta_bootstrap's "
+                    "artifact_file check still keeps it from registering.",
+                    filepath, unlink_exc,
+                )
+            raise
         return True, None
     except Exception as exc:
         logger.warning(
@@ -409,3 +425,4 @@ def register_backfill_model(
             signal_id, exc,
         )
         return False, str(exc)
+
