@@ -530,11 +530,14 @@ async def run_lab_sleeves(
                 if not (math.isfinite(equity) and equity > 0):
                     row["skip"] = "sleeve equity is not positive: no plan"
                     continue
-                if prelude_cut and (set(tgt["weights"]) | set(held)) - set(quotes):
+                unquoted = (set(tgt["weights"]) | set(held)) - set(quotes)
+                if prelude_cut and unquoted:
                     # The plan is write-once: a plan built from a partial quote set would freeze a
                     # degraded book. Nothing is quoted-and-guessed; the next cycle plans it whole.
-                    row["skip"] = ("step deadline reached during the quote prelude: no plan this cycle; "
-                                   "retries next cycle")
+                    # An unquoted name may also come from an earlier failed quote, so the text
+                    # states both facts rather than blaming the cut alone.
+                    row["skip"] = (f"step deadline reached during the quote prelude and {len(unquoted)} "
+                                   "target/held name(s) have no quote: no plan this cycle; retries next cycle")
                     prelude_skipped += 1
                     continue
                 target_qty, unfillable = plan_targets(tgt["weights"], quotes, equity)

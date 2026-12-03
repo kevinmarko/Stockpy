@@ -612,6 +612,7 @@ def test_prelude_stops_at_the_deadline_and_never_plans_or_orders_on_missing_quot
     assert len(rows[LOSERS]["orders"]) == 2
     # EW also needs CCC, DDD (never quoted): no plan, no orders, a skip reason, never a stale price.
     assert "quote prelude" in rows[EW]["skip"]
+    assert "2 target/held name(s) have no quote" in rows[EW]["skip"]
     assert "orders" not in rows[EW]
     assert not any("equal_weight" in str(f) for f in _plan_files(lab["out"]))
     assert rep.deferred == 2 and rep.ran
@@ -639,6 +640,38 @@ def test_prelude_cut_on_a_retry_defers_the_planned_orders_and_the_next_cycle_fin
     run(lab)
     assert held(lab["broker"], LOSERS) == {"AAA": 25.0, "BBB": 50.0}
     assert held(lab["broker"], EW) == {"AAA": 12.5, "BBB": 25.0, "CCC": 62.5, "DDD": 125.0}
+
+
+def test_prelude_cut_cycle_never_marks_a_planned_sleeve_done_and_a_later_cycle_does(lab):
+    """Regression pin (batch review 19, br005): a deadline-cut cycle defers every order, so the
+    sleeve's status file must not be done; it counts the attempt and the next ample cycle finishes."""
+    fill = FILL
+    # Cycle 1 (ample time, rate wait defers every order) writes the plans and leaves orders open.
+    clk = {"t": 0.0}
+    run(lab, pacer=_ClockJumpPacer(clk), clock=lambda: clk["t"], deadline_s=500.0)
+    assert len(_plan_files(lab["out"])) == 2
+    before = {sid: ls_mod.read_status(lab["out"], sid, fill) for sid in (LOSERS, EW)}
+    assert all(not st.get("done") for st in before.values())
+    # Cycle 2: cut mid-prelude; plans exist so each sleeve runs from its plan and defers.
+    clk2 = {"t": 0.0}
+    _tick_quotes(lab, clk2, 100.0)
+    rep = run(lab, clock=lambda: clk2["t"], deadline_s=50.0)
+    assert rep.deferred >= 1 and lab["broker"].orders == []
+    for sid in (LOSERS, EW):
+        st = ls_mod.read_status(lab["out"], sid, fill)
+        assert ls_mod.status_path(lab["out"], sid, fill).exists()
+        assert not st.get("done") and "done_at" not in st
+        assert st["attempts"] == before[sid]["attempts"] + 1
+    # Cycle 3 (fresh budget, real quotes) sends the orders; done is set only by a cycle that finds
+    # nothing left to send, so cycle 4 marks both sleeves done.
+    lab["broker"].get_live_quote_price = type(lab["broker"]).get_live_quote_price.__get__(lab["broker"])
+    run(lab)
+    assert held(lab["broker"], LOSERS) == {"AAA": 25.0, "BBB": 50.0}
+    for sid in (LOSERS, EW):
+        assert not ls_mod.read_status(lab["out"], sid, fill).get("done")
+    run(lab)
+    for sid in (LOSERS, EW):
+        assert ls_mod.read_status(lab["out"], sid, fill).get("done") is True
 
 
 def test_ample_budget_prelude_behaves_exactly_as_before(lab, tmp_path):
