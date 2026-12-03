@@ -465,8 +465,17 @@ async def run_lab_sleeves(
             need |= set(pos_by.get(sid, {}))
         quotes: Dict[str, float] = {}
         quote_fn = getattr(broker, "get_live_quote_price", None)
+        # The same deadline the order loop uses (same clock, same t0, same value), now also
+        # bounding the serial quote prelude: an FMP cooldown there must not use the whole step
+        # timeout with nothing ordered or recorded.
+        if deadline_s is None:
+            deadline_s = _DEADLINE_FRACTION * float(getattr(settings, "PIPELINE_STEP_TIMEOUT_SECONDS", 1800) or 1800)
+        prelude_cut = False
         for sym in sorted(need):
             if quote_fn is None:
+                break
+            if not preview and clock() - t0 > deadline_s:
+                prelude_cut = True
                 break
             try:
                 px = await quote_fn(sym)
@@ -498,13 +507,12 @@ async def run_lab_sleeves(
         om = OrderManager(broker, dry_run=False, risk_gate=PreTradeRiskGate(max_order_rate_per_min=rate),
                           risk_skip=sleeve_risk_skip_keeping_missing_macro(macro_dto))
         pacer = pacer if pacer is not None else RateWindowPacer(rate)
-        if deadline_s is None:
-            deadline_s = _DEADLINE_FRACTION * float(getattr(settings, "PIPELINE_STEP_TIMEOUT_SECONDS", 1800) or 1800)
         try:
             cash_now = float(getattr(account, "cash", float("nan")))
         except (TypeError, ValueError):
             cash_now = float("nan")
         halted = False
+        prelude_skipped = 0
 
         for sid, fill, tgt, plan in work:
             row = next(r for r in report.sleeves if r["strategy_id"] == sid)
@@ -521,6 +529,13 @@ async def run_lab_sleeves(
                     continue
                 if not (math.isfinite(equity) and equity > 0):
                     row["skip"] = "sleeve equity is not positive: no plan"
+                    continue
+                if prelude_cut and (set(tgt["weights"]) | set(held)) - set(quotes):
+                    # The plan is write-once: a plan built from a partial quote set would freeze a
+                    # degraded book. Nothing is quoted-and-guessed; the next cycle plans it whole.
+                    row["skip"] = ("step deadline reached during the quote prelude: no plan this cycle; "
+                                   "retries next cycle")
+                    prelude_skipped += 1
                     continue
                 target_qty, unfillable = plan_targets(tgt["weights"], quotes, equity)
                 if tgt["weights"] and not target_qty:
@@ -677,6 +692,11 @@ async def run_lab_sleeves(
                     lab_files.replace_atomic(status_path(output_dir, sid, fill), lab_files.to_json(status) + "\n")
             row["plan"] = {k: plan.get(k) for k in ("fill_day", "signal_day", "nav", "invested", "unfillable")}
             row["remaining"] = len(orders)
+        if prelude_cut:
+            logger.warning(
+                "lab sleeves: step deadline (%.0f s) reached during the quote prelude: %d of %d quotes fetched; "
+                "%d orders deferred, %d sleeves not planned; the next cycle retries",
+                deadline_s, len(quotes), len(need), report.deferred, prelude_skipped)
         report.ran = True
         if not preview and notify is not None and _may_persist():
             for key, title, msg in report.pushes:

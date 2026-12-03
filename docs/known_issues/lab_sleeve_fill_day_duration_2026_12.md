@@ -1,6 +1,6 @@
 # Lab fill-day duration: the order-rate cap, not the liquidity downloads (2026-12-02)
 
-**Status: liquidity downloads fixed in code (2026-12-03); the fill-day duration is a known, documented trade-off with an operator decision pending (option A below).**
+**Status: liquidity downloads fixed in code (2026-12-03); the quote-prelude open risk fixed (2026-12-03); the fill-day duration is a known, documented trade-off with an operator decision pending (option A below).**
 Paper only. No lab method, target or fill rule changed.
 
 ## What was seen (live Mac, 2026-12-02, daemon on dc4d834f)
@@ -68,8 +68,15 @@ trade first). The deferral lag is recorded for the fidelity read, and it falls o
   plan's quotes), not what is bought.
 - **B:** bounded-concurrency quote prelude, saving at most about 85 s.
 - **C:** a per-step timeout for `lab_sleeves`: not needed, the in-step deadline already bounds the step at 1440 s.
-- **Open risk:** the quote prelude has no deadline check. An FMP cooldown or outage during ~500 serial quotes could use the
-  whole 1800 s and time the step out with nothing ordered (fail-safe, but silent).
+- **Open risk (closed 2026-12-03):** the quote prelude had no deadline check. An FMP cooldown or outage during ~500 serial
+  quotes could use the whole 1800 s and time the step out with nothing ordered (fail-safe, but silent). **Fixed:**
+  `run_lab_sleeves` now checks the same deadline (same clock, `t0` and `0.8 x PIPELINE_STEP_TIMEOUT_SECONDS` value, not in
+  a preview) before each prelude quote and stops fetching when it has passed. A sleeve with a frozen plan, or whose every
+  name was quoted, goes through the unchanged order loop, which records each order `deferred: step deadline`. A sleeve with
+  no plan and a name left unquoted gets no plan (the plan is write-once, so a partial-quote plan would freeze a degraded
+  book) and a `skip` reason; the next hourly cycle plans it whole. No quote is ever invented, and one WARNING gives quotes
+  fetched / needed, orders deferred and sleeves not planned. Options A and B above are unchanged. Test:
+  `tests/test_lab_sleeves.py::test_prelude_stops_at_the_deadline_and_never_plans_or_orders_on_missing_quotes`.
 
 ## Disclosed difference in the liquidity inputs
 
@@ -79,4 +86,4 @@ store's weekly audit and refetch already guard the adjustment epoch. A store ans
 `vendor_truncated` symbols, for any `FMP_BARS_ADJUSTMENT` other than `dividend-adjusted`, and when its last bar is more than
 5 calendar days before the window end (the `price_bars` rule).
 
-Tests: `tests/test_paper_liquidity_eod_store.py`, `tests/test_fmp_client_eod_gap_logging.py`.
+Tests: `tests/test_paper_liquidity_eod_store.py`, `tests/test_fmp_client_eod_gap_logging.py`, `tests/test_lab_sleeves.py` (prelude deadline).

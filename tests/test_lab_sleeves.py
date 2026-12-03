@@ -575,6 +575,92 @@ def test_deadline_passed_during_rate_wait_defers_the_order(lab):
 
 
 # ---------------------------------------------------------------------------
+# The quote prelude honors the step deadline (2026-12-03, docs/known_issues/
+# lab_sleeve_fill_day_duration_2026_12.md "Open risk")
+# ---------------------------------------------------------------------------
+def _tick_quotes(lab, clk, step):
+    """Each live-quote fetch advances the fake clock by ``step``; returns the fetch log."""
+    broker = lab["broker"]
+    calls = []
+    orig = broker.get_live_quote_price
+
+    async def slow(sym):
+        calls.append(sym)
+        clk["t"] += step
+        return await orig(sym)
+
+    broker.get_live_quote_price = slow
+    return calls
+
+
+def _plan_files(out):
+    d = out / "lab_sleeves" / "plans"
+    return sorted(f for f in d.rglob("*.json") if not f.name.endswith(".status.json")) if d.exists() else []
+
+
+def test_prelude_stops_at_the_deadline_and_never_plans_or_orders_on_missing_quotes(lab, caplog):
+    clk = {"t": 0.0}
+    calls = _tick_quotes(lab, clk, 100.0)
+    with caplog.at_level("WARNING", logger=ls_mod.logger.name):
+        rep = run(lab, clock=lambda: clk["t"], deadline_s=150.0)
+    # AAA (t 0 -> 100), BBB (100 -> 200), then 200 > 150: CCC and DDD are never fetched.
+    assert calls == ["AAA", "BBB"]
+    assert lab["broker"].orders == []                      # nothing placed
+    rows = {r["strategy_id"]: r for r in rep.sleeves}
+    # LOSERS needs AAA, BBB only: planned, every order deferred by the existing rule.
+    assert {o["status"] for o in rows[LOSERS]["orders"]} == {"deferred: step deadline"}
+    assert len(rows[LOSERS]["orders"]) == 2
+    # EW also needs CCC, DDD (never quoted): no plan, no orders, a skip reason, never a stale price.
+    assert "quote prelude" in rows[EW]["skip"]
+    assert "orders" not in rows[EW]
+    assert not any("equal_weight" in str(f) for f in _plan_files(lab["out"]))
+    assert rep.deferred == 2 and rep.ran
+    warns = [r.getMessage() for r in caplog.records if r.levelname == "WARNING" and "quote prelude" in r.getMessage()]
+    assert len(warns) == 1
+    assert "2 of 4 quotes fetched" in warns[0] and "2 orders deferred" in warns[0] and "1 sleeves not planned" in warns[0]
+
+
+def test_prelude_cut_on_a_retry_defers_the_planned_orders_and_the_next_cycle_finishes(lab):
+    # Cycle 1 with ample time plans both sleeves but the rate wait defers every order.
+    clk = {"t": 0.0}
+    run(lab, pacer=_ClockJumpPacer(clk), clock=lambda: clk["t"], deadline_s=500.0)
+    assert lab["broker"].orders == []
+    assert len(_plan_files(lab["out"])) == 2
+    # Cycle 2: the prelude is cut after its first quote; plans exist, so orders come from them and defer.
+    clk2 = {"t": 0.0}
+    calls = _tick_quotes(lab, clk2, 100.0)
+    rep = run(lab, clock=lambda: clk2["t"], deadline_s=50.0)
+    assert calls == ["AAA"]
+    assert lab["broker"].orders == []
+    statuses = {o["status"] for s in rep.sleeves for o in s.get("orders", [])}
+    assert statuses == {"deferred: step deadline"}
+    # Cycle 3 (fresh budget) completes the books exactly as a first run would.
+    lab["broker"].get_live_quote_price = type(lab["broker"]).get_live_quote_price.__get__(lab["broker"])
+    run(lab)
+    assert held(lab["broker"], LOSERS) == {"AAA": 25.0, "BBB": 50.0}
+    assert held(lab["broker"], EW) == {"AAA": 12.5, "BBB": 25.0, "CCC": 62.5, "DDD": 125.0}
+
+
+def test_ample_budget_prelude_behaves_exactly_as_before(lab, tmp_path):
+    clk = {"t": 0.0}
+    calls = _tick_quotes(lab, clk, 1.0)
+    rep = run(lab, clock=lambda: clk["t"], deadline_s=1440.0)
+    assert calls == ["AAA", "BBB", "CCC", "DDD"]
+    assert rep.deferred == 0
+    assert held(lab["broker"], LOSERS) == {"AAA": 25.0, "BBB": 50.0}
+    assert held(lab["broker"], EW) == {"AAA": 12.5, "BBB": 25.0, "CCC": 62.5, "DDD": 125.0}
+    assert len(_plan_files(lab["out"])) == 2
+
+
+def test_preview_prelude_ignores_the_step_deadline(lab):
+    clk = {"t": 0.0}
+    calls = _tick_quotes(lab, clk, 100.0)
+    rep = run(lab, clock=lambda: clk["t"], deadline_s=50.0, preview=True)
+    assert calls == ["AAA", "BBB", "CCC", "DDD"]
+    assert lab["broker"].orders == [] and rep.ran
+
+
+# ---------------------------------------------------------------------------
 # Unpriced marks on the lab ledger (execution/unpriced_marks.py, 2026-11-30)
 # ---------------------------------------------------------------------------
 
