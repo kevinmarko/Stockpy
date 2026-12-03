@@ -153,6 +153,9 @@ RESETTABLE: Tuple[ProcessCache, ...] = (
     # br009: the day's FMP splits-calendar rows and the 15-minute failure memo: a test's fake
     # calendar (or its refused fetch) must not answer, or suppress the fetch of, a later test.
     ProcessCache("data.split_calendar", "_STATE", "container", None),
+    # br004: (symbol, ex-date) disagreements already warned about; a test's warning must not
+    # downgrade a later test's first-time WARNING to DEBUG.
+    ProcessCache("execution.paper_corporate_actions", "_WARNED_DISAGREEMENTS", "container", None),
     ProcessCache("data.fmp_feeds_company", "_EARNINGS_MEMO", "container", None),
     ProcessCache("data.fmp_feeds_company", "_EARNINGS_MEMO_KEY_LOCKS", "container", None),
 )

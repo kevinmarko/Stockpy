@@ -1814,6 +1814,19 @@ class TestSplitCalendarGate:
         _, calls2 = self._run(store, now=self.THU, rows=[row], splits=[])
         assert calls2 == [sym]                                           # still unapplied: triggers again
 
+    # br004
+    def test_same_disagreement_warns_once_but_is_reported_every_run(self, caplog):
+        sym = self._sym((2, 3, 4))
+        store = self._lab([sym])
+        row = self._row(sym)
+        with caplog.at_level("DEBUG"):
+            rep1, _ = self._run(store, rows=[row], splits=[])
+            rep2, _ = self._run(store, now=self.THU, rows=[row], splits=[])
+        warns = [r for r in caplog.records
+                 if r.levelname == "WARNING" and "split calendar lists" in r.getMessage()]
+        assert len(warns) == 1
+        assert len(rep1.calendar_disagreements) == 1 and len(rep2.calendar_disagreements) == 1
+
     # 10
     def test_dotted_held_symbol_matches_the_dashed_calendar_row(self):
         assert self._phase("BRK.B") != 2

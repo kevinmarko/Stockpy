@@ -78,6 +78,16 @@ def _disk_path() -> Path:
     return Path(_fund_disk_dir()).parent / "fmp_splits_calendar.json"
 
 
+def canonical_symbol(symbol: Any) -> str:
+    """Spelling-independent symbol key for calendar matching: upper case, with
+    ``.``, ``/`` and spaces turned into ``-`` (BRK.B == BRK-B). The one helper for
+    this module and ``execution/paper_corporate_actions.py``."""
+    out = str(symbol or "").upper().strip()
+    for ch in (".", "/", " "):
+        out = out.replace(ch, "-")
+    return out
+
+
 def _num(value: Any) -> Optional[float]:
     if isinstance(value, bool):
         return None
@@ -97,18 +107,26 @@ def parse_rows(payload: Any) -> Optional[List[Dict[str, Any]]]:
     if not isinstance(payload, list) or len(payload) >= _ROW_CAP_SUSPECT:
         return None
     out: List[Dict[str, Any]] = []
+    dropped = 0
     for row in payload:
         if not isinstance(row, dict):
+            dropped += 1
             continue
         sym = str(row.get("symbol") or "").upper().strip()
         try:
             ex = date.fromisoformat(str(row.get("date")).strip()[:10]).isoformat()
         except ValueError:
+            dropped += 1
             continue
         num, den = _num(row.get("numerator")), _num(row.get("denominator"))
         if not sym or num is None or den is None:
+            dropped += 1
             continue
         out.append({"symbol": sym, "date": ex, "ratio": num / den})
+    if dropped:
+        logger.warning(
+            "splits-calendar: %d row(s) dropped (no symbol / date / positive ratio); "
+            "those symbols rely on the weekly full check", dropped)
     return out
 
 
@@ -169,7 +187,13 @@ def _day_rows(today: date, start: date, allow_fetch: bool) -> Optional[List[Dict
     rows = _mem_rows(today, start)
     if rows is not None:
         return rows
-    with _LOCK:
+    if allow_fetch:
+        _LOCK.acquire()
+    elif not _LOCK.acquire(blocking=False):
+        # A live-path thread is fetching (it holds the lock across the HTTP call). A
+        # no-fetch reader must not wait on it: unknown, which callers treat strictly.
+        return None
+    try:
         rows = _mem_rows(today, start)
         if rows is not None:
             return rows
@@ -201,6 +225,8 @@ def _day_rows(today: date, start: date, allow_fetch: bool) -> Optional[List[Dict
         _STATE["mem"] = {"et_date": today.isoformat(), "from": start.isoformat(), "rows": rows}
         _write_disk(today, start, rows)
         return rows
+    finally:
+        _LOCK.release()
 
 
 def splits_between(symbol: str, start: date, end: date, *, allow_fetch: bool) -> Optional[List[date]]:
@@ -216,10 +242,10 @@ def splits_between(symbol: str, start: date, end: date, *, allow_fetch: bool) ->
         rows = _day_rows(end, window_from, allow_fetch)
         if rows is None:
             return None
-        sym = str(symbol).upper().strip()
+        sym = canonical_symbol(symbol)
         out = set()
         for r in rows:
-            if r["symbol"].upper() != sym or abs(r["ratio"] - 1.0) < 1e-9:
+            if canonical_symbol(r["symbol"]) != sym or abs(r["ratio"] - 1.0) < 1e-9:
                 continue
             ex = date.fromisoformat(r["date"])
             if start <= ex <= end:

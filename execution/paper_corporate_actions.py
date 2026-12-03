@@ -49,17 +49,26 @@ from __future__ import annotations
 
 import logging
 import math
+import threading
 import zlib
 from dataclasses import asdict, dataclass, field
 from datetime import date, datetime, timezone
 from typing import Any, Callable, Dict, List, Optional, Tuple
 from zoneinfo import ZoneInfo
 
+from data.split_calendar import canonical_symbol as _calendar_canonical_symbol
+
 logger = logging.getLogger(__name__)
 
 _ET = ZoneInfo("America/New_York")
 
 Fetcher = Callable[[str], Any]
+
+#: (canonical symbol, ex-date) calendar/``/splits`` disagreements already logged at WARNING this
+#: process: a row ``/splits`` never lists (a stock-dividend row) stays in the calendar window for
+#: days, so later sessions log it at DEBUG. The per-run report still carries every one.
+_WARNED_DISAGREEMENTS: set = set()
+_WARNED_LOCK = threading.Lock()
 
 #: Above this many requested rows a ``limit`` buys nothing (a monthly payer's
 #: full history is about 100 rows); the full history is asked for instead.
@@ -315,13 +324,7 @@ class FetchMemo:
     dividends.supports_limit = True  # type: ignore[attr-defined]
 
 
-def canonical_symbol(symbol: Any) -> str:
-    """Spelling-independent symbol key for calendar matching: upper case, with
-    ``.``, ``/`` and spaces turned into ``-`` (BRK.B == BRK-B)."""
-    out = str(symbol or "").upper().strip()
-    for ch in (".", "/", " "):
-        out = out.replace(ch, "-")
-    return out
+canonical_symbol = _calendar_canonical_symbol  # one shared helper (data/split_calendar.py)
 
 
 class SplitCalendarView:
@@ -634,7 +637,12 @@ def _process_symbol(store: Any, sym: str, anchor: datetime, today: str, is_held:
             if ex not in listed:
                 note = f"{sym} {ex} (calendar ratio {ratio:g})"
                 report.calendar_disagreements.append(note)
-                logger.warning(
+                key = (canonical_symbol(sym), ex)
+                with _WARNED_LOCK:
+                    first = key not in _WARNED_DISAGREEMENTS
+                    _WARNED_DISAGREEMENTS.add(key)
+                logger.log(
+                    logging.WARNING if first else logging.DEBUG,
                     "Paper corporate actions: the split calendar lists %s but /splits does not; "
                     "nothing applied (a split is only applied from /splits).", note)
         if not _apply_splits_for_symbol(store, sym, anchor, today, events, may_persist, report):
