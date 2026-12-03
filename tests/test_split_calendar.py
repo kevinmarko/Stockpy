@@ -152,3 +152,24 @@ def test_splits_calendar_client_path_and_params(monkeypatch):
     monkeypatch.setattr(fmp_client, "_fmp_get", lambda path, params=None, **kw: seen.update(p=path, q=params) or [])
     assert fmp_client.splits_calendar("2026-11-26", "2026-12-03") == []
     assert seen == {"p": "splits-calendar", "q": {"from": "2026-11-26", "to": "2026-12-03"}}
+
+
+def test_day_rows_known_unknown_and_no_fetch(fake):
+    """``day_rows`` is the lab split gate's view: the same single fetch as ``splits_between``."""
+    assert sc.day_rows(TODAY, allow_fetch=False) is None          # nothing held, no fetch allowed
+    assert fake["calls"] == []
+    fake["payload"] = [_row("CBSH", "2026-12-01", 21, 20, "stock-dividend")]
+    start, rows = sc.day_rows(TODAY)
+    assert start == sc.window_start(TODAY)
+    assert rows == [{"symbol": "CBSH", "date": "2026-12-01", "ratio": pytest.approx(1.05)}]
+    assert sc.splits_between("CBSH", date(2026, 11, 30), TODAY, allow_fetch=True) == [date(2026, 12, 1)]
+    assert sc.day_rows(TODAY, allow_fetch=False) is not None      # served from memory
+    assert len(fake["calls"]) == 1                                # one shared request for both consumers
+
+
+def test_day_rows_unknown_when_the_fetch_fails(fake):
+    fake["payload"] = RuntimeError("down")
+    assert sc.day_rows(TODAY) is None
+    fake["payload"] = {"not": "a list"}
+    sc.reset_cache()
+    assert sc.day_rows(TODAY) is None

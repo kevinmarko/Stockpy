@@ -25,6 +25,18 @@ Source
     inferred from a price move. FMP unavailable -> nothing applied, a WARNING,
     retried next cycle (CONSTRAINT #4/#6).
 
+Split calendar gate (paper-LAB ledger only, 2026-12-03)
+    The lab ledger watches ~500 names, so its once-per-session per-symbol
+    ``/splits`` calls dominated the FMP ledger. For a lab symbol whose
+    ``"split"`` marker is missing today the runner may instead use the day's
+    ``/splits-calendar`` (``data/split_calendar.py``, already fetched once per
+    ET day) as a NEGATIVE filter: it skips the symbol's call when the calendar
+    is known, the symbol was fully checked within the calendar window with an
+    anchor no later than today's, the calendar lists no unapplied split for it
+    and it is not its weekly full-check day (``_SplitCalendarGate``). A split is
+    never applied from a calendar row, and any unknown means the full per-symbol
+    check below. Main and sleeves ledgers never use the gate.
+
 Which symbols
     Open non-option paper positions (every strategy_id: main_pipeline and all
     sleeves share the account) and open rule-shadow legs. An action whose
@@ -37,6 +49,7 @@ from __future__ import annotations
 
 import logging
 import math
+import zlib
 from dataclasses import asdict, dataclass, field
 from datetime import date, datetime, timezone
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -92,6 +105,11 @@ class CorporateActionsReport:
     attention: Optional[List[Dict[str, Any]]] = field(default_factory=list)
     #: Items this cycle newly found (alerted once).
     new_attention: List[str] = field(default_factory=list)
+    #: Lab split calendar gate: symbols whose per-symbol /splits call was skipped.
+    split_calendar_skipped: List[str] = field(default_factory=list)
+    #: Lab split calendar gate: a calendar row triggered a full check and /splits did
+    #: not list it ("SYM ex-date"): nothing applied, marker written.
+    calendar_disagreements: List[str] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -214,6 +232,33 @@ class FetchMemo:
         self._div_memo: Dict[str, Tuple[Any, Optional[int], bool]] = {}
         self._lock = threading.Lock()
         self.calls: Dict[str, int] = {"split": 0, "dividend": 0}
+        self._calendar: Dict[str, Any] = {}
+
+    def holds_splits(self, symbol: str) -> bool:
+        """Whether this memo already holds the symbol's ``/splits`` answer (a
+        success or a memoised failure): asking for it again costs no call."""
+        with self._lock:
+            return ("split", str(symbol).upper()) in self._memo
+
+    def split_calendar(self, today: date) -> Optional["SplitCalendarView"]:
+        """The day's ``/splits-calendar`` as a :class:`SplitCalendarView`, or None
+        when unknown (memoised for this memo's cycle; the fetch itself is the
+        single shared one in ``data/split_calendar.py``). Never raises."""
+        with self._lock:
+            if today in self._calendar:
+                return self._calendar[today]
+        view: Optional[SplitCalendarView] = None
+        try:
+            from data import split_calendar as _sc
+
+            got = _sc.day_rows(today, allow_fetch=True)
+            if got is not None:
+                view = SplitCalendarView(got[0], got[1])
+        except Exception as exc:  # noqa: BLE001 -- unknown means the full per-symbol path
+            logger.warning("Paper corporate actions: split calendar unavailable (%s)", exc)
+        with self._lock:
+            self._calendar[today] = view
+        return view
 
     def _get(self, kind: str, symbol: str) -> Any:
         key = (kind, str(symbol).upper())
@@ -268,6 +313,87 @@ class FetchMemo:
             return value
 
     dividends.supports_limit = True  # type: ignore[attr-defined]
+
+
+def canonical_symbol(symbol: Any) -> str:
+    """Spelling-independent symbol key for calendar matching: upper case, with
+    ``.``, ``/`` and spaces turned into ``-`` (BRK.B == BRK-B)."""
+    out = str(symbol or "").upper().strip()
+    for ch in (".", "/", " "):
+        out = out.replace(ch, "-")
+    return out
+
+
+class SplitCalendarView:
+    """The day's split calendar indexed by canonical symbol: the window it
+    covers and, per symbol, its ``(ex_date ISO, ratio)`` rows."""
+
+    def __init__(self, window_start: date, rows: List[Dict[str, Any]]) -> None:
+        self.window_start = window_start
+        self.by_symbol: Dict[str, List[Tuple[str, float]]] = {}
+        for r in rows:
+            try:
+                self.by_symbol.setdefault(canonical_symbol(r["symbol"]), []).append(
+                    (str(r["date"])[:10], float(r["ratio"])))
+            except (KeyError, TypeError, ValueError):
+                continue  # an unreadable row is just not a trigger; the weekly full check covers it
+
+    def rows_for(self, symbol: str) -> List[Tuple[str, float]]:
+        return self.by_symbol.get(canonical_symbol(symbol), [])
+
+
+#: Weekly full-check cycle length for the lab split gate: five ET weekdays (Mon-Fri), so each
+#: symbol is fully checked on one fixed weekday whatever the gate says (a fixed algorithm
+#: constant: it bounds how long a split FMP lists late can wait).
+_PHASE_DAYS = 5
+
+
+def _phase_day(symbol: str) -> int:
+    return zlib.crc32(canonical_symbol(symbol).encode()) % _PHASE_DAYS
+
+
+class _SplitCalendarGate:
+    """Decides, for a lab symbol with no split marker today, whether the
+    per-symbol ``/splits`` call can be skipped (see the module docstring).
+    ``decide`` returns ``(True, trigger_rows)`` for a full check (the rows are
+    the calendar splits that triggered it, possibly empty) and ``(False, [])``
+    for the calendar path. It only ever skips a call, never applies anything."""
+
+    def __init__(self, store: Any, view: SplitCalendarView, today: str,
+                 anchors: Dict[str, datetime], memo_holds: Optional[Callable[[str], bool]]) -> None:
+        self.store, self.view, self.today, self.memo_holds = store, view, today, memo_holds
+        self.today_d = date.fromisoformat(today)
+        self.records = store.split_full_checks(list(anchors))
+        self.weekday = self.today_d.weekday()
+
+    def decide(self, sym: str, anchor: datetime) -> Tuple[bool, List[Tuple[str, float]]]:
+        rec = self.records.get(sym.upper())
+        if rec is None:
+            return True, []                       # 2: never fully checked here
+        last_day, last_anchor = rec
+        try:
+            if anchor < last_anchor:
+                return True, []                   # 3: the anchor moved earlier
+            if date.fromisoformat(str(last_day)[:10]) < self.view.window_start:
+                return True, []                   # 4: the last full check is older than the calendar window
+        except (TypeError, ValueError):
+            return True, []
+        if self.memo_holds is not None and self.memo_holds(sym):
+            return True, []                       # 7: free, another ledger already fetched it
+        triggers: List[Tuple[str, float]] = []
+        for ex, ratio in self.view.rows_for(sym):
+            if abs(ratio - 1.0) < 1e-9:
+                continue
+            if self.store.ex_date_start_utc(ex) <= anchor:
+                continue
+            if self.store.corporate_action_applied(sym, ex, "split"):
+                continue
+            triggers.append((ex, ratio))          # 5: a calendar split not applied here
+        if triggers:
+            return True, triggers
+        if self.weekday < 5 and self.weekday == _phase_day(sym):
+            return True, []                       # 6: this symbol's weekly full-check day
+        return False, []
 
 
 def _fetch(fetcher: Fetcher, symbol: str) -> Tuple[Any, Optional[str]]:
@@ -393,11 +519,19 @@ def run_paper_corporate_actions(
     may_persist: Callable[[], bool] = lambda: True,
     fetch_splits: Optional[Fetcher] = None,
     fetch_dividends: Optional[Fetcher] = None,
+    split_calendar: Optional[Callable[[date], Optional[SplitCalendarView]]] = None,
+    memo_holds_splits: Optional[Callable[[str], bool]] = None,
 ) -> CorporateActionsReport:
     """Fetch and apply due corporate actions for every symbol the paper
     ledger holds. ``may_persist`` is checked before every write (the cycle's
     ``should_persist``). Never raises for a per-symbol problem; a database
-    error reading the watchlist propagates to the step, which logs it."""
+    error reading the watchlist propagates to the step, which logs it.
+
+    ``split_calendar`` (``today -> SplitCalendarView | None``) turns on the
+    split calendar gate, and only for the paper-LAB ledger (``store.ledger``):
+    a main or sleeves store ignores it, as does ``None`` (today's behavior) and
+    ``PAPER_CA_SPLIT_CALENDAR_ENABLED=False``. ``memo_holds_splits`` says
+    whether the cycle's memo already holds a symbol's ``/splits`` answer."""
     fetch_splits = fetch_splits or _default_fetch_splits
     fetch_dividends = fetch_dividends or _default_fetch_dividends
     report = CorporateActionsReport(session_date=et_session_date(now))
@@ -427,14 +561,29 @@ def run_paper_corporate_actions(
     held = store.corporate_action_ledger_symbols()
     fetched: Dict[str, List[str]] = {"split": [], "dividend": []}
     stopped = False
+    gate = _build_gate(store, split_calendar, memo_holds_splits, today, anchors)
     for sym in sorted(anchors):
         # One symbol's failure (a "database is locked", a bad row) never skips
         # the rest (CONSTRAINT #6): it is recorded and retried next cycle,
         # since its check marker is only written after its work succeeded.
         try:
+            splits_done = sym in checked_splits
+            triggers: List[Tuple[str, float]] = []
+            if gate is not None and not splits_done:
+                full, triggers = gate.decide(sym, anchors[sym])
+                if not full:
+                    # Calendar path: no FMP call. The marker means what it always did
+                    # ("nothing unapplied is known for this symbol today"); dividends go on.
+                    if not may_persist():
+                        stopped = True
+                        break
+                    store.mark_corporate_action_checked([sym], today, "split")
+                    report.split_calendar_skipped.append(sym)
+                    splits_done = True
             stopped = not _process_symbol(
-                store, sym, anchors[sym], today, sym in held, sym in checked_splits,
-                sym in checked_divs, fetch_splits, fetch_dividends, may_persist, report, fetched)
+                store, sym, anchors[sym], today, sym in held, splits_done,
+                sym in checked_divs, fetch_splits, fetch_dividends, may_persist, report, fetched,
+                triggers=triggers, track_full_check=gate is not None)
         except Exception as exc:  # noqa: BLE001
             report.fetch_failed[f"error:{sym}"] = f"{type(exc).__name__}: {exc}"[:200]
             logger.error("Paper corporate actions: %s failed (%s); retried next cycle.", sym, exc)
@@ -463,9 +612,14 @@ def run_paper_corporate_actions(
 def _process_symbol(store: Any, sym: str, anchor: datetime, today: str, is_held: bool,
                     splits_checked: bool, divs_checked: bool, fetch_splits: Fetcher,
                     fetch_dividends: Fetcher, may_persist: Callable[[], bool],
-                    report: CorporateActionsReport, fetched: Dict[str, List[str]]) -> bool:
+                    report: CorporateActionsReport, fetched: Dict[str, List[str]],
+                    triggers: Optional[List[Tuple[str, float]]] = None,
+                    track_full_check: bool = False) -> bool:
     """Splits then dividends for one symbol. False = the cycle stopped
-    persisting (the caller stops)."""
+    persisting (the caller stops). ``triggers`` are calendar splits that
+    caused this full check (lab gate): one ``/splits`` does not list is reported
+    as a disagreement and applied never. ``track_full_check`` records the
+    successful full check for the gate."""
     # 1. Splits first: a dividend's eligible qty is walked back through them.
     if not splits_checked:
         payload, err = _fetch(fetch_splits, sym)
@@ -475,12 +629,25 @@ def _process_symbol(store: Any, sym: str, anchor: datetime, today: str, is_held:
         if err is not None or events is None:
             report.fetch_failed[f"split:{sym}"] = err or "unknown"
             return True  # no dividends either until the split history is known
+        listed = {e.ex_date for e in events}
+        for ex, ratio in triggers or []:
+            if ex not in listed:
+                note = f"{sym} {ex} (calendar ratio {ratio:g})"
+                report.calendar_disagreements.append(note)
+                logger.warning(
+                    "Paper corporate actions: the split calendar lists %s but /splits does not; "
+                    "nothing applied (a split is only applied from /splits).", note)
         if not _apply_splits_for_symbol(store, sym, anchor, today, events, may_persist, report):
             return False
         if not may_persist():
             return False
         store.mark_corporate_action_checked([sym], today, "split")
         fetched["split"].append(sym)
+        if track_full_check:
+            try:
+                store.mark_split_full_check(sym, today, anchor)
+            except Exception as exc:  # noqa: BLE001 -- no record = a full check next time
+                logger.warning("Paper corporate actions: full-check record for %s not written (%s)", sym, exc)
     # 2. Dividends.
     if is_held and not divs_checked:
         payload, err = _fetch_dividends_covering(store, fetch_dividends, sym, anchor, today)
@@ -497,6 +664,30 @@ def _process_symbol(store: Any, sym: str, anchor: datetime, today: str, is_held:
         store.mark_corporate_action_checked([sym], today, "dividend")
         fetched["dividend"].append(sym)
     return True
+
+
+def _build_gate(store: Any, split_calendar: Optional[Callable[[date], Optional[SplitCalendarView]]],
+                memo_holds: Optional[Callable[[str], bool]], today: str,
+                anchors: Dict[str, datetime]) -> Optional[_SplitCalendarGate]:
+    """The split calendar gate, or None (the full per-symbol path for every
+    symbol): not the lab ledger, no calendar provider, the setting off, the
+    calendar unknown today, or anything failing while building it."""
+    from data.paper_account_store import LEDGER_LAB
+    from settings import settings
+
+    if split_calendar is None or getattr(store, "ledger", None) != LEDGER_LAB:
+        return None
+    if not getattr(settings, "PAPER_CA_SPLIT_CALENDAR_ENABLED", True):
+        return None
+    try:
+        view = split_calendar(date.fromisoformat(today))
+        if view is None:
+            return None
+        return _SplitCalendarGate(store, view, today, anchors, memo_holds)
+    except Exception as exc:  # noqa: BLE001 -- CONSTRAINT #6: fail closed to the per-symbol path
+        logger.warning("Paper corporate actions: split calendar gate unavailable (%s); "
+                       "checking every symbol", exc)
+        return None
 
 
 def _finish_report(store: Any, report: CorporateActionsReport, may_persist: Callable[[], bool]) -> None:

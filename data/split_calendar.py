@@ -12,6 +12,11 @@ fetch was refused or failed, the plan does not include the endpoint, the answer
 was not a list or looks truncated, or the asked-for start is before the window).
 Callers treat unknown conservatively (``split_basis``).
 
+Second consumer (2026-12-03): the paper-lab ledger's corporate-actions split gate
+(``execution/paper_corporate_actions.py``) reads the same day's rows through
+``day_rows`` to skip per-symbol ``/splits`` calls that cannot find anything new.
+It never applies a split from a calendar row.
+
 Data layer: no ``execution/`` import. Single-flight (one lock), a 15-minute
 failure memo so a down endpoint is not retried per symbol, and the plan latch of
 ``data/fmp_client.py`` (an out-of-plan 403 latches the path for the process).
@@ -27,7 +32,7 @@ import threading
 import time
 from datetime import date, timedelta
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -222,6 +227,22 @@ def splits_between(symbol: str, start: date, end: date, *, allow_fetch: bool) ->
         return sorted(out)
     except Exception as exc:  # noqa: BLE001 - unknown, never a crash
         logger.debug("splits_between(%s) failed: %s", symbol, exc)
+        return None
+
+
+def day_rows(today: date, *, allow_fetch: bool = True) -> Optional[Tuple[date, List[Dict[str, Any]]]]:
+    """``(window_start, rows)`` of the day's calendar (rows ``{"symbol", "date"
+    (ISO), "ratio"}``), or None = unknown. The same cache, failure memo and
+    single fetch as :func:`splits_between` (a second consumer, the paper-lab
+    ledger's split gate in ``execution/paper_corporate_actions.py``, never
+    causes a second vendor call). ``allow_fetch=False`` reads only memory or
+    disk. Never raises."""
+    try:
+        start = window_start(today)
+        rows = _day_rows(today, start, allow_fetch)
+        return None if rows is None else (start, rows)
+    except Exception as exc:  # noqa: BLE001 - unknown, never a crash
+        logger.debug("day_rows(%s) failed: %s", today, exc)
         return None
 
 

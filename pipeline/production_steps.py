@@ -5775,6 +5775,15 @@ class PaperCorporateActionsStep(PipelineStep):
         return {"fetch_splits": memo.splits, "fetch_dividends": memo.dividends}
 
     @staticmethod
+    def _calendar_kwargs(fn: Any, memo: Any) -> Dict[str, Any]:
+        """The split calendar gate's inputs (lab ledger only), for a runner that
+        names them and a memo that can serve them."""
+        if memo is None or not (_accepts_kwarg(fn, "split_calendar")
+                                and _accepts_kwarg(fn, "memo_holds_splits")):
+            return {}
+        return {"split_calendar": memo.split_calendar, "memo_holds_splits": memo.holds_splits}
+
+    @staticmethod
     def _run_lab(ctx: RunContext, memo: Any = None) -> Any:
         """The lab ledger's corporate actions, or None when it is disabled, not
         created yet (never created here), or the run failed (logged)."""
@@ -5789,9 +5798,12 @@ class PaperCorporateActionsStep(PipelineStep):
             if store is None:
                 return None
             try:
+                # Only the lab ledger gets the split calendar gate (it has the lab marks'
+                # price-evidence backstop); main and sleeves keep the daily per-symbol check.
                 return run_paper_corporate_actions(
                     store, may_persist=lambda: should_persist(ctx),
-                    **PaperCorporateActionsStep._memo_kwargs(run_paper_corporate_actions, memo))
+                    **PaperCorporateActionsStep._memo_kwargs(run_paper_corporate_actions, memo),
+                    **PaperCorporateActionsStep._calendar_kwargs(run_paper_corporate_actions, memo))
             finally:
                 store.release()
         except Exception as exc:  # noqa: BLE001 -- CONSTRAINT #6

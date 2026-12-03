@@ -1671,3 +1671,43 @@ def test_closed_trades_for_strategies_raises_on_a_database_error(store, monkeypa
     monkeypatch.setattr(store, "Session", boom)
     with pytest.raises(Exception):
         store.closed_trades_for_strategies(["module/aroon_trend"])
+
+
+class TestSplitFullCheckRecords:
+    """``paper_corporate_action_full_checks``: the lab split gate's last-full-check record."""
+
+    def _store(self, tmp_path, **kw):
+        return PaperAccountStore(db_url=f"sqlite:///{tmp_path / 'fc.db'}", **kw)
+
+    def test_upsert_and_read_back(self, tmp_path):
+        from datetime import datetime
+
+        st = self._store(tmp_path)
+        assert st.split_full_checks(["x"]) == {}
+        a1, a2 = datetime(2026, 11, 20, 15), datetime(2026, 11, 10, 15)
+        st.mark_split_full_check("x", "2026-12-01", a1)
+        assert st.split_full_checks(["X", "Y"]) == {"X": ("2026-12-01", a1)}
+        st.mark_split_full_check("X", "2026-12-03", a2)            # upsert, one row per symbol
+        assert st.split_full_checks(["X"]) == {"X": ("2026-12-03", a2)}
+
+    def test_read_only_store_reads_empty_and_refuses_writes(self, tmp_path):
+        from datetime import datetime
+
+        st = self._store(tmp_path)
+        st.mark_split_full_check("X", "2026-12-01", datetime(2026, 11, 20))
+        ro = self._store(tmp_path, readonly=True)
+        assert ro.split_full_checks(["X"]) == {}                   # forces the full path
+        with pytest.raises(RuntimeError):
+            ro.mark_split_full_check("X", "2026-12-01", datetime(2026, 11, 20))
+
+    def test_missing_table_reads_empty_and_reset_keeps_records(self, tmp_path):
+        from datetime import datetime
+        from sqlalchemy import text
+
+        st = self._store(tmp_path)
+        st.mark_split_full_check("X", "2026-12-01", datetime(2026, 11, 20))
+        st.reset_account(1000.0)
+        assert "X" in st.split_full_checks(["X"])
+        with st.engine.begin() as c:
+            c.execute(text("DROP TABLE paper_corporate_action_full_checks"))
+        assert st.split_full_checks(["X"]) == {}

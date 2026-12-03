@@ -975,6 +975,19 @@ class Settings(BaseSettings):
             "docs/known_issues/paper_corporate_actions_2026_11.md"
         ),
     )
+    PAPER_CA_SPLIT_CALENDAR_ENABLED: bool = Field(
+        default=True,
+        description=(
+            "Paper-LAB ledger only (main and sleeves are unchanged): a lab symbol whose split "
+            "check is missing today skips its per-symbol FMP /splits call when today's "
+            "/splits-calendar (already fetched once per ET day) is known, the symbol was fully "
+            "checked within the calendar window with an anchor no later than today's, the "
+            "calendar lists no unapplied split for it, and it is not its weekly full-check day. "
+            "A split is never applied from a calendar row; anything unknown means the per-symbol "
+            "call as before. Off = every lab symbol is fetched once per session as before. "
+            "docs/known_issues/paper_corporate_actions_2026_11.md"
+        ),
+    )
     PAPER_FILL_MAX_QUOTE_AGE_SECONDS: float = Field(
         default=900.0,
         ge=0.0,
