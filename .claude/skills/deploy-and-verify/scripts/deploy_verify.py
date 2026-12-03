@@ -18,7 +18,10 @@ pull     fetch origin, fast-forward main only, rebuild the webapp when webapp/
          nothing). Prints a loud line when requirements*.txt changed.
 restart  wait for the daemon to go idle (alive and not running a cycle),
          `launchctl kickstart -k` the stack, wait for the Control API to
-         answer again with a live daemon.
+         answer again with a live daemon, then poll up to 60 s for every API
+         port (8601-8604) to be held by a process started by this restart. A
+         port still empty after that prints a loud "!!! ... NO LISTENER" line
+         (exit code unchanged: 0); a port held by an old process exits 1.
 cycle    trigger one cycle (a 409 attaches to the running one) and wait for
          it to finish; prints its state, duration and error.
 counts   the four closed-trade counts plus unverified closes (reads the
@@ -48,6 +51,12 @@ STACK_LABEL = "com.investyo.stack"
 IDLE_WAIT_S = 240
 UP_WAIT_S = 120
 CYCLE_WAIT_S = 540
+# After the Control API answers, each API port may bind a few seconds later
+# (the Pilots API on 8602 did, on 2026-12-03). restart worst case: IDLE 240 +
+# UP 120 + this 60 + a few seconds of lsof/ps stays under the Mac's 600 s cap.
+LISTENER_WAIT_S = 60
+LISTENER_POLL_S = 2
+PORTS = ("8601", "8602", "8603", "8604")
 FETCH_TIMEOUT_S = 120
 # The Mac caps one command at 600 s. pull = fetch + (optional) build, so keep
 # FETCH_TIMEOUT_S + BUILD_TIMEOUT_S <= 540 s (60 s left for git and printing).
@@ -210,10 +219,8 @@ def _etime_seconds(etime: str) -> int:
     return int(days or 0) * 86400 + parts[0] * 3600 + parts[1] * 60 + parts[2]
 
 
-def _check_fresh_listeners(max_age_s: int) -> int:
-    """Every API port (8601-8604) must be served by a process started by this
-    restart. A standalone uvicorn left from launch_webapp.command survives a
-    stack restart and keeps serving the OLD code on its port."""
+def _listening_owners() -> dict:
+    """{port: pid} for every TCP listener on 8601-8604 (one lsof call)."""
     lsof = subprocess.run(["lsof", "-nP", "-iTCP:8601-8604", "-sTCP:LISTEN", "-Fpn"],
                           check=False, capture_output=True, text=True, timeout=30)
     owners: dict = {}
@@ -223,18 +230,56 @@ def _check_fresh_listeners(max_age_s: int) -> int:
             pid = line[1:]
         elif line.startswith("n") and pid:
             owners[line.rsplit(":", 1)[-1]] = pid
+    return owners
+
+
+def _process_age_s(pid: str) -> int:
+    """Seconds since `pid` started, or -1 when ps cannot say."""
+    et = subprocess.run(["ps", "-o", "etime=", "-p", pid], check=False, capture_output=True, text=True,
+                        timeout=10).stdout
+    return _etime_seconds(et) if et.strip() else -1
+
+
+def _check_fresh_listeners(max_age_s: int, *, probe=_listening_owners, age_of=_process_age_s,
+                           clock=time.monotonic, sleep=time.sleep,
+                           wait_s: float = LISTENER_WAIT_S, poll_s: float = LISTENER_POLL_S) -> int:
+    """Every API port (8601-8604) must be served by a process started by this
+    restart. A standalone uvicorn left from launch_webapp.command survives a
+    stack restart and keeps serving the OLD code on its port.
+
+    The Control API (8601) answers before the Pilots API (8602, hosted in the
+    daemon process) has bound, so a port with no listener is polled for up to
+    ``wait_s`` before it is reported. A port already held (even by an old
+    process) ends its own wait: staleness is judged by age, never waited out.
+    A listener still missing after the wait prints a loud line but keeps the
+    exit code (0): this check has never failed a restart for a missing port."""
+    t0 = clock()
+    owners = probe()
+    while any(port not in owners for port in PORTS):
+        left = wait_s - (clock() - t0)
+        if left <= 0:
+            break
+        sleep(min(poll_s, left))
+        owners = probe()
+    waited = clock() - t0
+    if waited >= 1:
+        print(f"  waited {int(waited)}s for the API ports to bind")
+    # A fresh process may have started as late as the end of the wait.
+    limit = max_age_s + int(waited)
     stale = []
-    for port in ("8601", "8602", "8603", "8604"):
+    missing = []
+    for port in PORTS:
         p = owners.get(port)
         if p is None:
-            print(f"  port {port}: no listener")
+            missing.append(port)
             continue
-        et = subprocess.run(["ps", "-o", "etime=", "-p", p], check=False, capture_output=True, text=True,
-                            timeout=10).stdout
-        age = _etime_seconds(et) if et.strip() else -1
+        age = age_of(p)
         print(f"  port {port}: pid {p}, up {age}s")
-        if age < 0 or age > max_age_s:
+        if age < 0 or age > limit:
             stale.append(port)
+    for port in missing:
+        print(f"!!! port {port}: NO LISTENER after {int(wait_s)}s of waiting: that API did not come up "
+              f"(check the daemon log and `curl http://127.0.0.1:{port}/health`)")
     if stale:
         print(f"STALE listener(s) on {', '.join(stale)}: an old process is serving old code. Ask the operator "
               f"before killing anything that isn't clearly a leftover launch_webapp.command uvicorn.")
