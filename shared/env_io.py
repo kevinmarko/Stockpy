@@ -320,6 +320,7 @@ ALLOWED_KEYS: tuple[str, ...] = (
     "CNN_LSTM_SUBPROCESS_ISOLATION_ENABLED",  # bool — run CNN-LSTM fit/predict in an isolated subprocess
     "CNN_LSTM_PROCESS_POOL_WORKERS",          # int — persistent isolation-pool worker count
     "CNN_LSTM_SUBPROCESS_TIMEOUT_SECONDS",    # int — per-call isolation timeout (seconds)
+    "CNN_LSTM_MODEL_CACHE_MAX_MODELS",        # int — loaded inference models the worker keeps (0 = off)
     # lgbm_ranker native MultiIndex CPCV support (ml/lgbm_ranker.py, PR #650/#651).
     # Non-secret model-training tunable, no credential material.
     "LGBM_RANKER_NATIVE_MULTIINDEX_CV_ENABLED",  # bool — real t1-based purge instead of flatten+default-t1

@@ -3752,6 +3752,19 @@ class Settings(BaseSettings):
             "per-worker TensorFlow process memory."
         ),
     )
+    CNN_LSTM_MODEL_CACHE_MAX_MODELS: int = Field(
+        default=320,
+        ge=0,
+        le=5000,
+        description=(
+            "How many loaded cached CNN-LSTM inference models the persistent worker "
+            "keeps in memory (LRU, reloaded when the .keras file changes), so a cycle "
+            "stops reloading ~260 identical files. Output is bit-identical. Costs "
+            "about 1.2 MB of worker RSS per model (~380 MB at the default 320); keep "
+            "it above the tracked universe size or the LRU thrashes. 0 disables the "
+            "cache (load and predict on every call)."
+        ),
+    )
     CNN_LSTM_SUBPROCESS_TIMEOUT_SECONDS: int = Field(
         default=300,
         description=(
