@@ -366,7 +366,9 @@ def _save_dummy_afml_model(tmp_models_dir, signal_id, feature_names=None):
     labeler.save(path)
     return path
 
-def _set_registry_deployable(yaml_path, key, deployable=True):
+def _set_registry_deployable(yaml_path, key, deployable=True, artifact_file=None):
+    """Mark ``key`` deployable for the dummy pickle the helpers above save
+    (sw074: the row's artifact_file must name the pickle bootstrap loads)."""
     import yaml
     with open(yaml_path, "r") as f:
         data = yaml.safe_load(f)
@@ -374,6 +376,12 @@ def _set_registry_deployable(yaml_path, key, deployable=True):
         data["models"] = {}
     if key not in data["models"]:
         data["models"][key] = {}
+    if artifact_file is None:
+        if key.startswith("meta_labeler_backfill_"):
+            artifact_file = f"backfill_meta_{key[len('meta_labeler_backfill_'):]}_20250101_130000.pkl"
+        elif key.startswith("meta_labeler_"):
+            artifact_file = f"meta_{key[len('meta_labeler_'):]}_20250101_130000.pkl"
+    data["models"][key]["artifact_file"] = artifact_file
     data["models"][key]["deployable"] = deployable
     data["models"][key]["cpcv_dsr"] = 0.99
     data["models"][key]["pbo"] = 0.01
@@ -1112,3 +1120,140 @@ class TestSyntheticRunNeverWritesSharedState:
             seed=2, models_dir=tmp_path,
         )
         assert path is not None and path.parent == tmp_path
+
+
+# ---------------------------------------------------------------------------
+# sw199 (2026-11): CPCV declares the 21-day triple-barrier horizon
+# ---------------------------------------------------------------------------
+
+def test_cpcv_declares_the_triple_barrier_horizon(tmp_models_dir, tmp_registry, monkeypatch):
+    """The CPCV over 21-day barrier outcomes must annualize at 252/21 and
+    deflate the DSR sample count for the overlap. Before sw199 no horizon,
+    step or freq was passed, so the outcomes were annualized as if daily and
+    counted as independent, overstating the Sharpe/DSR behind ``deployable``."""
+    captured = {}
+
+    def _capture(**kwargs):
+        captured.update(kwargs)
+        return {"paths": []}
+
+    monkeypatch.setattr(trainer, "run_cpcv_evaluation", _capture)
+    trainer.train_signal(
+        "timeseries_momentum", force_synthetic=True, seed=3,
+        universe=("AAPL", "MSFT", "JPM", "XOM"),
+        models_dir=tmp_models_dir, registry_path=tmp_registry,
+    )
+    assert captured["return_horizon_days"] == 21
+    assert captured["freq"] == pytest.approx(252 / 21)
+    assert captured["sampling_step_days"] is not None
+    assert 0 < captured["sampling_step_days"] <= 21
+
+
+# ---------------------------------------------------------------------------
+# sw198 (2026-11): a live run never trains on synthetic substitutes
+# ---------------------------------------------------------------------------
+
+def _fake_store_closes(universe, lookback_days, force=False):
+    """``_load_store_closes`` stand-in (live closes now come from the FMP bar
+    store): real-looking bars for some symbols, nothing for ``FAIL`` (the
+    store could not serve it) and a too-short history for ``SHORT``."""
+    out = {}
+    for symbol in universe:
+        if symbol == "FAIL":
+            continue
+        n = 50 if symbol == "SHORT" else 400
+        idx = pd.bdate_range("2020-01-01", periods=n)
+        out[symbol] = pd.Series(100.0 + np.cumsum(np.resize([0.5, -0.3, 0.2], n)), index=idx)
+    return out
+
+
+def test_live_panel_drops_failed_and_short_symbols_instead_of_synthesizing(monkeypatch):
+    monkeypatch.setattr(trainer, "_load_store_closes", _fake_store_closes)
+    synth_calls = []
+    monkeypatch.setattr(
+        trainer, "_synthetic_price_series",
+        lambda *a, **k: synth_calls.append(a) or pytest.fail("synthetic fallback on a live run"),
+    )
+    panel = trainer._build_price_panel(("AAPL", "FAIL", "SHORT", "MSFT"), force_synthetic=False)
+    assert set(panel) == {"AAPL", "MSFT"}
+    assert synth_calls == []
+
+
+def test_live_run_with_no_data_writes_nothing(tmp_path, monkeypatch):
+    """The store serves nothing: nothing is trained, no pickle and no registry
+    row are written (it used to train on an all-synthetic panel and save it)."""
+    monkeypatch.setattr(trainer, "_load_store_closes", lambda *a, **k: {})
+    models_dir = tmp_path / "models"
+    models_dir.mkdir()
+    registry = tmp_path / "registry.yaml"
+    path = trainer.train_signal(
+        "timeseries_momentum", force_synthetic=False,
+        universe=("AAPL", "MSFT"), models_dir=models_dir, registry_path=registry,
+    )
+    assert path is None
+    assert list(models_dir.iterdir()) == []
+    assert not registry.exists()
+
+
+# ---------------------------------------------------------------------------
+# sw074 (2026-11): a deployable verdict covers only its own artifact
+# ---------------------------------------------------------------------------
+
+def _bridge_enabled(monkeypatch):
+    from settings import settings
+    monkeypatch.setattr(settings, "META_LABELING_ENABLED", True)
+    monkeypatch.setattr(settings, "META_LABELING_BACKFILL_BRIDGE_ENABLED", True)
+    monkeypatch.setattr(settings, "META_LABELING_BACKFILL_ELIGIBLE_SIGNALS", ["timeseries_momentum"])
+
+
+def test_bootstrap_refuses_a_pickle_the_deployable_row_does_not_name(tmp_models_dir, tmp_registry, monkeypatch):
+    """A newer backfill pickle whose registry update never landed sits next
+    to the previous run's deployable:true row naming an OLDER artifact. The
+    verdict does not cover the newer model: bootstrap must not register it."""
+    _bridge_enabled(monkeypatch)
+    _save_dummy_backfill_model(tmp_models_dir, "timeseries_momentum")
+    _set_registry_deployable(
+        tmp_registry, "meta_labeler_backfill_timeseries_momentum", True,
+        artifact_file="backfill_meta_timeseries_momentum_20240101_120000.pkl",
+    )
+    from ml.meta_bootstrap import bootstrap_meta_registry
+    assert bootstrap_meta_registry(signal_ids=("timeseries_momentum",), registry_path=tmp_registry) == []
+
+
+def test_bootstrap_refuses_a_deployable_row_with_no_artifact_file(tmp_models_dir, tmp_registry, monkeypatch):
+    _bridge_enabled(monkeypatch)
+    _save_dummy_backfill_model(tmp_models_dir, "timeseries_momentum")
+    import yaml
+    data = yaml.safe_load(tmp_registry.read_text())
+    row = data["models"].setdefault("meta_labeler_backfill_timeseries_momentum", {})
+    row.update({"deployable": True, "cpcv_dsr": 0.99, "pbo": 0.01, "artifact_file": None})
+    tmp_registry.write_text(yaml.safe_dump(data))
+    from ml.meta_bootstrap import bootstrap_meta_registry
+    assert bootstrap_meta_registry(signal_ids=("timeseries_momentum",), registry_path=tmp_registry) == []
+
+
+def test_failed_registry_update_removes_the_new_backfill_pickle(tmp_models_dir, tmp_registry, monkeypatch):
+    """register_backfill_model saves the pickle before the row update; when
+    the update fails the pickle must be removed (it used to stay, newest on
+    disk, under the previous run's deployable verdict)."""
+    from sklearn.ensemble import RandomForestClassifier
+
+    import ml.registry_io as registry_io
+    from ml.forecast_backfill_registry_bridge import register_backfill_model
+
+    def _boom(*a, **k):
+        raise OSError("registry.yaml not writable")
+
+    monkeypatch.setattr(registry_io, "update_model_metrics", _boom)
+    rng = np.random.default_rng(3)
+    X = pd.DataFrame({"RSI_2": rng.normal(size=60), "SMA_5": rng.normal(size=60)})
+    clf = RandomForestClassifier(n_estimators=5, random_state=1).fit(X, rng.integers(0, 2, size=60))
+    registered, reason = register_backfill_model(
+        signal_id="rsi2_mean_reversion", horizon_days=10, model=clf,
+        feature_names=["RSI_2", "SMA_5"], n_train=60,
+        cpcv_result={"cpcv_dsr": 0.97, "pbo": 0.10, "mean_oos_sharpe": 1.2},
+        hyperparameters={}, train_window={"start": "2024-01-01", "end": "2024-03-01", "n_dates": 42},
+        registry_path=tmp_registry,
+    )
+    assert registered is False and "not writable" in reason
+    assert list(tmp_models_dir.glob("*.pkl")) == []

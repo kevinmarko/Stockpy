@@ -920,7 +920,7 @@ for what changed. Measured before this PR, per hourly daemon cycle: `historical-
 | Forward-test SPY (`execution/forward_test_sleeves.py::_default_fetch`) | ~1,200 bars once per session per process (lost on restart) | `eod_bar_store.daemon_read`: offline read of the bar store, else one forced single-symbol top-up job; the provider only when the store cannot serve 760 bars |
 | Dual-momentum VEU/BIL (`allocators/dual_momentum.py::_provider_daily_bars`) | ~432 days per proxy every cycle, uncached | `daemon_read` first; the provider fallback memoised per ET day |
 | `scripts/train_meta_labelers.py`, `scripts/train_lgbm.py` | 10 years (meta-labelers) / 504 bars (LGBM) per symbol per run, no admission | one admitted bar store job (`load_frames`), `--force` outside bulk hours, exit 75 on refusal; `train_lgbm` exits 1 when the job stopped part-way (`eod_bar_store.JobStopped`, `job_stop_cause`: an outage, refusal or store error, not an isolated per-symbol failure, which is dropped); `scripts/retrain_models.py` (monthly, 04:00) forces |
-| `key-metrics-ttm`, `ratios-ttm` | every fundamentals miss (2.5-5 h) | the static cache (`FUNDAMENTALS_STATIC_TTL_SECONDS`, 24 h); a cached `ratios-ttm` carries the quote price it was fetched with (only a finite, positive price is stamped) and its P/E, P/B and dividend yield are rescaled to the fresh quote; past a 25% move (`_RATIOS_RESCALE_MAX_MOVE`, likely a split: per-share figures on the old basis) it is refetched instead, and if that fails the three are dropped (never day-old or off by a split factor); an unstamped payload is not cached |
+| `key-metrics-ttm`, `ratios-ttm` | every fundamentals miss (2.5-5 h) | the static cache (`FUNDAMENTALS_STATIC_TTL_SECONDS`, 3 days since 2026-12-03; was 24 h); a cached `ratios-ttm` carries the quote price it was fetched with (only a finite, positive price is stamped) and its P/E, P/B and dividend yield are rescaled to the fresh quote; past a 25% move (`_RATIOS_RESCALE_MAX_MOVE`, likely a split: per-share figures on the old basis) it is refetched instead, and if that fails the three are dropped (never day-old or off by a split factor); an unstamped payload is not cached |
 
 `daemon_read(name, symbol, start, end)` forces only the bulk-hours rule: the ledger still admits the job
 against the budget, and a refusal (for example usage unknown before the first anchor) is latched per
@@ -1245,7 +1245,7 @@ about 45 symbols were quoted 2-5 times in the same hour. `ratios-ttm` and `key-m
 
 **TTM across a restart.** The cache is not in-process only. `FMPProvider._static_payload` reads memory, then the on-disk
 static store (`LOCAL_DATA_ROOT/cache/fundamentals/static/<SYM>__<endpoint>.json`, written atomically on every cacheable
-fetch, `saved_at` kept), and applies the same jittered TTL (`FUNDAMENTALS_STATIC_TTL_SECONDS` 24 h x 0.5-1.0) to both. Nothing
+fetch, `saved_at` kept), and applies the same jittered TTL (`FUNDAMENTALS_STATIC_TTL_SECONDS`, 3 days since 2026-12-03 (was 24 h), x 0.5-1.0) to both. Nothing
 in the daemon clears it (`clear_fundamentals_cache` has no production caller). `tests/test_fmp_pr4_ttm_static_cache.py`
 already proved a new provider reads one symbol from disk; PR 8 adds the many-symbol restart simulation (zero TTM
 requests inside the TTL, and only entries past their own jittered TTL refetched). So no code change was needed or made:

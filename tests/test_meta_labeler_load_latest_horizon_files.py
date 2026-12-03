@@ -108,7 +108,9 @@ def test_bootstrap_registers_real_labeler_without_type_error(
     _save_horizon_files(models_dir)
     reg = tmp_path / "registry.yaml"
     reg.write_text(yaml.safe_dump({"models": {f"meta_labeler_{SIG}": {
-        "deployable": True, "cpcv_dsr": 0.99, "pbo": 0.1}}}))
+        "deployable": True, "cpcv_dsr": 0.99, "pbo": 0.1,
+        # sw074: the verdict must name the pickle bootstrap loads.
+        "artifact_file": f"meta_{SIG}_20260811.pkl"}}}))
     monkeypatch.setattr(settings, "META_LABELING_ENABLED", True)
     monkeypatch.setattr(settings, "META_LABELING_BACKFILL_BRIDGE_ENABLED", False)
     meta_labeling.global_meta_registry._labelers.clear()

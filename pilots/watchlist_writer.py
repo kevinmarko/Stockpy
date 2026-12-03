@@ -19,11 +19,13 @@ Design constraints (mirrors :mod:`pilots.scan_config_store`):
 
 * **Dependency-light** — stdlib only. Safe to import on the API path (never
   pulls in a heavy engine).
-* **The ``WATCHLIST`` env var** does not replace the file: the universe builder
-  (``data/portfolio_sync.py::load_env_watchlist``) takes the UNION of the two.
-  ``append_symbols`` still refuses by default while it is set
-  (:class:`WatchlistEnvPrecedenceError`, the Watch endpoint's 409 contract); a
-  caller that manages the file regardless passes ``watchlist_env=""``.
+* **The ``WATCHLIST`` setting does not shadow the file:** the live universe
+  builder (``pipeline.advisory_inputs.build_universe_detailed`` via
+  ``data/portfolio_sync.py::load_env_watchlist``) takes the UNION of the two.
+  The archived ``main.py`` gave ``WATCHLIST`` precedence, and this module used
+  to refuse every append while ``WATCHLIST`` was set on that basis (sw206,
+  2026-11); it no longer does. :class:`WatchlistEnvPrecedenceError` is kept
+  only so existing ``except`` clauses still import; nothing raises it.
 * **Writes are locked across threads and processes** (:func:`file_lock`): the
   daemon, the Pilots API and ``ml/forecast_backfill.py`` all rewrite this file.
 * Appending never places an order and is not retroactive — it takes effect on
@@ -89,8 +91,9 @@ class WatchlistWriteError(Exception):
 
 
 class WatchlistEnvPrecedenceError(WatchlistWriteError):
-    """``WATCHLIST`` env var is set and the caller did not opt to write the file
-    anyway. The file is still read (the universe is the union of both)."""
+    """No longer raised (sw206, 2026-11): the live universe builder unions
+    ``WATCHLIST`` with ``watchlist.txt``, so the file is never ignored. Kept
+    so existing callers' ``except`` clauses still import."""
 
     tag = "watchlist_env_precedence"
 
@@ -191,10 +194,9 @@ def append_symbols(
         Override the target file (tests pass a ``tmp_path``). ``None`` ->
         :data:`DEFAULT_WATCHLIST_PATH`.
     watchlist_env:
-        Override for the ``WATCHLIST`` env var. ``None`` reads
-        ``settings.WATCHLIST``. When non-empty, raises
-        :class:`WatchlistEnvPrecedenceError` BEFORE touching the file; ``""``
-        writes the file regardless of the env var.
+        Accepted for compatibility and ignored: ``WATCHLIST`` is unioned with
+        the file by the live universe builder, so it never blocks an append
+        (sw206, 2026-11).
     clock:
         Injectable zero-arg callable returning a ``datetime`` (tests), for a
         deterministic audit comment. ``None`` -> ``datetime.now(timezone.utc)``.
@@ -208,14 +210,7 @@ def append_symbols(
         (skipped as duplicates, case-insensitive) — never a fabricated success.
     """
     target = resolve_watchlist_path(path)
-
-    env_val = watchlist_env if watchlist_env is not None else settings.WATCHLIST
-    if env_val and env_val.strip():
-        raise WatchlistEnvPrecedenceError(
-            "The WATCHLIST environment variable is set, so nothing was appended "
-            "to watchlist.txt. Add the symbol to WATCHLIST, or clear WATCHLIST "
-            "and retry."
-        )
+    del watchlist_env  # sw206: WATCHLIST is unioned with the file, never a block
 
     normalized: List[str] = []
     for raw in symbols:
@@ -413,16 +408,25 @@ def record_fetch_failures(
         target_failures.parent.mkdir(parents=True, exist_ok=True)
         target_failures.write_text(json.dumps(failures, indent=2, sort_keys=True), encoding="utf-8")
 
-    # Actually remove the dropped symbols. A symbol also listed in the WATCHLIST
-    # env var stays in the universe (the builder unions both), so say so.
+    # Actually remove the dropped symbols. The universe builder unions the
+    # WATCHLIST setting with watchlist.txt (sw206, 2026-11), so the removal
+    # only stops tracking a symbol that is not ALSO listed in WATCHLIST; say
+    # so for exactly those symbols.
     if dropped_symbols:
         removed = remove_symbols(dropped_symbols, path=target_watchlist)
-        if settings.WATCHLIST.strip():
+        # Same token rule as data.portfolio_sync.load_env_watchlist.
+        env_symbols = {
+            _normalize(re.split(r"\s#", t, maxsplit=1)[0])
+            for t in str(settings.WATCHLIST or "").split(",")
+        } - {""}
+        still_tracked = sorted(set(dropped_symbols) & env_symbols)
+        if still_tracked:
             logger.warning(
                 "Removed %s from watchlist.txt after %d consecutive fetch "
-                "failures. The WATCHLIST env var is also set: any of them "
-                "listed there stay in the universe until it is updated too.",
-                removed, max_failures,
+                "failures, but %s also appear in the WATCHLIST setting, which "
+                "the universe builder unions with the file -- the pipeline will "
+                "keep evaluating them until WATCHLIST is updated too.",
+                removed, max_failures, still_tracked,
             )
 
     return dropped_symbols

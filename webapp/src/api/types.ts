@@ -3923,9 +3923,10 @@ export interface ScanConfigResult {
 /** POST /agentic/watch response. Echoes the writer's own result — `added` vs
  *  `already_present` (never a fabricated success). `applies` is
  *  "next_pipeline_run": the symbol enters the universe on the next run, and
- *  NO order is placed. A 409 (`watchlist_env_precedence`) or 422
- *  (`invalid_symbol`) surfaces as an `ApiError` with the stable tag in its
- *  message, per the endpoint's honest-failure contract. */
+ *  NO order is placed. A 422 (`invalid_symbol`) surfaces as an `ApiError`
+ *  with the stable tag in its message, per the endpoint's honest-failure
+ *  contract. (The old 409 `watchlist_env_precedence` is no longer sent: the
+ *  universe builder unions WATCHLIST with watchlist.txt, sw206 2026-11.) */
 export interface WatchResult {
   symbol: string;
   added: string[];
@@ -4640,6 +4641,10 @@ export interface PaperBrokerPosition {
   market_value: number | null;
   unrealized_pl: number | null;
   unrealized_pl_pct: number | null;
+  /** True when the store had no live mark for this position (it fell back to
+   *  cost basis): current_price, market_value and unrealized P&L are then null,
+   *  never the cost basis shown as a market price. */
+  unpriced: boolean;
   strategy_id: string | null;
   pilot_id: string | null;
   experiment_arm: string | null;

@@ -2752,6 +2752,63 @@ class HistoricalStore:
         raw_json_str = row[9]
         return as_of_str, typed_dict, raw_json_str
 
+    #: ``fundamentals_history.source`` values written by point-in-time
+    #: backfills, not by a live provider fetch: their ``raw_json`` is not a
+    #: provider ``info`` dict, so the last-known-good reader skips them.
+    _NON_LIVE_FUNDAMENTALS_SOURCES: Tuple[str, ...] = ("edgar", "audit_injection")
+
+    def latest_live_fundamentals_raw(
+        self, symbols: List[str], *, fetched_since_utc: datetime,
+    ) -> Dict[str, Tuple[Dict[str, Any], str, str]]:
+        """``{SYMBOL: (raw_dict, fetched_at_iso, source)}``: the newest
+        live-fetched ``fundamentals_history`` row per symbol with
+        ``fetched_at >= fetched_since_utc``. One query for the whole list.
+
+        Read-only, no provider call. For the first-cycle last-known-good fill
+        (``data/fundamentals_fallback.py``), which applies its own age rule.
+        Rows from point-in-time backfills (``_NON_LIVE_FUNDAMENTALS_SOURCES``)
+        and rows whose ``raw_json`` is missing, unparsable or not a non-empty
+        dict are skipped (never fabricated). Any failure -> ``{}`` (never
+        raises).
+        """
+        syms = sorted({str(s).upper() for s in symbols if s})
+        if not syms:
+            return {}
+        try:
+            since = fetched_since_utc
+            if since.tzinfo is None:
+                since = since.replace(tzinfo=timezone.utc)
+            since_iso = since.astimezone(timezone.utc).isoformat()
+            sym_marks = ",".join("?" for _ in syms)
+            src_marks = ",".join("?" for _ in self._NON_LIVE_FUNDAMENTALS_SOURCES)
+            with self._lock:
+                conn = self._get_conn()
+                rows = conn.execute(
+                    f"""
+                    SELECT symbol, fetched_at, raw_json, source
+                    FROM fundamentals_history
+                    WHERE symbol IN ({sym_marks})
+                      AND source NOT IN ({src_marks})
+                      AND fetched_at >= ?
+                    ORDER BY symbol, fetched_at DESC
+                    """,  # nosec B608 - placeholders only, no user input in the SQL text
+                    (*syms, *self._NON_LIVE_FUNDAMENTALS_SOURCES, since_iso),
+                ).fetchall()
+        except Exception as exc:  # noqa: BLE001 - CONSTRAINT #6
+            logger.warning("HistoricalStore.latest_live_fundamentals_raw failed: %s", exc)
+            return {}
+        out: Dict[str, Tuple[Dict[str, Any], str, str]] = {}
+        for symbol, fetched_at, raw_json_str, source in rows:
+            if symbol in out or not raw_json_str:
+                continue
+            try:
+                raw = json.loads(raw_json_str)
+            except (TypeError, ValueError):
+                continue
+            if isinstance(raw, dict) and raw:
+                out[symbol] = (raw, str(fetched_at), str(source))
+        return out
+
     def _read_fundamentals_report_date(self, symbol: str) -> Optional[str]:
         """Return the stored ``report_date`` (ISO string) for the newest row
         of *symbol*, or ``None`` if absent/unavailable. Never raises

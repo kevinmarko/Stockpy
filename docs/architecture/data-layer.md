@@ -261,7 +261,20 @@ never `last_price`.
   one. Profile, shares-float and dividends payloads use `FUNDAMENTALS_STATIC_TTL_SECONDS` (memory + disk
   under `_fund_disk_dir()/static/`; 0 disables); since 2026-12-01 (FMP PR 3) dividends use their own
   `FMP_DIVIDENDS_STATIC_TTL_SECONDS` (7 days). A cached profile never supplies price; market cap comes
-  from the fresh quote.
+  from the fresh quote. Since 2026-12-03 the static TTL default is 3 days (259200 s, was 24 h): a 24 h TTL
+  expired over every overnight gap, so the day's first cycle refetched every symbol and timed out
+  (`docs/known_issues/fundamentals_first_cycle_timeout_2026_12.md`). Only filing-driven fields age with it.
+- **Last-known-good fundamentals** (2026-12-03, `data/fundamentals_fallback.py`). When a fundamentals
+  batch times out on the salvage path (`DATA_FETCH_KEEP_PARTIAL_ON_TIMEOUT`), the symbols that did not
+  finish are filled from the TTL-free disk cache (`market_data.fund_disk_get_last_known_good`, dividends
+  Series kept) or else the newest live `fundamentals_history` row
+  (`HistoricalStore.latest_live_fundamentals_raw`, one query, `edgar`/`audit_injection` rows skipped; its
+  stringified dividends are dropped), at most `FUNDAMENTALS_STALE_FALLBACK_MAX_DAYS` (4) ET calendar
+  days old. Price keys are removed (the dashboard's decision `Price` falls back to `Price_Tech`);
+  `trailingPE`, `priceToBook`, `marketCap` and `dividendYield` are restamped to the cycle's close
+  (`today / as-of price`, same rule as a cached ratios-ttm), or set to NaN with no as-of price, no
+  close, or a move over 25%. Each fill is tagged `_stale_as_of` / `_stale_source` /
+  `_stale_price_basis`. Read-only.
 - **Beta** (`FMPProvider._compute_beta`) reads symbol and SPY daily closes from `HistoricalStore` when the
   store holds at least `_BETA_MIN_STORED_OBS` (252) returns inside the ~806-calendar-day beta window (FMP
   PR 4: it no longer has to reach the window start, so at `BARS_BACKFILL_DAYS=400` beta is measured over the
@@ -283,6 +296,9 @@ never `last_price`.
   (`_FundamentalsCache.put`), is never written to the disk cache (`_fund_disk_put`) and is never upserted by
   `HistoricalStore.get_fundamentals`/`get_fundamentals_raw` (`_fundamentals_payload_is_empty`). A partial
   payload (some finite fields) is still served and cached as before.
+- **`get_history_incremental`: a failed delta caches nothing (2026-11-30, sw255).** A delta `fetch_fn` that
+  returns `None` (the failed-fetch signal) serves the cached series without persisting, so `last_fetched_at`
+  is not advanced and the next call retries (it used to re-persist the cache as fresh for the ~20 h window).
 - **`cache/cache_store.py::Cache.get_history_incremental` (2026-11-30, audit w214).** Each delta refresh
   re-fetches from `HISTORY_OVERLAP_BARS` (5) bars before the last cached bar. The settled overlap bars (all but
   the last cached one, which may have been a still-forming session) are compared with the cache at relative

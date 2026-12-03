@@ -183,3 +183,48 @@ def test_output_schema():
         assert lbl in (-1, 0, 1), f"Unexpected label value: {lbl}"
     for bh in tb["barrier_hit"]:
         assert bh in ("upper", "lower", "vertical"), f"Unexpected barrier_hit: {bh}"
+
+
+# ---------------------------------------------------------------------------
+# sw077 (2026-11): an event whose vertical barrier lies past the data end
+# ---------------------------------------------------------------------------
+
+def _warm_then_flat(n_flat: int = 20) -> pd.Series:
+    rng = np.random.default_rng(42)
+    warmup = 100.0 * np.exp(np.cumsum(rng.normal(0, 0.001, 50)))
+    full = np.concatenate([warmup, [float(warmup[-1])] * n_flat])
+    return pd.Series(full, index=pd.date_range("2019-01-01", periods=len(full), freq="B"))
+
+
+def test_untouched_event_past_the_data_end_is_dropped_not_labelled_timeout():
+    """No barrier touched and the 5-day vertical barrier falls after the last
+    bar: the outcome is unknown, so the event must be omitted (it used to be
+    labelled 0, a fabricated timeout)."""
+    full = _warm_then_flat()
+    t_late = full.index[-3]   # deadline 5 bdays later is past the last bar
+    t_done = full.index[-10]  # deadline within the data: a real timeout
+    tb = apply_triple_barrier(
+        pd.DatetimeIndex([t_done, t_late]), full,
+        pt_sl_multiples=(2.0, 1.0), vertical_barrier_days=5,
+    )
+    assert t_late not in tb.index
+    assert t_done in tb.index and tb.loc[t_done, "label"] == 0
+
+
+def test_event_on_the_last_bar_is_dropped():
+    full = _warm_then_flat()
+    tb = apply_triple_barrier(
+        pd.DatetimeIndex([full.index[-1]]), full,
+        pt_sl_multiples=(2.0, 1.0), vertical_barrier_days=5,
+    )
+    assert tb.empty
+
+
+def test_event_that_touched_a_barrier_before_the_data_end_keeps_its_label():
+    full = _warm_then_flat()
+    full.iloc[-1] = full.iloc[-2] * 1.5   # upper barrier hit on the last bar
+    t0 = full.index[-3]
+    tb = apply_triple_barrier(
+        pd.DatetimeIndex([t0]), full, pt_sl_multiples=(2.0, 1.0), vertical_barrier_days=5,
+    )
+    assert tb.loc[t0, "label"] == 1
