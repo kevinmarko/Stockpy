@@ -1145,3 +1145,11 @@ on one bar series, with a re-score tool) once that lands.
   cache, the STOP rule's median over usable-year quarters, no FMP market-value screen in the coverage
   pass, an inclusive 1.2 split threshold) are fixed in [l11_net_issuance.md](l11_net_issuance.md)'s dated
   note of the same date, before the pass is run on real data. L12 and L13 are untouched.
+
+- 2026-12-03 (L7 nightly `/earnings` fetch reuse, batch review 17 br006 follow-up; no method change). The
+  sleeve builder no longer downloads every candidate's FMP `/earnings` history each night: it reuses each
+  name's last rows and fetches again only a name with a report ahead, just past or awaiting its actual, an
+  unknown next date, or past its per-name age cap of 7 to 13 days. The arms, the usable-event rules, the
+  pre-event estimate snapshots, the fail-closed fetch (no target, `--freeze` exit 3) and every frozen read
+  are unchanged; no FMP call is added. Detail and the disclosed limit: `l7_earnings_drift.md`, note of the
+  same date.
