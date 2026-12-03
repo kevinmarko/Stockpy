@@ -59,7 +59,7 @@ import math
 import threading
 import time
 import weakref
-from typing import AsyncIterator, Dict, Optional, List
+from typing import AsyncIterator, Dict, Optional, List, Tuple
 from datetime import datetime, timezone
 
 from execution.broker_base import (
@@ -1886,6 +1886,11 @@ class FMPPaperBroker(BrokerBase):
     async def get_account(self) -> AccountSnapshot:
         """Get the current account snapshot."""
         return await asyncio.to_thread(self.store.get_account)
+
+    async def get_account_and_positions(self) -> Tuple[AccountSnapshot, List[PositionSnapshot]]:
+        """``(account, positions)`` from ONE database read and ONE live mark
+        (``store.get_account_and_positions``), instead of two separate marks."""
+        return await asyncio.to_thread(self.store.get_account_and_positions)
 
     async def get_orders(self, status: Optional[str] = None, limit: int = 100) -> List[OrderResult]:
         """Get order history."""
