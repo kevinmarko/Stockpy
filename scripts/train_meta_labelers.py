@@ -114,14 +114,18 @@ _DEFAULT_UNIVERSE: Tuple[str, ...] = (
 # REQUESTED universe survives in the price panel (symbols with no bars or
 # < 200 bars are dropped, never substituted). Plain constants, not settings;
 # the 0.80 mirrors settings.DATA_FETCH_PARTIAL_MIN_COVERAGE without coupling.
-MIN_PANEL_COVERAGE: float = 0.80
+from ml.meta_panel_floor import (  # noqa: E402  (shared with ml/forecast_backfill.py, r19-05)
+    MIN_CROSS_SECTIONAL_NAMES,
+    MIN_PANEL_COVERAGE,
+    CROSS_SECTIONAL_SIGNAL_IDS,
+    panel_refusal_reason,
+)
 
 # Signals whose primary-signal target is a rank ACROSS the surviving names
 # (see _build_primary_signal_series): a rank over a handful of names is a
 # different object from the production signal, so they also need an absolute
 # minimum number of names.
-_CROSS_SECTIONAL_SIGNAL_IDS: frozenset = frozenset({"cross_sectional_momentum"})
-MIN_CROSS_SECTIONAL_NAMES: int = 8
+_CROSS_SECTIONAL_SIGNAL_IDS: frozenset = CROSS_SECTIONAL_SIGNAL_IDS
 
 # Requested real-data lookback for _build_price_panel's live fetch, in
 # calendar days. NOTE: the actual ceiling delivered today is ~5 years, not
@@ -310,20 +314,10 @@ def _panel_refusal_reason(
     ``MIN_CROSS_SECTIONAL_NAMES`` names did. Fails closed on an empty
     request (CONSTRAINT #6); never substitutes data.
     """
-    requested = len(dict.fromkeys(universe))
-    survived = len(panel)
-    if requested == 0 or survived / requested < MIN_PANEL_COVERAGE - 1e-12:
-        return (
-            f"only {survived}/{requested} requested symbols have usable price "
-            f"history (floor: {MIN_PANEL_COVERAGE:.0%} of the requested universe)"
-        )
-    if signal_id in _CROSS_SECTIONAL_SIGNAL_IDS and survived < MIN_CROSS_SECTIONAL_NAMES:
-        return (
-            f"only {survived}/{requested} requested symbols have usable price "
-            f"history (floor for a cross-sectional signal: "
-            f"{MIN_CROSS_SECTIONAL_NAMES} names)"
-        )
-    return None
+    return panel_refusal_reason(
+        signal_id, universe, panel.keys(),
+        cross_sectional=signal_id in _CROSS_SECTIONAL_SIGNAL_IDS,
+    )
 
 
 # ---------------------------------------------------------------------------

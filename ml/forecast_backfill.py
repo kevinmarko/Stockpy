@@ -195,6 +195,10 @@ class AgenticForecastBackfiller:
         # Tickers for which no real provider (FMP nor CompositeProvider) returned
         # data. They are dropped from the run and recorded via the 3-strike rule.
         self.dropped_tickers: List[str] = []
+        # The symbols this run was ASKED to train on, snapshotted at the top of
+        # step 1 before it removes the ones it could not serve (r19-05; the
+        # floor in _build_training_set measures survivors against this).
+        self._requested_tickers: Optional[List[str]] = None
         # Backfill-only "pseudo-signal" modules -- deliberately never
         # registered in signals.registry.global_registry (so they can never
         # reach live production scoring). None are populated today: the one
@@ -268,6 +272,7 @@ class AgenticForecastBackfiller:
         yfinance fallback: a local budget rule is not evidence the symbol has
         no data."""
         logger.info("[*] Step 1: Fetching historical data for %d tickers...", len(self.tickers))
+        self._requested_tickers = list(dict.fromkeys(self.tickers))
         price_dict: Dict[str, pd.Series] = {}
         volume_dict: Dict[str, pd.Series] = {}
         refused: List[str] = []
@@ -883,6 +888,18 @@ class AgenticForecastBackfiller:
                 resolved.append(f)
         return resolved
 
+    def _requested_universe(self) -> List[str]:
+        """The symbols this run was asked to train on (de-duplicated).
+
+        Step 1 snapshots ``self.tickers`` before removing the tickers it could
+        not serve; when step 1 never ran (callers that assign
+        ``prices``/``volumes`` directly) the current tickers plus the recorded
+        drops are the best honest reconstruction.
+        """
+        if self._requested_tickers is not None:
+            return list(self._requested_tickers)
+        return list(dict.fromkeys([*self.tickers, *self.dropped_tickers]))
+
     def _build_training_set(self, model_type: str, h: int) -> Optional[Tuple[pd.DataFrame, pd.Series, pd.Index, List[str]]]:
         from signals.registry import global_registry
         module = self._get_module(model_type)
@@ -908,7 +925,29 @@ class AgenticForecastBackfiller:
             logger.warning("Insufficient samples (%d) for %s_%dd model. Skipping.", len(clean_df), model_type, h)
             self._mark_eligibility(model_type, reason=f"insufficient_samples:{len(clean_df)}_for_{h}d")
             return None
-            
+
+        # r19-05 (operator decision 2026-12-03): the same thin-panel floor
+        # scripts/train_meta_labelers.py applies (br004). Survivors are the
+        # distinct symbols with a usable row for THIS combo. Refused before any
+        # fit, pickle, inference checkpoint or registry write: returning None
+        # leaves self.models/_training_sets empty for the combo, so step 7
+        # never reaches register_backfill_model, and an existing pickle or
+        # registry row is never touched.
+        from ml.meta_panel_floor import CROSS_SECTIONAL_SIGNAL_IDS, panel_refusal_reason
+
+        requested = self._requested_universe()
+        surviving = clean_df.index.get_level_values("Ticker").unique()
+        refusal = panel_refusal_reason(
+            model_type, requested, surviving, cross_sectional=model_type in CROSS_SECTIONAL_SIGNAL_IDS,
+        )
+        if refusal is not None:
+            logger.warning(
+                "Backfill meta-labeler %s_%dd: %s -- not trained; any existing model "
+                "and registry row are left unchanged.", model_type, h, refusal,
+            )
+            self._mark_eligibility(model_type, reason=f"thin_panel:{refusal}")
+            return None
+
         X = clean_df[resolved_features]
         y = clean_df[target_col].astype(int)
         dates = clean_df.index.get_level_values("Date")
