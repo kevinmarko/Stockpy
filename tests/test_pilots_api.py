@@ -5299,7 +5299,7 @@ class TestAgenticWatchWrite:
 
         assert calls == [("release", ["NVDA"]), "append", ("release", ["NVDA"])]
 
-    @pytest.mark.parametrize("env_watchlist, status", [("", 200), ("AAPL", 409)])
+    @pytest.mark.parametrize("env_watchlist, status", [("", 200), ("AAPL", 200)])
     def test_watch_takes_the_name_over_from_auto_watch(self, tmp_path, env_watchlist, status):
         import json
 

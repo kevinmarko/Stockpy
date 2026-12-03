@@ -1153,28 +1153,22 @@ def test_cpcv_declares_the_triple_barrier_horizon(tmp_models_dir, tmp_registry, 
 # sw198 (2026-11): a live run never trains on synthetic substitutes
 # ---------------------------------------------------------------------------
 
-class _FakeProvider:
-    """CompositeProvider stand-in: real-looking bars for some symbols, a
-    MarketDataError for one, and a too-short history for another."""
-
-    def __init__(self, *a, **k):
-        pass
-
-    def get_intraday_bars(self, symbol, lookback_days=0, interval="1d"):
-        from data.market_data import MarketDataError
-
+def _fake_store_closes(universe, lookback_days, force=False):
+    """``_load_store_closes`` stand-in (live closes now come from the FMP bar
+    store): real-looking bars for some symbols, nothing for ``FAIL`` (the
+    store could not serve it) and a too-short history for ``SHORT``."""
+    out = {}
+    for symbol in universe:
         if symbol == "FAIL":
-            raise MarketDataError("boom")
+            continue
         n = 50 if symbol == "SHORT" else 400
         idx = pd.bdate_range("2020-01-01", periods=n)
-        close = 100.0 + np.cumsum(np.resize([0.5, -0.3, 0.2], n))
-        return pd.DataFrame({"Close": close}, index=idx)
+        out[symbol] = pd.Series(100.0 + np.cumsum(np.resize([0.5, -0.3, 0.2], n)), index=idx)
+    return out
 
 
 def test_live_panel_drops_failed_and_short_symbols_instead_of_synthesizing(monkeypatch):
-    import data.market_data as md
-
-    monkeypatch.setattr(md, "CompositeProvider", _FakeProvider)
+    monkeypatch.setattr(trainer, "_load_store_closes", _fake_store_closes)
     synth_calls = []
     monkeypatch.setattr(
         trainer, "_synthetic_price_series",
@@ -1186,17 +1180,9 @@ def test_live_panel_drops_failed_and_short_symbols_instead_of_synthesizing(monke
 
 
 def test_live_run_with_no_data_writes_nothing(tmp_path, monkeypatch):
-    """Every live fetch fails: nothing is trained, no pickle and no registry
+    """The store serves nothing: nothing is trained, no pickle and no registry
     row are written (it used to train on an all-synthetic panel and save it)."""
-    import data.market_data as md
-
-    class _AllFail(_FakeProvider):
-        def get_intraday_bars(self, symbol, lookback_days=0, interval="1d"):
-            from data.market_data import MarketDataError
-
-            raise MarketDataError("down")
-
-    monkeypatch.setattr(md, "CompositeProvider", _AllFail)
+    monkeypatch.setattr(trainer, "_load_store_closes", lambda *a, **k: {})
     models_dir = tmp_path / "models"
     models_dir.mkdir()
     registry = tmp_path / "registry.yaml"
