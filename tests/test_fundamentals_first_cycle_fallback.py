@@ -233,8 +233,8 @@ class TestSalvageWithFills:
 # per-field handling of a filled payload
 # --------------------------------------------------------------------------- #
 class TestFilledPayloadFields:
-    def _fill(self, close, *, as_of_price=100.0, tech=True):
-        _write_disk("AAA", _payload("AAA", price=as_of_price), time.time() - 60)
+    def _fill(self, close, *, as_of_price=100.0, tech=True, age_days=0):
+        _write_disk("AAA", _payload("AAA", price=as_of_price), time.time() - 60 - age_days * 86400)
         tech_raw = {"AAA": _bars(close)} if tech else {}
         return ff.last_known_good_fills(["AAA"], max_age_days=4, tech_raw=tech_raw)["AAA"]
 
@@ -264,6 +264,57 @@ class TestFilledPayloadFields:
         for key in ("trailingEps", "bookValue"):
             assert key in info and math.isnan(info[key])
         assert info["returnOnEquity"] == 0.25 and info["payoutRatio"] == 0.4   # ratios stay
+
+    # ---- br009: a basis change under the 25% bound ------------------------------------------
+    @staticmethod
+    def _seed_calendar(rows):
+        """Store today's split calendar the way the live path does (disk copy, read without a fetch)."""
+        from zoneinfo import ZoneInfo
+
+        from data import split_calendar as sc
+
+        today = datetime.now(ZoneInfo("America/New_York")).date()
+        sc._write_disk(today, sc.window_start(today), rows)
+        return today
+
+    @staticmethod
+    def _row(today, days_ago):
+        return {"symbol": "AAA", "date": (today - timedelta(days=days_ago)).isoformat(), "ratio": 1.25}
+
+    def _assert_dropped(self, fill):
+        info = fill["info"]
+        assert info["_stale_price_basis"] == "dropped"
+        for key in ("trailingPE", "priceToBook", "marketCap", "dividendYield", "trailingEps", "bookValue"):
+            assert math.isnan(info[key]), key
+
+    def test_br009_5_4_split_since_the_copy_was_priced_is_dropped(self):
+        today = self._seed_calendar([])
+        self._seed_calendar([self._row(today, 1)])
+        self._assert_dropped(self._fill(80.0, age_days=3))        # -20%: inside the old bound
+
+    def test_br009_known_empty_calendar_still_restamps_a_twenty_percent_fall(self):
+        self._seed_calendar([])
+        info = self._fill(80.0, age_days=3)["info"]
+        assert info["_stale_price_basis"] == "restamped"
+        assert info["trailingPE"] == pytest.approx(16.0)
+
+    def test_br009_ex_date_before_the_copy_was_priced_is_ignored(self):
+        today = self._seed_calendar([])
+        self._seed_calendar([self._row(today, 5)])
+        assert self._fill(80.0, age_days=3)["info"]["_stale_price_basis"] == "restamped"
+
+    def test_br009_unknown_calendar_drops_a_fall_but_restamps_a_rise(self):
+        self._assert_dropped(self._fill(90.0, age_days=3))
+        info = self._fill(110.0, age_days=3)["info"]
+        assert info["_stale_price_basis"] == "restamped" and info["trailingPE"] == pytest.approx(22.0)
+
+    def test_br009_the_fill_never_fetches_the_calendar(self, monkeypatch):
+        from data import fmp_client
+
+        calls = []
+        monkeypatch.setattr(fmp_client, "splits_calendar", lambda a, b: calls.append((a, b)) or [], raising=False)
+        self._assert_dropped(self._fill(90.0, age_days=3))        # unknown calendar: dropped, not fetched
+        assert calls == []
 
     def test_br17_007_split_fill_has_nan_per_share_fields_and_graham_awards_nothing(self, disable_historical_store):
         """Batch review 17 br007: after a 2:1 split the price halves but the copy's EPS/book are on the

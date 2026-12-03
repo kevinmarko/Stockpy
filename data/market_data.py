@@ -882,14 +882,15 @@ _QUOTE_PRICE_STAMP = "_stockpyQuotePrice"
 #: trailingPE / priceToBook) and inversely proportional to it (dividendYield).
 _PRICE_SCALED_RATIO_FIELDS: Tuple[str, ...] = ("priceToEarningsRatioTTM", "priceToBookRatioTTM")
 _PRICE_INVERSE_RATIO_FIELDS: Tuple[str, ...] = ("dividendYieldTTM",)
-#: Largest relative move between a cached ratios-ttm payload's stamped price
-#: and the fresh quote that is still RESCALED (FMP PR 4 review). Past it the
-#: move is likely a split or similar (the payload's per-share EPS, book value
-#: and dividend are then on the old share basis, so P/E etc. would be off by
-#: the split factor): the payload is refetched instead, and if that fails the
-#: price ratios are dropped. A fixed algorithm constant: ordinary daily moves
-#: stay well inside 25%, and a refetch past it costs one call.
-_RATIOS_RESCALE_MAX_MOVE = 0.25
+#: Epoch seconds the stamped quote price was taken (with ``_QUOTE_PRICE_STAMP``): the as-of
+#: instant ``data/split_basis.py`` compares with the split calendar.
+_QUOTE_AT_STAMP = "_stockpyQuoteAt"
+#: ratios-ttm per-share fields (``map_fundamentals`` trailing EPS, book value; the dividend
+#: sibling) that are on the cached copy's share basis: dropped with the price ratios when the
+#: basis is suspect and no fresh payload could be fetched.
+_PER_SHARE_RATIO_FIELDS: Tuple[str, ...] = (
+    "netIncomePerShareTTM", "bookValuePerShareTTM", "dividendPerShareTTM",
+)
 
 
 def _finite_or_none(value: Any) -> Optional[float]:
@@ -914,6 +915,7 @@ def _stamp_quote_price(payload: Any, quote: Any) -> Any:
             return payload
         row = dict(first)
         row[_QUOTE_PRICE_STAMP] = price
+        row[_QUOTE_AT_STAMP] = _wall_clock()
         if isinstance(payload, list):
             return [row] + list(payload[1:])
         return row
@@ -1354,30 +1356,33 @@ class FMPProvider(MarketDataProvider):
         return [row]
 
     @staticmethod
-    def _refresh_cached_ratios(ratios: Any, quote: Any) -> Any:
+    def _refresh_cached_ratios(ratios: Any, quote: Any, check: Any = None) -> Any:
         """A CACHED ratios-ttm payload (up to FUNDAMENTALS_STATIC_TTL_SECONDS
         old) has its price-dependent ratios moved to the fresh quote price:
         P/E and P/B scale with ``fresh / stamped`` price, dividend yield with
         its inverse (the stamp is the quote price the payload was fetched
-        with, :func:`_stamp_quote_price`). Without a stamp or a finite,
-        positive fresh price, or when the price moved more than
-        ``_RATIOS_RESCALE_MAX_MOVE`` (a split: the caller refetches first,
-        :func:`_ratios_stamp_moved_too_far`), those three fields are DROPPED
-        (NaN downstream, CONSTRAINT #4), never served at a day-old price or
-        an old share basis. Filing-driven fields (EPS, book value per share,
-        margins, ...) are kept as cached."""
+        with, :func:`_stamp_quote_price`). ``check`` is the
+        :class:`data.split_basis.BasisCheck` of the caller (:meth:`_ratios_basis_check`);
+        without one only the price-move bound is applied. When the check gives no
+        factor (no stamp or fresh price, a move past ``RESCALE_MAX_MOVE``, a split in
+        the window, an unknown calendar and a fall), those three fields are DROPPED
+        (NaN downstream, CONSTRAINT #4), never served at a day-old price or an old
+        share basis; on a suspect basis the per-share TTM fields
+        (``_PER_SHARE_RATIO_FIELDS``) go too, as they are on the old basis. Filing-driven
+        fields (margins, ...) are kept as cached."""
+        from data import split_basis
+
         first = _fmp_first_row(ratios)
         if first is None:
             return ratios
         row = dict(first)
         stamped = _finite_or_none(row.pop(_QUOTE_PRICE_STAMP, None))
+        row.pop(_QUOTE_AT_STAMP, None)
         q = _fmp_first_row(quote)
         fresh = _finite_or_none(q.get("price")) if q is not None else None
-        factor = None
-        if stamped is not None and fresh is not None and stamped >= 1e-12 and fresh >= 1e-12:
-            factor = fresh / stamped
-            if abs(factor - 1.0) > _RATIOS_RESCALE_MAX_MOVE:
-                factor = None
+        if check is None:
+            check = split_basis.price_factor(stamped, fresh)
+        factor = check.factor
         for key in _PRICE_SCALED_RATIO_FIELDS:
             if key not in row:
                 continue
@@ -1388,24 +1393,33 @@ class FMPProvider(MarketDataProvider):
                 continue
             val = _finite_or_none(row.get(key))
             row[key] = val / factor if (val is not None and factor is not None) else None
+        if check.suspect:
+            for key in _PER_SHARE_RATIO_FIELDS:
+                if key in row:
+                    row[key] = None
         return [row]
 
     @staticmethod
-    def _ratios_stamp_moved_too_far(ratios: Any, quote: Any) -> bool:
-        """True when a cached ratios-ttm payload's stamped price and the fresh
-        quote price are both usable and differ by more than
-        ``_RATIOS_RESCALE_MAX_MOVE`` (relative): the payload is stale (likely
-        a split) and must be refetched, not rescaled. Never raises."""
+    def _ratios_basis_check(symbol: str, ratios: Any, quote: Any) -> Any:
+        """The :class:`data.split_basis.BasisCheck` for a cached ratios-ttm payload against
+        the fresh quote: a reason other than ``restamped`` / ``no_price`` means the
+        per-share basis may have changed and the payload must be refetched, not rescaled.
+        May fetch the day's split calendar (one request per ET day). Never raises."""
+        from data import split_basis
+
         try:
             first = _fmp_first_row(ratios)
             q = _fmp_first_row(quote)
             stamped = _usable_price(first.get(_QUOTE_PRICE_STAMP)) if first is not None else None
             fresh = _usable_price(q.get("price")) if q is not None else None
-            if stamped is None or fresh is None:
-                return False
-            return abs(fresh / stamped - 1.0) > _RATIOS_RESCALE_MAX_MOVE
+            at = _finite_or_none(first.get(_QUOTE_AT_STAMP)) if first is not None else None
+            as_of = datetime.fromtimestamp(at, tz=timezone.utc) if at is not None else None
+            return split_basis.check_price_basis(
+                symbol, as_of, stamped, fresh,
+                now_utc=datetime.fromtimestamp(_wall_clock(), tz=timezone.utc), allow_fetch=True,
+            )
         except Exception:  # pragma: no cover - defensive
-            return False
+            return split_basis.BasisCheck(None, split_basis.NO_PRICE)
 
     def _quote_payload(self, symbol: str, reuse_seconds: float = 0.0) -> Any:
         """Raw ``/quote`` payload: the ONE place this provider calls FMP for a
@@ -1969,16 +1983,20 @@ class FMPProvider(MarketDataProvider):
                 return _stamp_quote_price(fmp_client.ratios_ttm(s), quote)
 
             ratios_ttm, ratios_cached = self._static_payload(symbol, "ratios_ttm", _fetch_ratios)
-            if ratios_cached and self._ratios_stamp_moved_too_far(ratios_ttm, quote):
-                # The price moved past _RATIOS_RESCALE_MAX_MOVE since the
-                # cached payload was fetched (likely a split: its per-share
-                # figures are on the old basis). Refetch; if that fails, the
-                # cached copy's price ratios are dropped below, never rescaled.
-                refetched, _ = self._static_payload(symbol, "ratios_ttm", _fetch_ratios, refresh=True)
-                if refetched is not None:
-                    ratios_ttm, ratios_cached = refetched, False
+            ratios_check = None
             if ratios_cached:
-                ratios_ttm = self._refresh_cached_ratios(ratios_ttm, quote)
+                ratios_check = self._ratios_basis_check(symbol, ratios_ttm, quote)
+                if ratios_check.suspect:
+                    # The per-share basis may have changed since the cached payload was
+                    # priced (a price move past split_basis.RESCALE_MAX_MOVE, a split or
+                    # stock dividend on the calendar, or an unknown calendar and a fall).
+                    # Refetch; if that fails, the cached copy's price ratios and per-share
+                    # fields are dropped below, never rescaled.
+                    refetched, _ = self._static_payload(symbol, "ratios_ttm", _fetch_ratios, refresh=True)
+                    if refetched is not None:
+                        ratios_ttm, ratios_cached = refetched, False
+            if ratios_cached:
+                ratios_ttm = self._refresh_cached_ratios(ratios_ttm, quote, ratios_check)
             # income-statement-ttm is not on this plan (measured 402s; it is in
             # fmp_client.NOT_IN_PLAN_PATHS), so it is not requested at all:
             # map_fundamentals takes trailing EPS from ratios-ttm's

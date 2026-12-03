@@ -1,0 +1,154 @@
+"""``data/split_calendar.py``: the once-per-ET-day FMP ``/splits-calendar`` fetch behind the
+fundamentals price-basis guard (batch review 17 br009). Offline: ``fmp_client.splits_calendar``
+is a counting fake; the root conftest redirects ``LOCAL_DATA_ROOT`` per test and restores
+``_STATE`` (``tests/_process_global_caches.py``).
+"""
+from __future__ import annotations
+
+import threading
+import time
+from datetime import date
+
+import pytest
+
+from data import fmp_client
+from data import split_calendar as sc
+from settings import settings
+
+TODAY = date(2026, 12, 3)
+
+
+def _row(sym, d, num, den, kind="stock-split"):
+    return {"symbol": sym, "date": d, "numerator": num, "denominator": den, "splitType": kind}
+
+
+@pytest.fixture
+def fake(monkeypatch):
+    state = {"calls": [], "payload": [], "delay": 0.0}
+
+    def _fn(from_date, to_date):
+        state["calls"].append((from_date, to_date))
+        if state["delay"]:
+            time.sleep(state["delay"])
+        if isinstance(state["payload"], Exception):
+            raise state["payload"]
+        return state["payload"]
+
+    monkeypatch.setattr(fmp_client, "splits_calendar", _fn)
+    monkeypatch.setattr(settings, "FUNDAMENTALS_STATIC_TTL_SECONDS", 259_200)
+    monkeypatch.setattr(settings, "FUNDAMENTALS_STALE_FALLBACK_MAX_DAYS", 4)
+    return state
+
+
+def test_window_follows_the_longer_of_the_ttl_and_the_fallback_age(fake, monkeypatch):
+    assert sc.window_days() == 7                                   # max(3, 4) + 3
+    monkeypatch.setattr(settings, "FUNDAMENTALS_STATIC_TTL_SECONDS", 10 * 86_400 + 1)
+    assert sc.window_days() == 14                                  # ceil(10.0..) = 11, + 3
+    monkeypatch.setattr(settings, "FUNDAMENTALS_STATIC_TTL_SECONDS", 86_400)
+    monkeypatch.setattr(settings, "FUNDAMENTALS_STALE_FALLBACK_MAX_DAYS", 0)
+    assert sc.window_days() == 4
+    assert sc.window_start(TODAY) == date(2026, 11, 29)
+
+
+def test_fetches_the_window_once_and_answers_each_symbol(fake):
+    fake["payload"] = [_row("CBSH", "2026-12-01", 21, 20, "stock-dividend"),
+                       _row("ZZZ", "2026-11-30", 1, 200), _row("AAA", "2026-12-02", 1, 1)]
+    assert sc.splits_between("CBSH", date(2026, 11, 30), TODAY, allow_fetch=True) == [date(2026, 12, 1)]
+    assert sc.splits_between("cbsh", date(2026, 12, 2), TODAY, allow_fetch=True) == []   # before start
+    assert sc.splits_between("ZZZ", date(2026, 11, 29), TODAY, allow_fetch=True) == [date(2026, 11, 30)]
+    assert sc.splits_between("AAA", date(2026, 11, 29), TODAY, allow_fetch=True) == []   # ratio 1 is no split
+    assert sc.splits_between("NONE", date(2026, 11, 29), TODAY, allow_fetch=True) == []
+    assert fake["calls"] == [("2026-11-26", "2026-12-03")]
+
+
+def test_start_before_the_window_is_unknown(fake):
+    assert sc.splits_between("AAA", date(2026, 11, 25), TODAY, allow_fetch=True) is None
+    assert fake["calls"] == []
+
+
+def test_a_new_day_fetches_again(fake):
+    sc.splits_between("AAA", date(2026, 12, 1), TODAY, allow_fetch=True)
+    sc.splits_between("AAA", date(2026, 12, 2), date(2026, 12, 4), allow_fetch=True)
+    assert len(fake["calls"]) == 2
+
+
+def test_disk_copy_is_reused_after_a_restart_and_without_fetch_permission(fake):
+    fake["payload"] = [_row("AAA", "2026-12-02", 5, 4)]
+    assert sc.splits_between("AAA", date(2026, 12, 1), TODAY, allow_fetch=True) == [date(2026, 12, 2)]
+    assert sc._disk_path().is_file()
+    sc.reset_cache()                                               # a fresh process
+    fake["payload"] = RuntimeError("must not be called")
+    assert sc.splits_between("AAA", date(2026, 12, 1), TODAY, allow_fetch=False) == [date(2026, 12, 2)]
+    sc.reset_cache()
+    assert sc.splits_between("AAA", date(2026, 12, 1), TODAY, allow_fetch=True) == [date(2026, 12, 2)]
+    assert len(fake["calls"]) == 1
+
+
+def test_no_fetch_permission_and_nothing_stored_is_unknown(fake):
+    assert sc.splits_between("AAA", date(2026, 12, 1), TODAY, allow_fetch=False) is None
+    assert fake["calls"] == []
+
+
+def test_concurrent_callers_share_one_request(fake):
+    fake["delay"] = 0.05
+    fake["payload"] = [_row("AAA", "2026-12-02", 5, 4)]
+    results = []
+    threads = [threading.Thread(target=lambda: results.append(
+        sc.splits_between("AAA", date(2026, 12, 1), TODAY, allow_fetch=True))) for _ in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert results == [[date(2026, 12, 2)]] * 8
+    assert len(fake["calls"]) == 1
+
+
+def test_failure_is_remembered_for_the_retry_window_then_retried(fake, monkeypatch):
+    clock = {"t": 1000.0}
+    monkeypatch.setattr(sc, "_monotonic", lambda: clock["t"])
+    fake["payload"] = fmp_client.FMPUnavailable("down")
+    assert sc.splits_between("AAA", date(2026, 12, 1), TODAY, allow_fetch=True) is None
+    clock["t"] += 899
+    assert sc.splits_between("BBB", date(2026, 12, 1), TODAY, allow_fetch=True) is None
+    assert len(fake["calls"]) == 1
+    clock["t"] += 2                                                # 901 s after the failure
+    fake["payload"] = [_row("AAA", "2026-12-02", 5, 4)]
+    assert sc.splits_between("AAA", date(2026, 12, 1), TODAY, allow_fetch=True) == [date(2026, 12, 2)]
+    assert len(fake["calls"]) == 2
+
+
+def test_out_of_plan_endpoint_is_unknown_without_a_request(fake, monkeypatch):
+    monkeypatch.setattr(fmp_client, "is_endpoint_out_of_plan", lambda path: path == "splits-calendar")
+    assert sc.splits_between("AAA", date(2026, 12, 1), TODAY, allow_fetch=True) is None
+    assert fake["calls"] == []
+
+
+def test_malformed_rows_are_dropped_individually(fake):
+    fake["payload"] = [
+        _row("GOOD", "2026-12-02", 2, 1), _row("BADDATE", "not-a-date", 2, 1),
+        _row("NONUM", "2026-12-02", None, 1), _row("NEG", "2026-12-02", -2, 1),
+        _row("ZERO", "2026-12-02", 2, 0), "junk", {"date": "2026-12-02", "numerator": 2, "denominator": 1},
+    ]
+    assert sc.splits_between("GOOD", date(2026, 12, 1), TODAY, allow_fetch=True) == [date(2026, 12, 2)]
+    for sym in ("BADDATE", "NONUM", "NEG", "ZERO"):
+        assert sc.splits_between(sym, date(2026, 12, 1), TODAY, allow_fetch=True) == []
+
+
+@pytest.mark.parametrize("payload", [{"error": "x"}, "oops", None,
+                                     [_row("AAA", "2026-12-02", 2, 1)] * sc._ROW_CAP_SUSPECT])
+def test_non_list_or_possibly_truncated_answer_is_unknown(fake, payload):
+    fake["payload"] = payload
+    assert sc.splits_between("AAA", date(2026, 12, 1), TODAY, allow_fetch=True) is None
+    assert not sc._disk_path().exists()                            # never stored
+
+
+def test_just_under_the_row_cap_is_trusted(fake):
+    fake["payload"] = [_row(f"S{i}", "2026-12-02", 2, 1) for i in range(sc._ROW_CAP_SUSPECT - 1)]
+    assert sc.splits_between("S5", date(2026, 12, 1), TODAY, allow_fetch=True) == [date(2026, 12, 2)]
+
+
+def test_splits_calendar_client_path_and_params(monkeypatch):
+    seen = {}
+    monkeypatch.setattr(fmp_client, "_fmp_get", lambda path, params=None, **kw: seen.update(p=path, q=params) or [])
+    assert fmp_client.splits_calendar("2026-11-26", "2026-12-03") == []
+    assert seen == {"p": "splits-calendar", "q": {"from": "2026-11-26", "to": "2026-12-03"}}

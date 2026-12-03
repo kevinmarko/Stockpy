@@ -273,7 +273,9 @@ never `last_price`.
   days old. Price keys are removed (the dashboard's decision `Price` falls back to `Price_Tech`);
   `trailingPE`, `priceToBook`, `marketCap` and `dividendYield` are restamped to the cycle's close
   (`today / as-of price`, same rule as a cached ratios-ttm), or set to NaN with no as-of price, no
-  close, or a move over 25%. Each fill is tagged `_stale_as_of` / `_stale_source` /
+  close, or a basis change `data/split_basis.py::check_price_basis` refuses (a move over 25%, a
+  split or stock dividend on the FMP split calendar since the copy was priced, or, calendar unknown, a fall
+  over 5%; the fill never fetches the calendar). Each fill is tagged `_stale_as_of` / `_stale_source` /
   `_stale_price_basis`. Read-only.
 - **Beta** (`FMPProvider._compute_beta`) reads symbol and SPY daily closes from `HistoricalStore` when the
   store holds at least `_BETA_MIN_STORED_OBS` (252) returns inside the ~806-calendar-day beta window (FMP
@@ -283,7 +285,10 @@ never `last_price`.
   `FMP_BARS_ADJUSTMENT="dividend-adjusted"`. Fewer stored returns: the network leg as before. Missing → NaN.
 - **TTM fundamentals** (FMP PR 4): `key-metrics-ttm` and `ratios-ttm` share the static cache. A cached
   `ratios-ttm` row carries the quote price it was fetched with (`_QUOTE_PRICE_STAMP`); its P/E, P/B and
-  dividend yield are rescaled to the fresh quote (`FMPProvider._refresh_cached_ratios`) or dropped. The
+  dividend yield are rescaled to the fresh quote (`FMPProvider._refresh_cached_ratios`) or dropped; the
+  payload is refetched, not rescaled, when `data/split_basis.py::check_price_basis` sees a basis change (a
+  move over 25%, an ex-date on `data/split_calendar.py`'s once-per-ET-day FMP `splits-calendar` since the
+  stamp (`_QUOTE_AT_STAMP`), or, calendar unknown, a fall over 5%). The
   outage rule below treats a cached TTM payload as not fresh.
 - **API bar cache** (`shared/api_bar_cache.py`, API processes only, not the daemon path): per-(symbol,
   lookback, ET date) frames for `API_BAR_CACHE_TTL_SECONDS`, single-flight, copies in and out; never

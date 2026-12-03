@@ -27,9 +27,10 @@ What a filled payload may say, field by field:
   today's technical close with the factor ``today_close / as_of_price``, the
   same rule the live path applies to a cached ratios-ttm payload
   (``CompositeProvider._refresh_cached_ratios``). Without a usable as-of price
-  or today's close, or when the price moved more than
-  ``_RESTAMP_MAX_MOVE`` (likely a split: the per-share basis changed), they
-  are set to NaN ("not reported"). NaN, not removed, so the processing
+  or today's close, or when ``data/split_basis.py``'s rule refuses it (a move past
+  25%, a split or stock dividend on the split calendar since the copy was priced, or,
+  with the calendar unknown, a fall of more than 5%: the per-share basis may have
+  changed), they are set to NaN ("not reported"). NaN, not removed, so the processing
   step's ``fundamentals_history`` overlay (``info.setdefault``) cannot put an
   unscaled stored value back.
 * Per-share fields (``trailingEps``, ``bookValue``; and, when the copy has
@@ -88,8 +89,8 @@ PRICE_SCALED_KEYS: Tuple[str, ...] = ("trailingPE", "priceToBook", "marketCap")
 #: Inversely proportional to the share price.
 PRICE_INVERSE_KEYS: Tuple[str, ...] = ("dividendYield",)
 #: Per-share fields on the copy's per-share basis (batch review 17 br007). When the restamp gives up
-#: (price basis "dropped": no as-of price or close, or a move past ``_RESTAMP_MAX_MOVE``, likely a
-#: split) they are set to NaN too, only where the copy has the key. ``trailingEps`` and ``bookValue``
+#: (price basis "dropped": no as-of price or close, or a basis change the split rule of
+#: ``data/split_basis.py`` refuses) they are set to NaN too, only where the copy has the key. ``trailingEps`` and ``bookValue``
 #: are the ones the pipeline reads (``FundamentalDataDTO.from_raw_dict``; the FMP mapper
 #: ``map_fundamentals`` emits no other per-share key); the dividend per-share keys are yfinance-shaped
 #: siblings a disk copy may carry.
@@ -97,10 +98,6 @@ PER_SHARE_KEYS: Tuple[str, ...] = (
     "trailingEps", "forwardEps", "bookValue", "dividendRate", "trailingAnnualDividendRate",
     "lastDividendValue",
 )
-#: The live path's cached-ratios guard (data/market_data.py
-#: ``_RATIOS_RESCALE_MAX_MOVE``): past this relative move the per-share basis
-#: is suspect (a split), so the price-dependent fields are dropped instead.
-_RESTAMP_MAX_MOVE = 0.25
 
 
 def _positive_finite(value: Any) -> Optional[float]:
@@ -151,9 +148,20 @@ def today_close_from_bars(frame: Any) -> Optional[float]:
         return None
 
 
-def _prepare_info(raw: Dict[str, Any], today_close: Optional[float]) -> Tuple[Dict[str, Any], str]:
+def _prepare_info(
+    raw: Dict[str, Any],
+    today_close: Optional[float],
+    *,
+    symbol: str = "",
+    as_of_utc: Optional[datetime] = None,
+    now_utc: Optional[datetime] = None,
+) -> Tuple[Dict[str, Any], str]:
     """A copy of ``raw`` with price keys removed and price-dependent fields
-    restamped to ``today_close`` (or NaN). Returns ``(info, price_basis)``."""
+    restamped to ``today_close`` (or NaN). Returns ``(info, price_basis)``.
+
+    Whether the restamp is allowed is ``data.split_basis.check_price_basis``, the rule the
+    live path shares, with ``allow_fetch=False``: this salvage path never calls a vendor,
+    it reads the day's split calendar only if the live path already stored it."""
     info = dict(raw)
     as_of_price = None
     for key in _AS_OF_PRICE_KEYS:
@@ -166,11 +174,14 @@ def _prepare_info(raw: Dict[str, Any], today_close: Optional[float]) -> Tuple[Di
     # passed separately (or dropped), the price stamp is a market_data detail.
     info.pop("_dividends_series", None)
     info.pop("_stockpyQuotePrice", None)
-    factor = None
-    if as_of_price is not None and today_close is not None:
-        factor = today_close / as_of_price
-        if abs(factor - 1.0) > _RESTAMP_MAX_MOVE:
-            factor = None
+    info.pop("_stockpyQuoteAt", None)
+    from data import split_basis
+
+    check = split_basis.check_price_basis(
+        symbol, as_of_utc, as_of_price, today_close,
+        now_utc=now_utc or datetime.now(timezone.utc), allow_fetch=False,
+    )
+    factor = check.factor
     nan = float("nan")
     for key in PRICE_SCALED_KEYS:
         if key in info:
@@ -281,7 +292,9 @@ def last_known_good_fills(
             if up in wanted and up not in chosen and _within_age(ts, now, max_age):
                 chosen[up] = (raw, ts, SOURCE_FUNDAMENTALS_HISTORY)
         for up, (payload, ts, source) in chosen.items():
-            info, basis = _prepare_info(payload, closes.get(up))
+            info, basis = _prepare_info(
+                payload, closes.get(up), symbol=up, as_of_utc=ts, now_utc=now,
+            )
             if source == SOURCE_DISK_CACHE and isinstance(payload.get("_dividends_series"), pd.Series):
                 dividends = payload["_dividends_series"]
             else:
