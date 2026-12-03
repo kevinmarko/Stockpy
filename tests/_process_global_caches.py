@@ -158,6 +158,9 @@ RESETTABLE: Tuple[ProcessCache, ...] = (
     ProcessCache("execution.paper_corporate_actions", "_WARNED_DISAGREEMENTS", "container", None),
     ProcessCache("data.fmp_feeds_company", "_EARNINGS_MEMO", "container", None),
     ProcessCache("data.fmp_feeds_company", "_EARNINGS_MEMO_KEY_LOCKS", "container", None),
+    # CNN-LSTM worker's loaded-model LRU: keyed by path + (mtime_ns, size), so a test's fake
+    # model would be served to a later test that reuses the path.
+    ProcessCache("cnn_lstm_worker", "_MODEL_CACHE", "container", None),
 )
 
 RESETTABLE_NAMES = frozenset(c.name for c in RESETTABLE)

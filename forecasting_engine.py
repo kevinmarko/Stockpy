@@ -1731,6 +1731,17 @@ class ForecastingEngine:
             return False, 300.0, 1
 
     @staticmethod
+    def _cnn_lstm_model_cache_max() -> int:
+        """``settings.CNN_LSTM_MODEL_CACHE_MAX_MODELS``: how many loaded
+        cached-inference models the CNN-LSTM worker keeps (0 = reload every
+        call). A settings-read failure uses the shipped default."""
+        try:
+            from settings import settings as _s
+            return int(getattr(_s, "CNN_LSTM_MODEL_CACHE_MAX_MODELS", 320))
+        except Exception:  # noqa: BLE001
+            return 320
+
+    @staticmethod
     def _cnn_lstm_walkforward_enabled() -> bool:
         """Read ``settings.FORECAST_CNN_LSTM_WALKFORWARD_SCALING`` (default
         False). A settings-read failure never blocks a forecast."""
@@ -1921,7 +1932,8 @@ class ForecastingEngine:
                         from cnn_lstm_process_pool import run_in_subprocess
                         result = run_in_subprocess(
                             _LOAD_PREDICT_CNN_LSTM,
-                            (keras_path, last_window, len(horizons)),
+                            (keras_path, last_window, len(horizons),
+                             self._cnn_lstm_model_cache_max()),
                             timeout_seconds=timeout_seconds,
                             max_workers=pool_workers,
                         )

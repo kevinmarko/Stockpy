@@ -61,6 +61,9 @@ except ImportError:
     TENSORFLOW_AVAILABLE = False
 
 import logging
+import os
+import threading
+from collections import OrderedDict
 
 import numpy as np
 from typing import Any, Dict, Optional, Tuple
@@ -223,10 +226,64 @@ def fit_predict_cnn_lstm(
     }
 
 
+# In-worker cache of loaded inference models (docs/known_issues/
+# cnn_lstm_inference_model_cache_2026_12.md). The worker process is persistent
+# (cnn_lstm_process_pool.py), and a daemon cycle calls load_predict_cnn_lstm
+# once per tracked symbol on the same ~135 KB file every cycle until the
+# retrain window refits it, so reloading each time (~40 ms) plus the
+# ``predict`` call's own per-call overhead (~40 ms) dominated the forecasting
+# step. Keyed by path and validated against the file's (mtime_ns, size), so a
+# refit that rewrites the file reloads it. LRU-bounded: a cyclic scan over N
+# symbols misses every time once N exceeds the bound, so the default sits
+# above the tracked universe (~260). Measured ~1.2 MB resident per cached model.
+DEFAULT_MODEL_CACHE_MAX = 320
+_MODEL_CACHE: "OrderedDict[str, Tuple[int, int, Any]]" = OrderedDict()
+_MODEL_CACHE_LOCK = threading.Lock()
+
+
+def _file_signature(path: str) -> Optional[Tuple[int, int]]:
+    """(mtime_ns, size) of ``path``, or None when it cannot be stat'ed (the
+    caller then takes the uncached load path, which raises as before)."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return st.st_mtime_ns, st.st_size
+
+
+def _cached_model(keras_path: str, max_models: int) -> Tuple[Any, bool]:
+    """(model, cached). Returns a cached model when the file is unchanged,
+    else loads it (and caches it when the bound and the file allow)."""
+    sig = _file_signature(keras_path) if max_models > 0 else None
+    if sig is None:
+        with _MODEL_CACHE_LOCK:
+            _MODEL_CACHE.pop(keras_path, None)
+        return load_model(keras_path), False
+    with _MODEL_CACHE_LOCK:
+        entry = _MODEL_CACHE.get(keras_path)
+        if entry is not None and entry[0] == sig[0] and entry[1] == sig[1]:
+            _MODEL_CACHE.move_to_end(keras_path)
+            return entry[2], True
+        _MODEL_CACHE.pop(keras_path, None)
+    model = load_model(keras_path)
+    with _MODEL_CACHE_LOCK:
+        _MODEL_CACHE[keras_path] = (sig[0], sig[1], model)
+        while len(_MODEL_CACHE) > max_models:
+            _MODEL_CACHE.popitem(last=False)
+    return model, True
+
+
+def clear_model_cache() -> None:
+    """Drop every cached model (tests / explicit reset)."""
+    with _MODEL_CACHE_LOCK:
+        _MODEL_CACHE.clear()
+
+
 def load_predict_cnn_lstm(
     keras_path: str,
     last_window: np.ndarray,
     num_horizons: int,
+    max_cached_models: int = DEFAULT_MODEL_CACHE_MAX,
 ) -> Dict[str, Any]:
     """Load a persisted .keras model and predict on ``last_window``.
 
@@ -235,14 +292,23 @@ def load_predict_cnn_lstm(
     corrupt artifact, missing file) rather than degrading internally -- the
     caller already treats any exception here as "refit from scratch"
     (CONSTRAINT #6), matching the pre-isolation behavior exactly.
+
+    With ``max_cached_models > 0`` the loaded model is kept in the worker
+    (LRU, invalidated when the file's mtime or size changes) and called
+    directly (``model(x, training=False)``), which returns the same float32
+    values as ``predict`` bit for bit without its per-call dataset/function
+    setup. ``max_cached_models <= 0`` restores load-then-predict every call.
     """
     if not TENSORFLOW_AVAILABLE:
         raise RuntimeError("tensorflow is not importable in this worker process")
 
-    model = load_model(keras_path)
+    model, cached = _cached_model(keras_path, int(max_cached_models))
     if model.output_shape[-1] != num_horizons:
         raise ValueError("cached model horizon count mismatch")
-    pred_scaled = model.predict(last_window, verbose=0)[0]
+    if cached:
+        pred_scaled = np.asarray(model(last_window, training=False))[0]
+    else:
+        pred_scaled = model.predict(last_window, verbose=0)[0]
     return {"pred_scaled": [float(x) for x in pred_scaled]}
 
 
