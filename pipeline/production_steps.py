@@ -3620,7 +3620,15 @@ def _apply_portfolio_gross_cap(dashboard_df: pd.DataFrame, exclude: Optional[set
         # a "capped" flag on a name that never had exposure to cap.
         _affected = dashboard_df["Symbol"].map(lambda x: x in per_name and abs(per_name.get(x, 0.0)) > 1e-9)
         dashboard_df.loc[_affected, "Sizing_Was_Capped"] = "Yes"
-        dashboard_df.loc[_affected, "Sizing_Binding_Constraint"] = "portfolio_gross"
+        # The gross scalar is cycle-wide, not one asset's ceiling: it only
+        # supplies the label where no per-name binding exists (empty / NaN /
+        # cold_start_kelly_cap). A per-name ceiling or `escalation` (plain or the
+        # latched `escalation:<per-name>` form) is kept so
+        # the escalation streak still sees real per-name caps and the audit
+        # table shows escalation while it applies.
+        _existing = dashboard_df["Sizing_Binding_Constraint"]
+        _no_per_name = _existing.isna() | _existing.astype(str).str.strip().isin(["", "cold_start_kelly_cap", "None", "nan"])
+        dashboard_df.loc[_affected & _no_per_name, "Sizing_Binding_Constraint"] = "portfolio_gross"
 
 
 def _compute_xsec_momentum(
