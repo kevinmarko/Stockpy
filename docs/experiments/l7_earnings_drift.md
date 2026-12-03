@@ -419,3 +419,40 @@ Rules fixed now, from those findings:
      surprises by the split factor for that build. Live, it lasts one night (the next build's bars
      include the split); in the frozen read it could affect a name that split between the coverage
      end and the freeze night. The read records the bars' end (`data.end`); no correction is made.
+
+- 2026-12-03 (nightly `/earnings` fetch reuse, batch review 17 br006 follow-up; **registered method unchanged**,
+  recorded because it changes what the sleeve builder downloads each night). Before: every pass fetched FMP
+  `/earnings` (full history, about 21 KB a call) for every candidate, one call at a time, and threw the rows
+  away when the pinned date moved. Now `scripts/lab_sleeve_build.py` keeps each name's last rows in
+  `l7_events_store.json` (beside the dated `l7_events_<pinned>.pkl` caches, a name the pruner does not match)
+  and fetches a name again only when `validation/lab_events.py::l7_refetch_reason` says its rows may have
+  changed, judged on the stored rows and the pinned session: a report dated up to 14 days after it
+  (`upcoming`, the pre-event estimate is still being snapshotted), within 3 days up to it (`settling`), within
+  14 days up to it with no EPS actual yet (`pending_actual`, so a late actual is caught up as before), no row
+  after it while the next report could be due inside the 14 days (`next_unknown`, latest report at least 46
+  days old and under 200), or its per-name age cap of 7 to 13 days (`max_age`, staggered by a hash of the
+  symbol so the refresh is spread over the nights); a name with nothing stored, or with no dated row stored
+  (a new listing, an empty answer), is always fetched.
+  **Unchanged:** both arms and every rule above (usable-event rules, split check, surprise, entry, hold, the
+  top-fifth threshold); `record_pre_event_estimates` and `apply_pre_event_estimates` (the estimate a paper leg
+  reads is still the last one seen before the report, taken from a fetch inside the `upcoming` window, and a
+  paper-period event with no snapshot is still unusable, never filled with a revised value); `usable_events`
+  still drops every row dated after the pinned session; a failed fetch is still `None` (a failed refetch is
+  never replaced by the stored rows and keeps its old stamp, so it stays due), so no target is built from it
+  (an error event, retried next pass) and a `--freeze` refuses it (exit 3); the L7 read, its
+  `l7_events_<end>.pkl` and every frozen read (never re-run); no FMP call is added. Bad or missing store, or a
+  damaged entry: a full fetch for it. A dry run writes no store, and an entry 60 days older than the pinned
+  session is dropped when the store is written. **Disclosed limits** (each is staleness toward an earlier
+  value or a missed snapshot, never a future value): (1) if FMP moves a listed next report date more than 14
+  days earlier between two fetches, or lists a far-future placeholder row that hides a nearer report, the
+  name is refreshed only by its age cap (at most 13 days); the worst result is an event without a snapshot
+  (unusable, fail closed) or an actual caught up one fill late. (2) If FMP restates the actual or estimate
+  of a report more than 3 days old that already carries its actual, the restatement is seen only at the age
+  cap (at most 13 days later), so a target can differ from a full refetch's for up to that long; a full
+  refetch would have seen it the next night. Byte-identity with a full refetch is shown on the test fixture,
+  where the vendor changes rows only inside the windows, not claimed for every vendor behaviour. Measured on the 797 names with rows in the real cache of 2026-11-27 (a replay of this policy over
+  every 2026 weekday, not a live pass): a mean of 32.7% of those names refetched a night (the one name with no rows is now always due; 16% in the quiet months,
+  up to 50% in an earnings month), so about two thirds fewer calls and bytes; the measured cost of one
+  full-history call is 21.4 KB (12-01: 217 calls, 4,649,668 bytes). Tests:
+  `tests/test_lab_l7_fetch_reuse.py`. Plan and walkthrough:
+  `.claude/lab_l7_earnings_fetch_reuse_{implementation_plan,task,walkthrough}.md`.

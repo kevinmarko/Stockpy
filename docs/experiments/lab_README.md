@@ -1034,3 +1034,11 @@ on one bar series, with a re-score tool) once that lands.
   abort)"` with one push and not retried until the operator removes
   `lab_studies/.pit_abort_l8_value`. L8's universe, screen, gate and the dates rules are unchanged.
   Detail: `l8_value.md`, note of the same date.
+
+- 2026-12-03 (L7 nightly `/earnings` fetch reuse, batch review 17 br006 follow-up; no method change). The
+  sleeve builder no longer downloads every candidate's FMP `/earnings` history each night: it reuses each
+  name's last rows and fetches again only a name with a report ahead, just past or awaiting its actual, an
+  unknown next date, or past its per-name age cap of 7 to 13 days. The arms, the usable-event rules, the
+  pre-event estimate snapshots, the fail-closed fetch (no target, `--freeze` exit 3) and every frozen read
+  are unchanged; no FMP call is added. Detail and the disclosed limit: `l7_earnings_drift.md`, note of the
+  same date.

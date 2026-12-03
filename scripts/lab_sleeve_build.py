@@ -50,7 +50,11 @@ retried next pass"), and every target and universe record carries the store's
 re-adjustment. The snapshots under ``LOCAL_DATA_ROOT/lab_caches/scheduler`` share
 the reads' names. Nothing here fetches anything until a sleeve trades,
 except L7's pre-report EPS estimates (FMP ``/earnings`` for every candidate),
-snapshotted on every pass from merge (operator decision 4(d), 2026-11-30). No
+snapshotted on every pass from merge (operator decision 4(d), 2026-11-30). Those
+rows are not downloaded again every night: ``l7_events_store.json`` keeps each name's
+last rows, and only a name with a report ahead, just past or awaiting its actual, an
+unknown next date, or past its per-name age cap is fetched
+(``validation/lab_events.py::l7_refetch_reason``; study file note of 2026-12-03). No
 L7 or L8 target is built on a night when a member's vendor fetch failed.
 
 ``--rehearse YYYY-MM-DD`` builds every C1 arm's target for that signal day into a
@@ -75,7 +79,7 @@ import math
 import re
 import sys
 from dataclasses import dataclass, field
-from datetime import date, datetime, time, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
@@ -132,6 +136,51 @@ def prune_l7_event_caches(cache_dir: Path, current_end: str) -> List[str]:
     except Exception as exc:  # noqa: BLE001
         logger.debug("L7 events cache pruning skipped (%s)", exc)
     return removed
+
+
+#: The L7 rows reuse store (batch review 17 br006 follow-up, 2026-12-03): one undated JSON file beside the
+#: dated pickles, so :func:`prune_l7_event_caches` (exact ``l7_events_<date>.pkl`` pattern) never touches it.
+L7_STORE_NAME = "l7_events_store.json"
+L7_STORE_KIND = "fmp_earnings_rows_store"
+L7_STORE_VERSION = 1
+#: An entry this many days older than the pinned session is dropped when the store is written: a name still
+#: requested is refetched by its 7-13 day age cap long before, so only names that left the candidates go.
+L7_STORE_MAX_AGE_DAYS = 60
+
+
+def read_l7_store(path: Path) -> Dict[str, Dict[str, Any]]:
+    """``{SYMBOL: {"fetched_on": "YYYY-MM-DD", "rows": [...]}}`` from the reuse store, or ``{}`` when
+    it is missing, unreadable or of another kind or version. It is a cache, never a record: a bad
+    file only means a full fetch, and never raises."""
+    try:
+        path = Path(path)
+        if not path.exists():
+            return {}
+        payload = lab_files.read_json(path)
+        if (not isinstance(payload, dict) or payload.get("kind") != L7_STORE_KIND
+                or payload.get("version") != L7_STORE_VERSION or not isinstance(payload.get("items"), dict)):
+            logger.warning("L7 rows store %s is not a version-%s %s file; fetching in full", path, L7_STORE_VERSION,
+                           L7_STORE_KIND)
+            return {}
+        return {str(k): v for k, v in payload["items"].items()
+                if isinstance(v, dict) and isinstance(v.get("fetched_on"), str) and isinstance(v.get("rows"), list)
+                and all(isinstance(r, dict) for r in v["rows"])}
+    except Exception as exc:  # noqa: BLE001 -- a cache problem is a full fetch
+        logger.warning("L7 rows store %s unreadable (%s); fetching in full", path, exc)
+        return {}
+
+
+def write_l7_store(path: Path, items: Mapping[str, Mapping[str, Any]]) -> bool:
+    """Write the reuse store atomically. False (logged, nothing raised) when it cannot be written:
+    the next pass then simply fetches more."""
+    try:
+        text = lab_files.to_json({"kind": L7_STORE_KIND, "version": L7_STORE_VERSION, "items": dict(items)})
+        lab_files.replace_atomic(Path(path), text + "\n")
+        return True
+    except Exception as exc:  # noqa: BLE001 -- never stops the pass
+        logger.warning("L7 rows store %s not written (%s)", path, exc)
+        return False
+
 
 #: NYSE's regular open, a fixed exchange constant (not a tunable): a mark is
 #: taken only before the next session opens, so the lab's positions (it trades
@@ -774,6 +823,8 @@ class SleeveBuilder:
     #: cache (review lr010, for the L7/L8 code paths).
     symbol_cache_dir: Optional[Path] = None
     events: List[le.Event] = field(default_factory=list)
+    #: The last :meth:`_l7_rows` call's fetch counts (requested, reused, refetched, failed, reasons).
+    l7_fetch_stats: Dict[str, Any] = field(default_factory=dict)
 
     # -- plumbing --------------------------------------------------------
     def __post_init__(self) -> None:
@@ -848,13 +899,41 @@ class SleeveBuilder:
         return load
 
     def _l7_rows(self, symbols: List[str], end: str) -> Dict[str, Any]:
-        """FMP /earnings rows for ``symbols`` (``None`` = the fetch failed),
-        through the reads' cache name for ``end``."""
-        rows = bt.load_symbol_cache(symbols, self.events_fetch, self.symbol_cache_dir / f"l7_events_{end}.pkl",
-                                    kind="fmp_earnings_rows", as_of=end, keep=lambda r: r is not None)
+        """FMP /earnings rows for ``symbols`` (``None`` = the fetch failed).
+
+        A symbol is fetched through the reads' cache name for ``end`` only when
+        ``lab_events.l7_refetch_reason`` says its stored rows may have changed (a report
+        ahead, just past or awaiting its actual, an unknown next date, or the per-name age
+        cap); every other symbol reuses the rows stored by an earlier pass
+        (:data:`L7_STORE_NAME`). A failed refetch stays ``None``: stored rows are never
+        returned in its place, so ``fetch_failures`` still refuses the target (and the
+        frozen read), and its stored entry keeps its old stamp, so it stays due."""
+        from validation import lab_events
+
+        pinned = date.fromisoformat(end)
+        store_path = self.symbol_cache_dir / L7_STORE_NAME
+        store = read_l7_store(store_path)
+        reuse, refetch = lab_events.l7_reuse_plan(symbols, store, pinned)
+        fetched: Dict[str, Any] = {}
+        if refetch:
+            fetched = bt.load_symbol_cache(list(refetch), self.events_fetch,
+                                           self.symbol_cache_dir / f"l7_events_{end}.pkl",
+                                           kind="fmp_earnings_rows", as_of=end, keep=lambda r: r is not None)
+        rows: Dict[str, Any] = {s: store[s]["rows"] for s in reuse}
+        rows.update(fetched)
+        ok = {s: v for s, v in fetched.items() if v is not None}
+        if ok and not self.dry_run:         # a dry run writes no new file (the dated pickle is the old cache)
+            keep_from = (pinned - timedelta(days=L7_STORE_MAX_AGE_DAYS)).isoformat()
+            merged = {**store, **{s: {"fetched_on": end, "rows": list(v)} for s, v in ok.items()}}
+            write_l7_store(store_path, {s: e for s, e in merged.items() if e["fetched_on"][:10] >= keep_from})
+        reasons: Dict[str, int] = {}
+        for why in refetch.values():
+            reasons[why] = reasons.get(why, 0) + 1
+        self.l7_fetch_stats = {"requested": len(symbols), "reused": len(reuse), "refetched": len(refetch),
+                               "failed": len(fetched) - len(ok), "reasons": dict(sorted(reasons.items()))}
         if not self.dry_run:
             prune_l7_event_caches(self.symbol_cache_dir, end)   # br17-006: one dated file per night
-        return rows
+        return {s: rows.get(s) for s in symbols}
 
     def _l8_loader(self, end: str) -> L8Loader:
         def load(members: Sequence[str]):
@@ -1089,7 +1168,8 @@ class SleeveBuilder:
         not at L7's paper start, so every report from the start on has its
         estimate seen before the report. Every candidate is covered (a superset
         of L7's members), with the reads' cache name, so the L7 target build of
-        the same pass reuses the rows. Stops once L7 is decided not to trade. A
+        the same pass reuses the rows. A name whose stored rows cannot have changed (no report
+        ahead, just past or awaiting its actual) is not fetched again (:meth:`_l7_rows`). Stops once L7 is decided not to trade. A
         failed fetch only skips that name tonight (retried next pass)."""
         rec = le.read_record(le.group_path(self.output_dir, "l7_earnings_drift"))
         if rec is not None and rec.get("trades") is not True:
@@ -1099,9 +1179,13 @@ class SleeveBuilder:
         rows = self._l7_rows(symbols, pinned.isoformat())
         n = record_pre_event_estimates(self.output_dir, rows, pinned, now_utc=self.now_utc)
         failed = bt.fetch_failures(rows, symbols)
+        st = self.l7_fetch_stats
+        reasons = ", ".join(f"{k} {v}" for k, v in (st.get("reasons") or {}).items()) or "none"
         self.emit("estimates_snapshot", "l7",
                   f"{n} pre-report EPS estimates recorded or updated for {len(symbols)} names; "
-                  f"{failed['failed']} fetches failed (retried next pass)", push=False)
+                  f"{failed['failed']} fetches failed (retried next pass); "
+                  f"/earnings fetched for {st.get('refetched', 0)} of {st.get('requested', len(symbols))} names, "
+                  f"{st.get('reused', 0)} reused from the store (refetch reasons: {reasons})", push=False)
 
     # -- safety stops (C1 PR 2) --------------------------------------------
     def evaluate_stops(self, trading: Mapping[str, le.TradingSleeve], pinned: date) -> None:
