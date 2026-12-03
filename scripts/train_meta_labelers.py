@@ -109,6 +109,20 @@ _DEFAULT_UNIVERSE: Tuple[str, ...] = (
     "CAT", "HON",                                             # industrials
 )
 
+# br004 (batch review 18, operator decision 2026-12-03): minimum breadth of the
+# training panel. A signal is NOT trained when fewer than this share of the
+# REQUESTED universe survives in the price panel (symbols with no bars or
+# < 200 bars are dropped, never substituted). Plain constants, not settings;
+# the 0.80 mirrors settings.DATA_FETCH_PARTIAL_MIN_COVERAGE without coupling.
+MIN_PANEL_COVERAGE: float = 0.80
+
+# Signals whose primary-signal target is a rank ACROSS the surviving names
+# (see _build_primary_signal_series): a rank over a handful of names is a
+# different object from the production signal, so they also need an absolute
+# minimum number of names.
+_CROSS_SECTIONAL_SIGNAL_IDS: frozenset = frozenset({"cross_sectional_momentum"})
+MIN_CROSS_SECTIONAL_NAMES: int = 8
+
 # Requested real-data lookback for _build_price_panel's live fetch, in
 # calendar days. NOTE: the actual ceiling delivered today is ~5 years, not
 # this constant's face value -- CompositeProvider's yfinance path
@@ -282,6 +296,34 @@ def _build_price_panel(
             len(dropped), len(universe), ", ".join(dropped),
         )
     return panel
+
+
+def _panel_refusal_reason(
+    signal_id: str,
+    universe: Tuple[str, ...],
+    panel: Dict[str, pd.Series],
+) -> Optional[str]:
+    """Why ``signal_id`` must not train on ``panel``, or None when it may.
+
+    Refuses when fewer than ``MIN_PANEL_COVERAGE`` of the requested universe
+    survived, and, for cross-sectional signals, when fewer than
+    ``MIN_CROSS_SECTIONAL_NAMES`` names did. Fails closed on an empty
+    request (CONSTRAINT #6); never substitutes data.
+    """
+    requested = len(dict.fromkeys(universe))
+    survived = len(panel)
+    if requested == 0 or survived / requested < MIN_PANEL_COVERAGE - 1e-12:
+        return (
+            f"only {survived}/{requested} requested symbols have usable price "
+            f"history (floor: {MIN_PANEL_COVERAGE:.0%} of the requested universe)"
+        )
+    if signal_id in _CROSS_SECTIONAL_SIGNAL_IDS and survived < MIN_CROSS_SECTIONAL_NAMES:
+        return (
+            f"only {survived}/{requested} requested symbols have usable price "
+            f"history (floor for a cross-sectional signal: "
+            f"{MIN_CROSS_SECTIONAL_NAMES} names)"
+        )
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -839,7 +881,9 @@ def train_signal(
     hours (CLI ``--force``); a refusal raises ``NotAdmitted``.
 
     Returns the saved pickle path, or None if training was skipped (insufficient
-    data). A training failure is logged and returns None.
+    data, or a thin price panel: see ``MIN_PANEL_COVERAGE`` and
+    ``MIN_CROSS_SECTIONAL_NAMES``, checked before anything is written). A
+    training failure is logged and returns None.
 
     ``models_dir`` (default: ``ml.meta_labeling``'s machine-global models dir)
     is where the pickle goes; ``registry_path`` the registry row's file.
@@ -872,6 +916,16 @@ def train_signal(
         universe, force_synthetic=force_synthetic, lookback_days=lookback_days, seed=sig_seed,
         force_admission=force_admission,
     )
+
+    # br004: refuse a thin panel BEFORE any fit, pickle save, CPCV or registry
+    # write, so the previous model file and registry row stay untouched.
+    refusal = _panel_refusal_reason(signal_id, universe, panel)
+    if refusal is not None:
+        logger.warning(
+            "Meta-labeler %r: %s -- not trained; the previous model and "
+            "registry row are left unchanged.", signal_id, refusal,
+        )
+        return None
 
     primary_series_by_symbol = _build_primary_signal_series(signal_id, panel)
     X, y_primary, y_barrier, event_times = _assemble_training_set(panel, primary_series_by_symbol)
