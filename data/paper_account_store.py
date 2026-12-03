@@ -663,6 +663,24 @@ class PaperCorporateActionCheck(Base):
     checked_at = Column(DateTime, nullable=False)
 
 
+class PaperCorporateActionFullCheck(Base):
+    """The last FULL per-symbol FMP ``/splits`` check of one symbol on this
+    ledger: the ET session it ran and the corporate-action anchor (earliest
+    booked instant) it covered. The paper-lab ledger's split calendar gate
+    (``execution/paper_corporate_actions.py``) reads it to tell a symbol whose
+    full split history was recently read from one that never was. One row per
+    ``(symbol, action_type)``, upserted; kept across ``reset_account`` like the
+    check markers (it only ever lets a later cycle skip a call, and a
+    reset account's later anchors are not earlier than the stored one)."""
+    __tablename__ = 'paper_corporate_action_full_checks'
+
+    symbol = Column(String(64), primary_key=True)
+    action_type = Column(String(16), primary_key=True)
+    session_date = Column(String(10), nullable=False)
+    anchor_utc = Column(DateTime, nullable=False)
+    checked_at = Column(DateTime, nullable=False)
+
+
 #: ``PaperTradeExclusion.source`` of a close a late split could not match.
 UNVERIFIED_SOURCE_SPLIT_UNMATCHED = "paper_split_unmatched"
 
@@ -3777,6 +3795,46 @@ class PaperAccountStore:
                         symbol=sym, session_date=session_date, action_type=action_type, checked_at=now))
                     n += 1
         return n
+
+    def split_full_checks(self, symbols: Iterable[str]) -> Dict[str, Tuple[str, datetime]]:
+        """``{SYMBOL: (session_date, anchor_utc)}`` of the last full ``/splits``
+        check of each given symbol (symbols never fully checked are absent).
+        A read-only store, a ledger without the table or any read error gives
+        ``{}``, which makes every caller take the full per-symbol path."""
+        syms = sorted({str(s).upper().strip() for s in symbols if s})
+        if not syms or self._readonly or not self._has_table(PaperCorporateActionFullCheck.__tablename__):
+            return {}
+        try:
+            out: Dict[str, Tuple[str, datetime]] = {}
+            with session_scope(self.Session) as session:
+                for i in range(0, len(syms), 500):
+                    for row in (session.query(PaperCorporateActionFullCheck)
+                                .filter(PaperCorporateActionFullCheck.action_type == "split",
+                                        PaperCorporateActionFullCheck.symbol.in_(syms[i:i + 500]))
+                                .all()):
+                        out[str(row.symbol).upper()] = (str(row.session_date), row.anchor_utc)
+            return out
+        except Exception as exc:  # noqa: BLE001 -- fail closed to the full path
+            logger.warning("paper store: full-check records unreadable (%s); full split checks", exc)
+            return {}
+
+    def mark_split_full_check(self, symbol: str, session_date: str, anchor: datetime) -> None:
+        """Upsert the symbol's last full ``/splits`` check (see
+        :meth:`split_full_checks`). Refused in read-only mode."""
+        if self._readonly:
+            raise RuntimeError("Cannot write corporate-action full checks in readonly mode.")
+        sym = str(symbol).upper().strip()
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+        with session_scope(self.Session) as session:
+            row = session.get(PaperCorporateActionFullCheck, (sym, "split"))
+            if row is None:
+                session.add(PaperCorporateActionFullCheck(
+                    symbol=sym, action_type="split", session_date=str(session_date)[:10],
+                    anchor_utc=anchor, checked_at=now))
+            else:
+                row.session_date = str(session_date)[:10]
+                row.anchor_utc = anchor
+                row.checked_at = now
 
     def corporate_action_applied(self, symbol: str, ex_date: str, action_type: str) -> bool:
         if not self._has_table("paper_corporate_actions"):

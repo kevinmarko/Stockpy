@@ -403,3 +403,26 @@ Branch `batch-review-12-fixes`; walkthrough `.claude/batch_review_12_fixes_walkt
 * **Not repaired.** Rule-shadow legs already divided by a past spin-off's factor (the
   `paper_corporate_actions` row's `shadow_legs_adjusted` > 0 for a `spin-off` event) are not
   repaired by this change; the live ledger is checked separately.
+
+## 2026-12-03: lab split calendar gate (branch `corporate-actions-split-calendar-gate`)
+
+The paper lab holds ~500 names, so its once-per-session per-symbol `/splits` calls were 39 (12-01),
+625 (12-02) and 564 (12-03) per day. On the **lab ledger only**, a symbol with no split marker today
+now skips that call when the day's `/splits-calendar` (`data/split_calendar.py::day_rows`, one shared
+fetch) is known, the symbol has a full-check record (`paper_corporate_action_full_checks`) within
+the calendar window whose anchor is not later than today's, the calendar has no unapplied ratio != 1
+split after the anchor, the cycle memo does not already hold its `/splits`, and it is not its weekly
+phase day (ET weekday 0-4 == `crc32(canonical symbol) % 5`). The marker is written as before and
+dividends run as before. A split is never applied from a calendar row; a calendar row `/splits` does
+not list is a WARNING plus `report.calendar_disagreements`, nothing applied. Unknown calendar, no
+record, an earlier anchor, a stale record, a read-only store or any error: the full per-symbol path.
+Setting `PAPER_CA_SPLIT_CALENDAR_ENABLED` (default on; off = today's path).
+
+**Main and sleeves ledgers are unchanged** (daily per-symbol full check): they have no price-evidence
+backstop and main feeds the paper track record and Kelly. The lab ledger has one (the lab marks'
+`unrecorded_split_days`, batch review 16 br013: a missed split is a mark gap, never a wrong mark).
+
+**Residual risk:** a split FMP lists more than 7 days after its ex-date (outside the calendar window)
+waits for that symbol's weekly phase day, up to 5 extra lab sessions, covered by the lab marks'
+price-evidence gap. A calendar row that is real but never applied (e.g. a spin-off kept as flagged)
+re-triggers a full check each day until it leaves the window.

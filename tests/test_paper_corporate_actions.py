@@ -11,7 +11,7 @@ import json
 import math
 import os
 import tempfile
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 
 import pytest
 from sqlalchemy import text
@@ -1614,3 +1614,297 @@ def test_split_ex_dates_lists_recorded_splits_per_symbol_only():
                                    numerator=1.0, denominator=4.0, ratio=0.25, applied_at=ENTRY))
     assert store.split_ex_dates(["x", "Z"]) == {"X": ["2025-06-02", "2026-03-02"]}
     assert store.split_ex_dates(["X", "Y"]) == {"X": ["2025-06-02", "2026-03-02"], "Y": ["2026-01-05"]}
+
+
+# ---------------------------------------------------------------------------
+# Lab split calendar gate (2026-12-03): the lab ledger skips per-symbol /splits
+# calls the day's /splits-calendar makes redundant. Main and sleeves never do.
+# ---------------------------------------------------------------------------
+class TestSplitCalendarGate:
+    """Fixture dates are illustrative. ``WED``/``THU`` are ET sessions on a
+    Wednesday/Thursday (weekly phase days 2 and 3); symbols are chosen so
+    their phase is not the day under test unless a test says so."""
+
+    WED = datetime(2026, 3, 4, 15, 0, tzinfo=timezone.utc)
+    THU = datetime(2026, 3, 5, 15, 0, tzinfo=timezone.utc)
+    WED_D = "2026-03-04"
+    RECORD_DAY = "2026-03-02"          # a full check inside the 7-day window
+
+    @pytest.fixture(autouse=True)
+    def _window(self, monkeypatch):
+        monkeypatch.setattr("settings.settings.FUNDAMENTALS_STATIC_TTL_SECONDS", 259_200)
+        monkeypatch.setattr("settings.settings.FUNDAMENTALS_STALE_FALLBACK_MAX_DAYS", 4)
+
+    @staticmethod
+    def _phase(sym):
+        from execution.paper_corporate_actions import _phase_day
+
+        return _phase_day(sym)
+
+    def _sym(self, phase_not_in=(), phase=None, prefix="Q"):
+        for i in range(500):
+            s = f"{prefix}{i}"
+            if phase is not None and self._phase(s) == phase:
+                return s
+            if phase is None and self._phase(s) not in phase_not_in:
+                return s
+        raise AssertionError("no symbol")
+
+    @staticmethod
+    def _lab_store():
+        url = "sqlite:///" + os.path.join(tempfile.mkdtemp(prefix="paper_ca_lab_"), "lab.db")
+        store = PaperAccountStore(db_url=url, ledger="lab")
+        store.reset_account(100_000.0)
+        return store
+
+    def _lab(self, syms, record=True):
+        store = self._lab_store()
+        for s in syms:
+            _open(store, symbol=s, sid="lab/control/a", coid=f"o-{s}")
+            if record:
+                store.mark_split_full_check(s, self.RECORD_DAY, ENTRY)
+        return store
+
+    @staticmethod
+    def _cal(rows):
+        from data import split_calendar as sc
+        from execution.paper_corporate_actions import SplitCalendarView
+
+        return lambda today: SplitCalendarView(sc.window_start(today), rows)
+
+    @staticmethod
+    def _row(sym, ex="2026-03-03", ratio=4.0):
+        return {"symbol": sym, "date": ex, "ratio": ratio}
+
+    def _run(self, store, *, now=None, rows=(), calendar="known", splits=None, memo_holds=None,
+             div_calls=None):
+        calls = []
+
+        def fetch(sym):
+            calls.append(sym)
+            if isinstance(splits, Exception):
+                raise splits
+            return (splits(sym) if callable(splits) else (splits or []))
+
+        def divs(sym):
+            if div_calls is not None:
+                div_calls.append(sym)
+            return []
+
+        cal = self._cal(list(rows)) if calendar == "known" else (lambda today: None)
+        rep = _run_ca(store, now=now or self.WED, fetch_splits=fetch, fetch_dividends=divs,
+                      split_calendar=cal, memo_holds_splits=memo_holds)
+        return rep, calls
+
+    def _marked(self, store, day=None):
+        return store.corporate_action_checked_symbols(day or self.WED_D, "split")
+
+    # 1
+    def test_lab_known_calendar_no_row_skips_the_call_and_still_runs_dividends(self):
+        a, b = self._sym((2, 5, 6)), self._sym((2, 5, 6), prefix="R")
+        store = self._lab([a, b])
+        divs: list = []
+        rep, calls = self._run(store, div_calls=divs)
+        assert calls == [] and self._marked(store) == {a, b}
+        assert sorted(rep.split_calendar_skipped) == sorted([a, b])
+        assert sorted(divs) == sorted([a, b])               # dividends exactly as today
+        assert rep.fetch_failed == {}
+
+    # 2
+    @pytest.mark.parametrize("ledger", ["main", "sleeves"])
+    def test_main_and_sleeves_ledgers_never_use_the_gate(self, ledger):
+        sym = self._sym((2,))
+        if ledger == "main":
+            store = _store()
+            _open(store, symbol=sym)
+        else:
+            url = "sqlite:///" + os.path.join(tempfile.mkdtemp(prefix="paper_ca_sl_"), "s.db")
+            store = PaperAccountStore(db_url=url, ledger="sleeves")
+            store.reset_account(100_000.0)
+            _open(store, symbol=sym, sid="module/momentum", coid="o-sl")
+        store.mark_split_full_check(sym, self.RECORD_DAY, ENTRY)
+        rep, calls = self._run(store)
+        assert store.ledger == ledger
+        assert calls == [sym] and rep.split_calendar_skipped == []
+
+    def test_setting_off_means_per_symbol(self, monkeypatch):
+        monkeypatch.setattr("settings.settings.PAPER_CA_SPLIT_CALENDAR_ENABLED", False)
+        sym = self._sym((2,))
+        store = self._lab([sym])
+        _, calls = self._run(store)
+        assert calls == [sym]
+
+    # 3
+    def test_calendar_row_triggers_one_call_and_applies_once(self):
+        sym = self._sym((2, 3, 4))
+        store = self._lab([sym])
+        row = self._row(sym)
+        rep, calls = self._run(store, rows=[row], splits=lambda s: _splits_payload(s, "2026-03-03"))
+        assert calls == [sym] and rep.split_calendar_skipped == []
+        assert _pos(store, sym, "lab/control/a") == (pytest.approx(400.0), pytest.approx(25.0))
+        # a second cycle the same day, and the next day: no call, no re-apply
+        _, calls2 = self._run(store, rows=[row], splits=lambda s: _splits_payload(s, "2026-03-03"))
+        _, calls3 = self._run(store, now=self.THU, rows=[row],
+                              splits=lambda s: _splits_payload(s, "2026-03-03"))
+        assert calls2 == [] and calls3 == []
+        assert _pos(store, sym, "lab/control/a") == (pytest.approx(400.0), pytest.approx(25.0))
+
+    # 4
+    def test_unknown_calendar_checks_every_symbol(self):
+        syms = [self._sym((2,)), self._sym((2,), prefix="R")]
+        store = self._lab(syms)
+        rep, calls = self._run(store, calendar="unknown")
+        assert sorted(calls) == sorted(syms) and rep.split_calendar_skipped == []
+
+    # 5
+    def test_no_record_or_an_earlier_anchor_checks_per_symbol(self):
+        a, b = self._sym((2,)), self._sym((2,), prefix="R")
+        store = self._lab([a], record=True)
+        _open(store, symbol=b, sid="lab/control/a", coid=f"o-{b}")      # never fully checked
+        rep, calls = self._run(store)
+        assert calls == [b] and rep.split_calendar_skipped == [a]
+        # an anchor earlier than the recorded one
+        c = self._sym((2,), prefix="S")
+        store2 = self._lab([c], record=False)
+        store2.mark_split_full_check(c, self.RECORD_DAY, ENTRY + timedelta(days=5))
+        _, calls2 = self._run(store2)
+        assert calls2 == [c]
+
+    # 6
+    def test_full_check_older_than_the_window_checks_per_symbol(self):
+        sym = self._sym((2,))
+        store = self._lab([sym], record=False)
+        store.mark_split_full_check(sym, "2026-02-24", ENTRY)           # window starts 2026-02-25
+        _, calls = self._run(store)
+        assert calls == [sym]
+
+    # 7
+    def test_weekly_phase_day_checks_per_symbol(self):
+        on, off = self._sym(phase=2), self._sym((2,), prefix="R")
+        store = self._lab([on, off])
+        rep, calls = self._run(store)                                    # Wednesday = phase 2
+        assert calls == [on] and rep.split_calendar_skipped == [off]
+
+    # 8
+    def test_late_listing_is_applied_once_on_the_phase_day(self):
+        sym = self._sym(phase=3)                                         # Thursday
+        store = self._lab([sym])
+        late = lambda s: _splits_payload(s, "2026-02-22")                # 10 days before WED, never in the calendar
+        _, calls = self._run(store, splits=late)                         # Wednesday: calendar path
+        assert calls == [] and _pos(store, sym, "lab/control/a")[0] == pytest.approx(100.0)
+        store.mark_split_full_check(sym, self.WED_D, ENTRY)
+        _, calls = self._run(store, now=self.THU, splits=late)           # phase day: full check
+        assert calls == [sym]
+        assert _pos(store, sym, "lab/control/a")[0] == pytest.approx(400.0)
+        nxt = datetime(2026, 3, 12, 15, 0, tzinfo=timezone.utc)          # next phase day
+        _, calls = self._run(store, now=nxt, splits=late)
+        assert calls == [sym] and _pos(store, sym, "lab/control/a")[0] == pytest.approx(400.0)
+
+    # 9
+    def test_disagreement_applies_nothing_warns_marks_and_triggers_again(self, caplog):
+        sym = self._sym((2, 3, 4))
+        store = self._lab([sym])
+        row = self._row(sym)
+        with caplog.at_level("WARNING"):
+            rep, calls = self._run(store, rows=[row], splits=[])
+        assert calls == [sym] and len(rep.calendar_disagreements) == 1
+        assert any("split calendar lists" in r.getMessage() for r in caplog.records)
+        assert _pos(store, sym, "lab/control/a")[0] == pytest.approx(100.0)   # never from a calendar row
+        assert sym in self._marked(store) and store.split_ex_dates([sym]) == {}
+        _, calls2 = self._run(store, now=self.THU, rows=[row], splits=[])
+        assert calls2 == [sym]                                           # still unapplied: triggers again
+
+    # 10
+    def test_dotted_held_symbol_matches_the_dashed_calendar_row(self):
+        assert self._phase("BRK.B") != 2
+        store = self._lab(["BRK.B"])
+        rep, calls = self._run(store, rows=[self._row("BRK-B")],
+                               splits=lambda s: _splits_payload(s, "2026-03-03"))
+        assert calls == ["BRK.B"] and rep.split_calendar_skipped == []
+
+    # 11
+    def test_failed_full_check_writes_no_marker_and_no_record(self):
+        sym = self._sym((2,))
+        store = self._lab([sym], record=False)
+        rep, calls = self._run(store, splits=RuntimeError("fmp down"))
+        assert calls == [sym] and f"split:{sym}" in rep.fetch_failed
+        assert self._marked(store) == set()
+        assert store.split_full_checks([sym]) == {}
+
+    # 12
+    def test_memo_already_holding_the_splits_is_used_for_a_free_full_check(self):
+        from execution.paper_corporate_actions import FetchMemo
+
+        sym = self._sym((2,))
+        store = self._lab([sym])
+        memo = FetchMemo(fetch_splits=lambda s: [], fetch_dividends=lambda s: [])
+        memo.splits(sym)                                                 # fetched for main this cycle
+        rep = _run_ca(store, now=self.WED, fetch_splits=memo.splits, fetch_dividends=memo.dividends,
+                      split_calendar=self._cal([]), memo_holds_splits=memo.holds_splits)
+        assert memo.calls["split"] == 1                                  # no extra call
+        assert rep.split_calendar_skipped == [] and rep.symbols_fetched["split"] == [sym]
+        assert store.split_full_checks([sym])[sym][0] == self.WED_D      # and it counts as a full check
+
+    # 13 + ledger identification through the real step
+    def test_step_gates_only_the_lab_ledger_and_one_split_call_per_symbol(self, monkeypatch):
+        import asyncio
+
+        import execution.paper_lab_ledger as pll
+        import execution.paper_sleeves_ledger as psl
+        from pipeline.production_steps import PaperCorporateActionsStep
+
+        both = self._sym((2,))
+        assert pll.ensure_lab_ledger() and psl.ensure_sleeves_ledger()
+        main = PaperAccountStore()
+        _open(main, symbol=both)
+        lab = pll.open_lab_store()
+        _open(lab, symbol=both, sid="lab/control/a", coid="o-lab")
+        lab.mark_split_full_check(both, self.RECORD_DAY, ENTRY)
+        lab.release()
+        sl = psl.open_sleeves_store()
+        _open(sl, symbol=both, sid="module/momentum", coid="o-sl")
+        sl.release()
+        calls = []
+        monkeypatch.setattr("execution.paper_corporate_actions._default_fetch_splits",
+                            lambda s: calls.append(s) or [])
+        monkeypatch.setattr("execution.paper_corporate_actions._default_fetch_dividends", lambda s: [])
+        monkeypatch.setattr("execution.paper_corporate_actions.et_session_date",
+                            lambda now=None: self.WED_D)
+        monkeypatch.setattr("data.split_calendar.day_rows",
+                            lambda today, allow_fetch=True: (date(2026, 2, 25), []))
+        asyncio.run(PaperCorporateActionsStep().run(TestPipelineStep()._ctx()))
+        assert calls == [both]                       # main fetched; sleeves and lab used the memo
+        lab = pll.open_lab_store(readonly=True)
+        try:
+            assert both in lab.corporate_action_checked_symbols(self.WED_D, "split")
+        finally:
+            lab.release()
+
+    def test_step_passes_the_calendar_to_the_lab_run_only(self, monkeypatch):
+        import asyncio
+
+        import execution.paper_lab_ledger as pll
+        import execution.paper_sleeves_ledger as psl
+        from execution.paper_corporate_actions import CorporateActionsReport
+        from pipeline.production_steps import PaperCorporateActionsStep
+
+        assert pll.ensure_lab_ledger() and psl.ensure_sleeves_ledger()
+        got = {}
+
+        def fake(store, *, may_persist, fetch_splits=None, fetch_dividends=None,
+                 split_calendar=None, memo_holds_splits=None):
+            got[store.ledger] = split_calendar is not None and memo_holds_splits is not None
+            return CorporateActionsReport(ran=True, session_date="2026-03-04")
+
+        monkeypatch.setattr("execution.paper_corporate_actions.run_paper_corporate_actions", fake)
+        asyncio.run(PaperCorporateActionsStep().run(TestPipelineStep()._ctx()))
+        assert got == {"main": False, "sleeves": False, "lab": True}
+
+    def test_a_non_lab_store_ignores_a_supplied_calendar(self):
+        """Defence in depth: even handed a calendar, the runner gates by the store's own ledger."""
+        sym = self._sym((2,))
+        store = _store()
+        _open(store, symbol=sym)
+        store.mark_split_full_check(sym, self.RECORD_DAY, ENTRY)
+        _, calls = self._run(store)
+        assert calls == [sym]
