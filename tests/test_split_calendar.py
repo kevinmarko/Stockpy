@@ -173,3 +173,71 @@ def test_day_rows_unknown_when_the_fetch_fails(fake):
     fake["payload"] = {"not": "a list"}
     sc.reset_cache()
     assert sc.day_rows(TODAY) is None
+
+
+# --- batch review 20 -------------------------------------------------------------------------
+
+def test_br001_dotted_and_dashed_spellings_match_both_ways(fake):
+    fake["payload"] = [_row("BRK-B", "2026-12-02", 4, 5), _row("BF.B", "2026-12-01", 2, 1)]
+    assert sc.splits_between("BRK.B", date(2026, 11, 30), TODAY, allow_fetch=True) == [date(2026, 12, 2)]
+    assert sc.splits_between("brk/b", date(2026, 11, 30), TODAY, allow_fetch=True) == [date(2026, 12, 2)]
+    assert sc.splits_between("BF-B", date(2026, 11, 30), TODAY, allow_fetch=True) == [date(2026, 12, 1)]
+    assert sc.canonical_symbol(" brk.b ") == "BRK-B"
+
+
+def test_br001_paper_corporate_actions_shares_the_helper():
+    from execution import paper_corporate_actions as pca
+
+    assert pca.canonical_symbol("BRK.B") == sc.canonical_symbol("BRK.B") == "BRK-B"
+    assert pca.canonical_symbol is sc.canonical_symbol
+
+
+def test_br002_no_fetch_read_does_not_wait_for_a_fetching_thread(fake):
+    held, release = threading.Event(), threading.Event()
+
+    def _holder():
+        with sc._LOCK:
+            held.set()
+            release.wait(10)
+
+    t = threading.Thread(target=_holder, daemon=True)
+    t.start()
+    assert held.wait(5)
+    result = {}
+
+    def _reader():
+        t0 = time.monotonic()
+        result["out"] = sc.splits_between("AAA", date(2026, 12, 1), TODAY, allow_fetch=False)
+        result["elapsed"] = time.monotonic() - t0
+
+    r = threading.Thread(target=_reader, daemon=True)
+    r.start()
+    r.join(3)
+    release.set()
+    t.join(5)
+    assert not r.is_alive(), "the no-fetch read blocked on the fetch lock"
+    assert result["out"] is None and result["elapsed"] < 1.0
+
+
+def test_br002_no_fetch_read_still_serves_the_disk_copy_when_the_lock_is_free(fake):
+    fake["payload"] = [_row("AAA", "2026-12-02", 2, 1)]
+    assert sc.splits_between("AAA", date(2026, 12, 1), TODAY, allow_fetch=True) == [date(2026, 12, 2)]
+    sc._STATE.clear()                                    # a restart: only the disk copy remains
+    assert sc.splits_between("AAA", date(2026, 12, 1), TODAY, allow_fetch=False) == [date(2026, 12, 2)]
+    assert fake["calls"] == [(sc.window_start(TODAY).isoformat(), TODAY.isoformat())]
+
+
+def test_br003_dropped_rows_are_counted_in_one_warning(caplog):
+    payload = [_row("GOOD", "2026-12-02", 2, 1), _row("BADDATE", "nope", 2, 1),
+               _row("ZERO", "2026-12-02", 2, 0)]
+    with caplog.at_level("WARNING", logger=sc.logger.name):
+        rows = sc.parse_rows(payload)
+    assert [r["symbol"] for r in rows] == ["GOOD"]
+    msgs = [r.getMessage() for r in caplog.records if "splits-calendar" in r.getMessage()]
+    assert len(msgs) == 1 and "2 row(s) dropped" in msgs[0]
+
+
+def test_br003_clean_payload_logs_nothing(caplog):
+    with caplog.at_level("WARNING", logger=sc.logger.name):
+        sc.parse_rows([_row("GOOD", "2026-12-02", 2, 1)])
+    assert not caplog.records

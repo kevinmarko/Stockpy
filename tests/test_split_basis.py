@@ -111,3 +111,16 @@ def test_price_factor_has_no_calendar():
     assert sb.price_factor(100.0, 120.0).factor == pytest.approx(1.2)
     assert sb.price_factor(100.0, 126.0).reason == sb.MOVE_TOO_FAR
     assert sb.price_factor(None, 1.0).reason == sb.NO_PRICE
+
+
+def test_br001_dotted_symbol_with_a_dashed_calendar_row_is_a_split_not_a_restamp(monkeypatch):
+    from data import fmp_client
+    from settings import settings
+
+    monkeypatch.setattr(settings, "FUNDAMENTALS_STATIC_TTL_SECONDS", 259_200)
+    monkeypatch.setattr(settings, "FUNDAMENTALS_STALE_FALLBACK_MAX_DAYS", 4)
+    monkeypatch.setattr(fmp_client, "splits_calendar", lambda f, t: [
+        {"symbol": "BRK-B", "date": "2026-12-02", "numerator": 4, "denominator": 5}])
+    sc.reset_cache()
+    out = sb.check_price_basis("BRK.B", POST_OPEN, 100.0, 80.0, now_utc=NOW, allow_fetch=True)
+    assert out == sb.BasisCheck(None, sb.SPLIT_IN_WINDOW)
