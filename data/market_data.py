@@ -1332,10 +1332,11 @@ class FMPProvider(MarketDataProvider):
     def _refresh_cached_profile(profile: Any, quote: Any) -> Any:
         """A CACHED profile is up to FUNDAMENTALS_STATIC_TTL_SECONDS old, so its
         price-sensitive fields are not served as current: ``price`` is dropped
-        (map_fundamentals' currentPrice fallback must not use a day-old
+        (map_fundamentals' currentPrice fallback must not use a stale
         price), and ``marketCap`` is taken from the fresh quote when the quote
         carries a finite one. Without a fresh quote marketCap the cached
-        profile's (real, up to a day old) marketCap is kept."""
+        profile's (real, up to FUNDAMENTALS_STATIC_TTL_SECONDS old) marketCap
+        is kept."""
         first = _fmp_first_row(profile)
         if first is None:
             return profile
@@ -2337,6 +2338,37 @@ def _fund_disk_get(symbol: str, ttl_seconds: float) -> Optional[Tuple[Dict[str, 
         return None
 
 
+def fund_disk_get_last_known_good(symbol: str) -> Optional[Tuple[Dict[str, Any], float]]:
+    """``(payload, saved_at)`` of the on-disk fundamentals entry for ``symbol``
+    with its TTL IGNORED, else None. Never raises.
+
+    Only for the first-cycle last-known-good fill
+    (``data/fundamentals_fallback.py``): the caller applies its own age limit
+    (``FUNDAMENTALS_STALE_FALLBACK_MAX_DAYS``) to ``saved_at`` (wall-clock
+    epoch seconds) and strips the payload's price fields. Never used to serve
+    a normal fetch; ``_fund_disk_get`` stays the TTL-bound reader. A future
+    ``saved_at`` (clock skew) or an empty/non-dict payload is a miss.
+    """
+    import json
+
+    try:
+        path = _fund_disk_file(symbol)
+        if not path.is_file():
+            return None
+        with path.open("r", encoding="utf-8") as fh:
+            doc = json.load(fh, object_hook=_fund_disk_decode)
+        saved_at = float(doc["saved_at"])
+        payload = doc.get("payload")
+        if not math.isfinite(saved_at) or saved_at > time.time() + 60.0:
+            return None
+        if not isinstance(payload, dict) or not payload:
+            return None
+        return payload, saved_at
+    except Exception as exc:  # noqa: BLE001 - a bad file is a miss
+        logger.debug("Fundamentals last-known-good disk read failed for %s: %s", symbol, exc)
+        return None
+
+
 def _fund_disk_put(symbol: str, payload: Dict[str, Any]) -> None:
     """Atomically write a positive payload. Never raises.
 
@@ -2397,7 +2429,7 @@ def _fund_disk_clear() -> None:
 # FMPProvider.get_fundamentals makes six FMP calls per symbol (shares-float was
 # dropped in FMP PR 6). Two of them change on a quarterly-or-slower clock
 # (company profile, dividend history) and are cached per (symbol, endpoint) for
-# FUNDAMENTALS_STATIC_TTL_SECONDS (default 24 h; dividends use
+# FUNDAMENTALS_STATIC_TTL_SECONDS (default 3 days; dividends use
 # FMP_DIVIDENDS_STATIC_TTL_SECONDS, default 7 days; same per-symbol jitter), in
 # memory on the FMPProvider instance and here on disk (raw FMP JSON, one file
 # per symbol+endpoint under the fundamentals disk-cache dir's ``static/``

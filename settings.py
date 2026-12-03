@@ -1681,15 +1681,42 @@ class Settings(BaseSettings):
     # data/market_data.py::FMPProvider so a quote/TTM refresh does not refetch
     # them. Each symbol's TTL gets the same deterministic -50%..0 jitter as
     # FUNDAMENTALS_CACHE_TTL_SECONDS. 0 disables the static cache.
+    # Default 3 days (operator, 2026-12-03; was 24 h): a 24 h TTL expired over
+    # every overnight gap, so the day's first cycle refetched all three
+    # endpoints for every symbol and timed out
+    # (docs/known_issues/fundamentals_first_cycle_timeout_2026_12.md). Only
+    # filing-driven fields age: a cached profile's price is dropped and its
+    # marketCap taken from the fresh quote, a cached ratios-ttm payload's
+    # P/E, P/B and yield are rescaled to the fresh quote (or dropped).
     FUNDAMENTALS_STATIC_TTL_SECONDS: int = Field(
-        default=86_400,
+        default=259_200,
         ge=0,
         description=(
             "Cache TTL in seconds for the slow-moving FMP fundamentals endpoints "
             "(profile, key-metrics-ttm, ratios-ttm; cached ratios-ttm price "
             "ratios follow the fresh quote; dividends use FMP_DIVIDENDS_STATIC_TTL_SECONDS); "
-            "default 24 h. 0 disables the static cache (memory and disk) for all of them, "
+            "default 3 days. 0 disables the static cache (memory and disk) for all of them, "
             "dividends included: every call fetches from FMP."
+        ),
+    )
+    # Last-known-good fill for a timed-out fundamentals batch (operator,
+    # 2026-12-03): main_orchestrator._salvage_partial fills the symbols that
+    # did not finish from the TTL-free disk cache or fundamentals_history,
+    # at most this many ET calendar days old, price fields removed and
+    # price-dependent ratios restamped to the cycle's closes
+    # (data/fundamentals_fallback.py). Only with
+    # DATA_FETCH_KEEP_PARTIAL_ON_TIMEOUT on (the salvage path).
+    FUNDAMENTALS_STALE_FALLBACK_MAX_DAYS: int = Field(
+        default=4,
+        ge=0,
+        le=30,
+        description=(
+            "When a fundamentals batch times out (DATA_FETCH_KEEP_PARTIAL_ON_TIMEOUT on), "
+            "fill the symbols that did not finish from their last-known-good copy (disk "
+            "cache, else fundamentals_history) at most this many ET calendar days old; "
+            "price fields removed, P/E, P/B, market cap and dividend yield restamped to "
+            "the cycle's close. Coverage for DATA_FETCH_PARTIAL_MIN_COVERAGE counts fresh "
+            "plus filled. Default 4; 0 turns the fill off."
         ),
     )
     FMP_DIVIDENDS_STATIC_TTL_SECONDS: int = Field(

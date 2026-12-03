@@ -1341,6 +1341,19 @@ class AsyncDataFetchStep(PipelineStep):
         if partial_salvaged:
             ctx.context_extras["data_fetch_partial"] = partial_salvaged
             universe_funnel["partial_fetch"] = partial_salvaged
+        # The fundamentals batch's outcome after a timeout, salvaged OR
+        # discarded: fresh / last-known-good counts and the oldest fill's
+        # as-of (main_orchestrator._salvage_partial). A discarded batch means
+        # this cycle scored with no fundamentals at all, which must be visible
+        # in state_snapshot.json, not only in the log.
+        fund_entry = partial_report.get("Fundamentals")
+        if isinstance(fund_entry, dict):
+            fund_outcome = dict(fund_entry)
+            fund_outcome["fresh"] = fund_entry.get("kept")
+            fund_outcome.setdefault("filled", 0)
+            fund_outcome["discarded"] = not fund_entry.get("salvaged")
+            ctx.context_extras["data_fetch_fundamentals"] = fund_outcome
+            universe_funnel["fundamentals_fetch"] = fund_outcome
 
         # Stale scan_candidates.json: one operator alert per ET day
         # (observability/daily_alert_guard.py; the WARNING log repeats each
