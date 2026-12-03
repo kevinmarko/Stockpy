@@ -525,7 +525,7 @@ not consume today, so they need the operator's OK under CLAUDE.md's "Development
 |---|---|---|---|
 | `earnings-calendar?from=&to=&page=&includeReportTimes=` (api-docs:962-971) | Starter, 1 year of history (pricing:1121); 1-2 h (cycles:71) | Per-symbol `earnings` polling (M12) | Hundreds of calls/day become a few. `includeReportTimes` adds confirmed/estimated status and expected report time (changelog:191-193), which helps the existing earnings blackout |
 | `dividends-calendar?from=&to=&page=` (api-docs:890-898) | Starter, 1 year (pricing:1118); 1-2 h (cycles:63) | Per-symbol `dividends` in `paper_corporate_actions` and `catalyst_calendar`; drives §4.4 | Many calls/day become one |
-| `splits-calendar?from=&to=&page=` (api-docs:1139-1147) | Starter, 1 year (pricing:1127); 1-2 h (cycles:91) | Per-symbol `splits` (437/month); drives §4.4 | Same |
+| `splits-calendar?from=&to=&page=` (api-docs:1139-1147) | Starter, 1 year (pricing:1127); 1-2 h (cycles:91) | Per-symbol `splits` (437/month); drives §4.4 | Same. Used since 2026-12-03 by the fundamentals price-basis guard (`data/split_calendar.py`: one 7-day-window call per ET day, ~5 KB; `fmp_client.splits_calendar`); the paper corporate-actions path still calls per-symbol `splits` |
 | `holidays-by-exchange?exchange=&from=&to=` (api-docs:10314-10322) | Starter, Full (pricing:887); N/A (cycles:535) | `exchange-market-hours` polling (M11) | About 87 calls/day become about 1 |
 
 ### 5.2 Batch endpoints that are on Starter

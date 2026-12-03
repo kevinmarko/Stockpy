@@ -150,6 +150,9 @@ RESETTABLE: Tuple[ProcessCache, ...] = (
     # FMP PR 6: the per-(symbol, limit) /earnings payload memo (10 min) and its
     # per-key locks: the key does not capture the fake FMP a test patches, so a
     # memoised payload would be served to a later test with no fetch.
+    # br009: the day's FMP splits-calendar rows and the 15-minute failure memo: a test's fake
+    # calendar (or its refused fetch) must not answer, or suppress the fetch of, a later test.
+    ProcessCache("data.split_calendar", "_STATE", "container", None),
     ProcessCache("data.fmp_feeds_company", "_EARNINGS_MEMO", "container", None),
     ProcessCache("data.fmp_feeds_company", "_EARNINGS_MEMO_KEY_LOCKS", "container", None),
 )

@@ -176,14 +176,117 @@ def test_a_split_sized_move_with_the_refetch_failing_drops_the_price_ratios(fmp,
 
 def test_rescale_bound_unit():
     stamped = [{"priceToEarningsRatioTTM": 20.0, md._QUOTE_PRICE_STAMP: 100.0}]
-    assert not md.FMPProvider._ratios_stamp_moved_too_far(stamped, [{"price": 124.0}])
-    assert md.FMPProvider._ratios_stamp_moved_too_far(stamped, [{"price": 126.0}])
-    assert md.FMPProvider._ratios_stamp_moved_too_far(stamped, [{"price": 50.0}])
-    assert not md.FMPProvider._ratios_stamp_moved_too_far(stamped, None)
+    check = md.FMPProvider._ratios_basis_check
+    assert check("AAPL", stamped, [{"price": 124.0}]).reason == "restamped"
+    assert check("AAPL", stamped, [{"price": 126.0}]).reason == "move_too_far"
+    assert check("AAPL", stamped, [{"price": 50.0}]).reason == "move_too_far"
+    assert check("AAPL", stamped, None).reason == "no_price"
     out = md.FMPProvider._refresh_cached_ratios(stamped, [{"price": 50.0}])[0]
     assert out["priceToEarningsRatioTTM"] is None  # out of bound: dropped, not rescaled
     ok = md.FMPProvider._refresh_cached_ratios(stamped, [{"price": 120.0}])[0]
     assert ok["priceToEarningsRatioTTM"] == pytest.approx(24.0)
+
+
+# --------------------------------------------------------------------------- #
+# br009: a split-sized basis change under the 25% move bound
+# --------------------------------------------------------------------------- #
+@pytest.fixture
+def calendar(monkeypatch):
+    """A counting fake of FMP's splits-calendar (default: a known, empty window)."""
+    from data import fmp_client
+
+    state = {"calls": 0, "rows": []}
+
+    def _fn(from_date, to_date):
+        state["calls"] += 1
+        return state["rows"]
+
+    monkeypatch.setattr(fmp_client, "splits_calendar", _fn, raising=False)
+    return state
+
+
+def _split_row(sym, date_iso, num=5, den=4):
+    return {"symbol": sym, "date": date_iso, "numerator": num, "denominator": den, "splitType": "stock-split"}
+
+
+def _second_cycle(provider, fmp, clock, price, symbol="AAPL"):
+    provider.get_fundamentals(symbol)
+    clock["now"] += 60  # past the shared /quote window: the next refresh asks FMP again
+    fmp["payloads"]["quote"] = [{"price": price, "marketCap": 2_000_000.0}]
+    return provider.get_fundamentals(symbol)
+
+
+def test_br009_a_5_4_split_in_the_window_refetches_instead_of_rescaling(fmp, clock, calendar):
+    # clock 1_000_000 s is 1970-01-12 08:46 ET (before the open): an ex-date that day is after the stamp.
+    calendar["rows"] = [_split_row("AAPL", "1970-01-12")]
+    provider = md.FMPProvider(api_key="k")
+    provider.get_fundamentals("AAPL")
+    clock["now"] += 60
+    fmp["payloads"]["quote"] = [{"price": 80.0, "marketCap": 1_600_000.0}]  # -20%: inside the old bound
+    fmp["payloads"]["ratios_ttm"] = [{"priceToEarningsRatioTTM": 16.0, "netIncomePerShareTTM": 5.0,
+                                      "priceToBookRatioTTM": 3.2, "bookValuePerShareTTM": 25.0,
+                                      "dividendYieldTTM": 0.025}]
+    out = provider.get_fundamentals("AAPL")
+    assert fmp["counts"]["ratios_ttm"] == 2
+    assert out["trailingPE"] == pytest.approx(16.0)       # the refetched payload, not 20 x 0.8
+
+
+def test_br009_split_in_the_window_with_the_refetch_failing_drops_price_and_per_share_fields(
+        fmp, clock, calendar, monkeypatch):
+    from data import fmp_client
+
+    calendar["rows"] = [_split_row("AAPL", "1970-01-12")]
+    provider = md.FMPProvider(api_key="k")
+    provider.get_fundamentals("AAPL")
+    clock["now"] += 60
+    fmp["payloads"]["quote"] = [{"price": 80.0, "marketCap": 1_600_000.0}]
+
+    def _down(symbol):
+        raise FMPUnavailable("down")
+
+    monkeypatch.setattr(fmp_client, "ratios_ttm", _down)
+    out = provider.get_fundamentals("AAPL")
+    for key in ("trailingPE", "priceToBook", "dividendYield", "trailingEps", "bookValue"):
+        assert math.isnan(out[key]), key
+
+
+def test_br009_known_empty_calendar_still_rescales_a_twenty_percent_fall(fmp, clock, calendar):
+    out = _second_cycle(md.FMPProvider(api_key="k"), fmp, clock, 80.0)
+    assert fmp["counts"]["ratios_ttm"] == 1
+    assert out["trailingPE"] == pytest.approx(16.0)       # 20 x 0.8
+    assert out["trailingEps"] == pytest.approx(5.0)
+
+
+def test_br009_unknown_calendar_refetches_on_a_ten_percent_fall(fmp, clock):
+    # No calendar fake: with no FMP key the request is skipped, so the calendar is unknown.
+    _second_cycle(md.FMPProvider(api_key="k"), fmp, clock, 90.0)
+    assert fmp["counts"]["ratios_ttm"] == 2               # -10% and unknown: refetch
+
+
+def test_br009_unknown_calendar_rescales_a_ten_percent_rise(fmp, clock):
+    out = _second_cycle(md.FMPProvider(api_key="k"), fmp, clock, 110.0)
+    assert fmp["counts"]["ratios_ttm"] == 1               # a rise cannot be a forward split
+    assert out["trailingPE"] == pytest.approx(22.0)
+
+
+def test_br009_ex_date_before_the_stamp_is_ignored(fmp, clock, calendar):
+    calendar["rows"] = [_split_row("AAPL", "1970-01-10")]
+    out = _second_cycle(md.FMPProvider(api_key="k"), fmp, clock, 80.0)
+    assert fmp["counts"]["ratios_ttm"] == 1
+    assert out["trailingPE"] == pytest.approx(16.0)
+
+
+def test_br009_calendar_is_fetched_once_per_et_day_across_symbols_and_cycles(fmp, clock, calendar):
+    provider = md.FMPProvider(api_key="k")
+    symbols = ("AAPL", "MSFT", "NVDA")
+    for sym in symbols:
+        provider.get_fundamentals(sym)            # first fetch: stamped, no check yet
+    for _ in range(2):
+        clock["now"] += 60
+        for sym in symbols:
+            provider.get_fundamentals(sym)        # cached ratios: basis check each time
+    assert calendar["calls"] == 1
+    assert fmp["counts"]["ratios_ttm"] == 3
 
 
 @pytest.mark.parametrize("bad_price", [0.0, -5.0])

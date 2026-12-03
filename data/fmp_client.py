@@ -1676,6 +1676,20 @@ def splits(symbol: str) -> Any:
     return _fmp_get("splits", {"symbol": _sym(symbol)})
 
 
+def splits_calendar(from_date: str, to_date: str) -> Any:
+    """Market-wide stock splits and stock dividends with an effective (ex) date in
+    ``[from_date, to_date]`` (``/splits-calendar``, ISO dates).
+
+    Probed through the FMP connector on 2026-12-03: a JSON list of
+    ``{"symbol", "date", "numerator", "denominator", "splitType"}`` (``splitType``
+    is ``stock-split`` or ``stock-dividend``; a CBSH 21:20 stock dividend was in
+    the 11-26..12-03 window), 48 rows (~5 KB) for seven days. Consumer:
+    ``data/split_calendar.py`` (the fundamentals price-basis guard), one call per
+    ET day.
+    """
+    return _fmp_get("splits-calendar", {"from": str(from_date), "to": str(to_date)})
+
+
 def price_target_consensus(symbol: str) -> Any:
     """Analyst price-target consensus (``/price-target-consensus``).
 
