@@ -273,6 +273,40 @@ def cash_changes() -> list:
             logger.debug("paper lab ledger: store release failed: %s", exc)
 
 
+def stored_snapshot(store: Any) -> Dict[str, Any]:
+    """The lab ledger as stored, with **no quote and no provider call**: the
+    ``paper_account`` cash row and the open ``paper_positions`` rows.
+
+    ``{"cash": float | None, "positions": {"count", "n_symbols", "symbols",
+    "cost_basis"}}``. ``cash`` is None when the row (or its table) is missing,
+    never 0.0; ``cost_basis`` is the gross ``sum(|qty| * avg_entry_price)`` at
+    the entry price (what was paid, before modelled fees), not a mark. Never
+    raises: an unreadable table is None, with the reason logged (CONSTRAINT #6).
+    Read-only status code uses this instead of ``store.get_account()``, which
+    marks every position at a live quote."""
+    from sqlalchemy import inspect, text
+
+    out: Dict[str, Any] = {"cash": None, "positions": None}
+    try:
+        names = set(inspect(store.engine).get_table_names())
+        with store.engine.connect() as conn:
+            if "paper_account" in names:
+                row = conn.execute(text("SELECT cash_balance FROM paper_account WHERE id = 1")).first()
+                if row is not None and row[0] is not None:
+                    out["cash"] = float(row[0])
+            if "paper_positions" in names:
+                rows = conn.execute(text(
+                    "SELECT symbol, qty, avg_entry_price FROM paper_positions WHERE qty != 0")).all()
+                syms = sorted({str(r[0]).upper() for r in rows})
+                out["positions"] = {
+                    "count": len(rows), "n_symbols": len(syms), "symbols": syms,
+                    "cost_basis": float(sum(abs(float(r[1])) * float(r[2]) for r in rows)),
+                }
+    except Exception as exc:  # noqa: BLE001 -- CONSTRAINT #6
+        logger.warning("paper lab ledger: stored snapshot unreadable: %s: %s", type(exc).__name__, exc)
+    return out
+
+
 def start_date() -> Optional[date]:
     """``PAPER_LAB_START_DATE`` as a date, or None if unreadable."""
     try:
