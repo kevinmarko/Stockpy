@@ -50,3 +50,34 @@ trains on the same names.
 ## Not done
 No runtime backstop in `_is_deployable` against a hand-edited registry row, and no model age check
 (`load_latest` still takes the newest dated pickle). Both were options (d) in the review write-up.
+
+## Amendment 2026-12-03: the forecast-backfill trainer gets the same floor (r19-05)
+
+Batch review 19 finding r19-05 (confirmed): `ml/forecast_backfill.py::step_5_backtrain_meta_labelers`
+also trains meta-labelers, and step 7 registers them through
+`ml/forecast_backfill_registry_bridge.py::register_backfill_model`, with only a `len(clean_df) < 30`
+sample check. Operator decision 2026-12-03: apply the same floor there.
+
+- **Shared helper.** The two constants and the pure `panel_refusal_reason(signal_id, requested,
+  surviving, *, cross_sectional)` moved to `ml/meta_panel_floor.py` (`ml/` never imports `scripts/`).
+  `scripts/train_meta_labelers.py` imports them and keeps `MIN_PANEL_COVERAGE`,
+  `MIN_CROSS_SECTIONAL_NAMES`, `_CROSS_SECTIONAL_SIGNAL_IDS` and `_panel_refusal_reason` as aliases or
+  a thin wrapper; the refusal text is unchanged.
+- **Requested vs surviving.** Requested = the tickers the run was asked to train on, snapshotted at the
+  top of `step_1_fetch_data` (`self._requested_tickers`) because step 1 removes every ticker it cannot
+  serve from `self.tickers`. Surviving = the distinct tickers with at least one usable row in that
+  combo's `clean_df` (`_build_training_set`), so symbols lost in step 1, step 2's minimum-history rule,
+  or an all-NaN signal/target for that strategy all count as lost.
+- **Cross-sectional.** `cross_sectional_momentum` only (the shared `CROSS_SECTIONAL_SIGNAL_IDS`): its
+  target ranks across every surviving name. `sector_quality_rank` also overrides `pre_compute` but ranks
+  within sector peer groups under its own `MIN_SECTOR_SIZE = 5`, so it gets the 80% rule only;
+  `timeseries_momentum` and `rsi2_mean_reversion` are per-ticker. The test pins this against the registry.
+- **Refusal.** One WARNING, `_mark_eligibility(model_type, reason="thin_panel:<reason>")`, and
+  `_build_training_set` returns None exactly as the `< 30` branch does: no fit, no
+  `backfill_diag_*.pkl`, no inference column or checkpoint, nothing in `self.models` or
+  `_training_sets`, so step 7 never reaches `register_backfill_model`. Never raises, never substitutes
+  data; an existing pickle and registry row stay byte-identical. The run continues with other combos.
+- No setting, no default change; no runtime sizing or aggregator change.
+
+Tests: `tests/test_meta_panel_floor.py` (helper) and the r19-05 block at the end of
+`tests/test_forecast_backfill.py`.

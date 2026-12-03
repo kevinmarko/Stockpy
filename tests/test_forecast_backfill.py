@@ -266,7 +266,8 @@ def test_forecast_backfill_end_to_end_pipeline(tmp_path):
     """
     from signals.registry import global_registry
 
-    tickers = ["AAPL", "MSFT", "AMZN", "NVDA"]
+    # 8 names: cross_sectional_momentum needs >= MIN_CROSS_SECTIONAL_NAMES (r19-05).
+    tickers = ["AAPL", "MSFT", "AMZN", "NVDA", "GOOG", "META", "TSLA", "AMD"]
     horizons = [10, 30, 60, 90]
 
     engine = _synthetic_engine(tickers, n_days=1000, horizons=horizons,
@@ -1547,7 +1548,8 @@ def test_forecast_backfill_never_runs_retired_options_flow_sentiment():
     in 2026-09 (step 3d'), so the backfill must never run it: no Signal
     column, no metrics row, no eligibility entry. The three price-based
     signals on this same synthetic panel must still train normally."""
-    tickers = ["AAA", "BBB", "CCC", "DDD"]
+    # 8 names: cross_sectional_momentum needs >= MIN_CROSS_SECTIONAL_NAMES (r19-05).
+    tickers = ["AAA", "BBB", "CCC", "DDD", "EEE", "FFF", "GGG", "HHH"]
     engine = _synthetic_engine(tickers)
 
     engine.step_2_calculate_technical_features()
@@ -1636,3 +1638,146 @@ def test_a_ticker_refused_inside_the_job_is_dropped_without_strike_or_fallback(t
     assert engine.dropped_tickers == ["MSFT"]
     failures = tmp_path / "watchlist_failures.json"
     assert not failures.exists() or "MSFT" not in json.loads(failures.read_text(encoding="utf-8"))
+
+
+# ---------------------------------------------------------------------------
+# r19-05 (operator decision 2026-12-03): the forecast-backfill trainer gets the
+# same thin-panel floor as scripts/train_meta_labelers.py (br004): 80% of the
+# REQUESTED universe, and >= 8 names for a cross-sectional strategy. A refused
+# combo is not fit, pickled, inferred or registered, and records a
+# `thin_panel:` eligibility reason.
+# ---------------------------------------------------------------------------
+
+_SENTINEL_PICKLE = b"existing-model-bytes-must-stay-byte-identical"
+
+
+def _run_to_step_5(engine):
+    engine.step_2_calculate_technical_features()
+    engine.step_3_generate_primary_signals()
+    engine.step_4_create_meta_targets()
+    return engine.step_5_backtrain_meta_labelers()
+
+
+def _stub_step_1_engine(requested):
+    return AgenticForecastBackfiller(
+        tickers=list(requested), start_date="2020-01-01", end_date="2022-01-01",
+        horizons=[10], use_fmp=False, n_estimators=10, max_depth=3,
+    )
+
+
+def _spy_bridge(monkeypatch):
+    import ml.forecast_backfill_registry_bridge as bridge
+
+    calls = {"cpcv": 0, "register": 0}
+
+    def cpcv(*a, **k):
+        calls["cpcv"] += 1
+        return {"cpcv_dsr": 1.5, "pbo": 0.1, "mean_oos_sharpe": 1.0}
+
+    def register(*a, **k):
+        calls["register"] += 1
+        return True, None
+
+    monkeypatch.setattr(bridge, "compute_backfill_cpcv_metrics", cpcv)
+    monkeypatch.setattr(bridge, "register_backfill_model", register)
+    monkeypatch.setattr(settings, "META_LABELING_BACKFILL_BRIDGE_ENABLED", True)
+    monkeypatch.setattr(settings, "META_LABELING_BACKFILL_ELIGIBLE_SIGNALS", ["timeseries_momentum"])
+    return calls
+
+
+def test_thin_backfill_panel_is_not_trained_registered_or_overwritten(stub_provider, monkeypatch, caplog):
+    """4 of 10 requested symbols have bars (40%): no fit, no pickle written over
+    the existing one, no inference column, no registry call, one WARNING, and a
+    thin_panel eligibility reason -- while the run itself completes."""
+    calls = _spy_bridge(monkeypatch)
+    existing = forecast_backfill._MODELS_DIR / "backfill_diag_timeseries_momentum_10d.pkl"
+    existing.write_bytes(_SENTINEL_PICKLE)
+    requested = ["AAPL", "MSFT", "AMZN", "NVDA"] + [f"NOPE{i}" for i in range(6)]
+
+    engine = _stub_step_1_engine(requested)
+    engine.step_1_fetch_data()
+    assert sorted(engine.prices.columns) == ["AAPL", "AMZN", "MSFT", "NVDA"]
+    assert len(engine._requested_universe()) == 10  # the snapshot, not the surviving list
+    with caplog.at_level("WARNING"):
+        metrics = _run_to_step_5(engine)
+    engine.step_6_execute_backfill()
+    engine.step_7_register_live_meta_labelers()
+
+    assert not any(k.startswith("timeseries_momentum_") for k in metrics)
+    assert engine.models == {} and engine._training_sets == {}
+    assert existing.read_bytes() == _SENTINEL_PICKLE
+    assert [p.name for p in forecast_backfill._MODELS_DIR.glob("*.pkl")] == [existing.name]
+    assert calls == {"cpcv": 0, "register": 0}
+    entry = engine.eligibility["timeseries_momentum"]
+    assert entry["trained"] is False
+    assert entry["reason"].startswith("thin_panel:only 4/10 requested symbols")
+    assert "80%" in entry["reason"]
+    warns = [r.getMessage() for r in caplog.records
+             if "timeseries_momentum_10d" in r.getMessage() and "4/10" in r.getMessage()]
+    assert len(warns) == 1
+    assert "timeseries_momentum_Meta_Prob_10d" not in engine.data.columns or \
+        engine.data["timeseries_momentum_Meta_Prob_10d"].isna().all()
+
+
+def test_backfill_panel_at_exactly_80_percent_still_trains_and_registers(stub_provider, monkeypatch):
+    """Control: 4 of 5 requested (exactly 80%) behaves as before the floor."""
+    calls = _spy_bridge(monkeypatch)
+    requested = ["AAPL", "MSFT", "AMZN", "NVDA", "NOPE0"]
+
+    engine = _stub_step_1_engine(requested)
+    engine.step_1_fetch_data()
+    metrics = _run_to_step_5(engine)
+    engine.step_6_execute_backfill()
+    engine.step_7_register_live_meta_labelers()
+
+    assert "timeseries_momentum_10d" in metrics
+    assert (forecast_backfill._MODELS_DIR / "backfill_diag_timeseries_momentum_10d.pkl").exists()
+    assert engine.eligibility["timeseries_momentum"] == {
+        "declares_meta_label_features": True, "trained": True, "reason": None}
+    assert calls["register"] == 1 and calls["cpcv"] == 1
+    assert metrics["timeseries_momentum_10d"]["registered"] is True
+
+
+def test_cross_sectional_backfill_strategy_needs_eight_names_others_do_not():
+    """6 of 6 requested all survive (100%), but cross_sectional_momentum ranks across
+    the names and is refused below 8; timeseries_momentum trains on the same panel."""
+    engine = _synthetic_engine([f"T{i}" for i in range(6)], n_days=700, n_estimators=10, max_depth=3)
+    metrics = _run_to_step_5(engine)
+
+    assert "timeseries_momentum" in engine.active_strategies
+    assert "cross_sectional_momentum" in engine.active_strategies
+    assert any(k.startswith("timeseries_momentum_") for k in metrics)
+    assert not any(k.startswith("cross_sectional_momentum_") for k in metrics)
+    entry = engine.eligibility["cross_sectional_momentum"]
+    assert entry["trained"] is False
+    assert entry["reason"].startswith("thin_panel:only 6/6")
+    assert "cross-sectional" in entry["reason"] and "8 names" in entry["reason"]
+
+
+def test_cross_sectional_backfill_strategy_trains_at_eight_names():
+    engine = _synthetic_engine([f"T{i}" for i in range(8)], n_days=700, n_estimators=10, max_depth=3)
+    metrics = _run_to_step_5(engine)
+
+    assert any(k.startswith("cross_sectional_momentum_") for k in metrics)
+    assert engine.eligibility["cross_sectional_momentum"]["trained"] is True
+
+
+def test_survivors_are_counted_per_combo_from_usable_rows():
+    """A requested symbol whose prices were dropped before step 2 has no rows, so a
+    10-requested run with 5 priced symbols is refused even though step 1 never ran."""
+    engine = _synthetic_engine([f"T{i}" for i in range(10)], n_days=500, n_estimators=10, max_depth=3)
+    keep = [f"T{i}" for i in range(5)]
+    engine.prices = engine.prices[keep]
+    engine.volumes = engine.volumes[keep]
+    metrics = _run_to_step_5(engine)
+
+    assert metrics == {}
+    assert engine.eligibility["timeseries_momentum"]["reason"].startswith("thin_panel:only 5/10")
+
+
+def test_requested_universe_snapshot_survives_step_1_removals():
+    engine = AgenticForecastBackfiller(tickers=["A", "B", "A"], horizons=[10], use_fmp=False)
+    assert engine._requested_universe() == ["A", "B"]
+    engine._requested_tickers = ["A", "B", "C"]
+    engine.tickers.remove("B")
+    assert engine._requested_universe() == ["A", "B", "C"]
