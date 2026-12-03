@@ -147,6 +147,10 @@ passes it as `l8_mcaps_<end>.pkl`. The scheduler now writes a group's `"<group> 
 line (its read date) in the pass that froze the read, independent of L9's window. Live: families
 `l7` (cadence `event`, "no change" target records, pre-event estimate snapshots under
 `OUTPUT_DIR/lab_sleeves/l7_estimates/`) and `l8` (quarterly) in `scripts/lab_sleeve_build.py`.
+The builder reuses each name's last FMP `/earnings` rows (`l7_events_store.json`,
+`lab_events.py::l7_refetch_reason`: a name is fetched again only with a report ahead, just past or
+awaiting its actual, an unknown next date, or a per-name 7-13 day age cap); a failed refetch is never
+replaced by stored rows (L7 note of 2026-12-03).
 Operator decisions of 2026-11-30 (later): `--freeze` of L7/L8 refuses (exit
 `FREEZE_REFUSED_EXIT` = 3, nothing written, no return computed) while any member's fetch failed,
 and the scheduler logs `"<group> freeze refused"` and retries; each read records `fetch` counts;
