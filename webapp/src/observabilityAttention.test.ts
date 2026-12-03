@@ -180,6 +180,23 @@ describe("deriveAttentionItems", () => {
     });
   });
 
+  it("flags the latched escalation:<per-name> form like plain escalation", () => {
+    const latched = deriveAttentionItems({
+      ...ALL_CLEAR,
+      sizing_cap_audit: {
+        ...ALL_CLEAR.sizing_cap_audit,
+        events: [
+          { id: 4, timestamp: null, cycle_id: null, symbol: "TSLA", strategy_id: null, raw_weight: 0.9, final_weight: 0.1, binding_constraint: "escalation:max_position_weight", was_capped: true },
+          { id: 5, timestamp: null, cycle_id: null, symbol: "NVDA", strategy_id: null, raw_weight: 0.9, final_weight: 0.1, binding_constraint: "escalation:kelly_cap", was_capped: true },
+        ],
+      },
+    });
+    expect(latched.find((i) => i.id === "sizing-cap-escalation")).toMatchObject({
+      severity: "warning",
+      label: "2 positions under sizing-cap escalation",
+    });
+  });
+
   it("flags a stale heartbeat at the same >120s threshold HeartbeatSection already uses, never on a null (no-heartbeat-file) age", () => {
     expect(
       deriveAttentionItems({

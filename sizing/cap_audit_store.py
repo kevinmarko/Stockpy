@@ -190,13 +190,20 @@ class CapAuditStore:
         history for the cap-aware escalation rule.
 
         Counts how many of the MOST RECENT events (up to ``lookback``) were
-        capped, stopping at the first non-capped event walking backwards from
-        now (i.e. a genuinely CONSECUTIVE run, not a raw count over the
-        window). Degrades to a neutral ``CapEventSummary(0)`` -- never raises
+        capped by a PER-NAME ceiling (``kelly_cap``, ``vol_target_leverage``,
+        ``max_position_weight``), stopping at the first other event walking
+        backwards from now (i.e. a genuinely CONSECUTIVE run, not a raw count
+        over the window). ``escalation:<per-name>`` rows count too (the
+        escalation latch, operator 2026-12-03: a name stays halved while its
+        own ceiling still binds). A row capped only by the cycle-wide
+        ``portfolio_gross`` scalar, or labelled plain ``escalation`` /
+        ``cold_start_kelly_cap``, says nothing about one asset's own ceiling
+        and ends the streak (the release) like an uncapped row. Degrades to a neutral ``CapEventSummary(0)`` -- never raises
         -- on any read failure or when no history exists, so a DB outage
         never itself triggers escalation.
         """
-        from sizing.position_sizer import CapEventSummary  # local import: avoid a cycle at module load
+        # local import: avoid a cycle at module load
+        from sizing.position_sizer import CapEventSummary, per_name_binding_of
 
         events = self.get_recent_for_symbol(symbol, strategy_id=strategy_id, limit=lookback)
         if not events:
@@ -205,7 +212,7 @@ class CapAuditStore:
         consecutive = 0
         last_binding: Optional[str] = None
         for ev in events:  # already most-recent-first
-            if not ev.get("was_capped"):
+            if not ev.get("was_capped") or per_name_binding_of(ev.get("binding_constraint")) is None:
                 break
             consecutive += 1
             if last_binding is None:

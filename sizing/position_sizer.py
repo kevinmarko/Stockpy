@@ -49,7 +49,7 @@ from __future__ import annotations
 import logging
 import math
 from dataclasses import dataclass, field
-from typing import Dict, Optional, Tuple
+from typing import Any, Dict, Optional, Tuple
 
 import pandas as pd
 
@@ -72,6 +72,37 @@ ESCALATION = "escalation"
 # at the cap) and the capped-fraction alert every cycle -- the same reason the
 # regime derating is excluded.
 COLD_START_KELLY_CAP = "cold_start_kelly_cap"
+
+# The binding constraints that are ONE asset's own ceiling: the only ones that
+# feed the cap-escalation streak (the cycle-wide PORTFOLIO_GROSS scalar does not).
+PER_NAME_CAP_CONSTRAINTS = frozenset({KELLY_CAP, VOL_TARGET_LEVERAGE, MAX_POSITION_WEIGHT_CONSTRAINT})
+_ESCALATION_PREFIX = ESCALATION + ":"
+
+
+def escalation_binding(pre_binding: Optional[str]) -> str:
+    """Binding label of an escalated row (escalation latch, operator 2026-12-03).
+
+    ``escalation:<per-name ceiling>`` when a per-name ceiling still bound before
+    the halving (the latch: the streak keeps counting the row), else plain
+    ``escalation`` (no per-name evidence: the streak is released). The longest
+    label, ``escalation:vol_target_leverage`` (30 chars), fits the audit
+    table's ``String(40)`` column."""
+    if isinstance(pre_binding, str) and pre_binding in PER_NAME_CAP_CONSTRAINTS:
+        return _ESCALATION_PREFIX + pre_binding
+    return ESCALATION
+
+
+def per_name_binding_of(binding: Any) -> Optional[str]:
+    """The per-name ceiling a binding label stands for: a plain per-name
+    binding or ``escalation:<per-name>``; ``None`` for anything else (plain
+    ``escalation``, ``portfolio_gross``, ``cold_start_kelly_cap``, empty, NaN,
+    non-strings)."""
+    if not isinstance(binding, str):
+        return None
+    name = binding.strip()
+    if name.startswith(_ESCALATION_PREFIX):
+        name = name[len(_ESCALATION_PREFIX):]
+    return name if name in PER_NAME_CAP_CONSTRAINTS else None
 
 # Names of the risk-opinion inputs that can be unmeasured (``SizingDecision.
 # unmeasured_inputs``). Not hard ceilings: an unmeasured input zeroes the
@@ -397,15 +428,19 @@ def size_position(
         if escalated < final_weight - epsilon:
             final_weight = escalated
             constraints.append(ESCALATION)
-            binding = ESCALATION
+            # Latch (operator 2026-12-03): carry the pre-escalation per-name
+            # ceiling in the label, so the streak keeps counting this row while
+            # that ceiling still binds and releases on the first cycle it does
+            # not (plain ``escalation``).
+            binding = escalation_binding(binding)
             # ``was_capped`` deliberately stays the PRE-escalation capped state
             # (sw075, 2026-11). The audit log records ``was_capped`` and
             # ``CapAuditStore.get_consecutive_capped_cycles`` counts it, so
             # marking the escalation's own reduction as a cap event made the
             # escalation feed its own streak: a name kept being halved every
             # cycle after the original cap had stopped binding. The
-            # escalation is still visible as ``binding_constraint ==
-            # ESCALATION`` / ``escalation_applied``.
+            # escalation is still visible as ``binding_constraint`` starting
+            # with ``escalation`` / ``escalation_applied``.
             escalation_applied = True
             logger.info(
                 "size_position: escalation applied (consecutive_capped_cycles=%d >= "
