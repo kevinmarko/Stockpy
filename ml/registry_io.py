@@ -202,7 +202,7 @@ def load_registry(path: Optional[Path] = None) -> dict:
 
     if not is_in_repo:
         resolved = resolve_registry_path()
-        return _load_yaml_file(resolved)
+        return _strip_repo_tombstones(_load_yaml_file(resolved))
 
     repo_data = _load_yaml_file(_DEFAULT_REGISTRY_PATH)
     local_path = get_local_registry_path()
@@ -210,10 +210,11 @@ def load_registry(path: Optional[Path] = None) -> dict:
 
     if not repo_data and not local_data:
         return {}
+    # Every return path applies the same tombstone rule (batch review 17 br003).
     if not repo_data:
-        return local_data
+        return _strip_repo_tombstones(local_data)
     if not local_data:
-        return repo_data
+        return _strip_repo_tombstones(repo_data)
 
     # Merge per-model:
     merged: dict[str, Any] = dict(repo_data)
@@ -279,7 +280,8 @@ def load_registry(path: Optional[Path] = None) -> dict:
                             merged_entry[doc_key] = base_spec[doc_key]
                 merged_models[model_key] = merged_entry
 
-    merged["models"] = merged_models
+    # A repo-only model never went through the per-key rule above: strip it here.
+    merged["models"] = _strip_repo_tombstones({"models": merged_models})["models"]
 
     # Self-sync local file if it differed
     if local_path is not None and local_data != merged:
@@ -299,6 +301,27 @@ def load_registry(path: Optional[Path] = None) -> dict:
 #: deletion. A deleted field stays absent from the file after the next retrain
 #: write-back (``update_model_metrics`` dumps the merged entry).
 _REPO_OWNED_FIELDS = ("notes", "owner", "materiality_tier", "role")
+
+
+def _strip_repo_tombstones(data: dict) -> dict:
+    """Return ``data`` with every explicit-``null`` repo-owned model field removed.
+
+    The tombstone rule (batch review 16 br011) must hold on every ``load_registry`` return
+    path, not only in the both-sides merge: an early return or a repo-only model otherwise
+    kept ``notes: None``. Never mutates its input (the callers' dicts may be cached); a missing
+    key stays missing and non-repo-owned fields (metrics) keep their nulls."""
+    if not isinstance(data, dict):
+        return data
+    models = data.get("models")
+    if not isinstance(models, dict):
+        return data
+    out_models: dict[str, Any] = {}
+    for key, spec in models.items():
+        if isinstance(spec, dict) and any(spec.get(f, 0) is None for f in _REPO_OWNED_FIELDS):
+            spec = {k: v for k, v in spec.items() if not (k in _REPO_OWNED_FIELDS and v is None)}
+        out_models[key] = spec
+    return {**data, "models": out_models}
+
 
 
 def update_model_metrics(

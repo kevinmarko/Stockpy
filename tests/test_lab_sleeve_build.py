@@ -668,6 +668,33 @@ def test_l1_vix_wait_is_bounded_at_two_sessions_then_falls_back_to_the_asof_prin
     assert sb.l1_vix_hold_reason(fam, s) is None
 
 
+def test_br17_001_vix_fallback_staleness_is_measured_as_the_builder_measures_it():
+    """Batch review 17 br001: the gate used to measure staleness as of the day before the signal day,
+    one session less than lab_books.managed_exposure (as of the signal day). A last print exactly 6
+    sessions before the signal day looked fresh (gap 5) to the gate while the builder saw gap 6, no VIX,
+    no crash filter, and the fallback record falsely claimed a VIX value. Now it stays held."""
+    from validation import lab_books
+
+    cal = pd.bdate_range("2018-01-01", "2019-04-05")
+    s = pd.Timestamp("2019-03-29")
+    limit = lab_books.L1Params().vix_max_staleness
+    edge = pd.Timestamp("2019-03-21")                         # 6 sessions before s, none on s
+    assert int(((cal > edge) & (cal <= s)).sum()) == limit + 1
+    vix = pd.Series(30.0, index=cal[cal <= edge])
+    assert lab_books._asof(vix, s, cal, limit) is None        # the builder: VIX unknown
+    fam, _ = _vix_unit_fam(data_end="2019-04-02", vix=vix)
+    fb: dict = {}
+    assert sb.l1_vix_hold_reason(fam, s, fb) is not None and fb == {}
+    # One session fresher (5 sessions before s): the builder uses it, so the gate releases and records its own date.
+    fresh = pd.Timestamp("2019-03-22")
+    vix = pd.Series(30.0, index=cal[cal <= fresh])
+    assert lab_books._asof(vix, s, cal, limit) == 30.0
+    fam, _ = _vix_unit_fam(data_end="2019-04-02", vix=vix)
+    fb = {}
+    assert sb.l1_vix_hold_reason(fam, s, fb) is None
+    assert fb["vix_asof_date"] == "2019-03-22" and fb["vix_asof_value"] == 30.0
+
+
 def test_l1_managed_builds_on_the_asof_print_after_two_sessions_and_records_it(lab):
     lab["fetch"].data = _with_spy(lab["data"], falling=True)
     null_day = VIX.where(VIX.index != SIGNAL, np.nan)

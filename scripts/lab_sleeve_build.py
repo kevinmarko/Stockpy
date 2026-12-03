@@ -72,6 +72,7 @@ import argparse
 import json
 import logging
 import math
+import re
 import sys
 from dataclasses import dataclass, field
 from datetime import date, datetime, time, timezone
@@ -94,6 +95,44 @@ from scripts import lab_backtest as bt  # noqa: E402
 logger = logging.getLogger("lab_sleeve_build")
 
 _ET = ZoneInfo("America/New_York")
+
+#: The dated ``l7_events_<pinned>.pkl`` caches pile up one per night (batch review 17 br006).
+#: Fixed housekeeping constants: keep the newest few and anything within the age window.
+L7_EVENT_CACHE_KEEP = 3
+L7_EVENT_CACHE_MAX_AGE_DAYS = 7
+_L7_EVENT_CACHE_RE = re.compile(r"^l7_events_(\d{4}-\d{2}-\d{2})\.pkl$")
+
+
+def prune_l7_event_caches(cache_dir: Path, current_end: str) -> List[str]:
+    """Delete ``l7_events_<date>.pkl`` files older than ``L7_EVENT_CACHE_MAX_AGE_DAYS`` days before
+    ``current_end``, always keeping the newest ``L7_EVENT_CACHE_KEEP`` and the current pinned file.
+    Only that exact filename pattern is touched. Never raises: a failed delete is logged and the file
+    stays. Returns the names removed."""
+    removed: List[str] = []
+    try:
+        pinned = date.fromisoformat(str(current_end))
+        dated: List[Tuple[date, Path]] = []
+        for p in Path(cache_dir).iterdir():
+            m = _L7_EVENT_CACHE_RE.match(p.name)
+            if m is None:
+                continue
+            try:
+                dated.append((date.fromisoformat(m.group(1)), p))
+            except ValueError:
+                continue
+        dated.sort(key=lambda dp: dp[0], reverse=True)
+        for d, p in dated[L7_EVENT_CACHE_KEEP:]:
+            if d == pinned or (pinned - d).days <= L7_EVENT_CACHE_MAX_AGE_DAYS:
+                continue
+            try:
+                p.unlink()
+                removed.append(p.name)
+            except Exception as exc:  # noqa: BLE001 - housekeeping must never break the pass
+                logger.warning("could not prune the stale L7 events cache %s: %s", p.name, exc)
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("L7 events cache pruning skipped (%s)", exc)
+    return removed
+
 #: NYSE's regular open, a fixed exchange constant (not a tunable): a mark is
 #: taken only before the next session opens, so the lab's positions (it trades
 #: only in regular hours) are still the closing book of the marked session.
@@ -495,7 +534,10 @@ def l1_vix_hold_reason(fam: Mapping[str, Any], signal_day: Any, fallback_out: Op
     waited = int(((cal > s) & (cal <= pd.Timestamp(data_end).normalize())).sum())
     if waited < VIX_WAIT_SESSIONS:
         return hold
-    asof = lab_books._asof(pd.Series(vix, dtype=float), s - pd.Timedelta(days=1), cal,
+    # Staleness is measured as of the signal day, exactly as lab_books.managed_exposure does (br17-001):
+    # the signal day has no print here, so this still picks the last print before it, and a print the
+    # builder would call too old keeps holding (fail closed).
+    asof = lab_books._asof(pd.Series(vix, dtype=float), s, cal,
                            lab_books.L1Params().vix_max_staleness)
     if asof is None:
         return hold + (f"; {waited} sessions have passed, but no finite VIX print dated before {s.date()} is "
@@ -808,8 +850,11 @@ class SleeveBuilder:
     def _l7_rows(self, symbols: List[str], end: str) -> Dict[str, Any]:
         """FMP /earnings rows for ``symbols`` (``None`` = the fetch failed),
         through the reads' cache name for ``end``."""
-        return bt.load_symbol_cache(symbols, self.events_fetch, self.symbol_cache_dir / f"l7_events_{end}.pkl",
+        rows = bt.load_symbol_cache(symbols, self.events_fetch, self.symbol_cache_dir / f"l7_events_{end}.pkl",
                                     kind="fmp_earnings_rows", as_of=end, keep=lambda r: r is not None)
+        if not self.dry_run:
+            prune_l7_event_caches(self.symbol_cache_dir, end)   # br17-006: one dated file per night
+        return rows
 
     def _l8_loader(self, end: str) -> L8Loader:
         def load(members: Sequence[str]):

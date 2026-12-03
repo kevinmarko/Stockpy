@@ -871,6 +871,28 @@ def _intent_dict(
 # Public API
 # ---------------------------------------------------------------------------
 
+def _warn_held_non_live_decisions(
+    intents: List[Dict[str, Any]], snapshot: Any, agentic_positions: Optional[Dict[str, Any]],
+) -> None:
+    """One WARNING per cycle naming the held symbols whose intent was held for a non-live
+    decision price (batch review 17 br002). The advisory's second pass retries and warns only
+    for names outside the live-quote set; a held name priced off the bar close in the first pass
+    gets neither, so its exit would sit in the queue unplaceable with no log line. This is the
+    one place the hold is decided for both the direct and the composed path, so it logs once."""
+    raw = getattr(snapshot, "positions", {}) or {}
+    held_main = set(raw.keys()) if isinstance(raw, dict) else set()
+    held_agentic = set(agentic_positions or {})
+    names = sorted({
+        str(i.get("symbol")) for i in intents
+        if any(str(r).startswith(DECISION_PRICE_NOT_LIVE) for r in (i.get("gate_reasons") or []))
+        and (i.get("side") == "SELL" or i.get("symbol") in held_main or i.get("symbol") in held_agentic)
+    })
+    if names:
+        logger.warning(
+            "queue_builder: %d held symbol(s) held for a non-live decision price (not placeable this "
+            "cycle; the next cycle retries on a live quote): %s", len(names), ", ".join(names))
+
+
 def build_execution_queue(
     run_result: Any,
     *,
@@ -970,6 +992,8 @@ def build_execution_queue(
         except Exception as exc:
             logger.warning("queue_builder: failed to build intent for %s (%s)",
                            getattr(rec, "symbol", "?"), exc)
+
+    _warn_held_non_live_decisions(intents, snapshot, agentic_positions)
 
     payload: Dict[str, Any] = {
         "generated_at": now.isoformat(),

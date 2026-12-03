@@ -372,3 +372,69 @@ def test_a_rehearsal_keeps_l7_and_l8_caches_out_of_the_scheduler_cache(lab, tmp_
     names = sorted(p.name for p in (scratch / "cache").glob("*.pkl"))
     assert names == ["l7_events_2019-03-29.pkl", "l8_facts_2019-03-29.pkl", "l8_mcaps_2019-03-29.pkl"]
     assert not list(sched_cache.glob("l7_*")) and not list(sched_cache.glob("l8_*"))
+
+
+# --- batch review 17 br006: the dated l7_events cache family is pruned --------------------------
+
+def _touch_l7(cache, days):
+    for d in days:
+        (cache / f"l7_events_{d}.pkl").write_bytes(b"x")
+
+
+def test_br17_006_old_l7_event_caches_are_pruned_keeping_the_newest_and_the_pinned_one(tmp_path):
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    old = ["2019-02-01", "2019-02-10", "2019-03-01", "2019-03-10"]
+    recent = ["2019-03-25", "2019-03-26", "2019-03-27", "2019-03-28", "2019-03-29"]
+    _touch_l7(cache, old + recent)
+    others = ["l8_facts_2019-01-01.pkl", "l7_events_2019-01-01.pkl.bak", "l7_events_notadate.pkl",
+              "xl7_events_2019-01-01.pkl", "l3_facts_2019-01-01.pkl"]
+    for n in others:
+        (cache / n).write_bytes(b"x")
+    removed = sb.prune_l7_event_caches(cache, "2019-03-29")
+    left = sorted(p.name for p in cache.glob("l7_events_*.pkl") if p.name.startswith("l7_events_2"))
+    assert sorted(removed) == sorted(f"l7_events_{d}.pkl" for d in old)
+    assert left == [f"l7_events_{d}.pkl" for d in recent]           # inside the window: kept
+    assert all((cache / n).exists() for n in others)                  # only the exact pattern is touched
+    assert (cache / "l7_events_2019-03-29.pkl").exists()              # the pinned file is never removed
+
+
+def test_br17_006_the_newest_few_survive_even_when_all_are_older_than_the_window(tmp_path):
+    cache = tmp_path
+    _touch_l7(cache, ["2019-01-01", "2019-01-02", "2019-01-03", "2019-01-04", "2019-01-05"])
+    sb.prune_l7_event_caches(cache, "2019-03-29")
+    left = sorted(p.name for p in cache.glob("l7_events_*.pkl"))
+    assert left == [f"l7_events_2019-01-0{i}.pkl" for i in (3, 4, 5)]      # newest sb.L7_EVENT_CACHE_KEEP
+
+
+def test_br17_006_pruning_never_raises_and_logs_a_failed_delete(tmp_path, monkeypatch, caplog):
+    cache = tmp_path
+    _touch_l7(cache, ["2019-01-01", "2019-01-02", "2019-01-03", "2019-01-04", "2019-01-05", "2019-01-06"])
+    real = sb.Path.unlink
+
+    def boom(self, *a, **k):
+        if self.name == "l7_events_2019-01-01.pkl":
+            raise PermissionError("nope")
+        return real(self, *a, **k)
+
+    monkeypatch.setattr(sb.Path, "unlink", boom)
+    with caplog.at_level("WARNING", logger="lab_sleeve_build"):
+        removed = sb.prune_l7_event_caches(cache, "2019-03-29")
+    assert "l7_events_2019-01-01.pkl" not in removed and "l7_events_2019-01-02.pkl" in removed
+    assert any("l7_events_2019-01-01.pkl" in r.getMessage() for r in caplog.records)
+    assert sb.prune_l7_event_caches(cache / "missing", "2019-03-29") == []   # unreadable dir: no raise
+    assert sb.prune_l7_event_caches(cache, "not-a-date") == []                # bad pin: nothing deleted
+
+
+def test_br17_006_a_nightly_pass_prunes_the_stale_cache(lab):
+    rows = {n: [{"symbol": n, "event_date": "2019-05-02", "eps_actual": None, "eps_estimated": 2.0}]
+            for n in ("S01", "S02")}
+    facts, mcaps, sectors = l8_inputs(lab["data"])
+    b = _l7_l8_builder(lab, rows, facts, mcaps, sectors)
+    cache = b.symbol_cache_dir
+    cache.mkdir(parents=True, exist_ok=True)
+    _touch_l7(cache, ["2018-06-01", "2018-06-02", "2018-06-03", "2018-06-04", "2018-06-05"])
+    b.run()
+    names = sorted(p.name for p in cache.glob("l7_events_*.pkl"))
+    assert "l7_events_2018-06-01.pkl" not in names and "l7_events_2018-06-02.pkl" not in names
+    assert f"l7_events_{SIGNAL.date()}.pkl" in names
