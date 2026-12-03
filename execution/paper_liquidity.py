@@ -6,7 +6,9 @@ square-root market-impact term in ``execution/cost_model.py::TieredCostModel``
 
 Sources, in order, all already used by the platform (no new vendor):
 
-* **Daily bars** via ``data/market_data.py::get_provider().get_daily_bars_between``
+* **Daily bars**, from the first store that can serve: the daemon's ``price_bars``,
+  then the FMP EOD bar store (offline read, ``_eod_store_daily_bars``), then
+  ``data/market_data.py::get_provider().get_daily_bars_between``
   (FMP-first, yfinance fallback): ADV = mean ``Volume`` of the last
   ``ADV_SESSIONS`` complete sessions (window ends *yesterday*, so today's
   partial bar never shrinks it), daily volatility = std of the close-to-close
@@ -114,45 +116,114 @@ def _et_today() -> datetime:
 _STORED_MAX_LAST_BAR_AGE_DAYS = 5
 
 
+def _servable_window(bars, start, end):
+    """``bars`` cut to ``[start, end]`` (tz-naive, ascending) when it can serve
+    the liquidity read -- at least ``MIN_SESSIONS + 1`` bars with the last one
+    within ``_STORED_MAX_LAST_BAR_AGE_DAYS`` calendar days of ``end`` -- else
+    ``None``. The one rule both stored tiers (``price_bars`` and the FMP EOD bar
+    store) share, so a name is judged the same whichever store holds it."""
+    import pandas as pd
+
+    if bars is None or len(bars) == 0 or "Close" not in bars.columns:
+        return None
+    idx = pd.DatetimeIndex(bars.index)
+    if idx.tz is not None:
+        idx = idx.tz_convert(None)
+    bars = bars.set_axis(idx)
+    bars = bars[(idx.normalize() >= pd.Timestamp(start)) & (idx.normalize() <= pd.Timestamp(end))]
+    if len(bars) < MIN_SESSIONS + 1:
+        return None
+    if (pd.Timestamp(end) - pd.DatetimeIndex(bars.index).max().normalize()).days > _STORED_MAX_LAST_BAR_AGE_DAYS:
+        return None
+    return bars.sort_index()
+
+
 def _stored_daily_bars(symbol: str, start, end):
     """The symbol's STORED daily bars in ``[start, end]`` (offline, no network,
     no write: ``HistoricalStore.read_stored_bars``) when they can serve the
-    liquidity read -- at least ``MIN_SESSIONS + 1`` bars with the last one
-    recent -- else ``None`` (the provider then answers). Never raises."""
+    liquidity read (:func:`_servable_window`), else ``None`` (the next tier
+    answers). Never raises."""
     try:
-        import pandas as pd
-
         from data.historical_store import HistoricalStore
 
         lookback = (_et_today().date() - start).days + 1
         bars = HistoricalStore(readonly=True).read_stored_bars(symbol, lookback_days=lookback)
-        if bars is None or len(bars) == 0 or "Close" not in bars.columns:
-            return None
-        idx = pd.DatetimeIndex(bars.index)
-        if idx.tz is not None:
-            idx = idx.tz_convert(None)
-        bars = bars.set_axis(idx)
-        bars = bars[(idx.normalize() >= pd.Timestamp(start)) & (idx.normalize() <= pd.Timestamp(end))]
-        if len(bars) < MIN_SESSIONS + 1:
-            return None
-        if (pd.Timestamp(end) - pd.DatetimeIndex(bars.index).max().normalize()).days > _STORED_MAX_LAST_BAR_AGE_DAYS:
-            return None
-        return bars.sort_index()
-    except Exception as exc:  # noqa: BLE001 - the provider below
+        return _servable_window(bars, start, end)
+    except Exception as exc:  # noqa: BLE001 - the next tier below
         logger.debug("paper liquidity: stored bars for %s unreadable: %s", symbol, exc)
+        return None
+
+
+def _eod_store_daily_bars(symbol: str, start, end):
+    """The symbol's bars from the FMP EOD bar store (``data/eod_bar_store.py``,
+    the nightly lab scheduler's cache) when they can serve the liquidity read,
+    else ``None`` (the provider then answers). Never raises.
+
+    Offline by construction: only the store's public reader
+    (``EodBarStore.read``, ``allow_fetch=False``: no request, no job admission,
+    no row written; opening the store runs only its idempotent schema/WAL
+    setup, hence the existence check below), never ``historical_eod_full_range``
+    (``tests/test_fmp_eod_single_store_guard.py``). Used only when
+
+    * the store is enabled and ``FMP_BARS_ADJUSTMENT`` is the store's returns
+      variant -- the provider path fetches ``FMP_BARS_ADJUSTMENT`` from the
+      same FMP endpoint, so the stored dividend-adjusted series is the one the
+      provider would have returned (ADV and volatility unchanged); any other
+      setting keeps the provider;
+    * the store file already exists (opening it creates the file and schema, so
+      a machine without the store must not get one from a liquidity read);
+    * the symbol's coverage is ``ok`` and answers some session; the read stops
+      at ``min(end, checked_through)`` and the shared freshness rule then
+      judges the last bar against ``end``, as it does for ``price_bars``.
+
+    Only final bars dated at or before ``end`` (yesterday, ET) are read: nothing
+    from today or later reaches an ADV or a volatility."""
+    try:
+        from data import eod_bar_store as ebs
+        from settings import settings
+
+        variant = ebs.RETURNS_VARIANT
+        if not ebs.store_enabled():
+            return None
+        if str(getattr(settings, "FMP_BARS_ADJUSTMENT", variant) or variant) != variant:
+            return None
+        store = ebs.get_store()
+        if store.db_path is None or not store.db_path.exists():
+            return None
+        sym = str(symbol).strip().upper()
+        cov = store.coverage(variant, sym)
+        if cov is None or cov.status != ebs.STATUS_OK or not cov.checked_through:
+            return None
+        end_s = end.isoformat() if hasattr(end, "isoformat") else str(end)[:10]
+        start_s = start.isoformat() if hasattr(start, "isoformat") else str(start)[:10]
+        read_end = min(end_s, str(cov.checked_through)[:10])
+        bars = store.read(sym, variant, start_s, read_end)
+        return _servable_window(bars, start, end)
+    except Exception as exc:  # noqa: BLE001 - the provider below (EodBarsUnavailable included)
+        logger.debug("paper liquidity: EOD store bars for %s unavailable: %s", symbol, exc)
         return None
 
 
 def _fetch_daily_bars(symbol: str):
     """Daily OHLCV ending yesterday (ET). Seam: the root conftest stubs it.
 
-    The stored bars first (batch review 14, br004: the 45-day provider window
-    per symbol was re-downloaded after every daemon restart, the cache here
-    being in-memory only); the provider only when the store cannot serve."""
+    Stored bars first, then the provider only when no store can serve:
+
+    1. the daemon's ``price_bars`` (batch review 14, br004: the 45-day provider
+       window per symbol was re-downloaded after every daemon restart, the
+       cache here being in-memory only);
+    2. the FMP EOD bar store (:func:`_eod_store_daily_bars`): the paper lab
+       trades about 500 names, most not in the daemon's universe, so step 1
+       misses and each fill day re-downloaded their bars although the nightly
+       lab scheduler already holds them;
+    3. the provider (live FMP, yfinance fallback)."""
     today = _et_today().date()
     end = today - timedelta(days=1)
     start = end - timedelta(days=_BARS_LOOKBACK_CALENDAR_DAYS)
     stored = _stored_daily_bars(symbol, start, end)
+    if stored is not None:
+        return stored
+    stored = _eod_store_daily_bars(symbol, start, end)
     if stored is not None:
         return stored
     from data.market_data import get_provider

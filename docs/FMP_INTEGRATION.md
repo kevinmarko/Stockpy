@@ -750,7 +750,7 @@ Plan: `.claude/fmp_bar_store_implementation_plan.md` (sections 3, 6). Module: `d
 
 **What reads it.** The paper lab (`scripts/lab_backtest.py`, `lab_sleeve_build.py`, `lab_scheduler.py`),
 `scripts/refresh_validations.py`, the harness's SPY overlay (`validation/harness.py`) and the forecast
-backfill (`ml/forecast_backfill.py`). The daemon's bars stay in `price_bars` (PR 2c deferred). An AST guard
+backfill (`ml/forecast_backfill.py`). The daemon's bars stay in `price_bars` (PR 2c deferred). The paper broker's liquidity lookup (`execution/paper_liquidity.py`, ADV and daily volatility for the participation cap) also reads it, after `price_bars` and before the provider, **offline**: `EodBarStore.read` with `allow_fetch=False` (no request, no job admission, no row written), only for the returns variant while `FMP_BARS_ADJUSTMENT` equals it, only when the store file already exists. It exists because the paper lab trades ~500 names that are mostly not in the daemon's universe, and each fill day re-downloaded their 45-day windows from FMP (2026-12-02: 201 of 975 orders). An AST guard
 (`tests/test_fmp_eod_single_store_guard.py`) allows `historical_eod*` / the `historical-price-eod` path only
 in `data/fmp_client.py`, `data/eod_bar_store.py`, `scripts/verify_fmp_bars.py` and `data/market_data.py`
 (pinned to its three daemon call sites).
