@@ -128,7 +128,12 @@ describe("App — Settings gear + nav", () => {
     needRefresh = false;
     localStorage.clear();
     delete (navigator as { serviceWorker?: unknown }).serviceWorker;
-    vi.clearAllMocks();
+    // restore, not clear: `vi.clearAllMocks()` only wipes call history, so a
+    // `vi.spyOn(api, "getLlmStatus").mockResolvedValue(LLM_ATTENTION)` from one
+    // test stayed installed for every later one and turned the Settings nav
+    // entry's accessible name into "Settings (AI capability needs attention)".
+    // Whether a test saw that depended on shuffle order.
+    vi.restoreAllMocks();
   });
 
   it("the sidebar's Settings item navigates to /settings (the floating gear is gone)", async () => {
@@ -497,6 +502,49 @@ async function settledLocation(path: string): Promise<string> {
 }
 
 /**
+ * The three tabbed screens (`StrategiesScreen`, `PilotsScreen`, `ForecastsScreen`)
+ * are `lazyNamed` chunks, and a bogus tab segment only redirects to the base
+ * route once the lazy screen has rendered. `settledLocation` reads the location
+ * one macrotask after the first render, so on a cold chunk it saw the un-redirected
+ * URL: those tests passed in file order (an earlier test had already loaded the
+ * chunk) and failed when run first or alone. Rendering each bogus route once,
+ * until its redirect happens, loads the chunk and resolves the `React.lazy`
+ * instance (module-level in App.tsx) whatever order the tests run in. Memoized:
+ * the first test to need it pays the cold load, which is why it runs inside the
+ * test body (30 s test timeout) and not in a hook (10 s).
+ */
+let tabScreensWarm: Promise<void> | undefined;
+function warmTabScreens(): Promise<void> {
+  tabScreensWarm ??= (async () => {
+    for (const [from, base] of [
+      ["/strategies/bogus", "/strategies"],
+      ["/marketplace/bogus", "/marketplace"],
+      ["/forecast/bogus", "/forecast"],
+    ]) {
+      let observed: string | null = null;
+      const { unmount } = render(
+        <MemoryRouter initialEntries={[from]}>
+          <ChatProvider>
+            <App />
+            <LocationProbe
+              onLocation={(p) => {
+                observed = p;
+              }}
+            />
+          </ChatProvider>
+        </MemoryRouter>
+      );
+      try {
+        await waitFor(() => expect(observed).toBe(base), { timeout: 20000 });
+      } finally {
+        unmount();
+      }
+    }
+  })();
+  return tabScreensWarm;
+}
+
+/**
  * Every path App.tsx routed BEFORE the Phase C1 nav rework (2026-11-18),
  * copied by hand from the old route table. Each must still resolve: to itself,
  * or to its LEGACY_REDIRECTS target -- never through the "*" catch-all to "/".
@@ -570,6 +618,7 @@ describe("App — legacy paths and hubs (Phase C1 redirect table)", () => {
     ["/marketplace/bogus", "/marketplace"],
     ["/forecast/bogus", "/forecast"],
   ])("tab URL %s settles on %s", async (path, expected) => {
+    await warmTabScreens();
     expect(await settledLocation(path)).toBe(expected);
   });
 });
