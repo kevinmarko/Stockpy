@@ -3201,7 +3201,7 @@ class Settings(BaseSettings):
     # operator explicitly enables it.
     SIZING_CAP_ESCALATION_ENABLED: bool = Field(
         default=True,
-        description="Default on since 2026-11-21: reduces position weight when an asset repeatedly binds the hard sizing ceiling for consecutive cycles.",
+        description="Default on since 2026-11-21: reduces position weight when an asset repeatedly binds the hard sizing ceiling for consecutive cycles (per-name ceilings only: the cycle-wide portfolio gross scalar does not count).",
     )
     SIZING_CAP_ESCALATION_THRESHOLD_CYCLES: int = Field(
         default=5,

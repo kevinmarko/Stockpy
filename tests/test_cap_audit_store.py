@@ -265,3 +265,59 @@ def test_record_cap_events_mid_batch_failure_rolls_back_entire_batch():
         
     # The whole batch must have aborted
     assert store.get_recent() == []
+
+
+# ---------------------------------------------------------------------------
+# Per-name-ceiling trigger (cap_escalation_per_name_trigger): the streak counts
+# only rows whose binding constraint is a per-name ceiling.
+# ---------------------------------------------------------------------------
+def _history(store, bindings, symbol="AAPL"):
+    """Write one row per entry of ``bindings`` (oldest first). A ``None``
+    entry is an uncapped row; any string is a capped row with that binding."""
+    for i, b in enumerate(bindings):
+        store.record_cap_events([_event(
+            symbol, was_capped=b is not None, binding_constraint=b,
+            timestamp=datetime(2026, 7, 18, 8, i, tzinfo=timezone.utc),
+        )])
+
+
+def test_gross_only_capped_rows_do_not_build_a_streak():
+    store = CapAuditStore(db_url="sqlite:///:memory:")
+    _history(store, ["portfolio_gross"] * 6)
+    summary = store.get_consecutive_capped_cycles("AAPL")
+    assert summary.consecutive_capped_cycles == 0
+    assert summary.last_binding_constraint is None
+
+
+def test_five_max_position_weight_rows_still_count_five():
+    store = CapAuditStore(db_url="sqlite:///:memory:")
+    _history(store, ["max_position_weight"] * 5)
+    summary = store.get_consecutive_capped_cycles("AAPL")
+    assert summary.consecutive_capped_cycles == 5
+    assert summary.last_binding_constraint == "max_position_weight"
+
+
+def test_kelly_cap_and_vol_target_leverage_both_count():
+    store = CapAuditStore(db_url="sqlite:///:memory:")
+    _history(store, ["kelly_cap", "vol_target_leverage", "max_position_weight"])
+    summary = store.get_consecutive_capped_cycles("AAPL")
+    assert summary.consecutive_capped_cycles == 3
+    assert summary.last_binding_constraint == "max_position_weight"
+
+
+@pytest.mark.parametrize("non_per_name", ["escalation", "cold_start_kelly_cap", "portfolio_gross", None])
+def test_non_per_name_row_ends_the_streak(non_per_name):
+    store = CapAuditStore(db_url="sqlite:///:memory:")
+    # oldest first: two per-name rows, then the breaker as the most recent.
+    _history(store, ["kelly_cap", "kelly_cap", non_per_name])
+    assert store.get_consecutive_capped_cycles("AAPL").consecutive_capped_cycles == 0
+
+
+def test_a_capped_row_with_a_non_per_name_binding_stops_the_walk():
+    store = CapAuditStore(db_url="sqlite:///:memory:")
+    # oldest first -> [mpw, mpw, gross, mpw, mpw] ; newest two count, gross stops it.
+    _history(store, ["max_position_weight", "max_position_weight", "portfolio_gross",
+                     "max_position_weight", "max_position_weight"])
+    summary = store.get_consecutive_capped_cycles("AAPL")
+    assert summary.consecutive_capped_cycles == 2
+    assert summary.last_binding_constraint == "max_position_weight"

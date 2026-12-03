@@ -201,3 +201,94 @@ class TestEtfColumnsTrimmedFromSchema:
     def test_prefill_helper_is_gone(self):
         assert not hasattr(ps_mod, "_prefill_etf_transmission_columns")
         assert not hasattr(ps_mod, "_ETF_TRANSMISSION_COLUMNS")
+
+
+# ---------------------------------------------------------------------------
+# cap_escalation_per_name_trigger: the gross pass keeps a per-name binding.
+# ---------------------------------------------------------------------------
+class TestGrossPassKeepsPerNameBinding:
+    def _run(self, quiet_telemetry, monkeypatch, bindings, kellys):
+        monkeypatch.setattr(settings, "MAX_PORTFOLIO_GROSS", 1.0)
+        df = pd.DataFrame({
+            "Symbol": [f"S{i}" for i in range(len(kellys))],
+            "Kelly Target": kellys,
+            "Sizing_Was_Capped": ["No"] * len(kellys),
+            "Sizing_Binding_Constraint": bindings,
+        })
+        ps_mod._apply_portfolio_gross_cap(df)
+        return df
+
+    def test_per_name_and_escalation_bindings_survive_and_others_become_gross(
+        self, quiet_telemetry, monkeypatch,
+    ):
+        nan = float("nan")
+        bindings = [
+            "max_position_weight", "escalation", "kelly_cap", "vol_target_leverage",
+            "", nan, "cold_start_kelly_cap", None, "max_position_weight",
+        ]
+        kellys = [0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.0]  # gross 4.0 > 1.0
+        df = self._run(quiet_telemetry, monkeypatch, bindings, kellys)
+
+        got = list(df["Sizing_Binding_Constraint"])
+        assert got[:4] == ["max_position_weight", "escalation", "kelly_cap", "vol_target_leverage"]
+        assert got[4:8] == ["portfolio_gross"] * 4
+        # A 0-weight row is untouched: neither flag nor binding changes.
+        assert got[8] == "max_position_weight"
+        assert list(df["Sizing_Was_Capped"]) == ["Yes"] * 8 + ["No"]
+
+
+class TestGrossOnlyCappingNeverEscalates:
+    """End to end through a real in-memory CapAuditStore: size_position, then
+    the cycle-wide gross pass, then the audit row, then the next streak read."""
+
+    def _cycle(self, store, quiet_telemetry, *, pre_weight, raw_weight, max_w):
+        from sizing.position_sizer import size_position
+
+        history = store.get_consecutive_capped_cycles("ESC")
+        out = size_position(
+            pre_weight, regime_multiplier=1.0, meta_label_composite=1.0,
+            max_position_weight=max_w, raw_weight=raw_weight,
+            recent_cap_events=history,
+            escalation_threshold=5, escalation_factor=0.5,
+        )
+        df = pd.DataFrame({
+            "Symbol": ["ESC"],
+            "Kelly Target": [out.final_weight],
+            "Sizing_Was_Capped": ["Yes" if out.was_capped else "No"],
+            "Sizing_Binding_Constraint": [out.binding_constraint],
+        })
+        ps_mod._apply_portfolio_gross_cap(df)  # MAX_PORTFOLIO_GROSS patched below the weight
+        row = df.iloc[0]
+        store.record_cap_events([{
+            "symbol": "ESC", "raw_weight": raw_weight,
+            "final_weight": float(row["Kelly Target"]),
+            "binding_constraint": row["Sizing_Binding_Constraint"] or None,
+            "was_capped": str(row["Sizing_Was_Capped"]).lower() == "yes",
+        }])
+        return out
+
+    def test_six_gross_only_cycles_do_not_escalate_the_seventh(self, quiet_telemetry, monkeypatch):
+        from sizing.cap_audit_store import CapAuditStore
+
+        monkeypatch.setattr(settings, "MAX_PORTFOLIO_GROSS", 0.01)  # always binds
+        store = CapAuditStore(db_url="sqlite:///:memory:")
+        for _ in range(6):
+            out = self._cycle(store, quiet_telemetry, pre_weight=0.10, raw_weight=0.10, max_w=0.20)
+            assert out.escalation_applied is False
+        out = self._cycle(store, quiet_telemetry, pre_weight=0.10, raw_weight=0.10, max_w=0.20)
+        assert out.escalation_applied is False
+        assert out.final_weight == pytest.approx(0.10, rel=1e-9)
+
+    def test_five_per_name_cap_cycles_still_escalate_even_with_gross_binding(
+        self, quiet_telemetry, monkeypatch,
+    ):
+        from sizing.cap_audit_store import CapAuditStore
+
+        monkeypatch.setattr(settings, "MAX_PORTFOLIO_GROSS", 0.01)
+        store = CapAuditStore(db_url="sqlite:///:memory:")
+        for _ in range(5):
+            out = self._cycle(store, quiet_telemetry, pre_weight=0.20, raw_weight=0.90, max_w=0.20)
+            assert out.was_capped is True
+            assert out.escalation_applied is False
+        out = self._cycle(store, quiet_telemetry, pre_weight=0.20, raw_weight=0.90, max_w=0.20)
+        assert out.escalation_applied is True
