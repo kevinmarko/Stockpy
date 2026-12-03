@@ -231,3 +231,100 @@ def test_store_error_falls_through(env):
     _seed(env)
     env.mp.setattr(ebs, "get_store", lambda: (_ for _ in ()).throw(RuntimeError("db locked")))
     _provider_answers(env)
+
+
+# ---------------------------------------------------------------------------
+# Batch review 18 br001: imported dividend-adjusted history has Volume=NaN.
+# ---------------------------------------------------------------------------
+
+RAW = ebs.UNIVERSE_VARIANT
+
+
+def _seed_nan_volume(env, *, raw=True, split_on=None, symbol=SYM):
+    """The imported-history shape: the adjusted frame has NO volume, the
+    non-split-adjusted frame has the traded volume. ``split_on`` makes the raw
+    close jump by 2x on that session (a 2:1 reverse split in as-traded terms)."""
+    adj = make_bars(SEED_START, END, seed=1, base=40.0).assign(Volume=np.nan)
+    env.vendor.set(DIV, symbol, adj)
+    variants = [DIV]
+    raw_frame = None
+    if raw:
+        raw_frame = make_bars(SEED_START, END, seed=1, base=40.0)  # real volumes
+        factor = pd.Series(1.015, index=raw_frame.index)             # dividend-sized, constant
+        if split_on is not None:
+            factor[factor.index >= pd.Timestamp(split_on)] = 1.015 * 2.0
+        raw_frame["Close"] = raw_frame["Close"] * factor
+        env.vendor.set(RAW, symbol, raw_frame)
+        variants.append(RAW)
+    pin_clock(env.mp, et(2026, 12, 2, 2, 30))
+    m = env.store.ensure(object(), [symbol], variants, SEED_START, END)
+    assert m.complete, m.incomplete
+    return adj, raw_frame
+
+
+def test_nan_volume_adjusted_frame_takes_adv_from_the_raw_variant_when_no_split(env):
+    _adj, raw = _seed_nan_volume(env)
+    env.mp.setattr(pl, "_fetch_profile", lambda s: {"averageVolume": 123456789.0, "marketCap": 1e9})
+    info = pl.get_liquidity(SYM)
+    assert env.provider.calls == []
+    expected = float(raw[raw.index <= pd.Timestamp(END)]["Volume"].tail(pl.ADV_SESSIONS).mean())
+    assert info.adv_source == "daily_bars"                      # not the profile's 3-month average
+    assert info.adv_shares == pytest.approx(expected)
+    assert info.adv_sessions == pl.ADV_SESSIONS
+    assert any("non-split-adjusted" in n for n in info.notes)   # the basis is tagged
+    # volatility still comes from the dividend-adjusted closes
+    adj_close = make_bars(SEED_START, END, seed=1, base=40.0)
+    f = adj_close[adj_close.index <= pd.Timestamp(END)].tail(pl.ADV_SESSIONS + 1)
+    assert info.daily_vol == pytest.approx(float(np.log(f["Close"]).diff().dropna().std(ddof=1)))
+
+
+def test_a_split_in_the_window_falls_through_to_the_provider(env):
+    _seed_nan_volume(env, split_on="2026-11-20")
+    _provider_answers(env)
+
+
+def test_a_split_before_the_window_still_serves_the_raw_volume(env):
+    """Only the ADV_SESSIONS window matters: an old split does not block."""
+    _seed_nan_volume(env, split_on="2026-09-10")
+    bars = pl._fetch_daily_bars(SYM)
+    assert env.provider.calls == []
+    assert pl._from_bars(bars)[0] is not None
+
+
+def test_nan_volume_with_no_raw_variant_falls_through_to_the_provider(env):
+    _seed_nan_volume(env, raw=False)
+    _provider_answers(env)
+
+
+def test_raw_variant_with_too_few_volume_sessions_falls_through(env):
+    _adj, raw = _seed_nan_volume(env)
+    raw_vol = raw.copy()
+    raw_vol.loc[raw_vol.index[:-5], "Volume"] = np.nan          # only 5 sessions keep a volume
+    env.mp.setattr(ebs.EodBarStore, "read", _read_with_raw_override(raw_vol))
+    _provider_answers(env)
+
+
+def _read_with_raw_override(raw_vol):
+    real = ebs.EodBarStore.read
+
+    def read(self, symbol, variant, start, end, **kw):
+        out = real(self, symbol, variant, start, end, **kw)
+        if variant == RAW:
+            out = raw_vol.reindex(out.index).copy()
+        return out
+
+    return read
+
+
+def test_complete_adjusted_volume_never_opens_the_raw_variant(env):
+    _seed(env)
+    real = ebs.EodBarStore.read
+    seen = []
+
+    def spy(self, symbol, variant, *a, **kw):
+        seen.append(variant)
+        return real(self, symbol, variant, *a, **kw)
+
+    env.mp.setattr(ebs.EodBarStore, "read", spy)
+    pl._fetch_daily_bars(SYM)
+    assert seen == [DIV]

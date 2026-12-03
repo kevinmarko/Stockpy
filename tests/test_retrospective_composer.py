@@ -1220,3 +1220,99 @@ def test_null_trade_fields_stay_none_not_a_fabricated_zero():
     )
     t = RetrospectiveComposer._tx_row_to_closed_trade_dict(t_row)
     assert t["realized_pnl"] is None and t["exit_price"] is None and t["qty"] is None
+
+
+# =============================================================================
+# Batch review 18 br002 / br003: no evaluation on fabricated inputs, honest bridge flag
+# =============================================================================
+
+def _good_trade(**over):
+    t = {
+        "trade_id": 901, "symbol": "AAPL", "side": "buy", "qty": 10.0,
+        "entry_price": 100.0, "exit_price": 110.0,
+        "entry_ts": "2026-11-01T15:00:00+00:00", "exit_ts": "2026-11-05T15:00:00+00:00",
+        "strategy_id": "main_pipeline",
+    }
+    t.update(over)
+    return t
+
+
+class _RecordingEngine:
+    def __init__(self, result=None, exc=None):
+        self.calls, self.result, self.exc = 0, result, exc
+
+    def evaluate_portfolio(self, *a, **kw):
+        self.calls += 1
+        if self.exc is not None:
+            raise self.exc
+        return self.result
+
+
+def _composer_with(engine):
+    c = RetrospectiveComposer.__new__(RetrospectiveComposer)
+    c.evaluation_engine = engine
+    c.historical_store = None
+    return c
+
+
+@pytest.mark.parametrize("field,value,named", [
+    ("entry_price", None, "entry_price"),
+    ("entry_price", 0.0, "entry_price"),
+    ("entry_price", float("nan"), "entry_price"),
+    ("exit_price", None, "exit_price"),
+    ("exit_price", -3.0, "exit_price"),
+    ("qty", None, "qty"),
+    ("qty", 0, "qty"),
+    ("entry_ts", None, "entry_ts"),
+    ("entry_ts", "not a date", "entry_ts"),
+    ("exit_ts", None, "exit_ts"),
+    ("exit_ts", "garbage", "exit_ts"),
+])
+def test_missing_or_invalid_input_is_unavailable_and_never_evaluated(field, value, named):
+    engine = _RecordingEngine(result=pd.DataFrame([{"MAE": 0.01, "MFE": 0.02}]))
+    trade = _good_trade(**{field: value})
+    if field == "qty":
+        trade["shares"] = None
+    rec, bars = _composer_with(engine)._evaluate_trade_excursion(trade)
+    assert engine.calls == 0                       # no fabricated 0.0 / 1.0 / now() evaluation
+    assert bars is False
+    assert rec["evaluation_status"] == "evaluation data unavailable"
+    assert rec["mae"] is None and rec["mfe"] is None and rec["edge_ratio"] is None
+    assert named in rec["reason"]
+
+
+def test_infinite_excursion_from_the_evaluator_is_unavailable():
+    df = pd.DataFrame([{"MAE": float("inf"), "MFE": 0.02, "Edge Ratio": 1.0, "Realized Slippage": 0.0}])
+    rec, bars = _composer_with(_RecordingEngine(result=df))._evaluate_trade_excursion(_good_trade())
+    assert bars is False
+    assert rec["evaluation_status"] == "evaluation data unavailable"
+    assert rec["mae"] is None
+
+
+def test_infinite_slippage_and_edge_are_not_reported():
+    df = pd.DataFrame([{"MAE": 0.01, "MFE": 0.02, "Edge Ratio": float("inf"), "Realized Slippage": float("-inf")}])
+    rec, _ = _composer_with(_RecordingEngine(result=df))._evaluate_trade_excursion(_good_trade())
+    assert rec["edge_ratio"] is None and rec["realized_slippage"] is None
+
+
+def test_finite_excursion_is_still_available():
+    df = pd.DataFrame([{"MAE": 0.01, "MFE": 0.02, "Edge Ratio": 2.0, "Realized Slippage": 0.001}])
+    rec, bars = _composer_with(_RecordingEngine(result=df))._evaluate_trade_excursion(_good_trade())
+    assert bars is True and rec["status"] == "available" and rec["bridge_reached"] is True
+    assert rec["mae"] == 0.01 and rec["edge_ratio"] == 2.0
+
+
+def test_evaluator_exception_reports_bridge_not_reached():
+    engine = _RecordingEngine(exc=RuntimeError("boom"))
+    rec, bars = _composer_with(engine)._evaluate_trade_excursion(_good_trade())
+    assert engine.calls == 1 and bars is False
+    assert rec["bridge_reached"] is False
+    assert rec["evaluation_status"] == "evaluation data unavailable"
+    text = build_trade_narrative(provenance="signal_driven", side="buy", entry_price=100.0,
+                                 bridge_reached=rec["bridge_reached"])
+    assert "did not reach evaluation bridge" in text
+
+
+def test_bridge_ran_but_data_missing_keeps_bridge_reached_true():
+    rec, bars = _composer_with(_RecordingEngine(result=pd.DataFrame([{"MAE": None, "MFE": None}])))._evaluate_trade_excursion(_good_trade())
+    assert bars is False and rec["bridge_reached"] is True
