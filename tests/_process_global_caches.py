@@ -259,6 +259,8 @@ _BENIGN_BY_REASON: Dict[str, Tuple[str, ...]] = {
         "data.attention_sources:_wiki_series_cache", "data.attention_sources:_wiki_missing_titles",
         "data.attention_sources:_pytrends_consecutive_429s", "data.attention_sources:_pytrends_cooldown_logged",
         "data.attention_sources:_pytrends_cooldown_until", "data.sentiment_sources:_gdelt_consecutive_successes",
+        "data.sentiment_sources:_gdelt_cooldown_trips", "data.sentiment_sources:_gdelt_probe_in_flight",
+        "data.sentiment_sources:_yahoo_rss_cooldown_trips", "data.sentiment_sources:_yahoo_rss_probe_in_flight",
         "data.sentiment_sources:_gdelt_consecutive_failures", "data.sentiment_sources:_gdelt_cooldown_logged",
         "data.sentiment_sources:_gdelt_cooldown_until", "data.sentiment_sources:_gdelt_last_request_time",
         "data.sentiment_sources:_yahoo_rss_consecutive_429s", "data.sentiment_sources:_yahoo_rss_cooldown_until",

@@ -514,47 +514,88 @@ _yahoo_rss_lock = threading.Lock()
 _yahoo_rss_last_request_time: float = 0.0
 _yahoo_rss_consecutive_429s: int = 0
 _yahoo_rss_cooldown_until: float = 0.0
+# How many times in a row the 429 cooldown has opened without Yahoo serving a
+# request in between. The nth opening lasts ``300 * factor**(n-1)`` seconds
+# capped at ``YAHOO_RSS_COOLDOWN_MAX_SECONDS``. While it is non-zero the host is
+# on PROBATION once a cooldown expires: ONE probe request goes out, and a 429
+# on it re-opens the (longer) cooldown at once instead of needing
+# ``_YAHOO_RSS_COOLDOWN_THRESHOLD`` fresh 429s. In-memory only: the daemon is
+# one long-lived process, so it outlives the hourly gaps between cycles.
+_yahoo_rss_cooldown_trips: int = 0
+_yahoo_rss_probe_in_flight: bool = False
 
 
 def reset_yahoo_rss_limiter() -> None:
     """Clear the Yahoo RSS throttle clock and 429 cooldown (tests / fresh start)."""
     global _yahoo_rss_last_request_time, _yahoo_rss_consecutive_429s
-    global _yahoo_rss_cooldown_until
+    global _yahoo_rss_cooldown_until, _yahoo_rss_cooldown_trips
+    global _yahoo_rss_probe_in_flight
     with _yahoo_rss_lock:
         _yahoo_rss_last_request_time = 0.0
         _yahoo_rss_consecutive_429s = 0
         _yahoo_rss_cooldown_until = 0.0
+        _yahoo_rss_cooldown_trips = 0
+        _yahoo_rss_probe_in_flight = False
 
 
-def _yahoo_rss_acquire() -> bool:
-    """Return False when the cooldown is open (caller must skip the request);
-    otherwise space this request at least the minimum interval after the last."""
-    global _yahoo_rss_last_request_time
+def _yahoo_rss_acquire() -> Tuple[bool, bool]:
+    """Return ``(admitted, claimed_probe)``. ``admitted`` False when the
+    cooldown is open or a probation probe is already in flight (caller must
+    skip the request); otherwise space this request at least the minimum
+    interval after the last. ``claimed_probe`` True means the caller owns the
+    probe slot and must call ``_yahoo_rss_release_probe`` when done."""
+    global _yahoo_rss_last_request_time, _yahoo_rss_probe_in_flight
     with _yahoo_rss_lock:
         if _yahoo_rss_cooldown_until > time.monotonic():
-            return False
+            return False, False
+        claimed = False
+        if _yahoo_rss_cooldown_trips > 0:  # probation: a single probe at a time
+            if _yahoo_rss_probe_in_flight:
+                return False, False
+            _yahoo_rss_probe_in_flight = True
+            claimed = True
         elapsed = time.monotonic() - _yahoo_rss_last_request_time
         if elapsed < _YAHOO_RSS_MIN_INTERVAL_SECONDS:
             time.sleep(_YAHOO_RSS_MIN_INTERVAL_SECONDS - elapsed)
         _yahoo_rss_last_request_time = time.monotonic()
-        return True
+        return True, claimed
+
+
+def _yahoo_rss_release_probe() -> None:
+    global _yahoo_rss_probe_in_flight
+    with _yahoo_rss_lock:
+        _yahoo_rss_probe_in_flight = False
 
 
 def _yahoo_rss_note_status(status: object) -> None:
     global _yahoo_rss_consecutive_429s, _yahoo_rss_cooldown_until
+    global _yahoo_rss_cooldown_trips
     with _yahoo_rss_lock:
         if status == 429:
             _yahoo_rss_consecutive_429s += 1
-            if _yahoo_rss_consecutive_429s >= _YAHOO_RSS_COOLDOWN_THRESHOLD:
-                _yahoo_rss_cooldown_until = time.monotonic() + _YAHOO_RSS_COOLDOWN_SECONDS
+            on_probation = _yahoo_rss_cooldown_trips > 0
+            if on_probation or _yahoo_rss_consecutive_429s >= _YAHOO_RSS_COOLDOWN_THRESHOLD:
+                from settings import settings as _settings
+                _yahoo_rss_cooldown_trips += 1
+                seconds = _backoff_cooldown_seconds(
+                    _YAHOO_RSS_COOLDOWN_SECONDS,
+                    float(getattr(_settings, "YAHOO_RSS_COOLDOWN_BACKOFF_FACTOR", 2.0)),
+                    float(getattr(_settings, "YAHOO_RSS_COOLDOWN_MAX_SECONDS", 21600.0)),
+                    _yahoo_rss_cooldown_trips,
+                )
+                _yahoo_rss_cooldown_until = time.monotonic() + seconds
                 logger.warning(
                     "Yahoo RSS returned HTTP 429 %d times in a row; skipping Yahoo "
-                    "RSS for %.0fs (other sentiment sources are unaffected).",
-                    _yahoo_rss_consecutive_429s, _YAHOO_RSS_COOLDOWN_SECONDS,
+                    "RSS for %.0fs (cooldown #%d in a row; other sentiment sources "
+                    "are unaffected).",
+                    _yahoo_rss_consecutive_429s, seconds, _yahoo_rss_cooldown_trips,
                 )
                 _yahoo_rss_consecutive_429s = 0
         else:
             _yahoo_rss_consecutive_429s = 0
+            if isinstance(status, int) and 200 <= status < 400:
+                # Yahoo served a request: trusted again, escalation restarts.
+                _yahoo_rss_cooldown_trips = 0
 
 
 class YahooRSSSource(SentimentSource):
@@ -591,15 +632,20 @@ class YahooRSSSource(SentimentSource):
         parse error): the composite then leaves the symbol due."""
         try:
             from bs4 import BeautifulSoup
-            if not _yahoo_rss_acquire():
+            admitted, probe = _yahoo_rss_acquire()
+            if not admitted:
                 logger.debug("YahooRSSSource.fetch(%s) skipped: 429 cooldown open.", symbol)
                 return None
-            resp = requests.get(
-                self._FEED_URL,
-                params={"s": symbol, "region": "US", "lang": "en-US"},
-                timeout=10,
-            )
-            _yahoo_rss_note_status(getattr(resp, "status_code", None))
+            try:
+                resp = requests.get(
+                    self._FEED_URL,
+                    params={"s": symbol, "region": "US", "lang": "en-US"},
+                    timeout=10,
+                )
+                _yahoo_rss_note_status(getattr(resp, "status_code", None))
+            finally:
+                if probe:
+                    _yahoo_rss_release_probe()
             resp.raise_for_status()
             soup = BeautifulSoup(resp.content, "xml")
             docs: List[SentimentDocument] = []
@@ -716,6 +762,16 @@ _gdelt_cooldown_logged: bool = False
 # Consecutive served responses since the last failure; only consulted while a
 # tripped cooldown is on probation (see ``_gdelt_note_success``).
 _gdelt_consecutive_successes: int = 0
+# Escalation level: how many times in a row the cooldown has OPENED without the
+# host being trusted again in between (cleared only when a probation ends by
+# ``GDELT_COOLDOWN_CLEAR_SUCCESSES`` successes). The nth opening lasts
+# ``base * factor**(n-1)`` capped at ``GDELT_COOLDOWN_MAX_SECONDS``
+# (``_backoff_cooldown_seconds``). The daemon is one long-lived process, so
+# this in-memory value outlives the hourly gaps between cycles.
+_gdelt_cooldown_trips: int = 0
+# True while one request is in flight on probation (cooldown expired, host not
+# yet trusted): only that single probe may go out, the rest skip.
+_gdelt_probe_in_flight: bool = False
 
 # Fixed connect timeout for GDELT requests; the read timeout is the setting
 # GDELT_REQUEST_TIMEOUT_SECONDS. A TCP connect to a healthy host takes well
@@ -759,19 +815,41 @@ class GDELTDeadlineReached(GDELTUnavailable):
     callers log it at INFO."""
 
 
+def _backoff_cooldown_seconds(base: float, factor: float, cap: float, trips: int) -> float:
+    """Length of the ``trips``-th consecutive cooldown: ``base * factor**(trips-1)``
+    capped at ``cap``. A non-finite or non-positive ``base`` gives 0 (no
+    cooldown); a ``factor`` below 1 is treated as 1 (no growth); the exponent
+    is bounded so a long streak cannot overflow. A ``cap`` below ``base``
+    never shortens the first cooldown below ``base``."""
+    if not math.isfinite(base) or base <= 0.0:
+        return 0.0
+    if not math.isfinite(factor) or factor < 1.0:
+        factor = 1.0
+    if not math.isfinite(cap) or cap < base:
+        cap = base
+    exponent = min(max(0, int(trips) - 1), 64)
+    try:
+        value = base * (factor ** exponent)
+    except OverflowError:
+        return cap
+    return min(cap, value)
+
+
 def reset_gdelt_rate_limiter() -> None:
     """Clear the shared limiter's state (spacing clock, consecutive-429 count,
     cooldown). For tests and for a long-lived process that wants a fresh
     budget; never needed on the normal path."""
     global _gdelt_last_request_time, _gdelt_consecutive_failures
     global _gdelt_cooldown_until, _gdelt_cooldown_logged
-    global _gdelt_consecutive_successes
+    global _gdelt_consecutive_successes, _gdelt_cooldown_trips, _gdelt_probe_in_flight
     with _gdelt_throttle_lock:
         _gdelt_last_request_time = 0.0
         _gdelt_consecutive_failures = 0
         _gdelt_cooldown_until = 0.0
         _gdelt_cooldown_logged = False
         _gdelt_consecutive_successes = 0
+        _gdelt_cooldown_trips = 0
+        _gdelt_probe_in_flight = False
 
 
 # Cross-process state-file path, monkeypatchable so tests never touch the real
@@ -850,19 +928,28 @@ def _gdelt_in_cooldown() -> bool:
                 "GDELT cooldown active for another %.0fs after %d "
                 "consecutive failed requests (429/5xx/transport); skipping "
                 "GDELT calls until it expires (other sentiment sources are "
-                "unaffected).",
-                remaining, _gdelt_consecutive_failures,
+                "unaffected). Cooldown #%d in a row: each one that follows a "
+                "failed probe lasts longer, up to GDELT_COOLDOWN_MAX_SECONDS.",
+                remaining, _gdelt_consecutive_failures, _gdelt_cooldown_trips,
             )
             _gdelt_cooldown_logged = True
         return True
 
 
-def _gdelt_note_failure(threshold: int, cooldown_seconds: float) -> None:
+def _gdelt_note_failure(
+    threshold: int,
+    cooldown_seconds: float,
+    backoff_factor: float = 1.0,
+    max_cooldown_seconds: float = 0.0,
+) -> None:
     """Record one failed request -- a 429, a 5xx, or a transport error, all
     of which mean the host is not serving us. Opens the cooldown once
-    ``threshold`` CONSECUTIVE ones have been seen."""
+    ``threshold`` CONSECUTIVE ones have been seen. Each opening that follows
+    a previous one without the host being trusted in between lasts
+    ``backoff_factor`` times longer (``cooldown_seconds`` is the first), up to
+    ``max_cooldown_seconds`` (0 = no cap beyond the first duration)."""
     global _gdelt_consecutive_failures, _gdelt_cooldown_until, _gdelt_cooldown_logged
-    global _gdelt_consecutive_successes
+    global _gdelt_consecutive_successes, _gdelt_cooldown_trips
     with _gdelt_throttle_lock:
         _gdelt_consecutive_failures += 1
         _gdelt_consecutive_successes = 0
@@ -872,7 +959,11 @@ def _gdelt_note_failure(threshold: int, cooldown_seconds: float) -> None:
         # has not shown it is serving us again.
         on_probation = _gdelt_cooldown_until > 0.0
         if threshold > 0 and (_gdelt_consecutive_failures >= threshold or on_probation):
-            _gdelt_cooldown_until = time.monotonic() + max(0.0, cooldown_seconds)
+            _gdelt_cooldown_trips += 1
+            _gdelt_cooldown_until = time.monotonic() + _backoff_cooldown_seconds(
+                cooldown_seconds, backoff_factor, max_cooldown_seconds,
+                _gdelt_cooldown_trips,
+            )
             _gdelt_cooldown_logged = False
 
 
@@ -898,7 +989,7 @@ def _gdelt_note_success() -> None:
     With the setting at 1 a single success clears, the old behaviour.
     """
     global _gdelt_consecutive_failures, _gdelt_cooldown_until, _gdelt_cooldown_logged
-    global _gdelt_consecutive_successes
+    global _gdelt_consecutive_successes, _gdelt_cooldown_trips
     from settings import settings as _settings
     try:
         needed = int(getattr(_settings, "GDELT_COOLDOWN_CLEAR_SUCCESSES", 2))
@@ -911,6 +1002,41 @@ def _gdelt_note_success() -> None:
         if _gdelt_cooldown_until > 0.0 and _gdelt_consecutive_successes >= needed:
             _gdelt_cooldown_until = 0.0
             _gdelt_cooldown_logged = False
+        if _gdelt_cooldown_until <= 0.0:
+            # Trusted again (no tripped cooldown, or this success just cleared
+            # it): the escalation starts over from the base cooldown. A lone
+            # success on probation does NOT reset it -- a flapping host that
+            # answers once and then fails again must keep backing off.
+            _gdelt_cooldown_trips = 0
+
+
+def _gdelt_claim_probe() -> Tuple[bool, bool]:
+    """Admit one request through a tripped breaker's PROBATION.
+
+    Probation = the cooldown has expired by time but the host has not yet
+    answered ``GDELT_COOLDOWN_CLEAR_SUCCESSES`` requests in a row. While one
+    request is in flight on probation every other caller is refused (so a
+    recovering-or-dead host costs ONE timeout per cooldown expiry, not one per
+    concurrent worker). Returns ``(admitted, claimed)``: ``admitted`` False
+    means a probe is already in flight (skip the request); ``claimed`` True
+    means this caller now owns the probe slot and must call
+    ``_gdelt_release_probe`` when its call ends. With no tripped breaker,
+    ``(True, False)``: nothing is claimed.
+    """
+    global _gdelt_probe_in_flight
+    with _gdelt_throttle_lock:
+        if _gdelt_cooldown_until <= 0.0:
+            return True, False
+        if _gdelt_probe_in_flight:
+            return False, False
+        _gdelt_probe_in_flight = True
+        return True, True
+
+
+def _gdelt_release_probe() -> None:
+    global _gdelt_probe_in_flight
+    with _gdelt_throttle_lock:
+        _gdelt_probe_in_flight = False
 
 
 # Longest GDELT Retry-After wait honored per retry, in seconds.
@@ -967,10 +1093,40 @@ def _gdelt_get(
     backoff = float(getattr(_settings, "GDELT_RETRY_BACKOFF_SECONDS", 5.0))
     threshold = int(getattr(_settings, "GDELT_COOLDOWN_THRESHOLD", 3))
     cooldown = float(getattr(_settings, "GDELT_COOLDOWN_SECONDS", 300.0))
+    backoff_factor = float(getattr(_settings, "GDELT_COOLDOWN_BACKOFF_FACTOR", 2.0))
+    max_cooldown = float(getattr(_settings, "GDELT_COOLDOWN_MAX_SECONDS", 21600.0))
 
     if _gdelt_in_cooldown():
         raise GDELTCooldownOpen("GDELT cooldown is open; request skipped")
+    admitted, claimed = _gdelt_claim_probe()
+    if not admitted:
+        raise GDELTCooldownOpen(
+            "GDELT cooldown expired but a probe request is already in flight; "
+            "request skipped"
+        )
+    try:
+        return _gdelt_get_admitted(
+            params, timeout, deadline, min_interval, max_retries, backoff,
+            threshold, cooldown, backoff_factor, max_cooldown,
+        )
+    finally:
+        if claimed:
+            _gdelt_release_probe()
 
+
+def _gdelt_get_admitted(
+    params: Dict[str, Any],
+    timeout: Any,
+    deadline: Optional[float],
+    min_interval: float,
+    max_retries: int,
+    backoff: float,
+    threshold: int,
+    cooldown: float,
+    backoff_factor: float,
+    max_cooldown: float,
+) -> Any:
+    """The request/retry loop of ``_gdelt_get`` once the breaker admitted it."""
     last_exc: Optional[Exception] = None
     for attempt in range(max(0, max_retries) + 1):
         _gdelt_throttle(min_interval, deadline)
@@ -988,7 +1144,7 @@ def _gdelt_get(
             # us"; a RUN of consecutive timeouts satisfies that as squarely as
             # a run of 429s does. Requiring `threshold` CONSECUTIVE failures
             # is what keeps one flaky socket from opening it.
-            _gdelt_note_failure(threshold, cooldown)
+            _gdelt_note_failure(threshold, cooldown, backoff_factor, max_cooldown)
             raise
         # Only a DEFINITE 429/5xx is retried. A transport that exposes no
         # integer status (or none at all) falls through to raise_for_status(),
@@ -999,7 +1155,7 @@ def _gdelt_get(
         except (TypeError, ValueError):
             status = 200
         if status == 429 or 500 <= status < 600:
-            _gdelt_note_failure(threshold, cooldown)
+            _gdelt_note_failure(threshold, cooldown, backoff_factor, max_cooldown)
             last_exc = GDELTUnavailable(f"GDELT returned HTTP {status}")
             if attempt >= max_retries or _gdelt_in_cooldown():
                 break

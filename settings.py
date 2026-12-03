@@ -4656,6 +4656,50 @@ class Settings(BaseSettings):
             "sentiment source keeps running normally throughout."
         ),
     )
+    GDELT_COOLDOWN_BACKOFF_FACTOR: float = Field(
+        default=2.0,
+        ge=1.0,
+        description=(
+            "Growth factor of the GDELT cooldown across consecutive openings: "
+            "the nth opening in a row (a probe after an expired cooldown "
+            "failed again) lasts GDELT_COOLDOWN_SECONDS * factor**(n-1), "
+            "capped at GDELT_COOLDOWN_MAX_SECONDS. The count restarts when the "
+            "host is trusted again (GDELT_COOLDOWN_CLEAR_SUCCESSES successes in "
+            "a row). With an hourly cycle this stops every cycle from paying "
+            "one more read timeout at a host that failed last cycle too. "
+            "1.0 keeps the fixed cooldown."
+        ),
+    )
+    GDELT_COOLDOWN_MAX_SECONDS: float = Field(
+        default=21600.0,
+        gt=0.0,
+        description=(
+            "Upper bound, in seconds (default 6 h), on one escalated GDELT "
+            "cooldown (see GDELT_COOLDOWN_BACKOFF_FACTOR). At the cap GDELT is "
+            "probed with a single request about every six hours. A value "
+            "below GDELT_COOLDOWN_SECONDS never shortens the first cooldown."
+        ),
+    )
+    YAHOO_RSS_COOLDOWN_BACKOFF_FACTOR: float = Field(
+        default=2.0,
+        ge=1.0,
+        description=(
+            "Growth factor of the Yahoo RSS HTTP 429 cooldown across "
+            "consecutive openings: the nth opening in a row lasts 300 s * "
+            "factor**(n-1), capped at YAHOO_RSS_COOLDOWN_MAX_SECONDS. After a "
+            "cooldown expires ONE probe request goes out and a 429 on it "
+            "re-opens the longer cooldown at once; any served request restarts "
+            "the escalation. 1.0 keeps the fixed 300 s cooldown."
+        ),
+    )
+    YAHOO_RSS_COOLDOWN_MAX_SECONDS: float = Field(
+        default=21600.0,
+        gt=0.0,
+        description=(
+            "Upper bound, in seconds (default 6 h), on one escalated Yahoo "
+            "RSS 429 cooldown (see YAHOO_RSS_COOLDOWN_BACKOFF_FACTOR)."
+        ),
+    )
     GDELT_COOLDOWN_CLEAR_SUCCESSES: int = Field(
         default=2,
         ge=1,

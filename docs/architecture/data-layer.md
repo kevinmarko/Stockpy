@@ -342,6 +342,13 @@ See `docs/known_issues/daemon_cycle_bottleneck_review_2026_11_24.md` for the mea
   - Requests use a `(3, GDELT_REQUEST_TIMEOUT_SECONDS)` timeout.
   - After a cooldown expires, the breaker is on probation: one failure re-opens it, and only
     `GDELT_COOLDOWN_CLEAR_SUCCESSES` successes in a row clear it.
+  - Each cooldown that follows a failed probe lasts longer: `GDELT_COOLDOWN_SECONDS *
+    GDELT_COOLDOWN_BACKOFF_FACTOR**(n-1)`, capped at `GDELT_COOLDOWN_MAX_SECONDS` (default 6 h), so an
+    hourly cycle does not re-pay a timeout at a dead host. Only one probe request is in flight on
+    probation (`_gdelt_claim_probe`); the escalation count restarts once the breaker clears. In-memory
+    state (the daemon is long-lived). Yahoo RSS has the same escalation, probation and single probe
+    (`YAHOO_RSS_COOLDOWN_BACKOFF_FACTOR`, `YAHOO_RSS_COOLDOWN_MAX_SECONDS`). See
+    `docs/known_issues/sentiment_host_backoff_2026_12.md`.
 - **Sector heat.** `compute_sector_heat_factors` is memoized per (sector, lookback, sigma, ET date) for
   `SECTOR_HEAT_CACHE_TTL_SECONDS`. Only finite values are cached. Reset it with
   `reset_sector_heat_cache()`.
