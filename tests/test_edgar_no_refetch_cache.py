@@ -133,7 +133,7 @@ class _Net:
 
     def fetch_companyfacts(self, cik):
         self.calls["facts"] += 1
-        return copy.deepcopy(self.payload) if self.facts_ok else {}
+        return (copy.deepcopy(self.payload) if self.facts_ok else {}), False
 
     def fetch_submissions(self, cik):
         self.calls["submissions"] += 1
@@ -144,7 +144,7 @@ class _Net:
 def net(monkeypatch):
     n = _Net()
     monkeypatch.setattr(ef, "get_cik", n.get_cik)
-    monkeypatch.setattr(ef, "fetch_companyfacts", n.fetch_companyfacts)
+    monkeypatch.setattr(ef, "fetch_companyfacts_status", n.fetch_companyfacts)
     monkeypatch.setattr(ef, "fetch_submissions", n.fetch_submissions)
     return n
 
@@ -256,7 +256,7 @@ class TestCompanyfactsKeyedOnFilings:
         order = []
         real_sub, real_facts = net.fetch_submissions, net.fetch_companyfacts
         monkeypatch.setattr(ef, "fetch_submissions", lambda c: (order.append("sub"), real_sub(c))[1])
-        monkeypatch.setattr(ef, "fetch_companyfacts", lambda c: (order.append("facts"), real_facts(c))[1])
+        monkeypatch.setattr(ef, "fetch_companyfacts_status", lambda c: (order.append("facts"), real_facts(c))[1])
         live.load_companyfacts("AAA", now_fn=_Clock())
         assert order == ["sub", "facts"]
 

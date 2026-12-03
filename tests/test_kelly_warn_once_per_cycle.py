@@ -68,3 +68,72 @@ def test_nested_cycle_keeps_seen_set_until_outermost_exits(caplog):
         warn_once_per_cycle(log, "x %d", 1)
     assert not kelly._CYCLE_WARNED
     assert len([r for r in caplog.records if r.levelno == logging.WARNING]) == 1
+
+
+def _stable_band_trades(n=30) -> pd.DataFrame:
+    """n trades (MIN_TRADES_REQUIRED <= n < MIN_TRADES_FOR_CONFIDENCE) with wins and losses."""
+    return pd.DataFrame({
+        "entry_price": [100.0] * n,
+        "exit_price": [102.0 if i % 2 else 99.0 for i in range(n)],
+        "side": ["long"] * n,
+        "exit_ts": pd.date_range("2026-01-01", periods=n),
+    })
+
+
+def _stable_warnings(caplog):
+    return [
+        r for r in caplog.records
+        if r.levelno == logging.WARNING and "stable estimate" in r.getMessage()
+    ]
+
+
+def test_stable_estimate_band_warns_once_inside_a_cycle(caplog):
+    caplog.set_level(logging.DEBUG, logger="sizing.kelly")
+    with sizing_cycle_cache():
+        for _ in range(3):
+            estimate_win_rate_and_payoff(_stable_band_trades(30))
+    assert len(_stable_warnings(caplog)) == 1
+
+
+def test_stable_estimate_band_outside_a_cycle_warns_every_call(caplog):
+    caplog.set_level(logging.DEBUG, logger="sizing.kelly")
+    for _ in range(3):
+        estimate_win_rate_and_payoff(_stable_band_trades(30))
+    assert len(_stable_warnings(caplog)) == 3
+
+
+def test_cached_cycle_value_computes_once_per_store_and_key():
+    store_a, store_b = object(), object()
+    calls = []
+
+    def compute():
+        calls.append(1)
+        return (0.5, 1.5, 30)
+
+    with sizing_cycle_cache():
+        assert kelly.cached_cycle_value(store_a, "k", compute) == (0.5, 1.5, 30)
+        assert kelly.cached_cycle_value(store_a, "k", compute) == (0.5, 1.5, 30)
+        assert len(calls) == 1
+        kelly.cached_cycle_value(store_a, "other", compute)
+        kelly.cached_cycle_value(store_b, "k", compute)
+        assert len(calls) == 3
+    assert not kelly._CYCLE_MEMO
+    kelly.cached_cycle_value(store_a, "k", compute)
+    kelly.cached_cycle_value(store_a, "k", compute)
+    assert len(calls) == 5  # outside a cycle: computed on every call
+
+
+def test_cached_cycle_value_does_not_cache_a_raise():
+    calls = []
+
+    def boom():
+        calls.append(1)
+        raise RuntimeError("store down")
+
+    with sizing_cycle_cache():
+        for _ in range(2):
+            try:
+                kelly.cached_cycle_value(object(), "k", boom)
+            except RuntimeError:
+                pass
+    assert len(calls) == 2

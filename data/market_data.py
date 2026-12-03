@@ -1545,32 +1545,25 @@ class FMPProvider(MarketDataProvider):
             logger.error("FMPProvider.get_latest_quote(%s) failed: %s", symbol, exc)
             raise MarketDataError(f"FMP quote fetch failed for {symbol}: {exc}") from exc
 
-    _ONE_BY_ONE_BUDGET_SECONDS = 20.0
-
     def _quotes_one_by_one(self, symbols: List[str]) -> Dict[str, Quote]:
-        """Per-symbol ``/quote`` fallback for plans without ``/batch-quote``,
-        bounded in wall-clock time. FMP issuance is serial (shared throttle),
-        so a large batch would otherwise block for N x the request interval.
-        Symbols not reached within the budget are simply absent (never
-        fabricated); ``CompositeProvider`` resolves them via yfinance.
+        """Per-symbol ``/quote`` pass for plans without ``/batch-quote``.
+
+        One serial FMP pass over every symbol (FMP issuance is serial through
+        the shared throttle, so a large batch takes N x the request interval).
+        There is deliberately no wall-clock budget: ``CompositeProvider``
+        re-quotes whatever this pass leaves out on FMP ``/quote`` one symbol
+        at a time anyway (a non-empty result keeps FMP in the fallback chain),
+        so a budget only split one pass into two and issued a second ``/quote``
+        for each leftover. A symbol FMP cannot answer is simply absent (never
+        fabricated): an unusable price is recorded for ``take_unusable_quotes``
+        so the composite does not ask FMP again, any other per-symbol error is
+        dead-lettered and left for the composite's fallback chain.
         """
-        budget = min(
-            self._ONE_BY_ONE_BUDGET_SECONDS,
-            float(getattr(settings, "FMP_MAX_SECONDS_PER_CYCLE", self._ONE_BY_ONE_BUDGET_SECONDS) or self._ONE_BY_ONE_BUDGET_SECONDS),
-        )
-        deadline = time.monotonic() + budget
         out: Dict[str, Quote] = {}
         self._ensure_local_caches()
         unusable: set = set()
         self._quote_tls.unusable = unusable
-        for i, sym in enumerate(symbols):
-            if time.monotonic() >= deadline:
-                logger.warning(
-                    "FMPProvider: per-symbol quote fallback hit its %.0fs budget; "
-                    "%d of %d symbol(s) left for the next provider.",
-                    budget, len(symbols) - i, len(symbols),
-                )
-                break
+        for sym in symbols:
             try:
                 out[sym.upper()] = self.get_latest_quote(sym)
             except FMPQuoteUnusable:

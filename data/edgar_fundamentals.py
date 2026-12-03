@@ -9,7 +9,7 @@ import urllib.request
 import urllib.error
 from pathlib import Path
 from datetime import date
-from typing import Dict, Any, Optional
+from typing import Dict, Any, Optional, Tuple
 import math
 
 import pandas as pd
@@ -280,14 +280,31 @@ def get_cik(symbol: str) -> Optional[str]:
 
     return _cik_cache.get(symbol)
 
-def fetch_companyfacts(cik: str) -> Dict[str, Any]:
-    """Fetch the raw companyfacts XBRL JSON from EDGAR."""
+def fetch_companyfacts_status(cik: str) -> Tuple[Dict[str, Any], bool]:
+    """``(facts, not_found)``: the raw companyfacts XBRL JSON from EDGAR, plus
+    whether SEC answered HTTP 404 (this CIK has no companyfacts: a definite
+    answer, unlike a timeout/5xx/breaker-open, which is only "try later").
+
+    ``facts`` is ``{}`` on any failure; ``not_found`` is True only for a 404.
+    """
     url = SEC_FACTS_URL_TEMPLATE.format(cik=cik)
     try:
-        return json.loads(_http_get(url).decode("utf-8"))
+        return json.loads(_http_get(url).decode("utf-8")), False
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            logger.debug("No companyfacts for CIK %s (HTTP 404).", cik)
+            return {}, True
+        logger.warning("Failed to fetch facts for CIK %s: %s", cik, exc)
+        return {}, False
     except Exception as exc:
         logger.warning("Failed to fetch facts for CIK %s: %s", cik, exc)
-        return {}
+        return {}, False
+
+
+def fetch_companyfacts(cik: str) -> Dict[str, Any]:
+    """Fetch the raw companyfacts XBRL JSON from EDGAR. ``{}`` on any failure
+    (use :func:`fetch_companyfacts_status` to tell a 404 from a transient one)."""
+    return fetch_companyfacts_status(cik)[0]
 
 
 def fetch_submissions(cik: str) -> Dict[str, Any]:

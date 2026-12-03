@@ -35,10 +35,18 @@ class _CountingProvider:
         return self.frame
 
 
-def _hourly(start="2026-11-16 14:00", periods=8):
+def _hourly_utc(start="2026-11-16 14:00", periods=8):
+    """Hourly frame on naive-UTC stamps (``start`` is UTC): the engine's own convention."""
     idx = pd.date_range(start, periods=periods, freq="1h")
     return pd.DataFrame({"Open": 100.0, "High": 101.0 + pd.RangeIndex(periods),
                          "Low": 99.0, "Close": 100.0, "Volume": 10.0}, index=idx)
+
+
+def _hourly(start="2026-11-16 14:00", periods=8):
+    """The same instants as a provider returns them: naive America/New_York stamps."""
+    frame = _hourly_utc(start, periods)
+    frame.index = frame.index.tz_localize("UTC").tz_convert(ET).tz_localize(None)
+    return frame
 
 
 @pytest.fixture
@@ -129,7 +137,7 @@ class TestCoverage:
         assert hwb.load("AAPL", ENTRY, EXIT) is None
 
     def test_coverage_rule(self):
-        idx = _hourly().index  # 2026-11-16 14:00 .. 21:00 naive UTC
+        idx = _hourly_utc().index  # 2026-11-16 14:00 .. 21:00 naive UTC
         assert hwb.frame_covers_hold(idx, ENTRY, EXIT)
         assert hwb.frame_covers_hold(idx[2:], ENTRY + pd.Timedelta(days=1), EXIT + pd.Timedelta(days=1)) is False
         assert hwb.frame_covers_hold(idx[2:], ENTRY, EXIT) is False  # first bar 16:00 > entry 15:00

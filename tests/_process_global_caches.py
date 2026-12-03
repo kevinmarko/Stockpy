@@ -280,6 +280,8 @@ _BENIGN_BY_REASON: Dict[str, Tuple[str, ...]] = {
         "forecasting_engine:_LATE_TF_WARNING_LOGGED", "signals.aggregator:_signal_weight_config_validated",
         "signals.aggregator:_gate_failure_logged",  # log-once per module per cycle (macro identity)
         "signals.lgbm_ranker:_NON_DEPLOYABLE_LOGGED", "sizing.kelly:_CYCLE_WARNED",
+        "evaluation_engine:_ENTRY_UNMEASURABLE_WARNED",  # log-once per (symbol, entry, price, reason)
+        "data.paper_account_store:_UNPRICED_WARNED",  # log-once per (ET date, symbol set)
     ),
     _PURE_MEMO: (
         "data.edgar_fundamentals:_cik_cache",  # public SEC ticker map; tests that mock the fetch reset it
@@ -310,7 +312,7 @@ _BENIGN_BY_REASON: Dict[str, Tuple[str, ...]] = {
     _SCOPED: (
         "data_engine:_FRED_TIMEOUT_ACTIVE", "data_engine:_FRED_TIMEOUT_SAVED",
         "scripts.refresh_validations:_SIGNAL_REPLAY_PANEL_DEPTH", "scripts.refresh_validations:_SIGNAL_REPLAY_PANEL_MEMO",
-        "sizing.kelly:_CYCLE_DEPTH", "sizing.kelly:_CYCLE_TRADES", "pipeline.production_steps:run",
+        "sizing.kelly:_CYCLE_DEPTH", "sizing.kelly:_CYCLE_TRADES", "sizing.kelly:_CYCLE_MEMO", "pipeline.production_steps:run",
     ),
     _CONFTEST: (
         "api.control_api:_daemon", "observability.alerts:_dedup_state",

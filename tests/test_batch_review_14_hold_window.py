@@ -29,6 +29,13 @@ def _frame():
                          "Close": 100.0, "Volume": 10.0}, index=idx)
 
 
+def _frame_as_provider_returns_it():
+    """The same instants on naive America/New_York stamps (09:30 .. 15:30 ET)."""
+    frame = _frame()
+    frame.index = frame.index.tz_localize("UTC").tz_convert(ET).tz_localize(None)
+    return frame
+
+
 def test_final_hold_is_covered_by_the_bar_that_contains_the_exit():
     assert hwb.frame_covers_hold(_frame().index, ENTRY, EXIT, now=LATER)
 
@@ -54,7 +61,7 @@ def test_engine_serves_and_stores_the_hold_instead_of_latching_failed(monkeypatc
     class _Provider:
         def get_intraday_bars(self, symbol, lookback_days, interval):
             calls.append(1)
-            return _frame()
+            return _frame_as_provider_returns_it()
 
     out = EvaluationEngine._maybe_fetch_intraday_hold_period("AAPL", _Provider(), ENTRY, EXIT)
     assert out is not None and not out.empty

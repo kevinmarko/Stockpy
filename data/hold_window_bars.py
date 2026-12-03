@@ -54,7 +54,7 @@ logger = logging.getLogger(__name__)
 
 _COLUMNS = ("Open", "High", "Low", "Close", "Volume")
 _DIRNAME = "hold_window_bars_1h"
-_FORMAT_VERSION = 1
+_FORMAT_VERSION = 2  # 2: bars stored on naive UTC (v1 held ET-misaligned slices)
 
 # (SYMBOL, entry iso, exit iso) -> ET date of the failed fetch. Process-global,
 # RESETTABLE in tests/_process_global_caches.py.

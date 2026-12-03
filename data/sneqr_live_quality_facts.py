@@ -80,6 +80,11 @@ CACHE_TTL_SECONDS: float = 24 * 3600.0
 #: restatement filed on an old date cannot leave a payload in place forever.
 CACHE_MAX_AGE_SECONDS: float = 30 * 24 * 3600.0
 
+#: How long a negative entry (SEC answered HTTP 404: the company has no XBRL
+#: companyfacts, e.g. a foreign filer or a trust) is honored before SEC is asked
+#: again. Only a 404 is cached; a timeout, 5xx or open breaker is retried.
+NOT_FOUND_TTL_SECONDS: float = 30 * 24 * 3600.0
+
 #: Live-only staleness cap (days) on the SEC facts behind each ratio: an
 #: ``Assets`` instant or twelve-month flow period that ended more than this
 #: long before the cycle date counts as missing (NaN). ~18 months: a current
@@ -123,6 +128,9 @@ def cache_dir() -> Path:
     return Path(_settings.LOCAL_DATA_ROOT) / "edgar_companyfacts_cache"
 
 
+NOT_FOUND_REASON = "unavailable: no XBRL companyfacts (404)"
+
+
 def _cache_path(ticker: str) -> Path:
     return cache_dir() / f"{_SAFE_NAME.sub('_', ticker.upper())}.json"
 
@@ -161,6 +169,9 @@ def _read_cache(path: Path, now: float) -> Optional[Dict[str, Any]]:
     except Exception as exc:  # noqa: BLE001 -- corrupt/unreadable: re-fetch
         logger.warning("SNEQR companyfacts cache %s unreadable (%s); re-fetching.", path.name, exc)
         return None
+    if isinstance(raw, dict) and raw.get("not_found") is True:
+        # A negative entry (SEC answered 404): never facts. See _read_not_found.
+        return None
     if isinstance(raw, dict) and isinstance(raw.get("schema"), int) \
             and raw.get("schema") != CACHE_SCHEMA_VERSION:
         # An entry from another release (the version is bumped whenever the
@@ -192,8 +203,25 @@ def _read_cache(path: Path, now: float) -> Optional[Dict[str, Any]]:
             "filing_marker": marker, "cik": cik if isinstance(cik, str) and cik else None}
 
 
+def _read_not_found(path: Path, now: float) -> bool:
+    """True when ``path`` holds a negative entry (SEC answered HTTP 404 for the
+    ticker's companyfacts) written no more than :data:`NOT_FOUND_TTL_SECONDS`
+    ago. Anything else (no file, an ordinary entry, damage, a future-dated or
+    expired entry) is False. Never raises."""
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict) or raw.get("not_found") is not True:
+            return False
+        if raw.get("schema") != CACHE_SCHEMA_VERSION:
+            return False
+        age = now - float(raw["fetched_at_epoch"])
+    except Exception:  # noqa: BLE001 -- any trouble: ask SEC again
+        return False
+    return math.isfinite(age) and 0 <= age <= NOT_FOUND_TTL_SECONDS
+
+
 def _write_cache(path: Path, ticker: str, cik: str, payload: Mapping[str, Any], now: float,
-                 filing_marker: Optional[str] = None) -> None:
+                 filing_marker: Optional[str] = None, *, not_found: bool = False) -> None:
     """Atomic write (temp file in the same directory + ``os.replace``). A
     failure is logged and ignored: the value is still used this cycle."""
     tmp: Optional[Path] = None
@@ -208,6 +236,8 @@ def _write_cache(path: Path, ticker: str, cik: str, payload: Mapping[str, Any], 
             "filing_marker": filing_marker,
             "companyfacts": payload,
         }
+        if not_found:
+            body["not_found"] = True
         tmp.write_text(json.dumps(body, separators=(",", ":")), encoding="utf-8")
         os.replace(tmp, path)
         tmp = None
@@ -270,6 +300,8 @@ def load_companyfacts(
             return entry["companyfacts"], "cache"
         if not allow_network:
             return entry["companyfacts"], "cache"
+    if entry is None and _read_not_found(path, now):
+        return None, NOT_FOUND_REASON
     if not allow_network:
         return None, "unavailable: cache miss after the per-cycle time budget"
 
@@ -280,10 +312,19 @@ def load_companyfacts(
     # only costs one extra refresh at the next check, never a stale entry that
     # looks current.
     marker = ef.current_filing_marker(cik, edgar_disk_cache.SUBMISSIONS_FILING_CHECK_TTL_SECONDS, now=now)
-    facts = ef.fetch_companyfacts(cik)
+    facts, not_found = ef.fetch_companyfacts_status(cik)
     if not isinstance(facts, dict) or not facts:
-        # fetch_companyfacts returns {} on ANY failure (timeout, 404, 5xx,
-        # breaker open); nothing is cached so the next cycle retries.
+        if not_found and entry is None:
+            # SEC answered 404: this company has no companyfacts. Remember it
+            # (30 days) so the same dead CIK is not re-requested every cycle.
+            # Values stay NaN, never a placeholder (CONSTRAINT #4).
+            _write_cache(path, ticker, cik, {}, now_fn(), None, not_found=True)
+            logger.info("SNEQR live inputs: %s (CIK %s) has no SEC companyfacts (404); "
+                        "not asked again for %d days.", ticker, cik,
+                        int(NOT_FOUND_TTL_SECONDS // 86400))
+            return None, NOT_FOUND_REASON
+        # Any other failure (timeout, 5xx, breaker open) returns {}; nothing is
+        # cached so the next cycle retries.
         if entry is not None:
             return entry["companyfacts"], "cache: stale, refresh failed"
         return None, "unavailable: EDGAR companyfacts fetch failed"

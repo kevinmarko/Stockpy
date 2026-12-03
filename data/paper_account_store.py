@@ -209,6 +209,33 @@ def _fetch_stock_prices(symbols: List[str]) -> Dict[str, float]:
         return {}
 
 
+# Unpriced-marks warning dedupe: get_account() and get_open_positions() each
+# resolve prices, so one pipeline step logged the same warning 2-3x. WARNING
+# once per (ET date, set of unpriced symbols) per process, DEBUG on repeats.
+_UNPRICED_WARNED: set = set()
+_UNPRICED_WARNED_LOCK = threading.Lock()
+
+
+def _warn_unpriced_once(unpriced: List[str]) -> None:
+    """Log the unpriced-marks warning once per (ET date, symbol set); repeats
+    go to DEBUG. Valuation is untouched (cost basis + the unpriced flag)."""
+    try:
+        from zoneinfo import ZoneInfo
+        et_date = datetime.now(ZoneInfo("America/New_York")).date().isoformat()
+    except Exception:  # noqa: BLE001 -- a clock/tz problem must not hide the warning
+        et_date = ""
+    key = (et_date, frozenset(unpriced))
+    with _UNPRICED_WARNED_LOCK:
+        repeat = key in _UNPRICED_WARNED
+        _UNPRICED_WARNED.add(key)
+    log = logger.debug if repeat else logger.warning
+    log(
+        "paper marking: no live mark for %d position(s) %s; valued at cost basis "
+        "and flagged unpriced.%s", len(unpriced), unpriced,
+        " (repeat)" if repeat else "",
+    )
+
+
 _OPTION_CHAIN_CACHE: Dict[tuple, tuple] = {}
 _OPTION_CHAIN_CACHE_LOCK = __import__("threading").Lock()
 
@@ -1635,10 +1662,7 @@ class PaperAccountStore:
                 prices[sym] = mark
 
         if unpriced:
-            logger.warning(
-                "paper marking: no live mark for %d position(s) %s; valued at cost basis "
-                "and flagged unpriced.", len(unpriced), unpriced,
-            )
+            _warn_unpriced_once(unpriced)
         self.last_unpriced_symbols = unpriced
         prices.unpriced = tuple(unpriced)
         return prices
