@@ -237,6 +237,18 @@ class TestGrossPassKeepsPerNameBinding:
         assert list(df["Sizing_Was_Capped"]) == ["Yes"] * 8 + ["No"]
 
 
+    def test_suffixed_escalation_bindings_are_never_relabelled_gross(
+        self, quiet_telemetry, monkeypatch,
+    ):
+        bindings = [
+            "escalation:max_position_weight", "escalation:kelly_cap",
+            "escalation:vol_target_leverage", "escalation",
+        ]
+        df = self._run(quiet_telemetry, monkeypatch, bindings, [0.5] * 4)
+        assert list(df["Sizing_Binding_Constraint"]) == bindings
+        assert list(df["Sizing_Was_Capped"]) == ["Yes"] * 4
+
+
 class TestGrossOnlyCappingNeverEscalates:
     """End to end through a real in-memory CapAuditStore: size_position, then
     the cycle-wide gross pass, then the audit row, then the next streak read."""
@@ -292,3 +304,59 @@ class TestGrossOnlyCappingNeverEscalates:
             assert out.escalation_applied is False
         out = self._cycle(store, quiet_telemetry, pre_weight=0.20, raw_weight=0.90, max_w=0.20)
         assert out.escalation_applied is True
+
+
+class TestEscalationLatchEndToEnd:
+    """Operator 2026-12-03: a name stays halved while its own per-name ceiling
+    would still bind before the halving, and is released on the first cycle it
+    would not. size_position -> gross pass -> real in-memory CapAuditStore."""
+
+    def _cycle(self, store, *, pre_weight, raw_weight, max_w=0.20):
+        return TestGrossOnlyCappingNeverEscalates()._cycle(
+            store, None, pre_weight=pre_weight, raw_weight=raw_weight, max_w=max_w,
+        )
+
+    def test_latch_holds_while_the_per_name_cap_keeps_binding(self, quiet_telemetry, monkeypatch):
+        from sizing.cap_audit_store import CapAuditStore
+
+        monkeypatch.setattr(settings, "MAX_PORTFOLIO_GROSS", 1000.0)  # gross never binds
+        store = CapAuditStore(db_url="sqlite:///:memory:")
+        outs = [self._cycle(store, pre_weight=0.20, raw_weight=0.90) for _ in range(10)]
+        for out in outs[:5]:
+            assert out.escalation_applied is False
+            assert out.was_capped is True
+            assert out.final_weight == pytest.approx(0.20, rel=1e-9)
+        for out in outs[5:]:  # cycles 6..10: no sawtooth
+            assert out.escalation_applied is True
+            assert out.binding_constraint == "escalation:max_position_weight"
+            assert out.final_weight == pytest.approx(0.10, rel=1e-9)
+
+    def test_latch_releases_after_the_ceiling_stops_binding(self, quiet_telemetry, monkeypatch):
+        from sizing.cap_audit_store import CapAuditStore
+
+        monkeypatch.setattr(settings, "MAX_PORTFOLIO_GROSS", 1000.0)
+        store = CapAuditStore(db_url="sqlite:///:memory:")
+        outs = []
+        for cycle in range(1, 11):
+            if cycle < 8:
+                outs.append(self._cycle(store, pre_weight=0.20, raw_weight=0.90))
+            else:  # from cycle 8 the pre-escalation weight no longer hits its ceiling
+                outs.append(self._cycle(store, pre_weight=0.10, raw_weight=0.10))
+        assert [o.escalation_applied for o in outs] == [False] * 5 + [True] * 3 + [False] * 2
+        assert outs[5].binding_constraint == "escalation:max_position_weight"
+        assert outs[6].binding_constraint == "escalation:max_position_weight"
+        assert outs[7].binding_constraint == "escalation"  # cycle 8: plain, not capped
+        assert outs[7].was_capped is False
+        assert outs[7].final_weight == pytest.approx(0.05, rel=1e-9)
+        assert outs[8].final_weight == pytest.approx(0.10, rel=1e-9)  # cycle 9: released
+        assert outs[9].final_weight == pytest.approx(0.10, rel=1e-9)
+
+    def test_latch_survives_a_binding_gross_pass(self, quiet_telemetry, monkeypatch):
+        """The gross pass marks the row capped and must keep the suffixed label."""
+        from sizing.cap_audit_store import CapAuditStore
+
+        monkeypatch.setattr(settings, "MAX_PORTFOLIO_GROSS", 0.01)  # always binds
+        store = CapAuditStore(db_url="sqlite:///:memory:")
+        outs = [self._cycle(store, pre_weight=0.20, raw_weight=0.90) for _ in range(9)]
+        assert [o.escalation_applied for o in outs] == [False] * 5 + [True] * 4
+        assert store.get_consecutive_capped_cycles("ESC").consecutive_capped_cycles == 9

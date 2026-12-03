@@ -83,3 +83,29 @@ so position sizes are essentially unchanged.
 
 ## Delivery
 Runtime tier: targeted tests + `scripts/local_ci.py --profile quick`; draft PR (do not merge).
+
+## Amendment 2026-12-03: escalation latch (operator decision)
+Original plan above is unchanged. Superseded point: "plain `escalation` ends the streak" produced a
+sawtooth (capped 5 cycles, halved 1, full weight again). The operator chose a latch: a name stays halved
+while its own per-name ceiling would still bind before the halving, released on the first cycle it would not.
+
+Design
+1. `sizing/position_sizer.py::size_position` step 4: binding becomes `escalation:<pre-escalation per-name
+   binding>` when that binding is `kelly_cap` / `vol_target_leverage` / `max_position_weight`, else plain
+   `escalation`. New helpers `escalation_binding(pre_binding)` and `per_name_binding_of(binding)`; longest
+   label `escalation:vol_target_leverage` is 30 chars, inside `String(40)`.
+2. `sizing/cap_audit_store.py::get_consecutive_capped_cycles`: counts a row when `was_capped` and
+   `per_name_binding_of(binding_constraint)` is not None (latch via the suffix); plain `escalation`,
+   `portfolio_gross`, `cold_start_kelly_cap`, empty end it (release).
+3. `pipeline/production_steps.py` gross pass: unchanged logic (it only relabels empty/NaN/cold-start);
+   a test pins the suffixed form.
+4. Readers of the binding string audited; `webapp/src/observabilityAttention.ts` changed to
+   `startsWith("escalation")` and the "sizing cap" glossary text updated.
+
+Tests (fail before): `size_position` label cases, streak cases with `escalation:<x>` rows, end-to-end
+latch (a) holds cycles 6-10 while the cap binds, (b) cycle 8 plain `escalation`, cycle 9 released, (c)
+gross-only never escalates (kept); webapp attention test for the suffixed form.
+
+Docs: known-issues doc amendment, `docs/architecture/signal-engines.md`, this plan, task and walkthrough,
+`settings.py` description text. Defaults changed: none. Paper behavior: escalation holds while the name's
+own ceiling binds; the gross cap never triggers it.

@@ -311,6 +311,48 @@ class TestSizePositionEscalation:
         assert out.escalation_applied is False
         assert out.final_weight == pytest.approx(0.10, rel=1e-9)
 
+    def test_latch_label_carries_the_pre_escalation_per_name_ceiling(self):
+        """Operator 2026-12-03 (latch): the escalated row's binding names the
+        per-name ceiling that still bound before the halving."""
+        out = size_position(
+            0.90, regime_multiplier=1.0, meta_label_composite=1.0,
+            max_position_weight=0.20, raw_weight=0.90,
+            recent_cap_events=CapEventSummary(consecutive_capped_cycles=5),
+            escalation_threshold=5, escalation_factor=0.5,
+        )
+        assert out.escalation_applied is True
+        assert out.was_capped is True
+        assert out.binding_constraint == "escalation:max_position_weight"
+        assert ESCALATION in out.constraints_applied
+        assert out.final_weight == pytest.approx(0.10, rel=1e-9)
+
+    def test_latch_label_is_plain_escalation_without_a_pre_escalation_ceiling(self):
+        # Cold start: the cold-start Kelly cap is reported but never a cap event.
+        out = size_position(
+            0.10, regime_multiplier=1.0, meta_label_composite=1.0,
+            max_position_weight=0.20, raw_weight=0.10,
+            path_tag="cold_start_vol_target_fallback",
+            recent_cap_events=CapEventSummary(consecutive_capped_cycles=7),
+            escalation_threshold=5, escalation_factor=0.5,
+        )
+        assert out.escalation_applied is True
+        assert out.was_capped is False
+        assert out.binding_constraint == ESCALATION
+
+    def test_helpers_label_and_parse_bindings(self):
+        from sizing.position_sizer import escalation_binding, per_name_binding_of
+
+        for per_name in (KELLY_CAP, VOL_TARGET_LEVERAGE, MAX_POSITION_WEIGHT_CONSTRAINT):
+            assert escalation_binding(per_name) == f"{ESCALATION}:{per_name}"
+            assert per_name_binding_of(per_name) == per_name
+            assert per_name_binding_of(f"{ESCALATION}:{per_name}") == per_name
+            assert len(escalation_binding(per_name)) <= 40  # CapAuditEvent.binding_constraint is String(40)
+        for other in (None, "", "nan", ESCALATION, PORTFOLIO_GROSS, "cold_start_kelly_cap",
+                      "escalation:portfolio_gross", "escalation:", "escalation:bogus", float("nan")):
+            assert per_name_binding_of(other) is None
+        for other in (None, ESCALATION, PORTFOLIO_GROSS, "cold_start_kelly_cap", ""):
+            assert escalation_binding(other) == ESCALATION
+
     def test_no_escalation_below_threshold(self):
         out = size_position(
             0.50, regime_multiplier=1.0, meta_label_composite=1.0,

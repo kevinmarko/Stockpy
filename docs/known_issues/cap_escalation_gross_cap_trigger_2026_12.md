@@ -36,3 +36,32 @@ it was active.
 end-to-end loop through a real in-memory `CapAuditStore`). After deploy: `sizing_cap_events` should show
 no `escalation` rows while only the gross cap binds, and the log line
 `size_position: escalation applied` should stop.
+
+## Amendment 2026-12-03: the escalation latch (operator decision)
+With the per-name trigger alone, an `escalation` row ended the streak, so a name that kept hitting its
+own ceiling was capped 5 cycles, halved 1 cycle, then back at full weight (a sawtooth). The operator
+chose a latch instead: **a name stays halved while its own per-name ceiling would still bind before the
+halving, and is released on the first cycle it would not.**
+- `size_position` step 4 labels an escalated row `escalation:<pre-escalation per-name binding>`
+  (`escalation:kelly_cap`, `escalation:vol_target_leverage`, `escalation:max_position_weight`), or plain
+  `escalation` when the pre-escalation state had no per-name ceiling (cold start, nothing binding).
+  Helpers `sizing.position_sizer.escalation_binding()` and `per_name_binding_of()`. The longest label is
+  30 characters, inside the `String(40)` audit column. `escalation_applied`, the `constraints` list and the
+  log line are unchanged.
+- `get_consecutive_capped_cycles` counts a row when `was_capped` is true and `per_name_binding_of(binding)`
+  is not None: plain per-name bindings and `escalation:<per-name>` keep the streak (latch); plain
+  `escalation`, `portfolio_gross`, `cold_start_kelly_cap` and empty rows end it (release).
+  `last_binding_constraint` is the counted row's raw label. `Sizing_Was_Capped` on an escalated row may be
+  "Yes" because the gross pass set it; the suffix carries the per-name evidence.
+- The gross pass keeps any binding that is not empty/NaN/`cold_start_kelly_cap`, so both escalation forms
+  survive it.
+- Readers of the binding string: the Observability attention summary (`webapp/src/observabilityAttention.ts`)
+  now matches `startsWith("escalation")`; the glossary text for "sizing cap" was updated. Everything else
+  passes the string through unchanged.
+- Behaviour: cap binds every cycle: 5 capped cycles at full weight, then halved on cycles 6, 7, ... for as
+  long as it binds; the first cycle it no longer binds is a plain `escalation` row (still halved, the last
+  one), and the next cycle is released. Gross-only capping still never escalates.
+- Live today no per-name ceiling binds, so escalation stops and final sizes are essentially unchanged.
+- Tests: `tests/test_position_sizer.py`, `tests/test_cap_audit_store.py`,
+  `tests/test_production_steps_portfolio_gross_cap.py::TestEscalationLatchEndToEnd`,
+  `webapp/src/observabilityAttention.test.ts`.

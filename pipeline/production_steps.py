@@ -3622,7 +3622,8 @@ def _apply_portfolio_gross_cap(dashboard_df: pd.DataFrame, exclude: Optional[set
         dashboard_df.loc[_affected, "Sizing_Was_Capped"] = "Yes"
         # The gross scalar is cycle-wide, not one asset's ceiling: it only
         # supplies the label where no per-name binding exists (empty / NaN /
-        # cold_start_kelly_cap). A per-name ceiling or `escalation` is kept so
+        # cold_start_kelly_cap). A per-name ceiling or `escalation` (plain or the
+        # latched `escalation:<per-name>` form) is kept so
         # the escalation streak still sees real per-name caps and the audit
         # table shows escalation while it applies.
         _existing = dashboard_df["Sizing_Binding_Constraint"]

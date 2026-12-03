@@ -88,7 +88,8 @@ export function deriveAttentionItems(summary: ObservabilitySummary): AttentionIt
   }
 
   const escalations = summary.sizing_cap_audit.events.filter(
-    (e) => e.binding_constraint === "escalation"
+    // Plain `escalation` or the latched `escalation:<per-name ceiling>` form.
+    (e) => e.binding_constraint != null && e.binding_constraint.startsWith("escalation")
   ).length;
   if (escalations > 0) {
     items.push({

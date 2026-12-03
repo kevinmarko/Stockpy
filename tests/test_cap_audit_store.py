@@ -321,3 +321,45 @@ def test_a_capped_row_with_a_non_per_name_binding_stops_the_walk():
     summary = store.get_consecutive_capped_cycles("AAPL")
     assert summary.consecutive_capped_cycles == 2
     assert summary.last_binding_constraint == "max_position_weight"
+
+
+# ---------------------------------------------------------------------------
+# Escalation latch (operator 2026-12-03): an ``escalation:<per-name>`` row keeps
+# the streak; plain ``escalation`` (no per-name evidence) releases it.
+# ---------------------------------------------------------------------------
+def test_latch_escalation_per_name_rows_keep_the_streak():
+    store = CapAuditStore(db_url="sqlite:///:memory:")
+    # oldest first: 5 capped, then 3 latched escalation rows (newest).
+    _history(store, ["max_position_weight"] * 5 + ["escalation:max_position_weight"] * 3)
+    summary = store.get_consecutive_capped_cycles("AAPL")
+    assert summary.consecutive_capped_cycles == 8
+    assert summary.last_binding_constraint == "escalation:max_position_weight"
+
+
+def test_latch_streak_walks_through_escalation_rows_to_older_capped_rows():
+    store = CapAuditStore(db_url="sqlite:///:memory:")
+    _history(store, ["max_position_weight"] * 5 + ["escalation:max_position_weight"] * 3)
+    assert store.get_consecutive_capped_cycles("AAPL", lookback=20).consecutive_capped_cycles == 8
+
+
+def test_latch_plain_escalation_at_the_head_releases_the_streak():
+    store = CapAuditStore(db_url="sqlite:///:memory:")
+    _history(store, ["max_position_weight"] * 5 + ["escalation:max_position_weight"] * 2 + ["escalation"])
+    assert store.get_consecutive_capped_cycles("AAPL").consecutive_capped_cycles == 0
+
+
+def test_latch_escalation_kelly_cap_counts():
+    store = CapAuditStore(db_url="sqlite:///:memory:")
+    _history(store, ["escalation:kelly_cap", "escalation:vol_target_leverage"])
+    summary = store.get_consecutive_capped_cycles("AAPL")
+    assert summary.consecutive_capped_cycles == 2
+    assert summary.last_binding_constraint == "escalation:vol_target_leverage"
+
+
+def test_latch_escalation_row_not_flagged_capped_does_not_count():
+    store = CapAuditStore(db_url="sqlite:///:memory:")
+    store.record_cap_events([_event(
+        "AAPL", was_capped=False, binding_constraint="escalation:kelly_cap",
+        timestamp=datetime(2026, 7, 18, 8, 0, tzinfo=timezone.utc),
+    )])
+    assert store.get_consecutive_capped_cycles("AAPL").consecutive_capped_cycles == 0
