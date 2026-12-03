@@ -1257,3 +1257,108 @@ def test_failed_registry_update_removes_the_new_backfill_pickle(tmp_models_dir, 
     )
     assert registered is False and "not writable" in reason
     assert list(tmp_models_dir.glob("*.pkl")) == []
+
+
+# ---------------------------------------------------------------------------
+# br004 (batch review 18, 2026-12): a thin price panel is refused before any write
+# ---------------------------------------------------------------------------
+
+_PANEL_UNIVERSE_10 = tuple(f"S{i:02d}" for i in range(10))
+
+
+def _serve_first(n_served):
+    """``_load_store_closes`` stand-in serving long random-walk bars for only
+    the first ``n_served`` requested symbols (the rest come back missing)."""
+    def _load(universe, lookback_days, force=False):
+        return {
+            sym: trainer._synthetic_price_series(sym, n_days=900, seed=i)
+            for i, sym in enumerate(universe) if i < n_served
+        }
+    return _load
+
+
+def test_thin_panel_5_of_10_is_refused_and_writes_nothing(
+    tmp_path, tmp_registry, monkeypatch, deployable_cpcv, caplog,
+):
+    monkeypatch.setattr(trainer, "_load_store_closes", _serve_first(5))
+    models_dir = tmp_path / "models"
+    models_dir.mkdir()
+    registry = tmp_registry
+    registry_before = registry.read_bytes()
+    with caplog.at_level("WARNING"):
+        path = trainer.train_signal(
+            "timeseries_momentum", universe=_PANEL_UNIVERSE_10,
+            models_dir=models_dir, registry_path=registry,
+        )
+    assert path is None
+    assert list(models_dir.iterdir()) == []
+    assert registry.read_bytes() == registry_before
+    msgs = [r.getMessage() for r in caplog.records if "timeseries_momentum" in r.getMessage()]
+    assert any("5/10" in m and "80%" in m for m in msgs)
+
+
+def test_panel_9_of_10_still_trains(tmp_path, tmp_registry, monkeypatch, deployable_cpcv):
+    monkeypatch.setattr(trainer, "_load_store_closes", _serve_first(9))
+    models_dir = tmp_path / "models"
+    models_dir.mkdir()
+    registry = tmp_registry
+    registry_before = registry.read_bytes()
+    path = trainer.train_signal(
+        "timeseries_momentum", universe=_PANEL_UNIVERSE_10,
+        models_dir=models_dir, registry_path=registry,
+    )
+    assert path is not None and path.exists()
+    assert registry.read_bytes() != registry_before, "the registry row was written"
+
+
+def test_thin_panel_leaves_existing_model_and_registry_row_byte_identical(
+    tmp_path, tmp_registry, monkeypatch, deployable_cpcv,
+):
+    models_dir = tmp_path / "models"
+    models_dir.mkdir()
+    registry = tmp_registry
+    # A good prior run on a full panel.
+    monkeypatch.setattr(trainer, "_load_store_closes", _serve_first(10))
+    first = trainer.train_signal(
+        "timeseries_momentum", universe=_PANEL_UNIVERSE_10,
+        models_dir=models_dir, registry_path=registry,
+    )
+    assert first is not None
+    before_files = {p.name: p.read_bytes() for p in models_dir.iterdir()}
+    before_registry = registry.read_bytes()
+
+    monkeypatch.setattr(trainer, "_load_store_closes", _serve_first(4))
+    again = trainer.train_signal(
+        "timeseries_momentum", universe=_PANEL_UNIVERSE_10,
+        models_dir=models_dir, registry_path=registry,
+    )
+    assert again is None
+    assert {p.name: p.read_bytes() for p in models_dir.iterdir()} == before_files
+    assert registry.read_bytes() == before_registry
+
+
+def test_cross_sectional_signal_needs_eight_names_even_at_full_coverage(
+    tmp_path, tmp_registry, monkeypatch, deployable_cpcv,
+):
+    universe6 = _PANEL_UNIVERSE_10[:6]
+    monkeypatch.setattr(trainer, "_load_store_closes", _serve_first(6))
+
+    xs_models = tmp_path / "xs_models"
+    xs_models.mkdir()
+    xs_registry = tmp_registry
+    xs_before = xs_registry.read_bytes()
+    assert trainer.train_signal(
+        "cross_sectional_momentum", universe=universe6,
+        models_dir=xs_models, registry_path=xs_registry,
+    ) is None
+    assert list(xs_models.iterdir()) == []
+    assert xs_registry.read_bytes() == xs_before
+
+    # The same 6 names are fine for a non-cross-sectional signal.
+    ts_models = tmp_path / "ts_models"
+    ts_models.mkdir()
+    ts_path = trainer.train_signal(
+        "timeseries_momentum", universe=universe6,
+        models_dir=ts_models, registry_path=tmp_registry,
+    )
+    assert ts_path is not None and ts_path.exists()
