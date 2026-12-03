@@ -1517,6 +1517,56 @@ def test_buy_covering_an_open_short_is_left_to_the_store(monkeypatch):
     assert reasons.get("AAPL") != ("skipped", "insufficient_cash")
 
 
+def test_priority_queue_drain_spends_no_slot_on_a_cash_skipped_buy(monkeypatch):
+    # Live runs the priority queue (EXECUTION_PRIORITY_QUEUE_ENABLED): its drain paced
+    # every queued order before the cash pre-check ran, so 25 cash-skipped BUYs still
+    # cost ~160 s (2026-12-03 15:15 ET). Skipped orders must spend no pacing slot.
+    import execution.priority_queue as pq
+
+    slot_waits: list = []
+    orig = pq.LeakyBucketPriorityQueue.wait_for_slot
+
+    async def _counting(self):
+        slot_waits.append(1)
+        await orig(self)
+
+    monkeypatch.setattr(pq.LeakyBucketPriorityQueue, "wait_for_slot", _counting)
+    monkeypatch.setattr(main_orchestrator.settings, "EXECUTION_PRIORITY_QUEUE_ENABLED", True, raising=False)
+    broker = MockBroker(equity=1_000_000.0, buying_power=700.0)
+    _tel, _waits, recorders = _cash_stack(monkeypatch, broker)
+    _run_cash(_df([
+        {"Symbol": "AAPL", "Action Signal": "STRONG BUY", "Kelly Target": 0.1, "Price": 100.0},
+        {"Symbol": "NVDA", "Action Signal": "STRONG BUY", "Kelly Target": 0.1, "Price": 100.0},
+        {"Symbol": "AMD", "Action Signal": "STRONG BUY", "Kelly Target": 0.1, "Price": 100.0},
+    ]))
+    assert broker.submitted == []
+    assert set(_reasons(recorders).values()) == {("skipped", "insufficient_cash")}
+    assert slot_waits == []
+
+
+def test_priority_queue_drain_still_paces_orders_it_submits(monkeypatch):
+    import execution.priority_queue as pq
+
+    slot_waits: list = []
+    orig = pq.LeakyBucketPriorityQueue.wait_for_slot
+
+    async def _counting(self):
+        slot_waits.append(1)
+        await orig(self)
+
+    monkeypatch.setattr(pq.LeakyBucketPriorityQueue, "wait_for_slot", _counting)
+    monkeypatch.setattr(main_orchestrator.settings, "EXECUTION_PRIORITY_QUEUE_ENABLED", True, raising=False)
+    monkeypatch.setattr(main_orchestrator.settings, "EXECUTION_QUEUE_LEAK_RATE_PER_SEC", 0.0, raising=False)
+    broker = MockBroker(equity=1_000_000.0, buying_power=50_000.0)
+    _cash_stack(monkeypatch, broker)
+    _run_cash(_df([
+        {"Symbol": "AAPL", "Action Signal": "STRONG BUY", "Kelly Target": 0.01, "Price": 100.0},
+        {"Symbol": "NVDA", "Action Signal": "STRONG BUY", "Kelly Target": 0.01, "Price": 100.0},
+    ]))
+    assert sorted(i.symbol for i in broker.submitted) == ["AAPL", "NVDA"]
+    assert len(slot_waits) == 2
+
+
 def test_buy_under_free_cash_is_submitted(monkeypatch):
     broker = MockBroker(equity=1_000_000.0, buying_power=50_000.0)
     _tel, waits, _rec = _cash_stack(monkeypatch, broker)

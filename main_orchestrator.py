@@ -2291,18 +2291,12 @@ async def _execute_broker_orders(
             else RateWindowPacer(getattr(settings, "MAX_ORDER_RATE_PER_MIN", None))
         )
 
-        async def _submit_and_log(intent: "OrderIntent", log_fn, entry_sector: Optional[str] = None) -> None:
-            """Shared submit+log+error-handling for both the inline (disabled)
-            and drained (enabled) paths -- keeps the KillSwitchActiveError /
-            generic-Exception handling identical either way.
-
-            ``entry_sector`` is set only for a BUY while an entry cap is on
-            (``entry_budget``). The budget is checked HERE, at the moment of
-            submission, and spent only when the order is accepted or filled.
-            So an order the risk gate or broker rejects never uses up the
-            daily allowance, and on the deferred priority-queue path each BUY
-            is gated on what actually went out before it, not on what was
-            queued."""
+        def _presubmit_skipped(intent: "OrderIntent", entry_sector: Optional[str] = None) -> bool:
+            """The checks that withhold an order before any pacing slot, risk-gate
+            call or quote: the entry budget, the sleeves' short collateral and
+            the free-cash pre-check. Records the skip and returns True when the
+            order is withheld. The queue drain runs it BEFORE waiting for a slot,
+            so a withheld order costs no pacing time (queue-drain-skip-without-slot)."""
             nonlocal spendable_cash, cash_skips, free_cash, free_cash_skips, free_cash_min_cost
             _is_entry = intent.side == OrderSide.BUY
             _sym = str(intent.symbol).upper()
@@ -2313,7 +2307,7 @@ async def _execute_broker_orders(
                     entry_skips[why] = entry_skips.get(why, 0) + 1
                     # rule_caps carries the cap that withheld it at submission.
                     _rec(_sym, "skipped", why, sizing_source=_src, effective_weight=_w, rule_caps=why)
-                    return
+                    return True
             if spendable_cash is not None and intent.side == OrderSide.BUY:
                 _px = float(prices.get(str(intent.symbol).upper(), float("nan")) or float("nan"))
                 _cost = float(intent.qty) * _px
@@ -2327,7 +2321,7 @@ async def _execute_broker_orders(
                         spendable_cash,
                     )
                     _rec(_sym, "skipped", "sleeve_short_cash", sizing_source=_src, effective_weight=_w)
-                    return
+                    return True
             if free_cash is not None and intent.side == OrderSide.BUY and _sym not in short_symbols:
                 try:
                     _px = float(prices.get(_sym, float("nan")) or float("nan"))
@@ -2338,7 +2332,31 @@ async def _execute_broker_orders(
                     free_cash_skips += 1
                     free_cash_min_cost = min(free_cash_min_cost, _cost)
                     _rec(_sym, "skipped", "insufficient_cash", sizing_source=_src, effective_weight=_w)
-                    return
+                    return True
+            return False
+
+        async def _submit_and_log(intent: "OrderIntent", log_fn, entry_sector: Optional[str] = None,
+                                 prechecked: bool = False) -> None:
+            """Shared submit+log+error-handling for both the inline (disabled)
+            and drained (enabled) paths -- keeps the KillSwitchActiveError /
+            generic-Exception handling identical either way.
+
+            ``entry_sector`` is set only for a BUY while an entry cap is on
+            (``entry_budget``). The budget is checked HERE, at the moment of
+            submission, and spent only when the order is accepted or filled.
+            So an order the risk gate or broker rejects never uses up the
+            daily allowance, and on the deferred priority-queue path each BUY
+            is gated on what actually went out before it, not on what was
+            queued.
+
+            ``prechecked`` = the caller already ran :func:`_presubmit_skipped`
+            for this intent (the queue drain), so it is not run twice."""
+            nonlocal spendable_cash, cash_skips, free_cash, free_cash_skips, free_cash_min_cost
+            if not prechecked and _presubmit_skipped(intent, entry_sector):
+                return
+            _is_entry = intent.side == OrderSide.BUY
+            _sym = str(intent.symbol).upper()
+            _src, _w = buy_sizing.get(_sym, (None, None)) if _is_entry else (None, None)
             if inline_pacer is not None:
                 await inline_pacer.wait_for_slot()
             if ext_session is None and getattr(intent, "session", None) is None:
@@ -3692,9 +3710,16 @@ async def _execute_broker_orders(
                     len(pending_queue), leak_rate, (len(pending_queue) - 1) / leak_rate,
                 )
             while len(pending_queue) > 0:
-                intent, log_fn, entry_sector = await pending_queue.drain_one()
+                # Pop first, then pace: an order the pre-submission checks withhold
+                # (entry budget, cash) is recorded without spending a pacing slot.
+                # Nothing joins the queue while it drains, so the order is the same
+                # as drain_one()'s wait-then-pop.
+                intent, log_fn, entry_sector = pending_queue.pop()
                 try:
-                    await _submit_and_log(intent, log_fn, entry_sector)
+                    if _presubmit_skipped(intent, entry_sector):
+                        continue
+                    await pending_queue.wait_for_slot()
+                    await _submit_and_log(intent, log_fn, entry_sector, prechecked=True)
                 except KillSwitchActiveError as ks_err:
                     telemetry.critical(
                         "Kill switch is ACTIVE — aborting all remaining order submission. %s", ks_err
