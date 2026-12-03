@@ -1065,6 +1065,15 @@ def _spendable_cash_after_sleeve_shorts(open_pos: Any, account: Any) -> Optional
     return max(0.0, cash - reserve)
 
 
+#: Slack of the free-cash pre-check in ``_execute_broker_orders``: a BUY is
+#: skipped before submission only when its cycle-price cost, less this share,
+#: still exceeds the store's free cash. The fill uses a live quote that can sit
+#: below the cycle price, and fees only add cost, so the margin keeps the
+#: pre-check from refusing an order that could fit; the store stays the
+#: authority near the boundary.
+_CASH_PRECHECK_MARGIN = 0.10
+
+
 def _fill_cash_delta(intent: Any, result: Any, prices: Dict[str, float]) -> float:
     """Cash change of one main_pipeline order for the sleeve-collateral cash
     budget. A BUY the broker accepted, filled or left pending spends the larger
@@ -2227,6 +2236,20 @@ async def _execute_broker_orders(
         # sleeve shorts: nothing changes.
         spendable_cash = _spendable_cash_after_sleeve_shorts(open_pos, account)
         cash_skips = 0
+        # Free-cash pre-check (main-buy-cash-precheck, 2026-12-03): with no
+        # sleeve short, the store's own free cash (``buying_power``: cash less
+        # reserved stock-short proceeds) bounds what BUYs can fill. A BUY it
+        # would reject for cash is skipped before the pacer slot, the risk
+        # gate and the quote fetch. Unmeasurable -> None: the broker decides.
+        free_cash: Optional[float] = None
+        if spendable_cash is None:
+            try:
+                _bp = float(getattr(account, "buying_power", None))
+            except (TypeError, ValueError):
+                _bp = float("nan")
+            free_cash = _bp if math.isfinite(_bp) else None
+        free_cash_skips = 0
+        free_cash_min_cost = float("inf")
 
         # Opt-in leaky-bucket priority queue (settings.EXECUTION_PRIORITY_QUEUE_
         # ENABLED, default False). When disabled, the loop below submits each
@@ -2270,7 +2293,7 @@ async def _execute_broker_orders(
             daily allowance, and on the deferred priority-queue path each BUY
             is gated on what actually went out before it, not on what was
             queued."""
-            nonlocal spendable_cash, cash_skips
+            nonlocal spendable_cash, cash_skips, free_cash, free_cash_skips, free_cash_min_cost
             _is_entry = intent.side == OrderSide.BUY
             _sym = str(intent.symbol).upper()
             _src, _w = buy_sizing.get(_sym, (None, None)) if _is_entry else (None, None)
@@ -2294,6 +2317,17 @@ async def _execute_broker_orders(
                         spendable_cash,
                     )
                     _rec(_sym, "skipped", "sleeve_short_cash", sizing_source=_src, effective_weight=_w)
+                    return
+            if free_cash is not None and intent.side == OrderSide.BUY:
+                try:
+                    _px = float(prices.get(_sym, float("nan")) or float("nan"))
+                    _cost = float(intent.qty) * _px
+                except (TypeError, ValueError):
+                    _cost = float("nan")
+                if math.isfinite(_cost) and _cost * (1.0 - _CASH_PRECHECK_MARGIN) > free_cash:
+                    free_cash_skips += 1
+                    free_cash_min_cost = min(free_cash_min_cost, _cost)
+                    _rec(_sym, "skipped", "insufficient_cash", sizing_source=_src, effective_weight=_w)
                     return
             if inline_pacer is not None:
                 await inline_pacer.wait_for_slot()
@@ -2403,6 +2437,8 @@ async def _execute_broker_orders(
             log_fn(result)
             if spendable_cash is not None:
                 spendable_cash += _fill_cash_delta(intent, result, prices)
+            if free_cash is not None:
+                free_cash += _fill_cash_delta(intent, result, prices)
 
         # Paper probe (settings.PAPER_PIPELINE_PROBE_WEIGHT). While the
         # pipeline has fewer closed paper trades than Kelly needs to scale in
@@ -3679,6 +3715,13 @@ async def _execute_broker_orders(
             telemetry.info(
                 "Sleeve short collateral withheld %d BUY(s) this cycle (cash left %.2f).",
                 cash_skips, spendable_cash if spendable_cash is not None else float("nan"),
+            )
+        if free_cash_skips:
+            telemetry.warning(
+                "%d main_pipeline BUY(s) skipped before submission: free paper cash $%.2f "
+                "cannot pay them (smallest cost $%.2f); no quote fetched.",
+                free_cash_skips, free_cash if free_cash is not None else float("nan"),
+                free_cash_min_cost,
             )
         if entry_skips:
             telemetry.info(

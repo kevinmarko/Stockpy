@@ -466,7 +466,7 @@ def test_per_order_live_reasons_block_only_their_own_candidate(reason):
 
 
 @pytest.mark.parametrize("reason", ["submit_error", "order_error", "sleeve_short_cash",
-                                    "rejected:rejected", "rejected:expired", "rejected:canceled"])
+                                    "insufficient_cash", "rejected:rejected", "rejected:expired", "rejected:canceled"])
 def test_a_broker_or_cash_failure_of_an_attempted_buy_blocks_the_cycle(reason):
     # A broker / quote outage: the BUY live attempted failed. An arm-only
     # entry would have failed too, so every arm-only entry is withheld.
