@@ -15,8 +15,9 @@ import hashlib
 import logging
 import math
 import re
+from datetime import datetime
 from pathlib import Path
-from typing import Literal, Optional
+from typing import Any, Literal, Optional
 
 from pydantic import AliasChoices, Field, ValidationInfo, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict  # type: ignore
@@ -315,6 +316,74 @@ class Settings(BaseSettings):
         ),
     )
 
+    # --- Paper-sleeves ledger (execution/paper_sleeves_ledger.py, 2026-12-01) ---
+    # The forward-test, signal-module and rule-arm paper sleeves move to their own
+    # paper ledger (own database file, own cash) from PAPER_SLEEVES_LEDGER_SWITCH_DATE
+    # (default 2026-12-07, operator 2026-11-30). Before that date every sleeve keeps
+    # trading the main paper account as before. Paper only.
+    PAPER_SLEEVES_LEDGER_ENABLED: bool = Field(
+        default=True,
+        description=(
+            "Open the separate paper-sleeves ledger (execution/paper_sleeves_ledger.py): a "
+            "paper account in its own database file (default LOCAL_DATA_ROOT/paper_sleeves.db) "
+            "for the forward-test, signal-module and rule-arm sleeves. It accepts only sleeve "
+            "ids. Paper only: no real-money or Robinhood effect. False = no sleeves ledger is "
+            "opened; once the switch date has passed that means no new sleeve entries anywhere "
+            "(the main account refuses them) while exits of positions still on the main "
+            "account keep working."
+        ),
+    )
+    PAPER_SLEEVES_STARTING_CASH: float = Field(
+        default=1_000_000.0,
+        gt=0.0,
+        description=(
+            "Cash the paper-sleeves ledger starts with, seeded the first time the ledger is "
+            "created. Changing it never re-seeds an existing ledger "
+            "(scripts/paper_sleeves_ledger.py --set-starting-cash changes it, audited, only "
+            "before the ledger has traded). Default $1,000,000 (operator, 2026-11-30): about "
+            "14% headroom over the sleeves' peak use (forward tests ~$300k, module sleeves "
+            "~$285k, rule arms ~$270k). No cash is moved out of the main account."
+        ),
+    )
+    PAPER_SLEEVES_LEDGER_SWITCH_DATE: Optional[str] = Field(
+        default="2026-12-07",
+        description=(
+            "ISO date (YYYY-MM-DD, ET session) from which paper-sleeve ENTRIES trade only on "
+            "the paper-sleeves ledger: the main account refuses a sleeve fill that opens or "
+            "adds exposure, while sleeve positions already on the main account still exit "
+            "there. Default 2026-12-07 (operator, 2026-11-30); None/empty = not switched: "
+            "every sleeve trades the main account as before. Once the first cycle on or after the date records its switch marker in "
+            "the main database, moving the date later or clearing it cannot reopen main "
+            "entries. Read at process start only (a change mid-session would split one "
+            "session's routing across two ledgers): set it in .env and restart the daemon "
+            "before the date; the webapp settings editors do not offer it."
+        ),
+    )
+    PAPER_SLEEVES_DATABASE_URL: Optional[str] = Field(
+        default=None,
+        description=(
+            "Optional SQLAlchemy URL for the paper-sleeves ledger's own database. None = "
+            "sqlite file LOCAL_DATA_ROOT/paper_sleeves.db when the main database is SQLite; "
+            "required when DATABASE_URL is Postgres (otherwise the sleeves ledger is "
+            "unavailable). Never the main or the paper-lab database: those URLs are refused. "
+            "May embed credentials; never logged."
+        ),
+    )
+
+    @field_validator("PAPER_SLEEVES_LEDGER_SWITCH_DATE", mode="before")
+    @classmethod
+    def _validate_paper_sleeves_switch_date(cls, v: Any) -> Optional[str]:
+        from datetime import date as _date
+
+        if v is None or not str(v).strip():
+            return None
+        try:
+            return _date.fromisoformat(str(v).strip()).isoformat()
+        except ValueError as exc:
+            raise ValueError(
+                f"PAPER_SLEEVES_LEDGER_SWITCH_DATE must be an ISO date (YYYY-MM-DD) or empty, got {v!r}"
+            ) from exc
+
     LAB_COVERAGE_COOLING_DAYS: int = Field(
         default=0,
         ge=0,
@@ -381,7 +450,8 @@ class Settings(BaseSettings):
         description=(
             "Paper-trade every variant of the SPY timing strategies in "
             "STRATEGY_REGISTRY (execution/forward_test_sleeves.py) as its own "
-            "sleeve in the FMP paper account, strategy_id '<pilot>/<variant>'. "
+            "sleeve in the FMP paper account (the paper-sleeves ledger from "
+            "PAPER_SLEEVES_LEDGER_SWITCH_DATE), strategy_id '<pilot>/<variant>'. "
             "Paper only: same gates as main_pipeline's paper orders (never when "
             "going live, regular US hours only, kill switch, risk gate). Sleeve "
             "trades never count toward the feature freeze, never reach "
@@ -404,8 +474,11 @@ class Settings(BaseSettings):
         le=1.0,
         description=(
             "Ceiling on all forward-test sleeves' combined gross position value "
-            "as a fraction of paper account equity. An order that would add "
-            "exposure beyond it is skipped (main_pipeline trades first each cycle)."
+            "as a fraction of paper account equity: the main account's before "
+            "PAPER_SLEEVES_LEDGER_SWITCH_DATE, the paper-sleeves ledger's from it "
+            "(the gross then includes legacy sleeve positions still winding down "
+            "on the main account). An order that would add exposure beyond it is "
+            "skipped."
         ),
     )
     FORWARD_TEST_REBALANCE_BAND: float = Field(
@@ -438,7 +511,8 @@ class Settings(BaseSettings):
         default=True,
         description=(
             "Paper-trade every registered SignalModule (execution/module_sleeves.py) "
-            "as its own long-only sleeve in the FMP paper account, strategy_id "
+            "as its own long-only sleeve in the FMP paper account (the paper-sleeves "
+            "ledger from PAPER_SLEEVES_LEDGER_SWITCH_DATE), strategy_id "
             "'module/<module>', plus a random-pick control 'module/control_random'. "
             "Once per ET session each sleeve holds the MODULE_SLEEVE_TOP_K names with "
             "the highest positive raw module score. Paper only: same gates as the "
@@ -483,16 +557,20 @@ class Settings(BaseSettings):
         le=1.0,
         description=(
             "Ceiling on all signal-module sleeves' combined gross position value as "
-            "a fraction of paper account equity. An entry that would pass it is "
-            "skipped. main_pipeline and the forward-test sleeves trade earlier in "
-            "each cycle, so they get the account's cash first."
+            "a fraction of paper account equity: the main account's before "
+            "PAPER_SLEEVES_LEDGER_SWITCH_DATE, the paper-sleeves ledger's from it "
+            "(the gross then includes legacy positions still on the main account). "
+            "An entry that would pass it is skipped. The forward-test sleeves trade "
+            "earlier in each cycle (and, before the switch, main_pipeline), so they "
+            "get the ledger's cash first."
         ),
     )
     RULE_ARM_SLEEVES_ENABLED: bool = Field(
         default=True,
         description=(
             "Paper-trade every arm of each active entry-rule study (S3, "
-            "execution/rule_arm_sleeves.py) as its own sleeve in the FMP paper account, "
+            "execution/rule_arm_sleeves.py) as its own sleeve in the FMP paper account "
+            "(the paper-sleeves ledger from PAPER_SLEEVES_LEDGER_SWITCH_DATE), "
             "strategy_id 'rulearm/<study>/<arm>', arm A included as the like-for-like "
             "control. Entries come from the cycle's main_pipeline BUY candidates under "
             "the arm's rules; exits are the live ATR stop and signal exits. Paper only: "
@@ -539,13 +617,16 @@ class Settings(BaseSettings):
         le=1.0,
         description=(
             "Backstop ceiling on all rule-arm sleeves' combined gross position value as "
-            "a fraction of paper account equity (each sleeve is already limited to its "
-            "own equity, so with six run sleeves of RULE_ARM_SLEEVE_CASH, $270k of a "
-            "~$1M account, it binds only after the sleeves gain about 10%). An entry "
-            "that would pass it is skipped and counted as a capacity "
-            "skip. main_pipeline trades earlier in each cycle, so it gets the "
-            "account's cash first, and sleeve buys never take account cash below a "
-            "10% reserve."
+            "a fraction of paper account equity: the main account's before "
+            "PAPER_SLEEVES_LEDGER_SWITCH_DATE, the paper-sleeves ledger's from it (the "
+            "gross then includes legacy positions still on the main account). Each "
+            "sleeve is already limited to its own equity, so with six run sleeves of "
+            "RULE_ARM_SLEEVE_CASH, $270k of a ~$1M ledger, it binds only after the "
+            "sleeves gain about 10%. An entry that would pass it is skipped and counted "
+            "as a capacity skip. Before the switch main_pipeline trades earlier in each "
+            "cycle and sleeve buys never take the main account's cash below a 10% "
+            "reserve; on the sleeves ledger there is no main_pipeline and no reserve "
+            "(S3 amendment 9)."
         ),
     )
     RULE_STUDIES_ENABLED: bool = Field(
@@ -1076,6 +1157,32 @@ class Settings(BaseSettings):
             "order is rejected as before. False = never. Paper ledger only."
         ),
     )
+    # 2026-12-01 (branch fmp-outage-yahoo-fills): FMP's data-usage limit was
+    # hit on 2026-11-30 and every regular-hours paper order was rejected
+    # ("FMP quote failed"). Paper behavior, operator decision: ships on.
+    PAPER_FILL_FMP_OUTAGE_YAHOO_FALLBACK_ENABLED: bool = Field(
+        default=True,
+        description=(
+            "When FMP's /quote is unavailable (HTTP 429, 5xx, a usage-limit body, a transport "
+            "error, or an open FMP cooldown; never a bad key, an out-of-plan endpoint or a bad "
+            "symbol), FMPPaperBroker prices a REGULAR-hours paper order (and "
+            "get_live_quote_price, which sleeves size with) at Yahoo's latest 1-minute trade, "
+            "held to PAPER_FILL_MAX_QUOTE_AGE_SECONDS, printed today since the 09:30 ET open, "
+            "with FMP_FALLBACK_ENABLED on. Tagged quote_source 'yahoo_fmp_unavailable'. Never in "
+            "pre/post sessions (they stay FMP-only). False = reject as before. Paper ledger only."
+        ),
+    )
+    PAPER_FILL_FMP_OUTAGE_YAHOO_MAX_FETCHES_PER_CYCLE: int = Field(
+        default=400,
+        ge=0,
+        description=(
+            "Most Yahoo quote fetches the FMP-outage fallback "
+            "(PAPER_FILL_FMP_OUTAGE_YAHOO_FALLBACK_ENABLED) makes per daemon cycle (per shared "
+            "quote book; per broker when there is none). Past it, orders are rejected as before. "
+            "Quotes reused within 60 s (sizing then fill) do not count. 0 = no fallback fetches. "
+            "Paper ledger only."
+        ),
+    )
     PAPER_TRADES_BRIDGE_EXCLUDED_STRATEGIES: list[str] = Field(
         default_factory=lambda: ["Manual Trade", "Delta Hedge", "untagged"],
         description=(
@@ -1570,17 +1677,59 @@ class Settings(BaseSettings):
         description="In-process NEGATIVE (empty) fundamentals cache TTL in seconds (default 15 min).",
     )
     # TTL for the slow-moving FMP fundamentals endpoints (/profile,
-    # /shares-float, /dividends), cached separately (memory + disk) by
+    # /dividends, TTM ratios), cached separately (memory + disk) by
     # data/market_data.py::FMPProvider so a quote/TTM refresh does not refetch
     # them. Each symbol's TTL gets the same deterministic -50%..0 jitter as
     # FUNDAMENTALS_CACHE_TTL_SECONDS. 0 disables the static cache.
+    # Default 3 days (operator, 2026-12-03; was 24 h): a 24 h TTL expired over
+    # every overnight gap, so the day's first cycle refetched all three
+    # endpoints for every symbol and timed out
+    # (docs/known_issues/fundamentals_first_cycle_timeout_2026_12.md). Only
+    # filing-driven fields age: a cached profile's price is dropped and its
+    # marketCap taken from the fresh quote, a cached ratios-ttm payload's
+    # P/E, P/B and yield are rescaled to the fresh quote (or dropped).
     FUNDAMENTALS_STATIC_TTL_SECONDS: int = Field(
-        default=86_400,
+        default=259_200,
         ge=0,
         description=(
             "Cache TTL in seconds for the slow-moving FMP fundamentals endpoints "
-            "(profile, shares-float, dividends); default 24 h. 0 disables the "
-            "static cache (memory and disk): every call fetches from FMP."
+            "(profile, key-metrics-ttm, ratios-ttm; cached ratios-ttm price "
+            "ratios follow the fresh quote; dividends use FMP_DIVIDENDS_STATIC_TTL_SECONDS); "
+            "default 3 days. 0 disables the static cache (memory and disk) for all of them, "
+            "dividends included: every call fetches from FMP."
+        ),
+    )
+    # Last-known-good fill for a timed-out fundamentals batch (operator,
+    # 2026-12-03): main_orchestrator._salvage_partial fills the symbols that
+    # did not finish from the TTL-free disk cache or fundamentals_history,
+    # at most this many ET calendar days old, price fields removed and
+    # price-dependent ratios restamped to the cycle's closes
+    # (data/fundamentals_fallback.py). Only with
+    # DATA_FETCH_KEEP_PARTIAL_ON_TIMEOUT on (the salvage path).
+    FUNDAMENTALS_STALE_FALLBACK_MAX_DAYS: int = Field(
+        default=4,
+        ge=0,
+        le=30,
+        description=(
+            "When a fundamentals batch times out (DATA_FETCH_KEEP_PARTIAL_ON_TIMEOUT on), "
+            "fill the symbols that did not finish from their last-known-good copy (disk "
+            "cache, else fundamentals_history) at most this many ET calendar days old; "
+            "price fields removed, P/E, P/B, market cap and dividend yield restamped to "
+            "the cycle's close. Coverage for DATA_FETCH_PARTIAL_MIN_COVERAGE counts fresh "
+            "plus filled. Default 4; 0 turns the fill off."
+        ),
+    )
+    FMP_DIVIDENDS_STATIC_TTL_SECONDS: int = Field(
+        default=604_800,
+        ge=0,
+        description=(
+            "FMP PR 3: cache TTL in seconds for the /dividends history in the "
+            "fundamentals static cache (memory + disk); default 7 days, with the "
+            "same per-symbol -50%..0 jitter. A dividend series changes at most "
+            "quarterly and feeds only the multi-year dividend-growth "
+            "fundamentals (data_engine.py::_dividends_for); the paper "
+            "corporate-actions step reads ex-dates itself, once per ET day, "
+            "outside this cache. 0 disables the cache for dividends only."
         ),
     )
     BETA_LOOKBACK_DAYS: int = Field(
@@ -1715,6 +1864,67 @@ class Settings(BaseSettings):
             "multi-hour daemon on the fallback after a single bad minute)."
         ),
     )
+    # ── FMP byte ledger and bulk-job admission (data/fmp_usage.py) ────────────
+    FMP_USAGE_METER_ENABLED: bool = Field(
+        default=True,
+        description=(
+            "Record every FMP response's bytes in LOCAL_DATA_ROOT/fmp_usage/ledger.db and "
+            "enforce bulk-job admission and the 500 MB/day EOD runaway cap per process "
+            "label. Off: nothing is metered, bulk jobs run unmetered (logged) and no cap "
+            "applies (docs/FMP_INTEGRATION.md §13)."
+        ),
+    )
+    FMP_PLAN_30D_LIMIT_MB: int = Field(
+        default=20000,
+        ge=0,
+        description=(
+            "The BASE FMP plan's rolling 30-day data limit, in MB (1 MB = 1,000,000 bytes). "
+            "Never edited for a temporary boost: use FMP_PLAN_BOOST_MB / "
+            "FMP_PLAN_BOOST_UNTIL, which end on their own. Bulk jobs may use at most 0.9 x "
+            "the limit in force, minus usage and 30 days of the non-job rate."
+        ),
+    )
+    FMP_PLAN_BOOST_MB: int = Field(
+        default=0,
+        ge=0,
+        description=(
+            "Extra 30-day MB a temporary FMP data boost adds to FMP_PLAN_30D_LIMIT_MB while "
+            "the time is before FMP_PLAN_BOOST_UNTIL. 0 = no boost. While a boost is active, "
+            "admission also requires the window projected to FMP_PLAN_BOOST_UNTIL to fit 0.9 x "
+            "the base plan, so what is downloaded during the boost still fits once it ends."
+        ),
+    )
+    FMP_PLAN_BOOST_UNTIL: Optional[datetime] = Field(
+        default=None,
+        description=(
+            "When the FMP boost ends (ISO datetime; a naive value is US/Eastern). None = no "
+            "boost. After this time the limit is the base plan again with no edit. If the "
+            "boost renews, move it forward by a month; if it is cancelled, leave it."
+        ),
+    )
+    FMP_BULK_DAILY_BUDGET_MB: int = Field(
+        default=1500,
+        ge=0,
+        description=(
+            "MB that admitted FMP bulk jobs (lab bar loads, refresh_validations, the forecast "
+            "backfill) may reserve per bulk day (noon ET to noon ET, so one evening+night "
+            "window is one day)."
+        ),
+    )
+    FMP_BULK_WEEKLY_BUDGET_MB: int = Field(
+        default=4000,
+        ge=0,
+        description="MB that admitted FMP bulk jobs may reserve over any trailing 7 days.",
+    )
+
+    @field_validator("FMP_PLAN_BOOST_UNTIL", mode="before")
+    @classmethod
+    def _blank_boost_until_is_none(cls, v: Any) -> Any:
+        """An empty .env value means no boost, not a parse error."""
+        if v is None or (isinstance(v, str) and not v.strip()):
+            return None
+        return v
+
     # ── FMP feed master gates (all default True by explicit operator decision) ───
     FMP_QUOTES_ENABLED: bool = Field(
         default=True,
@@ -1815,7 +2025,8 @@ class Settings(BaseSettings):
         default=True,
         description=(
             "Master switch for the FMP insider-trading statistics feed "
-            "(diagnostic Insider_Buy_Sell_Ratio column). Defaults True by "
+            "(diagnostic Insider_Purchases_Q / Insider_Sales_Q / "
+            "Insider_Buy_Sell_Ratio columns). Defaults True by "
             "explicit operator decision. Gated by FMP_INSIDER_MIN_LAG_DAYS "
             "to avoid lookahead revisions. Single gate."
         ),
@@ -1942,6 +2153,20 @@ class Settings(BaseSettings):
             "which no test catches. Delete price_bars and re-backfill instead."
         ),
     )
+    # 2026-12-01 (branch fmp-pr2b-eod-bar-store, plan .claude/fmp_bar_store_implementation_plan.md
+    # section 4.5): the one FMP daily-bar store for studies and bulk jobs. Ships on.
+    EOD_BAR_STORE_ENABLED: bool = Field(
+        default=True,
+        description=(
+            "Studies and bulk jobs (the paper lab, scripts/refresh_validations.py, the harness's "
+            "SPY overlay, the forecast backfill) read FMP daily-bar history through "
+            "data/eod_bar_store.py (LOCAL_DATA_ROOT/fmp_eod_bars.db), fetching only inside an "
+            "admitted job and only what the store lacks. False turns the store into a metered "
+            "pass-through (each job fetches its whole window again, nothing is stored) AND STOPS "
+            "THE LAB: lab reads and sleeve targets refuse to build without the store's complete "
+            "manifest. The daemon's own bars (price_bars) are unaffected."
+        ),
+    )
     FMP_ANALYST_REFRESH_HOURS: int = Field(
         default=24,
         description=(
@@ -1955,10 +2180,74 @@ class Settings(BaseSettings):
     FMP_EARNINGS_REFRESH_HOURS: int = Field(
         default=12,
         description=(
-            "Hours before a symbol's cached FMP earnings rows are re-fetched. "
+            "Hours before a symbol's cached FMP earnings rows are re-fetched "
+            "while a stored earnings date is within FMP_EARNINGS_NEAR_EVENT_DAYS "
+            "of today (FMP PR 3; other symbols use FMP_EARNINGS_STALE_HOURS). "
             "Shorter than the analyst cadence because a reported actual lands "
             "on a known day and is worth picking up the same session. Only "
             "consulted when FMP_EARNINGS_ENABLED is True."
+        ),
+    )
+    FMP_EARNINGS_NEAR_EVENT_DAYS: int = Field(
+        default=2,
+        ge=0,
+        le=30,
+        description=(
+            "FMP PR 3: a symbol whose stored next earnings date is within this "
+            "many days of today (either side) is re-fetched every "
+            "FMP_EARNINGS_REFRESH_HOURS, because the date can still move and the "
+            "reported actual lands after the report. Every other symbol is "
+            "re-fetched every FMP_EARNINGS_STALE_HOURS. Only consulted when "
+            "FMP_EARNINGS_ENABLED is True."
+        ),
+    )
+    FMP_EARNINGS_STALE_HOURS: int = Field(
+        default=48,
+        ge=1,
+        le=48,
+        description=(
+            "FMP PR 3: hours before a symbol with no earnings date near today "
+            "(FMP_EARNINGS_NEAR_EVENT_DAYS) has its FMP earnings rows re-fetched "
+            "(FMP can reschedule a date). Jittered per symbol to 0.75-1.0x. At "
+            "most 48: the paper earnings blackout and its rule-study arm read a "
+            "row last fetched more than 72 h ago as earnings_date_unavailable "
+            "(execution/paper_entry_rules.py::EARNINGS_MAX_FETCH_AGE_HOURS). "
+            "The interval alone does not cover a weekend (a Thursday fetch "
+            "would be 80-92 h old by Monday 04:00 ET), so before a long closed "
+            "period the earnings feed also refetches any row that would be "
+            "over 60 h old when the next automatic window opens, from the "
+            "first cycle where a fetch would satisfy that (16:00 ET on a "
+            "Friday; the daemon must run a cycle between then and 20:00 ET). "
+            "Only consulted when FMP_EARNINGS_ENABLED is True."
+        ),
+    )
+    FMP_EARNINGS_FETCH_LIMIT: int = Field(
+        default=12,
+        ge=0,
+        le=500,
+        description=(
+            "FMP PR 6: rows requested per /earnings call (newest first). Default "
+            "12 = the next two scheduled dates plus about ten reported quarters "
+            "(2.5 years), which is everything the paper earnings blackout, "
+            "Days_To_Earnings, the trailing surprise and the news catalyst read "
+            "(about 89% fewer bytes than the full history). The stored "
+            "earnings_events archive is not trimmed. 0 = the old behaviour "
+            "(full history on every call). The research scripts "
+            "(lab_backtest, backfill_news_history) always fetch the full "
+            "history. Only consulted when FMP_EARNINGS_ENABLED is True or the "
+            "news catalyst / catalyst calendar fall back to FMP."
+        ),
+    )
+    FMP_DIVIDENDS_RECENT_LIMIT_ENABLED: bool = Field(
+        default=True,
+        description=(
+            "FMP PR 6: when True, the paper corporate-actions step and the "
+            "catalyst calendar ask FMP /dividends for only the recent rows they "
+            "read (limit=N, newest first; the paper step sizes N from the age "
+            "of the position and widens once if the page does not cover it) "
+            "instead of the full history. The fundamentals static cache always "
+            "keeps the full history (dividend growth needs about 6.5 years). "
+            "False = the old full-history call everywhere."
         ),
     )
     FMP_INSIDER_REFRESH_DAYS: int = Field(
@@ -2006,18 +2295,59 @@ class Settings(BaseSettings):
             "rows). Only consulted when FMP_NEWS_ENABLED is True."
         ),
     )
+    FMP_NEWS_INCREMENTAL_PAGE_LIMIT: int = Field(
+        default=20,
+        ge=1,
+        le=1000,
+        description=(
+            "FMP PR 3: articles per /news/stock page when the persisted news "
+            "store (data/fmp_news_store.py) already covers a symbol's window "
+            "and only the newest gap is fetched. Paging stops at a short page "
+            "or one that reaches an article already stored, so a quiet hour "
+            "costs one page of this size per symbol. Only consulted when "
+            "FMP_NEWS_ENABLED is True."
+        ),
+    )
+    FMP_NEWS_BATCH_SYMBOLS: int = Field(
+        default=20,
+        ge=0,
+        le=25,
+        description=(
+            "FMP PR 5: warm symbols (news store coverage current, not "
+            "recent, not lagging) are refreshed together, this many per "
+            "/news/stock?symbols=A,B,C merged-stream request, instead of one "
+            "(max 25: FMP silently answers only for the first 25 listed "
+            "symbols, probed live 2026-12-01, so 20 leaves a margin; "
+            "data/fmp_news_store.py also caps the chunk at 25 in code). "
+            "request per symbol (data/fmp_news_store.py::refresh_batch, called "
+            "once per news catalyst cycle). Coverage advances only for a "
+            "complete, in-order batch walk; every other symbol keeps the "
+            "per-symbol path. 1 or 0 disables batching. Only consulted when "
+            "FMP_NEWS_ENABLED is True."
+        ),
+    )
+    FMP_NEWS_BATCH_PAGE_LIMIT: int = Field(
+        default=20,
+        ge=1,
+        le=250,
+        description=(
+            "FMP PR 5: articles per page of the merged batch news stream "
+            "(see FMP_NEWS_BATCH_SYMBOLS). Paging stops at a short page or one "
+            "that reaches an article already stored, so a quiet hour costs one "
+            "page per batch. Only consulted when FMP_NEWS_ENABLED is True."
+        ),
+    )
     NEWS_HEADLINE_FULL_REFRESH_SECONDS: float = Field(
-        default=21600.0,
+        default=604800.0,
         ge=0.0,
         description=(
-            "How long signals/news_catalyst.py keeps a symbol's fetched FMP "
-            "headline window before refetching all of it. Each symbol's "
-            "interval is jittered deterministically to 0.5-1.0x this value "
-            "so the universe does not refresh in one cycle. Within it a "
-            "cycle fetches only the newest "
-            "pages until it reaches articles it already has, merges them "
-            "into the cached window and trims it to the lookback. 0 disables "
-            "the cache (every call is a full fetch)."
+            "Safety re-walk period of the persisted FMP news store "
+            "(data/fmp_news_store.py; default 7 days): after it, a symbol's "
+            "whole window is fetched again (FMP_NEWS_PAGE_LIMIT pages) to pick "
+            "up articles FMP indexed late or edited. Each symbol's interval is "
+            "jittered deterministically to 0.5-1.0x this value so the universe "
+            "does not re-walk in one cycle. Between re-walks a cycle fetches "
+            "only the newest gap. 0 makes every call a full walk."
         ),
     )
     FMP_ECON_INDICATORS: str = Field(
@@ -2404,6 +2734,25 @@ class Settings(BaseSettings):
     DAILY_LOSS_LIMIT_PCT: float = Field(
         default=0.02,
         description="Halt new BUY orders when intraday P&L drops below this fraction of start-of-day equity.",
+    )
+    RISK_GATE_MAX_UNPRICED_EQUITY_FRACTION: float = Field(
+        default=0.005,
+        ge=0.0,
+        le=1.0,
+        allow_inf_nan=False,
+        description=(
+            "Pre-trade risk gate, paper ledgers: the largest share of a ledger's equity "
+            "that may sit in positions with no live quote (valued at cost by the paper "
+            "store) while risk-increasing orders still trade. Up to it, the gate writes "
+            "those positions down to $0 (sizes against equity minus their value, counts "
+            "their cost as adverse heat, and measures the daily loss from equity minus "
+            "their value) and start-of-day equity is still recorded; above it, or when "
+            "one is short or its value cannot be measured, risk-increasing orders are "
+            "blocked as before. Exits always run. A value equal to the limit passes. "
+            "Default 0.005 (0.5%), below DAILY_LOSS_LIMIT_PCT, since the daily loss check "
+            "counts the unpriced value as a loss (execution/unpriced_marks.py, 2026-11-30). "
+            "Only the paper store reports unpriced marks; the Robinhood queue never does."
+        ),
     )
     MAX_ORDER_RATE_PER_MIN: int = Field(
         default=10,
@@ -3401,6 +3750,20 @@ class Settings(BaseSettings):
             "sizes this codebase trains on should complete well within the default."
         ),
     )
+    ADVISORY_LIVE_QUOTE_CANDIDATES_ONLY: bool = Field(
+        default=True,
+        description=(
+            "Ships on (2026-12-01). AdvisoryOverlayStep fetches a live /quote only for symbols "
+            "we might trade: held (Robinhood, Agentic, open main_pipeline paper positions), "
+            "pipeline buy-side this cycle (Action Signal not HOLD and not a sell-side label such "
+            "as RISK REDUCE), advisory buy-side last cycle, and symbols in execution_queue.json "
+            "(2026-12-01: a sell signal on a name nobody holds cannot become an order, so it no "
+            "longer buys a live quote). Every other symbol is priced from its "
+            "newest stored bar close and labelled Recommendation.price_source='bar_close'. "
+            "Scores are unchanged (price is the only differing input). An unreadable input "
+            "fails open to live quotes for everyone. False = a live quote for every symbol."
+        ),
+    )
     ADVISORY_REUSE_PIPELINE_COMPUTE: bool = Field(
         default=True,
         description=(
@@ -4029,6 +4392,20 @@ class Settings(BaseSettings):
             "fetch for a symbol asks the provider for this many BARS (≈ 2 years). Subsequent fetches are incremental."
         ),
     )
+    BARS_INTRADAY_REFRESH_MINUTES: float = Field(
+        default=180.0,
+        ge=0.0,
+        description=(
+            "Minutes an in-progress daily bar (today's partial bar, stored "
+            "before the 16:30 ET final cutoff) is served from the DB before "
+            "HistoricalStore refetches it (default 180, since 2026-12-01). "
+            "Before this every hourly cycle refetched today's partial bar for "
+            "every symbol (~239 FMP calls a cycle, almost all of them this). "
+            "The first bar of the day, the one refresh after the 16:30 ET "
+            "cutoff, incremental top-ups and drift checks are unchanged. "
+            "0 = refresh on every call (the old behaviour)."
+        ),
+    )
     FUNDAMENTALS_REFRESH_DAYS: int = Field(
         default=1,
         description=(
@@ -4149,16 +4526,11 @@ class Settings(BaseSettings):
             "_score_via_provider() -> signals.news_catalyst."
             "fetch_company_headlines() already calls the SAME data.fmp_client."
             "stock_news() endpoint FMP-first, per symbol, every cycle, whenever "
-            "FMP_NEWS_ENABLED+FMP_API_KEY are set -- adding 'fmp_news' here too "
-            "would fire a second /news/stock call per symbol per cycle for the "
-            "same headlines. This is a double-fetch, not a broader/different "
-            "data pull: FMPNewsSource.fetch() and _fetch_company_headlines_fmp() "
-            "both paginate the same stock_news(symbol, from_date, to_date, page, "
-            "limit) call with only a lookback-window difference (this composite "
-            "path's SENTIMENT_INGESTION_LOOKBACK_DAYS vs. the direct path's "
-            "NEWS_LOOKBACK_DAYS). Add it explicitly only if the direct FMP "
-            "headline path in news_catalyst.py is ever retired in favor of "
-            "this composite."
+            "FMP_NEWS_ENABLED+FMP_API_KEY are set. Since FMP PR 3 both read "
+            "one persisted per-symbol news store (data/fmp_news_store.py), so "
+            "adding 'fmp_news' no longer fires a second /news/stock call per "
+            "symbol per cycle (the two share one newest-gap fetch); it adds "
+            "the same headlines to the multi-source audit, not broader data."
         ),
     )
     SENTIMENT_COMMENT_SOURCES: str = Field(
@@ -4396,6 +4768,31 @@ class Settings(BaseSettings):
             "the remainder of the cycle while higher-priority sources "
             "(EDGAR) keep running; never touches order/broker code "
             "under any pressure condition."
+        ),
+    )
+    YAHOO_RSS_MIN_REFETCH_HOURS: float = Field(
+        default=24.0,
+        ge=0.0,
+        description=(
+            "Hours before the Yahoo RSS headline feed is requested again for "
+            "the same symbol (default 24: about once a day per symbol, since "
+            "2026-12-01; before it every symbol was fetched every hourly "
+            "cycle and Yahoo answered HTTP 429). The time of the last "
+            "successful, archived fetch is persisted in sentiment_fetch_coverage, "
+            "so it survives a daemon restart. 0 = every cycle (the old behaviour). "
+            "Other sentiment sources are unaffected."
+        ),
+    )
+    YAHOO_RSS_MAX_SYMBOLS_PER_CYCLE: int = Field(
+        default=20,
+        ge=0,
+        description=(
+            "Most symbols whose Yahoo RSS feed is requested in one ingestion "
+            "cycle (default 20; with hourly cycles over 16 h that covers ~320 "
+            "symbols a day). Due symbols are taken stalest first when the "
+            "caller announces the cycle's symbols (CompositeSentimentSource."
+            "plan_cycle), otherwise first come. 0 = no cap. Only counts when "
+            "YAHOO_RSS_MIN_REFETCH_HOURS is above 0."
         ),
     )
     SENTIMENT_INGESTION_MAX_SECONDS_PER_CYCLE: float = Field(
@@ -5190,6 +5587,35 @@ class Settings(BaseSettings):
         description=(
             "Max candidates GET /agentic/discovery returns from "
             "output/scan_candidates.json."
+        ),
+    )
+    # --- Discovery auto-watch (pilots/discovery_watchlist_sync.py) ---
+    DISCOVERY_AUTO_WATCH_ENABLED: bool = Field(
+        default=True,
+        description=(
+            "Each daemon cycle, add every candidate of a new scan_candidates.json "
+            "to watchlist.txt, and remove names it added that read SELL for "
+            "DISCOVERY_AUTO_WATCH_SELL_DAYS trading days or that the active-name "
+            "limit rotates out. Off: the file is never changed by this feature."
+        ),
+    )
+    DISCOVERY_AUTO_WATCH_MAX_ACTIVE: int = Field(
+        default=250,
+        ge=1,
+        description=(
+            "Most active (not rating-auto-dropped) watchlist names the discovery "
+            "auto-watch lets the file reach. At it, a new candidate only replaces "
+            "an added name rated the same or worse (SELL, unscored, HOLD, BUY), "
+            "oldest first. Starts at 250; raise it toward 400 once cycle timings "
+            "(DATA_FETCH_TASK_TIMEOUT_SECONDS) are measured to hold."
+        ),
+    )
+    DISCOVERY_AUTO_WATCH_SELL_DAYS: int = Field(
+        default=5,
+        ge=1,
+        description=(
+            "Consecutive NYSE trading days a name added by the discovery "
+            "auto-watch must read SELL before it is removed from watchlist.txt."
         ),
     )
     # --- Multifactor signal (signals/multifactor.py) ---
@@ -6269,8 +6695,13 @@ class Settings(BaseSettings):
 
     # --- 26. Google Trends ASVI ---
     GOOGLE_TRENDS_REFRESH_INTERVAL_HOURS: float = Field(
-        default=24.0,
-        description="Hours between automated Google Trends refreshes."
+        default=168.0,
+        description=(
+            "Hours between automated Google Trends refreshes of one term "
+            "(168 = about weekly, since 2026-12-01; was 24). Due terms are also "
+            "spread: at most ceil(universe / this) + 1 terms start in any "
+            "rolling hour."
+        ),
     )
     GOOGLE_TRENDS_ENABLED: bool = Field(
         default=False,

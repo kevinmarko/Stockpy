@@ -757,8 +757,10 @@ class ExecutionModeUpdateRequest(BaseModel):
     must appear here mapped to ITS OWN NAME, e.g. ``{"ADVISORY_ONLY":
     "ADVISORY_ONLY"}`` — see ``_require_dangerous_confirmation``. Absent or
     wrong -> 422, and nothing is written. ``PAPER_TRADING`` (also written when
-    ``mode != "advisory"``) is NOT a ``DANGEROUS_KEYS`` member and needs no
-    confirmation."""
+    ``mode != "advisory"``) joined ``DANGEROUS_KEYS`` in the 2026-11 safety
+    sweep (sw001), but this endpoint keeps its existing confirmation set: the
+    mode change it belongs to is already typed-confirmed through
+    ``ADVISORY_ONLY``/``DRY_RUN`` (see ``update_execution_mode``)."""
     mode: Literal["live", "paper", "simulation", "advisory"]
     advisory_only: bool
     confirm: Dict[str, str] = Field(default_factory=dict, max_length=8)
@@ -921,10 +923,11 @@ class ScanConfigRequest(BaseModel):
 class WatchRequest(BaseModel):
     """Body for ``POST /agentic/watch``. Start tracking a discovered candidate by
     appending its symbol to ``watchlist.txt`` (via ``pilots.watchlist_writer``),
-    the same file ``main._load_watchlist()`` reads when building the evaluation
-    universe. NOT an ``.env`` write and NOT an order — it is not retroactive and
-    places nothing; the symbol enters the universe on the next pipeline run.
-    The symbol shape is validated in the writer (rejected, never sanitized)."""
+    the same file ``pipeline/advisory_inputs.py::load_watchlist()`` reads when
+    building the evaluation universe. NOT an ``.env`` write and NOT an order — it
+    is not retroactive and places nothing; the symbol enters the universe on the
+    next pipeline run. The symbol shape is validated in the writer (rejected,
+    never sanitized)."""
 
     symbol: str = Field(..., min_length=1, max_length=16)
 
@@ -2176,6 +2179,9 @@ def get_thresholds() -> Dict[str, Optional[float]]:
         "kelly_cap": settings.KELLY_CAP,
         "robinhood_max_notional_per_order": settings.ROBINHOOD_MAX_NOTIONAL_PER_ORDER,
         "agentic_max_candidates": float(settings.AGENTIC_MAX_CANDIDATES),
+        # Discovery auto-watch limits, so the Agentic Trading help quotes them.
+        "discovery_auto_watch_max_active": _optional_float_setting("DISCOVERY_AUTO_WATCH_MAX_ACTIVE"),
+        "discovery_auto_watch_sell_days": _optional_float_setting("DISCOVERY_AUTO_WATCH_SELL_DAYS"),
         "retrain_window_days": float(MODEL_RETRAIN_WINDOW_DAYS),
         # Forecasting rebuild F6a: the F3 naive gate's live settings, so the
         # Forecasts screen's help text quotes them instead of literals.
@@ -3349,10 +3355,22 @@ def get_agentic_discovery() -> Dict[str, Any]:
     Adds ``writable`` (tracks ``AGENTIC_DISCOVERY_ENABLED``) on top of the pure
     reader's payload — same pattern as ``GET /strategy/matrix`` — so the PWA
     knows whether to render the scan-config write form before the operator
-    hits a 403 on ``PUT /agentic/scan-config``."""
+    hits a 403 on ``PUT /agentic/scan-config``.
+
+    ``auto_watch`` is the live state of the discovery auto-watch
+    (``pilots.discovery_watchlist_sync``, ``docs/RUNBOOK.md`` §3.36), so the
+    screen's wording follows the settings. ``watchlist_env_set`` means the
+    ``WATCHLIST`` env var is set: ``POST /agentic/watch`` answers 409 (it still
+    claims the name) while the auto-watch keeps managing the file."""
     payload = discovery_reader.discovery()
     writable = bool(settings.AGENTIC_DISCOVERY_ENABLED)
     payload["writable"] = writable
+    payload["auto_watch"] = {
+        "enabled": bool(settings.DISCOVERY_AUTO_WATCH_ENABLED),
+        "watchlist_env_set": bool((settings.WATCHLIST or "").strip()),
+        "max_active": int(settings.DISCOVERY_AUTO_WATCH_MAX_ACTIVE),
+        "sell_days": int(settings.DISCOVERY_AUTO_WATCH_SELL_DAYS),
+    }
     payload["note"] = (
         "Scan configs are saved immediately and take effect on the agentic-discovery "
         "skill's next run."
@@ -3410,6 +3428,11 @@ def post_agentic_watch(body: WatchRequest) -> Dict[str, Any]:
     flow, so it rides the same flag rather than a new one. Places NO order and is
     NOT retroactive — ``applies`` is ``"next_pipeline_run"``.
 
+    Tapping Watch also claims the symbol from the discovery auto-watch
+    (``pilots.discovery_watchlist_sync.release``), so it is never removed
+    automatically. The claim is made before the append and stands even when the
+    append is refused.
+
     Honest-failure contract (CONSTRAINT #4): the universe builder unions the
     ``WATCHLIST`` setting with ``watchlist.txt``, so the append takes effect
     whether or not ``WATCHLIST`` is set (sw206, 2026-11: this used to answer
@@ -3420,12 +3443,16 @@ def post_agentic_watch(body: WatchRequest) -> Dict[str, Any]:
     ``invalid_symbol`` (the writer rejects it, never sanitizes it). Echoes the
     writer's own result (``added`` vs ``already_present``), never a fabricated
     ``added`` list."""
+    from pilots.discovery_watchlist_sync import release
     from pilots.watchlist_writer import (
         InvalidSymbolError,
         WatchlistEnvPrecedenceError,
         append_symbols,
     )
 
+    # A name the discovery auto-watch added is the operator's from now on. Claim
+    # it BEFORE the append, so a concurrent sync cannot remove it in between.
+    release([body.symbol])
     try:
         result = append_symbols([body.symbol])
     except WatchlistEnvPrecedenceError as exc:
@@ -3438,6 +3465,9 @@ def post_agentic_watch(body: WatchRequest) -> Dict[str, Any]:
             status_code=422,
             detail={"error": exc.tag, "message": redact_line(str(exc))},
         )
+
+    # Again: a sync may have imported the name between the claim and the append.
+    release([body.symbol])
 
     already = bool(result.already_present) and not result.added
     return {
@@ -3758,8 +3788,15 @@ def set_llm_setting(body: LlmSettingUpdateRequest) -> Dict[str, Any]:
     ``provider_selector_setting`` (str value) from ``GET /llm/status``'s
     ``capabilities`` rows — validated via
     ``ai_control_center.validate_toggle_write`` (CONSTRAINT #3: a secret key
-    is refused with 403, as is any key outside ``shared.env_io.ALLOWED_KEYS``)
-    before ``env_io.write_setting`` performs the actual (re-validated) write.
+    is refused with 403, as is any key outside ``shared.env_io.ALLOWED_KEYS``,
+    any key outside ``ai_control_center.LIVE_PATCHABLE_KEYS`` and any
+    ``settings_keysets.DANGEROUS_KEYS`` member -- this endpoint has no typed
+    confirmation, so ``ADVISORY_ONLY``/``DRY_RUN``/``ROBINHOOD_EXECUTION_MODE``
+    and the like are written only through their own editors; sw149 in
+    docs/known_issues/sweep_safety_gate_fixes_2026_11.md) before
+    ``env_io.write_setting`` performs the actual (re-validated) write. Every
+    accepted key is therefore live-patched; the ``next_daemon_restart``
+    branch below is kept only as a defensive fallback.
 
     Unlike ``PUT /strategy/modules`` (a multi-key sizing/signal-weight write
     where the "next restart" caveat is real — those values ARE captured into
@@ -4321,6 +4358,43 @@ def get_system_cron_status() -> Dict[str, Any]:
     return run_status.parse_crontab_status()
 
 
+@app.get("/system/testing-health", dependencies=[Depends(require_read_token)])
+def get_system_testing_health() -> Dict[str, Any]:
+    """Is the testing machinery running? (``pilots/testing_health.py``): the last nightly
+    local-CI run (``LOCAL_DATA_ROOT/logs/nightly_ci/last_status`` and its log's summary), the
+    paper track-record count, the paper lab scheduler's last pass
+    (``OUTPUT_DIR/lab_studies/lab_scheduler_last_pass.json``), the last cycle's experiment steps
+    and the newest batch-review doc. Each block degrades alone with a reason; an unknown state is
+    ``"unknown"``, never ``"ok"``, and no blinded lab or rule-study figure is passed on (the
+    scheduler's events are counted by kind, their text copied only for operational kinds).
+    Fail-open read tier; lazy import; any failure is the empty shape with ``error`` set, never a
+    500 (CONSTRAINT #6)."""
+    try:
+        from pilots import testing_health as _testing_health
+
+        return _testing_health.compute_testing_health()
+    except Exception as exc:  # noqa: BLE001 -- ImportError included; fail open
+        logger.warning("testing health unavailable: %s", exc)
+        reason = f"testing health unavailable: {type(exc).__name__}: {exc}"
+        unknown = {"state": "unknown", "reason": reason}
+        return {
+            "generated_at": datetime.now(timezone.utc).isoformat(),
+            "nightly_ci": {**unknown, "result": "unknown", "exit_code": None, "stamp_local": None,
+                           "age_hours": None, "in_progress": None, "log_name": None, "failed_steps": None,
+                           "steps": None, "settings_artifacts": {"result": None, "reason": reason}},
+            "track_record": {"closed": None, "target": None, "open": None, "kelly_projected_date": None,
+                             "reason": reason},
+            "lab_scheduler": {**unknown, "started_at": None, "finished_at": None, "exit_code": None,
+                              "age_hours": None, "counts": {}, "attention": [], "guards_log_last_at": None},
+            "experiment_steps": {"available": False, "reason": reason, "cycle_finished_at": None, "steps": []},
+            "batch_review": {"available": False, "reason": reason, "number": None, "date": None, "path": None,
+                             "findings_raised": None, "findings_listed": None, "open": None,
+                             "open_reason": None},
+            "sources": {},
+            "error": reason,
+        }
+
+
 # ---------------------------------------------------------------------------
 # Data & Automation — WRITE endpoints (Phase 3). Auth posture, per endpoint:
 #
@@ -4645,13 +4719,15 @@ def update_execution_mode(body: ExecutionModeUpdateRequest) -> Dict[str, Any]:
     with zero confirmation of any kind while ``PUT /settings/tunables``
     required one for the very same fields. The check runs, and raises 422,
     BEFORE any write -- a rejected call writes nothing, not even the
-    confirmed subset. ``PAPER_TRADING`` is written (see ``written`` below) but
-    NOT in ``settings_keysets.DANGEROUS_KEYS`` and so requires no
-    confirmation -- a paper-vs-live selector (paper = the pipeline trades
-    the FMP paper ledger; live = the pipeline places no orders at all, since
-    Alpaca was removed 2026-09-30), not a broker-agnostic quarantine like
-    ``ADVISORY_ONLY``/``DRY_RUN``, and
-    deliberately not hardened further here (operator decision, 2026-08-04).
+    confirmed subset. ``PAPER_TRADING`` is written (see ``written`` below)
+    and has been a ``settings_keysets.DANGEROUS_KEYS`` member since the
+    2026-11 safety sweep (sw001), which makes the generic settings editors
+    ask for it; this endpoint keeps its own, older confirmation set
+    (``ADVISORY_ONLY``, plus ``DRY_RUN`` for any non-advisory mode), because
+    every mode that writes ``PAPER_TRADING`` is already typed-confirmed
+    through ``DRY_RUN`` -- one atomic mode change, one confirmation (operator
+    decision 2026-08-04 not to harden it further here; revisit before going
+    live).
 
     After the ``.env`` write, every written key is ALSO written to the
     runtime-flags store (``_apply_execution_mode_to_store``), because a stored
@@ -4931,6 +5007,7 @@ _TUNABLE_GROUPS: List[tuple] = [
         [
             ("MAX_CORRELATION", "float", {"min": 0.0, "max": 1.0, "step": 0.05}),
             ("DAILY_LOSS_LIMIT_PCT", "float", {"min": 0.0, "max": 1.0, "step": 0.005}),
+            ("RISK_GATE_MAX_UNPRICED_EQUITY_FRACTION", "float", {"min": 0.0, "max": 1.0, "step": 0.001}),
             ("MAX_ORDER_RATE_PER_MIN", "int", {"min": 1, "max": 1000, "step": 1}),
             ("RISK_GATE_ENFORCE_MARKET_HOURS", "bool", {}),
             ("META_LABEL_MIN_CONFIDENCE", "float", {"min": 0.0, "max": 1.0, "step": 0.05}),
@@ -5234,6 +5311,8 @@ def _build_groups_payload(groups_spec: List[tuple]) -> List[Dict[str, Any]]:
             default = _tunable_default(fi)
             description = (getattr(fi, "description", None) if fi is not None else None) or None
             value = getattr(settings, key, None)
+            if kind == "str" and isinstance(value, datetime):
+                value = value.isoformat()  # Optional[datetime] fields travel as ISO strings
             if kind == "json":
                 try:
                     value = json.dumps(value) if value is not None else None
@@ -5354,9 +5433,10 @@ def _validate_and_write_payload(
     name contract independently, via its own ``_require_dangerous_
     confirmation`` (below) rather than routing through this one — a
     single-purpose atomic action doesn't fit this function's per-key,
-    partial-success ``values``/``rejected`` shape. ``PAPER_TRADING`` is
-    written there but is NOT a ``DANGEROUS_KEYS`` member and needs no
-    confirmation on either path.
+    partial-success ``values``/``rejected`` shape. ``PAPER_TRADING`` became a
+    ``DANGEROUS_KEYS`` member in the 2026-11 safety sweep (sw001), so it needs
+    confirmation here; the execution-mode endpoint covers it with the
+    ``DRY_RUN`` confirmation of the same mode change.
 
     **2. Live apply.** Every accepted key is still written to ``.env`` exactly
     as before (durable across restarts, unchanged). Additionally, a key the
@@ -5735,17 +5815,27 @@ _PAPER_BROKER_GROUPS = [
     ),
     (
         # The separate paper-lab ledger (execution/paper_lab_ledger.py). Bounds
-        # mirror settings.py: starting cash gt=0, arm cash gt=0.
+        # mirror settings.py: starting cash gt=0, arm cash gt=0 (GUI min = one step).
         "Paper-lab ledger",
         [
             ("PAPER_LAB_LEDGER_ENABLED", "bool", {}),
-            ("PAPER_LAB_STARTING_CASH", "float", {"min": 0.0, "max": 10000000.0, "step": 500.0}),
-            ("PAPER_LAB_ARM_CASH", "float", {"min": 0.0, "max": 100000.0, "step": 500.0}),
+            ("PAPER_LAB_STARTING_CASH", "float", {"min": 500.0, "max": 10000000.0, "step": 500.0}),
+            ("PAPER_LAB_ARM_CASH", "float", {"min": 500.0, "max": 100000.0, "step": 500.0}),
             ("PAPER_LAB_START_DATE", "str", {}),
             # The lab sleeves (LabSleeveStep): on/off and the lab ledger's own
             # order rate (settings.py: ge=1, le=600).
             ("LAB_SLEEVES_ENABLED", "bool", {}),
             ("PAPER_LAB_MAX_ORDER_RATE_PER_MIN", "int", {"min": 1, "max": 600, "step": 1}),
+        ],
+    ),
+    (
+        # The separate paper-sleeves ledger (execution/paper_sleeves_ledger.py,
+        # 2026-12-01). Starting cash gt=0 (settings.py; GUI min = one step). The switch date is a
+        # BOOTSTRAP key (.env + restart) and the DSN a secret: neither is here.
+        "Paper sleeves ledger",
+        [
+            ("PAPER_SLEEVES_LEDGER_ENABLED", "bool", {}),
+            ("PAPER_SLEEVES_STARTING_CASH", "float", {"min": 1000.0, "max": 10000000.0, "step": 1000.0}),
         ],
     ),
     (
@@ -5963,6 +6053,8 @@ _FEATURE_FLAGS_NON_BOOL_SPECS: Dict[str, tuple] = {
     # Optional[float]: None (served as null, an empty input) = use the shared
     # HMM_BEAR_MIN_SIZE_MULTIPLIER; written by rule-study auto-adoption (Stage 3).
     "PAPER_PIPELINE_REGIME_MIN_SIZE_MULTIPLIER": ("float", {"min": 0.0, "max": 1.0, "step": 0.05}),
+    # Optional[datetime] (data/fmp_usage.py boost end): an ISO string; empty = no boost.
+    "FMP_PLAN_BOOST_UNTIL": ("str", {}),
 }
 
 
@@ -6780,13 +6872,14 @@ class RollOrderRequest(BaseModel):
 
 
 #: ``?ledger=`` on the Paper Broker read routes: "main" (default, the main FMP
-#: paper account, response unchanged) or "lab" (the separate paper-lab ledger,
-#: execution/paper_lab_ledger.py). Any other value is a 422.
-PaperLedgerParam = Literal["main", "lab"]
+#: paper account, response unchanged), "lab" (the separate paper-lab ledger,
+#: execution/paper_lab_ledger.py) or "sleeves" (the separate paper-sleeves
+#: ledger, execution/paper_sleeves_ledger.py). Any other value is a 422.
+PaperLedgerParam = Literal["main", "lab", "sleeves"]
 
 
 def _ledger_unavailable_503(what: str, exc: Exception) -> HTTPException:
-    """A lab ledger that cannot be read is a 503 with its honest reason."""
+    """A lab or sleeves ledger that cannot be read is a 503 with its honest reason."""
     return HTTPException(status_code=503, detail=f"{what} unavailable: {exc}")
 
 
@@ -6794,7 +6887,8 @@ def _ledger_unavailable_503(what: str, exc: Exception) -> HTTPException:
 def get_paper_broker_account(ledger: PaperLedgerParam = Query("main")) -> Dict[str, Any]:
     """Paper account totals (pilots/paper_broker.py::get_account). Never 500s: a
     failure is all-None numbers with ``error`` set, never a fabricated 0.
-    ``?ledger=lab`` reads the paper-lab ledger and adds its configuration."""
+    ``?ledger=lab`` / ``?ledger=sleeves`` read the paper-lab / paper-sleeves
+    ledger and add its configuration."""
     try:
         from pilots.paper_broker import get_account
         # The main call is exactly today's (no new argument).
@@ -6803,19 +6897,19 @@ def get_paper_broker_account(ledger: PaperLedgerParam = Query("main")) -> Dict[s
         logger.warning("GET /pilots/paper-broker/account failed: %s", exc)
         body = {"equity": None, "cash": None, "buying_power": None, "unpriced_symbols": None,
                 "error": f"paper account unavailable: {type(exc).__name__}: {exc}"}
-        if ledger == "lab":
-            body["ledger"] = "lab"
+        if ledger != "main":
+            body["ledger"] = ledger
         return body
 
 @app.get("/pilots/paper-broker/positions", dependencies=[Depends(require_read_token)])
 def get_paper_broker_positions(ledger: PaperLedgerParam = Query("main")) -> List[Dict[str, Any]]:
-    """Open paper positions (``?ledger=lab``: the paper-lab ledger's). A read
+    """Open paper positions (``?ledger=lab`` / ``?ledger=sleeves``: that ledger's). A read
     failure is a 503, never an empty list (which would claim "no positions")."""
     try:
-        from pilots.paper_broker import LabLedgerUnavailable, get_positions
+        from pilots.paper_broker import LedgerUnavailable, get_positions
         try:
             return get_positions() if ledger == "main" else get_positions(ledger)
-        except LabLedgerUnavailable as exc:
+        except LedgerUnavailable as exc:
             raise _ledger_unavailable_503("paper positions", exc) from exc
     except HTTPException:
         raise
@@ -6831,15 +6925,15 @@ def get_paper_broker_orders(
     ledger: PaperLedgerParam = Query("main"),
 ) -> List[Dict[str, Any]]:
     """Recent paper orders with their session (order_kind / order time) and fill quote
-    (``?ledger=lab``: the paper-lab ledger's). A read failure is a 503, never an
-    empty list (which would claim "no orders")."""
+    (``?ledger=lab`` / ``?ledger=sleeves``: that ledger's). A read failure is a 503,
+    never an empty list (which would claim "no orders")."""
     try:
-        from pilots.paper_broker import LabLedgerUnavailable, get_orders
+        from pilots.paper_broker import LedgerUnavailable, get_orders
         try:
             if ledger == "main":
                 return get_orders(status=status, limit=limit)
             return get_orders(status=status, limit=limit, ledger=ledger)
-        except LabLedgerUnavailable as exc:
+        except LedgerUnavailable as exc:
             raise _ledger_unavailable_503("paper orders", exc) from exc
     except HTTPException:
         raise
@@ -6855,16 +6949,16 @@ def get_paper_broker_closed_trades(
     ledger: PaperLedgerParam = Query("main"),
 ) -> List[Dict[str, Any]]:
     """Realized-PnL history for flattened/expired/rolled paper positions, with
-    each trade's entry and exit session (``?ledger=lab``: the paper-lab
-    ledger's). A read failure is a 503, never an empty list (which would claim
+    each trade's entry and exit session (``?ledger=lab`` / ``?ledger=sleeves``:
+    that ledger's). A read failure is a 503, never an empty list (which would claim
     "no closed trades")."""
     try:
-        from pilots.paper_broker import LabLedgerUnavailable, get_closed_trades
+        from pilots.paper_broker import LedgerUnavailable, get_closed_trades
         try:
             if ledger == "main":
                 return get_closed_trades(symbol=symbol, limit=limit)
             return get_closed_trades(symbol=symbol, limit=limit, ledger=ledger)
-        except LabLedgerUnavailable as exc:
+        except LedgerUnavailable as exc:
             raise _ledger_unavailable_503("paper closed trades", exc) from exc
     except HTTPException:
         raise

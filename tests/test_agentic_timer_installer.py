@@ -416,3 +416,56 @@ def test_last_tick_is_before_the_gates_close_buffer():
 def test_rendered_cycle_plist_keeps_the_calendar():
     d = _render("com.investyo.rh-agentic-cycle")
     assert d["StartCalendarInterval"] == at.cycle_schedule() and "StartInterval" not in d
+
+
+# ---------------------------------------------------------------------------
+# sw269: an unreadable mode or kill switch never lets --burnin write
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("mode", [None, "LIVE ", "unknown-value"])
+def test_burnin_refuses_an_unknown_mode(mode):
+    """A mode that is not readable as off/review might be live: nothing is
+    written, nothing is asked."""
+    w = FakeWriter()
+    asked = []
+    ok, lines = at.start_burnin(None, confirm=asked.append, current=_state(mode=mode), writer=w)
+    assert not ok and w.calls == [] and asked == []
+    assert "changes nothing" in lines[0]
+
+
+def test_readiness_reads_the_mode_even_when_the_kill_switch_probe_fails(monkeypatch):
+    """The kill-switch read used to share a try block with the settings read,
+    so its failure blanked the mode to None and start_burnin went ahead.
+    Now the real mode survives and the kill switch is reported unknown."""
+    import execution.kill_switch as ks
+    from settings import settings
+
+    class Boom:
+        def is_active(self):
+            raise OSError("disk")
+
+    monkeypatch.setattr(ks, "GlobalKillSwitch", Boom)
+    monkeypatch.setattr(settings, "ROBINHOOD_EXECUTION_MODE", "live")
+    r = at.readiness()
+    assert r.mode == "live"
+    assert r.kill_switch_active is None
+    assert any("kill switch could not be read" in p for p in r.problems)
+
+    w = FakeWriter()
+    ok, lines = at.start_burnin(None, confirm=lambda p: "REVIEW", current=r, writer=w)
+    assert not ok and w.calls == []
+
+
+def test_readiness_settings_failure_gives_an_unknown_mode_that_burnin_refuses(monkeypatch):
+    import settings as settings_mod
+
+    class Broken:
+        def __getattr__(self, name):
+            raise RuntimeError("unreadable")
+
+    monkeypatch.setattr(settings_mod, "settings", Broken())
+    r = at.readiness()
+    assert r.mode is None and r.problems
+    w = FakeWriter()
+    ok, _ = at.start_burnin(None, confirm=lambda p: "REVIEW", current=r, writer=w)
+    assert not ok and w.calls == []

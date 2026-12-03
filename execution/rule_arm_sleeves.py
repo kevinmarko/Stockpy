@@ -419,6 +419,11 @@ class RuleArmSleeveReport:
     sleeves: List[Dict[str, Any]] = field(default_factory=list)
     #: Paper session the orders were for: "regular" / "pre" / "post".
     paper_session: Optional[str] = None
+    #: execution/sleeve_ledgers.py mode ("main" before the paper-sleeves
+    #: switch, "routed", "entries_blocked") and the ledger entries go to
+    #: (None when entries are blocked).
+    ledger_mode: Optional[str] = None
+    ledger: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return _json_safe(asdict(self))
@@ -781,8 +786,11 @@ def _read_cycle_state(store: Any, sids: Sequence[str], held_sids: Sequence[str],
     try:
         out["income"] = _income_by_sid(store, ids, dict(since_by_sid or {}))
     except Exception as exc:  # noqa: BLE001 -- income unknown: equity on trades only, as before the ledger
-        logger.warning("rule-arm sleeves: dividend income unreadable (%s); equity uses trades only", exc)
-        out["income"] = {}
+        # None (never {}): a failed read is "unknown", so the equity is NaN and
+        # no new entry opens on it (the union below treats it the same way).
+        logger.warning("rule-arm sleeves: dividend income unreadable (%s); sleeve equity "
+                       "unknown this cycle", exc)
+        out["income"] = None
     try:
         # Filled BUYs this ET session, the sleeves' and main_pipeline's
         # (count_filled_buys_between's filter, with symbols and times).
@@ -851,6 +859,50 @@ def _read_cycle_state(store: Any, sids: Sequence[str], held_sids: Sequence[str],
     except Exception as exc:  # noqa: BLE001 -- voided entries cannot be told: none sold
         logger.warning("rule-arm sleeves: main_pipeline positions unreadable (%s)", exc)
     out["no_row"] = _read_no_row_state(no_row_path)
+    return out
+
+
+def _read_cycle_state_union(led: Any, sids: Sequence[str], held_sids: Sequence[str],
+                            day_start: datetime, day_end: datetime,
+                            cooldown_since: Optional[datetime], no_row_path: Path,
+                            since_by_sid: Optional[Mapping[str, Optional[datetime]]] = None
+                            ) -> Dict[str, Any]:
+    """:func:`_read_cycle_state` after the paper-sleeves switch: the sleeves'
+    own state from BOTH ledgers (legacy rows on main, new ones on the sleeves
+    ledger), main_pipeline's book (``main_open_ts``, its BUYs today) from
+    main only. Realized P&L, income and entry fees are summed; BUYs today,
+    stop cooldowns, entry times and entry snapshots are unioned (a position is
+    on one ledger, so its snapshot comes from the ledger holding it). A read
+    that failed on either ledger is None for what it covers (the caller fails
+    closed), never a partial count."""
+    from execution import sleeve_ledgers as slg
+
+    parts = []
+    for lg, store in led.stores():
+        st = _read_cycle_state(store, sids, held_sids, day_start, day_end, cooldown_since,
+                               no_row_path, since_by_sid)
+        parts.append((lg, st))
+    out: Dict[str, Any] = {}
+    main = dict(parts[0][1]) if parts else {}
+    for key in ("stats", "buys_today", "cooldown", "entry_fees", "fees_by_pos", "income",
+                "indicators", "sleeve_open_ts"):
+        merged: Any = None
+        bad = False
+        for lg, st in parts:
+            v = st.get(key)
+            if v is None:
+                bad = True
+                break
+            if lg != slg.MAIN and key == "buys_today":
+                # main_pipeline trades only on main.
+                v = {k: vv for k, vv in v.items() if k != PIPELINE_STRATEGY_ID}
+            merged = slg._merge(merged, v) if merged is not None else (
+                {k: (dict(vv) if isinstance(vv, dict) else list(vv) if isinstance(vv, list) else vv)
+                 for k, vv in v.items()} if isinstance(v, dict) else v)
+        out[key] = None if bad else merged
+    out["indicators"] = out.get("indicators") or {}
+    out["main_open_ts"] = main.get("main_open_ts")
+    out["no_row"] = main.get("no_row")
     return out
 
 
@@ -1353,6 +1405,7 @@ async def run_rule_arm_sleeves(
     output_dir: Optional[Path] = None,
     shadow_store: Any = None,
     quote_book: Any = None,
+    sleeves_broker: Any = None,
 ) -> RuleArmSleeveReport:
     """Exit, then enter, every rule-arm sleeve for one cycle. Never raises.
 
@@ -1368,7 +1421,19 @@ async def run_rule_arm_sleeves(
     ``0.8 x PIPELINE_STEP_TIMEOUT_SECONDS``). ``output_dir`` defaults to
     ``settings.OUTPUT_DIR`` (the two state files under ``rule_arm_sleeves/``).
     ``shadow_store`` (the shadow ledger, read only) defaults to a read-only
-    ``RuleShadowStore`` opened when an entry study evaluates candidates."""
+    ``RuleShadowStore`` opened when an entry study evaluates candidates.
+
+    Ledgers (``execution/sleeve_ledgers.py``): before the paper-sleeves
+    switch everything trades ``broker`` (the main account) as before. From
+    the switch, entries open on the sleeves ledger (``sleeves_broker``, or the
+    one ``execution/paper_sleeves_ledger.py`` opens) and an exit goes to the
+    ledger holding the position (legacy positions on main wind down there).
+    main_pipeline's book (open names, BUYs today) is still read from main;
+    the sleeves' own state (realized P&L, income, entry fees, BUYs today, stop
+    cooldown, entry times and snapshots) is read from both. Account, cash,
+    short reserve and the gross cap's base are the sleeves ledger's;
+    :data:`MAIN_PIPELINE_CASH_RESERVE_FRACTION` is not applied there (S3
+    amendment 9). Sleeves ledger unavailable: no entries, exits still run."""
     wall0 = _wall_now()
     now = _utc(now) or wall0
     report = RuleArmSleeveReport(False, None, wall0.isoformat())
@@ -1456,8 +1521,26 @@ async def run_rule_arm_sleeves(
 
             broker = FMPPaperBroker(quote_book=quote_book)
         store = getattr(broker, "store", None)
+        from execution import sleeve_ledgers as slg
+        from execution.rule_arm_ids import is_rule_arm_strategy
+
+        # Which ledger(s) this cycle trades (execution/sleeve_ledgers.py).
+        led = await slg.resolve(now, main_broker=broker, sleeves_broker=sleeves_broker,
+                                quote_book=quote_book, actor="rule_arm_sleeves", dry_run=dry_run)
+        if led.routed:
+            # The first routed cycle records the sticky switch marker.
+            await asyncio.to_thread(led.ensure_marked, _may_persist)
+        report.ledger_mode = led.mode
+        report.ledger = led.entry_ledger
         # The one read nothing can run without: unknown positions -> failed.
-        open_pos = await broker.get_open_positions()
+        legacy_ids = (await asyncio.to_thread(led.main_open_ids, is_rule_arm_strategy)
+                      if led.switched else [])
+        by_ledger = await led.open_positions(legacy_ids)
+        # The book the start-of-day rule and the short reserve read: the main
+        # account before the switch, the sleeves ledger's after it.
+        ledger_book = (by_ledger.get(slg.MAIN, []) if not led.switched
+                       else by_ledger.get(slg.SLEEVES, []))
+        open_pos = by_ledger.get(slg.MAIN, []) + (by_ledger.get(slg.SLEEVES, []) if led.switched else [])
 
         # The sleeves: every arm of every active entry study, plus any other
         # held rule-arm sleeve (exits only).
@@ -1526,14 +1609,19 @@ async def run_rule_arm_sleeves(
         no_row_path = state_dir / NO_ROW_FILENAME
         starts = {sid_: _sleeve_start(sleeves[sid_]) for sid_ in sids}
         try:
-            state = await asyncio.to_thread(_read_cycle_state, store, sids, held_sids, day_start,
-                                            day_end, _cooldown_since(now), no_row_path, starts)
+            if not led.switched:
+                state = await asyncio.to_thread(_read_cycle_state, store, sids, held_sids, day_start,
+                                                day_end, _cooldown_since(now), no_row_path, starts)
+            else:
+                state = await asyncio.to_thread(_read_cycle_state_union, led, sids, held_sids,
+                                                day_start, day_end, _cooldown_since(now),
+                                                no_row_path, starts)
         except Exception as exc:  # noqa: BLE001 -- exits still run; entries fail closed
             logger.warning("rule-arm sleeves: store state unreadable (%s); exits only this cycle "
                            "(stops on the current row ATR)", exc)
             state = {"stats": None, "buys_today": None, "cooldown": None, "entry_fees": None,
                      "fees_by_pos": None, "indicators": {}, "main_open_ts": None,
-                     "sleeve_open_ts": None, "no_row": None}
+                     "sleeve_open_ts": None, "no_row": None, "income": None}
         stats, fees = state["stats"], state["entry_fees"]
         fees_by_pos = state.get("fees_by_pos")
         sleeve_open_ts = state.get("sleeve_open_ts")
@@ -1563,7 +1651,9 @@ async def run_rule_arm_sleeves(
             sl.unrealized, sl.gross, sl.study_gross = unreal, gross, own_gross
             sl.realized = (_float_or_nan((stats.get(sid) or {}).get("realized_pnl") or 0.0)
                            if stats is not None else nan)
-            sl.income = float((state.get("income") or {}).get(sid, 0.0))
+            income_map = state.get("income", {})  # absent: no read was asked for
+            # A failed income read (None) is unknown, never 0: NaN equity.
+            sl.income = nan if income_map is None else _float_or_nan(income_map.get(sid, 0.0))
             if fees is None:
                 sl.fees = nan
             elif not sl.pre_start:
@@ -1646,6 +1736,7 @@ async def run_rule_arm_sleeves(
                     "price": _positive_finite(row.get("Price")),
                     "mark": abs(mv) / qty if qty else nan,
                     "pre_start": sym in sl.pre_start,
+                    "ledger": slg.ledger_of(p),
                     "stop_check": bool(ex.get("stop_check")),
                     "stop_level": ex.get("stop_level"),
                     "decision_context": ex["decision_context"]})
@@ -1665,7 +1756,13 @@ async def run_rule_arm_sleeves(
         account = None
         account_error: Optional[str] = None
         try:
-            account = await broker.get_account()
+            if not led.switched:
+                account = await broker.get_account()
+            elif led.entries_allowed:
+                account = await led.account(slg.SLEEVES)
+            else:
+                account_error = led.blocked_reason or slg.SKIP_LEDGER_UNAVAILABLE
+                logger.warning("rule-arm sleeves: %s; exits only this cycle", account_error)
         except Exception as exc:  # noqa: BLE001
             account_error = f"{type(exc).__name__}: {exc}"
             logger.warning("rule-arm sleeves: account unreadable (%s); exits only this cycle",
@@ -1676,12 +1773,17 @@ async def run_rule_arm_sleeves(
         report.gross_cap = _json_num(cap)
         cash_now = _float_or_nan(getattr(account, "cash", None))
         try:
-            _any_short, ft_reserve = sleeve_short_reserve(open_pos)
+            _any_short, ft_reserve = sleeve_short_reserve(ledger_book)
         except Exception as exc:  # noqa: BLE001 -- the reserve is unknown: no entries
             ft_reserve = nan
             account_error = account_error or f"short reserve unreadable: {type(exc).__name__}: {exc}"
             logger.warning("rule-arm sleeves: forward-test short reserve unreadable (%s); exits only", exc)
-        reserve_cash = MAIN_PIPELINE_CASH_RESERVE_FRACTION * acct_equity
+        # Before the switch a sleeve buy leaves main_pipeline its 10% of the
+        # account's equity in cash. On the sleeves ledger there is no
+        # main_pipeline to leave it for (S3 amendment 9, operator Q4).
+        reserve_frac = MAIN_PIPELINE_CASH_RESERVE_FRACTION if not led.switched else 0.0
+        report.main_cash_reserve_fraction = reserve_frac
+        reserve_cash = reserve_frac * acct_equity
         gross_now = total_gross
         budget: Dict[str, float] = {sid: sleeves[sid].equity - sleeves[sid].study_gross for sid in sids}
         # (sleeve id, SYMBOL) sold in full this cycle (a pre-start position
@@ -1697,26 +1799,37 @@ async def run_rule_arm_sleeves(
 
         risk_skip = regime_risk_skip(macro_dto)
         report.skipped_risk_checks = sorted(risk_skip)
-        om = OrderManager(broker, dry_run=dry_run, risk_gate=PreTradeRiskGate(),
-                          risk_skip=risk_skip)
+        if not led.switched:
+            om_main = OrderManager(broker, dry_run=dry_run, risk_gate=PreTradeRiskGate(),
+                                   risk_skip=risk_skip)
+
+            def _om(_ledger: str) -> Any:
+                return om_main
+        else:
+            def _om(ledger_: str) -> Any:
+                return led.order_manager(ledger_, risk_skip=risk_skip)
+        # One pacer for the run, across both ledgers' gates.
         pacer = pacer if pacer is not None else RateWindowPacer(
             getattr(settings, "MAX_ORDER_RATE_PER_MIN", None))
         if deadline_s is None:
             deadline_s = _DEADLINE_FRACTION * float(
                 getattr(settings, "PIPELINE_STEP_TIMEOUT_SECONDS", 1800) or 1800)
         sod_cache: Dict[str, Any] = {}
+        entry_ledger = led.entry_ledger or slg.SLEEVES
 
         async def _sod() -> Any:
             if "v" not in sod_cache:
-                if account is not None and not any(getattr(p, "mark_is_estimated", False) for p in open_pos):
-                    def _record(eq=getattr(account, "equity", None)):
-                        if not _may_persist():
-                            return sod.get(now)
-                        return sod.record_if_new_session(eq, now)
+                # Same start-of-day rule as main_pipeline
+                # (execution/unpriced_marks.py for a book with cost-basis marks).
+                # After the switch: the sleeves ledger's own file.
+                def _record():
+                    if account is None:
+                        return None
+                    kw = {} if not led.switched else {"ledger": slg.SLEEVES}
+                    return sod.for_risk_gate(account, ledger_book, now,
+                                             record=bool(_may_persist()), **kw)
 
-                    sod_cache["v"] = await asyncio.to_thread(_record)
-                else:
-                    sod_cache["v"] = await asyncio.to_thread(sod.get, now)
+                sod_cache["v"] = await asyncio.to_thread(_record)
             return sod_cache["v"]
 
         halted = {"on": False}
@@ -1744,7 +1857,12 @@ async def run_rule_arm_sleeves(
                 report.deferred += 1
 
         async def _send(sl: _Sleeve, sym: str, side: str, qty: float, px: float,
-                        ctx: Optional[Dict[str, Any]], old_quote_ok: bool = False) -> Any:
+                        ctx: Optional[Dict[str, Any]], old_quote_ok: bool = False,
+                        ledger: Optional[str] = None) -> Any:
+            ledger = ledger or (slg.MAIN if not led.switched else entry_ledger)
+            # A legacy exit on main after the switch: that sleeve's main rows,
+            # no account snapshot (only risk-increasing orders need one).
+            legacy_main = led.switched and ledger == slg.MAIN
             intent = OrderIntent(
                 strategy_id=sl.strategy_id, symbol=sym,
                 side=OrderSide.BUY if side == "buy" else OrderSide.SELL,
@@ -1765,7 +1883,7 @@ async def run_rule_arm_sleeves(
                 intent.ext_old_quote_exit = bool(old_quote_ok and side == "sell")
             # The known session (the fill is tagged with it).
             intent.session = ext or "regular"
-            start_eq = await _sod()
+            start_eq = None if legacy_main else await _sod()
             # The rate-limit wait is bounded by what is left of the deadline:
             # past it the order is deferred (not sent), never sent late.
             left = _remaining()
@@ -1783,12 +1901,15 @@ async def run_rule_arm_sleeves(
                 raise _Abandoned("cycle abandoned waiting for the order's rate slot")
             at = _wall_now()
             risk_ctx = RiskContext(
-                macro=macro_dto, open_positions=list(sl.positions), account=account,
+                macro=macro_dto,
+                open_positions=[p for p in sl.positions if not led.switched or slg.ledger_of(p) == ledger],
+                account=None if legacy_main else account,
                 current_prices={sym: px} if math.isfinite(px) else {},
                 start_of_day_equity=start_eq, timestamp=at, is_premium_sell_strategy=False,
                 paper_session=ext,
             )
-            return await om.submit_order_with_idempotency(intent, timestamp=at, risk_context=risk_ctx)
+            return await _om(ledger).submit_order_with_idempotency(
+                intent, timestamp=slg.coid_timestamp(at, ledger), risk_context=risk_ctx)
 
         def _fill(res: Any, fallback_px: float) -> Tuple[float, float, str]:
             status = str(getattr(getattr(res, "status", None), "value", "") or "").lower()
@@ -1811,6 +1932,8 @@ async def run_rule_arm_sleeves(
             for o in sells.get(sid, []):
                 base = {"symbol": o["symbol"], "side": "sell", "qty": o["qty"],
                         "close_reason": o["close_reason"]}
+                if led.switched:
+                    base["ledger"] = o["ledger"]
                 why = await _stop_reason()
                 if why is not None:
                     _note(sl, base, "deferred" if why == SKIP_DEFERRED else "skipped",
@@ -1852,13 +1975,16 @@ async def run_rule_arm_sleeves(
                     px = _bid
                 try:
                     res = await _send(sl, o["symbol"], "sell", o["qty"], px, o["decision_context"],
-                                      old_quote_ok=old_ok)
+                                      old_quote_ok=old_ok, ledger=o["ledger"])
                     _note(sl, base, res.status.value, res.error_message)
                     filled, fpx, status = _fill(res, px)
                     if status in ("filled", "partially_filled") and math.isfinite(filled) \
                             and filled > 0 and math.isfinite(fpx):
                         credit = filled * fpx * (1.0 - SHORT_COLLATERAL_CUSHION)
-                        cash_now += credit
+                        # A legacy exit on main credits main's cash, not the
+                        # sleeves ledger's (the arm's budget still gets it).
+                        if not led.switched or o["ledger"] == slg.SLEEVES:
+                            cash_now += credit
                         if not o["pre_start"]:
                             # An earlier arm's position was never in the arm's
                             # budget: its proceeds are not the arm's either.
@@ -2245,6 +2371,8 @@ async def run_rule_arm_sleeves(
                                              quote=quote, decided_at=decided, macro_dto=macro_dto,
                                              sleeve_cash=sleeve_cash)
                         base = {"symbol": sym, "side": "buy", "qty": qty, "weight": weight, "quote": quote}
+                        if led.switched:
+                            base["ledger"] = entry_ledger
                         try:
                             res = await _send(sl, sym, "buy", qty, quote, ctx)
                             _note(sl, base, res.status.value, res.error_message)
@@ -2305,6 +2433,7 @@ async def run_rule_arm_sleeves(
                     if sid not in evaluated:
                         continue
                     cap_rows.append({"session_date": session.isoformat(), "strategy_id": sid,
+                                     "ledger": entry_ledger,
                                      "reason": CYCLE_RAN_REASON, "count": 0,
                                      "attempted": int(evaluated[sid]["attempted"]),
                                      "entry_reason": evaluated[sid]["entry_reason"],
@@ -2313,6 +2442,7 @@ async def run_rule_arm_sleeves(
                     for r, n in sorted(sleeves[sid].skips.items()):
                         if r in CAPACITY_REASONS and n > 0:
                             cap_rows.append({"session_date": session.isoformat(), "strategy_id": sid,
+                                             "ledger": entry_ledger,
                                              "reason": r, "count": int(n), "cycle_id": cycle_id,
                                              "recorded_at": at_iso})
                 try:

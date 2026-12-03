@@ -173,6 +173,21 @@ BOOTSTRAP_KEY_REASONS: dict[str, str] = {
         "B, splitting one ledger's cash across two files with no error. SECRET "
         "too (a DSN may embed credentials)."
     ),
+    "PAPER_SLEEVES_DATABASE_URL": (
+        "Same split-brain as PAPER_LAB_DATABASE_URL, for the separate paper-sleeves "
+        "ledger (execution/paper_sleeves_ledger.py, 2026-12-01). Sleeves stores and "
+        "brokers are opened at different moments; a live change would split one "
+        "ledger's cash across two files with no error. SECRET too (a DSN may embed "
+        "credentials)."
+    ),
+    "PAPER_SLEEVES_LEDGER_SWITCH_DATE": (
+        "Decides which paper ledger a sleeve ENTRY may trade on, per ET session "
+        "(execution/paper_sleeves_ledger.py). A live change in the middle of a "
+        "session would route some of that session's sleeve orders to the main "
+        "account and the rest to the sleeves ledger, so one sleeve's same-day "
+        "orders, traded-today checks and idempotency keys would span two "
+        "databases. Set in .env and restart the daemon before the date."
+    ),
     "DB_POOL_SIZE": (
         "Consumed at the same one-shot site as DATABASE_URL "
         "(db_config.create_db_engine / create_readonly_db_engine, Postgres "
@@ -295,6 +310,24 @@ SAFETY_CRITICAL_KEY_REASONS: dict[str, str] = {
         "alongside ADVISORY_ONLY and the kill switch as one of the "
         "independent execution gates that must not be weakened."
     ),
+    "PAPER_TRADING": (
+        "The platform-wide paper/live posture. False is 'going live' "
+        "(execution/broker_selection.py::is_going_live): the automated "
+        "pipeline stops placing paper orders and real money moves only "
+        "through the Robinhood queue. It sits beside ADVISORY_ONLY and "
+        "DRY_RUN as one of the execution-posture switches, and CLAUDE.md "
+        "lists it among the real-money keys whose change needs the operator, "
+        "so a silent flip needs typed confirmation too (sw001, "
+        "docs/known_issues/sweep_safety_gate_fixes_2026_11.md)."
+    ),
+    "ROBINHOOD_MAX_NOTIONAL_PER_ORDER": (
+        "Dollar cap on every real-money Robinhood order the queue builds "
+        "(execution/queue_builder.py) and the agentic preflight checks; 0 = "
+        "unset, which makes the preflight veto every BUY. Raising it lets a "
+        "single real order grow, so it is the same risk class as "
+        "ROBINHOOD_MIN_NOTIONAL_PER_ORDER (already typed-confirmation) and "
+        "needs the same confirmation (sw001)."
+    ),
     "ROBINHOOD_MIN_NOTIONAL_PER_ORDER": (
         "Dollar floor for a real-money Robinhood BUY: the queue rounds a sized "
         "BUY below it UP to it when it fits under ROBINHOOD_MAX_NOTIONAL_PER_ORDER, "
@@ -391,6 +424,31 @@ SAFETY_CRITICAL_KEY_REASONS: dict[str, str] = {
         "is wrong. Worse, price_bars has a (symbol, date) PK, so changing "
         "this against an existing DB SPLICES two adjustment conventions into "
         "one series at the cutover date — which no test catches."
+    ),
+    "FMP_USAGE_METER_ENABLED": (
+        "Turns off the FMP byte ledger, bulk-job admission and the EOD runaway "
+        "cap together: bulk jobs then run unmetered against an account whose "
+        "rolling 30-day data limit cut off every feed on 2026-11-30."
+    ),
+    "FMP_PLAN_30D_LIMIT_MB": (
+        "The base plan limit admission budgets against. Too high lets bulk jobs "
+        "spend past FMP's data limit, which refuses every FMP feed (quotes, bars, "
+        "fundamentals) until the window rolls; a boost belongs in the boost pair."
+    ),
+    "FMP_PLAN_BOOST_MB": (
+        "Raises the limit in force until FMP_PLAN_BOOST_UNTIL; a wrong value lets "
+        "jobs spend a boost the account does not have."
+    ),
+    "FMP_PLAN_BOOST_UNTIL": (
+        "When the boost stops counting. A date later than the real end leaves "
+        "December's downloads in the window once the plan drops back to the base."
+    ),
+    "FMP_BULK_DAILY_BUDGET_MB": (
+        "Per-night cap on bulk FMP downloads; raising it lets one job spend days "
+        "of the 30-day data limit at once."
+    ),
+    "FMP_BULK_WEEKLY_BUDGET_MB": (
+        "Per-week cap on bulk FMP downloads; same risk as the daily budget."
     ),
     "CORS_ALLOWED_ORIGINS": (
         "Security-relevant without being a credential: it decides which "

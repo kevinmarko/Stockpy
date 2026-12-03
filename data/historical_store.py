@@ -90,8 +90,10 @@ etf_holdings        — NO LONGER CREATED OR READ (2026-09, step 4f). It held
 
 from __future__ import annotations
 
+import copy
 import functools
 import hashlib
+import inspect
 import json
 import logging
 import math
@@ -297,6 +299,23 @@ _MACRO_PENDING_MAX_GAP_DAYS = 5
 # Minimum age (hours) of the last fetch before a pending observation is
 # retried: at most one extra FRED request per hour while it stays pending.
 _MACRO_PENDING_RETRY_HOURS = 1.0
+
+# Incremental FRED top-up for get_macro() (2026-12-01). Once macro_history holds a
+# series, a refresh asks FRED only for the tail it lacks, not the whole history
+# (UNRATE goes back to 1948, T10Y2Y to 1976, nine series in all). The window starts
+# this many days before each series' newest real observation, because FRED revises
+# recent values (daily spreads are restated for days, BLS restates the two prior
+# months of a monthly series) and a revised overlap value must replace the stored
+# one. 120 days covers both with slack.
+_MACRO_REVISION_OVERLAP_DAYS = 120
+# Rows older than the overlap are never re-fetched incrementally, so a full pull is
+# forced once the OLDEST row's fetched_at is this many days old. That heals what an
+# overlap cannot reach: January's seasonal-adjustment revision of UNRATE (it restates
+# five years), a newly-available optional series' missing history, any gap.
+_MACRO_FULL_REFRESH_DAYS = 90
+# A series whose newest real value is older than this (a discontinued series) is left
+# out of the incremental window's start, or one dead series would widen every pull.
+_MACRO_LIVE_SERIES_MAX_AGE_DAYS = 400
 
 
 def _monotonic_now() -> float:
@@ -570,6 +589,14 @@ CREATE TABLE IF NOT EXISTS finbert_score_cache (
 # NULL (read back as NaN, never 0.0 — CONSTRAINT #4) for any figure the vendor
 # did not report: "no coverage" and "a consensus target of zero" are different
 # facts.
+#
+# The six ``grade_*`` columns (the five raw FMP grade counts and FMP's
+# ``consensus`` label, FMP PR 6) follow the SAME forward-archive rule: they are
+# taken from the one ``/grades-consensus`` record the daemon already downloads
+# for ``grade_score`` (no extra request), stamped with our own observation date,
+# never backdated, and never inferred from ``grade_score`` -- a row written
+# before the columns existed keeps them NULL. Still nothing in signals/ or
+# dto_models.py may read them (tests/test_fmp_pr6_analyst_grade_counts.py).
 # ─────────────────────────────────────────────────────────────────────────────
 
 _ANALYST_HISTORY_DDL = """
@@ -583,9 +610,25 @@ CREATE TABLE IF NOT EXISTS analyst_history (
     grade_score       REAL,
     source            TEXT,
     fetched_at        TEXT NOT NULL,
+    grade_strong_buy  INTEGER,
+    grade_buy         INTEGER,
+    grade_hold        INTEGER,
+    grade_sell        INTEGER,
+    grade_strong_sell INTEGER,
+    grade_consensus   TEXT,
     PRIMARY KEY (symbol, as_of)
 )
 """
+
+# Columns added after the table first shipped (additive migration; FMP PR 6).
+_ANALYST_HISTORY_GRADE_COLUMNS = (
+    ("grade_strong_buy", "INTEGER"),
+    ("grade_buy", "INTEGER"),
+    ("grade_hold", "INTEGER"),
+    ("grade_sell", "INTEGER"),
+    ("grade_strong_sell", "INTEGER"),
+    ("grade_consensus", "TEXT"),
+)
 
 _ANALYST_HISTORY_INDEX_DDL = """
 CREATE INDEX IF NOT EXISTS idx_analyst_history_symbol
@@ -675,14 +718,65 @@ CREATE TABLE IF NOT EXISTS insider_stats (
     total_sales             INTEGER,
     source                  TEXT,
     fetched_at              TEXT    NOT NULL,
+    cik                     TEXT,
     PRIMARY KEY (symbol, year, quarter)
 )
 """
+
+# A DB created before ``cik`` was stored: added in place on first connect by
+# ``_migrate_add_insider_cik_column`` (a fresh DB's CREATE TABLE has it).
+_INSIDER_STATS_ADD_CIK_DDL = "ALTER TABLE insider_stats ADD COLUMN cik TEXT"
 
 _INSIDER_STATS_INDEX_DDL = """
 CREATE INDEX IF NOT EXISTS idx_insider_stats_symbol_period
     ON insider_stats (symbol, year, quarter)
 """
+
+# Append-only version history of ``insider_stats`` (NOT in COLUMN_SCHEMA).
+# ``upsert_insider_stats`` is INSERT OR REPLACE, so a vendor restatement would
+# overwrite our row with no trace. This table gets one row whenever a fetched
+# row is NEW or DIFFERS from the stored one, stamped with OUR UTC
+# ``observed_at``, so FMP's restatement rate becomes measurable.
+# ``change_kind``: ``new`` (first sighting), ``restated`` (values changed) or
+# ``baseline`` (a stored row that predates this table, captured the first time
+# it is restated, ``observed_at`` = its original ``fetched_at``). Rows are
+# never updated or deleted, including by ``prune_insider_junk``.
+_INSIDER_STATS_VERSIONS_DDL = """
+CREATE TABLE IF NOT EXISTS insider_stats_versions (
+    id                      INTEGER PRIMARY KEY AUTOINCREMENT,
+    symbol                  TEXT    NOT NULL,
+    year                    INTEGER NOT NULL,
+    quarter                 INTEGER NOT NULL,
+    change_kind             TEXT    NOT NULL,
+    acquired_transactions   INTEGER,
+    disposed_transactions   INTEGER,
+    acquired_disposed_ratio REAL,
+    total_acquired          REAL,
+    total_disposed          REAL,
+    total_purchases         INTEGER,
+    total_sales             INTEGER,
+    cik                     TEXT,
+    source                  TEXT,
+    observed_at             TEXT    NOT NULL
+)
+"""
+
+_INSIDER_STATS_VERSIONS_INDEX_DDL = """
+CREATE INDEX IF NOT EXISTS idx_insider_stats_versions_key
+    ON insider_stats_versions (symbol, year, quarter, observed_at)
+"""
+
+# Value columns a restatement is measured on (cik is handled separately).
+_INSIDER_VALUE_COLS = (
+    "acquired_transactions", "disposed_transactions", "acquired_disposed_ratio",
+    "total_acquired", "total_disposed", "total_purchases", "total_sales",
+)
+
+# Earliest year a real FMP quarter can carry (Form 4 e-filing starts 2003; the
+# live table has ~270 rows before 2000). Year 0 / year 24 rows are vendor junk.
+_INSIDER_MIN_PLAUSIBLE_YEAR = 1990
+
+_INSIDER_SENTINEL_SOURCE = "fmp-no-data"
 
 # ─────────────────────────────────────────────────────────────────────────────
 # DDL — sector_snapshots (FMP sector-PE + sector-performance snapshots)
@@ -789,6 +883,10 @@ def reset_schema_ensure_cache() -> None:
         _ENSURED_DB_PATHS.clear()
     with _ENGINES_LOCK:
         _ENGINES.clear()
+    # A new DB has not been deep-checked either (br005's per-day deferral keys).
+    with _FROZEN_WARNED_LOCK:
+        for key in [k for k in _FROZEN_WARNED if k and k[0] == "deep_scale_check"]:
+            _FROZEN_WARNED.discard(key)
 
 
 def _is_memory_db(db_path: str) -> bool:
@@ -872,6 +970,49 @@ _FROZEN_WARNED_LOCK = threading.Lock()
 # served the frame (``data/market_data.py`` sets ``FMPProvider.SOURCE`` /
 # ``YFinanceProvider.SOURCE``). Stored as ``price_bars.source``.
 _BARS_SOURCE_ATTR = "source"
+
+# ``DataFrame.attrs`` keys ``CompositeProvider``'s FMP bars chain sets on every
+# frame it returns (PR 1b, 2026-12-01;
+# ``docs/known_issues/price_bars_unmarked_fallback_frames_2026_12.md``):
+#: the chain's PRIMARY bars backend (``FMPProvider.SOURCE`` = ``"fmp"``).
+BARS_PRIMARY_ATTR = "bars_primary"
+#: why the chain moved past the primary, set only on a frame another backend
+#: served: ``no_data`` (FMP answered a literal empty list), ``value_refused``
+#: (the request's symbol is latched as outside the plan, a ``dead_param_value``
+#: skip such as ``^VIX``), ``outage`` (rate limit, quota, 5xx, transport or an
+#: open cooldown), ``frozen`` (FMP's frame stopped updating) or ``error``
+#: (anything else, including a malformed payload).
+PRIMARY_SKIP_ATTR = "primary_skip"
+#: The only skip causes whose fallback frame ``price_bars`` may store: FMP has
+#: nothing for the symbol, so there is no FMP scale for the fallback's rows to
+#: be spliced onto. Every other non-primary frame is served and never stored.
+STORABLE_PRIMARY_SKIPS: frozenset = frozenset({"no_data", "value_refused"})
+
+#: How long an unstored fallback frame (a substitute, or a non-primary frame
+#: under the rule above) is re-served for the symbol, for any window it covers,
+#: before the store asks the provider again. During an FMP outage each symbol
+#: then costs at most one small top-up per hourly cycle instead of one per
+#: call. 55 minutes: shorter than the daemon's hourly cycle, so every cycle
+#: still retries the primary once. A fixed algorithm constant, not a setting.
+_FALLBACK_FRAME_CACHE_TTL_SECONDS = 55 * 60
+#: How long a served fallback frame is KEPT for reuse after it stops being
+#: fresh (FMP PR 4): the next cycle's small top-up, when it comes from the same
+#: vendor and agrees with the kept frame on their common dates, is spliced on
+#: instead of re-requesting the caller's whole window. A fixed constant.
+_FALLBACK_FRAME_REUSE_SECONDS = 24 * 3600
+# SYMBOL -> (epoch seconds stored, covers_from "YYYY-MM-DD", frame): ONE entry
+# per symbol holding the window it was fetched for, served for any narrower
+# window. Process-global and RESETTABLE in tests/_process_global_caches.py.
+_FALLBACK_FRAME_CACHE: Dict[str, Tuple[float, str, pd.DataFrame]] = {}
+_FALLBACK_FRAME_CACHE_LOCK = threading.Lock()
+# Readonly stores (API / pilots readers, FMP PR 4): SYMBOL -> (epoch seconds
+# stored, the DB's last stored bar date or None, kind, frame, covers_from).
+# kind "tail" = rows fetched past the stored history, merged onto a fresh DB
+# read for any window; kind "whole" = a whole-window frame served alone for
+# any window it covers. Valid for _FALLBACK_FRAME_CACHE_TTL_SECONDS and only
+# while the DB's last bar is unchanged. RESETTABLE in the test registry.
+_READONLY_TAIL_CACHE: Dict[str, Tuple[float, Optional[str], str, pd.DataFrame, Optional[str]]] = {}
+_READONLY_TAIL_CACHE_LOCK = threading.Lock()
 
 # ET wall time from which a daily bar fetched on its own date counts as FINAL.
 # The regular session closes at 16:00 ET; vendors keep revising the day's
@@ -1071,19 +1212,23 @@ class HistoricalStore:
                 conn.execute(_EARNINGS_EVENTS_INDEX_DDL)
                 conn.execute(_INSIDER_STATS_DDL)
                 conn.execute(_INSIDER_STATS_INDEX_DDL)
+                conn.execute(_INSIDER_STATS_VERSIONS_DDL)
+                conn.execute(_INSIDER_STATS_VERSIONS_INDEX_DDL)
                 conn.execute(_SECTOR_SNAPSHOTS_DDL)
                 conn.execute(_SECTOR_SNAPSHOTS_INDEX_DDL)
                 conn.execute(_SCHEMA_VERSION_DDL)
                 conn.execute(_DATA_MIGRATIONS_DDL)
                 conn.commit()
                 self._migrate_add_report_date_column(conn)
+                cik_ok = self._migrate_add_insider_cik_column(conn)
+                self._migrate_add_analyst_grade_columns(conn)
                 self._migrate_add_verification_method_column(conn)
                 self._migrate_add_sentiment_doc_key(conn)
                 self._migrate_edgar_debt_to_equity_to_ratio(conn)
                 self._ensure_schema_version(conn)
             finally:
                 raw_conn.close()
-            return True
+            return cik_ok
         except Exception as exc:
             logger.warning("HistoricalStore._ensure_tables failed: %s", exc)
             return False
@@ -1166,6 +1311,76 @@ class HistoricalStore:
         except Exception as exc:
             logger.warning(
                 "HistoricalStore._migrate_add_report_date_column failed (non-fatal): %s", exc
+            )
+
+    def _migrate_add_insider_cik_column(self, conn: sqlite3.Connection) -> bool:
+        """Additive migration: add ``insider_stats.cik`` to a pre-existing DB.
+
+        Idempotent (probes ``PRAGMA table_info`` first; a fresh DB's CREATE
+        TABLE already has it). Never raises (CONSTRAINT #6): a failed
+        migration leaves ``cik`` unavailable and every other column intact,
+        but ``upsert_insider_stats`` would then fail on its ``cik`` write, so
+        the failure is logged loudly and returned as False: ``_ensure_tables``
+        then does not memoise the schema, and the next construction retries.
+        Returns True when the column exists.
+        """
+        try:
+            cols = {row[1] for row in conn.execute("PRAGMA table_info(insider_stats)").fetchall()}
+            if "cik" not in cols:
+                conn.execute(_INSIDER_STATS_ADD_CIK_DDL)
+                conn.commit()
+                logger.info("HistoricalStore: migrated insider_stats -- added cik column.")
+            return True
+        except Exception as exc:
+            logger.warning(
+                "HistoricalStore._migrate_add_insider_cik_column failed (non-fatal): %s", exc
+            )
+            return False
+
+    # Lazy re-migration of analyst_history's grade columns (per DB URL, shared by
+    # every store instance in the process): _ensure_tables memoises the schema,
+    # so a "database is locked" ALTER at construction would otherwise never be
+    # retried until the daemon restarts. upsert_analyst_snapshot retries it at
+    # most once per interval; the drop of the counts is logged once per DB.
+    _GRADE_MIGRATION_RETRY_SECONDS = 300.0
+    _grade_migration_retry_at: Dict[str, float] = {}
+    _grade_counts_drop_logged: set = set()
+
+    def _retry_analyst_grade_migration(self, conn: Any) -> bool:
+        """Try the grade-column migration again (bounded); True when the columns
+        are present afterwards. Never raises."""
+        key = str(getattr(self.engine, "url", "") or id(self))
+        now = time.monotonic()
+        if now < self._grade_migration_retry_at.get(key, 0.0):
+            return False
+        self._grade_migration_retry_at[key] = now + self._GRADE_MIGRATION_RETRY_SECONDS
+        self._migrate_add_analyst_grade_columns(conn)
+        try:
+            return self._analyst_grade_columns_present(conn)
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _migrate_add_analyst_grade_columns(self, conn: sqlite3.Connection) -> None:
+        """Additive migration: add the six ``analyst_history.grade_*`` columns
+        (raw grade counts + FMP consensus label) to a DB whose table predates
+        them. Idempotent (``PRAGMA table_info`` first) and never raises
+        (CONSTRAINT #6): a failed migration leaves the columns absent;
+        ``upsert_analyst_snapshot`` retries it (bounded) and meanwhile falls
+        back to the legacy column set.
+        """
+        try:
+            cols = {row[1] for row in conn.execute("PRAGMA table_info(analyst_history)").fetchall()}
+            added = False
+            for name, sql_type in _ANALYST_HISTORY_GRADE_COLUMNS:
+                if name not in cols:
+                    conn.execute(f"ALTER TABLE analyst_history ADD COLUMN {name} {sql_type}")  # nosec B608
+                    added = True
+            if added:
+                conn.commit()
+                logger.info("HistoricalStore: migrated analyst_history — added grade count columns.")
+        except Exception as exc:
+            logger.warning(
+                "HistoricalStore._migrate_add_analyst_grade_columns failed (non-fatal): %s", exc
             )
 
     def _migrate_add_verification_method_column(self, conn: sqlite3.Connection) -> None:
@@ -1394,6 +1609,21 @@ class HistoricalStore:
         scale-check record. ``_write_bars`` refuses such a frame outright.
         The stored FMP rows stay as they are until FMP serves fresh bars.
 
+        Primary-source frames only (PR 1b)
+        ----------------------------------
+        A frame the chain served from a backend other than its primary
+        (``attrs[BARS_PRIMARY_ATTR]`` names FMP, ``attrs["source"]`` is
+        yfinance: FMP had an outage or an error) is handled exactly like a
+        substituted frame: served whole, never stored. The one exception is a
+        skip in ``STORABLE_PRIMARY_SKIPS`` (FMP answered a literal empty list,
+        or the symbol is a latched out-of-plan value): FMP has nothing for the
+        symbol, so the fallback rows are stored. A served, unstored frame (a
+        substitute too) is re-served from an in-process cache for
+        ``_FALLBACK_FRAME_CACHE_TTL_SECONDS`` per ``(symbol, lookback_days)``
+        with no provider call. The drift check is unchanged: it compares a
+        top-up with stored rows whatever their label, which is what repairs
+        rows a fallback stored before this rule existed.
+
         Partial last bar
         ----------------
         A DB-served frame whose last bar was stored mid-session (before that
@@ -1427,7 +1657,8 @@ class HistoricalStore:
                 symbol, exc,
             )
             return _trim_to_lookback(
-                self._live_fetch(symbol, lookback_days, _provider), lookback_days
+                self._live_fetch(symbol, _bar_count_for_calendar_window(lookback_days), _provider),
+                lookback_days,
             )
 
     def read_stored_bars(self, symbol: str, lookback_days: int = 3650) -> pd.DataFrame:
@@ -2314,9 +2545,15 @@ class HistoricalStore:
         1. Read all rows for *series_id* from ``macro_history``.
         2. If the most-recent row's ``fetched_at`` is less than
            ``settings.MACRO_REFRESH_HOURS`` old, return the cached series.
-        3. Otherwise call ``data_engine.fetch_macro_history()`` (fetches ALL FRED
-           series in one request — VIXCLS, T10Y2Y, etc.) and upsert every series
-           via INSERT OR REPLACE, then return the union for *series_id*.
+        3. Otherwise call ``data_engine.fetch_macro_history()`` (every FRED series
+           — VIXCLS, T10Y2Y, etc.) and upsert every series via INSERT OR REPLACE,
+           then return the union for *series_id*. Once the table holds every
+           series the call is INCREMENTAL (``observation_start`` = the stalest live
+           series' newest real date minus ``_MACRO_REVISION_OVERLAP_DAYS``): the
+           overlap's revised values replace the stored ones and nothing between
+           the stored tail and today is skipped. A full-history pull happens when
+           a required series has no rows, or the oldest row is more than
+           ``_MACRO_FULL_REFRESH_DAYS`` days past its fetch.
         4. If *lookback_days* is provided, slice the tail.
         5. Total failure → empty ``pd.Series`` (CONSTRAINT #6).
 
@@ -2426,7 +2663,7 @@ class HistoricalStore:
                 _de = self._resolve_data_engine(data_engine)
                 topup_attempted = _de is not None
                 if _de is not None:
-                    macro_df = _de.fetch_macro_history()
+                    macro_df = self._fetch_macro_frame(_de, self._macro_incremental_start())
                     if macro_df is not None and not macro_df.empty:
                         self._upsert_macro(macro_df, source="fred")
                         # Re-read after upsert
@@ -2514,6 +2751,63 @@ class HistoricalStore:
         }
         raw_json_str = row[9]
         return as_of_str, typed_dict, raw_json_str
+
+    #: ``fundamentals_history.source`` values written by point-in-time
+    #: backfills, not by a live provider fetch: their ``raw_json`` is not a
+    #: provider ``info`` dict, so the last-known-good reader skips them.
+    _NON_LIVE_FUNDAMENTALS_SOURCES: Tuple[str, ...] = ("edgar", "audit_injection")
+
+    def latest_live_fundamentals_raw(
+        self, symbols: List[str], *, fetched_since_utc: datetime,
+    ) -> Dict[str, Tuple[Dict[str, Any], str, str]]:
+        """``{SYMBOL: (raw_dict, fetched_at_iso, source)}``: the newest
+        live-fetched ``fundamentals_history`` row per symbol with
+        ``fetched_at >= fetched_since_utc``. One query for the whole list.
+
+        Read-only, no provider call. For the first-cycle last-known-good fill
+        (``data/fundamentals_fallback.py``), which applies its own age rule.
+        Rows from point-in-time backfills (``_NON_LIVE_FUNDAMENTALS_SOURCES``)
+        and rows whose ``raw_json`` is missing, unparsable or not a non-empty
+        dict are skipped (never fabricated). Any failure -> ``{}`` (never
+        raises).
+        """
+        syms = sorted({str(s).upper() for s in symbols if s})
+        if not syms:
+            return {}
+        try:
+            since = fetched_since_utc
+            if since.tzinfo is None:
+                since = since.replace(tzinfo=timezone.utc)
+            since_iso = since.astimezone(timezone.utc).isoformat()
+            sym_marks = ",".join("?" for _ in syms)
+            src_marks = ",".join("?" for _ in self._NON_LIVE_FUNDAMENTALS_SOURCES)
+            with self._lock:
+                conn = self._get_conn()
+                rows = conn.execute(
+                    f"""
+                    SELECT symbol, fetched_at, raw_json, source
+                    FROM fundamentals_history
+                    WHERE symbol IN ({sym_marks})
+                      AND source NOT IN ({src_marks})
+                      AND fetched_at >= ?
+                    ORDER BY symbol, fetched_at DESC
+                    """,  # nosec B608 - placeholders only, no user input in the SQL text
+                    (*syms, *self._NON_LIVE_FUNDAMENTALS_SOURCES, since_iso),
+                ).fetchall()
+        except Exception as exc:  # noqa: BLE001 - CONSTRAINT #6
+            logger.warning("HistoricalStore.latest_live_fundamentals_raw failed: %s", exc)
+            return {}
+        out: Dict[str, Tuple[Dict[str, Any], str, str]] = {}
+        for symbol, fetched_at, raw_json_str, source in rows:
+            if symbol in out or not raw_json_str:
+                continue
+            try:
+                raw = json.loads(raw_json_str)
+            except (TypeError, ValueError):
+                continue
+            if isinstance(raw, dict) and raw:
+                out[symbol] = (raw, str(fetched_at), str(source))
+        return out
 
     def _read_fundamentals_report_date(self, symbol: str) -> Optional[str]:
         """Return the stored ``report_date`` (ISO string) for the newest row
@@ -2760,6 +3054,73 @@ class HistoricalStore:
                 series_id, exc,
             )
             return None
+
+    def _macro_incremental_start(self) -> Optional[str]:
+        """``YYYY-MM-DD`` to pass FRED as ``observation_start`` for an incremental
+        top-up, or None for a full-history pull.
+
+        None when a required series (``FRED_MACRO_HISTORY_SERIES`` minus the
+        optional ones) has no real row yet, when the oldest ``fetched_at`` in the
+        table is more than ``_MACRO_FULL_REFRESH_DAYS`` old (see that constant),
+        when no series is live, or on any read error. Otherwise the earliest
+        ``newest real observation - _MACRO_REVISION_OVERLAP_DAYS`` among the live
+        series (newest real value within ``_MACRO_LIVE_SERIES_MAX_AGE_DAYS``). One
+        start for every series keeps the fetched frame dense inside the window, so
+        the INSERT OR REPLACE upsert never writes NaN over a stored real value.
+        """
+        try:
+            from data_engine import FRED_MACRO_HISTORY_OPTIONAL_SERIES, FRED_MACRO_HISTORY_SERIES
+
+            with self._lock:
+                conn = self._get_conn()
+                rows = conn.execute(
+                    """
+                    SELECT series_id,
+                           MAX(CASE WHEN value IS NOT NULL THEN date END),
+                           MIN(fetched_at)
+                    FROM macro_history GROUP BY series_id
+                    """
+                ).fetchall()
+            by_series = {str(r[0]): (r[1], r[2]) for r in rows}
+            now = datetime.now(timezone.utc)
+            live_starts = []
+            for sid in FRED_MACRO_HISTORY_SERIES:
+                last_real, oldest_fetch = by_series.get(sid, (None, None))
+                if last_real is None:
+                    if sid in FRED_MACRO_HISTORY_OPTIONAL_SERIES:
+                        continue  # never fetched (FRED fails it): not a reason to pull everything
+                    return None
+                fetched = datetime.fromisoformat(str(oldest_fetch))
+                if fetched.tzinfo is None:
+                    fetched = fetched.replace(tzinfo=timezone.utc)
+                if (now - fetched).days > _MACRO_FULL_REFRESH_DAYS:
+                    return None
+                last_day = datetime.fromisoformat(str(last_real)[:10]).replace(tzinfo=timezone.utc)
+                if (now - last_day).days <= _MACRO_LIVE_SERIES_MAX_AGE_DAYS:
+                    live_starts.append(last_day - timedelta(days=_MACRO_REVISION_OVERLAP_DAYS))
+            if not live_starts:
+                return None
+            return min(live_starts).strftime("%Y-%m-%d")
+        except Exception as exc:  # noqa: BLE001 -- fall back to the full pull (CONSTRAINT #6)
+            logger.debug(
+                "HistoricalStore._macro_incremental_start failed: %s; full macro pull.", exc,
+            )
+            return None
+
+    @staticmethod
+    def _fetch_macro_frame(data_engine, observation_start: Optional[str]):
+        """``data_engine.fetch_macro_history`` with ``observation_start`` when the
+        engine accepts it (the real ``DataEngine`` does); an engine without the
+        parameter (a test stand-in, an export shim) is called plainly and returns
+        its full frame, which the upsert handles the same way."""
+        if observation_start is not None:
+            try:
+                params = inspect.signature(data_engine.fetch_macro_history).parameters
+            except (TypeError, ValueError):
+                params = {}
+            if "observation_start" in params:
+                return data_engine.fetch_macro_history(observation_start=observation_start)
+        return data_engine.fetch_macro_history()
 
     def _latest_macro_fetched_at(self, series_id: str) -> Optional[str]:
         """Return the MAX(fetched_at) ISO string for *series_id*, or None."""
@@ -3149,6 +3510,12 @@ class HistoricalStore:
         target_low: Optional[float] = None,
         grade_score: Optional[float] = None,
         source: Optional[str] = None,
+        grade_strong_buy: Optional[int] = None,
+        grade_buy: Optional[int] = None,
+        grade_hold: Optional[int] = None,
+        grade_sell: Optional[int] = None,
+        grade_strong_sell: Optional[int] = None,
+        grade_consensus: Optional[str] = None,
     ) -> int:
         """Archive ONE cycle's analyst consensus observation for *symbol*.
 
@@ -3160,37 +3527,73 @@ class HistoricalStore:
         revision date. ``INSERT OR REPLACE`` on ``(symbol, as_of)`` so a second
         cycle on the same day refreshes rather than duplicating.
 
+        The optional ``grade_*`` arguments are the raw FMP grade counts and the
+        consensus label from the same download (``None`` = not reported, never
+        0). A count that is negative, non-integral or non-finite is stored as
+        NULL.
+
         Returns 1 on write, 0 on skip or ANY failure (CONSTRAINT #6).
         """
         sym = (symbol or "").strip().upper()
         as_of_str = str(as_of or "").strip()
         if not sym or not as_of_str:
             return 0
+        counts = tuple(
+            self._clean_count(v)
+            for v in (grade_strong_buy, grade_buy, grade_hold, grade_sell, grade_strong_sell)
+        )
+        label = str(grade_consensus).strip()[:40] if grade_consensus else None
         try:
             from db_config import session_scope, get_dbapi_connection
             with self._lock:
                 with session_scope(self.Session) as session:
                     raw_conn = session.connection().connection
                     conn = get_dbapi_connection(raw_conn)
-                    conn.execute(
-                        """
-                        INSERT OR REPLACE INTO analyst_history
-                            (symbol, as_of, target_consensus, target_median,
-                             target_high, target_low, grade_score, source, fetched_at)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        """,
-                        (
-                            sym,
-                            as_of_str,
-                            self._nan_to_null(target_consensus),
-                            self._nan_to_null(target_median),
-                            self._nan_to_null(target_high),
-                            self._nan_to_null(target_low),
-                            self._nan_to_null(grade_score),
-                            str(source) if source else None,
-                            self._now_utc_iso(),
-                        ),
+                    base = (
+                        sym,
+                        as_of_str,
+                        self._nan_to_null(target_consensus),
+                        self._nan_to_null(target_median),
+                        self._nan_to_null(target_high),
+                        self._nan_to_null(target_low),
+                        self._nan_to_null(grade_score),
+                        str(source) if source else None,
+                        self._now_utc_iso(),
                     )
+                    if self._analyst_grade_columns_present(conn) or self._retry_analyst_grade_migration(conn):
+                        conn.execute(
+                            """
+                            INSERT OR REPLACE INTO analyst_history
+                                (symbol, as_of, target_consensus, target_median,
+                                 target_high, target_low, grade_score, source, fetched_at,
+                                 grade_strong_buy, grade_buy, grade_hold, grade_sell,
+                                 grade_strong_sell, grade_consensus)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            base + counts + (label,),
+                        )
+                    else:
+                        # Migration failed (read-only/locked DB): keep the
+                        # archive growing with the legacy columns, say once
+                        # per DB that the counts are being dropped.
+                        db_key = str(getattr(self.engine, "url", "") or id(self))
+                        if (any(c is not None for c in counts) or label) \
+                                and db_key not in self._grade_counts_drop_logged:
+                            self._grade_counts_drop_logged.add(db_key)
+                            logger.warning(
+                                "HistoricalStore: analyst_history has no grade columns (migration "
+                                "failed); the grade counts of %s are NOT stored until it succeeds "
+                                "(retried every %.0f s).", sym, self._GRADE_MIGRATION_RETRY_SECONDS,
+                            )
+                        conn.execute(
+                            """
+                            INSERT OR REPLACE INTO analyst_history
+                                (symbol, as_of, target_consensus, target_median,
+                                 target_high, target_low, grade_score, source, fetched_at)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            base,
+                        )
             return 1
         except Exception as exc:
             logger.warning(
@@ -3198,6 +3601,102 @@ class HistoricalStore:
             )
             self._safe_rollback()
             return 0
+
+    @staticmethod
+    def _clean_count(raw: Any) -> Optional[int]:
+        """A non-negative whole number or ``None`` (never 0 for a gap)."""
+        if raw is None or isinstance(raw, bool):
+            return None
+        try:
+            val = float(raw)
+        except (TypeError, ValueError):
+            return None
+        if val != val or val in (float("inf"), float("-inf")):
+            return None
+        if val < 0 or abs(val - round(val)) > 1e-9:
+            return None
+        return int(round(val))
+
+    @staticmethod
+    def _analyst_grade_columns_present(conn: Any) -> bool:
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(analyst_history)").fetchall()}
+        return all(name in cols for name, _t in _ANALYST_HISTORY_GRADE_COLUMNS)
+
+    def get_analyst_grade_history(
+        self, symbol: str, *, as_of: Optional[str] = None, limit: Optional[int] = None
+    ) -> List[Dict[str, Any]]:
+        """Archived analyst observations of *symbol* WITH the raw grade counts
+        and FMP consensus label, oldest first (``as_of ASC``).
+
+        ``as_of`` keeps rows dated ``<=`` the cutoff (point-in-time); ``limit``
+        keeps the NEWEST ``limit`` rows (still returned oldest first). ``[]``
+        when the grade columns are absent (a DB the daemon has not migrated
+        yet, e.g. a read-only reader) or on ANY failure (CONSTRAINT #6).
+        ``get_analyst_snapshot`` is deliberately separate and unchanged so the
+        dashboard read never depends on the migration.
+        """
+        sym = (symbol or "").strip().upper()
+        if not sym:
+            return []
+        try:
+            from db_config import session_scope, get_dbapi_connection
+
+            params: List[Any] = [sym]
+            date_clause = ""
+            if as_of:
+                date_clause = " AND as_of <= ?"
+                params.append(str(as_of))
+            limit_clause = ""
+            if limit is not None and int(limit) > 0:
+                limit_clause = " LIMIT ?"
+                params.append(int(limit))
+            with self._lock:
+                with session_scope(self.Session) as session:
+                    raw_conn = session.connection().connection
+                    conn = get_dbapi_connection(raw_conn)
+                    if not self._analyst_grade_columns_present(conn):
+                        return []
+                    rows = conn.execute(
+                        "SELECT symbol, as_of, fetched_at, target_consensus, target_median, "
+                        "target_high, target_low, grade_score, grade_strong_buy, grade_buy, "
+                        "grade_hold, grade_sell, grade_strong_sell, grade_consensus, source "
+                        f"FROM analyst_history WHERE symbol = ?{date_clause} "
+                        f"ORDER BY as_of DESC{limit_clause}",  # nosec B608
+                        tuple(params),
+                    ).fetchall()
+            keys = (
+                "symbol", "as_of", "fetched_at", "target_consensus", "target_median",
+                "target_high", "target_low", "grade_score", "grade_strong_buy", "grade_buy",
+                "grade_hold", "grade_sell", "grade_strong_sell", "grade_consensus", "source",
+            )
+            return [dict(zip(keys, r, strict=True)) for r in reversed(rows)]
+        except Exception as exc:
+            logger.warning("HistoricalStore.get_analyst_grade_history(%s) failed: %s", sym, exc)
+            return []
+
+    def analyst_symbols_with_grade_counts(self) -> List[str]:
+        """Symbols with at least one archived row carrying all five grade
+        counts (the report's default universe on the daemon side). ``[]`` when
+        the columns are absent or on ANY failure (CONSTRAINT #6)."""
+        try:
+            from db_config import session_scope, get_dbapi_connection
+
+            with self._lock:
+                with session_scope(self.Session) as session:
+                    raw_conn = session.connection().connection
+                    conn = get_dbapi_connection(raw_conn)
+                    if not self._analyst_grade_columns_present(conn):
+                        return []
+                    rows = conn.execute(
+                        "SELECT DISTINCT symbol FROM analyst_history "
+                        "WHERE grade_strong_buy IS NOT NULL AND grade_buy IS NOT NULL "
+                        "AND grade_hold IS NOT NULL AND grade_sell IS NOT NULL "
+                        "AND grade_strong_sell IS NOT NULL"
+                    ).fetchall()
+            return sorted(r[0] for r in rows if r[0])
+        except Exception as exc:
+            logger.warning("HistoricalStore.analyst_symbols_with_grade_counts failed: %s", exc)
+            return []
 
     def get_analyst_snapshot(
         self, symbol: str, *, as_of: Optional[str] = None
@@ -3476,6 +3975,48 @@ class HistoricalStore:
                         }
         return out
 
+    def latest_fetch_earnings_dates(
+        self, symbol: str, on_or_after: str
+    ) -> Optional[Dict[str, Any]]:
+        """Event dates from *symbol*'s most recent earnings fetch (strict).
+
+        ``{"fetched_at": <MAX(fetched_at)>, "dates": [event_date >= on_or_after,
+        ascending]}``, reading only the rows that latest fetch wrote (every row
+        of one ``upsert_earnings_events`` call shares its ``fetched_at``), so a
+        date FMP has since moved -- an older row it no longer lists -- is not
+        read as still scheduled. The ``1900-01-01`` "fetched, none listed"
+        sentinel counts as a fetch with no dates. ``None`` when the symbol has
+        no rows at all ("never checked").
+
+        Used by ``signals/news_catalyst.py::fetch_next_earnings_any`` (FMP PR 3)
+        so the news catalyst reads the earnings calendar the pipeline's
+        earnings feed already stores instead of downloading it again. A DB
+        error RAISES (the caller falls back to the network).
+        """
+        sym = (symbol or "").strip().upper()
+        if not sym:
+            return None
+        from db_config import session_scope, get_dbapi_connection
+
+        with self._lock:
+            with session_scope(self.Session) as session:
+                raw_conn = session.connection().connection
+                conn = get_dbapi_connection(raw_conn)
+                row = conn.execute(
+                    "SELECT MAX(fetched_at) FROM earnings_events WHERE symbol = ?",
+                    (sym,),
+                ).fetchone()
+                fetched_at = row[0] if row else None
+                if fetched_at is None:
+                    return None
+                dates = conn.execute(
+                    "SELECT event_date FROM earnings_events "
+                    "WHERE symbol = ? AND fetched_at = ? AND event_date != '1900-01-01' "
+                    "AND event_date >= ? ORDER BY event_date ASC",
+                    (sym, fetched_at, str(on_or_after)),
+                ).fetchall()
+        return {"fetched_at": str(fetched_at), "dates": [str(d[0]) for d in dates]}
+
     def mark_earnings_fetched(self, symbol: str) -> None:
         """Record that *symbol* was fetched but FMP returned no earnings data.
 
@@ -3506,63 +4047,115 @@ class HistoricalStore:
         Keys per dict: ``symbol``, ``year``, ``quarter``, plus any of
         ``acquired_transactions``, ``disposed_transactions``,
         ``acquired_disposed_ratio``, ``total_acquired``, ``total_disposed``,
-        ``total_purchases``, ``total_sales``, ``source``. A row without a
-        resolvable ``(symbol, year, quarter)`` is skipped, not defaulted.
+        ``total_purchases``, ``total_sales``, ``cik``, ``source``. A row
+        without a resolvable ``(symbol, year, quarter)`` is skipped, not
+        defaulted.
 
-        ``INSERT OR REPLACE`` is the right semantic here specifically BECAUSE a
-        quarter's aggregate keeps changing as late Form 4s land — the newest
-        read of a quarter supersedes the older one. That is also exactly why
-        consumers must apply the minimum-lag filter (see the DDL comment)
-        rather than reading the most recent quarter.
+        ``acquired_disposed_ratio`` is stored NULL whenever
+        ``disposed_transactions`` is not > 0: the vendor's ``0.0`` there means
+        "undefined", not "no buying" (CONSTRAINT #4).
+
+        ``INSERT OR REPLACE`` is the right semantic for the CURRENT row
+        specifically BECAUSE a quarter's aggregate keeps changing as late
+        Form 4s land. But a replace leaves no trace, so every row that is new
+        or differs from the stored one also appends a row to the append-only
+        ``insider_stats_versions`` table (our UTC ``observed_at``), in the
+        same transaction. Consumers still apply the minimum-lag filter (see
+        the DDL comment) rather than reading the most recent quarter.
 
         Returns rows written, or 0 on ANY failure (CONSTRAINT #6).
         """
         if not rows:
             return 0
         try:
+            from datetime import date as _date
+
             now_ts = self._now_utc_iso()
-            prepared: List[tuple] = []
+            today = _date.today()
+            junk_skipped = 0
+            prepared: List[Dict[str, Any]] = []
             for row in rows:
                 sym = str(row.get("symbol") or "").strip().upper()
                 year = _int_or_none(row.get("year"))
                 quarter = _int_or_none(row.get("quarter"))
                 if not sym or year is None or quarter is None:
                     continue
-                prepared.append(
-                    (
-                        sym,
-                        year,
-                        quarter,
-                        _int_or_none(row.get("acquired_transactions")),
-                        _int_or_none(row.get("disposed_transactions")),
-                        self._nan_to_null(row.get("acquired_disposed_ratio")),
-                        self._nan_to_null(row.get("total_acquired")),
-                        self._nan_to_null(row.get("total_disposed")),
-                        _int_or_none(row.get("total_purchases")),
-                        _int_or_none(row.get("total_sales")),
-                        str(row["source"]) if row.get("source") else None,
-                        now_ts,
-                    )
+                if _insider_junk_reason(year, quarter, today) is not None:
+                    junk_skipped += 1
+                    continue
+                disposed_tx = _int_or_none(row.get("disposed_transactions"))
+                cik = str(row.get("cik") or "").strip() or None
+                prepared.append({
+                    "symbol": sym,
+                    "year": year,
+                    "quarter": quarter,
+                    "acquired_transactions": _int_or_none(row.get("acquired_transactions")),
+                    "disposed_transactions": disposed_tx,
+                    "acquired_disposed_ratio": _insider_ratio_or_none(
+                        self._nan_to_null(row.get("acquired_disposed_ratio")), disposed_tx,
+                    ),
+                    "total_acquired": self._nan_to_null(row.get("total_acquired")),
+                    "total_disposed": self._nan_to_null(row.get("total_disposed")),
+                    "total_purchases": _int_or_none(row.get("total_purchases")),
+                    "total_sales": _int_or_none(row.get("total_sales")),
+                    "source": str(row["source"]) if row.get("source") else None,
+                    "cik": cik,
+                })
+            if junk_skipped:
+                logger.debug(
+                    "HistoricalStore: skipped %d junk insider_stats row(s) "
+                    "(year < 1990, quarter outside 1-4, or a quarter starting "
+                    "after today); never stored.", junk_skipped,
                 )
             if not prepared:
                 return 0
 
             from db_config import session_scope, get_dbapi_connection
+            value_cols = ", ".join(_INSIDER_VALUE_COLS)
+            n_vals = len(_INSIDER_VALUE_COLS)
             with self._lock:
                 with session_scope(self.Session) as session:
                     raw_conn = session.connection().connection
                     conn = get_dbapi_connection(raw_conn)
-                    conn.executemany(
-                        """
-                        INSERT OR REPLACE INTO insider_stats
-                            (symbol, year, quarter, acquired_transactions,
-                             disposed_transactions, acquired_disposed_ratio,
-                             total_acquired, total_disposed, total_purchases,
-                             total_sales, source, fetched_at)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        """,
-                        prepared,
-                    )
+                    if not getattr(conn, "in_transaction", False):
+                        # Take the write lock before the first SELECT so the
+                        # compare-then-write below cannot interleave with
+                        # another writer.
+                        conn.execute("BEGIN IMMEDIATE")
+                    for new in prepared:
+                        key = (new["symbol"], new["year"], new["quarter"])
+                        old = conn.execute(
+                            f"SELECT {value_cols}, cik, source, fetched_at "  # nosec B608
+                            "FROM insider_stats WHERE symbol = ? AND year = ? AND quarter = ?",
+                            key,
+                        ).fetchone()
+                        has_real_old = (
+                            old is not None and old[n_vals + 1] != _INSIDER_SENTINEL_SOURCE
+                        )
+                        kind = self._insider_change_kind(new, old, has_real_old)
+                        if kind is not None:
+                            if kind == "restated":
+                                self._insider_log_baseline(conn, key, old, now_ts)
+                            self._insider_insert_version(conn, new, kind, now_ts)
+                        old_cik = old[n_vals] if has_real_old else None
+                        conn.execute(
+                            """
+                            INSERT OR REPLACE INTO insider_stats
+                                (symbol, year, quarter, acquired_transactions,
+                                 disposed_transactions, acquired_disposed_ratio,
+                                 total_acquired, total_disposed, total_purchases,
+                                 total_sales, source, fetched_at, cik)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (
+                                new["symbol"], new["year"], new["quarter"],
+                                new["acquired_transactions"], new["disposed_transactions"],
+                                new["acquired_disposed_ratio"], new["total_acquired"],
+                                new["total_disposed"], new["total_purchases"],
+                                new["total_sales"], new["source"], now_ts,
+                                new["cik"] or old_cik,
+                            ),
+                        )
             logger.debug("HistoricalStore: upserted %d insider_stats rows.", len(prepared))
             return len(prepared)
         except Exception as exc:
@@ -3570,16 +4163,124 @@ class HistoricalStore:
             self._safe_rollback()
             return 0
 
+    @staticmethod
+    def _insider_same(a: Any, b: Any) -> bool:
+        if a is None or b is None:
+            return a is None and b is None
+        try:
+            fa, fb = float(a), float(b)
+        except (TypeError, ValueError):
+            return a == b
+        return abs(fa - fb) <= 1e-9 * max(1.0, abs(fa), abs(fb))
+
+    def _insider_change_kind(
+        self, new: Dict[str, Any], old: Optional[tuple], has_real_old: bool,
+    ) -> Optional[str]:
+        """``'new'`` / ``'restated'`` / ``None`` (unchanged) for one fetched row.
+
+        The ratio is DERIVED from the transaction counts, so it is not compared:
+        rows stored before the ratio fixes carry a vendor 0.0 or a share-based
+        ratio that would otherwise read as a false restatement against the
+        transaction-count ratio. A restated ratio always shows in the counts.
+        ``cik`` filling in from NULL is not a restatement either.
+        """
+        if not has_real_old or old is None:
+            return "new"
+        n = len(_INSIDER_VALUE_COLS)
+        old_vals = dict(zip(_INSIDER_VALUE_COLS, old[:n]))
+        for col in _INSIDER_VALUE_COLS:
+            if col == "acquired_disposed_ratio":
+                continue
+            if not self._insider_same(new[col], old_vals[col]):
+                return "restated"
+        old_cik = old[n]
+        if old_cik is not None and new["cik"] is not None and old_cik != new["cik"]:
+            return "restated"
+        return None
+
+    @staticmethod
+    def _insider_insert_version(
+        conn: Any, new: Dict[str, Any], kind: str, observed_at: str,
+    ) -> None:
+        conn.execute(
+            """
+            INSERT INTO insider_stats_versions
+                (symbol, year, quarter, change_kind, acquired_transactions,
+                 disposed_transactions, acquired_disposed_ratio, total_acquired,
+                 total_disposed, total_purchases, total_sales, cik, source,
+                 observed_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                new["symbol"], new["year"], new["quarter"], kind,
+                new["acquired_transactions"], new["disposed_transactions"],
+                new["acquired_disposed_ratio"], new["total_acquired"],
+                new["total_disposed"], new["total_purchases"], new["total_sales"],
+                new["cik"], new["source"], observed_at,
+            ),
+        )
+
+    @staticmethod
+    def _insider_log_baseline(
+        conn: Any, key: tuple, old: tuple, observed_at: str,
+    ) -> None:
+        """Capture a stored row that predates the version table, once, so the
+        first restatement of it keeps the value it replaced."""
+        exists = conn.execute(
+            "SELECT 1 FROM insider_stats_versions "
+            "WHERE symbol = ? AND year = ? AND quarter = ? LIMIT 1",
+            key,
+        ).fetchone()
+        if exists:
+            return
+        n = len(_INSIDER_VALUE_COLS)
+        vals = dict(zip(_INSIDER_VALUE_COLS, old[:n]))
+        vals["acquired_disposed_ratio"] = _insider_ratio_or_none(
+            vals["acquired_disposed_ratio"], vals["disposed_transactions"],
+        )
+        base = {"symbol": key[0], "year": key[1], "quarter": key[2],
+                "cik": old[n], "source": old[n + 1], **vals}
+        HistoricalStore._insider_insert_version(
+            conn, base, "baseline", str(old[n + 2] or observed_at),
+        )
+
     def get_insider_stats(
-        self, symbol: str, *, limit: Optional[int] = None
+        self,
+        symbol: str,
+        *,
+        limit: Optional[int] = None,
+        real_only: bool = True,
+        min_lag_days: Optional[int] = None,
+        as_of: Optional[Any] = None,
     ) -> List[Dict[str, Any]]:
         """Return *symbol*'s stored quarterly insider aggregates, newest first.
 
-        Deliberately does NOT apply the minimum-lag filter itself — that is a
-        consumer-side judgment call driven by ``settings.FMP_INSIDER_MIN_LAG_DAYS``
-        (see the DDL comment), and a storage helper that silently dropped rows
-        would make the archive un-auditable. Read what is stored; filter in the
-        feed module.
+        ``real_only`` (default True) returns real vendor rows only:
+        ``source = 'fmp'``, quarter 1-4, year >= 1990, and a quarter that has
+        not ended after ``as_of`` (default today). That excludes the year-0
+        ``fmp-no-data`` cadence sentinels, year-0/year-24 vendor junk and
+        future-dated rows, so ``limit=1`` is the newest REAL quarter, never a
+        junk row that sorts first. ``real_only=False`` is the raw archive read
+        (everything stored, for audits).
+
+        Semantics of "future": the READ returns COMPLETED quarters only (a
+        quarter still in progress, still accruing Form 4s, is withheld, as the
+        minimum-lag rule would withhold it anyway), while the junk rule used by
+        ``upsert_insider_stats`` and ``prune_insider_junk`` only rejects quarters
+        that START after today. An in-progress quarter is stored and kept, just
+        not returned until it ends.
+
+        ``min_lag_days`` (default None = no lag) additionally drops quarters
+        that ended fewer than that many days before ``as_of``. It is optional
+        because the lag is a consumer-side judgment call
+        (``settings.FMP_INSIDER_MIN_LAG_DAYS``, see the DDL comment); callers
+        that feed a score or a flag should pass it. ``limit`` applies AFTER
+        every filter, so ``limit=1, min_lag_days=45`` is the latest usable
+        quarter.
+
+        ``acquired_disposed_ratio`` reads back NULL whenever
+        ``disposed_transactions`` is not > 0 (rows stored before the vendor-0.0
+        fix included).
 
         ``[]`` on an empty table OR any read failure (CONSTRAINT #6).
         """
@@ -3587,13 +4288,18 @@ class HistoricalStore:
         if not sym:
             return []
         try:
+            from datetime import date as _date
+
             from db_config import session_scope, get_dbapi_connection
 
+            today = as_of if as_of is not None else _date.today()
+            where = "symbol = ?"
             params: List[Any] = [sym]
-            limit_clause = ""
-            if limit is not None:
-                limit_clause = " LIMIT ?"
-                params.append(int(limit))
+            if real_only:
+                where += (
+                    " AND source = 'fmp' AND quarter BETWEEN 1 AND 4 AND year >= ?"
+                )
+                params.append(_INSIDER_MIN_PLAUSIBLE_YEAR)
 
             with self._lock:
                 with session_scope(self.Session) as session:
@@ -3602,32 +4308,145 @@ class HistoricalStore:
                     db_rows = conn.execute(
                         "SELECT symbol, year, quarter, acquired_transactions, "
                         "disposed_transactions, acquired_disposed_ratio, total_acquired, "
-                        "total_disposed, total_purchases, total_sales, source, fetched_at "
-                        "FROM insider_stats WHERE symbol = ? "
-                        f"ORDER BY year DESC, quarter DESC{limit_clause}",  # nosec B608
+                        "total_disposed, total_purchases, total_sales, source, fetched_at, "
+                        f"cik FROM insider_stats WHERE {where} "  # nosec B608
+                        "ORDER BY year DESC, quarter DESC",
                         tuple(params),
                     ).fetchall()
 
-            return [
-                {
+            out: List[Dict[str, Any]] = []
+            for r in db_rows:
+                if real_only or min_lag_days is not None:
+                    q_end = _insider_quarter_end(r[1], r[2])
+                    if q_end is None:
+                        continue
+                    if real_only and q_end > today:
+                        continue
+                    if min_lag_days is not None and (today - q_end).days < int(min_lag_days):
+                        continue
+                out.append({
                     "symbol": r[0],
                     "year": r[1],
                     "quarter": r[2],
                     "acquired_transactions": r[3],
                     "disposed_transactions": r[4],
-                    "acquired_disposed_ratio": r[5],
+                    "acquired_disposed_ratio": _insider_ratio_or_none(r[5], r[4]),
                     "total_acquired": r[6],
                     "total_disposed": r[7],
                     "total_purchases": r[8],
                     "total_sales": r[9],
                     "source": r[10],
                     "fetched_at": r[11],
-                }
-                for r in db_rows
-            ]
+                    "cik": r[12],
+                })
+                if limit is not None and len(out) >= int(limit):
+                    break
+            return out
         except Exception as exc:
             logger.warning("HistoricalStore.get_insider_stats(%s) failed: %s", sym, exc)
             return []
+
+    def prune_insider_junk(
+        self, *, dry_run: bool = True, as_of: Optional[Any] = None,
+    ) -> Dict[str, Any]:
+        """One-time cleanup of vendor junk in ``insider_stats``.
+
+        Junk = a non-sentinel row whose year is < 1990 (year 0, year 24), whose
+        quarter is not 1-4, or whose quarter STARTS after ``as_of`` (dated
+        2027-2031 by a mistyped transaction date). A quarter that has started
+        but not ended is real and is kept (the default READ withholds it until
+        it has ended, see ``get_insider_stats``). The reader already excludes
+        the junk; this only tidies the table. ``upsert_insider_stats`` no longer
+        stores such rows, so the cleanup stays done.
+
+        NEVER touches the ``(symbol, 0, 0, 'fmp-no-data')`` sentinels: those are
+        how ``mark_insider_fetched`` tells the cadence gate "fetched, FMP has
+        nothing". If a deleted junk row held a symbol's freshest ``fetched_at``
+        the symbol's sentinel is re-stamped with it, so pruning never makes a
+        symbol look due early. Also NULLs the stored ratio where
+        ``disposed_transactions = 0`` (the vendor's undefined 0.0). The version
+        table is never modified. Idempotent: a second run finds nothing.
+
+        ``dry_run=True`` (the default) changes nothing and returns the report.
+        Never raises: a failure returns ``{"error": ...}``.
+        """
+        try:
+            from datetime import date as _date
+
+            from db_config import session_scope, get_dbapi_connection
+
+            today = as_of if as_of is not None else _date.today()
+            report: Dict[str, Any] = {
+                "dry_run": bool(dry_run), "scanned": 0, "junk_rows": 0,
+                "by_reason": {}, "symbols_affected": 0,
+                "sentinels_kept": 0, "cadence_restamped": 0,
+                "undefined_ratio_rows_nulled": 0, "examples": [],
+            }
+            with self._lock:
+                with session_scope(self.Session) as session:
+                    raw_conn = session.connection().connection
+                    conn = get_dbapi_connection(raw_conn)
+                    all_rows = conn.execute(
+                        "SELECT symbol, year, quarter, source, fetched_at, "
+                        "acquired_disposed_ratio, disposed_transactions "
+                        "FROM insider_stats"
+                    ).fetchall()
+                    report["scanned"] = len(all_rows)
+
+                    junk: List[tuple] = []
+                    kept_max: Dict[str, str] = {}
+                    undefined: List[tuple] = []
+                    for sym, year, quarter, source, fetched_at, ratio, disp_tx in all_rows:
+                        if year == 0 and quarter == 0 and source == _INSIDER_SENTINEL_SOURCE:
+                            report["sentinels_kept"] += 1
+                            kept_max[sym] = max(kept_max.get(sym, ""), fetched_at or "")
+                            continue
+                        reason = _insider_junk_reason(year, quarter, today)
+                        if reason:
+                            junk.append((sym, year, quarter, reason, fetched_at))
+                            continue
+                        kept_max[sym] = max(kept_max.get(sym, ""), fetched_at or "")
+                        if ratio is not None and disp_tx == 0:
+                            undefined.append((sym, year, quarter))
+
+                    deleted_max: Dict[str, str] = {}
+                    for sym, year, quarter, reason, fetched_at in junk:
+                        report["by_reason"][reason] = report["by_reason"].get(reason, 0) + 1
+                        deleted_max[sym] = max(deleted_max.get(sym, ""), fetched_at or "")
+                        if len(report["examples"]) < 10:
+                            report["examples"].append(
+                                {"symbol": sym, "year": year, "quarter": quarter, "reason": reason}
+                            )
+                    restamp = {
+                        sym: ts for sym, ts in deleted_max.items()
+                        if ts and ts > kept_max.get(sym, "")
+                    }
+                    report["junk_rows"] = len(junk)
+                    report["symbols_affected"] = len(deleted_max)
+                    report["cadence_restamped"] = len(restamp)
+                    report["undefined_ratio_rows_nulled"] = len(undefined)
+
+                    if not dry_run:
+                        conn.executemany(
+                            "DELETE FROM insider_stats WHERE symbol = ? AND year = ? AND quarter = ?",
+                            [(j[0], j[1], j[2]) for j in junk],
+                        )
+                        conn.executemany(
+                            "INSERT OR REPLACE INTO insider_stats "
+                            "(symbol, year, quarter, fetched_at, source) "
+                            "VALUES (?, 0, 0, ?, ?)",
+                            [(sym, ts, _INSIDER_SENTINEL_SOURCE) for sym, ts in restamp.items()],
+                        )
+                        conn.executemany(
+                            "UPDATE insider_stats SET acquired_disposed_ratio = NULL "
+                            "WHERE symbol = ? AND year = ? AND quarter = ?",
+                            undefined,
+                        )
+            return report
+        except Exception as exc:
+            logger.warning("HistoricalStore.prune_insider_junk failed: %s", exc)
+            self._safe_rollback()
+            return {"error": str(exc)}
 
     def latest_insider_fetched_at(self, symbol: str) -> Optional[str]:
         """Most recent ``fetched_at`` across *symbol*'s insider rows.
@@ -4726,7 +5545,7 @@ class HistoricalStore:
                 # store keeps serving the DB: no network call from an API
                 # handler just to refresh an intraday bar.
                 if self._readonly or not self._last_bar_needs_refresh(
-                    symbol, max_date, today
+                    symbol, max_date, today, now_et=now_et
                 ):
                     logger.debug(
                         "HistoricalStore: skipping incremental top-up for %s. "
@@ -4754,44 +5573,30 @@ class HistoricalStore:
         # A readonly instance can never persist a top-up -- self._upsert_bars
         # below would always raise OperationalError ("attempt to write a
         # readonly database"), caught only by get_bars()'s own outer
-        # try/except, which then falls back to ANOTHER, WIDER live fetch
-        # (lookback_days, not fetch_days) to actually satisfy the caller. So
-        # skip straight to that same wider fetch: identical data returned to
-        # every readonly caller (pilots/rolling_beta.py,
-        # gui/panels/sentiment_dynamics.py, api/metrics_api.py,
-        # api/data_api.py, api/pilots_api.py's attribution helper), just
-        # without wasting a fetch_days-wide round-trip on a write that was
-        # never going to succeed, or logging a WARNING for an outcome this
-        # is not actually surprising. This does NOT change the documented,
-        # intentional fact that get_bars() defeats its own cache for a
-        # readonly store with a stale cache -- a caller that wants real
-        # caching still needs a write-mode store (see
-        # evaluation_engine.py's recommendation_tracking_report); see
-        # tests/test_historical_store.py's "NOT-a-safe-hardening-target"
-        # comment. The live frame is trimmed to the same calendar window
-        # _read_from_db serves (providers read lookback_days as a BAR count).
+        # try/except, which then fell back to ANOTHER, WIDER live fetch of the
+        # whole window. So the readonly path never attempts the write. Since
+        # FMP PR 4 it fetches only the same top-up window the write path
+        # would (fetch_days bars) and serves the stored rows plus that tail,
+        # cached per symbol for 55 minutes while the DB's last bar is
+        # unchanged (_serve_readonly_with_tail), for every readonly caller
+        # (pilots/rolling_beta.py, api/metrics_api.py, api/data_api.py,
+        # api/pilots_api.py's attribution helper, pilots/simulation.py,
+        # pilots/calibration.py, pipeline/advisory_inputs.py). A tail that
+        # cannot be spliced (drift, substitute, non-primary) and a symbol with
+        # no stored rows still get one whole-window fetch, asked as a BAR
+        # count (_bar_count_for_calendar_window) and trimmed to the calendar
+        # window _read_from_db serves.
         if self._readonly:
             if provider is not None:
                 logger.debug(
                     "HistoricalStore.get_bars(%s): readonly store, cache "
                     "needs a top-up it can't persist -- skipping the write "
-                    "attempt, live-fetching directly.",
+                    "attempt, serving stored rows plus the missing tail.",
                     symbol,
                 )
-                live = _trim_to_lookback(
-                    self._live_fetch(symbol, lookback_days, provider), lookback_days
-                )
-                if not live.empty:
-                    return self._mark_if_behind(
-                        live, symbol, now_et, behind=topup_due,
-                        reason="the bars provider returned no bar for the missing session(s)",
-                    )
-                # The live fetch failed: serve the stored rows (marked stale
-                # under the same rule as a write-mode store) rather than an
-                # empty frame while the store holds the symbol's history.
-                return self._serve_db_bars(
-                    symbol, lookback_days, now_et,
-                    behind=topup_due, reason="the bars provider failed or returned no bars",
+                return self._serve_readonly_with_tail(
+                    symbol, lookback_days, provider, now_et,
+                    max_date=max_date, fetch_days=fetch_days, topup_due=topup_due,
                 )
             return self._serve_db_bars(
                 symbol, lookback_days, now_et,
@@ -4804,6 +5609,22 @@ class HistoricalStore:
                 behind=topup_due, reason="no bars provider available",
             )
 
+        # A fallback frame served (never stored) for this window within the
+        # last _FALLBACK_FRAME_CACHE_TTL_SECONDS is served again with no
+        # network: during an FMP outage each symbol costs one fallback window
+        # per hourly cycle, not one per call.
+        cached = _fallback_frame_cache_get(symbol, lookback_days)
+        if cached is not None:
+            logger.debug(
+                "HistoricalStore: %s served from the unstored fallback-frame "
+                "cache (source=%s); no provider call.",
+                symbol, _attrs_source(cached),
+            )
+            return self._mark_if_behind(
+                cached, symbol, now_et, behind=True,
+                reason="the cached fallback bars frame is missing completed session(s)",
+            )
+
         # One-time deep scale check (write mode only; the readonly path
         # returned above). A fetch is happening anyway, so for a symbol whose
         # stored history has never been compared as a whole with the vendor's
@@ -4811,7 +5632,11 @@ class HistoricalStore:
         # splice stored before the drift check existed sits deep in history
         # where the short top-up window never looks. Already-checked symbols
         # keep the short window (no extra cost).
-        deep_check = max_date is not None and not self._scale_checked(symbol)
+        deep_check = (
+            max_date is not None
+            and not self._scale_checked(symbol)
+            and not _deep_check_deferred(symbol, now_et)
+        )
         if deep_check:
             fetch_days = self._scale_check_bars(symbol, today, backfill_bars)
             logger.info(
@@ -4831,8 +5656,24 @@ class HistoricalStore:
             # fresher fallback frame whole. Serve it for this call, never
             # store it, and skip the drift / deep scale checks (they compare
             # against FMP-scale rows and would "repair" them onto the
-            # fallback's scale). No scale-check row is recorded.
+            # fallback's scale). No scale-check row is recorded -- nothing was
+            # compared with real primary data, so it is not marked passed --
+            # but the deep fetch is not repeated every top-up while the
+            # primary stays frozen: deferred to the next ET day.
+            if deep_check:
+                _defer_deep_check(symbol, now_et)
             return self._serve_substituted_bars(
+                symbol, raw_df, fetch_days, lookback_days, provider, now_et,
+                topup_due=topup_due,
+            )
+        if _is_unstorable_fallback(raw_df):
+            # The chain moved past the primary (FMP) for a reason that does
+            # not mean "FMP has no data for this symbol" (an outage, an error):
+            # the frame is on another vendor's adjustment scale. Same handling
+            # as a substitute: served whole, never stored, no drift repair, no
+            # scale-check record. Checked before the drift check, so a
+            # refused write never reaches get_bars' "DB path failed" fallback.
+            return self._serve_unstored_fallback(
                 symbol, raw_df, fetch_days, lookback_days, provider, now_et,
                 topup_due=topup_due,
             )
@@ -4933,6 +5774,103 @@ class HistoricalStore:
             reason="the bars provider returned no bar for the missing session(s)",
         )
 
+    def _merge_tail(self, symbol: str, lookback_days: int, tail: pd.DataFrame) -> pd.DataFrame:
+        """The stored window plus *tail* (rows a readonly store fetched but
+        cannot persist): the tail's rows win on any date both hold, exactly
+        as a write-mode upsert would leave the table. Trimmed to the window."""
+        db = self._read_from_db(symbol, lookback_days)
+        if tail is None or tail.empty:
+            return db
+        t = tail.copy()
+        t.index = pd.DatetimeIndex(t.index)
+        t = t[[c for c in _DF_COLUMNS if c in t.columns]]
+        if db.empty:
+            out = t
+        else:
+            keep = db[~db.index.normalize().isin(t.index.normalize())]
+            out = pd.concat([keep, t]).sort_index()
+        out.attrs = {}
+        return _trim_to_lookback(out, lookback_days)
+
+    def _serve_readonly_with_tail(
+        self,
+        symbol: str,
+        lookback_days: int,
+        provider,
+        now_et: datetime,
+        *,
+        max_date: Optional[pd.Timestamp],
+        fetch_days: int,
+        topup_due: bool,
+    ) -> pd.DataFrame:
+        """A readonly store that is behind (FMP PR 4): serve the stored rows
+        plus at most the missing tail, never the whole window again.
+
+        * A fresh per-symbol entry (``_READONLY_TAIL_CACHE``, 55 min, only
+          while the DB's last bar is unchanged: a daemon top-up invalidates
+          it) is served with no provider call, for any window.
+        * With history stored, only the top-up window (*fetch_days* bars, the
+          same request the write path makes) is fetched. It is merged onto the
+          stored rows when it is a primary-source frame that agrees with the
+          stored closes (the same ``_adjustment_drift`` check, a read).
+        * A drifted, substituted or non-primary tail is never spliced onto
+          stored rows: the whole window is fetched (with the right BAR count,
+          ``_bar_count_for_calendar_window``) and served alone, as before; so
+          is a symbol with no stored rows. That frame is cached too.
+        * A failed fetch serves the stored rows under the stale rule.
+        """
+        cached = _readonly_cache_get(symbol, lookback_days, max_date)
+        if cached is not None:
+            kind, frame = cached
+            served = (
+                self._merge_tail(symbol, lookback_days, frame) if kind == "tail"
+                else _trim_to_lookback(frame, lookback_days)
+            )
+            if not served.empty:
+                return self._mark_if_behind(
+                    served, symbol, now_et, behind=topup_due,
+                    reason="the bars provider returned no bar for the missing session(s)",
+                )
+        if max_date is not None:
+            tail = self._live_fetch(symbol, fetch_days, provider)
+            if tail.empty:
+                return self._serve_db_bars(
+                    symbol, lookback_days, now_et,
+                    behind=topup_due, reason="the bars provider failed or returned no bars",
+                )
+            if (
+                not _is_substituted(tail) and not _is_unstorable_fallback(tail)
+                and self._adjustment_drift(symbol, tail) is None
+            ):
+                _readonly_cache_put(symbol, max_date, "tail", tail, None)
+                return self._mark_if_behind(
+                    self._merge_tail(symbol, lookback_days, tail), symbol, now_et,
+                    behind=topup_due,
+                    reason="the bars provider returned no bar for the missing session(s)",
+                )
+            logger.info(
+                "HistoricalStore: readonly top-up for %s is not spliceable onto the "
+                "stored rows (drift, substitute or non-primary source); fetching the "
+                "whole window instead.", symbol,
+            )
+        live = _trim_to_lookback(
+            self._live_fetch(symbol, _bar_count_for_calendar_window(lookback_days), provider),
+            lookback_days,
+        )
+        if not live.empty:
+            _readonly_cache_put(symbol, max_date, "whole", live, _bars_lookback_cutoff(lookback_days))
+            return self._mark_if_behind(
+                live, symbol, now_et, behind=topup_due,
+                reason="the bars provider returned no bar for the missing session(s)",
+            )
+        # The live fetch failed: serve the stored rows (marked stale under the
+        # same rule as a write-mode store) rather than an empty frame while
+        # the store holds the symbol's history.
+        return self._serve_db_bars(
+            symbol, lookback_days, now_et,
+            behind=topup_due, reason="the bars provider failed or returned no bars",
+        )
+
     def _mark_if_partial(
         self, df: pd.DataFrame, symbol: str, now_et: datetime
     ) -> pd.DataFrame:
@@ -4978,6 +5916,40 @@ class HistoricalStore:
             logger.debug("_mark_if_partial(%s) failed: %s", symbol, exc)
         return df
 
+    def _fallback_window(
+        self, symbol: str, raw_df: pd.DataFrame, fetch_days: int, lookback_days: int, provider,
+    ) -> pd.DataFrame:
+        """The caller's whole window from ONE vendor for an unstored fallback
+        frame (*raw_df* answered the store's own *fetch_days*-bar request).
+
+        * *raw_df* already covers the window: it is used as is.
+        * FMP PR 4: a frame kept from an earlier cycle (up to
+          ``_FALLBACK_FRAME_REUSE_SECONDS``) for this symbol, from the same
+          vendor and agreeing with *raw_df* on their common dates, gets
+          *raw_df* spliced on (:func:`_splice_same_vendor_tail`): only the
+          missing tail was requested.
+        * Otherwise the whole window is re-requested, with the right BAR
+          count (``_bar_count_for_calendar_window``).
+        Trimmed to the calendar window."""
+        if int(fetch_days) >= int(lookback_days):
+            frame = raw_df
+        else:
+            reusable = _fallback_frame_cache_reusable(symbol, lookback_days)
+            frame = None if reusable is None else _splice_same_vendor_tail(
+                reusable[1], raw_df, kept_stored_at=reusable[0]
+            )
+            if frame is not None:
+                logger.info(
+                    "HistoricalStore: %s fallback frame extended with this cycle's top-up "
+                    "(same vendor, closes agree); the whole window was not re-requested.",
+                    symbol,
+                )
+            else:
+                frame = self._live_fetch(
+                    symbol, _bar_count_for_calendar_window(lookback_days), provider
+                )
+        return _trim_to_lookback(frame, lookback_days)
+
     def _serve_substituted_bars(
         self,
         symbol: str,
@@ -5009,11 +5981,7 @@ class HistoricalStore:
             symbol, info,
         )
         self._alert_if_primary_frozen(symbol, info, now_et)
-        if int(fetch_days) >= int(lookback_days):
-            frame = raw_df
-        else:
-            frame = self._live_fetch(symbol, lookback_days, provider)
-        frame = _trim_to_lookback(frame, lookback_days)
+        frame = self._fallback_window(symbol, raw_df, fetch_days, lookback_days, provider)
         if frame.empty or not _is_substituted(frame):
             return self._serve_db_bars(
                 symbol, lookback_days, now_et,
@@ -5023,9 +5991,56 @@ class HistoricalStore:
                     "substitute frame could not be re-fetched for the full window"
                 ),
             )
+        _fallback_frame_cache_put(symbol, lookback_days, frame)
         return self._mark_if_behind(
             frame, symbol, now_et, behind=True,
             reason="the substituted bars frame is also missing completed session(s)",
+        )
+
+    def _serve_unstored_fallback(
+        self,
+        symbol: str,
+        raw_df: pd.DataFrame,
+        fetch_days: int,
+        lookback_days: int,
+        provider,
+        now_et: datetime,
+        *,
+        topup_due: bool,
+    ) -> pd.DataFrame:
+        """Serve a non-primary frame (``_is_unstorable_fallback``) WITHOUT
+        writing it, exactly like :meth:`_serve_substituted_bars`.
+
+        When the store's own request (``fetch_days`` bars) was smaller than
+        the caller's window, the window is re-requested once, so the caller
+        gets one vendor's whole window, never a fallback tail on top of
+        stored FMP rows. The served frame is cached for
+        ``_FALLBACK_FRAME_CACHE_TTL_SECONDS``. When the re-request fails or
+        comes back as a frame the store may keep, the stored rows are served
+        under the normal stale rule (the next call tops up as usual).
+        """
+        attrs = getattr(raw_df, "attrs", None) or {}
+        logger.info(
+            "HistoricalStore: %s bars were served by %s, not the primary %s "
+            "(primary skipped: %s); serving them for this call only, NOT "
+            "writing them to price_bars.",
+            symbol, _attrs_source(raw_df) or "an unknown backend",
+            attrs.get(BARS_PRIMARY_ATTR), attrs.get(PRIMARY_SKIP_ATTR) or "unknown",
+        )
+        frame = self._fallback_window(symbol, raw_df, fetch_days, lookback_days, provider)
+        if frame.empty or not _is_unstorable_fallback(frame):
+            return self._serve_db_bars(
+                symbol, lookback_days, now_et,
+                behind=topup_due,
+                reason=(
+                    "the primary bars vendor was skipped and the fallback frame "
+                    "could not be re-fetched for the full window"
+                ),
+            )
+        _fallback_frame_cache_put(symbol, lookback_days, frame)
+        return self._mark_if_behind(
+            frame, symbol, now_et, behind=True,
+            reason="the fallback bars frame is also missing completed session(s)",
         )
 
     def _alert_if_primary_frozen(self, symbol: str, info: Any, now_et: datetime) -> Optional[int]:
@@ -5148,11 +6163,24 @@ class HistoricalStore:
         return self._mark_if_behind(df, symbol, now_et, behind=True, reason=reason)
 
     def _last_bar_needs_refresh(
-        self, symbol: str, max_date: pd.Timestamp, today: pd.Timestamp
+        self,
+        symbol: str,
+        max_date: pd.Timestamp,
+        today: pd.Timestamp,
+        now_et: Optional[datetime] = None,
     ) -> bool:
         """True when the last stored bar (dated *max_date*, an NYSE session no
         later than *today*) was still in progress when it was stored: fetched
         on its own ET date before the final cutoff (``_bar_was_final``).
+
+        Refresh window (``settings.BARS_INTRADAY_REFRESH_MINUTES``, default
+        180; 0 = refresh every call, the behaviour before 2026-12): an
+        in-progress bar stored less than that many minutes ago is served from
+        the DB, so the hourly cycles do not refetch today's partial bar for
+        every symbol every hour. It never delays the post-close refresh: once
+        *now_et* is past the bar date's final cutoff, a bar stored before the
+        cutoff is refreshed whatever its age. A stored time that cannot be
+        read, or that lies in the future, falls back to refreshing.
         Never raises -- a failed lookup means no refresh (serve the DB)."""
         if max_date > today or not _is_nyse_session(max_date):
             return False
@@ -5168,7 +6196,38 @@ class HistoricalStore:
             return False
         if row is None:
             return False
-        return not _bar_was_final(max_date, row[0])
+        if _bar_was_final(max_date, row[0]):
+            return False
+        return not self._in_progress_bar_is_recent(max_date, row[0], now_et)
+
+    @staticmethod
+    def _in_progress_bar_is_recent(
+        bar_date: pd.Timestamp, fetched_at: Any, now_et: Optional[datetime],
+    ) -> bool:
+        """True when an in-progress bar was stored less than
+        ``BARS_INTRADAY_REFRESH_MINUTES`` ago and *now_et* is still before the
+        bar date's final cutoff (see ``_last_bar_needs_refresh``). Never raises;
+        any doubt is False (refresh)."""
+        try:
+            from settings import settings
+
+            window_min = float(settings.BARS_INTRADAY_REFRESH_MINUTES)
+            if not (window_min > 0.0):
+                return False
+            now = now_et if now_et is not None else _now_et()
+            bar_day = pd.Timestamp(bar_date).date()
+            if now.date() > bar_day or (
+                now.date() == bar_day and _past_bar_final_cutoff(now)
+            ):
+                return False  # the one post-close refresh is never deferred
+            fetched = datetime.fromisoformat(str(fetched_at))
+            if fetched.tzinfo is None:
+                fetched = fetched.replace(tzinfo=timezone.utc)
+            age_min = (now - fetched).total_seconds() / 60.0
+            return 0.0 <= age_min < window_min
+        except Exception as exc:  # noqa: BLE001 - doubt means refresh
+            logger.debug("_in_progress_bar_is_recent failed: %s", exc)
+            return False
 
     def _scale_checked(self, symbol: str) -> bool:
         """True when *symbol*'s whole stored history has been deep-checked at
@@ -5324,6 +6383,15 @@ class HistoricalStore:
                 symbol, fresh.attrs.get(SUBSTITUTED_BARS_ATTR),
             )
             return False
+        if _is_unstorable_fallback(fresh):
+            logger.warning(
+                "HistoricalStore: adjustment re-backfill for %s was answered by %s, "
+                "not the primary %s (primary skipped: %s); it is never stored, so "
+                "the stored rows are kept.",
+                symbol, _attrs_source(fresh) or "an unknown backend",
+                fresh.attrs.get(BARS_PRIMARY_ATTR), fresh.attrs.get(PRIMARY_SKIP_ATTR),
+            )
+            return False
         try:
             self._replace_all_bars(symbol, fresh, source=_bars_source_label(fresh, provider))
         except Exception as exc:  # noqa: BLE001 - dead-letter: keep the old rows
@@ -5359,12 +6427,17 @@ class HistoricalStore:
             if df is None or df.empty:
                 return pd.DataFrame(columns=_DF_COLUMNS)
             source = _attrs_source(df)
-            substituted = (getattr(df, "attrs", None) or {}).get(SUBSTITUTED_BARS_ATTR)
+            in_attrs = getattr(df, "attrs", None) or {}
+            substituted = in_attrs.get(SUBSTITUTED_BARS_ATTR)
             out = self._normalize_shape(df)
             if source:
                 out.attrs[_BARS_SOURCE_ATTR] = source
             if substituted:
                 out.attrs[SUBSTITUTED_BARS_ATTR] = substituted
+            # Provenance the write gate reads (_is_unstorable_fallback).
+            for key in (BARS_PRIMARY_ATTR, PRIMARY_SKIP_ATTR):
+                if in_attrs.get(key):
+                    out.attrs[key] = in_attrs[key]
             return out
         except Exception as exc:
             logger.warning(
@@ -5391,6 +6464,17 @@ class HistoricalStore:
             raise ValueError(
                 f"refusing to store a substituted bars frame for {symbol} "
                 f"({df.attrs.get(SUBSTITUTED_BARS_ATTR)}) in price_bars"
+            )
+        # Likewise a frame the chain served from a non-primary backend for any
+        # reason but "the primary has no data for this symbol" (PR 1b). The
+        # read path never gets here with one (it serves it unstored); this is
+        # the backstop for any other caller.
+        if _is_unstorable_fallback(df):
+            raise ValueError(
+                f"refusing to store a non-primary bars frame for {symbol} "
+                f"(source={_attrs_source(df)!r}, primary="
+                f"{df.attrs.get(BARS_PRIMARY_ATTR)!r}, primary_skip="
+                f"{df.attrs.get(PRIMARY_SKIP_ATTR)!r}) in price_bars"
             )
         # fetched_at comes from the module clock seam (same instant as
         # datetime.now(timezone.utc) in production) so a test pinning
@@ -5516,6 +6600,73 @@ def _int_or_none(v) -> Optional[int]:
         return None
 
 
+def _insider_quarter_end(year: Any, quarter: Any):
+    """Last calendar day of ``(year, quarter)``, or None when it cannot exist
+    (quarter outside 1-4, year outside 1-9999)."""
+    from datetime import date as _date
+
+    y, q = _int_or_none(year), _int_or_none(quarter)
+    if y is None or q is None or not 1 <= q <= 4:
+        return None
+    month, day = {1: (3, 31), 2: (6, 30), 3: (9, 30), 4: (12, 31)}[q]
+    try:
+        return _date(y, month, day)
+    except ValueError:
+        return None
+
+
+def _insider_quarter_start(year: Any, quarter: Any):
+    """First calendar day of ``(year, quarter)``, or None when it cannot exist."""
+    from datetime import date as _date
+
+    y, q = _int_or_none(year), _int_or_none(quarter)
+    if y is None or q is None or not 1 <= q <= 4:
+        return None
+    try:
+        return _date(y, 3 * (q - 1) + 1, 1)
+    except ValueError:
+        return None
+
+
+def _insider_junk_reason(year: Any, quarter: Any, today: Any) -> Optional[str]:
+    """Why ``(year, quarter)`` can never be a real FMP quarter, else None.
+
+    Junk = year < 1990 (year 0, year 24), quarter outside 1-4, or a quarter
+    that STARTS after *today*. A quarter that has started but not ended is
+    real (an in-progress quarter FMP already reports) and is never junk; it is
+    only withheld from the default READ until it has ended
+    (``get_insider_stats``), which the minimum-lag rule would do anyway.
+    """
+    y, q = _int_or_none(year), _int_or_none(quarter)
+    if y is None or y < _INSIDER_MIN_PLAUSIBLE_YEAR:
+        return "implausible_year"
+    if q is None or not 1 <= q <= 4:
+        return "invalid_quarter"
+    start = _insider_quarter_start(y, q)
+    if start is None:
+        return "implausible_year"
+    if start > today:
+        return "future_quarter"
+    return None
+
+
+def _insider_ratio_or_none(ratio: Any, disposed_transactions: Any) -> Optional[float]:
+    """The stored acquired/disposed ratio, or None when it is undefined.
+
+    FMP writes ``0.0`` when there are no dispositions; that is "undefined", not
+    "no buying" (CONSTRAINT #4). Only a ratio with ``disposed_transactions > 0``
+    is a measurement; a missing disposed count with a non-zero ratio is kept
+    (a non-zero value cannot be the undefined-ratio 0.0).
+    """
+    value = _float_or_none(ratio)
+    if value is None:
+        return None
+    disposed = _int_or_none(disposed_transactions)
+    if disposed is None:
+        return value if value != 0.0 else None
+    return value if disposed > 0 else None
+
+
 # ── Bars: clock seam, calendar window, NYSE calendar, bar finality ──────────
 
 def _now_et() -> datetime:
@@ -5541,10 +6692,16 @@ def _bars_lookback_cutoff(lookback_days: int) -> str:
     window every ``get_bars`` path serves. ``_read_from_db`` filters on it and
     the live-fetch fallbacks trim to it (``_trim_to_lookback``), because
     providers read ``lookback_days`` as a BAR count and would otherwise return
-    ~1.45x the window. Computation unchanged from the original
-    ``_read_from_db`` cutoff."""
+    ~1.45x the window.
+
+    Counted back from the ET date of the store's clock seam (``_now_et``), the
+    date FMPProvider windows its network requests from and
+    ``_bar_count_for_calendar_window`` counts sessions to. It used to count
+    from the host's naive local date, identical on an ET host and a day later
+    than ET on a UTC host from 00:00 to 05:00 UTC, so the stored window and
+    the network window of one beta computation started a day apart there."""
     return (
-        pd.Timestamp.now(tz=None) - pd.Timedelta(days=lookback_days)
+        pd.Timestamp(_now_et().date()) - pd.Timedelta(days=lookback_days)
     ).strftime("%Y-%m-%d")
 
 
@@ -5572,6 +6729,326 @@ def _is_substituted(df) -> bool:
     """True when *df* is a substituted fallback frame (``SUBSTITUTED_BARS_ATTR``)."""
     attrs = getattr(df, "attrs", None) or {}
     return bool(isinstance(attrs, dict) and attrs.get(SUBSTITUTED_BARS_ATTR))
+
+
+def _is_unstorable_fallback(df) -> bool:
+    """True when *df* came from a backend other than its chain's primary
+    (``attrs[BARS_PRIMARY_ATTR]``) for any reason except one in
+    ``STORABLE_PRIMARY_SKIPS``: such a frame is served and never stored in
+    ``price_bars`` (PR 1b).
+
+    A frame with no ``BARS_PRIMARY_ATTR`` came from a provider with no chain
+    (a bare provider is its own primary) and is storable, as before. A frame
+    that names a primary but no matching source, or no skip reason, fails
+    closed (unstorable). Never raises.
+    """
+    try:
+        attrs = getattr(df, "attrs", None) or {}
+        if not isinstance(attrs, dict):
+            return False
+        primary = attrs.get(BARS_PRIMARY_ATTR)
+        if not primary:
+            return False
+        if _attrs_source(df) == str(primary):
+            return False
+        return attrs.get(PRIMARY_SKIP_ATTR) not in STORABLE_PRIMARY_SKIPS
+    except Exception as exc:  # noqa: BLE001 - fail closed: unstorable
+        logger.debug("_is_unstorable_fallback: unreadable attrs (%s); not storing.", exc)
+        return True
+
+
+def _fallback_cache_clock() -> float:
+    """The fallback-frame cache's clock: the bar store's own clock seam
+    (``_now_et``) as epoch seconds, so a test that pins the store's clock
+    pins the cache's too, and an entry never outlives the wall-clock TTL."""
+    return _now_et().timestamp()
+
+
+def _fallback_cache_entry_fresh(stored_at: float, now: float) -> bool:
+    """True while an entry stored at *stored_at* is younger than the TTL. An
+    entry from the future (the clock moved back) is not fresh."""
+    return 0.0 <= now - stored_at < _FALLBACK_FRAME_CACHE_TTL_SECONDS
+
+
+def _copy_bars_frame(df: pd.DataFrame) -> pd.DataFrame:
+    """A copy of *df* whose ``attrs`` are independent of the original's (a
+    caller marking the copy stale must not mark the cached frame)."""
+    out = df.copy()
+    out.attrs = copy.deepcopy(dict(df.attrs))
+    return out
+
+
+def _entry_age_ok(stored_at: float, now: float, max_age: float) -> bool:
+    """True while an entry is younger than *max_age*; never for an entry from
+    the future (the clock moved back)."""
+    return 0.0 <= now - stored_at < max_age
+
+
+def _deep_check_key(symbol: str, now_et: datetime) -> tuple:
+    return ("deep_scale_check", str(symbol).upper(), now_et.date().isoformat())
+
+
+def _deep_check_deferred(symbol: str, now_et: datetime) -> bool:
+    """True when *symbol*'s one-time deep scale check already ran today and was
+    answered by a substituted frame (the primary vendor is frozen): the check
+    compared nothing, so it stays unrecorded, but it is not re-fetched on every
+    top-up (batch review 14, br005). Keys live in ``_FROZEN_WARNED``, the
+    process-wide once-per-ET-day set. Never raises."""
+    try:
+        with _FROZEN_WARNED_LOCK:
+            return _deep_check_key(symbol, now_et) in _FROZEN_WARNED
+    except Exception:  # noqa: BLE001 - not deferred: the check runs as before
+        return False
+
+
+def _defer_deep_check(symbol: str, now_et: datetime) -> None:
+    try:
+        with _FROZEN_WARNED_LOCK:
+            _FROZEN_WARNED.add(_deep_check_key(symbol, now_et))
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _fallback_frame_cache_put(symbol: str, lookback_days: int, frame: pd.DataFrame) -> None:
+    """Remember an unstored fallback frame served for *symbol*'s trailing
+    *lookback_days* window (one entry per symbol: a wider kept frame of the
+    same vendor whose last bar is at least as recent is kept instead). Entries
+    past ``_FALLBACK_FRAME_REUSE_SECONDS`` are pruned on the way. Never raises."""
+    try:
+        now = _fallback_cache_clock()
+        covers_from = _bars_lookback_cutoff(int(lookback_days))
+        stored = _copy_bars_frame(frame)
+        stored.attrs.pop(STALE_BARS_ATTR, None)
+        sym = str(symbol).upper()
+        with _FALLBACK_FRAME_CACHE_LOCK:
+            for key in [
+                k for k, (ts, _cf, _df) in _FALLBACK_FRAME_CACHE.items()
+                if not _entry_age_ok(ts, now, _FALLBACK_FRAME_REUSE_SECONDS)
+            ]:
+                _FALLBACK_FRAME_CACHE.pop(key, None)
+            old = _FALLBACK_FRAME_CACHE.get(sym)
+            if (
+                old is not None and _fallback_cache_entry_fresh(old[0], now)
+                and old[1] < covers_from and not old[2].empty and not stored.empty
+                and _attrs_source(old[2]) == _attrs_source(stored)
+                and old[2].index[-1] >= stored.index[-1]
+            ):
+                return
+            _FALLBACK_FRAME_CACHE[sym] = (now, covers_from, stored)
+    except Exception as exc:  # noqa: BLE001 - a cache miss next time is harmless
+        logger.debug("_fallback_frame_cache_put(%s) failed: %s", symbol, exc)
+
+
+def _fallback_frame_cache_lookup(
+    symbol: str, lookback_days: int, max_age: float
+) -> Optional[Tuple[float, pd.DataFrame]]:
+    """``(epoch seconds stored, trimmed copy)`` of *symbol*'s kept fallback
+    frame when it is younger than *max_age* and covers the trailing
+    *lookback_days* window, else None. Never raises (a failure reads as a
+    miss)."""
+    sym = str(symbol).upper()
+    try:
+        with _FALLBACK_FRAME_CACHE_LOCK:
+            entry = _FALLBACK_FRAME_CACHE.get(sym)
+            if entry is None:
+                return None
+            ts, covers_from, frame = entry
+            if not _entry_age_ok(ts, _fallback_cache_clock(), max_age):
+                if max_age >= _FALLBACK_FRAME_REUSE_SECONDS:
+                    _FALLBACK_FRAME_CACHE.pop(sym, None)
+                return None
+            if covers_from > _bars_lookback_cutoff(int(lookback_days)):
+                return None  # kept for a narrower window than this caller's
+            out = _copy_bars_frame(frame)
+        return ts, _trim_to_lookback(out, lookback_days)
+    except Exception as exc:  # noqa: BLE001 - a miss: the store fetches as usual
+        logger.debug("_fallback_frame_cache_lookup(%s) failed: %s", symbol, exc)
+        return None
+
+
+def _fallback_frame_cache_get(symbol: str, lookback_days: int) -> Optional[pd.DataFrame]:
+    """A copy of *symbol*'s cached fallback frame, trimmed to the trailing
+    *lookback_days* window, while it is younger than
+    ``_FALLBACK_FRAME_CACHE_TTL_SECONDS`` and was fetched for a window at least
+    that wide, else None. Never raises."""
+    hit = _fallback_frame_cache_lookup(symbol, lookback_days, _FALLBACK_FRAME_CACHE_TTL_SECONDS)
+    return None if hit is None else hit[1]
+
+
+def _fallback_frame_cache_reusable(
+    symbol: str, lookback_days: int
+) -> Optional[Tuple[float, pd.DataFrame]]:
+    """Like :func:`_fallback_frame_cache_get` but up to
+    ``_FALLBACK_FRAME_REUSE_SECONDS`` old, and with the epoch seconds it was
+    stored: a frame to splice a same-vendor top-up onto
+    (:func:`_splice_same_vendor_tail`), never served as is."""
+    return _fallback_frame_cache_lookup(symbol, lookback_days, _FALLBACK_FRAME_REUSE_SECONDS)
+
+
+def _closes_agree(a: pd.DataFrame, b: pd.DataFrame) -> Optional[bool]:
+    """On the dates *a* and *b* share: True when every Close agrees within the
+    adjustment-drift tolerance, False on a breach, None when they share no
+    date with a usable Close (nothing to compare)."""
+    try:
+        ca = pd.to_numeric(a["Close"], errors="coerce")
+        cb = pd.to_numeric(b["Close"], errors="coerce")
+        ca.index = pd.DatetimeIndex(ca.index).normalize()
+        cb.index = pd.DatetimeIndex(cb.index).normalize()
+        ca = ca[~ca.index.duplicated(keep="last")]
+        cb = cb[~cb.index.duplicated(keep="last")]
+        common = ca.index.intersection(cb.index)
+        if common.empty:
+            return None
+        x, y = ca.loc[common], cb.loc[common]
+        ok = x.notna() & y.notna() & (x.abs() >= 1e-12)
+        x, y = x[ok], y[ok]
+        if x.empty:
+            return None
+        abs_gap = (y - x).abs()
+        rel_gap = abs_gap / x.abs()
+        breach = (rel_gap > _ADJUSTMENT_DRIFT_TOLERANCE) & (abs_gap > _ADJUSTMENT_DRIFT_ABS_FLOOR)
+        return not bool(breach.any())
+    except Exception:  # noqa: BLE001 - unknown: treated as a disagreement
+        return False
+
+
+def _first_unsettled_bar_date(stored_at: float) -> pd.Timestamp:
+    """The first bar date that was NOT final at epoch *stored_at*: the stored
+    ET date itself, or the next date once past ``_BAR_FINAL_CUTOFF_ET``."""
+    stored_et = datetime.fromtimestamp(float(stored_at), tz=_SENTIMENT_ET)
+    day = pd.Timestamp(stored_et.date())
+    return day + pd.Timedelta(days=1) if _past_bar_final_cutoff(stored_et) else day
+
+
+def _splice_same_vendor_tail(
+    kept: pd.DataFrame, tail: pd.DataFrame, kept_stored_at: Optional[float] = None
+) -> Optional[pd.DataFrame]:
+    """*kept* (an earlier fallback frame) with *tail* (a fresh small top-up)
+    spliced on, when both come from the SAME vendor and agree on every common
+    date within the drift tolerance; the tail's rows win on the common dates
+    and the result carries the tail's ``attrs``. None otherwise (no overlap, a
+    mismatch such as a dividend re-adjustment, another vendor): the caller then
+    re-requests the whole window. Never raises.
+
+    *kept_stored_at* (epoch seconds the kept frame was stored): its rows dated
+    on or after the first bar date that was not final then
+    (:func:`_first_unsettled_bar_date`, e.g. today's bar kept at 10:00 ET)
+    were in progress, so they are left out of the agreement check and
+    dropped; the tail's rows serve those dates."""
+    try:
+        if kept is None or tail is None or kept.empty or tail.empty:
+            return None
+        if _attrs_source(kept) is None or _attrs_source(kept) != _attrs_source(tail):
+            return None
+        if kept_stored_at is not None:
+            unsettled_from = _first_unsettled_bar_date(kept_stored_at)
+            kept = kept[pd.DatetimeIndex(kept.index).normalize() < unsettled_from]
+            if kept.empty:
+                return None
+        if _closes_agree(kept, tail) is not True:
+            return None
+        k = kept.copy()
+        k.index = pd.DatetimeIndex(k.index)
+        t = tail.copy()
+        t.index = pd.DatetimeIndex(t.index)
+        out = pd.concat([k[~k.index.normalize().isin(t.index.normalize())], t]).sort_index()
+        out.attrs = copy.deepcopy(dict(tail.attrs))
+        return out
+    except Exception as exc:  # noqa: BLE001 - re-request instead
+        logger.debug("_splice_same_vendor_tail failed: %s", exc)
+        return None
+
+
+def _bar_count_for_calendar_window(lookback_days: int) -> int:
+    """The BAR count a provider needs to cover the trailing *lookback_days*
+    CALENDAR days: the NYSE sessions in that window plus 2. Providers read
+    their ``lookback_days`` argument as a bar count (FMP then asks
+    ``ceil(bars * 1.45)`` calendar days), so passing calendar days asked
+    ~1.45x the window (FMP PR 4). Falls back to *lookback_days* (the old,
+    wider request) if the calendar cannot be read. Never raises."""
+    try:
+        days = int(lookback_days)
+        today = pd.Timestamp(_now_et().date())
+        start = pd.Timestamp(_bars_lookback_cutoff(days))
+        return max(1, int(len(_nyse_sessions(start, today))) + 2)
+    except Exception as exc:  # noqa: BLE001 - the old (wider) request
+        logger.debug("_bar_count_for_calendar_window(%s) failed: %s", lookback_days, exc)
+        try:
+            return max(1, int(lookback_days))
+        except (TypeError, ValueError):
+            return 1
+
+
+def _readonly_cache_put(symbol: str, db_last_bar: Optional[pd.Timestamp], kind: str,
+                        frame: pd.DataFrame, covers_from: Optional[str]) -> None:
+    """Remember what a readonly store fetched for *symbol* (one entry per
+    symbol). Expired entries are pruned on the way. Never raises."""
+    try:
+        now = _fallback_cache_clock()
+        last = pd.Timestamp(db_last_bar).strftime("%Y-%m-%d") if db_last_bar is not None else None
+        stored = _copy_bars_frame(frame)
+        stored.attrs.pop(STALE_BARS_ATTR, None)
+        with _READONLY_TAIL_CACHE_LOCK:
+            for key in [
+                k for k, entry in _READONLY_TAIL_CACHE.items()
+                if not _fallback_cache_entry_fresh(entry[0], now)
+            ]:
+                _READONLY_TAIL_CACHE.pop(key, None)
+            _READONLY_TAIL_CACHE[str(symbol).upper()] = (now, last, kind, stored, covers_from)
+    except Exception as exc:  # noqa: BLE001 - a miss next time is harmless
+        logger.debug("_readonly_cache_put(%s) failed: %s", symbol, exc)
+
+
+def _in_progress_bar_now_final(stored_at: float, frame: pd.DataFrame, now: float) -> bool:
+    """True when *frame*, stored at epoch *stored_at*, holds a bar that was
+    still in progress then (dated on or after
+    :func:`_first_unsettled_bar_date`) and that bar's day is past its final
+    cutoff at *now*: the entry must not outlive the cutoff (a 15:45 ET tail
+    would otherwise serve its mid-session close until 16:40, unmarked). Never
+    raises; an unreadable entry counts as True (refetched)."""
+    try:
+        if frame is None or frame.empty:
+            return False
+        unsettled_from = _first_unsettled_bar_date(stored_at)
+        last_bar = pd.Timestamp(pd.DatetimeIndex(frame.index)[-1]).normalize()
+        if last_bar < unsettled_from:
+            return False
+        now_et = datetime.fromtimestamp(float(now), tz=_SENTIMENT_ET)
+        now_day = pd.Timestamp(now_et.date())
+        return now_day > last_bar or (now_day == last_bar and _past_bar_final_cutoff(now_et))
+    except Exception as exc:  # noqa: BLE001 - a miss: refetched
+        logger.debug("_in_progress_bar_now_final failed: %s", exc)
+        return True
+
+
+def _readonly_cache_get(
+    symbol: str, lookback_days: int, db_last_bar: Optional[pd.Timestamp]
+) -> Optional[Tuple[str, pd.DataFrame]]:
+    """``(kind, frame copy)`` for *symbol* while the entry is fresh, the DB's
+    last stored bar is the one it was fetched against, and (kind ``whole``) it
+    covers the trailing *lookback_days* window. Else None. Never raises."""
+    sym = str(symbol).upper()
+    try:
+        last = pd.Timestamp(db_last_bar).strftime("%Y-%m-%d") if db_last_bar is not None else None
+        with _READONLY_TAIL_CACHE_LOCK:
+            entry = _READONLY_TAIL_CACHE.get(sym)
+            if entry is None:
+                return None
+            ts, entry_last, kind, frame, covers_from = entry
+            now = _fallback_cache_clock()
+            if (
+                not _fallback_cache_entry_fresh(ts, now) or entry_last != last
+                or _in_progress_bar_now_final(ts, frame, now)
+            ):
+                _READONLY_TAIL_CACHE.pop(sym, None)
+                return None
+            if kind == "whole" and (covers_from is None
+                                    or covers_from > _bars_lookback_cutoff(int(lookback_days))):
+                return None
+            return kind, _copy_bars_frame(frame)
+    except Exception as exc:  # noqa: BLE001 - a miss
+        logger.debug("_readonly_cache_get(%s) failed: %s", symbol, exc)
+        return None
 
 
 def _attrs_source(df) -> Optional[str]:
@@ -5803,3 +7280,36 @@ def _source_name(provider, raw: Optional[Dict[str, Any]] = None) -> str:
         if embedded:
             return str(embedded)
     return getattr(provider, "source_name", type(provider).__name__.lower())
+
+
+def _main(argv: Optional[List[str]] = None) -> int:
+    """Maintenance entry: ``python -m data.historical_store prune-insider-junk``.
+
+    Dry-run unless ``--apply`` is given; prints the report as JSON. The dry
+    run opens the DB normally, so it also creates the version table and the
+    ``cik`` column if missing (the daemon would do the same on its next start).
+    """
+    import argparse
+
+    parser = argparse.ArgumentParser(prog="python -m data.historical_store")
+    sub = parser.add_subparsers(dest="command", required=True)
+    prune = sub.add_parser(
+        "prune-insider-junk",
+        help="delete junk insider_stats rows (year 0/24, bad quarter, future-dated); "
+             "never the fmp-no-data cadence sentinels",
+    )
+    mode = prune.add_mutually_exclusive_group()
+    mode.add_argument("--dry-run", action="store_true", help="report only (the default)")
+    mode.add_argument("--apply", action="store_true", help="actually delete (idempotent)")
+    prune.add_argument("--db-path", default=None, help="DB file (default: the live store)")
+    args = parser.parse_args(argv)
+
+    store = HistoricalStore(db_path=args.db_path)
+    report = store.prune_insider_junk(dry_run=not args.apply)
+    print(json.dumps(report, indent=2, sort_keys=True))
+    return 1 if "error" in report else 0
+
+
+if __name__ == "__main__":  # pragma: no cover - thin CLI wrapper
+    logging.basicConfig(level=logging.INFO)
+    raise SystemExit(_main())

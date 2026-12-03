@@ -48,5 +48,5 @@ in the walkthrough.
 - Architecture: `signal-engines.md` (sw075, sw076, sw003, sw086), `ml-and-reports.md` (sw074, sw077,
   sw198, sw199), `data-layer.md` (sw255), `observability-and-apis.md` (sw217, sw219, sw080, sw081),
   `webapp-and-gui.md` (sw217), `simulation-eval-reporting.md` (sw215, sw216).
-- `docs/RUNBOOK.md` §3.32 (re-run order and the cleanup-script warning).
+- `docs/RUNBOOK.md` §3.38 (re-run order and the cleanup-script warning).
 - No CLAUDE.md/AGENTS.md change: no rule, command or top-level fact changes.

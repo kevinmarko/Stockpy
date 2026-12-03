@@ -9,7 +9,7 @@
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { MemoryRouter } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { Experiments } from "./Experiments";
+import { experimentRowOnLedger, Experiments, ledgerFilters, ledgerLabel } from "./Experiments";
 import { buildEdgeChecks } from "../components/SleeveDetailDrawer";
 import { api } from "../api/client";
 import {
@@ -22,6 +22,7 @@ import {
   MOCK_EXPERIMENT_DETAILS,
   MOCK_M1_FROZEN_UNREADABLE,
   MOCK_M1_UNAVAILABLE,
+  MOCK_TESTING_HEALTH,
 } from "../api/mock";
 import type { ExperimentDetail, ExperimentsSnapshot } from "../api/types";
 
@@ -51,6 +52,9 @@ function renderScreen() {
 }
 
 beforeEach(() => {
+  // The testing health strip fetches on its own: stub it so its tiles are present from the first
+  // render (never a 260 ms mock-delay arrival mid-test; webapp-test-flake-fix skill).
+  vi.spyOn(api, "getTestingHealth").mockResolvedValue(MOCK_TESTING_HEALTH);
   HTMLDialogElement.prototype.showModal = showModal as unknown as HTMLDialogElement["showModal"];
   HTMLDialogElement.prototype.close = close as unknown as HTMLDialogElement["close"];
   showModal.mockClear();
@@ -571,6 +575,21 @@ describe("Experiments: lab arms from the lab registry", () => {
   });
 });
 
+describe("Experiments: testing health strip", () => {
+  it("renders the full strip under the guide and above the view toggle, in both views", async () => {
+    stubApi();
+    renderScreen();
+    const strip = await screen.findByTestId("testing-health-strip");
+    expect(strip).toHaveAttribute("data-variant", "full");
+    for (const id of ["th-tile-nightly", "th-tile-track", "th-tile-lab", "th-tile-batch"]) {
+      expect(within(strip).getByTestId(id)).toBeInTheDocument();
+    }
+    const toggle = screen.getByTestId("experiments-view-leaderboard");
+    expect(strip.compareDocumentPosition(toggle) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(api.getTestingHealth).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe("M1 block and the module-sleeve blinding", () => {
   it("before the freeze: progress counts only, no difference or p, and a blinding notice", async () => {
     stubApi();
@@ -645,5 +664,56 @@ describe("M1 block and the module-sleeve blinding", () => {
     const ic = checks.find((c) => c.key === "ic")!;
     expect(ic.glyph).toBe("—");
     expect(ic.text).toMatch(/^Withheld until M1's read is frozen/);
+  });
+});
+
+// batch review 15 br015: paper sleeves after the paper-sleeves switch are on "sleeves" or "main+sleeves".
+describe("Experiments: the paper-sleeves ledger", () => {
+  it("a '+'-joined ledger belongs to each ledger it names", () => {
+    expect(experimentRowOnLedger({ ledger: "main+sleeves" }, "main")).toBe(true);
+    expect(experimentRowOnLedger({ ledger: "main+sleeves" }, "sleeves")).toBe(true);
+    expect(experimentRowOnLedger({ ledger: "main+sleeves" }, "lab")).toBe(false);
+    expect(experimentRowOnLedger({ ledger: "sleeves" }, "main")).toBe(false);
+    expect(experimentRowOnLedger({ ledger: "lab" }, "all")).toBe(true);
+    expect(ledgerLabel("main+sleeves")).toBe("Main + Sleeves");
+    expect(ledgerLabel("sandbox")).toBe("sandbox");
+  });
+
+  it("gets a 'Sleeves' chip right after Main", () => {
+    expect(ledgerFilters(MOCK_EXPERIMENTS.ledgers).map((f) => f.label)).toEqual(["All", "Main", "Sleeves", "Lab", "Shadow"]);
+  });
+
+  it("the Sleeves chip lists sleeves and main+sleeves rows; Main keeps the main+sleeves row too", async () => {
+    stubApi();
+    renderScreen();
+    await screen.findByTestId("row-main_pipeline");
+    expect(screen.getByTestId("ledger-module/momentum")).toHaveTextContent("Main + Sleeves");
+    expect(screen.getByTestId("ledger-module/momentum")).toHaveTextContent("1 legacy open on main");
+    // legacy_open_on_main 0: nothing to say.
+    expect(screen.getByTestId("ledger-forward_test/spy_timing/trend_filter")).not.toHaveTextContent("legacy");
+
+    fireEvent.click(screen.getByTestId("ledger-filter-sleeves"));
+    await waitFor(() => expect(screen.queryByTestId("row-main_pipeline")).toBeNull());
+    expect(screen.getByTestId("row-module/momentum")).toBeInTheDocument();
+    expect(screen.getByTestId("row-forward_test/spy_timing/trend_filter")).toBeInTheDocument();
+    expect(screen.queryByTestId("row-lab/l1_momentum/managed")).toBeNull();
+
+    fireEvent.click(screen.getByTestId("ledger-filter-main"));
+    await waitFor(() => expect(screen.getByTestId("row-main_pipeline")).toBeInTheDocument());
+    expect(screen.getByTestId("row-module/momentum")).toBeInTheDocument();
+    expect(screen.queryByTestId("row-forward_test/spy_timing/trend_filter")).toBeNull();
+  });
+
+  it("states the recorded switch instant", async () => {
+    stubApi();
+    renderScreen();
+    expect(await screen.findByTestId("sleeves-ledger-note")).toHaveTextContent(/separate paper-sleeves ledger since/);
+  });
+
+  it("an unavailable sleeves ledger is a warning with its reason, never a quiet empty chip", async () => {
+    stubApi(MOCK_EXPERIMENTS_LEDGER_STATES);
+    renderScreen();
+    expect(await screen.findByTestId("ledger-unavailable-sleeves")).toHaveTextContent("PAPER_SLEEVES_LEDGER_ENABLED=false");
+    expect(screen.queryByTestId("sleeves-ledger-note")).toBeNull();
   });
 });

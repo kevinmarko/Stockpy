@@ -3,8 +3,8 @@
 Status: registered 2026-11-25 (operator decision of 2026-11-25, recorded in
 [lab_README.md](lab_README.md)). **The backtest window is not fixed yet:
 it is set by a coverage-only pass, by the rule below, before any return is
-computed.** Backtest in phase 1; paper trading starts 2027-01-04 only if both
-arms pass the gate. Shared lab rules: [lab_README.md](lab_README.md).
+computed.** Backtest in phase 1; paper trading starts only if both arms pass
+the gate, at the first fill after the read freezes (dated note of 2026-11-30, later). Shared lab rules: [lab_README.md](lab_README.md).
 Template: [README.md](README.md).
 
 ## Question
@@ -306,3 +306,116 @@ Rules fixed now, from those findings:
   SPY's over the same days.
   The other legs are unchanged, and the decision rule is otherwise as
   written. Recorded before any return of this group was computed.
+- 2026-11-30 (lab plan PR 4: the books, before any return of this group was computed; nothing
+  above is edited by this note). The read is `scripts/lab_backtest.py --study l7` (no longer
+  coverage-only), with the books in `validation/lab_events.py::l7_schedules`; the live sleeves use
+  the same function (`scripts/lab_sleeve_build.py`). How the rules above are read in code, fixed
+  now:
+  1. **Events.** The usable events of the coverage pass (the registered rules and the split
+     cutoffs), dated no later than the last bar. An event belongs to the group when its name is a
+     member of the latest monthly rebuild on or before its `event_date`.
+  2. **"Adjusted close" is read as the split-adjusted close**: the as-traded close moved into the
+     share units of the last bar (`split_adjusted_close`, the L3 split index), which are the units
+     of FMP's split-adjusted EPS (point 6 above). Not the dividend-adjusted close: that series
+     scales each name's old prices down by every later dividend, so future dividends would move a
+     past surprise's rank. Because FMP restates EPS by the same split factors, s is the same in any
+     share units, and a split after an event never moves its surprise (a test pins this).
+  3. **No close on the last session before `event_date`** (none is carried): the event has no
+     surprise and is left out of both arms, so the arms still differ only in the selection. The
+     count is in the read (`events.by_status`).
+  4. **The window.** An event's session is the last session on or before its `event_date`. Its
+     window is every usable surprise whose session is within the 63 sessions ending with its own,
+     itself and same-day reports included (all known by the entry close the next day).
+     top_surprise needs s > 0 and s at or above the window's 80th percentile (numpy's linear
+     interpolation).
+  5. **Holding.** Entry at the close of the first session strictly after `event_date` (a Saturday
+     report enters on Monday); exit at the close 60 sessions later, whatever the universe does
+     meanwhile. A qualifying new event while held, or on the exit day itself, restarts the clock;
+     a name is never held twice. Weights are equal across open positions and are reset only on a
+     session whose set changes; with none open the arm is all cash.
+  6. **Window of the read.** Bars from 2004, so the trailing window and the open positions are
+     warm on 1 January 2005. d_t runs from the first session on or after the registered
+     2005-01-01 start on which both arms have started. The coverage table and the 80% start are
+     recomputed and printed (`window_recomputed`, `window_matches_registered`); the registered
+     start is never moved by a recomputation.
+  7. **Gate.** Both arms (`gate.top_surprise`, `gate.all_reporters`), `LAB_GATE_BASIS`. The
+     shared random and equal-weight books are built only for the exploratory comparisons this file
+     asks for and for guard B's e_t (`guard_inputs.e_t_vs_equal_weight`); this read never gates
+     them (the random control is gated by the monthly reads L1, L5 and L6, the equal-weight arm by
+     L5, L6 and L8). The revenue-surprise and 8-surprise-sd versions are not computed.
+  8. **Point in time.** Every decision on a session uses events dated before it and closes up to
+     the session before the event; perturbation tests change every bar and earnings row after a
+     cutoff and find every earlier fill bit-identical. Two registered uses of later data remain and
+     are disclosed, not changed: the split check (point "Split check" above) decides from the first
+     post-split event whether earlier events are dropped, and the split-adjusted price of item 2
+     uses the splits up to the last bar (as FMP's restated EPS does).
+  9. **Paper leg** (this file's "Honest data gaps": the paper leg uses the live estimate known
+     before each report). The `earnings_events` table is written with INSERT OR REPLACE, so it no
+     longer holds the pre-report estimate once the report is in. The sleeve builder therefore keeps
+     its own snapshot: each night it fetches the same FMP `/earnings` rows as the read and records,
+     for every report dated after the last finished session, its estimate
+     (`OUTPUT_DIR/lab_sleeves/l7_estimates/<symbol>.json`; updated while the report is ahead,
+     never after). From the group's paper start, an event's surprise uses that snapshot; an event
+     with no snapshot is left out of both arms. Events before the start (the trailing window and
+     the positions open on day one) keep FMP's rows, as in the backtest.
+  10. **Trading days.** The arms trade on any session their set changes (cadence "event"); the
+      builder writes a "no change" record for every other session, so a quiet day is never read as
+      a missing target.
+  11. **Start.** Replaced by the note below (operator decision 3, 2026-11-30, later): the group
+      starts at its first fill after its read freezes and passes, not on 2027-01-04. The scheduler
+      freezes the read on its first nightly pass after this code is merged.
+- 2026-11-30, later (operator decisions 3 and 4 of 2026-11-30 and the independent review of lab
+  plan PR 4, before any return of this group was computed and before the read froze; items 1 to
+  10 of the note above stand, item 11 is replaced by item 1 here).
+  1. **Start (decision 3).** L7 starts paper trading at its first fill after its backtest read
+     freezes and passes the gate, as L1, L3, L5 and L6 did, never before `PAPER_LAB_START_DATE`.
+     L7's cadence is "event", so that is the first NYSE session after the ET date of the read's
+     `"l7_earnings_drift frozen"` guard-log line. The group
+     starts paper trading at its first fill after its backtest read freezes and passes the gate;
+     its fidelity and edge reads move from the registered dates by the same amount
+     (`execution/lab_registry.py::START_AFTER_FREEZE_RULE`): the registered 2027-04-01 and
+     2028-01-03 move by the actual start minus 2027-01-04 (`reads_from_start`). The eligibility
+     record carries the start and both read dates (`execution/lab_eligibility.py::first_fill_after`);
+     the Experiments screen and the scoreboard show them once it is decided. This replaces
+     "Unchanged: 2027-01-04" above. The first fill buys the book the backtest holds that day, even
+     when its set does not change on that session.
+  2. **No read is frozen on a partial fetch (decision 4(a); review lr009/lr024).** `--freeze`
+     refuses, with nothing written and no return computed, when any member's FMP `/earnings` fetch
+     failed (`None`, as distinct from FMP's real empty list); the scheduler logs a
+     `"l7_earnings_drift freeze refused"` guard-log line (never `"frozen"`, so no read date is set)
+     and retries on its next pass. Every L7 read records `fetch.events` (requested, failed, the
+     failed symbols). A frozen read also needs the gate and the registered 2004-01-01 data start
+     (review lr011).
+  3. **No live target from a partial fetch (decision 4(a); review lr007/lr023).** On a night when
+     any member's `/earnings` fetch failed the builder writes no L7 target (an error, retried next
+     pass), so a failed fetch is never read as "no events" and never freezes a spurious sell.
+  4. **Exploratory, not gating (decision 4(c)).** The read also reports
+     `exploratory.d_t_bounded_split_flag`: the same books and window with the split check bounded
+     to sqrt(f) < EPS ratio < f * sqrt(f) (for a reverse split, the mirror), so a large real
+     earnings change across a split (PDS 2005, UGI 2005) keeps its pre-split events. It never
+     gates, never replaces the registered flag and decides nothing.
+  5. **Estimate snapshots start at merge (decision 4(d)).** The sleeve builder snapshots
+     pre-report estimates on every nightly pass from the first one after this code is merged, for
+     every candidate name, whatever L7's eligibility, until L7 is decided not to trade. So every
+     report from L7's start on has its estimate seen before the report.
+  6. **"While the report is ahead" (review lr004/lr028).** An entry is written or updated only
+     when the event date is after both the last finished session and the pass's own ET calendar
+     date, and FMP's row has no EPS actual yet. A pass during or after the report day, or a row
+     that already carries its actual, never touches it.
+  7. **A late EPS actual is caught up, counted (review lr008/lr022; chosen and registered here).**
+     An event whose actual reaches FMP after the nightly pass that built its entry day's target is
+     not dropped: each fill session's target is the book the recomputed schedule holds that day,
+     compared with the book the frozen targets hold going in. When they differ the session gets a
+     real target, flagged `catch_up` with the names added and removed (and pushed), so the late
+     name enters one or more sessions late and leaves on its registered exit day; when they match
+     it gets a "no change" record. No grace window is needed: a late name can be caught up only
+     while its 60-session hold is open. The number of catch-up fills and the names in them are
+     reported at the fidelity read. A Saturday or holiday report (review lr029) is the same case:
+     the pass that builds the next session's target runs at 02:30 ET, before such a report is
+     published, so it enters one session late by catch-up; setting the live `as_of` later would
+     not help, the row is not there yet.
+  8. **Disclosed, not fixed (review lr005).** A split effective after the bars' last session but
+     before the `/earnings` fetch (FMP may have restated the EPS already) scales that name's
+     surprises by the split factor for that build. Live, it lasts one night (the next build's bars
+     include the split); in the frozen read it could affect a name that split between the coverage
+     end and the freeze night. The read records the bars' end (`data.end`); no correction is made.

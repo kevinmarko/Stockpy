@@ -4903,7 +4903,9 @@ def get_portfolio_coverage() -> str:
         try:
             from data.robinhood_portfolio import fetch_account_snapshot
 
-            snapshot = fetch_account_snapshot()
+            # Cache only: an MCP tool call is headless and must never start a
+            # Robinhood device-approval login nobody is watching (sw088).
+            snapshot = fetch_account_snapshot(allow_live_fetch=False)
             snapshot_note = "account snapshot loaded"
         except Exception as se:
             snapshot = None

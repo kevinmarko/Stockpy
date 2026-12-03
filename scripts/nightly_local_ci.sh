@@ -112,6 +112,12 @@ echo "" >>"$LOG"
 
 make local-ci ARGS="$CI_ARGS" >>"$LOG" 2>&1
 RC=$?
+# make turns any failing recipe into its own exit 2, so local_ci.py's EX_DEFERRED (75) never
+# reaches $RC through make. local_ci.py prints "== deferred, nothing ran: <why>" only on that
+# path (before any step runs), so read the deferral from the log instead.
+if [ "$RC" -ne 0 ] && grep -q '^== deferred, nothing ran:' "$LOG"; then
+    RC=$EX_DEFERRED
+fi
 
 echo "" >>"$LOG"
 ln -sf "$LOG" "$LOG_DIR/latest.log"

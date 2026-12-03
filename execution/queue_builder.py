@@ -63,7 +63,7 @@ from execution.broker_base import (
 from execution.kill_switch import GlobalKillSwitch
 from execution.order_manager import make_client_order_id
 from execution.risk_gate import ACCOUNT_LEVEL_CHECKS, PreTradeRiskGate, RiskContext
-from execution.agentic_preflight import UNKNOWN_SECTOR_NAMES
+from execution.agentic_preflight import DECISION_PRICE_NOT_LIVE, UNKNOWN_SECTOR_NAMES
 
 logger = logging.getLogger(__name__)
 
@@ -180,6 +180,16 @@ def _f(x: Any, default: float = 0.0) -> float:
 #:                             when the DTO is missing or flags data_unavailable,
 #:                             whose fail-closed "RECESSION" is not a measurement)
 #:   news_sentiment            rec.key_indicators["news_sentiment"]
+#:   price_source, price_as_of  rec.price_source ("live_quote" | "bar_close" | ...) and the
+#:                             bar's date for "bar_close"; INFORMATIONAL ONLY. The trader and the
+#:                             preflight size qty and set limit_price from a live Robinhood quote,
+#:                             never from this. (decision_price, buy_range and forecast_30d_pct
+#:                             are derived from the advisory's price, so for a "bar_close" rec they
+#:                             are bar-based: only the preflight's 3% drift veto reads
+#:                             decision_price.) Null on a source file written before these keys.
+#:                             Not informational for placement since batch review 16: an
+#:                             intent whose price_source is not "live_quote" (null included)
+#:                             is never allow_place (``decision_price_not_live``).
 CONTEXT_KEYS: Tuple[str, ...] = (
     "decision_price",
     "data_quality",
@@ -195,6 +205,8 @@ CONTEXT_KEYS: Tuple[str, ...] = (
     "sizing_binding_constraint",
     "regime",
     "news_sentiment",
+    "price_source",
+    "price_as_of",
 )
 
 _DATA_QUALITY_VALUES = ("OK", "STALE", "PARTIAL")
@@ -331,6 +343,8 @@ def build_decision_context(rec: Any, *, macro_dto: Any = None) -> Dict[str, Any]
         "sizing_binding_constraint": _opt_str(getattr(rec, "sizing_binding_constraint", None)),
         "regime": _regime(macro_dto),
         "news_sentiment": _opt_num(ki.get("news_sentiment")),
+        "price_source": _opt_str(getattr(rec, "price_source", None)),
+        "price_as_of": _opt_str(getattr(rec, "price_as_of", None)),
     }
     return _json_safe(ctx)
 
@@ -500,13 +514,27 @@ def _build_risk_context(snapshot: Any, now: datetime, *, macro_dto: Optional[Any
 QUEUE_DEFERRED_CHECKS = ACCOUNT_LEVEL_CHECKS
 ACCOUNT_CHECKS_OWNER = "agentic_preflight"
 
+#: Checks :func:`gate_intent` does not run: the deferred account-level ones plus
+#: ``max_order_rate``. The rate check is a SUBMISSION-rate limit (it counts an
+#: order each time an intent passes), but building the queue submits nothing:
+#: one shared gate evaluated every intent in a tight loop, so evaluations were
+#: counted as orders and intents 11+ (the alphabetical tail) always got
+#: ``allow_place=false`` ("10 orders in past 60 s", ~22 lines every cycle,
+#: 2026-12-01). Placement happens later, one order at a time by the rh-trader
+#: agent after a phone tap, which paces itself far below the cap. The paper
+#: submission paths (main orchestrator pacer, sleeves, lab) still run the
+#: check. Deliberately NOT part of ``deferred_account_checks`` in the payload:
+#: it is not an account-level check and nothing defers it to a later owner.
+QUEUE_SKIPPED_CHECKS = QUEUE_DEFERRED_CHECKS | frozenset({"max_order_rate"})
+
 
 def gate_intent(
     intent: OrderIntent,
     context: RiskContext,
     gate: Optional[PreTradeRiskGate] = None,
 ) -> Tuple[bool, List[str]]:
-    """Run the pre-trade risk gate for one intent, minus :data:`QUEUE_DEFERRED_CHECKS`.
+    """Run the pre-trade risk gate for one intent, minus :data:`QUEUE_SKIPPED_CHECKS`
+    (the deferred account-level checks and ``max_order_rate``).
 
     Returns ``(allowed, reasons)``.  ``reasons`` lists the failing checks when
     blocked, or is empty when allowed.  Any exception fails CLOSED — an intent
@@ -515,7 +543,7 @@ def gate_intent(
     """
     gate = gate or PreTradeRiskGate()
     try:
-        allowed, results = gate.run_all(intent, context, skip=QUEUE_DEFERRED_CHECKS)
+        allowed, results = gate.run_all(intent, context, skip=QUEUE_SKIPPED_CHECKS)
         reasons = [f"{r.check_name}: {r.reason}" for r in results if not r.passed]
         return bool(allowed), reasons
     except Exception as exc:
@@ -742,11 +770,25 @@ def _intent_dict(
     gate_allowed, gate_reasons = gate_intent(intent, context, gate)
 
     notional_cap_ok = max_notional > 0  # live REQUIRES a configured cap
+    # Batch review 16 (operator, 2026-12-02): decision_price anchors the agentic
+    # preflight's 3% drift veto. When the advisory priced this decision off a
+    # stored bar close (its live quote failed, or the name was outside the
+    # live-quote set and the re-evaluation's quote failed too), a stale anchor
+    # can hide or invent a day's move, so the intent is never placeable; the
+    # next cycle retries on a live quote. No recorded source (null) fails
+    # closed the same way. Every mode shows the reason; only live places.
+    price_source = decision_context.get("price_source")
+    decision_price_live = price_source == "live_quote"
+    if not decision_price_live:
+        gate_reasons = gate_reasons + [
+            f"{DECISION_PRICE_NOT_LIVE}: price_source={price_source or 'unknown'}"
+        ]
     allow_place = bool(
         mode == "live"
         and gate_allowed
         and not kill_switch_active
         and notional_cap_ok
+        and decision_price_live
     )
     if mode == "live" and not notional_cap_ok and "notional_cap_unset" not in gate_reasons:
         gate_reasons = gate_reasons + ["notional_cap_unset"]

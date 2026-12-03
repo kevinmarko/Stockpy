@@ -600,3 +600,144 @@ models:
     
     # AFML should be untouched
     assert data["models"]["meta_labeler_timeseries_momentum"]["cpcv_dsr"] == 0.99
+
+
+def test_repo_notes_win_over_a_stale_local_copy_with_the_same_trained_date(tmp_path, monkeypatch):
+    """Nightly 2026-12-01: the machine-global copy held the options_meta_labeler
+    note truncated in 2026-09; the repo had restored it. Both carried
+    trained_date '2026-08-22', so the equal-date rule let local win every field
+    and each retrain mirrored the truncated note back into ml/registry.yaml.
+    Documentation fields belong to the repo; trained values still follow the
+    newer source."""
+    from ml import registry_io
+    from ml.registry_io import load_registry
+    from settings import settings
+
+    fake_local = tmp_path / "stockpy_local"
+    models_dir = fake_local / "ml_models"
+    models_dir.mkdir(parents=True)
+    (models_dir / "registry.yaml").write_text(
+        """
+models:
+  options_meta_labeler:
+    role: options_meta_labeler
+    owner: stale-owner
+    trained_date: '2026-08-22'
+    n_train: 7
+    notes: Options meta labeler ... a fabricated 0.0/1.0 (CONSTRAINT
+""",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(settings, "LOCAL_DATA_ROOT", fake_local)
+    restored = 'Options meta labeler ... (CONSTRAINT #4); this is "not evaluated," not "evaluated and failed."'
+    fake_repo_data = {"models": {"options_meta_labeler": {
+        "role": "options_meta_labeler", "owner": "TBD", "materiality_tier": "experimental",
+        "trained_date": "2026-08-22", "n_train": 0, "notes": restored,
+    }}}
+    real = registry_io._load_yaml_file
+    monkeypatch.setattr(registry_io, "_load_yaml_file",
+                        lambda p: fake_repo_data if p == registry_io._DEFAULT_REGISTRY_PATH else real(p))
+
+    entry = load_registry()["models"]["options_meta_labeler"]
+    assert entry["notes"] == restored
+    assert entry["owner"] == "TBD"
+    assert entry["materiality_tier"] == "experimental"
+    # A trained value still follows the equal-or-newer local copy, as before.
+    assert entry["n_train"] == 7
+    # And the self-sync heals the machine-global copy.
+    healed = registry_io._load_yaml_file(models_dir / "registry.yaml")
+    assert healed["models"]["options_meta_labeler"]["notes"] == restored
+
+
+# --- br011 (batch review 16, operator 2026-12-02): explicit null tombstone ----
+
+_TOMB_LOCAL = """
+models:
+  m1:
+    role: local-role
+    owner: local-owner
+    trained_date: '2026-08-22'
+    n_train: 7
+    notes: stale local note
+    cpcv_mean_oos_max_dd: -0.2
+"""
+
+
+def _tomb_setup(tmp_path, monkeypatch, repo_entry):
+    from ml import registry_io
+    from settings import settings
+
+    fake_local = tmp_path / "stockpy_local"
+    models_dir = fake_local / "ml_models"
+    models_dir.mkdir(parents=True)
+    (models_dir / "registry.yaml").write_text(_TOMB_LOCAL, encoding="utf-8")
+    monkeypatch.setattr(settings, "LOCAL_DATA_ROOT", fake_local)
+    repo_data = {"models": {"m1": repo_entry}}
+    real = registry_io._load_yaml_file
+    monkeypatch.setattr(
+        registry_io, "_load_yaml_file",
+        lambda p: repo_data if p == registry_io._DEFAULT_REGISTRY_PATH else real(p),
+    )
+    return registry_io, models_dir / "registry.yaml"
+
+
+def test_repo_null_repo_owned_field_is_deleted_and_stays_deleted_after_self_sync(tmp_path, monkeypatch):
+    registry_io, local_file = _tomb_setup(
+        tmp_path, monkeypatch,
+        {"role": "r", "owner": "o", "notes": None, "trained_date": "2026-08-22", "n_train": 0},
+    )
+    entry = registry_io.load_registry()["models"]["m1"]
+    assert "notes" not in entry
+    assert entry["owner"] == "o" and entry["role"] == "r"
+    # The self-sync removed the note from the machine-global copy too ...
+    healed = yaml.safe_load(local_file.read_text(encoding="utf-8"))
+    assert "notes" not in healed["models"]["m1"]
+    # ... so a second merge (now reading the healed local copy) stays deleted.
+    assert "notes" not in registry_io.load_registry()["models"]["m1"]
+
+
+def test_repo_null_tombstone_also_applies_when_repo_is_the_newer_source(tmp_path, monkeypatch):
+    registry_io, _ = _tomb_setup(
+        tmp_path, monkeypatch,
+        {"role": "r", "owner": "o", "notes": None, "trained_date": "2026-09-30", "n_train": 1},
+    )
+    assert "notes" not in registry_io.load_registry()["models"]["m1"]
+
+
+def test_missing_repo_owned_key_keeps_the_local_value(tmp_path, monkeypatch):
+    registry_io, _ = _tomb_setup(
+        tmp_path, monkeypatch,
+        {"role": "r", "owner": "o", "trained_date": "2026-08-22", "n_train": 0},
+    )
+    assert registry_io.load_registry()["models"]["m1"]["notes"] == "stale local note"
+
+
+def test_null_on_a_non_repo_owned_field_is_untouched(tmp_path, monkeypatch):
+    registry_io, _ = _tomb_setup(
+        tmp_path, monkeypatch,
+        {"role": "r", "owner": "o", "cpcv_mean_oos_max_dd": None, "pbo": None,
+         "trained_date": "2026-09-30", "n_train": 0},
+    )
+    entry = registry_io.load_registry()["models"]["m1"]
+    assert "cpcv_mean_oos_max_dd" in entry and entry["cpcv_mean_oos_max_dd"] is None
+    assert entry["pbo"] is None
+
+
+def test_retrain_write_back_after_a_tombstone_does_not_resurrect_or_crash(tmp_path, monkeypatch):
+    registry_io, local_file = _tomb_setup(
+        tmp_path, monkeypatch,
+        {"role": "r", "owner": "o", "notes": None, "trained_date": "2026-08-22", "n_train": 0},
+    )
+    repo_file = tmp_path / "repo_registry.yaml"
+    repo_file.write_text(
+        "# header\nmodels:\n  m1:\n    role: r\n    owner: o\n    notes: null\n"
+        "    trained_date: '2026-08-22'\n    n_train: 0\n",
+        encoding="utf-8",
+    )
+    merged = registry_io.load_registry()
+    merged["models"]["m1"]["n_train"] = 9
+    registry_io._dump_registry(merged, repo_file)
+    written = yaml.safe_load(repo_file.read_text(encoding="utf-8"))
+    assert "notes" not in written["models"]["m1"]
+    assert written["models"]["m1"]["n_train"] == 9
+    assert repo_file.read_text(encoding="utf-8").startswith("# header")

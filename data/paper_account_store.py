@@ -120,6 +120,74 @@ def _reserved_short_proceeds(positions: Iterable[Any]) -> float:
     return total
 
 
+class _MarkedPrices(dict):
+    """``_resolve_position_prices``' result: symbol -> mark, plus ``unpriced``,
+    the symbols that marking valued at cost (no live quote/chain data).
+
+    The unpriced list travels WITH the prices it describes, so a reader never
+    has to read ``PaperAccountStore.last_unpriced_symbols`` after the fact
+    (another call on the same store could have replaced it in between).
+    A plain dict (e.g. a test double patched over ``_resolve_position_prices``)
+    has no ``unpriced``; callers then fall back to the attribute.
+    """
+
+    unpriced: Tuple[str, ...] = ()
+
+
+def _unpriced_of(prices: Dict[str, float], fallback: Iterable[str]) -> List[str]:
+    """The unpriced symbols that came with ``prices`` (see ``_MarkedPrices``)."""
+    marked = getattr(prices, "unpriced", None)
+    if isinstance(prices, _MarkedPrices) and marked is not None:
+        return list(marked)
+    return list(fallback or [])
+
+
+def _unpriced_exposure_fields(
+    positions: Iterable[Any], prices: Dict[str, float], unpriced: Iterable[str],
+) -> Dict[str, Any]:
+    """``AccountSnapshot`` unpriced fields for ``positions`` marked at ``prices``.
+
+    ``unpriced_value`` is the gross ``|qty x price|`` this marking put into
+    equity for every row whose symbol is in ``unpriced`` (the cost-basis
+    fallback; ``prices`` is the price ``get_account`` itself multiplies by).
+    A non-finite or unreadable qty/price on such a row makes the value
+    unmeasurable: ``None`` (the risk gate then fails closed for a
+    risk-increasing order; CONSTRAINT #4/#6). ``unpriced_has_short`` is True
+    when one of those rows is short. Pure, no I/O.
+    """
+    names = {str(s).upper().strip() for s in (unpriced or [])}
+    if not names:
+        return {"unpriced_value": 0.0, "unpriced_symbols": (), "unpriced_has_short": False}
+    total: Optional[float] = 0.0
+    has_short = False
+    for p in positions or []:
+        try:
+            sym = str(p.symbol).upper().strip()
+        except Exception:  # noqa: BLE001 -- unreadable row: cannot tell, so unmeasured
+            total = None
+            continue
+        if sym not in names:
+            continue
+        try:
+            qty = float(p.qty)
+            px = float(prices.get(sym, p.avg_entry_price))
+        except (TypeError, ValueError):
+            total = None
+            continue
+        if not (math.isfinite(qty) and math.isfinite(px)):
+            total = None
+            continue
+        if qty < 0:
+            has_short = True
+        if total is not None:
+            total += abs(qty * px)
+    return {
+        "unpriced_value": total,
+        "unpriced_symbols": tuple(sorted(names)),
+        "unpriced_has_short": has_short,
+    }
+
+
 def _fetch_stock_prices(symbols: List[str]) -> Dict[str, float]:
     """Live spot prices for ``symbols`` -- the single stock-quote seam for
     paper-position marking.
@@ -329,11 +397,13 @@ def _option_mark_per_share(
 
 Base = declarative_base()
 
-#: The two paper ledgers (``PaperAccountStore(ledger=...)``): the main FMP paper
-#: account and the separate paper-lab ledger (execution/paper_lab_ledger.py).
+#: The paper ledgers (``PaperAccountStore(ledger=...)``): the main FMP paper
+#: account, the separate paper-lab ledger (execution/paper_lab_ledger.py) and
+#: the separate paper-sleeves ledger (execution/paper_sleeves_ledger.py).
 LEDGER_MAIN = "main"
 LEDGER_LAB = "lab"
-_LEDGERS = frozenset({LEDGER_MAIN, LEDGER_LAB})
+LEDGER_SLEEVES = "sleeves"
+_LEDGERS = frozenset({LEDGER_MAIN, LEDGER_LAB, LEDGER_SLEEVES})
 
 class PaperAccount(Base):
     __tablename__ = 'paper_account'
@@ -789,6 +859,24 @@ _READ_INDEX_DDL = (
 )
 
 
+def _other_ledger_url(ledger: str) -> Optional[str]:
+    """The database URL the lab or sleeves ledger resolves to (through its
+    module's redirectable resolver), or None when it has none. Used only to
+    refuse building one separate ledger on the other's database. Never raises."""
+    try:
+        if ledger == LEDGER_LAB:
+            from execution.paper_lab_ledger import resolve_paper_lab_database_url as _r
+        elif ledger == LEDGER_SLEEVES:
+            from execution.paper_sleeves_ledger import resolve_paper_sleeves_database_url as _r
+        else:
+            return None
+        url, _reason = _r()
+        return url
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("paper store: %s ledger URL unresolved: %s", ledger, exc)
+        return None
+
+
 class PaperAccountStore:
 
     def __init__(self, db_url: Optional[str] = None, *, readonly: bool = False,
@@ -803,8 +891,14 @@ class PaperAccountStore:
         paper account, unchanged except that it refuses every ``lab/``
         strategy id. ``"lab"`` is the separate paper-lab ledger: it accepts
         ONLY ``lab/`` ids, never starts the transactions_store bridge, and may
-        not be built on the main database. Each ledger is its own database
-        file, so its one ``paper_account`` row is its own cash.
+        not be built on the main database. ``"sleeves"`` (2026-12-01,
+        ``execution/paper_sleeves_ledger.py``) is the separate paper-sleeves
+        ledger: it accepts ONLY paper-sleeve ids (forward-test, signal-module,
+        rule-arm), never starts the bridge, and may not be built on the main
+        or the lab database. From the sleeves switch, the main ledger refuses
+        a sleeve fill that opens or adds exposure (:meth:`_switch_refusal`).
+        Each ledger is its own database file, so its one ``paper_account``
+        row is its own cash.
 
         ``starting_cash`` seeds the ``paper_account`` row when it is first
         created (and is ``reset_account``'s default). None =
@@ -834,9 +928,31 @@ class PaperAccountStore:
                     "the lab ledger may not use the main paper database: its cash would be "
                     "the main account's cash"
                 )
+            # A lab/sleeves collision is refused on the sleeves side only (below
+            # and db_config.resolve_paper_sleeves_database_url): a wrong
+            # sleeves URL must not stop the live lab ledger.
+        if ledger == LEDGER_SLEEVES:
+            if not db_url:
+                raise ValueError(
+                    "the sleeves ledger needs an explicit db_url (execution/paper_sleeves_ledger.py)")
+            from db_config import same_database
+
+            if same_database(db_url, resolve_database_url()):
+                raise ValueError(
+                    "the sleeves ledger may not use the main paper database: its cash would be "
+                    "the main account's cash"
+                )
+            _other = _other_ledger_url(LEDGER_LAB)
+            if _other is not None and same_database(db_url, _other):
+                raise ValueError("the sleeves ledger may not use the paper-lab ledger's database")
         db_url = db_url or resolve_database_url()
         self._readonly = readonly
         self._shared_engine = shared_engine
+        # Why the last refused fills were refused, by client_order_id
+        # (:meth:`pop_refusal_reason`), so the broker reports the real reason
+        # instead of a generic one. Bounded; never persisted.
+        self._refusal_reasons: Dict[str, str] = {}
+        self._refusal_lock = threading.Lock()
         # Saved so any store this instance lazily constructs against the SAME
         # database (e.g. the decision-snapshot store below) binds to the
         # exact db_url THIS instance was built with, rather than
@@ -875,15 +991,16 @@ class PaperAccountStore:
         if not readonly:
             self._ensure_account_exists()
             self._ensure_read_indexes()
-            # The lab ledger never feeds transactions_store (Kelly), whatever
-            # the bridge setting says: lab trades are not model outcomes.
+            # The lab and sleeves ledgers never feed transactions_store
+            # (Kelly), whatever the bridge setting says: their trades are not
+            # model outcomes.
             if (self._ledger == LEDGER_MAIN
                     and getattr(settings, "PAPER_TRADES_BRIDGE_TO_TRANSACTIONS_ENABLED", False)):
                 self._init_transactions_bridge(db_url)
 
     @property
     def ledger(self) -> str:
-        """``"main"`` or ``"lab"`` (see ``__init__``)."""
+        """``"main"``, ``"lab"`` or ``"sleeves"`` (see ``__init__``)."""
         return self._ledger
 
     def _seed_cash(self) -> float:
@@ -896,9 +1013,13 @@ class PaperAccountStore:
         """Why ``strategy_id`` may not trade on this ledger, or None.
 
         The main ledger refuses every ``lab/`` id; the lab ledger accepts only
-        ``lab/`` ids. Nothing is written for a refused order: a refused id
-        never leaves a row in the other ledger's database."""
+        ``lab/`` ids; the sleeves ledger accepts only paper-sleeve ids
+        (forward-test, signal-module, rule-arm). This is the structural check
+        only: the main ledger's date-keyed refusal of NEW sleeve exposure is
+        :meth:`_switch_refusal`. Nothing is written for a refused order: a
+        refused id never leaves a row in the other ledger's database."""
         from execution.lab_sleeve_ids import is_lab_strategy
+        from execution.module_sleeve_ids import is_paper_sleeve_strategy
 
         is_lab = is_lab_strategy(strategy_id)
         if self._ledger == LEDGER_MAIN and is_lab:
@@ -907,14 +1028,147 @@ class PaperAccountStore:
         if self._ledger == LEDGER_LAB and not is_lab:
             return (f"strategy_id {strategy_id!r} is not a lab sleeve; the paper-lab "
                     "ledger accepts only lab/<group>/<arm> ids")
+        if self._ledger == LEDGER_SLEEVES and (is_lab or not is_paper_sleeve_strategy(strategy_id)):
+            return (f"strategy_id {strategy_id!r} is not a paper sleeve; the paper-sleeves "
+                    "ledger accepts only forward-test, module/ and rulearm/ sleeve ids")
         return None
 
-    def _refuse_wrong_ledger(self, client_order_id: str, strategy_id: Optional[str]) -> bool:
-        """Log and return True when ``strategy_id`` is refused on this ledger."""
+    def _sleeve_entries_moved(self, strategy_id: Optional[str]) -> Optional[str]:
+        """Why sleeve entries have moved off the MAIN ledger for ``strategy_id``
+        (``execution.paper_sleeves_ledger.entries_moved_reason``: ``"date"``,
+        ``"marker"`` or ``"unreadable"``), or None: for every other ledger or
+        id, and while the switch is dormant. A failed marker read while the
+        switch date is unset reuses the last good "no marker" answer (see
+        ``entries_moved_reason``); only a process with no good read fails
+        closed, as ``"unreadable"``. Never raises."""
+        if self._ledger != LEDGER_MAIN:
+            return None
+        from execution.module_sleeve_ids import is_paper_sleeve_strategy
+
+        if not is_paper_sleeve_strategy(strategy_id):
+            return None
+        try:
+            from execution import paper_sleeves_ledger as _psl
+
+            return _psl.entries_moved_reason(engine=self.engine)
+        except Exception as exc:  # noqa: BLE001 -- fail closed
+            logger.error("Paper main ledger: sleeve switch state unreadable (%s); "
+                         "treating sleeve entries as moved.", exc)
+            return "unreadable"
+
+    def _switch_refusal(self, strategy_id: Optional[str], opening: bool) -> Optional[str]:
+        """Why a sleeve fill that ``opening`` (opens or adds exposure, flips
+        included) may not book on the main ledger after the sleeves switch,
+        or None. Reductions and closes of existing main positions are never
+        refused here: legacy sleeve positions wind down on main."""
+        if not opening:
+            return None
+        kind = self._sleeve_entries_moved(strategy_id)
+        if kind is None:
+            return None
+        from execution.paper_sleeves_ledger import main_entry_refusal_reason
+
+        return f"strategy_id {strategy_id!r}: {main_entry_refusal_reason(kind)}"
+
+    def _held_qty(self, strategy_id: Optional[str], symbol: Any) -> Optional[float]:
+        """The (symbol, strategy_id) position's quantity read WITHOUT the
+        account lock, 0.0 when none, None when it cannot be read."""
+        try:
+            with session_scope(self.Session) as session:
+                pos = (session.query(PaperPosition)
+                       .filter_by(symbol=str(symbol).upper().strip(), strategy_id=strategy_id)
+                       .first())
+                return float(pos.qty) if pos is not None else 0.0
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Paper %s ledger: position read for %s/%s failed (%s)",
+                           self._ledger, strategy_id, symbol, exc)
+            return None
+
+    def _held_reduction_exempt(self, strategy_id: Optional[str], symbol: Any,
+                               side: Any, qty: Any) -> bool:
+        """True when this SLEEVES ledger already holds a (symbol, strategy_id)
+        position whose id is no longer a recognised sleeve label (a removed
+        forward-test variant, say) and the fill only reduces or closes it: an
+        exit for a position the ledger already holds must still book. Never
+        for a lab id, an entry, a flip or an unreadable position."""
+        if self._ledger != LEDGER_SLEEVES or not strategy_id:
+            return False
+        from execution.lab_sleeve_ids import is_lab_strategy
+
+        if is_lab_strategy(strategy_id):
+            return False
+        held = self._held_qty(strategy_id, symbol)
+        if held is None or abs(held) <= _QTY_EPSILON:
+            return False
+        from execution.paper_sleeves_ledger import opens_exposure
+
+        side_s = str(getattr(side, "value", side) or "").lower().strip()
+        return not opens_exposure(held, side_s, qty)
+
+    def _note_refusal(self, client_order_id: str, reason: str) -> None:
+        with self._refusal_lock:
+            if len(self._refusal_reasons) >= 256:
+                self._refusal_reasons.pop(next(iter(self._refusal_reasons)), None)
+            self._refusal_reasons[str(client_order_id)] = reason
+
+    def pop_refusal_reason(self, client_order_id: str) -> Optional[str]:
+        """Why this store refused ``client_order_id``'s last fill on ledger
+        grounds (wrong ledger, or a sleeve entry on main after the switch), or
+        None when it did not (e.g. the fill failed for funds or inventory).
+        Popped: each refusal is reported once."""
+        with self._refusal_lock:
+            return self._refusal_reasons.pop(str(client_order_id), None)
+
+    def _structural_sleeve_refusal(self, strategy_id: Optional[str]) -> Optional[str]:
+        """:meth:`_ledger_refusal` plus: the main ledger refuses every paper
+        sleeve id outright. For the paths no sleeve runner uses
+        (multi-leg, roll, retag): simpler than deciding what "opening" means
+        for them, and nothing on main needs them for a sleeve."""
         reason = self._ledger_refusal(strategy_id)
+        if reason is not None or self._ledger != LEDGER_MAIN:
+            return reason
+        from execution.module_sleeve_ids import is_paper_sleeve_strategy
+
+        if is_paper_sleeve_strategy(strategy_id):
+            return (f"strategy_id {strategy_id!r} is a paper sleeve; the main ledger does not "
+                    "book multi-leg, roll or retag operations for sleeves")
+        return None
+
+    def ledger_refusal_for_intent(self, strategy_id: Optional[str], symbol: Any,
+                                  side: Any, qty: Any) -> Optional[str]:
+        """The broker's pre-quote check (``FMPPaperBroker`` step 1c): why this
+        order may not trade on this ledger, or None. The structural check plus,
+        on the main ledger after the sleeves switch, whether the order would
+        open or add sleeve exposure, read WITHOUT a lock from the existing
+        (symbol, strategy_id) position. ``apply_fill`` repeats the check under
+        the account lock and stays authoritative. Never raises: a position
+        that cannot be read counts as none (the order is then an entry)."""
+        reason = self._ledger_refusal(strategy_id)
+        if reason is not None:
+            if self._held_reduction_exempt(strategy_id, symbol, side, qty):
+                return None
+            return reason
+        if self._sleeve_entries_moved(strategy_id) is None:
+            return None
+        side_s = str(getattr(side, "value", side) or "").lower().strip()
+        current = self._held_qty(strategy_id, symbol)
+        if current is None:  # unknown position = treat as an entry
+            current = 0.0
+        from execution.paper_sleeves_ledger import opens_exposure
+
+        return self._switch_refusal(strategy_id, opens_exposure(current, side_s, qty))
+
+    def _refuse_wrong_ledger(self, client_order_id: str, strategy_id: Optional[str],
+                             *, structural_sleeves: bool = False) -> bool:
+        """Log and return True when ``strategy_id`` is refused on this ledger.
+        ``structural_sleeves`` also refuses every paper-sleeve id on the main
+        ledger (:meth:`_structural_sleeve_refusal`)."""
+        reason = (self._structural_sleeve_refusal(strategy_id) if structural_sleeves
+                  else self._ledger_refusal(strategy_id))
         if reason is None:
             return False
         logger.error("Paper %s ledger refused order %s: %s", self._ledger, client_order_id, reason)
+        self._note_refusal(client_order_id, reason)
         return True
 
     def release(self) -> None:
@@ -1304,10 +1558,15 @@ class PaperAccountStore:
         cost-basis placeholder (auto-exit rules, the circuit breaker's
         loss-velocity sampler) can tell a real mark from a fallback. A
         missing/zero/NaN quote is never used as a price.
+
+        Returns a ``_MarkedPrices`` dict whose ``unpriced`` carries the same
+        list, so ``get_account`` / ``get_account_and_positions`` /
+        ``_position_snapshots`` read it from this call's own result rather
+        than from the instance attribute afterwards (execution/unpriced_marks.py).
         """
         self.last_unpriced_symbols = []
         if not positions:
-            return {}
+            return _MarkedPrices()
 
         stock_symbols = set()
         option_positions = []
@@ -1320,7 +1579,7 @@ class PaperAccountStore:
                 stock_symbols.add(sym)
 
         spot_prices = _fetch_stock_prices(sorted(stock_symbols)) if stock_symbols else {}
-        prices: Dict[str, float] = {}
+        prices: Dict[str, float] = _MarkedPrices()
         unpriced: List[str] = []
 
         for p in positions:
@@ -1363,6 +1622,7 @@ class PaperAccountStore:
                 "and flagged unpriced.", len(unpriced), unpriced,
             )
         self.last_unpriced_symbols = unpriced
+        prices.unpriced = tuple(unpriced)
         return prices
 
     @staticmethod
@@ -1404,15 +1664,20 @@ class PaperAccountStore:
         # date; buying power stays cash-only until the cash moves.
         equity = cash + accrued
         self.last_unpriced_symbols = []
+        unpriced: List[str] = []
+        prices: Dict[str, float] = {}
         if positions:
             prices = self._resolve_position_prices(positions)
+            unpriced = _unpriced_of(prices, self.last_unpriced_symbols)
             for p in positions:
                 price = prices.get(p.symbol.upper(), p.avg_entry_price)
                 equity += (float(p.qty) * float(price))
 
+        fields = _unpriced_exposure_fields(positions, prices, unpriced)
         return AccountSnapshot(
             equity=equity, cash=cash, buying_power=self._buying_power(cash, positions),
-            mark_is_estimated=bool(self.last_unpriced_symbols),
+            mark_is_estimated=bool(unpriced) or fields["unpriced_value"] is None,
+            **fields,
         )
 
     @staticmethod
@@ -1458,6 +1723,15 @@ class PaperAccountStore:
                 .filter(PaperPosition.qty != 0, PaperPosition.strategy_id == strategy_id)
                 .all()
             )
+        return {str(r[0]).upper() for r in rows if r[0]}
+
+    def all_open_position_symbols(self) -> set:
+        """Symbols with a non-zero open position under any strategy id. Database
+        only. Any read failure raises, a missing table included (an existing
+        ledger without one is damaged, not empty), so a caller that protects
+        held names can tell "none" from "unknown"."""
+        with session_scope(self.Session) as session:
+            rows = session.query(PaperPosition.symbol).filter(PaperPosition.qty != 0).all()
         return {str(r[0]).upper() for r in rows if r[0]}
 
     def count_closed_trades(self, strategy_id: str) -> int:
@@ -2121,11 +2395,60 @@ class PaperAccountStore:
         prices = self._resolve_position_prices(positions)
         return self._position_snapshots(positions, prices)
 
+    def get_open_positions_for_strategies(self, strategy_ids: Iterable[str]) -> List[PositionSnapshot]:
+        """``get_open_positions`` for the open rows of ``strategy_ids`` only:
+        marks just those symbols (the paper-sleeve runners read their legacy
+        rows on the main ledger without marking main_pipeline's whole book;
+        execution/sleeve_ledgers.py). [] when none."""
+        ids = [str(s) for s in strategy_ids]
+        if not ids:
+            return []
+        if self._readonly:
+            try:
+                if not inspect(self.engine).has_table("paper_positions"):
+                    return []
+            except Exception:
+                return []
+        self.last_unpriced_symbols = []
+        with session_scope(self.Session) as session:
+            positions = self._detach_positions(
+                session.query(PaperPosition)
+                .filter(PaperPosition.qty != 0, PaperPosition.strategy_id.in_(ids))
+                .all()
+            )
+        if not positions:
+            return []
+        prices = self._resolve_position_prices(positions)
+        return self._position_snapshots(positions, prices)
+
+    def open_strategy_ids(self) -> List[str]:
+        """Distinct ``strategy_id`` of every open position, from the table
+        only (no quote fetch). Raises on a database error; [] for a read-only
+        store with no table yet."""
+        if self._readonly and not inspect(self.engine).has_table("paper_positions"):
+            return []
+        with session_scope(self.Session) as session:
+            rows = (session.query(PaperPosition.strategy_id)
+                    .filter(PaperPosition.qty != 0).distinct().all())
+        return sorted({str(r[0]) for r in rows if r[0]})
+
+    def open_symbols(self) -> List[str]:
+        """Upper-case symbols of every open position, from the table only (no
+        quote fetch). Raises on a database error; [] for a read-only store
+        with no table yet."""
+        if self._readonly and not inspect(self.engine).has_table("paper_positions"):
+            return []
+        with session_scope(self.Session) as session:
+            rows = (session.query(PaperPosition.symbol)
+                    .filter(PaperPosition.qty != 0).distinct().all())
+        return sorted({str(r[0]).upper().strip() for r in rows if r[0]})
+
     def _position_snapshots(self, positions: List[Any], prices: Dict[str, float]) -> List[PositionSnapshot]:
         """``PositionSnapshot``s for detached ``positions`` marked at ``prices``
-        (from ``_resolve_position_prices``, whose ``last_unpriced_symbols``
-        flags the cost-basis fallbacks)."""
-        unpriced = set(self.last_unpriced_symbols)
+        (from ``_resolve_position_prices``, whose result's ``unpriced`` flags
+        the cost-basis fallbacks; a plain dict falls back to
+        ``last_unpriced_symbols``)."""
+        unpriced = {str(s).upper().strip() for s in _unpriced_of(prices, self.last_unpriced_symbols)}
         results: List[PositionSnapshot] = []
         for p in positions:
             current_price = prices.get(p.symbol.upper(), p.avg_entry_price)
@@ -2177,12 +2500,18 @@ class PaperAccountStore:
 
         self.last_unpriced_symbols = []
         if not positions:
-            return AccountSnapshot(equity=cash + accrued, cash=cash, buying_power=cash), []
-        snapshots = self._position_snapshots(positions, self._resolve_position_prices(positions))
+            return AccountSnapshot(equity=cash + accrued, cash=cash, buying_power=cash,
+                                   unpriced_value=0.0), []
+        prices = self._resolve_position_prices(positions)
+        unpriced = _unpriced_of(prices, self.last_unpriced_symbols)
+        snapshots = self._position_snapshots(positions, prices)
         equity = cash + accrued + sum(float(ps.market_value) for ps in snapshots)
+        fields = _unpriced_exposure_fields(positions, prices, unpriced)
         return AccountSnapshot(
             equity=equity, cash=cash, buying_power=self._buying_power(cash, positions),
-            mark_is_estimated=any(ps.mark_is_estimated for ps in snapshots),
+            mark_is_estimated=(any(ps.mark_is_estimated for ps in snapshots)
+                               or fields["unpriced_value"] is None),
+            **fields,
         ), snapshots
 
     def reset_account(self, starting_cash: Optional[float] = None) -> None:
@@ -2373,6 +2702,10 @@ class PaperAccountStore:
         if self._readonly:
             raise RuntimeError("Cannot record entry snapshot in readonly mode.")
         _refusal = self._ledger_refusal(strategy_id or "untagged")
+        if _refusal is None:
+            # An entry snapshot records an opening trade: after the sleeves
+            # switch the main ledger takes none for a sleeve.
+            _refusal = self._switch_refusal(strategy_id, True)
         if _refusal is not None:
             raise ValueError(f"paper {self._ledger} ledger: {_refusal}")
 
@@ -2502,8 +2835,15 @@ class PaperAccountStore:
         """
         if self._readonly:
             raise RuntimeError("Cannot apply fill in readonly mode.")
-        if self._refuse_wrong_ledger(client_order_id, strategy_id):
+        # A sleeves-ledger exit for a held position whose id is no longer a
+        # recognised sleeve label still books (re-checked under the lock).
+        held_reduction_only = (self._ledger_refusal(strategy_id) is not None
+                               and self._held_reduction_exempt(strategy_id, symbol, side, qty))
+        if not held_reduction_only and self._refuse_wrong_ledger(client_order_id, strategy_id):
             return False
+        # Sleeves switch (execution/paper_sleeves_ledger.py): read before the
+        # account lock; whether THIS fill opens exposure is decided under it.
+        sleeve_entries_moved = self._sleeve_entries_moved(strategy_id)
         close_reason_val = self._normalize_close_reason(close_reason, default="flatten")
             
         side = side.lower().strip()
@@ -2574,6 +2914,28 @@ class PaperAccountStore:
                     elif side == "sell" and untagged_pos.qty > _QTY_EPSILON:
                         pos = untagged_pos
             current_qty = pos.qty if pos else 0.0
+
+            if held_reduction_only:
+                from execution.paper_sleeves_ledger import opens_exposure
+
+                if opens_exposure(current_qty, side, qty_val):
+                    _held_reason = (f"strategy_id {strategy_id!r} is not a paper sleeve; the "
+                                    "paper-sleeves ledger books only reductions of positions it "
+                                    "already holds under it")
+                    logger.error("Paper sleeves ledger refused order %s: %s", client_order_id, _held_reason)
+                    self._note_refusal(client_order_id, _held_reason)
+                    return False
+
+            if sleeve_entries_moved is not None:
+                from execution.paper_sleeves_ledger import main_entry_refusal_reason, opens_exposure
+
+                if opens_exposure(current_qty, side, qty_val):
+                    _switch_reason = (f"strategy_id {strategy_id!r}: "
+                                      f"{main_entry_refusal_reason(sleeve_entries_moved)}")
+                    # Nothing written: a refused sleeve entry leaves no row on main.
+                    logger.error("Paper main ledger refused order %s: %s", client_order_id, _switch_reason)
+                    self._note_refusal(client_order_id, _switch_reason)
+                    return False
 
             if side == "buy":
                 if pos and pos.qty < -_QTY_EPSILON:
@@ -2801,7 +3163,7 @@ class PaperAccountStore:
         """
         if self._readonly:
             raise RuntimeError("Cannot apply fill in readonly mode.")
-        if self._refuse_wrong_ledger(client_order_id, strategy_id):
+        if self._refuse_wrong_ledger(client_order_id, strategy_id, structural_sleeves=True):
             return False
 
         with session_scope(self.Session) as session:
@@ -3043,7 +3405,7 @@ class PaperAccountStore:
         """
         if self._readonly:
             raise RuntimeError("Cannot apply fill in readonly mode.")
-        if self._refuse_wrong_ledger(client_order_id, strategy_id):
+        if self._refuse_wrong_ledger(client_order_id, strategy_id, structural_sleeves=True):
             return False
 
         # Combine close and open legs
@@ -3423,6 +3785,28 @@ class PaperAccountStore:
             return session.get(
                 PaperCorporateAction, (symbol.upper().strip(), str(ex_date)[:10], action_type)
             ) is not None
+
+    def split_ex_dates(self, symbols: Iterable[str]) -> Dict[str, List[str]]:
+        """``{SYMBOL: [ex_date, ...]}`` of every split this ledger recorded for
+        the given symbols (ascending; symbols with none are absent). Read-only;
+        a ledger with no ``paper_corporate_actions`` table has none. Raises on
+        a database error (the caller fails closed). Batch review 16 br013: the
+        lab marks use it to tell a split the ledger knows from one it never
+        applied."""
+        syms = sorted({str(s).upper().strip() for s in symbols if s})
+        if not syms or not self._has_table("paper_corporate_actions"):
+            return {}
+        with session_scope(self.Session) as session:
+            rows = (
+                session.query(PaperCorporateAction.symbol, PaperCorporateAction.ex_date)
+                .filter(PaperCorporateAction.action_type == "split",
+                        PaperCorporateAction.symbol.in_(syms))
+                .all()
+            )
+        out: Dict[str, List[str]] = {}
+        for sym, ex in rows:
+            out.setdefault(str(sym).upper(), []).append(str(ex)[:10])
+        return {k: sorted(v) for k, v in out.items()}
 
     # How far back a fully closed position is still checked for a late-listed
     # split or a missed dividend (its closes are corrected / its dividend
@@ -4664,6 +5048,33 @@ class PaperAccountStore:
             rows = q.group_by(PaperCorporateActionEffect.strategy_id).all()
         return {str(sid): float(v or 0.0) for sid, v in rows if sid}
 
+    def corporate_action_effects_after(
+        self, strategy_ids: Iterable[str], after_ex_date: str
+    ) -> List[Dict[str, Any]]:
+        """Effects that changed a position or booked income for the given ids
+        (status applied, accrued or paid) whose ex-date is AFTER
+        ``after_ex_date``: a split or dividend effective after that session's
+        close. The paper lab's nightly mark reads it, because a mark values the
+        positions at that session's close and must not mix in a later action
+        (``docs/known_issues/lab_live_review_fixes_2026_11.md``, lr018).
+        Database only; [] when the ledger has no effects table yet. Raises on a
+        read error (the caller fails closed)."""
+        ids = [str(s) for s in strategy_ids]
+        if not ids or not self._ca_effects_table_ready():
+            return []
+        with session_scope(self.Session) as session:
+            rows = (
+                session.query(PaperCorporateActionEffect)
+                .filter(PaperCorporateActionEffect.strategy_id.in_(ids),
+                        PaperCorporateActionEffect.ex_date > str(after_ex_date)[:10],
+                        PaperCorporateActionEffect.status.in_(
+                            [CA_EFFECT_APPLIED, CA_EFFECT_ACCRUED, CA_EFFECT_PAID]))
+                .order_by(PaperCorporateActionEffect.id)
+                .all()
+            )
+            return [{"strategy_id": r.strategy_id, "symbol": r.symbol, "ex_date": r.ex_date,
+                     "action_type": r.action_type, "status": r.status} for r in rows]
+
     def corporate_action_attention(self, limit: int = 50) -> List[Dict[str, Any]]:
         """Ledger rows the operator must look at, newest first: skipped
         effects (position NOT adjusted / dividend NOT booked), late splits
@@ -4766,7 +5177,7 @@ class PaperAccountStore:
         if self._readonly:
             raise RuntimeError("Cannot retag position in readonly mode.")
         for _sid in (from_strategy_id, to_strategy_id):
-            _refusal = self._ledger_refusal(_sid)
+            _refusal = self._structural_sleeve_refusal(_sid)
             if _refusal is not None:
                 raise ValueError(f"paper {self._ledger} ledger: {_refusal}")
 

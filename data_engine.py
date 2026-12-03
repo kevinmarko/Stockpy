@@ -365,7 +365,7 @@ class IDataProvider(ABC):
         )
 
     @abstractmethod
-    def fetch_macro_history(self) -> pd.DataFrame:
+    def fetch_macro_history(self, observation_start: Optional[str] = None) -> pd.DataFrame:
         """Fetches historical macro series (at least VIXCLS, T10Y2Y; the real
         engine fetches ``FRED_MACRO_HISTORY_SERIES``) for regime models
         (e.g. regime/hmm_regime.py) that need an expanding-window time series rather
@@ -709,7 +709,7 @@ class DataEngine(IDataProvider):
             as_of={k: (as_of.get(k) if k in values else None) for k in order},
         )
 
-    def fetch_macro_history(self) -> pd.DataFrame:
+    def fetch_macro_history(self, observation_start: Optional[str] = None) -> pd.DataFrame:
         """
         Fetches full historical daily/monthly series for VIXCLS, T10Y2Y,
         BAMLH0A0HYM2 (HY OAS credit spread), BAA10Y (Moody's Seasoned Baa
@@ -746,9 +746,17 @@ class DataEngine(IDataProvider):
         fabricated placeholder rows) if FRED is unavailable or the fetch
         fails.
 
+        ``observation_start`` (``YYYY-MM-DD``, optional): ask FRED only for
+        observations on or after that date (``get_series(..., observation_start=...)``)
+        for EVERY series, so ``HistoricalStore.get_macro`` can top up just the tail it
+        lacks (plus a revision overlap) instead of re-downloading the whole history on
+        every refresh. One start for all series keeps the frame dense inside the
+        window, so a store upsert never writes NaN over a stored real value for a date
+        a series was not asked for. ``None`` (the default) is the full pull below.
+
         Deliberately FRED-only, unlike fetch_macro_raw() above (2026-07 FMP
-        integration): this method pulls the ENTIRE available history with no
-        date-range parameter (self.fred.get_series('T10Y2Y') with no `limit`),
+        integration): without ``observation_start`` this method pulls the ENTIRE
+        available history (self.fred.get_series('T10Y2Y') with no `limit`),
         which HistoricalStore.get_macro()'s top-up and
         regime/hmm_regime.py's expanding-window fit both depend on. FMP's
         /treasury-rates and /economic-indicators endpoints require an explicit
@@ -760,6 +768,9 @@ class DataEngine(IDataProvider):
         fetch_macro_raw() above.
         """
         _EMPTY_COLUMNS = list(FRED_MACRO_HISTORY_SERIES)
+        # Only an explicit start adds a kwarg, so a plain full pull calls
+        # get_series(series_id) exactly as before.
+        _kw = {"observation_start": observation_start} if observation_start else {}
 
         if not self.fred:
             logger.warning("FRED API not initialized. Cannot fetch macro history.")
@@ -772,7 +783,7 @@ class DataEngine(IDataProvider):
             # settings.FRED_REQUEST_TIMEOUT_SECONDS, not a whole-function budget.
             with _bounded_fred_timeout(settings.FRED_REQUEST_TIMEOUT_SECONDS):
                 series_list = [
-                    self.fred.get_series(series_id).rename(series_id)
+                    self.fred.get_series(series_id, **_kw).rename(series_id)
                     for series_id in FRED_MACRO_HISTORY_SERIES
                     if series_id not in FRED_MACRO_HISTORY_OPTIONAL_SERIES
                 ]
@@ -783,7 +794,7 @@ class DataEngine(IDataProvider):
                     continue
                 try:
                     with _bounded_fred_timeout(settings.FRED_REQUEST_TIMEOUT_SECONDS):
-                        series_list.append(self.fred.get_series(series_id).rename(series_id))
+                        series_list.append(self.fred.get_series(series_id, **_kw).rename(series_id))
                 except Exception as opt_exc:
                     logger.warning(
                         "fetch_macro_history: optional series %s unavailable (%s); "
@@ -1270,7 +1281,7 @@ class MockDataEngine(IDataProvider):
         on an instance still controls the snapshot."""
         return MacroRawSnapshot(values=self.fetch_macro_raw(), fabricated_keys=frozenset(), as_of={})
 
-    def fetch_macro_history(self) -> pd.DataFrame:
+    def fetch_macro_history(self, observation_start: Optional[str] = None) -> pd.DataFrame:
         """Deterministic synthetic VIXCLS/T10Y2Y history for tests -- long enough
         (500 trading days) for HMM fitting without requiring network access."""
         rng = np.random.RandomState(42)

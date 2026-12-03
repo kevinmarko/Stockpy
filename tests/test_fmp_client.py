@@ -586,14 +586,14 @@ class TestDeadEndpoint:
         resp.json.side_effect = ValueError("Expecting value")
         with patch("data.fmp_client.requests.get", return_value=resp) as get:
             with pytest.raises(FMPUnavailable, match="HTTP 402"):
-                _fmp_get("batch-quote", {"symbols": "AAPL,MSFT"})
+                _fmp_get("batch-aftermarket-quote", {"symbols": "AAPL,MSFT"})
         assert get.call_count == 1
-        assert is_endpoint_out_of_plan("batch-quote")
+        assert is_endpoint_out_of_plan("batch-aftermarket-quote")
         assert not is_endpoint_out_of_plan("quote")
 
         with patch("data.fmp_client.requests.get", return_value=_resp(200)) as get:
             with pytest.raises(FMPUnavailable):
-                _fmp_get("batch-quote", {"symbols": "AAPL"})
+                _fmp_get("batch-aftermarket-quote", {"symbols": "AAPL"})
         assert get.call_count == 0
 
     def test_402_that_is_not_a_plan_restriction_is_transient(self, clock, client_settings, monkeypatch):
@@ -795,10 +795,10 @@ class TestPlanSkipPersistence:
 
         with patch("data.fmp_client.requests.get", return_value=self._restricted_402()):
             with pytest.raises(FMPUnavailable):
-                _fmp_get("batch-quote", {"symbols": "AAPL"})
+                _fmp_get("batch-aftermarket-quote", {"symbols": "AAPL"})
         rec = _json.loads(skips_file.read_text())
         assert rec["schema_version"] == 2
-        (latch,) = rec["endpoints"]["batch-quote"]["latches"]
+        (latch,) = rec["endpoints"]["batch-aftermarket-quote"]["latches"]
         assert latch["reason"] == "HTTP 402"
         assert latch["pid"] == os.getpid()
         assert latch["first_latched_at"] == latch["last_latched_at"]
@@ -815,7 +815,7 @@ class TestPlanSkipPersistence:
         with caplog.at_level(logging.INFO, logger="data.fmp_client"):
             with patch("data.fmp_client.requests.get", return_value=self._restricted_402()):
                 with pytest.raises(FMPUnavailable):
-                    _fmp_get("batch-quote", {"symbols": "AAPL"})
+                    _fmp_get("batch-aftermarket-quote", {"symbols": "AAPL"})
         recs = [r for r in caplog.records if "not available on this account" in r.getMessage()]
         assert [r.levelno for r in recs] == [logging.ERROR]
 
@@ -825,9 +825,9 @@ class TestPlanSkipPersistence:
         with caplog.at_level(logging.INFO, logger="data.fmp_client"):
             with patch("data.fmp_client.requests.get", return_value=self._restricted_402()) as get:
                 with pytest.raises(FMPUnavailable):
-                    _fmp_get("batch-quote", {"symbols": "AAPL"})
+                    _fmp_get("batch-aftermarket-quote", {"symbols": "AAPL"})
             assert get.call_count == 1  # the file did NOT skip the request
-            assert fmp_client.is_endpoint_out_of_plan("batch-quote")
+            assert fmp_client.is_endpoint_out_of_plan("batch-aftermarket-quote")
         recs = [r for r in caplog.records if "not available on this account" in r.getMessage()]
         assert [r.levelno for r in recs] == [logging.INFO]
 
@@ -1020,8 +1020,14 @@ class TestEndpointWrappers:
     def test_batch_quote_sends_one_comma_joined_symbols_param(self, clock, client_settings):
         """One request for the whole universe instead of 33 — the single
         largest rate-limit saving available."""
-        with patch("data.fmp_client.requests.get", return_value=_resp()) as get:
-            batch_quote(["aapl", "MSFT", " nvda ", ""])
+        from data import fmp_client
+
+        # This account's plan refuses /batch-quote (NOT_IN_PLAN_PATHS); a plan
+        # that serves it gets one comma-joined request.
+        with patch.dict(fmp_client.NOT_IN_PLAN_PATHS):
+            fmp_client.NOT_IN_PLAN_PATHS.pop("batch-quote", None)
+            with patch("data.fmp_client.requests.get", return_value=_resp()) as get:
+                batch_quote(["aapl", "MSFT", " nvda ", ""])
         assert get.call_count == 1
         assert get.call_args.args[0].endswith("/batch-quote")
         assert get.call_args.kwargs["params"]["symbols"] == "AAPL,MSFT,NVDA"
@@ -1065,10 +1071,10 @@ class TestEndpointWrappers:
 
     def test_intraday_extended_flag_is_sent_only_when_asked(self, clock, client_settings):
         with patch("data.fmp_client.requests.get", return_value=_resp()) as get:
-            intraday("AAPL", "1min", from_date="2026-11-18", to_date="2026-11-18")
+            intraday("AAPL", "5min", from_date="2026-11-18", to_date="2026-11-18")
         assert "extended" not in get.call_args.kwargs["params"]
         with patch("data.fmp_client.requests.get", return_value=_resp()) as get:
-            intraday("AAPL", "1min", extended=True)
+            intraday("AAPL", "5min", extended=True)
         assert get.call_args.kwargs["params"]["extended"] == "true"
         assert get.call_args.kwargs["timeout"]
 
@@ -1387,3 +1393,124 @@ class TestRequestSkippedSubclass:
                 _fmp_get("quote", {"symbol": "MSFT"})
         assert get.call_count == 0
         assert exc.value.cause == "cooldown"
+
+
+# ---------------------------------------------------------------------------
+# FMP plan PR 2a: measured plan table, HTTP 400, paths, country, strict pages
+# ---------------------------------------------------------------------------
+from data import fmp_client as _fmp_client_module  # noqa: E402
+
+
+class TestPlanTableAndBadRequest:
+    @pytest.mark.parametrize("path", sorted(_fmp_client_module.NOT_IN_PLAN_PATHS))
+    def test_measured_out_of_plan_endpoints_make_zero_calls(self, clock, client_settings, path):
+        from data.fmp_client import FMPRequestSkipped, is_endpoint_out_of_plan, is_outage
+
+        with patch("data.fmp_client.requests.get") as get:
+            with pytest.raises(FMPRequestSkipped) as exc:
+                _fmp_get(path, {"symbol": "AAPL"})
+        get.assert_not_called()
+        assert exc.value.cause == "not_in_plan"
+        assert not is_outage(exc.value)
+        assert is_endpoint_out_of_plan(path)
+
+    def test_400_raises_is_not_an_outage_and_never_latches(self, clock, client_settings):
+        from data import fmp_client
+
+        bad = _resp(400, payload={"Error Message": "Invalid date"})
+        with patch("data.fmp_client.requests.get", return_value=bad) as get:
+            with pytest.raises(fmp_client.FMPBadRequest) as exc:
+                historical_eod("AAPL", variant="full", from_date="2026-13-01")
+        assert get.call_count == 1  # not retried
+        assert exc.value.kind == "http_400" and not fmp_client.is_outage(exc.value)
+        assert not fmp_client.is_endpoint_out_of_plan("historical-price-eod/full")
+        with patch("data.fmp_client.requests.get", return_value=_resp(200)) as get:
+            assert historical_eod("AAPL", variant="full") == [{"symbol": "AAPL"}]
+        assert get.call_count == 1
+
+    @pytest.mark.parametrize("status", [200, 402, 403, 429])
+    def test_a_quota_body_never_latches(self, clock, client_settings, monkeypatch, status):
+        from data import fmp_client
+
+        monkeypatch.setattr(settings, "FMP_MAX_RETRIES", 0)
+        resp = _resp(status)
+        resp.text = "Limit Reach . Please upgrade your plan or visit our documentation"
+        resp.content = resp.text.encode()
+        with patch("data.fmp_client.requests.get", return_value=resp):
+            with pytest.raises(FMPUnavailable) as exc:
+                _fmp_get("quote", {"symbol": "AAPL"})
+        assert exc.value.kind == "http_quota"
+        assert not fmp_client.is_endpoint_out_of_plan("quote")
+
+    def test_economics_calendar_sends_the_country(self, clock, client_settings):
+        from data.fmp_client import economics_calendar
+
+        with patch("data.fmp_client.requests.get", return_value=_resp(200, payload=[])) as get:
+            economics_calendar("2026-12-01", "2026-12-31", country="US")
+        assert get.call_args.kwargs["params"]["country"] == "US"
+        with patch("data.fmp_client.requests.get", return_value=_resp(200, payload=[])) as get:
+            economics_calendar("2026-12-01", "2026-12-31")
+        assert "country" not in get.call_args.kwargs["params"]
+
+    def test_peers_uses_the_stock_peers_path(self, clock, client_settings):
+        from data.fmp_client import peers
+
+        with patch("data.fmp_client.requests.get", return_value=_resp()) as get:
+            peers("aapl")
+        assert get.call_args.args[0].endswith("/stock-peers")
+
+    def test_standard_deviation_wrapper_is_gone(self):
+        from data import fmp_client
+
+        assert not hasattr(fmp_client, "standard_deviation")
+
+
+def _page(*dates):
+    return [{"date": d, "close": 1.0} for d in dates]
+
+
+class TestStrictFullRange:
+    def _run(self, pages, **kw):
+        from data import fmp_client
+
+        calls = []
+
+        def fake(symbol, *, variant, from_date=None, to_date=None, job=None):
+            calls.append((from_date, to_date, job))
+            item = pages.pop(0)
+            if isinstance(item, Exception):
+                raise item
+            return item
+
+        with patch.object(fmp_client, "historical_eod", side_effect=fake):
+            out = fmp_client.historical_eod_full_range("SPY", variant="full", from_date="2000-01-01",
+                                                       to_date="2026-12-01", **kw)
+        return out, calls
+
+    def test_a_failed_follow_up_page_raises_in_strict_mode(self):
+        from data.fmp_client import FMPIncompletePages, is_outage
+
+        with pytest.raises(FMPIncompletePages) as exc:
+            self._run([_page("2010-01-04", "2026-12-01"), FMPUnavailable("boom", kind="http_5xx")], strict=True)
+        assert not is_outage(exc.value)
+        # The default keeps returning the partial window (unchanged callers).
+        out, _ = self._run([_page("2010-01-04", "2026-12-01"), FMPUnavailable("boom", kind="http_5xx")])
+        assert [r["date"] for r in out] == ["2010-01-04", "2026-12-01"]
+
+    def test_an_empty_follow_up_is_an_answer_not_a_failure(self):
+        out, calls = self._run([_page("2010-01-04", "2026-12-01"), []], strict=True)
+        assert [r["date"] for r in out] == ["2010-01-04", "2026-12-01"]
+        assert calls[1][1] == "2010-01-03"
+
+    def test_no_new_earlier_dates_or_max_requests_raise_in_strict_mode(self):
+        from data.fmp_client import FMPIncompletePages
+
+        with pytest.raises(FMPIncompletePages):
+            self._run([_page("2010-01-04"), _page("2010-01-04")], strict=True)
+        with pytest.raises(FMPIncompletePages):
+            self._run([_page("2010-01-04"), _page("2005-01-03")], strict=True, max_requests=2)
+
+    def test_job_is_passed_to_every_page(self):
+        job = object()
+        _, calls = self._run([_page("2010-01-04"), _page("2000-01-01")], job=job)
+        assert [c[2] for c in calls] == [job, job]

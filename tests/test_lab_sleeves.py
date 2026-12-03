@@ -196,6 +196,53 @@ def test_unfillable_name_spreads_its_weight_like_the_backtest(lab):
     assert plan["unfillable"] == ["BBB"] and plan["target_qty"] == {"AAA": 50.0}
 
 
+L4_TREND = "lab/l4_etf_trend/trend"
+L4_60_40 = "lab/l4_etf_trend/sixty_forty"
+
+
+def _enable_l4(lab):
+    edir = le.eligibility_dir(lab["out"])
+    (edir / "l4_etf_trend.json").write_text(json.dumps({
+        "group": "l4_etf_trend", "trades": True, "start": "2027-01-04",
+        "sleeves": {"trend": L4_TREND, "sixty_forty": L4_60_40}}))
+    write_target(lab["out"], L4_TREND, "2026-12-31", "2027-01-04", {"SPY": 0.5, "IEF": 0.3, "BIL": 0.2})
+    write_target(lab["out"], L4_60_40, "2026-12-31", "2027-01-04", {"SPY": 0.6, "IEF": 0.4})
+    lab["broker"].quotes.update({"SPY": 100.0, "IEF": 50.0, "BIL": 10.0})
+
+
+def test_l4_never_plans_a_degraded_book_when_a_name_has_no_quote(lab):
+    # Decision 5 (L4): a partial book is a different (levered) strategy, so no plan is written
+    # while any target name is unquoted; the plan is write-once, so a degraded one would stick.
+    _enable_l4(lab)
+    del lab["broker"].quotes["BIL"]
+    rep = run(lab)
+    row = next(r for r in rep.sleeves if r["strategy_id"] == L4_TREND)
+    assert "BIL" in row["skip"] and "next cycle" in row["skip"]
+    assert not ls_mod.plan_path(lab["out"], L4_TREND, FILL).exists()
+    assert held(lab["broker"], L4_TREND) == {}
+    # The 60/40 arm has every name quoted and plans as before.
+    assert ls_mod.plan_path(lab["out"], L4_60_40, FILL).exists()
+    # The quote returns at the next cycle: the full book is planned.
+    lab["broker"].quotes["BIL"] = 10.0
+    run(lab, now=datetime(2027, 1, 4, 16, 30, tzinfo=timezone.utc))
+    plan = json.loads(ls_mod.plan_path(lab["out"], L4_TREND, FILL).read_text())
+    assert plan["unfillable"] == [] and set(plan["target_qty"]) == {"SPY", "IEF", "BIL"}
+
+
+def test_l4_with_every_name_quoted_plans_as_before(lab):
+    _enable_l4(lab)
+    run(lab)
+    plan = json.loads(ls_mod.plan_path(lab["out"], L4_TREND, FILL).read_text())
+    assert plan["unfillable"] == [] and plan["target_qty"] == {"SPY": 25.0, "IEF": 30.0, "BIL": 100.0}
+
+
+def test_complete_book_rule_comes_from_the_registry_and_covers_only_l4():
+    from execution import lab_registry as lr
+
+    assert lr.requires_complete_book(L4_TREND) and lr.requires_complete_book(L4_60_40)
+    assert not lr.requires_complete_book(LOSERS) and not lr.requires_complete_book(EW)
+
+
 def test_lack_of_cash_is_skipped_and_recorded(lab):
     lab["broker"].cash = 1000.0
     run(lab)
@@ -525,3 +572,128 @@ def test_deadline_passed_during_rate_wait_defers_the_order(lab):
     statuses = {o["status"] for s in rep.sleeves for o in s.get("orders", [])}
     assert statuses == {"deferred: step deadline"}
     assert rep.deferred >= 1
+
+
+# ---------------------------------------------------------------------------
+# Unpriced marks on the lab ledger (execution/unpriced_marks.py, 2026-11-30)
+# ---------------------------------------------------------------------------
+
+class UnpricedLabBroker(FakeLabBroker):
+    """A lab book where ``ZZZ`` (another arm's holding) has no live quote: the
+    store values it at cost and flags it, account and position alike."""
+
+    def __init__(self, quotes, zzz_value):
+        super().__init__(quotes)
+        self.pos[("lab/control/other", "ZZZ")] = [zzz_value / 10.0, 10.0]
+        self.cash -= zzz_value
+
+    async def get_open_positions(self):
+        import dataclasses
+
+        return [dataclasses.replace(p, mark_is_estimated=True) if p.symbol == "ZZZ" else p
+                for p in await super().get_open_positions()]
+
+    async def get_account(self):
+        import dataclasses
+
+        acct = await super().get_account()
+        q, avg = self.pos[("lab/control/other", "ZZZ")]
+        return dataclasses.replace(acct, mark_is_estimated=True, unpriced_value=q * avg,
+                                   unpriced_symbols=("ZZZ",))
+
+
+def _lab_sod(lab):
+    from execution import start_of_day_equity as sod
+
+    path = Path(settings.OUTPUT_DIR) / sod.LEDGER_FILENAMES["lab"]
+    return json.loads(path.read_text()) if path.exists() else None
+
+
+def test_lab_records_start_of_day_and_buys_with_a_small_unpriced_holding(lab, monkeypatch):
+    monkeypatch.setattr(settings, "OUTPUT_DIR", lab["out"], raising=False)
+    broker = UnpricedLabBroker(lab["broker"].quotes, zzz_value=200.0)  # 0.2% of $100,000
+    rep = run(lab, broker=broker)
+    assert rep.ran
+    doc = _lab_sod(lab)
+    assert doc is not None and doc["equity"] == pytest.approx(100_000.0)
+    assert doc["unpriced_symbols"] == ["ZZZ"]
+    assert held(broker, LOSERS)  # the BUYs went through
+
+
+def test_lab_over_the_limit_records_nothing_and_blocks_buys(lab, monkeypatch):
+    monkeypatch.setattr(settings, "OUTPUT_DIR", lab["out"], raising=False)
+    broker = UnpricedLabBroker(lab["broker"].quotes, zzz_value=2_000.0)  # 2% > 0.5%
+    rep = run(lab, broker=broker)
+    assert rep.ran
+    assert _lab_sod(lab) is None
+    assert held(broker, LOSERS) == {}
+    assert all(i.side.value != "buy" for i in broker.orders)
+
+
+def test_lab_preview_with_an_unpriced_holding_writes_no_start_of_day(lab, monkeypatch):
+    monkeypatch.setattr(settings, "OUTPUT_DIR", lab["out"], raising=False)
+    broker = UnpricedLabBroker(lab["broker"].quotes, zzz_value=200.0)
+    rep = run(lab, now=datetime(2027, 1, 2, 15, tzinfo=timezone.utc), broker=broker, preview=True)
+    assert rep.ran and broker.orders == []
+    assert _lab_sod(lab) is None
+
+
+# ---------------------------------------------------------------------------
+# sw111: missing macro data keeps the macro kill switch on for lab orders
+# ---------------------------------------------------------------------------
+
+def _unavailable_macro():
+    from dto_models import MacroEconomicDTO
+
+    nan = float("nan")
+    return MacroEconomicDTO(yield_curve_10y_2y=nan, high_yield_oas=nan, inflation_rate=nan,
+                            vix_value=nan, sahm_rule_indicator=nan, data_unavailable=True)
+
+
+def test_missing_macro_data_keeps_the_macro_check_and_blocks_lab_buys(lab, monkeypatch):
+    """The regime-veto skip used to drop macro_kill_switch even when the macro
+    data was missing, so lab BUYs went through a missing-data fail-closed
+    that main_pipeline and the rule-arm sleeves keep."""
+    monkeypatch.setattr(settings, "MACRO_REGIME_GATE_ENABLED", True, raising=False)
+    run(lab, macro_dto=_unavailable_macro())
+    assert held(lab["broker"], LOSERS) == {}
+    assert held(lab["broker"], EW) == {}
+
+
+def test_measured_macro_still_skips_the_regime_veto_for_lab_buys(lab, monkeypatch):
+    from dto_models import MacroEconomicDTO
+
+    monkeypatch.setattr(settings, "MACRO_REGIME_GATE_ENABLED", True, raising=False)
+    # Measured and in a kill-switch state (VIX 40): the paper regime skip
+    # still lets the lab trade, exactly as before.
+    stressed = MacroEconomicDTO(yield_curve_10y_2y=0.5, high_yield_oas=3.5, inflation_rate=2.0,
+                                vix_value=40.0, sahm_rule_indicator=0.0)
+    assert stressed.killSwitch and not stressed.data_unavailable
+    run(lab, macro_dto=stressed)
+    assert held(lab["broker"], LOSERS) == {"AAA": 25.0, "BBB": 50.0}
+
+
+# lr036 (review 2026-11-30): a partly invested target (L1's managed arm below
+# full exposure) keeps the rest in cash, in the plan and end to end.
+
+def test_plan_targets_keeps_a_partly_invested_targets_cash():
+    q, unf = ls_mod.plan_targets({"A": 0.3, "B": 0.3}, {"A": 10.0, "B": 20.0}, 1000.0)
+    assert q == {"A": 30.0, "B": 15.0} and unf == []
+    assert 30.0 * 10.0 + 15.0 * 20.0 == pytest.approx(600.0)   # 60% invested, 40% cash
+    # A name with no quote spreads its weight over the rest; the total stays 60%.
+    q, unf = ls_mod.plan_targets({"A": 0.3, "B": 0.3}, {"A": 10.0}, 1000.0)
+    assert q == {"A": 60.0} and unf == ["B"]
+
+
+def test_a_partly_invested_target_keeps_its_cash_end_to_end(lab):
+    write_target(lab["out"], LOSERS, "2026-12-31", "2027-01-04", {"AAA": 0.3, "BBB": 0.3})
+    cash0 = lab["broker"].cash
+    rep = run(lab)
+    assert rep.ran, rep.reason
+    assert held(lab["broker"], LOSERS) == {"AAA": 15.0, "BBB": 30.0}       # 1500 / 100, 1500 / 50
+    spent_on_losers = sum(o.qty * lab["broker"].quotes[o.symbol] for o in lab["broker"].orders
+                          if o.strategy_id == LOSERS)
+    assert spent_on_losers == pytest.approx(3000.0)                       # 60% of 5,000; 2,000 stays cash
+    plan = json.loads(ls_mod.plan_path(lab["out"], LOSERS, FILL).read_text())
+    assert plan["invested"] == pytest.approx(0.6) and plan["nav"] == pytest.approx(5000.0)
+    assert lab["broker"].cash == pytest.approx(cash0 - 3000.0 - 5000.0)  # EW is fully invested

@@ -400,6 +400,7 @@ def _empty_portfolio(error: Optional[str], now: datetime) -> Dict[str, Any]:
         "unrealized_pl": None,
         "unpriced_positions": 0,
         "positions": [],
+        "ledgers": None,
         "owners": [],
         "contributors": [],
         "detractors": [],
@@ -409,8 +410,49 @@ def _empty_portfolio(error: Optional[str], now: datetime) -> Dict[str, Any]:
     }
 
 
-def compute_portfolio(*, store: Any = None, now: Optional[datetime] = None) -> Dict[str, Any]:
-    """``PaperPortfolioResponse``. Never raises."""
+def _ledger_block(rows: List[Dict[str, Any]], equity: Optional[float], cash: Optional[float],
+                  available: bool = True, reason: Optional[str] = None) -> Dict[str, Any]:
+    """One ledger's totals, as ``account`` (plus availability)."""
+    long_v, short_v = _exposure(rows)
+    gross, net = long_v - short_v, long_v + short_v
+    return {"available": available, "reason": reason, "equity": equity, "cash": cash,
+            "long_value": long_v, "short_value": short_v, "gross_exposure": gross,
+            "net_exposure": net, "gross_pct": _pct(gross, equity), "net_pct": _pct(net, equity),
+            "positions": len(rows), "unpriced_positions": sum(1 for r in rows if r["market_value"] is None)}
+
+
+def _sleeves_ledger_rows(store: Any, now: datetime, sleeves_store: Any
+                         ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    """The paper-sleeves ledger's positions (rows tagged ``ledger`` "sleeves")
+    and its totals block. Before the switch there is nothing (an empty,
+    available block, or not created yet); a ledger that must be read but
+    cannot be is an unavailable block, never a silent zero."""
+    try:
+        if sleeves_store is None:
+            from execution.paper_sleeves_ledger import sleeves_reader_store
+
+            sleeves_store = sleeves_reader_store(main_engine=getattr(store, "engine", None))
+        if sleeves_store is None:
+            return [], _ledger_block([], None, None, False, "paper-sleeves ledger not created yet")
+        rows, equity, cash, snapshot_ids = _position_rows(sleeves_store, now)
+        _enrich_positions(rows, sleeves_store, snapshot_ids)
+        for r in rows:
+            r["ledger"] = "sleeves"
+        return rows, _ledger_block(rows, equity, cash)
+    except Exception as exc:  # noqa: BLE001 -- the main book is still shown
+        logger.warning("paper portfolio: sleeves ledger unreadable: %s", exc)
+        return [], _ledger_block([], None, None, False, f"paper-sleeves ledger unreadable: {_err(exc)}")
+
+
+def compute_portfolio(*, store: Any = None, now: Optional[datetime] = None,
+                      sleeves_store: Any = None) -> Dict[str, Any]:
+    """``PaperPortfolioResponse``. Never raises.
+
+    ``positions`` also lists the paper-sleeves ledger's positions (from the
+    switch the paper sleeves open there; ``execution/paper_sleeves_ledger.py``),
+    each row tagged ``ledger``. ``account``, ``owners``, ``concentration``,
+    ``unrealized_pl`` and the realized block stay the MAIN account's (unchanged
+    by the switch); ``ledgers`` holds each ledger's own totals."""
     now = now or _now()
     try:
         if store is None:
@@ -419,9 +461,12 @@ def compute_portfolio(*, store: Any = None, now: Optional[datetime] = None) -> D
             store = PaperAccountStore(readonly=True, shared_engine=True)
         rows, equity, cash, snapshot_ids = _position_rows(store, now)
         _enrich_positions(rows, store, snapshot_ids)
+        for r in rows:
+            r["ledger"] = "main"
     except Exception as exc:  # noqa: BLE001
         logger.warning("paper portfolio: positions unreadable: %s", exc)
         return _empty_portfolio(f"paper positions unreadable: {_err(exc)}", now)
+    s_rows, s_block = _sleeves_ledger_rows(store, now, sleeves_store)
 
     try:
         error: Optional[str] = None
@@ -452,7 +497,8 @@ def compute_portfolio(*, store: Any = None, now: Optional[datetime] = None) -> D
             },
             "unrealized_pl": _sum_or_none([r["unrealized_pl"] for r in rows]),
             "unpriced_positions": sum(1 for r in rows if r["market_value"] is None),
-            "positions": rows,
+            "positions": rows + s_rows,
+            "ledgers": {"main": _ledger_block(rows, equity, cash), "sleeves": s_block},
             "owners": _owners(rows, equity),
             "contributors": contributors,
             "detractors": detractors,

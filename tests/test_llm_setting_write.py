@@ -267,27 +267,20 @@ class TestLlmSettingWriteLivePatch:
         row = next(r for r in status["capabilities"] if r["key"] == "claude_commentary")
         assert row["active_provider"] == "gemini"
 
-    def test_key_outside_the_ai_control_center_family_does_not_live_patch(self):
-        """KELLY_FRACTION is in ALLOWED_KEYS (so validate_toggle_write lets it
-        through) but is NOT one of the AI Control Center's known-uncached
-        keys -- it's captured into sizing engine objects at construction
-        time elsewhere, so live-patching it here would create a misleading
-        half-live state. Must fall back to the honest next_daemon_restart
-        contract instead of guessing it's safe."""
+    def test_key_outside_the_ai_control_center_family_is_refused(self):
+        """KELLY_FRACTION is in ALLOWED_KEYS but is NOT one of the AI Control
+        Center's own keys (``LIVE_PATCHABLE_KEYS``). It used to be written to
+        .env here with an honest "next_daemon_restart"; since the sweep fix
+        (sw149) this endpoint writes only its own keys, so it is a 403 and
+        nothing is written or patched (it has its own settings editor)."""
         original = settings.KELLY_FRACTION
-        try:
-            with mock.patch.object(settings, "FOLLOW_API_TOKEN", _CMD_TOKEN):
-                with mock.patch.object(settings, "LLM_WRITES_ENABLED", True):
-                    with mock.patch.object(pilots_api.env_io, "write_setting"):
-                        resp = _put("KELLY_FRACTION", "0.75")
-            assert resp.status_code == 200
-            body = resp.json()
-            assert body["applies"] == "next_daemon_restart"
-            assert "not patched in-process" in body["note"]
-            # And it genuinely was NOT mutated.
-            assert settings.KELLY_FRACTION == original
-        finally:
-            settings.KELLY_FRACTION = original
+        with mock.patch.object(settings, "FOLLOW_API_TOKEN", _CMD_TOKEN):
+            with mock.patch.object(settings, "LLM_WRITES_ENABLED", True):
+                with mock.patch.object(pilots_api.env_io, "write_setting") as w:
+                    resp = _put("KELLY_FRACTION", "0.75")
+        assert resp.status_code == 403
+        assert w.call_count == 0
+        assert settings.KELLY_FRACTION == original
 
 
 class TestLlmSettingWriteValidation:
@@ -311,6 +304,44 @@ class TestLlmSettingWriteValidation:
                     resp = _put("NOT_A_REAL_SETTING", "whatever")
         assert resp.status_code == 403
         assert w.call_count == 0
+
+    @pytest.mark.parametrize(
+        "key,value",
+        [
+            ("ADVISORY_ONLY", False),
+            ("DRY_RUN", False),
+            ("ROBINHOOD_EXECUTION_MODE", "live"),
+            ("DAEMON_AGENTIC_QUEUE_MODE", "primary"),
+            ("PAPER_TRADING", False),
+            ("ROBINHOOD_MAX_NOTIONAL_PER_ORDER", "5000"),
+        ],
+    )
+    def test_dangerous_keys_are_refused_with_no_write_anywhere(self, key, value):
+        """sw149: these are ALLOWED_KEYS members (GUI-writable) and
+        settings_keysets.DANGEROUS_KEYS members (typed confirmation). This
+        endpoint has no confirmation step, so it must refuse them before
+        touching .env, the runtime-flags store or the live settings object."""
+        before = getattr(settings, key)
+        with mock.patch.object(settings, "FOLLOW_API_TOKEN", _CMD_TOKEN):
+            with mock.patch.object(settings, "LLM_WRITES_ENABLED", True):
+                with mock.patch.object(pilots_api.env_io, "write_setting") as w, \
+                        mock.patch("runtime_flags_writer.sync_override_after_env_write") as sync:
+                    resp = _put(key, value)
+        assert resp.status_code == 403
+        assert w.call_count == 0
+        assert sync.call_count == 0
+        assert getattr(settings, key) == before
+
+    def test_every_key_the_webapp_can_send_is_still_accepted(self):
+        """The AI Control Center sends only a capability's toggle_key or
+        provider_selector_setting; every one of them must still pass."""
+        from shared.ai_control_center import CAPABILITIES, validate_toggle_write
+
+        keys = {c.toggle_key for c in CAPABILITIES if c.toggle_key}
+        keys |= {c.provider_selector_setting for c in CAPABILITIES if c.provider_selector_setting}
+        assert keys
+        for key in keys:
+            validate_toggle_write(key)
 
     def test_validate_toggle_write_errors_are_env_io_classes(self):
         """Sanity: the exception classes the endpoint catches are literally the

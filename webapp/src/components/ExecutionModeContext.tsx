@@ -1,7 +1,8 @@
 import type { ReactNode } from "react";
 import { api } from "../api/client";
 import { useApi } from "../hooks/useApi";
-import { useAutoPoll } from "../hooks/useAutoPoll";
+import { usePoll } from "../hooks/usePoll";
+import { useAutoRefresh } from "./AutoRefreshContext";
 import type { AutomationStatus } from "../api/types";
 import { ExecutionModeCtx, type ExecutionMode, type ExecutionModeLabel } from "../context/executionModeContext";
 
@@ -29,6 +30,9 @@ import { ExecutionModeCtx, type ExecutionMode, type ExecutionModeLabel } from ".
 // edit.
 // ---------------------------------------------------------------------------
 
+/** Poll cadence for GET /automation/status (kill switch, execution mode). */
+const AUTOMATION_POLL_MS = 30_000;
+
 /**
  * Provider — wraps the app near the root (inside ToastProvider and
  * AutoRefreshProvider so useAutoPoll is available).
@@ -39,10 +43,12 @@ export function ExecutionModeProvider({ children }: { children: ReactNode }) {
     []
   );
 
-  useAutoPoll(reload, "portfolio", {
-    enabled: !loading,
-    hasError: error != null,
-  });
+  // Kill-switch / advisory status is safety telemetry: a stale reading is a safety
+  // issue, not a battery optimization. It is gated on its own toggle
+  // (safetyTelemetryEnabled) and interval, not the 'portfolio' auto-refresh
+  // category (off by default, and gated by market session / tab visibility).
+  const { safetyTelemetryEnabled } = useAutoRefresh();
+  usePoll(reload, AUTOMATION_POLL_MS, safetyTelemetryEnabled);
 
   const mode: ExecutionModeLabel = !data
     ? "UNKNOWN"

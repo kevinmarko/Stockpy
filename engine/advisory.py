@@ -629,6 +629,13 @@ class Recommendation:
     # pins every other field byte-identical). Empty when no rule fired.
     # Trailing default keeps existing positional constructions unaffected.
     forecast_effects: Tuple[str, ...] = ()
+    # Where ``current_price`` came from: "live_quote" (a /quote this call),
+    # "bar_close" (the newest stored bar close: the symbol was outside the
+    # cycle's live-quote set, or the quote failed) or "unavailable" (no price at
+    # all; a fallback HOLD). ``price_as_of`` is the bar's date for "bar_close",
+    # else None. Informational: no score, conviction or data_quality reads them.
+    price_source: str = "live_quote"
+    price_as_of: Optional[str] = None
 
 
 # Stable tags for Recommendation.forecast_effects (forecasting rebuild F6a).
@@ -908,6 +915,7 @@ def evaluate(
     historical_store: Optional[Any] = None,
     persist_forecast: bool = True,
     macro_dto_is_fallback: bool = False,
+    live_quote: bool = True,
 ) -> Recommendation:
     """Produce a holding-aware advisory recommendation for ``symbol``.
 
@@ -1000,6 +1008,13 @@ def evaluate(
         cycle, when its pipeline step left ``ctx.macro_dto`` unset), so a
         ``data_unavailable`` DTO still adds ``"macro_unavailable"``. Default
         ``False``: a caller's own pipeline DTO is not re-flagged.
+    live_quote : bool (keyword-only)
+        ``False`` skips the ``/quote`` call and prices the symbol from the newest stored
+        bar close (``Recommendation.price_source="bar_close"``, ``price_as_of`` = the bar's
+        date); with no usable bar close it falls back to the live quote. Used by
+        ``AdvisoryOverlayStep`` for symbols outside the cycle's live-quote set
+        (``ADVISORY_LIVE_QUOTE_CANDIDATES_ONLY``). Only the price differs: no partial flag
+        is added and ``is_stale`` stays False. Default ``True`` = the quote every call took.
     historical_store : HistoricalStore or None (keyword-only)
         Optional pre-built ``data.historical_store.HistoricalStore`` instance,
         analogous to the other engine injection params.  When ``None`` (the
@@ -1046,13 +1061,21 @@ def evaluate(
     bars_df: Optional[pd.DataFrame] = None
     current_price: float = 0.0
 
-    try:
-        quote = market.get_latest_quote(symbol)
-        current_price = quote.price
-        is_stale = quote.is_stale
-    except Exception as exc:
-        logger.warning("advisory[%s]: quote fetch failed — %s", symbol, exc)
-        partial_flags.append("quote_unavailable")
+    price_source = "live_quote"
+    price_as_of: Optional[str] = None
+
+    def _fetch_quote() -> None:
+        nonlocal current_price, is_stale
+        try:
+            quote = market.get_latest_quote(symbol)
+            current_price = quote.price
+            is_stale = quote.is_stale
+        except Exception as exc:
+            logger.warning("advisory[%s]: quote fetch failed — %s", symbol, exc)
+            partial_flags.append("quote_unavailable")
+
+    if live_quote:
+        _fetch_quote()
 
     # The pipeline's bars window (pipeline.advisory_inputs.advisory_bars_lookback_days):
     # the same history the paper pipeline computes its technicals on.
@@ -1097,11 +1120,23 @@ def evaluate(
                 bars_df = market.get_intraday_bars(symbol, lookback_days=bars_lookback_days)
 
         if bars_df is not None and not bars_df.empty and current_price == 0.0:
-            # Fall back to the last bar's close when the quote endpoint failed.
-            current_price = float(bars_df["Close"].iloc[-1])
+            # The last bar's close: the quote endpoint failed, or this symbol is
+            # outside the cycle's live-quote set (live_quote=False). A close that
+            # is not a finite positive number is not a price (never NaN, never 0).
+            _close = _latest_bar_close(bars_df)
+            if _close is not None:
+                current_price, price_as_of = _close
+                price_source = "bar_close"
+            elif live_quote:
+                current_price = float(bars_df["Close"].iloc[-1])
     except Exception as exc:
         logger.warning("advisory[%s]: bars fetch failed — %s", symbol, exc)
         partial_flags.append("bars_unavailable")
+
+    if not live_quote and price_source != "bar_close":
+        # Outside the live-quote set but no usable stored close: take the live
+        # quote after all (never a missing or fabricated price).
+        _fetch_quote()
 
     if current_price <= 0.0:
         # Cannot produce any meaningful recommendation without a price.
@@ -1280,6 +1315,11 @@ def evaluate(
             # MC_DIVIDEND_DRIFT_ENABLED), so both paths agree.
             fc_row = pd.Series({"sector": fund_dto.sector, "Symbol": symbol,
                                 "Div Yield": fund_dto.dividend_yield})
+            # A persisted forecast is anchored on the price it was computed from: the bar
+            # close for a name outside the live-quote set. The live-quote re-evaluation in
+            # pipeline/production_steps.py (br15-001) passes persist_forecast=False on
+            # purpose and does not re-persist (operator 2026-12-02, batch review 16 br002:
+            # closed by design).
             fc_results = fe.generate_forecast(
                 row=fc_row,
                 current_price=current_price,
@@ -2020,6 +2060,8 @@ def evaluate(
         sizing_binding_constraint=sizing_binding_constraint,
         # Forecasting rebuild F6a: a record of which forecast-driven rule
         # fired above, built from the same flags (decision-neutral).
+        price_source=price_source,
+        price_as_of=price_as_of,
         forecast_effects=tuple(
             tag for tag, fired in (
                 (FORECAST_EFFECT_CASE_A_EXIT, _case_a_fired),
@@ -2046,7 +2088,23 @@ def _fallback_hold(symbol: str, reason: str) -> Recommendation:
         forecast=None,
         key_indicators={"score": float("nan")},
         data_quality="PARTIAL",
+        price_source="unavailable",
     )
+
+
+def _latest_bar_close(bars_df: pd.DataFrame) -> Optional[tuple]:
+    """``(close, "YYYY-MM-DD")`` of the newest bar, or None when it is not a finite positive number."""
+    try:
+        close = float(bars_df["Close"].iloc[-1])
+        if not math.isfinite(close) or close <= 0.0:
+            return None
+        try:
+            as_of = str(pd.Timestamp(bars_df.index[-1]).date())
+        except Exception:  # noqa: BLE001 -- an unreadable index date is just unlabelled
+            as_of = ""
+        return close, as_of
+    except Exception:  # noqa: BLE001
+        return None
 
 
 def _synthetic_bar_dto(symbol: str, price: float) -> MarketBarDTO:

@@ -136,9 +136,11 @@ VARIED_REASONS = RUNUP_REASONS | CAP_REASONS | {ENTRY_COUNT_UNAVAILABLE}
 #: clock; the strategy's validation; the macro and HMM regime readings.
 #: ``max_position_size`` is here too. A BUY is sized at most
 #: ``MAX_POSITION_WEIGHT``, the same cap the check enforces, so its live
-#: blocks come mostly from its account-wide branch (an open position with no
-#: live mark makes equity an estimate), and the reason string cannot tell the
-#: two apart. Pinned against ``risk_gate.ALL_CHECK_NAMES`` by a test.
+#: blocks come mostly from its account-wide branches (since 2026-11-30:
+#: holdings with no live mark that are short, unmeasurable or above
+#: ``RISK_GATE_MAX_UNPRICED_EQUITY_FRACTION`` of equity, execution/
+#: unpriced_marks.py; before, any such holding), and the reason string cannot
+#: tell the two apart. Pinned against ``risk_gate.ALL_CHECK_NAMES`` by a test.
 ACCOUNT_LEVEL_RISK_CHECKS = frozenset({
     "kill_switch_halt", "max_position_size", "portfolio_heat", "daily_loss_limit",
     "macro_kill_switch", "hmm_regime", "stress_scenario", "market_hours",

@@ -37,6 +37,9 @@ ARMS = {
     "l3_quality": ("multifactor", "quality"),
     "l5_short_term_reversal": ("losers",),
     "l6_low_volatility": ("low_vol",),
+    "l7_earnings_drift": ("all_reporters", "top_surprise"),
+    "l8_value": ("cheap",),
+    "l4_etf_trend": ("sixty_forty", "trend"),
 }
 
 
@@ -54,9 +57,11 @@ def freeze(out: Path, group: str, gate: dict, *, frozen_on: str = "2026-12-10T08
 
 def all_pass(group: str, **over):
     g = {a: _gate() for a in ARMS[group]}
-    if group in ("l5_short_term_reversal", "l6_low_volatility"):
+    if group in ("l5_short_term_reversal", "l6_low_volatility", "l8_value"):
         g["equal_weight"] = _gate()
-    if group != "l3_quality":
+    if group in ("l7_earnings_drift", "l8_value"):
+        pass  # their reads never gate the random control (lab plan PR 4)
+    elif group != "l3_quality":
         g["control"] = _gate()
     else:
         g["control"] = _gate(False)  # L3's quarterly random book: never counted for lab/control/random
@@ -206,7 +211,10 @@ def test_group_start_dates_move_rule():
     # Read after the start: the first session of the month after the read.
     assert le.group_start(date(2027, 1, 15), PAPER_START, weekdays) == date(2027, 2, 1)
     assert le.group_start(date(2027, 4, 2), PAPER_START, weekdays) == date(2027, 5, 3)  # May 1 is a Saturday
-    assert le.group_start(date(2027, 1, 4), PAPER_START, weekdays) == date(2027, 2, 1)  # on the start: moves
+    # On the start: moves. lab_README dated note of 2026-11-30 (later, live review fixes, item 6):
+    # "by then" means before the start date's first fill cycle; the code reads a freeze date as a
+    # whole ET date, the stricter form, so any read frozen on the start date moves (behavior kept).
+    assert le.group_start(date(2027, 1, 4), PAPER_START, weekdays) == date(2027, 2, 1)
     assert le.group_start(date(2027, 1, 15), PAPER_START, lambda d: None) is None
 
 
@@ -306,10 +314,80 @@ def test_missing_paper_start_decides_nothing(out):
 
 
 def test_groups_without_a_live_builder_are_never_decided(out):
-    freeze(out, "l8_value", {"cheap": _gate(), "equal_weight": _gate()})
-    freeze(out, "l7_earnings_drift", {"top_surprise": _gate(), "all_reporters": _gate()})
+    # L2 and L4 have no runner; a stray read for them is never decided.
+    freeze(out, "l2_ml_ranker", {"gbm": _gate(), "blend": _gate()})
     decide(out)
-    assert not le.group_path(out, "l8_value").exists() and not le.group_path(out, "l7_earnings_drift").exists()
+    assert not le.group_path(out, "l2_ml_ranker").exists()
+
+
+def test_l7_trades_when_both_its_arms_pass_and_never_on_one(out):
+    # Lab plan PR 4: L7 is decided on its own two arms (its primary control is
+    # all_reporters, an arm of its own).
+    freeze(out, "l7_earnings_drift", all_pass("l7_earnings_drift"))
+    decide(out)
+    r = rec(out, "l7_earnings_drift")
+    assert r["trades"] is True and r["start"] == "2027-01-04"
+    assert r["sleeves"] == {"all_reporters": "lab/l7_earnings_drift/all_reporters",
+                            "top_surprise": "lab/l7_earnings_drift/top_surprise"}
+    out2 = out.parent / "out2"
+    freeze(out2, "l7_earnings_drift", all_pass("l7_earnings_drift", all_reporters=_gate(False)))
+    decide(out2)
+    r2 = rec(out2, "l7_earnings_drift")
+    assert r2["trades"] is False and "all_reporters" in r2["reason"]
+
+
+def test_l8_needs_cheap_and_the_shared_equal_weight_arm(out):
+    freeze(out, "l8_value", all_pass("l8_value", equal_weight=_gate(False)))
+    decide(out)
+    r = rec(out, "l8_value")
+    assert r["trades"] is False and "lab/control/equal_weight" in r["reason"]
+    ew = json.loads((le.eligibility_dir(out) / le.EQUAL_WEIGHT_FILE).read_text())
+    assert ew["gate_passes"] is False and [u["read"] for u in ew["reads"]] == ["l8_value"]
+    out2 = out.parent / "out2"
+    freeze(out2, "l8_value", all_pass("l8_value"))
+    decide(out2)
+    assert rec(out2, "l8_value")["trades"] is True
+    assert le.trading_sleeves(out2)["lab/l8_value/cheap"].start == PAPER_START
+
+
+def test_l7_starts_at_the_first_fill_after_its_read_freezes_and_its_reads_move_with_it(out):
+    # Operator decision 3, 2026-11-30: not the first session of the next month.
+    freeze(out, "l7_earnings_drift", all_pass("l7_earnings_drift"), frozen_on="2027-01-12T08:00:00+00:00")
+    decide(out, pinned=date(2027, 1, 11), now=datetime(2027, 1, 12, 8, tzinfo=timezone.utc))
+    assert not le.group_path(out, "l7_earnings_drift").exists()      # decided the night before the start
+    decide(out, pinned=date(2027, 1, 12), now=datetime(2027, 1, 13, 7, 30, tzinfo=timezone.utc))
+    r = rec(out, "l7_earnings_drift")
+    assert r["trades"] is True and r["start"] == "2027-01-13"
+    assert "decision 3" in r["start_rule"]
+    # The registered reads (2027-04-01, 2028-01-03 for a 2027-01-04 start) move by 9 days.
+    assert (r["fidelity_read"], r["edge_read"]) == ("2027-04-10", "2028-01-12")
+    assert le.trading_sleeves(out)["lab/l7_earnings_drift/top_surprise"].start == date(2027, 1, 13)
+
+
+def test_l8_starts_at_its_first_quarterly_fill_after_its_read_freezes(out):
+    freeze(out, "l8_value", all_pass("l8_value"), frozen_on="2027-01-12T08:00:00+00:00")
+    decide(out, pinned=date(2027, 1, 12), now=datetime(2027, 1, 13, 7, 30, tzinfo=timezone.utc))
+    assert not le.group_path(out, "l8_value").exists()
+    decide(out, pinned=date(2027, 3, 31), now=datetime(2027, 4, 1, 6, 30, tzinfo=timezone.utc))
+    r = rec(out, "l8_value")
+    assert r["trades"] is True and r["start"] == "2027-04-01"         # the fill after the March quarter end
+    assert (r["fidelity_read"], r["edge_read"]) == ("2027-06-27", "2028-03-30")
+
+
+def test_first_fill_after_never_precedes_the_paper_start_and_fails_closed():
+    assert le.first_fill_after(date(2026, 12, 10), PAPER_START, "event", weekdays) == PAPER_START
+    assert le.first_fill_after(date(2026, 12, 10), PAPER_START, "quarterly", weekdays) == PAPER_START
+    assert le.first_fill_after(date(2027, 1, 15), PAPER_START, "event", weekdays) == date(2027, 1, 18)
+    assert le.first_fill_after(date(2027, 1, 15), PAPER_START, "event", lambda d: None) is None
+
+
+def test_decided_groups_lists_each_decided_groups_start_and_reads(out):
+    freeze(out, "l7_earnings_drift", all_pass("l7_earnings_drift"), frozen_on="2027-01-12T08:00:00+00:00")
+    decide(out, pinned=date(2027, 1, 12), now=datetime(2027, 1, 13, 7, 30, tzinfo=timezone.utc))
+    got = le.decided_groups(out)
+    assert got == {"l7_earnings_drift": {"trades": True, "start": "2027-01-13", "fidelity_read": "2027-04-10",
+                                         "edge_read": "2028-01-12",
+                                         "reason": "every arm and its primary control pass the gate"}}
 
 
 def test_the_module_never_imports_scripts():

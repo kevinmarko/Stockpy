@@ -164,6 +164,19 @@ class AccountSnapshot:
     # of PositionSnapshot.mark_is_estimated). Set by the paper store; every
     # other source leaves the default False.
     mark_is_estimated: bool = False
+    # The unpriced part of ``equity`` (execution/unpriced_marks.py). Filled
+    # only by the paper store (data/paper_account_store.py), from the same
+    # marking that produced ``equity``. ``unpriced_value`` is the gross
+    # |qty x price| the store put into equity for the positions it valued at
+    # cost, over the WHOLE ledger; None = the source does not report it, or
+    # (with ``mark_is_estimated``) it could not be measured -- the risk gate
+    # then fails closed for a risk-increasing order. ``unpriced_symbols``
+    # names them; ``unpriced_has_short`` is True when one of them is short
+    # (no bounded worst case). The defaults keep every other source (the
+    # Robinhood queue, flatten proposals, tests) exactly as before.
+    unpriced_value: Optional[float] = None
+    unpriced_symbols: tuple[str, ...] = ()
+    unpriced_has_short: bool = False
 
 
 @dataclass

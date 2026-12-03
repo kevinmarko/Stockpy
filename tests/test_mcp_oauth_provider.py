@@ -375,3 +375,92 @@ def test_multi_user_login_inactive_user_rejected_even_with_correct_password(
 
     assert resp.status_code == 200
     assert "incorrect" in resp.text.lower()
+
+
+# ---------------------------------------------------------------------------
+# sw084: a deactivated user's tokens stop working
+# ---------------------------------------------------------------------------
+
+
+def _issue_tokens_for(store: McpOAuthStore, subject):
+    import time
+
+    store.save_access_token(
+        f"at-{subject}",
+        {"client_id": "client-1", "scopes": ["read"], "subject": subject,
+         "expires_at": time.time() + 3600},
+    )
+    store.save_refresh_token(
+        f"rt-{subject}",
+        {"client_id": "client-1", "scopes": ["read"], "subject": subject,
+         "expires_at": time.time() + 3600},
+    )
+
+
+def test_multi_user_deactivated_user_tokens_are_refused_and_revoked(monkeypatch):
+    _set_multi_user_enabled(monkeypatch, True)
+    provider, store = _provider()
+    client = _client()
+    asyncio.run(provider.register_client(client))
+    store.create_user("alice", _hash("pw"))
+    store.create_user("bob", _hash("pw"))
+    _issue_tokens_for(store, "alice")
+    _issue_tokens_for(store, "bob")
+
+    assert asyncio.run(provider.load_access_token("at-alice")) is not None
+    assert asyncio.run(provider.load_refresh_token(client, "rt-alice")) is not None
+
+    assert store.set_user_active("alice", False) is True
+
+    # Revoked in the store, refused by the provider.
+    assert store.load_access_token("at-alice") is None
+    assert store.load_refresh_token("rt-alice") is None
+    assert asyncio.run(provider.load_access_token("at-alice")) is None
+    assert asyncio.run(provider.load_refresh_token(client, "rt-alice")) is None
+    # Another user's tokens are untouched.
+    assert asyncio.run(provider.load_access_token("at-bob")) is not None
+
+
+def test_multi_user_inactive_subject_refused_even_if_tokens_survive(monkeypatch):
+    """Belt and braces: a token row that survived revocation (e.g. issued by a
+    login racing the deactivation) is still refused, because the provider
+    checks is_active on every load."""
+    _set_multi_user_enabled(monkeypatch, True)
+    provider, store = _provider()
+    client = _client()
+    asyncio.run(provider.register_client(client))
+    store.create_user("alice", _hash("pw"))
+    store.set_user_active("alice", False)
+    _issue_tokens_for(store, "alice")
+
+    assert asyncio.run(provider.load_access_token("at-alice")) is None
+    assert asyncio.run(provider.load_refresh_token(client, "rt-alice")) is None
+
+
+def test_multi_user_exchange_refresh_rechecks_the_subject(monkeypatch):
+    from mcp.server.auth.provider import RefreshToken, TokenError
+
+    _set_multi_user_enabled(monkeypatch, True)
+    provider, store = _provider()
+    client = _client()
+    asyncio.run(provider.register_client(client))
+    store.create_user("alice", _hash("pw"))
+    store.set_user_active("alice", False)
+    rt = RefreshToken(token="rt-x", client_id="client-1", scopes=["read"], subject="alice")
+    with pytest.raises(TokenError):
+        asyncio.run(provider.exchange_refresh_token(client, rt, []))
+
+
+@pytest.mark.parametrize("subject", [None, "", "ghost"])
+def test_multi_user_missing_or_unknown_subject_is_refused(monkeypatch, subject):
+    _set_multi_user_enabled(monkeypatch, True)
+    provider, store = _provider()
+    _issue_tokens_for(store, subject)
+    assert asyncio.run(provider.load_access_token(f"at-{subject}")) is None
+
+
+def test_legacy_mode_tokens_without_subject_still_work(monkeypatch):
+    _set_multi_user_enabled(monkeypatch, False)
+    provider, store = _provider()
+    _issue_tokens_for(store, None)
+    assert asyncio.run(provider.load_access_token("at-None")) is not None

@@ -285,3 +285,69 @@ verdict (`validation/harness.py`'s gate still applies).
     session after it is deployed; they reach 60 trips later than the others and may be UNDERPOWERED
     at the read (p = 1). Trips entered between 2026-11-28 and the deployment were made under the
     old rule; for the 13 other sleeves selection differs only on exact ties and under a binding cap.
+- 2026-11-30: **note only (no M1 outcome was read; nothing above is edited).** The module sleeves'
+  risk-gate checks now see the main ledger's unpriced holdings (positions with no live quote, valued
+  at cost): a sleeve BUY is refused while they are short, unmeasurable or more than
+  `RISK_GATE_MAX_UNPRICED_EQUITY_FRACTION` (0.5%) of the account's equity, and otherwise sized and
+  heat- and loss-checked with them written down to $0 (`execution/unpriced_marks.py`,
+  `docs/known_issues/unpriced_marks_froze_paper_buys_2026_11.md`). Before, only a sleeve's own unpriced
+  holdings counted for size and heat, and the session's start-of-day equity was never recorded while
+  any holding in the account was unpriced (so the daily loss check refused every sleeve BUY then).
+  This applies to every module sleeve and the random control alike, so it changes no comparison rule.
+  Unchanged: the groups, the metric, which trips count, n, the read point and the decision rule; a
+  sleeve whose own holding is unpriced still makes no plan that cycle.
+
+- 2026-12-01: **note only (FMP outage fallback for paper fills).** From the deploy of the
+  `fmp-outage-yahoo-fills` change, a regular-hours paper fill whose FMP `/quote` call FAILS with an outage
+  (HTTP 429, a usage-limit body, 5xx, transport error, an open FMP cooldown; never a bad key, an out-of-plan
+  endpoint or a bad symbol) may be priced at Yahoo's latest 1-minute trade instead of being rejected
+  (`PAPER_FILL_FMP_OUTAGE_YAHOO_FALLBACK_ENABLED`, default on). The freshness rule is FMP's: at most
+  `PAPER_FILL_MAX_QUOTE_AGE_SECONDS` old and printed today since the 09:30 ET open. Such a fill is tagged
+  `quote_source: "yahoo_fmp_unavailable"` in `paper_orders.fill_context_json` and `fill_price_source` in the
+  entry/exit context; every other regular fill now carries `quote_source` too (`fmp_quote`,
+  `bid_ask_fallback`, `yfinance_stale_fallback`). Extended-hours fills stay FMP-only. Module sleeves (and the
+  random control) size through `get_live_quote_price`, which uses the same fallback, so "real quotes" for
+  costs may be Yahoo's last trade during an FMP outage. Reads: the primary read includes every fill, as
+  before. Every read ALSO reports a by-closed-trade read that excludes trades with any Yahoo-priced leg, plus
+  a period flag for the outage window(s) on any NAV-based sleeve figure. Gap: from 2026-11-30 ~12:27 ET (FMP
+  data-usage limit) until the deploy, regular-hours paper orders were rejected ("FMP quote failed"). Rejected
+  entries are a gap shared by all arms. Rejected EXITS are not arm-neutral: arms that carry stops were
+  affected differently from arms that do not, so exits delayed in that window are disclosed in the read rather
+  than treated as an arm effect. Yahoo's last trade and FMP's `/quote` can differ by a few bps (a small source
+  effect, measurable through the tag), and a Yahoo-priced fill's cost model prices an unknown market cap at
+  the mid_cap tier when the FMP profile is also unavailable (net-of-cost returns slightly lower than an
+  FMP-priced fill of a large cap). Unchanged: m, the module list, the metric, the sample rule, the read point,
+  the hard stop, the bootstrap, Holm and the decision rule. Nothing above is edited by this note.
+
+- 2026-11-30 (safety-gate sweep, review follow-up; no M1 outcome was read): from this change a BUY is refused while macro data is unavailable (the macro kill switch fails closed; module sleeves already skipped only the regime veto, never the missing-data block). The arms, metric and read rule are unchanged.
+
+- 2026-12-01: **dated note: the module sleeves move to the paper-sleeves ledger (operator, 2026-11-30,
+  Q5; no M1 outcome was read; nothing above is edited).** From the ET session of
+  `PAPER_SLEEVES_LEDGER_SWITCH_DATE` (2026-12-07) every module sleeve and the random control open new
+  positions on a separate paper ledger (`execution/paper_sleeves_ledger.py`, `paper_sleeves.db`, its own
+  $1,000,000 of cash; plan `.claude/paper_sleeves_ledger_implementation_plan.md`). **The switch instant is
+  the sticky marker's `switched_at_utc`** (`paper_ledger_switches` in the main database, written once by the
+  first sleeve cycle on or after the date; `scripts/paper_sleeves_ledger.py --status`); the date alone may be
+  moved, the marker may not. What happens:
+  - Entries open on the sleeves ledger; names already held on the main account are not moved: they are sold
+    there by the same rules (left the top K, max hold counted from the original entry, so the legacy book is
+    gone within about 10 weekdays), and a name held on main is never bought again on the sleeves ledger.
+    Every sleeve and the control switch at the same instant, so the week-clustered pairing still holds.
+  - The gross cap is 0.40 × the sleeves ledger's equity (legacy gross on main included); new buys are paid
+    from the sleeves ledger's cash and no longer compete with main_pipeline for the main account's cash; the
+    account gates use the sleeves ledger.
+  - **The read pools both ledgers.** A trip is one position on one ledger (module sleeves never top up, so a
+    trip never spans ledgers). Rows are tagged with their ledger; trade ids are per ledger, so a trip's key is
+    `(ledger, trade_id)` and pooled trips are ordered `(exit_ts, ledger, trade_id)` with main first on a tie
+    (the read point's "n-th closed trip" uses that order, F4). Per-ledger counts may be shown as context; no
+    per-ledger mean is computed before the read. If the sleeves ledger cannot be read after the switch the read
+    is unavailable, never a main-only undercount. Blinding (`BLIND_CUTOFF`, `pilots/m1_blind.py`) applies to
+    both ledgers' rows.
+  - **Participation cap (F8).** The paper broker's per-day volume cap is per ledger, so a name can fill up to the
+    cap on each ledger (legacy exits on main, entries on sleeves). Disclosed; it matters only for thin names.
+  - **The sleeves account endpoint will show the sleeves ledger's aggregate equity only** (F6), once PR 3 adds it
+    (the API ledger parameter is deferred): no per-sleeve or per-module equity will be derived from it.
+  - Unchanged: m, the module list and the control, the metric, eligibility, the sample rule, the read point,
+    the hard stop, the bootstrap, Holm, the floor, the decision rule and the blinding.
+  - Threat added: the cash and cap environment changed mid-sample (more free cash, a new cap base) for every
+    sleeve and the control alike, at one instant.

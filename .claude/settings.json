@@ -54,6 +54,19 @@
     ]
   },
   "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "startup|resume",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash \"${CLAUDE_PROJECT_DIR:-.}\"/.claude/hooks/cloud_bootstrap.sh",
+            "timeout": 900,
+            "statusMessage": "Bootstrapping cloud .venv..."
+          }
+        ]
+      }
+    ],
     "PreToolUse": [
       {
         "matcher": "Edit|Write",
@@ -144,5 +157,127 @@
         ]
       }
     ]
-  }
+  },
+  "deniedMcpServers": [
+    {
+      "serverName": "claude.ai AccuWeather®"
+    },
+    {
+      "serverName": "claude.ai Airtable"
+    },
+    {
+      "serverName": "claude.ai Anthropic Economic Index"
+    },
+    {
+      "serverName": "claude.ai Booking.com"
+    },
+    {
+      "serverName": "claude.ai Canva"
+    },
+    {
+      "serverName": "claude.ai Claude Academy"
+    },
+    {
+      "serverName": "claude.ai Cloudflare Developer Platform"
+    },
+    {
+      "serverName": "claude.ai CometChat"
+    },
+    {
+      "serverName": "claude.ai Demographic and Health Surveys"
+    },
+    {
+      "serverName": "claude.ai Descript"
+    },
+    {
+      "serverName": "claude.ai Elicit"
+    },
+    {
+      "serverName": "claude.ai Expedia"
+    },
+    {
+      "serverName": "claude.ai Figma"
+    },
+    {
+      "serverName": "claude.ai G2"
+    },
+    {
+      "serverName": "claude.ai Gamma"
+    },
+    {
+      "serverName": "claude.ai Gemini"
+    },
+    {
+      "serverName": "claude.ai GitBook MCP"
+    },
+    {
+      "serverName": "claude.ai Gmail"
+    },
+    {
+      "serverName": "claude.ai Gmail 15dbe671"
+    },
+    {
+      "serverName": "claude.ai Google Calendar"
+    },
+    {
+      "serverName": "claude.ai Google Cloud BigQuery"
+    },
+    {
+      "serverName": "claude.ai Google Docs"
+    },
+    {
+      "serverName": "claude.ai Google Drive"
+    },
+    {
+      "serverName": "claude.ai Google Sheets"
+    },
+    {
+      "serverName": "claude.ai Google Slides"
+    },
+    {
+      "serverName": "claude.ai Have I Been Pwned"
+    },
+    {
+      "serverName": "claude.ai Intuit TurboTax"
+    },
+    {
+      "serverName": "claude.ai Microsoft Learn"
+    },
+    {
+      "serverName": "claude.ai Nimble"
+    },
+    {
+      "serverName": "claude.ai Notion"
+    },
+    {
+      "serverName": "claude.ai PayPal"
+    },
+    {
+      "serverName": "claude.ai Replit"
+    },
+    {
+      "serverName": "claude.ai Sentry"
+    },
+    {
+      "serverName": "claude.ai Spotify"
+    },
+    {
+      "serverName": "claude.ai Supabase"
+    },
+    {
+      "serverName": "claude.ai Supermetrics Marketing Analytics"
+    },
+    {
+      "serverName": "claude.ai USAFacts Government Data Connector"
+    },
+    {
+      "serverName": "claude.ai Uber"
+    },
+    {
+      "serverName": "claude.ai Upwork"
+    },
+    {
+      "serverName": "claude.ai Vercel"
+    }
+  ]
 }

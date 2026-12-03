@@ -221,12 +221,15 @@ class TestSetRelationships:
         (bootstrap). Pinned exactly so another overlap has to be justified.
         The third, PAPER_LAB_DATABASE_URL (2026-11-25), is the separate
         paper-lab ledger's database (execution/paper_lab_ledger.py): the same
-        kind of DSN with the same split-brain risk.
+        kind of DSN with the same split-brain risk. The fourth,
+        PAPER_SLEEVES_DATABASE_URL (2026-12-01), is the paper-sleeves ledger's
+        (execution/paper_sleeves_ledger.py), for the same reason.
         """
         assert sorted(ks.BOOTSTRAP_KEYS & set(env_io.SECRET_KEYS)) == [
             "DATABASE_URL",
             "MCP_DATABASE_URL_RO",
             "PAPER_LAB_DATABASE_URL",
+            "PAPER_SLEEVES_DATABASE_URL",
         ]
 
     def test_hand_set_only_keys_are_absent_from_both_env_io_write_lists(self):
@@ -332,7 +335,9 @@ class TestExistingEditorsAreNotBootstrap:
             # 83 -> 84: HMM_CALIBRATION_TRANSITION_FLOOR ("Regime Model",
             # the calibrated filter's transition floor, 2026-11-23).
             # 84 -> 85: HMM_CREDIT_SPREAD_SERIES ("Regime Model", 2026-11-23).
-            "_TUNABLE_INDEX": 85,
+            # 85 -> 86: RISK_GATE_MAX_UNPRICED_EQUITY_FRACTION ("Risk Gate",
+            # unpriced paper marks written down to $0, 2026-11-30).
+            "_TUNABLE_INDEX": 86,
             # 33 -> 31 (2026-09 vendor removal): REDDIT_BACKFILL_MAX_PAGES and
             # FINNHUB_RATE_LIMIT_PER_MIN retired with Reddit/Finnhub.
             "_SENTIMENT_INDEX": 31,
@@ -354,7 +359,8 @@ class TestExistingEditorsAreNotBootstrap:
         # 152 -> 155: the three HMM calibration tunables (Regime Model).
         # 155 -> 156: HMM_CALIBRATION_TRANSITION_FLOOR (Regime Model).
         # 156 -> 157: HMM_CREDIT_SPREAD_SERIES (Regime Model).
-        assert len(ALL_EDITOR_KEYS) == 157
+        # 157 -> 158: RISK_GATE_MAX_UNPRICED_EQUITY_FRACTION (Risk Gate, 2026-11-30).
+        assert len(ALL_EDITOR_KEYS) == 158
 
     def test_no_editor_exposes_a_bootstrap_key(self):
         offenders = {
@@ -411,16 +417,29 @@ class TestLivenessCrossReference:
         # db_config.resolve_paper_lab_database_url is a fresh read per call
         # (live_safe to the classifier), but each lab store/broker binds its
         # engine when it is built, so a live change splits one ledger across
-        # two databases. Run locally, scripts/settings_liveness.py says
-        # live_safe for it.
+        # two databases. (Each resolver reads its DSN by literal name and
+        # passes the value into db_config._ledger_candidate_url: a
+        # getattr(settings, <variable>) there would be unattributable and
+        # classified restart_required for the wrong reason.)
         "PAPER_LAB_DATABASE_URL": "live_safe",
+        # 2026-12-01, the paper-sleeves ledger's DSN (execution/paper_sleeves_ledger.py):
+        # the same disagreement, for the same reason.
+        "PAPER_SLEEVES_DATABASE_URL": "live_safe",
+        # The switch date is read fresh on every guard check (live_safe to the
+        # classifier); it is bootstrap because a mid-session change would split
+        # one session's sleeve routing across two ledgers.
+        "PAPER_SLEEVES_LEDGER_SWITCH_DATE": "live_safe",
     }
 
     # Keys added after the committed docs/settings_liveness.json was generated.
     # PRs do not regenerate that file (scripts/regenerate_settings_artifacts.py
     # does, nightly on main), so until then it reports them "absent". Remove a
     # key from here once the nightly run has added it.
-    PENDING_NIGHTLY_REGEN = frozenset({"PAPER_LAB_DATABASE_URL"})
+    PENDING_NIGHTLY_REGEN = frozenset({
+        "PAPER_LAB_DATABASE_URL",
+        "PAPER_SLEEVES_DATABASE_URL",
+        "PAPER_SLEEVES_LEDGER_SWITCH_DATE",
+    })
 
     @staticmethod
     @pytest.fixture(scope="class")
@@ -550,3 +569,28 @@ def test_paper_pipeline_probe_weight_needs_typed_confirmation():
     from settings_keysets import DANGEROUS_KEYS
     assert "PAPER_PIPELINE_PROBE_WEIGHT" in DANGEROUS_KEYS
     assert "PAPER_TRADES_BRIDGE_TO_TRANSACTIONS_ENABLED" in DANGEROUS_KEYS
+
+
+def test_paper_posture_and_real_money_cap_need_typed_confirmation():
+    """sw001 (docs/known_issues/sweep_safety_gate_fixes_2026_11.md): the
+    paper/live posture and the real-money per-order cap sit beside
+    ADVISORY_ONLY/DRY_RUN and ROBINHOOD_MIN_NOTIONAL_PER_ORDER, which were
+    already typed-confirmation keys; both were missing."""
+    from settings_keysets import DANGEROUS_KEYS, SAFETY_CRITICAL_KEY_REASONS
+    from pilots.settings_meta import is_dangerous
+
+    for key in ("PAPER_TRADING", "ROBINHOOD_MAX_NOTIONAL_PER_ORDER"):
+        assert key in DANGEROUS_KEYS
+        assert SAFETY_CRITICAL_KEY_REASONS[key].strip()
+        assert is_dangerous(key)
+
+
+def test_feature_flags_screen_serves_the_new_keys_with_their_real_kinds():
+    """Joining DANGEROUS_KEYS exposes a key on the Feature Flags screen
+    (pilots/feature_flags.py inherits the set). The cap is a number, never
+    an on/off switch; the posture is a bool."""
+    import api.pilots_api as pilots_api
+
+    assert pilots_api._FEATURE_FLAGS_INDEX["PAPER_TRADING"][0] == "bool"
+    kind, extras = pilots_api._FEATURE_FLAGS_INDEX["ROBINHOOD_MAX_NOTIONAL_PER_ORDER"]
+    assert kind == "float"

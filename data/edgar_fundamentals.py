@@ -20,6 +20,7 @@ logger = logging.getLogger(__name__)
 USER_AGENT = "InvestYo_Quant_Platform (beforecoast@gmail.com)"
 SEC_TICKERS_URL = "https://www.sec.gov/files/company_tickers.json"
 SEC_FACTS_URL_TEMPLATE = "https://data.sec.gov/api/xbrl/companyfacts/CIK{cik}.json"
+SEC_SUBMISSIONS_URL_TEMPLATE = "https://data.sec.gov/submissions/CIK{cik}.json"
 
 # The ONLY two top-level XBRL namespaces `extract_shares` / `compute_pit_ratios`
 # below ever read from (`facts.get("facts", {}).get("dei"/"us-gaap", {})`).
@@ -239,21 +240,38 @@ def get_cik(symbol: str) -> Optional[str]:
                     # A download failed moments ago: don't pay another
                     # timeout per symbol (see _cik_fetch_failed_until).
                     return None
+                # The ticker map is the same all day: a copy on disk younger than
+                # a day (written by this module or by EdgarSource, which shares
+                # it) replaces the multi-MB download entirely.
+                from data import edgar_disk_cache
+                disk_map = edgar_disk_cache.read_cik_map()
+                if disk_map:
+                    _cik_cache.update(disk_map)
+                    return _cik_cache.get(symbol)
                 try:
                     data = json.loads(_http_get(SEC_TICKERS_URL).decode("utf-8"))
-                    for entry in data.values():
-                        # SEC's company_tickers.json is not guaranteed to be
-                        # collision-free (ticker reuse across mergers/spin-offs);
-                        # _CIK_OVERRIDES above is the vetted, tested fix for a
-                        # known collision (XOM) -- this loop keeps its original,
-                        # long-standing "last entry wins" semantics rather than
-                        # silently changing conflict resolution for every other
-                        # ticker on an unverified ordering assumption.
-                        _cik_cache[entry["ticker"].upper()] = str(entry["cik_str"]).zfill(10)
+                    # SEC's company_tickers.json is not guaranteed to be
+                    # collision-free (ticker reuse across mergers/spin-offs);
+                    # _CIK_OVERRIDES above is the vetted, tested fix for a
+                    # known collision (XOM) -- this keeps the original,
+                    # long-standing "last entry wins" semantics rather than
+                    # silently changing conflict resolution for every other
+                    # ticker on an unverified ordering assumption.
+                    _cik_cache.update(edgar_disk_cache.cik_map_from_payload(data))
+                    edgar_disk_cache.write_cik_map(_cik_cache)
                 except Exception as exc:
                     _cik_cache.clear()  # never keep a half-built map
                     from settings import settings as _settings
                     window = max(0.0, float(getattr(_settings, "EDGAR_COOLDOWN_SECONDS", 300.0)))
+                    stale_map = edgar_disk_cache.read_cik_map(allow_stale=True)
+                    if stale_map:
+                        # SEC is not answering: the last map we saw (companies
+                        # rarely change ticker) beats no map at all.
+                        _cik_cache.update(stale_map)
+                        logger.warning(
+                            "Failed to fetch SEC tickers: %s; using the stale on-disk CIK map.", exc,
+                        )
+                        return _cik_cache.get(symbol)
                     _cik_fetch_failed_until = time.monotonic() + window
                     logger.warning(
                         "Failed to fetch SEC tickers: %s (not retried for %.0fs)", exc, window,
@@ -270,6 +288,35 @@ def fetch_companyfacts(cik: str) -> Dict[str, Any]:
     except Exception as exc:
         logger.warning("Failed to fetch facts for CIK %s: %s", cik, exc)
         return {}
+
+
+def fetch_submissions(cik: str) -> Dict[str, Any]:
+    """Fetch the raw per-company ``submissions`` JSON (the filing index) from EDGAR. ``{}`` on any
+    failure (timeout, 404, 5xx, breaker open), like :func:`fetch_companyfacts`."""
+    url = SEC_SUBMISSIONS_URL_TEMPLATE.format(cik=cik)
+    try:
+        return json.loads(_http_get(url).decode("utf-8"))
+    except Exception as exc:
+        logger.warning("Failed to fetch submissions for CIK %s: %s", cik, exc)
+        return {}
+
+
+def current_filing_marker(cik: str, max_age_seconds: float, *,
+                          now: Optional[float] = None) -> Optional[str]:
+    """Newest-filing marker of ``cik`` (``edgar_disk_cache.latest_filing_marker``), read through the
+    shared on-disk submissions cache so a symbol costs at most one submissions download per
+    ``max_age_seconds`` across every caller. ``""`` = answered, no relevant filing; ``None`` =
+    unavailable (download failed): callers must not treat that as "nothing changed" for a safety
+    decision, and never as a new filing. Never raises."""
+    from data import edgar_disk_cache
+    try:
+        payload = edgar_disk_cache.get_submissions(cik, fetch_submissions, max_age_seconds, now=now)
+    except Exception as exc:  # noqa: BLE001 -- the check is an optimisation (CONSTRAINT #6)
+        logger.warning("Filing check failed for CIK %s: %s", cik, exc)
+        return None
+    if payload is None:
+        return None
+    return edgar_disk_cache.latest_filing_marker(payload)
 
 
 def _as_of_day(max_date: str) -> Optional[date]:

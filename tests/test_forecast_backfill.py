@@ -553,6 +553,9 @@ def stub_provider(monkeypatch):
     import data.market_data as market_data
 
     monkeypatch.setattr(market_data, "CompositeProvider", _StubCompositeProvider)
+    # A provider-only run (use_fmp=False) is refused while the FMP bar store is
+    # on (PR 2b); these tests exercise the provider path with the store off.
+    monkeypatch.setattr(settings, "EOD_BAR_STORE_ENABLED", False)
 
 
 # ---------------------------------------------------------------------------
@@ -1566,3 +1569,70 @@ def test_forecast_backfill_never_runs_retired_options_flow_sentiment():
         assert entry is not None
         assert entry["trained"] is True
         assert entry["reason"] is None
+
+
+# ---------------------------------------------------------------------------
+# FMP bulk admission (data/fmp_usage.py, FMP plan PR 2a): a refusal is never a
+# watchlist strike and never falls back to yfinance.
+# ---------------------------------------------------------------------------
+class _NoFallbackProvider:
+    def get_intraday_bars(self, ticker, lookback_days=3000, interval="1d"):
+        raise AssertionError(f"no fallback may be tried for a refused ticker ({ticker})")
+
+
+@pytest.fixture
+def metered(monkeypatch):
+    import contextlib
+    from datetime import datetime as _dt
+
+    import data.market_data as market_data
+    from data import fmp_usage
+
+    now = _dt.fromisoformat("2026-12-05T21:00:00-05:00").timestamp()
+    monkeypatch.setattr(settings, "FMP_USAGE_METER_ENABLED", True)
+    monkeypatch.setattr(fmp_usage, "_clock", lambda: now)
+    monkeypatch.setattr(fmp_usage, "_maybe_housekeep", lambda: None)
+    monkeypatch.setattr(market_data, "CompositeProvider", _NoFallbackProvider)
+
+    def anchor():
+        with contextlib.closing(fmp_usage._connect()) as c:
+            c.execute("UPDATE meta SET value = ? WHERE key = 'ledger_started'", (repr(now - 10 * 86400),))
+        fmp_usage.record_anchor(0, _dt.fromtimestamp(now).astimezone().isoformat())
+
+    return anchor
+
+
+def test_a_refused_backfill_fetches_nothing_and_records_no_strike(tmp_path, metered):
+    from data.fmp_usage import NotAdmitted
+
+    engine = AgenticForecastBackfiller(tickers=["AAPL", "MSFT"], start_date="2020-01-01",
+                                       end_date="2022-01-01", horizons=[10], use_fmp=True)
+    with pytest.raises(NotAdmitted):
+        engine.step_1_fetch_data()
+    assert not (tmp_path / "watchlist_failures.json").exists()
+
+
+def test_a_ticker_refused_inside_the_job_is_dropped_without_strike_or_fallback(tmp_path, metered, monkeypatch):
+    from data import fmp_client
+
+    metered()
+
+    def fake_eod(ticker, *, variant, from_date=None, to_date=None, job=None):
+        assert job is not None and job.metered
+        if ticker == "MSFT":
+            raise fmp_client.FMPRequestSkipped("reservation used", "not_admitted")
+        bars = _synthetic_bars(seed=1)
+        # A full dividend-adjusted row (PR 2b: the bar store refuses a row
+        # without OHLC as unparseable rather than store a Close-only answer).
+        return [{"date": d.strftime("%Y-%m-%d"), "adjOpen": float(c), "adjHigh": float(c), "adjLow": float(c),
+                 "adjClose": float(c), "volume": 1000.0}
+                for d, c in bars["Close"].items()]
+
+    monkeypatch.setattr(fmp_client, "historical_eod", fake_eod)
+    engine = AgenticForecastBackfiller(tickers=["AAPL", "MSFT"], start_date="2020-01-01",
+                                       end_date="2022-01-01", horizons=[10], use_fmp=True)
+    engine.step_1_fetch_data()
+    assert engine.tickers == ["AAPL"]
+    assert engine.dropped_tickers == ["MSFT"]
+    failures = tmp_path / "watchlist_failures.json"
+    assert not failures.exists() or "MSFT" not in json.loads(failures.read_text(encoding="utf-8"))

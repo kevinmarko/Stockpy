@@ -239,6 +239,12 @@ def _main() -> None:
     parser = argparse.ArgumentParser(
         description="InvestYo Global Kill Switch CLI",
         formatter_class=argparse.RawDescriptionHelpFormatter,
+        # No prefix abbreviations (``--deactivate-s`` for
+        # ``--deactivate-soft-halt``, ``--stat``): the Commands screen's
+        # confirmation gate (shared/orchestrator_runner.py::
+        # HIGH_STAKES_COMMANDS) matches exact flag names, so an abbreviation
+        # argparse silently expands must not exist (sw299).
+        allow_abbrev=False,
     )
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument("--activate", action="store_true", help="Activate the global kill switch.")

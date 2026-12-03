@@ -20,7 +20,8 @@ import { ExtQuoteDetail } from "../components/paper/ExtQuoteDetail";
 import { FillDetail, fillImpactText, fillImpactTitle, fmtAdvShare } from "../components/paper/FillDetail";
 import { PaperSessionIndicator } from "../components/paper/PaperSessionIndicator";
 import { SessionTag } from "../components/paper/SessionTag";
-import { LabLedgerPanel } from "../components/paper/LabLedgerPanel";
+import { LabLedgerPanel, SleevesLedgerPanel } from "../components/paper/LabLedgerPanel";
+import { isMainLedgerLeg } from "../components/paper/PositionWorkbench";
 import { OutcomeWithheld } from "../components/paper/OutcomeWithheld";
 
 // Loading/error placeholder for the screen's core (always-on) data sections.
@@ -40,7 +41,7 @@ function CoreSectionError({ label, error }: { label: string; error: string }) {
   );
 }
 
-type PaperView = "portfolio" | "trade" | "orders" | "closed" | "controls" | "lab" | "corporate-actions";
+type PaperView = "portfolio" | "trade" | "orders" | "closed" | "controls" | "lab" | "sleeves" | "corporate-actions";
 const PAPER_VIEWS: { id: PaperView; label: string }[] = [
   { id: "portfolio", label: "Portfolio" },
   { id: "trade", label: "Trade" },
@@ -49,6 +50,9 @@ const PAPER_VIEWS: { id: PaperView; label: string }[] = [
   { id: "controls", label: "Trade quality controls" },
   // The separate paper-lab ledger (execution/paper_lab_ledger.py): its own cash and rows.
   { id: "lab", label: "Lab ledger" },
+  // The separate paper-sleeves ledger (execution/paper_sleeves_ledger.py): the forward-test,
+  // module and rule-arm sleeves' new positions from the switch date, with their own cash.
+  { id: "sleeves", label: "Sleeves ledger" },
   // Splits and cash dividends the main paper ledger applied (GET /pilots/paper-broker/corporate-actions).
   { id: "corporate-actions", label: "Corporate actions" },
 ];
@@ -430,6 +434,8 @@ export function PaperBroker() {
       : searchParams.get("quickTradeSymbol")
         ? "trade"
         : "portfolio");
+  // Lab / Sleeves ledger: separate accounts, so the MAIN account's strip and Reset are hidden there.
+  const separateLedgerView = view === "lab" || view === "sleeves";
   const [ordersSeen, setOrdersSeen] = useState(false);
   const [closedSeen, setClosedSeen] = useState(false);
   useEffect(() => {
@@ -446,7 +452,8 @@ export function PaperBroker() {
   const [ownerFilter, setOwnerFilter] = useState<PaperOwnerKind | null>(null);
   const [selectedSymbol, setSelectedSymbol] = useState<string | null>(null);
   const defaultSymbol = useMemo(() => {
-    const rows = portfolio.data?.positions ?? [];
+    // Main ledger only: the workbench lists (and trades) the main account, never the sleeves ledger.
+    const rows = (portfolio.data?.positions ?? []).filter(isMainLedgerLeg);
     const priced = rows.filter((r) => r.market_value != null);
     const main = priced.filter((r) => r.owner_kind === "main_pipeline");
     const pool = main.length ? main : priced.length ? priced : rows;
@@ -527,8 +534,8 @@ export function PaperBroker() {
           </div>
         </div>
         <div style={{ display: "flex", gap: 12, flexWrap: "wrap" }}>
-          {/* Resets the MAIN account only, so it is hidden on the Lab ledger tab. */}
-          {view !== "lab" && (
+          {/* Resets the MAIN account only, so it is hidden on the separate-ledger tabs. */}
+          {!separateLedgerView && (
           <button
             onClick={openResetModal}
             style={{
@@ -552,14 +559,14 @@ export function PaperBroker() {
       <div style={{ flex: 1, overflowY: "auto", padding: "12px 16px 24px", display: "flex", flexDirection: "column", gap: 12 }}>
         <PaperSessionIndicator />
 
-        {account.loading && !account.data && view !== "lab" && (
+        {account.loading && !account.data && !separateLedgerView && (
           <CoreSectionLoading label="Loading account summary..." />
         )}
-        {account.error && !account.data && view !== "lab" && (
+        {account.error && !account.data && !separateLedgerView && (
           <CoreSectionError label="Failed to load account summary" error={account.error} />
         )}
-        {/* The strip is the MAIN account; the Lab ledger tab shows the lab's own numbers instead. */}
-        {account.data && view !== "lab" && (
+        {/* The strip is the MAIN account; the Lab / Sleeves ledger tabs show their own numbers instead. */}
+        {account.data && !separateLedgerView && (
           <div
             data-testid="paper-account-strip"
             style={{ padding: "10px 16px", background: theme.surface, borderRadius: 8, border: `1px solid ${theme.border}` }}
@@ -715,6 +722,7 @@ export function PaperBroker() {
                     selectedSymbol={activeSymbol}
                     onSelect={setSelectedSymbol}
                     onTrade={(sym) => tradeFromWorkbench(sym)}
+                    onShowSleevesLedger={() => setView("sleeves")}
                   />
                 )}
               </>
@@ -742,6 +750,12 @@ export function PaperBroker() {
         {view === "lab" && (
           <div role="tabpanel">
             <LabLedgerPanel />
+          </div>
+        )}
+
+        {view === "sleeves" && (
+          <div role="tabpanel">
+            <SleevesLedgerPanel />
           </div>
         )}
 

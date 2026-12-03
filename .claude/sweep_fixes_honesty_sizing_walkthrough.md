@@ -19,7 +19,7 @@ verification, where the code differed from the finding's description or the fix 
   `api/pilots_api.py`; the CWD-relative defaults bit `pilots/simulation.py`, `api/data_api.py` and
   `api/metrics_api.py`, which call `load_snapshot()` with no path. `validation_trend`'s
   `reports/history` default matches `validation/harness.py`'s writer and is out of scope.
-- **sw268.** No operator doc or RUNBOOK section referenced the script, so RUNBOOK §3.32 is new: it warns
+- **sw268.** No operator doc or RUNBOOK section referenced the script, so RUNBOOK §3.38 is new: it warns
   that a pre-fix `--apply` deleted every EDGAR row older than `--since` for the given tickers and gives the
   check (`MIN(report_date)` per symbol) and the repair (re-run the backfill with the earlier `--since`).
 - **sw198.** Chose "drop the symbol" over "refuse the save": the training set must never contain synthetic

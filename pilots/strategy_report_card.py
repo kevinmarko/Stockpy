@@ -42,6 +42,34 @@ RETIRED_OPTIONS_PILOT_NAMES: Dict[str, str] = {
 
 MIN_TRADES_FOR_VERDICT = 10
 
+SLEEVES_UNREADABLE_REASON = "paper-sleeves ledger unreadable"
+
+
+def _is_sleeve_bucket(norm_id: str) -> bool:
+    """A bucket whose trades live (partly) on the paper-sleeves ledger after
+    the switch: module and rule-arm sleeves, and a Pilot's forward-test
+    sleeves (which fold into the Pilot's bucket)."""
+    from execution.forward_test_ids import FORWARD_TEST_LABELS
+
+    low = norm_id.strip().lower()
+    return low.startswith(("module/", "rulearm/")) or norm_id in set(FORWARD_TEST_LABELS.values())
+
+
+def _unavailable_actual(reason: str) -> Dict[str, Any]:
+    """An actual side that is withheld, not zero (CONSTRAINT #4)."""
+    return {
+        "trade_count": None,
+        "unmeasured_trade_count": None,
+        "win_rate": None,
+        "avg_realized_pnl_pct": None,
+        "realized_sharpe_proxy": None,
+        "max_cumulative_drawdown_usd": None,
+        "total_realized_pnl_usd": None,
+        "first_exit_ts": None,
+        "last_exit_ts": None,
+        "reason": reason,
+    }
+
 
 def _normalize_strategy_id(raw: str) -> str:
     """Strip 'Follow:' prefix if present, then apply the legacy alias map."""
@@ -231,12 +259,29 @@ def strategy_report_card_rows() -> List[Dict[str, Any]]:
         db_latest = {}
         
     # 2. Fetch Paper Trades
+    sleeves_err: Optional[str] = None
     try:
-        trades = PaperAccountStore(readonly=True).get_full_closed_trades(limit=5000)
+        main_store = PaperAccountStore(readonly=True)
+        trades = list(main_store.get_full_closed_trades(limit=5000))
     except Exception as e:
         logger.error(f"PaperAccountStore query failed: {e}")
         trades = []
-        
+        main_store = None
+    if main_store is not None:
+        # Paper sleeves' trades on the paper-sleeves ledger (from the switch;
+        # execution/paper_sleeves_ledger.py) count toward their buckets too.
+        # Read separately: an unreadable sleeves ledger withholds the sleeve
+        # buckets (an undercount) but must not drop main's trades already read.
+        try:
+            from execution.paper_sleeves_ledger import sleeves_reader_store
+
+            sl = sleeves_reader_store(main_engine=getattr(main_store, "engine", None))
+            if sl is not None:
+                trades = trades + list(sl.get_full_closed_trades(limit=5000))
+        except Exception as e:
+            logger.error(f"paper-sleeves ledger query failed: {e}")
+            sleeves_err = SLEEVES_UNREADABLE_REASON
+
     # M1 blinding (operator answer 5; pilots/m1_blind.py): until M1's read is
     # frozen, a module-sleeve trip entered after M1's cutoff is left out of its
     # bucket before any stat is computed (as the experiments drawer drops it),
@@ -266,7 +311,8 @@ def strategy_report_card_rows() -> List[Dict[str, Any]]:
     rows = []
     for p in pilots:
         pred = _predicted_side(p, db_latest)
-        act = _actual_side(grouped_trades.get(p.id, []))
+        act = (_unavailable_actual(sleeves_err) if sleeves_err and _is_sleeve_bucket(p.id)
+               else _actual_side(grouped_trades.get(p.id, [])))
         
         row = {
             "pilot_id": p.id,
@@ -281,7 +327,8 @@ def strategy_report_card_rows() -> List[Dict[str, Any]]:
     # Process non-Pilot buckets
     for norm_id, t_list in grouped_trades.items():
         if norm_id not in pilot_ids:
-            act = _actual_side(t_list)
+            act = (_unavailable_actual(sleeves_err) if sleeves_err and _is_sleeve_bucket(norm_id)
+                   else _actual_side(t_list))
             retired_name = RETIRED_OPTIONS_PILOT_NAMES.get(norm_id)
             pred = {
                 "deployable": None,

@@ -10,7 +10,7 @@
 import { MOCK_MODE } from "./mockMode";
 import { ApiError, ForecastBackfillConflictError, JobConflictError, JobsListResponse } from "./types";
 import { readCacheEntry, writeCacheEntryThrottled } from "./offlineCache";
-import type { DiagnosticCard, DiagnosticsIndex, ExperimentDetail, ExperimentsSnapshot, LabScoreboardSnapshot, LastCycle, CorporateActionsResponse, TodayChanges, EntryDecisionsResponse, RuleStudiesResponse, RuleStudyDetailResponse, RuleStudyPromotionsResponse, RuleStudyRollbackResult, ForwardTestSnapshot, PaperOutcomesSnapshot, StrategyReportCardSnapshot,
+import type { DiagnosticCard, DiagnosticsIndex, ExperimentDetail, ExperimentsSnapshot, LabScoreboardSnapshot, TestingHealth, LastCycle, CorporateActionsResponse, TodayChanges, EntryDecisionsResponse, RuleStudiesResponse, RuleStudyDetailResponse, RuleStudyPromotionsResponse, RuleStudyRollbackResult, ForwardTestSnapshot, PaperOutcomesSnapshot, StrategyReportCardSnapshot,
   ExplainTickerResponse,
   RetrospectiveTradeRecord,
   BatchRetrospectiveInsightsResponse,
@@ -304,10 +304,11 @@ export const USE_MOCK = config.useMock;
 // request settles, so this never serves a stale response — it is not a cache.
 const inflightGets = new Map<string, Promise<unknown>>();
 
-/** `?ledger=lab` / `&ledger=lab` for the paper-lab ledger; "" for the main account, so a
- *  main-account read keeps exactly its old URL. */
-function ledgerQs(ledger: PaperLedger | undefined, sep: "?" | "&"): string {
-  return ledger === "lab" ? `${sep}ledger=lab` : "";
+/** `?ledger=<name>` / `&ledger=<name>` for a separate ledger ("lab", "sleeves"); "" for the main
+ *  account, so a main-account read keeps exactly its old URL. Every non-main ledger MUST reach the
+ *  query string: dropping one would silently serve the main account under that ledger's name. */
+export function ledgerQs(ledger: PaperLedger | undefined, sep: "?" | "&"): string {
+  return ledger && ledger !== "main" ? `${sep}ledger=${encodeURIComponent(ledger)}` : "";
 }
 
 function http<T>(
@@ -1246,7 +1247,8 @@ const liveApi = {
     }),
     
   // ---- Paper Broker ----
-  // `ledger` omitted = the main account, today's exact URL; "lab" = the paper-lab ledger.
+  // `ledger` omitted = the main account, today's exact URL; "lab" = the paper-lab ledger;
+  // "sleeves" = the paper-sleeves ledger (unreadable = a 503 on the list routes, `error` on account).
   getPaperBrokerAccount: (ledger?: PaperLedger) =>
     http<PaperBrokerAccount>(`/pilots/paper-broker/account${ledgerQs(ledger, "?")}`),
   getPaperPortfolio: () => http<import("./types").PaperPortfolioResponse>("/pilots/paper-broker/portfolio"),
@@ -1302,6 +1304,7 @@ const liveApi = {
   // ── FE-2: Experiments + Diagnostics ──
   getExperiments: () => http<ExperimentsSnapshot>("/strategy/experiments"),
   getLabScoreboard: () => http<LabScoreboardSnapshot>("/strategy/lab-scoreboard"),
+  getTestingHealth: () => http<TestingHealth>("/system/testing-health"),
   getExperimentDetail: (sleeveId: string) =>
     http<ExperimentDetail>(`/strategy/experiments/detail?sleeve_id=${encodeURIComponent(sleeveId)}`),
   getDiagnosticsIndex: () => http<DiagnosticsIndex>("/diagnostics"),

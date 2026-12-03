@@ -10,6 +10,9 @@ required for adoption on top of every group's own rule:
 * **(B) Beat the lottery**: the group's treatment arm's annualized mean e_t
   (net return minus ``lab/control/equal_weight``'s) must be strictly higher
   than the 90th percentile of L9's 20 random strategies over the same window.
+  L4 trades ETFs, so its guard B is the same bar over 20 seeded random in/out
+  rules on its own slots against its own control (``l4_random_rules_guard``;
+  operator decision of 2026-11-30).
 
 The math is in ``validation/lab_stats.py`` (``holm_step_down``,
 ``beats_lottery``). This module only collects the inputs. It reads the
@@ -175,6 +178,32 @@ def lottery_bar(lottery: Optional[Dict[str, Any]], lottery_error: Optional[str],
     return float(bar), None
 
 
+# --- L4 (operator decision 1 of 2026-11-30, docs/experiments/l4_etf_trend.md,
+# second 2026-11-30 note): L4 trades ETFs, not the stock universe, so its guard B
+# is 20 seeded random in/out rules on its own slots, each measured against its
+# risk-matched control. The same bar as L9's: strictly above their 90th
+# percentile (beating at least 18 of the 20). L9's equal-weight window is never
+# used for L4 (fails closed without the read's own block).
+L4_FILE = "l4_etf_trend"
+
+
+def l4_random_rules_guard(report: Dict[str, Any]) -> Dict[str, Any]:
+    """Guard B for L4 from its read's ``guard_inputs.random_etf_rules``."""
+    rr = (report.get("guard_inputs") or {}).get("random_etf_rules")
+    if not isinstance(rr, dict):
+        b = lab_stats.beats_lottery(None, None)
+        b["reason"] = "unavailable: L4's read carries no random-rule guard input"
+        return b
+    b = lab_stats.beats_lottery(rr.get("e_t_mean_annualized"), rr.get("lottery_p90"))
+    if rr.get("passes") is not True and b["passes"]:
+        b = {**b, "passes": False}  # the read's own verdict failed closed (an unmeasurable rule)
+    if not b["measurable"] or rr.get("reason"):
+        b["reason"] = rr.get("reason") or b.get("reason")
+    b.update({"basis": rr.get("basis"), "n_beaten": rr.get("n_beaten"), "n_rules": rr.get("n_rules")})
+    return b
+# --- end L4
+
+
 def guard_report(output_dir: Path,
                  current: Optional[Tuple[str, Dict[str, Any]]] = None) -> Dict[str, Any]:
     """Both guards for every group, from the frozen reads under ``output_dir``.
@@ -217,6 +246,8 @@ def guard_report(output_dir: Path,
         if rep is None:
             b = lab_stats.beats_lottery(None, None)
             b["reason"] = "unavailable: no read"
+        elif name == L4_FILE:
+            b = l4_random_rules_guard(rep)
         else:
             e, e_why = group_e_t(rep)
             # The group's own write-once window file first: it was computed on

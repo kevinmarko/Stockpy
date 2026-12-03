@@ -314,10 +314,51 @@ class IntentStatus:
     detail: str
 
 
-def _matching_receipts(symbol: str, side: str, receipts: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """Receipts whose symbol+side match the given intent (case-insensitive)."""
+def _parse_ts(value: Any) -> Optional[datetime]:
+    """An ISO timestamp as an aware UTC datetime, or None when absent or
+    unparsable (never a guessed time, CONSTRAINT #4)."""
+    if not value:
+        return None
+    try:
+        dt = datetime.fromisoformat(str(value).strip().replace("Z", "+00:00"))
+    except Exception:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt
+
+
+def _receipt_order_id(receipt: Dict[str, Any]) -> str:
+    """The receipt's own client_order_id, or "" when it carries none."""
+    return str(receipt.get("client_order_id", "") or "").strip()
+
+
+def _matching_receipts(
+    symbol: str,
+    side: str,
+    receipts: List[Dict[str, Any]],
+    *,
+    client_order_id: str = "",
+    since: Optional[datetime] = None,
+) -> List[Dict[str, Any]]:
+    """Receipts that belong to one intent (sw301).
+
+    Symbol + side must match (case-insensitive). Then:
+
+    * a receipt that carries a ``client_order_id`` matches only when it equals
+      the intent's (when the intent has one);
+    * otherwise, when ``since`` (the queue's ``generated_at``) is given, only a
+      receipt whose ``ts`` is at or after it matches -- an older receipt is for
+      an earlier queue's intent on the same symbol and side, so it must not
+      mark this one placed. A receipt with no readable ``ts`` does not match
+      then (it cannot be placed in time).
+
+    With neither an id nor ``since`` it is the old symbol + side match, kept
+    for callers that have no queue timestamp.
+    """
     sym = (symbol or "").strip().upper()
     sd = (side or "").strip().lower()
+    coid = (client_order_id or "").strip()
     out: List[Dict[str, Any]] = []
     for r in receipts:
         if not isinstance(r, dict):
@@ -326,26 +367,51 @@ def _matching_receipts(symbol: str, side: str, receipts: List[Dict[str, Any]]) -
             continue
         if str(r.get("side", "")).strip().lower() != sd:
             continue
+        r_coid = _receipt_order_id(r)
+        if coid and r_coid:
+            if r_coid != coid:
+                continue
+        elif since is not None:
+            ts = _parse_ts(r.get("ts"))
+            if ts is None or ts < since:
+                continue
         out.append(r)
     return out
 
 
 def derive_intent_status(
-    intent: QueuedIntent, receipts: List[Dict[str, Any]]
+    intent: QueuedIntent,
+    receipts: List[Dict[str, Any]],
+    *,
+    queue_generated_at: Optional[str] = None,
 ) -> IntentStatus:
     """Derive a status badge for one queued intent.
 
     Rules (in order):
-      1. A matching receipt (by symbol+side) wins — its ``action`` maps to
+      1. A matching receipt wins — its ``action`` maps to
          ``placed`` / ``previewed`` / ``skipped``.  When several receipts match,
          the most-advanced outcome wins (placed > previewed > skipped).
+         Matching (:func:`_matching_receipts`): symbol + side, then the
+         ``client_order_id`` when the receipt carries one, else only receipts
+         written at or after ``queue_generated_at`` (the queue's
+         ``generated_at``) -- so yesterday's ``placed`` receipt for the same
+         symbol and side never marks today's new intent placed (sw301). Pass
+         it whenever the queue snapshot is at hand; an unparsable value
+         matches no time-only receipt (the intent shows queued/blocked, never
+         a placement it cannot prove).
       2. No receipt + ``allow_place`` False → ``blocked`` (gate reasons shown).
       3. Otherwise → ``queued`` (default).
 
     Never raises (CONSTRAINT #6); never fabricates a receipt that doesn't
     exist (CONSTRAINT #4).
     """
-    matches = _matching_receipts(intent.symbol, intent.side, receipts)
+    since: Optional[datetime] = None
+    if queue_generated_at is not None:
+        since = _parse_ts(queue_generated_at) or datetime.max.replace(tzinfo=timezone.utc)
+    matches = _matching_receipts(
+        intent.symbol, intent.side, receipts,
+        client_order_id=intent.client_order_id, since=since,
+    )
     if matches:
         best: Optional[Dict[str, Any]] = None
         best_rank = -1
@@ -453,23 +519,53 @@ def build_reconciliation_summary(
 ) -> ReconciliationSummary:
     """Reconcile the placement ledger against ``placed`` receipts.
 
-    A ledger entry is "matched" when at least one receipt with
-    ``action == "placed"`` shares its symbol+side.  Never raises (CONSTRAINT
-    #6); never fabricates ledger rows (CONSTRAINT #4).
+    A ledger entry is "matched" when a receipt with ``action == "placed"``
+    shares its symbol+side (and its ``client_order_id`` when both carry one).
+    Each placed receipt confirms at most ONE ledger entry (sw301): two ledger
+    placements of the same symbol and side need two receipts, so a single
+    receipt can no longer hide a second, unconfirmed placement. Entries that
+    carry an id are paired first, so an id-less entry never takes the receipt
+    an id-matched one needed. Never raises (CONSTRAINT #6); never fabricates
+    ledger rows (CONSTRAINT #4).
     """
     placed_receipts = [
         r for r in receipts
         if isinstance(r, dict) and str(r.get("action", "")).strip().lower() == "placed"
     ]
-    matched: List[Dict[str, Any]] = []
-    unmatched: List[Dict[str, Any]] = []
-    for entry in placed_ledger:
-        if not isinstance(entry, dict):
-            continue
-        if _matching_receipts(str(entry.get("symbol", "")), str(entry.get("side", "")), placed_receipts):
-            matched.append(entry)
-        else:
-            unmatched.append(entry)
+    used: set = set()
+
+    def _claim(entry: Dict[str, Any], *, exact_only: bool = False) -> bool:
+        coid = str(entry.get("client_order_id", "") or "").strip()
+        for r in _matching_receipts(
+            str(entry.get("symbol", "")), str(entry.get("side", "")), placed_receipts,
+            client_order_id=coid,
+        ):
+            if exact_only and (not coid or _receipt_order_id(r) != coid):
+                continue
+            if id(r) not in used:
+                used.add(id(r))
+                return True
+        return False
+
+    entries = [e for e in placed_ledger if isinstance(e, dict)]
+    ok: Dict[int, bool] = {}
+    # Pass 1: EVERY entry first takes the receipt that carries its exact
+    # client_order_id, so an id-less receipt is never spent by an id'd entry
+    # while the id'd receipt another entry needs is still free. Pass 2: the
+    # remaining id'd entries, then the id-less ones, take what is left
+    # (id-less receipts, then any same symbol+side receipt).
+    for i, entry in enumerate(entries):
+        if _claim(entry, exact_only=True):
+            ok[i] = True
+    for with_id in (True, False):
+        for i, entry in enumerate(entries):
+            if i in ok:
+                continue
+            has_id = bool(str(entry.get("client_order_id", "") or "").strip())
+            if has_id == with_id:
+                ok[i] = _claim(entry)
+    matched = [e for i, e in enumerate(entries) if ok[i]]
+    unmatched = [e for i, e in enumerate(entries) if not ok[i]]
     return ReconciliationSummary(
         placed_count=len(placed_ledger),
         matched=matched,

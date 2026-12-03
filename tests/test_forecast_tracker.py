@@ -49,6 +49,18 @@ from forecasting.forecast_tracker import (
 )
 
 
+def _bdays_ago(n):
+    """A UTC timestamp at noon US/Eastern, ``n`` business days before today's ET date.
+
+    The tracker dates a forecast by its US/Eastern day. ``now(UTC) - BDay(n)``
+    lands on the wrong ET day between 00:00 and ~05:00 UTC (UTC is already on
+    the next calendar day), which made a row "due yesterday" come due today and
+    failed these tests whenever the suite ran in that window.
+    """
+    et_today = pd.Timestamp.now(tz="America/New_York").normalize()
+    return (et_today - pd.offsets.BDay(n) + pd.Timedelta(hours=12)).tz_convert("UTC").to_pydatetime()
+
+
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
@@ -60,7 +72,7 @@ def _make_tracker(tmp_path) -> ForecastTracker:
 
 def _record(tracker: ForecastTracker, symbol="AAPL", horizon=30, **model_prices):
     """Helper to record a set of model prices at a given timestamp."""
-    ts = datetime.now(timezone.utc) - pd.offsets.BDay(horizon + 1)  # already past horizon
+    ts = _bdays_ago(horizon + 1)  # already past horizon
     tracker.record_forecasts(symbol, horizon, dict(model_prices), ts)
     return ts
 
@@ -73,7 +85,7 @@ def _fill_window(tracker: ForecastTracker, symbol: str, horizon: int, n: int,
     non-overlapping, so ``n`` rows are ``n`` independent observations)."""
     base_price = 100.0
     for i in range(n):
-        ts = datetime.now(timezone.utc) - pd.offsets.BDay(horizon + 2 + i * spacing)
+        ts = _bdays_ago(horizon + 2 + i * spacing)
         tracker.record_forecasts(symbol, horizon, {
             MODEL_ARIMA: base_price + arima_delta,
             MODEL_MONTE_CARLO: base_price + mc_delta,
@@ -175,14 +187,14 @@ class TestRecordForecasts:
 class TestUpdateActuals:
     def test_actualizes_past_due_forecasts(self, tmp_path):
         tracker = _make_tracker(tmp_path)
-        ts = datetime.now(timezone.utc) - pd.offsets.BDay(31)  # due yesterday (ET), horizon 30
+        ts = _bdays_ago(31)  # due yesterday (ET), horizon 30
         tracker.record_forecasts("AAPL", 30, {MODEL_ARIMA: 150.0}, ts)
         n = tracker.update_actuals("AAPL", 30, 155.0, datetime.now(timezone.utc))
         assert n == 1
 
     def test_does_not_actualize_recent_forecasts(self, tmp_path):
         tracker = _make_tracker(tmp_path)
-        ts = datetime.now(timezone.utc) - pd.offsets.BDay(10)  # only 10 days ago, horizon 30
+        ts = _bdays_ago(10)  # only 10 days ago, horizon 30
         tracker.record_forecasts("AAPL", 30, {MODEL_ARIMA: 150.0}, ts)
         n = tracker.update_actuals("AAPL", 30, 155.0, datetime.now(timezone.utc))
         assert n == 0
@@ -214,7 +226,7 @@ class TestUpdateActuals:
         the removed ``tolerance_days=5`` default) must stay pending."""
         tracker = _make_tracker(tmp_path)
         horizon = 30
-        ts_too_early = datetime.now(timezone.utc) - pd.offsets.BDay(horizon - 5)  # 25 days ago
+        ts_too_early = _bdays_ago(horizon - 5)  # 25 days ago
         tracker.record_forecasts("AAPL", horizon, {MODEL_ARIMA: 150.0}, ts_too_early)
         n = tracker.update_actuals("AAPL", horizon, 155.0, datetime.now(timezone.utc))
         assert n == 0
@@ -222,7 +234,7 @@ class TestUpdateActuals:
 
     def test_idempotent_already_actualized(self, tmp_path):
         tracker = _make_tracker(tmp_path)
-        ts = datetime.now(timezone.utc) - pd.offsets.BDay(31)
+        ts = _bdays_ago(31)
         tracker.record_forecasts("AAPL", 30, {MODEL_ARIMA: 150.0}, ts)
         n1 = tracker.update_actuals("AAPL", 30, 155.0, datetime.now(timezone.utc))
         n2 = tracker.update_actuals("AAPL", 30, 155.0, datetime.now(timezone.utc))
@@ -232,7 +244,7 @@ class TestUpdateActuals:
     def test_squared_error_written_correctly(self, tmp_path):
         import sqlite3
         tracker = _make_tracker(tmp_path)
-        ts = datetime.now(timezone.utc) - pd.offsets.BDay(31)
+        ts = _bdays_ago(31)
         tracker.record_forecasts("AAPL", 30, {MODEL_ARIMA: 150.0}, ts)
         tracker.update_actuals("AAPL", 30, 160.0, datetime.now(timezone.utc))
         with sqlite3.connect(tracker._db_path) as conn:
@@ -274,7 +286,7 @@ class TestUpdateActualsDueDateLookup:
 
         tracker = _make_tracker(tmp_path)
         horizon = 30
-        made_ts = datetime.now(timezone.utc) - pd.offsets.BDay(horizon + 5)  # well past due
+        made_ts = _bdays_ago(horizon + 5)  # well past due
         tracker.record_forecasts("AAPL", horizon, {MODEL_ARIMA: 150.0}, made_ts)
 
         # Due date = US/Eastern day of forecast_ts + BDay(h).
@@ -311,7 +323,7 @@ class TestUpdateActualsDueDateLookup:
 
         tracker = _make_tracker(tmp_path)
         horizon = 30
-        ts = datetime.now(timezone.utc) - pd.offsets.BDay(horizon + 2)
+        ts = _bdays_ago(horizon + 2)
         tracker.record_forecasts("AAPL", horizon, {MODEL_ARIMA: 150.0}, ts)
 
         with mock.patch("data.historical_store.HistoricalStore", side_effect=RuntimeError("boom")):
@@ -564,7 +576,7 @@ class TestGetSkillWeights:
         tracker = _make_tracker(tmp_path)
         import sqlite3
         # Manually insert a completed row with forecast_ts older than 60 days
-        old_ts = (datetime.now(timezone.utc) - pd.offsets.BDay(90)).isoformat()
+        old_ts = (_bdays_ago(90)).isoformat()
         now_iso = datetime.now(timezone.utc).isoformat()
         with sqlite3.connect(tracker._db_path) as conn:
             conn.execute(
@@ -617,10 +629,10 @@ class TestGetSkillWeights:
         now = datetime.now(timezone.utc)
         rows = []
         for i in range(30):
-            ts = (now - pd.offsets.BDay(12 + 10 * i)).isoformat()
+            ts = _bdays_ago(12 + 10 * i).isoformat()
             rows.append(("AAPL", MODEL_ARIMA, 10, ts, 101.0, 100.0, 1.0, ts))
         for i in range(40):
-            ts = (now - pd.offsets.BDay(12 + i)).isoformat()
+            ts = _bdays_ago(12 + i).isoformat()
             rows.append(("AAPL", MODEL_HOLT_WINTERS, 10, ts, 100.5, 100.0, 0.25, ts))
         with sqlite3.connect(tracker._db_path) as conn:
             conn.executemany(
@@ -647,7 +659,7 @@ class TestGetSkillWeights:
         now = datetime.now(timezone.utc)
         rows = []
         for i in range(30):
-            day_ts = pd.Timestamp(now - pd.offsets.BDay(12 + 10 * i)).normalize() + pd.Timedelta(hours=15)
+            day_ts = pd.Timestamp(_bdays_ago(12 + 10 * i)).normalize() + pd.Timedelta(hours=15)
             for k, se in enumerate((100.0, 100.0, 4.0)):  # last row of the day: se=4
                 ts = (day_ts + pd.Timedelta(hours=k)).isoformat()
                 rows.append(("AAPL", MODEL_ARIMA, 10, ts, 102.0, 100.0, se, ts))
@@ -790,7 +802,7 @@ class TestGetErrorByModel:
         migration), not just RMSE."""
         tracker = _make_tracker(tmp_path)
         for actual in (110.0, 110.0, 90.0):
-            ts = datetime.now(timezone.utc) - pd.offsets.BDay(31)
+            ts = _bdays_ago(31)
             tracker.record_forecasts("AAPL", 30, {MODEL_ARIMA: 100.0}, ts)
             tracker.update_actuals("AAPL", 30, actual, datetime.now(timezone.utc))
 
@@ -809,7 +821,7 @@ class TestGetErrorByModel:
         its own AVG(ABS(...)), this would fail."""
         tracker = _make_tracker(tmp_path)
         for actual in (100.0, 100.0, 130.0):
-            ts = datetime.now(timezone.utc) - pd.offsets.BDay(31)
+            ts = _bdays_ago(31)
             tracker.record_forecasts("AAPL", 30, {MODEL_ARIMA: 100.0}, ts)
             tracker.update_actuals("AAPL", 30, actual, datetime.now(timezone.utc))
 
@@ -839,7 +851,7 @@ class TestGetErrorByModel:
     def test_window_excludes_old_rows(self, tmp_path):
         tracker = _make_tracker(tmp_path)
         import sqlite3
-        old_ts = (datetime.now(timezone.utc) - pd.offsets.BDay(90)).isoformat()
+        old_ts = (_bdays_ago(90)).isoformat()
         now_iso = datetime.now(timezone.utc).isoformat()
         with sqlite3.connect(tracker._db_path) as conn:
             conn.execute(
@@ -868,7 +880,7 @@ class TestGetErrorByModel:
         get_error_by_model still returns a real MAE."""
         import sqlite3
         tracker = _make_tracker(tmp_path)
-        ts = datetime.now(timezone.utc) - pd.offsets.BDay(31)
+        ts = _bdays_ago(31)
         tracker.record_forecasts("AAPL", 30, {MODEL_ARIMA: 100.0}, ts)
         tracker.update_actuals("AAPL", 30, 108.0, datetime.now(timezone.utc))
 
@@ -910,7 +922,7 @@ class TestCountHelpers:
 
     def test_pending_decreases_after_actualize(self, tmp_path):
         tracker = _make_tracker(tmp_path)
-        ts = datetime.now(timezone.utc) - pd.offsets.BDay(31)
+        ts = _bdays_ago(31)
         tracker.record_forecasts("AAPL", 30, {MODEL_ARIMA: 150.0}, ts)
         tracker.update_actuals("AAPL", 30, 155.0, datetime.now(timezone.utc))
         assert tracker.pending_count("AAPL", 30) == 0
@@ -977,7 +989,7 @@ class TestGetCoveredSymbols:
         tracker = _make_tracker(tmp_path)
         now = datetime.now(timezone.utc)
         tracker.record_forecasts("AAPL", 30, {MODEL_ARIMA: 150.0}, now)
-        tracker.record_forecasts("MSFT", 30, {MODEL_ARIMA: 300.0}, now - pd.offsets.BDay(35))
+        tracker.record_forecasts("MSFT", 30, {MODEL_ARIMA: 300.0}, _bdays_ago(35))
         result = tracker.get_covered_symbols(horizon_days=30)
         assert result == ["AAPL"]
         assert "MSFT" not in result
@@ -986,7 +998,7 @@ class TestGetCoveredSymbols:
         tracker = _make_tracker(tmp_path)
         now = datetime.now(timezone.utc)
         tracker.record_forecasts("AAPL", 30, {MODEL_ARIMA: 150.0}, now)
-        tracker.record_forecasts("MSFT", 30, {MODEL_ARIMA: 300.0}, now - pd.offsets.BDay(35))
+        tracker.record_forecasts("MSFT", 30, {MODEL_ARIMA: 300.0}, _bdays_ago(35))
         result = tracker.get_covered_symbols(horizon_days=30, window_days=None)
         assert sorted(result) == ["AAPL", "MSFT"]
 
@@ -1191,7 +1203,7 @@ class TestGetForecastReliabilityCurve:
         """Record a forecast far enough in the past, then actualize it --
         exercises the real record_forecasts()/update_actuals() API rather
         than raw SQL, matching this file's existing test conventions."""
-        forecast_ts = datetime.now(timezone.utc) - pd.offsets.BDay(horizon + 1)
+        forecast_ts = _bdays_ago(horizon + 1)
         tracker.record_forecasts(symbol, horizon, {model: forecast_price}, forecast_ts)
         tracker.update_actuals(symbol, horizon, actual_price, datetime.now(timezone.utc))
 
@@ -1510,7 +1522,7 @@ class TestSchemaMigration:
         # Simulate a pre-existing DB written by an older build of this class.
         raw_conn = sqlite3.connect(db)
         raw_conn.execute(self._OLD_DDL)
-        old_ts = (datetime.now(timezone.utc) - pd.offsets.BDay(40)).isoformat()
+        old_ts = (_bdays_ago(40)).isoformat()
         now_iso = datetime.now(timezone.utc).isoformat()
         raw_conn.execute(
             "INSERT INTO forecast_errors (symbol, model_name, horizon_days, forecast_ts, "
@@ -1603,7 +1615,7 @@ class TestCoverageReport:
         one row at a time, so each row can carry a distinct realized price
         (update_actuals stamps every PENDING row for a symbol+horizon with
         the same actual_price in one call)."""
-        ts = datetime.now(timezone.utc) - pd.offsets.BDay(horizon + 5)
+        ts = _bdays_ago(horizon + 5)
         tracker.record_forecasts(symbol, horizon, {model: forecast_price}, ts, model_bounds={model: bounds})
         tracker.update_actuals(symbol, horizon, actual, datetime.now(timezone.utc))
 
@@ -1643,7 +1655,7 @@ class TestCoverageReport:
         tracker = _make_tracker(tmp_path)
         horizon = 30
         for actual in (100.0, 101.0, 99.0, 102.0, 98.0):
-            ts = datetime.now(timezone.utc) - pd.offsets.BDay(horizon + 5)
+            ts = _bdays_ago(horizon + 5)
             tracker.record_forecasts("AAPL", horizon, {MODEL_ARIMA: 100.0}, ts)
             tracker.update_actuals("AAPL", horizon, actual, datetime.now(timezone.utc))
         for actual in (100.0, 101.0, 99.0):
@@ -1670,7 +1682,7 @@ class TestCoverageReport:
     def test_window_excludes_old_rows(self, tmp_path):
         tracker = _make_tracker(tmp_path)
         import sqlite3
-        old_ts = (datetime.now(timezone.utc) - pd.offsets.BDay(90)).isoformat()
+        old_ts = (_bdays_ago(90)).isoformat()
         now_iso = datetime.now(timezone.utc).isoformat()
         with sqlite3.connect(tracker._db_path) as conn:
             conn.execute(
@@ -1702,7 +1714,7 @@ class TestIntervalScoreStats:
     score for a model's published prediction interval."""
 
     def _record_and_actualize(self, tracker, symbol, horizon, actual, bounds, model=MODEL_MONTE_CARLO, forecast_price=100.0):
-        ts = datetime.now(timezone.utc) - pd.offsets.BDay(horizon + 5)
+        ts = _bdays_ago(horizon + 5)
         tracker.record_forecasts(symbol, horizon, {model: forecast_price}, ts, model_bounds={model: bounds})
         tracker.update_actuals(symbol, horizon, actual, datetime.now(timezone.utc))
 
@@ -1846,7 +1858,7 @@ class TestCoverageWithKnownGroundTruth:
         return rng.normal(loc=self.LOC, scale=self.SCALE, size=self.N)
 
     def _record_and_actualize_all(self, tracker, symbol, horizon, bounds, draws):
-        ts = datetime.now(timezone.utc) - pd.offsets.BDay(horizon + 10)
+        ts = _bdays_ago(horizon + 10)
         for actual in draws:
             tracker.record_forecasts(
                 symbol, horizon, {MODEL_MONTE_CARLO: self.LOC}, ts,
@@ -1928,7 +1940,7 @@ def _col(db, row_id, col):
 
 
 def _days_ago(n):
-    return datetime.now(timezone.utc) - pd.offsets.BDay(n)
+    return _bdays_ago(n)
 
 
 class TestMinScorableOriginPrice:

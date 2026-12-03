@@ -25,7 +25,9 @@
       "limit_price": null,
       "conviction": 0.87,
       "gate_allowed": true,
-      "gate_reasons": [],
+      "gate_reasons": [
+        "decision_price_not_live: price_source=unknown"
+      ],
       "allow_place": false,
       "rationale": "because",
       "strategy": "quality",
@@ -50,7 +52,9 @@
         "sector": null,
         "sizing_binding_constraint": null,
         "regime": "RISK ON",
-        "news_sentiment": null
+        "news_sentiment": null,
+        "price_source": null,
+        "price_as_of": null
       }
     },
     {
@@ -64,7 +68,9 @@
       "limit_price": null,
       "conviction": 0.9,
       "gate_allowed": true,
-      "gate_reasons": [],
+      "gate_reasons": [
+        "decision_price_not_live: price_source=unknown"
+      ],
       "allow_place": false,
       "rationale": "exit: score decay",
       "strategy": "advisory",
@@ -89,7 +95,9 @@
         "sector": null,
         "sizing_binding_constraint": null,
         "regime": "RISK ON",
-        "news_sentiment": null
+        "news_sentiment": null,
+        "price_source": null,
+        "price_as_of": null
       },
       "exit_kind": "full"
     },
@@ -104,7 +112,9 @@
       "limit_price": null,
       "conviction": 0.93,
       "gate_allowed": true,
-      "gate_reasons": [],
+      "gate_reasons": [
+        "decision_price_not_live: price_source=unknown"
+      ],
       "allow_place": false,
       "rationale": "trend + momentum",
       "strategy": "advisory",
@@ -129,7 +139,9 @@
         "sector": null,
         "sizing_binding_constraint": null,
         "regime": "RISK ON",
-        "news_sentiment": null
+        "news_sentiment": null,
+        "price_source": null,
+        "price_as_of": null
       }
     }
   ]

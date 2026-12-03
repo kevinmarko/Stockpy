@@ -331,3 +331,23 @@ from activation.
     cap or veto adoption by S3 would also cut S6's entry rate and make UNDERPOWERED at the hard stop likelier. Treat a
     mid-sample S3 adoption as a disclosed limitation of the read, not a defect. The 2026-11-30 audit did not trace how
     S6's arm B weight uses the floor, so the regime-floor effect is likely, not confirmed.
+- 2026-12-01: **note only (FMP outage fallback for paper fills).** From the deploy of the
+  `fmp-outage-yahoo-fills` change, a regular-hours paper fill whose FMP `/quote` call FAILS with an outage
+  (HTTP 429, a usage-limit body, 5xx, transport error, an open FMP cooldown; never a bad key, an out-of-plan
+  endpoint or a bad symbol) may be priced at Yahoo's latest 1-minute trade instead of being rejected
+  (`PAPER_FILL_FMP_OUTAGE_YAHOO_FALLBACK_ENABLED`, default on). The freshness rule is FMP's: at most
+  `PAPER_FILL_MAX_QUOTE_AGE_SECONDS` old and printed today since the 09:30 ET open. Such a fill is tagged
+  `quote_source: "yahoo_fmp_unavailable"` in `paper_orders.fill_context_json` and `fill_price_source` in the
+  entry/exit context; every other regular fill now carries `quote_source` too (`fmp_quote`,
+  `bid_ask_fallback`, `yfinance_stale_fallback`). Extended-hours fills stay FMP-only. Shadow legs inherit
+  `source_entry_price` (the main entry's paper fill price), shared by every arm, so the within-entry
+  comparison is unaffected by the entry's source. Reads: the primary read includes every fill, as before.
+  Every read ALSO reports a by-closed-trade read that excludes trades with any Yahoo-priced leg. Gap: from
+  2026-11-30 ~12:27 ET (FMP data-usage limit) until the deploy, regular-hours paper orders were rejected ("FMP
+  quote failed"). Rejected entries are a gap shared by all arms. Rejected EXITS are not arm-neutral: arms that
+  carry stops were affected differently from arms that do not, so exits delayed in that window are disclosed
+  in the read rather than treated as an arm effect. Yahoo's last trade and FMP's `/quote` can differ by a few
+  bps (a small source effect, measurable through the tag), and a Yahoo-priced fill's cost model prices an
+  unknown market cap at the mid_cap tier when the FMP profile is also unavailable (net-of-cost returns
+  slightly lower than an FMP-priced fill of a large cap). Unchanged: S6's arms, metric, read point, hard stop
+  and decision rule. Nothing above is edited by this note.

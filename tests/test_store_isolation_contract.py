@@ -140,6 +140,18 @@ NON_SQL_STORES: Dict[str, str] = {
         "quant_platform.db this guard protects. See the module's own "
         "docstring ('get_default_cache() -- process-wide singleton Cache')."
     ),
+    "data/eod_bar_store.py": (
+        "Raw sqlite3 (WAL, per-thread connections) at its own file, "
+        "{LOCAL_DATA_ROOT}/fmp_eod_bars.db, resolved through "
+        "db_config.resolve_eod_bar_store_url -- never quant_platform.db. The root "
+        "conftest redirects it (_isolate_eod_bar_store_in_tests and the session baseline)."
+    ),
+    "data/fmp_news_store.py": (
+        "Raw sqlite3 at its own file, {LOCAL_DATA_ROOT}/fmp_news/news.db, resolved from "
+        "settings.LOCAL_DATA_ROOT by store_dir() (a per-file cache under the data root, "
+        "like the other LOCAL_DATA_ROOT caches) -- never quant_platform.db. The root "
+        "conftest redirects it (_isolate_fmp_news_store_in_tests and the session baseline)."
+    ),
     "execution/lab_sleeve_store.py": (
         "No store class and no engine of its own: table helpers that run on the "
         "paper-lab ledger's store (execution/paper_lab_ledger.py::open_lab_store, "

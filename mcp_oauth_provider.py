@@ -37,6 +37,7 @@ from mcp.server.auth.provider import (
     AuthorizationParams,
     OAuthAuthorizationServerProvider,
     RefreshToken,
+    TokenError,
     construct_redirect_uri,
 )
 from mcp.server.fastmcp import FastMCP
@@ -158,6 +159,28 @@ class InvestyoOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationCode, 
     def __init__(self, store: Optional[McpOAuthStore] = None) -> None:
         self.store = store or McpOAuthStore()
 
+    def _subject_allowed(self, subject: Optional[str]) -> bool:
+        """Whether a token/code issued to ``subject`` may still be used.
+
+        Legacy single-password mode (``MCP_OAUTH_MULTI_USER_ENABLED=False``)
+        has no users, so every subject passes, as before. In multi-user mode
+        the subject must name a provisioned, ACTIVE ``oauth_users`` row:
+        a missing subject (a token minted before multi-user was on), an
+        unknown user or a deactivated one is refused, and so is a store read
+        error (fail closed, CONSTRAINT #6). Deactivating a user used to block
+        only new logins; tokens already issued kept working until they
+        expired (sw084).
+        """
+        if not settings.MCP_OAUTH_MULTI_USER_ENABLED:
+            return True
+        if not subject:
+            return False
+        try:
+            user = self.store.get_user(str(subject))
+        except Exception:  # noqa: BLE001 - unreadable store: fail closed
+            return False
+        return bool(user and user.get("is_active"))
+
     # ------------------------------------------------------------------
     # Client registration
     # ------------------------------------------------------------------
@@ -213,6 +236,8 @@ class InvestyoOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationCode, 
     ) -> Optional[AuthorizationCode]:
         row = self.store.load_authorization_code(authorization_code)
         if row is None or row["client_id"] != client.client_id:
+            return None
+        if not self._subject_allowed(row.get("subject")):
             return None
         return AuthorizationCode(
             code=row["code"],
@@ -276,6 +301,8 @@ class InvestyoOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationCode, 
         row = self.store.load_refresh_token(refresh_token)
         if row is None or row["client_id"] != client.client_id:
             return None
+        if not self._subject_allowed(row.get("subject")):
+            return None
         expires_at = row.get("expires_at")
         return RefreshToken(
             token=row["token"],
@@ -296,6 +323,10 @@ class InvestyoOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationCode, 
         # (reuse-detection-friendly, not merely "still works until it
         # expires").
         self.store.delete_refresh_token(refresh_token.token)
+        # Re-checked here, not only in load_refresh_token: a user deactivated
+        # between the two calls must not get a fresh pair (sw084).
+        if not self._subject_allowed(refresh_token.subject):
+            raise TokenError("invalid_grant", "the token's user is not active")
 
         new_scopes = scopes if scopes else refresh_token.scopes
 
@@ -339,6 +370,8 @@ class InvestyoOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationCode, 
     async def load_access_token(self, token: str) -> Optional[AccessToken]:
         row = self.store.load_access_token(token)
         if row is None:
+            return None
+        if not self._subject_allowed(row.get("subject")):
             return None
         expires_at = row.get("expires_at")
         return AccessToken(

@@ -1578,6 +1578,18 @@ nothing). **Turn it off:** unload the timer (§5.1). **Run now:**
 for three data families and EDGAR facts for L3 and L8, so it can take hours; later passes
 only check files.
 
+**The last-pass record (2026-11-30).** After every real pass the scheduler writes
+`OUTPUT_DIR/lab_studies/lab_scheduler_last_pass.json` atomically: `started_at`, `finished_at`,
+`exit_code` (1 when any event is an error) and every event of the pass. A dry run,
+`--release-short` and a pass that finds the lock held write none; a pass that raises still writes
+one, with a `scheduler` error event. The PWA's Testing health strip (Experiments tab, Today card;
+`GET /system/testing-health`) reads it: the counts per event kind and a line for each held read,
+error or paused lab sleeve. It passes on the text of held, waiting, error and coverage-frozen
+events only; a frozen read, a guard result or a sleeve event is counted, never shown (those carry
+results). Before the first record exists the strip shows "no last-pass record yet" and the last
+`at` stamp of `lab_guards_log.jsonl`. A pass older than 96 h (the timer skips Sunday and Monday)
+turns the tile amber.
+
 **Addendum: the paper-lab sleeve stage (C1 PR 1, 2026-11-27).** After the reads, each pass runs
 `scripts/lab_sleeve_build.py` (it places **no order**; the trading step is a later PR). It decides
 each group once, on the gate only, into `OUTPUT_DIR/lab_sleeves/eligibility/`; on signal nights it
@@ -1963,7 +1975,292 @@ python scripts/rule_study_promotion.py --rollback <id>     # restores the previo
 The closes these keys make are real main_pipeline paper trades: they count toward the feature-freeze trade
 count and Kelly like any live exit. A rollback stops new ones; it does not undo closes already made.
 
-### 3.32 Meta-labeler retrain, EDGAR backfill and the PIT cleanup script (2026-11-30)
+### 3.32 Paper BUYs blocked with "have no live mark" (unpriced holdings, 2026-11-30)
+
+**Symptom:** paper BUYs (main_pipeline, a sleeve or a lab arm) skipped as `risk_gate:max_position_size`,
+`risk_gate:portfolio_heat` or `risk_gate:daily_loss_limit`, with a reason that starts
+`open position(s) <SYMBOLS> have no live mark`; `investyo.log` has `paper marking: no live mark for N
+position(s) [...]`. Background: `docs/known_issues/unpriced_marks_froze_paper_buys_2026_11.md`.
+
+The paper store values a holding with no live quote at cost. The gate writes such holdings down to $0
+(you will see `sized against $X priced equity ($Y unpriced: ... valued at $0)` on passing BUYs) and blocks
+only when one of these holds; the reason says which:
+
+| Reason contains | Meaning | What to do |
+|---|---|---|
+| `... unpriced = P% of $E equity > limit L%` | The ledger's unpriced holdings are more than `RISK_GATE_MAX_UNPRICED_EQUITY_FRACTION` (default 0.5%) of its equity | Usually a quote outage (many names at once): wait for marks to return. If one illiquid name stays unpriced for a session, decide whether to close it. |
+| `include a SHORT` | An unpriced position is short (no bounded worst case) | Find the short (often a forward-test SPY sleeve); its quote must return or it must be covered. |
+| `cannot be measured` | A flagged row has a non-finite qty/price, or the account says "estimated" without a value | Inspect the paper ledger rows for those symbols. |
+| `start-of-day equity unavailable` | No start-of-day value for this ET session (the first cycles of the day all had too much unpriced) | It is recorded on the first cycle within the limit; `OUTPUT_DIR/start_of_day_equity.json` (`_lab.json` for the lab) lists `unpriced_symbols` recorded with it. |
+
+Sleeves and lab arms see the whole ledger's unpriced value, not just their own positions. The Robinhood
+queue never reports unpriced marks and skips these checks. To change the limit, edit
+`RISK_GATE_MAX_UNPRICED_EQUITY_FRACTION` in the Settings editor ("Risk Gate"); keep it below
+`DAILY_LOSS_LIMIT_PCT`, because the daily loss check counts the unpriced value as a loss.
+
+### 3.33 FMP 429 / data-usage limit: what degrades, what still trades (2026-12-01)
+
+**Symptom.** Paper orders rejected with `FMP quote failed: FMP returned HTTP 429 …` (or `… usage-limit
+body …`, `… cooldown is open …`); `investyo.log` shows `FMP cooldown active`; the FMP dashboard shows the
+data-usage limit reached. First seen 2026-11-30 ~12:27 ET
+(`docs/known_issues/fmp_data_usage_limit_2026_11.md`).
+
+**What still works while FMP is down (no action needed).**
+
+- **Regular-hours paper fills** (main_pipeline and every sleeve, including sizing through
+  `get_live_quote_price`) are priced at Yahoo's latest 1-minute trade when the FMP `/quote` call fails
+  with an outage, under FMP's freshness rule (≤ `PAPER_FILL_MAX_QUOTE_AGE_SECONDS`, printed today since
+  09:30 ET). Each such fill logs `FMP unavailable (<kind>) for SYM; pricing at Yahoo's last 1-minute trade …`
+  and is tagged `quote_source: "yahoo_fmp_unavailable"` in `paper_orders.fill_context_json`. Switch:
+  `PAPER_FILL_FMP_OUTAGE_YAHOO_FALLBACK_ENABLED` (default on); cap: `PAPER_FILL_FMP_OUTAGE_YAHOO_MAX_FETCHES_PER_CYCLE`.
+- **Marks, bars and fundamentals** fall back through `CompositeProvider` to yfinance/Yahoo
+  (`FMP_FALLBACK_ENABLED`).
+
+**What degrades.**
+
+- **Extended-hours paper trading** (pre/post) stays FMP-only: those orders are rejected until FMP is back.
+- **Refusals** log `Yahoo fallback refused (<code>, #n this process)`: `stale` (Yahoo bar older than the max
+  age; symbols with ~15-min delayed Yahoo data always land here), `no_trade_today`, `cycle_cap`,
+  `split_guard` (held symbol, split check not done today, price >30% from every entry: **review by
+  hand**, the ex-date may need applying once FMP is back), `not_regular_session`, `tag_failed`.
+- **Corporate actions** (`/splits`, `/dividends`) are not applied; the check retries every cycle and
+  catches up when FMP answers.
+- **News, earnings, FMP-only feeds** come back empty (signals degrade to neutral).
+- **Robinhood / real money: no change.** The queue and live paths never use this fallback.
+
+**What to do.**
+
+1. Do not restart the daemon repeatedly (each restart refetches news/earnings). Keep
+   `com.investyo.lab-scheduler` unloaded and run no bulk scripts (`lab_backtest`, `lab_sleeve_build
+   --rehearse`, `refresh_validations`, history backfills, `repair_price_bars_adjustment`, `verify_fmp_*`).
+2. Check how many fills went to Yahoo: grep `investyo.log` for `yahoo_fmp_unavailable` and
+   `Yahoo fallback refused`; in the DB, `paper_orders.fill_context_json LIKE '%yahoo_fmp_unavailable%'`.
+3. Review every `split_guard` refusal by hand.
+4. When FMP answers again the cooldown closes by itself; a "limit reach" body no longer latches an
+   endpoint dead, so no restart is needed to recover.
+5. To turn the fallback off (reject as before): set `PAPER_FILL_FMP_OUTAGE_YAHOO_FALLBACK_ENABLED=false`
+   (web app Settings or `.env` + restart; a `.env` write must also clear any runtime-flags override).
+
+### 3.34 FMP data budget: the ledger, the anchor, the boost and bulk jobs (2026-12-01, PR 2a)
+
+`data/fmp_usage.py` meters every FMP response and admits bulk downloads against the plan's rolling 30-day
+data limit (`docs/FMP_INTEGRATION.md` §13). Check it with `python -m data.fmp_usage` (`--json`) or the
+`usage` line of `python -m observability.data_health`.
+
+**Usage is an upper bound.** It is the last dashboard anchor plus this machine's ledger. The ledger cannot
+see the FMP MCP connector, cloud sessions, other machines or the nightly network tests, so re-anchor from the
+FMP dashboard **weekly** (an anchor older than 7 days alerts), after heavy agent use, and **on or before
+12-31** (the ledger starts at this deploy, so it covers 31 days only from about early January; with no anchor
+in force and a shorter ledger, bulk jobs are refused):
+
+```bash
+python -m data.fmp_usage anchor --mb <dashboard MB> --as-of <ISO time, e.g. 2026-12-08T09:00-05:00> --note "FMP dashboard"
+```
+
+**Plan limit and the boost (December must fit in 20 GB).** Leave `FMP_PLAN_30D_LIMIT_MB` at the base plan
+(20000). A paid boost goes in `FMP_PLAN_BOOST_MB` / `FMP_PLAN_BOOST_UNTIL`; the limit drops back to the base
+by itself at `until`, and while the boost is active admission also requires FMP's window **as it will stand
+at `until`** to fit 0.9 x the base plan, so December's downloads still fit once January's limit is 20 GB.
+Operator steps after PR 2a merges, in this order:
+
+1. Set `FMP_PLAN_BOOST_MB=20000` and `FMP_PLAN_BOOST_UNTIL=2027-01-01T00:00-05:00` (the boost was bought the
+   morning of 2026-12-01; the value is deliberately a few hours early). Both are typed-confirmation
+   (`DANGEROUS_KEYS`) settings.
+2. Record the anchor: `python -m data.fmp_usage anchor --mb 20720 --as-of 2026-12-01T10:15-05:00 --note "FMP dashboard"`.
+3. Check `python -m data.fmp_usage`: base 20000, boost 20000 until 2027-01-01, days left, and what a new job
+   may reserve now.
+
+The boost bills monthly until cancelled. **If it renews**, move `FMP_PLAN_BOOST_UNTIL` forward by one month.
+**If it is cancelled**, change nothing: the limit returns to the base on its own. A once-per-ET-day alert
+fires when the boost ends within 3 days.
+
+**Bulk jobs** (`scripts/lab_backtest.py`, `scripts/lab_sleeve_build.py` through it,
+`scripts/refresh_validations.py`, the forecast backfill) run **20:00-04:00 ET on weekdays and any time on
+weekends**. Daytime runs need `--force` (logged; the budget still applies). Each prints its reservation and
+the remaining budget before it fetches. The whole symbol list must fit; otherwise nothing is fetched or
+written and the CLI exits **75** (`EX_TEMPFAIL`: retry later, after 20:00 ET, after the bulk day rolls over at
+noon ET, or after re-anchoring). Budgets: `FMP_BULK_DAILY_BUDGET_MB` (1500 per noon-to-noon ET day),
+`FMP_BULK_WEEKLY_BUDGET_MB` (4000 per 7 days). The lab's full reload (~1.7 GB) exceeds the daily budget, so
+**keep `com.investyo.lab-scheduler` unloaded until PR 2b's bar store is merged and seeded**. A large
+"recheck everything" belongs in admitted jobs spread over several nights, never one run.
+
+**What each refusal cause means** (`FMPRequestSkipped.cause`; none of them is an FMP outage, so nothing falls
+back to Yahoo because of one):
+
+| Cause | Meaning | What to do |
+|---|---|---|
+| `not_in_plan` | The endpoint is in the measured out-of-plan table (`batch-quote`, `income-statement-ttm`, `historical-chart/1min`, the S&P 500 constituent history). Zero network. | Nothing; callers use their fallback. |
+| `not_admitted` | A request inside a bulk job after its reservation was used, or during a shared quota stop. | Rerun later; the job resumes from scratch until PR 2b. |
+| `local_cap` | One process label pulled 500 MB of EOD bars outside a job today (ET). One ERROR + one alert per label per ET day; that label's bars then come from yfinance (served, not stored after PR 1b) until ET midnight. | Find the label in `python -m data.fmp_usage` and move the work into an admitted job. |
+
+If the ledger is unreadable, the runaway cap **fails open** with one ERROR line (`FMP usage ledger
+unreadable`) and bulk jobs are refused until it can be read. `FMP_USAGE_METER_ENABLED=false` turns the
+ledger, admission and the cap off together (typed confirmation; jobs then run unmetered).
+
+**Agents:** the FMP MCP connector is fine for quotes and small lookups, never for bar history.
+
+**First week.** Compare `bytes` with `content_length` in `ledger.db` (`requests` table) to confirm which one
+FMP counts, and compare the dashboard with `python -m data.fmp_usage` at each re-anchor (the anchor command
+prints both deltas).
+
+**Rollback.** Reverting PR 2a removes the meter, admission and the plan table; set
+`FMP_USAGE_METER_ENABLED=false` first if only the budget rules must stop. `LOCAL_DATA_ROOT/fmp_usage/` can be
+deleted afterwards (it holds only the ledger, anchors and job locks).
+
+### 3.35 The FMP bar store: seeding, holds, refusals (`data/eod_bar_store.py`, PR 2b, 2026-12-01)
+
+The lab, `refresh_validations`, the harness's SPY overlay and the forecast backfill read FMP daily bars from
+`LOCAL_DATA_ROOT/fmp_eod_bars.db` (`docs/FMP_INTEGRATION.md` §14). Fetches happen only inside a job the
+usage ledger admitted (PR 2a): 20:00-04:00 ET on weekdays and any time on weekends; a daytime manual run
+needs `--force` (`lab_backtest`, `refresh_validations`, `python -m data.eod_bar_store seed/audit`), which
+the ledger logs.
+
+**Seeding (once, after the merge, no network).** Keep `com.investyo.lab-scheduler` unloaded until this is
+done.
+1. `python -m data.eod_bar_store import-pickle ~/.stockpy_local/lab_caches/scheduler/from2005_bars_2026-11-27.pkl
+   [from2009_... from2004_... when present] --dry-run`, read the counts, then run it without `--dry-run`.
+   Never import `rehearsal_cache`, `quarantine` or `lab_2005_bars.pkl` (refused anyway: its last bar is
+   mid-session).
+2. `python -m data.eod_bar_store status`.
+3. After 20:00 ET: `python -m scripts.lab_sleeve_build --rehearse <last session>`. Expect the admission
+   line, the history-floor extensions, top-ups and ex-dividend refetches; then check `python -m data.fmp_usage`.
+4. Reload `com.investyo.lab-scheduler` (its 02:30 ET pass is inside bulk hours).
+
+**Exit codes.** `75` = the job was refused before any request (bulk hours, budget, quota stop, no ledger):
+nothing written, retried next pass. `1` = an incomplete manifest (an outage, a symbol not fetched,
+`rescale_pending`, `vendor_truncated`): nothing built ("no targets built; retried next pass").
+
+**One stuck symbol holds the lab for a night** by design (fail closed); pending symbols go first next
+night. `status` lists every symbol whose status is not `ok`. `vendor_truncated` is sticky: it means FMP
+now serves a symbol's history from a later date than the store holds (plan D4) and needs the operator's
+decision, not a retry: `python -m data.eod_bar_store clear-truncated <SYMBOL> [--variant V]` keeps the
+stored rows and resumes top-ups, or add the symbol to the lab exclusion list. A symbol FMP answers with no
+bars at all (delisted) is NOT truncated: its stored rows are kept and it is complete.
+
+**Today's bar.** A run after 16:30 ET on a session counts that session as final, but a symbol whose bar FMP
+has not published yet is checked only through the previous session, so the manifest stays incomplete
+and the next run fetches it (the scheduler's 02:30 ET pass reads the previous session and is unaffected).
+
+**The sleeve builder.** `python -m scripts.lab_sleeve_build --run --force` / `--rehearse ... --force`
+runs its bar job in daytime (logged). Any bar-store failure (an incomplete manifest, a busy store, no
+calendar) is "no targets built; retried next pass".
+
+**First-week mismatch review.** Read `python -m data.eod_bar_store status` daily for the first week: the
+mismatch rate and patterns. Mostly `every_bar` (dividends, splits) is expected; many `scattered` or a rate
+above 20% (the store pushes an alert) means FMP revises more than the newest bar, and rule 1 needs review.
+
+**Recheck everything.** Stage it as an admitted multi-night job (`python -m data.eod_bar_store audit`), never
+a daytime `--force` loop: the daily and weekly bulk budgets bound it.
+
+**Turning the store off.** `EOD_BAR_STORE_ENABLED=false` makes `refresh_validations` and the forecast
+backfill a metered pass-through (each run refetches its whole window, nothing stored), the harness's SPY
+overlay uses the provider path, and **the lab stops** (no read, no targets). A `.env` write must also clear
+any runtime-flags override.
+
+### 3.36 Discovery auto-watch: names added to and removed from `watchlist.txt` (2026-12-01)
+
+`DiscoveryWatchlistStep` (near the end of each full daemon cycle) maintains the live checkout's
+`watchlist.txt` from `OUTPUT_DIR/scan_candidates.json`
+(`pilots/discovery_watchlist_sync.py`). A change applies from the next cycle's universe build.
+
+| Rule | Detail |
+|---|---|
+| Add | Every candidate of each new scan file, any action, under `# added via discovery auto-watch on <date> UTC`. Rating-dropped names are not added. Files older than 4 days are ignored. A name you delete stays deleted until a newer scan returns it |
+| SELL removal | `DISCOVERY_AUTO_WATCH_SELL_DAYS` (5) NYSE trading days in a row, on a cycle that reads the name SELL. BUY/HOLD resets; no-data readings and non-trading days change nothing, but the count starts again when the last counted day is more than 3 sessions back. Days keep counting while a name is held; once it is no longer held it leaves on the next SELL reading |
+| Rating-dropped SELL removal | A name the rating auto-drop excluded gets no more readings, so one whose last reading was SELL is removed on the next trading day without waiting for the count (reason `rating_dropped_sell`) |
+| After a removal | Either SELL removal: not re-added for 5 sessions unless a new scan says BUY |
+| Limit | `DISCOVERY_AUTO_WATCH_MAX_ACTIVE` (250) names listed in the file and not rating-dropped. At the limit a new candidate only replaces an added name rated the same or worse (worst to best: SELL, unscored, HOLD, BUY), SELL longest first, oldest first. Only better names left: the candidate is skipped (not retried) and one alert a day is sent. A file already over the limit is trimmed in the same order |
+| Never removed | Anything it did not add (including every line present before 2026-12-01's merge), names you claimed, held names (main and Agentic accounts), open paper positions (main, lab and sleeves ledgers), and anything while holdings are unknown |
+
+- **Holdings unknown** (nothing is removed, and an import that needs room waits): the account
+  snapshot failed or is stale, the Agentic holdings file is stale or corrupt, or a paper ledger
+  cannot be resolved or read.
+- **Rating drops unreadable:** SELL-count removals still run; nothing is imported or rotated out, no
+  rating-dropped removal happens, and the scan is imported by a later cycle.
+- **Raising the limit (250 → 400):** the operator chose to start at 250 (2026-12-01) because the
+  data step may outgrow `DATA_FETCH_TASK_TIMEOUT_SECONDS` (180 s): it took 137 s at 235 symbols.
+  The universe runs above the watchlist limit (held, discovery, paper and retained names), so check
+  the `data` step in `OUTPUT_DIR/cycle_steps.json` and the log for fetch timeouts at the new size
+  before raising it.
+- **Keep a name for good:** list it again under your own comment line, move it out of the auto-watch
+  block, tap Watch in the webapp, or ask the agentic-discovery skill to "track" it (both claim the
+  name even when it is already listed).
+- **Current state in the webapp:** the Agentic Trading screen's Discovery section says whether the
+  auto-watch is on or off, whether `WATCHLIST` blocks its Watch button, and the live limits
+  (`auto_watch` in `GET /agentic/discovery`).
+- **What was removed and why:** `removed` in `OUTPUT_DIR/discovery_watchlist_state.json`.
+- **Turn it off:** set `DISCOVERY_AUTO_WATCH_ENABLED` to false (webapp settings or runtime flags
+  store). Names already added stay.
+- **`unreadable state`** in the log: nothing is added or removed. Repair or delete the state file;
+  deleting it makes every added name permanent, and re-imports the current scan.
+- **`<state> manages <file>, not <other file>`** (`watchlist_path_mismatch`): the state records the
+  watchlist it manages, so a run from another checkout does nothing. If the live checkout really
+  moved, set `watchlist_path` in the state file to the new file's full path (symlinks resolved).
+- **`<file> is missing while N names are managed`** (`watchlist_missing`): nothing is done. Restore
+  the file. To start over, delete the state file (every added name that you restore is then permanent).
+- **`WATCHLIST` env var set:** the universe is the union of the variable and the file
+  (`data/portfolio_sync.py::load_env_watchlist`), so the step manages the file as usual. Names listed
+  only in the variable do not count toward the limit, and one listed in both stays in the universe
+  after the step removes its file line. The webapp's Watch button answers 409 while the variable is
+  set (it still claims the name).
+- **Locks:** writers take `watchlist.txt.lock` (and the state file's `.lock`) for up to 30 s. A hand
+  edit or shell append takes no lock.
+
+### 3.37 The paper-sleeves ledger switch (2026-12-07; `execution/sleeve_ledgers.py`, PR 2)
+
+From the ET session of `PAPER_SLEEVES_LEDGER_SWITCH_DATE` (default **2026-12-07**) the
+forward-test, module and rule-arm sleeves open new positions on the separate paper-sleeves ledger
+(`~/.stockpy_local/paper_sleeves.db`, $1,000,000). Nothing is migrated:
+
+| Family | At the switch | Afterwards |
+|---|---|---|
+| Forward tests (SPY) | Every SPY position on main closes (`close_reason` `ledger_switch`); the target reopens on the sleeves ledger once main reads flat for that sleeve. A capped close finishes first ("not flat yet"), the open follows next cycle. | Trade only the sleeves ledger. |
+| Module sleeves | Nothing is forced. | Buys on the sleeves ledger; names already on main are sold there (leaver, max hold from the original entry), never re-bought on the sleeves ledger. |
+| S3 rule arms | Nothing is forced. | Entries on the sleeves ledger, no 10% main-cash reserve (S3 amendment 9); legacy positions on main exit there on signal / ATR stop. |
+
+Each family's `*_MAX_ACCOUNT_FRACTION` is then of the sleeves ledger's equity (legacy gross on main
+counts in the gross). main_pipeline's book and the paper track record stay on main.
+
+**Before the date:** merge, deploy, and restart the daemon (the date is read at start). A daemon
+started on or after the date with no marker logs a WARNING (`... has passed but no switch marker is
+recorded ...`): run one cycle.
+
+**Switch-day checks** (after the first regular-hours cycle on the date):
+
+```bash
+python scripts/paper_sleeves_ledger.py --status
+```
+
+* `switch_marker` is set: `switched_at_utc` (the cycle's instant, the switch the M1 and S3
+  amendments cite) and `recorded_at_utc` (when it was written); `entries_moved` true.
+* The sleeves ledger shows forward-test SPY positions (the reopened targets) and, as the day goes,
+  module and rule-arm entries; on main, forward-test SPY rows are gone (closed `ledger_switch`),
+  module and rule-arm rows only shrink.
+* The step reports (`ledger_mode` `routed`; each order carries `ledger`) and the capacity log
+  (`rule_arm_sleeves/capacity_skips.jsonl`, rows carry `ledger`).
+* In the PWA: Paper Broker → **Sleeves ledger** (`?view=sleeves`) shows the ledger's own equity,
+  cash, positions, orders and closed trades and "Sleeve entries moved here at <switched_at_utc>".
+  The Portfolio position list stays main-account only (its Buy/Sell trade main) and says how many
+  sleeves-ledger positions it leaves out, or why the ledger is unavailable. Experiments has a
+  **Sleeves** chip; sleeves still winding down on main read "Main + Sleeves". The same reads are
+  `GET /pilots/paper-broker/{account,positions,orders,closed-trades}?ledger=sleeves` (unreadable:
+  `error` on account, 503 on the lists).
+
+**Unavailable sleeves ledger after the date** (disabled, missing, unreadable): `ledger_mode`
+`entries_blocked` with the reason. No sleeve entry is placed anywhere (main refuses them), legacy
+exits and reductions on main still run, the marker is not written. The pooled readers (M1 read, S3
+report, paper outcomes, experiments, forward-test rows) report the data as unavailable rather than a
+main-only count. Fix the ledger (`--status` says why) and the next cycle resumes.
+
+**A daemon restart on the switch day** never trades twice: positions, traded-today and BUYs-today
+are read from both ledgers, and the marker is insert-once.
+
+**Rollback** before the date: set `PAPER_SLEEVES_LEDGER_SWITCH_DATE=` (empty) and restart. After
+the marker is recorded the main account keeps refusing sleeve entries whatever the date: rolling
+back then means reverting the PR and clearing the marker row by hand (`paper_ledger_switches` in
+the main database), not a setting.
+
+### 3.38 Meta-labeler retrain, EDGAR backfill and the PIT cleanup script (2026-11-30)
 
 Run these three only on a checkout that has the 2026-11-30 sweep fixes
 (`docs/known_issues/sweep_honesty_sizing_fixes_2026_11.md`):
@@ -2012,7 +2309,26 @@ Run these three only on a checkout that has the 2026-11-30 sweep fixes
 ### 5.1 Unattended scheduled jobs (macOS launchd)
 
 The daily advisory run is the always-on daemon now (§0.1, `com.investyo.stack`; it cycles on
-`ORCHESTRATOR_INTERVAL_SECONDS` inside the 04:00–20:00 ET weekday window). A daemon restart does
+`ORCHESTRATOR_INTERVAL_SECONDS` inside the 04:00–20:00 ET weekday window). **Live cadence
+(operator, 2026-11-30): hourly (`ORCHESTRATOR_INTERVAL_SECONDS=3600`) inside that window only.**
+The live `.env` had `ORCHESTRATOR_EXTENDED_HOURS_ONLY=false`, so the timer had been running 24/7,
+including nights and weekends. On 2026-11-30 the gate was turned back on as a runtime-flags store
+override (`ORCHESTRATOR_EXTENDED_HOURS_ONLY=true`, which beats `.env` and is picked up by the
+daemon's flags refresh without a restart), and the `.env` line was set to `true` the same day
+through `shared/env_io.write_setting`, so the two agree.
+What the window means:
+- 16 automatic cycles a weekday (04:00 … 19:00 ET starts). They cover the pre-market,
+  regular and after-hours paper sessions.
+- No automatic cycles overnight, on weekends or after 20:00. That keeps the 20:30 nightly test
+  run and the 02:30 lab scheduler (both separate launchd jobs) off a busy Mac.
+- Market holidays are not in the gate's calendar. Cycles still run on those days, but the paper
+  broker is holiday-aware and places nothing.
+- Lab and module sleeves trade once per session whatever the cadence; only the main pipeline
+  and the rule shadow ledger act every cycle.
+- Hourly rather than 30-minute: a cycle takes about 4–8 minutes, so 30 minutes would also fit.
+  It would double FMP calls, forecast-ledger rows and churn chances, with no measured benefit.
+- Manual `POST /run` is never gated.
+A daemon restart does
 not reset the countdown: the first interval cycle after a start is due one interval after the last
 cycle's start in `OUTPUT_DIR/progress.json` (a cycle killed mid-run counts), and no sooner than 60 s
 after the start; with no readable `progress.json` it is a full interval after the start (2026-11-21,
@@ -2109,6 +2425,31 @@ cp scripts/com.investyo.lab-scheduler.plist ~/Library/LaunchAgents/
 launchctl load ~/Library/LaunchAgents/com.investyo.lab-scheduler.plist
 ```
 
+#### 5.1d L10 insider coverage pass (manual; finished 2026-12-02, do not re-run)
+
+**Status: finished.** The pass ran twice under the study's notes and the second run is final: STOP (23 usable
+years, but a net-buying median of 23 per quarter, under 25), so L10's kill rule applies and insider data is out of
+consideration until 2027-12-02. Record of both runs: `docs/experiments/l10_insider.md` (dated notes of 2026-12-01
+and 2026-12-02). The final export is `insider_stats_export_2026-12-02.csv` (SHA-256
+`1ec7841a1c8f9aff36587377a6ad40f00ec6719cfac1618fecd75a1a465c105d`), and the one-time gap fill's script and
+results are beside it in `~/.stockpy_local/lab_caches/l10/`. The section below is kept as the record of how it ran.
+
+L10 (`docs/experiments/l10_insider.md`) has no scheduler entry and no read: only its coverage-only pass
+exists, run by hand on the Mac after the PR merges. It reads the frozen `insider_stats` CSV export (never
+the live table), refuses a file whose SHA-256 differs from `--insider-export-sha256`, computes no return,
+and prints the by-year coverage, flags, drops, fetch dates, quarter omission and the STOP verdict. Its bars
+come from the bar store, so it is a bulk job: run it after 20:00 ET (or pass `--force`, logged), with the
+daemon idle. Drop `--json` for the text tables; paste them into a dated note in the study file before any
+return is computed.
+
+```bash
+cd /Users/kevinlee/Stockpy-live && python3 scripts/lab_backtest.py --study l10 --coverage-only \
+  --end 2026-11-30 \
+  --insider-export ~/.stockpy_local/lab_caches/l10/insider_stats_export_2026-12-02.csv \
+  --insider-export-sha256 1ec7841a1c8f9aff36587377a6ad40f00ec6719cfac1618fecd75a1a465c105d \
+  > ~/.stockpy_local/lab_caches/l10/coverage_2026-12-02_gapfill_end1130.txt
+```
+
 #### 5.1b Nightly local CI (optional timer)
 
 `scripts/com.investyo.nightly-local-ci.plist` runs `scripts/nightly_local_ci.sh` every day at
@@ -2141,6 +2482,17 @@ out of RAM while test suites, webapp builds, the daemon and several agent sessio
 - **stops itself** if free memory stays under 1 GiB or pressure turns "critical" mid-run (every
   `local_ci.py` run does this, `--abort-below-gib`): the suite is killed and reported ERROR
   "aborted to protect the machine". A red CI run is cheap; a Mac that starts killing apps is not.
+
+**See it in the PWA (2026-11-30).** The Testing health strip (Experiments tab; Today's "Testing
+health" card; `GET /system/testing-health`) reads `last_status`: green for `exit=0`, red with the
+failing steps (from the run log's `local_ci.py` summary) for any other code, and amber "Deferred
+(nothing ran)" for `exit=deferred`: a deferred night is never shown green. A green run older than
+36 h turns amber (is the timer still loaded?), a missing or malformed `last_status` is a grey "?",
+and a run still going shows "A run is in progress". The settings-artifacts result is read from
+`settings_artifacts_status`. Until 2026-11-30 a deferred night was recorded as `exit=2`: `make`
+reports a recipe's exit 75 as its own exit 2, so the wrapper never saw 75 (sweep finding sw140).
+The wrapper now reads local_ci.py's `== deferred, nothing ran:` line from the run log and records
+`exit=deferred`. Older `exit=2` nights whose log has that line were deferrals, not red runs.
 
 To change a threshold, add it to the installed plist's `EnvironmentVariables` (e.g.
 `NIGHTLY_CI_MAX_WORKERS`) and `launchctl unload` / `load` it again.
@@ -2382,6 +2734,23 @@ position or closed trade; every change is logged with who, when and why):
 ```bash
 python scripts/paper_lab_ledger.py --status
 python scripts/paper_lab_ledger.py --set-starting-cash 100000 --reason "why"
+```
+
+The paper-sleeves ledger (`execution/paper_sleeves_ledger.py`, 2026-12-01) is a third file,
+`~/.stockpy_local/paper_sleeves.db`, seeded at daemon start; back it up the same way. From
+`PAPER_SLEEVES_LEDGER_SWITCH_DATE` (default 2026-12-07; unset = nothing trades on it and every
+sleeve still trades the main account) the forward-test, module and rule-arm sleeves trade it: the
+switch, its checks and what an unavailable ledger does are in §3.37. The switch date is read at
+process start only: restart the daemon BEFORE the date (a change mid-session would split that
+session's sleeve routing). `--status` reads the databases only (no FMP call) and shows the switch date, whether
+the switch marker is recorded and its UTC instant, whether sleeve entries have moved off the
+main account, the ledger's cash and the sleeve positions per family on each ledger (at cost).
+Once the marker is recorded, moving or clearing the date does not reopen main entries.
+
+```bash
+cp ~/.stockpy_local/paper_sleeves.db ~/.stockpy_local/paper_sleeves_backup_$(date +%Y%m%d_%H%M%S).db
+python scripts/paper_sleeves_ledger.py --status
+python scripts/paper_sleeves_ledger.py --set-starting-cash 1000000 --reason "why"   # only before it has traded
 ```
 
 ### Incident log

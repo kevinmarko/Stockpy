@@ -474,6 +474,26 @@ class TrendsStore:
             logger.warning("TrendsStore.last_attempts: %s", exc)
             return {}
 
+    def count_batches_since(self, since: datetime) -> Optional[int]:
+        """How many download batches (any status) started at or after ``since``.
+
+        The daemon's rolling-hour spread cap reads it, so the pacing survives a
+        restart. ``None`` on any error (the caller fails closed, never ``0``).
+        """
+        try:
+            session = self.Session()
+            try:
+                return int(
+                    session.query(func.count(TrendsDownloadBatch.batch_id))
+                    .filter(TrendsDownloadBatch.started_at >= since)
+                    .scalar() or 0
+                )
+            finally:
+                session.close()
+        except Exception as exc:
+            logger.warning("TrendsStore.count_batches_since: %s", exc)
+            return None
+
     def complete_incremental_batches_since(
         self, query_term: str, since: Optional[datetime],
     ) -> list[dict]:

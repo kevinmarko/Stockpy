@@ -504,6 +504,61 @@ _SYNTHETIC_SHARED_WRITE_REFUSAL = (
 )
 
 
+#: Bars per ticker the live panel reads: the same 504 trading days
+#: ``DataEngine.fetch_technical_raw`` returned (FMP PR 4 keeps the sample).
+_STORE_BARS_PER_TICKER = 504
+
+
+class _StoreBarsDataEngine:
+    """Live price source for the training panel (FMP PR 4): one admitted FMP
+    bar store job (``data.eod_bar_store.load_frames``, dividend-adjusted per
+    ``settings.FMP_BARS_ADJUSTMENT``, OHLCV) tops the store up with only the
+    bars it lacks, then each ticker's last ``_STORE_BARS_PER_TICKER`` final
+    bars are read offline. Replaces ``DataEngine.fetch_technical_raw``, which
+    downloaded ~2 years per ticker from FMP on every run with no admission.
+
+    Raises ``NotAdmitted`` when the job was refused before any request,
+    ``PartialAdmission`` on a budget-truncated prefix and
+    ``eod_bar_store.JobStopped`` when the admitted job stopped part-way (an
+    outage: the tickers after the stop were never asked): nothing is trained
+    on a partial real panel. A ticker that failed on its own (FMP has no
+    such symbol, a malformed answer) is absent (logged).
+    """
+
+    def __init__(self, *, force: bool = False) -> None:
+        self.force = bool(force)
+
+    def fetch_technical_raw(self, tickers: list) -> dict:
+        import math
+        from datetime import timedelta
+
+        from data import eod_bar_store
+        from data.fmp_usage import NotAdmitted
+        from settings import settings as _settings
+
+        syms = [str(t).upper() for t in dict.fromkeys(tickers)]
+        if not syms:
+            return {}
+        variant = str(getattr(_settings, "FMP_BARS_ADJUSTMENT", "dividend-adjusted") or "dividend-adjusted")
+        end = datetime.now(timezone.utc).date()
+        start = end - timedelta(days=int(math.ceil(_STORE_BARS_PER_TICKER * 1.45)))
+        res = eod_bar_store.load_frames(
+            "train_lgbm", syms, variant, start.isoformat(), end.isoformat(), need_ohlc=True,
+            force=self.force, echo=lambda line: print(line, file=sys.stderr),
+        )
+        if res.job is not None and res.job.refused:
+            raise NotAdmitted(res.job)
+        if res.job is not None and not res.job.complete:
+            raise eod_bar_store.PartialAdmission(res.job)
+        stop = eod_bar_store.job_stop_cause(res.unavailable)
+        if stop is not None:
+            raise eod_bar_store.JobStopped(stop, res.unavailable)
+        if res.unavailable:
+            logger.warning("FMP bar store could not serve %d ticker(s) (per-ticker failures, dropped): %s",
+                           len(res.unavailable), res.unavailable)
+        return {s: f.tail(_STORE_BARS_PER_TICKER) for s, f in res.frames.items() if not f.empty}
+
+
 def _is_synthetic_engine(engine) -> bool:
     """True for this module's offline random-walk engine or any engine
     ``data_engine.is_synthetic_provider`` classifies as synthetic."""
@@ -525,8 +580,12 @@ def run_training(
     data_engine=None,
     historical_store=None,
     confirm_shared_write: bool = False,
+    force_admission: bool = False,
 ) -> dict:
     """End-to-end: build panel, train, CPCV-validate, persist, update registry.
+
+    ``force_admission`` runs the live path's FMP bar store job outside bulk
+    hours (CLI ``--force``; FMP PR 4).
 
     Returns a summary dict: {dsr, pbo, n_train, deployable, model_path}.
     An explicit ``data_engine`` (any object with ``fetch_technical_raw``) can be
@@ -599,13 +658,12 @@ def run_training(
         de = _SyntheticDataEngine()
     else:
         try:
-            from data_engine import DataEngine
-            from settings import settings as _settings
-            # Read via the `settings` singleton, not os.environ —
-            # pydantic-settings loads .env into Settings only, never into the
-            # real process environment.
-            fred_key = _settings.FRED_API_KEY
-            de = DataEngine(fred_api_key=fred_key) if fred_key else DataEngine()
+            # FMP PR 4: the live bars come from the FMP bar store through an
+            # admitted job (only the missing bars are fetched; the rest is an
+            # offline read), not a ~2-year FMP download per ticker per run
+            # through DataEngine.fetch_technical_raw. A refusal raises
+            # NotAdmitted (CLI exit 75); nothing falls back to synthetic.
+            de = _StoreBarsDataEngine(force=force_admission)
         except Exception as exc:
             # No FRED key / live engine unavailable: fall back to the synthetic
             # engine (distinct per-ticker paths → honest, non-degenerate metrics),
@@ -699,6 +757,9 @@ def _parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     p.add_argument("--registry-path", type=str, default=None,
                    help="Override registry.yaml path (for tests).")
     p.add_argument("--log-level", type=str, default="INFO")
+    p.add_argument("--force", action="store_true",
+                   help="Run the FMP bar store's admitted job outside bulk hours "
+                        "(20:00-04:00 ET weekdays).")
     return p.parse_args(argv)
 
 
@@ -710,17 +771,32 @@ def main(argv: Optional[list[str]] = None) -> int:
     )
     tickers = [t.strip().upper() for t in args.tickers.split(",") if t.strip()]
 
-    summary = run_training(
-        tickers,
-        offline=args.offline,
-        save_path=Path(args.save_path) if args.save_path else None,
-        registry_path=Path(args.registry_path) if args.registry_path else None,
-        # This CLI's entire purpose is a genuine, intentional training run --
-        # confirm_shared_write=True is the deliberate opt-in run_training()
-        # requires whenever --save-path/--registry-path are left unset (see
-        # run_training()'s own docstring for why this guard exists).
-        confirm_shared_write=True,
-    )
+    from data import eod_bar_store
+    from data.fmp_usage import EXIT_NOT_ADMITTED, NotAdmitted
+
+    try:
+        summary = run_training(
+            tickers,
+            offline=args.offline,
+            save_path=Path(args.save_path) if args.save_path else None,
+            registry_path=Path(args.registry_path) if args.registry_path else None,
+            # This CLI's entire purpose is a genuine, intentional training run --
+            # confirm_shared_write=True is the deliberate opt-in run_training()
+            # requires whenever --save-path/--registry-path are left unset (see
+            # run_training()'s own docstring for why this guard exists).
+            confirm_shared_write=True,
+            force_admission=args.force,
+        )
+    except NotAdmitted as exc:
+        logger.error("FMP bar store job refused before any request (%s); nothing trained. "
+                     "Rerun after 20:00 ET or with --force.", exc)
+        return EXIT_NOT_ADMITTED
+    except eod_bar_store.PartialAdmission as exc:
+        logger.error("FMP bar store admitted only part of the tickers (%s); nothing trained.", exc)
+        return 1
+    except eod_bar_store.JobStopped as exc:
+        logger.error("%s; nothing trained. Rerun once FMP answers again.", exc)
+        return 1
 
     print("\n=== LGBM Ranker Training Summary ===")
     print(f"  DSR:            {summary['dsr']}")

@@ -41,7 +41,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import numpy as np
 import pandas as pd
-from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Tuple
 
 from pipeline.base import PipelineStep
 from pipeline.context import RunContext
@@ -1342,6 +1342,19 @@ class AsyncDataFetchStep(PipelineStep):
         if partial_salvaged:
             ctx.context_extras["data_fetch_partial"] = partial_salvaged
             universe_funnel["partial_fetch"] = partial_salvaged
+        # The fundamentals batch's outcome after a timeout, salvaged OR
+        # discarded: fresh / last-known-good counts and the oldest fill's
+        # as-of (main_orchestrator._salvage_partial). A discarded batch means
+        # this cycle scored with no fundamentals at all, which must be visible
+        # in state_snapshot.json, not only in the log.
+        fund_entry = partial_report.get("Fundamentals")
+        if isinstance(fund_entry, dict):
+            fund_outcome = dict(fund_entry)
+            fund_outcome["fresh"] = fund_entry.get("kept")
+            fund_outcome.setdefault("filled", 0)
+            fund_outcome["discarded"] = not fund_entry.get("salvaged")
+            ctx.context_extras["data_fetch_fundamentals"] = fund_outcome
+            universe_funnel["fundamentals_fetch"] = fund_outcome
 
         # Stale scan_candidates.json: one operator alert per ET day
         # (observability/daily_alert_guard.py; the WARNING log repeats each
@@ -2707,6 +2720,8 @@ _FMP_EARNINGS_COLUMNS = (
 
 _FMP_INSIDER_COLUMNS = (
     'Insider_Buy_Sell_Ratio',
+    'Insider_Purchases_Q',
+    'Insider_Sales_Q',
 )
 
 _FMP_SECTOR_COLUMNS = (
@@ -2865,6 +2880,12 @@ def _apply_fmp_analyst(dashboard_df: pd.DataFrame, deadline: Optional[float] = N
                         target_low=fetched.get("target_low"),
                         grade_score=fetched.get("grade_score"),
                         source=fetched.get("source", "fmp"),
+                        grade_strong_buy=fetched.get("grade_strong_buy"),
+                        grade_buy=fetched.get("grade_buy"),
+                        grade_hold=fetched.get("grade_hold"),
+                        grade_sell=fetched.get("grade_sell"),
+                        grade_strong_sell=fetched.get("grade_strong_sell"),
+                        grade_consensus=fetched.get("grade_consensus"),
                     )
                 else:
                     # ``{}`` means "no coverage" OR "the fetch failed"
@@ -2925,6 +2946,119 @@ def _apply_fmp_analyst(dashboard_df: pd.DataFrame, deadline: Optional[float] = N
             dashboard_df[col] = float('nan')
 
 
+#: Hours of headroom kept below the paper earnings blackout's freshness limit
+#: (``execution/paper_entry_rules.py::EARNINGS_MAX_FETCH_AGE_HOURS``, 72 h)
+#: across a closed period: a row must be at most 72 - 12 = 60 h old when the
+#: next automatic cycle can run, so that cycle's BUYs read it as fresh even if
+#: its own earnings refetch runs late or out of budget.
+_EARNINGS_GAP_MARGIN_HOURS = 12.0
+
+#: A closed period shorter than this (the weekday 20:00 -> 04:00 ET night,
+#: 8 h) needs no special rule: the stale interval (<= 48 h) plus a night stays
+#: well under the limit.
+_EARNINGS_LONG_GAP_HOURS = 12.0
+
+
+def _next_automatic_window_open(now_utc: datetime) -> Tuple[datetime, datetime]:
+    """``(end of the current automatic window, start of the next one)`` in UTC.
+
+    The daemon's automatic cycles run in the 04:00-20:00 ET weekday window
+    (``shared.market_hours.is_automatic_run_gated``, which has no holiday
+    calendar: the daemon also runs on market holidays, so the next window is
+    the next weekday, not the next NYSE session). Outside a window the "end"
+    is ``now_utc`` itself."""
+    from zoneinfo import ZoneInfo
+
+    et = ZoneInfo("America/New_York")
+    now_et = now_utc.astimezone(et)
+    in_window = now_et.weekday() < 5 and 4 <= now_et.hour < 20
+    end = (
+        now_et.replace(hour=20, minute=0, second=0, microsecond=0) if in_window else now_et
+    )
+    day = now_et.date()
+    if not (now_et.weekday() < 5 and now_et.hour < 4):
+        day = day + timedelta(days=1)
+    while day.weekday() >= 5:
+        day = day + timedelta(days=1)
+    nxt = datetime(day.year, day.month, day.day, 4, 0, tzinfo=et)
+    return end.astimezone(timezone.utc), nxt.astimezone(timezone.utc)
+
+
+def _earnings_refetch_hours(
+    store: Any,
+    symbol: str,
+    as_of: str,
+    refresh_hours: float,
+    now_utc: Optional[datetime] = None,
+) -> float:
+    """How old (hours) ``symbol``'s stored FMP earnings rows may get before
+    :func:`_apply_fmp_earnings` fetches them again (FMP PR 3).
+
+    * A stored event date within ``FMP_EARNINGS_NEAR_EVENT_DAYS`` of ``as_of``
+      (either side): ``refresh_hours`` (``FMP_EARNINGS_REFRESH_HOURS``) -- the
+      date can still move, and the reported actual lands after the report.
+    * Otherwise ``FMP_EARNINGS_STALE_HOURS`` (FMP can reschedule a date) times
+      a fixed per-symbol factor in [0.75, 1.0], so a universe fetched in one
+      cycle does not come due in one cycle. Never longer than the setting
+      (at most 48 h).
+    * Before a long closed period (a weekend; a run outside the window): the
+      row must be at most ``72 - 12 = 60`` h old when the next automatic window
+      opens (the paper earnings blackout reads a row older than
+      ``EARNINGS_MAX_FETCH_AGE_HOURS`` = 72 h as unavailable), so once a fetch
+      now would satisfy that (from 16:00 ET on a Friday), the allowed age is
+      ``60 - hours until that window opens``. A row fetched then needs no second
+      fetch before the weekend: its age plus the hours left stays 60 or less.
+
+    A failed read of the stored rows uses ``refresh_hours`` (the old cadence:
+    refetching more often is the safe side). Never raises."""
+    import zlib
+
+    try:
+        near_days = max(0, int(getattr(settings, "FMP_EARNINGS_NEAR_EVENT_DAYS", 2)))
+    except (TypeError, ValueError):
+        near_days = 2
+    try:
+        stale_hours = float(getattr(settings, "FMP_EARNINGS_STALE_HOURS", 48))
+    except (TypeError, ValueError):
+        stale_hours = 48.0
+    if not (stale_hours > 0.0):
+        stale_hours = refresh_hours
+    frac = zlib.crc32(str(symbol).upper().encode("utf-8")) / float(0xFFFFFFFF)
+    stale = stale_hours * (0.75 + 0.25 * frac)
+
+    # Long closed period ahead: bound the age at the next window's open.
+    try:
+        from execution.paper_entry_rules import EARNINGS_MAX_FETCH_AGE_HOURS
+
+        now = now_utc if now_utc is not None else datetime.now(timezone.utc)
+        if now.tzinfo is None:
+            now = now.replace(tzinfo=timezone.utc)
+        window_end, next_open = _next_automatic_window_open(now)
+        gap_h = (next_open - window_end).total_seconds() / 3600.0
+        if gap_h > _EARNINGS_LONG_GAP_HOURS:
+            budget = float(EARNINGS_MAX_FETCH_AGE_HOURS) - _EARNINGS_GAP_MARGIN_HOURS
+            hours_to_open = (next_open - now).total_seconds() / 3600.0
+            if hours_to_open <= budget:
+                stale = min(stale, budget - hours_to_open)
+    except Exception:  # noqa: BLE001 - the plain stale interval still applies
+        pass
+
+    try:
+        today = datetime.strptime(str(as_of)[:10], "%Y-%m-%d").date()
+        lower = (today - timedelta(days=near_days + 1)).isoformat()
+        rows = store.get_earnings_events(symbol, after=lower, limit=1)
+    except Exception:  # noqa: BLE001 - refetch on the old cadence
+        return float(min(refresh_hours, stale))
+    if rows:
+        try:
+            event = datetime.strptime(str(rows[0].get("event_date"))[:10], "%Y-%m-%d").date()
+        except (TypeError, ValueError):
+            return float(min(refresh_hours, stale))
+        if abs((event - today).days) <= near_days:
+            return float(min(refresh_hours, stale))
+    return float(stale)
+
+
 def _apply_fmp_earnings(dashboard_df: pd.DataFrame, deadline: Optional[float] = None) -> None:
     """Populate the FMP earnings columns.
 
@@ -2966,10 +3100,11 @@ def _apply_fmp_earnings(dashboard_df: pd.DataFrame, deadline: Optional[float] = 
     try:
         import time as _time
 
-        from data.fmp_feeds_company import fetch_earnings_rows
+        from data.fmp_feeds_company import earnings_fetch_limit, fetch_earnings_rows
         from data.historical_store import HistoricalStore
 
         store = HistoricalStore()
+        fetch_limit = earnings_fetch_limit()
         refresh_hours = float(getattr(settings, "FMP_EARNINGS_REFRESH_HOURS", 12) or 12)
         raw_budget = getattr(settings, "FMP_MAX_SECONDS_PER_CYCLE", None)
         max_seconds = max(0.0, float(120.0 if raw_budget is None else raw_budget))
@@ -3014,10 +3149,15 @@ def _apply_fmp_earnings(dashboard_df: pd.DataFrame, deadline: Optional[float] = 
             age_hours = (
                 _hours_since_fetched_at(latest_fetched_at) if latest_fetched_at else None
             )
-            fresh_enough = age_hours is not None and age_hours < refresh_hours
+            # FMP PR 3 refresh rule: near a stored event (the date can move and
+            # the actual lands after the report) every FMP_EARNINGS_REFRESH_HOURS,
+            # otherwise every FMP_EARNINGS_STALE_HOURS (jittered).
+            fresh_enough = age_hours is not None and 0.0 <= age_hours < _earnings_refetch_hours(
+                store, sym, as_of, refresh_hours, datetime.now(timezone.utc),
+            )
 
             if not fresh_enough and not budget_exhausted:
-                rows = fetch_earnings_rows(sym, strict=True)
+                rows = fetch_earnings_rows(sym, strict=True, limit=fetch_limit)
                 if rows:
                     store.upsert_earnings_events(rows)
                 elif rows is not None:
@@ -3095,8 +3235,29 @@ def _apply_fmp_earnings(dashboard_df: pd.DataFrame, deadline: Optional[float] = 
             dashboard_df[col] = float('nan')
 
 
+def _int_setting(name: str, default: int) -> int:
+    """Integer setting where ONLY a missing/invalid value falls back to
+    *default*. A legitimate ``0`` stays ``0`` (``int(x or default)`` would turn
+    a lag of 0 into the default)."""
+    value = getattr(settings, name, None)
+    if value is None or isinstance(value, bool):
+        return default
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
 def _apply_fmp_insider(dashboard_df: pd.DataFrame, deadline: Optional[float] = None) -> None:
-    """Populate ``Insider_Buy_Sell_Ratio`` from FMP insider-trading statistics.
+    """Populate the insider diagnostic columns from FMP insider-trading statistics.
+
+    Columns (all from the SAME stored quarter, the latest one usable under the
+    lag rule): ``Insider_Purchases_Q`` / ``Insider_Sales_Q`` (open-market
+    ``total_purchases`` / ``total_sales`` transaction counts, the real
+    buying-versus-selling signal) and ``Insider_Buy_Sell_Ratio`` (FMP's
+    acquired/disposed TRANSACTION ratio, which is mostly awards, exercises and
+    tax withholding rather than buying versus selling; kept for continuity,
+    NaN whenever there are no dispositions).
 
     Source: ``/insider-trading/statistics``, quarterly aggregates keyed
     ``(symbol, year, quarter)``, on a ``settings.FMP_INSIDER_REFRESH_DAYS``
@@ -3106,22 +3267,21 @@ def _apply_fmp_insider(dashboard_df: pd.DataFrame, deadline: Optional[float] = N
     KEEPS CHANGING after the quarter ends, because Form 4s continue to land
     (late filings, amendments) for weeks afterwards. Reading the most recent
     quarter therefore reads a number that did not exist in that form at the
-    time. The consumer must apply a minimum-lag filter -- only consume a
-    quarter that ended at least ``settings.FMP_INSIDER_MIN_LAG_DAYS`` (default
-    45) days ago -- rather than simply taking the latest stored quarter.
-    ``HistoricalStore.get_insider_stats`` deliberately does NOT apply that
-    filter itself (a storage helper that silently dropped rows would make the
-    archive un-auditable); it belongs here.
+    time. The read applies a minimum-lag filter -- only a quarter that ended
+    at least ``settings.FMP_INSIDER_MIN_LAG_DAYS`` (default 45; 0 is a valid
+    setting) days ago -- via ``HistoricalStore.get_insider_stats(
+    min_lag_days=...)``, which also drops sentinel, junk and future-dated rows.
 
     That 45 is a conservative judgment call, not a constant derived from any
     SEC rule. A symbol with no sufficiently-lagged quarter gets NaN, never a
-    fabricated ratio. Never raises (CONSTRAINT #6).
+    fabricated value. Never raises (CONSTRAINT #6).
 
     Wall-clock budget: ``settings.FMP_MAX_SECONDS_PER_CYCLE`` bounds the
-    whole per-symbol loop (measured via ``time.monotonic()``, matching the
-    ``legacy/data/etf_holdings.py`` precedent). Once the budget is spent the loop
-    stops outright and every symbol not yet reached that cycle stays NaN --
-    an honest gap, never a fabricated value.
+    NETWORK FETCH loop only (measured via ``time.monotonic()``, matching the
+    ``legacy/data/etf_holdings.py`` precedent). Once it is spent the fetch loop
+    stops, but EVERY symbol is then filled from the store: a symbol the budget
+    did not reach keeps its stored value (an honest, if older, read) and is
+    NaN only when nothing usable is stored.
     """
     for col in _FMP_INSIDER_COLUMNS:
         dashboard_df[col] = float('nan')
@@ -3133,7 +3293,6 @@ def _apply_fmp_insider(dashboard_df: pd.DataFrame, deadline: Optional[float] = N
 
     try:
         import time as _time
-        from datetime import date as _date
 
         from data.fmp_feeds_market import fetch_insider_stats
         from data.historical_store import HistoricalStore
@@ -3146,37 +3305,30 @@ def _apply_fmp_insider(dashboard_df: pd.DataFrame, deadline: Optional[float] = N
             return
 
         store = HistoricalStore()
-        refresh_days = int(getattr(settings, "FMP_INSIDER_REFRESH_DAYS", 7) or 7)
-        min_lag_days = int(getattr(settings, "FMP_INSIDER_MIN_LAG_DAYS", 45) or 45)
+        # Floor of 1 day: 0 would refetch every tracked symbol every cycle
+        # (about 555 requests). None/invalid fall back to the 7-day default.
+        refresh_days = max(1, _int_setting("FMP_INSIDER_REFRESH_DAYS", 7))
+        min_lag_days = max(0, _int_setting("FMP_INSIDER_MIN_LAG_DAYS", 45))
         max_seconds = float(getattr(settings, "FMP_MAX_SECONDS_PER_CYCLE", 120.0) or 120.0)
-        # (month, day) of the last calendar day of each fiscal quarter --
-        # the causal anchor the minimum-lag filter measures from.
-        quarter_end = {1: (3, 31), 2: (6, 30), 3: (9, 30), 4: (12, 31)}
 
-        def _to_int(value: Any) -> Optional[int]:
-            if value is None:
-                return None
-            try:
-                return int(value)
-            except (TypeError, ValueError):
-                return None
-
-        as_of = _date.today()
         if deadline is None:
             deadline = _time.monotonic() + max_seconds
-        ratio_map: dict = {}
 
+        # ── Phase 1: budgeted network fetch ─────────────────────────────────
+        reached = 0
         for sym in symbols:
             if _time.monotonic() >= deadline:
                 logger.warning(
                     "FMP insider feed: wall-clock ceiling (%.0fs) reached "
-                    "after %d/%d symbols; remaining symbols stay NaN this "
-                    "cycle.", max_seconds, len(ratio_map), len(symbols),
+                    "after fetching %d/%d symbols; the rest are read from "
+                    "the stored archive without a refresh this cycle.",
+                    max_seconds, reached, len(symbols),
                 )
                 break
+            reached += 1
 
-            # ── Cadence gate (per symbol, in DAYS -- not the hour-based
-            # cadence the analyst/earnings feeds use) ──────────────────────
+            # Cadence gate (per symbol, in DAYS -- not the hour-based
+            # cadence the analyst/earnings feeds use).
             due = True
             try:
                 last_fetched_str = store.latest_insider_fetched_at(sym)
@@ -3194,52 +3346,62 @@ def _apply_fmp_insider(dashboard_df: pd.DataFrame, deadline: Optional[float] = N
                 except Exception:
                     due = True
 
-            if due:
-                fetched_rows = fetch_insider_stats(sym, strict=True)
-                if fetched_rows:
-                    store.upsert_insider_stats(fetched_rows)
-                elif fetched_rows is not None:
-                    # FMP answered and lists no insider quarters: persist the
-                    # no-data sentinel so the cadence gate evaluates as fresh
-                    # on subsequent cycles -- prevents endlessly re-fetching
-                    # symbols with no insider data.
-                    store.mark_insider_fetched(sym)
-                else:
-                    # The fetch FAILED (None: an outage, a 429, a rejected
-                    # key, an unreadable payload). Stamp nothing: a stamp
-                    # would claim "checked" for an unchecked symbol and
-                    # suppress retries for FMP_INSIDER_REFRESH_DAYS. Archived
-                    # rows are still read back below; the next cycle retries.
-                    logger.info(
-                        "FMP insider feed: fetch failed for %s; not stamped "
-                        "fetched (retried next cycle).", sym,
-                    )
-
-            # ── Read back the FULL archive and apply the minimum-lag filter
-            # ourselves -- get_insider_stats() deliberately does not, so the
-            # archive stays a complete, auditable record of what was
-            # fetched. Rows come back newest-quarter-first, so the first row
-            # whose quarter ended >= min_lag_days ago IS the most recent
-            # surviving quarter. ──────────────────────────────────────────
-            stored_rows = store.get_insider_stats(sym)
-            for row in stored_rows:
-                month_day = quarter_end.get(_to_int(row.get('quarter')))
-                year = _to_int(row.get('year'))
-                if month_day is None or year is None:
-                    continue
-                try:
-                    q_end = _date(year, month_day[0], month_day[1])
-                except (TypeError, ValueError):
-                    continue
-                if (as_of - q_end).days >= min_lag_days:
-                    ratio = row.get('acquired_disposed_ratio')
-                    ratio_map[sym] = float(ratio) if ratio is not None else float('nan')
-                    break
+            if not due:
+                continue
+            fetched_rows = fetch_insider_stats(sym, strict=True)
+            if fetched_rows:
+                store.upsert_insider_stats(fetched_rows)
+            elif fetched_rows is not None:
+                # FMP answered and lists no insider quarters: persist the
+                # no-data sentinel so the cadence gate evaluates as fresh
+                # on subsequent cycles -- prevents endlessly re-fetching
+                # symbols with no insider data.
+                store.mark_insider_fetched(sym)
             else:
-                ratio_map[sym] = float('nan')
+                # The fetch FAILED (None: an outage, a 429, a rejected
+                # key, an unreadable payload). Stamp nothing: a stamp
+                # would claim "checked" for an unchecked symbol and
+                # suppress retries for FMP_INSIDER_REFRESH_DAYS. Archived
+                # rows are still read back below; the next cycle retries.
+                logger.info(
+                    "FMP insider feed: fetch failed for %s; not stamped "
+                    "fetched (retried next cycle).", sym,
+                )
+
+        # ── Phase 2: read EVERY symbol back from the store (no budget; a
+        # local SQLite read). get_insider_stats(min_lag_days=...) returns real
+        # rows only, newest first, lag-filtered, so limit=1 IS the most recent
+        # usable quarter. ───────────────────────────────────────────────────
+        ratio_map: dict = {}
+        purchases_map: dict = {}
+        sales_map: dict = {}
+        for sym in symbols:
+            try:
+                usable = store.get_insider_stats(
+                    sym, limit=1, min_lag_days=min_lag_days,
+                )
+            except Exception:
+                usable = []
+            row = usable[0] if usable else None
+
+            def _num(key: str) -> float:
+                value = row.get(key) if row else None
+                if value is None:
+                    return float('nan')
+                try:
+                    out = float(value)
+                except (TypeError, ValueError):
+                    return float('nan')
+                return out if out == out and abs(out) != float('inf') else float('nan')
+
+            ratio_map[sym] = _num('acquired_disposed_ratio')
+            purchases_map[sym] = _num('total_purchases')
+            sales_map[sym] = _num('total_sales')
 
         _upper = dashboard_df['Symbol'].astype(str).str.upper().str.strip()
         dashboard_df['Insider_Buy_Sell_Ratio'] = _upper.map(ratio_map)
+        dashboard_df['Insider_Purchases_Q'] = _upper.map(purchases_map)
+        dashboard_df['Insider_Sales_Q'] = _upper.map(sales_map)
     except Exception as exc:
         logger.warning("FMP insider feed failed (non-fatal): %s", exc)
         for col in _FMP_INSIDER_COLUMNS:
@@ -3372,7 +3534,9 @@ def _apply_fmp_econ_calendar(dashboard_df: pd.DataFrame) -> None:
         # was never confirmed, and this feed defaults ON, so an explicit cap
         # avoids depending on an unverified vendor default.
         to_date_str = (today + timedelta(days=60)).isoformat()
-        events = fetch_economics_calendar(from_date=today_str, to_date=to_date_str)
+        # US only (FMP's documented country filter): only US releases are
+        # used below, and the unfiltered answer is ~368 KB larger per call.
+        events = fetch_economics_calendar(from_date=today_str, to_date=to_date_str, country="US")
         if not events:
             return
 
@@ -3969,10 +4133,13 @@ class StrategyEvalStep(PipelineStep):
         # behavior until an operator flips a flag in .env. Placed here, next
         # to the other _apply_* feature writers and AFTER the Earnings_Date
         # write-back above, because _apply_fmp_earnings becomes a SECOND
-        # source for that shared column. None of these eight is read by
-        # scoring, sizing, or execution -- see config.COLUMN_SCHEMA's "FMP
-        # DIAGNOSTIC FEEDS" section for why that is also the no-lookahead
-        # guarantee for this series.
+        # source for that shared column. Seven of these eight are read by
+        # nothing that scores, sizes or executes -- see config.COLUMN_SCHEMA's
+        # "FMP DIAGNOSTIC FEEDS" section for why that is also the no-lookahead
+        # guarantee for those series. The exception is the earnings feed: its
+        # ``earnings_events`` table gates paper BUYs (the earnings blackout,
+        # ``next_earnings_by_symbol``), so it is a gate input, not a display
+        # column.
         # Shared monotonic wall-clock budget for per-symbol FMP diagnostic
         # feeds, split via _fmp_next_feed_deadline (see its docstring) so
         # EVERY feed -- including the last-queued one -- is guaranteed at
@@ -4846,10 +5013,42 @@ class AdvisoryOverlayStep(PipelineStep):
             return
         ctx.context_extras["advisory_overlay_ok"] = True
 
+    @staticmethod
+    def _save_last_cycle_candidates(ctx: RunContext, symbols, recommendations, results_by_symbol) -> None:
+        """Persist this cycle's buy-side advisory symbols so an advisory-only candidate gets a
+        live quote from the next cycle on. A symbol whose evaluation failed keeps its previous
+        membership. Skipped on a synthetic or abandoned cycle. Never raises."""
+        try:
+            from pipeline.advisory_quote_set import (
+                is_buy_side,
+                read_last_cycle_candidates,
+                save_last_cycle_candidates,
+            )
+
+            if not should_persist(ctx):
+                return
+            # Buy-side only: a SELL acts on a held symbol, and held symbols are in the live set.
+            actionable = {r.symbol.upper() for r in recommendations if is_buy_side(r.action)}
+            failed = {s_.upper() for s_ in symbols if results_by_symbol.get(s_, ("", None))[0] == "err"}
+            # br15-002: a fallback HOLD (no price at all this cycle) is not a real HOLD rating:
+            # a transient quote outage must not drop a candidate from the live set.
+            failed |= {r.symbol.upper() for r in recommendations
+                       if getattr(r, "price_source", None) == "unavailable"}
+            if failed:
+                try:
+                    actionable |= failed & (read_last_cycle_candidates(settings.OUTPUT_DIR) or set())
+                except Exception:  # noqa: BLE001 -- nothing to carry over
+                    pass
+            if should_persist(ctx):  # re-check at write time
+                save_last_cycle_candidates(settings.OUTPUT_DIR, actionable)
+        except Exception as exc:  # noqa: BLE001
+            telemetry.warning("Advisory: could not save the last-cycle candidate set (non-critical): %s", exc)
+
     def _evaluate(self, ctx: RunContext, reuse_pipeline_compute: bool, max_workers: int) -> None:
         from concurrent.futures import ThreadPoolExecutor
 
         from data.market_data import get_provider as _get_market_provider
+        from pipeline.advisory_quote_set import is_buy_side as _is_buy_side
         from engine.advisory import evaluate as _advisory_evaluate
         from pipeline.advisory_inputs import build_context_extras, fetch_bars_for_universe
 
@@ -4861,6 +5060,7 @@ class AdvisoryOverlayStep(PipelineStep):
         for col in _ADVISORY_NUMERIC_COLUMNS:
             dashboard_df[col] = float('nan')
 
+        snapshot_was_empty_fallback = ctx.snapshot is None
         if ctx.snapshot is None:
             telemetry.warning(
                 "Advisory: Robinhood account snapshot unavailable — evaluating "
@@ -4955,6 +5155,29 @@ class AdvisoryOverlayStep(PipelineStep):
                 if ticker:
                     rows_by_symbol[ticker] = row
 
+        # Live /quote only for symbols we might trade (ADVISORY_LIVE_QUOTE_CANDIDATES_ONLY);
+        # the rest are priced from their stored bar close. None = quote everyone
+        # (setting off, or an input could not be read: fail open).
+        live_quote_set = None
+        if bool(getattr(settings, "ADVISORY_LIVE_QUOTE_CANDIDATES_ONLY", False)):
+            from pipeline.advisory_quote_set import compute_live_quote_set
+
+            qs = compute_live_quote_set(
+                snapshot_known=not snapshot_was_empty_fallback,
+                main_positions=main_positions,
+                agentic_positions=agentic_positions,
+                dashboard_df=dashboard_df,
+                output_dir=settings.OUTPUT_DIR,
+            )
+            live_quote_set = qs.live
+            if qs.live is not None:
+                n_live = sum(1 for s_ in symbols if s_.upper() in qs.live)
+                telemetry.info(
+                    "Advisory live quotes: %d of %d symbols (held %d, pipeline-actionable %d, "
+                    "last-cycle advisory %d, queue %d); others priced from stored bar close.",
+                    n_live, len(symbols), qs.held, qs.pipeline_actionable, qs.last_cycle, qs.queue,
+                )
+
         if ctx.progress is not None:
             ctx.progress.start_stage("execution", symbols_total=len(symbols))
 
@@ -4967,6 +5190,13 @@ class AdvisoryOverlayStep(PipelineStep):
             try:
                 garch, forecast, forecast_is_fallback = _select_precomputed_for_row(
                     rows_by_symbol.get(symbol.upper()), reuse_pipeline_compute,
+                )
+                # The keyword is passed only for a symbol outside the live-quote set,
+                # so every other call keeps its exact old shape.
+                extra_kwargs = (
+                    {"live_quote": False}
+                    if live_quote_set is not None and symbol.upper() not in live_quote_set
+                    else {}
                 )
                 rec = _advisory_evaluate(
                     symbol=symbol,
@@ -4981,7 +5211,54 @@ class AdvisoryOverlayStep(PipelineStep):
                     precomputed_forecast_is_fallback=forecast_is_fallback,
                     # Per call: an abandoned cycle stops persisting at once.
                     persist_forecast=persist_forecast and not is_cycle_abandoned(ctx),
+                    **extra_kwargs,
                 )
+                if (
+                    extra_kwargs
+                    and str(getattr(rec, "action", "HOLD")).upper() != "HOLD"
+                    and getattr(rec, "price_source", None) == "bar_close"
+                    and not is_cycle_abandoned(ctx)
+                    # A sell-side rec on a symbol neither account holds can never become an
+                    # order (the queue builds SELLs for held names only), so it keeps its
+                    # bar close rather than buying a live quote nothing uses.
+                    and (
+                        _is_buy_side(getattr(rec, "action", "HOLD"))
+                        or symbol in main_positions
+                        or symbol in agentic_positions
+                    )
+                ):
+                    # br15-001: a name the advisory rates actionable for the first time is
+                    # outside the live-quote set (the set is built before this cycle's
+                    # evaluation). Its bar close must never reach the queue's
+                    # decision_price: the agentic preflight's drift veto measures the ask
+                    # against it, and a stale-high close (gap down, old bar, unadjusted
+                    # split) loosens that veto. Re-evaluate on a live quote; the first
+                    # pass already persisted this symbol's forecast.
+                    rec = _advisory_evaluate(
+                        symbol=symbol,
+                        position=main_positions.get(symbol) or agentic_positions.get(symbol),
+                        market=market,
+                        snapshot=snapshot,
+                        macro_dto=cycle_macro_dto,
+                        macro_dto_is_fallback=cycle_macro_is_fallback,
+                        context_extras=context_extras,
+                        precomputed_garch=garch,
+                        precomputed_forecast=forecast,
+                        precomputed_forecast_is_fallback=forecast_is_fallback,
+                        # Deliberately not re-persisted: the first pass already stored this
+                        # symbol's forecast, anchored on the bar close it was computed from
+                        # (operator 2026-12-02, batch review 16 br002, closed by design).
+                        persist_forecast=False,
+                    )
+                    if getattr(rec, "price_source", None) != "live_quote":
+                        # Batch review 16: the retry found no live quote either. The
+                        # queue builder holds this intent out of placement
+                        # (decision_price_not_live); say so here, where the cause is.
+                        telemetry.warning(
+                            "Advisory %s %s: no live quote on re-evaluation (price_source=%s); "
+                            "the Robinhood queue holds it until a live quote prices it.",
+                            symbol, getattr(rec, "action", "?"), getattr(rec, "price_source", None),
+                        )
                 if ctx.progress is not None:
                     ctx.progress.advance_symbol(f"Advisory: {symbol}")
                 return "ok", rec
@@ -5033,6 +5310,9 @@ class AdvisoryOverlayStep(PipelineStep):
                 'Advisory_Data_Quality': rec.data_quality,
             }
         ctx.recommendations = recommendations
+
+        if bool(getattr(settings, "ADVISORY_LIVE_QUOTE_CANDIDATES_ONLY", False)):
+            self._save_last_cycle_candidates(ctx, symbols, recommendations, results_by_symbol)
 
         for col in _ADVISORY_COLUMNS:
             blank = float('nan') if col in _ADVISORY_NUMERIC_COLUMNS else ""
@@ -5408,9 +5688,11 @@ class AgenticQueueStep(PipelineStep):
 
 class PaperCorporateActionsStep(PipelineStep):
     """Applies stock splits and cash dividends to the paper
-    ledger, and to the paper-lab ledger once that exists
-    (``execution/paper_corporate_actions.py``; the lab report goes to
-    ``context_extras["paper_corporate_actions_lab"]``), right after
+    ledger, and to the paper-lab and paper-sleeves ledgers once they exist
+    (``execution/paper_corporate_actions.py``; their reports go to
+    ``context_extras["paper_corporate_actions_lab"]`` / ``["..._sleeves"]``).
+    One ``FetchMemo`` per run: each symbol's splits and dividends are fetched
+    from FMP at most once per cycle across the three ledgers. Right after
     ``AsyncDataFetchStep``: the first point the cycle knows whether its data is
     synthetic, and before any step marks or trades the paper account.
 
@@ -5429,24 +5711,35 @@ class PaperCorporateActionsStep(PipelineStep):
         if not should_persist(ctx) or ctx.force_account:
             telemetry.info("Paper corporate actions skipped: synthetic, abandoned or dry-run cycle.")
             return
+        memo = self._fetch_memo()
         try:
             from data.paper_account_store import PaperAccountStore
             from execution.paper_corporate_actions import run_paper_corporate_actions
 
             def _run() -> Any:
                 return run_paper_corporate_actions(
-                    PaperAccountStore(), may_persist=lambda: should_persist(ctx))
+                    PaperAccountStore(), may_persist=lambda: should_persist(ctx),
+                    **self._memo_kwargs(run_paper_corporate_actions, memo))
 
             report = await asyncio.to_thread(_run)
         except Exception as exc:  # noqa: BLE001 -- CONSTRAINT #6: never crash the cycle
             telemetry.error(f"Paper corporate actions failed (nothing applied this cycle): {exc}")
             report = None
+        # The paper-sleeves ledger (execution/paper_sleeves_ledger.py) gets the
+        # same splits and dividends for the positions it holds; sleeve
+        # positions still on the main account keep the main run's. Its own
+        # store, so its own once-per-session check markers; the shared memo
+        # means no second FMP fetch for a symbol main already asked about.
+        sleeves_report = await asyncio.to_thread(self._run_sleeves, ctx, memo)
+        if sleeves_report is not None:
+            ctx.context_extras["paper_corporate_actions_sleeves"] = sleeves_report.to_dict()
+            self._log(sleeves_report, "sleeves ledger")
         # The paper-lab ledger gets the same splits and dividends (lab_README.md
         # phase 2 prerequisite, before the lab trades from 2026-12-01). Its own
         # store, so its own once-per-session FMP check markers; nothing held =
         # no FMP call. Independent of the main ledger's run: one failing never
         # skips the other.
-        lab_report = await asyncio.to_thread(self._run_lab, ctx)
+        lab_report = await asyncio.to_thread(self._run_lab, ctx, memo)
         if lab_report is not None:
             ctx.context_extras["paper_corporate_actions_lab"] = lab_report.to_dict()
             self._log(lab_report, "lab ledger")
@@ -5456,7 +5749,25 @@ class PaperCorporateActionsStep(PipelineStep):
         self._log(report, "main ledger")
 
     @staticmethod
-    def _run_lab(ctx: RunContext) -> Any:
+    def _fetch_memo() -> Any:
+        try:
+            from execution.paper_corporate_actions import FetchMemo
+
+            return FetchMemo()
+        except Exception as exc:  # noqa: BLE001 -- each ledger then fetches on its own
+            telemetry.warning(f"Paper corporate actions: no shared fetch memo ({exc}).")
+            return None
+
+    @staticmethod
+    def _memo_kwargs(fn: Any, memo: Any) -> Dict[str, Any]:
+        """The memo's fetchers, only for a runner that names those parameters
+        (a test stand-in keeps its call shape)."""
+        if memo is None or not (_accepts_kwarg(fn, "fetch_splits") and _accepts_kwarg(fn, "fetch_dividends")):
+            return {}
+        return {"fetch_splits": memo.splits, "fetch_dividends": memo.dividends}
+
+    @staticmethod
+    def _run_lab(ctx: RunContext, memo: Any = None) -> Any:
         """The lab ledger's corporate actions, or None when it is disabled, not
         created yet (never created here), or the run failed (logged)."""
         try:
@@ -5470,11 +5781,38 @@ class PaperCorporateActionsStep(PipelineStep):
             if store is None:
                 return None
             try:
-                return run_paper_corporate_actions(store, may_persist=lambda: should_persist(ctx))
+                return run_paper_corporate_actions(
+                    store, may_persist=lambda: should_persist(ctx),
+                    **PaperCorporateActionsStep._memo_kwargs(run_paper_corporate_actions, memo))
             finally:
                 store.release()
         except Exception as exc:  # noqa: BLE001 -- CONSTRAINT #6
             telemetry.error(f"Paper corporate actions (lab ledger) failed (nothing applied): {exc}")
+            return None
+
+    @staticmethod
+    def _run_sleeves(ctx: RunContext, memo: Any = None) -> Any:
+        """The paper-sleeves ledger's corporate actions, or None when it is
+        disabled, not created yet (never created here), or the run failed
+        (logged)."""
+        try:
+            from execution import paper_sleeves_ledger as _psl
+            from execution.paper_corporate_actions import run_paper_corporate_actions
+
+            url, _reason = _psl.sleeves_ledger_url()
+            if url is None or not _psl._database_exists(url):
+                return None
+            store = _psl.open_sleeves_store()
+            if store is None:
+                return None
+            try:
+                return run_paper_corporate_actions(
+                    store, may_persist=lambda: should_persist(ctx),
+                    **PaperCorporateActionsStep._memo_kwargs(run_paper_corporate_actions, memo))
+            finally:
+                store.release()
+        except Exception as exc:  # noqa: BLE001 -- CONSTRAINT #6
+            telemetry.error(f"Paper corporate actions (sleeves ledger) failed (nothing applied): {exc}")
             return None
 
     @staticmethod
@@ -5493,7 +5831,7 @@ class PaperCorporateActionsStep(PipelineStep):
             telemetry.warning(
                 "Paper corporate actions, %s: %d ledger item(s) need operator review (see "
                 "context paper_corporate_actions%s.attention).", which, len(report.attention),
-                "_lab" if which == "lab ledger" else "")
+                {"lab ledger": "_lab", "sleeves ledger": "_sleeves"}.get(which, ""))
 
 
 class BrokerExecutionStep(PipelineStep):
@@ -5514,7 +5852,12 @@ class BrokerExecutionStep(PipelineStep):
             return
 
         # 6. Broker Execution
-        effective_dry_run = ctx.force_account # Or pass it in context
+        # ctx.force_account IS the cycle's effective dry run: main_orchestrator.
+        # _main_body_impl sets it from --dry-run OR settings.DRY_RUN, and it
+        # reaches OrderManager(dry_run=...) inside _execute_broker_orders
+        # (pinned end to end by tests/test_main_orchestrator.py::
+        # TestDryRunReachesTheRunContext, sw096).
+        effective_dry_run = ctx.force_account
 
         # Synthetic-data gate (Finding 1, pipeline/synthetic_gate.py): a cycle
         # on MockDataEngine data -- the engine itself (no FRED key, a failed
@@ -5975,6 +6318,158 @@ class LabSleeveStep(PipelineStep):
             raise
         except Exception as exc:  # noqa: BLE001 - never crash the cycle
             telemetry.error(f"Lab sleeves failed: {exc}")
+
+
+def _advisory_readings(recommendations: Any) -> Dict[str, Optional[str]]:
+    """Symbol -> this cycle's advisory action, or None when it is not a
+    measurement: synthetic bars or no RSI is the engine's no-data HOLD; no
+    score components means the strategy engine produced no score (its failure
+    leaves a default HOLD beside a real RSI); a ``coverage_floor`` component is
+    its "HOLD (insufficient data)"."""
+    readings: Dict[str, Optional[str]] = {}
+    for rec in recommendations or []:
+        measured = (
+            not getattr(rec, "synthetic_inputs", False)
+            and bool(getattr(rec, "score_components", None))
+            and "coverage_floor" not in rec.score_components
+            and _finite_number((getattr(rec, "key_indicators", None) or {}).get("rsi"))
+        )
+        readings[str(rec.symbol).strip().upper()] = str(rec.action) if measured else None
+    return readings
+
+
+def _ledger_database_absent(url: str) -> bool:
+    """True only for a SQLite ledger file that was never created. Any other
+    failure to look at it raises: unknown is not empty."""
+    from db_config import sqlite_file_path
+
+    path = sqlite_file_path(url)
+    if path is None:
+        return False
+    try:
+        os.stat(path)
+    except FileNotFoundError:
+        return True
+    return False
+
+
+def _discovery_watch_protected(ctx: "RunContext") -> Optional[set]:
+    """Every symbol held (main or Agentic account) or with an open position on a
+    paper ledger, or None when any of those cannot be read or is too old to
+    trust (the auto-watch then removes nothing)."""
+    def unknown(why: str) -> None:
+        telemetry.warning(f"Discovery auto-watch: holdings unknown ({why}); nothing will be removed.")
+
+    held = ctx.context_extras.get("robinhood_positions")
+    if held is None or ctx.snapshot is None:  # the account snapshot failed this cycle
+        return unknown("no account snapshot")
+    try:
+        from data.paper_account_store import PaperAccountStore
+        from execution import paper_lab_ledger as lab
+        from execution import paper_sleeves_ledger as sleeves
+        from execution.agentic_holdings import MAX_AGE_HOURS, read_held_symbols
+
+        # The account fetch falls back to a cache of any age.
+        if ctx.snapshot.is_stale(MAX_AGE_HOURS):
+            return unknown(f"account snapshot is {ctx.snapshot.age_hours():.0f} h old")
+        agentic = read_held_symbols(settings.OUTPUT_DIR)
+        if agentic is None:
+            return unknown("Agentic holdings file is stale or unreadable")
+        symbols = set(held) | set(ctx.snapshot.positions or {}) | agentic
+        stores = [PaperAccountStore(readonly=True)]
+        for enabled, url_of, opener in (
+            (lab.ledger_enabled, lab.lab_ledger_url, lab.open_lab_store),
+            (sleeves.ledger_enabled, sleeves.sleeves_ledger_url, sleeves.open_sleeves_store),
+        ):
+            if not enabled():  # switched off on purpose
+                continue
+            url, reason = url_of()
+            if url is None:
+                return unknown(str(reason))
+            if _ledger_database_absent(url):
+                continue
+            store = opener(readonly=True)
+            if store is None:
+                return unknown("a paper ledger could not be opened")
+            stores.append(store)
+        for store in stores:
+            try:
+                symbols |= store.all_open_position_symbols()
+            finally:
+                store.release()
+        return {str(s).strip().upper() for s in symbols}
+    except Exception as exc:  # noqa: BLE001 -- unknown holdings: remove nothing
+        return unknown(f"{type(exc).__name__}: {exc}")
+
+
+def _discovery_watch_excluded() -> Optional[set]:
+    """The rating-auto-dropped symbols (empty when auto-drop is off), or None
+    when the rating history cannot be read."""
+    if not settings.SYMBOL_RATING_AUTO_DROP_ENABLED:
+        return set()
+    try:
+        from rating.symbol_rating_store import SymbolRatingStore
+
+        found = SymbolRatingStore(readonly=True).get_excluded_symbols(
+            threshold_cycles=settings.SYMBOL_RATING_DROP_THRESHOLD_CYCLES,
+            raise_on_error=True,
+        )
+        return {str(s).upper() for s in found}
+    except Exception as exc:  # noqa: BLE001 -- unknown, never "nothing dropped"
+        telemetry.warning(f"Discovery auto-watch: rating-drop list unreadable ({type(exc).__name__}: {exc}).")
+        return None
+
+
+class DiscoveryWatchlistStep(PipelineStep):
+    """Adds each new discovery scan's candidates to ``watchlist.txt`` and removes
+    the ones it added that read SELL for ``DISCOVERY_AUTO_WATCH_SELL_DAYS``
+    trading days or that the ``DISCOVERY_AUTO_WATCH_MAX_ACTIVE`` limit rotates
+    out (``pilots/discovery_watchlist_sync.py``). Near the end of the cycle, so a
+    change takes effect at the NEXT universe build and never moves this cycle's
+    queue or orders. Writes nothing on a synthetic, abandoned, forced-account or
+    failed-advisory cycle. Never raises.
+    """
+    name = "discovery_watchlist"
+
+    def run(self, ctx: RunContext) -> None:
+        if not getattr(settings, "DISCOVERY_AUTO_WATCH_ENABLED", True):
+            return
+        if not should_persist(ctx) or ctx.force_account:
+            telemetry.info("Discovery auto-watch skipped: synthetic, abandoned or dry-run cycle.")
+            return
+        if not ctx.context_extras.get("advisory_overlay_ok"):
+            telemetry.info("Discovery auto-watch skipped: the advisory overlay did not complete.")
+            return
+        try:
+            from pilots.discovery_watchlist_sync import sync
+
+            report = sync(
+                readings=_advisory_readings(ctx.recommendations),
+                # Lazy: the holdings and rating-drop reads run only when this
+                # cycle has a removal or an import to decide (batch review 14,
+                # br009); None still means unknown (nothing removed/imported).
+                protected=lambda: _discovery_watch_protected(ctx),
+                excluded=_discovery_watch_excluded,
+                watchlist_path=Path(ctx.watchlist_file or "watchlist.txt"),
+                may_persist=lambda: should_persist(ctx),
+            )
+            ctx.context_extras["discovery_watchlist"] = report
+            if report.added or report.removed_sell or report.removed_cap or report.released:
+                telemetry.info(
+                    f"Discovery auto-watch: added {report.added}, removed for SELL "
+                    f"{report.removed_sell}, rotated out {report.removed_cap}, handed back "
+                    f"{report.released}."
+                )
+            if report.over_cap:
+                from observability.daily_alert_guard import send_once_per_day
+
+                send_once_per_day(
+                    "discovery_watch_limit", "WARNING",
+                    f"Watchlist limit ({settings.DISCOVERY_AUTO_WATCH_MAX_ACTIVE} active) "
+                    f"reached: {len(report.over_cap)} scan candidate(s) were not added.",
+                )
+        except Exception as exc:  # noqa: BLE001 - never crash the cycle
+            telemetry.error(f"Discovery auto-watch failed: {exc}")
 
 
 class StateSnapshotStep(PipelineStep):

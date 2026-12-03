@@ -315,7 +315,84 @@ def _attribution(module: str, pairs: List[Tuple[float, float]]) -> Dict[str, Any
 # ---------------------------------------------------------------------------
 # DB reads
 # ---------------------------------------------------------------------------
+SLEEVES_UNREADABLE_REASON = "paper-sleeves ledger unreadable"
+_SLEEVE_FAMILIES = ("module_sleeve", "rule_arm", "forward_test")
+
+
+def _withhold_sleeve_rows(out: Dict[str, Any], reason: str) -> None:
+    """Mark every sleeve row (and module sleeve block) unavailable: its figures
+    would undercount without the sleeves ledger (CONSTRAINT #4); main_pipeline
+    and the other families stay as measured."""
+    for row in out.get("strategies", []):
+        if row.get("family") in _SLEEVE_FAMILIES:
+            for k in ("n_closed", "n_open", "win_rate", "expectancy_pct", "median_hold_days", "sharpe_proxy",
+                      "trades_per_day", "total_realized_pnl", "first_trade", "last_trade",
+                      # Counts and labels derived from the same (main-only,
+                      # undercounting) rows: a partial count must not read as real.
+                      "n_closed_total", "n_withheld", "basis", "as_of_cutoff", "ledgers", "n_open_main"):
+                if k in row:
+                    row[k] = None
+            row["reason"] = reason
+    for row in out.get("forward_tests", []):
+        for k in ("n_closed", "win_rate", "expectancy_pct", "sharpe_proxy"):
+            row[k] = None
+        row["reason"] = reason
+    for mod in out.get("modules", []):
+        sl = mod.get("sleeve")
+        if sl is not None:
+            for k in ("n_closed", "win_rate", "expectancy_pct", "excess_vs_control_pct",
+                      "n_closed_total", "n_withheld", "control_n_withheld", "basis", "as_of_cutoff"):
+                if k in sl:
+                    sl[k] = None
+            sl["reason"] = reason
+    out["sleeves_unavailable"] = reason
+
+
 def _read_all(db_url: Optional[str], since_naive: Optional[str]):
+    """The main paper ledger's rows; with the default database (``db_url``
+    None) the paper-sleeves ledger's sleeve rows too, each row tagged
+    ``ledger``. From the paper-sleeves switch a sleeve's trades close on both
+    ledgers (legacy on main, new on the sleeves ledger); main_pipeline is on
+    main only. A sleeves ledger that must be read but cannot be raises (the
+    caller reports the error, never a main-only undercount)."""
+    sleeves_error: Optional[str] = None
+    closed, opened, snaps, valid, unreadable = _read_one(db_url, since_naive, main=True)
+    for r in closed:
+        r["ledger"] = "main"
+    for r in opened:
+        r["ledger"] = "main"
+    if _is_main_default(db_url):
+        from execution.paper_sleeves_ledger import sleeves_reader_url
+
+        # A sleeves read that fails must not blank main_pipeline's stats (main
+        # is already read): report it so only the sleeve rows are withheld.
+        try:
+            s_url = sleeves_reader_url()
+            if s_url is not None:
+                s_closed, s_opened, _s, _v, s_unreadable = _read_one(s_url, since_naive, main=False)
+                closed += [dict(r, ledger="sleeves") for r in s_closed
+                           if r.get("strategy_id") != PIPELINE_STRATEGY_ID]
+                opened += [dict(r, ledger="sleeves") for r in s_opened
+                           if r.get("strategy_id") != PIPELINE_STRATEGY_ID]
+                unreadable = unreadable or s_unreadable
+        except Exception as exc:  # noqa: BLE001 -- CONSTRAINT #6
+            logger.warning("paper outcomes: sleeves ledger unreadable: %s", exc)
+            sleeves_error = f"{SLEEVES_UNREADABLE_REASON} ({type(exc).__name__})"
+    return closed, opened, snaps, valid, unreadable, sleeves_error
+
+
+def _is_main_default(db_url: Optional[str]) -> bool:
+    """Whether ``db_url`` is the main paper ledger (None, or the URL the paper
+    store resolves): only then is the sleeves ledger its companion."""
+    try:
+        from execution.paper_sleeves_ledger import is_main_database
+
+        return is_main_database(db_url)
+    except Exception:  # noqa: BLE001 -- an explicit other database: main only
+        return db_url is None
+
+
+def _read_one(db_url: Optional[str], since_naive: Optional[str], *, main: bool):
     from sqlalchemy import inspect, text
 
     from db_config import create_readonly_db_engine
@@ -371,14 +448,14 @@ def _read_all(db_url: Optional[str], since_naive: Optional[str]):
                 if where:
                     sql += " WHERE " + " AND ".join(where)
                 opened = [dict(r._mapping) for r in conn.execute(text(sql), params)]
-            if insp.has_table("paper_entry_snapshots"):
+            if main and insp.has_table("paper_entry_snapshots"):
                 snaps = {
                     r[0]: r[1]
                     for r in conn.execute(text(
                         "SELECT snapshot_id, key_indicators_json FROM paper_entry_snapshots "
                         "WHERE strategy_id = :sid"), {"sid": PIPELINE_STRATEGY_ID})
                 }
-            if insp.has_table("validation_runs"):
+            if main and insp.has_table("validation_runs"):
                 # Latest run per strategy only: the table only grows and summary_json
                 # blobs are large, so never pull the whole history per call.
                 valid = [dict(r._mapping) for r in conn.execute(text(
@@ -451,8 +528,10 @@ def compute_paper_outcomes(since: Optional[str] = None, db_url: Optional[str] = 
             if dt is None:
                 return _empty(since, f"invalid since {since!r} (expected an ISO date or datetime)")
             since_naive = dt.replace(tzinfo=None).isoformat(sep=" ")
-        closed, opened, snaps, valid, exclusions_unreadable = _read_all(db_url, since_naive)
+        closed, opened, snaps, valid, exclusions_unreadable, sleeves_error = _read_all(db_url, since_naive)
         out = _build(since, closed, opened, snaps, valid, blind=blind)
+        if sleeves_error:
+            _withhold_sleeve_rows(out, sleeves_error)
         if exclusions_unreadable:
             out["exclusions_unreadable"] = True
     except Exception as exc:  # noqa: BLE001 -- CONSTRAINT #6
@@ -536,7 +615,15 @@ def _round_trips(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     try:
         from execution.model_trade_policy import merge_round_trips
 
-        return merge_round_trips(rows, strategy_key="strategy_id", qty_key="qty")
+        ledgers = {str(r.get("ledger") or "main") for r in rows}
+        if len(ledgers) <= 1:
+            return merge_round_trips(rows, strategy_key="strategy_id", qty_key="qty")
+        # A position never moves between ledgers: merge within each ledger.
+        out: List[Dict[str, Any]] = []
+        for lg in sorted(ledgers, key=lambda x: (x != "main", x)):
+            out += merge_round_trips([r for r in rows if str(r.get("ledger") or "main") == lg],
+                                     strategy_key="strategy_id", qty_key="qty")
+        return out
     except Exception as exc:  # noqa: BLE001 -- unmerged rows, never raise
         logger.warning("paper_outcomes: round-trip merge unavailable (%s)", exc)
         return rows
@@ -604,6 +691,21 @@ def _build(since, closed, opened, snaps, valid, blind: Optional[Mapping[str, Any
         stats[sid] = _strategy_stats(by_closed.get(sid, []), open_counts.get(sid, 0), open_entries.get(sid, []))
         if sid in blind_counts:
             _label_blinded(stats[sid], blind_counts[sid], blind)
+    # Which ledgers hold each strategy's rows (the paper-sleeves switch puts a
+    # sleeve's new trades on the sleeves ledger; legacy ones stay on main),
+    # and its positions still open on main (a sleeve's legacy tail).
+    seen_ledgers: Dict[str, set] = {}
+    open_main: Dict[str, int] = {}
+    for r in list(closed) + list(opened):
+        seen_ledgers.setdefault(str(r.get("strategy_id") or "untagged"), set()).add(
+            str(r.get("ledger") or "main"))
+    for r in opened:
+        if str(r.get("ledger") or "main") == "main":
+            sid = str(r.get("strategy_id") or "untagged")
+            open_main[sid] = open_main.get(sid, 0) + 1
+    for st_sid, st in stats.items():
+        st["ledgers"] = sorted(seen_ledgers.get(st_sid) or {"main"}, key=lambda x: (x != "main", x))
+        st["n_open_main"] = open_main.get(st_sid, 0)
     strategies = [
         {"strategy_id": sid, "family": family_of(sid), **st}
         for sid, st in sorted(stats.items(), key=lambda kv: (-kv[1]["n_closed"], kv[0]))

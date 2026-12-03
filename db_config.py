@@ -67,6 +67,9 @@ def resolve_database_url() -> str:
 
 
 PAPER_LAB_DB_FILENAME = "paper_lab.db"
+PAPER_SLEEVES_DB_FILENAME = "paper_sleeves.db"
+#: The FMP daily-bar store's own SQLite file (``data/eod_bar_store.py``).
+EOD_BAR_STORE_DB_FILENAME = "fmp_eod_bars.db"
 
 
 def same_database(url_a: str, url_b: str) -> bool:
@@ -86,6 +89,28 @@ def same_database(url_a: str, url_b: str) -> bool:
         return True
 
 
+def _ledger_candidate_url(configured: object, setting: str, filename: str, main: str, what: str,
+                          ) -> tuple[str | None, str | None]:
+    """The URL a separate paper ledger WOULD use before any sharing check:
+    ``configured`` (the caller's ``settings.<setting>`` value) when set, else
+    the sibling SQLite file ``LOCAL_DATA_ROOT/<filename>`` when the main
+    database is a SQLite file, else ``(None, reason)``. ``setting`` is only the
+    name used in the reason text. The caller reads the setting by its literal
+    name (scripts/settings_liveness.py attributes the read to that key)."""
+    if configured and str(configured).strip():
+        return str(configured).strip(), None
+    try:
+        main_backend = make_url(main).get_backend_name()
+    except Exception:  # noqa: BLE001
+        return None, f"{what} unavailable: the main database URL could not be parsed"
+    if main_backend != "sqlite" or sqlite_file_path(main) is None:
+        return None, (
+            f"{what} unavailable: the main database is not a SQLite file; set "
+            f"{setting} to a separate database for it"
+        )
+    return f"sqlite:///{Path(settings.LOCAL_DATA_ROOT) / filename}", None
+
+
 def resolve_paper_lab_database_url(main_url: str | None = None) -> tuple[str | None, str | None]:
     """``(url, None)`` for the paper-lab ledger's own database, or
     ``(None, reason)`` when there is no safe one (fail closed, CONSTRAINT #6).
@@ -97,29 +122,91 @@ def resolve_paper_lab_database_url(main_url: str | None = None) -> tuple[str | N
 
     It never returns the main database: the lab ledger must not share the main
     paper account's ``paper_account`` row (``execution/paper_lab_ledger.py``).
+    A collision with the paper-sleeves ledger's database
+    (``execution/paper_sleeves_ledger.py``, 2026-12-01) is refused by the
+    sleeves resolver, not here, so the lab keeps working when the sleeves URL
+    is wrong.
     ``main_url`` defaults to :func:`resolve_database_url`. The reason strings
     never contain a URL (a DSN may embed credentials).
     """
     main = main_url or resolve_database_url()
-    configured = getattr(settings, "PAPER_LAB_DATABASE_URL", None)
-    if configured and str(configured).strip():
-        url = str(configured).strip()
-    else:
-        try:
-            main_backend = make_url(main).get_backend_name()
-        except Exception:  # noqa: BLE001
-            return None, "lab ledger unavailable: the main database URL could not be parsed"
-        if main_backend != "sqlite" or sqlite_file_path(main) is None:
-            return None, (
+    url, reason = _ledger_candidate_url(
+        getattr(settings, "PAPER_LAB_DATABASE_URL", None),
+        "PAPER_LAB_DATABASE_URL", PAPER_LAB_DB_FILENAME, main, "lab ledger")
+    if url is None:
+        if "not a SQLite file" in (reason or ""):
+            reason = (
                 "lab ledger unavailable: the main database is not a SQLite file; set "
                 "PAPER_LAB_DATABASE_URL to a separate database for the lab"
             )
-        url = f"sqlite:///{Path(settings.LOCAL_DATA_ROOT) / PAPER_LAB_DB_FILENAME}"
+        return None, reason
     if same_database(url, main):
         return None, (
             "lab ledger unavailable: PAPER_LAB_DATABASE_URL names the main database; "
             "the lab must use its own"
         )
+    # A collision with the paper-sleeves ledger's database is refused on the
+    # SLEEVES side only (resolve_paper_sleeves_database_url): a mistyped
+    # sleeves URL must not take the live lab ledger down with it.
+    return url, None
+
+
+def resolve_paper_sleeves_database_url(main_url: str | None = None) -> tuple[str | None, str | None]:
+    """``(url, None)`` for the paper-sleeves ledger's own database
+    (``execution/paper_sleeves_ledger.py``, 2026-12-01), or ``(None, reason)``
+    when there is no safe one (fail closed, CONSTRAINT #6).
+
+    1. ``settings.PAPER_SLEEVES_DATABASE_URL`` when set;
+    2. else, when the main database is a SQLite file, the sibling file
+       ``LOCAL_DATA_ROOT/paper_sleeves.db``;
+    3. else (main database is Postgres or another backend, no override): none.
+
+    Never the main database and never the paper-lab ledger's database (each is
+    refused). The reason strings never contain a URL.
+    """
+    main = main_url or resolve_database_url()
+    url, reason = _ledger_candidate_url(
+        getattr(settings, "PAPER_SLEEVES_DATABASE_URL", None),
+        "PAPER_SLEEVES_DATABASE_URL", PAPER_SLEEVES_DB_FILENAME, main, "sleeves ledger")
+    if url is None:
+        return None, reason
+    if same_database(url, main):
+        return None, (
+            "sleeves ledger unavailable: PAPER_SLEEVES_DATABASE_URL names the main database; "
+            "the sleeves must use their own"
+        )
+    lab, _ = _ledger_candidate_url(
+        getattr(settings, "PAPER_LAB_DATABASE_URL", None),
+        "PAPER_LAB_DATABASE_URL", PAPER_LAB_DB_FILENAME, main, "lab ledger")
+    if lab is not None and same_database(url, lab):
+        return None, (
+            "sleeves ledger unavailable: its database is the paper-lab ledger's database; "
+            "the sleeves must use their own"
+        )
+    return url, None
+
+
+def resolve_eod_bar_store_url(main_url: str | None = None) -> tuple[str | None, str | None]:
+    """``(url, None)`` for the FMP daily-bar store's database
+    (``data/eod_bar_store.py``), or ``(None, reason)`` when there is no safe
+    one (fail closed, CONSTRAINT #6).
+
+    Always the sibling SQLite file ``LOCAL_DATA_ROOT/fmp_eod_bars.db``, whatever
+    backend the main database uses: the store holds research history, not
+    trading state, and there is deliberately no URL override (plan
+    ``.claude/fmp_bar_store_implementation_plan.md`` section 4.5). It is never the main
+    database, the paper-lab ledger or the paper-sleeves ledger; a collision with
+    any of them (only possible when one of those is configured to this very
+    file) is refused. The reason strings never contain a URL.
+    """
+    url = f"sqlite:///{Path(settings.LOCAL_DATA_ROOT) / EOD_BAR_STORE_DB_FILENAME}"
+    main = main_url or resolve_database_url()
+    if same_database(url, main):
+        return None, "bar store unavailable: the main database is the bar store's file"
+    for setting in ("PAPER_LAB_DATABASE_URL", "PAPER_SLEEVES_DATABASE_URL"):
+        configured = getattr(settings, setting, None)
+        if configured and str(configured).strip() and same_database(url, str(configured).strip()):
+            return None, f"bar store unavailable: {setting} names the bar store's file"
     return url, None
 
 

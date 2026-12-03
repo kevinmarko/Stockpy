@@ -246,4 +246,32 @@ describe("EquityOrderTicket", () => {
     await waitFor(() => expect(api.getUniverse).toHaveBeenCalled());
     expect(screen.queryByTestId("not-tracked-prompt")).not.toBeInTheDocument();
   });
+  it("does not fabricate a $10 quote when spotPrice is null (sweep-fixes-webapp sw101)", async () => {
+    render(<EquityOrderTicket symbol="AGNC" spotPrice={null} onClear={vi.fn()} />);
+    expect(screen.getByText(/Spot Price:/).textContent).toContain("—");
+    // Dollar sizing needs a price: no share count, no total, no placeable order.
+    expect(screen.getByText(/Calculated Sizing:/).textContent).toContain("—");
+    expect(screen.getByText(/Calculated Sizing:/).textContent).not.toMatch(/shares/);
+    const submit = screen.getByRole("button", { name: /Paper Buy/i });
+    expect(submit).toBeDisabled();
+    expect(submit.textContent).not.toMatch(/10\.00|50 shares/);
+    expect(screen.getByTestId("equity-ticket-no-quote")).toBeInTheDocument();
+    // Limit mode: the limit field starts empty (not 10) and the order needs a typed price.
+    fireEvent.click(screen.getByText("Limit"));
+    const input = screen.getByTestId("equity-ticket-limit-price") as HTMLInputElement;
+    expect(input.value).toBe("");
+    expect(screen.getByRole("button", { name: /Paper Buy/i })).toBeDisabled();
+    fireEvent.change(input, { target: { value: "12.5" } });
+    expect(screen.getByRole("button", { name: /Paper Buy .*\(40 shares\)/i })).toBeEnabled();
+  });
+
+  it("seeds the limit price from the first real quote and never overwrites it later (sw101)", async () => {
+    const { rerender } = render(<EquityOrderTicket symbol="AGNC" spotPrice={null} onClear={vi.fn()} />);
+    fireEvent.click(screen.getByText("Limit"));
+    rerender(<EquityOrderTicket symbol="AGNC" spotPrice={11.25} onClear={vi.fn()} />);
+    const input = screen.getByTestId("equity-ticket-limit-price") as HTMLInputElement;
+    await waitFor(() => expect(input.value).toBe("11.25"));
+    rerender(<EquityOrderTicket symbol="AGNC" spotPrice={13} onClear={vi.fn()} />);
+    expect(input.value).toBe("11.25");
+  });
 });

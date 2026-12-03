@@ -115,6 +115,26 @@ class _Vendor:
         return df
 
 
+class _SessionVendor(_Vendor):
+    """``_Vendor`` whose ``lookback_days`` BARS are the last NYSE sessions
+    ending at ``end`` (holidays skipped), like the real providers."""
+
+    def get_intraday_bars(self, symbol, lookback_days=252, interval="1d"):
+        n = int(lookback_days)
+        self.calls.append(n)
+        if self.fail_when is not None and self.fail_when(n):
+            raise RuntimeError("vendor outage")
+        if self.empty_when is not None and self.empty_when(n):
+            return pd.DataFrame()
+        idx = hs._nyse_sessions(self.end - pd.Timedelta(days=int(n * 1.6) + 10), self.end)[-n:]
+        close = [self.close_on(d) for d in idx]
+        return pd.DataFrame(
+            {"Open": close, "High": close, "Low": close, "Close": close,
+             "Volume": [1_000_000] * len(idx)},
+            index=idx,
+        )
+
+
 def _db_rows(db: str, symbol: str) -> pd.DataFrame:
     with sqlite3.connect(db) as conn:
         return pd.read_sql_query(
@@ -306,6 +326,16 @@ class TestAdjustmentDriftRebackfill:
 
 class TestInProgressBarRefresh:
     WED = pd.Timestamp("2026-11-18")
+
+    @pytest.fixture(autouse=True)
+    def _refresh_every_call(self, monkeypatch):
+        # BARS_INTRADAY_REFRESH_MINUTES=0 is the pre-2026-12 "refresh on every
+        # call" behaviour these tests pin (what is refreshed, never stale, the
+        # post-close refresh). The default 180-minute window is covered by
+        # tests/test_spread_refresh_intraday_bar_refresh.py.
+        from settings import settings
+
+        monkeypatch.setattr(settings, "BARS_INTRADAY_REFRESH_MINUTES", 0.0)
 
     def test_preclose_partial_bar_is_refreshed_every_cycle_until_final(self, tmp_path, monkeypatch):
         db, store = _new_store(tmp_path)
@@ -588,12 +618,21 @@ class TestStaleMarker:
 class TestLookbackWindowUnits:
     """Wall-clock based on purpose: the calendar cutoff under test is measured
     from the wall clock. Seeds end 10 business days back so a top-up is always
-    due, whatever day the suite runs."""
+    due, whatever day the suite runs.
+
+    The vendor must behave like the real ones, whatever day and host timezone
+    the suite runs in (both broke it on 2026-12-02): it serves NYSE sessions,
+    not every weekday (a weekday vendor spends the +2 bar margin of
+    ``_bar_count_for_calendar_window`` on holidays and comes up short once the
+    100-day window holds three, e.g. most days from 2027-01-01), and its last
+    session is the ET date the store counts sessions to, not the host's
+    naive local date (a UTC host is a calendar day ahead of New York from
+    00:00 to 05:00 UTC)."""
 
     LOOKBACK = 100
 
     def _vendor_today(self) -> _Vendor:
-        return _Vendor(end=pd.Timestamp.now().normalize())
+        return _SessionVendor(end=pd.Timestamp(hs._now_et().date()))
 
     def _expected_window(self, tmp_path, vendor: _Vendor) -> pd.DatetimeIndex:
         """What _read_from_db serves for the same vendor history."""
@@ -601,20 +640,45 @@ class TestLookbackWindowUnits:
         ref._upsert_bars("REF", vendor.get_intraday_bars("REF", lookback_days=400), source="t")
         return ref._read_from_db("REF", self.LOOKBACK).index
 
-    def test_readonly_live_fetch_is_trimmed_to_the_read_window(self, tmp_path):
+    def test_cutoff_is_measured_from_the_et_date_not_the_host_clock(self, monkeypatch):
+        """The window's first date counts back from the ET date of the store's
+        clock seam, the same date FMPProvider windows its network requests from
+        and ``_bar_count_for_calendar_window`` counts sessions to. A naive
+        host-clock cutoff is a day later than that on a UTC host between 00:00
+        and 05:00 UTC, which made the stored beta leg start a day after the
+        network leg ("the SAME calendar window") and mixed two dates inside
+        ``_bar_count_for_calendar_window``. 20:16 ET is the late-evening case:
+        its UTC date is already the next day."""
+        _pin(monkeypatch, "2026-03-10", 20, 16)
+        assert hs._bars_lookback_cutoff(100) == "2025-11-30"
+        _pin(monkeypatch, "2026-12-01", 20, 16)
+        assert hs._bars_lookback_cutoff(100) == "2026-08-23"
+        assert hs._bars_lookback_cutoff(0) == "2026-12-01"
+
+    def test_readonly_top_up_fetches_only_the_tail_and_serves_the_read_window(self, tmp_path):
+        """FMP PR 4: a readonly store that is behind asks only the top-up
+        window (as the write path does) and serves stored rows + that tail,
+        trimmed to the calendar window; it no longer re-downloads the whole
+        window. A second read inside 55 minutes makes no call."""
         db, writer = _new_store(tmp_path)
-        seed_vendor = _Vendor(end=pd.Timestamp.now().normalize() - pd.offsets.BDay(10))
+        seed_end = pd.Timestamp.now().normalize() - pd.offsets.BDay(10)
+        seed_vendor = _Vendor(end=seed_end)
         writer._upsert_bars("RDTR", seed_vendor.get_intraday_bars("RDTR", lookback_days=50), source="t")
+        stored_last = HistoricalStore(db_path=db).latest_bar_date("RDTR")
 
         vendor = self._vendor_today()
         reader = HistoricalStore(db_path=db, readonly=True)
         result = reader.get_bars("RDTR", lookback_days=self.LOOKBACK, provider=vendor)
 
-        assert vendor.calls == [self.LOOKBACK]  # providers read it as a BAR count...
-        assert len(result) < self.LOOKBACK      # ...but the result is a calendar window
+        today = pd.Timestamp(hs._now_et().date())
+        expected_topup = max((today - stored_last).days + 5, 7)
+        assert vendor.calls == [expected_topup]
         assert result.index.min() >= pd.Timestamp(hs._bars_lookback_cutoff(self.LOOKBACK))
-        pd.testing.assert_index_equal(result.index, self._expected_window(tmp_path, vendor),
-                                      check_names=False)
+        assert result.index[-1] == vendor.get_intraday_bars("X", lookback_days=1).index[-1]
+        vendor.calls.clear()
+        again = reader.get_bars("RDTR", lookback_days=self.LOOKBACK, provider=vendor)
+        assert vendor.calls == []
+        pd.testing.assert_index_equal(again.index, result.index)
 
     def test_db_failure_fallback_is_trimmed_to_the_read_window(self, tmp_path):
         db, store = _new_store(tmp_path)
@@ -624,8 +688,8 @@ class TestLookbackWindowUnits:
 
         # (The DB path's strict latest-date lookup raises on the DB error, so
         # the outer fallback's live fetch is the only call; no cold-start
-        # fetch is attempted.)
-        assert vendor.calls[-1] == self.LOOKBACK
+        # fetch is attempted.) FMP PR 4: the request is a BAR count.
+        assert vendor.calls[-1] == hs._bar_count_for_calendar_window(self.LOOKBACK)
         assert len(result) < self.LOOKBACK
         pd.testing.assert_index_equal(result.index, self._expected_window(tmp_path, vendor),
                                       check_names=False)

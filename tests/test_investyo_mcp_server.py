@@ -3587,6 +3587,30 @@ class TestGetPortfolioCoverage:
         assert "error" in low or "unavailable" in low or "fail" in low
 
 
+class TestGetPortfolioCoverageNeverLogsIn:
+    def test_snapshot_read_is_cache_only(self, monkeypatch):
+        """sw088: the coverage tool must pass allow_live_fetch=False, or with
+        ROBINHOOD_AUTO_REFRESH_ENABLED on a headless MCP call could start a
+        Robinhood device-approval login nobody is watching."""
+        import data.portfolio_sync as ps_mod
+        import data.robinhood_portfolio as rp
+
+        seen = {}
+
+        def _fetch(*a, **kw):
+            seen.update(kw)
+            raise RuntimeError("no cache")
+
+        _patch_advisory_inputs(monkeypatch)
+        monkeypatch.setattr(rp, "fetch_account_snapshot", _fetch)
+        monkeypatch.setattr(
+            ps_mod, "build_sync_report",
+            lambda *a, **k: TestGetPortfolioCoverage._fake_report(None),
+        )
+        srv.get_portfolio_coverage()
+        assert seen.get("allow_live_fetch") is False
+
+
 class TestGetPortfolioContextNote:
     """``get_portfolio_context_note`` — Phase 2 PR3 RAG portfolio contextualizer
     tool. Reads the account snapshot DB-first (never forces a live login);

@@ -90,6 +90,18 @@ class EvaluationEngine:
         the feature is off, inputs are missing, or the fetch/slice fails or
         comes back empty -- callers must treat None as "fall back to the
         existing daily history_df", never as an error.
+
+        A closed hold's hourly bars never change, so they are fetched once
+        and kept (FMP PR 4, ``data/hold_window_bars.py``): a stored hold is
+        served with no request; a hold is stored only once it is final (the
+        exit's ET session is over); an entry older than the vendor's bounded
+        hourly window (``FMP_HOURLY_HISTORY_DAYS``) with nothing stored has
+        no hourly bars (None, no request: the old trailing-30-day window
+        would have sliced a TRUNCATED hold whose first bar is not the entry
+        bar); a fetched frame that does not span entry..exit
+        (``hold_window_bars.frame_covers_hold``) is neither used nor stored;
+        a failed fetch is not retried for that trade until the next ET day.
+        The request covers entry..today, not a fixed 30 days.
         """
         if symbol is None or intraday_provider is None:
             return None
@@ -101,12 +113,36 @@ class EvaluationEngine:
             return None
 
         try:
-            lookback_days = max(1, (pd.Timestamp.now().normalize() - entry_ts).days + 2)
+            from data import hold_window_bars as _hwb
+        except Exception:  # noqa: BLE001 - degrade to daily bars
+            return None
+        sym = str(symbol).strip().upper()
+        stored = _hwb.load(sym, entry_ts, exit_ts)
+        if stored is not None:
+            return None if stored.empty else stored
+        try:
+            now = _hwb.now_et()
+        except Exception:  # noqa: BLE001
+            return None
+        if not _hwb.within_hourly_window(entry_ts, now):
+            telemetry.debug(json.dumps({
+                "event": "intraday_excursion_unavailable",
+                "symbol": sym,
+                "reason": "entry_before_hourly_window",
+            }))
+            return None
+        if _hwb.fetch_failed_today(sym, entry_ts, exit_ts, now):
+            return None
+
+        try:
+            lookback_days = _hwb.lookback_days_for(entry_ts, now)
             hourly_df = intraday_provider.get_intraday_bars(
                 symbol, lookback_days=lookback_days, interval="1h"
             )
             if hourly_df is None or hourly_df.empty:
+                _hwb.mark_fetch_failed(sym, entry_ts, exit_ts, now)
                 return None
+            source = (getattr(hourly_df, "attrs", None) or {}).get("source")
             if not isinstance(hourly_df.index, pd.DatetimeIndex):
                 hourly_df = hourly_df.copy()
                 hourly_df.index = pd.to_datetime(hourly_df.index)
@@ -114,11 +150,27 @@ class EvaluationEngine:
                 hourly_df = hourly_df.copy()
                 hourly_df.index = hourly_df.index.tz_convert(None)
 
+            if not _hwb.frame_covers_hold(hourly_df.index, entry_ts, exit_ts, now):
+                # A frame that does not span the hold (it starts after the
+                # entry or ends before the exit's session) would slice a
+                # truncated hold: neither stored nor used (daily bars), and
+                # latched like a failed fetch.
+                _hwb.mark_fetch_failed(sym, entry_ts, exit_ts, now)
+                telemetry.debug(json.dumps({
+                    "event": "intraday_excursion_unavailable",
+                    "symbol": sym,
+                    "reason": "hourly_frame_does_not_cover_hold",
+                }))
+                return None
             hourly_hold = hourly_df.loc[entry_ts:exit_ts]
+            if _hwb.hold_is_final(exit_ts, now):
+                _hwb.save(sym, entry_ts, exit_ts, hourly_hold,
+                          source=source if isinstance(source, str) else None)
             if hourly_hold.empty:
                 return None
             return hourly_hold
         except Exception as exc:  # noqa: BLE001 - degrade to daily bars, never raise
+            _hwb.mark_fetch_failed(sym, entry_ts, exit_ts, now)
             telemetry.debug(json.dumps({
                 "event": "intraday_excursion_fetch_failed",
                 "symbol": symbol,

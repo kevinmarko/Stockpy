@@ -101,3 +101,59 @@ complete), `lab_books.pit_universe` (now with `results_out`, each day's `Univers
 dated snapshot), and the `schedules` that `lab_books.build_l1_books` and
 `lab_quality.build_l3_books` now also return (the fill-day weights they already simulated). No
 frozen read changes. Parity and lookahead tests: `tests/test_lab_sleeve_build.py`.
+
+**Live review fixes (2026-11-30, `docs/known_issues/lab_live_review_fixes_2026_11.md`).**
+`lab_books.spy_below_year_ago` is the crash filter's market leg, extracted unchanged from
+`managed_exposure` so the live builder can tell when L1's managed target must wait for the signal
+day's own VIX print. `BookResult.summary` now also reports `worst_month` / `worst_month_period`
+(the worst calendar month's compounded net return in the window; L1's exploratory "worst month",
+absent from its frozen read). `lab_backtest.lab_gate_verdict`'s relative drawdown leg has a 1e-12
+rounding guard, so exactly 15 points deeper than SPY passes; the other legs stay strict.
+
+**L4, ETF trend vs 60/40 (operator OK 2026-11-30).** `validation/lab_etf_trend.py` holds both arms'
+rules (`l4_schedules`: monthly, from the first month-end on which all ten ETFs have a 252-session
+total return and the nine risk ETFs a 60-session volatility; `trend_weights`: inverse-volatility
+slots, a slot out of trend goes to BIL) and `build_l4_books` (`lab_books.simulate_book`, net of
+`TieredCostModel`). `scripts/lab_backtest.py --study l4` loads the ten ETFs from the FMP bar store as their own job
+(snapshot `--etf-bars-cache`, `l4_etf_bars_snapshot.pkl`, shared with the sleeve builder) and still loads the stock bars, only for guard B's `lab/control/equal_weight`
+book; its read gates `trend` and `sixty_forty` and has no random control. The scheduler runs it after
+the stock groups (`GROUP_ORDER` + `l4`, so L9's read waits for it), the eligibility step decides it
+(`LIVE_GROUPS` + `l4_etf_trend`; it never triggers or serves a shared control) and the sleeve
+builder's `l4` family builds its targets from the same `l4_schedules` on the same ETF cache.
+Operator decisions of 2026-11-30 (the study file's second note of that day): the control
+`sixty_forty` is a 60/40 diluted with BIL to the trend book's trailing 60-session volatility at
+each signal day, capped at 100% 60/40 (`risk_matched_control`, `book_log_vol`), in the backtest and
+on paper; the unscaled 60/40 is the backtest-only secondary `sixty_forty_raw`. Guard B for L4 is
+20 seeded random in/out rules on trend's own slots (`random_rule_schedules`, `random_rule_guard`;
+`scripts/lab_guards.py::l4_random_rules_guard` reads the read's `guard_inputs.random_etf_rules`,
+never L9's equal-weight window). L4 starts on the first NYSE session after its read
+(`lab_eligibility.DAY_AFTER_FREEZE_GROUPS`; the record carries `first_fill` and the moved reads).
+The builder's `l4` family needs every ETF's signal-day bar (`l4_late_etfs`: drop the cache, fetch
+once more, then a retry event before the fill day's open and an error after) and never writes a
+gap month (`_l4_refuse_gap_months`).
+Choices: `docs/experiments/l4_etf_trend.md` (both 2026-11-30 notes). Tests: `tests/test_lab_etf_trend.py`,
+`tests/test_lab_backtest_l4.py`, `tests/test_lab_sleeve_build_l4.py`.
+
+**L7 and L8 books (lab plan PR 4, 2026-11-30).** `lab_events.py::l7_schedules` (usable FMP
+`/earnings` events of universe members, surprise over the split-adjusted close of the session before
+the report, entry the session after, 60-session holds with restarts, top_surprise = s > 0 at or
+above the trailing 63-session 80th percentile; equal weight reset only when the set changes) and
+`lab_value.py::l8_schedules` / `build_l8_books` (quarterly E/P, banded 20/40 within each
+`sector_peer_groups` group, rounded half up, with the share-class screen: the filing-count market
+value must be within a factor of 1.25 of FMP's `/historical-market-capitalization` value,
+`data/fmp_client.py::historical_market_cap`, else `mv_mismatch` / `no_mv_check`). Runner:
+`scripts/lab_backtest.py::run_l7` / `run_l8` (`--mcap-cache` for L8's FMP values); the scheduler
+passes it as `l8_mcaps_<end>.pkl`. The scheduler now writes a group's `"<group> frozen"` guard-log
+line (its read date) in the pass that froze the read, independent of L9's window. Live: families
+`l7` (cadence `event`, "no change" target records, pre-event estimate snapshots under
+`OUTPUT_DIR/lab_sleeves/l7_estimates/`) and `l8` (quarterly) in `scripts/lab_sleeve_build.py`.
+Operator decisions of 2026-11-30 (later): `--freeze` of L7/L8 refuses (exit
+`FREEZE_REFUSED_EXIT` = 3, nothing written, no return computed) while any member's fetch failed,
+and the scheduler logs `"<group> freeze refused"` and retries; each read records `fetch` counts;
+`--freeze` needs the gate and the registered `--start`; `freeze()` is write-once (temp file +
+hard link). L7's read adds `exploratory.d_t_bounded_split_flag` (`lab_events.split_check(...,
+bounded=True)`: sqrt(f) < ratio < f*sqrt(f)), never gating. L8's reads add `mv_check_by_year` and
+`pit_check` (`lab_value.mv_check_by_year` / `pit_verdict`, thresholds `PIT_*` registered in
+`l8_value.md` before the run); `--coverage-only --coverage-table CSV` writes the table for the
+point-in-time check of FMP's market value history.
+Rules: the 2026-11-30 notes in `docs/experiments/l7_earnings_drift.md` and `l8_value.md`.

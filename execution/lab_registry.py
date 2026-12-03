@@ -74,6 +74,12 @@ class LabStudy:
     fidelity_read: Optional[str]       # ISO date (planned; moves per DATES_MOVE_RULE)
     edge_read: Optional[str]           # ISO date
     planned_n: Optional[str]           # the doc's "Planned n" text, verbatim
+    #: None: the group starts on ``planned_start`` (moved by ``DATES_MOVE_RULE``).
+    #: ``START_AFTER_FREEZE_RULE``: it starts at its first fill after its read
+    #: freezes and passes, and its reads move from the registered dates by the
+    #: same amount (:func:`reads_from_start`); ``planned_start`` and the read
+    #: dates are then None until the start is known.
+    start_rule: Optional[str] = None
 
     def sleeve_ids(self) -> Tuple[str, ...]:
         return tuple(f"{LAB_PREFIX}{self.group}/{a.arm}" for a in self.arms)
@@ -100,6 +106,33 @@ _EDGE = "2027-11-30"
 _REGISTERED_START = "2027-01-04"
 _REGISTERED_FIDELITY = "2027-04-01"
 _REGISTERED_EDGE = "2028-01-03"
+# Operator, 2026-11-30 (later; l3_quality.md and lab_README.md dated notes): L3's fidelity and edge
+# reads count from its first paper fill. L3 rebalances quarterly, so its first fill is 2027-01-04
+# (signal day 2026-12-31) and its reads are the registered 2027-04-01 and 2028-01-03 again. It is
+# still eligible from the lab's paper start (2026-12-01); it simply has no fill before January.
+_L3_FIRST_FILL = "2027-01-04"
+_L3_FIDELITY = _REGISTERED_FIDELITY
+_L3_EDGE = _REGISTERED_EDGE
+
+
+#: Operator decision 3, 2026-11-30 (L7 and L8; each study file's dated note of that day, later):
+#: the group starts paper trading at its first fill after its backtest read freezes and passes,
+#: as L1, L3, L5 and L6 did, and its fidelity and edge reads move from the registered
+#: 2027-01-04 / 2027-04-01 / 2028-01-03 by the same amount as the actual start.
+START_AFTER_FREEZE_RULE = (
+    "starts paper trading at its first fill after its backtest read freezes and passes the gate; "
+    "its fidelity and edge reads move from the registered dates by the same amount"
+)
+
+
+def reads_from_start(start: date) -> Tuple[str, str]:
+    """``(fidelity_read, edge_read)`` for a group whose actual start is
+    ``start``: the registered dates moved by ``start - 2027-01-04``
+    (``DATES_MOVE_RULE``, applied from the actual start)."""
+    off = start - date.fromisoformat(_REGISTERED_START)
+    return ((date.fromisoformat(_REGISTERED_FIDELITY) + off).isoformat(),
+            (date.fromisoformat(_REGISTERED_EDGE) + off).isoformat())
+
 
 LAB_STUDIES: Tuple[LabStudy, ...] = (
     LabStudy(
@@ -125,16 +158,19 @@ LAB_STUDIES: Tuple[LabStudy, ...] = (
         STATUS_REGISTERED, "2026-11-25",
         (LabArm("multifactor", ROLE_CONTROL), LabArm("quality", ROLE_TREATMENT)),
         "lab/l3_quality/multifactor", "if both arms pass the gate", None,
-        _PAPER_START, _FIDELITY, _EDGE,
+        _PAPER_START, _L3_FIDELITY, _L3_EDGE,
         "the 2010 to 2026 backtest, and 12 months of paper days",
     ),
     LabStudy(
+        # Registered on the operator's OK of 2026-11-30 (the study file's dated note). Its start is
+        # the session after its read freezes (second 2026-11-30 note;
+        # lab_eligibility.DAY_AFTER_FREEZE_GROUPS); a December 2026 freeze gives the first fill
+        # 2027-01-04 and the registered reads below. A later freeze moves them per DATES_MOVE_RULE
+        # (the eligibility record carries the moved dates).
         "L4", "l4_etf_trend", "trend following across asset-class ETFs", "docs/experiments/l4_etf_trend.md",
-        STATUS_PROPOSED, "2026-11-25",
+        STATUS_REGISTERED, "2026-11-30",
         (LabArm("sixty_forty", ROLE_CONTROL), LabArm("trend", ROLE_TREATMENT)),
-        "lab/l4_etf_trend/sixty_forty", None,
-        "This is a new strategy and Pilot, so per CLAUDE.md it needs the operator's OK before any code "
-        "is built.",
+        "lab/l4_etf_trend/sixty_forty", "if both arms pass the gate", None,
         _REGISTERED_START, _REGISTERED_FIDELITY, _REGISTERED_EDGE,
         "the backtest from the first full month, and 12 months of paper days",
     ),
@@ -159,20 +195,29 @@ LAB_STUDIES: Tuple[LabStudy, ...] = (
         STATUS_REGISTERED, "2026-11-25",
         (LabArm("all_reporters", ROLE_CONTROL), LabArm("top_surprise", ROLE_TREATMENT)),
         "lab/l7_earnings_drift/all_reporters", "only if both arms pass the gate", None,
-        _REGISTERED_START, _REGISTERED_FIDELITY, _REGISTERED_EDGE,
+        None, None, None,
         "every usable event in the coverage-set window, and 12 months of paper days",
+        start_rule=START_AFTER_FREEZE_RULE,
     ),
     LabStudy(
         "L8", "l8_value", "sector-neutral value (earnings yield)", "docs/experiments/l8_value.md",
         STATUS_REGISTERED, "2026-11-25",
         (LabArm("cheap", ROLE_TREATMENT),),
         EQUAL_WEIGHT_SLEEVE_ID, "only if the treatment arm and lab/control/equal_weight both pass the gate", None,
-        _REGISTERED_START, _REGISTERED_FIDELITY, _REGISTERED_EDGE,
+        None, None, None,
         "the 2010 to 2026 backtest, and 12 months of paper days",
+        start_rule=START_AFTER_FREEZE_RULE,
     ),
     LabStudy(
         "L9", "l9_random_lottery", "the random-strategy lottery (luck benchmark)",
         "docs/experiments/l9_random_lottery.md", STATUS_BACKTEST_ONLY, "2026-11-25",
+        (), None, None, None, None, None, None, None,
+    ),
+    # Operator, 2026-12-01: "register L10", backtest only. No paper arm or sleeve id
+    # unless a dated amendment adds one after a pass.
+    LabStudy(
+        "L10", "l10_insider", "insider purchase and selling counts (entry tilt and exit flag)",
+        "docs/experiments/l10_insider.md", STATUS_BACKTEST_ONLY, "2026-12-01",
         (), None, None, None, None, None, None, None,
     ),
 )
@@ -211,6 +256,7 @@ class PlannedSleeve:
     edge_read: Optional[str]
     doc_path: str
     used_by: Tuple[str, ...] = ()      # shared controls: the studies that read against it
+    start_rule: Optional[str] = None   # LabStudy.start_rule
 
 
 def planned_sleeves() -> List[PlannedSleeve]:
@@ -226,6 +272,7 @@ def planned_sleeves() -> List[PlannedSleeve]:
                 status=st.status, paper_condition=st.paper_condition,
                 needs_operator_ok=st.needs_operator_ok, planned_start=st.planned_start,
                 fidelity_read=st.fidelity_read, edge_read=st.edge_read, doc_path=st.doc_path,
+                start_rule=st.start_rule,
             ))
     for c in SHARED_CONTROLS:
         out.append(PlannedSleeve(
@@ -242,6 +289,19 @@ def planned_sleeve_dicts() -> List[dict]:
     """:func:`planned_sleeves` as plain dicts (for read helpers that keep to the
     pilots dependency-light allowlist)."""
     return [asdict(p) for p in planned_sleeves()]
+
+
+#: Groups whose live target is never a degraded book (L4 decision 5, docs/experiments/l4_etf_trend.md):
+#: its ten ETFs carry the book (BIL alone can be up to 100%), so a plan that drops an unquoted name and
+#: grosses the rest up is a different, levered strategy. The sleeve runner writes no plan for such a
+#: group while any target name has no live quote, and looks again at the next cycle.
+COMPLETE_BOOK_GROUPS = frozenset({"l4_etf_trend"})
+
+
+def requires_complete_book(sleeve_id: str) -> bool:
+    """True when ``sleeve_id`` (``lab/<group>/<arm>``) belongs to a group in :data:`COMPLETE_BOOK_GROUPS`."""
+    parts = str(sleeve_id).split("/")
+    return len(parts) == 3 and parts[1] in COMPLETE_BOOK_GROUPS
 
 
 def study_for_sleeve(sleeve_id: str) -> Optional[LabStudy]:

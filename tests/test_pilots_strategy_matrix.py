@@ -515,10 +515,22 @@ def test_pilots_read_helpers_stay_dependency_light(module_name):
         allowed = allowed | {"cli_introspect"}
     if module_name == "watchlist_writer":
         # Stdlib-only append helper for watchlist.txt (no settings, no engines):
-        # os (WATCHLIST env precedence check, mirroring main._load_watchlist),
+        # os (lock/rewrite paths; the WATCHLIST env guard reads settings),
         # re (strict ticker-shape validation), dataclasses (result container),
         # datetime (audit-comment timestamp).
-        allowed = allowed | {"os", "re", "dataclasses", "datetime"}
+        # shutil/tempfile back the atomic rewrite on removal; threading the
+        # in-process write lock; fcntl/contextlib/time the cross-process flock
+        # sidecar and its timeout (all stdlib).
+        allowed = allowed | {
+            "os", "re", "dataclasses", "datetime", "shutil", "tempfile", "threading",
+            "contextlib", "fcntl", "time",
+        }
+    if module_name == "discovery_watchlist_sync":
+        # The discovery auto-watch: stdlib file handling, pilots.discovery /
+        # pilots.watchlist_writer, and shared.market_hours (stdlib-only calendar).
+        # Recommendations, holdings and rating drops are passed in by the daemon
+        # step, so no store or engine is imported here.
+        allowed = allowed | {"os", "tempfile", "threading", "dataclasses", "datetime", "pilots", "shared"}
     if module_name == "retrospective_narrative":
         # Retrospective Learning Loop (WP-F): datetime for parsing the ISO
         # entry_ts/exit_ts strings a composed retrospective record carries
@@ -656,6 +668,12 @@ def test_pilots_read_helpers_stay_dependency_light(module_name):
         # (lazy, function-local) and reads the stdlib-only execution.lab_registry; datetime
         # the timestamps. No store, no engine, no sqlalchemy.
         allowed = allowed | {"datetime", "execution", "pilots"}
+    if module_name == "testing_health":
+        # GET /system/testing-health: stdlib re (the last_status / summary / batch-review
+        # formats), time (file mtimes) and datetime (timestamps); `pilots` for the lazy,
+        # function-local pilots.readiness.cached_readiness and pilots.cycle_steps.last_cycle.
+        # No store, no engine, no sqlalchemy, no subprocess.
+        allowed = allowed | {"datetime", "pilots", "re", "time"}
     if module_name == "prompt_registry":
         allowed = allowed | {"prompt_registry"}
     if module_name == "catalog":

@@ -2206,27 +2206,38 @@ class TestInsiderStats:
         db = str(tmp_path / "t.db")
         store = HistoricalStore(db_path=db)
         store.upsert_insider_stats([
-            {"symbol": "AAPL", "year": 2026, "quarter": 1, "acquired_transactions": 12},
+            {"symbol": "AAPL", "year": 2026, "quarter": 1, "acquired_transactions": 12,
+             "source": "fmp"},
         ])
         store.upsert_insider_stats([
-            {"symbol": "AAPL", "year": 2026, "quarter": 1, "acquired_transactions": 15},
+            {"symbol": "AAPL", "year": 2026, "quarter": 1, "acquired_transactions": 15,
+             "source": "fmp"},
         ])
         with sqlite3.connect(db) as conn:
             assert conn.execute("SELECT COUNT(*) FROM insider_stats").fetchone()[0] == 1
         assert store.get_insider_stats("AAPL")[0]["acquired_transactions"] == 15
 
-    def test_reader_does_not_apply_the_min_lag_filter_itself(self, tmp_path):
+    def test_reader_does_not_apply_the_min_lag_filter_unless_asked(self, tmp_path):
         """The minimum-lag filter is a consumer-side judgment call
-        (settings.FMP_INSIDER_MIN_LAG_DAYS). A storage helper that silently
-        dropped rows would make the archive un-auditable."""
+        (settings.FMP_INSIDER_MIN_LAG_DAYS): the reader applies it only when
+        ``min_lag_days`` is passed. A quarter that has ENDED is returned
+        without it; one still accruing (ending after today) never is."""
+        from datetime import date as _d
         store = HistoricalStore(db_path=str(tmp_path / "t.db"))
-        now = datetime.now(timezone.utc)
         store.upsert_insider_stats([
-            {"symbol": "AAPL", "year": now.year, "quarter": ((now.month - 1) // 3) + 1,
-             "acquired_transactions": 3},
+            {"symbol": "AAPL", "year": 2026, "quarter": 1,
+             "acquired_transactions": 3, "source": "fmp"},
+            {"symbol": "AAPL", "year": 2026, "quarter": 2,
+             "acquired_transactions": 4, "source": "fmp"},
         ])
-        # The current (still-accruing) quarter IS returned by the storage read.
-        assert len(store.get_insider_stats("AAPL")) == 1
+        as_of = _d(2026, 7, 10)  # Q2 ended 10 days ago, Q1 100 days ago
+        no_lag = store.get_insider_stats("AAPL", as_of=as_of)
+        assert [(r["year"], r["quarter"]) for r in no_lag] == [(2026, 2), (2026, 1)]
+        lagged = store.get_insider_stats("AAPL", as_of=as_of, min_lag_days=45)
+        assert [(r["year"], r["quarter"]) for r in lagged] == [(2026, 1)]
+        # The quarter still accruing (ends 2026-09-30) is not a real row yet.
+        early = store.get_insider_stats("AAPL", as_of=_d(2026, 5, 1))
+        assert [(r["year"], r["quarter"]) for r in early] == [(2026, 1)]
 
     def test_rows_without_a_pk_anchor_are_skipped(self, tmp_path):
         store = HistoricalStore(db_path=str(tmp_path / "t.db"))
@@ -2512,3 +2523,327 @@ class TestNextEarningsBySymbol:
         # ... the strict one must not: the blackout fails closed on it.
         with pytest.raises(Exception, match="earnings_events"):
             ro.next_earnings_by_symbol(["AAA"], on_or_after="2026-11-20")
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# PR 1b (2026-12-01): price_bars stores only primary-source frames
+# (docs/known_issues/price_bars_unmarked_fallback_frames_2026_12.md)
+# ─────────────────────────────────────────────────────────────────────────────
+
+_PR1B_SYM = "VABK"
+
+
+class _PR1BVendor:
+    """Daily bars ending at ``end`` (``lookback_days`` read as a BAR count, as
+    FMP/yfinance ``.tail(n)``). ``scale`` models a vendor's own adjustment
+    scale. ``raise_on`` holds 1-based call numbers that raise ``exc`` (every
+    call when ``exc`` is set and ``raise_on`` is None)."""
+
+    def __init__(self, end: str, scale: float = 1.0, *, exc=None, raise_on=None) -> None:
+        self.end = pd.Timestamp(end)
+        self.scale = scale
+        self.exc = exc
+        self.raise_on = raise_on
+        self.calls: list = []
+
+    def frame(self, n: int) -> pd.DataFrame:
+        idx = pd.bdate_range(end=self.end, periods=int(n))
+        close = [
+            (20.0 + (d - pd.Timestamp("2020-01-01")).days * 0.001) * self.scale
+            for d in idx
+        ]
+        return pd.DataFrame(
+            {"Open": close, "High": close, "Low": close, "Close": close,
+             "Volume": [1_000_000] * len(idx)},
+            index=idx,
+        )
+
+    def __call__(self, symbol=None, lookback_days=252, interval="1d", **_kw):
+        self.calls.append(int(lookback_days))
+        if self.exc is not None and (self.raise_on is None or len(self.calls) in self.raise_on):
+            raise self.exc
+        return self.frame(lookback_days)
+
+
+def _pr1b_fmp_error(kind: str):
+    """What ``FMPProvider.get_intraday_bars`` raises for each FMP answer."""
+    from data import fmp_client
+    from data.market_data import EmptyBarsPayload, MarketDataError
+
+    if kind == "no_data":
+        return EmptyBarsPayload("FMP returned an empty EOD bars list")
+    if kind == "malformed":
+        return MarketDataError("FMP returned an empty/malformed EOD bars payload")
+    inner = {
+        "outage": fmp_client.FMPUnavailable("HTTP 429", kind="http_429"),
+        "value_refused": fmp_client.FMPRequestSkipped("'^VIX' outside the plan", "dead_param_value"),
+    }[kind]
+    try:
+        raise MarketDataError(f"FMP bars fetch failed: {inner}") from inner
+    except MarketDataError as exc:
+        return exc
+
+
+def _pr1b_settings(**overrides):
+    base = dict(
+        MARKET_DATA_PROVIDER="fmp", FMP_API_KEY="a-real-looking-key",
+        FUNDAMENTALS_SOURCE="yahoo", FMP_FALLBACK_ENABLED=True,
+        FMP_QUOTES_ENABLED=True, FMP_BARS_ENABLED=True,
+    )
+    base.update(overrides)
+    return patch.multiple("settings.settings", **base)
+
+
+def _pr1b_get(store, monkeypatch, fmp, yf, *, day="2026-11-19", hour=17, minute=0, fallback=True):
+    """One get_bars through the REAL CompositeProvider (a fresh one per call,
+    so its 300 s bars cache never hides a vendor call) with both vendors'
+    network methods replaced by the fakes."""
+    from data.market_data import CompositeProvider, FMPProvider, YFinanceProvider
+
+    monkeypatch.setattr(hs, "_now_et", lambda: _et(day, hour, minute))
+    with _pr1b_settings(FMP_FALLBACK_ENABLED=fallback), \
+         patch.object(FMPProvider, "get_intraday_bars", side_effect=fmp), \
+         patch.object(YFinanceProvider, "get_intraday_bars", side_effect=yf):
+        return store.get_bars(_PR1B_SYM, lookback_days=_WIDE_LOOKBACK_DAYS, provider=CompositeProvider())
+
+
+def _pr1b_rows(db: str) -> pd.DataFrame:
+    with sqlite3.connect(db) as conn:
+        return pd.read_sql_query(
+            "SELECT date, close, source, fetched_at FROM price_bars WHERE symbol = ? ORDER BY date",
+            conn, params=(_PR1B_SYM,),
+        )
+
+
+def _pr1b_scale_checks(db: str) -> int:
+    with sqlite3.connect(db) as conn:
+        return conn.execute(
+            "SELECT COUNT(*) FROM price_bars_scale_check WHERE symbol = ?", (_PR1B_SYM,)
+        ).fetchone()[0]
+
+
+@pytest.fixture
+def pr1b_seeded(tmp_path, monkeypatch):
+    """A store holding FMP history through 2026-11-17 (cold start after the
+    close, fallback disabled so only FMP serves; the scale check recorded)."""
+    db = str(tmp_path / "bars.db")
+    store = HistoricalStore(db_path=db)
+    out = _pr1b_get(store, monkeypatch, _PR1BVendor("2026-11-17"), _PR1BVendor("2026-11-17"),
+                    day="2026-11-17", hour=17, minute=30, fallback=False)
+    assert out.index[-1] == pd.Timestamp("2026-11-17")
+    assert set(_pr1b_rows(db)["source"]) == {"fmp"}
+    assert _pr1b_scale_checks(db) == 1
+    return db, store
+
+
+class TestPrimarySourceOnlyWrites:
+    def test_outage_fallback_frame_is_served_whole_and_never_stored(self, pr1b_seeded, monkeypatch, caplog):
+        import logging
+
+        db, store = pr1b_seeded
+        before = _pr1b_rows(db)
+        fmp = _PR1BVendor("2026-11-19", exc=_pr1b_fmp_error("outage"))
+        yf = _PR1BVendor("2026-11-19", scale=0.97)  # another vendor's scale
+
+        with caplog.at_level(logging.INFO, logger="data.historical_store"):
+            out = _pr1b_get(store, monkeypatch, fmp, yf)
+
+        # The caller gets ONE vendor's whole window (re-requested after the
+        # small top-up), never a yfinance tail glued onto FMP rows.
+        assert out.attrs["source"] == "yfinance"
+        assert out.index[-1] == pd.Timestamp("2026-11-19")
+        expected = yf.frame(_WIDE_LOOKBACK_DAYS)
+        pd.testing.assert_series_equal(out["Close"], expected.loc[out.index, "Close"], check_names=False)
+        assert yf.calls[-1] == hs._bar_count_for_calendar_window(_WIDE_LOOKBACK_DAYS)  # FMP PR 4: bars
+        # Nothing written: no upsert, no drift repair, no scale-check change.
+        pd.testing.assert_frame_equal(_pr1b_rows(db), before)
+        assert _pr1b_scale_checks(db) == 1
+        assert "NOT writing them to price_bars" in caplog.text
+        assert "DB path failed" not in caplog.text
+        assert hs.STALE_BARS_ATTR not in out.attrs  # yfinance is current
+
+    def test_cold_start_during_an_outage_stores_nothing(self, tmp_path, monkeypatch, caplog):
+        db = str(tmp_path / "bars.db")
+        store = HistoricalStore(db_path=db)
+        out = _pr1b_get(
+            store, monkeypatch,
+            _PR1BVendor("2026-11-19", exc=_pr1b_fmp_error("outage")),
+            _PR1BVendor("2026-11-19", scale=0.97),
+        )
+        assert not out.empty and out.attrs["source"] == "yfinance"
+        assert _pr1b_rows(db).empty
+        assert _pr1b_scale_checks(db) == 0
+        assert "DB path failed" not in caplog.text
+
+    @pytest.mark.parametrize("skip", ["no_data", "value_refused"])
+    def test_fmp_has_nothing_for_the_symbol_so_the_fallback_is_stored(self, tmp_path, monkeypatch, skip):
+        db = str(tmp_path / "bars.db")
+        store = HistoricalStore(db_path=db)
+        out = _pr1b_get(
+            store, monkeypatch,
+            _PR1BVendor("2026-11-19", exc=_pr1b_fmp_error(skip)),
+            _PR1BVendor("2026-11-19"),
+        )
+        assert out.attrs.get(hs.PRIMARY_SKIP_ATTR) is None  # served from the DB
+        rows = _pr1b_rows(db)
+        assert not rows.empty and set(rows["source"]) == {"yfinance"}
+        assert rows["date"].iloc[-1] == "2026-11-19"
+        assert _pr1b_scale_checks(db) == 1  # a cold start: one fetch, one scale
+
+    def test_malformed_fmp_payload_is_never_treated_as_no_data(self, tmp_path, monkeypatch):
+        db = str(tmp_path / "bars.db")
+        store = HistoricalStore(db_path=db)
+        out = _pr1b_get(
+            store, monkeypatch,
+            _PR1BVendor("2026-11-19", exc=_pr1b_fmp_error("malformed")),
+            _PR1BVendor("2026-11-19"),
+        )
+        assert out.attrs[hs.PRIMARY_SKIP_ATTR] == "error"
+        assert _pr1b_rows(db).empty
+
+    def test_cache_keeps_an_outage_to_one_fetch_per_symbol_per_55_minutes(self, pr1b_seeded, monkeypatch):
+        db, store = pr1b_seeded
+        fmp = _PR1BVendor("2026-11-19", exc=_pr1b_fmp_error("outage"))
+        yf = _PR1BVendor("2026-11-19", scale=0.97)
+
+        first = _pr1b_get(store, monkeypatch, fmp, yf, hour=17, minute=0)
+        fmp_calls, yf_calls = len(fmp.calls), len(yf.calls)
+        assert yf_calls == 2  # the store's small top-up, then the whole window
+        first.iloc[0, 0] = -1.0  # a caller mutating its frame must not reach the cache
+        first.attrs["source"] = "mutated"
+
+        for minute in (1, 30, 54):  # e.g. the execution step, a Pilots read
+            again = _pr1b_get(store, monkeypatch, fmp, yf, hour=17, minute=minute)
+            assert (len(fmp.calls), len(yf.calls)) == (fmp_calls, yf_calls)
+            assert again.attrs["source"] == "yfinance"
+            assert again.iloc[0, 0] > 0
+            assert again.index[-1] == pd.Timestamp("2026-11-19")
+
+        # 56 minutes after it was cached: the next cycle asks FMP again.
+        _pr1b_get(store, monkeypatch, fmp, yf, hour=17, minute=56)
+        assert len(fmp.calls) > fmp_calls and len(yf.calls) > yf_calls
+        assert set(_pr1b_rows(db)["source"]) == {"fmp"}
+
+    def test_cache_is_one_entry_per_symbol_serving_narrower_windows(self, pr1b_seeded, monkeypatch):
+        """FMP PR 4: one entry per symbol (was one per (symbol, lookback)). The
+        frame kept for the wide window serves a narrower window, trimmed to it;
+        a frame kept for a narrow window never serves a wider one."""
+        db, store = pr1b_seeded
+        fmp = _PR1BVendor("2026-11-19", exc=_pr1b_fmp_error("outage"))
+        yf = _PR1BVendor("2026-11-19", scale=0.97)
+        _pr1b_get(store, monkeypatch, fmp, yf)
+        wide = hs._fallback_frame_cache_get(_PR1B_SYM, _WIDE_LOOKBACK_DAYS)
+        narrow = hs._fallback_frame_cache_get(_PR1B_SYM, 504)
+        assert wide is not None and narrow is not None
+        assert narrow.index[0] >= pd.Timestamp(hs._bars_lookback_cutoff(504))
+        assert narrow.index[-1] == wide.index[-1]
+        hs._fallback_frame_cache_put("ZZZ", 10, _make_ohlcv(3))
+        assert hs._fallback_frame_cache_get("ZZZ", 20) is None
+
+    def test_cache_entry_from_a_later_clock_is_not_served(self, monkeypatch):
+        """An entry stamped after "now" (the clock moved back) is a miss."""
+        monkeypatch.setattr(hs, "_now_et", lambda: _et("2026-11-19", 18))
+        hs._fallback_frame_cache_put("ZZZ", 10, _make_ohlcv(3))
+        monkeypatch.setattr(hs, "_now_et", lambda: _et("2026-11-19", 17))
+        assert hs._fallback_frame_cache_get("ZZZ", 10) is None
+
+    def test_stored_fallback_tail_beyond_tolerance_is_replaced_by_one_fmp_rebackfill(
+        self, pr1b_seeded, monkeypatch, caplog,
+    ):
+        """Rows a fallback stored before this rule (labelled yfinance, 3% off
+        FMP's scale) are repaired by the unchanged drift check: the first FMP
+        top-up sees the gap whatever the label and replaces the whole span
+        with ONE FMP fetch."""
+        import logging
+
+        db, store = pr1b_seeded
+        monkeypatch.setattr(hs, "_now_et", lambda: _et("2026-11-18", 17, 30))
+        legacy = _PR1BVendor("2026-11-18", scale=0.97).frame(3)  # no attrs: the old write path
+        store._upsert_bars(_PR1B_SYM, legacy, source="yfinance")
+        assert "yfinance" in set(_pr1b_rows(db)["source"])
+
+        fmp = _PR1BVendor("2026-11-19")
+        yf = _PR1BVendor("2026-11-19", scale=0.97)
+        with caplog.at_level(logging.WARNING, logger="data.historical_store"):
+            out = _pr1b_get(store, monkeypatch, fmp, yf)
+
+        rows = _pr1b_rows(db)
+        assert set(rows["source"]) == {"fmp"}
+        assert len(fmp.calls) == 2  # the top-up, then one whole-span re-backfill
+        assert fmp.calls[1] > fmp.calls[0]
+        assert yf.calls == []
+        expected = fmp.frame(fmp.calls[1])
+        stored = rows.set_index("date")["close"]
+        for day in ("2026-11-16", "2026-11-17", "2026-11-18"):
+            assert stored[day] == pytest.approx(float(expected.loc[day, "Close"]))
+        assert out.index[-1] == pd.Timestamp("2026-11-19")
+        assert hs.STALE_BARS_ATTR not in out.attrs
+        assert "re-backfilled" in caplog.text
+
+    @pytest.mark.parametrize("yf_fails", [False, True], ids=["served-by-yfinance", "yfinance-fails"])
+    def test_failed_or_fallback_rebackfill_keeps_rows_and_serves_stale(
+        self, pr1b_seeded, monkeypatch, yf_fails,
+    ):
+        from data.market_data import MarketDataError
+
+        db, store = pr1b_seeded
+        monkeypatch.setattr(hs, "_now_et", lambda: _et("2026-11-18", 17, 30))
+        store._upsert_bars(_PR1B_SYM, _PR1BVendor("2026-11-18", scale=0.97).frame(3), source="yfinance")
+        before = _pr1b_rows(db)
+        checks = _pr1b_scale_checks(db)
+
+        # FMP answers the top-up (drift found), then fails the re-backfill.
+        fmp = _PR1BVendor("2026-11-19", exc=_pr1b_fmp_error("outage"), raise_on={2})
+        yf = _PR1BVendor("2026-11-19", scale=0.97, exc=MarketDataError("down") if yf_fails else None)
+        out = _pr1b_get(store, monkeypatch, fmp, yf)
+
+        assert len(fmp.calls) == 2
+        assert len(yf.calls) == 1  # the re-backfill's fallback was tried
+        pd.testing.assert_frame_equal(_pr1b_rows(db), before)
+        assert _pr1b_scale_checks(db) == checks
+        assert out.index[-1] == pd.Timestamp("2026-11-18")
+        assert out.attrs[hs.STALE_BARS_ATTR] == "2026-11-18"
+
+
+class TestWriteGateRefusesNonPrimaryFrames:
+    @staticmethod
+    def _frame(source: str, skip=None, primary="fmp") -> pd.DataFrame:
+        df = _make_ohlcv(5)
+        df.attrs["source"] = source
+        if primary is not None:
+            df.attrs[hs.BARS_PRIMARY_ATTR] = primary
+        if skip is not None:
+            df.attrs[hs.PRIMARY_SKIP_ATTR] = skip
+        return df
+
+    @pytest.mark.parametrize("skip", ["outage", "error", "frozen", None, "made_up"])
+    @pytest.mark.parametrize("writer", ["_upsert_bars", "_replace_all_bars"])
+    def test_non_primary_frame_is_refused(self, tmp_path, writer, skip):
+        store = HistoricalStore(db_path=str(tmp_path / "bars.db"))
+        with pytest.raises(ValueError, match="non-primary"):
+            getattr(store, writer)("AAPL", self._frame("yfinance", skip), source="yfinance")
+        assert store.latest_bar_date("AAPL") is None
+
+    @pytest.mark.parametrize(
+        "frame_kwargs",
+        [
+            dict(source="yfinance", skip="no_data"),
+            dict(source="yfinance", skip="value_refused"),
+            dict(source="fmp"),
+            dict(source="yfinance", primary=None),  # a bare provider is its own primary
+        ],
+    )
+    def test_storable_frames_are_written(self, tmp_path, frame_kwargs):
+        store = HistoricalStore(db_path=str(tmp_path / "bars.db"))
+        store._upsert_bars("AAPL", self._frame(**frame_kwargs), source=frame_kwargs["source"])
+        assert store.latest_bar_date("AAPL") is not None
+
+    def test_live_fetch_keeps_the_primary_and_skip_stamps(self, tmp_path):
+        store = HistoricalStore(db_path=str(tmp_path / "bars.db"))
+        raw = self._frame("yfinance", "outage")
+        raw.columns = [c.lower() for c in raw.columns]
+        out = store._live_fetch("AAPL", 5, _make_provider(raw))
+        assert list(out.columns) == ["Open", "High", "Low", "Close", "Volume"]
+        assert out.attrs[hs.BARS_PRIMARY_ATTR] == "fmp"
+        assert out.attrs[hs.PRIMARY_SKIP_ATTR] == "outage"
+        assert hs._is_unstorable_fallback(out)

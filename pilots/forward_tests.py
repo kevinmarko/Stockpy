@@ -50,10 +50,19 @@ def _read_targets(output_dir: Path) -> Optional[Dict[str, Any]]:
         return None
 
 
-def forward_test_rows(*, output_dir: Optional[Path] = None, store: Any = None) -> Dict[str, Any]:
+def forward_test_rows(*, output_dir: Optional[Path] = None, store: Any = None,
+                      sleeves_store: Any = None) -> Dict[str, Any]:
     """``{"enabled", "sleeve_cash", "targets_available", "generated_at",
     "session_date", "ran", "reason", "skipped_risk_checks", "ledger_error",
-    "sleeves": [...]}``."""
+    "ledgers", "sleeves": [...]}``.
+
+    From the paper-sleeves switch the forward tests trade the paper-sleeves
+    ledger (``execution/paper_sleeves_ledger.py``); their earlier trades stay
+    on the main account. Positions, closed trades, realized P&L and income
+    are the sum over both ledgers (``ledgers`` lists the ledgers read; each
+    row's ``held_qty_by_ledger`` splits the holding). ``store`` is the main
+    store, ``sleeves_store`` the sleeves one (tests); a ``store`` on any other
+    database than the main paper ledger is read alone."""
     from execution.forward_test_ids import FORWARD_TEST_LABELS, all_sleeves
     from settings import settings
 
@@ -68,21 +77,48 @@ def forward_test_rows(*, output_dir: Optional[Path] = None, store: Any = None) -
     ledger_error: Optional[str] = None
     positions: Dict[str, List[Dict[str, Any]]] = {}
     stats: Dict[str, Dict[str, Any]] = {}
+    stores: List[Any] = []
     try:
         if store is None:
             from data.paper_account_store import PaperAccountStore
 
             store = PaperAccountStore(readonly=True)
-        positions = store.open_positions_by_strategy(ids)
-        stats = store.closed_trade_stats_by_strategy(ids)
-        # closed_trades / wins per position round trip (a sleeve's trims merge
-        # into one trade, as paper_outcomes and the freeze count do); realized
-        # P&L and the last exit stay the per-row SQL figures (sums are the same).
-        rt = getattr(store, "closed_round_trip_stats_by_strategy", None)
-        if callable(rt):
-            for sid, counts in (rt(ids) or {}).items():
-                if sid in stats:
-                    stats[sid] = {**stats[sid], "n": counts["n"], "wins": counts["wins"]}
+        stores = [("main", store)]
+        if sleeves_store is None:
+            from execution.paper_sleeves_ledger import is_main_store, sleeves_reader_store
+
+            # Only the main paper ledger pools the production sleeves ledger; a
+            # store on another database is read alone (batch review 15, br017).
+            if is_main_store(store):
+                sleeves_store = sleeves_reader_store(main_engine=getattr(store, "engine", None))
+        if sleeves_store is not None:
+            stores.append(("sleeves", sleeves_store))
+        for lg, st in stores:
+            for sid, lst in (st.open_positions_by_strategy(ids) or {}).items():
+                positions.setdefault(sid, []).extend(dict(p, ledger=lg) for p in lst or [])
+            got = dict(st.closed_trade_stats_by_strategy(ids) or {})
+            # closed_trades / wins per position round trip (a sleeve's trims merge
+            # into one trade, as paper_outcomes and the freeze count do); realized
+            # P&L and the last exit stay the per-row SQL figures (sums are the same).
+            rt = getattr(st, "closed_round_trip_stats_by_strategy", None)
+            if callable(rt):
+                for sid, counts in (rt(ids) or {}).items():
+                    if sid in got:
+                        got[sid] = {**got[sid], "n": counts["n"], "wins": counts["wins"]}
+            for sid, g in got.items():
+                prev = stats.get(sid)
+                if prev is None:
+                    stats[sid] = dict(g)
+                    continue
+                stats[sid] = {
+                    **prev,
+                    "n": int(prev.get("n", 0) or 0) + int(g.get("n", 0) or 0),
+                    "wins": int(prev.get("wins", 0) or 0) + int(g.get("wins", 0) or 0),
+                    "realized_pnl": float(prev.get("realized_pnl", 0.0) or 0.0)
+                    + float(g.get("realized_pnl", 0.0) or 0.0),
+                    "last_exit_ts": max([x for x in (prev.get("last_exit_ts"), g.get("last_exit_ts"))
+                                         if x] or [None]),
+                }
     except Exception as exc:  # noqa: BLE001
         ledger_error = f"paper ledger unavailable: {type(exc).__name__}"
         logger.error("forward tests: %s", exc)
@@ -91,8 +127,12 @@ def forward_test_rows(*, output_dir: Optional[Path] = None, store: Any = None) -
     income: Optional[Dict[str, float]] = None
     if not ledger_error:
         try:
-            fn = getattr(store, "corporate_action_income_by_strategy", None)
-            income = dict(fn(ids) or {}) if callable(fn) else {}
+            inc: Dict[str, float] = {}
+            for _lg, st in stores:
+                fn = getattr(st, "corporate_action_income_by_strategy", None)
+                for sid, v in (dict(fn(ids) or {}) if callable(fn) else {}).items():
+                    inc[sid] = inc.get(sid, 0.0) + float(v or 0.0)
+            income = inc
         except Exception as exc:  # noqa: BLE001
             logger.warning("forward tests: dividend income unreadable (%s)", exc)
 
@@ -110,7 +150,10 @@ def forward_test_rows(*, output_dir: Optional[Path] = None, store: Any = None) -
         t = by_sid.get(sid) or {}
         pos = [p for p in positions.get(sid, []) if p.get("symbol") == "SPY"]
         st = stats.get(sid)
-        held = None if ledger_error else (pos[0]["qty"] if pos else 0.0)
+        held = None if ledger_error else (sum(float(p["qty"] or 0.0) for p in pos) if pos else 0.0)
+        by_ledger = None if ledger_error else {lg: sum(float(p["qty"] or 0.0) for p in pos
+                                                       if p.get("ledger") == lg)
+                                               for lg, _st in stores}
         rows.append({
             "strategy_id": sid,
             "strategy": key,
@@ -118,7 +161,8 @@ def forward_test_rows(*, output_dir: Optional[Path] = None, store: Any = None) -
             "pilot_id": label if label in pilot_labels else None,
             "symbol": "SPY",
             "held_qty": held,
-            "avg_entry_price": _num(pos[0]["avg_entry_price"]) if pos else None,
+            "held_qty_by_ledger": by_ledger,
+            "avg_entry_price": _num(pos[0]["avg_entry_price"]) if len(pos) == 1 else None,
             "closed_trades": None if ledger_error else int((st or {}).get("n", 0)),
             "wins": None if ledger_error else int((st or {}).get("wins", 0)),
             "realized_pnl": None if ledger_error else _num((st or {}).get("realized_pnl", 0.0)),
@@ -147,5 +191,6 @@ def forward_test_rows(*, output_dir: Optional[Path] = None, store: Any = None) -
             if targets is not None else None
         ),
         "ledger_error": ledger_error,
+        "ledgers": None if ledger_error else [lg for lg, _st in stores],
         "sleeves": rows,
     }

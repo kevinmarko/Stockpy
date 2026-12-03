@@ -328,7 +328,9 @@ def client(monkeypatch):
 
 
 _PORTFOLIO_KEYS = {"generated_at", "error", "account", "unrealized_pl", "unpriced_positions", "positions",
-                   "owners", "contributors", "detractors", "concentration", "realized", "track_record"}
+                   "owners", "contributors", "detractors", "concentration", "realized", "track_record",
+                   # Per-ledger totals (main + paper-sleeves ledger), the paper-sleeves switch's PR 2.
+                   "ledgers"}
 _DETAIL_KEYS = {"generated_at", "symbol", "error", "legs", "net_qty", "net_value", "sector", "sector_reason",
                 "price_history", "price_history_reason", "orders", "closed_trades"}
 

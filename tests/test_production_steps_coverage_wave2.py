@@ -2509,8 +2509,8 @@ class TestFmpEconCalendar:
         monkeypatch.setattr(settings_mod.settings, "FMP_ECON_CALENDAR_ENABLED", True)
         seen = {}
 
-        def fake(from_date, to_date):
-            seen.update(frm=from_date, to=to_date)
+        def fake(from_date, to_date, country=None):
+            seen.update(frm=from_date, to=to_date, country=country)
             if isinstance(events, Exception):
                 raise events
             return events

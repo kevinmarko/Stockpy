@@ -22,7 +22,7 @@
 | sw206 | done | `tests/test_watchlist_writer.py` (3 new), `tests/test_pilots_api.py::...::test_watch_works_while_watchlist_setting_is_set` | yes |
 | sw226 | done | `tests/test_gravity_alerting_audit_no_push.py` | yes |
 
-- [x] Docs: known_issues write-up + README row, architecture docs, RUNBOOK §3.32
+- [x] Docs: known_issues write-up + README row, architecture docs, RUNBOOK §3.38
 - [x] Webapp: types + mock parity, typecheck, vitest
 - [x] Gate: targeted tests, offline suite, `make local-ci ARGS="--profile quick"` (results in the PR)
 - [x] Draft PR (not merged)

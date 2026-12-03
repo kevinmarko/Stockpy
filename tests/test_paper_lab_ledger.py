@@ -581,3 +581,15 @@ class TestFractionalFills:
         assert small["total_bps"] == pytest.approx(large["total_bps"])
         sell_small = cm.calculate_cost("sell", 0.025, 400.0, market_cap=3e12)
         assert sell_small["sec_fee"] + sell_small["taf"] < 0.01  # no penny minimum (the gap above)
+
+
+@pytest.mark.parametrize("now, started", [
+    (datetime(2026, 12, 1, 0, 30, tzinfo=timezone.utc), False),   # 2026-11-30 19:30 ET: the UTC date is already 12-01
+    (datetime(2026, 12, 1, 4, 59, tzinfo=timezone.utc), False),   # 23:59 ET
+    (datetime(2026, 12, 1, 5, 0, tzinfo=timezone.utc), True),     # 00:00 ET on the start date
+])
+def test_lab_status_started_compares_the_et_date(monkeypatch, now, started):
+    """lr034 (review 2026-11-30): the start date is an ET session date. Comparing
+    the UTC date said "started" from 19:00 ET the evening before."""
+    monkeypatch.setattr(settings, "PAPER_LAB_START_DATE", "2026-12-01")
+    assert paper_lab_ledger.lab_status(now)["started"] is started

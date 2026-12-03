@@ -290,3 +290,9 @@ signal close.
      and this file otherwise, with the same checks (same start and end, or unavailable).
   3. L9's own benchmark read is frozen once every group that can be read (L1, L3, L5, L6
      today) has been.
+
+- 2026-12-01 (the FMP bar store, PR 2b; nothing above is edited by this note): the bars cache named
+  above, `lab_caches/lab_2005_bars.pkl`, is **not** imported into the new store
+  (`data/eod_bar_store.py`): its last bar is mid-session. The store is seeded from the scheduler's
+  `from2005_bars_2026-11-27.pkl` instead, and later runs read the store (`docs/experiments/lab_README.md`,
+  2026-12-01). The frozen coverage and read above are unchanged and are not re-run.

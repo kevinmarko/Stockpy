@@ -361,6 +361,48 @@ describe("PaperBroker", () => {
     expect(api.getCorporateActions).toHaveBeenCalledTimes(1);
   });
 
+  // batch review 15 br015: the paper-sleeves ledger is a separate, read-only account.
+  it("auto-selects a MAIN-ledger symbol, never a sleeves-only one (whose Buy/Sell would trade main)", async () => {
+    vi.mocked(api.getPaperBrokerAccount).mockResolvedValue({ equity: 105000, cash: 50000, buying_power: 100000 });
+    vi.mocked(api.getPaperBrokerOrders).mockResolvedValue([]);
+    const main = { ...AAPL_PORTFOLIO.positions[0], symbol: "GOOG", strategy_id: "Manual Trade", owner_kind: "manual" as const,
+                   owner_label: "Manual Trade", counts_toward_track_record: false, market_value: 100, ledger: "main" as const };
+    // Bigger and priced: the old default (largest priced leg) picked it.
+    const sleeves = { ...main, symbol: "AVGO", strategy_id: "module/multifactor", owner_kind: "module" as const,
+                      owner_label: "multifactor", market_value: 99999, ledger: "sleeves" as const };
+    vi.mocked(api.getPaperPortfolio).mockResolvedValue({ ...AAPL_PORTFOLIO, positions: [main, sleeves] });
+    render(
+      <MemoryRouter>
+        <PaperBroker />
+      </MemoryRouter>
+    );
+    await waitFor(() => expect(api.getPaperPositionDetail).toHaveBeenCalledWith("GOOG"));
+    expect(api.getPaperPositionDetail).not.toHaveBeenCalledWith("AVGO");
+    // The workbench names the sleeves leg it leaves out, and its link opens the Sleeves ledger tab.
+    const note = await screen.findByTestId("sleeves-ledger-notice");
+    vi.mocked(api.getPaperBrokerPositions).mockResolvedValue([]);
+    vi.mocked(api.getPaperBrokerClosedTrades).mockResolvedValue([]);
+    fireEvent.click(within(note).getByRole("button", { name: "Sleeves ledger" }));
+    expect(await screen.findByTestId("paper-view-sleeves")).toHaveAttribute("aria-selected", "true");
+  });
+
+  it("the Sleeves ledger tab reads ?ledger=sleeves only and hides the MAIN account's strip and Reset", async () => {
+    vi.mocked(api.getPaperBrokerAccount).mockImplementation((l) => mockApi.getPaperBrokerAccount(l));
+    vi.mocked(api.getPaperBrokerPositions).mockImplementation((l) => mockApi.getPaperBrokerPositions(l));
+    vi.mocked(api.getPaperBrokerOrders).mockImplementation((n, l) => mockApi.getPaperBrokerOrders(n, l));
+    vi.mocked(api.getPaperBrokerClosedTrades).mockImplementation((n, sym, l) => mockApi.getPaperBrokerClosedTrades(n, sym, l));
+    render(
+      <MemoryRouter initialEntries={["/paper-broker?view=sleeves"]}>
+        <PaperBroker />
+      </MemoryRouter>
+    );
+    expect(await screen.findByTestId("paper-sleeves-panel")).toBeInTheDocument();
+    expect(await screen.findByTestId("paper-sleeves-positions")).toBeInTheDocument();
+    expect(api.getPaperBrokerPositions).toHaveBeenCalledWith("sleeves");
+    expect(screen.queryByTestId("paper-account-strip")).toBeNull();
+    expect(screen.queryByRole("button", { name: /Reset Paper Account/i })).toBeNull();
+  });
+
   it("the Corporate actions tab does not fetch until it is opened", async () => {
     vi.mocked(api.getPaperBrokerAccount).mockResolvedValue({ equity: 100000, cash: 100000, buying_power: 100000 });
     vi.mocked(api.getPaperBrokerOrders).mockResolvedValue([]);

@@ -691,3 +691,102 @@ def test_get_live_positions_unknown_account_totals_are_null_not_a_crash():
         assert data["status"] == "success"
         assert data["total_equity"] is None
         assert data["buying_power"] is None
+
+
+# ---------------------------------------------------------------------------
+# Unpriced paper marks (execution/unpriced_marks.py, 2026-11-30): the
+# start-of-day equity is recorded from a book with a small unpriced holding.
+# ---------------------------------------------------------------------------
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("unpriced_value,recorded", [(300.0, True), (60_000.0, False)])
+async def test_confirm_live_trade_start_of_day_with_an_unpriced_holding(
+        tmp_path, monkeypatch, unpriced_value, recorded):
+    from execution import start_of_day_equity as sod
+
+    monkeypatch.setattr(settings, "OUTPUT_DIR", tmp_path, raising=False)
+    monkeypatch.setattr(settings, "RISK_GATE_MAX_UNPRICED_EQUITY_FRACTION", 0.005, raising=False)
+    store = _store()
+    token = store.create_proposal(symbol="MSFT", side="buy", qty=1.0, order_type="market")
+    store.approve_proposal(token)
+
+    held = PositionSnapshot(symbol="FUNR", qty=unpriced_value / 10.0, avg_entry_price=10.0,
+                            market_value=unpriced_value, unrealized_pl=0.0,
+                            strategy_id="main_pipeline", mark_is_estimated=True)
+    mock_broker = AsyncMock()
+    mock_broker.get_open_positions.return_value = [held]
+    mock_broker.get_account.return_value = AccountSnapshot(
+        equity=1_000_000.0, cash=1_000_000.0 - unpriced_value, buying_power=1_000_000.0,
+        mark_is_estimated=True, unpriced_value=unpriced_value, unpriced_symbols=("FUNR",))
+    mock_om = AsyncMock()
+    mock_om.submit_order_with_idempotency.return_value = OrderResult(
+        client_order_id="c", status=OrderStatus.ACCEPTED, broker_order_id="b")
+    mock_quote = MagicMock()
+    mock_quote.price = 150.0
+    with patch("broker_live_execution_mcp.OrderManager", return_value=mock_om), \
+         patch("broker_live_execution_mcp._get_broker", return_value=mock_broker), \
+         patch("data.market_data.get_provider") as mock_get_provider:
+        mock_get_provider.return_value.get_latest_quote.return_value = mock_quote
+        await confirm_live_trade(token)
+
+    _, kwargs = mock_om.submit_order_with_idempotency.await_args
+    sod_value = kwargs["risk_context"].start_of_day_equity
+    path = tmp_path / sod.FILENAME
+    if recorded:
+        assert sod_value == pytest.approx(1_000_000.0)
+        assert json.loads(path.read_text())["unpriced_symbols"] == ["FUNR"]
+    else:
+        assert sod_value is None and not path.exists()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("status", [OrderStatus.REJECTED, OrderStatus.CANCELED])
+async def test_confirm_live_trade_non_accepted_status_marks_failed_not_executed(status):
+    """sw224 (docs/known_issues/sweep_safety_gate_fixes_2026_11.md): only
+    PENDING / ACCEPTED / PARTIALLY_FILLED / FILLED count as success. A
+    REJECTED or CANCELED result used to fall through to mark_executed and a
+    "success" reply."""
+    store = _store()
+    token = store.create_proposal(symbol="MSFT", side="buy", qty=5.0, order_type="market")
+    store.approve_proposal(token)
+
+    mock_om = AsyncMock()
+    mock_om.submit_order_with_idempotency.return_value = OrderResult(
+        client_order_id="client-123",
+        broker_order_id="broker-123",
+        status=status,
+        error_message=None,
+    )
+
+    with patch("broker_live_execution_mcp.OrderManager", return_value=mock_om), \
+         patch("broker_live_execution_mcp._get_broker", return_value=AsyncMock()):
+        data = json.loads(await confirm_live_trade(token))
+
+    assert data["status"] == "error"
+    assert data["order_status"] == status.value
+    assert status.value in data["message"]
+    row = store.get_by_token(token)
+    assert row.status == "failed"
+    assert row.status != "executed"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "status",
+    [OrderStatus.PENDING, OrderStatus.ACCEPTED, OrderStatus.PARTIALLY_FILLED, OrderStatus.FILLED],
+)
+async def test_confirm_live_trade_accepted_statuses_mark_executed(status):
+    store = _store()
+    token = store.create_proposal(symbol="MSFT", side="buy", qty=5.0, order_type="market")
+    store.approve_proposal(token)
+
+    mock_om = AsyncMock()
+    mock_om.submit_order_with_idempotency.return_value = OrderResult(
+        client_order_id="client-123", broker_order_id="broker-9", status=status,
+    )
+    with patch("broker_live_execution_mcp.OrderManager", return_value=mock_om), \
+         patch("broker_live_execution_mcp._get_broker", return_value=AsyncMock()):
+        data = json.loads(await confirm_live_trade(token))
+
+    assert data["status"] == "success"
+    assert store.get_by_token(token).status == "executed"

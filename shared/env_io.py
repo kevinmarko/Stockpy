@@ -121,6 +121,7 @@ ALLOWED_KEYS: tuple[str, ...] = (
     # Risk gate
     "MAX_CORRELATION",
     "DAILY_LOSS_LIMIT_PCT",
+    "RISK_GATE_MAX_UNPRICED_EQUITY_FRACTION",  # float — unpriced paper marks written to $0 up to this share of equity (2026-11-30)
     "MAX_ORDER_RATE_PER_MIN",
     "EXECUTION_PRIORITY_QUEUE_ENABLED",
     "EXECUTION_QUEUE_LEAK_RATE_PER_SEC",
@@ -419,6 +420,12 @@ ALLOWED_KEYS: tuple[str, ...] = (
     "FMP_RETRY_BACKOFF_SECONDS",          # float — exponential-backoff base
     "FMP_COOLDOWN_THRESHOLD",             # int  — consecutive failures that open the breaker
     "FMP_COOLDOWN_SECONDS",               # float — how long the breaker stays open
+    "FMP_USAGE_METER_ENABLED",            # bool — byte ledger + bulk admission + EOD runaway cap
+    "FMP_PLAN_30D_LIMIT_MB",              # int  — BASE plan 30-day data limit (MB)
+    "FMP_PLAN_BOOST_MB",                  # int  — temporary boost MB (0 = none)
+    "FMP_PLAN_BOOST_UNTIL",               # str  — ISO datetime the boost ends (naive = US/Eastern)
+    "FMP_BULK_DAILY_BUDGET_MB",           # int  — bulk-job MB per noon-to-noon ET day
+    "FMP_BULK_WEEKLY_BUDGET_MB",          # int  — bulk-job MB per trailing 7 days
     "FMP_QUOTES_ENABLED",                 # bool — also needs MARKET_DATA_PROVIDER=fmp
     "FMP_BARS_ENABLED",                   # bool — also needs MARKET_DATA_PROVIDER=fmp
     "FMP_FUNDAMENTALS_ENABLED",           # bool — also needs FUNDAMENTALS_SOURCE=fmp
@@ -436,14 +443,22 @@ ALLOWED_KEYS: tuple[str, ...] = (
     "FMP_FALLBACK_ENABLED",               # bool — fall through to yfinance/Yahoo
     "FMP_QUOTES_REALTIME",                # bool — label FMP quotes real-time (unverified on Starter)
     "FMP_BARS_ADJUSTMENT",                # str  — EOD variant; 'dividend-adjusted' matches yfinance
+    "EOD_BAR_STORE_ENABLED",              # bool — studies read FMP bar history via data/eod_bar_store.py; false stops the lab
     "FMP_ANALYST_REFRESH_HOURS",          # int  — analyst cadence gate
-    "FMP_EARNINGS_REFRESH_HOURS",         # int  — earnings cadence gate
+    "FMP_EARNINGS_REFRESH_HOURS",         # int  — earnings cadence gate (near a stored event)
+    "FMP_EARNINGS_NEAR_EVENT_DAYS",       # int  — days either side of an event that use the near cadence
+    "FMP_EARNINGS_STALE_HOURS",           # int  — earnings cadence away from an event (<= 48)
+    "FMP_EARNINGS_FETCH_LIMIT",           # int  — rows per /earnings call, newest first (0 = full history)
+    "FMP_DIVIDENDS_RECENT_LIMIT_ENABLED", # bool — /dividends limit=N for corporate actions + catalyst calendar
     "FMP_INSIDER_REFRESH_DAYS",           # int  — insider cadence gate
     "FMP_INSIDER_MIN_LAG_DAYS",           # int  — quarter-close lag before an aggregate is read
     "FMP_ECON_INDICATORS",                # str  — comma-separated series names (not JSON)
     "FMP_NEWS_PAGE_LIMIT",                # int  — articles per /news/stock page
     "FMP_NEWS_MAX_PAGES",                 # int  — pagination ceiling per symbol per call
-    "NEWS_HEADLINE_FULL_REFRESH_SECONDS", # float — incremental FMP headline cache full-refresh period
+    "FMP_NEWS_INCREMENTAL_PAGE_LIMIT",    # int  — articles per page for the news store's newest-gap fetch
+    "FMP_NEWS_BATCH_SYMBOLS",             # int  — symbols per merged news stream request (<= 1 disables batching)
+    "FMP_NEWS_BATCH_PAGE_LIMIT",          # int  — articles per page of the merged batch stream
+    "NEWS_HEADLINE_FULL_REFRESH_SECONDS", # float — FMP news store safety re-walk period
     "FMP_MAX_SECONDS_PER_CYCLE",          # float — per-cycle wall-clock budget
     # Jules coding-agent API (data/jules_client.py). The credential itself
     # (JULES_API_KEY) is in SECRET_KEYS — CONSTRAINT #3, never GUI-writable.
@@ -473,6 +488,13 @@ ALLOWED_KEYS: tuple[str, ...] = (
     "BROKERAGE_CONNECT_ENABLED",
     # Concurrency limits
     "ADVISORY_MAX_CONCURRENCY",
+    # Spread-out downloads (#1613) and advisory live quotes (#1615/#1620):
+    # non-secret download-volume tunables, classified 2026-12-02 after the
+    # nightly's test_every_settings_field_is_classified caught them.
+    "ADVISORY_LIVE_QUOTE_CANDIDATES_ONLY",  # bool — live /quote only for buy-side/held candidates
+    "BARS_INTRADAY_REFRESH_MINUTES",        # float — min minutes between refetches of today's in-progress bar
+    "YAHOO_RSS_MIN_REFETCH_HOURS",          # float — per-symbol Yahoo RSS refetch interval
+    "YAHOO_RSS_MAX_SYMBOLS_PER_CYCLE",      # int — Yahoo RSS symbols fetched per cycle
     "FORECAST_MAX_CONCURRENCY",
     "DATA_FETCH_MAX_CONCURRENCY",
     # Per-sub-fetch timeout bounding fetch_all_data_async()'s three concurrent
@@ -608,6 +630,9 @@ ALLOWED_KEYS: tuple[str, ...] = (
     # after that merge (enforced by
     # tests/test_gui_env_io.py::test_every_settings_field_is_classified).
     "AGENTIC_MAX_CANDIDATES",
+    "DISCOVERY_AUTO_WATCH_ENABLED",  # bool: the daemon adds/trims watchlist.txt from the discovery scan
+    "DISCOVERY_AUTO_WATCH_MAX_ACTIVE",
+    "DISCOVERY_AUTO_WATCH_SELL_DAYS",
     "ALERT_CHANNELS",
     "ALERT_SMTP_PORT",
     "ALERT_EMAIL_SMTP_PORT",
@@ -620,6 +645,8 @@ ALLOWED_KEYS: tuple[str, ...] = (
     "FUNDAMENTALS_CACHE_TTL_SECONDS",
     "FUNDAMENTALS_NEG_CACHE_TTL_SECONDS",
     "FUNDAMENTALS_STATIC_TTL_SECONDS",
+    "FUNDAMENTALS_STALE_FALLBACK_MAX_DAYS",
+    "FMP_DIVIDENDS_STATIC_TTL_SECONDS",
     "HMM_N_STATES",
     "HMM_RETRAIN_FREQ_DAYS",
     "HMM_COVARIANCE_TYPE",
@@ -691,6 +718,11 @@ ALLOWED_KEYS: tuple[str, ...] = (
     "LAB_COVERAGE_COOLING_DAYS",  # int — lab scheduler's coverage-to-read wait (#1531; was unclassified)
     "LAB_SLEEVES_ENABLED",  # bool — LabSleeveStep places lab-ledger paper orders (C1 PR 3, 2026-11-27)
     "PAPER_LAB_MAX_ORDER_RATE_PER_MIN",  # int — the lab ledger's own order-rate limit (2026-11-27)
+    # Paper-sleeves ledger (execution/paper_sleeves_ledger.py, 2026-12-01) — paper only.
+    # PAPER_SLEEVES_DATABASE_URL is NOT here (a DSN, in SECRET_KEYS below), and
+    # neither is PAPER_SLEEVES_LEDGER_SWITCH_DATE (EXCLUDED_FROM_GUI + BOOTSTRAP_KEYS).
+    "PAPER_SLEEVES_LEDGER_ENABLED",
+    "PAPER_SLEEVES_STARTING_CASH",
     # Fields flagged by scripts/auditor/stockpy_codebase_auditor.py's
     # undeclared_env_var check (2026-08) — non-secret tunables.
     "WATCHLIST",                # comma-separated ticker list; see main._load_watchlist()
@@ -758,6 +790,8 @@ ALLOWED_KEYS: tuple[str, ...] = (
     "PAPER_FILL_MAX_QUOTE_AGE_SECONDS",
     "PAPER_FILL_STALE_QUOTE_FALLBACK_ENABLED",  # bool — opt-in yfinance fallback for a stale FMP paper-fill quote (2026-11-16)
     "PAPER_FILL_STALE_QUOTE_BOOK_FALLBACK_ENABLED",  # bool — price a stale-quote paper order at the cycle quote book's fresh bid/ask (2026-11-25)
+    "PAPER_FILL_FMP_OUTAGE_YAHOO_FALLBACK_ENABLED",  # bool — regular-hours paper fills at Yahoo's last trade while FMP is unavailable (2026-12-01)
+    "PAPER_FILL_FMP_OUTAGE_YAHOO_MAX_FETCHES_PER_CYCLE",  # int — cap on that fallback's Yahoo fetches per cycle (2026-12-01)
     "PAPER_EXT_MAX_SPREAD_BPS",  # float — extended-hours paper fills skip quotes wider than this (bps over the mid)
     "PAPER_EXT_LIMIT_BUFFER_BPS",  # float — extended-hours paper LIMIT price buffer beyond the ask/bid (bps)
     "PAPER_EXT_EXIT_LIMIT_BUFFER_BPS",  # float — wider extended-hours paper buffer below the bid for exits (bps)
@@ -809,6 +843,9 @@ SECRET_KEYS: tuple[str, ...] = (
     # The paper-lab ledger's own database (execution/paper_lab_ledger.py). Same
     # treatment as DATABASE_URL — may embed credentials, never GUI-writable.
     "PAPER_LAB_DATABASE_URL",
+    # The paper-sleeves ledger's own database (execution/paper_sleeves_ledger.py).
+    # Same treatment as DATABASE_URL.
+    "PAPER_SLEEVES_DATABASE_URL",
     "ALERT_WEBHOOK_URL",
     # Bearer token for the read-only State API (api/state_api.py). Treated like a
     # webhook/token secret — masked, never GUI-writable (CONSTRAINT #3).
@@ -947,6 +984,12 @@ EXCLUDED_FROM_GUI: frozenset[str] = frozenset(
         # Flags screen has no list/string kind to confirm them safely.
         "MODEL_TRADE_STRATEGIES",
         "KELLY_SAMPLE_START_DATE",
+        # --- Paper-sleeves ledger switch (2026-12-01) -------------------------
+        # Which paper ledger a sleeve ENTRY may trade on, per ET session
+        # (execution/paper_sleeves_ledger.py). Also BOOTSTRAP_KEYS: read at
+        # process start, set by hand in .env before a daemon restart; a GUI
+        # write mid-session would split one session's routing across ledgers.
+        "PAPER_SLEEVES_LEDGER_SWITCH_DATE",
     }
 )
 

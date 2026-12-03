@@ -92,8 +92,15 @@ def _is_this_file_path(node: ast.AST) -> bool:
     """``Path(__file__)`` or ``Path(__file__).resolve()``."""
     if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "resolve":
         node = node.func.value
-    return (isinstance(node, ast.Call) and getattr(node.func, "id", None) == "Path"
-            and any(isinstance(a, ast.Name) and a.id == "__file__" for a in node.args))
+    if not isinstance(node, ast.Call):
+        return False
+    # ``Path(...)`` or ``pathlib.Path(...)``: the attribute form slipped past this
+    # guard until 2026-12-02 (two scanners wrote ``pathlib.Path(__file__)`` and the
+    # nightly then walked the agent worktrees under .claude/worktrees).
+    func = node.func
+    is_path = (getattr(func, "id", None) == "Path"
+               or (isinstance(func, ast.Attribute) and func.attr == "Path"))
+    return is_path and any(isinstance(a, ast.Name) and a.id == "__file__" for a in node.args)
 
 
 def _is_repo_root_expr(node: ast.AST, aliases: set) -> bool:
@@ -146,8 +153,12 @@ def test_guard_detects_each_direct_walk_form():
         "e = list((REPO_ROOT / 'tests').rglob('*.py'))\n"                      # subdir: fine
         "f = list(Path('/tmp').rglob('*.py'))\n"                               # not the repo: fine
         "g = list(Path(__file__).resolve().parents[1].rglob('*.py'))\n"        # 11
+        "import pathlib\n"
+        "_REPO = pathlib.Path(__file__).resolve().parent.parent\n"
+        "h = list(_REPO.rglob('*.py'))\n"                                     # 14
+        "i = list(pathlib.Path(__file__).parents[1].rglob('*.py'))\n"         # 15
     )
-    assert _direct_repo_walks(src) == [4, 5, 7, 8, 11]
+    assert _direct_repo_walks(src) == [4, 5, 7, 8, 11, 14, 15]
 
 
 def test_no_test_walks_the_whole_repo_directly():

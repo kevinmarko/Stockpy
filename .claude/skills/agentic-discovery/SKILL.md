@@ -90,7 +90,7 @@ or has no parseable `generated_at`, so always write `generated_at`.
    to a deployed instance with its own `.env`/`watchlist.txt`/DB, not this
    repo's working directory.** Whatever it's pointed at, treat it as a
    possibly-remote system with its own state, distinct from local files you
-   edit directly — see step 7.5.
+   edit directly — see step 7.6.
 3. `<OUTPUT_DIR>/scan_configs.json` (read via `pilots.scan_config_store.ScanConfigStore`
    if you want to inspect it directly, or just read the file — schema is
    `{"version": 1, "scan_configs": [{"name", "filters", "enabled", ...}]}`).
@@ -187,30 +187,44 @@ or has no parseable `generated_at`, so always write `generated_at`.
       appending to `watchlist.txt` is always effective regardless of whether
       `WATCHLIST` is also set; there's no precedence conflict to check or ask
       the operator to resolve here.
-   2. Read `<WATCHLIST_DIR>/watchlist.txt` (create it if missing). Append the named
+   2. **Claim every named symbol** from the daemon's auto-watch
+      (`docs/RUNBOOK.md` §3.36), including ones already listed. An unclaimed name
+      the auto-watch added can still be removed automatically; a claimed one
+      never is. Run this from `<WATCHLIST_DIR>` (the daemon's checkout, so it
+      reaches the daemon's state file), with the operator's symbols in the list:
+      ```
+      cd <WATCHLIST_DIR> && .venv/bin/python3 -c "from pilots.discovery_watchlist_sync import default_state_path, release; print(default_state_path()); print(release(['YMM']))"
+      ```
+      It prints the state file used (it must sit in `<OUTPUT_DIR>`), then the
+      names it took over from the auto-watch (`[]` means none were managed). Run
+      it before editing the file, and **run the same command again after the edit
+      in 7.3**, in case a daemon cycle imported the name in between. If it logs
+      `could not release`, or the import fails, tell the operator the name is not
+      claimed yet.
+   3. Read `<WATCHLIST_DIR>/watchlist.txt` (create it if missing). Append the named
       ticker(s), one per line, uppercase, skipping any already present
       (case-insensitive match against existing non-comment lines) — never
       duplicate. Add a `# added via agentic-discovery on <UTC date>` comment
       above the new line(s) for auditability, matching the file's existing
       `#`-comment convention.
-   3. Report exactly which lines were added vs. already present. Note this
+   4. Report exactly which lines were added vs. already present. Note this
       takes effect on the *next* daemon cycle's universe build
       (`pipeline/advisory_inputs.py::build_universe_detailed()`, run by the
       daemon's data-fetch step — a manual `POST /run`, or the interval timer
       if `ORCHESTRATOR_INTERVAL_SECONDS` is set) — it's not retroactive and
       places no order on its own.
-   4. `DEFAULT_TICKERS` (`data/portfolio_sync.py`'s separate coverage-tracking
+   5. `DEFAULT_TICKERS` (`data/portfolio_sync.py`'s separate coverage-tracking
       universe, distinct from the advisory pipeline's `WATCHLIST`/
       `watchlist.txt`) is a DIFFERENT mechanism — don't conflate the two. See
-      7.5 for when to also update it; otherwise leave it untouched.
-   5. **Also sync the connected `investyo-platform` MCP's universe, by
+      7.6 for when to also update it; otherwise leave it untouched.
+   6. **Also sync the connected `investyo-platform` MCP's universe, by
       default — this is what closes the "two places to update" gap.** That
       MCP connection may be a separate, possibly-remote deployment with its
       own `.env` (see prerequisite 2) — editing local `watchlist.txt` alone
       does not reach it, and its own `get_universe_status` reports
       `DEFAULT_TICKERS`, not `watchlist.txt`. If `update_universe_tickers` is
       available, call it once per newly-tracked symbol (`action: "add"`) right
-      alongside the local watchlist.txt edit in 7.2 — don't make the operator
+      alongside the local watchlist.txt edit in 7.3 — don't make the operator
       ask for this separately each time. Tell them plainly that this updates a
       DIFFERENT field (the connected deployment's `DEFAULT_TICKERS`) than the
       local `watchlist.txt` edit, in case the two ever need to diverge (e.g.
@@ -229,10 +243,13 @@ or has no parseable `generated_at`, so always write `generated_at`.
   0.0, not a copied score from a similar symbol.
 - **Overwrite, don't merge, `<OUTPUT_DIR>/scan_candidates.json`.** Each run is a fresh
   snapshot; stale candidates from a prior run should not linger silently.
-- **Only add symbols to the tracked universe when the operator names them.**
-  A high score or `BUY` action is never sufficient justification on its own —
-  discovering and scoring a candidate is not the same as watching it. Step 7
-  only acts on symbols the operator explicitly named in this conversation.
+- **This skill adds symbols to the tracked universe only when the operator names
+  them.** A high score or `BUY` action is never sufficient justification on its
+  own, and step 7 only acts on symbols the operator explicitly named in this
+  conversation. Separately, the daemon's auto-watch
+  (`DISCOVERY_AUTO_WATCH_ENABLED`, `docs/RUNBOOK.md` §3.36) adds every candidate
+  of the file this skill writes to `watchlist.txt`; say so when you report, and
+  don't also append them yourself.
 - **Respect `AGENTIC_MAX_CANDIDATES`.** Don't write an unbounded candidate list.
 - **Don't confuse this skill with `skills/discovery_skill.py`.** That Python
   module (its `run_scan` is not the Robinhood scanner) only re-ranks symbols

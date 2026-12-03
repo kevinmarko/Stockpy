@@ -126,6 +126,11 @@ LOG_RULES: Tuple[LogRule, ...] = (
     _r("fmp", "http_retry", r"FMP HTTP (?P<key>\d{3}) on '"),
     _r("fmp", "http_404", r"FMP returned HTTP 404 for '(?P<key>[^']+)'"),
     _r("fmp", "billing_402", r"HTTP 402 \(not a plan restriction\)"),
+    # data/fmp_usage.py: the EOD runaway cap (once per process per ET day) and
+    # a bulk job's refusal or partial admission.
+    _r("fmp", "eod_runaway_cap", r"FMP EOD runaway cap: '(?P<key>[^']+)'", "data.fmp_usage"),
+    _r("fmp", "bulk_job_refused", r"FMP job '(?P<key>[^']+)'.*(?:Refused|Partial):", "data.fmp_usage"),
+    _r("fmp", "http_400", r"FMP returned HTTP 400 \(bad request\) for '(?P<key>[^']+)'"),
     # execution/fmp_paper_broker.py: a fill refused on a stale or undated FMP
     # quote ("rejecting X: quote is Ns old (max Ms)" / "quote has no timestamp"),
     # and a fill priced off yfinance because FMP's quote was stale
@@ -669,6 +674,14 @@ def build_report(*, output_dir: Path, log_dir: Optional[Path], now: Optional[dat
                     "reason": "daemon start time or daemon log unavailable"}
     persisted = plan_skips_record(output_dir, daemon)
     fmp = feeds["fmp"]
+    # FMP 30-day data usage (data/fmp_usage.py): informational, an upper bound;
+    # it never changes the feed status (usage is not degradation).
+    try:
+        from data.fmp_usage import usage_report
+
+        fmp["usage"] = usage_report()
+    except Exception as exc:  # noqa: BLE001 -- CONSTRAINT #6
+        fmp["usage"] = {"status": UNKNOWN, "reason": f"usage meter unreadable ({exc})"}
     fmp["plan_skips_persisted"] = persisted
     fmp["plan_skips_logged_since_daemon_start"] = lifetime
     if DEGRADED in (persisted["status"], lifetime["status"]):
@@ -839,6 +852,17 @@ def format_report(r: Dict[str, Any]) -> List[str]:
             else:
                 cur = ", ".join(x["endpoint"] for x in p["current_daemon_process"]) or "none"
                 lines.append(f"    plan skips (persisted, running daemon): {cur}")
+            usage = f.get("usage") or {}
+            if usage.get("status") == "ok":
+                plan = usage.get("plan") or {}
+                used = usage.get("used_mb")
+                lines.append(
+                    "    data usage (30 days, upper bound): "
+                    + ("unknown (" + str(usage.get("used_reason")) + ")" if used is None
+                       else f"<= {used:.0f} MB of {plan.get('limit_in_force_mb', 0):.0f} MB in force")
+                    + (f"; boost until {plan.get('boost_until')}" if plan.get("boost_active") else ""))
+            else:
+                lines.append(f"    data usage: unknown ({usage.get('reason')})")
             if lt["status"] == UNKNOWN:
                 lines.append(f"    plan skips (log since daemon start): unknown ({lt['reason']})")
             else:

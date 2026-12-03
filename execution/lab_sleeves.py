@@ -48,7 +48,8 @@ main_pipeline's risk context). ``OrderManager`` with the global kill switch and
 a ``PreTradeRiskGate`` whose ``RiskContext`` is the lab account, the sleeve's own
 lab positions and the lab start-of-day equity (``ledger="lab"``), with the
 lab-only order rate ``PAPER_LAB_MAX_ORDER_RATE_PER_MIN`` (the main
-``MAX_ORDER_RATE_PER_MIN`` is untouched) and the sleeves' regime-veto skip.
+``MAX_ORDER_RATE_PER_MIN`` is untouched) and the sleeves' regime-veto skip (which keeps
+the macro check on when the cycle's macro data is unavailable).
 Gates: ``LAB_SLEEVES_ENABLED``, ``ADVISORY_ONLY`` off, ``resolve_broker_backend()``
 (None when going live: nothing is placed), and ``may_persist`` re-checked before
 every write and every order (synthetic or abandoned cycle: nothing). Paper only.
@@ -68,6 +69,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from execution import lab_files
+from execution.lab_registry import requires_complete_book
 from settings import settings
 
 logger = logging.getLogger("LabSleeves")
@@ -88,7 +90,19 @@ CADENCE: Dict[str, str] = {
     "lab/l6_low_volatility/low_vol": "monthly",
     "lab/control/equal_weight": "monthly",
     "lab/control/random": "monthly",
+    # Lab plan PR 4: L7 trades on any session its set of open positions
+    # changes ("event": every session may be a signal day; the builder writes a
+    # ``no_change`` record for a session with nothing to trade); L8 quarterly.
+    "lab/l7_earnings_drift/all_reporters": "event",
+    "lab/l7_earnings_drift/top_surprise": "event",
+    "lab/l8_value/cheap": "quarterly",
 }
+#: A cadence whose every session is a signal day (L7's event books).
+EVENT_CADENCE = "event"
+# --- L4 (ETF trend vs 60/40; operator OK 2026-11-30): "Both rebalance on the first
+# regular-hours cycle of each month" (docs/experiments/l4_etf_trend.md).
+CADENCE.update({"lab/l4_etf_trend/sixty_forty": "monthly", "lab/l4_etf_trend/trend": "monthly"})
+# --- end L4
 
 #: A remaining difference this small is done (shares; and notional dollars).
 QTY_TOL = 1e-6
@@ -117,6 +131,8 @@ def is_signal_day(d: date, cadence: str, is_trading_day: TradingDayFn) -> Option
         return None
     if not ok:
         return False
+    if cadence == EVENT_CADENCE:
+        return True
     n = le.next_session(d, is_trading_day)
     if n is None:
         return None
@@ -367,7 +383,9 @@ async def run_lab_sleeves(
                 pos_by.setdefault(p.strategy_id, {})[str(p.symbol).upper()] = p
         ids = sorted(trading)
         stats = await asyncio.to_thread(store.closed_trade_stats_by_strategy, ids)
-        from execution.forward_test_sleeves import sleeve_income_by_strategy, sleeve_risk_skip
+        from execution.forward_test_sleeves import (
+            sleeve_income_by_strategy, sleeve_risk_skip_keeping_missing_macro,
+        )
 
         income = await asyncio.to_thread(sleeve_income_by_strategy, store, ids)
         arm_cash = float(settings.PAPER_LAB_ARM_CASH)
@@ -378,6 +396,11 @@ async def run_lab_sleeves(
             # A preview also shows a target whose fill day is still ahead.
             targets = {f: r for f, r in read_targets(output_dir, sid).items()
                        if (preview or f <= today) and f >= trading[sid].start}
+            # An event book's "no change" record says the builder ran for that
+            # session and nothing is to be traded: it answers the missing-target
+            # check below, never becomes a plan.
+            seen.update(targets)
+            targets = {f: r for f, r in targets.items() if not r.get("no_change")}
             if targets and not preview:
                 fill = max(targets)
                 # An older fill day's unfinished plan is superseded by this one (C2's fidelity input).
@@ -394,6 +417,7 @@ async def run_lab_sleeves(
         for sid in ids:
             row: Dict[str, Any] = {"strategy_id": sid, "start": trading[sid].start.isoformat()}
             report.sleeves.append(row)
+            seen: Dict[date, Dict[str, Any]] = {}
             targets = await asyncio.to_thread(_scan_targets, sid)
             # Today is a fill day when the last session was a signal day. Its
             # target must exist whether or not older ones do (batch review #10:
@@ -401,7 +425,7 @@ async def run_lab_sleeves(
             # a sleeve's first fill).
             due = (not preview and today >= trading[sid].start
                    and is_signal_day(last_session, CADENCE[sid], is_trading_day) is True)
-            if due and today not in targets:
+            if due and today not in targets and today not in seen:
                 report.pushes.append((f"targets_missing_{sid.replace('/', '_')}_{today}",
                                       "Lab sleeves: targets missing",
                                       f"{sid} has no target for its fill day {today}: nothing traded for it; "
@@ -462,18 +486,17 @@ async def run_lab_sleeves(
 
         rate = int(getattr(settings, "PAPER_LAB_MAX_ORDER_RATE_PER_MIN", 60))
         if preview:
-            start_eq = None
-        elif account is not None and not any(getattr(p, "mark_is_estimated", False) for p in open_pos):
-            def _record_sod(eq_=account.equity):
-                if not _may_persist():
-                    return sod.get(now, ledger="lab")
-                return sod.record_if_new_session(eq_, now, ledger="lab")
+            start_eq = None  # a preview submits nothing and writes nothing
+        else:
+            # The lab ledger's own start-of-day equity, same rule as the main
+            # ledger (execution/unpriced_marks.py for cost-basis marks).
+            def _record_sod():
+                return sod.for_risk_gate(account, open_pos, now, ledger="lab",
+                                         record=bool(_may_persist()))
 
             start_eq = await asyncio.to_thread(_record_sod)
-        else:
-            start_eq = await asyncio.to_thread(lambda: sod.get(now, ledger="lab"))
         om = OrderManager(broker, dry_run=False, risk_gate=PreTradeRiskGate(max_order_rate_per_min=rate),
-                          risk_skip=sleeve_risk_skip())
+                          risk_skip=sleeve_risk_skip_keeping_missing_macro(macro_dto))
         pacer = pacer if pacer is not None else RateWindowPacer(rate)
         if deadline_s is None:
             deadline_s = _DEADLINE_FRACTION * float(getattr(settings, "PIPELINE_STEP_TIMEOUT_SECONDS", 1800) or 1800)
@@ -502,6 +525,12 @@ async def run_lab_sleeves(
                 target_qty, unfillable = plan_targets(tgt["weights"], quotes, equity)
                 if tgt["weights"] and not target_qty:
                     row["skip"] = "no target name has a live quote: no plan this cycle"
+                    continue
+                if unfillable and requires_complete_book(sid):
+                    # A degraded book is a different strategy (L4 decision 5): write nothing (the
+                    # plan is write-once) and look again at the next cycle.
+                    row["skip"] = ("no live quote for " + ", ".join(unfillable)
+                                   + ": this group never trades a degraded book, no plan this cycle; retries next cycle")
                     continue
                 plan = {
                     "strategy_id": sid, "fill_day": fill.isoformat(), "signal_day": tgt.get("signal_day"),

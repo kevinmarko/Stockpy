@@ -1678,6 +1678,8 @@ class TestMainBodyStepSelection(unittest.TestCase):
                 "RuleArmSleeveStep",
                 # The paper lab's sleeves, on the separate lab ledger (C1 PR 3).
                 "LabSleeveStep",
+                # Watchlist add/trim from the discovery scan; applies next cycle.
+                "DiscoveryWatchlistStep",
                 "StateSnapshotStep",
             ],
         )

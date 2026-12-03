@@ -63,12 +63,25 @@ differ in one exit rule only. `scripts/rule_study_report.py` reads it.
   `PAPER_PIPELINE_TIME_STOP_SESSIONS=20`.
 
 **(c) Paper-capital rule arms (used by S3).** A copy of main_pipeline with
-one rule changed, trading in the paper account under strategy id
+one rule changed, trading in the paper account (from 2026-12-07 on the separate
+paper-sleeves ledger, see below) under strategy id
 `rulearm/<study>/<arm>`, tagged with `experiment_arm`. The ids and the
 isolation from the track record and Kelly are in `execution/rule_arm_ids.py`;
 the runner is `execution/rule_arm_sleeves.py` (`RuleArmSleeveStep`), which
 trades S3's entry-rule arms. Use it only for entry or sizing rules where the
 shadow ledger cannot answer and an arm's book genuinely differs.
+
+**Paper sleeves trade their own ledger from 2026-12-07.** From the ET session of
+`PAPER_SLEEVES_LEDGER_SWITCH_DATE` the forward-test, module (M1) and rule-arm (S3)
+sleeves open new positions on the paper-sleeves ledger
+(`execution/paper_sleeves_ledger.py`, $1,000,000); positions already on the main
+account wind down there (the forward tests close theirs at the switch and reopen
+on the sleeves ledger). The switch instant is the sticky marker's `switched_at_utc`
+(`scripts/paper_sleeves_ledger.py --status`). Sleeve reads pool both ledgers, rows
+tagged by ledger and ordered `(exit_ts, ledger, trade_id)`, main first on a tie; an
+unreadable sleeves ledger after the switch makes the read unavailable. Dated notes:
+`m1_module_sleeves.md` (2026-12-01) and `s3_entry_rules.md` amendment 9. A later
+sleeve study starts on the sleeves ledger.
 
 **Showing up in the UI needs no extra step (2026-11-27).** A study registered in `execution/rule_studies.py::RULE_STUDIES` gets its shadow arms and, for an entry study, its rule-arm sleeves listed on the Experiments screen at once (0 closed until they trade); a new signal module's sleeve appears once the module-sleeve step has planned it; any other paper strategy id appears under "Other strategies" as soon as it trades; lab arms appear from the lab ledger, one block per group. `tests/test_pilots_experiments.py` and `webapp/src/screens/Experiments.test.tsx` guard it.
 
@@ -173,6 +186,13 @@ dependence is k·α (25% at five studies at α = 0.05). An adopted effect is bia
 | S6 | Kelly lower-bound weight against the flat probe weight | shadow ledger (sizing pairs, `rule_shadow_sizing`) | registered 2026-11-27, queued (2nd; collection and read built 2026-11-28; started 2026-11-30 under the cap of 5, activates behind S4 on the same daily queue run; ADOPT writes `PAPER_PIPELINE_FLAT_PROBE_SIZING`) | [s6_sizing.md](s6_sizing.md) |
 | S5 | Trailing stop and time stop against the 2.5×ATR stop | shadow ledger (exit-rule legs, `kind="exit_rules"`) | registered 2026-11-27, queued (3rd; collection and read built 2026-11-29, started 2026-11-30 under the cap of 5, activates behind S6 on the same daily queue run (no longer waits for S2), at the ATR multiple then in force; held while that multiple is unusable; an ADOPT writes the arm's paper-only key: B `PAPER_PIPELINE_TRAILING_STOP_ENABLED`, C `PAPER_PIPELINE_TIME_STOP_SESSIONS`) | [s5_exit_rules.md](s5_exit_rules.md) |
 
+Pre-reads (replays over stored data that gate whether a study is worth
+registering; never a study's read, no verdict):
+
+| Pre-read | Question | Source | Status | File |
+|---|---|---|---|---|
+| Limit-entry replay | ATR-offset LIMIT entries (k × ATR below the decision price, then market at expiry) vs market entries, as implementation shortfall per signal | stored daily bars + past main_pipeline BUYs (`entry_decisions`, `paper_orders` or `paper_entry_snapshots`) | tooling built 2026-11-30; gates the draft limit-price study | [limit_entry_replay.md](limit_entry_replay.md) |
+
 Paper lab studies (strategy sleeves and forecast shadows, outside
 main_pipeline and outside `MAX_ACTIVE_STUDIES`) have their own rules and
 index in [lab_README.md](lab_README.md): L1 momentum, L2 ML ranker, L3
@@ -180,3 +200,6 @@ quality, L4 ETF trend (proposed), F1 volatility and F2 bands. L5 short-term
 reversal, L6 low volatility, L7 earnings drift, L8 value and L9 the
 random-strategy lottery (a luck benchmark, never adopted) were added on
 2026-11-25.
+L10 insider (a purchase-count entry tilt and an abnormal-selling exit flag on
+FMP's quarterly counts; backtest only, no paper arm) was registered on
+2026-12-01: [l10_insider.md](l10_insider.md).

@@ -169,7 +169,7 @@ README.md ledger.
 | L1 | Risk-managed vs raw momentum | lab sleeves + backtest | registered 2026-11-25 | [l1_momentum.md](l1_momentum.md) |
 | L2 | GBM ranker on a stacked panel vs equal-weight blend | lab sleeves + backtest | registered 2026-11-25; new model, needs operator OK before phase 4 | [l2_ml_ranker.md](l2_ml_ranker.md) |
 | L3 | Sector-neutral quality vs Multifactor | lab sleeves + backtest | registered 2026-11-25 | [l3_quality.md](l3_quality.md) |
-| L4 | ETF trend following vs 60/40 | lab sleeves + backtest | proposed 2026-11-25; new Pilot, needs operator OK | [l4_etf_trend.md](l4_etf_trend.md) |
+| L4 | ETF trend following vs 60/40 | lab sleeves + backtest | registered 2026-11-30 (operator OK; proposed 2026-11-25) | [l4_etf_trend.md](l4_etf_trend.md) |
 | F1 | HAR, GJR-GARCH or a blend vs EWMA volatility | replay + shadow | registered 2026-11-25 | [f1_volatility.md](f1_volatility.md) |
 | F2 | Adaptive conformal bands vs today's Monte Carlo bands | replay + shadow | registered 2026-11-25; waits on the Monte Carlo band fix | [f2_bands.md](f2_bands.md) |
 | L5 | Last week's biggest losers vs the equal-weight universe | lab sleeves + backtest | registered 2026-11-25 (added later the same day, see dated notes) | [l5_short_term_reversal.md](l5_short_term_reversal.md) |
@@ -177,6 +177,7 @@ README.md ledger.
 | L7 | Top positive earnings surprises vs all recent reporters | lab sleeves + backtest | registered 2026-11-25 (added later); window set by a coverage pass | [l7_earnings_drift.md](l7_earnings_drift.md) |
 | L8 | Sector-neutral earnings yield vs the equal-weight universe | lab sleeves + backtest | registered 2026-11-25 (added later) | [l8_value.md](l8_value.md) |
 | L9 | 20 seeded random strategies: the luck benchmark, never adopted | backtest only | registered 2026-11-25 (added later) | [l9_random_lottery.md](l9_random_lottery.md) |
+| L10 | Insider purchase-count entry tilt and abnormal-selling exit flag, from FMP quarterly counts | backtest only | registered 2026-12-01; no paper arm unless a later amendment after a pass says so | [l10_insider.md](l10_insider.md) |
 
 F3 (does the forecast-alignment signal earn its weight) is not a lab study:
 it is answered by the forecast scoring work in PR #1376 (forecast scoring
@@ -767,3 +768,269 @@ on one bar series, with a re-score tool) once that lands.
   2027-11-30 (was 2028-01-03). L7 and L8 keep the registered dates and follow the dates-move
   rule when their reads freeze (their books are not built yet; only coverage passes exist). L2
   (planned start 2027-02-01) and L4 (proposed) are unchanged and still need the operator's OK.
+
+- 2026-11-30, later (note only; no rule, arm, gate, statistic or read date above is changed). **The
+  risk gate on the lab ledger and unpriced marks** (`execution/unpriced_marks.py`,
+  `docs/known_issues/unpriced_marks_froze_paper_buys_2026_11.md`). Before, one lab holding with no
+  live quote (valued at cost) made the lab's start-of-day equity unrecordable for that session, so the
+  daily loss check would have refused every lab BUY. Now, for a buy (sells and exits unchanged):
+  - holdings with no live quote are written down to $0 while they are long, measurable and at most
+    `RISK_GATE_MAX_UNPRICED_EQUITY_FRACTION` (0.5%) of the lab ledger's equity, and the lab's
+    start-of-day equity (`start_of_day_equity_lab.json`) is recorded under the same rule;
+  - above it, or with an unpriced short or an unmeasurable value, a buy is refused as before;
+  - each arm's check sees the whole lab ledger's unpriced value, not only its own holdings (stricter
+    than before for an arm whose own book is fully priced).
+  Unchanged: the frozen target books, the fill-day rule, the per-arm cash, the order limit, the safety
+  stops, both reads and their dates, and item 5 above: a risk-gate refusal is still recorded for the
+  fidelity read and nothing is filled in after the fact. An arm whose own holding is unpriced still
+  places no orders that cycle (item 2 above).
+
+- 2026-12-01: **note only (FMP outage fallback for paper fills).** From the deploy of the
+  `fmp-outage-yahoo-fills` change, a regular-hours paper fill whose FMP `/quote` call FAILS with an outage
+  (HTTP 429, a usage-limit body, 5xx, transport error, an open FMP cooldown; never a bad key, an out-of-plan
+  endpoint or a bad symbol) may be priced at Yahoo's latest 1-minute trade instead of being rejected
+  (`PAPER_FILL_FMP_OUTAGE_YAHOO_FALLBACK_ENABLED`, default on). The freshness rule is FMP's: at most
+  `PAPER_FILL_MAX_QUOTE_AGE_SECONDS` old and printed today since the 09:30 ET open. Such a fill is tagged
+  `quote_source: "yahoo_fmp_unavailable"` in `paper_orders.fill_context_json` and `fill_price_source` in the
+  entry/exit context; every other regular fill now carries `quote_source` too (`fmp_quote`,
+  `bid_ask_fallback`, `yfinance_stale_fallback`). Extended-hours fills stay FMP-only. Lab sleeves size through
+  `get_live_quote_price`, which uses the same fallback, and a quote fetched for sizing is reused for the fill
+  (60 s memo), so an order is sized and filled off the same Yahoo trade. Lab BARS (backtests, the scheduler's
+  target books) stay FMP-only and are not affected. Reads: the primary read includes every fill, as before.
+  Every read ALSO reports a by-closed-trade read that excludes trades with any Yahoo-priced leg, plus a period
+  flag for the outage window(s) on the NAV-based sleeve reads. Gap: from 2026-11-30 ~12:27 ET (FMP data-usage
+  limit) until the deploy, regular-hours paper orders were rejected ("FMP quote failed"). Rejected entries are
+  a gap shared by all arms. Rejected EXITS are not arm-neutral: arms that carry stops were affected
+  differently from arms that do not, so exits delayed in that window are disclosed in the read rather than
+  treated as an arm effect. Yahoo's last trade and FMP's `/quote` can differ by a few bps (a small source
+  effect, measurable through the tag), and a Yahoo-priced fill's cost model prices an unknown market cap at
+  the mid_cap tier when the FMP profile is also unavailable (net-of-cost returns slightly lower than an
+  FMP-priced fill of a large cap). Not addressed here: with `com.investyo.lab-scheduler` unloaded during the
+  outage there are no target books for the 2026-12-01 start; that needs its own dated lab note once FMP is
+  back. Unchanged: every group's arms, metrics, read dates, gates and stops. Nothing above is edited by this
+  note.
+
+- 2026-12-01: **note only (the FMP bar store, PR 2b; plan `.claude/fmp_bar_store_implementation_plan.md`).**
+  The lab's bars now come from `data/eod_bar_store.py` (`LOCAL_DATA_ROOT/fmp_eod_bars.db`), not from a
+  direct FMP fetch per run: one admitted job (20:00-04:00 ET on weekdays, any time on weekends; the
+  scheduler's 02:30 ET pass is inside it) tops the store up with only what it lacks, then the read is
+  offline. **Hold:** the scheduler stays unloaded from the PR 2a deploy until PR 2b is merged and the store
+  is seeded from the scheduler's 2026-11-27 pickles (`python -m data.eod_bar_store import-pickle`,
+  `docs/RUNBOOK.md` §3.35; operator decision D3, "about a one-week hold" accepted, shortened by shipping 2a
+  and 2b together). **Manifest rule:** a read, a coverage pass or a sleeve target is built only from a
+  complete manifest: every symbol-variant answered by FMP through the pinned end (a halted or delisted name
+  is complete with its last bar; only SPY must end on the end date), none refused, `rescale_pending`,
+  `vendor_truncated` or not fetched. An incomplete manifest builds nothing ("no targets built; retried next
+  pass"). **Record hashes:** every target book and universe snapshot now records `manifest_sha` and
+  `epoch_sha`, and every read's `data` block records them too, so a later drift push can be traced to a
+  re-adjustment (a dividend or split refetch). The scheduler's bars cache is now one snapshot per family
+  (`from2005_bars_snapshot.pkl`, ...), reused only while the store's manifest is unchanged; the facts
+  caches are unchanged. `EOD_BAR_STORE_ENABLED=false` stops the lab. Same bars as before: the same two FMP
+  variants (`dividend-adjusted` for returns, `non-split-adjusted` for the universe, trade prices and
+  volume), final bars only, through the same pinned end. A missing as-traded volume is now NaN rather than
+  0; the books map NaN volume to 0 (`validation/lab_books.py`), so no universe changes. Unchanged: frozen
+  reads and coverages are never re-run or rewritten, and every group's arms, rules, metrics, read dates,
+  gates and stops. Nothing above is edited by this note.
+
+- 2026-11-30 (safety-gate sweep, review follow-up; no lab data was read): from this change a BUY is refused while macro data is unavailable (the macro kill switch fails closed; lab sleeves skip only the regime veto, never the missing-data block). The arms, metric and read rule are unchanged.
+
+- 2026-12-01 (L10 registered, backtest only; operator decision "register L10"; nothing above is edited by this note). [l10_insider.md](l10_insider.md): insider purchase-count entry tilt and abnormal-selling exit flag on FMP's quarterly counts. It has no paper arm, adopts nothing on a pass, and is not part of the guard's m = 8 family (L1 to L8, the groups that can adopt). Its two primary tests (one-sided 0.025 each, `n_trials = 2`) are noted in the ledger as tests, not adoptions. No data was read.
+
+- 2026-12-01 (L10 coverage-only pass built; nothing above is edited by this note; no return was read). `scripts/lab_backtest.py --study l10 --coverage-only --insider-export CSV --insider-export-sha256 HEX` reads the frozen insider-count export named in [l10_insider.md](l10_insider.md)'s dated note of this date, refuses a hash mismatch, and prints coverage, flags, junk-filter drops, fetch dates, quarter omission and the STOP verdict. It has no `--freeze`, no scheduler entry, and no effect on the other groups' sets (`COVERAGE_ONLY_STUDIES` is unchanged). The exact Mac command is in `docs/RUNBOOK.md` §5.1d.
+
+- 2026-12-02 (L10 coverage pass said STOP; operator decision to fill the gap once; nothing above is edited by this note; no return was read). [l10_insider.md](l10_insider.md)'s notes of 2026-12-01 and 2026-12-02 record the STOP (0 usable years, net-buying median 9: the archive held only tracked symbols) and the amendment: one fetch of FMP insider statistics for L10 universe members with no archived row, a new frozen export, and one repeat of the coverage-only pass under the same rules. If it says STOP again, L10's kill rule applies. No other group is affected.
+
+- 2026-12-02 (L10 closed: STOP after the gap fill; nothing above is edited by this note; no return was read). The repeated coverage-only pass on the filled export (64,041 rows, SHA-256 `1ec7841a…5c105d`) measured 80-95% of the universe in every year (23 usable years) but a median of 23 net-buying names per quarter, under the registered 25. L10's kill rule applies: insider data is out of consideration until 2027-12-02. Details in [l10_insider.md](l10_insider.md)'s note of this date. No other group is affected.
+- 2026-11-30, later (amendment, operator decision: L3's fidelity and edge reads count from its
+  first paper fill; no rule, arm, gate, metric or statistic changes, and no frozen read is
+  touched). L3's fidelity and edge reads count from its first paper fill. L3 is quarterly, so its
+  first fill is 2027-01-04 (signal day 2026-12-31), which restores its registered fidelity read
+  2027-04-01 and edge read 2028-01-03 (the note above had moved them to 2027-02-26 and
+  2027-11-30). L3 is still eligible from 2026-12-01; only its read dates change
+  ([l3_quality.md](l3_quality.md) has the amendment). In the same amendment: L5's first weekly
+  fill is 2026-12-07 (signal day Friday 2026-12-04, the last session of its first week); its read
+  dates do not change (fidelity 2027-02-26, edge 2027-11-30). L1, L6 and the two shared controls
+  first fill on 2026-12-01 from the 2026-11-30 month-end signal; their dates do not change either.
+
+- 2026-11-30, later (live review fixes, PR "lab live review fixes"; no rule, arm, gate threshold,
+  metric, statistic or decision rule changes, and no frozen read is re-run or rewritten; detail in
+  `docs/known_issues/lab_live_review_fixes_2026_11.md`). How these rules are read in code, fixed
+  before L5's first weekly fill and L3's first quarterly fill:
+  1. **Marks and corporate actions.** A nightly mark values the sleeve's positions at the pinned
+     session's close. The daemon applies splits and dividends to lab positions from 04:00 ET (and a
+     manual cycle at any hour), so a late pass could value post-split shares at the pre-split close
+     or count a dividend twice. A sleeve with a split or dividend effect whose ex-date is after the
+     pinned session gets no mark for it (a gap, never a guess); unreadable corporate-action records
+     mean no marks that pass. The marks rule ("taken before the next session opens") is unchanged.
+  2. **L1's same-day VIX** ([l1_momentum.md](l1_momentum.md), same date): the managed target waits
+     for the signal day's own VIX print only when the crash filter can bind.
+  3. **Incomplete vendor days.** Besides SPY's last bar, a family's targets are held (error,
+     retried next pass) when more than 2% of the signal day's universe and the names in each
+     sleeve's latest target have no bar on the pinned session (a builder constant,
+     `STALE_LAST_BAR_MAX_FRAC`, not a setting). The incomplete bars cache is then dropped, so the
+     retry fetches again.
+  4. **Rehearsals and bars caches.** A rehearsal (`scripts/lab_sleeve_build.py --rehearse`) has its
+     own bars cache and refuses the scheduler's, and refuses a signal day that is not a finished ET
+     session; the builder refuses to build from an unfinished session. A bars cache is never written
+     under an end date whose last session the bars do not reach, and such a cache is not served.
+  5. **The read date is fixed when the read freezes.** The `"<group> frozen"` guard-log line (the
+     read date of the dates-move rule) is written in the pass that froze the read, independent of
+     L9's window for it; the later line, once the window exists, is `"<group> lottery window"`. The
+     draft dated note is dated by the ET date, not the UTC one. A frozen read is written with the
+     lab's write-once file helper, so two runs can never both write it.
+  6. **"Not written into its file by then"** (the dates-move rule) means: a read frozen before the
+     start date's first fill cycle counts as by then. The code reads a freeze date as a whole ET
+     date and applies a stricter form: a read frozen at any time on the start date, before its
+     first fill cycle included, moves the group to the first session of the next month
+     (`execution/lab_eligibility.py::group_start`, pinned by `tests/test_lab_eligibility.py`). The
+     two differ only for a read frozen between 00:00 ET and the first fill cycle of the start date
+     (2026-12-01). No group can freeze then (L1, L3, L5 and L6 froze on 2026-11-28; L7's and L8's
+     books are not on main), so the behavior is left as it is and the difference is recorded here.
+  7. **The random control's seed.** Rule 5's "rebalance date" is the signal day (the month-end
+     session whose close picks the names), as `validation/lab_books.py::control_seed` and the frozen
+     reads already use. The seed is unchanged.
+  8. **No difference before a read date.** `scripts/lab_sleeves.py --status` shows the
+     worse-than-control stop as measured / tripped only, never its value (the treatment's drawdown
+     minus its control's), unless the sleeve has a pause row. The value stays in the stored
+     evaluation row for the safety stop and its evidence.
+  9. **Boundaries.** The gate's relative drawdown leg passes at exactly 15 points deeper than SPY
+     (a 1e-12 rounding guard, as the safety stops have: -0.18 - 0.15 is -0.32999999999999996 in
+     floats). DSR = 0.95, Sharpe = 0.5 and max drawdown = 30% still fail (strict, as registered).
+  10. **"Started"** in the lab status compares the ET date with `PAPER_LAB_START_DATE` (the UTC
+      date said "started" from 19:00 ET the evening before).
+  11. **Worst month.** Arm summaries now carry the worst calendar month's net return (L1's
+      registered exploratory "worst month", which its frozen read lacks: "not computed" there).
+  12. **A first-day loss is a drawdown.** `validation/lab_stats.py::max_drawdown` now starts the
+      running peak at the starting capital 1.0 (`equity.cummax().clip(lower=1.0)`), the same rule
+      as the harness's `compute_max_drawdown` (audit w043, fixed on main in #1578). Before, a loss on
+      the very first day of a series was not a drawdown, so the gate's relative drawdown leg and the
+      arm summaries could understate it. **Unchanged:** the frozen L1, L3, L5 and L6 reads are never
+      re-run. Their recorded drawdowns used the old rule, which differs only when a series' first
+      day is a loss, by at most that one day's loss. That is disclosed here, and no read is
+      re-decided. L4, L7 and L8 freeze with the corrected rule.
+- 2026-11-30 (operator decision: L4 approved; no L4 data had been read, and nothing above is edited
+  by this note except L4's index row). L4, ETF trend following vs 60/40, is **registered on
+  2026-11-30**; the OK and every choice its file left open are its own dated note
+  ([l4_etf_trend.md](l4_etf_trend.md)). What this changes in the shared rules, and what it does not:
+  1. **Schedule.** L4 follows the lab schedule like every other group: the scheduler freezes its
+     coverage and its backtest read on its first nightly pass after the code is merged; a read
+     frozen before 2027-01-04 starts paper trading then (fidelity read 2027-04-01, edge read
+     2028-01-03), a later one moves by the dates-move rule.
+  2. **Gate.** Rule 4 as settled by the "six places" note, item 1: both of L4's arms must pass.
+     L4 does not use the lab stock universe (rule 1, settled by item 4 of the same note) and is not
+     served by `lab/control/random` (rule 5 is a floor for the stock groups).
+  3. **Guards.** L4 was already counted in guard A's Holm family (m = 8) and in guard B. Its read
+     carries guard B's input, its trend arm's e_t against `lab/control/equal_weight` built on the
+     same stock bars as every other group's, over L9's window. L9's benchmark read now also waits for
+     L4's read, so L9 is still frozen after every group it benchmarks.
+  4. **Cash.** L4's two arms were already in the cash table ($10,000 of the $75,000 the 15 possible
+     paper arms commit out of the $100,000 ledger); nothing changes.
+  5. **Code.** `scripts/lab_backtest.py --study l4` with `validation/lab_etf_trend.py`; the
+     scheduler, the eligibility step and the sleeve builder now include L4
+     (`scripts/lab_scheduler.py`, `execution/lab_eligibility.py`, `scripts/lab_sleeve_build.py`,
+     `execution/lab_sleeves.py`); `execution/lab_registry.py` lists it as registered. Plan:
+     `.claude/lab_l4_etf_trend_implementation_plan.md`.
+
+- 2026-11-30 (operator decisions on L4's method after an independent review; no L4 data had
+  been read, and nothing above is edited). The detail is L4's own second 2026-11-30 note
+  ([l4_etf_trend.md](l4_etf_trend.md)); what it changes in the shared rules, for L4 only:
+  1. **Guard B.** L4 trades ten ETFs, so its guard B is no longer its trend arm's e_t against
+     `lab/control/equal_weight` placed in L9's distribution: it is the same bar (strictly above
+     the 90th percentile, so at least 18 of 20 beaten) over 20 seeded random in/out rules on its
+     own slots, each against its own primary control (`scripts/lab_guards.py::l4_random_rules_guard`).
+     L9 still computes an equal-weight window for L4, reported only. Guard A is unchanged (m = 8).
+  2. **Control.** L4's primary control `lab/l4_etf_trend/sixty_forty` is a 60/40 diluted with BIL
+     to the trend book's trailing 60-session volatility at each signal day (never above 100%
+     60/40), in the backtest and on paper; the unscaled 60/40 is a disclosed secondary.
+  3. **Start.** L4 starts on the first NYSE session after its read date (its first fill after the
+     read freezes and passes), and its reads count from its first fill
+     (`execution/lab_eligibility.py::DAY_AFTER_FREEZE_GROUPS`). The 2026-11-30 approval note's item 1
+     ("a read frozen before 2027-01-04 starts paper trading then") is replaced; a December 2026
+     freeze still gives the first fill 2027-01-04, fidelity read 2027-04-01 and edge read 2028-01-03.
+  4. **Live data.** L4's sleeve builder needs every one of its ten ETFs' signal-day bars, retries
+     until the fill day's session opens and then fails closed with an error; it never writes a
+     smaller book, and a gap month is never traded live (the operator decides).
+
+- 2026-12-02 (operator decision from batch review 16, L1 only; nothing above is edited; no rule,
+  arm, gate or date changes, and no frozen read is re-run). L1's wait for the signal day's own VIX
+  print (the 2026-11-30 same-day VIX rule) is now bounded: after 2 NYSE sessions past the signal
+  day with no finite print dated on it, the managed target builds on the latest finite VIX print
+  dated before the signal day (the backtest's as-of rule) and records `vix_asof_fallback`; with no
+  earlier print it stays held. Why: the hold had no end (a NULL FRED row, as on the 2026-11-27 half
+  day, held it forever) while the backtest would have used the earlier print. Unchanged: the rest of
+  the rule, L1's arms, the gate, the guards and the dates. Made while SPY is above its level a year
+  earlier, so it changed no target so far. Detail: [l1_momentum.md](l1_momentum.md), note of 2026-12-02.
+
+- 2026-12-02 (operator decision from batch review 16, br018, L4 only; nothing above is edited; no
+  read, gate, guard, arm, date or result changes and no frozen read is re-run). The scheduler's
+  `finish_group` no longer runs L9's `--lottery-window-for` build for L4, so an L9 window failure
+  cannot suppress L4's guards line or draft note. L4's guard B is its own random-rule block
+  (`l4_random_rules_guard`) and never read the window; every other group is unchanged. Detail:
+  [l4_etf_trend.md](l4_etf_trend.md), note of 2026-12-02.
+
+- 2026-11-30 (lab plan PR 4: L7's and L8's books; no return of either group was computed when
+  this was written, and no rule above is changed). Plan
+  `.claude/lab_pr4_l7_l8_books_implementation_plan.md`.
+  1. **Both reads run.** `scripts/lab_backtest.py --study l7|l8` builds the books
+     (`validation/lab_events.py::l7_schedules`, `validation/lab_value.py::l8_schedules`) and
+     prints the same read as the other groups (d_t, one-sided p, the 2015+ check, the gate with
+     `gate_basis`, both guards). No study is coverage-only any more, so the scheduler freezes both
+     reads on its first nightly pass after this is merged, then their L9 windows. How each study's
+     rules are read is in its file's dated note of 2026-11-30, among them L8's share-class method
+     (an FMP market-value cross-check, which the 2026-11-27 L8 note required before its read).
+  2. **Gate keys.** L7 gates its two arms; L8 gates `cheap` and `equal_weight`, and its
+     equal-weight verdict joins L5's and L6's for the shared arm (item 1 of the "six places"
+     note). Neither read gates `lab/control/random` (they build it only for exploratory
+     comparisons), so its gate still comes from L1, L5 and L6.
+  3. **Guard A** keeps m = 8; guard B's e_t is in both reads (`guard_inputs.e_t_vs_equal_weight`),
+     which closes the "L7 ... unavailable until" gap of the 2026-11-27 guard-code note, item 3.
+  4. **The read date is fixed when a read freezes.** The scheduler now writes the
+     `"<group> frozen"` guard-log line (what `execution/lab_eligibility.py::read_date` reads) in
+     the pass that froze the read, before and independent of L9's window for the group; the
+     guard line written once that window exists is `"<group> lottery window"`. Before this, a
+     failed L9 window held the line back to a later pass, which would have moved a new group's
+     read date and so, by the dates-move rule, possibly its start. The four reads already frozen
+     keep their lines.
+  5. **Paper sleeves.** L7 and L8 are live groups for eligibility and the sleeve builder: L8's
+     `cheap` is quarterly; L7's arms trade on any session their set of open positions changes,
+     with a "no change" record for every other session, and read for paper the EPS estimate the
+     builder snapshotted before each report (L7's note, item 9). Their start is the next note's
+     item 1 (operator decision 3), not the planned 2027-01-04.
+
+- 2026-11-30, later (operator decisions 3 and 4 of 2026-11-30 for L7 and L8, and the independent
+  review of lab plan PR 4; before either read froze and before any return of either group was
+  computed; nothing above is edited by this note except item 5's last sentence, which pointed
+  here). Each study file's note of the same date carries the detail.
+  1. **Start: the first fill after the read freezes and passes** (decision 3), as L1, L3, L5 and
+     L6 did, never before `PAPER_LAB_START_DATE`, instead of the first session of the month after
+     the read. L7 (event cadence) starts the session after its read's freeze date; L8 (quarterly)
+     at the session after the next quarter end. Their fidelity and edge reads move from the
+     registered 2027-04-01 and 2028-01-03 by the same amount as the actual start (the dates-move
+     rule, applied from the actual start). `execution/lab_registry.py` carries
+     `START_AFTER_FREEZE_RULE` for L7 and L8 (no planned date until decided);
+     `execution/lab_eligibility.py` sets the start and writes both read dates into the group's
+     record; the Experiments screen and the scoreboard read them from there. The other groups'
+     starts are unchanged.
+  2. **Fail closed on vendor fetches** (decision 4(a)): an L7 or L8 read is never frozen while any
+     member's FMP (or, for L8, EDGAR) fetch failed. `scripts/lab_backtest.py` exits 3 with nothing
+     written; the scheduler appends a `"<group> freeze refused"` guard-log line (never a
+     `"<group> frozen"` line, so no read date is set), pushes an error and retries next pass. The
+     sleeve builder likewise writes no L7 or L8 target on a night with a failed member fetch.
+  3. **L8's point-in-time check of FMP's market value history** (decision 4(b)) runs before this
+     PR merges, against thresholds registered in `l8_value.md` before the run.
+  4. **L7 exploratory bounded-split d_t** (decision 4(c)), never gating; **L7 estimate snapshots
+     from merge** (decision 4(d)), not from L7's paper start.
+
+- 2026-12-02 (operator decision: L8's point-in-time check gates the freeze; no rule, arm, gate or
+  date of any group changes). A frozen read is write-once and can never be redone, so the
+  2026-11-30 note's pre-merge Mac run of the check is replaced by enforcement inside the nightly
+  freeze: `scripts/lab_backtest.py --study l8 --freeze` refuses, writing nothing, when the
+  registered `pit_verdict` is not `pass`: `abort`, `unmeasurable` and missing refuse, and
+  `bring_to_operator` holds the freeze (exit 5) until the operator runs
+  `python -m scripts.lab_scheduler --release-pit-coverage l8` (a write-once
+  `lab_studies/.pit_release_l8_value`; it never overrides an abort), per the 2026-11-30
+  registration's "bring it to the operator". The thresholds are unchanged. `unmeasurable` or missing is retried next pass like a
+  failed fetch (exit 3); `abort` (exit 4) is logged once as `"l8_value freeze refused (pit
+  abort)"` with one push and not retried until the operator removes
+  `lab_studies/.pit_abort_l8_value`. L8's universe, screen, gate and the dates rules are unchanged.
+  Detail: `l8_value.md`, note of the same date.

@@ -47,6 +47,10 @@ dividend adjustment, no dividends-received hold bias" (the same decision as $0)
 and says "unknown" in the rationale. Agentic positions reach only the advisory
 overlay and the queue builder, never the main-account snapshot writers.
 
+:func:`read_held_symbols` is the strict reader (the discovery auto-watch): every
+symbol with quantity > 0, an empty set when there is no file, and ``None`` when
+the file cannot be trusted.
+
 Import-light on purpose: the daemon reads this every cycle, so the module
 imports only the standard library at load time; the parsers and the
 ``PortfolioPosition`` DTO are imported inside the functions that need them.
@@ -59,7 +63,7 @@ import logging
 import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, Mapping, Optional, Sequence
+from typing import Any, Dict, Mapping, Optional, Sequence, Set, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -157,6 +161,57 @@ def write_holdings(doc: Mapping[str, Any], output_dir: Optional[Any] = None) -> 
 # Reader
 # ---------------------------------------------------------------------------
 
+def _read_rows(path: Path, now: Optional[datetime]) -> Tuple[datetime, timedelta, Mapping]:
+    """``(fetched_at, age, rows)`` of the saved document. Raises when it is
+    unreadable, misshapen or from the future; the caller judges staleness."""
+    doc = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(doc, Mapping):
+        raise ValueError("not a JSON object")
+    fetched = _parse_dt(doc.get("fetched_at"))
+    if fetched is None:
+        raise ValueError("fetched_at missing or unparseable")
+    rows = doc.get("positions")
+    if not isinstance(rows, Mapping):
+        raise ValueError("positions is not an object")
+    now = (now or datetime.now(timezone.utc))
+    now = now if now.tzinfo else now.replace(tzinfo=timezone.utc)
+    age = now - fetched
+    if age < -_FUTURE_SKEW:
+        raise ValueError(f"fetched_at {fetched.isoformat()} is in the future")
+    return fetched, age, rows
+
+
+def read_held_symbols(output_dir: Optional[Any] = None, *, now: Optional[datetime] = None,
+                      max_age_hours: float = MAX_AGE_HOURS) -> Optional[Set[str]]:
+    """Every symbol the saved file holds (quantity > 0, priced or not), for
+    callers that must tell "holds nothing" from "unknown". Never raises.
+
+    No file -> empty set (no Agentic holdings). A file that is stale, from the
+    future, unreadable, or has a row whose symbol or quantity cannot be read
+    -> ``None`` and one WARNING.
+    """
+    try:
+        path = holdings_path(output_dir)
+        try:
+            path.stat()
+        except FileNotFoundError:
+            return set()
+        fetched, age, rows = _read_rows(path, now)
+        if age > timedelta(hours=float(max_age_hours)):
+            raise ValueError(f"stale (fetched_at {fetched.isoformat()})")
+        held: Set[str] = set()
+        for raw_sym, row in rows.items():
+            sym = str(raw_sym or "").upper().strip()
+            qty = _finite(row.get("quantity")) if isinstance(row, Mapping) else None
+            if not sym or qty is None:
+                raise ValueError(f"row {raw_sym!r} has no readable symbol and quantity")
+            if qty > 0:
+                held.add(sym)
+        return held
+    except Exception as exc:  # noqa: BLE001 -- never raise into the cycle
+        logger.warning("agentic_holdings: held symbols unknown (%s).", exc)
+        return None
+
 def load_agentic_positions(output_dir: Optional[Any] = None, *, now: Optional[datetime] = None,
                            max_age_hours: float = MAX_AGE_HOURS) -> Dict[str, Any]:
     """``{SYMBOL: PortfolioPosition}`` from the saved Agentic holdings. Never raises.
@@ -174,20 +229,7 @@ def load_agentic_positions(output_dir: Optional[Any] = None, *, now: Optional[da
         if not path.exists():
             logger.info("agentic_holdings: %s not found; no Agentic positions this cycle.", path)
             return {}
-        doc = json.loads(path.read_text(encoding="utf-8"))
-        if not isinstance(doc, Mapping):
-            raise ValueError("not a JSON object")
-        fetched = _parse_dt(doc.get("fetched_at"))
-        if fetched is None:
-            raise ValueError("fetched_at missing or unparseable")
-        rows = doc.get("positions")
-        if not isinstance(rows, Mapping):
-            raise ValueError("positions is not an object")
-        now = (now or datetime.now(timezone.utc))
-        now = now if now.tzinfo else now.replace(tzinfo=timezone.utc)
-        age = now - fetched
-        if age < -_FUTURE_SKEW:
-            raise ValueError(f"fetched_at {fetched.isoformat()} is in the future")
+        fetched, age, rows = _read_rows(path, now)
         if age > timedelta(hours=float(max_age_hours)):
             logger.warning(
                 "agentic_holdings: %s is stale (fetched_at %s, older than %.0f h); "

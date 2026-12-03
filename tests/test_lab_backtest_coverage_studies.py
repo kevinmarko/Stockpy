@@ -1,4 +1,4 @@
-"""Runner tests for the paper lab's coverage-only studies, L7 and L8
+"""Runner tests for the paper lab's L7 and L8 coverage passes
 (scripts/lab_backtest.py --study l7|l8 --coverage-only). No network: the
 fake bars fetcher, fake harness and read-only temp database from
 tests/test_lab_backtest.py, plus injected events and facts fetchers."""
@@ -62,6 +62,27 @@ class FakeValueFacts:
                           "dei": {"EntityCommonStockSharesOutstanding": {"units": {"shares": sh}}}}}
 
 
+class FakeMcaps:
+    """FMP-style daily market values: 1e6 shares (FakeValueFacts' dei count)
+    times the fake as-traded close, so the share-class screen passes; a
+    ``factor`` per symbol scales FMP's value (a share-count mismatch)."""
+
+    def __init__(self, fetch, names, factor=None, missing=()):
+        self.calls = []
+        self.bars = fetch.__class__()(sorted(set(names) | {"SPY"}), None, None, "x")
+        self.factor = dict(factor or {})
+        self.missing = set(missing)
+
+    def __call__(self, sym, start, end):
+        self.calls.append(sym)
+        if sym in self.missing:
+            return []
+        c = self.bars[sym]["Close"]
+        k = self.factor.get(sym, 1.0)
+        return [{"symbol": sym, "date": d.strftime("%Y-%m-%d"), "marketCap": float(v) * 1e6 * k}
+                for d, v in c.items()]
+
+
 def _groups(sector_of):
     by = {}
     for t, s in sector_of.items():
@@ -83,6 +104,7 @@ def _main(env, study, *extra, **kw):  # noqa: F811
     kw.setdefault("fetch", env["fetch"])
     kw.setdefault("events_fetch", FakeEvents())
     kw.setdefault("value_facts_fetch", FakeValueFacts())
+    kw.setdefault("mcap_fetch", FakeMcaps(env["fetch"], NAMES))
     return bt.main(_argv(env, study, *extra), sector_of=_sectors(), peer_groups_fn=_groups, **kw)
 
 
@@ -161,13 +183,23 @@ def test_l8_report_shape(env, capsys):  # noqa: F811
 
 
 @pytest.mark.parametrize("study", ["l7", "l8"])
-def test_the_return_path_is_not_built_yet(env, capsys, study):  # noqa: F811
-    events, facts = FakeEvents(), FakeValueFacts()
-    assert _main(env, study, harness_cls=FakeHarness, events_fetch=events, value_facts_fetch=facts) == 1
-    assert "not built yet" in capsys.readouterr().err
-    assert _main(env, study, "--freeze") == 1
-    assert not env["fetch"].calls and not events.calls and not facts.calls and not FakeHarness.instances
-    assert not (env["out"] / "lab_studies").exists()
+def test_the_return_path_is_built(env, capsys, study):  # noqa: F811
+    # Lab plan PR 4: without --coverage-only the read runs (it was exit 1,
+    # "not built yet", until then). The read's own tests are in
+    # tests/test_lab_backtest_l7_l8_books.py.
+    assert _main(env, study, "--json", harness_cls=FakeHarness) == 2  # a 30-name universe is short
+    rep = json.loads(capsys.readouterr().out)
+    assert "primary_read" in rep and "gate" in rep and not rep.get("coverage_only")
+
+
+def test_l8_coverage_applies_the_share_class_screen(env, capsys):  # noqa: F811
+    mc = FakeMcaps(env["fetch"], NAMES, factor={"S04": 1000.0}, missing={"S05"})
+    _main(env, "l8", "--coverage-only", "--json", mcap_fetch=mc)
+    rep = json.loads(capsys.readouterr().out)
+    assert rep["mv_mismatch_names"] == ["S04"] and rep["share_class_screen"].startswith("FMP market-value")
+    years = {r["year"]: r for r in rep["value_coverage"]}
+    assert years[2016]["mv_mismatch"] > 0 and years[2016]["no_mv_check"] > 0
+    assert set(mc.calls) <= NAMES
 
 
 def test_events_cache_is_reused_and_a_failed_fetch_is_retried(env, capsys):  # noqa: F811
@@ -237,5 +269,5 @@ def test_text_lines_name_the_window_and_split_check(env, capsys):  # noqa: F811
 def test_coverage_only_is_offered_for_l7_and_l8(env, capsys):  # noqa: F811
     assert bt.main(["--study", "l1", "--coverage-only", "--db", str(env["db"])], fetch=env["fetch"]) == 1
     assert "l7, l8" in capsys.readouterr().err
-    assert {"l7", "l8"} <= set(bt.COVERAGE_STUDIES) and set(bt.COVERAGE_ONLY_STUDIES) == {"l7", "l8"}
+    assert {"l7", "l8"} <= set(bt.COVERAGE_STUDIES) and bt.COVERAGE_ONLY_STUDIES == ()
     assert bt.STUDY_FILES["l7"] == "l7_earnings_drift" and bt.STUDY_FILES["l8"] == "l8_value"

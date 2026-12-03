@@ -2,10 +2,12 @@
 scripts/lab_backtest.py
 =======================
 Runs a paper lab study's pre-registered backtest (phase 1 of the paper lab)
-and prints its read. Four studies are built: L1 (risk-managed vs raw
+and prints its read. Six studies are built: L1 (risk-managed vs raw
 momentum, monthly), L3 (a sector-neutral quality composite vs the
-Multifactor rule, quarterly), and L5 and L6 (short-term reversal and low
-volatility, each against the shared equal-weight control). Steps 1 to 7 below are L1's; L3's differences
+Multifactor rule, quarterly), L5 and L6 (short-term reversal and low
+volatility, each against the shared equal-weight control), L7 (post-earnings
+drift, top surprises vs all reporters) and L8 (sector-neutral earnings yield
+vs the shared equal-weight control). Steps 1 to 7 below are L1's; L3's differences
 are listed after them.
 
 What it does, in order
@@ -21,7 +23,12 @@ What it does, in order
    (Apple's 2005 close is about $1.30 after its later splits, though it
    traded near $40), so the rule's $5 price floor would wrongly drop large
    companies before their splits. The rule needs the price as traded.
-   ``--bars-cache`` saves both to one pickle so a re-run does not refetch.
+   Both come from the FMP bar store (``data/eod_bar_store.py``, PR 2b): one
+   admitted job tops the store up (only what it lacks), then the bars are read
+   offline. An incomplete manifest (a refusal, an outage, a symbol not
+   fetched) builds nothing (exit 75 when the job was refused before any
+   request, else 1). ``--bars-cache`` is an atomic snapshot of the store's
+   data, reused only while the store's manifest is unchanged.
 3. **VIX.** FRED ``VIXCLS`` from the local ``macro_history`` table, read-only.
 4. **Universe.** The phase 0 rule (``scripts/build_lab_universe.py``,
    rule version 1) rebuilt at every month end, point in time.
@@ -87,11 +94,28 @@ which L8 and L9 will reuse; the shared random control is exploratory.
 * ``--coverage-only`` prints each arm's membership counts and name turnover
   and stops, before any return is computed (the plan's no-peeking rule).
 
-Studies L7 and L8 (``--study l7`` / ``--study l8``): coverage only
--------------------------------------------------------------------
-Only ``--coverage-only`` is built (lab plan PR 2); without it either study
-exits 1, "not built yet", before anything is fetched. Their return books are
-PR 4, after each coverage table is recorded in its study file.
+Studies L7 and L8 (``--study l7`` / ``--study l8``)
+---------------------------------------------------
+Coverage first (``--coverage-only``, lab plan PR 2), then the read (lab plan
+PR 4; how each rule is read is in the study files' dated notes of
+2026-11-30):
+
+* L7 read: ``validation/lab_events.py::l7_schedules``. Every usable event of
+  a universe name (a member of the latest monthly rebuild on or before its
+  date) with a close on the session before it is bought at the close of the
+  first session after its date and held 60 sessions (all_reporters);
+  top_surprise keeps only s > 0 at or above the 80th percentile of the
+  surprises of the 63 sessions up to and including the event's own. Both
+  equal weight, trading only when the set changes. d_t from the registered
+  2005-01-01 start. The arms are gated; the random and equal-weight controls
+  are exploratory (and give guard B's e_t).
+* L8 read: ``validation/lab_value.py::build_l8_books``. Quarterly, within
+  each sector peer group enter the top 20% by E/P, exit below the top 40%
+  (rounded, at least one), equal weight, against the shared monthly
+  ``lab/control/equal_weight``; both are gated. The share-class screen needs
+  FMP daily market values (``--mcap-cache``): a name whose share-count market
+  value is not within a factor of 1.25 of FMP's, or has no FMP value within
+  7 days, is not ranked.
 
 * L7 (``docs/experiments/l7_earnings_drift.md``, ``validation/lab_events.py``):
   FMP ``/earnings`` rows for every name ever in the monthly universe, read
@@ -109,6 +133,19 @@ PR 4, after each coverage table is recorded in its study file.
   universe. Prints E/P coverage by year and by sector, and the multi-class
   and IFRS-without-dei filers that are not ranked.
 
+Study L10 (``--study l10 --coverage-only``)
+-------------------------------------------
+Coverage only, from a frozen CSV export of the ``insider_stats`` archive
+(``docs/experiments/l10_insider.md``, ``validation/lab_insider.py``):
+``--insider-export CSV --insider-export-sha256 HEX``, both required. The hash
+is checked before anything is read (a missing hash or a mismatch exits 1); no database is opened for the
+export. Prints, by year, the share of universe names with a real row, the
+shares of measured symbol-quarters with a purchase and with each flag, the
+flagged names per rebalance, the junk-filter drops by reason, the fetch-date
+distribution, whether FMP omits no-transaction quarters, and the registered
+STOP verdict. It reads only ``total_purchases`` and ``total_sales`` and
+computes no return and no momentum. Without ``--coverage-only`` it exits 1.
+
 Study L9 (``--study l9``)
 -------------------------
 The luck benchmark (``docs/experiments/l9_random_lottery.md``,
@@ -122,6 +159,18 @@ days) over the full window, 2015 on and each frozen real group's window.
 No L9 strategy is ever a sleeve or a paper arm. ``--coverage-only`` prints
 each strategy's membership counts and name turnover and computes no return. A random strategy failing the gate is
 the expected result, so the exit code is 2 only for a short universe.
+
+Study L4 (``--study l4``)
+-------------------------
+ETF trend vs 60/40 (``docs/experiments/l4_etf_trend.md``, operator OK
+2026-11-30; ``validation/lab_etf_trend.py``). Its own ten ETFs (SPY, EFA, EEM,
+IEF, TLT, TIP, GLD, DBC, VNQ, BIL), fetched like every other bar set (FMP
+dividend-adjusted closes for returns, non-split-adjusted for cost prices) and
+cached with ``--etf-bars-cache``; monthly, both arms from the first month all
+ten have 12 months of history. No stock universe and no random control. The
+stock bars are still loaded (``--bars-cache``, the cache L1, L5 and L6 share)
+for guard B's ``lab/control/equal_weight`` book only. ``--coverage-only``
+prints each ETF's bars and the start month, and computes no return.
 
 It prints no "adopt" or "drop" verdict. The study's decision rule needs the
 12-month paper read too; this prints the backtest half (gate and d_t) and
@@ -153,7 +202,8 @@ frozen read keeps one format:
 
 Usage
 -----
-    # Dry run: fetch, build, print. Needs FMP_API_KEY and the local DB.
+    # Dry run: fetch, build, print. Needs FMP_API_KEY, the local DB and (outside
+    # 20:00-04:00 ET on weekdays) --force for the bar job.
     python -m scripts.lab_backtest --study l1 --bars-cache ~/lab_l1_bars.pkl
 
     # Freeze the read once you are happy the run is clean.
@@ -166,7 +216,9 @@ Usage
         --facts-cache ~/lab_l3_facts.pkl
 
 Exit codes: 0 done, 1 error, 2 a gate or data-coverage problem worth a look
-(an arm failed the gate, or a rebalance had a universe short of 500).
+(an arm failed the gate, or a rebalance had a universe short of 500), 75 the
+bar job was refused before any request (bulk hours, budget; ``--force`` runs
+outside bulk hours).
 """
 from __future__ import annotations
 
@@ -174,10 +226,12 @@ import argparse
 import json
 import logging
 import math
+import os
 import sqlite3
 import sys
+import tempfile
 from dataclasses import asdict, replace
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
@@ -196,6 +250,8 @@ from scripts.build_lab_universe import (  # noqa: E402
 )
 from validation import lab_books, lab_events, lab_price_books, lab_quality, lab_stats, lab_value  # noqa: E402
 from validation import lab_lottery  # noqa: E402
+from validation import lab_insider  # noqa: E402
+from validation import lab_etf_trend  # noqa: E402
 from scripts import lab_guards  # noqa: E402
 
 logger = logging.getLogger("lab_backtest")
@@ -209,7 +265,13 @@ DEFAULT_STARTS = {"l1": "2005-01-01", "l3": "2009-01-01", "l5": "2005-01-01", "l
 #: Studies with a ``--coverage-only`` pass (no returns computed).
 COVERAGE_STUDIES = ("l3", "l5", "l6", "l7", "l8")
 #: Studies whose return books are not built yet: only ``--coverage-only`` runs.
-COVERAGE_ONLY_STUDIES = ("l7", "l8")
+#: Empty since lab plan PR 4 built L7's and L8's books.
+COVERAGE_ONLY_STUDIES: Tuple[str, ...] = ()
+#: L7's backtest start, fixed by its coverage pass (l7_earnings_drift.md, dated
+#: note of 2026-11-27: "the backtest start is fixed by the 80% rule: 2005-01-01").
+L7_STUDY_START = lab_events.L7BookParams().study_start
+#: L8's comparison starts at its first fill on or after this day (l8_value.md).
+L8_STUDY_START = lab_value.L8Params().study_start
 # --- L9 (the random-strategy lottery): registered separately so the other
 # studies' entries above stay untouched. A benchmark only: no L9 strategy is
 # ever a sleeve or a paper arm.
@@ -222,6 +284,23 @@ COVERAGE_STUDIES += ("l9",)
 LOTTERY_GROUP_FILES = ("l1_momentum", "l2_ml_ranker", "l3_quality", "l4_etf_trend",
                        "l5_short_term_reversal", "l6_low_volatility", "l7_earnings_drift", "l8_value")
 # --- end L9
+# --- L10 (insider purchase and selling counts): coverage only, from a frozen
+# CSV export; no read, no freeze, no scheduler entry (docs/experiments/l10_insider.md).
+STUDIES += ("l10",)
+STUDY_FILES["l10"] = "l10_insider"
+DEFAULT_STARTS["l10"] = "2004-01-01"
+COVERAGE_STUDIES += ("l10",)
+# --- end L10
+
+# --- L4 (ETF trend vs 60/40; operator OK 2026-11-30, docs/experiments/l4_etf_trend.md):
+# registered separately so the other studies' entries above stay untouched. It
+# trades its own ten ETFs (validation/lab_etf_trend.py, bars via --etf-bars-cache);
+# the stock bars are loaded as for L1, for guard B's lab/control/equal_weight book.
+STUDIES += ("l4",)
+STUDY_FILES["l4"] = "l4_etf_trend"
+DEFAULT_STARTS["l4"] = "2005-01-01"
+COVERAGE_STUDIES += ("l4",)
+# --- end L4
 #: Price-only studies (``validation/lab_price_books.py``): treatment arm name.
 PRICE_STUDIES = {"l5": "losers", "l6": "low_vol"}
 DEFAULT_START = DEFAULT_STARTS["l1"]
@@ -240,8 +319,33 @@ BarsFetcher = Callable[[List[str], str, str, str], Dict[str, pd.DataFrame]]
 FactsFetcher = Callable[[str], pd.DataFrame]
 #: One symbol's FMP ``/earnings`` rows; ``None`` when the fetch failed.
 EventsFetcher = Callable[[str], Optional[List[Dict[str, Any]]]]
-#: One symbol's trimmed EDGAR company facts (``{}`` when none came back).
-ValueFactsFetcher = Callable[[str], Dict[str, Any]]
+#: One symbol's trimmed EDGAR company facts (``{}`` when EDGAR has none;
+#: ``None`` when the fetch failed).
+ValueFactsFetcher = Callable[[str], Optional[Dict[str, Any]]]
+#: One symbol's FMP market value rows; ``None`` when the fetch failed.
+MarketCapFetcher = Callable[[str, str, str], Optional[List[Dict[str, Any]]]]
+#: Exit code of a ``--freeze`` that was refused because a member's vendor
+#: fetch failed (operator decision 4(a), 2026-11-30): nothing is written, no
+#: return is computed, and the scheduler retries on its next pass.
+FREEZE_REFUSED_EXIT = 3
+#: Exit code of an L8 ``--freeze`` refused because the point-in-time check of
+#: FMP's market values (``lab_value.pit_verdict``) came out ``abort`` (operator
+#: decision, 2026-12-02). Nothing is written and no return or gate is computed.
+#: An abort is a property of FMP's data, not a transient gap, so the scheduler
+#: records it once and stops re-fetching; an ``unmeasurable`` or missing check
+#: exits with ``FREEZE_REFUSED_EXIT`` and is retried like a failed fetch.
+PIT_ABORT_EXIT = 4
+#: Exit code of an L8 ``--freeze`` refused because the PIT check came out
+#: ``bring_to_operator`` (thin market-value coverage, not an abort): the freeze
+#: is held until the operator releases it (``lab_scheduler --release-pit-coverage
+#: l8``, which makes the scheduler pass ``--accept-pit-coverage``). Operator
+#: decision on top of the 2026-12-02 gate, per the 2026-11-30 registration.
+PIT_REVIEW_EXIT = 5
+#: Studies whose read needs per-member vendor fetches (``report["fetch"]``
+#: keys). Their ``--freeze`` is also refused with ``--no-gate`` or a
+#: non-registered ``--start`` (review lr011; the reads of L1, L3, L5, L6 and L9
+#: froze before this rule, through the scheduler, which passes neither).
+FETCHED_INPUTS: Dict[str, Tuple[str, ...]] = {"l7": ("events",), "l8": ("facts", "market_caps")}
 
 
 # ---------------------------------------------------------------------------
@@ -373,34 +477,103 @@ def default_sector_map() -> Dict[str, str]:
     return load_ticker_sectors()
 
 
-def fmp_fetch_bars(tickers: List[str], start: str, end: str, variant: str) -> Dict[str, pd.DataFrame]:
-    """FMP daily OHLCV per symbol for one adjustment ``variant``, with the
-    same reshape path ``scripts/refresh_validations.py`` uses. A symbol that
-    fails is logged and left out, never filled in."""
-    import concurrent.futures
+# --- PR 2b (plan .claude/fmp_bar_store_implementation_plan.md): bars come from
+# the FMP bar store (data/eod_bar_store.py), never from a direct FMP call.
+#: ``--bars-cache`` snapshot format: the store's data, keyed by its manifest.
+SNAPSHOT_KIND = "eod_store_snapshot"
 
-    from data import fmp_client
-    from data.market_data import _fmp_bars_payload_to_df
 
-    def one(sym: str) -> Tuple[str, Optional[pd.DataFrame]]:
+class BarsUnavailable(RuntimeError):
+    """The store could not deliver a complete manifest for this read: nothing
+    is built (fail closed). ``refused`` is the admission cause when the job was
+    refused before any request (exit 75)."""
+
+    def __init__(self, message: str, refused: Optional[str] = None) -> None:
+        super().__init__(message)
+        self.refused = refused
+
+
+def _write_pickle_atomic(path: Path, obj: Any) -> None:
+    """Temp file in the same folder, then ``os.replace``: a crash never leaves a
+    partial pickle behind."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    os.close(fd)
+    try:
+        pd.to_pickle(obj, tmp)
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+def store_bars(symbols: List[str], start: str, end: str, cache: Optional[Path], *,
+               job_name: str = "lab_backtest", force: bool = False) -> Dict[str, Any]:
+    """The lab's bars from the FMP bar store: one admitted job tops the store up
+    (only what it lacks), then an offline read. Raises :class:`BarsUnavailable`
+    unless the manifest is complete, and for any store failure (a busy or
+    broken store, no calendar): nothing is built and the next pass retries.
+    ``cache`` is an atomic snapshot of the store's data, reused only while the
+    manifest is unchanged; failing to write it only warns. ``"end"`` is the
+    last final session served (an unfinished bar is never served)."""
+    import sqlite3 as _sqlite3
+
+    from data import eod_bar_store as ebs
+
+    if not ebs.store_enabled():
+        raise BarsUnavailable("EOD_BAR_STORE_ENABLED is off: the lab is stopped (it reads bars only from the "
+                              "FMP bar store)")
+    variants = [RETURNS_VARIANT, UNIVERSE_VARIANT]
+    try:
+        store = ebs.get_store()
+        manifest = store.run_job(job_name, symbols, variants, start, end, force=force, echo=logger.info)
+        if not manifest.complete:
+            raise BarsUnavailable(f"bars unavailable: {manifest.summary()}", refused=manifest.refused)
+        if cache is not None and Path(cache).exists():
+            try:
+                payload = pd.read_pickle(cache)  # nosec B301 - this script's own snapshot file
+            except Exception as exc:  # noqa: BLE001 -- an unreadable snapshot is rebuilt from the store
+                logger.warning("bars snapshot %s unreadable (%s); reading the store", cache, exc)
+                payload = None
+            if isinstance(payload, dict) and payload.get("kind") == SNAPSHOT_KIND \
+                    and payload.get("manifest_sha") == manifest.manifest_sha:
+                logger.info("using the bars snapshot %s (manifest %s)", cache, manifest.manifest_sha[:12])
+                return dict(payload["data"])
+        e = manifest.end
+        data: Optional[Dict[str, Any]] = None
+        for _attempt in range(2):
+            adj = store.read_wide(symbols, RETURNS_VARIANT, start, e)
+            raw = store.read_wide(symbols, UNIVERSE_VARIANT, start, e)
+            vol = store.read_wide(symbols, UNIVERSE_VARIANT, start, e, column="Volume")
+            # The three reads are separate transactions: a concurrent full
+            # refetch could re-adjust a symbol between them. The manifest is
+            # recomputed after the read and must be unchanged (review finding f).
+            after = store.manifest(symbols, variants, start, e)
+            if after.complete and after.manifest_sha == manifest.manifest_sha:
+                data = {"adj_close": adj, "raw_close": raw, "raw_volume": vol, "requested": len(symbols),
+                        "fetched_returns": int(len(adj.columns)), "fetched_universe": int(len(raw.columns)),
+                        "end": e, "manifest_sha": manifest.manifest_sha, "epoch_sha": manifest.epoch_sha,
+                        "universe_sha": manifest.universe_sha}
+                break
+            logger.warning("the bar store changed during the read (manifest %s -> %s); reading again",
+                           manifest.manifest_sha[:12], after.manifest_sha[:12])
+            manifest = after
+            if not manifest.complete:
+                raise BarsUnavailable(f"bars unavailable: {manifest.summary()}")
+        if data is None:
+            raise BarsUnavailable("the bar store kept changing during the read; nothing built")
+    except BarsUnavailable:
+        raise
+    except (ebs.EodBarsUnavailable, _sqlite3.Error, RuntimeError, ValueError, OSError) as exc:
+        raise BarsUnavailable(f"bar store failure ({type(exc).__name__}: {exc})") from exc
+    if cache is not None:
         try:
-            payload = fmp_client.historical_eod_full_range(sym, variant=variant, from_date=start, to_date=end)
-            frame = _fmp_bars_payload_to_df(payload)
-            if frame is None or frame.empty:
-                return sym, None
-            frame.index = pd.DatetimeIndex(frame.index).normalize()
-            frame = frame[~frame.index.duplicated(keep="last")].sort_index()
-            return sym, frame
-        except Exception as exc:  # noqa: BLE001 -- per-symbol dead-letter
-            logger.warning("no %s bars for %s: %s", variant, sym, exc)
-            return sym, None
-
-    out: Dict[str, pd.DataFrame] = {}
-    with concurrent.futures.ThreadPoolExecutor(max_workers=min(16, max(1, len(tickers)))) as pool:
-        for sym, frame in pool.map(one, tickers):
-            if frame is not None:
-                out[sym] = frame
-    return out
+            _write_pickle_atomic(Path(cache), {"kind": SNAPSHOT_KIND, "manifest_sha": manifest.manifest_sha,
+                                               "manifest": manifest.to_dict(), "data": data})
+        except OSError as exc:  # the read is complete; the snapshot is only a convenience
+            logger.warning("bars snapshot %s not written (%s); the read stands", cache, exc)
+    return data
 
 
 def wide(bars: Dict[str, pd.DataFrame], column: str) -> pd.DataFrame:
@@ -411,26 +584,69 @@ def wide(bars: Dict[str, pd.DataFrame], column: str) -> pd.DataFrame:
     return pd.DataFrame(series).sort_index()
 
 
+def _accepts_job(fetch: Callable[..., Any]) -> bool:
+    import inspect
+
+    try:
+        params = inspect.signature(fetch).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    return any(p.name == "job" or p.kind is inspect.Parameter.VAR_KEYWORD for p in params)
+
+
+def admit_bars_job(name: str, symbols: Sequence[str], start: str, end: str, *, variants: int,
+                   force: bool = False) -> Any:
+    """Admit one FMP bulk job for ``symbols`` x ``variants`` daily-bar windows
+    (plan §4.3: symbols x variants x rows x 140 B, plus a 10% allowance for
+    estimate error). Prints the reservation and the remaining budget to stderr
+    before anything is fetched. Raises ``fmp_usage.NotAdmitted`` (exit 75)
+    unless the WHOLE list is admitted: without the bar store (PR 2b) a prefix
+    could not be kept, so fetching one would only spend budget."""
+    from data import fmp_usage
+
+    per_symbol = fmp_usage.estimate_eod_bytes(start, end, variants=variants)
+    estimates = {s: per_symbol for s in symbols}
+    allowance_mb = max(1.0, 0.1 * per_symbol * len(estimates) / fmp_usage.MB)
+    job = fmp_usage.admit(name, estimates, refetch_allowance_mb=allowance_mb, force=force)
+    print(job.describe(), file=sys.stderr)
+    return job.require_complete()
+
+
 def load_bars(
     symbols: List[str],
     start: str,
     end: str,
-    fetch: BarsFetcher,
-    cache: Optional[Path],
+    fetch: Optional[BarsFetcher] = None,
+    cache: Optional[Path] = None,
     *,
     match_end: bool = True,
+    force: bool = False,
+    job_name: str = "lab_backtest",
 ) -> Dict[str, Any]:
     """Return ``{"adj_close", "raw_close", "raw_volume", "requested",
-    "fetched_returns", "fetched_universe", "end"}``, using ``cache`` when it
-    exists and matches the request, and writing it after a fetch.
+    "fetched_returns", "fetched_universe", "end"}`` (plus the store's
+    ``manifest_sha`` / ``epoch_sha`` / ``universe_sha``).
 
-    ``match_end=False`` (the operator gave no ``--end``) reuses a cache made
-    for the same symbols, start and variants whatever day it ended on, so a
-    coverage run and the read made on a later day use the same bars; the
-    returned ``"end"`` is the cached one. Only a cache that was itself made
-    without ``--end`` is reused this way: one made for an explicit end date
-    (an old window, say) is kept for runs that ask for that date.
+    ``fetch=None`` (production) reads the FMP bar store (:func:`store_bars`):
+    the store is the cache, and ``cache`` is only its atomic snapshot. The
+    store's job is admitted through ``data.fmp_usage`` (PR 2a) for the largest
+    prefix that fits; anything short of a complete manifest raises
+    :class:`BarsUnavailable` and nothing is built.
+
+    An injected ``fetch`` (tests) bypasses the store and keeps the old
+    request-keyed pickle: ``cache`` is used when it exists and matches the
+    request, and written (atomically) after a fetch. ``match_end=False`` (the
+    operator gave no ``--end``) reuses such a cache made for the same symbols,
+    start and variants whatever day it ended on, so a coverage run and the read
+    made on a later day use the same bars; the returned ``"end"`` is the cached
+    one. Only a cache that was itself made without ``--end`` is reused this way.
+    Such a fetch first needs an admitted FMP job for every symbol in both
+    variants (``admit_bars_job``; ``force`` lifts only the bulk-hours rule). A
+    refusal raises ``data.fmp_usage.NotAdmitted`` before any request, and
+    nothing is written.
     """
+    if fetch is None:
+        return store_bars(symbols, start, end, cache, job_name=job_name, force=force)
     key = {"symbols": symbols, "start": start, "end": end,
            "variants": [RETURNS_VARIANT, UNIVERSE_VARIANT]}
     if cache is not None and Path(cache).exists():
@@ -439,14 +655,24 @@ def load_bars(
         same = cached_key == key
         if not same and not match_end and isinstance(cached_key, dict) and payload.get("end_defaulted"):
             same = {k: v for k, v in cached_key.items() if k != "end"} == {k: v for k, v in key.items() if k != "end"}
+        if same and match_end and not bars_reach(payload.get("data") or {}, end):
+            # lr030: a cache written before the fix could hold bars that stop short
+            # of the end it is named for; it is never served for that end.
+            logger.warning("cache %s does not reach %s's last session; refetching", cache, end)
+            same = False
         if same:
             logger.info("using cached bars from %s (ending %s)", cache, cached_key.get("end"))
             data = dict(payload["data"])
             data["end"] = cached_key.get("end")
             return data
         logger.info("cache %s was made for a different request; refetching", cache)
-    adj = fetch(symbols, start, end, RETURNS_VARIANT)
-    raw = fetch(symbols, start, end, UNIVERSE_VARIANT)
+    job = admit_bars_job("lab_backtest.load_bars", symbols, start, end, variants=2, force=force)
+    try:
+        kw = {"job": job} if (job.metered and _accepts_job(fetch)) else {}
+        adj = fetch(symbols, start, end, RETURNS_VARIANT, **kw)
+        raw = fetch(symbols, start, end, UNIVERSE_VARIANT, **kw)
+    finally:
+        job.close()
     data = {
         "adj_close": wide(adj, "Close"),
         "raw_close": wide(raw, "Close"),
@@ -456,10 +682,44 @@ def load_bars(
         "fetched_universe": len(raw),
         "end": end,
     }
-    if cache is not None:
-        Path(cache).parent.mkdir(parents=True, exist_ok=True)
-        pd.to_pickle({"key": key, "data": data, "end_defaulted": not match_end}, cache)
+    if cache is not None and match_end and not bars_reach(data, end):
+        # lr030: never cache under an end date the bars do not reach (a vendor
+        # lag, or a session still forming); the next run fetches again.
+        logger.warning("bars for %s do not reach its last session; %s not written", end, cache)
+    elif cache is not None:
+        _write_pickle_atomic(Path(cache), {"key": key, "data": data, "end_defaulted": not match_end})
     return data
+
+
+def last_session_on_or_before(end: str) -> Optional[date]:
+    """The last NYSE session on or before ``end``; None when the holiday
+    calendar is unavailable."""
+    from shared.market_hours import is_nyse_trading_day
+
+    d = date.fromisoformat(str(end)[:10])
+    for _ in range(15):
+        ok = is_nyse_trading_day(d)
+        if ok is None:
+            return None
+        if ok:
+            return d
+        d -= timedelta(days=1)
+    return None
+
+
+def bars_reach(data: Mapping[str, Any], end: str) -> bool:
+    """Whether both close frames have a bar on the last NYSE session on or
+    before ``end``. False when the calendar is unavailable (nothing cached)."""
+    last = last_session_on_or_before(end)
+    if last is None:
+        return False
+    for col in ("adj_close", "raw_close"):
+        frame = data.get(col)
+        if not isinstance(frame, pd.DataFrame) or frame.empty:
+            return False
+        if pd.Timestamp(frame.index.max()).date() < last:
+            return False
+    return True
 
 
 # ---------------------------------------------------------------------------
@@ -535,6 +795,8 @@ def equal_weight_guard_input(treatment: "lab_books.BookResult", equal_weight: "l
 #: than this many points (as a fraction) deeper than SPY's over the same days.
 #: The same 15 points as the lab's paper safety stop against a control.
 LAB_RELATIVE_DRAWDOWN_POINTS: float = 0.15
+#: Float rounding guard at the relative leg's boundary (as the safety stops use).
+_BOUNDARY_TOL: float = 1e-12
 #: The words a lab gate verdict is read on (frozen reads carry them).
 LAB_GATE_BASIS = lab_stats.LAB_GATE_BASIS
 
@@ -581,7 +843,10 @@ def lab_gate_verdict(summary: Dict[str, Any], arm_returns: pd.Series,
         if arm_dd is None or bench_dd is None:
             rel_reason = "drawdown not measurable; only the absolute leg counts"
         else:
-            rel_pass = bool(arm_dd >= bench_dd - LAB_RELATIVE_DRAWDOWN_POINTS)
+            # "No more than 15 points deeper" passes at exactly 15: the 1e-12 guard
+            # keeps float rounding (-0.18 - 0.15 = -0.32999999999999996) from
+            # failing an arm exactly on the boundary (lr038).
+            rel_pass = bool(arm_dd >= bench_dd - LAB_RELATIVE_DRAWDOWN_POINTS - _BOUNDARY_TOL)
     dd_pass = abs_pass or rel_pass is True
     deployable = bool(dsr_pass and sharpe_pass and dd_pass
                       and summary.get("stress_gate_passed") is not False
@@ -956,17 +1221,58 @@ def fmp_fetch_events(symbol: str) -> Optional[List[Dict[str, Any]]]:
     return fetch_earnings_rows(symbol, strict=True)
 
 
-def edgar_fetch_value_facts(symbol: str) -> Dict[str, Any]:
+def edgar_fetch_value_facts(symbol: str) -> Optional[Dict[str, Any]]:
     """One symbol's EDGAR company facts, trimmed to L8's concepts, through
-    ``data/edgar_fundamentals.py`` (its SEC throttle). ``{}`` when the CIK or
-    the facts cannot be had (the client never raises)."""
+    ``data/edgar_fundamentals.py`` (its SEC throttle and breaker).
+
+    ``{}`` when EDGAR answered that there is nothing: the symbol is not in
+    SEC's (loaded) ticker map, or its company facts are a 404. ``None`` when
+    the fetch failed (the ticker map did not load, the breaker is open, a
+    429/5xx or a transport error), so a failure is never read as "no facts"
+    (operator decision 4(a), 2026-11-30; review lr009/lr024)."""
+    import urllib.error
+
     from data import edgar_fundamentals as ef
 
     cik = ef.get_cik(symbol)
     if not cik:
+        if not ef._cik_cache:  # the ticker map did not load: a failure, not an answer
+            logger.warning("SEC ticker map unavailable; %s's facts not fetched", symbol)
+            return None
         logger.warning("no CIK for %s", symbol)
         return {}
-    return lab_value.trim_companyfacts(ef.fetch_companyfacts(cik))
+    try:
+        payload = json.loads(ef._http_get(ef.SEC_FACTS_URL_TEMPLATE.format(cik=cik)).decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            return {}
+        logger.warning("EDGAR facts for %s failed: HTTP %s", symbol, exc.code)
+        return None
+    except Exception as exc:  # noqa: BLE001 -- per-symbol dead-letter: a failure, retried next run
+        logger.warning("EDGAR facts for %s failed: %s", symbol, exc)
+        return None
+    return lab_value.trim_companyfacts(payload)
+
+
+def fetch_failures(results: Mapping[str, Any], requested: Sequence[str]) -> Dict[str, Any]:
+    """How many of ``requested`` came back failed (``None``), as distinct from
+    the vendor's real empty answer (``[]`` / ``{}``). Recorded in every L7 and
+    L8 read (``report["fetch"]``); a ``--freeze`` with any failure is refused."""
+    failed = sorted(str(s) for s in requested if results.get(s) is None)
+    return {"requested": int(len(requested)), "failed": int(len(failed)), "failed_symbols": failed}
+
+
+def fmp_fetch_market_caps(symbol: str, start: str, end: str) -> Optional[List[Dict[str, Any]]]:
+    """One symbol's FMP daily market values, ``start`` to ``end``
+    (``fmp_client.historical_market_cap``, the shared client). ``None`` when
+    the fetch failed (retried next run); ``[]`` when FMP lists none."""
+    from data import fmp_client
+
+    try:
+        return fmp_client.historical_market_cap(symbol, from_date=start, to_date=end)
+    except Exception as exc:  # noqa: BLE001 -- per-symbol dead-letter
+        logger.warning("no FMP market values for %s: %s", symbol, exc)
+        return None
 
 
 def load_symbol_cache(symbols: Sequence[str], fetch: Callable[[str], Any], cache: Optional[Path], *,
@@ -1017,22 +1323,49 @@ def load_symbol_cache(symbols: Sequence[str], fetch: Callable[[str], Any], cache
 
 
 def l8_universe(data: Dict[str, Any], exclusions: Iterable[str], exclusions_sha: Optional[str],
-                rule: UniverseRule = UniverseRule()) -> Dict[str, Any]:
+                rule: UniverseRule = UniverseRule(), *, extra_sessions: Iterable[Any] = (),
+                results_out: Optional[Dict[pd.Timestamp, Any]] = None) -> Dict[str, Any]:
     """L8's calendar, quarterly signal days (last session of March, June,
-    September and December) and point-in-time universe."""
-    adj = data["adj_close"]
-    if CALENDAR_SYMBOL not in adj.columns or adj[CALENDAR_SYMBOL].dropna().empty:
-        raise RuntimeError("SPY bars are missing; they are the trading calendar")
-    calendar = pd.DatetimeIndex(adj[CALENDAR_SYMBOL].dropna().index)
+    September and December) and point-in-time universe. ``extra_sessions`` as
+    in :func:`lab_calendar` (the live builder's next session, no prices)."""
+    calendar = lab_calendar(data, extra_sessions)
     first_ok = calendar[min(len(calendar) - 1, rule.window)]
     signals = lab_books.month_end_signal_days(calendar, months=lab_value.REBALANCE_MONTHS, start=first_ok)
     universe, diag = lab_books.pit_universe(
         data["raw_close"], data["raw_volume"], calendar, signals,
-        rule=rule, exclusions=exclusions, exclusions_sha256=exclusions_sha,
+        rule=rule, exclusions=exclusions, exclusions_sha256=exclusions_sha, results_out=results_out,
     )
     members = sorted({m for v in universe.values() for m in v})
     return {"calendar": calendar, "signals": signals, "universe": universe, "diagnostics": diag,
             "members": members, "rule": rule, "exclusions_sha256": exclusions_sha}
+
+
+def last_bar_day(data: Dict[str, Any]) -> pd.Timestamp:
+    """The last session with a SPY bar (the live builder's calendar may end
+    with one more session that has no prices)."""
+    return pd.Timestamp(data["adj_close"][CALENDAR_SYMBOL].dropna().index.max())
+
+
+def l7_event_inputs(data: Dict[str, Any], u: Dict[str, Any],
+                    events_by_symbol: Mapping[str, Optional[List[Dict[str, Any]]]],
+                    params: lab_events.L7Params = lab_events.L7Params(), *,
+                    bounded_split: bool = False) -> Dict[str, Any]:
+    """L7's usable events as the coverage pass reads them (registered rules,
+    the split check and its cutoffs), dated no later than the last bar.
+    ``bounded_split`` is the exploratory split flag of decision 4(c) (never the
+    registered read)."""
+    cal = u["calendar"]
+    as_of = last_bar_day(data)
+    members = [m for m in u["members"]]
+    fetched = {s: events_by_symbol.get(s) for s in members if events_by_symbol.get(s) is not None}
+    es = lab_events.usable_events(fetched, as_of=as_of, params=params)
+    cols = [m for m in members if m in data["raw_close"].columns and m in data["adj_close"].columns]
+    splits = lab_events.split_days(data["raw_close"].reindex(cal)[cols], data["adj_close"].reindex(cal)[cols],
+                                   params.split_threshold)
+    split_rows, cutoffs = lab_events.split_check(es.usable, splits, bounded=bounded_split)
+    es = lab_events.apply_split_cutoffs(es, cutoffs)
+    return {"as_of": as_of, "members": members, "fetched": fetched, "event_set": es,
+            "split_rows": split_rows, "cutoffs": cutoffs}
 
 
 def run_l7_coverage(data: Dict[str, Any], u: Dict[str, Any],
@@ -1040,16 +1373,9 @@ def run_l7_coverage(data: Dict[str, Any], u: Dict[str, Any],
                     params: lab_events.L7Params = lab_events.L7Params()) -> Dict[str, Any]:
     """L7's coverage pass: usable events, the split check, coverage by year
     and the registered window. No book, no return."""
-    cal = u["calendar"]
-    as_of = pd.Timestamp(cal[-1])
-    members = [m for m in u["members"]]
-    fetched = {s: events_by_symbol.get(s) for s in members if events_by_symbol.get(s) is not None}
-    es = lab_events.usable_events(fetched, as_of=as_of, params=params)
-    cols = [m for m in members if m in data["raw_close"].columns and m in data["adj_close"].columns]
-    splits = lab_events.split_days(data["raw_close"].reindex(cal)[cols], data["adj_close"].reindex(cal)[cols],
-                                   params.split_threshold)
-    split_rows, cutoffs = lab_events.split_check(es.usable, splits)
-    es = lab_events.apply_split_cutoffs(es, cutoffs)
+    inp = l7_event_inputs(data, u, events_by_symbol, params)
+    as_of, members, fetched, es = inp["as_of"], inp["members"], inp["fetched"], inp["event_set"]
+    split_rows, cutoffs = inp["split_rows"], inp["cutoffs"]
     usable = es.usable
     table = lab_events.coverage_by_year(usable, u["universe"], end=as_of)
     first = usable.groupby("symbol")["event_date"].min() if not usable.empty else pd.Series(dtype="datetime64[ns]")
@@ -1081,15 +1407,35 @@ def run_l7_coverage(data: Dict[str, Any], u: Dict[str, Any],
     }
 
 
+def _mv_check_block(rows: List[Dict[str, Any]], with_market_caps: bool) -> Dict[str, Any]:
+    """The share-class screen's per-year table and the pre-registered
+    point-in-time verdict (l8_value.md, 2026-11-30, later). Pops the raw
+    per-name ratios out of ``rows`` so the printed rows stay small."""
+    if not with_market_caps:
+        return {"mv_check_by_year": [], "pit_check": {"verdict": "unmeasurable",
+                                                      "reasons": ["the share-class screen was not applied"]}}
+    by_year = lab_value.mv_check_by_year(rows)
+    verdict = lab_value.pit_verdict(rows)
+    for r in rows:
+        r.pop("abs_log_mv_ratios", None)
+    return {"mv_check_by_year": by_year, "pit_check": verdict}
+
+
 def run_l8_coverage(data: Dict[str, Any], u: Dict[str, Any], facts: Dict[str, Any], sector_of: Dict[str, str], *,
                     peer_groups_fn: Optional[Callable[..., Any]] = None,
-                    params: lab_value.L8Params = lab_value.L8Params()) -> Dict[str, Any]:
+                    params: lab_value.L8Params = lab_value.L8Params(),
+                    market_caps: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
     """L8's coverage pass: E/P status per name per quarterly signal day, by
-    year and by sector. No book, no return."""
+    year and by sector. No book, no return. With ``market_caps`` (FMP rows or
+    series per symbol) the share-class screen of 2026-11-30 is applied."""
     cal = u["calendar"]
+    mcaps = None if market_caps is None else {s: lab_value.market_cap_series(v) for s, v in market_caps.items()}
     rows = lab_value.l8_coverage(data["raw_close"].reindex(cal), data["adj_close"].reindex(cal), u["universe"],
-                                 facts, sector_of, params=params, peer_groups_fn=peer_groups_fn)
+                                 facts, sector_of, params=params, peer_groups_fn=peer_groups_fn,
+                                 market_caps=mcaps)
+    mv_block = _mv_check_block(rows, market_caps is not None)
     return {
+        **mv_block,
         "study": STUDY_FILES["l8"],
         "coverage_only": True,
         "labels": {"treatment": "cheap", "control": "equal_weight"},
@@ -1097,12 +1443,336 @@ def run_l8_coverage(data: Dict[str, Any], u: Dict[str, Any], facts: Dict[str, An
         "value_by_sector": lab_value.coverage_by_sector(rows),
         "multi_class_names": sorted({n for r in rows for n in r["multi_class_names"]}),
         "ifrs_no_dei_names": sorted({n for r in rows for n in r["ifrs_no_dei_names"]}),
+        "mv_mismatch_names": sorted({n for r in rows for n in r.get("mv_mismatch_names", ())}),
+        "share_class_screen": ("FMP market-value cross-check, factor " + f"{params.mv_band:g}"
+                               if market_caps is not None else "not applied"),
         "coverage_by_rebalance": rows,
         "sectors": _sector_coverage(u["members"], sector_of),
         "l8_inputs": {"edgar_symbols_with_facts": int(sum(1 for f in facts.values() if f))},
         "params": asdict(params),
         "universe": _universe_block(u),
     }
+
+
+def _comparison_start(books: Sequence["lab_books.BookResult"], calendar: pd.DatetimeIndex,
+                      floor: str) -> Optional[pd.Timestamp]:
+    """The first session on or after ``floor`` on which every book has started."""
+    starts = [b.start for b in books]
+    if any(st is None for st in starts):
+        return None
+    cal = pd.DatetimeIndex(calendar)
+    after = cal[cal >= pd.Timestamp(floor)]
+    if not len(after):
+        return None
+    return max([pd.Timestamp(after[0])] + [pd.Timestamp(st) for st in starts])
+
+
+def bounded_split_d_t(data: Dict[str, Any], u: Dict[str, Any],
+                      events_by_symbol: Mapping[str, Optional[List[Dict[str, Any]]]], cost_model: Any,
+                      t0: Optional[pd.Timestamp], *, params: lab_events.L7Params, book_params: lab_events.L7BookParams,
+                      seed: int, n_draws: int, registered_flagged: Mapping[str, Any]) -> Dict[str, Any]:
+    """EXPLORATORY, NOT GATING (operator decision 4(c), 2026-11-30): d_t with
+    the bounded split flag (sqrt(f) < ratio < f * sqrt(f)), so a name whose
+    EPS moved a lot across a split for real keeps its pre-split events. Same
+    books, window and draws as the primary d_t; only the split cutoffs differ.
+    It decides nothing: the registered read is the primary d_t."""
+    cal = u["calendar"]
+    inp = l7_event_inputs(data, u, events_by_symbol, params, bounded_split=True)
+    closes = data["adj_close"].reindex(cal)
+    raw = data["raw_close"].reindex(cal)
+    built = lab_events.l7_schedules(inp["event_set"].usable, raw, closes, u["universe"], params=book_params,
+                                    split_threshold=params.split_threshold)
+    books = {arm: lab_books.simulate_book(arm, closes, built["schedules"][arm], cost_model, SLEEVE_CASH, raw)
+             for arm in ("all_reporters", "top_surprise")}
+    flagged = sorted(inp["cutoffs"])
+    out: Dict[str, Any] = {
+        "exploratory": True, "gating": False,
+        "rule": "split flagged only when sqrt(f) < EPS ratio < f*sqrt(f) (decision 4(c), 2026-11-30)",
+        "split_flagged": flagged,
+        "unflagged_vs_registered": sorted(set(registered_flagged) - set(flagged)),
+        "comparison_start": str(t0.date()) if t0 is not None else None,
+    }
+    if t0 is None:
+        out["d_t"] = {"reason": "unavailable: the registered read has no comparison start"}
+        return out
+    out.update(compare(books["top_surprise"].returns, books["all_reporters"].returns, t0, seed, n_draws))
+    return out
+
+
+def run_l7(data: Dict[str, Any], u: Dict[str, Any],
+           events_by_symbol: Mapping[str, Optional[List[Dict[str, Any]]]], cost_model: Any, *,
+           seed: int = lab_stats.DEFAULT_SEED, n_draws: int = lab_stats.DEFAULT_N_DRAWS,
+           gate: Optional[Callable[..., Dict[str, Any]]] = None,
+           guard_start: Optional[pd.Timestamp] = None,
+           params: lab_events.L7Params = lab_events.L7Params(),
+           book_params: lab_events.L7BookParams = lab_events.L7BookParams()) -> Dict[str, Any]:
+    """L7's books and read (``docs/experiments/l7_earnings_drift.md``):
+    top_surprise against all_reporters, net daily, from the registered
+    2005-01-01 start. The shared random and equal-weight controls are built
+    for the exploratory comparisons (never gated here: the random control's
+    gate is read from the monthly reads L1, L5 and L6 only, and the
+    equal-weight arm's from L5, L6 and L8)."""
+    cal = u["calendar"]
+    inp = l7_event_inputs(data, u, events_by_symbol, params)
+    es = inp["event_set"]
+    usable = es.usable
+    closes = data["adj_close"].reindex(cal)
+    raw = data["raw_close"].reindex(cal)
+    built = lab_events.l7_schedules(usable, raw, closes, u["universe"], params=book_params,
+                                    split_threshold=params.split_threshold)
+    sch = built["schedules"]
+    books: Dict[str, lab_books.BookResult] = {
+        arm: lab_books.simulate_book(arm, closes, sch[arm], cost_model, SLEEVE_CASH, raw)
+        for arm in ("all_reporters", "top_surprise")}
+    books["control"] = lab_books.simulate_book("control", closes, lab_price_books.random_schedule(cal, u["universe"]),
+                                               cost_model, SLEEVE_CASH, raw)
+    books["equal_weight"] = lab_books.simulate_book(
+        "equal_weight", closes, lab_price_books.equal_weight_schedule(cal, u["universe"]), cost_model,
+        SLEEVE_CASH, raw)
+    t0 = _comparison_start([books["top_surprise"], books["all_reporters"]], cal, book_params.study_start)
+    sub0 = max(pd.Timestamp(SUBPERIOD_START), t0) if t0 is not None else None
+    table = lab_events.coverage_by_year(usable, u["universe"], end=inp["as_of"])
+    window = lab_events.window_start(table, end=inp["as_of"], params=params)
+    ev = built["events"]
+    report: Dict[str, Any] = {
+        "study": STUDY_FILES["l7"],
+        "labels": {"treatment": "top_surprise", "control": "all_reporters"},
+        "control_sleeve_id": "lab/l7_earnings_drift/all_reporters",
+        "primary": "d_t = top_surprise - all_reporters, net daily return",
+        "comparison_start": str(t0.date()) if t0 is not None else None,
+        "registered_start": book_params.study_start,
+        "window_recomputed": window,
+        "window_matches_registered": window.get("start_date") == book_params.study_start,
+        "params": asdict(params),
+        "book_params": asdict(book_params),
+        "universe": _universe_block(u),
+        "events": {
+            "rows": int(len(es.rows)),
+            "usable": int(len(usable)),
+            "split_flagged": sorted(inp["cutoffs"]),
+            "by_status": {st: int((ev["status"] == st).sum()) if len(ev) else 0
+                          for st in lab_events.EVENT_STATUSES},
+            "top_surprise": int(ev["top_surprise"].sum()) if len(ev) and "top_surprise" in ev else 0,
+            "holding_intervals": built["intervals"],
+        },
+        "events_by_year": built["events_by_year"],
+        "drops_by_year": es.drops_by_year(),
+    }
+    if t0 is None:
+        report["primary_read"] = {"d_t": {"reason": "unavailable: an arm never held a name"}, "years": None,
+                                  "rho": None, "detectable_sharpe_gain": None, "sharpe_treatment": None,
+                                  "sharpe_control": None, "max_drawdown_treatment": None,
+                                  "max_drawdown_control": None}
+        report["subperiod_2015"] = {"d_t": {}}
+        return report
+    report.update({
+        "primary_read": compare(books["top_surprise"].returns, books["all_reporters"].returns, t0, seed, n_draws),
+        "subperiod_2015": compare(books["top_surprise"].returns, books["all_reporters"].returns, sub0, seed, n_draws),
+        "exploratory": {
+            "gross_d_t": compare(books["top_surprise"].gross_returns, books["all_reporters"].gross_returns, t0,
+                                 seed, n_draws),
+            "top_surprise_vs_control": compare(books["top_surprise"].returns, books["control"].returns, t0,
+                                               seed, n_draws),
+            "all_reporters_vs_control": compare(books["all_reporters"].returns, books["control"].returns, t0,
+                                                seed, n_draws),
+            "top_surprise_vs_equal_weight": compare(books["top_surprise"].returns,
+                                                    books["equal_weight"].returns, t0, seed, n_draws),
+            "all_reporters_vs_equal_weight": compare(books["all_reporters"].returns,
+                                                     books["equal_weight"].returns, t0, seed, n_draws),
+            "d_t_bounded_split_flag": bounded_split_d_t(data, u, events_by_symbol, cost_model, t0, params=params,
+                                                        book_params=book_params, seed=seed, n_draws=n_draws,
+                                                        registered_flagged=inp["cutoffs"]),
+            "revenue_surprise_version": "not computed: exploratory, not built in lab plan PR 4",
+            "surprise_scaled_by_8_quarter_sd": "not computed: exploratory, not built in lab plan PR 4",
+        },
+        "arms": {k: b.summary(t0) for k, b in books.items()},
+        "guard_inputs": {"e_t_vs_equal_weight": equal_weight_guard_input(
+            books["top_surprise"], books["equal_weight"], t0, guard_start, seed=seed, n_draws=n_draws)},
+    })
+    if gate is not None:
+        report["gate"] = {arm: gate(books[arm], t0) for arm in ("top_surprise", "all_reporters")}
+    return report
+
+
+def run_l8(data: Dict[str, Any], u: Dict[str, Any], ew_universe: Dict[str, Any], facts: Dict[str, Any],
+           market_caps: Mapping[str, Any], sector_of: Dict[str, str], cost_model: Any, *,
+           seed: int = lab_stats.DEFAULT_SEED, n_draws: int = lab_stats.DEFAULT_N_DRAWS,
+           gate: Optional[Callable[..., Dict[str, Any]]] = None,
+           peer_groups_fn: Optional[Callable[..., Any]] = None,
+           guard_start: Optional[pd.Timestamp] = None,
+           params: lab_value.L8Params = lab_value.L8Params()) -> Dict[str, Any]:
+    """L8's books and read (``docs/experiments/l8_value.md``): cheap (quarterly,
+    sector-neutral E/P band, with the share-class screen) against the shared
+    monthly ``lab/control/equal_weight``. Both arms are gated (rule 4: the
+    group trades only if both pass); the random control is exploratory."""
+    cal = u["calendar"]
+    mcaps = {s: lab_value.market_cap_series(v) for s, v in market_caps.items()}
+    closes = data["adj_close"].reindex(cal)
+    raw = data["raw_close"].reindex(cal)
+    built = lab_value.build_l8_books(raw, closes, u["universe"], facts, sector_of, mcaps, cost_model,
+                                     sleeve_cash=SLEEVE_CASH, params=params, peer_groups_fn=peer_groups_fn)
+    books: Dict[str, lab_books.BookResult] = dict(built["books"])
+    books["equal_weight"] = equal_weight_book(data, ew_universe, cost_model)
+    ecal = ew_universe["calendar"]
+    books["control"] = lab_books.simulate_book(
+        "control", data["adj_close"].reindex(ecal), lab_price_books.random_schedule(ecal, ew_universe["universe"]),
+        cost_model, SLEEVE_CASH, data["raw_close"].reindex(ecal))
+    t0 = built["comparison_start"]
+    sub0 = max(pd.Timestamp(SUBPERIOD_START), t0) if t0 is not None else None
+    rows = lab_value.l8_coverage(raw, closes, u["universe"], facts, sector_of, params=params,
+                                 peer_groups_fn=peer_groups_fn, market_caps=mcaps)
+    mv_block = _mv_check_block(rows, True)
+    report: Dict[str, Any] = {
+        **mv_block,
+        "study": STUDY_FILES["l8"],
+        "labels": {"treatment": "cheap", "control": "equal_weight"},
+        "control_sleeve_id": lab_price_books.EQUAL_WEIGHT_SLEEVE_ID,
+        "primary": "d_t = cheap - equal_weight, net daily return",
+        "comparison_start": str(t0.date()) if t0 is not None else None,
+        "params": asdict(params),
+        "universe": _universe_block(u),
+        "equal_weight_universe": _universe_block(ew_universe),
+        "value_coverage": lab_value.coverage_by_year(rows),
+        "value_by_sector": lab_value.coverage_by_sector(rows),
+        "mv_mismatch_names": sorted({n for r in rows for n in r.get("mv_mismatch_names", ())}),
+        "share_class_screen": f"FMP market-value cross-check, factor {params.mv_band:g} (l8_value.md, 2026-11-30)",
+        "selection_log": built["log"],
+        "sectors": _sector_coverage(u["members"], sector_of),
+    }
+    if t0 is None or books["equal_weight"].start is None or books["equal_weight"].start > t0:
+        report["primary_read"] = {"d_t": {"reason": "unavailable: cheap never held a name from 2010, or the "
+                                                    "equal-weight arm was not invested by then"},
+                                  "years": None, "rho": None, "detectable_sharpe_gain": None,
+                                  "sharpe_treatment": None, "sharpe_control": None,
+                                  "max_drawdown_treatment": None, "max_drawdown_control": None}
+        report["subperiod_2015"] = {"d_t": {}}
+        return report
+    report.update({
+        "primary_read": compare(books["cheap"].returns, books["equal_weight"].returns, t0, seed, n_draws),
+        "subperiod_2015": compare(books["cheap"].returns, books["equal_weight"].returns, sub0, seed, n_draws),
+        "exploratory": {
+            "gross_d_t": compare(books["cheap"].gross_returns, books["equal_weight"].gross_returns, t0, seed,
+                                 n_draws),
+            "cheap_vs_control": compare(books["cheap"].returns, books["control"].returns, t0, seed, n_draws),
+            "fcf_yield_version": "not computed: exploratory, needs capex facts not in the cache",
+            "book_to_market": "not computed: exploratory, not built in lab plan PR 4",
+            "overlap_with_l3_quality": "not computed: needs L3's books, which this run does not build",
+        },
+        "arms": {k: b.summary(t0) for k, b in books.items()},
+        "guard_inputs": {"e_t_vs_equal_weight": equal_weight_guard_input(
+            books["cheap"], books["equal_weight"], t0, guard_start, seed=seed, n_draws=n_draws)},
+    })
+    if gate is not None:
+        report["gate"] = {arm: gate(books[arm], t0) for arm in ("cheap", "equal_weight")}
+    return report
+
+
+def l10_universe(data: Dict[str, Any], exclusions: Iterable[str], exclusions_sha: Optional[str],
+                 rule: UniverseRule = UniverseRule(),
+                 params: lab_insider.L10Params = lab_insider.L10Params()) -> Dict[str, Any]:
+    """L10's calendar, rebalance days (first session on or after each calendar
+    quarter end plus 45 days) and the lab universe rebuilt on those days (lab
+    rule 1: top 500 by 60-session dollar volume). Dollar volume is not a return."""
+    calendar = lab_calendar(data)
+    first_ok = calendar[min(len(calendar) - 1, rule.window)]
+    signals = lab_insider.rebalance_days(calendar, min_lag_days=params.min_lag_days, start=first_ok)
+    universe, diag = lab_books.pit_universe(
+        data["raw_close"], data["raw_volume"], calendar, signals,
+        rule=rule, exclusions=exclusions, exclusions_sha256=exclusions_sha,
+    )
+    members = sorted({m for v in universe.values() for m in v})
+    return {"calendar": calendar, "signals": signals, "universe": universe, "diagnostics": diag,
+            "members": members, "rule": rule, "exclusions_sha256": exclusions_sha}
+
+
+def run_l10_coverage(export: pd.DataFrame, u: Dict[str, Any], *, export_sha256: Optional[str] = None,
+                     sha256_verified: bool = False, export_path: Optional[str] = None,
+                     params: lab_insider.L10Params = lab_insider.L10Params()) -> Dict[str, Any]:
+    """L10's coverage pass over a frozen insider-count export: junk-filter
+    drops, coverage and flags by year, the fetch-date distribution, whether FMP
+    omits no-transaction quarters, and the STOP rule. No book, no return, no
+    momentum, and no database is opened."""
+    cal = u["calendar"]
+    as_of = pd.Timestamp(cal[-1])
+    reasons = lab_insider.classify_rows(export, as_of, params)
+    rows = lab_insider.coverage_by_rebalance(export, u["universe"], params)
+    by_year = lab_insider.coverage_by_year(rows)
+    return {
+        "study": STUDY_FILES["l10"],
+        "coverage_only": True,
+        "labels": {"treatment": "net_buying", "control": "matched"},
+        "insider_coverage": by_year,
+        "insider_by_rebalance": rows,
+        "drops_by_year": lab_insider.drops_by_year(export, reasons),
+        "drops_total": {why: int((reasons == why).sum()) for why in lab_insider.DROP_REASONS},
+        "kept_rows": int((reasons == "").sum()),
+        "duplicate_kept_rows": lab_insider.duplicate_count(export, as_of, params),
+        "fetch_distribution": lab_insider.fetch_distribution(export, reasons),
+        "omission": lab_insider.omission_check(export, as_of, params),
+        "stop": lab_insider.stop_rule(rows, by_year),
+        "insider_export": {"path": export_path, "sha256": export_sha256, "sha256_verified": bool(sha256_verified),
+                           "drop_as_of": as_of.strftime("%Y-%m-%d"),
+                           **lab_insider.export_summary(export)},
+        "params": asdict(params),
+        "universe": _universe_block(u),
+    }
+
+
+def insider_coverage_lines(report: Dict[str, Any]) -> List[str]:
+    """L10's coverage tables and the STOP verdict. No returns."""
+    e = report["insider_export"]
+    lines = [f"Study {report['study']}: insider-count coverage (no returns computed)",
+             f"Export: {e['rows']} rows, {e['symbols']} symbols, {e['sentinel_rows']} sentinel rows; "
+             f"SHA-256 {e['sha256']} ({'matched the expected hash' if e['sha256_verified'] else 'NOT checked against an expected hash'})",
+             "By year (share of names: any real row, measured; share of measured symbol-quarters: purchase, "
+             "net buying, abnormal selling; flagged names per rebalance: net-buying mean/median, selling mean/median)",
+             "year  rebal  any-row  measured  purchase  net-buy  ab-sell  nb mean/med  sell mean/med"]
+    for r in report["insider_coverage"]:
+        lines.append(
+            f"{r['year']}  {r['rebalances']:>5}  {_fmt(r['with_real_row'], pct=True):>7}  "
+            f"{_fmt(r['measured_share'], pct=True):>8}  {_fmt(r['purchase'], pct=True):>8}  "
+            f"{_fmt(r['net_buying'], pct=True):>7}  {_fmt(r['abnormal_selling'], pct=True):>7}  "
+            f"{r['net_buying_per_rebalance_mean']:>6.1f}/{r['net_buying_per_rebalance_median']:<5.1f}  "
+            f"{r['abnormal_selling_per_rebalance_mean']:>6.1f}/{r['abnormal_selling_per_rebalance_median']:<5.1f}")
+    heads = ("rows", "kept") + lab_insider.DROP_REASONS
+    lines.append("Junk-filter drops by row year (each row under the first rule it fails; rule 4 judged at the "
+                 f"last bar, {e['drop_as_of']}): year  " + "  ".join(heads))
+    for r in report["drops_by_year"]:
+        lines.append(f"{r['year']}  " + "  ".join(str(r[h]) for h in heads))
+    t = report["drops_total"]
+    lines.append("Drops in total: " + ", ".join(f"{k} {v}" for k, v in t.items())
+                 + f"; kept {report['kept_rows']} (repeated symbol-quarters among them: {report['duplicate_kept_rows']})")
+    lines.append("Fetch dates (fetched_at by month): month  rows  kept")
+    for r in report["fetch_distribution"]:
+        lines.append(f"{r['month']}  {r['rows']}  {r['kept']}")
+    o = report["omission"]
+    lines.append(f"Quarters inside each symbol's own span ({o['symbols']} symbols): {o['in_span']} in span, "
+                 f"{o['present']} with a row, {o['missing']} with none ({_fmt(o['missing_share'], pct=True)}); "
+                 f"{o['present_zero']} rows state zero purchases and zero sales "
+                 f"({_fmt(o['present_zero_share'], pct=True)} of rows); {o['present_nan_counts']} rows have a NULL count")
+    lines.append("FMP omits quarters with no transactions: "
+                 + ("cannot tell (no symbol has a row)" if not o["symbols"] else
+                    "yes, the missing quarters are not stored as zero rows" if o["missing"] and not o["present_zero"] else
+                    "partly: zero-count rows exist and so do missing quarters" if o["missing"] else
+                    "no missing quarters inside any span"))
+    s = report["stop"]
+    lines.append(f"Usable years (every rebalance has a measured name): {s['usable_years']} "
+                 f"({', '.join(str(y) for y in s['usable_year_list'])}); registered minimum {s['min_usable_years']}")
+    lines.append(f"Median flagged names per quarter over {s['rebalances']} rebalances: net buying "
+                 f"{_fmt(s['net_buying_median_per_quarter'], digits=1)} "
+                 f"({'below' if s['entry_flag_median_below_25'] else 'at or above'} {s['min_flagged_median']}), "
+                 f"abnormal selling {_fmt(s['abnormal_selling_median_per_quarter'], digits=1)} "
+                 f"({'below' if s['exit_flag_median_below_25'] else 'at or above'} {s['min_flagged_median']}, "
+                 "informational: the registered 25 is the entry tilt's)")
+    lines.append(f"Flag rates (share of measured symbol-quarters): net buying {_fmt(s['net_buying_rate'], pct=True)}, "
+                 f"abnormal selling {_fmt(s['abnormal_selling_rate'], pct=True)} "
+                 f"(exit flag kill rule: outside 1% to 25%: {'yes' if s['exit_flag_rate_outside_1_to_25_percent'] else 'no'})")
+    lines.append("STOP: " + ("YES, " + "; ".join(s["reasons"]) if s["stop"] else
+                             "no (8 or more usable years and a net-buying median of 25 or more)"))
+    u = report["universe"]
+    lines.append(f"Universe: {u['rebalances']} rebalances, {u['short_rebalances']} short of {u['rule']['size']} (smallest {u['min_size']})")
+    lines.extend(_data_lines(report))
+    return lines
 
 
 def events_coverage_lines(report: Dict[str, Any]) -> List[str]:
@@ -1147,7 +1817,8 @@ def value_coverage_lines(report: Dict[str, Any]) -> List[str]:
     heads = {"ranked": "ranked", "with_sector": "sector", "negative_ep": "neg E/P", "error": "error",
              "no_facts": "no facts", "multi_class": "multi-cls", "ifrs_no_dei_shares": "IFRS no dei",
              "no_net_income": "no NI", "stale_net_income": "stale NI", "no_shares": "no shares",
-             "stale_shares": "stale sh", "no_split_data": "no split", "no_price": "no price", "ok": "has E/P"}
+             "stale_shares": "stale sh", "no_split_data": "no split", "no_price": "no price",
+             "no_mv_check": "no MV chk", "mv_mismatch": "MV mismatch", "ok": "has E/P"}
     cols = ("ranked", "with_sector", "negative_ep") + lab_value.STATUSES
     lines = [f"Study {report['study']}: E/P coverage by year (no returns computed; share of members)",
              "year  " + "  ".join(f"{heads.get(c, c):>11}" for c in cols)]
@@ -1158,7 +1829,22 @@ def value_coverage_lines(report: Dict[str, Any]) -> List[str]:
         lines.append(f"  {r['sector']}: {r['member_rebalances']}, {_fmt(r['ranked'], pct=True)}, "
                      f"{r['multi_class']}, {r['ifrs_no_dei_shares']}")
     lines.append(f"Not ranked in this PR: {len(report['multi_class_names'])} multi-class filers, "
-                 f"{len(report['ifrs_no_dei_names'])} IFRS filers without a dei share count")
+                 f"{len(report['ifrs_no_dei_names'])} IFRS filers without a dei share count, "
+                 f"{len(report.get('mv_mismatch_names') or [])} names whose share-count market value "
+                 f"disagreed with FMP's (share-class screen: {report.get('share_class_screen', 'not applied')})")
+    mv_rows = report.get("mv_check_by_year") or []
+    if mv_rows:
+        lines.append("FMP market-value cross-check by year (point-in-time check, l8_value.md 2026-11-30, later):")
+        lines.append("year  checked  mismatch  mismatch%  no_mv_check  no_mv%  median|ln|  p90|ln|")
+        for r in mv_rows:
+            lines.append(f"{r['year']}  {r['checked']:>7}  {r['mv_mismatch']:>8}  "
+                         f"{_fmt(r['mismatch_rate'], pct=True):>9}  {r['no_mv_check']:>11}  "
+                         f"{_fmt(r['no_mv_check_rate'], pct=True):>6}  {_fmt(r['median_abs_log_mv'], digits=4):>10}  "
+                         f"{_fmt(r['p90_abs_log_mv'], digits=4):>7}")
+    pit = report.get("pit_check")
+    if pit:
+        lines.append(f"Point-in-time check verdict: {pit.get('verdict')}"
+                     + (f" ({'; '.join(pit.get('reasons') or [])})" if pit.get("reasons") else ""))
     s = report["sectors"]
     lines.append(f"Names ever in the universe: {s['names']}, with a sector label: {s['with_sector']}")
     u = report["universe"]
@@ -1336,6 +2022,189 @@ def lottery_lines(report: Dict[str, Any]) -> List[str]:
 
 
 # ---------------------------------------------------------------------------
+# L4: ETF trend vs 60/40 (validation/lab_etf_trend.py; operator OK 2026-11-30)
+# ---------------------------------------------------------------------------
+
+L4_CONTROL_SLEEVE_ID = "lab/l4_etf_trend/sixty_forty"
+
+
+def _l4_universe_block(cov: Dict[str, Any], missing_etfs: Sequence[str]) -> Dict[str, Any]:
+    """L4 has no stock universe: its "universe" is the study file's ten ETFs. A
+    rebalance with a data gap, or no complete month at all, counts as short, so
+    the scheduler holds the read for the operator as it does a short universe."""
+    n = len(lab_etf_trend.L4_ETFS)
+    sizes = [n - len(r["missing"]) - (0 if r["traded"] else 1) for r in cov["by_rebalance"]]
+    short = int(cov["short_rebalances"])
+    if cov["start_signal_day"] is None:
+        short = max(short, 1)
+    return {
+        "rule": {"size": n, "etfs": list(lab_etf_trend.L4_ETFS),
+                 "note": "the study file's ten ETFs, fixed; L4 does not use the lab stock universe"},
+        "exclusions_sha256": None,
+        "rebalances": int(cov["rebalances"]),
+        "short_rebalances": short,
+        "min_size": int(min(sizes)) if sizes else 0,
+        "etfs_without_bars": list(missing_etfs),
+        "by_rebalance": cov["by_rebalance"],
+    }
+
+
+def run_l4(data: Dict[str, Any], etf: Dict[str, Any], cost_model: Any, *,
+           seed: int = lab_stats.DEFAULT_SEED, n_draws: int = lab_stats.DEFAULT_N_DRAWS,
+           gate: Optional[Callable[..., Dict[str, Any]]] = None, coverage_only: bool = False,
+           ew_universe: Optional[Dict[str, Any]] = None,
+           guard_start: Optional[pd.Timestamp] = None) -> Dict[str, Any]:
+    """L4's read: trend against sixty_forty on the ten ETFs' bars (``etf``), with
+    guard B's e_t against ``lab/control/equal_weight`` built on the stock bars
+    (``data``, ``ew_universe``) like every other group. With ``coverage_only`` the
+    report holds each ETF's bar coverage and the start month, and no returns."""
+    cal = lab_calendar(etf)
+    etfs = list(lab_etf_trend.L4_ETFS)
+    adj = etf["adj_close"]
+    missing = [s for s in etfs if s not in adj.columns or adj[s].dropna().empty]
+    closes = adj.reindex(index=cal, columns=etfs)
+    trade_prices = etf["raw_close"].reindex(index=cal, columns=etfs)
+    params = lab_etf_trend.L4Params()
+    cov = lab_etf_trend.coverage(closes, params)
+    report: Dict[str, Any] = {
+        "study": STUDY_FILES["l4"],
+        "labels": {"treatment": "trend", "control": "sixty_forty"},
+        "control_sleeve_id": L4_CONTROL_SLEEVE_ID,
+        "primary": "d_t = trend - sixty_forty, net daily return",
+        "params": asdict(params),
+        "universe": _l4_universe_block(cov, missing),
+        "etf_coverage": {k: v for k, v in cov.items() if k != "by_rebalance"},
+        "etf_data": {"symbols_requested": etf.get("requested"), "symbols_with_return_bars": etf.get("fetched_returns"),
+                     "symbols_with_trade_price_bars": etf.get("fetched_universe"), "end": etf.get("end"),
+                     "survivorship": lab_etf_trend.SURVIVORSHIP_NOTE},
+    }
+    if coverage_only:
+        report["coverage_only"] = True
+        return report
+    if str(etf.get("end")) != str(data.get("end")):
+        raise RuntimeError(f"the ETF bars end {etf.get('end')} and the stock bars {data.get('end')}: pass "
+                           "caches made for the same --end")
+    built = lab_etf_trend.build_l4_books(closes, cost_model, sleeve_cash=SLEEVE_CASH, params=params,
+                                         trade_prices=trade_prices,
+                                         random_rules=lab_etf_trend.RANDOM_RULES_N)
+    books: Dict[str, lab_books.BookResult] = built["books"]
+    raw6040 = built["secondary_books"]["sixty_forty_raw"]
+    t0 = built["comparison_start"]
+    sub0 = max(pd.Timestamp(SUBPERIOD_START), t0) if t0 is not None else None
+    spy = closes["SPY"].where(closes["SPY"] > 0)
+    spy_ret = spy / spy.shift(1) - 1.0
+    exploratory: Dict[str, Any] = {
+        "gross_d_t": compare(books["trend"].gross_returns, books["sixty_forty"].gross_returns, t0, seed, n_draws),
+        "spy_worst_months": lab_etf_trend.worst_spy_months(
+            spy_ret, {"trend": books["trend"].returns, "sixty_forty": books["sixty_forty"].returns,
+                      "sixty_forty_raw": raw6040.returns}, cal, t0,
+            last_month_complete=_l4_last_month_complete(cal)),
+        "correlation_with_stock_groups": ("only against lab/control/equal_weight here (below); the other "
+                                          "groups' arms are not built by this run"),
+    }
+    scales = [r["control_scale"] for r in built["log"] if r.get("control_scale") is not None]
+    report.update({
+        "comparison_start": str(t0.date()) if t0 is not None else None,
+        "start_signal_day": (str(built["start_signal_day"].date())
+                             if built["start_signal_day"] is not None else None),
+        "primary": "d_t = trend - sixty_forty (60/40 diluted with BIL to trend's trailing volatility), net daily",
+        "primary_read": compare(books["trend"].returns, books["sixty_forty"].returns, t0, seed, n_draws),
+        "subperiod_2015": compare(books["trend"].returns, books["sixty_forty"].returns, sub0, seed, n_draws),
+        # Decision 2: the unscaled 60/40 difference, disclosed, deciding nothing.
+        "secondary_read_raw_sixty_forty": {
+            "note": "d_t = trend - the unscaled 60/40 (60% SPY, 40% IEF); disclosed secondary, decides nothing",
+            **compare(books["trend"].returns, raw6040.returns, t0, seed, n_draws),
+            "control_summary": raw6040.summary(t0),
+        },
+        "control_risk_match": {
+            "rule": ("60/40 scaled by min(1, vol(trend book) / vol(60/40)) at each signal day, the rest in BIL; "
+                     "vol = sample sd of the last 60 daily log returns of the book at its new weights, closes up "
+                     "to the signal day only"),
+            "months": len(scales),
+            "mean_scale": float(np.mean(scales)) if scales else None,
+            "min_scale": float(np.min(scales)) if scales else None,
+            "months_at_cap": int(sum(1 for x in scales if x >= 1.0)),
+        },
+        "exploratory": exploratory,
+        # Every arm summarized over the comparison window (max drawdown included).
+        "arms": {k: b.summary(t0) for k, b in books.items()},
+    })
+    # Guard B (decision 1): 20 seeded random in/out rules against the same control.
+    report["guard_inputs"] = {"random_etf_rules": {
+        **lab_etf_trend.random_rule_guard(books["trend"], books["sixty_forty"], built["random_books"], t0),
+        "in_share": built["random_rules"]["in_share"], "seeds": built["random_rules"]["seeds"],
+    }}
+    if ew_universe is not None:
+        ew = equal_weight_book(data, ew_universe, cost_model)
+        # Kept for L9's benchmark window only; L4's guard B is the random rules above.
+        report["guard_inputs"]["e_t_vs_equal_weight"] = equal_weight_guard_input(
+            books["trend"], ew, t0, guard_start, seed=seed, n_draws=n_draws)
+        a, b = _window(books["trend"].returns, t0), _window(ew.returns, t0)
+        both = pd.concat([a.rename("t"), b.rename("e")], axis=1, join="inner").dropna()
+        exploratory["trend_vs_equal_weight_rho"] = (lab_stats.return_correlation(both["t"], both["e"])
+                                                    if len(both) else None)
+    if gate is not None:
+        report["gate"] = {arm: gate(books[arm], t0) for arm in ("trend", "sixty_forty")}
+    return report
+
+
+def _l4_last_month_complete(cal: pd.DatetimeIndex) -> bool:
+    """Whether the calendar's last day is its month's last NYSE session (the
+    final month is then complete; review finding lr041). False when the
+    holiday calendar cannot say."""
+    if not len(cal):
+        return False
+    from shared.market_hours import is_nyse_trading_day
+
+    last = pd.Timestamp(cal[-1]).date()
+    d = last
+    for _ in range(15):
+        d = d + timedelta(days=1)
+        ok = is_nyse_trading_day(d)
+        if ok is None:
+            return False
+        if ok:
+            return (d.year, d.month) != (last.year, last.month)
+    return False
+
+
+def l4_read_lines(report: Dict[str, Any]) -> List[str]:
+    """L4's control rule, its disclosed secondary and guard B's random rules."""
+    rm = report.get("control_risk_match") or {}
+    sec = report.get("secondary_read_raw_sixty_forty") or {}
+    sd = sec.get("d_t") or {}
+    rr = (report.get("guard_inputs") or {}).get("random_etf_rules") or {}
+    return [
+        f"Control: 60/40 diluted with BIL to trend's trailing volatility (mean scale "
+        f"{_fmt(rm.get('mean_scale'), digits=2)}, lowest {_fmt(rm.get('min_scale'), digits=2)}, "
+        f"{rm.get('months_at_cap')} of {rm.get('months')} months at 100% 60/40)",
+        f"Secondary (decides nothing): d_t against the unscaled 60/40 {_fmt(sd.get('mean_annualized'), pct=True)} "
+        f"a year, one-sided p = {_fmt(sd.get('p_better'), digits=4)}",
+        f"Guard B (20 random in/out rules vs the same control): trend {_fmt(rr.get('e_t_mean_annualized'), pct=True)} "
+        f"vs their 90th percentile {_fmt(rr.get('lottery_p90'), pct=True)}, beats {rr.get('n_beaten')} of "
+        f"{rr.get('n_rules')}: {'PASS' if rr.get('passes') else 'FAIL'}"
+        + (f" ({rr['reason']})" if rr.get("reason") else ""),
+    ]
+
+
+def l4_coverage_lines(report: Dict[str, Any]) -> List[str]:
+    """L4's bar coverage and start month. No returns."""
+    c = report["etf_coverage"]
+    lines = [f"Study {report['study']}: ETF coverage (no returns computed)"]
+    for e in c["etfs"]:
+        lines.append(f"{e['symbol']}: {e['bars']} bars, {e['first_bar'] or 'none'} to {e['last_bar'] or 'none'}")
+    lines.append(f"First month-end with all ten complete: {c['start_signal_day'] or 'none'} "
+                 f"(first fill {c['first_fill'] or 'none'}); {c['rebalances']} monthly rebalances, "
+                 f"{c['short_rebalances']} with a data gap")
+    for g in c["gaps"]:
+        lines.append(f"  gap {g['signal_day']}: missing {', '.join(g['missing']) or 'none'}"
+                     + ("" if g["traded"] else f"; no fill ({g.get('reason')})"))
+    lines.append(f"Risk ETFs in trend per month: {_fmt(c['mean_risk_etfs_in_trend'], digits=1)} of 9 on average")
+    lines.extend(_data_lines(report))
+    return lines
+
+
+# ---------------------------------------------------------------------------
 # Output
 # ---------------------------------------------------------------------------
 
@@ -1351,11 +2220,15 @@ def summary_lines(report: Dict[str, Any]) -> List[str]:
     """A short plain-text read for the terminal."""
     if report.get("study") == STUDY_FILES["l9"]:
         return lottery_lines(report)
+    if report.get("coverage_only") and report.get("study") == STUDY_FILES["l4"]:
+        return l4_coverage_lines(report)
     if report.get("coverage_only"):
         if "events_coverage" in report:
             return events_coverage_lines(report)
         if "value_coverage" in report:
             return value_coverage_lines(report)
+        if "insider_coverage" in report:
+            return insider_coverage_lines(report)
         return membership_lines(report) if "membership" in report else coverage_lines(report)
     trt, ctl = report["labels"]["treatment"], report["labels"]["control"]
     p = report["primary_read"]
@@ -1378,6 +2251,8 @@ def summary_lines(report: Dict[str, Any]) -> List[str]:
     u = report["universe"]
     lines.append(f"Universe: {u['rebalances']} rebalances, {u['short_rebalances']} short of {u['rule']['size']} (smallest {u['min_size']})")
     lines.extend(_data_lines(report))
+    if report.get("study") == STUDY_FILES["l4"]:
+        lines.extend(l4_read_lines(report))
     for arm, g in (report.get("gate") or {}).items():
         if "error" in g:
             lines.append(f"Gate {arm}: did not run ({g['error']})")
@@ -1432,6 +2307,19 @@ def coverage_lines(report: Dict[str, Any]) -> List[str]:
     ]
     for row in report["coverage_by_year"]:
         lines.append(f"{row['year']}  " + "  ".join(f"{_fmt(row[c], pct=True):>10}" for c in cols))
+    mv_rows = report.get("mv_check_by_year") or []
+    if mv_rows:
+        lines.append("FMP market-value cross-check by year (point-in-time check, l8_value.md 2026-11-30, later):")
+        lines.append("year  checked  mismatch  mismatch%  no_mv_check  no_mv%  median|ln|  p90|ln|")
+        for r in mv_rows:
+            lines.append(f"{r['year']}  {r['checked']:>7}  {r['mv_mismatch']:>8}  "
+                         f"{_fmt(r['mismatch_rate'], pct=True):>9}  {r['no_mv_check']:>11}  "
+                         f"{_fmt(r['no_mv_check_rate'], pct=True):>6}  {_fmt(r['median_abs_log_mv'], digits=4):>10}  "
+                         f"{_fmt(r['p90_abs_log_mv'], digits=4):>7}")
+    pit = report.get("pit_check")
+    if pit:
+        lines.append(f"Point-in-time check verdict: {pit.get('verdict')}"
+                     + (f" ({'; '.join(pit.get('reasons') or [])})" if pit.get("reasons") else ""))
     s = report["sectors"]
     lines.append(f"Names ever in the universe: {s['names']}, with a sector label: {s['with_sector']}")
     u = report["universe"]
@@ -1464,15 +2352,93 @@ def _jsonable(obj: Any) -> Any:
 
 
 def freeze(report: Dict[str, Any], path: Path) -> Path:
-    """Write the read once. Refuses to overwrite: a frozen read stays frozen."""
+    """Write the read once. Refuses to overwrite: a frozen read stays frozen.
+
+    ``execution.lab_files.write_once`` (a unique temp file, fsynced, then
+    hard-linked into place, which fails if the read exists): two concurrent
+    runs can never both write it, and a crash leaves no partial file (lr033;
+    the old exists-check then ``os.replace`` over a fixed temp name could
+    overwrite a read frozen in between). Raises ``FileExistsError`` when the
+    read is already frozen, whoever froze it."""
+    from execution import lab_files
+
     path = Path(path)
-    if path.exists():
+    if not lab_files.write_once(path, json.dumps(_jsonable(report), indent=2, sort_keys=True)):
         raise FileExistsError(f"{path} already exists; a frozen read is never rewritten")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(_jsonable(report), indent=2, sort_keys=True), encoding="utf-8")
-    tmp.replace(path)
     return path
+
+
+def _refuse_freeze(study: str, fetch_block: Mapping[str, Mapping[str, Any]], as_json: bool) -> bool:
+    """Operator decision 4(a), 2026-11-30: an L7 or L8 read is never frozen on
+    a partial fetch. True (refused: nothing written, no return computed) when
+    any member's fetch failed; the scheduler logs the refusal and retries."""
+    failed = {k: v["failed"] for k, v in fetch_block.items() if v.get("failed")}
+    if not failed:
+        return False
+    detail = "; ".join(f"{k}: {n} of {fetch_block[k]['requested']} failed" for k, n in failed.items())
+    if as_json:
+        print(json.dumps(_jsonable({"study": STUDY_FILES[study], "freeze_refused": True,
+                                    "reason": "a member's vendor fetch failed", "fetch": dict(fetch_block)}),
+                         indent=2, sort_keys=True))
+    print(f"--freeze refused for {STUDY_FILES[study]}: {detail}. Nothing written, no return computed; "
+          "retried on the next run.", file=sys.stderr)
+    return True
+
+
+def _refuse_freeze_pit(study: str, pit: Any, as_json: bool, *, accept_coverage: bool = False,
+                       mv_by_year: Any = None) -> Optional[int]:
+    """Operator decisions, 2026-12-02: L8's read is never frozen unless its
+    point-in-time check passed. ``pass`` -> None (freeze). ``abort`` ->
+    ``PIT_ABORT_EXIT``, never overridden. ``bring_to_operator`` ->
+    ``PIT_REVIEW_EXIT`` unless the operator released it (``accept_coverage``).
+    ``unmeasurable``, a missing check or any unknown verdict ->
+    ``FREEZE_REFUSED_EXIT`` (fail closed). Thresholds are the registered
+    ``lab_value.PIT_*``, unchanged."""
+    pit_d = pit if isinstance(pit, Mapping) else {}
+    verdict = pit_d.get("verdict")
+    if verdict == "pass" or (verdict == "bring_to_operator" and accept_coverage):
+        return None
+    reasons = [str(r) for r in (pit_d.get("reasons") or [])]
+    if verdict == "abort":
+        code, why, tail = PIT_ABORT_EXIT, "point-in-time check aborted", "not retried automatically"
+    elif verdict == "bring_to_operator":
+        code, why, tail = (PIT_REVIEW_EXIT, "point-in-time check flagged thin market-value coverage",
+                           "held until the operator releases it")
+    else:
+        code, why, tail = FREEZE_REFUSED_EXIT, "point-in-time check unavailable", "retried on the next run"
+        verdict = verdict if isinstance(verdict, str) else "missing"
+    detail = f"verdict {verdict}" + (": " + "; ".join(reasons) if reasons else "")
+    if as_json:
+        print(json.dumps(_jsonable({"study": STUDY_FILES[study], "freeze_refused": True, "reason": why,
+                                    "pit_check": {"verdict": verdict, "reasons": reasons},
+                                    "mv_check_by_year": mv_by_year or []}),
+                         indent=2, sort_keys=True))
+    print(f"--freeze refused for {STUDY_FILES[study]}: {why} ({detail}). Nothing written, no return or gate "
+          f"computed; {tail}.", file=sys.stderr)
+    return code
+
+
+def write_mv_table(report: Mapping[str, Any], path: Path) -> None:
+    """The L8 market-value cross-check by year as CSV, plus the verdict line."""
+    import csv
+    import io
+
+    cols = ("year", "rebalances", "checked", "mv_mismatch", "mismatch_rate", "no_mv_check", "no_mv_check_rate",
+            "median_abs_log_mv", "p90_abs_log_mv", "n_ratios")
+    buf = io.StringIO()
+    w = csv.writer(buf)
+    w.writerow(cols)
+    for r in report.get("mv_check_by_year") or []:
+        w.writerow([r.get(c) for c in cols])
+    pit = report.get("pit_check") or {}
+    w.writerow([])
+    w.writerow(["verdict", pit.get("verdict"), "early_median", pit.get("early_median"), "late_median",
+                pit.get("late_median")])
+    for reason in pit.get("reasons") or []:
+        w.writerow(["reason", reason])
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(buf.getvalue(), encoding="utf-8")
 
 
 def default_output_dir() -> Path:
@@ -1504,23 +2470,36 @@ def build_parser() -> argparse.ArgumentParser:
                    help="first day of data (default: 2009-01-01 for l3 and l8, 2004-01-01 for l7, "
                         "2005-01-01 for the others)")
     p.add_argument("--end", type=_parse_date, default=None,
-                   help="last day of bars (default today; with --bars-cache, the cached bars' end)")
+                   help=("last day of bars (default: the last final session; the bar store clamps a later "
+                         "date to it). An injected test fetcher with --bars-cache and no --end reuses the "
+                         "cached bars' end; pass --end for paired runs on the store path"))
     p.add_argument("--db", type=Path, default=None, help="local database (opened read-only)")
     p.add_argument("--candidates-file", type=Path, default=None, help="symbols to consider, instead of price_bars")
     p.add_argument("--exclude-file", type=Path, default=DEFAULT_EXCLUDE_FILE)
-    p.add_argument("--bars-cache", type=Path, default=None, help="pickle to reuse fetched bars across runs")
+    p.add_argument("--bars-cache", type=Path, default=None,
+                   help="atomic snapshot of the bar store's data, reused while its manifest is unchanged")
     p.add_argument("--output-dir", type=Path, default=None)
     p.add_argument("--no-gate", action="store_true", help="skip the harness gate (faster look at d_t)")
+    p.add_argument("--accept-pit-coverage", action="store_true",
+                   help="L8 --freeze only: accept a bring_to_operator PIT verdict (the operator's release); "
+                        "never overrides abort, unmeasurable or a missing check")
     p.add_argument("--freeze", action="store_true", help="save the read; refuses if one was saved already")
     p.add_argument("--json", action="store_true", help="print the whole read as JSON")
     p.add_argument("--facts-cache", type=Path, default=None,
                    help="l3, l8: pickle to reuse EDGAR facts across runs (one file per study)")
     p.add_argument("--events-cache", type=Path, default=None,
                    help="l7: pickle to reuse FMP /earnings rows across runs (never the earnings_events table)")
+    p.add_argument("--mcap-cache", type=Path, default=None,
+                   help="l8: pickle to reuse FMP daily market values (the share-class screen) across runs")
+    p.add_argument("--insider-export", type=Path, default=None, metavar="CSV",
+                   help="l10: the frozen insider_stats CSV export (read as a file; no database is opened for it)")
+    p.add_argument("--insider-export-sha256", default=None, metavar="HEX",
+                   help="l10 (required): the export's expected SHA-256; a mismatch refuses the run before anything is read")
     p.add_argument("--coverage-only", action="store_true",
                    help="l3: print each input's coverage by year; l5, l6, l9: print each arm's membership "
                         "counts and name turnover; l7: usable-event coverage and the backtest window; "
-                        "l8: E/P coverage by year and sector. Stops before any return is computed")
+                        "l8: E/P coverage by year and sector; l10: insider-count coverage, flags and the STOP rule. "
+                        "Stops before any return is computed")
     p.add_argument("--guard-window-start", type=_parse_date, default=None, metavar="YYYY-MM-DD",
                    help=("L9's common start (from L9's frozen coverage): guard B's e_t against "
                          "lab/control/equal_weight is computed from the later of this and the read's "
@@ -1529,14 +2508,22 @@ def build_parser() -> argparse.ArgumentParser:
                    help=("--study l9 only: compute L9's distribution over one frozen group's window "
                          "(e.g. l5_short_term_reversal), for a group frozen after L9's own read "
                          "(l9_random_lottery.md item 14). Never frozen by this script."))
+    p.add_argument("--coverage-table", type=Path, default=None, metavar="CSV",
+                   help=("l8 with --coverage-only: also write the FMP market-value cross-check by year "
+                         "(the point-in-time check of l8_value.md, 2026-11-30) to this CSV file"))
+    p.add_argument("--force", action="store_true",
+                   help="run an FMP bar fetch in daytime (04:00-20:00 ET weekdays); logged")
     p.add_argument("--n-draws", type=int, default=lab_stats.DEFAULT_N_DRAWS, help=argparse.SUPPRESS)
+    p.add_argument("--etf-bars-cache", type=Path, default=None,
+                   help="l4: snapshot of its ten ETFs' bars from the FMP bar store (the stock bars stay in --bars-cache)")
     return p
 
 
 def main(argv: Optional[Sequence[str]] = None, *, fetch: Optional[BarsFetcher] = None,
          harness_cls: Any = None, cost_model: Any = None, facts_fetch: Optional[FactsFetcher] = None,
          sector_of: Optional[Dict[str, str]] = None, peer_groups_fn: Optional[Callable[..., Any]] = None,
-         events_fetch: Optional[EventsFetcher] = None, value_facts_fetch: Optional[ValueFactsFetcher] = None) -> int:
+         events_fetch: Optional[EventsFetcher] = None, value_facts_fetch: Optional[ValueFactsFetcher] = None,
+         mcap_fetch: Optional[MarketCapFetcher] = None) -> int:
     args = build_parser().parse_args(argv)
     args.start = args.start or DEFAULT_STARTS[args.study]
     end_given = args.end is not None
@@ -1552,6 +2539,32 @@ def main(argv: Optional[Sequence[str]] = None, *, fetch: Optional[BarsFetcher] =
         print(f"--study {args.study}: the return books are not built yet (lab plan PR 4); "
               "only --coverage-only runs", file=sys.stderr)
         return 1
+    if args.study == "l10" and not args.coverage_only:
+        print("--study l10: only --coverage-only runs (a backtest, if any, needs a dated amendment "
+              "after the coverage note)", file=sys.stderr)
+        return 1
+    export_sha: Optional[str] = None
+    if args.study == "l10":
+        if args.insider_export is None:
+            print("--study l10 needs --insider-export CSV (the frozen export)", file=sys.stderr)
+            return 1
+        if not args.insider_export_sha256:
+            # br15-007: the registration freezes one export by its hash and says the pass
+            # refuses any other file; without an expected hash any file was accepted.
+            print("--study l10 needs --insider-export-sha256 HEX (the frozen export's recorded hash)",
+                  file=sys.stderr)
+            return 1
+        try:
+            export_sha = lab_insider.verify_export(args.insider_export, args.insider_export_sha256)
+        except lab_insider.ExportHashMismatch as exc:
+            print(f"lab backtest: {exc}; nothing read", file=sys.stderr)
+            return 1
+        except OSError as exc:
+            print(f"lab backtest: cannot read the export: {exc}", file=sys.stderr)
+            return 1
+    elif args.insider_export is not None or args.insider_export_sha256 is not None:
+        print("--insider-export and --insider-export-sha256 are for --study l10", file=sys.stderr)
+        return 1
     if args.start >= args.end:
         print("--start must be before --end", file=sys.stderr)
         return 1
@@ -1566,6 +2579,19 @@ def main(argv: Optional[Sequence[str]] = None, *, fetch: Optional[BarsFetcher] =
     if args.freeze and args.n_draws != lab_stats.DEFAULT_N_DRAWS:
         print("a frozen read must use the registered 10,000 draws", file=sys.stderr)
         return 1
+    if args.freeze and args.study in FETCHED_INPUTS:
+        # Review lr011: a frozen read is never re-run, so one with no gate or on a
+        # non-registered data window could never be repaired.
+        if args.no_gate:
+            print("a frozen read must be gated: --freeze with --no-gate is refused", file=sys.stderr)
+            return 1
+        if args.start != DEFAULT_STARTS[args.study]:
+            print(f"a frozen read uses the registered data start {DEFAULT_STARTS[args.study]}, "
+                  f"not {args.start}", file=sys.stderr)
+            return 1
+    if args.coverage_table is not None and not (args.study == "l8" and args.coverage_only):
+        print("--coverage-table is for --study l8 --coverage-only", file=sys.stderr)
+        return 1
     guard_start = pd.Timestamp(args.guard_window_start) if args.guard_window_start else None
     if guard_start is not None and (args.study == "l9" or args.coverage_only):
         print("--guard-window-start is for a group's read, not L9 or --coverage-only", file=sys.stderr)
@@ -1576,6 +2602,7 @@ def main(argv: Optional[Sequence[str]] = None, *, fetch: Optional[BarsFetcher] =
         print(frozen_path.read_text(encoding="utf-8"))
         print(f"{frozen_path} is already frozen; printed it instead of re-running.", file=sys.stderr)
         return 0
+    fetch_block: Optional[Dict[str, Any]] = None
     try:
         db_path = args.db or default_db_path()
         conn = connect_readonly(db_path)
@@ -1587,8 +2614,14 @@ def main(argv: Optional[Sequence[str]] = None, *, fetch: Optional[BarsFetcher] =
             fundamentals = read_fundamentals(conn, symbols) if args.study == "l3" else {}
         finally:
             conn.close()
-        data = load_bars(symbols, args.start, args.end, fetch or fmp_fetch_bars, args.bars_cache,
-                         match_end=end_given)
+        try:
+            data = load_bars(symbols, args.start, args.end, fetch, args.bars_cache, match_end=end_given,
+                             force=args.force, job_name=f"lab_backtest:{args.study}")
+        except BarsUnavailable as exc:
+            print(f"lab backtest: {exc}; nothing built, retried next pass", file=sys.stderr)
+            from data.eod_bar_store import EXIT_REFUSED
+
+            return EXIT_REFUSED if exc.refused else 1
         args.end = data.get("end") or args.end
         if cost_model is None:
             from execution.cost_model import TieredCostModel
@@ -1617,15 +2650,50 @@ def main(argv: Optional[Sequence[str]] = None, *, fetch: Optional[BarsFetcher] =
             events = load_symbol_cache(u["members"], events_fetch or fmp_fetch_events, args.events_cache,
                                        kind="fmp_earnings_rows", as_of=args.end,
                                        keep=lambda rows: rows is not None)
-            report = run_l7_coverage(data, u, events)
+            fetch_block = {"events": fetch_failures(events, u["members"])}
+            if args.freeze and _refuse_freeze(args.study, fetch_block, args.json):
+                return FREEZE_REFUSED_EXIT
+            if args.coverage_only:
+                report = run_l7_coverage(data, u, events)
+            else:
+                report = run_l7(data, u, events, cost_model, n_draws=args.n_draws, gate=gate,
+                                guard_start=guard_start)
+        elif args.study == "l10":
+            u = l10_universe(data, exclusions, ex_sha)
+            report = run_l10_coverage(lab_insider.read_export(args.insider_export), u,
+                                      export_sha256=export_sha,
+                                      sha256_verified=args.insider_export_sha256 is not None,
+                                      export_path=str(args.insider_export))
         elif args.study == "l8":
             u = l8_universe(data, exclusions, ex_sha)
             facts = load_symbol_cache(u["members"], value_facts_fetch or edgar_fetch_value_facts,
                                       args.facts_cache, kind="edgar_l8_value_facts", as_of=args.end,
                                       keep=bool)
-            report = run_l8_coverage(data, u, facts,
-                                     sector_of if sector_of is not None else default_sector_map(),
-                                     peer_groups_fn=peer_groups_fn)
+            mfetch = mcap_fetch or fmp_fetch_market_caps
+            mcaps = load_symbol_cache(u["members"], lambda sym: mfetch(sym, args.start, args.end),
+                                      args.mcap_cache, kind="fmp_market_caps", as_of=args.end,
+                                      keep=lambda rows: rows is not None)
+            fetch_block = {"facts": fetch_failures(facts, u["members"]),
+                           "market_caps": fetch_failures(mcaps, u["members"])}
+            if args.freeze and _refuse_freeze(args.study, fetch_block, args.json):
+                return FREEZE_REFUSED_EXIT
+            sectors = sector_of if sector_of is not None else default_sector_map()
+            if args.freeze:
+                # 2026-12-02: the PIT check gates the freeze, before any book or gate is computed.
+                pit_report = run_l8_coverage(data, u, facts, sectors, peer_groups_fn=peer_groups_fn,
+                                             market_caps=mcaps)
+                pit_code = _refuse_freeze_pit(args.study, pit_report.get("pit_check"), args.json,
+                                              accept_coverage=args.accept_pit_coverage,
+                                              mv_by_year=pit_report.get("mv_check_by_year"))
+                if pit_code is not None:
+                    return pit_code
+            if args.coverage_only:
+                report = run_l8_coverage(data, u, facts, sectors, peer_groups_fn=peer_groups_fn,
+                                         market_caps=mcaps)
+            else:
+                report = run_l8(data, u, price_universe(data, exclusions, ex_sha), facts, mcaps, sectors,
+                                cost_model, n_draws=args.n_draws, gate=gate, peer_groups_fn=peer_groups_fn,
+                                guard_start=guard_start)
         elif args.study == "l9":
             u = price_universe(data, exclusions, ex_sha)
             group_windows = lottery_group_windows(output_dir)
@@ -1642,6 +2710,22 @@ def main(argv: Optional[Sequence[str]] = None, *, fetch: Optional[BarsFetcher] =
                                        coverage_only=args.coverage_only,
                                        group_windows=group_windows,
                                        only_group_windows=args.lottery_window_for is not None)
+        elif args.study == "l4":
+            # Its ten ETFs come through the FMP bar store like the stock bars
+            # (fetch=None in production; never a direct FMP call), as their own job.
+            try:
+                etf = load_bars(list(lab_etf_trend.L4_BAR_SYMBOLS), args.start, args.end, fetch,
+                                args.etf_bars_cache, match_end=end_given, force=args.force,
+                                job_name="lab_backtest:l4_etf")
+            except BarsUnavailable as exc:
+                print(f"lab backtest: L4 ETF bars: {exc}; nothing built, retried next pass", file=sys.stderr)
+                from data.eod_bar_store import EXIT_REFUSED
+
+                return EXIT_REFUSED if exc.refused else 1
+            report = run_l4(data, etf, cost_model, n_draws=args.n_draws,
+                            gate=None if args.coverage_only else gate, coverage_only=args.coverage_only,
+                            ew_universe=None if args.coverage_only else price_universe(data, exclusions, ex_sha),
+                            guard_start=guard_start)
         elif args.study in PRICE_STUDIES:
             u = price_universe(data, exclusions, ex_sha)
             report = run_price_study(args.study, data, u, cost_model, n_draws=args.n_draws,
@@ -1661,6 +2745,8 @@ def main(argv: Optional[Sequence[str]] = None, *, fetch: Optional[BarsFetcher] =
                 "edgar_symbols_with_rows": int(sum(1 for f in facts.values() if f is not None and not f.empty)),
                 "fundamentals_symbols": int(len(fundamentals)),
             }
+        if fetch_block is not None:
+            report["fetch"] = fetch_block
         report["data"] = {
             "start": args.start,
             "end": args.end,
@@ -1668,6 +2754,9 @@ def main(argv: Optional[Sequence[str]] = None, *, fetch: Optional[BarsFetcher] =
             "symbols_with_return_bars": data["fetched_returns"],
             "symbols_with_universe_bars": data["fetched_universe"],
             "vix_days": int(len(vix)),
+            # PR 2b: which store state the read was built on (None for an injected fetcher).
+            "manifest_sha": data.get("manifest_sha"),
+            "epoch_sha": data.get("epoch_sha"),
             "candidates_source": str(args.candidates_file) if args.candidates_file else "price_bars",
             "survivorship": "candidates are symbols that exist today; see lab_README.md rule 1",
         }
@@ -1675,6 +2764,11 @@ def main(argv: Optional[Sequence[str]] = None, *, fetch: Optional[BarsFetcher] =
         print(str(exc), file=sys.stderr)
         return 1
     except Exception as exc:  # noqa: BLE001 -- top-level CLI error
+        from data.fmp_usage import NotAdmitted
+
+        if isinstance(exc, NotAdmitted):
+            print(f"FMP job not admitted; nothing fetched or written: {exc}", file=sys.stderr)
+            return exc.exit_code
         logger.error("lab backtest failed: %s", exc, exc_info=True)
         print(f"lab backtest failed: {exc}", file=sys.stderr)
         return 1
@@ -1691,9 +2785,19 @@ def main(argv: Optional[Sequence[str]] = None, *, fetch: Optional[BarsFetcher] =
     else:
         print("\n".join(summary_lines(report)))
     if report.get("coverage_only"):
+        if args.coverage_table is not None:
+            write_mv_table(report, args.coverage_table)
+            print(f"Market-value cross-check by year written to {args.coverage_table}", file=sys.stderr)
         return 2 if report["universe"]["short_rebalances"] > 0 else 0
     if args.freeze:
-        print(f"Frozen read saved to {freeze(report, frozen_path)}")
+        try:
+            print(f"Frozen read saved to {freeze(report, frozen_path)}")
+        except FileExistsError:
+            # Another run froze it while this one computed: that file stands and
+            # this run's result is discarded, never written over it (lr033).
+            print(f"{frozen_path} was frozen by another run while this one computed; this run's "
+                  "result was discarded and the frozen read is unchanged.", file=sys.stderr)
+            return 0
     gate_problem = any(not g.get("deployable") for g in (report.get("gate") or {}).values()
                        if isinstance(g, dict))
     short = report["universe"]["short_rebalances"] > 0

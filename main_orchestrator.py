@@ -272,6 +272,11 @@ def compute_xsec_momentum_ranks(
 # in the cycle universe (docs/known_issues/daemon_benchmark_spy_leak.md).
 BENCHMARK_SYMBOLS = ("SPY",)
 
+#: Bound on the fundamentals last-known-good read (local JSON files plus one
+#: SQLite query; see _fundamentals_last_known_good). Not a tunable: it only
+#: guards against a hung disk, the reads normally take well under a second.
+_LKG_FILL_TIMEOUT_SECONDS = 30.0
+
 
 def _new_sink_if_supported(fetch_fn):
     """A fresh ``PartialResults`` when ``fetch_fn`` takes a ``sink`` keyword, else None."""
@@ -338,6 +343,7 @@ def _salvage_partial(
     required: frozenset = frozenset(),
     benchmarks: frozenset = frozenset(),
     report: Optional[dict] = None,
+    fills: Optional[dict] = None,
 ) -> dict:
     """The dead-letter result for a failed batch sub-fetch.
 
@@ -366,6 +372,16 @@ def _salvage_partial(
 
     ``report`` (optional) gets one entry per salvage attempt under ``label``
     so the caller can mark the cycle as partial.
+
+    ``fills`` (optional, fundamentals only): last-known-good entries
+    (``data.fundamentals_fallback.last_known_good_fills``) for symbols that
+    did not finish. A symbol that finished -- with data or with none -- is
+    never replaced by a fill (fresh wins; a no-data symbol drops out exactly
+    as in a complete batch). Coverage is measured on fresh + filled, and the
+    report entry then also carries ``filled``, ``fresh_coverage``,
+    ``filled_oldest_as_of``, ``filled_sources``, ``filled_price_dropped`` and
+    ``absent``. Below the floor the whole batch, fills included, is discarded
+    as before. ``None`` keeps the exact pre-fill behavior and entry shape.
     """
     if sink is None:
         return {}
@@ -379,7 +395,28 @@ def _salvage_partial(
     # upper-cased symbols), so case variants like 'brk-b'/'BRK-B' count once
     # on both sides of the coverage ratio.
     kept_n = len(kept_upper)
-    coverage = (kept_n / requested) if requested > 0 else 0.0
+    # Last-known-good fills, only for symbols that did not finish at all.
+    filled: dict = {}
+    filled_as_ofs: list = []
+    filled_sources: dict = {}
+    filled_price_dropped = 0
+    filled_upper: set = set()
+    for sym, fill in (fills or {}).items():
+        up = str(sym).upper()
+        if up in kept_upper or up in no_data or up in filled_upper:
+            continue
+        if not isinstance(fill, dict) or not isinstance(fill.get("info"), dict):
+            continue
+        filled_upper.add(up)
+        filled[sym] = {"info": fill["info"], "dividends": fill.get("dividends")}
+        if fill.get("as_of"):
+            filled_as_ofs.append(str(fill["as_of"]))
+        src = str(fill.get("source") or "unknown")
+        filled_sources[src] = filled_sources.get(src, 0) + 1
+        if fill["info"].get("_stale_price_basis") == "dropped":
+            filled_price_dropped += 1
+    filled_n = len(filled)
+    coverage = ((kept_n + filled_n) / requested) if requested > 0 else 0.0
     must_finish = set(required) | set(benchmarks)
     missing_required = sorted(must_finish - kept_upper - no_data)
     required_no_data = sorted(must_finish & no_data)
@@ -392,12 +429,28 @@ def _salvage_partial(
         "required_no_data": required_no_data,
         "salvaged": False,
     }
+    if fills is not None:
+        entry.update({
+            "filled": filled_n,
+            "fresh_coverage": round((kept_n / requested) if requested > 0 else 0.0, 4),
+            "filled_oldest_as_of": min(filled_as_ofs) if filled_as_ofs else None,
+            "filled_sources": filled_sources,
+            "filled_price_dropped": filled_price_dropped,
+            "absent": max(0, requested - kept_n - filled_n),
+        })
+        oldest = f"oldest as-of {entry['filled_oldest_as_of']}" if filled_as_ofs else "none"
+        telemetry.warning(
+            f"{label}: {kept_n} fresh + {filled_n} last-known-good ({oldest}) of "
+            f"{requested}; {entry['absent']} absent "
+            "(FUNDAMENTALS_STALE_FALLBACK_MAX_DAYS)."
+        )
     if report is not None:
         report[label] = entry
-    if not kept or coverage < min_coverage:
+    if not (kept or filled) or coverage < min_coverage:
         telemetry.warning(
-            f"{label} fetch timed out with {kept_n}/{requested} symbols finished "
-            f"({coverage:.0%} < DATA_FETCH_PARTIAL_MIN_COVERAGE {min_coverage:.0%}); "
+            f"{label} fetch timed out with {kept_n}/{requested} symbols finished"
+            + (f" + {filled_n} last-known-good" if fills is not None else "")
+            + f" ({coverage:.0%} < DATA_FETCH_PARTIAL_MIN_COVERAGE {min_coverage:.0%}); "
             "discarding the partial batch."
         )
         return {}
@@ -423,9 +476,55 @@ def _salvage_partial(
         )
     telemetry.warning(
         f"{label} fetch timed out; keeping the {kept_n}/{requested} symbols that "
-        "finished before the deadline (DATA_FETCH_KEEP_PARTIAL_ON_TIMEOUT)."
+        "finished before the deadline (DATA_FETCH_KEEP_PARTIAL_ON_TIMEOUT)"
+        + (f" plus {filled_n} last-known-good." if filled_n else ".")
     )
+    if filled:
+        merged = dict(kept)
+        merged.update(filled)
+        return merged
     return kept
+
+
+async def _fundamentals_last_known_good(sink, fund_tickers, tech_raw: dict, *, timeout: float):
+    """Last-known-good fills for the fundamentals symbols that did not finish
+    before the timeout (``data/fundamentals_fallback.py``), or ``None`` when
+    ``settings.FUNDAMENTALS_STALE_FALLBACK_MAX_DAYS`` is 0 (fill off: the
+    salvage behaves exactly as before).
+
+    Closes the sink first (``_salvage_partial`` closes it again, a no-op), so
+    the set of finished symbols is frozen before it is read. The reads (small
+    JSON files and one SQLite query) run in a worker thread under their own
+    bound; a failure or a timeout there means no fills, never a crash.
+    """
+    try:
+        max_days = int(getattr(settings, "FUNDAMENTALS_STALE_FALLBACK_MAX_DAYS", 0) or 0)
+    except (TypeError, ValueError):
+        max_days = 0
+    if max_days <= 0:
+        return None
+    sink.close()
+    finished = {str(s).upper() for s in sink.snapshot()} | {
+        str(s).upper() for s in sink.no_data_snapshot()
+    }
+    unfinished = [s for s in dict.fromkeys(fund_tickers) if str(s).upper() not in finished]
+    if not unfinished:
+        return {}
+    from data.fundamentals_fallback import last_known_good_fills
+
+    # The reads are local, so a small bound is plenty; never longer than the
+    # fetch timeout itself.
+    bound = max(1.0, min(float(timeout), _LKG_FILL_TIMEOUT_SECONDS))
+    try:
+        return await asyncio.wait_for(
+            asyncio.to_thread(
+                last_known_good_fills, unfinished, max_age_days=max_days, tech_raw=tech_raw,
+            ),
+            timeout=bound,
+        )
+    except Exception as exc:  # noqa: BLE001 - CONSTRAINT #6: no fills
+        telemetry.warning(f"Fundamentals last-known-good fill unavailable: {exc!r}")
+        return {}
 
 
 async def fetch_all_data_async(
@@ -555,9 +654,29 @@ async def fetch_all_data_async(
         # timed-out fetch cannot fill it later.
         macro_raw, macro_report["fabricated_keys"], macro_report["as_of"] = macro_raw
 
+    # The technical batch is settled first: a fundamentals last-known-good
+    # fill restamps its price-dependent fields to this cycle's closes.
+    tech_raw = results[2]
+    if isinstance(tech_raw, Exception):
+        telemetry.warning(f"Technical pricing data fetch failed (dead-letter): {_describe(tech_raw)}")
+        requested_upper = frozenset(str(s).upper() for s in tech_symbols)
+        tech_benchmarks = frozenset(BENCHMARK_SYMBOLS) & requested_upper
+        tech_required = (required_upper & requested_upper) - tech_benchmarks
+        tech_raw = _salvage_partial(
+            tech_raw, tech_sink, requested=len(requested_upper), label="Technical pricing",
+            min_coverage=min_coverage,
+            required=tech_required, benchmarks=tech_benchmarks, report=partial_report,
+        )
+
     fund_raw = results[1]
     if isinstance(fund_raw, Exception):
         telemetry.warning(f"Fundamentals data fetch failed (dead-letter): {_describe(fund_raw)}")
+        fund_fills = None
+        if fund_sink is not None and isinstance(fund_raw, TimeoutError):
+            fund_fills = await _fundamentals_last_known_good(
+                fund_sink, fund_tickers, tech_raw if isinstance(tech_raw, dict) else {},
+                timeout=_timeout,
+            )
         # Same coverage floor as the technical batch: cross-sectional factors
         # (signals/multifactor.py z-scores) over a handful of symbols that
         # happened to finish are meaningless, so a thin batch stays {}.
@@ -570,18 +689,7 @@ async def fetch_all_data_async(
             label="Fundamentals",
             min_coverage=min_coverage,
             report=partial_report,
-        )
-
-    tech_raw = results[2]
-    if isinstance(tech_raw, Exception):
-        telemetry.warning(f"Technical pricing data fetch failed (dead-letter): {_describe(tech_raw)}")
-        requested_upper = frozenset(str(s).upper() for s in tech_symbols)
-        tech_benchmarks = frozenset(BENCHMARK_SYMBOLS) & requested_upper
-        tech_required = (required_upper & requested_upper) - tech_benchmarks
-        tech_raw = _salvage_partial(
-            tech_raw, tech_sink, requested=len(requested_upper), label="Technical pricing",
-            min_coverage=min_coverage,
-            required=tech_required, benchmarks=tech_benchmarks, report=partial_report,
+            fills=fund_fills,
         )
 
     telemetry.info("Data fetching completed successfully (with dead-letter isolation).")
@@ -2080,16 +2188,17 @@ async def _execute_broker_orders(
         # tradable cycle, usually 04:00 ET pre-market, so the daily loss limit
         # is measured from the prior-close marks of that cycle and includes
         # the overnight / pre-market gap (a changed default, disclosed). Without one the
-        # gate blocks BUYs (fail closed); SELLs still pass. Not recorded from
-        # a book with a cost-basis-estimated mark (its equity is a guess).
+        # gate blocks BUYs (fail closed); SELLs still pass. A book with
+        # positions valued at cost (no live quote) is recorded only while
+        # that part is measurable, long and within
+        # RISK_GATE_MAX_UNPRICED_EQUITY_FRACTION (execution/unpriced_marks.py,
+        # 2026-11-30); the value returned adds back the above-cost gain of
+        # names unpriced at the start and priced now.
         # This function is only reached on a real-data cycle
         # (BrokerExecutionStep returns first on a synthetic one).
         from execution import start_of_day_equity as _sod_store
         _now_sod = datetime.now(timezone.utc)
-        if account is not None and not any(getattr(p, "mark_is_estimated", False) for p in open_pos):
-            start_of_day_equity = _sod_store.record_if_new_session(account.equity, _now_sod)
-        else:
-            start_of_day_equity = _sod_store.get(_now_sod)
+        start_of_day_equity = _sod_store.for_risk_gate(account, open_pos, _now_sod)
 
         # Paper sleeves (forward-test: execution/forward_test_sleeves.py;
         # signal-module: execution/module_sleeves.py) are other strategies'
@@ -4481,6 +4590,7 @@ async def _main_body_impl(effective_dry_run: bool, strict: bool = False,
         StrategyForwardTestStep,
         ModuleSleeveStep,
         LabSleeveStep,
+        DiscoveryWatchlistStep,
         StateSnapshotStep
     )
 
@@ -4522,6 +4632,8 @@ async def _main_body_impl(effective_dry_run: bool, strict: bool = False,
             RuleArmSleeveStep(),
             # The paper lab's sleeves, on their own ledger (execution/lab_sleeves.py).
             LabSleeveStep(),
+            # After every trading step: a watchlist change applies next cycle.
+            DiscoveryWatchlistStep(),
             StateSnapshotStep(),
         ]
 

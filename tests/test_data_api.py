@@ -1163,6 +1163,7 @@ class TestDataSyncWrite:
 
         def _fetch(force=False, **kw):
             captured["force"] = force
+            captured["allow_live_fetch"] = kw.get("allow_live_fetch", True)
             return object()
 
         monkeypatch.setattr(data_api, "fetch_account_snapshot", _fetch)
@@ -1172,6 +1173,10 @@ class TestDataSyncWrite:
             with mock.patch.object(settings, "UNIVERSE_SYNC_ENABLED", True):
                 client.post("/data/sync", headers={"Authorization": "Bearer secret"})
         assert captured["force"] is False
+        # sw152: cache only, even with ROBINHOOD_AUTO_REFRESH_ENABLED on --
+        # the default allow_live_fetch=True would let Tier 3 start a
+        # device-approval login from this handler.
+        assert captured["allow_live_fetch"] is False
 
     def test_tolerates_missing_account_snapshot(self, monkeypatch):
         def _fetch(**kw):

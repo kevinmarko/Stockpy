@@ -4304,3 +4304,30 @@ false at the next retrain.
 `python scripts/train_meta_labelers.py` (or `python -m scripts.retrain_models` for both), and
 `python -m scripts.refresh_validations --strategies lgbm_ranker --workers 1`; record the results here
 and in [`signals/lgbm_ranker.md`](signals/lgbm_ranker.md).
+
+## 2026-12-01 — `refresh_validations` reads the FMP bar store; `bars_served_through` (PR 2b)
+
+`scripts/refresh_validations.py` now reads daily bars from `data/eod_bar_store.py` (one admitted job,
+`need_ohlc=True`, then offline reads; plan `.claude/fmp_bar_store_implementation_plan.md`). `--end` is
+clamped to the last FINAL NYSE session (an unfinished end bar is never served) and every result records it
+as `bars_served_through` (also in the `--json` line). An incomplete store manifest fails the price download
+closed ("Price download failed: FMP bars unavailable ..."); nothing is validated on partial data, except
+that a ticker FMP refuses outright (a 404 or a refused parameter value) is absent, like a ticker with no
+bars. A refused job exits 75; a job admitted for a budget prefix only fails with `PartialAdmission` (exit
+1). The
+harness's SPY overlay reads the same store and is "unavailable" (no yfinance tier) when SPY is not covered.
+Daytime manual runs need `--force` (bulk hours). No gate threshold, strategy or verdict changed.
+
+## 2026-12-02 — Lab L10 (`l10_insider`): coverage STOP, kill rule applied (no gate run)
+
+L10 never reached the deployability gate: its pre-registered coverage-only pass stops the study before any
+backtest. Recorded here per its "Order of work" step 4 ("either way").
+
+| Run | Export | Usable years (≥ 8) | Net-buying names per quarter, median (≥ 25) | Verdict |
+|---|---|---|---|---|
+| 2026-12-01 | `insider_stats_export_2026-12-01.csv` (33,509 rows, tracked symbols only) | 0 | 9 | STOP (archive gap) |
+| 2026-12-02 | `insider_stats_export_2026-12-02.csv` (64,041 rows, after the one-time fill of 435 members) | 23 | 23 | STOP |
+
+The fill was a dated amendment made before the download (operator decision of 2026-12-01), limited to one fetch
+and one repeat. The second STOP applies the kill rule: insider data is out of consideration until 2027-12-02.
+No return was computed or read; no threshold was changed. Detail: `docs/experiments/l10_insider.md`.
