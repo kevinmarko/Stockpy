@@ -432,14 +432,19 @@ def estimate_win_rate_and_payoff_per_strategy(
     losses = ret[ret < 0]
     p = float(len(wins)) / n_trades
 
-    if losses.empty or wins.empty:
+    if losses.empty:
         return p, float("nan"), n_trades
 
     avg_loss = float(abs(losses.mean()))
     if avg_loss < 1e-12:
         return p, float("nan"), n_trades
 
-    avg_win = float(wins.mean())
+    # Losses but no wins: avg_win = 0, so b = 0 and Kelly is 0 -- the
+    # aggregate path's convention (sw076, 2026-11). This used to return
+    # b = NaN, which kelly_sizing_for_strategy read as "cold start" and
+    # answered with a full vol-target weight for a strategy that had lost
+    # on every one of its >= min_trades trades.
+    avg_win = float(wins.mean()) if not wins.empty else 0.0
     b = _finite_or_nan(avg_win / avg_loss)
     return p, b, n_trades
 

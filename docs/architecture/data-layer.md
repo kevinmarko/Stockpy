@@ -296,6 +296,9 @@ never `last_price`.
   (`_FundamentalsCache.put`), is never written to the disk cache (`_fund_disk_put`) and is never upserted by
   `HistoricalStore.get_fundamentals`/`get_fundamentals_raw` (`_fundamentals_payload_is_empty`). A partial
   payload (some finite fields) is still served and cached as before.
+- **`get_history_incremental`: a failed delta caches nothing (2026-11-30, sw255).** A delta `fetch_fn` that
+  returns `None` (the failed-fetch signal) serves the cached series without persisting, so `last_fetched_at`
+  is not advanced and the next call retries (it used to re-persist the cache as fresh for the ~20 h window).
 - **`cache/cache_store.py::Cache.get_history_incremental` (2026-11-30, audit w214).** Each delta refresh
   re-fetches from `HISTORY_OVERLAP_BARS` (5) bars before the last cached bar. The settled overlap bars (all but
   the last cached one, which may have been a still-forming session) are compared with the cache at relative

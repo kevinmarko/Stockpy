@@ -54,7 +54,7 @@ def test_commission_min_and_per_share():
     assert estimate_commission(1000) == 5.0
 
 
-@patch("pilots.paper_equity_order.get_current_price", return_value=0.0)
+@patch("pilots.paper_equity_order.get_checked_quote", return_value=(None, "no quote"))
 def test_missing_quote_rejects_instead_of_fabricating(_price):
     res = execute_equity_order("AAPL", side="buy", quantity=1)
     assert res["ok"] is False
@@ -66,7 +66,7 @@ def test_buy_then_sell_round_trip_against_real_store():
     store = PaperAccountStore()
     cash0 = store.get_account().cash
 
-    with patch("pilots.paper_equity_order.get_current_price", return_value=200.0):
+    with patch("pilots.paper_equity_order.get_checked_quote", return_value=(200.0, None)):
         buy = execute_equity_order("AAPL", side="buy", dollar_amount=1000.0)
     assert buy["ok"] is True, buy
     assert buy["order_id"].startswith("eq_ord_")
@@ -75,14 +75,14 @@ def test_buy_then_sell_round_trip_against_real_store():
     assert positions["AAPL"].strategy_id == "Manual Trade"
     assert PaperAccountStore().get_account().cash == pytest.approx(cash0 - 1000.0 - 1.0)
 
-    with patch("pilots.paper_equity_order.get_current_price", return_value=210.0):
+    with patch("pilots.paper_equity_order.get_checked_quote", return_value=(210.0, None)):
         sell = execute_equity_order("AAPL", side="sell", quantity=5.0)
     assert sell["ok"] is True, sell
     assert "AAPL" not in {p.symbol for p in PaperAccountStore().get_open_positions()}
     assert PaperAccountStore().get_account().cash == pytest.approx(cash0 - 1001.0 + 1050.0 - 1.0)
 
 
-@patch("pilots.paper_equity_order.get_current_price", return_value=400.0)
+@patch("pilots.paper_equity_order.get_checked_quote", return_value=(400.0, None))
 def test_sell_without_inventory_is_rejected_not_shorted(_price):
     res = execute_equity_order("MSFT", side="sell", quantity=3.0)
     assert res["ok"] is False
@@ -90,7 +90,7 @@ def test_sell_without_inventory_is_rejected_not_shorted(_price):
     assert "MSFT" not in {p.symbol for p in PaperAccountStore().get_open_positions()}
 
 
-@patch("pilots.paper_equity_order.get_current_price", return_value=200.0)
+@patch("pilots.paper_equity_order.get_checked_quote", return_value=(200.0, None))
 def test_limit_never_used_as_fill_price(_price):
     """Codebase review 2026-11-22: a $1 buy limit on a $200 stock used to
     fill at $1. A non-marketable limit is rejected; a marketable one fills at
@@ -117,7 +117,7 @@ def test_limit_order_without_price_is_rejected():
     assert "positive limit price" in res["message"]
 
 
-@patch("pilots.paper_equity_order.get_current_price", return_value=50.0)
+@patch("pilots.paper_equity_order.get_checked_quote", return_value=(50.0, None))
 def test_repeated_client_order_id_fills_once(_price):
     """A retried / double-tapped ticket with the same client_order_id fills once."""
     cash0 = PaperAccountStore().get_account().cash
@@ -145,7 +145,7 @@ def test_module_does_not_import_options_desk():
 # ---------------------------------------------------------------------------
 
 
-@patch("pilots.paper_equity_order.get_current_price", return_value=10.0)
+@patch("pilots.paper_equity_order.get_checked_quote", return_value=(10.0, None))
 def test_endpoint_fills_with_token_and_writes_enabled(_price):
     with _settings(FOLLOW_API_TOKEN=_CMD_TOKEN, PAPER_BROKER_WRITES_ENABLED=True):
         resp = _client.post(

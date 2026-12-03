@@ -3605,8 +3605,15 @@ class GravityAIAuditor:
         Verifies:
         1. Module imports without error.
         2. setup_logging() is idempotent (second call does not duplicate handlers).
-        3. notify() is a no-op (no exception) when NTFY_TOPIC is unset.
+        3. notify() is a no-op (no exception, returns False) when
+           settings.ALERT_NTFY_TOPIC is unset.
         4. notify() rejects an unknown priority string (replaces with 'default').
+
+        Checks 3 and 4 run with ``settings.ALERT_NTFY_TOPIC`` patched to None
+        and ``urllib.request.urlopen`` stubbed to refuse, so the audit never
+        sends a real push (sw226, 2026-11: it used to pop the unused
+        ``os.environ['NTFY_TOPIC']`` while notify() read the settings field,
+        so every run with a configured topic pushed two test alerts).
         5. summarize_run() returns a non-empty string for a synthetic RunResult.
         6. summarize_run() includes BUY/SELL/HOLD counts.
         7. summarize_run() lists top-3 actionable by conviction.
@@ -3630,29 +3637,42 @@ class GravityAIAuditor:
             after_second = len(root.handlers)
             audit["setup_logging_idempotent"] = (after_first == after_second)
 
-            # 3 — no-op when NTFY_TOPIC unset
-            import os
-            saved_topic = os.environ.pop("NTFY_TOPIC", None)
-            try:
-                al.notify("test", "body")   # must not raise
-                audit["notify_noop_when_unset"] = True
-            except Exception as exc_noop:
-                audit["notify_noop_when_unset"] = False
-                audit["notify_noop_error"] = str(exc_noop)
-            finally:
-                if saved_topic is not None:
-                    os.environ["NTFY_TOPIC"] = saved_topic
+            # 3/4 — notify() with the topic unset. notify() reads
+            # settings.ALERT_NTFY_TOPIC (never os.environ), so that is what
+            # is patched; urlopen is stubbed to refuse as a second layer so a
+            # real push can never leave this audit (sw226).
+            import urllib.request as _urlreq
 
-            # 4 — invalid priority silently replaced (function must not raise)
+            from settings import settings as _settings
+
+            _push_attempts: list = []
+
+            def _refuse_urlopen(*_a, **_k):
+                _push_attempts.append(1)
+                raise OSError("Gravity audit: network push blocked")
+
+            saved_topic = _settings.ALERT_NTFY_TOPIC
+            saved_urlopen = _urlreq.urlopen
+            object.__setattr__(_settings, "ALERT_NTFY_TOPIC", None)
+            _urlreq.urlopen = _refuse_urlopen
             try:
-                saved2 = os.environ.pop("NTFY_TOPIC", None)
-                al.notify("t", "m", priority="INVALID_PRIORITY_XYZ")
-                audit["invalid_priority_no_raise"] = True
-            except Exception:
-                audit["invalid_priority_no_raise"] = False
+                try:
+                    sent = al.notify("test", "body")   # must not raise
+                    audit["notify_noop_when_unset"] = sent is False
+                except Exception as exc_noop:
+                    audit["notify_noop_when_unset"] = False
+                    audit["notify_noop_error"] = str(exc_noop)
+
+                # 4 — invalid priority silently replaced (function must not raise)
+                try:
+                    al.notify("t", "m", priority="INVALID_PRIORITY_XYZ")
+                    audit["invalid_priority_no_raise"] = True
+                except Exception:
+                    audit["invalid_priority_no_raise"] = False
             finally:
-                if saved2 is not None:
-                    os.environ["NTFY_TOPIC"] = saved2
+                object.__setattr__(_settings, "ALERT_NTFY_TOPIC", saved_topic)
+                _urlreq.urlopen = saved_urlopen
+            audit["notify_attempted_network_push"] = bool(_push_attempts)
 
             # 5–8 — summarize_run on a synthetic RunResult-like object
             from dataclasses import dataclass
@@ -3725,13 +3745,17 @@ class GravityAIAuditor:
                 audit["summarize_empty_no_raise"] = False
                 audit["summarize_empty_error"] = str(exc_empty)
 
-            # 9 — source inspection: NTFY_TOPIC value must only appear in the URL
-            #     path, never in a header value
+            # 9 — source inspection: notify() reads the topic from
+            #     settings.ALERT_NTFY_TOPIC and sends no Authorization header
+            #     (the topic travels only in the URL path). The docstring is
+            #     stripped first: it mentions an Authorization header in prose.
             import inspect
-            source = inspect.getsource(al)
+            notify_src = inspect.getsource(al.notify)
+            if al.notify.__doc__:
+                notify_src = notify_src.replace(al.notify.__doc__, "")
             audit["ntfy_topic_not_in_headers_source"] = (
-                "os.environ.get" in source
-                and "Authorization" not in source.split("NTFY_TOPIC")[0]
+                "settings.ALERT_NTFY_TOPIC" in notify_src
+                and "Authorization" not in notify_src
             )
 
             # Overall pass/fail
@@ -3739,6 +3763,8 @@ class GravityAIAuditor:
                 audit.get("setup_logging_idempotent", False),
                 audit.get("notify_noop_when_unset", False),
                 audit.get("invalid_priority_no_raise", False),
+                not audit.get("notify_attempted_network_push", True),
+                audit.get("ntfy_topic_not_in_headers_source", False),
                 audit.get("summarize_returns_nonempty", False),
                 audit.get("summarize_has_buy_count", False),
                 audit.get("summarize_has_top3_section", False),

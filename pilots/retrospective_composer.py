@@ -236,6 +236,12 @@ class RetrospectiveComposer:
 
     @staticmethod
     def _row_to_closed_trade_dict(row: Any) -> dict[str, Any]:
+        # qty / entry_price / exit_price / realized_pnl stay None when the row
+        # has none (sw216, 2026-11): the columns are NOT NULL in a fresh
+        # schema, but an older table or a hand-repaired row can hold NULL,
+        # and a coerced 0.0 would count an unmeasurable trade as a measured
+        # break-even (pilots/retrospective_insights.py::_extract_pnl excludes
+        # None from every aggregate; it cannot exclude a fabricated 0.0).
         return {
             "trade_id": row.trade_id,
             "strategy_id": row.strategy_id,
@@ -243,13 +249,13 @@ class RetrospectiveComposer:
             "experiment_arm": row.experiment_arm,
             "symbol": row.symbol,
             "side": row.side.upper() if row.side else "BUY",
-            "qty": float(row.qty) if row.qty is not None else 0.0,
+            "qty": float(row.qty) if row.qty is not None else None,
             "entry_ts": row.entry_ts.replace(tzinfo=timezone.utc).isoformat() if row.entry_ts else None,
-            "entry_price": float(row.entry_price) if row.entry_price is not None else 0.0,
+            "entry_price": float(row.entry_price) if row.entry_price is not None else None,
             "exit_ts": row.exit_ts.replace(tzinfo=timezone.utc).isoformat() if row.exit_ts else None,
-            "exit_price": float(row.exit_price) if row.exit_price is not None else 0.0,
+            "exit_price": float(row.exit_price) if row.exit_price is not None else None,
             "commission": float(row.commission) if row.commission is not None else 0.0,
-            "realized_pnl": float(row.realized_pnl) if row.realized_pnl is not None else 0.0,
+            "realized_pnl": float(row.realized_pnl) if row.realized_pnl is not None else None,
             "realized_pnl_pct": float(row.realized_pnl_pct) if row.realized_pnl_pct is not None else None,
             "holding_period_days": float(row.holding_period_days) if row.holding_period_days is not None else None,
             "close_reason": row.close_reason,
@@ -292,13 +298,13 @@ class RetrospectiveComposer:
             "experiment_arm": None,
             "symbol": t_row.symbol,
             "side": str(t_row.side).upper() if t_row.side else "BUY",
-            "qty": float(t_row.shares) if t_row.shares is not None else 0.0,
+            "qty": float(t_row.shares) if t_row.shares is not None else None,
             "entry_ts": entry_iso,
-            "entry_price": float(t_row.entry_price) if t_row.entry_price is not None else 0.0,
+            "entry_price": float(t_row.entry_price) if t_row.entry_price is not None else None,
             "exit_ts": exit_iso,
-            "exit_price": float(t_row.exit_price) if t_row.exit_price is not None else 0.0,
+            "exit_price": float(t_row.exit_price) if t_row.exit_price is not None else None,
             "commission": 0.0,
-            "realized_pnl": pnl if pnl is not None else 0.0,
+            "realized_pnl": pnl,  # None when unmeasurable (sw216), never 0.0
             "realized_pnl_pct": pnl_pct,
             "holding_period_days": holding_days,
             "close_reason": "closed",
@@ -795,7 +801,11 @@ class RetrospectiveComposer:
             edge_ratio=excursion_record.get("edge_ratio"),
             bin_win_rate=calibration_record.get("bin_win_rate"),
             bin_count=calibration_record.get("bin_trade_count"),
-            bridge_reached=(bridge_status == "bridged"),
+            # sw215 (2026-11): excursion is no longer bridge-gated (see step
+            # 3 above), so the narrative must not say "did not reach
+            # evaluation bridge" for an unbridged trade whose MAE/MFE were
+            # measured. _evaluate_trade_excursion always reports True.
+            bridge_reached=bool(excursion_record.get("bridge_reached", True)),
             bars_available=bars_available,
             close_reason=closed_trade.get("close_reason"),
         )

@@ -526,16 +526,83 @@ class TestCalculateFamaFrenchAlpha:
         with pytest.raises(ValueError):
             engine.calculate_fama_french_alpha(stock_returns, factors_df=factors)
 
-    def test_no_factors_passed_falls_back_to_offline_proxy(self, engine, monkeypatch):
-        """When pandas_datareader is unavailable (or factors_df omitted),
-        the engine must fall back to fetch_proxy_factors_offline rather than
-        raising -- proven by patching DATA_READER_AVAILABLE off."""
+    def test_no_datareader_is_an_honest_unavailable_not_synthetic_factors(self, engine, monkeypatch):
+        """sw086: without pandas_datareader the engine used to regress on
+        RANDOM synthetic factors and report the result as a real alpha. It
+        now returns NaN outputs and an ``unavailable_reason``."""
         monkeypatch.setattr("macro_engine.DATA_READER_AVAILABLE", False)
         idx = pd.bdate_range("2024-01-01", periods=40)
         rng = np.random.RandomState(5)
         stock_returns = pd.Series(rng.normal(0.001, 0.01, 40), index=idx)
         result = engine.calculate_fama_french_alpha(stock_returns)
-        assert "alpha" in result
+        assert math.isnan(result["alpha"]) and math.isnan(result["r_squared"])
+        assert "unavailable" in result["unavailable_reason"]
+
+    def test_fetch_failure_is_an_honest_unavailable(self, engine, monkeypatch):
+        import macro_engine as me
+
+        class _Web:
+            @staticmethod
+            def DataReader(*a, **k):
+                raise OSError("famafrench down")
+
+        monkeypatch.setattr(me, "DATA_READER_AVAILABLE", True)
+        monkeypatch.setattr(me, "web", _Web, raising=False)
+        idx = pd.bdate_range("2024-01-01", periods=40)
+        result = engine.calculate_fama_french_alpha(pd.Series(0.001, index=idx))
+        assert math.isnan(result["alpha"])
+        assert "fetch failed" in result["unavailable_reason"]
+
+    def test_monthly_factors_regress_on_monthly_compounded_returns(self, engine, monkeypatch):
+        """sw086: monthly factors used to be forward-filled onto DAILY
+        returns. The fetched path now compounds the daily returns to months
+        (dropping partial months) and regresses month on month."""
+        import macro_engine as me
+
+        months = pd.period_range("2023-01", "2024-12", freq="M")
+        rng = np.random.default_rng(3)
+        mkt = rng.normal(0.8, 4.0, len(months))  # percent, as Ken French ships it
+        ff = pd.DataFrame({"Mkt-RF": mkt, "SMB": rng.normal(0, 2, len(months)),
+                           "HML": rng.normal(0, 2, len(months)), "RF": 0.3}, index=months)
+        seen = {}
+
+        class _Web:
+            @staticmethod
+            def DataReader(*a, **k):
+                return {0: ff.copy()}
+
+        monkeypatch.setattr(me, "DATA_READER_AVAILABLE", True)
+        monkeypatch.setattr(me, "web", _Web, raising=False)
+
+        # Daily returns built so each month compounds to exactly
+        # RF + 1.0 * (Mkt-RF): beta_market 1, alpha 0 on the MONTHLY data.
+        days = pd.bdate_range("2023-01-01", "2024-12-31")
+        daily = pd.Series(0.0, index=days)
+        for p, m, in zip(months, mkt):
+            mask = days.to_period("M") == p
+            n = int(mask.sum())
+            monthly_total = (m + 0.3) / 100.0
+            daily[mask] = (1.0 + monthly_total) ** (1.0 / n) - 1.0
+
+        orig_ols = me.sm.OLS
+
+        def _spy_ols(y, X):
+            seen["n"] = len(y)
+            return orig_ols(y, X)
+
+        monkeypatch.setattr(me.sm, "OLS", _spy_ols)
+        result = engine.calculate_fama_french_alpha(daily)
+        assert seen["n"] == 24  # 24 months, not ~520 days
+        assert result["beta_market"] == pytest.approx(1.0, abs=1e-6)
+        assert abs(result["alpha"]) < 1e-6
+        assert "unavailable_reason" not in result
+
+    def test_synthetic_helper_does_not_reseed_the_global_rng(self, engine):
+        np.random.seed(123)
+        expected = np.random.random()
+        np.random.seed(123)
+        engine.fetch_proxy_factors_offline(pd.bdate_range("2024-01-01", periods=10))
+        assert np.random.random() == expected
 
 
 # ============================================================================

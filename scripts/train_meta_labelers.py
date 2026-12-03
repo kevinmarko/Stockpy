@@ -21,11 +21,12 @@ For each configured signal (``timeseries_momentum``, ``cross_sectional_momentum`
 Data sourcing
 -------------
 This script builds its training panel self-contained. It uses the live
-``DataEngine`` (yfinance, zero API key required) whenever real network
-access is available, and otherwise falls back to a deterministic synthetic
-geometric-random-walk panel -- per-symbol, so a single bad fetch doesn't
-degrade the whole universe -- so the script (and its offline tests, which
-always force the synthetic panel explicitly) never depend on the network.
+``CompositeProvider`` (FMP, then yfinance) for real price history. A symbol
+whose live fetch fails or comes back short is DROPPED, never replaced with
+synthetic data (sw198, 2026-11). The deterministic synthetic
+geometric-random-walk panel is used only with ``--synthetic`` /
+``force_synthetic=True`` (the offline tests), and such a run refuses to write
+the shared models dir or registry (the synthetic-data gate).
 
     Deliberately NOT converged onto ``ml.training_data.build_training_panel()``:
     that helper builds a date-grid forward-return-rank panel for the LGBM
@@ -83,7 +84,7 @@ from ml.meta_labeling import MetaLabeler, build_meta_label_target  # noqa: E402
 from ml.triple_barrier import apply_triple_barrier, cusum_filter, get_volatility  # noqa: E402
 from ml.meta_bootstrap import META_LABELED_SIGNAL_IDS  # noqa: E402
 from ml.registry_io import update_model_metrics  # noqa: E402
-from validation.metrics import run_cpcv_evaluation  # noqa: E402
+from validation.metrics import horizon_annualization_freq, run_cpcv_evaluation  # noqa: E402
 
 logger = logging.getLogger("ML.TrainMetaLabelers")
 
@@ -123,6 +124,18 @@ _DEFAULT_UNIVERSE: Tuple[str, ...] = (
 # n_days default (900, kept short for the offline test suite's speed) --
 # tests always force_synthetic=True, which never reaches this constant.
 _DEFAULT_LOOKBACK_DAYS = 3650
+
+# Triple-barrier vertical barrier, in trading days: every event's label looks
+# up to this far ahead, so each CPCV return observation spans (at most) this
+# horizon. Shared by the labeler call and the CPCV horizon declaration (sw199).
+_VERTICAL_BARRIER_DAYS = 21
+
+# CPCV sampling step declared for the event series (sw199, 2026-11). CUSUM
+# events are irregular and a date shared by several symbols counts once, so
+# consecutive observations can be a single trading day apart. Declaring the
+# minimum spacing (1 day) is the conservative choice: the DSR sample count
+# becomes T * 1 / 21, the most the 21-day windows can overlap.
+_CPCV_SAMPLING_STEP_DAYS = 1.0
 
 
 # ---------------------------------------------------------------------------
@@ -215,8 +228,11 @@ def _build_price_panel(
     budget-truncated prefix ``eod_bar_store.PartialAdmission``, as the
     forecast backfill does: no model is trained on a partial real panel.
     ``force_admission`` (CLI ``--force``) lifts only the bulk-hours rule.
-    A symbol the store has no bars for degrades to the deterministic
-    synthetic series (unchanged).
+    The deterministic synthetic panel is used ONLY when ``force_synthetic``
+    is set; on a live run a symbol the store has no bars for, or with fewer
+    than 200 bars, is dropped from the panel, never replaced by a synthetic
+    series (sw198, 2026-11: that fallback mixed fabricated prices into a
+    model saved to the shared models dir and registry).
 
     Previously used ``DataEngine.fetch_technical_raw()``, which hardcodes
     ``yf.Ticker(symbol).history(period="2y")`` -- there is no way to ask it
@@ -241,15 +257,30 @@ def _build_price_panel(
     if not force_synthetic:
         live_frames = _load_store_closes(universe, lookback_days, force=force_admission)
 
+    dropped: List[str] = []
     for i, symbol in enumerate(universe):
+        if force_synthetic:
+            panel[symbol] = _synthetic_price_series(symbol, n_days=n_days, seed=seed + i)
+            continue
         close = live_frames.get(symbol)
         if close is not None and len(close) >= 200:
             close = close.copy()
             close.index = pd.DatetimeIndex(close.index)
+            panel[symbol] = close
         else:
-            close = _synthetic_price_series(symbol, n_days=n_days, seed=seed + i)
-        panel[symbol] = close
+            # sw198 (2026-11): a live run never substitutes a synthetic
+            # random walk for a symbol whose fetch failed or came back short.
+            # The substitute used to be silently mixed into the training set
+            # of a model saved to the shared models dir and registry row that
+            # live sizing reads (the synthetic-data gate). Drop the symbol.
+            dropped.append(symbol)
 
+    if dropped:
+        logger.warning(
+            "Live price history missing or < 200 bars for %d/%d symbols; dropped "
+            "from the training panel (never replaced with synthetic data): %s",
+            len(dropped), len(universe), ", ".join(dropped),
+        )
     return panel
 
 
@@ -382,7 +413,7 @@ def _events_features_labels_for_symbol(
         return empty
 
     barrier = apply_triple_barrier(
-        events, close, pt_sl_multiples=(2.0, 1.0), vertical_barrier_days=21
+        events, close, pt_sl_multiples=(2.0, 1.0), vertical_barrier_days=_VERTICAL_BARRIER_DAYS
     )
     if barrier.empty:
         return empty
@@ -689,6 +720,16 @@ def compute_cpcv_metrics(
             t1=t1_cv,
             n_splits=n_splits,
             n_test_splits=n_test_splits,
+            # sw199 (2026-11): each observation is a triple-barrier outcome
+            # over up to _VERTICAL_BARRIER_DAYS trading days, sampled as
+            # often as daily. Without the horizon these overlapping 21-day
+            # outcomes were annualized as if daily (Sharpe overstated by
+            # ~sqrt(21)) and counted as independent in the DSR, overstating
+            # the metrics that feed the deployable gate. Mirrors
+            # scripts/train_lgbm.py::compute_cpcv_metrics.
+            return_horizon_days=_VERTICAL_BARRIER_DAYS,
+            sampling_step_days=_CPCV_SAMPLING_STEP_DAYS,
+            freq=horizon_annualization_freq(_VERTICAL_BARRIER_DAYS) or 252,
         )
 
         if not result.get("paths"):

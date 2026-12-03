@@ -1418,3 +1418,13 @@ class TestImportHasNoGlobalSideEffects:
         engine.forecast_from_arima_fit(engine.run_arima_fit(history), 10)
         engine.forecast_from_hw_fit(engine.run_holt_winters_fit(history), 10, history)
         assert list(warnings.filters) == before
+
+
+def test_positive_price_guard_treats_nan_as_no_price():
+    """sw003: a missing dashboard price is NaN now, and NaN is truthy -- the
+    forecasting guards must treat it (and 0/negatives/None) as "no price"."""
+    from forecasting_engine import _positive_price
+
+    assert _positive_price(101.5)
+    for bad in (float("nan"), 0.0, -3.0, None, float("inf"), "x"):
+        assert not _positive_price(bad)

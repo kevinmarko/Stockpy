@@ -79,6 +79,15 @@ from statsmodels.tsa.arima.model import ARIMA
 from statsmodels.tsa.holtwinters import ExponentialSmoothing
 from typing import Callable, Dict, Any, Iterator, List, Mapping, Optional, Sequence, Tuple, Union, TYPE_CHECKING
 
+from numeric_utils import finite_or_nan as _finite_or_nan
+
+
+def _positive_price(value) -> bool:
+    """True for a measured, positive, finite price. A missing price is NaN
+    (sw003), which the old ``not price or price == 0`` check let through."""
+    return _finite_or_nan(value) > 0
+
+
 if TYPE_CHECKING:  # annotation only; the runtime imports are function-local (keeps sklearn off the import path)
     from sklearn.preprocessing import MinMaxScaler
 
@@ -693,7 +702,7 @@ class ForecastingEngine:
         prepared = []
         for row, price, cycle_bars, persist in items:
             symbol = str(row.get('Symbol', row.get('Ticker', 'UNKNOWN'))).upper()
-            if not price or price == 0:
+            if not (_positive_price(price)):
                 continue  # generate_forecast returns before any ledger call
             actualized = bool(persist)
             if actualized and should_write is not None:
@@ -2487,7 +2496,9 @@ class ForecastingEngine:
                 if mc_hi is not None and math.isfinite(mc_hi) and mc_hi > 0:
                     results['MC_Upper'] = float(mc_hi)
 
-        if not current_price or current_price == 0:
+        # A missing price is NaN since sw003 (2026-11); NaN is truthy, so the
+        # old ``not current_price`` check let it through.
+        if not _positive_price(current_price):
             return results
 
         # cycle_bars (keyword, default None): ONLY ForecastingStep passes it --

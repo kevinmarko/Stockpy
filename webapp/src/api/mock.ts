@@ -18239,13 +18239,14 @@ const MOCK_LAB_CONFIG = {
 const MOCK_PAPER_LAB_POSITIONS: PaperBrokerPosition[] = [
   {
     symbol: "MSFT", qty: 1.05, avg_cost: 476.2, current_price: 481.0, market_value: 505.05,
-    unrealized_pl: 5.04, unrealized_pl_pct: 0.0101, strategy_id: "lab/l1_momentum/managed",
+    unrealized_pl: 5.04, unrealized_pl_pct: 0.0101, unpriced: false, strategy_id: "lab/l1_momentum/managed",
     pilot_id: null, experiment_arm: null, entry_session: "regular", entry_session_source: "order_time",
     entry_ext_quote: null,
   },
   {
     symbol: "KO", qty: 7.2, avg_cost: 69.4, current_price: null, market_value: null,
-    unrealized_pl: null, unrealized_pl_pct: null, strategy_id: "lab/l6_low_volatility/low_vol",
+    // No live mark this cycle: price, value and P&L are null, never cost basis.
+    unrealized_pl: null, unrealized_pl_pct: null, unpriced: true, strategy_id: "lab/l6_low_volatility/low_vol",
     pilot_id: null, experiment_arm: null, entry_session: "regular", entry_session_source: "order_time",
     entry_ext_quote: null,
   },
@@ -18328,25 +18329,25 @@ const MOCK_SLEEVES_CONFIG = {
 const MOCK_PAPER_SLEEVES_POSITIONS: PaperBrokerPosition[] = [
   {
     symbol: "SPY", qty: 3, avg_cost: 591.2, current_price: 596.5, market_value: 1789.5,
-    unrealized_pl: 15.9, unrealized_pl_pct: 0.008965, strategy_id: "macd-trend/MACD_TrendFilter",
+    unrealized_pl: 15.9, unrealized_pl_pct: 0.008965, unpriced: false, strategy_id: "macd-trend/MACD_TrendFilter",
     pilot_id: "macd-trend", experiment_arm: null, entry_session: "regular", entry_session_source: "entry_order",
     entry_ext_quote: null,
   },
   {
     symbol: "WMT", qty: 10, avg_cost: 101.3, current_price: 102.1, market_value: 1021,
-    unrealized_pl: 8, unrealized_pl_pct: 0.007897, strategy_id: "module/multifactor",
+    unrealized_pl: 8, unrealized_pl_pct: 0.007897, unpriced: false, strategy_id: "module/multifactor",
     pilot_id: null, experiment_arm: null, entry_session: "regular", entry_session_source: "entry_snapshot",
     entry_ext_quote: null,
   },
   {
     symbol: "AVGO", qty: 2, avg_cost: 338.5, current_price: 335, market_value: 670,
-    unrealized_pl: -7, unrealized_pl_pct: -0.010340, strategy_id: "module/cross_sectional_momentum",
+    unrealized_pl: -7, unrealized_pl_pct: -0.010340, unpriced: false, strategy_id: "module/cross_sectional_momentum",
     pilot_id: null, experiment_arm: null, entry_session: "regular", entry_session_source: "entry_snapshot",
     entry_ext_quote: null,
   },
   {
     symbol: "XLE", qty: 5, avg_cost: 88.4, current_price: null, market_value: null,
-    unrealized_pl: null, unrealized_pl_pct: null, strategy_id: "rulearm/s3_entry_rules/A",
+    unrealized_pl: null, unrealized_pl_pct: null, unpriced: true, strategy_id: "rulearm/s3_entry_rules/A",
     pilot_id: null, experiment_arm: null, entry_session: null, entry_session_source: null,
     entry_ext_quote: null,
   },
@@ -19631,6 +19632,8 @@ function applyMockStockFill(params: {
         market_value: qty * fillPrice,
         unrealized_pl: 0,
         unrealized_pl_pct: 0,
+        // Every mock position is marked at its fill price.
+        unpriced: false,
         strategy_id: null,
         pilot_id: null,
         experiment_arm: null,

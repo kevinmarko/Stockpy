@@ -202,6 +202,29 @@ class TestPerStrategyDifferentEdges:
 class TestMixedColdAndWarm:
     """Cold strategy falls back; warm strategy uses bootstrap Kelly."""
 
+    def test_all_losing_warm_strategy_sizes_zero_not_vol_target(self):
+        """sw076: >= MIN_TRADES trades, every one a loss. b must be 0 (Kelly
+        0), matching the aggregate path -- not NaN, which used to fall back
+        to a FULL vol-target weight for a strategy that never won."""
+        store = TransactionsStore(db_url="sqlite:///:memory:")
+        _seed_store(store, STRAT_MEAN_REV, n_wins=0, n_losses=40,
+                    win_pct=0.03, loss_pct=-0.05)
+        p, b, n = estimate_win_rate_and_payoff_per_strategy(store, STRAT_MEAN_REV)
+        assert n == 40 and p == 0.0
+        assert b == 0.0
+        weight, tag = kelly_sizing_for_strategy(
+            store, strategy_id=STRAT_MEAN_REV, realized_vol=REALIZED_VOL
+        )
+        assert weight == 0.0
+        assert tag.startswith("bootstrap_kelly_5th_pct"), tag
+
+    def test_all_winning_strategy_b_stays_undefined(self):
+        """No losses: b is undefined (NaN), unchanged by sw076."""
+        store = TransactionsStore(db_url="sqlite:///:memory:")
+        _seed_store(store, STRAT_MEAN_REV, n_wins=40, n_losses=0)
+        _p, b, _n = estimate_win_rate_and_payoff_per_strategy(store, STRAT_MEAN_REV)
+        assert math.isnan(b)
+
     def test_cold_strategy_falls_back_warm_strategy_bootstraps(self):
         store = TransactionsStore(db_url="sqlite:///:memory:")
         # MOMENTUM: warm (60 trades)

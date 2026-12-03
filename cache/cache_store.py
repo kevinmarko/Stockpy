@@ -565,7 +565,19 @@ class Cache:
                     delta_df = fetch_fn(symbol)
                     delta_is_full = True
 
-                if delta_df is not None and not delta_df.empty:
+                if delta_df is None:
+                    # None is the failed-fetch signal (sw255, 2026-11): serve
+                    # the cached series but persist nothing, so
+                    # last_fetched_at is not advanced and the next call
+                    # retries instead of treating the failure as a fresh
+                    # fetch for the whole cadence window.
+                    logger.warning(
+                        "History delta fetch failed for %s (namespace=%s): "
+                        "returning the cached series, not persisting.",
+                        symbol, namespace,
+                    )
+                    return cached_df
+                if not delta_df.empty:
                     delta_df = _normalize_history_index(delta_df)
                     if _history_basis_changed(sorted_cached, delta_df):
                         # The vendor restated history (ex-date / split): the

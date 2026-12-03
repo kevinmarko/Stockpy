@@ -162,6 +162,12 @@ def apply_triple_barrier(
       -1  lower barrier hit first  (stop-loss)
        0  vertical barrier reached (timeout)
 
+    An event whose vertical barrier lies past the last bar of ``close`` and
+    that has not touched either horizontal barrier yet is INCOMPLETE: its
+    outcome is not known, so it is omitted from the result rather than
+    labelled 0 (sw077, 2026-11). An event that already touched a barrier
+    before the data ends keeps its +1/-1 label.
+
     Parameters
     ----------
     events : pd.DatetimeIndex
@@ -197,6 +203,8 @@ def apply_triple_barrier(
     vol_series = get_volatility(close, span=vol_span)
 
     records: list[dict] = []
+    last_bar = close.index.max()
+    n_incomplete = 0
 
     for t0 in events:
         # Require the event date to be in the close index
@@ -218,8 +226,14 @@ def apply_triple_barrier(
 
         # Future prices AFTER t0 (exclusive) up to the vertical barrier
         future = close.loc[(close.index > t0) & (close.index <= t1_deadline)]
+        # The vertical barrier lies past the last bar: a "timeout" here was
+        # never observed (sw077, 2026-11).
+        deadline_unobserved = t1_deadline > last_bar
 
         if future.empty:
+            if deadline_unobserved:
+                n_incomplete += 1
+                continue
             records.append({
                 "t0": t0, "t1": t0, "barrier_hit": "vertical",
                 "label": 0, "entry": entry,
@@ -240,6 +254,13 @@ def apply_triple_barrier(
             # Earliest touch wins
             hit_side, hit_time = min(touch.items(), key=lambda kv: kv[1])
             label = 1 if hit_side == "upper" else -1
+        elif deadline_unobserved:
+            # No barrier touched YET and the data ends before the vertical
+            # barrier: the outcome is unknown, not a timeout. Labelling it 0
+            # fabricated a "no directional resolution" outcome for the most
+            # recent events (sw077, 2026-11), so the event is dropped.
+            n_incomplete += 1
+            continue
         else:
             # No barrier touched: vertical timeout
             hit_side = "vertical"
@@ -251,6 +272,12 @@ def apply_triple_barrier(
             "label": label, "entry": entry,
             "upper_level": upper_level, "lower_level": lower_level,
         })
+
+    if n_incomplete:
+        logger.debug(
+            "apply_triple_barrier: dropped %d event(s) whose vertical barrier lies past "
+            "the last bar with no barrier touched (outcome not yet known).", n_incomplete,
+        )
 
     if not records:
         return pd.DataFrame(columns=["t1", "barrier_hit", "label", "entry", "upper_level", "lower_level"])
