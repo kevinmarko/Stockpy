@@ -192,3 +192,41 @@ class TestSecondPassWithoutLiveQuote:
         (i,) = payload["intents"]
         assert i["allow_place"] is False
         assert "decision_price_not_live: price_source=bar_close" in i["gate_reasons"]
+
+
+class TestHeldNonLiveWarning:
+    """Batch review 17 br002: a held name whose exit was held for a non-live price (the
+    first-pass fallback has no retry) is named in one WARNING per cycle, wherever the queue is
+    built from (direct or composed), so the operator sees why the exit did not go out."""
+
+    def _warnings(self, caplog):
+        return [r.getMessage() for r in caplog.records
+                if r.name == qb.logger.name and r.levelname == "WARNING"
+                and DECISION_PRICE_NOT_LIVE_TEXT in r.getMessage()]
+
+    def test_one_warning_names_every_held_symbol_held_for_a_non_live_price(self, live_cap, caplog):
+        held = {**_held_nvda(), "AAPL": _Pos("AAPL", 5, 100.0, 120.0, 600.0, 100.0)}
+        recs = [_Rec("NVDA", "SELL", 0.9, price_source="bar_close"),
+                _Rec("AAPL", "SELL", 0.9, price_source="unavailable"),
+                _Rec("MSFT", "BUY", 0.95, suggested_position_pct=0.05, price_source="bar_close")]
+        with caplog.at_level("WARNING", logger=qb.logger.name):
+            qb.build_execution_queue(_rr(recs, held=held), mode="live", now=_RTH, macro_dto=_calm_macro())
+        msgs = self._warnings(caplog)
+        assert len(msgs) == 1
+        assert "NVDA" in msgs[0] and "AAPL" in msgs[0] and "MSFT" not in msgs[0]
+
+    def test_no_warning_when_every_held_decision_is_live(self, live_cap, caplog):
+        with caplog.at_level("WARNING", logger=qb.logger.name):
+            qb.build_execution_queue(_rr([_Rec("NVDA", "SELL", 0.9)], held=_held_nvda()),
+                                     mode="live", now=_RTH, macro_dto=_calm_macro())
+        assert self._warnings(caplog) == []
+
+    def test_unheld_non_live_buy_alone_does_not_warn(self, live_cap, caplog):
+        with caplog.at_level("WARNING", logger=qb.logger.name):
+            qb.build_execution_queue(
+                _rr([_Rec("MSFT", "BUY", 0.95, suggested_position_pct=0.05, price_source="bar_close")]),
+                mode="live", now=_RTH, macro_dto=_calm_macro())
+        assert self._warnings(caplog) == []
+
+
+DECISION_PRICE_NOT_LIVE_TEXT = "held for a non-live decision price"

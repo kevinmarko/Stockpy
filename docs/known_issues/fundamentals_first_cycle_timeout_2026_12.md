@@ -36,7 +36,10 @@ calls at FMP's 0.25 s spacing, ~250 s, over `DATA_FETCH_TASK_TIMEOUT_SECONDS` (1
    - `trailingPE`, `priceToBook`, `marketCap` (proportional to price) and `dividendYield` (inverse)
      are restamped to the cycle's close, or NaN when there is no as-of price, no close, or the price
      moved more than 25% (likely a split).
-   - Filing-driven fields (EPS, book value, margins, ROE, debt/equity, payout, beta, sector, dividend
+   - Per-share fields (EPS, book value, and the dividend per-share keys a copy carries) are kept as of
+     the copy only while the restamp works; when it gives up they are NaN too, and a disk copy's dividend
+     history is emptied (batch review 17 br007: after a split they sit on the old per-share basis).
+   - Filing-driven fields (margins, ROE, debt/equity, payout, beta, sector, dividend
      history from the disk cache) are kept as of the copy. `fundamentals_history`'s dividends are a
      string there and are dropped (growth "not measured").
    - Each fill is tagged `_stale_as_of`, `_stale_source`, `_stale_price_basis`.
@@ -48,8 +51,10 @@ calls at FMP's 0.25 s spacing, ~250 s, over `DATA_FETCH_TASK_TIMEOUT_SECONDS` (1
    yield are rescaled to the fresh quote; key-metrics-ttm supplies only ROE. So only quarterly fields
    age with the longer TTL.
 
-Unchanged: `DATA_FETCH_TASK_TIMEOUT_SECONDS`, `DATA_FETCH_PARTIAL_MIN_COVERAGE`, the advisory path,
-sizing, signal modules, the Robinhood queue. The fill needs `DATA_FETCH_KEEP_PARTIAL_ON_TIMEOUT` on
+Unchanged: `DATA_FETCH_TASK_TIMEOUT_SECONDS`, `DATA_FETCH_PARTIAL_MIN_COVERAGE`, sizing, signal modules.
+The advisory path and the Robinhood queue are not unchanged in effect (batch review 17 br008; the PR text
+said the queue was unchanged): the advisory overlay that builds the queue scores from the same dashboard
+rows, so on a timed-out first cycle it also uses restamped fundamentals at most 4 days old instead of none. The fill needs `DATA_FETCH_KEEP_PARTIAL_ON_TIMEOUT` on
 (the live deployment's setting); with it off a timed-out batch is still `{}`.
 
 Tests: `tests/test_fundamentals_first_cycle_fallback.py`. Walkthrough:
