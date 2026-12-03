@@ -741,3 +741,76 @@ def test_retrain_write_back_after_a_tombstone_does_not_resurrect_or_crash(tmp_pa
     assert "notes" not in written["models"]["m1"]
     assert written["models"]["m1"]["n_train"] == 9
     assert repo_file.read_text(encoding="utf-8").startswith("# header")
+
+
+# --- br003 (batch review 17): the tombstone applies on EVERY load_registry return path ----
+
+def _tomb_paths_setup(tmp_path, monkeypatch, repo_data, local_yaml=None):
+    from ml import registry_io
+    from settings import settings
+
+    fake_local = tmp_path / "stockpy_local"
+    models_dir = fake_local / "ml_models"
+    models_dir.mkdir(parents=True)
+    if local_yaml is not None:
+        (models_dir / "registry.yaml").write_text(local_yaml, encoding="utf-8")
+    monkeypatch.setattr(settings, "LOCAL_DATA_ROOT", fake_local)
+    real = registry_io._load_yaml_file
+    monkeypatch.setattr(
+        registry_io, "_load_yaml_file",
+        lambda p: repo_data if p == registry_io._DEFAULT_REGISTRY_PATH else real(p),
+    )
+    return registry_io
+
+
+_NULL_NOTE = {"role": "r", "owner": "o", "notes": None, "trained_date": "2026-08-22", "n_train": 0,
+              "cpcv_mean_oos_max_dd": None}
+
+
+def test_br17_003_tombstone_applies_when_there_is_no_local_copy(tmp_path, monkeypatch):
+    """Early return `if not local_data: return repo_data` kept an explicit `notes: None`."""
+    registry_io = _tomb_paths_setup(tmp_path, monkeypatch, {"models": {"m1": dict(_NULL_NOTE)}})
+    entry = registry_io.load_registry()["models"]["m1"]
+    assert "notes" not in entry
+    assert entry["owner"] == "o"
+    # metrics keep null: it is a real value for them
+    assert "cpcv_mean_oos_max_dd" in entry and entry["cpcv_mean_oos_max_dd"] is None
+
+
+def test_br17_003_tombstone_applies_to_a_repo_only_model_in_the_merge(tmp_path, monkeypatch):
+    """A model only the repo has (merge branch, `model_key not in local`) kept `notes: None`."""
+    local = "models:\n  other:\n    role: x\n    trained_date: '2026-08-22'\n    n_train: 1\n"
+    registry_io = _tomb_paths_setup(tmp_path, monkeypatch, {"models": {"m1": dict(_NULL_NOTE)}}, local)
+    models = registry_io.load_registry()["models"]
+    assert "notes" not in models["m1"] and "other" in models
+
+
+def test_br17_003_tombstone_applies_when_the_repo_copy_is_empty_and_only_local_exists(tmp_path, monkeypatch):
+    """Early return `if not repo_data: return local_data` (a null note in the local file is dropped too)."""
+    local = ("models:\n  m1:\n    role: r\n    owner: o\n    notes: null\n"
+             "    trained_date: '2026-08-22'\n    n_train: 1\n")
+    registry_io = _tomb_paths_setup(tmp_path, monkeypatch, {}, local)
+    assert "notes" not in registry_io.load_registry()["models"]["m1"]
+
+
+def test_br17_003_tombstone_applies_when_cwd_is_not_the_repo(tmp_path, monkeypatch):
+    """The `not is_in_repo` branch returns whichever registry file resolve_registry_path picks."""
+    from ml import registry_io
+
+    f = tmp_path / "elsewhere.yaml"
+    f.write_text("models:\n  m1:\n    role: r\n    owner: o\n    notes: null\n"
+                 "    trained_date: '2026-08-22'\n    n_train: 1\n", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(registry_io, "resolve_registry_path", lambda *a, **k: f)
+    assert "notes" not in registry_io.load_registry()["models"]["m1"]
+
+
+def test_br17_003_the_helper_never_mutates_its_input_and_keeps_a_missing_key_missing():
+    from ml import registry_io
+
+    data = {"models": {"m1": {"notes": None, "owner": "o"}, "m2": {"owner": "p"}}, "version": 1}
+    out = registry_io._strip_repo_tombstones(data)
+    assert data["models"]["m1"]["notes"] is None          # input untouched
+    assert out["models"]["m1"] == {"owner": "o"} and out["models"]["m2"] == {"owner": "p"}
+    assert out["version"] == 1
+    assert registry_io._strip_repo_tombstones({}) == {}

@@ -260,7 +260,47 @@ class TestFilledPayloadFields:
         assert info["_stale_price_basis"] == "dropped"
         for key in ("trailingPE", "priceToBook", "marketCap", "dividendYield"):
             assert key in info and math.isnan(info[key])  # NaN blocks the store overlay
-        assert info["trailingEps"] == 5.0
+        # br17-007: per-share fields are on the copy's basis too, so they go with the price fields.
+        for key in ("trailingEps", "bookValue"):
+            assert key in info and math.isnan(info[key])
+        assert info["returnOnEquity"] == 0.25 and info["payoutRatio"] == 0.4   # ratios stay
+
+    def test_br17_007_split_fill_has_nan_per_share_fields_and_graham_awards_nothing(self, disable_historical_store):
+        """Batch review 17 br007: after a 2:1 split the price halves but the copy's EPS/book are on the
+        old per-share basis. The restamp gave up (basis dropped) yet kept them, so graham_value scored old
+        EPS/book against the new price and could award "undervalued". They are NaN now."""
+        from dto_models import FundamentalDataDTO
+        from processing_engine import ProcessingEngine
+
+        payload = _payload("AAA", price=100.0)
+        payload.update({"trailingEps": 10.0, "bookValue": 40.0, "forwardEps": 11.0, "dividendRate": 2.0,
+                        "trailingAnnualDividendRate": 2.0, "lastDividendValue": 0.5})
+        _write_disk("AAA", payload, time.time() - 60)
+        fill = ff.last_known_good_fills(["AAA"], max_age_days=4, tech_raw={"AAA": _bars(50.0)})["AAA"]
+        info = fill["info"]
+        assert info["_stale_price_basis"] == "dropped"
+        for key in ("trailingEps", "bookValue", "forwardEps", "dividendRate",
+                    "trailingAnnualDividendRate", "lastDividendValue"):
+            assert key in info and math.isnan(info[key]), key      # present-as-NaN: the overlay cannot refill
+        # A per-share key the copy never had is not invented.
+        payload2 = _payload("BBB", price=100.0)
+        _write_disk("BBB", payload2, time.time() - 60)
+        info2 = ff.last_known_good_fills(["BBB"], max_age_days=4, tech_raw={"BBB": _bars(50.0)})["BBB"]["info"]
+        assert "forwardEps" not in info2 and "dividendRate" not in info2
+        # Per-share dividend history is on an unknown basis too.
+        assert isinstance(fill["dividends"], pd.Series) and fill["dividends"].empty
+        # The graham path: old EPS 10 / book 40 -> Graham number ~94.9 > the new price 50 (undervalued)
+        # before the fix; unmeasurable now, so no +10 and a NaN "Graham Num".
+        dto = FundamentalDataDTO.from_raw_dict("AAA", info, dividends=fill["dividends"])
+        pe = ProcessingEngine()
+        metrics = pe.calculate_fundamental_metrics({"AAA": dto})["AAA"]
+        assert "Graham Num" in metrics and math.isnan(metrics["Graham Num"])
+
+    def test_br17_007_restamped_fill_keeps_per_share_fields_and_dividend_history(self):
+        fill = self._fill(110.0)
+        assert fill["info"]["_stale_price_basis"] == "restamped"
+        assert fill["info"]["trailingEps"] == 5.0 and fill["info"]["bookValue"] == 20.0
+        assert len(fill["dividends"]) == 2
 
     def test_decision_price_is_todays_technical_close(self, disable_historical_store):
         from dto_models import FundamentalDataDTO

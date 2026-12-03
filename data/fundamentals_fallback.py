@@ -32,8 +32,17 @@ What a filled payload may say, field by field:
   are set to NaN ("not reported"). NaN, not removed, so the processing
   step's ``fundamentals_history`` overlay (``info.setdefault``) cannot put an
   unscaled stored value back.
-* Everything else (EPS, book value per share, margins, ROE, debt/equity,
-  payout ratio, beta, sector, name, dividend history) changes on filings, not
+* Per-share fields (``trailingEps``, ``bookValue``; and, when the copy has
+  them, ``forwardEps``, ``dividendRate``, ``trailingAnnualDividendRate``,
+  ``lastDividendValue``) are kept as the as-of value when the restamp worked,
+  but set to NaN whenever it gave up (price basis ``"dropped"``): after a
+  split they are on the old per-share basis while today's price is on the new
+  one, so scoring them against it (graham_value) would be wrong. NaN for the
+  same reason as above: the overlay must not refill them. A disk-cache fill
+  with basis ``"dropped"`` also gets an empty dividend Series (per-share
+  history on an unknown basis).
+* Everything else (margins, ROE, debt/equity, payout ratio, beta, sector,
+  name; dividend history while the basis is restamped) changes on filings, not
   on the price, and is kept as the as-of value.
 
 Each filled ``info`` is tagged ``_stale_as_of`` (ISO UTC timestamp of the copy),
@@ -78,6 +87,16 @@ _AS_OF_PRICE_KEYS: Tuple[str, ...] = ("currentPrice", "regularMarketPrice", "pre
 PRICE_SCALED_KEYS: Tuple[str, ...] = ("trailingPE", "priceToBook", "marketCap")
 #: Inversely proportional to the share price.
 PRICE_INVERSE_KEYS: Tuple[str, ...] = ("dividendYield",)
+#: Per-share fields on the copy's per-share basis (batch review 17 br007). When the restamp gives up
+#: (price basis "dropped": no as-of price or close, or a move past ``_RESTAMP_MAX_MOVE``, likely a
+#: split) they are set to NaN too, only where the copy has the key. ``trailingEps`` and ``bookValue``
+#: are the ones the pipeline reads (``FundamentalDataDTO.from_raw_dict``; the FMP mapper
+#: ``map_fundamentals`` emits no other per-share key); the dividend per-share keys are yfinance-shaped
+#: siblings a disk copy may carry.
+PER_SHARE_KEYS: Tuple[str, ...] = (
+    "trailingEps", "forwardEps", "bookValue", "dividendRate", "trailingAnnualDividendRate",
+    "lastDividendValue",
+)
 #: The live path's cached-ratios guard (data/market_data.py
 #: ``_RATIOS_RESCALE_MAX_MOVE``): past this relative move the per-share basis
 #: is suspect (a split), so the price-dependent fields are dropped instead.
@@ -161,6 +180,13 @@ def _prepare_info(raw: Dict[str, Any], today_close: Optional[float]) -> Tuple[Di
         if key in info:
             val = _finite(info.get(key))
             info[key] = val / factor if (val is not None and factor is not None) else nan
+    if factor is None:
+        # The basis is unknown (a split, or no price to compare): EPS and book value per share on the
+        # copy's basis would be scored against today's price. Present-as-NaN, like the keys above, so
+        # the fundamentals_history overlay (``info.setdefault``) cannot put the stored value back.
+        for key in PER_SHARE_KEYS:
+            if key in info:
+                info[key] = nan
     return info, ("restamped" if factor is not None else "dropped")
 
 
@@ -262,6 +288,9 @@ def last_known_good_fills(
                 # fundamentals_history's raw_json stringified the Series: the
                 # dividend history is "not measured" for this fill (an empty
                 # Series -> NaN growth downstream), never a parsed string.
+                dividends = pd.Series(dtype="float64")
+            if basis == "dropped":
+                # Per-share dividend history on an unknown basis (a split rescales it): not measured.
                 dividends = pd.Series(dtype="float64")
             as_of = ts.astimezone(timezone.utc).isoformat()
             info["_stale_as_of"] = as_of
