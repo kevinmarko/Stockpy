@@ -13,6 +13,12 @@
 - `tests/_process_global_caches.py`: four new module-level names registered as rate-limit state.
 - Docs: `docs/known_issues/sentiment_host_backoff_2026_12.md`, README row, `docs/architecture/data-layer.md`.
 
+## Review fix (straggler over-escalation)
+`_gdelt_note_failure` and `_yahoo_rss_note_status` ignored failures that arrive while the cooldown is
+still open (in-flight requests from before it opened); previously each one bumped the trip count, so one
+burst went 300 to 600 to 1200 in seconds. Escalation now needs a closed breaker reaching the threshold
+or a failed probe after expiry. Three new tests, each failing on 5c982e5a.
+
 ## Verification
 - New tests: 28 in `tests/test_sentiment_host_backoff_2026_12.py`; on origin/main 25 fail and 3 pass
   (the unit-level cases that need no new code path).

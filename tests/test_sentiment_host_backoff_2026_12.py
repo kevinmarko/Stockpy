@@ -203,6 +203,28 @@ class TestGdeltAcrossCycles:
             _cycle(1)
             assert _remaining(clock) == pytest.approx(300.0)
 
+    def test_stragglers_failing_after_the_breaker_opened_do_not_escalate(self, clock):
+        """Requests in flight when the cooldown opened fail after it (the live
+        16:12 burst): one episode, trips stays 1, cooldown stays the base."""
+        _cycle(3)
+        assert ss._gdelt_cooldown_trips == 1
+        until = ss._gdelt_cooldown_until
+        for _ in range(4):
+            ss._gdelt_note_failure(3, 300.0, 2.0, 21600.0)
+        assert ss._gdelt_cooldown_trips == 1
+        assert ss._gdelt_cooldown_until == until
+        assert _remaining(clock) == pytest.approx(300.0)
+
+    def test_failed_probe_after_expiry_escalates_once(self, clock):
+        _cycle(3)
+        clock.now += _remaining(clock) + 1.0
+        ss._gdelt_note_failure(3, 300.0, 2.0, 21600.0)  # the probe
+        assert ss._gdelt_cooldown_trips == 2
+        assert _remaining(clock) == pytest.approx(600.0)
+        ss._gdelt_note_failure(3, 300.0, 2.0, 21600.0)  # straggler after it
+        assert ss._gdelt_cooldown_trips == 2
+        assert _remaining(clock) == pytest.approx(600.0)
+
     def test_only_one_probe_in_flight(self, clock):
         _cycle(3)
         clock.now += _remaining(clock) + 1.0
@@ -305,6 +327,15 @@ class TestYahooAcrossCycles:
         # three fresh 429s needed again, escalation back at the base 300 s
         assert _yahoo_cycle(429) == 3
         assert _yahoo_remaining(clock) == pytest.approx(300.0, abs=1.0)
+
+    def test_429_stragglers_while_open_do_not_escalate(self, clock):
+        _yahoo_cycle(429)
+        assert ss._yahoo_rss_cooldown_trips == 1
+        until = ss._yahoo_rss_cooldown_until
+        for _ in range(4):
+            ss._yahoo_rss_note_status(429)
+        assert ss._yahoo_rss_cooldown_trips == 1
+        assert ss._yahoo_rss_cooldown_until == until
 
     def test_probe_slot_released_when_the_request_raises(self, clock):
         _yahoo_cycle(429)

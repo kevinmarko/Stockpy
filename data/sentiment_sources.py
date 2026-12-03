@@ -572,6 +572,8 @@ def _yahoo_rss_note_status(status: object) -> None:
     global _yahoo_rss_cooldown_trips
     with _yahoo_rss_lock:
         if status == 429:
+            if _yahoo_rss_cooldown_until > time.monotonic():
+                return  # straggler that was in flight when the cooldown opened
             _yahoo_rss_consecutive_429s += 1
             on_probation = _yahoo_rss_cooldown_trips > 0
             if on_probation or _yahoo_rss_consecutive_429s >= _YAHOO_RSS_COOLDOWN_THRESHOLD:
@@ -957,6 +959,13 @@ def _gdelt_note_failure(
         # not yet been cleared -- either still open, or expired by time and on
         # probation. A failure on probation re-opens it immediately: the host
         # has not shown it is serving us again.
+        now = time.monotonic()
+        if _gdelt_cooldown_until > now:
+            # A straggler: a request that was already in flight when the
+            # cooldown opened and failed after it. It counts (above) but never
+            # re-trips or extends: one burst of concurrent timeouts is ONE
+            # failure episode, not an escalation 300 -> 600 -> 1200 in seconds.
+            return
         on_probation = _gdelt_cooldown_until > 0.0
         if threshold > 0 and (_gdelt_consecutive_failures >= threshold or on_probation):
             _gdelt_cooldown_trips += 1
