@@ -436,7 +436,9 @@ def test_runner_argument_rules(env, tmp_path, capsys):  # noqa: F811
 
 def test_l10_is_registered_without_touching_the_l7_l8_sets():
     assert bt.STUDY_FILES["l10"] == "l10_insider" and "l10" in bt.COVERAGE_STUDIES
-    assert set(bt.COVERAGE_ONLY_STUDIES) == {"l7", "l8"}  # the scheduler's sets are unchanged
+    # The scheduler's sets are unchanged by L10: it is not coverage-only-gated there. (Lab plan PR 4
+    # emptied COVERAGE_ONLY_STUDIES when it built L7's and L8's books.)
+    assert "l10" not in bt.COVERAGE_ONLY_STUDIES and set(bt.COVERAGE_ONLY_STUDIES) == set()
     from execution import lab_registry
 
     assert any(s.group == "l10_insider" for s in lab_registry.LAB_STUDIES)

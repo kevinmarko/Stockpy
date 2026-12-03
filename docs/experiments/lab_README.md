@@ -967,3 +967,70 @@ on one bar series, with a re-score tool) once that lands.
   cannot suppress L4's guards line or draft note. L4's guard B is its own random-rule block
   (`l4_random_rules_guard`) and never read the window; every other group is unchanged. Detail:
   [l4_etf_trend.md](l4_etf_trend.md), note of 2026-12-02.
+
+- 2026-11-30 (lab plan PR 4: L7's and L8's books; no return of either group was computed when
+  this was written, and no rule above is changed). Plan
+  `.claude/lab_pr4_l7_l8_books_implementation_plan.md`.
+  1. **Both reads run.** `scripts/lab_backtest.py --study l7|l8` builds the books
+     (`validation/lab_events.py::l7_schedules`, `validation/lab_value.py::l8_schedules`) and
+     prints the same read as the other groups (d_t, one-sided p, the 2015+ check, the gate with
+     `gate_basis`, both guards). No study is coverage-only any more, so the scheduler freezes both
+     reads on its first nightly pass after this is merged, then their L9 windows. How each study's
+     rules are read is in its file's dated note of 2026-11-30, among them L8's share-class method
+     (an FMP market-value cross-check, which the 2026-11-27 L8 note required before its read).
+  2. **Gate keys.** L7 gates its two arms; L8 gates `cheap` and `equal_weight`, and its
+     equal-weight verdict joins L5's and L6's for the shared arm (item 1 of the "six places"
+     note). Neither read gates `lab/control/random` (they build it only for exploratory
+     comparisons), so its gate still comes from L1, L5 and L6.
+  3. **Guard A** keeps m = 8; guard B's e_t is in both reads (`guard_inputs.e_t_vs_equal_weight`),
+     which closes the "L7 ... unavailable until" gap of the 2026-11-27 guard-code note, item 3.
+  4. **The read date is fixed when a read freezes.** The scheduler now writes the
+     `"<group> frozen"` guard-log line (what `execution/lab_eligibility.py::read_date` reads) in
+     the pass that froze the read, before and independent of L9's window for the group; the
+     guard line written once that window exists is `"<group> lottery window"`. Before this, a
+     failed L9 window held the line back to a later pass, which would have moved a new group's
+     read date and so, by the dates-move rule, possibly its start. The four reads already frozen
+     keep their lines.
+  5. **Paper sleeves.** L7 and L8 are live groups for eligibility and the sleeve builder: L8's
+     `cheap` is quarterly; L7's arms trade on any session their set of open positions changes,
+     with a "no change" record for every other session, and read for paper the EPS estimate the
+     builder snapshotted before each report (L7's note, item 9). Their start is the next note's
+     item 1 (operator decision 3), not the planned 2027-01-04.
+
+- 2026-11-30, later (operator decisions 3 and 4 of 2026-11-30 for L7 and L8, and the independent
+  review of lab plan PR 4; before either read froze and before any return of either group was
+  computed; nothing above is edited by this note except item 5's last sentence, which pointed
+  here). Each study file's note of the same date carries the detail.
+  1. **Start: the first fill after the read freezes and passes** (decision 3), as L1, L3, L5 and
+     L6 did, never before `PAPER_LAB_START_DATE`, instead of the first session of the month after
+     the read. L7 (event cadence) starts the session after its read's freeze date; L8 (quarterly)
+     at the session after the next quarter end. Their fidelity and edge reads move from the
+     registered 2027-04-01 and 2028-01-03 by the same amount as the actual start (the dates-move
+     rule, applied from the actual start). `execution/lab_registry.py` carries
+     `START_AFTER_FREEZE_RULE` for L7 and L8 (no planned date until decided);
+     `execution/lab_eligibility.py` sets the start and writes both read dates into the group's
+     record; the Experiments screen and the scoreboard read them from there. The other groups'
+     starts are unchanged.
+  2. **Fail closed on vendor fetches** (decision 4(a)): an L7 or L8 read is never frozen while any
+     member's FMP (or, for L8, EDGAR) fetch failed. `scripts/lab_backtest.py` exits 3 with nothing
+     written; the scheduler appends a `"<group> freeze refused"` guard-log line (never a
+     `"<group> frozen"` line, so no read date is set), pushes an error and retries next pass. The
+     sleeve builder likewise writes no L7 or L8 target on a night with a failed member fetch.
+  3. **L8's point-in-time check of FMP's market value history** (decision 4(b)) runs before this
+     PR merges, against thresholds registered in `l8_value.md` before the run.
+  4. **L7 exploratory bounded-split d_t** (decision 4(c)), never gating; **L7 estimate snapshots
+     from merge** (decision 4(d)), not from L7's paper start.
+
+- 2026-12-02 (operator decision: L8's point-in-time check gates the freeze; no rule, arm, gate or
+  date of any group changes). A frozen read is write-once and can never be redone, so the
+  2026-11-30 note's pre-merge Mac run of the check is replaced by enforcement inside the nightly
+  freeze: `scripts/lab_backtest.py --study l8 --freeze` refuses, writing nothing, when the
+  registered `pit_verdict` is not `pass`: `abort`, `unmeasurable` and missing refuse, and
+  `bring_to_operator` holds the freeze (exit 5) until the operator runs
+  `python -m scripts.lab_scheduler --release-pit-coverage l8` (a write-once
+  `lab_studies/.pit_release_l8_value`; it never overrides an abort), per the 2026-11-30
+  registration's "bring it to the operator". The thresholds are unchanged. `unmeasurable` or missing is retried next pass like a
+  failed fetch (exit 3); `abort` (exit 4) is logged once as `"l8_value freeze refused (pit
+  abort)"` with one push and not retried until the operator removes
+  `lab_studies/.pit_abort_l8_value`. L8's universe, screen, gate and the dates rules are unchanged.
+  Detail: `l8_value.md`, note of the same date.

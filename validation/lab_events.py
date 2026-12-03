@@ -5,9 +5,10 @@ Phase 1 of the paper lab, PR 2 of the L5-L9 plan
 (``.claude/paper_lab_l5_l9_phase1_implementation_plan.md``). This module
 decides which FMP ``/earnings`` rows are usable events, measures how many
 universe names have one each year, and sets the backtest's start by the
-registered 80% rule. It computes **no return**: the event books
-(``all_reporters``, ``top_surprise``) are PR 4, built only after this pass's
-coverage table is recorded in the study file.
+registered 80% rule. Its coverage functions compute no return. The event
+books (``all_reporters``, ``top_surprise``) were added in lab plan PR 4, after
+the coverage table was recorded in the study file: :func:`l7_schedules` at the
+end of this module (rules: the study file's dated note of 2026-11-30).
 
 Pure pandas/numpy: no network, no database. ``scripts/lab_backtest.py
 --study l7 --coverage-only`` loads the rows (an operator-owned cache file,
@@ -330,8 +331,8 @@ def split_days(raw_close: pd.DataFrame, adj_close: pd.DataFrame,
     return out
 
 
-def split_check(events: pd.DataFrame, splits: Mapping[str, Sequence[Tuple[pd.Timestamp, float]]]
-                ) -> Tuple[List[Dict[str, Any]], Dict[str, pd.Timestamp]]:
+def split_check(events: pd.DataFrame, splits: Mapping[str, Sequence[Tuple[pd.Timestamp, float]]],
+                *, bounded: bool = False) -> Tuple[List[Dict[str, Any]], Dict[str, pd.Timestamp]]:
     """For every split of a name with usable ``events``: the EPS actual on
     the last usable event before the split day over that on the first usable
     event on or after it, against the split factor.
@@ -339,6 +340,14 @@ def split_check(events: pd.DataFrame, splits: Mapping[str, Sequence[Tuple[pd.Tim
     Returns one row per split and the cutoff per flagged name: the latest
     flagged split day, before which its events are not split-adjusted and
     are dropped (:func:`apply_split_cutoffs`).
+
+    The registered flag is "the ratio is nearer the factor f than 1 on a log
+    scale" (ratio beyond sqrt(f)). ``bounded=True`` is the EXPLORATORY
+    variant of operator decision 4(c), 2026-11-30: flagged only when
+    sqrt(f) < ratio < f * sqrt(f) (for a reverse split, the mirror), i.e.
+    within half a log factor of f, so a large real earnings change (PDS 2005,
+    ratio 14.75 on a 2-for-1) is not taken for an unadjusted split. It never
+    gates and never replaces the registered flag.
     """
     rows: List[Dict[str, Any]] = []
     cutoffs: Dict[str, pd.Timestamp] = {}
@@ -374,6 +383,8 @@ def split_check(events: pd.DataFrame, splits: Mapping[str, Sequence[Tuple[pd.Tim
             row["ratio"] = ratio
             lr, lf = math.log(ratio), math.log(factor)
             flagged = abs(lr - lf) < abs(lr)
+            if bounded:
+                flagged = flagged and abs(lr - lf) < abs(lf) / 2.0
             row["flagged"] = bool(flagged)
             row["status"] = "not_adjusted" if flagged else "adjusted"
             if flagged and (sym not in cutoffs or day > cutoffs[sym]):
@@ -392,3 +403,213 @@ def apply_split_cutoffs(event_set: EventSet, cutoffs: Mapping[str, pd.Timestamp]
         hit = rows["drop_reason"].isna() & cut.notna() & (rows["event_date"] < cut)
         rows.loc[hit, "drop_reason"] = "split_unadjusted"
     return EventSet(rows=rows, params=event_set.params)
+
+
+# ---------------------------------------------------------------------------
+# The event books (lab plan PR 4): all_reporters (control) and top_surprise
+# (treatment). How each registered rule is read is in the study file's dated
+# note of 2026-11-30 (``docs/experiments/l7_earnings_drift.md``).
+# ---------------------------------------------------------------------------
+
+#: Event statuses in the book build, tested in this order; ``ok`` events are
+#: in both arms' candidate set (the same set for both, so only the selection by
+#: surprise differs).
+EVENT_STATUSES: Tuple[str, ...] = ("not_member", "no_pre_price", "no_entry_session", "ok")
+
+
+@dataclass(frozen=True)
+class L7BookParams:
+    """L7's book constants (``docs/experiments/l7_earnings_drift.md``,
+    "Arms"). Registered; not tuned."""
+
+    #: Sessions an entry is held: bought at the entry close, sold at the close
+    #: ``hold_sessions`` sessions later.
+    hold_sessions: int = 60
+    #: top_surprise: s > 0 and s at or above this quantile of the window.
+    top_quantile: float = 0.8
+    #: The trailing window of usable surprises, in sessions, ending on (and
+    #: including) the event's own session.
+    window_sessions: int = 63
+    #: The backtest start the coverage pass fixed (study file, dated note of
+    #: 2026-11-27, "the backtest start is fixed by the 80% rule").
+    study_start: str = "2005-01-01"
+
+
+def split_adjusted_close(raw_close: pd.DataFrame, adj_close: pd.DataFrame,
+                         threshold: float = 1.25) -> pd.DataFrame:
+    """As-traded closes moved into the share units of the last session (the
+    units of FMP's split-adjusted EPS): ``raw[r] * C[last] / C[r]`` with
+    ``C`` = ``lab_quality.split_index``. No dividend adjustment: a
+    dividend-adjusted close for an old date is scaled down by every later
+    dividend, which would let future dividends move a name's surprise rank.
+    The surprise s = (actual - estimate) / price is the same in any share
+    units, because FMP restates the EPS by the same split factors."""
+    index = lab_quality.split_index(raw_close, adj_close, threshold)
+    if index.empty:
+        return pd.DataFrame(index=raw_close.index)
+    raw = raw_close[index.columns].astype(float)
+    last = index.iloc[-1]
+    return raw.where(raw > 0) * last / index
+
+
+def event_surprises(events: pd.DataFrame, price: pd.DataFrame, calendar: pd.DatetimeIndex,
+                    universe: Mapping[pd.Timestamp, Sequence[str]]) -> pd.DataFrame:
+    """Each usable event's membership, prices, sessions and surprise.
+
+    ``events`` are usable events (:attr:`EventSet.usable`, after the split
+    cutoffs). ``price`` is :func:`split_adjusted_close` on ``calendar``.
+    Columns added: ``session`` (position of the last session on or before
+    ``event_date``), ``pre_session`` (the last session strictly before it),
+    ``entry`` (the first session strictly after it), ``price``, ``surprise``
+    and ``status`` (first of :data:`EVENT_STATUSES` that applies). An event is
+    a universe name's when it is a member of the latest monthly rebuild on or
+    before ``event_date``.
+    """
+    cal = pd.DatetimeIndex(calendar)
+    cols = list(events.columns) if events is not None else list(EVENT_COLUMNS)
+    if events is None or events.empty:
+        out = pd.DataFrame(columns=cols + ["session", "pre_session", "entry", "price", "surprise", "status"])
+        return out
+    ev = events.reset_index(drop=True).copy()
+    days = np.array(sorted(pd.Timestamp(d) for d in universe), dtype="datetime64[ns]")
+    member_sets = [frozenset(str(m) for m in universe[pd.Timestamp(d)]) for d in days]
+    ed = ev["event_date"].to_numpy(dtype="datetime64[ns]")
+    cal_arr = cal.to_numpy(dtype="datetime64[ns]")
+    ui = np.searchsorted(days, ed, side="right") - 1
+    member = np.array([i >= 0 and s in member_sets[i] for s, i in zip(ev["symbol"].astype(str), ui)], dtype=bool)
+    session = np.searchsorted(cal_arr, ed, side="right") - 1
+    pre = np.searchsorted(cal_arr, ed, side="left") - 1
+    entry = np.searchsorted(cal_arr, ed, side="right")
+    col_pos = {str(c): j for j, c in enumerate(price.columns)}
+    pv = price.reindex(cal).to_numpy(dtype=float) if len(price.columns) else np.empty((len(cal), 0))
+    px = np.full(len(ev), np.nan)
+    for k, (sym, p) in enumerate(zip(ev["symbol"].astype(str), pre)):
+        j = col_pos.get(sym)
+        if j is not None and p >= 0:
+            px[k] = pv[p, j]
+    px = np.where(np.isfinite(px) & (px > 0), px, np.nan)
+    status = np.where(~member, "not_member",
+                      np.where(np.isnan(px), "no_pre_price",
+                               np.where(entry >= len(cal), "no_entry_session", "ok")))
+    ev["session"] = session
+    ev["pre_session"] = pre
+    ev["entry"] = entry
+    ev["price"] = px
+    ev["surprise"] = (ev["eps_actual"].to_numpy(dtype=float) - ev["eps_estimated"].to_numpy(dtype=float)) / px
+    ev["status"] = status
+    return ev
+
+
+def top_surprise_flags(ok_events: pd.DataFrame, params: L7BookParams = L7BookParams()) -> pd.Series:
+    """True where an event meets top_surprise's rule: s > 0 and s at or above
+    the ``params.top_quantile`` quantile (numpy's linear interpolation) of
+    every usable surprise whose session is within the ``window_sessions``
+    sessions up to and including the event's own. Only surprises dated on or
+    before the event's own session are used, never later ones."""
+    if ok_events is None or ok_events.empty:
+        return pd.Series(dtype=bool)
+    s = ok_events["surprise"].to_numpy(dtype=float)
+    p = ok_events["session"].to_numpy(dtype=np.int64)
+    order = np.argsort(p, kind="mergesort")
+    ps, ss = p[order], s[order]
+    thresholds: Dict[int, float] = {}
+    for day in np.unique(ps):
+        lo = np.searchsorted(ps, day - params.window_sessions + 1, side="left")
+        hi = np.searchsorted(ps, day, side="right")
+        window = ss[lo:hi]
+        window = window[np.isfinite(window)]
+        thresholds[int(day)] = float(np.quantile(window, params.top_quantile)) if len(window) else float("nan")
+    thr = np.array([thresholds[int(d)] for d in p], dtype=float)
+    flags = np.isfinite(s) & (s > 0) & np.isfinite(thr) & (s >= thr)
+    return pd.Series(flags, index=ok_events.index, dtype=bool)
+
+
+def holding_intervals(symbols: Sequence[str], entries: Sequence[int], hold: int) -> List[Tuple[str, int, int]]:
+    """``(symbol, first held session, exit session)`` per continuous holding.
+    A new entry while held (or on the exit day itself) restarts the clock, so
+    a name is never held twice. Held after the close of sessions
+    ``[start, exit)``; sold at the exit session's close."""
+    pairs = sorted(zip((str(x) for x in symbols), (int(e) for e in entries)))
+    out: List[Tuple[str, int, int]] = []
+    cur: Optional[List[Any]] = None
+    for sym, e in pairs:
+        if cur is not None and cur[0] == sym and e <= cur[2]:
+            cur[2] = max(cur[2], e + hold)
+            continue
+        if cur is not None:
+            out.append((cur[0], cur[1], cur[2]))
+        cur = [sym, e, e + hold]
+    if cur is not None:
+        out.append((cur[0], cur[1], cur[2]))
+    return out
+
+
+def event_schedule(calendar: pd.DatetimeIndex, intervals: Sequence[Tuple[str, int, int]]
+                   ) -> Dict[pd.Timestamp, Dict[str, float]]:
+    """Fill day -> equal target weights, only on sessions where the set of open
+    positions changes (a name entering or leaving); ``{}`` (all cash) when the
+    set empties. Nothing before the first entry."""
+    n = len(calendar)
+    if not intervals or n == 0:
+        return {}
+    syms = sorted({i[0] for i in intervals})
+    col = {s: j for j, s in enumerate(syms)}
+    diff = np.zeros((n + 1, len(syms)), dtype=np.int32)
+    for sym, a, b in intervals:
+        if a >= n:
+            continue
+        diff[a, col[sym]] += 1
+        diff[min(b, n), col[sym]] -= 1
+    held = np.cumsum(diff[:n], axis=0) > 0
+    prev = np.vstack([np.zeros((1, len(syms)), dtype=bool), held[:-1]])
+    changed = np.nonzero((held != prev).any(axis=1))[0]
+    names = np.array(syms, dtype=object)
+    out: Dict[pd.Timestamp, Dict[str, float]] = {}
+    for t in changed:
+        book = list(names[held[t]])
+        out[pd.Timestamp(calendar[t])] = ({s: 1.0 / len(book) for s in book} if book else {})
+    return out
+
+
+def l7_schedules(events: pd.DataFrame, raw_close: pd.DataFrame, adj_close: pd.DataFrame,
+                 universe: Mapping[pd.Timestamp, Sequence[str]], *,
+                 params: L7BookParams = L7BookParams(),
+                 split_threshold: float = 1.25) -> Dict[str, Any]:
+    """Both arms' schedules from usable events (point in time: an event is
+    entered at the close of the first session after its date, its surprise
+    uses the close of the last session before it, and the top-20% threshold
+    uses only surprises dated on or before its own session).
+
+    ``raw_close`` / ``adj_close`` are on the trading calendar (which may end
+    with sessions that have no prices yet: the live builder's next session).
+    Returns ``schedules`` (``all_reporters``, ``top_surprise``), the
+    classified ``events`` and per-year counts."""
+    cal = pd.DatetimeIndex(adj_close.index)
+    price = split_adjusted_close(raw_close.reindex(cal), adj_close, split_threshold)
+    ev = event_surprises(events, price, cal, universe)
+    ok = ev[ev["status"] == "ok"] if len(ev) else ev
+    flags = top_surprise_flags(ok, params) if len(ok) else pd.Series(dtype=bool)
+    if len(ev):
+        ev["top_surprise"] = False
+        ev.loc[flags.index, "top_surprise"] = flags.to_numpy(dtype=bool)
+    hold = int(params.hold_sessions)
+    all_iv = holding_intervals(ok["symbol"].tolist(), ok["entry"].tolist(), hold) if len(ok) else []
+    top = ok[flags.reindex(ok.index, fill_value=False).to_numpy(dtype=bool)] if len(ok) else ok
+    top_iv = holding_intervals(top["symbol"].tolist(), top["entry"].tolist(), hold) if len(top) else []
+    by_year: List[Dict[str, Any]] = []
+    if len(ev):
+        years = ev["event_date"].dt.year
+        for y in sorted({int(v) for v in years.dropna()}):
+            g = ev[years == y]
+            row: Dict[str, Any] = {"year": y, "events": int(len(g))}
+            for st in EVENT_STATUSES:
+                row[st] = int((g["status"] == st).sum())
+            row["top_surprise"] = int(g["top_surprise"].sum())
+            by_year.append(row)
+    return {
+        "schedules": {"all_reporters": event_schedule(cal, all_iv), "top_surprise": event_schedule(cal, top_iv)},
+        "events": ev,
+        "events_by_year": by_year,
+        "intervals": {"all_reporters": len(all_iv), "top_surprise": len(top_iv)},
+        "params": params,
+    }

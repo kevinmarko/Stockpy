@@ -156,6 +156,24 @@ def test_study_for_sleeve_and_next_read():
     assert raw.primary_control is None  # this row is the control
 
 
+def test_l7_and_l8_start_at_the_first_fill_after_their_read_freezes():
+    # Operator decision 3, 2026-11-30: no planned date; the start and the reads are
+    # set when eligibility decides the group, from the actual start.
+    for sid in ("L7", "L8"):
+        st = next(s for s in lr.LAB_STUDIES if s.study_id == sid)
+        assert st.start_rule == lr.START_AFTER_FREEZE_RULE
+        assert (st.planned_start, st.fidelity_read, st.edge_read) == (None, None, None)
+        assert _norm(lr.START_AFTER_FREEZE_RULE) in _norm(_doc(st.doc_path)), st.doc_path
+    for st in lr.LAB_STUDIES:
+        if st.study_id not in ("L7", "L8"):
+            assert st.start_rule is None, st.study_id
+    p = next(x for x in lr.planned_sleeves() if x.sleeve_id == "lab/l8_value/cheap")
+    assert p.start_rule == lr.START_AFTER_FREEZE_RULE and p.planned_start is None
+    # The dates-move rule from the actual start: the registered 2027-01-04 / 2027-04-01 / 2028-01-03.
+    assert lr.reads_from_start(date(2027, 1, 4)) == ("2027-04-01", "2028-01-03")
+    assert lr.reads_from_start(date(2026, 12, 3)) == ("2027-02-28", "2027-12-02")
+
+
 def test_registry_is_a_stdlib_leaf():
     import ast
 

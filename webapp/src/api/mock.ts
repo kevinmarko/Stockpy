@@ -12147,6 +12147,8 @@ const SB_SWITCHES: Record<string, LabScoreboardSection["switches"]> = {
 
 const SB_LAB_READ_FIDELITY = "2027-02-26";
 const SB_LAB_READ_EDGE = "2027-11-30";
+const SB_LAB_AFTER_FREEZE_REASON =
+  "not decided yet: starts paper trading at its first fill after its backtest read freezes and passes the gate; its fidelity and edge reads move from the registered dates by the same amount";
 const SB_LAB_READ_REASON =
   "planned; a group whose backtest read is not written into its file by then starts on the first trading day of the month after its read, and its fidelity and edge reads move by the same amount.";
 
@@ -12215,8 +12217,18 @@ const SB_LAB_ROWS: LabScoreboardRow[] = [
   }),
   sbLabStudy("L5", "short-term reversal", [["losers", "treatment"]], "l5_short_term_reversal", "lab/control/equal_weight"),
   sbLabStudy("L6", "low volatility", [["low_vol", "treatment"]], "l6_low_volatility", "lab/control/equal_weight"),
-  sbLabStudy("L7", "post-earnings-announcement drift", [["all_reporters", "control"], ["top_surprise", "treatment"]], "l7_earnings_drift", "lab/l7_earnings_drift/all_reporters"),
-  sbLabStudy("L8", "sector-neutral value (earnings yield)", [["cheap", "treatment"]], "l8_value", "lab/control/equal_weight"),
+  // Operator decision 3 (2026-11-30): L7 and L8 start at their first fill after their read
+  // freezes and passes, so they have no read date until eligibility decides them (honest fixture).
+  sbLabStudy("L7", "post-earnings-announcement drift", [["all_reporters", "control"], ["top_surprise", "treatment"]], "l7_earnings_drift", "lab/l7_earnings_drift/all_reporters", {
+    status_reason: "L7 starts paper trading at its first fill after its backtest read freezes and passes the gate; its fidelity and edge reads move from the registered dates by the same amount, only if both arms pass the gate",
+    readable_on: { date: null, kind: null, latest: null, reason: SB_LAB_AFTER_FREEZE_REASON },
+    reads: [],
+  }),
+  sbLabStudy("L8", "sector-neutral value (earnings yield)", [["cheap", "treatment"]], "l8_value", "lab/control/equal_weight", {
+    status_reason: "L8 starts paper trading at its first fill after its backtest read freezes and passes the gate; its fidelity and edge reads move from the registered dates by the same amount, only if the treatment arm and lab/control/equal_weight both pass the gate",
+    readable_on: { date: null, kind: null, latest: null, reason: SB_LAB_AFTER_FREEZE_REASON },
+    reads: [],
+  }),
   sbLabStudy("L9", "the random-strategy lottery (luck benchmark)", [], "l9_random_lottery", null, {
     tests: "the random-strategy lottery (luck benchmark) (backtest only).",
     status: "backtest_only",

@@ -260,6 +260,35 @@ def test_lab_readable_on_is_the_registered_read_date_and_moves_to_edge_after_fid
     assert _row(later, "lab", "L1")["readable_on"]["kind"] == "edge read"
 
 
+def test_l7_and_l8_read_dates_come_from_their_actual_start_never_the_registered_ones():
+    # Operator decision 3, 2026-11-30: they start at the first fill after their
+    # read freezes and passes; their reads move with that start.
+    none_yet = sb.build_scoreboard({"experiments": _hub(), "rule_studies": _rule_studies(),
+                                    "module_targets": MODULE_TARGETS, "lab_decided": {}}, {}, NOW,
+                                   switch_reader=lambda n: True)
+    for sid in ("L7", "L8"):
+        r = _row(none_yet, "lab", sid)
+        assert r["reads"] == [] and r["readable_on"]["date"] is None
+        assert "not decided yet" in r["readable_on"]["reason"] and "first fill" in r["readable_on"]["reason"]
+    decided = {"l7_earnings_drift": {"trades": True, "start": "2026-12-03", "fidelity_read": "2027-02-28",
+                                     "edge_read": "2027-12-02", "reason": "ok"},
+               "l8_value": {"trades": False, "start": "2027-01-04", "reason": "cheap: gate not passed"}}
+    b = sb.build_scoreboard({"experiments": _hub(), "rule_studies": _rule_studies(),
+                             "module_targets": MODULE_TARGETS, "lab_decided": decided}, {}, NOW,
+                            switch_reader=lambda n: True)
+    l7 = _row(b, "lab", "L7")
+    assert l7["readable_on"]["date"] == "2027-02-28" and l7["readable_on"]["latest"] == "2027-12-02"
+    assert l7["readable_on"]["reason"].startswith("set from the actual start")
+    l8 = _row(b, "lab", "L8")
+    assert l8["readable_on"]["date"] is None and "does not paper trade" in l8["readable_on"]["reason"]
+    unknown = sb.build_scoreboard({"experiments": _hub(), "rule_studies": _rule_studies(),
+                                   "module_targets": MODULE_TARGETS, "lab_decided": None},
+                                  {"lab_decided": "boom"}, NOW, switch_reader=lambda n: True)
+    assert "boom" in _row(unknown, "lab", "L7")["readable_on"]["reason"]
+    # L1 keeps its registered dates.
+    assert _row(b, "lab", "L1")["readable_on"]["date"] == lr.LAB_STUDIES[0].fidelity_read
+
+
 def test_lab_counts_are_summed_but_outcomes_stay_hidden():
     lab = _lab(stats={"lab/l1_momentum/raw": {"n": 4, "wins": 3, "total_pnl": 999.0},
                       "lab/l1_momentum/managed": {"n": 2}},

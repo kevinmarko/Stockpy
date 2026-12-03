@@ -11,8 +11,10 @@ Each pass, for every lab group that has code, in order:
 2. **The read**, once the coverage has been frozen for at least
    ``settings.LAB_COVERAGE_COOLING_DAYS`` (default 0: the same pass). It runs
    ``scripts/lab_backtest.py --freeze`` exactly once; a frozen read is never
-   re-run or rewritten. A study whose return books are not built (L7, L8 until
-   lab plan PR 4) waits.
+   re-run or rewritten. A study whose return books are not built waits (none
+   since lab plan PR 4 built L7's and L8's). The guard-log line that fixes the
+   group's read date is written in the pass that froze the read, before and
+   independent of L9's window for it.
 3. **L9's window for that group**, written once to
    ``lab_studies/l9_windows/<study>.json`` with the same universe and end date,
    so guard B (beat the lottery) is available whatever order the reads happen
@@ -45,7 +47,7 @@ database. No real money, no Robinhood, no queue, no credentials, no ``.env``.
 
 Usage::
 
-    python -m scripts.lab_scheduler [--dry-run] [--json] [--release-short l5]
+    python -m scripts.lab_scheduler [--dry-run] [--json] [--release-short l5] [--release-pit-coverage l8]
 """
 from __future__ import annotations
 
@@ -82,6 +84,9 @@ BARS_FAMILY = {"l1": "from2005", "l5": "from2005", "l6": "from2005", "l9": "from
 #: Extra per-study caches: (lab_backtest flag, cache name).
 EXTRA_CACHES = {"l3": ("--facts-cache", "l3_facts"), "l8": ("--facts-cache", "l8_facts"),
                 "l7": ("--events-cache", "l7_events")}
+#: Further per-study caches beyond EXTRA_CACHES: L8's FMP market values for its
+#: share-class screen (l8_value.md, dated note of 2026-11-30).
+MORE_CACHES = {"l8": (("--mcap-cache", "l8_mcaps"),)}
 
 # --- L4 (ETF trend vs 60/40; operator OK 2026-11-30), appended so the entries
 # above stay untouched. Its stock bars (guard B's equal-weight book) are the
@@ -286,6 +291,8 @@ class Scheduler:
         if study in EXTRA_CACHES:
             flag, name = EXTRA_CACHES[study]
             out += [flag, str(Path(self.cache_dir) / f"{name}_{e}.pkl")]
+        for flag, name in MORE_CACHES.get(study, ()):
+            out += [flag, str(Path(self.cache_dir) / f"{name}_{e}.pkl")]
         if study in SNAPSHOT_CACHES:
             flag, family = SNAPSHOT_CACHES[study]
             out += [flag, str(Path(self.cache_dir) / f"{family}_bars_snapshot.pkl")]
@@ -381,11 +388,22 @@ class Scheduler:
 
     def freeze_read(self, study: str, end: date, guard_start: str) -> bool:
         argv = self.argv(study, end, "--freeze", "--guard-window-start", guard_start)
+        if self.pit_release_path(study).exists():
+            argv.append("--accept-pit-coverage")
         if self.dry_run:
             self.emit(Event(study, "waiting", f"would freeze the read: {' '.join(argv)}", push=False))
             return False
         code, rep, _ = self.run(argv)
         if not self.read_path(study).exists():
+            if code == bt.PIT_ABORT_EXIT:
+                self.log_pit_abort(study, rep or {})
+                return False
+            if code == bt.PIT_REVIEW_EXIT:
+                self.log_pit_review(study, rep or {})
+                return False
+            if code == bt.FREEZE_REFUSED_EXIT:
+                self.log_freeze_refused(study, rep or {})
+                return False
             self.emit(Event(study, "error", f"the read did not freeze (exit {code}); retried next pass"))
             return False
         self.emit(Event(study, "read_frozen", read_summary(rep or {}), str(self.read_path(study))))
@@ -398,6 +416,80 @@ class Scheduler:
         except Exception as exc:  # noqa: BLE001 -- finish_group logs it again if this failed
             logger.error("%s: guard log line at freeze failed: %s", study, exc, exc_info=True)
         return True
+
+    def pit_abort_marker(self, study: str) -> Path:
+        return self.studies_dir / f".pit_abort_{file_name(study)}"
+
+    def log_pit_abort(self, study: str, rep: Dict[str, Any]) -> None:
+        """Operator decision, 2026-12-02: L8's point-in-time check aborted, so the
+        read is refused (nothing written). An abort is FMP's data, not a transient
+        gap, so it is recorded once (write-once marker, one guards-log line
+        ``"<file> freeze refused (pit abort)"``, one error push) and later passes
+        skip the group without re-fetching, until the operator removes the marker."""
+        pit = rep.get("pit_check") if isinstance(rep.get("pit_check"), dict) else {}
+        reasons = [str(r) for r in (pit.get("reasons") or [])]
+        first = False
+        if not self.dry_run:
+            first = write_once(self.pit_abort_marker(study), json.dumps(
+                {"at": self.now_utc.isoformat(), "verdict": "abort", "reasons": reasons}, sort_keys=True))
+            if first:
+                with open(self.studies_dir / LOG_FILE, "a", encoding="utf-8") as fh:
+                    fh.write(json.dumps({"at": self.now_utc.isoformat(),
+                                         "trigger": f"{file_name(study)} freeze refused (pit abort)",
+                                         "reasons": reasons}, sort_keys=True) + "\n")
+        self.emit(Event(study, "error", push=first, detail=(
+            "freeze refused: the point-in-time check of FMP's market values aborted "
+            f"({'; '.join(reasons) or 'no reason recorded'}); nothing frozen. Not retried automatically: "
+            "bring to the operator")))
+
+    def pit_review_marker(self, study: str) -> Path:
+        return self.studies_dir / f".pit_review_{file_name(study)}"
+
+    def pit_release_path(self, study: str) -> Path:
+        return self.studies_dir / f".pit_release_{file_name(study)}"
+
+    def log_pit_review(self, study: str, rep: Dict[str, Any]) -> None:
+        """L8's PIT check said ``bring_to_operator`` (thin market-value coverage): the
+        read is not frozen and is held for the operator. Recorded once (write-once
+        ``.pit_review_<file>`` marker with the verdict, reasons and the by-year table,
+        one ``"<file> freeze refused (pit coverage, with the operator)"`` guards-log
+        line, one error push naming the thin years); later passes skip the group
+        until ``--release-pit-coverage`` writes the release. Never released automatically."""
+        pit = rep.get("pit_check") if isinstance(rep.get("pit_check"), dict) else {}
+        reasons = [str(r) for r in (pit.get("reasons") or [])]
+        table = rep.get("mv_check_by_year") if isinstance(rep.get("mv_check_by_year"), list) else []
+        first = False
+        if not self.dry_run:
+            first = write_once(self.pit_review_marker(study), json.dumps(
+                {"at": self.now_utc.isoformat(), "verdict": "bring_to_operator", "reasons": reasons,
+                 "mv_check_by_year": table}, sort_keys=True))
+            if first:
+                with open(self.studies_dir / LOG_FILE, "a", encoding="utf-8") as fh:
+                    fh.write(json.dumps({"at": self.now_utc.isoformat(),
+                                         "trigger": f"{file_name(study)} freeze refused (pit coverage, "
+                                                    "with the operator)",
+                                         "reasons": reasons}, sort_keys=True) + "\n")
+        self.emit(Event(study, "error", push=first, detail=(
+            "freeze held: the point-in-time check flagged thin FMP market-value coverage "
+            f"({'; '.join(reasons) or 'no reason recorded'}); nothing frozen. Not retried until the "
+            f"operator runs --release-pit-coverage {study}")))
+
+    def log_freeze_refused(self, study: str, rep: Dict[str, Any]) -> None:
+        """Operator decision 4(a), 2026-11-30: ``lab_backtest`` refused to freeze
+        an L7/L8 read because a member's vendor fetch failed. One guards-log line
+        ``"<file> freeze refused"`` (never ``"<file> frozen"``, so no read date is
+        set) and one error push; retried on the next pass."""
+        fetch = rep.get("fetch") if isinstance(rep.get("fetch"), dict) else {}
+        counts = {k: {"requested": v.get("requested"), "failed": v.get("failed")}
+                  for k, v in fetch.items() if isinstance(v, dict)}
+        detail = "; ".join(f"{k} {v['failed']} of {v['requested']} failed" for k, v in counts.items()) or "unknown"
+        if not self.dry_run:
+            self.studies_dir.mkdir(parents=True, exist_ok=True)
+            with open(self.studies_dir / LOG_FILE, "a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"at": self.now_utc.isoformat(), "trigger": f"{file_name(study)} freeze refused",
+                                     "fetch": counts}, sort_keys=True) + "\n")
+        self.emit(Event(study, "error", f"freeze refused: a member's vendor fetch failed ({detail}); nothing "
+                                        "frozen, retried next pass"))
 
     def has_trigger(self, trigger: str) -> bool:
         """Whether the guard log already holds a line with ``trigger``."""
@@ -517,6 +609,14 @@ class Scheduler:
                 if study in bt.COVERAGE_ONLY_STUDIES:
                     self.emit(Event(study, "waiting", "return books not built yet (lab plan PR 4)", push=False))
                     continue
+                if self.pit_abort_marker(study).exists():
+                    self.emit(Event(study, "waiting", "freeze refused by the point-in-time check; "
+                                    "with the operator", push=False))
+                    continue
+                if self.pit_review_marker(study).exists() and not self.pit_release_path(study).exists():
+                    self.emit(Event(study, "waiting", "freeze held by the point-in-time coverage flag; "
+                                    f"with the operator (--release-pit-coverage {study})", push=False))
+                    continue
                 if guard_start is None:
                     # A read frozen without guard B's window could never pass it.
                     self.emit(Event(study, "waiting", guard_why or "L9's common start unknown", push=False))
@@ -611,6 +711,15 @@ def release_short(output_dir: Path, study: str, now_utc: datetime) -> Path:
     return path
 
 
+def release_pit_coverage(output_dir: Path, study: str, now_utc: datetime) -> Path:
+    """The operator's release of a ``bring_to_operator`` PIT verdict: a write-once
+    file, so the next pass freezes with ``--accept-pit-coverage``. It never overrides
+    an abort, unmeasurable or missing check (``lab_backtest`` still refuses those)."""
+    path = Path(output_dir) / "lab_studies" / f".pit_release_{file_name(study)}"
+    write_once(path, json.dumps({"released_at": now_utc.isoformat(), "study": study}, sort_keys=True))
+    return path
+
+
 def write_last_pass(output_dir: Path, *, started_at: datetime, finished_at: datetime, exit_code: int,
                     events: Sequence[Event]) -> Optional[Path]:
     """Write the last-pass record atomically (temp file + ``os.replace``). The events are the
@@ -648,6 +757,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--json", action="store_true")
     p.add_argument("--release-short", choices=GROUP_ORDER + (LOTTERY,), default=None,
                    help="let a study whose frozen coverage is short of 500 names be read")
+    p.add_argument("--release-pit-coverage", choices=("l8",), default=None,
+                   help="operator only: let L8's read freeze although its point-in-time check said "
+                        "bring_to_operator (thin market-value coverage); never overrides an abort")
     return p
 
 
@@ -659,6 +771,10 @@ def main(argv: Optional[Sequence[str]] = None, *, runner: Optional[Runner] = Non
 
     output_dir = args.output_dir or bt.default_output_dir()
     now = now_utc or _now_utc()
+    if args.release_pit_coverage:
+        print(f"released {args.release_pit_coverage}'s PIT coverage flag: "
+              f"{release_pit_coverage(output_dir, args.release_pit_coverage, now)}")
+        return 0
     if args.release_short:
         print(f"released {args.release_short}: {release_short(output_dir, args.release_short, now)}")
         return 0

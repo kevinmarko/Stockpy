@@ -111,7 +111,7 @@ import os
 import re
 import threading
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 from urllib.parse import quote as _urlquote
@@ -1578,6 +1578,37 @@ def income_statement(symbol: str, period: str = "quarter", limit: int = 4) -> An
     statements as well. Consumer: ``data/fundamentals_crosscheck.py``.
     """
     return _fmp_get("income-statement", {"symbol": _sym(symbol), "period": period, "limit": int(limit)})
+
+
+def historical_market_cap(symbol: str, *, from_date: str, to_date: str, chunk_years: int = 4) -> List[Dict[str, Any]]:
+    """Daily market value history (``/historical-market-capitalization``),
+    rows ``{"symbol", "date", "marketCap"}``, sorted by date ascending.
+
+    Fetched in windows of ``chunk_years`` years so no single request comes
+    near FMP's row cap. Checked through the FMP connector on 2026-11-30:
+    BRK-B's value is the whole company's (both share classes) and KO's goes
+    back to 2009. Raises :class:`FMPUnavailable` (as :func:`_fmp_get`) when
+    any window fails, so a partial history is never returned as complete.
+    Consumer: the paper lab's L8 share-class screen
+    (``validation/lab_value.py``), which uses it only as a cross-check.
+    """
+    start = date.fromisoformat(str(from_date)[:10])
+    end = date.fromisoformat(str(to_date)[:10])
+    rows: Dict[str, Dict[str, Any]] = {}
+    lo = start
+    while lo <= end:
+        hi = min(end, date(lo.year + int(chunk_years), lo.month, 1) - timedelta(days=1))
+        if hi < lo:
+            hi = end
+        payload = _fmp_get("historical-market-capitalization",
+                           {"symbol": _sym(symbol), "from": lo.isoformat(), "to": hi.isoformat(), "limit": 5000})
+        if not isinstance(payload, list):
+            raise FMPUnavailable(f"historical-market-capitalization for {symbol}: unexpected payload shape")
+        for r in payload:
+            if isinstance(r, dict) and r.get("date"):
+                rows[str(r["date"])[:10]] = r
+        lo = hi + timedelta(days=1)
+    return [rows[d] for d in sorted(rows)]
 
 
 def dividends(symbol: str, limit: Optional[int] = None) -> Any:

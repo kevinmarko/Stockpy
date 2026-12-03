@@ -48,7 +48,10 @@ then an offline read. An incomplete manifest builds nothing ("no targets built;
 retried next pass"), and every target and universe record carries the store's
 ``manifest_sha`` and ``epoch_sha``, so a later drift push can be traced to a
 re-adjustment. The snapshots under ``LOCAL_DATA_ROOT/lab_caches/scheduler`` share
-the reads' names. Nothing here fetches anything until a sleeve trades.
+the reads' names. Nothing here fetches anything until a sleeve trades,
+except L7's pre-report EPS estimates (FMP ``/earnings`` for every candidate),
+snapshotted on every pass from merge (operator decision 4(d), 2026-11-30). No
+L7 or L8 target is built on a night when a member's vendor fetch failed.
 
 ``--rehearse YYYY-MM-DD`` builds every C1 arm's target for that signal day into a
 scratch folder (default ``LOCAL_DATA_ROOT/lab_caches/rehearsal/<date>``),
@@ -61,7 +64,7 @@ Usage::
 
     python scripts/lab_sleeve_build.py --status
     python scripts/lab_sleeve_build.py --run [--dry-run]
-    python scripts/lab_sleeve_build.py --rehearse 2026-11-30 [--out DIR] [--skip-l3]
+    python scripts/lab_sleeve_build.py --rehearse 2026-11-30 [--out DIR] [--skip-l3] [--with-l7-l8]
 """
 from __future__ import annotations
 
@@ -109,6 +112,8 @@ FAMILIES: Dict[str, Tuple[str, str]] = {
     "price": ("l5", "from2005"),
     "l1": ("l1", "from2005"),
     "l3": ("l3", "from2009"),
+    "l7": ("l7", "from2004"),
+    "l8": ("l8", "from2009"),
 }
 
 
@@ -116,7 +121,7 @@ FAMILIES: Dict[str, Tuple[str, str]] = {
 class ArmSpec:
     family: str
     key: str          # the schedule key in the family's result
-    cadence: str      # monthly | weekly | quarterly
+    cadence: str      # monthly | weekly | quarterly | event (L7: any session its book changes)
 
 
 #: Every arm C1 can trade. L1's random control is the price family's monthly
@@ -130,7 +135,16 @@ ARMS: Dict[str, ArmSpec] = {
     "lab/l6_low_volatility/low_vol": ArmSpec("price", "low_vol", "monthly"),
     "lab/control/equal_weight": ArmSpec("price", "equal_weight", "monthly"),
     "lab/control/random": ArmSpec("price", "random", "monthly"),
+    "lab/l7_earnings_drift/all_reporters": ArmSpec("l7", "all_reporters", "event"),
+    "lab/l7_earnings_drift/top_surprise": ArmSpec("l7", "top_surprise", "event"),
+    "lab/l8_value/cheap": ArmSpec("l8", "cheap", "quarterly"),
 }
+#: The event cadence (``execution/lab_sleeves.py::EVENT_CADENCE``).
+EVENT_CADENCE = "event"
+#: Pre-event EPS estimates the paper leg of L7 reads (l7_earnings_drift.md,
+#: "Honest data gaps": the paper leg uses the live estimate known before each
+#: report), one file per symbol under OUTPUT_DIR/lab_sleeves/.
+ESTIMATES_DIRNAME = "l7_estimates"
 
 #: L1's managed arm: its target waits for the signal day's own VIX print when the crash filter can bind.
 MANAGED_SLEEVE_ID = "lab/l1_momentum/managed"
@@ -144,8 +158,19 @@ ARMS["lab/l4_etf_trend/trend"] = ArmSpec("l4", "trend", "monthly")
 # --- end L4
 
 Schedule = Dict[pd.Timestamp, Dict[str, float]]
+
+
+class FetchIncomplete(RuntimeError):
+    """A member's vendor fetch failed (``None``), as distinct from the vendor's
+    real empty answer. No target is built from a partial fetch (operator
+    decision 4(a), 2026-11-30; review lr007/lr023): the family is retried on
+    the next pass."""
 #: L3's extra inputs for the names ever in its universe: (EDGAR facts, fundamentals rows, sector map).
 L3Loader = Callable[[Sequence[str]], Tuple[Dict[str, pd.DataFrame], Dict[str, pd.DataFrame], Dict[str, str]]]
+#: L7's FMP /earnings rows for the names ever in its universe (pre-event estimates applied for paper).
+L7Loader = Callable[[Sequence[str]], Dict[str, Optional[List[Dict[str, Any]]]]]
+#: L8's inputs: (trimmed EDGAR facts, FMP market value rows, sector map).
+L8Loader = Callable[[Sequence[str]], Tuple[Dict[str, Any], Dict[str, Any], Dict[str, str]]]
 
 
 # ---------------------------------------------------------------------------
@@ -154,7 +179,8 @@ L3Loader = Callable[[Sequence[str]], Tuple[Dict[str, pd.DataFrame], Dict[str, pd
 
 def family_schedules(family: str, data: Dict[str, Any], exclusions: Iterable[str], exclusions_sha: Optional[str],
                      cost_model: Any, *, extra_sessions: Sequence[Any] = (), vix: Optional[pd.Series] = None,
-                     l3_loader: Optional[L3Loader] = None) -> Dict[str, Any]:
+                     l3_loader: Optional[L3Loader] = None, l7_loader: Optional[L7Loader] = None,
+                     l8_loader: Optional[L8Loader] = None) -> Dict[str, Any]:
     """One family's schedules (fill day -> target weights), its calendar, its
     universe and each signal day's ``UniverseResult``, built by the same
     functions ``scripts/lab_backtest.py`` uses for the frozen reads."""
@@ -195,6 +221,31 @@ def family_schedules(family: str, data: Dict[str, Any], exclusions: Iterable[str
             sector_of, cost_model, sleeve_cash=bt.SLEEVE_CASH, min_start=pd.Timestamp(bt.L3_STUDY_START),
             coverage_only=True)
         schedules = {"quality": built["schedules"]["quality"], "multifactor": built["schedules"]["multifactor"]}
+    elif family == "l7":
+        from validation import lab_events
+
+        if l7_loader is None:
+            raise ValueError("the l7 family needs its earnings rows (l7_loader)")
+        u = bt.price_universe(data, exclusions, exclusions_sha, extra_sessions=extra_sessions, results_out=results)
+        cal = u["calendar"]
+        inp = bt.l7_event_inputs(data, u, l7_loader(u["members"]))
+        built = lab_events.l7_schedules(inp["event_set"].usable, data["raw_close"].reindex(cal),
+                                        data["adj_close"].reindex(cal), u["universe"])
+        schedules = dict(built["schedules"])
+        extras["events_by_year"] = built["events_by_year"]
+    elif family == "l8":
+        from validation import lab_value
+
+        if l8_loader is None:
+            raise ValueError("the l8 family needs its EDGAR facts, FMP market values and sectors (l8_loader)")
+        u = bt.l8_universe(data, exclusions, exclusions_sha, extra_sessions=extra_sessions, results_out=results)
+        cal = u["calendar"]
+        facts, mcap_rows, sector_of = l8_loader(u["members"])
+        mcaps = {sym: lab_value.market_cap_series(v) for sym, v in mcap_rows.items()}
+        built = lab_value.l8_schedules(data["raw_close"].reindex(cal), data["adj_close"].reindex(cal),
+                                       u["universe"], facts, sector_of, mcaps)
+        schedules = {"cheap": built["schedules"]["cheap"]}
+        extras["selection_log"] = built["log"]
     elif family == "l4":
         from validation import lab_etf_trend
 
@@ -288,6 +339,102 @@ def target_record(sleeve_id: str, signal_day: pd.Timestamp, fill_day: pd.Timesta
                     if e.get("signal_day") == rec["signal_day"]), None)
         rec["exposure_log"] = row
     return rec
+
+
+def _paper_start() -> Optional[date]:
+    from execution import paper_lab_ledger
+
+    return paper_lab_ledger.start_date()
+
+
+def estimates_path(output_dir: Path, symbol: str) -> Path:
+    return sleeves_dir(output_dir) / ESTIMATES_DIRNAME / f"{symbol}.json"
+
+
+def record_pre_event_estimates(output_dir: Path, rows_by_symbol: Mapping[str, Optional[Sequence[Mapping[str, Any]]]],
+                               pinned_end: date, *, now_utc: datetime) -> int:
+    """Snapshot each not-yet-reported event's EPS estimate into the symbol's
+    estimates file. An event's entry may be updated on later nights while its
+    report is still ahead, and is never touched once its date has come, so what
+    the paper leg reads is the estimate as it stood before the report.
+
+    "Still ahead" (review lr004/lr028, the L7 note's dated amendment of
+    2026-11-30, later) means all three: ``event_date`` is after ``pinned_end``
+    (the last finished session) AND after the pass's own ET calendar date (a
+    pass during or after the report day never writes, whatever ``pinned_end``
+    lags), AND FMP's row has no EPS actual yet (a row that already carries the
+    actual is post-report data). Returns the number of entries written. A null
+    estimate is never stored."""
+    today_et = now_utc.astimezone(_ET).date()
+    n = 0
+    for sym, rows in sorted(rows_by_symbol.items()):
+        if not rows:
+            continue
+        path = estimates_path(output_dir, sym)
+        try:
+            book = lab_files.read_json(path) if path.exists() else {}
+        except Exception as exc:  # noqa: BLE001 -- an unreadable file is never overwritten
+            logger.warning("lab sleeves: %s unreadable (%s); not updated", path, exc)
+            continue
+        changed = False
+        for r in rows:
+            d = str(r.get("event_date") or "")[:10]
+            est = r.get("eps_estimated")
+            try:
+                ok_date = date.fromisoformat(d) > max(pinned_end, today_et)
+            except ValueError:
+                continue
+            if not ok_date or est is None or r.get("eps_actual") is not None:
+                continue
+            try:
+                v = float(est)
+            except (TypeError, ValueError):
+                continue
+            if not math.isfinite(v):
+                continue
+            prev = book.get(d)
+            if prev is None or prev.get("eps_estimated") != v:
+                book[d] = {"eps_estimated": v, "seen_on": pinned_end.isoformat(),
+                           "seen_on_et": today_et.isoformat(), "at": now_utc.isoformat()}
+                changed = True
+                n += 1
+        if changed:
+            lab_files.replace_atomic(path, lab_files.to_json(book) + "\n")
+    return n
+
+
+def apply_pre_event_estimates(output_dir: Path, rows_by_symbol: Mapping[str, Optional[Sequence[Mapping[str, Any]]]],
+                              *, paper_start: Optional[date]) -> Dict[str, Optional[List[Dict[str, Any]]]]:
+    """The rows with each event dated on or after ``paper_start`` given the
+    estimate snapshotted before its date; an event with no snapshot gets a
+    null estimate, so it is not usable in either arm (never FMP's possibly
+    revised value). Events before ``paper_start`` (the warm-up the trailing
+    window and open positions need) keep FMP's rows, as in the backtest.
+    Without a readable ``paper_start`` every event is treated as paper."""
+    out: Dict[str, Optional[List[Dict[str, Any]]]] = {}
+    for sym, rows in rows_by_symbol.items():
+        if rows is None:
+            out[sym] = None
+            continue
+        try:
+            book = lab_files.read_json(estimates_path(output_dir, sym)) if estimates_path(output_dir, sym).exists() else {}
+        except Exception:  # noqa: BLE001 -- unreadable: no snapshot (fail closed)
+            book = {}
+        new_rows = []
+        for r in rows:
+            r2 = dict(r)
+            d = str(r.get("event_date") or "")[:10]
+            try:
+                paper = paper_start is None or date.fromisoformat(d) >= paper_start
+            except ValueError:
+                paper = False
+            if paper:
+                snap = book.get(d) if isinstance(book, dict) else None
+                r2["eps_estimated"] = snap.get("eps_estimated") if isinstance(snap, dict) else None
+                r2["estimate_source"] = "pre_event_snapshot" if r2["eps_estimated"] is not None else "none"
+            new_rows.append(r2)
+        out[sym] = new_rows
+    return out
 
 
 #: Sessions after the signal day that may pass without a finite VIX print dated on it before L1's managed
@@ -535,8 +682,11 @@ def universe_path(output_dir: Path, signal_day: Any) -> Path:
             / f"lab_universe_{pd.Timestamp(signal_day).date().isoformat()}.json")
 
 
-def read_targets(output_dir: Path, sleeve_id: str) -> Dict[pd.Timestamp, Dict[str, Any]]:
-    """``{fill_day: target record}`` from the write-once target files."""
+def read_targets(output_dir: Path, sleeve_id: str, *, include_no_change: bool = False
+                 ) -> Dict[pd.Timestamp, Dict[str, Any]]:
+    """``{fill_day: target record}`` from the write-once target files. An
+    event book's ``no_change`` records (nothing to trade that session) are
+    left out unless ``include_no_change``."""
     _, group, arm = sleeve_id.split("/")
     folder = sleeves_dir(output_dir) / TARGETS_DIRNAME / group / arm
     out: Dict[pd.Timestamp, Dict[str, Any]] = {}
@@ -545,6 +695,8 @@ def read_targets(output_dir: Path, sleeve_id: str) -> Dict[pd.Timestamp, Dict[st
     for p in sorted(folder.glob("*.json")):
         try:
             rec = lab_files.read_json(p)
+            if rec.get("no_change") and not include_no_change:
+                continue
             out[pd.Timestamp(rec["fill_day"])] = rec
         except Exception as exc:  # noqa: BLE001 -- an unreadable target is never traded
             logger.warning("lab sleeves: target %s unreadable (%s)", p, exc)
@@ -572,12 +724,20 @@ class SleeveBuilder:
     guards_fn: Optional[Callable[[Path], Mapping[str, Any]]] = None
     vix_reader: Optional[Callable[[], pd.Series]] = None
     fundamentals_reader: Optional[Callable[[Sequence[str]], Dict[str, pd.DataFrame]]] = None
+    events_fetch: Callable[[str], Any] = bt.fmp_fetch_events
+    value_facts_fetch: Callable[[str], Dict[str, Any]] = bt.edgar_fetch_value_facts
+    mcap_fetch: Callable[[str, str, str], Any] = bt.fmp_fetch_market_caps
+    #: Where L7's and L8's per-symbol caches go (default ``cache_dir``). A
+    #: rehearsal gives its own, so it never writes into the nightly scheduler's
+    #: cache (review lr010, for the L7/L8 code paths).
+    symbol_cache_dir: Optional[Path] = None
     events: List[le.Event] = field(default_factory=list)
 
     # -- plumbing --------------------------------------------------------
     def __post_init__(self) -> None:
         self.output_dir = Path(self.output_dir)
         self.cache_dir = Path(self.cache_dir)
+        self.symbol_cache_dir = Path(self.symbol_cache_dir) if self.symbol_cache_dir is not None else self.cache_dir
         if self.is_trading_day is None:
             from shared.market_hours import is_nyse_trading_day
 
@@ -627,6 +787,48 @@ class SleeveBuilder:
             return facts, fundamentals, sector_of
         return load
 
+    def _l7_loader(self, end: str) -> L7Loader:
+        """FMP /earnings rows (the reads' cache name, refetched when older than
+        ``end``), with each paper-period event's estimate replaced by the one
+        snapshotted before its date (:func:`apply_pre_event_estimates`)."""
+        def load(members: Sequence[str]):
+            rows = self._l7_rows(list(members), end)
+            if not self.dry_run:
+                record_pre_event_estimates(self.output_dir, rows, date.fromisoformat(end), now_utc=self.now_utc)
+            failed = bt.fetch_failures(rows, list(members))
+            if failed["failed"]:
+                raise FetchIncomplete(f"FMP /earnings failed for {failed['failed']} of {failed['requested']} "
+                                      f"members ({', '.join(failed['failed_symbols'][:10])})")
+            starts = [ts.start for sid, ts in le.trading_sleeves(self.output_dir).items()
+                      if ARMS.get(sid) is not None and ARMS[sid].family == "l7"]
+            return apply_pre_event_estimates(self.output_dir, rows,
+                                             paper_start=min(starts) if starts else _paper_start())
+        return load
+
+    def _l7_rows(self, symbols: List[str], end: str) -> Dict[str, Any]:
+        """FMP /earnings rows for ``symbols`` (``None`` = the fetch failed),
+        through the reads' cache name for ``end``."""
+        return bt.load_symbol_cache(symbols, self.events_fetch, self.symbol_cache_dir / f"l7_events_{end}.pkl",
+                                    kind="fmp_earnings_rows", as_of=end, keep=lambda r: r is not None)
+
+    def _l8_loader(self, end: str) -> L8Loader:
+        def load(members: Sequence[str]):
+            start = bt.DEFAULT_STARTS["l8"]
+            facts = bt.load_symbol_cache(list(members), self.value_facts_fetch,
+                                         self.symbol_cache_dir / f"l8_facts_{end}.pkl", kind="edgar_l8_value_facts",
+                                         as_of=end, keep=bool)
+            mcaps = bt.load_symbol_cache(list(members), lambda sym: self.mcap_fetch(sym, start, end),
+                                         self.symbol_cache_dir / f"l8_mcaps_{end}.pkl", kind="fmp_market_caps",
+                                         as_of=end, keep=lambda r: r is not None)
+            bad = {k: bt.fetch_failures(v, list(members)) for k, v in (("EDGAR facts", facts),
+                                                                       ("FMP market values", mcaps))}
+            if any(v["failed"] for v in bad.values()):
+                raise FetchIncomplete("; ".join(f"{k} failed for {v['failed']} of {v['requested']} members"
+                                                for k, v in bad.items() if v["failed"]))
+            sector_of = self.sector_of if self.sector_of is not None else bt.default_sector_map()
+            return facts, mcaps, sector_of
+        return load
+
     def load_family(self, family: str, end: date, nxt: date, *, symbols: List[str], exclusions: set,
                     ex_sha: Optional[str], held: Iterable[str] = ()) -> Optional[Dict[str, Any]]:
         """Bars from the family's registered start to ``end`` (the reads' cache
@@ -673,8 +875,15 @@ class SleeveBuilder:
                                            "held, re-checked at the next nightly pass")
                 return None
         vix = self._vix() if family == "l1" else None
-        fam = family_schedules(family, data, exclusions, ex_sha, self.cost_model, extra_sessions=[nxt], vix=vix,
-                               l3_loader=self._l3_loader(e, symbols) if family == "l3" else None)
+        try:
+            fam = family_schedules(family, data, exclusions, ex_sha, self.cost_model, extra_sessions=[nxt], vix=vix,
+                                   l3_loader=self._l3_loader(e, symbols) if family == "l3" else None,
+                                   l7_loader=self._l7_loader(e) if family == "l7" else None,
+                                   l8_loader=self._l8_loader(e) if family == "l8" else None)
+        except FetchIncomplete as exc:
+            self.emit("error", family, f"fetch incomplete: {exc}; no targets built (a failed fetch is never "
+                                       "read as no events or no market value); retried next pass")
+            return None
         fam["data_end"] = e
         fam["manifest_sha"] = data.get("manifest_sha")
         fam["epoch_sha"] = data.get("epoch_sha")
@@ -781,6 +990,12 @@ class SleeveBuilder:
             self.events.extend(le.decide_all(self.output_dir, pinned_end=pinned, now_utc=self.now_utc,
                                              paper_start=paper_lab_ledger.start_date(),
                                              is_trading_day=self.is_trading_day, guards=guards))
+        if not self.dry_run:
+            try:
+                self.snapshot_l7_estimates(pinned)
+            except Exception as exc:  # noqa: BLE001 -- a snapshot problem never stops the pass
+                logger.error("lab sleeves: L7 estimate snapshot failed: %s", exc, exc_info=True)
+                self.emit("error", "l7", f"pre-report estimate snapshot: {type(exc).__name__}: {exc}")
         trading = le.trading_sleeves(self.output_dir)
         trading = {sid: ts for sid, ts in trading.items() if sid in ARMS}
         if not trading:
@@ -822,6 +1037,26 @@ class SleeveBuilder:
             logger.error("lab sleeves safety stops failed: %s", exc, exc_info=True)
             self.emit("error", "lab", f"safety stops: {type(exc).__name__}: {exc}")
         return self.events
+
+    def snapshot_l7_estimates(self, pinned: date) -> None:
+        """Operator decision 4(d), 2026-11-30: L7's pre-report estimate
+        snapshots start on the first nightly pass after this code is merged,
+        not at L7's paper start, so every report from the start on has its
+        estimate seen before the report. Every candidate is covered (a superset
+        of L7's members), with the reads' cache name, so the L7 target build of
+        the same pass reuses the rows. Stops once L7 is decided not to trade. A
+        failed fetch only skips that name tonight (retried next pass)."""
+        rec = le.read_record(le.group_path(self.output_dir, "l7_earnings_drift"))
+        if rec is not None and rec.get("trades") is not True:
+            return
+        symbols, _excl, _sha, _cand = self._symbols()
+        symbols = [s for s in symbols if s != CALENDAR_SYMBOL]
+        rows = self._l7_rows(symbols, pinned.isoformat())
+        n = record_pre_event_estimates(self.output_dir, rows, pinned, now_utc=self.now_utc)
+        failed = bt.fetch_failures(rows, symbols)
+        self.emit("estimates_snapshot", "l7",
+                  f"{n} pre-report EPS estimates recorded or updated for {len(symbols)} names; "
+                  f"{failed['failed']} fetches failed (retried next pass)", push=False)
 
     # -- safety stops (C1 PR 2) --------------------------------------------
     def evaluate_stops(self, trading: Mapping[str, le.TradingSleeve], pinned: date) -> None:
@@ -928,6 +1163,8 @@ class SleeveBuilder:
                               f"{s.date()}: {len(snap['symbols'])} names qualified, short by {snap['short_by']}",
                               path)
         for sid, ts in sorted(trading.items()):
+            if ARMS[sid].cadence == EVENT_CADENCE:
+                continue  # event books: one pass per session below
             sched: Schedule = fam["schedules"][ARMS[sid].key]
             for f in sorted(sched):
                 f = pd.Timestamp(f)
@@ -962,9 +1199,103 @@ class SleeveBuilder:
                 if not self.dry_run and lab_files.write_once_json(path, rec):
                     written.append(f"{sid} ({rec['n_names']} names, fill {rec['fill_day']}"
                                    f"{', late' if rec['written_late'] else ''})")
+        for sid, ts in sorted(trading.items()):
+            if ARMS[sid].cadence == EVENT_CADENCE:
+                written.extend(self._write_event_book(sid, ts, fam, snap_sha, limit))
         if written:
             self.emit("targets_written", fam["family"], "; ".join(written),
                       sleeves_dir(self.output_dir) / TARGETS_DIRNAME)
+
+    def _write_event_book(self, sid: str, ts: le.TradingSleeve, fam: Dict[str, Any],
+                          snap_sha: Mapping[pd.Timestamp, str], limit: pd.Timestamp) -> List[str]:
+        """An event book's targets, one file per session from the sleeve's start.
+
+        Each fill session f gets the book the recomputed schedule holds on f
+        (its last change on or before f). It is compared with the book the
+        sleeve holds going into f, the last REAL frozen target before f (none
+        before the first fill): equal -> a ``no_change`` record (nothing to
+        trade, so a quiet session is never read as a builder that did not run);
+        different -> a real target with the recomputed book. So the first fill
+        buys the book open on that day (operator decision 3, 2026-11-30), and a
+        book the frozen targets missed (an EPS actual that reached FMP a night
+        late, review lr008/lr022) is caught up at the next fill, flagged
+        ``catch_up`` and counted, instead of never being traded. A frozen file
+        is never rewritten; a rebuilt book that differs from it is logged as
+        drift."""
+        cal = fam["calendar"]
+        sched: Schedule = fam["schedules"][ARMS[sid].key]
+        changes = np.asarray(sorted(pd.Timestamp(d) for d in sched), dtype="datetime64[ns]")
+
+        def _book_on(day: pd.Timestamp) -> Dict[str, float]:
+            """The recomputed book held after ``day``'s close (its last change on or before it)."""
+            i = int(np.searchsorted(changes, day.to_datetime64(), side="right")) - 1
+            return dict(sched[pd.Timestamp(changes[i])]) if i >= 0 else {}
+
+        start = pd.Timestamp(ts.start)
+        frozen = read_targets(self.output_dir, sid)          # real targets only, by fill day
+        held_into: Dict[str, float] = {}
+        for fday in sorted(f for f in frozen if f < start):
+            held_into = dict(frozen[fday].get("weights") or {})
+        n_quiet, n_real, n_catch = 0, 0, 0
+        for pos in range(1, len(cal)):
+            f = pd.Timestamp(cal[pos])
+            if f < start or f > limit:
+                continue
+            s = pd.Timestamp(cal[pos - 1])
+            book = _book_on(f)
+            path = target_path(self.output_dir, sid, s)
+            if path.exists():
+                old = le.read_record(path)
+                if old is None:
+                    self._drift(sid, path, f"the frozen target for {s.date()} is unreadable")
+                    continue
+                effective = held_into if old.get("no_change") else dict(old.get("weights") or {})
+                if not same_weights(effective, book):
+                    self._drift(sid, path, f"the rebuilt book for fill {f.date()} differs from the frozen one "
+                                           "(caught up at the next fill)")
+                if not old.get("no_change"):
+                    held_into = dict(old.get("weights") or {})
+                continue
+            base = {"sleeve_id": sid, "group": sid.split("/")[1], "arm": sid.split("/")[2],
+                    "signal_day": s.date().isoformat(), "fill_day": f.date().isoformat(),
+                    "cadence": EVENT_CADENCE, "family": fam["family"], "bars_end": fam["data_end"],
+                    "builder_version": BUILDER_VERSION, "created_at": self.now_utc.isoformat()}
+            if same_weights(held_into, book):
+                rec = {**base, "weights": {}, "n_names": 0, "invested": 0.0, "no_change": True,
+                       "rule": "the set of open positions does not change on this fill day: nothing to trade"}
+                if not self.dry_run and lab_files.write_once_json(path, rec):
+                    n_quiet += 1
+                continue
+            ud = universe_date_for(fam["universe"], s)
+            res = fam["results"].get(ud) if ud is not None else None
+            rec = target_record(sid, s, f, book, fam, data_end=fam["data_end"],
+                                universe_sha=(snap_sha.get(ud) or res.to_snapshot()["symbols_sha256"])
+                                if res is not None else None)
+            rec["written_late"] = f.date() <= pd.Timestamp(fam["data_end"]).date()
+            rec["first_fill"] = f == start
+            # A catch-up: the sleeve's book going in is not the one the recomputed
+            # schedule held the session before (the frozen targets missed a change).
+            rec["catch_up"] = f != start and not same_weights(held_into, _book_on(s))
+            if rec["catch_up"]:
+                rec["catch_up_detail"] = {"added": sorted(set(book) - set(held_into)),
+                                          "removed": sorted(set(held_into) - set(book)),
+                                          "rule": "the recomputed book differs from the one the frozen targets "
+                                                  "hold (a late vendor row); traded at this fill, counted"}
+            if not self.dry_run and lab_files.write_once_json(path, rec):
+                n_real += 1
+                n_catch += int(rec["catch_up"])
+                if rec["catch_up"]:
+                    self.emit("catch_up", sid, f"fill {f.date()}: the frozen targets missed "
+                                               f"{rec['catch_up_detail']['added'] or 'no entry'} / held "
+                                               f"{rec['catch_up_detail']['removed'] or 'no extra name'}; "
+                                               "caught up at this fill (counted for the fidelity read)", path)
+            held_into = dict(book)
+        out = []
+        if n_real:
+            out.append(f"{sid} ({n_real} real targets{f', {n_catch} catch-up' if n_catch else ''})")
+        if n_quiet:
+            out.append(f"{sid} ({n_quiet} sessions with no change)")
+        return out
 
     def _drift(self, subject: str, path: Path, detail: str) -> None:
         log = sleeves_dir(self.output_dir) / TARGETS_DIRNAME / DRIFT_FILE
@@ -1199,13 +1530,19 @@ def rehearse(signal_day: date, out_dir: Path, *, output_dir: Path, cache_dir: Pa
              is_trading_day: Optional[le.TradingDayFn] = None, vix_reader: Optional[Callable[[], pd.Series]] = None,
              facts_fetch: Callable[[str], pd.DataFrame] = bt.edgar_fetch_facts,
              fundamentals_reader: Optional[Callable[[Sequence[str]], Dict[str, pd.DataFrame]]] = None,
-             sector_of: Optional[Dict[str, str]] = None, force: bool = False) -> Dict[str, Any]:
+             sector_of: Optional[Dict[str, str]] = None, force: bool = False, with_l7_l8: bool = False,
+             events_fetch: Optional[Callable[[str], Any]] = None,
+             value_facts_fetch: Optional[Callable[[str], Any]] = None,
+             mcap_fetch: Optional[Callable[[str, str, str], Any]] = None) -> Dict[str, Any]:
     """Every C1 arm's target for ``signal_day`` (its bars end that day), into
     ``out_dir``; eligibility is ignored. Refuses an ``out_dir`` inside
     ``OUTPUT_DIR/lab_sleeves``, the scheduler's bars cache as ``cache_dir``
     (lr030: a rehearsal's bars, under the scheduler's own file names, would
     feed the live targets) and a ``signal_day`` that is not a finished ET
-    session (its bars may still be forming)."""
+    session (its bars may still be forming). ``with_l7_l8`` adds L7's and L8's
+    arms (FMP /earnings, EDGAR facts and FMP market values for every member);
+    their per-symbol caches go to ``out_dir/cache``, never ``cache_dir``, so a
+    rehearsal never feeds a live target (review lr010)."""
     from scripts import lab_scheduler
 
     out_dir = Path(out_dir).resolve()
@@ -1223,7 +1560,11 @@ def rehearse(signal_day: date, out_dir: Path, *, output_dir: Path, cache_dir: Pa
                       candidates_file=lambda: candidates, exclusions_file=lambda: exclusions, db=db,
                       fetch=fetch, cost_model=cost_model, is_trading_day=is_trading_day, vix_reader=vix_reader,
                       facts_fetch=facts_fetch, fundamentals_reader=fundamentals_reader, sector_of=sector_of,
-                      force=force)
+                      force=force, symbol_cache_dir=out_dir / "cache")
+    for name, fn in (("events_fetch", events_fetch), ("value_facts_fetch", value_facts_fetch),
+                     ("mcap_fetch", mcap_fetch)):
+        if fn is not None:
+            setattr(b, name, fn)
     ok = b.is_trading_day(signal_day)
     if not ok:
         raise ValueError(f"{signal_day} is not an NYSE session")
@@ -1233,6 +1574,8 @@ def rehearse(signal_day: date, out_dir: Path, *, output_dir: Path, cache_dir: Pa
                                "out_dir": str(out_dir), "arms": {}}
     families = [f for f in ("price", "l1", "l3") if not (f == "l3" and skip_l3)]
     families.append("l4")  # L4: its own ten ETFs
+    if with_l7_l8:
+        families += ["l7", "l8"]
     for family in families:
         try:
             fam = b.load_family(family, signal_day, nxt, symbols=symbols, exclusions=excl, ex_sha=ex_sha)
@@ -1330,6 +1673,8 @@ def build_parser() -> argparse.ArgumentParser:
                         "weekdays); logged by the usage ledger")
     p.add_argument("--out", type=Path, default=None, help="--rehearse: the scratch folder")
     p.add_argument("--skip-l3", action="store_true", help="--rehearse: leave out L3 (EDGAR fetches)")
+    p.add_argument("--with-l7-l8", action="store_true",
+                   help="--rehearse: add L7 and L8 (FMP /earnings, EDGAR facts, FMP market values)")
     p.add_argument("--output-dir", type=Path, default=None)
     p.add_argument("--cache-dir", type=Path, default=None)
     p.add_argument("--db", type=Path, default=None)
@@ -1357,7 +1702,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             excl = bt.DEFAULT_EXCLUDE_FILE
         out = args.out or caches / "rehearsal" / args.rehearse.isoformat()
         summary = rehearse(args.rehearse, out, output_dir=output_dir, cache_dir=cache_dir, candidates=cand,
-                           exclusions=excl, db=args.db, skip_l3=args.skip_l3, force=args.force)
+                           exclusions=excl, db=args.db, skip_l3=args.skip_l3, force=args.force,
+                           with_l7_l8=args.with_l7_l8)
         print(json.dumps(summary, indent=2, sort_keys=True, default=str))
         return 0
     if args.run:

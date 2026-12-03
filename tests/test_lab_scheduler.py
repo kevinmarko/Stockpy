@@ -115,7 +115,7 @@ def test_pinned_end_fails_closed_without_a_calendar(monkeypatch):
 def test_a_pass_freezes_coverage_then_the_read_then_the_window_and_guards(sched):
     events = sched["make"]().run_pass()
     out = sched["out"] / "lab_studies"
-    for st in ("l1", "l3", "l5", "l6"):
+    for st in ("l1", "l3", "l5", "l6", "l7", "l8"):
         assert (out / f"{ls.file_name(st)}_backtest.json").exists()
         assert (out / "l9_windows" / f"{ls.file_name(st)}.json").exists()
         assert (out / f"{ls.file_name(st)}_note.md").exists()
@@ -126,10 +126,11 @@ def test_a_pass_freezes_coverage_then_the_read_then_the_window_and_guards(sched)
     assert not (out / "l1_momentum_coverage.json").exists()
     cov = json.loads((out / "l5_short_term_reversal_coverage.json").read_text())
     assert cov["end"] == END and cov["short_rebalances"] == 0 and "--coverage-only" in cov["argv"]
-    # L7 and L8 froze coverage and wait for their books.
-    assert (out / "l7_earnings_drift_coverage.json").exists()
-    assert not (out / "l7_earnings_drift_backtest.json").exists()
-    assert "waiting" in _kinds(events, "l8")
+    # L7 and L8 froze coverage first, then their reads (lab plan PR 4).
+    assert (out / "l7_earnings_drift_coverage.json").exists() and (out / "l8_value_coverage.json").exists()
+    l8_read = [c for c in sched["runner"].calls if _flag(c, "--study") == "l8" and "--freeze" in c]
+    assert l8_read and _flag(l8_read[0], "--mcap-cache").endswith(f"l8_mcaps_{END}.pkl")
+    assert _flag(l8_read[0], "--facts-cache").endswith(f"l8_facts_{END}.pkl")
     # Every run used the snapshot universe and the pinned end; reads used --freeze once.
     calls = sched["runner"].calls
     assert all(_flag(c, "--end") == END for c in calls)
@@ -142,7 +143,7 @@ def test_a_pass_freezes_coverage_then_the_read_then_the_window_and_guards(sched)
     # The guard log: each group's "frozen" line is written when its read
     # freezes (it fixes the read date), then one line once L9's window exists.
     lines = [json.loads(x) for x in (out / ls.LOG_FILE).read_text().splitlines()]
-    groups = ("l1", "l3", "l5", "l6", "l4")
+    groups = ("l1", "l3", "l5", "l6", "l7", "l8", "l4")
     expect = [t for st in groups for t in (f"{ls.file_name(st)} frozen", f"{ls.file_name(st)} lottery window")]
     assert [x["trigger"] for x in lines] == expect + ["l9_random_lottery frozen"]
     g5 = lines[-1]["guards"]["groups"]["l5_short_term_reversal"]
@@ -172,20 +173,190 @@ def test_a_failed_l9_window_neither_blocks_nor_moves_a_groups_read_date(sched):
     runner = WindowFails(sched["out"])
     events = sched["make"](runner=runner).run_pass()
     out = sched["out"]
-    for st in ("l1", "l5"):
+    for st in ("l1", "l5", "l7", "l8"):
         assert lab_guards.frozen_path(out, ls.file_name(st)).exists()
         assert not (out / "lab_studies" / "l9_windows" / f"{ls.file_name(st)}.json").exists()
         assert le.read_date(out, ls.file_name(st)) == (date(2026, 11, 30), le.GUARDS_LOG)
-    assert "error" in _kinds(events, "l1")
+    assert "error" in _kinds(events, "l1") and "error" in _kinds(events, "l7")
     # A later pass whose window succeeds does not move the date, and adds the guard line once.
     later = NOW + timedelta(days=3)
     sched["make"](now_utc=later).run_pass()
-    for st in ("l1", "l5"):
+    for st in ("l1", "l5", "l7", "l8"):
         assert le.read_date(out, ls.file_name(st)) == (date(2026, 11, 30), le.GUARDS_LOG)
         assert (out / "lab_studies" / "l9_windows" / f"{ls.file_name(st)}.json").exists()
     triggers = [json.loads(x)["trigger"] for x in (out / "lab_studies" / ls.LOG_FILE).read_text().splitlines()]
-    assert triggers.count("l1_momentum frozen") == 1
-    assert triggers.count("l1_momentum lottery window") == 1
+    for name in ("l1_momentum", "l7_earnings_drift"):
+        assert triggers.count(f"{name} frozen") == 1
+        assert triggers.count(f"{name} lottery window") == 1
+
+
+def test_a_refused_freeze_logs_a_refusal_line_never_frozen_and_is_retried(sched):
+    # Operator decision 4(a), 2026-11-30: lab_backtest refuses to freeze an L7
+    # read whose member fetch failed (exit FREEZE_REFUSED_EXIT, nothing written).
+    from execution import lab_eligibility as le
+    from scripts import lab_backtest as bt
+
+    class Refuses(FakeRunner):
+        refuse = True
+
+        def __call__(self, argv):
+            if self.refuse and _flag(argv, "--study") == "l7" and "--freeze" in argv:
+                self.calls.append(list(argv))
+                print(json.dumps({"study": "l7_earnings_drift", "freeze_refused": True,
+                                  "fetch": {"events": {"requested": 500, "failed": 3, "failed_symbols": ["A"]}}}))
+                return bt.FREEZE_REFUSED_EXIT
+            return super().__call__(argv)
+
+    runner = Refuses(sched["out"])
+    events = sched["make"](runner=runner).run_pass()
+    out = sched["out"]
+    assert not lab_guards.frozen_path(out, "l7_earnings_drift").exists()
+    lines = [json.loads(x) for x in (out / "lab_studies" / ls.LOG_FILE).read_text().splitlines()]
+    refused = [x for x in lines if x["trigger"] == "l7_earnings_drift freeze refused"]
+    assert refused and refused[0]["fetch"] == {"events": {"requested": 500, "failed": 3}}
+    assert not [x for x in lines if x["trigger"] == "l7_earnings_drift frozen"]
+    assert le.read_date(out, "l7_earnings_drift") == (None, None)       # no read date was set
+    err = [e for e in events if e.study == "l7" and e.kind == "error"]
+    assert err and "freeze refused" in err[0].detail and "events 3 of 500 failed" in err[0].detail
+    # The next pass, whose fetches succeed, freezes the read and sets its date then.
+    runner.refuse = False
+    sched["make"](runner=runner, now_utc=NOW + timedelta(days=1)).run_pass()
+    assert lab_guards.frozen_path(out, "l7_earnings_drift").exists()
+    assert le.read_date(out, "l7_earnings_drift")[0] == date(2026, 12, 1)
+
+
+def _l8_refusing_runner(out, code, pit, *, honor_release=False):
+    from scripts import lab_backtest as bt
+
+    class Runner(FakeRunner):
+        refuse = True
+
+        def __call__(self, argv):
+            if honor_release and "--accept-pit-coverage" in argv:
+                return super().__call__(argv)
+            if self.refuse and _flag(argv, "--study") == "l8" and "--freeze" in argv:
+                self.calls.append(list(argv))
+                print(json.dumps({"study": "l8_value", "freeze_refused": True, "pit_check": pit}))
+                return code
+            return super().__call__(argv)
+
+    return Runner(out), bt
+
+
+def _l8_freeze_calls(runner):
+    return [c for c in runner.calls if _flag(c, "--study") == "l8" and "--freeze" in c]
+
+
+def test_a_pit_abort_is_recorded_once_pushed_once_and_not_retried(sched):
+    # Operator decision, 2026-12-02: an L8 PIT abort is FMP's data, so the nightly pass records it
+    # once and stops re-fetching (the operator removes the marker to retry); nothing is frozen.
+    from execution import lab_eligibility as le
+    from scripts import lab_backtest as bt
+
+    pit = {"verdict": "abort", "reasons": ["B: 2012 mismatch rate 9.00% > 5%"]}
+    runner, _ = _l8_refusing_runner(sched["out"], bt.PIT_ABORT_EXIT, pit)
+    events = sched["make"](runner=runner).run_pass()
+    out = sched["out"]
+    assert not lab_guards.frozen_path(out, "l8_value").exists()
+    lines = [json.loads(x) for x in (out / "lab_studies" / ls.LOG_FILE).read_text().splitlines()]
+    aborted = [x for x in lines if x["trigger"] == "l8_value freeze refused (pit abort)"]
+    assert len(aborted) == 1 and aborted[0]["reasons"] == pit["reasons"]
+    assert not [x for x in lines if x["trigger"] == "l8_value frozen"]
+    assert le.read_date(out, "l8_value") == (None, None)
+    err = [e for e in events if e.study == "l8" and e.kind == "error"]
+    assert err and err[0].push and "point-in-time" in err[0].detail and "2012 mismatch rate" in err[0].detail
+    assert (out / "lab_studies" / ".pit_abort_l8_value").exists()
+    pushes = len(sched["pushes"])
+    # Next pass: no L8 freeze run (no re-fetch), no new log line, no new push.
+    runner.refuse = False
+    n = len(_l8_freeze_calls(runner))
+    again = sched["make"](runner=runner, now_utc=NOW + timedelta(days=1)).run_pass()
+    assert len(_l8_freeze_calls(runner)) == n
+    assert not lab_guards.frozen_path(out, "l8_value").exists()
+    lines = [json.loads(x) for x in (out / "lab_studies" / ls.LOG_FILE).read_text().splitlines()]
+    assert len([x for x in lines if x["trigger"] == "l8_value freeze refused (pit abort)"]) == 1
+    assert not [e for e in again if e.study == "l8" and e.kind == "error"]
+    assert len([p for p in sched["pushes"] if "L8" in p[0]]) == len([p for p in sched["pushes"][:pushes] if "L8" in p[0]])
+
+
+def test_an_unmeasurable_pit_refusal_is_retried_next_pass(sched):
+    from scripts import lab_backtest as bt
+
+    pit = {"verdict": "unmeasurable", "reasons": ["no market-value cross-check in 2010-2014"]}
+    runner, _ = _l8_refusing_runner(sched["out"], bt.FREEZE_REFUSED_EXIT, pit)
+    sched["make"](runner=runner).run_pass()
+    out = sched["out"]
+    assert not lab_guards.frozen_path(out, "l8_value").exists()
+    assert not (out / "lab_studies" / ".pit_abort_l8_value").exists()
+    n = len(_l8_freeze_calls(runner))
+    runner.refuse = False
+    sched["make"](runner=runner, now_utc=NOW + timedelta(days=1)).run_pass()
+    assert len(_l8_freeze_calls(runner)) == n + 1
+    assert lab_guards.frozen_path(out, "l8_value").exists()
+
+
+REVIEW_PIT = {"verdict": "bring_to_operator", "reasons": ["C: 2012 no-check rate 14.00% > 10%"]}
+REVIEW_TABLE = [{"year": 2012, "no_mv_check_rate": 0.14}]
+
+
+def _review_runner(out, **kw):
+    from scripts import lab_backtest as bt
+
+    runner, _ = _l8_refusing_runner(out, bt.PIT_REVIEW_EXIT, REVIEW_PIT, honor_release=True, **kw)
+    return runner
+
+
+def test_a_pit_coverage_flag_is_held_recorded_once_pushed_once_and_not_retried(sched):
+    runner = _review_runner(sched["out"])
+    events = sched["make"](runner=runner).run_pass()
+    out = sched["out"]
+    assert not lab_guards.frozen_path(out, "l8_value").exists()
+    lines = [json.loads(x) for x in (out / "lab_studies" / ls.LOG_FILE).read_text().splitlines()]
+    held = [x for x in lines if x["trigger"] == "l8_value freeze refused (pit coverage, with the operator)"]
+    assert len(held) == 1 and held[0]["reasons"] == REVIEW_PIT["reasons"]
+    marker = json.loads((out / "lab_studies" / ".pit_review_l8_value").read_text())
+    assert marker["verdict"] == "bring_to_operator" and marker["reasons"] == REVIEW_PIT["reasons"]
+    err = [e for e in events if e.study == "l8" and e.kind == "error"]
+    assert err and err[0].push and "2012 no-check rate" in err[0].detail and "--release-pit-coverage l8" in err[0].detail
+    n = len(_l8_freeze_calls(runner))
+    again = sched["make"](runner=runner, now_utc=NOW + timedelta(days=1)).run_pass()
+    assert len(_l8_freeze_calls(runner)) == n
+    assert not [e for e in again if e.study == "l8" and e.kind == "error"]
+    lines = [json.loads(x) for x in (out / "lab_studies" / ls.LOG_FILE).read_text().splitlines()]
+    assert len([x for x in lines if "pit coverage" in x["trigger"]]) == 1
+
+
+def test_after_the_operator_release_the_next_pass_freezes_l8(sched):
+    runner = _review_runner(sched["out"])
+    sched["make"](runner=runner).run_pass()
+    out = sched["out"]
+    path = ls.release_pit_coverage(out, "l8", NOW)
+    assert path == out / "lab_studies" / ".pit_release_l8_value" and path.exists()
+    first = path.read_text()
+    ls.release_pit_coverage(out, "l8", NOW + timedelta(days=3))
+    assert path.read_text() == first                      # write-once
+    sched["make"](runner=runner, now_utc=NOW + timedelta(days=1)).run_pass()
+    assert "--accept-pit-coverage" in _l8_freeze_calls(runner)[-1]
+    assert lab_guards.frozen_path(out, "l8_value").exists()
+
+
+def test_a_release_does_not_override_a_pit_abort(sched):
+    from scripts import lab_backtest as bt
+
+    runner, _ = _l8_refusing_runner(sched["out"], bt.PIT_ABORT_EXIT,
+                                    {"verdict": "abort", "reasons": ["B: x"]})
+    ls.release_pit_coverage(sched["out"], "l8", NOW)
+    sched["make"](runner=runner).run_pass()
+    out = sched["out"]
+    assert "--accept-pit-coverage" in _l8_freeze_calls(runner)[-1]
+    assert not lab_guards.frozen_path(out, "l8_value").exists()
+    assert (out / "lab_studies" / ".pit_abort_l8_value").exists()
+
+
+def test_the_release_flag_is_an_operator_only_cli_option(sched):
+    assert ls.build_parser().parse_args(["--release-pit-coverage", "l8"]).release_pit_coverage == "l8"
+    with pytest.raises(SystemExit):
+        ls.build_parser().parse_args(["--release-pit-coverage", "l7"])
 
 
 def test_the_draft_note_is_dated_by_the_et_date():

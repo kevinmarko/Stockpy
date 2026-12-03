@@ -90,7 +90,15 @@ CADENCE: Dict[str, str] = {
     "lab/l6_low_volatility/low_vol": "monthly",
     "lab/control/equal_weight": "monthly",
     "lab/control/random": "monthly",
+    # Lab plan PR 4: L7 trades on any session its set of open positions
+    # changes ("event": every session may be a signal day; the builder writes a
+    # ``no_change`` record for a session with nothing to trade); L8 quarterly.
+    "lab/l7_earnings_drift/all_reporters": "event",
+    "lab/l7_earnings_drift/top_surprise": "event",
+    "lab/l8_value/cheap": "quarterly",
 }
+#: A cadence whose every session is a signal day (L7's event books).
+EVENT_CADENCE = "event"
 # --- L4 (ETF trend vs 60/40; operator OK 2026-11-30): "Both rebalance on the first
 # regular-hours cycle of each month" (docs/experiments/l4_etf_trend.md).
 CADENCE.update({"lab/l4_etf_trend/sixty_forty": "monthly", "lab/l4_etf_trend/trend": "monthly"})
@@ -123,6 +131,8 @@ def is_signal_day(d: date, cadence: str, is_trading_day: TradingDayFn) -> Option
         return None
     if not ok:
         return False
+    if cadence == EVENT_CADENCE:
+        return True
     n = le.next_session(d, is_trading_day)
     if n is None:
         return None
@@ -386,6 +396,11 @@ async def run_lab_sleeves(
             # A preview also shows a target whose fill day is still ahead.
             targets = {f: r for f, r in read_targets(output_dir, sid).items()
                        if (preview or f <= today) and f >= trading[sid].start}
+            # An event book's "no change" record says the builder ran for that
+            # session and nothing is to be traded: it answers the missing-target
+            # check below, never becomes a plan.
+            seen.update(targets)
+            targets = {f: r for f, r in targets.items() if not r.get("no_change")}
             if targets and not preview:
                 fill = max(targets)
                 # An older fill day's unfinished plan is superseded by this one (C2's fidelity input).
@@ -402,6 +417,7 @@ async def run_lab_sleeves(
         for sid in ids:
             row: Dict[str, Any] = {"strategy_id": sid, "start": trading[sid].start.isoformat()}
             report.sleeves.append(row)
+            seen: Dict[date, Dict[str, Any]] = {}
             targets = await asyncio.to_thread(_scan_targets, sid)
             # Today is a fill day when the last session was a signal day. Its
             # target must exist whether or not older ones do (batch review #10:
@@ -409,7 +425,7 @@ async def run_lab_sleeves(
             # a sleeve's first fill).
             due = (not preview and today >= trading[sid].start
                    and is_signal_day(last_session, CADENCE[sid], is_trading_day) is True)
-            if due and today not in targets:
+            if due and today not in targets and today not in seen:
                 report.pushes.append((f"targets_missing_{sid.replace('/', '_')}_{today}",
                                       "Lab sleeves: targets missing",
                                       f"{sid} has no target for its fill day {today}: nothing traded for it; "

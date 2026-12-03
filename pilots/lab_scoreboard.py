@@ -549,7 +549,29 @@ def _sum_counts(arms: List[Mapping[str, Any]], key: str) -> Optional[int]:
     return int(sum(vals))
 
 
-def _lab_section(ex: Optional[Mapping[str, Any]], ex_err: Optional[str], now: datetime) -> Dict[str, Any]:
+def _lab_reads(st: Any, decided: Optional[Mapping[str, Any]], decided_err: Optional[str]
+               ) -> Tuple[List[Dict[str, str]], Optional[str]]:
+    """The study's read dates and, when it has none yet, why. A group that
+    starts at its first fill after its read freezes (``start_rule``, operator
+    decision 3, 2026-11-30) has dates only once eligibility decided it: its
+    record's moved reads (the dates-move rule from the actual start)."""
+    if not getattr(st, "start_rule", None):
+        return ([{"kind": k, "date": d} for k, d in (("fidelity read", st.fidelity_read),
+                                                      ("edge read", st.edge_read)) if d], None)
+    if decided is None:
+        return [], f"start and reads unknown: {decided_err or 'eligibility unavailable'}"
+    rec = decided.get(st.group)
+    if rec is None:
+        return [], f"not decided yet: {st.start_rule}"
+    if rec.get("trades") is not True:
+        return [], f"does not paper trade: {rec.get('reason') or 'its gate decision'}"
+    reads = [{"kind": k, "date": str(rec[f])} for k, f in (("fidelity read", "fidelity_read"),
+                                                           ("edge read", "edge_read")) if rec.get(f)]
+    return reads, (None if reads else "its eligibility record has no read dates")
+
+
+def _lab_section(ex: Optional[Mapping[str, Any]], ex_err: Optional[str], now: datetime,
+                 decided: Optional[Mapping[str, Any]] = None, decided_err: Optional[str] = None) -> Dict[str, Any]:
     from execution import lab_registry as lr
 
     hub_rows = _hub_rows(ex)
@@ -580,16 +602,19 @@ def _lab_section(ex: Optional[Mapping[str, Any]], ex_err: Optional[str], now: da
             row["counts_reason"] = "no paper sleeve"
         row["planned"] = st.planned_n
         row["realized_pnl_reason"] = LAB_PNL_REASON
-        reads = [{"kind": k, "date": d} for k, d in (("fidelity read", st.fidelity_read), ("edge read", st.edge_read)) if d]
+        reads, no_reads_reason = _lab_reads(st, decided, decided_err)
         row["reads"] = reads
         today = now.astimezone(timezone.utc).date()
         upcoming = [r for r in reads if date.fromisoformat(r["date"]) >= today]
         latest = reads[-1]["date"] if reads else None
         if upcoming:
             row["readable_on"] = _readable(upcoming[0]["date"], upcoming[0]["kind"], latest,
-                                           reason="planned; " + lr.DATES_MOVE_RULE[0].lower() + lr.DATES_MOVE_RULE[1:])
+                                           reason=("set from the actual start; " if st.start_rule else "planned; ")
+                                           + lr.DATES_MOVE_RULE[0].lower() + lr.DATES_MOVE_RULE[1:])
         elif reads:
             row["readable_on"] = _readable(None, None, latest, reason="every planned read date has passed")
+        elif no_reads_reason:
+            row["readable_on"] = _readable(None, None, None, reason=no_reads_reason)
         else:
             row["readable_on"] = _readable(None, None, None, reason="no paper read planned")
         rows.append(row)
@@ -677,7 +702,7 @@ def build_scoreboard(payloads: Mapping[str, Any], errors: Mapping[str, Optional[
         ("forward_test", lambda: _forward_section(ex, ex_err)),
         ("module_sleeve", lambda: _module_section(ex, ex_err, targets, targets_err)),
         ("rule_study", lambda: _rule_section(ex, rs, rs_err, now)),
-        ("lab", lambda: _lab_section(ex, ex_err, now)),
+        ("lab", lambda: _lab_section(ex, ex_err, now, payloads.get("lab_decided"), errors.get("lab_decided"))),
     ]
     switches = _switches(switch_reader or _settings_reader())
     for kind, build in builders:
@@ -749,8 +774,15 @@ def compute_lab_scoreboard(*, now: Optional[datetime] = None) -> Dict[str, Any]:
 
             return _ex.load_module_targets()
 
+        def _lab_decided() -> Any:
+            from execution import lab_eligibility as _le
+            from settings import settings as _s
+
+            return _le.decided_groups(_s.OUTPUT_DIR)
+
         loaders: Dict[str, Callable[[], Any]] = {
-            "experiments": _experiments, "rule_studies": _rule_studies, "module_targets": _targets}
+            "experiments": _experiments, "rule_studies": _rule_studies, "module_targets": _targets,
+            "lab_decided": _lab_decided}
         payloads: Dict[str, Any] = {}
         errors: Dict[str, Optional[str]] = {}
         for name, load in loaders.items():

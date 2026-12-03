@@ -133,3 +133,27 @@ once more, then a retry event before the fill day's open and an error after) and
 gap month (`_l4_refuse_gap_months`).
 Choices: `docs/experiments/l4_etf_trend.md` (both 2026-11-30 notes). Tests: `tests/test_lab_etf_trend.py`,
 `tests/test_lab_backtest_l4.py`, `tests/test_lab_sleeve_build_l4.py`.
+
+**L7 and L8 books (lab plan PR 4, 2026-11-30).** `lab_events.py::l7_schedules` (usable FMP
+`/earnings` events of universe members, surprise over the split-adjusted close of the session before
+the report, entry the session after, 60-session holds with restarts, top_surprise = s > 0 at or
+above the trailing 63-session 80th percentile; equal weight reset only when the set changes) and
+`lab_value.py::l8_schedules` / `build_l8_books` (quarterly E/P, banded 20/40 within each
+`sector_peer_groups` group, rounded half up, with the share-class screen: the filing-count market
+value must be within a factor of 1.25 of FMP's `/historical-market-capitalization` value,
+`data/fmp_client.py::historical_market_cap`, else `mv_mismatch` / `no_mv_check`). Runner:
+`scripts/lab_backtest.py::run_l7` / `run_l8` (`--mcap-cache` for L8's FMP values); the scheduler
+passes it as `l8_mcaps_<end>.pkl`. The scheduler now writes a group's `"<group> frozen"` guard-log
+line (its read date) in the pass that froze the read, independent of L9's window. Live: families
+`l7` (cadence `event`, "no change" target records, pre-event estimate snapshots under
+`OUTPUT_DIR/lab_sleeves/l7_estimates/`) and `l8` (quarterly) in `scripts/lab_sleeve_build.py`.
+Operator decisions of 2026-11-30 (later): `--freeze` of L7/L8 refuses (exit
+`FREEZE_REFUSED_EXIT` = 3, nothing written, no return computed) while any member's fetch failed,
+and the scheduler logs `"<group> freeze refused"` and retries; each read records `fetch` counts;
+`--freeze` needs the gate and the registered `--start`; `freeze()` is write-once (temp file +
+hard link). L7's read adds `exploratory.d_t_bounded_split_flag` (`lab_events.split_check(...,
+bounded=True)`: sqrt(f) < ratio < f*sqrt(f)), never gating. L8's reads add `mv_check_by_year` and
+`pit_check` (`lab_value.mv_check_by_year` / `pit_verdict`, thresholds `PIT_*` registered in
+`l8_value.md` before the run); `--coverage-only --coverage-table CSV` writes the table for the
+point-in-time check of FMP's market value history.
+Rules: the 2026-11-30 notes in `docs/experiments/l7_earnings_drift.md` and `l8_value.md`.
