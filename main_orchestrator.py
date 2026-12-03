@@ -2248,6 +2248,16 @@ async def _execute_broker_orders(
             except (TypeError, ValueError):
                 _bp = float("nan")
             free_cash = _bp if math.isfinite(_bp) else None
+        # A BUY that covers an open short is paid from cash in the store, not
+        # from ``buying_power`` (which already sets those proceeds aside), so
+        # the pre-check never judges one: the store decides, as before.
+        short_symbols = set()
+        for _p in open_pos or []:
+            try:
+                if float(getattr(_p, "qty", 0.0)) < 0:
+                    short_symbols.add(str(getattr(_p, "symbol", "")).upper())
+            except (TypeError, ValueError):
+                continue
         free_cash_skips = 0
         free_cash_min_cost = float("inf")
 
@@ -2318,7 +2328,7 @@ async def _execute_broker_orders(
                     )
                     _rec(_sym, "skipped", "sleeve_short_cash", sizing_source=_src, effective_weight=_w)
                     return
-            if free_cash is not None and intent.side == OrderSide.BUY:
+            if free_cash is not None and intent.side == OrderSide.BUY and _sym not in short_symbols:
                 try:
                     _px = float(prices.get(_sym, float("nan")) or float("nan"))
                     _cost = float(intent.qty) * _px

@@ -1502,6 +1502,21 @@ def test_buy_far_over_free_cash_is_skipped_before_submission(monkeypatch):
     assert not [c for c in tel.warning.call_args_list if c.args and str(c.args[0]).startswith("Skipping BUY")]
 
 
+def test_buy_covering_an_open_short_is_left_to_the_store(monkeypatch):
+    # buying_power sets short proceeds aside, but the store pays a cover from cash:
+    # the pre-check must not judge a BUY of a symbol held short. (Today the pipeline
+    # makes no BUY for a symbol it holds short, so this pins the guard, not a live path.)
+    broker = MockBroker(positions=[_pos("AAPL", -10.0)], equity=1_000_000.0, buying_power=700.0)
+    _tel, _waits, recorders = _cash_stack(monkeypatch, broker)
+    _run_cash(_df([
+        {"Symbol": "AAPL", "Action Signal": "STRONG BUY", "Kelly Target": 0.1, "Price": 100.0},
+        {"Symbol": "NVDA", "Action Signal": "STRONG BUY", "Kelly Target": 0.1, "Price": 100.0},
+    ]))
+    reasons = _reasons(recorders)
+    assert reasons.get("NVDA") == ("skipped", "insufficient_cash")
+    assert reasons.get("AAPL") != ("skipped", "insufficient_cash")
+
+
 def test_buy_under_free_cash_is_submitted(monkeypatch):
     broker = MockBroker(equity=1_000_000.0, buying_power=50_000.0)
     _tel, waits, _rec = _cash_stack(monkeypatch, broker)
