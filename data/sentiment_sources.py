@@ -1038,6 +1038,11 @@ def _gdelt_claim_probe() -> Tuple[bool, bool]:
             return True, False
         if _gdelt_probe_in_flight:
             return False, False
+        # Re-check the cooldown under this lock (batch review 21 br005): the
+        # caller's ``_gdelt_in_cooldown()`` ran under a separate acquisition,
+        # and a probe that failed in between has re-opened the cooldown.
+        if _gdelt_cooldown_until > time.monotonic():
+            return False, False
         _gdelt_probe_in_flight = True
         return True, True
 
@@ -1492,8 +1497,12 @@ class GDELTVolumeSource:
         for point in points:
             try:
                 raw_date = str(point.get("date", ""))
-                value = float(point.get("value", 0.0))
-            except (TypeError, ValueError, AttributeError):
+                # A point with no value is malformed, not zero volume: skip it
+                # (CONSTRAINT #4; batch review 21 br009).
+                value = float(point["value"])
+            except (TypeError, ValueError, AttributeError, KeyError):
+                continue
+            if not math.isfinite(value):
                 continue
             as_of = self._parse_timeline_date(raw_date)
             if as_of is None or as_of > _until:
