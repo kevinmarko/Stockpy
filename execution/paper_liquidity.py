@@ -154,6 +154,70 @@ def _stored_daily_bars(symbol: str, start, end):
         return None
 
 
+#: A one-day as-traded/adjusted close ratio move beyond this factor is a split
+#: (a dividend moves it by a few percent at most). Same bound as
+#: ``scripts/lab_sleeve_build.py::SPLIT_EVIDENCE_FACTOR`` (not imported: scripts
+#: are not a library for execution code).
+_SPLIT_EVIDENCE_FACTOR = 1.2
+_RAW_VOLUME_SOURCE = "non-split-adjusted"
+
+
+def _volume_sessions(bars) -> int:
+    """Finite positive ``Volume`` values among the last ``ADV_SESSIONS`` rows."""
+    import numpy as np
+    import pandas as pd
+
+    if bars is None or "Volume" not in bars.columns:
+        return 0
+    v = pd.to_numeric(bars["Volume"], errors="coerce").tail(ADV_SESSIONS)
+    return int((np.isfinite(v) & (v > 0)).sum())
+
+
+def _with_raw_volume(store, sym: str, bars, start_s: str, read_end: str):
+    """``bars`` with ``Volume`` taken by date from the store's non-split-adjusted
+    variant, or ``None`` (the provider answers) when that cannot be shown to be
+    the volume the provider path would have served.
+
+    The provider path takes volume from the ``FMP_BARS_ADJUSTMENT`` endpoint
+    (``_fmp_bars_payload_to_df``, the ``volume`` field as reported). Absent a
+    split that equals the as-traded volume, so the fill is only made when the
+    last ``ADV_SESSIONS + 1`` sessions show no split: the as-traded/adjusted
+    close ratio is flat to dividend size. A missing raw close, a split, or too
+    few finite volumes returns ``None``; nothing is invented (CONSTRAINT #4)."""
+    import numpy as np
+    import pandas as pd
+
+    from data import eod_bar_store as ebs
+
+    raw = store.read(sym, ebs.UNIVERSE_VARIANT, start_s, read_end)
+    if raw is None or len(raw) == 0 or "Close" not in raw.columns or "Volume" not in raw.columns:
+        return None
+    ridx = pd.DatetimeIndex(raw.index)
+    if ridx.tz is not None:
+        ridx = ridx.tz_convert(None)
+    raw = raw.set_axis(ridx.normalize())
+    raw = raw[~raw.index.duplicated(keep="last")]
+    win = bars.index[-(ADV_SESSIONS + 1):]
+    pair = pd.DataFrame({
+        "a": pd.to_numeric(bars["Close"].reindex(win), errors="coerce"),
+        "r": pd.to_numeric(raw["Close"].reindex(win.normalize()), errors="coerce").to_numpy(),
+    }, index=win)
+    if not (np.isfinite(pair["a"]) & np.isfinite(pair["r"]) & (pair["a"] > 0) & (pair["r"] > 0)).all():
+        return None
+    ratio = (pair["r"] / pair["r"].shift(1)) / (pair["a"] / pair["a"].shift(1))
+    move = np.abs(np.log(ratio.iloc[1:].astype("float64")))
+    if not bool((move <= math.log(_SPLIT_EVIDENCE_FACTOR)).all()):
+        return None
+    filled = bars.copy()
+    own = pd.to_numeric(filled["Volume"], errors="coerce") if "Volume" in filled.columns else pd.Series(np.nan, index=filled.index)
+    rvol = pd.to_numeric(raw["Volume"].reindex(filled.index.normalize()), errors="coerce").set_axis(filled.index)
+    filled["Volume"] = own.where(np.isfinite(own) & (own > 0), rvol)
+    if _volume_sessions(filled) < MIN_SESSIONS:
+        return None
+    filled.attrs["volume_source"] = _RAW_VOLUME_SOURCE
+    return filled
+
+
 def _eod_store_daily_bars(symbol: str, start, end):
     """The symbol's bars from the FMP EOD bar store (``data/eod_bar_store.py``,
     the nightly lab scheduler's cache) when they can serve the liquidity read,
@@ -197,8 +261,13 @@ def _eod_store_daily_bars(symbol: str, start, end):
         end_s = end.isoformat() if hasattr(end, "isoformat") else str(end)[:10]
         start_s = start.isoformat() if hasattr(start, "isoformat") else str(start)[:10]
         read_end = min(end_s, str(cov.checked_through)[:10])
-        bars = store.read(sym, variant, start_s, read_end)
-        return _servable_window(bars, start, end)
+        bars = _servable_window(store.read(sym, variant, start_s, read_end), start, end)
+        if bars is None or _volume_sessions(bars) >= MIN_SESSIONS:
+            return bars
+        # Imported dividend-adjusted history carries no Volume (batch review 18
+        # br001): fill it from the as-traded variant when that is provably the
+        # same series, else let the provider answer.
+        return _with_raw_volume(store, sym, bars, start_s, read_end)
     except Exception as exc:  # noqa: BLE001 - the provider below (EodBarsUnavailable included)
         logger.debug("paper liquidity: EOD store bars for %s unavailable: %s", symbol, exc)
         return None
@@ -248,6 +317,7 @@ def _from_bars(bars: Any) -> Tuple[Optional[float], Optional[int], Optional[floa
         if bars is None or len(bars) == 0:
             return None, None, None, ["daily bars empty"]
         df = bars.tail(ADV_SESSIONS + 1)
+        volume_source = getattr(bars, "attrs", {}).get("volume_source")
         vol_col = pd.to_numeric(df.get("Volume"), errors="coerce") if "Volume" in df else None
         close = pd.to_numeric(df.get("Close"), errors="coerce") if "Close" in df else None
         adv = sessions = dvol = None
@@ -256,6 +326,8 @@ def _from_bars(bars: Any) -> Tuple[Optional[float], Optional[int], Optional[floa
             v = v[np.isfinite(v) & (v > 0)]
             if len(v) >= MIN_SESSIONS:
                 adv, sessions = float(v.mean()), int(len(v))
+                if volume_source:
+                    notes.append(f"ADV volume from the {volume_source} EOD variant (no split in the window)")
             else:
                 notes.append(f"daily bars: {len(v)} sessions with volume (< {MIN_SESSIONS})")
         else:

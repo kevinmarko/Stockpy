@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 from datetime import datetime, timezone
 from typing import Any
 
@@ -135,6 +136,39 @@ def _parse_exit_context(raw: Any) -> tuple[dict[str, Any] | None, str]:
 # =============================================================================
 # Retrospective Composer
 # =============================================================================
+
+
+def _finite_or_none(value: Any) -> float | None:
+    """``float(value)`` when it is a finite number, else ``None`` (never inf/NaN)."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        f = float(value)
+    except (TypeError, ValueError):
+        return None
+    return f if math.isfinite(f) else None
+
+
+def _positive_finite(value: Any) -> float | None:
+    f = _finite_or_none(value)
+    return f if f is not None and f > 0 else None
+
+
+def _parse_trade_ts(value: Any) -> datetime | None:
+    """A trade timestamp as a datetime, or ``None`` when missing/unparseable."""
+    if value is None:
+        return None
+    if isinstance(value, pd.Timestamp):
+        return None if pd.isna(value) else value.to_pydatetime()
+    if isinstance(value, datetime):
+        return value
+    if isinstance(value, str):
+        try:
+            ts = pd.to_datetime(value)
+        except (ValueError, TypeError):
+            return None
+        return None if pd.isna(ts) else ts.to_pydatetime()
+    return None
 
 
 class RetrospectiveComposer:
@@ -354,48 +388,50 @@ class RetrospectiveComposer:
         Returns: (excursion_record, bars_available)
         """
         symbol = str(closed_trade.get("symbol") or "").strip().upper()
-        entry_price = float(closed_trade.get("entry_price") or 0.0)
-        exit_price = float(closed_trade.get("exit_price") or 0.0)
-        qty = float(closed_trade.get("qty") or closed_trade.get("shares") or 1.0)
+        entry_price = _positive_finite(closed_trade.get("entry_price"))
+        exit_price = _positive_finite(closed_trade.get("exit_price"))
+        qty_raw = closed_trade.get("qty")
+        if qty_raw is None:
+            qty_raw = closed_trade.get("shares")
+        qty = _positive_finite(qty_raw)
         side_str = str(closed_trade.get("side") or "BUY").lower().strip()
         side = "long" if side_str in ("buy", "long") else "short"
+        entry_dt = _parse_trade_ts(closed_trade.get("entry_ts"))
+        exit_dt = _parse_trade_ts(closed_trade.get("exit_ts"))
 
-        entry_ts = closed_trade.get("entry_ts")
-        if isinstance(entry_ts, str):
-            try:
-                entry_dt = pd.to_datetime(entry_ts).to_pydatetime()
-            except (ValueError, TypeError):
-                entry_dt = datetime.now(timezone.utc)
-        elif isinstance(entry_ts, pd.Timestamp):
-            entry_dt = entry_ts.to_pydatetime()
-        elif isinstance(entry_ts, datetime):
-            entry_dt = entry_ts
-        else:
-            entry_dt = datetime.now(timezone.utc)
-
-        exit_ts = closed_trade.get("exit_ts")
-        if isinstance(exit_ts, str):
-            try:
-                exit_dt = pd.to_datetime(exit_ts).to_pydatetime()
-            except (ValueError, TypeError):
-                exit_dt = datetime.now(timezone.utc)
-        elif isinstance(exit_ts, pd.Timestamp):
-            exit_dt = exit_ts.to_pydatetime()
-        elif isinstance(exit_ts, datetime):
-            exit_dt = exit_ts
-        else:
-            exit_dt = datetime.now(timezone.utc)
+        # Batch review 18 br002: a trade with a missing or invalid price, size
+        # or timestamp is not evaluated on a fabricated 0.0 / 1.0 / now()
+        # (an excursion against an entry of 0 is +-inf); it is unavailable, and
+        # the bridge was never reached (CONSTRAINT #4).
+        missing = [
+            name for name, val in (
+                ("entry_price", entry_price), ("exit_price", exit_price), ("qty", qty),
+                ("entry_ts", entry_dt), ("exit_ts", exit_dt),
+            ) if val is None
+        ]
+        if missing:
+            return {
+                "evaluation_status": "evaluation data unavailable",
+                "status": "evaluation data unavailable",
+                "bridge_reached": False,
+                "mae": None,
+                "mfe": None,
+                "edge_ratio": None,
+                "realized_slippage": None,
+                "reason": "Trade input missing or invalid: " + ", ".join(missing),
+            }, False
 
         test_df = pd.DataFrame([{
             "Symbol": symbol,
             "Price": entry_price,
-            "position_size": qty * entry_price if qty and entry_price else 1000.0,
+            "position_size": qty * entry_price,
         }])
 
         eval_mae = None
         eval_mfe = None
         eval_edge = None
         eval_slippage = None
+        bridge_reached = True
 
         try:
             # 1. Create isolated in-memory TransactionsStore containing
@@ -465,27 +501,28 @@ class RetrospectiveComposer:
                 raw_edge = row0.get("Edge Ratio")
                 raw_slip = row0.get("Realized Slippage")
 
-                if raw_mae is not None and pd.notna(raw_mae):
-                    eval_mae = float(raw_mae)
-                if raw_mfe is not None and pd.notna(raw_mfe):
-                    eval_mfe = float(raw_mfe)
-                if raw_edge is not None and pd.notna(raw_edge):
-                    eval_edge = float(raw_edge)
-                if raw_slip is not None and pd.notna(raw_slip):
-                    eval_slippage = float(raw_slip)
+                # math.isfinite, not pd.notna: an inf passes notna (br002).
+                eval_mae = _finite_or_none(raw_mae)
+                eval_mfe = _finite_or_none(raw_mfe)
+                eval_edge = _finite_or_none(raw_edge)
+                eval_slippage = _finite_or_none(raw_slip)
         except Exception as exc:  # noqa: BLE001
+            bridge_reached = False  # br003: the evaluation raised, it did not run
             logger.warning("evaluate_portfolio call failed for trade %s: %s", closed_trade.get("trade_id"), exc)
 
         if eval_mae is None or eval_mfe is None:
             excursion_record = {
                 "evaluation_status": "evaluation data unavailable",
                 "status": "evaluation data unavailable",
-                "bridge_reached": True,
+                "bridge_reached": bridge_reached,
                 "mae": None,
                 "mfe": None,
                 "edge_ratio": None,
                 "realized_slippage": eval_slippage,
-                "reason": "Hold-period pricing data missing or insufficient",
+                "reason": (
+                    "Hold-period pricing data missing or insufficient" if bridge_reached
+                    else "Evaluation raised before it could measure the hold period"
+                ),
             }
             bars_available = False
         else:
@@ -804,7 +841,7 @@ class RetrospectiveComposer:
             # sw215 (2026-11): excursion is no longer bridge-gated (see step
             # 3 above), so the narrative must not say "did not reach
             # evaluation bridge" for an unbridged trade whose MAE/MFE were
-            # measured. _evaluate_trade_excursion always reports True.
+            # measured. _evaluate_trade_excursion reports False only when the evaluation did not run (missing input or an evaluation error).
             bridge_reached=bool(excursion_record.get("bridge_reached", True)),
             bars_available=bars_available,
             close_reason=closed_trade.get("close_reason"),
