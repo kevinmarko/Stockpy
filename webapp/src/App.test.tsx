@@ -102,6 +102,17 @@ function renderApp(initialPath = "/") {
   );
 }
 
+/**
+ * `findBy*` options for a wait that crosses a `lazyNamed` route boundary
+ * (Settings, SectionHub, Strategies, Pilots…). Those screens are code-split, so
+ * the first visit fetches a chunk; with ~200 test files running in parallel that
+ * can outlast the 1000 ms `findBy*` default and flake the test. Same 5000 ms the
+ * repo uses elsewhere (MarketDataHealth.test.tsx); a pass still returns the
+ * moment the element appears, so the bound only matters when the machine is
+ * loaded. (Positional form: `findByText(text, {}, LAZY_SCREEN_WAIT)`.)
+ */
+const LAZY_SCREEN_WAIT = { timeout: 5000 };
+
 describe("App — Settings gear + nav", () => {
   beforeEach(() => {
     // Bypass the onboarding gate so App renders the real shell, not the
@@ -127,7 +138,7 @@ describe("App — Settings gear + nav", () => {
     expect(screen.queryByTestId("settings-button")).not.toBeInTheDocument();
     await user.click(screen.getByTestId("sidebar-settings"));
 
-    expect(await screen.findByText("⚙️ General & Execution")).toBeInTheDocument();
+    expect(await screen.findByText("⚙️ General & Execution", {}, LAZY_SCREEN_WAIT)).toBeInTheDocument();
     // No sheet/backdrop scaffold left behind by the old drawer pattern.
     expect(screen.queryByTestId("pwa-status-sheet")).not.toBeInTheDocument();
   });
@@ -180,12 +191,12 @@ describe("App — Settings gear + nav", () => {
 
   it("the /settings route resolves directly (deep link)", async () => {
     renderApp("/settings");
-    expect(await screen.findByText("⚙️ General & Execution")).toBeInTheDocument();
+    expect(await screen.findByText("⚙️ General & Execution", {}, LAZY_SCREEN_WAIT)).toBeInTheDocument();
   });
 
   it("the Settings screen's App-status section renders (PwaStatusSection fold-in)", async () => {
     renderApp("/settings");
-    expect(await screen.findByText("App status")).toBeInTheDocument();
+    expect(await screen.findByText("App status", {}, LAZY_SCREEN_WAIT)).toBeInTheDocument();
   });
 
   it("BottomNav shows Today, Trade, Strategies, Research plus a More button", () => {
@@ -206,7 +217,7 @@ describe("App — Settings gear + nav", () => {
     const { container } = renderApp("/");
     const bottomNav = container.querySelector(".bottom-nav") as HTMLElement;
     await user.click(within(bottomNav).getByText(tab));
-    expect(await screen.findByRole("heading", { name: heading, level: 1 })).toBeInTheDocument();
+    expect(await screen.findByRole("heading", { name: heading, level: 1 }, LAZY_SCREEN_WAIT)).toBeInTheDocument();
     expect(within(bottomNav).getByText(tab).closest("button")).toHaveClass("active");
   });
 
@@ -215,9 +226,9 @@ describe("App — Settings gear + nav", () => {
     const { container } = renderApp("/");
     const bottomNav = container.querySelector(".bottom-nav") as HTMLElement;
     await user.click(within(bottomNav).getByText("Strategies"));
-    const tabs = await screen.findByRole("tablist", { name: "Strategies views" });
+    const tabs = await screen.findByRole("tablist", { name: "Strategies views" }, LAZY_SCREEN_WAIT);
     expect(within(tabs).getByRole("tab", { selected: true })).toHaveTextContent("Health");
-    expect(await screen.findByRole("heading", { name: "Strategy health", level: 1 })).toBeInTheDocument();
+    expect(await screen.findByRole("heading", { name: "Strategy health", level: 1 }, LAZY_SCREEN_WAIT)).toBeInTheDocument();
     expect(within(bottomNav).getByText("Strategies").closest("button")).toHaveClass("active");
   });
 
@@ -238,11 +249,11 @@ describe("App — Settings gear + nav", () => {
   it("switching tabs keeps the tab strip mounted, so keyboard focus survives an arrow-key switch", async () => {
     const user = userEvent.setup();
     renderApp("/strategies");
-    const tabs = await screen.findByRole("tablist", { name: "Strategies views" });
+    const tabs = await screen.findByRole("tablist", { name: "Strategies views" }, LAZY_SCREEN_WAIT);
     const health = within(tabs).getByRole("tab", { name: "Health" });
     health.focus();
     await user.keyboard("{ArrowRight}");
-    const card = await screen.findByRole("heading", { name: "Strategy Report Card", level: 1 });
+    const card = await screen.findByRole("heading", { name: "Strategy Report Card", level: 1 }, LAZY_SCREEN_WAIT);
     expect(card).toBeInTheDocument();
     // Same tablist node (not remounted) and focus on the new tab.
     expect(screen.getByRole("tablist", { name: "Strategies views" })).toBe(tabs);
@@ -277,7 +288,7 @@ describe("App — Settings gear + nav", () => {
 
     // Landed on the Marketplace/Pilots screen and the sheet is gone.
     expect(
-      await screen.findByRole("heading", { name: "Pilots" })
+      await screen.findByRole("heading", { name: "Pilots" }, LAZY_SCREEN_WAIT)
     ).toBeInTheDocument();
     expect(
       screen.queryByRole("dialog", { name: "More sections" })
@@ -292,7 +303,7 @@ describe("App — Settings gear + nav", () => {
     const dialog = await screen.findByRole("dialog", { name: "More sections" });
     await user.click(within(dialog).getByRole("button", { name: "Settings" }));
 
-    expect(await screen.findByText("⚙️ General & Execution")).toBeInTheDocument();
+    expect(await screen.findByText("⚙️ General & Execution", {}, LAZY_SCREEN_WAIT)).toBeInTheDocument();
     expect(
       screen.queryByRole("dialog", { name: "More sections" })
     ).not.toBeInTheDocument();
@@ -313,7 +324,7 @@ describe("App — Settings gear + nav", () => {
       await user.click(screen.getByTestId(`more-section-${section}`));
 
       expect(
-        await screen.findByRole("heading", { name: hubHeading, level: 1 })
+        await screen.findByRole("heading", { name: hubHeading, level: 1 }, LAZY_SCREEN_WAIT)
       ).toBeInTheDocument();
       expect(
         screen.queryByRole("dialog", { name: "More sections" })
@@ -327,7 +338,7 @@ describe("App — Settings gear + nav", () => {
     await user.click(screen.getByTestId("more-nav-button"));
     await screen.findByRole("dialog", { name: "More sections" });
     await user.click(screen.getByTestId("more-section-strategies"));
-    expect(await screen.findByRole("tablist", { name: "Strategies views" })).toBeInTheDocument();
+    expect(await screen.findByRole("tablist", { name: "Strategies views" }, LAZY_SCREEN_WAIT)).toBeInTheDocument();
     expect(screen.queryByRole("dialog", { name: "More sections" })).not.toBeInTheDocument();
   });
 
@@ -339,7 +350,7 @@ describe("App — Settings gear + nav", () => {
     await screen.findByRole("dialog", { name: "More sections" });
     await user.click(screen.getByTestId("more-section-settings"));
 
-    expect(await screen.findByText("⚙️ General & Execution")).toBeInTheDocument();
+    expect(await screen.findByText("⚙️ General & Execution", {}, LAZY_SCREEN_WAIT)).toBeInTheDocument();
   });
 
   it("desktop Sidebar's Strategies section heading opens the tabbed Strategies screen", async () => {
@@ -347,7 +358,7 @@ describe("App — Settings gear + nav", () => {
     const { container } = renderApp("/");
     const sidebar = container.querySelector(".sidebar") as HTMLElement;
     await user.click(within(sidebar).getByRole("button", { name: "Strategies" }));
-    expect(await screen.findByRole("tablist", { name: "Strategies views" })).toBeInTheDocument();
+    expect(await screen.findByRole("tablist", { name: "Strategies views" }, LAZY_SCREEN_WAIT)).toBeInTheDocument();
   });
 
   it.each([
@@ -365,7 +376,7 @@ describe("App — Settings gear + nav", () => {
       await user.click(within(sidebar as HTMLElement).getByRole("button", { name: sectionLabel }));
 
       expect(
-        await screen.findByRole("heading", { name: hubHeading, level: 1 })
+        await screen.findByRole("heading", { name: hubHeading, level: 1 }, LAZY_SCREEN_WAIT)
       ).toBeInTheDocument();
     }
   );
