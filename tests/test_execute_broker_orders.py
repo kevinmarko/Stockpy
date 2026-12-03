@@ -75,9 +75,11 @@ class MockBroker(BrokerBase):
         positions: Optional[list[PositionSnapshot]] = None,
         equity: float = 100_000.0,
         raise_on_symbols: Optional[set[str]] = None,
+        buying_power: Optional[float] = None,
     ) -> None:
         self._positions = positions or []
         self._equity = equity
+        self._buying_power = buying_power
         self._raise_on_symbols = raise_on_symbols or set()
         self.submitted: list[OrderIntent] = []
         self.get_positions_calls = 0
@@ -103,7 +105,8 @@ class MockBroker(BrokerBase):
     async def get_account(self) -> AccountSnapshot:
         self.get_account_calls += 1
         return AccountSnapshot(
-            equity=self._equity, cash=self._equity, buying_power=self._equity * 2
+            equity=self._equity, cash=self._equity,
+            buying_power=self._equity * 2 if self._buying_power is None else self._buying_power,
         )
 
     async def get_orders(self, status=None, limit=100) -> list[OrderResult]:
@@ -1435,3 +1438,137 @@ def test_probe_closed_trade_count_runs_off_the_event_loop(monkeypatch):
     df = _probe_df([{"Symbol": "AGNC", "Action Signal": "BUY", "Price": 10.0}])
     asyncio.run(main_orchestrator._execute_broker_orders(df, dry_run=False))
     assert seen == [False]
+
+
+# ---------------------------------------------------------------------------
+# Free-cash pre-check (main-buy-cash-precheck, 2026-12-03): a main_pipeline BUY
+# the paper store would reject for cash is skipped before the pacer, the risk
+# gate and the quote fetch.
+# ---------------------------------------------------------------------------
+
+def _cash_stack(monkeypatch, broker):
+    """Enabled paper stack + a counting pacer + a decision recorder spy."""
+    import execution.priority_queue as pq
+
+    waits: list = []
+
+    class _CountingPacer(pq.RateWindowPacer):
+        async def wait_for_slot(self):
+            waits.append(1)
+            await super().wait_for_slot()
+
+    monkeypatch.setattr(pq, "RateWindowPacer", _CountingPacer)
+    tel = _install_enabled_broker_stack(
+        monkeypatch, broker=broker, ts_store=_make_ts_store({"MSFT": 5.0}),
+        kill_switch=_FakeKillSwitch(active=False))
+    recorders: list = []
+
+    def _new(cycle_id, now):
+        from data.entry_decision_store import EntryDecisionRecorder
+
+        r = EntryDecisionRecorder(cycle_id or "c1", now)
+        recorders.append(r)
+        return r
+
+    monkeypatch.setattr(main_orchestrator, "_new_entry_decision_recorder", _new)
+    return tel, waits, recorders
+
+
+def _run_cash(df):
+    asyncio.run(main_orchestrator._execute_broker_orders(df, dry_run=False))
+
+
+def _reasons(recorders):
+    return {d.symbol: (d.outcome, d.reason) for r in recorders for d in r.decisions()}
+
+
+def test_buy_far_over_free_cash_is_skipped_before_submission(monkeypatch):
+    broker = MockBroker(equity=1_000_000.0, buying_power=700.0)
+    tel, waits, recorders = _cash_stack(monkeypatch, broker)
+    df = _df([
+        {"Symbol": "AAPL", "Action Signal": "STRONG BUY", "Kelly Target": 0.1, "Price": 100.0},
+        {"Symbol": "NVDA", "Action Signal": "STRONG BUY", "Kelly Target": 0.1, "Price": 100.0},
+        {"Symbol": "AMD", "Action Signal": "STRONG BUY", "Kelly Target": 0.1, "Price": 100.0},
+    ])
+    _run_cash(df)
+    assert broker.submitted == []
+    assert waits == []
+    assert set(_reasons(recorders).values()) == {("skipped", "insufficient_cash")}
+    assert len(_reasons(recorders)) == 3
+    summaries = [c for c in tel.warning.call_args_list
+                 if c.args and "skipped before submission" in str(c.args[0])]
+    assert len(summaries) == 1
+    # No per-order warning for the skips.
+    assert not [c for c in tel.warning.call_args_list if c.args and str(c.args[0]).startswith("Skipping BUY")]
+
+
+def test_buy_covering_an_open_short_is_left_to_the_store(monkeypatch):
+    # buying_power sets short proceeds aside, but the store pays a cover from cash:
+    # the pre-check must not judge a BUY of a symbol held short. (Today the pipeline
+    # makes no BUY for a symbol it holds short, so this pins the guard, not a live path.)
+    broker = MockBroker(positions=[_pos("AAPL", -10.0)], equity=1_000_000.0, buying_power=700.0)
+    _tel, _waits, recorders = _cash_stack(monkeypatch, broker)
+    _run_cash(_df([
+        {"Symbol": "AAPL", "Action Signal": "STRONG BUY", "Kelly Target": 0.1, "Price": 100.0},
+        {"Symbol": "NVDA", "Action Signal": "STRONG BUY", "Kelly Target": 0.1, "Price": 100.0},
+    ]))
+    reasons = _reasons(recorders)
+    assert reasons.get("NVDA") == ("skipped", "insufficient_cash")
+    assert reasons.get("AAPL") != ("skipped", "insufficient_cash")
+
+
+def test_buy_under_free_cash_is_submitted(monkeypatch):
+    broker = MockBroker(equity=1_000_000.0, buying_power=50_000.0)
+    _tel, waits, _rec = _cash_stack(monkeypatch, broker)
+    _run_cash(_df([{"Symbol": "AAPL", "Action Signal": "STRONG BUY", "Kelly Target": 0.01, "Price": 100.0}]))
+    assert [i.symbol for i in broker.submitted] == ["AAPL"]
+    assert waits == [1]
+
+
+def test_buy_over_cash_by_less_than_the_margin_is_left_to_the_store(monkeypatch):
+    # Cycle cost ~10,000 vs free cash 9,500: 5% over, inside the 10% margin.
+    broker = MockBroker(equity=1_000_000.0, buying_power=9_500.0)
+    _cash_stack(monkeypatch, broker)
+    _run_cash(_df([{"Symbol": "AAPL", "Action Signal": "STRONG BUY", "Kelly Target": 0.01, "Price": 100.0}]))
+    assert [i.symbol for i in broker.submitted] == ["AAPL"]
+
+
+def test_sell_earlier_in_the_loop_frees_cash_for_a_later_buy(monkeypatch):
+    class _FillingBroker(MockBroker):
+        async def submit_order(self, intent):
+            self.submitted.append(intent)
+            if intent.side == OrderSide.SELL:
+                return OrderResult(intent.client_order_id or "", "b", OrderStatus.FILLED,
+                                   filled_qty=intent.qty, filled_avg_price=200.0)
+            return OrderResult(intent.client_order_id or "", "b", OrderStatus.ACCEPTED)
+
+    broker = _FillingBroker(positions=[_pos("MSFT", 50.0)], equity=1_000_000.0, buying_power=100.0)
+    _cash_stack(monkeypatch, broker)
+    _run_cash(_df([
+        {"Symbol": "MSFT", "Action Signal": "SELL", "Kelly Target": 0.0, "Price": 200.0},
+        {"Symbol": "AAPL", "Action Signal": "STRONG BUY", "Kelly Target": 0.005, "Price": 100.0},
+    ]))
+    assert [(i.symbol, i.side) for i in broker.submitted] == [
+        ("MSFT", OrderSide.SELL), ("AAPL", OrderSide.BUY)]
+
+
+@pytest.mark.parametrize("bp", [float("nan"), None])
+def test_unmeasurable_buying_power_means_no_precheck(monkeypatch, bp):
+    broker = MockBroker(equity=1_000_000.0, buying_power=50_000.0)
+
+    async def _acct():
+        return AccountSnapshot(equity=1_000_000.0, cash=1.0,
+                               buying_power=bp)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(broker, "get_account", _acct)
+    _cash_stack(monkeypatch, broker)
+    _run_cash(_df([{"Symbol": "AAPL", "Action Signal": "STRONG BUY", "Kelly Target": 0.1, "Price": 100.0}]))
+    assert [i.symbol for i in broker.submitted] == ["AAPL"]
+
+
+def test_nan_price_is_not_skipped_by_the_free_cash_precheck(monkeypatch):
+    broker = MockBroker(equity=1_000_000.0, buying_power=1.0)
+    _tel, _waits, recorders = _cash_stack(monkeypatch, broker)
+    _run_cash(_df([{"Symbol": "AAPL", "Action Signal": "STRONG BUY", "Kelly Target": 0.1,
+                    "Price": float("nan")}]))
+    assert ("skipped", "insufficient_cash") not in _reasons(recorders).values()

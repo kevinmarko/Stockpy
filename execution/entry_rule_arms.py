@@ -154,7 +154,8 @@ RISK_GATE_PREFIX = "risk_gate:"
 CYCLE_ABORT_REASONS = frozenset({"kill_switch", "cycle_error"})
 #: Live skip reasons of a BUY the live loop ATTEMPTED that then failed at the
 #: broker or on cash (main_orchestrator's submit path): a submission raising,
-#: an order error, the sleeves' short collateral leaving too little cash, or
+#: an order error, the sleeves' short collateral or the store's free paper
+#: cash leaving too little (``insufficient_cash``, skipped pre-submission), or
 #: a broker reject (``rejected:<status>``; a risk-gate block is
 #: ``risk_gate:<check>`` instead). In a broker or quote outage every live BUY
 #: fails this way, so an arm-only entry would have failed too: cycle-wide.
@@ -162,7 +163,7 @@ CYCLE_ABORT_REASONS = frozenset({"kill_switch", "cycle_error"})
 #: cycle's clock and the fill (main_orchestrator._gate_reason_from_result),
 #: so every later BUY of the cycle would fail the same way.
 BROKER_FAILURE_REASONS = frozenset({"submit_error", "order_error", "sleeve_short_cash",
-                                    "ext_session_ended"})
+                                    "insufficient_cash", "ext_session_ended"})
 REJECTED_PREFIX = "rejected:"
 #: The live broker's per-symbol stale-quote reject (main_orchestrator
 #: ``_gate_reason_from_result``). Per symbol, unless this many distinct
