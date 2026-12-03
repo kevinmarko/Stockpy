@@ -321,6 +321,23 @@ async def run_lab_sleeves(
     def _may_persist() -> bool:
         return not preview and (may_persist is None or bool(may_persist()))
 
+    async def _finish() -> None:
+        """Mark the run done, send the once-only pushes and write the status file."""
+        report.ran = True
+        if not preview and notify is not None and _may_persist():
+            for key, title, msg in report.pushes:
+                try:
+                    marked = await asyncio.to_thread(
+                        lab_files.write_once, sleeves_dir(output_dir) / ".pushed" / key, msg + "\n")
+                    if marked:
+                        # alerting.notify is a blocking HTTP POST: off the event loop.
+                        await asyncio.to_thread(notify, title, msg, "high")
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("lab sleeves: push failed: %s", exc)
+        if not preview and _may_persist():
+            lab_files.replace_atomic(sleeves_dir(output_dir) / STATUS_FILE,
+                                     lab_files.to_json(report.to_dict()) + "\n")
+
     try:
         if not getattr(settings, "LAB_SLEEVES_ENABLED", True):
             report.reason = "LAB_SLEEVES_ENABLED is off"
@@ -375,19 +392,14 @@ async def run_lab_sleeves(
         if getattr(store, "ledger", None) != paper_lab_ledger.LEDGER:
             report.reason = "refused: the broker is not on the lab ledger"
             return report
-        open_pos = await broker.get_open_positions()
-        account = await broker.get_account()
-        pos_by: Dict[str, Dict[str, Any]] = {}
-        for p in open_pos:
-            if p.strategy_id in trading:
-                pos_by.setdefault(p.strategy_id, {})[str(p.symbol).upper()] = p
+        # Positions, account, stats and income are read only once a sleeve is known to have
+        # work (below): the lab broker's position/account reads MARK every open lab position at
+        # a live quote (~430 names), which an idle cycle must not pay for.
         ids = sorted(trading)
-        stats = await asyncio.to_thread(store.closed_trade_stats_by_strategy, ids)
         from execution.forward_test_sleeves import (
             sleeve_income_by_strategy, sleeve_risk_skip_keeping_missing_macro,
         )
 
-        income = await asyncio.to_thread(sleeve_income_by_strategy, store, ids)
         arm_cash = float(settings.PAPER_LAB_ARM_CASH)
 
         def _scan_targets(sid: str) -> Dict[date, Dict[str, Any]]:
@@ -457,6 +469,27 @@ async def run_lab_sleeves(
                 row["skip"] = "rebalance done for this fill day"
                 continue
             work.append((sid, fill, tgt, plan or {}))
+
+        if not work:
+            # Every sleeve is skipped (its row says why): nothing is planned or ordered, so
+            # nothing is marked and no live quote is fetched.
+            report.reason = "no lab sleeve has a plan or order this cycle (positions not marked)"
+            await _finish()
+            return report
+
+        # ONE live mark of the lab book (account and positions agree), only for a cycle with work.
+        both = getattr(broker, "get_account_and_positions", None)
+        if both is not None:
+            account, open_pos = await both()
+        else:
+            open_pos = await broker.get_open_positions()
+            account = await broker.get_account()
+        pos_by: Dict[str, Dict[str, Any]] = {}
+        for p in open_pos:
+            if p.strategy_id in trading:
+                pos_by.setdefault(p.strategy_id, {})[str(p.symbol).upper()] = p
+        stats = await asyncio.to_thread(store.closed_trade_stats_by_strategy, ids)
+        income = await asyncio.to_thread(sleeve_income_by_strategy, store, ids)
 
         # Live quotes for every name a plan or an exit may need.
         need = set()
@@ -700,20 +733,7 @@ async def run_lab_sleeves(
                 "lab sleeves: step deadline (%.0f s) reached during the quote prelude: %d of %d quotes fetched; "
                 "%d orders deferred, %d sleeves not planned; the next cycle retries",
                 deadline_s, len(quotes), len(need), report.deferred, prelude_skipped)
-        report.ran = True
-        if not preview and notify is not None and _may_persist():
-            for key, title, msg in report.pushes:
-                try:
-                    marked = await asyncio.to_thread(
-                        lab_files.write_once, sleeves_dir(output_dir) / ".pushed" / key, msg + "\n")
-                    if marked:
-                        # alerting.notify is a blocking HTTP POST: off the event loop.
-                        await asyncio.to_thread(notify, title, msg, "high")
-                except Exception as exc:  # noqa: BLE001
-                    logger.warning("lab sleeves: push failed: %s", exc)
-        if not preview and _may_persist():
-            lab_files.replace_atomic(sleeves_dir(output_dir) / STATUS_FILE,
-                                     lab_files.to_json(report.to_dict()) + "\n")
+        await _finish()
         return report
     except Exception as exc:  # noqa: BLE001 - never crash the cycle
         logger.error("lab sleeves failed: %s", exc, exc_info=True)

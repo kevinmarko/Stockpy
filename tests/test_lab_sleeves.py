@@ -54,9 +54,23 @@ class FakeLabBroker:
         self.orders = []
         self.store = FakeLabStore(self)
         self.reject = set()
+        self.mark_calls = []   # every call that would MARK the lab book at live quotes
+        self.quote_calls = []
 
     async def get_live_quote_price(self, sym):
+        self.quote_calls.append(sym)
         return self.quotes.get(sym)
+
+    async def get_account_and_positions(self):
+        # Like FmpPaperBroker: ONE mark, the two agree. Subclasses override the two reads.
+        self.mark_calls.append("both")
+        return await self._account(), await self._positions()
+
+    async def _account(self):
+        return await self.get_account()
+
+    async def _positions(self):
+        return await self.get_open_positions()
 
     async def get_open_positions(self):
         out = []
@@ -816,3 +830,87 @@ def test_a_partly_invested_target_keeps_its_cash_end_to_end(lab):
     plan = json.loads(ls_mod.plan_path(lab["out"], LOSERS, FILL).read_text())
     assert plan["invested"] == pytest.approx(0.6) and plan["nav"] == pytest.approx(5000.0)
     assert lab["broker"].cash == pytest.approx(cash0 - 3000.0 - 5000.0)  # EW is fully invested
+
+
+# ---------------------------------------------------------------------------
+# The lab book is marked only when a sleeve has work (2026-12-03, ~430 quotes per idle cycle)
+# ---------------------------------------------------------------------------
+
+class _CountingMarks:
+    """Counts the direct position/account reads a marking store would price live."""
+
+    def __init__(self, broker):
+        self.n = []
+        for name in ("get_open_positions", "get_account"):
+            orig = getattr(broker, name)
+
+            async def wrapped(_orig=orig, _name=name):
+                self.n.append(_name)
+                return await _orig()
+            setattr(broker, name, wrapped)
+
+
+def test_every_sleeve_skipped_marks_nothing_and_quotes_nothing(lab):
+    run(lab)  # Jan 4: both sleeves rebalance
+    run(lab)  # the next cycle finds nothing left to send and marks each sleeve done
+    b = lab["broker"]
+    b.mark_calls.clear()
+    b.quote_calls.clear()
+    direct = _CountingMarks(b)
+    n_orders = len(b.orders)
+    rep = run(lab)  # same fill day again: "rebalance done" for every sleeve
+    assert rep.ran and "positions not marked" in rep.reason
+    assert all(r.get("skip") == "rebalance done for this fill day" for r in rep.sleeves) and len(rep.sleeves) == 2
+    assert b.mark_calls == [] and direct.n == [] and b.quote_calls == []
+    assert len(b.orders) == n_orders
+    status = json.loads((ls_mod.sleeves_dir(lab["out"]) / ls_mod.STATUS_FILE).read_text())
+    assert status["ran"] is True and "positions not marked" in status["reason"]
+
+
+def test_no_targets_marks_nothing_and_keeps_the_targets_missing_push(lab):
+    run(lab)
+    run(lab)  # both sleeves done for the Jan 4 fill day
+    for d in ("2027-01-04", "2027-01-05", "2027-01-06", "2027-01-07", "2027-01-08"):
+        ss.record_evaluation(LOSERS, d, [], current=True, paused=False)
+    b = lab["broker"]
+    b.mark_calls.clear()
+    direct = _CountingMarks(b)
+    pushes = []
+    rep = run(lab, now=datetime(2027, 1, 11, 15, 30, tzinfo=timezone.utc), notify=lambda t, m, p: pushes.append(m))
+    assert rep.ran and "positions not marked" in rep.reason
+    assert b.mark_calls == [] and direct.n == []
+    assert any(LOSERS in m and "2027-01-11" in m for m in pushes)
+
+
+def test_a_sleeve_that_is_not_trading_ok_marks_nothing(lab):
+    # A target that carries no signal day is never traded; with no other sleeve with work, no mark.
+    p = next((lab["out"] / "lab_sleeves" / "targets").rglob("2026-12-31.json"))
+    for f in (lab["out"] / "lab_sleeves" / "targets").rglob("2026-12-31.json"):
+        d = json.loads(f.read_text())
+        d["signal_day"] = "not-a-date"
+        f.write_text(json.dumps(d))
+    b = lab["broker"]
+    direct = _CountingMarks(b)
+    rep = run(lab)
+    assert p and rep.ran and "positions not marked" in rep.reason
+    assert b.mark_calls == [] and direct.n == [] and b.quote_calls == [] and b.orders == []
+
+
+def test_a_cycle_with_work_marks_the_book_exactly_once(lab):
+    b = lab["broker"]
+    direct = _CountingMarks(b)
+    rep = run(lab)
+    assert rep.ran, rep.reason
+    assert b.mark_calls == ["both"]
+    # the single mark is the only one: the fake's own reads ran once, inside it
+    assert direct.n == ["get_account", "get_open_positions"]
+    assert held(b, LOSERS) == {"AAA": 25.0, "BBB": 50.0}
+    assert held(b, EW) == {"AAA": 12.5, "BBB": 25.0, "CCC": 62.5, "DDD": 125.0}
+    assert len(b.orders) == 6
+
+
+def test_a_broker_without_the_combined_read_still_works(lab):
+    b = lab["broker"]
+    b.get_account_and_positions = None
+    rep = run(lab)
+    assert rep.ran and len(b.orders) == 6

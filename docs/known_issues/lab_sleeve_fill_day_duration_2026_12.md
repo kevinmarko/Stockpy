@@ -87,3 +87,5 @@ store's weekly audit and refetch already guard the adjustment epoch. A store ans
 5 calendar days before the window end (the `price_bars` rule).
 
 Tests: `tests/test_paper_liquidity_eod_store.py`, `tests/test_fmp_client_eod_gap_logging.py`, `tests/test_lab_sleeves.py` (prelude deadline).
+
+2026-12-03: the non-fill-day cost was the lab book's mark, not the quote prelude: every cycle marked all ~430 open lab positions (169-210 s) before any sleeve was checked for work. Fixed by marking only when a sleeve has work, and then once ([`lab_sleeves_mark_only_with_work_2026_12.md`](lab_sleeves_mark_only_with_work_2026_12.md)).
