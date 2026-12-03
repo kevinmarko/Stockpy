@@ -1277,6 +1277,30 @@ def historical_eod(
     return _fmp_get(f"historical-price-eod/{variant}", params)
 
 
+#: ``historical_eod_full_range``: a first row up to this many business days
+#: after ``from_date`` is just the next session (a weekend, plus up to two
+#: holidays, after a ``from_date`` that was not a session), not a short history.
+_EOD_START_GAP_TRIVIAL_BUSINESS_DAYS = 3
+
+
+def _business_days_before(from_date: str, earliest: str) -> Optional[int]:
+    """Monday-Friday days in ``[from_date, earliest)``: how many weekdays the
+    first returned row lies after the requested start. ``None`` when either
+    date is unreadable (the caller then treats the gap as real). No holiday
+    calendar: a holiday counts as a business day, so the figure only errs high
+    and a real gap is never hidden."""
+    try:
+        lo = datetime.strptime(str(from_date)[:10], "%Y-%m-%d").date()
+        hi = datetime.strptime(str(earliest)[:10], "%Y-%m-%d").date()
+    except (TypeError, ValueError):
+        return None
+    if hi <= lo:
+        return 0
+    if (hi - lo).days > 30:  # far beyond "a few sessions": no need to count
+        return (hi - lo).days
+    return sum(1 for i in range((hi - lo).days) if (lo + timedelta(days=i)).weekday() < 5)
+
+
 def historical_eod_full_range(
     symbol: str,
     *,
@@ -1415,7 +1439,17 @@ def historical_eod_full_range(
             _strict_page_rows(follow_up, symbol, variant, "follow-up")
 
         if not follow_up:
-            logger.warning(
+            # A from_date on a weekend or holiday makes the first row the next
+            # session and the follow-up page empty by construction: not a short
+            # history, so no warning (it fired for ~200 names a lab fill day).
+            gap = _business_days_before(from_date, earliest)
+            level = (
+                logging.DEBUG
+                if gap is not None and gap <= _EOD_START_GAP_TRIVIAL_BUSINESS_DAYS
+                else logging.WARNING
+            )
+            logger.log(
+                level,
                 "historical_eod_full_range: exhausted history for %s (%s) "
                 "-- no data before %s; returning %d rows spanning %s..%s "
                 "(requested from %s)",

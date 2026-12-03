@@ -1,0 +1,82 @@
+# Lab fill-day duration: the order-rate cap, not the liquidity downloads (2026-12-02)
+
+**Status: liquidity downloads fixed in code (2026-12-03); the fill-day duration is a known, documented trade-off with an operator decision pending (option A below).**
+Paper only. No lab method, target or fill rule changed.
+
+## What was seen (live Mac, 2026-12-02, daemon on dc4d834f)
+
+The 10:08 ET cycle was the lab's first regular-hours fill day. `LabSleeveStep` ran 10:22:31 to 10:43:02
+(1231.7 s) and placed 975 orders (equal_weight 499, random 99, L1 raw 99, L1 managed 134, L6 low_vol 144).
+About 3.5 minutes passed before the first order. 201 orders logged
+`data.fmp_client: historical_eod_full_range: exhausted history ... (requested from 2026-10-17)`.
+
+## Root causes
+
+1. **The liquidity lookup re-downloaded bars the store already holds.** `execution/paper_liquidity.py::_fetch_daily_bars`
+   tried the daemon's `price_bars`, then went straight to the live provider. Lab names are mostly not in the daemon's
+   universe, so each missed name cost a 45-day FMP download per ET day. The same bars sit in
+   `LOCAL_DATA_ROOT/fmp_eod_bars.db`, which the nightly lab scheduler refreshes. **Fixed:** a store tier between the two
+   (`_eod_store_daily_bars`, offline `EodBarStore.read`, same freshness rule, same variant check).
+2. **The "exhausted history" WARNING was a false alarm** for a `from_date` on a weekend or holiday (2026-10-17 was a
+   Saturday; the first row was Monday 10-19). The loop asks for an earlier page, gets `[]`, and warned. **Fixed:**
+   DEBUG when the first row is within 3 business days of `from_date`; a real short history still warns. The follow-up
+   request itself is still made (one wasted request per such symbol); skipping it needs a session calendar in the client
+   and changes request counts that `tests/test_fmp_client.py` pins, so it is left as an option.
+3. **The ~1 s/order is the lab's own pacer, not the liquidity lookup.** `PAPER_LAB_MAX_ORDER_RATE_PER_MIN` = 60 builds
+   `RateWindowPacer(60)`, which admits 59 orders per 61 s (`execution/priority_queue.py`). 975 orders take about
+   975 / 59 x 61 = 1008 s; the measured gap from first order to step end was about 1020 s. So removing the liquidity
+   downloads saves FMP requests (about 400 per fill day: the first page plus the wasted follow-up for each of the 201
+   names) and removes per-order variance, but **does not shorten the step while the cap binds**.
+4. **The ~3.5 minutes before the first order** is the serial quote loop in `execution/lab_sleeves.py`
+   (`for sym in sorted(need): px = await quote_fn(sym)`): about 500 sequential `fmp_client.quote` calls. The shared
+   `_fmp_throttle` spaces request issuance by at least `FMP_MIN_REQUEST_INTERVAL_SECONDS` (0.25 s), so the floor is about
+   125 s; 210 s measured is the throttle plus about 0.17 s of latency per call. `batch-quote` is refused on this plan
+   (`data/fmp_client.py`), so there is no batch path. This was established by reading the code, not by profiling the Mac run.
+   Bounded concurrency would save at most about 85 s and changes no fill price (every order fetches its own quote;
+   plan quotes only size quantities). Not done here.
+
+## 2027-01-04 estimate (an estimate: live lab state is on the Mac)
+
+`scripts/lab_sleeve_build.py --status` run in a cloud session shows every group "not decided", so these counts come from
+the registered method sizes, not from the frozen targets. Re-run `--status` and `scripts/lab_sleeves.py --preview` on the
+Mac after the 2026-12-31 and 2027-01-02 scheduler passes for the real figures.
+
+| Arm | Orders (assumes every kept name is resized, as `simulate_book` does) |
+|---|---|
+| `lab/control/equal_weight` | about 500 |
+| `lab/control/random` | about 190 (100 sells, 100 buys) |
+| `lab/l1_momentum/raw`, `managed` | about 130-170 and 160-200 |
+| `lab/l6_low_volatility/low_vol` | about 160-190 |
+| `lab/l3_quality/*` (two arms) | about 100 buys each (first quarterly fill) |
+| `lab/l8_value/cheap` | about 100 buys (first quarterly fill) |
+| `lab/l5_short_term_reversal/losers` | about 95 (weekly, about 85% turnover) |
+| `lab/l4_etf_trend/*`, `lab/l7_*` | at most about 12 and a few |
+| **Total (all eligible)** | **about 1,500-1,700**, against 975 on 2026-12-02 |
+
+Work needed: prelude 210-250 s plus orders / 59 x 61 s, so about 1,800-1,950 s. The step cannot run that long:
+`LabSleeveStep` gives the runner `deadline_s = 0.8 x PIPELINE_STEP_TIMEOUT_SECONDS` = 1440 s, after which every
+remaining order is recorded `deferred: step deadline` and retried by the next hourly cycle (plans are frozen and order
+ids idempotent, so a retry never doubles a fill). So **the 1800 s step timeout is not reached; roughly 250-500 orders
+(15-30%) are deferred an hour**, from the sleeves that sort last (`lab/l6_*`, `lab/l7_*`, `lab/l8_*`; controls and L1
+trade first). The deferral lag is recorded for the fidelity read, and it falls on treatment arms rather than the controls.
+
+## Options (none applied; the lab's rate was the operator's 2026-11-27 choice)
+
+- **A (recommended):** raise `PAPER_LAB_MAX_ORDER_RATE_PER_MIN` (lab ledger only; allowed up to 600), for example to 150,
+  now that liquidity is served offline. Per-order cost is then about one quote (0.25 s throttle floor), so 1,700 orders
+  take about 11 minutes rather than about 28 and nothing is deferred. It changes when fills happen (earlier, nearer the
+  plan's quotes), not what is bought.
+- **B:** bounded-concurrency quote prelude, saving at most about 85 s.
+- **C:** a per-step timeout for `lab_sleeves`: not needed, the in-step deadline already bounds the step at 1440 s.
+- **Open risk:** the quote prelude has no deadline check. An FMP cooldown or outage during ~500 serial quotes could use the
+  whole 1800 s and time the step out with nothing ordered (fail-safe, but silent).
+
+## Disclosed difference in the liquidity inputs
+
+Stored bars are as fresh as the last nightly top-up. A dividend-adjusted close shifts by the dividend yield for an ex-date
+that falls between top-ups, which moves that one day's return in the volatility estimate; ADV (volume) is unaffected. The
+store's weekly audit and refetch already guard the adjustment epoch. A store answer is refused for `rescale_pending` and
+`vendor_truncated` symbols, for any `FMP_BARS_ADJUSTMENT` other than `dividend-adjusted`, and when its last bar is more than
+5 calendar days before the window end (the `price_bars` rule).
+
+Tests: `tests/test_paper_liquidity_eod_store.py`, `tests/test_fmp_client_eod_gap_logging.py`.
