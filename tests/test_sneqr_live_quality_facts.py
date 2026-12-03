@@ -127,7 +127,7 @@ def _row_bits(row: dict) -> tuple:
 def edgar(monkeypatch):
     """Patch the two EDGAR calls. ``payloads`` maps ticker -> companyfacts
     (absent ticker -> no CIK); ``calls`` counts requests."""
-    state = {"payloads": {}, "calls": {"cik": 0, "facts": 0}, "raise_for": set()}
+    state = {"payloads": {}, "calls": {"cik": 0, "facts": 0}, "raise_for": set(), "not_found_ciks": set()}
 
     def _get_cik(ticker):
         state["calls"]["cik"] += 1
@@ -139,13 +139,15 @@ def edgar(monkeypatch):
 
     def _fetch(cik):
         state["calls"]["facts"] += 1
+        if cik in state["not_found_ciks"]:
+            return {}, True
         for t, p in state["payloads"].items():
             if f"{abs(hash(t)) % 10**10:010d}" == cik:
-                return copy.deepcopy(p)
-        return by_cik.get(cik, {})
+                return copy.deepcopy(p), False
+        return by_cik.get(cik, {}), False
 
     monkeypatch.setattr("data.edgar_fundamentals.get_cik", _get_cik)
-    monkeypatch.setattr("data.edgar_fundamentals.fetch_companyfacts", _fetch)
+    monkeypatch.setattr("data.edgar_fundamentals.fetch_companyfacts_status", _fetch)
     # The filing-marker check (tests/test_edgar_no_refetch_cache.py pins it) is
     # "unavailable" here: entries carry no marker and follow the 24 h rule these
     # tests were written against, and nothing touches the network.
@@ -683,3 +685,76 @@ def test_cache_schema_is_5_for_the_filing_marker():
     # IFRS tags (4) and adds the marker the no-refetch check keys on.
     assert live.CACHE_SCHEMA_VERSION == 5
     assert "ifrs-full" in live.SNEQR_CONCEPTS_BY_NAMESPACE
+
+
+# ---------------------------------------------------------------------------
+# SEC companyfacts 404: negative cache (docs/known_issues/log_hygiene_kelly_edgar_entryprice_2026_12.md)
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def http(monkeypatch):
+    """Real ``fetch_companyfacts_status`` over a patched ``_http_get``:
+    ``mode`` is 404, 503 or "ok"; ``calls`` counts companyfacts requests."""
+    import urllib.error
+
+    from data import edgar_fundamentals as ef
+
+    state = {"mode": 404, "calls": 0}
+
+    def _http_get(url):
+        state["calls"] += 1
+        if state["mode"] == "ok":
+            return json.dumps(_payload()).encode("utf-8")
+        raise urllib.error.HTTPError(url, state["mode"], "err", {}, None)
+
+    monkeypatch.setattr(ef, "_http_get", _http_get)
+    monkeypatch.setattr(ef, "get_cik", lambda t: "0001103838")
+    monkeypatch.setattr(ef, "fetch_submissions", lambda cik: {})
+    return state
+
+
+def test_404_is_negative_cached_and_not_re_requested(http):
+    clock = _Clock()
+    first, src1 = live.load_companyfacts("IBN", now_fn=clock)
+    clock.t += 3600 * 24
+    second, src2 = live.load_companyfacts("IBN", now_fn=clock)
+    assert first is None and second is None
+    assert src1 == src2 == "unavailable: no XBRL companyfacts (404)"
+    assert http["calls"] == 1
+    # Values stay NaN, never a placeholder.
+    out = live.live_sneqr_quality_inputs(["IBN"], AS_OF, now_fn=clock)
+    assert math.isnan(out["IBN"]["accrual_ratio"]) and math.isnan(out["IBN"]["gross_profitability"])
+    assert http["calls"] == 1
+
+
+def test_404_negative_entry_never_serves_as_facts(http):
+    live.load_companyfacts("IBN", now_fn=_Clock())
+    path = live._cache_path("IBN")
+    assert json.loads(path.read_text())["not_found"] is True
+    assert live._read_cache(path, _Clock()()) is None
+
+
+def test_503_is_retried_every_call_and_nothing_cached(http):
+    http["mode"] = 503
+    clock = _Clock()
+    for _ in range(3):
+        facts, src = live.load_companyfacts("IBN", now_fn=clock)
+        assert facts is None and src == "unavailable: EDGAR companyfacts fetch failed"
+    assert http["calls"] == 3
+    assert not live._cache_path("IBN").exists()
+
+
+def test_negative_entry_older_than_30_days_refetches(http):
+    clock = _Clock()
+    live.load_companyfacts("IBN", now_fn=clock)
+    assert http["calls"] == 1
+    clock.t += live.NOT_FOUND_TTL_SECONDS - 1
+    live.load_companyfacts("IBN", now_fn=clock)
+    assert http["calls"] == 1  # still honored
+    clock.t += 2
+    http["mode"] = "ok"
+    facts, src = live.load_companyfacts("IBN", now_fn=clock)
+    assert src == "edgar" and facts is not None
+    assert http["calls"] == 2
+    assert "not_found" not in json.loads(live._cache_path("IBN").read_text())

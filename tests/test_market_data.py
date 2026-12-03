@@ -2209,21 +2209,21 @@ class TestFMPProviderGetQuotesBatch:
         assert set(second) == {"AAPL"}
         assert len(batch_calls) == 1  # latched: the refused endpoint is not re-asked
 
-    def test_per_symbol_fallback_stops_at_its_time_budget(self, monkeypatch):
-        """Serial /quote calls must not block for N x the request interval:
-        past the budget the rest are left absent for the next provider."""
+    def test_per_symbol_fallback_has_no_wall_clock_budget(self, monkeypatch):
+        """One serial FMP pass covers every symbol: there is no time budget
+        that would leave a tail for a second /quote pass."""
         from data import fmp_client
         from data.market_data import FMPProvider
 
         provider = FMPProvider(api_key="test-key-abc123")
-        monkeypatch.setattr(FMPProvider, "_ONE_BY_ONE_BUDGET_SECONDS", 1.0)
+        assert not hasattr(FMPProvider, "_ONE_BY_ONE_BUDGET_SECONDS")
         clock = {"t": 0.0}
         monkeypatch.setattr("data.market_data.time.monotonic", lambda: clock["t"])
         calls = []
 
         def _single(self, symbol):
             calls.append(symbol)
-            clock["t"] += 0.4  # each /quote costs 0.4 s of wall clock
+            clock["t"] += 60.0  # each /quote costs a minute of wall clock
             return _make_fake_quote(symbol.upper(), "fmp")
 
         monkeypatch.setattr(FMPProvider, "get_latest_quote", _single)
@@ -2233,8 +2233,8 @@ class TestFMPProviderGetQuotesBatch:
         finally:
             fmp_client.reset_fmp_rate_limiter()
 
-        assert calls == ["A", "B", "C"]  # 0.0, 0.4, 0.8 started; 1.2 >= budget
-        assert set(out) == {"A", "B", "C"}
+        assert calls == ["A", "B", "C", "D", "E"]
+        assert set(out) == {"A", "B", "C", "D", "E"}
 
 
 class TestCompositeProviderGetQuotesBatch:
@@ -2461,6 +2461,44 @@ class TestCompositeProviderGetQuotesBatch:
         with self._patched():
             cp = CompositeProvider()
         assert cp.get_quotes_batch([]) == {}
+
+    def test_batch_quote_out_of_plan_hits_fmp_quote_once_per_symbol(self, monkeypatch, caplog):
+        """With /batch-quote out of plan, FMP /quote is called exactly once per
+        symbol (no second pass for budget leftovers) and yfinance is never
+        asked when FMP answered every symbol."""
+        from data import fmp_client
+        from data.market_data import CompositeProvider, FMPProvider, YFinanceProvider
+
+        patched = self._patched(
+            MARKET_DATA_PROVIDER="fmp", FMP_API_KEY="test-key", FMP_QUOTES_ENABLED=True,
+        )
+        with patched:
+            cp = CompositeProvider()
+        symbols = [f"S{i}" for i in range(8)]
+        calls = []
+        clock = {"t": 0.0}
+        monkeypatch.setattr("data.market_data.time.monotonic", lambda: clock["t"])
+
+        def _single(self, symbol):
+            calls.append(symbol.upper())
+            clock["t"] += 10.0  # slow serial /quote: a wall-clock budget would split the pass
+            return _make_fake_quote(symbol.upper(), "fmp")
+
+        monkeypatch.setattr(FMPProvider, "get_latest_quote", _single)
+        fmp_client._mark_endpoint_dead("batch-quote", "HTTP 402")
+        try:
+            with patched, patch.object(
+                YFinanceProvider, "get_latest_quote",
+                side_effect=AssertionError("yfinance must not be asked when FMP answered"),
+            ):
+                result = cp.get_quotes_batch(symbols)
+        finally:
+            fmp_client.reset_fmp_rate_limiter()
+
+        assert sorted(calls) == sorted(symbols)  # exactly one /quote per symbol
+        assert set(result) == set(symbols)
+        # one pass, no "left for the next provider" budget split
+        assert not [r for r in caplog.records if "budget" in r.getMessage()]
 
 
 # ---------------------------------------------------------------------------

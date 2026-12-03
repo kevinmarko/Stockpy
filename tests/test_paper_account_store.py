@@ -1711,3 +1711,28 @@ class TestSplitFullCheckRecords:
         with st.engine.begin() as c:
             c.execute(text("DROP TABLE paper_corporate_action_full_checks"))
         assert st.split_full_checks(["X"]) == {}
+
+
+def test_unpriced_marks_warning_logs_once_per_symbol_set(store, monkeypatch, caplog):
+    """get_account() and get_open_positions() both resolve prices; the
+    'no live mark' warning is logged once per (ET date, symbol set), repeats
+    at DEBUG. Valuation is unchanged: cost basis + the unpriced flag."""
+    import logging
+
+    monkeypatch.setattr("data.paper_account_store._UNPRICED_WARNED", set(), raising=False)
+    with patch("data.paper_account_store._fetch_stock_prices", return_value={}):
+        store.apply_fill("unpriced_buy_1", "ZZZ", "buy", 10.0, 50.0, 0.0)
+        caplog.clear()
+        caplog.set_level(logging.DEBUG, logger="data.paper_account_store")
+        positions = store._detach_positions(store.get_open_positions())
+        first = store._resolve_position_prices(positions)
+        second = store._resolve_position_prices(positions)
+
+    marks = [r for r in caplog.records if "no live mark" in r.getMessage()]
+    warnings = [r for r in marks if r.levelno == logging.WARNING]
+    assert len(warnings) == 1
+    assert "ZZZ" in warnings[0].getMessage()
+    assert any(r.levelno == logging.DEBUG for r in marks)
+    # valuation unchanged: cost basis, flagged unpriced, never a stale price
+    assert first["ZZZ"] == 50.0 and second["ZZZ"] == 50.0
+    assert first.unpriced == ("ZZZ",) and second.unpriced == ("ZZZ",)

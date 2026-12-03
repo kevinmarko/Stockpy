@@ -11,6 +11,7 @@
 import json
 import logging
 import math
+import threading
 import numpy as np
 import pandas as pd
 from datetime import datetime, timedelta
@@ -49,6 +50,12 @@ _DAILY_MIN_SPACING = pd.Timedelta(hours=20)
 # (>= 1.5x for any real split), a later dividend by ~1%. 2% keeps recent
 # dividend drift measurable and rejects every split.
 _ENTRY_BAR_TOLERANCE = 0.02
+
+# "Entry price not measurable" is re-evaluated every cycle for the same closed
+# trade; it warns once per process per (symbol, entry stamp, price, reason) and
+# repeats go to DEBUG. Registered in tests/_process_global_caches.py.
+_ENTRY_UNMEASURABLE_WARNED: set = set()
+_ENTRY_UNMEASURABLE_LOCK = threading.Lock()
 
 # Try importing QuantFAA library for Brinson-Fachler attribution
 try:
@@ -146,9 +153,20 @@ class EvaluationEngine:
             if not isinstance(hourly_df.index, pd.DatetimeIndex):
                 hourly_df = hourly_df.copy()
                 hourly_df.index = pd.to_datetime(hourly_df.index)
+            # Naive hourly stamps are exchange-local (America/New_York) wall
+            # time: both providers return them that way (FMP's chart dates;
+            # yfinance after tz_localize(None)). The hold is sliced on naive
+            # UTC, so localize to ET and convert (a repeated DST hour is
+            # dropped, a nonexistent one never occurs on exchange bars).
+            hourly_df = hourly_df.copy()
             if hourly_df.index.tz is not None:
-                hourly_df = hourly_df.copy()
-                hourly_df.index = hourly_df.index.tz_convert(None)
+                hourly_df.index = hourly_df.index.tz_convert("UTC").tz_localize(None)
+            else:
+                et_idx = hourly_df.index.tz_localize(
+                    "America/New_York", ambiguous="NaT", nonexistent="NaT"
+                )
+                hourly_df = hourly_df[~et_idx.isna()]
+                hourly_df.index = et_idx[~et_idx.isna()].tz_convert("UTC").tz_localize(None)
 
             if not _hwb.frame_covers_hold(hourly_df.index, entry_ts, exit_ts, now):
                 # A frame that does not span the hold (it starts after the
@@ -540,9 +558,16 @@ class EvaluationEngine:
                 trade_entry_price, hold_period, None if bars_used == "intraday" else entry_date
             )
             if _why is not None:
-                telemetry.warning(
-                    f"Entry price {trade_entry_price} not measurable against these bars "
-                    f"({_why}; adjusted bars vs raw fill, e.g. a later split): MFE/MAE left NaN."
+                _sym = str(symbol).upper() if symbol else "<unknown symbol>"
+                _key = (_sym, str(entry_ts), str(trade_entry_price), _why)
+                with _ENTRY_UNMEASURABLE_LOCK:
+                    _repeat = _key in _ENTRY_UNMEASURABLE_WARNED
+                    _ENTRY_UNMEASURABLE_WARNED.add(_key)
+                (telemetry.debug if _repeat else telemetry.warning)(
+                    f"{_sym}: entry price {trade_entry_price} (entry {entry_ts}) not measurable "
+                    f"against these bars ({_why}; adjusted bars vs raw fill, e.g. a later "
+                    f"split): MFE/MAE left NaN."
+                    + (" (repeat)" if _repeat else "")
                 )
                 return {"MFE": np.nan, "MAE": np.nan, "Edge Ratio": np.nan, "Return Std Dev": np.nan}
 

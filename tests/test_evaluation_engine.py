@@ -1801,7 +1801,11 @@ class TestMaybeFetchIntradayHoldPeriod:
             symbol, provider, self.ENTRY, self.EXIT)
 
     def _hourly(self, tz=None):
-        idx = pd.date_range("2026-03-02 14:00", periods=7, freq="1h", tz=tz)
+        """Naive (``tz=None``): America/New_York wall-clock stamps, as both
+        providers return them, for the same instants as 14:00.. UTC."""
+        idx = pd.date_range("2026-03-02 14:00", periods=7, freq="1h", tz="UTC")
+        if tz is None:
+            idx = idx.tz_convert("America/New_York").tz_localize(None)
         return pd.DataFrame({"High": 101.0, "Low": 99.0, "Close": 100.0}, index=idx)
 
     def test_missing_symbol_or_provider(self):

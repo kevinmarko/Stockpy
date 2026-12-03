@@ -40,6 +40,7 @@ from dto_models import FundamentalDataDTO, MacroEconomicDTO, MarketBarDTO
 from sizing.kelly import (
     aggregate_kelly_lower_bound,
     cached_closed_trades,
+    cached_cycle_value,
     estimate_win_rate_and_payoff,
     MIN_TRADES_REQUIRED,
     post_cutover_scale_in,
@@ -1794,15 +1795,22 @@ def evaluate(
         # by _compute_kelly_sizing; pre-computing here so _build_rationale is I/O-free.
         try:
             _ts_v = resolved_store
-            _cdf = cached_closed_trades(_ts_v)  # one read per cycle store
-            # The same sample production Kelly sizes from: model trades only,
-            # entered on or after KELLY_SAMPLE_START_DATE.
-            from execution.model_trade_policy import filter_model_trades
-            _cdf = filter_model_trades(
-                _cdf, strategy_col="strategy",
-                since=str(settings.KELLY_SAMPLE_START_DATE or "").strip() or None,
+            _since_v = str(settings.KELLY_SAMPLE_START_DATE or "").strip() or None
+
+            def _verbose_estimate() -> tuple:
+                _cdf = cached_closed_trades(_ts_v)  # one read per cycle store
+                # The same sample production Kelly sizes from: model trades only,
+                # entered on or after KELLY_SAMPLE_START_DATE.
+                from execution.model_trade_policy import filter_model_trades
+                _cdf = filter_model_trades(
+                    _cdf, strategy_col="strategy", since=_since_v,
+                )
+                return estimate_win_rate_and_payoff(_cdf, lookback_trades=100)
+
+            # Identical for every symbol in a cycle: computed once per sizing cycle.
+            _vp, _vb, _vn = cached_cycle_value(
+                _ts_v, ("verbose_win_rate", _since_v, 100), _verbose_estimate,
             )
-            _vp, _vb, _vn = estimate_win_rate_and_payoff(_cdf, lookback_trades=100)
             if not (math.isnan(_vp) or math.isnan(_vb)):
                 _verbose_win_rate = (_vp, _vb, _vn)
         except Exception:

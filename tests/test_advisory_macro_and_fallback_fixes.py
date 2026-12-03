@@ -505,3 +505,59 @@ def test_metrics_signals_endpoint_fails_closed_and_builds_macro_once(monkeypatch
     assert out1["action"] == "HOLD" and out2["action"] == "HOLD"
     assert seen["macro"] is no_fred
     assert b.call_count == 1
+
+
+# ── Verbose-rationale win-rate estimate: once per sizing cycle ───────────────
+
+class _TradesStore:
+    """Closed-trades store with a fixed 35-trade sample (stable-estimate band)."""
+
+    def __init__(self) -> None:
+        self.reads = 0
+
+    def closed_trades_df(self) -> pd.DataFrame:
+        self.reads += 1
+        n = 35
+        return pd.DataFrame({
+            "entry_price": [100.0] * n,
+            "exit_price": [102.0 if i % 2 else 99.0 for i in range(n)],
+            "side": ["long"] * n,
+            "exit_ts": pd.date_range("2026-01-01", periods=n),
+            "strategy": ["main_pipeline"] * n,
+        })
+
+
+@pytest.mark.real_advisory_macro_resolver
+def test_verbose_win_rate_estimate_runs_once_per_cycle_and_rationale_unchanged(monkeypatch):
+    import engine.advisory as adv
+    from settings import settings
+    from sizing.kelly import estimate_win_rate_and_payoff as real_estimate, sizing_cycle_cache
+
+    monkeypatch.setattr(settings, "RATIONALE_VERBOSITY", "verbose", raising=False)
+    monkeypatch.setattr(settings, "KELLY_SAMPLE_START_DATE", "", raising=False)
+    calls = []
+
+    def counting(*a, **k):
+        calls.append(1)
+        return real_estimate(*a, **k)
+
+    monkeypatch.setattr(adv, "estimate_win_rate_and_payoff", counting)
+    macro = _healthy_macro()
+
+    # Outside a cycle: every symbol computes (unchanged behaviour).
+    baseline = [
+        _run(signal="HOLD", score=50, macro_dto=macro, store=_TradesStore(), symbol=s).rationale
+        for s in ("AAA", "BBB", "CCC")
+    ]
+    assert len(calls) == 3
+
+    calls.clear()
+    store = _TradesStore()
+    with sizing_cycle_cache():
+        in_cycle = [
+            _run(signal="HOLD", score=50, macro_dto=macro, store=store, symbol=s).rationale
+            for s in ("AAA", "BBB", "CCC")
+        ]
+    assert len(calls) == 1
+    assert store.reads == 1
+    assert in_cycle == baseline

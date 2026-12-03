@@ -78,7 +78,7 @@ GROSS_PROFIT = [
 
 def _run(facts):
     with mock.patch("data.edgar_fundamentals.get_cik", return_value="0000000001"), \
-            mock.patch("data.edgar_fundamentals.fetch_companyfacts", return_value=facts):
+            mock.patch("data.edgar_fundamentals.fetch_companyfacts_status", return_value=(facts, False)):
         return sq.fetch_sneqr_quality_facts("TEST", since="2022-01-01")
 
 

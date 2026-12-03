@@ -60,7 +60,7 @@ import contextlib
 import logging
 import math
 import threading
-from typing import Any, Dict, Iterator, Optional, Tuple, Union
+from typing import Any, Callable, Dict, Iterator, Optional, Tuple, Union
 
 import numpy as np
 import pandas as pd
@@ -182,7 +182,8 @@ def estimate_win_rate_and_payoff(
         return float("nan"), float("nan"), n_trades
 
     if n_trades < MIN_TRADES_FOR_CONFIDENCE:
-        logger.warning(
+        warn_once_per_cycle(
+            logger,
             "estimate_win_rate_and_payoff: only %d closed trades available "
             "(< %d for a stable estimate). Proceeding with caution.",
             n_trades, MIN_TRADES_FOR_CONFIDENCE
@@ -291,6 +292,9 @@ _CYCLE_LOCK = threading.Lock()
 _CYCLE_DEPTH = 0
 _CYCLE_TRADES: Dict[int, Tuple[Any, pd.DataFrame]] = {}
 _CYCLE_WARNED: set = set()
+# Per-cycle memo of values derived from one store's trades (see
+# ``cached_cycle_value``); cleared with the other cycle state.
+_CYCLE_MEMO: Dict[Tuple[int, Any], Tuple[Any, Any]] = {}
 
 
 def warn_once_per_cycle(log: logging.Logger, msg: str, *args: Any) -> None:
@@ -331,6 +335,7 @@ def sizing_cycle_cache() -> Iterator[None]:
             if _CYCLE_DEPTH == 0:
                 _CYCLE_TRADES.clear()
                 _CYCLE_WARNED.clear()
+                _CYCLE_MEMO.clear()
 
 
 def cached_closed_trades(transactions_store) -> pd.DataFrame:
@@ -352,6 +357,26 @@ def cached_closed_trades(transactions_store) -> pd.DataFrame:
                 _CYCLE_TRADES[id(transactions_store)] = (transactions_store, df)
         return df.copy()
     return df
+
+
+def cached_cycle_value(transactions_store, key: Any, compute: Callable[[], Any]) -> Any:
+    """``compute()``, memoized per ``(store, key)`` within a sizing cycle.
+
+    Outside ``sizing_cycle_cache()`` it just calls ``compute()`` every time.
+    A ``compute`` that raises is never cached. The cached value is shared, so
+    it must be immutable (tuples of numbers).
+    """
+    with _CYCLE_LOCK:
+        active = _CYCLE_DEPTH > 0
+        hit = _CYCLE_MEMO.get((id(transactions_store), key)) if active else None
+    if hit is not None and hit[0] is transactions_store:
+        return hit[1]
+    value = compute()
+    if active:
+        with _CYCLE_LOCK:
+            if _CYCLE_DEPTH > 0:
+                _CYCLE_MEMO[(id(transactions_store), key)] = (transactions_store, value)
+    return value
 
 
 def _kelly_sample_since() -> Optional[str]:
