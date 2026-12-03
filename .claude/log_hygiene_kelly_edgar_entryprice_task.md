@@ -8,5 +8,5 @@
 - [x] 5 `_quotes_one_by_one` budget removed, message and docstrings made honest
 - [x] Docs: known-issue write-up and README row
 - [x] Targeted tests green
-- [ ] `local_ci --profile quick` table recorded in the walkthrough
+- [x] `local_ci --profile quick` table recorded in the walkthrough
 - [x] Branch pushed (no PR opened, nothing merged)

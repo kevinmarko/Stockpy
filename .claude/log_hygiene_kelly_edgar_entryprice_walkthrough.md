@@ -38,3 +38,17 @@ Passed on origin/main by design (regression guards of behavior that must not cha
 Targeted run (kelly, advisory, edgar, sneqr, evaluation_engine, hold-window, advisory_inputs,
 market_data, paper_account_store, process-global-cache isolation and neighbours): 1506 passed.
 `local_ci --profile quick`: table below.
+
+```
+tested: HEAD 974c14f035c0 (tree 8be88bb4757c), clean worktree
+lint              PASS         0.4s
+webapp-typecheck  PASS        19.6s
+webapp-test       PASS       256.4s
+webapp-build      PASS        38.1s
+bandit            PASS        17.7s
+ml-audit          PASS         8.9s
+ml-lookahead      PASS       229.4s
+== all selected steps passed   (exit 0)
+```
+
+The follow-up commit after that sha touches only this file and the task tracker.
