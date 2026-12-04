@@ -122,7 +122,9 @@ class _InFlightPrices:
 
     An entry lives only while its fetch runs and no result is kept after it,
     so freshness is exactly the quote cache's. A caller that joins waits at
-    most ``_IN_FLIGHT_WAIT_SECONDS``; if the first fetch is slower than that,
+    most :func:`_in_flight_wait_seconds` (30 s plus 0.5 s per symbol, capped at
+    180 s, since a batch is one serial /quote per symbol on this plan); if the
+    first fetch is slower than that,
     raised, or priced nothing (``_fetch_latest_prices`` turns a provider
     failure into ``{}``), the caller fetches on its own, as it did before
     calls were shared.
@@ -140,7 +142,7 @@ class _InFlightPrices:
                 call = _InFlightCall()
                 self._calls[key] = call
         if not leader:
-            if call.done.wait(_IN_FLIGHT_WAIT_SECONDS) and call.result:
+            if call.done.wait(_in_flight_wait_seconds(len(key))) and call.result:
                 return dict(call.result)
             return fetch()
         try:
@@ -153,9 +155,26 @@ class _InFlightPrices:
 
 
 # The wait is a bound, not a guess at fetch time: past it the joiner just pays
-# for its own fetch, as it did before calls were shared.
+# for its own fetch, as it did before calls were shared. It scales with the
+# symbol count because this FMP plan has no /batch-quote: a batch is one serial
+# /quote per symbol through the shared throttle (FMPProvider._quotes_one_by_one),
+# measured at ~0.42 s each on 2026-12-04 (92 positions took ~39 s). With a flat
+# 30 s wait the joiner gave up mid-fetch, before the quote cache was filled, and
+# re-quoted every symbol: the Pilots API priced 92 positions twice at 11:03 ET.
 _IN_FLIGHT_WAIT_SECONDS = 30.0
+_IN_FLIGHT_WAIT_PER_SYMBOL_SECONDS = 0.5
+_IN_FLIGHT_WAIT_CAP_SECONDS = 180.0
 _IN_FLIGHT = _InFlightPrices()
+
+
+def _in_flight_wait_seconds(n_symbols: int) -> float:
+    """How long a joiner waits for the leader's fetch of ``n_symbols``: the
+    base wait plus a per-symbol allowance for serial /quote issuance, capped so
+    a stuck leader never holds a caller for more than three minutes."""
+    return min(
+        _IN_FLIGHT_WAIT_CAP_SECONDS,
+        _IN_FLIGHT_WAIT_SECONDS + _IN_FLIGHT_WAIT_PER_SYMBOL_SECONDS * max(0, int(n_symbols)),
+    )
 
 
 def _fetch_latest_prices(clean_symbols: List[str]) -> Dict[str, float]:
