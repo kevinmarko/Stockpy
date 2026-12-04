@@ -329,3 +329,74 @@ def test_quote_pass_of_one_symbol_runs_on_the_calling_thread(monkeypatch):
     out = provider._quotes_one_by_one(["ONE"])
     assert set(out) == {"ONE"} and seen == [threading.current_thread().name]
     assert provider._quotes_one_by_one([]) == {}
+
+
+# ---------------------------------------------------------------------------
+# Batch review 23: overlapping batches reuse each other's quotes (br008) and a
+# pool that cannot start still prices every symbol (br007)
+# ---------------------------------------------------------------------------
+
+def test_br23_a_batch_reuses_quotes_an_overlapping_batch_already_fetched(monkeypatch):
+    """Batch B starts while batch A is mid-pass and asks for symbols A already
+    finished: B serves them from the composite cache instead of re-asking FMP
+    (main asked again, because A filled the cache only when it returned)."""
+    lock = threading.Lock()
+    per_symbol: dict = {}
+    second: dict = {}
+
+    def _quote(symbol):
+        sym = str(symbol).upper()
+        with lock:
+            per_symbol[sym] = per_symbol.get(sym, 0) + 1
+        if sym == "S4" and not second:
+            t = threading.Thread(target=lambda: second.update(cp.get_quotes_batch(["S1", "S2", "X"])))
+            t.start()
+            t.join(10)
+        return [{"symbol": sym, "price": 10.0, "timestamp": _TS}]
+
+    monkeypatch.setattr(fmp_client, "quote", _quote)
+    monkeypatch.setattr(fmp_client, "is_endpoint_out_of_plan", lambda endpoint: endpoint == "batch-quote")
+    monkeypatch.setattr(md, "_QUOTE_PASS_WORKERS", 1)   # deterministic order: S1, S2, S3, S4
+    with patch.multiple("settings.settings", **_FMP_COMPOSITE):
+        cp = md.CompositeProvider()
+        first = cp.get_quotes_batch(["S1", "S2", "S3", "S4"])
+    assert set(first) == {"S1", "S2", "S3", "S4"} and set(second) == {"S1", "S2", "X"}
+    assert per_symbol == {"S1": 1, "S2": 1, "S3": 1, "S4": 1, "X": 1}   # main: S1 and S2 twice
+    assert second["S1"] is first["S1"]
+
+
+def test_br23_pool_that_cannot_start_prices_serially(monkeypatch):
+    import concurrent.futures as cf
+
+    class _NoThreads:
+        def __init__(self, *a, **k):
+            raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(cf, "ThreadPoolExecutor", _NoThreads)
+    monkeypatch.setattr(fmp_client, "quote",
+                        lambda s: [{"symbol": str(s).upper(), "price": 10.0, "timestamp": _TS}])
+    provider = md.FMPProvider(api_key="k")
+    out = provider._quotes_one_by_one(["A1", "A2", "A3"])   # main: RuntimeError escapes
+    assert set(out) == {"A1", "A2", "A3"}
+
+
+def test_br23_quote_cache_is_safe_under_concurrent_put_and_get():
+    cache = md._QuoteCache(ttl_seconds=30)
+    errors: list = []
+
+    def _work(i):
+        try:
+            for j in range(500):
+                q = md.Quote(symbol=f"S{j % 20}", price=1.0 + i, bid=float("nan"), ask=float("nan"),
+                             timestamp=None, is_stale=True, source="fmp")
+                cache.put(q)
+                cache.get(f"S{(j + 7) % 20}")
+        except Exception as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    threads = [threading.Thread(target=_work, args=(i,)) for i in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(10)
+    assert errors == [] and all(cache.get(f"S{k}") is not None for k in range(20))

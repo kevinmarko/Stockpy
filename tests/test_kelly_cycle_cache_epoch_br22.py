@@ -243,3 +243,48 @@ def test_strategy_engine_read_failure_still_logged_and_not_memoized(caplog):
     assert "failed to read transactions store: db locked" in caplog.text
     assert not first[1].startswith("aggregate_kelly_5th_pct")
     assert second[1].startswith("aggregate_kelly_5th_pct(n=40,")
+
+
+# ---------------------------------------------------------------------------
+# Batch review 23 br001/br002: a scope leaked on ANOTHER thread must not keep the
+# last cycle's data readable after that cycle ends.
+# ---------------------------------------------------------------------------
+
+def test_br23_ended_cycle_data_is_not_served_outside_any_scope_under_a_leak():
+    store = _Store(pd.DataFrame({"x": [1]}))
+    with _LeakedScope():
+        with sizing_cycle_cache():
+            assert cached_closed_trades(store)["x"].tolist() == [1]
+            assert cached_cycle_value(store, "k", lambda: ("cycle",)) == ("cycle",)
+        # The cycle ended; a caller outside any scope (an MCP recommendation)
+        # must read the store, not the ended cycle's frame or memo.
+        store.df = pd.DataFrame({"x": [100]})
+        assert cached_closed_trades(store)["x"].tolist() == [100]
+        assert cached_cycle_value(store, "k", lambda: ("fresh",)) == ("fresh",)
+        assert kelly._CYCLE_TRADES == {} and kelly._CYCLE_MEMO == {}
+    assert kelly._CYCLE_DEPTH == 0 and kelly._CYCLE_OPEN == {} and kelly._CYCLE_OWNER is None
+
+
+def test_br23_warn_once_set_resets_when_a_new_scope_starts_under_a_leak(caplog):
+    import logging
+
+    log = logging.getLogger("test.br23.warn")
+    with _LeakedScope(body=lambda: kelly.warn_once_per_cycle(log, "same %s", "msg")):
+        caplog.clear()  # drop the leaked scope's own (first) warning
+        with caplog.at_level(logging.WARNING, logger="test.br23.warn"):
+            with sizing_cycle_cache():
+                kelly.warn_once_per_cycle(log, "same %s", "msg")
+    warned = [r for r in caplog.records if r.levelno == logging.WARNING and r.getMessage() == "same msg"]
+    assert len(warned) == 1     # main: 0, suppressed as a repeat of the leaked scope's
+
+
+def test_br23_nested_scope_still_caches_while_a_leak_exists():
+    store = _Store(pd.DataFrame({"x": [1]}))
+    with _LeakedScope():
+        with sizing_cycle_cache():
+            cached_closed_trades(store)
+            with sizing_cycle_cache():
+                cached_closed_trades(store)
+            cached_closed_trades(store)
+            cached_closed_trades(store)
+    assert store.reads <= 3

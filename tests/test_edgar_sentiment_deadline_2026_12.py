@@ -154,7 +154,7 @@ class TestEdgarSourceDeadline:
         with sec.patched():
             assert src.fetch("AAA", SINCE) == []
         assert disk.get_submissions(CIKS["AAA"], lambda _c: None, 3600.0) is None
-        assert src.cycle_stats() == {"hits": 0, "misses": 1, "downloads": 0, "skipped": 1}
+        assert src.cycle_stats() == {"hits": 0, "misses": 1, "downloads": 0, "skipped": 1, "errors": 0}
 
     def test_download_before_deadline_still_happens(self, env):
         sec = _Sec(env)
@@ -175,17 +175,22 @@ class TestEdgarShareOfBudget:
         order = SYMBOLS + ["HIT"]
         with sec.patched():
             results = {s: comp.fetch_all(s, SINCE) for s in order}
-        # 20 s per download, cut-off at 50 s of a 100 s budget: AAA, BBB, CCC download.
-        assert sec.downloads == 3
+        # 20 s per throttle wait, cut-off at 50 s of a 100 s budget: AAA and BBB
+        # download. CCC passes the check at 40 s but its wait ends at 60 s, past
+        # the cut, so the re-check after the wait skips it (batch review 23
+        # br004; it downloaded late before).
+        assert sec.downloads == 2
         # fmp_news ran for EVERY symbol, including those after the cut.
         assert fmp.symbols == order
         for s in order:
             assert any(d.source_name == "fmp_news" for d in results[s])
         # Cold symbols after the cut: no EDGAR docs; the cache hit still got them.
-        assert not any(d.source_name == "edgar" for d in results["DDD"] + results["EEE"])
+        assert not any(
+            d.source_name == "edgar" for d in results["CCC"] + results["DDD"] + results["EEE"]
+        )
         assert any(d.source_name == "edgar" for d in results["HIT"])
         st = comp._sources["edgar"].cycle_stats()
-        assert st == {"hits": 1, "misses": 5, "downloads": 3, "skipped": 2}
+        assert st == {"hits": 1, "misses": 5, "downloads": 2, "skipped": 3, "errors": 0}
 
     def test_share_one_lets_edgar_use_the_whole_budget(self, env, monkeypatch):
         monkeypatch.setattr(settings, "SENTIMENT_EDGAR_DOWNLOAD_BUDGET_SHARE", 1.0)
@@ -194,9 +199,10 @@ class TestEdgarShareOfBudget:
         with sec.patched():
             for s in SYMBOLS:
                 comp.fetch_all(s, SINCE)
-        # cycle deadline at +100 s: AAA..EEE would take 20 s each = 5 downloads,
-        # but the composite deadline stops the 6th (none left); all 5 run.
-        assert sec.downloads == 5
+        # cycle deadline at +100 s, 20 s per throttle wait: AAA..DDD download;
+        # EEE's wait ends AT the deadline, so the re-check after it (br004)
+        # skips the download instead of starting it late.
+        assert sec.downloads == 4
 
     def test_share_setting_is_validated(self):
         from pydantic import ValidationError
@@ -223,9 +229,9 @@ class TestCycleSummary:
         lines = [r.getMessage() for r in caplog.records if "cycle summary" in r.getMessage()]
         assert len(lines) == 1
         line = lines[0]
-        assert "fmp_news=6 symbols/6 docs" in line
-        assert "edgar=6 symbols/4 docs" in line
-        assert "hits=1 misses=5 downloaded=3 skipped=2" in line
+        assert "fmp_news=6 symbols attempted/6 docs" in line
+        assert "edgar=6 symbols attempted/3 docs" in line
+        assert "hits=1 misses=5 downloaded=2 skipped=3 (deadline/share) errors=0" in line
         assert "symbols skipped by deadline=1" in line
         assert "elapsed=" in line
 
@@ -251,7 +257,8 @@ class TestEdgarFailuresNeverAbort:
         assert any(d.source_name == "fmp_news" for d in results["AAA"])
         assert not any(d.source_name == "edgar" for d in results["AAA"])
         assert any(d.source_name == "edgar" for d in results["BBB"])
-        # The failed download is a miss that was neither downloaded nor skipped.
+        # The failed download is counted as an error (br005), so
+        # misses = downloads + skipped + errors.
         assert comp._sources["edgar"].cycle_stats() == {
-            "hits": 0, "misses": 3, "downloads": 2, "skipped": 0,
+            "hits": 0, "misses": 3, "downloads": 2, "skipped": 0, "errors": 1,
         }
