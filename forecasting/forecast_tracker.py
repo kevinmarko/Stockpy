@@ -829,15 +829,18 @@ def _latest_row_per_day(df: "pd.DataFrame") -> "pd.DataFrame":
 # once-per-frame versions. Every result is bit-identical to the per-symbol
 # code (pinned by ``tests/test_forecast_tracker_prefetch_speed_2026_12.py``,
 # which keeps the old implementations as its oracle); whatever a helper cannot
-# prove identical (non-ISO day text, unexpected dtypes, degenerate ratios) it
-# declines with ``None``/``_FastPathUnavailable`` and the caller runs the
-# per-symbol code unchanged.
+# prove identical it declines with ``None``/``_FastPathUnavailable`` and the
+# caller runs the per-symbol code unchanged. A decline that is about ONE
+# symbol's rows (a degenerate price ratio) sends only that symbol to the
+# per-symbol code (batch review 22, br007); one that is about the frame's
+# shape (non-ISO day text, unexpected dtypes) still sends the whole frame.
 
 _ISO_DAY_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
 
 
 class _FastPathUnavailable(Exception):
-    """The vectorised path cannot reproduce the per-symbol result exactly."""
+    """The vectorised path cannot reproduce the per-symbol result exactly
+    (for the rows it was handed: one symbol's, in the gate's bulk path)."""
 
 
 class _DayCalendar:
@@ -966,6 +969,40 @@ def _skill_stats_from_columns(
     return out
 
 
+_GATE_ROW_COLUMNS = ["id", "symbol", "model_name", "horizon_days", "forecast_ts",
+                     "forecast_day", "forecast_price", "actual_price"]
+
+
+def _naive_gate_one_symbol(
+    srows: list, horizons: Sequence[int], since_by_h: Mapping[int, "pd.Timestamp"],
+    cutoff: "pd.Timestamp", min_price: float, blank,
+) -> Dict[str, object]:
+    """``naive_gate_stats_many``'s body for ONE symbol's ledger rows, exactly as
+    it ran before the bulk path (#1656): its own frame, its own collapse, day
+    parse and ``BDay`` cut per horizon, and ``compute_skill_vs_naive`` per
+    horizon. This is the reference the bulk path must reproduce bit for bit,
+    and what it falls back to for a symbol whose rows it cannot prove
+    identical (a degenerate price ratio) and, for the whole frame, when the
+    frame's shape is unusual. May raise (``math.log(0.0)`` on an underflowing
+    ratio does): the caller turns that into the error shape. ``srows`` must be
+    in ledger-read order (the collapse breaks ties on ``(_ts, id)``)."""
+    result = blank(None)
+    df = _latest_row_per_day(pd.DataFrame(srows, columns=_GATE_ROW_COLUMNS))
+    by_h = result["by_horizon"]
+    for h in horizons:
+        sub = df[(df["horizon_days"] == h) & (df["_ts"] >= since_by_h[h])]
+        if sub.empty:
+            continue
+        due = pd.to_datetime(sub["day"], errors="coerce") + pd.offsets.BDay(h)
+        sub = sub[due < cutoff]
+        if sub.empty:
+            continue
+        by_h[h] = compute_skill_vs_naive(
+            _pairs_with_naive(sub, with_day=True), min_price=min_price, horizon_days=h,
+        )
+    return result
+
+
 def _naive_gate_bulk(
     rows: list, syms: Sequence[str], horizons: Sequence[int],
     since_by_h: Mapping[int, "pd.Timestamp"], cutoff: "pd.Timestamp", min_price: float,
@@ -975,12 +1012,14 @@ def _naive_gate_bulk(
     one-row-per-day collapse, the day parse, the ``BDay`` maturity cut and the
     naive pairing run once for every symbol (rows of different symbols never
     interact: every key and join includes the symbol). Same per-symbol result;
-    a symbol whose own scoring raises gets the error shape. ``None`` when the
-    frame is not the plain shape this reproduces exactly -- the caller then
-    runs the per-symbol loop unchanged."""
-    cols = ["id", "symbol", "model_name", "horizon_days", "forecast_ts",
-            "forecast_day", "forecast_price", "actual_price"]
-    df0 = pd.DataFrame(rows, columns=cols)
+    a symbol whose own scoring raises gets the error shape. A symbol whose
+    rows hold a degenerate price ratio (``_FastPathUnavailable``) is rescued
+    on its own: its result comes from :func:`_naive_gate_one_symbol`, the code
+    the bulk path replaces, and every other symbol keeps its bulk result
+    (batch review 22, br007: one bad row used to send all ~260 symbols down
+    the per-symbol path). ``None`` when the FRAME is not the plain shape this
+    reproduces exactly -- the caller then runs the per-symbol loop unchanged."""
+    df0 = pd.DataFrame(rows, columns=_GATE_ROW_COLUMNS)
     have = set(df0["symbol"].unique()) if len(df0) else set()
     out: Dict[str, Dict[str, object]] = {}
     for s_ in syms:
@@ -1005,6 +1044,7 @@ def _naive_gate_bulk(
     f_col = df["forecast_price"].to_numpy()
     a_col = df["actual_price"].to_numpy()
     wanted = set(syms)
+    rescue: Dict[str, None] = {}  # symbols handed to the per-symbol code, in the order they tripped
     for h in horizons:
         in_h = (hz == h) & (ts >= since_by_h[h]).to_numpy() & (cal.due_ns(h)[codes] < cutoff_ns)
         if not in_h.any():
@@ -1039,7 +1079,7 @@ def _naive_gate_bulk(
         mc = merged["_code"].to_numpy()
         for a, b in zip(starts, ends, strict=True):
             s_ = sym_uniq[int(sorted_codes[a])]
-            if s_ not in wanted or out[s_]["reason"] == "error":
+            if s_ not in wanted or s_ in rescue or out[s_]["reason"] == "error":
                 continue
             ix = order[a:b]
             try:
@@ -1047,8 +1087,29 @@ def _naive_gate_bulk(
                     mm[ix], mf[ix], ma[ix], mp0[ix], ma0[ix], mc[ix], cal, min_price, h,
                 )
             except _FastPathUnavailable:
-                return None
+                # This symbol only: skip it from here on (horizons already
+                # scored in bulk are replaced below, never kept half-done).
+                rescue[s_] = None
             except Exception as exc:
+                log_failure(s_, exc)
+                out[s_] = blank("error")
+    if rescue:
+        # Only the rescued symbols' original rows, in ledger-read order (the
+        # old per-symbol grouping), one pass over ``rows``.
+        by_sym: Dict[str, list] = {}
+        for r in rows:
+            if r[1] in rescue:
+                by_sym.setdefault(r[1], []).append(r)
+        names = list(rescue)
+        logger.warning(
+            "ForecastTracker.naive_gate_stats_many: %d of %d symbol(s) hold a degenerate price ratio and "
+            "took the per-symbol path (the rest stayed on the bulk path): %s%s",
+            len(names), len(syms), ", ".join(names[:10]), " ..." if len(names) > 10 else "",
+        )
+        for s_ in names:
+            try:
+                out[s_] = _naive_gate_one_symbol(by_sym[s_], horizons, since_by_h, cutoff, min_price, blank)
+            except Exception as exc:  # the old loop's behaviour: this symbol is the error shape
                 log_failure(s_, exc)
                 out[s_] = blank("error")
     return out
@@ -4299,32 +4360,14 @@ class ForecastTracker:
             if s_ in failed:
                 out[s_] = _blank("error")
                 continue
-            result = _blank(None)
             try:
                 srows = by_sym.get(s_)
                 if not srows:
+                    result = _blank(None)
                     result["reason"] = "no completed forecasts in window"
                     out[s_] = result
                     continue
-                df = pd.DataFrame(
-                    srows,
-                    columns=["id", "symbol", "model_name", "horizon_days", "forecast_ts",
-                             "forecast_day", "forecast_price", "actual_price"],
-                )
-                df = _latest_row_per_day(df)
-                by_h = result["by_horizon"]
-                for h in horizons:
-                    sub = df[(df["horizon_days"] == h) & (df["_ts"] >= since_by_h[h])]
-                    if sub.empty:
-                        continue
-                    due = pd.to_datetime(sub["day"], errors="coerce") + pd.offsets.BDay(h)
-                    sub = sub[due < cutoff]
-                    if sub.empty:
-                        continue
-                    by_h[h] = compute_skill_vs_naive(
-                        _pairs_with_naive(sub, with_day=True), min_price=min_price, horizon_days=h,
-                    )
-                out[s_] = result
+                out[s_] = _naive_gate_one_symbol(srows, horizons, since_by_h, cutoff, min_price, _blank)
             except Exception as exc:
                 logger.warning("ForecastTracker.naive_gate_stats(%s) failed: %s", s_, exc)
                 out[s_] = _blank("error")

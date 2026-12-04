@@ -471,3 +471,152 @@ class TestBuildingBlocks:
             ft._skill_stats_from_columns(
                 np.array(["m"], dtype=object), np.array([1e308]), np.array([1e-300]),
                 np.array([5.0]), np.array([5.0]), np.array([0]), cal, 1.0, 10)
+
+
+# ── Per-symbol rescue (batch review 22, br007) ───────────────────────────────
+# One degenerate price ratio on one symbol used to make ``_naive_gate_bulk`` give
+# up for EVERY symbol (~25 s per cycle on the live 260). The bulk path now hands
+# only the offending symbols to the old per-symbol code. The observable for "the
+# old per-symbol path ran for S" is ``_pairs_with_naive``: only that path calls
+# it (the bulk path builds its own columns), and it receives S's own frame, so
+# these assertions mean the same thing before and after the change.
+
+_OVERFLOW = (1e308, 1e-300)    # forecast/actual overflows to inf  -> old code: inf median
+_UNDERFLOW = (1e-300, 1e308)   # forecast/actual underflows to 0.0 -> old code: ValueError -> error shape
+_BASE_DAY = datetime(2026, 4, 1, tzinfo=timezone.utc).date()
+
+
+def _degenerate_rows(rows, sym, horizon, day_offsets, ratio):
+    """``rows`` with the completed ``blend`` rows of ``sym`` at ``horizon`` on the given day offsets
+    (from 2026-04-01) given a price pair whose ratio is not a finite positive float."""
+    fp, ap = ratio
+    wanted = {(_BASE_DAY + timedelta(days=d)).isoformat() for d in day_offsets}
+    out, hit = [], 0
+    for r in rows:
+        if (r[0] == sym and r[1] == "blend" and r[2] == horizon and r[5] is not None
+                and r[12] is None and r[3][:10] in wanted):
+            r = list(r)
+            r[4], r[5], r[14] = fp, ap, ap
+            r = tuple(r)
+            hit += 1
+        out.append(r)
+    assert hit, "fixture must actually inject degenerate rows"
+    return out
+
+
+def _error_shape():
+    return {"by_horizon": {h: {} for h in HORIZONS}, "reason": "error"}
+
+
+@pytest.fixture(scope="module")
+def reference(golden_rows, tmp_path_factory):
+    """The unmutated ledger's result: what every NON-offending symbol must still get."""
+    tracker = _make_tracker(tmp_path_factory.mktemp("ref"), golden_rows)
+    return tracker.naive_gate_stats_many(SYMS, HORIZONS, 365, AS_OF, min_obs=5)
+
+
+class TestPerSymbolFallback:
+    @staticmethod
+    def _run(tmp_path, rows, monkeypatch, *, boom_for=None):
+        """Return ``(new, oracle, slow_symbols)`` for ``rows``; ``slow_symbols`` are the symbols the
+        old per-symbol path ran for."""
+        tracker = _make_tracker(tmp_path, rows)
+        seen = _spy_rows(tracker)
+        called: List[str] = []
+        real = ft._pairs_with_naive
+
+        def spy(sub, *a, **k):
+            syms = sorted(sub["symbol"].unique())
+            called.extend(syms)
+            if boom_for is not None and boom_for in syms:
+                raise RuntimeError("injected failure")
+            return real(sub, *a, **k)
+
+        monkeypatch.setattr(ft, "_pairs_with_naive", spy)
+        new = tracker.naive_gate_stats_many(SYMS, HORIZONS, 365, AS_OF, min_obs=5)
+        monkeypatch.setattr(ft, "_pairs_with_naive", real)
+        cutoff, since_by_h = _gate_oracle_inputs(HORIZONS, 365, 5)
+        old = _old_gate(seen["rows"], seen["failed"], SYMS, HORIZONS, since_by_h, cutoff, 1.0)
+        return new, old, sorted(set(called))
+
+    def test_clean_ledger_runs_no_per_symbol_path(self, tmp_path, golden_rows, monkeypatch):
+        new, old, slow = self._run(tmp_path, golden_rows, monkeypatch)
+        _same(new, old)
+        assert slow == []
+
+    def test_overflow_ratio_rescues_only_that_symbol(self, tmp_path, golden_rows, monkeypatch, reference):
+        rows = _degenerate_rows(golden_rows, "A03", 10, range(100, 110), _OVERFLOW)
+        new, old, slow = self._run(tmp_path, rows, monkeypatch)
+        _same(new, old)
+        assert slow == ["A03"]
+        # The old code scores an overflowing ratio as an inf per-row log error (a loss), not as an
+        # error shape; the median over ~100 pairs barely moves. Not a vacuous case: the injected rows
+        # were scored (more losses than on the clean ledger), not dropped.
+        assert new["A03"]["reason"] is None
+        blend, clean = new["A03"]["by_horizon"][10]["blend"], reference["A03"]["by_horizon"][10]["blend"]
+        assert blend["losses"] > clean["losses"]
+        assert blend["n"] == clean["n"]
+        for s_ in SYMS:
+            if s_ != "A03":
+                assert repr(new[s_]) == repr(reference[s_]), s_
+
+    def test_underflow_ratio_is_the_error_shape_for_all_horizons(self, tmp_path, golden_rows, monkeypatch, reference):
+        rows = _degenerate_rows(golden_rows, "A03", 10, range(100, 110), _UNDERFLOW)
+        new, old, slow = self._run(tmp_path, rows, monkeypatch)
+        _same(new, old)
+        assert slow == ["A03"]
+        # math.log(0.0) raises in the old code: the WHOLE symbol is the error shape, horizons that
+        # scored fine included (the rescue must not keep a partial bulk result)
+        assert new["A03"] == _error_shape()
+        assert reference["A03"]["by_horizon"][30], "the other horizons did score before"
+        for s_ in SYMS:
+            if s_ != "A03":
+                assert repr(new[s_]) == repr(reference[s_]), s_
+
+    def test_two_offenders_rescued_and_nobody_else(self, tmp_path, golden_rows, monkeypatch, reference):
+        rows = _degenerate_rows(golden_rows, "A02", 30, range(90, 100), _OVERFLOW)
+        rows = _degenerate_rows(rows, "A05", 10, range(100, 110), _UNDERFLOW)
+        new, old, slow = self._run(tmp_path, rows, monkeypatch)
+        _same(new, old)
+        assert slow == ["A02", "A05"]
+        assert new["A05"] == _error_shape()
+        for s_ in SYMS:
+            if s_ not in ("A02", "A05"):
+                assert repr(new[s_]) == repr(reference[s_]), s_
+
+    def test_offender_at_a_late_horizon_leaves_no_stale_partial_result(self, tmp_path, golden_rows, monkeypatch,
+                                                                       reference):
+        # h=10/30/60 of A03 are scored by the bulk path before h=90 declines; the rescue must replace them
+        rows = _degenerate_rows(golden_rows, "A03", 90, range(0, 12), _UNDERFLOW)
+        new, old, slow = self._run(tmp_path, rows, monkeypatch)
+        _same(new, old)
+        assert slow == ["A03"]
+        assert new["A03"] == _error_shape()
+
+    def test_a_failing_rescue_is_that_symbols_error_shape_only(self, tmp_path, golden_rows, monkeypatch, reference):
+        rows = _degenerate_rows(golden_rows, "A03", 10, range(100, 110), _OVERFLOW)
+        new, _old, slow = self._run(tmp_path, rows, monkeypatch, boom_for="A03")
+        assert slow == ["A03"]
+        assert new["A03"] == _error_shape()
+        for s_ in SYMS:
+            if s_ != "A03":
+                assert repr(new[s_]) == repr(reference[s_]), s_
+
+    @pytest.mark.parametrize("h", [10, 30])
+    def test_skill_weights_have_no_degenerate_value_cliff(self, h):
+        """The skill-weight stats do no ratio math: inf / NaN squared errors on one symbol neither raise nor
+        make the whole frame decline to the slow loop (pins the br007 audit: only the gate had that cliff)."""
+        rng = random.Random(5)
+        recs = []
+        for i in range(500):
+            sym = rng.choice(["X", "Y", "Z"])
+            model = rng.choice(["arima", "naive", "blend"])
+            ts = datetime(2026, 6, 1, 15, tzinfo=timezone.utc) + timedelta(days=rng.randint(0, 100))
+            se = rng.random() * 3
+            if sym == "Y" and rng.random() < 0.2:
+                se = float("inf") if rng.random() < 0.5 else float("nan")
+            recs.append((i + 1, sym, model, ts.isoformat(), ts.date().isoformat(), se))
+        df = pd.DataFrame(recs, columns=["id", "symbol", "model_name", "forecast_ts", "forecast_day",
+                                         "squared_error"])
+        _same(ft.skill_model_stats_from_rows(df, h), _old_skill_model_stats_from_rows(df, h))
+        assert ft._skill_model_stats_fast(ft._latest_row_per_day(df), h) is not None
