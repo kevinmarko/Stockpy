@@ -39,8 +39,17 @@ def step(ts: str, name: str, secs: str) -> str:
     return L(ts, "INFO", "pipeline.runner", f"Pipeline step '{name}' finished in {secs}s")
 
 
+STRATEGY_PHASES = (
+    "Strategy phases (260 symbols scored, step wall=127.45s; seconds, serial): "
+    "paper_features=1.10s pre_compute=12.40s feeds=30.25s scoring_setup=4.50s aggregate=9.75s "
+    "per_symbol=60.20s post=8.80s | feeds: sector_heat=2.00s trends=0.00s fmp_analyst=14.50s "
+    "fmp_earnings=6.25s fmp_insider=5.00s fmp_sector=0.50s fmp_econ=0.25s attention=1.75s"
+)
+
+
 def sample_cycle(day: str = "2026-12-04", run_id: str = RUN_ID, strategy: str = "224.49",
-                 pipeline: str = "379.51", kelly: int = 0) -> list:
+                 pipeline: str = "379.51", kelly: int = 0,
+                 strategy_phases: str | None = None) -> list:
     lines = [
         L(f"{day} 05:09:02", "INFO", "OrchestratorDaemon", WAKE),
         step(f"{day} 05:09:23", "data", "20.29"),
@@ -67,6 +76,8 @@ def sample_cycle(day: str = "2026-12-04", run_id: str = RUN_ID, strategy: str = 
     ]
     lines += [L(f"{day} 05:14:10", "INFO", "sizing.kelly",
                 f"Kelly lower bound for SYM{i:03d}: n={i + 3} trades, p={i / 1000:.3f}") for i in range(kelly)]
+    if strategy_phases is not None:
+        lines.append(L(f"{day} 05:15:43", "INFO", "QuantTelemetry", strategy_phases))
     lines += [
         step(f"{day} 05:15:43", "strategy", strategy),
         step(f"{day} 05:15:43", "run_pipeline", pipeline),
@@ -287,7 +298,7 @@ def test_json_shape(tmp_path, capsys):
     assert set(out) == {"logs", "skipped_lines", "idle_wakes", "cycles", "baseline", "diffs"}
     (c,) = out["cycles"]
     for key in ("run_id", "start", "end", "wall_seconds", "complete", "steps", "top_level_sum_seconds",
-                "forecasting", "ledger", "budget_warnings", "memory", "floods", "lines_by_logger",
+                "forecasting", "strategy", "ledger", "budget_warnings", "memory", "floods", "lines_by_logger",
                 "errors", "tracebacks", "symbol_count"):
         assert key in c
     assert set(c["steps"][0]) >= {"key", "name", "occurrence", "seconds", "pct_of_wall", "nested_in"}
@@ -352,3 +363,90 @@ def test_identical_text_flood_is_distinguished_from_symbol_naming_flood():
     assert named["per_symbol"] and named["names_symbol"] is True
     text = "\n".join(cp.render_cycle(s))
     assert "PER-SYMBOL(identical text: hoist?)" in text and "PER-SYMBOL(names symbol)" in text
+
+
+def test_strategy_phases_line_parses_main_buckets_and_nested_feeds():
+    (s,), _, _ = parse(sample_cycle(strategy_phases=STRATEGY_PHASES))
+    st = s["strategy"]
+    assert st["symbols"] == 260 and st["step_wall_s"] == 127.45
+    assert st["paper_features_s"] == 1.10 and st["per_symbol_s"] == 60.20 and st["post_s"] == 8.80
+    assert st["feeds_s"] == 30.25  # the main bucket, not a sub-span
+    assert st["feeds.fmp_analyst_s"] == 14.50 and st["feeds.attention_s"] == 1.75
+    assert st["feeds.trends_s"] == 0.0
+    assert "fmp_analyst_s" not in st  # nested keys only live under the feeds. prefix
+    assert "pit_snapshot_s" not in st  # a phase that did not run is absent, not 0.0
+
+
+def test_strategy_phases_tolerates_missing_keys_and_unknown_scored_count():
+    line = ("Strategy phases (symbols scored n/a, step wall=3.50s; seconds, serial): "
+            "paper_features=0.10s feeds=1.25s | feeds: sector_heat=0.50s")
+    (s,), _, _ = parse(sample_cycle(strategy_phases=line))
+    st = s["strategy"]
+    assert st == {"symbols": None, "step_wall_s": 3.5, "paper_features_s": 0.1, "feeds_s": 1.25,
+                  "feeds.sector_heat_s": 0.5}
+    text = "\n".join(cp.render_cycle(s))
+    assert "strategy: symbols scored n/a, step wall=3.50s" in text
+    nan_line = "Strategy phases (3 symbols scored, step wall=nans; seconds, serial): post=0.10s"
+    (s2,), _, _ = parse(sample_cycle(strategy_phases=nan_line))
+    assert "step_wall_s" not in s2["strategy"] and s2["strategy"]["symbols"] == 3
+    assert "step wall n/a" in "\n".join(cp.render_cycle(s2))
+
+
+def test_strategy_phases_missing_line_is_empty_and_render_unchanged():
+    (s,), _, _ = parse(sample_cycle())
+    assert s["strategy"] == {}
+    text = "\n".join(cp.render_cycle(s))
+    assert "strategy:" not in text
+    # every other section still renders
+    assert "forecasting:" in text and "forecast ledger:" in text
+
+
+def test_strategy_phases_rendered_with_nested_feeds_segment():
+    (s,), _, _ = parse(sample_cycle(strategy_phases=STRATEGY_PHASES))
+    text = "\n".join(cp.render_cycle(s))
+    assert ("strategy: 260 symbols scored, step wall=127.45s | serial seconds: paper_features=1.10s "
+            "pre_compute=12.40s feeds=30.25s") in text
+    assert "per_symbol=60.20s post=8.80s | nested in feeds: sector_heat=2.00s" in text
+    assert "attention=1.75s" in text
+
+
+def test_baseline_diff_includes_strategy_rows():
+    slow = STRATEGY_PHASES
+    fast = slow.replace("per_symbol=60.20s", "per_symbol=30.10s").replace("fmp_analyst=14.50s", "fmp_analyst=7.25s")
+    base = sample_cycle(day="2026-12-03", run_id="bbbbbbbb-1111-1111-1111-111111111111",
+                        strategy_phases=slow)
+    now = sample_cycle(strategy_phases=fast)
+    (b, n), _, _ = parse(base + now)
+    d = cp.diff(n, b)
+    rows = {r["field"]: r for r in d["strategy"]}
+    assert rows["per_symbol_s"]["base"] == 60.2 and rows["per_symbol_s"]["now"] == 30.1
+    assert rows["per_symbol_s"]["delta"] == -30.1
+    assert rows["per_symbol_s"]["delta_pct"] == pytest.approx(-50.0, abs=0.05)
+    assert rows["feeds.fmp_analyst_s"]["delta"] == -7.25
+    assert rows["paper_features_s"]["delta"] == 0.0
+    assert "symbols" not in rows  # ints are not timing rows
+    text = "\n".join(cp.render_diff(d))
+    assert "strategy.per_symbol_s" in text and "strategy.feeds.fmp_analyst_s" in text
+
+
+def test_baseline_diff_strategy_present_on_one_side_only():
+    base = sample_cycle(day="2026-12-03", run_id="bbbbbbbb-1111-1111-1111-111111111111")
+    now = sample_cycle(strategy_phases=STRATEGY_PHASES)
+    (b, n), _, _ = parse(base + now)
+    rows = {r["field"]: r for r in cp.diff(n, b)["strategy"]}
+    assert rows["per_symbol_s"]["base"] is None and rows["per_symbol_s"]["delta"] is None
+    assert rows["per_symbol_s"]["now"] == 60.2
+    # and the reverse: no strategy line now, one in the baseline
+    rows2 = {r["field"]: r for r in cp.diff(b, n)["strategy"]}
+    assert rows2["per_symbol_s"]["now"] is None and rows2["per_symbol_s"]["delta"] is None
+
+
+def test_json_carries_strategy_field(tmp_path, capsys):
+    log = write(tmp_path / "investyo.log", sample_cycle(strategy_phases=STRATEGY_PHASES))
+    assert cp.main(["--log", str(log), "--last", "1", "--json"]) == 0
+    (c,) = json.loads(capsys.readouterr().out)["cycles"]
+    assert c["strategy"]["feeds.fmp_earnings_s"] == 6.25 and c["strategy"]["symbols"] == 260
+    log2 = write(tmp_path / "investyo2.log", sample_cycle())
+    assert cp.main(["--log", str(log2), "--last", "1", "--json"]) == 0
+    (c2,) = json.loads(capsys.readouterr().out)["cycles"]
+    assert c2["strategy"] == {}

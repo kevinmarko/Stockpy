@@ -13,8 +13,8 @@ A cycle starts at a ``Daemon memory (timer wake)`` line (or a manual-run start
 context) and ends at ``Daemon memory (after run <uuid>)``. Per cycle it reports:
 wall seconds, the ordered step table (``name#occurrence``; ``run_pipeline``
 CONTAINS the steps that finished just before it, so those are marked nested and
-left out of the top-level sum), the forecasting and forecast-ledger phase
-fields, budget-hit warnings, the memory lines, and log "floods": message
+left out of the top-level sum), the strategy-step, forecasting and
+forecast-ledger phase fields, budget-hit warnings, the memory lines, and log "floods": message
 templates (numbers, uuids, quoted or parenthesised tickers and ``for XYZ``
 symbols replaced by placeholders) counted per cycle. A template repeated at
 least 0.8 x the cycle's symbol count is flagged per-symbol repetition, the
@@ -49,6 +49,9 @@ MEM_RE = re.compile(r"^Daemon memory \(([^)]*)\): RSS ([0-9.]+) GiB; ([0-9.]+) o
                     r"(?:, pressure (\w+))?(?:, swap ([0-9.]+)/([0-9.]+) GiB)?")
 AFTER_RUN_RE = re.compile(r"^after run ([0-9a-fA-F-]{8,36})")
 FC_HEAD_RE = re.compile(r"Forecasting phases \((\d+) symbols, (\d+) workers, step wall=([0-9.]+)s")
+STRAT_HEAD_RE = re.compile(r"Strategy phases \((?:(\d+) symbols scored|symbols scored n/a), "
+                           r"step wall=(nan|[0-9.]+)s")
+STRAT_FEEDS_SEP = " | feeds: "
 KV_S_RE = re.compile(r"\b([a-z_]+)=([0-9.]+)s\b")
 LEDGER_RE = re.compile(r"Forecast ledger phases: prefetch=([0-9.]+)s \((\d+) symbols\) flush=([0-9.]+)s "
                        r"\((\d+) records written, (\d+) dropped, (\d+) failed\)")
@@ -86,6 +89,7 @@ class Cycle:
         self.run_id: str | None = None
         self.raw_steps: list[tuple[str, float, datetime]] = []
         self.forecasting: dict[str, Any] = {}
+        self.strategy: dict[str, Any] = {}
         self.ledger: dict[str, Any] = {}
         self.memory: dict[str, Any] = {}
         self.floods: Counter = Counter()
@@ -219,6 +223,21 @@ def _extract(c: Cycle, level: str, logger: str, msg: str) -> None:
         for k, v in KV_S_RE.findall(msg.split(":", 1)[-1]):
             c.forecasting[k + "_s"] = float(v)
         c.symbols_hint = int(m.group(1))
+    m = STRAT_HEAD_RE.search(msg)
+    if m:
+        c.strategy = {"symbols": int(m.group(1)) if m.group(1) is not None else None}
+        if m.group(2) != "nan":
+            c.strategy["step_wall_s"] = float(m.group(2))
+        # Everything after the first "): " (the header's own text ends there);
+        # the nested feed sub-spans follow the " | feeds: " separator.
+        body = msg.split("): ", 1)[1] if "): " in msg else ""
+        main, _, feeds = body.partition(STRAT_FEEDS_SEP)
+        for k, v in KV_S_RE.findall(main):
+            c.strategy[k + "_s"] = float(v)
+        for k, v in KV_S_RE.findall(feeds):
+            c.strategy["feeds." + k + "_s"] = float(v)
+        if c.symbols_hint is None and c.strategy["symbols"] is not None:
+            c.symbols_hint = c.strategy["symbols"]
     m = LEDGER_RE.search(msg)
     if m:
         c.ledger = {"prefetch_s": float(m.group(1)), "prefetch_symbols": int(m.group(2)),
@@ -285,7 +304,7 @@ def summarize(c: Cycle, symbols_override: int | None, top_floods: int) -> dict[s
         "wall_seconds": wall, "observed_seconds": observed, "complete": c.end is not None,
         "steps": rows, "top_level_sum_seconds": top_sum,
         "top_level_coverage_pct": round(100.0 * top_sum / wall, 1) if wall else None,
-        "forecasting": c.forecasting, "ledger": c.ledger,
+        "forecasting": c.forecasting, "strategy": c.strategy, "ledger": c.ledger,
         "budget_warnings": budget, "budget_warning_count": sum(c.budget.values()),
         "timeout_lines": c.timeouts, "memory": c.memory, "symbol_count": symbols,
         "floods": floods[:top_floods],
@@ -318,6 +337,14 @@ def diff(now: dict[str, Any], base: dict[str, Any]) -> dict[str, Any]:
             ok = bv is not None and nv is not None
             fc.append({"field": k, "base": bv, "now": nv, "delta": round(nv - bv, 2) if ok else None,
                        "delta_pct": _pct(nv, bv) if ok else None})
+    strat = []
+    bst, nst = base.get("strategy") or {}, now.get("strategy") or {}
+    for k in sorted(set(nst) | set(bst)):
+        bv, nv = bst.get(k), nst.get(k)
+        if isinstance(bv, float) or isinstance(nv, float):
+            ok = bv is not None and nv is not None
+            strat.append({"field": k, "base": bv, "now": nv, "delta": round(nv - bv, 2) if ok else None,
+                          "delta_pct": _pct(nv, bv) if ok else None})
     ledger = [{"field": k, "base": base["ledger"].get(k), "now": now["ledger"].get(k)}
               for k in ("prefetch_s", "flush_s") if k in now["ledger"] or k in base["ledger"]]
     bf, nf = base["_flood_counts"], now["_flood_counts"]
@@ -329,7 +356,8 @@ def diff(now: dict[str, Any], base: dict[str, Any]) -> dict[str, Any]:
             "wall": {"base_s": bw, "now_s": nw,
                      "delta_s": round(nw - bw, 2) if bw is not None and nw is not None else None,
                      "delta_pct": _pct(nw, bw) if bw is not None and nw is not None else None},
-            "steps": steps, "forecasting": fc, "ledger": ledger, "floods": floods[:10]}
+            "steps": steps, "forecasting": fc, "strategy": strat, "ledger": ledger,
+            "floods": floods[:10]}
 
 
 def pick_baseline(summaries: list[dict[str, Any]], run_prefix: str | None,
@@ -393,6 +421,16 @@ def render_cycle(s: dict[str, Any]) -> list[str]:
                          if k.endswith("_s") and k != "step_wall_s")
         out.append("forecasting: %d symbols, %d workers, step wall=%.2fs | summed over workers: %s"
                    % (fc["symbols"], fc["workers"], fc["step_wall_s"], extra))
+    st = s.get("strategy") or {}
+    if st:
+        main = " ".join(f"{k[:-2]}={v:.2f}s" for k, v in st.items()
+                        if k.endswith("_s") and k != "step_wall_s" and not k.startswith("feeds."))
+        feeds = " ".join(f"{k[6:-2]}={v:.2f}s" for k, v in st.items()
+                         if k.startswith("feeds.") and k.endswith("_s"))
+        scored = "%d symbols scored" % st["symbols"] if st.get("symbols") is not None else "symbols scored n/a"
+        wall = "step wall=%.2fs" % st["step_wall_s"] if "step_wall_s" in st else "step wall n/a"
+        out.append("strategy: %s, %s | serial seconds: %s%s"
+                   % (scored, wall, main, (" | nested in feeds: " + feeds) if feeds else ""))
     lg = s["ledger"]
     if lg:
         out.append("forecast ledger: prefetch=%.2fs (%d symbols) flush=%.2fs (%d written, %d dropped, %d failed)"
@@ -445,6 +483,9 @@ def render_diff(d: dict[str, Any]) -> list[str]:
     for r in d["forecasting"]:
         out.append("  forecasting.%-22s %9s %9s %9s %8s" % (r["field"], _f(r["base"]), _f(r["now"]),
                                                           _f(r["delta"], "%+.2f"), _f(r["delta_pct"], "%+.1f")))
+    for r in d.get("strategy", []):
+        out.append("  strategy.%-23s %9s %9s %9s %8s" % (r["field"], _f(r["base"]), _f(r["now"]),
+                                                       _f(r["delta"], "%+.2f"), _f(r["delta_pct"], "%+.1f")))
     for r in d["ledger"]:
         out.append("  ledger.%-27s %9s %9s" % (r["field"], _f(r["base"]), _f(r["now"])))
     if d["floods"]:
