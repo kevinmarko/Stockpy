@@ -667,6 +667,29 @@ def aggregate_kelly_lower_bound(
         return nan, 0, 0, "aggregate_kelly_insufficient(n=0,n_all=0)"
 
 
+def aggregate_kelly_memo_key(
+    *, fraction: float, cap: float, n_bootstraps: int = 1000, lookback_trades: int = 100
+) -> Tuple[Any, ...]:
+    """The ``cached_cycle_value`` key for one ``aggregate_kelly_lower_bound`` call.
+
+    The result is a pure function of the store's closed trades (the store is
+    the other half of the memo key), the sample cut-over date read from
+    settings, and these arguments, so every one of them is in the key: the
+    advisory path (CONFIG fraction/cap) and StrategyEngine (settings) never
+    share an entry unless their inputs are equal. Callers wrap the call as
+    ``cached_cycle_value(store, aggregate_kelly_memo_key(...), lambda: aggregate_kelly_lower_bound(...))``
+    so the 1000-resample bootstrap runs once per cycle, not once per symbol.
+    """
+    return (
+        "aggregate_kelly_lower_bound",
+        float(fraction),
+        float(cap),
+        _kelly_sample_since(),
+        int(lookback_trades),
+        int(n_bootstraps),
+    )
+
+
 def post_cutover_scale_in(n_sample: int, n_model_all: int) -> Optional[float]:
     """Vol-target ramp when Kelly has no estimate but model history EXISTS.
 

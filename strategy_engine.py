@@ -24,7 +24,9 @@ from dto_models import MarketBarDTO, FundamentalDataDTO, MacroEconomicDTO, Robin
 from settings import settings
 from sizing.kelly import (
     aggregate_kelly_lower_bound,
+    aggregate_kelly_memo_key,
     cached_closed_trades,
+    cached_cycle_value,
     post_cutover_scale_in,
     warn_once_per_cycle,
     kelly_sizing_for_strategy,
@@ -957,15 +959,30 @@ class StrategyEngine:
         # --- Aggregate path: bootstrap lower bound over model trades ---
         # (sizing.kelly.aggregate_kelly_lower_bound; the advisory/live-queue
         # path calls the same helper.)
+        read_ok = True
         try:
             closed_trades_df = cached_closed_trades(self.transactions_store)
         except Exception as e:
             logger.error(f"Kelly sizing: failed to read transactions store: {e}")
             closed_trades_df = pd.DataFrame()
+            read_ok = False
 
-        k5, n_sample, n_trades, kelly_tag = aggregate_kelly_lower_bound(
-            closed_trades_df, fraction=settings.KELLY_FRACTION, cap=settings.KELLY_CAP,
-        )
+        def _aggregate():
+            return aggregate_kelly_lower_bound(
+                closed_trades_df, fraction=settings.KELLY_FRACTION, cap=settings.KELLY_CAP,
+            )
+
+        # The bootstrap is the same for every symbol in a cycle: compute it once
+        # per (store, inputs) inside sizing_cycle_cache(). A failed store read
+        # is never memoized (the next symbol retries the read, as before).
+        if read_ok:
+            k5, n_sample, n_trades, kelly_tag = cached_cycle_value(
+                self.transactions_store,
+                aggregate_kelly_memo_key(fraction=settings.KELLY_FRACTION, cap=settings.KELLY_CAP),
+                _aggregate,
+            )
+        else:
+            k5, n_sample, n_trades, kelly_tag = _aggregate()
         if not math.isnan(k5):
             return k5, kelly_tag
 
