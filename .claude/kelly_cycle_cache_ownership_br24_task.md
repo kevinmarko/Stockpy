@@ -16,5 +16,9 @@ existing-test amendment). Walkthrough: `.claude/kelly_cycle_cache_ownership_br24
 - [x] Targeted tests: 238 passed across the 11 affected files; the two Kelly files 5x for thread flakiness (22 passed each).
 - [x] Docs: `docs/known_issues/batch_review_24_fixes_2026_12.md` (rows, intro, footer `fixed=7 open=0`),
       `docs/known_issues/README.md` index row. CLAUDE.md / AGENTS.md untouched (no rule, command or top-level fact changed).
-- [ ] `make local-ci ARGS="--profile quick"`: result pasted in the PR.
-- [ ] Commit, push `goteamgo/relaxed-clarke-9qitwe`, open a draft PR, subscribe to PR activity.
+- [x] `make local-ci ARGS="--profile quick"`: lint, bandit, ml-audit PASS; webapp-typecheck/test/build PASS after
+      `npm ci --prefix webapp` (first pass: node_modules missing); `ml-lookahead` FAIL on 14 tests in
+      `tests/test_forecast_backfill.py`, identical (14 failed, 51 passed) on untouched origin/main: FastAPI 0.165.1 vs
+      opentelemetry-api 1.46.0 in this container. Not caused by this change; follow-up. Details in the walkthrough.
+- [x] Commit and push `goteamgo/relaxed-clarke-9qitwe`.
+- [ ] Open a draft PR, subscribe to PR activity.
