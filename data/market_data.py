@@ -32,12 +32,14 @@ Bar shape contract (matches existing pipeline):
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import logging
 import math
 import threading
 import time
 from abc import ABC, abstractmethod
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -128,6 +130,59 @@ class Quote:
     is_stale: bool
     source: str
     timestamp_unavailable_reason: Optional[str] = None
+    # Wall-clock seconds (``time.time()``) at which the platform received this
+    # quote from its vendor, or ``None`` for "just now". Set when a quote is
+    # served from FMPProvider's quote memo inside a cycle reuse window
+    # (:func:`cycle_quote_reuse`), so the composite cache ages it from its real
+    # fetch, never from the moment it was re-served. Not part of equality.
+    fetched_at: Optional[float] = field(default=None, compare=False, repr=False)
+
+
+# ---------------------------------------------------------------------------
+# Cycle quote reuse window (operator, 2026-12-04)
+# ---------------------------------------------------------------------------
+# A daemon cycle asks FMP for the same symbols several minutes apart: the data
+# engine's fundamentals refresh (~:09), paper position marking (~:14) and the
+# advisory step (~:16). Inside a cycle those steps may reuse a usable FMP
+# /quote answer up to CYCLE_QUOTE_REUSE_SECONDS old (any caller's) instead of
+# a new request. The window is scoped by a context variable that only the
+# pipeline runner sets (pipeline/runner.py), so everything outside a cycle --
+# the Pilots screens, the live tick stream, Quick Trade, MCP tools and the
+# live-execution risk check -- keeps the 30 s composite cache and asks FMP for
+# a fresh quote. Paper fills never read either cache (FMPPaperBroker calls
+# fmp_client.quote itself). A thread pool does not carry context variables:
+# a pool started inside a cycle submits with contextvars.copy_context().run,
+# or captures current_quote_reuse_seconds() and passes it on explicitly.
+_CYCLE_QUOTE_REUSE: "contextvars.ContextVar[float]" = contextvars.ContextVar(
+    "cycle_quote_reuse_seconds", default=0.0
+)
+
+
+def current_quote_reuse_seconds() -> float:
+    """The reuse window in force for this context (0.0 outside a cycle)."""
+    try:
+        value = float(_CYCLE_QUOTE_REUSE.get())
+    except (TypeError, ValueError):
+        return 0.0
+    return value if math.isfinite(value) and value > 0 else 0.0
+
+
+@contextlib.contextmanager
+def cycle_quote_reuse(seconds: Any):
+    """Let quote fetches in this context reuse an FMP /quote answer up to
+    ``seconds`` old. A missing, non-finite or non-positive value means no
+    reuse (every quote fresh, as outside a cycle)."""
+    try:
+        value = float(seconds)
+    except (TypeError, ValueError):
+        value = 0.0
+    if not math.isfinite(value) or value < 0:
+        value = 0.0
+    token = _CYCLE_QUOTE_REUSE.set(value)
+    try:
+        yield value
+    finally:
+        _CYCLE_QUOTE_REUSE.reset(token)
 
 
 # ---------------------------------------------------------------------------
@@ -1156,11 +1211,22 @@ _QUOTE_PASS_WORKERS = 2
 
 def _quote_reuse_seconds() -> float:
     """How old a shared ``/quote`` answer a fundamentals refresh may reuse:
-    the composite quote cache's own TTL (``MARKET_DATA_QUOTE_TTL_SECONDS``)."""
+    ``FUNDAMENTALS_QUOTE_REUSE_SECONDS`` (default 65 min, operator 2026-12-04),
+    never less than the composite quote cache's own TTL. The fundamentals quote
+    only stamps price ratios (P/E, P/B, yield) and refreshes a cached market
+    cap, so last cycle's marking or advisory quote is close enough, and the data
+    engine stops re-asking FMP for ~45 symbols an hour."""
     try:
-        return max(0.0, float(settings.MARKET_DATA_QUOTE_TTL_SECONDS))
+        ttl = max(0.0, float(settings.MARKET_DATA_QUOTE_TTL_SECONDS))
     except (AttributeError, TypeError, ValueError):
-        return 0.0
+        ttl = 0.0
+    try:
+        wanted = float(getattr(settings, "FUNDAMENTALS_QUOTE_REUSE_SECONDS", 0.0))
+    except (TypeError, ValueError):
+        wanted = 0.0
+    if not math.isfinite(wanted):
+        wanted = 0.0
+    return max(ttl, wanted)
 
 
 class FMPProvider(MarketDataProvider):
@@ -1430,7 +1496,14 @@ class FMPProvider(MarketDataProvider):
             return split_basis.BasisCheck(None, split_basis.NO_PRICE)
 
     def _quote_payload(self, symbol: str, reuse_seconds: float = 0.0) -> Any:
-        """Raw ``/quote`` payload: the ONE place this provider calls FMP for a
+        """Raw ``/quote`` payload (see :meth:`_quote_payload_entry`)."""
+        return self._quote_payload_entry(symbol, reuse_seconds)[0]
+
+    def _quote_payload_entry(self, symbol: str, reuse_seconds: float = 0.0) -> Tuple[Any, Optional[float]]:
+        """``(raw /quote payload, wall-clock time it was fetched)``; the time is
+        ``None`` for a fresh request (just now) and set for a reused answer.
+
+        Raw ``/quote`` payload: the ONE place this provider calls FMP for a
         quote (FMP PR 8; before it ``get_fundamentals`` made its own call that
         neither read nor filled the quote caches).
 
@@ -1459,7 +1532,7 @@ class FMPProvider(MarketDataProvider):
             with self._quote_lock:
                 hit = self._quote_memo.get(sym)
             if hit is not None and 0 <= now - hit[1] <= reuse_seconds:
-                return copy.deepcopy(hit[0])
+                return copy.deepcopy(hit[0]), hit[1]
         with self._quote_lock:
             flight = self._quote_flights.get(sym)
             leader = flight is None
@@ -1470,8 +1543,8 @@ class FMPProvider(MarketDataProvider):
             if flight.done.wait(_QUOTE_FLIGHT_WAIT_SECONDS):
                 if flight.error is not None:
                     raise flight.error
-                return copy.deepcopy(flight.payload)
-            return fmp_client.quote(symbol)
+                return copy.deepcopy(flight.payload), None
+            return fmp_client.quote(symbol), None
         try:
             payload = fmp_client.quote(symbol)
             flight.payload = payload
@@ -1479,7 +1552,7 @@ class FMPProvider(MarketDataProvider):
             if row is not None and _usable_fmp_price(row.get("price")) is not None:
                 with self._quote_lock:
                     self._quote_memo[sym] = (copy.deepcopy(payload), _wall_clock())
-            return payload
+            return payload, None
         except BaseException as exc:
             flight.error = exc
             raise
@@ -1497,8 +1570,13 @@ class FMPProvider(MarketDataProvider):
         self._quote_tls.unusable = set()
         return found
 
-    def get_latest_quote(self, symbol: str) -> Quote:
+    def get_latest_quote(self, symbol: str, reuse_seconds: Optional[float] = None) -> Quote:
         """Fetch the latest quote via FMP's ``/quote`` endpoint.
+
+        ``reuse_seconds`` (default: the cycle window in force,
+        :func:`current_quote_reuse_seconds`, 0 outside a cycle) lets a usable
+        answer fetched at most that long ago be served instead of a new
+        request; the Quote then carries its real ``fetched_at``.
 
         ``bid``/``ask`` are always ``float('nan')`` — never fabricated
         ``0.0`` — because the Starter plan's ``/quote`` response carries no
@@ -1515,7 +1593,9 @@ class FMPProvider(MarketDataProvider):
         try:
             from data import fmp_client
 
-            payload = self._quote_payload(symbol)
+            if reuse_seconds is None:
+                reuse_seconds = current_quote_reuse_seconds()
+            payload, fetched_at = self._quote_payload_entry(symbol, reuse_seconds)
             row = _fmp_first_row(payload)
             if row is None:
                 raise FMPQuoteUnusable(
@@ -1546,6 +1626,7 @@ class FMPProvider(MarketDataProvider):
                 is_stale=not self.IS_REALTIME,
                 source=self.SOURCE,
                 timestamp_unavailable_reason=ts_reason,
+                fetched_at=fetched_at,
             )
         except MarketDataError:
             raise
@@ -1579,6 +1660,9 @@ class FMPProvider(MarketDataProvider):
         # take_unusable_quotes(), so workers never touch the thread-local.
         self._quote_tls.unusable = unusable
         label = fmp_usage.caller_label()
+        # Captured here: pool workers do not inherit the calling thread's
+        # context variables, so the cycle reuse window is passed explicitly.
+        reuse = current_quote_reuse_seconds()
         # The composite's quote cache, when a CompositeProvider batch is the
         # caller (batch review 23 br008). Each symbol is looked up there just
         # before its request and stored the moment it arrives, so a second
@@ -1595,7 +1679,13 @@ class FMPProvider(MarketDataProvider):
                     return sym, hit, False
             with fmp_usage.attributed_to(label):
                 try:
-                    quote = self.get_latest_quote(sym)
+                    # The keyword only inside a reuse window, so every other
+                    # call keeps its exact old shape (a worker thread reads the
+                    # default 0 from its own, empty context anyway).
+                    quote = (
+                        self.get_latest_quote(sym, reuse_seconds=reuse)
+                        if reuse > 0 else self.get_latest_quote(sym)
+                    )
                 except FMPQuoteUnusable:
                     return sym, None, True
                 except Exception:  # noqa: BLE001 -- dead-letter per symbol, CONSTRAINT #6
@@ -2630,9 +2720,24 @@ class _QuoteCache:
             return quote
 
     def put(self, quote: Quote) -> None:
-        """Store a Quote with the current monotonic timestamp."""
+        """Store a Quote, aged from when it was fetched: now, or its
+        ``fetched_at`` when it was re-served from FMPProvider's quote memo in
+        a cycle reuse window. A reused quote therefore never gets a fresh TTL
+        here, so a reader outside the cycle never sees it older than the TTL."""
+        cached_at = time.monotonic()
+        fetched_at = getattr(quote, "fetched_at", None)
+        if fetched_at is not None:
+            try:
+                age = _wall_clock() - float(fetched_at)
+            except (TypeError, ValueError):
+                age = float("nan")
+            # Unreadable or negative age (e.g. a backward clock step): the
+            # quote's age is unknown, so it is not cached at all.
+            if not math.isfinite(age) or age < 0:
+                return
+            cached_at -= age
         with self._lock:
-            self._store[quote.symbol] = (quote, time.monotonic())
+            self._store[quote.symbol] = (quote, cached_at)
 
     def invalidate(self, symbol: str) -> None:
         """Remove a symbol's entry (e.g. after a failed trade)."""

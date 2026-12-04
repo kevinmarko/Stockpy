@@ -20,6 +20,13 @@ from settings import settings
 def clock(monkeypatch):
     state = {"now": 1_000_000.0}
     monkeypatch.setattr(md, "_wall_clock", lambda: state["now"])
+    # These tests check ratio rescaling against a NEW quote and step the clock
+    # 60 s to mean "a later refresh asks FMP again". Pin the fundamentals quote
+    # reuse window (FUNDAMENTALS_QUOTE_REUSE_SECONDS, 65 min by default since
+    # 2026-12-04) to the quote cache TTL so that still holds; the window itself
+    # is tested in tests/test_market_data_cycle_quote_reuse.py and
+    # tests/test_fmp_pr8_quote_once_ttm_cache.py.
+    monkeypatch.setattr(settings, "FUNDAMENTALS_QUOTE_REUSE_SECONDS", 0.0)
     return state
 
 

@@ -4038,6 +4038,19 @@ def _publish_dynamic_signal_weights(
         telemetry.warning("Signal score panel write failed (non-fatal): %s", exc)
 
 
+def map_in_copied_contexts(pool: Any, fn: Any, items: List[Any]) -> Any:
+    """``pool.map(fn, items)`` with each job run in its own copy of the
+    CALLING thread's context, so context variables set for the cycle (the quote
+    reuse window, data.market_data.cycle_quote_reuse) reach the pool's workers.
+
+    The copies are taken here, on the submitting thread: calling
+    ``copy_context()`` inside the job would copy the worker's own, empty
+    context. One copy per job, because one ``Context`` cannot be entered by two
+    threads at once."""
+    contexts = [contextvars.copy_context() for _ in items]
+    return pool.map(lambda c, item: c.run(fn, item), contexts, items)
+
+
 _STRATEGY_CLOCK: "contextvars.ContextVar[Optional[_StrategyPhaseClock]]" = contextvars.ContextVar(
     "strategy_phase_clock", default=None,
 )
@@ -5469,7 +5482,12 @@ class AdvisoryOverlayStep(PipelineStep):
                 results_by_symbol = {sym: _eval_one(sym) for sym in symbols}
             else:
                 with ThreadPoolExecutor(max_workers=min(workers, len(symbols))) as pool:
-                    results_by_symbol = dict(zip(symbols, pool.map(_eval_one, symbols)))
+                    # Each job runs in a copy of this thread's context, so the
+                    # cycle quote reuse window (data.market_data.cycle_quote_reuse)
+                    # reaches the workers' live quotes; a plain pool drops it.
+                    results_by_symbol = dict(zip(
+                        symbols, map_in_copied_contexts(pool, _eval_one, symbols),
+                    ))
 
         # Assemble in universe order so the recommendations (and so the queue
         # source) are deterministic regardless of worker completion order.

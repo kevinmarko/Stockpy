@@ -412,6 +412,12 @@ def fmp_calls(monkeypatch):
 def clock(monkeypatch):
     state = {"now": 1_000_000.0}
     monkeypatch.setattr(md, "_wall_clock", lambda: state["now"])
+    # These tests step the clock past the quote cache TTL to mean "the next
+    # fundamentals refresh asks FMP for a new quote". Pin the fundamentals quote
+    # reuse window (FUNDAMENTALS_QUOTE_REUSE_SECONDS, 65 min by default since
+    # 2026-12-04) to that TTL so it still does; the window itself is tested in
+    # tests/test_market_data_cycle_quote_reuse.py.
+    monkeypatch.setattr(settings, "FUNDAMENTALS_QUOTE_REUSE_SECONDS", 0.0)
     return state
 
 

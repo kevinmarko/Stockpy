@@ -1539,6 +1539,33 @@ class Settings(BaseSettings):
         default=30,
         description="In-process quote cache TTL in seconds (never persisted to disk).",
     )
+    CYCLE_QUOTE_REUSE_SECONDS: float = Field(
+        default=480.0,
+        ge=0.0,
+        le=3600.0,
+        description=(
+            "Ships on (operator, 2026-12-04). Inside a daemon/orchestrator cycle, a quote "
+            "fetch (paper position marking, the advisory step's live quote, the data "
+            "engine) may reuse a usable FMP /quote answer up to this many seconds old, "
+            "fetched by any caller, instead of a new request: the cycle asked FMP for the "
+            "same symbols 5-7 minutes apart. Outside a cycle (Pilots screens, live tick "
+            "stream, Quick Trade, MCP tools, the live-execution risk check) quotes keep "
+            "the MARKET_DATA_QUOTE_TTL_SECONDS cache. Paper fills never reuse (they fetch "
+            "their own quote). 0 turns reuse off."
+        ),
+    )
+    FUNDAMENTALS_QUOTE_REUSE_SECONDS: float = Field(
+        default=3900.0,
+        ge=0.0,
+        le=86400.0,
+        description=(
+            "Ships on (operator, 2026-12-04). How old a usable FMP /quote answer the "
+            "fundamentals refresh may reuse (any caller's, e.g. last cycle's marking or "
+            "advisory quote) to stamp price ratios (P/E, P/B, dividend yield) and refresh "
+            "a cached market cap. Never below MARKET_DATA_QUOTE_TTL_SECONDS. 0 means the "
+            "quote cache TTL only."
+        ),
+    )
     MARKET_DATA_BARS_TTL_SECONDS: int = Field(
         default=900,
         description=(

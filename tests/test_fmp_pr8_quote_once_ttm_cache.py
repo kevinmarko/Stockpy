@@ -73,7 +73,32 @@ def test_fundamentals_reuses_a_quote_fetched_seconds_earlier(fmp, clock):
     assert fmp["per_symbol"][("quote", "CAH")] == 1
 
 
-def test_shared_quote_expires_with_the_quote_ttl(fmp, clock):
+def test_fundamentals_reuse_a_quote_up_to_their_window(fmp, clock, monkeypatch):
+    """2026-12-04: the fundamentals refresh may reuse any caller's usable quote
+    up to FUNDAMENTALS_QUOTE_REUSE_SECONDS old (it only stamps price ratios and
+    refreshes market cap), e.g. last cycle's marking or advisory quote."""
+    monkeypatch.setattr(settings, "MARKET_DATA_QUOTE_TTL_SECONDS", 30)
+    monkeypatch.setattr(settings, "FUNDAMENTALS_QUOTE_REUSE_SECONDS", 3900.0)
+    provider = md.FMPProvider(api_key="k")
+    provider.get_latest_quote("CAH")
+    clock["now"] += 3900                      # at the edge: still reused
+    provider.get_fundamentals("CAH")
+    assert fmp["per_symbol"][("quote", "CAH")] == 1
+
+
+def test_shared_quote_expires_with_the_fundamentals_window(fmp, clock, monkeypatch):
+    monkeypatch.setattr(settings, "MARKET_DATA_QUOTE_TTL_SECONDS", 30)
+    monkeypatch.setattr(settings, "FUNDAMENTALS_QUOTE_REUSE_SECONDS", 3900.0)
+    provider = md.FMPProvider(api_key="k")
+    provider.get_latest_quote("CAH")
+    clock["now"] += 3901                      # past the window: FMP is asked again
+    provider.get_fundamentals("CAH")
+    assert fmp["per_symbol"][("quote", "CAH")] == 2
+
+
+def test_shared_quote_expires_with_the_quote_ttl_when_the_window_is_off(fmp, clock, monkeypatch):
+    monkeypatch.setattr(settings, "MARKET_DATA_QUOTE_TTL_SECONDS", 30)
+    monkeypatch.setattr(settings, "FUNDAMENTALS_QUOTE_REUSE_SECONDS", 0.0)
     provider = md.FMPProvider(api_key="k")
     provider.get_latest_quote("CAH")
     clock["now"] += 31                        # past MARKET_DATA_QUOTE_TTL_SECONDS (30)
