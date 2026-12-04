@@ -1318,3 +1318,30 @@ candidate (a BUY/SELL from a bar-priced symbol) enters the last-cycle set and is
 The Robinhood trader prices from a live Robinhood quote, so the queue carries `context.price_source` only as
 information. Not changed: `data_engine:_fetch_one` fundamentals quotes, `pilots.price_provider` position marks.
 Tests: `tests/test_advisory_quotes_candidates_only.py`.
+
+
+## 24. Connection reuse: one keep-alive Session per thread (2026-12-04)
+
+`_fmp_get` used a bare `requests.get`, which builds a throwaway Session, so every FMP request opened a new TCP + TLS
+connection. Live profile of one `PaperAccountStore(readonly=True).get_account()` (2026-12-04): 92 serial `/quote`
+calls took 25.6 s, about 0.10 s of each in `_fmp_throttle` sleep, about 0.10 s in connect/TLS (`_validate_conn` 9.2 s
+total, `ssl_wrap_socket` 6.3 s) and the rest the request. A cycle makes about 520 FMP calls.
+
+`data/fmp_client.py::_http_get(url, params, timeout)` now sends them over a `requests.Session` kept in a
+`threading.local` (created lazily per thread, never shared: `data_engine` calls `_fmp_get` from an 8-thread pool and a
+Session is not guaranteed thread-safe). Its `HTTPAdapter` has `pool_connections=1, pool_maxsize=2, max_retries=0`, so
+`_fmp_get`'s own loop stays the one retry policy. Throttle, byte-ledger metering, plan latch, key redaction, `Retry-After`
+cap and status handling are unchanged, and the result is the same `requests.Response`.
+
+- **Stale keep-alive.** `_fmp_get` does not retry transport errors (a retried timeout just times out again). A pooled
+  connection the server closed while idle fails on first reuse, so `_http_get` alone drops the Session and replays the
+  request once on a fresh one, only when that Session had already served a request and the error is a
+  `ConnectionError` that is not a connect/read timeout. One ledger row per replay-free call: the replay is invisible to
+  `_fmp_get`, so metering and the breaker see one request.
+- **Test compatibility.** About 260 tests patch `fmp_client.requests.get`. `_http_get` takes the session path only while
+  `requests.get` is still `_ORIGINAL_REQUESTS_GET` (captured at import); a patched `requests.get` is called exactly as before.
+- **Offline guard.** The root guard patches `HTTPAdapter.send`, so a Session to a non-loopback host is refused in tests.
+- **ESTIMATE, to be measured** (`cycle-profile` skill after deploy): about 0.1 s saved per FMP call, up to ~50 s of a
+  ~520-call cycle (less where calls run in parallel threads, which each pay one handshake). No call count or byte change.
+
+Tests: `tests/test_fmp_client_keepalive_session.py`.

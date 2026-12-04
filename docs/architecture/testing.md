@@ -324,3 +324,4 @@ with a counting fake):
 
 Stored-bar beta (>= 252 stored returns, no network; < 252 the network leg; a lookahead perturbation test with a
 future-dated stored row) is in `tests/test_fundamentals_bottlenecks_2026_11_24.py::TestStoredBarBeta`.
+- **tests/test_fmp_client_keepalive_session.py** (new, 2026-12-04) — FMP connection reuse: two sequential `_fmp_get` calls in one thread use one `requests.Session`, different threads get different ones, the pool/`max_retries=0` config, a test-patched `requests.get` is still called with `timeout=` (compat path, session untouched), a stale keep-alive `ConnectionError` is replayed once on a fresh Session and metered once, a first-use `ConnectionError` and a read timeout are not replayed, metering records each call exactly once, and the offline network guard refuses the session path.
