@@ -295,6 +295,21 @@ _CYCLE_WARNED: set = set()
 # Per-cycle memo of values derived from one store's trades (see
 # ``cached_cycle_value``); cleared with the other cycle state.
 _CYCLE_MEMO: Dict[Tuple[int, Any], Tuple[Any, Any]] = {}
+# Bumped on EVERY scope entry (batch review 22 br003). ``_CYCLE_DEPTH`` is
+# process-wide, so a step thread abandoned on a timeout that never leaves its
+# scope would otherwise keep the depth above zero forever, and every later
+# cycle would reuse its closed-trades frame and Kelly memo (the advisory path
+# sizes the real-money queue). Each entry clears the data caches, and a reader
+# stores only if the epoch it started under is still current, so a leftover
+# thread can neither serve nor plant an old cycle's data. Nested scopes cost at
+# most one extra read. The warn-once set is log de-duplication only and still
+# lives until the outermost scope exits.
+_CYCLE_EPOCH = 0
+# Single-flight for ``cached_cycle_value`` (br002): one compute per epoch at a
+# time, so the advisory thread pool runs the bootstrap (and logs its line)
+# once. A new lock per epoch: a leftover thread stuck in an old cycle's compute
+# never blocks a new cycle.
+_CYCLE_COMPUTE_LOCK: threading.RLock = threading.RLock()
 
 
 def warn_once_per_cycle(log: logging.Logger, msg: str, *args: Any) -> None:
@@ -323,10 +338,18 @@ def warn_once_per_cycle(log: logging.Logger, msg: str, *args: Any) -> None:
 
 @contextlib.contextmanager
 def sizing_cycle_cache() -> Iterator[None]:
-    """Reuse one closed-trades read per store for the duration of the block."""
-    global _CYCLE_DEPTH
+    """Reuse one closed-trades read per store for the duration of the block.
+
+    Every entry starts a fresh epoch (empty data caches), so data read before
+    this block began, including by a thread a timed-out step left running, is
+    never reused inside it."""
+    global _CYCLE_DEPTH, _CYCLE_EPOCH, _CYCLE_COMPUTE_LOCK
     with _CYCLE_LOCK:
         _CYCLE_DEPTH += 1
+        _CYCLE_EPOCH += 1
+        _CYCLE_TRADES.clear()
+        _CYCLE_MEMO.clear()
+        _CYCLE_COMPUTE_LOCK = threading.RLock()
     try:
         yield
     finally:
@@ -343,17 +366,19 @@ def cached_closed_trades(transactions_store) -> pd.DataFrame:
 
     Raises whatever the store raises (callers keep their own try/except); a
     failed read is never cached. Returns a copy so a caller cannot mutate the
-    shared frame.
+    shared frame. A read that started before the current scope entry is
+    returned to its caller but never cached.
     """
     with _CYCLE_LOCK:
         active = _CYCLE_DEPTH > 0
+        epoch = _CYCLE_EPOCH
         hit = _CYCLE_TRADES.get(id(transactions_store)) if active else None
     if hit is not None and hit[0] is transactions_store:
         return hit[1].copy()
     df = transactions_store.closed_trades_df()
     if active and isinstance(df, pd.DataFrame):
         with _CYCLE_LOCK:
-            if _CYCLE_DEPTH > 0:
+            if _CYCLE_DEPTH > 0 and _CYCLE_EPOCH == epoch:
                 _CYCLE_TRADES[id(transactions_store)] = (transactions_store, df)
         return df.copy()
     return df
@@ -364,17 +389,28 @@ def cached_cycle_value(transactions_store, key: Any, compute: Callable[[], Any])
 
     Outside ``sizing_cycle_cache()`` it just calls ``compute()`` every time.
     A ``compute`` that raises is never cached. The cached value is shared, so
-    it must be immutable (tuples of numbers).
+    it must be immutable (tuples of numbers). Inside a cycle concurrent callers
+    of the same epoch compute once (the rest wait, then hit); a value computed
+    under an epoch that has since ended is returned but never cached.
     """
     with _CYCLE_LOCK:
         active = _CYCLE_DEPTH > 0
+        epoch = _CYCLE_EPOCH
+        compute_lock = _CYCLE_COMPUTE_LOCK
         hit = _CYCLE_MEMO.get((id(transactions_store), key)) if active else None
     if hit is not None and hit[0] is transactions_store:
         return hit[1]
-    value = compute()
-    if active:
+    if not active:
+        return compute()
+    with compute_lock:
         with _CYCLE_LOCK:
-            if _CYCLE_DEPTH > 0:
+            current = _CYCLE_DEPTH > 0 and _CYCLE_EPOCH == epoch
+            hit = _CYCLE_MEMO.get((id(transactions_store), key)) if current else None
+        if hit is not None and hit[0] is transactions_store:
+            return hit[1]
+        value = compute()
+        with _CYCLE_LOCK:
+            if _CYCLE_DEPTH > 0 and _CYCLE_EPOCH == epoch:
                 _CYCLE_MEMO[(id(transactions_store), key)] = (transactions_store, value)
     return value
 

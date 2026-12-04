@@ -718,8 +718,10 @@ def run_paper_corporate_actions(
     fetched: Dict[str, List[str]] = {"split": [], "dividend": []}
     stopped = False
     gate = _build_gate(store, split_calendar, memo_holds_splits, today, anchors)
-    div_gate = _build_dividend_gate(store, dividend_calendar, memo_holds_dividends, today,
-                                    [s for s in anchors if s in held and s not in checked_divs])
+    div_candidates = [s for s in anchors if s in held and s not in checked_divs]
+    # No symbol needs a dividend decision: do not ask the calendar (it may fetch, metered).
+    div_gate = (_build_dividend_gate(store, dividend_calendar, memo_holds_dividends, today,
+                                     div_candidates) if div_candidates else None)
     for sym in sorted(anchors):
         # One symbol's failure (a "database is locked", a bad row) never skips
         # the rest (CONSTRAINT #6): it is recorded and retried next cycle,

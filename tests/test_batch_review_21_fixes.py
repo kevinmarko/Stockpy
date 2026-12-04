@@ -108,4 +108,5 @@ class TestBr009VolumePointWithoutValueIsSkipped:
             {"date": "20260720000000", "value": 4.0},
             {"date": "20260720120000", "value": "inf"},
         ])
-        assert counts == {"2026-07-20": 4.0}
+        # a day with any invalid point is a gap, never a partial sum (br-22 A4)
+        assert counts == {}

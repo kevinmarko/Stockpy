@@ -321,6 +321,7 @@ _BENIGN_BY_REASON: Dict[str, Tuple[str, ...]] = {
         "data_engine:_FRED_TIMEOUT_ACTIVE", "data_engine:_FRED_TIMEOUT_SAVED",
         "scripts.refresh_validations:_SIGNAL_REPLAY_PANEL_DEPTH", "scripts.refresh_validations:_SIGNAL_REPLAY_PANEL_MEMO",
         "sizing.kelly:_CYCLE_DEPTH", "sizing.kelly:_CYCLE_TRADES", "sizing.kelly:_CYCLE_MEMO", "pipeline.production_steps:run",
+        "sizing.kelly:_CYCLE_EPOCH", "sizing.kelly:_CYCLE_COMPUTE_LOCK",  # per-scope epoch + its single-flight lock (br22 br002/br003)
     ),
     _CONFTEST: (
         "api.control_api:_daemon", "observability.alerts:_dedup_state",
