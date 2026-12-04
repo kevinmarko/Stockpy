@@ -192,6 +192,18 @@ class AsyncPipelineRunner:
         from settings import settings
         ctx.progress = progress
         steps = list(self._steps)
+        # The cycle quote reuse window (data.market_data.cycle_quote_reuse):
+        # set in this task's context, so every step -- and each step's
+        # asyncio.to_thread worker, which copies the context -- may reuse an
+        # FMP quote another step fetched minutes ago. Code outside the cycle
+        # never sees it.
+        from data.market_data import cycle_quote_reuse
+
+        with cycle_quote_reuse(getattr(settings, "CYCLE_QUOTE_REUSE_SECONDS", 0.0)):
+            await self._run_steps(asyncio, settings, ctx, progress, steps)
+
+    async def _run_steps(self, asyncio: Any, settings: Any, ctx: "RunContext",
+                         progress: Optional["ProgressReporter"], steps: List[Any]) -> None:
         index = 0
         count_before = 0
         try:

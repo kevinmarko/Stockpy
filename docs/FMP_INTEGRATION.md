@@ -1400,3 +1400,42 @@ the old serial pass), `::test_quote_pass_of_one_symbol_runs_on_the_calling_threa
   its request and stores each quote as it arrives. So a second batch over an overlapping symbol set (two screens
   pricing positions at once) reuses what the first already fetched instead of asking FMP again. Freshness is unchanged,
   since it is the same cache with the same TTL, and a served quote is never re-stored (that would restart its TTL).
+
+## 27. Quote reuse inside a cycle, and for the fundamentals refresh (2026-12-04)
+
+**Why.** The live FMP ledger for the 13:09 ET cycle on 2026-12-04 showed 217 `/quote` calls in the hour (~97 KB): the
+data engine's fundamentals refresh (52, at :09), paper position marking through `pilots.price_provider` (92, at :14),
+the advisory step's live quotes (56, at :16) and an unlabeled pool (17, at :17). 39 symbols were fetched twice, almost
+all **5–7 minutes apart**. The composite quote cache holds a quote for only `MARKET_DATA_QUOTE_TTL_SECONDS` (30 s), so
+filling it from the data engine (the first idea) would have saved nothing.
+
+**Change (`data/market_data.py`, `pipeline/runner.py`, `pipeline/production_steps.py`; operator-approved 2026-12-04).**
+- **Fundamentals reuse window** `FUNDAMENTALS_QUOTE_REUSE_SECONDS` (default 3900 s, never below the cache TTL): the
+  fundamentals refresh may reuse any caller's usable `/quote` answer from `FMPProvider._quote_memo` up to 65 minutes
+  old, in practice last cycle's marking or advisory quote. That quote only stamps price ratios (P/E, P/B, dividend
+  yield) and refreshes a cached market cap. Measured: 45 of the 13:09 refresh's 52 symbols had another caller's answer
+  inside that window.
+- **Cycle reuse window** `CYCLE_QUOTE_REUSE_SECONDS` (default 480 s): `AsyncPipelineRunner.run` sets a context variable
+  (`data.market_data.cycle_quote_reuse`) for the whole cycle, so a quote fetch inside a step (paper marking, the
+  advisory step's live quote) may reuse an FMP answer up to 8 minutes old instead of a new request. `asyncio.to_thread`
+  copies the context; the advisory step's per-symbol pool submits each job with `contextvars.copy_context().run`; the
+  FMP per-symbol quote pass captures the window on the calling thread and hands it to its workers. A pool that does
+  neither simply fetches fresh (fail-safe direction).
+- **Scope, chosen by the operator ("cycle steps only").** Outside a cycle nothing changes: the Pilots screens, the
+  `/ws/ticks` stream, Quick Trade, the MCP tools and `broker_live_execution_mcp.py`'s pre-trade risk check keep the 30 s
+  cache and ask FMP for a fresh quote. Paper fills never read either cache (`FMPPaperBroker` calls `fmp_client.quote`
+  itself), so fill prices are as fresh as before.
+- **Honest ageing.** A re-served quote carries `Quote.fetched_at` (its real fetch time, not part of equality), and
+  `_QuoteCache.put` ages it from that time, so a reused 7-minute-old quote is already expired in the 30 s cache and a
+  reader outside the cycle never gets it. An unreadable or future fetch time is not cached. Unusable answers are never
+  kept or reused (CONSTRAINT #4).
+
+**What it does to paper.** Inside a cycle, position marks and the advisory step's `current_price` (which also becomes
+the Robinhood queue intent's decision price; the `rh-*` agents still re-quote live before anything is placed) can be up
+to 8 minutes old. `price_provider`'s frozen-quote check (a quote from before the last completed session) is unaffected.
+Fundamentals price ratios can use a price up to 65 minutes old.
+
+Defaults changed: `CYCLE_QUOTE_REUSE_SECONDS` = 480 (new; 0 = off) and `FUNDAMENTALS_QUOTE_REUSE_SECONDS` = 3900 (new;
+before, the fundamentals reuse window was the 30 s cache TTL). Tests: `tests/test_market_data_cycle_quote_reuse.py`,
+`tests/test_fmp_pr8_quote_once_ttm_cache.py` (window edges). Measure after deploy with the `fmp-usage-measure` skill:
+the data engine's and `pilots.price_provider`'s repeat `/quote` calls inside one cycle should fall.
