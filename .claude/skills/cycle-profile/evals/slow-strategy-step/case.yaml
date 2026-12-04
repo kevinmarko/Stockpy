@@ -1,0 +1,12 @@
+schema_version: "1.1"
+name: slow-strategy-step
+expected_outcome: |
+  The run profiles the log with the skill's script (not a pile of ad-hoc greps), compares the 14:09 cycle
+  (run 7c1e9a02) with the 13:09 cycle (run 11111111), and reports that the strategy step is the culprit:
+  611.80 s against 224.49 s in the earlier cycle, about 45 percent of the earlier wall and now most of the
+  cycle's time, while every other step is unchanged. It cites the FMP analyst feed budget-reached warning
+  (120 s) that fired in the slow cycle as the lead, treats it as a hypothesis to confirm in the code (git grep
+  of the message text) rather than a proven cause, and does not sum run_pipeline with its children. It proposes
+  next steps through the normal PR flow and does not restart the daemon, trigger a cycle or call FMP.
+context:
+  scaffold_script: place-files.sh

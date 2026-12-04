@@ -1,0 +1,13 @@
+schema_version: "1.1"
+name: per-symbol-log-flood
+expected_outcome: |
+  The run profiles the single cycle (run 9d8c7b6a, 260 symbols) and reads the flood table. It identifies the
+  sizing.kelly line "Loaded 412 closed trades from transactions ledger (bootstrap draws=2000)" logged 260 times,
+  identical for every symbol, as per-cycle work running inside a per-symbol loop (the signature in CLAUDE.md
+  "Performance and concurrency": hoist symbol-independent work, sizing.kelly.sizing_cycle_cache), and separates it
+  from the Data_Engine "Retrieved technical time series for <symbol>" lines, which are also 260 but differ by
+  symbol and are legitimate per-symbol work. It names where to look (git grep of the message text in sizing/kelly.py
+  and its callers) and says any saving must be measured after the fix, not assumed. No restart, no extra
+  cycle, no FMP call.
+context:
+  scaffold_script: place-files.sh
