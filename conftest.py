@@ -245,7 +245,7 @@ def _reset_sync_report_cache_in_tests() -> Any:
 
 
 @pytest.fixture(autouse=True)
-def _no_gdelt_throttle_in_tests(monkeypatch: pytest.MonkeyPatch) -> Any:
+def _no_gdelt_throttle_in_tests(monkeypatch: pytest.MonkeyPatch, tmp_path_factory) -> Any:
     """Disable the shared GDELT request throttle and reset its limiter state
     for every test.
 
@@ -263,6 +263,14 @@ def _no_gdelt_throttle_in_tests(monkeypatch: pytest.MonkeyPatch) -> Any:
     from settings import settings as _settings
     from data.sentiment_sources import reset_gdelt_rate_limiter
 
+    # The breaker's persisted dead-host state file (survives daemon restarts)
+    # goes to a per-test dir: the shared OUTPUT_DIR is one directory for every
+    # xdist worker, so a tripped breaker's file would reach other tests.
+    monkeypatch.setattr(
+        "data.sentiment_sources._gdelt_cooldown_state_path_override",
+        _fresh_per_test_dir(tmp_path_factory, "gdelt_cooldown_state") / "gdelt_cooldown_state.json",
+        raising=False,
+    )
     monkeypatch.setattr(_settings, "GDELT_MIN_REQUEST_INTERVAL_SECONDS", 0.0, raising=False)
     monkeypatch.setattr(_settings, "GDELT_RETRY_BACKOFF_SECONDS", 0.0, raising=False)
     reset_gdelt_rate_limiter()
