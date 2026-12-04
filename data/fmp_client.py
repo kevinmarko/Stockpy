@@ -119,6 +119,7 @@ from urllib.parse import quote_plus as _urlquote_plus
 from zoneinfo import ZoneInfo
 
 import requests
+from requests.adapters import HTTPAdapter
 
 logger = logging.getLogger(__name__)
 
@@ -427,6 +428,67 @@ def _redact_secrets(text: Any, api_key: Optional[str] = None) -> str:
         return out
     except Exception:  # noqa: BLE001 -- a redactor must never be the thing that raises
         return "<message withheld: could not be redacted>"
+
+
+# ---------------------------------------------------------------------------
+# Connection reuse (2026-12-04). A bare ``requests.get`` builds a throwaway
+# Session, so every FMP request paid a fresh TCP + TLS handshake (~0.1 s each,
+# ~520 calls per cycle). One ``requests.Session`` PER THREAD keeps the
+# connection to the FMP host alive between calls. A Session is not guaranteed
+# thread-safe, so it is never shared across threads (``data_engine`` calls
+# ``_fmp_get`` from an 8-thread pool). ``max_retries=0`` keeps ``_fmp_get``'s
+# own loop the only retry logic; the single exception is ``_http_get`` below,
+# which replays a request once when a REUSED connection turns out to have been
+# closed by the server.
+_http_local = threading.local()
+
+# ``requests.get`` as captured at import. ~260 tests patch
+# ``fmp_client.requests.get``; while it is not this original function the
+# helper calls ``requests.get`` exactly as before, so those patches still see
+# every request (and the session path is only taken for real traffic).
+_ORIGINAL_REQUESTS_GET = requests.get
+
+
+def _new_http_session() -> requests.Session:
+    session = requests.Session()
+    adapter = HTTPAdapter(pool_connections=1, pool_maxsize=2, max_retries=0)
+    session.mount("https://", adapter)
+    session.mount("http://", adapter)
+    return session
+
+
+def _http_get(url: str, params: Dict[str, Any], timeout: float) -> requests.Response:
+    """GET ``url`` over this thread's keep-alive Session (see above)."""
+    if requests.get is not _ORIGINAL_REQUESTS_GET:
+        return requests.get(url, params=params, timeout=timeout)
+    session = getattr(_http_local, "session", None)
+    reused = session is not None and getattr(_http_local, "used", False)
+    if session is None:
+        session = _http_local.session = _new_http_session()
+        _http_local.used = False
+    try:
+        resp = session.get(url, params=params, timeout=timeout)
+        _http_local.used = True
+        return resp
+    except (requests.exceptions.ConnectTimeout, requests.exceptions.ReadTimeout):
+        raise
+    except requests.exceptions.ConnectionError:
+        # A pooled connection the server closed while idle can fail on first
+        # use. Drop the session and replay ONCE on a fresh connection, only
+        # when this session had already served a request (a first-use failure
+        # is a real connection problem and goes to ``_fmp_get`` unchanged).
+        _http_local.session = None
+        try:
+            session.close()
+        except Exception:  # noqa: BLE001
+            pass
+        if not reused:
+            raise
+        session = _http_local.session = _new_http_session()
+        _http_local.used = False
+        resp = session.get(url, params=params, timeout=timeout)
+        _http_local.used = True
+        return resp
 
 
 def reset_fmp_rate_limiter() -> None:
@@ -1016,7 +1078,7 @@ def _fmp_get(path: str, params: Optional[Dict[str, Any]] = None, *, job: Any = N
         _bump(path, "calls")
         transport_error: Optional[str] = None
         try:
-            resp = requests.get(url, params=query, timeout=timeout)
+            resp = _http_get(url, query, timeout)
         except Exception as exc:
             fmp_usage.record(path, nbytes=None, status=None, kind="transport", job=job, **attribution)
             # A transport error (read timeout / DNS / connection reset) is NOT

@@ -185,10 +185,16 @@ def test_fmp_client_holds_the_only_requests_get_to_fmp():
     tree = ast.parse(src)
     gets = [n for n in ast.walk(tree) if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
             and n.func.attr == "get" and isinstance(n.func.value, ast.Name) and n.func.value.id == "requests"]
-    assert len(gets) == 1, f"data/fmp_client.py must have exactly one requests.get (in _fmp_get): {len(gets)}"
+    # Since 2026-12-04 the one literal ``requests.get`` is the test-compat path of ``_http_get``
+    # (the keep-alive Session path uses ``session.get``); ``_fmp_get`` is its only caller.
+    assert len(gets) == 1, f"data/fmp_client.py must have exactly one requests.get (in _http_get): {len(gets)}"
     enclosing = [f.name for f in ast.walk(tree) if isinstance(f, ast.FunctionDef)
                  and any(g is n for n in ast.walk(f) for g in gets)]
-    assert enclosing == ["_fmp_get"]
+    assert enclosing == ["_http_get"]
+    callers = [f.name for f in ast.walk(tree) if isinstance(f, ast.FunctionDef)
+               and any(isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "_http_get"
+                       for n in ast.walk(f))]
+    assert callers == ["_fmp_get"]
     for path in _production_files():
         rel = path.relative_to(REPO_ROOT).as_posix()
         if rel in HOST_ALLOWLIST:
