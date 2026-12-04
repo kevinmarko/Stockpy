@@ -92,3 +92,22 @@ expiry, two successes clear it).
 cooldown, success clears the file, corrupt and missing file, unwritable path, clock-skew cap, both
 consumers, skipped request cost, waiter re-check, probe bound). On origin/main sources 28 of its 30
 tests fail; the two that pass there are pins of fail-open behaviour.
+
+## Measured after deploy (2026-12-04, 09:09 ET cycle, run 66931abd)
+
+First cycle on 8ef97fb4 + #1659, cold (CNN-LSTM refit) and under memory pressure "warn" (2.9 GiB free).
+
+- No `GDELTSource` call in the cycle (the stop-gap holds), and the cooldown state file
+  `OUTPUT_DIR/gdelt_cooldown_state.json` was written for the first time at 09:14 (trips 1). A
+  "restored" log line can only appear after a later restart.
+- The sentiment ingestion budget (60 s) was **still exceeded**, so GDELT was not its only cause.
+  The second cause is EDGAR: the submissions download per symbol (serialized behind the SEC
+  throttle) used the rest of the budget, and when the deadline hits every remaining symbol loses
+  every source. Fix in [#1662](https://github.com/kevinmarko/Stockpy/pull/1662) (stop EDGAR
+  downloads at the cycle deadline or at a budget share, one summary line per cycle); nothing is
+  lost by a skipped download because the archive's high-water mark sets the next `since` window.
+- Strategy step 239 s; its feeds phase 123 s, of which attention (Wikipedia/pytrends, mostly 429s)
+  58.8 s and FMP analyst 41.0 s (37 of 84 symbols deferred by the analyst budget). The post phase
+  (40 s) is mostly 92 serial FMP `/quote` calls opening a new TLS connection each, addressed in
+  [#1661](https://github.com/kevinmarko/Stockpy/pull/1661) (keep-alive session).
+- Cycle wall 581 s (08:09: 383 s); 0 errors, 0 tracebacks.
