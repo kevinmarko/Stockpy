@@ -35,6 +35,7 @@ import asyncio
 import logging
 import math
 import os
+import contextvars
 import threading
 import time
 from datetime import datetime, timedelta, timezone
@@ -1680,11 +1681,13 @@ class TrendVolatilityStep(PipelineStep):
 
 
 class _PhaseClock:
-    """Wall-clock seconds per named phase of one ProcessingStep run.
+    """Wall-clock seconds per named phase of one pipeline step run.
 
     Measurement only: it never touches the step's data, and its log call
     swallows its own failures (CONSTRAINT #6), so the step's output is
     identical with or without it (``tests/test_processing_step_phase_timings.py``).
+    This class is ProcessingStep's clock; ``_StrategyPhaseClock`` reuses its
+    timing machinery with StrategyEvalStep's phase names and line format.
     """
 
     PHASES = ("macro_regime", "technical", "fund_dtos", "fundamental",
@@ -1693,14 +1696,32 @@ class _PhaseClock:
     def __init__(self) -> None:
         self.seconds: Dict[str, float] = {}
         self._t0: Dict[str, float] = {}
+        self._lock = threading.Lock()
 
     def start(self, name: str) -> None:
-        self._t0[name] = time.perf_counter()
+        try:
+            t0 = time.perf_counter()
+            with self._lock:
+                self._t0[name] = t0
+        except Exception:  # noqa: BLE001 - measurement never breaks the step
+            pass
 
     def stop(self, name: str) -> None:
-        t0 = self._t0.pop(name, None)
-        if t0 is not None:
-            self.seconds[name] = self.seconds.get(name, 0.0) + (time.perf_counter() - t0)
+        try:
+            now = time.perf_counter()
+            with self._lock:
+                t0 = self._t0.pop(name, None)
+                if t0 is not None:
+                    self.seconds[name] = self.seconds.get(name, 0.0) + (now - t0)
+        except Exception:  # noqa: BLE001 - measurement never breaks the step
+            pass
+
+    def close_open(self) -> None:
+        """Record every span still open (the step raised mid-phase)."""
+        with self._lock:
+            names = list(self._t0)
+        for name in names:
+            self.stop(name)
 
     def __call__(self, name: str) -> "_PhaseSpan":
         return _PhaseSpan(self, name)
@@ -1714,6 +1735,40 @@ class _PhaseClock:
             )
         except Exception as exc:  # noqa: BLE001 - logging only
             telemetry.debug("Processing phase timing log failed: %s", exc)
+
+
+class _StrategyPhaseClock(_PhaseClock):
+    """StrategyEvalStep's phase clock: eight serial buckets plus the feed
+    sub-spans nested inside ``feeds``. A phase that never ran (a failure
+    before it, or no span for it) is omitted from the line, never shown as
+    a fabricated 0.00s (CONSTRAINT #4)."""
+
+    PHASES = ("paper_features", "pre_compute", "pit_snapshot", "feeds",
+              "scoring_setup", "aggregate", "per_symbol", "post")
+    FEED_PHASES = ("sector_heat", "trends", "fmp_analyst", "fmp_earnings",
+                   "fmp_insider", "fmp_sector", "fmp_econ", "attention")
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.n_scored: Optional[int] = None
+
+    def log(self, wall_s: float) -> None:  # type: ignore[override]
+        try:
+            with self._lock:
+                seconds = dict(self.seconds)
+            main = " ".join(f"{k}={seconds[k]:.2f}s" for k in self.PHASES if k in seconds)
+            feeds = " ".join(f"{k}={seconds[k]:.2f}s" for k in self.FEED_PHASES if k in seconds)
+            scored = f"{int(self.n_scored)} symbols scored" if self.n_scored is not None else "symbols scored n/a"
+            body = main + (" | feeds: " + feeds if feeds else "")
+            telemetry.info(
+                "Strategy phases (%s, step wall=%.2fs; seconds, serial): %s",
+                scored, float(wall_s), body,
+            )
+        except Exception as exc:  # noqa: BLE001 - logging only
+            try:
+                telemetry.debug("Strategy phase timing log failed: %s", exc)
+            except Exception:  # noqa: BLE001
+                pass
 
 
 class _PhaseSpan:
@@ -3977,6 +4032,48 @@ def _publish_dynamic_signal_weights(
         telemetry.warning("Signal score panel write failed (non-fatal): %s", exc)
 
 
+_STRATEGY_CLOCK: "contextvars.ContextVar[Optional[_StrategyPhaseClock]]" = contextvars.ContextVar(
+    "strategy_phase_clock", default=None,
+)
+
+
+def _current_strategy_clock() -> "_StrategyPhaseClock":
+    """The running ``StrategyEvalStep.run``'s clock (a throwaway one when
+    the body runs without the decorator, so spans are always safe)."""
+    clock = _STRATEGY_CLOCK.get()
+    return clock if clock is not None else _StrategyPhaseClock()
+
+
+def _strategy_phase_timed(fn):
+    """Give ``fn`` a ``_StrategyPhaseClock`` and log its ONE "Strategy phases"
+    INFO line per call, from a ``finally`` so a step that raises midway still
+    logs the phases it finished. Measurement only: the clock and the log can
+    never raise out of here (CONSTRAINT #6), so ``fn``'s result and exception
+    flow are exactly what they were without it."""
+    import functools
+
+    @functools.wraps(fn)
+    def _wrapped(*args, **kwargs):
+        clock = _StrategyPhaseClock()
+        try:
+            step_t0: Optional[float] = time.perf_counter()
+        except Exception:  # noqa: BLE001 - measurement never breaks the step
+            step_t0 = None
+        token = _STRATEGY_CLOCK.set(clock)
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            _STRATEGY_CLOCK.reset(token)
+            try:
+                clock.close_open()
+                wall = (time.perf_counter() - step_t0) if step_t0 is not None else float("nan")
+                clock.log(wall)
+            except Exception:  # noqa: BLE001 - logging only
+                pass
+
+    return _wrapped
+
+
 def _in_sizing_cycle_cache(fn):
     """Run ``fn`` inside ``sizing.kelly.sizing_cycle_cache()``: one closed-trades
     read (and one Kelly bootstrap) per cycle instead of one per symbol
@@ -3997,8 +4094,13 @@ class StrategyEvalStep(PipelineStep):
     name = "strategy"
     
     @_in_sizing_cycle_cache
+    @_strategy_phase_timed
     def run(self, ctx: RunContext) -> None:
         """Evaluate the strategy and apply the holding-aware advisory overlay."""
+        # Phase timer (measurement only): the ``_strategy_phase_timed``
+        # decorator owns the clock and logs its one line; the body only adds
+        # spans. See ``_StrategyPhaseClock``.
+        clock = _current_strategy_clock()
         from main_orchestrator import StrategyEngine, EvaluationEngine, MarketBarDTO, FundamentalDataDTO, global_registry, SignalContext, DualMomentumAllocator
 
         telemetry.info("Routing data through Strategy and Evaluation Engines...")
@@ -4034,11 +4136,12 @@ class StrategyEvalStep(PipelineStep):
         # anything (CONSTRAINT #4). Dead-lettered (CONSTRAINT #6): a failure
         # here logs and never aborts the pipeline.
         pit_as_of = pd.Timestamp(datetime.now(timezone.utc)).normalize()
-        try:
-            from ml.training_data import populate_live_paper_features
-            populate_live_paper_features(ctx.dashboard_df, pit_as_of)
-        except Exception as exc:
-            telemetry.warning(f"Failed to populate live paper features: {exc}")
+        with clock("paper_features"):
+            try:
+                from ml.training_data import populate_live_paper_features
+                populate_live_paper_features(ctx.dashboard_df, pit_as_of)
+            except Exception as exc:
+                telemetry.warning(f"Failed to populate live paper features: {exc}")
 
         engines = ctx.engine_context
         se = (engines.strategy_engine if engines is not None and engines.strategy_engine is not None
@@ -4071,13 +4174,14 @@ class StrategyEvalStep(PipelineStep):
             macro=ctx.macro_dto,
         )
 
-        try:
-            from ml.meta_bootstrap import bootstrap_meta_registry
-            bootstrap_meta_registry()
-        except Exception as meta_exc:
-            telemetry.warning("Meta-labeler bootstrap failed (%s); continuing.", meta_exc)
+        with clock("pre_compute"):
+            try:
+                from ml.meta_bootstrap import bootstrap_meta_registry
+                bootstrap_meta_registry()
+            except Exception as meta_exc:
+                telemetry.warning("Meta-labeler bootstrap failed (%s); continuing.", meta_exc)
 
-        global_registry.run_pre_compute(ctx.dashboard_df, shared_context)
+            global_registry.run_pre_compute(ctx.dashboard_df, shared_context)
         ctx.context_extras["shared_context"] = shared_context
 
         # PIT snapshot capture. Skipped on a synthetic cycle: the store keeps
@@ -4086,28 +4190,29 @@ class StrategyEvalStep(PipelineStep):
         if settings.PIT_CAPTURE_ENABLED and _writes_blocked():
             telemetry.info("PIT snapshot not written: synthetic-data or abandoned cycle.")
         elif settings.PIT_CAPTURE_ENABLED:
-            try:
-                from ml.feature_engineering import build_pit_feature_matrix
-                from ml.data.store import PITFeatureStore
+            with clock("pit_snapshot"):
+                try:
+                    from ml.feature_engineering import build_pit_feature_matrix
+                    from ml.data.store import PITFeatureStore
 
-                # pit_as_of/populate_live_paper_features already ran at the top
-                # of this step's run() (before run_pre_compute() and before
-                # this copy is taken) -- reusing the same timestamp here keeps
-                # the written PIT snapshot's as_of_date consistent with what
-                # the paper_* features were computed against.
-                pit_df = ctx.dashboard_df.copy()
-                if 'Symbol' in pit_df.columns:
-                    pit_df = pit_df.set_index('Symbol')
-                pit_vix = getattr(ctx.macro_dto, 'vix_value', None)
+                    # pit_as_of/populate_live_paper_features already ran at the top
+                    # of this step's run() (before run_pre_compute() and before
+                    # this copy is taken) -- reusing the same timestamp here keeps
+                    # the written PIT snapshot's as_of_date consistent with what
+                    # the paper_* features were computed against.
+                    pit_df = ctx.dashboard_df.copy()
+                    if 'Symbol' in pit_df.columns:
+                        pit_df = pit_df.set_index('Symbol')
+                    pit_vix = getattr(ctx.macro_dto, 'vix_value', None)
 
-                pit_feat = build_pit_feature_matrix(
-                    pit_df, as_of_date=pit_as_of, macro_vix=pit_vix,
-                )
-                pit_feat = pit_feat.copy()
-                pit_feat.attrs = {}
-                PITFeatureStore().write(pit_as_of, pit_feat)
-            except Exception as pit_exc:
-                telemetry.warning("PIT snapshot capture failed (non-fatal): %s", pit_exc)
+                    pit_feat = build_pit_feature_matrix(
+                        pit_df, as_of_date=pit_as_of, macro_vix=pit_vix,
+                    )
+                    pit_feat = pit_feat.copy()
+                    pit_feat.attrs = {}
+                    PITFeatureStore().write(pit_as_of, pit_feat)
+                except Exception as pit_exc:
+                    telemetry.warning("PIT snapshot capture failed (non-fatal): %s", pit_exc)
 
         for col in ('Value_Z', 'Quality_Z', 'LowVol_Z', 'Size_Z', 'Multifactor_Composite'):
             ctx.dashboard_df[col] = float('nan')
@@ -4162,10 +4267,17 @@ class StrategyEvalStep(PipelineStep):
         # computation failure, or for a sector the GDELT query didn't cover.
         # See data/sentiment_sources.py::compute_sector_heat_factors and
         # docs/signals/sector_heat_factor.md.
-        _apply_sector_heat_factor(ctx.dashboard_df)
+        # Phase clock: ``feeds`` spans this whole block through the attention
+        # score (start/stop rather than ``with``: ~100 lines of block would
+        # re-indent into an unreviewable diff; ``close_open`` records it if
+        # a feed raises). Its sub-spans below are nested inside it.
+        clock.start("feeds")
+        with clock("sector_heat"):
+            _apply_sector_heat_factor(ctx.dashboard_df)
 
         # Google Trends Abnormal Search Volume Index (ASVI)
-        _apply_google_trends_asvi(ctx.dashboard_df)
+        with clock("trends"):
+            _apply_google_trends_asvi(ctx.dashboard_df)
 
         # Semantic Related Sector Selection (sector_selection_engine.py) --
         # persists each tracked symbol's top-N related-sector ranking so the
@@ -4207,20 +4319,25 @@ class StrategyEvalStep(PipelineStep):
         _fmp_total_deadline = _time.monotonic() + _fmp_max_seconds
         _fmp_min_reservation = min(FMP_FEED_MIN_RESERVATION_SECONDS, _fmp_max_seconds)
 
-        _apply_fmp_analyst(
-            ctx.dashboard_df,
-            deadline=_fmp_next_feed_deadline(_fmp_total_deadline, _fmp_min_reservation, 3),
-        )
-        _apply_fmp_earnings(
-            ctx.dashboard_df,
-            deadline=_fmp_next_feed_deadline(_fmp_total_deadline, _fmp_min_reservation, 2),
-        )
-        _apply_fmp_insider(
-            ctx.dashboard_df,
-            deadline=_fmp_next_feed_deadline(_fmp_total_deadline, _fmp_min_reservation, 1),
-        )
-        _apply_fmp_sector(ctx.dashboard_df)
-        _apply_fmp_econ_calendar(ctx.dashboard_df)
+        with clock("fmp_analyst"):
+            _apply_fmp_analyst(
+                ctx.dashboard_df,
+                deadline=_fmp_next_feed_deadline(_fmp_total_deadline, _fmp_min_reservation, 3),
+            )
+        with clock("fmp_earnings"):
+            _apply_fmp_earnings(
+                ctx.dashboard_df,
+                deadline=_fmp_next_feed_deadline(_fmp_total_deadline, _fmp_min_reservation, 2),
+            )
+        with clock("fmp_insider"):
+            _apply_fmp_insider(
+                ctx.dashboard_df,
+                deadline=_fmp_next_feed_deadline(_fmp_total_deadline, _fmp_min_reservation, 1),
+            )
+        with clock("fmp_sector"):
+            _apply_fmp_sector(ctx.dashboard_df)
+        with clock("fmp_econ"):
+            _apply_fmp_econ_calendar(ctx.dashboard_df)
 
         # Wikipedia-pageviews investor-attention feature (follow-on branch
         # to PR #416/#417) -- data/attention_sources.py
@@ -4234,22 +4351,24 @@ class StrategyEvalStep(PipelineStep):
         # article-title resolution -- see that module's docstring for the
         # documented ticker->title-resolution limitation.
         ctx.dashboard_df['Attention_Score'] = float('nan')
-        try:
-            from data.attention_sources import compute_attention_scores_for_universe
-            _attn_fund_dtos = ctx.context_extras.get("fund_dtos", {}) or {}
-            _attn_company_names = {
-                sym: dto.company_name for sym, dto in _attn_fund_dtos.items() if dto is not None
-            }
-            attention_scores = compute_attention_scores_for_universe(
-                ctx.dashboard_df['Symbol'].tolist(), _attn_company_names,
-            )
-        except Exception as attention_exc:
-            telemetry.warning("Attention score computation failed (non-fatal): %s", attention_exc)
-            attention_scores = {}
-        if attention_scores:
-            ctx.dashboard_df['Attention_Score'] = ctx.dashboard_df['Symbol'].map(
-                lambda x: attention_scores.get(x, float('nan'))
-            )
+        with clock("attention"):
+            try:
+                from data.attention_sources import compute_attention_scores_for_universe
+                _attn_fund_dtos = ctx.context_extras.get("fund_dtos", {}) or {}
+                _attn_company_names = {
+                    sym: dto.company_name for sym, dto in _attn_fund_dtos.items() if dto is not None
+                }
+                attention_scores = compute_attention_scores_for_universe(
+                    ctx.dashboard_df['Symbol'].tolist(), _attn_company_names,
+                )
+            except Exception as attention_exc:
+                telemetry.warning("Attention score computation failed (non-fatal): %s", attention_exc)
+                attention_scores = {}
+            if attention_scores:
+                ctx.dashboard_df['Attention_Score'] = ctx.dashboard_df['Symbol'].map(
+                    lambda x: attention_scores.get(x, float('nan'))
+                )
+        clock.stop("feeds")
 
         # docs/plans/CONFIG_SCHEMA_PLAN.md Phase C1 — four of the five ADVISORY
         # METADATA columns (config.COLUMN_SCHEMA's "# --- ADVISORY METADATA ---"
@@ -4289,19 +4408,20 @@ class StrategyEvalStep(PipelineStep):
         # DISPLAY value (the latest trade, open or closed); scoring is done by then.
         from pipeline.advisory_inputs import build_scoring_edge_ratio_map
 
-        try:
-            _edge_store = se.transactions_store
-        except Exception as exc:  # noqa: BLE001 - unmeasured Edge Ratio, never a crash
-            logger.debug("Scoring Edge Ratio: no transactions store (%s)", exc)
-            _edge_store = None
-        scoring_edge_map = build_scoring_edge_ratio_map(
-            {t: ctx.tech_raw[t] for t in ctx.symbols if t in (ctx.tech_raw or {})},
-            _edge_store,
-        )
-        ctx.dashboard_df['Edge Ratio'] = (
-            ctx.dashboard_df['Symbol'].map(scoring_edge_map).astype(float)
-            if scoring_edge_map else MISSING_EDGE_RATIO
-        )
+        with clock("scoring_setup"):
+            try:
+                _edge_store = se.transactions_store
+            except Exception as exc:  # noqa: BLE001 - unmeasured Edge Ratio, never a crash
+                logger.debug("Scoring Edge Ratio: no transactions store (%s)", exc)
+                _edge_store = None
+            scoring_edge_map = build_scoring_edge_ratio_map(
+                {t: ctx.tech_raw[t] for t in ctx.symbols if t in (ctx.tech_raw or {})},
+                _edge_store,
+            )
+            ctx.dashboard_df['Edge Ratio'] = (
+                ctx.dashboard_df['Symbol'].map(scoring_edge_map).astype(float)
+                if scoring_edge_map else MISSING_EDGE_RATIO
+            )
         eval_results = {}
         dead_letter_entries = []
         fund_dtos = ctx.context_extras.get("fund_dtos", {})
@@ -4320,7 +4440,8 @@ class StrategyEvalStep(PipelineStep):
 
         # Per-cycle input coverage, measured on the dashboard BEFORE any of
         # the fills below (observability only: nothing reads it to decide).
-        input_coverage = _compute_input_coverage(ctx.dashboard_df, fund_dtos)
+        with clock("scoring_setup"):
+            input_coverage = _compute_input_coverage(ctx.dashboard_df, fund_dtos)
 
         # -- Vectorized Signal Aggregation --
         # ONE input builder for both scoring paths (_build_scoring_inputs:
@@ -4331,9 +4452,10 @@ class StrategyEvalStep(PipelineStep):
         # (plan .claude/scoring_parity_and_input_defaults_implementation_plan.md
         # Phase 2; reasons A, B, C1). Missing-value rules per input are in
         # _build_scoring_inputs' docstring.
-        vec_df, scoring_fundamentals = _build_scoring_inputs(
-            ctx.dashboard_df, fund_dtos, trend_vol_indicators,
-        )
+        with clock("scoring_setup"):
+            vec_df, scoring_fundamentals = _build_scoring_inputs(
+                ctx.dashboard_df, fund_dtos, trend_vol_indicators,
+            )
         scoring_context_extras = _scoring_context_extras(shared_context)
 
         from signals.base import SignalContext
@@ -4354,39 +4476,41 @@ class StrategyEvalStep(PipelineStep):
         # BEFORE scoring, so in "on" mode the aggregator's resolver applies
         # today's vector. Computed but not persisted on a synthetic cycle.
         # off -> None. Never raises (signals/dynamic_weights.py).
-        dynamic_decision = _refresh_dynamic_signal_weights(ctx, persist=not _writes_blocked())
+        with clock("scoring_setup"):
+            dynamic_decision = _refresh_dynamic_signal_weights(ctx, persist=not _writes_blocked())
         aggregator = SignalAggregator(global_registry)
-        try:
-            vectorized_results = aggregator.aggregate_vectorized(vec_df, sig_ctx)
-        except Exception as vec_exc:
-            # Dead-letter, don't crash: a bug in any one vectorized signal
-            # module must not abort the whole cycle. Falling back to {} makes
-            # every ticker's precomputed_signal_tuple=None below, which routes
-            # evaluate_security() through the per-ticker aggregator.aggregate()
-            # path -- with the SAME inputs and pre-computed context as the
-            # vectorized path (one builder), so its scores are comparable.
-            # Grep-able: "scoring_path=per_ticker_fallback"; input_coverage
-            # records it for the snapshot.
-            input_coverage["scoring_path"] = SCORING_PATH_PER_TICKER_FALLBACK
-            input_coverage["scoring_path_error"] = type(vec_exc).__name__
-            telemetry.warning(
-                "scoring_path=per_ticker_fallback: aggregate_vectorized failed universe-wide "
-                "(%s: %s); falling back to per-ticker aggregate() for this cycle.",
-                type(vec_exc).__name__, vec_exc,
-            )
-            vectorized_results = {}
-        else:
-            input_coverage["scoring_path"] = SCORING_PATH_VECTORIZED
-            input_coverage["scoring_path_error"] = None
-        # Core-input coverage floor (signals/aggregator.py): the tickers held
-        # at "HOLD (insufficient data)". Computed once from the shared inputs
-        # with the aggregator's own rule, so it is the same set on either path.
-        try:
-            from signals.aggregator import core_input_coverage
-            insufficient_data = core_input_coverage(vec_df, global_registry, ctx.macro_dto)
-        except Exception as floor_exc:  # noqa: BLE001 -- labels/telemetry only
-            telemetry.warning("Coverage-floor labelling failed (non-fatal): %s", floor_exc)
-            insufficient_data = {}
+        with clock("aggregate"):
+            try:
+                vectorized_results = aggregator.aggregate_vectorized(vec_df, sig_ctx)
+            except Exception as vec_exc:
+                # Dead-letter, don't crash: a bug in any one vectorized signal
+                # module must not abort the whole cycle. Falling back to {} makes
+                # every ticker's precomputed_signal_tuple=None below, which routes
+                # evaluate_security() through the per-ticker aggregator.aggregate()
+                # path -- with the SAME inputs and pre-computed context as the
+                # vectorized path (one builder), so its scores are comparable.
+                # Grep-able: "scoring_path=per_ticker_fallback"; input_coverage
+                # records it for the snapshot.
+                input_coverage["scoring_path"] = SCORING_PATH_PER_TICKER_FALLBACK
+                input_coverage["scoring_path_error"] = type(vec_exc).__name__
+                telemetry.warning(
+                    "scoring_path=per_ticker_fallback: aggregate_vectorized failed universe-wide "
+                    "(%s: %s); falling back to per-ticker aggregate() for this cycle.",
+                    type(vec_exc).__name__, vec_exc,
+                )
+                vectorized_results = {}
+            else:
+                input_coverage["scoring_path"] = SCORING_PATH_VECTORIZED
+                input_coverage["scoring_path_error"] = None
+            # Core-input coverage floor (signals/aggregator.py): the tickers held
+            # at "HOLD (insufficient data)". Computed once from the shared inputs
+            # with the aggregator's own rule, so it is the same set on either path.
+            try:
+                from signals.aggregator import core_input_coverage
+                insufficient_data = core_input_coverage(vec_df, global_registry, ctx.macro_dto)
+            except Exception as floor_exc:  # noqa: BLE001 -- labels/telemetry only
+                telemetry.warning("Coverage-floor labelling failed (non-fatal): %s", floor_exc)
+                insufficient_data = {}
         input_coverage["insufficient_data"] = len(insufficient_data)
         # Tickers whose evaluate_security() call had no vectorized tuple and so
         # ran the per-ticker aggregate() (every scored ticker on a fallback
@@ -4394,6 +4518,9 @@ class StrategyEvalStep(PipelineStep):
         per_ticker_scored = 0
         # -----------------------------------
 
+        # Phase clock: ``per_symbol`` is the whole serial loop (start/stop, not
+        # ``with``: re-indenting ~100 lines would bury the bit-identical diff).
+        clock.start("per_symbol")
         for row in ctx.dashboard_df.to_dict('records'):
             ticker = row['Symbol']
             # The scoring price (_scoring_price): rows without a finite
@@ -4524,6 +4651,10 @@ class StrategyEvalStep(PipelineStep):
                     "Dead-lettered %s at stage=%s: %s", ticker, stage, ticker_exc,
                     exc_info=True,
                 )
+
+        clock.stop("per_symbol")
+        clock.n_scored = len(eval_results)
+        clock.start("post")  # everything after the loop, up to the coverage log
 
         # Write dead-letter. Skipped on a synthetic cycle: the rewrite would
         # replace (or, with no failures, "clear") the last REAL cycle's report
@@ -4915,6 +5046,7 @@ class StrategyEvalStep(PipelineStep):
             ctx.dashboard_df.attrs[_SCORING_PATH_KEY] = input_coverage["scoring_path"]
         except Exception as attrs_exc:  # noqa: BLE001 -- telemetry only
             telemetry.debug("input_coverage attrs not attached: %s", attrs_exc)
+        clock.stop("post")
         telemetry.info("Scoring input coverage: %s", _format_input_coverage(input_coverage))
 
 

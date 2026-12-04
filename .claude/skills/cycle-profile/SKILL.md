@@ -94,6 +94,21 @@ Each cycle prints, in this order:
    so they add up to more than the step wall (450 s over 8 workers is about
    56 s of wall). Read them as shares of the work, not as wall time.
    `tracker_lock_wait` above zero means writers are contending.
+   **Strategy phases** (`strategy:` line, from the one `Strategy phases (...)`
+   INFO line `StrategyEvalStep` logs per cycle): the step wall, the symbols
+   scored, then **serial wall seconds** per bucket in order: `paper_features`,
+   `pre_compute`, `pit_snapshot`, `feeds`, `scoring_setup`, `aggregate`,
+   `per_symbol` (the whole per-symbol loop) and `post`. They do not sum to the
+   step wall: a few untimed statements sit between buckets. After `| nested in
+   feeds:` come the sub-spans of `feeds` (`sector_heat`, `trends`,
+   `fmp_analyst`, `fmp_earnings`, `fmp_insider`, `fmp_sector`, `fmp_econ`,
+   `attention`), which are **already inside `feeds`**, so never add them to
+   the buckets. A bucket that did not run (for example `pit_snapshot` on a
+   synthetic cycle) is absent, not 0.00s; a step that raised midway logs only
+   the buckets it reached, with `symbols scored n/a`. JSON keys: `strategy`
+   with `<bucket>_s` and `feeds.<sub>_s`; the baseline diff adds
+   `strategy.<field>` rows. Cycles from before this line shipped have an
+   empty `strategy` object.
 4. **Forecast ledger**: the prefetch (a bulk read before the step, outside
    the step wall) and the flush, with records written, dropped and failed.
    Dropped or failed above zero is a data problem, not a speed one.
@@ -119,7 +134,7 @@ Each cycle prints, in this order:
      slow in themselves.
 
 With a baseline, each cycle gets a diff: wall, per-step seconds and percent,
-forecasting and ledger fields, and the flood templates whose counts changed.
+strategy, forecasting and ledger fields, and the flood templates whose counts changed.
 
 ## 4. From a finding to the code
 
