@@ -2792,6 +2792,12 @@ def _fmp_next_feed_deadline(
     return min(_time.monotonic() + share, total_deadline)
 
 
+#: Per-symbol monotonic time before which an analyst symbol whose last fetch came
+#: back empty (while a real row is archived) is not retried. In-process only: a
+#: restart simply retries once. Registered in tests/_process_global_caches.py.
+_ANALYST_EMPTY_RETRY_AT: dict[str, float] = {}
+
+
 def _apply_fmp_analyst(dashboard_df: pd.DataFrame, deadline: Optional[float] = None) -> None:
     """Populate the three FMP analyst-consensus columns.
 
@@ -2841,74 +2847,110 @@ def _apply_fmp_analyst(dashboard_df: pd.DataFrame, deadline: Optional[float] = N
         if not symbols:
             return
 
-        today_str = datetime.now(timezone.utc).date().isoformat()
+        now_utc = datetime.now(timezone.utc)
+        today_str = now_utc.date().isoformat()
+        share_seconds = max(0.0, deadline - _time.monotonic())
 
-        def _hours_since_as_of(as_of_str: str) -> Optional[float]:
+        def _fetched_at_utc(status: dict) -> Optional[datetime]:
+            """The real fetch instant of the newest row, else (old/unparseable
+            row) midnight UTC of its as_of date, else None (never fetched)."""
+            raw = status.get("fetched_at")
             try:
-                as_of_date = datetime.strptime(str(as_of_str)[:10], "%Y-%m-%d")
+                parsed = datetime.fromisoformat(str(raw).strip())
+                if parsed.tzinfo is None:
+                    parsed = parsed.replace(tzinfo=timezone.utc)
+                return parsed.astimezone(timezone.utc)
+            except (TypeError, ValueError):
+                pass
+            try:
+                return datetime.strptime(
+                    str(status.get("as_of"))[:10], "%Y-%m-%d"
+                ).replace(tzinfo=timezone.utc)
             except (TypeError, ValueError):
                 return None
-            now_naive = datetime.now(timezone.utc).replace(tzinfo=None)
-            return (now_naive - as_of_date).total_seconds() / 3600.0
 
         consensus_map: dict[str, float] = {}
         grade_map: dict[str, float] = {}
-        budget_exhausted = False
 
+        # Freshness is the REAL age of the newest row (its fetched_at), not the
+        # hours since midnight UTC of its as_of date: with the date rule every
+        # symbol turned stale at 00:00 UTC together and the backlog drained
+        # over ~9 cycles (docs/known_issues/fmp_analyst_refresh_midnight_stampede_2026_12.md).
+        statuses = store.analyst_latest_status(symbols)
+        mono_now = _time.monotonic()
+        due: list[tuple[float, str]] = []
         for sym in symbols:
-            if not budget_exhausted and _time.monotonic() >= deadline:
-                budget_exhausted = True
+            status = statuses.get(sym)
+            fetched = _fetched_at_utc(status) if status else None
+            if fetched is not None:
+                age_hours = (now_utc - fetched).total_seconds() / 3600.0
+                if age_hours < refresh_hours:
+                    continue
+            # An empty fetch for a symbol that already has a real row keeps no
+            # sentinel (it would shadow the consensus); retry it only after a
+            # short in-process back-off instead of every cycle.
+            if _ANALYST_EMPTY_RETRY_AT.get(sym, 0.0) > mono_now:
+                continue
+            # Stalest first; never-fetched symbols lead.
+            due.append((fetched.timestamp() if fetched is not None else float("-inf"), sym))
+        due.sort()
+
+        for idx, (_stamp, sym) in enumerate(due):
+            if _time.monotonic() >= deadline:
+                deferred = len(due) - idx
                 logger.warning(
-                    "FMP analyst feed: cycle time budget (%.0fs) reached; "
-                    "remaining symbols served from archive/NaN only this cycle.",
-                    max_seconds,
+                    "FMP analyst feed: analyst share %.0fs of the %.0fs FMP budget "
+                    "reached; %d of %d due symbols deferred to the next cycle, "
+                    "served from archive/NaN only meanwhile.",
+                    share_seconds, max_seconds, deferred, len(due),
                 )
+                break
 
-            latest_as_of = store.latest_analyst_as_of(sym)
-            age_hours = _hours_since_as_of(latest_as_of) if latest_as_of else None
-            fresh_enough = age_hours is not None and age_hours < refresh_hours
-
-            if not fresh_enough and not budget_exhausted:
-                fetched = fetch_analyst_snapshot(sym)
-                if fetched:
-                    store.upsert_analyst_snapshot(
-                        sym,
-                        today_str,
-                        target_consensus=fetched.get("target_consensus"),
-                        target_median=fetched.get("target_median"),
-                        target_high=fetched.get("target_high"),
-                        target_low=fetched.get("target_low"),
-                        grade_score=fetched.get("grade_score"),
-                        source=fetched.get("source", "fmp"),
-                        grade_strong_buy=fetched.get("grade_strong_buy"),
-                        grade_buy=fetched.get("grade_buy"),
-                        grade_hold=fetched.get("grade_hold"),
-                        grade_sell=fetched.get("grade_sell"),
-                        grade_strong_sell=fetched.get("grade_strong_sell"),
-                        grade_consensus=fetched.get("grade_consensus"),
+            snap = fetch_analyst_snapshot(sym)
+            if snap:
+                _ANALYST_EMPTY_RETRY_AT.pop(sym, None)
+                store.upsert_analyst_snapshot(
+                    sym,
+                    today_str,
+                    target_consensus=snap.get("target_consensus"),
+                    target_median=snap.get("target_median"),
+                    target_high=snap.get("target_high"),
+                    target_low=snap.get("target_low"),
+                    grade_score=snap.get("grade_score"),
+                    source=snap.get("source", "fmp"),
+                    grade_strong_buy=snap.get("grade_strong_buy"),
+                    grade_buy=snap.get("grade_buy"),
+                    grade_hold=snap.get("grade_hold"),
+                    grade_sell=snap.get("grade_sell"),
+                    grade_strong_sell=snap.get("grade_strong_sell"),
+                    grade_consensus=snap.get("grade_consensus"),
+                )
+            else:
+                # ``{}`` means "no coverage" OR "the fetch failed"
+                # (outage, 429, rejected key): fetch_analyst_snapshot
+                # cannot tell them apart. A sentinel is the newest row,
+                # so it would shadow the last real consensus and stop the
+                # retry for a day (CONSTRAINT #4). Write it only when the
+                # symbol has no real observation archived: that still
+                # stops endless re-fetching for uncovered symbols, while a
+                # covered symbol keeps serving its archived consensus and
+                # is retried after a short back-off.
+                prev = store.get_analyst_snapshot(sym)
+                if prev and prev.get("source") != "fmp-no-data":
+                    _ANALYST_EMPTY_RETRY_AT[sym] = (
+                        _time.monotonic() + refresh_hours * 3600.0 / 4.0
+                    )
+                    logger.info(
+                        "FMP analyst feed: empty fetch for %s (outage or lost coverage); "
+                        "no sentinel written, archived consensus kept (retry in %.1f h).",
+                        sym, refresh_hours / 4.0,
                     )
                 else:
-                    # ``{}`` means "no coverage" OR "the fetch failed"
-                    # (outage, 429, rejected key): fetch_analyst_snapshot
-                    # cannot tell them apart. A sentinel is the newest row,
-                    # so it would shadow the last real consensus and stop the
-                    # retry for a day (CONSTRAINT #4). Write it only when the
-                    # symbol has no real observation archived: that still
-                    # stops endless re-fetching for uncovered symbols, while a
-                    # covered symbol keeps serving its archived consensus and
-                    # is retried next cycle.
-                    prev = store.get_analyst_snapshot(sym)
-                    if prev and prev.get("source") != "fmp-no-data":
-                        logger.info(
-                            "FMP analyst feed: empty fetch for %s (outage or lost coverage); "
-                            "no sentinel written, archived consensus kept (retried next cycle).",
-                            sym,
-                        )
-                    else:
-                        store.upsert_analyst_snapshot(
-                            sym, today_str, source="fmp-no-data",
-                        )
+                    store.upsert_analyst_snapshot(
+                        sym, today_str, source="fmp-no-data",
+                    )
 
+        for sym in symbols:
             snapshot = store.get_analyst_snapshot(sym)
             if not snapshot:
                 continue

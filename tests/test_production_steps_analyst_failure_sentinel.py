@@ -30,6 +30,14 @@ class _FakeAnalystStore:
     def __init__(self, *a, **kw):
         pass
 
+    def analyst_latest_status(self, symbols):
+        out = {}
+        for sym in symbols:
+            latest = self.latest_analyst_as_of(sym)
+            if latest:
+                out[sym] = {"as_of": latest, "fetched_at": None, "source": None}
+        return out
+
     def latest_analyst_as_of(self, symbol):
         dates = [d for (s, d) in self.rows if s == symbol.upper()]
         return max(dates) if dates else None

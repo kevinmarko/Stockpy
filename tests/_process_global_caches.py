@@ -156,6 +156,9 @@ RESETTABLE: Tuple[ProcessCache, ...] = (
     # br004: (symbol, ex-date) disagreements already warned about; a test's warning must not
     # downgrade a later test's first-time WARNING to DEBUG.
     ProcessCache("execution.paper_corporate_actions", "_WARNED_DISAGREEMENTS", "container", None),
+    # Per-symbol analyst empty-fetch back-off (monotonic next-try): a test's empty
+    # fetch must not suppress a later test's fetch of the same symbol.
+    ProcessCache("pipeline.production_steps", "_ANALYST_EMPTY_RETRY_AT", "container", None),
     ProcessCache("data.fmp_feeds_company", "_EARNINGS_MEMO", "container", None),
     ProcessCache("data.fmp_feeds_company", "_EARNINGS_MEMO_KEY_LOCKS", "container", None),
     # CNN-LSTM worker's loaded-model LRU: keyed by path + (mtime_ns, size), so a test's fake
