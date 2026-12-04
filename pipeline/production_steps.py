@@ -5818,12 +5818,18 @@ class PaperCorporateActionsStep(PipelineStep):
 
     @staticmethod
     def _calendar_kwargs(fn: Any, memo: Any) -> Dict[str, Any]:
-        """The split calendar gate's inputs (lab ledger only), for a runner that
-        names them and a memo that can serve them."""
-        if memo is None or not (_accepts_kwarg(fn, "split_calendar")
-                                and _accepts_kwarg(fn, "memo_holds_splits")):
-            return {}
-        return {"split_calendar": memo.split_calendar, "memo_holds_splits": memo.holds_splits}
+        """The split and dividend calendar gates' inputs (lab ledger only), for a
+        runner that names them and a memo that can serve them."""
+        out: Dict[str, Any] = {}
+        if memo is None:
+            return out
+        if _accepts_kwarg(fn, "split_calendar") and _accepts_kwarg(fn, "memo_holds_splits"):
+            out.update({"split_calendar": memo.split_calendar, "memo_holds_splits": memo.holds_splits})
+        if (_accepts_kwarg(fn, "dividend_calendar") and _accepts_kwarg(fn, "memo_holds_dividends")
+                and hasattr(memo, "dividend_calendar") and hasattr(memo, "holds_dividends")):
+            out.update({"dividend_calendar": memo.dividend_calendar,
+                        "memo_holds_dividends": memo.holds_dividends})
+        return out
 
     @staticmethod
     def _run_lab(ctx: RunContext, memo: Any = None) -> Any:
@@ -5840,8 +5846,9 @@ class PaperCorporateActionsStep(PipelineStep):
             if store is None:
                 return None
             try:
-                # Only the lab ledger gets the split calendar gate (it has the lab marks'
-                # price-evidence backstop); main and sleeves keep the daily per-symbol check.
+                # Only the lab ledger gets the split and dividend calendar gates (the split gate
+                # has the lab marks' price-evidence backstop; a late dividend is booked by the
+                # weekly full check); main and sleeves keep the daily per-symbol check.
                 return run_paper_corporate_actions(
                     store, may_persist=lambda: should_persist(ctx),
                     **PaperCorporateActionsStep._memo_kwargs(run_paper_corporate_actions, memo),
@@ -5889,6 +5896,13 @@ class PaperCorporateActionsStep(PipelineStep):
                 which, report.session_date, len(applied), len(booked), len(report.payments),
                 len(report.fetch_failed), len(report.new_attention),
             )
+        skipped = getattr(report, "dividend_calendar_skipped", None) or []
+        disagreed = getattr(report, "dividend_calendar_disagreements", None) or []
+        if skipped or disagreed:
+            telemetry.info(
+                "Paper corporate actions, %s (%s): %d dividend call(s) skipped by the calendar, "
+                "%d calendar row(s) /dividends did not list.",
+                which, report.session_date, len(skipped), len(disagreed))
         if report.attention:
             telemetry.warning(
                 "Paper corporate actions, %s: %d ledger item(s) need operator review (see "

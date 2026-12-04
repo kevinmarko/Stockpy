@@ -1690,6 +1690,22 @@ def splits_calendar(from_date: str, to_date: str) -> Any:
     return _fmp_get("splits-calendar", {"from": str(from_date), "to": str(to_date)})
 
 
+def dividends_calendar(from_date: str, to_date: str) -> Any:
+    """Market-wide cash dividends with an ex-date in ``[from_date, to_date]``
+    (``/dividends-calendar``, ISO dates).
+
+    Probed through the FMP connector on 2026-12-03 (one request, that single day):
+    a JSON list of ``{"symbol", "date" (the ex-date), "recordDate", "paymentDate",
+    "declarationDate", "adjDividend", "dividend", "yield", "frequency"}``, about
+    165 rows (~37 KB) for the one day, with foreign OTC symbols and income ETFs
+    included (DIV, SDIV and SRET were listed for 2026-12-03). Consumer:
+    ``data/dividend_calendar.py`` (the paper-lab corporate-actions dividend
+    gate), one call per ET day. Only ``symbol`` and ``date`` are ever read:
+    nothing is booked from a calendar row.
+    """
+    return _fmp_get("dividends-calendar", {"from": str(from_date), "to": str(to_date)})
+
+
 def price_target_consensus(symbol: str) -> Any:
     """Analyst price-target consensus (``/price-target-consensus``).
 

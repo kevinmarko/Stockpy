@@ -1713,6 +1713,52 @@ class TestSplitFullCheckRecords:
         assert st.split_full_checks(["X"]) == {}
 
 
+class TestDividendFullCheckRecords:
+    """The same table keyed ``(symbol, "dividend")``: the lab dividend gate's record (2026-12-04)."""
+
+    def _store(self, tmp_path, **kw):
+        return PaperAccountStore(db_url=f"sqlite:///{tmp_path / 'fcd.db'}", **kw)
+
+    def test_upsert_per_action_type_and_split_wrappers_unchanged(self, tmp_path):
+        from datetime import datetime
+
+        st = self._store(tmp_path)
+        a1, a2, a3 = datetime(2026, 11, 20, 15), datetime(2026, 11, 10, 15), datetime(2026, 11, 1, 15)
+        assert st.corporate_action_full_checks(["x"], "dividend") == {}
+        st.mark_corporate_action_full_check("x", "2026-12-01", a1, "dividend")
+        st.mark_split_full_check("X", "2026-11-30", a3)
+        assert st.corporate_action_full_checks(["X", "Y"], "dividend") == {"X": ("2026-12-01", a1)}
+        assert st.split_full_checks(["X"]) == {"X": ("2026-11-30", a3)}      # a separate record
+        assert st.corporate_action_full_checks(["X"], "split") == {"X": ("2026-11-30", a3)}
+        st.mark_corporate_action_full_check("X", "2026-12-03", a2, "dividend")   # upsert
+        assert st.corporate_action_full_checks(["X"], "dividend") == {"X": ("2026-12-03", a2)}
+        assert st.split_full_checks(["X"]) == {"X": ("2026-11-30", a3)}
+
+    def test_per_ledger_files_are_separate(self, tmp_path):
+        from datetime import datetime
+
+        lab = PaperAccountStore(db_url=f"sqlite:///{tmp_path / 'lab.db'}", ledger="lab")
+        main = PaperAccountStore(db_url=f"sqlite:///{tmp_path / 'main.db'}")
+        lab.mark_corporate_action_full_check("X", "2026-12-01", datetime(2026, 11, 20), "dividend")
+        assert main.corporate_action_full_checks(["X"], "dividend") == {}
+
+    def test_read_only_reads_empty_and_refuses_writes_and_reset_keeps_records(self, tmp_path):
+        from datetime import datetime
+        from sqlalchemy import text
+
+        st = self._store(tmp_path)
+        st.mark_corporate_action_full_check("X", "2026-12-01", datetime(2026, 11, 20), "dividend")
+        ro = self._store(tmp_path, readonly=True)
+        assert ro.corporate_action_full_checks(["X"], "dividend") == {}
+        with pytest.raises(RuntimeError):
+            ro.mark_corporate_action_full_check("X", "2026-12-01", datetime(2026, 11, 20), "dividend")
+        st.reset_account(1000.0)
+        assert "X" in st.corporate_action_full_checks(["X"], "dividend")
+        with st.engine.begin() as c:
+            c.execute(text("DROP TABLE paper_corporate_action_full_checks"))
+        assert st.corporate_action_full_checks(["X"], "dividend") == {}
+
+
 def test_unpriced_marks_warning_logs_once_per_symbol_set(store, monkeypatch, caplog):
     """get_account() and get_open_positions() both resolve prices; the
     'no live mark' warning is logged once per (ET date, symbol set), repeats
