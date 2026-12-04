@@ -97,6 +97,7 @@ audit asked for and that this codebase had no baseline for until now.
 import functools
 import logging
 import math
+import re
 import sqlite3
 import statistics
 import threading
@@ -105,6 +106,7 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Dict, Iterable, Iterator, Mapping, Optional, Sequence, Tuple
 
+import numpy as np
 import pandas as pd
 
 # Module-top-level (not deferred inside __init__) so tests can isolate this
@@ -820,6 +822,238 @@ def _latest_row_per_day(df: "pd.DataFrame") -> "pd.DataFrame":
     return df.sort_values(["_ts", "id"]).drop_duplicates(subset=keys, keep="last")
 
 
+# ── Bulk-read speed helpers (2026-12 prefetch fix) ───────────────────────────
+# The forecast-ledger prefetch (gate, band calibration, four skill-weight
+# horizons) used to parse timestamps, run ``BDay`` arithmetic and build a
+# DataFrame once per symbol / per model / per call. These helpers hold the
+# once-per-frame versions. Every result is bit-identical to the per-symbol
+# code (pinned by ``tests/test_forecast_tracker_prefetch_speed_2026_12.py``,
+# which keeps the old implementations as its oracle); whatever a helper cannot
+# prove identical (non-ISO day text, unexpected dtypes, degenerate ratios) it
+# declines with ``None``/``_FastPathUnavailable`` and the caller runs the
+# per-symbol code unchanged.
+
+_ISO_DAY_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
+
+
+class _FastPathUnavailable(Exception):
+    """The vectorised path cannot reproduce the per-symbol result exactly."""
+
+
+class _DayCalendar:
+    """Sorted unique ISO ``YYYY-MM-DD`` day strings of one frame, parsed ONCE
+    (the same ``pd.to_datetime`` call ``count_non_overlapping_outcomes``
+    makes) with the ``BDay(h)`` due date of every day cached per horizon."""
+
+    __slots__ = ("ns", "pos", "_due")
+
+    def __init__(self, ns: "np.ndarray", pos: Dict[str, int]) -> None:
+        self.ns = ns
+        self.pos = pos
+        self._due: Dict[int, "np.ndarray"] = {}
+
+    def due_ns(self, horizon_days: int) -> "np.ndarray":
+        """``day + BDay(h)`` (int64 ns) per calendar day -- the same offset
+        ``count_non_overlapping_outcomes`` and the gate cutoff use."""
+        h = max(1, int(horizon_days))
+        due = self._due.get(h)
+        if due is None:
+            idx = pd.DatetimeIndex(self.ns.view("M8[ns]"))
+            due = (idx + pd.offsets.BDay(h)).as_unit("ns").asi8
+            self._due[h] = due
+        return due
+
+    def codes(self, days) -> "np.ndarray":
+        pos = self.pos
+        return np.fromiter((pos[d] for d in days), dtype=np.int64)
+
+
+def _build_day_calendar(day_values: Iterable) -> "Optional[_DayCalendar]":
+    """Calendar over the distinct ISO day strings in ``day_values``; ``None``
+    when any is not plain ``YYYY-MM-DD`` text that parses (the caller then
+    keeps the per-call parse, whose format inference could differ)."""
+    uniq = sorted(set(day_values))
+    if not uniq:
+        return None
+    for d in uniq:
+        if not isinstance(d, str) or _ISO_DAY_RE.fullmatch(d) is None:
+            return None
+    parsed = pd.to_datetime(pd.Series(uniq, dtype=object), errors="coerce")
+    if parsed.isna().any() or getattr(parsed.dt, "tz", None) is not None:
+        return None
+    ns = pd.DatetimeIndex(parsed).as_unit("ns").asi8
+    if len(ns) > 1 and not bool(np.all(ns[1:] > ns[:-1])):
+        return None
+    return _DayCalendar(ns, {d: i for i, d in enumerate(uniq)})
+
+
+def _count_non_overlapping_codes(codes: "np.ndarray", cal: _DayCalendar, horizon_days: int) -> int:
+    """:func:`count_non_overlapping_outcomes` on day positions into ``cal``
+    (same greedy walk: the next counted day is the first on or after the
+    previous counted day's due date)."""
+    if len(codes) == 0:
+        return 0
+    u = np.unique(codes)
+    idx = cal.ns[u]
+    nxt = np.searchsorted(idx, cal.due_ns(horizon_days)[u], side="left").tolist()
+    n = len(nxt)
+    count = 0
+    i = 0
+    while i < n:
+        count += 1
+        i = nxt[i]
+    return count
+
+
+def _skill_stats_from_columns(
+    models: "np.ndarray", f: "np.ndarray", a: "np.ndarray", p0: "np.ndarray",
+    a0: "np.ndarray", day_codes: "np.ndarray", cal: _DayCalendar,
+    min_price: float, horizon_days: int,
+) -> Dict[str, Dict[str, object]]:
+    """:func:`compute_skill_vs_naive` (with ``horizon_days`` and the forecast
+    day, as the F3 gate calls it) on parallel float64 columns, row order as
+    the per-pair loop sees it. Same filters, same ``math.log`` per value, same
+    ``statistics.median``, same key order; raises ``_FastPathUnavailable``
+    when a price ratio is not a finite positive float (the scalar code would
+    raise or yield inf there)."""
+    keep = (
+        (models != MODEL_NAIVE)
+        & np.isfinite(f) & np.isfinite(a) & np.isfinite(p0) & np.isfinite(a0)
+        & (f > 0) & (a > 0) & (p0 > 0) & (a0 > 0)
+        & ~(p0 < min_price)
+    )
+    if not keep.any():
+        return {}
+    models, f, a, p0, a0, day_codes = (
+        models[keep], f[keep], a[keep], p0[keep], a0[keep], day_codes[keep],
+    )
+    with np.errstate(all="ignore"):
+        r_m = f / a
+        r_n = p0 / a0
+    if not (np.all(np.isfinite(r_m)) and np.all(np.isfinite(r_n))
+            and np.all(r_m > 0) and np.all(r_n > 0)):
+        raise _FastPathUnavailable("degenerate price ratio")
+    em = np.abs(np.fromiter(map(math.log, r_m.tolist()), dtype=np.float64, count=len(r_m)))
+    en = np.abs(np.fromiter(map(math.log, r_n.tolist()), dtype=np.float64, count=len(r_n)))
+    win = em < en
+    loss = em > en
+    sf = (f > p0).astype(np.int8) - (f < p0).astype(np.int8)
+    sa = (a > p0).astype(np.int8) - (a < p0).astype(np.int8)
+    dir_ok = (sf != 0) & (sa != 0)
+    hit = dir_ok & (sf == sa)
+    mcodes, uniques = pd.factorize(models, sort=False)
+    out: Dict[str, Dict[str, object]] = {}
+    for k, model_name in enumerate(uniques):
+        sel = np.flatnonzero(mcodes == k)
+        n = int(len(sel))
+        wins = int(win[sel].sum())
+        losses = int(loss[sel].sum())
+        dir_n = int(dir_ok[sel].sum())
+        hits = int(hit[sel].sum())
+        out[model_name] = {
+            "n": n,
+            "median_abs_log_error": float(statistics.median(em[sel].tolist())),
+            "naive_median_abs_log_error": float(statistics.median(en[sel].tolist())),
+            "pct_beating_naive": wins / n,
+            "wins": wins,
+            "losses": losses,
+            "ties": n - wins - losses,
+            "sign_test_p": _binomial_two_sided_p(wins, wins + losses),
+            "direction_hit_rate": (hits / dir_n) if dir_n else None,
+            "direction_n": dir_n,
+            "n_eff": _count_non_overlapping_codes(day_codes[sel], cal, horizon_days),
+        }
+    return out
+
+
+def _naive_gate_bulk(
+    rows: list, syms: Sequence[str], horizons: Sequence[int],
+    since_by_h: Mapping[int, "pd.Timestamp"], cutoff: "pd.Timestamp", min_price: float,
+    blank, log_failure,
+) -> "Optional[Dict[str, Dict[str, object]]]":
+    """The per-symbol body of ``naive_gate_stats_many`` over ONE frame: the
+    one-row-per-day collapse, the day parse, the ``BDay`` maturity cut and the
+    naive pairing run once for every symbol (rows of different symbols never
+    interact: every key and join includes the symbol). Same per-symbol result;
+    a symbol whose own scoring raises gets the error shape. ``None`` when the
+    frame is not the plain shape this reproduces exactly -- the caller then
+    runs the per-symbol loop unchanged."""
+    cols = ["id", "symbol", "model_name", "horizon_days", "forecast_ts",
+            "forecast_day", "forecast_price", "actual_price"]
+    df0 = pd.DataFrame(rows, columns=cols)
+    have = set(df0["symbol"].unique()) if len(df0) else set()
+    out: Dict[str, Dict[str, object]] = {}
+    for s_ in syms:
+        out[s_] = blank(None) if s_ in have else blank("no completed forecasts in window")
+    if not have:
+        return out
+    df = _latest_row_per_day(df0)
+    if df.empty:
+        return out
+    if not (df["forecast_price"].dtype == np.float64 and df["actual_price"].dtype == np.float64):
+        return None
+    cal = _build_day_calendar(df["day"].unique())
+    if cal is None:
+        return None
+    codes = cal.codes(df["day"])
+    hz = df["horizon_days"].to_numpy()
+    ts = df["_ts"]
+    cutoff_ns = cutoff.to_datetime64().astype("M8[ns]").astype(np.int64)
+    is_naive = (df["model_name"] == MODEL_NAIVE).to_numpy()
+    sym_col = df["symbol"]
+    model_col = df["model_name"].to_numpy(dtype=object)
+    f_col = df["forecast_price"].to_numpy()
+    a_col = df["actual_price"].to_numpy()
+    wanted = set(syms)
+    for h in horizons:
+        in_h = (hz == h) & (ts >= since_by_h[h]).to_numpy() & (cal.due_ns(h)[codes] < cutoff_ns)
+        if not in_h.any():
+            continue
+        nv = np.flatnonzero(in_h & is_naive)
+        md = np.flatnonzero(in_h & ~is_naive)
+        if len(nv) == 0 or len(md) == 0:
+            continue
+        naive = pd.DataFrame({
+            "symbol": sym_col.to_numpy()[nv], "day": df["day"].to_numpy()[nv],
+            "naive_price": f_col[nv], "naive_actual": a_col[nv],
+        })
+        models = pd.DataFrame({
+            "symbol": sym_col.to_numpy()[md], "day": df["day"].to_numpy()[md],
+            "model_name": model_col[md], "forecast_price": f_col[md],
+            "actual_price": a_col[md], "_code": codes[md],
+        })
+        merged = models.merge(naive, on=["symbol", "day"], how="inner")
+        if merged.empty:
+            continue
+        sym_codes, sym_uniq = pd.factorize(merged["symbol"], sort=False)
+        order = np.argsort(sym_codes, kind="stable")
+        sorted_codes = sym_codes[order]
+        bounds = np.flatnonzero(np.diff(sorted_codes)) + 1
+        starts = np.concatenate(([0], bounds)).tolist()
+        ends = np.concatenate((bounds, [len(order)])).tolist()
+        mm = merged["model_name"].to_numpy(dtype=object)
+        mf = merged["forecast_price"].to_numpy()
+        ma = merged["actual_price"].to_numpy()
+        mp0 = merged["naive_price"].to_numpy()
+        ma0 = merged["naive_actual"].to_numpy()
+        mc = merged["_code"].to_numpy()
+        for a, b in zip(starts, ends, strict=True):
+            s_ = sym_uniq[int(sorted_codes[a])]
+            if s_ not in wanted or out[s_]["reason"] == "error":
+                continue
+            ix = order[a:b]
+            try:
+                out[s_]["by_horizon"][h] = _skill_stats_from_columns(
+                    mm[ix], mf[ix], ma[ix], mp0[ix], ma0[ix], mc[ix], cal, min_price, h,
+                )
+            except _FastPathUnavailable:
+                return None
+            except Exception as exc:
+                log_failure(s_, exc)
+                out[s_] = blank("error")
+    return out
+
+
 def skill_model_stats_from_rows(
     df: "pd.DataFrame", horizon_days: int
 ) -> Dict[str, Dict[str, tuple]]:
@@ -840,12 +1074,52 @@ def skill_model_stats_from_rows(
         return {}
     df = _latest_row_per_day(df)
     out: Dict[str, Dict[str, tuple]] = {}
+    fast = _skill_model_stats_fast(df, horizon_days)
+    if fast is not None:
+        return fast
     for (sym, name), grp in df.groupby(["symbol", "model_name"], sort=True):
         out.setdefault(str(sym), {})[str(name)] = (
             count_non_overlapping_outcomes(grp["day"], horizon_days),
             float(grp["squared_error"].astype(float).mean()),
         )
     return out
+
+
+def _skill_model_stats_fast(df: "pd.DataFrame", horizon_days: int) -> "Optional[Dict[str, Dict[str, tuple]]]":
+    """``skill_model_stats_from_rows``' per-(symbol, model) loop with the day
+    text parsed once for the whole collapsed frame (no ``groupby`` frames, no
+    per-group ``to_datetime``/``BDay``). Same group order (sorted symbol, then
+    model), same per-group ``Series.mean``; ``None`` when the frame is not the
+    plain shape this reproduces exactly (the caller then runs the loop)."""
+    try:
+        if df.empty or df["symbol"].isna().any() or df["model_name"].isna().any():
+            return None
+        cal = _build_day_calendar(df["day"].unique())
+        if cal is None:
+            return None
+        codes = cal.codes(df["day"])
+        sym_codes, sym_uniq = pd.factorize(df["symbol"], sort=True)
+        mod_codes, mod_uniq = pd.factorize(df["model_name"], sort=True)
+        key = sym_codes.astype(np.int64) * len(mod_uniq) + mod_codes
+        order = np.argsort(key, kind="stable")
+        skey = key[order]
+        bounds = np.flatnonzero(np.diff(skey)) + 1
+        starts = np.concatenate(([0], bounds)).tolist()
+        ends = np.concatenate((bounds, [len(skey)])).tolist()
+        se = df["squared_error"].astype(float).to_numpy()
+        out: Dict[str, Dict[str, tuple]] = {}
+        for a, b in zip(starts, ends, strict=True):
+            idx = order[a:b]
+            k = int(skey[a])
+            sym = sym_uniq[k // len(mod_uniq)]
+            name = mod_uniq[k % len(mod_uniq)]
+            out.setdefault(str(sym), {})[str(name)] = (
+                _count_non_overlapping_codes(codes[idx], cal, horizon_days),
+                float(pd.Series(se[idx]).mean()),
+            )
+        return out
+    except Exception:
+        return None
 
 
 def _pairs_with_naive(df: "pd.DataFrame", with_day: bool = False) -> list:
@@ -2857,12 +3131,35 @@ class ForecastTracker:
         by_sym: Dict[str, list] = {}
         for r in rows:
             by_sym.setdefault(r[1], []).append(r)
+        # One collapsed frame and one day parse for every symbol (the per-
+        # symbol path rebuilt and re-parsed it per symbol); a symbol's stats
+        # are the same rows' stats either way. Any failure here falls back
+        # to the per-symbol reads below.
+        bulk_stats: Optional[Dict[str, Dict[str, tuple]]] = None
+        if rows:
+            try:
+                bulk_stats = skill_model_stats_from_rows(
+                    pd.DataFrame(
+                        rows,
+                        columns=["id", "symbol", "model_name", "forecast_ts",
+                                 "forecast_day", "squared_error"],
+                    ),
+                    horizon_days,
+                )
+            except Exception as exc:
+                logger.warning("ForecastTracker.get_skill_weights_many(h=%d) bulk stats failed "
+                               "(%s); using per-symbol stats", horizon_days, exc)
+                bulk_stats = None
         out: Dict[str, Dict[str, float]] = {}
         for s_ in syms:
             if s_ in failed:
                 out[s_] = {}
                 continue
             try:
+                if bulk_stats is not None:
+                    model_stats = bulk_stats.get(s_, {})
+                    out[s_] = compute_skill_weights_from_stats(model_stats, min_obs) if model_stats else {}
+                    continue
                 out[s_] = self._skill_weights_from_rows(s_, by_sym.get(s_, []), horizon_days, min_obs)
             except Exception as exc:
                 logger.warning("ForecastTracker.get_skill_weights(%s, h=%d) failed: %s",
@@ -3445,6 +3742,30 @@ class ForecastTracker:
         for r in rows:
             by_sym.setdefault(r[0], []).append(r[1:])
         cutoff = pd.Timestamp(as_of_day)
+        # ``day + BDay(h) < cutoff`` per DISTINCT (day, h), not per row: the
+        # ledger repeats ~10^2 distinct days over 10^5 rows. ``None`` marks a
+        # day text ``pd.Timestamp`` rejects (the row is skipped, as before).
+        matured_by_day_h: Dict[Tuple[object, int], Optional[bool]] = {}
+
+        def _is_matured(day, h: int) -> Optional[bool]:
+            key = (day, h)
+            try:
+                return matured_by_day_h[key]
+            except KeyError:
+                pass
+            try:
+                flag: Optional[bool] = bool(pd.Timestamp(day) + pd.offsets.BDay(h) < cutoff)
+            except (TypeError, ValueError):
+                flag = None
+            matured_by_day_h[key] = flag
+            return flag
+
+        # One calendar parse for the counts below (None: non-ISO day text, the
+        # per-call parse stays).
+        try:
+            day_cal = _build_day_calendar({r[1] for rs in by_sym.values() for r in rs})
+        except Exception:
+            day_cal = None
         out: Dict[str, Dict[str, object]] = {}
         for s_ in syms:
             horizons = hz_by[s_]
@@ -3458,22 +3779,24 @@ class ForecastTracker:
             try:
                 srows = by_sym.get(s_, [])
                 by_h = result["by_horizon"]
+                rows_by_hz: Dict[int, list] = {}
+                for r in srows:
+                    rows_by_hz.setdefault(int(r[0]), []).append(r)
                 for h in horizons:
                     matured = []
                     days = []
-                    for hz, day, actual, lo, hi, scale in srows:
-                        if int(hz) != h:
-                            continue
-                        try:
-                            due = pd.Timestamp(day) + pd.offsets.BDay(h)
-                        except (TypeError, ValueError):
-                            continue
-                        if not due < cutoff:
+                    for hz, day, actual, lo, hi, scale in rows_by_hz.get(h, ()):
+                        if _is_matured(day, h) is not True:
                             continue
                         matured.append((actual, lo, hi, scale))
                         days.append(day)
                     n = len(matured)
-                    n_eff = count_non_overlapping_outcomes(days, h) if days else 0
+                    if not days:
+                        n_eff = 0
+                    elif day_cal is not None:
+                        n_eff = _count_non_overlapping_codes(day_cal.codes(days), day_cal, h)
+                    else:
+                        n_eff = count_non_overlapping_outcomes(days, h)
                     if n < int(min_rows) or n_eff < int(min_independent):
                         by_h[h] = {"scale": 1.0, "n": n, "n_eff": n_eff,
                                    "reason": f"insufficient_history (n={n}, n_eff={n_eff})"}
@@ -3952,10 +4275,25 @@ class ForecastTracker:
                 logger.warning("ForecastTracker.naive_gate_stats(%s) failed: %s", s_, exc)
             return {s_: _blank("error") for s_ in syms}
 
+        cutoff = pd.Timestamp(as_of_day)
+        # Whole-frame fast path (rows of different symbols never interact);
+        # a symbol whose read failed is the error shape. Anything it cannot
+        # reproduce exactly falls through to the per-symbol loop below.
+        try:
+            bulk = _naive_gate_bulk(
+                [r for r in rows if r[1] not in failed], [s_ for s_ in syms if s_ not in failed],
+                horizons, since_by_h, cutoff, min_price, _blank, _log,
+            )
+        except Exception as exc:
+            logger.warning("ForecastTracker.naive_gate_stats_many bulk path failed (%s); "
+                           "using the per-symbol path", exc)
+            bulk = None
+        if bulk is not None:
+            return {s_: (_blank("error") if s_ in failed else bulk[s_]) for s_ in syms}
+
         by_sym: Dict[str, list] = {}
         for r in rows:
             by_sym.setdefault(r[1], []).append(r)
-        cutoff = pd.Timestamp(as_of_day)
         out: Dict[str, Dict[str, object]] = {}
         for s_ in syms:
             if s_ in failed:
