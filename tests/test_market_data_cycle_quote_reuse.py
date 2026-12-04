@@ -85,7 +85,7 @@ class TestFMPReuse:
         clock["t"] += 60
         q = p.get_latest_quote("AAPL")
         assert counted_quote == ["AAPL", "AAPL"]
-        assert q.fetched_at is None
+        assert q.reused is False and q.fetched_at == clock["t"]   # arrival time of the fresh request (br003)
 
     def test_inside_window_reuses_any_callers_answer_with_its_real_fetch_time(self, counted_quote, clock):
         p = FMPProvider(api_key="test-key-abc123")
@@ -97,6 +97,7 @@ class TestFMPReuse:
         assert counted_quote == ["AAPL"]
         assert again.price == first.price
         assert again.fetched_at == fetched
+        assert again.reused is True and first.reused is False
 
     def test_answer_older_than_window_is_refetched(self, counted_quote, clock):
         p = FMPProvider(api_key="test-key-abc123")
@@ -105,7 +106,7 @@ class TestFMPReuse:
         with cycle_quote_reuse(480):
             q = p.get_latest_quote("AAPL")
         assert counted_quote == ["AAPL", "AAPL"]
-        assert q.fetched_at is None
+        assert q.reused is False and q.fetched_at == clock["t"]   # arrival time of the fresh request (br003)
 
     def test_unusable_answer_is_never_reused(self, monkeypatch, clock):
         calls = []
@@ -289,4 +290,78 @@ def test_cycle_quote_is_not_served_fresh_outside_the_cycle(monkeypatch, counted_
     assert counted_quote == ["AAPL"]                # reused inside the cycle
     outside = comp.get_latest_quote("AAPL")
     assert counted_quote == ["AAPL", "AAPL"]        # fresh outside it
-    assert inside.fetched_at is not None and outside.fetched_at is None
+    assert inside.reused is True and outside.reused is False
+
+
+# ── batch review 24 ───────────────────────────────────────────────────────────
+
+def _fmp_composite(monkeypatch):
+    from settings import settings
+
+    for k, v in dict(MARKET_DATA_PROVIDER="fmp", FMP_API_KEY="test-key", FMP_FALLBACK_ENABLED=True,
+                     FMP_QUOTES_ENABLED=True, FMP_BARS_ENABLED=True, FUNDAMENTALS_SOURCE="fmp",
+                     FMP_FUNDAMENTALS_ENABLED=True, MARKET_DATA_QUOTE_TTL_SECONDS=30).items():
+        monkeypatch.setattr(settings, k, v, raising=False)
+    return md.CompositeProvider()
+
+
+def test_br001_one_fmp_provider_serves_quotes_and_fundamentals(monkeypatch):
+    comp = _fmp_composite(monkeypatch)
+    assert isinstance(comp._quote_provider, FMPProvider)
+    assert comp._fundamentals_provider is comp._quote_provider
+
+
+def test_br001_fundamentals_quote_is_reused_by_the_cycle_quote_path(monkeypatch, counted_quote, clock):
+    """The live 14:09 ET cycle on 2026-12-04 showed no reuse: the data engine's
+    fundamentals quote sat in a second FMPProvider's memo. Through the real
+    composite wiring, a quote the fundamentals refresh fetched at :09 serves the
+    marking/advisory quote at :14 inside the cycle window."""
+    comp = _fmp_composite(monkeypatch)
+    fund = comp._fundamentals_provider
+    fund._quote_payload("AAPL", 3900.0)          # the fundamentals refresh's quote seam
+    clock["t"] += 300
+    with cycle_quote_reuse(480):
+        q = comp.get_latest_quote("AAPL")
+    assert counted_quote == ["AAPL"]
+    assert q.reused is True
+
+
+def test_br003_restored_fmp_quote_keeps_its_arrival_age(clock, monkeypatch):
+    """A fresh FMP quote re-stored late in a long pass (its first entry already
+    expired) is aged from its arrival, so it never outlives the TTL."""
+    mono = {"t": 5_000.0}
+    monkeypatch.setattr(md.time, "monotonic", lambda: mono["t"])
+    c = _QuoteCache(ttl_seconds=30)
+    q = _quote("AAPL", fetched_at=clock["t"])        # arrived now
+    c.put(q)
+    clock["t"] += 31
+    mono["t"] += 31                                   # past the TTL mid-pass
+    assert c.get("AAPL") is None
+    c.put(q)                                          # the composite's re-put
+    assert c.get("AAPL") is None                      # still 31 s old: not served
+
+
+def test_br005_reused_quote_is_not_a_latency_sample(monkeypatch, counted_quote, clock):
+    import sys
+    import types
+
+    from settings import settings
+
+    comp = _fmp_composite(monkeypatch)
+    samples = []
+    fake = types.ModuleType("market_data_latency")
+    fake.record_quote_latency = lambda *a, **k: samples.append(a[0])
+    monkeypatch.setitem(sys.modules, "market_data_latency", fake)
+    monkeypatch.setattr(settings, "MARKET_DATA_LATENCY_TRACKING_ENABLED", True)
+    comp.get_latest_quote("AAPL")                     # fresh: one sample
+    comp.clear_quote_cache()
+    clock["t"] += 120
+    with cycle_quote_reuse(480):
+        assert comp.get_latest_quote("AAPL").reused is True
+    assert samples == ["AAPL"]
+
+
+def test_br006_ratios_stamp_carries_the_quote_fetch_time():
+    stamped = md._stamp_quote_price([{"priceToEarningsRatioTTM": 20.0}],
+                                    [{"price": 100.0}], 1_234.5)
+    assert stamped[0][md._QUOTE_AT_STAMP] == 1_234.5

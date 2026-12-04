@@ -1440,6 +1440,8 @@ before, the fundamentals reuse window was the 30 s cache TTL). Tests: `tests/tes
 `tests/test_fmp_pr8_quote_once_ttm_cache.py` (window edges). Measure after deploy with the `fmp-usage-measure` skill:
 the data engine's and `pilots.price_provider`'s repeat `/quote` calls inside one cycle should fall.
 
+**Batch review 24 (2026-12-04).** The first warm cycle on this change (14:09 ET) showed no reuse: 262 `/quote` calls against 217 at 13:09. `CompositeProvider` built one `FMPProvider` for quotes and another for fundamentals, and the quote memo is per instance. One instance now serves both (br001). Every FMP quote also carries its arrival time, so the 30 s cache ages it from there however often a long pass re-stores it (br003). A reused quote is flagged (`Quote.reused`) and is not a latency sample (br005), and the ratios stamp records the quote's real time (br006). Details: `docs/known_issues/batch_review_24_fixes_2026_12.md`.
+
 **Fill quotes labelled (2026-12-04).** The last unlabelled `/quote` calls (~17 an hour, `concurrent.futures.thread:run`,
 at the end of each cycle) were the paper broker's own fill quotes: `FMPPaperBroker` ran `asyncio.to_thread(fmp_client.quote,
 ...)`, so the worker's stack held only FMP plumbing. Both calls now go through `execution/fmp_paper_broker.py::_fetch_fill_quote`,
