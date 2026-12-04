@@ -12,10 +12,10 @@
     "This is a STATIC analysis of read SITES. It cannot see reflection, importlib-driven dispatch, or a value copied into another long-lived object by code that never names the settings field."
   ],
   "counts": {
-    "live_safe": 420,
+    "live_safe": 427,
     "no_op": 2,
     "restart_required": 91,
-    "total": 513
+    "total": 520
   },
   "dynamic_sites": [
     {
@@ -56,28 +56,28 @@
     {
       "expr": "getattr(settings, body.key)",
       "file": "api/pilots_api.py",
-      "line": 3855,
+      "line": 3858,
       "resolved_by_factory": null,
       "rules": []
     },
     {
       "expr": "getattr(settings, key, None)",
       "file": "api/pilots_api.py",
-      "line": 5205,
+      "line": 5208,
       "resolved_by_factory": null,
       "rules": []
     },
     {
       "expr": "getattr(settings, key, None)",
       "file": "api/pilots_api.py",
-      "line": 5310,
+      "line": 5313,
       "resolved_by_factory": null,
       "rules": []
     },
     {
       "expr": "getattr(settings, key, None)",
       "file": "api/pilots_api.py",
-      "line": 6287,
+      "line": 6290,
       "resolved_by_factory": null,
       "rules": []
     },
@@ -105,7 +105,7 @@
     {
       "expr": "getattr(settings, name)",
       "file": "execution/agentic_preflight.py",
-      "line": 1194,
+      "line": 1201,
       "resolved_by_factory": null,
       "rules": []
     },
@@ -238,14 +238,14 @@
     {
       "expr": "getattr(_s, name, None)",
       "file": "pilots/lab_scoreboard.py",
-      "line": 713,
+      "line": 738,
       "resolved_by_factory": null,
       "rules": []
     },
     {
       "expr": "getattr(settings, name, None)",
       "file": "pipeline/production_steps.py",
-      "line": 3227,
+      "line": 3242,
       "resolved_by_factory": null,
       "rules": []
     },
@@ -285,7 +285,7 @@
       "rules": []
     }
   ],
-  "files_scanned": 515,
+  "files_scanned": 520,
   "generator": "scripts/settings_liveness.py",
   "live_safe": [
     "ADVISORY_LIVE_QUOTE_CANDIDATES_ONLY",
@@ -329,6 +329,7 @@
     "BROWSER_DIAGNOSTICS_TIMEOUT_SECONDS",
     "CLOSED_POSITION_RETENTION_DAYS",
     "CLOSED_POSITION_RETENTION_MAX_SYMBOLS",
+    "CNN_LSTM_MODEL_CACHE_MAX_MODELS",
     "CNN_LSTM_PROCESS_POOL_WORKERS",
     "CNN_LSTM_SUBPROCESS_TIMEOUT_SECONDS",
     "COMMAND_EXECUTION_ENABLED",
@@ -440,8 +441,11 @@
     "FRED_KEY_ROTATED_DATE",
     "FRED_REQUEST_TIMEOUT_SECONDS",
     "FUNDAMENTALS_REFRESH_DAYS",
+    "FUNDAMENTALS_STALE_FALLBACK_MAX_DAYS",
     "FUNDAMENTALS_STATIC_TTL_SECONDS",
+    "GDELT_COOLDOWN_BACKOFF_FACTOR",
     "GDELT_COOLDOWN_CLEAR_SUCCESSES",
+    "GDELT_COOLDOWN_MAX_SECONDS",
     "GDELT_COOLDOWN_SECONDS",
     "GDELT_COOLDOWN_THRESHOLD",
     "GDELT_MAX_RETRIES",
@@ -551,6 +555,7 @@
     "ORCHESTRATOR_EXTENDED_HOURS_ONLY",
     "OVERNIGHT_LIQUIDITY_DEPTH_HEURISTIC",
     "PAPER_BROKER_WRITES_ENABLED",
+    "PAPER_CA_SPLIT_CALENDAR_ENABLED",
     "PAPER_CORPORATE_ACTIONS_ENABLED",
     "PAPER_EXT_CYCLE_QUOTE_BUDGET_SECONDS",
     "PAPER_EXT_EXIT_LIMIT_BUFFER_BPS",
@@ -706,6 +711,8 @@
     "WEEKLY_DIGEST_INTERVAL_HOURS",
     "WIKIPEDIA_ATTENTION_ENABLED",
     "WIKIPEDIA_ATTENTION_LOOKBACK_DAYS",
+    "YAHOO_RSS_COOLDOWN_BACKOFF_FACTOR",
+    "YAHOO_RSS_COOLDOWN_MAX_SECONDS",
     "YAHOO_RSS_MAX_SYMBOLS_PER_CYCLE",
     "YAHOO_RSS_MIN_REFETCH_HOURS"
   ],
@@ -715,15 +722,15 @@
   ],
   "poisoned_dynamic_sites": [],
   "read_forms": {
-    "attr": 1076,
+    "attr": 1082,
     "factory_param": 4,
-    "getattr_const": 500,
+    "getattr_const": 507,
     "os_environ": 2
   },
   "read_forms_distinct_fields": {
-    "attr": 299,
+    "attr": 300,
     "factory_param": 4,
-    "getattr_const": 269,
+    "getattr_const": 276,
     "os_environ": 2
   },
   "regenerate": "python3 scripts/settings_liveness.py --write",
@@ -746,7 +753,7 @@
         "rules": [
           "dynamic_name_literal_unattributable"
         ],
-        "site": "api/pilots_api.py:5808",
+        "site": "api/pilots_api.py:5811",
         "via": []
       },
       {
@@ -795,7 +802,7 @@
         "rules": [
           "dynamic_name_literal_unattributable"
         ],
-        "site": "api/pilots_api.py:4952",
+        "site": "api/pilots_api.py:4955",
         "via": []
       }
     ],
@@ -900,7 +907,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/paper_account_store.py:926",
+        "site": "data/paper_account_store.py:971",
         "via": []
       },
       {
@@ -909,7 +916,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/paper_account_store.py:940",
+        "site": "data/paper_account_store.py:985",
         "via": []
       },
       {
@@ -918,7 +925,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/paper_account_store.py:948",
+        "site": "data/paper_account_store.py:993",
         "via": []
       },
       {
@@ -1118,7 +1125,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/paper_account_store.py:967",
+        "site": "data/paper_account_store.py:1012",
         "via": []
       },
       {
@@ -1127,7 +1134,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/paper_account_store.py:969",
+        "site": "data/paper_account_store.py:1014",
         "via": []
       },
       {
@@ -1426,7 +1433,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/paper_account_store.py:967",
+        "site": "data/paper_account_store.py:1012",
         "via": []
       },
       {
@@ -1435,7 +1442,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/paper_account_store.py:969",
+        "site": "data/paper_account_store.py:1014",
         "via": []
       },
       {
@@ -1691,7 +1698,7 @@
         "rules": [
           "dynamic_name_literal_unattributable"
         ],
-        "site": "api/pilots_api.py:5759",
+        "site": "api/pilots_api.py:5762",
         "via": []
       }
     ],
@@ -1702,7 +1709,7 @@
         "rules": [
           "dynamic_name_literal_unattributable"
         ],
-        "site": "api/pilots_api.py:5758",
+        "site": "api/pilots_api.py:5761",
         "via": []
       }
     ],
@@ -1713,7 +1720,7 @@
         "rules": [
           "init_body"
         ],
-        "site": "data/market_data.py:2673",
+        "site": "data/market_data.py:2716",
         "via": []
       },
       {
@@ -1722,9 +1729,9 @@
         "rules": [
           "indirect_init_helper_d1"
         ],
-        "site": "data/market_data.py:2709",
+        "site": "data/market_data.py:2752",
         "via": [
-          2648
+          2691
         ]
       }
     ],
@@ -1735,9 +1742,9 @@
         "rules": [
           "indirect_init_helper_d1"
         ],
-        "site": "data/market_data.py:2720",
+        "site": "data/market_data.py:2763",
         "via": [
-          2648
+          2691
         ]
       }
     ],
@@ -1788,7 +1795,7 @@
         "rules": [
           "dynamic_name_literal_unattributable"
         ],
-        "site": "api/pilots_api.py:5923",
+        "site": "api/pilots_api.py:5926",
         "via": []
       }
     ],
@@ -1799,7 +1806,7 @@
         "rules": [
           "dynamic_name_literal_unattributable"
         ],
-        "site": "api/pilots_api.py:5927",
+        "site": "api/pilots_api.py:5930",
         "via": []
       },
       {
@@ -1808,7 +1815,7 @@
         "rules": [
           "dynamic_name_literal_unattributable"
         ],
-        "site": "pipeline/production_steps.py:3296",
+        "site": "pipeline/production_steps.py:3311",
         "via": []
       }
     ],
@@ -1819,7 +1826,7 @@
         "rules": [
           "dynamic_name_literal_unattributable"
         ],
-        "site": "api/pilots_api.py:5926",
+        "site": "api/pilots_api.py:5929",
         "via": []
       },
       {
@@ -1828,7 +1835,7 @@
         "rules": [
           "dynamic_name_literal_unattributable"
         ],
-        "site": "pipeline/production_steps.py:3295",
+        "site": "pipeline/production_steps.py:3310",
         "via": []
       }
     ],
@@ -1839,10 +1846,10 @@
         "rules": [
           "indirect_init_helper_d2"
         ],
-        "site": "data/paper_account_store.py:1010",
+        "site": "data/paper_account_store.py:1055",
         "via": [
-          992,
-          1321
+          1037,
+          1366
         ]
       }
     ],
@@ -1893,7 +1900,7 @@
         "rules": [
           "dynamic_name_literal_unattributable"
         ],
-        "site": "api/pilots_api.py:6054",
+        "site": "api/pilots_api.py:6057",
         "via": []
       },
       {
@@ -1922,7 +1929,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "data/market_data.py:1203",
+        "site": "data/market_data.py:1205",
         "via": []
       }
     ],
@@ -2129,7 +2136,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "data/market_data.py:2637",
+        "site": "data/market_data.py:2680",
         "via": []
       },
       {
@@ -2138,7 +2145,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "data/market_data.py:2644",
+        "site": "data/market_data.py:2687",
         "via": []
       },
       {
@@ -2147,7 +2154,7 @@
         "rules": [
           "method_self_assign"
         ],
-        "site": "data/market_data.py:3381",
+        "site": "data/market_data.py:3424",
         "via": []
       },
       {
@@ -2156,7 +2163,7 @@
         "rules": [
           "method_self_assign"
         ],
-        "site": "data/market_data.py:3536",
+        "site": "data/market_data.py:3579",
         "via": []
       }
     ],
@@ -2167,7 +2174,7 @@
         "rules": [
           "init_body"
         ],
-        "site": "data/market_data.py:2231",
+        "site": "data/market_data.py:2243",
         "via": []
       },
       {
@@ -2176,7 +2183,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "data/market_data.py:2638",
+        "site": "data/market_data.py:2681",
         "via": []
       },
       {
@@ -2185,7 +2192,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "data/market_data.py:2645",
+        "site": "data/market_data.py:2688",
         "via": []
       },
       {
@@ -2194,7 +2201,7 @@
         "rules": [
           "method_self_assign"
         ],
-        "site": "data/market_data.py:3382",
+        "site": "data/market_data.py:3425",
         "via": []
       },
       {
@@ -2203,7 +2210,7 @@
         "rules": [
           "method_self_assign"
         ],
-        "site": "data/market_data.py:3537",
+        "site": "data/market_data.py:3580",
         "via": []
       }
     ],
@@ -2214,7 +2221,7 @@
         "rules": [
           "init_body"
         ],
-        "site": "data/market_data.py:2671",
+        "site": "data/market_data.py:2714",
         "via": []
       }
     ],
@@ -2236,7 +2243,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "macro_engine.py:448",
+        "site": "macro_engine.py:480",
         "via": []
       }
     ],
@@ -2247,7 +2254,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "macro_engine.py:451",
+        "site": "macro_engine.py:483",
         "via": []
       }
     ],
@@ -2258,7 +2265,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "macro_engine.py:449",
+        "site": "macro_engine.py:481",
         "via": []
       }
     ],
@@ -2269,7 +2276,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "macro_engine.py:446",
+        "site": "macro_engine.py:478",
         "via": []
       }
     ],
@@ -2280,7 +2287,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "macro_engine.py:447",
+        "site": "macro_engine.py:479",
         "via": []
       }
     ],
@@ -2302,7 +2309,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "macro_engine.py:450",
+        "site": "macro_engine.py:482",
         "via": []
       }
     ],
@@ -2444,7 +2451,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "data/market_data.py:2632",
+        "site": "data/market_data.py:2675",
         "via": []
       },
       {
@@ -2453,7 +2460,7 @@
         "rules": [
           "method_self_assign"
         ],
-        "site": "data/market_data.py:3031",
+        "site": "data/market_data.py:3074",
         "via": []
       }
     ],
@@ -2464,9 +2471,9 @@
         "rules": [
           "indirect_init_helper_d1"
         ],
-        "site": "data/market_data.py:2701",
+        "site": "data/market_data.py:2744",
         "via": [
-          2648
+          2691
         ]
       }
     ],
@@ -2477,7 +2484,7 @@
         "rules": [
           "init_body"
         ],
-        "site": "data/market_data.py:2627",
+        "site": "data/market_data.py:2670",
         "via": []
       }
     ],
@@ -2570,9 +2577,9 @@
         "rules": [
           "indirect_init_helper_d1"
         ],
-        "site": "data/paper_account_store.py:810",
+        "site": "data/paper_account_store.py:855",
         "via": [
-          964
+          1009
         ]
       },
       {
@@ -2581,7 +2588,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/paper_account_store.py:967",
+        "site": "data/paper_account_store.py:1012",
         "via": []
       },
       {
@@ -2700,7 +2707,7 @@
         "rules": [
           "module_level"
         ],
-        "site": "investyo_mcp_server.py:7017",
+        "site": "investyo_mcp_server.py:7047",
         "via": []
       }
     ],
@@ -2720,7 +2727,7 @@
         "rules": [
           "module_level"
         ],
-        "site": "investyo_mcp_server.py:6962",
+        "site": "investyo_mcp_server.py:6992",
         "via": []
       }
     ],
@@ -2760,7 +2767,7 @@
         "rules": [
           "module_level"
         ],
-        "site": "investyo_mcp_server.py:6970",
+        "site": "investyo_mcp_server.py:7000",
         "via": []
       }
     ],
@@ -3043,7 +3050,7 @@
         "rules": [
           "init_body"
         ],
-        "site": "data/paper_account_store.py:998",
+        "site": "data/paper_account_store.py:1043",
         "via": []
       }
     ],
@@ -3054,7 +3061,7 @@
         "rules": [
           "dynamic_name_literal_unattributable"
         ],
-        "site": "Gravity AI Review Suite.py:10542",
+        "site": "Gravity AI Review Suite.py:10568",
         "via": []
       }
     ],
@@ -3142,7 +3149,7 @@
         "rules": [
           "method_self_assign"
         ],
-        "site": "data/sentiment_sources.py:2339",
+        "site": "data/sentiment_sources.py:2513",
         "via": []
       }
     ],
@@ -3153,9 +3160,9 @@
         "rules": [
           "indirect_init_helper_d1"
         ],
-        "site": "data/sentiment_sources.py:2302",
+        "site": "data/sentiment_sources.py:2476",
         "via": [
-          2269
+          2443
         ]
       }
     ],
