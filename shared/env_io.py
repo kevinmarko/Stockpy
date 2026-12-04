@@ -538,6 +538,9 @@ ALLOWED_KEYS: tuple[str, ...] = (
     "SENTIMENT_COMMENT_SOURCES",
     "SENTIMENT_MAX_DOCUMENTS_PER_CYCLE",
     "SENTIMENT_INGESTION_MAX_SECONDS_PER_CYCLE",
+    # Share of that budget after which EDGAR starts no new SEC downloads
+    # (float, 0 < x <= 1; edgar_sentiment_budget_starvation_2026_12.md).
+    "SENTIMENT_EDGAR_DOWNLOAD_BUDGET_SHARE",
     "SENTIMENT_INGESTION_LOOKBACK_DAYS",
     "SENTIMENT_CIRCUIT_BREAKER_THRESHOLD",
     "SENTIMENT_PIT_MIN_MONTHS",

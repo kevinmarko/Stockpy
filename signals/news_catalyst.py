@@ -1114,6 +1114,9 @@ class NewsCatalystSignal(SignalModule):
                     thread_name_prefix="sentiment-ingest",
                 ) as pool:
                     list(pool.map(_ingest, symbols))
+            log_summary = getattr(source, "log_cycle_summary", None)
+            if callable(log_summary):
+                log_summary()
         except Exception as exc:
             logger.warning(
                 "NewsCatalystSignal: multi-source ingestion setup failed: %s", exc

@@ -268,6 +268,13 @@ class SentimentSource(ABC):
     # loop are expected to consult ``deadline_exceeded()``; single-request
     # sources correctly ignore it.
     deadline: Optional[float] = None
+    # Earlier, source-specific cut-off (``time.monotonic()`` scale) after which a
+    # source stops starting NEW network work that is optional for the symbol
+    # while still serving what costs no network (EdgarSource: submissions
+    # downloads vs. cache hits). Assigned per cycle by
+    # ``CompositeSentimentSource`` (``SENTIMENT_EDGAR_DOWNLOAD_BUDGET_SHARE``);
+    # ``None`` = no early cut-off.
+    download_deadline: Optional[float] = None
 
     def deadline_exceeded(self) -> bool:
         """True when ``deadline`` is set and has passed. Always False when no
@@ -2173,6 +2180,10 @@ def _edgar_filing_stamp(date_str: Any, acceptance: Any = None) -> Optional[datet
     ).astimezone(timezone.utc)
 
 
+class _EdgarDownloadSkipped(Exception):
+    """Internal: a submissions download was not started (deadline / share)."""
+
+
 class EdgarSource(SentimentSource):
     """SEC EDGAR recent-filings feed (8-K current reports) for a ticker, plus
     an opt-in full-text-search (EFTS) extension that also ingests 10-K/10-Q
@@ -2231,6 +2242,40 @@ class EdgarSource(SentimentSource):
         # NewsCatalyst fans fetch_and_archive out over a thread pool; the lazy
         # ticker->CIK map is built once under this lock, not once per worker.
         self._ticker_to_cik_lock = threading.Lock()
+        # Per-cycle submissions-cache counters (summary line, see
+        # ``CompositeSentimentSource.log_cycle_summary``). ``lookups`` minus
+        # ``misses`` is the cache hits; a miss is then either downloaded or
+        # skipped because the cycle deadline / the EDGAR share was spent.
+        self._stats_lock = threading.Lock()
+        self.reset_cycle_stats()
+
+    def reset_cycle_stats(self) -> None:
+        with self._stats_lock:
+            self._stat_lookups = 0
+            self._stat_misses = 0
+            self._stat_downloads = 0
+            self._stat_skipped = 0
+
+    def cycle_stats(self) -> Dict[str, int]:
+        with self._stats_lock:
+            return {
+                "hits": self._stat_lookups - self._stat_misses,
+                "misses": self._stat_misses,
+                "downloads": self._stat_downloads,
+                "skipped": self._stat_skipped,
+            }
+
+    def _bump(self, attr: str) -> None:
+        with self._stats_lock:
+            setattr(self, attr, getattr(self, attr) + 1)
+
+    def _download_skip_reason(self) -> Optional[str]:
+        """Why a submissions download must not start now, or ``None``."""
+        if self.deadline_exceeded():
+            return "cycle deadline"
+        if self.download_deadline is not None and time.monotonic() >= self.download_deadline:
+            return "EDGAR download share"
+        return None
 
     def fetch(self, symbol: str, since: datetime) -> List[SentimentDocument]:
         try:
@@ -2252,16 +2297,31 @@ class EdgarSource(SentimentSource):
             from data import edgar_disk_cache
 
             def _download(cik10: str) -> Any:
+                # Cache miss. Past the cycle deadline or the EDGAR share of it
+                # the download is not started (before the shared SEC throttle,
+                # so the lock is never taken): the symbol gets no EDGAR
+                # documents this cycle, an honest gap, and the next cycle
+                # retries it. A cache HIT never reaches here.
+                self._bump("_stat_misses")
+                if self._download_skip_reason() is not None:
+                    self._bump("_stat_skipped")
+                    raise _EdgarDownloadSkipped()
                 _throttle()
                 resp = requests.get(
                     self._SUBMISSIONS_URL.format(cik=cik10), headers=headers, timeout=10,
                 )
                 resp.raise_for_status()
-                return resp.json()
+                data = resp.json()
+                self._bump("_stat_downloads")
+                return data
 
-            payload = edgar_disk_cache.get_submissions(
-                cik, _download, edgar_disk_cache.SUBMISSIONS_SENTIMENT_TTL_SECONDS,
-            )
+            self._bump("_stat_lookups")
+            try:
+                payload = edgar_disk_cache.get_submissions(
+                    cik, _download, edgar_disk_cache.SUBMISSIONS_SENTIMENT_TTL_SECONDS,
+                )
+            except _EdgarDownloadSkipped:
+                return []
             if payload is None:
                 return []
             recent = payload.get("filings", {}).get("recent", {})
@@ -2659,6 +2719,12 @@ class CompositeSentimentSource:
         self._tripped_sources: set = set()
         self._cycle_deadline: Optional[float] = None
         self._deadline_logged = False
+        self._edgar_download_deadline: Optional[float] = None
+        self._cycle_started: Optional[float] = None
+        self._summary_logged = False
+        self._attempted: Dict[str, int] = {}
+        self._docs_by_source: Dict[str, int] = {}
+        self._deadline_skipped_symbols = 0
         # Per-(SYMBOL, source_name) newest archived as_of, loaded lazily once
         # per cycle (``reset_cycle`` clears it). ``None`` = not loaded yet.
         self._high_water_marks: Optional[Dict[Tuple[str, str], datetime]] = None
@@ -2719,9 +2785,27 @@ class CompositeSentimentSource:
         self._consecutive_failures = {}
         self._tripped_sources = set()
         self._deadline_logged = False
-        self._cycle_deadline = time.monotonic() + float(
-            _settings.SENTIMENT_INGESTION_MAX_SECONDS_PER_CYCLE
-        )
+        self._cycle_started = time.monotonic()
+        budget_seconds = float(_settings.SENTIMENT_INGESTION_MAX_SECONDS_PER_CYCLE)
+        self._cycle_deadline = self._cycle_started + budget_seconds
+        try:
+            share = float(_settings.SENTIMENT_EDGAR_DOWNLOAD_BUDGET_SHARE)
+        except (TypeError, ValueError):
+            share = 0.5
+        if not (math.isfinite(share) and 0.0 < share <= 1.0):
+            share = 0.5
+        self._edgar_download_deadline = self._cycle_started + share * budget_seconds
+        self._summary_logged = False
+        self._attempted = {}
+        self._docs_by_source = {}
+        self._deadline_skipped_symbols = 0
+        for src in self._sources.values():
+            reset_stats = getattr(src, "reset_cycle_stats", None)
+            if callable(reset_stats):
+                try:
+                    reset_stats()
+                except Exception:
+                    pass
         with self._state_lock:
             self._high_water_marks = None
             self._fetch_coverage = None
@@ -3026,6 +3110,8 @@ class CompositeSentimentSource:
                     _settings.SENTIMENT_INGESTION_MAX_SECONDS_PER_CYCLE,
                 )
                 self._deadline_logged = True
+            with self._state_lock:
+                self._deadline_skipped_symbols += 1
             return [], {}
 
         # Per-source window. An explicit ``since`` (the backfill script) is
@@ -3084,6 +3170,10 @@ class CompositeSentimentSource:
             # budget instead of overrunning it — the between-sources check
             # above cannot interrupt a call already in progress.
             source.deadline = self._cycle_deadline
+            if name == "edgar":
+                # Earlier cut-off for the optional SEC downloads only: the
+                # cache-hit path and the other sources keep running past it.
+                source.download_deadline = self._edgar_download_deadline
             source_name = getattr(source, "name", "") or name
             try:
                 if explicit_since is not None:
@@ -3115,7 +3205,11 @@ class CompositeSentimentSource:
                         docs = source.fetch(symbol, since_src)
                 with self._state_lock:
                     self._consecutive_failures[name] = 0
+                    self._attempted[name] = self._attempted.get(name, 0) + 1
+                    self._docs_by_source[name] = self._docs_by_source.get(name, 0) + len(docs)
             except Exception as exc:
+                with self._state_lock:
+                    self._attempted[name] = self._attempted.get(name, 0) + 1
                 logger.warning(
                     "CompositeSentimentSource: source %r failed for %s: %s",
                     name, symbol, exc,
@@ -3178,6 +3272,42 @@ class CompositeSentimentSource:
                     self._documents_this_cycle += 1
 
         return merged, coverage_updates
+
+    def log_cycle_summary(self) -> None:
+        """One INFO line per cycle (first call after ``reset_cycle`` only):
+        per-source symbols attempted and documents, EDGAR submissions cache
+        hits / misses / downloads / skipped (deadline or EDGAR share), elapsed
+        seconds and symbols skipped by the cycle deadline. Never raises."""
+        try:
+            with self._state_lock:
+                if self._summary_logged or self._cycle_started is None:
+                    return
+                self._summary_logged = True
+                attempted = dict(self._attempted)
+                docs = dict(self._docs_by_source)
+                skipped_symbols = self._deadline_skipped_symbols
+            per_source = ", ".join(
+                f"{n}={attempted.get(n, 0)} symbols/{docs.get(n, 0)} docs"
+                for n in sorted(self._sources)
+            )
+            edgar = self._sources.get("edgar")
+            stats_fn = getattr(edgar, "cycle_stats", None)
+            edgar_part = ""
+            if callable(stats_fn):
+                st = stats_fn()
+                edgar_part = (
+                    f"; edgar submissions cache hits={st['hits']} misses={st['misses']} "
+                    f"downloaded={st['downloads']} skipped={st['skipped']} "
+                    "(deadline/share)"
+                )
+            logger.info(
+                "CompositeSentimentSource cycle summary: %s%s; elapsed=%.1fs; "
+                "symbols skipped by deadline=%d",
+                per_source, edgar_part, time.monotonic() - self._cycle_started,
+                skipped_symbols,
+            )
+        except Exception as exc:  # observability only
+            logger.debug("CompositeSentimentSource summary failed: %s", exc)
 
     def fetch_and_archive(
         self, symbol: str, since: Optional[datetime] = None,

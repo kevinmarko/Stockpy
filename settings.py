@@ -4892,6 +4892,24 @@ class Settings(BaseSettings):
             "stalling the whole pipeline refresh."
         ),
     )
+    SENTIMENT_EDGAR_DOWNLOAD_BUDGET_SHARE: float = Field(
+        default=0.5,
+        gt=0.0,
+        le=1.0,
+        description=(
+            "Fraction (0 < x <= 1) of SENTIMENT_INGESTION_MAX_SECONDS_PER_CYCLE "
+            "after which EdgarSource stops starting new SEC submissions "
+            "downloads for the rest of the cycle. Cache hits are still served "
+            "(no network) and fmp_news / yahoo_rss keep polling, so the "
+            "symbols after the cut keep their cheap sources. Without it a "
+            "cold 4 h submissions cache (~65 SEC downloads serialized on the "
+            "0.15 s EDGAR throttle) spent the whole 60 s budget and every "
+            "later symbol lost ALL sources "
+            "(docs/known_issues/edgar_sentiment_budget_starvation_2026_12.md). "
+            "1.0 lets EDGAR use the whole budget (the per-source deadline "
+            "check still applies)."
+        ),
+    )
     SENTIMENT_CIRCUIT_BREAKER_THRESHOLD: int = Field(
         default=3,
         description=(
