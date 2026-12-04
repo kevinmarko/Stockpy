@@ -131,11 +131,16 @@ class Quote:
     source: str
     timestamp_unavailable_reason: Optional[str] = None
     # Wall-clock seconds (``time.time()``) at which the platform received this
-    # quote from its vendor, or ``None`` for "just now". Set when a quote is
-    # served from FMPProvider's quote memo inside a cycle reuse window
-    # (:func:`cycle_quote_reuse`), so the composite cache ages it from its real
-    # fetch, never from the moment it was re-served. Not part of equality.
+    # quote from its vendor; ``None`` when the provider does not record it
+    # (yfinance), which the composite cache treats as "just now". FMPProvider
+    # always sets it, so the 30 s cache ages an FMP quote from its arrival,
+    # however many times it is re-stored (batch review 24 br003). Not part of
+    # equality.
     fetched_at: Optional[float] = field(default=None, compare=False, repr=False)
+    # True when this quote was re-served from FMPProvider's quote memo (a cycle
+    # reuse window, :func:`cycle_quote_reuse`) rather than fetched for this
+    # call: it is not a vendor latency sample (br005). Not part of equality.
+    reused: bool = field(default=False, compare=False, repr=False)
 
 
 # ---------------------------------------------------------------------------
@@ -956,7 +961,7 @@ def _finite_or_none(value: Any) -> Optional[float]:
     return f if math.isfinite(f) else None
 
 
-def _stamp_quote_price(payload: Any, quote: Any) -> Any:
+def _stamp_quote_price(payload: Any, quote: Any, quote_at: Optional[float] = None) -> Any:
     """``payload`` (a ratios-ttm answer) with its first row stamped with the
     quote's usable price (finite and > 0, :func:`_usable_price`) under
     ``_QUOTE_PRICE_STAMP``; unchanged when either is missing or the price is
@@ -970,7 +975,10 @@ def _stamp_quote_price(payload: Any, quote: Any) -> Any:
             return payload
         row = dict(first)
         row[_QUOTE_PRICE_STAMP] = price
-        row[_QUOTE_AT_STAMP] = _wall_clock()
+        # When the quote was fetched, not when it was paired: since 2026-12-04
+        # the fundamentals refresh may reuse a quote up to 65 min old, and the
+        # split check compares this time with ex-dates (br006).
+        row[_QUOTE_AT_STAMP] = quote_at if quote_at is not None else _wall_clock()
         if isinstance(payload, list):
             return [row] + list(payload[1:])
         return row
@@ -1188,12 +1196,13 @@ def reset_beta_day_cache() -> None:
 class _QuoteFlight:
     """One in-flight ``/quote`` request that concurrent callers join."""
 
-    __slots__ = ("done", "payload", "error")
+    __slots__ = ("done", "payload", "error", "fetched_at")
 
     def __init__(self) -> None:
         self.done = threading.Event()
         self.payload: Any = None
         self.error: Optional[BaseException] = None
+        self.fetched_at: Optional[float] = None
 
 
 # A joiner waits at most this long for the request already in flight; past it
@@ -1499,9 +1508,10 @@ class FMPProvider(MarketDataProvider):
         """Raw ``/quote`` payload (see :meth:`_quote_payload_entry`)."""
         return self._quote_payload_entry(symbol, reuse_seconds)[0]
 
-    def _quote_payload_entry(self, symbol: str, reuse_seconds: float = 0.0) -> Tuple[Any, Optional[float]]:
-        """``(raw /quote payload, wall-clock time it was fetched)``; the time is
-        ``None`` for a fresh request (just now) and set for a reused answer.
+    def _quote_payload_entry(self, symbol: str, reuse_seconds: float = 0.0) -> Tuple[Any, float, bool]:
+        """``(raw /quote payload, wall-clock time it arrived, reused)``.
+        ``reused`` is True when the answer came from the memo rather than a
+        request made (or joined) for this call.
 
         Raw ``/quote`` payload: the ONE place this provider calls FMP for a
         quote (FMP PR 8; before it ``get_fundamentals`` made its own call that
@@ -1532,7 +1542,7 @@ class FMPProvider(MarketDataProvider):
             with self._quote_lock:
                 hit = self._quote_memo.get(sym)
             if hit is not None and 0 <= now - hit[1] <= reuse_seconds:
-                return copy.deepcopy(hit[0]), hit[1]
+                return copy.deepcopy(hit[0]), hit[1], True
         with self._quote_lock:
             flight = self._quote_flights.get(sym)
             leader = flight is None
@@ -1543,16 +1553,20 @@ class FMPProvider(MarketDataProvider):
             if flight.done.wait(_QUOTE_FLIGHT_WAIT_SECONDS):
                 if flight.error is not None:
                     raise flight.error
-                return copy.deepcopy(flight.payload), None
-            return fmp_client.quote(symbol), None
+                arrived = flight.fetched_at if flight.fetched_at is not None else _wall_clock()
+                return copy.deepcopy(flight.payload), arrived, False
+            payload = fmp_client.quote(symbol)
+            return payload, _wall_clock(), False
         try:
             payload = fmp_client.quote(symbol)
+            arrived = _wall_clock()
             flight.payload = payload
+            flight.fetched_at = arrived
             row = _fmp_first_row(payload)
             if row is not None and _usable_fmp_price(row.get("price")) is not None:
                 with self._quote_lock:
-                    self._quote_memo[sym] = (copy.deepcopy(payload), _wall_clock())
-            return payload, None
+                    self._quote_memo[sym] = (copy.deepcopy(payload), arrived)
+            return payload, arrived, False
         except BaseException as exc:
             flight.error = exc
             raise
@@ -1595,7 +1609,7 @@ class FMPProvider(MarketDataProvider):
 
             if reuse_seconds is None:
                 reuse_seconds = current_quote_reuse_seconds()
-            payload, fetched_at = self._quote_payload_entry(symbol, reuse_seconds)
+            payload, fetched_at, reused = self._quote_payload_entry(symbol, reuse_seconds)
             row = _fmp_first_row(payload)
             if row is None:
                 raise FMPQuoteUnusable(
@@ -1627,6 +1641,7 @@ class FMPProvider(MarketDataProvider):
                 source=self.SOURCE,
                 timestamp_unavailable_reason=ts_reason,
                 fetched_at=fetched_at,
+                reused=reused,
             )
         except MarketDataError:
             raise
@@ -2102,7 +2117,8 @@ class FMPProvider(MarketDataProvider):
             # usable answer from the last MARKET_DATA_QUOTE_TTL_SECONDS (FMP
             # PR 8): it only stamps ratios and refreshes cached marketCap, so
             # the age the composite quote cache already tolerates is enough.
-            quote = _safe(self._quote_payload, symbol, _quote_reuse_seconds())
+            quote_entry = _safe(self._quote_payload_entry, symbol, _quote_reuse_seconds())
+            quote, quote_at = (quote_entry[0], quote_entry[1]) if quote_entry is not None else (None, None)
             # Slow-moving endpoints: cached for FUNDAMENTALS_STATIC_TTL_SECONDS
             # (dividends: FMP_DIVIDENDS_STATIC_TTL_SECONDS), memory + disk, so a
             # quote/TTM refresh does not refetch them.
@@ -2118,7 +2134,7 @@ class FMPProvider(MarketDataProvider):
                 symbol, "key_metrics_ttm", fmp_client.key_metrics_ttm
             )
             def _fetch_ratios(s):
-                return _stamp_quote_price(fmp_client.ratios_ttm(s), quote)
+                return _stamp_quote_price(fmp_client.ratios_ttm(s), quote, quote_at)
 
             ratios_ttm, ratios_cached = self._static_payload(symbol, "ratios_ttm", _fetch_ratios)
             ratios_check = None
@@ -2887,6 +2903,12 @@ class CompositeProvider(MarketDataProvider):
                     "Add FMP_API_KEY to .env to restore FMP as primary."
                 )
                 self._fundamentals_provider = self._select_default_fundamentals_provider()
+            elif isinstance(self._quote_provider, FMPProvider):
+                # One FMPProvider for quotes and fundamentals (batch review 24
+                # br001): its quote memo, in-flight table, static-endpoint and
+                # bars caches are per instance, so with two the fundamentals
+                # refresh never saw a marking/advisory quote, nor they its.
+                self._fundamentals_provider = self._quote_provider
             else:
                 self._fundamentals_provider = FMPProvider(api_key=fmp_key)
         else:
@@ -3109,9 +3131,12 @@ class CompositeProvider(MarketDataProvider):
             if bool(getattr(_settings, "MARKET_DATA_LATENCY_TRACKING_ENABLED", False)):
                 import market_data_latency
 
-                market_data_latency.record_quote_latency(
-                    sym, quote.source, quote.timestamp, quote.is_stale
-                )
+                # A quote re-served from the FMP memo is not a vendor sample:
+                # its age is reuse age, not feed latency (br005).
+                if not getattr(quote, "reused", False):
+                    market_data_latency.record_quote_latency(
+                        sym, quote.source, quote.timestamp, quote.is_stale
+                    )
         except Exception as exc:  # noqa: BLE001 — best-effort, never blocks a quote fetch
             logger.debug("CompositeProvider: latency sample write failed (non-critical): %s", exc)
 
