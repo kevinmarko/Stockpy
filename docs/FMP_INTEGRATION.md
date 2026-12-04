@@ -1439,3 +1439,10 @@ Defaults changed: `CYCLE_QUOTE_REUSE_SECONDS` = 480 (new; 0 = off) and `FUNDAMEN
 before, the fundamentals reuse window was the 30 s cache TTL). Tests: `tests/test_market_data_cycle_quote_reuse.py`,
 `tests/test_fmp_pr8_quote_once_ttm_cache.py` (window edges). Measure after deploy with the `fmp-usage-measure` skill:
 the data engine's and `pilots.price_provider`'s repeat `/quote` calls inside one cycle should fall.
+
+**Fill quotes labelled (2026-12-04).** The last unlabelled `/quote` calls (~17 an hour, `concurrent.futures.thread:run`,
+at the end of each cycle) were the paper broker's own fill quotes: `FMPPaperBroker` ran `asyncio.to_thread(fmp_client.quote,
+...)`, so the worker's stack held only FMP plumbing. Both calls now go through `execution/fmp_paper_broker.py::_fetch_fill_quote`,
+and the ledger labels them `execution.fmp_paper_broker:_fetch_fill_quote`. Same requests and freshness: fills never reuse
+a cached quote, so their repeats of symbols the advisory step quoted a minute earlier are by design. Tests:
+`tests/test_fmp_paper_broker_fill_quote_attribution.py` (the control reproduces the old label).

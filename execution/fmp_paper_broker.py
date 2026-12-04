@@ -86,6 +86,18 @@ logger = logging.getLogger("FMPPaperBroker")
 _FILL_CONTEXT_MAX_CHARS = 8192
 
 
+def _fetch_fill_quote(symbol: str):
+    """``fmp_client.quote(symbol)`` for a fill or a fill-price check.
+
+    A named function in this module on purpose: ``asyncio.to_thread`` runs it on
+    a ``concurrent.futures`` worker whose stack otherwise holds only FMP
+    plumbing, so the FMP byte ledger (``data/fmp_usage.py::caller_label``)
+    labelled these requests ``concurrent.futures.thread:run``. This frame names
+    the paper broker instead. Same request, same freshness: a fill never reuses
+    a cached quote."""
+    return fmp_client.quote(symbol)
+
+
 def _json_safe(value):
     """``value`` with every non-finite float replaced by None (recursively), so
     the stored JSON is strict (no NaN/Infinity a JavaScript reader rejects) and
@@ -648,7 +660,7 @@ class FMPPaperBroker(BrokerBase):
             try:
 
                 # quote() returns a list of dicts, e.g. [{"symbol": "AAPL", "price": 150.0, "marketCap": 2e9}]
-                resp = await asyncio.to_thread(fmp_client.quote, intent.symbol)
+                resp = await asyncio.to_thread(_fetch_fill_quote, intent.symbol)
                 quote_fetched = True
                 quote_source = FMP_QUOTE_SOURCE
                 if not resp or not isinstance(resp, list):
@@ -1414,7 +1426,7 @@ class FMPPaperBroker(BrokerBase):
         uses the same Yahoo trade the order was sized on. Never raises.
         """
         try:
-            resp = await asyncio.to_thread(fmp_client.quote, symbol)
+            resp = await asyncio.to_thread(_fetch_fill_quote, symbol)
         except Exception as exc:  # noqa: BLE001
             yahoo, why = await self._yahoo_outage_quote(symbol, exc)
             if yahoo is not None:
