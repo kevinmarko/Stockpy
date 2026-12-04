@@ -1579,25 +1579,47 @@ class FMPProvider(MarketDataProvider):
         # take_unusable_quotes(), so workers never touch the thread-local.
         self._quote_tls.unusable = unusable
         label = fmp_usage.caller_label()
+        # The composite's quote cache, when a CompositeProvider batch is the
+        # caller (batch review 23 br008). Each symbol is looked up there just
+        # before its request and stored the moment it arrives, so a second
+        # batch that started seconds after this one (another screen pricing an
+        # overlapping symbol set) reuses what this pass already fetched instead
+        # of asking FMP again. A cached quote is one the composite would serve
+        # anyway (same TTL), so freshness is unchanged.
+        shared_cache = getattr(self._quote_tls, "shared_cache", None)
 
         def _one(sym: str) -> Tuple[str, Optional[Quote], bool]:
+            if shared_cache is not None:
+                hit = shared_cache.get(str(sym).upper())
+                if hit is not None:
+                    return sym, hit, False
             with fmp_usage.attributed_to(label):
                 try:
-                    return sym, self.get_latest_quote(sym), False
+                    quote = self.get_latest_quote(sym)
                 except FMPQuoteUnusable:
                     return sym, None, True
                 except Exception:  # noqa: BLE001 -- dead-letter per symbol, CONSTRAINT #6
                     return sym, None, False
+            if shared_cache is not None:
+                shared_cache.put(quote)
+            return sym, quote, False
 
         syms = list(symbols)
         workers = min(int(_QUOTE_PASS_WORKERS), len(syms))
-        if workers <= 1:
-            results = [_one(s) for s in syms]
-        else:
+        results = None
+        if workers > 1:
             from concurrent.futures import ThreadPoolExecutor
 
-            with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="fmp-quote-pass") as pool:
-                results = list(pool.map(_one, syms))
+            try:
+                with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="fmp-quote-pass") as pool:
+                    results = list(pool.map(_one, syms))
+            except RuntimeError as exc:
+                # No thread could start (thread limit, interpreter shutdown):
+                # price serially instead of losing the pass (br007, CONSTRAINT #6).
+                logger.warning("FMPProvider quote pass: no worker threads (%s); pricing serially", exc)
+                results = None
+        if results is None:
+            results = [_one(s) for s in syms]
         for sym, quote, was_unusable in results:
             if quote is not None:
                 out[sym.upper()] = quote
@@ -2576,9 +2598,10 @@ def _fund_static_disk_clear() -> None:
 # ---------------------------------------------------------------------------
 
 class _QuoteCache:
-    """Thread-unsafe in-process quote cache with a per-symbol TTL.
+    """In-process quote cache with a per-symbol TTL.
 
-    This is intentionally simple — no locking, no persistence.  Quotes are
+    Simple and never persisted. Guarded by a lock since the FMP quote pass's
+    worker threads read and fill it (batch review 23 br008).  Quotes are
     intraday artefacts; a TTL of 30 s is sufficient to deduplicate back-to-back
     calls within a single refresh cycle without staling across runs.
 
@@ -2592,30 +2615,34 @@ class _QuoteCache:
     def __init__(self, ttl_seconds: int = 30) -> None:
         self._ttl = ttl_seconds
         self._store: Dict[str, tuple[Quote, float]] = {}
+        self._lock = threading.Lock()
 
     def get(self, symbol: str) -> Optional[Quote]:
         """Return the cached Quote or None if absent / expired."""
-        entry = self._store.get(symbol)
-        if entry is None:
-            return None
-        quote, cached_at = entry
-        if time.monotonic() - cached_at > self._ttl:
-            # pop, not del: two threads expiring the same key must not KeyError.
-            self._store.pop(symbol, None)
-            return None
-        return quote
+        with self._lock:
+            entry = self._store.get(symbol)
+            if entry is None:
+                return None
+            quote, cached_at = entry
+            if time.monotonic() - cached_at > self._ttl:
+                self._store.pop(symbol, None)
+                return None
+            return quote
 
     def put(self, quote: Quote) -> None:
         """Store a Quote with the current monotonic timestamp."""
-        self._store[quote.symbol] = (quote, time.monotonic())
+        with self._lock:
+            self._store[quote.symbol] = (quote, time.monotonic())
 
     def invalidate(self, symbol: str) -> None:
         """Remove a symbol's entry (e.g. after a failed trade)."""
-        self._store.pop(symbol, None)
+        with self._lock:
+            self._store.pop(symbol, None)
 
     def clear(self) -> None:
         """Wipe all cached quotes (e.g. on session restart)."""
-        self._store.clear()
+        with self._lock:
+            self._store.clear()
 
 
 class _BarsCache:
@@ -3044,14 +3071,26 @@ class CompositeProvider(MarketDataProvider):
 
         if missing:
             provider = self._effective_quote_provider
-            fetched = provider.get_quotes_batch(missing)
+            is_fmp = isinstance(provider, FMPProvider)
+            if is_fmp:
+                provider._ensure_local_caches()
+                provider._quote_tls.shared_cache = self._cache
+            try:
+                fetched = provider.get_quotes_batch(missing)
+            finally:
+                if is_fmp:
+                    provider._quote_tls.shared_cache = None
             # Symbols FMP's per-symbol pass answered with no usable price: a
             # second FMP /quote seconds later returns the same answer (FMP PR 8).
             unusable = (
                 provider.take_unusable_quotes() if isinstance(provider, FMPProvider) else set()
             )
             for sym, quote in fetched.items():
-                self._cache.put(quote)
+                # The FMP pass already stored each quote as it arrived (or
+                # served it from this cache); storing it again would restart
+                # its TTL and let a cached quote outlive it.
+                if self._cache.get(quote.symbol) is not quote:
+                    self._cache.put(quote)
                 out[sym.upper()] = quote
 
             if isinstance(provider, FMPProvider):

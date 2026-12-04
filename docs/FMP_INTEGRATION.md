@@ -1392,3 +1392,11 @@ Defaults changed: none (a module constant, no setting). Tests:
 `tests/test_fmp_pr8_quote_once_ttm_cache.py::test_quote_pass_keeps_two_requests_in_flight_and_every_answer` (peak 1 on
 the old serial pass), `::test_quote_pass_of_one_symbol_runs_on_the_calling_thread`,
 `tests/test_fmp_pr4_ledger_attribution.py::TestAttributedTo` (4 tests, all fail without the override).
+
+**Batch review 23 (2026-12-04).** Two follow-ups to this section
+(`docs/known_issues/batch_review_23_fixes_2026_12.md`):
+- **br007:** a pool that cannot start a thread now prices the pass serially instead of losing it.
+- **br008:** inside a `CompositeProvider` batch, the pass looks each symbol up in the composite quote cache just before
+  its request and stores each quote as it arrives. So a second batch over an overlapping symbol set (two screens
+  pricing positions at once) reuses what the first already fetched instead of asking FMP again. Freshness is unchanged,
+  since it is the same cache with the same TTL, and a served quote is never re-stored (that would restart its TTL).

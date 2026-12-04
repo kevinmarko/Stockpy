@@ -2255,6 +2255,7 @@ class EdgarSource(SentimentSource):
             self._stat_misses = 0
             self._stat_downloads = 0
             self._stat_skipped = 0
+            self._stat_errors = 0
 
     def cycle_stats(self) -> Dict[str, int]:
         with self._stats_lock:
@@ -2263,6 +2264,7 @@ class EdgarSource(SentimentSource):
                 "misses": self._stat_misses,
                 "downloads": self._stat_downloads,
                 "skipped": self._stat_skipped,
+                "errors": self._stat_errors,
             }
 
     def _bump(self, attr: str) -> None:
@@ -2307,11 +2309,24 @@ class EdgarSource(SentimentSource):
                     self._bump("_stat_skipped")
                     raise _EdgarDownloadSkipped()
                 _throttle()
-                resp = requests.get(
-                    self._SUBMISSIONS_URL.format(cik=cik10), headers=headers, timeout=10,
-                )
-                resp.raise_for_status()
-                data = resp.json()
+                # Checked again after the wait (batch review 23 br004): the
+                # shared SEC throttle queues every worker, so a worker that
+                # passed the check above can reach the front after the
+                # deadline. It gives up its slot instead of downloading late.
+                if self._download_skip_reason() is not None:
+                    self._bump("_stat_skipped")
+                    raise _EdgarDownloadSkipped()
+                try:
+                    resp = requests.get(
+                        self._SUBMISSIONS_URL.format(cik=cik10), headers=headers, timeout=10,
+                    )
+                    resp.raise_for_status()
+                    data = resp.json()
+                except Exception:
+                    # Counted so misses = downloaded + skipped + errors (br005);
+                    # the failure itself is handled by the caller as before.
+                    self._bump("_stat_errors")
+                    raise
                 self._bump("_stat_downloads")
                 return data
 
@@ -3287,7 +3302,7 @@ class CompositeSentimentSource:
                 docs = dict(self._docs_by_source)
                 skipped_symbols = self._deadline_skipped_symbols
             per_source = ", ".join(
-                f"{n}={attempted.get(n, 0)} symbols/{docs.get(n, 0)} docs"
+                f"{n}={attempted.get(n, 0)} symbols attempted/{docs.get(n, 0)} docs"
                 for n in sorted(self._sources)
             )
             edgar = self._sources.get("edgar")
@@ -3298,7 +3313,7 @@ class CompositeSentimentSource:
                 edgar_part = (
                     f"; edgar submissions cache hits={st['hits']} misses={st['misses']} "
                     f"downloaded={st['downloads']} skipped={st['skipped']} "
-                    "(deadline/share)"
+                    f"(deadline/share) errors={st['errors']}"
                 )
             logger.info(
                 "CompositeSentimentSource cycle summary: %s%s; elapsed=%.1fs; "
