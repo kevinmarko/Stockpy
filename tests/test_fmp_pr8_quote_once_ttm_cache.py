@@ -268,3 +268,64 @@ def test_restart_refetches_only_the_entries_past_their_own_ttl(fmp, clock):
         restarted.get_fundamentals(s)
     assert fmp["counts"]["ratios_ttm"] == 12 + len(expired)
     assert fmp["counts"]["key_metrics_ttm"] == 12 + len(expired)
+
+
+# ---------------------------------------------------------------------------
+# Per-symbol pass: two requests in flight, same answers, same attribution
+# ---------------------------------------------------------------------------
+
+def test_quote_pass_keeps_two_requests_in_flight_and_every_answer(monkeypatch):
+    """With /batch-quote out of plan, the pass overlaps two /quote round trips
+    (so the shared throttle is not left idle) and still asks each symbol once,
+    keeps every good answer, records the unusable one and dead-letters a crash."""
+    from data import fmp_usage
+
+    lock = threading.Lock()
+    state = {"now": 0, "peak": 0}
+    per_symbol: dict = {}
+    labels: list = []
+
+    def _quote(symbol):
+        sym = str(symbol).upper()
+        with lock:
+            per_symbol[sym] = per_symbol.get(sym, 0) + 1
+            state["now"] += 1
+            state["peak"] = max(state["peak"], state["now"])
+            labels.append(fmp_usage.caller_label())
+        time.sleep(0.05)
+        with lock:
+            state["now"] -= 1
+        if sym == "BOOM":
+            raise RuntimeError("parser blew up")
+        price = 0 if sym == "BAD" else 10.0
+        return [{"symbol": sym, "price": price, "timestamp": _TS}]
+
+    monkeypatch.setattr(fmp_client, "quote", _quote)
+    monkeypatch.setattr(fmp_client, "is_endpoint_out_of_plan", lambda endpoint: endpoint == "batch-quote")
+    symbols = ["A1", "A2", "BAD", "BOOM", "A3", "A4"]
+    provider = md.FMPProvider(api_key="k")
+    out = provider._quotes_one_by_one(symbols)
+
+    assert state["peak"] == 2                                  # main: 1 (serial)
+    assert state["peak"] <= md._QUOTE_PASS_WORKERS
+    assert per_symbol == {s: 1 for s in symbols}
+    assert set(out) == {"A1", "A2", "A3", "A4"}
+    assert provider.take_unusable_quotes() == {"BAD"}
+    # Worker-thread requests are attributed to the code that asked for the pass,
+    # never to the pool's ``concurrent.futures.thread:run``.
+    assert labels and all(lbl and "concurrent" not in lbl for lbl in labels)
+    assert len(set(labels)) == 1
+
+
+def test_quote_pass_of_one_symbol_runs_on_the_calling_thread(monkeypatch):
+    seen: list = []
+
+    def _quote(symbol):
+        seen.append(threading.current_thread().name)
+        return [{"symbol": str(symbol).upper(), "price": 10.0, "timestamp": _TS}]
+
+    monkeypatch.setattr(fmp_client, "quote", _quote)
+    provider = md.FMPProvider(api_key="k")
+    out = provider._quotes_one_by_one(["ONE"])
+    assert set(out) == {"ONE"} and seen == [threading.current_thread().name]
+    assert provider._quotes_one_by_one([]) == {}

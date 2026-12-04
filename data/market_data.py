@@ -1145,6 +1145,14 @@ class _QuoteFlight:
 # the joiner pays for its own (the request client has its own timeout).
 _QUOTE_FLIGHT_WAIT_SECONDS = 30.0
 
+# Requests a per-symbol quote pass keeps in flight at once (operator, 2026-12-04).
+# Each /quote takes ~0.42 s round trip (measured) while the shared FMP throttle
+# spaces issuance by FMP_MIN_REQUEST_INTERVAL_SECONDS (0.25 s), so one request
+# at a time left the throttle idle ~40% of the time; two keep it busy without
+# ever exceeding it: the throttle, not this number, sets the request rate. Same
+# requests, same symbols, same bytes; only the wall time changes.
+_QUOTE_PASS_WORKERS = 2
+
 
 def _quote_reuse_seconds() -> float:
     """How old a shared ``/quote`` answer a fundamentals refresh may reuse:
@@ -1548,8 +1556,11 @@ class FMPProvider(MarketDataProvider):
     def _quotes_one_by_one(self, symbols: List[str]) -> Dict[str, Quote]:
         """Per-symbol ``/quote`` pass for plans without ``/batch-quote``.
 
-        One serial FMP pass over every symbol (FMP issuance is serial through
-        the shared throttle, so a large batch takes N x the request interval).
+        One FMP pass over every symbol, with up to ``_QUOTE_PASS_WORKERS``
+        requests in flight (issuance still goes through the shared throttle, so
+        the request rate is unchanged; overlapping round trips only stop the
+        throttle idling). Each symbol is asked once; requests are attributed in
+        the FMP ledger to the code that asked for the pass, not to the pool.
         There is deliberately no wall-clock budget: ``CompositeProvider``
         re-quotes whatever this pass leaves out on FMP ``/quote`` one symbol
         at a time anyway (a non-empty result keeps FMP in the fallback chain),
@@ -1559,17 +1570,39 @@ class FMPProvider(MarketDataProvider):
         so the composite does not ask FMP again, any other per-symbol error is
         dead-lettered and left for the composite's fallback chain.
         """
+        from data import fmp_usage
+
         out: Dict[str, Quote] = {}
         self._ensure_local_caches()
         unusable: set = set()
+        # Set on the CALLING thread: CompositeProvider reads it there via
+        # take_unusable_quotes(), so workers never touch the thread-local.
         self._quote_tls.unusable = unusable
-        for sym in symbols:
-            try:
-                out[sym.upper()] = self.get_latest_quote(sym)
-            except FMPQuoteUnusable:
+        label = fmp_usage.caller_label()
+
+        def _one(sym: str) -> Tuple[str, Optional[Quote], bool]:
+            with fmp_usage.attributed_to(label):
+                try:
+                    return sym, self.get_latest_quote(sym), False
+                except FMPQuoteUnusable:
+                    return sym, None, True
+                except Exception:  # noqa: BLE001 -- dead-letter per symbol, CONSTRAINT #6
+                    return sym, None, False
+
+        syms = list(symbols)
+        workers = min(int(_QUOTE_PASS_WORKERS), len(syms))
+        if workers <= 1:
+            results = [_one(s) for s in syms]
+        else:
+            from concurrent.futures import ThreadPoolExecutor
+
+            with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="fmp-quote-pass") as pool:
+                results = list(pool.map(_one, syms))
+        for sym, quote, was_unusable in results:
+            if quote is not None:
+                out[sym.upper()] = quote
+            elif was_unusable:
                 unusable.add(sym.upper())
-            except Exception:  # noqa: BLE001 -- dead-letter per symbol, CONSTRAINT #6
-                continue
         return out
 
     def get_quotes_batch(self, symbols: List[str]) -> Dict[str, Quote]:

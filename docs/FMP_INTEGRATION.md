@@ -1368,3 +1368,27 @@ just-fetched marks, under the same frozen-quote cutoff. Defaults changed: none (
 
 Tests: `tests/test_price_provider.py::test_a_joiner_waits_long_enough_for_a_serial_quote_batch`,
 `::test_in_flight_wait_has_a_floor_and_a_cap` (both fail on the old flat wait).
+
+## 26. Per-symbol quote pass: two requests in flight through the shared throttle (2026-12-04)
+
+**Why.** This plan refuses `/batch-quote`, so `FMPProvider._quotes_one_by_one` asks for each symbol's `/quote` in turn.
+Each request takes ~0.42 s round trip while the shared throttle (`FMP_MIN_REQUEST_INTERVAL_SECONDS`, 0.25 s) only
+spaces *issuance*, so with one request at a time the throttle sat idle ~40% of the pass: 92 open paper positions took
+~39 s of the cycle's post phase (§24 measurement).
+
+**Change (`data/market_data.py`, operator-approved 2026-12-04).** The pass keeps `_QUOTE_PASS_WORKERS` = 2 requests in
+flight. Every request still goes through the one shared throttle (process-wide and cross-process), so the request
+*rate* is unchanged and FMP sees the same requests, symbols and bytes: nothing is fetched twice and nothing extra is
+fetched. Only the wait between round trips shrinks (expected ~0.25 s per symbol, ~23 s for 92). A pass of one symbol
+runs on the calling thread. Per-symbol dead-lettering, the unusable-answer set the composite reads
+(`take_unusable_quotes`, set on the calling thread) and the per-symbol request sharing (`_quote_flights`) are unchanged.
+
+**Ledger attribution (`data/fmp_usage.py::attributed_to`).** A request made on a pool thread has only plumbing on its
+stack, so the byte ledger used to label it `concurrent.futures.thread:run`. The pass now records the caller once on the
+calling thread and its workers' requests carry that label (e.g. `pilots.price_provider:_fetch_latest_prices`). The
+override applies only when the stack names no real caller; an honest label found on the stack always wins.
+
+Defaults changed: none (a module constant, no setting). Tests:
+`tests/test_fmp_pr8_quote_once_ttm_cache.py::test_quote_pass_keeps_two_requests_in_flight_and_every_answer` (peak 1 on
+the old serial pass), `::test_quote_pass_of_one_symbol_runs_on_the_calling_thread`,
+`tests/test_fmp_pr4_ledger_attribution.py::TestAttributedTo` (4 tests, all fail without the override).
