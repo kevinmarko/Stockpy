@@ -321,3 +321,11 @@ Anything else. Run 12 more months with no change, read again.
   window was a dependency with no reader. No read, gate, guard, arm, date or result changes: the
   frozen read, guard A (m = 8) and guard B are computed exactly as before, and every other group
   still needs its L9 window before its note. A dry run still writes nothing for L4.
+
+- 2026-12-04 (the nightly 02:30 ET pass froze this group's backtest read; nothing above is
+  edited). The scheduler's draft note, recorded verbatim:
+  L4: "2026-12-04 (backtest read, frozen by scripts/lab_scheduler.py): `python -m scripts.lab_backtest --study l4 --freeze`, data 2005-01-01 to 2026-12-03, comparison from 2008-06-03. Frozen file: `/Users/kevinlee/.stockpy_local/output/lab_studies/l4_etf_trend_backtest.json`. d_t mean -0.59%/yr, one-sided p 0.6989, n 4656; gate: sixty_forty pass, trend pass. Guards: Holm fail, lottery pass (exploratory input, not an adoption)."
+  The gate decides paper-trading eligibility only; the Holm and lottery guards are adoption
+  conditions for later reads, never trading conditions. Eligibility is decided by the
+  scheduler's sleeves stage on a later pass and is recorded in its own dated note; no start,
+  fidelity or edge date changes here.
