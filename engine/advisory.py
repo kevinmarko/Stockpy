@@ -39,6 +39,7 @@ from data.robinhood_portfolio import AccountSnapshot, PortfolioPosition
 from dto_models import FundamentalDataDTO, MacroEconomicDTO, MarketBarDTO
 from sizing.kelly import (
     aggregate_kelly_lower_bound,
+    aggregate_kelly_memo_key,
     cached_closed_trades,
     cached_cycle_value,
     estimate_win_rate_and_payoff,
@@ -2219,10 +2220,15 @@ def _compute_kelly_sizing_detailed(
         # measured zero stays zero. (The paper-only probe floor,
         # PAPER_PIPELINE_PROBE_FLOOR_AFTER_KELLY, lives in main_orchestrator's
         # paper order loop and never reaches this path.)
-        raw, n_sample, n_all, kelly_tag = aggregate_kelly_lower_bound(
-            closed_df,
-            fraction=CONFIG["kelly_fraction"],
-            cap=CONFIG["kelly_cap"],
+        # Computed once per (store, inputs) inside sizing_cycle_cache(), not per symbol.
+        raw, n_sample, n_all, kelly_tag = cached_cycle_value(
+            transactions_store,
+            aggregate_kelly_memo_key(fraction=CONFIG["kelly_fraction"], cap=CONFIG["kelly_cap"]),
+            lambda: aggregate_kelly_lower_bound(
+                closed_df,
+                fraction=CONFIG["kelly_fraction"],
+                cap=CONFIG["kelly_cap"],
+            ),
         )
         if not math.isnan(raw):
             return _clamp_and_report(raw, max_pct, path_tag=kelly_tag, kelly_cap=CONFIG["kelly_cap"])
