@@ -2211,8 +2211,10 @@ def _compute_kelly_sizing_detailed(
             transactions_store = _get_transactions_store()
 
         # One full-table read per cycle (sizing_cycle_cache), not per symbol;
-        # outside a cycle this is a plain read.
-        closed_df = cached_closed_trades(transactions_store)
+        # outside a cycle this is a plain read. The read happens inside the
+        # memo's compute, so a memo hit costs no table copy (batch review 22
+        # br001); a read that raises is never memoized and reaches this
+        # function's except, as before.
         # The same helper StrategyEngine's aggregate path calls (CONSTRAINT #7):
         # bootstrap 5th-percentile Kelly over model trades entered on or after
         # KELLY_SAMPLE_START_DATE, with this path's own CONFIG fraction/cap.
@@ -2225,7 +2227,7 @@ def _compute_kelly_sizing_detailed(
             transactions_store,
             aggregate_kelly_memo_key(fraction=CONFIG["kelly_fraction"], cap=CONFIG["kelly_cap"]),
             lambda: aggregate_kelly_lower_bound(
-                closed_df,
+                cached_closed_trades(transactions_store),
                 fraction=CONFIG["kelly_fraction"],
                 cap=CONFIG["kelly_cap"],
             ),

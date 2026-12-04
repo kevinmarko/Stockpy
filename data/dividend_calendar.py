@@ -92,14 +92,19 @@ def _disk_path() -> Path:
 
 def parse_rows(payload: Any) -> Optional[List[Dict[str, Any]]]:
     """Rows ``{"symbol", "date" (ISO, or None when unparseable)}`` of a calendar
-    payload, or None when the payload is not a list or has ``_ROW_CAP_SUSPECT``
-    rows or more (possibly truncated). The amount is deliberately not read: a
+    payload, or None (unknown) when the payload is not a list, is empty, has no
+    attributable row (renamed field, error dicts), or has ``_ROW_CAP_SUSPECT``
+    rows or more (possibly truncated). An 8-day window is never legitimately
+    empty, so an empty answer is never a known empty window. The amount is deliberately not read: a
     zero or blank amount on the calendar is not evidence of no dividend."""
     if not isinstance(payload, list):
         return None
     if len(payload) >= _ROW_CAP_SUSPECT:
         logger.warning("dividends-calendar: %d rows (cap %d) may be truncated; dividend check unknown",
                        len(payload), _ROW_CAP_SUSPECT)
+        return None
+    if not payload:
+        logger.warning("dividends-calendar: empty answer; dividend check unknown")
         return None
     out: List[Dict[str, Any]] = []
     unattributed = 0
@@ -116,6 +121,10 @@ def parse_rows(payload: Any) -> Optional[List[Dict[str, Any]]]:
     if unattributed:
         logger.warning("dividends-calendar: %d row(s) without a symbol cannot be attributed; "
                        "those symbols rely on the weekly full check", unattributed)
+    if not out:
+        logger.warning("dividends-calendar: %d row(s), none attributable; dividend check unknown",
+                       len(payload))
+        return None
     return out
 
 
@@ -128,8 +137,8 @@ def _read_disk(today: date, start: date) -> Optional[List[Dict[str, Any]]]:
         if doc.get("et_date") != today.isoformat() or doc.get("from") != start.isoformat():
             return None
         rows = doc.get("rows")
-        if not isinstance(rows, list):
-            return None
+        if not isinstance(rows, list) or not rows:
+            return None  # an empty stored window is unknown, never trusted
         clean: List[Dict[str, Any]] = []
         for r in rows:
             if not isinstance(r, dict) or not r.get("symbol"):

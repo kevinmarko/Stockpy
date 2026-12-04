@@ -1999,7 +1999,9 @@ class TestDividendCalendarGate:
         if calendar == "known":
             from data import dividend_calendar as dc
 
-            cal = self._cal(dc.parse_rows(list(rows)))
+            # an 8-day window is never empty (an empty answer is unknown, br-22 C1): the
+            # default "no listing" calendar carries one unrelated row
+            cal = self._cal(dc.parse_rows(list(rows) or [self._row("ZZFILLER", "2026-03-03")]))
         elif calendar == "raises":
             def cal(today):
                 raise RuntimeError("calendar view exploded")

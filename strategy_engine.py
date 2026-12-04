@@ -38,6 +38,11 @@ from sizing.position_sizer import size_position
 logger = logging.getLogger(__name__)
 
 
+class _ClosedTradesReadFailed(Exception):
+    """The aggregate Kelly path's closed-trades read raised (the cause is chained).
+    Raised inside the cycle memo's compute so the failure is never memoized."""
+
+
 def _nan_if_none(value: Optional[float]) -> float:
     """An unknown (``None``) holdings value as NaN, so it reaches the dashboard
     as null/"—" and ``float(...)`` downstream (pipeline/production_steps.py)
@@ -959,30 +964,33 @@ class StrategyEngine:
         # --- Aggregate path: bootstrap lower bound over model trades ---
         # (sizing.kelly.aggregate_kelly_lower_bound; the advisory/live-queue
         # path calls the same helper.)
-        read_ok = True
-        try:
-            closed_trades_df = cached_closed_trades(self.transactions_store)
-        except Exception as e:
-            logger.error(f"Kelly sizing: failed to read transactions store: {e}")
-            closed_trades_df = pd.DataFrame()
-            read_ok = False
-
-        def _aggregate():
+        def _aggregate(closed_trades_df):
             return aggregate_kelly_lower_bound(
                 closed_trades_df, fraction=settings.KELLY_FRACTION, cap=settings.KELLY_CAP,
             )
 
+        def _aggregate_from_store():
+            # The store read happens only on a memo miss, so a memo hit costs no
+            # full-table copy per symbol (batch review 22 br001).
+            try:
+                closed_trades_df = cached_closed_trades(self.transactions_store)
+            except Exception as e:
+                raise _ClosedTradesReadFailed() from e
+            return _aggregate(closed_trades_df)
+
         # The bootstrap is the same for every symbol in a cycle: compute it once
         # per (store, inputs) inside sizing_cycle_cache(). A failed store read
-        # is never memoized (the next symbol retries the read, as before).
-        if read_ok:
+        # is never memoized (the next symbol retries the read, as before) and
+        # sizes from an empty sample, uncached.
+        try:
             k5, n_sample, n_trades, kelly_tag = cached_cycle_value(
                 self.transactions_store,
                 aggregate_kelly_memo_key(fraction=settings.KELLY_FRACTION, cap=settings.KELLY_CAP),
-                _aggregate,
+                _aggregate_from_store,
             )
-        else:
-            k5, n_sample, n_trades, kelly_tag = _aggregate()
+        except _ClosedTradesReadFailed as failed:
+            logger.error(f"Kelly sizing: failed to read transactions store: {failed.__cause__}")
+            k5, n_sample, n_trades, kelly_tag = _aggregate(pd.DataFrame())
         if not math.isnan(k5):
             return k5, kelly_tag
 

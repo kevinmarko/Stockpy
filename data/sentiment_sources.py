@@ -1695,23 +1695,32 @@ class GDELTVolumeSource:
             return {}
 
         daily: Dict[str, float] = {}
+        incomplete: set[str] = set()
         for point in points:
             try:
                 raw_date = str(point.get("date", ""))
-                # A point with no value is malformed, not zero volume: skip it
-                # (CONSTRAINT #4; batch review 21 br009).
-                value = float(point["value"])
-            except (TypeError, ValueError, AttributeError, KeyError):
-                continue
-            if not math.isfinite(value):
+            except AttributeError:
                 continue
             as_of = self._parse_timeline_date(raw_date)
             if as_of is None or as_of > _until:
                 continue  # defensive: never let a future-dated point leak in
             day_key = as_of.strftime("%Y-%m-%d")
+            try:
+                # A point with no value is malformed, not zero volume
+                # (CONSTRAINT #4; batch review 21 br009).
+                value = float(point["value"])
+            except (TypeError, ValueError, KeyError):
+                value = math.nan
+            if not math.isfinite(value):
+                # Any bad point makes its day a gap, never a partial sum
+                # (batch review 22 br-A4).
+                incomplete.add(day_key)
+                continue
             # Sub-daily-resolution points (short spans return finer-grained
             # buckets than one/day) are summed into their calendar day.
             daily[day_key] = daily.get(day_key, 0.0) + value
+        for day_key in incomplete:
+            daily.pop(day_key, None)
         return dict(sorted(daily.items()))
 
     @staticmethod

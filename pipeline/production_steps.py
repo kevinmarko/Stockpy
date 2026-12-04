@@ -2939,7 +2939,13 @@ def _apply_fmp_analyst(dashboard_df: pd.DataFrame, deadline: Optional[float] = N
             fetched = _fetched_at_utc(status) if status else None
             if fetched is not None:
                 age_hours = (now_utc - fetched).total_seconds() / 3600.0
-                if age_hours < refresh_hours:
+                if age_hours < -1.0:
+                    # Stamped more than an hour in the future (clock step-back or
+                    # skew): its real age is unknown, so it is due, never fresh
+                    # forever. Under an hour is normal clock jitter.
+                    logger.debug("FMP analyst feed: %s fetched_at is %.1f h in the future; "
+                                 "treated as due", sym, -age_hours)
+                elif age_hours < refresh_hours:
                     continue
             # An empty fetch for a symbol that already has a real row keeps no
             # sentinel (it would shadow the consensus); retry it only after a
