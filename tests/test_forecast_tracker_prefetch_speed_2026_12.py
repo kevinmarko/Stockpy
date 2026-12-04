@@ -549,9 +549,13 @@ class TestPerSymbolFallback:
         new, old, slow = self._run(tmp_path, rows, monkeypatch)
         _same(new, old)
         assert slow == ["A03"]
-        # the old code scores an overflowing ratio as inf, not as an error: not a vacuous case
+        # The old code scores an overflowing ratio as an inf per-row log error (a loss), not as an
+        # error shape; the median over ~100 pairs barely moves. Not a vacuous case: the injected rows
+        # were scored (more losses than on the clean ledger), not dropped.
         assert new["A03"]["reason"] is None
-        assert math.isinf(new["A03"]["by_horizon"][10]["blend"]["median_abs_log_error"])
+        blend, clean = new["A03"]["by_horizon"][10]["blend"], reference["A03"]["by_horizon"][10]["blend"]
+        assert blend["losses"] > clean["losses"]
+        assert blend["n"] == clean["n"]
         for s_ in SYMS:
             if s_ != "A03":
                 assert repr(new[s_]) == repr(reference[s_]), s_
