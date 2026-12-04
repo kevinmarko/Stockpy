@@ -419,3 +419,11 @@ Rules fixed now, from those findings:
      surprises by the split factor for that build. Live, it lasts one night (the next build's bars
      include the split); in the frozen read it could affect a name that split between the coverage
      end and the freeze night. The read records the bars' end (`data.end`); no correction is made.
+
+- 2026-12-04 (the nightly 02:30 ET pass froze this group's backtest read; nothing above is
+  edited). The scheduler's draft note, recorded verbatim:
+  L7: "2026-12-04 (backtest read, frozen by scripts/lab_scheduler.py): `python -m scripts.lab_backtest --study l7 --freeze`, data 2004-01-01 to 2026-11-27, comparison from 2005-01-03. Frozen file: `/Users/kevinlee/.stockpy_local/output/lab_studies/l7_earnings_drift_backtest.json`. d_t mean 2.28%/yr, one-sided p 0.0166, n 5511; gate: all_reporters pass, top_surprise pass. Guards: Holm fail, lottery fail (exploratory input, not an adoption)."
+  The gate decides paper-trading eligibility only; the Holm and lottery guards are adoption
+  conditions for later reads, never trading conditions. Eligibility is decided by the
+  scheduler's sleeves stage on a later pass and is recorded in its own dated note; no start,
+  fidelity or edge date changes here.
