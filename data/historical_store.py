@@ -3764,6 +3764,48 @@ class HistoricalStore:
             label="latest_analyst_as_of",
         )
 
+    def analyst_latest_status(self, symbols: List[str]) -> Dict[str, Dict[str, Any]]:
+        """Newest archived row's ``as_of`` / ``fetched_at`` / ``source`` per symbol.
+
+        One batched read for the whole universe (chunked under SQLite's
+        variable limit), so the analyst cadence gate costs one query instead
+        of one per symbol. Symbols with no row are absent from the result.
+        ``{}`` on any read failure (CONSTRAINT #6): the caller then treats every
+        symbol as never fetched, which only costs requests, never fabricates data.
+        """
+        syms = sorted({(s or "").strip().upper() for s in (symbols or []) if (s or "").strip()})
+        if not syms:
+            return {}
+        out: Dict[str, Dict[str, Any]] = {}
+        try:
+            from db_config import session_scope, get_dbapi_connection
+
+            with self._lock:
+                with session_scope(self.Session) as session:
+                    raw_conn = session.connection().connection
+                    conn = get_dbapi_connection(raw_conn)
+                    for i in range(0, len(syms), 500):
+                        chunk = syms[i:i + 500]
+                        marks = ",".join("?" for _ in chunk)
+                        rows = conn.execute(
+                            "SELECT a.symbol, a.as_of, a.fetched_at, a.source "
+                            "FROM analyst_history a JOIN ("
+                            "SELECT symbol, MAX(as_of) AS m FROM analyst_history "
+                            f"WHERE symbol IN ({marks}) GROUP BY symbol"  # nosec B608
+                            ") b ON a.symbol = b.symbol AND a.as_of = b.m",
+                            tuple(chunk),
+                        ).fetchall()
+                        for sym, as_of, fetched_at, source in rows:
+                            out[str(sym)] = {
+                                "as_of": as_of,
+                                "fetched_at": fetched_at,
+                                "source": source,
+                            }
+            return out
+        except Exception as exc:
+            logger.warning("HistoricalStore.analyst_latest_status failed: %s", exc)
+            return {}
+
     def upsert_earnings_events(self, rows: List[Dict[str, Any]]) -> int:
         """Persist a batch of earnings-calendar rows.
 

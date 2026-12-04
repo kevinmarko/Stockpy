@@ -240,6 +240,15 @@ class TestApplyFmpAnalystStoresCounts:
     def test_a_stale_row_refetches_each_leg_once(self, real_store):
         real_store.upsert_analyst_snapshot("AAPL", (datetime.now(timezone.utc).date() - timedelta(days=2)).isoformat(),
                                            target_consensus=1.0, source="fmp")
+        # Staleness is the row's real age (fetched_at), not its as_of date: age it.
+        import sqlite3
+        con = sqlite3.connect(real_store.engine.url.database)
+        try:
+            con.execute("UPDATE analyst_history SET fetched_at = ? WHERE symbol = 'AAPL'",
+                        ((datetime.now(timezone.utc) - timedelta(hours=30)).isoformat(),))
+            con.commit()
+        finally:
+            con.close()
         pt, gs = self._run()
         assert pt.call_count == 1 and gs.call_count == 1
 
