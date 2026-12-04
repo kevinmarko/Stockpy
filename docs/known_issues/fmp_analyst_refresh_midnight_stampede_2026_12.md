@@ -29,7 +29,9 @@ not the analyst's share, which misled.
 1. Freshness is the real age of the newest row's `fetched_at`
    (`HistoricalStore.analyst_latest_status`, one batched read for the universe). A row with a missing or
    unparseable `fetched_at` falls back to the old as_of-date rule. Because fetches already happened at
-   different hours, the refresh now spreads itself across the day.
+   different hours, the refresh now spreads itself across the day. The dashboard columns are filled from
+   one batched read of every symbol's newest row (`analyst_latest_snapshots`, taken after the cycle's
+   upserts) instead of one locked query per symbol (batch review 22 br006).
 2. Archive shape is unchanged: one row per symbol per UTC `as_of` date (`PRIMARY KEY (symbol, as_of)`,
    `INSERT OR REPLACE`). A row is only refetched once it is `FMP_ANALYST_REFRESH_HOURS` old, so with the
    default 24 h the refetch always lands on a new date. A symbol the budget did not reach is served from

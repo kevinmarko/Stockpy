@@ -2853,6 +2853,41 @@ def _fmp_next_feed_deadline(
 _ANALYST_EMPTY_RETRY_AT: dict[str, float] = {}
 
 
+def _read_final_analyst_snapshots(store: Any, symbols: list[str]) -> dict[str, dict]:
+    """Newest archived analyst snapshot per symbol, for the dashboard columns.
+
+    One batched read (``store.analyst_latest_snapshots``) instead of a locked
+    ``get_analyst_snapshot`` query per symbol every cycle. Call it AFTER this
+    cycle's upserts so it sees them.
+
+    Fail closed (CONSTRAINT #6): a store without the batch method, a batch that
+    raises, or one that returns ``{}`` (its failure value, and also what an
+    archive with no row for any symbol returns) or a non-dict falls back to the
+    per-symbol read for every symbol. A bad batch therefore only costs queries;
+    it never drops or invents a consensus. A non-empty batch is trusted: a
+    symbol absent from it has no archived row, which is what
+    ``get_analyst_snapshot`` returns for it (``{}``, omitted here).
+    """
+    batch_fn = getattr(store, "analyst_latest_snapshots", None)
+    if callable(batch_fn):
+        try:
+            batch = batch_fn(symbols)
+        except Exception as exc:  # noqa: BLE001 -- degrade to the per-symbol path
+            logger.warning(
+                "FMP analyst feed: batched snapshot read failed (%s); "
+                "reading per symbol.", exc,
+            )
+        else:
+            if isinstance(batch, dict) and batch:
+                return batch
+    out: dict[str, dict] = {}
+    for sym in symbols:
+        snapshot = store.get_analyst_snapshot(sym)
+        if snapshot:
+            out[sym] = snapshot
+    return out
+
+
 def _apply_fmp_analyst(dashboard_df: pd.DataFrame, deadline: Optional[float] = None) -> None:
     """Populate the three FMP analyst-consensus columns.
 
@@ -3011,8 +3046,11 @@ def _apply_fmp_analyst(dashboard_df: pd.DataFrame, deadline: Optional[float] = N
                         sym, today_str, source="fmp-no-data",
                     )
 
+        # One batched read AFTER the upserts above (so it serves this cycle's
+        # writes), not a locked query per symbol (batch review 22 br006).
+        snapshots = _read_final_analyst_snapshots(store, symbols)
         for sym in symbols:
-            snapshot = store.get_analyst_snapshot(sym)
+            snapshot = snapshots.get(sym)
             if not snapshot:
                 continue
             tc = snapshot.get("target_consensus")
