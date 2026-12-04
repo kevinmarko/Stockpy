@@ -116,8 +116,10 @@ docstring and ``docs/signals/sector_heat_factor.md`` for the full design.
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import math
+import os
 import re
 import threading
 import time
@@ -125,6 +127,7 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from time import time as _wall_clock_time
 from typing import Any, Dict, Iterable, List, Optional, Tuple, Type
 from zoneinfo import ZoneInfo
 
@@ -756,7 +759,14 @@ class YahooRSSSource(SentimentSource):
 # endpoint they share is stated once rather than duplicated per class.
 _GDELT_API_URL = "https://api.gdeltproject.org/api/v2/doc/doc"
 
+# Two locks, never nested the wrong way round. ``_gdelt_throttle_lock`` is held
+# ACROSS the min-interval sleep (it serializes request issuance), so nothing
+# that must answer "is the breaker open?" may take it: that is
+# ``_gdelt_state_lock``'s job (breaker state only, held for microseconds, never
+# across a sleep, a request or a network wait; the small state-file write is
+# the only I/O under it). Order when both are needed: throttle, then state.
 _gdelt_throttle_lock = threading.Lock()
+_gdelt_state_lock = threading.Lock()
 _gdelt_last_request_time: float = 0.0
 _gdelt_consecutive_failures: int = 0
 _gdelt_cooldown_until: float = 0.0
@@ -774,6 +784,9 @@ _gdelt_cooldown_trips: int = 0
 # True while one request is in flight on probation (cooldown expired, host not
 # yet trusted): only that single probe may go out, the rest skip.
 _gdelt_probe_in_flight: bool = False
+# True once this process has read (or deliberately skipped reading) the
+# persisted dead-host state; see ``_gdelt_load_persisted_locked``.
+_gdelt_state_loaded: bool = False
 
 # Fixed connect timeout for GDELT requests; the read timeout is the setting
 # GDELT_REQUEST_TIMEOUT_SECONDS. A TCP connect to a healthy host takes well
@@ -837,21 +850,173 @@ def _backoff_cooldown_seconds(base: float, factor: float, cap: float, trips: int
     return min(cap, value)
 
 
-def reset_gdelt_rate_limiter() -> None:
+def reset_gdelt_rate_limiter(*, keep_persisted: bool = False) -> None:
     """Clear the shared limiter's state (spacing clock, consecutive-429 count,
-    cooldown). For tests and for a long-lived process that wants a fresh
-    budget; never needed on the normal path."""
+    cooldown, escalation level) AND the persisted dead-host state file. For
+    tests and for a long-lived process that wants a fresh budget; never needed
+    on the normal path.
+
+    ``keep_persisted=True`` clears only the in-memory state and leaves the
+    file, so the next call reloads it: exactly what a daemon restart does
+    (used by the restart tests)."""
     global _gdelt_last_request_time, _gdelt_consecutive_failures
     global _gdelt_cooldown_until, _gdelt_cooldown_logged
     global _gdelt_consecutive_successes, _gdelt_cooldown_trips, _gdelt_probe_in_flight
+    global _gdelt_state_loaded
     with _gdelt_throttle_lock:
         _gdelt_last_request_time = 0.0
+    with _gdelt_state_lock:
         _gdelt_consecutive_failures = 0
         _gdelt_cooldown_until = 0.0
         _gdelt_cooldown_logged = False
         _gdelt_consecutive_successes = 0
         _gdelt_cooldown_trips = 0
         _gdelt_probe_in_flight = False
+        if keep_persisted:
+            _gdelt_state_loaded = False
+        else:
+            _gdelt_state_loaded = True  # nothing left to restore
+            _gdelt_clear_persisted_locked()
+
+
+# ---------------------------------------------------------------------------
+# Persisted dead-host state (survives daemon restarts)
+# ---------------------------------------------------------------------------
+# The breaker's cooldown deadline and escalation level are in memory, so a
+# daemon restart (a deploy, a crash, a launchd bounce) used to forget that the
+# host had been dead for days: the first cycle after it re-discovered the
+# outage the expensive way (``GDELT_COOLDOWN_THRESHOLD`` failed requests at up
+# to 8 s each, plus retries) and the escalation started again from the base
+# 300 s. The state is now mirrored to a small JSON file under
+# ``settings.OUTPUT_DIR`` whenever the breaker opens, and read back once per
+# process. It stores a WALL-CLOCK deadline (``time.time``): the in-memory
+# deadline is ``time.monotonic``, which is meaningless in another process.
+# Every failure here (unreadable, corrupt, wrong shape, unwritable) degrades to
+# the in-memory behaviour: CONSTRAINT #6, the limiter must never crash a cycle.
+_GDELT_STATE_FILENAME = "gdelt_cooldown_state.json"
+_GDELT_STATE_VERSION = 1
+# Test seam (``None`` = ``settings.OUTPUT_DIR``), same pattern as
+# ``_gdelt_throttle_state_path_override``.
+_gdelt_cooldown_state_path_override: Optional[Path] = None
+
+
+def _gdelt_wall_time() -> float:
+    """Wall-clock seconds (epoch). A function so tests can drive it."""
+    return float(_wall_clock_time())
+
+
+def _gdelt_cooldown_state_path() -> Path:
+    if _gdelt_cooldown_state_path_override is not None:
+        return _gdelt_cooldown_state_path_override
+    from settings import settings as _settings
+    return Path(str(_settings.OUTPUT_DIR)) / _GDELT_STATE_FILENAME
+
+
+def _gdelt_clear_persisted_locked() -> None:
+    """Remove the state file (breaker cleared). Never raises."""
+    try:
+        _gdelt_cooldown_state_path().unlink()
+    except FileNotFoundError:
+        pass
+    except Exception as exc:  # unwritable dir, bad settings, ...
+        logger.warning("GDELT cooldown state file could not be removed: %s", exc)
+
+
+def _gdelt_persist_locked() -> None:
+    """Mirror the breaker to the state file: written while it is tripped,
+    removed when it is not. Atomic (temp + ``os.replace``). Never raises."""
+    try:
+        if _gdelt_cooldown_until <= 0.0:
+            _gdelt_clear_persisted_locked()
+            return
+        remaining = _gdelt_cooldown_until - time.monotonic()
+        now = _gdelt_wall_time()
+        payload = {
+            "version": _GDELT_STATE_VERSION,
+            "cooldown_until_epoch": now + remaining,
+            "trips": int(_gdelt_cooldown_trips),
+            "consecutive_failures": int(_gdelt_consecutive_failures),
+            "saved_at_epoch": now,
+        }
+        path = _gdelt_cooldown_state_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+        try:
+            tmp.write_text(json.dumps(payload), encoding="utf-8")
+            os.replace(tmp, path)
+        finally:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+    except Exception as exc:
+        logger.warning(
+            "GDELT cooldown state could not be persisted (a restart will "
+            "forget it): %s", exc,
+        )
+
+
+def _gdelt_load_persisted_locked() -> None:
+    """Restore the persisted breaker once per process (first use). A missing,
+    corrupt or implausible file leaves the in-memory state untouched. An
+    already-expired deadline is restored as a tripped breaker ON PROBATION
+    (one probe, escalation level kept): the host has not shown it recovered."""
+    global _gdelt_state_loaded, _gdelt_cooldown_until, _gdelt_cooldown_trips
+    global _gdelt_consecutive_failures
+    if _gdelt_state_loaded:
+        return
+    _gdelt_state_loaded = True
+    try:
+        from settings import settings as _settings
+        base = float(getattr(_settings, "GDELT_COOLDOWN_SECONDS", 300.0))
+        cap = float(getattr(_settings, "GDELT_COOLDOWN_MAX_SECONDS", 21600.0))
+        if int(getattr(_settings, "GDELT_COOLDOWN_THRESHOLD", 3)) <= 0 or not (
+            math.isfinite(base) and base > 0.0
+        ):
+            return  # the breaker is switched off: nothing to restore
+        try:
+            raw = _gdelt_cooldown_state_path().read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return
+        data = json.loads(raw)
+        if not isinstance(data, dict) or data.get("version") != _GDELT_STATE_VERSION:
+            raise ValueError("unrecognised state file layout")
+        until_epoch = float(data["cooldown_until_epoch"])
+        trips = int(data["trips"])
+        failures = int(data.get("consecutive_failures", 0))
+        if not math.isfinite(until_epoch) or trips < 1 or failures < 0:
+            raise ValueError("implausible values in the state file")
+        remaining = until_epoch - _gdelt_wall_time()
+        if not math.isfinite(cap) or cap < base:
+            cap = base
+        # A deadline further out than the longest possible cooldown means the
+        # wall clock moved (or the file is not ours): never park GDELT longer
+        # than the configured cap because of it.
+        remaining = min(remaining, cap)
+        # ``> 0`` is what "tripped" means in memory, so an expired deadline is
+        # kept as a tiny positive value, never 0.0 / negative.
+        _gdelt_cooldown_until = max(time.monotonic() + remaining, 1e-6)
+        _gdelt_cooldown_trips = min(trips, 64)
+        _gdelt_consecutive_failures = failures
+        logger.warning(
+            "GDELT cooldown restored from %s: escalation level %d, %s. A "
+            "restart does not reset a dead host's backoff.",
+            _GDELT_STATE_FILENAME, _gdelt_cooldown_trips,
+            f"{remaining:.0f}s left" if remaining > 0 else "expired (one probe next)",
+        )
+    except Exception as exc:
+        logger.warning(
+            "GDELT cooldown state file ignored (starting from the in-memory "
+            "default): %s", exc,
+        )
+
+
+def _gdelt_breaker_tripped() -> bool:
+    """True while the breaker is open OR on probation (tripped, not cleared).
+    Takes only the short state lock, so it never waits behind a throttle sleep."""
+    with _gdelt_state_lock:
+        _gdelt_load_persisted_locked()
+        return _gdelt_cooldown_until > 0.0
 
 
 # Cross-process state-file path, monkeypatchable so tests never touch the real
@@ -870,7 +1035,11 @@ def _gdelt_throttle_state_path() -> Path:
     return _settings.LOCAL_DATA_ROOT / "rate_limits" / "gdelt.state"
 
 
-def _gdelt_throttle(min_interval: float, deadline: Optional[float] = None) -> None:
+def _gdelt_throttle(
+    min_interval: float,
+    deadline: Optional[float] = None,
+    skip_if_tripped: bool = False,
+) -> None:
     """Space request ISSUANCE by at least ``min_interval`` seconds.
 
     ``deadline`` (``time.monotonic()`` scale, or ``None`` for unbounded):
@@ -892,11 +1061,22 @@ def _gdelt_throttle(min_interval: float, deadline: Optional[float] = None) -> No
     data/edgar_fundamentals.py already apply to their own throttles
     (docs/module_efficiency_redundancy_audit.md's F8: this GDELT throttle
     was the one of the three missing this second layer).
+
+    ``skip_if_tripped`` (callers that are NOT the probation probe): raise
+    ``GDELTCooldownOpen`` instead of waiting for / sleeping through the slot
+    when the breaker is, or becomes while this thread waits, tripped. A caller
+    that was admitted before the breaker opened must not then sleep its
+    spacing slot and issue a request the breaker would have refused: a skipped
+    request costs ~0 s.
     """
     global _gdelt_last_request_time
     if min_interval <= 0:
+        if skip_if_tripped and _gdelt_breaker_tripped():
+            raise GDELTCooldownOpen("GDELT cooldown opened before the request")
         return
     with _gdelt_throttle_lock:
+        if skip_if_tripped and _gdelt_breaker_tripped():
+            raise GDELTCooldownOpen("GDELT cooldown opened while waiting for a request slot")
         now = time.monotonic()
         elapsed = now - _gdelt_last_request_time
         wait = min_interval - elapsed if elapsed < min_interval else 0.0
@@ -908,10 +1088,14 @@ def _gdelt_throttle(min_interval: float, deadline: Optional[float] = None) -> No
             time.sleep(wait)
         _gdelt_last_request_time = time.monotonic()
 
+    if skip_if_tripped and _gdelt_breaker_tripped():
+        raise GDELTCooldownOpen("GDELT cooldown opened while waiting for a request slot")
     if deadline is not None and time.monotonic() >= deadline:
         raise GDELTDeadlineReached("cycle deadline reached before the GDELT request")
     from data.cross_process_throttle import wait_turn
     wait_turn(_gdelt_throttle_state_path(), min_interval)
+    if skip_if_tripped and _gdelt_breaker_tripped():
+        raise GDELTCooldownOpen("GDELT cooldown opened while waiting for a request slot")
 
 
 def _gdelt_in_cooldown() -> bool:
@@ -919,7 +1103,8 @@ def _gdelt_in_cooldown() -> bool:
     must skip the request entirely rather than issue one that will almost
     certainly fail."""
     global _gdelt_cooldown_logged
-    with _gdelt_throttle_lock:
+    with _gdelt_state_lock:
+        _gdelt_load_persisted_locked()
         if _gdelt_cooldown_until <= 0.0:
             return False
         remaining = _gdelt_cooldown_until - time.monotonic()
@@ -952,7 +1137,8 @@ def _gdelt_note_failure(
     ``max_cooldown_seconds`` (0 = no cap beyond the first duration)."""
     global _gdelt_consecutive_failures, _gdelt_cooldown_until, _gdelt_cooldown_logged
     global _gdelt_consecutive_successes, _gdelt_cooldown_trips
-    with _gdelt_throttle_lock:
+    with _gdelt_state_lock:
+        _gdelt_load_persisted_locked()
         _gdelt_consecutive_failures += 1
         _gdelt_consecutive_successes = 0
         # ``_gdelt_cooldown_until > 0`` means the breaker has tripped and has
@@ -974,6 +1160,7 @@ def _gdelt_note_failure(
                 _gdelt_cooldown_trips,
             )
             _gdelt_cooldown_logged = False
+            _gdelt_persist_locked()
 
 
 def _gdelt_note_success() -> None:
@@ -1005,12 +1192,14 @@ def _gdelt_note_success() -> None:
     except (TypeError, ValueError):
         needed = 2
     needed = max(1, needed)
-    with _gdelt_throttle_lock:
+    with _gdelt_state_lock:
+        _gdelt_load_persisted_locked()
         _gdelt_consecutive_failures = 0
         _gdelt_consecutive_successes += 1
         if _gdelt_cooldown_until > 0.0 and _gdelt_consecutive_successes >= needed:
             _gdelt_cooldown_until = 0.0
             _gdelt_cooldown_logged = False
+            _gdelt_persist_locked()  # cleared: removes the state file
         if _gdelt_cooldown_until <= 0.0:
             # Trusted again (no tripped cooldown, or this success just cleared
             # it): the escalation starts over from the base cooldown. A lone
@@ -1033,7 +1222,8 @@ def _gdelt_claim_probe() -> Tuple[bool, bool]:
     ``(True, False)``: nothing is claimed.
     """
     global _gdelt_probe_in_flight
-    with _gdelt_throttle_lock:
+    with _gdelt_state_lock:
+        _gdelt_load_persisted_locked()
         if _gdelt_cooldown_until <= 0.0:
             return True, False
         if _gdelt_probe_in_flight:
@@ -1049,7 +1239,7 @@ def _gdelt_claim_probe() -> Tuple[bool, bool]:
 
 def _gdelt_release_probe() -> None:
     global _gdelt_probe_in_flight
-    with _gdelt_throttle_lock:
+    with _gdelt_state_lock:
         _gdelt_probe_in_flight = False
 
 
@@ -1120,8 +1310,13 @@ def _gdelt_get(
         )
     try:
         return _gdelt_get_admitted(
-            params, timeout, deadline, min_interval, max_retries, backoff,
-            threshold, cooldown, backoff_factor, max_cooldown,
+            params, timeout, deadline, min_interval,
+            # A probation probe is ONE request: its failure re-opens the
+            # breaker, so a retry (and its backoff sleep) would only ever
+            # extend the cost of asking a host that is still dead.
+            0 if claimed else max_retries,
+            backoff, threshold, cooldown, backoff_factor, max_cooldown,
+            probe=claimed,
         )
     finally:
         if claimed:
@@ -1139,11 +1334,17 @@ def _gdelt_get_admitted(
     cooldown: float,
     backoff_factor: float,
     max_cooldown: float,
+    probe: bool = False,
 ) -> Any:
-    """The request/retry loop of ``_gdelt_get`` once the breaker admitted it."""
+    """The request/retry loop of ``_gdelt_get`` once the breaker admitted it.
+
+    ``probe`` = this caller owns the probation probe slot. Every other caller
+    was admitted while the breaker was untripped and re-checks it once it has
+    its spacing slot (``skip_if_tripped``): if it opened meanwhile the request
+    is skipped, not issued."""
     last_exc: Optional[Exception] = None
     for attempt in range(max(0, max_retries) + 1):
-        _gdelt_throttle(min_interval, deadline)
+        _gdelt_throttle(min_interval, deadline, skip_if_tripped=not probe)
         try:
             resp = requests.get(_GDELT_API_URL, params=params, timeout=timeout)
         except Exception:

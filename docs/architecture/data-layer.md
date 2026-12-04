@@ -346,8 +346,15 @@ See `docs/known_issues/daemon_cycle_bottleneck_review_2026_11_24.md` for the mea
   - Each cooldown that follows a failed probe lasts longer: `GDELT_COOLDOWN_SECONDS *
     GDELT_COOLDOWN_BACKOFF_FACTOR**(n-1)`, capped at `GDELT_COOLDOWN_MAX_SECONDS` (default 6 h), so an
     hourly cycle does not re-pay a timeout at a dead host. Only one probe request is in flight on
-    probation (`_gdelt_claim_probe`); the escalation count restarts once the breaker clears. In-memory
-    state (the daemon is long-lived). Yahoo RSS has the same escalation, probation and single probe
+    probation (`_gdelt_claim_probe`, no retries for the probe); the escalation count restarts once the
+    breaker clears. The dead-host state (cooldown deadline as a wall-clock epoch, escalation level,
+    failure run) is mirrored to `OUTPUT_DIR/gdelt_cooldown_state.json` (atomic temp + `os.replace`)
+    when the breaker opens, read once per process, and removed when the breaker clears, so a daemon
+    restart does not forget a dead host; an unreadable or corrupt file falls back to the in-memory
+    default. Breaker state has its own lock (`_gdelt_state_lock`), so a skipped request never waits
+    behind the throttle's spacing sleep, and a caller that waited for its slot re-checks the breaker
+    before issuing. `GDELTSource` and `GDELTVolumeSource` share all of it. See
+    `docs/known_issues/gdelt_persistent_429_cycle_budget_2026_12.md`. Yahoo RSS has the same escalation, probation and single probe
     (`YAHOO_RSS_COOLDOWN_BACKOFF_FACTOR`, `YAHOO_RSS_COOLDOWN_MAX_SECONDS`). See
     `docs/known_issues/sentiment_host_backoff_2026_12.md`.
 - **Sector heat.** `compute_sector_heat_factors` is memoized per (sector, lookback, sigma, ET date) for

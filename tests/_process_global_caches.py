@@ -273,6 +273,7 @@ _BENIGN_BY_REASON: Dict[str, Tuple[str, ...]] = {
         "data.sentiment_sources:_yahoo_rss_cooldown_trips", "data.sentiment_sources:_yahoo_rss_probe_in_flight",
         "data.sentiment_sources:_gdelt_consecutive_failures", "data.sentiment_sources:_gdelt_cooldown_logged",
         "data.sentiment_sources:_gdelt_cooldown_until", "data.sentiment_sources:_gdelt_last_request_time",
+        "data.sentiment_sources:_gdelt_state_loaded",
         "data.sentiment_sources:_yahoo_rss_consecutive_429s", "data.sentiment_sources:_yahoo_rss_cooldown_until",
         "data.sentiment_sources:_yahoo_rss_last_request_time",
         "data.google_trends_client:_consecutive_failures", "data.google_trends_client:_cooldown_until",
