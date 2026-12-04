@@ -1345,3 +1345,26 @@ cap and status handling are unchanged, and the result is the same `requests.Resp
   ~520-call cycle (less where calls run in parallel threads, which each pay one handshake). No call count or byte change.
 
 Tests: `tests/test_fmp_client_keepalive_session.py`.
+
+**Measured (2026-12-04, 11:09 ET cycle vs 09:09).** The post phase made the same 92 serial `/quote` calls (one per open
+paper position, `pilots.price_provider` -> `FMPProvider._quotes_one_by_one`) in 38.9 s against 40.1 s: about 13 ms saved
+per call, not 0.1 s. The handshake was not the cost; each call is ~0.42 s of request time plus the shared
+`FMP_MIN_REQUEST_INTERVAL_SECONDS` (0.25 s) spacing. The estimate above stands corrected.
+
+## 25. Position marks: a joiner waits for a serial quote batch instead of re-quoting it (2026-12-04)
+
+**Evidence (byte ledger, 2026-12-04).** At 11:03-11:04 ET, outside any cycle, the daemon's Pilots API priced the same 92
+open paper positions twice: 184 `/quote` calls from `pilots.price_provider:_fetch_latest_prices`, each symbol fetched
+twice ~31 s apart (AAPL 11:03:12 and 11:03:43). Two requests (the pilots retrospective) asked for the same symbol set at
+once. `_InFlightPrices` made the second one join the first, but a joiner waited at most a flat 30 s, and a 92-symbol batch
+takes ~39 s on this plan (`/batch-quote` is refused, so it is one serial `/quote` per symbol). At 30 s the joiner gave
+up and fetched every symbol again; the composite quote cache could not help because the batch fills it only when the
+whole batch returns.
+
+**Fix (`pilots/price_provider.py::_in_flight_wait_seconds`).** A joiner waits 30 s plus 0.5 s per symbol (the measured
+~0.42 s per serial quote with headroom), capped at 180 s: 76 s for 92 positions. Past that it still fetches on its own,
+as before, so a stuck leader cannot hold a caller longer than the cap. Prices are unchanged: a joiner gets the leader's
+just-fetched marks, under the same frozen-quote cutoff. Defaults changed: none (no setting).
+
+Tests: `tests/test_price_provider.py::test_a_joiner_waits_long_enough_for_a_serial_quote_batch`,
+`::test_in_flight_wait_has_a_floor_and_a_cap` (both fail on the old flat wait).

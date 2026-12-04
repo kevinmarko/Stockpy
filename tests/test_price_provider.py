@@ -434,3 +434,45 @@ def test_quick_trade_rejects_a_frozen_quote_with_the_reason(mock_get_provider, m
     pp._reset_stale_quote_fallback_cache()
     assert res["ok"] is False
     assert "stale" in res["message"]
+
+
+# ---------------------------------------------------------------------------
+# 2026-12-04: the joiner's wait scales with the symbol count. This FMP plan has
+# no /batch-quote, so a batch is one serial /quote per symbol (~0.42 s each);
+# with a flat 30 s wait a joiner gave up while the leader was still priced
+# mid-way and re-quoted all 92 open positions (measured at 11:03 ET).
+# ---------------------------------------------------------------------------
+
+def test_a_joiner_waits_long_enough_for_a_serial_quote_batch(monkeypatch):
+    import threading
+
+    import pilots.price_provider as pp_mod
+
+    symbols = tuple(f"S{i:03d}" for i in range(92))
+    waited = []
+
+    class _RecordingEvent(threading.Event):
+        def wait(self, timeout=None):
+            waited.append(timeout)
+            return True
+
+    call = pp_mod._InFlightCall()
+    call.done = _RecordingEvent()
+    call.result = {s: 1.0 for s in symbols}
+    monkeypatch.setitem(pp_mod._IN_FLIGHT._calls, symbols, call)
+
+    def must_not_fetch(_symbols):
+        raise AssertionError("the joiner fetched on its own instead of sharing")
+
+    monkeypatch.setattr(pp_mod, "_fetch_latest_prices", must_not_fetch)
+    assert get_latest_prices(list(symbols)) == {s: 1.0 for s in symbols}
+    # 92 serial quotes at the measured ~0.42 s take ~39 s: the wait must cover it.
+    assert waited and waited[0] >= 92 * 0.42 + 10
+
+
+def test_in_flight_wait_has_a_floor_and_a_cap():
+    import pilots.price_provider as pp_mod
+
+    assert pp_mod._in_flight_wait_seconds(0) == pp_mod._IN_FLIGHT_WAIT_SECONDS
+    assert pp_mod._in_flight_wait_seconds(1) > pp_mod._IN_FLIGHT_WAIT_SECONDS
+    assert pp_mod._in_flight_wait_seconds(10_000) == pp_mod._IN_FLIGHT_WAIT_CAP_SECONDS
