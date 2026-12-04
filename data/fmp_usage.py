@@ -325,10 +325,32 @@ def _is_plumbing(module: str) -> bool:
     return any(module == p or module.startswith(p + ".") for p in _PLUMBING_MODULES)
 
 
+# Per-thread caller label for FMP requests issued by a plumbing worker thread
+# (e.g. FMPProvider's quote pool), whose own stack holds nothing but plumbing:
+# the thread that started the work records who asked, and the worker's requests
+# are attributed to it instead of "concurrent.futures.thread:run".
+_ATTRIBUTION = threading.local()
+
+
+@contextlib.contextmanager
+def attributed_to(label: Optional[str]):
+    """Within the block, requests on THIS thread whose stack names no caller
+    outside FMP plumbing are attributed to ``label``. A real caller found on the
+    stack always wins, so this never relabels an honest attribution. Nests;
+    ``None`` is a no-op."""
+    prev = getattr(_ATTRIBUTION, "label", None)
+    _ATTRIBUTION.label = label if label else prev
+    try:
+        yield
+    finally:
+        _ATTRIBUTION.label = prev
+
+
 def caller_label(skip: int = 1) -> Optional[str]:
     """``module:function`` of the code that asked for an FMP request: the first
     frame above the caller of this function (``skip`` frames up) that is not FMP
-    plumbing (``_PLUMBING_MODULES``), else the first frame outside
+    plumbing (``_PLUMBING_MODULES``), else the label set by
+    :func:`attributed_to` on this thread, else the first frame outside
     ``data.fmp_client``. Walks at most ``_CALLER_MAX_FRAMES`` frames (a few
     microseconds). ``None`` on any error: never raises."""
     first_outside: Optional[str] = None
@@ -349,6 +371,9 @@ def caller_label(skip: int = 1) -> Optional[str]:
         pass
     finally:
         del frame
+    override = getattr(_ATTRIBUTION, "label", None)
+    if override:
+        return str(override)[:200]
     return first_outside[:200] if first_outside else None
 
 

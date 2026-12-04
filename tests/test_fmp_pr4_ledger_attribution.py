@@ -110,3 +110,49 @@ class TestNeverFailsARequest:
         fmp_usage.record("quote", nbytes=1, symbol="S" * 500, from_date="d" * 100, caller="c" * 999)
         (_p, _b, symbol, frm, _to, caller), = _rows()
         assert len(symbol) == 64 and len(frm) == 32 and len(caller) == 200
+
+
+class TestAttributedTo:
+    """``fmp_usage.attributed_to`` names the caller for requests made on a pool
+    thread, whose stack holds only plumbing; a real caller always wins."""
+
+    @staticmethod
+    def _ask():
+        # caller_label(skip=1) starts at the frame that called _ask.
+        return fmp_usage.caller_label()
+
+    def test_override_applies_only_when_the_stack_has_no_real_caller(self, monkeypatch):
+        monkeypatch.setattr(fmp_usage, "_is_plumbing", lambda module: True)
+        fallback = self._ask()                     # first frame outside fmp_client
+        assert fallback != "pilots.price_provider:_fetch_latest_prices"
+        with fmp_usage.attributed_to("pilots.price_provider:_fetch_latest_prices"):
+            assert self._ask() == "pilots.price_provider:_fetch_latest_prices"
+        assert self._ask() == fallback
+
+    def test_a_real_caller_on_the_stack_is_never_relabelled(self):
+        honest = self._ask()
+        assert honest and honest.endswith(":test_a_real_caller_on_the_stack_is_never_relabelled")
+        with fmp_usage.attributed_to("somebody.else:fn"):
+            assert self._ask() == honest
+
+    def test_nests_restores_and_none_keeps_the_outer_label(self, monkeypatch):
+        monkeypatch.setattr(fmp_usage, "_is_plumbing", lambda module: True)
+        fallback = self._ask()
+        with fmp_usage.attributed_to("outer:a"):
+            with fmp_usage.attributed_to(None):
+                assert self._ask() == "outer:a"
+            with fmp_usage.attributed_to("inner:b"):
+                assert self._ask() == "inner:b"
+            assert self._ask() == "outer:a"
+        assert self._ask() == fallback
+
+    def test_the_label_is_per_thread(self, monkeypatch):
+        import threading as _threading
+
+        monkeypatch.setattr(fmp_usage, "_is_plumbing", lambda module: True)
+        seen: list = []
+        with fmp_usage.attributed_to("main:only"):
+            t = _threading.Thread(target=lambda: seen.append(fmp_usage.caller_label(skip=0)))
+            t.start()
+            t.join()
+        assert seen and seen[0] != "main:only"
