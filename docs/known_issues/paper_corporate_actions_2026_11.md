@@ -426,3 +426,27 @@ backstop and main feeds the paper track record and Kelly. The lab ledger has one
 waits for that symbol's weekly phase day, up to 5 extra lab sessions, covered by the lab marks'
 price-evidence gap. A calendar row that is real but never applied (e.g. a spin-off kept as flagged)
 re-triggers a full check each day until it leaves the window.
+
+## 2026-12-04: lab dividend calendar gate (branch `paper-ca-dividend-calendar-gate`)
+
+On the **lab ledger only**, a held symbol with no dividend marker today (and its splits done) skips its
+per-symbol `/dividends` call when the day's `/dividends-calendar` for `[today-8, today]`
+(`data/dividend_calendar.py::day_rows`, one shared fetch) is known, the symbol has a dividend full-check
+record (`paper_corporate_action_full_checks`, `action_type` `dividend`) dated within the last 7 days
+(`max(window start, today-7)`; the 8-day window then contains every ex-date after the record, with one day
+of slack) whose anchor is not later than today's, the calendar lists no unbooked ex-date in (anchor, today]
+for it (presence alone triggers, BRK.B == BRK-B, an unreadable date triggers, the calendar amount is never
+read), it is not its weekly phase day (the split gate's `crc32 % 5`), and the cycle memo does not already
+hold a covering payload. **Nothing is booked from a calendar row**: amounts, pay dates and the raw
+`dividend` basis come only from `/dividends` through `parse_dividends`; a calendar row `/dividends` does
+not list is a WARNING (once per process and ex-date) plus `report.dividend_calendar_disagreements`, nothing
+booked. Unknown calendar (fetch failure, out of plan, 2,500 rows or more, setting off), no record, an
+earlier anchor, a stale record, unreadable records or any error: the full per-symbol path.
+`pay_due_dividends` never depends on a fetch. Setting `PAPER_CA_DIVIDEND_CALENDAR_ENABLED` (default on).
+**Main and sleeves are unchanged.** Details and measurement plan:
+`paper_corporate_actions_dividend_calls_2026_12.md`.
+
+**Residual risk (operator-accepted 2026-12-04):** a dividend FMP lists late, or never on the calendar, is
+caught by the symbol's weekly full check, so it can be booked up to 5 lab sessions late (booked once, with
+order-history eligibility, paid at once when its pay date has passed). There is no price-evidence backstop
+for dividends on the lab as there is for splits.

@@ -1921,3 +1921,473 @@ class TestSplitCalendarGate:
         store.mark_split_full_check(sym, self.RECORD_DAY, ENTRY)
         _, calls = self._run(store)
         assert calls == [sym]
+
+
+# ---------------------------------------------------------------------------
+# Lab dividend calendar gate (2026-12-04): the lab ledger skips per-symbol
+# /dividends calls the day's /dividends-calendar makes redundant. Main and
+# sleeves never do, and nothing is ever booked from a calendar row.
+# ---------------------------------------------------------------------------
+class TestDividendCalendarGate:
+    """``WED``/``THU``/``FRI`` are ET sessions on 2026-03-04/05/06 (weekly phase days 2/3/4).
+    The calendar window is 8 days (starts 2026-02-24) and a full check is stale before
+    ``today - 7`` (2026-02-25 on WED). Symbols are chosen so their phase is not the day under
+    test unless a test says so. Splits are fetched per symbol (no split calendar passed)."""
+
+    WED = datetime(2026, 3, 4, 15, 0, tzinfo=timezone.utc)
+    THU = datetime(2026, 3, 5, 15, 0, tzinfo=timezone.utc)
+    FRI = datetime(2026, 3, 6, 15, 0, tzinfo=timezone.utc)
+    MON = datetime(2026, 3, 9, 15, 0, tzinfo=timezone.utc)
+    WED_D = "2026-03-04"
+    RECORD_DAY = "2026-03-02"          # a full check 2 days old
+    LISTED_EX = "2026-03-03"           # after ENTRY, before WED
+
+    @staticmethod
+    def _phase(sym):
+        from execution.paper_corporate_actions import _phase_day
+
+        return _phase_day(sym)
+
+    def _sym(self, phase_not_in=(), phase=None, prefix="Q"):
+        for i in range(500):
+            s = f"{prefix}{i}"
+            if phase is not None and self._phase(s) == phase:
+                return s
+            if phase is None and self._phase(s) not in phase_not_in:
+                return s
+        raise AssertionError("no symbol")
+
+    @staticmethod
+    def _lab_store():
+        url = "sqlite:///" + os.path.join(tempfile.mkdtemp(prefix="paper_ca_divlab_"), "lab.db")
+        store = PaperAccountStore(db_url=url, ledger="lab")
+        store.reset_account(100_000.0)
+        return store
+
+    def _lab(self, syms, record=True):
+        store = self._lab_store()
+        for s in syms:
+            _open(store, symbol=s, sid="lab/control/a", coid=f"o-{s}")
+            if record:
+                store.mark_corporate_action_full_check(s, self.RECORD_DAY, ENTRY, "dividend")
+        return store
+
+    @staticmethod
+    def _cal(rows):
+        from data import dividend_calendar as dc
+        from execution.paper_corporate_actions import DividendCalendarView
+
+        return lambda today: DividendCalendarView(dc.window_start(today), rows)
+
+    @staticmethod
+    def _row(sym, ex="2026-03-03"):
+        # the measured /dividends-calendar row shape (2026-12-03); the gate reads symbol and date only
+        return {"symbol": sym, "date": ex, "recordDate": ex, "paymentDate": "2026-03-20",
+                "declarationDate": "2026-02-10", "adjDividend": 1.0, "dividend": 1.0,
+                "yield": 1.2, "frequency": "Quarterly"}
+
+    def _run(self, store, *, now=None, rows=(), calendar="known", divs=None, memo_holds=None,
+             splits=None, memo_divs=None, **kw):
+        calls = []
+
+        def fetch(sym):
+            calls.append(sym)
+            if isinstance(divs, Exception):
+                raise divs
+            return divs(sym) if callable(divs) else (divs if divs is not None else [])
+
+        if calendar == "known":
+            from data import dividend_calendar as dc
+
+            cal = self._cal(dc.parse_rows(list(rows)))
+        elif calendar == "raises":
+            def cal(today):
+                raise RuntimeError("calendar view exploded")
+        else:
+            cal = lambda today: None
+        if calendar is None:
+            cal = None
+        rep = _run_ca(store, now=now or self.WED, fetch_splits=splits or (lambda s: []),
+                      fetch_dividends=memo_divs or fetch, dividend_calendar=cal,
+                      memo_holds_dividends=memo_holds, **kw)
+        return rep, calls
+
+    def _marked(self, store, day=None):
+        return store.corporate_action_checked_symbols(day or self.WED_D, "dividend")
+
+    @staticmethod
+    def _booked(store, sym, ex="2026-03-03"):
+        return store.corporate_action_applied(sym, ex, "dividend")
+
+    @staticmethod
+    def _n_actions(store, sym):
+        with session_scope(store.Session) as s:
+            return s.query(PaperCorporateAction).filter_by(symbol=sym, action_type="dividend").count()
+
+    # T1
+    def test_known_calendar_no_row_skips_the_call_and_writes_the_marker(self):
+        a, b = self._sym((2, 5, 6)), self._sym((2, 5, 6), prefix="R")
+        store = self._lab([a, b])
+        rep, calls = self._run(store)
+        assert calls == [] and self._marked(store) == {a, b}
+        assert sorted(rep.dividend_calendar_skipped) == sorted([a, b])
+        assert rep.dividends == [] and rep.fetch_failed == {}
+        assert not self._booked(store, a)
+
+    # T2
+    @pytest.mark.parametrize("ledger", ["main", "sleeves"])
+    def test_main_and_sleeves_ledgers_never_use_the_gate(self, ledger):
+        sym = self._sym((2,))
+        if ledger == "main":
+            store = _store()
+            _open(store, symbol=sym)
+        else:
+            url = "sqlite:///" + os.path.join(tempfile.mkdtemp(prefix="paper_ca_divsl_"), "s.db")
+            store = PaperAccountStore(db_url=url, ledger="sleeves")
+            store.reset_account(100_000.0)
+            _open(store, symbol=sym, sid="module/momentum", coid="o-sl")
+        store.mark_corporate_action_full_check(sym, self.RECORD_DAY, ENTRY, "dividend")
+        rep, calls = self._run(store)
+        assert store.ledger == ledger
+        assert calls == [sym] and rep.dividend_calendar_skipped == []
+
+    # T3
+    def test_setting_off_means_per_symbol(self, monkeypatch):
+        monkeypatch.setattr("settings.settings.PAPER_CA_DIVIDEND_CALENDAR_ENABLED", False)
+        sym = self._sym((2,))
+        store = self._lab([sym])
+        rep, calls = self._run(store)
+        assert calls == [sym] and rep.dividend_calendar_skipped == []
+
+    def test_no_provider_means_per_symbol(self):
+        sym = self._sym((2,))
+        store = self._lab([sym])
+        _, calls = self._run(store, calendar=None)
+        assert calls == [sym]
+
+    # T4
+    @pytest.mark.parametrize("calendar", ["unknown", "raises"])
+    def test_unknown_calendar_checks_every_symbol_like_a_no_calendar_run(self, calendar):
+        syms = [self._sym((2,)), self._sym((2,), prefix="R")]
+        store = self._lab(syms)
+        rep, calls = self._run(store, calendar=calendar)
+        assert sorted(calls) == sorted(syms) and rep.dividend_calendar_skipped == []
+        base_store = self._lab(syms)
+        base, base_calls = self._run(base_store, calendar=None)
+        assert sorted(base_calls) == sorted(calls)
+        a, b = rep.to_dict(), base.to_dict()
+        for k in ("symbols_fetched", "fetch_failed", "dividends", "payments",
+                  "dividend_calendar_skipped", "dividend_calendar_disagreements"):
+            assert a[k] == b[k], k
+
+    # T5
+    def test_no_record_is_a_full_check_and_writes_the_record(self):
+        sym = self._sym((2,))
+        store = self._lab([sym], record=False)
+        rep, calls = self._run(store)
+        assert calls == [sym] and rep.dividend_calendar_skipped == []
+        assert store.corporate_action_full_checks([sym], "dividend") == {sym: (self.WED_D, ENTRY)}
+        # the split records are a separate key: untouched by the dividend check
+        assert store.split_full_checks([sym]) == {}
+
+    # T6
+    def test_an_earlier_anchor_than_the_recorded_one_is_a_full_check(self):
+        sym = self._sym((2,))
+        store = self._lab([sym], record=False)
+        store.mark_corporate_action_full_check(sym, self.RECORD_DAY, ENTRY + timedelta(days=5), "dividend")
+        _, calls = self._run(store)
+        assert calls == [sym]
+
+    # T7
+    @pytest.mark.parametrize("record_day,full", [
+        ("2026-02-25", False),     # exactly 7 days old: still trusted
+        ("2026-02-24", True),      # 8 days old: stale, also the window's first day
+        ("2026-02-10", True),      # long before the window
+        ("2026-03-05", True),      # dated after today
+        ("not-a-date", True),
+    ])
+    def test_stale_or_odd_record_dates(self, record_day, full):
+        sym = self._sym((2,))
+        store = self._lab([sym], record=False)
+        store.mark_corporate_action_full_check(sym, record_day, ENTRY, "dividend")
+        rep, calls = self._run(store)
+        assert (calls == [sym]) is full
+        assert (rep.dividend_calendar_skipped == [sym]) is (not full)
+
+    # T8
+    def test_weekly_phase_day_is_a_full_check(self):
+        on, off = self._sym(phase=2), self._sym((2,), prefix="R")
+        store = self._lab([on, off])
+        rep, calls = self._run(store)                                    # Wednesday = phase 2
+        assert calls == [on] and rep.dividend_calendar_skipped == [off]
+
+    # T9
+    def test_a_listed_unbooked_ex_date_triggers_one_call_and_books_once(self):
+        sym = self._sym((2, 3, 4))
+        store = self._lab([sym])
+        pay = lambda s: _divs_payload(s, self.LISTED_EX, 1.0, "2026-03-20")
+        rep, calls = self._run(store, rows=[self._row(sym)], divs=pay)
+        assert calls == [sym] and rep.dividend_calendar_skipped == []
+        assert self._booked(store, sym) and self._n_actions(store, sym) == 1
+        # a second cycle the same day: marker present, no call
+        _, calls2 = self._run(store, rows=[self._row(sym)], divs=pay)
+        # the next day the row is still in the window but booked: calendar path
+        rep3, calls3 = self._run(store, now=self.THU, rows=[self._row(sym)], divs=pay)
+        assert calls2 == [] and calls3 == [] and rep3.dividend_calendar_skipped == [sym]
+        assert self._n_actions(store, sym) == 1
+
+    # T10
+    def test_rows_before_the_anchor_or_after_today_do_not_trigger(self):
+        sym = self._sym((2,))
+        store = self._lab([sym])
+        rows = [self._row(sym, "2026-01-05"), self._row(sym, "2026-01-02"), self._row(sym, "2026-03-05")]
+        rep, calls = self._run(store, rows=rows)
+        assert calls == [] and rep.dividend_calendar_skipped == [sym]
+
+    def test_the_calendar_amount_is_never_read(self):
+        """A zero or blank amount on a calendar row is not evidence of no dividend."""
+        sym = self._sym((2, 3, 4))
+        store = self._lab([sym])
+        row = self._row(sym)
+        row["dividend"], row["adjDividend"] = 0, None
+        _, calls = self._run(store, rows=[row])
+        assert calls == [sym]
+
+    # T11
+    def test_a_dividend_the_calendar_misses_is_booked_once_on_the_phase_day_and_paid(self):
+        sym = self._sym(phase=3)                                         # Thursday
+        store = self._lab([sym])
+        cash = store.get_account().cash
+        late = lambda s: _divs_payload(s, self.LISTED_EX, 1.0, "2026-03-04")   # never in the calendar
+        rep, calls = self._run(store, divs=late)                         # Wednesday: calendar path
+        assert calls == [] and not self._booked(store, sym) and rep.dividend_calendar_skipped == [sym]
+        rep2, calls2 = self._run(store, now=self.THU, divs=late)         # phase day: full check
+        assert calls2 == [sym] and self._booked(store, sym)
+        assert [p["amount"] for p in rep2.payments] == [pytest.approx(100.0)]   # past pay date: same cycle
+        assert store.get_account().cash == pytest.approx(cash + 100.0)
+        nxt = datetime(2026, 3, 12, 15, 0, tzinfo=timezone.utc)          # next phase day
+        rep3, calls3 = self._run(store, now=nxt, divs=late)
+        assert calls3 == [sym] and self._n_actions(store, sym) == 1 and rep3.payments == []
+
+    # T12
+    def test_payments_never_depend_on_a_fetch(self):
+        sym = self._sym(phase=1)                                         # Tuesday: no test day below
+        store = self._lab([sym])
+        cash = store.get_account().cash
+        pay = lambda s: _divs_payload(s, self.LISTED_EX, 1.0, "2026-03-06")
+        rep1, calls1 = self._run(store, rows=[self._row(sym)], divs=pay)          # WED: trigger, books
+        assert calls1 == [sym] and rep1.payments == []
+        rep2, calls2 = self._run(store, now=self.THU, rows=[self._row(sym)], divs=pay)
+        assert calls2 == [] and rep2.payments == []
+        rep3, calls3 = self._run(store, now=self.FRI, rows=[self._row(sym)], divs=pay)
+        assert calls3 == [] and rep3.dividend_calendar_skipped == [sym]           # calendar path ...
+        assert [p["amount"] for p in rep3.payments] == [pytest.approx(100.0)]     # ... and it is paid
+        assert store.get_account().cash == pytest.approx(cash + 100.0)
+        assert _effects(store)[0][1] == "paid"
+        rep4, calls4 = self._run(store, now=self.MON, rows=[self._row(sym)], divs=pay)
+        assert calls4 == [] and rep4.payments == []
+        assert store.get_account().cash == pytest.approx(cash + 100.0)
+
+    def test_payments_still_run_on_the_no_open_positions_path(self):
+        sym = self._sym((2,))
+        store = self._lab([sym])
+        cash = store.get_account().cash
+        store.accrue_dividend(sym, self.LISTED_EX, 1.0, "2026-03-04", source="fmp")
+        with session_scope(store.Session) as s:
+            s.query(PaperPosition).delete()
+        rep, calls = self._run(store, divs=lambda s: [])
+        assert rep.reason == "no_open_stock_positions" and calls == []
+        assert [p["amount"] for p in rep.payments] == [pytest.approx(100.0)]
+        assert store.get_account().cash == pytest.approx(cash + 100.0)
+
+    # T13
+    def test_disagreement_books_nothing_warns_once_marks_and_triggers_again(self, caplog):
+        sym = self._sym((2, 3, 4))
+        store = self._lab([sym])
+        row = self._row(sym)
+        with caplog.at_level("DEBUG"):
+            rep, calls = self._run(store, rows=[row], divs=[])
+            first_record = store.corporate_action_full_checks([sym], "dividend")[sym][0]
+            rep2, calls2 = self._run(store, now=self.THU, rows=[row], divs=[])
+        assert first_record == self.WED_D
+        assert calls == [sym] and len(rep.dividend_calendar_disagreements) == 1
+        assert rep.dividend_calendar_disagreements == [f"{sym} {self.LISTED_EX}"]
+        warns = [r for r in caplog.records
+                 if r.levelname == "WARNING" and "dividend calendar lists" in r.getMessage()]
+        assert len(warns) == 1                                           # DEBUG the second time
+        assert not self._booked(store, sym) and rep.dividends == []      # never from a calendar row
+        assert sym in self._marked(store)
+        assert calls2 == [sym] and len(rep2.dividend_calendar_disagreements) == 1   # triggers again
+
+    # T14
+    def test_dotted_held_symbol_matches_the_dashed_calendar_row(self):
+        assert self._phase("BRK.B") != 2
+        store = self._lab(["BRK.B"])
+        rep, calls = self._run(store, rows=[self._row("BRK-B")],
+                               divs=lambda s: _divs_payload(s, self.LISTED_EX))
+        assert calls == ["BRK.B"] and rep.dividend_calendar_skipped == []
+
+    # T15
+    def test_an_unreadable_date_row_triggers_that_symbol_only(self):
+        a, b = self._sym((2,)), self._sym((2,), prefix="R")
+        store = self._lab([a, b])
+        bad = self._row(a)
+        bad["date"] = "soon"
+        rep, calls = self._run(store, rows=[bad, {"date": "2026-03-03", "dividend": 1.0}])
+        assert calls == [a] and rep.dividend_calendar_skipped == [b]
+        assert rep.dividend_calendar_disagreements == []                  # no date to compare
+
+    # T16
+    @pytest.mark.parametrize("failure", [RuntimeError("fmp down"), "not a list"])
+    def test_a_failed_full_fetch_writes_no_marker_or_record_and_retries(self, failure):
+        sym = self._sym((2,))
+        store = self._lab([sym], record=False)
+        div_fn = failure if isinstance(failure, Exception) else (lambda s: failure)
+        rep, calls = self._run(store, divs=div_fn)
+        assert calls == [sym] and f"dividend:{sym}" in rep.fetch_failed
+        assert self._marked(store) == set()
+        assert store.corporate_action_full_checks([sym], "dividend") == {}
+        _, calls2 = self._run(store, divs=lambda s: [])                  # next cycle: a full call again
+        assert calls2 == [sym]
+
+    # T17
+    def test_a_memo_already_holding_the_dividends_is_a_free_full_check(self):
+        from execution.paper_corporate_actions import FetchMemo
+
+        sym = self._sym((2,))
+        store = self._lab([sym])
+        memo = FetchMemo(fetch_splits=lambda s: [], fetch_dividends=lambda s: [])
+        memo.dividends(sym)                                              # fetched for main this cycle
+        rep, _ = self._run(store, memo_divs=memo.dividends, memo_holds=memo.holds_dividends)
+        assert memo.calls["dividend"] == 1                               # no extra call
+        assert rep.dividend_calendar_skipped == [] and rep.symbols_fetched["dividend"] == [sym]
+        assert store.corporate_action_full_checks([sym], "dividend")[sym][0] == self.WED_D
+
+    def test_a_narrower_memo_payload_does_not_count_as_held(self):
+        from execution.paper_corporate_actions import FetchMemo
+
+        def narrow(sym, limit=None):
+            return [{"symbol": sym, "date": f"2026-02-{10 + i:02d}", "dividend": 1.0}
+                    for i in range(limit or 0)]
+        narrow.supports_limit = True
+        sym = self._sym((2,))
+        store = self._lab([sym])
+        memo = FetchMemo(fetch_splits=lambda s: [], fetch_dividends=narrow)
+        memo.dividends(sym, limit=2)
+        assert memo.holds_dividends(sym, 2) is True
+        assert memo.holds_dividends(sym, 6) is False and memo.holds_dividends("OTHER", 1) is False
+        rep, _ = self._run(store, memo_divs=memo.dividends, memo_holds=memo.holds_dividends)
+        assert rep.dividend_calendar_skipped == [sym] and memo.calls["dividend"] == 1
+
+    def test_a_memoised_full_history_failure_counts_as_held(self):
+        from execution.paper_corporate_actions import FetchMemo
+
+        def boom(sym):
+            raise RuntimeError("down")
+        memo = FetchMemo(fetch_splits=lambda s: [], fetch_dividends=boom)
+        with pytest.raises(RuntimeError):
+            memo.dividends("Z")
+        assert memo.holds_dividends("z", 99) is True
+
+    # T18
+    def test_a_failed_split_fetch_holds_back_dividends_and_is_not_counted_as_skipped(self):
+        sym = self._sym((2,))
+        store = self._lab([sym])
+
+        def bad_splits(s):
+            raise RuntimeError("splits down")
+        rep, calls = self._run(store, splits=bad_splits)
+        assert calls == [] and f"split:{sym}" in rep.fetch_failed
+        assert rep.dividend_calendar_skipped == [] and self._marked(store) == set()
+
+    # T20
+    def test_unreadable_full_check_records_make_every_symbol_a_full_check(self, monkeypatch):
+        syms = [self._sym((2,)), self._sym((2,), prefix="R")]
+        store = self._lab(syms)
+        monkeypatch.setattr(store, "corporate_action_full_checks", lambda *a, **k: {})
+        rep, calls = self._run(store)
+        assert sorted(calls) == sorted(syms) and rep.dividend_calendar_skipped == []
+
+    # step level
+    def test_step_passes_the_dividend_calendar_to_the_lab_run_only(self, monkeypatch):
+        import asyncio
+
+        import execution.paper_lab_ledger as pll
+        import execution.paper_sleeves_ledger as psl
+        from execution.paper_corporate_actions import CorporateActionsReport
+        from pipeline.production_steps import PaperCorporateActionsStep
+
+        assert pll.ensure_lab_ledger() and psl.ensure_sleeves_ledger()
+        got = {}
+
+        def fake(store, *, may_persist, fetch_splits=None, fetch_dividends=None,
+                 split_calendar=None, memo_holds_splits=None,
+                 dividend_calendar=None, memo_holds_dividends=None):
+            got[store.ledger] = (dividend_calendar is not None) and (memo_holds_dividends is not None)
+            return CorporateActionsReport(ran=True, session_date="2026-03-04")
+
+        monkeypatch.setattr("execution.paper_corporate_actions.run_paper_corporate_actions", fake)
+        asyncio.run(PaperCorporateActionsStep().run(TestPipelineStep()._ctx()))
+        assert got == {"main": False, "sleeves": False, "lab": True}
+
+    def test_step_three_ledgers_one_memo_one_calendar_fetch_and_no_extra_dividend_calls(self, monkeypatch):
+        import asyncio
+
+        import execution.paper_lab_ledger as pll
+        import execution.paper_sleeves_ledger as psl
+        from pipeline.production_steps import PaperCorporateActionsStep
+
+        both, solo = self._sym((2,)), self._sym((2,), prefix="R")
+        assert pll.ensure_lab_ledger() and psl.ensure_sleeves_ledger()
+        main = PaperAccountStore()
+        _open(main, symbol=both)
+        lab = pll.open_lab_store()
+        _open(lab, symbol=both, sid="lab/control/a", coid="o-lab")
+        _open(lab, symbol=solo, sid="lab/control/a", coid="o-lab-solo")
+        for s in (both, solo):
+            lab.mark_corporate_action_full_check(s, self.RECORD_DAY, ENTRY, "dividend")
+        lab.release()
+        sl = psl.open_sleeves_store()
+        _open(sl, symbol=both, sid="module/momentum", coid="o-sl")
+        sl.release()
+        div_calls, cal_calls = [], []
+        monkeypatch.setattr("execution.paper_corporate_actions._default_fetch_splits", lambda s: [])
+        monkeypatch.setattr("execution.paper_corporate_actions._default_fetch_dividends",
+                            lambda s: div_calls.append(s) or [])
+        monkeypatch.setattr("execution.paper_corporate_actions.et_session_date",
+                            lambda now=None: self.WED_D)
+        monkeypatch.setattr("data.dividend_calendar.day_rows",
+                            lambda today, allow_fetch=True: cal_calls.append(today) or (date(2026, 2, 24), []))
+        asyncio.run(PaperCorporateActionsStep().run(TestPipelineStep()._ctx()))
+        assert div_calls == [both]                   # main fetched; sleeves and lab reuse the memo; solo skipped
+        assert len(cal_calls) == 1                   # the lab run asked once (memoised per cycle)
+        lab = pll.open_lab_store(readonly=True)
+        try:
+            assert {both, solo} <= lab.corporate_action_checked_symbols(self.WED_D, "dividend")
+        finally:
+            lab.release()
+
+    def test_a_page_that_does_not_reach_the_anchor_is_widened_and_logged_at_info(self, caplog):
+        from execution.paper_corporate_actions import _dividends_rows_needed
+
+        store = _store()
+        _open(store, symbol="ITUB")
+        n = _dividends_rows_needed(ENTRY, "2026-03-04")
+
+        def fetch(sym, limit=None):
+            if limit is not None and limit <= n:
+                return [{"symbol": sym, "date": f"2026-03-{3 - i % 3:02d}", "dividend": 0.1}
+                        for i in range(limit)][:limit]
+            return _divs_payload(sym, "2026-02-01", 1.0)
+        fetch.supports_limit = True
+        calls = []
+
+        def counting(sym, limit=None):
+            calls.append(limit)
+            return fetch(sym, limit)
+        counting.supports_limit = True
+        with caplog.at_level("INFO"):
+            _run_ca(store, now=self.WED, fetch_splits=lambda s: [], fetch_dividends=counting)
+        assert calls[0] == n and len(calls) >= 2
+        assert any("did not reach the anchor" in r.getMessage() and r.levelname == "INFO"
+                   for r in caplog.records)

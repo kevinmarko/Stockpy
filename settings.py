@@ -988,6 +988,21 @@ class Settings(BaseSettings):
             "docs/known_issues/paper_corporate_actions_2026_11.md"
         ),
     )
+    PAPER_CA_DIVIDEND_CALENDAR_ENABLED: bool = Field(
+        default=True,
+        description=(
+            "Paper-LAB ledger only (main and sleeves are unchanged): a lab symbol whose dividend "
+            "check is missing today skips its per-symbol FMP /dividends call when today's "
+            "/dividends-calendar (fetched once per ET day) is known, the symbol was fully checked "
+            "within the last 7 days with an anchor no later than today's, the calendar lists no "
+            "unbooked ex-date for it and it is not its weekly full-check day. A dividend is never "
+            "booked from a calendar row (amounts and pay dates come from /dividends only); anything "
+            "unknown means the per-symbol call as before. A dividend the calendar misses is booked "
+            "on the symbol's weekly full check, up to 5 sessions late. Off = every lab symbol is "
+            "fetched once per session as before. "
+            "docs/known_issues/paper_corporate_actions_dividend_calls_2026_12.md"
+        ),
+    )
     PAPER_FILL_MAX_QUOTE_AGE_SECONDS: float = Field(
         default=900.0,
         ge=0.0,

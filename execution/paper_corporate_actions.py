@@ -37,6 +37,27 @@ Split calendar gate (paper-LAB ledger only, 2026-12-03)
     never applied from a calendar row, and any unknown means the full per-symbol
     check below. Main and sleeves ledgers never use the gate.
 
+Dividend calendar gate (paper-LAB ledger only, 2026-12-04)
+    Same idea for ``/dividends`` (``data/dividend_calendar.py``, one
+    ``/dividends-calendar`` request per ET day for ``[today - 8, today]``),
+    scope ``_DIVIDEND_GATE_LEDGERS`` = the lab ledger only; main and sleeves keep
+    the daily per-symbol call. After a lab symbol's splits are done, its dividend
+    call is skipped only when the calendar is known AND the symbol has a dividend
+    full-check record that is not stale (its date is not before
+    ``max(window_start, today - 7)``, not after today; the window is 8 days so
+    every ex-date after the last full check is inside it, with one day of slack)
+    AND its anchor is no later than the record's AND the calendar lists no
+    unbooked ex-date for it in (anchor, today] (presence alone triggers; the
+    calendar's amount is never read) AND it is not its weekly phase day AND the
+    cycle memo does not already hold a covering payload (a free full check).
+    Anything unknown is a full per-symbol check. NOTHING is ever booked from a
+    calendar row: amounts, pay dates and the raw-``dividend`` basis come only from
+    ``/dividends`` through ``parse_dividends``. Accepted residual risk (operator,
+    2026-12-04): a dividend the calendar misses is booked by the weekly phase-day
+    full check, up to 5 sessions late, once, with order-history eligibility.
+    ``pay_due_dividends`` never depends on a fetch, so booked dividends are paid
+    on their pay date whatever the gate does.
+
 Which symbols
     Open non-option paper positions (every strategy_id: main_pipeline and all
     sleeves share the account) and open rule-shadow legs. An action whose
@@ -52,10 +73,12 @@ import math
 import threading
 import zlib
 from dataclasses import asdict, dataclass, field
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Any, Callable, Dict, List, Optional, Tuple
 from zoneinfo import ZoneInfo
 
+from data.dividend_calendar import _STALE_DAYS as _DIVIDEND_STALE_DAYS
+from data.paper_account_store import LEDGER_LAB
 from data.split_calendar import canonical_symbol as _calendar_canonical_symbol
 
 logger = logging.getLogger(__name__)
@@ -69,6 +92,8 @@ Fetcher = Callable[[str], Any]
 #: days, so later sessions log it at DEBUG. The per-run report still carries every one.
 _WARNED_DISAGREEMENTS: set = set()
 _WARNED_LOCK = threading.Lock()
+#: Same for dividends: (canonical symbol, ex-date) a calendar row listed that ``/dividends`` did not.
+_WARNED_DIV_DISAGREEMENTS: set = set()
 
 #: Above this many requested rows a ``limit`` buys nothing (a monthly payer's
 #: full history is about 100 rows); the full history is asked for instead.
@@ -119,6 +144,11 @@ class CorporateActionsReport:
     #: Lab split calendar gate: a calendar row triggered a full check and /splits did
     #: not list it ("SYM ex-date"): nothing applied, marker written.
     calendar_disagreements: List[str] = field(default_factory=list)
+    #: Lab dividend calendar gate: symbols whose per-symbol /dividends call was skipped.
+    dividend_calendar_skipped: List[str] = field(default_factory=list)
+    #: Lab dividend calendar gate: a calendar row triggered a full check and /dividends did
+    #: not list that ex-date ("SYM ex-date"): nothing booked, marker written.
+    dividend_calendar_disagreements: List[str] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -242,6 +272,42 @@ class FetchMemo:
         self._lock = threading.Lock()
         self.calls: Dict[str, int] = {"split": 0, "dividend": 0}
         self._calendar: Dict[str, Any] = {}
+        self._div_calendar: Dict[Any, Any] = {}
+
+    def holds_dividends(self, symbol: str, rows_needed: int) -> bool:
+        """Whether this memo already holds a dividends answer that makes a full
+        check free for ``rows_needed`` newest rows: a complete payload, one at
+        least that wide, or a memoised full-history failure."""
+        sym = str(symbol).upper()
+        with self._lock:
+            failed = self._memo.get(("dividend", sym))
+            if failed is not None and not failed[0]:
+                return True
+            hit = self._div_memo.get(sym)
+            if hit is None:
+                return False
+            _value, got, complete = hit
+            return bool(complete or (got is not None and got >= rows_needed))
+
+    def dividend_calendar(self, today: date) -> Optional["DividendCalendarView"]:
+        """The day's ``/dividends-calendar`` as a :class:`DividendCalendarView`, or
+        None when unknown (memoised for this memo's cycle; the fetch itself is the
+        single shared one in ``data/dividend_calendar.py``). Never raises."""
+        with self._lock:
+            if today in self._div_calendar:
+                return self._div_calendar[today]
+        view: Optional[DividendCalendarView] = None
+        try:
+            from data import dividend_calendar as _dc
+
+            got = _dc.day_rows(today, allow_fetch=True)
+            if got is not None:
+                view = DividendCalendarView(got[0], got[1])
+        except Exception as exc:  # noqa: BLE001 -- unknown means the full per-symbol path
+            logger.warning("Paper corporate actions: dividend calendar unavailable (%s)", exc)
+        with self._lock:
+            self._div_calendar[today] = view
+        return view
 
     def holds_splits(self, symbol: str) -> bool:
         """Whether this memo already holds the symbol's ``/splits`` answer (a
@@ -399,6 +465,82 @@ class _SplitCalendarGate:
         return False, []
 
 
+#: Ledgers whose dividend fetches may be gated by the calendar (operator, 2026-12-04: the lab only;
+#: main holds the paper track record, and sleeves are a separate decision).
+_DIVIDEND_GATE_LEDGERS = frozenset({LEDGER_LAB})
+
+
+class DividendCalendarView:
+    """The day's dividend calendar indexed by canonical symbol: the window it
+    covers and, per symbol, its ex-date ISO strings (``None`` = a row whose date
+    could not be read, which triggers a full check)."""
+
+    def __init__(self, window_start: date, rows: List[Dict[str, Any]]) -> None:
+        self.window_start = window_start
+        self.by_symbol: Dict[str, List[Optional[str]]] = {}
+        for r in rows:
+            try:
+                ex = r.get("date")
+                self.by_symbol.setdefault(canonical_symbol(r["symbol"]), []).append(
+                    None if ex is None else str(ex)[:10])
+            except (KeyError, TypeError, AttributeError):
+                continue  # a row with no symbol is not attributable; the weekly check covers it
+
+    def rows_for(self, symbol: str) -> List[Optional[str]]:
+        return self.by_symbol.get(canonical_symbol(symbol), [])
+
+
+class _DividendCalendarGate:
+    """Decides, for a lab symbol that is held, has no dividend marker today and
+    whose splits are done, whether its per-symbol ``/dividends`` call can be
+    skipped (see the module docstring). ``decide`` returns ``(True, triggers)``
+    for a full check (``triggers`` are the calendar ex-dates that caused it, a
+    ``None`` entry being a row with an unreadable date) and ``(False, [])`` for
+    the calendar path. It only ever skips a call, never books anything."""
+
+    def __init__(self, store: Any, view: DividendCalendarView, today: str,
+                 records: Dict[str, Tuple[str, datetime]],
+                 memo_holds: Optional[Callable[[str, int], bool]]) -> None:
+        self.store, self.view, self.today, self.memo_holds = store, view, today, memo_holds
+        self.today_d = date.fromisoformat(today)
+        self.records = records
+        self.weekday = self.today_d.weekday()
+        # Last full check must be no older than this. The window starts 8 days back, so the
+        # 7-day bound is the binding one and every ex-date after the record is inside the window.
+        self.stale_before = max(view.window_start, self.today_d - timedelta(days=_DIVIDEND_STALE_DAYS))
+
+    def decide(self, sym: str, anchor: datetime) -> Tuple[bool, List[Optional[str]]]:
+        rec = self.records.get(sym.upper())
+        if rec is None:
+            return True, []                       # 2: never fully checked here
+        last_day, last_anchor = rec
+        try:
+            if anchor < last_anchor:
+                return True, []                   # 3: the anchor moved earlier
+            last_d = date.fromisoformat(str(last_day)[:10])
+            if last_d < self.stale_before or last_d > self.today_d:
+                return True, []                   # 4: stale (or future-dated) record
+        except (TypeError, ValueError):
+            return True, []
+        triggers: List[Optional[str]] = []
+        for ex in self.view.rows_for(sym):
+            if ex is None:
+                triggers.append(None)             # 6: unreadable date, fail closed
+                continue
+            if ex > self.today or self.store.ex_date_start_utc(ex) <= anchor:
+                continue
+            if self.store.corporate_action_applied(sym, ex, "dividend"):
+                continue
+            triggers.append(ex)                   # 5: listed and not booked here
+        if triggers:
+            return True, triggers
+        if self.weekday < 5 and self.weekday == _phase_day(sym):
+            return True, []                       # 7: this symbol's weekly full-check day
+        if self.memo_holds is not None and self.memo_holds(sym, _dividends_rows_needed(anchor, self.today)):
+            return True, []                       # 8: free, the memo already holds a covering payload
+        return False, []
+
+
 def _fetch(fetcher: Fetcher, symbol: str) -> Tuple[Any, Optional[str]]:
     """``(payload, None)`` or ``(None, reason)``; never raises."""
     try:
@@ -470,6 +612,12 @@ def _fetch_dividends_covering(store: Any, fetcher: Fetcher, sym: str, anchor: da
         covered = _dividends_cover_window(store, payload, width, anchor)
         if covered:
             return payload, None
+        if covered is False:
+            oldest = min((ex for ex in (_iso_date(r.get("date")) for r in payload
+                                        if isinstance(r, dict)) if ex), default=None)
+            logger.info(
+                "Paper corporate actions: FMP /dividends for %s with limit=%d did not reach the "
+                "anchor (oldest ex-date %s); widening.", sym, width, oldest)
         if covered is None:
             logger.warning(
                 "Paper corporate actions: FMP /dividends for %s with limit=%d is oldest-first; "
@@ -524,6 +672,8 @@ def run_paper_corporate_actions(
     fetch_dividends: Optional[Fetcher] = None,
     split_calendar: Optional[Callable[[date], Optional[SplitCalendarView]]] = None,
     memo_holds_splits: Optional[Callable[[str], bool]] = None,
+    dividend_calendar: Optional[Callable[[date], Optional[DividendCalendarView]]] = None,
+    memo_holds_dividends: Optional[Callable[[str, int], bool]] = None,
 ) -> CorporateActionsReport:
     """Fetch and apply due corporate actions for every symbol the paper
     ledger holds. ``may_persist`` is checked before every write (the cycle's
@@ -534,7 +684,10 @@ def run_paper_corporate_actions(
     split calendar gate, and only for the paper-LAB ledger (``store.ledger``):
     a main or sleeves store ignores it, as does ``None`` (today's behavior) and
     ``PAPER_CA_SPLIT_CALENDAR_ENABLED=False``. ``memo_holds_splits`` says
-    whether the cycle's memo already holds a symbol's ``/splits`` answer."""
+    whether the cycle's memo already holds a symbol's ``/splits`` answer.
+    ``dividend_calendar`` / ``memo_holds_dividends`` do the same for the dividend
+    calendar gate (ledgers in ``_DIVIDEND_GATE_LEDGERS`` only, setting
+    ``PAPER_CA_DIVIDEND_CALENDAR_ENABLED``); ``None`` is today's behavior."""
     fetch_splits = fetch_splits or _default_fetch_splits
     fetch_dividends = fetch_dividends or _default_fetch_dividends
     report = CorporateActionsReport(session_date=et_session_date(now))
@@ -565,6 +718,8 @@ def run_paper_corporate_actions(
     fetched: Dict[str, List[str]] = {"split": [], "dividend": []}
     stopped = False
     gate = _build_gate(store, split_calendar, memo_holds_splits, today, anchors)
+    div_gate = _build_dividend_gate(store, dividend_calendar, memo_holds_dividends, today,
+                                    [s for s in anchors if s in held and s not in checked_divs])
     for sym in sorted(anchors):
         # One symbol's failure (a "database is locked", a bad row) never skips
         # the rest (CONSTRAINT #6): it is recorded and retried next cycle,
@@ -586,7 +741,7 @@ def run_paper_corporate_actions(
             stopped = not _process_symbol(
                 store, sym, anchors[sym], today, sym in held, splits_done,
                 sym in checked_divs, fetch_splits, fetch_dividends, may_persist, report, fetched,
-                triggers=triggers, track_full_check=gate is not None)
+                triggers=triggers, track_full_check=gate is not None, div_gate=div_gate)
         except Exception as exc:  # noqa: BLE001
             report.fetch_failed[f"error:{sym}"] = f"{type(exc).__name__}: {exc}"[:200]
             logger.error("Paper corporate actions: %s failed (%s); retried next cycle.", sym, exc)
@@ -617,12 +772,14 @@ def _process_symbol(store: Any, sym: str, anchor: datetime, today: str, is_held:
                     fetch_dividends: Fetcher, may_persist: Callable[[], bool],
                     report: CorporateActionsReport, fetched: Dict[str, List[str]],
                     triggers: Optional[List[Tuple[str, float]]] = None,
-                    track_full_check: bool = False) -> bool:
+                    track_full_check: bool = False,
+                    div_gate: Optional[_DividendCalendarGate] = None) -> bool:
     """Splits then dividends for one symbol. False = the cycle stopped
     persisting (the caller stops). ``triggers`` are calendar splits that
     caused this full check (lab gate): one ``/splits`` does not list is reported
     as a disagreement and applied never. ``track_full_check`` records the
-    successful full check for the gate."""
+    successful full check for the gate. ``div_gate`` (lab ledger) may replace the
+    ``/dividends`` call with the calendar path, never a booking."""
     # 1. Splits first: a dividend's eligible qty is walked back through them.
     if not splits_checked:
         payload, err = _fetch(fetch_splits, sym)
@@ -658,6 +815,17 @@ def _process_symbol(store: Any, sym: str, anchor: datetime, today: str, is_held:
                 logger.warning("Paper corporate actions: full-check record for %s not written (%s)", sym, exc)
     # 2. Dividends.
     if is_held and not divs_checked:
+        div_triggers: List[Optional[str]] = []
+        if div_gate is not None:
+            full, div_triggers = div_gate.decide(sym, anchor)
+            if not full:
+                # Calendar path: no FMP call. The marker means what it always did
+                # ("nothing unbooked is known for this symbol today").
+                if not may_persist():
+                    return False
+                store.mark_corporate_action_checked([sym], today, "dividend")
+                report.dividend_calendar_skipped.append(sym)
+                return True
         payload, err = _fetch_dividends_covering(store, fetch_dividends, sym, anchor, today)
         divs: Optional[List[DividendEvent]] = None
         if err is None:
@@ -665,12 +833,32 @@ def _process_symbol(store: Any, sym: str, anchor: datetime, today: str, is_held:
         if err is not None or divs is None:
             report.fetch_failed[f"dividend:{sym}"] = err or "unknown"
             return True
+        listed_ex = {e.ex_date for e in divs}
+        for ex in div_triggers:
+            if ex is None or ex in listed_ex:
+                continue
+            note = f"{sym} {ex}"
+            report.dividend_calendar_disagreements.append(note)
+            key = (canonical_symbol(sym), ex)
+            with _WARNED_LOCK:
+                first = key not in _WARNED_DIV_DISAGREEMENTS
+                _WARNED_DIV_DISAGREEMENTS.add(key)
+            logger.log(
+                logging.WARNING if first else logging.DEBUG,
+                "Paper corporate actions: the dividend calendar lists %s but /dividends does not; "
+                "nothing booked (a dividend is only booked from /dividends).", note)
         if not _accrue_dividends_for_symbol(store, sym, anchor, today, divs, may_persist, report):
             return False
         if not may_persist():
             return False
         store.mark_corporate_action_checked([sym], today, "dividend")
         fetched["dividend"].append(sym)
+        if div_gate is not None:
+            try:
+                store.mark_corporate_action_full_check(sym, today, anchor, "dividend")
+            except Exception as exc:  # noqa: BLE001 -- no record = a full check next time
+                logger.warning("Paper corporate actions: dividend full-check record for %s "
+                               "not written (%s)", sym, exc)
     return True
 
 
@@ -694,6 +882,33 @@ def _build_gate(store: Any, split_calendar: Optional[Callable[[date], Optional[S
         return _SplitCalendarGate(store, view, today, anchors, memo_holds)
     except Exception as exc:  # noqa: BLE001 -- CONSTRAINT #6: fail closed to the per-symbol path
         logger.warning("Paper corporate actions: split calendar gate unavailable (%s); "
+                       "checking every symbol", exc)
+        return None
+
+
+def _build_dividend_gate(store: Any,
+                         dividend_calendar: Optional[Callable[[date], Optional[DividendCalendarView]]],
+                         memo_holds: Optional[Callable[[str, int], bool]], today: str,
+                         candidates: List[str]) -> Optional[_DividendCalendarGate]:
+    """The dividend calendar gate, or None (the full per-symbol path for every
+    symbol): a ledger outside ``_DIVIDEND_GATE_LEDGERS``, no calendar provider,
+    the setting off, the calendar unknown today, or anything failing while
+    building it. An unreadable full-check table gives no records, so every
+    symbol is checked in full."""
+    from settings import settings
+
+    if dividend_calendar is None or getattr(store, "ledger", None) not in _DIVIDEND_GATE_LEDGERS:
+        return None
+    if not getattr(settings, "PAPER_CA_DIVIDEND_CALENDAR_ENABLED", True):
+        return None
+    try:
+        view = dividend_calendar(date.fromisoformat(today))
+        if view is None:
+            return None
+        records = store.corporate_action_full_checks(candidates, "dividend")
+        return _DividendCalendarGate(store, view, today, records, memo_holds)
+    except Exception as exc:  # noqa: BLE001 -- CONSTRAINT #6: fail closed to the per-symbol path
+        logger.warning("Paper corporate actions: dividend calendar gate unavailable (%s); "
                        "checking every symbol", exc)
         return None
 
