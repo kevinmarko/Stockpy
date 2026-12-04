@@ -253,6 +253,12 @@ def test_strategy_engine_read_failure_still_logged_and_not_memoized(caplog):
 def test_br23_ended_cycle_data_is_not_served_outside_any_scope_under_a_leak():
     store = _Store(pd.DataFrame({"x": [1]}))
     with _LeakedScope():
+        # A scope is only ever leaked by a step timeout, and the runner announces
+        # that (mark_cycle_abandoned -> abandon_open_scopes; batch review 24 br002).
+        # Without the announcement an older scope on another thread is
+        # indistinguishable from a live one, and a closing newer scope hands it the
+        # caches (br007), so the test makes the announcement the runner makes.
+        kelly.abandon_open_scopes()
         with sizing_cycle_cache():
             assert cached_closed_trades(store)["x"].tolist() == [1]
             assert cached_cycle_value(store, "k", lambda: ("cycle",)) == ("cycle",)

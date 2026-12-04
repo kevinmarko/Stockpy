@@ -313,11 +313,18 @@ _CYCLE_EPOCH = 0
 # are cleared whenever the scope they serve closes.
 _CYCLE_OPEN: Dict[int, int] = {}   # scope token -> thread ident that opened it
 # The open scope whose epoch the caches currently serve (None: no caching).
-# When the owning scope closes and the SAME thread still has an enclosing scope
-# open (a legitimately nested ``with``), that scope becomes the owner under a
-# fresh epoch and keeps caching (review 22's nested-scope behavior). A scope
-# left open by ANOTHER thread (a step abandoned on a timeout) never becomes
-# the owner, so the closed cycle's data is not served after it.
+# When the owning scope closes and other scopes are still open, the MOST
+# RECENTLY OPENED of them becomes the owner under a fresh epoch and keeps
+# caching (batch review 24 br007). That covers a legitimately nested ``with``
+# (review 22) and a leftover thread that entered its scope after the live one
+# and closed first, which used to drop ownership to None under the live scope.
+# Which open scope is live and which is a leak cannot be told from order or
+# thread (an older scope on another thread looks the same either way), so the
+# runner says so: ``abandon_open_scopes()`` (called by
+# ``pipeline/cycle_abandon.py::mark_cycle_abandoned`` when a step times out)
+# drops every scope still open from the cache's books at once. A dropped scope
+# can neither own nor inherit, so the abandoned cycle's data is not served after
+# it (review 23 br001, batch review 24 br002).
 _CYCLE_OWNER: Optional[int] = None
 # Single-flight for ``cached_cycle_value`` (br002): one compute per epoch at a
 # time, so the advisory thread pool runs the bootstrap (and logs its line)
@@ -379,17 +386,50 @@ def sizing_cycle_cache() -> Iterator[None]:
         with _CYCLE_LOCK:
             _CYCLE_DEPTH -= 1
             _CYCLE_OPEN.pop(token, None)
-            if _CYCLE_OWNER == token or not _CYCLE_OPEN:
+            if _CYCLE_OWNER == token or not _cycle_active_locked():
                 _CYCLE_TRADES.clear()
                 _CYCLE_MEMO.clear()
-                enclosing = [t for t, ident in _CYCLE_OPEN.items() if ident == me]
-                if enclosing:
+                if _CYCLE_OPEN:
+                    # Hand over to the most recently opened remaining scope (any
+                    # thread), under a fresh epoch: a reader that started under
+                    # the closing scope's epoch can no longer plant (br007).
                     _CYCLE_EPOCH += 1
-                    _CYCLE_OWNER = max(enclosing)
+                    _CYCLE_OWNER = max(_CYCLE_OPEN)
                     _CYCLE_COMPUTE_LOCK = threading.RLock()
                 else:
                     _CYCLE_OWNER = None
                     _CYCLE_WARNED.clear()
+
+
+def abandon_open_scopes() -> int:
+    """Forget every scope that is open right now; returns how many it dropped.
+
+    Called when the runner abandons a cycle (a step timed out). The step's worker
+    thread cannot be stopped, so it stays inside its ``sizing_cycle_cache()`` scope;
+    without this the leaked scope stayed the owner and every caller outside a cycle
+    (an MCP ``get_recommendation``, any out-of-cycle advisory sizing) was served
+    that cycle's closed-trades frame and Kelly memo until some later scope opened
+    (batch review 24 br002).
+
+    Everything open at the moment of a timeout is a leftover of the abandoned cycle
+    (steps run one at a time and no code outside a cycle opens a scope), so all are
+    dropped. A dropped scope is not in ``_CYCLE_OPEN`` any more: it cannot own the
+    caches or inherit them from a closing scope, and its own later exit is a no-op
+    (``pop(token, None)``). The epoch moves on and the compute lock is replaced, so a
+    reader still inside the old epoch cannot plant and a leftover stuck in a compute
+    blocks nobody. A scope opened afterwards is a normal new scope.
+    """
+    global _CYCLE_EPOCH, _CYCLE_COMPUTE_LOCK, _CYCLE_OWNER
+    with _CYCLE_LOCK:
+        dropped = len(_CYCLE_OPEN)
+        _CYCLE_OPEN.clear()
+        _CYCLE_OWNER = None
+        _CYCLE_TRADES.clear()
+        _CYCLE_MEMO.clear()
+        _CYCLE_WARNED.clear()
+        _CYCLE_EPOCH += 1
+        _CYCLE_COMPUTE_LOCK = threading.RLock()
+    return dropped
 
 
 def _cycle_active_locked() -> bool:

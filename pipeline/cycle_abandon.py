@@ -25,6 +25,14 @@ How it works
   ``PipelineRunner`` and the per-symbol loops return early once the cycle is
   abandoned, so a leftover thread winds down at its next checkpoint.
 
+The sizing cycle cache is told too: marking a cycle abandoned calls
+``sizing.kelly.abandon_open_scopes()`` (only when ``sizing.kelly`` is already
+imported, so this module stays a stdlib-only leaf), because a leftover thread
+stuck inside a ``sizing_cycle_cache()`` scope would otherwise keep serving the
+abandoned cycle's closed-trades frame and Kelly memo to callers outside any cycle
+(batch review 24 br002). :func:`close_cycle` does not: at a normal end no scope is
+open, and a cancelled cycle is a disclosed gap (see the known-issues doc).
+
 Disclosed limit: check-then-write is not atomic. A thread that passed the check
 just before the cycle was marked can still land ONE in-flight write (one
 symbol's row or one file replace). Only the agentic queue commits under a lock
@@ -36,6 +44,7 @@ Stdlib-only leaf, like ``synthetic_gate.py``.
 from __future__ import annotations
 
 import logging
+import sys
 import threading
 from typing import Any, Optional
 
@@ -74,6 +83,25 @@ def cycle_abandon_event(ctx: Any) -> threading.Event:
         return event
 
 
+def _release_sizing_cache_scopes() -> None:
+    """Tell the sizing cycle cache that every scope still open belongs to the
+    abandoned cycle. ``sys.modules`` lookup, not an import: if ``sizing.kelly`` was
+    never loaded no scope can exist, and this leaf must not pull in pandas. Never
+    raises (a failure here must not stop the runner from failing the cycle)."""
+    try:
+        kelly = sys.modules.get("sizing.kelly")
+        release = getattr(kelly, "abandon_open_scopes", None)
+        if callable(release):
+            dropped = release()
+            if dropped:
+                logger.debug(
+                    "Sizing cycle cache: dropped %s scope(s) left open by the abandoned cycle.",
+                    dropped,
+                )
+    except Exception as exc:  # noqa: BLE001 - never block the cycle's own failure path
+        logger.debug("Sizing cycle cache: could not drop abandoned scopes (%s)", exc)
+
+
 def mark_cycle_abandoned(ctx: Any, reason: str) -> None:
     """Mark the cycle over: its threads must write nothing more. Idempotent;
     the first reason is kept and logged once."""
@@ -86,6 +114,7 @@ def mark_cycle_abandoned(ctx: Any, reason: str) -> None:
         "Cycle abandoned (%s): any still-running step thread will write nothing "
         "more and stop at its next checkpoint.", reason,
     )
+    _release_sizing_cache_scopes()
 
 
 def close_cycle(ctx: Any, reason: str = "cycle finished") -> None:
