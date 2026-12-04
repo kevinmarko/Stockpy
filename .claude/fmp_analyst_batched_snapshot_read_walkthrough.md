@@ -52,7 +52,17 @@ venv only (`pip install opentelemetry-api==1.45.3`; sample 46 passed, `pip check
 `fastapi`, so any fresh venv or cloud session can resolve the same broken pair. A pin is a dependency
 change (full `local-ci` tier) and is the operator's call; flagged in the PR.
 
+## Merge
+- The PR was opened as a draft by this session's rules and merged only on the operator's explicit ask
+  ("merge it") after they marked it ready. Main moved twice while it waited: the first rebase was
+  clean; the second (#1669, which fixed br007 and br008) conflicted in
+  `docs/known_issues/batch_review_22_fixes_2026_12.md`. Resolution: this PR's fixed br006 row plus
+  #1669's fixed br007/br008 rows, the intro line corrected (it had said two follow-ups were open),
+  one combined follow-up paragraph, footer `raised=14 fixed=10 open=0` (7 fixed in the review PR,
+  br006/br007/br008 in follow-ups, 4 closed with no change).
+- The operator's nightly local-ci status was not checked: it is a file on the Mac and no machine
+  could be attached to this session. Unknown, not green.
+
 ## Not done
-- Not merged: the PR is a draft by this session's rules; merge on the operator's go.
 - `data/analyst_revisions.py:370` also reads `get_analyst_snapshot` per symbol (a different on-demand
   path); it could use the new method later. Out of scope for br006.
