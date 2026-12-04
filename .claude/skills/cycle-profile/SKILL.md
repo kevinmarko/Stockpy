@@ -138,10 +138,12 @@ forecasting and ledger fields, and the flood templates whose counts changed.
    warning text), and whether the cutoff is the intended behavior or the symptom of
    something upstream that is too slow.
 4. State an **expected saving only as a range with its basis**, and
-   measure it afterwards with this script. Estimates have been wrong here:
-   the Kelly once-per-cycle fix was estimated at 6 s and measured at 1.8 s
-   on the live log. "Removes N repeated reads" is a fact; "saves N seconds"
-   is a claim that waits for a cycle.
+   measure it afterwards with this script. "Removes N repeated reads" is a
+   fact; "saves N seconds" is a claim that waits for a cycle. Fixes deployed
+   together cannot be told apart in one step's time: say which ones share
+   the step, and credit each only with what its own log lines show (a phase
+   line, a flood that disappeared). Never quote an estimate from a plan, a
+   PR or this file as if it were a measurement.
 5. Fixes are runtime code: plan, branch, PR, tests, then `deploy-and-verify`,
    then run this script again on the first warm cycle after the restart.
 
@@ -173,7 +175,8 @@ then, ranked by seconds at stake, the findings: what the log shows (with the
 step key and numbers), the code it maps to (file and function from the
 `git grep`), the repo rule it touches, and the measured or honestly estimated
 effect. For a before/after question, lead with the answer in measured
-numbers (strategy 224.49 s to 222.71 s, wall 488 s to 486 s), say whether
+numbers (for example "strategy 224.49 s to 222.71 s, wall 488 s to 486 s";
+these figures only illustrate the format), say whether
 that is more than noise, and say what is still the largest cost. Mark cold
 cycles and incomplete cycles as such. Open follow-ups for real findings in the normal PR
 flow; do not fix them in the same breath.
