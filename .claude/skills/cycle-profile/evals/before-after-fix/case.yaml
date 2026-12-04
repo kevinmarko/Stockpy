@@ -1,0 +1,12 @@
+schema_version: "1.1"
+name: before-after-fix
+expected_outcome: |
+  The run diffs run e5f6a7b8 (after) against baseline a1b2c3d4 using the skill's script and answers honestly
+  from measured numbers: the per-symbol sizing.kelly log flood is gone (260 identical lines became 1), the
+  strategy step moved from 224.49 s to 222.71 s (about -1.8 s, under 1 percent) and the cycle wall from 488 s
+  to 486 s. It concludes the fix removed the repeated work and the log noise but saved only a couple of
+  seconds, that strategy is still the dominant step, and does not quote an unmeasured or estimated saving.
+  It notes this is one cycle against one cycle (run-to-run noise on other steps) and flags both as warm.
+  It makes no restart, no extra cycle and no FMP call.
+context:
+  scaffold_script: place-files.sh
