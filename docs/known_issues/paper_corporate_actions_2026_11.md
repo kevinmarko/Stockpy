@@ -450,3 +450,15 @@ earlier anchor, a stale record, unreadable records or any error: the full per-sy
 caught by the symbol's weekly full check, so it can be booked up to 5 lab sessions late (booked once, with
 order-history eligibility, paid at once when its pay date has passed). There is no price-evidence backstop
 for dividends on the lab as there is for splits.
+
+## 2026-12-07: the split calendar gate's savings are logged (branch `goteamgo/practical-maxwell-142nuy`)
+
+`PaperCorporateActionsStep._log` already logged the dividend gate's counts but not the split gate's, so the
+12-07 split saving (about 565 → 219 per-symbol `/splits` calls a day) could only be read off the FMP byte
+ledger. It now logs, right before the dividend line, one INFO line per ledger that has something to report:
+`Paper corporate actions, <ledger> (<session date>): N split call(s) skipped by the calendar, M calendar
+row(s) /splits did not list.` (N = `report.split_calendar_skipped`, M = `report.calendar_disagreements`).
+Only the lab ledger runs the gate, so only it can log the line; main and sleeves leave both lists empty and
+log nothing. The attributes are read with `getattr(..., None) or []` and the whole block is wrapped, so a
+stand-in report or a failing log sink never fails the cycle. Telemetry only: no gate, marker, setting or
+default changed. Tests: `tests/test_paper_corporate_actions.py::TestCalendarGateTelemetryLines`.

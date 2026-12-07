@@ -6090,6 +6090,19 @@ class PaperCorporateActionsStep(PipelineStep):
                 which, report.session_date, len(applied), len(booked), len(report.payments),
                 len(report.fetch_failed), len(report.new_attention),
             )
+        # The split calendar gate's counterpart of the dividend line below (lab ledger only:
+        # the other ledgers leave both lists empty, so they log nothing). Telemetry about a
+        # saving must never fail a cycle (CONSTRAINT #6): any error here is dropped.
+        try:
+            split_skipped = getattr(report, "split_calendar_skipped", None) or []
+            split_disagreed = getattr(report, "calendar_disagreements", None) or []
+            if split_skipped or split_disagreed:
+                telemetry.info(
+                    "Paper corporate actions, %s (%s): %d split call(s) skipped by the calendar, "
+                    "%d calendar row(s) /splits did not list.",
+                    which, report.session_date, len(split_skipped), len(split_disagreed))
+        except Exception:  # noqa: BLE001 -- CONSTRAINT #6: a log line never fails the cycle
+            logger.debug("Paper corporate actions: split calendar telemetry line skipped.", exc_info=True)
         skipped = getattr(report, "dividend_calendar_skipped", None) or []
         disagreed = getattr(report, "dividend_calendar_disagreements", None) or []
         if skipped or disagreed:
