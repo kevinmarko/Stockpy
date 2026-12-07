@@ -289,6 +289,10 @@ ALLOWED_KEYS: tuple[str, ...] = (
     "PAPER_TRADING",
     "MARKET_DATA_PROVIDER",
     "MARKET_DATA_QUOTE_TTL_SECONDS",
+    # float seconds: how old a usable FMP /quote a cycle step (CYCLE_...) or the
+    # fundamentals refresh (FUNDAMENTALS_...) may reuse (data/market_data.py)
+    "CYCLE_QUOTE_REUSE_SECONDS",
+    "FUNDAMENTALS_QUOTE_REUSE_SECONDS",
     "MARKET_DATA_BARS_TTL_SECONDS",
     "API_BAR_CACHE_TTL_SECONDS",  # int — API-side read-only bar cache (shared/api_bar_cache.py)
     # In-process, never-persisted quote-latency instrumentation

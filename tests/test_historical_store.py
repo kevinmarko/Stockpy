@@ -1882,7 +1882,19 @@ class TestReadonlyGetBarsFallsBackToLive:
         writer._upsert_bars("AAPL", _make_ohlcv(30, end=five_days_ago), source="yfinance")
 
         reader = HistoricalStore(db_path=db, readonly=True)
-        live_provider = _make_provider(_make_ohlcv(5))
+        # The top-up must be a true continuation: business days strictly
+        # after the stored last bar. A bare _make_ohlcv(5) ends at the last
+        # weekday, so on a Saturday/Sunday it starts ON five_days_ago, where
+        # its Close (100.5) disagrees with the stored one (103.4) -- the
+        # drift guard then correctly refetches the whole window and the
+        # exact call count below fails on weekends only (nightly 2026-12-06).
+        topup_dates = pd.bdate_range(
+            start=five_days_ago + pd.offsets.BDay(1), end=pd.Timestamp.now().normalize()
+        )
+        topup = _make_ohlcv(len(topup_dates), end=topup_dates[-1])
+        topup[["Open", "High", "Low", "Close"]] += 3.0  # continues upward from 103.4
+        assert topup.index.min() > five_days_ago
+        live_provider = _make_provider(topup)
         with caplog.at_level(logging.WARNING):
             result = reader.get_bars("AAPL", lookback_days=30, provider=live_provider)
 
