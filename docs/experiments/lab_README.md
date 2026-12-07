@@ -1133,3 +1133,8 @@ on one bar series, with a re-score tool) once that lands.
   `LAB_COVERAGE_COOLING_DAYS` stays 0 for every other group), and every model fit recorded in the ML
   registry as `lgbm_ranker_panel`. L9's benchmark read still freezes after every readable group,
   so on a fresh install it also waits for L2's read.
+- 2026-12-07 (operator decision for L2, recorded in
+  [l2_ml_ranker.md](l2_ml_ranker.md)'s dated note of 2026-12-07 before any L2 data was read; nothing
+  above is edited). With #1567 merged first, the open question of whether L2's book-to-market also
+  takes L8's FMP market-value share-class cross-check is answered **no**: L2 keeps its registered
+  filing-based market value, with multi-class filers left missing. No rule, arm, gate or date changes.

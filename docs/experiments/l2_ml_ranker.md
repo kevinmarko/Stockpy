@@ -415,3 +415,18 @@ result that is neither. Run 12 more months, no change, read again.
   read's overlap check (`ml/lgbm_ranker_panel_registry.py::compare_overlap`);
   a different hash for the same day under either source is still drift, kept
   beside and reported.
+- 2026-12-07, operator decision on the open question in the amendment's item 1
+  (before any L2 data was read; no rule, arm, gate or date changes; nothing
+  above is edited). #1567 (L8, with its FMP market-value share-class
+  cross-check) merged on 2026-12-03, before this PR. **The operator chose to
+  keep L2's B/M as registered:** market value from the share counts in filings
+  on L8's filing path, multi-class filers left missing (never filled), and
+  **no** FMP market-value cross-check, so no FMP market-value history becomes
+  an input to L2. Why: the method stays exactly as pre-registered, leaving a
+  multi-class name's B/M missing is already the conservative treatment, and no
+  new data source enters a study whose read has not been taken. Unchanged: the
+  B/M definition, its ranking (within the month, sign +, missing never
+  filled), the coverage floor, the start rule and every date in the amendment.
+  This PR was also rebased onto main on 2026-12-07 (main's history was
+  rewritten on 2026-12-02); the rebase changed no method
+  (`.claude/lab_l2_ml_ranker_walkthrough.md`, "Rebase onto the rewritten main").
