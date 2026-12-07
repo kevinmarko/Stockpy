@@ -73,6 +73,8 @@ written for (PR #536 review: a flat 0.1 s slice) would show up as ~0.1 s, not 0.
 The nightly runs under launchd as `ProcessType=Background` with `Nice=10`. macOS gives
 background-QoS processes large timer-coalescing leeway, and on Apple silicon runs them on the
 efficiency cores. When the same tests run alone from a terminal (normal QoS) they pass.
+(2026-12-07: the QoS effect itself is now measured on the Mac, a 0.2 s sleep overshooting ~84 ms
+under `taskpolicy -b`: `daemon_background_qos_2026_12.md`. The nightly stays Background.)
 **Not verified on the Mac.** To check it there, compare
 `taskpolicy -b python3 -c "import time;t=time.monotonic();time.sleep(0.01);print(time.monotonic()-t)"`
 with the same command without `taskpolicy -b`.
