@@ -22,7 +22,10 @@ Every FMP request the platform makes is written to the byte ledger,
 (unix seconds), `path` (endpoint), `bytes`, `symbol`, `from_date`, `to_date`,
 `caller` (`module:function`), plus `status`, `kind`, `label`, `job_id`. The
 `symbol`/`from_date`/`to_date`/`caller` columns only exist from 2026-12-01
-10:00 ET on; older rows have them NULL.
+10:00 ET on; older rows have them NULL. `elapsed_ms` (the HTTP round trip,
+send to body received, measured after the throttle wait) exists from the
+deploy after 2026-12-07; older rows, and rows a process still on older code
+writes, have it NULL.
 
 ## 1. Pick the window
 
@@ -44,7 +47,9 @@ and downloads far more than a warm one. Compare warm with warm.
 ```
 
 It prints, for the window: calls, KB and distinct symbols per endpoint
-(largest first); the callers of the five largest endpoints; and every
+(largest first); the callers of the five largest endpoints; the HTTP round
+trip per endpoint (measured rows / all rows, p50, p90, max ms; "not measured"
+when no row carries `elapsed_ms`, never 0); and every
 endpoint+symbol+date-range fetched more than once. With `--compare` it adds
 the baseline window and a before → after table.
 

@@ -448,6 +448,11 @@ _http_local = threading.local()
 # every request (and the session path is only taken for real traffic).
 _ORIGINAL_REQUESTS_GET = requests.get
 
+#: The round-trip stopwatch for the ledger's ``elapsed_ms``, bound at import: tests
+#: that replace this module's ``time`` with a fake throttle clock do not reach it,
+#: and a real measurement never runs on a fake clock.
+_perf_counter = time.perf_counter
+
 
 def _new_http_session() -> requests.Session:
     session = requests.Session()
@@ -1077,10 +1082,14 @@ def _fmp_get(path: str, params: Optional[Dict[str, Any]] = None, *, job: Any = N
         _fmp_throttle(min_interval)
         _bump(path, "calls")
         transport_error: Optional[str] = None
+        # The round trip alone (after the throttle wait), for the ledger's
+        # elapsed_ms: FMP latency vs our own queueing (2026-12-07).
+        sent = _perf_counter()
         try:
             resp = _http_get(url, query, timeout)
         except Exception as exc:
-            fmp_usage.record(path, nbytes=None, status=None, kind="transport", job=job, **attribution)
+            fmp_usage.record(path, nbytes=None, status=None, kind="transport", job=job,
+                             elapsed_ms=(_perf_counter() - sent) * 1000.0, **attribution)
             # A transport error (read timeout / DNS / connection reset) is NOT
             # retried — an immediate retry of a timeout just times out again at
             # full cost — but it DOES count toward the cooldown, because from
@@ -1101,6 +1110,7 @@ def _fmp_get(path: str, params: Optional[Dict[str, Any]] = None, *, job: Any = N
             # otherwise print the key).
             raise FMPUnavailable(transport_error, kind="transport") from None
 
+        elapsed_ms = (_perf_counter() - sent) * 1000.0
         try:
             status = int(getattr(resp, "status_code", 200))
         except (TypeError, ValueError):
@@ -1111,7 +1121,8 @@ def _fmp_get(path: str, params: Optional[Dict[str, Any]] = None, *, job: Any = N
         nbytes, content_length = fmp_usage.response_size(resp)
         is_quota = status in (200, 402, 403, 429) and _is_quota_limit_response(resp)
         fmp_usage.record(path, nbytes=nbytes, content_length=content_length, status=status,
-                         kind="http_quota" if is_quota else None, job=job, **attribution)
+                         kind="http_quota" if is_quota else None, job=job,
+                         elapsed_ms=elapsed_ms, **attribution)
 
         if status == 429 or 500 <= status < 600:
             _fmp_note_failure(threshold, cooldown)
