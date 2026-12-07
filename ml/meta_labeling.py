@@ -39,6 +39,7 @@ import numpy as np
 import pandas as pd
 
 from ml.models.base import Model, latest_dated_pickle
+from reporting.atomic_write import atomic_write_bytes
 from settings import settings
 
 logger = logging.getLogger("ML.MetaLabeling")
@@ -305,8 +306,8 @@ class MetaLabeler(Model):
         if path is None:
             stamp = datetime.now(timezone.utc).strftime("%Y%m%d")
             path = _MODELS_DIR / f"meta_{self.signal_id}_{stamp}.pkl"
-        with open(path, "wb") as f:
-            pickle.dump(self, f)
+        # Atomic: a crash mid-write must not leave a cut-off newest pickle.
+        atomic_write_bytes(path, pickle.dumps(self))
         logger.info("MetaLabeler[%s] saved to %s", self.signal_id, path)
         return path
 

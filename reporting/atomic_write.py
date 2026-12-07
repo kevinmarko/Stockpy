@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import json
 import os
+import tempfile
 import threading
 from pathlib import Path
 from typing import Any, Mapping
@@ -54,3 +55,75 @@ def atomic_write_json(path: Path, payload: Mapping[str, Any], *, indent: int = 2
     tmp = path.with_name(f"{path.name}.tmp.{os.getpid()}.{threading.get_ident()}")
     tmp.write_text(json.dumps(payload, indent=indent), encoding="utf-8")
     os.replace(tmp, path)
+
+
+# Mode a brand-new file gets. mkstemp creates its temp file 0600; a file that
+# replaces an existing one keeps that file's mode instead.
+_NEW_FILE_MODE = 0o644
+
+
+def _fsync_dir(directory: Path) -> None:
+    """Flush the directory entry so the rename itself survives a power loss.
+
+    Best effort: some platforms cannot open a directory for fsync, and the
+    write already succeeded, so a failure here is ignored.
+    """
+    try:
+        fd = os.open(str(directory), os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
+def atomic_write_bytes(path: Path, data: bytes, *, durable: bool = True) -> None:
+    """Write ``data`` to ``path`` so that a crash or power loss leaves either
+    the old file or the complete new one, never an empty or cut-off file.
+
+    How: write a temp file in the same directory, ``fsync`` it (so the bytes
+    are on disk before the name points at them), then ``os.replace`` it over
+    ``path`` (a rename is all-or-nothing) and ``fsync`` the directory.
+    Without the first ``fsync``, a power loss just after the rename can
+    leave a zero-length file even though the rename happened.
+
+    The temp file is named ``.<name>.<random>.tmp``: hidden, and ending in
+    ``.tmp``, so a loader globbing ``lgbm_*.pkl`` or reading ``*.yaml`` never
+    picks it up. It is removed on any failure, including KeyboardInterrupt.
+    A file that replaces an existing one keeps its permission bits; a new
+    file gets 0644. ``durable=False`` skips both fsyncs (crash-safe, not
+    power-loss-safe) for callers that write often and can afford it.
+
+    Raises on any I/O failure, like :func:`atomic_write_json`.
+    """
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        mode = os.stat(path).st_mode & 0o7777
+    except FileNotFoundError:
+        mode = _NEW_FILE_MODE
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            if durable:
+                os.fsync(fh.fileno())
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    if durable:
+        _fsync_dir(path.parent)
+
+
+def atomic_write_text(path: Path, text: str, *, encoding: str = "utf-8", durable: bool = True) -> None:
+    """:func:`atomic_write_bytes` for text (encoded with ``encoding``)."""
+    atomic_write_bytes(path, text.encode(encoding), durable=durable)

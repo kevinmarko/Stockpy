@@ -1131,8 +1131,8 @@ class AgenticForecastBackfiller:
                 model_path = (_MODELS_DIR / f"backfill_diag_{model_key}.pkl").resolve()
                 if not is_confined(model_path, _MODELS_DIR.resolve()):
                     raise ValueError(f"Refusing to write model artifact outside {_MODELS_DIR}: {model_path}")
-                with open(model_path, "wb") as f:
-                    pickle.dump(clf_final, f)
+                from reporting.atomic_write import atomic_write_bytes
+                atomic_write_bytes(model_path, pickle.dumps(clf_final))
 
                 logger.info("   [✓] Trained %s. Accuracy: %.4f, AUC: %.4f", model_key, accuracy, auc)
 

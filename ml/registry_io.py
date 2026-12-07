@@ -44,6 +44,7 @@ from typing import Any, Optional
 
 import yaml
 
+from reporting.atomic_write import atomic_write_text
 from yaml_comment_io import leading_comment_block as _leading_comment_block
 
 logger = logging.getLogger("ML.RegistryIO")
@@ -600,8 +601,9 @@ def _dump_registry(data: dict, path: Path) -> None:
     if existing:
         spliced = _splice_registry_text(existing, data)
         if spliced is not None:
-            with open(path, "w", encoding="utf-8") as f:
-                f.write(spliced)
+            # Atomic: a crash or power loss mid-write must leave the old
+            # registry, never an emptied one (open("w") truncates first).
+            atomic_write_text(path, spliced)
             return
         logger.warning(
             "Registry at %s could not be updated surgically; falling back to a full "
@@ -614,7 +616,4 @@ def _dump_registry(data: dict, path: Path) -> None:
     if header is None:
         header = _REGISTRY_HEADER
 
-    with open(path, "w", encoding="utf-8") as f:
-        f.write(header)
-        f.write("\n")
-        f.write(_dump_yaml(data))
+    atomic_write_text(path, header + "\n" + _dump_yaml(data))
