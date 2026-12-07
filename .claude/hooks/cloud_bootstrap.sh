@@ -22,7 +22,14 @@
 #      credential in .env.example is blank, PAPER_TRADING=true, ADVISORY_ONLY=true,
 #      ROBINHOOD_EXECUTION_MODE=off);
 #   5. append PATH and VIRTUAL_ENV exports to $CLAUDE_ENV_FILE so every later command in the
-#      session uses .venv.
+#      session uses .venv;
+#   6. install the Pilots PWA's node_modules (`npm ci --prefix webapp`) when they are missing or
+#      webapp/package.json, webapp/package-lock.json or this script changed (own stamp,
+#      webapp/node_modules/.cloud_bootstrap.sha256; `npm ci` deletes node_modules first, so a
+#      failed install leaves no stamp and the next session retries). Independent of uv. The
+#      quick local-CI gate's webapp-typecheck/test/build steps ERROR without node_modules, and
+#      worktrees symlink webapp/node_modules to this checkout's. STOCKPY_CLOUD_SKIP_WEBAPP=1
+#      skips it.
 #
 # It always exits 0: a failed install leaves no stamp (so the next session retries) and the
 # session still starts. Output goes to stderr with a [cloud-bootstrap] prefix.
@@ -41,6 +48,31 @@ log() {
 }
 
 cd "${CLAUDE_PROJECT_DIR:-}" 2>/dev/null || { log "CLAUDE_PROJECT_DIR not set or missing; skipping"; exit 0; }
+
+# Webapp dependencies (step 6). A function so it runs whether or not uv exists below.
+webapp_deps() {
+  [ "${STOCKPY_CLOUD_SKIP_WEBAPP:-0}" = "1" ] && return 0
+  [ -f webapp/package-lock.json ] || return 0
+  if ! command -v npm >/dev/null 2>&1; then
+    log "npm not found on PATH; skipping webapp node_modules"
+    return 0
+  fi
+  local wstamp="webapp/node_modules/.cloud_bootstrap.sha256" want
+  want="$(sha256sum .claude/hooks/cloud_bootstrap.sh webapp/package.json webapp/package-lock.json 2>/dev/null)"
+  if [ -d webapp/node_modules ] && [ -f "$wstamp" ] && [ "$want" = "$(cat "$wstamp")" ]; then
+    log "webapp dependencies unchanged since last install; skipping"
+    return 0
+  fi
+  log "npm ci --prefix webapp"
+  if npm ci --prefix webapp --no-audit --no-fund >&2; then
+    printf '%s\n' "$want" > "$wstamp" || rm -f "$wstamp"
+    log "webapp dependencies installed"
+  else
+    rm -f "$wstamp"
+    log "npm ci failed; no stamp written, the next session retries"
+  fi
+}
+webapp_deps
 
 if ! command -v uv >/dev/null 2>&1; then
   log "uv not found on PATH; skipping .venv setup"

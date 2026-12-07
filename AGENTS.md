@@ -115,10 +115,10 @@ Applies to whichever agent does the work — Claude Code or Antigravity — with
   `.claude/hooks/block_env_write.sh` (`PreToolUse` on `Edit|Write`) hard-denies any write to a file
   named exactly `.env`. `.claude/hooks/webapp_typecheck.sh` (`PostToolUse` on `Edit|Write`) runs
   `npm run --prefix webapp -s typecheck` after any edit under `webapp/src/**` — the mock/live API
-  parity gate. `.claude/hooks/cloud_bootstrap.sh` (`SessionStart` on `startup|resume`) builds `.venv` and a
-  `.env` from `.env.example` in Claude Code cloud sessions only (`CLAUDE_CODE_REMOTE=true`; it exits
-  at once on the Mac), reinstalling only when a dependency file changes
-  (`tests/test_cloud_bootstrap_hook.py`).
+  parity gate. `.claude/hooks/cloud_bootstrap.sh` (`SessionStart` on `startup|resume`) builds `.venv`, a
+  `.env` from `.env.example` and `webapp/node_modules` (`npm ci`; the quick gate's webapp steps need
+  it) in Claude Code cloud sessions only (`CLAUDE_CODE_REMOTE=true`; it exits at once on the Mac),
+  reinstalling each only when its dependency files change (`tests/test_cloud_bootstrap_hook.py`).
 - **Antigravity has no equivalent automatic blocking gate.** Its `Stop` hook has no "force
   continuation" semantics and its `PreToolUse`/`PostToolUse` shell hooks do not intercept the IDE's
   file-editing tools, so "don't mark a task done until tests pass" is **policy-only** there — a

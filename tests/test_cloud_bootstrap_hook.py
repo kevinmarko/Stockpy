@@ -15,6 +15,9 @@ What is pinned here:
     reinstalls, and a failed install leaves no stamp so the next session retries;
   * requirements-optional.txt is only installed with ``STOCKPY_CLOUD_INSTALL_OPTIONAL=1``;
   * an existing .env is never overwritten; the script always exits 0;
+  * the webapp's node_modules: ``npm ci --prefix webapp`` on the first cloud run, skipped while
+    webapp/package.json and package-lock.json are unchanged, rerun when they change, no stamp after
+    a failed install, independent of uv, and skipped with ``STOCKPY_CLOUD_SKIP_WEBAPP=1``;
   * ``.claude/settings.json`` wires it as a SessionStart hook on ``startup|resume`` with a timeout
     above Claude Code's 600 s default.
 """
@@ -68,7 +71,8 @@ def project(tmp_path):
 
 def _run(project, *, remote="true", extra=None):
     proj, bindir, uv_log, env_file = project
-    env = {k: v for k, v in os.environ.items() if k not in ("CLAUDE_CODE_REMOTE", "STOCKPY_CLOUD_INSTALL_OPTIONAL")}
+    env = {k: v for k, v in os.environ.items()
+           if k not in ("CLAUDE_CODE_REMOTE", "STOCKPY_CLOUD_INSTALL_OPTIONAL", "STOCKPY_CLOUD_SKIP_WEBAPP")}
     env.update(PATH=f"{bindir}:{env['PATH']}", CLAUDE_PROJECT_DIR=str(proj),
                CLAUDE_ENV_FILE=str(env_file), FAKE_UV_LOG=str(uv_log))
     if remote is not None:
@@ -170,3 +174,95 @@ def test_session_start_hook_is_wired():
     assert len(cmds) == 1
     assert cmds[0]["type"] == "command"
     assert cmds[0]["timeout"] > 600
+
+
+
+# ── webapp node_modules (step 6) ─────────────────────────────────────────────
+
+FAKE_NPM = r"""#!/bin/bash
+echo "$*" >> "$FAKE_NPM_LOG"
+if [ -n "${FAKE_NPM_FAIL:-}" ]; then
+  exit 1
+fi
+if [ "$1" = "ci" ]; then
+  rm -rf webapp/node_modules
+  mkdir -p webapp/node_modules/.bin
+fi
+exit 0
+"""
+
+
+@pytest.fixture()
+def webapp_project(project, tmp_path):
+    proj, bindir, _, _ = project
+    (proj / "webapp").mkdir()
+    (proj / "webapp" / "package.json").write_text('{"name": "webapp"}\n')
+    (proj / "webapp" / "package-lock.json").write_text('{"lockfileVersion": 3}\n')
+    npm = bindir / "npm"
+    npm.write_text(FAKE_NPM)
+    npm.chmod(npm.stat().st_mode | stat.S_IEXEC)
+    return project, tmp_path / "npm.log"
+
+
+def _run_web(webapp_project, **kw):
+    project, npm_log = webapp_project
+    extra = {"FAKE_NPM_LOG": str(npm_log), **(kw.pop("extra", None) or {})}
+    return _run(project, extra=extra, **kw)
+
+
+def _npm_calls(webapp_project):
+    log = webapp_project[1]
+    return log.read_text().splitlines() if log.exists() else []
+
+
+def _wstamp(webapp_project):
+    return webapp_project[0][0] / "webapp" / "node_modules" / ".cloud_bootstrap.sha256"
+
+
+def test_webapp_first_run_installs_and_stamps(webapp_project):
+    proc = _run_web(webapp_project)
+    assert proc.returncode == 0, proc.stderr
+    assert _npm_calls(webapp_project) == ["ci --prefix webapp --no-audit --no-fund"]
+    stamp = _wstamp(webapp_project).read_text()
+    assert "webapp/package-lock.json" in stamp and "webapp/package.json" in stamp
+
+
+def test_webapp_second_run_skips_until_lockfile_changes(webapp_project):
+    _run_web(webapp_project)
+    proc = _run_web(webapp_project)
+    assert len(_npm_calls(webapp_project)) == 1, "unchanged lockfile must not reinstall"
+    assert "webapp dependencies unchanged" in proc.stderr
+    (webapp_project[0][0] / "webapp" / "package-lock.json").write_text('{"lockfileVersion": 3, "x": 1}\n')
+    _run_web(webapp_project)
+    assert len(_npm_calls(webapp_project)) == 2
+
+
+def test_webapp_missing_node_modules_reinstalls_even_with_a_matching_stamp(webapp_project):
+    _run_web(webapp_project)
+    shutil.rmtree(webapp_project[0][0] / "webapp" / "node_modules")
+    _run_web(webapp_project)
+    assert len(_npm_calls(webapp_project)) == 2
+
+
+def test_webapp_failed_install_leaves_no_stamp_and_retries(webapp_project):
+    proc = _run_web(webapp_project, extra={"FAKE_NPM_FAIL": "1"})
+    assert proc.returncode == 0
+    assert not _wstamp(webapp_project).exists()
+    _run_web(webapp_project)
+    assert len(_npm_calls(webapp_project)) == 2 and _wstamp(webapp_project).exists()
+
+
+def test_webapp_step_runs_without_uv(webapp_project, tmp_path):
+    npm_only = tmp_path / "npm_only"
+    npm_only.mkdir()
+    shutil.copy2(webapp_project[0][1] / "npm", npm_only / "npm")
+    proc = _run_web(webapp_project, extra={"PATH": f"{npm_only}:/usr/bin:/bin"})
+    assert proc.returncode == 0
+    assert _npm_calls(webapp_project) == ["ci --prefix webapp --no-audit --no-fund"]
+    assert "uv not found" in proc.stderr
+
+
+def test_webapp_step_can_be_skipped_and_is_a_noop_outside_cloud(webapp_project):
+    _run_web(webapp_project, extra={"STOCKPY_CLOUD_SKIP_WEBAPP": "1"})
+    _run_web(webapp_project, remote=None)
+    assert _npm_calls(webapp_project) == []
