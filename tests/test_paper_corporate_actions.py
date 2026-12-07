@@ -2393,3 +2393,119 @@ class TestDividendCalendarGate:
         assert calls[0] == n and len(calls) >= 2
         assert any("did not reach the anchor" in r.getMessage() and r.levelname == "INFO"
                    for r in caplog.records)
+
+
+class _RecordingTelemetry:
+    """Stand-in for ``main_orchestrator.telemetry``: records each rendered line as (level, text)."""
+
+    def __init__(self, raise_on=None):
+        self.lines = []
+        self._raise_on = raise_on
+
+    def _rec(self, level, msg, *args):
+        text = msg % args if args else msg
+        if self._raise_on is not None and self._raise_on in text:
+            raise RuntimeError("telemetry sink down")
+        self.lines.append((level, text))
+
+    def info(self, msg, *args, **kw):
+        self._rec("info", msg, *args)
+
+    def warning(self, msg, *args, **kw):
+        self._rec("warning", msg, *args)
+
+    def error(self, msg, *args, **kw):
+        self._rec("error", msg, *args)
+
+
+class TestCalendarGateTelemetryLines:
+    """The lab split gate's savings are logged beside the dividend gate's, so a day's /splits
+    saving reads from the cycle log instead of the FMP byte ledger (2026-12-07)."""
+
+    SPLIT = "{} split call(s) skipped by the calendar, {} calendar row(s) /splits did not list."
+    DIV = "{} dividend call(s) skipped by the calendar, {} calendar row(s) /dividends did not list."
+
+    @staticmethod
+    def _report(**kw):
+        from execution.paper_corporate_actions import CorporateActionsReport
+
+        return CorporateActionsReport(ran=True, session_date="2026-12-07", **kw)
+
+    @staticmethod
+    def _log(report, which, monkeypatch, raise_on=None):
+        import pipeline.production_steps as ps
+
+        tel = _RecordingTelemetry(raise_on=raise_on)
+        monkeypatch.setattr(ps, "telemetry", tel)
+        ps.PaperCorporateActionsStep._log(report, which)
+        return [text for _lvl, text in tel.lines]
+
+    def test_split_line_has_the_right_counts_and_sits_next_to_the_dividend_line(self, monkeypatch):
+        rep = self._report(
+            split_calendar_skipped=["AAA", "BBB", "CCC"],
+            calendar_disagreements=["AAA 2026-12-04 (calendar ratio 2)"],
+            dividend_calendar_skipped=["AAA", "BBB"],
+            dividend_calendar_disagreements=[])
+        out = self._log(rep, "lab ledger", monkeypatch)
+        want_split = f"Paper corporate actions, lab ledger (2026-12-07): {self.SPLIT.format(3, 1)}"
+        want_div = f"Paper corporate actions, lab ledger (2026-12-07): {self.DIV.format(2, 0)}"
+        assert out == [want_split, want_div]          # one of each, split first, adjacent
+
+    def test_split_line_alone_when_only_the_split_gate_saved_calls(self, monkeypatch):
+        out = self._log(self._report(split_calendar_skipped=["AAA"]), "lab ledger", monkeypatch)
+        assert out == [f"Paper corporate actions, lab ledger (2026-12-07): {self.SPLIT.format(1, 0)}"]
+
+    def test_a_disagreement_with_nothing_skipped_still_logs_its_line(self, monkeypatch):
+        rep = self._report(calendar_disagreements=["AAA 2026-12-04 (calendar ratio 2)"])
+        out = self._log(rep, "lab ledger", monkeypatch)
+        assert out == [f"Paper corporate actions, lab ledger (2026-12-07): {self.SPLIT.format(0, 1)}"]
+
+    def test_no_split_line_when_the_gate_did_nothing(self, monkeypatch):
+        assert self._log(self._report(), "main ledger", monkeypatch) == []
+
+    def test_a_report_without_the_split_attributes_logs_no_split_line(self, monkeypatch):
+        """getattr with a default, as the dividend line does: an older/stand-in report never breaks it."""
+        from types import SimpleNamespace
+
+        rep = SimpleNamespace(splits=[], dividends=[], payments=[], fetch_failed={}, new_attention=[],
+                              attention=[], session_date="2026-12-07",
+                              dividend_calendar_skipped=["AAA"], dividend_calendar_disagreements=[])
+        out = self._log(rep, "lab ledger", monkeypatch)
+        assert out == [f"Paper corporate actions, lab ledger (2026-12-07): {self.DIV.format(1, 0)}"]
+
+    @pytest.mark.parametrize("bad", [5, object(), 3.5])
+    def test_an_unreadable_split_value_never_raises(self, monkeypatch, bad):
+        rep = self._report(dividend_calendar_skipped=["AAA"])
+        rep.split_calendar_skipped = bad              # len() of this raises TypeError
+        out = self._log(rep, "lab ledger", monkeypatch)
+        assert out == [f"Paper corporate actions, lab ledger (2026-12-07): {self.DIV.format(1, 0)}"]
+
+    def test_a_failing_telemetry_sink_never_raises_from_the_split_line(self, monkeypatch):
+        rep = self._report(split_calendar_skipped=["AAA"])
+        assert self._log(rep, "lab ledger", monkeypatch, raise_on="/splits did not list") == []
+
+    def test_step_logs_the_split_line_for_the_lab_ledger_only(self, monkeypatch):
+        import asyncio
+
+        import execution.paper_lab_ledger as pll
+        import execution.paper_sleeves_ledger as psl
+        import pipeline.production_steps as ps
+
+        assert pll.ensure_lab_ledger() and psl.ensure_sleeves_ledger()
+
+        def fake(store, *, may_persist, fetch_splits=None, fetch_dividends=None,
+                 split_calendar=None, memo_holds_splits=None,
+                 dividend_calendar=None, memo_holds_dividends=None):
+            if store.ledger == "lab":                 # only the lab run has a gate to report
+                return self._report(split_calendar_skipped=["AAA", "BBB"],
+                                    calendar_disagreements=["AAA 2026-12-04 (calendar ratio 2)"],
+                                    dividend_calendar_skipped=["AAA"])
+            return self._report()
+
+        tel = _RecordingTelemetry()
+        monkeypatch.setattr(ps, "telemetry", tel)
+        monkeypatch.setattr("execution.paper_corporate_actions.run_paper_corporate_actions", fake)
+        asyncio.run(ps.PaperCorporateActionsStep().run(TestPipelineStep()._ctx()))
+        splits = [t for _l, t in tel.lines if "split call(s) skipped" in t]
+        assert splits == [f"Paper corporate actions, lab ledger (2026-12-07): {self.SPLIT.format(2, 1)}"]
+        assert len([t for _l, t in tel.lines if "dividend call(s) skipped" in t]) == 1
