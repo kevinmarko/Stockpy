@@ -442,6 +442,43 @@ class TestSingleFlight:
         _wait_until_terminal(second)
         assert second.state == "succeeded"
 
+    def test_start_during_a_release_in_progress_waits_instead_of_refusing_itself(
+        self, monkeypatch, _stub_worker
+    ) -> None:
+        """Nightly 2026-12-06: the finished job's deadline thread had cleared
+        ``_xlock_holder`` but not yet unlocked its fd when a new start_login
+        ran, which then failed flock against its OWN process's fd and raised
+        "a login in another process (owner unknown)". Hold the deadline
+        thread inside its unlock (signalled by an Event, so the window is
+        open on every run) and start a login: it must wait for the release,
+        not refuse."""
+        import threading
+
+        real = robinhood_login._fcntl
+        unlocking = threading.Event()
+
+        class _SlowUnlock:
+            LOCK_EX, LOCK_NB, LOCK_UN = real.LOCK_EX, real.LOCK_NB, real.LOCK_UN
+
+            def flock(self, fd, op):
+                if op == real.LOCK_UN and threading.current_thread() is not threading.main_thread():
+                    unlocking.set()
+                    time.sleep(0.5)
+                return real.flock(fd, op)
+
+        monkeypatch.setattr(robinhood_login, "_fcntl", _SlowUnlock())
+        _set_behavior(monkeypatch, "hang_after_started")
+        first = robinhood_login.start_login("refresh")
+        _wait_until_awaiting(first)
+        robinhood_login.cancel_login(first.job_id)
+        assert unlocking.wait(5.0), "the deadline thread never released the lock"
+
+        _set_behavior(monkeypatch, "success")
+        second = robinhood_login.start_login("connect", username="u@example.com", password="pw")
+        assert second is not first
+        _wait_until_terminal(second)
+        assert second.state == "succeeded"
+
     def test_concurrent_refresh_callers_spawn_exactly_one_worker(self, monkeypatch, _stub_worker) -> None:
         import threading
 
