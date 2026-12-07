@@ -156,3 +156,63 @@ class TestAttributedTo:
             t.start()
             t.join()
         assert seen and seen[0] != "main:only"
+
+
+# ── elapsed_ms (2026-12-07): the HTTP round trip, to tell FMP latency from our
+# own throttle queueing (the two-worker quote pass investigation). ──────────────
+
+def _elapsed_rows():
+    with contextlib.closing(fmp_usage._connect(fmp_usage.ADMISSION_BUSY_TIMEOUT_SECONDS)) as c:
+        return [r[0] for r in c.execute("SELECT elapsed_ms FROM requests ORDER BY rowid")]
+
+
+@pytest.fixture
+def stopwatch(monkeypatch):
+    """``fmp_client``'s round-trip stopwatch: each read returns the next value;
+    the throttle uses ``time.monotonic`` and is unaffected."""
+    reads = iter([100.0, 100.4235, 200.0, 200.05])
+    monkeypatch.setattr(fmp_client, "_perf_counter", lambda: next(reads))
+    monkeypatch.setattr(settings, "FMP_MIN_REQUEST_INTERVAL_SECONDS", 0.0)
+
+
+class TestElapsedMs:
+    def test_a_response_row_carries_its_round_trip(self, meter, stopwatch):
+        with patch("data.fmp_client.requests.get", return_value=_ok_response()):
+            fmp_client.quote("AAPL")
+        assert _elapsed_rows() == [423.5]
+
+    def test_a_transport_error_row_carries_how_long_it_took_to_fail(self, meter, stopwatch):
+        with patch("data.fmp_client.requests.get", side_effect=OSError("down")):
+            with pytest.raises(fmp_client.FMPUnavailable):
+                fmp_client.quote("AAPL")
+        assert _elapsed_rows() == [423.5]
+
+    @pytest.mark.parametrize("bad", [None, float("nan"), float("inf"), -1.0, "x"])
+    def test_an_unmeasured_value_is_null_never_a_guess(self, meter, bad):
+        fmp_usage.record("quote", nbytes=1, status=200, elapsed_ms=bad)
+        assert _elapsed_rows() == [None]
+
+    def test_an_old_ledger_gains_a_real_column_and_old_rows_read_null(self, meter):
+        path = fmp_usage.ledger_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with contextlib.closing(sqlite3.connect(str(path))) as c:
+            c.execute("CREATE TABLE requests (ts REAL NOT NULL, pid INTEGER, label TEXT, job_id TEXT, "
+                      "path TEXT, bytes INTEGER, content_length INTEGER, status INTEGER, kind TEXT, "
+                      "symbol TEXT, from_date TEXT, to_date TEXT, caller TEXT)")
+            c.execute("INSERT INTO requests VALUES (1.0, 1, 'daemon', NULL, 'quote', 10, 10, 200, NULL, "
+                      "'AAPL', NULL, NULL, 'x:y')")
+            c.commit()
+        fmp_usage.reset_state()
+        fmp_usage.record("quote", nbytes=5, status=200, elapsed_ms=312.04)
+        assert _elapsed_rows() == [None, 312.0]
+        with contextlib.closing(fmp_usage._connect()) as c:
+            types = {r[1]: r[2] for r in c.execute("PRAGMA table_info(requests)")}
+        assert types["elapsed_ms"] == "REAL"
+
+    def test_every_added_column_appears_once_after_repeat_migrations(self, meter):
+        with contextlib.closing(fmp_usage._connect()) as c:
+            fmp_usage._migrate_requests_columns(c)
+            fmp_usage._migrate_requests_columns(c)
+            cols = [r[1] for r in c.execute("PRAGMA table_info(requests)")]
+        for col, _type in fmp_usage._ADDED_COLUMNS:
+            assert cols.count(col) == 1

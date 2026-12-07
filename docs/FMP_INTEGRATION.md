@@ -934,6 +934,16 @@ request's own parameters) and `caller` (`module:function` of the first non-plumb
 fails a request. Example: `SELECT caller, symbol, from_date, to_date, bytes FROM requests WHERE path LIKE
 'historical-price-eod/%' ORDER BY ts DESC LIMIT 50` tells a top-up from a wide pull.
 
+**Round trip (`elapsed_ms`, 2026-12-07).** Each row also carries the request's HTTP round trip in
+milliseconds (`REAL`, nullable): `_fmp_get` reads a stopwatch (`fmp_client._perf_counter`, bound at
+import) right before `_http_get` and right after it returns or raises, so the figure is send to body
+received and excludes the wait at the throttle. Transport errors carry how long they took to fail; each
+retry attempt is its own row. Anything not finite and non-negative is stored NULL, never 0; rows from
+before the column read NULL. Why: two `/quote` requests in flight (#1665) saved ~9 s per pricing pass
+instead of ~16 s, and the response timestamps alone could not tell FMP latency from local queueing
+(`.claude/fmp_ledger_elapsed_ms_walkthrough.md`). `cycle_usage.py` (the `fmp-usage-measure` skill) prints
+p50/p90/max per endpoint.
+
 Findings that were checked and needed no change: `evaluate_portfolio` gets the cycle's store-backed bars
 dict in the daemon (and one stored frame in the retrospective composer), so its `fetch_technical_raw`
 branch is not taken; `scripts/backfill_edgar_fundamentals.py` reads a write-mode store, which tops up only

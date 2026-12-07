@@ -241,7 +241,7 @@ _SCHEMA = """
 CREATE TABLE IF NOT EXISTS requests (
     ts REAL NOT NULL, pid INTEGER, label TEXT, job_id TEXT, path TEXT,
     bytes INTEGER, content_length INTEGER, status INTEGER, kind TEXT,
-    symbol TEXT, from_date TEXT, to_date TEXT, caller TEXT
+    symbol TEXT, from_date TEXT, to_date TEXT, caller TEXT, elapsed_ms REAL
 );
 CREATE INDEX IF NOT EXISTS ix_requests_ts ON requests(ts);
 CREATE INDEX IF NOT EXISTS ix_requests_label_ts ON requests(label, ts);
@@ -289,10 +289,18 @@ def _connect(busy_timeout: float = LEDGER_BUSY_TIMEOUT_SECONDS) -> sqlite3.Conne
 #: so a one-bar top-up and a wide history pull can be told apart. Nullable;
 #: rows written before the migration read NULL.
 _ATTRIBUTION_COLUMNS: Tuple[str, ...] = ("symbol", "from_date", "to_date", "caller")
+#: Every column added after the first schema, with its SQLite type, in the order
+#: the migration adds them. ``elapsed_ms`` (2026-12-07): the request's HTTP round
+#: trip in milliseconds (send to body received, after the throttle wait), so FMP
+#: latency can be told apart from our own throttle queueing. NULL when unmeasured
+#: (rows written before it, or by a process still on older code).
+_ADDED_COLUMNS: Tuple[Tuple[str, str], ...] = (
+    tuple((col, "TEXT") for col in _ATTRIBUTION_COLUMNS) + (("elapsed_ms", "REAL"),)
+)
 
 
 def _migrate_requests_columns(conn: sqlite3.Connection) -> None:
-    """Add any missing attribution column to an existing ``requests`` table.
+    """Add any missing column (:data:`_ADDED_COLUMNS`) to an existing ``requests`` table.
 
     ``ALTER TABLE ... ADD COLUMN`` of a nullable column with no default is a
     schema-only change in SQLite (no table rewrite), so it is safe on the live
@@ -300,11 +308,11 @@ def _migrate_requests_columns(conn: sqlite3.Connection) -> None:
     column name") is fine; any other error propagates to ``_connect`` (that row
     is dropped and logged, and the next connection retries the migration)."""
     have = {str(r[1]) for r in conn.execute("PRAGMA table_info(requests)").fetchall()}
-    for col in _ATTRIBUTION_COLUMNS:
+    for col, sql_type in _ADDED_COLUMNS:
         if col in have:
             continue
         try:
-            conn.execute(f"ALTER TABLE requests ADD COLUMN {col} TEXT")  # nosec B608 - constant names
+            conn.execute(f"ALTER TABLE requests ADD COLUMN {col} {sql_type}")  # nosec B608 - constant names
         except sqlite3.OperationalError as exc:
             if "duplicate column" not in str(exc).lower():
                 raise
@@ -395,6 +403,18 @@ def _log_rate_limited(key: str, level: int, msg: str, *args: Any, every: float =
     logger.log(level, msg, *args)
 
 
+def _elapsed_ms(value: Any) -> Optional[float]:
+    """``value`` rounded to 0.1 ms when it is a finite, non-negative number;
+    otherwise None (unmeasured stays NULL). Never raises."""
+    try:
+        f = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(f) or f < 0:
+        return None
+    return round(f, 1)
+
+
 def _short(value: Any, limit: int) -> Optional[str]:
     """A bounded text value for an attribution column (None when blank)."""
     if value is None:
@@ -406,7 +426,7 @@ def _short(value: Any, limit: int) -> Optional[str]:
 def record(path: str, *, nbytes: Optional[int], content_length: Optional[int] = None,
            status: Optional[int] = None, kind: Optional[str] = None, job: Optional["Job"] = None,
            symbol: Optional[str] = None, from_date: Optional[str] = None, to_date: Optional[str] = None,
-           caller: Optional[str] = None) -> None:
+           caller: Optional[str] = None, elapsed_ms: Optional[float] = None) -> None:
     """Write one ledger row for one FMP response (or transport error). Never
     raises; a row that cannot be written within the busy timeout is dropped and
     logged (rate-limited). A job's in-process byte count is updated first, so a
@@ -415,7 +435,8 @@ def record(path: str, *, nbytes: Optional[int], content_length: Optional[int] = 
     ``symbol`` / ``from_date`` / ``to_date`` are the request's own parameters
     and ``caller`` the code site that asked (:func:`caller_label`); all are
     optional and nullable (FMP PR 4: a top-up and a wide pull are told apart by
-    their window)."""
+    their window). ``elapsed_ms`` is the HTTP round trip; anything not finite and
+    non-negative is stored as NULL, never a guess (CONSTRAINT #4)."""
     if job is not None:
         job._add(nbytes)
     if not meter_enabled():
@@ -424,10 +445,11 @@ def record(path: str, *, nbytes: Optional[int], content_length: Optional[int] = 
         with contextlib.closing(_connect()) as conn:
             conn.execute(
                 "INSERT INTO requests(ts, pid, label, job_id, path, bytes, content_length, status, kind, "
-                "symbol, from_date, to_date, caller) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "symbol, from_date, to_date, caller, elapsed_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (_clock(), os.getpid(), process_label(), job.job_id if (job is not None and job.metered) else None,
                  str(path), nbytes, content_length, status, kind,
-                 _short(symbol, 64), _short(from_date, 32), _short(to_date, 32), _short(caller, 200)),
+                 _short(symbol, 64), _short(from_date, 32), _short(to_date, 32), _short(caller, 200),
+                 _elapsed_ms(elapsed_ms)),
             )
     except Exception as exc:  # noqa: BLE001 -- the ledger must never block or break a fetch
         _log_rate_limited("log:record_failed", logging.WARNING,
