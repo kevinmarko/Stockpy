@@ -296,7 +296,15 @@ def _acquire_cross_process_lock() -> Optional[int]:
 def _release_cross_process_lock(job: Optional[LoginJobState]) -> None:
     """Release ``job``'s cross-process lock, if it still holds one.
     Idempotent, never raises. Removes the sidecar (only if it is still
-    ours) BEFORE unlocking, so it can never delete the next holder's."""
+    ours) BEFORE unlocking, so it can never delete the next holder's.
+
+    The whole release runs under ``_xlock_mutex``, the mutex
+    :func:`start_login` takes around its ``flock`` attempt. Clearing
+    ``_xlock_holder`` and unlocking the fd are therefore one step for this
+    process: a ``start_login`` can no longer see "no holder" while the fd is
+    still locked and refuse itself as "a login in another process (owner
+    unknown)" (nightly 2026-12-06). Everything inside is a short local file
+    operation, and nothing here takes another lock."""
     global _xlock_holder
     if job is None:
         return
@@ -305,22 +313,22 @@ def _release_cross_process_lock(job: Optional[LoginJobState]) -> None:
         job._xlock_fd = None
         if _xlock_holder is job:
             _xlock_holder = None
-    if fd is None:
-        return
-    try:
-        if read_lock_owner().get("job_id") == job.job_id:
-            (_lock_dir() / OWNER_FILENAME).unlink()
-    except OSError:
-        pass
-    try:
-        if _fcntl is not None:
-            _fcntl.flock(fd, _fcntl.LOCK_UN)
-    except OSError as exc:  # closing the fd releases it anyway
-        logger.debug("robinhood_login: flock unlock failed: %s", exc)
-    try:
-        os.close(fd)
-    except OSError:
-        pass
+        if fd is None:
+            return
+        try:
+            if read_lock_owner().get("job_id") == job.job_id:
+                (_lock_dir() / OWNER_FILENAME).unlink()
+        except OSError:
+            pass
+        try:
+            if _fcntl is not None:
+                _fcntl.flock(fd, _fcntl.LOCK_UN)
+        except OSError as exc:  # closing the fd releases it anyway
+            logger.debug("robinhood_login: flock unlock failed: %s", exc)
+        try:
+            os.close(fd)
+        except OSError:
+            pass
 
 
 def _running_job() -> Optional[LoginJobState]:
@@ -481,7 +489,11 @@ def start_login(mode: LoginMode, *, username: str = "", password: str = "") -> L
             if holder_terminal:
                 _release_cross_process_lock(holder)
         try:
-            xlock_fd = _acquire_cross_process_lock()
+            # Under _xlock_mutex so a release still in progress on another
+            # thread (the previous job's deadline thread) finishes unlocking
+            # first; see _release_cross_process_lock.
+            with _xlock_mutex:
+                xlock_fd = _acquire_cross_process_lock()
         except _CrossProcessLockHeld as held:
             logger.info(
                 "robinhood_login: a login is running in another process (%s); "
