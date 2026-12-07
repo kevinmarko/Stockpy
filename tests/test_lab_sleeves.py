@@ -914,3 +914,101 @@ def test_a_broker_without_the_combined_read_still_works(lab):
     b.get_account_and_positions = None
     rep = run(lab)
     assert rep.ran and len(b.orders) == 6
+
+
+# ---------------------------------------------------------------------------
+# One INFO summary line per run, with phase timings (2026-12-07: the step logged nothing of its
+# own, so a 6.4-minute wait before the first lab fill could not be attributed from the log)
+# ---------------------------------------------------------------------------
+
+def _phase_clock(lab, mark=5.0, quote=2.0, order=1.0):
+    """A fake clock that advances ``mark`` s for the book's mark, ``quote`` s per prelude quote
+    and ``order`` s per submitted order."""
+    clk = {"t": 0.0}
+    b = lab["broker"]
+    orig_both, orig_quote, orig_submit = b.get_account_and_positions, b.get_live_quote_price, b.submit_order
+
+    async def both():
+        clk["t"] += mark
+        return await orig_both()
+
+    async def one_quote(sym):
+        clk["t"] += quote
+        return await orig_quote(sym)
+
+    async def submit(intent):
+        clk["t"] += order
+        return await orig_submit(intent)
+
+    b.get_account_and_positions, b.get_live_quote_price, b.submit_order = both, one_quote, submit
+    return clk
+
+
+def _summaries(caplog):
+    return [r.getMessage() for r in caplog.records
+            if r.name == ls_mod.logger.name and r.levelname == "INFO" and r.getMessage().startswith("lab sleeves:")]
+
+
+def test_a_run_with_work_logs_one_summary_with_counts_and_phase_timings(lab, caplog):
+    clk = _phase_clock(lab)
+    with caplog.at_level("INFO", logger=ls_mod.logger.name):
+        rep = run(lab, clock=lambda: clk["t"], deadline_s=10_000.0)
+    assert rep.ran and len(lab["broker"].orders) == 6           # LOSERS 2 + EW 4
+    t = rep.timings
+    assert t["mark_s"] == pytest.approx(5.0) and t["positions_marked"] == 0
+    assert t["quotes_s"] == pytest.approx(8.0) and (t["quotes_fetched"], t["quotes_needed"]) == (4, 4)
+    assert t["orders_s"] == pytest.approx(6.0) and t["step_s"] == pytest.approx(19.0)
+    lines = _summaries(caplog)
+    assert len(lines) == 1, lines
+    line = lines[0]
+    assert "2 sleeves, 2 with work, 6 orders submitted (filled 6), 0 deferred" in line
+    assert "mark 5.0 s (0 positions)" in line and "quotes 8.0 s (4 of 4)" in line
+    assert "orders 6.0 s; step 19.0 s (session 2027-01-04)" in line
+    # The timings reach the status file the operator reads (report.to_dict()).
+    status = json.loads((ls_mod.sleeves_dir(lab["out"]) / ls_mod.STATUS_FILE).read_text())
+    assert status["timings"]["quotes_fetched"] == 4
+
+
+def test_summary_counts_rejects_and_skips_separately(lab, caplog):
+    lab["broker"].reject = {"BBB"}
+    with caplog.at_level("INFO", logger=ls_mod.logger.name):
+        run(lab)
+    line = _summaries(caplog)[0]
+    assert "6 orders submitted (filled 4, rejected 2)" in line
+
+
+def test_a_prelude_cut_run_still_logs_the_summary_with_its_deferrals(lab, caplog):
+    clk = {"t": 0.0}
+    _tick_quotes(lab, clk, 100.0)
+    with caplog.at_level("INFO", logger=ls_mod.logger.name):
+        rep = run(lab, clock=lambda: clk["t"], deadline_s=150.0)
+    line = _summaries(caplog)[0]
+    # EW was never planned (no "orders" row), LOSERS was planned and both its orders deferred.
+    assert "2 sleeves, 1 with work, 0 orders submitted (deferred 2), 2 deferred" in line
+    assert "(2 of 4)" in line and rep.timings["quotes_fetched"] == 2
+
+
+def test_a_run_with_no_work_logs_one_short_line_and_no_timings(lab, caplog):
+    run(lab)
+    run(lab)  # both sleeves done for the fill day
+    caplog.clear()
+    with caplog.at_level("INFO", logger=ls_mod.logger.name):
+        rep = run(lab)
+    assert rep.timings == {}
+    assert _summaries(caplog) == [
+        "lab sleeves: 2 sleeves, none with work this cycle (session 2027-01-04): nothing marked or quoted"]
+
+
+def test_a_gated_run_logs_no_summary(lab, caplog, monkeypatch):
+    monkeypatch.setattr(settings, "LAB_SLEEVES_ENABLED", False, raising=False)
+    with caplog.at_level("INFO", logger=ls_mod.logger.name):
+        run(lab)
+    assert _summaries(caplog) == []
+
+
+def test_summary_line_never_invents_a_missing_timing():
+    rep = ls_mod.LabSleeveReport(True, None, "2027-01-04T15:30:00+00:00", session_date="2027-01-04")
+    rep.timings = {"mark_s": float("nan")}
+    line = ls_mod.summary_line(rep)
+    assert "mark n/a (n/a positions)" in line and "quotes n/a (n/a of n/a)" in line
+    assert "0 orders submitted (none)" in line

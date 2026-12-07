@@ -89,3 +89,30 @@ store's weekly audit and refetch already guard the adjustment epoch. A store ans
 Tests: `tests/test_paper_liquidity_eod_store.py`, `tests/test_fmp_client_eod_gap_logging.py`, `tests/test_lab_sleeves.py` (prelude deadline).
 
 2026-12-03: the non-fill-day cost was the lab book's mark, not the quote prelude: every cycle marked all ~430 open lab positions (169-210 s) before any sleeve was checked for work. Fixed by marking only when a sleeve has work, and then once ([`lab_sleeves_mark_only_with_work_2026_12.md`](lab_sleeves_mark_only_with_work_2026_12.md)).
+
+## 2026-12-07: first L5/L7 fill day, measured, and a summary line for the step
+
+**What was seen (live Mac, daemon on `1c539cbc9`).** The 09:51 ET cycle's `LabSleeveStep` ran 10:21:42 to 10:38:33
+(1011.4 s), with no log line of its own until the runner's "finished in". The start-of-day equity line came at
+10:28:04 and the first lab fill at 10:28:05 (6.4 minutes after the step began); then 632 fills ran to 10:38:33
+(L5 losers 50, L7 all_reporters 479, L7 top_surprise 103; all `filled`, all `cap_basis` `adv_participation`, 0 deferred
+per `lab_sleeves_status.json`). 632 orders in 628 s is the 60/min pacer, as root cause 3 above says.
+
+**The 6.4-minute gap, from the code (not yet from a timing):** with work, the step first marks the whole lab book at live
+quotes (about 1,100 open positions from the 12-01 fills; the 2026-12-03 fix made this once per cycle with work, not zero),
+then runs the serial quote prelude for every target and held name of the sleeves with work (about 630 here, since L5 and L7
+held nothing). At roughly 0.3 s per quote, that is about 190 s plus about 190 s. The new summary line (below) times each
+phase, so the next fill day replaces this estimate with a measurement.
+
+**The 2027-01-04 estimate above under-counted L7.** The table assumed "a few" L7 orders; its first fill was 582
+(all_reporters holds every recent reporter, about $10 a name). L7's later fills depend on how many names report in each
+window, so the 01-04 count is still unknown; re-run `scripts/lab_sleeves.py --preview` on the Mac before that day.
+
+**Fix (observability only, `execution/lab_sleeves.py`).** A run with work now logs one INFO line in the rule-arm/module
+sleeves' shape plus phase timings, e.g.
+`lab sleeves: 12 sleeves, 3 with work, 632 orders submitted (filled 632), 0 deferred; mark 190.2 s (1100 positions),
+quotes 191.0 s (632 of 632), orders 629.5 s; step 1011.4 s (session 2026-12-07)` (illustrative numbers). A run where every
+sleeve is skipped logs `lab sleeves: N sleeves, none with work this cycle (session ...): nothing marked or quoted`. The same
+figures go into `LabSleeveReport.timings` and so into `lab_sleeves_status.json`. A missing or non-finite timing prints
+`n/a`, never 0. No order, plan, quote or fill rule changed. Tests: `tests/test_lab_sleeves.py` (the six
+`summary`/`timings` tests at the end).
