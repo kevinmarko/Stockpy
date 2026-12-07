@@ -47,3 +47,22 @@ def test_an_endpoint_with_only_null_rows_reads_unmeasured(cu):
     con = _ledger(True)
     con.execute("INSERT INTO requests VALUES (1.0, 'profile', 400, 'A', 'c', NULL)")
     assert cu._latency(con, 0, 100, ["profile"])["profile"][1:] == (0, None, None, None)
+
+
+def test_br26_002_round_trip_section_lists_every_endpoint_not_a_top_8(cu, monkeypatch, tmp_path, capsys):
+    """Batch review 26 br002: /quote moves few bytes, so a top-8-by-bytes cut dropped the
+    one endpoint the round-trip section exists for, silently."""
+    db = tmp_path / "ledger.db"
+    con = sqlite3.connect(str(db))
+    con.execute("CREATE TABLE requests (ts REAL, path TEXT, bytes INTEGER, symbol TEXT, caller TEXT, "
+                "from_date TEXT, to_date TEXT, elapsed_ms REAL)")
+    con.commit()
+    con.close()
+    by_bytes = [f"big-{i}" for i in range(10)] + ["quote"]           # quote is the smallest
+    monkeypatch.setattr(cu, "LEDGER", db)
+    monkeypatch.setattr(cu, "_print_window", lambda *a, **k: {p: None for p in by_bytes})
+    asked = []
+    monkeypatch.setattr(cu, "_latency", lambda con, lo, hi, paths: asked.extend(paths) or {})
+    monkeypatch.setattr("sys.argv", ["cycle_usage.py", "--start", "2026-12-07 10:00", "--end", "2026-12-07 11:00"])
+    cu.main()
+    assert asked == by_bytes

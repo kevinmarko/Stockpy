@@ -214,3 +214,43 @@ class TestAtomicWriteBytes:
         new = tmp_path / "new.yaml"
         atomic_write_text(new, "c")
         assert stat.S_IMODE(new.stat().st_mode) == 0o644
+
+
+class TestOrphanedTempSweep:
+    """Batch review 26 br004: a power cut skips the in-process cleanup, so the next write
+    of the same file removes that file's temps older than _STALE_TEMP_SECONDS."""
+
+    def _age(self, p, seconds):
+        import time
+        t = time.time() - seconds
+        os.utime(p, (t, t))
+
+    def test_old_orphans_of_the_same_file_are_removed_fresh_and_foreign_kept(self, tmp_path):
+        target = tmp_path / "registry.yaml"
+        orphan = tmp_path / ".registry.yaml.abc123.tmp"
+        live = tmp_path / ".registry.yaml.def456.tmp"         # another writer, right now
+        foreign = tmp_path / ".other.yaml.ghi789.tmp"          # a different target
+        for p in (orphan, live, foreign):
+            p.write_text("partial")
+        self._age(orphan, aw._STALE_TEMP_SECONDS + 60)
+        self._age(foreign, aw._STALE_TEMP_SECONDS + 60)
+        atomic_write_text(target, "new")
+        assert target.read_text() == "new"
+        assert not orphan.exists()
+        assert live.exists() and foreign.exists()
+
+    def test_a_glob_special_name_is_matched_literally(self, tmp_path):
+        target = tmp_path / "m[1].pkl"
+        orphan = tmp_path / ".m[1].pkl.x.tmp"
+        orphan.write_text("partial")
+        self._age(orphan, aw._STALE_TEMP_SECONDS + 60)
+        atomic_write_bytes(target, b"x")
+        assert not orphan.exists()
+
+
+def test_gitignore_keeps_orphaned_ml_temps_out_of_commits():
+    import subprocess
+    repo = Path(__file__).resolve().parents[1]
+    out = subprocess.run(["git", "-C", str(repo), "check-ignore", "-q", "ml/.registry.yaml.abc.tmp"],
+                         capture_output=True, timeout=30)
+    assert out.returncode == 0

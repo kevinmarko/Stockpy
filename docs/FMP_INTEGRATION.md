@@ -938,7 +938,9 @@ fails a request. Example: `SELECT caller, symbol, from_date, to_date, bytes FROM
 milliseconds (`REAL`, nullable): `_fmp_get` reads a stopwatch (`fmp_client._perf_counter`, bound at
 import) right before `_http_get` and right after it returns or raises, so the figure is send to body
 received and excludes the wait at the throttle. Transport errors carry how long they took to fail; each
-retry attempt is its own row. Anything not finite and non-negative is stored NULL, never 0; rows from
+retry attempt is its own row. When `_http_get` replays a request once because a pooled keep-alive
+connection had been closed by the server, the row times the replay only (`_http_local.replay_sent`),
+not the dead connection's failure and new handshake (batch review 26 br003). Anything not finite and non-negative is stored NULL, never 0; rows from
 before the column read NULL. Why: two `/quote` requests in flight (#1665) saved ~9 s per pricing pass
 instead of ~16 s, and the response timestamps alone could not tell FMP latency from local queueing
 (`.claude/fmp_ledger_elapsed_ms_walkthrough.md`). `cycle_usage.py` (the `fmp-usage-measure` skill) prints

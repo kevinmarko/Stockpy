@@ -115,4 +115,6 @@ quotes 191.0 s (632 of 632), orders 629.5 s; step 1011.4 s (session 2026-12-07)`
 sleeve is skipped logs `lab sleeves: N sleeves, none with work this cycle (session ...): nothing marked or quoted`. The same
 figures go into `LabSleeveReport.timings` and so into `lab_sleeves_status.json`. A missing or non-finite timing prints
 `n/a`, never 0. No order, plan, quote or fill rule changed. Tests: `tests/test_lab_sleeves.py` (the six
-`summary`/`timings` tests at the end).
+`summary`/`timings` tests at the end). Batch review 26 (same day) added `ledger reads X s` after
+the mark (the lab-DB closed-trade and income reads, no longer counted in `mark_s`, br007) and `, M not sent (...)` after
+the submitted count when a kill-switch refusal or a pre-broker exception stopped an order (br006).

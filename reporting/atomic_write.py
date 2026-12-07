@@ -28,10 +28,12 @@ future PR can fold more of them in once each is individually reviewed.
 """
 from __future__ import annotations
 
+import glob
 import json
 import os
 import tempfile
 import threading
+import time
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -55,6 +57,24 @@ def atomic_write_json(path: Path, payload: Mapping[str, Any], *, indent: int = 2
     tmp = path.with_name(f"{path.name}.tmp.{os.getpid()}.{threading.get_ident()}")
     tmp.write_text(json.dumps(payload, indent=indent), encoding="utf-8")
     os.replace(tmp, path)
+
+
+# A temp file of the same target older than this is an orphan of a process that died
+# mid-write (power cut, SIGKILL): the in-process cleanup below never ran for it. Writes
+# take milliseconds to seconds, so 10 minutes never touches a live writer's temp.
+_STALE_TEMP_SECONDS = 600.0
+
+
+def _sweep_stale_temps(path: Path) -> None:
+    """Remove orphaned ``.<name>.<random>.tmp`` files of ``path`` (batch review 26
+    br004). Best effort: a file that vanished or cannot be removed is left alone."""
+    now = time.time()
+    for old in path.parent.glob(f".{glob.escape(path.name)}.*.tmp"):
+        try:
+            if now - old.stat().st_mtime > _STALE_TEMP_SECONDS:
+                old.unlink()
+        except OSError:
+            pass
 
 
 # Mode a brand-new file gets. mkstemp creates its temp file 0600; a file that
@@ -92,7 +112,10 @@ def atomic_write_bytes(path: Path, data: bytes, *, durable: bool = True) -> None
 
     The temp file is named ``.<name>.<random>.tmp``: hidden, and ending in
     ``.tmp``, so a loader globbing ``lgbm_*.pkl`` or reading ``*.yaml`` never
-    picks it up. It is removed on any failure, including KeyboardInterrupt.
+    picks it up. It is removed on any in-process failure, including
+    KeyboardInterrupt. A power cut or SIGKILL cannot run that cleanup, so the
+    next write of the same file removes that file's temps older than
+    ``_STALE_TEMP_SECONDS`` first.
     A file that replaces an existing one keeps its permission bits; a new
     file gets 0644. ``durable=False`` skips both fsyncs (crash-safe, not
     power-loss-safe) for callers that write often and can afford it.
@@ -101,6 +124,7 @@ def atomic_write_bytes(path: Path, data: bytes, *, durable: bool = True) -> None
     """
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
+    _sweep_stale_temps(path)
     try:
         mode = os.stat(path).st_mode & 0o7777
     except FileNotFoundError:
