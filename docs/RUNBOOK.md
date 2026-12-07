@@ -95,6 +95,9 @@ loop and APIs keep running with no Terminal window open.
    launchctl unload ~/Library/LaunchAgents/com.investyo.stack.plist
    launchctl load   ~/Library/LaunchAgents/com.investyo.stack.plist
    ```
+   The same reload (not a `kickstart -k`) is how a change to the plist itself, such as its
+   `ProcessType` (`Standard` since 2026-12-07: `docs/known_issues/daemon_background_qos_2026_12.md`),
+   takes effect: launchd reads the plist only when the job is loaded.
    **This same restart is required any time you add or change `STATE_API_TOKEN`,
    `FOLLOW_API_TOKEN`, or `ORCHESTRATOR_DAEMON_TOKEN` in `.env`** — every one of these is
    read once at process startup (`pydantic-settings`, no live reload), so an already-running

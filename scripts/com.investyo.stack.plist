@@ -40,6 +40,17 @@
   otherwise launchd SIGKILLs the whole process group before the wrapper's
   own poll loop can complete, silently re-introducing the exact problem this
   fix removes.
+
+  PROCESS TYPE (2026-12-07): Standard, not Background. Background QoS put the
+  daemon on the efficiency cores with heavy timer coalescing: measured on the
+  Mac with `taskpolicy -b`, a sleep(0.2) overshot by ~84 ms (vs ~4 ms) and a
+  CPU loop ran 2.6x slower, which stretched every FMP throttle wait and every
+  fit in the cycle. The daemon is the one job someone waits on, so it runs at
+  normal QoS; the nightly and batch jobs (nightly CI, lab scheduler, retrain,
+  EDGAR, rule evidence, agentic timers) stay Background on purpose
+  (docs/known_issues/daemon_background_qos_2026_12.md;
+  tests/test_launchd_plist_process_types.py). launchd reads this key only when
+  the job is loaded: re-run scripts/install_stack_service.command to apply it.
 -->
 <plist version="1.0">
 <dict>
@@ -82,6 +93,6 @@
     <string>/Users/kevinlee/Desktop/Stockpy/output/stack_service.err</string>
 
     <key>ProcessType</key>
-    <string>Background</string>
+    <string>Standard</string>
 </dict>
 </plist>
