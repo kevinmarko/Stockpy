@@ -365,3 +365,75 @@ def test_br006_ratios_stamp_carries_the_quote_fetch_time():
     stamped = md._stamp_quote_price([{"priceToEarningsRatioTTM": 20.0}],
                                     [{"price": 100.0}], 1_234.5)
     assert stamped[0][md._QUOTE_AT_STAMP] == 1_234.5
+
+
+# ── batch review 25 ───────────────────────────────────────────────────────────
+# br002: a FRESH ratios-ttm fetch is stamped with the price it is rescaled from on
+# every later cache hit, so the stamp must be a quote no older than
+# MARKET_DATA_QUOTE_TTL_SECONDS, not the up-to-65-min-old fundamentals quote.
+# br003: these drive the real get_fundamentals wiring, so reverting br006 (the
+# stamp time is the quote's arrival) fails here; the helper test above cannot.
+
+def _fundamentals_provider(monkeypatch):
+    from settings import settings
+
+    monkeypatch.setattr(settings, "MARKET_DATA_QUOTE_TTL_SECONDS", 30, raising=False)
+    monkeypatch.setattr(settings, "FUNDAMENTALS_QUOTE_REUSE_SECONDS", 3900, raising=False)
+    fmp = FMPProvider(api_key="test-key-abc123")
+    stamped = []
+
+    def _static(symbol, endpoint, fetch_fn, **_kw):
+        if endpoint != "ratios_ttm":
+            return None, False
+        payload = fetch_fn(symbol)
+        stamped.append(payload)
+        return payload, False
+
+    monkeypatch.setattr(fmp, "_static_payload", _static)
+    monkeypatch.setattr(fmp, "_compute_beta", lambda symbol: math.nan)
+    monkeypatch.setattr("data.fmp_client.ratios_ttm", lambda s: [{"priceToEarningsRatioTTM": 20.0}])
+    return fmp, stamped
+
+
+def test_br25_002_fresh_ratios_are_not_stamped_with_an_hour_old_quote(monkeypatch, counted_quote, clock):
+    fmp, stamped = _fundamentals_provider(monkeypatch)
+    t0 = clock["t"]
+    fmp._quote_payload("AAPL")                      # last cycle's marking quote, price 101
+    clock["t"] += 3600                              # this cycle's fundamentals refresh
+    fmp.get_fundamentals("AAPL")
+    assert counted_quote == ["AAPL", "AAPL"]        # one fresh quote, for the stamp only
+    row = stamped[-1][0]
+    assert row[md._QUOTE_PRICE_STAMP] == 102.0
+    assert row[md._QUOTE_AT_STAMP] == t0 + 3600
+
+
+def test_br25_003_fresh_ratios_stamp_carries_a_recent_quotes_arrival_time(monkeypatch, counted_quote, clock):
+    fmp, stamped = _fundamentals_provider(monkeypatch)
+    t0 = clock["t"]
+    fmp._quote_payload("AAPL")
+    clock["t"] += 10                                # within the 30 s quote TTL
+    fmp.get_fundamentals("AAPL")
+    assert counted_quote == ["AAPL"]                # reused, no extra request
+    row = stamped[-1][0]
+    assert row[md._QUOTE_PRICE_STAMP] == 101.0
+    assert row[md._QUOTE_AT_STAMP] == t0            # its arrival, not "now" (br006)
+
+
+def test_br25_002_failed_fresh_quote_leaves_ratios_unstamped(monkeypatch, clock):
+    from data.fmp_client import FMPUnavailable
+
+    fmp, stamped = _fundamentals_provider(monkeypatch)
+    answers = [_payload("AAPL", 101.0)]
+
+    def _quote(symbol):
+        if answers:
+            return answers.pop()
+        raise FMPUnavailable("down")
+
+    monkeypatch.setattr("data.fmp_client.quote", _quote)
+    fmp._quote_payload("AAPL")
+    clock["t"] += 3600
+    fmp.get_fundamentals("AAPL")
+    row = stamped[-1][0]
+    assert md._QUOTE_PRICE_STAMP not in row         # not cached rather than mis-stamped
+    assert md._QUOTE_AT_STAMP not in row

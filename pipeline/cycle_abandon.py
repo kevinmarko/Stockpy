@@ -30,8 +30,13 @@ The sizing cycle cache is told too: marking a cycle abandoned calls
 imported, so this module stays a stdlib-only leaf), because a leftover thread
 stuck inside a ``sizing_cycle_cache()`` scope would otherwise keep serving the
 abandoned cycle's closed-trades frame and Kelly memo to callers outside any cycle
-(batch review 24 br002). :func:`close_cycle` does not: at a normal end no scope is
-open, and a cancelled cycle is a disclosed gap (see the known-issues doc).
+(batch review 24 br002). :func:`close_cycle` does the same (batch review 25 br001):
+at a normal end no scope is open and it is a no-op, but a cycle that ends by
+cancellation (shutdown, an interrupt) never makes the timeout announcement, and its
+step thread stays inside its scope. Since batch review 24 br007 a closing scope hands
+the caches to any scope still open on any thread, so that leftover would inherit them
+when the next cycle's scope closed. Any scope still open when the runner has returned
+belongs to a leftover: dropping it can only make the cache read the store again.
 
 Disclosed limit: check-then-write is not atomic. A thread that passed the check
 just before the cycle was marked can still land ONE in-flight write (one
@@ -126,6 +131,9 @@ def close_cycle(ctx: Any, reason: str = "cycle finished") -> None:
     ctx.context_extras.setdefault(ABANDON_REASON_KEY, reason)
     event.set()
     logger.debug("Cycle closed (%s); no further writes from it.", reason)
+    # A cancelled cycle leaves its step thread inside its sizing scope without the
+    # timeout announcement; drop it so it can never inherit the caches (br25 br001).
+    _release_sizing_cache_scopes()
 
 
 def is_cycle_abandoned(ctx: Any) -> bool:

@@ -321,8 +321,9 @@ _CYCLE_OPEN: Dict[int, int] = {}   # scope token -> thread ident that opened it
 # Which open scope is live and which is a leak cannot be told from order or
 # thread (an older scope on another thread looks the same either way), so the
 # runner says so: ``abandon_open_scopes()`` (called by
-# ``pipeline/cycle_abandon.py::mark_cycle_abandoned`` when a step times out)
-# drops every scope still open from the cache's books at once. A dropped scope
+# ``pipeline/cycle_abandon.py::mark_cycle_abandoned`` when a step times out, and
+# by ``close_cycle`` when a cycle ends any other way, e.g. cancelled: batch review
+# 25 br001) drops every scope still open from the cache's books at once. A dropped scope
 # can neither own nor inherit, so the abandoned cycle's data is not served after
 # it (review 23 br001, batch review 24 br002).
 _CYCLE_OWNER: Optional[int] = None
