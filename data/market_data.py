@@ -961,6 +961,15 @@ def _finite_or_none(value: Any) -> Optional[float]:
     return f if math.isfinite(f) else None
 
 
+def _static_cache_on() -> bool:
+    """True when FUNDAMENTALS_STATIC_TTL_SECONDS enables the static payload cache
+    (the same test ``_static_payload`` applies; an invalid value means off)."""
+    try:
+        return int(settings.FUNDAMENTALS_STATIC_TTL_SECONDS) > 0
+    except (AttributeError, TypeError, ValueError):
+        return False
+
+
 def _stamp_quote_price(payload: Any, quote: Any, quote_at: Optional[float] = None) -> Any:
     """``payload`` (a ratios-ttm answer) with its first row stamped with the
     quote's usable price (finite and > 0, :func:`_usable_price`) under
@@ -2136,6 +2145,11 @@ class FMPProvider(MarketDataProvider):
             )
             def _fetch_ratios(s):
                 payload = fmp_client.ratios_ttm(s)
+                # Batch review 26 br001/br005: the stamp is read only from a CACHED copy.
+                # An empty answer (ETFs have no TTM ratios) is never cached, and with the
+                # static cache off nothing is: a stamp /quote then buys nothing.
+                if _fmp_first_row(payload) is None or not _static_cache_on():
+                    return payload
                 stamp_quote, stamp_at = _ratios_stamp_quote(s)
                 return _stamp_quote_price(payload, stamp_quote, stamp_at)
 

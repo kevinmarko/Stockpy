@@ -491,6 +491,10 @@ def _http_get(url: str, params: Dict[str, Any], timeout: float) -> requests.Resp
             raise
         session = _http_local.session = _new_http_session()
         _http_local.used = False
+        # Batch review 26 br003: the caller's stopwatch would span the dead
+        # connection's failure plus the new handshake. Mark when the replay was
+        # sent so elapsed_ms times the request that produced the body.
+        _http_local.replay_sent = _perf_counter()
         resp = session.get(url, params=params, timeout=timeout)
         _http_local.used = True
         return resp
@@ -1085,6 +1089,7 @@ def _fmp_get(path: str, params: Optional[Dict[str, Any]] = None, *, job: Any = N
         # The round trip alone (after the throttle wait), for the ledger's
         # elapsed_ms: FMP latency vs our own queueing (2026-12-07).
         sent = _perf_counter()
+        _http_local.replay_sent = None
         try:
             resp = _http_get(url, query, timeout)
         except Exception as exc:
@@ -1110,6 +1115,9 @@ def _fmp_get(path: str, params: Optional[Dict[str, Any]] = None, *, job: Any = N
             # otherwise print the key).
             raise FMPUnavailable(transport_error, kind="transport") from None
 
+        replay_sent = getattr(_http_local, "replay_sent", None)
+        if replay_sent is not None:
+            sent = replay_sent  # a stale keep-alive replay: time the replay only (br003)
         elapsed_ms = (_perf_counter() - sent) * 1000.0
         try:
             status = int(getattr(resp, "status_code", 200))

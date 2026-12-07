@@ -437,3 +437,41 @@ def test_br25_002_failed_fresh_quote_leaves_ratios_unstamped(monkeypatch, clock)
     row = stamped[-1][0]
     assert md._QUOTE_PRICE_STAMP not in row         # not cached rather than mis-stamped
     assert md._QUOTE_AT_STAMP not in row
+
+
+# Batch review 26 br001/br005: the stamp /quote is fetched only when the stamp can be
+# used, i.e. when the ratios payload has a row AND the static cache (the only reader of
+# the stamp) is on.
+
+def test_br26_001_empty_ratios_answer_costs_no_stamp_quote(monkeypatch, counted_quote, clock):
+    fmp, stamped = _fundamentals_provider(monkeypatch)
+    monkeypatch.setattr("data.fmp_client.ratios_ttm", lambda s: [])   # an ETF: no TTM ratios
+    fmp._quote_payload("SPY")
+    clock["t"] += 3600
+    fmp.get_fundamentals("SPY")
+    assert counted_quote == ["SPY"]                  # no second /quote for a useless stamp
+    assert stamped[-1] == []
+
+
+def test_br26_001_static_cache_off_costs_no_stamp_quote(monkeypatch, counted_quote, clock):
+    from settings import settings
+
+    fmp, stamped = _fundamentals_provider(monkeypatch)
+    monkeypatch.setattr(settings, "FUNDAMENTALS_STATIC_TTL_SECONDS", 0, raising=False)
+    fmp._quote_payload("AAPL")
+    clock["t"] += 3600
+    fmp.get_fundamentals("AAPL")
+    assert counted_quote == ["AAPL"]
+    assert md._QUOTE_PRICE_STAMP not in stamped[-1][0]   # never cached, so never stamped
+
+
+def test_br26_001_cache_on_with_a_row_still_stamps(monkeypatch, counted_quote, clock):
+    from settings import settings
+
+    fmp, stamped = _fundamentals_provider(monkeypatch)
+    monkeypatch.setattr(settings, "FUNDAMENTALS_STATIC_TTL_SECONDS", 86400, raising=False)
+    fmp._quote_payload("AAPL")
+    clock["t"] += 3600
+    fmp.get_fundamentals("AAPL")
+    assert counted_quote == ["AAPL", "AAPL"]
+    assert stamped[-1][0][md._QUOTE_PRICE_STAMP] == 102.0

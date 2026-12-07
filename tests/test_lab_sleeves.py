@@ -962,7 +962,8 @@ def test_a_run_with_work_logs_one_summary_with_counts_and_phase_timings(lab, cap
     assert len(lines) == 1, lines
     line = lines[0]
     assert "2 sleeves, 2 with work, 6 orders submitted (filled 6), 0 deferred" in line
-    assert "mark 5.0 s (0 positions)" in line and "quotes 8.0 s (4 of 4)" in line
+    assert "mark 5.0 s (0 positions), ledger reads 0.0 s, quotes 8.0 s (4 of 4)" in line
+    assert t["ledger_reads_s"] == pytest.approx(0.0)
     assert "orders 6.0 s; step 19.0 s (session 2027-01-04)" in line
     # The timings reach the status file the operator reads (report.to_dict()).
     status = json.loads((ls_mod.sleeves_dir(lab["out"]) / ls_mod.STATUS_FILE).read_text())
@@ -1012,3 +1013,54 @@ def test_summary_line_never_invents_a_missing_timing():
     line = ls_mod.summary_line(rep)
     assert "mark n/a (n/a positions)" in line and "quotes n/a (n/a of n/a)" in line
     assert "0 orders submitted (none)" in line
+
+
+def test_br26_007_lab_db_reads_are_timed_apart_from_the_mark(lab, monkeypatch):
+    """Batch review 26 br007: a slow lab-DB read must not read as a slow mark."""
+    clk = _phase_clock(lab)
+    import execution.forward_test_sleeves as fts
+
+    real = fts.sleeve_income_by_strategy
+
+    def slow_income(store, ids):
+        clk["t"] += 30.0
+        return real(store, ids)
+
+    # lab_sleeves imports it inside run_lab_sleeves, so patch it where it is defined.
+    monkeypatch.setattr(fts, "sleeve_income_by_strategy", slow_income)
+    rep = run(lab, clock=lambda: clk["t"], deadline_s=10_000.0)
+    assert rep.timings["mark_s"] == pytest.approx(5.0)
+    assert rep.timings["ledger_reads_s"] == pytest.approx(30.0)
+
+
+def test_br26_006_orders_that_never_reached_the_broker_are_not_counted_as_submitted(lab, caplog, monkeypatch):
+    """Batch review 26 br006: an exception before the broker answered (here every BBB
+    order) is reported as "not sent", never as a submission."""
+    from execution.order_manager import OrderManager
+
+    real = OrderManager.submit_order_with_idempotency
+
+    async def flaky(self, intent, *a, **k):
+        if str(intent.symbol).upper() == "BBB":
+            raise RuntimeError("pre-submit failure")
+        return await real(self, intent, *a, **k)
+
+    monkeypatch.setattr(OrderManager, "submit_order_with_idempotency", flaky)
+    with caplog.at_level("INFO", logger=ls_mod.logger.name):
+        run(lab)
+    line = _summaries(caplog)[0]
+    assert "4 orders submitted (filled 4), 2 not sent (error 2), 0 deferred" in line
+
+
+def test_br26_006_kill_switch_refusal_is_not_sent(lab, caplog, monkeypatch):
+    from execution.kill_switch import KillSwitchActiveError
+    from execution.order_manager import OrderManager
+
+    async def refused(self, intent, *a, **k):
+        raise KillSwitchActiveError("active")
+
+    monkeypatch.setattr(OrderManager, "submit_order_with_idempotency", refused)
+    with caplog.at_level("INFO", logger=ls_mod.logger.name):
+        run(lab)
+    line = _summaries(caplog)[0]
+    assert " 0 orders submitted (" in line and "not sent (kill_switch " in line

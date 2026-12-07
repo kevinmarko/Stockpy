@@ -287,8 +287,9 @@ class LabSleeveReport:
     #: ``(once-key, title, message)``: each key is pushed once (a write-once marker).
     pushes: List[Tuple[str, str, str]] = field(default_factory=list)
     #: Seconds per phase of a cycle with work (the injected ``clock``): ``mark_s`` (the one
-    #: live mark of the lab book), ``quotes_s`` (the serial quote prelude), ``orders_s``
-    #: (plans and the paced order loop) and ``step_s``, with ``positions_marked``,
+    #: live mark of the lab book), ``ledger_reads_s`` (the closed-trade and income reads
+    #: of the lab DB that follow it, batch review 26 br007), ``quotes_s`` (the serial quote
+    #: prelude), ``orders_s`` (plans and the paced order loop) and ``step_s``, with ``positions_marked``,
     #: ``quotes_fetched`` and ``quotes_needed``. Empty when nothing had work.
     timings: Dict[str, Any] = field(default_factory=dict)
 
@@ -301,12 +302,20 @@ def summary_line(report: LabSleeveReport) -> str:
     its own, so a 6-minute wait before the first fill could not be told apart in the log).
     Same shape as the rule-arm and module sleeves' lines, plus the phase timings."""
     statuses: Dict[str, int] = {}
+    not_sent: Dict[str, int] = {}
     for row in report.sleeves:
         for o in row.get("orders") or []:
             st = str(o.get("status", ""))
             key = st.split(":", 1)[0]  # "skipped: lack of cash" -> "skipped"
-            statuses[key] = statuses.get(key, 0) + 1
+            # Batch review 26 br006: a kill-switch refusal or an exception before the
+            # broker answered never reached the broker, so it is not a submission.
+            bucket = not_sent if o.get("sent") is False else statuses
+            bucket[key] = bucket.get(key, 0) + 1
     submitted = sum(n for k, n in statuses.items() if k not in ("skipped", "deferred", "preview"))
+    unsent = ""
+    if not_sent:
+        unsent = (f", {sum(not_sent.values())} not sent ("
+                  + ", ".join(f"{k} {n}" for k, n in sorted(not_sent.items())) + ")")
     with_work = sum(1 for row in report.sleeves if "orders" in row)
     detail = ", ".join(f"{k} {n}" for k, n in sorted(statuses.items())) or "none"
     t = report.timings
@@ -316,8 +325,8 @@ def summary_line(report: LabSleeveReport) -> str:
         return f"{v:.1f} s" if isinstance(v, (int, float)) and math.isfinite(v) else "n/a"
 
     return (f"lab sleeves: {len(report.sleeves)} sleeves, {with_work} with work, {submitted} orders submitted "
-            f"({detail}), {report.deferred} deferred; mark {_s('mark_s')} ({t.get('positions_marked', 'n/a')} positions), "
-            f"quotes {_s('quotes_s')} ({t.get('quotes_fetched', 'n/a')} of {t.get('quotes_needed', 'n/a')}), "
+            f"({detail}){unsent}, {report.deferred} deferred; mark {_s('mark_s')} ({t.get('positions_marked', 'n/a')} positions), "
+            f"ledger reads {_s('ledger_reads_s')}, quotes {_s('quotes_s')} ({t.get('quotes_fetched', 'n/a')} of {t.get('quotes_needed', 'n/a')}), "
             f"orders {_s('orders_s')}; step {_s('step_s')} (session {report.session_date}"
             f"{', preview' if report.preview else ''})")
 
@@ -522,9 +531,13 @@ async def run_lab_sleeves(
         for p in open_pos:
             if p.strategy_id in trading:
                 pos_by.setdefault(p.strategy_id, {})[str(p.symbol).upper()] = p
+        report.timings.update({"mark_s": clock() - t_mark, "positions_marked": len(open_pos)})
+        # Timed apart from the mark (batch review 26 br007): a slow lab-DB read must not
+        # read as a slow mark.
+        t_reads = clock()
         stats = await asyncio.to_thread(store.closed_trade_stats_by_strategy, ids)
         income = await asyncio.to_thread(sleeve_income_by_strategy, store, ids)
-        report.timings.update({"mark_s": clock() - t_mark, "positions_marked": len(open_pos)})
+        report.timings["ledger_reads_s"] = clock() - t_reads
 
         # Live quotes for every name a plan or an exit may need.
         need = set()
@@ -746,11 +759,13 @@ async def run_lab_sleeves(
                 except KillSwitchActiveError as exc:
                     logger.critical("lab sleeves %s: kill switch active (%s)", sid, exc)
                     rec["status"] = "kill_switch"
+                    rec["sent"] = False
                     halted = True
                 except Exception as exc:  # noqa: BLE001 - one order never stops the rest
                     logger.error("lab sleeves %s %s: order failed: %s", sid, sym, exc)
                     rec["status"] = "error"
                     rec["error"] = str(exc)
+                    rec["sent"] = False  # raised before (or instead of) a broker answer
             row["orders"] = results
             if not preview:
                 # Done when the next cycle would have nothing to send (re-read positions),

@@ -220,3 +220,6 @@ mcp_widgets/tests/node_modules/
 # machine-local, so it is never committed (it would churn and collide across
 # concurrent worktrees).
 .anchor/
+
+# Orphaned temp files of reporting/atomic_write.py (a write cut by a power loss): never commit them.
+ml/.*.tmp

@@ -136,7 +136,9 @@ def main() -> int:
             print(f"   {path[:24]:24} {n:>5}  {caller}")
     print(f"\n   HTTP round trip (elapsed_ms, after the throttle wait):")
     print(f"   {'endpoint':30} {'measured':>12} {'p50 ms':>8} {'p90 ms':>8} {'max ms':>8}")
-    for path, (rows, n, p50, p90, mx) in _latency(con, lo, hi, list(cur)[: max(a.top_callers, 8)]).items():
+    # Every endpoint in the window (batch review 26 br002): a top-N by bytes dropped the
+    # small, frequent /quote, the one endpoint this section exists for.
+    for path, (rows, n, p50, p90, mx) in _latency(con, lo, hi, list(cur)).items():
         if n == 0:
             print(f"   {path[:30]:30} {'0/' + str(rows):>12}  not measured")
         else:
