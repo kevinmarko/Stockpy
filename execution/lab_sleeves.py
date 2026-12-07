@@ -286,9 +286,40 @@ class LabSleeveReport:
     sleeves: List[Dict[str, Any]] = field(default_factory=list)
     #: ``(once-key, title, message)``: each key is pushed once (a write-once marker).
     pushes: List[Tuple[str, str, str]] = field(default_factory=list)
+    #: Seconds per phase of a cycle with work (the injected ``clock``): ``mark_s`` (the one
+    #: live mark of the lab book), ``quotes_s`` (the serial quote prelude), ``orders_s``
+    #: (plans and the paced order loop) and ``step_s``, with ``positions_marked``,
+    #: ``quotes_fetched`` and ``quotes_needed``. Empty when nothing had work.
+    timings: Dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
+
+
+def summary_line(report: LabSleeveReport) -> str:
+    """The one INFO line a lab run with work logs (2026-12-07: the step logged nothing of
+    its own, so a 6-minute wait before the first fill could not be told apart in the log).
+    Same shape as the rule-arm and module sleeves' lines, plus the phase timings."""
+    statuses: Dict[str, int] = {}
+    for row in report.sleeves:
+        for o in row.get("orders") or []:
+            st = str(o.get("status", ""))
+            key = st.split(":", 1)[0]  # "skipped: lack of cash" -> "skipped"
+            statuses[key] = statuses.get(key, 0) + 1
+    submitted = sum(n for k, n in statuses.items() if k not in ("skipped", "deferred", "preview"))
+    with_work = sum(1 for row in report.sleeves if "orders" in row)
+    detail = ", ".join(f"{k} {n}" for k, n in sorted(statuses.items())) or "none"
+    t = report.timings
+
+    def _s(key: str) -> str:
+        v = t.get(key)
+        return f"{v:.1f} s" if isinstance(v, (int, float)) and math.isfinite(v) else "n/a"
+
+    return (f"lab sleeves: {len(report.sleeves)} sleeves, {with_work} with work, {submitted} orders submitted "
+            f"({detail}), {report.deferred} deferred; mark {_s('mark_s')} ({t.get('positions_marked', 'n/a')} positions), "
+            f"quotes {_s('quotes_s')} ({t.get('quotes_fetched', 'n/a')} of {t.get('quotes_needed', 'n/a')}), "
+            f"orders {_s('orders_s')}; step {_s('step_s')} (session {report.session_date}"
+            f"{', preview' if report.preview else ''})")
 
 
 # ---------------------------------------------------------------------------
@@ -474,10 +505,13 @@ async def run_lab_sleeves(
             # Every sleeve is skipped (its row says why): nothing is planned or ordered, so
             # nothing is marked and no live quote is fetched.
             report.reason = "no lab sleeve has a plan or order this cycle (positions not marked)"
+            logger.info("lab sleeves: %d sleeves, none with work this cycle (session %s): nothing marked or quoted",
+                        len(report.sleeves), report.session_date)
             await _finish()
             return report
 
         # ONE live mark of the lab book (account and positions agree), only for a cycle with work.
+        t_mark = clock()
         both = getattr(broker, "get_account_and_positions", None)
         if both is not None:
             account, open_pos = await both()
@@ -490,6 +524,7 @@ async def run_lab_sleeves(
                 pos_by.setdefault(p.strategy_id, {})[str(p.symbol).upper()] = p
         stats = await asyncio.to_thread(store.closed_trade_stats_by_strategy, ids)
         income = await asyncio.to_thread(sleeve_income_by_strategy, store, ids)
+        report.timings.update({"mark_s": clock() - t_mark, "positions_marked": len(open_pos)})
 
         # Live quotes for every name a plan or an exit may need.
         need = set()
@@ -504,6 +539,7 @@ async def run_lab_sleeves(
         if deadline_s is None:
             deadline_s = _DEADLINE_FRACTION * float(getattr(settings, "PIPELINE_STEP_TIMEOUT_SECONDS", 1800) or 1800)
         prelude_cut = False
+        t_quotes = clock()
         for sym in sorted(need):
             if quote_fn is None:
                 break
@@ -519,6 +555,9 @@ async def run_lab_sleeves(
             if math.isfinite(px) and px > 0:
                 quotes[sym] = px
 
+        report.timings.update({"quotes_s": clock() - t_quotes, "quotes_fetched": len(quotes),
+                               "quotes_needed": len(need)})
+        t_orders = clock()
         from execution.broker_base import OrderIntent, OrderPriority, OrderSide, OrderType
         from execution.kill_switch import KillSwitchActiveError
         from execution.order_manager import OrderManager
@@ -728,6 +767,8 @@ async def run_lab_sleeves(
                     lab_files.replace_atomic(status_path(output_dir, sid, fill), lab_files.to_json(status) + "\n")
             row["plan"] = {k: plan.get(k) for k in ("fill_day", "signal_day", "nav", "invested", "unfillable")}
             row["remaining"] = len(orders)
+        report.timings.update({"orders_s": clock() - t_orders, "step_s": clock() - t0})
+        logger.info("%s", summary_line(report))
         if prelude_cut:
             logger.warning(
                 "lab sleeves: step deadline (%.0f s) reached during the quote prelude: %d of %d quotes fetched; "
