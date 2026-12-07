@@ -2128,13 +2128,35 @@ class FMPProvider(MarketDataProvider):
             # The TTM endpoints change on filings, so they share the static
             # cache (FMP PR 4). ratios-ttm also carries price-dependent ratios
             # (P/E, P/B, dividend yield): the fresh fetch is stamped with the
-            # quote price it was paired with, and a cached copy is rescaled to
+            # quote price it was paired with (at most MARKET_DATA_QUOTE_TTL_SECONDS
+            # old, br25 br002), and a cached copy is rescaled to
             # the fresh quote (or those fields dropped), never served day-old.
             key_metrics_ttm, km_cached = self._static_payload(
                 symbol, "key_metrics_ttm", fmp_client.key_metrics_ttm
             )
             def _fetch_ratios(s):
-                return _stamp_quote_price(fmp_client.ratios_ttm(s), quote, quote_at)
+                payload = fmp_client.ratios_ttm(s)
+                stamp_quote, stamp_at = _ratios_stamp_quote(s)
+                return _stamp_quote_price(payload, stamp_quote, stamp_at)
+
+            def _ratios_stamp_quote(s):
+                # Batch review 25 br002: the stamp is the price every later cache hit
+                # rescales FROM, for the cached copy's whole life (days), so it must be
+                # a quote about as fresh as FMP's own computation, not the up-to-65-min
+                # fundamentals quote (start-of-cycle refreshes usually hold last cycle's).
+                # Only a real ratios fetch gets here (rare per symbol), so one extra
+                # /quote then is cheap. No fresh quote: unstamped, so not cached, never
+                # mis-stamped (CONSTRAINT #4).
+                try:
+                    ttl = max(0.0, float(settings.MARKET_DATA_QUOTE_TTL_SECONDS))
+                except (AttributeError, TypeError, ValueError):
+                    ttl = 0.0
+                if quote is not None and quote_at is not None and 0 <= _wall_clock() - quote_at <= ttl:
+                    return quote, quote_at
+                entry = _safe(self._quote_payload_entry, s, ttl)
+                if entry is None:
+                    return None, None
+                return entry[0], entry[1]
 
             ratios_ttm, ratios_cached = self._static_payload(symbol, "ratios_ttm", _fetch_ratios)
             ratios_check = None

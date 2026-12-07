@@ -81,6 +81,10 @@ def test_fundamentals_reuse_a_quote_up_to_their_window(fmp, clock, monkeypatch):
     monkeypatch.setattr(settings, "FUNDAMENTALS_QUOTE_REUSE_SECONDS", 3900.0)
     provider = md.FMPProvider(api_key="k")
     provider.get_latest_quote("CAH")
+    # Warm the ratios-ttm cache while the quote is fresh: a FRESH ratios fetch
+    # stamps with a quote no older than MARKET_DATA_QUOTE_TTL_SECONDS (batch
+    # review 25 br002); the routine refresh below serves cached ratios.
+    provider.get_fundamentals("CAH")
     clock["now"] += 3900                      # at the edge: still reused
     provider.get_fundamentals("CAH")
     assert fmp["per_symbol"][("quote", "CAH")] == 1
