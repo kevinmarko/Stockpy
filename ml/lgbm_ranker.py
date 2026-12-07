@@ -28,6 +28,7 @@ import numpy as np
 import pandas as pd
 
 from ml.models.base import Model, latest_dated_pickle
+from reporting.atomic_write import atomic_write_bytes
 from settings import settings
 
 logger = logging.getLogger("ML.LGBMRanker")
@@ -396,8 +397,9 @@ class LGBMCrossSectionalRanker(Model):
         if path is None:
             stamp = datetime.now(timezone.utc).strftime("%Y%m%d")
             path = _MODELS_DIR / f"lgbm_{stamp}.pkl"
-        with open(path, "wb") as f:
-            pickle.dump(self, f)
+        # Atomic: a crash mid-write must not leave a cut-off newest pickle
+        # that load_latest() would then pick.
+        atomic_write_bytes(path, pickle.dumps(self))
         logger.info("LGBMCrossSectionalRanker saved to %s", path)
         return path
 
