@@ -222,3 +222,43 @@ other groups' reads and guards are not affected.
 
 Gate: `tests/test_lab_scheduler.py` + `tests/test_lab_scheduler_schedule.py`
 27 passed; the 4 new tests fail on the previous scheduler.
+
+### Rebase onto the rewritten main (2026-12-07)
+main's history was rewritten on 2026-12-02, so the seven commits were replayed
+onto `origin/main` (#1678) with `git rebase --onto origin/main e14dcb85`. #1575,
+#1568 and #1567 were all on main by then. How the conflicts were resolved:
+- Docs (`lab_README.md`, `validation-and-signals.md`, `testing.md`): both sides
+  kept, main's text first; no existing dated note edited.
+- `execution/lab_eligibility.py`: main's L4 block (its `DAY_AFTER_FREEZE_GROUPS`
+  = `("l4_etf_trend",)`, `day_after_freeze_start`, `first_fill_on_or_after`,
+  `moved_reads`, `_day_after_freeze_reads`, `group_start(..., group)`) and the
+  L7/L8 `START_AFTER_FREEZE_RULE` path are kept unchanged. L2 adds only
+  `LIVE_GROUPS`, `l2_ic_gate`/`EXTRA_GATES` and, in `_decide_group`, its moved
+  reads after the start (amendment item 2: default dates-move rule, not in
+  `DAY_AFTER_FREEZE_GROUPS`). L2's own copy of `moved_reads` was dropped: main's
+  is the same function (it shifts by its argument minus the registered start,
+  and L2's monthly start is its first fill). Replaying the amendment commit
+  had also deleted main's L4 helpers (`group_start`'s group branch,
+  `_day_after_freeze_reads`); both were restored.
+- `scripts/lab_sleeve_build.py`: main's L7/L8/L4 families, loaders,
+  `FetchIncomplete` handling, `symbol_cache_dir` and `--with-l7-l8` kept; L2's
+  family, loader, pin check and registry record added beside them. The L2 facts
+  cache now goes to `symbol_cache_dir` (main's lr010 rule: a rehearsal's
+  per-symbol caches never land in the scheduler's cache; the same file in
+  production).
+- `scripts/lab_scheduler.py`: L2's `GROUP_ORDER`/`BARS_FAMILY`/`EXTRA_CACHES`
+  after L4's; `--hold`/`--unhold` beside main's `--release-pit-coverage` and
+  `write_last_pass` (`--release-pit-coverage` stays outside the
+  hold/release-short exclusive group, as on main).
+- `data/sneqr_quality_facts.py`: main's trimmed companyfacts cache
+  (`load_companyfacts`) kept; L2's `sneqr_quality_frame` split applied after it.
+- Tests: the scheduler trigger list is main's frozen + lottery-window pairs, with
+  L2's pair and L9's read after the 7-day cooling; the rehearsal test keeps main's
+  L4/L7/L8 expectations; `test_groups_without_a_live_builder_are_never_decided`
+  uses L9 and L10 (L2 and L4 have builders now). Two L2 tests followed main's API
+  (the bars snapshot name, the trimmed companyfacts path).
+
+Open method question carried from the amendment (item 1): #1567's FMP
+market-value share-class screen is now on main; whether L2's B/M takes it is
+the operator's call before this PR merges. The code still uses the amendment's
+rule (no screen).

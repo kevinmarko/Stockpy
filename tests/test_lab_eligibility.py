@@ -315,10 +315,14 @@ def test_missing_paper_start_decides_nothing(out):
 
 
 def test_groups_without_a_live_builder_are_never_decided(out):
-    # L2 and L4 have no runner; a stray read for them is never decided.
-    freeze(out, "l2_ml_ranker", {"gbm": _gate(), "blend": _gate()})
+    # L9 and L10 are backtest only (no live builder, no paper arm); a stray read for them is
+    # never decided. (L2 and L4 have live builders now.)
+    assert "l2_ml_ranker" in le.LIVE_GROUPS and "l4_etf_trend" in le.LIVE_GROUPS
+    for group in ("l9_random_lottery", "l10_insider"):
+        assert group not in le.LIVE_GROUPS
+        freeze(out, group, {"treatment": _gate(), "control": _gate()})
     decide(out)
-    assert not le.group_path(out, "l2_ml_ranker").exists()
+    assert not le.group_path(out, "l9_random_lottery").exists() and not le.group_path(out, "l10_insider").exists()
 
 
 def test_l7_trades_when_both_its_arms_pass_and_never_on_one(out):

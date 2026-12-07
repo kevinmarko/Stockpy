@@ -314,7 +314,11 @@ def test_the_ratio_frame_from_a_payload_is_the_fetchers_frame(monkeypatch):
                                    "NetIncomeLoss": {"units": {"USD": pts}},
                                    "NetCashProvidedByUsedInOperatingActivities": {"units": {"USD": pts}}}}}
     monkeypatch.setattr(ef, "get_cik", lambda s: "0000000001")
-    monkeypatch.setattr(ef, "fetch_companyfacts", lambda cik: facts)
+    # On main the fetcher reads through the live SNEQR path's trimmed companyfacts
+    # cache (data/sneqr_live_quality_facts.py::load_companyfacts), which asks EDGAR
+    # through these two calls; the trimmed payload must give the same frame.
+    monkeypatch.setattr(ef, "current_filing_marker", lambda cik, max_age, now=None: "m1")
+    monkeypatch.setattr(ef, "fetch_companyfacts_status", lambda cik: (facts, False))
     a = sq.fetch_sneqr_quality_facts("AAA")
     b = sq.sneqr_quality_frame(facts)
     pd.testing.assert_frame_equal(a, b)
@@ -332,6 +336,7 @@ def test_the_scheduler_reads_l2_with_its_own_facts_cache_and_the_from2009_bars(t
     (tmp_path / "ex.txt").write_text("SPY\n")
     s.exclude_file = tmp_path / "ex.txt"
     a = s.argv("l2", date(2026, 12, 4), "--freeze")
-    assert a[a.index("--bars-cache") + 1].endswith("from2009_bars_2026-12-04.pkl")
+    # The FMP bar store's one snapshot per family (PR 2b), the one L3 and L8 share.
+    assert a[a.index("--bars-cache") + 1].endswith("from2009_bars_snapshot.pkl")
     assert a[a.index("--facts-cache") + 1].endswith("l2_facts_2026-12-04.pkl")
     assert a[a.index("--study") + 1] == "l2"

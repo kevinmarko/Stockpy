@@ -912,6 +912,7 @@ class SleeveBuilder:
                                                 for k, v in bad.items() if v["failed"]))
             sector_of = self.sector_of if self.sector_of is not None else bt.default_sector_map()
             return facts, mcaps, sector_of
+        return load
 
     def _l2_loader(self, end: str) -> L3Loader:
         """L2's inputs for the names ever in its universe: strict EDGAR ratio
