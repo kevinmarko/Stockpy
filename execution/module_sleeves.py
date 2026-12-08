@@ -926,8 +926,13 @@ async def run_module_sleeves(
             # ledger holding the name, main (the legacy position) first.
             if not led.switched:
                 return [o]
+            # Each leg sells exactly what that ledger holds: a planned sell is
+            # always a full exit. Never ``_qty`` (truncation to 1e-6) here: a
+            # held 10.9374989999997 then sold 10.937498 and left ~1e-6 of dust,
+            # and that dust (9.99999997e-07) truncated to a 0.0 order the broker
+            # rejected every cycle, so it never closed (CRM, 2026-12-08).
             on = held_on.get((o.strategy_id, o.symbol)) or {}
-            legs = [dataclasses.replace(o, qty=_qty(q), meta={**(o.meta or {}), "ledger": lg})
+            legs = [dataclasses.replace(o, qty=float(q), meta={**(o.meta or {}), "ledger": lg})
                     for lg in (slg.MAIN, slg.SLEEVES) for q in [on.get(lg, 0.0)] if q > 0]
             return legs or [dataclasses.replace(o, meta={**(o.meta or {}), "ledger": entry_ledger})]
 

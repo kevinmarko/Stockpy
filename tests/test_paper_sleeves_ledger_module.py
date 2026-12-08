@@ -146,3 +146,37 @@ def test_unavailable_sleeves_ledger_blocks_buys_but_sells_run_on_main(ledgers, m
     # CCC (a new top-K name) was not bought anywhere, and the row says why.
     assert "no sleeve entries" in (_row(report).get("skip") or "")
     assert psl.switch_marker(engine=ledgers["main"].store.engine) is None
+
+
+# ── Exit dust (2026-12-08) ───────────────────────────────────────────────────
+# After the switch each sell leg was truncated to 1e-6 (``_qty``). A full exit of
+# a held 10.9374989999997 sold 10.937498 and left ~1e-6 behind; a held
+# 9.9999999747e-07 (the live CRM dust in module/rsi_extremes) truncated to 0.0,
+# so the exit was rejected "Invalid order quantity 0.0" every cycle and the
+# position never closed. A closing leg now sells exactly what that ledger holds.
+
+
+def _seed_on_sleeves(ledgers, monkeypatch, qty):
+    """After the switch, the sleeve holds DDD (``qty``) on the sleeves ledger only."""
+    later = _after_switch(monkeypatch, 1)
+    store = ledgers["sleeves"].store
+    assert store.apply_fill("dust-seed-1", "DDD", "buy", qty, QUOTES["DDD"], 0.0, strategy_id=SID)
+    return later
+
+
+@pytest.mark.parametrize("qty", [9.9999999747524271e-07, 10.9374989999997])
+def test_full_exit_on_the_sleeves_ledger_leaves_no_dust(ledgers, monkeypatch, qty):
+    later = _seed_on_sleeves(ledgers, monkeypatch, qty)
+    # DDD is out of the top 2 (a leaver): it must be sold in full.
+    scores = {"scores": {"graham_value": {"AAA": 0.9, "BBB": 0.8, "CCC": -0.5, "DDD": -0.9}}}
+    report = _run(ledgers["main"], scores=scores, now=later, output_dir=ledgers["out"],
+                  sleeves_broker=ledgers["sleeves"])
+    assert report.ran, report.reason
+    sells = [i for i in ledgers["sleeves"].submitted
+             if i.side.value == "sell" and i.strategy_id == SID and i.symbol == "DDD"]
+    assert len(sells) == 1
+    assert sells[0].qty == pytest.approx(qty, rel=0, abs=1e-12)
+    assert sells[0].qty > 0
+    assert "DDD" not in _held(ledgers["sleeves"]).get(SID, {})
+    ddd = [o for o in _row(report)["orders"] if o["symbol"] == "DDD"]
+    assert [o["status"] for o in ddd] != [] and all(o.get("error") is None for o in ddd)
