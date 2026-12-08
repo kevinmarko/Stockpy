@@ -311,6 +311,18 @@ def phase_cycle() -> int:
     return 0 if state == "succeeded" else 1
 
 
+def kelly_basis_count(closed_trades_df) -> int:
+    """Reader 3: closed main_pipeline trades on Kelly's own basis, i.e. allowlisted
+    model trades (``filter_model_trades``) with each position's partial closes merged
+    into one round trip (``group_round_trips_df``), as ``sizing/kelly.py`` samples them.
+    Counting raw rows instead put this reader one ahead whenever an exit filled in two
+    pieces (2026-12-08: CRAC's pre-market stop capped by ext_adv_participation, 72 vs
+    71 x 3), a false DISAGREE."""
+    from execution.model_trade_policy import filter_model_trades, group_round_trips_df
+
+    return len(group_round_trips_df(filter_model_trades(closed_trades_df)))
+
+
 def phase_counts() -> int:
     counts: dict = {}
     ff = subprocess.run([sys.executable, str(REPO / "scripts" / "feature_freeze_status.py"), "--json"],
@@ -321,12 +333,11 @@ def phase_counts() -> int:
         counts["feature_freeze_status"] = None
     import main_orchestrator as mo
     from data.paper_account_store import PaperAccountStore
-    from execution.model_trade_policy import filter_model_trades
     from pilots.paper_outcomes import compute_paper_outcomes
     from transactions_store import TransactionsStore
 
     counts["main_orchestrator"] = mo._model_paper_closed_count()
-    counts["transactions_store"] = len(filter_model_trades(TransactionsStore(readonly=True).closed_trades_df()))
+    counts["transactions_store"] = kelly_basis_count(TransactionsStore(readonly=True).closed_trades_df())
     mp = [s.get("n_closed") for s in compute_paper_outcomes().get("strategies", [])
           if s.get("strategy_id") == "main_pipeline"]
     counts["paper_outcomes"] = mp[0] if mp else None

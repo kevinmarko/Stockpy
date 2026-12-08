@@ -135,7 +135,10 @@ the operator's go-live decision) is computed by four independent readers:
 
 1. `scripts/feature_freeze_status.py --json` → `closed_pipeline_trades`
 2. `main_orchestrator._model_paper_closed_count()`: what the daemon itself uses
-3. `execution.model_trade_policy.filter_model_trades(TransactionsStore().closed_trades_df())`: what Kelly sizes from
+3. `group_round_trips_df(filter_model_trades(TransactionsStore().closed_trades_df()))` (both in
+   `execution.model_trade_policy`): what Kelly sizes from. One position round trip is one
+   trade: an exit the paper participation cap split into two fills is two rows in the
+   ledger, so counting raw rows reads one high (a false DISAGREE, 2026-12-08)
 4. `pilots.paper_outcomes.compute_paper_outcomes()` → `main_pipeline` `n_closed`: what the PWA shows
 
 Each one filters out sleeves, shadow legs, lab trades, manual and excluded

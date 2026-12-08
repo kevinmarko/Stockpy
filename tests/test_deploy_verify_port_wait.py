@@ -90,3 +90,32 @@ def test_age_limit_grows_with_wait(dv):
 
 def test_restart_budget_fits_mac_cap(dv):
     assert dv.IDLE_WAIT_S + dv.UP_WAIT_S + dv.LISTENER_WAIT_S + 60 <= 600
+
+
+# ── counts reader 3 on Kelly's basis (2026-12-08) ────────────────────────────
+
+
+def test_kelly_basis_count_merges_a_partial_close_into_one_round_trip(dv):
+    """CRAC's pre-market ATR stop was capped by ext_adv_participation and filled in
+    two pieces: two ledger rows (one tagged partial) for one round trip. Kelly
+    (``group_round_trips_df``) and the other three readers count 1; counting raw rows
+    gave a false DISAGREE (72 vs 71)."""
+    import pandas as pd
+
+    entry = pd.Timestamp("2026-12-08 13:12:59")
+    rows = [
+        {"trade_id": 68, "symbol": "CRAC", "side": "long", "entry_ts": entry, "entry_price": 10.4,
+         "exit_ts": pd.Timestamp("2026-12-08 14:13:42"), "exit_price": 10.33, "shares": 55.152919,
+         "strategy": "main_pipeline", "notes": "Paper bridge (partial close), reason: stop_atr"},
+        {"trade_id": 72, "symbol": "CRAC", "side": "long", "entry_ts": entry, "entry_price": 10.4,
+         "exit_ts": pd.Timestamp("2026-12-08 15:14:52"), "exit_price": 10.34, "shares": 29.112081,
+         "strategy": "main_pipeline", "notes": "Paper bridge, reason: stop_atr"},
+        {"trade_id": 73, "symbol": "RCL", "side": "long", "entry_ts": pd.Timestamp("2026-12-07 16:59:56"),
+         "entry_price": 250.0, "exit_ts": pd.Timestamp("2026-12-08 15:14:59"), "exit_price": 251.0,
+         "shares": 2.0, "strategy": "main_pipeline", "notes": "Paper bridge, reason: stop_atr"},
+    ]
+    df = pd.DataFrame(rows)
+    from execution.model_trade_policy import filter_model_trades
+
+    assert len(filter_model_trades(df)) == 3  # the old reader: raw rows, one too many
+    assert dv.kelly_basis_count(df) == 2
