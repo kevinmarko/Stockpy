@@ -155,3 +155,8 @@ computed or read.
 
 - 2026-12-08: registered, backtest only, with its own all-reporters control at
   D+2.
+- 2026-12-08 (later; before any code or data, see lab_README.md's correction note of the same date):
+  **cash days and the primary metric.** Each arm is in cash on a day it holds no open position; with
+  a 60-session hold this is expected to be rare after the first weeks, and more often in top_ear than
+  in all_reporters_ear. The coverage pass reports each arm's cash-day count. The primary metric stays
+  raw d_t (a cash day enters as a 0% return) whatever that count shows; L13 is not scored on alpha.

@@ -172,3 +172,9 @@ or read. The rule above comes from the published issuance literature
 
 - 2026-12-08: registered, backtest only, with the shared
   `lab/control/equal_weight` control.
+- 2026-12-08 (later; before any code or data, see lab_README.md's correction note of the same date):
+  **split check tightened.** A split between the two filing dates is detected when the as-traded and
+  adjusted closes are **20% or more** apart (instead of "more than 25%"), so a 5-for-4 split (exactly
+  25%) and a 4-for-3 split are caught and S_old is scaled by it; the undeterminable-size rule is
+  unchanged. Share-count change is this group's whole signal, so a missed split would read as heavy
+  dilution. L3's and L8's split rules are unchanged.
