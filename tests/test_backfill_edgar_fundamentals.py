@@ -454,3 +454,39 @@ class TestRecompute:
             fetch_companyfacts=lambda cik: _facts_with_filings(filed),
         )
         assert store.upserts == []
+
+
+class TestRunSummarySeparatesNoSecDataFromErrors:
+    """Overnight 2026-12-08 logged "5 errored" for a clean run: four tickers with
+    no CIK (ETFs, an ADR) and one 20-F filer with no facts. Those are "SEC has
+    nothing", not failures, and the summary must say so and name each group."""
+
+    def _summary(self, caplog):
+        lines = [r.getMessage() for r in caplog.records if "Backfill complete" in r.getMessage()]
+        assert len(lines) == 1
+        return lines[0]
+
+    def test_no_cik_and_no_facts_are_not_counted_as_errors(self, monkeypatch, caplog):
+        caplog.set_level("INFO")
+        store = _FakeStore(raise_on_get_bars_for={"BAD"})
+
+        def get_cik(sym):
+            return None if sym == "ETF1" else f"CIK-{sym}"
+
+        def fetch_companyfacts(cik):
+            return {} if cik == "CIK-ADR1" else _facts_with_one_filing()
+
+        _run_main(
+            monkeypatch, ["AAPL", "ETF1", "ADR1", "BAD"], store,
+            get_cik=get_cik, fetch_companyfacts=fetch_companyfacts,
+        )
+        line = self._summary(caplog)
+        assert "2 without SEC company data (ADR1, ETF1)" in line
+        assert "1 errored (BAD)" in line
+
+    def test_clean_run_reports_zero_of_each(self, monkeypatch, caplog):
+        caplog.set_level("INFO")
+        _run_main(monkeypatch, ["AAPL"], _FakeStore())
+        line = self._summary(caplog)
+        assert "0 without SEC company data," in line
+        assert line.endswith("0 errored.")
