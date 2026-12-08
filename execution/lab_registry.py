@@ -220,6 +220,24 @@ LAB_STUDIES: Tuple[LabStudy, ...] = (
         "docs/experiments/l10_insider.md", STATUS_BACKTEST_ONLY, "2026-12-01",
         (), None, None, None, None, None, None, None,
     ),
+    # Operator, 2026-12-08: draft the top three shortlist groups (wave 2), scoring fixes first.
+    # Backtest only, like L10: no paper arm or sleeve id unless a dated amendment adds one after a
+    # pass. Their books, runner and scheduler entry are a later PR, after the operator's go-ahead.
+    LabStudy(
+        "L11", "l11_net_issuance", "net share issuance (sector-neutral)",
+        "docs/experiments/l11_net_issuance.md", STATUS_BACKTEST_ONLY, "2026-12-08",
+        (), None, None, None, None, None, None, None,
+    ),
+    LabStudy(
+        "L12", "l12_residual_momentum", "residual momentum",
+        "docs/experiments/l12_residual_momentum.md", STATUS_BACKTEST_ONLY, "2026-12-08",
+        (), None, None, None, None, None, None, None,
+    ),
+    LabStudy(
+        "L13", "l13_announcement_return", "announcement-return drift (L7 replication)",
+        "docs/experiments/l13_announcement_return.md", STATUS_BACKTEST_ONLY, "2026-12-08",
+        (), None, None, None, None, None, None, None,
+    ),
 )
 
 SHARED_CONTROLS: Tuple[SharedControl, ...] = (

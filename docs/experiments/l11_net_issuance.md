@@ -1,0 +1,174 @@
+# L11: net share issuance (sector-neutral)
+
+Status: registered 2026-12-08 (operator decision of 2026-12-08: draft the top
+three shortlist groups, with the scoring fixes first; see the note of that
+date in [lab_README.md](lab_README.md)). **Backtest only. There is no paper
+sleeve and no live trading arm, and none is created unless a later dated
+amendment, written after a pass, says so. A pass adopts nothing by itself.**
+Nothing here touches scoring, sizing, exits, the queue or a setting. The books,
+runner and scheduler entry for this group are a later PR and need the
+operator's go-ahead as a new strategy. Shared lab rules:
+[lab_README.md](lab_README.md). Template: [README.md](README.md).
+
+## Question
+
+Does holding, within each sector, the fifth of lab-universe names whose
+split-adjusted shares outstanding grew least over the past year (buybacks
+first), at equal weight, earn more net of costs than holding the whole lab
+universe at equal weight?
+
+## Evidence source
+
+Backtest only, on the lab universe (lab_README.md rule 1: top 500 by 60-session
+dollar volume, rebuilt point in time at each rebalance). Control: the shared
+`lab/control/equal_weight` book (as L5, L6 and L8; see
+[l5_short_term_reversal.md](l5_short_term_reversal.md)). Same bars,
+`TieredCostModel` costs and timing as every other lab group. Inference:
+`validation/lab_stats.py`.
+
+Backtest span: 2010 to 2026 if the coverage pass allows it, the same as L3 and
+L8 and for the same reason: the inputs are EDGAR XBRL facts, which are
+unreliable before about 2010. Because each name needs two share counts a year
+apart, the first usable rebalance is later than L8's (see the coverage rule).
+
+## Arms
+
+Both arms are long only and fully invested. They differ in the selection rule
+only, so the primary metric is a raw return difference (it is not a
+risk-changing treatment; lab_README.md's note of 2026-12-08).
+
+| Arm | Rule | Role |
+|-----|------|------|
+| equal_weight (shared, `lab/control/equal_weight`) | Every name in the lab universe, equal weight, fully invested, monthly | control |
+| low_issuance | Quarterly (first regular-hours cycle of January, April, July and October). Issuance = ln(S_new ÷ S_old adjusted), defined below. Within each sector peer group, enter the 20% of ranked names with the lowest issuance (rounded, at least one name per group), exit only above the group's lowest 40% (buy/hold band, as L3 and L8); equal weight across all held names, fully invested | treatment |
+
+The one thing that differs is selection by past share-count growth. The
+20%/40% band, the 12-month gap and the outlier rule are fixed now and not
+tuned. Selecting within each peer group keeps the book's sector mix at the
+universe's, so the test is about issuance and not about owning whichever
+sector is buying back stock.
+
+## Inputs and point-in-time handling (reusing what L8 built)
+
+- **Share counts:** `data/edgar_fundamentals.py::extract_shares`
+  (`dei:EntityCommonStockSharesOutstanding`, falling back to
+  `us-gaap:CommonStockSharesOutstanding`), as L8 reads them. A fact counts from
+  its SEC **filed** date, never its period end.
+- **S_new:** the latest filing filed on or before the signal day, at most 400
+  days old (L8's age limit; older is unmeasured).
+- **S_old:** the latest filing filed on or before (filed date of S_new − 330
+  days) and no earlier than (filed date of S_new − 455 days); otherwise the
+  name is unmeasured. This pairs filings about a year apart while tolerating
+  the filing calendar.
+- **Splits:** shares are in the units of their own filing. A split between the
+  two filing dates is detected as in L8 and L3 (as-traded against adjusted
+  closes more than 25% apart) and S_old is scaled by it; a split whose size
+  cannot be determined makes the name unmeasured.
+- **Outlier rule:** |ln(S_new ÷ S_old adjusted)| above 1.0 (a count that moved
+  by more than 2.7 times in a year) is treated as a share-class, merger or
+  data artifact and left unmeasured. The number of names dropped this way is
+  reported at each rebalance.
+- **Share classes and sectors:** as L8's dated notes of 2026-11-30 and
+  `signals/sector_quality_rank.py::sector_peer_groups` (today's
+  `ticker_sectors.csv` labels applied to all of history, the approximation L3
+  and L8 already document; a name with no sector is not ranked; thin sectors
+  are pooled as in L3).
+- **Timing:** signal at the last session of March, June, September and
+  December; trade at the next session's close; returns from the session after
+  (lab_README.md phase-1 choice 2). Facts from 2008 so the first pairs are
+  warm; the comparison starts at the first fill on or after 2010-01-01 at
+  which both arms hold names.
+
+## Primary metric
+
+d_t = low_issuance's net daily return − equal_weight's net daily return
+(lab_README.md rule 6).
+
+Exploratory, cannot change the decision: the opposite tail (the highest-
+issuance fifth against equal weight), each arm's beta and alpha against the
+other, turnover, overlap with L3's quality book and L8's cheap book, the arm
+against `lab/control/random`, and the 2015 to 2026 sub-period (names that no
+longer exist are missing before 2015, which flatters any long-only book).
+
+## Unit of analysis and inference
+
+One trading day, paired; moving-block bootstrap, 20-day blocks, one-sided
+(lab_README.md rule 7).
+
+## Minimum n, with the power math
+
+A sector-balanced fifth of the universe against all of it: ρ ≈ 0.85 is
+assumed, to be measured.
+
+- Backtest, about 15 years (2011 to 2026): detects
+  ΔSR ≈ 2.487 × √0.3 / √15 ≈ 0.35.
+- A 12-month paper run would detect only ΔSR ≈ 1.36, so paper trading could
+  only check fidelity. That is why the group is backtest only until a pass.
+
+Published issuance effects have weakened since they were reported and are
+smaller in large caps (McLean and Pontiff 2016 find about a 58% decline after
+publication across 97 predictors). A null result is a plausible and real
+answer.
+
+**Planned n: the 2011 to 2026 backtest from the first fill with both arms
+holding names.**
+
+## One fixed-horizon read
+
+- Coverage-only pass first, as a dated note here.
+- Backtest read: frozen by the nightly scheduler once the group's code exists,
+  as a dated note here. Nothing is read before then.
+
+## Decision rule
+
+The group **passes** only if: both arms clear the harness gate (DSR > 0.95,
+net Sharpe > 0.5, max drawdown < 30% or within 15 points of SPY's on the same
+days; PBO not measurable for a single-configuration arm), low_issuance beats
+equal_weight on d_t with one-sided p < 0.05, and the wave-2 guards in
+lab_README.md's note of 2026-12-08 hold (Holm across L11 to L13, m = 3, and
+the lottery guard on its 200-draw definition once that exists; until then the
+lottery guard is reported as "unavailable", never as pass or fail). A pass
+allows a dated amendment adding a paper arm. It adopts nothing.
+
+## What counts as inconclusive
+
+Anything else. The result is recorded as it stands; no parameter is changed
+and the read is never re-run.
+
+## Coverage rule (the STOP rule, fixed before any data is pulled)
+
+A year is usable if at every quarterly signal that year at least 50% of the
+universe is measured (both share counts present and not an outlier). The
+group stops before any return is computed if fewer than 8 usable years exist,
+or if the sector peer groups (after pooling) leave fewer than 25 names ranked
+in the median quarter. The thresholds are not changed after the pass; one
+repeat is allowed only after a plumbing bug is fixed, never to move a
+threshold.
+
+## Honest data gaps
+
+- **No EDGAR before about 2010**, and phase-in of XBRL filing by firm size
+  means 2010 to 2011 will be thin; the coverage table will show it.
+- **Cover-page counts are noisy.** `dei` shares are the count on the cover
+  date, not the period-end weighted average, and share classes (BRK-B and
+  similar) report separately. L8 documents the same issue.
+- **The signal cannot separate buybacks from stock-based dilution.** It sees
+  the net count only.
+- **Survivorship before 2015** (lab_README.md rule 1), and sector labels are
+  today's.
+- **Overlap with L3 and L8:** quality and value tilts also correlate with
+  issuance, so these groups are not independent. The wave-2 Holm family
+  treats L11 to L13 as one family and reports the lab-wide count beside it.
+
+## Disclosure: what was known when this was written
+
+Written on 2026-12-08 after the frozen reads of L1, L3, L4, L5, L6 and L7 were
+public in the repo (L3's quality tilt passed, L1's raw momentum cleared the
+gate). No L11 return, coverage count or share-count pairing has been computed
+or read. The rule above comes from the published issuance literature
+(Pontiff and Woodgate 2008) and L8's existing inputs, not from any lab result.
+
+## Dated notes
+
+- 2026-12-08: registered, backtest only, with the shared
+  `lab/control/equal_weight` control.
