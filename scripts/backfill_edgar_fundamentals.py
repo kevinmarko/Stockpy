@@ -30,6 +30,13 @@ from settings import settings  # noqa: E402
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
+# ``_process_one`` reasons meaning "SEC has nothing for this ticker", not "the
+# run broke": no CIK (ETFs, most foreign ADRs) or no companyfacts payload (e.g.
+# a 20-F filer with no us-gaap/dei facts). The run summary reports these apart
+# from real errors -- counting them as "errored" made a clean nightly run look
+# like 5 failures (overnight 2026-12-08: DIV, NTDOY, SDIV, SRET, IBN).
+NO_SEC_DATA_REASONS = frozenset({"no_cik", "no_facts"})
+
 def get_all_filed_dates(facts: dict, since: str) -> list[str]:
     """Extract all unique filed dates since the cutoff, from the SAME namespaces
     ``edgar_fundamentals.extract_shares``/``compute_pit_ratios`` actually read
@@ -234,12 +241,24 @@ def main():
         with ThreadPoolExecutor(max_workers=min(workers, len(tickers))) as pool:
             results = list(pool.map(worker, tickers))
 
+    _log_summary(results)
+
+
+def _log_summary(results) -> None:
+    """One closing line, with tickers SEC has no data for counted apart from
+    real failures (``NO_SEC_DATA_REASONS``), and both groups named."""
     total_written = sum(r[1] for r in results)
     total_skipped = sum(r[2] for r in results)
-    n_errors = sum(1 for r in results if r[3] is not None)
+    no_sec = sorted(r[0] for r in results if r[3] in NO_SEC_DATA_REASONS)
+    errored = sorted(
+        r[0] for r in results if r[3] is not None and r[3] not in NO_SEC_DATA_REASONS
+    )
     logger.info(
-        "Backfill complete: %d tickers, %d new rows, %d already stored, %d errored.",
-        len(results), total_written, total_skipped, n_errors,
+        "Backfill complete: %d tickers, %d new rows, %d already stored, "
+        "%d without SEC company data%s, %d errored%s.",
+        len(results), total_written, total_skipped,
+        len(no_sec), f" ({', '.join(no_sec)})" if no_sec else "",
+        len(errored), f" ({', '.join(errored)})" if errored else "",
     )
 
 if __name__ == "__main__":
