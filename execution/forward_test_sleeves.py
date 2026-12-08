@@ -637,7 +637,11 @@ def _split_by_ledger(orders: List[PlannedOrder], main_q: float, slv_q: float,
             avail = have * sign
             if need <= eps or avail <= eps:
                 continue
-            take = _qty(min(need, avail))
+            # Emptying this ledger sells exactly what it holds; truncating that
+            # (``_qty``) left up to 1e-6 of dust that a later truncation turned
+            # into a 0 order, so it never closed. A partial reduction still
+            # truncates, as before.
+            take = avail if need >= avail - eps else _qty(need)
             if take <= 0:
                 continue
             out.append(dataclasses.replace(o, qty=take, meta={**(o.meta or {}), "ledger": lg}))
@@ -646,11 +650,14 @@ def _split_by_ledger(orders: List[PlannedOrder], main_q: float, slv_q: float,
                 main_left -= take * sign
             else:
                 slv_left -= take * sign
-        if need > eps:
+        rest = _qty(need) if need > eps else 0.0
+        if rest > 0:
             # More than either ledger holds (a stale read): the rest on the
-            # sleeves ledger, whose store refuses what it cannot book.
-            out.append(dataclasses.replace(o, qty=_qty(need), meta={**(o.meta or {}),
-                                                                     "ledger": slg.SLEEVES}))
+            # sleeves ledger, whose store refuses what it cannot book. A
+            # sub-1e-6 remainder of a truncated partial reduction is not that:
+            # it used to go out as a 0.0 order the broker rejects.
+            out.append(dataclasses.replace(o, qty=rest, meta={**(o.meta or {}),
+                                                              "ledger": slg.SLEEVES}))
     return out
 
 

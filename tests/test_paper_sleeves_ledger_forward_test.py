@@ -213,3 +213,35 @@ def test_main_refuses_the_reopen_so_entries_never_land_on_main(ledgers, monkeypa
     _switch(monkeypatch)
     sid = next(iter(_expected_orders()))
     assert not ledgers["main"].store.apply_fill("x-open", "SPY", "buy", 1.0, 500.0, 0.0, strategy_id=sid)
+
+
+# ── Exit dust (2026-12-08): emptying a ledger sells exactly what it holds ───
+
+
+def _split(order_qty, main_q, slv_q):
+    from execution import forward_test_sleeves as fts
+
+    o = fts.PlannedOrder("forward_test/x", "sell", order_qty, False, True, 0.0)
+    return [(leg.meta["ledger"], leg.qty) for leg in fts._split_by_ledger([o], main_q, slv_q, None)]
+
+
+def test_full_exit_across_both_ledgers_sells_exact_holdings():
+    from execution import sleeve_ledgers as slg
+
+    main_q, slv_q = 3.0000009999997, 10.9374989999997
+    legs = _split(main_q + slv_q, main_q, slv_q)
+    assert legs == [(slg.MAIN, main_q), (slg.SLEEVES, slv_q)]
+
+
+def test_dust_below_1e6_still_gets_a_positive_exit():
+    from execution import sleeve_ledgers as slg
+
+    dust = 9.9999999747524271e-07
+    assert _split(dust, 0.0, dust) == [(slg.SLEEVES, dust)]
+
+
+def test_partial_reduction_is_still_truncated_to_1e6():
+    from execution import sleeve_ledgers as slg
+
+    legs = _split(4.1234567891, 0.0, 10.0)
+    assert legs == [(slg.SLEEVES, 4.123456)]
