@@ -178,6 +178,9 @@ README.md ledger.
 | L8 | Sector-neutral earnings yield vs the equal-weight universe | lab sleeves + backtest | registered 2026-11-25 (added later) | [l8_value.md](l8_value.md) |
 | L9 | 20 seeded random strategies: the luck benchmark, never adopted | backtest only | registered 2026-11-25 (added later) | [l9_random_lottery.md](l9_random_lottery.md) |
 | L10 | Insider purchase-count entry tilt and abnormal-selling exit flag, from FMP quarterly counts | backtest only | registered 2026-12-01; no paper arm unless a later amendment after a pass says so | [l10_insider.md](l10_insider.md) |
+| L11 | Lowest net share issuance per sector (EDGAR share counts) vs the equal-weight universe | backtest only | registered 2026-12-08; wave 2; no paper arm unless a later amendment after a pass says so | [l11_net_issuance.md](l11_net_issuance.md) |
+| L12 | Residual (market-adjusted) 12-1 momentum vs raw 12-1 momentum | backtest only | registered 2026-12-08; wave 2; no paper arm unless a later amendment after a pass says so | [l12_residual_momentum.md](l12_residual_momentum.md) |
+| L13 | Top announcement-return events vs all recent reporters, an L7 replication that needs no analyst estimates | backtest only | registered 2026-12-08; wave 2; no paper arm unless a later amendment after a pass says so | [l13_announcement_return.md](l13_announcement_return.md) |
 
 F3 (does the forecast-alignment signal earn its weight) is not a lab study:
 it is answered by the forecast scoring work in PR #1376 (forecast scoring
@@ -1034,3 +1037,37 @@ on one bar series, with a re-score tool) once that lands.
   abort)"` with one push and not retried until the operator removes
   `lab_studies/.pit_abort_l8_value`. L8's universe, screen, gate and the dates rules are unchanged.
   Detail: `l8_value.md`, note of the same date.
+- 2026-12-08 (wave 2 registered, and three scoring amendments; nothing above is edited, no frozen
+  read is re-run or rewritten, and no rule, arm, date, gate or decision rule of L1 to L10 changes).
+  **Operator decisions of 2026-12-08.**
+  1. **Wave 2.** "Top 3, scoring fixes first": L11 (net share issuance), L12 (residual momentum
+     against L1's raw rule) and L13 (announcement-return drift, an L7 replication) are registered,
+     **backtest only** like L10: no paper sleeve or arm exists unless a later dated amendment adds
+     one after a pass. Files in the index above. Their books, runner and scheduler entry are a later
+     PR and need the operator's go-ahead as a new strategy. Each file states what was known when it
+     was written (the frozen reads of L1, L3 to L7 were already public).
+  2. **Scoring amendments, "Approve my defaults"**, for wave 2 and any later group; reads already
+     frozen keep the wording they were frozen under, and L8's unfrozen read keeps its registered
+     decision rule.
+     - **(a) Primary metric for a risk-changing treatment.** A treatment that holds cash, scales
+       exposure or is built to have a different beta from its control (L1's managed arm, L4's trend,
+       L6's low volatility were of this kind) is scored on **alpha against its control** instead of
+       raw d_t: the intercept of an OLS fit of the arm's net daily return on the control's over the
+       same days, annualized by 252 (the fit `validation/lab_price_books.py::beta_alpha` already
+       reports), with the same 20-day block bootstrap and one-sided test. The study file says which
+       metric applies before any data is read. A fully invested, long-only arm that differs only in
+       selection keeps raw d_t (L11, L12 and L13 do). L1, L4 and L6 are not re-read.
+     - **(b) Holm family.** L1 to L8 stay a family of m = 8 and L11 to L13 are their own family of
+       m = 3, each at one-sided α = 0.05 and fixed before any wave-2 read. The within-wave
+       any-false-positive bound is 1 − 0.95³ ≈ 14.3%. Across all eleven groups that can adopt it is
+       1 − 0.95¹¹ ≈ 43.1%, reported beside every wave-2 read and in the adoption ledger. A family's
+       size is never reduced to let a group pass.
+     - **(c) Lottery guard.** For wave 2, guard B compares the group's alpha against equal weight
+       with the 90th percentile of at least 200 seeded random strategies' alpha over the same window,
+       and reports the percentile rank. Its table is registered, with its code, before any wave-2
+       read; L9's registered 20-strategy table is unchanged. For every guard line, the frozen draft
+       note and the scoreboard say whether the guard was **measured** or **unavailable** (a group
+       with no draw yet is never printed as "fail").
+  3. **Unchanged.** Rule 7's inference, the harness gate (rule 4), d_t for fully invested arms, the
+     shared controls, the dates-move rule and every frozen read. Until the guard code exists, a
+     wave-2 group's lottery guard is "unavailable" and decides nothing.
