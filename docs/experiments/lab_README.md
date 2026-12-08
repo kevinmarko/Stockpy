@@ -1071,3 +1071,23 @@ on one bar series, with a re-score tool) once that lands.
   3. **Unchanged.** Rule 7's inference, the harness gate (rule 4), d_t for fully invested arms, the
      shared controls, the dates-move rule and every frozen read. Until the guard code exists, a
      wave-2 group's lottery guard is "unavailable" and decides nothing.
+- 2026-12-08 (later; correction to the wave-2 note above, made before any wave-2 code or read exists;
+  nothing above is edited, and no rule, arm, date or frozen read of L1 to L13 changes otherwise).
+  **Review fixes, operator-approved the same day.**
+  1. **The false-positive bounds in point (b) are wrong and are replaced.** 1 − 0.95³ ≈ 14.3% and
+     1 − 0.95¹¹ ≈ 43.1% are the rates for running 3 or 11 tests with no multiple-testing correction.
+     Holm at family α = 0.05 keeps the chance of any false adoption within a family at or below 5%
+     (guard (A) above). The numbers reported beside every wave-2 read and in the adoption ledger are:
+     **within wave 2 ≤ 5% (Holm, m = 3); across the two families (L1 to L8 and L11 to L13) ≤ 10%
+     (union bound).** The family sizes (8 and 3) and α are unchanged.
+  2. **Point (a), alpha's inference.** When alpha against the control is a group's primary metric, the
+     20-day moving-block bootstrap resamples the paired days and refits beta and alpha together in
+     every resample; beta is never fixed at its full-sample value. No wave-2 group uses this metric.
+  3. **Point (a), L13.** L13's arms are long only and differ in selection only, but each is in cash on a
+     day it holds no open position (l13_announcement_return.md). With a 60-session hold that is expected
+     to be rare after the first weeks. L13's primary metric stays raw d_t whatever the count turns out to
+     be; its coverage pass reports each arm's cash days. Detail: l13_announcement_return.md, note of the
+     same date.
+  4. **L11's split check** is tightened in its own file (note of the same date): a 5-for-4 split moves
+     the closes exactly 25% apart and the registered "more than 25%" rule would miss it. L3's and L8's
+     rules are unchanged.
