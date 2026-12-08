@@ -4,7 +4,7 @@
 > `scripts/measure_settings_census.py` and re-derived on each run. Regenerate with:
 > `python3 scripts/measure_settings_census.py --write`
 
-- Measured at commit: `987cea649b066f675479ff2a0fa25bf66edc8ed8`
+- Measured at commit: `e861ae8293cd1cddfa8abeea91111cd85847cbaa`
 - Machine-readable companion: [`settings_field_census.json`](settings_field_census.json)
 - Prose triage of these findings: [`settings_partition_notes.md`](settings_partition_notes.md)
 
@@ -67,7 +67,7 @@ A future kind-derivation switch needs an explicit branch for each of these:
 
 | Name | len() | len(set()) | Note |
 |---|---|---|---|
-| `ALLOWED_KEYS` | 474 | 474 | 0 duplicate entries (clean) |
+| `ALLOWED_KEYS` | 476 | 476 | 0 duplicate entries (clean) |
 | `SECRET_KEYS` | 44 | 43 | 1 duplicate entries |
 | `_JSON_KEYS` | 13 | 13 | frozenset |
 | `EXCLUDED_FROM_GUI` | 12 | 12 | frozenset; third classification bucket |
@@ -81,18 +81,16 @@ Every `Settings.model_fields` name classified into exactly one bucket.
 | Bucket | Count | Definition |
 |---|---|---|
 | `SECRET` | 36 | in `env_io.SECRET_KEYS` |
-| `IN_ALLOWED_KEYS` | 474 | in `env_io.ALLOWED_KEYS` |
-| `UNCLASSIFIED` | 14 | in neither |
+| `IN_ALLOWED_KEYS` | 476 | in `env_io.ALLOWED_KEYS` |
+| `UNCLASSIFIED` | 12 | in neither |
 
-Of the 14 `UNCLASSIFIED` fields, **12** are accounted for by the third `EXCLUDED_FROM_GUI` bucket and **2** are accounted for nowhere.
+Of the 12 `UNCLASSIFIED` fields, **12** are accounted for by the third `EXCLUDED_FROM_GUI` bucket and **0** are accounted for nowhere.
 
 ### Every `UNCLASSIFIED` field
 
 | Field | settings.py | In `EXCLUDED_FROM_GUI` | What it is |
 |---|---|---|---|
 | `ALERT_FILE_PATH` | L3096 | yes | Absolute path for JSON-lines alert log file. None = disabled. |
-| `CYCLE_QUOTE_REUSE_SECONDS` | L1542 | **no** | Ships on (operator, 2026-12-04). Inside a daemon/orchestrator cycle, a quote fetch (paper position marking, the advisory step's live quote, the data engine) may reuse a usable FMP /quote answer up ... |
-| `FUNDAMENTALS_QUOTE_REUSE_SECONDS` | L1557 | **no** | Ships on (operator, 2026-12-04). How old a usable FMP /quote answer the fundamentals refresh may reuse (any caller's, e.g. last cycle's marking or advisory quote) to stamp price ratios (P/E, P/B, d... |
 | `GCLOUD_BIN` | L6976 | yes | Path to the gcloud binary for environment integrations. NOTE: the LIVE read of this value (mcp_remote_adapter.py, a standalone stdio-proxy script) is deliberately a raw os.environ.get('GCLOUD_BIN')... |
 | `GRAVITY_AI_RUNNER_OUTPUT_PATH` | L6159 | yes | Where the runner writes the per-step Claude + Gemini verdicts. Lives under output/ which is gitignored. |
 | `KELLY_SAMPLE_START_DATE` | L1235 | yes | Production Kelly (StrategyEngine aggregate path and the advisory/live-queue path) estimates p and b only from model trades ENTERED on or after this date (YYYY-MM-DD, UTC). Default: the 2026-11-17 s... |
@@ -250,7 +248,7 @@ _S.settings, _dsr_settings, _gravity_settings, _guard_settings, _mt_settings, _o
 
 | Form | Total reads | Distinct fields reached |
 |---|---|---|
-| (a) `settings.KEY` | 976 | 298 |
+| (a) `settings.KEY` | 978 | 298 |
 | (b) `getattr(settings, "KEY", default)` | 513 | 279 |
 | (c) `getattr(settings, <var>)` (dynamic) | 38 sites | n/a — key not statically known |
 | (d) `os.environ` / `os.getenv("KEY")` | 2 | 2 |
@@ -270,14 +268,14 @@ referenced by name somewhere and is probably read dynamically.
 | `CORRELATION_CLUSTER_LOOKBACK_DAYS` | `api/pilots_api.py:4955` | likely read dynamically |
 | `EDGAR_FULLTEXT_CHUNK_TOKENS` | `api/pilots_api.py:5762` | likely read dynamically |
 | `EDGAR_FULLTEXT_FORMS` | `api/pilots_api.py:5761` | likely read dynamically |
-| `FMP_BULK_DAILY_BUDGET_MB` | `data/fmp_usage.py:772`, `settings_keysets.py:446` | likely read dynamically |
-| `FMP_BULK_WEEKLY_BUDGET_MB` | `data/fmp_usage.py:773`, `settings_keysets.py:450` | likely read dynamically |
+| `FMP_BULK_DAILY_BUDGET_MB` | `data/fmp_usage.py:794`, `settings_keysets.py:446` | likely read dynamically |
+| `FMP_BULK_WEEKLY_BUDGET_MB` | `data/fmp_usage.py:795`, `settings_keysets.py:450` | likely read dynamically |
 | `FMP_ECON_INDICATORS` | `api/pilots_api.py:5926` | likely read dynamically |
 | `FMP_INSIDER_MIN_LAG_DAYS` | `api/pilots_api.py:5930`, `pipeline/production_steps.py:3452` | likely read dynamically |
 | `FMP_INSIDER_REFRESH_DAYS` | `api/pilots_api.py:5929`, `pipeline/production_steps.py:3451` | likely read dynamically |
-| `FMP_PLAN_30D_LIMIT_MB` | `data/fmp_usage.py:524`, `settings_keysets.py:433` | likely read dynamically |
-| `FMP_PLAN_BOOST_MB` | `data/fmp_usage.py:525`, `settings_keysets.py:438` | likely read dynamically |
-| `FMP_PLAN_BOOST_UNTIL` | `api/pilots_api.py:6057`, `data/fmp_usage.py:526`, `settings_keysets.py:442` | likely read dynamically |
+| `FMP_PLAN_30D_LIMIT_MB` | `data/fmp_usage.py:546`, `settings_keysets.py:433` | likely read dynamically |
+| `FMP_PLAN_BOOST_MB` | `data/fmp_usage.py:547`, `settings_keysets.py:438` | likely read dynamically |
+| `FMP_PLAN_BOOST_UNTIL` | `api/pilots_api.py:6057`, `data/fmp_usage.py:548`, `settings_keysets.py:442` | likely read dynamically |
 | `FMP_USAGE_METER_ENABLED` | `data/fmp_usage.py:175`, `settings_keysets.py:428` | likely read dynamically |
 | `PROMPT_MAX_CHARS` | _none_ | no read and no name reference found |
 | `PROMPT_REGISTRY_REFRESH_SECONDS` | `Gravity AI Review Suite.py:10568` | likely read dynamically |

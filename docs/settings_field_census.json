@@ -1,6 +1,6 @@
 {
   "meta": {
-    "git_commit": "987cea649b066f675479ff2a0fa25bf66edc8ed8",
+    "git_commit": "e861ae8293cd1cddfa8abeea91111cd85847cbaa",
     "generator": "scripts/measure_settings_census.py"
   },
   "field_types": {
@@ -1230,8 +1230,8 @@
     }
   },
   "env_io_lists": {
-    "allowed_keys_len": 474,
-    "allowed_keys_unique_len": 474,
+    "allowed_keys_len": 476,
+    "allowed_keys_unique_len": 476,
     "allowed_keys_duplicates": {},
     "allowed_keys_duplicate_total_extra": 0,
     "secret_keys_len": 44,
@@ -1297,8 +1297,8 @@
   "partition": {
     "counts": {
       "SECRET": 36,
-      "IN_ALLOWED_KEYS": 474,
-      "UNCLASSIFIED": 14
+      "IN_ALLOWED_KEYS": 476,
+      "UNCLASSIFIED": 12
     },
     "secret": [
       "ALERT_EMAIL_FROM",
@@ -1378,6 +1378,7 @@
       "CORRELATION_CLUSTER_LOOKBACK_DAYS",
       "CORRELATION_CLUSTER_THRESHOLD",
       "CORS_ALLOWED_ORIGINS",
+      "CYCLE_QUOTE_REUSE_SECONDS",
       "DAEMON_AGENTIC_QUEUE_MODE",
       "DAEMON_CYCLE_THREAD_JOIN_SECONDS",
       "DAEMON_MEMORY_GUARD_ENABLED",
@@ -1516,6 +1517,7 @@
       "FRED_REQUEST_TIMEOUT_SECONDS",
       "FUNDAMENTALS_CACHE_TTL_SECONDS",
       "FUNDAMENTALS_NEG_CACHE_TTL_SECONDS",
+      "FUNDAMENTALS_QUOTE_REUSE_SECONDS",
       "FUNDAMENTALS_REFRESH_DAYS",
       "FUNDAMENTALS_SOURCE",
       "FUNDAMENTALS_STALE_FALLBACK_MAX_DAYS",
@@ -1816,8 +1818,6 @@
     ],
     "unclassified": [
       "ALERT_FILE_PATH",
-      "CYCLE_QUOTE_REUSE_SECONDS",
-      "FUNDAMENTALS_QUOTE_REUSE_SECONDS",
       "GCLOUD_BIN",
       "GRAVITY_AI_RUNNER_OUTPUT_PATH",
       "KELLY_SAMPLE_START_DATE",
@@ -1836,18 +1836,6 @@
         "in_excluded_from_gui": true,
         "settings_py_line": 3096,
         "description": "Absolute path for JSON-lines alert log file. None = disabled."
-      },
-      {
-        "field": "CYCLE_QUOTE_REUSE_SECONDS",
-        "in_excluded_from_gui": false,
-        "settings_py_line": 1542,
-        "description": "Ships on (operator, 2026-12-04). Inside a daemon/orchestrator cycle, a quote fetch (paper position marking, the advisory step's live quote, the data engine) may reuse a usable FMP /quote answer up ..."
-      },
-      {
-        "field": "FUNDAMENTALS_QUOTE_REUSE_SECONDS",
-        "in_excluded_from_gui": false,
-        "settings_py_line": 1557,
-        "description": "Ships on (operator, 2026-12-04). How old a usable FMP /quote answer the fundamentals refresh may reuse (any caller's, e.g. last cycle's marking or advisory quote) to stamp price ratios (P/E, P/B, d..."
       },
       {
         "field": "GCLOUD_BIN",
@@ -1930,10 +1918,7 @@
       "SYNC_WATCHLIST_FILES",
       "WATCH_RULES_FILE"
     ],
-    "unclassified_not_covered_anywhere": [
-      "CYCLE_QUOTE_REUSE_SECONDS",
-      "FUNDAMENTALS_QUOTE_REUSE_SECONDS"
-    ]
+    "unclassified_not_covered_anywhere": []
   },
   "secret_sanity": {
     "phantom_secret_keys": [
@@ -3464,7 +3449,7 @@
     ],
     "distinct_settings_alias_count": 27,
     "form_a_attribute": {
-      "total_reads": 976,
+      "total_reads": 978,
       "distinct_fields": 298,
       "counts": {
         "OUTPUT_DIR": 158,
@@ -3520,6 +3505,7 @@
         "HMM_REGIME_CALIBRATION_ENABLED": 4,
         "JULES_API_KEY": 4,
         "MACRO_REFRESH_HOURS": 4,
+        "MARKET_DATA_QUOTE_TTL_SECONDS": 4,
         "MCP_DATABASE_URL_RO": 4,
         "META_LABEL_MIN_CONFIDENCE": 4,
         "MULTIFACTOR_MICROCAP_THRESHOLD": 4,
@@ -3545,6 +3531,7 @@
         "FORECAST_NAIVE_GATE_MIN_IMPROVEMENT": 3,
         "FRED_REQUEST_TIMEOUT_SECONDS": 3,
         "FUNDAMENTALS_REFRESH_DAYS": 3,
+        "FUNDAMENTALS_STATIC_TTL_SECONDS": 3,
         "GEMINI_API_KEY": 3,
         "HMM_N_INITS": 3,
         "HMM_RISK_OFF_BLOCK_THRESHOLD": 3,
@@ -3552,7 +3539,6 @@
         "HMM_VOL_TERM_SPREAD_FEATURE_ENABLED": 3,
         "JULES_REQUEST_TIMEOUT_SECONDS": 3,
         "MACRO_REGIME_GATE_ENABLED": 3,
-        "MARKET_DATA_QUOTE_TTL_SECONDS": 3,
         "MAX_PORTFOLIO_GROSS": 3,
         "MCP_OAUTH_ISSUER_URL": 3,
         "MCP_OAUTH_MULTI_USER_ENABLED": 3,
@@ -3597,7 +3583,6 @@
         "FORECAST_BACKFILL_DEADLINE_SECONDS": 2,
         "FORECAST_SKILL_WEIGHTING_ENABLED": 2,
         "FORECAST_USE_GARCH_SIGMA": 2,
-        "FUNDAMENTALS_STATIC_TTL_SECONDS": 2,
         "GENERAL_SETTINGS_WRITES_ENABLED": 2,
         "GOOGLE_TRENDS_MAX_TERMS_PER_PASS": 2,
         "GOOGLE_TRENDS_OVERLAP_DAYS": 2,
@@ -4741,7 +4726,7 @@
       {
         "field": "FMP_BULK_DAILY_BUDGET_MB",
         "name_literal_sites": [
-          "data/fmp_usage.py:772",
+          "data/fmp_usage.py:794",
           "settings_keysets.py:446"
         ],
         "name_literal_site_count": 2,
@@ -4750,7 +4735,7 @@
       {
         "field": "FMP_BULK_WEEKLY_BUDGET_MB",
         "name_literal_sites": [
-          "data/fmp_usage.py:773",
+          "data/fmp_usage.py:795",
           "settings_keysets.py:450"
         ],
         "name_literal_site_count": 2,
@@ -4785,7 +4770,7 @@
       {
         "field": "FMP_PLAN_30D_LIMIT_MB",
         "name_literal_sites": [
-          "data/fmp_usage.py:524",
+          "data/fmp_usage.py:546",
           "settings_keysets.py:433"
         ],
         "name_literal_site_count": 2,
@@ -4794,7 +4779,7 @@
       {
         "field": "FMP_PLAN_BOOST_MB",
         "name_literal_sites": [
-          "data/fmp_usage.py:525",
+          "data/fmp_usage.py:547",
           "settings_keysets.py:438"
         ],
         "name_literal_site_count": 2,
@@ -4804,7 +4789,7 @@
         "field": "FMP_PLAN_BOOST_UNTIL",
         "name_literal_sites": [
           "api/pilots_api.py:6057",
-          "data/fmp_usage.py:526",
+          "data/fmp_usage.py:548",
           "settings_keysets.py:442"
         ],
         "name_literal_site_count": 3,
