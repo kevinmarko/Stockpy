@@ -779,7 +779,7 @@ it; an import never does. Only a literal `[]` is an empty answer: in strict mode
 first page and on every follow-up page, a per-symbol failure that leaves the manifest incomplete. An
 `FMPIncompletePages` keeps the failed page's own exception (`page_error`): an outage or a local refusal on a
 follow-up page stops the job with that cause. `ohlc_from` is recomputed from the stored rows on every write
-(the earliest date from which every row through the last bar has full OHLC), a top-up refreshes the settled
+(the earliest date from which every row through the last bar has full OHLC). A `need_ohlc` window counts OHLC as missing only when a stored row on or after its first day lacks it (`EodBarStore._ohlc_missing`, one probe shared by the fill, the estimator and the manifest), never by comparing `ohlc_from` with a `start` that may be a weekend or holiday (`docs/known_issues/eod_bar_store_ohlc_non_session_start_2026_12.md`). A top-up refreshes the settled
 Volume (only) of the overlap dates it repeats, and a manifest records each symbol's last bar on or before
 `end`.
 
