@@ -541,8 +541,14 @@ class Coverage:
         """FMP explicitly answered "nothing" for ``[start, covered_from)``."""
         return bool(start and self.history_exhausted and self.history_exhausted <= start)
 
-    def incomplete_reason(self, start: Optional[str], end: str, need_ohlc: bool) -> Optional[str]:
-        """None when this symbol-variant is complete for ``[start, end]``."""
+    def incomplete_reason(self, start: Optional[str], end: str, need_ohlc: bool, *,
+                          ohlc_missing: Optional[bool] = None) -> Optional[str]:
+        """None when this symbol-variant is complete for ``[start, end]``.
+
+        ``ohlc_missing`` is the store's row-level answer
+        (``EodBarStore._ohlc_missing``); None keeps the strict comparison of
+        ``ohlc_from`` with the window's first day, which can only err toward
+        "missing" (fail closed) when ``start`` is not a bar date."""
         if self.status != STATUS_OK:
             return self.status
         if not self.checked_through or self.checked_through < end:
@@ -552,8 +558,10 @@ class Coverage:
         if start and self.covered_from and self.covered_from > start and not self.exhausted_for(start):
             return "history_not_checked"
         if need_ohlc:
-            lo = max(start or self.covered_from or "", self.covered_from or "")
-            if self.ohlc_from is None or self.ohlc_from > lo:
+            if ohlc_missing is None:
+                lo = max(start or self.covered_from or "", self.covered_from or "")
+                ohlc_missing = self.ohlc_from is None or self.ohlc_from > lo
+            if ohlc_missing:
                 return "ohlc_missing"
         if self.symbol == CALENDAR_SYMBOL and self.last_bar < end:
             return f"SPY has no bar on {end} (last {self.last_bar})"
@@ -1003,7 +1011,7 @@ class EodBarStore:
                     return cov.status
                 if need_ohlc and cov.last_bar is not None:
                     lo = max(start or cov.covered_from, cov.covered_from)
-                    if cov.ohlc_from is None or cov.ohlc_from > lo:
+                    if self._ohlc_missing(cov, start, conn):
                         self._fill_ohlc(conn, ctx, cov, lo, end)
                         cov = self._read_cov(conn, variant, sym)
                 if cov.status != STATUS_OK:
@@ -1080,6 +1088,34 @@ class EodBarStore:
                 cov.ohlc_from = cov.covered_from
             self._floor_from_answer(cov, start, older)
             self._write_cov(conn, cov)
+
+    def _ohlc_missing(self, cov: Coverage, start: Optional[str],
+                      conn: Optional[sqlite3.Connection] = None) -> bool:
+        """``need_ohlc``: True when a stored row on or after the window's first
+        day ``lo`` lacks OHLC, i.e. when ``read`` would serve a Close-only row.
+
+        ``lo`` comes from the caller's ``start``, a calendar date that need not
+        be a bar date (a weekend, a holiday, a halt). ``ohlc_from`` is a stored
+        bar date (``_honest_ohlc_from``: the first row after the newest
+        Close-only one), so ``ohlc_from > lo`` alone does not mean a row is
+        missing OHLC; whether any stored row sits in ``[lo, ohlc_from)`` does.
+        2026-12-08: a Saturday ``start`` marked eight freshly filled symbols
+        ``ohlc_missing`` and they were refetched and dropped on every run
+        (``docs/known_issues/eod_bar_store_ohlc_non_session_start_2026_12.md``).
+        The common case (``ohlc_from <= lo``) never touches the database."""
+        lo = max(start or cov.covered_from or "", cov.covered_from or "")
+        if cov.ohlc_from is not None and cov.ohlc_from <= lo:
+            return False
+        sql = "SELECT 1 FROM eod_bars WHERE variant = ? AND symbol = ? AND date >= ?"
+        args: Tuple[Any, ...] = (cov.variant, cov.symbol, lo)
+        if cov.ohlc_from is not None:
+            sql += " AND date < ?"
+            args += (cov.ohlc_from,)
+        sql += " LIMIT 1"
+        if conn is not None:
+            return conn.execute(sql, args).fetchone() is not None
+        with self._conn() as own:
+            return own.execute(sql, args).fetchone() is not None
 
     def _fill_ohlc(self, conn: sqlite3.Connection, ctx: _JobContext, cov: Coverage, lo: str, end: str) -> None:
         """``need_ohlc``: fetch ``[lo, ohlc_from + 5 sessions]`` (the whole
@@ -1276,6 +1312,14 @@ class EodBarStore:
     def manifest(self, symbols: Sequence[str], variants: Sequence[str], start: Optional[str], end: str,
                  need_ohlc: bool = False, *, outcomes: Sequence[Outcome] = ()) -> Manifest:
         syms = tuple(_sym(s) for s in symbols)
+        # One connection for the OHLC row probes (``_ohlc_missing``), opened
+        # only when OHLC is asked for; most probes never query it.
+        probe = self._conn() if need_ohlc else contextlib.nullcontext(None)
+        with probe as conn:
+            return self._manifest(syms, variants, start, end, need_ohlc, outcomes, conn)
+
+    def _manifest(self, syms: Tuple[str, ...], variants: Sequence[str], start: Optional[str], end: str,
+                  need_ohlc: bool, outcomes: Sequence[Outcome], conn: Optional[sqlite3.Connection]) -> Manifest:
         last_bars: Dict[str, Dict[str, Optional[str]]] = {}
         epochs: List[str] = []
         incomplete: Dict[str, str] = {}
@@ -1290,7 +1334,11 @@ class EodBarStore:
                 # later stored bar: manifest_sha is a function of what is read.
                 last_bars[v][s] = served.get(s) if cov else None
                 epochs.append(f"{v}|{s}|{cov.adjustment_epoch if cov else None}")
-                reason = "uncovered" if cov is None else cov.incomplete_reason(start, end, need_ohlc)
+                if cov is None:
+                    reason = "uncovered"
+                else:
+                    missing = self._ohlc_missing(cov, start, conn) if need_ohlc and conn is not None else None
+                    reason = cov.incomplete_reason(start, end, need_ohlc, ohlc_missing=missing)
                 if reason is None and s == CALENDAR_SYMBOL and not self._has_bar(v, s, end):
                     reason = f"SPY has no bar on {end}"
                 if reason is not None:
@@ -1353,7 +1401,7 @@ class EodBarStore:
             total += _estimate_bytes(start, cov.covered_from) + OVERLAP_SESSIONS * ROW_BYTES_ESTIMATE
         if need_ohlc:
             lo = max(start or cov.covered_from, cov.covered_from)
-            if cov.ohlc_from is None or cov.ohlc_from > lo:
+            if self._ohlc_missing(cov, start):
                 total += _estimate_bytes(lo, cov.ohlc_from or cov.last_bar) + OVERLAP_SESSIONS * ROW_BYTES_ESTIMATE
         if not cov.checked_through or cov.checked_through < end:
             # A symbol FMP already answered past its last bar (halted, delisted)
