@@ -245,13 +245,16 @@ SHARED_CONTROLS: Tuple[SharedControl, ...] = (
         EQUAL_WEIGHT_SLEEVE_ID,
         "every universe member, equal weight, monthly",
         primary_for=("L5", "L6", "L8"),
-        secondary_for=("L7", "L9"),
+        # Backtest-only studies sit here, not in primary_for, even when their
+        # primary d_t reads against this book (L11): primary_for pins the
+        # study's ``primary_control``, which a backtest-only study leaves unset.
+        secondary_for=("L7", "L9", "L11", "L12", "L13"),
     ),
     SharedControl(
         RANDOM_CONTROL_SLEEVE_ID,
         "100 random names, monthly: a sanity floor for every stock group, never a primary comparison",
         primary_for=(),
-        secondary_for=("L1", "L2", "L3", "L5", "L6", "L7", "L8"),
+        secondary_for=("L1", "L2", "L3", "L5", "L6", "L7", "L8", "L11", "L12", "L13"),
     ),
 )
 

@@ -906,3 +906,25 @@ def test_extract_shares_unparseable_date_falls_back_to_us_gaap_then_zero():
     facts = _two_class_cover_page_facts()
     # An unparseable date reads nothing from either leg -- 0.0, never a guess.
     assert edgar_fundamentals.extract_shares(facts, "not-a-date") == 0.0
+
+
+class TestCikMapLoaded:
+    """Batch review 27 br001: after a ``get_cik`` miss, tell "SEC lists no such
+    ticker" (map loaded) from "the map could not be loaded" (a failed lookup)."""
+
+    def test_a_miss_against_a_loaded_map_is_a_definite_answer(self, mock_tickers, monkeypatch):
+        from data import edgar_disk_cache
+        monkeypatch.setattr(edgar_disk_cache, "read_cik_map", lambda allow_stale=False: {})
+        assert edgar_fundamentals.get_cik("UNKNOWN") is None
+        assert edgar_fundamentals.cik_map_loaded() is True
+
+    def test_a_miss_with_no_map_at_all_is_a_failed_lookup(self, monkeypatch, reset_edgar_state):
+        from data import edgar_disk_cache
+        monkeypatch.setattr(edgar_disk_cache, "read_cik_map", lambda allow_stale=False: {})
+        monkeypatch.setattr(edgar_fundamentals, "_cik_fetch_failed_until", 0.0, raising=False)
+        monkeypatch.setattr(
+            edgar_fundamentals, "_http_get",
+            mock.Mock(side_effect=edgar_fundamentals.urllib.error.URLError("down")),
+        )
+        assert edgar_fundamentals.get_cik("AAPL") is None
+        assert edgar_fundamentals.cik_map_loaded() is False

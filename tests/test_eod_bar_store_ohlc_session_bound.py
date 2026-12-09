@@ -150,3 +150,45 @@ def test_load_frames_with_a_saturday_start_serves_every_seeded_symbol(store, ven
         f = res.frames[s]
         assert f.index.min().strftime("%Y-%m-%d") == "2026-06-01"
         assert not f[["Open", "High", "Low", "Close"]].isna().any().any()
+
+
+def _count_connections(store, monkeypatch):
+    opened = []
+    real = store._conn
+
+    def counting():
+        opened.append(1)
+        return real()
+
+    monkeypatch.setattr(store, "_conn", counting)
+    return opened
+
+
+def test_the_estimator_shares_one_probe_connection_across_symbols(store, vendor, monkeypatch):
+    """Batch review 27 br003/br005: a Saturday ``start`` probes every filled
+    symbol (``ohlc_from`` is the Monday after it). ``estimate`` must not open a
+    connection per symbol-variant for those probes, as ``manifest`` already
+    doesn't: the number of connections is the same for one symbol as for three."""
+    syms = ["AAA", "BBB", "CCC"]
+    for i, sym in enumerate(syms):
+        _seed_close_only(store, vendor, symbol=sym, seed=71 + i)
+    store.ensure(object(), syms, [DIV], "2026-05-30", END, need_ohlc=True)
+
+    with monkeypatch.context() as m:
+        one = _count_connections(store, m)
+        assert dict(store.estimate(["AAA"], [DIV], "2026-05-30", END, need_ohlc=True)) == {"AAA": 0}
+    with monkeypatch.context() as m:
+        three = _count_connections(store, m)
+        assert dict(store.estimate(syms, [DIV], "2026-05-30", END, need_ohlc=True)) == dict.fromkeys(syms, 0)
+    assert len(three) == len(one)
+
+
+def test_the_estimator_opens_no_probe_connection_without_need_ohlc(store, vendor, monkeypatch):
+    _seed_close_only(store, vendor)
+    with monkeypatch.context() as m:
+        without = _count_connections(store, m)
+        store.estimate(["AAA"], [DIV], "2026-05-30", END, need_ohlc=False)
+    with monkeypatch.context() as m:
+        with_ohlc = _count_connections(store, m)
+        store.estimate(["AAA"], [DIV], "2026-05-30", END, need_ohlc=True)
+    assert len(with_ohlc) == len(without) + 1

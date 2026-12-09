@@ -575,7 +575,8 @@ class TestBackfillSkipsUnchangedCompanies:
     def test_failed_run_does_not_record_state(self, net):
         net.facts_ok = False
         store = _store()
-        assert backfill._process_one("AAA", store, "2015-01-01")[3] == "no_facts"
+        # A failed fetch (not SEC's 404) is an error, not "no SEC data" (batch review 27 br001).
+        assert backfill._process_one("AAA", store, "2015-01-01")[3] == "facts_fetch_failed"
         assert disk.read_backfill_state("AAA") is None
         net.facts_ok = True
         net.payload = _facts()

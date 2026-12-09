@@ -35,6 +35,10 @@ logger = logging.getLogger(__name__)
 # a 20-F filer with no us-gaap/dei facts). The run summary reports these apart
 # from real errors -- counting them as "errored" made a clean nightly run look
 # like 5 failures (overnight 2026-12-08: DIV, NTDOY, SDIV, SRET, IBN).
+# Only a definite answer counts: the ticker missing from a loaded ticker map,
+# or HTTP 404 for companyfacts. A map that could not be loaded
+# (``cik_lookup_failed``) or a timeout/5xx (``facts_fetch_failed``) is an error,
+# so a run that fetched nothing never reads as clean (batch review 27 br001).
 NO_SEC_DATA_REASONS = frozenset({"no_cik", "no_facts"})
 
 def get_all_filed_dates(facts: dict, since: str) -> list[str]:
@@ -76,6 +80,9 @@ def _process_one(symbol: str, store: HistoricalStore, since: str, recompute: boo
         logger.info("Processing %s...", symbol)
         cik = edgar_fundamentals.get_cik(symbol)
         if not cik:
+            if not edgar_fundamentals.cik_map_loaded():
+                logger.warning("SEC ticker map unavailable; CIK lookup failed for %s.", symbol)
+                return (symbol, 0, 0, "cik_lookup_failed")
             logger.warning("Could not resolve CIK for %s, skipping.", symbol)
             return (symbol, 0, 0, "no_cik")
 
@@ -98,8 +105,11 @@ def _process_one(symbol: str, store: HistoricalStore, since: str, recompute: boo
             )
             return (symbol, 0, 0, None)
 
-        facts = edgar_fundamentals.fetch_companyfacts(cik)
+        facts, not_found = edgar_fundamentals.fetch_companyfacts_status(cik)
         if not facts:
+            if not not_found:
+                logger.warning("Companyfacts fetch failed for %s (CIK %s).", symbol, cik)
+                return (symbol, 0, 0, "facts_fetch_failed")
             logger.warning("No facts returned for %s (CIK %s), skipping.", symbol, cik)
             return (symbol, 0, 0, "no_facts")
 
