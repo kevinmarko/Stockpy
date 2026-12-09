@@ -401,10 +401,15 @@ class OrderManager:
             else:
                 # A repeated stale-quote reject (FMPPaperBroker, same symbol
                 # and side, same ET session) logs at INFO with its running
-                # count; the first one, and every other non-accept, at ERROR.
+                # count; a paper participation-cap reject (the window's ADV
+                # share is used up: a designed limit the broker already logs
+                # and, for an exit, records as a capped exit) at WARNING; the
+                # first stale-quote reject and every other non-accept at ERROR.
                 # Logging only: the result returned is the same either way.
                 level, suffix = logging.ERROR, ""
-                if str(result.error_message or "").startswith("Stale quote"):
+                if str(result.error_message or "").startswith("participation cap ("):
+                    level = logging.WARNING
+                elif str(result.error_message or "").startswith("Stale quote"):
                     try:
                         from execution import stale_quote_rejects
 

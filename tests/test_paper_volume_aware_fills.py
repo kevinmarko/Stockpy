@@ -540,3 +540,45 @@ def test_unreadable_ledger_fails_closed_to_no_capacity(tmp_path, monkeypatch):
                    liq=_liq(adv=5e7, vol=0.01), broker=b)
     assert r.status == OrderStatus.REJECTED
     assert any("unreadable" in n for n in r.fill_context["notes"])
+
+
+# ---------------------------------------------------------------------------
+# Cap-reject hygiene (2026-12-09: a CRAC ATR-stop SELL rejected every cycle as
+# "3.52941e-07 shares left today" and logged at ERROR). Logging/message only:
+# the outcome (REJECTED) is unchanged.
+# ---------------------------------------------------------------------------
+
+def test_cap_dust_room_is_shown_as_zero_shares_left(tmp_path):
+    liq = _liq(adv=200_000.0, vol=0.04)  # cap 10,000 shares a day
+    b, r1 = _submit(tmp_path, _intent(qty=9_999.9999997, symbol="THIN", client_order_id="a"),
+                    price=10.0, market_cap=5e8, liq=liq)
+    assert r1.status == OrderStatus.FILLED
+    _, r2 = _submit(tmp_path, _intent(qty=80.5, symbol="THIN", client_order_id="b"),
+                    price=10.0, market_cap=5e8, liq=liq, broker=b)
+    assert r2.status == OrderStatus.REJECTED
+    assert r2.error_message.startswith("participation cap (adv_participation: 0 shares left today")
+    assert "e-07" not in r2.error_message
+    assert 0 < r2.fill_context["cap_qty"] < 1e-6        # the recorded cap stays the true value
+
+
+def test_order_manager_logs_a_cap_reject_at_warning_not_error(tmp_path, caplog):
+    import logging
+
+    from execution.kill_switch import GlobalKillSwitch
+    from execution.order_manager import OrderManager
+
+    liq = _liq(adv=200_000.0, vol=0.04)
+    b = FMPPaperBroker(db_url=_db(tmp_path))
+    om = OrderManager(b, kill_switch=GlobalKillSwitch(sentinel_file=tmp_path / "KS"), max_retries=0)
+    caplog.set_level(logging.INFO)
+    row = [{"symbol": "THIN", "price": 10.0, "marketCap": 5e8}]
+    with patch("data.fmp_client.quote", return_value=row), \
+            patch("execution.paper_liquidity.get_liquidity", return_value=liq):
+        r1 = asyncio.run(om.submit_order_with_idempotency(
+            _intent(qty=10_000.0, symbol="THIN", client_order_id="cap1")))
+        r2 = asyncio.run(om.submit_order_with_idempotency(
+            _intent(qty=100.0, symbol="THIN", client_order_id="cap2")))
+    assert r1.status == OrderStatus.FILLED and r2.status == OrderStatus.REJECTED
+    recs = [r for r in caplog.records if r.getMessage().startswith("Order not accepted")]
+    assert len(recs) == 1 and recs[0].levelno == logging.WARNING
+    assert "participation cap (" in recs[0].getMessage()
