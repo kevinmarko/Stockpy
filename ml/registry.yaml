@@ -42,16 +42,16 @@ models:
     owner: TBD
     materiality_tier: experimental
     path: ml/models/lgbm_latest.pkl
-    trained_date: '2026-12-08'
-    cpcv_dsr: 0.3909788394136637
-    pbo: 0.23076923076923078
-    n_train: 90
+    trained_date: '2026-12-09'
+    cpcv_dsr: 0.13792384362453702
+    pbo: 0.06666666666666667
+    n_train: 450
     deployable: false
     notes: LightGBM LambdaRank model for cross-sectional return rank prediction. Trained
       monthly on an expanding window of dashboard_df snapshots via PITFeatureStore.
       NDCG@1 monitored in CV logs. Weight in settings.SIGNAL_WEIGHTS["lgbm_ranker"]
       = 0.10 (modest until validated at > 200 out-of-sample dates).
-    artifact_file: lgbm_20261208.pkl
+    artifact_file: lgbm_20261209.pkl
     hyperparameters:
       objective: lambdarank
       metric: ndcg
@@ -101,7 +101,7 @@ models:
     - earnings_yield_rank
     - quality_factor_score_rank
     - low_vol_score_rank
-    cpcv_mean_oos_sharpe: -0.21113295406618207
+    cpcv_mean_oos_sharpe: -0.07254781840427302
     cpcv_mean_oos_max_dd: null
   meta_labeler_timeseries_momentum:
     role: meta_labeler
