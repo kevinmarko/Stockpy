@@ -1167,8 +1167,12 @@ class FMPPaperBroker(BrokerBase):
             "notes": notes,
         }
         if not (fill_qty > 0):
+            # Room below the 1e-6-share fill precision is float dust (the cap
+            # minus a day's fills that used it up): shown as 0, which is what
+            # _floor_qty already filled. Message text only.
+            shown_cap = cap_qty if (cap_qty is None or cap_qty >= 1e-6) else 0.0
             msg = (
-                f"participation cap ({cap_basis}: {cap_qty:g} shares left today"
+                f"participation cap ({cap_basis}: {shown_cap:g} shares left today"
                 + (f", {used_today:g} already filled" if used_today else "")
                 + f") leaves nothing of the {ordered:g}-share order"
             )
