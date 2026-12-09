@@ -2,8 +2,8 @@
 
 **Status:** Checked (read-only, 2026-12-09). The seed pickle uses the same adjustment basis as the
 store. FMP itself revises dividend-adjusted history, though, and seeded series that no comparison
-has touched still carry FMP's 2026-11-27 version. **Option C chosen** by the operator on 2026-12-09
-(see "Option C" below).
+has touched still carry FMP's 2026-11-27 version. **Decision (operator, 2026-12-09): option A, do
+nothing.** Options B and C were declined on bandwidth (see "Decision" below).
 
 ## Why this was checked
 - **The trigger:** on 2026-12-08 the `train_lgbm` job's `ohlc_fill` compared GOOGL's seeded
@@ -79,51 +79,16 @@ Offline, with no FMP calls:
 - **C. Widen the old-history audit** to more symbols per job. This is a cheaper, gradual version
   of B.
 
-## Option C: the audit also checks the oldest window (Operator decision of 2026-12-09)
+## Decision (operator, 2026-12-09): no bulk re-verify
 
-**What the store showed first (read-only, 2026-12-09).** The weekly audit already reached every series:
-the first pass after seeding audited all 2,493 seeded series (1,162 dividend-adjusted, 1,331
-non-split-adjusted) overnight, one random 20-bar window each. Only 5 windows mismatched (4 + 1), each
-refetched. So auditing "more symbols" adds nothing; the gap was *where in each history* the audit looks.
+Option C was built and merged (#1695: each weekly audit also compared the oldest 20 bars) and then
+reverted the same day, before it reached the live checkout, so it downloaded nothing. Its first pass
+could have re-downloaded up to about 1.9 GB of full histories. The operator's rule: **keep the data we
+have and do not re-download the same history; a full re-download only when it is really needed.**
+Option B (a one-time re-verify of every seeded series) is declined for the same reason.
 
-**The change.** A dividend-adjusted revision at date E (a changed dividend, a spin-off, a special
-dividend) re-scales every bar before E. The oldest bars therefore change with every such revision,
-while a random window in a 22-year series catches, say, a 2010-dated one only about a quarter of the
-time. Each weekly audit now compares two 20-bar windows: the oldest stored bars first (step
-`audit_oldest` in `eod_mismatch_log`), then one random window of the rest (step `audit`). A mismatch in
-either is a full refetch, as before. FMP's old bars are otherwise stable (2,488 of the 2,493 random
-windows matched exactly), so the oldest window should not cause repeat refetches.
-
-**Bandwidth.**
-- Audit fetches: about 2,700 series x 40 bars x 140 B, about 15 MB a week (was about 7.6 MB).
-- First-pass refetches: only for series whose oldest bars FMP has revised since 11-27. Worst case
-  all ~2,500 seeded series x ~0.77 MB, about 1.9 GB.
-- The existing 300 MB-per-job refetch allowance spreads that over several nightly jobs, in bulk hours;
-  past it a series goes `rescale_pending` and is first in the next job.
-- Headroom on 2026-12-09: 21.7 GB of the 40 GB 30-day limit used, 12.3 GB job headroom, bulk
-  budget 1.5 GB a day and 4 GB a week.
-
-**What to expect.** No extra job runs: each series gets the new check at its next weekly audit (the
-seeded series were audited overnight 12-08 to 12-09, so around 12-16). That week:
-- more `full_refetch` rows with step `audit_oldest`;
-- some `rescale_pending` series between jobs;
-- possibly the "FMP bar mismatch rate high" alert (over 20% of a job's compares). It is honest: FMP did
-  revise those series.
-
-The operator can bring the pass forward with `python -m data.eod_bar_store audit` (that is their call;
-it is an admitted bulk-hours job).
-
-**Checking progress (read-only).**
-
-```bash
-sqlite3 "file:$HOME/.stockpy_local/fmp_eod_bars.db?mode=ro&immutable=1" \
-  "select step, action, count(*) from eod_mismatch_log where step like 'audit%' group by 1, 2;
-   select variant, count(*) from eod_coverage where source like 'pickle:%' group by 1;
-   select count(*) from eod_coverage where status = 'rescale_pending';"
-```
-
-The pickle-sourced count falls as series are refetched. A series whose oldest window matches stays
-`pickle:`-sourced; that is correct, since FMP's answer equals what it holds.
-
-**Unchanged:** the top-up rules, the seam check, the 300 MB allowance, frozen lab reads (write-once),
-and every setting. There is no new setting.
+The check also showed the store already re-downloads more than it needs to. From 12-02 to 12-09 it
+made 129 full refetches (about 0.6 MB each, about 80 MB), 100 of them "every bar differs": a new
+dividend makes FMP multiply all older adjusted closes by one factor, and the store fetches the whole
+history again to get the same bars times that factor. Cutting that re-download is the follow-up, not a
+wider audit.
