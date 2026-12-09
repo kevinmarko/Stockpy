@@ -1,7 +1,9 @@
 # The daemon ran at Background QoS (2026-12-07)
 
-**Status: fixed in the repo plist (branch `stack-process-type-standard`); takes effect when the
-operator's installed LaunchAgent is reloaded. Effect on cycle time: not yet measured.**
+**Status: fixed (branch `stack-process-type-standard`, #1680); applied on the Mac 2026-12-08
+09:15 ET (`install_stack_service.command`). Measured 2026-12-09 (below): cycles are about 2.3x
+faster, driven by forecasting (about 5x). The quote pass's pace did not improve; that gap has a
+different cause, still open.**
 
 ## Symptom
 
@@ -49,3 +51,58 @@ installer rewrites the repo path, lints the plist and unloads/loads the job. Che
 
 Compare a full day of cycles before and after with the `cycle-profile` skill, and the quote pass's
 seconds per request with `fmp-usage-measure`. Record the result here.
+
+## Result (measured 2026-12-09)
+
+**Method.** Read-only: the `cycle-profile` skill over the log (12-03 to 12-09), and the FMP byte
+ledger for the quote pass.
+- **Background:** every cycle up to 12-08 09:06 ET.
+- **Standard:** every cycle from 12-08 10:06 ET on.
+- **Why 12-08 is the cleanest pair:** the 09:15 restart also brought #1681–#1684. None of those
+  touches forecasting, the quote pass or the pipeline's compute (lab summary log line, atomic model
+  writes, batch-review-26 fixes, EDGAR report wording).
+
+**Cycle wall time, regular hours, excluding each day's first regular-hours cycle** (that one carries
+the daily sleeve fills):
+
+| | Cycles | Median wall | Range |
+|---|---|---|---|
+| Background (12-03, 12-04, 12-07, 11:00–15:59 ET) | 14 | 457 s | 223–847 s |
+| Standard (12-08, 12-09, 11:00–15:59 ET) | 9 | 197 s | 164–533 s (533 = a lab-fill carry-over) |
+
+**Forecasting step:**
+- Background: 77–231 s a cycle, typically about 100 s.
+- Standard: 18–45 s, typically about 20 s.
+- Same day, 12-08: 92–124 s in the six Background cycles before 09:15, then 18–41 s in every cycle
+  after it.
+
+This is the CPU-bound part (fits on the efficiency cores at background QoS). The probe above
+predicted 2.6x; the step got about 5x faster, so timer coalescing and I/O throttling inside its
+thread pools likely added to it.
+
+**First regular-hours cycle** (daily sleeve fills): 2,821 s on 12-07, 1,330 s on 12-08.
+12-09's 1,800 s includes a lab fill day (lab sleeves 817 s, the 459 dust orders that #1693's
+rebalance band removes), so it is not comparable.
+
+**The quote pass (`pilots.price_provider:_fetch_latest_prices`, two workers):**
+- **Pace:** median seconds per request over each burst of 90 or more quotes, counting every FMP
+  request in the window (the quote pass was the only caller in all of them):
+
+  | | Bursts | Median | p10–p90 |
+  |---|---|---|---|
+  | Background (12-07 to 12-08 09:11) | 25 | 0.330 s | 0.309–0.418 s |
+  | Standard | 24 | 0.374 s | 0.363–0.380 s |
+
+- **Round trip:** the HTTP round trip (`elapsed_ms`) stayed at a p50 of about 40 ms.
+- **What changed:** Standard QoS removed the slow tail (p90 0.418 → 0.380 s), which fits the timer
+  coalescing finding. The typical pace did not reach the 0.25 s throttle floor; it got slightly
+  slower and very regular.
+
+**The quote-pass gap is not QoS.** A steady 0.37 s per request with a 40 ms round trip means each
+request carries about 0.12 s of fixed work that the throttle does not explain. It also means the
+two workers are not overlapping. Candidates, unmeasured:
+- the per-request work done in series with issuance: the cross-process `flock` in
+  `data/cross_process_throttle.wait_turn`, and the byte-ledger write in `data/fmp_usage.record`;
+- the workers serializing on a lock.
+
+It is a follow-up, not part of this fix.
