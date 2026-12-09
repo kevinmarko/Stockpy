@@ -804,8 +804,13 @@ clear-truncated <SYMBOL>` or the lab exclusion list. `checked_through` never cla
 published: when `end` is today's session and its bar is absent, coverage stops at the previous session
 and the next run retries. A store error (busy, locked) stops the job with an incomplete manifest.
 
-**The weekly audit.** Once a week per symbol-variant, one random 20-bar window of older history (~2.8 KB)
-is compared exactly; a mismatch is a full refetch.
+**The weekly audit.** Once a week per symbol-variant, two 20-bar windows of older history (~5.6 KB) are
+compared exactly; a mismatch in either is a full refetch. The first is the **oldest** stored bars (step
+`audit_oldest`): a dividend-adjusted revision at date E re-scales every bar before E, so the first bars see
+every such revision, where a random window catches it only when it lands before E. The second is one random
+window of the remaining bars (step `audit`), for a change confined to mid-history; with fewer than 40 bars
+older than the top-up overlap only the oldest window runs. Added 2026-12-09 (option C of
+`docs/known_issues/eod_bar_store_pickle_seed_vs_fmp_history_2026_12.md`).
 
 **Jobs and the manifest.** `EodBarStore.run_job()` estimates (rows x 140 B; SPY first, then
 `rescale_pending`, then symbols with no work), admits through `data.fmp_usage.admit` (the largest prefix

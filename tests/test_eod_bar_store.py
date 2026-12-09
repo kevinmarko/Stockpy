@@ -613,3 +613,112 @@ def test_disabled_store_is_a_metered_pass_through(monkeypatch, vendor, usage):
     res = ebs.load_frames("t", ["AAA"], DIV, START, "2026-11-30")
     assert res.passthrough and list(res.frames) == ["AAA"] and usage.jobs[-1].closed
     assert ebs.get_store().coverage(DIV, "AAA") is None
+
+
+# -- the oldest-window audit (option C, 2026-12-09) ---------------------------
+def _audit_setup(store, vendor, monkeypatch, full):
+    """Cold-fetch AAA through 11-30 (audited then), then move to 12-08, a week
+    later, with FMP answering ``full`` through 12-08; return the vendor call
+    count before that job."""
+    vendor.set(DIV, "AAA", full.loc[:"2026-11-30"])
+    _ensure(store, ["AAA"], start="2026-01-02")
+    pin_clock(monkeypatch, et(2026, 12, 8, 20))
+    return len(vendor.calls)
+
+
+def _audit_log(tmp_path):
+    import sqlite3
+    with sqlite3.connect(tmp_path / "bars.db") as conn:
+        return conn.execute("SELECT step, action FROM eod_mismatch_log ORDER BY id").fetchall()
+
+
+def test_oldest_window_catches_a_revision_of_only_the_first_bars(store, vendor, monkeypatch, tmp_path):
+    full = make_bars("2026-01-02", "2026-12-08", seed=21)
+    n = _audit_setup(store, vendor, monkeypatch, full)
+    revised = full.copy()
+    revised.iloc[:30, revised.columns.get_loc("Close")] *= 1.0003  # an old event re-scaled only the first bars
+    vendor.set(DIV, "AAA", revised)
+    m = _ensure(store, ["AAA"], start="2026-01-02", end="2026-12-08")
+    assert m.complete
+    calls = [(c.from_date, c.to_date) for c in vendor.calls[n:]]
+    first20 = list(full.index[:ebs.AUDIT_WINDOW_BARS])
+    assert calls[1] == (first20[0].date().isoformat(), first20[-1].date().isoformat())  # the oldest window
+    assert calls[2] == ("2026-01-02", "2026-12-08")  # the full refetch; no random window after it
+    assert len(calls) == 3
+    assert _audit_log(tmp_path) == [("audit_oldest", "full_refetch")]
+    pd.testing.assert_series_equal(store.read("AAA", DIV, "2026-01-02", "2026-12-08")["Close"], revised["Close"],
+                                   check_freq=False, check_names=False)
+
+
+def test_random_window_still_catches_a_mid_history_revision(store, vendor, monkeypatch, tmp_path):
+    full = make_bars("2026-01-02", "2026-12-08", seed=22)
+    n = _audit_setup(store, vendor, monkeypatch, full)
+    revised = full.copy()
+    mid = (revised.index >= full.index[ebs.AUDIT_WINDOW_BARS]) & (revised.index <= pd.Timestamp("2026-11-13"))
+    revised.loc[mid, "Close"] *= 1.0003  # the oldest bars and the top-up overlap (from 11-20) are unchanged
+    vendor.set(DIV, "AAA", revised)
+    m = _ensure(store, ["AAA"], start="2026-01-02", end="2026-12-08")
+    assert m.complete
+    calls = [(c.from_date, c.to_date) for c in vendor.calls[n:]]
+    assert len(calls) == 4  # top-up, oldest window (equal), random window (differs), full refetch
+    oldest_hi = full.index[ebs.AUDIT_WINDOW_BARS - 1].date().isoformat()
+    assert calls[2][0] > oldest_hi  # the random window never overlaps the oldest one
+    assert len(make_bars(calls[2][0], calls[2][1])) == ebs.AUDIT_WINDOW_BARS
+    assert calls[3] == ("2026-01-02", "2026-12-08")
+    assert _audit_log(tmp_path) == [("audit", "full_refetch")]
+    pd.testing.assert_series_equal(store.read("AAA", DIV, "2026-01-02", "2026-12-08")["Close"], revised["Close"],
+                                   check_freq=False, check_names=False)
+
+
+def test_clean_series_takes_two_audit_fetches_then_none_for_a_week(store, vendor, monkeypatch):
+    full = make_bars("2026-01-02", "2026-12-08", seed=23)
+    n = _audit_setup(store, vendor, monkeypatch, full)
+    vendor.set(DIV, "AAA", full)
+    _ensure(store, ["AAA"], start="2026-01-02", end="2026-12-08")
+    assert len(vendor.calls) == n + 3  # top-up + two audit windows, no refetch
+    assert store.coverage(DIV, "AAA").last_audit_utc
+    pin_clock(monkeypatch, et(2026, 12, 9, 20))
+    vendor.set(DIV, "AAA", full.loc[:"2026-12-08"])
+    n = len(vendor.calls)
+    _ensure(store, ["AAA"], start="2026-01-02", end="2026-12-08")
+    assert len(vendor.calls) == n  # audited this week and checked through 12-08: nothing to fetch
+
+
+def test_short_history_audits_only_the_oldest_window(store, vendor, monkeypatch):
+    # 2026-10-01..12-08: fewer than 2 x 20 bars older than the top-up overlap
+    full = make_bars("2026-10-15", "2026-12-08", seed=24)
+    vendor.set(DIV, "AAA", full.loc[:"2026-11-30"])
+    _ensure(store, ["AAA"], start="2026-10-15")
+    pin_clock(monkeypatch, et(2026, 12, 8, 20))
+    vendor.set(DIV, "AAA", full)
+    n = len(vendor.calls)
+    _ensure(store, ["AAA"], start="2026-10-15", end="2026-12-08")
+    calls = [(c.from_date, c.to_date) for c in vendor.calls[n:]]
+    assert len(calls) == 2  # top-up + the oldest window only
+    assert calls[1][0] == full.index[0].date().isoformat()
+
+
+def test_oldest_window_mismatch_past_the_allowance_is_rescale_pending(store, vendor, monkeypatch, tmp_path):
+    full = make_bars("2026-01-02", "2026-12-08", seed=25)
+    _audit_setup(store, vendor, monkeypatch, full)
+    revised = full.copy()
+    revised.iloc[:30, revised.columns.get_loc("Close")] *= 1.0003
+    vendor.set(DIV, "AAA", revised)
+    m = _ensure(store, ["AAA"], start="2026-01-02", end="2026-12-08", refetch_allowance_bytes=1)
+    assert not m.complete
+    assert store.coverage(DIV, "AAA").status == ebs.STATUS_RESCALE_PENDING
+    import sqlite3
+    with sqlite3.connect(tmp_path / "bars.db") as conn:
+        closes = [r[0] for r in conn.execute("SELECT close FROM eod_bars WHERE symbol = 'AAA' AND date <= "
+                                             "'2026-01-30' ORDER BY date")]
+    assert np.allclose(closes, full.loc[:"2026-01-30", "Close"].to_numpy())  # nothing written
+
+
+def test_estimate_reserves_both_audit_windows(store, vendor, monkeypatch):
+    full = make_bars("2026-01-02", "2026-11-30", seed=26)
+    vendor.set(DIV, "AAA", full)
+    _ensure(store, ["AAA"], start="2026-01-02")
+    now = et(2026, 11, 30, 21)
+    due = dict(store.estimate(["AAA"], [DIV], "2026-01-02", "2026-11-30", now_et=now, audit_all=True))
+    not_due = dict(store.estimate(["AAA"], [DIV], "2026-01-02", "2026-11-30", now_et=now))
+    assert due["AAA"] - not_due["AAA"] == ebs.AUDIT_WINDOWS * ebs.AUDIT_WINDOW_BARS * ebs.ROW_BYTES_ESTIMATE
