@@ -87,8 +87,25 @@ could have re-downloaded up to about 1.9 GB of full histories. The operator's ru
 have and do not re-download the same history; a full re-download only when it is really needed.**
 Option B (a one-time re-verify of every seeded series) is declined for the same reason.
 
-The check also showed the store already re-downloads more than it needs to. From 12-02 to 12-09 it
-made 129 full refetches (about 0.6 MB each, about 80 MB), 100 of them "every bar differs": a new
-dividend makes FMP multiply all older adjusted closes by one factor, and the store fetches the whole
-history again to get the same bars times that factor. Cutting that re-download is the follow-up, not a
-wider audit.
+The check also looked at what the store already re-downloads. From 12-02 to 12-09 it
+made 129 full refetches (about 0.6 MB each, about 80 MB), 100 of them "every bar differs" after a new
+dividend. It looked as if FMP multiplied all older adjusted closes by one factor and the store fetched the whole
+history again. The section below measured whether that could be a local re-scale instead: it cannot.
+
+## Why a dividend re-adjustment is a full refetch (measured 2026-12-09)
+
+Proposed: on a top-up mismatch where every overlap bar differs by one ratio, re-scale the stored history
+locally instead of downloading it again. Measured first (read-only): for 127 series the store refetched
+after a top-up `every_bar` mismatch, the store's new FMP history was compared with the 11-27 seed
+pickle, bars priced at $20 or more only (rounding noise under 2.5 bp), each bar's ratio against the
+ratio the newest 5 bars show:
+
+| Deviation from the newest bars' factor | Median | 75th pct | 90th pct | Max |
+|---|---|---|---|---|
+| Whole history | 13 bp | 67 bp | 123 bp | 1,118 bp (FRO) |
+| Last 250 bars | 1.4 bp | 3.6 bp | 7.7 bp | 159 bp |
+
+Only 3 of 127 were one uniform factor. FMP recomputes the adjustment chain, and older history changes
+most (LMT ~132 bp, FBAK ~240 bp, TPL ~144 bp in their oldest bars). A local re-scale would drift from
+FMP with nothing to correct it, so it was **not built**. The full refetch on a dividend (about 0.6 MB
+each, about 10 MB a day, ~1.5% of the base plan) downloads history that really changed; it stays.
