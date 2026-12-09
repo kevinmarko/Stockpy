@@ -203,6 +203,30 @@ def test_next_fill_day_resizes_kept_names_and_sells_dropped_ones(lab, monkeypatc
     assert held(lab["broker"], LOSERS) == {"AAA": 40.0, "CCC": 50.0}  # NAV 5000: 4000/100, 1000/20
 
 
+def test_band_next_fill_day_funds_a_new_entry_with_trims_only(lab, monkeypatch):
+    # Fully invested after Jan 4 (AAA 25 @100, BBB 50 @50, NAV 5000, free $0).
+    # Jan 11: AAA 0.48 (trim 1 share, $100, 4% of target: in band), BBB 0.49
+    # (trim 1 share, $50, 2%: in band), new entry CCC 0.02 ($100 = 5 @20).
+    # Only AAA's trim is needed to fund CCC; BBB is left alone.
+    run(lab)
+    assert held(lab["broker"], LOSERS) == {"AAA": 25.0, "BBB": 50.0}
+    write_target(lab["out"], LOSERS, "2027-01-08", "2027-01-11", {"AAA": 0.48, "BBB": 0.49, "CCC": 0.02})
+    monkeypatch.setattr(ss, "trading_status", lambda *a, **k: ss.TradingStatus(True, "test"))
+    lab["broker"].orders.clear()
+    run(lab, now=datetime(2027, 1, 11, 15, 30, tzinfo=timezone.utc))
+    sent = [(o.symbol, o.side.value, o.qty) for o in lab["broker"].orders if o.strategy_id == LOSERS]
+    assert sent == [("AAA", "sell", 1.0), ("CCC", "buy", 5.0)]
+    assert held(lab["broker"], LOSERS) == {"AAA": 24.0, "BBB": 50.0, "CCC": 5.0}
+    # The next cycle has nothing left to send (BBB stays in band), so the plan is done.
+    lab["broker"].orders.clear()
+    run(lab, now=datetime(2027, 1, 11, 15, 35, tzinfo=timezone.utc))
+    assert not [o for o in lab["broker"].orders if o.strategy_id == LOSERS]
+    st = json.loads(ls_mod.status_path(lab["out"], LOSERS, date(2027, 1, 11)).read_text())
+    assert st["done"] and not st.get("cash_skips")
+    plan = ls_mod.read_plan(lab["out"], LOSERS, date(2027, 1, 11))
+    assert ">=5% of target" in plan["rule"]
+
+
 def test_unfillable_name_spreads_its_weight_like_the_backtest(lab):
     del lab["broker"].quotes["BBB"]
     run(lab)
@@ -277,9 +301,13 @@ class SlipLabBroker(FakeLabBroker):
             self.quotes[intent.symbol] = orig
 
 
-def test_cash_drift_buys_what_fits_then_settles(lab):
+@pytest.mark.parametrize("band", [0.0, ls_mod.REBALANCE_BAND_FRAC])
+def test_cash_drift_buys_what_fits_then_settles(lab, monkeypatch, band):
     # Batch review #10: the last buy was all-or-nothing, so the plan never
-    # finished and every later cycle re-quoted every name.
+    # finished and every later cycle re-quoted every name. With the 5% band
+    # (2026-12-09) the few-dollar remainder of a kept name is in band, so the
+    # plan finishes as plainly done; with no band, through the cash-limited rule.
+    monkeypatch.setattr(ls_mod, "REBALANCE_BAND_FRAC", band)
     broker = SlipLabBroker(lab["broker"].quotes)
     rep = run(lab, broker=broker)
     row = next(r for r in rep.sleeves if r["strategy_id"] == LOSERS)
@@ -287,7 +315,11 @@ def test_cash_drift_buys_what_fits_then_settles(lab):
     assert bbb["cash_limited"] and bbb["status"] == "filled" and 0 < bbb["qty"] < 50
     run(lab, broker=broker, now=datetime(2027, 1, 4, 15, 35, tzinfo=timezone.utc))
     st = json.loads(ls_mod.status_path(lab["out"], LOSERS, FILL).read_text())
-    assert st["done"] and st["done_reason"] == "cash_limited_remainder"
+    assert st["done"]
+    if band == 0.0:
+        assert st["done_reason"] == "cash_limited_remainder"
+    else:
+        assert "done_reason" not in st
     broker.orders.clear()
     rep = run(lab, broker=broker, now=datetime(2027, 1, 4, 15, 40, tzinfo=timezone.utc))
     assert next(r for r in rep.sleeves if r["strategy_id"] == LOSERS)["skip"] == "rebalance done for this fill day"
@@ -550,6 +582,74 @@ def test_plan_targets_and_remaining_orders_pure():
     orders = ls_mod.remaining_orders({"A": 10.0, "C": 1.0}, {"A": 4.0, "B": 2.0}, {"A": 1.0, "B": 1.0, "C": 1.0})
     assert orders == [("B", "sell", 2.0), ("A", "buy", 6.0), ("C", "buy", 1.0)]
     assert ls_mod.remaining_orders({"A": 10.0000001}, {"A": 10.0}, {"A": 1.0}) == []
+
+
+# ---------------------------------------------------------------------------
+# Rebalance band (operator decision of 2026-12-09): kept names trade only when
+# off target by >= REBALANCE_BAND_FRAC of the target; trims fund entries.
+# ---------------------------------------------------------------------------
+
+def test_band_skips_in_band_kept_names_both_ways():
+    ro = ls_mod.remaining_orders
+    assert ls_mod.REBALANCE_BAND_FRAC == 0.05
+    # 4% over and 4% under target, plenty of free cash: nothing to do.
+    assert ro({"A": 100.0, "B": 100.0}, {"A": 104.0, "B": 96.0}, {"A": 1.0, "B": 1.0}, free_cash=1e6) == []
+
+
+def test_band_edge_at_exactly_five_percent_trades():
+    ro = ls_mod.remaining_orders
+    assert ro({"A": 100.0}, {"A": 95.0}, {"A": 1.0}, free_cash=1e6) == [("A", "buy", 5.0)]
+    assert ro({"A": 100.0}, {"A": 105.0}, {"A": 1.0}, free_cash=1e6) == [("A", "sell", 5.0)]
+
+
+def test_band_never_blocks_entries_or_exits_even_tiny():
+    ro = ls_mod.remaining_orders
+    orders = ro({"NEW": 0.5}, {"OLD": 0.5}, {"NEW": 1.0, "OLD": 1.0}, free_cash=1e6)
+    assert orders == [("OLD", "sell", 0.5), ("NEW", "buy", 0.5)]
+
+
+def test_band_adds_trims_largest_first_only_until_entries_are_funded():
+    ro = ls_mod.remaining_orders
+    target = {"A": 96.0, "B": 98.0, "C": 99.0, "N": 3.0}     # A trim $4, B $2, C $1; entry N $3 at $1
+    held = {"A": 100.0, "B": 100.0, "C": 100.0}
+    px = {"A": 1.0, "B": 1.0, "C": 1.0, "N": 1.0}
+    assert ro(target, held, px, free_cash=0.0) == [("A", "sell", 4.0), ("N", "buy", 3.0)]
+    # A shortfall of $5 needs A then B (sells listed by symbol).
+    target["N"] = 5.0
+    assert ro(target, held, px, free_cash=0.0) == [("A", "sell", 4.0), ("B", "sell", 2.0), ("N", "buy", 5.0)]
+    # Enough free cash: no trims at all.
+    assert ro(target, held, px, free_cash=5.0) == [("N", "buy", 5.0)]
+    # Must-trade sells count toward funding: an exit of $5 pays for the entry.
+    assert ro({**target, "X": 0.0}, {**held, "X": 5.0}, {**px, "X": 1.0}, free_cash=0.0) == [
+        ("X", "sell", 5.0), ("N", "buy", 5.0)]
+
+
+@pytest.mark.parametrize("free", [None, float("nan"), float("inf")])
+def test_band_unknown_free_cash_counts_as_zero(free):
+    ro = ls_mod.remaining_orders
+    orders = ro({"A": 98.0, "N": 2.0}, {"A": 100.0}, {"A": 1.0, "N": 1.0}, free_cash=free)
+    assert orders == [("A", "sell", 2.0), ("N", "buy", 2.0)]
+
+
+def test_band_never_adds_an_in_band_top_up_buy():
+    ro = ls_mod.remaining_orders
+    # Lots of cash and an under-target kept name: still no top-up.
+    assert ro({"A": 100.0, "B": 100.0}, {"A": 97.0, "B": 104.0}, {"A": 1.0, "B": 1.0}, free_cash=1e6) == []
+
+
+def test_band_does_not_skip_a_name_with_no_price():
+    ro = ls_mod.remaining_orders
+    assert ro({"A": 100.0}, {"A": 99.0}, {}, free_cash=1e6) == [("A", "buy", 1.0)]
+    assert ro({"A": 100.0}, {"A": 99.0}, {"A": float("nan")}, free_cash=1e6) == [("A", "buy", 1.0)]
+
+
+def test_band_removes_dust_across_a_drifted_book():
+    ro = ls_mod.remaining_orders
+    names = [f"S{i:02d}" for i in range(20)]
+    target = {s: 100.0 for s in names}
+    held = {s: 100.0 * (1 + (0.009 if i % 2 else -0.009)) for i, s in enumerate(names)}
+    assert ro(target, held, {s: 10.0 for s in names}, free_cash=0.0) == []
+    assert len(ro(target, held, {s: 10.0 for s in names}, free_cash=0.0, band_frac=0.0)) == 20
 
 
 # Opus API audit f0643 (2026-11-30): the abandon / deadline gate is re-checked

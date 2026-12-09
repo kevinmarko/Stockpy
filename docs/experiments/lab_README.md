@@ -1091,3 +1091,23 @@ on one bar series, with a re-score tool) once that lands.
   4. **L11's split check** is tightened in its own file (note of the same date): a 5-for-4 split moves
      the closes exactly 25% apart and the registered "more than 25%" rule would miss it. L3's and L8's
      rules are unchanged.
+- 2026-12-09 (Operator decision of 2026-12-09; paper execution tolerance only; nothing above is edited).
+  **Lab sleeves get a 5% rebalance band.**
+  1. **What changes.** On a fill day a lab sleeve (`execution/lab_sleeves.py::remaining_orders`) still
+     sends every entry (a name it does not hold) and every exit (a name whose target is 0). A kept name
+     (held before and after) is traded only when it is off its frozen target quantity by at least 5% of
+     that quantity (`REBALANCE_BAND_FRAC` = 0.05); smaller differences are left alone. When the entries
+     cost more than the exits bring in plus the sleeve's free cash (unknown counts as 0), in-band trims
+     (sells down to target) are added, largest first, until the entries are funded. An in-band top-up
+     buy is never sent.
+  2. **Why.** Moving every kept name exactly to target turned NAV and price drift into hundreds of
+     dust orders: on 2026-12-09 the sleeves sent 459 orders worth about $114 in all, and because the
+     sleeves are fully invested, buys late in the alphabet were skipped for lack of cash while those
+     trims settled. On that day's books the band leaves 47 orders, every entry funded.
+  3. **Disclosed effects.** The backtest (`simulate_book`) and the replay twin (`lab_replay_days`)
+     are **not** changed and still rebalance every name exactly, so the band is a paper-only tracking
+     difference. Its expected size is about 0.07% a year, far inside the 5% tracking-error safety stop.
+     It applies to every lab sleeve. L7 is still building its book (event cadence, 60-session hold), so
+     its fill days are mostly entries, which the band never touches.
+  4. **Unchanged.** Every target book, arm, control, gate, statistic, read date, frozen read, the
+     backtest, the replay twin, the safety stops and the dates-move rule.
