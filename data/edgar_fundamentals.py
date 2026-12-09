@@ -223,6 +223,13 @@ _CIK_OVERRIDES = {
     "XOM": "0000034088",  # Exxon Mobil Corp parent (not recent 2024 merger entity 0002115436)
 }
 
+def cik_map_loaded() -> bool:
+    """True once SEC's ticker map (fresh, from disk, or the stale fallback) is
+    in memory. After a ``get_cik`` miss it tells "SEC lists no such ticker"
+    (True) from "the map could not be loaded" (False, a failed lookup)."""
+    return bool(_cik_cache)
+
+
 def get_cik(symbol: str) -> Optional[str]:
     """Resolve a symbol to its 10-digit CIK string. Caches in memory (thread-safe)."""
     symbol = symbol.upper()

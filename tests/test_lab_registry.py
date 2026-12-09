@@ -109,6 +109,21 @@ def test_shared_controls_match_the_code_and_the_docs_that_use_them():
             assert c.sleeve_id in _doc(by_id[sid].doc_path), f"{sid}'s doc does not mention {c.sleeve_id}"
 
 
+@pytest.mark.parametrize("study_id", ["L11", "L12", "L13"])
+def test_wave_two_studies_are_listed_by_the_shared_controls_their_docs_read_against(study_id):
+    """Batch review 27 br004: L11's primary d_t reads against the equal-weight
+    book, and L11-L13 each pre-register comparisons against both shared
+    controls, but the controls' lists (the Experiments screen's "used by")
+    missed them. A plain "the doc mentions it" check is too broad for the older
+    groups: L1, L3 and L4 name the equal-weight book only for guard B, the
+    lab-wide lottery check, and L4's doc rules the random control out."""
+    by_id = {c.sleeve_id: set(c.primary_for) | set(c.secondary_for) for c in lr.SHARED_CONTROLS}
+    doc = _doc(next(s for s in lr.LAB_STUDIES if s.study_id == study_id).doc_path)
+    for control in (lr.EQUAL_WEIGHT_SLEEVE_ID, lr.RANDOM_CONTROL_SLEEVE_ID):
+        assert control in doc
+        assert study_id in by_id[control], f"{control} does not list {study_id}"
+
+
 def test_planned_sleeves_match_the_lab_readme_cash_table():
     """lab_README's cash table counts 15 arms that could get paper cash; L9 gets none."""
     planned = lr.planned_sleeves()

@@ -1102,7 +1102,9 @@ class EodBarStore:
         2026-12-08: a Saturday ``start`` marked eight freshly filled symbols
         ``ohlc_missing`` and they were refetched and dropped on every run
         (``docs/known_issues/eod_bar_store_ohlc_non_session_start_2026_12.md``).
-        The common case (``ohlc_from <= lo``) never touches the database."""
+        ``ohlc_from <= lo`` (a session ``start``) never touches the database; a
+        non-session ``start`` probes every filled symbol, so a caller looping
+        over symbols passes one shared ``conn`` (``manifest``, ``estimate``)."""
         lo = max(start or cov.covered_from or "", cov.covered_from or "")
         if cov.ohlc_from is not None and cov.ohlc_from <= lo:
             return False
@@ -1363,26 +1365,33 @@ class EodBarStore:
         pending: List[Tuple[str, int]] = []
         free: List[Tuple[str, int]] = []
         rest: List[Tuple[str, int]] = []
-        for sym in dict.fromkeys(_sym(s) for s in symbols):
-            nbytes = 0
-            is_pending = False
-            for v in variants:
-                cov = covs[v].get(sym)
-                nbytes += self._bytes_needed(cov, ctx, start, end, need_ohlc, audit_all)
-                is_pending = is_pending or bool(cov and cov.status == STATUS_RESCALE_PENDING)
-            item = (sym, int(nbytes))
-            if sym == CALENDAR_SYMBOL:
-                first.append(item)
-            elif is_pending:
-                pending.append(item)
-            elif nbytes == 0:
-                free.append(item)
-            else:
-                rest.append(item)
+        # One connection for the OHLC row probes, as in ``manifest``: a weekend
+        # or holiday ``start`` probes every filled symbol, and a connection per
+        # symbol-variant re-ran the connect PRAGMAs thousands of times per job
+        # (batch review 27 br003/br005).
+        probe = self._conn() if need_ohlc else contextlib.nullcontext(None)
+        with probe as conn:
+            for sym in dict.fromkeys(_sym(s) for s in symbols):
+                nbytes = 0
+                is_pending = False
+                for v in variants:
+                    cov = covs[v].get(sym)
+                    nbytes += self._bytes_needed(cov, ctx, start, end, need_ohlc, audit_all, conn)
+                    is_pending = is_pending or bool(cov and cov.status == STATUS_RESCALE_PENDING)
+                item = (sym, int(nbytes))
+                if sym == CALENDAR_SYMBOL:
+                    first.append(item)
+                elif is_pending:
+                    pending.append(item)
+                elif nbytes == 0:
+                    free.append(item)
+                else:
+                    rest.append(item)
         return first + pending + free + rest
 
     def _bytes_needed(self, cov: Optional[Coverage], ctx: _JobContext, start: Optional[str], end: str,
-                      need_ohlc: bool, audit_all: bool) -> int:
+                      need_ohlc: bool, audit_all: bool,
+                      conn: Optional[sqlite3.Connection] = None) -> int:
         """Estimated FMP bytes to bring one symbol-variant up to date, from the
         ledger's own estimator (``fmp_usage.estimate_eod_bytes``) for each window
         the store will ask for."""
@@ -1401,7 +1410,7 @@ class EodBarStore:
             total += _estimate_bytes(start, cov.covered_from) + OVERLAP_SESSIONS * ROW_BYTES_ESTIMATE
         if need_ohlc:
             lo = max(start or cov.covered_from, cov.covered_from)
-            if self._ohlc_missing(cov, start):
+            if self._ohlc_missing(cov, start, conn):
                 total += _estimate_bytes(lo, cov.ohlc_from or cov.last_bar) + OVERLAP_SESSIONS * ROW_BYTES_ESTIMATE
         if not cov.checked_through or cov.checked_through < end:
             # A symbol FMP already answered past its last bar (halted, delisted)

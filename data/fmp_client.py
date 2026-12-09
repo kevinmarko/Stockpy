@@ -500,6 +500,16 @@ def _http_get(url: str, params: Dict[str, Any], timeout: float) -> requests.Resp
         return resp
 
 
+def _request_started(sent: float) -> float:
+    """When the request that produced this outcome was sent: ``sent``, or the
+    moment ``_http_get`` replayed it on a fresh connection after a pooled one
+    had been closed by the server. Both the response row and the transport-error
+    row time from here, so neither spans the dead connection's failure plus the
+    new handshake (batch review 26 br003, batch review 27 br002)."""
+    replay_sent = getattr(_http_local, "replay_sent", None)
+    return sent if replay_sent is None else replay_sent
+
+
 def reset_fmp_rate_limiter() -> None:
     """Clear ALL module-level client state: the spacing clock, the
     consecutive-failure run, any open cooldown, the once-per-process log
@@ -1093,8 +1103,10 @@ def _fmp_get(path: str, params: Optional[Dict[str, Any]] = None, *, job: Any = N
         try:
             resp = _http_get(url, query, timeout)
         except Exception as exc:
+            # A replay that failed too is timed from the replay (batch review 27 br002).
             fmp_usage.record(path, nbytes=None, status=None, kind="transport", job=job,
-                             elapsed_ms=(_perf_counter() - sent) * 1000.0, **attribution)
+                             elapsed_ms=(_perf_counter() - _request_started(sent)) * 1000.0,
+                             **attribution)
             # A transport error (read timeout / DNS / connection reset) is NOT
             # retried — an immediate retry of a timeout just times out again at
             # full cost — but it DOES count toward the cooldown, because from
@@ -1115,10 +1127,7 @@ def _fmp_get(path: str, params: Optional[Dict[str, Any]] = None, *, job: Any = N
             # otherwise print the key).
             raise FMPUnavailable(transport_error, kind="transport") from None
 
-        replay_sent = getattr(_http_local, "replay_sent", None)
-        if replay_sent is not None:
-            sent = replay_sent  # a stale keep-alive replay: time the replay only (br003)
-        elapsed_ms = (_perf_counter() - sent) * 1000.0
+        elapsed_ms = (_perf_counter() - _request_started(sent)) * 1000.0
         try:
             status = int(getattr(resp, "status_code", 200))
         except (TypeError, ValueError):

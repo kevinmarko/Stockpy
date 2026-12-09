@@ -254,6 +254,34 @@ class TestElapsedMsStaleConnectionReplay:
             fmp_client._http_local.replay_sent = None
         assert _elapsed_rows() == [123.5]        # 100.4235 - 100.3, not - 100.0
 
+    def test_a_failed_replay_is_timed_from_the_replay_too(self, meter, monkeypatch):
+        """Batch review 27 br002: the replay itself fails (ConnectionError on the
+        fresh connection). The one transport row must time that replay, not the
+        dead connection's failure plus the handshake plus the failed replay."""
+        import requests
+
+        monkeypatch.setattr(settings, "FMP_MIN_REQUEST_INTERVAL_SECONDS", 0.0)
+        reads = iter([100.0, 100.3, 100.4235])   # sent, replay sent, replay failed
+        monkeypatch.setattr(fmp_client, "_perf_counter", lambda: next(reads))
+
+        class _Down:
+            def get(self, *a, **k):
+                raise requests.exceptions.ConnectionError("closed by peer")
+
+            def close(self):
+                pass
+
+        monkeypatch.setattr(fmp_client._http_local, "session", _Down(), raising=False)
+        monkeypatch.setattr(fmp_client._http_local, "used", True, raising=False)
+        monkeypatch.setattr(fmp_client, "_new_http_session", lambda: _Down())
+        try:
+            with pytest.raises(fmp_client.FMPUnavailable):
+                fmp_client.quote("AAPL")
+        finally:
+            fmp_client._http_local.session = None
+            fmp_client._http_local.replay_sent = None
+        assert _elapsed_rows() == [123.5]        # 100.4235 - 100.3, not - 100.0
+
     def test_an_ordinary_request_is_unchanged_after_a_replay(self, meter, stopwatch):
         fmp_client._http_local.replay_sent = 50.0  # left over from an earlier replay
         with patch("data.fmp_client.requests.get", return_value=_ok_response()):

@@ -214,7 +214,7 @@ class _FakeStore:
 
 def _run_main(
     monkeypatch, tickers, store, get_cik=None, fetch_companyfacts=None, since=None,
-    extra_argv=(),
+    extra_argv=(), fetch_companyfacts_status=None, cik_map_loaded=True,
 ):
     monkeypatch.setattr(backfill, "HistoricalStore", lambda: store)
     # Explicit ticker lists never touch the network via resolve_universe, but
@@ -222,11 +222,20 @@ def _run_main(
     monkeypatch.setattr(
         backfill.edgar_fundamentals, "get_cik", get_cik or (lambda sym: f"CIK-{sym}")
     )
+    # ``fetch_companyfacts`` stubs keep their old meaning: an empty payload is
+    # SEC's 404 ("no companyfacts"). A transient failure is ``({}, False)``,
+    # passed as ``fetch_companyfacts_status`` (batch review 27 br001).
+    facts_fn = fetch_companyfacts or (lambda cik: _facts_with_one_filing())
+
+    def _status(cik):
+        facts = facts_fn(cik)
+        return facts, not facts
+
     monkeypatch.setattr(
-        backfill.edgar_fundamentals,
-        "fetch_companyfacts",
-        fetch_companyfacts or (lambda cik: _facts_with_one_filing()),
+        backfill.edgar_fundamentals, "fetch_companyfacts_status",
+        fetch_companyfacts_status or _status,
     )
+    monkeypatch.setattr(backfill.edgar_fundamentals, "cik_map_loaded", lambda: cik_map_loaded)
     argv = ["backfill_edgar_fundamentals.py", "--tickers", ",".join(tickers)]
     if since is not None:
         argv += ["--since", since]
@@ -483,6 +492,35 @@ class TestRunSummarySeparatesNoSecDataFromErrors:
         line = self._summary(caplog)
         assert "2 without SEC company data (ADR1, ETF1)" in line
         assert "1 errored (BAD)" in line
+
+    def test_a_failed_companyfacts_fetch_is_an_error_not_missing_sec_data(self, monkeypatch, caplog):
+        """Batch review 27 br001: a timeout or 5xx returns an empty payload too.
+        Only SEC's 404 means "no companyfacts"; anything else is an error."""
+        caplog.set_level("INFO")
+
+        def status(cik):
+            if cik == "CIK-ADR1":
+                return {}, True            # SEC answered 404
+            if cik == "CIK-DOWN":
+                return {}, False           # timeout / 5xx / breaker open
+            return _facts_with_one_filing(), False
+
+        _run_main(monkeypatch, ["AAPL", "ADR1", "DOWN"], _FakeStore(),
+                  fetch_companyfacts_status=status)
+        line = self._summary(caplog)
+        assert "1 without SEC company data (ADR1)" in line
+        assert "1 errored (DOWN)" in line
+
+    def test_an_unloadable_ticker_map_is_an_error_for_every_ticker(self, monkeypatch, caplog):
+        """Batch review 27 br001: SEC's ticker map could not be downloaded (no
+        stale copy on disk), so ``get_cik`` misses for every ticker. That is a
+        failed run, not 2 tickers SEC has no data for."""
+        caplog.set_level("INFO")
+        _run_main(monkeypatch, ["AAPL", "MSFT"], _FakeStore(),
+                  get_cik=lambda sym: None, cik_map_loaded=False)
+        line = self._summary(caplog)
+        assert "0 without SEC company data," in line
+        assert "2 errored (AAPL, MSFT)" in line
 
     def test_clean_run_reports_zero_of_each(self, monkeypatch, caplog):
         caplog.set_level("INFO")
