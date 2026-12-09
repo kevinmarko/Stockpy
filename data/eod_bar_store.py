@@ -93,7 +93,13 @@ from data.fmp_usage import DEFAULT_REFETCH_ALLOWANCE_MB as REFETCH_ALLOWANCE_MB 
 OVERLAP_SESSIONS = 5
 #: Bars in one weekly audit window (~2.8 KB).
 AUDIT_WINDOW_BARS = 20
-#: How often each symbol-variant is audited.
+#: Windows one audit compares: the oldest stored bars, then one random window
+#: of the rest (~5.6 KB together). FMP's dividend-adjusted revisions re-scale
+#: every bar before the revised event, so the oldest bars see every revision a
+#: random window would only sometimes reach (2026-12-09, option C of
+#: docs/known_issues/eod_bar_store_pickle_seed_vs_fmp_history_2026_12.md).
+AUDIT_WINDOWS = 2
+#: How often each symbol-variant is audited (both windows).
 AUDIT_INTERVAL = timedelta(days=7)
 #: "Exact" comparison: |a - b| <= 1e-12 * max(|a|, |b|). Only FMP rows are
 #: stored, so an unchanged answer compares equal bit for bit; the tolerance only
@@ -1206,24 +1212,35 @@ class EodBarStore:
 
     def _audit(self, conn: sqlite3.Connection, ctx: _JobContext, cov: Coverage, start: Optional[str],
                end: str) -> None:
-        """One random 20-bar window of old history, compared exactly; a mismatch
-        is a full refetch."""
+        """Old history compared exactly, in up to two 20-bar windows; a mismatch
+        in either is a full refetch.
+
+        First the oldest stored bars (step ``audit_oldest``): a dividend-adjusted
+        revision at date E re-scales every bar before E, so the first bars change
+        whatever E is, where a random window catches it only when it lands before
+        E. Then, when at least two windows fit, one seeded random window of the
+        remaining bars (step ``audit``) for a change confined to mid-history. The
+        top-up overlap is never audited (the top-up compares it)."""
         assert cov.last_bar is not None
         cutoff = _shift_sessions(cov.last_bar, -OVERLAP_SESSIONS)
         dates = [r[0] for r in conn.execute(
             "SELECT date FROM eod_bars WHERE variant = ? AND symbol = ? AND date < ? ORDER BY date",
             (cov.variant, cov.symbol, cutoff)).fetchall()]
         now = _now_utc_iso()
+        windows: List[Tuple[str, str, str]] = []
         if len(dates) >= AUDIT_WINDOW_BARS:
+            windows.append(("audit_oldest", dates[0], dates[AUDIT_WINDOW_BARS - 1]))
+        if len(dates) >= AUDIT_WINDOWS * AUDIT_WINDOW_BARS:
             rng = random.Random(f"{cov.variant}|{cov.symbol}|{ctx.now_et.date().isoformat()}")  # nosec B311 - window choice, not security
-            i = rng.randrange(0, len(dates) - AUDIT_WINDOW_BARS + 1)
-            lo, hi = dates[i], dates[i + AUDIT_WINDOW_BARS - 1]
+            i = rng.randrange(AUDIT_WINDOW_BARS, len(dates) - AUDIT_WINDOW_BARS + 1)
+            windows.append(("audit", dates[i], dates[i + AUDIT_WINDOW_BARS - 1]))
+        for step, lo, hi in windows:
             fetched = self._fetch(ctx, cov.variant, cov.symbol, lo, hi)
             stored = self._stored(conn, cov.variant, cov.symbol, lo, hi)
             # An empty answer (a delisted name FMP no longer serves) cannot be
             # compared and is not a re-adjustment: the stored rows stand.
             bad, n = _mismatched_dates(stored, fetched) if not fetched.empty else ([], 0)
-            self._log_compare(conn, ctx, cov.variant, cov.symbol, "audit", bad, n, None,
+            self._log_compare(conn, ctx, cov.variant, cov.symbol, step, bad, n, None,
                               "full_refetch" if bad else "ok")
             if bad:
                 self._full_refetch(conn, ctx, cov, start, end, "audit")
@@ -1419,7 +1436,7 @@ class EodBarStore:
             since = max(cov.last_bar, cov.checked_through) if cov.checked_through else cov.last_bar
             total += _estimate_bytes(since, end) + OVERLAP_SESSIONS * ROW_BYTES_ESTIMATE
         if self._audit_due(cov, ctx, audit_all):
-            total += AUDIT_WINDOW_BARS * ROW_BYTES_ESTIMATE
+            total += AUDIT_WINDOWS * AUDIT_WINDOW_BARS * ROW_BYTES_ESTIMATE
         return int(total)
 
     def run_job(self, name: str, symbols: Sequence[str], variants: Sequence[str], start: Optional[str], end: str,
