@@ -25,9 +25,13 @@ How (frozen per fill day, retry-safe)
 On the first eligible cycle of a fill day the sleeve's plan is frozen once to
 ``OUTPUT_DIR/lab_sleeves/plans/<group>/<arm>/<fill_day>.json``: the sleeve's NAV
 (``PAPER_LAB_ARM_CASH`` + realized P&L + dividend income + unrealized P&L), each
-name's live quote, and the target quantity ``weight x NAV / quote``. Every name
-is rebalanced to its target, kept names included, as ``simulate_book`` does on
-a fill day. A target name with no live quote is dropped and its weight is
+name's live quote, and the target quantity ``weight x NAV / quote``. Entries
+and exits always trade. A kept name (held before and after) is rebalanced only
+when it is off its target by at least ``REBALANCE_BAND_FRAC`` (5%) of the
+target quantity (operator decision of 2026-12-09); smaller differences are left
+alone, except in-band trims needed to fund the entries when the sleeve has no
+free cash. ``simulate_book`` (and the replay twin) still rebalance every name
+exactly, so the band is a small, disclosed paper tracking difference. A target name with no live quote is dropped and its weight is
 spread over the rest (the backtest's rule for a name it cannot buy). Each cycle
 then sends only ``target - held`` for every name, sells first, so a retry can
 never double a fill; ``OrderManager`` gives every order its deterministic
@@ -111,6 +115,13 @@ NOTIONAL_TOL = 0.01
 #: the sleeve's NAV is done (price drift between the plan's quotes and the fills;
 #: batch review #10). A larger shortfall keeps retrying.
 CASH_LIMITED_TOL_FRAC = 0.005
+#: Rebalance band (operator decision of 2026-12-09, lab_README dated note): a
+#: name held before and after the fill day whose remaining difference is under
+#: this share of its target quantity is left as it is. Entries and exits always
+#: trade; an in-band trim is added only to fund entries (``remaining_orders``).
+#: A module constant, not a setting: a lab method changes only through a dated
+#: lab_README amendment.
+REBALANCE_BAND_FRAC = 0.05
 #: Share of PIPELINE_STEP_TIMEOUT_SECONDS the order loop may use.
 _DEADLINE_FRACTION = 0.8
 
@@ -256,18 +267,55 @@ def _cash_limited_remainder(orders: Sequence[Tuple[str, str, float]], results: S
 
 
 def remaining_orders(target_qty: Mapping[str, float], held: Mapping[str, float],
-                     prices: Mapping[str, float]) -> List[Tuple[str, str, float]]:
-    """``[(symbol, side, qty)]`` taking ``held`` to ``target_qty`` (0 for a held
-    name not in the target), sells first then buys, each sorted by symbol. A
-    difference under ``QTY_TOL`` shares or ``NOTIONAL_TOL`` dollars is done."""
-    sells, buys = [], []
+                     prices: Mapping[str, float], *, free_cash: Optional[float] = None,
+                     band_frac: float = REBALANCE_BAND_FRAC) -> List[Tuple[str, str, float]]:
+    """``[(symbol, side, qty)]`` taking ``held`` toward ``target_qty`` (0 for a
+    held name not in the target), sells first then buys, each sorted by symbol.
+
+    A difference under ``QTY_TOL`` shares or ``NOTIONAL_TOL`` dollars is done.
+    Entries (nothing held) and exits (target 0) always trade. A kept name
+    (held before and after) trades only when its difference is at least
+    ``band_frac`` of its target quantity; an in-band difference is left alone,
+    with one exception: when the must-trade buys cost more than the must-trade
+    sells bring in plus ``free_cash`` (unknown or not finite counts as 0),
+    in-band trims (sells down to target) are added, largest notional first,
+    until the shortfall is covered, so entries are never starved by the band.
+    In-band top-up buys are never sent. A name with no finite price is never
+    banded away (its notional is unknown)."""
+    sells, buys, trims = [], [], []
+    must_buy = must_sell = 0.0
     for s in sorted(set(target_qty) | set(held)):
-        diff = float(target_qty.get(s, 0.0)) - float(held.get(s, 0.0))
+        tq = float(target_qty.get(s, 0.0))
+        hq = float(held.get(s, 0.0))
+        diff = tq - hq
         px = prices.get(s)
-        notional = abs(diff) * float(px) if px is not None and math.isfinite(float(px)) else float("inf")
+        pxf = float(px) if px is not None else float("nan")
+        known = math.isfinite(pxf)
+        notional = abs(diff) * pxf if known else float("inf")
         if abs(diff) < QTY_TOL or notional < NOTIONAL_TOL:
             continue
-        (buys if diff > 0 else sells).append((s, "buy" if diff > 0 else "sell", _qty(abs(diff))))
+        order = (s, "buy" if diff > 0 else "sell", _qty(abs(diff)))
+        kept = abs(hq) >= QTY_TOL and abs(tq) >= QTY_TOL
+        if kept and known and abs(diff) < band_frac * abs(tq) - 1e-12:
+            if diff < 0:
+                trims.append((notional, order))
+            continue
+        if diff > 0:
+            buys.append(order)
+            must_buy += notional if known else 0.0
+        else:
+            sells.append(order)
+            must_sell += notional if known else 0.0
+    free = float(free_cash) if free_cash is not None else 0.0
+    if not math.isfinite(free):
+        free = 0.0
+    shortfall = must_buy - must_sell - free
+    for notional, order in sorted(trims, key=lambda t: (-t[0], t[1][0])):
+        if shortfall <= 0:
+            break
+        sells.append(order)
+        shortfall -= notional
+    sells.sort(key=lambda o: o[0])
     return [o for o in sells + buys if o[2] > 0]
 
 
@@ -643,7 +691,8 @@ async def run_lab_sleeves(
                     "nav": equity, "invested": float(sum(tgt["weights"].values())),
                     "prices": {s: quotes[s] for s in sorted(set(target_qty) | set(held)) if s in quotes},
                     "target_qty": target_qty, "unfillable": unfillable,
-                    "rule": "target = weight x NAV / quote at plan time; every name rebalanced (simulate_book)",
+                    "rule": ("target = weight x NAV / quote at plan time; entries/exits always traded; kept names "
+                             "traded only when off target by >=5% of target (in-band trims added only to fund entries)"),
                 }
                 if not preview:
                     if not _may_persist():
@@ -656,15 +705,16 @@ async def run_lab_sleeves(
                             continue
                 row["plan_created"] = True
             row["nav"] = equity
-            orders = remaining_orders(plan.get("target_qty") or {}, held, {**plan.get("prices", {}), **quotes})
+            # Free sleeve cash: equity minus what it holds now (sells add their proceeds).
+            free = equity - sum(mv.values())
+            orders = remaining_orders(plan.get("target_qty") or {}, held, {**plan.get("prices", {}), **quotes},
+                                      free_cash=free, band_frac=REBALANCE_BAND_FRAC)
             status = read_status(output_dir, sid, fill)
             status.setdefault("attempts", 0)
             status["attempts"] = int(status["attempts"]) + (0 if preview else 1)
             status.update({"last_cycle": now.isoformat(), "remaining": len(orders),
                            "lag_sessions": _sessions_between(fill, today, is_trading_day)})
             results: List[Dict[str, Any]] = []
-            # Free sleeve cash: equity minus what it holds now (sells add their proceeds).
-            free = equity - sum(mv.values())
             for sym, side, qty in orders:
                 rec = {"symbol": sym, "side": side, "qty": qty}
                 results.append(rec)
