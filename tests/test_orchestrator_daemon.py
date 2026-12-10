@@ -140,6 +140,7 @@ class _FakeWatcherThread:
 
     _API_THREAD_NAMES = frozenset({
         "OrchestratorControlAPI", "PilotsAPI", "OrchestratorDaemon-settings-refresher",
+        "WatchAlertOutboxReplay",
     })
 
     instances: list["_FakeWatcherThread"] = []

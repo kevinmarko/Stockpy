@@ -5990,6 +5990,16 @@ class Settings(BaseSettings):
             "an alert whose text is not back by then goes out as the template alone."
         ),
     )
+    WATCH_ALERT_OUTBOX_MAX_AGE_HOURS: float = Field(
+        default=24.0,
+        ge=0,
+        description=(
+            "Watch alerts queued for the background dispatcher are kept in an outbox file "
+            "until pushed and replayed at the next daemon start.  An entry older than this "
+            "many hours is dropped (with a WARNING) instead of sent: a day-old edge alert "
+            "is misleading."
+        ),
+    )
     LLM_COMMENTARY_CACHE_PATH: str = Field(
         default="output/llm_commentary_cache.json",
         description=(

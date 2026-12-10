@@ -455,6 +455,24 @@ def run_forever(interval_seconds: int, *, dry_run: bool = False, strict: bool = 
             logger.error("Error restoring SIGTERM/SIGINT signal mask: %s", exc)
         return 1
 
+    # Alerts a previous run queued but never pushed (batch review 28 br007):
+    # replay them in a background thread so a slow ntfy cannot delay startup,
+    # before the first cycle can run.  Never blocks or aborts startup.
+    try:
+        def _replay_watch_outbox() -> None:
+            try:
+                from watch_engine import replay_watch_alert_outbox  # noqa: PLC0415
+
+                replay_watch_alert_outbox()
+            except Exception as exc:  # noqa: BLE001
+                logger.error("Watch alert outbox replay failed: %s", exc)
+
+        threading.Thread(
+            target=_replay_watch_outbox, daemon=True, name="WatchAlertOutboxReplay"
+        ).start()
+    except Exception as exc:  # noqa: BLE001
+        logger.error("Could not start the watch alert outbox replay: %s", exc)
+
     try:
         daemon.start()
     except Exception as exc:  # noqa: BLE001 - reported, then a clean exit code

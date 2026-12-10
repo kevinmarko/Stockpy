@@ -370,6 +370,7 @@ ALLOWED_KEYS: tuple[str, ...] = (
     "LLM_COMMENTARY_ALERT_BACKGROUND",    # bool: send alerts with commentary off the cycle (default True)
     "LLM_COMMENTARY_ALERT_MAX_CONCURRENCY",
     "LLM_COMMENTARY_ALERT_BATCH_DEADLINE_SECONDS",
+    "WATCH_ALERT_OUTBOX_MAX_AGE_HOURS",   # float: drop outbox alerts older than this at replay
     # Age bound (hours) for TRANSIENT last-call verdicts in llm/status_store.py
     # (non-secret scalar; auth/ok verdicts are fingerprint-bound, not age-bound).
     "LLM_STATUS_MAX_AGE_HOURS",
