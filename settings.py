@@ -3580,9 +3580,8 @@ class Settings(BaseSettings):
             "cached model is loaded and only inference (predict) runs. "
             "Behavior-preserving BETWEEN retrains (same fitted weights -> same "
             "forecast for repeated calls); only changes WHEN a fit happens. "
-            "When False (the default) every call retrains from scratch, matching "
-            "pre-persistence behavior exactly -- matches the FORECAST_USE_GARCH_SIGMA "
-            "opt-in convention. Requires TensorFlow/Prophet to be installed; a "
+            "When False every call retrains from scratch, matching "
+            "pre-persistence behavior exactly. Requires TensorFlow/Prophet to be installed; a "
             "missing library or a corrupt/unreadable cached artifact degrades to a "
             "fresh fit (never raises)."
         ),

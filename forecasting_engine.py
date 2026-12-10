@@ -1,4 +1,4 @@
-"""Multi-horizon price forecasting: ARIMA, Monte Carlo, Holt-Winters, Prophet, and a direct multi-step CNN-LSTM, blended (optionally skill-weighted by realized RMSE). Monte Carlo sigma is sourced from the GJR-GARCH estimator and models are fit once per ticker with strict train-only scaler fitting to eliminate lookahead bias; several optimizations (GARCH reuse, model persistence) are opt-in flags."""
+"""Multi-horizon price forecasting: ARIMA, Monte Carlo, Holt-Winters, Prophet, and a direct multi-step CNN-LSTM, blended (optionally skill-weighted by realized RMSE). Monte Carlo sigma is sourced from the GJR-GARCH estimator and models are fit once per ticker with strict train-only scaler fitting to eliminate lookahead bias; several optimizations (GARCH reuse, model persistence) are settings. The CNN-LSTM is retired (2026-12): it is no longer called."""
 
 # =============================================================================
 # MODULE: FORECASTING ENGINE
@@ -291,8 +291,9 @@ GUARD_REASON_CLAMP = "clamp"
 # level model with no skill record: once #1210 let it train on live symbols it
 # produced e.g. PBF 60d $156 against a $61.58 close (2026-11-19), inside the
 # F2 clamp band, and moved Forecast_30 by ~3% -- the advisory's own trigger
-# size. It still trains and its raw rows are still recorded, so F3 can score
-# it and admit it once it beats naive. See
+# size. Retired 2026-12: it is no longer trained or recorded and the gate
+# rejects it as retired (``forecast_tracker.RETIRED_MODEL_NAMES``); this set
+# is dead until the code is removed. Its history stays scored. See
 # docs/known_issues/cnn_lstm_unvalidated_in_published_blend_2026_11.md.
 BLEND_REQUIRES_GATE_ADMISSION = frozenset({MODEL_CNN_LSTM})
 
@@ -1269,7 +1270,7 @@ class ForecastingEngine:
         Deploys a Facebook Prophet implementation to generate 30-day baseline price predictions,
         extracting the yhat, yhat_lower, and yhat_upper confidence intervals.
 
-        Model persistence (2026-07, opt-in via ``settings.FORECAST_MODEL_PERSISTENCE_ENABLED``):
+        Model persistence (2026-07, on by default since 2026-11-21 via ``settings.FORECAST_MODEL_PERSISTENCE_ENABLED``):
         when a ``ticker`` is supplied and a fresh (within ``FORECAST_MODEL_RETRAIN_DAYS``)
         persisted model exists, skip ``model.fit()`` entirely and just call ``.predict()``
         on the loaded model -- Prophet's Stan MAP fit is expensive and was previously run
@@ -1828,7 +1829,7 @@ class ForecastingEngine:
         is specified. When TensorFlow is absent the engine degrades gracefully
         to zeros (never fabricated values).
 
-        Model persistence (2026-07, opt-in via ``settings.FORECAST_MODEL_PERSISTENCE_ENABLED``):
+        Model persistence (2026-07, on by default since 2026-11-21 via ``settings.FORECAST_MODEL_PERSISTENCE_ENABLED``):
         when a ``ticker`` is supplied on the direct multi-step path (``days_forward is
         None``) and a fresh (within ``FORECAST_MODEL_RETRAIN_DAYS``) persisted
         model+scalers exist, skip the 50-epoch fit entirely and just run inference
@@ -2689,15 +2690,15 @@ class ForecastingEngine:
             # on-disk artifact cache under a shared "UNKNOWN" key.
             persist_ticker = symbol if symbol and symbol != 'UNKNOWN' else None
 
-            # Train the CNN-LSTM ONCE (direct multi-step) and reuse its per-horizon
-            # outputs below, instead of retraining a fresh model per horizon.
+            # CNN-LSTM retired (archived 2026-12, docs/known_issues/
+            # cnn_lstm_unvalidated_in_published_blend_2026_11.md): it is no
+            # longer fitted or run. Zeros are this method's own "no forecast"
+            # value -- the value every host without TensorFlow, or with too
+            # little history, already produced -- so ``lstm_res > 0`` below is
+            # False, no ``cnn_lstm`` model forecast exists, no ledger row is
+            # recorded for it (never a fabricated 0.0), and every consumer sees
+            # exactly what it saw while CNN-LSTM was not admitted.
             lstm_multi: Dict[int, float] = {h: 0.0 for h in horizons}
-            if TENSORFLOW_AVAILABLE and history_df is not None and len(history_df) >= 70:
-                with self._phase("cnn_lstm"):
-                    lstm_multi = self.run_cnn_lstm_forecast(
-                        history_df, horizons=tuple(horizons), ticker=persist_ticker,
-                        persist=persist,
-                    )
 
             # Run Facebook Prophet ONCE (30-day only; it is expensive) and stash its
             # forecast so it can both feed the h=30 blend below AND populate the

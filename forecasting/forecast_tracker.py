@@ -166,6 +166,12 @@ ALL_MODEL_NAMES = (
     MODEL_NAIVE, MODEL_BLEND, MODEL_GATED_BLEND, MODEL_MONTE_CARLO_MEDIAN,
 )
 
+# Models archived 2026-12 (docs/known_issues/cnn_lstm_unvalidated_in_published_blend_2026_11.md):
+# no longer run, no new ledger rows. Kept in ALL_MODEL_NAMES so readers of the
+# historical rows still work; ``compute_naive_gate`` rejects them first, so old
+# stats can never admit one.
+RETIRED_MODEL_NAMES = frozenset({MODEL_CNN_LSTM})
+
 # Names that are recorded to ``forecast_errors`` for measurement but can
 # NEVER be a blend input (``ForecastingEngine._blend_with_skill`` only ever
 # blends models present in ``model_forecasts``, which never holds these).
@@ -714,6 +720,7 @@ GATE_REASON_NO_STATS = "no scored pairs"
 GATE_REASON_TOO_FEW = "too few scored pairs"
 GATE_REASON_NOT_BETTER = "does not beat naive by the required margin"
 GATE_REASON_NOT_PRODUCED = "admitted but produced no forecast this cycle"
+GATE_REASON_RETIRED = "retired (archived 2026-12)"
 
 
 def compute_naive_gate(
@@ -759,6 +766,10 @@ def compute_naive_gate(
     rejected: Dict[str, str] = {}
     inv: Dict[str, float] = {}
     for name in sorted(cand | {m for m in skill_stats if m not in NON_BLEND_MODEL_NAMES}):
+        if name in RETIRED_MODEL_NAMES:
+            # Retired: never admitted, whatever its old stats say.
+            rejected[name] = GATE_REASON_RETIRED
+            continue
         stats = skill_stats.get(name)
         if not stats:
             rejected[name] = GATE_REASON_NO_STATS
@@ -2006,8 +2017,8 @@ class ForecastTracker:
             conn.execute("ALTER TABLE forecast_errors ADD COLUMN gate_fallback INTEGER")
         if "gate_admitted" not in cols:
             conn.execute("ALTER TABLE forecast_errors ADD COLUMN gate_admitted TEXT")
-        # Published-blend composition (2026-11, CNN-LSTM kept out of the
-        # blend until F3-admitted): set ONLY on `blend` rows, the sorted
+        # Published-blend composition (2026-11; the CNN-LSTM was kept out of
+        # the blend until F3-admitted, and is retired since 2026-12): set ONLY on `blend` rows, the sorted
         # comma-separated models that carried weight. NULL on every other
         # model and on every row written before the column existed (never
         # backfilled: their composition was not recorded).
@@ -4310,7 +4321,7 @@ class ForecastTracker:
                 with self._lock:
                     conn = self._get_conn()
                     # No scorable_rows_sql here (2026-11 review): this read
-                    # drives the F3 gate (CNN-LSTM admission, gated_blend), so it
+                    # drives the F3 gate (per-model admission, gated_blend), so it
                     # keeps exactly its pre-rule input; compute_skill_vs_naive's
                     # min_price already drops sub-$1 pairs.
                     return conn.execute(
