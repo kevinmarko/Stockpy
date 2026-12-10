@@ -56,9 +56,13 @@ Two properties make this safe and correct:
   throttles already rely on, now extended to the cross-process case.)
 
 This is an ADDITIONAL outer layer, not a replacement for the existing
-in-process throttles -- both keep their own logic exactly as-is (preserving
-every existing fake-clock-based arithmetic test byte-for-byte); each gains
-one call to :func:`wait_turn` immediately before issuing the request.
+in-process throttles; each gains one call to :func:`wait_turn` immediately
+before issuing the request. EDGAR and GDELT call it with the defaults, which
+behave exactly as the original. FMP (2026-12-10) hands its in-process wait to
+it (``min_wait``) so a request sleeps once, here, and stamps the scheduled slot
+with up to half an interval of credit (``max_credit``, :func:`slot_stamp`):
+stamping the late wake had slowed every FMP request by the timer's lateness
+(docs/known_issues/fmp_throttle_late_wake_drift_2026_12.md).
 
 ``min_interval <= 0`` is a no-op with ZERO file I/O -- matches every other
 ``_MIN_REQUEST_INTERVAL_SECONDS=0`` "disable" convention in this codebase,
@@ -110,11 +114,64 @@ _nonfinite_warned = False
 _NONFINITE_INTERVAL_FALLBACK_SECONDS = 5.0
 
 
-def wait_turn(state_path: Path, min_interval: float) -> None:
+def slot_stamp(scheduled: float, woke: float, max_credit: float) -> float:
+    """The time to record as "the last request" after a throttle sleep.
+
+    A sleep never wakes exactly on time: macOS coalesces timers, so a 0.25 s
+    sleep wakes 5-10 ms late in a shell, ~66-130 ms late in the daemon's
+    launchd tier and ~190 ms late at Background QoS. Stamping the WAKE time
+    measures the next slot from that late moment, so every period becomes
+    interval + lateness and the lost time is never made up (the FMP quote pass
+    ran at 0.32-0.38 s per request against a 0.25 s interval:
+    docs/known_issues/fmp_throttle_late_wake_drift_2026_12.md). Stamping the
+    SCHEDULED slot instead keeps the long-run pace at the interval.
+
+    Two bounds keep that safe:
+
+    - never later than ``woke``: no stamp is ever in the future, so the
+      reboot guard in :func:`wait_turn` (``last > now`` means a prior boot)
+      stays valid;
+    - never earlier than ``woke - max_credit``: at most ``max_credit`` seconds
+      of lateness is forgiven, so two requests are always at least
+      ``interval - max_credit`` apart, however late a wake was.
+
+    ``max_credit`` of 0 returns ``woke``: exactly the old behavior.
+    """
+    return min(woke, max(scheduled, woke - max_credit))
+
+
+def _bounded(value: float, cap: float) -> float:
+    """``value`` limited to ``[0, cap]``; NaN, +/-inf and negatives become 0
+    (a broken credit or floor must never widen spacing past one interval or
+    shrink it to nothing)."""
+    try:
+        value = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    if not math.isfinite(value) or value <= 0:
+        return 0.0
+    return min(value, cap)
+
+
+def wait_turn(state_path: Path, min_interval: float, *, min_wait: float = 0.0,
+              max_credit: float = 0.0) -> bool:
     """Block the calling thread until at least ``min_interval`` seconds have
     elapsed since the last call to this function against ``state_path``,
     across every process on this machine holding a reference to the same
     path. See the module docstring for the full mechanism and rationale.
+
+    ``min_wait`` (seconds, relative, capped at one interval) is the caller's
+    own remaining in-process wait: the sleep here is at least that long, so a
+    caller with an in-process layer sleeps ONCE per request, here, instead of
+    twice. ``max_credit`` (seconds, capped at one interval) lets the stamp be
+    the scheduled slot rather than the late wake, by at most that much
+    (:func:`slot_stamp`). Both default to 0, which is exactly the original
+    behavior (EDGAR and GDELT keep it).
+
+    Returns True once spacing was applied and the stamp written; False on
+    every path that applied none (``min_interval <= 0``, no ``fcntl``, an
+    open/lock/read/write failure), so a caller can fall back to its own
+    in-process spacing.
 
     Never raises: any I/O failure (permission error, disk full, an
     unparseable state file left by a corrupted prior write) degrades to a
@@ -125,7 +182,7 @@ def wait_turn(state_path: Path, min_interval: float) -> None:
     """
     global _no_fcntl_warned, _nonfinite_warned
     if min_interval <= 0:
-        return
+        return False
     if not math.isfinite(min_interval):
         if not _nonfinite_warned:
             logger.warning(
@@ -144,7 +201,9 @@ def wait_turn(state_path: Path, min_interval: float) -> None:
                 "the caller's own in-process throttle applies."
             )
             _no_fcntl_warned = True
-        return
+        return False
+    floor = _bounded(min_wait, min_interval)
+    credit = _bounded(max_credit, min_interval)
 
     try:
         state_path.parent.mkdir(parents=True, exist_ok=True)
@@ -154,7 +213,9 @@ def wait_turn(state_path: Path, min_interval: float) -> None:
             "cross_process_throttle.wait_turn: could not open state file %s (%s) "
             "-- cross-process spacing skipped for this call.", state_path, exc,
         )
-        return
+        return False
+
+    applied = False
 
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
@@ -192,12 +253,20 @@ def wait_turn(state_path: Path, min_interval: float) -> None:
                 last = 0.0
 
             elapsed = now - last
-            if elapsed < min_interval:
-                time.sleep(min_interval - elapsed)
+            # At least the file's own remaining gap and at least the caller's
+            # in-process remaining wait: one sleep covers both layers.
+            wait = max(min_interval - elapsed, floor)
+            scheduled = now
+            if wait > 0:
+                scheduled = now + wait
+                time.sleep(wait)
 
-            stamp = f"{time.monotonic():.6f}".encode("ascii")
+            # The scheduled slot, not the (always late) wake, by at most
+            # `credit` seconds; credit 0 stamps the wake exactly as before.
+            stamp = f"{slot_stamp(scheduled, time.monotonic(), credit):.6f}".encode("ascii")
             os.pwrite(fd, stamp, 0)
             os.ftruncate(fd, len(stamp))
+            applied = True
         finally:
             fcntl.flock(fd, fcntl.LOCK_UN)
     except OSError as exc:
@@ -205,5 +274,7 @@ def wait_turn(state_path: Path, min_interval: float) -> None:
             "cross_process_throttle.wait_turn: lock/read/write failed for %s "
             "(%s) -- cross-process spacing skipped for this call.", state_path, exc,
         )
+        applied = False
     finally:
         os.close(fd)
+    return applied

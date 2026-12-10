@@ -56,7 +56,7 @@ All 32 settings live in `settings.py` under `# --- 25. Financial Modeling Prep (
 |---|---|---|---|
 | `FMP_BASE_URL` | `str` | `"https://financialmodelingprep.com/stable"` | Base URL every request is built from. The `/stable` family is the one the verified endpoint paths belong to. |
 | `FMP_TIMEOUT_SECONDS` | `float` | `10.0` | Per-request HTTP timeout. A timeout is a transport error: never retried, but counts toward `FMP_COOLDOWN_THRESHOLD`. |
-| `FMP_MIN_REQUEST_INTERVAL_SECONDS` | `float` | `0.25` | Minimum seconds between request issuance, shared process-wide across every FMP consumer (the budget is per-account). `0.25` = 240 req/min by construction. |
+| `FMP_MIN_REQUEST_INTERVAL_SECONDS` | `float` | `0.25` | Minimum seconds between request issuance, shared machine-wide across every FMP consumer and process (the budget is per-account). `0.25` = 240 req/min by construction. Spacing counts from each request's scheduled slot, crediting up to half an interval of timer lateness, so the interval is the real pace (at most 5 requests in any second, 241 in any minute): `docs/known_issues/fmp_throttle_late_wake_drift_2026_12.md`. |
 | `FMP_MAX_RETRIES` | `int` | `2` | Retries after a 429/5xx before giving up, with exponential backoff. Only 429/5xx are retried. |
 | `FMP_RETRY_BACKOFF_SECONDS` | `float` | `2.0` | Base seconds for retry backoff; attempt N waits `FMP_RETRY_BACKOFF_SECONDS * 2**N` unless the server sent `Retry-After`. |
 | `FMP_COOLDOWN_THRESHOLD` | `int` | `5` | Consecutive failed requests (429, 5xx, or transport error) after which FMP calls are skipped outright for `FMP_COOLDOWN_SECONDS`. |
