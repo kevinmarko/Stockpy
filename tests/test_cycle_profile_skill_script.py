@@ -345,7 +345,7 @@ def test_script_is_stdlib_only_and_read_only():
             roots.update(a.name.split(".")[0] for a in node.names)
         elif isinstance(node, ast.ImportFrom) and node.module:
             roots.add(node.module.split(".")[0])
-    assert roots <= {"__future__", "argparse", "json", "re", "sys", "collections", "datetime", "pathlib", "sqlite3", "statistics", "zoneinfo",
+    assert roots <= {"__future__", "argparse", "json", "re", "sys", "collections", "datetime", "pathlib", "sqlite3", "statistics", "zoneinfo", "math", "urllib",
                      "typing"}
     assert "open(p, \"r\"" in src and "\"w\"" not in src and "write_text" not in src
 
@@ -489,17 +489,26 @@ def fmp_cycle() -> list:
     ]
 
 
-def make_ledger(path: Path, rows, drop_columns: bool = False) -> Path:
-    """rows: (ts, path, bytes, caller, elapsed_ms)."""
+NO_LABEL_SCHEMA = ("CREATE TABLE requests (ts REAL NOT NULL, path TEXT, bytes INTEGER, "
+                   "caller TEXT, elapsed_ms REAL)")
+
+
+def make_ledger(path: Path, rows, drop_columns: bool = False, no_label: bool = False) -> Path:
+    """rows: (ts, path, bytes, caller, elapsed_ms[, label]); label defaults to 'daemon'."""
     conn = sqlite3.connect(str(path))
     conn.executescript("CREATE TABLE requests (ts REAL NOT NULL, path TEXT, bytes INTEGER)"
-                       if drop_columns else LEDGER_SCHEMA)
-    for ts, p, b, caller, el in rows:
+                       if drop_columns else (NO_LABEL_SCHEMA if no_label else LEDGER_SCHEMA))
+    for row in rows:
+        ts, p, b, caller, el = row[:5]
+        label = row[5] if len(row) > 5 else "daemon"
         if drop_columns:
             conn.execute("INSERT INTO requests(ts, path, bytes) VALUES (?,?,?)", (ts, p, b))
-        else:
+        elif no_label:
             conn.execute("INSERT INTO requests(ts, path, bytes, caller, elapsed_ms) VALUES (?,?,?,?,?)",
                          (ts, p, b, caller, el))
+        else:
+            conn.execute("INSERT INTO requests(ts, path, bytes, caller, elapsed_ms, label) "
+                         "VALUES (?,?,?,?,?,?)", (ts, p, b, caller, el, label))
     conn.commit()
     conn.close()
     return path
@@ -566,7 +575,8 @@ def test_fmp_per_step_stats(tmp_path, capsys):
     d = steps["data#1"]
     assert d["median_gap_s"] == 2.0 and d["seconds_per_request"] == 10.0
     assert d["median_elapsed_ms"] == 20.0  # the NULL elapsed row is ignored
-    assert {x["caller"] for x in d["top_callers"]} == {"fetch_bars", "fetch_quote"}  # part after last ':'
+    assert {x["caller"] for x in d["top_callers"]} == {"data.fmp_client:fetch_bars",
+                                                      "data.fmp_client:fetch_quote"}  # full caller
     one = steps["processing#1"]
     assert one["requests"] == 1 and one["median_gap_s"] is None and one["seconds_per_request"] == 15.0
 
@@ -606,9 +616,11 @@ def test_fmp_text_output_and_json_shape(tmp_path, capsys):
     assert "aftermarket-quote 1" in out and "(between steps)" in out and "unavailable" not in out
     assert cp.main(["--log", str(log), "--fmp-ledger", str(led), "--json"]) == 0
     (c,) = json.loads(capsys.readouterr().out)["cycles"]
-    assert set(c["fmp"]) == {"ledger", "window_resolution_s", "total_requests", "total_bytes",
-                             "attributed_requests", "attributed_share_pct", "steps", "between_steps"}
-    assert set(c["fmp"]["steps"][0]) == {"key", "nested_in", "seconds", "requests", "bytes", "top_paths",
+    assert set(c["fmp"]) == {"ledger", "window_resolution_s", "label", "label_column_missing",
+                             "malformed_rows", "other_processes", "total_requests", "total_bytes",
+                             "total_bytes_null_rows", "attributed_requests", "attributed_share_pct",
+                             "steps", "between_steps"}
+    assert set(c["fmp"]["steps"][0]) == {"key", "nested_in", "seconds", "requests", "bytes", "bytes_null_rows", "top_paths",
                                          "top_callers", "median_gap_s", "seconds_per_request",
                                          "median_elapsed_ms"}
 
@@ -641,12 +653,114 @@ def test_fmp_unreadable_db_and_missing_columns_unavailable(tmp_path, capsys):
 
 def test_fmp_ledger_never_written(tmp_path, capsys):
     led = make_ledger(tmp_path / "ledger.db", FMP_ROWS)
-    before = led.read_bytes()
+    before, mtime = led.read_bytes(), led.stat().st_mtime_ns
     log = write(tmp_path / "investyo.log", fmp_cycle())
     assert cp.main(["--log", str(log), "--fmp-ledger", str(led)]) == 0
     capsys.readouterr()
-    assert led.read_bytes() == before
-    assert sorted(p.name for p in tmp_path.iterdir()) == ["investyo.log", "ledger.db"]  # no -wal/-journal
+    assert led.read_bytes() == before and led.stat().st_mtime_ns == mtime
+    # a WAL reader may legitimately touch -shm, so only the main db file is checked
+
+
+def test_fmp_reads_uncheckpointed_wal_rows(tmp_path, capsys):
+    led = tmp_path / "ledger.db"
+    writer = sqlite3.connect(str(led))
+    writer.execute("PRAGMA journal_mode=WAL")
+    writer.execute("PRAGMA wal_autocheckpoint=0")
+    writer.executescript(LEDGER_SCHEMA)
+    writer.commit()
+    for ts, pth, b, caller, el in FMP_ROWS:
+        writer.execute("INSERT INTO requests(ts, path, bytes, caller, elapsed_ms, label) VALUES (?,?,?,?,?,?)",
+                       (ts, pth, b, caller, el, "daemon"))
+    writer.commit()  # rows live only in the -wal file; the writer stays open
+    try:
+        assert (tmp_path / "ledger.db-wal").stat().st_size > 0
+        log = write(tmp_path / "investyo.log", fmp_cycle())
+        assert cp.main(["--log", str(log), "--fmp-ledger", str(led), "--json"]) == 0
+        (c,) = json.loads(capsys.readouterr().out)["cycles"]
+        assert c["fmp"]["total_requests"] == 8 and c["fmp"]["attributed_requests"] == 6
+    finally:
+        writer.close()
+
+
+def test_fmp_ledger_path_with_query_characters(tmp_path, capsys):
+    odd = tmp_path / "odd?dir#x"
+    odd.mkdir()
+    led = make_ledger(odd / "ledger.db", FMP_ROWS)
+    log = write(tmp_path / "investyo.log", fmp_cycle())
+    assert cp.main(["--log", str(log), "--fmp-ledger", str(led), "--json"]) == 0
+    (c,) = json.loads(capsys.readouterr().out)["cycles"]
+    assert c["fmp"]["total_requests"] == 8
+
+
+def test_fmp_label_filter_excludes_other_processes(tmp_path, capsys):
+    rows = list(FMP_ROWS) + [
+        (et("10:00:11"), "quote", 7, "s:script", 1.0, "script:backfill"),  # inside the data window
+        (et("10:00:36"), "quote", 3, "u:api", 1.0, "uvicorn:pilots"),
+        (et("10:00:37"), "quote", 3, "u:api", 1.0, "uvicorn:pilots"),
+    ]
+    log = write(tmp_path / "investyo.log", fmp_cycle())
+    led = make_ledger(tmp_path / "ledger.db", rows)
+    assert cp.main(["--log", str(log), "--fmp-ledger", str(led), "--json"]) == 0
+    (c,) = json.loads(capsys.readouterr().out)["cycles"]
+    f = c["fmp"]
+    assert {s["key"]: s["requests"] for s in f["steps"]}["data#1"] == 2  # script row not counted
+    assert f["total_requests"] == 8
+    assert f["other_processes"]["requests"] == 3 and f["other_processes"]["bytes"] == 13
+    assert f["other_processes"]["by_label"] == [{"label": "uvicorn:pilots", "count": 2},
+                                                {"label": "script:backfill", "count": 1}]
+    assert cp.main(["--log", str(log), "--fmp-ledger", str(led)]) == 0
+    out = capsys.readouterr().out
+    assert "other processes: 3 req, 13 B, by label: uvicorn:pilots 2, script:backfill 1" in out
+    # --fmp-label all restores attributing every row
+    assert cp.main(["--log", str(log), "--fmp-ledger", str(led), "--fmp-label", "all", "--json"]) == 0
+    (c2,) = json.loads(capsys.readouterr().out)["cycles"]
+    assert c2["fmp"]["total_requests"] == 11 and c2["fmp"]["other_processes"]["requests"] == 0
+    # a specific other label
+    assert cp.main(["--log", str(log), "--fmp-ledger", str(led), "--fmp-label", "uvicorn:pilots",
+                    "--json"]) == 0
+    (c3,) = json.loads(capsys.readouterr().out)["cycles"]
+    assert c3["fmp"]["total_requests"] == 2
+
+
+def test_fmp_missing_label_column_falls_back_and_says_so(tmp_path, capsys):
+    log = write(tmp_path / "investyo.log", fmp_cycle())
+    led = make_ledger(tmp_path / "ledger.db", FMP_ROWS, no_label=True)
+    assert cp.main(["--log", str(log), "--fmp-ledger", str(led)]) == 0
+    out = capsys.readouterr().out
+    assert "fmp requests: 8 total" in out and "no 'label' column" in out
+
+
+def test_fmp_null_bytes_are_unmeasured_not_zero(tmp_path, capsys):
+    rows = [r for r in FMP_ROWS if r[1] != "aftermarket-quote" or r[0] != et("10:00:12")]
+    rows.append((et("10:00:12"), "aftermarket-quote", None, "data.fmp_client:fetch_quote", None))
+    log = write(tmp_path / "investyo.log", fmp_cycle())
+    led = make_ledger(tmp_path / "ledger.db", rows)
+    assert cp.main(["--log", str(log), "--fmp-ledger", str(led), "--json"]) == 0
+    (c,) = json.loads(capsys.readouterr().out)["cycles"]
+    f = c["fmp"]
+    d = {s["key"]: s for s in f["steps"]}["data#1"]
+    assert d["requests"] == 2 and d["bytes"] == 100 and d["bytes_null_rows"] == 1
+    assert f["total_bytes"] == 240 and f["total_bytes_null_rows"] == 1
+    assert cp.main(["--log", str(log), "--fmp-ledger", str(led)]) == 0
+    out = capsys.readouterr().out
+    assert "100 B (1 rows unmeasured)" in out and "240 B (1 rows unmeasured)" in out
+
+
+def test_fmp_malformed_rows_are_skipped_and_counted(tmp_path, capsys):
+    log = write(tmp_path / "investyo.log", fmp_cycle())
+    led = make_ledger(tmp_path / "ledger.db", FMP_ROWS)
+    conn = sqlite3.connect(str(led))
+    conn.execute("INSERT INTO requests(ts, path, bytes, caller, elapsed_ms, label) VALUES (?,?,?,?,?,?)",
+                 (et("10:00:13"), "quote", "not-a-number", "a:b", None, "daemon"))
+    conn.execute("INSERT INTO requests(ts, path, bytes, caller, elapsed_ms, label) VALUES (?,?,?,?,?,?)",
+                 (et("10:00:14"), "quote", 5, "a:b", "slow", "daemon"))
+    conn.commit()
+    conn.close()
+    assert cp.main(["--log", str(log), "--fmp-ledger", str(led), "--json"]) == 0
+    (c,) = json.loads(capsys.readouterr().out)["cycles"]
+    assert c["fmp"]["malformed_rows"] == 2 and c["fmp"]["total_requests"] == 8
+    assert cp.main(["--log", str(log), "--fmp-ledger", str(led)]) == 0
+    assert "malformed ledger rows skipped: 2" in capsys.readouterr().out
 
 
 def test_output_without_fmp_has_no_fmp_trace(tmp_path, capsys):

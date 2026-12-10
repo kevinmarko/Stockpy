@@ -33,6 +33,7 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import math
 import sqlite3
 import statistics
 import sys
@@ -41,6 +42,7 @@ from collections.abc import Iterable
 from datetime import datetime
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
 NESTING_STEPS = ("run_pipeline",)  # steps that contain the steps logged just before them
@@ -50,6 +52,7 @@ DEFAULT_FMP_LEDGER = Path.home() / ".stockpy_local" / "fmp_usage" / "ledger.db"
 LOG_TZ = ZoneInfo("America/New_York")  # the Mac's local zone: log timestamps are naive local time
 STEP_WINDOW_TAIL_S = 1.0  # log resolution is 1 s, so a step's window ends 1 s after its log line
 FMP_REQUIRED_COLUMNS = ("ts", "path", "bytes", "caller", "elapsed_ms")
+DEFAULT_FMP_LABEL = "daemon"  # requests.label of the orchestrator daemon process
 BETWEEN_STEPS = "(between steps)"
 FMP_TOP_PATHS = 8
 FMP_TOP_CALLERS = 5
@@ -524,15 +527,24 @@ def _clean_path(path: Any) -> str:
 
 def _clean_caller(caller: Any) -> str:
     text = str(caller) if caller is not None else ""
-    return text.rsplit(":", 1)[-1] or "(unknown)"
+    return text or "(unknown)"
 
 
-def load_fmp_requests(ledger: Path, lo: float, hi: float) -> list[tuple[float, str, int, str, float | None]]:
-    """Read-only fetch of ledger rows with lo <= ts < hi. Raises FmpUnavailable."""
+# One ledger row: (ts, path, bytes or None, caller, elapsed_ms or None, label or None)
+FmpRow = tuple
+
+
+def load_fmp_requests(ledger: Path, lo: float, hi: float) -> tuple[list[FmpRow], int, bool]:
+    """Read-only fetch of ledger rows with lo <= ts < hi.
+
+    Returns (rows, malformed_rows, label_column_missing). Raises FmpUnavailable.
+    The DB is opened ``mode=ro`` WITHOUT ``immutable``: the ledger is a WAL database
+    and immutable=1 makes SQLite ignore the -wal file, hiding the newest rows.
+    """
     if not ledger.is_file():
         raise FmpUnavailable("ledger file not found: %s" % ledger)
     try:
-        conn = sqlite3.connect("file:%s?mode=ro&immutable=1" % ledger, uri=True)
+        conn = sqlite3.connect("file:%s?mode=ro" % quote(str(ledger)), uri=True)
     except sqlite3.Error as exc:
         raise FmpUnavailable("cannot open ledger %s: %s" % (ledger, exc)) from exc
     try:
@@ -542,25 +554,47 @@ def load_fmp_requests(ledger: Path, lo: float, hi: float) -> list[tuple[float, s
         missing = [c for c in FMP_REQUIRED_COLUMNS if c not in cols]
         if missing:
             raise FmpUnavailable("ledger 'requests' table lacks column(s): %s" % ", ".join(missing))
-        rows = conn.execute("SELECT ts, path, bytes, caller, elapsed_ms FROM requests "
-                            "WHERE ts >= ? AND ts < ? ORDER BY ts", (lo, hi)).fetchall()
+        has_label = "label" in cols
+        raw = conn.execute("SELECT ts, path, bytes, caller, elapsed_ms, %s FROM requests "
+                           "WHERE ts >= ? AND ts < ? ORDER BY ts" % ("label" if has_label else "NULL"),
+                           (lo, hi)).fetchall()
     except sqlite3.Error as exc:
         raise FmpUnavailable("cannot read ledger %s: %s" % (ledger, exc)) from exc
     finally:
         conn.close()
-    return [(float(t), _clean_path(p), int(b or 0), _clean_caller(c), None if e is None else float(e))
-            for t, p, b, c, e in rows if t is not None]
+    rows: list[FmpRow] = []
+    malformed = 0
+    for t, pth, b, c, e, lab in raw:
+        try:
+            ts = float(t)
+            nbytes = None if b is None else int(b)
+            elapsed = None if e is None else float(e)
+        except (ValueError, TypeError, OverflowError):
+            malformed += 1
+            continue
+        if not math.isfinite(ts):
+            malformed += 1
+            continue
+        rows.append((ts, _clean_path(pth), nbytes, _clean_caller(c), elapsed,
+                     None if lab is None else str(lab)))
+    return rows, malformed, not has_label
 
 
-def _fmp_bucket(reqs: list[tuple[float, str, int, str, float | None]], seconds: float | None) -> dict[str, Any]:
+def _sum_bytes(reqs: list[FmpRow]) -> tuple[int, int]:
+    """(partial byte sum over measured rows, number of rows whose bytes are NULL)."""
+    return (sum(r[2] for r in reqs if r[2] is not None), sum(1 for r in reqs if r[2] is None))
+
+
+def _fmp_bucket(reqs: list[FmpRow], seconds: float | None) -> dict[str, Any]:
     n = len(reqs)
     paths = Counter(r[1] for r in reqs)
     callers = Counter(r[3] for r in reqs)
     ts = sorted(r[0] for r in reqs)
     gaps = [b - a for a, b in zip(ts, ts[1:])]
     elapsed = [r[4] for r in reqs if r[4] is not None]
+    nbytes, null_rows = _sum_bytes(reqs)
     return {
-        "requests": n, "bytes": sum(r[2] for r in reqs),
+        "requests": n, "bytes": nbytes, "bytes_null_rows": null_rows,
         "top_paths": [{"path": k, "count": v} for k, v in paths.most_common(FMP_TOP_PATHS)],
         "top_callers": [{"caller": k, "count": v} for k, v in callers.most_common(FMP_TOP_CALLERS)],
         "median_gap_s": round(statistics.median(gaps), 3) if n >= 2 else None,
@@ -569,7 +603,7 @@ def _fmp_bucket(reqs: list[tuple[float, str, int, str, float | None]], seconds: 
     }
 
 
-def attribute_fmp(summary: dict[str, Any], ledger: Path) -> dict[str, Any]:
+def attribute_fmp(summary: dict[str, Any], ledger: Path, label: str = DEFAULT_FMP_LABEL) -> dict[str, Any]:
     """Attribute every ledger request in the cycle to the innermost step window containing it.
 
     A step's window is [log_time - secs, log_time + 1 s) (the log has 1 s resolution). Nested
@@ -586,7 +620,12 @@ def attribute_fmp(summary: dict[str, Any], ledger: Path) -> dict[str, Any]:
     c_end = _epoch(_ts(summary["end"] or summary["last_seen"])) + STEP_WINDOW_TAIL_S
     lo = min([c_start] + [w[1] for w in wins])
     hi = max([c_end] + [w[2] for w in wins])
-    reqs = load_fmp_requests(ledger, lo, hi)
+    all_rows, malformed, label_missing = load_fmp_requests(ledger, lo, hi)
+    if label == "all" or label_missing:
+        reqs, others = all_rows, []
+    else:
+        reqs = [r for r in all_rows if r[5] == label]
+        others = [r for r in all_rows if r[5] != label]
     buckets: dict[int, list] = {i: [] for i in range(len(steps))}
     between: list = []
     for req in reqs:
@@ -604,9 +643,15 @@ def attribute_fmp(summary: dict[str, Any], ledger: Path) -> dict[str, Any]:
         out_steps.append(b)
     attributed = sum(b["requests"] for b in out_steps)
     total = len(reqs)
+    total_bytes, total_null = _sum_bytes(reqs)
+    by_label = Counter(r[5] if r[5] is not None else "(none)" for r in others)
+    o_bytes, o_null = _sum_bytes(others)
     return {
         "ledger": str(ledger), "window_resolution_s": 1.0,
-        "total_requests": total, "total_bytes": sum(r[2] for r in reqs),
+        "label": label, "label_column_missing": label_missing, "malformed_rows": malformed,
+        "other_processes": {"requests": len(others), "bytes": o_bytes, "bytes_null_rows": o_null,
+                            "by_label": [{"label": k, "count": v} for k, v in by_label.most_common()]},
+        "total_requests": total, "total_bytes": total_bytes, "total_bytes_null_rows": total_null,
         "attributed_requests": attributed,
         "attributed_share_pct": round(100.0 * attributed / total, 1) if total else None,
         "steps": out_steps, "between_steps": _fmp_bucket(between, None),
@@ -630,19 +675,34 @@ def fmp_diff(now: dict[str, Any], base: dict[str, Any]) -> list[dict[str, Any]]:
     return out
 
 
-def _fmt_bytes(n: int) -> str:
-    return "%.2f MB" % (n / 1e6) if n >= 1e5 else "%d B" % n
+def _fmt_bytes(n: int, null_rows: int = 0) -> str:
+    text = "%.2f MB" % (n / 1e6) if n >= 1e5 else "%d B" % n
+    return text + (" (%d rows unmeasured)" % null_rows if null_rows else "")
 
 
 def render_fmp(f: dict[str, Any]) -> list[str]:
     share = "n/a" if f["attributed_share_pct"] is None else "%.1f%%" % f["attributed_share_pct"]
     out = ["fmp requests: %d total, %s; %d attributed to steps (%s); step windows have 1-second log "
            "resolution, so boundary requests can land in a neighbor"
-           % (f["total_requests"], _fmt_bytes(f["total_bytes"]), f["attributed_requests"], share)]
+           % (f["total_requests"], _fmt_bytes(f["total_bytes"], f["total_bytes_null_rows"]),
+              f["attributed_requests"], share)]
+    if f["label_column_missing"]:
+        out.append("ledger has no 'label' column: rows from every process are attributed")
+    elif f["label"] == "all":
+        out.append("label filter: all (rows from every process are attributed)")
+    else:
+        out.append("label filter: %s" % f["label"])
+    o = f["other_processes"]
+    if o["requests"]:
+        out.append("other processes: %d req, %s, by label: %s" % (
+            o["requests"], _fmt_bytes(o["bytes"], o["bytes_null_rows"]),
+            ", ".join("%s %d" % (x["label"], x["count"]) for x in o["by_label"])))
+    if f["malformed_rows"]:
+        out.append("malformed ledger rows skipped: %d" % f["malformed_rows"])
     rows = f["steps"] + [dict(f["between_steps"], key=BETWEEN_STEPS, nested_in=None, seconds=None)]
     for r in rows:
         label = ("  " if r.get("nested_in") else "") + r["key"]
-        line = "  %-32s %6d req %10s" % (label, r["requests"], _fmt_bytes(r["bytes"]))
+        line = "  %-32s %6d req %10s" % (label, r["requests"], _fmt_bytes(r["bytes"], r["bytes_null_rows"]))
         if r["requests"]:
             if r["seconds_per_request"] is not None:
                 line += "  %.3f s/req" % r["seconds_per_request"]
@@ -681,6 +741,9 @@ def main(argv: list[str] | None = None) -> int:
                     help="attribute FMP ledger requests to each step by time window")
     ap.add_argument("--fmp-ledger", help="FMP ledger path (implies --fmp; default "
                                          "~/.stockpy_local/fmp_usage/ledger.db)")
+    ap.add_argument("--fmp-label", default=DEFAULT_FMP_LABEL,
+                    help="only attribute ledger rows with this requests.label (default daemon; "
+                         "'all' = every process); other labels are reported on one line")
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args(argv)
     use_fmp = bool(args.fmp or args.fmp_ledger)
@@ -718,7 +781,7 @@ def main(argv: list[str] | None = None) -> int:
         targets = list(picked) + ([base] if base is not None and not any(base is s for s in picked) else [])
         try:
             for s in targets:
-                s["fmp"] = attribute_fmp(s, ledger)
+                s["fmp"] = attribute_fmp(s, ledger, args.fmp_label)
         except FmpUnavailable as exc:
             fmp_note = str(exc)
             for s in targets:

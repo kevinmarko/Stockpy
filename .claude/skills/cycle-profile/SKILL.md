@@ -54,6 +54,7 @@ python3 .claude/skills/cycle-profile/scripts/cycle_profile.py --include-rotated 
 | `--top-floods K` | How many log templates to list (default 10) |
 | `--fmp` | Also attribute FMP requests from the local byte ledger to each step (see "FMP attribution") |
 | `--fmp-ledger PATH` | Ledger to read (implies `--fmp`). Default `~/.stockpy_local/fmp_usage/ledger.db` |
+| `--fmp-label LABEL` | Only attribute ledger rows with this `label` (default `daemon`; `all` = every process) |
 | `--json` | Machine-readable output for further processing (with `--fmp`, each cycle gets an `fmp` object) |
 
 Exit 2 means no readable log, no cycle, or an unknown baseline; it says which.
@@ -141,8 +142,8 @@ strategy, forecasting and ledger fields, and the flood templates whose counts ch
 ## FMP attribution (`--fmp`)
 
 Answers "which step made these FMP calls". The script joins the log's step
-timings with the FMP byte ledger (`requests` table, opened strictly
-read-only) and puts every request that falls inside the cycle in exactly one
+timings with the FMP byte ledger (`requests` table, opened `mode=ro`, never
+written) and puts every request that falls inside the cycle in exactly one
 bucket, so the per-step counts add up to the cycle total.
 
 - **Window.** A step's window is `[end - secs, end + 1 s)`, where `end` is its
@@ -153,12 +154,25 @@ bucket, so the per-step counts add up to the cycle total.
   goes to `(between steps)`.
 - **Attributed share.** Requests in steps over all requests in the cycle. A low
   share means the work happens between steps (look at that bucket's callers).
-- **Per step:** requests, bytes, top paths and callers (the part after the
-  last `:`), median gap between requests, seconds per request (step seconds
+- **Per step:** requests, bytes, top paths and callers (full `module:function`), median gap between requests, seconds per request (step seconds
   over request count: a latency-or-pacing hint, not a measured latency) and
   median `elapsed_ms` when the ledger has it. A step with 0 requests shows 0
   and no gap or latency numbers.
 - **With a baseline**, the diff adds request counts and seconds per request per step.
+- **Which rows.** Only rows with `label = daemon` (the orchestrator process) are
+  attributed. Rows from other processes in the same window (`uvicorn:<app>`,
+  `script:<mod>`, ...) never enter a step; they appear on one line per cycle,
+  `other processes: N req, B bytes, by label: ...`. `--fmp-label LABEL` picks a
+  different label and `--fmp-label all` attributes every row. A ledger without a
+  `label` column falls back to all rows and says so.
+- **Bytes.** A NULL `bytes` is not 0: the figure is then a partial sum marked
+  `(N rows unmeasured)` (JSON `bytes_null_rows`). Rows with a malformed `ts`,
+  `bytes` or `elapsed_ms` are skipped and counted (`malformed rows skipped: N`,
+  JSON `malformed_rows`).
+- **Known limits.** Requests near the boundary of back-to-back cycles can be
+  counted in both cycles' totals (windows overlap by up to a second). In the
+  repeated fall-back DST hour a clock time is ambiguous and the first reading
+  wins.
 - **Unavailable.** A missing or unreadable ledger, or one without the
   `ts`, `path`, `bytes`, `caller`, `elapsed_ms` columns, prints
   `fmp attribution unavailable: <reason>` (JSON: `"fmp": {"unavailable": ...}`)
@@ -200,7 +214,9 @@ data: a price pull in `data` that `processing` later reads is `data`'s call.
   cycle costs a full FMP pull (see `fmp-usage-measure` for what that is).
 - **Never write to the log or the databases.** The script opens log files
   read-only. If you need a DB for a follow-up (the paper ledgers, the FMP byte
-  ledger), open SQLite with `file:...?mode=ro&immutable=1`.
+  ledger), open SQLite with `file:...?mode=ro`. Add `&immutable=1` only for a file that
+  is not being written: the FMP ledger is a WAL database, and `immutable=1`
+  ignores its `-wal` file, hiding the newest (uncheckpointed) rows.
 - **Do not diagnose from one cycle against nothing.** "Strategy is 45% of the
   cycle" is a share; "strategy went from 224 s to 612 s" is a finding. Get the
   baseline.
