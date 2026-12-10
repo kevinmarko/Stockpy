@@ -20,6 +20,9 @@ symbols replaced by placeholders) counted per cycle. A template repeated at
 least 0.8 x the cycle's symbol count is flagged per-symbol repetition, the
 signature of per-cycle work running inside a per-symbol loop.
 
+With --fmp (or --fmp-ledger PATH) it also attributes each FMP ledger request (opened read-only)
+to the innermost step window containing it, see SKILL.md "FMP attribution".
+
 A cycle cut by a restart (or still running) is reported incomplete: its end and
 wall seconds are null, never invented. Times are ET wall clock as logged.
 Malformed lines are skipped and counted. Nothing is written and no network is
@@ -30,16 +33,26 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import sqlite3
+import statistics
 import sys
 from collections import Counter
 from collections.abc import Iterable
 from datetime import datetime
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 NESTING_STEPS = ("run_pipeline",)  # steps that contain the steps logged just before them
 PER_SYMBOL_FRACTION = 0.8
 DEFAULT_LOG = Path.home() / ".stockpy_local" / "logs" / "investyo.log"
+DEFAULT_FMP_LEDGER = Path.home() / ".stockpy_local" / "fmp_usage" / "ledger.db"
+LOG_TZ = ZoneInfo("America/New_York")  # the Mac's local zone: log timestamps are naive local time
+STEP_WINDOW_TAIL_S = 1.0  # log resolution is 1 s, so a step's window ends 1 s after its log line
+FMP_REQUIRED_COLUMNS = ("ts", "path", "bytes", "caller", "elapsed_ms")
+BETWEEN_STEPS = "(between steps)"
+FMP_TOP_PATHS = 8
+FMP_TOP_CALLERS = 5
 
 _TS_FMT = "%Y-%m-%d %H:%M:%S"
 RECORD_RE = re.compile(r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)\s+([A-Z]+)\s+(\S+) \u2014 (.*)$")
@@ -495,6 +508,165 @@ def render_diff(d: dict[str, Any]) -> list[str]:
     return out
 
 
+class FmpUnavailable(Exception):
+    """The FMP ledger cannot be read; the message is the reason shown to the operator."""
+
+
+def _epoch(naive: datetime) -> float:
+    """A naive ET log timestamp as epoch seconds (UTC)."""
+    return naive.replace(tzinfo=LOG_TZ).timestamp()
+
+
+def _clean_path(path: Any) -> str:
+    text = str(path) if path is not None else ""
+    return text.split("?", 1)[0] or "(none)"
+
+
+def _clean_caller(caller: Any) -> str:
+    text = str(caller) if caller is not None else ""
+    return text.rsplit(":", 1)[-1] or "(unknown)"
+
+
+def load_fmp_requests(ledger: Path, lo: float, hi: float) -> list[tuple[float, str, int, str, float | None]]:
+    """Read-only fetch of ledger rows with lo <= ts < hi. Raises FmpUnavailable."""
+    if not ledger.is_file():
+        raise FmpUnavailable("ledger file not found: %s" % ledger)
+    try:
+        conn = sqlite3.connect("file:%s?mode=ro&immutable=1" % ledger, uri=True)
+    except sqlite3.Error as exc:
+        raise FmpUnavailable("cannot open ledger %s: %s" % (ledger, exc)) from exc
+    try:
+        cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(requests)").fetchall()}
+        if not cols:
+            raise FmpUnavailable("ledger has no 'requests' table")
+        missing = [c for c in FMP_REQUIRED_COLUMNS if c not in cols]
+        if missing:
+            raise FmpUnavailable("ledger 'requests' table lacks column(s): %s" % ", ".join(missing))
+        rows = conn.execute("SELECT ts, path, bytes, caller, elapsed_ms FROM requests "
+                            "WHERE ts >= ? AND ts < ? ORDER BY ts", (lo, hi)).fetchall()
+    except sqlite3.Error as exc:
+        raise FmpUnavailable("cannot read ledger %s: %s" % (ledger, exc)) from exc
+    finally:
+        conn.close()
+    return [(float(t), _clean_path(p), int(b or 0), _clean_caller(c), None if e is None else float(e))
+            for t, p, b, c, e in rows if t is not None]
+
+
+def _fmp_bucket(reqs: list[tuple[float, str, int, str, float | None]], seconds: float | None) -> dict[str, Any]:
+    n = len(reqs)
+    paths = Counter(r[1] for r in reqs)
+    callers = Counter(r[3] for r in reqs)
+    ts = sorted(r[0] for r in reqs)
+    gaps = [b - a for a, b in zip(ts, ts[1:])]
+    elapsed = [r[4] for r in reqs if r[4] is not None]
+    return {
+        "requests": n, "bytes": sum(r[2] for r in reqs),
+        "top_paths": [{"path": k, "count": v} for k, v in paths.most_common(FMP_TOP_PATHS)],
+        "top_callers": [{"caller": k, "count": v} for k, v in callers.most_common(FMP_TOP_CALLERS)],
+        "median_gap_s": round(statistics.median(gaps), 3) if n >= 2 else None,
+        "seconds_per_request": round(seconds / n, 3) if n and seconds is not None else None,
+        "median_elapsed_ms": round(statistics.median(elapsed), 1) if elapsed else None,
+    }
+
+
+def attribute_fmp(summary: dict[str, Any], ledger: Path) -> dict[str, Any]:
+    """Attribute every ledger request in the cycle to the innermost step window containing it.
+
+    A step's window is [log_time - secs, log_time + 1 s) (the log has 1 s resolution). Nested
+    steps beat run_pipeline, which only keeps requests outside every nested step. Each request
+    lands in exactly one bucket, so the buckets sum to the cycle total. All paths are counted.
+    """
+    steps = summary["steps"]
+    wins = []  # (rank, start, end, index); lower rank = more specific
+    for i, r in enumerate(steps):
+        end = _epoch(_ts(r["at"]))
+        rank = 0 if r["nested_in"] else (2 if r["name"] in NESTING_STEPS else 1)
+        wins.append((rank, end - r["seconds"], end + STEP_WINDOW_TAIL_S, i))
+    c_start = _epoch(_ts(summary["start"]))
+    c_end = _epoch(_ts(summary["end"] or summary["last_seen"])) + STEP_WINDOW_TAIL_S
+    lo = min([c_start] + [w[1] for w in wins])
+    hi = max([c_end] + [w[2] for w in wins])
+    reqs = load_fmp_requests(ledger, lo, hi)
+    buckets: dict[int, list] = {i: [] for i in range(len(steps))}
+    between: list = []
+    for req in reqs:
+        hits = [w for w in wins if w[1] <= req[0] < w[2]]
+        if hits:
+            # most specific rank first, then the step that started most recently
+            best = min(hits, key=lambda w: (w[0], -w[1], -w[3]))
+            buckets[best[3]].append(req)
+        else:
+            between.append(req)
+    out_steps = []
+    for i, r in enumerate(steps):
+        b = _fmp_bucket(buckets[i], r["seconds"])
+        b.update({"key": r["key"], "nested_in": r["nested_in"], "seconds": r["seconds"]})
+        out_steps.append(b)
+    attributed = sum(b["requests"] for b in out_steps)
+    total = len(reqs)
+    return {
+        "ledger": str(ledger), "window_resolution_s": 1.0,
+        "total_requests": total, "total_bytes": sum(r[2] for r in reqs),
+        "attributed_requests": attributed,
+        "attributed_share_pct": round(100.0 * attributed / total, 1) if total else None,
+        "steps": out_steps, "between_steps": _fmp_bucket(between, None),
+    }
+
+
+def fmp_diff(now: dict[str, Any], base: dict[str, Any]) -> list[dict[str, Any]]:
+    bmap = {r["key"]: r for r in base["steps"]}
+    nmap = {r["key"]: r for r in now["steps"]}
+    out = []
+    for k in [r["key"] for r in now["steps"]] + [k for k in bmap if k not in nmap]:
+        b, n = bmap.get(k), nmap.get(k)
+        row: dict[str, Any] = {"key": k, "base_requests": b["requests"] if b else None,
+                               "now_requests": n["requests"] if n else None,
+                               "base_s_per_req": b["seconds_per_request"] if b else None,
+                               "now_s_per_req": n["seconds_per_request"] if n else None}
+        row["delta_requests"] = row["now_requests"] - row["base_requests"] if b and n else None
+        both = row["base_s_per_req"] is not None and row["now_s_per_req"] is not None
+        row["delta_s_per_req"] = round(row["now_s_per_req"] - row["base_s_per_req"], 3) if both else None
+        out.append(row)
+    return out
+
+
+def _fmt_bytes(n: int) -> str:
+    return "%.2f MB" % (n / 1e6) if n >= 1e5 else "%d B" % n
+
+
+def render_fmp(f: dict[str, Any]) -> list[str]:
+    share = "n/a" if f["attributed_share_pct"] is None else "%.1f%%" % f["attributed_share_pct"]
+    out = ["fmp requests: %d total, %s; %d attributed to steps (%s); step windows have 1-second log "
+           "resolution, so boundary requests can land in a neighbor"
+           % (f["total_requests"], _fmt_bytes(f["total_bytes"]), f["attributed_requests"], share)]
+    rows = f["steps"] + [dict(f["between_steps"], key=BETWEEN_STEPS, nested_in=None, seconds=None)]
+    for r in rows:
+        label = ("  " if r.get("nested_in") else "") + r["key"]
+        line = "  %-32s %6d req %10s" % (label, r["requests"], _fmt_bytes(r["bytes"]))
+        if r["requests"]:
+            if r["seconds_per_request"] is not None:
+                line += "  %.3f s/req" % r["seconds_per_request"]
+            if r["median_gap_s"] is not None:
+                line += "  median gap %.3fs" % r["median_gap_s"]
+            if r["median_elapsed_ms"] is not None:
+                line += "  median elapsed %.1f ms" % r["median_elapsed_ms"]
+        out.append(line)
+        if r["requests"]:
+            out.append("      paths:   " + ", ".join("%s %d" % (p["path"], p["count"]) for p in r["top_paths"]))
+            out.append("      callers: " + ", ".join("%s %d" % (p["caller"], p["count"]) for p in r["top_callers"]))
+    return out
+
+
+def render_fmp_diff(rows: list[dict[str, Any]]) -> list[str]:
+    out = ["  fmp requests per step (base -> now):"]
+    for r in rows:
+        spr = "" if r["delta_s_per_req"] is None else "  s/req %.3f -> %.3f (%+.3f)" % (
+            r["base_s_per_req"], r["now_s_per_req"], r["delta_s_per_req"])
+        out.append("    %-32s %6s -> %6s%s" % (r["key"], _f(r["base_requests"], "%d"),
+                                              _f(r["now_requests"], "%d"), spr))
+    return out
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Profile Stockpy daemon cycles from investyo.log (read-only).")
     ap.add_argument("--log", action="append", help="log path (repeatable; default ~/.stockpy_local/logs/investyo.log)")
@@ -505,8 +677,13 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--baseline-time", help='"HH:MM" or "YYYY-MM-DD HH:MM": the cycle containing/nearest that time')
     ap.add_argument("--symbols", type=int, help="override the symbol count used for per-symbol flood flags")
     ap.add_argument("--top-floods", type=int, default=10)
+    ap.add_argument("--fmp", action="store_true",
+                    help="attribute FMP ledger requests to each step by time window")
+    ap.add_argument("--fmp-ledger", help="FMP ledger path (implies --fmp; default "
+                                         "~/.stockpy_local/fmp_usage/ledger.db)")
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args(argv)
+    use_fmp = bool(args.fmp or args.fmp_ledger)
 
     paths = [p for p in _log_paths(args) if p.is_file()]
     if not paths:
@@ -535,7 +712,21 @@ def main(argv: list[str] | None = None) -> int:
             print("baseline not found among %d cycles in the log (rotated logs need --include-rotated)"
                   % len(summaries))
             return 2
+    fmp_note: str | None = None
+    if use_fmp:
+        ledger = Path(args.fmp_ledger).expanduser() if args.fmp_ledger else DEFAULT_FMP_LEDGER
+        targets = list(picked) + ([base] if base is not None and not any(base is s for s in picked) else [])
+        try:
+            for s in targets:
+                s["fmp"] = attribute_fmp(s, ledger)
+        except FmpUnavailable as exc:
+            fmp_note = str(exc)
+            for s in targets:
+                s["fmp"] = {"unavailable": fmp_note}
     diffs = [diff(s, base) for s in picked if base is not None and s is not base]
+    if use_fmp and base is not None and fmp_note is None:
+        for d, s in zip(diffs, [s for s in picked if s is not base]):
+            d["fmp"] = fmp_diff(s["fmp"], base["fmp"])
 
     if args.json:
         picked = [{k: v for k, v in s.items() if not k.startswith("_")} for s in picked]
@@ -545,14 +736,20 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     print("logs: %s | cycles parsed: %d | idle wakes: %d | skipped malformed lines: %d"
           % (", ".join(str(p) for p in paths), len(summaries), idle, skipped))
+    if fmp_note is not None:
+        print("fmp attribution unavailable: %s" % fmp_note)
     for s in picked:
         print()
         print("\n".join(render_cycle(s)))
+        if use_fmp and fmp_note is None:
+            print("\n".join(render_fmp(s["fmp"])))
     if base is not None:
         print("\nbaseline: cycle {} started {}".format(base["run_id"] or "?", base["start"]))
         for d in diffs:
             print()
             print("\n".join(render_diff(d)))
+            if d.get("fmp"):
+                print("\n".join(render_fmp_diff(d["fmp"])))
     return 0
 
 

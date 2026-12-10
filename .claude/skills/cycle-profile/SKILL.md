@@ -52,7 +52,9 @@ python3 .claude/skills/cycle-profile/scripts/cycle_profile.py --include-rotated 
 | `--baseline RUN_ID_PREFIX` / `--baseline-time "HH:MM"` | Compare each shown cycle against that cycle (the prefix is the 8 characters in the cycle header; the time may carry a date). The baseline has to be in the files read, so add `--include-rotated` for an older one |
 | `--symbols N` | Override the symbol count used for the per-symbol flag (normally read from the forecasting line) |
 | `--top-floods K` | How many log templates to list (default 10) |
-| `--json` | Machine-readable output for further processing |
+| `--fmp` | Also attribute FMP requests from the local byte ledger to each step (see "FMP attribution") |
+| `--fmp-ledger PATH` | Ledger to read (implies `--fmp`). Default `~/.stockpy_local/fmp_usage/ledger.db` |
+| `--json` | Machine-readable output for further processing (with `--fmp`, each cycle gets an `fmp` object) |
 
 Exit 2 means no readable log, no cycle, or an unknown baseline; it says which.
 
@@ -136,6 +138,35 @@ Each cycle prints, in this order:
 With a baseline, each cycle gets a diff: wall, per-step seconds and percent,
 strategy, forecasting and ledger fields, and the flood templates whose counts changed.
 
+## FMP attribution (`--fmp`)
+
+Answers "which step made these FMP calls". The script joins the log's step
+timings with the FMP byte ledger (`requests` table, opened strictly
+read-only) and puts every request that falls inside the cycle in exactly one
+bucket, so the per-step counts add up to the cycle total.
+
+- **Window.** A step's window is `[end - secs, end + 1 s)`, where `end` is its
+  log line (naive ET, converted to epoch). The log has 1-second resolution, so
+  a request within a second of a step boundary can land in the neighbor.
+- **Innermost wins.** Steps nested in `run_pipeline` take their requests;
+  `run_pipeline#1` shows only what it made outside them. A request in no step
+  goes to `(between steps)`.
+- **Attributed share.** Requests in steps over all requests in the cycle. A low
+  share means the work happens between steps (look at that bucket's callers).
+- **Per step:** requests, bytes, top paths and callers (the part after the
+  last `:`), median gap between requests, seconds per request (step seconds
+  over request count: a latency-or-pacing hint, not a measured latency) and
+  median `elapsed_ms` when the ledger has it. A step with 0 requests shows 0
+  and no gap or latency numbers.
+- **With a baseline**, the diff adds request counts and seconds per request per step.
+- **Unavailable.** A missing or unreadable ledger, or one without the
+  `ts`, `path`, `bytes`, `caller`, `elapsed_ms` columns, prints
+  `fmp attribution unavailable: <reason>` (JSON: `"fmp": {"unavailable": ...}`)
+  and the rest of the profile prints as usual.
+
+Credit a request to the step that **made** it, not the one that reuses the
+data: a price pull in `data` that `processing` later reads is `data`'s call.
+
 ## 4. From a finding to the code
 
 1. Take the top finding (the slowest top-level step, a budget hit, an
@@ -175,6 +206,10 @@ strategy, forecasting and ledger fields, and the flood templates whose counts ch
   baseline.
 - **Do not call a flood a bug without reading the code.** Two callers or
   repeated lines can be legitimate (retries, per-symbol progress).
+- **Never filter FMP paths by name prefix** (a `quote*` filter misses
+  `aftermarket-quote`). Count every path; the report lists them all.
+- **Attribute FMP calls by the step window, not by the step that uses the
+  data.** A step that reuses prices fetched earlier made no requests.
 - **Do not hand-grep the log to redo what the script prints.** Grep is for the
   follow-up: the lines around one finding (`grep -n -B3 -A3 "<message>"`).
 

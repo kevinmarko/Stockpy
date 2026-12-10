@@ -345,7 +345,7 @@ def test_script_is_stdlib_only_and_read_only():
             roots.update(a.name.split(".")[0] for a in node.names)
         elif isinstance(node, ast.ImportFrom) and node.module:
             roots.add(node.module.split(".")[0])
-    assert roots <= {"__future__", "argparse", "json", "re", "sys", "collections", "datetime", "pathlib",
+    assert roots <= {"__future__", "argparse", "json", "re", "sys", "collections", "datetime", "pathlib", "sqlite3", "statistics", "zoneinfo",
                      "typing"}
     assert "open(p, \"r\"" in src and "\"w\"" not in src and "write_text" not in src
 
@@ -450,3 +450,228 @@ def test_json_carries_strategy_field(tmp_path, capsys):
     assert cp.main(["--log", str(log2), "--last", "1", "--json"]) == 0
     (c2,) = json.loads(capsys.readouterr().out)["cycles"]
     assert c2["strategy"] == {}
+
+
+# ---------------------------------------------------------------------------
+# --fmp: attribute FMP ledger requests to step windows
+# ---------------------------------------------------------------------------
+import sqlite3  # noqa: E402
+from collections import Counter  # noqa: E402
+from datetime import datetime, timezone  # noqa: E402
+
+LEDGER_SCHEMA = """
+CREATE TABLE requests (
+    ts REAL NOT NULL, pid INTEGER, label TEXT, job_id TEXT, path TEXT,
+    bytes INTEGER, content_length INTEGER, status INTEGER, kind TEXT,
+    symbol TEXT, from_date TEXT, to_date TEXT, caller TEXT, elapsed_ms REAL
+);
+"""
+FMP_DAY = "2026-12-04"  # December: America/New_York is UTC-5, so 10:00:00 ET = 15:00:00 UTC
+
+
+def et(hms: str) -> float:
+    """Epoch seconds for FMP_DAY at hh:mm:ss ET, computed with a fixed UTC-5 offset (December)."""
+    h, m, s = (int(x) for x in hms.split(":"))
+    return datetime(2026, 12, 4, h + 5, m, s, tzinfo=timezone.utc).timestamp()
+
+
+def fmp_cycle() -> list:
+    """data(0-20) | macro 10 + processing 15 nested in run_pipeline 30 | execution 10 | end 10:01:30."""
+    d = FMP_DAY
+    return [
+        L(f"{d} 10:00:00", "INFO", "OrchestratorDaemon", WAKE),
+        step(f"{d} 10:00:20", "data", "20.0"),
+        step(f"{d} 10:00:40", "macro_volatility", "10.0"),
+        step(f"{d} 10:01:00", "processing", "15.0"),
+        step(f"{d} 10:01:00", "run_pipeline", "30.0"),
+        step(f"{d} 10:01:20", "execution", "10.0"),
+        L(f"{d} 10:01:30", "INFO", "OrchestratorDaemon", END),
+    ]
+
+
+def make_ledger(path: Path, rows, drop_columns: bool = False) -> Path:
+    """rows: (ts, path, bytes, caller, elapsed_ms)."""
+    conn = sqlite3.connect(str(path))
+    conn.executescript("CREATE TABLE requests (ts REAL NOT NULL, path TEXT, bytes INTEGER)"
+                       if drop_columns else LEDGER_SCHEMA)
+    for ts, p, b, caller, el in rows:
+        if drop_columns:
+            conn.execute("INSERT INTO requests(ts, path, bytes) VALUES (?,?,?)", (ts, p, b))
+        else:
+            conn.execute("INSERT INTO requests(ts, path, bytes, caller, elapsed_ms) VALUES (?,?,?,?,?)",
+                         (ts, p, b, caller, el))
+    conn.commit()
+    conn.close()
+    return path
+
+
+FMP_ROWS = [
+    (et("09:59:00"), "quote", 10, "x:before", 1.0),  # before the cycle: excluded
+    (et("10:00:10"), "historical-price-eod/full?symbol=A", 100, "data.fmp_client:fetch_bars", 20.0),  # data
+    (et("10:00:12"), "aftermarket-quote", 50, "data.fmp_client:fetch_quote", None),  # data
+    (et("10:00:35"), "quote", 10, "m:macro", 5.0),  # macro_volatility (nested)
+    (et("10:00:43"), "profile", 20, "p:profile", 7.0),  # run_pipeline only (gap 10:00:41..10:00:45)
+    (et("10:00:50"), "aftermarket-quote", 60, "p:proc", 9.0),  # processing (nested)
+    (et("10:01:05"), "quote", 5, "b:between", 2.0),  # between steps
+    (et("10:01:15"), "aftermarket-quote", 40, "e:exec", 11.0),  # execution
+    (et("10:01:25"), "quote", 5, "b:between2", 2.0),  # between steps (after execution)
+    (et("10:02:30"), "quote", 10, "x:after", 1.0),  # after the cycle: excluded
+]
+
+
+def fmp_json(tmp_path, capsys, rows=FMP_ROWS):
+    log = write(tmp_path / "investyo.log", fmp_cycle())
+    led = make_ledger(tmp_path / "ledger.db", rows)
+    assert cp.main(["--log", str(log), "--fmp-ledger", str(led), "--json"]) == 0
+    return json.loads(capsys.readouterr().out)
+
+
+def path_counts(f):
+    out = Counter()
+    for s in f["steps"] + [f["between_steps"]]:
+        for p in s["top_paths"]:
+            out[p["path"]] += p["count"]
+    return out
+
+
+def test_fmp_attribution_nested_vs_container_vs_between(tmp_path, capsys):
+    (c,) = fmp_json(tmp_path, capsys)["cycles"]
+    f = c["fmp"]
+    got = {s["key"]: s["requests"] for s in f["steps"]}
+    assert got == {"data#1": 2, "macro_volatility#1": 1, "processing#1": 1,
+                   "run_pipeline#1": 1, "execution#1": 1}
+    assert f["between_steps"]["requests"] == 2
+    assert f["total_requests"] == 8 and f["attributed_requests"] == 6
+    assert f["attributed_share_pct"] == 75.0
+
+
+def test_fmp_counts_sum_to_total_and_each_request_once(tmp_path, capsys):
+    (c,) = fmp_json(tmp_path, capsys)["cycles"]
+    f = c["fmp"]
+    assert sum(s["requests"] for s in f["steps"]) + f["between_steps"]["requests"] == f["total_requests"]
+    assert sum(s["bytes"] for s in f["steps"]) + f["between_steps"]["bytes"] == f["total_bytes"] == 290
+
+
+def test_fmp_counts_all_paths_including_aftermarket_quote(tmp_path, capsys):
+    (c,) = fmp_json(tmp_path, capsys)["cycles"]
+    paths = path_counts(c["fmp"])
+    assert paths["aftermarket-quote"] == 3
+    assert paths["historical-price-eod/full"] == 1  # query string stripped
+    assert sum(paths.values()) == c["fmp"]["total_requests"]
+
+
+def test_fmp_per_step_stats(tmp_path, capsys):
+    (c,) = fmp_json(tmp_path, capsys)["cycles"]
+    steps = {s["key"]: s for s in c["fmp"]["steps"]}
+    d = steps["data#1"]
+    assert d["median_gap_s"] == 2.0 and d["seconds_per_request"] == 10.0
+    assert d["median_elapsed_ms"] == 20.0  # the NULL elapsed row is ignored
+    assert {x["caller"] for x in d["top_callers"]} == {"fetch_bars", "fetch_quote"}  # part after last ':'
+    one = steps["processing#1"]
+    assert one["requests"] == 1 and one["median_gap_s"] is None and one["seconds_per_request"] == 15.0
+
+
+def test_fmp_step_with_no_requests_is_zero_without_derived_numbers(tmp_path, capsys):
+    rows = [r for r in FMP_ROWS if not (et("10:01:10") <= r[0] < et("10:01:21"))]
+    (c,) = fmp_json(tmp_path, capsys, rows=rows)["cycles"]
+    ex = {s["key"]: s for s in c["fmp"]["steps"]}["execution#1"]
+    assert ex["requests"] == 0 and ex["bytes"] == 0
+    assert ex["median_gap_s"] is None and ex["seconds_per_request"] is None
+    assert ex["median_elapsed_ms"] is None and ex["top_paths"] == []
+
+
+def test_fmp_timezone_et_to_utc_december(tmp_path, capsys):
+    # 10:00:10 ET is 15:00:10 UTC in December; a request stamped 10:00:10 UTC is five hours early
+    hit = (datetime(2026, 12, 4, 15, 0, 10, tzinfo=timezone.utc).timestamp(), "hit", 1, "a:b", 1.0)
+    miss = (datetime(2026, 12, 4, 10, 0, 10, tzinfo=timezone.utc).timestamp(), "miss", 1, "a:b", 1.0)
+    (c,) = fmp_json(tmp_path, capsys, rows=[hit, miss])["cycles"]
+    assert c["fmp"]["total_requests"] == 1
+    assert {s["key"]: s["requests"] for s in c["fmp"]["steps"]}["data#1"] == 1
+
+
+def test_fmp_window_includes_one_second_tail_and_excludes_end(tmp_path, capsys):
+    # data ends 10:00:20 -> window [10:00:00, 10:00:21): 10:00:20.9 is in, 10:00:21.0 is in no step
+    rows = [(et("10:00:20") + 0.9, "a", 1, "m:f", None), (et("10:00:21"), "b", 1, "m:f", None)]
+    (c,) = fmp_json(tmp_path, capsys, rows=rows)["cycles"]
+    assert {s["key"]: s["requests"] for s in c["fmp"]["steps"]}["data#1"] == 1
+    assert c["fmp"]["between_steps"]["requests"] == 1
+
+
+def test_fmp_text_output_and_json_shape(tmp_path, capsys):
+    log = write(tmp_path / "investyo.log", fmp_cycle())
+    led = make_ledger(tmp_path / "ledger.db", FMP_ROWS)
+    assert cp.main(["--log", str(log), "--fmp-ledger", str(led)]) == 0  # --fmp-ledger implies --fmp
+    out = capsys.readouterr().out
+    assert "fmp requests: 8 total" in out and "75.0%" in out and "1-second log resolution" in out
+    assert "aftermarket-quote 1" in out and "(between steps)" in out and "unavailable" not in out
+    assert cp.main(["--log", str(log), "--fmp-ledger", str(led), "--json"]) == 0
+    (c,) = json.loads(capsys.readouterr().out)["cycles"]
+    assert set(c["fmp"]) == {"ledger", "window_resolution_s", "total_requests", "total_bytes",
+                             "attributed_requests", "attributed_share_pct", "steps", "between_steps"}
+    assert set(c["fmp"]["steps"][0]) == {"key", "nested_in", "seconds", "requests", "bytes", "top_paths",
+                                         "top_callers", "median_gap_s", "seconds_per_request",
+                                         "median_elapsed_ms"}
+
+
+def test_fmp_missing_ledger_is_unavailable_and_rest_intact(tmp_path, capsys):
+    log = write(tmp_path / "investyo.log", fmp_cycle())
+    assert cp.main(["--log", str(log), "--fmp-ledger", str(tmp_path / "nope.db")]) == 0
+    out = capsys.readouterr().out
+    assert "fmp attribution unavailable: ledger file not found" in out
+    assert "== cycle 40d43540" in out and "run_pipeline#1" in out and "fmp requests:" not in out
+    assert cp.main(["--log", str(log), "--fmp-ledger", str(tmp_path / "nope.db"), "--json"]) == 0
+    (c,) = json.loads(capsys.readouterr().out)["cycles"]
+    assert set(c["fmp"]) == {"unavailable"} and c["steps"]
+
+
+def test_fmp_unreadable_db_and_missing_columns_unavailable(tmp_path, capsys):
+    log = write(tmp_path / "investyo.log", fmp_cycle())
+    junk = tmp_path / "junk.db"
+    junk.write_bytes(b"this is not a sqlite database" * 50)
+    assert cp.main(["--log", str(log), "--fmp-ledger", str(junk)]) == 0
+    assert "fmp attribution unavailable:" in capsys.readouterr().out
+    empty = tmp_path / "empty.db"
+    sqlite3.connect(str(empty)).close()
+    assert cp.main(["--log", str(log), "--fmp-ledger", str(empty)]) == 0
+    assert "unavailable: ledger has no 'requests' table" in capsys.readouterr().out
+    short = make_ledger(tmp_path / "short.db", [(et("10:00:10"), "q", 1, None, None)], drop_columns=True)
+    assert cp.main(["--log", str(log), "--fmp-ledger", str(short)]) == 0
+    assert "lacks column(s): caller, elapsed_ms" in capsys.readouterr().out
+
+
+def test_fmp_ledger_never_written(tmp_path, capsys):
+    led = make_ledger(tmp_path / "ledger.db", FMP_ROWS)
+    before = led.read_bytes()
+    log = write(tmp_path / "investyo.log", fmp_cycle())
+    assert cp.main(["--log", str(log), "--fmp-ledger", str(led)]) == 0
+    capsys.readouterr()
+    assert led.read_bytes() == before
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["investyo.log", "ledger.db"]  # no -wal/-journal
+
+
+def test_output_without_fmp_has_no_fmp_trace(tmp_path, capsys):
+    log = write(tmp_path / "investyo.log", fmp_cycle())
+    assert cp.main(["--log", str(log)]) == 0
+    assert "fmp" not in capsys.readouterr().out.replace(str(tmp_path), "").lower()
+    assert cp.main(["--log", str(log), "--json"]) == 0
+    (c,) = json.loads(capsys.readouterr().out)["cycles"]
+    assert "fmp" not in c
+
+
+def test_fmp_baseline_diff(tmp_path, capsys):
+    base = [ln.replace(FMP_DAY, "2026-12-03").replace(RUN_ID, "bbbbbbbb-1111-1111-1111-111111111111")
+            for ln in fmp_cycle()]
+    log = write(tmp_path / "investyo.log", base + fmp_cycle())  # baseline (12-03) first, then now (12-04)
+    day_before = 86400.0
+    rows = list(FMP_ROWS) + [(et("10:00:10") - day_before, "quote", 1, "a:b", 3.0)]  # one data request in base
+    led = make_ledger(tmp_path / "ledger.db", rows)
+    args = ["--log", str(log), "--fmp-ledger", str(led), "--last", "1", "--baseline", "bbbbbbbb"]
+    assert cp.main(args + ["--json"]) == 0
+    out = json.loads(capsys.readouterr().out)
+    (dd,) = out["diffs"]
+    row = {r["key"]: r for r in dd["fmp"]}["data#1"]
+    assert row["base_requests"] == 1 and row["now_requests"] == 2 and row["delta_requests"] == 1
+    assert row["delta_s_per_req"] == round(10.0 - 20.0, 3)
+    assert out["baseline"]["fmp"]["steps"]
+    assert cp.main(args) == 0
+    assert "fmp requests per step (base -> now)" in capsys.readouterr().out
