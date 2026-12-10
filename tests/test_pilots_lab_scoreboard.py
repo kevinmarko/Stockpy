@@ -289,6 +289,42 @@ def test_l7_and_l8_read_dates_come_from_their_actual_start_never_the_registered_
     assert _row(b, "lab", "L1")["readable_on"]["date"] == lr.LAB_STUDIES[0].fidelity_read
 
 
+def test_br020_a_registered_group_shows_its_records_moved_reads_once_decided():
+    # Batch review 16 br020: a group with registered dates (no start_rule) whose read froze
+    # after the lab start has its reads moved in its eligibility record (dates-move rule).
+    # The scoreboard showed the registered dates; it must show the record's.
+    l4 = next(s for s in lr.LAB_STUDIES if s.study_id == "L4")
+    assert not getattr(l4, "start_rule", None) and l4.fidelity_read
+    decided = {
+        "l4_etf_trend": {"trades": True, "start": "2027-02-01", "fidelity_read": "2027-05-03",
+                         "edge_read": "2028-02-01", "reason": "ok"},
+        "l1_momentum": {"trades": True, "start": "2026-12-01", "fidelity_read": None,
+                        "edge_read": None, "reason": "ok"},
+        "l6_low_volatility": {"trades": False, "start": "2026-12-01", "reason": "low_vol: gate not passed"},
+    }
+    b = sb.build_scoreboard({"experiments": _hub(), "rule_studies": _rule_studies(),
+                             "module_targets": MODULE_TARGETS, "lab_decided": decided}, {}, NOW,
+                            switch_reader=lambda n: True)
+    r4 = _row(b, "lab", "L4")
+    assert r4["reads"] == [{"kind": "fidelity read", "date": "2027-05-03"},
+                           {"kind": "edge read", "date": "2028-02-01"}]
+    assert (r4["readable_on"]["date"], r4["readable_on"]["latest"]) == ("2027-05-03", "2028-02-01")
+    assert r4["readable_on"]["reason"].startswith("set from the actual start")
+    # Decided before the lab start (no moved reads in the record): the registered dates stay.
+    r1 = _row(b, "lab", "L1")
+    assert r1["readable_on"]["date"] == lr.LAB_STUDIES[0].fidelity_read
+    assert r1["readable_on"]["reason"].startswith("planned")
+    # Decided not to paper trade: no paper read date at all, and the gate reason says why.
+    r6 = _row(b, "lab", "L6")
+    assert r6["reads"] == [] and r6["readable_on"]["date"] is None
+    assert "does not paper trade" in r6["readable_on"]["reason"]
+    # Eligibility unreadable: a registered group keeps its registered dates (unchanged).
+    unknown = sb.build_scoreboard({"experiments": _hub(), "rule_studies": _rule_studies(),
+                                   "module_targets": MODULE_TARGETS, "lab_decided": None},
+                                  {"lab_decided": "boom"}, NOW, switch_reader=lambda n: True)
+    assert _row(unknown, "lab", "L4")["readable_on"]["date"] == l4.fidelity_read
+
+
 def test_lab_counts_are_summed_but_outcomes_stay_hidden():
     lab = _lab(stats={"lab/l1_momentum/raw": {"n": 4, "wins": 3, "total_pnl": 999.0},
                       "lab/l1_momentum/managed": {"n": 2}},

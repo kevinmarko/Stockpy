@@ -389,6 +389,16 @@ def random_rule_schedules(closes: pd.DataFrame, params: L4Params = L4Params(), e
     tr, vol = l4_inputs(closes, params)
     share = in_shares(sch["log"], params)
     traded = [r for r in sch["log"] if r.get("traded")]
+    # Each traded day's slots depend only on that day's volatilities, never on
+    # the rule, so they are computed once per day, not once per rule and day
+    # (batch review 16 br022). The draws below are unchanged: same seed, same
+    # order, one draw of len(risk_etfs) per traded day per rule.
+    day_slots: List[Dict[str, float]] = []
+    for r in traded:
+        s = pd.Timestamp(r["signal_day"])
+        measured = {sym: float(vol.loc[s, sym]) for sym in params.risk_etfs
+                    if sym not in r["missing"]}
+        day_slots.append(inverse_vol_slots(pd.Series(measured, dtype=float)))
     rules: Dict[str, Schedule] = {}
     seeds: Dict[str, int] = {}
     for k in range(1, int(n_rules) + 1):
@@ -396,12 +406,8 @@ def random_rule_schedules(closes: pd.DataFrame, params: L4Params = L4Params(), e
         seed = random_rule_seed(k, sleeve_id)
         rng = np.random.default_rng(seed)
         sched: Schedule = {}
-        for r in traded:
+        for r, slots in zip(traded, day_slots):
             u = rng.random(len(params.risk_etfs))
-            s = pd.Timestamp(r["signal_day"])
-            measured = {sym: float(vol.loc[s, sym]) for sym in params.risk_etfs
-                        if sym not in r["missing"]}
-            slots = inverse_vol_slots(pd.Series(measured, dtype=float))
             weights: Dict[str, float] = {}
             for j, sym in enumerate(params.risk_etfs):
                 if sym not in slots:

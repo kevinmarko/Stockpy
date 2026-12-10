@@ -549,25 +549,44 @@ def _sum_counts(arms: List[Mapping[str, Any]], key: str) -> Optional[int]:
     return int(sum(vals))
 
 
+def _record_reads(rec: Mapping[str, Any]) -> List[Dict[str, str]]:
+    """The read dates an eligibility record carries (moved from the registered
+    ones by the dates-move rule), in fidelity-then-edge order."""
+    return [{"kind": k, "date": str(rec[f])} for k, f in (("fidelity read", "fidelity_read"),
+                                                          ("edge read", "edge_read")) if rec.get(f)]
+
+
 def _lab_reads(st: Any, decided: Optional[Mapping[str, Any]], decided_err: Optional[str]
-               ) -> Tuple[List[Dict[str, str]], Optional[str]]:
-    """The study's read dates and, when it has none yet, why. A group that
-    starts at its first fill after its read freezes (``start_rule``, operator
-    decision 3, 2026-11-30) has dates only once eligibility decided it: its
-    record's moved reads (the dates-move rule from the actual start)."""
+               ) -> Tuple[List[Dict[str, str]], Optional[str], bool]:
+    """The study's read dates, why it has none yet, and whether the dates come
+    from its eligibility record (moved from the actual start) rather than the
+    registry (planned).
+
+    A group that starts at its first fill after its read freezes
+    (``start_rule``, operator decision 3, 2026-11-30) has dates only once
+    eligibility decided it: its record's moved reads. Any other group shows its
+    registered dates until it is decided; once decided, a record that moved its
+    reads (its read froze after the lab start: the dates-move rule) wins, and a
+    group decided not to paper trade has no paper read at all (batch review 16
+    br020)."""
+    rec = decided.get(st.group) if isinstance(decided, Mapping) else None
     if not getattr(st, "start_rule", None):
+        if isinstance(rec, Mapping):
+            if rec.get("trades") is not True:
+                return [], f"does not paper trade: {rec.get('reason') or 'its gate decision'}", False
+            moved = _record_reads(rec)
+            if moved:
+                return moved, None, True
         return ([{"kind": k, "date": d} for k, d in (("fidelity read", st.fidelity_read),
-                                                      ("edge read", st.edge_read)) if d], None)
+                                                      ("edge read", st.edge_read)) if d], None, False)
     if decided is None:
-        return [], f"start and reads unknown: {decided_err or 'eligibility unavailable'}"
-    rec = decided.get(st.group)
+        return [], f"start and reads unknown: {decided_err or 'eligibility unavailable'}", False
     if rec is None:
-        return [], f"not decided yet: {st.start_rule}"
+        return [], f"not decided yet: {st.start_rule}", False
     if rec.get("trades") is not True:
-        return [], f"does not paper trade: {rec.get('reason') or 'its gate decision'}"
-    reads = [{"kind": k, "date": str(rec[f])} for k, f in (("fidelity read", "fidelity_read"),
-                                                           ("edge read", "edge_read")) if rec.get(f)]
-    return reads, (None if reads else "its eligibility record has no read dates")
+        return [], f"does not paper trade: {rec.get('reason') or 'its gate decision'}", False
+    reads = _record_reads(rec)
+    return reads, (None if reads else "its eligibility record has no read dates"), bool(reads)
 
 
 def _lab_section(ex: Optional[Mapping[str, Any]], ex_err: Optional[str], now: datetime,
@@ -602,14 +621,14 @@ def _lab_section(ex: Optional[Mapping[str, Any]], ex_err: Optional[str], now: da
             row["counts_reason"] = "no paper sleeve"
         row["planned"] = st.planned_n
         row["realized_pnl_reason"] = LAB_PNL_REASON
-        reads, no_reads_reason = _lab_reads(st, decided, decided_err)
+        reads, no_reads_reason, from_record = _lab_reads(st, decided, decided_err)
         row["reads"] = reads
         today = now.astimezone(timezone.utc).date()
         upcoming = [r for r in reads if date.fromisoformat(r["date"]) >= today]
         latest = reads[-1]["date"] if reads else None
         if upcoming:
             row["readable_on"] = _readable(upcoming[0]["date"], upcoming[0]["kind"], latest,
-                                           reason=("set from the actual start; " if st.start_rule else "planned; ")
+                                           reason=("set from the actual start; " if from_record else "planned; ")
                                            + lr.DATES_MOVE_RULE[0].lower() + lr.DATES_MOVE_RULE[1:])
         elif reads:
             row["readable_on"] = _readable(None, None, latest, reason="every planned read date has passed")
