@@ -149,3 +149,49 @@ All read-only, on the Mac.
 - **The lab scheduler's bursts** after the next 02:30 ET pass: expect about 0.31 s, against 0.436.
 - **`investyo.log`:** no 429s and no "FMP cooldown active" warnings.
 - **Cycle profile** (the `cycle-profile` skill): a shorter data-fetch step than the 12-10 cycles.
+
+## Measured after deploy (2026-12-10)
+
+Deployed as b2270a906, daemon restarted 07:56 ET. Read-only on the Mac: the FMP byte ledger
+(`requests.ts`, `caller`, `elapsed_ms`) and `investyo.log` through the `cycle-profile` skill.
+
+**Pace (median gap between consecutive FMP requests in a burst):**
+
+| Cycle (ET) | Code | Burst medians | Gaps over 0.30 s |
+|---|---|---|---|
+| 06:07 `4d6c56c7` | old | 0.316–0.317 s | – |
+| 07:06 `0f8b3229` | old | 0.384–0.391 s | 93% |
+| 08:06 `26459337` | new, first after restart (cold) | 0.270–0.271 s | 23% |
+| 09:06 `dc523e66` | new, warm | 0.245–0.250 s | 15% |
+
+- FMP's own round trip (`elapsed_ms`, median ~40 ms) did not change: the whole gain is local
+  sleep lateness removed, as the root cause predicted.
+- The ledger stamps a request when its answer is recorded, so with two quote requests in flight two
+  answers can land almost together (gaps near 0 s). That is completion clustering, not a throttle
+  breach: 0 FMP 429s and 0 "FMP cooldown active" lines since the restart. (The only 429s were
+  Yahoo RSS sentiment fetches, which have their own cooldown and logged 26 on 12-09, before the
+  deploy.)
+- 08:06 ran at 0.27 s, not 0.25 s. Not explained by the data; it was the first cycle after the
+  restart, so a cold start is a guess, not a measurement.
+
+**Per-call seconds inside a step** (step seconds ÷ that step's FMP calls; whole-step times are not
+comparable across cycles because the amount of work moves: the analyst refresh made 104, 102, 130
+and 12 calls in these four cycles, bar fetches 0, 55, 113 and 72):
+
+| Step / phase | 07:06 (old) | 08:06 (new, cold) | 09:06 (new, warm) |
+|---|---|---|---|
+| `strategy.feeds.fmp_analyst` | 40.04 s / 102 = 0.393 | 37.08 s / 130 = 0.285 | 4.07 s / 12 (cache mostly warm) |
+| `data#1` (`_fetch_one` bars) | 20.82 s / 55 = 0.379 | 30.29 s / 113 = 0.268 | 17.99 s / 72 = 0.250 |
+| `execution#2` (`_fetch_latest_prices`) | 65.52 s, 161 calls | 62.89 s, 112 calls | 38.64 s, 166 calls |
+
+- `execution#2` at 09:06 made about the same number of price calls as 07:06 (166 vs 161) and took
+  26.9 s less; 166 × (0.389 − 0.249) ≈ 23 s of that is the pace.
+- Whole cycle: 301 s (07:06) → 203 s (09:06). Most of the rest is less work, mainly the analyst
+  feed being cached, not the throttle. At the old pace, 09:06's 497 FMP calls would have spent
+  about 69 s more in the throttle (497 × 0.14 s).
+- Unrelated movement in the same cycles: `forecasting.cnn_lstm_s` (summed over workers) went
+  31 → 92 s at 09:06 because 9 CNN-LSTM models retrained ("purged train/val split impossible"
+  lines); its step wall changed by +7 s only.
+
+**Still to measure:** the lab scheduler's pace after the 12-11 02:30 ET pass (expect about 0.31 s
+against 0.436).
