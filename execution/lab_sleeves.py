@@ -316,7 +316,7 @@ def remaining_orders(target_qty: Mapping[str, float], held: Mapping[str, float],
     # after a fill above the prelude quote, or float noise) nothing is sold, and a
     # shortfall of a cent or less is covered. A negative ``free`` still counts
     # when there ARE entries (the overdraft has to be covered to afford them).
-    if must_buy > NOTIONAL_TOL:
+    if must_buy > 0:
         for notional, order in sorted(trims, key=lambda t: (-t[0], t[1][0])):
             if shortfall <= NOTIONAL_TOL:
                 break

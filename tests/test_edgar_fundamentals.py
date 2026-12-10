@@ -899,6 +899,25 @@ class TestGetCikStatus:
         # The old two-step check read the cache AFTER that fill and called it "no_cik".
         assert edgar_fundamentals.cik_map_loaded() is True
 
+    def test_an_empty_ticker_map_is_a_failed_load_not_no_such_ticker(self, monkeypatch, reset_edgar_state):
+        """Review of #1701: SEC answering 200 with no tickers must not read as
+        "map loaded" (every symbol would then be reported as no_cik); it takes
+        the failure path and starts the cooldown, so later symbols don't
+        re-download the map one by one."""
+        from data import edgar_disk_cache
+
+        monkeypatch.setattr(settings, "EDGAR_COOLDOWN_SECONDS", 300.0)
+        monkeypatch.setattr(edgar_fundamentals, "_cik_fetch_failed_until", 0.0, raising=False)
+        http = mock.Mock(return_value=b"{}")
+        monkeypatch.setattr(edgar_fundamentals, "_http_get", http)
+        monkeypatch.setattr(edgar_disk_cache, "read_cik_map", lambda allow_stale=False: {})
+        written = []
+        monkeypatch.setattr(edgar_disk_cache, "write_cik_map", written.append)
+        assert edgar_fundamentals.get_cik_status("AAPL") == (None, False)
+        assert edgar_fundamentals.get_cik_status("MSFT") == (None, False)
+        assert http.call_count == 1          # the cooldown holds the second lookup
+        assert written == []                 # an empty map is never cached to disk
+
     def test_inside_the_failure_window_the_status_is_unloaded(self, monkeypatch, reset_edgar_state):
         import time as _time
 

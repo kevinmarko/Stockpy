@@ -275,6 +275,11 @@ def get_cik_status(symbol: str) -> Tuple[Optional[str], bool]:
                     # silently changing conflict resolution for every other
                     # ticker on an unverified ordering assumption.
                     _cik_cache.update(edgar_disk_cache.cik_map_from_payload(data))
+                    if not _cik_cache:
+                        # A 200 that parses to no tickers is no map, not "SEC
+                        # lists nothing": take the failure path (stale copy or
+                        # cooldown), never report every symbol as no_cik.
+                        raise ValueError("SEC ticker map parsed to no tickers")
                     edgar_disk_cache.write_cik_map(_cik_cache)
                 except Exception as exc:
                     _cik_cache.clear()  # never keep a half-built map
@@ -295,7 +300,7 @@ def get_cik_status(symbol: str) -> Tuple[Optional[str], bool]:
                     )
                     return None, False
 
-    return _cik_cache.get(symbol), True
+    return _cik_cache.get(symbol), bool(_cik_cache)
 
 def fetch_companyfacts_status(cik: str) -> Tuple[Dict[str, Any], bool]:
     """``(facts, not_found)``: the raw companyfacts XBRL JSON from EDGAR, plus

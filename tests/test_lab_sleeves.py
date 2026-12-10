@@ -646,6 +646,14 @@ def test_band_negative_free_cash_still_counts_when_there_are_entries():
     assert ro(target, held, px, free_cash=3.0 - 0.005) == [("N", "buy", 3.0)]
 
 
+def test_band_a_one_cent_entry_is_still_funded():
+    """Review of #1701: the gate is "any must-trade buy", so an entry worth
+    exactly NOTIONAL_TOL (the smallest buy the filter keeps) is never starved."""
+    ro = ls_mod.remaining_orders
+    orders = ro({"A": 98.0, "N": 0.01}, {"A": 100.0}, {"A": 1.0, "N": 1.0}, free_cash=-2.0)
+    assert orders == [("A", "sell", 2.0), ("N", "buy", 0.01)]
+
+
 @pytest.mark.parametrize("free", [None, float("nan"), float("inf")])
 def test_band_unknown_free_cash_counts_as_zero(free):
     ro = ls_mod.remaining_orders
