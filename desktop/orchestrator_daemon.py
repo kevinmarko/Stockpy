@@ -455,24 +455,6 @@ def run_forever(interval_seconds: int, *, dry_run: bool = False, strict: bool = 
             logger.error("Error restoring SIGTERM/SIGINT signal mask: %s", exc)
         return 1
 
-    # Alerts a previous run queued but never pushed (batch review 28 br007):
-    # replay them in a background thread so a slow ntfy cannot delay startup,
-    # before the first cycle can run.  Never blocks or aborts startup.
-    try:
-        def _replay_watch_outbox() -> None:
-            try:
-                from watch_engine import replay_watch_alert_outbox  # noqa: PLC0415
-
-                replay_watch_alert_outbox()
-            except Exception as exc:  # noqa: BLE001
-                logger.error("Watch alert outbox replay failed: %s", exc)
-
-        threading.Thread(
-            target=_replay_watch_outbox, daemon=True, name="WatchAlertOutboxReplay"
-        ).start()
-    except Exception as exc:  # noqa: BLE001
-        logger.error("Could not start the watch alert outbox replay: %s", exc)
-
     try:
         daemon.start()
     except Exception as exc:  # noqa: BLE001 - reported, then a clean exit code
@@ -523,6 +505,33 @@ def run_forever(interval_seconds: int, *, dry_run: bool = False, strict: bool = 
             "writing the discovery file anyway (its port may not be bound).",
             _API_READY_TIMEOUT_SECONDS, pilots_api_thread.is_alive(),
         )
+
+    # Alerts a previous run queued but never pushed (batch review 28 br007).
+    # Only now: the Control API bound its port, so this is the one live daemon
+    # (a second instance aborted above and never touches the outbox).  The
+    # outbox is read and pruned here on the main thread (a cheap local read);
+    # the sends run in a thread so a slow ntfy cannot delay startup.
+    try:
+        from watch_engine import (  # noqa: PLC0415
+            load_watch_alert_outbox_snapshot,
+            replay_watch_alert_outbox,
+        )
+
+        _outbox_snapshot = load_watch_alert_outbox_snapshot()
+        if _outbox_snapshot["entries"]:
+            def _replay_watch_outbox() -> None:
+                try:
+                    replay_watch_alert_outbox(snapshot=_outbox_snapshot)
+                except Exception as exc:  # noqa: BLE001
+                    logger.error("Watch alert outbox replay failed: %s", exc)
+
+            threading.Thread(
+                target=_replay_watch_outbox, daemon=True, name="WatchAlertOutboxReplay"
+            ).start()
+        else:
+            replay_watch_alert_outbox(snapshot=_outbox_snapshot)  # logs counts only
+    except Exception as exc:  # noqa: BLE001
+        logger.error("Could not start the watch alert outbox replay: %s", exc)
 
     # Captured once so the terminal write (in _teardown, above) can echo the
     # REAL startup time rather than re-stamping "now" at the moment the

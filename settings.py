@@ -5997,7 +5997,7 @@ class Settings(BaseSettings):
             "Watch alerts queued for the background dispatcher are kept in an outbox file "
             "until pushed and replayed at the next daemon start.  An entry older than this "
             "many hours is dropped (with a WARNING) instead of sent: a day-old edge alert "
-            "is misleading."
+            "is misleading.  0 drops every leftover alert at start."
         ),
     )
     LLM_COMMENTARY_CACHE_PATH: str = Field(
