@@ -798,7 +798,7 @@ class TestGateReport:
 
 
 # ============================================================================
-# CNN-LSTM stays out of the PUBLISHED blend until the F3 gate admits it
+# CNN-LSTM stays out of the PUBLISHED blend (kept out until F3-admitted; retired 2026-12)
 # (2026-11, docs/known_issues/cnn_lstm_unvalidated_in_published_blend_2026_11.md)
 # ============================================================================
 
@@ -845,28 +845,29 @@ def _seed_admits_cnn_at_h10(db: str, symbol: str = "AAPL") -> None:
     _seed_ledger(db, symbol, 10, days, {forecasting_engine.MODEL_CNN_LSTM: 0.005})
 
 
-class TestCnnLstmNeedsGateAdmission:
+class TestCnnLstmRetiredStaysOutOfTheBlend:
+    """CNN-LSTM is archived (2026-12): ``generate_forecast`` no longer calls it,
+    so nothing reaches the blend or the ledger whatever the gate stats say.
+    The engine's CNN stub below would fail the comparison if it were called."""
+
     @pytest.mark.parametrize("skill_weighting", [False, True])
-    def test_not_admitted_cnn_is_excluded_but_still_recorded(self, tmp_path, monkeypatch, skill_weighting):
+    def test_cnn_is_not_run_not_blended_not_recorded(self, tmp_path, monkeypatch, skill_weighting):
         monkeypatch.setattr(settings, "FORECAST_SKILL_WEIGHTING_ENABLED", skill_weighting)
         history = _price_series(seed=8)
         t_cnn = _tracker(tmp_path, "cnn.db")
         engine = _cnn_engine(monkeypatch, t_cnn)
         out = _run_engine(engine, history)
-        # Reference: the same engine where CNN-LSTM produced nothing.
         ref = _run_engine(_no_cnn_engine(monkeypatch, _tracker(tmp_path, "ref.db")), history)
-        last = float(history.iloc[-1])
         today = _today_et()
         rows = {(r[1], r[2]): r for r in _rows_on(t_cnn._db_path, today)}
         comp = _blend_models_on(t_cnn._db_path, today)
         for h in HORIZONS:
             assert out[f"Forecast_{h}"] == ref[f"Forecast_{h}"]
             assert out[f"Forecast_{h}_Is_Fallback"] is False
-            # The raw CNN row is still written, so F3 can score it.
-            assert rows[(forecasting_engine.MODEL_CNN_LSTM, h)][3] == pytest.approx(last * CNN_RATIO)
+            assert (forecasting_engine.MODEL_CNN_LSTM, h) not in rows
             assert rows[(MODEL_BLEND, h)][3] == out[f"Forecast_{h}"]
             assert "cnn_lstm" not in comp[(MODEL_BLEND, h)].split(",")
-        assert engine.pop_guard_stats()["blend_excluded_cnn_lstm"] == len(HORIZONS)
+        assert engine.pop_guard_stats().get("blend_excluded_cnn_lstm", 0) == 0
 
     def test_exclusion_is_not_vacuous_without_it_cnn_would_move_the_blend(self, monkeypatch):
         history = _price_series(seed=8)
@@ -876,27 +877,16 @@ class TestCnnLstmNeedsGateAdmission:
         assert (ForecastingEngine._blend_with_skill(with_cnn, {}, "MC", last)
                 != ForecastingEngine._blend_with_skill(survivors, {}, "MC", last))
 
-    def test_admitted_cnn_enters_the_blend_at_that_horizon_only(self, tmp_path, monkeypatch):
+    def test_old_stats_that_admitted_cnn_no_longer_change_the_blend(self, tmp_path, monkeypatch):
         history = _price_series(seed=9)
-        last = float(history.iloc[-1])
         t = _tracker(tmp_path)
         _seed_admits_cnn_at_h10(t._db_path)
-        engine = _cnn_engine(monkeypatch, t)
-        out = _run_engine(engine, history)
+        out = _run_engine(_cnn_engine(monkeypatch, t), history)
         ref = _run_engine(_no_cnn_engine(monkeypatch), history)
         comp = _blend_models_on(t._db_path, _today_et())
-        # h=10: admitted -> part of the published blend (static path: the
-        # sector-Unknown CNN-LSTM weights).
-        assert out["Forecast_10"] != ref["Forecast_10"]
-        assert "cnn_lstm" in comp[(MODEL_BLEND, 10)].split(",")
-        rows = {(r[1], r[2]): r for r in _rows_on(t._db_path, _today_et())}
-        a, m = rows[(MODEL_ARIMA, 10)][3], rows[(MODEL_MONTE_CARLO, 10)][3]
-        assert out["Forecast_10"] == pytest.approx(last * CNN_RATIO * 0.4 + a * 0.2 + m * 0.4)
-        # Other horizons: not admitted -> excluded.
-        for h in (30, 60, 90):
+        for h in HORIZONS:
             assert out[f"Forecast_{h}"] == ref[f"Forecast_{h}"]
             assert "cnn_lstm" not in comp[(MODEL_BLEND, h)].split(",")
-        assert engine.pop_guard_stats()["blend_excluded_cnn_lstm"] == 3
 
     def test_no_tracker_means_no_admission(self, monkeypatch):
         history = _price_series(seed=10)
@@ -905,20 +895,10 @@ class TestCnnLstmNeedsGateAdmission:
         for h in HORIZONS:
             assert out[f"Forecast_{h}"] == ref[f"Forecast_{h}"]
 
-    def test_untrusted_gate_stats_mean_no_admission(self, tmp_path, monkeypatch):
-        t = _tracker(tmp_path)
-        _seed_admits_cnn_at_h10(t._db_path)
-        monkeypatch.setattr(ForecastTracker, "naive_gate_stats",
-                            lambda *a, **k: {"by_horizon": {}, "reason": "error"})
-        history = _price_series(seed=11)
-        out = _run_engine(_cnn_engine(monkeypatch, t), history)
-        ref = _run_engine(_no_cnn_engine(monkeypatch), history)
-        assert out["Forecast_10"] == ref["Forecast_10"]
-
-    def test_cnn_as_only_survivor_is_a_disclosed_fallback(self, tmp_path, monkeypatch):
-        """Thin history (no ARIMA/HW) and Monte Carlo gone: the unadmitted
-        CNN-LSTM is the only model left, so the published value is the
-        current price, flagged, and no `blend` row is scored."""
+    def test_thin_history_is_a_disclosed_fallback_with_no_cnn_row(self, tmp_path, monkeypatch):
+        """Thin history (no ARIMA/HW) and Monte Carlo gone: no model is left,
+        so the published value is the current price, flagged, and neither a
+        `blend` nor a `cnn_lstm` row is scored."""
         history = _price_series(n=25, seed=12)
         t = _tracker(tmp_path)
         engine = _cnn_engine(monkeypatch, t)
@@ -926,8 +906,6 @@ class TestCnnLstmNeedsGateAdmission:
         row = pd.Series({"Symbol": "AAPL", "sector": "Unknown"})
         df = pd.DataFrame({c: history for c in ("Open", "High", "Low", "Close")})
         df["Volume"] = 1e4
-        # history_df long enough for the CNN path (>= 70 rows) but the Close
-        # series passed to the statistical models is too short for them.
         long_df = pd.concat([df] * 3)
         long_df.index = pd.bdate_range("2024-01-01", periods=len(long_df))
         out = engine.generate_forecast(row, float(history.iloc[-1]), history_series=history,
@@ -937,7 +915,7 @@ class TestCnnLstmNeedsGateAdmission:
             assert out[f"Forecast_{h}"] == float(history.iloc[-1])
             assert out[f"Forecast_{h}_Is_Fallback"] is True
             assert (MODEL_BLEND, h) not in rows
-            assert (forecasting_engine.MODEL_CNN_LSTM, h) in rows
+            assert (forecasting_engine.MODEL_CNN_LSTM, h) not in rows
 
 
 class TestRenormalizedBlendWeights:

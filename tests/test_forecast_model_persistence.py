@@ -650,7 +650,7 @@ class TestGenerateForecastTickerThreading:
         captured = {}
 
         def _fake_lstm(history_df, horizons=(10, 30, 60, 90), days_forward=None, ticker=None, **_kw):
-            captured["cnn_lstm_ticker"] = ticker
+            captured["cnn_lstm_called"] = True  # retired 2026-12: must stay unset
             return {h: 0.0 for h in horizons}
 
         def _fake_prophet(history_series, days_forward, ticker=None, **_kw):
@@ -665,7 +665,7 @@ class TestGenerateForecastTickerThreading:
         row = pd.Series({"sector": "Technology"})  # no Symbol/Ticker key
         engine.generate_forecast(row, current_price=100.0, history_series=series)
 
-        assert captured["cnn_lstm_ticker"] is None
+        assert "cnn_lstm_called" not in captured  # retired: generate_forecast never calls it
         assert captured["prophet_ticker"] is None
 
     def test_labeled_row_passes_real_ticker(self, engine, monkeypatch):
@@ -674,7 +674,7 @@ class TestGenerateForecastTickerThreading:
         captured = {}
 
         def _fake_lstm(history_df, horizons=(10, 30, 60, 90), days_forward=None, ticker=None, **_kw):
-            captured["cnn_lstm_ticker"] = ticker
+            captured["cnn_lstm_called"] = True  # retired 2026-12: must stay unset
             return {h: 0.0 for h in horizons}
 
         def _fake_prophet(history_series, days_forward, ticker=None, **_kw):
@@ -689,7 +689,7 @@ class TestGenerateForecastTickerThreading:
         row = pd.Series({"sector": "Technology", "Symbol": "aapl"})
         engine.generate_forecast(row, current_price=100.0, history_series=series)
 
-        assert captured["cnn_lstm_ticker"] == "AAPL"
+        assert "cnn_lstm_called" not in captured  # retired: generate_forecast never calls it
         assert captured["prophet_ticker"] == "AAPL"
 
 

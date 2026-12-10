@@ -88,6 +88,21 @@ No `main_pipeline` paper position was opened on 2026-11-19 or 2026-11-20. The on
 
 ## Tests
 
-- `tests/test_forecast_rebuild_f3.py`: `TestCnnLstmNeedsGateAdmission`, `TestRenormalizedBlendWeights`, `TestBlendCompositionColumn`.
+- `tests/test_forecast_rebuild_f3.py`: `TestCnnLstmRetiredStaysOutOfTheBlend` (was `TestCnnLstmNeedsGateAdmission` before the 2026-12 archive), `TestRenormalizedBlendWeights`, `TestBlendCompositionColumn`.
 - `tests/test_forecast_rebuild_f2.py`: `TestRealizedSigmaFallback`, `test_missing_garch_sigma_clamps_on_realized_sigma`, `test_unmeasurable_sigma_still_skips_clamp`.
 - `tests/test_forecasting_lookahead.py`: `TestRealizedSigmaClampFallbackLookahead`, which passes the full series and perturbs only the bars after the origin.
+- `tests/test_cnn_lstm_archived_not_called.py` (2026-12 archive): never called, no ledger row, parity with the no-TensorFlow path, gate says retired.
+
+## Update 2026-12-10: CNN-LSTM archived (PR A: stopped being called)
+
+Operator decision: archive the CNN-LSTM forecaster (plan: `.claude/cnn_lstm_archive_implementation_plan.md`; PR A walkthrough: `.claude/cnn_lstm_archive_pr_a_walkthrough.md`).
+
+- **Why.** It never reached a published forecast after the gate fix, and cannot soon:
+  - Live ledger, read-only, 2026-12-10: 0 `gated_blend` rows ever admitted `cnn_lstm`, and 0 `blend` rows ever included it.
+  - Admission needs `FORECAST_NAIVE_GATE_MIN_OBS` (60) non-overlapping scored outcomes; the best symbol has 2 at h=10, 0 at h=30, none at h=60/90.
+  - `scripts/forecast_skill_report.py --models cnn_lstm,naive --non-overlapping`: median |log error| at h=10 is 0.158 vs naive 0.029 (5.5x worse); at h=30 0.172 vs 0.066.
+  - A live refit never gets a validation split (embargo 149 windows, about 105 exist), and it was the largest forecasting cost (12-10 09:06: 92 of 149 worker-seconds).
+- **What PR A changed.** `generate_forecast` no longer calls `run_cnn_lstm_forecast`; `lstm_multi` stays the all-zero "no forecast" value, so no `cnn_lstm` model forecast exists and no `cnn_lstm` ledger row is written (never a fabricated 0.0). `forecast_tracker.RETIRED_MODEL_NAMES = {cnn_lstm}`; `compute_naive_gate` rejects it first with "retired (archived 2026-12)", so old stats can never admit it. No new setting.
+- **Unchanged.** Published `Forecast_{h}`, `_Is_Fallback`, the ungated `blend`, ARIMA and Monte Carlo columns; old `cnn_lstm` ledger rows (pending rows are still scored, nothing deleted); skill views over history; `MODEL_CNN_LSTM` stays in `ALL_MODEL_NAMES`. The phase line still prints `cnn_lstm=0.00s`.
+- **Left for PR B** (after one clean live day): move the worker, pool and pipeline to `legacy/`, remove the five CNN-LSTM settings and the TensorFlow guards, and drop the dead `BLEND_REQUIRES_GATE_ADMISSION`. Orphaned model files under `LOCAL_DATA_ROOT/ml_models/forecast_cache/cnn_lstm_*` stay on disk.
+- **Rollback:** revert PR A.
