@@ -279,7 +279,9 @@ def remaining_orders(target_qty: Mapping[str, float], held: Mapping[str, float],
     with one exception: when the must-trade buys cost more than the must-trade
     sells bring in plus ``free_cash`` (unknown or not finite counts as 0),
     in-band trims (sells down to target) are added, largest notional first,
-    until the shortfall is covered, so entries are never starved by the band.
+    until the shortfall is covered (to within ``NOTIONAL_TOL``), so entries are
+    never starved by the band. With no must-trade buy no trim is ever added
+    (an overdraft alone is not a reason to sell a name inside its band).
     In-band top-up buys are never sent. A name with no finite price is never
     banded away (its notional is unknown)."""
     sells, buys, trims = [], [], []
@@ -310,11 +312,16 @@ def remaining_orders(target_qty: Mapping[str, float], held: Mapping[str, float],
     if not math.isfinite(free):
         free = 0.0
     shortfall = must_buy - must_sell - free
-    for notional, order in sorted(trims, key=lambda t: (-t[0], t[1][0])):
-        if shortfall <= 0:
-            break
-        sells.append(order)
-        shortfall -= notional
+    # Trims only fund entries: with no must-trade buy (an overdraft of a few cents
+    # after a fill above the prelude quote, or float noise) nothing is sold, and a
+    # shortfall of a cent or less is covered. A negative ``free`` still counts
+    # when there ARE entries (the overdraft has to be covered to afford them).
+    if must_buy > 0:
+        for notional, order in sorted(trims, key=lambda t: (-t[0], t[1][0])):
+            if shortfall <= NOTIONAL_TOL:
+                break
+            sells.append(order)
+            shortfall -= notional
     sells.sort(key=lambda o: o[0])
     return [o for o in sells + buys if o[2] > 0]
 

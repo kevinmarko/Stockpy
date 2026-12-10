@@ -78,9 +78,9 @@ def _process_one(symbol: str, store: HistoricalStore, since: str, recompute: boo
     """
     try:
         logger.info("Processing %s...", symbol)
-        cik = edgar_fundamentals.get_cik(symbol)
+        cik, map_loaded = edgar_fundamentals.get_cik_status(symbol)
         if not cik:
-            if not edgar_fundamentals.cik_map_loaded():
+            if not map_loaded:
                 logger.warning("SEC ticker map unavailable; CIK lookup failed for %s.", symbol)
                 return (symbol, 0, 0, "cik_lookup_failed")
             logger.warning("Could not resolve CIK for %s, skipping.", symbol)

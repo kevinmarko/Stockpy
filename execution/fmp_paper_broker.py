@@ -1171,11 +1171,22 @@ class FMPPaperBroker(BrokerBase):
             # minus a day's fills that used it up): shown as 0, which is what
             # _floor_qty already filled. Message text only.
             shown_cap = cap_qty if (cap_qty is None or cap_qty >= 1e-6) else 0.0
-            msg = (
-                f"participation cap ({cap_basis}: {shown_cap:g} shares left today"
-                + (f", {used_today:g} already filled" if used_today else "")
-                + f") leaves nothing of the {ordered:g}-share order"
-            )
+            if used_today is None and limits:
+                # The cap came from an unreadable window (fail closed to "no
+                # room"): say so, never "0 shares left today". The text does NOT
+                # start with "participation cap (", so OrderManager keeps this
+                # reject at ERROR; a real used-up cap (a designed limit) is the
+                # WARNING one below.
+                msg = (
+                    f"participation cap unavailable ({cap_basis}: filled shares unreadable, "
+                    f"no room assumed) leaves nothing of the {ordered:g}-share order"
+                )
+            else:
+                msg = (
+                    f"participation cap ({cap_basis}: {shown_cap:g} shares left today"
+                    + (f", {used_today:g} already filled" if used_today else "")
+                    + f") leaves nothing of the {ordered:g}-share order"
+                )
             logger.warning(f"FMPPaperBroker: rejecting {intent.symbol}: {msg}")
             res = self._error_result(
                 intent.client_order_id or "unknown", msg, OrderStatus.REJECTED,

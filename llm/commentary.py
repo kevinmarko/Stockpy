@@ -30,6 +30,7 @@ import logging
 from typing import Any, Dict, Optional
 
 from llm.cache import cache_get, cache_put, make_cache_key
+from llm.providers import LLMProvider
 from llm.router import get_alert_provider, get_rationale_provider
 from llm.schemas import AlertCommentary, AnalystRationale
 from settings import settings
@@ -272,6 +273,7 @@ def generate_analyst_rationale(
 def generate_alert_commentary(
     alert_skeleton: Dict[str, Any],
     context: Optional[Dict[str, Any]] = None,
+    provider: Optional[LLMProvider] = None,
 ) -> Optional[AlertCommentary]:
     """Return Gemini-generated alert text or ``None`` on any failure.
 
@@ -283,6 +285,11 @@ def generate_alert_commentary(
         ``kind`` plus ``trigger_detail`` for context.
     context :
         Optional extra payload; reserved for future expansion.
+    provider :
+        An already-built alert provider.  The background dispatcher resolves
+        one per batch and passes it to every call, so a batch builds one SDK
+        client instead of one per alert.  ``None`` (the default) resolves the
+        configured provider per call, as before.
 
     Returns
     -------
@@ -334,7 +341,8 @@ def generate_alert_commentary(
             except Exception:
                 pass
 
-        provider = get_alert_provider()
+        if provider is None:
+            provider = get_alert_provider()
         if provider is None:
             return None
 

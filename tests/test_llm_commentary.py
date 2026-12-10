@@ -201,6 +201,27 @@ class TestCacheStore:
         p.write_text("[1, 2, 3]", encoding="utf-8")
         assert cache_get("anything") is None
 
+    def test_put_prunes_entries_older_than_the_retention_window(self):
+        """Batch review 28 br002: nothing ever pruned the JSON cache."""
+        import json
+        from datetime import datetime, timedelta, timezone
+
+        now = datetime.now(timezone.utc)
+        old = (now - timedelta(days=cache_mod.CACHE_RETENTION_DAYS + 1)).isoformat()
+        fresh = (now - timedelta(days=1)).isoformat()
+        p = Path(cache_mod.settings.LLM_COMMENTARY_CACHE_PATH)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps({
+            "old": {"payload": {"h": "old"}, "meta": {}, "stored_at": old},
+            "fresh": {"payload": {"h": "fresh"}, "meta": {}, "stored_at": fresh},
+            "unparseable": {"payload": {"h": "x"}, "meta": {}, "stored_at": "not-a-date"},
+        }), encoding="utf-8")
+        cache_put("new", {"h": "new"})
+        assert cache_get("old") is None
+        assert cache_get("fresh") == {"h": "fresh"}
+        assert cache_get("unparseable") == {"h": "x"}  # no parseable stored_at: kept
+        assert cache_get("new") == {"h": "new"}
+
 
 # ---------------------------------------------------------------------------
 # TestReadAllEntries — introspection over the whole cache (G15's durable

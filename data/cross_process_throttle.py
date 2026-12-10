@@ -161,9 +161,10 @@ def wait_turn(state_path: Path, min_interval: float, *, min_wait: float = 0.0,
     path. See the module docstring for the full mechanism and rationale.
 
     ``min_wait`` (seconds, relative, capped at one interval) is the caller's
-    own remaining in-process wait: the sleep here is at least that long, so a
-    caller with an in-process layer sleeps ONCE per request, here, instead of
-    twice. ``max_credit`` (seconds, capped at one interval) lets the stamp be
+    own remaining in-process wait, measured before this call queued on the
+    lock: the sleep here is the longer of the file gap and what is left of it
+    after the time spent blocked on the lock, so a caller with an in-process
+    layer sleeps ONCE per request, here, instead of twice. ``max_credit`` (seconds, capped at one interval) lets the stamp be
     the scheduled slot rather than the late wake, by at most that much
     (:func:`slot_stamp`). Both default to 0, which is exactly the original
     behavior (EDGAR and GDELT keep it).
@@ -218,6 +219,7 @@ def wait_turn(state_path: Path, min_interval: float, *, min_wait: float = 0.0,
     applied = False
 
     try:
+        entered = time.monotonic()
         fcntl.flock(fd, fcntl.LOCK_EX)
         try:
             try:
@@ -253,9 +255,13 @@ def wait_turn(state_path: Path, min_interval: float, *, min_wait: float = 0.0,
                 last = 0.0
 
             elapsed = now - last
-            # At least the file's own remaining gap and at least the caller's
-            # in-process remaining wait: one sleep covers both layers.
-            wait = max(min_interval - elapsed, floor)
+            # At least the file's own remaining gap and at least what is left of
+            # the caller's in-process wait: one sleep covers both layers. Time
+            # spent blocked on the lock above already served part of that wait
+            # (the caller computed it before queueing), so it is credited; the
+            # file gap is measured from the stamp and is never shortened.
+            floor_remaining = max(0.0, floor - (now - entered))
+            wait = max(min_interval - elapsed, floor_remaining)
             scheduled = now
             if wait > 0:
                 scheduled = now + wait

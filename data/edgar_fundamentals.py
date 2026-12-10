@@ -232,9 +232,19 @@ def cik_map_loaded() -> bool:
 
 def get_cik(symbol: str) -> Optional[str]:
     """Resolve a symbol to its 10-digit CIK string. Caches in memory (thread-safe)."""
+    return get_cik_status(symbol)[0]
+
+
+def get_cik_status(symbol: str) -> Tuple[Optional[str], bool]:
+    """``(cik, map_loaded)``: :func:`get_cik`'s answer plus whether the answer
+    came from a loaded ticker map. ``(None, True)`` means SEC lists no such
+    ticker; ``(None, False)`` means the map could not be loaded (a failed
+    lookup). Decided inside the same branches that produce the CIK, so a map
+    another thread loads a moment later cannot turn a failed lookup into a
+    false "no such ticker" the way a separate :func:`cik_map_loaded` call can."""
     symbol = symbol.upper()
     if symbol in _CIK_OVERRIDES:
-        return _CIK_OVERRIDES[symbol]
+        return _CIK_OVERRIDES[symbol], True
     global _cik_fetch_failed_until
     if not _cik_cache:
         # Double-checked lock: only the first thread to find an empty cache
@@ -246,7 +256,7 @@ def get_cik(symbol: str) -> Optional[str]:
                 if time.monotonic() < _cik_fetch_failed_until:
                     # A download failed moments ago: don't pay another
                     # timeout per symbol (see _cik_fetch_failed_until).
-                    return None
+                    return None, False
                 # The ticker map is the same all day: a copy on disk younger than
                 # a day (written by this module or by EdgarSource, which shares
                 # it) replaces the multi-MB download entirely.
@@ -254,7 +264,7 @@ def get_cik(symbol: str) -> Optional[str]:
                 disk_map = edgar_disk_cache.read_cik_map()
                 if disk_map:
                     _cik_cache.update(disk_map)
-                    return _cik_cache.get(symbol)
+                    return _cik_cache.get(symbol), True
                 try:
                     data = json.loads(_http_get(SEC_TICKERS_URL).decode("utf-8"))
                     # SEC's company_tickers.json is not guaranteed to be
@@ -265,6 +275,11 @@ def get_cik(symbol: str) -> Optional[str]:
                     # silently changing conflict resolution for every other
                     # ticker on an unverified ordering assumption.
                     _cik_cache.update(edgar_disk_cache.cik_map_from_payload(data))
+                    if not _cik_cache:
+                        # A 200 that parses to no tickers is no map, not "SEC
+                        # lists nothing": take the failure path (stale copy or
+                        # cooldown), never report every symbol as no_cik.
+                        raise ValueError("SEC ticker map parsed to no tickers")
                     edgar_disk_cache.write_cik_map(_cik_cache)
                 except Exception as exc:
                     _cik_cache.clear()  # never keep a half-built map
@@ -278,14 +293,14 @@ def get_cik(symbol: str) -> Optional[str]:
                         logger.warning(
                             "Failed to fetch SEC tickers: %s; using the stale on-disk CIK map.", exc,
                         )
-                        return _cik_cache.get(symbol)
+                        return _cik_cache.get(symbol), True
                     _cik_fetch_failed_until = time.monotonic() + window
                     logger.warning(
                         "Failed to fetch SEC tickers: %s (not retried for %.0fs)", exc, window,
                     )
-                    return None
+                    return None, False
 
-    return _cik_cache.get(symbol)
+    return _cik_cache.get(symbol), bool(_cik_cache)
 
 def fetch_companyfacts_status(cik: str) -> Tuple[Dict[str, Any], bool]:
     """``(facts, not_found)``: the raw companyfacts XBRL JSON from EDGAR, plus
