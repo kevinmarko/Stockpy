@@ -84,6 +84,11 @@ def _resp(status: int = 200, *, payload=None, retry_after=None) -> MagicMock:
 def clock(monkeypatch):
     fake = FakeClock()
     monkeypatch.setattr("data.fmp_client.time", fake)
+    # The one throttle sleep per request now happens in the cross-process
+    # layer (`_fmp_throttle` hands its in-process wait to `wait_turn`), so that
+    # module's clock is the same fake (the pattern
+    # tests/test_gdelt_rate_limiter.py already uses).
+    monkeypatch.setattr("data.cross_process_throttle.time", fake)
     reset_fmp_rate_limiter()
     yield fake
     reset_fmp_rate_limiter()
@@ -225,18 +230,15 @@ class TestThrottleSpacing:
 
 
 class TestThrottleLayersIndependently:
-    """``_fmp_throttle`` has TWO spacing layers -- the in-process
-    ``threading.Lock`` block above, whose sleeps ``TestThrottleSpacing``
-    asserts on directly, and ``cross_process_throttle.wait_turn``'s ``flock``,
-    called immediately after. The ``clock`` fixture patches ONLY
-    ``data.fmp_client.time`` (not ``data.cross_process_throttle.time``), so
-    ``TestThrottleSpacing``'s ``clock.sleeps`` assertions structurally cannot
-    see anything ``wait_turn`` does -- it really sleeps in the background
-    (unpatched, real ``time.sleep``) whether or not it's actually enforcing
-    anything. Verified by direct sabotage, not by reading: breaking
-    ``wait_turn``'s own sleep, or deleting the call to it from
-    ``_fmp_throttle`` entirely, leaves every ``TestThrottleSpacing`` assertion
-    green.
+    """``_fmp_throttle`` has TWO spacing layers -- the in-process clock behind
+    ``_fmp_spacing_lock`` and ``cross_process_throttle.wait_turn``'s ``flock``.
+    Since 2026-12-10 a request sleeps ONCE: the in-process layer hands its
+    remaining wait to ``wait_turn`` (``min_wait``), which sleeps for the longer
+    of that and the machine-wide gap; the in-process layer sleeps for itself
+    only when ``wait_turn`` applied no spacing
+    (docs/known_issues/fmp_throttle_late_wake_drift_2026_12.md). The ``clock``
+    fixture puts both modules on one fake, so ``TestThrottleSpacing`` sees the
+    combined result; these two tests take each layer away in turn.
 
     Mirrors ``tests/test_edgar_fundamentals.py``'s
     ``TestThrottleLayersIndependently`` -- see that class's docstring for why
@@ -267,40 +269,32 @@ class TestThrottleLayersIndependently:
     def test_cross_process_layer_alone_serializes_request_issuance(
         self, clock, client_settings, monkeypatch
     ):
-        """Defeat the in-process layer's ability to actually delay anything --
-        its ``sleep`` becomes a no-op, so its own fake clock never advances
-        and it always measures ~0 elapsed, matching the "in-process delay set
-        to 0" framing -- then measure REAL wall-clock spacing between request
-        issuances (``data.cross_process_throttle.time`` is deliberately left
-        unpatched by the ``clock`` fixture, so ``wait_turn`` really sleeps).
+        """Make the in-process layer ask for nothing: its clock jumps an hour
+        on every read, so it always sees the interval as long elapsed, hands
+        ``wait_turn`` a ``min_wait`` of 0 and never sleeps for itself. Give the
+        cross-process layer its OWN fake clock, as
+        tests/test_gdelt_rate_limiter.py does. Its sleeps alone, from its own
+        state file's gap, must space the three requests.
 
-        Fails if ``wait_turn``'s sleep is removed, if it stops holding the
-        lock across that sleep, or if ``_fmp_throttle`` simply stops calling
-        it. Unaffected by anything done to the in-process block.
+        Fails if ``wait_turn``'s sleep is removed or if ``_fmp_throttle``
+        stops calling it. Unaffected by anything done to the in-process block.
+        (A real-clock gap check would be wrong here: with slot credit a gap may
+        legitimately be shorter than the interval by the previous wake's
+        lateness.)
         """
         monkeypatch.setattr(clock, "sleep", lambda *_a, **_k: None)
+        ticks = iter(range(10_000, 10_000_000, 3_600))
+        monkeypatch.setattr(clock, "monotonic", lambda: float(next(ticks)))
+        cross = FakeClock()
+        monkeypatch.setattr("data.cross_process_throttle.time", cross)
 
-        import time as real_time
-
-        issued: list[float] = []
-
-        def _fake_get(*_args, **_kwargs):
-            issued.append(real_time.monotonic())
-            return _resp()
-
-        with patch("data.fmp_client.requests.get", side_effect=_fake_get) as get:
+        with patch("data.fmp_client.requests.get", return_value=_resp()) as get:
             _fmp_get("quote", {"symbol": "AAPL"})
             _fmp_get("quote", {"symbol": "MSFT"})
             _fmp_get("quote", {"symbol": "NVDA"})
 
         assert get.call_count == 3
-        gaps = [b - a for a, b in zip(issued, issued[1:])]
-        # Sequential, single-threaded calls -- no thread-contention jitter to
-        # budget for here (unlike tests/test_edgar_fundamentals.py's 12-way
-        # concurrent case), so a tighter tolerance than that test's 0.6x is
-        # fine. A broken wait_turn produces ~0 gaps, still an order of
-        # magnitude below either floor.
-        assert all(g >= 0.25 * 0.8 for g in gaps), gaps
+        assert cross.sleeps == [0.25, 0.25]
 
 
 class TestUnthrottledEquivalence:

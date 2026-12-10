@@ -128,12 +128,23 @@ logger = logging.getLogger(__name__)
 # Shared limiter / breaker state (module-level on purpose — see the docstring:
 # the budget is per-ACCOUNT, so every consumer must share one clock).
 # ---------------------------------------------------------------------------
-# Two locks, never held nested, so a stats update during another thread's
-# throttle sleep cannot block: `_fmp_throttle_lock` guards the spacing clock
-# and the breaker counters (and IS held across the sleep, deliberately);
-# `_fmp_state_lock` guards the per-process latches and the call counters.
+# Three locks, never held nested, so a stats update or a breaker check during
+# another thread's throttle sleep cannot block: `_fmp_spacing_lock` guards the
+# spacing clock and IS held across the sleep, deliberately (including the
+# cross-process `wait_turn`, which can wait on other processes' turns);
+# `_fmp_throttle_lock` guards the breaker counters; `_fmp_state_lock` guards the
+# per-process latches and the call counters.
+_fmp_spacing_lock = threading.Lock()
 _fmp_throttle_lock = threading.Lock()
 _fmp_state_lock = threading.Lock()
+
+# Share of one interval of timer lateness a request may be credited (see
+# `_fmp_throttle` and `data.cross_process_throttle.slot_stamp`). 0.5 keeps every
+# gap >= half an interval (125 ms at 0.25 s): at most 5 requests in any second
+# and 241 in any minute, against FMP Starter's 300/min, while covering the
+# daemon's measured 66-130 ms of lateness. A fixed algorithm constant, not a
+# setting: it bounds how much spacing is forgiven, not the rate.
+_FMP_SLOT_CREDIT_FRACTION = 0.5
 
 _fmp_last_request_time: float = 0.0
 _fmp_consecutive_failures: int = 0
@@ -528,8 +539,9 @@ def reset_fmp_rate_limiter() -> None:
     """
     global _fmp_last_request_time, _fmp_consecutive_failures
     global _fmp_cooldown_until, _fmp_cooldown_logged, _fmp_auth_error_logged
-    with _fmp_throttle_lock:
+    with _fmp_spacing_lock:
         _fmp_last_request_time = 0.0
+    with _fmp_throttle_lock:
         _fmp_consecutive_failures = 0
         _fmp_cooldown_until = 0.0
         _fmp_cooldown_logged = False
@@ -589,23 +601,48 @@ def _fmp_throttle(min_interval: float) -> None:
     ``time.monotonic`` — not ``time.time`` — so an NTP step cannot make the
     elapsed gap go negative and skip the delay.
 
-    This is the in-process layer only (threads within THIS process). A second,
-    cross-process layer follows it below -- see `data/cross_process_throttle.py`'s
-    module docstring for why the budget is per-account, not per-process, and why
-    this repo's many concurrent git worktrees need both.
+    Two layers, one sleep: the in-process clock (threads within THIS process)
+    works out its remaining wait and hands it to the cross-process layer
+    (`data/cross_process_throttle.py`; see its module docstring for why the
+    budget is per-account and why this repo's many concurrent git worktrees need
+    both), which sleeps for the longer of that and the machine-wide gap. Only
+    if that layer could not apply spacing (no fcntl, an I/O error) does the
+    in-process layer sleep for itself, and never twice for the same slot.
+
+    Both layers record the SCHEDULED slot, not the wake: a sleep always wakes
+    late (macOS timer coalescing), and stamping the wake added that lateness to
+    every request for good (0.32-0.38 s per request at a 0.25 s interval). The
+    credit is capped at `_FMP_SLOT_CREDIT_FRACTION` of an interval, so no two
+    requests are ever closer than half an interval
+    (docs/known_issues/fmp_throttle_late_wake_drift_2026_12.md).
     """
     global _fmp_last_request_time
     if min_interval <= 0:
         return
-    with _fmp_throttle_lock:
+    from data.cross_process_throttle import slot_stamp, wait_turn
+    credit = min_interval * _FMP_SLOT_CREDIT_FRACTION
+    if not math.isfinite(credit):
+        credit = 0.0  # NaN/inf interval: no credit; wait_turn applies its fallback
+    with _fmp_spacing_lock:
         now = time.monotonic()
-        elapsed = now - _fmp_last_request_time
-        if elapsed < min_interval:
-            time.sleep(min_interval - elapsed)
-        _fmp_last_request_time = time.monotonic()
-
-    from data.cross_process_throttle import wait_turn
-    wait_turn(_fmp_throttle_state_path(), min_interval)
+        wait = min_interval - (now - _fmp_last_request_time)
+        if not (wait > 0 and math.isfinite(wait)):
+            # NaN/inf interval: no in-process wait (never time.sleep(inf));
+            # wait_turn applies its bounded non-finite fallback instead.
+            wait = 0.0
+        scheduled = now + wait
+        applied = wait_turn(_fmp_throttle_state_path(), min_interval,
+                            min_wait=wait, max_credit=credit)
+        woke = time.monotonic()
+        if not applied:
+            # The file layer applied no spacing (it may or may not have slept
+            # before failing): the in-process slot still holds, without a
+            # second full sleep.
+            remaining = scheduled - woke
+            if remaining > 0:
+                time.sleep(remaining)
+                woke = time.monotonic()
+        _fmp_last_request_time = slot_stamp(scheduled, woke, credit)
 
 
 def _fmp_in_cooldown() -> bool:

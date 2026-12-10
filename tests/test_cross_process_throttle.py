@@ -345,7 +345,8 @@ class TestRealMultiProcessSerialization:
     cross-reference)."""
 
     @staticmethod
-    def _child_script(state_path: str, out_path: str, interval: float, n_calls: int) -> str:
+    def _child_script(state_path: str, out_path: str, interval: float, n_calls: int,
+                      max_credit: float = 0.0) -> str:
         repo_root = repr(str(Path(__file__).resolve().parent.parent))
         # The child records each issuance stamp at the grant point (inside the
         # throttle, under the lock), not after wait_turn returns: a child that is
@@ -360,7 +361,7 @@ class TestRealMultiProcessSerialization:
             + "recorder = _IssuanceRecorder(os)\n"
             "throttle.os = recorder\n"
             f"for _ in range({n_calls!r}):\n"
-            f"    throttle.wait_turn(Path({state_path!r}), {interval!r})\n"
+            f"    throttle.wait_turn(Path({state_path!r}), {interval!r}, max_credit={max_credit!r})\n"
             f"Path({out_path!r}).write_text(json.dumps(recorder.stamps))\n"
         )
 
@@ -399,6 +400,26 @@ class TestRealMultiProcessSerialization:
         total_span = combined[-1] - combined[0]
         assert total_span >= (2 * n_calls - 1) * (interval - _STAMP_QUANTUM_SECONDS), total_span
 
+    def test_slot_credit_keeps_two_processes_stamps_a_full_interval_apart(self, tmp_path):
+        """With ``max_credit`` (FMP passes half an interval) the persisted
+        stamps are scheduled slots, not wakes, so they are the quantity the
+        cross-process guarantee is about: consecutive stamps, from either
+        process, stay at least one interval apart."""
+        state_path = tmp_path / "shared.state"
+        out_a = tmp_path / "out_a.json"
+        out_b = tmp_path / "out_b.json"
+        interval = 0.08
+        n_calls = 4
+        procs = [
+            subprocess.Popen([sys.executable, "-c", self._child_script(
+                str(state_path), str(out), interval, n_calls, max_credit=interval / 2)])
+            for out in (out_a, out_b)
+        ]
+        assert all(proc.wait(timeout=30) == 0 for proc in procs)
+        combined = sorted(json.loads(out_a.read_text()) + json.loads(out_b.read_text()))
+        assert len(combined) == 2 * n_calls
+        _assert_spaced(combined, interval)
+
 
 @pytest.fixture(autouse=True)
 def _no_real_leftover_state(tmp_path):
@@ -407,3 +428,150 @@ def _no_real_leftover_state(tmp_path):
     settings.LOCAL_DATA_ROOT (every test above passes its own tmp_path-derived
     state_path directly to wait_turn, never relying on a module-level default)."""
     yield
+
+
+class _SlackClock(_FakeClock):
+    """A fake clock whose every sleep wakes ``slack`` seconds late, like a
+    coalesced macOS timer."""
+
+    def __init__(self, slack: float, start: float = 1000.0) -> None:
+        super().__init__(start)
+        self.slack = slack
+
+    def sleep(self, seconds: float) -> None:
+        self.sleeps.append(seconds)
+        self.now += seconds + self.slack
+
+
+class TestSlotStamp:
+    """``slot_stamp``: the scheduled slot, never later than the wake, never
+    more than ``max_credit`` before it
+    (docs/known_issues/fmp_throttle_late_wake_drift_2026_12.md)."""
+
+    def test_lateness_within_the_credit_stamps_the_scheduled_slot(self):
+        assert throttle_mod.slot_stamp(10.0, 10.08, 0.125) == 10.0
+
+    def test_lateness_past_the_credit_forgives_only_the_credit(self):
+        assert throttle_mod.slot_stamp(10.0, 10.2, 0.125) == pytest.approx(10.075)
+
+    def test_never_later_than_the_wake(self):
+        # A scheduled slot after the wake (cannot happen after a full sleep,
+        # but the bound must hold anyway: no stamp is ever in the future).
+        assert throttle_mod.slot_stamp(11.0, 10.0, 0.125) == 10.0
+
+    def test_zero_credit_stamps_the_wake_exactly_as_before(self):
+        assert throttle_mod.slot_stamp(10.0, 10.08, 0.0) == 10.08
+
+
+class TestSlotCreditAndMinWait:
+    def test_defaults_keep_the_original_stamp_and_sleep(self, tmp_path, monkeypatch):
+        """EDGAR and GDELT call with the defaults: a late wake is stamped as
+        the wake, exactly as before this change."""
+        clock = _SlackClock(slack=0.1)
+        monkeypatch.setattr(throttle_mod, "time", clock)
+        state_path = tmp_path / "x.state"
+        assert wait_turn(state_path, 0.25) is True
+        assert wait_turn(state_path, 0.25) is True
+        assert clock.sleeps == [pytest.approx(0.25)]
+        assert float(state_path.read_text()) == pytest.approx(1000.35)  # 1000 + 0.25 + 0.1 late
+
+    def test_credit_stamps_the_slot_so_the_next_wait_is_not_lengthened(
+        self, tmp_path, monkeypatch
+    ):
+        clock = _SlackClock(slack=0.1)
+        monkeypatch.setattr(throttle_mod, "time", clock)
+        state_path = tmp_path / "x.state"
+        for _ in range(3):
+            wait_turn(state_path, 0.25, max_credit=0.125)
+        # Slots at 1000.00, 1000.25, 1000.50; each sleep woke 0.1 s late, and
+        # each next wait is measured from the slot, so it shrinks by that
+        # lateness instead of compounding it.
+        assert clock.sleeps == [pytest.approx(0.25), pytest.approx(0.15)]
+        assert float(state_path.read_text()) == pytest.approx(1000.5)
+
+    def test_credit_never_exceeds_the_cap(self, tmp_path, monkeypatch):
+        clock = _SlackClock(slack=0.3)
+        monkeypatch.setattr(throttle_mod, "time", clock)
+        state_path = tmp_path / "x.state"
+        wait_turn(state_path, 0.25, max_credit=0.125)
+        wait_turn(state_path, 0.25, max_credit=0.125)
+        # Woke at 1000.25 + 0.3 = 1000.55; only 0.125 of the lateness forgiven.
+        assert float(state_path.read_text()) == pytest.approx(1000.425)
+
+    @pytest.mark.parametrize("bad", [float("nan"), float("inf"), -0.1, "x"])
+    def test_a_broken_credit_behaves_as_zero(self, tmp_path, monkeypatch, bad):
+        clock = _SlackClock(slack=0.1)
+        monkeypatch.setattr(throttle_mod, "time", clock)
+        state_path = tmp_path / "x.state"
+        wait_turn(state_path, 0.25, max_credit=bad)
+        wait_turn(state_path, 0.25, max_credit=bad)
+        assert float(state_path.read_text()) == pytest.approx(1000.35)
+
+    def test_a_credit_larger_than_an_interval_is_capped_at_one(self, tmp_path, monkeypatch):
+        clock = _SlackClock(slack=2.0)
+        monkeypatch.setattr(throttle_mod, "time", clock)
+        state_path = tmp_path / "x.state"
+        wait_turn(state_path, 0.25, max_credit=10.0)
+        wait_turn(state_path, 0.25, max_credit=10.0)
+        # Woke at 1000.25 + 2.0 = 1002.25; capped credit of one interval.
+        assert float(state_path.read_text()) == pytest.approx(1002.0)
+
+    def test_min_wait_is_slept_even_when_the_file_gap_has_passed(
+        self, tmp_path, fake_clock
+    ):
+        state_path = tmp_path / "x.state"
+        wait_turn(state_path, 0.25)
+        fake_clock.now += 5.0
+        wait_turn(state_path, 0.25, min_wait=0.1)
+        assert fake_clock.sleeps == [pytest.approx(0.1)]
+
+    def test_min_wait_and_the_file_gap_take_the_longer_not_the_sum(
+        self, tmp_path, fake_clock
+    ):
+        state_path = tmp_path / "x.state"
+        wait_turn(state_path, 0.25)
+        wait_turn(state_path, 0.25, min_wait=0.1)
+        assert fake_clock.sleeps == [pytest.approx(0.25)]
+
+    @pytest.mark.parametrize("bad, expected_sleeps", [
+        (30.0, [0.25]),          # capped at one interval, never a 30 s sleep
+        (float("inf"), []),      # not finite: no floor at all (never sleep(inf))
+        (float("nan"), []),
+        (-1.0, []),
+    ])
+    def test_min_wait_is_bounded_to_one_interval(self, tmp_path, fake_clock, bad,
+                                                 expected_sleeps):
+        state_path = tmp_path / "x.state"
+        wait_turn(state_path, 0.25)
+        fake_clock.now += 5.0  # the file gap has long passed
+        wait_turn(state_path, 0.25, min_wait=bad)
+        assert fake_clock.sleeps == [pytest.approx(x) for x in expected_sleeps]
+
+
+class TestReturnValue:
+    """True once spacing was applied and stamped; False on every path that
+    applied none, so FMP's in-process layer knows to fall back."""
+
+    def test_true_after_a_stamp(self, tmp_path):
+        assert wait_turn(tmp_path / "x.state", 0.01) is True
+
+    @pytest.mark.parametrize("interval", [0.0, -1.0, float("-inf")])
+    def test_false_when_disabled(self, tmp_path, interval):
+        assert wait_turn(tmp_path / "x.state", interval) is False
+
+    def test_false_without_fcntl(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(throttle_mod, "fcntl", None)
+        monkeypatch.setattr(throttle_mod, "_no_fcntl_warned", True)
+        assert wait_turn(tmp_path / "x.state", 0.01) is False
+
+    def test_false_when_the_state_file_cannot_be_opened(self, tmp_path, monkeypatch):
+        def _refuse(*_a, **_k):
+            raise PermissionError("denied")
+        monkeypatch.setattr(throttle_mod.os, "open", _refuse)
+        assert wait_turn(tmp_path / "x.state", 0.01) is False
+
+    def test_false_when_the_stamp_cannot_be_written(self, tmp_path, issuance, monkeypatch):
+        def _refuse(*_a, **_k):
+            raise OSError("disk full")
+        monkeypatch.setattr(issuance, "pwrite", _refuse)
+        assert wait_turn(tmp_path / "x.state", 0.01) is False

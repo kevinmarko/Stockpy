@@ -2,8 +2,9 @@
 
 **Status: fixed (branch `stack-process-type-standard`, #1680); applied on the Mac 2026-12-08
 09:15 ET (`install_stack_service.command`). Measured 2026-12-09 (below): cycles are about 2.3x
-faster, driven by forecasting (about 5x). The quote pass's pace did not improve; that gap has a
-different cause, still open.**
+faster, driven by forecasting (about 5x). The quote pass's pace did not improve; that gap had a
+different cause, root-caused and fixed in code on 2026-12-10:
+[`fmp_throttle_late_wake_drift_2026_12.md`](fmp_throttle_late_wake_drift_2026_12.md).**
 
 ## Symptom
 
@@ -106,3 +107,10 @@ two workers are not overlapping. Candidates, unmeasured:
 - the workers serializing on a lock.
 
 It is a follow-up, not part of this fix.
+
+- 2026-12-10 (follow-up resolved): the quote-pass gap was the throttle itself. Each layer stamped
+  the late wake of its sleep instead of the slot it was waiting for, so every request carried one
+  timer's lateness for good (~66-130 ms in the daemon's tier, ~190 ms at Background). The
+  candidates above were measured and ruled out: the `flock`, the ledger write (0.5 ms) and the
+  workers. Root cause, fix and the measurements:
+  [`fmp_throttle_late_wake_drift_2026_12.md`](fmp_throttle_late_wake_drift_2026_12.md).
