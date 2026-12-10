@@ -624,6 +624,28 @@ def test_band_adds_trims_largest_first_only_until_entries_are_funded():
         ("X", "sell", 5.0), ("N", "buy", 5.0)]
 
 
+@pytest.mark.parametrize("free", [-0.03, -1e-9, 0.0, None])
+def test_band_adds_no_trim_when_there_are_no_entries(free):
+    """Batch review 28 br004: with nothing to buy, an overdraft of a few cents
+    (a fill above the prelude quote, float noise) must not sell an in-band name:
+    trims are added only to fund entries."""
+    ro = ls_mod.remaining_orders
+    target = {"A": 98.0, "B": 100.0}
+    held = {"A": 100.0, "B": 100.0}
+    assert ro(target, held, {"A": 1.0, "B": 1.0}, free_cash=free) == []
+
+
+def test_band_negative_free_cash_still_counts_when_there_are_entries():
+    ro = ls_mod.remaining_orders
+    target = {"A": 96.0, "B": 98.0, "N": 3.0}      # trims A $4, B $2; entry N $3
+    held = {"A": 100.0, "B": 100.0}
+    px = {"A": 1.0, "B": 1.0, "N": 1.0}
+    # An overdraft of $2 raises the shortfall to $5: A then B are both needed.
+    assert ro(target, held, px, free_cash=-2.0) == [("A", "sell", 4.0), ("B", "sell", 2.0), ("N", "buy", 3.0)]
+    # A shortfall of a cent or less is covered: no trim for float noise.
+    assert ro(target, held, px, free_cash=3.0 - 0.005) == [("N", "buy", 3.0)]
+
+
 @pytest.mark.parametrize("free", [None, float("nan"), float("inf")])
 def test_band_unknown_free_cash_counts_as_zero(free):
     ro = ls_mod.remaining_orders

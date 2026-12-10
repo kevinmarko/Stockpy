@@ -548,6 +548,54 @@ class TestSlotCreditAndMinWait:
         assert fake_clock.sleeps == [pytest.approx(x) for x in expected_sleeps]
 
 
+class _StallingFcntl:
+    """Stand-in for the module's ``fcntl``: taking the exclusive lock first
+    "blocks" for ``stall`` seconds of the fake clock (another process holding it)."""
+
+    LOCK_EX = 2
+    LOCK_UN = 8
+
+    def __init__(self, clock, stall):
+        self._clock = clock
+        self.stall = stall
+
+    def flock(self, fd, op):
+        if op == self.LOCK_EX:
+            self._clock.now += self.stall
+
+
+class TestLockWaitCountsTowardMinWait:
+    """Batch review 28 br005/br012: time blocked on the file lock is credited
+    against the caller's in-process ``min_wait``; the file gap still holds."""
+
+    def _blocked_call(self, tmp_path, monkeypatch, *, stall, at, min_wait=0.1):
+        clock = _FakeClock()
+        monkeypatch.setattr(throttle_mod, "time", clock)
+        state_path = tmp_path / "x.state"
+        assert wait_turn(state_path, 0.25) is True  # stamp 1000.0, no sleep
+        clock.sleeps.clear()
+        clock.now = at
+        monkeypatch.setattr(throttle_mod, "fcntl", _StallingFcntl(clock, stall))
+        assert wait_turn(state_path, 0.25, min_wait=min_wait) is True
+        return clock.sleeps
+
+    def test_a_lock_wait_longer_than_the_floor_adds_nothing_past_the_file_gap(self, tmp_path, monkeypatch):
+        # Blocked 0.5 s on the lock, file gap long over: no extra sleep at all.
+        assert self._blocked_call(tmp_path, monkeypatch, stall=0.5, at=1010.0) == []
+
+    def test_the_file_gap_still_holds_after_a_long_lock_wait(self, tmp_path, monkeypatch):
+        # now = 1000.1 + 0.12 = 1000.22: 0.03 s of file gap left, floor already served.
+        assert self._blocked_call(tmp_path, monkeypatch, stall=0.12, at=1000.1) == [pytest.approx(0.03)]
+
+    def test_a_short_lock_wait_leaves_the_rest_of_the_floor(self, tmp_path, monkeypatch):
+        # Blocked 0.04 s of a 0.1 s floor, file gap long over: sleep the 0.06 left.
+        assert self._blocked_call(tmp_path, monkeypatch, stall=0.04, at=1010.0) == [pytest.approx(0.06)]
+
+    def test_a_short_lock_wait_with_a_longer_file_gap_sleeps_the_gap(self, tmp_path, monkeypatch):
+        # now = 1000.15: file gap 0.10 left, floor left 0.05: the longer wins.
+        assert self._blocked_call(tmp_path, monkeypatch, stall=0.05, at=1000.1) == [pytest.approx(0.10)]
+
+
 class TestReturnValue:
     """True once spacing was applied and stamped; False on every path that
     applied none, so FMP's in-process layer knows to fall back."""

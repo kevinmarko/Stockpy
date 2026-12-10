@@ -613,3 +613,33 @@ def test_disabled_store_is_a_metered_pass_through(monkeypatch, vendor, usage):
     res = ebs.load_frames("t", ["AAA"], DIV, START, "2026-11-30")
     assert res.passthrough and list(res.frames) == ["AAA"] and usage.jobs[-1].closed
     assert ebs.get_store().coverage(DIV, "AAA") is None
+
+
+def test_run_job_builds_the_manifest_once(store, vendor, usage, monkeypatch):
+    """Batch review 28 br001: run_job used ensure() (which built a manifest) and
+    then built its own; the store was scanned twice per job."""
+    vendor.set(DIV, "SPY", make_bars(START, "2026-11-30", seed=1))
+    calls = []
+    real = store._manifest
+
+    def spy(*a, **kw):
+        calls.append(1)
+        return real(*a, **kw)
+
+    monkeypatch.setattr(store, "_manifest", spy)
+    m = store.run_job("t", ["SPY"], [DIV], START, "2026-11-30")
+    assert m.complete and m.requests == 1
+    assert len(calls) == 1
+
+
+def test_run_job_maps_an_unreadable_store_like_ensure(store, vendor, usage, monkeypatch):
+    import sqlite3
+
+    vendor.set(DIV, "SPY", make_bars(START, "2026-11-30", seed=1))
+
+    def boom(*a, **kw):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(store, "_manifest", boom)
+    with pytest.raises(ebs.EodBarsUnavailable):
+        store.run_job("t", ["SPY"], [DIV], START, "2026-11-30")

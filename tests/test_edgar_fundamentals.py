@@ -858,6 +858,54 @@ class TestTransportErrorsAndCikFailureMemo:
         assert getattr(edgar_fundamentals, "_cik_fetch_failed_until", 0.0) == 0.0
 
 
+class TestGetCikStatus:
+    """Batch review 28 br011: ``get_cik_status`` decides "no such ticker" vs
+    "the ticker map could not be loaded" inside get_cik's own branches, so a
+    map another thread loads a moment later cannot turn a failed lookup into a
+    false ``no_cik``."""
+
+    def test_an_override_is_a_loaded_answer(self, monkeypatch, reset_edgar_state):
+        monkeypatch.setattr(edgar_fundamentals, "_http_get", mock.Mock(side_effect=AssertionError("no fetch")))
+        assert edgar_fundamentals.get_cik_status("xom") == ("0000034088", True)
+
+    def test_a_loaded_map_miss_is_no_such_ticker(self, mock_tickers, reset_edgar_state, monkeypatch):
+        from data import edgar_disk_cache
+
+        monkeypatch.setattr(edgar_disk_cache, "read_cik_map", lambda allow_stale=False: {})
+        monkeypatch.setattr(edgar_disk_cache, "write_cik_map", lambda m: None)
+        assert edgar_fundamentals.get_cik_status("AAPL") == ("0000320193", True)
+        assert edgar_fundamentals.get_cik_status("UNKNOWN") == (None, True)
+        assert edgar_fundamentals.get_cik("AAPL") == "0000320193"
+
+    def test_a_failed_download_is_unloaded_even_if_the_cache_fills_right_after(self, monkeypatch, reset_edgar_state):
+        from data import edgar_disk_cache
+
+        monkeypatch.setattr(settings, "EDGAR_COOLDOWN_SECONDS", 300.0)
+        monkeypatch.setattr(edgar_fundamentals, "_cik_fetch_failed_until", 0.0, raising=False)
+        monkeypatch.setattr(
+            edgar_fundamentals, "_http_get",
+            mock.Mock(side_effect=edgar_fundamentals.urllib.error.URLError("unreachable")),
+        )
+
+        def _read(allow_stale=False):
+            if allow_stale:
+                # Another thread finishes loading the map while this one is
+                # still in its failure branch.
+                edgar_fundamentals._cik_cache["MSFT"] = "0000789019"
+            return {}
+
+        monkeypatch.setattr(edgar_disk_cache, "read_cik_map", _read)
+        assert edgar_fundamentals.get_cik_status("AAPL") == (None, False)
+        # The old two-step check read the cache AFTER that fill and called it "no_cik".
+        assert edgar_fundamentals.cik_map_loaded() is True
+
+    def test_inside_the_failure_window_the_status_is_unloaded(self, monkeypatch, reset_edgar_state):
+        import time as _time
+
+        monkeypatch.setattr(edgar_fundamentals, "_cik_fetch_failed_until", _time.monotonic() + 300.0, raising=False)
+        assert edgar_fundamentals.get_cik_status("AAPL") == (None, False)
+
+
 def _two_class_cover_page_facts():
     """A two-class issuer (Class A 300M, Class B 50M) whose 10-K cover page
     carries one dei record per class for the same date and accession, plus an

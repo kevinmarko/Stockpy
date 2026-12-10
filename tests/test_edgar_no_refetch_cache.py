@@ -144,6 +144,8 @@ class _Net:
 def net(monkeypatch):
     n = _Net()
     monkeypatch.setattr(ef, "get_cik", n.get_cik)
+    # the backfill reads the CIK and the map status in one call (batch review 28 br011)
+    monkeypatch.setattr(ef, "get_cik_status", lambda sym: (lambda c: (c, True))(n.get_cik(sym)))
     monkeypatch.setattr(ef, "fetch_companyfacts_status", n.fetch_companyfacts)
     monkeypatch.setattr(ef, "fetch_submissions", n.fetch_submissions)
     return n

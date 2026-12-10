@@ -34,7 +34,7 @@ import math
 import os
 import tempfile
 import threading
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -46,6 +46,27 @@ logger = logging.getLogger(__name__)
 # them from several threads at once, so serialise them (the write stays an atomic
 # temp-file + replace).
 _CACHE_LOCK = threading.Lock()
+
+# cache_put drops entries stored longer ago than this; the key carries the UTC
+# date, so an older entry can never be hit again and only grows the file.
+CACHE_RETENTION_DAYS = 7
+
+
+def _stored_before(entry: Any, cutoff: datetime) -> bool:
+    """True only when ``entry`` has a parseable ``stored_at`` older than
+    ``cutoff`` — an entry with no readable timestamp is kept, never guessed."""
+    if not isinstance(entry, dict):
+        return False
+    raw = entry.get("stored_at")
+    if not isinstance(raw, str):
+        return False
+    try:
+        stored = datetime.fromisoformat(raw)
+    except ValueError:
+        return False
+    if stored.tzinfo is None:
+        stored = stored.replace(tzinfo=timezone.utc)
+    return stored < cutoff
 
 
 def _utc_today_iso() -> str:
@@ -152,9 +173,13 @@ def cache_get(key: str) -> Optional[Dict[str, Any]]:
 
 
 def cache_put(key: str, payload: Dict[str, Any], *, meta: Optional[Dict[str, Any]] = None) -> None:
-    """Store ``payload`` under ``key`` with optional ``meta`` (provider, etc.)."""
+    """Store ``payload`` under ``key`` with optional ``meta`` (provider, etc.).
+
+    Also drops entries stored more than :data:`CACHE_RETENTION_DAYS` ago."""
     with _CACHE_LOCK:
         data = _read_all()
+        cutoff = datetime.now(timezone.utc) - timedelta(days=CACHE_RETENTION_DAYS)
+        data = {k: v for k, v in data.items() if not _stored_before(v, cutoff)}
         data[key] = {
             "payload": payload,
             "meta": meta or {},

@@ -404,7 +404,9 @@ class OrderManager:
                 # count; a paper participation-cap reject (the window's ADV
                 # share is used up: a designed limit the broker already logs
                 # and, for an exit, records as a capped exit) at WARNING; the
-                # first stale-quote reject and every other non-accept at ERROR.
+                # first stale-quote reject and every other non-accept at ERROR
+                # (including "participation cap unavailable", an unreadable
+                # ledger: the prefix match below deliberately does not take it).
                 # Logging only: the result returned is the same either way.
                 level, suffix = logging.ERROR, ""
                 if str(result.error_message or "").startswith("participation cap ("):

@@ -540,6 +540,34 @@ def test_unreadable_ledger_fails_closed_to_no_capacity(tmp_path, monkeypatch):
                    liq=_liq(adv=5e7, vol=0.01), broker=b)
     assert r.status == OrderStatus.REJECTED
     assert any("unreadable" in n for n in r.fill_context["notes"])
+    # Batch review 28 br010: an unreadable ledger is not "0 shares left today".
+    assert "0 shares left" not in r.error_message
+    assert r.error_message.startswith("participation cap unavailable (adv_participation: filled shares unreadable")
+    assert not r.error_message.startswith("participation cap (")
+    assert "leaves nothing of the 100-share order" in r.error_message
+
+
+def test_unreadable_ledger_reject_is_logged_at_error_by_the_order_manager(tmp_path, caplog, monkeypatch):
+    """Batch review 28 br010: only a real used-up cap is a WARNING; an
+    unreadable ledger (cause unknown) stays an ERROR."""
+    import logging
+
+    from execution.kill_switch import GlobalKillSwitch
+    from execution.order_manager import OrderManager
+
+    liq = _liq(adv=5e7, vol=0.01)
+    b = FMPPaperBroker(db_url=_db(tmp_path))
+    monkeypatch.setattr(b, "_filled_in_window", lambda symbol, ext_session, reduces: (None, "today's"))
+    om = OrderManager(b, kill_switch=GlobalKillSwitch(sentinel_file=tmp_path / "KS"), max_retries=0)
+    caplog.set_level(logging.INFO)
+    row = [{"symbol": "AAPL", "price": 10.0, "marketCap": 3e12}]
+    with patch("data.fmp_client.quote", return_value=row), \
+            patch("execution.paper_liquidity.get_liquidity", return_value=liq):
+        r = asyncio.run(om.submit_order_with_idempotency(_intent(qty=100.0, client_order_id="unr1")))
+    assert r.status == OrderStatus.REJECTED
+    recs = [x for x in caplog.records if x.getMessage().startswith("Order not accepted")]
+    assert len(recs) == 1 and recs[0].levelno == logging.ERROR
+    assert "participation cap unavailable" in recs[0].getMessage()
 
 
 # ---------------------------------------------------------------------------

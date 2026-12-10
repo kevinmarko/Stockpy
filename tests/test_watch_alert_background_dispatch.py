@@ -82,7 +82,7 @@ class TestOffTheCycle:
     def test_run_watch_engine_returns_before_the_slow_llm(self, monkeypatch, pushes, commentary_on):
         release = threading.Event()
 
-        def slow(alert_skeleton, context=None):
+        def slow(alert_skeleton, context=None, **_kw):
             release.wait(5.0)
             return _body(alert_skeleton)
 
@@ -107,7 +107,7 @@ class TestOffTheCycle:
         assert all("LLM about" in p[1] for p in pushes)
 
     def test_order_is_kept_when_the_first_commentary_finishes_last(self, monkeypatch, pushes, commentary_on):
-        def varying(alert_skeleton, context=None):
+        def varying(alert_skeleton, context=None, **_kw):
             time.sleep(0.3 if alert_skeleton["symbol"] == "SYM0" else 0.0)
             return _body(alert_skeleton)
 
@@ -117,7 +117,7 @@ class TestOffTheCycle:
         assert [p[0] for p in pushes] == [f"Alert {i}" for i in range(4)]
 
     def test_dashboard_link_is_appended_after_commentary(self, monkeypatch, pushes, commentary_on):
-        _fake_generator(monkeypatch, lambda alert_skeleton, context=None: _body(alert_skeleton))
+        _fake_generator(monkeypatch, lambda alert_skeleton, context=None, **_kw: _body(alert_skeleton))
         watch_engine.submit_watch_alerts([_alert(0)], dashboard_url="http://dash")
         _drain()
         msg = pushes[0][1]
@@ -128,7 +128,7 @@ class TestFallbacks:
     def test_slow_provider_past_the_deadline_sends_the_template(self, monkeypatch, pushes, commentary_on, caplog):
         release = threading.Event()
 
-        def stuck(alert_skeleton, context=None):
+        def stuck(alert_skeleton, context=None, **_kw):
             release.wait(5.0)
             return _body(alert_skeleton)
 
@@ -143,7 +143,7 @@ class TestFallbacks:
 
     @pytest.mark.parametrize("mode", ["raise", "none"])
     def test_failed_call_sends_the_template(self, monkeypatch, pushes, commentary_on, caplog, mode):
-        def bad(alert_skeleton, context=None):
+        def bad(alert_skeleton, context=None, **_kw):
             if mode == "raise":
                 raise RuntimeError("boom")
             return None
@@ -156,7 +156,7 @@ class TestFallbacks:
         assert any("1 failed" in r.getMessage() for r in caplog.records)
 
     def test_summary_line_counts_commentary(self, monkeypatch, pushes, commentary_on, caplog):
-        _fake_generator(monkeypatch, lambda alert_skeleton, context=None: _body(alert_skeleton))
+        _fake_generator(monkeypatch, lambda alert_skeleton, context=None, **_kw: _body(alert_skeleton))
         with caplog.at_level("INFO", logger="watch_engine"):
             watch_engine.submit_watch_alerts([_alert(0), _alert(1)], dashboard_url=None)
             _drain()
@@ -172,7 +172,7 @@ class TestConcurrencyBound:
         lock = threading.Lock()
         state: Dict[str, int] = {"now": 0, "peak": 0}
 
-        def counted(alert_skeleton, context=None):
+        def counted(alert_skeleton, context=None, **_kw):
             with lock:
                 state["now"] += 1
                 state["peak"] = max(state["peak"], state["now"])
@@ -192,7 +192,7 @@ class TestShutdownFlush:
     def test_flush_sends_queued_alerts_as_templates_within_the_timeout(self, monkeypatch, pushes, commentary_on):
         release = threading.Event()
 
-        def stuck(alert_skeleton, context=None):
+        def stuck(alert_skeleton, context=None, **_kw):
             release.wait(5.0)
             return _body(alert_skeleton)
 
@@ -215,7 +215,7 @@ class TestShutdownFlush:
         import alerting
 
         monkeypatch.setattr(alerting, "notify", slow_notify)
-        _fake_generator(monkeypatch, lambda alert_skeleton, context=None: None)
+        _fake_generator(monkeypatch, lambda alert_skeleton, context=None, **_kw: None)
         watch_engine.submit_watch_alerts([_alert(0), _alert(1)], dashboard_url=None)
         t0 = time.monotonic()
         with caplog.at_level("WARNING", logger="watch_engine"):
@@ -234,7 +234,7 @@ class TestSwitchesAndGates:
     def test_background_switch_off_is_synchronous(self, monkeypatch, pushes, commentary_on):
         monkeypatch.setattr(S, "LLM_COMMENTARY_ALERT_BACKGROUND", False)
         assert watch_engine.background_alerts_active() is False
-        _fake_generator(monkeypatch, lambda alert_skeleton, context=None: _body(alert_skeleton))
+        _fake_generator(monkeypatch, lambda alert_skeleton, context=None, **_kw: _body(alert_skeleton))
         alerts = [_alert(0)]
         monkeypatch.setattr(watch_engine, "load_watch_rules", lambda f: [])
         monkeypatch.setattr(watch_engine, "load_watch_state", lambda p: None)
@@ -265,7 +265,7 @@ class TestSwitchesAndGates:
         assert watch_engine.alert_commentary_configured() is False
 
     def test_synchronous_dispatch_still_appends_commentary(self, monkeypatch, pushes, commentary_on):
-        _fake_generator(monkeypatch, lambda alert_skeleton, context=None: _body(alert_skeleton))
+        _fake_generator(monkeypatch, lambda alert_skeleton, context=None, **_kw: _body(alert_skeleton))
         watch_engine.dispatch_watch_alerts([_alert(0)], dashboard_url=None)
         assert "LLM about SYM0" in pushes[0][1]
 
@@ -401,7 +401,7 @@ class TestGlobalConcurrencyAndLifecycle:
         state: Dict[str, int] = {"now": 0, "peak": 0}
         release = threading.Event()
 
-        def counted(alert_skeleton, context=None):
+        def counted(alert_skeleton, context=None, **_kw):
             with lock:
                 state["now"] += 1
                 state["peak"] = max(state["peak"], state["now"])
@@ -429,7 +429,7 @@ class TestGlobalConcurrencyAndLifecycle:
         assert [p[1] for p in pushes] == ["template 0", "template 1"]
 
     def test_submit_after_flush_sends_templates_synchronously(self, monkeypatch, pushes, commentary_on):
-        _fake_generator(monkeypatch, lambda alert_skeleton, context=None: _body(alert_skeleton))
+        _fake_generator(monkeypatch, lambda alert_skeleton, context=None, **_kw: _body(alert_skeleton))
         watch_engine.submit_watch_alerts([_alert(0)], dashboard_url=None)
         assert watch_engine.flush_watch_alerts(3.0) == 0
         n_before = len(pushes)
@@ -445,7 +445,7 @@ class TestGlobalConcurrencyAndLifecycle:
         assert [p[1] for p in pushes] == ["template 0"]
 
     def test_summary_is_logged_before_drain_returns(self, monkeypatch, pushes, commentary_on, caplog):
-        _fake_generator(monkeypatch, lambda alert_skeleton, context=None: _body(alert_skeleton))
+        _fake_generator(monkeypatch, lambda alert_skeleton, context=None, **_kw: _body(alert_skeleton))
         with caplog.at_level("INFO", logger="watch_engine"):
             for _ in range(20):
                 caplog.clear()
@@ -456,10 +456,106 @@ class TestGlobalConcurrencyAndLifecycle:
 
 class TestDispatcherIsolation:
     def test_reset_stops_the_thread_and_clears_the_global(self, monkeypatch, pushes, commentary_on):
-        _fake_generator(monkeypatch, lambda alert_skeleton, context=None: _body(alert_skeleton))
+        _fake_generator(monkeypatch, lambda alert_skeleton, context=None, **_kw: _body(alert_skeleton))
         watch_engine.submit_watch_alerts([_alert(0)], dashboard_url=None)
         _drain()
         assert watch_engine._DISPATCHER is not None
         watch_engine.reset_watch_alert_dispatcher()
         assert watch_engine._DISPATCHER is None
         assert "WatchAlertDispatcher" not in {t.name for t in threading.enumerate()}
+
+
+class TestBatchReview28:
+    def test_br003_a_batch_resolves_the_alert_provider_once(self, monkeypatch, pushes, commentary_on):
+        sentinel = object()
+        resolved: List[int] = []
+        seen: List[Any] = []
+
+        def fake_get_alert_provider():
+            resolved.append(1)
+            return sentinel
+
+        def fake_generate(alert_skeleton, context=None, provider=None):
+            seen.append(provider)
+            return _body(alert_skeleton)
+
+        monkeypatch.setattr(router_mod, "get_alert_provider", fake_get_alert_provider)
+        monkeypatch.setattr(commentary_mod, "get_alert_provider", fake_get_alert_provider)
+        _fake_generator(monkeypatch, fake_generate)
+        watch_engine.submit_watch_alerts([_alert(i) for i in range(5)], dashboard_url=None)
+        _drain()
+        assert len(pushes) == 5
+        assert len(resolved) == 1
+        assert seen == [sentinel] * 5
+
+    def test_br003_a_passed_provider_skips_the_per_call_resolution(self, monkeypatch, tmp_path):
+        from llm import cache as cache_mod
+
+        monkeypatch.setattr(cache_mod.settings, "LLM_COMMENTARY_CACHE_PATH", str(tmp_path / "c.json"), raising=False)
+        monkeypatch.setattr(S, "LLM_COMMENTARY_ENABLED", True)
+        monkeypatch.setattr(S, "LLM_COMMENTARY_ALERT_PROVIDER", "claude")
+
+        class _Provider:
+            name = "fake"
+
+            def call_structured(self, *, system, user, schema_model):
+                return AlertCommentary(body="from the passed provider", urgency_hint="normal")
+
+        def boom():
+            raise AssertionError("must not resolve a provider when one is passed")
+
+        monkeypatch.setattr(commentary_mod, "get_alert_provider", boom)
+        out = commentary_mod.generate_alert_commentary(
+            {"symbol": "ZZZ", "rule_type": "action_change", "trigger_detail": "d", "template": "t"},
+            provider=_Provider(),
+        )
+        assert out is not None and out.body == "from the passed provider"
+
+    def test_br008_a_live_concurrency_change_resizes_the_slots(self, monkeypatch, pushes, commentary_on):
+        lock = threading.Lock()
+        state: Dict[str, int] = {"now": 0, "peak": 0}
+
+        def counted(alert_skeleton, context=None, **_kw):
+            with lock:
+                state["now"] += 1
+                state["peak"] = max(state["peak"], state["now"])
+            time.sleep(0.25)
+            with lock:
+                state["now"] -= 1
+            return _body(alert_skeleton)
+
+        _fake_generator(monkeypatch, counted)
+        monkeypatch.setattr(S, "LLM_COMMENTARY_ALERT_MAX_CONCURRENCY", 4)
+        watch_engine.submit_watch_alerts([_alert(i) for i in range(8)], dashboard_url=None)
+        _drain()
+        assert state["peak"] == 4
+        state["peak"] = 0
+        monkeypatch.setattr(S, "LLM_COMMENTARY_ALERT_MAX_CONCURRENCY", 8)
+        watch_engine.submit_watch_alerts([_alert(i) for i in range(8)], dashboard_url=None)
+        _drain()
+        assert state["peak"] == 8
+        assert len(pushes) == 16
+
+    def test_br009_an_alert_finishing_mid_summary_is_counted_once(self, monkeypatch, pushes, commentary_on, caplog):
+        class _FlipEvent:
+            """False on the first read, True after: a straggler finishing mid-loop."""
+
+            def __init__(self):
+                self._n = 0
+
+            def is_set(self):
+                self._n += 1
+                return self._n > 1
+
+            def set(self):
+                pass
+
+        def fake_fetch_all(self, alerts, results, finished, failed):
+            finished[0] = _FlipEvent()
+
+        monkeypatch.setattr(watch_engine._AlertDispatcher, "_fetch_all", fake_fetch_all)
+        with caplog.at_level("INFO", logger="watch_engine"):
+            watch_engine.submit_watch_alerts([_alert(0)], dashboard_url=None)
+            _drain()
+        assert len(pushes) == 1
+        assert any("1 deadline, 0 failed" in r.getMessage() for r in caplog.records)

@@ -705,8 +705,11 @@ def _evaluate_conviction_below(
 # ---------------------------------------------------------------------------
 
 
-def _fetch_alert_commentary(alert: WatchAlert) -> Optional[str]:
+def _fetch_alert_commentary(alert: WatchAlert, provider: Any = None) -> Optional[str]:
     """Return the LLM commentary body for ``alert``, or ``None``.
+
+    ``provider`` is an already-built alert provider (the dispatcher builds one
+    per batch); ``None`` leaves the per-call resolution to the generator.
 
     ``None`` means "send the template text alone": the master switch is off,
     no provider is configured, the call failed or the answer was malformed.
@@ -718,6 +721,7 @@ def _fetch_alert_commentary(alert: WatchAlert) -> Optional[str]:
     try:
         from llm.commentary import generate_alert_commentary  # noqa: PLC0415
 
+        extra: Dict[str, Any] = {} if provider is None else {"provider": provider}
         enrich = generate_alert_commentary(
             alert_skeleton={
                 "symbol": alert.symbol,
@@ -727,6 +731,7 @@ def _fetch_alert_commentary(alert: WatchAlert) -> Optional[str]:
                 "template": alert.message,
             },
             context={},
+            **extra,
         )
         return None if enrich is None else str(enrich.body)
     except Exception as exc:
@@ -854,6 +859,8 @@ class _AlertDispatcher:
 
     * The concurrency cap is one dispatcher-wide semaphore, so a straggler call
       from a batch that hit its deadline still counts against the next batch.
+      It is resized at the start of a batch when the (live-applied) setting
+      changed; see ``_resize_slots``.
     * ``_unsent`` is changed in exactly two places: ``submit`` adds a batch,
       ``_finish_batch`` releases it, and only AFTER the batch's summary line is
       logged, so ``drain``/``flush`` never return before the summary exists.
@@ -874,7 +881,9 @@ class _AlertDispatcher:
             slots = int(getattr(settings, "LLM_COMMENTARY_ALERT_MAX_CONCURRENCY", 4) or 1)
         except Exception:
             slots = 4
-        self._slots = threading.BoundedSemaphore(max(1, slots))
+        self._slots_lock = threading.Lock()
+        self._slots_size = max(1, slots)
+        self._slots = threading.BoundedSemaphore(self._slots_size)
 
     # -- lifecycle ---------------------------------------------------------
 
@@ -947,10 +956,13 @@ class _AlertDispatcher:
                     finished[idx].set()
         with_commentary = deadline_n = failed_n = 0
         for idx, alert in enumerate(alerts):
-            body = results[idx] if finished[idx].is_set() else None
+            # Read the flag once: a straggler may set it between two reads, which
+            # would count the alert as neither deadline nor failed.
+            done = finished[idx].is_set()
+            body = results[idx] if done else None
             if body:
                 with_commentary += 1
-            elif not finished[idx].is_set():
+            elif not done:
                 deadline_n += 1
             elif failed[idx]:
                 failed_n += 1
@@ -965,6 +977,30 @@ class _AlertDispatcher:
             time.monotonic() - started,
         )
 
+    def _resize_slots(self, workers: int) -> threading.BoundedSemaphore:
+        """Return the semaphore for this batch, replacing it when the live
+        ``LLM_COMMENTARY_ALERT_MAX_CONCURRENCY`` differs from its size.  Workers
+        of an earlier batch still hold (and release) the OLD semaphore, so during
+        the switch the old stragglers plus the new cap can briefly overlap,
+        bounded by old + new."""
+        with self._slots_lock:
+            if workers != self._slots_size:
+                self._slots = threading.BoundedSemaphore(workers)
+                self._slots_size = workers
+            return self._slots
+
+    @staticmethod
+    def _resolve_batch_provider() -> Any:
+        """Build the alert provider once for a whole batch (``None`` when it
+        cannot be built: each call then resolves, and degrades, on its own)."""
+        try:
+            from llm.router import get_alert_provider  # noqa: PLC0415
+
+            return get_alert_provider()
+        except Exception as exc:  # noqa: BLE001 - template text is the fallback
+            logger.debug("Watch alert provider could not be built for the batch: %s", exc)
+            return None
+
     def _fetch_all(
         self,
         alerts: List[WatchAlert],
@@ -973,6 +1009,8 @@ class _AlertDispatcher:
         failed: List[bool],
     ) -> None:
         workers = max(1, int(getattr(settings, "LLM_COMMENTARY_ALERT_MAX_CONCURRENCY", 4) or 1))
+        slots = self._resize_slots(workers)
+        provider = self._resolve_batch_provider()
         deadline = time.monotonic() + float(
             getattr(settings, "LLM_COMMENTARY_ALERT_BATCH_DEADLINE_SECONDS", 60.0) or 60.0
         )
@@ -988,18 +1026,18 @@ class _AlertDispatcher:
                 except queue.Empty:
                     return
                 # Global slot, bounded by the batch deadline: no slot in time = template.
-                if not self._slots.acquire(timeout=max(0.0, deadline - time.monotonic())):
+                if not slots.acquire(timeout=max(0.0, deadline - time.monotonic())):
                     return
                 try:
                     if cancelled.is_set() or self._abort.is_set():
                         return
-                    body = _fetch_alert_commentary(alerts[idx])
+                    body = _fetch_alert_commentary(alerts[idx], provider)
                     results[idx] = body
                     failed[idx] = body is None
                 except Exception:  # noqa: BLE001 - _fetch already never raises
                     failed[idx] = True
                 finally:
-                    self._slots.release()
+                    slots.release()
                 finished[idx].set()
 
         try:

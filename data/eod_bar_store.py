@@ -932,6 +932,24 @@ class EodBarStore:
         that would fetch is reported ``not_fetched`` (``not_admitted``). Stops
         on the first outage or refusal; the remaining symbols are reported
         ``not_fetched`` with the cause."""
+        outcomes, requests, end_eff = self._ensure_outcomes(
+            job, symbols, variants, start, end, need_ohlc, name=name, now_et=now_et,
+            refetch_allowance_bytes=refetch_allowance_bytes, audit_all=audit_all)
+        try:
+            manifest = self.manifest(symbols, variants, start, end_eff, need_ohlc, outcomes=outcomes)
+        except sqlite3.Error as exc:
+            raise EodBarsUnavailable(f"bar store unreadable ({type(exc).__name__}: {exc})") from exc
+        manifest.requests = requests
+        manifest.outcomes = outcomes
+        return manifest
+
+    def _ensure_outcomes(self, job: Any, symbols: Sequence[str], variants: Sequence[str], start: Optional[str],
+                         end: str, need_ohlc: bool = False, *, name: str = "job",
+                         now_et: Optional[datetime] = None, refetch_allowance_bytes: Optional[int] = None,
+                         audit_all: bool = False) -> Tuple[List[Outcome], int, str]:
+        """The fetch loop of :meth:`ensure` without its closing manifest:
+        ``(outcomes, requests, effective_end)``. ``run_job`` builds the one
+        manifest it needs itself, so the store is not scanned twice."""
         for v in variants:
             if v not in STORE_VARIANTS:
                 raise ValueError(f"variant {v!r} is not stored (one of {sorted(STORE_VARIANTS)})")
@@ -975,13 +993,7 @@ class EodBarStore:
                     logger.warning("eod bar store: %s %s not fetched (%s: %s)", sym, variant,
                                    type(exc).__name__, exc)
         self._alert_on_mismatch_rate(ctx)
-        try:
-            manifest = self.manifest(symbols, variants, start, end_eff, need_ohlc, outcomes=outcomes)
-        except sqlite3.Error as exc:
-            raise EodBarsUnavailable(f"bar store unreadable ({type(exc).__name__}: {exc})") from exc
-        manifest.requests = ctx.requests
-        manifest.outcomes = outcomes
-        return manifest
+        return outcomes, ctx.requests, end_eff
 
     def _ensure_one(self, ctx: _JobContext, variant: str, sym: str, start: Optional[str], end: str,
                     need_ohlc: bool, audit_all: bool) -> str:
@@ -1449,14 +1461,18 @@ class EodBarStore:
             return manifest
         admitted = [s for s in handle.admitted if s in set(syms)]
         try:
-            outcomes = self.ensure(handle.job, admitted, variants, start, end_eff, need_ohlc, name=name,
-                                   now_et=now, audit_all=audit_all).outcomes
+            outcomes, _, _ = self._ensure_outcomes(handle.job, admitted, variants, start, end_eff, need_ohlc,
+                                                   name=name, now_et=now, audit_all=audit_all)
         finally:
             handle.close()
             self.checkpoint()
         skipped = [Outcome(v, s, False, "not_fetched:not_admitted_prefix") for s in syms if s not in set(admitted)
                    for v in variants]
-        manifest = self.manifest(syms, variants, start, end_eff, need_ohlc, outcomes=list(outcomes) + skipped)
+        try:
+            # The job's one manifest; an unreadable store maps as ``ensure`` maps it.
+            manifest = self.manifest(syms, variants, start, end_eff, need_ohlc, outcomes=list(outcomes) + skipped)
+        except sqlite3.Error as exc:
+            raise EodBarsUnavailable(f"bar store unreadable ({type(exc).__name__}: {exc})") from exc
         manifest.admitted = len(admitted)
         manifest.requests = sum(o.requests for o in outcomes)
         manifest.outcomes = list(outcomes) + skipped

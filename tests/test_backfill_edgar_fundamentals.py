@@ -236,6 +236,14 @@ def _run_main(
         fetch_companyfacts_status or _status,
     )
     monkeypatch.setattr(backfill.edgar_fundamentals, "cik_map_loaded", lambda: cik_map_loaded)
+    # ``_process_one`` reads the CIK and "was the map loaded" in one call
+    # (batch review 28 br011): a stub CIK is a loaded answer, a miss follows
+    # ``cik_map_loaded``.
+    _cik_fn = get_cik or (lambda sym: f"CIK-{sym}")
+    monkeypatch.setattr(
+        backfill.edgar_fundamentals, "get_cik_status",
+        lambda sym: (lambda c: (c, True if c else cik_map_loaded))(_cik_fn(sym)),
+    )
     argv = ["backfill_edgar_fundamentals.py", "--tickers", ",".join(tickers)]
     if since is not None:
         argv += ["--since", since]
