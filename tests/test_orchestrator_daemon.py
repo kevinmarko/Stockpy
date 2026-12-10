@@ -140,6 +140,7 @@ class _FakeWatcherThread:
 
     _API_THREAD_NAMES = frozenset({
         "OrchestratorControlAPI", "PilotsAPI", "OrchestratorDaemon-settings-refresher",
+        "WatchAlertOutboxReplay",
     })
 
     instances: list["_FakeWatcherThread"] = []
@@ -1362,6 +1363,81 @@ class TestStartupOrderAndControlApiFailClosed(BaseDaemonEntrypointTest):
         self.assertEqual(_FakeWatcherThread.watcher_instances(), [])
         self.assertEqual(_FakeWatcherThread.refresher_instances(), [])
         self.assertTrue(any("Control API did not start" in line for line in logs.output))
+
+    def _outbox_snapshot(self):
+        return {"entries": [{"id": "x"}], "expired": 0, "malformed": 0}
+
+    def test_outbox_replay_thread_starts_after_the_api_is_up(self):
+        """br007: leftovers are replayed by a named thread whose target calls
+        replay_watch_alert_outbox with the main-thread snapshot, and only once
+        the Control API is up (the single-instance guard)."""
+        import watch_engine
+
+        daemon_cls, instance = self._make_mock_daemon_class()
+        order = []
+        instance.start.side_effect = lambda: order.append("daemon.start")
+        snap = self._outbox_snapshot()
+
+        class _Server:
+            def __init__(self, config):
+                self.started = True
+                self.should_exit = False
+
+            def run(self):
+                return None
+
+        class _Thread(_FakeWatcherThread):
+            def start(self_inner):
+                order.append(f"thread_start:{self_inner.name}")
+                super().start()
+
+        replayed = []
+        with patch.object(watch_engine, "load_watch_alert_outbox_snapshot", return_value=snap), \
+             patch.object(watch_engine, "replay_watch_alert_outbox",
+                          side_effect=lambda **kw: replayed.append(kw)):
+            rc, _ = self._run(server_cls=_Server, thread_cls=_Thread, daemon_cls=daemon_cls)
+
+        self.assertEqual(rc, 0)
+        threads = [t for t in _FakeWatcherThread.instances if t.name == "WatchAlertOutboxReplay"]
+        self.assertEqual(len(threads), 1)
+        self.assertTrue(threads[0].started)
+        self.assertTrue(threads[0].daemon)
+        self.assertLess(order.index("daemon.start"), order.index("thread_start:WatchAlertOutboxReplay"), order)
+        self.assertLess(
+            order.index("thread_start:OrchestratorControlAPI"),
+            order.index("thread_start:WatchAlertOutboxReplay"),
+            order,
+        )
+        threads[0].target()  # what the thread runs
+        self.assertEqual(replayed, [{"snapshot": snap}])
+
+    def test_outbox_replay_does_not_start_when_startup_aborts(self):
+        import watch_engine
+
+        daemon_cls, _ = self._make_mock_daemon_class()
+
+        class _BindFailServer:
+            def __init__(self, config):
+                self.started = False
+                self.should_exit = False
+
+            def run(self):
+                return None
+
+        class _DeadApiThread(_FakeWatcherThread):
+            def is_alive(self_inner):
+                if self_inner.name == "OrchestratorControlAPI":
+                    return False
+                return super().is_alive()
+
+        with patch.object(watch_engine, "load_watch_alert_outbox_snapshot") as load, \
+             patch.object(watch_engine, "replay_watch_alert_outbox") as replay:
+            rc, _ = self._run(server_cls=_BindFailServer, thread_cls=_DeadApiThread, daemon_cls=daemon_cls)
+
+        self.assertEqual(rc, 1)
+        load.assert_not_called()  # a second instance never touches the outbox
+        replay.assert_not_called()
+        self.assertEqual([t for t in _FakeWatcherThread.instances if t.name == "WatchAlertOutboxReplay"], [])
 
     def test_control_api_still_not_started_at_deadline_exits_1(self):
         daemon_cls, instance = self._make_mock_daemon_class()

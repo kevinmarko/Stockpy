@@ -506,6 +506,33 @@ def run_forever(interval_seconds: int, *, dry_run: bool = False, strict: bool = 
             _API_READY_TIMEOUT_SECONDS, pilots_api_thread.is_alive(),
         )
 
+    # Alerts a previous run queued but never pushed (batch review 28 br007).
+    # Only now: the Control API bound its port, so this is the one live daemon
+    # (a second instance aborted above and never touches the outbox).  The
+    # outbox is read and pruned here on the main thread (a cheap local read);
+    # the sends run in a thread so a slow ntfy cannot delay startup.
+    try:
+        from watch_engine import (  # noqa: PLC0415
+            load_watch_alert_outbox_snapshot,
+            replay_watch_alert_outbox,
+        )
+
+        _outbox_snapshot = load_watch_alert_outbox_snapshot()
+        if _outbox_snapshot["entries"]:
+            def _replay_watch_outbox() -> None:
+                try:
+                    replay_watch_alert_outbox(snapshot=_outbox_snapshot)
+                except Exception as exc:  # noqa: BLE001
+                    logger.error("Watch alert outbox replay failed: %s", exc)
+
+            threading.Thread(
+                target=_replay_watch_outbox, daemon=True, name="WatchAlertOutboxReplay"
+            ).start()
+        else:
+            replay_watch_alert_outbox(snapshot=_outbox_snapshot)  # logs counts only
+    except Exception as exc:  # noqa: BLE001
+        logger.error("Could not start the watch alert outbox replay: %s", exc)
+
     # Captured once so the terminal write (in _teardown, above) can echo the
     # REAL startup time rather than re-stamping "now" at the moment the
     # daemon is shutting down -- see _write_daemon_file's docstring for why

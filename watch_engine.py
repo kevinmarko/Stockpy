@@ -96,18 +96,25 @@ so edge-trigger tracking advances correctly on quiet runs.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import os
 import queue
 import threading
 import time
+import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 from settings import settings
+
+try:  # POSIX only; the cross-process outbox lock degrades to the thread lock without it
+    import fcntl
+except ImportError:  # pragma: no cover
+    fcntl = None  # type: ignore[assignment]
 
 logger = logging.getLogger(__name__)
 
@@ -751,7 +758,8 @@ def _send_one_alert(
 ) -> bool:
     """Push one alert: template, then (append-only) commentary, then the
     dashboard link.  Shared by the synchronous and background paths so they
-    cannot drift.  Returns True when the push call was made without raising.
+    cannot drift.  Returns False when ``notify`` returned False or raised (``None`` counts as
+    sent); the live dispatcher ignores it, the outbox replay keeps the entry.
     """
     try:
         msg = alert.message
@@ -759,14 +767,14 @@ def _send_one_alert(
             msg = f"{msg}\n\n\U0001f4dd {commentary}"
         if dashboard_url:
             msg = f"{msg}\n\n\U0001f4ca Dashboard: {dashboard_url}"
-        notify(title=alert.title, message=msg, priority=alert.priority)
+        ok = notify(title=alert.title, message=msg, priority=alert.priority)
         logger.info(
             "Watch alert dispatched — symbol=%s rule=%s detail=%s",
             alert.symbol,
             alert.rule_type,
             alert.trigger_detail,
         )
-        return True
+        return ok is not False
     except Exception as exc:
         logger.warning(
             "Failed to dispatch watch alert for %s (%s): %s",
@@ -846,6 +854,189 @@ def background_alerts_active() -> bool:
         return False
 
 
+# ---------------------------------------------------------------------------
+# Durable outbox for the background dispatcher (batch review 28 br007)
+# ---------------------------------------------------------------------------
+#
+# Watch rules are edge-triggered and ``run_watch_engine`` saves the watch state
+# right after queueing a batch, so an alert still sitting in the dispatcher's
+# in-memory queue when the daemon stops (restart, deploy, crash, SIGKILL) would
+# never fire again.  Every queued alert is therefore written to a small JSON
+# file BEFORE it is queued and removed AFTER its push was attempted;
+# ``replay_watch_alert_outbox`` sends what is left at the next daemon start.
+# Delivery is at-least-once: a stop between the ntfy POST and the removal
+# resends that one alert, marked "Delayed".  Accepted (a duplicate beats a
+# lost edge).
+
+_OUTBOX_FILENAME = "watch_alert_outbox.json"
+_OUTBOX_VERSION = 1
+_outbox_lock = threading.Lock()
+
+
+def _outbox_path() -> Path:
+    """Outbox location, resolved at call time (tests redirect ``OUTPUT_DIR``)."""
+    return Path(settings.OUTPUT_DIR) / _OUTBOX_FILENAME
+
+
+_OUTBOX_FLOCK_TIMEOUT_SECONDS = 5.0
+_OUTBOX_FLOCK_POLL_SECONDS = 0.05
+
+
+@contextlib.contextmanager
+def _outbox_flock(path: Path) -> Iterator[None]:
+    """Cross-process lock on a sidecar ``<outbox>.lock`` (a fallback subprocess
+    cycle writes the same file).  Held inside ``_outbox_lock``.  Bounded: tries
+    without blocking for ``_OUTBOX_FLOCK_TIMEOUT_SECONDS`` then raises
+    ``TimeoutError`` (callers treat it as a failed add / skipped remove)."""
+    if fcntl is None:  # pragma: no cover - non-POSIX
+        yield
+        return
+    lock_path = path.with_name(path.name + ".lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    fh = open(lock_path, "a+")  # noqa: SIM115 - closed in the finally below
+    try:
+        deadline = time.monotonic() + _OUTBOX_FLOCK_TIMEOUT_SECONDS
+        while True:
+            try:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(f"watch alert outbox lock {lock_path} busy") from None
+                time.sleep(_OUTBOX_FLOCK_POLL_SECONDS)
+        try:
+            yield
+        finally:
+            try:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+    finally:
+        fh.close()
+
+
+def _outbox_load_locked(path: Path) -> List[Dict[str, Any]]:
+    """Read the outbox (caller holds the locks).  Missing -> ``[]``.  Content
+    that is not valid JSON / UTF-8 / the expected shape -> WARNING and the file
+    is kept as ``.corrupt-<stamp>``.  An ``OSError`` (could not read) is
+    RAISED: a file we could not read is never overwritten."""
+    if not path.exists():
+        return []
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        alerts = raw.get("alerts") if isinstance(raw, dict) else None
+        if not isinstance(alerts, list):
+            raise ValueError("no 'alerts' list")
+        return list(alerts)
+    except ValueError as exc:  # JSONDecodeError, UnicodeDecodeError, schema
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+        kept = path.with_name(f"{path.name}.corrupt-{stamp}")
+        logger.warning(
+            "Watch alert outbox %s is unreadable (%s); keeping it as %s and starting empty.",
+            path,
+            exc,
+            kept,
+        )
+        try:
+            os.replace(path, kept)
+        except Exception as exc2:  # noqa: BLE001
+            logger.warning("Could not set the corrupt watch alert outbox aside: %s", exc2)
+        return []
+
+
+def _outbox_write_locked(path: Path, entries: List[Dict[str, Any]]) -> None:
+    """Atomic, durable write (fsynced temp file in the same dir + ``os.replace``);
+    an empty outbox removes the file.  Raises on failure; callers catch."""
+    if not entries:
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            pass
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps({"version": _OUTBOX_VERSION, "alerts": entries}, indent=2))
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    finally:
+        try:
+            tmp.unlink()
+        except Exception:  # noqa: BLE001 - gone after a successful replace
+            pass
+
+
+def _outbox_load() -> List[Dict[str, Any]]:
+    """All outbox entries.  Never raises."""
+    try:
+        path = _outbox_path()
+        if not path.exists():
+            return []
+        with _outbox_lock, _outbox_flock(path):
+            return _outbox_load_locked(path)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Watch alert outbox read failed: %s", exc)
+        return []
+
+
+def _outbox_add(entries: List[Dict[str, Any]]) -> bool:
+    """Append ``entries``.  True when persisted; never raises."""
+    if not entries:
+        return True
+    try:
+        path = _outbox_path()
+        with _outbox_lock, _outbox_flock(path):
+            current = _outbox_load_locked(path)
+            _outbox_write_locked(path, current + list(entries))
+        return True
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Watch alert outbox write failed: %s", exc)
+        return False
+
+
+def _outbox_remove(ids: "List[Optional[str]] | set[Optional[str]]") -> None:
+    """Drop the entries whose id is in ``ids`` (``None`` ids are ignored).
+    Never raises."""
+    wanted = {i for i in ids if i}
+    if not wanted:
+        return
+    try:
+        path = _outbox_path()
+        if not path.exists():
+            return
+        with _outbox_lock, _outbox_flock(path):
+            current = _outbox_load_locked(path)
+            keep = [e for e in current if not (isinstance(e, dict) and e.get("id") in wanted)]
+            if len(keep) != len(current):
+                _outbox_write_locked(path, keep)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Watch alert outbox update failed: %s", exc)
+
+
+def _outbox_entries_for(
+    alerts: List[WatchAlert], dashboard_url: Optional[str]
+) -> List[Dict[str, Any]]:
+    queued_at = datetime.now(timezone.utc).isoformat()
+    return [
+        {
+            "id": uuid.uuid4().hex,
+            "queued_at": queued_at,
+            "dashboard_url": dashboard_url,
+            "alert": {
+                "symbol": a.symbol,
+                "rule_type": a.rule_type,
+                "priority": a.priority,
+                "title": a.title,
+                "message": a.message,
+                "trigger_detail": a.trigger_detail,
+            },
+        }
+        for a in alerts
+    ]
+
+
 _STOP = object()
 
 
@@ -902,7 +1093,18 @@ class _AlertDispatcher:
                     self._thread = thread
                 with self._cond:
                     self._unsent += len(alerts)
-                self._queue.put((list(alerts), dashboard_url))
+                # Persist BEFORE queueing: the watch state is saved right after
+                # this call, so a stop before the push must not lose the edge.
+                entries = _outbox_entries_for(alerts, dashboard_url)
+                ids = [e["id"] for e in entries]
+                if not _outbox_add(entries):
+                    logger.warning(
+                        "Watch alerts not persisted; %d alert(s) are lost if the "
+                        "daemon stops before they are sent.",
+                        len(alerts),
+                    )
+                    ids = []
+                self._queue.put((list(alerts), dashboard_url, ids))
         if not queued:
             logger.warning(
                 "Watch alert dispatcher is closed; sending %d alert(s) now as template text.",
@@ -920,9 +1122,9 @@ class _AlertDispatcher:
             item = self._queue.get()
             if item is _STOP:
                 return
-            alerts, dashboard_url = item
+            alerts, dashboard_url, ids = item
             try:
-                self._process(alerts, dashboard_url)
+                self._process(alerts, dashboard_url, ids)
             except Exception as exc:  # noqa: BLE001 - a bug here must not kill the thread
                 logger.warning("Watch alert dispatcher batch failed: %s", exc)
             finally:
@@ -930,13 +1132,24 @@ class _AlertDispatcher:
 
     # -- one batch ---------------------------------------------------------
 
-    def _process(self, alerts: List[WatchAlert], dashboard_url: Optional[str]) -> None:
+    def _process(
+        self,
+        alerts: List[WatchAlert],
+        dashboard_url: Optional[str],
+        ids: Optional[List[str]] = None,
+    ) -> None:
+        ids = list(ids or [])
         started = time.monotonic()
         n = len(alerts)
         try:
             from alerting import notify  # noqa: PLC0415
         except Exception as exc:  # noqa: BLE001
-            logger.error("Watch alerts NOT sent (%d): alerting unavailable: %s", n, exc)
+            logger.error(
+                "Watch alerts NOT sent (%d): alerting unavailable: %s "
+                "(left in the outbox, sent at the next start)",
+                n,
+                exc,
+            )
             return
         results: List[Optional[str]] = [None] * n
         finished = [threading.Event() for _ in range(n)]
@@ -967,6 +1180,11 @@ class _AlertDispatcher:
             elif failed[idx]:
                 failed_n += 1
             _send_one_alert(alert, body, dashboard_url, notify)
+            # Per alert, sent or failed (a failed push is logged above; the
+            # outbox only covers the process dying): a stop mid-batch leaves
+            # exactly the unsent ones.
+            if idx < len(ids):
+                _outbox_remove([ids[idx]])
         logger.info(
             "Watch alerts sent: %d (%d with commentary, %d template-only: %d deadline, %d failed), %.1fs",
             n,
@@ -1136,6 +1354,178 @@ def submit_watch_alerts(
             logger.warning("Synchronous watch alert fallback failed: %s", exc2)
 
 
+def _et_stamp(queued_at: Any) -> str:
+    """``queued_at`` (UTC ISO) as ``YYYY-MM-DD HH:MM ET``; raises on garbage."""
+    from zoneinfo import ZoneInfo  # noqa: PLC0415
+
+    dt = datetime.fromisoformat(str(queued_at))
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(ZoneInfo("America/New_York")).strftime("%Y-%m-%d %H:%M ET")
+
+
+def _outbox_parse(entry: Any) -> Dict[str, Any]:
+    """One well-formed outbox entry as a replay item; raises on a malformed one."""
+    if not isinstance(entry, dict):
+        raise ValueError("entry is not an object")
+    eid = entry.get("id")
+    if not isinstance(eid, str) or not eid:
+        raise ValueError("missing id")
+    a = entry["alert"]
+    alert = WatchAlert(
+        symbol=str(a["symbol"]),
+        rule_type=str(a["rule_type"]),
+        priority=str(a["priority"]),
+        title=str(a["title"]),
+        message=str(a["message"]),
+        trigger_detail=str(a["trigger_detail"]),
+    )
+    queued_at = datetime.fromisoformat(str(entry["queued_at"]))
+    if queued_at.tzinfo is None:
+        queued_at = queued_at.replace(tzinfo=timezone.utc)
+    stamp = _et_stamp(entry["queued_at"])
+    delayed = WatchAlert(
+        symbol=alert.symbol,
+        rule_type=alert.rule_type,
+        priority=alert.priority,
+        title=f"[Delayed] {alert.title}",
+        message=f"(Delayed: queued {stamp}; not sent before the daemon stopped)\n{alert.message}",
+        trigger_detail=alert.trigger_detail,
+    )
+    return {
+        "id": eid,
+        "alert": alert,
+        "delayed": delayed,
+        "queued_at": queued_at,
+        "queued_at_raw": entry["queued_at"],
+        "url": entry.get("dashboard_url"),
+    }
+
+
+def load_watch_alert_outbox_snapshot(max_age_hours: Optional[float] = None) -> Dict[str, Any]:
+    """Read the outbox once and prune it: expired and malformed entries (any
+    shape, with or without an id) are dropped from the file with a WARNING and
+    counted; the rest come back as ``entries`` for :func:`replay_watch_alert_outbox`.
+
+    Cheap local read, meant for the daemon's main thread at startup (after the
+    single-instance guard has passed).  Never raises; no file is created and no
+    lock taken when the outbox does not exist.
+    """
+    result: Dict[str, Any] = {"entries": [], "expired": 0, "malformed": 0}
+    try:
+        path = _outbox_path()
+        if not path.exists():
+            return result
+        if max_age_hours is None:
+            max_age_hours = float(getattr(settings, "WATCH_ALERT_OUTBOX_MAX_AGE_HOURS", 24.0))
+        now = datetime.now(timezone.utc)
+        with _outbox_lock, _outbox_flock(path):
+            current = _outbox_load_locked(path)
+            keep: List[Dict[str, Any]] = []
+            for entry in current:
+                try:
+                    item = _outbox_parse(entry)
+                except Exception as exc:  # noqa: BLE001
+                    result["malformed"] += 1
+                    logger.warning("Watch alert outbox: dropping a malformed entry (%s): %r", exc, entry)
+                    continue
+                age_h = (now - item["queued_at"]).total_seconds() / 3600.0
+                if age_h > max_age_hours:
+                    result["expired"] += 1
+                    logger.warning(
+                        "Watch alert outbox: dropping an expired alert (%.1fh old, max %.1fh) "
+                        "symbol=%s rule=%s queued_at=%s",
+                        age_h,
+                        max_age_hours,
+                        item["alert"].symbol,
+                        item["alert"].rule_type,
+                        item["queued_at_raw"],
+                    )
+                    continue
+                keep.append(entry)
+                result["entries"].append(item)
+            if len(keep) != len(current):
+                _outbox_write_locked(path, keep)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Watch alert outbox snapshot failed: %s", exc)
+    return result
+
+
+_REPLAY_ATTEMPTS = 3
+_REPLAY_RETRY_WAITS_SECONDS = (30.0, 60.0)  # before attempt 2 and 3 (tests patch to 0)
+
+
+def replay_watch_alert_outbox(
+    max_age_hours: Optional[float] = None,
+    snapshot: Optional[Dict[str, Any]] = None,
+) -> Dict[str, int]:
+    """Send the alerts a previous daemon run queued but never pushed.
+
+    Called once at daemon start, after the single-instance guard: the daemon
+    takes ``snapshot`` (:func:`load_watch_alert_outbox_snapshot`) on its main
+    thread and runs this in a thread so a slow ntfy cannot delay startup.
+    Entries older than ``max_age_hours`` (default
+    ``settings.WATCH_ALERT_OUTBOX_MAX_AGE_HOURS``; 0 drops every leftover) and
+    malformed ones were already dropped with a WARNING.  The rest are sent as
+    template text (no LLM at startup), titled ``[Delayed] ...`` with a first
+    message line saying when they were queued, so a late alert is never
+    presented as fresh.  A successful push removes the entry; a failed one
+    keeps it and is retried up to ``_REPLAY_ATTEMPTS`` times in all (waits in
+    ``_REPLAY_RETRY_WAITS_SECONDS``); what still fails stays for the next start
+    (the max age still bounds it).  Delivery is at-least-once: a stop between
+    the ntfy POST and the removal resends that alert.  Returns ``{"replayed",
+    "failed", "expired", "malformed"}``.  Never raises; a no-op when the outbox
+    is missing or empty.
+    """
+    counts = {"replayed": 0, "failed": 0, "expired": 0, "malformed": 0}
+    try:
+        snap = snapshot if snapshot is not None else load_watch_alert_outbox_snapshot(max_age_hours)
+        counts["expired"] = int(snap.get("expired", 0))
+        counts["malformed"] = int(snap.get("malformed", 0))
+        pending = list(snap.get("entries", []))
+        if pending:
+            try:
+                from alerting import notify  # noqa: PLC0415
+            except Exception as exc:  # noqa: BLE001
+                logger.error(
+                    "Watch alert outbox NOT replayed (%d): alerting unavailable: %s", len(pending), exc
+                )
+                counts["failed"] = len(pending)
+                pending = []
+            for attempt in range(_REPLAY_ATTEMPTS):
+                if not pending:
+                    break
+                failed = []
+                for item in pending:
+                    if _send_one_alert(item["delayed"], None, item["url"], notify):
+                        counts["replayed"] += 1
+                        _outbox_remove([item["id"]])
+                    else:
+                        failed.append(item)
+                pending = failed
+                if not pending or attempt == _REPLAY_ATTEMPTS - 1:
+                    break
+                if not (getattr(settings, "ALERT_NTFY_TOPIC", "") or "").strip():
+                    break  # no push channel configured: waiting cannot help
+                waits = _REPLAY_RETRY_WAITS_SECONDS
+                wait = waits[min(attempt, len(waits) - 1)] if waits else 0.0
+                if wait > 0:
+                    time.sleep(wait)
+            counts["failed"] += len(pending)
+        if any(counts.values()):
+            logger.info(
+                "Watch alert outbox: replayed %d sent, %d failed (kept for the next start), "
+                "%d expired, %d malformed",
+                counts["replayed"],
+                counts["failed"],
+                counts["expired"],
+                counts["malformed"],
+            )
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Watch alert outbox replay failed: %s", exc)
+    return counts
+
+
 def drain_watch_alerts(timeout: float = 10.0) -> bool:
     """Wait (bounded) until every submitted batch has been pushed and its summary
     logged.  Test hook and operational helper; True when nothing is left."""
@@ -1158,7 +1548,8 @@ def flush_watch_alerts(timeout: float) -> int:
         left = d.unsent()
         if left:
             logger.warning(
-                "Watch alert flush: %d queued alert(s) not sent within %.1fs of shutdown.",
+                "Watch alert flush: %d queued alert(s) not sent within %.1fs of shutdown; "
+                "those still in the outbox are sent at the next start.",
                 left,
                 max(0.0, timeout),
             )
