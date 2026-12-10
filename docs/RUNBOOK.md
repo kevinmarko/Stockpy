@@ -968,6 +968,13 @@ with errors). `main.py` is archived (`legacy/main.py`, step 5.5) and no longer r
 `daily_report.html` is retired: use `daily_report_dashboard.html`
 or the webapp. A paused (kill-switch) cycle writes nothing and pushes nothing; the previous
 queue stays and the skill's ~30-minute freshness rule keeps it from being placed.
+**Watch alerts survive a stop** (batch review 28, br007): with LLM alert commentary on, each queued
+alert is written to `<OUTPUT_DIR>/watch_alert_spool/` (one `*.json` per alert) before `watch_state.json`
+is saved, and deleted right after its push. After a SIGKILL, a crash or a shutdown flush that timed out
+(the WARNING says how many are spooled), the next daemon start or cycle replays them with a "Delayed"
+line (`Watch alerts replayed from the spool` in the log). `ls` the directory to see what is waiting; a
+`*.json.corrupt` file is one that could not be read and was set aside (never auto-deleted). Deleting a
+`*.json` drops that alert for good.
 **A cycle on synthetic data writes nothing either** (`pipeline/synthetic_gate.py`, since
 2026-11): when the daemon's engine is `MockDataEngine` (no `FRED_API_KEY`, or the FRED check
 failed when the daemon started) or a price fetch came back empty, the cycle still computes but

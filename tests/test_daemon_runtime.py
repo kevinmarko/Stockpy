@@ -159,6 +159,62 @@ class TestStartLifecycle:
             d.shutdown(timeout=2.0)
 
 
+class TestReplaySpooledWatchAlertsAtStart:
+    """br007: watch alerts a stopped daemon had queued but not pushed are replayed
+    when the next daemon starts (``watch_engine.replay_spooled_alerts``), unless the
+    daemon is on synthetic data, which must send nothing outward."""
+
+    @staticmethod
+    def _record_replays(monkeypatch, *, result=0, error=None):
+        import watch_engine
+
+        calls: list = []
+
+        def _replay():
+            calls.append(1)
+            if error is not None:
+                raise error
+            return result
+
+        monkeypatch.setattr(watch_engine, "replay_spooled_alerts", _replay)
+        return calls
+
+    def test_a_real_data_engine_replays_the_spool_once(self, monkeypatch):
+        _fast_ok_main_body(monkeypatch)
+        monkeypatch.setattr(daemon_runtime.data_engine, "is_synthetic_provider", lambda engine: False)
+        calls = self._record_replays(monkeypatch, result=3)
+        d = OrchestratorDaemon()
+        d.start()
+        try:
+            assert calls == [1]
+        finally:
+            d.shutdown(timeout=2.0)
+
+    def test_a_synthetic_engine_replays_nothing(self, monkeypatch, caplog):
+        _fast_ok_main_body(monkeypatch)
+        calls = self._record_replays(monkeypatch)
+        d = OrchestratorDaemon()  # the autouse fixtures give it a MockDataEngine
+        with caplog.at_level("INFO"):
+            d.start()
+        try:
+            assert calls == []
+            assert any("synthetic" in r.getMessage() and "watch alert" in r.getMessage().lower()
+                       for r in caplog.records)
+        finally:
+            d.shutdown(timeout=2.0)
+
+    def test_a_failing_replay_never_fails_start(self, monkeypatch):
+        _fast_ok_main_body(monkeypatch)
+        monkeypatch.setattr(daemon_runtime.data_engine, "is_synthetic_provider", lambda engine: False)
+        self._record_replays(monkeypatch, error=RuntimeError("spool unreadable"))
+        d = OrchestratorDaemon()
+        d.start()
+        try:
+            assert d.status()["engines_warm"] is True
+        finally:
+            d.shutdown(timeout=2.0)
+
+
 class TestTriggerRunHappyPath:
     def test_accepted_then_succeeds(self, monkeypatch):
         _fast_ok_main_body(monkeypatch)

@@ -6,4 +6,4 @@
 - [x] Docs: batch_review_28 doc, README row
 - [ ] Targeted suites + local_ci quick
 - [ ] PR (draft), merge only on the operator's OK
-- [ ] Follow-up: br007 (watch state saved before the background batch is delivered)
+- [x] Follow-up: br007 (watch state saved before the background batch is delivered): fixed in its own PR, see `.claude/batch_review_28_br007_watch_alert_spool_task.md`

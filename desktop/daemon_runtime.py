@@ -668,6 +668,7 @@ class OrchestratorDaemon:
         self._ensure_live_trade_proposals_table()
         self._ensure_paper_lab_ledger()
         self._ensure_paper_sleeves_ledger()
+        self._replay_spooled_watch_alerts()
         self._start_finbert_preload()
         # Synthetic-data gate (pipeline/synthetic_gate.py): every cycle on this
         # engine computes but writes nothing (no queue, snapshot, dashboards,
@@ -1265,6 +1266,26 @@ class OrchestratorDaemon:
                 logger.warning("OrchestratorDaemon: %s", overdue)
         except Exception as exc:  # noqa: BLE001 - CONSTRAINT #6
             logger.warning("OrchestratorDaemon: could not ensure the paper-sleeves ledger: %s", exc)
+
+    def _replay_spooled_watch_alerts(self) -> None:
+        """Push the watch alerts a previous daemon (or a standalone run) queued but
+        did not push before it stopped (``watch_engine.replay_spooled_alerts``).
+        Non-blocking: the dispatcher thread does the pushes. A daemon on synthetic
+        MockDataEngine data sends nothing outward (``pipeline/synthetic_gate.py``),
+        so it leaves the spool alone; the next real daemon replays it. Best-effort;
+        never raises."""
+        try:
+            if data_engine.is_synthetic_provider(self._data_engine):
+                logger.info(
+                    "OrchestratorDaemon: synthetic data engine, so queued watch alerts "
+                    "are not replayed (they stay in the spool for the next real daemon)."
+                )
+                return
+            from watch_engine import replay_spooled_alerts  # noqa: PLC0415
+
+            replay_spooled_alerts()
+        except Exception as exc:  # noqa: BLE001 - CONSTRAINT #6
+            logger.warning("OrchestratorDaemon: could not replay the watch alert spool: %s", exc)
 
     @staticmethod
     def _ensure_live_trade_proposals_table() -> None:

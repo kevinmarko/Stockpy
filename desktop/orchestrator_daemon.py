@@ -109,8 +109,11 @@ _SHUTDOWN_REFRESHER_JOIN_SECONDS = 2.0
 # Ceiling for the queued-watch-alert flush (drawn from the same shared deadline,
 # after daemon.shutdown() so alerts submitted by the last in-flight cycle are
 # included): the unsent ones go out as template text; whatever cannot be sent
-# in time is counted in a WARNING. Capped so the terminal discovery write is
-# never starved of budget.
+# in time stays in the watch alert spool (written before dispatch, see
+# watch_alert_spool.py) and is replayed by the next daemon start; the WARNING
+# counts how many. So this only shortens the delay, it does not decide whether
+# an alert is delivered. Capped so the terminal discovery write is never
+# starved of budget.
 _SHUTDOWN_ALERT_FLUSH_SECONDS = 5.0
 
 # How long, after daemon.start() returns, run_forever waits for the API

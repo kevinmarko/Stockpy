@@ -14,8 +14,10 @@ root conftest stops the dispatcher thread after every test.
 
 from __future__ import annotations
 
+import json
 import threading
 import time
+import types
 from typing import Any, Dict, List, Optional, Tuple
 
 import pytest
@@ -559,3 +561,164 @@ class TestBatchReview28:
             _drain()
         assert len(pushes) == 1
         assert any("1 deadline, 0 failed" in r.getMessage() for r in caplog.records)
+
+
+class _ProcessDied(BaseException):
+    """Stands in for the process ending while a push is in flight: it is not an
+    ``Exception``, so nothing in the dispatcher swallows it and the thread ends."""
+
+
+_SYMS = ("AAA", "BBB", "CCC", "DDD")
+_RULES_YAML = "rules:\n  - symbol: '*'\n    alert_on: action_change\n    priority: default\n"
+
+
+def _rec(sym: str, action: str) -> Any:
+    return types.SimpleNamespace(
+        symbol=sym, action=action, conviction=0.6, suggested_position_pct=0.02, rationale="Because."
+    )
+
+
+@pytest.fixture
+def watch_env(tmp_path):
+    rules = tmp_path / "watch_rules.yaml"
+    rules.write_text(_RULES_YAML, encoding="utf-8")
+    return rules, tmp_path / "watch_state.json"
+
+
+def _cycle(env, action: str, token: Optional[int] = None):
+    """One real ``run_watch_engine`` call: real rules, real state file, real evaluation."""
+    rules, state = env
+    return agentic_queue.run_watch_engine(
+        [_rec(s, action) for s in _SYMS],
+        rules_file=rules, state_path=state, dashboard_url=None, owner_token=token,
+    )
+
+
+def _capture_pushes(monkeypatch) -> List[Tuple[str, str]]:
+    got: List[Tuple[str, str]] = []
+
+    def _notify(title, message, priority="default"):
+        got.append((title, message))
+        return True
+
+    import alerting
+
+    monkeypatch.setattr(alerting, "notify", _notify)
+    return got
+
+
+class TestBatchReview28Br007:
+    """br007: ``watch_state.json`` is saved right after the batch is queued, so an
+    alert the process never got to push was gone together with its consumed edge."""
+
+    @pytest.fixture
+    def dying_notify(self, monkeypatch):
+        """``notify`` that pushes the first alert, then hangs on the second; when
+        ``die`` is set the push thread ends (``_ProcessDied``), as a killed process does."""
+        sent: List[str] = []
+        die = threading.Event()
+        reached = threading.Event()
+
+        def _notify(title, message, priority="default"):
+            if not sent:
+                sent.append(title)
+                return True
+            reached.set()
+            die.wait(10.0)
+            raise _ProcessDied()
+
+        import alerting
+
+        monkeypatch.setattr(alerting, "notify", _notify)
+        previous = threading.excepthook
+        monkeypatch.setattr(
+            threading, "excepthook", lambda a: None if a.exc_type is _ProcessDied else previous(a)
+        )
+        return types.SimpleNamespace(sent=sent, die=die, reached=reached)
+
+    def test_alerts_unsent_when_the_process_dies_are_delivered_after_restart(
+        self, monkeypatch, commentary_on, watch_env, dying_notify
+    ):
+        _fake_generator(monkeypatch, lambda alert_skeleton, context=None, **_kw: _body(alert_skeleton))
+        assert _cycle(watch_env, "HOLD") == []  # first run: state only
+        alerts = _cycle(watch_env, "BUY")
+        assert [a.symbol for a in alerts] == list(_SYMS)
+        # The finding's state: the edge is already consumed on disk.
+        assert json.loads(watch_env[1].read_text())["AAA"]["action"] == "BUY"
+
+        assert dying_notify.reached.wait(5.0), "the dispatcher never reached its second push"
+        assert watch_engine.flush_watch_alerts(0.3) >= 1  # the shutdown flush gives up
+        dying_notify.die.set()  # ... and the process ends mid-push
+        watch_engine.reset_watch_alert_dispatcher()
+        assert dying_notify.sent == [alerts[0].title]
+
+        # Restart: a fresh process, the next cycle sees the same BUY (no new edge).
+        restarted = _capture_pushes(monkeypatch)
+        assert _cycle(watch_env, "BUY") == []
+        assert watch_engine.drain_watch_alerts(10.0)
+        assert [t for t, _ in restarted] == [a.title for a in alerts[1:]]  # the 3 unsent, once
+        assert all("Delayed" in m for _, m in restarted)
+        assert not any("LLM about" in m for _, m in restarted)  # replay is template text
+
+        # Never twice.
+        assert _cycle(watch_env, "BUY") == []
+        assert watch_engine.drain_watch_alerts(10.0)
+        assert len(restarted) == 3
+
+    def test_alerts_never_pushed_before_a_hard_kill_are_delivered_by_the_next_cycle(
+        self, monkeypatch, commentary_on, watch_env
+    ):
+        _fake_generator(monkeypatch, lambda alert_skeleton, context=None, **_kw: _body(alert_skeleton))
+        _cycle(watch_env, "HOLD")
+        with monkeypatch.context() as m:  # SIGKILL right after the cycle: no push ever happens
+            m.setattr(watch_engine._AlertDispatcher, "submit", lambda self, alerts, url, **kw: None)
+            alerts = _cycle(watch_env, "BUY")
+        assert len(alerts) == 4
+        watch_engine.reset_watch_alert_dispatcher()
+
+        restarted = _capture_pushes(monkeypatch)
+        assert _cycle(watch_env, "BUY") == []
+        assert watch_engine.drain_watch_alerts(10.0)
+        assert [t for t, _ in restarted] == [a.title for a in alerts]
+
+    def test_replay_never_duplicates_alerts_still_in_flight(
+        self, monkeypatch, commentary_on, watch_env
+    ):
+        _fake_generator(monkeypatch, lambda alert_skeleton, context=None, **_kw: _body(alert_skeleton))
+        gate = threading.Event()
+        got: List[str] = []
+
+        def slow_notify(title, message, priority="default"):
+            gate.wait(5.0)
+            got.append(title)
+            return True
+
+        import alerting
+
+        monkeypatch.setattr(alerting, "notify", slow_notify)
+        _cycle(watch_env, "HOLD")
+        _cycle(watch_env, "BUY")  # 4 alerts queued, the first push is held at the gate
+        assert _cycle(watch_env, "BUY") == []  # a second cycle while the batch is in flight
+        gate.set()
+        assert watch_engine.drain_watch_alerts(10.0)
+        assert sorted(got) == sorted(f"InvestYo 🔄 {s}: HOLD → BUY" for s in _SYMS)
+
+    def test_a_cycle_that_lost_ownership_between_check_and_commit_queues_nothing(
+        self, monkeypatch, commentary_on, watch_env
+    ):
+        _fake_generator(monkeypatch, lambda alert_skeleton, context=None, **_kw: _body(alert_skeleton))
+        pushes_seen = _capture_pushes(monkeypatch)
+        _cycle(watch_env, "HOLD")
+        before = watch_env[1].read_text()
+        token = agentic_queue.claim_queue_writer()
+        agentic_queue.release_queue_writer(token)  # the cycle ended; the token is not current
+        # The early check passes (a race), the commit guard then refuses.
+        monkeypatch.setattr(agentic_queue, "is_current_queue_writer", lambda t: True)
+        assert _cycle(watch_env, "BUY", token=token) is None
+        assert watch_engine.drain_watch_alerts(5.0)
+        assert pushes_seen == []
+        assert watch_env[1].read_text() == before  # edge not consumed either: next cycle re-fires
+        restarted = _capture_pushes(monkeypatch)
+        assert len(_cycle(watch_env, "BUY")) == 4  # the edge is still there
+        assert watch_engine.drain_watch_alerts(10.0)
+        assert len(restarted) == 4

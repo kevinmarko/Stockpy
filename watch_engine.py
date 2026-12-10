@@ -92,6 +92,33 @@ Called once per cycle with the cycle's recommendations (the archived main.py did
 
 The state update (``save_watch_state``) ALWAYS runs, even when no alerts fire,
 so edge-trigger tracking advances correctly on quiet runs.
+
+Delivery guarantee (batch review 28, br007)
+-------------------------------------------
+``watch_state.json`` records the CONDITION that was observed, not that its
+alert was delivered: once it is saved, the edge is consumed and never fires
+again. On the synchronous path (no LLM commentary) the alerts are pushed first
+and the state saved after, so that is the whole story. On the background path
+(``background_alerts_active()``: LLM commentary on) the pushes happen later, on
+dispatcher threads, so ``run_watch_engine`` saves the state first and the alerts
+need a durable home in the meantime:
+
+1. **Write-ahead.** ``run_watch_engine`` writes every queued alert to the spool
+   (``watch_alert_spool.py``, one file per alert under
+   ``OUTPUT_DIR/watch_alert_spool/``) in the same ``commit_guard`` hold as the
+   state save, BEFORE handing the batch to the dispatcher.
+2. **Remove after push.** The dispatcher deletes an alert's spool file right
+   after it attempted that alert's push (at-least-once: a crash between the push
+   and the delete duplicates at most that one alert; a failing ntfy push is not
+   retried, as before).
+3. **Replay.** ``replay_spooled_alerts`` (daemon start, and the top of every
+   ``run_watch_engine``) sends whatever a stopped process left behind, as
+   template text (no LLM) with a "Delayed" line saying when it was queued. Entries
+   a live dispatcher still holds are skipped, so replay never double-sends.
+
+Covers a clean shutdown whose flush timed out, SIGKILL, a crash and a standalone
+``main_orchestrator.py`` run alike; ``flush_watch_alerts`` only shortens the
+delay, it is no longer what guarantees delivery.
 """
 
 from __future__ import annotations
@@ -102,11 +129,12 @@ import os
 import queue
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+import watch_alert_spool
 from settings import settings
 
 logger = logging.getLogger(__name__)
@@ -872,6 +900,10 @@ class _AlertDispatcher:
         self._queue: "queue.Queue[Any]" = queue.Queue()
         self._cond = threading.Condition()
         self._unsent = 0  # alerts in submitted, not-yet-finished batches (guarded by _cond)
+        # Spool entries of submitted, not-yet-finished batches (guarded by _cond): a
+        # replay must never push an alert this dispatcher is already sending.
+        self._inflight: "set[Path]" = set()
+        self.replay_lock = threading.Lock()  # one replay at a time; see replay_spooled_alerts
         self._abort = threading.Event()  # flush / stop: stop waiting on the LLM
         self._thread: Optional[threading.Thread] = None
         self._thread_lock = threading.Lock()  # guards _thread, _stopped, _closed and the put
@@ -887,10 +919,28 @@ class _AlertDispatcher:
 
     # -- lifecycle ---------------------------------------------------------
 
-    def submit(self, alerts: List[WatchAlert], dashboard_url: Optional[str]) -> None:
+    def submit(
+        self,
+        alerts: List[WatchAlert],
+        dashboard_url: Optional[str],
+        spool_paths: Optional[List[Path]] = None,
+        template_only: bool = False,
+    ) -> None:
         """Queue a batch.  After ``close``/``stop`` the alerts are sent at once
         as template text on the calling thread (logged): never lost, never
-        queued onto a thread that is about to die."""
+        queued onto a thread that is about to die.
+
+        ``spool_paths`` (one per alert, see ``watch_alert_spool``) are the batch's
+        write-ahead entries: each is removed right after its alert is pushed, and
+        the paths count as in flight until the batch is finished.  ``template_only``
+        skips the commentary phase (a replay)."""
+        paths: Optional[List[Path]] = list(spool_paths) if spool_paths else None
+        if paths is not None and len(paths) != len(alerts):
+            logger.warning(
+                "Watch alert dispatcher: %d spool path(s) for %d alert(s); spool entries ignored.",
+                len(paths), len(alerts),
+            )
+            paths = None
         with self._thread_lock:
             queued = not (self._stopped or self._closed)
             if queued:
@@ -902,17 +952,28 @@ class _AlertDispatcher:
                     self._thread = thread
                 with self._cond:
                     self._unsent += len(alerts)
-                self._queue.put((list(alerts), dashboard_url))
+                    if paths:
+                        self._inflight.update(paths)
+                self._queue.put((list(alerts), dashboard_url, paths, template_only))
         if not queued:
             logger.warning(
                 "Watch alert dispatcher is closed; sending %d alert(s) now as template text.",
                 len(alerts),
             )
-            dispatch_watch_alerts_template_only(alerts, dashboard_url)
+            dispatch_watch_alerts_template_only(alerts, dashboard_url, spool_paths=paths)
 
-    def _finish_batch(self, n: int) -> None:
+    def is_inflight(self, path: Path) -> bool:
+        """Whether ``path`` belongs to a submitted batch that is not finished."""
+        with self._cond:
+            return path in self._inflight
+
+    def _finish_batch(self, n: int, paths: Optional[List[Path]] = None) -> None:
         with self._cond:
             self._unsent = max(0, self._unsent - n)
+            if paths:
+                # Entries that survived (the batch failed before pushing them) are no
+                # longer being sent: the next replay may take them.
+                self._inflight.difference_update(paths)
             self._cond.notify_all()
 
     def _run(self) -> None:
@@ -920,28 +981,40 @@ class _AlertDispatcher:
             item = self._queue.get()
             if item is _STOP:
                 return
-            alerts, dashboard_url = item
+            alerts, dashboard_url, paths, template_only = item
             try:
-                self._process(alerts, dashboard_url)
+                self._process(alerts, dashboard_url, paths, template_only)
             except Exception as exc:  # noqa: BLE001 - a bug here must not kill the thread
                 logger.warning("Watch alert dispatcher batch failed: %s", exc)
             finally:
-                self._finish_batch(len(alerts))
+                self._finish_batch(len(alerts), paths)
 
     # -- one batch ---------------------------------------------------------
 
-    def _process(self, alerts: List[WatchAlert], dashboard_url: Optional[str]) -> None:
+    def _process(
+        self,
+        alerts: List[WatchAlert],
+        dashboard_url: Optional[str],
+        spool_paths: Optional[List[Path]] = None,
+        template_only: bool = False,
+    ) -> None:
         started = time.monotonic()
         n = len(alerts)
         try:
             from alerting import notify  # noqa: PLC0415
         except Exception as exc:  # noqa: BLE001
-            logger.error("Watch alerts NOT sent (%d): alerting unavailable: %s", n, exc)
+            logger.error(
+                "Watch alerts NOT sent (%d): alerting unavailable: %s%s", n, exc,
+                " (they stay in the spool and are replayed later)" if spool_paths else "",
+            )
             return
         results: List[Optional[str]] = [None] * n
         finished = [threading.Event() for _ in range(n)]
         failed = [False] * n
-        if alert_commentary_configured() and not self._abort.is_set():
+        if template_only:
+            for ev in finished:
+                ev.set()  # a replay carries no commentary: nothing to wait for
+        elif alert_commentary_configured() and not self._abort.is_set():
             try:
                 self._fetch_all(alerts, results, finished, failed)
             except Exception as exc:  # noqa: BLE001 - degrade to template text for the whole batch
@@ -967,6 +1040,16 @@ class _AlertDispatcher:
             elif failed[idx]:
                 failed_n += 1
             _send_one_alert(alert, body, dashboard_url, notify)
+            if spool_paths:
+                # The push was made: its write-ahead entry has done its job.  Done per
+                # alert, so a stop mid-batch leaves exactly the alerts not yet pushed.
+                watch_alert_spool.remove(spool_paths[idx])
+        if template_only:
+            logger.warning(
+                "Watch alerts replayed from the spool: %d (queued before the last stop), %.1fs",
+                n, time.monotonic() - started,
+            )
+            return
         logger.info(
             "Watch alerts sent: %d (%d with commentary, %d template-only: %d deadline, %d failed), %.1fs",
             n,
@@ -1088,16 +1171,21 @@ class _AlertDispatcher:
 
 
 def dispatch_watch_alerts_template_only(
-    alerts: List[WatchAlert], dashboard_url: Optional[str]
+    alerts: List[WatchAlert],
+    dashboard_url: Optional[str],
+    spool_paths: Optional[List[Path]] = None,
 ) -> None:
-    """Push ``alerts`` now, on the calling thread, as template text (no LLM)."""
+    """Push ``alerts`` now, on the calling thread, as template text (no LLM).
+    ``spool_paths`` (one per alert) are removed after each push, as the dispatcher does."""
     try:
         from alerting import notify  # noqa: PLC0415
     except Exception as exc:  # noqa: BLE001
         logger.error("Watch alerts NOT sent (%d): alerting unavailable: %s", len(alerts), exc)
         return
-    for alert in alerts:
+    for idx, alert in enumerate(alerts):
         _send_one_alert(alert, None, dashboard_url, notify)
+        if spool_paths and idx < len(spool_paths):
+            watch_alert_spool.remove(spool_paths[idx])
 
 
 _dispatcher_lock = threading.Lock()
@@ -1116,24 +1204,83 @@ def submit_watch_alerts(
     alerts: List[WatchAlert],
     *,
     dashboard_url: Optional[str] = None,
+    spool_paths: Optional[List[Path]] = None,
 ) -> None:
     """Queue ``alerts`` for background dispatch and return at once.
 
     The dispatcher fetches commentary off the calling thread and pushes the
     alerts in order.  If it cannot be started, or has been closed by the
-    shutdown flush, the alerts go out synchronously instead: an alert is never
-    lost.  Never raises.
+    shutdown flush, the alerts go out synchronously instead.  ``spool_paths``
+    are the alerts' write-ahead entries (``watch_alert_spool.write_batch``),
+    removed as each alert is pushed; an alert still in the spool when the
+    process stops is replayed at the next start.  Never raises.
     """
     if not alerts:
         return
     try:
-        _get_dispatcher().submit(alerts, dashboard_url)
+        _get_dispatcher().submit(alerts, dashboard_url, spool_paths=spool_paths)
     except Exception as exc:  # noqa: BLE001
         logger.warning("Watch alert dispatcher unavailable (%s); sending synchronously.", exc)
         try:
             dispatch_watch_alerts(alerts, dashboard_url=dashboard_url)
+            for path in spool_paths or ():
+                watch_alert_spool.remove(path)
         except Exception as exc2:  # noqa: BLE001
             logger.warning("Synchronous watch alert fallback failed: %s", exc2)
+
+
+def _delayed_alert(entry: "watch_alert_spool.SpoolEntry") -> WatchAlert:
+    """The spooled alert with a closing line saying it is late.  The text is as of
+    the time it was queued and is never refreshed: it says so instead."""
+    try:
+        when = datetime.fromisoformat(entry.queued_at).astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    except ValueError:
+        when = entry.queued_at
+    note = f"Delayed: queued {when} and not sent before the daemon stopped."
+    return replace(entry.alert, message=f"{entry.alert.message}\n\n{note}")
+
+
+def replay_spooled_alerts() -> int:
+    """Push the alerts a stopped process queued but did not push (br007).
+
+    Reads the spool (``watch_alert_spool``), skips entries this process's
+    dispatcher is already sending, and hands the rest to the dispatcher as a
+    template-only batch (no commentary, labelled "Delayed"), so the caller never
+    waits on a push.  Each entry is removed after its push, so a second replay
+    finds nothing; one replay at a time per process.  Returns how many alerts it
+    handed over.  Called at daemon start and at every watch evaluation (which
+    also catches what a standalone process left behind).  Never raises."""
+    try:
+        d = _DISPATCHER
+        if d is None and watch_alert_spool.pending_count() == 0:
+            return 0  # the common case: nothing spooled, and no dispatcher thread to start
+        d = _get_dispatcher()
+        with d.replay_lock:
+            # Entries are read INSIDE the lock, and "not in flight" is checked before
+            # "still on disk": a batch removes its file before it stops being in flight,
+            # so an entry that passes both is really orphaned, never mid-push.
+            fresh = [
+                e for e in watch_alert_spool.load_entries()
+                if not d.is_inflight(e.path) and e.path.exists()
+            ]
+            if not fresh:
+                return 0
+            by_url: Dict[Optional[str], List["watch_alert_spool.SpoolEntry"]] = {}
+            for entry in fresh:
+                by_url.setdefault(entry.dashboard_url, []).append(entry)
+            for url, group in by_url.items():
+                d.submit(
+                    [_delayed_alert(e) for e in group], url,
+                    spool_paths=[e.path for e in group], template_only=True,
+                )
+            logger.warning(
+                "Watch alert spool: replaying %d alert(s) that were queued but not pushed "
+                "before the last stop.", len(fresh),
+            )
+            return len(fresh)
+    except Exception as exc:  # noqa: BLE001 - never fail a cycle or a daemon start
+        logger.warning("Watch alert spool replay failed (non-critical): %s", exc)
+        return 0
 
 
 def drain_watch_alerts(timeout: float = 10.0) -> bool:
@@ -1157,10 +1304,13 @@ def flush_watch_alerts(timeout: float) -> int:
         d.wait_idle(timeout)
         left = d.unsent()
         if left:
+            spooled = watch_alert_spool.pending_count()
             logger.warning(
-                "Watch alert flush: %d queued alert(s) not sent within %.1fs of shutdown.",
+                "Watch alert flush: %d queued alert(s) not sent within %.1fs of shutdown; "
+                "%s alert(s) are in the spool and replay at the next start.",
                 left,
                 max(0.0, timeout),
+                "an unknown number of" if spooled is None else spooled,
             )
         return left
     except Exception as exc:  # noqa: BLE001

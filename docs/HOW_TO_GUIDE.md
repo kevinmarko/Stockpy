@@ -1190,7 +1190,7 @@ The error notification lists which symbols failed and at which pipeline stage. T
 
 #### Watch alerts and their LLM commentary
 
-When `LLM_COMMENTARY_ENABLED` is on and the alert provider (`LLM_COMMENTARY_ALERT_PROVIDER`) has a key, each symbol-watch alert can carry a short commentary line under the alert text. The daemon does not wait for it: the alerts are queued and a background thread fetches the commentary and sends them, in their original order, a few seconds after the cycle step finishes. An alert whose commentary is late or fails is sent as the template text alone, never dropped or held. Settings: `LLM_COMMENTARY_ALERT_CLAUDE_MODEL` (the Claude model for alerts only; a cheaper Haiku-tier model by default, ignored by Gemini), `LLM_COMMENTARY_ALERT_BACKGROUND` (default on; off sends alerts serially inside the cycle as before), `LLM_COMMENTARY_ALERT_MAX_CONCURRENCY` and `LLM_COMMENTARY_ALERT_BATCH_DEADLINE_SECONDS`. The log line `Watch alerts sent: N (C with commentary, T template-only: D deadline, F failed), Xs` summarises each batch. On daemon shutdown still-queued alerts are sent as template text within the shutdown budget.
+When `LLM_COMMENTARY_ENABLED` is on and the alert provider (`LLM_COMMENTARY_ALERT_PROVIDER`) has a key, each symbol-watch alert can carry a short commentary line under the alert text. The daemon does not wait for it: the alerts are queued and a background thread fetches the commentary and sends them, in their original order, a few seconds after the cycle step finishes. An alert whose commentary is late or fails is sent as the template text alone, never held back for it. Settings: `LLM_COMMENTARY_ALERT_CLAUDE_MODEL` (the Claude model for alerts only; a cheaper Haiku-tier model by default, ignored by Gemini), `LLM_COMMENTARY_ALERT_BACKGROUND` (default on; off sends alerts serially inside the cycle as before), `LLM_COMMENTARY_ALERT_MAX_CONCURRENCY` and `LLM_COMMENTARY_ALERT_BATCH_DEADLINE_SECONDS`. The log line `Watch alerts sent: N (C with commentary, T template-only: D deadline, F failed), Xs` summarises each batch. **A stop does not lose queued alerts.** The daemon saves its watch state (which remembers that a rule already fired, so it does not fire again) right after queuing the batch, so each queued alert is first written to a small spool, `watch_alert_spool/` under the output directory, one file per alert, and its file is deleted right after its push was attempted. On a clean shutdown the daemon tries to send what is still queued as template text within the shutdown budget (the log says how many it could not, and that they are in the spool). Anything left, after that timeout, a crash, a `kill -9` or a standalone run, is sent at the next daemon start, or at the start of the next cycle, as template text with a `Delayed: queued <time> UTC and not sent before the daemon stopped.` line, because its price and conviction are as of the time it was queued. Two limits: a stop in the instant between a push and the deletion of its file can repeat that one alert, and a push the notification service itself rejects is not retried. A file that cannot be read is renamed `*.json.corrupt` and warned about, never deleted.
 
 #### Without NTFY_TOPIC
 
@@ -1781,6 +1781,8 @@ At the end of every daemon cycle, `watch_engine.py`:
 4. Fires alerts for any matched rules.
 5. Saves updated state atomically for the next run.
 
+With LLM alert commentary on, step 4 only queues the alerts (a background thread pushes them), so the engine first writes each one to the watch alert spool (`watch_alert_spool/` under the output directory) and then saves the state. The spool file is deleted when its push has been attempted; anything a stopped process left is sent at the next daemon start or cycle, labelled "Delayed" ([details](#watch-alerts-and-their-llm-commentary)). Without commentary the alerts are sent inside the cycle, before the state is saved, and no spool is used.
+
 ### Rule schema (`watch_rules.yaml`)
 
 ```yaml
@@ -1828,6 +1830,8 @@ Conviction-above/below alerts use edge-triggering to avoid notification spam. If
 | Rule in YAML but no alert | `alert_on` value not recognised, or threshold out of `[0, 1]` | Check `logs/investyo.log` for a WARNING "Skipping rule…" line |
 | `conviction_above` never re-fires | Edge suppression is working as intended | Delete `output/watch_state.json` to reset |
 | Stale symbol keeps alerting | Symbol was removed from universe but `watch_state.json` still has its entry | Automatic: state is pruned to the current universe each run; wait one cycle |
+| An alert arrives late with a "Delayed: queued … UTC" line | The daemon stopped before it was pushed; it was replayed from the spool at the next start | None needed. The text is as of the queue time. |
+| Files named `*.json.corrupt` in `watch_alert_spool/` | A spooled alert could not be read (partial or edited file); it was set aside, not deleted | Inspect it; delete it by hand once you no longer need it. The alert it held was not sent. |
 
 ---
 

@@ -34,7 +34,7 @@ from __future__ import annotations
 
 import logging
 import threading
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, ContextManager, Iterator, List, Optional
@@ -171,6 +171,13 @@ def run_watch_engine(
     nothing is dispatched unless the token still owns the queue, and the save
     commits through ``commit_guard``. Returns the alerts that were dispatched
     (``None`` when the step no longer owned the queue). Never raises.
+
+    With LLM commentary on, the alerts are queued on the background dispatcher
+    and pushed seconds later, but the state (which consumes their edges) is saved
+    now. So the batch is first written to the spool (``watch_alert_spool``), in
+    the same ``commit_guard`` hold as the state save: a process that stops before
+    the pushes finish leaves the unsent alerts in the spool, and they are replayed
+    at the next start or cycle (batch review 28 br007).
     """
     try:
         from watch_engine import (  # noqa: PLC0415
@@ -179,6 +186,7 @@ def run_watch_engine(
             evaluate_watch_rules,
             load_watch_rules,
             load_watch_state,
+            replay_spooled_alerts,
             save_watch_state,
             submit_watch_alerts,
         )
@@ -192,19 +200,29 @@ def run_watch_engine(
                 "(it timed out or a newer cycle started); alerts not sent, state not saved."
             )
             return None
+        # Alerts an earlier, stopped process queued but did not push: replayed
+        # first, off the cycle (no-op when the spool is empty).
+        replay_spooled_alerts()
         # With LLM commentary on, the alerts go to the background dispatcher so
         # the cycle never waits on an LLM; otherwise the synchronous path has
         # no LLM wait at all.
         queued = bool(alerts) and background_alerts_active()
+        guard = commit_guard(owner_token) if owner_token is not None else nullcontext(True)
         if queued:
-            submit_watch_alerts(alerts, dashboard_url=dashboard_url)
+            with guard as allowed:
+                if not allowed:
+                    logger.warning(
+                        "Symbol watch: ownership lost before the alerts were queued; "
+                        "alerts not sent, state not saved."
+                    )
+                    return None
+                spool_paths = _spool_alerts(alerts, dashboard_url)
+                # Always save -- keeps edge-trigger state current even on quiet runs.
+                save_watch_state(new_state, state_path)
+            submit_watch_alerts(alerts, dashboard_url=dashboard_url, spool_paths=spool_paths)
         else:
             dispatch_watch_alerts(alerts, dashboard_url=dashboard_url)
-        # Always save -- keeps edge-trigger state current even on quiet runs.
-        if owner_token is None:
-            save_watch_state(new_state, state_path)
-        else:
-            with commit_guard(owner_token) as allowed:
+            with guard as allowed:
                 if allowed:
                     save_watch_state(new_state, state_path)
                 else:
@@ -217,6 +235,24 @@ def run_watch_engine(
         return alerts
     except Exception as exc:  # noqa: BLE001 - non-critical, as in main.py
         logger.warning("Symbol watch alert evaluation failed (non-critical): %s", exc)
+        return None
+
+
+def _spool_alerts(alerts: List[Any], dashboard_url: Optional[str]) -> Optional[list]:
+    """Write ``alerts`` to the write-ahead spool; ``None`` when that fails.
+
+    Fail-soft (CONSTRAINT #6): a spool that cannot be written must not stop the
+    alerts, so they are still queued and pushed, just without the protection of a
+    replay; the WARNING says so."""
+    try:
+        from watch_alert_spool import write_batch  # noqa: PLC0415
+
+        return write_batch(alerts, dashboard_url)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(
+            "Symbol watch: %d alert(s) not spooled (%s); they are still queued, but a stop "
+            "before they are pushed would lose them.", len(alerts), exc,
+        )
         return None
 
 

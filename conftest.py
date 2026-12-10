@@ -778,6 +778,25 @@ def _isolate_runtime_flags_store_in_tests(monkeypatch, tmp_path_factory):
     monkeypatch.setenv(_rf.PATH_OVERRIDE_ENV_VAR, str(store_dir / _rf.STORE_FILENAME))
 
 
+@pytest.fixture(autouse=True)
+def _isolate_watch_alert_spool_in_tests(monkeypatch, tmp_path_factory):
+    """Point the watch-alert spool at a per-test directory.
+
+    ``pipeline.agentic_queue.run_watch_engine`` writes every queued batch to
+    ``<OUTPUT_DIR>/watch_alert_spool/`` before it saves the watch state and
+    replays whatever it finds there (batch review 28 br007). ``OUTPUT_DIR`` is one
+    temp dir per session (per xdist worker), so without a per-test redirect an
+    entry a test leaves behind (a flush that timed out, a batch that never ran)
+    would be replayed, as a push, by the next test that runs a cycle. The spool's
+    absolute entry paths are unaffected by this patch, so a dispatcher thread that
+    outlives its test still removes the files it was given.
+    """
+    import watch_alert_spool as _spool
+
+    root = _fresh_per_test_dir(tmp_path_factory, "watch_alert_spool")
+    monkeypatch.setattr(_spool, "spool_dir", lambda: root / _spool.SPOOL_DIRNAME)
+
+
 _SETTINGS_FIELD_MISSING = object()
 
 
