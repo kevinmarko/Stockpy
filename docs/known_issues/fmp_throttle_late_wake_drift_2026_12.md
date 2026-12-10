@@ -182,10 +182,14 @@ and 12 calls in these four cycles, bar fetches 0, 55, 113 and 72):
 |---|---|---|---|
 | `strategy.feeds.fmp_analyst` | 40.04 s / 102 = 0.393 | 37.08 s / 130 = 0.285 | 4.07 s / 12 (cache mostly warm) |
 | `data#1` (`_fetch_one` bars) | 20.82 s / 55 = 0.379 | 30.29 s / 113 = 0.268 | 17.99 s / 72 = 0.250 |
-| `execution#2` (`_fetch_latest_prices`) | 65.52 s, 161 calls | 62.89 s, 112 calls | 38.64 s, 166 calls |
+| `strategy` `post` (paper-book pricing, `_fetch_latest_prices`) | 58.56 s / 152 = 0.385 | (not split) | 39.36 s / 157 = 0.251 |
 
-- `execution#2` at 09:06 made about the same number of price calls as 07:06 (166 vs 161) and took
-  26.9 s less; 166 × (0.389 − 0.249) ≈ 23 s of that is the pace.
+- Strategy `post` is the cleanest same-work pair: it live-prices the paper book (152 vs 157 `/quote`
+  calls, the cycle's only `_fetch_latest_prices` pass) and went 58.56 → 39.36 s, all of it the pace.
+  `execution#2` then reuses those quotes (3 and 0 `/quote` calls), so no double pull; its own
+  65.5 → 38.6 s drop is not FMP time and is not explained by these data. (Corrected the same day: an
+  earlier version of this section credited that drop to the pace, assuming its price calls ran inside
+  `execution#2`; mapping each ledger request to its step's time window showed they run in `post`.)
 - Whole cycle: 301 s (07:06) → 203 s (09:06). Most of the rest is less work, mainly the analyst
   feed being cached, not the throttle. At the old pace, 09:06's 497 FMP calls would have spent
   about 69 s more in the throttle (497 × 0.14 s).
