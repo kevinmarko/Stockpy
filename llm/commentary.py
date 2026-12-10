@@ -300,12 +300,31 @@ def generate_alert_commentary(
         # See the matching comment in generate_analyst_rationale — the cache
         # key must reflect the LIVE-configured provider for this job.
         configured_provider = (settings.LLM_COMMENTARY_ALERT_PROVIDER or "none").lower()
+        # The base key (provider/schema/symbol/date/rule) does not capture
+        # WHICH alert this is: two same-day alerts for one symbol and rule
+        # can point opposite ways (BUY -> HOLD, then HOLD -> BUY).  The
+        # variant adds the model, the trigger detail and the template, so
+        # an alert's text is never served for a different alert.
+        alert_model = (
+            (getattr(settings, "LLM_COMMENTARY_ALERT_CLAUDE_MODEL", "") or "")
+            if configured_provider == "claude"
+            else ""
+        )
+        variant_src = "|".join(
+            (
+                alert_model,
+                rule_or_kind,
+                str(alert_skeleton.get("trigger_detail", "")),
+                str(alert_skeleton.get("template", "")),
+            )
+        )
         cache_key = make_cache_key(
             provider=configured_provider,
             schema_name=AlertCommentary.__name__,
             symbol=symbol,
             score=0.0,
             action=rule_or_kind.upper(),
+            variant=hashlib.sha256(variant_src.encode("utf-8")).hexdigest()[:16],
         )
         cached = cache_get(cache_key)
         if cached is not None:

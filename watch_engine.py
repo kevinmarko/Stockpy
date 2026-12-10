@@ -99,6 +99,9 @@ from __future__ import annotations
 import json
 import logging
 import os
+import queue
+import threading
+import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -702,18 +705,86 @@ def _evaluate_conviction_below(
 # ---------------------------------------------------------------------------
 
 
+def _fetch_alert_commentary(alert: WatchAlert) -> Optional[str]:
+    """Return the LLM commentary body for ``alert``, or ``None``.
+
+    ``None`` means "send the template text alone": the master switch is off,
+    no provider is configured, the call failed or the answer was malformed.
+    Never raises (CONSTRAINT #6).  Lazy import keeps the SDK reach off the
+    module's top level.
+    """
+    if not getattr(settings, "LLM_COMMENTARY_ENABLED", False):
+        return None
+    try:
+        from llm.commentary import generate_alert_commentary  # noqa: PLC0415
+
+        enrich = generate_alert_commentary(
+            alert_skeleton={
+                "symbol": alert.symbol,
+                "rule_type": alert.rule_type,
+                "priority": alert.priority,
+                "trigger_detail": alert.trigger_detail,
+                "template": alert.message,
+            },
+            context={},
+        )
+        return None if enrich is None else str(enrich.body)
+    except Exception as exc:
+        logger.debug(
+            "LLM watch-alert augmentation soft-failed for %s: %s",
+            alert.symbol,
+            exc,
+        )
+        return None
+
+
+def _send_one_alert(
+    alert: WatchAlert,
+    commentary: Optional[str],
+    dashboard_url: Optional[str],
+    notify: Any,
+) -> bool:
+    """Push one alert: template, then (append-only) commentary, then the
+    dashboard link.  Shared by the synchronous and background paths so they
+    cannot drift.  Returns True when the push call was made without raising.
+    """
+    try:
+        msg = alert.message
+        if commentary:
+            msg = f"{msg}\n\n\U0001f4dd {commentary}"
+        if dashboard_url:
+            msg = f"{msg}\n\n\U0001f4ca Dashboard: {dashboard_url}"
+        notify(title=alert.title, message=msg, priority=alert.priority)
+        logger.info(
+            "Watch alert dispatched — symbol=%s rule=%s detail=%s",
+            alert.symbol,
+            alert.rule_type,
+            alert.trigger_detail,
+        )
+        return True
+    except Exception as exc:
+        logger.warning(
+            "Failed to dispatch watch alert for %s (%s): %s",
+            alert.symbol,
+            alert.rule_type,
+            exc,
+        )
+        return False
+
+
 def dispatch_watch_alerts(
     alerts: List[WatchAlert],
     *,
     dashboard_url: Optional[str] = None,
 ) -> None:
-    """Dispatch fired alerts as ntfy push notifications.
+    """Dispatch fired alerts as ntfy push notifications, synchronously.
 
     Calls ``alerting.notify()`` for each alert.  When ``ALERT_NTFY_TOPIC`` is unset
     ``notify()`` is already a no-op, so this function is silently inert with
     no ntfy configuration.  Each per-alert dispatch is individually wrapped in
     try/except — a network failure on one alert never blocks the rest
-    (CONSTRAINT #6).
+    (CONSTRAINT #6).  LLM commentary (when on) is fetched serially here; the
+    daemon uses :func:`submit_watch_alerts` instead so a cycle never waits on it.
 
     Parameters
     ----------
@@ -722,8 +793,7 @@ def dispatch_watch_alerts(
     dashboard_url :
         Optional deep-link URL (e.g. ``"http://localhost:8501"``) appended to
         each notification body so the operator can jump to the dashboard.
-        Read from the ``NTFY_DASHBOARD_URL`` environment variable by the
-        caller (``main._run_cycle``).  Secrets must NOT be embedded here.
+        Secrets must NOT be embedded here.
     """
     if not alerts:
         return
@@ -734,48 +804,279 @@ def dispatch_watch_alerts(
     from alerting import notify  # noqa: PLC0415
 
     for alert in alerts:
-        try:
-            msg = alert.message
-            # Tier 9 — append (never replace) LLM-generated commentary when
-            # the master switch is on AND a key is configured.  Soft-fail
-            # contract: enrich is None → msg is the unchanged template.
-            # CONSTRAINT #4 + #6.  Lazy import keeps the SDK reach off the
-            # module's top level.
-            if getattr(settings, "LLM_COMMENTARY_ENABLED", False):
-                try:
-                    from llm.commentary import generate_alert_commentary  # noqa: PLC0415
+        _send_one_alert(alert, _fetch_alert_commentary(alert), dashboard_url, notify)
 
-                    enrich = generate_alert_commentary(
-                        alert_skeleton={
-                            "symbol": alert.symbol,
-                            "rule_type": alert.rule_type,
-                            "priority": alert.priority,
-                            "trigger_detail": alert.trigger_detail,
-                            "template": alert.message,
-                        },
-                        context={},
-                    )
-                    if enrich is not None:
-                        msg = f"{msg}\n\n📝 {enrich.body}"
-                except Exception as exc:
-                    logger.debug(
-                        "LLM watch-alert augmentation soft-failed for %s: %s",
-                        alert.symbol,
-                        exc,
-                    )
-            if dashboard_url:
-                msg = f"{msg}\n\n📊 Dashboard: {dashboard_url}"
-            notify(title=alert.title, message=msg, priority=alert.priority)
-            logger.info(
-                "Watch alert dispatched — symbol=%s rule=%s detail=%s",
-                alert.symbol,
-                alert.rule_type,
-                alert.trigger_detail,
+
+# ---------------------------------------------------------------------------
+# Background dispatch (alerts with LLM commentary, off the cycle)
+# ---------------------------------------------------------------------------
+
+
+def alert_commentary_configured() -> bool:
+    """True when watch alerts would actually call an LLM: the commentary
+    master switch is on and the alert provider's key is set.  Cheap (no SDK
+    import, no client built); never raises."""
+    try:
+        if not getattr(settings, "LLM_COMMENTARY_ENABLED", False):
+            return False
+        choice = (getattr(settings, "LLM_COMMENTARY_ALERT_PROVIDER", "") or "").lower()
+        if choice == "claude":
+            return bool(getattr(settings, "ANTHROPIC_API_KEY", None))
+        if choice == "gemini":
+            return bool(getattr(settings, "GEMINI_API_KEY", None))
+        return False
+    except Exception:
+        return False
+
+
+def background_alerts_active() -> bool:
+    """True when ``run_watch_engine`` should submit alerts to the background
+    dispatcher instead of dispatching them in the cycle."""
+    try:
+        return bool(
+            getattr(settings, "LLM_COMMENTARY_ALERT_BACKGROUND", True)
+            and alert_commentary_configured()
+        )
+    except Exception:
+        return False
+
+
+_STOP = object()
+
+
+class _AlertDispatcher:
+    """One daemon thread that turns queued alert batches into pushes.
+
+    For each batch it fetches commentary for every alert concurrently (bounded
+    by ``LLM_COMMENTARY_ALERT_MAX_CONCURRENCY``), waits at most
+    ``LLM_COMMENTARY_ALERT_BATCH_DEADLINE_SECONDS``, then pushes every alert in
+    its original order: with commentary when it arrived in time, else as the
+    template alone.  Every wait is bounded; all shared state is lock-guarded.
+    """
+
+    def __init__(self) -> None:
+        self._queue: "queue.Queue[Any]" = queue.Queue()
+        self._cond = threading.Condition()
+        self._unsent = 0  # alerts submitted and not yet pushed (guarded by _cond)
+        self._abort = threading.Event()  # flush / reset: stop waiting on the LLM
+        self._thread: Optional[threading.Thread] = None
+        self._thread_lock = threading.Lock()
+
+    # -- lifecycle ---------------------------------------------------------
+
+    def _ensure_thread(self) -> None:
+        with self._thread_lock:
+            if self._thread is not None and self._thread.is_alive():
+                return
+            thread = threading.Thread(
+                target=self._run, name="WatchAlertDispatcher", daemon=True
             )
-        except Exception as exc:
+            thread.start()
+            self._thread = thread
+
+    def submit(self, alerts: List[WatchAlert], dashboard_url: Optional[str]) -> None:
+        self._ensure_thread()
+        with self._cond:
+            self._unsent += len(alerts)
+        self._queue.put((list(alerts), dashboard_url))
+
+    def _run(self) -> None:
+        while True:
+            item = self._queue.get()
+            if item is _STOP:
+                return
+            alerts, dashboard_url = item
+            sent = 0
+            try:
+                sent = self._process(alerts, dashboard_url)
+            except Exception as exc:  # noqa: BLE001 - a bug here must not kill the thread
+                logger.warning("Watch alert dispatcher batch failed: %s", exc)
+            finally:
+                # Whatever _process did not account for is gone: do not leave
+                # drain()/flush() waiting on it.
+                with self._cond:
+                    self._unsent = max(0, self._unsent - max(0, len(alerts) - sent))
+                    self._cond.notify_all()
+
+    # -- one batch ---------------------------------------------------------
+
+    def _process(self, alerts: List[WatchAlert], dashboard_url: Optional[str]) -> int:
+        from alerting import notify  # noqa: PLC0415
+
+        started = time.monotonic()
+        n = len(alerts)
+        results: List[Optional[str]] = [None] * n
+        finished = [threading.Event() for _ in range(n)]
+        failed = [False] * n
+        if alert_commentary_configured() and not self._abort.is_set():
+            self._fetch_all(alerts, results, finished, failed)
+        sent = 0
+        with_commentary = deadline_n = failed_n = 0
+        for idx, alert in enumerate(alerts):
+            body = results[idx] if finished[idx].is_set() else None
+            if body:
+                with_commentary += 1
+            elif not finished[idx].is_set():
+                deadline_n += 1
+            elif failed[idx]:
+                failed_n += 1
+            _send_one_alert(alert, body, dashboard_url, notify)
+            sent += 1
+            with self._cond:
+                self._unsent = max(0, self._unsent - 1)
+                self._cond.notify_all()
+        logger.info(
+            "Watch alerts sent: %d (%d with commentary, %d template-only: %d deadline, %d failed), %.1fs",
+            n,
+            with_commentary,
+            n - with_commentary,
+            deadline_n,
+            failed_n,
+            time.monotonic() - started,
+        )
+        return sent
+
+    def _fetch_all(
+        self,
+        alerts: List[WatchAlert],
+        results: List[Optional[str]],
+        finished: List[threading.Event],
+        failed: List[bool],
+    ) -> None:
+        workers = max(1, int(getattr(settings, "LLM_COMMENTARY_ALERT_MAX_CONCURRENCY", 4) or 1))
+        deadline = time.monotonic() + float(
+            getattr(settings, "LLM_COMMENTARY_ALERT_BATCH_DEADLINE_SECONDS", 60.0) or 60.0
+        )
+        work: "queue.Queue[int]" = queue.Queue()
+        for idx in range(len(alerts)):
+            work.put(idx)
+        cancelled = threading.Event()
+
+        def _worker() -> None:
+            while not cancelled.is_set() and not self._abort.is_set():
+                try:
+                    idx = work.get_nowait()
+                except queue.Empty:
+                    return
+                try:
+                    body = _fetch_alert_commentary(alerts[idx])
+                    results[idx] = body
+                    failed[idx] = body is None
+                except Exception:  # noqa: BLE001 - _fetch already never raises
+                    failed[idx] = True
+                finished[idx].set()
+
+        for k in range(min(workers, len(alerts))):
+            threading.Thread(
+                target=_worker, name=f"WatchAlertCommentary-{k}", daemon=True
+            ).start()
+        # Bounded wait, in slices so a flush can cut it short.  Alerts whose
+        # commentary is not done when we stop waiting go out as the template
+        # (an alert nobody started is counted as "deadline" too).
+        while time.monotonic() < deadline and not self._abort.is_set():
+            if all(ev.is_set() for ev in finished):
+                break
+            time.sleep(0.02)
+        cancelled.set()
+
+    # -- test / shutdown hooks --------------------------------------------
+
+    def unsent(self) -> int:
+        with self._cond:
+            return self._unsent
+
+    def wait_idle(self, timeout: float) -> bool:
+        end = time.monotonic() + max(0.0, timeout)
+        with self._cond:
+            while self._unsent > 0:
+                left = end - time.monotonic()
+                if left <= 0:
+                    return False
+                self._cond.wait(timeout=left)
+            return True
+
+    def stop(self, timeout: float = 2.0) -> None:
+        self._abort.set()
+        self._queue.put(_STOP)
+        with self._thread_lock:
+            thread = self._thread
+        if thread is not None:
+            thread.join(timeout=timeout)
+
+
+_dispatcher_lock = threading.Lock()
+_DISPATCHER: Optional[_AlertDispatcher] = None
+
+
+def _get_dispatcher() -> _AlertDispatcher:
+    global _DISPATCHER
+    with _dispatcher_lock:
+        if _DISPATCHER is None:
+            _DISPATCHER = _AlertDispatcher()
+        return _DISPATCHER
+
+
+def submit_watch_alerts(
+    alerts: List[WatchAlert],
+    *,
+    dashboard_url: Optional[str] = None,
+) -> None:
+    """Queue ``alerts`` for background dispatch and return at once.
+
+    The dispatcher fetches commentary off the calling thread and pushes the
+    alerts in order.  If it cannot be started the alerts go out synchronously
+    instead: an alert is never lost.  Never raises.
+    """
+    if not alerts:
+        return
+    try:
+        _get_dispatcher().submit(alerts, dashboard_url)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Watch alert dispatcher unavailable (%s); sending synchronously.", exc)
+        try:
+            dispatch_watch_alerts(alerts, dashboard_url=dashboard_url)
+        except Exception as exc2:  # noqa: BLE001
+            logger.warning("Synchronous watch alert fallback failed: %s", exc2)
+
+
+def drain_watch_alerts(timeout: float = 10.0) -> bool:
+    """Wait (bounded) until every submitted alert has been pushed.  Test hook
+    and operational helper; True when nothing is left."""
+    d = _DISPATCHER
+    return True if d is None else d.wait_idle(timeout)
+
+
+def flush_watch_alerts(timeout: float) -> int:
+    """Shutdown flush: stop waiting on the LLM, push the queued alerts as
+    template text, and wait at most ``timeout`` seconds.  Returns how many
+    alerts were still unsent (logged as a WARNING, never hidden).  Never
+    raises."""
+    d = _DISPATCHER
+    if d is None:
+        return 0
+    try:
+        d._abort.set()
+        d.wait_idle(timeout)
+        left = d.unsent()
+        if left:
             logger.warning(
-                "Failed to dispatch watch alert for %s (%s): %s",
-                alert.symbol,
-                alert.rule_type,
-                exc,
+                "Watch alert flush: %d queued alert(s) not sent within %.1fs of shutdown.",
+                left,
+                max(0.0, timeout),
             )
+        else:
+            d._abort.clear()
+        return left
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Watch alert flush failed: %s", exc)
+        return 0
+
+
+def reset_watch_alert_dispatcher() -> None:
+    """Stop and forget the dispatcher (tests): no live thread or queued batch
+    is left behind."""
+    global _DISPATCHER
+    with _dispatcher_lock:
+        d, _DISPATCHER = _DISPATCHER, None
+    if d is not None:
+        d.stop()

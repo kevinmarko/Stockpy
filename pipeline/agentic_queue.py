@@ -174,11 +174,13 @@ def run_watch_engine(
     """
     try:
         from watch_engine import (  # noqa: PLC0415
+            background_alerts_active,
             dispatch_watch_alerts,
             evaluate_watch_rules,
             load_watch_rules,
             load_watch_state,
             save_watch_state,
+            submit_watch_alerts,
         )
 
         watch_rules = load_watch_rules(rules_file)
@@ -190,7 +192,14 @@ def run_watch_engine(
                 "(it timed out or a newer cycle started); alerts not sent, state not saved."
             )
             return None
-        dispatch_watch_alerts(alerts, dashboard_url=dashboard_url)
+        # With LLM commentary on, the alerts go to the background dispatcher so
+        # the cycle never waits on an LLM; otherwise the synchronous path has
+        # no LLM wait at all.
+        queued = bool(alerts) and background_alerts_active()
+        if queued:
+            submit_watch_alerts(alerts, dashboard_url=dashboard_url)
+        else:
+            dispatch_watch_alerts(alerts, dashboard_url=dashboard_url)
         # Always save -- keeps edge-trigger state current even on quiet runs.
         if owner_token is None:
             save_watch_state(new_state, state_path)
@@ -202,8 +211,8 @@ def run_watch_engine(
                     logger.warning("Symbol watch: ownership lost before the state save; not saved.")
         if alerts:
             logger.info(
-                "Symbol watch: %d alert(s) dispatched across %d rule(s).",
-                len(alerts), len(watch_rules),
+                "Symbol watch: %d alert(s) %s across %d rule(s).",
+                len(alerts), "queued" if queued else "dispatched", len(watch_rules),
             )
         return alerts
     except Exception as exc:  # noqa: BLE001 - non-critical, as in main.py

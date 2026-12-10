@@ -127,7 +127,7 @@ flowchart TD
 
     %% ── Watch Engine & Alerts ─────────────────────────────────────────────
     subgraph WATCH["Watch Engine & Alerts"]
-        WE["watch_engine.py\nwatch_rules.yaml evaluation\nEdge-triggered conviction alerts\nAction-flip notifications"]
+        WE["watch_engine.py\nwatch_rules.yaml evaluation\nEdge-triggered conviction alerts\nAction-flip notifications\nBackground alert dispatcher (LLM commentary off-cycle)"]
         NT["alerting.py\nntfy.sh push notifications\nRotating log: logs/investyo.log"]
     end
 

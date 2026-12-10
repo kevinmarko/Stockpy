@@ -1188,6 +1188,10 @@ The error notification lists which symbols failed and at which pipeline stage. T
 
 **Daemon** (`ORCHESTRATOR_INTERVAL_SECONDS`): the "refresh complete" notification fires at most once per ET day, not once per cycle. Error notifications fire every cycle where errors occur. The daemon sends these only with `DAEMON_AGENTIC_QUEUE_MODE=primary`; in `off` or `shadow` it sends none.
 
+#### Watch alerts and their LLM commentary
+
+When `LLM_COMMENTARY_ENABLED` is on and the alert provider (`LLM_COMMENTARY_ALERT_PROVIDER`) has a key, each symbol-watch alert can carry a short commentary line under the alert text. The daemon does not wait for it: the alerts are queued and a background thread fetches the commentary and sends them, in their original order, a few seconds after the cycle step finishes. An alert whose commentary is late or fails is sent as the template text alone, never dropped or held. Settings: `LLM_COMMENTARY_ALERT_CLAUDE_MODEL` (the Claude model for alerts only; a cheaper Haiku-tier model by default, ignored by Gemini), `LLM_COMMENTARY_ALERT_BACKGROUND` (default on; off sends alerts serially inside the cycle as before), `LLM_COMMENTARY_ALERT_MAX_CONCURRENCY` and `LLM_COMMENTARY_ALERT_BATCH_DEADLINE_SECONDS`. The log line `Watch alerts sent: N (C with commentary, T template-only: D deadline, F failed), Xs` summarises each batch. On daemon shutdown still-queued alerts are sent as template text within the shutdown budget.
+
 #### Without NTFY_TOPIC
 
 When `ALERT_NTFY_TOPIC` is unset `notify()` is a silent no-op — the app runs identically. Only the rotating log file (`logs/investyo.log`, under `$LOCAL_DATA_ROOT` — see below) is written.

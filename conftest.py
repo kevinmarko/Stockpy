@@ -713,6 +713,11 @@ def _restore_process_global_caches_after_each_test() -> Any:
 
     snap = snapshot()
     yield
+    # The background watch-alert dispatcher owns a daemon thread: stop it BEFORE
+    # `restore` rebinds its module attribute, or the thread would be orphaned.
+    _watch = sys.modules.get("watch_engine")
+    if _watch is not None:
+        _watch.reset_watch_alert_dispatcher()
     restore(snap)
 
 

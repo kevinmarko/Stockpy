@@ -168,6 +168,11 @@ RESETTABLE: Tuple[ProcessCache, ...] = (
     # CNN-LSTM worker's loaded-model LRU: keyed by path + (mtime_ns, size), so a test's fake
     # model would be served to a later test that reuses the path.
     ProcessCache("cnn_lstm_worker", "_MODEL_CACHE", "container", None),
+    # Background watch-alert dispatcher (a daemon thread + queue, built lazily at the
+    # first submit): a test's dispatcher would keep the settings, notify mock and queued
+    # batches of that test. `_restore_process_global_caches_after_each_test` (root conftest) stops
+    # its thread through reset_watch_alert_dispatcher() before this entry is restored.
+    ProcessCache("watch_engine", "_DISPATCHER", "attr", None),
 )
 
 RESETTABLE_NAMES = frozenset(c.name for c in RESETTABLE)
