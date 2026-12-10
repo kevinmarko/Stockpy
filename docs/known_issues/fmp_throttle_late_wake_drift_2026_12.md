@@ -183,16 +183,22 @@ and 12 calls in these four cycles, bar fetches 0, 55, 113 and 72):
 | `strategy.feeds.fmp_analyst` | 40.04 s / 102 = 0.393 | 37.08 s / 130 = 0.285 | 4.07 s / 12 (cache mostly warm) |
 | `data#1` (`_fetch_one` bars) | 20.82 s / 55 = 0.379 | 30.29 s / 113 = 0.268 | 17.99 s / 72 = 0.250 |
 | `strategy` `post` (paper-book pricing, `_fetch_latest_prices`) | 58.56 s / 152 = 0.385 | (not split) | 39.36 s / 157 = 0.251 |
+| `execution#2` (pre-market bid/ask book, `aftermarket-quote`) | 65.52 s / 154 = 0.425 | (not split) | 38.64 s / 152 = 0.254 |
 
-- Strategy `post` is the cleanest same-work pair: it live-prices the paper book (152 vs 157 `/quote`
-  calls, the cycle's only `_fetch_latest_prices` pass) and went 58.56 → 39.36 s, all of it the pace.
-  `execution#2` then reuses those quotes (3 and 0 `/quote` calls), so no double pull; its own
-  65.5 → 38.6 s drop is not FMP time and is not explained by these data. (Corrected the same day: an
-  earlier version of this section credited that drop to the pace, assuming its price calls ran inside
-  `execution#2`; mapping each ledger request to its step's time window showed they run in `post`.)
-- Whole cycle: 301 s (07:06) → 203 s (09:06). Most of the rest is less work, mainly the analyst
-  feed being cached, not the throttle. At the old pace, 09:06's 497 FMP calls would have spent
-  about 69 s more in the throttle (497 × 0.14 s).
+- Two clean same-work pairs, each one FMP pass of about the same size:
+  - strategy `post` live-prices the paper book (152 vs 157 `/quote` calls, the cycle's only
+    `_fetch_latest_prices` pass): 58.56 → 39.36 s;
+  - `execution#2` builds the pre-market bid/ask book (150 vs 152 `aftermarket-quote` calls; the 07:06
+    pass also had 4 `/quote`): 65.52 → 38.64 s, median gap 0.391 → 0.250 s.
+  Together about 46 s per pre-market cycle, all of it the pace. `execution#2` reuses `post`'s quotes for
+  `/quote` (0–3 calls of its own), so there is no double pull.
+  (Corrected the same day: the first version credited `execution#2`'s drop to the `/quote` price calls,
+  which actually run in `post`; the drop is real and is the pace, but on `aftermarket-quote`. Found by
+  mapping every ledger request to its step's time window, all paths.)
+- Whole cycle: 301 s (07:06) → 203 s (09:06), −98 s. About 46 s of it is the pace in the two passes
+  above; most of the rest is less work: the analyst feed mostly cached (−36 s) and fewer insider-stats
+  calls (−11 s). Across every pass, at the old pace 09:06's 497 FMP calls would have spent about 69 s
+  more in the throttle (497 × 0.14 s).
 - Unrelated movement in the same cycles: `forecasting.cnn_lstm_s` (summed over workers) went
   31 → 92 s at 09:06 because 9 CNN-LSTM models retrained ("purged train/val split impossible"
   lines); its step wall changed by +7 s only.
