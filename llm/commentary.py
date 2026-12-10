@@ -314,6 +314,7 @@ def generate_alert_commentary(
             (
                 alert_model,
                 rule_or_kind,
+                str(alert_skeleton.get("priority", "")),
                 str(alert_skeleton.get("trigger_detail", "")),
                 str(alert_skeleton.get("template", "")),
             )

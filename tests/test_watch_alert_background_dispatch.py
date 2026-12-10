@@ -360,12 +360,98 @@ class TestCacheKey:
         commentary_mod.generate_alert_commentary(self._skeleton("BUY -> HOLD"))
         assert keys[0] != keys[1]
 
-    def test_variantless_key_format_is_unchanged(self):
+    def test_variantless_key_is_the_exact_pre_change_string(self):
+        # sha256("claude|X|A|2026-01-01|0|R"), the key format before the variant existed.
         assert make_cache_key(
             provider="claude", schema_name="X", symbol="A", score=0.0, action="R", date_iso="2026-01-01"
-        ) == make_cache_key(
-            provider="claude", schema_name="X", symbol="A", score=0.0, action="R", date_iso="2026-01-01", variant=""
-        )
+        ) == "064dbfd77db4063d792a2597c2fdacb930f811a2ded0f23395808022dff851d3"
+
+    def test_priority_is_part_of_the_variant(self, counted):
+        keys, _ = counted
+        low = dict(self._skeleton("BUY -> HOLD"), priority="low")
+        high = dict(self._skeleton("BUY -> HOLD"), priority="high")
+        commentary_mod.generate_alert_commentary(low)
+        commentary_mod.generate_alert_commentary(high)
+        assert keys[0] != keys[1]
+
+    def test_concurrent_puts_lose_no_entry(self, monkeypatch, tmp_path):
+        from llm import cache as cache_mod
+
+        monkeypatch.setattr(S, "LLM_COMMENTARY_CACHE_PATH", str(tmp_path / "c.json"))
+        n = 40
+        barrier = threading.Barrier(8)
+
+        def put(k):
+            barrier.wait(5.0) if k < 8 else None
+            cache_mod.cache_put(f"k{k}", {"v": k})
+
+        threads = [threading.Thread(target=put, args=(k,)) for k in range(n)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(20.0)
+        assert all(cache_mod.cache_get(f"k{k}") == {"v": k} for k in range(n))
+
+
+class TestGlobalConcurrencyAndLifecycle:
+    def test_stragglers_of_a_deadline_batch_count_against_the_next_batch(self, monkeypatch, pushes, commentary_on):
+        monkeypatch.setattr(S, "LLM_COMMENTARY_ALERT_MAX_CONCURRENCY", 2)
+        monkeypatch.setattr(S, "LLM_COMMENTARY_ALERT_BATCH_DEADLINE_SECONDS", 0.2)
+        lock = threading.Lock()
+        state: Dict[str, int] = {"now": 0, "peak": 0}
+        release = threading.Event()
+
+        def counted(alert_skeleton, context=None):
+            with lock:
+                state["now"] += 1
+                state["peak"] = max(state["peak"], state["now"])
+            release.wait(0.6)
+            with lock:
+                state["now"] -= 1
+            return _body(alert_skeleton)
+
+        _fake_generator(monkeypatch, counted)
+        watch_engine.submit_watch_alerts([_alert(0), _alert(1)], dashboard_url=None)
+        watch_engine.submit_watch_alerts([_alert(2), _alert(3)], dashboard_url=None)
+        _drain()
+        release.set()
+        time.sleep(0.8)
+        assert state["peak"] <= 2
+        assert len(pushes) == 4
+
+    def test_commentary_phase_failure_sends_every_alert_as_template(self, monkeypatch, pushes, commentary_on):
+        def boom(self, *a, **k):
+            raise RuntimeError("cannot start threads")
+
+        monkeypatch.setattr(watch_engine._AlertDispatcher, "_fetch_all", boom)
+        watch_engine.submit_watch_alerts([_alert(0), _alert(1)], dashboard_url=None)
+        _drain()
+        assert [p[1] for p in pushes] == ["template 0", "template 1"]
+
+    def test_submit_after_flush_sends_templates_synchronously(self, monkeypatch, pushes, commentary_on):
+        _fake_generator(monkeypatch, lambda alert_skeleton, context=None: _body(alert_skeleton))
+        watch_engine.submit_watch_alerts([_alert(0)], dashboard_url=None)
+        assert watch_engine.flush_watch_alerts(3.0) == 0
+        n_before = len(pushes)
+        watch_engine.submit_watch_alerts([_alert(7)], dashboard_url=None)
+        assert len(pushes) == n_before + 1  # sent before submit returned
+        assert pushes[-1][1] == "template 7"
+
+    def test_stopped_dispatcher_starts_no_new_thread(self, monkeypatch, pushes, commentary_on):
+        d = watch_engine._AlertDispatcher()
+        d.stop()
+        d.submit([_alert(0)], None)
+        assert d._thread is None
+        assert [p[1] for p in pushes] == ["template 0"]
+
+    def test_summary_is_logged_before_drain_returns(self, monkeypatch, pushes, commentary_on, caplog):
+        _fake_generator(monkeypatch, lambda alert_skeleton, context=None: _body(alert_skeleton))
+        with caplog.at_level("INFO", logger="watch_engine"):
+            for _ in range(20):
+                caplog.clear()
+                watch_engine.submit_watch_alerts([_alert(0)], dashboard_url=None)
+                _drain()
+                assert any("Watch alerts sent: 1" in r.getMessage() for r in caplog.records)
 
 
 class TestDispatcherIsolation:

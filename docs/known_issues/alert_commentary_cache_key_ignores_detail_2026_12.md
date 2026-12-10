@@ -30,6 +30,11 @@ Same change set: alert commentary uses a cheaper Haiku-tier model
 (`watch_engine.submit_watch_alerts`), so the cycle no longer waits on the LLM. In the 10:06 ET
 cycle of 12-10 `agentic_queue` took 66 s for 38 alerts (about 1.7-2 s per serial call).
 
+## Known limit
+
+Provider status recording (`llm/status_store.py`) is shared by the alert and rationale jobs under
+one "claude" status. A bad alert model would flip that shared Claude status. Not changed here.
+
 ## Pinned by
 
 `tests/test_watch_alert_background_dispatch.py::TestCacheKey`.

@@ -847,38 +847,64 @@ _STOP = object()
 class _AlertDispatcher:
     """One daemon thread that turns queued alert batches into pushes.
 
-    For each batch it fetches commentary for every alert concurrently (bounded
-    by ``LLM_COMMENTARY_ALERT_MAX_CONCURRENCY``), waits at most
-    ``LLM_COMMENTARY_ALERT_BATCH_DEADLINE_SECONDS``, then pushes every alert in
-    its original order: with commentary when it arrived in time, else as the
+    For each batch it fetches commentary for every alert concurrently, waits at
+    most ``LLM_COMMENTARY_ALERT_BATCH_DEADLINE_SECONDS``, then pushes every alert
+    in its original order: with commentary when it arrived in time, else as the
     template alone.  Every wait is bounded; all shared state is lock-guarded.
+
+    * The concurrency cap is one dispatcher-wide semaphore, so a straggler call
+      from a batch that hit its deadline still counts against the next batch.
+    * ``_unsent`` is changed in exactly two places: ``submit`` adds a batch,
+      ``_finish_batch`` releases it, and only AFTER the batch's summary line is
+      logged, so ``drain``/``flush`` never return before the summary exists.
+    * ``close`` (shutdown flush) is terminal: a later ``submit`` sends the
+      template text synchronously instead of queueing onto a dying thread.
     """
 
     def __init__(self) -> None:
         self._queue: "queue.Queue[Any]" = queue.Queue()
         self._cond = threading.Condition()
-        self._unsent = 0  # alerts submitted and not yet pushed (guarded by _cond)
-        self._abort = threading.Event()  # flush / reset: stop waiting on the LLM
+        self._unsent = 0  # alerts in submitted, not-yet-finished batches (guarded by _cond)
+        self._abort = threading.Event()  # flush / stop: stop waiting on the LLM
         self._thread: Optional[threading.Thread] = None
-        self._thread_lock = threading.Lock()
+        self._thread_lock = threading.Lock()  # guards _thread, _stopped, _closed and the put
+        self._stopped = False
+        self._closed = False
+        try:
+            slots = int(getattr(settings, "LLM_COMMENTARY_ALERT_MAX_CONCURRENCY", 4) or 1)
+        except Exception:
+            slots = 4
+        self._slots = threading.BoundedSemaphore(max(1, slots))
 
     # -- lifecycle ---------------------------------------------------------
 
-    def _ensure_thread(self) -> None:
-        with self._thread_lock:
-            if self._thread is not None and self._thread.is_alive():
-                return
-            thread = threading.Thread(
-                target=self._run, name="WatchAlertDispatcher", daemon=True
-            )
-            thread.start()
-            self._thread = thread
-
     def submit(self, alerts: List[WatchAlert], dashboard_url: Optional[str]) -> None:
-        self._ensure_thread()
+        """Queue a batch.  After ``close``/``stop`` the alerts are sent at once
+        as template text on the calling thread (logged): never lost, never
+        queued onto a thread that is about to die."""
+        with self._thread_lock:
+            queued = not (self._stopped or self._closed)
+            if queued:
+                if self._thread is None or not self._thread.is_alive():
+                    thread = threading.Thread(
+                        target=self._run, name="WatchAlertDispatcher", daemon=True
+                    )
+                    thread.start()
+                    self._thread = thread
+                with self._cond:
+                    self._unsent += len(alerts)
+                self._queue.put((list(alerts), dashboard_url))
+        if not queued:
+            logger.warning(
+                "Watch alert dispatcher is closed; sending %d alert(s) now as template text.",
+                len(alerts),
+            )
+            dispatch_watch_alerts_template_only(alerts, dashboard_url)
+
+    def _finish_batch(self, n: int) -> None:
         with self._cond:
-            self._unsent += len(alerts)
-        self._queue.put((list(alerts), dashboard_url))
+            self._unsent = max(0, self._unsent - n)
+            self._cond.notify_all()
 
     def _run(self) -> None:
         while True:
@@ -886,31 +912,39 @@ class _AlertDispatcher:
             if item is _STOP:
                 return
             alerts, dashboard_url = item
-            sent = 0
             try:
-                sent = self._process(alerts, dashboard_url)
+                self._process(alerts, dashboard_url)
             except Exception as exc:  # noqa: BLE001 - a bug here must not kill the thread
                 logger.warning("Watch alert dispatcher batch failed: %s", exc)
             finally:
-                # Whatever _process did not account for is gone: do not leave
-                # drain()/flush() waiting on it.
-                with self._cond:
-                    self._unsent = max(0, self._unsent - max(0, len(alerts) - sent))
-                    self._cond.notify_all()
+                self._finish_batch(len(alerts))
 
     # -- one batch ---------------------------------------------------------
 
-    def _process(self, alerts: List[WatchAlert], dashboard_url: Optional[str]) -> int:
-        from alerting import notify  # noqa: PLC0415
-
+    def _process(self, alerts: List[WatchAlert], dashboard_url: Optional[str]) -> None:
         started = time.monotonic()
         n = len(alerts)
+        try:
+            from alerting import notify  # noqa: PLC0415
+        except Exception as exc:  # noqa: BLE001
+            logger.error("Watch alerts NOT sent (%d): alerting unavailable: %s", n, exc)
+            return
         results: List[Optional[str]] = [None] * n
         finished = [threading.Event() for _ in range(n)]
         failed = [False] * n
         if alert_commentary_configured() and not self._abort.is_set():
-            self._fetch_all(alerts, results, finished, failed)
-        sent = 0
+            try:
+                self._fetch_all(alerts, results, finished, failed)
+            except Exception as exc:  # noqa: BLE001 - degrade to template text for the whole batch
+                logger.warning(
+                    "Watch alert commentary phase failed (%s); sending %d alert(s) as template text.",
+                    exc,
+                    n,
+                )
+                for idx in range(n):
+                    results[idx] = None
+                    failed[idx] = True
+                    finished[idx].set()
         with_commentary = deadline_n = failed_n = 0
         for idx, alert in enumerate(alerts):
             body = results[idx] if finished[idx].is_set() else None
@@ -921,10 +955,6 @@ class _AlertDispatcher:
             elif failed[idx]:
                 failed_n += 1
             _send_one_alert(alert, body, dashboard_url, notify)
-            sent += 1
-            with self._cond:
-                self._unsent = max(0, self._unsent - 1)
-                self._cond.notify_all()
         logger.info(
             "Watch alerts sent: %d (%d with commentary, %d template-only: %d deadline, %d failed), %.1fs",
             n,
@@ -934,7 +964,6 @@ class _AlertDispatcher:
             failed_n,
             time.monotonic() - started,
         )
-        return sent
 
     def _fetch_all(
         self,
@@ -958,26 +987,35 @@ class _AlertDispatcher:
                     idx = work.get_nowait()
                 except queue.Empty:
                     return
+                # Global slot, bounded by the batch deadline: no slot in time = template.
+                if not self._slots.acquire(timeout=max(0.0, deadline - time.monotonic())):
+                    return
                 try:
+                    if cancelled.is_set() or self._abort.is_set():
+                        return
                     body = _fetch_alert_commentary(alerts[idx])
                     results[idx] = body
                     failed[idx] = body is None
                 except Exception:  # noqa: BLE001 - _fetch already never raises
                     failed[idx] = True
+                finally:
+                    self._slots.release()
                 finished[idx].set()
 
-        for k in range(min(workers, len(alerts))):
-            threading.Thread(
-                target=_worker, name=f"WatchAlertCommentary-{k}", daemon=True
-            ).start()
-        # Bounded wait, in slices so a flush can cut it short.  Alerts whose
-        # commentary is not done when we stop waiting go out as the template
-        # (an alert nobody started is counted as "deadline" too).
-        while time.monotonic() < deadline and not self._abort.is_set():
-            if all(ev.is_set() for ev in finished):
-                break
-            time.sleep(0.02)
-        cancelled.set()
+        try:
+            for k in range(min(workers, len(alerts))):
+                threading.Thread(
+                    target=_worker, name=f"WatchAlertCommentary-{k}", daemon=True
+                ).start()
+            # Bounded wait, in slices so a flush can cut it short.  Alerts whose
+            # commentary is not done when we stop waiting go out as the template
+            # (an alert nobody started is counted as "deadline" too).
+            while time.monotonic() < deadline and not self._abort.is_set():
+                if all(ev.is_set() for ev in finished):
+                    break
+                time.sleep(0.02)
+        finally:
+            cancelled.set()
 
     # -- test / shutdown hooks --------------------------------------------
 
@@ -995,13 +1033,33 @@ class _AlertDispatcher:
                 self._cond.wait(timeout=left)
             return True
 
+    def close(self) -> None:
+        """Terminal (shutdown): stop waiting on the LLM and refuse new batches."""
+        with self._thread_lock:
+            self._closed = True
+        self._abort.set()
+
     def stop(self, timeout: float = 2.0) -> None:
+        with self._thread_lock:
+            self._stopped = True
+            thread = self._thread
         self._abort.set()
         self._queue.put(_STOP)
-        with self._thread_lock:
-            thread = self._thread
         if thread is not None:
             thread.join(timeout=timeout)
+
+
+def dispatch_watch_alerts_template_only(
+    alerts: List[WatchAlert], dashboard_url: Optional[str]
+) -> None:
+    """Push ``alerts`` now, on the calling thread, as template text (no LLM)."""
+    try:
+        from alerting import notify  # noqa: PLC0415
+    except Exception as exc:  # noqa: BLE001
+        logger.error("Watch alerts NOT sent (%d): alerting unavailable: %s", len(alerts), exc)
+        return
+    for alert in alerts:
+        _send_one_alert(alert, None, dashboard_url, notify)
 
 
 _dispatcher_lock = threading.Lock()
@@ -1024,8 +1082,9 @@ def submit_watch_alerts(
     """Queue ``alerts`` for background dispatch and return at once.
 
     The dispatcher fetches commentary off the calling thread and pushes the
-    alerts in order.  If it cannot be started the alerts go out synchronously
-    instead: an alert is never lost.  Never raises.
+    alerts in order.  If it cannot be started, or has been closed by the
+    shutdown flush, the alerts go out synchronously instead: an alert is never
+    lost.  Never raises.
     """
     if not alerts:
         return
@@ -1040,22 +1099,23 @@ def submit_watch_alerts(
 
 
 def drain_watch_alerts(timeout: float = 10.0) -> bool:
-    """Wait (bounded) until every submitted alert has been pushed.  Test hook
-    and operational helper; True when nothing is left."""
+    """Wait (bounded) until every submitted batch has been pushed and its summary
+    logged.  Test hook and operational helper; True when nothing is left."""
     d = _DISPATCHER
     return True if d is None else d.wait_idle(timeout)
 
 
 def flush_watch_alerts(timeout: float) -> int:
-    """Shutdown flush: stop waiting on the LLM, push the queued alerts as
-    template text, and wait at most ``timeout`` seconds.  Returns how many
-    alerts were still unsent (logged as a WARNING, never hidden).  Never
-    raises."""
+    """Shutdown flush (terminal): stop waiting on the LLM, push the queued alerts
+    as template text, and wait at most ``timeout`` seconds.  The dispatcher stays
+    closed afterwards: a later submit is sent synchronously as template text.
+    Returns how many alerts of unfinished batches were left (logged as a
+    WARNING, never hidden; a batch counts until it is fully sent).  Never raises."""
     d = _DISPATCHER
     if d is None:
         return 0
     try:
-        d._abort.set()
+        d.close()
         d.wait_idle(timeout)
         left = d.unsent()
         if left:
@@ -1064,8 +1124,6 @@ def flush_watch_alerts(timeout: float) -> int:
                 left,
                 max(0.0, timeout),
             )
-        else:
-            d._abort.clear()
         return left
     except Exception as exc:  # noqa: BLE001
         logger.warning("Watch alert flush failed: %s", exc)
@@ -1074,7 +1132,7 @@ def flush_watch_alerts(timeout: float) -> int:
 
 def reset_watch_alert_dispatcher() -> None:
     """Stop and forget the dispatcher (tests): no live thread or queued batch
-    is left behind."""
+    is left behind, and nothing can start a new thread on it afterwards."""
     global _DISPATCHER
     with _dispatcher_lock:
         d, _DISPATCHER = _DISPATCHER, None

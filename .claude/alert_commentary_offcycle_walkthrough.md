@@ -46,10 +46,26 @@ The stale `LLM_COMMENTARY_ENABLED` description was corrected.
 
 See the task file for the commands and counts.
 
+## Review fixes (second commit)
+
+- `_unsent` is changed in two places only (`submit` adds, `_finish_batch` releases) and a batch is released only
+  after its "Watch alerts sent" summary is logged, so `drain`/`flush` cannot return before the summary exists
+  (this was a ~50% flake under `-n 4`). The flush count is therefore per unfinished batch.
+- A failure in the commentary phase (including thread start) or an `alerting` import failure no longer loses the
+  batch: the first degrades to template text for every alert (logged); the second is logged as an error.
+- The concurrency cap is one dispatcher-wide `BoundedSemaphore`, acquired per LLM call with a wait bounded by the batch
+  deadline, so stragglers from a deadline-hit batch count against the next one.
+- `llm/cache.py` `cache_get`/`cache_put` take a module lock around the read-modify-write.
+- `flush_watch_alerts` is terminal: it closes the dispatcher and leaves the abort set. A later `submit` sends template
+  text synchronously (logged). `reset`/`stop` sets `_stopped` under the thread lock, so nothing can start a new thread.
+- The cache-key variant also hashes the alert's `priority`.
+
 ## Known limits
 
-- Concurrency is bounded per batch; stragglers from a batch that hit its deadline finish on their own (each is
-  bounded by `LLM_COMMENTARY_TIMEOUT_SECONDS`) and may briefly overlap the next batch's workers.
+- Provider status recording is shared: both alert and rationale calls record under the one "claude" status, so a
+  bad alert model (or a rejected alert call) can flip the shared Claude status. Not changed here.
+- Stragglers past a batch deadline finish on their own (bounded by `LLM_COMMENTARY_TIMEOUT_SECONDS`) but now hold a
+  global slot until they do.
 - A cycle that later times out still has its already-submitted alerts sent, as before.
 - The shutdown flush ceiling is 5 s; alerts it cannot send in time are counted in a WARNING.
 - Not covered by a test: the `_teardown` call site itself (the existing teardown-budget tests stay green).
