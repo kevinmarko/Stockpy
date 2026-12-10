@@ -14,8 +14,8 @@
 #   2. reinstall only when the sha256 stamp of the dependency files (requirements*.txt,
 #      pyproject.toml, uv.lock, when present) or of this script changes;
 #      `uv sync --frozen` if a uv.lock exists, else `uv pip install -r` for requirements.txt
-#      (and requirements-dev.txt if one is ever added). requirements-optional.txt (TensorFlow,
-#      the CNN-LSTM model) stays opt-in as in ./setup.sh: set STOCKPY_CLOUD_INSTALL_OPTIONAL=1
+#      (and requirements-dev.txt if one is ever added). requirements-optional.txt (faiss, SBERT,
+#      playwright, ...) stays opt-in as in ./setup.sh: set STOCKPY_CLOUD_INSTALL_OPTIONAL=1
 #      in the environment's variables to install it too;
 #   3. make sure pytest and pytest-xdist are present (requirements.txt already pins them);
 #   4. copy .env.example to .env when .env is missing (non-secret defaults only: every

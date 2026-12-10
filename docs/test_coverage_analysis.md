@@ -90,7 +90,7 @@ the template for new tests:
 
 - **No-lookahead / no-leakage proofs.** A shared `tests/lookahead_check.py` utility plus dedicated
   `*_lookahead.py` / `*_no_leakage.py` files perturb future data and assert indicator/forecast
-  outputs are byte-identical up to the cutoff (RSI, MACD, ATR, Aroon, Chandelier, the CNN-LSTM
+  outputs are byte-identical up to the cutoff (RSI, MACD, ATR, Aroon, Chandelier, the (since archived) CNN-LSTM
   scaler, triple-barrier labels, HMM `predict_proba`). This is the codebase's single most valuable
   test category and it is thorough.
 - **Fully-offline determinism.** Network I/O is uniformly monkeypatched (`unittest.mock` +
@@ -537,7 +537,7 @@ fixture was corrected to match the store.
 - **Lines 3487–3511, the CLI block** (`argparse`, `asyncio.run(main(...))`, the
   `PipelineFatalError` → exit 1 conversion). Same reason: `__main__` only. What it calls is covered:
   `main()` (section 10) and `_validate_dashboard`'s strict raise (`tests/test_dashboard_validation.py`).
-- **Lines 49–50 and 52–55, the import-time TensorFlow guard.** It runs once, when the module is first
+- **Lines 49–50 and 52–55, the import-time TensorFlow guard (historical: deleted in 2026-12 with the CNN-LSTM archive, so this exclusion no longer exists).** It ran once, when the module is first
   imported, before any test body. Reaching the other arms (an unreadable setting, isolation off) means
   re-importing the module with a different setting, and a reload rebinds module globals
   (`settings`, `telemetry`, the `PipelineFatalError` class) that 100+ test modules hold references to.

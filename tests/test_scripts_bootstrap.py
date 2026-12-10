@@ -7,7 +7,7 @@ docstring for the full design rationale and the real operator failure it
 fixes: a bare ``python3 scripts/foo.py`` run under a non-``.venv``
 interpreter silently missing dependencies / ``.env``-only credentials).
 
-Mirrors ``tests/test_cnn_lstm_import_order.py``'s style for this repo's
+Mirrors the archived ``legacy/tests/test_cnn_lstm_import_order.py``'s style for this repo's
 existing "every file in a specific set must satisfy property X" static
 guard: parse each file's source with ``ast``, walk the tree, and check for a
 specific import/call pattern — no need to actually import or execute any

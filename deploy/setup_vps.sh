@@ -20,7 +20,7 @@
 #          OCPU / 12GB is plenty for this stack and leaves room for a second
 #          instance later). The two tiny AMD "Micro" shapes are also Always
 #          Free but only 1GB RAM each -- too small to `npm run build` the
-#          webapp or run the CNN-LSTM forecasting path comfortably.
+#          webapp or run the forecasting step comfortably.
 #        - Boot volume: bump to 50GB+ (Always Free includes up to 200GB total
 #          block storage) -- the venv + webapp node_modules + a growing
 #          quant_platform.db add up.

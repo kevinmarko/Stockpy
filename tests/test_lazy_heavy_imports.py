@@ -1,5 +1,4 @@
-"""Pins for the function-local imports of ``vectorbt``, ``yfinance`` and sklearn's
-``MinMaxScaler``, and for the lazily imported ``prophet`` (2026-11 test-infrastructure
+"""Pins for the function-local imports of ``vectorbt`` and ``yfinance``, and for the lazily imported ``prophet`` (2026-11 test-infrastructure
 follow-up).
 
 Why: ``simulation_engine``, ``data_engine`` and ``forecasting_engine`` used to import
@@ -13,9 +12,9 @@ nothing else in the suite exercised either:
   swallows errors into ``[]`` / ``None``, so a broken import looked like "no options");
 * a module-level import creeps back and the startup cost returns, unnoticed.
 
-So: behavior tests for ``fetch_options_chain``, ``optimize_strategy_vectorbt`` and
-``ForecastingEngine.fit_scalers_on_train`` (dead code today, but it is the lookahead-safe
-scaler helper and had no test at all), plus one fresh-interpreter test that the import
+So: behavior tests for ``fetch_options_chain``, ``optimize_strategy_vectorbt``
+(``fit_scalers_on_train``'s sklearn test moved to ``legacy/tests/`` with the archived
+CNN-LSTM forecaster, 2026-12), plus one fresh-interpreter test that the import
 really is lazy.
 
 ``prophet`` (with ``cmdstanpy``, ~0.6 s per importer) is lazy in ``forecasting_engine``
@@ -96,39 +95,6 @@ def test_missing_vectorbt_raises_import_error_instead_of_returning_a_result(monk
         with pytest.raises(ImportError):
             sim.optimize_strategy_vectorbt(prices)
     assert any("vectorbt not installed" in r.getMessage() for r in caplog.records)
-
-
-# --------------------------------------------------------------------------------------
-# forecasting_engine: MinMaxScaler
-# --------------------------------------------------------------------------------------
-class TestFitScalersOnTrainLazySklearn:
-    def test_scalers_are_fit_on_the_training_span_only(self):
-        from forecasting_engine import ForecastingEngine
-
-        n, reserve = 12, 4
-        frame = pd.DataFrame(
-            {"Close": np.arange(1.0, n + 1.0), "feat": np.arange(10.0, 10.0 + n)}
-        )
-        # A huge value in the RESERVED tail: a scaler that saw it would have a huge max.
-        frame.loc[frame.index[-reserve:], ["Close", "feat"]] = 1e9
-
-        scaler_x, scaler_y, train_df = ForecastingEngine.fit_scalers_on_train(
-            frame, ["feat"], reserve
-        )
-
-        assert len(train_df) == n - reserve
-        assert scaler_x.data_max_[0] == pytest.approx(10.0 + (n - reserve) - 1)
-        assert scaler_y.data_max_[0] == pytest.approx(float(n - reserve))
-        assert scaler_x.data_min_[0] == pytest.approx(10.0)
-
-    def test_degenerate_reserve_is_rejected_before_any_import_or_fit(self):
-        from forecasting_engine import ForecastingEngine
-
-        frame = pd.DataFrame({"Close": [1.0, 2.0, 3.0], "feat": [1.0, 2.0, 3.0]})
-        with pytest.raises(ValueError):
-            ForecastingEngine.fit_scalers_on_train(frame, ["feat"], 0)
-        with pytest.raises(ValueError):
-            ForecastingEngine.fit_scalers_on_train(frame, ["feat"], 3)
 
 
 # --------------------------------------------------------------------------------------

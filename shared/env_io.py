@@ -317,14 +317,8 @@ ALLOWED_KEYS: tuple[str, ...] = (
     "FORECAST_TRACKER_DUE_DATE_LOOKUP_ENABLED",  # bool — ForecastTracker looks up each row's own due-date close instead of today's price
     "FORECAST_SKILL_WEIGHTING_ENABLED",  # bool — opt-in inverse-RMSE skill-weighted blend
     "FORECAST_SKILL_WINDOW_DAYS", # int — rolling RMSE window (days) for skill weighting
-    "FORECAST_MODEL_PERSISTENCE_ENABLED",  # bool — opt-in CNN-LSTM/Prophet artifact persistence
+    "FORECAST_MODEL_PERSISTENCE_ENABLED",  # bool — Prophet artifact persistence
     "FORECAST_MODEL_RETRAIN_DAYS",         # int — persisted-model staleness window (days)
-    # CNN-LSTM/TensorFlow deadlock fix (issue #381, docs/known_issues/
-    # cnn_lstm_tf_deadlock.md). Non-secret ops tunables, no credential material.
-    "CNN_LSTM_SUBPROCESS_ISOLATION_ENABLED",  # bool — run CNN-LSTM fit/predict in an isolated subprocess
-    "CNN_LSTM_PROCESS_POOL_WORKERS",          # int — persistent isolation-pool worker count
-    "CNN_LSTM_SUBPROCESS_TIMEOUT_SECONDS",    # int — per-call isolation timeout (seconds)
-    "CNN_LSTM_MODEL_CACHE_MAX_MODELS",        # int — loaded inference models the worker keeps (0 = off)
     # lgbm_ranker native MultiIndex CPCV support (ml/lgbm_ranker.py, PR #650/#651).
     # Non-secret model-training tunable, no credential material.
     "LGBM_RANKER_NATIVE_MULTIINDEX_CV_ENABLED",  # bool — real t1-based purge instead of flatten+default-t1
@@ -632,7 +626,6 @@ ALLOWED_KEYS: tuple[str, ...] = (
     "SECTOR_SIMILARITY_EMBEDDER",
     "SECTOR_SIMILARITY_MODEL",
     "SECTOR_SIMILARITY_POOLING",
-    "FORECAST_CNN_LSTM_WALKFORWARD_SCALING",
     # Additional Observability & Dual Momentum controls
     "NTFY_DASHBOARD_URL",
     "RATIONALE_VERBOSITY",

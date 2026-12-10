@@ -3470,7 +3470,7 @@ class Settings(BaseSettings):
         default=42,
         description=(
             "Seed for run_monte_carlo's np.random.default_rng(), matching "
-            "CNN_LSTM_RANDOM_SEED's determinism convention -- previously the "
+            "the codebase's seeded-model determinism convention -- previously the "
             "Monte Carlo path used the unseeded global np.random.normal, so "
             "MC_Target/MC_Lower/MC_Upper wobbled run-to-run by roughly "
             "sigma*sqrt(T)/sqrt(simulations) even against identical input data "
@@ -3501,7 +3501,7 @@ class Settings(BaseSettings):
             "fraction is dropped from the blend for the cycle. Catches the "
             "2026-08-14 class of bug (Monte Carlo seeded at ~$100 for ~$20 "
             "symbols). In practice only Monte Carlo can trip it: its anchor is "
-            "the row's current price, while ARIMA/Holt-Winters/Prophet/CNN-LSTM "
+            "the row's current price, while ARIMA/Holt-Winters/Prophet "
             "are anchored on that same history. <= 0 disables the check."
         ),
     )
@@ -3571,8 +3571,8 @@ class Settings(BaseSettings):
     FORECAST_MODEL_PERSISTENCE_ENABLED: bool = Field(
         default=True,  # ships on (operator policy 2026-11-21)
         description=(
-            "On by default: persist the trained CNN-LSTM (.keras + both MinMaxScalers) and "
-            "Prophet model to disk per ticker (forecasting/model_persistence.py) "
+            "On by default: persist the trained Prophet model to disk per ticker "
+            "(forecasting/model_persistence.py) "
             "instead of retraining from scratch every cycle. Split train from "
             "inference the same way regime/hmm_regime.py's HMMRegimeDetector does: "
             "a fresh model is fit only when no cached artifact exists for the "
@@ -3581,7 +3581,7 @@ class Settings(BaseSettings):
             "Behavior-preserving BETWEEN retrains (same fitted weights -> same "
             "forecast for repeated calls); only changes WHEN a fit happens. "
             "When False every call retrains from scratch, matching "
-            "pre-persistence behavior exactly. Requires TensorFlow/Prophet to be installed; a "
+            "pre-persistence behavior exactly. Requires Prophet to be installed; a "
             "missing library or a corrupt/unreadable cached artifact degrades to a "
             "fresh fit (never raises)."
         ),
@@ -3589,31 +3589,10 @@ class Settings(BaseSettings):
     FORECAST_MODEL_RETRAIN_DAYS: int = Field(
         default=7,
         description=(
-            "Days a persisted CNN-LSTM/Prophet model artifact remains valid before "
+            "Days a persisted Prophet model artifact remains valid before "
             "the next generate_forecast() call for that ticker triggers a fresh fit "
             "(mirrors regime/hmm_regime.py's HMMRegimeDetector(retrain_freq_days=7) "
             "convention). Only consulted when FORECAST_MODEL_PERSISTENCE_ENABLED=True."
-        ),
-    )
-    FORECAST_CNN_LSTM_WALKFORWARD_SCALING: bool = Field(
-        default=False,
-        description=(
-            "Opt-in, stricter alternative to ForecastingEngine.fit_scalers_on_train's "
-            "single train/reserve MinMaxScaler split. That split is already leak-free "
-            "for the live single-shot forecast (the emitted forecast never depends on "
-            "future data relative to inference time), but an EARLY training window's "
-            "scale still reflects statistics pooled from LATER rows within the train "
-            "span via the one shared scaler. When True, ForecastingEngine.run_cnn_lstm_"
-            "forecast builds training windows via fit_scalers_walkforward_windows "
-            "instead: each supervised window is scaled using only an expanding "
-            "min/max computed from rows strictly at/before that window's own end "
-            "(vectorized via numpy cumulative min/max, not a per-window sklearn "
-            "refit). The final live inference window is unaffected either way -- it "
-            "still uses the train-span scaler, since at inference time 'now' truly is "
-            "the most recent data available. False (the default) reproduces "
-            "pre-existing behavior exactly -- matches the FORECAST_USE_GARCH_SIGMA "
-            "opt-in convention. Intended for high-fidelity walk-forward backtesting, "
-            "not the live pipeline; costs more compute per fit."
         ),
     )
 
@@ -3654,8 +3633,7 @@ class Settings(BaseSettings):
             "network access to re-verify the fleet against the corrected "
             "numbers -- flipping this on requires re-running "
             "scripts/refresh_validations.py against live data and updating that "
-            "log, exactly like this codebase's other opt-in correctness levers "
-            "(e.g. FORECAST_CNN_LSTM_WALKFORWARD_SCALING above)."
+            "log, exactly like this codebase's other opt-in correctness levers."
         ),
     )
 
@@ -3718,105 +3696,6 @@ class Settings(BaseSettings):
             "t1 when none is supplied, exactly as it always has."
         ),
     )
-    CNN_LSTM_SUBPROCESS_ISOLATION_ENABLED: bool = Field(
-        default=True,
-        description=(
-            "Fix for the CNN-LSTM/TensorFlow deadlock documented in "
-            "docs/known_issues/cnn_lstm_tf_deadlock.md (issue #381). Root cause: "
-            "TensorFlow and pyarrow each ship an independently-compiled copy of the "
-            "same Abseil sync primitive; whichever library's Python-level init runs "
-            "first in the PROCESS wins that symbol, and if pandas/pyarrow initialize "
-            "first, the first real multi-threaded TF eager op (a Conv1D/LSTM .fit()) "
-            "deadlocks forever. Reordering forecasting_engine.py's own imports "
-            "(always-on, unconditional) only helps when this module is the first "
-            "thing in the whole process to touch pandas -- true in an isolated test "
-            "script, false in main_orchestrator.py/pipeline/production_steps.py, "
-            "which all import pandas before forecasting_engine is ever reached (those "
-            "two files carry their own guarded `import tensorflow` before their own "
-            "`import pandas` as a defense-in-depth second layer -- see Fix 2 in the "
-            "doc -- but that convention is unenforced for any OTHER entry point, "
-            "script, or notebook that happens to reach this code path). When True "
-            "(the default), ForecastingEngine.run_cnn_lstm_forecast runs the actual "
-            "TF-touching work (model fit+predict, and cached-model load+predict) in "
-            "a persistent worker pool (repo-root cnn_lstm_process_pool.py) whose "
-            "worker module (repo-root cnn_lstm_worker.py -- deliberately NOT inside "
-            "forecasting/, since that package's __init__ eagerly imports pandas) "
-            "imports tensorflow before anything else and runs as its own genuine OS "
-            "process, launched via subprocess.Popen -- a fresh interpreter per "
-            "worker means the parent process's import order can no longer matter, "
-            "unlike the module-level reorder alone or the entry-point guards. This "
-            "is what actually removes the process-scope constraint, rather than "
-            "merely mitigating it by convention: it protects EVERY caller, known or "
-            "not, not just the three files that remember the guard. As of "
-            "2026-08-04 (Round 8 of the known-issues doc), workers are launched with "
-            "subprocess.Popen rather than multiprocessing -- a second, distinct "
-            "deadlock (unrelated to the Abseil ODR collision above) was found in "
-            "multiprocessing-managed worker processes specifically; see Round 8 for "
-            "the full ablation matrix. All feature engineering / windowing / "
-            "scaling stays in the parent process unchanged (pandas-only, never "
-            "touches TF). Any subprocess failure (timeout, a dead/unresponsive "
-            "worker, real training exception) is caught by run_cnn_lstm_forecast's "
-            "existing outer try/except and degrades to the zero-result sentinel -- "
-            "never crashes the pipeline (CONSTRAINT #6). This default flipped True "
-            "on 2026-07-31 (Round 7 of the known-issues doc) once Round 6 "
-            "(2026-07-27) verified subprocess isolation end-to-end against the real "
-            "native deadlock on real production data in the actual macOS arm64 + "
-            "Framework-Python environment the deadlock was originally confirmed on "
-            "-- the earlier caveat about this being verified only against the "
-            "mocked test suite no longer applies. Set False only to restore the "
-            "legacy in-process path (byte-identical to this flag's original "
-            "pre-2026-07-31 default); doing so re-exposes the process-scope "
-            "import-order hazard for any entry point that doesn't carry its own "
-            "guarded `import tensorflow` before `import pandas`/`import pyarrow`. "
-            "Since 2026-11-22 the guarded imports in main_orchestrator.py, "
-            "pipeline/production_steps.py and forecasting_engine.py read this flag "
-            "first and import TensorFlow only when it is False at import time: with "
-            "it True the parent never runs a TF op, and skipping the import saves "
-            "~4.6 s of daemon startup and TensorFlow's memory. The value at import "
-            "time decides: setting it False on a running process (runtime-flags "
-            "store) whose import skipped TensorFlow does not load it late (that is "
-            "the deadlock order); CNN-LSTM keeps using the subprocess, one WARNING "
-            "is logged, and a restart is needed for the in-process path."
-        ),
-    )
-    CNN_LSTM_PROCESS_POOL_WORKERS: int = Field(
-        default=1,
-        description=(
-            "Worker-process count for the CNN_LSTM_SUBPROCESS_ISOLATION_ENABLED "
-            "pool (repo-root cnn_lstm_process_pool.py). Workers are persistent "
-            "(survive across tickers/cycles, each pays the TensorFlow import cost "
-            "only once) so CNN-LSTM fits queued from pipeline/production_steps.py's "
-            "per-ticker ThreadPoolExecutor fan-out share this fixed-size pool rather "
-            "than spawning a fresh interpreter per ticker. Shipped default is 1; "
-            "an operator tuning for higher pipeline concurrency on multi-core "
-            "systems can increase this (recommended: 3 workers) while monitoring "
-            "per-worker TensorFlow process memory."
-        ),
-    )
-    CNN_LSTM_MODEL_CACHE_MAX_MODELS: int = Field(
-        default=320,
-        ge=0,
-        le=5000,
-        description=(
-            "How many loaded cached CNN-LSTM inference models the persistent worker "
-            "keeps in memory (LRU, reloaded when the .keras file changes), so a cycle "
-            "stops reloading ~260 identical files. Output is bit-identical. Costs "
-            "about 1.2 MB of worker RSS per model (~380 MB at the default 320); keep "
-            "it above the tracked universe size or the LRU thrashes. 0 disables the "
-            "cache (load and predict on every call)."
-        ),
-    )
-    CNN_LSTM_SUBPROCESS_TIMEOUT_SECONDS: int = Field(
-        default=300,
-        description=(
-            "Max seconds to wait for a single CNN_LSTM_SUBPROCESS_ISOLATION_ENABLED "
-            "fit-or-predict call before giving up and falling back to the zero-result "
-            "sentinel (never blocks the pipeline indefinitely -- the entire point of "
-            "this fix is to replace an unbounded hang with a bounded, recoverable "
-            "failure). 50 epochs with EarlyStopping(patience=5) on the modest window "
-            "sizes this codebase trains on should complete well within the default."
-        ),
-    )
     ADVISORY_LIVE_QUOTE_CANDIDATES_ONLY: bool = Field(
         default=True,
         description=(
@@ -3840,7 +3719,7 @@ class Settings(BaseSettings):
             "GARCH-fit and forecast-fit every ticker once) reuses run_pipeline's "
             "already-computed dashboard_df['GARCH_Vol'] / dashboard_df['Forecast_30'] "
             "for that ticker instead of independently refitting GJR-GARCH and the "
-            "full ARIMA/Holt-Winters/CNN-LSTM/Prophet forecast ensemble a SECOND "
+            "full ARIMA/Holt-Winters/Prophet forecast ensemble a SECOND "
             "time -- eliminating the single largest redundant CPU cost per cycle. "
             "advisory.evaluate() only trusts a precomputed value when it is a real "
             "positive number; a missing/zero/failed upstream value falls through to "
@@ -3852,7 +3731,7 @@ class Settings(BaseSettings):
             "cross-sectional-momentum/multifactor signal contributions), so scoring "
             "itself is always freshly computed with correct context. Because a fresh "
             "independent fit and a reused one are not guaranteed bit-identical "
-            "(CNN-LSTM's random weight init, GARCH's numerical optimizer), turning "
+            "(GARCH's numerical optimizer, Prophet's fit), turning "
             "this on can move Advisory_* column values slightly versus a fresh refit. "
             "When False, every advisory-overlay call passes "
             "precomputed_garch=None/precomputed_forecast=None, reproducing the exact "
@@ -3982,8 +3861,7 @@ class Settings(BaseSettings):
             "other step exception already does (this runner deliberately "
             "does not wrap steps in a blanket try/except -- see its own "
             "module docstring). Generous enough for the heaviest step "
-            "(forecasting across many tickers, which can itself invoke the "
-            "CNN-LSTM subprocess pool's own per-ticker bound via a "
+            "(forecasting across many tickers through a "
             "ThreadPoolExecutor), and well below "
             "PIPELINE_STALL_ALERT_SECONDS (3600s) so this fires and lets the "
             "daemon reschedule the next cycle before the stall alert would "
@@ -5288,13 +5166,13 @@ class Settings(BaseSettings):
 
     # --- Forecast Ensemble Skill Weighting (Tier 2.2) ---
     # Controls the rolling-window RMSE tracker that weights ARIMA / Monte Carlo /
-    # Holt-Winters / CNN-LSTM by inverse recent error rather than fixed fractions.
+    # Holt-Winters by inverse recent error rather than fixed fractions.
     # Persisted to forecast_errors table in quant_platform.db.
     FORECAST_SKILL_WEIGHTING_ENABLED: bool = Field(
         default=True,  # ships on (operator policy 2026-11-21)
         description=(
             "On by default. Activates inverse-RMSE skill-weighted multi-model forecast "
-            "blending (ARIMA / Monte Carlo / Holt-Winters / CNN-LSTM weighted by "
+            "blending (ARIMA / Monte Carlo / Holt-Winters weighted by "
             "recent realized accuracy via forecasting.forecast_tracker.ForecastTracker). "
             "When False (the default) the static sector-preference blend is used "
             "unchanged — matching the FORECAST_USE_GARCH_SIGMA opt-in convention. "

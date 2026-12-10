@@ -26,7 +26,7 @@ Design notes
   try/except so one bad symbol doesn't abort the whole run").
 * ``yfinance`` is imported lazily, inside ``fetch_ticker_sector``, not at
   module top — matching this codebase's optional-import convention (see
-  ``TENSORFLOW_AVAILABLE``/``PROPHET_AVAILABLE`` in ``forecasting_engine.py``)
+  ``PROPHET_AVAILABLE`` in ``forecasting_engine.py``)
   so this module stays importable, and its ``--help``/argparse plumbing stays
   testable, in environments (like this repo's default ``.venv``) that do not
   have yfinance installed. Only ``fetch_ticker_sector`` itself requires

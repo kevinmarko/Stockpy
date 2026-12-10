@@ -84,7 +84,7 @@ describe("ForecastViewer — Forecasts screen (real mock API)", () => {
     const gate = within(await screen.findByTestId("forecast-gate-block"));
     expect(gate.getByText(/admitted arima, holt_winters/)).toBeInTheDocument();
     const rejected = within(gate.getByRole("list", { name: "Rejected models" }));
-    expect(rejected.getByText("cnn_lstm").parentElement?.textContent).toContain("too few scored pairs");
+    expect(rejected.getByText("cnn_lstm").parentElement?.textContent).toContain("retired (archived 2026-12)");
     expect(rejected.getByText("monte_carlo").parentElement?.textContent).toContain("does not beat naive");
     expect(await screen.findByRole("table", { name: "Skill vs naive" })).toBeInTheDocument();
     expect(screen.getByTestId("forecast-mc-coverage").textContent).toContain("nominal 90%");

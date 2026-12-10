@@ -2,7 +2,7 @@
 tests/test_forecasting_engine.py
 =================================
 Unit coverage for forecasting_engine.py — the ARIMA / Monte Carlo /
-Holt-Winters / CNN-LSTM ensemble that feeds Forecast_10/30/60/90.
+Holt-Winters / Prophet ensemble that feeds Forecast_10/30/60/90.
 
 This file did not exist prior to this change. Focus areas, picked to match
 the gaps identified in the test-coverage analysis:
@@ -19,11 +19,10 @@ the gaps identified in the test-coverage analysis:
     (update_actuals -> get_skill_weights -> blend -> record_forecasts), and
     dead-letter resilience when the tracker raises (CONSTRAINT #6).
 
-CNN-LSTM / Prophet are heavy optional dependencies (TensorFlow is not even
-in requirements.txt; Prophet is present but slow to fit). Tests that don't
-specifically target those paths patch the engine's availability flags to
-keep this file fast and deterministic regardless of what happens to be
-installed in a given environment.
+Prophet is a heavy dependency (slow to fit). Tests that don't specifically
+target it patch the engine's availability flag to keep this file fast and
+deterministic regardless of what happens to be installed in a given
+environment. The CNN-LSTM forecaster is archived (legacy/forecasting/).
 """
 
 import math
@@ -63,23 +62,6 @@ def _no_prophet(monkeypatch):
     path so the suite stays fast and deterministic regardless of whether
     prophet happens to be importable in a given environment."""
     monkeypatch.setattr(forecasting_engine, "PROPHET_AVAILABLE", False)
-
-
-@pytest.fixture(autouse=True)
-def _no_tensorflow(monkeypatch):
-    """CNN-LSTM training is slow and orthogonal to what this file targets
-    (TestRunCnnLstmForecastDegradation below tests the unavailable-fallback
-    path explicitly and already disables this per-test; this file-wide
-    default closes the same gap for TestGenerateForecast's end-to-end tests,
-    which call generate_forecast() with >=70 rows of history_series --
-    generate_forecast() builds a history_df internally from that series and
-    would silently train a real Keras model, undermining the "fast and
-    deterministic regardless of what happens to be installed" guarantee
-    _no_prophet already states, whenever TensorFlow happens to be importable
-    in a given environment (it is not a pinned requirements.txt dependency,
-    so this is environment-dependent, not currently triggered in every
-    environment -- but the file's own intent is to never depend on that)."""
-    monkeypatch.setattr(forecasting_engine, "TENSORFLOW_AVAILABLE", False)
 
 
 # ============================================================================
@@ -306,41 +288,6 @@ class TestRunProphetForecast:
 
 
 # ============================================================================
-# run_cnn_lstm_forecast — graceful degradation when TensorFlow is absent
-# ============================================================================
-
-class TestRunCnnLstmForecastDegradation:
-    def test_returns_nan_dict_when_tensorflow_unavailable(self, engine, monkeypatch):
-        monkeypatch.setattr(forecasting_engine, "TENSORFLOW_AVAILABLE", False)
-        df = pd.DataFrame(
-            {"Open": [1] * 100, "High": [1] * 100, "Low": [1] * 100,
-             "Close": np.linspace(100, 110, 100), "Volume": [1000] * 100},
-            index=pd.date_range("2023-01-01", periods=100, freq="B"),
-        )
-        result = engine.run_cnn_lstm_forecast(df, horizons=(10, 30, 60, 90))
-        assert all(math.isnan(v) for v in result.values())
-
-    def test_returns_nan_float_when_days_forward_specified_and_unavailable(self, engine, monkeypatch):
-        monkeypatch.setattr(forecasting_engine, "TENSORFLOW_AVAILABLE", False)
-        df = pd.DataFrame(
-            {"Open": [1] * 100, "High": [1] * 100, "Low": [1] * 100,
-             "Close": np.linspace(100, 110, 100), "Volume": [1000] * 100},
-            index=pd.date_range("2023-01-01", periods=100, freq="B"),
-        )
-        result = engine.run_cnn_lstm_forecast(df, days_forward=30)
-        assert math.isnan(result)
-
-    def test_insufficient_history_returns_nan_result(self, engine):
-        df = pd.DataFrame(
-            {"Open": [1] * 10, "High": [1] * 10, "Low": [1] * 10,
-             "Close": [100.0] * 10, "Volume": [1000] * 10},
-            index=pd.date_range("2023-01-01", periods=10, freq="B"),
-        )
-        result = engine.run_cnn_lstm_forecast(df, horizons=(10, 30))
-        assert all(math.isnan(v) for v in result.values())
-
-
-# ============================================================================
 # _blend_with_skill
 # ============================================================================
 
@@ -391,19 +338,15 @@ class TestBlendWithSkill:
         result = ForecastingEngine._blend_with_skill(forecasts, {}, "ARIMA", current_price=100.0)
         assert result == 102.0
 
-    def test_static_lstm_and_arima_blend(self):
+    def test_static_blend_ignores_a_stray_retired_cnn_lstm_entry(self):
+        """CNN-LSTM is archived: its static-blend branch is gone, so a leftover
+        ``cnn_lstm`` price (never produced by generate_forecast any more) cannot
+        move the published blend."""
         forecasts = {"cnn_lstm": 110.0, "arima": 100.0, "monte_carlo": 105.0}
         result = ForecastingEngine._blend_with_skill(forecasts, {}, "MC", current_price=100.0)
-        expected = 110.0 * 0.4 + 100.0 * 0.2 + 105.0 * 0.4
-        assert math.isclose(result, expected, rel_tol=1e-9)
+        assert math.isclose(result, 100.0 * 0.4 + 105.0 * 0.6, rel_tol=1e-9)
 
-    def test_static_lstm_only_blends_with_mc(self):
-        forecasts = {"cnn_lstm": 110.0, "monte_carlo": 105.0}
-        result = ForecastingEngine._blend_with_skill(forecasts, {}, "MC", current_price=100.0)
-        expected = 110.0 * 0.5 + 105.0 * 0.5
-        assert math.isclose(result, expected, rel_tol=1e-9)
-
-    def test_static_arima_and_mc_blend_no_lstm(self):
+    def test_static_arima_and_mc_blend(self):
         forecasts = {"arima": 100.0, "monte_carlo": 110.0}
         result = ForecastingEngine._blend_with_skill(forecasts, {}, "MC", current_price=100.0)
         expected = 100.0 * 0.4 + 110.0 * 0.6

@@ -81,8 +81,8 @@ Narrower forecast-direction proxy (Forecast Aligned)
 --------------------------------------------------------
 ``forecast_direction_arima_hw`` reconstructs a forecast-direction score using
 ONLY the cheap ARIMA + Holt-Winters fit-once helpers already in
-``ForecastingEngine`` (NOT the full 5-model ensemble the live
-``forecast_alignment`` signal actually blends — CNN-LSTM/Prophet re-fits at
+``ForecastingEngine`` (NOT the full ensemble the live
+``forecast_alignment`` signal actually blends — Prophet re-fits at
 every historical date across ~20 years are computationally infeasible), over
 a BOUNDED 5-year window with WEEKLY (not daily) refits. See
 ``_build_forecast_direction_adapter``'s own docstring for the full cost
@@ -2025,11 +2025,11 @@ def _build_forecast_direction_adapter(
     backtest for the ``forecast-aligned`` Pilot (``signals/forecast_alignment.py``).
 
     HONEST SCOPE (CONSTRAINT #4): the live signal's ``forecast_price`` is the
-    full 5-model blend (ARIMA, Monte Carlo, Holt-Winters, CNN-LSTM, Prophet,
+    full blend (ARIMA, Monte Carlo, Holt-Winters, Prophet,
     optionally skill-weighted). Re-fitting that full ensemble at every
     historical rebalance date across ~20 years is computationally
-    infeasible — CNN-LSTM/Prophet fits are already the dominant per-cycle
-    CPU cost in LIVE operation (see forecasting_engine.py's own perf notes).
+    infeasible — Prophet fits are among the dominant per-cycle
+    CPU costs in LIVE operation (see forecasting_engine.py's own perf notes).
     This adapter uses ONLY the two cheap, deterministic-trend fit-once
     helpers already in ``ForecastingEngine`` (``run_arima_fit``/
     ``forecast_from_arima_fit``, ``run_holt_winters_fit``/

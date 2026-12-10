@@ -313,7 +313,7 @@ class TestPathGatedMlSteps:
 
     @pytest.mark.parametrize("path", ["ml/train_lgbm.py", "sizing/kelly.py",
                                       "scripts/backfill_forecast_backfill_x.py",
-                                      "forecasting_engine.py", "cnn_lstm_worker.py"])
+                                      "forecasting_engine.py"])
     def test_runs_when_a_watched_path_changed(self, path):
         code, text, runner = _run(self.ML, changed=lambda base: ["README.md", path])
         assert code == 0 and len(runner.calls) == 2

@@ -39,7 +39,7 @@ InvestYo is an **automated quantitative analysis pipeline**. Every time you run 
 
 1. **Fetches live data** — price history *and* company fundamentals (using Financial Modeling Prep as the primary provider, with Yahoo's free financial statements as fallback), macroeconomic indicators from FRED (Federal Reserve Economic Data)
 2. **Computes indicators** — RSI, MACD, Aroon, ATR, GARCH volatility, Graham Number, and more
-3. **Runs forecasts** — ARIMA, Monte Carlo simulation, Holt-Winters exponential smoothing, and a CNN-LSTM deep learning model, all multi-horizon
+3. **Runs forecasts** — ARIMA, Monte Carlo simulation, Holt-Winters exponential smoothing, and Prophet, all multi-horizon (the CNN-LSTM deep learning model was archived in 2026-12: it did not beat a "price stays flat" forecast)
 4. **Detects the macro regime** — classifies the current environment as RISK ON / NEUTRAL / RECESSION / CREDIT EVENT using yield curve, credit spreads, VIX, and a Hidden Markov Model (HMM) second opinion
 5. **Generates signals** — for each ticker: STRONG BUY / BUY / HOLD / RISK REDUCE, with a conviction score and buy / sell price ranges
 6. **Sizes positions** — calculates a Kelly Target (% of capital to allocate) based on your actual trade history
@@ -160,7 +160,7 @@ Or override programmatically in `settings.py` by changing the `DEFAULT_TICKERS` 
 ### Guidelines for picking tickers
 
 - Use standard Yahoo Finance ticker symbols (e.g., `BRK-B`, not `BRK.B`)
-- The pipeline fetches ~2 years of daily OHLCV history per ticker for indicators and the CNN-LSTM model
+- The pipeline fetches ~2 years of daily OHLCV history per ticker for indicators and the forecasting models
 - Cross-sectional momentum (`cross_sectional_momentum` signal) ranks tickers relative to each other — you need at least 3–5 tickers for this to be meaningful
 - The multifactor signal (`multifactor`) excludes tickers with market cap below $300M (`MULTIFACTOR_MICROCAP_THRESHOLD`) from cross-sectional z-scoring — microcaps still get analyzed but receive a neutral 0.0 multifactor score
 - SPY is always fetched automatically (it's needed for the HMM regime detector), even if it's not in your ticker list
@@ -1447,7 +1447,7 @@ The final score for each ticker is a weighted sum of the registered signal modul
 | `timeseries_momentum` | 15.0 | 12-month time-series momentum (Moskowitz/Ooi/Pedersen) |
 | `cross_sectional_momentum` | 15.0 | 12-1 month cross-sectional rank vs peers (Jegadeesh-Titman) |
 | `multifactor` | 15.0 | Fama-French: Value, Quality, Low-Vol, Size composite |
-| `forecast_alignment` | 10.0 | Do ARIMA/Monte Carlo/HW/CNN-LSTM agree on direction? |
+| `forecast_alignment` | 10.0 | Do ARIMA/Monte Carlo/HW/Prophet agree on direction? |
 | `relative_strength` | 10.0 | Price strength vs SPY |
 | `sortino_drawdown` | 10.0 | Sortino ratio and drawdown penalty |
 | `rsi2_mean_reversion` | 10.0 | RSI(2) short-term mean reversion (Connors) — suppressed in RECESSION/VIX>30 |

@@ -18,7 +18,7 @@ STATUS docstring flagged as missing:
    sentiment vs. any other numeric columns present is LEARNED by the ridge
    fit below, not a hand-picked formula.
 3. **Learning** -- ``fit(X, y)`` now genuinely uses ``y``: closed-form ridge
-   regression (same pattern as ``ml.models.sf_garch_lstm``/``garch_midas``)
+   regression (same pattern as ``legacy/ml/models/sf_garch_lstm.py``/``garch_midas``)
    over whatever numeric columns ``X`` provides, plus the derived
    emoji/volume channels when available. The old version ignored both
    arguments and returned a stateless mean.

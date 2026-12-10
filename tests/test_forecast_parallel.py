@@ -158,7 +158,7 @@ def test_failure_isolated_by_fallback():
 
     def _flaky_forecast(self, row, price, history_series, history_df=None):
         if row['Symbol'] == 'BOOM':
-            raise RuntimeError("simulated CNN-LSTM failure")
+            raise RuntimeError("simulated model failure")
         return _identity_forecast(self, row, price, history_series, history_df=history_df)
 
     def _fake_mc(self, start_price, mu, sigma, days_forward, simulations=1000):

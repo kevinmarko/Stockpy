@@ -55,7 +55,7 @@ flowchart TD
         ME["MacroEngine\nmacro_engine.py\nRules-based regime +\nHMM second opinion"]
         HMM["HMMRegimeDetector\nregime/hmm_regime.py\n3-state Gaussian HMM\n(bull / sideways / bear)"]
         TOE["GARCH + trend helpers\nvolatility/garch.py · trend_indicators.py\nGJR-GARCH σ, Aroon+Coppock trend bias\n(options engine archived to legacy/)"]
-        FE["ForecastingEngine\nforecasting_engine.py\nARIMA · Monte Carlo · Holt-Winters\nCNN-LSTM · skill-weighted ensemble"]
+        FE["ForecastingEngine\nforecasting_engine.py\nARIMA · Monte Carlo · Holt-Winters\nProphet · skill-weighted ensemble"]
         FT["ForecastTracker\nforecasting/forecast_tracker.py\nInverse-RMSE skill weights\n(SQLite)"]
     end
 

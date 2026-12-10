@@ -964,8 +964,8 @@ class AgenticForecastBackfiller:
         from data that falls inside the test window. This purges/embargoes the
         last ``h`` dates before the split out of the training set — the same
         overlapping-label leakage class this platform already guards against
-        elsewhere (``validation/purged_cv.py``, the CNN-LSTM purged train/val
-        split in ``forecasting_engine.py``) — so the reported OOS accuracy/AUC
+        elsewhere (``validation/purged_cv.py``, the archived CNN-LSTM purged train/val
+        split in ``legacy/forecasting/cnn_lstm_forecaster.py``) — so the reported OOS accuracy/AUC
         isn't inflated by boundary leakage.
 
         Checkpointing (interleaved training + inference): immediately after

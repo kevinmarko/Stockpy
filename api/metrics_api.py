@@ -664,7 +664,7 @@ def get_model_comparison() -> Dict[str, Any]:
     """Comparative multi-model returns history.
 
     Honesty (CONSTRAINT #4): "SF-GARCH-LSTM" and "Bond-BERT" are not
-    deployed, tracked models -- ml/models/sf_garch_lstm.py and
+    deployed, tracked models -- legacy/ml/models/sf_garch_lstm.py and
     ml/models/bond_bert.py are closed-form ridge-regression stand-ins (see
     their module docstrings) with no registry entry and no production
     caller, so there is no real backtested return history to compare them

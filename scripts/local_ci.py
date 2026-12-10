@@ -149,7 +149,6 @@ ML_WATCHED_PATHS = (
     "sizing/*",
     "scripts/*forecast_backfill*",
     "forecasting_engine.py",
-    "cnn_lstm_worker.py",
 )
 
 # ./.claude/worktrees: agent worktrees are full copies of the repo (often another branch); scanning them

@@ -379,7 +379,7 @@ symbol with a stage and exception.
 |-------|-------------|-----|
 | `dto_construction` | Price history unavailable (ticker delisted, bad symbol, market closed) | Confirm the symbol is valid and the market is open; check `data.market_data.get_provider()` |
 | `strategy` | GARCH exception | See §3.7 (GJR-GARCH warning); verify `volatility/garch.py::GarchVolatilityEstimator` |
-| `forecasting` | CNN-LSTM or ARIMA diverged | Run `python3 -m pytest tests/test_forecasting_lookahead.py -v`; check model inputs for NaN |
+| `forecasting` | ARIMA, Holt-Winters or Monte Carlo diverged (the CNN-LSTM was archived 2026-12 and no longer runs; no `cnn_lstm` rows are written) | Run `python3 -m pytest tests/test_forecasting_lookahead.py tests/test_forecast_rebuild_f2.py -v`; check model inputs for NaN |
 | `results` | Schema validation failure | Run `python scripts/preflight_check.py`; check `config.COLUMN_SCHEMA` for missing key |
 
 4. If the failure is persistent (> 2 consecutive runs), reduce position exposure manually

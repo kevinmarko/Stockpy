@@ -19,7 +19,7 @@ forecasting_engine.py:
      absent the static blend is byte-identical to the pre-improvement behavior.
 
 Style mirrors tests/test_forecasting_engine.py: autouse fixtures force
-``PROPHET_AVAILABLE`` / ``TENSORFLOW_AVAILABLE`` off by default (so heavy
+``PROPHET_AVAILABLE`` off by default (so heavy
 optional deps never run unless a test opts in), ``run_monte_carlo`` sigma
 recording is done with a spy, and ``_blend_with_skill`` static-weight math is
 asserted directly.  All offline — no ``network`` marker needed.
@@ -76,13 +76,6 @@ def _no_prophet(monkeypatch):
     """Default the Prophet availability flag off so nothing accidentally fits a
     real Prophet model; Prophet-path tests flip it back on explicitly."""
     monkeypatch.setattr(forecasting_engine, "PROPHET_AVAILABLE", False)
-
-
-@pytest.fixture(autouse=True)
-def _no_tensorflow(monkeypatch):
-    """Default the TensorFlow availability flag off so generate_forecast never
-    trains a real Keras CNN-LSTM from the internally-built history_df."""
-    monkeypatch.setattr(forecasting_engine, "TENSORFLOW_AVAILABLE", False)
 
 
 # ============================================================================
@@ -173,49 +166,41 @@ class TestGarchSigma:
 # ============================================================================
 
 class TestProphetEnsemble:
+    # The static blend base for ARIMA 100 / MC 105 is 100*0.4 + 105*0.6 = 103.0.
+    # (Its CNN-LSTM terms were removed with the forecaster's archive, 2026-12.)
+    BASE = 100.0 * 0.4 + 105.0 * 0.6
+
     def test_overlay_math_default_weight(self):
         """Default weight is 0.0 since 2026-11-25 (Prophet was 1.41x naive's
         30-day error on the live ledger): Prophet present leaves the static
-        blend base unchanged, base = 110*0.4 + 100*0.2 + 105*0.4 = 106.0."""
-        forecasts = {"cnn_lstm": 110.0, "arima": 100.0, "monte_carlo": 105.0, "prophet": 120.0}
+        blend base unchanged, base = 100*0.4 + 105*0.6 = 103.0."""
+        forecasts = {"arima": 100.0, "monte_carlo": 105.0, "prophet": 120.0}
         result = ForecastingEngine._blend_with_skill(forecasts, {}, "MC", current_price=100.0)
-        assert math.isclose(result, 106.0, rel_tol=1e-9)
+        assert math.isclose(result, 103.0, rel_tol=1e-9)
 
     def test_overlay_math_quarter_weight(self):
         """An operator-set weight of 0.25 (the pre-2026-11-25 default):
-        result = 106.0*0.75 + 120.0*0.25 = 109.5"""
-        forecasts = {"cnn_lstm": 110.0, "arima": 100.0, "monte_carlo": 105.0, "prophet": 120.0}
+        result = 103.0*0.75 + 120.0*0.25 = 107.25"""
+        forecasts = {"arima": 100.0, "monte_carlo": 105.0, "prophet": 120.0}
         with mock.patch.object(settings_module.settings, "FORECAST_PROPHET_WEIGHT", 0.25):
             result = ForecastingEngine._blend_with_skill(forecasts, {}, "MC", current_price=100.0)
-        expected = 106.0 * 0.75 + 120.0 * 0.25
+        expected = self.BASE * 0.75 + 120.0 * 0.25
         assert math.isclose(result, expected, rel_tol=1e-9)
-        assert math.isclose(result, 109.5, rel_tol=1e-9)
+        assert math.isclose(result, 107.25, rel_tol=1e-9)
 
     def test_overlay_math_custom_weight(self):
-        forecasts = {"cnn_lstm": 110.0, "arima": 100.0, "monte_carlo": 105.0, "prophet": 120.0}
+        forecasts = {"arima": 100.0, "monte_carlo": 105.0, "prophet": 120.0}
         with mock.patch.object(settings_module.settings, "FORECAST_PROPHET_WEIGHT", 0.5):
             result = ForecastingEngine._blend_with_skill(forecasts, {}, "MC", current_price=100.0)
-        expected = 106.0 * 0.5 + 120.0 * 0.5  # 113.0
+        expected = self.BASE * 0.5 + 120.0 * 0.5  # 111.5
         assert math.isclose(result, expected, rel_tol=1e-9)
-        assert math.isclose(result, 113.0, rel_tol=1e-9)
+        assert math.isclose(result, 111.5, rel_tol=1e-9)
 
     def test_prophet_weight_zero_leaves_base_unchanged(self):
-        forecasts = {"cnn_lstm": 110.0, "arima": 100.0, "monte_carlo": 105.0, "prophet": 120.0}
+        forecasts = {"arima": 100.0, "monte_carlo": 105.0, "prophet": 120.0}
         with mock.patch.object(settings_module.settings, "FORECAST_PROPHET_WEIGHT", 0.0):
             result = ForecastingEngine._blend_with_skill(forecasts, {}, "MC", current_price=100.0)
-        assert math.isclose(result, 106.0, rel_tol=1e-9)
-
-    def test_regression_prophet_absent_lstm_arima_mc_byte_identical(self):
-        forecasts = {"cnn_lstm": 110.0, "arima": 100.0, "monte_carlo": 105.0}
-        result = ForecastingEngine._blend_with_skill(forecasts, {}, "MC", current_price=100.0)
-        expected = 110.0 * 0.4 + 100.0 * 0.2 + 105.0 * 0.4  # 106.0
-        assert math.isclose(result, expected, rel_tol=1e-9)
-        assert math.isclose(result, 106.0, rel_tol=1e-9)
-
-    # test_regression_prophet_absent_lstm_mc_byte_identical: removed -- identical body
-    # (AST-proven) to tests/test_forecasting_engine.py::TestBlendWithSkill::
-    # test_static_lstm_only_blends_with_mc: no "prophet" key, so the static
-    # cnn_lstm + monte_carlo blend (0.5/0.5 = 107.5) must be unchanged.
+        assert math.isclose(result, 103.0, rel_tol=1e-9)
 
     def test_regression_prophet_absent_arima_mc_byte_identical(self):
         forecasts = {"arima": 100.0, "monte_carlo": 105.0}

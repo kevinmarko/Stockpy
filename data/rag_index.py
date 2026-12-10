@@ -14,7 +14,7 @@ This is a single-operator desktop app; a Qdrant/Docker-style server-mode
 vector database is the wrong fit. ``faiss-cpu`` (an embedded, in-process
 library) plus a plain SQLite side-table (``rag_indexed_docs`` in
 ``data/historical_store.py``) for metadata tracking mirrors this
-codebase's existing ``tensorflow`` opt-in-heavy-dependency precedent:
+codebase's existing opt-in-heavy-dependency precedent (see ``requirements-optional.txt``):
 listed only in ``requirements-optional.txt``, lazy-imported INSIDE every
 method (not at module top) so this module stays importable — and the
 whole RAG feature stays a no-op — when ``faiss-cpu`` isn't installed.

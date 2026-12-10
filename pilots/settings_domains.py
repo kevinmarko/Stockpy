@@ -212,7 +212,6 @@ def classify_field(key: str) -> str:
         key.startswith("FORECAST_")
         or key.startswith("FORECASTING_")
         or key.startswith("PROPHET_")
-        or key.startswith("CNN_LSTM_")
         or key.startswith("LSTM_")
         or key.startswith("LIGHTGBM_")
         or key.startswith("LGBM_")

@@ -58,7 +58,6 @@ _ENTRY_POINTS = [
     "pipeline.production_steps",
     "forecasting_engine",
     "forecasting.forecast_tracker",
-    "cnn_lstm_worker",
 ]
 
 

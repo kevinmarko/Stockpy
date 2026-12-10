@@ -119,7 +119,7 @@ _QUOTE_CONSUMERS: tuple[Consumer, ...] = (
     Consumer("strategy_engine",      "engine",
              "Per-symbol BUY/HOLD/SELL signal scoring (uses live price + bars)."),
     Consumer("forecasting_engine",   "engine",
-             "ARIMA / Monte Carlo / Holt-Winters / CNN-LSTM forecasts."),
+             "ARIMA / Monte Carlo / Holt-Winters / Prophet forecasts."),
     Consumer("processing_engine",    "engine",
              "Technical indicators (RSI, MACD, ATR, Aroon, RSI-2, SMA-5)."),
     Consumer("volatility.garch / trend_indicators", "engine",

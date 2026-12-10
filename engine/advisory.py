@@ -980,7 +980,7 @@ def evaluate(
         When a caller (``main_orchestrator.py``, after ``run_pipeline()`` has
         already GARCH-fit and forecast-fit this same ticker once this cycle)
         supplies a real positive value, Step 5 (GJR-GARCH) / Step 6 (the full
-        ARIMA/Holt-Winters/CNN-LSTM/Prophet forecast ensemble) is SKIPPED
+        ARIMA/Holt-Winters/Prophet forecast ensemble) is SKIPPED
         entirely and the supplied value is used verbatim instead — eliminating
         the single largest redundant per-cycle CPU cost. A missing, ``None``,
         zero, or non-positive value transparently falls through to the
@@ -1286,7 +1286,7 @@ def evaluate(
     # Step 6 — Multi-horizon forecast (ForecastingEngine)
     # OUTPUT-CHANGING opt-in: reuse the orchestrator's already-computed 30-day
     # forecast for this ticker (settings.ADVISORY_REUSE_PIPELINE_COMPUTE)
-    # instead of re-running the full ARIMA/Holt-Winters/CNN-LSTM/Prophet
+    # instead of re-running the full ARIMA/Holt-Winters/Prophet
     # ensemble a second time this cycle — the single most expensive stage in
     # the pipeline. Only trusted when it's a real positive number; otherwise
     # falls straight through to the original fresh-fit path (dead-letter safe).

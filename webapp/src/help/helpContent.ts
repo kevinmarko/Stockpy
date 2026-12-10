@@ -254,7 +254,7 @@ export const GLOSSARY: Record<string, GlossaryValue> = {
   "tracked universe":
     "The core set of symbols the pipeline processes every run, assembled from your holdings and watchlists. These are the symbols that get daily action signals and size recommendations.",
   "forecast-covered":
-    "Tracked symbols with enough price history (typically ~2 years) to run the multi-horizon forecasting models (CNN-LSTM, ARIMA, Prophet). Symbols without enough history still get technical/fundamental analysis, but no price projection.",
+    "Tracked symbols with enough price history (typically ~2 years) to run the multi-horizon forecasting models (ARIMA, Monte Carlo, Holt-Winters, Prophet). Symbols without enough history still get technical/fundamental analysis, but no price projection.",
   "data coverage":
     "The operational status of a symbol: Full (quotes and fundamentals), Quotes Only, Equity Only, or Uncovered. A symbol missing fundamentals falls back to technical-only evaluation.",
   "explain this ticker":

@@ -201,7 +201,7 @@ def test_forecast_has_no_attention_key(monkeypatch):
 
 def test_model_comparison_reports_unavailable_not_fabricated():
     """SF-GARCH-LSTM/Bond-BERT are undeployed ridge-regression stand-ins
-    (ml/models/sf_garch_lstm.py, ml/models/bond_bert.py) with no registry
+    (legacy/ml/models/sf_garch_lstm.py, ml/models/bond_bert.py) with no registry
     entry or production caller -- there is no real backtested return history
     to compare, so the endpoint must report empty/synthetic rather than the
     previous hardcoded fixed curve."""

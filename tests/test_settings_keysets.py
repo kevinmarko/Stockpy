@@ -337,7 +337,10 @@ class TestExistingEditorsAreNotBootstrap:
             # 84 -> 85: HMM_CREDIT_SPREAD_SERIES ("Regime Model", 2026-11-23).
             # 85 -> 86: RISK_GATE_MAX_UNPRICED_EQUITY_FRACTION ("Risk Gate",
             # unpriced paper marks written down to $0, 2026-11-30).
-            "_TUNABLE_INDEX": 86,
+            # 86 -> 82 (2026-12, CNN-LSTM archive): the 4 CNN-LSTM "Forecasting"
+            # keys (3 CNN_LSTM_* subprocess-isolation keys and
+            # FORECAST_CNN_LSTM_WALKFORWARD_SCALING) retired with the forecaster.
+            "_TUNABLE_INDEX": 82,
             # 33 -> 31 (2026-09 vendor removal): REDDIT_BACKFILL_MAX_PAGES and
             # FINNHUB_RATE_LIMIT_PER_MIN retired with Reddit/Finnhub.
             "_SENTIMENT_INDEX": 31,
@@ -360,7 +363,8 @@ class TestExistingEditorsAreNotBootstrap:
         # 155 -> 156: HMM_CALIBRATION_TRANSITION_FLOOR (Regime Model).
         # 156 -> 157: HMM_CREDIT_SPREAD_SERIES (Regime Model).
         # 157 -> 158: RISK_GATE_MAX_UNPRICED_EQUITY_FRACTION (Risk Gate, 2026-11-30).
-        assert len(ALL_EDITOR_KEYS) == 158
+        # 158 -> 154 (2026-12, CNN-LSTM archive): the 4 CNN-LSTM tunables above.
+        assert len(ALL_EDITOR_KEYS) == 154
 
     def test_no_editor_exposes_a_bootstrap_key(self):
         offenders = {

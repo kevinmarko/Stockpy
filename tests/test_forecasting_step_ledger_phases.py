@@ -29,7 +29,6 @@ def _fast_and_on(monkeypatch):
     from settings import settings as _settings
 
     monkeypatch.setattr(forecasting_engine, "PROPHET_AVAILABLE", False)
-    monkeypatch.setattr(forecasting_engine, "TENSORFLOW_AVAILABLE", False)
     monkeypatch.setattr(_settings, "FORECAST_SKILL_WEIGHTING_ENABLED", True)
     monkeypatch.setattr(_settings, "FORECAST_SKILL_WINDOW_DAYS", 365)
     monkeypatch.setattr(_settings, "FORECAST_SKILL_MIN_OBS", 3)

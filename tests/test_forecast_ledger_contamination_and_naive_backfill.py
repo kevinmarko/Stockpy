@@ -223,7 +223,6 @@ class TestCategoryD:
 @pytest.fixture
 def _deterministic_engine(monkeypatch):
     monkeypatch.setattr(forecasting_engine, "PROPHET_AVAILABLE", False)
-    monkeypatch.setattr(forecasting_engine, "TENSORFLOW_AVAILABLE", False)
     monkeypatch.setattr(settings, "FORECAST_MC_RANDOM_SEED", 42)
     monkeypatch.setattr(settings, "FORECAST_SKILL_WEIGHTING_ENABLED", False)
     monkeypatch.setattr(settings, "FORECAST_TRACKER_DUE_DATE_LOOKUP_ENABLED", False)

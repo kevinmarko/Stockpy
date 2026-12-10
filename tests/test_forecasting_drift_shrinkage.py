@@ -44,7 +44,6 @@ def engine():
 def _no_heavy_models(monkeypatch):
     """Prophet and CNN-LSTM are orthogonal to the drift fix and slow."""
     monkeypatch.setattr(forecasting_engine, "PROPHET_AVAILABLE", False)
-    monkeypatch.setattr(forecasting_engine, "TENSORFLOW_AVAILABLE", False)
 
 
 # ============================================================================
