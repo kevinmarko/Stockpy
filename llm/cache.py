@@ -33,6 +33,7 @@ import logging
 import math
 import os
 import tempfile
+import threading
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -40,6 +41,11 @@ from typing import Any, Dict, List, Optional
 from settings import settings
 
 logger = logging.getLogger(__name__)
+
+# cache_get/cache_put read-modify-write one JSON file; alert commentary now calls
+# them from several threads at once, so serialise them (the write stays an atomic
+# temp-file + replace).
+_CACHE_LOCK = threading.Lock()
 
 
 def _utc_today_iso() -> str:
@@ -134,7 +140,8 @@ def _write_all(data: Dict[str, Any]) -> None:
 
 def cache_get(key: str) -> Optional[Dict[str, Any]]:
     """Return the cached payload dict for ``key`` or ``None`` on miss."""
-    data = _read_all()
+    with _CACHE_LOCK:
+        data = _read_all()
     entry = data.get(key)
     if not isinstance(entry, dict):
         return None
@@ -146,13 +153,14 @@ def cache_get(key: str) -> Optional[Dict[str, Any]]:
 
 def cache_put(key: str, payload: Dict[str, Any], *, meta: Optional[Dict[str, Any]] = None) -> None:
     """Store ``payload`` under ``key`` with optional ``meta`` (provider, etc.)."""
-    data = _read_all()
-    data[key] = {
-        "payload": payload,
-        "meta": meta or {},
-        "stored_at": datetime.now(timezone.utc).isoformat(),
-    }
-    _write_all(data)
+    with _CACHE_LOCK:
+        data = _read_all()
+        data[key] = {
+            "payload": payload,
+            "meta": meta or {},
+            "stored_at": datetime.now(timezone.utc).isoformat(),
+        }
+        _write_all(data)
 
 
 def cache_clear() -> None:

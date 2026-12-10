@@ -106,6 +106,13 @@ _SHUTDOWN_API_JOIN_SECONDS = 5.0
 # instant shutdown begins.
 _SHUTDOWN_REFRESHER_JOIN_SECONDS = 2.0
 
+# Ceiling for the queued-watch-alert flush (drawn from the same shared deadline,
+# after daemon.shutdown() so alerts submitted by the last in-flight cycle are
+# included): the unsent ones go out as template text; whatever cannot be sent
+# in time is counted in a WARNING. Capped so the terminal discovery write is
+# never starved of budget.
+_SHUTDOWN_ALERT_FLUSH_SECONDS = 5.0
+
 # How long, after daemon.start() returns, run_forever waits for the API
 # server(s) to report `started`. The servers are started BEFORE
 # daemon.start(), so they also get the whole warm-engine build to bind.
@@ -400,6 +407,14 @@ def run_forever(interval_seconds: int, *, dry_run: bool = False, strict: bool = 
                 logger.info("Orchestrator daemon shut down cleanly.")
         except Exception as exc:  # noqa: BLE001
             logger.error("Error shutting down orchestrator daemon: %s", exc)
+        # Queued watch alerts (background dispatcher): send them as template
+        # text inside what is LEFT of the shutdown budget -- never on top of it.
+        try:
+            from watch_engine import flush_watch_alerts  # noqa: PLC0415
+
+            flush_watch_alerts(min(_SHUTDOWN_ALERT_FLUSH_SECONDS, _remaining()))
+        except Exception as exc:  # noqa: BLE001
+            logger.error("Error flushing queued watch alerts: %s", exc)
         # Terminal discovery-file write -- LAST, after daemon.shutdown() has
         # returned, so state="stopped" is never contradicted by a still-live
         # daemon. _write_daemon_file already swallows its own exceptions

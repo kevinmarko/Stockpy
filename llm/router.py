@@ -39,23 +39,31 @@ logger = logging.getLogger(__name__)
 _OPENAI_DEFAULT_MODEL = "gpt-4o"
 
 
-def _construct_provider(choice: str, timeout_seconds: float) -> Optional[LLMProvider]:
+def _construct_provider(
+    choice: str, timeout_seconds: float, *, claude_model: Optional[str] = None
+) -> Optional[LLMProvider]:
     """Construct the named provider (``"claude"`` | ``"gemini"``), or ``None``.
 
     Shared dispatch used by both :func:`get_rationale_provider` and
     :func:`get_alert_provider` so either provider can serve either job.
     Soft-fails to ``None`` on a missing key or a construction error
     (CONSTRAINT #6) — never raises.
+
+    ``claude_model`` overrides ``ClaudeProvider``'s default model for the
+    Claude branch only (Gemini ignores it); ``None`` keeps the default.
     """
     if choice == "claude":
         if not settings.ANTHROPIC_API_KEY:
             logger.info("Provider 'claude' selected but ANTHROPIC_API_KEY is unset.")
             return None
         try:
-            return ClaudeProvider(
-                api_key=settings.ANTHROPIC_API_KEY,
-                timeout_seconds=timeout_seconds,
-            )
+            kwargs: dict = {
+                "api_key": settings.ANTHROPIC_API_KEY,
+                "timeout_seconds": timeout_seconds,
+            }
+            if claude_model:
+                kwargs["model"] = claude_model
+            return ClaudeProvider(**kwargs)
         except Exception as exc:
             logger.warning("Failed to construct ClaudeProvider: %s", exc)
             return None
@@ -93,14 +101,20 @@ def get_alert_provider() -> Optional[LLMProvider]:
     """Return the configured alert provider, or ``None`` to skip LLM.
 
     Reads ``LLM_COMMENTARY_ALERT_PROVIDER`` — either ``"claude"`` or
-    ``"gemini"`` is valid here.
+    ``"gemini"`` is valid here.  Only this job passes
+    ``LLM_COMMENTARY_ALERT_CLAUDE_MODEL`` (a cheaper Haiku-tier model); the
+    rationale provider keeps the provider default.
     """
     if not settings.LLM_COMMENTARY_ENABLED:
         return None
     choice = (settings.LLM_COMMENTARY_ALERT_PROVIDER or "").lower()
     if choice in ("", "none"):
         return None
-    return _construct_provider(choice, float(settings.LLM_COMMENTARY_TIMEOUT_SECONDS))
+    return _construct_provider(
+        choice,
+        float(settings.LLM_COMMENTARY_TIMEOUT_SECONDS),
+        claude_model=(getattr(settings, "LLM_COMMENTARY_ALERT_CLAUDE_MODEL", "") or None),
+    )
 
 
 def get_research_provider() -> Optional[LLMProvider]:

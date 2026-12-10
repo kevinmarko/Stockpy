@@ -1,0 +1,465 @@
+"""Background watch-alert dispatch: cheaper alert model, cache key, off-cycle send.
+
+Covers ``.claude/alert_commentary_offcycle_implementation_plan.md``:
+
+* the alert provider (only) gets ``LLM_COMMENTARY_ALERT_CLAUDE_MODEL``;
+* the alert-commentary cache key describes the alert (detail + template + model);
+* ``run_watch_engine`` queues alerts instead of waiting on the LLM, the
+  dispatcher keeps the original order, bounds concurrency and the batch wait,
+  falls back to the template, and flushes at shutdown inside its timeout.
+
+No network: ``alerting.notify`` and the commentary generator are faked, and the
+root conftest stops the dispatcher thread after every test.
+"""
+
+from __future__ import annotations
+
+import threading
+import time
+from typing import Any, Dict, List, Optional, Tuple
+
+import pytest
+
+import settings as settings_mod
+import watch_engine
+from llm import commentary as commentary_mod
+from llm import router as router_mod
+from llm.cache import make_cache_key
+from llm.schemas import AlertCommentary
+from pipeline import agentic_queue
+from watch_engine import WatchAlert
+
+S = settings_mod.settings
+
+
+def _alert(i: int, detail: Optional[str] = None) -> WatchAlert:
+    return WatchAlert(
+        symbol=f"SYM{i}",
+        rule_type="action_change",
+        priority="default",
+        title=f"Alert {i}",
+        message=f"template {i}",
+        trigger_detail=detail or f"detail {i}",
+    )
+
+
+@pytest.fixture
+def pushes(monkeypatch) -> List[Tuple[str, str, str]]:
+    captured: List[Tuple[str, str, str]] = []
+    lock = threading.Lock()
+
+    def _notify(title, message, priority="default"):
+        with lock:
+            captured.append((title, message, priority))
+
+    import alerting
+
+    monkeypatch.setattr(alerting, "notify", _notify)
+    return captured
+
+
+@pytest.fixture
+def commentary_on(monkeypatch):
+    monkeypatch.setattr(S, "LLM_COMMENTARY_ENABLED", True)
+    monkeypatch.setattr(S, "LLM_COMMENTARY_ALERT_PROVIDER", "claude")
+    monkeypatch.setattr(S, "ANTHROPIC_API_KEY", "test-key", raising=False)
+    monkeypatch.setattr(S, "LLM_COMMENTARY_ALERT_BACKGROUND", True)
+
+
+def _fake_generator(monkeypatch, fn):
+    monkeypatch.setattr(commentary_mod, "generate_alert_commentary", fn)
+
+
+def _body(alert_skeleton) -> AlertCommentary:
+    return AlertCommentary(body=f"LLM about {alert_skeleton['symbol']}", urgency_hint="normal")
+
+
+def _drain():
+    assert watch_engine.drain_watch_alerts(10.0), "dispatcher did not drain"
+
+
+class TestOffTheCycle:
+    def test_run_watch_engine_returns_before_the_slow_llm(self, monkeypatch, pushes, commentary_on):
+        release = threading.Event()
+
+        def slow(alert_skeleton, context=None):
+            release.wait(5.0)
+            return _body(alert_skeleton)
+
+        _fake_generator(monkeypatch, slow)
+        alerts = [_alert(i) for i in range(3)]
+        monkeypatch.setattr(watch_engine, "load_watch_rules", lambda f: [])
+        monkeypatch.setattr(watch_engine, "load_watch_state", lambda p: None)
+        monkeypatch.setattr(watch_engine, "evaluate_watch_rules", lambda r, recs, st: (alerts, None))
+        monkeypatch.setattr(watch_engine, "save_watch_state", lambda st, p: None)
+
+        t0 = time.monotonic()
+        out = agentic_queue.run_watch_engine(
+            [], rules_file=None, state_path=None, dashboard_url=None, owner_token=None
+        )
+        elapsed = time.monotonic() - t0
+        assert out == alerts
+        assert elapsed < 2.0
+        assert pushes == []  # nothing sent while the LLM is still working
+        release.set()
+        _drain()
+        assert [p[0] for p in pushes] == ["Alert 0", "Alert 1", "Alert 2"]
+        assert all("LLM about" in p[1] for p in pushes)
+
+    def test_order_is_kept_when_the_first_commentary_finishes_last(self, monkeypatch, pushes, commentary_on):
+        def varying(alert_skeleton, context=None):
+            time.sleep(0.3 if alert_skeleton["symbol"] == "SYM0" else 0.0)
+            return _body(alert_skeleton)
+
+        _fake_generator(monkeypatch, varying)
+        watch_engine.submit_watch_alerts([_alert(i) for i in range(4)], dashboard_url=None)
+        _drain()
+        assert [p[0] for p in pushes] == [f"Alert {i}" for i in range(4)]
+
+    def test_dashboard_link_is_appended_after_commentary(self, monkeypatch, pushes, commentary_on):
+        _fake_generator(monkeypatch, lambda alert_skeleton, context=None: _body(alert_skeleton))
+        watch_engine.submit_watch_alerts([_alert(0)], dashboard_url="http://dash")
+        _drain()
+        msg = pushes[0][1]
+        assert msg.index("template 0") < msg.index("LLM about SYM0") < msg.index("http://dash")
+
+
+class TestFallbacks:
+    def test_slow_provider_past_the_deadline_sends_the_template(self, monkeypatch, pushes, commentary_on, caplog):
+        release = threading.Event()
+
+        def stuck(alert_skeleton, context=None):
+            release.wait(5.0)
+            return _body(alert_skeleton)
+
+        _fake_generator(monkeypatch, stuck)
+        monkeypatch.setattr(S, "LLM_COMMENTARY_ALERT_BATCH_DEADLINE_SECONDS", 0.2)
+        with caplog.at_level("INFO", logger="watch_engine"):
+            watch_engine.submit_watch_alerts([_alert(0), _alert(1)], dashboard_url=None)
+            _drain()
+        release.set()
+        assert [p[1] for p in pushes] == ["template 0", "template 1"]
+        assert any("2 deadline" in r.getMessage() for r in caplog.records)
+
+    @pytest.mark.parametrize("mode", ["raise", "none"])
+    def test_failed_call_sends_the_template(self, monkeypatch, pushes, commentary_on, caplog, mode):
+        def bad(alert_skeleton, context=None):
+            if mode == "raise":
+                raise RuntimeError("boom")
+            return None
+
+        _fake_generator(monkeypatch, bad)
+        with caplog.at_level("INFO", logger="watch_engine"):
+            watch_engine.submit_watch_alerts([_alert(0)], dashboard_url=None)
+            _drain()
+        assert [p[1] for p in pushes] == ["template 0"]
+        assert any("1 failed" in r.getMessage() for r in caplog.records)
+
+    def test_summary_line_counts_commentary(self, monkeypatch, pushes, commentary_on, caplog):
+        _fake_generator(monkeypatch, lambda alert_skeleton, context=None: _body(alert_skeleton))
+        with caplog.at_level("INFO", logger="watch_engine"):
+            watch_engine.submit_watch_alerts([_alert(0), _alert(1)], dashboard_url=None)
+            _drain()
+        assert any(
+            "Watch alerts sent: 2 (2 with commentary, 0 template-only: 0 deadline, 0 failed)" in r.getMessage()
+            for r in caplog.records
+        )
+
+
+class TestConcurrencyBound:
+    def test_never_more_than_the_setting_in_flight(self, monkeypatch, pushes, commentary_on):
+        monkeypatch.setattr(S, "LLM_COMMENTARY_ALERT_MAX_CONCURRENCY", 2)
+        lock = threading.Lock()
+        state: Dict[str, int] = {"now": 0, "peak": 0}
+
+        def counted(alert_skeleton, context=None):
+            with lock:
+                state["now"] += 1
+                state["peak"] = max(state["peak"], state["now"])
+            time.sleep(0.05)
+            with lock:
+                state["now"] -= 1
+            return _body(alert_skeleton)
+
+        _fake_generator(monkeypatch, counted)
+        watch_engine.submit_watch_alerts([_alert(i) for i in range(8)], dashboard_url=None)
+        _drain()
+        assert len(pushes) == 8
+        assert state["peak"] == 2
+
+
+class TestShutdownFlush:
+    def test_flush_sends_queued_alerts_as_templates_within_the_timeout(self, monkeypatch, pushes, commentary_on):
+        release = threading.Event()
+
+        def stuck(alert_skeleton, context=None):
+            release.wait(5.0)
+            return _body(alert_skeleton)
+
+        _fake_generator(monkeypatch, stuck)
+        watch_engine.submit_watch_alerts([_alert(i) for i in range(3)], dashboard_url=None)
+        t0 = time.monotonic()
+        left = watch_engine.flush_watch_alerts(3.0)
+        elapsed = time.monotonic() - t0
+        release.set()
+        assert left == 0
+        assert elapsed < 3.0
+        assert [p[1] for p in pushes] == ["template 0", "template 1", "template 2"]
+
+    def test_flush_reports_what_it_could_not_send_and_respects_its_timeout(self, monkeypatch, commentary_on, caplog):
+        gate = threading.Event()
+
+        def slow_notify(title, message, priority="default"):
+            gate.wait(3.0)
+
+        import alerting
+
+        monkeypatch.setattr(alerting, "notify", slow_notify)
+        _fake_generator(monkeypatch, lambda alert_skeleton, context=None: None)
+        watch_engine.submit_watch_alerts([_alert(0), _alert(1)], dashboard_url=None)
+        t0 = time.monotonic()
+        with caplog.at_level("WARNING", logger="watch_engine"):
+            left = watch_engine.flush_watch_alerts(0.3)
+        elapsed = time.monotonic() - t0
+        gate.set()
+        assert left >= 1
+        assert elapsed < 1.5
+        assert any("not sent" in r.getMessage() for r in caplog.records)
+
+    def test_flush_with_no_dispatcher_is_a_noop(self):
+        assert watch_engine.flush_watch_alerts(0.1) == 0
+
+
+class TestSwitchesAndGates:
+    def test_background_switch_off_is_synchronous(self, monkeypatch, pushes, commentary_on):
+        monkeypatch.setattr(S, "LLM_COMMENTARY_ALERT_BACKGROUND", False)
+        assert watch_engine.background_alerts_active() is False
+        _fake_generator(monkeypatch, lambda alert_skeleton, context=None: _body(alert_skeleton))
+        alerts = [_alert(0)]
+        monkeypatch.setattr(watch_engine, "load_watch_rules", lambda f: [])
+        monkeypatch.setattr(watch_engine, "load_watch_state", lambda p: None)
+        monkeypatch.setattr(watch_engine, "evaluate_watch_rules", lambda r, recs, st: (alerts, None))
+        monkeypatch.setattr(watch_engine, "save_watch_state", lambda st, p: None)
+        agentic_queue.run_watch_engine([], rules_file=None, state_path=None, dashboard_url=None)
+        assert len(pushes) == 1  # sent before run_watch_engine returned
+        assert watch_engine._DISPATCHER is None
+
+    def test_no_llm_configured_runs_synchronously_and_starts_no_thread(self, monkeypatch, pushes):
+        monkeypatch.setattr(S, "LLM_COMMENTARY_ENABLED", False)
+        assert watch_engine.background_alerts_active() is False
+        alerts = [_alert(0), _alert(1)]
+        monkeypatch.setattr(watch_engine, "load_watch_rules", lambda f: [])
+        monkeypatch.setattr(watch_engine, "load_watch_state", lambda p: None)
+        monkeypatch.setattr(watch_engine, "evaluate_watch_rules", lambda r, recs, st: (alerts, None))
+        monkeypatch.setattr(watch_engine, "save_watch_state", lambda st, p: None)
+        before = {t.name for t in threading.enumerate()}
+        agentic_queue.run_watch_engine([], rules_file=None, state_path=None, dashboard_url=None)
+        assert [p[1] for p in pushes] == ["template 0", "template 1"]
+        assert watch_engine._DISPATCHER is None
+        assert "WatchAlertDispatcher" not in {t.name for t in threading.enumerate()} - before
+
+    def test_missing_key_means_not_configured(self, monkeypatch):
+        monkeypatch.setattr(S, "LLM_COMMENTARY_ENABLED", True)
+        monkeypatch.setattr(S, "LLM_COMMENTARY_ALERT_PROVIDER", "claude")
+        monkeypatch.setattr(S, "ANTHROPIC_API_KEY", None, raising=False)
+        assert watch_engine.alert_commentary_configured() is False
+
+    def test_synchronous_dispatch_still_appends_commentary(self, monkeypatch, pushes, commentary_on):
+        _fake_generator(monkeypatch, lambda alert_skeleton, context=None: _body(alert_skeleton))
+        watch_engine.dispatch_watch_alerts([_alert(0)], dashboard_url=None)
+        assert "LLM about SYM0" in pushes[0][1]
+
+
+class TestModelRouting:
+    def _capture_claude(self, monkeypatch) -> List[Dict[str, Any]]:
+        calls: List[Dict[str, Any]] = []
+
+        class _Fake:
+            name = "claude"
+
+            def __init__(self, **kw):
+                calls.append(kw)
+
+        monkeypatch.setattr(router_mod, "ClaudeProvider", _Fake)
+        monkeypatch.setattr(S, "LLM_COMMENTARY_ENABLED", True)
+        monkeypatch.setattr(S, "ANTHROPIC_API_KEY", "test-key", raising=False)
+        monkeypatch.setattr(S, "LLM_COMMENTARY_ALERT_PROVIDER", "claude")
+        monkeypatch.setattr(S, "LLM_COMMENTARY_RATIONALE_PROVIDER", "claude")
+        monkeypatch.setattr(S, "LLM_COMMENTARY_ALERT_CLAUDE_MODEL", "alert-model-x")
+        return calls
+
+    def test_alert_provider_gets_the_alert_model(self, monkeypatch):
+        calls = self._capture_claude(monkeypatch)
+        assert router_mod.get_alert_provider() is not None
+        assert calls[-1]["model"] == "alert-model-x"
+
+    def test_rationale_provider_gets_no_model_override(self, monkeypatch):
+        calls = self._capture_claude(monkeypatch)
+        assert router_mod.get_rationale_provider() is not None
+        assert "model" not in calls[-1]
+
+
+class TestCacheKey:
+    @pytest.fixture
+    def counted(self, monkeypatch, tmp_path):
+        monkeypatch.setattr(S, "LLM_COMMENTARY_ENABLED", True)
+        monkeypatch.setattr(S, "LLM_COMMENTARY_ALERT_PROVIDER", "claude")
+        monkeypatch.setattr(S, "LLM_COMMENTARY_CACHE_PATH", str(tmp_path / "cache.json"))
+        keys: List[str] = []
+        calls = {"n": 0}
+
+        class _Provider:
+            name = "claude"
+
+            def call_structured(self, system, user, schema_model):
+                calls["n"] += 1
+                return AlertCommentary(body=f"text {calls['n']}", urgency_hint="normal")
+
+        monkeypatch.setattr(commentary_mod, "get_alert_provider", lambda: _Provider())
+        real = commentary_mod.make_cache_key
+
+        def spy(**kw):
+            k = real(**kw)
+            keys.append(k)
+            return k
+
+        monkeypatch.setattr(commentary_mod, "make_cache_key", spy)
+        return keys, calls
+
+    @staticmethod
+    def _skeleton(detail: str) -> Dict[str, Any]:
+        return {
+            "symbol": "OKTA",
+            "rule_type": "action_change",
+            "priority": "default",
+            "trigger_detail": detail,
+            "template": f"OKTA {detail}",
+        }
+
+    def test_different_detail_gets_a_different_key_and_its_own_text(self, counted):
+        keys, calls = counted
+        a = commentary_mod.generate_alert_commentary(self._skeleton("BUY -> HOLD"))
+        b = commentary_mod.generate_alert_commentary(self._skeleton("HOLD -> BUY"))
+        assert keys[0] != keys[1]
+        assert calls["n"] == 2
+        assert a is not None and b is not None and a.body != b.body
+
+    def test_same_alert_twice_hits_the_cache(self, counted):
+        keys, calls = counted
+        a = commentary_mod.generate_alert_commentary(self._skeleton("BUY -> HOLD"))
+        b = commentary_mod.generate_alert_commentary(self._skeleton("BUY -> HOLD"))
+        assert keys[0] == keys[1]
+        assert calls["n"] == 1
+        assert a is not None and b is not None and a.body == b.body
+
+    def test_model_change_misses_the_cache(self, counted, monkeypatch):
+        keys, _ = counted
+        monkeypatch.setattr(S, "LLM_COMMENTARY_ALERT_CLAUDE_MODEL", "model-a")
+        commentary_mod.generate_alert_commentary(self._skeleton("BUY -> HOLD"))
+        monkeypatch.setattr(S, "LLM_COMMENTARY_ALERT_CLAUDE_MODEL", "model-b")
+        commentary_mod.generate_alert_commentary(self._skeleton("BUY -> HOLD"))
+        assert keys[0] != keys[1]
+
+    def test_variantless_key_is_the_exact_pre_change_string(self):
+        # sha256("claude|X|A|2026-01-01|0|R"), the key format before the variant existed.
+        assert make_cache_key(
+            provider="claude", schema_name="X", symbol="A", score=0.0, action="R", date_iso="2026-01-01"
+        ) == "064dbfd77db4063d792a2597c2fdacb930f811a2ded0f23395808022dff851d3"
+
+    def test_priority_is_part_of_the_variant(self, counted):
+        keys, _ = counted
+        low = dict(self._skeleton("BUY -> HOLD"), priority="low")
+        high = dict(self._skeleton("BUY -> HOLD"), priority="high")
+        commentary_mod.generate_alert_commentary(low)
+        commentary_mod.generate_alert_commentary(high)
+        assert keys[0] != keys[1]
+
+    def test_concurrent_puts_lose_no_entry(self, monkeypatch, tmp_path):
+        from llm import cache as cache_mod
+
+        monkeypatch.setattr(S, "LLM_COMMENTARY_CACHE_PATH", str(tmp_path / "c.json"))
+        n = 40
+        barrier = threading.Barrier(8)
+
+        def put(k):
+            barrier.wait(5.0) if k < 8 else None
+            cache_mod.cache_put(f"k{k}", {"v": k})
+
+        threads = [threading.Thread(target=put, args=(k,)) for k in range(n)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(20.0)
+        assert all(cache_mod.cache_get(f"k{k}") == {"v": k} for k in range(n))
+
+
+class TestGlobalConcurrencyAndLifecycle:
+    def test_stragglers_of_a_deadline_batch_count_against_the_next_batch(self, monkeypatch, pushes, commentary_on):
+        monkeypatch.setattr(S, "LLM_COMMENTARY_ALERT_MAX_CONCURRENCY", 2)
+        monkeypatch.setattr(S, "LLM_COMMENTARY_ALERT_BATCH_DEADLINE_SECONDS", 0.2)
+        lock = threading.Lock()
+        state: Dict[str, int] = {"now": 0, "peak": 0}
+        release = threading.Event()
+
+        def counted(alert_skeleton, context=None):
+            with lock:
+                state["now"] += 1
+                state["peak"] = max(state["peak"], state["now"])
+            release.wait(0.6)
+            with lock:
+                state["now"] -= 1
+            return _body(alert_skeleton)
+
+        _fake_generator(monkeypatch, counted)
+        watch_engine.submit_watch_alerts([_alert(0), _alert(1)], dashboard_url=None)
+        watch_engine.submit_watch_alerts([_alert(2), _alert(3)], dashboard_url=None)
+        _drain()
+        release.set()
+        time.sleep(0.8)
+        assert state["peak"] <= 2
+        assert len(pushes) == 4
+
+    def test_commentary_phase_failure_sends_every_alert_as_template(self, monkeypatch, pushes, commentary_on):
+        def boom(self, *a, **k):
+            raise RuntimeError("cannot start threads")
+
+        monkeypatch.setattr(watch_engine._AlertDispatcher, "_fetch_all", boom)
+        watch_engine.submit_watch_alerts([_alert(0), _alert(1)], dashboard_url=None)
+        _drain()
+        assert [p[1] for p in pushes] == ["template 0", "template 1"]
+
+    def test_submit_after_flush_sends_templates_synchronously(self, monkeypatch, pushes, commentary_on):
+        _fake_generator(monkeypatch, lambda alert_skeleton, context=None: _body(alert_skeleton))
+        watch_engine.submit_watch_alerts([_alert(0)], dashboard_url=None)
+        assert watch_engine.flush_watch_alerts(3.0) == 0
+        n_before = len(pushes)
+        watch_engine.submit_watch_alerts([_alert(7)], dashboard_url=None)
+        assert len(pushes) == n_before + 1  # sent before submit returned
+        assert pushes[-1][1] == "template 7"
+
+    def test_stopped_dispatcher_starts_no_new_thread(self, monkeypatch, pushes, commentary_on):
+        d = watch_engine._AlertDispatcher()
+        d.stop()
+        d.submit([_alert(0)], None)
+        assert d._thread is None
+        assert [p[1] for p in pushes] == ["template 0"]
+
+    def test_summary_is_logged_before_drain_returns(self, monkeypatch, pushes, commentary_on, caplog):
+        _fake_generator(monkeypatch, lambda alert_skeleton, context=None: _body(alert_skeleton))
+        with caplog.at_level("INFO", logger="watch_engine"):
+            for _ in range(20):
+                caplog.clear()
+                watch_engine.submit_watch_alerts([_alert(0)], dashboard_url=None)
+                _drain()
+                assert any("Watch alerts sent: 1" in r.getMessage() for r in caplog.records)
+
+
+class TestDispatcherIsolation:
+    def test_reset_stops_the_thread_and_clears_the_global(self, monkeypatch, pushes, commentary_on):
+        _fake_generator(monkeypatch, lambda alert_skeleton, context=None: _body(alert_skeleton))
+        watch_engine.submit_watch_alerts([_alert(0)], dashboard_url=None)
+        _drain()
+        assert watch_engine._DISPATCHER is not None
+        watch_engine.reset_watch_alert_dispatcher()
+        assert watch_engine._DISPATCHER is None
+        assert "WatchAlertDispatcher" not in {t.name for t in threading.enumerate()}

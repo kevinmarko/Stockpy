@@ -366,6 +366,10 @@ ALLOWED_KEYS: tuple[str, ...] = (
     "LLM_COMMENTARY_ENABLED",            # bool master switch (default False)
     "LLM_COMMENTARY_RATIONALE_PROVIDER", # "claude" | "none"
     "LLM_COMMENTARY_ALERT_PROVIDER",     # "gemini" | "none"
+    "LLM_COMMENTARY_ALERT_CLAUDE_MODEL",  # str: Claude model for watch-alert commentary only
+    "LLM_COMMENTARY_ALERT_BACKGROUND",    # bool: send alerts with commentary off the cycle (default True)
+    "LLM_COMMENTARY_ALERT_MAX_CONCURRENCY",
+    "LLM_COMMENTARY_ALERT_BATCH_DEADLINE_SECONDS",
     # Age bound (hours) for TRANSIENT last-call verdicts in llm/status_store.py
     # (non-secret scalar; auth/ok verdicts are fingerprint-bound, not age-bound).
     "LLM_STATUS_MAX_AGE_HOURS",
