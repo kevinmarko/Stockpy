@@ -1,8 +1,11 @@
 # Yahoo RSS sentiment source has never delivered a headline (2026-12-10)
 
-**Status: open, operator decision pending.** No code change. The proposed fix is a settings change: take
-`yahoo_rss` out of `SENTIMENT_SOURCES`, the way `gdelt` was taken out on 2026-12-04
-(`gdelt_persistent_429_cycle_budget_2026_12.md`).
+**Status: fixed by configuration (2026-12-10, operator OK), live at the next daemon restart.** No code change.
+`yahoo_rss` was taken out of `SENTIMENT_SOURCES` with `shared/env_io.write_setting` (the new value is the effective
+list minus `yahoo_rss`), the way `gdelt` was taken out on 2026-12-04 (`gdelt_persistent_429_cycle_budget_2026_12.md`).
+The runtime-flags store also held a `SENTIMENT_SOURCES` override, which would have silently won over `.env`; it was
+removed with `runtime_flags_writer.delete_override`. A fresh `Settings()` re-read confirmed the intended list. The
+running daemon keeps its in-memory value until it restarts.
 
 ## Symptom
 
@@ -54,11 +57,11 @@ whatever those answers hold, none has reached the audit table.
 Also misleading: the summary counts `symbols attempted` as every due symbol (266) although the
 per-cycle pacer lets only 20 through.
 
-## Proposed fix (operator's decision)
+## Fix (applied 2026-12-10) and follow-ups
 
-1. Remove `yahoo_rss` from `SENTIMENT_SOURCES` through `shared/env_io.write_many_atomic` (or the
-   Settings screen), and clear any runtime-flags override for the key, then restart at the next deploy. No
-   signal input changes, because the source contributes nothing.
+1. Done: `yahoo_rss` removed from `SENTIMENT_SOURCES` (`.env` and the runtime-flags store), live at the next restart.
+   No signal input changes, because the source contributes nothing. After that restart, verify: no `YahooRSSSource`
+   or `Yahoo RSS returned HTTP 429` lines, and the cycle summary no longer lists `yahoo_rss`.
 2. Optional: a code follow-up to count only the symbols a paced source actually requested.
 
 Re-enabling later needs a working Yahoo headline endpoint first. Per the data-source policy, any
