@@ -382,6 +382,43 @@ def test_random_rule_seeds_are_fixed_by_rule_index_and_sleeve_id():
     assert et.RANDOM_RULES_N == 20 and et.TREND_SLEEVE_ID == "lab/l4_etf_trend/trend"
 
 
+def _random_rules_reference(close, n_rules=et.RANDOM_RULES_N, sleeve_id=et.TREND_SLEEVE_ID):
+    """The pre-br022 formula (slots recomputed per rule and day), kept as the reference."""
+    params = et.L4Params()
+    sch = et.l4_schedules(close, params)
+    _tr, vol = et.l4_inputs(close, params)
+    share = et.in_shares(sch["log"], params)
+    traded = [r for r in sch["log"] if r.get("traded")]
+    rules = {}
+    for k in range(1, n_rules + 1):
+        rng = np.random.default_rng(et.random_rule_seed(k, sleeve_id))
+        sched = {}
+        for r in traded:
+            u = rng.random(len(params.risk_etfs))
+            s = pd.Timestamp(r["signal_day"])
+            slots = et.inverse_vol_slots(pd.Series(
+                {sym: float(vol.loc[s, sym]) for sym in params.risk_etfs if sym not in r["missing"]},
+                dtype=float))
+            w = {}
+            for j, sym in enumerate(params.risk_etfs):
+                if sym not in slots:
+                    continue
+                p = share.get(sym)
+                key = sym if (p is not None and float(u[j]) < float(p)) else params.cash_etf
+                w[key] = w.get(key, 0.0) + slots[sym]
+            sched[pd.Timestamp(r["fill_day"])] = w
+        rules[f"R{k:02d}"] = sched
+    return rules
+
+
+@pytest.mark.parametrize("seed", [9, 3, 17])
+def test_br022_slots_computed_once_per_day_leave_every_rule_bit_identical(seed):
+    # Batch review 16 br022: the per-day inverse-vol slots moved out of the per-rule loop.
+    # Same seeds, same draw order: every rule's schedule must equal the old formula exactly.
+    _cal, close = _panel(800, seed=seed)
+    assert et.random_rule_schedules(close)["rules"] == _random_rules_reference(close)
+
+
 def test_random_rules_use_trends_slots_and_fill_days_and_only_draw_in_or_out():
     cal, close = _panel(800, seed=9)
     sch = et.l4_schedules(close)
