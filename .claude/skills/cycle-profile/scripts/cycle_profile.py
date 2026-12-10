@@ -534,6 +534,12 @@ def _clean_caller(caller: Any) -> str:
 FmpRow = tuple
 
 
+_FMP_QUERY_WITH_LABEL = ("SELECT ts, path, bytes, caller, elapsed_ms, label FROM requests "
+                         "WHERE ts >= ? AND ts < ? ORDER BY ts")
+_FMP_QUERY_NO_LABEL = ("SELECT ts, path, bytes, caller, elapsed_ms, NULL FROM requests "
+                       "WHERE ts >= ? AND ts < ? ORDER BY ts")
+
+
 def load_fmp_requests(ledger: Path, lo: float, hi: float) -> tuple[list[FmpRow], int, bool]:
     """Read-only fetch of ledger rows with lo <= ts < hi.
 
@@ -555,9 +561,9 @@ def load_fmp_requests(ledger: Path, lo: float, hi: float) -> tuple[list[FmpRow],
         if missing:
             raise FmpUnavailable("ledger 'requests' table lacks column(s): %s" % ", ".join(missing))
         has_label = "label" in cols
-        raw = conn.execute("SELECT ts, path, bytes, caller, elapsed_ms, %s FROM requests "
-                           "WHERE ts >= ? AND ts < ? ORDER BY ts" % ("label" if has_label else "NULL"),
-                           (lo, hi)).fetchall()
+        # Two fixed query strings (no string formatting) so the SQL text is never built at runtime.
+        query = _FMP_QUERY_WITH_LABEL if has_label else _FMP_QUERY_NO_LABEL
+        raw = conn.execute(query, (lo, hi)).fetchall()
     except sqlite3.Error as exc:
         raise FmpUnavailable("cannot read ledger %s: %s" % (ledger, exc)) from exc
     finally:
