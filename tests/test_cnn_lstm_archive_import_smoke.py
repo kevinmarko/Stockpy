@@ -211,6 +211,22 @@ def _imported_top_names(tree: ast.AST):
                 yield node.lineno, alias.name
         elif isinstance(node, ast.ImportFrom) and node.module and node.level == 0:
             yield node.lineno, node.module
+            # ``from ml.models import sf_garch_lstm`` names the module in the alias,
+            # not in ``node.module``: yield the joined name too.
+            for alias in node.names:
+                yield node.lineno, f"{node.module}.{alias.name}"
+        elif (
+            isinstance(node, ast.Call)
+            and node.args
+            and isinstance(node.args[0], ast.Constant)
+            and isinstance(node.args[0].value, str)
+            and (
+                (isinstance(node.func, ast.Attribute) and node.func.attr == "import_module")
+                or (isinstance(node.func, ast.Name) and node.func.id in {"import_module", "__import__"})
+            )
+        ):
+            # importlib.import_module("cnn_lstm_worker") / __import__("...")
+            yield node.lineno, node.args[0].value
 
 
 def test_no_active_source_imports_tensorflow_or_an_archived_module():
@@ -220,7 +236,15 @@ def test_no_active_source_imports_tensorflow_or_an_archived_module():
     of an archived module fails here, wherever it hides (function bodies too)."""
     skip_dirs = {"legacy", "node_modules", ".venv", "venv", "webapp"}
     forbidden_roots = ("tensorflow", "cnn_lstm_worker", "cnn_lstm_process_pool")
-    forbidden_exact = ("ml.models.sf_garch_lstm",)
+    # The pre-archive paths and the new legacy/ homes: active code must not wire
+    # the archived stack back in under either name.
+    forbidden_exact = (
+        "ml.models.sf_garch_lstm",
+        "legacy.cnn_lstm_worker",
+        "legacy.cnn_lstm_process_pool",
+        "legacy.ml.models.sf_garch_lstm",
+        "legacy.forecasting.cnn_lstm_forecaster",
+    )
     offenders = []
     for path in iter_repo_files("*.py", REPO_ROOT):
         rel = path.relative_to(REPO_ROOT)
@@ -234,6 +258,29 @@ def test_no_active_source_imports_tensorflow_or_an_archived_module():
             continue
         for lineno, name in _imported_top_names(tree):
             root = name.split(".")[0]
-            if root in forbidden_roots or name in forbidden_exact:
+            if root in forbidden_roots or any(
+                name == f or name.startswith(f + ".") for f in forbidden_exact
+            ):
                 offenders.append(f"{rel}:{lineno} imports {name}")
     assert not offenders, "active code imports the archived CNN-LSTM stack: " + "; ".join(offenders)
+
+
+def test_scan_sees_every_import_form_it_must_forbid():
+    """The AST scan is only as good as the names it extracts: prove a
+    from-import of the module, a legacy/ path and an import_module string all
+    surface as the full dotted name the forbidden list matches."""
+    code = textwrap.dedent(
+        """
+        from ml.models import sf_garch_lstm
+        import legacy.forecasting.cnn_lstm_forecaster
+        from legacy import cnn_lstm_worker
+        import importlib
+        def lazy():
+            importlib.import_module("cnn_lstm_process_pool")
+        """
+    )
+    names = {name for _, name in _imported_top_names(ast.parse(code))}
+    assert "ml.models.sf_garch_lstm" in names
+    assert "legacy.forecasting.cnn_lstm_forecaster" in names
+    assert "legacy.cnn_lstm_worker" in names
+    assert "cnn_lstm_process_pool" in names

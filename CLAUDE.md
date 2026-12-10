@@ -684,9 +684,9 @@ below comes from a defect found on 2026-11-22.
 ## Archived subsystems (in `legacy/`, not active)
 
 - **Forecasting extras (F4 part 1)** (2026-10): BERT-LLA, CNN-LSTM attention endpoint, ASVI feature engineering, drift shrinkage, and the dynamic `sector_configs.json` loader (`legacy/forecasting/{bert_lla.py,sector_configs.json}`). `forecasting_engine.py` now uses the frozen mapping `SECTOR_FORECAST_CONFIGS_FROZEN`.
+Don't build on these or cite them as live. `legacy/README.md` lists every moved file.
 
 - **CNN-LSTM forecaster** (2026-12): `legacy/forecasting/cnn_lstm_forecaster.py` (the pipeline moved out of `forecasting_engine.py`), `legacy/cnn_lstm_worker.py`, `legacy/cnn_lstm_process_pool.py`, `legacy/ml/models/sf_garch_lstm.py`, the TensorFlow import guards, and the five `CNN_LSTM_*` / `FORECAST_CNN_LSTM_WALKFORWARD_SCALING` settings. Its historical `cnn_lstm` rows stay in the forecast ledger (still scored and read; `forecast_tracker.RETIRED_MODEL_NAMES` keeps it out of the gate), and the forecasting phase log line still prints `cnn_lstm=0.00s`. Don't build on it or cite it as live; `legacy/README.md` ("CNN-LSTM forecaster archive") says how to restore it.
-Don't build on these or cite them as live. `legacy/README.md` lists every moved file.
 
 - **`main.py` and its advisory path** (step 5.5): `legacy/main.py`, `legacy/pipeline/steps.py`,
   `legacy/reporting/{html_publisher,state_snapshot}.py`, `legacy/engine/{trade_signals,advisory_agent}.py`,

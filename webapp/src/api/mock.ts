@@ -5636,7 +5636,8 @@ function mockForecast(ticker: string, horizon = 30): ForecastSkill {
   const rng = seeded(
     [...sym].reduce((a, c) => a + c.charCodeAt(0), 0) + horizon,
   );
-  // The four forecast-ledger models that are always potentially active.
+  // The four forecast-ledger models with scored history (cnn_lstm is retired
+  // since 2026-12 but its historical rows are still read).
   const models = ["arima", "monte_carlo", "holt_winters", "cnn_lstm"];
   const curve = models.flatMap((m) =>
     [-0.3, -0.1, 0.1, 0.3].map((center) => ({

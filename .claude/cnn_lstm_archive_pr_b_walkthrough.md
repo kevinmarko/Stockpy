@@ -14,6 +14,8 @@ Moves the CNN-LSTM forecaster to `legacy/` and removes the code and settings PR 
 ## Leftover keys (`.env`, runtime flags)
 - `Settings` has `extra="ignore"`: a leftover line in `.env`, a shell export or an init kwarg is ignored.
 - `runtime_flags.apply_overrides` skips a stored key that is not a field (`skipped_unknown`, one WARNING per apply); the daemon refresh counts it as present, so nothing reverts or crashes; `runtime_flags_writer.delete_override` still removes such an entry.
+- The WARNING ("runtime_flags: ignoring unknown key(s)") fires once per process that imports `settings` and again in the daemon only when the store file changes, not on every wake. The live store held none of the five keys on 2026-12-10. To clear one, `runtime_flags_writer.delete_override(<key>)`.
+- The generated settings artifacts (`docs/settings_field_census.*`, `docs/settings_liveness.json`) still list the five keys until the nightly `scripts/regenerate_settings_artifacts.py` run on main refreshes them; PRs deliberately do not regenerate them.
 - `shared/env_io`: `read_settings()` shows a key in neither list verbatim (so the operator can see it); `write_setting` refuses it (`DisallowedKeyError`). `preflight_check.py` validates named keys only; no reader checks `.env` against a known list. `api/pilots_api.py` editors read `Settings.model_fields`, so the keys simply disappear from the UI.
 - Test: `tests/test_settings.py::TestCnnLstmSettingsRemovedAreHarmless` (5 keys x 6 checks).
 
