@@ -104,7 +104,12 @@ class Cycle:
         self.last_seen = start
         self.run_id: str | None = None
         self.raw_steps: list[tuple[str, float, datetime]] = []
-        self.forecasting: dict[str, Any] = {}
+        # Every "Forecasting phases" line in the cycle, in log order. A cycle can log more
+        # than one: an on-demand forecast during a later step (e.g. a 1-symbol forecast in
+        # `execution`) logs its own line. See _pick_forecasting for which one counts.
+        self.fc_lines: list[dict[str, Any]] = []
+        # How many forecasting lines had been seen when step 'forecasting' finished.
+        self.fc_lines_at_step_end: int | None = None
         self.strategy: dict[str, Any] = {}
         self.ledger: dict[str, Any] = {}
         self.memory: dict[str, Any] = {}
@@ -117,7 +122,40 @@ class Cycle:
         self.lines = 0
         self.errors = 0
         self.tracebacks = 0
-        self.symbols_hint: int | None = None
+
+    @property
+    def forecasting(self) -> dict[str, Any]:
+        return _pick_forecasting(self)[0]
+
+    @property
+    def symbols_hint(self) -> int | None:
+        """Symbol count for the per-symbol flood flag: the chosen forecasting line's,
+        else the strategy line's "N symbols scored", else the ledger prefetch count."""
+        fc = self.forecasting
+        if fc:
+            return fc["symbols"]
+        if self.strategy.get("symbols") is not None:
+            return self.strategy["symbols"]
+        return self.ledger.get("prefetch_symbols")
+
+
+def _pick_forecasting(c: Cycle) -> tuple[dict[str, Any], str | None]:
+    """Pick the forecasting line that belongs to the `forecasting` step.
+
+    1. "forecasting_step": the last line logged before `Pipeline step 'forecasting'
+       finished` (ForecastingStep logs its summary just before the runner logs the
+       step's end, so this is that step's own line).
+    2. "most_symbols": with no such step line (a truncated cycle, a renamed step), the
+       line with the most symbols, earliest on a tie. The step forecasts the whole
+       universe; later on-demand forecasts cover a handful of symbols.
+    Never "the last line": that was the 2026-12-11 bug, where a 1-symbol forecast during
+    `execution` replaced the 274-symbol step line.
+    """
+    if c.fc_lines_at_step_end:
+        return c.fc_lines[c.fc_lines_at_step_end - 1], "forecasting_step"
+    if c.fc_lines:
+        return max(c.fc_lines, key=lambda f: f["symbols"]), "most_symbols"  # max keeps the first
+    return {}, None
 
 
 def _mem_dict(m: re.Match[str]) -> dict[str, Any]:
@@ -209,6 +247,8 @@ def parse_cycles(lines: Iterable[str]) -> tuple[list[Cycle], int, int]:
             if not cur.raw_steps and cur.start_inferred:
                 cur.start = _shift(when, secs)
             cur.raw_steps.append((step.group(1), secs, when))
+            if step.group(1) == "forecasting" and cur.fc_lines_at_step_end is None:
+                cur.fc_lines_at_step_end = len(cur.fc_lines)
         cur.last_seen = when
         _count(cur, level, logger, msg)
         _extract(cur, level, logger, msg)
@@ -234,11 +274,11 @@ def _count(c: Cycle, level: str, logger: str, msg: str) -> None:
 def _extract(c: Cycle, level: str, logger: str, msg: str) -> None:
     m = FC_HEAD_RE.search(msg)
     if m:
-        c.forecasting = {"symbols": int(m.group(1)), "workers": int(m.group(2)),
-                         "step_wall_s": float(m.group(3))}
+        fc: dict[str, Any] = {"symbols": int(m.group(1)), "workers": int(m.group(2)),
+                              "step_wall_s": float(m.group(3))}
         for k, v in KV_S_RE.findall(msg.split(":", 1)[-1]):
-            c.forecasting[k + "_s"] = float(v)
-        c.symbols_hint = int(m.group(1))
+            fc[k + "_s"] = float(v)
+        c.fc_lines.append(fc)
     m = STRAT_HEAD_RE.search(msg)
     if m:
         c.strategy = {"symbols": int(m.group(1)) if m.group(1) is not None else None}
@@ -252,15 +292,11 @@ def _extract(c: Cycle, level: str, logger: str, msg: str) -> None:
             c.strategy[k + "_s"] = float(v)
         for k, v in KV_S_RE.findall(feeds):
             c.strategy["feeds." + k + "_s"] = float(v)
-        if c.symbols_hint is None and c.strategy["symbols"] is not None:
-            c.symbols_hint = c.strategy["symbols"]
     m = LEDGER_RE.search(msg)
     if m:
         c.ledger = {"prefetch_s": float(m.group(1)), "prefetch_symbols": int(m.group(2)),
                     "flush_s": float(m.group(3)), "records_written": int(m.group(4)),
                     "dropped": int(m.group(5)), "failed": int(m.group(6))}
-        if c.symbols_hint is None:
-            c.symbols_hint = int(m.group(2))
     if level in ("WARNING", "ERROR", "CRITICAL"):
         low = msg.lower()
         if "budget" in low:
@@ -320,7 +356,9 @@ def summarize(c: Cycle, symbols_override: int | None, top_floods: int) -> dict[s
         "wall_seconds": wall, "observed_seconds": observed, "complete": c.end is not None,
         "steps": rows, "top_level_sum_seconds": top_sum,
         "top_level_coverage_pct": round(100.0 * top_sum / wall, 1) if wall else None,
-        "forecasting": c.forecasting, "strategy": c.strategy, "ledger": c.ledger,
+        "forecasting": c.forecasting, "forecasting_source": _pick_forecasting(c)[1],
+        "forecasting_lines": len(c.fc_lines),
+        "strategy": c.strategy, "ledger": c.ledger,
         "budget_warnings": budget, "budget_warning_count": sum(c.budget.values()),
         "timeout_lines": c.timeouts, "memory": c.memory, "symbol_count": symbols,
         "floods": floods[:top_floods],
@@ -437,6 +475,11 @@ def render_cycle(s: dict[str, Any]) -> list[str]:
                          if k.endswith("_s") and k != "step_wall_s")
         out.append("forecasting: %d symbols, %d workers, step wall=%.2fs | summed over workers: %s"
                    % (fc["symbols"], fc["workers"], fc["step_wall_s"], extra))
+        n_fc = s.get("forecasting_lines", 1)
+        if n_fc > 1:
+            why = ("the line logged before step 'forecasting' finished"
+                   if s.get("forecasting_source") == "forecasting_step" else "the line with the most symbols")
+            out.append("  (%d forecasting lines in this cycle; using %s)" % (n_fc, why))
     st = s.get("strategy") or {}
     if st:
         main = " ".join(f"{k[:-2]}={v:.2f}s" for k, v in st.items()
