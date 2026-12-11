@@ -13,7 +13,8 @@ description: >-
   metric), CONSTRAINT #6 (fail closed), the deployability gate, and this
   repo's single-source-of-truth rules — use it BEFORE claiming something is
   done, not after, and especially when you're the one who wrote the code
-  you're now describing as tested and correct.
+  you're now describing as tested and correct. To check where a Pilot
+  stands on the gate today, also load stockpy-gate-audit.
 ---
 
 # Stockpy Quant Integrity
@@ -71,7 +72,8 @@ prevent.
    almost certainly does. Find it and call it before writing new math.)
 4. If this change could affect what an Autopilot actually trades — has the
    underlying strategy cleared the deployability gate, or does my own
-   response say plainly that it hasn't?
+   response say plainly that it hasn't? (Use the `stockpy-gate-audit` skill
+   to find out; see "The deployability gate" below.)
 5. Am I the only one who has looked at this, and does that matter here?
 
 If the honest answer to any of these is "I'm not sure" or "I didn't check,"
@@ -155,9 +157,19 @@ has a `STRATEGY_REGISTRY` entry and a `docs/VALIDATION_STRATEGY_FIX_LOG.md`
 entry at all. A strategy with no registry entry hasn't failed the gate, it
 has never been run through it, which is a different and in some ways worse
 state: nothing is stopping it from executing real trades while carrying no
-verified numbers whatsoever. If you find one of these (the five options
-pilots above are already confirmed examples), say so explicitly rather than
-treating "no registry entry" as a minor gap to mention in passing.
+verified numbers whatsoever. If you find one of these (the options pilots in
+the history above were examples before the 2026-09 archive; `news-catalyst`
+is the live example today), say so explicitly rather than treating "no
+registry entry" as a minor gap to mention in passing.
+
+**To find out where a particular Pilot or strategy stands right now, use the
+`stockpy-gate-audit` skill instead of working it out from this file.** It
+reads the live `list_pilots` and registry output, states where every number
+came from, and reports PASS / FAIL / INCOMPLETE / NEVER_GATED per strategy.
+This skill says what must be true before something is trusted; the audit
+skill says what is true today. The "Currently open" gap list below is a
+dated snapshot and can drift, so check it with the audit rather than
+repeating it.
 
 ---
 
@@ -244,6 +256,20 @@ because they aren't mentioned in whatever task you're on:
   trusting a remembered status — this list itself is exactly the kind of
   fact that will go stale the next time a strategy is added, removed, or
   archived.
+- **Live Pilot status (snapshot 2026-12-11, commit `3a4a9aa8b`; re-check with
+  `stockpy-gate-audit` before repeating any of it).** `news-catalyst` is a
+  live Pilot with holdings and `validation_strategy_id = null`: never gated,
+  which is not the same as failed. Four Pilots fail the gate yet have target
+  holdings in the latest snapshot (`trend-following`,
+  `cross-sectional-momentum`, `deep-value`, `rsi-reversal`); holdings are
+  model targets, not proof of executed trades. 8 of the 11 deployable Pilots
+  have `pbo_basis = single_trial`: their PBO is 0.0 by convention and is
+  shown as "unmeasured (single trial)" (gate unchanged since 2026-11-30), so
+  never call it a low PBO. Cached validation numbers predate the 2026-11-30
+  harness fixes (first-day-loss MaxDD, one-day FRED release lag, ML
+  label-end purging); the fix log says "re-run recommended" or "PENDING
+  re-run" and records none through 2026-12-02, so don't cite
+  `ml/registry.yaml` or the last `lgbm_ranker` summary as current.
 
 If a task touches any of these modules and doesn't mention fixing (or
 respecting the archival of) the gap, flag it in your response rather than
@@ -263,4 +289,6 @@ directly) before touching a domain for the first time:
   signals/ package, pairs
 - `docs/architecture/observability-and-apis.md` — `investyo_mcp_server.py`
   and the other API surfaces
+- `stockpy-gate-audit` skill — current deployability-gate status of a
+  Pilot or strategy, with the source of every number
 - `CLAUDE.md` — branch workflow, PR artifact rules, and its Conventions section (CONSTRAINT #4/#6, degenerate-std guard, deployability gate) this skill draws from
