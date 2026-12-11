@@ -12,10 +12,10 @@
     "This is a STATIC analysis of read SITES. It cannot see reflection, importlib-driven dispatch, or a value copied into another long-lived object by code that never names the settings field."
   ],
   "counts": {
-    "live_safe": 432,
+    "live_safe": 436,
     "no_op": 2,
-    "restart_required": 90,
-    "total": 524
+    "restart_required": 91,
+    "total": 529
   },
   "dynamic_sites": [
     {
@@ -238,7 +238,7 @@
     {
       "expr": "getattr(_s, name, None)",
       "file": "pilots/lab_scoreboard.py",
-      "line": 738,
+      "line": 757,
       "resolved_by_factory": null,
       "rules": []
     },
@@ -511,6 +511,9 @@
     "LGBM_RANKER_NATIVE_MULTIINDEX_CV_ENABLED",
     "LIVE_TRADE_APPROVAL_ENABLED",
     "LIVE_TRADE_EXECUTION_ENABLED",
+    "LLM_COMMENTARY_ALERT_BACKGROUND",
+    "LLM_COMMENTARY_ALERT_BATCH_DEADLINE_SECONDS",
+    "LLM_COMMENTARY_ALERT_CLAUDE_MODEL",
     "LLM_COMMENTARY_ALERT_PROVIDER",
     "LLM_COMMENTARY_CACHE_PATH",
     "LLM_COMMENTARY_ENABLED",
@@ -711,6 +714,7 @@
     "VALIDATION_DSR_SINGLE_TRIAL_CORRECTION_ENABLED",
     "VALIDATION_HARNESS_OOS_GATE_ENABLED",
     "VOL_TARGET",
+    "WATCH_ALERT_OUTBOX_MAX_AGE_HOURS",
     "WATCH_RULES_FILE",
     "WEEKLY_DIGEST_ENABLED",
     "WEEKLY_DIGEST_INTERVAL_HOURS",
@@ -727,15 +731,15 @@
   ],
   "poisoned_dynamic_sites": [],
   "read_forms": {
-    "attr": 1088,
+    "attr": 1089,
     "factory_param": 4,
-    "getattr_const": 513,
+    "getattr_const": 525,
     "os_environ": 2
   },
   "read_forms_distinct_fields": {
     "attr": 301,
     "factory_param": 4,
-    "getattr_const": 279,
+    "getattr_const": 286,
     "os_environ": 2
   },
   "regenerate": "python3 scripts/settings_liveness.py --write",
@@ -1011,7 +1015,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "forecasting/forecast_tracker.py:1693",
+        "site": "forecasting/forecast_tracker.py:1704",
         "via": []
       },
       {
@@ -2318,6 +2322,17 @@
         "via": []
       }
     ],
+    "LLM_COMMENTARY_ALERT_MAX_CONCURRENCY": [
+      {
+        "discarded": false,
+        "form": "getattr_const",
+        "rules": [
+          "init_body"
+        ],
+        "site": "watch_engine.py:1072",
+        "via": []
+      }
+    ],
     "LOCAL_DATA_ROOT": [
       {
         "discarded": false,
@@ -2382,7 +2397,7 @@
         "rules": [
           "init_body"
         ],
-        "site": "forecasting/forecast_tracker.py:1697",
+        "site": "forecasting/forecast_tracker.py:1708",
         "via": []
       },
       {
@@ -2816,7 +2831,7 @@
         "rules": [
           "module_level"
         ],
-        "site": "desktop/orchestrator_daemon.py:656",
+        "site": "desktop/orchestrator_daemon.py:698",
         "via": []
       }
     ],
@@ -3257,7 +3272,7 @@
     "dynamic_name_literal_unattributable": 24,
     "indirect_init_helper_d1": 7,
     "indirect_init_helper_d2": 2,
-    "init_body": 13,
+    "init_body": 14,
     "init_self_assign": 42,
     "method_self_assign": 6,
     "module_level": 50,
