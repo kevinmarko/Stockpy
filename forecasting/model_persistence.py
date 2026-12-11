@@ -1,11 +1,11 @@
 """
 Forecast Model Persistence (2026-07, PR C hot-path)
 ====================================================
-Generic, dependency-light save/load/staleness helpers for the CNN-LSTM and
-Prophet forecasters in ``forecasting_engine.py``. Both models were previously
+Generic, dependency-light save/load/staleness helpers for the Prophet
+forecaster in ``forecasting_engine.py`` (originally written for the CNN-LSTM too,
+archived 2026-12). Both models were previously
 retrained from scratch on EVERY ``generate_forecast()`` call, per ticker, per
-cycle -- by far the dominant CPU cost in the pipeline (the CNN-LSTM docstring
-itself flags this as unable to scale). This module splits train from
+cycle -- by far the dominant CPU cost in the pipeline. This module splits train from
 inference exactly like ``regime/hmm_regime.py``'s ``HMMRegimeDetector``
 already does: fit only on a retrain cadence, otherwise load the cached
 artifact and just call ``.predict()``.
@@ -59,8 +59,8 @@ def _safe_ticker(ticker: str) -> str:
 def artifact_path(prefix: str, ticker: str, suffix: str) -> Path:
     """Fixed (non-dated) path for a ticker's persisted artifact.
 
-    e.g. ``artifact_path("cnn_lstm", "AAPL", ".keras")`` ->
-    ``ml/models/forecast_cache/cnn_lstm_AAPL.keras``.
+    e.g. ``artifact_path("prophet", "AAPL", ".pkl")`` ->
+    ``ml/models/forecast_cache/prophet_AAPL.pkl``.
     """
     MODELS_DIR.mkdir(parents=True, exist_ok=True)
     return MODELS_DIR / f"{prefix}_{_safe_ticker(ticker)}{suffix}"

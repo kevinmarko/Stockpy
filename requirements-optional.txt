@@ -4,37 +4,19 @@
 #
 # What this enables
 # -----------------
-# TensorFlow activates the hybrid CNN-LSTM forecaster in forecasting_engine.py
-# (guarded by TENSORFLOW_AVAILABLE). Without it, run_cnn_lstm_forecast() returns
-# zeros and CNN-LSTM silently contributes nothing to the multi-model ensemble
-# blend or the inverse-RMSE skill tracker (forecasting/forecast_tracker.py) —
-# exactly the graceful-degradation pattern Prophet uses. Everything else in the
-# platform runs identically whether or not this file is installed.
+# Each entry below activates one optional capability (RAG index, Google Trends
+# overlay, SBERT sector embeddings, headless-browser diagnostics). Everything
+# else in the platform runs identically whether or not this file is installed.
+#
+# TensorFlow was dropped from this file in 2026-12 with the CNN-LSTM forecaster's
+# archive (legacy/forecasting/cnn_lstm_forecaster.py, legacy/README.md). A
+# restored forecaster needs `tensorflow>=2.19` (TF < 2.19 caps numpy below 2.2 and
+# would downgrade requirements.txt's numpy, breaking numba's JIT paths).
 #
 # Why it is separate from requirements.txt
 # ----------------------------------------
-# TensorFlow is a ~500MB install and its CNN-LSTM path is a local, opt-in model.
-# Keeping it out of requirements.txt keeps CI lean (CI installs requirements.txt
-# only) and leaves the two TF-dormant tests fast.
-#
-# numpy safety (load-bearing — do not weaken)
-# -------------------------------------------
-# requirements.txt pins `numpy>=2.0,<2.3` (the <2.3 ceiling is enforced by
-# numba==0.61.2 via pandas-ta/vectorbt). TensorFlow < 2.19 caps numpy below 2.2
-# and would DOWNGRADE it, breaking numba's JIT paths. TF >= 2.19 accepts numpy
-# 2.2.x, so the floor below keeps numpy exactly where requirements.txt wants it.
-# Verified via `pip install --dry-run`: TF 2.21 leaves numpy 2.2.6 untouched and
-# adds only net-new packages (keras, ml_dtypes, h5py, wrapt, …) — no downgrades.
-#
-# Platform note: on Apple Silicon macOS the plain `tensorflow` package ships
-# native arm64 CPU wheels — do NOT use the deprecated `tensorflow-macos`, and
-# `tensorflow-metal` (GPU) is unnecessary for this tiny model and adds version
-# churn, so it is intentionally omitted.
-tensorflow>=2.19
-
-# Note: PyTorch (torch>=2.0) was previously listed here and has been promoted
-# to core requirements.txt to back FinBERT headline scoring in signals/news_catalyst.py.
-
+# These are heavy or fragile local, opt-in capabilities. Keeping them out of
+# requirements.txt keeps CI lean (CI installs requirements.txt only).
 
 # faiss-cpu activates the embedded local vector store used by the RAG-Powered
 # Portfolio Contextualizer (data/rag_index.py, gated behind
@@ -43,10 +25,10 @@ tensorflow>=2.19
 # faiss.IndexIDMap(IndexFlatIP) persisted to output/rag_index/index.faiss —
 # a single-operator desktop app has no need for a server-mode vector DB
 # (Qdrant/Docker); an embedded, in-process library is the right fit, matching
-# this file's own tensorflow opt-in-heavy-dependency precedent. Without it,
+# this file's own opt-in-heavy-dependency precedent. Without it,
 # data/rag_index.py's DocumentVectorStore lazy-imports faiss inside every
 # method and degrades to a graceful no-op (0 indexed / [] retrieved) exactly
-# like the CNN-LSTM path above without tensorflow — the rest of the platform,
+# like the other optional paths in this file — the rest of the platform,
 # including engine/portfolio_context.py's always-present deterministic
 # sector-exposure summary, is unaffected either way.
 faiss-cpu>=1.8.0
@@ -60,12 +42,12 @@ faiss-cpu>=1.8.0
 # read-only in April 2025 (no further maintenance, ever) and it scrapes an
 # undocumented, unstable Google endpoint that is well known to return
 # frequent HTTP 429s even under light, single-operator use -- matching this
-# file's own tensorflow/faiss-cpu precedent of keeping a fragile or
+# file's own faiss-cpu precedent of keeping a fragile or
 # heavy opt-in dependency out of the pinned, CI-installed requirements.
 # Without it, data/attention_sources.py's `_fetch_pytrends_attention_score()`
 # lazily imports pytrends inside the function body and degrades to a
-# graceful no-op (returns None, never raises) exactly like the CNN-LSTM/RAG
-# paths above without their optional dependency -- the primary Wikipedia
+# graceful no-op (returns None, never raises) exactly like the RAG
+# path above without its optional dependency -- the primary Wikipedia
 # path is completely unaffected either way, and is never blocked on this
 # package being installed.
 pytrends>=4.9.2
@@ -81,7 +63,7 @@ pytrends>=4.9.2
 # this file: it is a local, opt-in model, and CI should stay lean. Without
 # it, data/sector_embeddings.py's SBERT_AVAILABLE guard is False and every
 # cosine_similarity computed by sector_selection_engine.py degrades to NaN,
-# never a fabricated value (CONSTRAINT #4) -- exactly like the CNN-LSTM/
+# never a fabricated value (CONSTRAINT #4) -- exactly like the
 # FinBERT/RAG paths above without their own optional dependency.
 sentence-transformers>=5.6.0  # floor raised past PYSEC-2026-4164 (pip-audit/Dependabot, 2026-11-18)
 
@@ -98,7 +80,7 @@ sentence-transformers>=5.6.0  # floor raised past PYSEC-2026-4164 (pip-audit/Dep
 # installed), browser_diagnostics.py's lazy `import playwright` degrades to a
 # graceful `{"available": False, "reason": ...}` -- never raises, never a
 # fabricated screenshot/vitals value (CONSTRAINT #4/#6) -- exactly like the
-# CNN-LSTM/FinBERT/RAG/pytrends paths above without their own optional
+# FinBERT/RAG/pytrends paths above without their own optional
 # dependency, and the three MCP tools above fall back to their existing
 # HTTP-reachability-only behavior. Also gated by settings.BROWSER_DIAGNOSTICS_ENABLED
 # (default True since 2026-11-21) -- installing the package alone does not turn this on.

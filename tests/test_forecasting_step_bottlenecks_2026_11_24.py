@@ -415,7 +415,6 @@ class TestCycleBars:
 @pytest.fixture
 def fast_engine_env(monkeypatch):
     monkeypatch.setattr(forecasting_engine, "PROPHET_AVAILABLE", False)
-    monkeypatch.setattr(forecasting_engine, "TENSORFLOW_AVAILABLE", False)
     monkeypatch.setattr(settings, "FORECAST_MC_RANDOM_SEED", 7)
 
 

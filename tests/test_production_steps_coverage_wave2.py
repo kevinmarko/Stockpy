@@ -2327,7 +2327,7 @@ class TestForecastingStep:
         assert ctx.dashboard_df["Forecast_30_Gated_Naive"].isna().all()
 
     @pytest.mark.parametrize("guard", [
-        {"dropped_clamp": 2, "blend_excluded_cnn_lstm": 3, "gate_naive_horizons": 1,
+        {"dropped_clamp": 2, "gate_naive_horizons": 1,
          "gate_admitted_horizons": 2, "gate_stats_unavailable": 1},
         {},
         RuntimeError("stats gone"),

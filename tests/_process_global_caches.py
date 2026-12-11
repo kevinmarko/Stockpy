@@ -165,9 +165,6 @@ RESETTABLE: Tuple[ProcessCache, ...] = (
     ProcessCache("pipeline.production_steps", "_ANALYST_EMPTY_RETRY_AT", "container", None),
     ProcessCache("data.fmp_feeds_company", "_EARNINGS_MEMO", "container", None),
     ProcessCache("data.fmp_feeds_company", "_EARNINGS_MEMO_KEY_LOCKS", "container", None),
-    # CNN-LSTM worker's loaded-model LRU: keyed by path + (mtime_ns, size), so a test's fake
-    # model would be served to a later test that reuses the path.
-    ProcessCache("cnn_lstm_worker", "_MODEL_CACHE", "container", None),
     # Background watch-alert dispatcher (a daemon thread + queue, built lazily at the
     # first submit): a test's dispatcher would keep the settings, notify mock and queued
     # batches of that test. `_restore_process_global_caches_after_each_test` (root conftest) stops
@@ -290,7 +287,7 @@ _BENIGN_BY_REASON: Dict[str, Tuple[str, ...]] = {
         "data.historical_store:_NEWER_SCHEMA_WARNED", "data.historical_store:_NYSE_CALENDAR_FALLBACK_WARNED",
         "data.market_data:_fmp_bars_adjustment_warned", "data.rag_index:_faiss_threads_capped",
         "data.robinhood_login:_warned_no_xlock", "data.sentiment_sources:_UNKNOWN_SOURCES_WARNED",
-        "forecasting_engine:_LATE_TF_WARNING_LOGGED", "signals.aggregator:_signal_weight_config_validated",
+        "signals.aggregator:_signal_weight_config_validated",
         "signals.aggregator:_gate_failure_logged",  # log-once per module per cycle (macro identity)
         "signals.lgbm_ranker:_NON_DEPLOYABLE_LOGGED", "sizing.kelly:_CYCLE_WARNED",
         "evaluation_engine:_ENTRY_UNMEASURABLE_WARNED",  # log-once per (symbol, entry, price, reason)
@@ -346,7 +343,6 @@ _BENIGN_BY_REASON: Dict[str, Tuple[str, ...]] = {
         "pilots.scoring:_snapshot_cache",
     ),
     _HANDLE: (
-        "cnn_lstm_process_pool:_pool", "cnn_lstm_process_pool:_pool_workers",  # worker processes cannot see a test's fakes
         "data.robinhood_login:_active_job", "data.robinhood_login:_jobs", "data.robinhood_login:_xlock_holder",
         "ml.forecast_backfill_job:_active_job_id", "ml.forecast_backfill_job:_jobs",
         "pipeline.agentic_queue:_clean_push_day", "pipeline.agentic_queue:_owner_counter",

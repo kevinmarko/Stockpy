@@ -335,7 +335,7 @@ proven magnitude is smaller than the DB's raw scatter alone would suggest; this 
 overclaimed as the explanation for every swing on record.
 
 **The fix**: `ml/lgbm_ranker.py` gained `LGBM_RANDOM_SEED = 42` (matching the
-`CNN_LSTM_RANDOM_SEED` convention already used elsewhere in this repo) plus
+the fixed-seed convention of the (now archived) CNN-LSTM worker) plus
 `"random_state": LGBM_RANDOM_SEED`, `"deterministic": True`, `"force_row_wise": True` in
 `_DEFAULT_PARAMS` — inherited by every `LGBMRanker` construction site in the codebase
 (production training in `scripts/train_lgbm.py`, the validation adapter in

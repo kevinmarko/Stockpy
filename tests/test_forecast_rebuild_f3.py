@@ -40,6 +40,7 @@ from forecasting.forecast_tracker import (
     GATE_REASON_TOO_FEW,
     MODEL_ARIMA,
     MODEL_BLEND,
+    MODEL_CNN_LSTM,
     MODEL_GATED_BLEND,
     MODEL_HOLT_WINTERS,
     MODEL_MONTE_CARLO,
@@ -132,7 +133,6 @@ def _today_et() -> str:
 @pytest.fixture(autouse=True)
 def _deterministic_engine(monkeypatch):
     monkeypatch.setattr(forecasting_engine, "PROPHET_AVAILABLE", False)
-    monkeypatch.setattr(forecasting_engine, "TENSORFLOW_AVAILABLE", False)
     monkeypatch.setattr(settings, "FORECAST_CLAMP_SIGMA_K", 4.0)
     monkeypatch.setattr(settings, "FORECAST_INPUT_PRICE_TOLERANCE", 0.05)
     monkeypatch.setattr(settings, "FORECAST_USE_GARCH_SIGMA", True)
@@ -798,35 +798,14 @@ class TestGateReport:
 
 
 # ============================================================================
-# CNN-LSTM stays out of the PUBLISHED blend (kept out until F3-admitted; retired 2026-12)
+# CNN-LSTM stays out of the PUBLISHED blend (retired 2026-12; formerly kept out until F3-admitted)
 # (2026-11, docs/known_issues/cnn_lstm_unvalidated_in_published_blend_2026_11.md)
 # ============================================================================
 
-CNN_RATIO = 1.15
-
-
-def _cnn_engine(monkeypatch, tracker=None, ratio: float = CNN_RATIO) -> ForecastingEngine:
-    """An engine whose CNN-LSTM 'trains' instantly and forecasts ``ratio`` x
-    the last close at every horizon: inside the F2 clamp band for the
-    TERM_STRUCTURE sigma at h >= 10 (|ln 1.15| = 0.140 < 4 * 0.0189 * sqrt(10)
-    = 0.239), so only the gate decides whether it reaches the blend."""
-    monkeypatch.setattr(forecasting_engine, "TENSORFLOW_AVAILABLE", True)
-    engine = ForecastingEngine(tracker=tracker)
-
-    def _fake_cnn(df, horizons, ticker=None, **_kw):
-        last = float(df["Close"].iloc[-1])
-        return {h: last * ratio for h in horizons}
-
-    monkeypatch.setattr(engine, "run_cnn_lstm_forecast", _fake_cnn)
-    return engine
-
-
-def _no_cnn_engine(monkeypatch, tracker=None) -> ForecastingEngine:
-    monkeypatch.setattr(forecasting_engine, "TENSORFLOW_AVAILABLE", True)
-    engine = ForecastingEngine(tracker=tracker)
-    monkeypatch.setattr(engine, "run_cnn_lstm_forecast",
-                        lambda df, horizons, ticker=None, **_kw: {h: float("nan") for h in horizons})
-    return engine
+def _engine(tracker=None) -> ForecastingEngine:
+    """The plain engine. CNN-LSTM is archived (2026-12), so there is nothing to
+    stub: ``generate_forecast`` has no CNN-LSTM entry point to call."""
+    return ForecastingEngine(tracker=tracker)
 
 
 def _blend_models_on(db: str, day: str) -> Dict[tuple, Optional[str]]:
@@ -839,61 +818,44 @@ def _blend_models_on(db: str, day: str) -> Dict[tuple, Optional[str]]:
 
 def _seed_admits_cnn_at_h10(db: str, symbol: str = "AAPL") -> None:
     """64 matured non-overlapping h=10 outcomes where CNN-LSTM beats naive by
-    far (0.005 vs 0.02); nothing else is scored."""
+    far (0.005 vs 0.02); nothing else is scored. Historical rows like these
+    stay in the ledger after the archive."""
     today = pd.Timestamp(_today_et())
     days = pd.bdate_range(end=today - pd.offsets.BDay(15), periods=64, freq=pd.offsets.BDay(10))
-    _seed_ledger(db, symbol, 10, days, {forecasting_engine.MODEL_CNN_LSTM: 0.005})
+    _seed_ledger(db, symbol, 10, days, {MODEL_CNN_LSTM: 0.005})
 
 
 class TestCnnLstmRetiredStaysOutOfTheBlend:
-    """CNN-LSTM is archived (2026-12): ``generate_forecast`` no longer calls it,
-    so nothing reaches the blend or the ledger whatever the gate stats say.
-    The engine's CNN stub below would fail the comparison if it were called."""
+    """CNN-LSTM is archived (2026-12): ``generate_forecast`` no longer runs it,
+    so nothing reaches the blend or the ledger whatever the gate stats say."""
 
     @pytest.mark.parametrize("skill_weighting", [False, True])
-    def test_cnn_is_not_run_not_blended_not_recorded(self, tmp_path, monkeypatch, skill_weighting):
+    def test_cnn_is_not_blended_not_recorded(self, tmp_path, monkeypatch, skill_weighting):
         monkeypatch.setattr(settings, "FORECAST_SKILL_WEIGHTING_ENABLED", skill_weighting)
         history = _price_series(seed=8)
-        t_cnn = _tracker(tmp_path, "cnn.db")
-        engine = _cnn_engine(monkeypatch, t_cnn)
-        out = _run_engine(engine, history)
-        ref = _run_engine(_no_cnn_engine(monkeypatch, _tracker(tmp_path, "ref.db")), history)
+        t = _tracker(tmp_path, "cnn.db")
+        out = _run_engine(_engine(t), history)
+        ref = _run_engine(_engine(_tracker(tmp_path, "ref.db")), history)
         today = _today_et()
-        rows = {(r[1], r[2]): r for r in _rows_on(t_cnn._db_path, today)}
-        comp = _blend_models_on(t_cnn._db_path, today)
+        rows = {(r[1], r[2]): r for r in _rows_on(t._db_path, today)}
+        comp = _blend_models_on(t._db_path, today)
         for h in HORIZONS:
             assert out[f"Forecast_{h}"] == ref[f"Forecast_{h}"]
             assert out[f"Forecast_{h}_Is_Fallback"] is False
-            assert (forecasting_engine.MODEL_CNN_LSTM, h) not in rows
+            assert (MODEL_CNN_LSTM, h) not in rows
             assert rows[(MODEL_BLEND, h)][3] == out[f"Forecast_{h}"]
             assert "cnn_lstm" not in comp[(MODEL_BLEND, h)].split(",")
-        assert engine.pop_guard_stats().get("blend_excluded_cnn_lstm", 0) == 0
 
-    def test_exclusion_is_not_vacuous_without_it_cnn_would_move_the_blend(self, monkeypatch):
-        history = _price_series(seed=8)
-        last = float(history.iloc[-1])
-        survivors = {MODEL_ARIMA: last * 1.01, MODEL_MONTE_CARLO: last * 1.02}
-        with_cnn = dict(survivors, cnn_lstm=last * CNN_RATIO)
-        assert (ForecastingEngine._blend_with_skill(with_cnn, {}, "MC", last)
-                != ForecastingEngine._blend_with_skill(survivors, {}, "MC", last))
-
-    def test_old_stats_that_admitted_cnn_no_longer_change_the_blend(self, tmp_path, monkeypatch):
+    def test_old_stats_that_admitted_cnn_no_longer_change_the_blend(self, tmp_path):
         history = _price_series(seed=9)
         t = _tracker(tmp_path)
         _seed_admits_cnn_at_h10(t._db_path)
-        out = _run_engine(_cnn_engine(monkeypatch, t), history)
-        ref = _run_engine(_no_cnn_engine(monkeypatch), history)
+        out = _run_engine(_engine(t), history)
+        ref = _run_engine(_engine(), history)
         comp = _blend_models_on(t._db_path, _today_et())
         for h in HORIZONS:
             assert out[f"Forecast_{h}"] == ref[f"Forecast_{h}"]
             assert "cnn_lstm" not in comp[(MODEL_BLEND, h)].split(",")
-
-    def test_no_tracker_means_no_admission(self, monkeypatch):
-        history = _price_series(seed=10)
-        out = _run_engine(_cnn_engine(monkeypatch), history)
-        ref = _run_engine(_no_cnn_engine(monkeypatch), history)
-        for h in HORIZONS:
-            assert out[f"Forecast_{h}"] == ref[f"Forecast_{h}"]
 
     def test_thin_history_is_a_disclosed_fallback_with_no_cnn_row(self, tmp_path, monkeypatch):
         """Thin history (no ARIMA/HW) and Monte Carlo gone: no model is left,
@@ -901,7 +863,7 @@ class TestCnnLstmRetiredStaysOutOfTheBlend:
         `blend` nor a `cnn_lstm` row is scored."""
         history = _price_series(n=25, seed=12)
         t = _tracker(tmp_path)
-        engine = _cnn_engine(monkeypatch, t)
+        engine = _engine(t)
         monkeypatch.setattr(engine, "run_monte_carlo", lambda *a, **k: (float("nan"), float("nan"), float("nan")))
         row = pd.Series({"Symbol": "AAPL", "sector": "Unknown"})
         df = pd.DataFrame({c: history for c in ("Open", "High", "Low", "Close")})
@@ -915,7 +877,7 @@ class TestCnnLstmRetiredStaysOutOfTheBlend:
             assert out[f"Forecast_{h}"] == float(history.iloc[-1])
             assert out[f"Forecast_{h}_Is_Fallback"] is True
             assert (MODEL_BLEND, h) not in rows
-            assert (forecasting_engine.MODEL_CNN_LSTM, h) not in rows
+            assert (MODEL_CNN_LSTM, h) not in rows
 
 
 class TestRenormalizedBlendWeights:
@@ -963,8 +925,9 @@ class TestRenormalizedBlendWeights:
         f = ForecastingEngine._blend_with_skill_detail
         assert f({"holt_winters": 30.0, "arima": 10.0}, {}, "HW", 99.0)[1] == ("holt_winters",)
         assert f({"holt_winters": 30.0, "arima": 10.0}, {}, "ARIMA", 99.0)[1] == ("arima",)
+        # A stray (retired) cnn_lstm price is ignored by the static blend.
         assert f({"cnn_lstm": 5.0, "arima": 10.0, "monte_carlo": 20.0}, {}, "MC", 99.0)[1] == (
-            "arima", "cnn_lstm", "monte_carlo")
+            "arima", "monte_carlo")
         assert f({}, {}, "MC", 99.0) == (99.0, ())
 
     def test_composition_with_prophet_overlay(self, monkeypatch):
@@ -986,7 +949,7 @@ class TestRenormalizedBlendWeights:
 class TestBlendCompositionColumn:
     def test_engine_writes_composition_on_blend_rows_only(self, tmp_path, monkeypatch):
         t = _tracker(tmp_path)
-        _run_engine(_cnn_engine(monkeypatch, t), _price_series(seed=13))
+        _run_engine(_engine(t), _price_series(seed=13))
         comp = _blend_models_on(t._db_path, _today_et())
         for (model, h), bm in comp.items():
             if model == MODEL_BLEND:

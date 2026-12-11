@@ -640,6 +640,86 @@ class TestDashboardRefreshSecondsRemovedIsHarmless:
         assert self._KEY not in env_io.ALLOWED_KEYS
 
 
+_CNN_LSTM_REMOVED_KEYS = (
+    "FORECAST_CNN_LSTM_WALKFORWARD_SCALING",
+    "CNN_LSTM_SUBPROCESS_ISOLATION_ENABLED",
+    "CNN_LSTM_PROCESS_POOL_WORKERS",
+    "CNN_LSTM_MODEL_CACHE_MAX_MODELS",
+    "CNN_LSTM_SUBPROCESS_TIMEOUT_SECONDS",
+)
+
+
+@pytest.mark.parametrize("key", _CNN_LSTM_REMOVED_KEYS)
+class TestCnnLstmSettingsRemovedAreHarmless:
+    """The five CNN-LSTM settings were removed with the forecaster's archive
+    (2026-12). An operator's existing ``.env``, shell export or
+    ``runtime_flags.json`` entry for any of them must keep loading: ``Settings``
+    ignores extra keys, the runtime-flags read path skips a stored key that is
+    no longer a field, and the settings editors neither list nor accept it."""
+
+    def test_field_is_gone_and_no_editor_allowlists_it(self, key):
+        from shared import env_io
+
+        assert key not in Settings.model_fields
+        assert key not in env_io.ALLOWED_KEYS
+        assert key not in env_io.SECRET_KEYS
+
+    def test_key_in_env_file_does_not_raise_and_is_ignored(self, key, tmp_path, monkeypatch):
+        env_file = tmp_path / ".env"
+        env_file.write_text(f"{key}=7\nKELLY_FRACTION=0.4\n", encoding="utf-8")
+        monkeypatch.delenv("KELLY_FRACTION", raising=False)
+        monkeypatch.delenv(key, raising=False)
+        monkeypatch.setenv("OUTPUT_DIR", str(tmp_path / "out"))
+        s = Settings(_env_file=str(env_file))
+        assert s.KELLY_FRACTION == pytest.approx(0.4)  # the file really was read
+        assert not hasattr(s, key)
+
+    def test_key_in_real_environment_does_not_raise(self, key, tmp_path, monkeypatch):
+        monkeypatch.setenv(key, "1")
+        monkeypatch.setenv("OUTPUT_DIR", str(tmp_path / "out"))
+        s = Settings(_env_file=None)
+        assert not hasattr(s, key)
+
+    def test_runtime_store_entry_is_skipped_as_unknown_not_a_crash(self, key, tmp_path, monkeypatch):
+        import json
+
+        import runtime_flags
+
+        store = tmp_path / "runtime_flags.json"
+        store.write_text(json.dumps({
+            "version": 1,
+            "flags": {key: {"value": 7}, "KELLY_FRACTION": {"value": 0.3}},
+        }), encoding="utf-8")
+        monkeypatch.delenv("KELLY_FRACTION", raising=False)
+        monkeypatch.delenv(key, raising=False)
+        monkeypatch.setenv("OUTPUT_DIR", str(tmp_path / "out"))
+        s = Settings(_env_file=None)
+        report = runtime_flags.apply_overrides(s, path=store)
+        assert report.error is None
+        assert report.skipped_unknown == (key,)
+        assert "KELLY_FRACTION" in report.applied
+        assert s.KELLY_FRACTION == pytest.approx(0.3)
+
+    def test_leftover_env_line_is_displayed_not_validated(self, key, tmp_path, monkeypatch):
+        """``env_io.read_settings`` shows a key that is in neither list verbatim
+        (so the operator can still see and delete it); nothing rejects it."""
+        from shared import env_io
+
+        env_file = tmp_path / ".env"
+        env_file.write_text(f"{key}=300\n", encoding="utf-8")
+        monkeypatch.setattr(env_io, "ENV_PATH", env_file, raising=False)
+        assert env_io.read_settings()[key] == "300"
+
+    def test_the_settings_editor_refuses_to_write_it(self, key, tmp_path, monkeypatch):
+        from shared import env_io
+
+        env_file = tmp_path / ".env"
+        env_file.write_text("", encoding="utf-8")
+        monkeypatch.setattr(env_io, "ENV_PATH", env_file, raising=False)
+        with pytest.raises(env_io.DisallowedKeyError):
+            env_io.write_setting(key, 5)
+
+
 class TestEnvInlineCommentIsNotAValue:
     """python-dotenv turns ``KEY=   # note`` into the value ``'# note'``.
 

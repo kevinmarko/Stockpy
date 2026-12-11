@@ -1,5 +1,8 @@
 # CNN-LSTM cached-model inference reloaded every model every cycle (2026-12-03)
 
+> **Archived context (2026-12).** The CNN-LSTM forecaster this write-up is about was archived: `generate_forecast` stopped calling it (PR A) and its code moved to `legacy/` (PR B: `legacy/forecasting/cnn_lstm_forecaster.py`, `legacy/cnn_lstm_worker.py`, `legacy/cnn_lstm_process_pool.py`). The settings, files and tests named below that no longer exist are listed in `legacy/README.md` ("CNN-LSTM forecaster archive"). Kept for the history of why it was archived and how the TensorFlow problems were handled.
+
+
 **Status: fixed on branch `cnn-lstm-model-cache`.**
 
 ## Symptom

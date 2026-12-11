@@ -432,7 +432,7 @@ def test_train_test_split_embargoes_overlapping_forward_window(monkeypatch):
     embargoed -- otherwise a target label derived from a forward return that
     extends `h` days past a row's date (see step_4) leaks test-period price
     information into training (the same overlapping-label leakage class
-    validation/purged_cv.py and the CNN-LSTM purged split guard elsewhere in
+    validation/purged_cv.py and the (archived) CNN-LSTM purged split guard elsewhere in
     this codebase).
 
     step_5 no longer does a naive chronological 80/20 split (that mechanism

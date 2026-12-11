@@ -1505,8 +1505,8 @@ METRIC_HELP: Dict[str, Union[str, Callable[[], str]]] = {
     "Aroon": "Aroon Oscillator.  Near +100 = strong uptrend; near -100 = strong downtrend.",
     "MACD": "MACD crossover score.  Positive when the MACD line is above its signal line.",
     "Forecast 30d": (
-        "30-day blended price forecast from the ARIMA, Monte Carlo, Holt-Winters, "
-        "Prophet and CNN-LSTM models.  The blend can be weighted by each model's "
+        "30-day blended price forecast from the ARIMA, Monte Carlo, Holt-Winters "
+        "and Prophet models.  The blend can be weighted by each model's "
         "recent realized forecast skill (see Mission Control's forecast skill)."
     ),
     "Buy Zone": "ATR-based entry price range.  Buying within this range improves risk/reward.",

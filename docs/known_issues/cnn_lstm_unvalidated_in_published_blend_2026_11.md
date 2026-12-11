@@ -1,5 +1,8 @@
 # CNN-LSTM reached the published forecast blend with no skill record (2026-11)
 
+> **Archived context (2026-12).** The CNN-LSTM forecaster this write-up is about was archived: `generate_forecast` stopped calling it (PR A) and its code moved to `legacy/` (PR B: `legacy/forecasting/cnn_lstm_forecaster.py`, `legacy/cnn_lstm_worker.py`, `legacy/cnn_lstm_process_pool.py`). The settings, files and tests named below that no longer exist are listed in `legacy/README.md` ("CNN-LSTM forecaster archive"). Kept for the history of why it was archived and how the TensorFlow problems were handled.
+
+
 **Status:** Fixed in code; merged to `main` on 2026-11-20 as #1219 (branch `forecast-cnn-blend-exclusion`). It takes effect after the next daemon restart. No new setting.
 
 ## What happened
@@ -106,3 +109,7 @@ Operator decision: archive the CNN-LSTM forecaster (plan: `.claude/cnn_lstm_arch
 - **Unchanged.** Published `Forecast_{h}`, `_Is_Fallback`, the ungated `blend`, ARIMA and Monte Carlo columns; old `cnn_lstm` ledger rows (pending rows are still scored, nothing deleted); skill views over history; `MODEL_CNN_LSTM` stays in `ALL_MODEL_NAMES`. The phase line still prints `cnn_lstm=0.00s`.
 - **Left for PR B** (after one clean live day): move the worker, pool and pipeline to `legacy/`, remove the five CNN-LSTM settings and the TensorFlow guards, and drop the dead `BLEND_REQUIRES_GATE_ADMISSION`. Orphaned model files under `LOCAL_DATA_ROOT/ml_models/forecast_cache/cnn_lstm_*` stay on disk.
 - **Rollback:** revert PR A.
+
+## Update 2026-12-10: CNN-LSTM archived (PR B: moved to `legacy/`, settings removed)
+
+PR B (`.claude/cnn_lstm_archive_pr_b_walkthrough.md`) removed the dead code PR A left in place: `cnn_lstm_worker.py`, `cnn_lstm_process_pool.py`, `ml/models/sf_garch_lstm.py` and the CNN-LSTM pipeline of `forecasting_engine.py` are under `legacy/`; the TensorFlow import guards, `BLEND_REQUIRES_GATE_ADMISSION`, the static-blend CNN-LSTM branch and `guard_anchors["cnn_lstm"]` are deleted (`forecast_tracker.RETIRED_MODEL_NAMES` is what keeps it out of any gate decision); the five `CNN_LSTM_*` / `FORECAST_CNN_LSTM_WALKFORWARD_SCALING` settings are gone (leftover `.env` and runtime-flags entries are ignored: `tests/test_settings.py::TestCnnLstmSettingsRemovedAreHarmless`). Tests: `tests/test_cnn_lstm_archive_import_smoke.py`, `tests/test_cnn_lstm_ledger_history_still_read.py`. The `Tests` list above names the tests as of PR A; `test_cnn_lstm_archived_not_called.py` was reworked in PR B (no `run_cnn_lstm_forecast` to patch any more). **Rollback after PR B:** revert PR B and then PR A.

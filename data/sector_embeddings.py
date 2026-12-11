@@ -8,7 +8,7 @@ similarity term of ``correlation_coefficient = cosine_similarity * SHF``
 (see ``data/sector_selection_heat.py`` for the SHF term).
 
 ``SBERT_AVAILABLE`` guard mirrors ``forecasting_engine.py``'s
-``TENSORFLOW_AVAILABLE`` pattern: absent the optional
+``PROPHET_AVAILABLE`` pattern: absent the optional
 ``sentence-transformers`` package (``requirements-optional.txt``), every
 embedding call degrades to ``None`` and every ``cosine_similarity`` result
 is ``NaN`` — never a fabricated value (CONSTRAINT #4).

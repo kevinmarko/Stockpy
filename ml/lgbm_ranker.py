@@ -41,7 +41,7 @@ _MODELS_DIR.mkdir(parents=True, exist_ok=True)
 # ──────────────────────────────────────────────────────────────────────────────
 
 # Fixed seed for reproducible LightGBM training -- same convention as
-# CNN_LSTM_RANDOM_SEED in cnn_lstm_worker.py. Without this, `feature_fraction`/
+# the archived CNN-LSTM worker's fixed seed (legacy/cnn_lstm_worker.py). Without this, `feature_fraction`/
 # `bagging_fraction` (refreshed every iteration since `bagging_freq=1`) draw a
 # genuinely random row/feature subsample each run, making every
 # `lgb.LGBMRanker(**params)` fit non-deterministic. Confirmed as a real, live

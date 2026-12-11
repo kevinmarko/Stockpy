@@ -5,7 +5,7 @@
 # Usage:
 #   ./setup.sh                # idempotent: create .venv if missing, then install/upgrade deps
 #   ./setup.sh --clean        # destructive: delete .venv and rebuild from scratch
-#   ./setup.sh --optional     # also install requirements-optional.txt (heavy: TensorFlow → CNN-LSTM)
+#   ./setup.sh --optional     # also install requirements-optional.txt (heavy: faiss, sentence-transformers, playwright, ...)
 #   ./setup.sh --clean --optional
 #
 # Uses `uv` (https://astral.sh/uv) instead of stdlib venv + pip to create and
@@ -77,7 +77,7 @@ fi
 echo "🛠  Installing dependencies from requirements.txt (via uv)..."
 uv pip install --python .venv/bin/python3 -r requirements.txt
 
-# 5. Optional heavy forecasting deps (TensorFlow → activates the CNN-LSTM model).
+# 5. Optional heavy deps (RAG index, SBERT, Google Trends, browser diagnostics).
 #    Off by default; opt in with --optional. See requirements-optional.txt.
 if [ "$OPTIONAL" -eq 1 ]; then
     if [ -f "requirements-optional.txt" ]; then

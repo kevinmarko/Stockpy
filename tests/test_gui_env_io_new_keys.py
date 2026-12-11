@@ -3,13 +3,10 @@ tests/test_gui_env_io_new_keys.py
 ==================================
 Consolidated pin for a batch of non-secret, plain-scalar settings keys added
 to ``gui/env_io.py``'s ``ALLOWED_KEYS`` in separate incremental PRs — the
-CNN-LSTM subprocess isolation fix (issue #381), the Wave-1 forecasting/
-fundamentals tunables, the Launcher progress-poll interval, and the daemon
+Wave-1 forecasting/fundamentals tunables (the three CNN-LSTM subprocess
+isolation keys left with that forecaster's archive, 2026-12), the Launcher progress-poll interval, and the daemon
 graceful-shutdown budget:
 
-    CNN_LSTM_SUBPROCESS_ISOLATION_ENABLED  (bool)
-    CNN_LSTM_PROCESS_POOL_WORKERS          (int)
-    CNN_LSTM_SUBPROCESS_TIMEOUT_SECONDS    (int)
     FORECAST_USE_GARCH_SIGMA               (bool — GJR-GARCH sigma into Monte Carlo)
     FORECAST_PROPHET_WEIGHT                (float [0,1] — Prophet ensemble overlay weight)
     FUNDAMENTALS_SOURCE                    ("yahoo" | "yfinance_info")
@@ -45,9 +42,6 @@ from shared.env_io import ALLOWED_KEYS, SECRET_KEYS, DisallowedKeyError, SecretW
 
 # key -> (value to write, expected .env-encoded string)
 NEW_KEYS: dict[str, tuple[object, str]] = {
-    "CNN_LSTM_SUBPROCESS_ISOLATION_ENABLED": (True, "true"),
-    "CNN_LSTM_PROCESS_POOL_WORKERS": (2, "2"),
-    "CNN_LSTM_SUBPROCESS_TIMEOUT_SECONDS": (120, "120"),
     "FORECAST_USE_GARCH_SIGMA": (False, "false"),
     "FORECAST_PROPHET_WEIGHT": (0.35, "0.35"),
     "FUNDAMENTALS_SOURCE": ("yfinance_info", "yfinance_info"),

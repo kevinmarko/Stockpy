@@ -1,17 +1,19 @@
 """
 tests/test_cnn_lstm_archived_not_called.py
 ==========================================
-The CNN-LSTM forecaster is archived (2026-12, PR A of
-``.claude/cnn_lstm_archive_implementation_plan.md``): ``generate_forecast`` no
-longer fits or runs it, the forecast ledger gets no new ``cnn_lstm`` rows, and
-the naive gate rejects it as retired whatever its old stats say.
+The CNN-LSTM forecaster is archived (2026-12, PR A and PR B of
+``.claude/cnn_lstm_archive_implementation_plan.md``): ``generate_forecast`` does
+not fit or run it, the forecast ledger gets no new ``cnn_lstm`` rows, and the
+naive gate rejects it as retired whatever its old stats say. PR B moved the code
+to ``legacy/forecasting/cnn_lstm_forecaster.py``.
 
-* ``generate_forecast`` never calls ``run_cnn_lstm_forecast`` even with
-  TensorFlow "available", still succeeds, records no ``cnn_lstm`` row (never a
-  fabricated 0.0) and the ``cnn_lstm`` phase time is 0;
-* parity: every published column and every ledger row equals the engine on a
-  host without TensorFlow (the path every such host already ran), including
-  when the ledger holds stats that would once have admitted CNN-LSTM;
+* ``generate_forecast`` succeeds without any CNN-LSTM entry point, records no
+  ``cnn_lstm`` row (never a fabricated 0.0) and the ``cnn_lstm`` phase time is 0
+  (the ``cnn_lstm=`` field of the forecasting phase log line stays);
+* the active engine module no longer carries the CNN-LSTM entry point, the
+  TensorFlow availability flag or the gate-admission set;
+* parity: every published column and every ledger row is the same with and
+  without ledger stats that would once have admitted CNN-LSTM;
 * gate: stats that would admit ``cnn_lstm`` give "retired (archived 2026-12)",
   the other admitted models' weights still sum to 1, and the historical model
   name stays readable (``ALL_MODEL_NAMES``).
@@ -99,23 +101,6 @@ def _run(engine: ForecastingEngine, history: pd.Series):
     )
 
 
-def _engine_tf_available_cnn_raises(monkeypatch, tracker, calls: list) -> ForecastingEngine:
-    monkeypatch.setattr(forecasting_engine, "TENSORFLOW_AVAILABLE", True)
-    engine = ForecastingEngine(tracker=tracker)
-
-    def _boom(*a, **k):
-        calls.append((a, k))
-        raise AssertionError("run_cnn_lstm_forecast must not be called (archived 2026-12)")
-
-    monkeypatch.setattr(engine, "run_cnn_lstm_forecast", _boom)
-    return engine
-
-
-def _engine_no_tf(monkeypatch, tracker) -> ForecastingEngine:
-    monkeypatch.setattr(forecasting_engine, "TENSORFLOW_AVAILABLE", False)
-    return ForecastingEngine(tracker=tracker)
-
-
 def _seed_admits_cnn(db: str, horizon: int = 10, symbol: str = "AAPL") -> None:
     """64 matured non-overlapping outcomes where CNN-LSTM beats naive far
     beyond the gate margin (0.005 vs 0.02)."""
@@ -139,13 +124,18 @@ def _seed_admits_cnn(db: str, horizon: int = 10, symbol: str = "AAPL") -> None:
         )
 
 
-class TestGenerateForecastNeverCallsCnnLstm:
-    def test_not_called_succeeds_records_no_cnn_row_and_phase_is_zero(self, tmp_path, monkeypatch):
+class TestEngineHasNoCnnLstm:
+    def test_the_archived_names_are_gone_from_the_active_engine(self):
+        for name in ("run_cnn_lstm_forecast", "build_lstm_features", "purged_train_val_split",
+                     "fit_scalers_on_train", "fit_scalers_walkforward_windows"):
+            assert not hasattr(ForecastingEngine, name), name
+        for name in ("TENSORFLOW_AVAILABLE", "BLEND_REQUIRES_GATE_ADMISSION", "MODEL_CNN_LSTM", "tf"):
+            assert not hasattr(forecasting_engine, name), name
+
+    def test_generate_forecast_succeeds_records_no_cnn_row_and_phase_is_zero(self, tmp_path):
         tracker = ForecastTracker(db_path=str(tmp_path / "a.db"))
-        calls: list = []
-        engine = _engine_tf_available_cnn_raises(monkeypatch, tracker, calls)
+        engine = ForecastingEngine(tracker=tracker)
         out = _run(engine, _price_series())
-        assert calls == []
         for h in HORIZONS:
             assert math.isfinite(out[f"Forecast_{h}"]) and out[f"Forecast_{h}"] > 0
         rows = _ledger_rows(tracker._db_path, _today_et())
@@ -154,30 +144,30 @@ class TestGenerateForecastNeverCallsCnnLstm:
         assert (MODEL_ARIMA, 10) in rows and (MODEL_MONTE_CARLO, 10) in rows
         assert engine.pop_phase_timings()["seconds"].get("cnn_lstm", 0.0) == 0.0
 
-    def test_no_tracker_also_works(self, monkeypatch):
-        calls: list = []
-        engine = _engine_tf_available_cnn_raises(monkeypatch, None, calls)
-        out = _run(engine, _price_series())
-        assert calls == []
+    def test_no_tracker_also_works(self):
+        out = _run(ForecastingEngine(), _price_series())
         assert all(math.isfinite(out[f"Forecast_{h}"]) for h in HORIZONS)
 
+    def test_phase_log_line_keeps_the_cnn_lstm_field(self):
+        """The cycle-profile parser reads ``cnn_lstm=`` from the forecasting
+        phase-timing line; it keeps printing (0.00 s)."""
+        import inspect
 
-class TestParityWithTheNoTensorflowPath:
-    @pytest.mark.parametrize("seeded_admitting_stats", [False, True])
-    def test_published_columns_and_ledger_match_the_no_tf_engine(
-        self, tmp_path, monkeypatch, seeded_admitting_stats,
-    ):
+        import pipeline.production_steps as ps
+
+        src = inspect.getsource(ps)
+        assert "cnn_lstm=%.2fs" in src and 'sec.get("cnn_lstm", 0.0)' in src
+
+
+class TestParityWithAndWithoutOldAdmittingStats:
+    def test_published_columns_and_ledger_do_not_depend_on_old_cnn_stats(self, tmp_path):
         history = _price_series(seed=9)
         t_new = ForecastTracker(db_path=str(tmp_path / "new.db"))
         t_ref = ForecastTracker(db_path=str(tmp_path / "ref.db"))
-        if seeded_admitting_stats:
-            # Old stats that, before the archive, admitted cnn_lstm at h=10.
-            _seed_admits_cnn(t_new._db_path)
-            _seed_admits_cnn(t_ref._db_path)
-        calls: list = []
-        new = _run(_engine_tf_available_cnn_raises(monkeypatch, t_new, calls), history)
-        ref = _run(_engine_no_tf(monkeypatch, t_ref), history)
-        assert calls == []
+        # Old stats that, before the archive, admitted cnn_lstm at h=10.
+        _seed_admits_cnn(t_new._db_path)
+        new = _run(ForecastingEngine(tracker=t_new), history)
+        ref = _run(ForecastingEngine(tracker=t_ref), history)
         assert set(new) == set(ref)
         for key in new:
             assert _same(new[key], ref[key]), key

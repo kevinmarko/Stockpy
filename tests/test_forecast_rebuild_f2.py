@@ -60,7 +60,6 @@ def _fast_deterministic_engine(monkeypatch):
     """No Prophet / TensorFlow fits unless a test opts in; guard settings at
     their documented defaults regardless of the local .env."""
     monkeypatch.setattr(forecasting_engine, "PROPHET_AVAILABLE", False)
-    monkeypatch.setattr(forecasting_engine, "TENSORFLOW_AVAILABLE", False)
     monkeypatch.setattr(settings, "FORECAST_CLAMP_SIGMA_K", 4.0)
     monkeypatch.setattr(settings, "FORECAST_INPUT_PRICE_TOLERANCE", 0.05)
     monkeypatch.setattr(settings, "FORECAST_USE_GARCH_SIGMA", True)
@@ -209,22 +208,19 @@ class TestBlendRenormalizesSurvivors:
         out = ForecastingEngine._blend_with_skill(survivors, weights, "MC", 20.0)
         assert out == pytest.approx(21.0 * 0.3 / 0.5 + 20.0 * 0.2 / 0.5)
 
-    def test_static_blend_without_mc_renormalizes(self):
-        out = ForecastingEngine._blend_with_skill({"cnn_lstm": 22.0, "arima": 19.0}, {}, "MC", 20.0)
-        assert out == pytest.approx((22.0 * 0.4 + 19.0 * 0.2) / 0.6)
-        out = ForecastingEngine._blend_with_skill({"cnn_lstm": 22.0}, {}, "MC", 20.0)
-        assert out == pytest.approx(22.0)
+    def test_static_blend_without_mc_uses_the_survivor(self):
+        # The CNN-LSTM terms of the static blend were removed with its archive
+        # (2026-12): without MC the survivor is returned as is.
+        out = ForecastingEngine._blend_with_skill({"arima": 19.0}, {}, "MC", 20.0)
+        assert out == pytest.approx(19.0)
         out = ForecastingEngine._blend_with_skill({"holt_winters": 21.5}, {}, "MC", 20.0)
         assert out == pytest.approx(21.5)
 
     def test_static_blend_with_mc_present_is_unchanged(self):
         # Exact pre-F2 arithmetic when MC is present.
         assert ForecastingEngine._blend_with_skill(
-            {"cnn_lstm": 22.0, "arima": 19.0, "monte_carlo": 20.5}, {}, "MC", 20.0,
-        ) == 22.0 * 0.4 + 19.0 * 0.2 + 20.5 * 0.4
-        assert ForecastingEngine._blend_with_skill(
-            {"cnn_lstm": 22.0, "monte_carlo": 20.5}, {}, "MC", 20.0,
-        ) == 22.0 * 0.5 + 20.5 * 0.5
+            {"arima": 19.0, "monte_carlo": 20.5}, {}, "MC", 20.0,
+        ) == 19.0 * 0.4 + 20.5 * 0.6
 
 
 # ============================================================================
@@ -362,21 +358,6 @@ class TestGenerateForecastGuards:
         assert out["ARIMA"] == pytest.approx(
             ForecastingEngine().run_arima(history.values, 60)
         )
-
-    def test_blown_up_cnn_lstm_is_dropped(self, monkeypatch):
-        history = _price_series()
-        last = float(history.iloc[-1])
-        monkeypatch.setattr(forecasting_engine, "TENSORFLOW_AVAILABLE", True)
-        engine = ForecastingEngine()
-        monkeypatch.setattr(engine, "run_cnn_lstm_forecast",
-                            lambda df, horizons, ticker=None, **_kw: {h: last * 1e12 for h in horizons})
-        out = _run(engine, history)
-        engine_off = ForecastingEngine()  # TF on, but LSTM produces nothing
-        monkeypatch.setattr(engine_off, "run_cnn_lstm_forecast",
-                            lambda df, horizons, ticker=None, **_kw: {h: float("nan") for h in horizons})
-        ref = _run(engine_off, history)
-        for h in HORIZONS:
-            assert out[f"Forecast_{h}"] == ref[f"Forecast_{h}"]
 
 
 class TestNoGuardTripIsByteIdentical:

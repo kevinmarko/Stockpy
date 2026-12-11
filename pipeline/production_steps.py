@@ -1,36 +1,5 @@
 """Concrete PipelineStep implementations for the production async orchestrator: data fetch, run_pipeline, options/GARCH analysis, indicator processing, multi-horizon forecasting, strategy + advisory overlay, gated broker execution, and state-snapshot / report rendering. Each step reads and writes the shared RunContext."""
 
-# ---------------------------------------------------------------------------
-# TensorFlow, if installed, MUST be imported before pandas/pyarrow -- defense
-# in depth for the CNN-LSTM/TensorFlow deadlock (issue #381, docs/known_issues/
-# cnn_lstm_tf_deadlock.md). forecasting_engine.py's own import reorder (PR
-# #387) only protects a process where IT is the first thing to touch pandas;
-# this module (the actual forecasting step run by main_orchestrator.py) is
-# imported after this file's own `import pandas as pd` below in every real
-# call chain, so without this guard the real production forecasting step
-# stays exposed. A no-op when TensorFlow isn't installed. The primary fix is
-# CNN_LSTM_SUBPROCESS_ISOLATION_ENABLED (settings.py), which isolates
-# CNN-LSTM fit/predict in a subprocess and doesn't depend on any entry
-# point's import order at all; this import is a cheap second layer for the
-# case isolation is left off.
-#
-# 2026-11-22: the import now runs only when isolation is OFF at import time.
-# With isolation on, the parent process never runs a TF op, and the eager
-# import only cost ~4.6 s of daemon startup and its memory. `settings`
-# imports no pandas/pyarrow, so reading it first keeps the TF-before-pandas
-# order. An unreadable setting keeps the old unconditional import.
-# ---------------------------------------------------------------------------
-try:
-    from settings import settings as _tf_guard_settings
-    _TF_GUARD_ISOLATED = bool(_tf_guard_settings.CNN_LSTM_SUBPROCESS_ISOLATION_ENABLED)
-except Exception:  # noqa: BLE001
-    _TF_GUARD_ISOLATED = False
-if not _TF_GUARD_ISOLATED:
-    try:
-        import tensorflow  # noqa: F401
-    except ImportError:
-        pass
-
 import asyncio
 import logging
 import math
@@ -2108,7 +2077,7 @@ class ForecastingStep(PipelineStep):
                     # docs/known_issues/forecast_ito_double_correction_and_horizon_units.md).
                     # The full ForecastingEngine blew up (ml_err above) and
                     # this whole row is a coarse single-model Monte Carlo
-                    # recovery, not the real ARIMA/HW/CNN-LSTM/Prophet
+                    # recovery, not the real ARIMA/HW/Prophet
                     # ensemble -- honestly disclosed as a fallback on every
                     # horizon, same as generate_forecast's own per-horizon
                     # flag above.
@@ -2192,7 +2161,7 @@ class ForecastingStep(PipelineStep):
         if callable(_pop_guard_stats):
             try:
                 _guard_stats = _pop_guard_stats()
-                if any(not k.startswith(("gate_", "blend_excluded_")) and v
+                if any(not k.startswith("gate_") and v
                        for k, v in _guard_stats.items()):
                     telemetry.info(
                         "Forecast guards this cycle: %d clamped, %d input-price drops, "
@@ -2206,13 +2175,6 @@ class ForecastingStep(PipelineStep):
                         _guard_stats.get("sigma_realized_fallback", 0),
                         _guard_stats.get("sigma_unavailable", 0),
                         _guard_stats.get("no_reference_close", 0),
-                    )
-                if _guard_stats.get("blend_excluded_cnn_lstm", 0):
-                    telemetry.info(
-                        "Forecast blend this cycle: CNN-LSTM kept out of the published "
-                        "blend for %d symbol-horizons (not admitted by the F3 naive gate; "
-                        "its raw forecasts are still recorded for scoring).",
-                        _guard_stats.get("blend_excluded_cnn_lstm", 0),
                     )
                 _gate_total = (_guard_stats.get("gate_naive_horizons", 0)
                                + _guard_stats.get("gate_admitted_horizons", 0))

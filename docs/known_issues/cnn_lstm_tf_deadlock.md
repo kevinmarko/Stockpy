@@ -1,5 +1,8 @@
 # Known issue (fixed): CNN-LSTM forecaster deadlocks on TensorFlow eager execution
 
+> **Archived context (2026-12).** The CNN-LSTM forecaster this write-up is about was archived: `generate_forecast` stopped calling it (PR A) and its code moved to `legacy/` (PR B: `legacy/forecasting/cnn_lstm_forecaster.py`, `legacy/cnn_lstm_worker.py`, `legacy/cnn_lstm_process_pool.py`). The settings, files and tests named below that no longer exist are listed in `legacy/README.md` ("CNN-LSTM forecaster archive"). Kept for the history of why it was archived and how the TensorFlow problems were handled.
+
+
 **Update (2026-11-22): the Fix-2 guarded `import tensorflow` now runs only when
 isolation is off.** See "2026-11-22: guards conditional on isolation being off"
 near the end. No change to the deadlock fix itself.

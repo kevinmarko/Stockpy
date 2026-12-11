@@ -58,7 +58,7 @@ honest caveats baked into the catalog below:
   see its own catalog entry below for the two documented v1 caveats (no HMM
   overlay replay, current-snapshot sector).
 * ``forecast-aligned`` joins ``forecast_direction_arima_hw`` (2026-07) — a
-  NARROWER ARIMA+Holt-Winters-only proxy of the live 5-model forecast
+  NARROWER ARIMA+Holt-Winters-only proxy of the live forecast
   ensemble, bounded to the last 5 years with weekly (not daily) refits (the
   full ensemble re-fit at every historical date is computationally
   infeasible). ``news-catalyst`` (point-in-time news) still stays
@@ -438,8 +438,8 @@ PILOTS: List[Pilot] = [
         weights={"forecast_alignment": 1.0},
         long_only=False,
         # Real backtest (2026-07): forecast_direction_arima_hw. A NARROWER
-        # proxy of the live 5-model ensemble (ARIMA + Holt-Winters only --
-        # CNN-LSTM/Prophet re-fits at every historical date are computationally
+        # proxy of the live ensemble (ARIMA + Holt-Winters only --
+        # Prophet re-fits at every historical date are computationally
         # infeasible), bounded to the last 5 years with WEEKLY (not daily)
         # refits, over the same 10-ticker universe as the EDGAR PIT adapters.
         # Reuses the REAL ForecastAlignmentSignal().compute() scoring, not a

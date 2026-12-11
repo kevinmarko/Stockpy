@@ -1,5 +1,8 @@
 # Fake `tensorflow` from three test modules leaked into every later test (2026-11)
 
+> **Archived context (2026-12).** The CNN-LSTM tests that leaked the fake `tensorflow` and the scoping helper `tests/_tensorflow_stub.py` moved to `legacy/tests/` with the forecaster (CNN-LSTM archive PR B). What stays in `tests/` is the AST guard in `tests/test_tensorflow_stub_scoping.py` (no module-level `sys.modules` writes).
+
+
 **Status: fixed (test-only, 2026-11-23).** No product code changed. This is the
 follow-up named in
 [`local_ci_red_on_main_test_clock_and_tf_stub_2026_11.md`](local_ci_red_on_main_test_clock_and_tf_stub_2026_11.md)

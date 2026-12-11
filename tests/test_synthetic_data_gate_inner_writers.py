@@ -303,10 +303,6 @@ class TestComputationUnchanged:
         # in both runs so the comparison isolates the flag. Monte Carlo is
         # seeded in _run_cycle.
         monkeypatch.setattr(forecasting_engine, "PROPHET_AVAILABLE", False)
-        # Same for CNN-LSTM: since the 2026-11-19 history-floor fix (209 feature
-        # rows) this 260-bar path trains it, and unseeded Keras training is not
-        # reproducible across two runs. Off in both, for the same reason.
-        monkeypatch.setattr(forecasting_engine, "TENSORFLOW_AVAILABLE", False)
         # Skill weighting (on by default since 2026-11-22) blends by the forecast
         # ledger's realized errors. The real cycle writes ledger rows that a later
         # symbol's weights then read; the synthetic cycle correctly writes none, so

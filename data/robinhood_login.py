@@ -2,8 +2,8 @@
 worker (:mod:`data.robinhood_login_worker`).
 
 Why a fresh subprocess per attempt rather than a persistent worker pool
-(contrast :mod:`cnn_lstm_process_pool`, which *does* now kill and replace a
-timed-out worker -- see that module's docstring): even a pool that kills on
+(contrast the archived ``legacy/cnn_lstm_process_pool.py``, which *did* kill and
+replace a timed-out worker -- see that module's docstring): even a pool that kills on
 timeout is still the wrong shape here. A login attempt is a one-shot,
 side-effecting operation (it may leave a real Robinhood session
 authenticated) that needs its own dedicated, immediately-killable process

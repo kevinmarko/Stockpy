@@ -2608,3 +2608,7 @@ shadow and lab arms stay count-only until the study's read is frozen (no peeking
 Kelly, unknown values are `null` with a reason. Docs: `docs/architecture/{observability-and-apis,webapp-and-gui,
 orchestration-entrypoints,testing}.md`, `docs/RUNBOOK.md` section 3.24, `docs/HOW_TO_GUIDE.md`. Plan:
 `.claude/ui_rewire_cockpit_experiments_diagnostics_implementation_plan.md`.
+
+### 2026-12-10 CNN-LSTM forecaster archived (PR A, PR B)
+
+Operator decision. PR A (#1700) stopped calling the CNN-LSTM and made the naive gate reject it as retired. PR B moved `cnn_lstm_worker.py`, `cnn_lstm_process_pool.py`, `ml/models/sf_garch_lstm.py` and the CNN-LSTM pipeline of `forecasting_engine.py` (now `legacy/forecasting/cnn_lstm_forecaster.py`) to `legacy/`, deleted the TensorFlow import guards, `BLEND_REQUIRES_GATE_ADMISSION` and the static-blend CNN-LSTM branch, removed the five `CNN_LSTM_*` / `FORECAST_CNN_LSTM_WALKFORWARD_SCALING` settings and dropped `tensorflow` from `requirements-optional.txt`. The ledger keeps its historical `cnn_lstm` rows (still scored and read) and the forecasting phase line still prints `cnn_lstm=0.00s`. Details and restore steps: `legacy/README.md` ("CNN-LSTM forecaster archive"), `docs/known_issues/cnn_lstm_unvalidated_in_published_blend_2026_11.md`, `.claude/cnn_lstm_archive_pr_b_walkthrough.md`.

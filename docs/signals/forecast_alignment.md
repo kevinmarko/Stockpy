@@ -8,7 +8,7 @@
 `forecast_direction_arima_hw` (`validation_strategy_id="forecast_direction_arima_hw"`,
 `scripts/refresh_validations.py`), a NARROWER proxy that reconstructs a forecast-direction
 score using only the cheap ARIMA + Holt-Winters fit-once helpers (not the full live
-ARIMA/MC/HW/CNN-LSTM/Prophet ensemble — re-fitting the full ensemble at every historical
+ARIMA/MC/HW/Prophet ensemble — re-fitting the full ensemble at every historical
 date across ~20 years is computationally infeasible), bounded to the last 5 years with
 weekly (not daily) refits, over the same 10-ticker universe as the EDGAR PIT adapters.
 Reuses the real `ForecastAlignmentSignal().compute()` scoring, not a reimplementation.
@@ -22,17 +22,17 @@ bullish outcome?" It is not a standalone trend or value signal — it is a **con
 layer** that rewards situations where multiple independent forecasting methods point
 in the same direction.
 
-The four underlying forecast models (ARIMA, Monte Carlo, Holt-Winters, CNN-LSTM) each
-have different strengths:
+The underlying forecast models (ARIMA, Monte Carlo, Holt-Winters; the CNN-LSTM that was the
+fourth until it was archived in 2026-12 no longer runs) each have different strengths:
 
 | Model | Strength | Weakness |
 |-------|----------|----------|
 | **ARIMA** | Short-memory AR/MA dynamics around the last price (no drift term since 2026-11-19) | Misses regime changes |
 | **Monte Carlo** | Captures skew and tail paths; trailing log drift μ shrunk toward 0 (μ·max(0, 1−1/t²)); the point forecast is the lognormal mean, so it sits +0.5σ²h above the median | No conditional information |
 | **Holt-Winters** | Captures seasonality and trend damping; a trend is used only when AICc prefers it over level-only (since 2026-11-19) | Slow to react to sudden moves |
-| **CNN-LSTM** | Non-linear pattern recognition, multi-horizon | Lookahead-sensitive; must use strict train-only scaler |
+| ~~CNN-LSTM~~ (archived 2026-12) | Non-linear pattern recognition, multi-horizon | Median error 5.5x naive's at h=10 on the live ledger; never admitted by the naive gate (`docs/known_issues/cnn_lstm_unvalidated_in_published_blend_2026_11.md`) |
 
-When all four agree on direction, the signal has cross-model consensus — a condition
+When the models agree on direction, the signal has cross-model consensus — a condition
 associated with lower prediction variance (Hansen & Timmermann, 2012 survey of forecast
 combination). When models disagree, the signal is near-neutral.
 
@@ -107,13 +107,13 @@ this module are more likely to be correct.
 
 | Failure | Behaviour |
 |---------|-----------|
-| CNN-LSTM diverges (NaN loss) | ARIMA, Monte Carlo, Holt-Winters blended instead. `ForecastingEngine` catches per-model exceptions. |
+| A model diverges or fails | The others are blended instead. `ForecastingEngine` catches per-model exceptions. (The CNN-LSTM, whose NaN loss this row used to describe, was archived in 2026-12.) |
 | `forecast_price = 0` / NaN (no forecast) | 0 pts (neutral) since F2 (2026-09). Before F2 this was −10: a failed forecast was treated as bearish. |
 | No price history | Since 2026-11-18 the engine's Monte Carlo drift/vol are NaN (they were an invented μ=0.0002, σ=0.015, which published Forecast_30 = 100.77 for a $100 stock as a genuine forecast, scoring +5). Monte Carlo then returns NaN, is excluded, and the horizon is the disclosed fallback (`Forecast_30_Is_Fallback=True`) → 0 pts. The same holds when Monte Carlo raises internally (it used to return the start price ×3). |
 | Engine fallback (`Forecast_30_Is_Fallback=True`: every model failed or was dropped by the F2 guards, so the "forecast" is today's price) | 0 pts (neutral) since F2. Before F2, `forecast_price == current_price` scored −10. |
 | One model blows up (e.g. ARIMA on a sub-$1 symbol) | Since F2 the engine drops any model whose implied log-return exceeds 4·σ_GARCH·√h, or whose starting price is > 5% off the last close, before the blend; the others renormalize. See `docs/architecture/signal-engines.md` (forecasting_engine entry). |
 | `forecast_price` slightly above current price (0–1.5% upside) | +5 pts, not +10. The 1.5% threshold filters out noise in the ensemble blend. |
-| Very long-dated mean reversion in CNN-LSTM | CNN-LSTM sees 30-day horizon but its training data may include strong trend periods. If the LSTM learns "prices always go up" from a bull market training window, it will consistently predict positive drift. The `ForecastTracker` RMSE will penalise this systematic bias over time. |
+| Systematic drift bias in a model | A model that learned "prices always go up" from a bull-market window would consistently predict positive drift (the archived CNN-LSTM did). The `ForecastTracker` RMSE and the naive gate penalise this over time. |
 | Current price not reported (2026-11-25) | No usable price (NaN or 0; the vectorized path also excludes a negative one, as before) → 0 pts, now disclosed as `NO_USABLE_PRICE_EXPLANATION` ("0pts: Forecast not compared (current price not reported)") on both scoring paths. An absent `current_price`/`forecast_price` column now defaults to NaN in `compute_vectorized` (was a fabricated 0.0; score-identical, the row is excluded either way). `is_missing_input` reads it (and `NO_USABLE_FORECAST_EXPLANATION`) so the 0.0 never enters the IC panel or the module sleeves ([`ic_panel_placeholder_scores_2026_11.md`](../known_issues/ic_panel_placeholder_scores_2026_11.md)). |
 
 ---

@@ -71,9 +71,11 @@ docs/known_issues/` — this directory grows):
 - `robinhood_device_approval_login_hang_risk.md` — the device-approval login
   worker has no timeout of its own inside `robin_stocks`; relevant to any
   "stuck logging in" / stale-credentials symptom (RUNBOOK §3.1's table).
-- `cnn_lstm_tf_deadlock.md` — TensorFlow/pandas import-order deadlock in
-  `ForecastingEngine.run_cnn_lstm_forecast()`; relevant to a forecasting
-  stage hang or timeout (RUNBOOK §3.2's `forecasting` stage row).
+- `cnn_lstm_tf_deadlock.md` — archived context (2026-12): TensorFlow/pandas
+  import-order deadlock in the CNN-LSTM forecaster, which no longer runs
+  (`legacy/forecasting/cnn_lstm_forecaster.py`). Read it only if a TensorFlow
+  hang ever reappears; for a forecasting stage hang or timeout start from
+  RUNBOOK §3.2's `forecasting` stage row.
 - `lightgbm_faiss_libomp_collision_segfault.md` — OpenMP thread-pool
   collision between lightgbm and faiss; relevant to a segfault/deadlock
   anywhere near `ml.meta_bootstrap` or `data/rag_index.py`.

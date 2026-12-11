@@ -2996,7 +2996,7 @@ def trigger_forecasting(symbol: str) -> str:
     """
     Runs the platform's real per-symbol forecast IN-PROCESS via the advisory engine
     (engine.advisory.evaluate), which internally runs the full ARIMA/Monte-Carlo/
-    Holt-Winters/CNN-LSTM blended ensemble. There is no forecasting_engine.py CLI entrypoint.
+    Holt-Winters/Prophet blended ensemble. There is no forecasting_engine.py CLI entrypoint.
 
     Args:
         symbol: The ticker symbol to forecast (e.g., AAPL).

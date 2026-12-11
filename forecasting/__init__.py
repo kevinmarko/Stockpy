@@ -5,7 +5,8 @@ Modules
 -------
 forecast_tracker
     SQLite-backed per-model RMSE tracker.  Records ARIMA / Monte Carlo /
-    Holt-Winters / CNN-LSTM forecast prices, updates them with actuals once
+    Holt-Winters / Prophet forecast prices (and the retired CNN-LSTM
+    model's historical rows), updates them with actuals once
     the horizon elapses, and returns normalized inverse-RMSE weights for
     skill-weighted ensemble blending (Tier 2.2).
 """
