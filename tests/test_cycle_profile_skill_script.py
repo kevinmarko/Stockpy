@@ -215,6 +215,69 @@ def test_threshold_is_eighty_percent_of_symbols():
     assert cp.summarize(cycles[0], 100, 10)["floods"][0]["per_symbol"] is True  # --symbols override
 
 
+LATE_FC_LINE = ("Forecasting phases (1 symbols, 1 workers, step wall=0.14s; seconds summed over workers): "
+                "total=0.12s fits=0.05s prophet=0.04s monte_carlo=0.03s")
+
+
+def _with_late_forecast(lines, before_step_finish: bool = True):
+    """Insert a 1-symbol forecasting line logged during the execution step (2026-12-11 shape).
+
+    With ``before_step_finish=False`` the ``forecasting`` step line is also removed, so the
+    script must fall back to picking by symbol count.
+    """
+    out = []
+    for ln in lines:
+        if not before_step_finish and "Pipeline step 'forecasting' finished" in ln:
+            continue
+        out.append(ln)
+        if "Pipeline step 'execution' finished in 21.70s" in ln:
+            out.append(L("2026-12-04 05:16:30", "INFO", "QuantTelemetry", LATE_FC_LINE))
+    return out
+
+
+def test_late_one_symbol_forecast_does_not_replace_the_step_line():
+    # Regression (live log 2026-12-11, cycles b5d0dc89 / 1045cbe9 / 5694ca73): a second
+    # "Forecasting phases" line for a 1-symbol forecast came during the execution step and,
+    # being last, became the cycle's forecasting profile and its flood symbol count.
+    (s,), _, _ = parse(_with_late_forecast(sample_cycle(kelly=260)))
+    fc = s["forecasting"]
+    assert (fc["symbols"], fc["workers"], fc["step_wall_s"]) == (260, 8, 110.06)
+    assert fc["prophet_s"] == 153.43
+    assert s["forecasting_source"] == "forecasting_step" and s["forecasting_lines"] == 2
+    assert s["symbol_count"] == 260
+    # 260 kelly lines against 260 symbols is still per-symbol; the bug made the threshold 0.8.
+    assert s["floods"][0]["per_symbol"] is True
+    text = "\n".join(cp.render_cycle(s))
+    assert "forecasting: 260 symbols, 8 workers" in text and "of 260 symbols" in text
+    assert "2 forecasting lines" in text
+
+
+def test_floods_below_threshold_are_not_flagged_because_of_a_late_one_symbol_line():
+    (s,), _, _ = parse(_with_late_forecast(sample_cycle(kelly=100)))
+    assert s["floods"][0]["count"] == 100 and s["floods"][0]["per_symbol"] is False
+
+
+def test_forecasting_falls_back_to_most_symbols_without_the_step_line():
+    (s,), _, _ = parse(_with_late_forecast(sample_cycle(), before_step_finish=False))
+    assert s["forecasting"]["symbols"] == 260 and s["forecasting_source"] == "most_symbols"
+    assert s["symbol_count"] == 260
+
+
+def test_baseline_diff_has_no_fake_forecasting_drop_from_a_late_line():
+    (base,), _, _ = parse(sample_cycle())
+    (now,), _, _ = parse(_with_late_forecast(sample_cycle(day="2026-12-05", run_id="5" * 36)))
+    d = cp.diff(now, base)
+    assert all(r["delta"] == 0 for r in d["forecasting"]), d["forecasting"]
+
+
+def test_symbol_count_falls_back_to_strategy_line_without_forecasting():
+    lines = [ln for ln in sample_cycle(strategy_phases=STRATEGY_PHASES)
+             if "Forecasting phases" not in ln and "Forecast ledger phases" not in ln]
+    (s,), _, _ = parse(lines)
+    assert s["forecasting"] == {} and s["forecasting_source"] is None
+    assert s["symbol_count"] == 260  # "260 symbols scored"
+
+
 def test_single_lines_are_not_floods():
     (s,), _, _ = parse(sample_cycle())
     assert all(f["count"] >= 2 for f in s["floods"])

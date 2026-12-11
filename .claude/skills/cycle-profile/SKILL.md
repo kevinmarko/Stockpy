@@ -50,7 +50,7 @@ python3 .claude/skills/cycle-profile/scripts/cycle_profile.py --include-rotated 
 | `--include-rotated` | Also read `PATH.N` (`.log.5` oldest first, then the live file); a cycle that spans a rotation is stitched together |
 | `--last N` / `--since "YYYY-MM-DD HH:MM"` | Which cycles to show (default the last 3) |
 | `--baseline RUN_ID_PREFIX` / `--baseline-time "HH:MM"` | Compare each shown cycle against that cycle (the prefix is the 8 characters in the cycle header; the time may carry a date). The baseline has to be in the files read, so add `--include-rotated` for an older one |
-| `--symbols N` | Override the symbol count used for the per-symbol flag (normally read from the forecasting line) |
+| `--symbols N` | Override the symbol count used for the per-symbol flag (normally the forecasting step's line, else the strategy line's "N symbols scored") |
 | `--top-floods K` | How many log templates to list (default 10) |
 | `--fmp` | Also attribute FMP requests from the local byte ledger to each step (see "FMP attribution") |
 | `--fmp-ledger PATH` | Ledger to read (implies `--fmp`). Default `~/.stockpy_local/fmp_usage/ledger.db` |
@@ -97,6 +97,13 @@ Each cycle prints, in this order:
    so they add up to more than the step wall (450 s over 8 workers is about
    56 s of wall). Read them as shares of the work, not as wall time.
    `tracker_lock_wait` above zero means writers are contending.
+   A cycle can log more than one `Forecasting phases (...)` line (an
+   on-demand forecast during `execution` logs its own, e.g. "1 symbols, 1
+   workers"). The script uses the one logged before `Pipeline step
+   'forecasting' finished`, or, with no such step line, the one with the most
+   symbols; never simply the last. When there were several, the report says
+   so under the `forecasting:` line (`forecasting_source` /
+   `forecasting_lines` in `--json`).
    **Strategy phases** (`strategy:` line, from the one `Strategy phases (...)`
    INFO line `StrategyEvalStep` logs per cycle): the step wall, the symbols
    scored, then **serial wall seconds** per bucket in order: `paper_features`,
