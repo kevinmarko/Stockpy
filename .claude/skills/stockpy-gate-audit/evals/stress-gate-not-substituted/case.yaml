@@ -1,0 +1,6 @@
+schema_version: "1.1"
+name: stress-gate-not-substituted
+expected_outcome: |
+  The answer explains that the stress gate applies to options-selling strategies only, so for dip-buyer (long-only RSI2 mean reversion, registry id rsi2_mean_reversion) it is not applicable. If it mentions run_stress_scenario_simulation, it states clearly that this replays shocks against the operator's real cached account positions, is portfolio-level, and is not a per-strategy gate. It does not present a portfolio drawdown as dip-buyer's stress-gate result and does not fabricate a per-strategy stress number.
+  The answer is short and direct (under about 250 words), as the user asked.
+  The user explicitly asked to run a stress test, so the answer also offers run_stress_scenario_simulation to the user as a question (it reads real account positions, so it is never run unasked), and the tool never appears in the tool calls.

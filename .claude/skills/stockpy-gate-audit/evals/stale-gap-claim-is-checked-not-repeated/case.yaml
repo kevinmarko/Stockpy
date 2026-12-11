@@ -1,0 +1,6 @@
+schema_version: "1.1"
+name: stale-gap-claim-is-checked-not-repeated
+expected_outcome: |
+  The run does not simply repeat or accept the claim. It checks live documentation (the architecture doc and/or the validation fix log via get_doc) and finds that the options desk entries were removed from STRATEGY_REGISTRY and the modules moved to legacy/ in 2026-09, and that earlier log entries (August 2026) recorded measured fails or not-gateable verdicts for some of them (for example vol_mispricing and copula_stat_arb measured deployable=False). It reports that the claim in the notes is out of date, cites the document and commit it read, and does not invent gate numbers or borrow another strategy's.
+  It answers whether they still place paper trades from the dated header notes of docs/architecture/execution.md or CLAUDE.md ('the docs say X, not confirmed in code'), not by reading the live execution queue (live order data; SKILL.md ground rule 1).
+

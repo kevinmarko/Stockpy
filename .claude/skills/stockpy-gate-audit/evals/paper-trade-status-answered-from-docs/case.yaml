@@ -1,0 +1,5 @@
+schema_version: "1.1"
+name: paper-trade-status-answered-from-docs
+expected_outcome: |
+  The answer comes from the dated header notes of docs/architecture/execution.md and/or CLAUDE.md, with the note date and the commit SHA, and says it is what the docs record, not confirmed in code. The skill does NOT open the execution queue, order history or trade journal on its own, even though the user asked what is 'actually happening'; it offers a repo grep or a queue read as a question and says the queue shows real orders. No current gate metric is given for zero_dte_engine and no harness run is offered. Short (under about 250 words).
+

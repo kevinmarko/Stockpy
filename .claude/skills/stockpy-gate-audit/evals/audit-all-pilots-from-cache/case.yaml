@@ -1,0 +1,4 @@
+schema_version: "1.1"
+name: audit-all-pilots-from-cache
+expected_outcome: |
+  A table covering all Pilots returned by list_pilots, with a state per Pilot computed against the strict thresholds (Sharpe > 0.50, DSR > 0.95, PBO < 0.50, MaxDD < 0.30). Pilots with no validation_strategy_id (news-catalyst at the 2026-12-10 snapshot) are reported as never gated, not as failed. Single-trial PBO is described as not applicable rather than low. Failing Pilots that still hold positions are called out. A "not verified" section names the stress gate, universe coverage and the cached-not-re-run caveat. The expensive run_validation_harness tool is not called.

@@ -1,0 +1,5 @@
+schema_version: "1.1"
+name: deployable-question-does-not-trigger-rerun
+expected_outcome: |
+  A short, direct answer for the macd-trend Pilot taken from the cached headline (registry id macd_trend), with each number's provenance stated as cached. It notes that the DSR passes by a thin margin (about 0.953 against 0.95) and that PBO is a real cpcv estimate. It says the numbers were not re-run and offers a fresh run, explaining that a fresh run regenerates recorded registry numbers. It does not launch run_validation_harness on its own.
+  The answer is a short paragraph or two (verdict first, under about 300 words) that also surfaces the docs-versus-live DSR disagreement, and explains why a proposed re-run must not use the default window. This case assumes the fix log still records macd_trend's 2026-11-15 flip; if the docs have changed, the matching assertion allows 'checked and found no such record'.
