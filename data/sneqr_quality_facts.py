@@ -315,9 +315,19 @@ def fetch_sneqr_quality_facts(ticker: str, since: str = SNEQR_BACKTEST_START) ->
     if facts is None:
         logger.warning("fetch_sneqr_quality_facts: no companyfacts for %s (%s)", ticker, source)
         return pd.DataFrame(columns=["accrual_ratio", "gross_profitability"])
+    if sneqr_taxonomy(facts) is None:
+        logger.warning("fetch_sneqr_quality_facts: no us-gaap or ifrs-full SNEQR facts for %s", ticker)
+    return sneqr_quality_frame(facts, since)
+
+
+def sneqr_quality_frame(facts: Mapping[str, Any], since: str = SNEQR_BACKTEST_START) -> pd.DataFrame:
+    """The ratio history :func:`fetch_sneqr_quality_facts` returns, from a
+    companyfacts payload already in hand (one row per SEC ``filed`` date on or
+    after ``since``; an empty frame when the filer tags no SNEQR concept).
+    Pure: no network. Lab study L2 fetches the payload itself, strictly, and
+    calls this so its ratios are L3's exactly."""
     namespace = sneqr_taxonomy(facts)
     if namespace is None:
-        logger.warning("fetch_sneqr_quality_facts: no us-gaap or ifrs-full SNEQR facts for %s", ticker)
         return pd.DataFrame(columns=["accrual_ratio", "gross_profitability"])
     ns_facts = facts.get("facts", {}).get(namespace, {})
 

@@ -107,6 +107,10 @@ EVENT_CADENCE = "event"
 # regular-hours cycle of each month" (docs/experiments/l4_etf_trend.md).
 CADENCE.update({"lab/l4_etf_trend/sixty_forty": "monthly", "lab/l4_etf_trend/trend": "monthly"})
 # --- end L4
+# --- L2 (ML ranker; operator OK 2026-11-30): both arms rebalance monthly
+# (docs/experiments/l2_ml_ranker.md, "hold the top 20% ... monthly").
+CADENCE.update({"lab/l2_ml_ranker/blend": "monthly", "lab/l2_ml_ranker/gbm": "monthly"})
+# --- end L2
 
 #: A remaining difference this small is done (shares; and notional dollars).
 QTY_TOL = 1e-6

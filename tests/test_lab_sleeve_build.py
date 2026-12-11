@@ -22,7 +22,8 @@ from execution.cost_model import TieredCostModel
 from scripts import lab_backtest as bt
 from scripts import lab_scheduler as ls
 from scripts import lab_sleeve_build as sb
-from validation import lab_books, lab_price_books, lab_quality
+from tests.test_lab_ml_ranker import make_companyfacts
+from validation import lab_books, lab_ml_ranker, lab_price_books, lab_quality
 from validation.lab_stats import LAB_GATE_BASIS
 
 N_NAMES = 40
@@ -87,6 +88,10 @@ def loader(facts, fund, sectors):
 
 
 COST = TieredCostModel()
+#: L2's registered constants scaled to these 2016-2019 bars (its own tests: tests/test_lab_sleeve_build_l2.py).
+L2_SMALL = lab_ml_ranker.L2Params(panel_start="2017-01-01", walk_forward_start="2018-07-01",
+                                  min_train_months=6, min_train_rows=200, min_child_samples=20,
+                                  n_estimators=20, ic_min_names=10, vol_min_returns=60, max_min_returns=10)
 
 
 def live(family, data, **kw):
@@ -474,7 +479,9 @@ def test_rehearsal_builds_every_arm_and_never_writes_under_lab_sleeves(lab, tmp_
                           candidates=out / "lab_studies" / "lab_candidates.txt",
                           exclusions=out / "lab_studies" / "lab_exclusions.txt", fetch=lab["fetch"],
                           vix_reader=lambda: VIX, facts_fetch=lambda s: facts.get(s, pd.DataFrame()),
-                          fundamentals_reader=lambda syms: fund, sector_of=sectors)
+                          fundamentals_reader=lambda syms: fund, sector_of=sectors,
+                          l2_facts_fetch=lambda s: make_companyfacts(sum(map(ord, s)), 2013, 2019),
+                          l2_params=L2_SMALL)
     # L7 and L8 join a rehearsal only with with_l7_l8 (FMP and EDGAR fetches). This fixture has no
     # L4 ETF bars, so the l4 family fails closed as one error (never a smaller book).
     l4_arms = {sid for sid, spec in sb.ARMS.items() if spec.family == "l4"}

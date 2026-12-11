@@ -7,7 +7,9 @@ Each pass, for every lab group that has code, in order:
    coverage runs it and freezes the output, write-once, to
    ``OUTPUT_DIR/lab_studies/<study>_coverage.json``. No return is computed.
    A coverage short of the 500-name universe holds the read for the operator
-   (``--release-short <study>``): it is never read automatically.
+   (``--release-short <study>``): it is never read automatically. The
+   operator can also hold any read by hand (``--hold <study>``, lifted with
+   ``--unhold <study>``), e.g. during L2's cooling week.
 2. **The read**, once the coverage has been frozen for at least
    ``settings.LAB_COVERAGE_COOLING_DAYS`` (default 0: the same pass). It runs
    ``scripts/lab_backtest.py --freeze`` exactly once; a frozen read is never
@@ -48,6 +50,8 @@ database. No real money, no Robinhood, no queue, no credentials, no ``.env``.
 Usage::
 
     python -m scripts.lab_scheduler [--dry-run] [--json] [--release-short l5] [--release-pit-coverage l8]
+    python -m scripts.lab_scheduler --hold l2 --reason "1990s B/M thin"   # stop a read
+    python -m scripts.lab_scheduler --unhold l2                           # let it run
 """
 from __future__ import annotations
 
@@ -100,6 +104,19 @@ BARS_FAMILY["l4"] = "from2005"
 SNAPSHOT_CACHES: Dict[str, Tuple[str, str]] = {"l4": ("--etf-bars-cache", "l4_etf")}
 # --- end L4
 
+# --- L2 (ML ranker; operator OK 2026-11-30), appended so the entries above stay
+# untouched. Its bars are the from2009 cache L3 and L8 share; its strict EDGAR
+# ratio frames have their own cache (never L3's file).
+GROUP_ORDER += ("l2",)
+BARS_FAMILY["l2"] = "from2009"
+EXTRA_CACHES["l2"] = ("--facts-cache", "l2_facts")
+#: Per-study cooling days between a frozen coverage and its read, on top of
+#: the global ``LAB_COVERAGE_COOLING_DAYS`` (the larger of the two applies).
+#: L2: 7 calendar days, so the operator can read its coverage push first
+#: (docs/experiments/l2_ml_ranker.md, amendment item 3). Every other group: none.
+STUDY_COOLING_DAYS = {"l2": 7}
+# --- end L2
+
 LOG_FILE = "lab_guards_log.jsonl"
 CANDIDATES_FILE = "lab_candidates.txt"
 EXCLUSIONS_FILE = "lab_exclusions.txt"
@@ -108,6 +125,11 @@ RELEASES_FILE = "lab_scheduler_releases.json"
 #: ``{started_at, finished_at, exit_code, events}``, read by ``pilots/testing_health.py``.
 #: Not written by a dry run, ``--release-short`` or a pass that found the lock held.
 LAST_PASS_FILE = "lab_scheduler_last_pass.json"
+#: Studies the operator has held (``--hold <study>``): the coverage still
+#: freezes, the read waits until ``--unhold <study>``. Mainly for L2's cooling
+#: week (its amendment item 3): looking at the coverage is only useful if a bad
+#: one can be stopped before the read freezes.
+HOLDS_FILE = "lab_scheduler_holds.json"
 
 Runner = Callable[[Sequence[str]], int]
 Notifier = Callable[[str, str, str], Any]
@@ -279,6 +301,25 @@ class Scheduler:
             logger.warning("releases file unreadable (%s): short coverages stay held", exc)
             return {}
 
+    def operator_hold(self, study: str) -> Optional[str]:
+        """The operator's hold on ``study`` (its reason), else None. An
+        unreadable holds file holds every read (fail closed: a read that
+        waits a night is retried; a read that freezes can never be undone)."""
+        path = self.studies_dir / HOLDS_FILE
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return None
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("holds file unreadable (%s): every read is held", exc)
+            return f"the holds file is unreadable ({exc}); fix or remove {path}"
+        if not isinstance(data, dict):
+            return f"the holds file is not a JSON object; fix or remove {path}"
+        if study not in data:
+            return None
+        entry = data.get(study) or {}
+        return str(entry.get("reason") or "no reason given") if isinstance(entry, dict) else "no reason given"
+
     def argv(self, study: str, end: date, *extra: str) -> List[str]:
         e = end.isoformat()
         out = ["--study", study, "--end", e, "--json",
@@ -358,6 +399,15 @@ class Scheduler:
         rec = self.coverage_record(study) or self.freeze_coverage(study)
         if rec is None:
             return None, "coverage not frozen"
+        reason = self.operator_hold(study)
+        if reason is not None:
+            # Pushed once per hold (the marker is removed by --unhold), then quiet.
+            first = self.dry_run or write_once(self.studies_dir / f".operator_held_{file_name(study)}",
+                                               self.now_utc.isoformat())
+            self.emit(Event(study, "held", push=first, detail=
+                            f"held by the operator ({reason}); the coverage is frozen, the read "
+                            f"waits until --unhold {study}", path=str(self.coverage_path(study))))
+            return None, "held by the operator"
         if int(rec.get("short_rebalances") or 0) > 0 and study not in self.releases():
             # Pushed once (a write-once marker), then reported quietly each pass.
             first = self.dry_run or write_once(self.studies_dir / f".held_{file_name(study)}",
@@ -370,8 +420,9 @@ class Scheduler:
                             f"--release-short {study}", path=str(self.coverage_path(study))))
             return None, "short coverage held"
         frozen_at = datetime.fromisoformat(rec["frozen_at"])
-        if self.now_utc < frozen_at + timedelta(days=self.cooling_days):
-            return None, f"cooling until {(frozen_at + timedelta(days=self.cooling_days)).date()}"
+        cooling = max(int(self.cooling_days), int(STUDY_COOLING_DAYS.get(study, 0)))
+        if self.now_utc < frozen_at + timedelta(days=cooling):
+            return None, f"cooling until {(frozen_at + timedelta(days=cooling)).date()}"
         return date.fromisoformat(rec["end"]), None
 
     def lottery_start(self) -> Tuple[Optional[str], Optional[str]]:
@@ -747,6 +798,33 @@ def write_last_pass(output_dir: Path, *, started_at: datetime, finished_at: date
                 os.unlink(tmp)
 
 
+def _rewrite_holds(output_dir: Path, edit: Callable[[Dict[str, Any]], None]) -> Path:
+    path = Path(output_dir) / "lab_studies" / HOLDS_FILE
+    data: Dict[str, Any] = {}
+    if path.exists():
+        data = json.loads(path.read_text(encoding="utf-8"))   # unreadable: raise, change nothing
+    edit(data)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, indent=2, sort_keys=True), encoding="utf-8")
+    tmp.replace(path)
+    return path
+
+
+def hold(output_dir: Path, study: str, now_utc: datetime, reason: str = "") -> Path:
+    """Hold ``study``'s read (its coverage still freezes). Idempotent."""
+    return _rewrite_holds(output_dir, lambda d: d.setdefault(
+        study, {"held_at": now_utc.isoformat(), "reason": reason or "no reason given"}))
+
+
+def unhold(output_dir: Path, study: str) -> Path:
+    """Lift the operator's hold; the read runs at the next pass if nothing
+    else (cooling, short coverage) still holds it."""
+    path = _rewrite_holds(output_dir, lambda d: d.pop(study, None))
+    (Path(output_dir) / "lab_studies" / f".operator_held_{file_name(study)}").unlink(missing_ok=True)
+    return path
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Freeze the paper lab's coverage passes and one-time reads, then push.")
     p.add_argument("--output-dir", type=Path, default=None)
@@ -755,11 +833,17 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--exclude-file", type=Path, default=None)
     p.add_argument("--dry-run", action="store_true", help="say what would run; freeze, write and push nothing")
     p.add_argument("--json", action="store_true")
-    p.add_argument("--release-short", choices=GROUP_ORDER + (LOTTERY,), default=None,
-                   help="let a study whose frozen coverage is short of 500 names be read")
+    ops = p.add_mutually_exclusive_group()
+    ops.add_argument("--release-short", choices=GROUP_ORDER + (LOTTERY,), default=None,
+                     help="let a study whose frozen coverage is short of 500 names be read")
+    ops.add_argument("--hold", choices=GROUP_ORDER + (LOTTERY,), default=None,
+                     help="hold a study's read (its coverage still freezes) until --unhold")
+    ops.add_argument("--unhold", choices=GROUP_ORDER + (LOTTERY,), default=None,
+                     help="lift an operator hold; the read runs at the next pass if nothing else holds it")
     p.add_argument("--release-pit-coverage", choices=("l8",), default=None,
                    help="operator only: let L8's read freeze although its point-in-time check said "
                         "bring_to_operator (thin market-value coverage); never overrides an abort")
+    p.add_argument("--reason", default="", help="with --hold: why (shown in the held push)")
     return p
 
 
@@ -777,6 +861,12 @@ def main(argv: Optional[Sequence[str]] = None, *, runner: Optional[Runner] = Non
         return 0
     if args.release_short:
         print(f"released {args.release_short}: {release_short(output_dir, args.release_short, now)}")
+        return 0
+    if args.hold:
+        print(f"held {args.hold}: {hold(output_dir, args.hold, now, args.reason)}")
+        return 0
+    if args.unhold:
+        print(f"unheld {args.unhold}: {unhold(output_dir, args.unhold)}")
         return 0
     cache_dir = args.cache_dir or Path(settings.LOCAL_DATA_ROOT).expanduser() / "lab_caches" / "scheduler"
     if notifier is None:

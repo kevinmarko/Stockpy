@@ -100,3 +100,333 @@ result that is neither. Run 12 more months, no change, read again.
 ## Dated notes
 
 - 2026-11-25: registered. New model entry pending operator OK.
+- 2026-11-30: **operator OK to build L2** (recorded before any L2 code
+  existed and before any L2 data was read: no L2 backtest, coverage pass or
+  model fit has ever run, and `OUTPUT_DIR/lab_studies/` cannot hold an L2
+  file because no L2 runner existed before this note). Nothing above is
+  edited. The code reaches main only after the operator reviews this method;
+  merging it lets the nightly `scripts/lab_scheduler.py` pass freeze L2's
+  coverage and then its one-time read, which is never re-run.
+
+  **Start (as the operator decided for L4, L7 and L8 on 2026-11-30).** L2
+  starts on the first NYSE session after the ET date of its read's
+  `"l2_ml_ranker frozen"` guard-log line, never before
+  `PAPER_LAB_START_DATE`; its sleeves fill first at the first monthly fill on
+  or after that start. Its fidelity and edge reads move from the registered
+  2027-05-03 and 2028-02-01 by the days that first fill lies after the
+  registered start 2027-02-01 (the dates-move rule, applied from the actual
+  first fill; earlier as well as later). A read frozen in December 2026 gives
+  the first fill 2027-01-04, the fidelity read 2027-04-05 and the edge read
+  2028-01-04. Code: `execution/lab_eligibility.py::DAY_AFTER_FREEZE_GROUPS`
+  (the same mechanism as held PR #1568 for L4).
+
+  **Paper condition.** L2 paper trades only if both arms pass the gate and
+  the IC gate passes: both arms through the harness gate (lab_README rule 4,
+  read as for L1: `blend` is L2's own primary control), and the "Extra gate
+  before any paper cash" above. The decision is made once, from
+  the frozen read, by `execution/lab_eligibility.py`; Holm (guard A) and the
+  lottery (guard B) stay adoption conditions, as for every group.
+
+  **How the rules above are read in code, fixed now, before any data is
+  read** (`validation/lab_ml_ranker.py`, `scripts/lab_backtest.py --study l2`):
+  1. Data: FMP daily bars from 2009-01-01 through the shared fetcher, the same
+     bars family as L3 and L8 (`from2009`): dividend-adjusted closes for
+     every feature and every return, non-split-adjusted closes and volumes
+     for the universe rule and to price trades for the cost model. Calendar:
+     SPY's sessions.
+  2. Universe: the lab universe rebuilt at every month end
+     (`lab_books.pit_universe`, rule version 1), from the first month end
+     that has a full universe window and 252 sessions of history (as L1).
+  3. Timing (lab_README phase-1 choice 2): signal at the last session of
+     each month (s), fill at the next session's close (f), returns from the
+     session after. In paper, the fill is the first regular-hours cycle of
+     the month.
+  4. Label ("next-month return"): the dividend-adjusted close-to-close return
+     from the fill day f(m) to the next month's fill day f(m+1), the holding
+     return the book earns. A name with no close on f(m+1) is valued at its
+     last close before it, as `lab_books.simulate_book` carries a held name;
+     a name with no close on f(m) has no label. The label's end time
+     t1 = f(m+1), about 21 sessions after f(m). The target is the label's
+     cross-sectional rank (below) among the month's eligible names with a
+     label.
+  5. Features, at s, from closes on or before s and facts visible by s:
+     - 12-1 momentum: close(s − 22 sessions) / close(s − 252 sessions) − 1
+       (`lab_books.momentum_12_1`, L1's convention).
+     - 6-1 momentum: close(s − 22) / close(s − 126) − 1.
+     - 1-month reversal: close(s) / close(the previous month's last session)
+       − 1.
+     - 6-month volatility: sample standard deviation of the daily simple
+       returns over the 126 sessions ending at s, at least 100 finite.
+     - Largest daily return in the month: the maximum daily simple return
+       over the sessions of s's calendar month, at least 15 finite.
+     - Book-to-market: 1 / `pb_ratio` of the latest visible
+       `fundamentals_history` row (report date and write date on or before
+       s, the latest write of the latest report: `lab_quality.visible_reports`,
+       the rows L3 reads). Missing when that report is more than 400 days old
+       or `pb_ratio` is not a finite positive number (a negative book value
+       has no `pb_ratio`, so it is missing, never zero). Disclosed: the price
+       inside `pb_ratio` is the row's own (its report date for EDGAR
+       backfilled rows, its write date for live rows), not the close at s.
+     - Quality: L3's composite exactly, computed at every month end
+       (`lab_quality.edgar_inputs_asof`, `fundamentals_inputs_asof`,
+       `sector_neutral_composite` with `L3Params()` and the sector peer
+       groups), over the month's universe members. Its EDGAR inputs come from
+       the same companyfacts L3 uses, fetched for L2 by a strict loader (item
+       12).
+     - A name is **eligible** in a month when it is a universe member with all
+       five price features finite. Book-to-market and quality may be missing.
+     - Each feature becomes a rank in [0, 1] within the month among the
+       eligible names that have it: (rank − 1) / (n − 1), ties averaged. A
+       missing feature stays missing. The label rank uses the same formula.
+  6. blend: each feature's rank with its registered sign (momentum, book to
+     market and quality as is; reversal, volatility and the largest daily
+     return as 1 − rank), averaged over the features the name has. The top
+     20% of the eligible names (`lab_books.top_selection`: floor, at least
+     one; ties by symbol), equal weight, the whole book replaced monthly.
+  7. gbm: `lightgbm.LGBMRegressor` (a regressor, as the arm table says; the
+     LambdaRank `LGBMCrossSectionalRanker` and its internal CV loop are not
+     used) with objective L2 regression on the label rank, `max_depth` 3,
+     `num_leaves` 8 (the most a depth-3 tree has), `min_child_samples` 200,
+     200 trees, learning rate 0.05, no row or feature subsampling, no L1/L2
+     penalty, `random_state` 42, `deterministic`, `force_row_wise`, one
+     thread. Fixed now, never searched. A missing feature goes to the side
+     LightGBM learned for missing values; nothing is filled in. Ranking: the
+     top 20% of the eligible names by prediction, ties by symbol, equal
+     weight, monthly.
+  8. Training schedule: retrained on the signal days of March, June,
+     September and December, and on the first walk-forward signal day
+     whatever its month; the book at signal day s uses the latest model
+     trained on or before s. Expanding window from the first panel month
+     (the first month end on or after 2010-01-01, when EDGAR facts become
+     reliable: `data/sneqr_quality_facts.py::SNEQR_BACKTEST_START`). A
+     training row is used only when its label end t1 is on or before the
+     retrain day's close, which drops the month before the rebalance (the
+     "one-month purge"). No training row lies after the months it scores,
+     so no extra embargo applies in the walk-forward; the CV diagnostic
+     (item 11) has one.
+  9. Walk-forward months: from 2017-01 (the book filled on the first session
+     of January 2017, signal on the last session of December 2016) to the
+     last month whose label is complete in the read's bars, at most 2026-12.
+     Before that neither arm trades.
+  10. The IC gate: each walk-forward month's rank IC is the Spearman
+      correlation of an arm's score (gbm: prediction; blend: blend score)
+      with the label return over the eligible names with a label, at least
+      30 names (fewer: the month is unmeasured, counted, and left out for
+      both arms). The Newey-West t of the mean monthly IC uses the Bartlett
+      kernel with floor(4 (T / 100)^(2/9)) lags (4 for T = 120). The gate
+      passes only if gbm's t is strictly above 3 **and** gbm's mean IC is
+      strictly above blend's over the same months. Anything not measurable
+      fails.
+  11. Fit diagnostics in the read (never a trading input or gate): each
+      retrain's rows, months, last label end (checked on or before the
+      retrain day), feature importances (gain) and prediction spread; and a
+      CPCV of the model itself (6 groups, 2 test groups, 15 splits, 1%
+      embargo, purged on the real t1, over every panel row with a label in
+      the read's bars). Each split's out-of-sample month is the gross return
+      of the top 20% by prediction minus the eligible names' mean; the read
+      reports the splits' mean and median Sharpe, and the DSR with
+      **n_trials = 1** (the hyperparameters and features were fixed here,
+      never searched; with one trial the DSR is the probabilistic Sharpe
+      ratio against 0). PBO is not measurable with one configuration and is
+      reported as such. The lab's multiplicity is guard A's job (m = 8).
+  12. Fail closed. No read freezes, and the coverage pass exits 1, when: any
+      name ever in the universe has no dividend-adjusted bars; any EDGAR
+      fetch failed (a definite answer that a name has no CIK or no XBRL
+      facts is a data gap, not a failure; anything else, including the SEC
+      ticker map being unavailable, is a failure, retried next pass);
+      `fundamentals_history` or the sector map is empty or unreadable. The
+      read also fails when any model fit (walk-forward or CV) raises, has
+      fewer than 24 training months or 1,600 rows (eight leaves of 200), or
+      predicts its own training rows with no spread; or when any training
+      row's t1 is after its retrain day, or any CV training row's
+      [signal day, t1] overlaps a test block's span.
+  13. Comparison window (rule 6): from the session after the first
+      walk-forward fill, when both arms are invested. The 2015-on check is
+      the same window. Costs, gate and inference as every lab group
+      (`TieredCostModel`, $5,000 per arm; `gate_book` with the relative
+      drawdown leg; 20-day blocks, 10,000 draws, seed 20261125).
+  14. Exploratory, deciding nothing: each arm's monthly IC (in the gate
+      block), turnover, the rank correlation of feature importances between
+      consecutive retrains, each arm against `lab/control/random` (L2's read
+      builds its own monthly random book from the first walk-forward fill;
+      it does not gate the shared random control, whose gating reads stay
+      L1, L5 and L6), and guard B's input, gbm's e_t against
+      `lab/control/equal_weight` on the same bars.
+  15. Coverage pass (`--coverage-only`, frozen by the scheduler before the
+      read): per year, the share of universe members with each feature, the
+      eligible names per month and the panel rows; no label, no return and no
+      model fit.
+  16. The `lgbm_ranker_panel` model registry entry: not written. Every fit
+      is deterministic and is refit from the bars inside the one code path
+      the read and the live sleeves share, so no model file is saved and the
+      registry is not touched; the existing `lgbm_ranker` is untouched. The
+      fit diagnostics live in the frozen read.
+  17. Live sleeves: `lab/l2_ml_ranker/blend` and `lab/l2_ml_ranker/gbm`,
+      monthly, their target books built on signal nights by
+      `scripts/lab_sleeve_build.py` from the backtest's own schedule builder
+      (refitting the walk-forward models), on the separate lab ledger, only
+      if the eligibility record says L2 trades. A partial fetch or a failed
+      fit builds no target (an error event, retried next pass).
+- 2026-11-30, amendment before any data was read (the operator's answers to
+  the method questions of the note above, after an independent review; still
+  no L2 coverage pass, read or model fit has run on real bars, and no L2 file
+  exists under `OUTPUT_DIR/lab_studies/`). The note above is not edited; where
+  this amendment and it differ, this amendment holds.
+
+  **Disclosed edits.** Two wording edits were made to the note above in this
+  session; it now stands again exactly as committed in `d85e620a`.
+  (a) The paper-condition sentence ("only if both arms pass the gate and the
+  IC gate passes ...") was reworded once, before `d85e620a` was committed, so
+  the committed note already carries it; it gives the registry its wording.
+  (b) After `d85e620a`, item 9 was reworded to say the IC gate reads months up
+  to 2026-12 while the books and live sleeves keep the monthly rule after it.
+  That edit is withdrawn from item 9 and restated here as its own rule: **the
+  IC gate reads walk-forward months up to the last one whose label is complete
+  in the read's bars, at most 2026-12; the books and the live sleeves keep the
+  same monthly rule after it, through the read's bars end.**
+
+  1. **Book-to-market comes from EDGAR, as L8's E/P does** (replaces item 5's
+     book-to-market). The review found that `fundamentals_history.pb_ratio` is
+     not point in time: the EDGAR backfill
+     (`scripts/backfill_edgar_fundamentals.py`) prices each filing with
+     dividend-adjusted closes, combines them with the shares as filed
+     (`data/edgar_fundamentals.py::compute_pit_ratios`), writes `as_of` equal
+     to the report date, and its recompute mode rewrites rows in place, so
+     1 / `pb_ratio` can use later information. New rule, at signal day s:
+     - Book equity: us-gaap `StockholdersEquity`, else ifrs-full
+       `EquityAttributableToOwnersOfParent` (USD), the balance-sheet instant
+       with the latest period end among points filed on or before s
+       (`data/fundamentals_crosscheck.py::edgar_latest_instant`), missing when
+       filed more than 400 days before s.
+     - Market value: L8's E/P code path on main (`validation/lab_value.py`):
+       `share_count` (dei cover-page count, else us-gaap; a filing reporting
+       several class counts is missing, `multi_class`; an IFRS filer without a
+       dei count is missing), the 400-day age limit on the share filing, the
+       split factor between the share filing and s from as-traded against
+       adjusted closes (`lab_quality.split_index`), times the **as-traded
+       (unadjusted) close on s itself** (no carried price). A test pins L2's
+       market value to L8's for every name and day where L8 computes one.
+     - B/M = book equity / market value. Negative or zero book equity gives a
+       B/M at or below zero, which is ranked (at the bottom), never dropped
+       or filled, as L8 ranks a negative E/P.
+     - The live sleeves call the same function, so backtest and live agree.
+     - The multi-class fix on held #1567 (an FMP market-value cross-check) is
+       not on main. L2 uses main's rule now; if #1567 merges first (as
+       required), whether L2 also takes that screen (it needs FMP
+       market-value history as an extra input) is the operator's call before
+       this PR merges, and would be a further dated note.
+     Unchanged: the feature is still ranked within the month among eligible
+     names that have it, with sign +; a missing B/M is never filled.
+  2. **Start: the lab's default dates-move rule** (replaces the "Start"
+     paragraph of the note above). L2 is not in `DAY_AFTER_FREEZE_GROUPS` and
+     uses neither competing day-after-freeze mechanism. Its start is
+     `PAPER_LAB_START_DATE` when the read is dated before it, else the first
+     NYSE session of the month after the read; its fidelity and edge reads
+     move by that start minus the registered start 2027-02-01. A read frozen
+     in December 2026 starts L2 on 2027-01-04, the fidelity read on
+     2027-04-05 and the edge read on 2028-01-04. **The operator confirmed the
+     reads may move earlier** than the registered 2027-05-03 and 2028-02-01.
+     Unchanged: the paper condition (both arms pass the gate and the IC gate
+     passes).
+  3. **Coverage floor and cooling window (new, L2 only).**
+     - Floor: in every walk-forward year (2017 on), the mean over the year's
+       months of the share of universe members with a finite B/M must be at
+       least **80%**, and the same for a finite quality score. Below it the
+       read refuses to freeze (exit 1) with the year, the feature and the
+       share as its reason; the coverage pass reports the same check and
+       still freezes, so the operator can see it. Why 80%, from first
+       principles and not from data: both arms hold the top 20% of the
+       eligible names, and they differ only in how the features are combined.
+       A name missing a feature is handled differently by the two arms (blend
+       averages the features it has; gbm sends it down a learned missing
+       branch). If more than 20% of the universe lacked a feature, the names
+       missing it could on their own fill an arm's whole book, and d_t would
+       measure missing-data handling instead of the combination of features.
+       At 80% coverage they cannot. The same bar for both features keeps the
+       rule symmetric. It replaces the "fundamentals table empty" check (an
+       empty table fails the quality floor). Constants:
+       `L2Params.bm_coverage_floor = 0.80` and `quality_coverage_floor = 0.80`,
+       not settings. Training years (2010 to 2016) are reported, not gated:
+       thin early coverage weakens the model but does not bias the comparison.
+     - Cooling: **7 calendar days** between L2's frozen coverage and its read
+       (`scripts/lab_scheduler.py::STUDY_COOLING_DAYS`), so the operator can
+       read the coverage push first. The global `LAB_COVERAGE_COOLING_DAYS`
+       (default 0) is unchanged for every other group; L2 waits for the larger
+       of the two. Why 7: one full week covers a weekend and a normal review
+       cycle, and a merge by 2026-12-23 still freezes the read in December, so
+       the start stays 2027-01-04.
+       During the week the operator stops the read with
+       `python scripts/lab_scheduler.py --hold l2 --reason "..."` and lets it
+       run with `--unhold l2`. A hold changes no part of the method, only when
+       the read freezes; a read that freezes later moves the dates by item 2's
+       rule. A held L2 also holds L9's own benchmark read, which waits for every
+       readable group, but not the other groups' reads or guards.
+  4. **Model registry: every fit is recorded** (replaces item 16).
+     - Each L2 fit, in the frozen read's walk-forward and at every live
+       retrain, is written once to the ML model registry under the name the
+       registration gives, `lgbm_ranker_panel`: one write-once record per
+       (retrain day, model hash) under
+       `LOCAL_DATA_ROOT/ml_models/lgbm_ranker_panel/`, holding the LightGBM
+       model string, its SHA-256, the training window (first and last panel
+       month, last t1), row and month counts, gain importances, the LightGBM
+       version, the seed and the parameters; and the `lgbm_ranker_panel`
+       entry of the registry YAML (`ml/registry_io.py::update_model_metrics`,
+       on its machine-global copy under `LOCAL_DATA_ROOT/ml_models/`) set to
+       the latest fit, with `cpcv_dsr` from the read's CV diagnostic, `pbo`
+       null and so `deployable` false. A second fit for the same retrain day
+       with a different hash is kept beside the first and reported as drift,
+       never overwritten. The repo copy `ml/registry.yaml` gets the entry's
+       static fields once, in this PR; a nightly lab run never writes into the
+       operator's git checkout. The existing `lgbm_ranker` is untouched.
+     - The LightGBM version is pinned to the one the frozen read was fitted
+       with (recorded in the read and in each record). A live retrain under a
+       different version fails closed: no target, an error event.
+     - Fidelity read plan: compare one overlapping retrain, the frozen read's
+       last retrain day, between its read record and its live record (the
+       same model hash means the live code path reproduces the read;
+       otherwise the rows, window and importances are reported side by side).
+     - A registry write that fails stops the read from freezing.
+  5. **Disclosures** (none changes a rule):
+     - A delisted name carried at its last close (item 4) has a 0% return
+       after its last bar, which understates losses for both arms (more for
+       whichever holds more such names).
+     - The CV diagnostic's 1% embargo (item 11) is shorter than the 12-month
+       feature lookback, so neighbouring folds share price history and the CV
+       DSR is optimistic. It is a diagnostic only and decides nothing.
+     - A read frozen in December 2026 has about 118 complete IC months
+       (2017-01 to about 2026-10), not the planned 120.
+     - The walk-forward starts in 2017, so the "2015+" sub-period equals the
+       full window and is not an independent check.
+     - The sector map (`forecasting/data/ticker_sectors.csv`) is today's, not
+       point in time; it groups names for L3's quality z-scores.
+     - L3's leverage and earnings-volatility inputs come from the same
+       `fundamentals_history` rows whose `as_of` equals the report date for
+       backfilled rows and which the recompute mode rewrites in place, so
+       L2's quality feature is only as point in time as L3's (a shared caveat
+       for the operator; L3's frozen read is not changed by this note).
+     - New diagnostic in the read: each month, the share of each arm's book
+       missing B/M and the share missing quality (`held_log`), and their
+       means (`exploratory.missing_fundamentals`).
+- 2026-11-30, implementation detail of the amendment's item 4 (no rule
+  changes; still before any L2 data was read): the write-once fit records are
+  keyed by (retrain day, **source**, model hash), file
+  `<retrain_day>_<read|live>_<sha16>.json`, so the frozen read's record and a
+  live retrain's record of the same day sit side by side for the fidelity
+  read's overlap check (`ml/lgbm_ranker_panel_registry.py::compare_overlap`);
+  a different hash for the same day under either source is still drift, kept
+  beside and reported.
+- 2026-12-07, operator decision on the open question in the amendment's item 1
+  (before any L2 data was read; no rule, arm, gate or date changes; nothing
+  above is edited). #1567 (L8, with its FMP market-value share-class
+  cross-check) merged on 2026-12-03, before this PR. **The operator chose to
+  keep L2's B/M as registered:** market value from the share counts in filings
+  on L8's filing path, multi-class filers left missing (never filled), and
+  **no** FMP market-value cross-check, so no FMP market-value history becomes
+  an input to L2. Why: the method stays exactly as pre-registered, leaving a
+  multi-class name's B/M missing is already the conservative treatment, and no
+  new data source enters a study whose read has not been taken. Unchanged: the
+  B/M definition, its ranking (within the month, sign +, missing never
+  filled), the coverage floor, the start rule and every date in the amendment.
+  This PR was also rebased onto main on 2026-12-07 (main's history was
+  rewritten on 2026-12-02); the rebase changed no method
+  (`.claude/lab_l2_ml_ranker_walkthrough.md`, "Rebase onto the rewritten main").
