@@ -27,6 +27,7 @@ The load-bearing docs also listed in CLAUDE.md's "Key documentation files" table
 | [`AGENTIC_TRADING_SAFETY_FRAMEWORK.md`](AGENTIC_TRADING_SAFETY_FRAMEWORK.md) | Capability map, guardrail status, and structural gaps for the agentic trading surface |
 | [`BUG_HUNTING_PROCESS.md`](BUG_HUNTING_PROCESS.md) | Bug hunting SOP, 4-tier severity model, 5-phase workflow, domain checklists |
 | [`VALIDATION_STRATEGY_FIX_LOG.md`](VALIDATION_STRATEGY_FIX_LOG.md) | Dated rollup of `STRATEGY_REGISTRY` deployability-gate fix attempts |
+| [`skill_evals/stockpy_gate_audit/README.md`](skill_evals/stockpy_gate_audit/README.md) | Eval iterations, description-trigger optimization and pointer test behind the `stockpy-gate-audit` skill |
 
 ### `docs/architecture/` — one file per subsystem
 
