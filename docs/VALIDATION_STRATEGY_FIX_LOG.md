@@ -4331,3 +4331,122 @@ backtest. Recorded here per its "Order of work" step 4 ("either way").
 The fill was a dated amendment made before the download (operator decision of 2026-12-01), limited to one fetch
 and one repeat. The second STOP applies the kill rule: insider data is out of consideration until 2027-12-02.
 No return was computed or read; no threshold was changed. Detail: `docs/experiments/l10_insider.md`.
+
+## 2026-12-12 — Full re-run on main `3a4a9aa8`: seven `paper_rules_*` variants flip to `deployable=True`, `paper_rules_family` FAILs on PBO; why the numbers moved
+
+**Not a gate fix: no threshold, window rule, trial count or flag was changed for this run.**
+
+**Run:** `python -m scripts.refresh_validations --workers 2 --json` on the operator's Mac at main
+`3a4a9aa8` (deployed 2026-12-11 09:02 ET), 2026-12-12 06:06–07:56 ET, 37 strategies, 0 `ohlc_missing`,
+bars from the FMP EOD bar store (PR 2b, #1599) served through 2026-12-11. First full run after
+audit E (#1578: w043 MaxDD first-day loss, w013 FRED one-day release lag), audit F (#1579: w011
+`lgbm_ranker` purge), #1690 (bar store `_ohlc_missing` probe) and the 2026-12-07 EDGAR
+`backfill_edgar_fundamentals.py --tickers all --recompute` (w318).
+
+### `paper_rules_*`: the "FAIL → PASS" flips undo a configuration accident, they are not an improvement
+
+| Entry (single trial unless noted) | Last row before | Sharpe / DSR / MaxDD | `deployable` | 2026-12-12 Sharpe / DSR / MaxDD | `deployable` |
+|---|---|---|---|---|---|
+| `paper_rules_v0_hmm_raw` | 11-21 20:23 UTC | 0.135 / 0.724 / 3.0% | False | 0.756 / 1.000 / 12.3% | True |
+| `paper_rules_v0x_hmm_raw_runup` | 11-21 20:23 UTC | 0.115 / 0.694 / 2.9% | False | 0.769 / 1.000 / 12.1% | True |
+| `paper_rules_v1_hmm_calibrated` | 11-21 20:23 UTC | 0.381 / 0.946 / 3.5% | False | 0.719 / 0.999 / 16.4% | True |
+| `paper_rules_v2_caps` | 11-21 20:23 UTC | 0.446 / 0.971 / 2.1% | False | 0.768 / 1.000 / 12.2% | True |
+| `paper_rules_v3_caps_stop` | 11-21 20:23 UTC | 0.373 / 0.945 / 2.3% | False | 0.715 / 0.999 / 12.3% | True |
+| `paper_rules_v3rx_raw_caps_stop_runup` | 11-21 20:23 UTC | 0.439 / 0.972 / 1.3% | False | 0.831 / 1.000 / 8.6% | True |
+| `paper_rules_v3x_caps_stop_runup` | 11-23 19:59 UTC | 0.312 / 0.906 / 2.5% | False | 0.663 / 0.998 / 12.4% | True |
+| `paper_rules_v3r_raw_caps_stop` | 11-21 20:23 UTC | 0.590 / 0.995 / 1.7% | True | 0.844 / 1.000 / 8.9% | True |
+| `paper_rules_naive_sma200_vix` | 11-21 20:23 UTC | 0.668 / 0.998 / 16.7% | True | 0.690 / 0.999 / 16.8% | True |
+| `paper_rules_no_regime` | 11-21 20:23 UTC | 0.787 / 1.000 / 16.8% | True | 0.777 / 1.000 / 17.4% | True |
+| **`paper_rules_family` (10 trials, 15 effective)** | 11-27 (id 704) | 0.912 / 0.9998 / 8.6%, PBO 0.333 | True | **0.844 / 1.000 / 8.9%, PBO 0.533** | **False** |
+
+Single-trial rows: degenerate PBO, undeflated DSR, `deployable` not authoritative. The family's
+verdict is the one that counts, and it is now an honest FAIL on PBO.
+
+**Why the 11-21 20:23 / 11-23 rows were nearly flat (CONFIRMED).** #1259 (`8f58499c`, 2026-11-21
+09:06 ET) turned `HMM_CREDIT_SPREAD_FEATURE_ENABLED`, `HMM_INFLATION_FEATURE_ENABLED` and
+`HMM_VOL_TERM_SPREAD_FEATURE_ENABLED` on, as code defaults and in the runtime-flags store. At that
+time the replay built its HMM config from the live settings (`PitHmmConfig.from_settings()`, no
+overrides, at `14f40ba9`), and the credit input was `BAMLH0A0HYM2`, which FRED serves only from
+2023. The point-in-time HMM therefore had 653 readings, first on 2024-04-17 (the same-day correction
+`a81c5101` above). A date with no reading gives a NaN multiplier, so the weight is NaN and no entry is
+taken (`validation/paper_rules_replay.py:865`, `:886`). Every HMM variant sat in cash before 2024-04:
+that is the 1–4% MaxDD and the low Sharpe. `N` and `NONE` read no HMM and reproduce their published
+11-20 numbers exactly in the 20:23 rows, which isolates the HMM as the only input that moved. The
+V3X rows of 11-23 (17:02 and 19:59 UTC) ran before #1326 merged (15:38 ET = 20:38 UTC) and still had
+the HY credit series (HMM on 13% of days, recorded in the 11-23 entries above).
+
+**What restored the history (CONFIRMED at the family level, LIKELY for this run's variants).**
+#1274 (`7721caee`, 2026-11-21 18:48 ET) turned the inflation and vol-term inputs back off (code
+defaults; the operator cleared the store the same day). #1326 (`4af2ac2a`, 2026-11-23) made `BAA10Y`
+(FRED from 1986) the default credit series and pinned the replay's credit input to the shipped field
+defaults instead of the live settings (`scripts/refresh_validations.py:3403-3407`). The 2026-11-23
+ensemble family run (#1330, PIT HMM on 5,388 of 5,508 rows from 2005-06-24) and the 2026-11-27 run
+already showed full-history numbers (family Sharpe 0.881 / 0.912). The per-variant entries were not
+re-run then, so 2026-12-12 is their first run since. Audit E (w043, w013), the bar store move (#1599)
+and #1690 all landed after 11-27 and are not needed to explain the recovery. This run's own HMM
+reading count and inflation/vol-term state were not read; they are the LIKELY part.
+
+**The 12-12 variant numbers are not the 11-21 morning numbers back.** The HMM now has the BAA10Y
+credit input, a 6-member fit ensemble (#1330), a 0.03 transition floor (#1313) and the calibration
+cell the test selects (T = 20 shipped since #1370). The variant ranking matches the 11-23/11-27
+family runs (raw-HMM V3R/V3RX on top, calibrated V1/V3/V3X mid-pack), not the 11-21 morning runs
+(V3 on top). The 11-20 17:30 UTC rows (V1 0.839, V2 0.824) are earlier than the documented 11-20 real
+run (12:35–12:50 ET) and LIKELY come from the void warm-start run described in the 2026-11-20 entry;
+they are not a baseline.
+
+**Family PBO 0.333 → 0.533 (UNKNOWN cause).** Between `be8d709df` (11-27) and `3a4a9aa8` the paper-rules
+path gained: the PBO unmeasured-path exclusion (#1564 f0733), the release-lagged score panel (w013,
+#1578), bars from the EOD store (#1599, #1690), the `signals/` changes in #1564, #1587 and #1663 (not
+checked for whether the replayed modules read them), and two more weeks of bars. Not split. The single-trial Sharpes do not show the variants converging: their spread is about
+the same as on 2026-11-21 morning (range 0.18 vs 0.19, variance 0.0030 vs 0.0035), when the family PBO
+was 0.111. The family's Sharpe (0.844) equals V3R's single-trial Sharpe, so the harness LIKELY
+selected V3R again. To settle: read `selection_and_dsr` (per-variant Sharpes, variance, selected
+variant) from `paper_rules_family_paper_rules_diagnostics.json`, then re-run `paper_rules_family`
+with `--end 2026-11-27` at `3a4a9aa8` and at `be8d709df` on the same bar store; bisect with
+`89c18b92^` / `89c18b92` if they differ.
+
+**Consequence:** the live main_pipeline configuration is still **not validated**: the family FAILs, and
+the 2026-11-25/26 caveats (live paper config matches no pre-registered variant; probe sizing and the
+earnings blackout are not replayed) are unchanged.
+
+### Other entries that moved
+
+| Strategy | Before (11-21) | 2026-12-12 | Gate legs | Attribution |
+|---|---|---|---|---|
+| `forecast_direction_arima_hw` | Sharpe −0.038, DSR 0.466, MaxDD 25.3% | Sharpe 0.606, DSR 0.916, MaxDD 12.7% (2021-12-13..2026-12-11) | DSR < 0.95 | UNKNOWN (see below) |
+| `value_quality_edgar_pit` | Sharpe 0.541 | Sharpe 0.426, DSR 0.977, MaxDD 25.5% | Sharpe < 0.5 | LIKELY the 12-07 EDGAR `--recompute` |
+| `macd_trend` | Sharpe 0.559, DSR 0.953 | Sharpe 0.551, DSR 0.947 (window end 2026-12-04) | DSR < 0.95 | UNKNOWN; end date unexplained |
+| `lgbm_ranker` | Sharpe 0.408, DSR 0.842 | Sharpe 0.276, DSR 0.748 | Sharpe, DSR fail | LIKELY w011 purge (#1579) |
+| `timeseries_momentum` | Sharpe 0.492 | Sharpe 0.502 | — | not investigated |
+
+- **`forecast_direction_arima_hw`.** The window is the last 5 years of the run
+  (`scripts/refresh_validations.py:2073`), so it moved three weeks at both ends. The universe is the
+  curated 10 names UNION the live tracked universe, including `watchlist.txt` (`:2005`). Discovery
+  auto-watch (#1603, on since 2026-12-01) adds scan candidates to that file, so the 12-12 universe is
+  LIKELY wider than on 11-21. This entry's verdict depends on the operator's watchlist at run time.
+  Its history (0.616, −0.441, −0.513, −0.224, −0.215, 0.111, −0.038, 0.606 since 2026-09-06) is
+  unstable. To settle: compare `universe_coverage.requested` and the ticker list of the 11-21 and
+  12-12 rows, then re-run with `WATCHLIST` empty and `watchlist.txt` absent.
+- **`value_quality_edgar_pit`.** The adapter reads `pb_ratio`, `roe` and `operating_margin` from
+  `fundamentals_history`. The w318 recompute rewrote stored rows with the all-classes dei share count
+  (`extract_shares`), and rewrote them with every EDGAR extraction change made since they were first
+  written. Which change moved the number is not split. To settle: re-run with a pre-12-07 copy of
+  `fundamentals_history` and `--end 2026-11-20`.
+- **`macd_trend`.** It ends on 2026-12-04 because the end date is the last row of the adapter's
+  index, `X.index[-1]` of the SPY close series. Why SPY's series in `closes_df` stopped there while
+  the paper-rules panel reached 12-11 is not established. Checked 2026-12-12: seven entries end on
+  2026-12-04 (`aroon_trend`, `coppock_momentum`, `garch_vol_target`, `macd_trend`,
+  `relative_strength_xsec`, `rsi14_extremes`, `rsi2_mean_reversion`) and the other 29 on 2026-12-11 (`lgbm_ranker` ends 2026-11-05, not investigated).
+  The bar store holds SPY through 2026-12-11 in both variants, with OHLC filled
+  (`eod_coverage.last_bar`), so a short store is not the cause. Still UNKNOWN; to settle, trace how
+  those seven adapters build their frame. DSR has read
+  0.9493 (11-15), 0.953 (11-21) and 0.947 (12-12): it is straddling the 0.95 line.
+- **`lgbm_ranker`.** The registry adapter retrains a fresh ranker per CPCV fold
+  (`_build_lgbm_ranker_adapter`), so the 2026-12-08 model retrain does not enter this number. The
+  only change on its validation path is w011: it now purges on the real 21-day label end, which can only
+  make the gate harder. Closes the 2026-11-30 PENDING row for the `STRATEGY_REGISTRY` entry; the ML
+  registry rows are separate. To settle the attribution: run `lgbm_ranker` at `69223ffa^` and at
+  `69223ffa` with the same `--end`.
+
+**Docs:** `docs/signals/regime_multiplier.md`, `forecast_alignment.md`, `macd_momentum.md` and
+`lgbm_ranker.md` (Backtest Validation).
