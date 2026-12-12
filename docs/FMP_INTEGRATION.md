@@ -825,6 +825,13 @@ quarantine caches and `lab_2005_bars.pkl` (its last bar is mid-session).
 **Setting.** `EOD_BAR_STORE_ENABLED` (default `true`). `false` is a metered pass-through (each job fetches
 its whole window, nothing is stored) and **stops the lab**.
 
+**NYSE sessions only (2026-12-12).** FMP has answered phantom weekend bars (a Sunday 2026-12-06 bar that
+copies Monday's, for nine symbols; a Saturday 2025-11-08 bar for BEP). `_parse_payload` drops Saturdays,
+Sundays and full-day NYSE closures (`holidays.NYSE`; weekends only if that package is missing) before anything
+is stored or compared, and `_stored` / `read_wide` filter the same dates, so rows already in the store are
+inert. A union-dated frame (`refresh_validations`) would otherwise get a NaN on those days for every other
+symbol. See `docs/known_issues/fmp_eod_phantom_weekend_bars_2026_12.md`.
+
 **The 5-year question (D4).** If FMP serves only five years of EOD history on this plan, full refetches of
 older symbols come back short and are marked `vendor_truncated`, and the lab holds. The coordinator's SPY
 January 2005 probe decides; the store detects the truncation either way.

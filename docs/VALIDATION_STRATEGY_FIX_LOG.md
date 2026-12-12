@@ -4450,3 +4450,10 @@ earnings blackout are not replayed) are unchanged.
 
 **Docs:** `docs/signals/regime_multiplier.md`, `forecast_alignment.md`, `macd_momentum.md` and
 `lgbm_ranker.md` (Backtest Validation).
+
+**Update 2026-12-12 (cause of the 2026-12-04 window ends).** The seven entries whose frame ended on
+2026-12-04 were hit by phantom weekend bars in the FMP bar store (a Sunday 2026-12-06 bar for nine symbols
+made the union-dated frame NaN for SPY, and the rolling-window adapters truncated there). Fixed in code by
+the session filter in `data/eod_bar_store.py`:
+[`docs/known_issues/fmp_eod_phantom_weekend_bars_2026_12.md`](known_issues/fmp_eod_phantom_weekend_bars_2026_12.md).
+The affected verdicts are not re-run yet and need a re-run to confirm them.

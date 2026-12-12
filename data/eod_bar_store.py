@@ -451,6 +451,49 @@ def _empty_frame() -> pd.DataFrame:
                         index=pd.DatetimeIndex([], name="date"))
 
 
+def _non_session_dates(index: pd.DatetimeIndex) -> pd.DatetimeIndex:
+    """The dates in ``index`` that are not NYSE sessions: Saturdays, Sundays and
+    full-day NYSE closures (``holidays.NYSE``, the calendar
+    ``data/historical_store.py::_market_holidays`` uses). FMP has answered
+    phantom weekend bars (a copy of the next or previous session's bar); no
+    reader may ever see one. If ``holidays`` cannot be imported only weekends
+    are dropped: pandas' federal calendar would wrongly close Columbus Day and
+    Veterans Day and delete real bars."""
+    idx = pd.DatetimeIndex(index).normalize()
+    if len(idx) == 0:
+        return idx[:0]
+    bad = idx.dayofweek >= 5
+    closed = _nyse_closures(int(idx.min().year), int(idx.max().year))
+    if closed is not None:
+        bad = bad | idx.isin(closed)
+    return idx[bad]
+
+
+def _nyse_closures(first_year: int, last_year: int) -> Optional[pd.DatetimeIndex]:
+    """Full-day NYSE closures in ``[first_year, last_year]``, or ``None`` when the
+    ``holidays`` package is unavailable (the caller then drops weekends only).
+    Reuses ``historical_store._market_holidays`` (cached per year range), whose
+    own fallback calendar is wrong on Columbus/Veterans Day, so it is called
+    only once ``holidays`` has imported."""
+    try:
+        import holidays as _holidays_pkg  # noqa: F401 - availability check only
+        from data.historical_store import _market_holidays
+
+        return _market_holidays(first_year, last_year)
+    except Exception:  # noqa: BLE001 - no calendar: weekends only, never a wrong closure
+        return None
+
+
+def _drop_non_session(frame: pd.DataFrame) -> pd.DataFrame:
+    """``frame`` without its non-session dates (the same object when none)."""
+    if frame.empty:
+        return frame
+    bad = _non_session_dates(frame.index)
+    if len(bad) == 0:
+        return frame
+    return frame[~frame.index.normalize().isin(bad)]
+
+
 def _parse_payload(payload: Any, end: str) -> pd.DataFrame:
     """FMP rows -> the bar frame (the shared parser, with a missing volume kept
     as NaN). ``[]`` is an empty frame (a definite "no data"); a non-list, or a
@@ -470,6 +513,12 @@ def _parse_payload(payload: Any, end: str) -> pd.DataFrame:
     df.index = pd.DatetimeIndex(df.index).normalize()
     df = df[~df.index.duplicated(keep="last")].sort_index()
     df.index.name = "date"
+    # After the unparseable check, so a phantom never fails a symbol.
+    phantom = _non_session_dates(df.index)
+    if len(phantom):
+        logger.warning("eod bar store: dropped %d non-session bar(s) FMP returned (%s)", len(phantom),
+                       ", ".join(_d(t) for t in phantom[:5]))
+        df = df[~df.index.isin(phantom)]
     df = df[df.index <= pd.Timestamp(end)]
     closes = df["Close"]
     if not bool((closes.notna() & (closes.abs() < float("inf"))).all()):
@@ -864,7 +913,7 @@ class EodBarStore:
             return _empty_frame()
         df = pd.DataFrame(rows, columns=["date"] + _COLUMNS)
         df.index = pd.DatetimeIndex(pd.to_datetime(df.pop("date")), name="date")
-        return df.astype("float64")
+        return _drop_non_session(df.astype("float64"))
 
     @staticmethod
     def _rows(variant: str, symbol: str, frame: pd.DataFrame, fetched_at: str) -> List[Tuple[Any, ...]]:
@@ -1552,6 +1601,7 @@ class EodBarStore:
         out = pd.concat(pieces, axis=1, join="outer") if len(pieces) > 1 else pieces[0]
         out.index = pd.DatetimeIndex(pd.to_datetime(out.index))
         out.columns.name = None
+        out = _drop_non_session(out)
         present = [s for s in syms if s in out.columns]
         return out[present].sort_index().astype("float64")
 
