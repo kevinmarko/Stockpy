@@ -2599,7 +2599,7 @@ class TestMainCLI:
 
 class TestFmpBackedDownloadFunctions:
     @staticmethod
-    def _fmp_eod_payload(prices: List[float], start: str = "2024-01-01") -> List[Dict[str, Any]]:
+    def _fmp_eod_payload(prices: List[float], start: str = "2024-01-02") -> List[Dict[str, Any]]:
         """A real ``dividend-adjusted`` ``/historical-price-eod`` payload
         shape -- a list of per-bar dicts keyed by adjOpen/adjHigh/adjLow/
         adjClose/volume (see data/market_data.py::_fmp_bars_payload_to_df's
