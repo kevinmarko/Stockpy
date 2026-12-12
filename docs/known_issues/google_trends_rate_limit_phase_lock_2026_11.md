@@ -188,3 +188,29 @@ the cooldown opening each time. The operator asked for each term about once a we
   incrementally between full downloads. Never set it below the interval in days.
 - Tests: `tests/test_spread_refresh_trends_weekly.py`.
 
+
+## Addendum 2026-12-12: refresh switched off 12-04 .. 12-12, incremental refresh check
+
+Checked on the live DB and log (2026-12-12):
+
+- **Incremental refresh works.** It was turned on (`GOOGLE_TRENDS_INCREMENTAL_REFRESH_ENABLED=true` in the
+  live `.env`) on 2026-12-01. That day: 58 incremental batches complete, 3 failed, all three on the
+  rate-limit cooldown (CTY twice, AXP), which retries incrementally by design. No splice failures. The
+  scale factor `f` ranged 0.18-6.77 across terms, which is expected: each stored series keeps the scale
+  of its own first window, and the latest ASVI does not depend on `f`.
+- **12-02 .. 12-04 were all full downloads, as intended.** The universe grew from about 109 to about 273
+  terms, and new terms have no stored series yet, so they need a full download first.
+- **No Trends downloads after 2026-12-04 10:24 ET (AEM).** The live `.env` has
+  `GOOGLE_TRENDS_ENABLED=false`, and `PYTRENDS_ENABLED=false` (the per-cycle attention overlay).
+  Nothing records who changed them or why; that morning Google returned 429 on almost every request from
+  both callers, so they were most likely switched off to stop the 429s. The daemon logs nothing while the
+  flag is off (`maybe_refresh_google_trends` returns first), so the gap only shows up in
+  `trends_download_batches`. Because the timer thread is chosen at start-up, turning it back on needs a
+  daemon restart.
+- **Effect.** Terms last refreshed 11-29 .. 12-04 pass the 14-day staleness limit from about 12-13, after
+  which their dashboard `Google_Trends_ASVI` is NaN (display only; nothing trades on it). The series
+  stored before the pause have a matching gap in their batch history; the next full download (7-14 days
+  per term) fills the daily values back in.
+- **Turning it back on** (with the weekly cadence, the 3-an-hour cap, incremental downloads at 1 request
+  each and the pytrends overlay still off) is a few requests an hour against Google's budget of about 216
+  a day. If 429s return, the cooldown stops each pass by itself.
