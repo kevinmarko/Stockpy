@@ -605,6 +605,14 @@ spread stays on and remains unvalidated before 2024-04. Log: `docs/VALIDATION_ST
 > and is below risk-on 0.20 on 27.8% vs 25.3%. Details: `docs/regime_model_tuning_guide.md`,
 > "Temperature back to 20".
 
+### 2026-12-12 full re-run (main `3a4a9aa8`, bars to 2026-12-11)
+
+All ten single-trial `paper_rules_*` entries PASS (not authoritative); `paper_rules_family` FAILs on
+PBO 0.533 (Sharpe 0.844). This is the per-variant entries' first run since the HMM regained its
+pre-2024 history (#1274, #1326). The 11-21/11-23 per-variant FAILs, when the HMM had readings only
+from 2024-04, are superseded, not reversed. The live configuration stays unvalidated. Detail:
+`docs/VALIDATION_STRATEGY_FIX_LOG.md`, 2026-12-12 entry.
+
 ## Module paper sleeve (`module/regime_multiplier`)
 
 A sizing overlay: its score is always 0.0 by design (the HMM multiplier rides in `confidence`), so its sleeve is skipped ("all scores zero or unmeasured"). Since 2026-11-30 the skip reason carries `RegimeMultiplierSignal.sleeve_note`.

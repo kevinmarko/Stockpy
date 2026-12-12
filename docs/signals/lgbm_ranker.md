@@ -445,6 +445,13 @@ and in [`docs/VALIDATION_STRATEGY_FIX_LOG.md`](../VALIDATION_STRATEGY_FIX_LOG.md
 audit group F entry). Write-up:
 [`docs/known_issues/audit_group_f_ml_leakage_2026_11.md`](../known_issues/audit_group_f_ml_leakage_2026_11.md).
 
+### 2026-12-12 re-run after the w011 purge (closes the 2026-11-30 PENDING re-run)
+
+Sharpe 0.276, DSR 0.748 (11-21, before the fix: 0.408 / 0.842); still `deployable=False`. The
+2026-12-08 registry retrain does not feed this number: the adapter retrains a fresh ranker per CPCV
+fold. The ML-registry rows are tracked separately. Detail: `docs/VALIDATION_STRATEGY_FIX_LOG.md`,
+2026-12-12 entry.
+
 ## Module paper sleeve (`module/lgbm_ranker`)
 
 While the model is not deployable (`ml/registry.yaml`, `deployable: false`) every output is the 0.5 fallback, a missing-input placeholder, so the module has no score rows and its sleeve never trades. Since 2026-11-30 `LGBMRankerSignal.unscored_reason()` says why its last `pre_compute` measured nothing (not deployable / no persisted model / feature build or predict failed / no finite rank) and the sleeve's skip reason carries it ("no scores this cycle: N of N outputs were missing-input placeholders: lgbm_ranker model is not deployable ...").

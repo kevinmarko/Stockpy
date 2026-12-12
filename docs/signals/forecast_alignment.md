@@ -252,6 +252,13 @@ for the full write-up, including the two additional structural test-suite bugs
 `STRATEGY_REGISTRY` universe becoming a callable rather than a static list) broke and this pass
 fixed.
 
+### 2026-12-12 re-run
+
+Sharpe 0.606, DSR 0.916 (< 0.95, still FAIL), MaxDD 12.7% over 2021-12-13..2026-12-11 (11-21:
+-0.038 / 0.466 / 25.3%). Not attributed: the 5-year window moved three weeks, and the universe
+unions the live watchlist, which discovery auto-watch has grown since 2026-12-01. Detail:
+`docs/VALIDATION_STRATEGY_FIX_LOG.md`, 2026-12-12 entry.
+
 ## Module paper sleeve (`module/forecast_alignment`)
 
 A missing or fallback forecast is a missing-input placeholder (`is_missing_input`), so it never reaches the score panel or the sleeve. When every name is a placeholder the module has no rows at all (live: no rows on recent days; 0 positives on 2026-11-20..24 while placeholders were still recorded). The likely cause, to confirm on the live dashboard: with `FORECAST_NAIVE_GATE_ENABLED` (default True) the gate admitted no component model, the published forecast is naive and `Forecast_30_Is_Fallback` is True (`Forecast_30_Gated_Naive` says so per row). That is an honest "no model view", not a wiring bug. Since 2026-11-30 the sleeve's skip reason names it: "no scores this cycle: N of N outputs were missing-input placeholders: '0pts: No usable forecast (missing or fallback); neutral'" (payload `unscored`).
