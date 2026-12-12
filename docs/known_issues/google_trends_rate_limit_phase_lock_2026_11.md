@@ -205,8 +205,9 @@ Checked on the live DB and log (2026-12-12):
   Nothing records who changed them or why; that morning Google returned 429 on almost every request from
   both callers, so they were most likely switched off to stop the 429s. The daemon logs nothing while the
   flag is off (`maybe_refresh_google_trends` returns first), so the gap only shows up in
-  `trends_download_batches`. Because the timer thread is chosen at start-up, turning it back on needs a
-  daemon restart.
+  `trends_download_batches`. With a timer interval set (the live daemon runs `interval=3600`) the
+  hourly wake re-reads the flag, so turning it back on needs no restart; a daemon with interval 0 and
+  every timer-thread flag off decides at start-up and does need one.
 - **Effect.** Terms last refreshed 11-29 .. 12-04 pass the 14-day staleness limit from about 12-13, after
   which their dashboard `Google_Trends_ASVI` is NaN (display only; nothing trades on it). The series
   stored before the pause have a matching gap in their batch history; the next full download (7-14 days
@@ -214,3 +215,8 @@ Checked on the live DB and log (2026-12-12):
 - **Turning it back on** (with the weekly cadence, the 3-an-hour cap, incremental downloads at 1 request
   each and the pytrends overlay still off) is a few requests an hour against Google's budget of about 216
   a day. If 429s return, the cooldown stops each pass by itself.
+- **Re-enabled 2026-12-12 07:58 ET** through the runtime-flags store (`GOOGLE_TRENDS_ENABLED=true`,
+  `runtime_flags_writer.write_override`; the `.env` line still says `false`, and the store wins). The
+  daemon was restarted at 07:59 ET; its first pass downloaded NVMI, AEP and AJG (3 = the hourly cap),
+  all complete with no 429. They were full downloads because the three had never been downloaded:
+  never-tried terms sort first, then the overdue terms, which take the incremental path.
