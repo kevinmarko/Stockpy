@@ -137,6 +137,30 @@ def test_a_week_of_hourly_wakes_covers_every_term_about_weekly():
 
 # ── daemon: restart-safe cap, 0 restores old behaviour, fail closed ──────────
 
+class _FetchResult:
+    def __init__(self, windows):
+        self.windows = list(windows or [])
+        self.cut_short = False
+        self.client_error = None
+
+
+@pytest.fixture(autouse=True)
+def _daemon_uses_fetch_windows(monkeypatch):
+    """The daemon calls ``fetch_windows(..., client=build_client())``. These
+    tests still drive it through ``fetch_overlapping_windows`` patches: the
+    shim looks that name up at call time and wraps its list, and the client is
+    a stand-in (no pytrends, no network)."""
+    import data.google_trends_client as client_mod
+
+    def fetch_windows(term, start_date, end_date, window_days=90, overlap_days=30, *, client=None):
+        return _FetchResult(client_mod.fetch_overlapping_windows(
+            term, start_date, end_date, window_days=window_days, overlap_days=overlap_days,
+        ))
+
+    monkeypatch.setattr(client_mod, "fetch_windows", fetch_windows)
+    monkeypatch.setattr(client_mod, "build_client", lambda: object())
+
+
 @pytest.fixture
 def trends(monkeypatch):
     monkeypatch.setattr(settings, "GOOGLE_TRENDS_ENABLED", True)
