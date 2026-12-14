@@ -585,6 +585,56 @@ def test_plan_targets_and_remaining_orders_pure():
 
 
 # ---------------------------------------------------------------------------
+# Exits sell exactly what is held (CMCSA dust, L5, 2026-12-14)
+# ---------------------------------------------------------------------------
+
+def test_exit_sells_the_exact_held_quantity_not_a_truncated_one():
+    """A held 4.0217159999 used to go out as ``_qty`` -> 4.021715, leaving
+    ~1e-6 of dust that no later cycle sold (both tolerances skip it)."""
+    held_q = 4.0217159999
+    assert ls_mod._qty(held_q) == 4.021715  # the truncation that left the dust
+    assert ls_mod.remaining_orders({}, {"CMCSA": held_q}, {"CMCSA": 26.76}) == [("CMCSA", "sell", held_q)]
+
+
+def test_exit_sells_dust_already_held():
+    """The dust the old rule left (9.99999999e-07, worth ~$0.00003) is under
+    both QTY_TOL and NOTIONAL_TOL, yet a name leaving the book is sold whole."""
+    dust = 9.9999999925159955e-07
+    assert ls_mod.remaining_orders({"AAA": 1.0}, {"AAA": 1.0, "CMCSA": dust},
+                                   {"AAA": 10.0, "CMCSA": 26.76}) == [("CMCSA", "sell", dust)]
+    # Under the paper store's own epsilon a quantity is no position: nothing to send.
+    assert ls_mod.remaining_orders({}, {"CMCSA": 5e-10}, {"CMCSA": 26.76}) == []
+
+
+def test_exit_without_a_price_still_sells_the_exact_quantity():
+    # The order loop skips it ("no live quote") until a quote arrives; the plan keeps it.
+    assert ls_mod.remaining_orders({}, {"X": 2.5000004}, {}) == [("X", "sell", 2.5000004)]
+
+
+def test_entry_and_partial_rebalance_still_truncate():
+    # Only exits change: a buy and an out-of-band trim keep the 1e-6 truncation.
+    assert ls_mod.remaining_orders({"A": 10.12345678}, {}, {"A": 1.0}) == [("A", "buy", 10.123456)]
+    assert ls_mod.remaining_orders({"A": 5.0}, {"A": 10.12345678}, {"A": 1.0}) == [("A", "sell", 5.123456)]
+
+
+def test_end_to_end_exit_leaves_no_dust_and_clears_old_dust(lab):
+    """Through the runner and the fake broker: a name outside the target held
+    at a float that truncation would shave, and an old 1e-6 dust holding, are
+    both sold to exactly zero on the fill day."""
+    b = lab["broker"]
+    b.quotes.update({"CCC": 20.0, "DDD": 10.0})
+    b.pos[(LOSERS, "CCC")] = [4.0217159999, 20.0]
+    b.pos[(LOSERS, "DDD")] = [9.9999999925159955e-07, 10.0]
+    b.cash -= 4.0217159999 * 20.0
+    rep = run(lab)
+    assert rep.ran, rep.reason
+    sells = {o.symbol: o.qty for o in b.orders if o.strategy_id == LOSERS and o.side.value == "sell"}
+    assert sells == {"CCC": 4.0217159999, "DDD": 9.9999999925159955e-07}
+    assert b.pos[(LOSERS, "CCC")][0] == 0.0 and b.pos[(LOSERS, "DDD")][0] == 0.0
+    assert set(held(b, LOSERS)) == {"AAA", "BBB"}
+
+
+# ---------------------------------------------------------------------------
 # Rebalance band (operator decision of 2026-12-09): kept names trade only when
 # off target by >= REBALANCE_BAND_FRAC of the target; trims fund entries.
 # ---------------------------------------------------------------------------
