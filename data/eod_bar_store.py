@@ -104,8 +104,12 @@ LOCK_WAIT_SECONDS = 5.0
 #: SQLite busy timeout and WAL journal cap (plan section 3.1).
 BUSY_TIMEOUT_MS = 5000
 JOURNAL_SIZE_LIMIT_BYTES = 64 * 1024 * 1024
-#: Daily mismatch rate above which the store alerts: FMP then revises more than
-#: the newest bar, so rule 1 is too narrow (plan section 3.2).
+#: Share of a job's compares that needed a full refetch (FMP revised stored
+#: history beyond the newest bar) above which the job alerts: rule 1 is then too
+#: narrow (plan section 3.2). A newest-bar-only revision (rule 1's upsert) is
+#: expected and not counted: on 2026-12-06..12 it was ~99% of all mismatches
+#: and alone pushed the raw rate to 28-69% every night
+#: (``docs/known_issues/eod_mismatch_alert_counts_newest_bar_2026_12.md``).
 MISMATCH_ALERT_RATE = 0.20
 #: A rate is only alerted on once this many symbol-variants were compared.
 MISMATCH_ALERT_MIN_COMPARED = 20
@@ -687,6 +691,31 @@ class _JobContext:
     requests: int = 0
     compared: int = 0
     mismatched: int = 0
+    #: Mismatches beyond rule 1's newest-bar upsert (the ones the alert counts).
+    history_revised: int = 0
+    #: Largest relative Close change among rule 1's newest-bar upserts, and its
+    #: symbol-variant (``None`` until one is measured). Measured, not alerted on.
+    newest_max_rel: Optional[float] = None
+    newest_max_at: Optional[str] = None
+
+
+def _note_newest_revision(ctx: "_JobContext", cov: "Coverage", stored: pd.DataFrame,
+                          fetched: pd.DataFrame) -> None:
+    """Record the relative Close change of a rule-1 newest-bar upsert when both
+    closes are finite and the stored one is not ~0 (else nothing: no number is
+    made up)."""
+    day = pd.Timestamp(cov.last_bar)
+    try:
+        old = float(stored.loc[day, "Close"])
+        new = float(fetched.loc[day, "Close"])
+    except (KeyError, TypeError, ValueError):
+        return
+    if not (math.isfinite(old) and math.isfinite(new)) or abs(old) < 1e-12:
+        return
+    rel = abs(new - old) / abs(old)
+    if ctx.newest_max_rel is None or rel > ctx.newest_max_rel:
+        ctx.newest_max_rel = rel
+        ctx.newest_max_at = f"{cov.symbol} {cov.variant} {cov.last_bar}"
 
 
 def _fetch_frame(ctx: "_JobContext", variant: str, symbol: str, lo: str, hi: str) -> pd.DataFrame:
@@ -958,6 +987,8 @@ class EodBarStore:
         if not bad:
             return
         ctx.mismatched += 1
+        if action != "upsert_newest":
+            ctx.history_revised += 1
         pattern = _pattern(bad, compared, newest)
         conn.execute(
             "INSERT INTO eod_mismatch_log (ts_utc, job, variant, symbol, step, pattern, n_compared, n_mismatch, "
@@ -1226,13 +1257,20 @@ class EodBarStore:
         stored = self._stored(conn, cov.variant, cov.symbol, lo, cov.last_bar)
         bad, n = _mismatched_dates(stored, fetched)
         pattern = _pattern(bad, n, cov.last_bar)
-        late_revision = pattern == "newest_only" and pd.Timestamp(cov.last_bar) in fetched.index
+        # A one-bar overlap cannot tell a late revision from a rescale of the
+        # whole history (every compared bar differs either way), so with older
+        # bars stored a lone newest-bar mismatch is a full refetch, not an
+        # upsert that would leave the older bars on the old scale.
+        late_revision = (pattern == "newest_only" and pd.Timestamp(cov.last_bar) in fetched.index
+                         and (n >= 2 or cov.covered_from == cov.last_bar))
         if bad and not late_revision:
             self._log_compare(conn, ctx, cov.variant, cov.symbol, "top_up", bad, n, cov.last_bar, "full_refetch")
             self._full_refetch(conn, ctx, cov, start, end, "top_up")
             return
         self._log_compare(conn, ctx, cov.variant, cov.symbol, "top_up", bad, n, cov.last_bar,
                           "upsert_newest" if bad else "append")
+        if bad:
+            _note_newest_revision(ctx, cov, stored, fetched)
         now = _now_utc_iso()
         with self._tx(conn):
             if bad:
@@ -1354,11 +1392,24 @@ class EodBarStore:
         return True
 
     def _alert_on_mismatch_rate(self, ctx: _JobContext) -> None:
-        if ctx.compared >= MISMATCH_ALERT_MIN_COMPARED and ctx.mismatched / ctx.compared > MISMATCH_ALERT_RATE:
+        """Alert when FMP revised stored history beyond the newest bar for too
+        many symbol-variants. Newest-bar-only revisions (rule 1's upsert) are
+        expected and left out of the rate; they are reported for context."""
+        newest = ctx.mismatched - ctx.history_revised
+        if newest:
+            biggest = ("not measurable" if ctx.newest_max_rel is None
+                       else f"largest Close change {ctx.newest_max_rel:.4%} ({ctx.newest_max_at})")
+            logger.info("eod bar store: job %s: %d newest-bar revisions upserted (rule 1); %s", ctx.name,
+                        newest, biggest)
+        if ctx.compared < MISMATCH_ALERT_MIN_COMPARED:
+            return
+        rate = ctx.history_revised / ctx.compared
+        if rate > MISMATCH_ALERT_RATE:
             _alert("FMP bar mismatch rate high",
-                   f"job {ctx.name}: {ctx.mismatched} of {ctx.compared} compared symbol-variants mismatched "
-                   f"({ctx.mismatched / ctx.compared:.0%} > {MISMATCH_ALERT_RATE:.0%}): FMP revises more than the "
-                   "newest bar (review rule 1, RUNBOOK).")
+                   f"job {ctx.name}: {ctx.history_revised} of {ctx.compared} compares needed a full refetch "
+                   f"(history revised beyond the newest bar, or the newest bar withdrawn) ({rate:.0%} > "
+                   f"{MISMATCH_ALERT_RATE:.0%}; {newest} newest-bar-only revisions not counted): FMP revises "
+                   "more than the newest bar (review rule 1, RUNBOOK).")
 
     # -- the manifest ------------------------------------------------------
     def _last_bars_through(self, variant: str, end: str) -> Dict[str, str]:
@@ -1642,6 +1693,9 @@ class EodBarStore:
                 (since,)).fetchall()]
             out["mismatch_patterns"] = {p: n for p, n in conn.execute(
                 "SELECT pattern, COUNT(*) FROM eod_mismatch_log WHERE ts_utc >= ? GROUP BY pattern",
+                (since,)).fetchall()}
+            out["mismatch_actions"] = {a: n for a, n in conn.execute(
+                "SELECT action, COUNT(*) FROM eod_mismatch_log WHERE ts_utc >= ? GROUP BY action",
                 (since,)).fetchall()}
         return out
 
@@ -2122,6 +2176,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             for r in report["mismatch_rate"]:
                 rate = "n/a" if r["rate"] is None else f"{r['rate']:.1%}"
                 print(f"{r['day_utc']}: {r['mismatched']} of {r['compared']} compared mismatched ({rate})")
+            # The raw rate above includes rule 1's newest-bar upserts (expected).
+            # The actions say what the alert counts: everything but
+            # ``upsert_newest`` (a full refetch). Patterns describe the shape.
+            for label, key in (("actions", "mismatch_actions"), ("patterns", "mismatch_patterns")):
+                counts = report.get(key) or {}
+                if counts:
+                    print(f"mismatch {label} (7 days): " + ", ".join(f"{k} {n}" for k, n in sorted(counts.items())))
         return 0
     if args.cmd == "seed":
         symbols = _read_symbols_file(args.symbols_file)

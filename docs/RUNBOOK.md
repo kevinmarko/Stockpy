@@ -2151,8 +2151,12 @@ runs its bar job in daytime (logged). Any bar-store failure (an incomplete manif
 calendar) is "no targets built; retried next pass".
 
 **First-week mismatch review.** Read `python -m data.eod_bar_store status` daily for the first week: the
-mismatch rate and patterns. Mostly `every_bar` (dividends, splits) is expected; many `scattered` or a rate
-above 20% (the store pushes an alert) means FMP revises more than the newest bar, and rule 1 needs review.
+mismatch rate and patterns. The daily rate is raw: it includes `newest_only` mismatches that rule 1 upserts (a late
+revision of the newest bar), which are expected and were ~99% of mismatches in the first week; each job logs
+how many it upserted and the largest Close change among them. Mostly `every_bar`
+(dividends, splits) is expected too; many `scattered`, or the store's alert (more than 20% of a job's
+symbol-variants revised beyond the newest bar, i.e. full refetches), means FMP revises more than the newest
+bar, and rule 1 needs review.
 
 **Recheck everything.** Stage it as an admitted multi-night job (`python -m data.eod_bar_store audit`), never
 a daytime `--force` loop: the daily and weekly bulk budgets bound it.
