@@ -2966,7 +2966,9 @@ class TestDaemonReviewFixesTimerAndSettings:
 
         assert d._wait_for_interval_overrun("r1") is True
         assert polls["stall"] == 3
-        assert polls["trends"] == 3
+        # The trends pass is started at most once per
+        # _PARKED_TIMER_POLL_SECONDS from this poll (2026-12-14 review, finding 10).
+        assert polls["trends"] == 1
 
     def test_unchanged_interval_reapply_does_not_wake_the_timer(self, tmp_path, monkeypatch):
         """apply_overrides reports every valid store key as applied, so a store
@@ -3050,6 +3052,9 @@ class TestDaemonReviewFixesTimerAndSettings:
 
             def last_attempts(self):
                 return {}
+
+            def count_batches_since(self, since):
+                return 0
 
         monkeypatch.setattr(trends_store_mod, "TrendsStore", _FakeTrendsStore)
         d = OrchestratorDaemon()

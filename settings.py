@@ -6750,8 +6750,10 @@ class Settings(BaseSettings):
         description=(
             "Hours between automated Google Trends refreshes of one term "
             "(168 = about weekly, since 2026-12-01; was 24). Due terms are also "
-            "spread: at most ceil(universe / this) + 1 terms start in any "
-            "rolling hour."
+            "spread: each hourly pass starts at most ceil(universe / this) + 1 "
+            "terms, counted over the last 55 minutes (not 60, because timer "
+            "wakes land a few seconds short of an hour), so two passes a few "
+            "minutes under an hour apart can together start up to twice that."
         ),
     )
     GOOGLE_TRENDS_ENABLED: bool = Field(
@@ -6818,14 +6820,15 @@ class Settings(BaseSettings):
         ),
     )
     GOOGLE_TRENDS_INCREMENTAL_REFRESH_ENABLED: bool = Field(
-        default=False,
+        default=True,
         description=(
             "Refresh a term by downloading only its newest window (1 request) "
             "and splicing it onto the stored series, instead of the whole "
             "year (6 requests). A full download still runs every "
             "GOOGLE_TRENDS_FULL_REFRESH_DAYS. About 4x fewer requests to "
-            "Google, so a large universe can refresh daily. Off = every "
-            "refresh is a full download (the behaviour before 2026-12). "
+            "Google, so a large universe can refresh daily. On by "
+            "default (since 2026-12-14); set False and every refresh is a "
+            "full download (the behaviour before 2026-12). "
             "Display-only data: nothing that trades reads it."
         ),
     )

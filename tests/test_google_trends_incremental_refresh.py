@@ -80,6 +80,30 @@ def _daemon(universe):
     return d
 
 
+class _FetchResult:
+    def __init__(self, windows):
+        self.windows = list(windows or [])
+        self.cut_short = False
+        self.client_error = None
+
+
+@pytest.fixture(autouse=True)
+def _daemon_uses_fetch_windows(monkeypatch):
+    """The daemon calls ``fetch_windows(..., client=build_client())``. These
+    tests still drive it through ``fetch_overlapping_windows`` patches: the
+    shim looks that name up at call time and wraps its list, and the client is
+    a stand-in (no pytrends, no network)."""
+    import data.google_trends_client as client_mod
+
+    def fetch_windows(term, start_date, end_date, window_days=90, overlap_days=30, *, client=None):
+        return _FetchResult(client_mod.fetch_overlapping_windows(
+            term, start_date, end_date, window_days=window_days, overlap_days=overlap_days,
+        ))
+
+    monkeypatch.setattr(client_mod, "fetch_windows", fetch_windows)
+    monkeypatch.setattr(client_mod, "build_client", lambda: object())
+
+
 @pytest.fixture
 def trends_settings(monkeypatch):
     monkeypatch.setattr(settings, "GOOGLE_TRENDS_ENABLED", True)
@@ -281,7 +305,11 @@ def test_store_kind_queries():
 
 
 def test_prune_keeps_the_full_batch_behind_many_incremental_ones():
-    """Counted together, 20 daily splices would prune the only full batch."""
+    """Counted together, 20 daily splices would prune the only full batch.
+
+    Every incremental newer than the newest full one is the splice history the
+    viewer needs (review fix 2026-12-14), so all 20 are kept; the bound by
+    ``keep`` applies to incrementals older than the newest full batch."""
     s = TrendsStore("sqlite:///:memory:")
     t0 = datetime(2026, 11, 1)
     full = _record(s, "AAL", BATCH_KIND_FULL, t0)
@@ -289,7 +317,12 @@ def test_prune_keeps_the_full_batch_behind_many_incremental_ones():
     s.prune_raw_batches("AAL", keep=14)
     left = {r.window_id.split("/")[0] for r in s.load_raw_windows("AAL")}
     assert full in left
-    assert left == {full, *incs[-14:]}
+    assert left == {full, *incs}
+    # older incrementals (before a newer full batch) still prune by keep
+    full2 = _record(s, "AAL", BATCH_KIND_FULL, t0 + timedelta(days=30))
+    s.prune_raw_batches("AAL", keep=14)
+    left = {r.window_id.split("/")[0] for r in s.load_raw_windows("AAL")}
+    assert left == {full, full2, *incs[-14:]}
 
 
 # ── Daemon end to end ─────────────────────────────────────────────────────

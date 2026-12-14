@@ -2563,6 +2563,14 @@ def _apply_google_trends_asvi(dashboard_df: pd.DataFrame, *, now: Optional[datet
         stale_after = timedelta(hours=stale_after_hours())
         summary = store.stitched_summary()
         stale_skipped: list[str] = []
+        # One bulk read (one connection) for every fresh term, instead of one
+        # NullPool connection per symbol. Stale/unknown terms are not read.
+        fresh = [
+            sym for sym in symbols
+            if (summary.get(sym) or {}).get("stitched_at") is not None
+            and not (now - summary[sym]["stitched_at"] > stale_after)
+        ]
+        bulk_rows: dict = store.get_stitched_rows_bulk(fresh) if fresh else {}
 
         max_seconds = max(0.0, float(settings.GOOGLE_TRENDS_MAX_SECONDS_PER_CYCLE))
         deadline = _time.monotonic() + max_seconds
@@ -2587,13 +2595,15 @@ def _apply_google_trends_asvi(dashboard_df: pd.DataFrame, *, now: Optional[datet
                 if now - stitched_at > stale_after:
                     stale_skipped.append(sym)
                     continue
-                stitched_data = store.get_stitched_series(sym)
+                stitched_data = bulk_rows.get(sym)
                 if stitched_data:
                     dates = [d["date"] for d in stitched_data]
                     values = [float(d["value"]) for d in stitched_data]
                     svi_series = pd.Series(values, index=dates)
-                    
-                    asvi_series = ASVICalculator.compute_asvi(svi_series)
+
+                    # Only the last valid value is kept: the tail variant is
+                    # bit-identical for it (see ASVICalculator.compute_asvi_tail).
+                    asvi_series = ASVICalculator.compute_asvi_tail(svi_series)
                     if not asvi_series.empty:
                         valid_asvi = asvi_series.dropna()
                         if not valid_asvi.empty:

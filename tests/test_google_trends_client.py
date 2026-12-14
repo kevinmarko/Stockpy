@@ -82,7 +82,9 @@ def test_fetch_success():
 
 
 def test_fetch_retries_and_cooldown():
-    """Test that failed requests trigger retries and eventually the cooldown."""
+    """A 429 is not retried: the failure is counted, the cooldown opens at
+    once and the download stops (review fix 6; it used to retry the same
+    window after 5 s and 10 s, outside the shared request slot)."""
     mock_trend_req = MagicMock()
     mock_instance = mock_trend_req.return_value
     mock_instance.interest_over_time.side_effect = Exception("HTTP 429 Too Many Requests")
@@ -97,14 +99,14 @@ def test_fetch_retries_and_cooldown():
     ):
         with patch.dict("sys.modules", {"pytrends": MagicMock(), "pytrends.request": _pytrends_module(mock_trend_req)}):
             with mock.patch("data.google_trends_client.time.sleep"):
-                # W1 triggers attempt 0 (fail), attempt 1 (fail) -> 2 failures total.
-                # Cooldown threshold is 2, so cooldown triggers!
+                # W1 gets a 429 -> no retry, cooldown opens at once.
                 results = google_trends_client.fetch_overlapping_windows(
                     "AAPL", "2023-01-01", "2023-06-01"
                 )
 
                 assert results == []
-                assert mock_instance.interest_over_time.call_count == 2
+                assert mock_instance.interest_over_time.call_count == 1
+                assert google_trends_client.is_in_cooldown() is True
 
                 # Second fetch should immediately return [] due to cooldown
                 mock_instance.interest_over_time.reset_mock()

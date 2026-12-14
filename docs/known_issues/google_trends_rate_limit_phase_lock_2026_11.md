@@ -220,3 +220,34 @@ Checked on the live DB and log (2026-12-12):
   daemon was restarted at 07:59 ET; its first pass downloaded NVMI, AEP and AJG (3 = the hourly cap),
   all complete with no 429. They were full downloads because the three had never been downloaded:
   never-tried terms sort first, then the overdue terms, which take the incremental path.
+
+## Addendum 2026-12-14: review fixes
+
+A code review of the Trends refresh (speed, bugs, improvements) found 14 issues; all were fixed in one PR
+(plan: `.claude/google_trends_review_fixes_implementation_plan.md`, walkthrough:
+`.claude/google_trends_review_fixes_walkthrough.md`). The ones that change behavior:
+
+- **A 429 is not retried.** It opens the client's cooldown at once and stops the pass; windows already
+  fetched are kept as a PARTIAL batch. Before, the client retried after 5 s and 10 s outside the shared
+  pacing, which kept asking a server that had just said to slow down. Timeouts, connection errors and
+  5xx still retry, capped at 5 tries and 60 s per sleep, each through `wait_for_request_slot()`.
+- **A client that cannot be built opens the cooldown** and stops the pass (recorded as a rate-limit
+  failure, so the term stays due). One client is built per pass and shared by its terms; its cookie
+  GET is paced.
+- **Failed splices and stored-series read errors retry next pass**, not a whole interval (168 h) later,
+  which had let a term run past the 14-day staleness limit. The stored series is read strictly before
+  the fetch, so a DB error costs Google nothing.
+- **One transaction per batch.** The batch row, its raw windows and the replacement stitched series
+  commit together; a prune error is logged, never recorded as a failed attempt.
+- **Degenerate seams near the end fail the batch.** A full stitch whose zero-volume overlap falls inside
+  the latest ASVI's 12-week baseline (85 days) raises `DegenerateSeamError` instead of joining at a
+  made-up scale.
+- **Cheaper idle wakes.** The hourly cap is checked against the last pass's universe size before the
+  universe is built, and the interval-overrun poll starts the Trends pass at most once an hour instead of
+  every 5 s.
+- **Reads.** The dashboard ASVI step and the terms view read every term's series in one query
+  (`get_stitched_rows_bulk`) and compute ASVI over the last 85 rows only; batch reads use the index;
+  staleness has a 48 h floor when the interval setting is bad; prune keeps the full batch that newer
+  incremental batches were spliced onto.
+- **Default changed:** `GOOGLE_TRENDS_INCREMENTAL_REFRESH_ENABLED` now defaults to `true` (the live
+  `.env` already had it on).

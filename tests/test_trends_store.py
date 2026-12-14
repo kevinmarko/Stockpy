@@ -158,8 +158,12 @@ def test_last_attempts_reports_latest_attempt_and_latest_complete():
     _record(store, "ABR", "only_fail", t0, status=BATCH_FAILED)
 
     out = store.last_attempts()
-    assert out["AAL"] == {"attempt": t0 + timedelta(hours=2), "complete": t0, "rate_limited": False}
-    assert out["ABR"] == {"attempt": t0, "complete": None, "rate_limited": False}
+    assert out["AAL"] == {
+        "attempt": t0 + timedelta(hours=2), "complete": t0, "rate_limited": False, "reason": "test",
+    }
+    assert out["ABR"] == {
+        "attempt": t0, "complete": None, "rate_limited": False, "reason": "test",
+    }
 
 
 def test_last_attempts_flags_a_latest_attempt_cut_short_by_the_rate_limit():

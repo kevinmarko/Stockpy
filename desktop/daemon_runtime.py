@@ -122,9 +122,10 @@ def _import_time_store_keys() -> tuple[Optional[str], set[str]]:
 
 
 def _google_trends_hourly_cap(universe_size: int, interval_hours: float) -> Optional[int]:
-    """Most Google Trends terms that may start in one rolling hour:
-    ``ceil(universe_size * 1 h / interval_hours) + 1`` (the +1 absorbs rounding
-    so the universe still fits inside one interval). ``None`` (uncapped) when
+    """Most Google Trends terms that may start per pass, counted over the last
+    55 minutes (br15-005; so up to twice this can start in one clock hour when
+    two passes straddle it): ``ceil(universe_size * 1 h / interval_hours) + 1``
+    (the +1 absorbs rounding so the universe still fits inside one interval). ``None`` (uncapped) when
     ``interval_hours`` is not a positive finite number. Computed from the
     universe and the interval, never a fixed number."""
     try:
@@ -168,14 +169,26 @@ def _google_trends_due_terms(
     a 233-term universe on a 168 h interval starts about 3 an hour and covers
     the whole universe in a week) at most ``hourly_cap - started_last_hour``
     terms are returned. ``started_last_hour`` is how many batches already
-    started in the last hour (``TrendsStore.count_batches_since``). The cap also
+    started in the last 55 minutes (``TrendsStore.count_batches_since``; see
+    ``_google_trends_hourly_cap`` for why 55, and why two passes can then start
+    up to twice the cap inside one clock hour). The cap also
     bounds rate-limited terms, which stay due at once but no longer all retry
     in one burst. ``hourly_cap=None`` (the default, and what an
     ``interval_hours`` of 0 gives) is uncapped.
 
-    Order: rate-limited terms first, then never-attempted, then oldest
-    attempt; ties by name. A universe larger than the cap is covered
-    round-robin. ``max_terms < 1`` is treated as 1.
+    **Retry soon.** A term whose latest attempt's ``reason`` starts with
+    ``INCREMENTAL_SPLICE_FAILED`` or ``STORED_SERIES_READ_FAILED``
+    (``_google_trends_retry_soon``) is also due at once, right after the
+    rate-limited terms. A failed splice asks for a full download; waiting a
+    whole interval (168 h) for it let the stored series run past the 14-day
+    staleness limit. It cannot loop: that next download is full, and a full
+    batch never writes either reason. A stored-series read error costs Google
+    nothing (the read happens before the fetch). Both still count against
+    ``hourly_cap``.
+
+    Order: rate-limited terms first, then retry-soon terms, then
+    never-attempted, then oldest attempt; ties by name. A universe larger
+    than the cap is covered round-robin. ``max_terms < 1`` is treated as 1.
     """
     interval = timedelta(hours=max(0.0, interval_hours))
     limit = max(1, int(max_terms))
@@ -191,9 +204,12 @@ def _google_trends_due_terms(
         if rate_limited:
             due.append((0, attempt, term))
             continue
+        if attempt is not None and _google_trends_retry_soon(info.get("reason")):
+            due.append((1, attempt, term))
+            continue
         if attempt is not None and now - attempt < interval:
             continue
-        due.append((1, attempt or datetime.min, term))
+        due.append((2, attempt or datetime.min, term))
     due.sort()
     # br15-004: while Google keeps rate-limiting, the same rate-limited terms
     # were due at once and sorted first, so they took every slot each pass and
@@ -201,7 +217,7 @@ def _google_trends_due_terms(
     # has room for two or more and both kinds are due, keep at least one slot
     # for a term that is not a rate-limit retry.
     limited = [term for kind, _, term in due if kind == 0]
-    rest = [term for kind, _, term in due if kind == 1]
+    rest = [term for kind, _, term in due if kind != 0]
     if limit >= 2 and limited and rest:
         take_limited = limited[: limit - 1]
         return take_limited + rest[: limit - len(take_limited)]
@@ -213,6 +229,34 @@ def _google_trends_due_terms(
 #: reads it back: that term's next download is full. A rate-limited or empty
 #: incremental download does not use it, so it simply retries incrementally.
 INCREMENTAL_SPLICE_FAILED = "incremental splice failed"
+
+#: Start of a failed batch's ``reason`` when the term's stored stitched series
+#: could not be read for an incremental splice (a DB error, read with
+#: ``TrendsStore.get_stitched_series_strict``). An ordinary error, not a
+#: splice failure: it says nothing about the term's data, so the next
+#: download stays incremental. Read before the fetch, so it costs Google
+#: nothing, and retried on the next pass (``_google_trends_retry_soon``).
+STORED_SERIES_READ_FAILED = "error: stored series read failed"
+
+#: Days before a full stitch's last date inside which a degenerate seam (an
+#: overlap with no search volume on one side) fails the batch instead of being
+#: joined at a made-up scale factor. The dashboard ASVI step calls
+#: ``ASVICalculator.compute_asvi(svi_series)`` with its default
+#: ``lookback_weeks=12``, so the latest ASVI's baseline spans the last 12 * 7
+#: days; the +1 covers the seam's own day.
+_ASVI_BASELINE_GUARD_DAYS = 12 * 7 + 1
+
+
+def _google_trends_retry_soon(reason: Optional[str]) -> bool:
+    """True when a term's latest attempt failed in a way that should be
+    retried on the next pass rather than a whole interval later (see
+    ``_google_trends_due_terms``)."""
+    return bool(reason) and (
+        reason.startswith(INCREMENTAL_SPLICE_FAILED)
+        or reason.startswith(STORED_SERIES_READ_FAILED)
+    )
+
+
 
 
 def _google_trends_full_refresh_period(term: str, full_refresh_days: int) -> timedelta:
@@ -616,6 +660,10 @@ class OrchestratorDaemon:
         # One TrendsStore per daemon, built lazily on the first Google Trends
         # pass and reused (same pattern as _run_history_store).
         self._trends_store: Optional[Any] = None
+        # Universe size the last Google Trends pass saw, so the next pass can
+        # check its hourly cap before building the universe (finding 10:
+        # most wakes find the hour used up).
+        self._trends_universe_size: Optional[int] = None
         # Keys maybe_refresh_settings() last saw applied from the store, so a
         # key another process deletes from it can be reverted to its
         # .env/default baseline instead of keeping its stale override. The
@@ -1706,9 +1754,10 @@ class OrchestratorDaemon:
         attempt is older than ``GOOGLE_TRENDS_REFRESH_INTERVAL_HOURS`` (default
         168 h: about once a week per term; see ``_google_trends_due_terms``).
         Each pass takes at most ``GOOGLE_TRENDS_MAX_TERMS_PER_PASS`` due terms,
-        oldest attempt first, and no more than the rolling hourly cap
-        (``ceil(universe / interval_hours) + 1`` starts in any hour, counted from
-        ``trends_download_batches``), so a large universe trickles out evenly over
+        oldest attempt first, and no more than the hourly cap
+        (``ceil(universe / interval_hours) + 1`` starts, counted from
+        ``trends_download_batches`` over the last 55 minutes, so two passes can
+        start up to twice that in one clock hour), so a large universe trickles out evenly over
         the week instead of bursting. This method runs once per timer wake (the
         orchestrator cycle, hourly by default), so the hourly cap is also about
         the per-pass count.
@@ -1720,9 +1769,11 @@ class OrchestratorDaemon:
 
         **One batch per term per pass.** The windows fetched together share a
         ``batch_id`` and are recorded with their status. Only a *complete*
-        batch (every planned window returned) is stitched. The stitch then
-        replaces the term's stored series in one transaction, so no older,
-        differently-scaled days are left behind. Raw rows are pruned to the
+        batch (every planned window returned) is stitched. The batch row, its
+        raw windows and the stitch (replacing the term's stored series, so no
+        older, differently-scaled days are left behind) are written in one
+        transaction. One pytrends client is built per pass and shared by its
+        terms; a client that cannot be built stops the pass like a 429. Raw rows are pruned to the
         newest ``GOOGLE_TRENDS_RAW_RETENTION_BATCHES`` complete batches.
 
         If the client's 429 cooldown opens, the pass stops. The terms not
@@ -1747,7 +1798,8 @@ class OrchestratorDaemon:
             import pandas as pd
 
             from data.google_trends_client import (
-                fetch_overlapping_windows,
+                build_client,
+                fetch_windows,
                 is_in_cooldown,
                 plan_windows,
             )
@@ -1768,13 +1820,11 @@ class OrchestratorDaemon:
             if store is None:
                 store = TrendsStore()
                 self._trends_store = store
-            universe = self._google_trends_universe()
-            if not universe:
-                return
 
             # The batch table stores naive UTC datetimes (SQLite DateTime has
             # no time zone), so every comparison here is naive UTC too.
             now = datetime.now(timezone.utc).replace(tzinfo=None)
+            interval_hours = float(settings.GOOGLE_TRENDS_REFRESH_INTERVAL_HOURS)
             # br15-005: 55 minutes, not 60. Wakes come about an hour apart and can
             # land a few seconds short of it, so a 60-minute window still saw the
             # previous pass's batches and the cap skipped this pass entirely.
@@ -1787,15 +1837,33 @@ class OrchestratorDaemon:
                     "downloads; skipping the pass."
                 )
                 return
+            # Cheap check first: with the cap already used up (most wakes, and
+            # every overrun poll), skip the universe build and last_attempts().
+            # The cap comes from the universe size the last pass saw; a
+            # universe that grew since can only raise the cap by a term or so,
+            # which delays that one extra start by one pass at most.
+            cached_size = self._trends_universe_size
+            if cached_size is not None:
+                cached_cap = _google_trends_hourly_cap(cached_size, interval_hours)
+                if cached_cap is not None and started_last_hour >= cached_cap:
+                    logger.debug(
+                        "maybe_refresh_google_trends: hourly cap used up (%d of %d); "
+                        "skipping the pass.", started_last_hour, cached_cap,
+                    )
+                    return
+
+            universe = self._google_trends_universe()
+            if not universe:
+                return
+            self._trends_universe_size = len(universe)
+
             due = _google_trends_due_terms(
                 universe,
                 store.last_attempts(),
                 now,
-                interval_hours=float(settings.GOOGLE_TRENDS_REFRESH_INTERVAL_HOURS),
+                interval_hours=interval_hours,
                 max_terms=int(settings.GOOGLE_TRENDS_MAX_TERMS_PER_PASS),
-                hourly_cap=_google_trends_hourly_cap(
-                    len(universe), float(settings.GOOGLE_TRENDS_REFRESH_INTERVAL_HOURS),
-                ),
+                hourly_cap=_google_trends_hourly_cap(len(universe), interval_hours),
                 started_last_hour=started_last_hour,
             )
             if not due:
@@ -1849,6 +1917,14 @@ class OrchestratorDaemon:
                 ),
             )
 
+            def _now() -> datetime:
+                return datetime.now(timezone.utc).replace(tzinfo=None)
+
+            # One pytrends client for the whole pass, built on the first term
+            # that needs it (its constructor sends a cookie GET, which used to
+            # go out unpaced once per term).
+            client: Any = None
+
             # Each symbol is isolated in its own try/except so one bad symbol
             # (a malformed stitcher input, a transient DB write error, ...)
             # never aborts the remaining symbols in this pass -- matching this
@@ -1868,16 +1944,53 @@ class OrchestratorDaemon:
                 windows_expected = (
                     windows_expected_inc if kind == BATCH_KIND_INCREMENTAL else windows_expected_full
                 )
+                stop_pass = False
                 try:
                     batch_id = new_batch_id(kind)
-                    started_at = datetime.now(timezone.utc).replace(tzinfo=None)
-                    series_list = fetch_overlapping_windows(
-                        sym,
-                        inc_start_date if kind == BATCH_KIND_INCREMENTAL else start_date,
-                        end_date,
-                        window_days=window_days, overlap_days=overlap_days,
-                    )
-                    finished_at = datetime.now(timezone.utc).replace(tzinfo=None)
+                    started_at = _now()
+
+                    stored_rows: Optional[list[dict]] = None
+                    if kind == BATCH_KIND_INCREMENTAL:
+                        # Read the stored series BEFORE the fetch, strictly: a
+                        # DB error is an ordinary error (retried next pass, at
+                        # no cost to Google), not a splice failure.
+                        try:
+                            stored_rows = store.get_stitched_series_strict(sym)
+                        except Exception as read_exc:  # noqa: BLE001
+                            reason = (
+                                f"{STORED_SERIES_READ_FAILED}: "
+                                f"{type(read_exc).__name__}: {read_exc}"
+                            )[:500]
+                            logger.warning(
+                                "maybe_refresh_google_trends: %s for %s", reason, sym,
+                            )
+                            store.record_batch(
+                                batch_id=batch_id, query_term=sym,
+                                started_at=started_at, finished_at=_now(),
+                                windows_expected=windows_expected, windows=[],
+                                status=BATCH_FAILED, reason=reason,
+                            )
+                            continue
+
+                    if client is None:
+                        client = build_client()
+                    if client is None:
+                        result = None
+                        client_error = "could not build a Google Trends client"
+                        series_list: list = []
+                        cut_short = False
+                    else:
+                        result = fetch_windows(
+                            sym,
+                            inc_start_date if kind == BATCH_KIND_INCREMENTAL else start_date,
+                            end_date,
+                            window_days=window_days, overlap_days=overlap_days,
+                            client=client,
+                        )
+                        client_error = getattr(result, "client_error", None)
+                        series_list = list(getattr(result, "windows", None) or [])
+                        cut_short = bool(getattr(result, "cut_short", False))
+                    finished_at = _now()
 
                     windows: list[tuple[str, list[dict]]] = []
                     clean_series: list = []
@@ -1894,14 +2007,22 @@ class OrchestratorDaemon:
                         ))
                         clean_series.append(series)
 
-                    cooling_down = is_in_cooldown()
+                    cooling_down = cut_short or is_in_cooldown()
                     stitched_rows: list[dict] = []
-                    if kind == BATCH_KIND_INCREMENTAL and windows_expected and len(windows) == windows_expected:
+                    if client_error:
+                        # No client (network down, pytrends failing to
+                        # start): says nothing about the term. Recorded as a
+                        # rate-limit stop so the term stays due at once, and
+                        # the pass stops instead of burning every due term.
+                        status = BATCH_FAILED
+                        reason = f"{RATE_LIMIT_REASON}: client unavailable: {client_error}"[:500]
+                        stop_pass = True
+                    elif kind == BATCH_KIND_INCREMENTAL and windows_expected and len(windows) == windows_expected:
                         # Splice the newest window onto the stored series.
                         # A splice that cannot be scaled is a failed batch
                         # whose reason asks for a full download next.
                         try:
-                            stored = GoogleTrendsStitcher.rows_to_series(store.get_stitched_series(sym))
+                            stored = GoogleTrendsStitcher.rows_to_series(stored_rows or [])
                             spliced, meta = GoogleTrendsStitcher.splice_newest_window(
                                 stored, clean_series[-1], min_overlap_days=min_overlap_days,
                             )
@@ -1923,10 +2044,15 @@ class OrchestratorDaemon:
                     elif windows_expected and len(windows) == windows_expected:
                         # Stitch before recording, so a batch is only marked
                         # complete once its stitch exists. A stitch that
-                        # raises (e.g. adjacent windows with no shared dates)
-                        # or comes back empty marks the batch failed instead.
+                        # raises (adjacent windows with no shared dates, or a
+                        # degenerate seam inside the latest ASVI baseline:
+                        # DegenerateSeamError) or comes back empty marks the
+                        # batch failed and leaves the stored series alone.
                         try:
-                            stitched = GoogleTrendsStitcher.stitch_multiple_intervals(clean_series)
+                            stitched = GoogleTrendsStitcher.stitch_multiple_intervals(
+                                clean_series,
+                                fail_on_degenerate_seam_within_days=_ASVI_BASELINE_GUARD_DAYS,
+                            )
                             stitched_rows = [
                                 {"date": d.date(), "value": float(v)}
                                 for d, v in stitched.dropna().items()
@@ -1956,6 +2082,8 @@ class OrchestratorDaemon:
                             else "no data returned (or pytrends unavailable; see log)"
                         )
 
+                    # The batch, its raw windows and (when complete) the new
+                    # stitched series commit together or not at all.
                     store.record_batch(
                         batch_id=batch_id,
                         query_term=sym,
@@ -1965,38 +2093,26 @@ class OrchestratorDaemon:
                         windows=windows,
                         status=status,
                         reason=reason,
+                        stitched_rows=stitched_rows if status == BATCH_COMPLETE else None,
+                        stitched_at=finished_at,
                     )
-
-                    if status == BATCH_COMPLETE:
-                        store.save_stitched_series(sym, stitched_rows, finished_at, replace=True)
-                    else:
+                    if status != BATCH_COMPLETE:
                         logger.warning(
                             "maybe_refresh_google_trends: %s batch for %s (%s); "
                             "stored series left unchanged",
                             status, sym, reason,
                         )
-                    # After every batch, so a term that never completes does
-                    # not accumulate partial/failed raw rows forever.
-                    store.prune_raw_batches(
-                        sym, int(settings.GOOGLE_TRENDS_RAW_RETENTION_BATCHES)
-                    )
-
-                    if cooling_down:
-                        logger.warning(
-                            "maybe_refresh_google_trends: rate-limit cooldown open; "
-                            "stopping this pass after %s. Remaining terms stay due.",
-                            sym,
-                        )
-                        break
+                    stop_pass = stop_pass or cooling_down
                 except Exception as sym_exc:  # noqa: BLE001 - one bad symbol must not abort the rest
                     logger.warning(
                         "maybe_refresh_google_trends: symbol %s failed: %s", sym, sym_exc
                     )
                     # Record the attempt so the schedule moves on. Without a
                     # batch row the term would look never-attempted and be
-                    # retried first on every wake.
+                    # retried first on every wake. record_batch writes in one
+                    # transaction, so a failed write above left nothing behind.
                     try:
-                        failed_at = datetime.now(timezone.utc).replace(tzinfo=None)
+                        failed_at = _now()
                         store.record_batch(
                             batch_id=new_batch_id(kind),
                             query_term=sym,
@@ -2012,6 +2128,27 @@ class OrchestratorDaemon:
                             "maybe_refresh_google_trends: could not record failure for %s: %s",
                             sym, rec_exc,
                         )
+
+                # After every attempt, so a term that never completes does not
+                # accumulate partial/failed raw rows forever. Housekeeping: a
+                # prune error is logged and never becomes a failed attempt.
+                try:
+                    store.prune_raw_batches(
+                        sym, int(settings.GOOGLE_TRENDS_RAW_RETENTION_BATCHES)
+                    )
+                except Exception as prune_exc:  # noqa: BLE001
+                    logger.warning(
+                        "maybe_refresh_google_trends: could not prune raw batches for %s: %s",
+                        sym, prune_exc,
+                    )
+
+                if stop_pass:
+                    logger.warning(
+                        "maybe_refresh_google_trends: rate-limit cooldown open or no "
+                        "client; stopping this pass after %s. Remaining terms stay due.",
+                        sym,
+                    )
+                    break
         except Exception as exc:
             logger.warning("maybe_refresh_google_trends: unexpected failure: %s", exc)
 
@@ -2703,6 +2840,11 @@ class OrchestratorDaemon:
             record = self._run_history.get(run_id) if run_id else None
         if record is None or record.reason != "interval":
             return False
+        # Finding 10: the trends pass is started at most once per
+        # _PARKED_TIMER_POLL_SECONDS from this poll, not every
+        # _INTERVAL_OVERRUN_POLL_SECONDS, so a long cycle does not re-run it
+        # (a DB count, and possibly a universe build) every few seconds.
+        last_trends_kick: Optional[float] = None
         while self.is_running:
             if self._wake_event.wait(timeout=_INTERVAL_OVERRUN_POLL_SECONDS):
                 return False  # interval change or shutdown: re-check at the top
@@ -2713,7 +2855,10 @@ class OrchestratorDaemon:
             # stall alert could never fire from an interval-only daemon.
             self._start_background_stall_check()
             self._start_background_memory_check()
-            self._start_background_google_trends_refresh()
+            now_mono = _monotonic()
+            if last_trends_kick is None or now_mono - last_trends_kick >= _PARKED_TIMER_POLL_SECONDS:
+                last_trends_kick = now_mono
+                self._start_background_google_trends_refresh()
             self.maybe_run_scheduled_robinhood_login()
         return not self._stop_event.is_set()
 

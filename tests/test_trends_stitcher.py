@@ -216,7 +216,8 @@ class TestGoogleTrendsStitcherScalingMetadata:
 
         # overlapStart/overlapEnd are deliberately NOT separate keys -- they're
         # trivially derivable from overlap_dates (see get_scaling_metadata's docstring).
-        assert set(meta.keys()) == {"overlap_dates", "f"}
+        assert set(meta.keys()) == {"overlap_dates", "f", "degenerate"}
+        assert meta["degenerate"] is False
         assert meta["overlap_dates"][0] == pd.Timestamp("2026-03-15")
         assert meta["overlap_dates"][-1] == pd.Timestamp("2026-03-31")
 

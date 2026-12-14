@@ -228,6 +228,28 @@ class TrendsStore:
                         stitched_at=stitched_at
                     ))
 
+    def get_stitched_series_strict(self, query_term: str) -> list[dict]:
+        """A term's stored stitched series, ordered by date, like
+        ``get_stitched_series`` but **raising** on a DB error instead of
+        returning ``[]``.
+
+        The daemon's incremental splice reads the stored series with this: a
+        swallowed error read as "no stored series" and was recorded as an
+        incremental splice failure, which says something about the term's data
+        that is not true. ``[]`` here means the term really has no rows.
+        """
+        session = self.Session()
+        try:
+            rows = (
+                session.query(StitchedGoogleTrends)
+                .filter_by(query_term=query_term)
+                .order_by(StitchedGoogleTrends.date.asc())
+                .all()
+            )
+            return [{"date": r.date, "value": r.value} for r in rows]
+        finally:
+            session.close()
+
     def get_stitched_series(self, query_term: str, as_of: Optional[datetime] = None) -> list[dict]:
         try:
             session = self.Session()
@@ -256,16 +278,41 @@ class TrendsStore:
         windows: list[tuple[str, list[dict]]],
         status: str,
         reason: Optional[str] = None,
+        stitched_rows: Optional[list[dict]] = None,
+        stitched_at: Optional[datetime] = None,
     ) -> None:
-        """Write one download batch and its raw windows in one transaction.
+        """Write one download batch, its raw windows and (for a complete batch)
+        the term's new stitched series in **one** transaction.
 
         ``windows`` is ``[(window_id, [{"date", "value"}, ...]), ...]`` with
         ids from ``batch_window_id``. The ids are new for every batch, so rows
         are inserted directly rather than upserted one query per row like
         ``insert_raw_window``.
+
+        ``stitched_rows`` (only with ``status == BATCH_COMPLETE``) replaces the
+        term's stored stitched series, exactly like
+        ``save_stitched_series(..., replace=True)``, stamped ``stitched_at``
+        (default ``finished_at``). Writing the batch and the series together
+        means a batch is never marked complete without the series it
+        produced: the two used to commit separately, so a failed series save
+        left a COMPLETE batch over the old series (and the caller then
+        recorded a second, FAILED batch for the same download).
+
+        Raises ``ValueError`` before writing anything when ``stitched_rows``
+        is given with a non-complete status, or is empty: replacing a series
+        with nothing would wipe it (the same rule as ``save_stitched_series``).
         """
         if self._readonly:
             raise RuntimeError("TrendsStore is read-only")
+        if stitched_rows is not None:
+            if status != BATCH_COMPLETE:
+                raise ValueError(
+                    f"stitched rows are only stored with a complete batch, not {status!r}"
+                )
+            if not stitched_rows:
+                raise ValueError(
+                    f"refusing to replace {query_term}'s stitched series with an empty one"
+                )
         with session_scope(self.Session) as session:
             session.add(TrendsDownloadBatch(
                 batch_id=batch_id,
@@ -287,6 +334,20 @@ class TrendsStore:
                         downloaded_at=finished_at,
                     )
                     for row in rows
+                )
+            if stitched_rows is not None:
+                stamp = stitched_at or finished_at
+                session.query(StitchedGoogleTrends).filter_by(query_term=query_term).delete(
+                    synchronize_session=False
+                )
+                session.add_all(
+                    StitchedGoogleTrends(
+                        query_term=query_term,
+                        date=item["date"],
+                        value=item["value"],
+                        stitched_at=stamp,
+                    )
+                    for item in stitched_rows
                 )
 
     def latest_batch(
@@ -399,6 +460,38 @@ class TrendsStore:
             logger.warning("TrendsStore.get_stitched_rows: %s", exc)
             return []
 
+    def get_stitched_rows_bulk(self, terms: Optional[Any] = None) -> dict[str, list[dict]]:
+        """Stitched rows (``date``, ``value``, ``stitched_at``) of many terms in
+        one session, each term's list ordered by date ascending. ``terms=None``
+        reads every term. The ``IN`` list is chunked under SQLite's variable
+        limit. ``{}`` on any error (callers treat a missing term as no data)."""
+        try:
+            wanted = None if terms is None else sorted({str(t) for t in terms})
+            if wanted is not None and not wanted:
+                return {}
+            out: dict[str, list[dict]] = {}
+            session = self.Session()
+            try:
+                chunks = [None] if wanted is None else [
+                    wanted[i:i + 500] for i in range(0, len(wanted), 500)
+                ]
+                for chunk in chunks:
+                    query = session.query(StitchedGoogleTrends)
+                    if chunk is not None:
+                        query = query.filter(StitchedGoogleTrends.query_term.in_(chunk))
+                    for r in query.order_by(
+                        StitchedGoogleTrends.query_term.asc(), StitchedGoogleTrends.date.asc()
+                    ).all():
+                        out.setdefault(r.query_term, []).append(
+                            {"date": r.date, "value": r.value, "stitched_at": r.stitched_at}
+                        )
+            finally:
+                session.close()
+            return out
+        except Exception as exc:
+            logger.warning("TrendsStore.get_stitched_rows_bulk: %s", exc)
+            return {}
+
     def load_batch_windows(self, batch_id: str) -> list[RawTrendsDownload]:
         """The raw rows of one batch, ordered by window id then date (so each
         window's rows are contiguous and windows come in chronological
@@ -408,7 +501,7 @@ class TrendsStore:
             try:
                 rows = (
                     session.query(RawTrendsDownload)
-                    .filter(RawTrendsDownload.window_id.like(f"{batch_id}/%"))
+                    .filter(*_batch_window_range(batch_id))
                     .order_by(RawTrendsDownload.window_id.asc(), RawTrendsDownload.date.asc())
                     .all()
                 )
@@ -424,7 +517,9 @@ class TrendsStore:
         """Per term, the start time of its latest batch of any status
         (``"attempt"``) and of its latest complete batch (``"complete"``),
         plus ``"rate_limited"``: whether that latest attempt was cut short
-        by Google's rate limit (see ``RATE_LIMIT_REASON``).
+        by Google's rate limit (see ``RATE_LIMIT_REASON``), and ``"reason"``:
+        that latest attempt's ``reason`` text (``None`` for a term with no
+        attempt row), which the daemon reads to retry some failures soon.
 
         The daemon derives its refresh schedule from this, so the schedule
         survives a restart (the old in-memory throttle refetched everything
@@ -459,14 +554,21 @@ class TrendsStore:
                     # the daemon; if one appears, a rate-limited one wins.
                     prev = out.get(term)
                     limited = is_rate_limited_reason(reason) or bool(prev and prev["rate_limited"])
-                    out[term] = {"attempt": ts, "complete": None, "rate_limited": limited}
+                    if prev is not None and prev["rate_limited"] and not is_rate_limited_reason(reason):
+                        reason = prev["reason"]
+                    out[term] = {
+                        "attempt": ts, "complete": None, "rate_limited": limited, "reason": reason,
+                    }
                 for term, ts in (
                     session.query(TrendsDownloadBatch.query_term, func.max(TrendsDownloadBatch.started_at))
                     .filter(TrendsDownloadBatch.status == BATCH_COMPLETE)
                     .group_by(TrendsDownloadBatch.query_term)
                     .all()
                 ):
-                    out.setdefault(term, {"attempt": ts, "complete": None, "rate_limited": False})["complete"] = ts
+                    out.setdefault(
+                        term,
+                        {"attempt": ts, "complete": None, "rate_limited": False, "reason": None},
+                    )["complete"] = ts
                 return out
             finally:
                 session.close()
@@ -574,7 +676,9 @@ class TrendsStore:
         """Bound a term's raw data to its newest ``keep`` batches of each kind.
 
         - Complete batches: the newest ``keep`` **full** and the newest
-          ``keep`` **incremental** ones are kept, counted separately. Counted
+          ``keep`` **incremental** ones are kept, counted separately, and
+          every incremental newer than the newest complete full batch is kept
+          regardless (the splice history the viewer needs). Counted
           together, two weeks of daily incremental batches would push out the
           term's only full batch, which is what the Search Attention screen
           draws its windows and seams from.
@@ -602,8 +706,18 @@ class TrendsStore:
             full = [b for b in complete if _kind_of(b) == BATCH_KIND_FULL]
             incremental = [b for b in complete if _kind_of(b) == BATCH_KIND_INCREMENTAL]
             other = [b for b in batches if b.status != BATCH_COMPLETE]
-            kept_complete = full[:keep] + incremental[:keep]
-            doomed = [b.batch_id for b in full[keep:] + incremental[keep:]]
+            # Every incremental newer than the newest complete full batch is
+            # the splice history the viewer's recompute cutoff reads; pruning
+            # it would move the cutoff later than the first real splice.
+            if full:
+                newest_full = full[0].started_at
+                protected = [b for b in incremental if b.started_at > newest_full]
+                prunable_inc = [b for b in incremental if b.started_at <= newest_full]
+            else:
+                protected, prunable_inc = [], incremental
+            kept_inc = protected + prunable_inc[:keep]
+            kept_complete = full[:keep] + kept_inc
+            doomed = [b.batch_id for b in full[keep:] + prunable_inc[keep:]]
             cutoff = min(b.started_at for b in kept_complete) if kept_complete else None
             for i, b in enumerate(other):
                 if i >= keep or (cutoff is not None and b.started_at < cutoff):
@@ -614,7 +728,7 @@ class TrendsStore:
                 deleted += (
                     session.query(RawTrendsDownload)
                     .filter(RawTrendsDownload.query_term == query_term)
-                    .filter(RawTrendsDownload.window_id.like(f"{batch_id}/%"))
+                    .filter(*_batch_window_range(batch_id))
                     .delete(synchronize_session=False)
                 )
             if doomed:
@@ -629,6 +743,17 @@ class TrendsStore:
                     .delete(synchronize_session=False)
                 )
             return deleted
+
+
+def _batch_window_range(batch_id: str) -> tuple:
+    """Index-friendly filter for the raw rows of one batch (``window_id`` starts
+    with ``"<batch_id>/"``). SQLite's ``LIKE`` is case-insensitive by default and
+    so cannot use the BINARY ``window_id`` index; a ``>=``/``<`` range can.
+    ``'0'`` is the character right after ``'/'``."""
+    return (
+        RawTrendsDownload.window_id >= f"{batch_id}/",
+        RawTrendsDownload.window_id < f"{batch_id}0",
+    )
 
 
 def _kind_of(row: TrendsDownloadBatch) -> str:
