@@ -113,8 +113,12 @@ CADENCE.update({"lab/l2_ml_ranker/blend": "monthly", "lab/l2_ml_ranker/gbm": "mo
 # --- end L2
 
 #: A remaining difference this small is done (shares; and notional dollars).
+#: Exits are the exception: a name leaving the book sells all of it, dust included.
 QTY_TOL = 1e-6
 NOTIONAL_TOL = 0.01
+#: A holding above this is a position to exit (the paper store deletes a
+#: position whose quantity falls under 1e-9: ``paper_account_store._QTY_EPSILON``).
+_HELD_EPS = 1e-9
 #: A plan whose only remainder is cash-limited buys worth at most this share of
 #: the sleeve's NAV is done (price drift between the plan's quotes and the fills;
 #: batch review #10). A larger shortfall keeps retrying.
@@ -277,7 +281,8 @@ def remaining_orders(target_qty: Mapping[str, float], held: Mapping[str, float],
     held name not in the target), sells first then buys, each sorted by symbol.
 
     A difference under ``QTY_TOL`` shares or ``NOTIONAL_TOL`` dollars is done.
-    Entries (nothing held) and exits (target 0) always trade. A kept name
+    Entries (nothing held) and exits (target 0) always trade; an exit sells
+    exactly the held quantity, untruncated, even a sub-tolerance dust. A kept name
     (held before and after) trades only when its difference is at least
     ``band_frac`` of its target quantity; an in-band difference is left alone,
     with one exception: when the must-trade buys cost more than the must-trade
@@ -298,6 +303,15 @@ def remaining_orders(target_qty: Mapping[str, float], held: Mapping[str, float],
         pxf = float(px) if px is not None else float("nan")
         known = math.isfinite(pxf)
         notional = abs(diff) * pxf if known else float("inf")
+        if tq < QTY_TOL and hq > _HELD_EPS:
+            # An exit sells exactly what is held, whatever its size. Never
+            # ``_qty`` (truncation to 1e-6) here: a held 4.0217159999 then sold
+            # 4.021715 and left ~1e-6 of dust that both tolerances below skip
+            # forever (CMCSA, L5, 2026-12-14; the sleeve runners' twin: #1686).
+            # The same rule clears dust already held: it is sold, not skipped.
+            sells.append((s, "sell", hq))
+            must_sell += abs(diff) * pxf if known else 0.0
+            continue
         if abs(diff) < QTY_TOL or notional < NOTIONAL_TOL:
             continue
         order = (s, "buy" if diff > 0 else "sell", _qty(abs(diff)))

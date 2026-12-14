@@ -47,3 +47,35 @@ Tests (all fail on the previous code): `tests/test_paper_sleeves_ledger_module.p
 test_full_exit_on_the_sleeves_ledger_leaves_no_dust` (dust and fractional cases, real
 ledgers) and three `_split_by_ledger` cases in
 `tests/test_paper_sleeves_ledger_forward_test.py`.
+
+## Follow-up (2026-12-14): the paper-lab runner had the same truncation
+
+The 12-08 fix covered the module, forward-test and rule-arm sleeves, but not the paper
+lab (`execution/lab_sleeves.py`), which sizes its orders in its own pure planner,
+`remaining_orders()`.
+
+**Symptom.** At L5's 12-14 rebalance (`lab/l5_short_term_reversal/losers`, first
+regular-hours cycle, 94 orders, all filled) CMCSA left the book. It was bought on 12-07
+as 4.021716 shares. The exit sold 4.021715 and left `9.9999999925e-07` shares on the lab
+ledger. The sleeve then showed 51 positions for its 50 names, and the leftover was valued
+on every rebalance cycle. Value: about $0.00003. No other lab, sleeves-ledger or
+main-ledger position had dust (checked read-only that day).
+
+**Cause.** `remaining_orders()` sized every order with `_qty(abs(diff))`
+(`math.trunc(x * 1e6) / 1e6`). The held 4.0217159999… truncated to 4.021715. On the next
+fill day the remaining difference, 9.99e-07, was under both `QTY_TOL` (1e-6) and
+`NOTIONAL_TOL` ($0.01). So the planner judged the sleeve done, and the dust could never
+be sold. Unlike the module-sleeve case there was no error line: the planner never sent
+an order, so the broker never had one to reject.
+
+**Fix (branch `lab-sleeve-exit-dust`).**
+- An exit (target under `QTY_TOL`, holding above the store's 1e-9 epsilon) sells exactly
+  the held quantity, untruncated, whatever its size.
+- The same rule clears dust that is already held: it is sold, not skipped. The live
+  CMCSA dust goes at L5's next fill day (weekly). The store deletes the position, and
+  one closed trade of about 1e-6 shares and about $0 P&L is recorded.
+- Entries and partial rebalances still truncate to 1e-6, as before.
+
+Tests in `tests/test_lab_sleeves.py`: the exact-quantity exit, the existing-dust exit,
+an exit with no price, and an end-to-end runner case. All four fail on the previous
+code. A fifth test checks that buys and trims still truncate.
