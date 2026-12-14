@@ -12,11 +12,19 @@ Provides production modules for:
 from __future__ import annotations
 
 import logging
-from typing import Any, List, Sequence, Tuple
+from typing import Any, List, Optional, Sequence, Tuple
 import numpy as np
 import pandas as pd
 
 logger = logging.getLogger(__name__)
+
+# Overlap sums at or below this are "no search volume": no usable scaling ratio.
+_DEGENERATE_OVERLAP_SUM = 1e-9
+
+
+class DegenerateSeamError(ValueError):
+    """A stitch seam had no search volume to scale by (either side's overlap
+    sum <= ``_DEGENERATE_OVERLAP_SUM``) and sits inside the latest ASVI baseline."""
 
 
 class GoogleTrendsStitcher:
@@ -53,7 +61,8 @@ class GoogleTrendsStitcher:
         # sum_a and blow up by orders of magnitude — symmetric across all four
         # quadrants (both-zero, A-zero/B-real, A-real/B-zero, both-real) is
         # what actually closes that gap.
-        if sum_a <= 1e-9 or sum_b <= 1e-9:
+        degenerate = sum_a <= _DEGENERATE_OVERLAP_SUM or sum_b <= _DEGENERATE_OVERLAP_SUM
+        if degenerate:
             f = 1.0
         else:
             f = sum_a / sum_b
@@ -61,6 +70,7 @@ class GoogleTrendsStitcher:
         return {
             "overlap_dates": overlap_dates,
             "f": f,
+            "degenerate": degenerate,
         }
 
     @staticmethod
@@ -102,11 +112,22 @@ class GoogleTrendsStitcher:
         return combined.sort_index()
 
     @classmethod
-    def stitch_multiple_intervals(cls, intervals: Sequence[pd.Series]) -> pd.Series:
+    def stitch_multiple_intervals(
+        cls,
+        intervals: Sequence[pd.Series],
+        *,
+        fail_on_degenerate_seam_within_days: Optional[int] = None,
+    ) -> pd.Series:
         """Stitches an arbitrary ordered sequence of adjacent overlapping SVI periods.
 
         Args:
             intervals (Sequence[pd.Series]): List of chronological daily SVI series.
+            fail_on_degenerate_seam_within_days: ``None`` (default) keeps the
+                historical behaviour: a seam whose overlap has no search volume
+                is joined with ``f = 1.0``. With ``N``, such a seam whose last
+                overlap date is within ``N`` days of the final stitched date
+                raises ``DegenerateSeamError`` (it would sit inside the latest
+                ASVI baseline and join two unrelated scales).
 
         Returns:
             pd.Series: Continuously stitched daily SVI series.
@@ -114,9 +135,34 @@ class GoogleTrendsStitcher:
         if not intervals:
             return pd.Series(dtype=float)
 
+        check = fail_on_degenerate_seam_within_days is not None
+        degenerate_seams: list = []
         stitched = intervals[0]
         for next_interval in intervals[1:]:
+            if check and not stitched.empty and not next_interval.empty:
+                meta = cls.get_scaling_metadata(stitched, next_interval)
+                if meta["degenerate"]:
+                    od = meta["overlap_dates"]
+                    degenerate_seams.append((
+                        od[-1],
+                        float(stitched.loc[od].sum()),
+                        float(next_interval.loc[od].sum()),
+                    ))
             stitched = cls.stitch_intervals(stitched, next_interval)
+
+        if degenerate_seams and not stitched.empty:
+            cutoff = stitched.index.max() - pd.Timedelta(days=int(fail_on_degenerate_seam_within_days))
+            near = [seam for seam in degenerate_seams if seam[0] >= cutoff]
+            if near:
+                detail = "; ".join(
+                    f"seam ending {d.date().isoformat()} (overlap sums {a:g} vs {b:g})"
+                    for d, a, b in near
+                )
+                raise DegenerateSeamError(
+                    f"stitch seam without search volume within "
+                    f"{int(fail_on_degenerate_seam_within_days)} days of the latest date "
+                    f"({stitched.index.max().date().isoformat()}): {detail}"
+                )
         return stitched
 
     @staticmethod
@@ -174,7 +220,7 @@ class GoogleTrendsStitcher:
             )
         sum_stored = float(stored.loc[overlap].sum())
         sum_window = float(window.loc[overlap].sum())
-        if sum_stored <= 1e-9 or sum_window <= 1e-9:
+        if sum_stored <= _DEGENERATE_OVERLAP_SUM or sum_window <= _DEGENERATE_OVERLAP_SUM:
             raise ValueError(
                 f"overlap has no search volume to scale by "
                 f"(stored sum {sum_stored:g}, window sum {sum_window:g})"
@@ -292,3 +338,27 @@ class ASVICalculator:
         # Compute final ASVI
         asvi = ln_svi - ln_median
         return asvi
+
+    @classmethod
+    def compute_asvi_tail(
+        cls,
+        svi_series: pd.Series,
+        lookback_weeks: int = 12,
+        epsilon: float = 0.1,
+    ) -> pd.Series:
+        """``compute_asvi`` over only the last ``lookback_days + 1`` rows.
+
+        The last row's baseline is the median of the ``lookback_days`` rows
+        before it, all inside that tail, so its value is bit-identical to the
+        full-series one. When the tail's last value is NaN (a NaN in the
+        window), the last valid value could lie before the tail, so fall back
+        to the full series. Callers that only need the last valid value use
+        this; the earlier rows of the result are NOT the full-series values.
+        """
+        lookback_days = max(lookback_weeks * 7, 7)
+        if len(svi_series) <= lookback_days + 1:
+            return cls.compute_asvi(svi_series, lookback_weeks, epsilon)
+        tail = cls.compute_asvi(svi_series.iloc[-(lookback_days + 1):], lookback_weeks, epsilon)
+        if tail.empty or pd.isna(tail.iloc[-1]):
+            return cls.compute_asvi(svi_series, lookback_weeks, epsilon)
+        return tail

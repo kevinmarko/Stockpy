@@ -63,10 +63,9 @@ def test_normal_success_writes_values(monkeypatch):
         def __init__(self, *args, **kwargs): pass
         def stitched_summary(self):
             return {"AAPL": {"stitched_at": FRESH}}
-        def get_stitched_series(self, sym):
-            if sym == "AAPL":
-                return [{"date": "2026-01-01", "value": 10}, {"date": "2026-01-02", "value": 20}]
-            return []
+        def get_stitched_rows_bulk(self, terms):
+            rows = [{"date": "2026-01-01", "value": 10}, {"date": "2026-01-02", "value": 20}]
+            return {t: rows for t in terms if t == "AAPL"}
             
     class MockASVICalculator:
         # Same signature as the real ASVICalculator.compute_asvi.
@@ -75,6 +74,8 @@ def test_normal_success_writes_values(monkeypatch):
             if len(svi_series) == 2:
                 return pd.Series([0.5, 1.5], index=svi_series.index)
             return pd.Series()
+
+        compute_asvi_tail = compute_asvi
             
     import pipeline.production_steps
     # Because _apply_google_trends_asvi imports them locally, we need to patch the actual module imports,
@@ -99,8 +100,8 @@ def _store_returning(rows_by_sym, stitched_at=None):
         def stitched_summary(self):
             return {sym: {"stitched_at": at} for sym, at in stamps.items()}
 
-        def get_stitched_series(self, sym):
-            return rows_by_sym.get(sym, [])
+        def get_stitched_rows_bulk(self, terms):
+            return {t: rows_by_sym[t] for t in terms if t in rows_by_sym}
 
     return _Store
 

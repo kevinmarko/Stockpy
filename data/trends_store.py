@@ -399,6 +399,38 @@ class TrendsStore:
             logger.warning("TrendsStore.get_stitched_rows: %s", exc)
             return []
 
+    def get_stitched_rows_bulk(self, terms: Optional[Any] = None) -> dict[str, list[dict]]:
+        """Stitched rows (``date``, ``value``, ``stitched_at``) of many terms in
+        one session, each term's list ordered by date ascending. ``terms=None``
+        reads every term. The ``IN`` list is chunked under SQLite's variable
+        limit. ``{}`` on any error (callers treat a missing term as no data)."""
+        try:
+            wanted = None if terms is None else sorted({str(t) for t in terms})
+            if wanted is not None and not wanted:
+                return {}
+            out: dict[str, list[dict]] = {}
+            session = self.Session()
+            try:
+                chunks = [None] if wanted is None else [
+                    wanted[i:i + 500] for i in range(0, len(wanted), 500)
+                ]
+                for chunk in chunks:
+                    query = session.query(StitchedGoogleTrends)
+                    if chunk is not None:
+                        query = query.filter(StitchedGoogleTrends.query_term.in_(chunk))
+                    for r in query.order_by(
+                        StitchedGoogleTrends.query_term.asc(), StitchedGoogleTrends.date.asc()
+                    ).all():
+                        out.setdefault(r.query_term, []).append(
+                            {"date": r.date, "value": r.value, "stitched_at": r.stitched_at}
+                        )
+            finally:
+                session.close()
+            return out
+        except Exception as exc:
+            logger.warning("TrendsStore.get_stitched_rows_bulk: %s", exc)
+            return {}
+
     def load_batch_windows(self, batch_id: str) -> list[RawTrendsDownload]:
         """The raw rows of one batch, ordered by window id then date (so each
         window's rows are contiguous and windows come in chronological

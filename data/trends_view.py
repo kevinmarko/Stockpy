@@ -213,6 +213,12 @@ def _asvi_of(rows: list) -> pd.Series:
     return ASVICalculator.compute_asvi(_rows_to_series(rows))
 
 
+def _asvi_tail_of(rows: list) -> pd.Series:
+    """ASVI over only the tail the latest value needs: the last valid value is
+    bit-identical to ``_asvi_of``'s, earlier rows are not returned."""
+    return ASVICalculator.compute_asvi_tail(_rows_to_series(rows))
+
+
 def _latest_asvi(asvi: pd.Series) -> tuple:
     valid = asvi.dropna()
     if valid.empty:
@@ -244,6 +250,13 @@ def build_terms_view(
             else {str(t).strip().upper() for t in tracked_universe if str(t).strip()}
         )
 
+        bulk_rows = {}
+        bulk = getattr(store, "get_stitched_rows_bulk", None)
+        if callable(bulk):
+            with_series = [t for t, v in summary.items() if v and int(v.get("days") or 0) > 0]
+            if with_series:
+                bulk_rows = bulk(with_series)
+
         rows = []
         for term in sorted(set(batches) | set(summary)):
             slot = batches.get(term) or {}
@@ -261,7 +274,10 @@ def build_terms_view(
             if stitched_days > 0:
                 try:
                     latest_asvi, latest_asvi_date = _latest_asvi(
-                        _asvi_of(store.get_stitched_rows(term))
+                        _asvi_tail_of(
+                            bulk_rows.get(term, []) if callable(bulk)
+                            else store.get_stitched_rows(term)
+                        )
                     )
                 except Exception as exc:  # one bad term never sinks the list
                     logger.warning("build_terms_view: ASVI for %s failed: %s", term, type(exc).__name__)
