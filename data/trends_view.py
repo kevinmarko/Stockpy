@@ -68,6 +68,14 @@ TERM_RE = re.compile(r"^[A-Z0-9.\-]{1,12}$")
 #: A batch is stale once it is older than this many refresh intervals.
 STALE_INTERVALS: float = 2.0
 
+#: Floor of the staleness window, in hours. The refresh interval can be 0
+#: (the documented "uncapped" mode) or garbage; ``2 x interval`` would then be
+#: 0/NaN and every stored series would read stale (dashboard ASVI all NaN) or
+#: ``timedelta`` would raise. 48 h = 2 x the pre-2026-12-01 24 h interval, so
+#: a daily-refreshed term that missed two days is stale and a weekly one is
+#: never judged stale sooner than it was before.
+STALE_FLOOR_HOURS: float = 48.0
+
 #: Read from ``compute_asvi``'s own signature so the view cannot drift from it.
 ASVI_LOOKBACK_DAYS: int = int(
     inspect.signature(ASVICalculator.compute_asvi).parameters["lookback_weeks"].default * 7
@@ -124,7 +132,16 @@ def stale_after_hours() -> float:
     """Hours after which a term's data counts as stale. The viewer and the
     dashboard ASVI (``pipeline.production_steps._apply_google_trends_asvi``)
     both use this, so "stale" means the same thing on both."""
-    return STALE_INTERVALS * float(settings.GOOGLE_TRENDS_REFRESH_INTERVAL_HOURS)
+    try:
+        interval = float(settings.GOOGLE_TRENDS_REFRESH_INTERVAL_HOURS)
+    except (TypeError, ValueError):
+        interval = float("nan")
+    if not math.isfinite(interval) or interval <= 0:
+        return STALE_FLOOR_HOURS
+    hours = STALE_INTERVALS * interval
+    if not math.isfinite(hours):
+        return STALE_FLOOR_HOURS
+    return max(hours, STALE_FLOOR_HOURS)
 
 
 def _age_and_stale(ref: Optional[datetime], now: datetime) -> tuple:

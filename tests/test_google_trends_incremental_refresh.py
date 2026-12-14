@@ -281,7 +281,11 @@ def test_store_kind_queries():
 
 
 def test_prune_keeps_the_full_batch_behind_many_incremental_ones():
-    """Counted together, 20 daily splices would prune the only full batch."""
+    """Counted together, 20 daily splices would prune the only full batch.
+
+    Every incremental newer than the newest full one is the splice history the
+    viewer needs (review fix 2026-12-14), so all 20 are kept; the bound by
+    ``keep`` applies to incrementals older than the newest full batch."""
     s = TrendsStore("sqlite:///:memory:")
     t0 = datetime(2026, 11, 1)
     full = _record(s, "AAL", BATCH_KIND_FULL, t0)
@@ -289,7 +293,12 @@ def test_prune_keeps_the_full_batch_behind_many_incremental_ones():
     s.prune_raw_batches("AAL", keep=14)
     left = {r.window_id.split("/")[0] for r in s.load_raw_windows("AAL")}
     assert full in left
-    assert left == {full, *incs[-14:]}
+    assert left == {full, *incs}
+    # older incrementals (before a newer full batch) still prune by keep
+    full2 = _record(s, "AAL", BATCH_KIND_FULL, t0 + timedelta(days=30))
+    s.prune_raw_batches("AAL", keep=14)
+    left = {r.window_id.split("/")[0] for r in s.load_raw_windows("AAL")}
+    assert left == {full, full2, *incs[-14:]}
 
 
 # ── Daemon end to end ─────────────────────────────────────────────────────

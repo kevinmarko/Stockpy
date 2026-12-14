@@ -112,7 +112,7 @@ def test_config_echo_reads_settings(monkeypatch):
     assert cfg == {
         "enabled": False, "window_days": 90, "overlap_days": 30,
         "refresh_interval_hours": 6.0, "max_terms_per_pass": 10,
-        "retention_batches": 14, "stale_after_hours": 12.0, "asvi_lookback_days": 84,
+        "retention_batches": 14, "stale_after_hours": 48.0, "asvi_lookback_days": 84,
     }
 
 

@@ -408,7 +408,7 @@ class TrendsStore:
             try:
                 rows = (
                     session.query(RawTrendsDownload)
-                    .filter(RawTrendsDownload.window_id.like(f"{batch_id}/%"))
+                    .filter(*_batch_window_range(batch_id))
                     .order_by(RawTrendsDownload.window_id.asc(), RawTrendsDownload.date.asc())
                     .all()
                 )
@@ -574,7 +574,9 @@ class TrendsStore:
         """Bound a term's raw data to its newest ``keep`` batches of each kind.
 
         - Complete batches: the newest ``keep`` **full** and the newest
-          ``keep`` **incremental** ones are kept, counted separately. Counted
+          ``keep`` **incremental** ones are kept, counted separately, and
+          every incremental newer than the newest complete full batch is kept
+          regardless (the splice history the viewer needs). Counted
           together, two weeks of daily incremental batches would push out the
           term's only full batch, which is what the Search Attention screen
           draws its windows and seams from.
@@ -602,8 +604,18 @@ class TrendsStore:
             full = [b for b in complete if _kind_of(b) == BATCH_KIND_FULL]
             incremental = [b for b in complete if _kind_of(b) == BATCH_KIND_INCREMENTAL]
             other = [b for b in batches if b.status != BATCH_COMPLETE]
-            kept_complete = full[:keep] + incremental[:keep]
-            doomed = [b.batch_id for b in full[keep:] + incremental[keep:]]
+            # Every incremental newer than the newest complete full batch is
+            # the splice history the viewer's recompute cutoff reads; pruning
+            # it would move the cutoff later than the first real splice.
+            if full:
+                newest_full = full[0].started_at
+                protected = [b for b in incremental if b.started_at > newest_full]
+                prunable_inc = [b for b in incremental if b.started_at <= newest_full]
+            else:
+                protected, prunable_inc = [], incremental
+            kept_inc = protected + prunable_inc[:keep]
+            kept_complete = full[:keep] + kept_inc
+            doomed = [b.batch_id for b in full[keep:] + prunable_inc[keep:]]
             cutoff = min(b.started_at for b in kept_complete) if kept_complete else None
             for i, b in enumerate(other):
                 if i >= keep or (cutoff is not None and b.started_at < cutoff):
@@ -614,7 +626,7 @@ class TrendsStore:
                 deleted += (
                     session.query(RawTrendsDownload)
                     .filter(RawTrendsDownload.query_term == query_term)
-                    .filter(RawTrendsDownload.window_id.like(f"{batch_id}/%"))
+                    .filter(*_batch_window_range(batch_id))
                     .delete(synchronize_session=False)
                 )
             if doomed:
@@ -629,6 +641,17 @@ class TrendsStore:
                     .delete(synchronize_session=False)
                 )
             return deleted
+
+
+def _batch_window_range(batch_id: str) -> tuple:
+    """Index-friendly filter for the raw rows of one batch (``window_id`` starts
+    with ``"<batch_id>/"``). SQLite's ``LIKE`` is case-insensitive by default and
+    so cannot use the BINARY ``window_id`` index; a ``>=``/``<`` range can.
+    ``'0'`` is the character right after ``'/'``."""
+    return (
+        RawTrendsDownload.window_id >= f"{batch_id}/",
+        RawTrendsDownload.window_id < f"{batch_id}0",
+    )
 
 
 def _kind_of(row: TrendsDownloadBatch) -> str:
