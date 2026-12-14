@@ -786,15 +786,18 @@ Volume (only) of the overlap dates it repeats, and a manifest records each symbo
 **The two overlap rules.** A top-up fetches `[last_bar - 5 sessions, end]` and compares stored bars on
 shared dates exactly (`|delta| <= 1e-12 * |x|`, Close and OHLC where stored; a stored date FMP no longer
 returns counts as a mismatch). Rule 1: a mismatch on the newest stored bar alone is a late revision and is
-upserted. Rule 2: anything else is a full refetch of that symbol-variant in one transaction (new
+upserted (each job logs the count and the largest Close change); with only one stored bar in the overlap
+and older bars held it is a full refetch instead, since a rescale would look the same. Rule 2: anything else is a full refetch of that symbol-variant in one transaction (new
 `adjustment_epoch`), within the job's 300 MB refetch allowance; past it the symbol goes `rescale_pending`
 with nothing appended and goes first next pass. A backward extension checks the seam
 `[covered_from, covered_from + 5 sessions]` the same way; `need_ohlc` fills OHLC and Volume on Close-only
 rows and requires Close to match. A full refetch whose earliest bar is later than the stored
 `covered_from` is `vendor_truncated`: nothing written, an alert (plan D4). Every mismatch is logged with its
 pattern (`newest_only`, `scattered`, `every_bar`) in `eod_mismatch_log`; the daily rate is in
-`eod_compare_log` (`python -m data.eod_bar_store status`) and above 20% (of at least 20 compared) the store
-alerts.
+`eod_compare_log` (`python -m data.eod_bar_store status`, raw: rule 1 upserts included). A job alerts when
+more than 20% (of at least 20 compared) had history revised beyond the newest bar, i.e. a full refetch;
+rule 1's newest-bar upserts are expected and left out of that rate (2026-12-13:
+`docs/known_issues/eod_mismatch_alert_counts_newest_bar_2026_12.md`).
 
 **Empty answers and today's bar (review fixes).** FMP's definite empty answer for a symbol the store
 holds (a delisted name) keeps the stored rows and is a definite "no newer data" answer: the symbol is

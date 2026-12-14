@@ -509,6 +509,113 @@ def test_mismatch_rate_above_twenty_percent_alerts(store, vendor, monkeypatch):
     assert store.status()["mismatch_rate"][-1]["mismatched"] == 8
 
 
+def _revise_and_top_up(store, vendor, monkeypatch, n_newest, n_history):
+    """25 symbols: ``n_newest`` get a newest-bar-only revision (rule 1's
+    upsert), the next ``n_history`` a revision of older history (a full
+    refetch); returns the alert messages of the top-up job."""
+    alerts = []
+    monkeypatch.setattr(ebs, "_alert", lambda t, msg: alerts.append(msg))
+    syms = [f"S{i:02d}" for i in range(25)]
+    fulls = {}
+    for i, s in enumerate(syms):
+        fulls[s] = make_bars(START, "2026-12-01", seed=200 + i)
+        vendor.set(DIV, s, fulls[s].loc[:"2026-11-30"])
+    _ensure(store, syms)
+    for i, s in enumerate(syms):
+        f = fulls[s].copy()
+        if i < n_newest:
+            f.loc["2026-11-30", "Close"] += 0.01
+        elif i < n_newest + n_history:
+            f.loc[:"2026-11-30", "Close"] *= 0.99
+        vendor.set(DIV, s, f)
+    pin_clock(monkeypatch, et(2026, 12, 1, 20))
+    _ensure(store, syms, end="2026-12-01")
+    return alerts
+
+
+def test_newest_bar_only_revisions_do_not_trip_the_mismatch_alert(store, vendor, monkeypatch):
+    # 2026-12-06..12: ~99% of mismatches were rule 1's newest-bar upsert and
+    # alone pushed the raw rate to 28-69% every night, a false alarm.
+    alerts = _revise_and_top_up(store, vendor, monkeypatch, n_newest=20, n_history=0)
+    assert alerts == []
+    day = store.status()["mismatch_rate"][-1]
+    assert day["mismatched"] == 20  # the raw count is still recorded
+    assert store.status()["mismatch_patterns"] == {"newest_only": 20}
+
+
+def test_history_revisions_still_alert_alongside_newest_bar_ones(store, vendor, monkeypatch):
+    alerts = _revise_and_top_up(store, vendor, monkeypatch, n_newest=10, n_history=6)
+    assert len(alerts) == 1
+    assert "6 of 25 compares needed a full refetch" in alerts[0]
+    assert "10 newest-bar-only revisions not counted" in alerts[0]
+
+
+def test_a_dropped_newest_bar_counts_although_its_pattern_is_newest_only(store, vendor, monkeypatch):
+    # FMP no longer returning the newest stored bar is pattern ``newest_only``
+    # but not a late revision: the store refetches in full, so the alert
+    # counts it (it keys on the action, not on the pattern).
+    alerts = []
+    monkeypatch.setattr(ebs, "_alert", lambda t, msg: alerts.append(msg))
+    syms = [f"S{i:02d}" for i in range(25)]
+    fulls = {}
+    for i, s in enumerate(syms):
+        fulls[s] = make_bars(START, "2026-12-01", seed=300 + i)
+        vendor.set(DIV, s, fulls[s].loc[:"2026-11-30"])
+    _ensure(store, syms)
+    for i, s in enumerate(syms):
+        f = fulls[s].copy()
+        if i < 6:
+            f = f.drop(pd.Timestamp("2026-11-30"))
+        elif i < 20:
+            f.loc["2026-11-30", "Close"] += 0.01
+        vendor.set(DIV, s, f)
+    pin_clock(monkeypatch, et(2026, 12, 1, 20))
+    _ensure(store, syms, end="2026-12-01")
+    assert len(alerts) == 1
+    assert "6 of 25 compares needed a full refetch" in alerts[0]
+    assert "14 newest-bar-only revisions not counted" in alerts[0]
+    assert store.status()["mismatch_patterns"] == {"newest_only": 20}
+
+
+def test_a_one_bar_overlap_rescale_is_a_full_refetch_not_an_upsert(store, vendor, monkeypatch):
+    # A name with a gap (halted) has one stored bar in the top-up overlap: a
+    # rescale of its whole history then looks like a newest-bar-only change.
+    # Upserting that bar alone would leave the older bars on the old scale.
+    full = make_bars(START, "2026-12-01", seed=7)
+    gap = full.drop(full.loc["2026-11-16":"2026-11-27"].index)  # wider than the 5-session overlap
+    vendor.set(DIV, "AAA", gap.loc[:"2026-11-30"])
+    _ensure(store, ["AAA"])
+    rescaled = gap.copy()
+    rescaled[["Open", "High", "Low", "Close"]] *= 0.99
+    vendor.set(DIV, "AAA", rescaled)
+    pin_clock(monkeypatch, et(2026, 12, 1, 20))
+    epoch = store.coverage(DIV, "AAA").adjustment_epoch
+    _ensure(store, ["AAA"], end="2026-12-01")
+    got = store.read("AAA", DIV, START, "2026-12-01")
+    pd.testing.assert_series_equal(got["Close"], rescaled["Close"], check_freq=False, check_names=False)
+    assert store.coverage(DIV, "AAA").adjustment_epoch != epoch
+
+
+def test_newest_bar_revision_size_is_logged_not_alerted(store, vendor, monkeypatch, caplog):
+    full = _seed(store, vendor)
+    revised = full.copy()
+    old_close = float(full.loc["2026-11-30", "Close"])
+    revised.loc["2026-11-30", "Close"] = old_close * 1.02
+    vendor.set(DIV, "AAA", revised)
+    pin_clock(monkeypatch, et(2026, 12, 1, 20))
+    with caplog.at_level("INFO", logger="data.eod_bar_store"):
+        _ensure(store, ["AAA"], end="2026-12-01")
+    lines = [r.getMessage() for r in caplog.records if "newest-bar revisions upserted" in r.getMessage()]
+    assert len(lines) == 1
+    assert "1 newest-bar revisions upserted" in lines[0]
+    assert "largest Close change 2.0000% (AAA dividend-adjusted 2026-11-30)" in lines[0]
+
+
+def test_history_revisions_at_or_below_the_threshold_do_not_alert(store, vendor, monkeypatch):
+    # 5 of 25 = 20%, not above 20%, even with 15 newest-bar revisions on top.
+    assert _revise_and_top_up(store, vendor, monkeypatch, n_newest=15, n_history=5) == []
+
+
 def test_admission_prefix_and_refusal_with_the_fake_ledger(store, vendor, monkeypatch):
     for s_ in ("SPY", "AAA", "BBB"):
         vendor.set(DIV, s_, make_bars(START, "2026-11-30"))
