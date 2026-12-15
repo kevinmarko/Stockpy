@@ -1,6 +1,6 @@
 {
   "meta": {
-    "git_commit": "b0e2b7734ffe2fdebfd1d96dd2d251a0ddf4370d",
+    "git_commit": "ebfc2f17f18aa38fb87922593a89187658147e53",
     "generator": "scripts/measure_settings_census.py"
   },
   "field_types": {
@@ -1206,26 +1206,26 @@
       "FORECAST_BACKFILL_SNEQR_QUALITY_FACTS_ENABLED": 6528,
       "SNEQR_LIVE_QUALITY_FACTS_ENABLED": 6547,
       "GOOGLE_TRENDS_REFRESH_INTERVAL_HOURS": 6748,
-      "GOOGLE_TRENDS_ENABLED": 6757,
-      "GOOGLE_TRENDS_WINDOW_DAYS": 6761,
-      "GOOGLE_TRENDS_OVERLAP_DAYS": 6765,
-      "GOOGLE_TRENDS_MIN_REQUEST_INTERVAL_SECONDS": 6769,
-      "GOOGLE_TRENDS_MAX_RETRIES": 6773,
-      "GOOGLE_TRENDS_COOLDOWN_THRESHOLD": 6777,
-      "GOOGLE_TRENDS_COOLDOWN_SECONDS": 6781,
-      "GOOGLE_TRENDS_MAX_SECONDS_PER_CYCLE": 6785,
-      "GOOGLE_TRENDS_RAW_RETENTION_BATCHES": 6799,
-      "GOOGLE_TRENDS_MAX_TERMS_PER_PASS": 6810,
-      "GOOGLE_TRENDS_INCREMENTAL_REFRESH_ENABLED": 6820,
-      "GOOGLE_TRENDS_FULL_REFRESH_DAYS": 6832,
-      "GOOGLE_TRENDS_INCREMENTAL_MIN_OVERLAP_DAYS": 6844,
-      "WATCHLIST": 6893,
-      "GCLOUD_BIN": 6897,
-      "GRAVITY_REQUIRE_NATIVE": 6913,
-      "QDRANT_COLLECTION": 6917,
-      "QDRANT_URL": 6921,
-      "WEEKLY_DIGEST_ENABLED": 6926,
-      "WEEKLY_DIGEST_INTERVAL_HOURS": 6936
+      "GOOGLE_TRENDS_ENABLED": 6759,
+      "GOOGLE_TRENDS_WINDOW_DAYS": 6763,
+      "GOOGLE_TRENDS_OVERLAP_DAYS": 6767,
+      "GOOGLE_TRENDS_MIN_REQUEST_INTERVAL_SECONDS": 6771,
+      "GOOGLE_TRENDS_MAX_RETRIES": 6775,
+      "GOOGLE_TRENDS_COOLDOWN_THRESHOLD": 6779,
+      "GOOGLE_TRENDS_COOLDOWN_SECONDS": 6783,
+      "GOOGLE_TRENDS_MAX_SECONDS_PER_CYCLE": 6787,
+      "GOOGLE_TRENDS_RAW_RETENTION_BATCHES": 6801,
+      "GOOGLE_TRENDS_MAX_TERMS_PER_PASS": 6812,
+      "GOOGLE_TRENDS_INCREMENTAL_REFRESH_ENABLED": 6822,
+      "GOOGLE_TRENDS_FULL_REFRESH_DAYS": 6835,
+      "GOOGLE_TRENDS_INCREMENTAL_MIN_OVERLAP_DAYS": 6847,
+      "WATCHLIST": 6896,
+      "GCLOUD_BIN": 6900,
+      "GRAVITY_REQUIRE_NATIVE": 6916,
+      "QDRANT_COLLECTION": 6920,
+      "QDRANT_URL": 6924,
+      "WEEKLY_DIGEST_ENABLED": 6929,
+      "WEEKLY_DIGEST_INTERVAL_HOURS": 6939
     }
   },
   "env_io_lists": {
@@ -1839,7 +1839,7 @@
       {
         "field": "GCLOUD_BIN",
         "in_excluded_from_gui": true,
-        "settings_py_line": 6897,
+        "settings_py_line": 6900,
         "description": "Path to the gcloud binary for environment integrations. NOTE: the LIVE read of this value (mcp_remote_adapter.py, a standalone stdio-proxy script) is deliberately a raw os.environ.get('GCLOUD_BIN')..."
       },
       {
@@ -3494,7 +3494,6 @@
         "ADVISORY_ONLY": 4,
         "ALERT_NTFY_TOPIC": 4,
         "FORECAST_NAIVE_GATE_MIN_OBS": 4,
-        "GOOGLE_TRENDS_REFRESH_INTERVAL_HOURS": 4,
         "HMM_COVARIANCE_TYPE": 4,
         "HMM_ENSEMBLE_SEEDS": 4,
         "HMM_ENSEMBLE_WINDOW_DAYS": 4,
@@ -3529,6 +3528,7 @@
         "FUNDAMENTALS_REFRESH_DAYS": 3,
         "FUNDAMENTALS_STATIC_TTL_SECONDS": 3,
         "GEMINI_API_KEY": 3,
+        "GOOGLE_TRENDS_REFRESH_INTERVAL_HOURS": 3,
         "HMM_N_INITS": 3,
         "HMM_RISK_OFF_BLOCK_THRESHOLD": 3,
         "HMM_STANDARDIZE_FEATURES_ENABLED": 3,
@@ -3578,6 +3578,7 @@
         "FORECAST_SKILL_WEIGHTING_ENABLED": 2,
         "FORECAST_USE_GARCH_SIGMA": 2,
         "GENERAL_SETTINGS_WRITES_ENABLED": 2,
+        "GOOGLE_TRENDS_COOLDOWN_SECONDS": 2,
         "GOOGLE_TRENDS_MAX_TERMS_PER_PASS": 2,
         "GOOGLE_TRENDS_OVERLAP_DAYS": 2,
         "GOOGLE_TRENDS_RAW_RETENTION_BATCHES": 2,
@@ -3657,7 +3658,6 @@
         "FUNDAMENTALS_SOURCE": 1,
         "FUNDAMENTALS_STALE_FALLBACK_MAX_DAYS": 1,
         "GOOGLE_NEWS_LOOKBACK_WINDOW": 1,
-        "GOOGLE_TRENDS_COOLDOWN_SECONDS": 1,
         "GOOGLE_TRENDS_FULL_REFRESH_DAYS": 1,
         "GOOGLE_TRENDS_MAX_RETRIES": 1,
         "GOOGLE_TRENDS_MAX_SECONDS_PER_CYCLE": 1,
@@ -4197,7 +4197,7 @@
         },
         {
           "file": "pipeline/production_steps.py",
-          "line": 3345,
+          "line": 3355,
           "expr": "getattr(settings, name, None)"
         },
         {
@@ -4754,7 +4754,7 @@
         "field": "FMP_INSIDER_MIN_LAG_DAYS",
         "name_literal_sites": [
           "api/pilots_api.py:5926",
-          "pipeline/production_steps.py:3414"
+          "pipeline/production_steps.py:3424"
         ],
         "name_literal_site_count": 2,
         "likely_dynamic_read": true
@@ -4763,7 +4763,7 @@
         "field": "FMP_INSIDER_REFRESH_DAYS",
         "name_literal_sites": [
           "api/pilots_api.py:5925",
-          "pipeline/production_steps.py:3413"
+          "pipeline/production_steps.py:3423"
         ],
         "name_literal_site_count": 2,
         "likely_dynamic_read": true

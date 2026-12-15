@@ -4,7 +4,7 @@
 > `scripts/measure_settings_census.py` and re-derived on each run. Regenerate with:
 > `python3 scripts/measure_settings_census.py --write`
 
-- Measured at commit: `b0e2b7734ffe2fdebfd1d96dd2d251a0ddf4370d`
+- Measured at commit: `ebfc2f17f18aa38fb87922593a89187658147e53`
 - Machine-readable companion: [`settings_field_census.json`](settings_field_census.json)
 - Prose triage of these findings: [`settings_partition_notes.md`](settings_partition_notes.md)
 
@@ -91,7 +91,7 @@ Of the 12 `UNCLASSIFIED` fields, **12** are accounted for by the third `EXCLUDED
 | Field | settings.py | In `EXCLUDED_FROM_GUI` | What it is |
 |---|---|---|---|
 | `ALERT_FILE_PATH` | L3096 | yes | Absolute path for JSON-lines alert log file. None = disabled. |
-| `GCLOUD_BIN` | L6897 | yes | Path to the gcloud binary for environment integrations. NOTE: the LIVE read of this value (mcp_remote_adapter.py, a standalone stdio-proxy script) is deliberately a raw os.environ.get('GCLOUD_BIN')... |
+| `GCLOUD_BIN` | L6900 | yes | Path to the gcloud binary for environment integrations. NOTE: the LIVE read of this value (mcp_remote_adapter.py, a standalone stdio-proxy script) is deliberately a raw os.environ.get('GCLOUD_BIN')... |
 | `GRAVITY_AI_RUNNER_OUTPUT_PATH` | L6080 | yes | Where the runner writes the per-step Claude + Gemini verdicts. Lives under output/ which is gitignored. |
 | `KELLY_SAMPLE_START_DATE` | L1235 | yes | Production Kelly (StrategyEngine aggregate path and the advisory/live-queue path) estimates p and b only from model trades ENTERED on or after this date (YYYY-MM-DD, UTC). Default: the 2026-11-17 s... |
 | `LLM_COMMENTARY_CACHE_PATH` | L5881 | yes | JSON cache for LLM commentary results. Day-bucketed; safe to delete manually. Lives under output/ which is gitignored. |
@@ -271,8 +271,8 @@ referenced by name somewhere and is probably read dynamically.
 | `FMP_BULK_DAILY_BUDGET_MB` | `data/fmp_usage.py:794`, `settings_keysets.py:446` | likely read dynamically |
 | `FMP_BULK_WEEKLY_BUDGET_MB` | `data/fmp_usage.py:795`, `settings_keysets.py:450` | likely read dynamically |
 | `FMP_ECON_INDICATORS` | `api/pilots_api.py:5922` | likely read dynamically |
-| `FMP_INSIDER_MIN_LAG_DAYS` | `api/pilots_api.py:5926`, `pipeline/production_steps.py:3414` | likely read dynamically |
-| `FMP_INSIDER_REFRESH_DAYS` | `api/pilots_api.py:5925`, `pipeline/production_steps.py:3413` | likely read dynamically |
+| `FMP_INSIDER_MIN_LAG_DAYS` | `api/pilots_api.py:5926`, `pipeline/production_steps.py:3424` | likely read dynamically |
+| `FMP_INSIDER_REFRESH_DAYS` | `api/pilots_api.py:5925`, `pipeline/production_steps.py:3423` | likely read dynamically |
 | `FMP_PLAN_30D_LIMIT_MB` | `data/fmp_usage.py:546`, `settings_keysets.py:433` | likely read dynamically |
 | `FMP_PLAN_BOOST_MB` | `data/fmp_usage.py:547`, `settings_keysets.py:438` | likely read dynamically |
 | `FMP_PLAN_BOOST_UNTIL` | `api/pilots_api.py:6053`, `data/fmp_usage.py:548`, `settings_keysets.py:442` | likely read dynamically |
@@ -539,7 +539,7 @@ The key is not a literal, so no static analysis can attribute these to a field n
 | `observability/data_health.py:585` | `getattr(settings, name)` |
 | `pilots/experiments.py:195` | `getattr(settings, name, None)` |
 | `pilots/lab_scoreboard.py:757` | `getattr(_s, name, None)` |
-| `pipeline/production_steps.py:3345` | `getattr(settings, name, None)` |
+| `pipeline/production_steps.py:3355` | `getattr(settings, name, None)` |
 | `runtime_flags_writer.py:969` | `getattr(settings_module.settings, key, None)` |
 | `runtime_flags_writer.py:978` | `getattr(settings_module.settings, key, None)` |
 | `scripts/scoring_parity_diff.py:453` | `getattr(settings, key)` |
