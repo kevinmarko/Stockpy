@@ -220,6 +220,9 @@ class TestStopMidBatchAndReplay:
         _drain()
 
     def test_delayed_line_uses_eastern_time(self, monkeypatch, pushes, outbox_file):
+        # The queued_at below is a fixed date (the assertion needs its exact ET
+        # rendering), so lift the expiry or the entry ages out of the 24h window.
+        monkeypatch.setattr(S, "WATCH_ALERT_OUTBOX_MAX_AGE_HOURS", 1e7)
         _seed(outbox_file, [_entry(0, queued_at="2026-12-10T15:30:00+00:00")])
         watch_engine.replay_watch_alert_outbox()
         assert pushes[0]["message"].startswith("(Delayed: queued 2026-12-10 10:30 ET; not sent before the daemon stopped)\n")
