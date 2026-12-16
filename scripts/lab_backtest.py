@@ -252,6 +252,7 @@ from validation import lab_books, lab_events, lab_price_books, lab_quality, lab_
 from validation import lab_lottery  # noqa: E402
 from validation import lab_insider  # noqa: E402
 from validation import lab_etf_trend  # noqa: E402
+from validation import lab_issuance  # noqa: E402
 from scripts import lab_guards  # noqa: E402
 
 logger = logging.getLogger("lab_backtest")
@@ -291,6 +292,15 @@ STUDY_FILES["l10"] = "l10_insider"
 DEFAULT_STARTS["l10"] = "2004-01-01"
 COVERAGE_STUDIES += ("l10",)
 # --- end L10
+# --- L11 (net share issuance; docs/experiments/l11_net_issuance.md): the coverage-only pass
+# (validation/lab_issuance.py). Its return books are a later PR, so without --coverage-only it
+# refuses, as L10 does; it has no freeze and no scheduler entry. Data starts 2005 so the pass reuses
+# the from2005 bars cache (the study file's dated note of 2026-12-16).
+STUDIES += ("l11",)
+STUDY_FILES["l11"] = "l11_net_issuance"
+DEFAULT_STARTS["l11"] = "2005-01-01"
+COVERAGE_STUDIES += ("l11",)
+# --- end L11
 
 # --- L4 (ETF trend vs 60/40; operator OK 2026-11-30, docs/experiments/l4_etf_trend.md):
 # registered separately so the other studies' entries above stay untouched. It
@@ -1497,7 +1507,8 @@ def fmp_fetch_events(symbol: str) -> Optional[List[Dict[str, Any]]]:
     return fetch_earnings_rows(symbol, strict=True)
 
 
-def edgar_fetch_value_facts(symbol: str) -> Optional[Dict[str, Any]]:
+def edgar_fetch_value_facts(symbol: str, trim: Optional[Callable[[Any], Dict[str, Any]]] = None
+                            ) -> Optional[Dict[str, Any]]:
     """One symbol's EDGAR company facts, trimmed to L8's concepts, through
     ``data/edgar_fundamentals.py`` (its SEC throttle and breaker).
 
@@ -1505,7 +1516,10 @@ def edgar_fetch_value_facts(symbol: str) -> Optional[Dict[str, Any]]:
     SEC's (loaded) ticker map, or its company facts are a 404. ``None`` when
     the fetch failed (the ticker map did not load, the breaker is open, a
     429/5xx or a transport error), so a failure is never read as "no facts"
-    (operator decision 4(a), 2026-11-30; review lr009/lr024)."""
+    (operator decision 4(a), 2026-11-30; review lr009/lr024).
+
+    ``trim`` picks the concepts kept (default L8's, ``lab_value.trim_companyfacts``);
+    L11 passes its own share-only trim."""
     import urllib.error
 
     from data import edgar_fundamentals as ef
@@ -1527,7 +1541,7 @@ def edgar_fetch_value_facts(symbol: str) -> Optional[Dict[str, Any]]:
     except Exception as exc:  # noqa: BLE001 -- per-symbol dead-letter: a failure, retried next run
         logger.warning("EDGAR facts for %s failed: %s", symbol, exc)
         return None
-    return lab_value.trim_companyfacts(payload)
+    return (trim or lab_value.trim_companyfacts)(payload)
 
 
 def fetch_failures(results: Mapping[str, Any], requested: Sequence[str]) -> Dict[str, Any]:
@@ -1725,6 +1739,49 @@ def run_l8_coverage(data: Dict[str, Any], u: Dict[str, Any], facts: Dict[str, An
         "coverage_by_rebalance": rows,
         "sectors": _sector_coverage(u["members"], sector_of),
         "l8_inputs": {"edgar_symbols_with_facts": int(sum(1 for f in facts.values() if f))},
+        "params": asdict(params),
+        "universe": _universe_block(u),
+    }
+
+
+def edgar_fetch_issuance_facts(symbol: str) -> Optional[Dict[str, Any]]:
+    """One symbol's EDGAR company facts, trimmed to L11's share-count concepts
+    (same client, throttle, ``{}`` for "EDGAR has nothing" and ``None`` for a
+    failed fetch as :func:`edgar_fetch_value_facts`)."""
+    return edgar_fetch_value_facts(symbol, trim=lab_issuance.trim_companyfacts)
+
+
+def l11_universe(data: Dict[str, Any], exclusions: Iterable[str], exclusions_sha: Optional[str],
+                 rule: UniverseRule = UniverseRule(), *, extra_sessions: Iterable[Any] = (),
+                 results_out: Optional[Dict[pd.Timestamp, Any]] = None) -> Dict[str, Any]:
+    """L11's calendar, quarterly signal days (last session of March, June,
+    September and December: the same days as L8) and point-in-time universe."""
+    return l8_universe(data, exclusions, exclusions_sha, rule, extra_sessions=extra_sessions,
+                       results_out=results_out)
+
+
+def run_l11_coverage(data: Dict[str, Any], u: Dict[str, Any], facts: Dict[str, Any], sector_of: Dict[str, str], *,
+                     peer_groups_fn: Optional[Callable[..., Any]] = None,
+                     params: lab_issuance.L11Params = lab_issuance.L11Params()) -> Dict[str, Any]:
+    """L11's coverage pass: net-issuance status per name per quarterly signal
+    day, by year and by sector, the usable years and the study file's STOP
+    verdict. No book, no return."""
+    cal = u["calendar"]
+    rows = lab_issuance.l11_coverage(data["raw_close"].reindex(cal), data["adj_close"].reindex(cal),
+                                     u["universe"], facts, sector_of, params=params,
+                                     peer_groups_fn=peer_groups_fn)
+    return {
+        "study": STUDY_FILES["l11"],
+        "coverage_only": True,
+        "labels": {"treatment": "low_issuance", "control": "equal_weight"},
+        "issuance_coverage": lab_issuance.coverage_by_year(rows, params),
+        "issuance_by_sector": lab_issuance.coverage_by_sector(rows),
+        "stop_rule": lab_issuance.stop_verdict(rows, params),
+        "outlier_names": sorted({n for r in rows for n in r["outlier_names"]}),
+        "multi_class_names": sorted({n for r in rows for n in r["multi_class_names"]}),
+        "coverage_by_rebalance": rows,
+        "sectors": _sector_coverage(u["members"], sector_of),
+        "l11_inputs": {"edgar_symbols_with_facts": int(sum(1 for f in facts.values() if f))},
         "params": asdict(params),
         "universe": _universe_block(u),
     }
@@ -2129,6 +2186,43 @@ def value_coverage_lines(report: Dict[str, Any]) -> List[str]:
     return lines
 
 
+def issuance_coverage_lines(report: Dict[str, Any]) -> List[str]:
+    """L11's net-issuance coverage by year and by sector, the usable years and
+    the STOP verdict. No returns."""
+    heads = {"measured": "measured", "ranked": "ranked", "with_sector": "sector", "error": "error",
+             "no_facts": "no facts", "multi_class": "multi-cls", "no_shares": "no shares",
+             "stale_shares": "stale sh", "no_prior_shares": "no prior", "no_split_data": "no split",
+             "outlier": "outlier"}
+    cols = ("measured", "ranked", "with_sector") + tuple(c for c in lab_issuance.STATUSES if c != "ok")
+    lines = [f"Study {report['study']}: net-issuance coverage by year (no returns computed; share of members)",
+             "year  " + "  ".join(f"{heads.get(c, c):>9}" for c in cols) + "  lowest  usable  median"]
+    for r in report["issuance_coverage"]:
+        lines.append(f"{r['year']}  " + "  ".join(f"{_fmt(r[c], pct=True):>9}" for c in cols)
+                     + f"  {_fmt(r['min_measured_share'], pct=True):>6}  {'yes' if r['usable'] else 'no':>6}"
+                     + f"  {_fmt(r['issuance_median'], digits=3):>6}")
+    lines.append("(lowest = the year's lowest measured share at any signal, the number the usable-year rule reads; "
+                 "median = median ln(S_new / S_old adjusted) of measured names, a plumbing check)")
+    lines.append("By sector (all rebalances pooled): sector, member-rebalances, ranked, outliers")
+    for r in report["issuance_by_sector"]:
+        lines.append(f"  {r['sector']}: {r['member_rebalances']}, {_fmt(r['ranked'], pct=True)}, {r['outlier']}")
+    stop = report["stop_rule"]
+    lines.append(f"Usable years ({stop['n_usable_years']}): "
+                 + (", ".join(str(y) for y in stop["usable_years"]) or "none"))
+    mr = stop["median_ranked_in_usable_quarters"]
+    lines.append(f"Names ranked in the median usable quarter: {_fmt(mr, digits=0) if mr is not None else 'unavailable'}")
+    lines.append(f"STOP rule (fewer than {stop['thresholds']['min_usable_years']} usable years, or fewer than "
+                 f"{stop['thresholds']['min_ranked_median']} ranked in the median quarter): "
+                 + ("STOP (" + "; ".join(stop["reasons"]) + ")" if stop["stop"] else "not triggered"))
+    lines.append(f"Names dropped as outliers at some signal: {len(report['outlier_names'])}; "
+                 f"multi-class filers left unmeasured: {len(report['multi_class_names'])}")
+    s = report["sectors"]
+    lines.append(f"Names ever in the universe: {s['names']}, with a sector label: {s['with_sector']}")
+    u = report["universe"]
+    lines.append(f"Universe: {u['rebalances']} rebalances, {u['short_rebalances']} short of {u['rule']['size']} (smallest {u['min_size']})")
+    lines.extend(_data_lines(report))
+    return lines
+
+
 # ---------------------------------------------------------------------------
 # L9: the random-strategy lottery (validation/lab_lottery.py)
 # ---------------------------------------------------------------------------
@@ -2503,6 +2597,8 @@ def summary_lines(report: Dict[str, Any]) -> List[str]:
             return events_coverage_lines(report)
         if "value_coverage" in report:
             return value_coverage_lines(report)
+        if "issuance_coverage" in report:
+            return issuance_coverage_lines(report)
         if "insider_coverage" in report:
             return insider_coverage_lines(report)
         if "feature_coverage" in report:
@@ -2778,7 +2874,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--coverage-only", action="store_true",
                    help="l3: print each input's coverage by year; l5, l6, l9: print each arm's membership "
                         "counts and name turnover; l7: usable-event coverage and the backtest window; "
-                        "l8: E/P coverage by year and sector; l10: insider-count coverage, flags and the STOP rule. "
+                        "l8: E/P coverage by year and sector; l10: insider-count coverage, flags and the STOP rule; "
+                        "l11: net-issuance coverage by year and sector and the STOP rule. "
                         "Stops before any return is computed")
     p.add_argument("--guard-window-start", type=_parse_date, default=None, metavar="YYYY-MM-DD",
                    help=("L9's common start (from L9's frozen coverage): guard B's e_t against "
@@ -2822,6 +2919,10 @@ def main(argv: Optional[Sequence[str]] = None, *, fetch: Optional[BarsFetcher] =
     if args.study == "l10" and not args.coverage_only:
         print("--study l10: only --coverage-only runs (a backtest, if any, needs a dated amendment "
               "after the coverage note)", file=sys.stderr)
+        return 1
+    if args.study == "l11" and not args.coverage_only:
+        print("--study l11: only --coverage-only runs (the low_issuance book is a later PR, after the "
+              "coverage note; l11_net_issuance.md)", file=sys.stderr)
         return 1
     export_sha: Optional[str] = None
     if args.study == "l10":
@@ -2961,6 +3062,15 @@ def main(argv: Optional[Sequence[str]] = None, *, fetch: Optional[BarsFetcher] =
                                       export_sha256=export_sha,
                                       sha256_verified=args.insider_export_sha256 is not None,
                                       export_path=str(args.insider_export))
+        elif args.study == "l11":
+            u = l11_universe(data, exclusions, ex_sha)
+            facts = load_symbol_cache(u["members"], value_facts_fetch or edgar_fetch_issuance_facts,
+                                      args.facts_cache, kind="edgar_l11_issuance_facts", as_of=args.end,
+                                      keep=bool)
+            fetch_block = {"facts": fetch_failures(facts, u["members"])}
+            report = run_l11_coverage(data, u, facts,
+                                      sector_of if sector_of is not None else default_sector_map(),
+                                      peer_groups_fn=peer_groups_fn)
         elif args.study == "l8":
             u = l8_universe(data, exclusions, ex_sha)
             facts = load_symbol_cache(u["members"], value_facts_fetch or edgar_fetch_value_facts,

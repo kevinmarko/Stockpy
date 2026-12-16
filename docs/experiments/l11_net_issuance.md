@@ -178,3 +178,26 @@ or read. The rule above comes from the published issuance literature
   25%) and a 4-for-3 split are caught and S_old is scaled by it; the undeterminable-size rule is
   unchanged. Share-count change is this group's whole signal, so a missed split would read as heavy
   dilution. L3's and L8's split rules are unchanged.
+- 2026-12-16 (before the coverage pass was run on real data; nothing above is edited; written with the
+  coverage code in `validation/lab_issuance.py`, plan `.claude/lab_l11_phase1_coverage_implementation_plan.md`):
+  **the operator approved phase 1 ("Let's do both", 2026-12-16): the coverage-only pass, no book, no
+  return, no sleeve and no scheduler entry.** Four choices the registration left open are fixed here:
+  1. **Data start 2005-01-01.** The pass reuses the existing `from2005` bars cache, so it needs no new FMP bulk
+     download, and the first 2010 pairs have bars back to their 2008 to 2009 filings, which the split
+     check needs. Years before XBRL simply show as unmeasured.
+  2. **"The median quarter" of the STOP rule is the median over the quarterly signals of usable years.**
+     A median over every quarter would count the pre-XBRL quarters, where nothing can be measured, and stop
+     the group for a reason that says nothing about the signal.
+  3. **The cover-page multi-class screen applies** (a name with more than one dei count in either filing is
+     unmeasured, as L8). **FMP's market-value cross-check does not** in the coverage pass: it checks S_new's
+     level only and needs a second vendor fetch. Whether the books use it is a method question for the
+     operator, to be answered by a dated note before the books are written. The pass reports, as diagnostics
+     that change nothing, how many measured names mix a dei count with a us-gaap count, the median gap between
+     the two filings, and each signal's issuance quantiles (a plumbing check, never a comparison).
+  4. **The split threshold is "20% or more apart", inclusive**: the as-traded over adjusted move at or beyond
+     1.2 either way (`lab_issuance.SPLIT_THRESHOLD`, a hair under 1.2 because `lab_quality.split_index`
+     flags a move strictly beyond its threshold), so 6-for-5, 5-for-4 and 4-for-3 splits are all caught.
+  Statuses, in order: error, no_facts, multi_class, no_shares, stale_shares, no_prior_shares, no_split_data,
+  outlier, ok; `ok` means measured. The STOP rule, the usable-year rule and every threshold are as registered.
+  The run: `python scripts/lab_backtest.py --study l11 --coverage-only` (it refuses without
+  `--coverage-only` and never freezes). The result goes here as its own dated note.

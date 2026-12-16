@@ -1138,3 +1138,10 @@ on one bar series, with a re-score tool) once that lands.
   above is edited). With #1567 merged first, the open question of whether L2's book-to-market also
   takes L8's FMP market-value share-class cross-check is answered **no**: L2 keeps its registered
   filing-based market value, with multi-class filers left missing. No rule, arm, gate or date changes.
+- 2026-12-16 (L11 phase 1; nothing above is edited). The operator approved L11's coverage-only pass
+  (`scripts/lab_backtest.py --study l11 --coverage-only`, `validation/lab_issuance.py`). It computes no
+  return, builds no book, adds no sleeve and has no scheduler entry, so nothing a nightly pass freezes or
+  decides changes. Four choices the registration left open (a 2005 data start sharing the `from2005` bars
+  cache, the STOP rule's median over usable-year quarters, no FMP market-value screen in the coverage
+  pass, an inclusive 1.2 split threshold) are fixed in [l11_net_issuance.md](l11_net_issuance.md)'s dated
+  note of the same date, before the pass is run on real data. L12 and L13 are untouched.

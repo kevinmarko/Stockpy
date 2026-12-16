@@ -271,3 +271,101 @@ def test_coverage_only_is_offered_for_l7_and_l8(env, capsys):  # noqa: F811
     assert "l7, l8" in capsys.readouterr().err
     assert {"l7", "l8"} <= set(bt.COVERAGE_STUDIES) and bt.COVERAGE_ONLY_STUDIES == ()
     assert bt.STUDY_FILES["l7"] == "l7_earnings_drift" and bt.STUDY_FILES["l8"] == "l8_value"
+
+
+# --- L11 (net share issuance): coverage only, no books --------------------------
+
+class FakeIssuanceFacts:
+    """Trimmed EDGAR share counts: a dei count each February from 2012, growing
+    5% a year (``multi`` symbols report two classes, ``thin`` have one filing)."""
+
+    def __init__(self, multi=(), thin=(), fail=()):
+        self.calls = []
+        self.multi, self.thin, self.fail = set(multi), set(thin), set(fail)
+
+    def __call__(self, sym):
+        self.calls.append(sym)
+        if sym in self.fail:
+            return None
+        sh = []
+        for y in range(2012, 2019):
+            if sym in self.thin and y != 2018:
+                continue
+            filed = f"{y}-02-14"
+            sh.append({"end": f"{y}-02-01", "val": 1e6 * 1.05 ** (y - 2012), "filed": filed, "form": "10-K",
+                       "accn": f"a{y}"})
+            if sym in self.multi:
+                sh.append({"end": f"{y}-02-01", "val": 3e5, "filed": filed, "form": "10-K", "accn": f"a{y}"})
+        return {"facts": {"dei": {"EntityCommonStockSharesOutstanding": {"units": {"shares": sh}}}}}
+
+
+def _l11(env, *extra, **kw):  # noqa: F811
+    kw["value_facts_fetch"] = kw.pop("value_facts_fetch", FakeIssuanceFacts())
+    return _main(env, "l11", "--coverage-only", *extra, **kw)
+
+
+def test_l11_coverage_report_shape_and_no_return(env, capsys, no_books):  # noqa: F811
+    code = _l11(env, "--json", value_facts_fetch=FakeIssuanceFacts(multi={"S03"}, thin={"S07"}))
+    rep = json.loads(capsys.readouterr().out)
+    assert code == 2 and rep["study"] == "l11_net_issuance" and rep["coverage_only"] is True
+    assert rep["data"]["start"] == "2005-01-01"
+    years = {r["year"]: r for r in rep["issuance_coverage"]}
+    assert years[2016]["measured"] > 0.8 and years[2016]["ranked"] > 0.5
+    assert years[2016]["issuance_median"] == pytest.approx(0.0488, abs=1e-3)  # ln(1.05)
+    assert rep["multi_class_names"] == ["S03"]
+    assert rep["stop_rule"]["stop"] is True  # six fake years cannot reach eight usable years
+    assert any("usable years" in r for r in rep["stop_rule"]["reasons"])
+    assert {"sec0", "sec1", "sec2", "(no label)"} <= {r["sector"] for r in rep["issuance_by_sector"]}
+    for absent in ("primary_read", "arms", "gate", "guards", "d_t"):
+        assert absent not in rep
+    assert rep["fetch"]["facts"]["failed"] == 0 and rep["l11_inputs"]["edgar_symbols_with_facts"] == N_NAMES
+
+
+def test_l11_text_lines_name_the_stop_rule_and_the_columns(env, capsys, no_books):  # noqa: F811
+    _l11(env)
+    out = capsys.readouterr().out
+    assert "net-issuance coverage by year (no returns computed" in out
+    assert "STOP rule (fewer than 8 usable years, or fewer than 25 ranked in the median quarter)" in out
+    assert "Usable years (" in out and "measured" in out and "no prior" in out
+
+
+def test_l11_has_no_return_path_freeze_or_scheduler_entry(env, capsys):  # noqa: F811
+    assert _main(env, "l11") == 1
+    assert "only --coverage-only runs" in capsys.readouterr().err
+    assert _main(env, "l11", "--freeze") == 1
+    assert _main(env, "l11", "--coverage-only", "--freeze") == 1
+    assert not (env["out"] / "lab_studies" / "l11_net_issuance_backtest.json").exists()
+    from scripts import lab_scheduler
+
+    assert "l11" not in lab_scheduler.GROUP_ORDER and "l11" not in lab_scheduler.BARS_FAMILY
+
+
+def test_l11_facts_cache_uses_its_own_kind_and_retries_failures(env, capsys, tmp_path):  # noqa: F811
+    cache = tmp_path / "l11_facts.pkl"
+    _l11(env, "--facts-cache", str(cache), value_facts_fetch=FakeIssuanceFacts(fail={"S05"}))
+    held = pd.read_pickle(cache)
+    assert held["kind"] == "edgar_l11_issuance_facts" and "S05" not in held["items"]
+
+    again = FakeIssuanceFacts()
+    _l11(env, "--facts-cache", str(cache), value_facts_fetch=again)
+    assert again.calls == ["S05"]  # only the failed symbol is fetched again
+
+    l8_cache = tmp_path / "l8_facts.pkl"
+    pd.to_pickle({"kind": "edgar_l8_value_facts", "items": {}, "as_of": "2026-11-27"}, l8_cache)
+    before = _sha(l8_cache)
+    capsys.readouterr()
+    assert _l11(env, "--facts-cache", str(l8_cache)) == 1  # never overwrites another study's cache
+    assert _sha(l8_cache) == before
+
+
+def test_l11_fetcher_trims_to_share_concepts(monkeypatch):
+    from data import edgar_fundamentals as ef
+
+    payload = {"facts": {"dei": {"EntityCommonStockSharesOutstanding": {"units": {}}, "EntityPublicFloat": {}},
+                         "us-gaap": {"NetIncomeLoss": {}, "CommonStockSharesOutstanding": {"units": {}}}}}
+    monkeypatch.setattr(ef, "get_cik", lambda s: "0000000001")
+    monkeypatch.setattr(ef, "_http_get", lambda url: json.dumps(payload).encode())
+    got = bt.edgar_fetch_issuance_facts("AAA")
+    assert set(got["facts"]["us-gaap"]) == {"CommonStockSharesOutstanding"}
+    assert set(got["facts"]["dei"]) == {"EntityCommonStockSharesOutstanding"}
+    assert "NetIncomeLoss" in bt.edgar_fetch_value_facts("AAA")["facts"]["us-gaap"]  # L8's trim is unchanged
