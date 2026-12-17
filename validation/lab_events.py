@@ -58,7 +58,9 @@ study file, fixed before any backtest data was read)
 from __future__ import annotations
 
 import math
+import zlib
 from dataclasses import dataclass, field
+from datetime import date, timedelta
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
@@ -78,6 +80,10 @@ __all__ = [
     "split_days",
     "split_check",
     "apply_split_cutoffs",
+    "L7ReuseParams",
+    "l7_max_age_days",
+    "l7_refetch_reason",
+    "l7_reuse_plan",
 ]
 
 #: Columns of one earnings row, as ``data/fmp_feeds_company.py::
@@ -613,3 +619,114 @@ def l7_schedules(events: pd.DataFrame, raw_close: pd.DataFrame, adj_close: pd.Da
         "intervals": {"all_reporters": len(all_iv), "top_surprise": len(top_iv)},
         "params": params,
     }
+
+
+# ---------------------------------------------------------------------------
+# Fetch reuse for the nightly sleeve builder (batch review 17 br006, 2026-12-03)
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class L7ReuseParams:
+    """When the sleeve builder may reuse a symbol's stored FMP ``/earnings`` rows
+    instead of fetching them again. Operational constants, **not** registered
+    method: they decide only how often the same vendor rows are downloaded,
+    never which rows an arm may use (``docs/experiments/l7_earnings_drift.md``,
+    dated note of 2026-12-03)."""
+
+    #: A row dated up to this many days after the pinned session: its pre-report
+    #: estimate snapshot is still being taken (``record_pre_event_estimates``).
+    upcoming_days: int = 14
+    #: A row dated within this many days up to the pinned session: the actual
+    #: and the estimate are revised in the first days after a report.
+    settling_days: int = 3
+    #: A row dated within this many days up to the pinned session whose EPS
+    #: actual is still null: the late-actual catch-up needs it as soon as it exists.
+    pending_actual_days: int = 14
+    #: With no row after the pinned session, the earliest the next report can
+    #: fall is the latest report plus this many days (a quarter is about 91).
+    next_gap_days: int = 60
+    #: A name whose latest report is older than this is not an active reporter:
+    #: only the age cap refreshes it.
+    active_days: int = 200
+    #: Age cap: ``min_age_days + crc32(symbol) % age_spread_days`` days (7..13), a
+    #: per-name stagger so the refresh is spread over the days, not one big night.
+    min_age_days: int = 7
+    age_spread_days: int = 7
+
+
+def l7_max_age_days(symbol: str, params: L7ReuseParams = L7ReuseParams()) -> int:
+    """The symbol's age cap in days (deterministic, 7..13 by default)."""
+    return int(params.min_age_days + zlib.crc32(str(symbol).strip().upper().encode("utf-8")) % params.age_spread_days)
+
+
+def _row_date(row: Any) -> Optional[date]:
+    if not isinstance(row, Mapping):
+        return None
+    try:
+        return date.fromisoformat(str(row.get("event_date") or "")[:10])
+    except ValueError:
+        return None
+
+
+def l7_refetch_reason(symbol: str, stored_rows: Optional[Sequence[Mapping[str, Any]]], fetched_on: Any,
+                      pinned: date, params: L7ReuseParams = L7ReuseParams()) -> Optional[str]:
+    """Why ``symbol``'s ``/earnings`` rows must be fetched again for the pinned
+    session ``pinned``, or ``None`` when its stored rows may be reused.
+
+    Judged on the stored rows and the pinned session only, first match wins:
+    ``no_entry`` (nothing stored: a failed or never-fetched name is never
+    reused), ``bad_stamp`` (``fetched_on`` unreadable or after ``pinned``),
+    ``no_dated_rows`` (nothing dated stored: always due),
+    ``upcoming`` / ``settling`` / ``pending_actual`` (a report is ahead, just
+    past, or its actual has not arrived: see :class:`L7ReuseParams`),
+    ``next_unknown`` (no row after ``pinned`` and the next report could be due
+    within the upcoming window), ``max_age`` (the per-name age cap). Pure.
+    """
+    if stored_rows is None:
+        return "no_entry"
+    try:
+        fetched = fetched_on if isinstance(fetched_on, date) else date.fromisoformat(str(fetched_on)[:10])
+    except ValueError:
+        return "bad_stamp"
+    if fetched > pinned:
+        return "bad_stamp"
+    dated = [(d, r) for r in stored_rows if (d := _row_date(r)) is not None]
+    if not dated:
+        # Nothing dated stored (a new listing, or FMP's answer was empty): a first report row can appear
+        # any night and its estimate must be snapshotted before the report, so the name is always due.
+        return "no_dated_rows"
+    ahead_to = pinned + timedelta(days=params.upcoming_days)
+    if any(pinned < d <= ahead_to for d, _ in dated):
+        return "upcoming"
+    if any(pinned - timedelta(days=params.settling_days) <= d <= pinned for d, _ in dated):
+        return "settling"
+    pending_from = pinned - timedelta(days=params.pending_actual_days)
+    if any(pending_from <= d <= pinned and r.get("eps_actual") is None for d, r in dated):
+        return "pending_actual"
+    if not any(d > pinned for d, _ in dated):
+        latest = max(d for d, _ in dated)
+        if (latest >= pinned - timedelta(days=params.active_days)
+                and latest + timedelta(days=params.next_gap_days) <= ahead_to):
+            return "next_unknown"
+    if (pinned - fetched).days >= l7_max_age_days(symbol, params):
+        return "max_age"
+    return None
+
+
+def l7_reuse_plan(symbols: Sequence[str], store: Mapping[str, Mapping[str, Any]], pinned: date,
+                  params: L7ReuseParams = L7ReuseParams()) -> Tuple[List[str], Dict[str, str]]:
+    """Split ``symbols`` into those whose stored rows are reused and those to
+    fetch, with the reason for each fetch: ``(reuse, {symbol: reason})``. A
+    store entry is ``{"fetched_on": "YYYY-MM-DD", "rows": [...]}``."""
+    reuse: List[str] = []
+    refetch: Dict[str, str] = {}
+    for sym in symbols:
+        entry = store.get(sym)
+        rows = entry.get("rows") if isinstance(entry, Mapping) else None
+        stamp = entry.get("fetched_on") if isinstance(entry, Mapping) else None
+        why = l7_refetch_reason(sym, rows if isinstance(rows, (list, tuple)) else None, stamp, pinned, params)
+        if why is None:
+            reuse.append(sym)
+        else:
+            refetch[sym] = why
+    return reuse, refetch

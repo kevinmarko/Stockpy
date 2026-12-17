@@ -1471,3 +1471,16 @@ at the end of each cycle) were the paper broker's own fill quotes: `FMPPaperBrok
 and the ledger labels them `execution.fmp_paper_broker:_fetch_fill_quote`. Same requests and freshness: fills never reuse
 a cached quote, so their repeats of symbols the advisory step quoted a minute earlier are by design. Tests:
 `tests/test_fmp_paper_broker_fill_quote_attribution.py` (the control reproduces the old label).
+## 28. The paper lab's nightly L7 `/earnings` fetch reuses rows (2026-12-03)
+
+`scripts/lab_sleeve_build.py` fetched FMP `/earnings` (full history, `limit=None`, measured 21.4 KB a call on
+2026-12-01) for every lab candidate (about 1,170 names, so about 25 MB and 5 minutes of throttle) on every
+nightly pass, because its dated cache was refetched whole whenever the pinned date moved. It now keeps
+`l7_events_store.json` under `LOCAL_DATA_ROOT/lab_caches/scheduler/` (name not matched by the dated-pickle
+pruner) and fetches only names whose rows may have changed (`validation/lab_events.py::l7_refetch_reason`:
+a report within 14 days ahead, 3 days behind, an unfilled actual within 14 days, a next report that could be
+due, or a per-name 7-13 day age cap, or no dated row stored). A replay on the real cached rows gives a mean 32.7% of names a night.
+A failed refetch is never replaced by stored rows. `/earnings` is metered by the byte ledger like every
+`_fmp_get`, but it is not an admitted `fmp_usage.admit` job (only the bar store's job is); this change adds no
+FMP call and does not alter that. Detail: `docs/experiments/l7_earnings_drift.md` (note of 2026-12-03). Tests:
+`tests/test_lab_l7_fetch_reuse.py`.
