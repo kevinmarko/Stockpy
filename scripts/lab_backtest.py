@@ -3183,7 +3183,7 @@ def main(argv: Optional[Sequence[str]] = None, *, fetch: Optional[BarsFetcher] =
         print(f"lab backtest failed: {exc}", file=sys.stderr)
         return 1
 
-    if not report.get("coverage_only") and report.get("study") in lab_guards.GUARD_GROUP_FILES:
+    if not report.get("coverage_only") and lab_guards.family_of(report.get("study")) is not None:
         # lab_README.md guard (2026-11-25): Holm is re-run whenever a read is
         # frozen and kept with it; both guards are printed beside every read.
         try:

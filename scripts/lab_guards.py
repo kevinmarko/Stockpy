@@ -50,6 +50,29 @@ GUARD_GROUP_FILES: Tuple[str, ...] = (
 LOTTERY_FILE = "l9_random_lottery"
 EQUAL_WEIGHT_LABEL = "equal_weight"
 
+# --- Wave 2 (lab_README.md, 2026-12-08 amendments, registered in code 2026-12-17) ---------
+#: Wave 2's own Holm family (m = 3), fixed before any wave-2 read. A family's size
+#: is never reduced to let a group pass, and L1 to L8 stay m = 8.
+WAVE2_GROUP_FILES: Tuple[str, ...] = ("l11_net_issuance", "l12_residual_momentum", "l13_announcement_return")
+#: The two families, by label. ``guard_report`` picks one from the read it is given.
+FAMILIES: Dict[str, Tuple[str, ...]] = {"wave1": GUARD_GROUP_FILES, "wave2": WAVE2_GROUP_FILES}
+#: A read's ``primary_read.metric`` when its primary metric is alpha against the control.
+ALPHA_METRIC = "alpha_vs_control"
+#: The corrected false-adoption bounds reported beside every read (note of 2026-12-08, later):
+#: Holm keeps each family's chance of any false adoption at or below alpha; the union bound
+#: covers both families.
+BOUNDS_LINE = ("false-adoption bound: within a family <= 5% (Holm, alpha 0.05); across the two families "
+               "(L1 to L8 and L11 to L13) <= 10% (union bound)")
+
+
+def family_of(name: Optional[str]) -> Optional[str]:
+    """``"wave1"`` or ``"wave2"`` for a study file name in a Holm family, else ``None``."""
+    for fam, names in FAMILIES.items():
+        if name in names:
+            return fam
+    return None
+# --- end wave 2
+
 
 def frozen_path(output_dir: Path, name: str) -> Path:
     return Path(output_dir) / "lab_studies" / f"{name}_backtest.json"
@@ -92,8 +115,12 @@ def read_frozen(output_dir: Path, name: str) -> Tuple[Optional[Dict[str, Any]], 
 
 
 def read_p_value(report: Dict[str, Any]) -> Tuple[Optional[float], Optional[str]]:
-    """The read's one-sided backtest p (``primary_read.d_t.p_better``)."""
-    d = ((report.get("primary_read") or {}).get("d_t") or {})
+    """The read's one-sided backtest p: ``primary_read.d_t.p_better``, or
+    ``primary_read.alpha.p_better`` when the read's primary metric is alpha
+    against its control (``primary_read.metric == "alpha_vs_control"``,
+    amendment (a) of 2026-12-08)."""
+    pr = report.get("primary_read") or {}
+    d = (pr.get("alpha") if pr.get("metric") == ALPHA_METRIC else pr.get("d_t")) or {}
     p = d.get("p_better")
     if p is None:
         return None, d.get("reason") or "the read has no one-sided p"
@@ -204,6 +231,31 @@ def l4_random_rules_guard(report: Dict[str, Any]) -> Dict[str, Any]:
 # --- end L4
 
 
+def wave2_lottery_guard(report: Dict[str, Any]) -> Dict[str, Any]:
+    """Guard B for a wave-2 group from its read's ``guard_inputs.wave2_lottery``
+    (``validation/lab_lottery.py::wave2_lottery_guard``: the group's alpha against
+    equal weight against the 90th percentile of 200 seeded random strategies' alpha).
+    A read with no such block has no draw yet: the guard is **unavailable**, never
+    a failure."""
+    block = (report.get("guard_inputs") or {}).get("wave2_lottery")
+    if not isinstance(block, dict):
+        b = lab_stats.beats_lottery(None, None)
+        b.update({"metric": "alpha_vs_equal_weight", "status": "unavailable",
+                  "reason": "unavailable: the read carries no 200-draw lottery input (no draw yet)"})
+        return b
+    b = lab_stats.beats_lottery(block.get("e_t_mean_annualized"), block.get("lottery_p90"))
+    measured = bool(b["measurable"]) and block.get("status") == "measured" and block.get("measurable") is True
+    if not measured:
+        b.update({"passes": False, "measurable": False, "status": "unavailable",
+                  "reason": block.get("reason") or b.get("reason") or "unavailable: the 200-draw guard is not measured"})
+    else:
+        b["status"] = "measured"
+    b.update({"metric": "alpha_vs_equal_weight", "percentile_rank": block.get("percentile_rank"),
+              "n_measured": block.get("n_measured"), "n_strategies": block.get("n_strategies")})
+    return b
+# --- end wave 2
+
+
 def guard_report(output_dir: Path,
                  current: Optional[Tuple[str, Dict[str, Any]]] = None) -> Dict[str, Any]:
     """Both guards for every group, from the frozen reads under ``output_dir``.
@@ -213,20 +265,25 @@ def guard_report(output_dir: Path,
     is shown as it would stand if that read were frozen. A frozen file for the
     same group is ignored in that case: the current read replaces it.
     """
-    if current is not None and current[0] not in GUARD_GROUP_FILES:
-        raise ValueError(f"{current[0]} is not in the Holm family (L1 to L8)")
+    if current is not None and family_of(current[0]) is None:
+        raise ValueError(f"{current[0]} is not in a Holm family (L1 to L8, or L11 to L13)")
+    family = family_of(current[0]) if current is not None else "wave1"
+    names_in_family = FAMILIES[family]
     reports: Dict[str, Optional[Dict[str, Any]]] = {}
     notes: Dict[str, Optional[str]] = {}
-    for name in GUARD_GROUP_FILES:
+    for name in names_in_family:
         if current is not None and name == current[0]:
             reports[name], notes[name] = current[1], None
         else:
             reports[name], notes[name] = read_frozen(output_dir, name)
-    lottery, lottery_error = read_frozen(output_dir, LOTTERY_FILE)
+    if family == "wave1":
+        lottery, lottery_error = read_frozen(output_dir, LOTTERY_FILE)
+    else:  # wave 2 has its own 200-draw table, carried in each read; L9's is not used
+        lottery, lottery_error = None, None
 
     pvalues: Dict[str, Optional[float]] = {}
     sources: Dict[str, Dict[str, Any]] = {}
-    for name in GUARD_GROUP_FILES:
+    for name in names_in_family:
         rep, err = reports[name], notes[name]
         if rep is None:
             pvalues[name] = None
@@ -237,15 +294,17 @@ def guard_report(output_dir: Path,
         is_current = current is not None and name == current[0]
         sources[name] = {"read": "this read (not frozen yet)" if is_current else "frozen",
                          "p_reason": why}
-    holm = lab_stats.holm_step_down(pvalues, GUARD_GROUP_FILES)
+    holm = lab_stats.holm_step_down(pvalues, names_in_family)
 
     groups: Dict[str, Dict[str, Any]] = {}
-    for name in GUARD_GROUP_FILES:
+    for name in names_in_family:
         rep = reports[name]
         h = holm["groups"][name]
         if rep is None:
             b = lab_stats.beats_lottery(None, None)
             b["reason"] = "unavailable: no read"
+        elif family == "wave2":
+            b = wave2_lottery_guard(rep)
         elif name == L4_FILE:
             b = l4_random_rules_guard(rep)
         else:
@@ -268,15 +327,22 @@ def guard_report(output_dir: Path,
             **sources[name],
             "holm": h,
             "lottery": b,
+            # Additive (2026-12-17): every guard says whether it was measured or unavailable,
+            # and an unavailable one is never read as a failure (lab_README.md, 2026-12-08 (c)).
+            "holm_status": "measured" if h["read"] else "unavailable",
+            "lottery_status": "measured" if b.get("measurable") else "unavailable",
             "both_pass": bool(h["passes"] and b["passes"]),
         }
     return {
-        "family": list(GUARD_GROUP_FILES),
+        "wave": family,
+        "bounds": BOUNDS_LINE,
+        "family": list(names_in_family),
         "m": holm["m"],
         "alpha": holm["alpha"],
         "thresholds": holm["thresholds"],
         "holm_order": holm["order"],
-        "lottery_read": ("frozen" if lottery is not None else (lottery_error or "not frozen")),
+        "lottery_read": (("frozen" if lottery is not None else (lottery_error or "not frozen"))
+                         if family == "wave1" else "200 seeded random strategies, carried in each read"),
         "groups": groups,
         "note": ("Exploratory input to each group's decision, not an adoption: a group also needs its "
                  "own rule and its 12-month paper edge read (lab_README.md, 2026-11-25)."),
@@ -290,18 +356,26 @@ def _pct(v: Optional[float]) -> str:
 def guard_lines(guards: Dict[str, Any], only: Optional[str] = None) -> List[str]:
     """Plain-text lines. ``only`` limits the per-group lines to one group."""
     lines = [f"Multiple-testing guard (Holm m = {guards['m']}, alpha = {guards['alpha']}; "
-             f"L9 lottery read: {guards['lottery_read']})"]
+             f"lottery: {guards['lottery_read']})"]
     names = [only] if only else list(guards["groups"])
     for name in names:
         g = guards["groups"][name]
         h, b = g["holm"], g["lottery"]
         p = f"p = {h['p']:.4f}" if h["read"] else "p = 1 (no read)"
+        metric = "alpha" if b.get("metric") == "alpha_vs_equal_weight" else "e_t"
+        rank = b.get("percentile_rank")
+        rank_txt = f", rank {rank * 100:.0f}th percentile of {b.get('n_measured')} draws" if rank is not None else ""
+        holm_txt = (f"Holm rank {h['rank']}, {p} vs {h['threshold']:.5f}: "
+                    f"{'PASS' if h['passes'] else 'fail'} [measured]" if h["read"]
+                    else f"Holm rank {h['rank']}, {p} [unavailable]")
         lines.append(
-            f"  {name}: Holm rank {h['rank']}, {p} vs {h['threshold']:.5f}: {'PASS' if h['passes'] else 'fail'}; "
+            f"  {name}: {holm_txt}; "
             f"lottery: " + (
-                f"e_t {_pct(b['e_t_mean_annualized'])} vs 90th pct {_pct(b['lottery_p90'])}: "
-                f"{'PASS' if b['passes'] else 'fail'}" if b["measurable"] else b["reason"])
+                f"{metric} {_pct(b['e_t_mean_annualized'])} vs 90th pct {_pct(b['lottery_p90'])}"
+                f"{rank_txt}: {'PASS' if b['passes'] else 'fail'} [measured]" if b["measurable"]
+                else f"{b['reason']} [unavailable]")
             + f"; both: {'PASS' if g['both_pass'] else 'no'}")
+    lines.append(f"  {guards.get('bounds', BOUNDS_LINE)}")
     lines.append(f"  {guards['note']}")
     return lines
 

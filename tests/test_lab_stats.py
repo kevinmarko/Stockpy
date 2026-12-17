@@ -220,3 +220,86 @@ def test_max_drawdown_counts_a_first_day_loss():
     assert dd == pytest.approx(-0.60)
     # A first-day gain keeps the old behaviour (the peak is above 1.0 anyway).
     assert ls.max_drawdown(pd.Series([0.1, -0.5, 0.2], index=_days(3))) == pytest.approx(-0.5)
+
+
+# --- Wave-2 amendments (lab_README.md, 2026-12-08): alpha against the control ---------------
+
+def _alpha_pair(n=1500, alpha_daily=0.0003, beta=0.5, seed=1):
+    rng = np.random.default_rng(seed)
+    idx = _days(n)
+    c = pd.Series(rng.normal(0.0004, 0.01, n), index=idx)
+    t = beta * c + alpha_daily + pd.Series(rng.normal(0, 0.004, n), index=idx)
+    return t, c
+
+
+def test_alpha_point_estimate_equals_the_books_beta_alpha():
+    from validation.lab_price_books import beta_alpha
+
+    t, c = _alpha_pair()
+    out = ls.alpha_vs_control_bootstrap(t, c, n_draws=500)
+    ref = beta_alpha(t, c)
+    assert out["reason"] is None and out["metric"] == "alpha_vs_control"
+    assert out["beta"] == pytest.approx(ref["beta"], rel=1e-9)
+    assert out["alpha_annualized"] == pytest.approx(ref["alpha_annualized"], rel=1e-9)
+    assert out["alpha_annualized"] == pytest.approx(out["alpha_daily"] * 252.0)
+    assert out["n"] == ref["days"] and out["n_draws_used"] == 500
+
+
+def test_a_planted_alpha_is_detected_and_no_alpha_is_not():
+    t, c = _alpha_pair(alpha_daily=0.0005)
+    hit = ls.alpha_vs_control_bootstrap(t, c, n_draws=2000)
+    assert hit["p_better"] < 0.01 and hit["p_worse"] > 0.99
+    assert hit["ci90_low_annualized"] < hit["alpha_annualized"] < hit["ci90_high_annualized"]
+    t0, c0 = _alpha_pair(alpha_daily=0.0, seed=7)
+    null = ls.alpha_vs_control_bootstrap(t0, c0, n_draws=2000)
+    assert null["p_better"] > 0.05
+
+
+def test_alpha_is_beta_neutral_where_raw_d_t_is_not():
+    # A half-beta arm in a rising market: raw d_t is negative (it earns less), alpha is not.
+    rng = np.random.default_rng(3)
+    idx = _days(2000)
+    c = pd.Series(rng.normal(0.0008, 0.01, 2000), index=idx)
+    t = 0.5 * c + pd.Series(rng.normal(0.0002, 0.001, 2000), index=idx)
+    raw = ls.moving_block_bootstrap_mean(t - c, n_draws=1000)
+    alpha = ls.alpha_vs_control_bootstrap(t, c, n_draws=1000)
+    assert raw["p_better"] > 0.99 and alpha["p_better"] < 0.01
+
+
+def test_alpha_refits_beta_in_every_resample():
+    # With a small sample and noisy beta, holding beta at its full-sample value would give a
+    # tighter interval than refitting does. Compare against a fixed-beta bootstrap of the same days.
+    t, c = _alpha_pair(n=300, seed=11)
+    out = ls.alpha_vs_control_bootstrap(t, c, n_draws=3000, seed=5)
+    tv, cv = t.to_numpy(), c.to_numpy()
+    beta = out["beta"]
+    resid = tv - beta * cv
+    fixed = ls.moving_block_bootstrap_mean(pd.Series(resid, index=t.index), n_draws=3000, seed=5)
+    width_refit = out["ci90_high_annualized"] - out["ci90_low_annualized"]
+    width_fixed = fixed["ci90_high_annualized"] - fixed["ci90_low_annualized"]
+    assert width_refit > width_fixed * 1.001
+
+
+def test_alpha_is_deterministic_and_honest_about_gaps():
+    t, c = _alpha_pair(n=400)
+    a = ls.alpha_vs_control_bootstrap(t, c, n_draws=300, seed=9)
+    b = ls.alpha_vs_control_bootstrap(t, c, n_draws=300, seed=9)
+    assert a == b
+    short = ls.alpha_vs_control_bootstrap(t.iloc[:30], c.iloc[:30])
+    assert short["p_better"] is None and short["alpha_annualized"] is None and "only 30" in short["reason"]
+    flat = ls.alpha_vs_control_bootstrap(t, pd.Series(0.001, index=c.index))
+    assert flat["p_better"] is None and "no variance" in flat["reason"]
+    gappy = t.copy()
+    gappy.iloc[::2] = np.nan
+    assert ls.alpha_vs_control_bootstrap(gappy, c)["n"] == 200  # common finite days only
+
+
+def test_percentile_rank_is_a_mid_rank_and_never_invented():
+    sample = [1.0, 2.0, 3.0, 4.0]
+    assert ls.percentile_rank(2.5, sample) == 0.5
+    assert ls.percentile_rank(10.0, sample) == 1.0 and ls.percentile_rank(-1.0, sample) == 0.0
+    assert ls.percentile_rank(2.0, sample) == pytest.approx(0.375)  # one below, one equal: (1 + .5) / 4
+    assert ls.percentile_rank(5.0, [5.0, 5.0]) == 0.5
+    assert ls.percentile_rank(1.0, [float("nan"), None, 3.0]) == 0.0  # non-finite draws are left out
+    assert ls.percentile_rank(None, sample) is None and ls.percentile_rank(float("nan"), sample) is None
+    assert ls.percentile_rank(1.0, []) is None and ls.percentile_rank(1.0, [float("nan")]) is None

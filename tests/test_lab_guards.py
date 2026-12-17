@@ -192,3 +192,127 @@ def test_the_groups_window_file_beats_l9s_frozen_read(tmp_path):
         "start": "2010-02-01", "end": "2026-09-30", "p90_e_t_mean_annualized": 0.01}}))
     b = lg.guard_report(tmp_path)["groups"]["l6_low_volatility"]["lottery"]
     assert not b["measurable"] and "not the same window" in b["reason"]
+
+
+# -- Wave 2 (lab_README.md, 2026-12-08 amendments; registered in code 2026-12-17) ---------------------
+
+def _w2_read(study, p, *, alpha_metric=False, lottery=None, e_t=0.04):
+    pr = {"d_t": {"p_better": 0.5, "mean_annualized": e_t, "end": "2026-10-30"}}
+    if alpha_metric:
+        pr["metric"] = lg.ALPHA_METRIC
+        pr["alpha"] = {"p_better": p}
+    else:
+        pr["d_t"]["p_better"] = p
+    rep = {"study": study, "labels": {"treatment": "t", "control": "equal_weight"},
+           "comparison_start": "2011-01-03", "primary_read": pr}
+    if lottery is not None:
+        rep["guard_inputs"] = {"wave2_lottery": lottery}
+    return rep
+
+
+def _measured(alpha=0.06, p90=0.03, rank=0.97):
+    return {"status": "measured", "measurable": True, "e_t_mean_annualized": alpha, "lottery_p90": p90,
+            "percentile_rank": rank, "n_measured": 200, "n_strategies": 200}
+
+
+def test_wave2_is_its_own_holm_family_of_three_and_wave1_is_unchanged():
+    assert lg.WAVE2_GROUP_FILES == ("l11_net_issuance", "l12_residual_momentum", "l13_announcement_return")
+    assert not set(lg.WAVE2_GROUP_FILES) & set(lg.GUARD_GROUP_FILES) and len(lg.GUARD_GROUP_FILES) == 8
+    assert lg.family_of("l11_net_issuance") == "wave2" and lg.family_of("l3_quality") == "wave1"
+    assert lg.family_of("l9_random_lottery") is None and lg.family_of(None) is None
+    for name in lg.WAVE2_GROUP_FILES:  # registered study files exist
+        assert (Path(__file__).resolve().parent.parent / "docs" / "experiments" / f"{name}.md").exists()
+
+
+def test_a_wave2_read_is_judged_in_a_family_of_three_with_its_own_thresholds(tmp_path):
+    cur = _w2_read("l11_net_issuance", 0.01, lottery=_measured())
+    g = lg.guard_report(tmp_path, current=("l11_net_issuance", cur))
+    assert g["wave"] == "wave2" and g["m"] == 3 and g["family"] == list(lg.WAVE2_GROUP_FILES)
+    assert g["thresholds"] == pytest.approx([0.05 / 3, 0.05 / 2, 0.05])
+    row = g["groups"]["l11_net_issuance"]
+    assert row["holm"]["passes"] and row["lottery"]["passes"] and row["both_pass"]  # 0.01 <= 0.05 / 3
+    assert set(g["groups"]) == set(lg.WAVE2_GROUP_FILES)
+
+
+def test_unread_wave2_groups_count_as_p_one_and_never_pass(tmp_path):
+    cur = _w2_read("l12_residual_momentum", 0.04, lottery=_measured())
+    g = lg.guard_report(tmp_path, current=("l12_residual_momentum", cur))
+    for other in ("l11_net_issuance", "l13_announcement_return"):
+        assert g["groups"][other]["holm"]["read"] is False and g["groups"][other]["holm_status"] == "unavailable"
+        assert not g["groups"][other]["both_pass"]
+    # One read of three: its rank-1 threshold is alpha / 3, so p = 0.04 fails and p = 0.01 passes.
+    assert not g["groups"]["l12_residual_momentum"]["holm"]["passes"]
+    ok = lg.guard_report(tmp_path, current=("l12_residual_momentum",
+                                            _w2_read("l12_residual_momentum", 0.01, lottery=_measured())))
+    assert ok["groups"]["l12_residual_momentum"]["holm"]["passes"]
+
+
+def test_a_read_outside_both_families_is_refused(tmp_path):
+    with pytest.raises(ValueError):
+        lg.guard_report(tmp_path, current=(lg.LOTTERY_FILE, _w2_read(lg.LOTTERY_FILE, 0.01)))
+
+
+def test_an_alpha_metric_read_is_tested_on_its_alpha_p(tmp_path):
+    rep = _w2_read("l13_announcement_return", 0.001, alpha_metric=True)
+    assert lg.read_p_value(rep) == (0.001, None)
+    raw = _w2_read("l13_announcement_return", 0.5)
+    assert lg.read_p_value(raw) == (0.5, None)
+    missing = {"primary_read": {"metric": lg.ALPHA_METRIC, "d_t": {"p_better": 0.001}}}
+    p, why = lg.read_p_value(missing)
+    assert p is None and why  # an alpha read with no alpha block never borrows d_t's p
+
+
+def test_the_wave2_lottery_guard_is_measured_unavailable_or_failed_never_blurred(tmp_path):
+    none = lg.wave2_lottery_guard(_w2_read("l11_net_issuance", 0.01))
+    assert none["status"] == "unavailable" and none["measurable"] is False and none["passes"] is False
+    assert "no draw yet" in none["reason"]
+    good = lg.wave2_lottery_guard(_w2_read("l11_net_issuance", 0.01, lottery=_measured()))
+    assert good["status"] == "measured" and good["passes"] is True and good["percentile_rank"] == 0.97
+    fail = lg.wave2_lottery_guard(_w2_read("l11_net_issuance", 0.01, lottery=_measured(alpha=0.02, p90=0.03)))
+    assert fail["status"] == "measured" and fail["passes"] is False
+    # A block that claims it passed but is unavailable stays unavailable, with its reason.
+    blk = {"status": "unavailable", "measurable": False, "e_t_mean_annualized": 0.09, "lottery_p90": 0.01,
+           "reason": "unavailable: 200 random strategies' alpha (only 150 of 150 measurable)"}
+    un = lg.wave2_lottery_guard(_w2_read("l11_net_issuance", 0.01, lottery=blk))
+    assert un["status"] == "unavailable" and un["passes"] is False and "only 150" in un["reason"]
+    # The guard needs both numbers: a measured block missing the bar is unavailable too.
+    nobar = lg.wave2_lottery_guard(_w2_read("l11_net_issuance", 0.01,
+                                            lottery={**_measured(), "lottery_p90": None}))
+    assert nobar["status"] == "unavailable" and nobar["passes"] is False
+
+
+def test_every_guard_line_says_measured_or_unavailable_and_carries_the_bounds(tmp_path):
+    cur = _w2_read("l11_net_issuance", 0.01, lottery=_measured(alpha=0.06, p90=0.03, rank=0.973))
+    g = lg.guard_report(tmp_path, current=("l11_net_issuance", cur))
+    text = "\n".join(lg.guard_lines(g))
+    assert "l11_net_issuance: Holm rank 1" in text and "PASS [measured]" in text
+    assert "alpha 6.00% vs 90th pct 3.00%, rank 97th percentile of 200 draws: PASS [measured]" in text
+    assert "l12_residual_momentum: Holm rank" in text and "[unavailable]" in text and "no draw yet" not in text.split("l11_net_issuance")[0]
+    assert "within a family <= 5% (Holm, alpha 0.05); across the two families (L1 to L8 and L11 to L13) <= 10% (union bound)" in text
+    assert "1 - 0.95" not in text and "14.3" not in text and "43.1" not in text  # the corrected bounds only
+    # An unavailable lottery is not printed as a failure.
+    un = lg.guard_report(tmp_path, current=("l11_net_issuance", _w2_read("l11_net_issuance", 0.01)))
+    line = [l for l in lg.guard_lines(un) if l.strip().startswith("l11_net_issuance")][0]
+    assert "[unavailable]" in line and "fail [measured]" not in line.split("lottery:")[1]
+
+
+def test_wave1_report_keeps_its_numbers_and_gains_only_additive_labels(tmp_path):
+    _freeze(tmp_path, _read("l5_short_term_reversal", 0.001))
+    _lottery(tmp_path, {"l5_short_term_reversal": {"start": "2010-02-01", "end": "2026-10-30",
+                                                   "p90_e_t_mean_annualized": 0.01}})
+    g = lg.guard_report(tmp_path)
+    assert g["wave"] == "wave1" and g["m"] == 8 and g["bounds"] == lg.BOUNDS_LINE
+    row = g["groups"]["l5_short_term_reversal"]
+    assert row["holm_status"] == "measured" and row["lottery_status"] == "measured"
+    assert g["groups"]["l1_momentum"]["holm_status"] == "unavailable"
+    assert g["groups"]["l1_momentum"]["lottery_status"] == "unavailable"
+    assert g["lottery_read"] == "frozen"
+    assert "[measured]" in "\n".join(lg.guard_lines(g))
+
+
+def test_the_runner_attaches_guards_to_a_wave2_read_but_not_to_coverage():
+    assert lg.family_of("l11_net_issuance") is not None  # scripts/lab_backtest.py's condition
+    import inspect
+
+    src = inspect.getsource(bt.main)
+    assert "lab_guards.family_of(report.get(\"study\")) is not None" in src

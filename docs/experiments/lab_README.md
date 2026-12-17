@@ -1154,6 +1154,39 @@ on one bar series, with a re-score tool) once that lands.
   are unchanged; no FMP call is added. Detail and the disclosed limit: `l7_earnings_drift.md`, note of the
   same date.
 
+- 2026-12-17 (the code for the three scoring amendments of 2026-12-08, registered before any wave-2 read
+  exists; nothing above is edited, no frozen read is re-run or rewritten, and L1 to L10's rules, arms, dates
+  and guards are unchanged). The plan is `.claude/lab_wave2_scoring_guards_implementation_plan.md`.
+  1. **Alpha against the control** (amendment (a)) is `validation/lab_stats.py::alpha_vs_control_bootstrap`:
+     the OLS intercept of the arm's net daily return on the control's over their common finite days, times
+     252, tested with rule 7's 20-day moving-block bootstrap of the paired days, one-sided, refitting beta and
+     alpha in every resample (the correction of 2026-12-08). Its point estimate equals
+     `lab_price_books.beta_alpha`. A read says it uses it with `primary_read.metric = "alpha_vs_control"` and an
+     `alpha` block, and Holm then reads `primary_read.alpha.p_better`. L11 to L13 use none of it: they keep raw d_t.
+  2. **Wave 2's Holm family** (amendment (b)) is `scripts/lab_guards.py::WAVE2_GROUP_FILES`: L11, L12, L13,
+     m = 3, alpha 0.05, its own thresholds (0.01667, 0.025, 0.05). L1 to L8 stay m = 8. A family is never
+     shrunk to let a group pass. The false-adoption bounds printed under every guard block are the corrected
+     ones: within a family at most 5% (Holm), across the two families at most 10% (union bound).
+  3. **The 200-draw lottery table** (amendment (c)) is registered here with its code:
+     `validation/lab_lottery.py::draw_wave2_strategies()` is L9's generator and grammar with **seed 2026121601**
+     (L9's pattern, date plus a two-digit counter, fixed on 2026-12-17 before any wave-2 data existed) and
+     200 distinct strategies, `R01` to `R200`, drawn once and never redrawn or extended. A test pins it by hash.
+     L9's own 20-strategy table, seed and bar are unchanged and still serve L1 to L8. For a wave-2 group,
+     `wave2_lottery_guard` takes the 200 books and the shared equal-weight control, computes every draw's alpha
+     against that control over the group's window, and the guard passes only if the group's alpha against equal
+     weight (whatever its primary control) is **strictly above** the draws' 90th percentile (numpy's linear
+     interpolation, as L9). It also reports the group's mid-rank among the draws (share strictly below plus half
+     the ties). The guard is **measured** only if the group's alpha is finite and **all 200** draws have a
+     finite alpha: the sample is never shrunk, so a shorter table is unavailable, not a weaker test.
+  4. **Measured or unavailable.** Every guard in `guard_report` now carries `holm_status` and `lottery_status`
+     (`measured` or `unavailable`), `guard_lines` prints `[measured]` or `[unavailable]` on each guard, and a
+     guard with no draw yet (a read with no `guard_inputs.wave2_lottery`, fewer than 200 measurable draws, an
+     unmeasurable group alpha) is `unavailable`, never "fail". The keys are additive: no number in an L1 to L8
+     guard block changes. The scoreboard shows no guard today, so there is nothing to relabel there; its wave-2
+     rows get the same two statuses when a wave-2 group has a read.
+  5. **Not built here:** the runner that builds the 200 books over a window, any wave-2 group's books, the
+     scheduler entry and the scoreboard rows. Each needs the operator's go-ahead per group.
+
 - 2026-12-20 (lab sleeve cycle speed; no rule, arm, gate, statistic or read date above is changed;
   operator chose both parts). Two changes to how the trading rules above are carried out, for speed:
   (1) a fill day can now be marked done in the cycle that fills it: when every order filled and the

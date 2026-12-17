@@ -86,6 +86,11 @@ __all__ = [
     "build_lottery_books",
     "window_stats",
     "lottery_distribution",
+    "WAVE2_SEED",
+    "WAVE2_N_STRATEGIES",
+    "draw_wave2_strategies",
+    "alpha_vs_equal_weight",
+    "wave2_lottery_guard",
 ]
 
 #: The registered seed (``l9_random_lottery.md``, "Generator").
@@ -490,4 +495,85 @@ def lottery_distribution(
             "did_not_run": int(sum(1 for g in verdicts.values() if not isinstance(g, Mapping) or "error" in g)),
             "basis": lab_stats.LAB_GATE_BASIS,
         }
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Wave 2's lottery guard (lab_README.md, 2026-12-08 amendment (c); registered 2026-12-17)
+# ---------------------------------------------------------------------------
+# L9's registered 20-strategy table above is unchanged and still serves L1 to L8.
+# For L11 to L13 guard B compares the group's alpha against equal weight with the
+# 90th percentile of at least 200 seeded random strategies' alpha against the same
+# book over the same window. The table is L9's grammar and generator with a new
+# fixed seed, drawn once and never redrawn or extended; it is registered here, with
+# its code, before any wave-2 read exists.
+
+#: The registered wave-2 seed: L9's pattern (date plus a two-digit counter),
+#: fixed on 2026-12-17 before any wave-2 data existed.
+WAVE2_SEED: int = 2026121601
+#: The registered number of strategies in wave 2's table (never fewer).
+WAVE2_N_STRATEGIES: int = 200
+
+
+def draw_wave2_strategies() -> List[LotteryStrategy]:
+    """Wave 2's registered table: :func:`draw_strategies` with ``WAVE2_SEED``
+    and ``WAVE2_N_STRATEGIES`` (ids ``R01`` to ``R200``, repeats skipped). A
+    test pins it by hash."""
+    return draw_strategies(WAVE2_SEED, WAVE2_N_STRATEGIES)
+
+
+def alpha_vs_equal_weight(book: BookResult, control: BookResult, start: Optional[pd.Timestamp],
+                          end: Optional[pd.Timestamp] = None) -> Optional[float]:
+    """One strategy's annualized alpha against the equal-weight book over
+    ``start`` .. ``end`` (``lab_price_books.beta_alpha`` on their common finite
+    days); ``None`` when it is not measurable (too few days, a constant control)."""
+    from validation.lab_price_books import beta_alpha
+
+    frame = pd.concat([_slice(book.returns, start, end).rename("r"),
+                       _slice(control.returns, start, end).rename("c")], axis=1, join="inner").dropna()
+    if len(frame) < lab_stats.MIN_OBS:
+        return None
+    a = beta_alpha(frame["r"], frame["c"])["alpha_annualized"]
+    return float(a) if _finite(a) else None
+
+
+def wave2_lottery_guard(group_alpha_annualized: Optional[float], books: Mapping[str, BookResult],
+                        control: BookResult, start: Optional[pd.Timestamp],
+                        end: Optional[pd.Timestamp] = None, *,
+                        min_strategies: int = WAVE2_N_STRATEGIES) -> Dict[str, Any]:
+    """Guard B for a wave-2 group over one window.
+
+    Every strategy in ``books`` (wave 2's table, ``min_strategies`` or more of
+    them) gets its alpha against ``control`` (the shared equal-weight book). The
+    guard is **measured** only if the group's alpha is finite and at least
+    ``min_strategies`` of those alphas are, so the sample is never shrunk to fit
+    (a shorter list is unavailable, not a weaker test). It then passes only if
+    the group's alpha is strictly above the draws' 90th percentile (numpy's
+    linear interpolation, as L9); the group's mid-rank among the draws is
+    reported beside it. An **unavailable** guard has ``passes`` False and
+    ``measurable`` False, and is never printed as a failure.
+    """
+    alphas = {sid: alpha_vs_equal_weight(b, control, start, end) for sid, b in books.items()}
+    good = [float(v) for v in alphas.values() if _finite(v)]
+    out: Dict[str, Any] = {
+        "metric": "alpha_vs_equal_weight", "status": "unavailable", "measurable": False, "passes": False,
+        "e_t_mean_annualized": float(group_alpha_annualized) if _finite(group_alpha_annualized) else None,
+        "lottery_p90": None, "percentile_rank": None,
+        "n_strategies": int(len(books)), "n_measured": int(len(good)), "min_strategies": int(min_strategies),
+        "seed": WAVE2_SEED, "start": str(pd.Timestamp(start).date()) if start is not None else None,
+        "end": str(pd.Timestamp(end).date()) if end is not None else None, "reason": None,
+    }
+    why = []
+    if not _finite(group_alpha_annualized):
+        why.append("the group's alpha against equal weight")
+    if len(good) < int(min_strategies):
+        why.append(f"{min_strategies} random strategies' alpha (only {len(good)} of {len(books)} measurable)")
+    if why:
+        out["reason"] = "unavailable: " + " and ".join(why)
+        return out
+    p90 = float(np.percentile(good, 90))
+    out.update({"status": "measured", "measurable": True, "lottery_p90": p90,
+                "passes": bool(float(group_alpha_annualized) > p90),
+                "percentile_rank": lab_stats.percentile_rank(group_alpha_annualized, good),
+                "alphas": {sid: v for sid, v in alphas.items()}})
     return out
