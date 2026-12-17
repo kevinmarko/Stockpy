@@ -160,6 +160,8 @@ Rules: the 2026-11-30 notes in `docs/experiments/l7_earnings_drift.md` and `l8_v
 
 `lab_issuance.py` (paper lab L11, 2026-12-16): the coverage-only pass for net share issuance, `ln(S_new / S_old adjusted)` from EDGAR share counts filed about a year apart (L8's `share_count`, the 400-day age limit, splits from `lab_quality.split_index` at 20% or more, |ln| above 1.0 an outlier), per-signal status counts, usable years and the study file's STOP rule (`stop_verdict`). Run with `lab_backtest.py --study l11 --coverage-only`; there is no book, return, freeze or scheduler entry yet.
 
+Wave-2 scoring (2026-12-17): `lab_stats.alpha_vs_control_bootstrap` (alpha against a control, beta refit in every resample), `lab_stats.percentile_rank`, `lab_lottery.draw_wave2_strategies` / `wave2_lottery_guard` (200 seeded random strategies, seed 2026121601, alpha against equal weight, all 200 must be measurable) and `scripts/lab_guards.py`'s second Holm family (L11 to L13, m = 3), the corrected false-adoption bounds and the measured/unavailable labels on every guard.
+
 **L2, the ML ranker (operator OK 2026-11-30; the method is pre-registered in
 `docs/experiments/l2_ml_ranker.md`'s dated note of that day).** `validation/lab_ml_ranker.py` builds
 a stacked monthly panel on the lab universe from 2010: seven features (12-1 and 6-1 momentum, 1-month
