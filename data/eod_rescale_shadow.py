@@ -316,10 +316,9 @@ def report(conn: sqlite3.Connection, since: Optional[str] = None) -> Dict[str, A
     if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='eod_rescale_shadow'"
                     ).fetchone() is None:
         return {"events": 0, "by_estimator": {}, "note": "no shadow rows yet"}
-    where, args = ("WHERE ts_utc >= ?", [since]) if since else ("", [])
     rows = conn.execute(
-        f"SELECT symbol, ts_utc, pattern, estimator, status, n_bars, n_exact_ohlc, n_missing, overlap_exact, "
-        f"max_abs_cents FROM eod_rescale_shadow {where}", args).fetchall()
+        "SELECT symbol, ts_utc, pattern, estimator, status, n_bars, n_exact_ohlc, n_missing, overlap_exact, "
+        "max_abs_cents FROM eod_rescale_shadow WHERE ? IS NULL OR ts_utc >= ?", (since, since)).fetchall()
     events = {(r[0], r[1]) for r in rows}
     by: Dict[str, Dict[str, Any]] = {}
     for sym, ts, pattern, est, status, n, n_ohlc, n_miss, ov, mx in rows:
