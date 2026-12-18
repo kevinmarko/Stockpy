@@ -759,7 +759,8 @@ def _send_one_alert(
     """Push one alert: template, then (append-only) commentary, then the
     dashboard link.  Shared by the synchronous and background paths so they
     cannot drift.  Returns False when ``notify`` returned False or raised (``None`` counts as
-    sent); the live dispatcher ignores it, the outbox replay keeps the entry.
+    sent); on False both the live dispatcher (when a topic is configured) and
+    the outbox replay keep the entry.
     """
     try:
         msg = alert.message
@@ -1167,7 +1168,10 @@ class _AlertDispatcher:
                     results[idx] = None
                     failed[idx] = True
                     finished[idx].set()
-        with_commentary = deadline_n = failed_n = 0
+        with_commentary = deadline_n = failed_n = kept_n = 0
+        # Read once per batch: with no push channel configured ``notify`` always
+        # returns False, and keeping those entries would only replay to nowhere.
+        topic_set = bool((getattr(settings, "ALERT_NTFY_TOPIC", "") or "").strip())
         for idx, alert in enumerate(alerts):
             # Read the flag once: a straggler may set it between two reads, which
             # would count the alert as neither deadline nor failed.
@@ -1179,12 +1183,18 @@ class _AlertDispatcher:
                 deadline_n += 1
             elif failed[idx]:
                 failed_n += 1
-            _send_one_alert(alert, body, dashboard_url, notify)
-            # Per alert, sent or failed (a failed push is logged above; the
-            # outbox only covers the process dying): a stop mid-batch leaves
-            # exactly the unsent ones.
+            sent = _send_one_alert(alert, body, dashboard_url, notify)
+            # Per alert: a stop mid-batch leaves exactly the unsent ones. A push
+            # that failed with a topic configured (ntfy down, a network error)
+            # stays too, and the next daemon start replays it as [Delayed]
+            # within WATCH_ALERT_OUTBOX_MAX_AGE_HOURS (batch review 29 br004,
+            # operator 2026-12-18: a late alert beats a lost one, since the
+            # watch state is already saved and the edge will not fire again).
             if idx < len(ids):
-                _outbox_remove([ids[idx]])
+                if sent or not topic_set:
+                    _outbox_remove([ids[idx]])
+                else:
+                    kept_n += 1
         logger.info(
             "Watch alerts sent: %d (%d with commentary, %d template-only: %d deadline, %d failed), %.1fs",
             n,
@@ -1194,6 +1204,12 @@ class _AlertDispatcher:
             failed_n,
             time.monotonic() - started,
         )
+        if kept_n:
+            logger.warning(
+                "Watch alerts: %d push(es) failed; kept in the outbox and replayed, marked Delayed, "
+                "at the next daemon start",
+                kept_n,
+            )
 
     def _resize_slots(self, workers: int) -> threading.BoundedSemaphore:
         """Return the semaphore for this batch, replacing it when the live

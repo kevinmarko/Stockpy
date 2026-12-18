@@ -458,3 +458,59 @@ class TestReviewFollowUps:
             holder.close()
         assert [p["title"] for p in pushes] == ["Alert 0"]
 
+
+
+class TestBatchReview29KeepFailedLivePushes:
+    """br004 (operator 2026-12-18): a live push that fails with a topic configured
+    stays in the outbox for the next start's [Delayed] replay; with no topic the
+    entry is removed (replaying to nowhere helps nobody)."""
+
+    def _failing_notify(self, monkeypatch, *, raises=False):
+        import alerting
+
+        def _notify(title, message, priority="default"):
+            if raises:
+                raise RuntimeError("ntfy down")
+            return False
+
+        monkeypatch.setattr(alerting, "notify", _notify)
+
+    def test_a_failed_live_push_stays_in_the_outbox(self, monkeypatch, outbox_file, commentary_on, caplog):
+        _no_llm(monkeypatch)
+        monkeypatch.setattr(S, "ALERT_NTFY_TOPIC", "topic", raising=False)
+        self._failing_notify(monkeypatch)
+        with caplog.at_level("WARNING", logger=watch_engine.logger.name):
+            watch_engine.submit_watch_alerts([_alert(0), _alert(1)], dashboard_url=None)
+            _drain()
+        assert _titles_in(outbox_file) == ["Alert 0", "Alert 1"]
+        assert any("kept in the outbox" in r.getMessage() for r in caplog.records)
+
+    def test_a_raising_live_push_stays_in_the_outbox(self, monkeypatch, outbox_file, commentary_on):
+        _no_llm(monkeypatch)
+        monkeypatch.setattr(S, "ALERT_NTFY_TOPIC", "topic", raising=False)
+        self._failing_notify(monkeypatch, raises=True)
+        watch_engine.submit_watch_alerts([_alert(0)], dashboard_url=None)
+        _drain()
+        assert _titles_in(outbox_file) == ["Alert 0"]
+
+    def test_without_a_topic_the_entry_is_removed(self, monkeypatch, outbox_file, commentary_on):
+        _no_llm(monkeypatch)
+        monkeypatch.setattr(S, "ALERT_NTFY_TOPIC", "", raising=False)
+        self._failing_notify(monkeypatch)
+        watch_engine.submit_watch_alerts([_alert(0)], dashboard_url=None)
+        _drain()
+        assert _titles_in(outbox_file) == []
+
+    def test_a_kept_entry_is_replayed_as_delayed_at_the_next_start(self, monkeypatch, outbox_file, commentary_on):
+        _no_llm(monkeypatch)
+        monkeypatch.setattr(S, "ALERT_NTFY_TOPIC", "topic", raising=False)
+        self._failing_notify(monkeypatch)
+        watch_engine.submit_watch_alerts([_alert(0)], dashboard_url=None)
+        _drain()
+        sent: List[str] = []
+        import alerting
+
+        monkeypatch.setattr(alerting, "notify", lambda title, message, priority="default": sent.append(title))
+        counts = watch_engine.replay_watch_alert_outbox()
+        assert counts["replayed"] == 1 and _titles_in(outbox_file) == []
+        assert len(sent) == 1 and "Delayed" in sent[0] and "Alert 0" in sent[0]
