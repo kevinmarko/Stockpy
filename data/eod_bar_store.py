@@ -99,6 +99,10 @@ AUDIT_INTERVAL = timedelta(days=7)
 #: stored, so an unchanged answer compares equal bit for bit; the tolerance only
 #: absorbs float round-tripping.
 EXACT_REL_TOL = 1e-12
+#: Measure, before each top-up full refetch of a ``dividend-adjusted`` history,
+#: whether the rescale could have been reproduced locally (no behaviour change;
+#: ``data/eod_rescale_shadow.py``, plan ``.claude/eod_bar_store_dividend_rescale_implementation_plan.md``).
+RESCALE_SHADOW_ENABLED = True
 #: How long a second fetcher of the same symbol-variant waits for the first.
 LOCK_WAIT_SECONDS = 5.0
 #: SQLite busy timeout and WAL journal cap (plan section 3.1).
@@ -1280,7 +1284,10 @@ class EodBarStore:
                          and (n >= 2 or cov.covered_from == cov.last_bar))
         if bad and not late_revision:
             self._log_compare(conn, ctx, cov.variant, cov.symbol, "top_up", bad, n, cov.last_bar, "full_refetch")
-            self._full_refetch(conn, ctx, cov, start, end, "top_up")
+            shadow = self._rescale_shadow_predict(conn, cov, fetched)
+            refetched = self._full_refetch(conn, ctx, cov, start, end, "top_up")
+            if shadow is not None and refetched:
+                self._rescale_shadow_record(conn, ctx, cov, pattern, shadow, fetched)
             return
         self._log_compare(conn, ctx, cov.variant, cov.symbol, "top_up", bad, n, cov.last_bar,
                           "upsert_newest" if bad else "append")
@@ -1317,6 +1324,43 @@ class EodBarStore:
         if last.tzinfo is None:
             last = last.replace(tzinfo=timezone.utc)
         return ctx.now_et.astimezone(timezone.utc) - last >= AUDIT_INTERVAL
+
+    # -- dividend-rescale shadow (measurement only; plan phase 1) ----------
+    def _rescale_shadow_predict(self, conn: sqlite3.Connection, cov: Coverage,
+                                fetched: pd.DataFrame) -> Optional[Tuple[pd.DataFrame, pd.DataFrame, Dict[str, Any]]]:
+        """Before a top-up's full refetch of a ``dividend-adjusted`` history:
+        predict the refetched history from local rows (``data.eod_rescale_shadow``).
+        Reads only; any failure is logged and returns ``None`` (the refetch is
+        never affected)."""
+        if not RESCALE_SHADOW_ENABLED or cov.variant != RETURNS_VARIANT:
+            return None
+        try:
+            from data import eod_rescale_shadow as shadow
+
+            old = self._stored(conn, cov.variant, cov.symbol)
+            if old.empty:
+                return None
+            raw = self._stored(conn, UNIVERSE_VARIANT, cov.symbol, None, cov.last_bar)
+            return old, raw, shadow.predict(old, raw, fetched)
+        except Exception as exc:  # noqa: BLE001 -- measurement only (CONSTRAINT #6)
+            logger.warning("eod bar store: rescale shadow prediction for %s skipped (%s)", cov.symbol, exc)
+            return None
+
+    def _rescale_shadow_record(self, conn: sqlite3.Connection, ctx: _JobContext, cov: Coverage, pattern: str,
+                               shadow_state: Tuple[pd.DataFrame, pd.DataFrame, Dict[str, Any]],
+                               fetched: pd.DataFrame) -> None:
+        """After the refetch: score each prediction against the stored new history
+        and write one ``eod_rescale_shadow`` row per estimator. Never raises."""
+        try:
+            from data import eod_rescale_shadow as shadow
+
+            old, raw, preds = shadow_state
+            new = self._stored(conn, cov.variant, cov.symbol)
+            results = shadow.score(preds, old, new, fetched, raw)
+            with self._tx(conn):
+                shadow.write_rows(conn, _now_utc_iso(), ctx.name, cov.variant, cov.symbol, pattern, results)
+        except Exception as exc:  # noqa: BLE001 -- measurement only (CONSTRAINT #6)
+            logger.warning("eod bar store: rescale shadow record for %s skipped (%s)", cov.symbol, exc)
 
     def _audit(self, conn: sqlite3.Connection, ctx: _JobContext, cov: Coverage, start: Optional[str],
                end: str) -> None:
@@ -2164,12 +2208,37 @@ def build_parser() -> argparse.ArgumentParser:
     ct.add_argument("--variant", action="append", default=None, help="default: every variant")
     au = sub.add_parser("audit", help="an admitted job that audits every stored symbol-variant now")
     au.add_argument("--force", action="store_true")
+    rs = sub.add_parser("rescale-shadow-report",
+                        help="read-only: could the dividend rescales the store refetched have been reproduced "
+                             "locally? (data/eod_rescale_shadow.py)")
+    rs.add_argument("--since", default=None, help="ISO time; only events at or after it")
+    rs.add_argument("--json", action="store_true")
     return p
+
+
+def _rescale_shadow_report(store: "EodBarStore", since: Optional[str], as_json: bool) -> int:
+    """Read-only (``mode=ro``): never creates the database or a table."""
+    from data import eod_rescale_shadow as shadow
+
+    try:
+        path = store._require()
+        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=BUSY_TIMEOUT_MS / 1000.0)
+    except (EodBarsUnavailable, sqlite3.Error) as exc:
+        print(f"unavailable: {exc}", file=sys.stderr)
+        return 1
+    try:
+        rep = shadow.report(conn, since)
+    finally:
+        conn.close()
+    print(json.dumps(rep, indent=2, sort_keys=True) if as_json else shadow.report_text(rep))
+    return 0
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = build_parser().parse_args(argv)
     store = get_store()
+    if args.cmd == "rescale-shadow-report":
+        return _rescale_shadow_report(store, args.since, args.json)
     if args.cmd == "import-pickle":
         try:
             report = store.import_pickles(args.paths, dry_run=args.dry_run)
