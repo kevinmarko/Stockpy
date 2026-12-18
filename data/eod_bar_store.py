@@ -466,10 +466,15 @@ def _non_session_dates(index: pd.DatetimeIndex) -> pd.DatetimeIndex:
     idx = pd.DatetimeIndex(index).normalize()
     if len(idx) == 0:
         return idx[:0]
-    bad = idx.dayofweek >= 5
-    closed = _nyse_closures(int(idx.min().year), int(idx.max().year))
+    # The closure list is tz-naive: match on the local wall date, or a
+    # tz-aware index would never equal a holiday and keep it (batch review 29
+    # br003). The returned dates keep ``index``'s own tz so callers' ``isin``
+    # against their index still matches.
+    wall = idx.tz_localize(None) if idx.tz is not None else idx
+    bad = wall.dayofweek >= 5
+    closed = _nyse_closures(int(wall.min().year), int(wall.max().year))
     if closed is not None:
-        bad = bad | idx.isin(closed)
+        bad = bad | wall.isin(closed)
     return idx[bad]
 
 
@@ -485,7 +490,17 @@ def _nyse_closures(first_year: int, last_year: int) -> Optional[pd.DatetimeIndex
 
         return _market_holidays(first_year, last_year)
     except Exception:  # noqa: BLE001 - no calendar: weekends only, never a wrong closure
+        global _NYSE_CALENDAR_WARNED
+        if not _NYSE_CALENDAR_WARNED:
+            # Once per process: holiday phantoms are served again until the
+            # calendar is back, and nothing else would say so (batch review 29 br001).
+            _NYSE_CALENDAR_WARNED = True
+            logger.warning("eod bar store: NYSE holiday calendar unavailable; only weekend bars are "
+                           "dropped (holiday phantom bars are NOT filtered)", exc_info=True)
         return None
+
+
+_NYSE_CALENDAR_WARNED = False
 
 
 def _drop_non_session(frame: pd.DataFrame) -> pd.DataFrame:
