@@ -12,6 +12,8 @@ pass for the wrong reason.
 from __future__ import annotations
 
 import asyncio
+import json
+import logging
 import os
 from datetime import datetime, timezone
 from unittest.mock import patch
@@ -47,6 +49,18 @@ def _cash_defaults(monkeypatch):
     monkeypatch.setattr(settings, "PAPER_LAB_STARTING_CASH", LAB_CASH)
     monkeypatch.setattr(settings, "FMP_PAPER_STARTING_CASH", MAIN_CASH)
     monkeypatch.setattr(settings, "PAPER_FILL_MAX_QUOTE_AGE_SECONDS", 0.0, raising=False)
+
+
+@pytest.fixture(autouse=True)
+def _restore_root_logging():
+    """``scripts/paper_lab_ledger.py::main`` routes the root logger to stderr;
+    put the handlers back so a stream bound to one test's capture never lingers."""
+    root = logging.getLogger()
+    saved = root.handlers[:]
+    try:
+        yield
+    finally:
+        root.handlers = saved
 
 
 @pytest.fixture
@@ -539,6 +553,149 @@ class TestSetStartingCash:
         status = json.loads(capsys.readouterr().out)
         assert status["cash"] == 9500.0 and status["cash_changes"][0]["actor"] == "tester"
         assert cli.main(["--set-starting-cash", "0", "--reason", "x"]) == 1
+
+
+# ---------------------------------------------------------------------------
+# --status is quote-free (a read-only check must not pull ~500 live quotes)
+# ---------------------------------------------------------------------------
+
+class TestStatusIsQuoteFree:
+    SID2 = "lab/l1_momentum/control"
+
+    @pytest.fixture
+    def no_quotes(self, monkeypatch):
+        """Every road to a live quote raises and counts the call."""
+        calls: list = []
+
+        def boom(name):
+            def _raise(*a, **k):
+                calls.append(name)
+                raise AssertionError(f"--status made a quote/provider call: {name}")
+            return _raise
+
+        monkeypatch.setattr(PaperAccountStore, "get_account", boom("get_account"))
+        monkeypatch.setattr(PaperAccountStore, "get_account_and_positions", boom("get_account_and_positions"))
+        monkeypatch.setattr(PaperAccountStore, "_resolve_position_prices", boom("_resolve_position_prices"))
+        monkeypatch.setattr("data.paper_account_store._fetch_stock_prices", boom("_fetch_stock_prices"))
+        monkeypatch.setattr("data.fmp_client.quote", boom("fmp_client.quote"))
+        monkeypatch.setattr("data.market_data.get_provider", boom("get_provider"))
+        return calls
+
+    @staticmethod
+    def _run(capsys, *args):
+        from scripts import paper_lab_ledger as cli
+
+        code = cli.main(list(args))
+        cap = capsys.readouterr()
+        return code, json.loads(cap.out), cap.err  # the WHOLE of stdout must be the JSON
+
+    def _trade(self, store):
+        assert store.apply_fill("s1", "AAPL", "buy", 10.0, 100.0, 0.0, strategy_id=LAB_ID)
+        assert store.apply_fill("s2", "MSFT", "buy", 5.0, 200.0, 0.0, strategy_id=LAB_ID)
+        assert store.apply_fill("s3", "AAPL", "buy", 2.0, 100.0, 0.0, strategy_id=self.SID2)
+
+    def test_makes_no_provider_or_quote_call(self, lab_store, no_quotes, capsys):
+        self._trade(lab_store)
+        code, status, _err = self._run(capsys, "--status")
+        assert code == 0 and no_quotes == []
+        assert status["quote_free"] is True
+        assert status["cash"] == pytest.approx(LAB_CASH - 1000.0 - 1000.0 - 200.0)
+        pos = status["positions"]
+        assert pos["count"] == 3 and pos["n_symbols"] == 2 and pos["symbols"] == ["AAPL", "MSFT"]
+        assert pos["cost_basis"] == pytest.approx(2200.0)
+
+    def test_equity_is_unmarked_not_zero_without_stored_marks(self, lab_store, no_quotes, capsys):
+        self._trade(lab_store)
+        _code, status, _err = self._run(capsys, "--status")
+        assert status["equity"] is None and status["equity_label"] == "unmarked"
+        assert status["marks"]["state"] == "unmarked"
+
+    def test_equity_comes_from_the_latest_stored_marks_labelled_as_of(self, lab_store, no_quotes, capsys):
+        from execution import lab_sleeve_store
+
+        self._trade(lab_store)
+
+        def mark(sid, day, nav):
+            return {"sleeve_id": sid, "session_date": day, "nav": nav, "market_value": 100.0,
+                    "cash": nav - 100.0, "realized_pnl": 0.0, "income_pnl": 0.0, "n_positions": 1,
+                    "source": "test"}
+
+        assert lab_sleeve_store.insert_marks([
+            mark(LAB_ID, "2026-12-02", 5100.0), mark(self.SID2, "2026-12-02", 4900.0),
+            mark(LAB_ID, "2026-12-01", 1.0)]) == 3
+        _code, status, _err = self._run(capsys, "--status")
+        assert no_quotes == []
+        assert status["equity"] == pytest.approx(10000.0) and status["equity_label"] == "as of 2026-12-02"
+        assert status["marks"]["as_of"] == "2026-12-02" and status["marks"]["n_sleeves_marked"] == 2
+        # No-peek: only the pooled total leaves the status; no per-sleeve NAV, no sleeve id.
+        assert LAB_ID not in json.dumps(status["marks"]) and "5100" not in json.dumps(status)
+
+    def test_empty_ledger_reports_cash_and_zero_positions(self, lab_store, no_quotes, capsys):
+        _code, status, _err = self._run(capsys, "--status")
+        assert status["cash"] == LAB_CASH
+        assert status["positions"] == {"count": 0, "n_symbols": 0, "symbols": [], "cost_basis": 0.0}
+        assert no_quotes == []
+
+    def test_unavailable_ledger_is_none_not_zero(self, monkeypatch, capsys):
+        monkeypatch.setattr(settings, "PAPER_LAB_LEDGER_ENABLED", False)
+        code, status, _err = self._run(capsys, "--status")
+        assert code == 0 and status["cash"] is None and status["positions"] is None
+        assert status["equity"] is None and status["equity_label"] == "unmarked"
+
+    def test_cash_change_log_is_unchanged(self, lab_store, no_quotes, capsys):
+        when = datetime(2026, 11, 26, 12, tzinfo=timezone.utc)
+        assert paper_lab_ledger.set_starting_cash(9000, actor="operator", reason="resize", now=when)["ok"]
+        expected = paper_lab_ledger.cash_changes()
+        _code, status, _err = self._run(capsys, "--status")
+        assert status["cash_changes"] == expected
+        [row] = status["cash_changes"]
+        assert row["actor"] == "operator" and row["old_cash"] == LAB_CASH and row["new_cash"] == 9000.0
+        assert status["cash"] == 9000.0
+
+    def test_status_writes_nothing(self, lab_store, no_quotes, capsys):
+        self._trade(lab_store)
+        with lab_store.engine.connect() as conn:
+            before = (conn.execute(text("SELECT cash_balance FROM paper_account")).all(),
+                      conn.execute(text("SELECT COUNT(*) FROM paper_orders")).scalar())
+        self._run(capsys, "--status")
+        with lab_store.engine.connect() as conn:
+            after = (conn.execute(text("SELECT cash_balance FROM paper_account")).all(),
+                     conn.execute(text("SELECT COUNT(*) FROM paper_orders")).scalar())
+        assert before == after
+
+    def test_live_marks_flag_is_the_quote_pull(self, lab_store, monkeypatch, capsys):
+        self._trade(lab_store)
+        monkeypatch.setattr(PaperAccountStore, "_resolve_position_prices",
+                            lambda self, positions: {"AAPL": 110.0, "MSFT": 210.0})
+        code, status, _err = self._run(capsys, "--status", "--live-marks")
+        assert code == 0 and status["quote_free"] is False and status["marks"]["state"] == "live"
+        cash = LAB_CASH - 2200.0
+        assert status["equity"] == pytest.approx(cash + 12 * 110.0 + 5 * 210.0)
+        assert status["equity_label"].startswith("live quotes")
+
+    def test_json_prints_when_live_quoting_fails_and_warnings_go_to_stderr(
+            self, lab_store, monkeypatch, capsys):
+        self._trade(lab_store)
+
+        def fail(self, positions):
+            logging.getLogger("data.market_data").warning("FMPProvider: per-symbol quote fallback hit its 20s budget")
+            raise TimeoutError("quote budget")
+
+        monkeypatch.setattr(PaperAccountStore, "_resolve_position_prices", fail)
+        code, status, err = self._run(capsys, "--status", "--live-marks")  # json.loads(stdout) must succeed
+        assert code == 0
+        assert status["equity"] is None and status["marks"]["state"] == "unmarked"
+        assert "TimeoutError" in status["marks"]["reason"]
+        assert status["cash"] == pytest.approx(LAB_CASH - 2200.0)  # the quote-free parts survive
+        assert "WARNING" in err and "live marks failed" in err
+        assert "quote fallback hit its 20s budget" in err  # the provider's own warning: stderr too
+
+    def test_live_marks_needs_status(self, capsys):
+        from scripts import paper_lab_ledger as cli
+
+        with pytest.raises(SystemExit) as exc:
+            cli.main(["--set-starting-cash", "9000", "--reason", "x", "--live-marks"])
+        assert exc.value.code == 2
 
 
 # ---------------------------------------------------------------------------

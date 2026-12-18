@@ -98,9 +98,30 @@ After the first regular-hours cycle (09:30 ET onward) of a fill day:
 - `.venv/bin/python scripts/lab_sleeves.py --status` lists sleeves, stops and
   pauses. `--preview` shows the orders the next fill day would send.
 - `.venv/bin/python scripts/paper_lab_ledger.py --status` shows the lab
-  ledger's cash and the cash-change log. Its cash should drop by about the
-  filled sleeves' cost. Main-account cash must not move: the two stores
-  refuse each other's ids.
+  ledger's cash, open positions and the cash-change log. **It is quote-free**:
+  it reads the `paper_account` cash row, the `paper_positions` rows and the
+  stored `lab_sleeve_marks`, and calls no provider, so run it as often as you
+  like. Fields: `cash`; `positions` (`count`, `n_symbols`, `symbols`,
+  `cost_basis`, the gross `|qty| x entry price` paid, before modelled fees);
+  `equity` with `equity_label`: the pooled sleeve NAV (each marked sleeve's arm
+  cash plus its P&L, not ledger cash + positions) from the **latest stored
+  marks**, labelled `as of <date>`, or `null` / `unmarked` when no mark exists
+  (never 0); `marks.n_sleeves_marked` says how many sleeves it covers. The marks
+  are written by the nightly pass, so equity is the last close it marked, not
+  now, and it is pooled over treatments and controls (no per-sleeve value).
+  Cash and cost basis are always current.
+  **Never** add `--live-marks` as a routine check: it marks every open position
+  at a live quote (a ~500-symbol provider pull that spills onto yfinance and
+  breaks the no-double-pulls rule). Use it only when the operator asks for
+  current equity. The JSON always prints on stdout; warnings go to stderr.
+- **Check cash moved by about the filled cost.** Start from the lab's starting
+  cash: the last `cash_changes[].new_cash` if there is one, else
+  `configured_starting_cash` (the seed). Then
+  `starting cash - cash` should be `positions.cost_basis` plus a small modelled
+  fee and slippage amount (a few bps of the cost) while the lab has only
+  bought. A gap of more than about 1% of cost basis, or cash that did not
+  move after fills, is an exception: report it. Main-account cash must not
+  move: the two stores refuse each other's ids.
 - Check the fills are **regular-hours** and on the planned fill day. A
   sleeve that stayed flat on a fill day: look at the cycle log for
   `LabSleeveStep` (held targets for stale bars, a corporate-action gap, a

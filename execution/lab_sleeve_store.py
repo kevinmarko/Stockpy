@@ -242,3 +242,44 @@ def read_marks(sleeve_ids: Iterable[str], *, store: Any = None) -> List[Dict[str
 
 def read_replay_days(sleeve_ids: Iterable[str], *, store: Any = None) -> List[Dict[str, Any]]:
     return _read("replay", sleeve_ids, store)
+
+
+def latest_marks_total(*, store: Any = None) -> Optional[Dict[str, Any]]:
+    """The most recent stored session's marks, pooled over every sleeve marked
+    that session: ``{"as_of", "n_sleeves", "nav_total"}``; None when there is no
+    stored mark (no table, no rows, or the ledger is unreadable), never zeros.
+
+    Quote-free (a plain table read) and deliberately pooled: the total mixes
+    treatments and controls, and no per-sleeve NAV leaves this function, so it
+    cannot be turned into a treatment-versus-control difference (the lab's
+    no-peeking rule, ``docs/experiments/lab_README.md``)."""
+    from execution import paper_lab_ledger
+
+    own = store is None
+    store = store or paper_lab_ledger.open_lab_store(readonly=True)
+    if store is None:
+        return None
+    try:
+        from sqlalchemy import func, inspect, select
+
+        marks, _replay = _tables()
+        if not inspect(store.engine).has_table(marks.name):
+            return None
+        with store.engine.connect() as conn:
+            as_of = conn.execute(select(func.max(marks.c.session_date))).scalar()
+            if as_of is None:
+                return None
+            navs = [r[0] for r in conn.execute(
+                select(marks.c.nav).where(marks.c.session_date == as_of))]
+        if not navs or not all(_finite(n) for n in navs):
+            return None  # an unreadable NAV makes the total unknown, not smaller
+        return {"as_of": str(as_of), "n_sleeves": len(navs), "nav_total": float(sum(float(n) for n in navs))}
+    except Exception as exc:  # noqa: BLE001 -- CONSTRAINT #6
+        logger.warning("lab sleeve store: latest marks read failed: %s: %s", type(exc).__name__, exc)
+        return None
+    finally:
+        if own:
+            try:
+                store.release()
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("lab sleeve store: release failed: %s", exc)
