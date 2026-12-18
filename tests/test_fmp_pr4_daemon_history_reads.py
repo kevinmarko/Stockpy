@@ -180,8 +180,25 @@ class TestTrainers:
         assert vendor.range_calls == []
 
     def test_lgbm_engine_reads_504_bars_and_raises_on_refusal(self, vendor, usage, monkeypatch):
+        from datetime import datetime as _real_datetime
+        from datetime import timezone as _tz
+
         from data.fmp_usage import NotAdmitted
         from scripts import train_lgbm
+
+        # The engine takes its window end from the wall clock, but the store's
+        # clock is pinned to 2026-11-30 (autouse fixture). Unpinned, every real
+        # day moved the window start forward while the served bars still ended
+        # 11-30, so the count fell one bar per session and went below 490 on
+        # 2026-12-17 (red nightly). Pin the engine to the same instant.
+        pinned = et(2026, 11, 30, 20, 0)
+
+        class _PinnedDatetime(_real_datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return pinned.astimezone(tz) if tz is not None else pinned.astimezone(_tz.utc).replace(tzinfo=None)
+
+        monkeypatch.setattr(train_lgbm, "datetime", _PinnedDatetime)
 
         out = train_lgbm._StoreBarsDataEngine().fetch_technical_raw(["AAPL", "MSFT"])
         # Same window FMPProvider.get_intraday_bars(504) asked: ceil(504 x
