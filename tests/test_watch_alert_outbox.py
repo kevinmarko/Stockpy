@@ -458,3 +458,182 @@ class TestReviewFollowUps:
             holder.close()
         assert [p["title"] for p in pushes] == ["Alert 0"]
 
+
+
+class TestBatchReview29KeepFailedLivePushes:
+    """br004 (operator 2026-12-18): a live push that fails with a topic configured
+    stays in the outbox for the next start's [Delayed] replay; with no topic the
+    entry is removed (replaying to nowhere helps nobody)."""
+
+    def _failing_notify(self, monkeypatch, *, raises=False):
+        import alerting
+
+        def _notify(title, message, priority="default"):
+            if raises:
+                raise RuntimeError("ntfy down")
+            return False
+
+        monkeypatch.setattr(alerting, "notify", _notify)
+
+    def test_a_failed_live_push_stays_in_the_outbox(self, monkeypatch, outbox_file, commentary_on, caplog):
+        _no_llm(monkeypatch)
+        monkeypatch.setattr(S, "ALERT_NTFY_TOPIC", "topic", raising=False)
+        self._failing_notify(monkeypatch)
+        with caplog.at_level("WARNING", logger=watch_engine.logger.name):
+            watch_engine.submit_watch_alerts([_alert(0), _alert(1)], dashboard_url=None)
+            _drain()
+        assert _titles_in(outbox_file) == ["Alert 0", "Alert 1"]
+        assert any("kept in the outbox" in r.getMessage() for r in caplog.records)
+
+    def test_a_raising_live_push_stays_in_the_outbox(self, monkeypatch, outbox_file, commentary_on):
+        _no_llm(monkeypatch)
+        monkeypatch.setattr(S, "ALERT_NTFY_TOPIC", "topic", raising=False)
+        self._failing_notify(monkeypatch, raises=True)
+        watch_engine.submit_watch_alerts([_alert(0)], dashboard_url=None)
+        _drain()
+        assert _titles_in(outbox_file) == ["Alert 0"]
+
+    def test_without_a_topic_the_entry_is_removed(self, monkeypatch, outbox_file, commentary_on):
+        _no_llm(monkeypatch)
+        monkeypatch.setattr(S, "ALERT_NTFY_TOPIC", "", raising=False)
+        self._failing_notify(monkeypatch)
+        watch_engine.submit_watch_alerts([_alert(0)], dashboard_url=None)
+        _drain()
+        assert _titles_in(outbox_file) == []
+
+    def test_a_kept_entry_is_replayed_as_delayed_at_the_next_start(self, monkeypatch, outbox_file, commentary_on):
+        _no_llm(monkeypatch)
+        monkeypatch.setattr(S, "ALERT_NTFY_TOPIC", "topic", raising=False)
+        self._failing_notify(monkeypatch)
+        watch_engine.submit_watch_alerts([_alert(0)], dashboard_url=None)
+        _drain()
+        sent: List[str] = []
+        import alerting
+
+        monkeypatch.setattr(alerting, "notify", lambda title, message, priority="default": sent.append(title))
+        counts = watch_engine.replay_watch_alert_outbox()
+        assert counts["replayed"] == 1 and _titles_in(outbox_file) == []
+        assert len(sent) == 1 and "Delayed" in sent[0] and "Alert 0" in sent[0]
+
+
+class TestBatchReview29HourlyRetry:
+    """br004 follow-on (operator 2026-12-18): this process's failed pushes are
+    retried once per cycle as [Delayed], not only at the next daemon start."""
+
+    @pytest.fixture(autouse=True)
+    def _topic(self, monkeypatch):
+        monkeypatch.setattr(S, "ALERT_NTFY_TOPIC", "topic", raising=False)
+
+    def _fail_then(self, monkeypatch, outcomes: List[Any]) -> List[str]:
+        """notify answers from ``outcomes`` in order (False/True or an Exception), then True."""
+        import alerting
+
+        titles: List[str] = []
+        seq = list(outcomes)
+
+        def _notify(title, message, priority="default"):
+            titles.append(f"{title}|{message.splitlines()[0]}")
+            out = seq.pop(0) if seq else True
+            if isinstance(out, Exception):
+                raise out
+            return out
+
+        monkeypatch.setattr(alerting, "notify", _notify)
+        return titles
+
+    def _fail_once_and_keep(self, monkeypatch, n=1, more_failures=()):
+        _no_llm(monkeypatch)
+        titles = self._fail_then(monkeypatch, [False] * n + list(more_failures))
+        watch_engine.submit_watch_alerts([_alert(i) for i in range(n)], dashboard_url=None)
+        _drain()
+        return titles
+
+    def test_the_next_cycle_sends_it_as_delayed_and_clears_it(self, monkeypatch, outbox_file, commentary_on):
+        titles = self._fail_once_and_keep(monkeypatch)
+        assert _titles_in(outbox_file) == ["Alert 0"]
+        watch_engine.retry_kept_watch_alerts()
+        _drain()
+        assert titles[-1].startswith("[Delayed] Alert 0|(Delayed: queued ")
+        assert "the first push failed" in titles[-1]
+        assert _titles_in(outbox_file) == []
+        watch_engine.retry_kept_watch_alerts()  # nothing kept any more: no push
+        _drain()
+        assert len(titles) == 2
+
+    def test_a_retry_that_fails_again_stays_for_the_next_cycle(self, monkeypatch, outbox_file, commentary_on):
+        titles = self._fail_once_and_keep(monkeypatch, more_failures=[RuntimeError("ntfy down")])
+        watch_engine.retry_kept_watch_alerts()
+        _drain()
+        assert _titles_in(outbox_file) == ["Alert 0"]
+        watch_engine.retry_kept_watch_alerts()
+        _drain()
+        assert _titles_in(outbox_file) == [] and len(titles) == 3
+
+    def test_an_expired_failure_is_dropped_not_sent(self, monkeypatch, outbox_file, commentary_on, caplog):
+        titles = self._fail_once_and_keep(monkeypatch)
+        monkeypatch.setattr(S, "WATCH_ALERT_OUTBOX_MAX_AGE_HOURS", 0.0)
+        with caplog.at_level("WARNING", logger=watch_engine.logger.name):
+            watch_engine.retry_kept_watch_alerts()
+            _drain()
+        assert len(titles) == 1  # only the original failed push
+        assert _titles_in(outbox_file) == []
+        assert any("dropped, never delivered" in r.getMessage() for r in caplog.records)
+
+    def test_no_topic_at_retry_time_drops_them(self, monkeypatch, outbox_file, commentary_on):
+        titles = self._fail_once_and_keep(monkeypatch)
+        monkeypatch.setattr(S, "ALERT_NTFY_TOPIC", "", raising=False)
+        watch_engine.retry_kept_watch_alerts()
+        _drain()
+        assert len(titles) == 1 and _titles_in(outbox_file) == []
+
+    def test_another_processes_entries_are_never_touched(self, monkeypatch, outbox_file, commentary_on):
+        _seed(outbox_file, [_entry(9)])  # written by some other process
+        titles = self._fail_once_and_keep(monkeypatch)
+        watch_engine.retry_kept_watch_alerts()
+        _drain()
+        assert [t.split("|")[0] for t in titles] == ["Alert 0", "[Delayed] Alert 0"]
+        assert _titles_in(outbox_file) == ["Alert 9"]
+
+    def test_nothing_kept_queues_nothing(self, monkeypatch, pushes, outbox_file, commentary_on):
+        _no_llm(monkeypatch)
+        watch_engine.submit_watch_alerts([_alert(0)], dashboard_url=None)
+        _drain()
+        d = watch_engine._DISPATCHER
+        before = d._queue.qsize()
+        watch_engine.retry_kept_watch_alerts()
+        assert d._queue.qsize() == before and len(pushes) == 1
+
+    def test_retry_with_no_dispatcher_is_a_noop(self, monkeypatch):
+        monkeypatch.setattr(watch_engine, "_DISPATCHER", None)
+        watch_engine.retry_kept_watch_alerts()  # never raises
+
+
+class TestBatchReview29RetryHookInTheCycle:
+    """The symbol-watch step asks for the retry every cycle, quiet or not, and
+    only after its queue-ownership check."""
+
+    def _quiet_cycle(self, monkeypatch):
+        monkeypatch.setattr(watch_engine, "load_watch_rules", lambda f: [])
+        monkeypatch.setattr(watch_engine, "load_watch_state", lambda p: None)
+        monkeypatch.setattr(watch_engine, "evaluate_watch_rules", lambda r, recs, st: ([], None))
+        monkeypatch.setattr(watch_engine, "save_watch_state", lambda st, p: None)
+        calls: List[int] = []
+        monkeypatch.setattr(watch_engine, "retry_kept_watch_alerts", lambda: calls.append(1))
+        return calls
+
+    def test_a_quiet_cycle_still_asks_for_the_retry(self, monkeypatch):
+        from pipeline import agentic_queue
+
+        calls = self._quiet_cycle(monkeypatch)
+        agentic_queue.run_watch_engine([], rules_file=None, state_path=None, dashboard_url=None, owner_token=None)
+        assert calls == [1]
+
+    def test_a_cycle_that_lost_the_queue_does_not_retry(self, monkeypatch):
+        from pipeline import agentic_queue
+
+        calls = self._quiet_cycle(monkeypatch)
+        monkeypatch.setattr(agentic_queue, "is_current_queue_writer", lambda token: False)
+        out = agentic_queue.run_watch_engine(
+            [], rules_file=None, state_path=None, dashboard_url=None, owner_token="stale"
+        )
+        assert out is None and calls == []
