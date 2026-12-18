@@ -304,6 +304,7 @@
 | File | Covers |
 |---|---|
 | `tests/test_eod_bar_store.py` | `data/eod_bar_store.py`: cold fetch, the two top-up rules, the 300 MB allowance (`rescale_pending`), halted names, strict pages and the history floor, truncation, seam checks, `need_ohlc`, finality (15:59 / 16:29 / 16:31 ET and a half day), reads, locks (16 threads and two processes, one fetch), the outage stop, admission (prefix, refusal, missing ledger), the audit, the mismatch-rate alert |
+| `tests/test_eod_rescale_shadow.py` | `data/eod_rescale_shadow.py` and its hook in `EodBarStore._top_up`: the shadow changes no stored row, coverage record or FMP request; a failing shadow never stops the refetch; estimators on model data; exact vs unsafe vs caught misses in the report; the report CLI is read-only (FMP_INTEGRATION §29) |
 | `tests/test_eod_bar_store_import.py` | `import-pickle` on synthetic pickles written by `lab_backtest.load_bars` |
 | `tests/test_eod_bar_store_lookahead.py` | perturb FMP after T: reads, SMA/RSI/Aroon, the lab universe rule and the L5/L6 schedules through T are bit-identical; a re-adjustment keeps returns within 1e-12; the store equals the legacy parse |
 | `tests/test_eod_bar_store_manifest.py` | the manifest: one `not_fetched` among 1,000, a delisted name, SPY's end bar, the hashes, a resumed job |

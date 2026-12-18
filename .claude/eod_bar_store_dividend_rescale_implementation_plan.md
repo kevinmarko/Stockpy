@@ -1,6 +1,6 @@
 # Implementation plan: rescale stored dividend-adjusted bars locally instead of re-downloading them
 
-Status: **DRAFT for operator review** (2026-12-18). No code written. Tier: "Everything else" (data layer:
+Status: **phases 1–2 approved by the operator (2026-12-18)**; phase 1 built (`data/eod_rescale_shadow.py`, FMP_INTEGRATION §29). Phase 3 needs a second OK after the phase-2 report. Tier: "Everything else" (data layer:
 `data/eod_bar_store.py`), so it goes plan → branch → PR, with the quick gate.
 
 ## 1. The problem, measured
@@ -173,8 +173,22 @@ Because FMP rounds adjusted prices to the cent, old, heavily adjusted, low-price
 
 ## 7. Checklist
 
-- [ ] Operator approves phases 1–2 (phase 3 needs a second OK after the phase-2 report)
-- [ ] Phase 1 branch `eod-rescale-shadow`: code + tests + docs; targeted tests + `make local-ci ARGS="--profile quick"`
+- [x] Operator approves phases 1–2 (2026-12-18; phase 3 needs a second OK after the phase-2 report)
+- [x] Phase 1 branch `eod-rescale-shadow`: code + tests + docs; targeted tests + `make local-ci ARGS="--profile quick"`
 - [ ] PR with the gate table; merge; pull on the Mac (no daemon restart; confirm no daemon import changes)
 - [ ] Phase 2 report after ≥ 150 events; operator decision
 - [ ] Phase 3 (if approved): branch, tests, docs, PR
+
+## 8. Phase-1 build notes (2026-12-18)
+
+- **Added `E2_oracle_r`.** It is a diagnostic only: E2 with `r` fitted on the real refetch. It separates "the
+  model is wrong" from "`r` cannot be estimated from a few rounded overlap bars".
+- **E3 (the dividend amount) is not built.** Getting dividend amounts would add an FMP call to an admitted job,
+  and §3 said to drop E3 in that case.
+- **Synthetic, model-exact data already shows the limit.** E1 and E2 miss by a cent on many bars. The oracle
+  misses on a few, because cent rounding leaves each old segment's factor uncertain. So an exact local rescale
+  probably needs the exact dividend amounts: about 20 KB per symbol for a full `/dividends` history, against
+  about 290 KB per bar refetch, so still around 90% fewer bytes per event.
+- **What the live shadow will tell us.** Whether FMP follows the model at all. If live oracle exact-shares look
+  like the synthetic ones, the model holds, and a separately planned E3 / `/dividends` path is the candidate for
+  phase 3.

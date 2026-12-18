@@ -747,6 +747,7 @@ use the connector for quotes and small lookups, **never for bar history**; re-an
 ## 14. The FMP daily-bar store for studies and bulk jobs (2026-12-01, PR 2b)
 
 Plan: `.claude/fmp_bar_store_implementation_plan.md` (sections 3, 6). Module: `data/eod_bar_store.py`.
+Dividend-rescale refetches are shadow-measured for a possible local rescale: §29.
 
 **What reads it.** The paper lab (`scripts/lab_backtest.py`, `lab_sleeve_build.py`, `lab_scheduler.py`),
 `scripts/refresh_validations.py`, the harness's SPY overlay (`validation/harness.py`) and the forecast
@@ -1484,3 +1485,48 @@ A failed refetch is never replaced by stored rows. `/earnings` is metered by the
 `_fmp_get`, but it is not an admitted `fmp_usage.admit` job (only the bar store's job is); this change adds no
 FMP call and does not alter that. Detail: `docs/experiments/l7_earnings_drift.md` (note of 2026-12-03). Tests:
 `tests/test_lab_l7_fetch_reuse.py`.
+
+## 29. Dividend rescales: shadow measurement before any local rescale (2026-12-18)
+
+Plan: `.claude/eod_bar_store_dividend_rescale_implementation_plan.md` (phase 1; the operator approved phases 1
+and 2 on 2026-12-18). Module: `data/eod_rescale_shadow.py`, called from `EodBarStore._top_up`.
+
+**Why.** About 85–90% of the nightly lab pass's bar bytes (~22 MB of ~25 MB a night, measured 12-08..12-18)
+are full-history refetches (2004→, ~290 KB each). Almost all are `every_bar` top-up mismatches on
+`dividend-adjusted`: an ex-dividend date passed and FMP rescaled the symbol's whole adjusted history. Rule 2
+refetches it (correctly). Measured on the live store, read-only: FMP's adjusted prices are rounded to the cent, and
+`adjusted / as-traded` stays constant between corporate actions.
+
+**What it does.** Before each top-up full refetch of a `dividend-adjusted` history, it predicts the refetched
+history from rows already on disk. After the real refetch, it writes one `eod_rescale_shadow` row per estimator
+to the store's database: bars compared, exact to the cent (Close, and all four prices), missing, largest
+difference in cents, the estimated factor, the first differing date, and whether the overlap matched. The
+estimators:
+- `E1`: rescale the stored adjusted prices;
+- `E2`: rebuild from the stored `non-split-adjusted` bars, segment by segment;
+- `E2_oracle_r`: a diagnostic only. It is E2 with the factor fitted on the real refetch, which a live run would
+  not have.
+
+**What it does not do.** It changes no stored row and no coverage record. It makes no FMP request: the refetch
+runs exactly as before, pinned by `tests/test_eod_rescale_shadow.py`. Any failure is logged and skipped
+(CONSTRAINT #6). `RESCALE_SHADOW_ENABLED` (module constant, on) turns it off.
+
+**Reading it.** `python -m data.eod_bar_store rescale-shadow-report [--since ISO] [--json]` opens the database
+read-only (`mode=ro`). It never creates it. Per estimator it reports:
+- exact events;
+- misses its own overlap check caught;
+- misses the overlap would NOT have caught (the ones that make a local rescale unsafe);
+- not-measurable reasons;
+- a split by pattern.
+
+**Decision rule (phase 2, written before the data).** A local rescale (phase 3, which needs a second operator OK)
+is built only if one live estimator reproduces at least 99.5% of events exactly, over at least 150 events
+including a quarterly ex-date cluster, with no miss its overlap check would have passed. Otherwise full refetch
+stays, and the finding is recorded here.
+
+**First evidence, synthetic, model-exact data (`round(raw × F, 2)`), before any live event.** E1 and E2 do not
+reproduce exactly. Even `E2_oracle_r` misses some bars by a cent: cent rounding leaves each old segment's factor
+uncertain, and a factor known only to about 1e-5 slips a cent on some bars. If the live numbers agree, an exact
+local rescale needs the exact factors, which means each event's dividend amounts (FMP `/dividends`, about 20 KB
+for a full history against about 290 KB for the bars). That is a new FMP call in an admitted job. It would be a
+separate plan and is not built.
