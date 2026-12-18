@@ -139,3 +139,31 @@ def test_with_the_calendar_a_holiday_drops_and_columbus_day_stays():
     assert len(ebs._non_session_dates(pd.DatetimeIndex([]))) == 0
     frame = make_bars("2025-12-22", "2025-12-31", seed=5)
     assert ebs._drop_non_session(frame) is frame and not np.isnan(frame["Close"]).any()
+
+
+# -- batch review 29 ------------------------------------------------------------
+def test_br003_a_tz_aware_index_drops_holidays_and_keeps_its_tz():
+    idx = pd.DatetimeIndex(["2026-12-24", "2026-12-25", "2026-12-26"]).tz_localize("America/New_York")
+    bad = ebs._non_session_dates(idx)
+    assert [t.strftime("%Y-%m-%d") for t in bad] == ["2026-12-25", "2026-12-26"]
+    assert bad.tz is not None  # still matches the caller's own index
+    frame = pd.DataFrame({"Close": [1.0, 2.0, 3.0]}, index=idx)
+    assert [t.strftime("%Y-%m-%d") for t in ebs._drop_non_session(frame).index] == ["2026-12-24"]
+
+
+def test_br001_a_missing_calendar_warns_once_per_process(monkeypatch, caplog):
+    real_import = builtins.__import__
+
+    def no_holidays(name, *a, **kw):
+        if name == "holidays":
+            raise ImportError("holidays unavailable")
+        return real_import(name, *a, **kw)
+
+    monkeypatch.setattr(builtins, "__import__", no_holidays)
+    monkeypatch.setattr(ebs, "_NYSE_CALENDAR_WARNED", False)
+    idx = pd.DatetimeIndex(["2025-12-25", "2025-12-27"])
+    with caplog.at_level("WARNING", logger=ebs.logger.name):
+        ebs._non_session_dates(idx)
+        ebs._non_session_dates(idx)
+    hits = [r for r in caplog.records if "holiday calendar unavailable" in r.getMessage()]
+    assert len(hits) == 1
