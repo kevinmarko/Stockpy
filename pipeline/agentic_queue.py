@@ -179,6 +179,7 @@ def run_watch_engine(
             evaluate_watch_rules,
             load_watch_rules,
             load_watch_state,
+            retry_kept_watch_alerts,
             save_watch_state,
             submit_watch_alerts,
         )
@@ -192,6 +193,9 @@ def run_watch_engine(
                 "(it timed out or a newer cycle started); alerts not sent, state not saved."
             )
             return None
+        # Pushes an earlier cycle failed go out again (as [Delayed]) before
+        # this cycle's alerts; gated by the same ownership check (br004).
+        retry_kept_watch_alerts()
         # With LLM commentary on, the alerts go to the background dispatcher so
         # the cycle never waits on an LLM; otherwise the synchronous path has
         # no LLM wait at all.

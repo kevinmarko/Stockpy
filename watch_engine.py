@@ -1039,6 +1039,7 @@ def _outbox_entries_for(
 
 
 _STOP = object()
+_RETRY = object()  # queue item: retry this process's failed pushes (once per cycle)
 
 
 class _AlertDispatcher:
@@ -1076,6 +1077,11 @@ class _AlertDispatcher:
         self._slots_lock = threading.Lock()
         self._slots_size = max(1, slots)
         self._slots = threading.BoundedSemaphore(self._slots_size)
+        # Pushes THIS process failed (with a topic configured), by outbox id:
+        # {"alert", "url", "queued_at"}. Retried once per cycle (``request_retry``);
+        # only these, never another process's outbox entries. Guarded by _kept_lock.
+        self._kept: Dict[str, Dict[str, Any]] = {}
+        self._kept_lock = threading.Lock()
 
     # -- lifecycle ---------------------------------------------------------
 
@@ -1123,6 +1129,14 @@ class _AlertDispatcher:
             item = self._queue.get()
             if item is _STOP:
                 return
+            if item is _RETRY:
+                try:
+                    self._retry_kept()
+                except Exception as exc:  # noqa: BLE001 - a bug here must not kill the thread
+                    logger.warning("Watch alert retry failed: %s", exc)
+                finally:
+                    self._finish_batch(1)
+                continue
             alerts, dashboard_url, ids = item
             try:
                 self._process(alerts, dashboard_url, ids)
@@ -1186,7 +1200,8 @@ class _AlertDispatcher:
             sent = _send_one_alert(alert, body, dashboard_url, notify)
             # Per alert: a stop mid-batch leaves exactly the unsent ones. A push
             # that failed with a topic configured (ntfy down, a network error)
-            # stays too, and the next daemon start replays it as [Delayed]
+            # stays too: the next cycle retries it as [Delayed] (``_retry_kept``)
+            # and, if the daemon stops first, the next start replays it, both
             # within WATCH_ALERT_OUTBOX_MAX_AGE_HOURS (batch review 29 br004,
             # operator 2026-12-18: a late alert beats a lost one, since the
             # watch state is already saved and the edge will not fire again).
@@ -1195,6 +1210,14 @@ class _AlertDispatcher:
                     _outbox_remove([ids[idx]])
                 else:
                     kept_n += 1
+                    with self._kept_lock:
+                        # The failure time stands in for the queue time: they
+                        # differ by at most the commentary deadline (seconds).
+                        self._kept[ids[idx]] = {
+                            "alert": alert,
+                            "url": dashboard_url,
+                            "queued_at": datetime.now(timezone.utc),
+                        }
         logger.info(
             "Watch alerts sent: %d (%d with commentary, %d template-only: %d deadline, %d failed), %.1fs",
             n,
@@ -1206,10 +1229,95 @@ class _AlertDispatcher:
         )
         if kept_n:
             logger.warning(
-                "Watch alerts: %d push(es) failed; kept in the outbox and replayed, marked Delayed, "
-                "at the next daemon start",
+                "Watch alerts: %d push(es) failed; kept in the outbox and retried, marked Delayed, "
+                "at the next cycle (or replayed at the next daemon start)",
                 kept_n,
             )
+
+    def request_retry(self) -> None:
+        """Queue one retry of this process's failed pushes. Non-blocking; a
+        no-op when nothing is kept or the dispatcher is closing (the kept
+        entries stay in the outbox file for the next start's replay)."""
+        with self._kept_lock:
+            if not self._kept:
+                return
+        with self._thread_lock:
+            if self._stopped or self._closed:
+                return
+            if self._thread is None or not self._thread.is_alive():
+                thread = threading.Thread(target=self._run, name="WatchAlertDispatcher", daemon=True)
+                thread.start()
+                self._thread = thread
+            with self._cond:
+                self._unsent += 1  # so drain/flush wait for the retry too
+            self._queue.put(_RETRY)
+
+    def _retry_kept(self) -> None:
+        """Send each kept failed push again as ``[Delayed] ...`` (template text,
+        no LLM). Sent: removed from the outbox. Failed again: kept for the next
+        cycle. Older than ``WATCH_ALERT_OUTBOX_MAX_AGE_HOURS``: dropped with a
+        WARNING (the same bound the startup replay applies). No topic: all
+        dropped (a push could never succeed). Stops early on shutdown; what is
+        left stays in the outbox file for the next start."""
+        with self._kept_lock:
+            items = list(self._kept.items())
+        if not items:
+            return
+        if not (getattr(settings, "ALERT_NTFY_TOPIC", "") or "").strip():
+            ids = [eid for eid, _ in items]
+            _outbox_remove(ids)
+            with self._kept_lock:
+                for eid in ids:
+                    self._kept.pop(eid, None)
+            logger.info("Watch alerts: %d failed push(es) dropped: no push topic configured", len(ids))
+            return
+        try:
+            from alerting import notify  # noqa: PLC0415
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Watch alert retry skipped: alerting unavailable: %s", exc)
+            return
+        try:
+            max_age = float(getattr(settings, "WATCH_ALERT_OUTBOX_MAX_AGE_HOURS", 24.0))
+        except Exception:  # noqa: BLE001
+            max_age = 24.0
+        now = datetime.now(timezone.utc)
+        sent_n = failed_n = expired_n = 0
+        for eid, item in items:
+            if self._abort.is_set():
+                break
+            alert = item["alert"]
+            age_h = (now - item["queued_at"]).total_seconds() / 3600.0
+            if not age_h <= max_age:  # a NaN/garbage age expires, never sends
+                _outbox_remove([eid])
+                with self._kept_lock:
+                    self._kept.pop(eid, None)
+                expired_n += 1
+                logger.warning(
+                    "Watch alert dropped, never delivered: %s (%s), first push failed %.1fh ago "
+                    "(> WATCH_ALERT_OUTBOX_MAX_AGE_HOURS=%g)",
+                    alert.symbol, alert.rule_type, age_h, max_age,
+                )
+                continue
+            stamp = _et_stamp(item["queued_at"].isoformat())
+            delayed = WatchAlert(
+                symbol=alert.symbol,
+                rule_type=alert.rule_type,
+                priority=alert.priority,
+                title=f"[Delayed] {alert.title}",
+                message=f"(Delayed: queued {stamp}; the first push failed)\n{alert.message}",
+                trigger_detail=alert.trigger_detail,
+            )
+            if _send_one_alert(delayed, None, item["url"], notify):
+                _outbox_remove([eid])
+                with self._kept_lock:
+                    self._kept.pop(eid, None)
+                sent_n += 1
+            else:
+                failed_n += 1
+        logger.info(
+            "Watch alert retry: %d sent, %d still failing (kept), %d expired",
+            sent_n, failed_n, expired_n,
+        )
 
     def _resize_slots(self, workers: int) -> threading.BoundedSemaphore:
         """Return the semaphore for this batch, replacing it when the live
@@ -1344,6 +1452,19 @@ def _get_dispatcher() -> _AlertDispatcher:
         if _DISPATCHER is None:
             _DISPATCHER = _AlertDispatcher()
         return _DISPATCHER
+
+
+def retry_kept_watch_alerts() -> None:
+    """Retry, in the background, the pushes this process failed (batch review
+    29 br004). Called once per cycle by the symbol watch step after its
+    ownership check; a no-op when no dispatcher exists or nothing is kept.
+    Non-blocking; never raises."""
+    try:
+        d = _DISPATCHER
+        if d is not None:
+            d.request_retry()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Watch alert retry not queued: %s", exc)
 
 
 def submit_watch_alerts(
