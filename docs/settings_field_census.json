@@ -1,6 +1,6 @@
 {
   "meta": {
-    "git_commit": "dc8a3995d0ca8a5a6a4f16cbcbf44c66ecc956ae",
+    "git_commit": "6f6b10f761b545e68b00e655c905e3d4b6397b11",
     "generator": "scripts/measure_settings_census.py"
   },
   "field_types": {
@@ -3414,7 +3414,7 @@
     }
   ],
   "read_forms": {
-    "files_scanned": 521,
+    "files_scanned": 522,
     "files_unparseable_count": 0,
     "files_unparseable": [],
     "distinct_settings_aliases_found": [
@@ -3747,7 +3747,7 @@
       }
     },
     "form_b_getattr_literal": {
-      "total_reads": 518,
+      "total_reads": 521,
       "distinct_fields": 280,
       "counts": {
         "FMP_API_KEY": 17,
@@ -3778,6 +3778,7 @@
         "LOCAL_LLM_BASE_URL": 4,
         "MCP_DATABASE_URL_RO": 4,
         "ROBINHOOD_EXECUTION_MODE": 4,
+        "ALERT_NTFY_TOPIC": 3,
         "DATA_FETCH_MAX_CONCURRENCY": 3,
         "FMP_EARNINGS_ENABLED": 3,
         "FMP_NEWS_PAGE_LIMIT": 3,
@@ -3850,13 +3851,13 @@
         "SENTIMENT_LLM_VERIFICATION_ENABLED": 2,
         "SNAPSHOT_CONVICTION_DELTA_THRESHOLD": 2,
         "VALIDATION_DSR_SINGLE_TRIAL_CORRECTION_ENABLED": 2,
+        "WATCH_ALERT_OUTBOX_MAX_AGE_HOURS": 2,
         "ADVISORY_MACRO_SCORE_PENALTY": 1,
         "ADVISORY_MAX_CONCURRENCY": 1,
         "ADVISORY_REUSE_PIPELINE_COMPUTE": 1,
         "AI_CHAT_DEFAULT_MODEL": 1,
         "AI_GENERATION_API_ENABLED": 1,
         "ALERT_FILE_PATH": 1,
-        "ALERT_NTFY_TOPIC": 1,
         "ALERT_WEBHOOK_URL": 1,
         "ATTENTION_CIRCUIT_BREAKER_THRESHOLD": 1,
         "ATTENTION_INGESTION_MAX_SECONDS_PER_CYCLE": 1,
@@ -4025,7 +4026,6 @@
         "STATE_API_TOKEN": 1,
         "SYMBOL_RATING_DROP_THRESHOLD_CYCLES": 1,
         "VALIDATION_HARNESS_OOS_GATE_ENABLED": 1,
-        "WATCH_ALERT_OUTBOX_MAX_AGE_HOURS": 1,
         "WATCH_RULES_FILE": 1,
         "WEEKLY_DIGEST_ENABLED": 1,
         "YAHOO_RSS_COOLDOWN_BACKOFF_FACTOR": 1,

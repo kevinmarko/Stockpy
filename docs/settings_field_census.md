@@ -4,7 +4,7 @@
 > `scripts/measure_settings_census.py` and re-derived on each run. Regenerate with:
 > `python3 scripts/measure_settings_census.py --write`
 
-- Measured at commit: `dc8a3995d0ca8a5a6a4f16cbcbf44c66ecc956ae`
+- Measured at commit: `6f6b10f761b545e68b00e655c905e3d4b6397b11`
 - Machine-readable companion: [`settings_field_census.json`](settings_field_census.json)
 - Prose triage of these findings: [`settings_partition_notes.md`](settings_partition_notes.md)
 
@@ -235,7 +235,7 @@ Module-level helpers in this file that write `.env` directly: `_validate_and_wri
 
 ## 7. Read-form census
 
-Scope: **521** production `.py` files (excludes `tests/`, `test_*.py`, `conftest.py`, `.venv/`, `webapp/`, `node_modules/`).
+Scope: **522** production `.py` files (excludes `tests/`, `test_*.py`, `conftest.py`, `.venv/`, `webapp/`, `node_modules/`).
 
 Files that could not be parsed: **0**
 
@@ -249,7 +249,7 @@ _S.settings, _dsr_settings, _gravity_settings, _guard_settings, _mt_settings, _o
 | Form | Total reads | Distinct fields reached |
 |---|---|---|
 | (a) `settings.KEY` | 973 | 295 |
-| (b) `getattr(settings, "KEY", default)` | 518 | 280 |
+| (b) `getattr(settings, "KEY", default)` | 521 | 280 |
 | (c) `getattr(settings, <var>)` (dynamic) | 38 sites | n/a — key not statically known |
 | (d) `os.environ` / `os.getenv("KEY")` | 2 | 2 |
 
@@ -497,7 +497,7 @@ These are exactly the keys an attribute-only static analysis would miss entirely
 | `SENTIMENT_LLM_VERIFICATION_PROVIDER` | b | 1 | 0 |
 | `VALIDATION_DSR_SINGLE_TRIAL_CORRECTION_ENABLED` | b | 2 | 0 |
 | `VALIDATION_HARNESS_OOS_GATE_ENABLED` | b | 1 | 0 |
-| `WATCH_ALERT_OUTBOX_MAX_AGE_HOURS` | b | 1 | 0 |
+| `WATCH_ALERT_OUTBOX_MAX_AGE_HOURS` | b | 2 | 0 |
 | `YAHOO_RSS_COOLDOWN_BACKOFF_FACTOR` | b | 1 | 0 |
 | `YAHOO_RSS_COOLDOWN_MAX_SECONDS` | b | 1 | 0 |
 
