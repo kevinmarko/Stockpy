@@ -361,5 +361,5 @@ class TestSkippedRequestCostsNothing:
             with pytest.raises(ss.GDELTUnavailable):
                 _gdelt_get({"query": "probe"})
         assert get.call_count == 1
-        assert get.call_args.kwargs["timeout"] == (3.0, 5.0)
+        assert get.call_args.kwargs["timeout"] == (ss._GDELT_CONNECT_TIMEOUT_SECONDS, 5.0)
         assert clock.sleeps == []

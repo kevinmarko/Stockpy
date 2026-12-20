@@ -796,9 +796,16 @@ _gdelt_probe_in_flight: bool = False
 _gdelt_state_loaded: bool = False
 
 # Fixed connect timeout for GDELT requests; the read timeout is the setting
-# GDELT_REQUEST_TIMEOUT_SECONDS. A TCP connect to a healthy host takes well
-# under a second, so 3 s only bounds a host that is not accepting at all.
-_GDELT_CONNECT_TIMEOUT_SECONDS = 3.0
+# GDELT_REQUEST_TIMEOUT_SECONDS. urllib3 applies the CONNECT timeout to the TLS
+# handshake as well as the TCP connect, and a handshake that runs out raises
+# "Read timed out. (read timeout=<connect>)". Measured 2026-12-20 from the
+# operator's Mac: TCP connect ~0.05 s but GDELT's TLS handshake 10-12.7 s, so
+# the old 3 s cut off every request before a byte of the reply arrived (every
+# GDELT failure logged since 2026-11-23 said "read timeout=3.0"). 20 s covers
+# the measured handshake with room; the cooldown breaker, not this value, is
+# what bounds the cost of a host that is not serving us (one probe per
+# cooldown expiry; docs/known_issues/gdelt_persistent_429_cycle_budget_2026_12.md).
+_GDELT_CONNECT_TIMEOUT_SECONDS = 20.0
 
 
 def _gdelt_request_timeout() -> Tuple[float, float]:
@@ -1289,7 +1296,7 @@ def _gdelt_get(
     limited, and re-raises any other transport error for the caller's own
     try/except to convert into the empty result the ABC requires.
 
-    ``timeout`` defaults to ``_gdelt_request_timeout()`` (3 s connect,
+    ``timeout`` defaults to ``_gdelt_request_timeout()`` (20 s connect,
     ``GDELT_REQUEST_TIMEOUT_SECONDS`` read). ``deadline`` (monotonic scale;
     ``None`` = unbounded) makes the call raise ``GDELTDeadlineReached``
     instead of starting a throttle wait or retry sleep that would end at or

@@ -111,3 +111,38 @@ First cycle on 8ef97fb4 + #1659, cold (CNN-LSTM refit) and under memory pressure
   (40 s) is mostly 92 serial FMP `/quote` calls opening a new TLS connection each, addressed in
   [#1661](https://github.com/kevinmarko/Stockpy/pull/1661) (keep-alive session).
 - Cycle wall 581 s (08:09: 383 s); 0 errors, 0 tracebacks.
+
+## Addendum 2026-12-20: every request was cut off at the TLS handshake
+
+Measured from the Mac with curl's per-stage timers (read-only, a handful of requests):
+
+| stage | seconds |
+|---|---|
+| DNS | 0.003-0.03 |
+| TCP connect | 0.05-0.07 |
+| TLS handshake done | 9.95-12.67 |
+| first byte | 11.7-14.1 (one 200 at 15.7 total) |
+
+urllib3 times the TLS handshake against the **connect** timeout, and a handshake that runs out is
+reported as `Read timed out. (read timeout=<connect timeout>)`. Our connect timeout was a fixed 3 s,
+so since at least 2026-11-23 no GDELT request could complete, even when GDELT would have answered
+200. Every GDELT failure in the log said `read timeout=3.0` (the read setting is 5 s), and the
+persisted breaker had reached `consecutive_failures` 40 and escalation level 38 with no success in
+between.
+
+**Fix:** `_GDELT_CONNECT_TIMEOUT_SECONDS` 3 → 20, and the `GDELT_REQUEST_TIMEOUT_SECONDS` default
+5 → 20 (the live `.env` does not set it, so the default applies). Pinned by
+`tests/test_sentiment_ingest_bottlenecks_2026_11_24.py::TestGDELTTimeoutCoversTheHandshake`.
+
+**What it does not fix:** GDELT is still throttling us. Of about 20 hand-timed requests on
+2026-12-20 (spaced 6-30 s apart, with and without a reused connection, with three different
+User-Agents), 2 returned 200 and the rest 429 ("Please limit requests to one every 5 seconds"),
+each 429 also taking ~10 s. So expect sector heat to fill in only occasionally: the breaker sends
+one probe per cooldown expiry (up to 6 h apart at the cap), two successes in a row clear it, and a
+day's sector values are cached once they arrive (`SECTOR_HEAT_CACHE_TTL_SECONDS`).
+
+**Cost:** a probe now waits for GDELT's real answer (~10-16 s, at most 20 + 20 s) instead of
+failing at 3 s, about once per cooldown expiry while the host keeps refusing us. The per-symbol
+`gdelt` source stays out of `SENTIMENT_SOURCES` (the 12-04 stop-gap): with these timeouts one
+request could take up to 40 s of the 60 s sentiment budget, so add it back only once GDELT answers
+reliably again.
