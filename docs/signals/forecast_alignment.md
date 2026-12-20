@@ -58,16 +58,16 @@ a fixed constant in `signals/forecast_alignment.py`) of the current price, eithe
 scores 0 with the explanation "0pts: Forecast within +/-1.0% of price (no directional
 view); neutral". It is a measured score, not a missing-input placeholder
 (`is_missing_input` is False), so it does reach the IC panel and the module sleeve.
-Why: since the same review the published Monte Carlo point forecast is the simulated GBM
-**median** (`docs/architecture/signal-engines.md`, forecasting_engine entry). With the
-daily drift shrunk to 0 (most symbols) that median is the current price plus the
-sampling noise of a 4000-path median, about `0.02 * sigma * sqrt(h)` in log terms; with
-the fixed seed (`FORECAST_MC_RANDOM_SEED=42`) the noise is slightly negative at every
-horizon, so the old `forecast <= price -> -10` rule would have read every zero-drift,
-Monte-Carlo-only name as "structural price erosion". (Before the review the published
-point was the lognormal mean, biased up by `exp(sigma^2 h / 2)`, which read the same
-names as +5/+10.) 1.0% sits above the noise for annual vol up to about 145% at h=30 and
-below the 1.5% "strong" threshold. The backtest replay only scores `|expected gain| >=
+Why: since the same review the published Monte Carlo point forecast is the GBM
+**median** (`docs/architecture/signal-engines.md`, forecasting_engine entry), and since
+the closed-form follow-up it is computed exactly as `S0 * exp(mu * h)`. With the daily
+drift shrunk to 0 (most symbols) that median is exactly the current price, so the old
+`forecast <= price -> -10` rule would have read every zero-drift, Monte-Carlo-only name
+as "structural price erosion". (While the median was simulated from 4000 seeded paths it
+sat a hair below price, with the same effect. Before the review the published point was
+the lognormal mean, biased up by `exp(sigma^2 h / 2)`, which read the same names as
++5/+10.) 1.0% also absorbs a blend that is flat to within model noise, and sits below the
+1.5% "strong" threshold. The backtest replay only scores `|expected gain| >=
 1.5%`, so the recorded validation is unchanged. Side effect: a real blend between 0% and
 +1% now scores 0 instead of +5, and one between -1% and 0% scores 0 instead of -10.
 

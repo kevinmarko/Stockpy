@@ -16,15 +16,14 @@ rule only.
 Neutral band (2026-12 forecast review): a forecast within
 ``NEUTRAL_BAND_PCT`` (1.0%) of the current price, either side, scores 0 as a
 MEASURED "no directional view", not -10 (or +5). Since that review the
-published Monte Carlo point forecast is the simulated GBM median; with the
-daily drift shrunk to 0 (most symbols) that median is the current price plus
-the sampling noise of a 4000-path median (about 0.02 * sigma * sqrt(h) in log
-terms, and with the fixed seed it is slightly NEGATIVE at every horizon), so
-an exact "forecast <= price means erosion" rule would read every zero-drift
-name as bearish. 1.0% sits above that noise for annual vol up to about 145%
-at h=30 and below the 1.5% "strong" threshold, which the backtest replay
-scores (it only counts ``|expected gain| >= 1.5%``), so validation is
-unchanged.
+published Monte Carlo point forecast is the GBM median, computed in closed
+form (``S0 * exp(mu*h)``): with the daily drift shrunk to 0 (most symbols)
+it is EXACTLY the current price, so the old "forecast <= price means erosion"
+rule would read every zero-drift name as bearish (-10). (Until the closed
+form, a 4000-path simulated median sat a hair BELOW price for the same
+reason.) 1.0% also absorbs a blend that is flat to within a model's noise,
+and sits below the 1.5% "strong" threshold, which the backtest replay scores
+(it only counts ``|expected gain| >= 1.5%``), so validation is unchanged.
 """
 
 import math
@@ -55,7 +54,7 @@ NO_USABLE_FORECAST_EXPLANATION = "0pts: No usable forecast (missing or fallback)
 NO_USABLE_PRICE_EXPLANATION = "0pts: Forecast not compared (current price not reported)"
 # |forecast / price - 1| below this many percent is a measured "flat"
 # forecast: 0 points, not -10 / +5 (see the module docstring). A fixed rule
-# tied to the Monte Carlo median's sampling noise, not a tunable.
+# (an exactly flat zero-drift median must not read as erosion), not a tunable.
 NEUTRAL_BAND_PCT = 1.0
 FLAT_FORECAST_EXPLANATION = (
     f"0pts: Forecast within +/-{NEUTRAL_BAND_PCT:.1f}% of price (no directional view); neutral"

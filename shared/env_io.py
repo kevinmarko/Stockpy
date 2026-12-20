@@ -308,7 +308,7 @@ ALLOWED_KEYS: tuple[str, ...] = (
     # Math-calibration audit additions (docs/known_issues/forecast_ito_double_
     # correction_and_horizon_units.md). Non-secret modelling tunables, no
     # credential material.
-    "FORECAST_MC_RANDOM_SEED",    # Optional[int] — run_monte_carlo RNG seed; None = non-deterministic
+    "FORECAST_MC_RANDOM_SEED",    # Optional[int] — Student-t MC shadow RNG seed (Gaussian MC is closed-form); None = non-deterministic
     "FORECAST_CLAMP_SIGMA_K",     # float — F2 clamp: drop a model whose |log-return| > k*sigma_GARCH*sqrt(h); <=0 disables
     "FORECAST_INPUT_PRICE_TOLERANCE",  # float — F2: drop a model whose anchor price is > this fraction off the last close; <=0 disables
     "FORECAST_NAIVE_GATE_ENABLED",  # bool — F3: publish the naive-gated forecast (default False = shadow-record only)

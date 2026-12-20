@@ -2624,3 +2624,11 @@ write the forecast ledger. The operator's Forecasting Playbook added: gate weigh
 adaptive-conformal band report (`forecast_skill_report.py --aci`) and a GARCH QLIKE report. A ±1% forecast-alignment
 neutral band was added. Defaults changed (paper): the MC point, the neutral band, the gate shrink. Detail:
 `docs/known_issues/forecast_review_2026_12_fixes.md`.
+
+### 2026-12-20 Closed-form Gaussian Monte Carlo
+
+`ForecastingEngine.run_monte_carlo` computes the GBM median, mean and p5/p95 exactly instead of simulating
+4000 seeded paths (about 0.8 µs instead of about 3.6 ms per call). Values move only by the removed sampling
+noise; the zero-drift median is now exactly the price. The Student-t shadow stays simulated and keeps
+`FORECAST_MC_RANDOM_SEED`. The forecast-alignment ±1% neutral band stays (an exactly flat median must not
+score as erosion). Detail: `docs/known_issues/forecast_review_2026_12_fixes.md`.

@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 import importlib.util
 import logging
 import math
+import statistics
 import threading
 import time
 import warnings
@@ -230,6 +231,9 @@ MC_DAILY_SIGMA_MAX = 0.5
 # a handful of enormous shocks, so the fit is treated as giving no usable tail
 # estimate and no row is recorded (never a band from a degenerate nu).
 MC_T_MIN_NU = 2.05
+# z of the 95th percentile of N(0, 1), 1.6448536269514722: run_monte_carlo's
+# p5/p95 are exact Gaussian quantiles (2026-12 closed form, see its docstring).
+_MC_Z95 = statistics.NormalDist().inv_cdf(0.95)
 
 
 def realized_daily_log_sigma(
@@ -915,11 +919,10 @@ class ForecastingEngine:
 
     def run_monte_carlo(self, start_price: float, mu: float, sigma: float, days_forward: int, simulations: int = 4000, seed: Optional[int] = None, return_median: bool = False, band_scale: float = 1.0, band_log_shift: float = 0.0):
         """
-        Runs Geometric Brownian Motion simulations.
+        Geometric Brownian Motion terminal-price statistics, in CLOSED FORM.
 
-        Returns ``(mean, p5, p95)`` of the simulated terminal prices. With
-        ``return_median=True`` it returns ``(mean, p5, p95, median)`` from the
-        SAME simulation. Since the 2026-12 forecast review the MEDIAN is the
+        Returns ``(mean, p5, p95)`` of the terminal price. With
+        ``return_median=True`` it returns ``(mean, p5, p95, median)``. Since the 2026-12 forecast review the MEDIAN is the
         published Monte Carlo point forecast (the blend input, ``MC_Target``,
         the ``monte_carlo_median`` ledger row): with the drift shrunk to 0
         for most symbols the lognormal mean sits above it by
@@ -940,6 +943,19 @@ class ForecastingEngine:
 
         Formula: S_T = S_0 * exp(mu*T + sigma*sqrt(T)*Z), Z ~ N(0,1)
 
+        Closed form (2026-12): the terminal log-return is the sum of T i.i.d.
+        N(mu, sigma^2) daily draws, so it is EXACTLY N(mu*T, sigma^2*T), and
+        ``median = S0*exp(mu*T)``, ``mean = S0*exp(mu*T + sigma^2*T/2)``,
+        ``p5/p95 = S0*exp(mu*T -/+ z*sigma*sqrt(T))`` with
+        ``z = Phi^-1(0.95)``. The former 4000-path simulation only estimated
+        these numbers, with about ``0.02*sigma*sqrt(T)`` of log sampling noise
+        (and ~3.6 ms per call). ``simulations`` and ``seed`` are kept for
+        call-site compatibility but no longer affect the result (a
+        non-positive ``simulations`` still returns the start-price tuple, as
+        before); no random numbers are drawn. The Student-t shadow
+        (:meth:`_mc_student_t_band`) is still simulated: a sum of t shocks
+        has no closed form.
+
         ``mu`` here is the mean of the log-returns themselves (e.g.
         ``log_returns.mean()``), which already sits ``-0.5*sigma^2`` below the
         arithmetic-return drift by construction (Jensen's inequality / Ito).
@@ -951,7 +967,7 @@ class ForecastingEngine:
         subtract out of the simulated path.
 
         ``band_scale`` (default 1.0 = unchanged) widens the published p5/p95
-        band in log space around the simulated MEDIAN:
+        band in log space around the MEDIAN:
         ``p = median * (p_raw / median) ** band_scale``. The mean and the
         median themselves are untouched, so the Monte Carlo point forecast
         (the median) and the blend do not move. It is the calibration factor
@@ -969,7 +985,6 @@ class ForecastingEngine:
         """
         nan_triplet = (float('nan'),) * (4 if return_median else 3)
         try:
-            from settings import settings as _settings
             if days_forward <= 0 or simulations <= 0:
                 return (start_price,) * (4 if return_median else 3)
 
@@ -999,26 +1014,17 @@ class ForecastingEngine:
                 )
                 return nan_triplet
 
-            # dt = 1 trading day (mu and sigma are daily)
-            dt = 1
-
-            # The mean of log returns is mu -- the terminal log-return is
-            # drawn from N(mu*T, sigma^2*T), so the drift term is simply mu,
-            # not (mu - 0.5*sigma^2) (see the docstring above for why).
-            daily_drift = mu * dt
-
-            mc_seed = seed if seed is not None else getattr(_settings, "FORECAST_MC_RANDOM_SEED", None)
-            rng = np.random.default_rng(mc_seed)
-            shock = rng.normal(0, 1, (simulations, days_forward))
-            daily_diffusion = sigma * np.sqrt(dt) * shock
-
-            # Terminal log-return = sum over T days
-            total_log_return = (daily_drift * days_forward) + np.sum(daily_diffusion, axis=1)
-            terminal_prices  = start_price * np.exp(total_log_return)
-
-            median = float(np.median(terminal_prices))
-            p5 = float(np.percentile(terminal_prices, 5))
-            p95 = float(np.percentile(terminal_prices, 95))
+            # Closed form (see the docstring): the terminal log-return is
+            # exactly N(mu*T, sigma^2*T). mu is the mean of the log returns
+            # (not mu - 0.5*sigma^2, see above), and sigma is daily.
+            m, sg, T = float(mu), float(sigma), int(days_forward)
+            s0 = float(start_price)
+            drift = m * T
+            spread = sg * math.sqrt(T)
+            median = s0 * math.exp(drift)
+            mean = s0 * math.exp(drift + 0.5 * spread * spread)
+            p5 = s0 * math.exp(drift - _MC_Z95 * spread)
+            p95 = s0 * math.exp(drift + _MC_Z95 * spread)
             try:
                 k = float(band_scale)
             except (TypeError, ValueError):
@@ -1033,14 +1039,14 @@ class ForecastingEngine:
             if math.isfinite(shift) and shift != 0.0:
                 p5 = p5 * math.exp(shift)
                 p95 = p95 * math.exp(shift)
-            stats = (float(np.mean(terminal_prices)), p5, p95)
+            stats = (float(mean), float(p5), float(p95))
             if return_median:
-                return stats + (median,)
+                return stats + (float(median),)
             return stats
         except Exception as e:
             # NaN, not start_price x3: a flat 0% "forecast" here would be
             # read downstream as genuine model output (CONSTRAINT #4/#6).
-            logger.error(f"Monte Carlo simulation failed: {e}")
+            logger.error(f"Monte Carlo computation failed: {e}")
             return nan_triplet
 
     def _mc_student_t_band(self, start_price: float, mu: float, sigma: float, nu: Optional[float],
@@ -1048,15 +1054,18 @@ class ForecastingEngine:
                            band_log_shift: float = 0.0) -> Optional[Tuple[float, float, float]]:
         """The ``monte_carlo_t`` SHADOW band (2026-12): measurement only.
 
-        Same simulation as :meth:`run_monte_carlo` (same daily drift
-        convention -- the terminal log-return is ``mu*T`` plus the summed
-        daily shocks, no Ito term, since ``mu`` is already the mean of the
-        log returns -- same seed setting ``FORECAST_MC_RANDOM_SEED``, same
-        default path count) except that each daily shock is a Student-t draw
+        Same model as :meth:`run_monte_carlo` (same daily drift convention
+        -- the terminal log-return is ``mu*T`` plus the summed daily shocks,
+        no Ito term, since ``mu`` is already the mean of the log returns)
+        except that each daily shock is a Student-t draw
         with the GJR-GARCH fit's own ``nu``, rescaled to UNIT variance by
         ``sqrt((nu-2)/nu)`` and then multiplied by ``sigma``, so the per-day
         variance matches the Gaussian simulation exactly and only the shape
-        differs. The dividend ``band_log_shift`` is applied to p5/p95 the same
+        differs. A sum of t shocks has no closed form, so this band is still
+        SIMULATED (seed ``FORECAST_MC_RANDOM_SEED``, 4000 paths), while the
+        Gaussian band it is compared with is exact since 2026-12: the t row
+        carries its own sampling noise (about ``0.02*sigma*sqrt(T)`` in log
+        terms). The dividend ``band_log_shift`` is applied to p5/p95 the same
         way; the calibration ``band_scale`` is NOT (it was measured on the
         Gaussian band and would hide the comparison this row exists for).
 

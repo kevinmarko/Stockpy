@@ -90,8 +90,11 @@ class TestRunMonteCarlo:
         """Dead-letter contract: any internal failure degrades to a NaN
         triplet, never propagates (CONSTRAINT #6). It used to return the
         start price x3 -- a flat 0% "forecast" that read as genuine model
-        output (CONSTRAINT #4)."""
-        with mock.patch("numpy.random.default_rng", side_effect=RuntimeError("rng failure")):
+        output (CONSTRAINT #4). The closed form (2026-12) draws no random
+        numbers, so the failure is injected through the z constant: a
+        non-numeric value makes the quantile arithmetic raise TypeError."""
+        import forecasting_engine as _fe_mod
+        with mock.patch.object(_fe_mod, "_MC_Z95", "not-a-number"):
             result = engine.run_monte_carlo(150.0, 0.0003, 0.015, 30)
         assert len(result) == 3
         assert all(math.isnan(v) for v in result)
