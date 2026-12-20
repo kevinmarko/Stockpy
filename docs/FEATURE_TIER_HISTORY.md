@@ -2612,3 +2612,15 @@ orchestration-entrypoints,testing}.md`, `docs/RUNBOOK.md` section 3.24, `docs/HO
 ### 2026-12-10 CNN-LSTM forecaster archived (PR A, PR B)
 
 Operator decision. PR A (#1700) stopped calling the CNN-LSTM and made the naive gate reject it as retired. PR B moved `cnn_lstm_worker.py`, `cnn_lstm_process_pool.py`, `ml/models/sf_garch_lstm.py` and the CNN-LSTM pipeline of `forecasting_engine.py` (now `legacy/forecasting/cnn_lstm_forecaster.py`) to `legacy/`, deleted the TensorFlow import guards, `BLEND_REQUIRES_GATE_ADMISSION` and the static-blend CNN-LSTM branch, removed the five `CNN_LSTM_*` / `FORECAST_CNN_LSTM_WALKFORWARD_SCALING` settings and dropped `tensorflow` from `requirements-optional.txt`. The ledger keeps its historical `cnn_lstm` rows (still scored and read) and the forecasting phase line still prints `cnn_lstm=0.00s`. Details and restore steps: `legacy/README.md` ("CNN-LSTM forecaster archive"), `docs/known_issues/cnn_lstm_unvalidated_in_published_blend_2026_11.md`, `.claude/cnn_lstm_archive_pr_b_walkthrough.md`.
+
+### 2026-12-20 Forecast review fixes and Forecasting Playbook follow-ups
+
+A `/code-review` (xhigh) of the forecasting subsystem found five defects, all fixed in one PR. Monte Carlo now publishes
+the GBM median instead of the lognormal mean (`monte_carlo_median` is blend-eligible; `monte_carlo` stays recorded as
+measurement-only). Band calibration uses a per-horizon lookback, so h=60/90 can calibrate. The "looks annualized" rescale
+is gone: out-of-range daily mu/sigma refuse Monte Carlo. Bad closes are dropped before log returns. Read paths no longer
+write the forecast ledger. The operator's Forecasting Playbook added: gate weights shrunk toward equal
+(`FORECAST_NAIVE_GATE_EQUAL_WEIGHT_SHRINK` 0.5), a measurement-only Student-t Monte Carlo shadow (`monte_carlo_t`), an
+adaptive-conformal band report (`forecast_skill_report.py --aci`) and a GARCH QLIKE report. A ±1% forecast-alignment
+neutral band was added. Defaults changed (paper): the MC point, the neutral band, the gate shrink. Detail:
+`docs/known_issues/forecast_review_2026_12_fixes.md`.
