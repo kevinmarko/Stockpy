@@ -217,7 +217,9 @@ class TestMonteCarloMedianLedgerRow:
             assert prices[MODEL_MONTE_CARLO_MEDIAN] > 0
             assert prices[MODEL_MONTE_CARLO_MEDIAN] != prices["monte_carlo"]
             bounds = c.kwargs["model_bounds"]
-            assert set(bounds) == {"monte_carlo"}
+            # monte_carlo_t: the measurement-only Student-t shadow's own band
+            # (2026-12, tests/test_forecast_mc_student_t_shadow.py).
+            assert set(bounds) - {"monte_carlo_t"} == {"monte_carlo"}
             lo, hi = bounds["monte_carlo"]
             # The band is centred on the median.
             assert lo < prices[MODEL_MONTE_CARLO_MEDIAN] < hi
@@ -587,7 +589,9 @@ class TestGenerateForecast:
         assert len(calls_with_bounds) == 4
         for call in calls_with_bounds:
             bounds = call.kwargs["model_bounds"]
-            assert set(bounds.keys()) == {"monte_carlo"}
+            # plus, when a converged GJR-GARCH-t fit measured nu, the
+            # measurement-only monte_carlo_t shadow's own band (2026-12).
+            assert set(bounds.keys()) - {"monte_carlo_t"} == {"monte_carlo"}
             lo, hi = bounds["monte_carlo"]
             assert lo <= hi
             # model_bounds must be a KEYWORD arg, not a 5th positional one --
@@ -599,7 +603,8 @@ class TestGenerateForecast:
         """Every non-Monte-Carlo model (arima, holt_winters, cnn_lstm,
         prophet, naive) has no genuine published prediction interval and
         must never receive fabricated bounds -- model_bounds must have at
-        most the single "monte_carlo" key on every record_forecasts call."""
+        most the "monte_carlo" key (and the Student-t shadow's own
+        "monte_carlo_t" band, 2026-12) on every record_forecasts call."""
         tracker = mock.MagicMock()
         tracker.get_skill_weights.return_value = {}
         engine._tracker = tracker
@@ -611,7 +616,7 @@ class TestGenerateForecast:
         for call in tracker.record_forecasts.call_args_list:
             bounds = call.kwargs.get("model_bounds")
             if bounds is not None:
-                assert set(bounds.keys()) <= {"monte_carlo"}
+                assert set(bounds.keys()) <= {"monte_carlo", "monte_carlo_t"}
 
     def test_no_bounds_recorded_when_monte_carlo_point_forecast_rejected(self, engine):
         """Thin history: even Monte Carlo's own terminal price is NaN
@@ -904,6 +909,9 @@ class TestPrecomputedGarchSigma:
         captured = self._capture_mc_sigma_by_horizon(engine, monkeypatch)
         from volatility.garch import GarchVolatilityEstimator
         spy = mock.MagicMock()
+        # The engine fits through estimate_gjr_garch_fit (2026-12, it also
+        # reports nu); the term-structure wrapper delegates to it.
+        monkeypatch.setattr(GarchVolatilityEstimator, "estimate_gjr_garch_fit", spy)
         monkeypatch.setattr(
             GarchVolatilityEstimator, "estimate_gjr_garch_volatility_term_structure", spy
         )
@@ -932,10 +940,10 @@ class TestPrecomputedGarchSigma:
     def test_none_precomputed_routes_to_estimator(self, engine, monkeypatch):
         captured = self._capture_mc_sigma_by_horizon(engine, monkeypatch)
         from volatility.garch import GarchVolatilityEstimator
-        spy = mock.MagicMock(return_value={10: 0.50, 30: 0.50, 60: 0.50, 90: 0.50})
-        monkeypatch.setattr(
-            GarchVolatilityEstimator, "estimate_gjr_garch_volatility_term_structure", spy
-        )
+        spy = mock.MagicMock(return_value={
+            "term_structure": {10: 0.50, 30: 0.50, 60: 0.50, 90: 0.50}, "nu": None, "fitted": True,
+        })
+        monkeypatch.setattr(GarchVolatilityEstimator, "estimate_gjr_garch_fit", spy)
 
         history = _price_series(60, seed=32)
         engine.generate_forecast(
@@ -958,10 +966,10 @@ class TestPrecomputedGarchSigma:
         broadcast via sigma*sqrt(T)."""
         self._capture_mc_sigma_by_horizon(engine, monkeypatch)
         from volatility.garch import GarchVolatilityEstimator
-        spy = mock.MagicMock(return_value={10: 0.50, 30: 0.50, 60: 0.50, 90: 0.50})
-        monkeypatch.setattr(
-            GarchVolatilityEstimator, "estimate_gjr_garch_volatility_term_structure", spy
-        )
+        spy = mock.MagicMock(return_value={
+            "term_structure": {10: 0.50, 30: 0.50, 60: 0.50, 90: 0.50}, "nu": None, "fitted": True,
+        })
+        monkeypatch.setattr(GarchVolatilityEstimator, "estimate_gjr_garch_fit", spy)
 
         history = _price_series(60, seed=33)
         engine.generate_forecast(
