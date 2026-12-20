@@ -103,11 +103,15 @@ def test_wrapper_is_executable_and_valid_bash():
 
 def _run_wrapper(tmp_path: Path, make_exit: int, *, venv_python_exit: int | None = None,
                  extra_env: dict | None = None,
-                 make_stdout: str = "") -> tuple[subprocess.CompletedProcess, Path]:
+                 make_stdout: str = "",
+                 with_notify_script: bool = False) -> tuple[subprocess.CompletedProcess, Path]:
     checkout = tmp_path / "checkout"
     (checkout / "scripts").mkdir(parents=True)
     script = checkout / "scripts" / "nightly_local_ci.sh"
     shutil.copy2(WRAPPER, script)
+    if with_notify_script:
+        # Only its presence matters: the stub interpreter records the call.
+        (checkout / "scripts" / "nightly_ci_notify.py").write_text("# stub\n")
     if venv_python_exit is not None:
         # A stub .venv interpreter: the settings probe (`-c ...`) fails so the
         # wrapper falls back to LOCAL_DATA_ROOT; any other call is recorded.
@@ -287,6 +291,50 @@ def test_regeneration_can_be_turned_off(tmp_path):
     assert proc.returncode == 0, proc.stderr
     assert not (tmp_path / "python_calls").exists()
     assert "skipped (disabled)" in (log_dir / "settings_artifacts_status").read_text()
+
+
+# ── The ntfy push at the end of the run (scripts/nightly_ci_notify.py) ──────────
+
+def _notify_calls(tmp_path: Path) -> list[str]:
+    calls = tmp_path / "python_calls"
+    if not calls.exists():
+        return []
+    return [l for l in calls.read_text().splitlines() if "nightly_ci_notify.py" in l]
+
+
+@pytest.mark.skipif(not Path("/bin/bash").exists(), reason="needs /bin/bash")
+@pytest.mark.parametrize("make_exit,result", [(0, "green"), (3, "red")])
+def test_wrapper_pushes_the_result_and_keeps_the_exit_code(tmp_path, make_exit, result):
+    proc, log_dir = _run_wrapper(tmp_path, make_exit, venv_python_exit=0, with_notify_script=True)
+    assert proc.returncode == make_exit, proc.stderr
+    calls = _notify_calls(tmp_path)
+    assert len(calls) == 1
+    assert f"--result {result}" in calls[0]
+    assert str(sorted(log_dir.glob("nightly_ci_*.log"))[0]) in calls[0]
+
+
+@pytest.mark.skipif(not Path("/bin/bash").exists(), reason="needs /bin/bash")
+def test_a_deferred_run_is_pushed_as_deferred_not_red(tmp_path):
+    proc, _ = _run_wrapper(tmp_path, 2, venv_python_exit=0, with_notify_script=True,
+                           make_stdout="== deferred, nothing ran: only 4.2 GiB available\n")
+    assert proc.returncode == 0, proc.stderr
+    assert "--result deferred" in _notify_calls(tmp_path)[0]
+
+
+@pytest.mark.skipif(not Path("/bin/bash").exists(), reason="needs /bin/bash")
+def test_a_failing_notifier_never_changes_the_exit_code(tmp_path):
+    # The stub interpreter exits 4 for every call, the notifier included.
+    proc, _ = _run_wrapper(tmp_path, 0, venv_python_exit=4, with_notify_script=True)
+    assert proc.returncode == 0, proc.stderr
+    assert len(_notify_calls(tmp_path)) == 1
+
+
+@pytest.mark.skipif(not Path("/bin/bash").exists(), reason="needs /bin/bash")
+def test_the_push_can_be_turned_off(tmp_path):
+    proc, _ = _run_wrapper(tmp_path, 3, venv_python_exit=0, with_notify_script=True,
+                           extra_env={"NIGHTLY_CI_NOTIFY": "0"})
+    assert proc.returncode == 3, proc.stderr
+    assert _notify_calls(tmp_path) == []
 
 
 @pytest.mark.skipif(not Path("/bin/bash").exists(), reason="needs /bin/bash")

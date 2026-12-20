@@ -2503,6 +2503,16 @@ reports a recipe's exit 75 as its own exit 2, so the wrapper never saw 75 (sweep
 The wrapper now reads local_ci.py's `== deferred, nothing ran:` line from the run log and records
 `exit=deferred`. Older `exit=2` nights whose log has that line were deferrals, not red runs.
 
+**Phone push (since 2026-12-20).** At the end of every run the wrapper calls
+`scripts/nightly_ci_notify.py`, which reads that run's log and sends one ntfy push through
+`alerting.notify` (`ALERT_NTFY_TOPIC`). A green run is low priority, with the head commit and the
+pass count. A red run is high priority, naming the failing local_ci steps and up to 5 failing tests
+(`FAILED ...` lines), with "+N more" after that. A deferred run is default priority, with the
+precheck's reason. The push never changes the exit code. A failed push is logged at the end of the
+run log and otherwise ignored. `NIGHTLY_CI_NOTIFY=0` in the plist's `EnvironmentVariables` turns it
+off, and with no topic configured nothing is sent. It needs no reinstall: the plist runs the
+wrapper from the checkout, so a pull is enough.
+
 To change a threshold, add it to the installed plist's `EnvironmentVariables` (e.g.
 `NIGHTLY_CI_MAX_WORKERS`) and `launchctl unload` / `load` it again.
 
