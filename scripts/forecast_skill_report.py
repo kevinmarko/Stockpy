@@ -225,8 +225,15 @@ def gate_lock_status(
             out["symbols_ready"] += int(ready)
         if best[0] >= 0:
             out["best_n_eff"], out["best_symbol"], out["best_model"] = best
+        if out["error_symbols"] == len(symbols):
+            # No symbol's history was read: the lock is unknown, not LOCKED, and
+            # there is no ETA to compute (batch review 31; CONSTRAINT #4).
+            out["reason"] = f"stats unreadable for all {len(symbols)} symbols"
+            return out
         missing = int(min_obs) - int(out["best_n_eff"])
-        if out["symbols_ready"] == 0 and missing > 0:
+        # An ETA only when every symbol was read: an unreadable one could be the
+        # one already past min_obs.
+        if out["symbols_ready"] == 0 and missing > 0 and out["error_symbols"] == 0:
             start = pd.Timestamp(as_of)
             start = (start.tz_localize("UTC") if start.tzinfo is None else start)
             start = start.tz_convert("America/New_York").tz_localize(None).normalize()
@@ -254,6 +261,11 @@ def _gate_lock_line(lock: Optional[Dict[str, Any]], horizon_days: int) -> Option
     eta = lock.get("earliest_admission")
     eta_txt = (f"; earliest possible admission ~{eta} (one new non-overlapping outcome per "
                f"{horizon_days} trading days)") if eta else ""
+    if err:
+        # Some symbols unreadable and none of the readable ones ready: locked
+        # only among what was read (an unreadable symbol could be ready).
+        return (f"  gate lock: LOCKED among the {n_sym - err} readable symbols (none has min_obs "
+                f"{min_obs} non-overlapping outcomes); unknown for {err} unreadable; {best}")
     return (f"  gate lock: LOCKED, 0 of {n_sym} symbols have min_obs {min_obs} non-overlapping "
             f"outcomes, so it publishes naive whatever the models' skill; {best}{eta_txt}{err_txt}")
 
@@ -316,6 +328,9 @@ def render_gate_text(report: Dict[str, Any]) -> str:
                 f"fell back to naive on {fb} ({fb / days:.1%}); admitted: {adm_txt}"
             )
             lines.append(_admission_size_line(act))
+        elif res.get("reason") in ("error", "ledger predates F3"):
+            # A failed read is not "no rows" (batch review 31).
+            lines.append(f"  gate activity: unavailable ({res.get('reason')})")
         else:
             lines.append("  gate activity: no gated_blend rows recorded in window yet")
         lock_line = _gate_lock_line(res.get("lock"), h)

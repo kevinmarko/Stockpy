@@ -353,7 +353,8 @@ def book_equity_asof(facts: Mapping[str, Any], day: pd.Timestamp) -> Tuple[Optio
 
 
 def market_value_asof(facts: Mapping[str, Any], raw_close: Optional[pd.Series], splits: Optional[pd.Series],
-                      day: pd.Timestamp, max_age_days: int = 400) -> Dict[str, Any]:
+                      day: pd.Timestamp, max_age_days: int = 400,
+                      shares: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
     """L8's market value on ``day`` (``validation/lab_value.py::earnings_yield_asof``'s
     share, split and price steps, reused through its own helpers): the share count
     filed on or before ``day`` (missing for a multi-class filing or when older than
@@ -374,7 +375,10 @@ def market_value_asof(facts: Mapping[str, Any], raw_close: Optional[pd.Series], 
     # count, its dates and its class count from one filing, and the split
     # factor from the count's cover date (L8's dated notes of 2026-12-20; batch
     # review 30 br016, br019 and the br015 analogue).
-    shares = lab_value.share_count_one_filing(facts, day.date())
+    # ``shares``: the same day's reading, when the caller already has it
+    # (book_to_market_asof), so each name-day parses its filings once (review 31).
+    if shares is None:
+        shares = lab_value.share_count_one_filing(facts, day.date())
     out["has_dei"] = bool(shares["has_dei"])
     if shares["classes"] > 1:
         return done("multi_class")
@@ -430,7 +434,7 @@ def book_to_market_asof(facts: Optional[Mapping[str, Any]], raw_close: Optional[
     out["equity"], out["equity_filed"] = float(eq.value), eq.filed
     if not eq.filed or (day - pd.Timestamp(eq.filed)).days > int(max_age_days):
         return done("stale_equity")
-    mv = market_value_asof(facts, raw_close, splits, day, max_age_days)
+    mv = market_value_asof(facts, raw_close, splits, day, max_age_days, shares=shares)
     if mv["status"] != "ok":
         return done(mv["status"])
     out["market_value"] = mv["market_value"]

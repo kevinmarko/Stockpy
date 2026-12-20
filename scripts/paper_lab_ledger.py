@@ -55,7 +55,10 @@ def _stored_equity() -> dict:
     if partial:
         # Fewer sleeves than the session before: a smaller total, not a loss
         # (batch review 30 br001).
-        label += f" (PARTIAL: {marks['n_sleeves']} sleeves marked, {n_prev} on {marks['prev_as_of']})"
+        # Fewer marks can be a missed mark or a sleeve paused/retired since; the
+        # label says which question to ask, not which answer (batch review 31).
+        label += (f" (PARTIAL?: {marks['n_sleeves']} sleeves marked, {n_prev} on {marks['prev_as_of']}; "
+                  "a missed mark, or a sleeve paused or retired since)")
     return {"equity": marks["nav_total"], "equity_label": label,
             "marks": {"state": "stored", "as_of": marks["as_of"], "n_sleeves_marked": marks["n_sleeves"],
                       "n_sleeves_marked_prev_session": n_prev, "partial": partial,

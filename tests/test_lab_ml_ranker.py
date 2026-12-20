@@ -798,3 +798,31 @@ def test_market_value_stays_on_l8s_path_in_the_2026_12_20_edge_cases():
         assert a.get("market_value") == b.get("market_value"), name
     # The repeat is multi-class on both sides; the split case is scaled on both.
     assert m.market_value_asof(*([cases["repeat_in_one_filing"][0]] + [None, None, day]))["status"] == "multi_class"
+
+
+def test_book_to_market_reads_the_share_count_once_and_passes_it_on(monkeypatch):
+    """Batch review 31: book_to_market_asof hands its reading to market_value_asof."""
+    from validation import lab_value
+
+    facts = make_companyfacts(3, first_year=2015, last_year=2018, shares=2e8)
+    days = pd.bdate_range("2017-01-02", "2019-12-31")
+    raw, splits = _px(days, 40.0), _px(days, 1.0)
+    day = pd.Timestamp("2018-06-29")
+    real = lab_value.share_count_one_filing
+    calls = []
+    monkeypatch.setattr(lab_value, "share_count_one_filing", lambda *a, **k: calls.append(a) or real(*a, **k))
+    out = m.book_to_market_asof(facts, raw, splits, day)
+    assert out["status"] == "ok"
+    assert len(calls) == 1
+
+
+def test_market_value_with_shares_passed_equals_without():
+    from validation import lab_value
+
+    facts = make_companyfacts(3, first_year=2015, last_year=2018, shares=2e8)
+    days = pd.bdate_range("2017-01-02", "2019-12-31")
+    raw, splits = _px(days, 40.0), _px(days, 1.0)
+    day = pd.Timestamp("2018-06-29")
+    plain = m.market_value_asof(facts, raw, splits, day)
+    given = m.market_value_asof(facts, raw, splits, day, shares=lab_value.share_count_one_filing(facts, day.date()))
+    assert plain["status"] == "ok" and given == plain

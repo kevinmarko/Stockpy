@@ -235,7 +235,12 @@ def share_count_one_filing(facts: Mapping[str, Any], as_of: Any) -> Dict[str, An
     day = pd.Timestamp(as_of).date()
     dei, _why = edgar_shares(facts, day)
     if dei is not None:
-        out.update({"has_dei": True, "namespace": "dei", "filed": dei.filed, "cover": dei.period_end})
+        # A cover date after the filed date is a source-data error; the count
+        # cannot be as of a day after it was filed, so its units date is capped
+        # at the filed date and no split index after the filing is ever read
+        # (batch review 31, a lookahead guard).
+        out.update({"has_dei": True, "namespace": "dei", "filed": dei.filed,
+                    "cover": min(dei.period_end, dei.filed) if dei.period_end and dei.filed else dei.period_end})
         same = [p for p in _dei_records(facts)
                 if str(p.get("filed") or "")[:10] == dei.filed and str(p.get("end") or "")[:10] == dei.period_end
                 and p.get("val") is not None]
@@ -249,7 +254,8 @@ def share_count_one_filing(facts: Mapping[str, Any], as_of: Any) -> Dict[str, An
         sv = edgar_latest_instant(facts, "CommonStockSharesOutstanding", day, unit="shares", namespace="us-gaap")
         if sv is None:
             return out
-        out.update({"namespace": "us-gaap", "filed": sv.filed, "cover": sv.period_end})
+        out.update({"namespace": "us-gaap", "filed": sv.filed,
+                    "cover": min(sv.period_end, sv.filed) if sv.period_end and sv.filed else sv.period_end})
         v = sv.value
     try:
         fv = float(v)

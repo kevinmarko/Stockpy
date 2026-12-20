@@ -989,6 +989,10 @@ class ForecastingEngine:
         """
         nan_triplet = (float('nan'),) * (4 if return_median else 3)
         try:
+            # A non-positive or non-finite start price has no lognormal forecast:
+            # NaN, never a band of negative prices (batch review 31).
+            if not (math.isfinite(float(start_price)) and float(start_price) > 0):
+                return nan_triplet
             if days_forward <= 0 or simulations <= 0:
                 return (start_price,) * (4 if return_median else 3)
 

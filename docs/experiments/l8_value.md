@@ -466,3 +466,10 @@ Anything else. Run 12 more months with no change, read again.
     stays the same.
   - The earlier note's "noted, not changed" point is now resolved.
   - Test: `tests/test_lab_value.py::test_a_split_between_the_cover_date_and_the_filing_scales_the_count`.
+
+- 2026-12-20, third note (batch review 31; nothing above is edited). The first 2026-12-20 note's line "L2 keeps
+  `lab_value.share_count`" is superseded. L2 moved to `share_count_one_filing` the same day (see
+  `docs/experiments/l2_ml_ranker.md`, note of 2026-12-20), and `share_count` was removed.
+  - One lookahead guard was added to the shared reader. A cover date later than the count's filed date (a
+    source-data error EDGAR occasionally carries) is capped at the filed date. A split index after the filing is
+    therefore never read. No rule changes.

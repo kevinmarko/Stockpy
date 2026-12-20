@@ -1135,3 +1135,64 @@ class TestBlendCompositionColumn:
             cols = {r[1] for r in conn.execute("PRAGMA table_info(forecast_errors)")}
             assert "blend_models" in cols
             assert conn.execute("SELECT blend_models FROM forecast_errors").fetchall() == [(None,)]
+
+
+class _FakeGateTracker:
+    """Just the two reads ``gate_lock_status`` makes (batch review 31)."""
+
+    def __init__(self, stats):
+        self._stats = stats
+
+    def get_covered_symbols(self, horizon_days, window_days):
+        return list(self._stats)
+
+    def naive_gate_stats_many(self, symbols, horizons, window_days, as_of, min_price=1.0, min_obs=60):
+        return {s: self._stats[s] for s in symbols}
+
+
+def _stat(n_eff):
+    return {"by_horizon": {10: {MODEL_ARIMA: {"n_eff": n_eff}}}}
+
+
+_BAD = {"by_horizon": {}, "reason": "error"}
+
+
+class TestGateLockUnreadableStatsReview31:
+    def _lock(self, stats, min_obs=60):
+        from scripts.forecast_skill_report import gate_lock_status
+        return gate_lock_status(_FakeGateTracker(stats), 10, 365, min_obs,
+                                datetime(2026, 12, 18, 15, tzinfo=timezone.utc))
+
+    def test_every_symbol_unreadable_is_unknown_with_no_eta(self):
+        from scripts.forecast_skill_report import _gate_lock_line
+        lock = self._lock({"AAPL": _BAD, "MSFT": _BAD})
+        assert lock["reason"] == "stats unreadable for all 2 symbols"
+        assert lock["earliest_admission"] is None
+        assert _gate_lock_line(lock, 10).startswith("  gate lock: unknown (stats unreadable for all 2 symbols")
+
+    def test_some_unreadable_none_ready_has_no_eta_and_says_locked_among_readable(self):
+        from scripts.forecast_skill_report import _gate_lock_line
+        lock = self._lock({"AAPL": _stat(3), "MSFT": _BAD, "NVDA": _stat(2)})
+        assert lock["reason"] is None and lock["error_symbols"] == 1 and lock["symbols_ready"] == 0
+        assert lock["earliest_admission"] is None
+        line = _gate_lock_line(lock, 10)
+        assert "LOCKED among the 2 readable symbols" in line
+        assert "unknown for 1 unreadable" in line
+        assert "earliest possible admission" not in line
+
+    def test_no_errors_keeps_the_locked_line_and_eta(self):
+        from scripts.forecast_skill_report import _gate_lock_line
+        lock = self._lock({"AAPL": _stat(3), "MSFT": _stat(2)})
+        assert lock["earliest_admission"] is not None
+        line = _gate_lock_line(lock, 10)
+        assert "LOCKED, 0 of 2 symbols have min_obs 60" in line
+        assert "earliest possible admission ~" in line
+
+    def test_render_a_failed_activity_read_is_unavailable_not_no_rows(self):
+        from scripts.forecast_skill_report import render_gate_text
+        report = {"window_days": 365, "min_price": 1.0, "gate_enabled": True,
+                  "gate_min_improvement": 0.05, "gate_min_obs": 60, "db_path": "x.db",
+                  "horizons": [{"horizon_days": 10, "reason": "error", "models": {}}]}
+        text = render_gate_text(report)
+        assert "gate activity: unavailable (error)" in text
+        assert "no gated_blend rows" not in text

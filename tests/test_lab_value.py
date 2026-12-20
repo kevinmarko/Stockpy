@@ -310,3 +310,24 @@ def test_a_split_between_the_cover_date_and_the_filing_scales_the_count():
     assert r["status"] == "ok" and r["shares_cover"] == "2020-02-01"
     assert r["split_factor"] == pytest.approx(2.0) and r["price"] == pytest.approx(25.0)
     assert r["ep"] == pytest.approx(0.02)
+
+
+# --- a cover date after the filed date is capped at the filed date (batch review 31) ---
+
+def test_a_dei_cover_date_after_its_filed_date_is_capped_at_the_filed_date():
+    facts = _facts(dei=[_shares("2020-03-01", 1.0e6, "2020-02-14")])
+    sc = lv.share_count_one_filing(facts, DAY.date())
+    assert sc["namespace"] == "dei" and sc["filed"] == "2020-02-14"
+    assert sc["cover"] == "2020-02-14"
+
+
+def test_a_us_gaap_cover_date_after_its_filed_date_is_capped_at_the_filed_date():
+    facts = _facts(gaap_shares=[_shares("2020-03-01", 1.0e6, "2020-02-14")])
+    sc = lv.share_count_one_filing(facts, DAY.date())
+    assert sc["namespace"] == "us-gaap" and sc["filed"] == "2020-02-14"
+    assert sc["cover"] == "2020-02-14"
+
+
+def test_a_normal_cover_date_is_kept():
+    sc = lv.share_count_one_filing(_base_facts(), DAY.date())
+    assert (sc["filed"], sc["cover"]) == ("2020-02-14", "2020-02-01")

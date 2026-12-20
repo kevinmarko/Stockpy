@@ -200,6 +200,9 @@ def get_forecast(symbol: str) -> Dict[str, Any]:
             current_price=current_price,
             history_series=bars["Close"],
             history_df=bars,
+            # A read endpoint never writes: no ledger rows and no model-cache
+            # artifact fitted on this ad-hoc 504-bar window (batch review 31).
+            persist=False,
         )
     except Exception as exc:
         logger.warning("metrics_api: forecast failed for %s: %s", symbol, exc)

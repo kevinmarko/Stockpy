@@ -1284,7 +1284,7 @@ class EodBarStore:
                          and (n >= 2 or cov.covered_from == cov.last_bar))
         if bad and not late_revision:
             self._log_compare(conn, ctx, cov.variant, cov.symbol, "top_up", bad, n, cov.last_bar, "full_refetch")
-            shadow = self._rescale_shadow_predict(conn, ctx, cov, fetched)
+            shadow = self._rescale_shadow_predict(conn, ctx, cov, fetched, start, end)
             refetched = self._full_refetch(conn, ctx, cov, start, end, "top_up")
             if shadow is not None and refetched:
                 self._rescale_shadow_record(conn, ctx, cov, pattern, shadow, fetched)
@@ -1327,15 +1327,19 @@ class EodBarStore:
 
     # -- dividend-rescale shadow (measurement only; plan phase 1) ----------
     def _rescale_shadow_predict(self, conn: sqlite3.Connection, ctx: _JobContext, cov: Coverage,
-                                fetched: pd.DataFrame) -> Optional[Tuple[pd.DataFrame, pd.DataFrame, Dict[str, Any]]]:
+                                fetched: pd.DataFrame, start: Optional[str] = None, end: Optional[str] = None) -> Optional[Tuple[pd.DataFrame, pd.DataFrame, Dict[str, Any]]]:
         """Before a top-up's full refetch of a ``dividend-adjusted`` history:
         predict the refetched history from local rows (``data.eod_rescale_shadow``).
         Reads only; any failure is logged and returns ``None`` (the refetch is
         never affected)."""
         if not RESCALE_SHADOW_ENABLED or cov.variant != RETURNS_VARIANT:
             return None
-        if ctx.refetch_used >= ctx.refetch_allowance:
-            return None  # the refetch cannot run, so there is nothing to score (batch review 30 br005)
+        # The refetch's own admission test (``_full_refetch``): when it would be
+        # refused, there is nothing to score (batch review 30 br005; review 31:
+        # the same estimate, not only "allowance already spent").
+        lo = min(x for x in (start, cov.covered_from) if x) if (start or cov.covered_from) else None
+        if lo is None or ctx.refetch_used + _estimate_bytes(lo, end) > ctx.refetch_allowance:
+            return None
         try:
             from data import eod_rescale_shadow as shadow
 
