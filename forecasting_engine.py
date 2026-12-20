@@ -231,6 +231,10 @@ MC_DAILY_SIGMA_MAX = 0.5
 # a handful of enormous shocks, so the fit is treated as giving no usable tail
 # estimate and no row is recorded (never a band from a degenerate nu).
 MC_T_MIN_NU = 2.05
+# 2.05 is also arch's lower bound for the Student-t nu, and the optimizer can
+# stop a hair inside it (2.0500000000157312 observed): a nu within this of the
+# bound is a pinned fit and is refused like nu <= 2.05.
+_MC_T_NU_BOUND_TOL = 1e-6
 # z of the 95th percentile of N(0, 1), 1.6448536269514722: run_monte_carlo's
 # p5/p95 are exact Gaussian quantiles (2026-12 closed form, see its docstring).
 _MC_Z95 = statistics.NormalDist().inv_cdf(0.95)
@@ -1085,7 +1089,7 @@ class ForecastingEngine:
             v = float(nu)
             if not all(math.isfinite(x) for x in (s0, m, sg, v)):
                 return None
-            if s0 <= 0 or sg < 0 or T <= 0 or n <= 0 or v <= MC_T_MIN_NU:
+            if s0 <= 0 or sg < 0 or T <= 0 or n <= 0 or v <= MC_T_MIN_NU + _MC_T_NU_BOUND_TOL:
                 return None
             if abs(m) > MC_DAILY_MU_MAX or sg > MC_DAILY_SIGMA_MAX:
                 return None

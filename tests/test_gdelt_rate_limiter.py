@@ -108,6 +108,10 @@ def limiter_settings(monkeypatch):
     monkeypatch.setattr(settings, "GDELT_RETRY_BACKOFF_SECONDS", 4.0)
     monkeypatch.setattr(settings, "GDELT_COOLDOWN_THRESHOLD", 3)
     monkeypatch.setattr(settings, "GDELT_COOLDOWN_SECONDS", 300.0)
+    # A short connect timeout: these tests exercise the throttle/retry deadline
+    # logic with deadlines of a few seconds, which the 20 s production connect
+    # timeout would (correctly) refuse to start a request inside.
+    monkeypatch.setattr("data.sentiment_sources._GDELT_CONNECT_TIMEOUT_SECONDS", 1.0)
     return settings
 
 
