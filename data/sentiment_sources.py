@@ -835,8 +835,9 @@ _gdelt_http_local = threading.local()
 _ORIGINAL_REQUESTS_GET = requests.get
 
 
-def _gdelt_http_get(params: Dict[str, Any], timeout: Any) -> Any:
-    """GET the GDELT DOC API over this thread's keep-alive Session."""
+def _gdelt_http_get(params: Dict[str, Any], timeout: Any, deadline: Optional[float] = None) -> Any:
+    """GET the GDELT DOC API over this thread's keep-alive Session. ``deadline``
+    re-bounds the one stale-connection replay (batch review 31)."""
     if requests.get is not _ORIGINAL_REQUESTS_GET:
         return requests.get(_GDELT_API_URL, params=params, timeout=timeout)
     session = getattr(_gdelt_http_local, "session", None)
@@ -858,6 +859,9 @@ def _gdelt_http_get(params: Dict[str, Any], timeout: Any) -> Any:
             pass
         if not reused:
             raise
+        # The replay re-clamps to the time left now (the first try used some of
+        # it): it raises GDELTDeadlineReached rather than run past the deadline.
+        timeout = _gdelt_timeout_within_deadline(timeout, deadline)
         session = _gdelt_http_local.session = requests.Session()
         return session.get(_GDELT_API_URL, params=params, timeout=timeout)
 
@@ -879,8 +883,10 @@ def _gdelt_timeout_within_deadline(timeout: Any, deadline: Optional[float]) -> A
             f"GDELT request not started: {max(0.0, remaining):.1f}s left before the "
             f"deadline, under the {connect:.0f}s connect timeout"
         )
-    # connect + read never exceeds what is left (a zero read timeout is
-    # rejected by urllib3, hence the 1 ms floor).
+    # connect + read is capped at what is left (a zero read timeout is rejected
+    # by urllib3, hence the 1 ms floor). urllib3 applies the connect timeout to
+    # the TCP connect and the TLS handshake separately and the read timeout per
+    # recv, so a request can still overrun by about one connect timeout.
     return (connect, max(0.001, min(read, remaining - connect)))
 
 
@@ -1426,7 +1432,9 @@ def _gdelt_get_admitted(
         # The deadline also bounds the request itself, not only the waits.
         req_timeout = _gdelt_timeout_within_deadline(timeout, deadline)
         try:
-            resp = _gdelt_http_get(params, req_timeout)
+            resp = _gdelt_http_get(params, req_timeout, deadline)
+        except GDELTDeadlineReached:
+            raise  # out of cycle time, not a GDELT failure: the breaker does not count it
         except Exception:
             # A transport error (read timeout / DNS / connection reset) is NOT
             # retried here -- an immediate retry of a timeout just times out
@@ -1455,7 +1463,10 @@ def _gdelt_get_admitted(
             if attempt >= max_retries or _gdelt_in_cooldown():
                 break
             wait = _gdelt_retry_after_seconds(resp, backoff * (2 ** attempt))
-            if deadline is not None and time.monotonic() + wait >= deadline:
+            # The next attempt needs its connect timeout too: sleeping into a
+            # window it would then refuse buys nothing (batch review 31).
+            next_connect = float(timeout[0]) if isinstance(timeout, tuple) and len(timeout) == 2 else float(timeout)
+            if deadline is not None and time.monotonic() + wait + next_connect >= deadline:
                 logger.info(
                     "GDELT HTTP %d -- not retrying: the %.0fs backoff would "
                     "pass the cycle deadline.", status, wait,

@@ -163,6 +163,25 @@ def test_forecast_shape_and_call_signature(monkeypatch):
     assert captured["current_price"] == 105.0
 
 
+def test_forecast_endpoint_never_persists(monkeypatch):
+    """A read endpoint writes no ledger rows or model-cache artifact (batch review 31)."""
+    bars = _synthetic_bars()
+    monkeypatch.setattr(metrics_api, "_fetch_bars", lambda sym, lb: bars)
+    monkeypatch.setattr(metrics_api, "get_provider", lambda: _FakeProvider(quote=_quote()))
+    seen = {}
+
+    class _FakeFE:
+        def generate_forecast(self, row, current_price, **kw):
+            seen.update(kw)
+            return {"Forecast_30": 110.0}
+
+    monkeypatch.setattr(metrics_api, "ForecastingEngine", _FakeFE)
+    with mock.patch.object(settings, "STATE_API_TOKEN", None):
+        resp = client.get("/metrics/forecast/AAPL")
+    assert resp.status_code == 200
+    assert seen.get("persist") is False
+
+
 def test_forecast_404_no_bars(monkeypatch):
     monkeypatch.setattr(metrics_api, "_fetch_bars", lambda sym, lb: None)
     with mock.patch.object(settings, "STATE_API_TOKEN", None):

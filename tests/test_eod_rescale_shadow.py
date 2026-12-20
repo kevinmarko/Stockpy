@@ -262,6 +262,23 @@ def test_the_shadow_predicts_nothing_when_the_refetch_allowance_is_spent():
     assert out is None
 
 
+def test_the_shadow_predicts_nothing_when_the_refetch_would_not_be_admitted(monkeypatch):
+    """Review 31: used < allowance, but used + the refetch's own estimate exceeds it."""
+    monkeypatch.setattr(ebs, "RESCALE_SHADOW_ENABLED", True)
+
+    class NoReads:
+        def __getattr__(self, name):
+            raise AssertionError("the shadow read the database although the refetch would be refused")
+
+    cov = ebs.Coverage(variant=DIV, symbol="AAA", covered_from="2015-01-01")
+    store = ebs.EodBarStore.__new__(ebs.EodBarStore)
+    ctx = _ctx(allowance=100, used=99)
+    assert ctx.refetch_used < ctx.refetch_allowance
+    assert 99 + ebs._estimate_bytes("2015-01-01", "2026-12-01") > 100
+    out = store._rescale_shadow_predict(NoReads(), ctx, cov, pd.DataFrame(), "2020-01-01", "2026-12-01")
+    assert out is None
+
+
 def test_report_gives_every_bar_exact_share_over_every_bar_rows_only():
     conn = sqlite3.connect(":memory:")
     ok = sh.ShadowResult("E1", "measured", n_bars=10, n_exact_close=10, n_exact_ohlc=10, max_abs_cents=0.0,

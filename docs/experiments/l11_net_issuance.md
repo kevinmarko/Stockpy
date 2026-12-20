@@ -240,3 +240,7 @@ or read. The rule above comes from the published issuance literature
     `docs/known_issues/batch_review_30_fixes_2026_12.md`.
   - Tests: `tests/test_lab_issuance.py` (br015, br016, br019, the us-gaap fallback, never-zero, and a
     perturbation test where filings after the signal day leave it unchanged).
+
+- 2026-12-20, later the same day (batch review 31; nothing above is edited, and no rule changes). A cover date later
+  than the count's filed date (a source-data error) is capped at the filed date in `share_count_one_filing`. The
+  cover-date split factor therefore never reads a split index from after the filing.

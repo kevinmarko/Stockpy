@@ -790,7 +790,8 @@ class TestBatchReview30LabEquity:
         rows += [_mark_row(s, "2026-12-02", 1000.0) for s in self.SIDS[:2]]
         lab_sleeve_store.insert_marks(rows)
         out = cli._stored_equity()
-        assert "PARTIAL" in out["equity_label"] and "2 sleeves marked, 3 on 2026-12-01" in out["equity_label"]
+        assert "PARTIAL?:" in out["equity_label"] and "2 sleeves marked, 3 on 2026-12-01" in out["equity_label"]
+        assert "paused or retired" in out["equity_label"]
         assert out["marks"]["partial"] is True and out["marks"]["n_sleeves_marked_prev_session"] == 3
 
     def test_equal_sleeve_counts_are_not_partial(self, lab_store):

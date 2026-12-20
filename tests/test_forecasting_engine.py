@@ -86,6 +86,13 @@ class TestRunMonteCarlo:
         result = engine.run_monte_carlo(100.0, 0.0003, 0.015, 30, simulations=simulations)
         assert result == (100.0, 100.0, 100.0)
 
+    @pytest.mark.parametrize("start_price", [0.0, -5.0, float("nan")])
+    @pytest.mark.parametrize("return_median", [False, True])
+    def test_non_positive_or_nan_start_price_is_all_nan(self, engine, start_price, return_median):
+        result = engine.run_monte_carlo(start_price, 0.0003, 0.015, 30, return_median=return_median)
+        assert len(result) == (4 if return_median else 3)
+        assert all(math.isnan(v) for v in result)
+
     def test_exception_path_returns_nan_triple_never_raises(self, engine):
         """Dead-letter contract: any internal failure degrades to a NaN
         triplet, never propagates (CONSTRAINT #6). It used to return the
