@@ -865,6 +865,11 @@ class SleeveBuilder:
     events: List[le.Event] = field(default_factory=list)
     #: The last :meth:`_l7_rows` call's fetch counts (requested, reused, refetched, failed, reasons).
     l7_fetch_stats: Dict[str, Any] = field(default_factory=dict)
+    #: Rows already resolved in this pass, per pinned session: ``{"end": str, "rows": {SYM: rows}}``.
+    #: The estimates snapshot covers every candidate (a superset of L7's members), so the target
+    #: build of the same pass takes its rows from here instead of re-reading and rewriting the
+    #: store (batch review 30 br023). Failed fetches are never kept here, so they are retried.
+    _l7_pass: Dict[str, Any] = field(default_factory=dict)
 
     # -- plumbing --------------------------------------------------------
     def __post_init__(self) -> None:
@@ -939,6 +944,21 @@ class SleeveBuilder:
         return load
 
     def _l7_rows(self, symbols: List[str], end: str) -> Dict[str, Any]:
+        """:meth:`_l7_rows_resolve` for the symbols this pass has not resolved yet
+        (batch review 30 br023); the rest come from this pass's memory."""
+        if self._l7_pass.get("end") != end:
+            self._l7_pass = {"end": end, "rows": {}}
+        memo: Dict[str, Any] = self._l7_pass["rows"]
+        todo = [s for s in symbols if s not in memo]
+        if not todo:
+            # Everything was resolved earlier this pass: no store read, no fetch, no write.
+            # ``l7_fetch_stats`` keeps describing the fetching this pass actually did.
+            return {s: memo[s] for s in symbols}
+        fresh = self._l7_rows_resolve(todo, end)
+        memo.update({s: v for s, v in fresh.items() if v is not None})
+        return {s: memo.get(s, fresh.get(s)) for s in symbols}
+
+    def _l7_rows_resolve(self, symbols: List[str], end: str) -> Dict[str, Any]:
         """FMP /earnings rows for ``symbols`` (``None`` = the fetch failed).
 
         A symbol is fetched through the reads' cache name for ``end`` only when
@@ -965,7 +985,12 @@ class SleeveBuilder:
         if ok and not self.dry_run:         # a dry run writes no new file (the dated pickle is the old cache)
             keep_from = (pinned - timedelta(days=L7_STORE_MAX_AGE_DAYS)).isoformat()
             merged = {**store, **{s: {"fetched_on": end, "rows": list(v)} for s, v in ok.items()}}
-            write_l7_store(store_path, {s: e for s, e in merged.items() if e["fetched_on"][:10] >= keep_from})
+            if not write_l7_store(store_path, {s: e for s, e in merged.items() if e["fetched_on"][:10] >= keep_from}):
+                # Visible in the pass's events, not only the log: the next pass then refetches what
+                # this one could not store (batch review 30 br024).
+                self.emit("estimates_store_not_written", "l7",
+                          f"L7 rows store {store_path.name} not written; the next pass refetches "
+                          f"{len(ok)} name(s) it could have reused", path=store_path, push=False)
         reasons: Dict[str, int] = {}
         for why in refetch.values():
             reasons[why] = reasons.get(why, 0) + 1

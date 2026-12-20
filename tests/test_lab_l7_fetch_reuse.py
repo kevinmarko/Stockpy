@@ -446,3 +446,30 @@ def test_entries_for_names_that_left_the_candidates_are_dropped_after_60_days(la
     b._l7_rows(["S05"], "2019-04-01")                    # any write prunes
     kept = set(_store(b))
     assert "GONE" not in kept and {"RECENT", "S01", "S02", "S05"} <= kept
+
+
+# --- batch review 30 br023 / br024 -------------------------------------------
+
+def test_br023_the_target_build_reuses_the_pass_rows_without_reading_the_store(lab, tmp_path, monkeypatch):
+    reads = {"n": 0}
+    real_read = sb.read_l7_store
+
+    def counting_read(path):
+        reads["n"] += 1
+        return real_read(path)
+
+    monkeypatch.setattr(sb, "read_l7_store", counting_read)
+    v = Vendor(vendor_rows(1))
+    b = make_builder(lab, tmp_path, "pass", v, NIGHT)
+    assert not _errors(b.run())
+    # The estimates snapshot reads the store once; the L7 target build of the same
+    # pass takes its rows from the pass memory (its members are a subset).
+    assert reads["n"] == 1
+    assert sorted(v.calls) == sorted(NAMES)
+
+
+def test_br024_a_store_that_cannot_be_written_is_an_event(lab, tmp_path, monkeypatch):
+    monkeypatch.setattr(sb, "write_l7_store", lambda path, items: False)
+    b = make_builder(lab, tmp_path, "nowrite", Vendor(vendor_rows(1)), NIGHT)
+    ev = [e for e in b.run() if e.kind == "estimates_store_not_written"]
+    assert len(ev) == 1 and sb.L7_STORE_NAME in ev[0].detail and ev[0].push is False

@@ -460,3 +460,32 @@ def test_filings_after_the_signal_day_never_change_it():
     assert li.share_count_one_filing(base, DAY.date()) == li.share_count_one_filing(later, DAY.date())
     a, b = _iss(base), _iss(later)
     assert a["status"] == b["status"] and a["issuance"] == b["issuance"]
+
+
+# --- the per-pass share-count memo (batch review 30 br018) ------------------
+
+def test_br018_the_memo_gives_identical_coverage_with_fewer_reads():
+    facts = {f"N{i:02d}": _name_facts(1.0 + i / 100) for i in range(12)}
+    facts["N03"] = _pair()
+    facts["N04"] = None
+    raw, adj = _panel()
+    splits = lab_quality.split_index(raw, adj, li.SPLIT_THRESHOLD)
+    memo = li.ShareCountMemo()
+    for s in SIGNALS:
+        plain = li.issuance_inputs_asof(facts, splits, list(adj.columns), s)
+        got = li.issuance_inputs_asof(facts, splits, list(adj.columns), s, memo=memo)
+        pd.testing.assert_frame_equal(got, plain)
+    # Up to 8 quarters x 11 names with facts x 2 reads (a name that stops early reads
+    # once); most repeat a filing set already parsed this pass.
+    assert memo.hits + memo.misses > 150
+    assert memo.misses * 4 < memo.hits
+    # The coverage pass uses a memo and gives the same rows as before.
+    assert _cov(facts)
+
+
+def test_br018_memo_keys_on_the_filings_known_at_as_of():
+    facts = _name_facts()
+    memo = li.ShareCountMemo()
+    for d in pd.date_range("2018-01-01", "2021-12-31", freq="17D"):
+        assert memo.get("X", facts, d.date()) == li.share_count_one_filing(facts, d.date())
+    assert memo.hits > memo.misses
