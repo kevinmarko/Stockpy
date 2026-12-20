@@ -49,6 +49,7 @@ taken over the quarters of usable years (the dated note of 2026-12-16).
 """
 from __future__ import annotations
 
+import bisect
 import math
 from dataclasses import dataclass
 from datetime import timedelta
@@ -62,6 +63,7 @@ from validation import lab_quality, lab_value
 __all__ = [
     "SHARE_CONCEPTS",
     "share_count_one_filing",
+    "ShareCountMemo",
     "STATUSES",
     "SPLIT_THRESHOLD",
     "L11Params",
@@ -201,6 +203,54 @@ def share_count_one_filing(facts: Mapping[str, Any], as_of: Any) -> Dict[str, An
     return out
 
 
+class ShareCountMemo:
+    """:func:`share_count_one_filing` memoised for one coverage pass (batch
+    review 30 br018: about 60 quarters x the universe x two reads, each
+    re-parsing every point).
+
+    Exact, not approximate: the answer depends only on the share points filed
+    on or before ``as_of``, and that set is the same for every ``as_of`` that
+    has the same latest filed date at or before it. So the key is
+    ``(symbol, that latest filed date)``: S_old of one quarter and S_new of
+    an earlier one often share it, and so do consecutive quarters with no new
+    filing. Filed dates are ISO strings, so string order is date order."""
+
+    def __init__(self) -> None:
+        self._filed: Dict[str, List[str]] = {}
+        self._results: Dict[Tuple[str, Optional[str]], Dict[str, Any]] = {}
+        self.hits = 0
+        self.misses = 0
+
+    @staticmethod
+    def _filed_dates(facts: Mapping[str, Any]) -> List[str]:
+        out = set()
+        for ns, concept in SHARE_CONCEPTS:
+            try:
+                pts = facts["facts"][ns][concept]["units"]["shares"]
+            except (KeyError, TypeError):
+                continue
+            for p in pts if isinstance(pts, list) else []:
+                if isinstance(p, Mapping):
+                    f = str(p.get("filed") or "")[:10]
+                    if len(f) == 10:
+                        out.add(f)
+        return sorted(out)
+
+    def get(self, symbol: str, facts: Mapping[str, Any], as_of: Any) -> Dict[str, Any]:
+        dates = self._filed.get(symbol)
+        if dates is None:
+            dates = self._filed[symbol] = self._filed_dates(facts)
+        i = bisect.bisect_right(dates, pd.Timestamp(as_of).strftime("%Y-%m-%d"))
+        key = (symbol, dates[i - 1] if i else None)
+        hit = self._results.get(key)
+        if hit is None:
+            self.misses += 1
+            hit = self._results[key] = share_count_one_filing(facts, as_of)
+        else:
+            self.hits += 1
+        return dict(hit)
+
+
 def _iso(ts: pd.Timestamp) -> str:
     return pd.Timestamp(ts).strftime("%Y-%m-%d")
 
@@ -219,7 +269,9 @@ def _cum_at(splits: pd.Series, day: pd.Timestamp) -> Optional[float]:
 
 
 def issuance_asof(facts: Optional[Mapping[str, Any]], splits: Optional[pd.Series], day: pd.Timestamp,
-                  params: L11Params = L11Params()) -> Dict[str, Any]:
+                  params: L11Params = L11Params(),
+                  share_count: Callable[[Mapping[str, Any], Any], Dict[str, Any]] = share_count_one_filing
+                  ) -> Dict[str, Any]:
     """One name's net issuance as it stood at the close of ``day`` (see the
     module docstring). Returns ``{"issuance", "status", ...}``; ``issuance`` is
     NaN unless ``status`` is ``ok`` (or ``outlier``, which keeps the value for
@@ -242,7 +294,7 @@ def issuance_asof(facts: Optional[Mapping[str, Any]], splits: Optional[pd.Series
         return done("fetch_failed")
     if not facts or not (facts.get("facts") if isinstance(facts, Mapping) else None):
         return done("no_facts")
-    new = share_count_one_filing(facts, day.date())
+    new = share_count(facts, day.date())
     if new["classes"] > 1:
         return done("multi_class")
     if new["value"] is None or not new["filed"]:
@@ -252,7 +304,7 @@ def issuance_asof(facts: Optional[Mapping[str, Any]], splits: Optional[pd.Series
     if (day - filed_new).days > params.max_input_age_days:
         return done("stale_shares")
     old_as_of = (filed_new - timedelta(days=params.old_min_gap_days)).date()
-    old = share_count_one_filing(facts, old_as_of)
+    old = share_count(facts, old_as_of)
     if old["classes"] > 1:
         return done("multi_class")
     if old["value"] is None or not old["filed"]:
@@ -294,14 +346,19 @@ def issuance_asof(facts: Optional[Mapping[str, Any]], splits: Optional[pd.Series
 
 def issuance_inputs_asof(facts: Mapping[str, Optional[Mapping[str, Any]]], splits: pd.DataFrame,
                          symbols: Iterable[str], day: pd.Timestamp,
-                         params: L11Params = L11Params()) -> pd.DataFrame:
-    """Issuance and status for each symbol on ``day``, indexed by symbol."""
+                         params: L11Params = L11Params(), memo: Optional[ShareCountMemo] = None) -> pd.DataFrame:
+    """Issuance and status for each symbol on ``day``, indexed by symbol.
+    ``memo`` (one per coverage pass) reuses share counts across quarters."""
     rows: Dict[str, Dict[str, Any]] = {}
     for sym in symbols:
         sym = str(sym)
         sp = splits[sym] if sym in splits.columns else None
         try:
-            r = issuance_asof(facts.get(sym), sp, day, params)
+            if memo is None:
+                r = issuance_asof(facts.get(sym), sp, day, params)
+            else:
+                r = issuance_asof(facts.get(sym), sp, day, params,
+                                  share_count=lambda f, a, _s=sym: memo.get(_s, f, a))
         except Exception as exc:  # noqa: BLE001 -- one bad filer never stops the pass
             r = {"issuance": float("nan"), "status": "error", "mixed_namespace": False, "gap_days": None}
             r["error"] = str(exc)
@@ -344,11 +401,12 @@ def l11_coverage(raw_close: pd.DataFrame, adj_close: pd.DataFrame,
     raw = raw_close.reindex(cal)
     splits = lab_quality.split_index(raw, adj_close, params.split_threshold)
     rows: List[Dict[str, Any]] = []
+    memo = ShareCountMemo()
     for s in sorted(pd.Timestamp(d) for d in universe):
         members = [str(m) for m in universe[s]]
         if not members:
             continue
-        inputs = issuance_inputs_asof(facts, splits, members, s, params)
+        inputs = issuance_inputs_asof(facts, splits, members, s, params, memo=memo)
         groups = peer_groups_fn({m: sector_of.get(m) for m in members})
         group_of = {m: g for g, ms in groups.items() for m in ms}
         row: Dict[str, Any] = {"signal_day": s.strftime("%Y-%m-%d"), "members": len(members)}

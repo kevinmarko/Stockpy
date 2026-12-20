@@ -750,6 +750,7 @@ def compute_naive_gate(
     candidates: Iterable[str],
     min_improvement: float,
     min_obs: int,
+    equal_weight_shrink: float = 0.0,
 ) -> Dict[str, object]:
     """Pure function: the forecasting rebuild F3 naive gate for one
     (symbol, horizon).
@@ -778,6 +779,16 @@ def compute_naive_gate(
     (graduated degrade). When nothing is left, ``fallback_to_naive`` is True
     and ``weights`` is empty: the caller publishes naive (the price at
     forecast time), never a blend of models that failed the gate.
+
+    ``equal_weight_shrink`` (``lam``) shrinks those inverse-error weights
+    toward equal weights (the forecast combination puzzle: estimated
+    weights are noisy, equal weights are hard to beat). It is applied AFTER
+    the final admitted-and-produced set of ``k`` survivors is known:
+    ``w_i = lam / k + (1 - lam) * inv_i / sum(inv)``. Non-finite ``lam``
+    counts as 0.0 (checked before the clamp, because a NaN passes a
+    ``min``/``max`` clamp), and ``lam`` is clamped to [0, 1]. ``0.0`` (the
+    default here) is bit-identical to the unshrunk weights; ``k == 1`` is
+    unchanged for any ``lam``.
 
     Returns ``{"weights": {model: w}, "admitted": [...sorted],
     "rejected": {model: reason}, "fallback_to_naive": bool}``. ``admitted``
@@ -818,6 +829,16 @@ def compute_naive_gate(
 
     total = sum(inv.values())
     weights = {name: v / total for name, v in inv.items()} if total > 0 else {}
+    try:
+        lam = float(equal_weight_shrink)
+    except (TypeError, ValueError):
+        lam = 0.0
+    if not math.isfinite(lam):
+        lam = 0.0
+    lam = min(1.0, max(0.0, lam))
+    if lam > 0.0 and len(weights) > 1:
+        k = len(weights)
+        weights = {name: lam / k + (1.0 - lam) * w for name, w in weights.items()}
     return {
         "weights": weights,
         "admitted": sorted(weights),
