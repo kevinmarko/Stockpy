@@ -84,9 +84,13 @@ class _FakeEngineBlowsUp:
     def generate_forecast(self, *a, **k):
         raise RuntimeError("simulated ForecastingEngine failure")
 
-    def run_monte_carlo(self, price, mu, sigma, days_forward):
+    def run_monte_carlo(self, price, mu, sigma, days_forward, return_median=False):
+        # (mean, p5, p95[, median]) like the real engine. The mean sits 5%
+        # above the median so a test can tell which one was published: since
+        # the 2026-12 forecast review the fallback publishes the MEDIAN.
         scale = days_forward / 100.0
-        return price, price * (1.0 - scale), price * (1.0 + scale)
+        out = (price * 1.05, price * (1.0 - scale), price * (1.0 + scale))
+        return out + (price,) if return_median else out
 
 
 class _FakeEngineBlowsUpInvalidBands:
@@ -96,14 +100,16 @@ class _FakeEngineBlowsUpInvalidBands:
     def generate_forecast(self, *a, **k):
         raise RuntimeError("simulated ForecastingEngine failure")
 
-    def run_monte_carlo(self, price, mu, sigma, days_forward):
+    def run_monte_carlo(self, price, mu, sigma, days_forward, return_median=False):
         if days_forward == 10:
-            return price, 0.0, -5.0
-        if days_forward == 30:
-            return price, float("nan"), float("inf")
-        if days_forward == 60:
-            return price, price * 0.8, 0.0
-        return price, -1.0, price * 1.2
+            out = (price, 0.0, -5.0)
+        elif days_forward == 30:
+            out = (price, float("nan"), float("inf"))
+        elif days_forward == 60:
+            out = (price, price * 0.8, 0.0)
+        else:
+            out = (price, -1.0, price * 1.2)
+        return out + (price,) if return_median else out
 
 
 class TestForecastingStepFallbackDisclosureHappyPath:
@@ -151,8 +157,12 @@ class TestForecastingStepExceptionPathDisclosure:
         for col in _FALLBACK_COLS:
             assert row[col] == True, f"{col} must be True after a ForecastingEngine exception"
         # The coarse Monte-Carlo recovery still produces real (non-NaN,
-        # non-zero) prices -- only the disclosure flag changes here.
-        assert row["Forecast_30"] == pytest.approx(300.0)
+        # non-zero) prices -- only the disclosure flag changes here. It
+        # publishes the simulated MEDIAN (300.0), never the mean (315.0),
+        # for every horizon and for MC_Target (2026-12 forecast review).
+        for h in (10, 30, 60, 90):
+            assert row[f"Forecast_{h}"] == pytest.approx(300.0)
+        assert row["MC_Target"] == pytest.approx(300.0)
         for h in (10, 30, 60, 90):
             scale = h / 100.0
             assert row[f"Forecast_{h}_Lower"] == pytest.approx(300.0 * (1.0 - scale))

@@ -103,7 +103,7 @@
       "conviction": 0.7,
       "suggested_position_pct": 0.0048,
       "strategy": "multi-signal composite [RISK ON]",
-      "rationale": "MSFT: Accumulate a new position. The multi-signal composite score is 58/100 (moderately bullish; regime: RISK ON); the 30-day blended forecast implies 0.0% upside (target $321.53 vs current $321.53); existing position shows a 7.0% unrealised gain on a dividend-adjusted cost basis ($40 cumulative dividends received). (Raw strategy signal: BUY.)",
+      "rationale": "MSFT: Accumulate a new position. The multi-signal composite score is 68/100 (moderately bullish; regime: RISK ON); the 30-day blended forecast implies 0.0% upside (target $321.53 vs current $321.53); existing position shows a 7.0% unrealised gain on a dividend-adjusted cost basis ($40 cumulative dividends received). (Raw strategy signal: BUY.)",
       "suggested_exit_pct": 0.0,
       "context": {
         "decision_price": 321.5272,
@@ -118,7 +118,7 @@
           "dividend_quality": 0.0,
           "macd_momentum": -15.0,
           "aroon_trend": 15.0,
-          "forecast_alignment": -10.0,
+          "forecast_alignment": 0.0,
           "relative_strength": 10.0,
           "rsi_extremes": 0.0,
           "sortino_drawdown": 0.0,

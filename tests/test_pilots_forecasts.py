@@ -29,6 +29,7 @@ from forecasting.forecast_tracker import (
     MODEL_GATED_BLEND,
     MODEL_HOLT_WINTERS,
     MODEL_MONTE_CARLO,
+    MODEL_MONTE_CARLO_MEDIAN,
     MODEL_NAIVE,
     ForecastTracker,
 )
@@ -298,7 +299,10 @@ class TestForecastSummary:
         _seed(t._db_path, "AAPL", 10, days, {
             MODEL_ARIMA: 0.02 * 0.99,         # admitted
             MODEL_HOLT_WINTERS: 0.02 * 0.997,  # not by enough
-            MODEL_MONTE_CARLO: 0.03,           # worse
+            MODEL_MONTE_CARLO_MEDIAN: 0.03,    # worse (the blend-eligible MC model)
+            # The MC mean: measurement-only since 2026-12, still carrying the
+            # band that mc_coverage reads.
+            MODEL_MONTE_CARLO: 0.001,
         }, bands=True)
         _seed_gate_row(t._db_path, "AAPL", 10, "2026-05-29", 0, "arima")
         out = forecasts.forecast_summary("AAPL", tracker=t, as_of=AS_OF)
@@ -311,7 +315,11 @@ class TestForecastSummary:
         ev = cell["gate"]["evaluation"]
         assert ev["admitted"] == [MODEL_ARIMA]
         assert ev["rejected"][MODEL_HOLT_WINTERS] == GATE_REASON_NOT_BETTER
-        assert ev["rejected"][MODEL_MONTE_CARLO] == GATE_REASON_NOT_BETTER
+        assert ev["rejected"][MODEL_MONTE_CARLO_MEDIAN] == GATE_REASON_NOT_BETTER
+        # monte_carlo is never a gate candidate (even far better than naive)
+        # but is still shown in the skill table.
+        assert MODEL_MONTE_CARLO not in ev["rejected"] and MODEL_MONTE_CARLO not in ev["admitted"]
+        assert skill[MODEL_MONTE_CARLO]["n"] == 60
         assert ev["fallback_to_naive"] is False
         assert cell["gate"]["last_decision"] == {
             "forecast_day": "2026-05-29", "forecast_ts": "2026-05-29T15:00:00+00:00",

@@ -2043,10 +2043,21 @@ class ForecastingStep(PipelineStep):
                 # fallback row's MC_Target/_Lower/_Upper horizon matches what a
                 # healthy cycle would have reported for this symbol.
                 target_days = _fallback_target_days(fe, row)
-                mc_30, mc_30_low, mc_30_high = fe.run_monte_carlo(price, mu, sigma, 30)
-                mc_10, mc_10_low, mc_10_high = fe.run_monte_carlo(price, mu, sigma, 10)
-                mc_60, mc_60_low, mc_60_high = fe.run_monte_carlo(price, mu, sigma, 60)
-                mc_90, mc_90_low, mc_90_high = fe.run_monte_carlo(price, mu, sigma, 90)
+                # The published Monte Carlo point is the GBM MEDIAN (the 4th
+                # value of return_median=True), as in generate_forecast since
+                # the 2026-12 forecast review: the mean adds a variance-only
+                # upward bias exp(sigma^2 h / 2). The p5/p95 band is kept.
+                # A result without a median (e.g. a stub) gives NaN, never
+                # the mean in its place (CONSTRAINT #4).
+                def _mc_median_band(days: int):
+                    _r = fe.run_monte_carlo(price, mu, sigma, days, return_median=True)
+                    _med = _r[3] if len(_r) > 3 else float('nan')
+                    return _med, _r[1], _r[2]
+
+                mc_30, mc_30_low, mc_30_high = _mc_median_band(30)
+                mc_10, mc_10_low, mc_10_high = _mc_median_band(10)
+                mc_60, mc_60_low, mc_60_high = _mc_median_band(60)
+                mc_90, mc_90_low, mc_90_high = _mc_median_band(90)
                 _by_h = {
                     10: (mc_10, mc_10_low, mc_10_high),
                     30: (mc_30, mc_30_low, mc_30_high),
@@ -2055,7 +2066,7 @@ class ForecastingStep(PipelineStep):
                 }
                 mc_target, mc_low, mc_high = (
                     _by_h[target_days] if target_days in _by_h
-                    else fe.run_monte_carlo(price, mu, sigma, target_days)
+                    else _mc_median_band(target_days)
                 )
                 if ctx.progress is not None:
                     ctx.progress.advance_symbol(f"Forecasting: {ticker} (fallback)")

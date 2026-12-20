@@ -12,6 +12,19 @@ is just today's price, or the whole engine failed and the row carries a
 coarse Monte Carlo recovery. Neither is evidence of price erosion. The
 feature is optional: a caller that does not supply it gets the missing-value
 rule only.
+
+Neutral band (2026-12 forecast review): a forecast within
+``NEUTRAL_BAND_PCT`` (1.0%) of the current price, either side, scores 0 as a
+MEASURED "no directional view", not -10 (or +5). Since that review the
+published Monte Carlo point forecast is the simulated GBM median; with the
+daily drift shrunk to 0 (most symbols) that median is the current price plus
+the sampling noise of a 4000-path median (about 0.02 * sigma * sqrt(h) in log
+terms, and with the fixed seed it is slightly NEGATIVE at every horizon), so
+an exact "forecast <= price means erosion" rule would read every zero-drift
+name as bearish. 1.0% sits above that noise for annual vol up to about 145%
+at h=30 and below the 1.5% "strong" threshold, which the backtest replay
+scores (it only counts ``|expected gain| >= 1.5%``), so validation is
+unchanged.
 """
 
 import math
@@ -40,6 +53,13 @@ NO_USABLE_FORECAST_EXPLANATION = "0pts: No usable forecast (missing or fallback)
 # No usable current price (missing, or not > 0) to compare the forecast to:
 # the 0.0 is an exclusion, not a measured alignment (read by is_missing_input).
 NO_USABLE_PRICE_EXPLANATION = "0pts: Forecast not compared (current price not reported)"
+# |forecast / price - 1| below this many percent is a measured "flat"
+# forecast: 0 points, not -10 / +5 (see the module docstring). A fixed rule
+# tied to the Monte Carlo median's sampling noise, not a tunable.
+NEUTRAL_BAND_PCT = 1.0
+FLAT_FORECAST_EXPLANATION = (
+    f"0pts: Forecast within +/-{NEUTRAL_BAND_PCT:.1f}% of price (no directional view); neutral"
+)
 
 
 class ForecastAlignmentSignal(SignalModule):
@@ -74,6 +94,11 @@ class ForecastAlignmentSignal(SignalModule):
             & (forecast_price > 0) & ~is_fallback
         )
 
+        # Neutral band: a measured flat forecast (see NEUTRAL_BAND_PCT).
+        gain_all = ((forecast_price - current_price) / current_price.where(current_price > 0)) * 100
+        flat = valid & (gain_all.abs() < NEUTRAL_BAND_PCT)
+        valid = valid & ~flat
+
         up = valid & (forecast_price > current_price)
         expected_gain = ((forecast_price[up] - current_price[up]) / current_price[up]) * 100
 
@@ -94,8 +119,9 @@ class ForecastAlignmentSignal(SignalModule):
         exps[down] = "-10pts: Forecast suggests structural price erosion"
 
         price_ok = current_price.notna() & (current_price > 0)
-        neutral = ~valid & price_ok
+        neutral = ~valid & ~flat & price_ok
         exps[neutral] = NO_USABLE_FORECAST_EXPLANATION
+        exps[flat] = FLAT_FORECAST_EXPLANATION
         exps[~price_ok] = NO_USABLE_PRICE_EXPLANATION
 
         score /= 10.0
@@ -119,6 +145,9 @@ class ForecastAlignmentSignal(SignalModule):
         elif pd.isna(forecast_price) or forecast_price <= 0 or is_fallback:
             # F2: missing or fallback forecast -> neutral, not bearish.
             exps.append(NO_USABLE_FORECAST_EXPLANATION)
+        elif abs((forecast_price - current_price) / current_price) * 100 < NEUTRAL_BAND_PCT:
+            # Measured flat forecast (no directional view): 0, not -10/+5.
+            exps.append(FLAT_FORECAST_EXPLANATION)
         elif forecast_price > current_price:
             expected_gain = ((forecast_price - current_price) / current_price) * 100
             if expected_gain >= 1.5:

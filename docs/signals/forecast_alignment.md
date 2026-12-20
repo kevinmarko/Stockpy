@@ -43,13 +43,33 @@ combination). When models disagree, the signal is near-neutral.
 ```python
 IF forecast is missing (NaN / <= 0) OR forecast_is_fallback:
     0 pts (neutral)                      # forecasting rebuild F2, 2026-09
+ELIF |forecast_price / current_price - 1| < 1.0%:
+    0 pts (flat forecast, no directional view)   # 2026-12 forecast review
 ELIF forecast_price > current_price:
     expected_gain = (forecast_price - current_price) / current_price * 100
     IF expected_gain >= 1.5%: +10 pts (strong projection)
-    ELIF expected_gain > 0%:  +5 pts  (moderate projection)
+    ELSE:                     +5 pts  (moderate projection, 1.0-1.5%)
 ELSE:
     -10 pts (forecast suggests structural price erosion)
 ```
+
+**Neutral band (2026-12 forecast review).** A forecast within `NEUTRAL_BAND_PCT` (1.0%,
+a fixed constant in `signals/forecast_alignment.py`) of the current price, either side,
+scores 0 with the explanation "0pts: Forecast within +/-1.0% of price (no directional
+view); neutral". It is a measured score, not a missing-input placeholder
+(`is_missing_input` is False), so it does reach the IC panel and the module sleeve.
+Why: since the same review the published Monte Carlo point forecast is the simulated GBM
+**median** (`docs/architecture/signal-engines.md`, forecasting_engine entry). With the
+daily drift shrunk to 0 (most symbols) that median is the current price plus the
+sampling noise of a 4000-path median, about `0.02 * sigma * sqrt(h)` in log terms; with
+the fixed seed (`FORECAST_MC_RANDOM_SEED=42`) the noise is slightly negative at every
+horizon, so the old `forecast <= price -> -10` rule would have read every zero-drift,
+Monte-Carlo-only name as "structural price erosion". (Before the review the published
+point was the lognormal mean, biased up by `exp(sigma^2 h / 2)`, which read the same
+names as +5/+10.) 1.0% sits above the noise for annual vol up to about 145% at h=30 and
+below the 1.5% "strong" threshold. The backtest replay only scores `|expected gain| >=
+1.5%`, so the recorded validation is unchanged. Side effect: a real blend between 0% and
++1% now scores 0 instead of +5, and one between -1% and 0% scores 0 instead of -10.
 
 **Missing or fallback forecast = neutral (forecasting rebuild F2, 2026-09).** This is
 an intentional score change, decided by the operator on 2026-09-27. Before F2 a missing
@@ -112,7 +132,8 @@ this module are more likely to be correct.
 | No price history | Since 2026-11-18 the engine's Monte Carlo drift/vol are NaN (they were an invented μ=0.0002, σ=0.015, which published Forecast_30 = 100.77 for a $100 stock as a genuine forecast, scoring +5). Monte Carlo then returns NaN, is excluded, and the horizon is the disclosed fallback (`Forecast_30_Is_Fallback=True`) → 0 pts. The same holds when Monte Carlo raises internally (it used to return the start price ×3). |
 | Engine fallback (`Forecast_30_Is_Fallback=True`: every model failed or was dropped by the F2 guards, so the "forecast" is today's price) | 0 pts (neutral) since F2. Before F2, `forecast_price == current_price` scored −10. |
 | One model blows up (e.g. ARIMA on a sub-$1 symbol) | Since F2 the engine drops any model whose implied log-return exceeds 4·σ_GARCH·√h, or whose starting price is > 5% off the last close, before the blend; the others renormalize. See `docs/architecture/signal-engines.md` (forecasting_engine entry). |
-| `forecast_price` slightly above current price (0–1.5% upside) | +5 pts, not +10. The 1.5% threshold filters out noise in the ensemble blend. |
+| `forecast_price` within ±1% of current price | 0 pts since the 2026-12 neutral band (a measured flat forecast; see Signal Logic). Before it: +5 above the price, −10 at or below it. |
+| `forecast_price` slightly above current price (1–1.5% upside) | +5 pts, not +10. The 1.5% threshold filters out noise in the ensemble blend. |
 | Systematic drift bias in a model | A model that learned "prices always go up" from a bull-market window would consistently predict positive drift (the archived CNN-LSTM did). The `ForecastTracker` RMSE and the naive gate penalise this over time. |
 | Current price not reported (2026-11-25) | No usable price (NaN or 0; the vectorized path also excludes a negative one, as before) → 0 pts, now disclosed as `NO_USABLE_PRICE_EXPLANATION` ("0pts: Forecast not compared (current price not reported)") on both scoring paths. An absent `current_price`/`forecast_price` column now defaults to NaN in `compute_vectorized` (was a fabricated 0.0; score-identical, the row is excluded either way). `is_missing_input` reads it (and `NO_USABLE_FORECAST_EXPLANATION`) so the 0.0 never enters the IC panel or the module sleeves ([`ic_panel_placeholder_scores_2026_11.md`](../known_issues/ic_panel_placeholder_scores_2026_11.md)). |
 

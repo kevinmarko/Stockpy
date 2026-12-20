@@ -48,7 +48,10 @@ Database table: ``forecast_errors``
 |                |            | cnn_lstm, prophet, naive (a zero-cost            |
 |                |            | flat/random-walk baseline, never blend-eligible), |
 |                |            | blend (the PUBLISHED Forecast_{h}, F1; never      |
-|                |            | blend-eligible).                                  |
+|                |            | blend-eligible), monte_carlo_median (the GBM      |
+|                |            | median: the Monte Carlo blend input since the     |
+|                |            | 2026-12 review; monte_carlo, the mean, is         |
+|                |            | measurement-only since then).                     |
 | horizon_days   | INTEGER    | Forecast horizon (e.g. 10, 30, 60, 90).          |
 | forecast_ts    | TEXT       | UTC ISO-8601 when the forecast was made.         |
 | forecast_price | REAL       | Predicted terminal price.                        |
@@ -154,12 +157,17 @@ MODEL_BLEND = "blend"
 # carries ``gate_fallback`` / ``gate_admitted``. Measurement only: never
 # blend-eligible and never in the skill-weight arithmetic.
 MODEL_GATED_BLEND = "gated_blend"
-# The MEDIAN of the same Monte Carlo simulation whose MEAN is published as
-# ``monte_carlo`` (2026-11, forecast-ledger honesty). Measurement only: the
-# lognormal mean sits above the median by exp(sigma^2 T / 2), so on |log
-# error| the median is the natural point forecast and the ledger can now say
-# which of the two scores better. Never blend-eligible, never in the
-# skill-weight arithmetic, never published.
+# The MEDIAN of the Monte Carlo (GBM) simulation. Recorded since 2026-11;
+# since the 2026-12 forecast review it is the PUBLISHED Monte Carlo point
+# forecast and the blend-eligible Monte Carlo model. With the daily log drift
+# shrunk to 0 for most symbols, the lognormal MEAN sits above the median by
+# exp(sigma^2 T / 2) -- a pure variance-driven upward bias (+4.5% at h=90 for
+# a 50%-vol name) -- and the ledger's skill metric, median |ln(forecast /
+# actual)|, is minimised by the predictive median. ``monte_carlo`` (the
+# MEAN, below) keeps being recorded, with its p5/p95 band, but is
+# measurement-only from that change on. The names were NOT reused: years of
+# old mean rows sit under ``monte_carlo`` and the naive gate reads rows per
+# model_name, so mean and median rows must never share a name.
 MODEL_MONTE_CARLO_MEDIAN = "monte_carlo_median"
 ALL_MODEL_NAMES = (
     MODEL_ARIMA, MODEL_MONTE_CARLO, MODEL_HOLT_WINTERS, MODEL_CNN_LSTM,
@@ -182,8 +190,12 @@ RETIRED_MODEL_NAMES = frozenset({MODEL_CNN_LSTM})
 # published forecast from the equal-weight cold start to the static sector
 # blend. (Zero (symbol, horizon) pairs were in that state on the live ledger
 # on 2026-09-27, so closing it changed no published value.)
+# ``monte_carlo`` (the GBM MEAN) has been here since the 2026-12 forecast
+# review: it is still recorded (with the band every coverage/calibration
+# reader uses) but its point value is measurement-only; ``monte_carlo_median``
+# is the Monte Carlo blend input instead.
 NON_BLEND_MODEL_NAMES = frozenset({
-    MODEL_NAIVE, MODEL_BLEND, MODEL_GATED_BLEND, MODEL_MONTE_CARLO_MEDIAN,
+    MODEL_NAIVE, MODEL_BLEND, MODEL_GATED_BLEND, MODEL_MONTE_CARLO,
 })
 
 # The subset dropped from the skill-weight ARITHMETIC altogether. ``naive``
@@ -195,8 +207,12 @@ NON_BLEND_MODEL_NAMES = frozenset({
 # result unchanged. (The never-run BERT-LLA ablation names that used to sit
 # here and in NON_BLEND_MODEL_NAMES were removed with BERT-LLA itself in
 # forecasting rebuild F4 part 1; the ledger never held a row for them.)
+# ``monte_carlo`` (the mean, measurement-only since the 2026-12 forecast
+# review) is excluded too, so its rows never scale the skill weights of the
+# models that are blended; ``monte_carlo_median`` took its place in the
+# arithmetic.
 _SKILL_ARITHMETIC_EXCLUDED = frozenset({
-    MODEL_BLEND, MODEL_GATED_BLEND, MODEL_MONTE_CARLO_MEDIAN,
+    MODEL_BLEND, MODEL_GATED_BLEND, MODEL_MONTE_CARLO,
 })
 
 # --- Minimum scorable price (2026-11, forecast-ledger honesty) ---------------
@@ -404,8 +420,9 @@ def compute_skill_weights_from_stats(
        from the returned dict (not weight 0.0) -- one cold model no longer
        drags N-1 warm models back to uniform.
 
-    Measurement-only names (forecasting rebuild F1/F3): ``blend`` and
-    ``gated_blend`` are dropped from ``model_stats`` entirely, and no
+    Measurement-only names (forecasting rebuild F1/F3, and the Monte Carlo
+    mean since the 2026-12 review): ``blend``, ``gated_blend`` and
+    ``monte_carlo`` are dropped from ``model_stats`` entirely, and no
     NON_BLEND_MODEL_NAMES entry (``naive`` included) can end the cold start
     on its own -- case 1 applies unless at least one blend-eligible model is
     mature. ``naive`` otherwise stays in the arithmetic exactly as before F1

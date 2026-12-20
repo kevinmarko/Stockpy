@@ -43,7 +43,7 @@ from forecasting.forecast_tracker import (
     MODEL_CNN_LSTM,
     MODEL_GATED_BLEND,
     MODEL_HOLT_WINTERS,
-    MODEL_MONTE_CARLO,
+    MODEL_MONTE_CARLO_MEDIAN,
     MODEL_NAIVE,
     NON_BLEND_MODEL_NAMES,
     ForecastTracker,
@@ -187,26 +187,26 @@ class TestComputeNaiveGate:
 
     def test_nothing_admitted_falls_back_to_naive(self):
         stats = {MODEL_ARIMA: _stats(100, 0.2, 0.1), MODEL_HOLT_WINTERS: _stats(10, 0.01, 0.1)}
-        d = compute_naive_gate(stats, [MODEL_ARIMA, MODEL_HOLT_WINTERS, MODEL_MONTE_CARLO], 0.005, 60)
+        d = compute_naive_gate(stats, [MODEL_ARIMA, MODEL_HOLT_WINTERS, MODEL_MONTE_CARLO_MEDIAN], 0.005, 60)
         assert d["fallback_to_naive"] is True
         assert d["weights"] == {} and d["admitted"] == []
         assert d["rejected"] == {
             MODEL_ARIMA: GATE_REASON_NOT_BETTER,
             MODEL_HOLT_WINTERS: GATE_REASON_TOO_FEW,
-            MODEL_MONTE_CARLO: GATE_REASON_NO_STATS,
+            MODEL_MONTE_CARLO_MEDIAN: GATE_REASON_NO_STATS,
         }
 
     def test_empty_stats_fall_back(self):
-        d = compute_naive_gate({}, [MODEL_ARIMA, MODEL_MONTE_CARLO], 0.005, 60)
+        d = compute_naive_gate({}, [MODEL_ARIMA, MODEL_MONTE_CARLO_MEDIAN], 0.005, 60)
         assert d["fallback_to_naive"] is True and d["weights"] == {}
 
     def test_inverse_error_weights(self):
         stats = {
             MODEL_ARIMA: _stats(80, 0.05, 0.10),
             MODEL_HOLT_WINTERS: _stats(80, 0.075, 0.10),
-            MODEL_MONTE_CARLO: _stats(80, 0.15, 0.10),  # worse than naive: out
+            MODEL_MONTE_CARLO_MEDIAN: _stats(80, 0.15, 0.10),  # worse than naive: out
         }
-        d = compute_naive_gate(stats, [MODEL_ARIMA, MODEL_HOLT_WINTERS, MODEL_MONTE_CARLO], 0.005, 60)
+        d = compute_naive_gate(stats, [MODEL_ARIMA, MODEL_HOLT_WINTERS, MODEL_MONTE_CARLO_MEDIAN], 0.005, 60)
         inv_a, inv_h = 1 / 0.05, 1 / 0.075
         assert d["weights"][MODEL_ARIMA] == pytest.approx(inv_a / (inv_a + inv_h))
         assert d["weights"][MODEL_HOLT_WINTERS] == pytest.approx(inv_h / (inv_a + inv_h))
@@ -290,7 +290,7 @@ class TestGateOnSyntheticLedger:
         _seed_ledger(t._db_path, "AAPL", 10, days, {
             MODEL_ARIMA: 0.02 * 0.99,          # 1% better  -> admitted
             MODEL_HOLT_WINTERS: 0.02 * 0.997,  # 0.3% better -> not admitted
-            MODEL_MONTE_CARLO: 0.03,           # worse       -> not admitted
+            MODEL_MONTE_CARLO_MEDIAN: 0.03,           # worse       -> not admitted
         })
         stats = t.naive_gate_stats("AAPL", [10], window_days=365, as_of=AS_OF)
         assert stats["reason"] is None
@@ -299,10 +299,10 @@ class TestGateOnSyntheticLedger:
         assert by[MODEL_ARIMA]["n_eff"] == 60
         assert by[MODEL_ARIMA]["naive_median_abs_log_error"] == pytest.approx(0.02)
         assert by[MODEL_ARIMA]["median_abs_log_error"] == pytest.approx(0.0198)
-        d = compute_naive_gate(by, [MODEL_ARIMA, MODEL_HOLT_WINTERS, MODEL_MONTE_CARLO], 0.005, 60)
+        d = compute_naive_gate(by, [MODEL_ARIMA, MODEL_HOLT_WINTERS, MODEL_MONTE_CARLO_MEDIAN], 0.005, 60)
         assert d["admitted"] == [MODEL_ARIMA]
         assert d["rejected"][MODEL_HOLT_WINTERS] == GATE_REASON_NOT_BETTER
-        assert d["rejected"][MODEL_MONTE_CARLO] == GATE_REASON_NOT_BETTER
+        assert d["rejected"][MODEL_MONTE_CARLO_MEDIAN] == GATE_REASON_NOT_BETTER
 
     def test_n_59_scored_days_is_not_enough(self, tmp_path):
         t = _tracker(tmp_path)
@@ -486,7 +486,7 @@ def _seed_admits_arima_at_h10(db: str, symbol: str = "AAPL") -> None:
     model/horizon has no scored history."""
     today = pd.Timestamp(_today_et())
     days = pd.bdate_range(end=today - pd.offsets.BDay(15), periods=64, freq=pd.offsets.BDay(10))
-    _seed_ledger(db, symbol, 10, days, {MODEL_ARIMA: 0.005, MODEL_MONTE_CARLO: 0.04})
+    _seed_ledger(db, symbol, 10, days, {MODEL_ARIMA: 0.005, MODEL_MONTE_CARLO_MEDIAN: 0.04})
 
 
 def _results_equal(a: dict, b: dict) -> bool:
@@ -690,12 +690,19 @@ class TestFlagOn:
         from signals.forecast_alignment import ForecastAlignmentSignal
         sig = ForecastAlignmentSignal()
         # A gated-naive Forecast_30 equals the price; flagged as a fallback it
-        # is neutral (0), where unflagged it would read as bearish (-10).
+        # is neutral (0) and a missing-input placeholder. Unflagged it is
+        # neutral too since the 2026-12 +/-1% band (a measured flat forecast,
+        # not a placeholder); before that band it read as bearish (-10).
         flagged = sig.compute(pd.Series({"current_price": 50.0, "forecast_price": 50.0,
                                          "forecast_is_fallback": True}), context=None)
         unflagged = sig.compute(pd.Series({"current_price": 50.0, "forecast_price": 50.0}), context=None)
         assert flagged.score == 0.0
-        assert unflagged.score == -1.0
+        assert sig.is_missing_input("X", flagged)
+        assert unflagged.score == 0.0
+        assert not sig.is_missing_input("X", unflagged)
+        # A real forecast below the band still reads bearish.
+        below = sig.compute(pd.Series({"current_price": 50.0, "forecast_price": 49.0}), context=None)
+        assert below.score == -1.0
 
     def test_flag_on_without_tracker_changes_nothing(self, monkeypatch):
         history = _price_series(seed=2)
@@ -889,14 +896,14 @@ class TestRenormalizedBlendWeights:
 
     @pytest.mark.parametrize("weights", [
         {},  # static path
-        {"arima": 0.25, "monte_carlo": 0.25, "holt_winters": 0.25, "cnn_lstm": 0.25},
-        {"arima": 0.1, "monte_carlo": 0.2, "holt_winters": 0.3, "cnn_lstm": 0.4},
-        {"arima": 0.2, "monte_carlo": 0.2, "holt_winters": 0.2, "cnn_lstm": 0.2, "naive": 0.2},
+        {"arima": 0.25, "monte_carlo_median": 0.25, "holt_winters": 0.25, "cnn_lstm": 0.25},
+        {"arima": 0.1, "monte_carlo_median": 0.2, "holt_winters": 0.3, "cnn_lstm": 0.4},
+        {"arima": 0.2, "monte_carlo_median": 0.2, "holt_winters": 0.2, "cnn_lstm": 0.2, "naive": 0.2},
     ])
     @pytest.mark.parametrize("models", [
-        ("arima", "monte_carlo", "holt_winters"),
-        ("arima", "monte_carlo"),
-        ("monte_carlo", "holt_winters"),
+        ("arima", "monte_carlo_median", "holt_winters"),
+        ("arima", "monte_carlo_median"),
+        ("monte_carlo_median", "holt_winters"),
         ("holt_winters",),
     ])
     def test_blend_of_equal_prices_is_that_price(self, weights, models):
@@ -908,39 +915,39 @@ class TestRenormalizedBlendWeights:
         assert "cnn_lstm" not in comp
 
     def test_skill_weights_renormalize_over_survivors_without_cnn(self):
-        weights = {"arima": 0.1, "monte_carlo": 0.2, "holt_winters": 0.3, "cnn_lstm": 0.4}
-        inputs = {"arima": 10.0, "monte_carlo": 20.0, "holt_winters": 30.0}
+        weights = {"arima": 0.1, "monte_carlo_median": 0.2, "holt_winters": 0.3, "cnn_lstm": 0.4}
+        inputs = {"arima": 10.0, "monte_carlo_median": 20.0, "holt_winters": 30.0}
         price, comp = ForecastingEngine._blend_with_skill_detail(inputs, weights, "MC", 99.0)
         assert price == pytest.approx((10.0 * 0.1 + 20.0 * 0.2 + 30.0 * 0.3) / 0.6)
-        assert comp == ("arima", "holt_winters", "monte_carlo")
+        assert comp == ("arima", "holt_winters", "monte_carlo_median")
 
     def test_static_without_cnn_is_the_pre_1210_blend(self):
         price, comp = ForecastingEngine._blend_with_skill_detail(
-            {"arima": 10.0, "monte_carlo": 20.0, "holt_winters": 30.0}, {}, "MC", 99.0,
+            {"arima": 10.0, "monte_carlo_median": 20.0, "holt_winters": 30.0}, {}, "MC", 99.0,
         )
         assert price == 10.0 * 0.4 + 20.0 * 0.6
-        assert comp == ("arima", "monte_carlo")
+        assert comp == ("arima", "monte_carlo_median")
 
     def test_composition_reports_static_branches(self):
         f = ForecastingEngine._blend_with_skill_detail
         assert f({"holt_winters": 30.0, "arima": 10.0}, {}, "HW", 99.0)[1] == ("holt_winters",)
         assert f({"holt_winters": 30.0, "arima": 10.0}, {}, "ARIMA", 99.0)[1] == ("arima",)
         # A stray (retired) cnn_lstm price is ignored by the static blend.
-        assert f({"cnn_lstm": 5.0, "arima": 10.0, "monte_carlo": 20.0}, {}, "MC", 99.0)[1] == (
-            "arima", "monte_carlo")
+        assert f({"cnn_lstm": 5.0, "arima": 10.0, "monte_carlo_median": 20.0}, {}, "MC", 99.0)[1] == (
+            "arima", "monte_carlo_median")
         assert f({}, {}, "MC", 99.0) == (99.0, ())
 
     def test_composition_with_prophet_overlay(self, monkeypatch):
         f = ForecastingEngine._blend_with_skill_detail
         monkeypatch.setattr(settings, "FORECAST_PROPHET_WEIGHT", 0.25)
-        assert f({"arima": 10.0, "monte_carlo": 20.0, "prophet": 30.0}, {}, "MC", 99.0)[1] == (
-            "arima", "monte_carlo", "prophet")
+        assert f({"arima": 10.0, "monte_carlo_median": 20.0, "prophet": 30.0}, {}, "MC", 99.0)[1] == (
+            "arima", "monte_carlo_median", "prophet")
         monkeypatch.setattr(settings, "FORECAST_PROPHET_WEIGHT", 0.0)
-        assert f({"arima": 10.0, "monte_carlo": 20.0, "prophet": 30.0}, {}, "MC", 99.0)[1] == (
-            "arima", "monte_carlo")
+        assert f({"arima": 10.0, "monte_carlo_median": 20.0, "prophet": 30.0}, {}, "MC", 99.0)[1] == (
+            "arima", "monte_carlo_median")
 
     def test_wrapper_returns_the_detail_price(self):
-        inputs = {"arima": 10.0, "monte_carlo": 20.0, "cnn_lstm": 7.0}
+        inputs = {"arima": 10.0, "monte_carlo_median": 20.0, "cnn_lstm": 7.0}
         for w in ({}, {"arima": 0.5, "cnn_lstm": 0.5}):
             assert ForecastingEngine._blend_with_skill(inputs, w, "MC", 99.0) == \
                 ForecastingEngine._blend_with_skill_detail(inputs, w, "MC", 99.0)[0]
@@ -954,7 +961,7 @@ class TestBlendCompositionColumn:
         for (model, h), bm in comp.items():
             if model == MODEL_BLEND:
                 # sector Unknown, cold start, CNN excluded -> static ARIMA/MC.
-                assert bm == "arima,monte_carlo"
+                assert bm == "arima,monte_carlo_median"
             else:
                 assert bm is None
 

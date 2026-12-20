@@ -33,6 +33,7 @@ from forecasting.forecast_tracker import (
     ForecastTracker,
     MODEL_ARIMA,
     MODEL_MONTE_CARLO,
+    MODEL_MONTE_CARLO_MEDIAN,
     MODEL_HOLT_WINTERS,
     MODEL_CNN_LSTM,
     MODEL_BLEND,
@@ -88,7 +89,7 @@ def _fill_window(tracker: ForecastTracker, symbol: str, horizon: int, n: int,
         ts = _bdays_ago(horizon + 2 + i * spacing)
         tracker.record_forecasts(symbol, horizon, {
             MODEL_ARIMA: base_price + arima_delta,
-            MODEL_MONTE_CARLO: base_price + mc_delta,
+            MODEL_MONTE_CARLO_MEDIAN: base_price + mc_delta,
         }, ts)
         tracker.update_actuals(symbol, horizon, base_price, datetime.now(timezone.utc))
 
@@ -547,15 +548,15 @@ class TestGetSkillWeights:
         weights = tracker.get_skill_weights("AAPL", 30, window_days=180, min_obs=30)
         # ARIMA (perfect prediction, RMSE→clamped) should outweigh MC (off by 2, RMSE=2)
         assert MODEL_ARIMA in weights
-        assert MODEL_MONTE_CARLO in weights
-        assert weights[MODEL_ARIMA] > weights[MODEL_MONTE_CARLO]
+        assert MODEL_MONTE_CARLO_MEDIAN in weights
+        assert weights[MODEL_ARIMA] > weights[MODEL_MONTE_CARLO_MEDIAN]
 
     def test_warm_path_weights_sum_to_one(self, tmp_path):
         tracker = _make_tracker(tmp_path)
         _fill_window(tracker, "AAPL", 10, n=35, actual=100.0, arima_delta=0.5, mc_delta=2.0,
                      spacing=10)
         weights = tracker.get_skill_weights("AAPL", 10, window_days=180, min_obs=30)
-        assert weights[MODEL_ARIMA] > weights[MODEL_MONTE_CARLO]
+        assert weights[MODEL_ARIMA] > weights[MODEL_MONTE_CARLO_MEDIAN]
         assert abs(sum(weights.values()) - 1.0) < 1e-9
 
     def test_min_rmse_guard_applied(self, tmp_path):
@@ -565,7 +566,7 @@ class TestGetSkillWeights:
         _fill_window(tracker, "AAPL", 10, n=35, actual=100.0, arima_delta=0.0, mc_delta=5.0,
                      spacing=10)
         weights = tracker.get_skill_weights("AAPL", 10, window_days=180, min_obs=30)
-        assert weights[MODEL_ARIMA] > weights[MODEL_MONTE_CARLO]
+        assert weights[MODEL_ARIMA] > weights[MODEL_MONTE_CARLO_MEDIAN]
         # All weights should be valid floats in (0, 1)
         for w in weights.values():
             assert 0.0 < w <= 1.0
@@ -606,7 +607,7 @@ class TestGetSkillWeights:
         tracker = _make_tracker(tmp_path)
         _fill_window(tracker, "AAPL", 30, n=35, actual=100.0, arima_delta=0.0, mc_delta=5.0)
         weights = tracker.get_skill_weights("AAPL", 30, window_days=180, min_obs=30)
-        assert weights == {MODEL_ARIMA: pytest.approx(0.5), MODEL_MONTE_CARLO: pytest.approx(0.5)}
+        assert weights == {MODEL_ARIMA: pytest.approx(0.5), MODEL_MONTE_CARLO_MEDIAN: pytest.approx(0.5)}
         # The same rows spaced one horizon apart are 35 outcomes: warm.
         tracker2 = ForecastTracker(db_path=os.path.join(str(tmp_path), "spaced.db"))
         _fill_window(tracker2, "AAPL", 30, n=35, actual=100.0, arima_delta=0.0, mc_delta=5.0,
@@ -619,12 +620,12 @@ class TestGetSkillWeights:
         t29 = ForecastTracker(db_path=os.path.join(str(tmp_path), "a.db"))
         _fill_window(t29, "AAPL", 10, n=29, actual=100.0, arima_delta=0.0, mc_delta=2.0, spacing=10)
         assert t29.get_skill_weights("AAPL", 10, window_days=60, min_obs=30) == {
-            MODEL_ARIMA: pytest.approx(0.5), MODEL_MONTE_CARLO: pytest.approx(0.5),
+            MODEL_ARIMA: pytest.approx(0.5), MODEL_MONTE_CARLO_MEDIAN: pytest.approx(0.5),
         }
         t30 = ForecastTracker(db_path=os.path.join(str(tmp_path), "b.db"))
         _fill_window(t30, "AAPL", 10, n=30, actual=100.0, arima_delta=0.0, mc_delta=2.0, spacing=10)
         w = t30.get_skill_weights("AAPL", 10, window_days=60, min_obs=30)
-        assert w[MODEL_ARIMA] > w[MODEL_MONTE_CARLO]
+        assert w[MODEL_ARIMA] > w[MODEL_MONTE_CARLO_MEDIAN]
 
     def test_graduated_degrade_mature_model_alone_carries_weight(self, tmp_path):
         """ARIMA has 30 non-overlapping outcomes; Holt-Winters has 40 daily
@@ -673,7 +674,7 @@ class TestGetSkillWeights:
                 ts = (day_ts + pd.Timedelta(hours=k)).isoformat()
                 rows.append(("AAPL", MODEL_ARIMA, 10, ts, 102.0, 100.0, se, ts))
             ts = day_ts.isoformat()
-            rows.append(("AAPL", MODEL_MONTE_CARLO, 10, ts, 103.0, 100.0, 9.0, ts))
+            rows.append(("AAPL", MODEL_MONTE_CARLO_MEDIAN, 10, ts, 103.0, 100.0, 9.0, ts))
         with closing(sqlite3.connect(tracker._db_path)) as conn, conn:
             conn.executemany(
                 "INSERT INTO forecast_errors (symbol, model_name, horizon_days, forecast_ts, "
@@ -686,7 +687,7 @@ class TestGetSkillWeights:
         # per-day MSE: arima 4, mc 9 -> inverse-MSE weights 9/13 and 4/13
         # (the raw-row average, 68, would have made ARIMA the worse model).
         assert weights[MODEL_ARIMA] == pytest.approx(9.0 / 13.0)
-        assert weights[MODEL_MONTE_CARLO] == pytest.approx(4.0 / 13.0)
+        assert weights[MODEL_MONTE_CARLO_MEDIAN] == pytest.approx(4.0 / 13.0)
 
     def test_lookback_is_widened_to_hold_min_obs_outcomes(self, tmp_path):
         """30 non-overlapping h=10 outcomes reach ~300 business days back;
@@ -753,9 +754,9 @@ class TestComputeSkillWeightsFromStats:
     def test_full_cold_start_no_model_mature_equal_weights(self):
         """Nobody has cleared min_obs -> equal weights across every model
         present, unchanged from prior behavior."""
-        stats = {MODEL_ARIMA: (5, 1.0), MODEL_MONTE_CARLO: (3, 4.0)}
+        stats = {MODEL_ARIMA: (5, 1.0), MODEL_MONTE_CARLO_MEDIAN: (3, 4.0)}
         weights = compute_skill_weights_from_stats(stats, min_obs=30)
-        assert weights == {MODEL_ARIMA: pytest.approx(0.5), MODEL_MONTE_CARLO: pytest.approx(0.5)}
+        assert weights == {MODEL_ARIMA: pytest.approx(0.5), MODEL_MONTE_CARLO_MEDIAN: pytest.approx(0.5)}
 
     def test_graduated_degrade_excludes_immature_model(self):
         """One model mature, one not -> the immature model is ABSENT from
@@ -845,7 +846,7 @@ class TestGetErrorByModel:
         tracker = _make_tracker(tmp_path)
         _fill_window(tracker, "AAPL", 30, n=35, actual=100.0, arima_delta=0.0, mc_delta=5.0)
         rows = tracker.get_error_by_model("AAPL", 30, window_days=180)
-        assert [r["model_name"] for r in rows] == [MODEL_ARIMA, MODEL_MONTE_CARLO]
+        assert [r["model_name"] for r in rows] == [MODEL_ARIMA, MODEL_MONTE_CARLO_MEDIAN]  # _fill_window seeds the blend-eligible MC model (2026-12)
         assert rows[0]["rmse"] <= rows[1]["rmse"]
 
     def test_pending_only_rows_excluded(self, tmp_path):
@@ -1122,7 +1123,8 @@ class TestModuleSurface:
         docs/known_issues/forecast_ito_double_correction_and_horizon_units.md),
         plus the published ``blend`` (forecasting rebuild F1), plus the
         shadow ``gated_blend`` (forecasting rebuild F3), plus the
-        measurement-only ``monte_carlo_median`` (2026-11). The three BERT-LLA
+        ``monte_carlo_median`` (2026-11; the blend-eligible MC model since
+        2026-12, when ``monte_carlo`` became measurement-only). The three BERT-LLA
         ablation names were removed with BERT-LLA (F4 part 1)."""
         assert len(ALL_MODEL_NAMES) == 8
         assert "monte_carlo_median" in ALL_MODEL_NAMES
@@ -1964,12 +1966,16 @@ def _days_ago(n):
 
 
 class TestMinScorableOriginPrice:
-    def test_constant_is_one_dollar_and_median_model_is_measurement_only(self):
+    def test_constant_is_one_dollar_and_mc_mean_model_is_measurement_only(self):
+        """Since the 2026-12 forecast review the Monte Carlo MEAN
+        (``monte_carlo``) is the measurement-only row and the median is
+        blend-eligible (2026-11..12 it was the other way round)."""
         assert MIN_SCORABLE_ORIGIN_PRICE == 1.0
-        assert MODEL_MONTE_CARLO_MEDIAN in NON_BLEND_MODEL_NAMES
-        # Never in the skill arithmetic: a mature median row changes nothing.
+        assert MODEL_MONTE_CARLO in NON_BLEND_MODEL_NAMES
+        assert MODEL_MONTE_CARLO_MEDIAN not in NON_BLEND_MODEL_NAMES
+        # Never in the skill arithmetic: a mature mean row changes nothing.
         w = compute_skill_weights_from_stats(
-            {MODEL_ARIMA: (40, 1.0), MODEL_MONTE_CARLO_MEDIAN: (40, 0.0001)}, 30,
+            {MODEL_ARIMA: (40, 1.0), MODEL_MONTE_CARLO: (40, 0.0001)}, 30,
         )
         assert w == {MODEL_ARIMA: 1.0}
 
@@ -2265,7 +2271,7 @@ class TestPublishedValuesUnchangedByUnscorableRule:
         t = _make_tracker(tmp_path)
         for i in range(6):
             ts = _days_ago(40 + 31 * i)
-            t.record_forecasts("PENY", 30, {MODEL_ARIMA: 0.6 + 0.01 * i, MODEL_MONTE_CARLO: 0.45,
+            t.record_forecasts("PENY", 30, {MODEL_ARIMA: 0.6 + 0.01 * i, MODEL_MONTE_CARLO_MEDIAN: 0.45,
                                             MODEL_NAIVE: 0.5}, ts)
         t.update_actuals("PENY", 30, 0.52, datetime.now(timezone.utc))
         return t
@@ -2285,7 +2291,7 @@ class TestPublishedValuesUnchangedByUnscorableRule:
             assert conn.execute(
                 "SELECT COUNT(*) FROM forecast_errors WHERE squared_error IS NOT NULL").fetchone()[0] == 0
         with_rule = t.get_skill_weights("PENY", 30, window_days=400, min_obs=2)
-        assert set(with_rule) == {MODEL_ARIMA, MODEL_MONTE_CARLO, MODEL_NAIVE}
+        assert set(with_rule) == {MODEL_ARIMA, MODEL_MONTE_CARLO_MEDIAN, MODEL_NAIVE}
         assert len(set(with_rule.values())) > 1  # warm path, not equal weights
         self._strip_rule(t._db_path)
         assert t.get_skill_weights("PENY", 30, window_days=400, min_obs=2) == with_rule
@@ -2601,3 +2607,56 @@ class TestBatchCommitFlag:
         th.start()
         th.join()
         assert seen == [None]
+
+
+class TestMonteCarloMedianIsTheBlendEligibleMcModel:
+    """2026-12 forecast review: the published Monte Carlo point forecast is the
+    GBM MEDIAN (``monte_carlo_median``); ``monte_carlo`` (the mean) is still
+    recorded, with its band, but is measurement-only. The two names are never
+    merged: years of mean rows sit under ``monte_carlo``."""
+
+    @staticmethod
+    def _gate_stats(n_eff, med, naive):
+        return {"n": n_eff, "n_eff": n_eff, "median_abs_log_error": med,
+                "naive_median_abs_log_error": naive}
+
+    def test_set_membership(self):
+        from forecasting.forecast_tracker import _SKILL_ARITHMETIC_EXCLUDED, RETIRED_MODEL_NAMES
+        assert MODEL_MONTE_CARLO in NON_BLEND_MODEL_NAMES
+        assert MODEL_MONTE_CARLO in _SKILL_ARITHMETIC_EXCLUDED
+        assert MODEL_MONTE_CARLO_MEDIAN not in NON_BLEND_MODEL_NAMES
+        assert MODEL_MONTE_CARLO_MEDIAN not in _SKILL_ARITHMETIC_EXCLUDED
+        # Still recorded: not retired.
+        assert MODEL_MONTE_CARLO not in RETIRED_MODEL_NAMES
+        assert MODEL_MONTE_CARLO in ALL_MODEL_NAMES
+
+    def test_naive_gate_admits_the_median_and_never_the_mean(self):
+        from forecasting.forecast_tracker import compute_naive_gate
+        stats = {
+            MODEL_MONTE_CARLO: self._gate_stats(100, 0.01, 0.10),        # far better, but the mean
+            MODEL_MONTE_CARLO_MEDIAN: self._gate_stats(100, 0.05, 0.10),
+        }
+        d = compute_naive_gate(stats, [MODEL_MONTE_CARLO, MODEL_MONTE_CARLO_MEDIAN], 0.005, 60)
+        assert d["admitted"] == [MODEL_MONTE_CARLO_MEDIAN]
+        assert d["weights"] == {MODEL_MONTE_CARLO_MEDIAN: pytest.approx(1.0)}
+        assert MODEL_MONTE_CARLO not in d["weights"]
+        assert MODEL_MONTE_CARLO not in d["rejected"]  # measurement-only: never a candidate
+        # The mean alone can never avert the naive fallback.
+        d2 = compute_naive_gate({MODEL_MONTE_CARLO: self._gate_stats(100, 0.01, 0.10)},
+                                [MODEL_MONTE_CARLO], 0.005, 60)
+        assert d2["fallback_to_naive"] is True and d2["weights"] == {}
+
+    def test_skill_weights_weight_the_median_and_never_the_mean(self):
+        w = compute_skill_weights_from_stats(
+            {MODEL_ARIMA: (40, 4.0), MODEL_MONTE_CARLO_MEDIAN: (40, 1.0),
+             MODEL_MONTE_CARLO: (40, 0.0001)}, 30,
+        )
+        assert MODEL_MONTE_CARLO not in w
+        assert w[MODEL_MONTE_CARLO_MEDIAN] == pytest.approx(0.8)
+        assert w[MODEL_ARIMA] == pytest.approx(0.2)
+        # A mature mean alone cannot end the cold start.
+        cold = compute_skill_weights_from_stats(
+            {MODEL_ARIMA: (5, 4.0), MODEL_MONTE_CARLO_MEDIAN: (5, 1.0),
+             MODEL_MONTE_CARLO: (400, 0.0001)}, 30,
+        )
+        assert cold == {MODEL_ARIMA: pytest.approx(0.5), MODEL_MONTE_CARLO_MEDIAN: pytest.approx(0.5)}
