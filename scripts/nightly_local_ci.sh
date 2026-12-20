@@ -44,6 +44,10 @@
 # either: check last_status). Override any of the three by exporting it before this script,
 # e.g. in the plist's EnvironmentVariables.
 #
+# NOTIFICATION: at the end of every run scripts/nightly_ci_notify.py sends one ntfy push
+# (alerting.notify, ALERT_NTFY_TOPIC): green, red with the failing tests, or deferred with the
+# reason. It never changes the exit code. NIGHTLY_CI_NOTIFY=0 turns it off.
+#
 # Exit code: the exit code of `make local-ci` (0 = every step passed), 0 for a deferred run,
 # or 1 if the log directory cannot be created.
 # =============================================================================
@@ -125,10 +129,22 @@ if [ "$RC" -eq "$EX_DEFERRED" ]; then
     # The memory precheck never passed: nothing ran. Not a failure, so exit 0, but say so.
     echo "nightly local CI: end $(date '+%Y-%m-%d %H:%M:%S %Z') exit=deferred (low memory or another heavy job; nothing ran)" >>"$LOG"
     echo "$STAMP exit=deferred log=$LOG" >"$LOG_DIR/last_status"
+    RESULT=deferred
     RC=0
 else
     echo "nightly local CI: end $(date '+%Y-%m-%d %H:%M:%S %Z') exit=$RC" >>"$LOG"
     echo "$STAMP exit=$RC log=$LOG" >"$LOG_DIR/last_status"
+    if [ "$RC" -eq 0 ]; then RESULT=green; else RESULT=red; fi
+fi
+
+# ── Push the result to the operator's phone (ntfy) ──
+# scripts/nightly_ci_notify.py reads this run's log and sends one alerting.notify push
+# (green / red with the failing tests / deferred with the reason). It never changes this
+# job's exit code. NIGHTLY_CI_NOTIFY=0 turns it off; with no ALERT_NTFY_TOPIC it sends nothing.
+NOTIFY="${NIGHTLY_CI_NOTIFY:-1}"
+NOTIFY_SCRIPT="$REPO_ROOT/scripts/nightly_ci_notify.py"
+if [ "$NOTIFY" = "1" ] && [ -x "$PYTHON" ] && [ -f "$NOTIFY_SCRIPT" ]; then
+    "$PYTHON" "$NOTIFY_SCRIPT" --log "$LOG" --result "$RESULT" >>"$LOG" 2>&1 || true
 fi
 
 find "$LOG_DIR" -name 'nightly_ci_*.log' -type f -mtime +30 -delete 2>/dev/null
