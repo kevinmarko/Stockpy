@@ -40,6 +40,7 @@ from forecasting.forecast_tracker import (
     MC_BAND_CALIBRATION_MAX_SCALE,
     MODEL_MONTE_CARLO,
     ForecastTracker,
+    band_calibration_lookback_days,
     compute_band_scale,
 )
 from forecasting_engine import ForecastingEngine
@@ -390,6 +391,44 @@ class TestMcBandCalibrationRead:
         out = t.mc_band_calibration("AAA", [10, 30], as_of=AS_OF)
         assert out["reason"] == "error"
         assert all(v["scale"] == 1.0 for v in out["by_horizon"].values())
+
+
+class TestBandCalibrationLookback:
+    def test_helper_values(self):
+        assert band_calibration_lookback_days(180, 10, 40, 3) == 180  # floor
+        assert band_calibration_lookback_days(180, 30, 40, 3) == 180 or \
+            band_calibration_lookback_days(180, 30, 40, 3) >= 180
+        assert band_calibration_lookback_days(180, 90, 40, 3) == math.ceil(4 * 90 * 365.25 / 252)
+        assert band_calibration_lookback_days(180, 90, 40, 3) in (521, 522, 523)
+        # min_rows term dominates when min_independent is tiny
+        assert band_calibration_lookback_days(10, 5, 400, 1) == math.ceil(405 * 365.25 / 252)
+        # never shortens window_days
+        assert band_calibration_lookback_days(5000, 90, 40, 3) == 5000
+
+    def test_h90_calibrates_from_wider_window_and_ignores_older_rows(self, tmp_path):
+        t = _make_tracker(tmp_path)
+        rows = _gaussian_rows(200, 1.6, seed=21)
+        days = _bdays(200, end="2026-01-23")  # all matured at AS_OF, ~140-420 days old
+        _insert_matured_mc_rows(t._db_path, "L90", 90, days, *zip(*[r[:3] for r in rows]))
+        info = t.mc_band_calibration("L90", [90], as_of=AS_OF)["by_horizon"][90]
+        assert info["reason"] is None and info["n"] == 200 and info["n_eff"] >= 3
+        assert info["scale"] > 1.2
+        # Rows older than the h=90 window (~522 d) are excluded: perturb them.
+        old_days = _bdays(60, end="2024-06-14")
+        _insert_matured_mc_rows(t._db_path, "L90", 90, old_days, [1e6] * 60, [90.0] * 60, [110.0] * 60)
+        assert t.mc_band_calibration("L90", [90], as_of=AS_OF)["by_horizon"][90] == info
+
+    def test_h10_window_unchanged_at_180_days(self, tmp_path):
+        t = _make_tracker(tmp_path)
+        rows = _gaussian_rows(300, 1.0, seed=22)
+        days = _bdays(300, end="2026-05-01")
+        _insert_matured_mc_rows(t._db_path, "L10", 10, days, *zip(*[r[:3] for r in rows]))
+        since = (pd.Timestamp(AS_OF) - pd.Timedelta(days=180)).isoformat()
+        expected = sum(1 for d in days if f"{d}T15:00:00+00:00" >= since)
+        assert 0 < expected < 300
+        mixed = t.mc_band_calibration("L10", [10, 90], as_of=AS_OF)["by_horizon"][10]
+        alone = t.mc_band_calibration("L10", [10], as_of=AS_OF)["by_horizon"][10]
+        assert mixed == alone and alone["n"] == expected
 
 
 # ---------------------------------------------------------------------------
