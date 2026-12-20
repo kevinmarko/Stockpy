@@ -340,7 +340,7 @@ See `docs/known_issues/daemon_cycle_bottleneck_review_2026_11_24.md` for the mea
   - Windows run newest-first.
   - `_gdelt_get(deadline=...)` raises `GDELTDeadlineReached` instead of starting a throttle wait or retry
     sleep that would end past the cycle deadline. This never counts toward the cooldown.
-  - Requests use a `(3, GDELT_REQUEST_TIMEOUT_SECONDS)` timeout.
+  - Requests use a `(20, GDELT_REQUEST_TIMEOUT_SECONDS)` timeout (default 20 s read). The 20 s connect timeout also covers the TLS handshake, which GDELT takes 10-12 s to complete (measured 2026-12-20).
   - After a cooldown expires, the breaker is on probation: one failure re-opens it, and only
     `GDELT_COOLDOWN_CLEAR_SUCCESSES` successes in a row clear it.
   - Each cooldown that follows a failed probe lasts longer: `GDELT_COOLDOWN_SECONDS *

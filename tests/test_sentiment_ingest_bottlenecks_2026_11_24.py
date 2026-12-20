@@ -666,7 +666,7 @@ class TestGDELTTimeout:
             ss.GDELTVolumeSource().fetch_daily_counts(
                 "q", datetime.now(timezone.utc) - timedelta(days=1),
             )
-        assert [c.kwargs["timeout"] for c in get.call_args_list] == [(3.0, 7.5), (3.0, 7.5)]
+        assert [c.kwargs["timeout"] for c in get.call_args_list] == [(20.0, 7.5), (20.0, 7.5)]
 
 
 class TestCooldownClearing:
@@ -895,3 +895,27 @@ class TestFMPNewsFetchCoverage:
             )
         news.assert_not_called()
         assert docs == [] and reached == since
+
+
+class TestGDELTTimeoutCoversTheHandshake:
+    """2026-12-20: GDELT's TLS handshake took 10-12.7 s from the live Mac, and
+    urllib3 times the handshake against the CONNECT timeout. A 3 s connect
+    timeout therefore failed every request ("Read timed out. (read
+    timeout=3.0)"). Pin defaults that leave room for the measured handshake
+    and the measured 10-16 s end-to-end reply."""
+
+    _MEASURED_HANDSHAKE_S = 12.7
+    _MEASURED_TOTAL_S = 15.7
+
+    def test_connect_timeout_covers_the_measured_handshake(self):
+        assert ss._GDELT_CONNECT_TIMEOUT_SECONDS > self._MEASURED_HANDSHAKE_S
+
+    def test_default_read_timeout_covers_the_measured_reply(self):
+        from settings import Settings
+        default = Settings.model_fields["GDELT_REQUEST_TIMEOUT_SECONDS"].default
+        assert default > self._MEASURED_TOTAL_S - self._MEASURED_HANDSHAKE_S
+        assert ss._GDELT_CONNECT_TIMEOUT_SECONDS + default > self._MEASURED_TOTAL_S
+
+    def test_default_timeout_tuple(self, monkeypatch):
+        monkeypatch.setattr(settings, "GDELT_REQUEST_TIMEOUT_SECONDS", 20.0)
+        assert ss._gdelt_request_timeout() == (20.0, 20.0)
