@@ -30,7 +30,9 @@ if __package__ in (None, ""):
 
 MAX_LISTED = 5
 _FAILED_TEST = re.compile(r"^(?:FAILED|ERROR) (\S+)")
-_FAILED_STEP = re.compile(r"^\s+([a-z][a-z0-9-]*)\s+FAIL\b")
+# local_ci.py marks a bad step FAIL, ERROR or TIMEOUT (its BAD_STATUSES): all
+# three are named, so a timed-out suite is not reported as "no failing test".
+_FAILED_STEP = re.compile(r"^\s+([a-z][a-z0-9-]*)\s+(FAIL|ERROR|TIMEOUT)\b")
 _COUNTS = re.compile(r"^=*\s*(\d+ (?:passed|failed)\b.*?) in [0-9.]+s")
 _HEAD = re.compile(r"^head: (\S+)")
 _DEFERRED = re.compile(r"^== deferred, nothing ran: (.*)$")
@@ -107,4 +109,10 @@ def main(argv: Optional[List[str]] = None) -> int:
 
 
 if __name__ == "__main__":
+    # Every scripts/*.py calls bootstrap() (tests/test_scripts_bootstrap.py): it
+    # re-execs under .venv's interpreter and loads .env. Here, not at import
+    # time, so a test that imports summarize() never re-execs.
+    from scripts._bootstrap import bootstrap
+
+    bootstrap()
     sys.exit(main())

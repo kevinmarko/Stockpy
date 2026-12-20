@@ -43,6 +43,13 @@ class TestSummarize:
         assert "Steps: webapp-build" in msg
         assert "No failing test named in the log" in msg
 
+    def test_red_names_a_timed_out_or_errored_step(self):
+        # local_ci.py's BAD_STATUSES are FAIL, ERROR and TIMEOUT: a timed-out
+        # suite must be named, not reported as "no failing test" (batch review 31).
+        log = HEAD + "   nightly       TIMEOUT  3600.0s\n   bandit        ERROR    1.0s\n"
+        _, msg = ncn.summarize(log, "red")
+        assert "nightly" in msg and "bandit" in msg
+
     def test_deferred_gives_the_precheck_reason(self):
         log = HEAD + "== deferred, nothing ran: only 4.2 GiB available, need 5.0\n"
         title, msg = ncn.summarize(log, "deferred")
