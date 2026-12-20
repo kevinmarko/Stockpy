@@ -25,9 +25,11 @@ E/P on signal day d (:func:`earnings_yield_asof`)
   going to ``NetIncomeLoss``: the same rule ``data/sneqr_quality_facts.py``
   applies to this concept group for L3's accrual input. Only points filed on
   or before d are read.
-* **Shares**: ``data/edgar_fundamentals.py::extract_shares`` (dei cover-page
-  count, else us-gaap ``CommonStockSharesOutstanding``), filed on or before
-  d. Its ``0.0`` return means **missing**, never zero shares.
+* **Shares**: :func:`share_count_one_filing` (``extract_shares``'s sources:
+  dei cover-page count summed over one filing's records, else us-gaap
+  ``CommonStockSharesOutstanding``), filed on or before d, with the count,
+  its dates and its class count from one filing (2026-12-20). A missing or
+  non-positive count is ``None``, never zero shares.
 * **Age**: an input whose filing (its SEC ``filed`` date; for a TTM, the
   latest filed of its parts) is more than 400 days before d is missing.
 * **Splits**: the share count is in the units of its filing. A split between
@@ -65,7 +67,6 @@ from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Seque
 import numpy as np
 import pandas as pd
 
-from data.edgar_fundamentals import extract_shares
 from data.fundamentals_crosscheck import SourceValue, edgar_flow_ttm, edgar_latest_instant
 from validation import lab_quality
 
@@ -78,7 +79,6 @@ __all__ = [
     "trim_companyfacts",
     "net_income_namespace",
     "ttm_net_income",
-    "share_count",
     "earnings_yield_asof",
     "value_inputs_asof",
     "l8_coverage",
@@ -201,54 +201,6 @@ def ttm_net_income(facts: Mapping[str, Any], as_of: date) -> Tuple[Optional[Sour
     return (best, None) if best is not None else (None, why or "edgar_ttm_incomplete")
 
 
-def _dei_classes(facts: Mapping[str, Any], as_of: date, chosen: SourceValue) -> int:
-    """Distinct dei share counts in the filing that gave ``chosen``: the
-    points with its end date and its accession (or, without one, its filed
-    date). More than one means one count per share class."""
-    try:
-        pts = facts["facts"]["dei"]["EntityCommonStockSharesOutstanding"]["units"]["shares"]
-    except (KeyError, TypeError):
-        return 0
-    same = [p for p in pts if isinstance(p, Mapping)
-            and str(p.get("end") or "")[:10] == chosen.period_end
-            and str(p.get("filed") or "")[:10] <= as_of.isoformat()]
-    if not same:
-        return 0
-    filed_pt = [p for p in same if str(p.get("filed") or "")[:10] == chosen.filed]
-    accn = next((p.get("accn") for p in filed_pt if p.get("accn")), None)
-    if accn is not None:
-        same = [p for p in same if p.get("accn") == accn]
-    else:
-        same = filed_pt
-    vals = {float(p["val"]) for p in same if p.get("val") is not None}
-    return len(vals)
-
-
-def share_count(facts: Mapping[str, Any], as_of: date) -> Dict[str, Any]:
-    """L2's reader (L8 and L11 use :func:`share_count_one_filing` since
-    2026-12-20, batch review 30 br016/br019: here the filed date can come from
-    another filing than the value, and equal-count classes read as one).
-    Shares outstanding as of ``as_of``: ``value`` from ``extract_shares``
-    (``None`` for its missing ``0.0``), the ``filed`` date and namespace of
-    the point it read, whether a dei count exists, and the number of dei
-    classes in that filing."""
-    value = extract_shares(dict(facts), as_of.isoformat())
-    out: Dict[str, Any] = {"value": None, "filed": None, "namespace": None, "has_dei": False, "classes": 0}
-    for ns, concept in SHARE_CONCEPTS:
-        v = edgar_latest_instant(facts, concept, as_of, unit="shares", namespace=ns)
-        if v is None:
-            continue
-        if ns == "dei":
-            out["has_dei"] = True
-            out["classes"] = _dei_classes(facts, as_of, v)
-        out["filed"] = v.filed
-        out["namespace"] = ns
-        break
-    if value is not None and math.isfinite(float(value)) and float(value) > 0:
-        out["value"] = float(value)
-    return out
-
-
 def _dei_records(facts: Mapping[str, Any]) -> List[Mapping[str, Any]]:
     try:
         pts = facts["facts"]["dei"]["EntityCommonStockSharesOutstanding"]["units"]["shares"]
@@ -273,8 +225,9 @@ def share_count_one_filing(facts: Mapping[str, Any], as_of: Any) -> Dict[str, An
     finite number (never 0.0). L8's ``lab_value.share_count`` took ``filed``
     from the latest cover date instead, so a later-filed amendment with an
     older cover date could pair one filing's count with another's date (br016);
-    L8 reads shares through this function too since 2026-12-20 (its dated note);
-    L2 keeps :func:`share_count`."""
+    L8, L11 and L2 (through L8's code path) all read shares through this
+    function since 2026-12-20; the older ``share_count`` / ``_dei_classes``
+    pair it replaced was removed then."""
     from data.fundamentals_crosscheck import edgar_shares
 
     out: Dict[str, Any] = {"value": None, "filed": None, "cover": None, "namespace": None,
@@ -381,7 +334,8 @@ def earnings_yield_asof(facts: Optional[Mapping[str, Any]], raw_close: Optional[
     day = pd.Timestamp(day).normalize()
     as_of = day.date()
     out: Dict[str, Any] = {"ep": float("nan"), "status": None, "net_income": None, "net_income_filed": None,
-                           "shares": None, "shares_filed": None, "split_factor": None, "price": None,
+                           "shares": None, "shares_filed": None, "shares_cover": None, "split_factor": None,
+                           "price": None,
                            "market_value": None}
 
     def done(status: str) -> Dict[str, Any]:
@@ -391,7 +345,7 @@ def earnings_yield_asof(facts: Optional[Mapping[str, Any]], raw_close: Optional[
     if not facts or not (facts.get("facts") if isinstance(facts, Mapping) else None):
         return done("no_facts")
     # One filing for the count, its dates and its class count (batch review 30
-    # br016, br019; the dated note of 2026-12-20). L2 keeps ``share_count``.
+    # br016, br019; the dated note of 2026-12-20).
     shares = share_count_one_filing(facts, as_of)
     if shares["classes"] > 1:
         return done("multi_class")
@@ -411,16 +365,22 @@ def earnings_yield_asof(facts: Optional[Mapping[str, Any]], raw_close: Optional[
     out["shares_filed"] = shares["filed"]
     if not shares["filed"] or (day - pd.Timestamp(shares["filed"])).days > params.max_input_age_days:
         return done("stale_shares")
-    filed = pd.Timestamp(shares["filed"])
-    if splits is None or len(splits) == 0 or filed < pd.Timestamp(splits.index[0]):
+    # The count is in the units of its cover date (the date it is as of, a few
+    # weeks before the filing), so the split factor runs from there to the
+    # signal day: a split that went ex between the cover date and the filing is
+    # not yet in the count (the dated note of 2026-12-20, as L11's br015). The
+    # filed date still decides what is known (the age check above).
+    units = pd.Timestamp(shares["cover"]) if shares.get("cover") else pd.Timestamp(shares["filed"])
+    out["shares_cover"] = shares.get("cover")
+    if splits is None or len(splits) == 0 or units < pd.Timestamp(splits.index[0]):
         return done("no_split_data")
-    c_filed = _value_at(splits, filed, exact=False)
+    c_units = _value_at(splits, units, exact=False)
     c_day = _value_at(splits.loc[:day], day, exact=False)
-    if c_filed is None or c_day is None:
+    if c_units is None or c_day is None:
         return done("no_split_data")
     # split_index: a price on day r in the share units of day a is
     # raw[r] * C[a] / C[r]; a share count moves the other way.
-    factor = c_filed / c_day
+    factor = c_units / c_day
     out["split_factor"] = factor
     price = _value_at(raw_close.loc[:day] if raw_close is not None else None, day, exact=True)
     if price is None:

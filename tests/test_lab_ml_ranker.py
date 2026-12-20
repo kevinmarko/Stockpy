@@ -759,3 +759,42 @@ def test_panel_book_to_market_uses_the_as_traded_close(data):
     bm = m.book_to_market_frame(data["edgar"], raw, splits, list(month.index), s)["bm"]
     assert np.allclose(month["book_to_market"].to_numpy(), m.unit_rank(bm).reindex(month.index).to_numpy(),
                        equal_nan=True, rtol=0, atol=0)
+
+
+def test_market_value_stays_on_l8s_path_in_the_2026_12_20_edge_cases():
+    """L2's market value is L8's code path as registered (batch review 30 br016,
+    br019 and the cover-date split, 2026-12-20): an amendment with an older
+    cover date, a split between a cover date and its filing, and a value repeated
+    inside one filing all give L2 exactly L8's answer."""
+    from validation import lab_value
+
+    def pt(end, val, filed, accn):
+        return {"end": end, "val": val, "filed": filed, "form": "10-K", "accn": accn}
+
+    def facts(dei):
+        ni = {"start": "2019-01-01", "end": "2019-12-31", "val": 1e6, "filed": "2020-02-14", "form": "10-K",
+              "fy": 2019, "fp": "FY", "accn": "ni"}
+        return {"facts": {"us-gaap": {"NetIncomeLoss": {"units": {"USD": [ni]}}},
+                          "dei": {"EntityCommonStockSharesOutstanding": {"units": {"shares": list(dei)}}}}}
+
+    cal = pd.bdate_range("2019-06-03", "2021-12-31")
+    day = pd.Timestamp("2020-06-30")
+    cases = {
+        "amendment": (facts([pt("2020-02-01", 1.1e6, "2020-02-14", "k"),
+                             pt("2019-02-01", 1.0e6, "2020-03-10", "amend")]), None),
+        "split_cover_to_filing": (facts([pt("2020-02-01", 1e6, "2020-02-14", "k")]), "2020-02-07"),
+        "repeat_in_one_filing": (facts([pt("2020-02-01", 1e6, "2020-02-14", "k"),
+                                        pt("2020-02-01", 1e6, "2020-02-14", "k")]), None),
+    }
+    for name, (f, split_on) in cases.items():
+        adj = pd.Series(50.0, index=cal)
+        raw = adj.copy()
+        if split_on:
+            raw.loc[pd.Timestamp(split_on):] *= 0.5
+        splits = lab_quality.split_index(raw.to_frame("X"), adj.to_frame("X"))["X"]
+        a = m.market_value_asof(f, raw, splits, day)
+        b = lab_value.earnings_yield_asof(f, raw, splits, day)
+        assert a["status"] == b["status"], name
+        assert a.get("market_value") == b.get("market_value"), name
+    # The repeat is multi-class on both sides; the split case is scaled on both.
+    assert m.market_value_asof(*([cases["repeat_in_one_filing"][0]] + [None, None, day]))["status"] == "multi_class"

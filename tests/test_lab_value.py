@@ -299,5 +299,14 @@ def test_br016_l8_takes_the_share_count_and_its_filed_date_from_one_filing():
     assert (sc["value"], sc["filed"], sc["cover"]) == (pytest.approx(1.0e6), "2020-03-10", "2019-02-01")
     r = _ep(facts)
     assert r["shares"] == pytest.approx(1.0e6) and r["shares_filed"] == "2020-03-10"
-    # L2 keeps the old reader, whose filed date comes from the other filing.
-    assert lv.share_count(facts, pd.Timestamp("2020-06-30").date())["filed"] == "2020-02-14"
+
+
+def test_a_split_between_the_cover_date_and_the_filing_scales_the_count():
+    # 2-for-1 on 2020-02-07: after the count's cover date (2020-02-01), before its
+    # filing (2020-02-14). The count is in pre-split units, so it is doubled to
+    # the signal day's units and the market value is unchanged (dated note of
+    # 2026-12-20). From the filed date the split would have been missed: E/P x2.
+    r = _ep(_base_facts(), split_on="2020-02-07")
+    assert r["status"] == "ok" and r["shares_cover"] == "2020-02-01"
+    assert r["split_factor"] == pytest.approx(2.0) and r["price"] == pytest.approx(25.0)
+    assert r["ep"] == pytest.approx(0.02)
