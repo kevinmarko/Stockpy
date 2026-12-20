@@ -381,7 +381,8 @@ def earnings_yield_asof(facts: Optional[Mapping[str, Any]], raw_close: Optional[
     day = pd.Timestamp(day).normalize()
     as_of = day.date()
     out: Dict[str, Any] = {"ep": float("nan"), "status": None, "net_income": None, "net_income_filed": None,
-                           "shares": None, "shares_filed": None, "split_factor": None, "price": None,
+                           "shares": None, "shares_filed": None, "shares_cover": None, "split_factor": None,
+                           "price": None,
                            "market_value": None}
 
     def done(status: str) -> Dict[str, Any]:
@@ -411,16 +412,22 @@ def earnings_yield_asof(facts: Optional[Mapping[str, Any]], raw_close: Optional[
     out["shares_filed"] = shares["filed"]
     if not shares["filed"] or (day - pd.Timestamp(shares["filed"])).days > params.max_input_age_days:
         return done("stale_shares")
-    filed = pd.Timestamp(shares["filed"])
-    if splits is None or len(splits) == 0 or filed < pd.Timestamp(splits.index[0]):
+    # The count is in the units of its cover date (the date it is as of, a few
+    # weeks before the filing), so the split factor runs from there to the
+    # signal day: a split that went ex between the cover date and the filing is
+    # not yet in the count (the dated note of 2026-12-20, as L11's br015). The
+    # filed date still decides what is known (the age check above).
+    units = pd.Timestamp(shares["cover"]) if shares.get("cover") else pd.Timestamp(shares["filed"])
+    out["shares_cover"] = shares.get("cover")
+    if splits is None or len(splits) == 0 or units < pd.Timestamp(splits.index[0]):
         return done("no_split_data")
-    c_filed = _value_at(splits, filed, exact=False)
+    c_units = _value_at(splits, units, exact=False)
     c_day = _value_at(splits.loc[:day], day, exact=False)
-    if c_filed is None or c_day is None:
+    if c_units is None or c_day is None:
         return done("no_split_data")
     # split_index: a price on day r in the share units of day a is
     # raw[r] * C[a] / C[r]; a share count moves the other way.
-    factor = c_filed / c_day
+    factor = c_units / c_day
     out["split_factor"] = factor
     price = _value_at(raw_close.loc[:day] if raw_close is not None else None, day, exact=True)
     if price is None:

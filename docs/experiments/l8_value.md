@@ -453,3 +453,16 @@ Anything else. Run 12 more months with no change, read again.
     decision.
   - Tests: `tests/test_lab_value.py` covers the same-value repeat in one filing (now multi-class), the
     one-filing dates, and the lookahead check on the new reader.
+
+- 2026-12-20, second note (operator: "Align L8 splits too"). This is a **measurement amendment before L8's
+  backtest read**, which is not frozen. The coverage frozen on 2026-11-27 is not re-run. Nothing above is edited.
+  - **Rule 7 now scales the share count from its cover date**, the date the count is as of (usually a few weeks
+    before the filing), to the signal day. It no longer scales from the filed date. This matches L11 (br015).
+  - **Why:** a split that goes ex between a count's cover date and its filing is not yet in the count. Scaling
+    from the filed date skipped it and left the count in pre-split units. For a 2-for-1, that halves the market
+    value and doubles E/P; the market-value screen could reject the name, or let a wrong E/P through.
+  - **Unchanged:** the filed date still decides what is known on the signal day (the age check, no lookahead). A
+    count whose cover date is before the first bar is `no_split_data`. Every threshold, band and rule otherwise
+    stays the same.
+  - The earlier note's "noted, not changed" point is now resolved.
+  - Test: `tests/test_lab_value.py::test_a_split_between_the_cover_date_and_the_filing_scales_the_count`.
