@@ -465,6 +465,34 @@ def compute_coverage_and_interval_score(
     return covered / n, float(sum(scores) / n)
 
 
+def standardized_abs_band_error(row, z: float) -> Optional[float]:
+    """``|e|`` for one matured ``(actual_price, forecast_lower, forecast_upper,
+    band_scale)`` row, measured against the RAW model band (see
+    :func:`compute_band_scale`): ``|band_scale * z * (ln actual - c) / w|``
+    with ``c``/``w`` the log-space centre/half-width of the recorded band and
+    ``band_scale`` ``None`` -> 1.0. The row's raw band covers the outcome iff
+    ``|e| <= z``; a band widened by ``k`` around the same centre covers it iff
+    ``|e| <= k * z``. ``None`` for an unusable row (non-finite or
+    non-positive price/bound/scale, ``upper <= lower``, half-width < 1e-12).
+    Shared by :func:`compute_band_scale` and
+    ``forecasting/forecast_band_aci.py``. Never raises."""
+    try:
+        actual, lo, hi, scale = row
+        actual, lo, hi = float(actual), float(lo), float(hi)
+        k_row = 1.0 if scale is None else float(scale)
+    except (TypeError, ValueError):
+        return None
+    if not all(math.isfinite(v) and v > 0 for v in (actual, lo, hi, k_row)):
+        return None
+    if hi <= lo:
+        return None
+    w = (math.log(hi) - math.log(lo)) / 2.0
+    if w < 1e-12:
+        return None
+    c = (math.log(hi) + math.log(lo)) / 2.0
+    return abs(k_row * z * (math.log(actual) - c) / w)
+
+
 def compute_band_scale(
     rows: "Iterable[Tuple[float, float, float, Optional[float]]]",
     nominal_coverage: float = MC_NOMINAL_COVERAGE,
@@ -502,21 +530,9 @@ def compute_band_scale(
         return None, 0
     errs = []
     for row in rows or ():
-        try:
-            actual, lo, hi, scale = row
-            actual, lo, hi = float(actual), float(lo), float(hi)
-            k_row = 1.0 if scale is None else float(scale)
-        except (TypeError, ValueError):
-            continue
-        if not all(math.isfinite(v) and v > 0 for v in (actual, lo, hi, k_row)):
-            continue
-        if hi <= lo:
-            continue
-        w = (math.log(hi) - math.log(lo)) / 2.0
-        if w < 1e-12:
-            continue
-        c = (math.log(hi) + math.log(lo)) / 2.0
-        errs.append(abs(k_row * z * (math.log(actual) - c) / w))
+        e = standardized_abs_band_error(row, z)
+        if e is not None:
+            errs.append(e)
     if not errs:
         return None, 0
     errs.sort()
@@ -4235,6 +4251,54 @@ class ForecastTracker:
             return result
         except Exception as exc:
             logger.warning("ForecastTracker.completed_rows_frame(h=%s) failed: %s", horizon_days, exc)
+            result["frame"] = None
+            result["reason"] = "error"
+            return result
+
+    def mc_band_rows_frame(self, horizon_days: int, window_days: int) -> Dict[str, object]:
+        """Read-only: the matured ``monte_carlo`` band rows of one horizon made
+        in the last ``window_days`` -- the rows :meth:`mc_band_calibration_many`
+        reads (bounds, an F1 ``forecast_day``, scorable, the PRICE outcome via
+        :func:`band_actual_sql`, the recorded ``band_scale``), for every symbol,
+        collapsed to the last row (highest id) per (symbol, forecast_day). For
+        the report-only ACI comparison (``forecasting/forecast_band_aci.py``).
+
+        Returns ``{"frame": DataFrame | None, "raw_rows": int, "reason":
+        str | None}`` with frame columns ``symbol, forecast_day, actual,
+        lower, upper, band_scale``. Never raises (CONSTRAINT #6)."""
+        result: Dict[str, object] = {"frame": None, "raw_rows": 0, "reason": None}
+        try:
+            since_iso = (datetime.now(timezone.utc) - timedelta(days=int(window_days))).isoformat()
+            with self._lock:
+                conn = self._get_conn()
+                cols = ledger_columns(conn)
+                scale_col = "band_scale" if "band_scale" in cols else "NULL"
+                outcome = band_actual_sql(cols)
+                rows = conn.execute(
+                    f"""SELECT id, symbol, forecast_day, {outcome},
+                               forecast_lower, forecast_upper, {scale_col}
+                        FROM forecast_errors
+                        WHERE model_name     = ?
+                          AND horizon_days   = ?
+                          AND actual_price   IS NOT NULL
+                          AND forecast_lower IS NOT NULL
+                          AND forecast_upper IS NOT NULL
+                          AND forecast_day   IS NOT NULL
+                          AND forecast_ts    >= ?{scorable_rows_sql(cols)}
+                        ORDER BY id""",  # nosec B608 -- fixed SQL text and "?" only
+                    [MODEL_MONTE_CARLO, int(horizon_days), since_iso],
+                ).fetchall()
+            result["raw_rows"] = len(rows)
+            if not rows:
+                result["reason"] = "no matured monte_carlo band rows in window"
+                return result
+            df = pd.DataFrame(rows, columns=["id", "symbol", "forecast_day", "actual",
+                                             "lower", "upper", "band_scale"])
+            df = df.drop_duplicates(["symbol", "forecast_day"], keep="last").drop(columns="id")
+            result["frame"] = df.reset_index(drop=True)
+            return result
+        except Exception as exc:
+            logger.warning("ForecastTracker.mc_band_rows_frame(h=%s) failed: %s", horizon_days, exc)
             result["frame"] = None
             result["reason"] = "error"
             return result
