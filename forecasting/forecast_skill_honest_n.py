@@ -45,8 +45,11 @@ So this module reports, beside the raw ``n``:
   distinct dates and the kept windows cover every date) and larger when the
   dates are spread out, so ``approx`` is the conservative of the two.
 
-HAR t-test over all dates (overlap-robust)
-------------------------------------------
+HAR t-test over all dates (overlap-robust)  [DM-type test (EWC fixed-b)]
+-----------------------------------------------------------------------
+This is a Diebold-Mariano-type test (a t-test on a loss differential) with a
+fixed-b equal-weighted-cosine (EWC) long-run variance and a t reference, so
+reports label it "DM-type test (EWC fixed-b)"; the code names stay ``har_*``/``hac_*``.
 Under the null the per-date series is (at least) MA(h-1). A seeded null
 simulation (overlapping h-sums of iid noise; reject rate at nominal 5%)
 showed that the usual kernel estimators over-reject badly at the sample
@@ -246,7 +249,7 @@ def _t_newey_west(x: Sequence[float], lag: int) -> float:
 
 
 def har_t_test(x: Sequence[float], horizon_days: int) -> Dict[str, object]:
-    """Overlap-robust t-test of ``mean(x) == 0`` for a series whose
+    """DM-type test (EWC fixed-b): overlap-robust t-test of ``mean(x) == 0`` for a series whose
     consecutive values share ``h - 1`` days of outcome (MA(h-1) under the
     null): equal-weighted cosine (EWC) long-run variance with
     ``B = n // (2h)`` terms, t referred to Student t with ``B`` dof.

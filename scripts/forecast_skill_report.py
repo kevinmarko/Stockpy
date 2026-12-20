@@ -39,7 +39,8 @@ the raw ``n`` and sign test overstate the evidence. Per model it shows raw
 ``n`` beside distinct origin dates and independent windows (~dates / h);
 the win share (wins / (wins + losses), ties shown separately) and sign test
 on pairs THINNED to origins >= h business days apart per symbol; an
-overlap-robust HAR t-test over the per-date mean log-error difference
+overlap-robust HAR t-test (a DM-type test, EWC fixed-b: the Diebold-Mariano
+idea with a fixed-b equal-weighted-cosine variance and a t reference) over the per-date mean log-error difference
 model - naive (EWC long-run variance, t with B = dates // 2h dof; n/a below
 max(10, 4h) dates) and a sign test on non-overlapping dates (the
 conservative headline); the error ratio (model median / naive median
@@ -271,12 +272,12 @@ def _honest_lines(res: Dict[str, Any], show_thinned_table: bool = False) -> List
     lines.append(
         f"  HONEST N on {which}, h={h} (daily origins overlap; symbols share a day; "
         f"n/a below {honest.get('min_dates')} dates / {honest.get('min_thinned_pairs')} thinned pairs; "
-        f"HAR test n/a below {honest.get('hac_min_dates')} dates):"
+        f"HAR = DM-type test (EWC fixed-b), n/a below {honest.get('hac_min_dates')} dates):"
     )
     lines.append(
         "  indep ~ dates / h; thin = per-symbol origins >= h business days apart (thin win = wins / "
-        "(wins + losses), ties = model error == naive error, excluded); HAR t / HAR p = overlap-robust "
-        "test over ALL dates of the per-date mean |lnE model| - |lnE naive| (EWC variance, t_B; t > 0: "
+        "(wins + losses), ties = model error == naive error, excluded); HAR t / HAR p = DM-type test (EWC fixed-b), overlap-robust "
+        "over ALL dates of the per-date mean |lnE model| - |lnE naive| (EWC variance, t_B; t > 0: "
         "model worse); nonov p = sign test on non-overlapping dates; err ratio = model / naive median "
         "|lnE| (< 1 beats naive; rows sorted by it, n/a last)"
     )
