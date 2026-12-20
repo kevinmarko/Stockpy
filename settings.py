@@ -4663,16 +4663,18 @@ class Settings(BaseSettings):
         ),
     )
     GDELT_REQUEST_TIMEOUT_SECONDS: float = Field(
-        default=5.0,
+        default=20.0,
         gt=0.0,
         description=(
             "Read timeout, in seconds, for every GDELT DOC API request "
             "(GDELTSource's artlist windows and GDELTVolumeSource's "
-            "timelinevol sector calls); the connect timeout is a fixed 3 s. "
-            "A healthy GDELT answers well inside this, and a host that is "
-            "not answering costs this much per request before the cooldown "
-            "breaker trips, so a shorter value keeps a stalled host from "
-            "eating the sentiment-ingestion wall-clock budget."
+            "timelinevol sector calls); the connect timeout (which also "
+            "covers the TLS handshake) is a fixed 20 s. Measured 2026-12-20: "
+            "GDELT takes 10-16 s end to end (a 10-12 s TLS handshake, then "
+            "1-3 s to the first byte), so a value well under that fails "
+            "every request. A host that is not serving us is bounded by the "
+            "cooldown breaker (one probe per cooldown expiry), not by this "
+            "value."
         ),
     )
     SENTIMENT_INGESTION_HWM_OVERLAP_HOURS: float = Field(

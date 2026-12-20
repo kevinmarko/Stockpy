@@ -134,11 +134,13 @@ def test_multi_class_filers_are_not_ranked():
                    dei=[_shares("2020-02-01", 300_000.0, "2020-02-14", accn="a1"),
                         _shares("2020-02-01", 700_000.0, "2020-02-14", accn="a1")])
     assert _ep(facts)["status"] == "multi_class"
-    # The same count repeated (an amendment, same value) is one class.
+    # The same count twice in ONE filing: edgar_shares sums the two records (two
+    # classes of 1M, or a doubled count), so it is multi-class and unmeasured,
+    # never a single class at twice its count (batch review 30 br019, 2026-12-20).
     one = _facts(ni=[_annual(2019, 1e6, "2020-02-14")],
                  dei=[_shares("2020-02-01", 1e6, "2020-02-14", accn="a1"),
                       _shares("2020-02-01", 1e6, "2020-02-14", accn="a1")])
-    assert _ep(one)["status"] == "ok"
+    assert _ep(one)["status"] == "multi_class"
     # Two counts for the same date in different filings: one class each time.
     two_filings = _facts(ni=[_annual(2019, 1e6, "2020-02-14")],
                          dei=[_shares("2020-02-01", 1e6, "2020-02-10", accn="a1"),
@@ -217,7 +219,7 @@ def test_a_filing_dated_after_the_signal_day_never_changes_that_day():
         lv.earnings_yield_asof(_base_facts(), raw, splits, pd.Timestamp("2020-08-31"))["ep"]
 
 
-@pytest.mark.parametrize("target", ["ttm_net_income", "share_count"])
+@pytest.mark.parametrize("target", ["ttm_net_income", "share_count_one_filing"])
 def test_the_lookahead_check_catches_a_planted_peek(monkeypatch, target):
     real = getattr(lv, target)
 
@@ -282,3 +284,20 @@ def test_a_filer_that_raises_is_counted_not_fatal(monkeypatch):
     frame = lv.value_inputs_asof({"A": _base_facts()}, pd.DataFrame({"A": [50.0]}, index=[DAY]),
                                  pd.DataFrame({"A": [1.0]}, index=[DAY]), ["A"], DAY)
     assert frame.loc["A", "status"] == "error" and math.isnan(frame.loc["A", "ep"])
+
+
+# --- one filing for the count and its dates (batch review 30 br016, 2026-12-20) ---
+
+def test_br016_l8_takes_the_share_count_and_its_filed_date_from_one_filing():
+    # A 10-K/A filed 2020-03-10 carries an older cover date than the 10-K filed
+    # 2020-02-14. The count edgar_shares picks (the amendment's) must come with
+    # the amendment's filed date, which is what the age and split checks read.
+    facts = _facts(ni=[_annual(2019, 1e6, "2020-02-14")],
+                   dei=[_shares("2020-02-01", 1.1e6, "2020-02-14", accn="k"),
+                        _shares("2019-02-01", 1.0e6, "2020-03-10", accn="amend")])
+    sc = lv.share_count_one_filing(facts, pd.Timestamp("2020-06-30").date())
+    assert (sc["value"], sc["filed"], sc["cover"]) == (pytest.approx(1.0e6), "2020-03-10", "2019-02-01")
+    r = _ep(facts)
+    assert r["shares"] == pytest.approx(1.0e6) and r["shares_filed"] == "2020-03-10"
+    # L2 keeps the old reader, whose filed date comes from the other filing.
+    assert lv.share_count(facts, pd.Timestamp("2020-06-30").date())["filed"] == "2020-02-14"

@@ -422,3 +422,34 @@ Anything else. Run 12 more months with no change, read again.
      against 2021 on), the share-class screen and its 1.25 band, the universe, the E/P screen and
      bands, the books, the gate (rule 4), the registered dates and the dates-move rule, the
      controls and every other rule above.
+
+- 2026-12-20 (batch review 30 br016 and br019; operator: "fix br016 and br019 for L8 too"). This is a
+  **measurement amendment before L8's backtest read**. The read is not frozen: it is held at the point-in-time
+  check, with the operator. The coverage pass frozen on 2026-11-27 is not re-run and keeps the old reader's
+  numbers. Nothing above is edited.
+  - **What changes, and why:**
+    - **The share count, its filed date and its class count come from one filing**
+      (`validation/lab_value.py::share_count_one_filing`, which L11 also uses). Before, the count came from the
+      latest-filed cover page (`extract_shares`), but the filed date and the class count came from the latest
+      *cover date* (`edgar_latest_instant`). A later-filed amendment carrying an older cover date therefore paired
+      one filing's count with another filing's date (br016). The age check and the split factor (rule 7) read
+      that date.
+    - **The multi-class screen counts the records the share count summed, not distinct values.** `extract_shares`
+      sums every record of the filing. So two records with the same value (two equal classes, or a doubled count)
+      read as one class at twice its size (br019); they are now multi-class and unmeasured. This replaces the
+      2026-11-30 note's "the same count repeated is one class" for repeats within one filing. Repeats across two
+      filings on different dates are still one class each time.
+  - **What does not change:**
+    - The sources (dei cover page summed, else the us-gaap instant).
+    - Facts count only from their filed date, so there is no lookahead. The perturbation test now targets the new
+      reader.
+    - Rule 7's split rule: the count's filed date to the signal day.
+    - The share-class market-value screen, every threshold and band, the universe, the books, the gate, the
+      dates and every other rule.
+  - **L2 keeps `lab_value.share_count`.**
+  - **Noted, not changed:** L11 now takes its split factor from the counts' cover dates (br015). L8's rule 7
+    still uses the filed date. A split that goes ex between a count's cover date and its filing would therefore
+    be applied to a count already in pre-split units. Whether L8 follows L11 here is a separate operator
+    decision.
+  - Tests: `tests/test_lab_value.py` covers the same-value repeat in one filing (now multi-class), the
+    one-filing dates, and the lookahead check on the new reader.
