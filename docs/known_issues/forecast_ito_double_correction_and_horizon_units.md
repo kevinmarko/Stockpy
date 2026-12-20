@@ -233,3 +233,11 @@ branches were removed. The inputs are now bounded by `MC_DAILY_MU_MAX = 0.05` an
 (CONSTRAINT #4), which `generate_forecast` / the fallback treat as "no Monte Carlo forecast"
 (excluded from the blend, ledger and band). Tests: `tests/test_forecasting_engine.py`
 (`TestMonteCarlo*`).
+
+## 2026-12 note: the formula is now evaluated in closed form
+
+`run_monte_carlo` no longer simulates the formula above: the sum of T i.i.d. N(mu, sigma^2) daily log
+returns is exactly N(mu*T, sigma^2*T), so the median, mean and p5/p95 are computed directly (no Ito
+term, as fixed here: `mu` is already the mean of the log returns). The values differ from the seeded
+simulation only by its former sampling noise. See `docs/known_issues/forecast_review_2026_12_fixes.md`
+("Follow-ups").

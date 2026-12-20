@@ -258,7 +258,11 @@ class TestGenerateForecastGuards:
         assert engine_bad.pop_guard_stats() == {}  # pop resets
 
     def test_all_models_dropped_takes_the_no_forecast_path(self, monkeypatch):
-        history = _price_series()
+        # A strongly measured drift (t ~ 4 over 260 days) survives
+        # shrink_drift, so the closed-form Monte Carlo median moves off the
+        # price too. (With the default drift=0.0003 the drift shrinks to 0
+        # and the median is EXACTLY the price: see the zero-drift test below.)
+        history = _price_series(drift=0.004)
         # A tiny k clamps every model (every forecast moves at least a little).
         monkeypatch.setattr(settings, "FORECAST_CLAMP_SIGMA_K", 1e-12)
         tracker = _CapturingTracker()
@@ -272,6 +276,21 @@ class TestGenerateForecastGuards:
             assert "monte_carlo" in tracker.recorded[h]  # raw rows still recorded
             assert f"Forecast_{h}_Lower" not in out and f"Forecast_{h}_Upper" not in out
         assert engine.pop_guard_stats()["all_dropped_horizons"] == len(HORIZONS)
+
+    def test_zero_drift_monte_carlo_median_survives_any_clamp(self, monkeypatch):
+        """Closed-form Monte Carlo (2026-12): when shrink_drift sets the drift
+        to 0, the GBM median is exactly today's price, a log move of 0, which
+        no clamp (k * sigma * sqrt(h) > 0) can drop. The cycle then publishes
+        a MEASURED flat forecast (Is_Fallback False), never the fallback, and
+        forecast_alignment scores it 0 through its neutral band."""
+        history = _price_series()  # drift t-stat ~0.3 -> shrunk to exactly 0
+        monkeypatch.setattr(settings, "FORECAST_CLAMP_SIGMA_K", 1e-12)
+        engine = ForecastingEngine(tracker=_CapturingTracker())
+        price = float(history.iloc[-1])
+        out = _run(engine, history)
+        for h in HORIZONS:
+            assert out[f"Forecast_{h}"] == pytest.approx(price, rel=1e-12)
+            assert out[f"Forecast_{h}_Is_Fallback"] is False
 
     def test_missing_garch_sigma_clamps_on_realized_sigma(self, monkeypatch):
         """No GARCH sigma used to SKIP the clamp, so a blown-up model went

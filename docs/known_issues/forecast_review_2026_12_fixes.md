@@ -49,8 +49,15 @@ instead of −10. The advisory goldens changed only for MSFT (−10 → 0, score
 
 ## Follow-ups not done here
 
-- A closed-form Monte Carlo (the GBM median and quantiles are analytic). It moves every band value, so it
-  needs its own cutover.
+- ~~A closed-form Monte Carlo~~ **Done (2026-12-20, follow-up PR).** `run_monte_carlo` now computes the
+  GBM median, mean and p5/p95 exactly (`S0*exp(mu*T)`, `S0*exp(mu*T + sigma^2*T/2)`,
+  `S0*exp(mu*T -/+ 1.6449*sigma*sqrt(T))`) instead of simulating 4000 paths. Values move only by the
+  removed sampling noise (about `0.02*sigma*sqrt(T)` in log terms; e.g. the zero-drift h=30, sigma=2%
+  median goes from 100.06 to exactly 100.00), so the ledger and the band-calibration history stay
+  comparable and no cutover was needed. About 0.8 µs per call instead of about 3.6 ms. `simulations`
+  and `seed` no longer affect the Gaussian result; `FORECAST_MC_RANDOM_SEED` now seeds only the
+  Student-t shadow, which stays simulated (a sum of t shocks has no closed form). Tests:
+  `tests/test_forecast_mc_closed_form.py`.
 - Count how often ≥2 models are admitted: `forecast_errors` rows with `model_name='gated_blend'` whose
   `gate_admitted` contains a comma.
 - Read `--aci` and the QLIKE report on the live ledger and bars (Mac), then decide whether ACI should feed

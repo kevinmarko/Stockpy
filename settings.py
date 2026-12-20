@@ -3469,7 +3469,10 @@ class Settings(BaseSettings):
     FORECAST_MC_RANDOM_SEED: Optional[int] = Field(
         default=42,
         description=(
-            "Seed for run_monte_carlo's np.random.default_rng(), matching "
+            "Seed for the Student-t Monte Carlo shadow's np.random.default_rng() "
+            "(monte_carlo_t, measurement only). The Gaussian run_monte_carlo is "
+            "closed-form since 2026-12 and draws no random numbers, so this seed "
+            "no longer affects MC_Target/MC_Lower/MC_Upper. History: "
             "the codebase's seeded-model determinism convention -- previously the "
             "Monte Carlo path used the unseeded global np.random.normal, so "
             "MC_Target/MC_Lower/MC_Upper wobbled run-to-run by roughly "
