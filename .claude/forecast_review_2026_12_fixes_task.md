@@ -11,5 +11,5 @@
 - [x] Follow-up (c): adaptive conformal band report `--aci`, per-horizon pool (Opus + coordinator)
 - [x] Follow-up (d): DM-type relabel + `scripts/garch_vol_qlike_report.py` (Sonnet)
 - [x] Docs: known_issues doc + index, FEATURE_TIER_HISTORY, signal-engines, forecast_alignment, ito/undercoverage notes
-- [ ] Full forecasting test set + `make local-ci ARGS="--profile quick"`
+- [x] Full forecasting test set + `make local-ci ARGS="--profile quick"`
 - [ ] Walkthrough, push, draft PR, merge when green (operator OK, 2026-12-20)
