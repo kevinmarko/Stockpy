@@ -57,10 +57,12 @@ def test_strategy_engine_buy_range_and_options_overlays_parity(monkeypatch):
     assert result_reit["Action Signal"] in ["BUY", "STRONG BUY"]
     assert "Option Strategy" not in result_reit  # options overlay removed (steps 3d, 4f)
 
-    # Scenario C: JNJ in Neutral HOLD setup (Price = 157.50, flat forecast, weakening trend)
+    # Scenario C: JNJ in Neutral HOLD setup (Price = 157.50, slightly bearish forecast, weakening trend).
+    # 155.00 is -1.6% vs price, outside forecast_alignment's +/-1% neutral band, so it still
+    # scores -10 (a forecast exactly at price now scores 0, which would make this a BUY).
     result_hold = engine.evaluate_security(
         bar=bar_equity, fundamentals=fund_equity, macro=macro_safe,
-        forecast_price=157.50, trend_strength=40.0, atr=2.50
+        forecast_price=155.00, trend_strength=40.0, atr=2.50
     )
     assert result_hold["Action Signal"] == "HOLD"
     assert result_hold["Score"] == 45
