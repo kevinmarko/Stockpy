@@ -35,6 +35,6 @@ A post-merge review of PRs #1718 (re-read: review 29's fix PR), #1719 (review 29
 
 Tests: one regression test per fixed finding, added to `tests/test_paper_lab_ledger.py`, `tests/test_eod_rescale_shadow.py`, `tests/test_watch_alert_outbox.py` and `tests/test_lab_issuance.py`; `tests/test_lab_l7_fetch_reuse.py`'s label assertion is updated. Defaults changed: none. Behaviour changed: a failed synchronous watch push is now retried (br008, under the operator's br004 decision); every other change affects labels, reports or measurement only.
 
-Noticed while fixing br016 for L8 (2026-12-20, not a numbered finding): L8's split rule (rule 7) scales the count from its filed date, while L11 now uses the cover date (br015). The same cover-to-filing split mismatch can affect L8. It is recorded in `docs/experiments/l8_value.md`'s 2026-12-20 note and left for the operator.
+Noticed while fixing br016 for L8 (2026-12-20, not a numbered finding): L8's split rule (rule 7) scaled the count from its filed date, while L11 now uses the cover date (br015), so the same cover-to-filing split mismatch affected L8. **Resolved the same day** (operator: "Align L8 splits too"; branch `l8-split-at-cover-date`). The second 2026-12-20 note in `docs/experiments/l8_value.md` records it.
 
 <!-- batch-review: raised=24 fixed=14 open=2 -->
