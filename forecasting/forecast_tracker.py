@@ -4623,9 +4623,9 @@ class ForecastTracker:
           the number of models in ``gate_admitted``), ``multi_model_days``
           (days with k >= 2), ``multi_model_symbols`` (distinct symbols with
           at least one such day), ``multi_model_sets`` ({"a+b": days} for the
-          k >= 2 days, most common first) and ``unrecorded_days`` (rows whose
-          gate columns are both NULL, e.g. written before F3 stored them;
-          never counted as any k).
+          k >= 2 days, most common first) and ``unrecorded_days`` (rows that
+          record no decision: not a fallback and ``gate_admitted`` NULL, e.g.
+          written before F3 stored the columns; never counted as any k).
 
         ``reason`` explains an empty result (never a fabricated number).
         Never raises (CONSTRAINT #6).
@@ -4687,13 +4687,13 @@ class ForecastTracker:
             multi_symbols: set = set()
             unrecorded = 0
             for sym, fb, adm in zip(gated["symbol"], gated["gate_fallback"], gated["gate_admitted"]):
-                fb_missing = bool(pd.isna(fb))
-                adm_missing = bool(pd.isna(adm))
-                if fb_missing and adm_missing:
+                fell_back = (not pd.isna(fb)) and int(fb) == 1
+                if not fell_back and pd.isna(adm):
+                    # No fallback recorded and no admitted list: the row
+                    # records no decision. Reported, never read as k = 0.
                     unrecorded += 1
                     continue
-                names = [] if (not fb_missing and int(fb) == 1) or adm_missing else sorted(
-                    n for n in str(adm).split(",") if n)
+                names = [] if fell_back else sorted(n for n in str(adm).split(",") if n)
                 k = len(names)
                 size_counts[k] = size_counts.get(k, 0) + 1
                 if k >= 2:

@@ -14,8 +14,9 @@ k ≥ 2. `gate_admitted` stores exactly the models that carried weight, so its l
 ## What changed
 - `forecasting/forecast_tracker.py::gate_side_by_side`: the activity block gains
   `admitted_size_counts` ({k: days}; fallback days are k = 0), `multi_model_days`, `multi_model_symbols`,
-  `multi_model_sets` ({"a+b": days}, names sorted inside a set) and `unrecorded_days` (both gate columns
-  NULL; reported, never counted as any k).
+  `multi_model_sets` ({"a+b": days}, names sorted inside a set) and `unrecorded_days` (rows that record
+  no decision: not a fallback and `gate_admitted` NULL; reported, never counted as any k). Found in
+  self-review: a `gate_fallback = 0` row with a NULL list was first read as k = 0; it is unrecorded now.
 - `scripts/forecast_skill_report.py --gate`: one more line per horizon, e.g.
   `models admitted per day: naive (0) 4 (22.2%), 1 model 11 (61.1%), 2 models 2 (11.1%), ...` and
   `equal-weight shrink can act (>=2 admitted) on 3 of 18 days (16.7%), 1 symbols; most common sets: ...`.

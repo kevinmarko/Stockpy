@@ -782,14 +782,15 @@ class TestGateReport:
         # AAPL: 4 naive fallbacks, 3 single, 2 pairs, 1 triple.
         aapl = (["fb"] * 4 + ["arima"] * 3 + ["holt_winters,arima"] * 2
                 + ["arima,holt_winters,monte_carlo_median"])
-        # MSFT: 8 single, 2 unrecorded (both gate columns NULL).
-        msft = ["monte_carlo_median"] * 8 + [None, None]
+        # MSFT: 7 single, 2 unrecorded (both gate columns NULL) and 1 with
+        # gate_fallback = 0 but gate_admitted NULL: also unrecorded, never k = 0.
+        msft = ["monte_carlo_median"] * 7 + [None, None, "nofb-null"]
         with closing(sqlite3.connect(t._db_path)) as conn, conn:
             for sym, plan in (("AAPL", aapl), ("MSFT", msft)):
                 for d, adm in zip(days, plan):
                     if adm is None:
                         continue  # leave gate_fallback / gate_admitted NULL
-                    fb, names = (1, "") if adm == "fb" else (0, adm)
+                    fb, names = (1, "") if adm == "fb" else (0, None) if adm == "nofb-null" else (0, adm)
                     conn.execute(
                         "UPDATE forecast_errors SET gate_fallback = ?, gate_admitted = ? "
                         "WHERE model_name = 'gated_blend' AND symbol = ? AND forecast_day = ?",
@@ -798,17 +799,17 @@ class TestGateReport:
         rep = build_gate_report([10], window_days=365, db_path=t._db_path)
         act = rep["horizons"][0]["activity"]
         assert act["days"] == 20
-        assert act["admitted_size_counts"] == {0: 4, 1: 11, 2: 2, 3: 1}
-        assert act["unrecorded_days"] == 2
+        assert act["admitted_size_counts"] == {0: 4, 1: 10, 2: 2, 3: 1}
+        assert act["unrecorded_days"] == 3
         assert act["multi_model_days"] == 3
         assert act["multi_model_symbols"] == 1
         # Names are sorted inside a set, so "holt_winters,arima" counts as arima+holt_winters.
         assert act["multi_model_sets"] == {
             "arima+holt_winters": 2, "arima+holt_winters+monte_carlo_median": 1}
         text = render_gate_text(rep)
-        assert "models admitted per day: naive (0) 4 (22.2%), 1 model 11 (61.1%), " \
-               "2 models 2 (11.1%), 3 models 1 (5.6%); 2 rows with no recorded decision" in text
-        assert "equal-weight shrink can act (>=2 admitted) on 3 of 18 days (16.7%), 1 symbols" in text
+        assert "models admitted per day: naive (0) 4 (23.5%), 1 model 10 (58.8%), " \
+               "2 models 2 (11.8%), 3 models 1 (5.9%); 3 rows with no recorded decision" in text
+        assert "equal-weight shrink can act (>=2 admitted) on 3 of 17 days (17.6%), 1 symbols" in text
         assert "most common sets: arima+holt_winters 2, arima+holt_winters+monte_carlo_median 1" in text
 
     def test_admission_size_with_no_recorded_decisions(self, tmp_path):
