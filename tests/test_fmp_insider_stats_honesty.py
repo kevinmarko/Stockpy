@@ -22,6 +22,7 @@ import datetime as _datetime_module
 import itertools
 import json
 import sqlite3
+from contextlib import closing
 from datetime import date, datetime, timedelta, timezone
 from unittest.mock import MagicMock, patch
 
@@ -82,7 +83,7 @@ def _db(store) -> str:
 
 
 def _q(store, sql, *params):
-    with sqlite3.connect(_db(store)) as conn:
+    with closing(sqlite3.connect(_db(store))) as conn, conn:
         return conn.execute(sql, params).fetchall()
 
 
@@ -104,7 +105,7 @@ def _raw(store, symbol="AAPL", year=2025, quarter=4, source="fmp",
     junk filter (how junk got into the live DB before the upsert refused it)."""
     row = _row(symbol, year, quarter, source=source, **kw)
     cols = [c for c in row if c != "symbol"]
-    with sqlite3.connect(_db(store)) as conn:
+    with closing(sqlite3.connect(_db(store))) as conn, conn:
         conn.execute(
             f"INSERT OR REPLACE INTO insider_stats (symbol, fetched_at, {', '.join(cols)}) "
             f"VALUES (?, ?, {', '.join('?' * len(cols))})",
@@ -166,7 +167,7 @@ class TestUndefinedRatioIsNotZero:
 
     def test_rows_stored_before_the_fix_read_back_as_none(self, store):
         store.upsert_insider_stats([_row()])
-        with sqlite3.connect(_db(store)) as conn:  # the legacy vendor 0.0
+        with closing(sqlite3.connect(_db(store))) as conn, conn:  # the legacy vendor 0.0
             conn.execute(
                 "UPDATE insider_stats SET disposed_transactions = 0, "
                 "acquired_disposed_ratio = 0.0"
@@ -175,7 +176,7 @@ class TestUndefinedRatioIsNotZero:
 
     def test_dashboard_ratio_is_nan_for_an_undefined_quarter(self, fmp_on, real_store):
         real_store.upsert_insider_stats([_row(year=2020, quarter=1)])
-        with sqlite3.connect(_db(real_store)) as conn:
+        with closing(sqlite3.connect(_db(real_store))) as conn, conn:
             conn.execute(
                 "UPDATE insider_stats SET disposed_transactions = 0, "
                 "acquired_disposed_ratio = 0.0"
@@ -381,7 +382,7 @@ class TestZeroSettingIsHonored:
         fetch.assert_not_called()  # fresh: not due
 
         two_days = (datetime.now(timezone.utc) - timedelta(days=2)).isoformat()
-        with sqlite3.connect(_db(real_store)) as conn:
+        with closing(sqlite3.connect(_db(real_store))) as conn, conn:
             conn.execute("UPDATE insider_stats SET fetched_at = ?", (two_days,))
         with patch("data.fmp_feeds_market.fetch_insider_stats", return_value=None) as fetch:
             _apply_fmp_insider(pd.DataFrame({"Symbol": ["AAPL"]}))
@@ -418,7 +419,7 @@ class TestCikIsStored:
 
     def test_an_existing_db_gets_the_column_added_in_place(self, tmp_path):
         db = str(tmp_path / "legacy.db")
-        with sqlite3.connect(db) as conn:  # the pre-cik schema, with a stored row
+        with closing(sqlite3.connect(db)) as conn, conn:  # the pre-cik schema, with a stored row
             conn.execute(
                 """CREATE TABLE insider_stats (
                     symbol TEXT NOT NULL, year INTEGER NOT NULL, quarter INTEGER NOT NULL,
@@ -475,7 +476,7 @@ class TestVersionHistory:
         self, store,
     ):
         store.upsert_insider_stats([_row(total_purchases=2)])
-        with sqlite3.connect(_db(store)) as conn:  # as if stored before this PR
+        with closing(sqlite3.connect(_db(store))) as conn, conn:  # as if stored before this PR
             conn.execute("DELETE FROM insider_stats_versions")
             conn.execute("UPDATE insider_stats SET fetched_at = '2026-08-12T00:00:00+00:00'")
         store.upsert_insider_stats([_row(total_purchases=6)])
@@ -487,7 +488,7 @@ class TestVersionHistory:
         """Pre-fix rows carry the vendor 0.0 ratio and no cik; refreshing them
         with the same figures (ratio now NULL, cik now known) is not a change."""
         store.upsert_insider_stats([_row(disposed_transactions=0, acquired_disposed_ratio=None)])
-        with sqlite3.connect(_db(store)) as conn:
+        with closing(sqlite3.connect(_db(store))) as conn, conn:
             conn.execute("DELETE FROM insider_stats_versions")
             conn.execute("UPDATE insider_stats SET acquired_disposed_ratio = 0.0")
         store.upsert_insider_stats([
@@ -505,7 +506,7 @@ class TestVersionHistory:
         """Old rows may hold total_acquired/total_disposed as the ratio; the
         ratio is derived from the counts and is not compared."""
         store.upsert_insider_stats([_row()])  # counts 4 / 8
-        with sqlite3.connect(_db(store)) as conn:
+        with closing(sqlite3.connect(_db(store))) as conn, conn:
             conn.execute("DELETE FROM insider_stats_versions")
             conn.execute("UPDATE insider_stats SET acquired_disposed_ratio = 0.123")
         store.upsert_insider_stats([_row()])  # same counts, ratio now 0.5
@@ -581,7 +582,7 @@ class TestPruneInsiderJunk:
         """A symbol whose only recent row is junk keeps its 'fetched' stamp."""
         _raw(store, "ZZZ", 2031, 4)
         stamp = "2026-11-30T12:00:00+00:00"
-        with sqlite3.connect(_db(store)) as conn:
+        with closing(sqlite3.connect(_db(store))) as conn, conn:
             conn.execute("UPDATE insider_stats SET fetched_at = ?", (stamp,))
         assert store.latest_insider_fetched_at("ZZZ") == stamp
         report = store.prune_insider_junk(dry_run=False, as_of=self.AS_OF)
@@ -602,7 +603,7 @@ class TestPruneInsiderJunk:
 
     def test_apply_nulls_the_vendor_zero_ratio_and_never_touches_versions(self, store):
         store.upsert_insider_stats([_row()])
-        with sqlite3.connect(_db(store)) as conn:
+        with closing(sqlite3.connect(_db(store))) as conn, conn:
             conn.execute(
                 "UPDATE insider_stats SET disposed_transactions = 0, "
                 "acquired_disposed_ratio = 0.0"
@@ -671,7 +672,7 @@ class TestReviewRound:
         import data.historical_store as hs
 
         db = str(tmp_path / "legacy_cik.db")
-        with sqlite3.connect(db) as conn:
+        with closing(sqlite3.connect(db)) as conn, conn:
             conn.execute(
                 """CREATE TABLE insider_stats (
                     symbol TEXT NOT NULL, year INTEGER NOT NULL, quarter INTEGER NOT NULL,

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import itertools
 import sqlite3
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -36,7 +37,7 @@ class TestSentimentAuditDDL:
         and TestRagIndexedDocs (the case id is the class it came from)."""
         db = str(tmp_path / "sentiment.db")
         HistoricalStore(db_path=db)
-        with sqlite3.connect(db) as conn:
+        with closing(sqlite3.connect(db)) as conn, conn:
             row = conn.execute(
                 "SELECT name FROM sqlite_master WHERE type='table' "
                 "AND name=?",
@@ -54,7 +55,7 @@ class TestSentimentAuditDDL:
         """C2 fix: symbol is a free-text dimension, no FK to account_positions."""
         db = str(tmp_path / "sentiment.db")
         HistoricalStore(db_path=db)
-        with sqlite3.connect(db) as conn:
+        with closing(sqlite3.connect(db)) as conn, conn:
             fks = conn.execute("PRAGMA foreign_key_list(sentiment_ingestion_audit)").fetchall()
         assert fks == []
 
@@ -123,7 +124,7 @@ class TestSaveSentimentDocuments:
         store = HistoricalStore(db_path=db)
         store.save_sentiment_documents([self._base_doc()])
 
-        with sqlite3.connect(db) as conn:
+        with closing(sqlite3.connect(db)) as conn, conn:
             row = conn.execute(
                 "SELECT symbol, source_name, trading_day, raw_sentiment_score, "
                 "s_authority, credibility_weight, is_bot, final_weighted_score "
@@ -148,7 +149,7 @@ class TestSaveSentimentDocuments:
             final_weighted_score=0.45,
         )])
 
-        with sqlite3.connect(db) as conn:
+        with closing(sqlite3.connect(db)) as conn, conn:
             row = conn.execute(
                 "SELECT author_handle, s_authority, s_humanity, s_verification, "
                 "credibility_weight, is_bot, final_weighted_score "
@@ -164,7 +165,7 @@ class TestSaveSentimentDocuments:
             self._base_doc(symbol="AAPL"),
             self._base_doc(symbol="MSFT", raw_sentiment_score=-0.3),
         ])
-        with sqlite3.connect(db) as conn:
+        with closing(sqlite3.connect(db)) as conn, conn:
             count = conn.execute("SELECT COUNT(*) FROM sentiment_ingestion_audit").fetchone()[0]
         assert count == 2
 
@@ -173,7 +174,7 @@ class TestSaveSentimentDocuments:
         store = HistoricalStore(db_path=db)
         store.save_sentiment_documents([])  # must not raise
 
-        with sqlite3.connect(db) as conn:
+        with closing(sqlite3.connect(db)) as conn, conn:
             count = conn.execute("SELECT COUNT(*) FROM sentiment_ingestion_audit").fetchone()[0]
         assert count == 0
 
@@ -198,7 +199,7 @@ class TestSaveSentimentDocuments:
             as_of=datetime(2026, 7, 21, 20, 1, tzinfo=timezone.utc),  # 16:01 ET
         )])
 
-        with sqlite3.connect(db) as conn:
+        with closing(sqlite3.connect(db)) as conn, conn:
             trading_day = conn.execute(
                 "SELECT trading_day FROM sentiment_ingestion_audit"
             ).fetchone()[0]
@@ -568,7 +569,7 @@ class TestVerificationMethodColumn:
     def test_column_created_on_fresh_db(self, tmp_path):
         db = str(tmp_path / "sentiment.db")
         HistoricalStore(db_path=db)
-        with sqlite3.connect(db) as conn:
+        with closing(sqlite3.connect(db)) as conn, conn:
             cols = {row[1] for row in conn.execute("PRAGMA table_info(sentiment_ingestion_audit)")}
         assert "verification_method" in cols
 
@@ -576,7 +577,7 @@ class TestVerificationMethodColumn:
         db = str(tmp_path / "sentiment.db")
         store = HistoricalStore(db_path=db)
         store.save_sentiment_documents([self._base_doc()])
-        with sqlite3.connect(db) as conn:
+        with closing(sqlite3.connect(db)) as conn, conn:
             row = conn.execute("SELECT verification_method FROM sentiment_ingestion_audit").fetchone()
         assert row[0] == "placeholder"
 
@@ -584,7 +585,7 @@ class TestVerificationMethodColumn:
         db = str(tmp_path / "sentiment.db")
         store = HistoricalStore(db_path=db)
         store.save_sentiment_documents([self._base_doc(verification_method="llm")])
-        with sqlite3.connect(db) as conn:
+        with closing(sqlite3.connect(db)) as conn, conn:
             row = conn.execute("SELECT verification_method FROM sentiment_ingestion_audit").fetchone()
         assert row[0] == "llm"
 
@@ -593,7 +594,7 @@ class TestVerificationMethodColumn:
         next HistoricalStore construction -- idempotent ALTER TABLE."""
         db = str(tmp_path / "sentiment.db")
         # Simulate a pre-PR2 DB: build the table WITHOUT verification_method.
-        with sqlite3.connect(db) as conn:
+        with closing(sqlite3.connect(db)) as conn, conn:
             conn.execute("""
                 CREATE TABLE sentiment_ingestion_audit (
                     ingest_id             INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -618,7 +619,7 @@ class TestVerificationMethodColumn:
         # Constructing a HistoricalStore against this pre-migration DB must
         # not raise, and must add the missing column idempotently.
         store = HistoricalStore(db_path=db)
-        with sqlite3.connect(db) as conn:
+        with closing(sqlite3.connect(db)) as conn, conn:
             cols = {row[1] for row in conn.execute("PRAGMA table_info(sentiment_ingestion_audit)")}
         assert "verification_method" in cols
 
@@ -627,7 +628,7 @@ class TestVerificationMethodColumn:
 
         # And the write path still works post-migration.
         store.save_sentiment_documents([self._base_doc()])
-        with sqlite3.connect(db) as conn:
+        with closing(sqlite3.connect(db)) as conn, conn:
             count = conn.execute("SELECT COUNT(*) FROM sentiment_ingestion_audit").fetchone()[0]
         assert count == 1
 
@@ -845,14 +846,14 @@ class TestRagIndexedDocs:
         )
         ingest_id = pending[0]["ingest_id"]
 
-        with sqlite3.connect(db) as conn:
+        with closing(sqlite3.connect(db)) as conn, conn:
             before = conn.execute(
                 "SELECT * FROM sentiment_ingestion_audit WHERE ingest_id = ?", (ingest_id,)
             ).fetchone()
 
         store.record_rag_indexed_doc(ingest_id=ingest_id, doc_hash="h", faiss_row=ingest_id)
 
-        with sqlite3.connect(db) as conn:
+        with closing(sqlite3.connect(db)) as conn, conn:
             after = conn.execute(
                 "SELECT * FROM sentiment_ingestion_audit WHERE ingest_id = ?", (ingest_id,)
             ).fetchone()

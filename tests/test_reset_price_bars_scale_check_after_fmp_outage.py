@@ -12,6 +12,7 @@ the store's clock seam is pinned; fully offline.
 from __future__ import annotations
 
 import sqlite3
+from contextlib import closing
 from datetime import datetime, timezone
 
 import pandas as pd
@@ -46,12 +47,12 @@ def _write(store, monkeypatch, symbol: str, source: str, fetched_utc: str, *, ch
 
 
 def _dump(db: str, table: str) -> list:
-    with sqlite3.connect(db) as conn:
+    with closing(sqlite3.connect(db)) as conn, conn:
         return conn.execute(f"SELECT * FROM {table} ORDER BY 1, 2").fetchall()  # nosec B608 - fixed table names
 
 
 def _checked(db: str) -> set:
-    with sqlite3.connect(db) as conn:
+    with closing(sqlite3.connect(db)) as conn, conn:
         return {r[0] for r in conn.execute("SELECT symbol FROM price_bars_scale_check")}
 
 
@@ -127,7 +128,7 @@ def test_since_is_compared_as_an_instant_whatever_the_stored_offset(tmp_path, mo
     store = HistoricalStore(db_path=db)
     for sym in ("AFTER", "BEFORE", "NAIVE", "JUNK"):
         _write(store, monkeypatch, sym, "yfinance", "2026-11-28T21:00:00+00:00")
-    with sqlite3.connect(db) as conn:
+    with closing(sqlite3.connect(db)) as conn, conn:
         for sym, fetched in (
             ("AFTER", "2026-11-30T14:30:00-05:00"),   # 19:30Z
             ("BEFORE", "2026-11-30T13:59:00-05:00"),  # 18:59Z

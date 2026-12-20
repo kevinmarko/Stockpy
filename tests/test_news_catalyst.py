@@ -662,11 +662,12 @@ class TestHistoricalStoreFinbertScoreCache:
 
     def test_table_created_on_init(self, tmp_path):
         import sqlite3
+        from contextlib import closing
         from data.historical_store import HistoricalStore
 
         db = str(tmp_path / "finbert.db")
         HistoricalStore(db_path=db)
-        with sqlite3.connect(db) as conn:
+        with closing(sqlite3.connect(db)) as conn, conn:
             row = conn.execute(
                 "SELECT name FROM sqlite_master WHERE type='table' AND name='finbert_score_cache'"
             ).fetchone()
@@ -701,12 +702,13 @@ class TestHistoricalStoreFinbertScoreCache:
 
     def test_empty_scores_is_a_noop(self, tmp_path):
         import sqlite3
+        from contextlib import closing
         from data.historical_store import HistoricalStore
 
         db = str(tmp_path / "finbert5.db")
         store = HistoricalStore(db_path=db)
         store.save_finbert_scores({})  # must not raise
-        with sqlite3.connect(db) as conn:
+        with closing(sqlite3.connect(db)) as conn, conn:
             count = conn.execute("SELECT COUNT(*) FROM finbert_score_cache").fetchone()[0]
         assert count == 0
 
@@ -741,11 +743,12 @@ class TestHistoricalStoreFinbertScoreCache:
         fabricated 0.0 for a missing component), so the caller re-scores
         the headline fresh instead of trusting a malformed cached value."""
         import sqlite3
+        from contextlib import closing
         from data.historical_store import HistoricalStore
 
         db = str(tmp_path / "finbert8.db")
         store = HistoricalStore(db_path=db)
-        with sqlite3.connect(db) as conn:
+        with closing(sqlite3.connect(db)) as conn, conn:
             conn.execute(
                 "INSERT INTO finbert_score_cache "
                 "(content_hash, positive, neutral, negative, scored_at) "
@@ -773,11 +776,12 @@ class TestHistoricalStoreFinbertScoreCache:
 
     def test_count_finbert_scores_since_filters_by_scored_at(self, tmp_path):
         import sqlite3
+        from contextlib import closing
         from data.historical_store import HistoricalStore
 
         db = str(tmp_path / "finbert11.db")
         store = HistoricalStore(db_path=db)
-        with sqlite3.connect(db) as conn:
+        with closing(sqlite3.connect(db)) as conn, conn:
             conn.execute(
                 "INSERT INTO finbert_score_cache "
                 "(content_hash, positive, neutral, negative, scored_at) "

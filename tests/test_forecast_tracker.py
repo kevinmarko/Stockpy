@@ -101,8 +101,9 @@ class TestTableCreation:
     def test_table_created_on_init(self, tmp_path):
         tracker = _make_tracker(tmp_path)
         import sqlite3
+        from contextlib import closing
         db = os.path.join(str(tmp_path), "test_tracker.db")
-        with sqlite3.connect(db) as conn:
+        with closing(sqlite3.connect(db)) as conn, conn:
             cursor = conn.execute(
                 "SELECT name FROM sqlite_master WHERE type='table' AND name='forecast_errors'"
             )
@@ -112,8 +113,9 @@ class TestTableCreation:
     def test_table_has_required_columns(self, tmp_path):
         tracker = _make_tracker(tmp_path)
         import sqlite3
+        from contextlib import closing
         db = os.path.join(str(tmp_path), "test_tracker.db")
-        with sqlite3.connect(db) as conn:
+        with closing(sqlite3.connect(db)) as conn, conn:
             cursor = conn.execute("PRAGMA table_info(forecast_errors)")
             cols = {r[1] for r in cursor.fetchall()}
         required = {
@@ -125,8 +127,9 @@ class TestTableCreation:
     def test_index_created(self, tmp_path):
         tracker = _make_tracker(tmp_path)
         import sqlite3
+        from contextlib import closing
         db = os.path.join(str(tmp_path), "test_tracker.db")
-        with sqlite3.connect(db) as conn:
+        with closing(sqlite3.connect(db)) as conn, conn:
             cursor = conn.execute(
                 "SELECT name FROM sqlite_master WHERE type='index' "
                 "AND name='idx_fe_symbol_model_horizon'"
@@ -243,11 +246,12 @@ class TestUpdateActuals:
 
     def test_squared_error_written_correctly(self, tmp_path):
         import sqlite3
+        from contextlib import closing
         tracker = _make_tracker(tmp_path)
         ts = _bdays_ago(31)
         tracker.record_forecasts("AAPL", 30, {MODEL_ARIMA: 150.0}, ts)
         tracker.update_actuals("AAPL", 30, 160.0, datetime.now(timezone.utc))
-        with sqlite3.connect(tracker._db_path) as conn:
+        with closing(sqlite3.connect(tracker._db_path)) as conn, conn:
             row = conn.execute(
                 "SELECT squared_error FROM forecast_errors WHERE model_name='arima'"
             ).fetchone()
@@ -305,7 +309,8 @@ class TestUpdateActualsDueDateLookup:
         assert n == 1
         fake_store.get_bars.assert_called_once()
         import sqlite3
-        with sqlite3.connect(tracker._db_path) as conn:
+        from contextlib import closing
+        with closing(sqlite3.connect(tracker._db_path)) as conn, conn:
             row = conn.execute(
                 "SELECT actual_price, squared_error FROM forecast_errors WHERE model_name='arima'"
             ).fetchone()
@@ -385,12 +390,13 @@ class TestUpdateActualsDueDateLookup:
 
 def _arima_actual(tracker: ForecastTracker, horizon=None):
     import sqlite3
+    from contextlib import closing
     sql = "SELECT actual_price FROM forecast_errors WHERE model_name='arima'"
     params: tuple = ()
     if horizon is not None:
         sql += " AND horizon_days = ?"
         params = (horizon,)
-    with sqlite3.connect(tracker._db_path) as conn:
+    with closing(sqlite3.connect(tracker._db_path)) as conn, conn:
         row = conn.execute(sql, params).fetchone()
     return None if row is None else row[0]
 
@@ -575,10 +581,11 @@ class TestGetSkillWeights:
         """Rows older than window_days should not count toward skill."""
         tracker = _make_tracker(tmp_path)
         import sqlite3
+        from contextlib import closing
         # Manually insert a completed row with forecast_ts older than 60 days
         old_ts = (_bdays_ago(90)).isoformat()
         now_iso = datetime.now(timezone.utc).isoformat()
-        with sqlite3.connect(tracker._db_path) as conn:
+        with closing(sqlite3.connect(tracker._db_path)) as conn, conn:
             conn.execute(
                 "INSERT INTO forecast_errors (symbol, model_name, horizon_days, forecast_ts, "
                 "forecast_price, actual_price, squared_error, recorded_at) "
@@ -625,6 +632,7 @@ class TestGetSkillWeights:
         not: HW is absent from the weights (not 0.0) and does not drag ARIMA
         back to a cold-start split."""
         import sqlite3
+        from contextlib import closing
         tracker = _make_tracker(tmp_path)
         now = datetime.now(timezone.utc)
         rows = []
@@ -634,7 +642,7 @@ class TestGetSkillWeights:
         for i in range(40):
             ts = _bdays_ago(12 + i).isoformat()
             rows.append(("AAPL", MODEL_HOLT_WINTERS, 10, ts, 100.5, 100.0, 0.25, ts))
-        with sqlite3.connect(tracker._db_path) as conn:
+        with closing(sqlite3.connect(tracker._db_path)) as conn, conn:
             conn.executemany(
                 "INSERT INTO forecast_errors (symbol, model_name, horizon_days, forecast_ts, "
                 "forecast_price, actual_price, squared_error, recorded_at) "
@@ -655,6 +663,7 @@ class TestGetSkillWeights:
         forecast_day) collapse to the LAST row of the day, for both the
         effective count and the MSE."""
         import sqlite3
+        from contextlib import closing
         tracker = _make_tracker(tmp_path)
         now = datetime.now(timezone.utc)
         rows = []
@@ -665,7 +674,7 @@ class TestGetSkillWeights:
                 rows.append(("AAPL", MODEL_ARIMA, 10, ts, 102.0, 100.0, se, ts))
             ts = day_ts.isoformat()
             rows.append(("AAPL", MODEL_MONTE_CARLO, 10, ts, 103.0, 100.0, 9.0, ts))
-        with sqlite3.connect(tracker._db_path) as conn:
+        with closing(sqlite3.connect(tracker._db_path)) as conn, conn:
             conn.executemany(
                 "INSERT INTO forecast_errors (symbol, model_name, horizon_days, forecast_ts, "
                 "forecast_price, actual_price, squared_error, recorded_at) "
@@ -851,9 +860,10 @@ class TestGetErrorByModel:
     def test_window_excludes_old_rows(self, tmp_path):
         tracker = _make_tracker(tmp_path)
         import sqlite3
+        from contextlib import closing
         old_ts = (_bdays_ago(90)).isoformat()
         now_iso = datetime.now(timezone.utc).isoformat()
-        with sqlite3.connect(tracker._db_path) as conn:
+        with closing(sqlite3.connect(tracker._db_path)) as conn, conn:
             conn.execute(
                 "INSERT INTO forecast_errors (symbol, model_name, horizon_days, forecast_ts, "
                 "forecast_price, actual_price, squared_error, recorded_at) "
@@ -879,12 +889,13 @@ class TestGetErrorByModel:
         Asserts the schema is exactly the documented 11 columns while
         get_error_by_model still returns a real MAE."""
         import sqlite3
+        from contextlib import closing
         tracker = _make_tracker(tmp_path)
         ts = _bdays_ago(31)
         tracker.record_forecasts("AAPL", 30, {MODEL_ARIMA: 100.0}, ts)
         tracker.update_actuals("AAPL", 30, 108.0, datetime.now(timezone.utc))
 
-        with sqlite3.connect(tracker._db_path) as conn:
+        with closing(sqlite3.connect(tracker._db_path)) as conn, conn:
             cols = {r[1] for r in conn.execute("PRAGMA table_info(forecast_errors)").fetchall()}
         assert cols == {
             "id", "symbol", "model_name", "horizon_days", "forecast_ts",
@@ -1380,13 +1391,14 @@ class TestRecordForecastsModelBounds:
 
     def test_bounds_persisted_for_recorded_model(self, tmp_path):
         import sqlite3
+        from contextlib import closing
         tracker = _make_tracker(tmp_path)
         ts = datetime.now(timezone.utc)
         tracker.record_forecasts(
             "AAPL", 30, {MODEL_MONTE_CARLO: 100.0}, ts,
             model_bounds={MODEL_MONTE_CARLO: (90.0, 110.0)},
         )
-        with sqlite3.connect(tracker._db_path) as conn:
+        with closing(sqlite3.connect(tracker._db_path)) as conn, conn:
             row = conn.execute(
                 "SELECT forecast_lower, forecast_upper FROM forecast_errors WHERE model_name = ?",
                 (MODEL_MONTE_CARLO,),
@@ -1395,13 +1407,14 @@ class TestRecordForecastsModelBounds:
 
     def test_model_absent_from_bounds_dict_gets_null(self, tmp_path):
         import sqlite3
+        from contextlib import closing
         tracker = _make_tracker(tmp_path)
         ts = datetime.now(timezone.utc)
         tracker.record_forecasts(
             "AAPL", 30, {MODEL_ARIMA: 150.0}, ts,
             model_bounds={MODEL_MONTE_CARLO: (90.0, 110.0)},  # ARIMA isn't a key here
         )
-        with sqlite3.connect(tracker._db_path) as conn:
+        with closing(sqlite3.connect(tracker._db_path)) as conn, conn:
             row = conn.execute(
                 "SELECT forecast_lower, forecast_upper FROM forecast_errors WHERE model_name = ?",
                 (MODEL_ARIMA,),
@@ -1410,11 +1423,12 @@ class TestRecordForecastsModelBounds:
 
     def test_default_model_bounds_none_gets_null_for_every_model(self, tmp_path):
         import sqlite3
+        from contextlib import closing
         tracker = _make_tracker(tmp_path)
         ts = datetime.now(timezone.utc)
         # model_bounds omitted entirely -- defaults to None.
         tracker.record_forecasts("AAPL", 30, {MODEL_ARIMA: 150.0, MODEL_MONTE_CARLO: 152.0}, ts)
-        with sqlite3.connect(tracker._db_path) as conn:
+        with closing(sqlite3.connect(tracker._db_path)) as conn, conn:
             rows = conn.execute(
                 "SELECT forecast_lower, forecast_upper FROM forecast_errors"
             ).fetchall()
@@ -1422,13 +1436,14 @@ class TestRecordForecastsModelBounds:
 
     def test_non_finite_lower_bound_treated_as_absent(self, tmp_path):
         import sqlite3
+        from contextlib import closing
         tracker = _make_tracker(tmp_path)
         ts = datetime.now(timezone.utc)
         tracker.record_forecasts(
             "AAPL", 30, {MODEL_MONTE_CARLO: 100.0}, ts,
             model_bounds={MODEL_MONTE_CARLO: (float("nan"), 110.0)},
         )
-        with sqlite3.connect(tracker._db_path) as conn:
+        with closing(sqlite3.connect(tracker._db_path)) as conn, conn:
             row = conn.execute(
                 "SELECT forecast_lower, forecast_upper FROM forecast_errors WHERE model_name = ?",
                 (MODEL_MONTE_CARLO,),
@@ -1437,13 +1452,14 @@ class TestRecordForecastsModelBounds:
 
     def test_non_finite_upper_bound_also_treated_as_absent(self, tmp_path):
         import sqlite3
+        from contextlib import closing
         tracker = _make_tracker(tmp_path)
         ts = datetime.now(timezone.utc)
         tracker.record_forecasts(
             "AAPL", 30, {MODEL_MONTE_CARLO: 100.0}, ts,
             model_bounds={MODEL_MONTE_CARLO: (90.0, float("inf"))},
         )
-        with sqlite3.connect(tracker._db_path) as conn:
+        with closing(sqlite3.connect(tracker._db_path)) as conn, conn:
             row = conn.execute(
                 "SELECT forecast_lower, forecast_upper FROM forecast_errors WHERE model_name = ?",
                 (MODEL_MONTE_CARLO,),
@@ -1454,6 +1470,7 @@ class TestRecordForecastsModelBounds:
         """Recording several models in one call where only one has bounds --
         only that model's row gets bounds, the others stay NULL/NULL."""
         import sqlite3
+        from contextlib import closing
         tracker = _make_tracker(tmp_path)
         ts = datetime.now(timezone.utc)
         tracker.record_forecasts(
@@ -1462,7 +1479,7 @@ class TestRecordForecastsModelBounds:
             ts,
             model_bounds={MODEL_MONTE_CARLO: (140.0, 165.0)},
         )
-        with sqlite3.connect(tracker._db_path) as conn:
+        with closing(sqlite3.connect(tracker._db_path)) as conn, conn:
             by_model = {
                 r[0]: (r[1], r[2])
                 for r in conn.execute(
@@ -1517,6 +1534,7 @@ class TestSchemaMigration:
 
     def test_migrates_old_schema_preserving_data(self, tmp_path):
         import sqlite3
+        from contextlib import closing
         db = os.path.join(str(tmp_path), "old_schema.db")
 
         # Simulate a pre-existing DB written by an older build of this class.
@@ -1533,7 +1551,7 @@ class TestSchemaMigration:
         raw_conn.commit()
         raw_conn.close()
 
-        with sqlite3.connect(db) as pre_check:
+        with closing(sqlite3.connect(db)) as pre_check, pre_check:
             pre_cols = {r[1] for r in pre_check.execute("PRAGMA table_info(forecast_errors)").fetchall()}
         assert "forecast_lower" not in pre_cols
         assert "forecast_upper" not in pre_cols
@@ -1542,7 +1560,7 @@ class TestSchemaMigration:
         tracker = ForecastTracker(db_path=db)
 
         # (b) PRAGMA table_info now shows all 11 columns.
-        with sqlite3.connect(db) as check_conn:
+        with closing(sqlite3.connect(db)) as check_conn, check_conn:
             cols = {r[1] for r in check_conn.execute("PRAGMA table_info(forecast_errors)").fetchall()}
         assert cols == self._NEW_COLUMNS
 
@@ -1553,7 +1571,7 @@ class TestSchemaMigration:
         assert rows[0]["model_name"] == MODEL_ARIMA
         assert rows[0]["rmse"] == pytest.approx(10.0, abs=1e-6)  # sqrt(100)
 
-        with sqlite3.connect(db) as check_conn:
+        with closing(sqlite3.connect(db)) as check_conn, check_conn:
             old_row = check_conn.execute(
                 "SELECT symbol, forecast_price, actual_price, forecast_lower, forecast_upper "
                 "FROM forecast_errors WHERE model_name = ?",
@@ -1572,7 +1590,7 @@ class TestSchemaMigration:
             "MSFT", 30, {MODEL_MONTE_CARLO: 300.0}, ts,
             model_bounds={MODEL_MONTE_CARLO: (290.0, 310.0)},
         )
-        with sqlite3.connect(db) as check_conn:
+        with closing(sqlite3.connect(db)) as check_conn, check_conn:
             new_row = check_conn.execute(
                 "SELECT forecast_lower, forecast_upper FROM forecast_errors WHERE symbol = 'MSFT'"
             ).fetchone()
@@ -1583,13 +1601,14 @@ class TestSchemaMigration:
         second ForecastTracker instance in the same process) must not raise
         (no 'duplicate column name' error) and leaves the schema untouched."""
         import sqlite3
+        from contextlib import closing
         db = os.path.join(str(tmp_path), "already_new.db")
         ForecastTracker(db_path=db)  # first construction -> fresh 11-column schema
 
         # Second construction against the SAME already-migrated db.
         tracker2 = ForecastTracker(db_path=db)
 
-        with sqlite3.connect(db) as conn:
+        with closing(sqlite3.connect(db)) as conn, conn:
             cols = {r[1] for r in conn.execute("PRAGMA table_info(forecast_errors)").fetchall()}
         assert cols == self._NEW_COLUMNS
 
@@ -1682,9 +1701,10 @@ class TestCoverageReport:
     def test_window_excludes_old_rows(self, tmp_path):
         tracker = _make_tracker(tmp_path)
         import sqlite3
+        from contextlib import closing
         old_ts = (_bdays_ago(90)).isoformat()
         now_iso = datetime.now(timezone.utc).isoformat()
-        with sqlite3.connect(tracker._db_path) as conn:
+        with closing(sqlite3.connect(tracker._db_path)) as conn, conn:
             conn.execute(
                 "INSERT INTO forecast_errors (symbol, model_name, horizon_days, forecast_ts, "
                 "forecast_price, actual_price, squared_error, forecast_lower, forecast_upper, recorded_at) "

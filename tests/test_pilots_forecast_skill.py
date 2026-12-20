@@ -216,11 +216,12 @@ class TestSkillWeightsUseLiveBlendWindow:
     @staticmethod
     def _seed_old_completed(db_path: str, days_ago: int, n: int) -> None:
         import sqlite3
+        from contextlib import closing
         from datetime import timedelta
 
         ForecastTracker(db_path=db_path)
         now = datetime.now(timezone.utc)
-        with sqlite3.connect(db_path) as conn:
+        with closing(sqlite3.connect(db_path)) as conn, conn:
             for i in range(n):
                 ts = (now - timedelta(days=days_ago + i)).isoformat()
                 conn.execute(

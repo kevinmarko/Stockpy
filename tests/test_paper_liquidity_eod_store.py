@@ -10,6 +10,7 @@ real ``LOCAL_DATA_ROOT``.
 from __future__ import annotations
 
 import sqlite3
+from contextlib import closing
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
@@ -200,7 +201,7 @@ def test_symbol_not_in_the_store_falls_through(env):
 
 def test_rescale_pending_symbol_is_not_served(env):
     _seed(env)
-    with sqlite3.connect(str(env.db)) as c:
+    with closing(sqlite3.connect(str(env.db))) as c, c:
         c.execute("UPDATE eod_coverage SET status = ? WHERE symbol = ?", (ebs.STATUS_RESCALE_PENDING, SYM))
     _provider_answers(env)
 

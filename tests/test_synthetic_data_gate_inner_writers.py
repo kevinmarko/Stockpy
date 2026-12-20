@@ -27,6 +27,7 @@ import asyncio
 import json
 import socket
 import sqlite3
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -91,7 +92,7 @@ class _OfflineProvider:
 def _count(db: Path, table: str, where: str = "") -> int:
     if not db.exists():
         return 0
-    with sqlite3.connect(db) as conn:
+    with closing(sqlite3.connect(db)) as conn, conn:
         exists = conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)
         ).fetchone()
@@ -103,7 +104,7 @@ def _count(db: Path, table: str, where: str = "") -> int:
 def _seeded_actual(db: Path) -> Any:
     if _count(db, "forecast_errors") == 0:
         return "missing"
-    with sqlite3.connect(db) as conn:
+    with closing(sqlite3.connect(db)) as conn, conn:
         row = conn.execute(
             "SELECT actual_price FROM forecast_errors WHERE forecast_price = ?",
             (_SEEDED_FORECAST_PRICE,),

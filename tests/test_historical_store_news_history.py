@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import math
 import sqlite3
+from contextlib import closing
 from datetime import datetime, timezone
 
 import pytest
@@ -19,7 +20,7 @@ class TestNewsHistoryDDL:
     def test_table_created_on_init(self, tmp_path):
         db = str(tmp_path / "news.db")
         HistoricalStore(db_path=db)
-        with sqlite3.connect(db) as conn:
+        with closing(sqlite3.connect(db)) as conn, conn:
             row = conn.execute(
                 "SELECT name FROM sqlite_master WHERE type='table' AND name='news_history'"
             ).fetchone()
@@ -40,7 +41,7 @@ class TestSaveNewsSentiment:
 
         store.save_news_sentiment({"AAPL": 0.42, "MSFT": -0.15}, as_of, source="finbert")
 
-        with sqlite3.connect(db) as conn:
+        with closing(sqlite3.connect(db)) as conn, conn:
             rows = conn.execute(
                 "SELECT symbol, as_of, score, source FROM news_history ORDER BY symbol"
             ).fetchall()
@@ -54,7 +55,7 @@ class TestSaveNewsSentiment:
         store = HistoricalStore(db_path=db)
         store.save_news_sentiment({"AAPL": float("nan")}, datetime.now(timezone.utc))
 
-        with sqlite3.connect(db) as conn:
+        with closing(sqlite3.connect(db)) as conn, conn:
             row = conn.execute("SELECT score FROM news_history WHERE symbol='AAPL'").fetchone()
         assert row[0] is None
 
@@ -66,7 +67,7 @@ class TestSaveNewsSentiment:
         store.save_news_sentiment({"AAPL": 0.1}, as_of)
         store.save_news_sentiment({"AAPL": 0.9}, as_of)
 
-        with sqlite3.connect(db) as conn:
+        with closing(sqlite3.connect(db)) as conn, conn:
             rows = conn.execute("SELECT score FROM news_history WHERE symbol='AAPL'").fetchall()
         assert len(rows) == 1
         assert rows[0][0] == pytest.approx(0.9)
@@ -76,7 +77,7 @@ class TestSaveNewsSentiment:
         store = HistoricalStore(db_path=db)
         store.save_news_sentiment({}, datetime.now(timezone.utc))  # must not raise
 
-        with sqlite3.connect(db) as conn:
+        with closing(sqlite3.connect(db)) as conn, conn:
             count = conn.execute("SELECT COUNT(*) FROM news_history").fetchone()[0]
         assert count == 0
 

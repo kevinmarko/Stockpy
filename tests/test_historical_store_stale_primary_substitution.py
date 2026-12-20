@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import logging
 import sqlite3
+from contextlib import closing
 from datetime import datetime
 from typing import List
 from unittest.mock import patch
@@ -94,7 +95,7 @@ def _composite():
 
 
 def _db_rows(db: str, symbol: str = SYM) -> pd.DataFrame:
-    with sqlite3.connect(db) as conn:
+    with closing(sqlite3.connect(db)) as conn, conn:
         return pd.read_sql_query(
             "SELECT date, close, source, fetched_at FROM price_bars "
             "WHERE symbol = ? ORDER BY date",
@@ -103,7 +104,7 @@ def _db_rows(db: str, symbol: str = SYM) -> pd.DataFrame:
 
 
 def _scale_check_rows(db: str, symbol: str = SYM) -> int:
-    with sqlite3.connect(db) as conn:
+    with closing(sqlite3.connect(db)) as conn, conn:
         return conn.execute(
             "SELECT COUNT(*) FROM price_bars_scale_check WHERE symbol = ?", (symbol,)
         ).fetchone()[0]

@@ -12,6 +12,7 @@ recent fetch.
 from __future__ import annotations
 
 import sqlite3
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 
@@ -54,7 +55,7 @@ def _db_file() -> str:
 
 def _age(symbol: str, hours: float) -> None:
     stamp = (datetime.now(timezone.utc) - timedelta(hours=hours)).isoformat()
-    with sqlite3.connect(_db_file()) as conn:
+    with closing(sqlite3.connect(_db_file())) as conn, conn:
         conn.execute("UPDATE earnings_events SET fetched_at = ? WHERE symbol = ?", (stamp, symbol))
 
 

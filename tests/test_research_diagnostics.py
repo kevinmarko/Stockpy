@@ -16,6 +16,7 @@ import math
 import os
 import pathlib
 import sqlite3
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from unittest import mock
 
@@ -407,7 +408,7 @@ def _tracker_with_pairs(tmp_path, n_days=30):
     db = str(tmp_path / "fe.db")
     ForecastTracker(db_path=db)
     base = datetime.now(timezone.utc).replace(hour=15, minute=0, second=0, microsecond=0) - timedelta(days=90)
-    with sqlite3.connect(db) as conn:
+    with closing(sqlite3.connect(db)) as conn, conn:
         for k in range(n_days):
             ts = (base + timedelta(days=k)).isoformat()
             for model, price in ((MODEL_ARIMA, 101.0 + 0.1 * (k % 3)), (MODEL_NAIVE, 100.0)):
@@ -591,7 +592,7 @@ def _paper_store_with_orders(tmp_path, orders):
     url = f"sqlite:///{tmp_path / 'paper.db'}"
     writer = PaperAccountStore(url)
     writer.release()
-    with sqlite3.connect(tmp_path / "paper.db") as conn:
+    with closing(sqlite3.connect(tmp_path / "paper.db")) as conn, conn:
         for i, (sid, status, ts) in enumerate(orders):
             conn.execute(
                 "INSERT INTO paper_orders (client_order_id, symbol, side, qty, filled_qty, status, strategy_id, "
@@ -643,7 +644,7 @@ def test_fill_realism_reports_impact_from_stored_fill_contexts(tmp_path):
                                     "impact_note": "not charged: fill at the displayed touch (spread_paid)"}),
         ("module/alpha", 10, 20.0, None),  # an order filled before contexts were stored
     ]
-    with sqlite3.connect(tmp_path / "paper.db") as conn:
+    with closing(sqlite3.connect(tmp_path / "paper.db")) as conn, conn:
         for i, (sid, q, px, fc) in enumerate(rows):
             conn.execute(
                 "INSERT INTO paper_orders (client_order_id, symbol, side, qty, filled_qty, filled_avg_price, status, "
@@ -671,7 +672,7 @@ def test_fill_realism_ledger_without_the_context_column(tmp_path):
     from pilots.fill_impact import NO_COLUMN_REASON
 
     recent = (NOW - timedelta(days=1)).replace(tzinfo=None).isoformat(sep=" ")
-    with sqlite3.connect(tmp_path / "old.db") as conn:
+    with closing(sqlite3.connect(tmp_path / "old.db")) as conn, conn:
         conn.execute("CREATE TABLE paper_orders (client_order_id TEXT PRIMARY KEY, symbol TEXT, side TEXT, "
                      "qty REAL, filled_qty REAL, filled_avg_price REAL, status TEXT, strategy_id TEXT, "
                      "timestamp DATETIME)")

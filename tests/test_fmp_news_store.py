@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from contextlib import closing
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
@@ -339,7 +340,7 @@ class TestRewalkAndPrune:
         _ensure(store, NOW, days=30)  # a long window stores all of them
         # With NEWS_LOOKBACK_DAYS=7 a 7-day call prunes below ~8 days.
         _ensure(store, NOW + timedelta(hours=1), days=7)
-        with sqlite3.connect(str(store.path)) as conn:
+        with closing(sqlite3.connect(str(store.path))) as conn, conn:
             oldest = conn.execute(
                 "SELECT MIN(published_at_utc) FROM news_articles WHERE symbol='AAPL'"
             ).fetchone()[0]
@@ -384,7 +385,7 @@ class TestLookahead:
         _seed(feed)
         store = fns.FMPNewsStore()
         before = _ensure(store, NOW).articles
-        with sqlite3.connect(str(store.path)) as conn:
+        with closing(sqlite3.connect(str(store.path))) as conn, conn:
             conn.execute(
                 "INSERT INTO news_articles VALUES ('AAPL', 'future|1', 'u', ?, 'from the future', 's', 0)",
                 (int((NOW + timedelta(minutes=1)).timestamp()),),
@@ -500,7 +501,7 @@ class TestStorePlumbing:
     def test_wal_mode(self, feed):
         store = fns.FMPNewsStore()
         _ensure(store, NOW)
-        with sqlite3.connect(str(store.path)) as conn:
+        with closing(sqlite3.connect(str(store.path))) as conn, conn:
             assert conn.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal"
 
     def test_unreadable_db_degrades_to_the_walk_never_raises(self, feed, tmp_path):
@@ -785,7 +786,7 @@ class TestReviewRoundRetention:
         store = fns.FMPNewsStore()
         _ensure(store, NOW, days=60)
         _ensure(store, NOW + timedelta(hours=1), days=1)
-        with sqlite3.connect(str(store.path)) as conn:
+        with closing(sqlite3.connect(str(store.path))) as conn, conn:
             n = conn.execute("SELECT COUNT(*) FROM news_articles").fetchone()[0]
         assert n == 10
 

@@ -28,6 +28,7 @@ and ``test_5`` asserts the next test starts with all four empty.
 from __future__ import annotations
 
 import sqlite3
+from contextlib import closing
 import unittest.mock as mock
 from datetime import datetime, timedelta, timezone
 
@@ -96,7 +97,7 @@ def test_3_evaluate_records_forecasts_into_this_tests_own_tracker_db():
             historical_store=None,
         )
 
-    with sqlite3.connect(own_db) as conn:
+    with closing(sqlite3.connect(own_db)) as conn, conn:
         rows = conn.execute("SELECT COUNT(*) FROM forecast_errors").fetchone()[0]
     assert rows > 0, "evaluate() recorded no forecasts into this test's own tracker DB"
 

@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import logging
 import sqlite3
+from contextlib import closing
 
 import pandas as pd
 import pytest
@@ -41,7 +42,7 @@ from tests.test_historical_store_integrity_fixes import (
 
 
 def _check_rows(db: str) -> dict:
-    with sqlite3.connect(db) as conn:
+    with closing(sqlite3.connect(db)) as conn, conn:
         return {
             s: (v, c)
             for s, v, c in conn.execute(
@@ -53,7 +54,7 @@ def _check_rows(db: str) -> dict:
 def _forget_check(db: str, symbol: str) -> None:
     """Make *symbol*'s stored history look like one stored before the check
     existed (no ``price_bars_scale_check`` row)."""
-    with sqlite3.connect(db) as conn:
+    with closing(sqlite3.connect(db)) as conn, conn:
         conn.execute("DELETE FROM price_bars_scale_check WHERE symbol = ?", (symbol,))
 
 
@@ -338,7 +339,7 @@ class TestCheckVersionAndBookkeeping:
         db, store = _new_store(tmp_path)
         vendor = _SessionVendor(end="2026-11-13")
         _seed(store, vendor, monkeypatch, "DBER", "2026-11-13", 17, 30)
-        with sqlite3.connect(db) as conn:
+        with closing(sqlite3.connect(db)) as conn, conn:
             conn.execute("DROP TABLE price_bars_scale_check")
 
         vendor.end = pd.Timestamp("2026-11-18")
@@ -351,7 +352,7 @@ class TestCheckVersionAndBookkeeping:
 
     def test_record_failure_is_swallowed(self, tmp_path, monkeypatch, caplog):
         db, store = _new_store(tmp_path)
-        with sqlite3.connect(db) as conn:
+        with closing(sqlite3.connect(db)) as conn, conn:
             conn.execute("DROP TABLE price_bars_scale_check")
         with caplog.at_level(logging.WARNING, logger="data.historical_store"):
             store._record_scale_check("XXXX")  # must not raise
@@ -359,7 +360,7 @@ class TestCheckVersionAndBookkeeping:
 
     def test_table_is_created_on_init(self, tmp_path):
         db, _ = _new_store(tmp_path)
-        with sqlite3.connect(db) as conn:
+        with closing(sqlite3.connect(db)) as conn, conn:
             cols = [r[1] for r in conn.execute("PRAGMA table_info(price_bars_scale_check)")]
         assert cols == ["symbol", "version", "checked_at"]
 
