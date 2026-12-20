@@ -214,3 +214,29 @@ or read. The rule above comes from the published issuance literature
     - the STOP rule and its thresholds.
   - **Statuses, in order:** error, fetch_failed, no_facts, multi_class, no_shares, stale_shares, no_prior_shares,
     no_split_data, outlier, ok.
+
+- 2026-12-20 (batch review 30 br015, br016, br019; operator decision of 2026-12-20: "Fix L11 only"). This is a
+  **measurement amendment made before any L11 pass has run on real data**: no L11 output exists under
+  `LOCAL_DATA_ROOT/output/lab_studies/`. Nothing above is edited.
+  - **What changes, and why:**
+    - **The share count's fields come from one filing.** `validation/lab_issuance.py::share_count_one_filing`
+      replaces L8's `lab_value.share_count` for L11. It uses the same sources: the dei cover page with every
+      class record of one filing summed, else the us-gaap instant. But the count, its filed date, its cover
+      date and its class count all come from the same filing. L8's helper took the filed date from the latest
+      cover date, so a later-filed amendment carrying an older cover date paired one filing's count with
+      another's date (br016).
+    - **The multi-class screen counts records, not distinct values.** The sum treats two equal-count classes
+      (A = B = 50M) as two records and doubles the count, so they are now multi-class and unmeasured, as any
+      multi-class filer is (br019).
+    - **Splits are taken between the two counts' cover dates**, the dates the counts are as of, not their
+      filed dates. A split that went ex between a cover date and its filing would otherwise be applied to a
+      count already in pre-split units, which reads as about ±0.69 ln for a 2-for-1 (br015). A count whose
+      cover date is before the first bar is `no_split_data`.
+  - **What does not change:**
+    - what is known on the signal day: the filed date, so no lookahead;
+    - the S_new/S_old windows and the 400-day age limit, all on filed dates;
+    - the split threshold, the outlier rule, the statuses, the STOP rule and every threshold.
+  - **L8 and L2 keep `lab_value.share_count` unchanged.** Their own decision on br016 and br019 is open: see
+    `docs/known_issues/batch_review_30_fixes_2026_12.md`.
+  - Tests: `tests/test_lab_issuance.py` (br015, br016, br019, the us-gaap fallback, never-zero, and a
+    perturbation test where filings after the signal day leave it unchanged).
