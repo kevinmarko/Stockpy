@@ -73,7 +73,7 @@ Usage::
     python scripts/forecast_skill_report.py                      # all horizons
     python scripts/forecast_skill_report.py --horizon 10 --window-days 365
     python scripts/forecast_skill_report.py --json
-    python scripts/forecast_skill_report.py --models arima,monte_carlo,monte_carlo_median,blend
+    python scripts/forecast_skill_report.py --models arima,monte_carlo,monte_carlo_median,monte_carlo_t,blend
     python scripts/forecast_skill_report.py --gate               # F3 side-by-side
     python scripts/forecast_skill_report.py --horizon 10 --non-overlapping
     python scripts/forecast_skill_report.py --aci --window-days 365   # band coverage: raw / published / ACI

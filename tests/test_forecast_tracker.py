@@ -1125,9 +1125,11 @@ class TestModuleSurface:
         shadow ``gated_blend`` (forecasting rebuild F3), plus the
         ``monte_carlo_median`` (2026-11; the blend-eligible MC model since
         2026-12, when ``monte_carlo`` became measurement-only). The three BERT-LLA
-        ablation names were removed with BERT-LLA (F4 part 1)."""
-        assert len(ALL_MODEL_NAMES) == 8
+        ablation names were removed with BERT-LLA (F4 part 1). ``monte_carlo_t``
+        (2026-12) is the measurement-only Student-t Monte Carlo shadow."""
+        assert len(ALL_MODEL_NAMES) == 9
         assert "monte_carlo_median" in ALL_MODEL_NAMES
+        assert "monte_carlo_t" in ALL_MODEL_NAMES
         assert not set(ALL_MODEL_NAMES) & {"lstm_baseline", "lstm_attention", "bert_lla"}
         assert MODEL_NAIVE in ALL_MODEL_NAMES
         assert MODEL_BLEND in ALL_MODEL_NAMES

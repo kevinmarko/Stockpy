@@ -51,7 +51,8 @@ Database table: ``forecast_errors``
 |                |            | blend-eligible), monte_carlo_median (the GBM      |
 |                |            | median: the Monte Carlo blend input since the     |
 |                |            | 2026-12 review; monte_carlo, the mean, is         |
-|                |            | measurement-only since then).                     |
+|                |            | measurement-only since then), monte_carlo_t (the  |
+|                |            | Student-t Monte Carlo shadow, measurement only).  |
 | horizon_days   | INTEGER    | Forecast horizon (e.g. 10, 30, 60, 90).          |
 | forecast_ts    | TEXT       | UTC ISO-8601 when the forecast was made.         |
 | forecast_price | REAL       | Predicted terminal price.                        |
@@ -59,11 +60,12 @@ Database table: ``forecast_errors``
 | squared_error  | REAL       | (actual_price - forecast_price)^2; NULL while    |
 |                |            | actual_price is still NULL.                      |
 | forecast_lower | REAL       | Published prediction-interval lower bound (only  |
-|                |            | monte_carlo rows publish one today -- the 5th     |
-|                |            | percentile of run_monte_carlo's simulated paths). |
+|                |            | monte_carlo and monte_carlo_t rows carry one --   |
+|                |            | the 5th percentile of the simulated paths).       |
 |                |            | NULL for every model without a genuine interval.  |
 | forecast_upper | REAL       | Published prediction-interval upper bound (95th   |
-|                |            | percentile for monte_carlo). NULL otherwise.      |
+|                |            | percentile for monte_carlo / monte_carlo_t).      |
+|                |            | NULL otherwise.                                   |
 | recorded_at    | TEXT       | UTC ISO-8601 when the row was last written.      |
 | forecast_day   | TEXT       | US/Eastern date of forecast_ts (F1 upsert key).  |
 |                |            | NULL on rows written before F1.                  |
@@ -169,9 +171,18 @@ MODEL_GATED_BLEND = "gated_blend"
 # old mean rows sit under ``monte_carlo`` and the naive gate reads rows per
 # model_name, so mean and median rows must never share a name.
 MODEL_MONTE_CARLO_MEDIAN = "monte_carlo_median"
+# Student-t Monte Carlo SHADOW (2026-12): the same simulation as monte_carlo
+# with unit-variance Student-t daily shocks at the GJR-GARCH-t fit's own nu,
+# recorded with its own p5/p95 band (never band-scaled) so coverage_report /
+# interval_score_stats can compare it with the Gaussian band. Its point is
+# the median S0*exp(mu*T). Measurement only: never blend-eligible, never in
+# the skill-weight arithmetic, never published. Recorded only when a
+# converged fit measured nu (ForecastingEngine._mc_student_t_band).
+MODEL_MONTE_CARLO_T = "monte_carlo_t"
 ALL_MODEL_NAMES = (
     MODEL_ARIMA, MODEL_MONTE_CARLO, MODEL_HOLT_WINTERS, MODEL_CNN_LSTM,
     MODEL_NAIVE, MODEL_BLEND, MODEL_GATED_BLEND, MODEL_MONTE_CARLO_MEDIAN,
+    MODEL_MONTE_CARLO_T,
 )
 
 # Models archived 2026-12 (docs/known_issues/cnn_lstm_unvalidated_in_published_blend_2026_11.md):
@@ -196,6 +207,7 @@ RETIRED_MODEL_NAMES = frozenset({MODEL_CNN_LSTM})
 # is the Monte Carlo blend input instead.
 NON_BLEND_MODEL_NAMES = frozenset({
     MODEL_NAIVE, MODEL_BLEND, MODEL_GATED_BLEND, MODEL_MONTE_CARLO,
+    MODEL_MONTE_CARLO_T,
 })
 
 # The subset dropped from the skill-weight ARITHMETIC altogether. ``naive``
@@ -212,7 +224,7 @@ NON_BLEND_MODEL_NAMES = frozenset({
 # models that are blended; ``monte_carlo_median`` took its place in the
 # arithmetic.
 _SKILL_ARITHMETIC_EXCLUDED = frozenset({
-    MODEL_BLEND, MODEL_GATED_BLEND, MODEL_MONTE_CARLO,
+    MODEL_BLEND, MODEL_GATED_BLEND, MODEL_MONTE_CARLO, MODEL_MONTE_CARLO_T,
 })
 
 # --- Minimum scorable price (2026-11, forecast-ledger honesty) ---------------
@@ -267,9 +279,10 @@ _MIN_MSE = 0.0001
 
 # run_monte_carlo publishes the 5th/95th simulated-path percentiles as
 # MC_Lower/MC_Upper (forecasting_engine.py) -- a 90% prediction interval,
-# alpha = 1 - 0.90 = 0.10. Only monte_carlo rows ever populate
-# forecast_lower/forecast_upper today; every other model is a point
-# forecast with no published interval.
+# alpha = 1 - 0.90 = 0.10. Only monte_carlo rows (and, since 2026-12, the
+# measurement-only monte_carlo_t shadow's own 5th/95th band) populate
+# forecast_lower/forecast_upper; every other model is a point forecast with
+# no interval.
 MC_NOMINAL_COVERAGE = 0.90
 MC_INTERVAL_ALPHA = 1.0 - MC_NOMINAL_COVERAGE
 
@@ -3661,8 +3674,9 @@ class ForecastTracker:
         ``actual_price_raw``, else ``actual_price``: :func:`band_actual_sql`)
         falling within ``[forecast_lower, forecast_upper]`` against ``nominal_coverage``
         (0.90 for ``monte_carlo`` -- run_monte_carlo's own 5th/95th simulated
-        -path percentile contract). Only rows that carry BOTH bounds are
-        counted -- every model besides ``monte_carlo`` is a point forecast
+        -path percentile contract; the same 0.90 holds for the
+        ``monte_carlo_t`` shadow). Only rows that carry BOTH bounds are
+        counted -- every model besides ``monte_carlo`` / ``monte_carlo_t`` is a point forecast
         with no published interval and is silently excluded rather than
         treated as "0% covered" (that would conflate "no interval published"
         with "the interval missed").
@@ -3686,8 +3700,9 @@ class ForecastTracker:
             (CONSTRAINT #4: never fabricate a measurement from insufficient
             data).
         model_name : str
-            Which model's rows to score (default ``monte_carlo`` -- the only
-            model that publishes bounds today).
+            Which model's rows to score (default ``monte_carlo``, the
+            published band; ``monte_carlo_t`` scores the Student-t shadow's
+            band, the only other model that records bounds).
         nominal_coverage : float
             The interval's advertised coverage (default 0.90).
 

@@ -109,8 +109,9 @@ class TestGarchSigma:
         with mock.patch.object(
             forecasting_engine.ForecastingEngine, "run_monte_carlo", side_effect=_spy_monte_carlo
         ), mock.patch(
-            "volatility.garch.GarchVolatilityEstimator.estimate_gjr_garch_volatility_term_structure",
-            return_value={h: annual_vol for h in (10, 30, 60, 90)},
+            "volatility.garch.GarchVolatilityEstimator.estimate_gjr_garch_fit",
+            return_value={"term_structure": {h: annual_vol for h in (10, 30, 60, 90)},
+                          "nu": None, "fitted": True},
         ):
             engine.generate_forecast(
                 row,

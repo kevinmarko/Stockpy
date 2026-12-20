@@ -1586,12 +1586,12 @@ class TrendVolatilityStep(PipelineStep):
 
         def _trend_vol_one(ticker):
             if is_cycle_abandoned(ctx):  # pipeline/cycle_abandon.py: wind down
-                return ticker, None, None
+                return ticker, None, None, None
             df_hist = ctx.tech_raw.get(ticker)
             if df_hist is None or df_hist.empty:
                 if ctx.progress is not None:
                     ctx.progress.advance_symbol(f"Volatility: {ticker} (no data)")
-                return ticker, None, None
+                return ticker, None, None, None
             try:
                 indicators = calculate_trend_exit_indicators(df_hist)
                 # ONE GJR-GARCH fit covers both the horizon=1 GARCH_Vol column
@@ -1599,9 +1599,19 @@ class TrendVolatilityStep(PipelineStep):
                 # (10/30/60/90) -- see estimate_gjr_garch_volatility_term_structure's
                 # docstring. Threaded through via garch_term_structure below
                 # so ForecastingStep never has to refit.
-                garch_term_structure = garch.estimate_gjr_garch_volatility_term_structure(
-                    df_hist, horizons=(1, 10, 30, 60, 90)
-                )
+                # The real estimator also reports the fit's Student-t nu (for
+                # the measurement-only monte_carlo_t ledger row); a stand-in
+                # estimator without estimate_gjr_garch_fit just has no nu.
+                garch_nu = None
+                if isinstance(garch, GarchVolatilityEstimator):
+                    _fit = garch.estimate_gjr_garch_fit(df_hist, horizons=(1, 10, 30, 60, 90))
+                    garch_term_structure = _fit["term_structure"] if _fit is not None else None
+                    if _fit is not None and _fit.get("fitted") and _fit.get("nu") is not None:
+                        garch_nu = float(_fit["nu"])
+                else:
+                    garch_term_structure = garch.estimate_gjr_garch_volatility_term_structure(
+                        df_hist, horizons=(1, 10, 30, 60, 90)
+                    )
                 # None means there isn't even enough history to measure a
                 # historical-stdev fallback (CONSTRAINT #4 -- see the
                 # estimator's own docstring). Degrade GARCH_Vol to NaN rather
@@ -1618,7 +1628,7 @@ class TrendVolatilityStep(PipelineStep):
                 }
                 if ctx.progress is not None:
                     ctx.progress.advance_symbol(f"Volatility: {ticker}")
-                return ticker, result, garch_term_structure
+                return ticker, result, garch_term_structure, garch_nu
             except Exception as tv_exc:
                 telemetry.warning(
                     f"Trend & volatility analysis failed for {ticker}: {tv_exc}. "
@@ -1626,7 +1636,7 @@ class TrendVolatilityStep(PipelineStep):
                 )
                 if ctx.progress is not None:
                     ctx.progress.advance_symbol(f"Volatility: {ticker} (failed)")
-                return ticker, None, None
+                return ticker, None, None, None
 
         tv_workers = min(int(getattr(settings, "FORECAST_MAX_CONCURRENCY", 8)), max(1, len(ctx.symbols)))
         if tv_workers <= 1 or len(ctx.symbols) <= 1:
@@ -1636,17 +1646,23 @@ class TrendVolatilityStep(PipelineStep):
                 tv_results = list(tv_pool.map(_trend_vol_one, ctx.symbols))
 
         garch_term_structures: dict[str, dict[int, float]] = {}
-        for tk, res, term_structure in tv_results:
+        garch_nus: dict[str, float] = {}
+        for tk, res, term_structure, nu in tv_results:
             if res is not None:
                 trend_vol_indicators[tk] = res
             if term_structure is not None:
                 garch_term_structures[tk] = term_structure
+                if nu is not None:
+                    garch_nus[tk] = nu
 
         ctx.context_extras["trend_vol_indicators"] = trend_vol_indicators
         # Per-ticker {horizon: annualized_vol} GARCH term structure, consumed
         # by ForecastingStep below to avoid refitting GJR-GARCH a second time
         # this cycle for the SAME per-horizon Monte Carlo sigma computation.
         ctx.context_extras["garch_term_structures"] = garch_term_structures
+        # Per-ticker Student-t nu of the SAME converged fit (absent when the
+        # fit fell back): feeds only the measurement-only monte_carlo_t row.
+        ctx.context_extras["garch_nus"] = garch_nus
 
 
 class _PhaseClock:
@@ -1877,11 +1893,12 @@ def _log_forecast_phase_timings(fe, wall_s: float, workers: int) -> None:
         telemetry.info(
             "Forecasting phases (%d symbols, %d workers, step wall=%.2fs; seconds summed "
             "over workers): total=%.2fs fits=%.2fs cnn_lstm=%.2fs prophet=%.2fs "
-            "monte_carlo=%.2fs garch_sigma=%.2fs tracker_read=%.2fs tracker_write=%.2fs "
+            "monte_carlo=%.2fs monte_carlo_t=%.2fs garch_sigma=%.2fs tracker_read=%.2fs tracker_write=%.2fs "
             "tracker_commit=%.2fs (%d commits) tracker_lock_wait=%.2fs (%d contended)",
             int(phases.get("symbols", 0)), int(workers), float(wall_s),
             sec.get("total", 0.0), sec.get("fits", 0.0), sec.get("cnn_lstm", 0.0),
-            sec.get("prophet", 0.0), sec.get("monte_carlo", 0.0), sec.get("garch_sigma", 0.0),
+            sec.get("prophet", 0.0), sec.get("monte_carlo", 0.0), sec.get("monte_carlo_t", 0.0),
+            sec.get("garch_sigma", 0.0),
             sec.get("tracker_read", 0.0), sec.get("tracker_write", 0.0),
             float(tracker_t.get("commit_s", 0.0)), int(tracker_t.get("commits", 0)),
             float(tracker_t.get("lock_wait_s", 0.0)), int(tracker_t.get("lock_contended", 0)),
@@ -2004,9 +2021,17 @@ class ForecastingStep(PipelineStep):
                 # serializing the pool and rolling back scored actuals when a
                 # later horizon raised.) Without ledger mode (a fake engine or
                 # no tracker) each ledger call still commits on its own.
+                # nu of the same fit, only to an engine that takes it (the
+                # measurement-only monte_carlo_t row; a fake engine without
+                # the keyword just records no such row).
+                precomputed_nu = (
+                    ctx.context_extras.get("garch_nus", {}).get(ticker)
+                    if precomputed_term_structure is not None and accepts_garch_nu else None
+                )
                 forecasts = fe.generate_forecast(
                     row, price, history_series, history_df=history_df,
                     precomputed_garch_term_structure=precomputed_term_structure,
+                    **({"precomputed_garch_nu": precomputed_nu} if precomputed_nu is not None else {}),
                     # Backlog C1: the ledger was read (and actualized) once
                     # before the pool; records are buffered and written in one
                     # commit after it. Only for a real engine with a tracker
@@ -2125,6 +2150,11 @@ class ForecastingStep(PipelineStep):
         from forecasting_engine import ForecastingEngine as _RealForecastingEngine
         ledger_mode = (isinstance(fe, _RealForecastingEngine) and getattr(fe, "_tracker", None) is not None
                        and _accepts_ledger_kwargs(fe))
+        try:
+            import inspect as _inspect
+            accepts_garch_nu = "precomputed_garch_nu" in _inspect.signature(fe.generate_forecast).parameters
+        except (TypeError, ValueError):
+            accepts_garch_nu = False
         ledger_snapshots: dict = {}
         ledger_records: list = []
         ledger_now = datetime.now(timezone.utc)

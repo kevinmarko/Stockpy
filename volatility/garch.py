@@ -17,7 +17,7 @@ which now delegate here.
 from __future__ import annotations
 
 import logging
-from typing import Dict, Sequence
+from typing import Any, Dict, Optional, Sequence
 
 import numpy as np
 import pandas as pd
@@ -91,6 +91,10 @@ class GarchVolatilityEstimator:
         self, df: pd.DataFrame, horizons: Sequence[int] = (1,)
     ) -> Dict[int, float]:
         """
+        Thin wrapper over :meth:`estimate_gjr_garch_fit` that returns only its
+        ``term_structure`` (``None`` when that is ``None``). The return shape
+        and values are unchanged; the full contract follows.
+
         Fits a GJR-GARCH(1,1) model ONCE and derives a genuine, mean-reversion
         -aware annualized volatility for EACH requested horizon, instead of
         forecasting only 1 day ahead and letting a caller naively scale that
@@ -137,6 +141,35 @@ class GarchVolatilityEstimator:
         try/except around this call can otherwise silently drop unrelated
         computations that share its scope (see
         docs/known_issues/forecast_ito_double_correction_and_horizon_units.md).
+        """
+        fit = self.estimate_gjr_garch_fit(df, horizons)
+        if fit is None:
+            return None
+        return fit["term_structure"]
+
+    def estimate_gjr_garch_fit(
+        self, df: pd.DataFrame, horizons: Sequence[int] = (1,)
+    ) -> Optional[Dict[str, Any]]:
+        """The GJR-GARCH(1,1)-t fit behind
+        :meth:`estimate_gjr_garch_volatility_term_structure`, with what the
+        fit measured besides the term structure.
+
+        Returns ``None`` exactly when the term-structure method does (not
+        enough history to measure anything), else::
+
+            {"term_structure": {h: annual_vol},   # identical to the wrapper's
+             "nu": float | None,                   # fitted Student-t dof
+             "fitted": bool}                       # False on the fallback
+
+        ``nu`` is the fitted result's ``params["nu"]`` (the arch package's
+        name for the standardized Student-t degrees of freedom; pinned by
+        ``tests/test_forecast_mc_student_t_shadow.py``). ``fitted`` is False
+        and ``nu`` is None whenever the 20-day historical fallback was taken
+        (arch missing, fit raised, optimizer did not converge, non-finite
+        variance): the fallback has no tail estimate, and a caller must never
+        read the flat fallback as a GARCH measurement. A converged fit whose
+        ``nu`` is missing or non-finite still reports ``fitted=True`` with
+        ``nu=None``. Lookahead-free: only the rows of ``df`` are used.
         """
         horizons = sorted({int(h) for h in horizons}) or [1]
         max_h = horizons[-1]
@@ -187,7 +220,14 @@ class GarchVolatilityEstimator:
                         raise ValueError(f"non-finite GARCH variance at horizon {h}")
                     # Sanity bound the forecast to realistic levels (e.g. between 2% and 300%)
                     term_structure[h] = float(max(0.02, min(3.0, annualized_vol)))
-                return term_structure
+                nu: Optional[float] = None
+                try:
+                    _nu = float(res.params["nu"])
+                    if np.isfinite(_nu):
+                        nu = _nu
+                except (KeyError, TypeError, ValueError, AttributeError):
+                    nu = None
+                return {"term_structure": term_structure, "nu": nu, "fitted": True}
 
             except Exception as e:
                 logger.warning(f"GJR-GARCH failed to converge: {e}. Falling back to 20-day historical standard deviation.")
@@ -203,4 +243,4 @@ class GarchVolatilityEstimator:
             # clamp below would turn a NaN into (CONSTRAINT #4).
             return None
         bounded = float(max(0.02, min(3.0, annualized_vol)))
-        return {h: bounded for h in horizons}
+        return {"term_structure": {h: bounded for h in horizons}, "nu": None, "fitted": False}
