@@ -85,7 +85,9 @@ describe("ForecastViewer — Forecasts screen (real mock API)", () => {
     expect(gate.getByText(/admitted arima, holt_winters/)).toBeInTheDocument();
     const rejected = within(gate.getByRole("list", { name: "Rejected models" }));
     expect(rejected.getByText("cnn_lstm").parentElement?.textContent).toContain("retired (archived 2026-12)");
-    expect(rejected.getByText("monte_carlo").parentElement?.textContent).toContain("does not beat naive");
+    // The blend-eligible Monte Carlo model is the median since 2026-12.
+    expect(rejected.getByText("monte_carlo_median").parentElement?.textContent).toContain("does not beat naive");
+    expect(rejected.queryByText("monte_carlo")).not.toBeInTheDocument();
     expect(await screen.findByRole("table", { name: "Skill vs naive" })).toBeInTheDocument();
     expect(screen.getByTestId("forecast-mc-coverage").textContent).toContain("nominal 90%");
   });

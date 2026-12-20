@@ -147,9 +147,11 @@ class TestRunMonteCarlo:
 
 
 class TestMonteCarloMedianLedgerRow:
-    """2026-11 forecast-ledger honesty: the MEDIAN of the same Monte Carlo
-    simulation is recorded as the measurement-only ``monte_carlo_median``
-    ledger row; the published Monte Carlo forecast stays the MEAN."""
+    """2026-12 forecast review: the MEDIAN of the Monte Carlo simulation is the
+    PUBLISHED Monte Carlo point forecast (blend input ``monte_carlo_median``,
+    ``MC_Target``); the MEAN is still recorded as the measurement-only
+    ``monte_carlo`` row, carrying the band. (2026-11 to 2026-12 it was the
+    other way round.)"""
 
     def test_return_median_appends_the_same_simulations_median(self, engine):
         triple = engine.run_monte_carlo(100.0, 0.0003, 0.015, 30, simulations=5000, seed=7)
@@ -166,11 +168,17 @@ class TestMonteCarloMedianLedgerRow:
         nan4 = engine.run_monte_carlo(100.0, float("nan"), 0.015, 30, return_median=True)
         assert len(nan4) == 4 and all(math.isnan(v) for v in nan4)
 
-    def test_median_row_recorded_with_the_mean_and_publish_unchanged(self, monkeypatch):
-        """Every horizon whose monte_carlo row is recorded also records
-        monte_carlo_median (a different value: the median); and the
-        published Forecast_* values are byte-identical to an engine whose
-        run_monte_carlo never yields a median (the row is measurement only)."""
+    @staticmethod
+    def _tracker():
+        tracker = mock.MagicMock()
+        tracker.get_skill_weights.return_value = {}
+        tracker.naive_gate_stats.return_value = {"by_horizon": {}, "reason": None}
+        return tracker
+
+    def test_both_rows_recorded_mean_keeps_the_band(self, monkeypatch):
+        """(c) Every horizon records monte_carlo (the MEAN, with the p5/p95
+        bounds keyed monte_carlo) and monte_carlo_median (a different value,
+        the median). The median is what enters the blend."""
         from forecasting.forecast_tracker import MODEL_MONTE_CARLO_MEDIAN
         from settings import settings as _settings
         monkeypatch.setattr(_settings, "FORECAST_MC_RANDOM_SEED", 11)
@@ -179,44 +187,106 @@ class TestMonteCarloMedianLedgerRow:
         price = float(history.iloc[-1])
 
         eng = ForecastingEngine()
-        tracker = mock.MagicMock()
-        tracker.get_skill_weights.return_value = {}
-        tracker.naive_gate_stats.return_value = {"by_horizon": {}, "reason": None}
+        tracker = self._tracker()
         eng._tracker = tracker
         out = eng.generate_forecast(row, current_price=price, history_series=history)
 
-        recorded = [c.args[2] for c in tracker.record_forecasts.call_args_list]
-        assert len(recorded) == 4
-        for prices in recorded:
+        calls = tracker.record_forecasts.call_args_list
+        assert len(calls) == 4
+        for c in calls:
+            prices = c.args[2]
             assert "monte_carlo" in prices
             assert MODEL_MONTE_CARLO_MEDIAN in prices
             assert prices[MODEL_MONTE_CARLO_MEDIAN] > 0
             assert prices[MODEL_MONTE_CARLO_MEDIAN] != prices["monte_carlo"]
+            bounds = c.kwargs["model_bounds"]
+            assert set(bounds) == {"monte_carlo"}
+            lo, hi = bounds["monte_carlo"]
+            # The band is centred on the median.
+            assert lo < prices[MODEL_MONTE_CARLO_MEDIAN] < hi
+            if c.args[1] == out["Target_Days"]:
+                assert out["MC_Target"] == pytest.approx(prices[MODEL_MONTE_CARLO_MEDIAN])
 
-        # Same engine inputs, but run_monte_carlo returns only the triple:
-        # no median row, and identical published values.
-        eng2 = ForecastingEngine()
-        tracker2 = mock.MagicMock()
-        tracker2.get_skill_weights.return_value = {}
-        tracker2.naive_gate_stats.return_value = {"by_horizon": {}, "reason": None}
-        eng2._tracker = tracker2
-        real = eng2.run_monte_carlo
+    def test_band_scale_recorded_under_monte_carlo(self, monkeypatch):
+        """(c) A calibrated band scale is still recorded keyed monte_carlo."""
+        from settings import settings as _settings
+        import forecasting_engine as fe_mod
+        monkeypatch.setattr(_settings, "FORECAST_MC_RANDOM_SEED", 11)
+        monkeypatch.setattr(fe_mod, "MC_BAND_CALIBRATION_ENABLED", True)
+        row = pd.Series({"sector": "Technology", "Symbol": "AAPL"})
+        history = _price_series(90, seed=21)
+        eng = ForecastingEngine()
+        eng._tracker = self._tracker()
+        monkeypatch.setattr(eng, "_ledger_band_scales", lambda *a, **k: {10: 1.3, 30: 1.3, 60: 1.3, 90: 1.3})
+        eng.generate_forecast(row, current_price=float(history.iloc[-1]), history_series=history)
+        calls = eng._tracker.record_forecasts.call_args_list
+        assert calls
+        for c in calls:
+            assert c.kwargs["model_band_scales"] == {"monte_carlo": 1.3}
 
-        def _triple_only(*a, **k):
-            k.pop("return_median", None)
-            return real(*a, **k)
+    def test_published_mc_point_is_the_median_not_the_mean(self, monkeypatch):
+        """(a) With mu = 0 the published Monte Carlo point (MC_Target and the
+        Monte Carlo blend input) equals the simulated MEDIAN, not the mean,
+        and does not rise with sigma the way the lognormal mean
+        exp(sigma^2 h / 2) does."""
+        from forecasting.forecast_tracker import MODEL_MONTE_CARLO_MEDIAN
+        from settings import settings as _settings
+        monkeypatch.setattr(_settings, "FORECAST_MC_RANDOM_SEED", 5)
+        monkeypatch.setattr(ForecastingEngine, "shrink_drift", staticmethod(lambda *a, **k: 0.0))
+        row = pd.Series({"sector": "Technology", "Symbol": "AAPL"})
+        price = 100.0
+        published, means = [], []
+        for vol in (0.01, 0.04):
+            eng = ForecastingEngine()
+            eng._tracker = None
+            mc_calls = []
+            real_mc = eng.run_monte_carlo
 
-        monkeypatch.setattr(eng2, "run_monte_carlo", _triple_only)
-        out2 = eng2.generate_forecast(row, current_price=price, history_series=history)
-        for c in tracker2.record_forecasts.call_args_list:
-            assert MODEL_MONTE_CARLO_MEDIAN not in c.args[2]
-        for h in (10, 30, 60, 90):
-            assert out[f"Forecast_{h}"] == out2[f"Forecast_{h}"]
-        assert out["MC_Target"] == out2["MC_Target"]
+            def _spy_mc(*a, _real=real_mc, _calls=mc_calls, **k):
+                res = _real(*a, **k)
+                _calls.append((k.get("days_forward", a[3] if len(a) > 3 else None), res))
+                return res
 
-    def test_no_median_row_when_monte_carlo_is_rejected(self, engine):
-        """Thin history: Monte Carlo's own mean is NaN and is not recorded,
-        so neither is its median."""
+            blend_inputs = []
+            real_blend = eng._blend_with_skill_detail
+
+            def _spy_blend(model_forecasts, *a, _real=real_blend, _seen=blend_inputs, **k):
+                _seen.append(dict(model_forecasts))
+                return _real(model_forecasts, *a, **k)
+
+            monkeypatch.setattr(eng, "run_monte_carlo", _spy_mc)
+            monkeypatch.setattr(eng, "_blend_with_skill_detail", _spy_blend)
+            # 20 bars: ARIMA/Holt-Winters need > 30, so Monte Carlo is alone.
+            rng = np.random.default_rng(3)
+            history = pd.Series(
+                price * np.exp(np.cumsum(rng.normal(0.0, vol, 20))),
+                index=pd.date_range("2026-01-01", periods=20, freq="B"),
+            )
+            history = history * (price / float(history.iloc[-1]))
+            out = eng.generate_forecast(row, current_price=price, history_series=history)
+
+            h = int(out["Target_Days"])
+            res = [r for d, r in mc_calls if d == h][-1]
+            assert len(res) == 4
+            mean, median = res[0], res[3]
+            assert out["MC_Target"] == pytest.approx(median, rel=0, abs=1e-12)
+            assert out["MC_Target"] != pytest.approx(mean, rel=1e-6)
+            assert blend_inputs
+            for models in blend_inputs:
+                assert "monte_carlo" not in models
+                assert set(models) <= {MODEL_MONTE_CARLO_MEDIAN}
+            # No tracker: no gate, so the published blend is the lone MC median.
+            assert out[f"Forecast_{h}"] == pytest.approx(median)
+            assert out[f"Forecast_{h}_Is_Fallback"] is False
+            published.append(out["MC_Target"])
+            means.append(mean)
+        # The mean rises with sigma; the published median does not.
+        assert means[1] > means[0]
+        assert published[1] <= published[0] * 1.005
+
+    def test_no_mc_rows_when_monte_carlo_is_rejected(self, engine):
+        """Thin history: Monte Carlo's median is NaN and is not recorded,
+        so neither is its mean."""
         from forecasting.forecast_tracker import MODEL_MONTE_CARLO_MEDIAN
         tracker = mock.MagicMock()
         tracker.get_skill_weights.return_value = {}
@@ -226,6 +296,7 @@ class TestMonteCarloMedianLedgerRow:
         engine.generate_forecast(row, current_price=42.0, history_series=history)
         for c in tracker.record_forecasts.call_args_list:
             assert MODEL_MONTE_CARLO_MEDIAN not in c.args[2]
+            assert "monte_carlo" not in c.args[2]
 
 
 # ============================================================================
@@ -299,8 +370,8 @@ class TestBlendWithSkill:
         assert result == 123.45
 
     def test_skill_weights_overlap_produces_weighted_average(self):
-        forecasts = {"arima": 100.0, "monte_carlo": 120.0}
-        weights = {"arima": 0.25, "monte_carlo": 0.75}
+        forecasts = {"arima": 100.0, "monte_carlo_median": 120.0}
+        weights = {"arima": 0.25, "monte_carlo_median": 0.75}
         result = ForecastingEngine._blend_with_skill(forecasts, weights, "MC", current_price=110.0)
         expected = 100.0 * 0.25 + 120.0 * 0.75
         assert math.isclose(result, expected, rel_tol=1e-9)
@@ -315,26 +386,26 @@ class TestBlendWithSkill:
         assert result == 100.0
 
     def test_skill_weights_no_overlap_falls_back_to_static(self):
-        forecasts = {"monte_carlo": 105.0}
+        forecasts = {"monte_carlo_median": 105.0}
         weights = {"cnn_lstm": 1.0}  # no overlap with forecasts
         result = ForecastingEngine._blend_with_skill(forecasts, weights, "MC", current_price=110.0)
         assert result == 105.0  # static fallback: mc_price only -> returned directly
 
     def test_skill_weights_all_zero_falls_back_to_static(self):
-        forecasts = {"arima": 100.0, "monte_carlo": 120.0}
-        weights = {"arima": 0.0, "monte_carlo": 0.0}
+        forecasts = {"arima": 100.0, "monte_carlo_median": 120.0}
+        weights = {"arima": 0.0, "monte_carlo_median": 0.0}
         result = ForecastingEngine._blend_with_skill(forecasts, weights, "MC", current_price=110.0)
         # Static fallback for arima+mc both present: 0.4*arima + 0.6*mc
         expected = 100.0 * 0.4 + 120.0 * 0.6
         assert math.isclose(result, expected, rel_tol=1e-9)
 
     def test_static_preferred_holt_winters(self):
-        forecasts = {"holt_winters": 95.0, "arima": 100.0, "monte_carlo": 105.0}
+        forecasts = {"holt_winters": 95.0, "arima": 100.0, "monte_carlo_median": 105.0}
         result = ForecastingEngine._blend_with_skill(forecasts, {}, "HW", current_price=100.0)
         assert result == 95.0
 
     def test_static_preferred_arima(self):
-        forecasts = {"arima": 102.0, "monte_carlo": 105.0}
+        forecasts = {"arima": 102.0, "monte_carlo_median": 105.0}
         result = ForecastingEngine._blend_with_skill(forecasts, {}, "ARIMA", current_price=100.0)
         assert result == 102.0
 
@@ -342,12 +413,12 @@ class TestBlendWithSkill:
         """CNN-LSTM is archived: its static-blend branch is gone, so a leftover
         ``cnn_lstm`` price (never produced by generate_forecast any more) cannot
         move the published blend."""
-        forecasts = {"cnn_lstm": 110.0, "arima": 100.0, "monte_carlo": 105.0}
+        forecasts = {"cnn_lstm": 110.0, "arima": 100.0, "monte_carlo_median": 105.0}
         result = ForecastingEngine._blend_with_skill(forecasts, {}, "MC", current_price=100.0)
         assert math.isclose(result, 100.0 * 0.4 + 105.0 * 0.6, rel_tol=1e-9)
 
     def test_static_arima_and_mc_blend(self):
-        forecasts = {"arima": 100.0, "monte_carlo": 110.0}
+        forecasts = {"arima": 100.0, "monte_carlo_median": 110.0}
         result = ForecastingEngine._blend_with_skill(forecasts, {}, "MC", current_price=100.0)
         expected = 100.0 * 0.4 + 110.0 * 0.6
         assert math.isclose(result, expected, rel_tol=1e-9)
@@ -358,7 +429,7 @@ class TestBlendWithSkill:
         assert result == 103.0
 
     def test_static_mc_only(self):
-        forecasts = {"monte_carlo": 107.0}
+        forecasts = {"monte_carlo_median": 107.0}
         result = ForecastingEngine._blend_with_skill(forecasts, {}, "MC", current_price=100.0)
         assert result == 107.0
 

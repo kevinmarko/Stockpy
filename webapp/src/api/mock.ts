@@ -5652,7 +5652,10 @@ function mockForecast(ticker: string, horizon = 30): ForecastSkill {
   const raw = models.map(() => 0.1 + rng());
   const tot = raw.reduce((a, b) => a + b, 0);
   const skill_weights: Record<string, number> = {};
-  models.forEach((m, i) => (skill_weights[m] = +(raw[i] / tot).toFixed(3)));
+  // Skill weights cover blend-eligible models only: the Monte Carlo one is
+  // monte_carlo_median since the 2026-12 forecast review (monte_carlo, the
+  // mean, is measurement-only and keeps its ledger/curve rows).
+  models.forEach((m, i) => (skill_weights[m === "monte_carlo" ? "monte_carlo_median" : m] = +(raw[i] / tot).toFixed(3)));
   const completed = Math.floor(rng() * 60) + 20;
   // Per-model RMSE/MAE, sorted ascending (best model first) -- matches the
   // real endpoint's contract (forecasting/forecast_tracker.py::get_error_by_model).
@@ -6871,7 +6874,10 @@ function mockPortfolioForecastSkill(horizon: number): PortfolioForecastSkill {
   const raw = models.map(() => 0.1 + rng());
   const tot = raw.reduce((a, b) => a + b, 0);
   const skill_weights: Record<string, number> = {};
-  models.forEach((m, i) => (skill_weights[m] = +(raw[i] / tot).toFixed(3)));
+  // Skill weights cover blend-eligible models only: the Monte Carlo one is
+  // monte_carlo_median since the 2026-12 forecast review (monte_carlo, the
+  // mean, is measurement-only and keeps its ledger/curve rows).
+  models.forEach((m, i) => (skill_weights[m === "monte_carlo" ? "monte_carlo_median" : m] = +(raw[i] / tot).toFixed(3)));
   return {
     horizon_days: horizon,
     window_days: 180,
@@ -6923,7 +6929,8 @@ function mockForecastSkillBySymbol(horizon: number): ForecastSkillBySymbol {
       const skill_weights: Record<string, number> = {};
       const n_by_model: Record<string, number> = {};
       models.forEach((m, j) => {
-        skill_weights[m] = +(raw[j] / tot).toFixed(3);
+        // Blend-eligible MC key since 2026-12 (see mockForecast).
+        skill_weights[m === "monte_carlo" ? "monte_carlo_median" : m] = +(raw[j] / tot).toFixed(3);
         n_by_model[m] = Math.floor(rng() * 80) + 30;
       });
       const completed = Math.floor(rng() * 60) + 20;
@@ -17553,6 +17560,7 @@ function mockSummaryHorizon(
         mockSkill("arima", 72, round2(0.031 * scale * 1000) / 1000, round2(0.028 * scale * 1000) / 1000, 0.42, 0.21, 0.49),
         mockSkill("blend", 72, round2(0.029 * scale * 1000) / 1000, round2(0.028 * scale * 1000) / 1000, 0.47, 0.72, 0.51),
         mockSkill("monte_carlo", 72, round2(0.034 * scale * 1000) / 1000, round2(0.028 * scale * 1000) / 1000, 0.38, 0.05, null),
+        mockSkill("monte_carlo_median", 72, round2(0.032 * scale * 1000) / 1000, round2(0.028 * scale * 1000) / 1000, 0.41, 0.12, null),
       ],
       skill_reason: null,
       // MSFT barely pays a dividend: the two conventions nearly agree.
@@ -17560,6 +17568,7 @@ function mockSummaryHorizon(
         mockSkill("arima", 72, round2(0.031 * scale * 1000) / 1000, round2(0.028 * scale * 1000) / 1000, 0.42, 0.21, 0.49),
         mockSkill("blend", 72, round2(0.029 * scale * 1000) / 1000, round2(0.028 * scale * 1000) / 1000, 0.47, 0.7, 0.51),
         mockSkill("monte_carlo", 72, round2(0.033 * scale * 1000) / 1000, round2(0.028 * scale * 1000) / 1000, 0.39, 0.06, null),
+        mockSkill("monte_carlo_median", 72, round2(0.031 * scale * 1000) / 1000, round2(0.028 * scale * 1000) / 1000, 0.42, 0.13, null),
       ],
       skill_price_return_reason: null,
       gate: {
@@ -17569,7 +17578,10 @@ function mockSummaryHorizon(
           rejected: {
             arima: "does not beat naive by the required margin",
             blend: "does not beat naive by the required margin",
-            monte_carlo: "does not beat naive by the required margin",
+            // The Monte Carlo blend input is the GBM median since the
+            // 2026-12 forecast review; monte_carlo (the mean) is
+            // measurement-only, so the gate never lists it.
+            monte_carlo_median: "does not beat naive by the required margin",
           },
           fallback_to_naive: true,
         },
@@ -17590,6 +17602,7 @@ function mockSummaryHorizon(
     mockSkill("cnn_lstm", 22, round2(0.027 * scale * 1000) / 1000, round2(0.03 * scale * 1000) / 1000, 0.55, null, null),
     mockSkill("holt_winters", 84, round2(0.026 * scale * 1000) / 1000, round2(0.029 * scale * 1000) / 1000, 0.58, 0.16, 0.54),
     mockSkill("monte_carlo", 84, round2(0.03 * scale * 1000) / 1000, round2(0.029 * scale * 1000) / 1000, 0.45, 0.47, null),
+    mockSkill("monte_carlo_median", 84, round2(0.028 * scale * 1000) / 1000, round2(0.029 * scale * 1000) / 1000, 0.51, 0.6, null),
   ];
   // Price-return twin. JNJ (preF3) was scored before the price column
   // existed: no price outcomes, so the price-return side is unavailable
@@ -17603,6 +17616,7 @@ function mockSummaryHorizon(
         mockSkill("cnn_lstm", 20, round2(0.027 * scale * 1000) / 1000, round2(0.03 * scale * 1000) / 1000, 0.55, null, null),
         mockSkill("holt_winters", 80, round2(0.025 * scale * 1000) / 1000, round2(0.028 * scale * 1000) / 1000, 0.59, 0.14, 0.54),
         mockSkill("monte_carlo", 80, round2(0.027 * scale * 1000) / 1000, round2(0.028 * scale * 1000) / 1000, 0.5, 0.9, null),
+        mockSkill("monte_carlo_median", 80, round2(0.026 * scale * 1000) / 1000, round2(0.028 * scale * 1000) / 1000, 0.53, 0.75, null),
       ];
   return {
     published_model: published,
@@ -17617,7 +17631,9 @@ function mockSummaryHorizon(
         rejected: {
           blend: "does not beat naive by the required margin",
           cnn_lstm: "retired (archived 2026-12)",
-          monte_carlo: "does not beat naive by the required margin",
+          // monte_carlo (the mean) is measurement-only since 2026-12: the
+          // gate lists the blend-eligible monte_carlo_median instead.
+          monte_carlo_median: "does not beat naive by the required margin",
         },
         fallback_to_naive: false,
       },

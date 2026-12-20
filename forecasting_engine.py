@@ -161,7 +161,9 @@ SECTOR_FORECAST_CONFIGS_FROZEN: Dict[str, Dict[str, Any]] = {
 
 
 # Forecasting rebuild F3: the shadow naive-gated forecast's ledger name.
-from forecasting.forecast_tracker import MODEL_GATED_BLEND, MODEL_MONTE_CARLO_MEDIAN  # noqa: E402
+from forecasting.forecast_tracker import (  # noqa: E402
+    MODEL_GATED_BLEND, MODEL_MONTE_CARLO, MODEL_MONTE_CARLO_MEDIAN,
+)
 
 # Drop reasons reported by apply_forecast_guards (forecasting rebuild F2).
 GUARD_REASON_INPUT_PRICE = "input_price"
@@ -879,10 +881,17 @@ class ForecastingEngine:
 
         Returns ``(mean, p5, p95)`` of the simulated terminal prices. With
         ``return_median=True`` it returns ``(mean, p5, p95, median)`` from the
-        SAME simulation -- the median is recorded to the forecast ledger as
-        the measurement-only ``monte_carlo_median`` row (2026-11); the
-        published Monte Carlo forecast stays the mean. Every early return
-        carries the same fourth element (NaN on a failure).
+        SAME simulation. Since the 2026-12 forecast review the MEDIAN is the
+        published Monte Carlo point forecast (the blend input, ``MC_Target``,
+        the ``monte_carlo_median`` ledger row): with the drift shrunk to 0
+        for most symbols the lognormal mean sits above it by
+        ``exp(sigma^2 T / 2)``, a variance-only upward bias, and the
+        ledger's median |log error| is minimised by the median. The mean is
+        still recorded as the measurement-only ``monte_carlo`` row (with the
+        band). The return order is unchanged for compatibility, so callers
+        that publish a point forecast pass ``return_median=True`` and take
+        index 3. Every early return carries the same fourth element (NaN on
+        a failure).
 
         F-05 FIX: Explicit daily-units contract enforced.
         IMPORTANT: mu and sigma MUST be expressed as DAILY values (i.e. daily log-return
@@ -904,7 +913,7 @@ class ForecastingEngine:
         band in log space around the simulated MEDIAN:
         ``p = median * (p_raw / median) ** band_scale``. The mean and the
         median themselves are untouched, so the Monte Carlo point forecast
-        and the blend do not move. It is the calibration factor
+        (the median) and the blend do not move. It is the calibration factor
         ``ForecastTracker.mc_band_calibration`` measures (2026-11-25); a
         non-finite or non-positive value is ignored (treated as 1.0).
 
@@ -913,7 +922,7 @@ class ForecastingEngine:
         alone. ``generate_forecast`` passes ``-dividend_daily_log_drift(y) * h``
         so the band is the PRICE band of the same paths (a dividend payer's
         price ends lower than its total return by the dividends paid), while
-        the mean stays a total-return forecast. Under GBM this equals running
+        the mean and the median stay total-return forecasts. Under GBM this equals running
         the simulation with the drift lowered by the dividend, draw for draw.
         A non-finite value is ignored.
         """
@@ -1342,7 +1351,9 @@ class ForecastingEngine:
 
         hw_price = model_forecasts.get("holt_winters", 0.0)
         arima_price = model_forecasts.get("arima", 0.0)
-        mc_price = model_forecasts.get("monte_carlo", 0.0)
+        # The Monte Carlo blend input is the GBM MEDIAN since the 2026-12
+        # forecast review (``monte_carlo``, the mean, is measurement-only).
+        mc_price = model_forecasts.get(MODEL_MONTE_CARLO_MEDIAN, 0.0)
 
         # Compute the original static blend result into `base` (unchanged weights).
         if preferred_model == "HW" and hw_price > 0:
@@ -1356,10 +1367,10 @@ class ForecastingEngine:
             # The general static blend (the CNN-LSTM term it once carried was
             # removed with the forecaster's archive, 2026-12).
             base = arima_price * 0.4 + mc_price * 0.6
-            used = ["arima", "monte_carlo"]
+            used = ["arima", MODEL_MONTE_CARLO_MEDIAN]
         elif arima_price > 0 or mc_price > 0:
             base = arima_price if arima_price > 0 else mc_price
-            used = ["arima" if arima_price > 0 else "monte_carlo"]
+            used = ["arima" if arima_price > 0 else MODEL_MONTE_CARLO_MEDIAN]
         elif hw_price > 0:
             # F2: ARIMA and MC both dropped; Holt-Winters is the survivor.
             # Pre-F2 this branch was unreachable (MC always produced output).
@@ -1580,8 +1591,9 @@ class ForecastingEngine:
             and so does its Monte Carlo band."""
             if "arima" in guarded:
                 results['ARIMA'] = float(guarded["arima"])
-            if "monte_carlo" in guarded:
-                results['MC_Target'] = float(guarded["monte_carlo"])
+            # MC_Target is the GBM MEDIAN (2026-12 forecast review).
+            if MODEL_MONTE_CARLO_MEDIAN in guarded:
+                results['MC_Target'] = float(guarded[MODEL_MONTE_CARLO_MEDIAN])
                 if mc_lo is not None and math.isfinite(mc_lo) and mc_lo > 0:
                     results['MC_Lower'] = float(mc_lo)
                 if mc_hi is not None and math.isfinite(mc_hi) and mc_hi > 0:
@@ -1698,7 +1710,7 @@ class ForecastingEngine:
                 "arima": last_close,
                 "holt_winters": last_close,
                 "prophet": last_close,
-                "monte_carlo": float(current_price),
+                MODEL_MONTE_CARLO_MEDIAN: float(current_price),
             }
             from settings import settings as _guard_settings
             clamp_k = float(getattr(_guard_settings, "FORECAST_CLAMP_SIGMA_K", 4.0) or 0.0)
@@ -1850,10 +1862,16 @@ class ForecastingEngine:
                         current_price, mu, mc_sigma_by_horizon[h], days_forward=h, return_median=True,
                         **_mc_band_kwargs(h), **_mc_price_band_kwargs(h),
                     )
-                m_res, mc_lo, mc_hi = _mc[0], _mc[1], _mc[2]
-                # The median (4th element) feeds only the measurement-only
-                # monte_carlo_median ledger row below; None if absent.
-                mc_median = _mc[3] if len(_mc) > 3 else None
+                mc_mean, mc_lo, mc_hi = _mc[0], _mc[1], _mc[2]
+                # The MEDIAN (4th element) is the published Monte Carlo point
+                # forecast since the 2026-12 forecast review: it enters the
+                # guards, the gate and the blend as monte_carlo_median. The
+                # MEAN only rides along as the measurement-only monte_carlo
+                # ledger row (with the band) below. None if absent: a
+                # 3-tuple has no median, and the mean is never substituted.
+                m_res = _mc[3] if len(_mc) > 3 else None
+                if m_res is None or not math.isfinite(m_res):
+                    m_res = 0.0
 
                 # Collect per-model prices for skill tracking and skill-weighted blend.
                 # Only include models that produced a positive price (CONSTRAINT #4).
@@ -1861,7 +1879,7 @@ class ForecastingEngine:
                 if a_res > 0:
                     model_forecasts["arima"] = a_res
                 if m_res > 0:
-                    model_forecasts["monte_carlo"] = m_res
+                    model_forecasts[MODEL_MONTE_CARLO_MEDIAN] = m_res
                 if h_res > 0:
                     model_forecasts["holt_winters"] = h_res
                 # Prophet only participates in the 30-day horizon (it is computed
@@ -1982,14 +2000,18 @@ class ForecastingEngine:
                 # untrusted decision is not scored). Same COPY-only rule:
                 # gated_blend is in NON_BLEND_MODEL_NAMES and
                 # _SKILL_ARITHMETIC_EXCLUDED.
-                # The MEDIAN of the same Monte Carlo simulation, as its own
-                # measurement-only row (2026-11): recorded exactly when the
-                # MC mean's own raw row is (same inputs, same guards), never
-                # published, never blended (MODEL_MONTE_CARLO_MEDIAN is in
-                # NON_BLEND_MODEL_NAMES and _SKILL_ARITHMETIC_EXCLUDED).
-                if ("monte_carlo" in recordable_forecasts and mc_median is not None
-                        and math.isfinite(mc_median) and mc_median > 0):
-                    recordable_forecasts[MODEL_MONTE_CARLO_MEDIAN] = float(mc_median)
+                # The MEAN of the same Monte Carlo simulation, as its own
+                # measurement-only row (since the 2026-12 forecast review):
+                # recorded exactly when the median's own raw row is (same
+                # inputs, same guards), never published, never blended
+                # (MODEL_MONTE_CARLO is in NON_BLEND_MODEL_NAMES and
+                # _SKILL_ARITHMETIC_EXCLUDED). It keeps the band
+                # (model_bounds / model_band_scales below), so every band
+                # reader (mc_band_calibration, coverage_report,
+                # interval_score_stats) keeps reading monte_carlo rows.
+                if (MODEL_MONTE_CARLO_MEDIAN in recordable_forecasts and mc_mean is not None
+                        and math.isfinite(mc_mean) and mc_mean > 0):
+                    recordable_forecasts[MODEL_MONTE_CARLO] = float(mc_mean)
                 gate_meta = None
                 if (gate_decision is not None and gate_trusted and gated_price is not None
                         and math.isfinite(gated_price) and gated_price > 0):
@@ -2063,7 +2085,8 @@ class ForecastingEngine:
                 # F2: when a guard dropped Monte Carlo (wrong anchor price or a
                 # clamped path), its band is as wrong as its mean, so the band
                 # keys stay unset too rather than publishing it.
-                mc_band_ok = "monte_carlo" in model_forecasts or "monte_carlo" not in raw_model_forecasts
+                mc_band_ok = (MODEL_MONTE_CARLO_MEDIAN in model_forecasts
+                              or MODEL_MONTE_CARLO_MEDIAN not in raw_model_forecasts)
                 if mc_lo > 0 and mc_band_ok:
                     results[f'Forecast_{h}_Lower'] = mc_lo
                 if mc_hi > 0 and mc_band_ok:
@@ -2083,12 +2106,16 @@ class ForecastingEngine:
                     if t_arima > 0:
                         t_raw["arima"] = t_arima
                 with self._phase("monte_carlo"):
-                    t_mc, t_lo, t_hi = self.run_monte_carlo(
+                    _t_mc = self.run_monte_carlo(
                         current_price, mu, mc_sigma_by_horizon[target_days], days_forward=target_days,
+                        return_median=True,
                         **_mc_band_kwargs(target_days), **_mc_price_band_kwargs(target_days),
                     )
-                if t_mc > 0:
-                    t_raw["monte_carlo"] = t_mc
+                t_lo, t_hi = _t_mc[1], _t_mc[2]
+                # The published MC point is the median (2026-12 review).
+                t_mc = _t_mc[3] if len(_t_mc) > 3 else None
+                if t_mc is not None and math.isfinite(t_mc) and t_mc > 0:
+                    t_raw[MODEL_MONTE_CARLO_MEDIAN] = t_mc
                 t_guarded, _t_drops = apply_forecast_guards(
                     t_raw, guard_anchors, last_close,
                     clamp_sigma_by_horizon[target_days] if clamp_sigma_by_horizon is not None else None,

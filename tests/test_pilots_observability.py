@@ -661,7 +661,7 @@ class TestForecastSkillBySymbol:
         for j in range(12):
             ts = _iso(now - timedelta(days=5 + _H30_SPACING * j))
             rows.append(("MSFT", "arima", 30, ts, 100.0, 100.5, 0.25, ts))
-            rows.append(("MSFT", "monte_carlo", 30, ts, 100.0, 104.0, 16.0, ts))
+            rows.append(("MSFT", "monte_carlo_median", 30, ts, 100.0, 104.0, 16.0, ts))  # blend-eligible MC model since 2026-12
         _make_forecast_db(db_path, rows)
 
         with mock.patch(
@@ -685,7 +685,7 @@ class TestForecastSkillBySymbol:
         assert by_symbol["AAPL"]["skill_weights"] == {"arima": pytest.approx(1.0)}
 
         assert by_symbol["MSFT"]["completed"] == 24
-        assert by_symbol["MSFT"]["skill_weights"]["arima"] > by_symbol["MSFT"]["skill_weights"]["monte_carlo"]
+        assert by_symbol["MSFT"]["skill_weights"]["arima"] > by_symbol["MSFT"]["skill_weights"]["monte_carlo_median"]
         assert sum(by_symbol["MSFT"]["skill_weights"].values()) == pytest.approx(1.0)
 
         assert by_symbol["NVDA"] == {
@@ -1717,7 +1717,7 @@ class TestObservabilityCountsNonOverlappingOutcomes:
         for j in range(20):
             ts = _iso(now - timedelta(days=5 + j))
             rows.append(("AAPL", "arima", 30, ts, 100.0, 100.5, 0.25, ts))
-            rows.append(("AAPL", "monte_carlo", 30, ts, 100.0, 104.0, 16.0, ts))
+            rows.append(("AAPL", "monte_carlo_median", 30, ts, 100.0, 104.0, 16.0, ts))  # blend-eligible MC model since 2026-12
         _make_forecast_db(db_path, rows)
 
         with mock.patch(
@@ -1733,14 +1733,14 @@ class TestObservabilityCountsNonOverlappingOutcomes:
         # 20 raw rows each would clear min_obs=10 and skill-weight arima far
         # above monte_carlo; as ONE independent outcome each, neither is
         # mature, so the blend cold-starts to equal weights.
-        assert portfolio["n_by_model"] == {"arima": 1, "monte_carlo": 1}
+        assert portfolio["n_by_model"] == {"arima": 1, "monte_carlo_median": 1}
         assert portfolio["skill_weights"] == {
-            "arima": pytest.approx(0.5), "monte_carlo": pytest.approx(0.5),
+            "arima": pytest.approx(0.5), "monte_carlo_median": pytest.approx(0.5),
         }
         row = by_symbol["rows"][0]
-        assert row["n_by_model"] == {"arima": 1, "monte_carlo": 1}
+        assert row["n_by_model"] == {"arima": 1, "monte_carlo_median": 1}
         assert row["skill_weights"] == {
-            "arima": pytest.approx(0.5), "monte_carlo": pytest.approx(0.5),
+            "arima": pytest.approx(0.5), "monte_carlo_median": pytest.approx(0.5),
         }
         # Raw row counts are still reported as "completed".
         assert portfolio["completed"] == 40

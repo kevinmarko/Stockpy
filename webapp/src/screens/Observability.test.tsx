@@ -177,7 +177,8 @@ describe("Observability (Mission Control) screen (real mock API)", () => {
     renderScreen();
     expect(await screen.findByText("Forecast skill")).toBeInTheDocument();
     expect((await screen.findAllByText("arima")).length).toBeGreaterThan(0);
-    expect((await screen.findAllByText("monte_carlo")).length).toBeGreaterThan(0);
+    // Skill weights list the blend-eligible MC model (the median, 2026-12).
+    expect((await screen.findAllByText("monte_carlo_median")).length).toBeGreaterThan(0);
   });
 
   it("renders one forecast-skill-by-symbol row per symbol from the mock, including a zero-history symbol never dropped", async () => {

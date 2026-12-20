@@ -168,20 +168,23 @@ class TestGarchSigma:
 class TestProphetEnsemble:
     # The static blend base for ARIMA 100 / MC 105 is 100*0.4 + 105*0.6 = 103.0.
     # (Its CNN-LSTM terms were removed with the forecaster's archive, 2026-12.)
+    # The static blend's MC input is the GBM median (``monte_carlo_median``)
+    # since the 2026-12 forecast review; ``monte_carlo`` (the mean) is
+    # measurement-only.
     BASE = 100.0 * 0.4 + 105.0 * 0.6
 
     def test_overlay_math_default_weight(self):
         """Default weight is 0.0 since 2026-11-25 (Prophet was 1.41x naive's
         30-day error on the live ledger): Prophet present leaves the static
         blend base unchanged, base = 100*0.4 + 105*0.6 = 103.0."""
-        forecasts = {"arima": 100.0, "monte_carlo": 105.0, "prophet": 120.0}
+        forecasts = {"arima": 100.0, "monte_carlo_median": 105.0, "prophet": 120.0}
         result = ForecastingEngine._blend_with_skill(forecasts, {}, "MC", current_price=100.0)
         assert math.isclose(result, 103.0, rel_tol=1e-9)
 
     def test_overlay_math_quarter_weight(self):
         """An operator-set weight of 0.25 (the pre-2026-11-25 default):
         result = 103.0*0.75 + 120.0*0.25 = 107.25"""
-        forecasts = {"arima": 100.0, "monte_carlo": 105.0, "prophet": 120.0}
+        forecasts = {"arima": 100.0, "monte_carlo_median": 105.0, "prophet": 120.0}
         with mock.patch.object(settings_module.settings, "FORECAST_PROPHET_WEIGHT", 0.25):
             result = ForecastingEngine._blend_with_skill(forecasts, {}, "MC", current_price=100.0)
         expected = self.BASE * 0.75 + 120.0 * 0.25
@@ -189,7 +192,7 @@ class TestProphetEnsemble:
         assert math.isclose(result, 107.25, rel_tol=1e-9)
 
     def test_overlay_math_custom_weight(self):
-        forecasts = {"arima": 100.0, "monte_carlo": 105.0, "prophet": 120.0}
+        forecasts = {"arima": 100.0, "monte_carlo_median": 105.0, "prophet": 120.0}
         with mock.patch.object(settings_module.settings, "FORECAST_PROPHET_WEIGHT", 0.5):
             result = ForecastingEngine._blend_with_skill(forecasts, {}, "MC", current_price=100.0)
         expected = self.BASE * 0.5 + 120.0 * 0.5  # 111.5
@@ -197,13 +200,13 @@ class TestProphetEnsemble:
         assert math.isclose(result, 111.5, rel_tol=1e-9)
 
     def test_prophet_weight_zero_leaves_base_unchanged(self):
-        forecasts = {"arima": 100.0, "monte_carlo": 105.0, "prophet": 120.0}
+        forecasts = {"arima": 100.0, "monte_carlo_median": 105.0, "prophet": 120.0}
         with mock.patch.object(settings_module.settings, "FORECAST_PROPHET_WEIGHT", 0.0):
             result = ForecastingEngine._blend_with_skill(forecasts, {}, "MC", current_price=100.0)
         assert math.isclose(result, 103.0, rel_tol=1e-9)
 
     def test_regression_prophet_absent_arima_mc_byte_identical(self):
-        forecasts = {"arima": 100.0, "monte_carlo": 105.0}
+        forecasts = {"arima": 100.0, "monte_carlo_median": 105.0}
         result = ForecastingEngine._blend_with_skill(forecasts, {}, "MC", current_price=100.0)
         expected = 100.0 * 0.4 + 105.0 * 0.6  # 103.0
         assert math.isclose(result, expected, rel_tol=1e-9)
