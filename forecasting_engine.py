@@ -758,6 +758,7 @@ class ForecastingEngine:
                 stats_h, model_forecasts.keys(),
                 min_improvement=float(gate["min_improvement"]),
                 min_obs=int(gate["min_obs"]),
+                equal_weight_shrink=float(gate.get("equal_weight_shrink", 0.0)),
             )
         except Exception as exc:  # pragma: no cover - pure function, defensive
             logger.debug("compute_naive_gate failed for h=%d: %s", horizon, exc)
@@ -779,6 +780,7 @@ class ForecastingEngine:
         defaults (gate OFF)."""
         out: Dict[str, Any] = {
             "enabled": False, "min_improvement": 0.005, "min_obs": 60, "window_days": 180,
+            "equal_weight_shrink": 0.0,
         }
         try:
             from settings import settings as _s
@@ -786,6 +788,9 @@ class ForecastingEngine:
             out["min_improvement"] = float(getattr(_s, "FORECAST_NAIVE_GATE_MIN_IMPROVEMENT", 0.005))
             out["min_obs"] = int(getattr(_s, "FORECAST_NAIVE_GATE_MIN_OBS", 60))
             out["window_days"] = int(getattr(_s, "FORECAST_SKILL_WINDOW_DAYS", 180))
+            out["equal_weight_shrink"] = float(
+                getattr(_s, "FORECAST_NAIVE_GATE_EQUAL_WEIGHT_SHRINK", 0.0)
+            )
         except Exception as exc:  # pragma: no cover - defensive
             logger.debug("naive gate settings unavailable, using defaults: %s", exc)
         return out
