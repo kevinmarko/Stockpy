@@ -62,9 +62,28 @@ instead of −10. The advisory goldens changed only for MSFT (−10 → 0, score
   `python scripts/forecast_skill_report.py --gate` now prints, per horizon, the days with 0 (naive), 1, 2,
   3… admitted models, the days and symbols where the equal-weight shrink can act (≥2 admitted) and the
   most common admitted sets (`ForecastTracker.gate_side_by_side` activity: `admitted_size_counts`,
-  `multi_model_days`, `multi_model_symbols`, `multi_model_sets`, `unrecorded_days`). **Still to do: run
-  it on the live ledger (Mac)**: this container has no ledger. If ≥2-model days are rare, the shrink
-  barely matters either way; if they are common, compare gated_blend's error on those days before and
-  after 2026-12-20, when the shrink shipped.
+  `multi_model_days`, `multi_model_symbols`, `multi_model_sets`, `unrecorded_days`).
+  **Live result (2026-12-20, read-only on the Mac ledger):** at h=10, 7,046 gated rows fell back to naive,
+  63 admitted 1 model, 97 admitted 2 and 65 admitted 3 (most common sets ARIMA + Holt-Winters + Monte
+  Carlo, then ARIMA + Monte Carlo); h=30 admitted anything on 12 rows, h=60/90 never. **Every admission
+  is dated 2026-10-19 → 2026-11-19; from 2026-11-20 the gate admitted nothing**, although it kept
+  recording 250–300 symbols a day. So the shrink currently changes no forecast.
+- **The naive gate is structurally locked on a young ledger (found 2026-12-20).** The 2026-11-19 review
+  (finding 12) made the gate count `n_eff`, non-overlapping outcomes (forecasts at least h trading days
+  apart), instead of daily scored pairs. That was right: daily h-day forecasts share h−1 of their days.
+  But `FORECAST_NAIVE_GATE_MIN_OBS` stayed at 60, a number sized for daily pairs. One non-overlapping
+  outcome completes at most every h trading days, so 60 needs about 600 trading days of matured
+  forecasts at h=10 (about 1,800 at h=30). The live ledger's matured ARIMA history starts 2026-07-10
+  (112 forecast days at h=10, so `n_eff` ≈ 11), so no symbol can be admitted at h=10 before about late
+  2028. It costs little today: on 3,243 matured h=10 days naive's median |log error| is 0.0450,
+  gated_blend 0.0455 (slightly worse even while it still admitted) and the plain blend 0.0475. The
+  operator chose (2026-12-20) to keep the threshold and **make the lock visible**: `--gate` now prints a
+  `gate lock:` line per horizon (`scripts/forecast_skill_report.py::gate_lock_status`, from the same
+  `naive_gate_stats_many` stats the live gate reads, retired and blend-ineligible models skipped): LOCKED
+  or OPEN, how many symbols have `n_eff >= min_obs`, the best `n_eff` and the earliest possible admission
+  (as_of plus h business days per missing outcome, a lower bound). The setting description, the
+  `env_io` comment, both help glossaries and the Forecasts screen's gate line now say "non-overlapping
+  outcomes" instead of "scored pairs". Re-tuning `min_obs` to the `n_eff` scale, or replacing the count
+  with an overlap-aware (HAC) significance test, is left as an open option, not done.
 - Read `--aci` and the QLIKE report on the live ledger and bars (Mac), then decide whether ACI should feed
   `band_scale`.

@@ -971,8 +971,10 @@ GLOSSARY: Dict[str, GlossaryEntry] = {
             f"{_forecast_skill_window_days()} days, its median log error is at least "
             f"{_forecast_gate_min_improvement_pct():g}% lower than that of the naive "
             "'price stays flat' forecast, on at least "
-            f"{_forecast_gate_min_obs()} scored pairs; if none qualifies the naive "
-            "forecast is published.  "
+            f"{_forecast_gate_min_obs()} non-overlapping outcomes (forecasts at least "
+            "one horizon apart, so at the 10-day horizon each new outcome takes 10 "
+            "trading days and a young ledger keeps the gate shut); if none qualifies "
+            "the naive forecast is published.  "
             + (
                 "The gate is ON: the gated blend is the published forecast."
                 if _forecast_gate_enabled()

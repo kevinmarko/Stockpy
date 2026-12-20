@@ -3545,7 +3545,12 @@ class Settings(BaseSettings):
             "apart, one row per US/Eastern day, paired with naive) a model needs "
             "for a symbol and horizon before it can be admitted. Daily rows of an "
             "h-day forecast share h-1 of their h days, so they are not counted "
-            "as independent (2026-11-19 review, finding 12)."
+            "as independent (2026-11-19 review, finding 12). One new outcome "
+            "completes at most every horizon_days trading days, so the default 60 needs about "
+            "600 trading days of matured forecasts at h=10 and 1,800 at h=30: on a "
+            "young ledger the gate admits nothing and publishes naive. "
+            "`scripts/forecast_skill_report.py --gate` prints a 'gate lock' line "
+            "per horizon with the best n_eff and the earliest possible admission."
         ),
     )
     FORECAST_NAIVE_GATE_EQUAL_WEIGHT_SHRINK: float = Field(

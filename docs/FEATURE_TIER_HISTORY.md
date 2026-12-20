@@ -2639,3 +2639,12 @@ score as erosion). Detail: `docs/known_issues/forecast_review_2026_12_fixes.md`.
 naive gate admitted per day, the days and symbols with two or more (the only days the equal-weight shrink can
 change a forecast) and the most common admitted sets. Rows with no recorded gate decision are reported, not
 counted. Read-only. Detail: `docs/known_issues/forecast_review_2026_12_fixes.md`.
+
+### 2026-12-20 Naive gate lock made visible
+
+The live ledger showed the naive gate has admitted no model since 2026-11-20: its `min_obs` (60) counts
+non-overlapping outcomes since the 2026-11-19 review, which at h=10 takes about 600 trading days of matured
+history. The threshold stays (naive is as good as or better than the models on the live data); `--gate` now
+prints a `gate lock:` line per horizon (LOCKED/OPEN, symbols ready, best `n_eff`, earliest possible admission),
+and the setting description, help glossaries and the Forecasts screen say "non-overlapping outcomes" instead of
+"scored pairs". No forecast or paper behaviour changes. Detail: `docs/known_issues/forecast_review_2026_12_fixes.md`.

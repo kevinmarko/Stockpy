@@ -85,6 +85,7 @@ import argparse
 import json
 import math
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
 
@@ -128,25 +129,133 @@ def build_gate_report(
     window_days: Optional[int] = None,
     min_price: float = 1.0,
     db_path: Optional[str] = None,
+    as_of: Optional[datetime] = None,
 ) -> Dict[str, Any]:
     """F3 side-by-side: one ``ForecastTracker.gate_side_by_side`` result per
-    horizon, plus the gate settings in force. Read-only."""
+    horizon, plus the gate settings in force and, per horizon, whether the
+    gate can admit any model yet (``res["lock"]``, :func:`gate_lock_status`,
+    judged at ``as_of``, default now). Read-only."""
     from forecasting.forecast_tracker import ForecastTracker
     from settings import settings
 
     window = int(window_days) if window_days is not None else int(settings.FORECAST_SKILL_WINDOW_DAYS)
     tracker = ForecastTracker(db_path=db_path, readonly=True)
+    min_obs = int(getattr(settings, "FORECAST_NAIVE_GATE_MIN_OBS", 60))
+    now = as_of if as_of is not None else datetime.now(timezone.utc)
+    horizon_results = []
+    for h in horizons:
+        res = tracker.gate_side_by_side(int(h), window, min_price=min_price)
+        res["lock"] = gate_lock_status(tracker, int(h), window, min_obs, now, min_price=min_price)
+        horizon_results.append(res)
     return {
         "window_days": window,
         "min_price": float(min_price),
         "db_path": tracker._db_path,  # noqa: SLF001 -- report which ledger was read
         "gate_enabled": bool(getattr(settings, "FORECAST_NAIVE_GATE_ENABLED", False)),
         "gate_min_improvement": float(getattr(settings, "FORECAST_NAIVE_GATE_MIN_IMPROVEMENT", 0.005)),
-        "gate_min_obs": int(getattr(settings, "FORECAST_NAIVE_GATE_MIN_OBS", 60)),
-        "horizons": [
-            tracker.gate_side_by_side(int(h), window, min_price=min_price) for h in horizons
-        ],
+        "gate_min_obs": min_obs,
+        "horizons": horizon_results,
     }
+
+
+def gate_lock_status(
+    tracker: Any,
+    horizon_days: int,
+    window_days: int,
+    min_obs: int,
+    as_of: datetime,
+    min_price: float = 1.0,
+) -> Dict[str, Any]:
+    """Can the naive gate admit ANY model at this horizon yet?
+
+    The gate admits a model only with ``n_eff >= min_obs`` NON-overlapping
+    scored outcomes for that symbol and horizon (2026-11-19 review, finding
+    12). One new non-overlapping outcome can complete at most every
+    ``horizon_days`` trading days, so a young ledger can hold the gate shut
+    for years whatever the models' skill: at ``min_obs = 60`` an h=10 symbol
+    needs ~600 trading days of matured forecasts. This reads the exact stats
+    the live gate reads (``ForecastTracker.naive_gate_stats_many`` at
+    ``as_of``) for every symbol forecast at this horizon in the window and
+    reports how many could be admitted, the best ``n_eff`` so far, and the
+    earliest date the best one could reach ``min_obs`` (``as_of`` plus
+    ``horizon_days`` business days per missing outcome: a lower bound that
+    assumes a forecast every trading day).
+
+    Blend-ineligible and retired models are skipped, as the gate skips them.
+    A symbol whose stats read failed is counted in ``error_symbols`` and
+    never treated as zero history. Never raises: a failure returns
+    ``{"reason": "error: ..."}`` and the renderer says the lock is unknown.
+    """
+    try:
+        import pandas as pd
+
+        from forecasting.forecast_tracker import NON_BLEND_MODEL_NAMES, RETIRED_MODEL_NAMES
+
+        h = int(horizon_days)
+        symbols = sorted(set(tracker.get_covered_symbols(horizon_days=h, window_days=int(window_days))))
+        out: Dict[str, Any] = {
+            "reason": None, "min_obs": int(min_obs), "symbols": len(symbols),
+            "symbols_ready": 0, "error_symbols": 0, "best_n_eff": 0,
+            "best_symbol": None, "best_model": None, "earliest_admission": None,
+        }
+        if not symbols:
+            out["reason"] = "no symbols forecast at this horizon in the window"
+            return out
+        stats = tracker.naive_gate_stats_many(
+            symbols, [h], int(window_days), as_of, min_price=min_price, min_obs=int(min_obs),
+        )
+        best = (-1, "", "")
+        for sym in symbols:
+            res = stats.get(sym) or {}
+            if res.get("reason") == "error":
+                out["error_symbols"] += 1
+                continue
+            ready = False
+            for model, s in sorted(((res.get("by_horizon") or {}).get(h) or {}).items()):
+                if model in NON_BLEND_MODEL_NAMES or model in RETIRED_MODEL_NAMES:
+                    continue
+                n_eff = (s or {}).get("n_eff")
+                if n_eff is None:
+                    continue
+                n_eff = int(n_eff)
+                if n_eff >= int(min_obs):
+                    ready = True
+                if (n_eff, sym, model) > best:
+                    best = (n_eff, sym, model)
+            out["symbols_ready"] += int(ready)
+        if best[0] >= 0:
+            out["best_n_eff"], out["best_symbol"], out["best_model"] = best
+        missing = int(min_obs) - int(out["best_n_eff"])
+        if out["symbols_ready"] == 0 and missing > 0:
+            start = pd.Timestamp(as_of)
+            start = (start.tz_localize("UTC") if start.tzinfo is None else start)
+            start = start.tz_convert("America/New_York").tz_localize(None).normalize()
+            out["earliest_admission"] = (start + pd.offsets.BDay(missing * h)).strftime("%Y-%m-%d")
+        return out
+    except Exception as exc:  # CONSTRAINT #6: a report line, never a crash
+        return {"reason": f"error: {exc}"}
+
+
+def _gate_lock_line(lock: Optional[Dict[str, Any]], horizon_days: int) -> Optional[str]:
+    """One line: is the gate structurally able to admit a model here?"""
+    if not lock:
+        return None
+    reason = lock.get("reason")
+    if reason:
+        return f"  gate lock: unknown ({reason})"
+    min_obs, n_sym, ready = lock["min_obs"], lock["symbols"], lock["symbols_ready"]
+    err = lock.get("error_symbols") or 0
+    err_txt = f"; stats unreadable for {err} symbols" if err else ""
+    best = (f"best n_eff {lock['best_n_eff']} ({lock['best_symbol']} {lock['best_model']})"
+            if lock.get("best_symbol") else "no scored outcomes yet")
+    if ready:
+        return (f"  gate lock: OPEN for {ready} of {n_sym} symbols (n_eff >= min_obs {min_obs}); "
+                f"{best}{err_txt}")
+    eta = lock.get("earliest_admission")
+    eta_txt = (f"; earliest possible admission ~{eta} (one new non-overlapping outcome per "
+               f"{horizon_days} trading days)") if eta else ""
+    return (f"  gate lock: LOCKED, 0 of {n_sym} symbols have min_obs {min_obs} non-overlapping "
+            f"outcomes, so it publishes naive whatever the models' skill; {best}{eta_txt}{err_txt}")
 
 
 def render_gate_text(report: Dict[str, Any]) -> str:
@@ -209,6 +318,9 @@ def render_gate_text(report: Dict[str, Any]) -> str:
             lines.append(_admission_size_line(act))
         else:
             lines.append("  gate activity: no gated_blend rows recorded in window yet")
+        lock_line = _gate_lock_line(res.get("lock"), h)
+        if lock_line:
+            lines.append(lock_line)
     return "\n".join(lines)
 
 
