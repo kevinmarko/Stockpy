@@ -159,7 +159,8 @@ MODEL_BLEND = "blend"
 # carries ``gate_fallback`` / ``gate_admitted``. Measurement only: never
 # blend-eligible and never in the skill-weight arithmetic.
 MODEL_GATED_BLEND = "gated_blend"
-# The MEDIAN of the Monte Carlo (GBM) simulation. Recorded since 2026-11;
+# The MEDIAN of the Monte Carlo (GBM) terminal price (closed form since
+# 2026-12, formerly a simulation). Recorded since 2026-11;
 # since the 2026-12 forecast review it is the PUBLISHED Monte Carlo point
 # forecast and the blend-eligible Monte Carlo model. With the daily log drift
 # shrunk to 0 for most symbols, the lognormal MEAN sits above the median by
@@ -4615,7 +4616,16 @@ class ForecastTracker:
           ``days``, ``matured_days``, ``fallback_days`` (gate fell back to
           naive), ``admitted_counts`` ({model: days it carried weight}) and
           ``first_pending_due`` (US/Eastern date the earliest still-pending
-          gated_blend row matures, or None).
+          gated_blend row matures, or None). How MANY models carried weight
+          (2026-12, to see how often ``FORECAST_NAIVE_GATE_EQUAL_WEIGHT_SHRINK``
+          can act at all: it changes nothing unless k >= 2):
+          ``admitted_size_counts`` ({k: days}, k = 0 on a fallback day, else
+          the number of models in ``gate_admitted``), ``multi_model_days``
+          (days with k >= 2), ``multi_model_symbols`` (distinct symbols with
+          at least one such day), ``multi_model_sets`` ({"a+b": days} for the
+          k >= 2 days, most common first) and ``unrecorded_days`` (rows that
+          record no decision: not a fallback and ``gate_admitted`` NULL, e.g.
+          written before F3 stored the columns; never counted as any k).
 
         ``reason`` explains an empty result (never a fabricated number).
         Never raises (CONSTRAINT #6).
@@ -4628,7 +4638,10 @@ class ForecastTracker:
             "n_common_days": 0,
             "head_to_head": None,
             "activity": {"days": 0, "matured_days": 0, "fallback_days": 0,
-                         "admitted_counts": {}, "first_pending_due": None},
+                         "admitted_counts": {}, "first_pending_due": None,
+                         "admitted_size_counts": {}, "multi_model_days": 0,
+                         "multi_model_symbols": 0, "multi_model_sets": {},
+                         "unrecorded_days": 0},
             "reason": None,
         }
         try:
@@ -4669,6 +4682,29 @@ class ForecastTracker:
                     if name:
                         counts[name] = counts.get(name, 0) + 1
             activity["admitted_counts"] = dict(sorted(counts.items(), key=lambda kv: (-kv[1], kv[0])))
+            size_counts: Dict[int, int] = {}
+            set_counts: Dict[str, int] = {}
+            multi_symbols: set = set()
+            unrecorded = 0
+            for sym, fb, adm in zip(gated["symbol"], gated["gate_fallback"], gated["gate_admitted"]):
+                fell_back = (not pd.isna(fb)) and int(fb) == 1
+                if not fell_back and pd.isna(adm):
+                    # No fallback recorded and no admitted list: the row
+                    # records no decision. Reported, never read as k = 0.
+                    unrecorded += 1
+                    continue
+                names = [] if fell_back else sorted(n for n in str(adm).split(",") if n)
+                k = len(names)
+                size_counts[k] = size_counts.get(k, 0) + 1
+                if k >= 2:
+                    key = "+".join(names)
+                    set_counts[key] = set_counts.get(key, 0) + 1
+                    multi_symbols.add(sym)
+            activity["admitted_size_counts"] = dict(sorted(size_counts.items()))
+            activity["multi_model_days"] = int(sum(c for k, c in size_counts.items() if k >= 2))
+            activity["multi_model_symbols"] = len(multi_symbols)
+            activity["multi_model_sets"] = dict(sorted(set_counts.items(), key=lambda kv: (-kv[1], kv[0])))
+            activity["unrecorded_days"] = int(unrecorded)
             pending = gated[gated["actual_price"].isna()]
             if not pending.empty:
                 first_day = pd.to_datetime(pending["day"], errors="coerce").min()

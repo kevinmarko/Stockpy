@@ -206,9 +206,38 @@ def render_gate_text(report: Dict[str, Any]) -> str:
                 f"  gate activity: {days} symbol-days recorded ({act.get('matured_days', 0)} matured); "
                 f"fell back to naive on {fb} ({fb / days:.1%}); admitted: {adm_txt}"
             )
+            lines.append(_admission_size_line(act))
         else:
             lines.append("  gate activity: no gated_blend rows recorded in window yet")
     return "\n".join(lines)
+
+
+def _admission_size_line(act: Dict[str, Any]) -> str:
+    """How many models the gate admitted per day. The equal-weight shrink
+    (``FORECAST_NAIVE_GATE_EQUAL_WEIGHT_SHRINK``) changes a gated forecast
+    only on days with two or more admitted models, so this line says how
+    often it can act at all. Percentages are of the days whose gate decision
+    was recorded; rows with no recorded decision are reported, not guessed."""
+    sizes = {int(k): int(v) for k, v in (act.get("admitted_size_counts") or {}).items()}
+    recorded = sum(sizes.values())
+    unrec = int(act.get("unrecorded_days") or 0)
+    unrec_txt = f"; {unrec} rows with no recorded decision" if unrec else ""
+    if not recorded:
+        return f"  models admitted per day: no recorded gate decisions{unrec_txt}"
+    parts = []
+    for k in sorted(sizes):
+        label = "naive (0)" if k == 0 else f"{k} model{'s' if k != 1 else ''}"
+        parts.append(f"{label} {sizes[k]} ({sizes[k] / recorded:.1%})")
+    multi = int(act.get("multi_model_days") or 0)
+    line = (
+        f"  models admitted per day: {', '.join(parts)}{unrec_txt}\n"
+        f"  equal-weight shrink can act (>=2 admitted) on {multi} of {recorded} days "
+        f"({multi / recorded:.1%}), {int(act.get('multi_model_symbols') or 0)} symbols"
+    )
+    sets = list((act.get("multi_model_sets") or {}).items())[:5]
+    if sets:
+        line += "; most common sets: " + ", ".join(f"{name} {n}" for name, n in sets)
+    return line
 
 
 def _fmt(value: Any, spec: str) -> str:

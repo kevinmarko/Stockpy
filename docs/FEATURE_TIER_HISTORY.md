@@ -2632,3 +2632,10 @@ neutral band was added. Defaults changed (paper): the MC point, the neutral band
 noise; the zero-drift median is now exactly the price. The Student-t shadow stays simulated and keeps
 `FORECAST_MC_RANDOM_SEED`. The forecast-alignment ±1% neutral band stays (an exactly flat median must not
 score as erosion). Detail: `docs/known_issues/forecast_review_2026_12_fixes.md`.
+
+### 2026-12-20 Gate admission-size report
+
+`scripts/forecast_skill_report.py --gate` (`ForecastTracker.gate_side_by_side`) now counts how many models the
+naive gate admitted per day, the days and symbols with two or more (the only days the equal-weight shrink can
+change a forecast) and the most common admitted sets. Rows with no recorded gate decision are reported, not
+counted. Read-only. Detail: `docs/known_issues/forecast_review_2026_12_fixes.md`.

@@ -58,7 +58,13 @@ instead of −10. The advisory goldens changed only for MSFT (−10 → 0, score
   and `seed` no longer affect the Gaussian result; `FORECAST_MC_RANDOM_SEED` now seeds only the
   Student-t shadow, which stays simulated (a sum of t shocks has no closed form). Tests:
   `tests/test_forecast_mc_closed_form.py`.
-- Count how often ≥2 models are admitted: `forecast_errors` rows with `model_name='gated_blend'` whose
-  `gate_admitted` contains a comma.
+- ~~Count how often ≥2 models are admitted~~ **Tooling done (2026-12-20).**
+  `python scripts/forecast_skill_report.py --gate` now prints, per horizon, the days with 0 (naive), 1, 2,
+  3… admitted models, the days and symbols where the equal-weight shrink can act (≥2 admitted) and the
+  most common admitted sets (`ForecastTracker.gate_side_by_side` activity: `admitted_size_counts`,
+  `multi_model_days`, `multi_model_symbols`, `multi_model_sets`, `unrecorded_days`). **Still to do: run
+  it on the live ledger (Mac)**: this container has no ledger. If ≥2-model days are rare, the shrink
+  barely matters either way; if they are common, compare gated_blend's error on those days before and
+  after 2026-12-20, when the shrink shipped.
 - Read `--aci` and the QLIKE report on the live ledger and bars (Mac), then decide whether ACI should feed
   `band_scale`.
