@@ -359,7 +359,13 @@ def build_aci_report(
         ACI_DEFAULT_GAMMA,
         aci_band_report,
     )
-    from forecasting.forecast_tracker import MC_BAND_CALIBRATION_WINDOW_DAYS, ForecastTracker
+    from forecasting.forecast_tracker import (
+        MC_BAND_CALIBRATION_MIN_INDEPENDENT,
+        MC_BAND_CALIBRATION_MIN_ROWS,
+        MC_BAND_CALIBRATION_WINDOW_DAYS,
+        ForecastTracker,
+        band_calibration_lookback_days,
+    )
     from settings import settings
 
     window = int(window_days) if window_days is not None else int(settings.FORECAST_SKILL_WINDOW_DAYS)
@@ -368,18 +374,25 @@ def build_aci_report(
     tracker = ForecastTracker(db_path=db_path, readonly=True)
     out: List[Dict[str, Any]] = []
     for h in horizons:
-        read = tracker.mc_band_rows_frame(int(h), window)
+        # Same per-horizon pool the published calibration uses (a long
+        # horizon needs a wider window to ever hold enough matured rows);
+        # the read reaches back at least that far so the pool can fill.
+        pool = band_calibration_lookback_days(
+            MC_BAND_CALIBRATION_WINDOW_DAYS, int(h),
+            MC_BAND_CALIBRATION_MIN_ROWS, MC_BAND_CALIBRATION_MIN_INDEPENDENT)
+        read = tracker.mc_band_rows_frame(int(h), max(window, pool))
         frame = read.get("frame")
         if frame is None:
-            res = aci_band_report([], int(h), alpha=a, gamma=g)
+            res = aci_band_report([], int(h), alpha=a, gamma=g, window_days=pool)
             res["reason"] = read.get("reason") or res.get("reason")
         else:
-            res = aci_band_report(frame, int(h), alpha=a, gamma=g)
+            res = aci_band_report(frame, int(h), alpha=a, gamma=g, window_days=pool)
         res["rows_read"] = int(read.get("raw_rows") or 0)
+        res["pool_window_days"] = int(pool)
         out.append(res)
     return {
         "window_days": window,
-        "pool_window_days": MC_BAND_CALIBRATION_WINDOW_DAYS,
+        "pool_window_days": MC_BAND_CALIBRATION_WINDOW_DAYS,  # floor; per-horizon value on each row
         "gamma": g,
         "target_alpha": a,
         "db_path": tracker._db_path,  # noqa: SLF001 -- report which ledger was read
@@ -392,7 +405,7 @@ def render_aci_text(report: Dict[str, Any]) -> str:
     lines: List[str] = [
         f"Monte Carlo band coverage: raw vs published (split-conformal) vs ACI  "
         f"window={report['window_days']}d  target={target * 100:.0f}%  "
-        f"gamma={report['gamma']:g}  ACI pool={report['pool_window_days']}d  (report-only)",
+        f"gamma={report['gamma']:g}  ACI pool>={report['pool_window_days']}d per horizon  (report-only)",
         f"ledger: {report['db_path']}",
         f"  {'h':>4}{'n':>8}{'n_eff':>7}{'raw':>9}{'published':>11}{'ACI':>9}"
         f"{'alpha_T':>9}{'ACI k':>8}{'pub k':>8}",
