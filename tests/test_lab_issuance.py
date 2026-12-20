@@ -389,3 +389,74 @@ def test_coverage_rows_count_failed_fetches_and_still_add_up():
     for r in _cov(facts):
         assert r["fetch_failed"] == 2 and r["no_facts"] == 0
         assert sum(r[s] for s in li.STATUSES) == r["members"] == 12
+
+
+# --- share counts from one filing (batch review 30 br015, br016, br019) -------
+
+def test_br019_two_classes_with_equal_counts_are_multi_class():
+    # One filing, two cover-page records with the same value: the sum doubles the
+    # count, so it is two classes, not one (L8's distinct-value count said 1).
+    a = [_pt("2019-02-01", 500_000.0, "2019-02-14", accn="old"), _pt("2019-02-01", 500_000.0, "2019-02-14", accn="old")]
+    b = [_pt("2020-02-01", 550_000.0, "2020-02-14", accn="new"), _pt("2020-02-01", 550_000.0, "2020-02-14", accn="new")]
+    sc = li.share_count_one_filing(_facts(dei=b), DAY.date())
+    assert sc["classes"] == 2 and sc["value"] == pytest.approx(1_100_000.0)
+    assert _iss(_facts(dei=a + b))["status"] == "multi_class"
+
+
+def test_br016_count_and_dates_come_from_the_same_filing():
+    # A 10-K/A filed 2020-03-10 carries an OLDER cover date (2019-02-01) than the
+    # 10-K filed 2020-02-14. edgar_shares takes the latest-filed record; its filed
+    # and cover dates must be that record's, not the 10-K's.
+    facts = _facts(dei=[_pt("2019-02-01", 1_000_000.0, "2019-02-14"), _pt("2020-02-01", 1_100_000.0, "2020-02-14"),
+                        _pt("2019-02-01", 1_000_000.0, "2020-03-10", accn="amend")])
+    sc = li.share_count_one_filing(facts, DAY.date())
+    assert (sc["value"], sc["filed"], sc["cover"]) == (pytest.approx(1_000_000.0), "2020-03-10", "2019-02-01")
+    r = _iss(facts)
+    assert r["shares_new_filed"] == "2020-03-10" and r["shares_new_cover"] == "2019-02-01"
+
+
+def test_br015_a_split_between_a_cover_date_and_its_filing_is_not_applied():
+    # Both counts are as of cover dates before a 2-for-1 that went ex 2020-02-07,
+    # between S_new's cover date (02-01) and its filing (02-14): both are in the
+    # same pre-split units, so no split factor applies.
+    r = _iss(_pair(), split_on="2020-02-07", ratio=0.5)
+    assert r["status"] == "ok"
+    assert r["split_factor"] == pytest.approx(1.0)
+    assert r["issuance"] == pytest.approx(math.log(1.1))
+    assert (r["shares_old_cover"], r["shares_new_cover"]) == ("2019-02-01", "2020-02-01")
+
+
+def test_a_split_between_the_two_cover_dates_still_scales_s_old():
+    # Split 2019-08-01: between S_old's cover date and S_new's, so S_old is
+    # rescaled into S_new's units (2.2M after a 2-for-1 against 1.0M before is ln 1.1).
+    facts = _facts(dei=[_pt("2019-02-01", 1_000_000.0, "2019-02-14"), _pt("2020-02-01", 2_200_000.0, "2020-02-14")])
+    r = _iss(facts, split_on="2019-08-01", ratio=0.5)
+    assert r["status"] == "ok" and r["issuance"] == pytest.approx(math.log(1.1))
+
+
+def test_us_gaap_fallback_takes_value_and_dates_from_one_point():
+    facts = _facts(gaap=[_pt("2019-12-31", 900_000.0, "2020-02-20"), _pt("2019-09-30", 880_000.0, "2020-04-01")])
+    sc = li.share_count_one_filing(facts, DAY.date())
+    # The latest cover date wins (a comparative restated later does not), and
+    # value, filed and cover are that point's.
+    assert (sc["value"], sc["filed"], sc["cover"], sc["namespace"], sc["classes"]) == (
+        pytest.approx(900_000.0), "2020-02-20", "2019-12-31", "us-gaap", 0)
+
+
+def test_no_share_count_is_none_never_zero():
+    sc = li.share_count_one_filing(_facts(dei=[_pt("2020-02-01", 0.0, "2020-02-14")]), DAY.date())
+    assert sc["value"] is None
+    assert li.share_count_one_filing({"facts": {}}, DAY.date())["value"] is None
+
+
+def test_filings_after_the_signal_day_never_change_it():
+    # Lookahead: mutate the future (a later filing, a later amendment of an old
+    # cover date, a later class record) and the result through DAY is identical.
+    base = _pair()
+    later = copy.deepcopy(base)
+    pts = later["facts"]["dei"]["EntityCommonStockSharesOutstanding"]["units"]["shares"]
+    pts += [_pt("2020-06-01", 9e9, "2020-07-15"), _pt("2020-02-01", 7e7, "2020-07-01", accn="sh-2020-02-14"),
+            _pt("2019-02-01", 3e3, "2020-08-01", accn="amend")]
+    assert li.share_count_one_filing(base, DAY.date()) == li.share_count_one_filing(later, DAY.date())
+    a, b = _iss(base), _iss(later)
+    assert a["status"] == b["status"] and a["issuance"] == b["issuance"]
