@@ -96,3 +96,56 @@ class TestMain:
         log.write_text(HEAD)
         assert ncn.main(["--log", str(log), "--result", "green"]) == 0
         assert "not sent (no ALERT_NTFY_TOPIC" in capsys.readouterr().out
+
+
+class TestCountsAndStopsReview31:
+    """Batch review 31: br005 (the counts line on a red push comes from the
+    failing step, and error-only summaries are matched) and br004 (killed and
+    unfinished runs get their own push)."""
+
+    def _two_step_log(self) -> str:
+        return (HEAD
+                + "== [1/2] offline: offline suite\n"
+                + "27000 passed, 30 skipped in 1100.00s\n"
+                + "   -> PASS  [1100.0s]\n\n"
+                + "== [2/2] slow: slow suite\n"
+                + "2 errors in 12.50s\n"
+                + "   -> FAIL (exit 1)  [12.6s]\n\n"
+                + "== summary\n"
+                + "   offline  PASS    1100.0s\n"
+                + "   slow     FAIL      12.6s  exit 1\n"
+                + "== FAILED: slow\n")
+
+    def test_a_passing_suite_before_the_failure_is_not_shown_as_the_failure(self):
+        _, msg = ncn.summarize(self._two_step_log(), "red")
+        assert "27000 passed" not in msg
+        assert "slow: 2 errors" in msg  # error-only summary, labelled with its step
+
+    def test_an_error_only_summary_with_no_step_headers_is_shown(self):
+        _, msg = ncn.summarize(HEAD + "=== 3 errors in 4.0s ===\n   offline  FAIL  4.1s\n", "red")
+        assert "3 errors" in msg
+
+    def test_killed_names_the_signal_and_what_failed_before_it(self):
+        log = (HEAD + "== [1/2] lint: ruff\n   -> FAIL (exit 1)  [2.0s]\n\n"
+               + "== [2/2] offline: offline suite\n"
+               + "\nnightly local CI: end 2026-12-20 23:59:00 EST exit=143 (stopped by SIGTERM before it finished)\n")
+        title, msg = ncn.summarize(log, "killed")
+        assert title == "Nightly CI: KILLED (did not finish)"
+        assert "SIGTERM" in msg and "346977b2f" in msg
+        assert "Steps failed before the stop: lint" in msg
+        assert "Not green" in msg
+
+    def test_unfinished_says_when_the_run_started(self):
+        title, msg = ncn.summarize(HEAD + "== [1/1] nightly: full suite\n", "unfinished")
+        assert title == "Nightly CI: UNFINISHED (previous run)"
+        assert "started 2026-12-19 20:30:07 EST" in msg
+        assert "never finished" in msg
+
+    @pytest.mark.parametrize("result", ["killed", "unfinished"])
+    def test_both_are_high_priority(self, tmp_path, monkeypatch, result):
+        calls = []
+        monkeypatch.setattr(alerting, "notify", lambda **kw: calls.append(kw) or True)
+        log = tmp_path / "run.log"
+        log.write_text(HEAD)
+        assert ncn.main(["--log", str(log), "--result", result]) == 0
+        assert calls[0]["priority"] == "high"

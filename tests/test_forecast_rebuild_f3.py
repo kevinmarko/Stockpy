@@ -1196,3 +1196,45 @@ class TestGateLockUnreadableStatsReview31:
         text = render_gate_text(report)
         assert "gate activity: unavailable (error)" in text
         assert "no gated_blend rows" not in text
+
+
+class TestGateActivityCountsEveryDecidedDayReview31:
+    """Batch review 31, br008: gate activity counts every day the live gate
+    decided, sub-$1 / unscorable days included, and says how many of them the
+    scored comparison cannot use. The scored comparison is unchanged."""
+
+    def test_unscorable_days_are_counted_in_activity_not_in_scoring(self, tmp_path):
+        from forecasting.forecast_tracker import UNSCORABLE_ORIGIN_BELOW_MIN
+        from scripts.forecast_skill_report import build_gate_report, render_gate_text
+        t = _tracker(tmp_path)
+        _seed_side_by_side(t._db_path, 20, blend_err=0.03, gated_err=0.01, fallback_every=4)
+        today = pd.Timestamp(_today_et())
+        days = pd.bdate_range(end=today - pd.offsets.BDay(15), periods=20)
+        # Three days whose origin is below the scorable minimum: every model's
+        # row is marked, as the tracker does at write time.
+        marked = [d.strftime("%Y-%m-%d") for d in days[-3:]]
+        with closing(sqlite3.connect(t._db_path)) as conn, conn:
+            for day in marked:
+                conn.execute(
+                    "UPDATE forecast_errors SET unscorable_reason = ?, origin_price = 0.5 "
+                    "WHERE forecast_day = ?",
+                    (UNSCORABLE_ORIGIN_BELOW_MIN, day),
+                )
+        rep = build_gate_report([10], window_days=365, db_path=t._db_path)
+        h10 = rep["horizons"][0]
+        act = h10["activity"]
+        assert act["days"] == 20               # every decided day
+        assert act["unscorable_days"] == 3
+        assert act["fallback_days"] == 5
+        assert h10["n_common_days"] == 17      # scoring still drops them
+        assert h10["models"][MODEL_GATED_BLEND]["n"] == 17
+        text = render_gate_text(rep)
+        assert "gate activity (every decided day): 20 symbol-days recorded (20 matured, 3 unscorable)" in text
+
+    def test_no_unscorable_days_reads_as_before(self, tmp_path):
+        from scripts.forecast_skill_report import build_gate_report, render_gate_text
+        t = _tracker(tmp_path)
+        _seed_side_by_side(t._db_path, 20, blend_err=0.03, gated_err=0.01)
+        rep = build_gate_report([10], window_days=365, db_path=t._db_path)
+        assert rep["horizons"][0]["activity"]["unscorable_days"] == 0
+        assert "(20 matured);" in render_gate_text(rep)

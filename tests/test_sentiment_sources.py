@@ -1697,3 +1697,49 @@ class TestGDELTToneToScore:
     def test_finite_tone_still_scaled_and_clamped(self):
         assert self._fetch_with_tone(5.0)[0].raw_sentiment_score == pytest.approx(0.5)
         assert self._fetch_with_tone(-500.0)[0].raw_sentiment_score == -1.0
+
+
+class TestSectorHeatDeadlineReview31:
+    """Batch review 31, br018: the sector-volume GDELT calls honour a cycle
+    deadline, like GDELTSource's artlist walk already did."""
+
+    def test_a_passed_deadline_starts_no_call_and_leaves_the_sector_out(self):
+        import time as _time
+
+        fake_source = MagicMock()
+        fake_source.fetch_daily_counts.return_value = {"2026-07-20": 5.0}
+        with patch("settings.settings.SECTOR_HEAT_ENABLED", True), \
+             patch("settings.settings.SECTOR_HEAT_CACHE_TTL_SECONDS", 0.0), \
+             patch("data.sentiment_sources.GDELTVolumeSource", return_value=fake_source):
+            result = compute_sector_heat_factors(
+                ["Energy", "Technology"], deadline=_time.monotonic() - 1.0,
+            )
+        fake_source.fetch_daily_counts.assert_not_called()
+        assert result == {}  # absent = NaN for the cycle, never a made-up value
+
+    def test_the_deadline_reaches_each_call(self):
+        import time as _time
+
+        deadline = _time.monotonic() + 600.0
+        fake_source = MagicMock()
+        fake_source.fetch_daily_counts.return_value = {"2026-07-20": 5.0}
+        with patch("settings.settings.SECTOR_HEAT_ENABLED", True), \
+             patch("settings.settings.SECTOR_HEAT_CACHE_TTL_SECONDS", 0.0), \
+             patch("data.sentiment_sources.GDELTVolumeSource", return_value=fake_source):
+            result = compute_sector_heat_factors(["Energy"], deadline=deadline)
+        assert set(result) == {"Energy"}
+        assert fake_source.fetch_daily_counts.call_args.kwargs["deadline"] == deadline
+
+    def test_fetch_daily_counts_passes_the_deadline_to_gdelt_get(self):
+        seen = {}
+
+        def _fake_get(params, *, timeout=None, deadline=None):
+            seen["deadline"] = deadline
+            raise sentiment_sources_mod.GDELTDeadlineReached("cycle deadline reached")
+
+        with patch("data.sentiment_sources._gdelt_get", side_effect=_fake_get):
+            counts = GDELTVolumeSource().fetch_daily_counts(
+                "q", since=datetime.now(timezone.utc) - timedelta(days=1), deadline=123.0,
+            )
+        assert seen["deadline"] == 123.0
+        assert counts == {}

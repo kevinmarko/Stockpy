@@ -1744,9 +1744,15 @@ class GDELTVolumeSource:
 
     def fetch_daily_counts(
         self, query: str, since: datetime, until: Optional[datetime] = None,
+        *, deadline: Optional[float] = None,
     ) -> Dict[str, float]:
         """Return ``{"YYYY-MM-DD": volume}`` for ``[since, until]`` (UTC),
         sorted ascending by date. ``until`` defaults to now.
+
+        ``deadline`` (``time.monotonic()`` scale, ``None`` = unbounded) is
+        passed to ``_gdelt_get``: a throttle wait, retry sleep or request
+        that would run past it is not started, and the call returns ``{}``
+        (batch review 31, br018).
 
         Causal by construction: ``until`` is the query's ``enddatetime`` sent
         to GDELT, so the API itself is never asked for anything past that
@@ -1767,11 +1773,13 @@ class GDELTVolumeSource:
                     "enddatetime": _until.strftime("%Y%m%d%H%M%S"),
                 },
                 timeout=_gdelt_request_timeout(),
+                deadline=deadline,
             )
             payload = resp.json()
         except Exception as exc:
             logger.log(
-                logging.INFO if isinstance(exc, GDELTCooldownOpen) else logging.WARNING,
+                logging.INFO if isinstance(exc, (GDELTCooldownOpen, GDELTDeadlineReached))
+                else logging.WARNING,
                 "GDELTVolumeSource.fetch_daily_counts(%r) failed: %s", query, exc,
             )
             return {}
@@ -1877,6 +1885,7 @@ def _sector_heat_cache_put(
 
 def compute_sector_heat_factors(
     sectors: List[str], *, now: Optional[datetime] = None,
+    deadline: Optional[float] = None,
 ) -> Dict[str, float]:
     """Compute one Gaussian-smoothed "Sector Heat Factor" per distinct
     sector in ``sectors`` -- a GDELT article-volume attention proxy (Fu &
@@ -1896,6 +1905,14 @@ def compute_sector_heat_factors(
     because the loop is bounded at ~11 by construction (and the master gate
     defaults off); if the host is unresponsive the limiter's cooldown short-
     circuits the remaining sectors anyway, each returning ``{}``.
+
+    ``deadline`` (``time.monotonic()`` scale, ``None`` = unbounded): once it
+    has passed, no further GDELT call is started; a sector not reached is
+    simply absent (NaN for the cycle). Each call also gets the deadline, so
+    its throttle wait and request are clamped to it. Cache hits are served
+    whatever the time. The pipeline passes
+    ``SECTOR_HEAT_MAX_SECONDS_PER_CYCLE`` from the start of the block
+    (batch review 31, br018: before, a slow GDELT could hold the step).
 
     Returns ``{}`` immediately, with NO network call, when
     ``settings.SECTOR_HEAT_ENABLED`` is False (master gate) or ``sectors``
@@ -1941,6 +1958,7 @@ def compute_sector_heat_factors(
         str(s).strip() for s in sectors
         if s and str(s).strip() and str(s).strip().lower() != "unknown"
     })
+    skipped_by_deadline: List[str] = []
     for sector in distinct_sectors:
         cache_key = (sector, lookback_days, sigma, et_date)
         if cache_ttl > 0:
@@ -1948,8 +1966,13 @@ def compute_sector_heat_factors(
             if cached is not None:
                 heat[sector] = cached
                 continue
+        if deadline is not None and time.monotonic() >= deadline:
+            skipped_by_deadline.append(sector)
+            continue
         try:
-            daily_counts = source.fetch_daily_counts(_sector_gdelt_query(sector), since, _now)
+            daily_counts = source.fetch_daily_counts(
+                _sector_gdelt_query(sector), since, _now, deadline=deadline,
+            )
             if not daily_counts:
                 continue
             series = np.asarray(list(daily_counts.values()), dtype=float)
@@ -1966,6 +1989,11 @@ def compute_sector_heat_factors(
                 "compute_sector_heat_factors: sector %r failed: %s", sector, exc,
             )
             continue
+    if skipped_by_deadline:
+        logger.info(
+            "compute_sector_heat_factors: budget spent; %d sector(s) not queried "
+            "this cycle (NaN): %s", len(skipped_by_deadline), ", ".join(skipped_by_deadline),
+        )
     return heat
 # Google News RSS — free, no auth, aggregator of many publishers' headlines.
 # ---------------------------------------------------------------------------

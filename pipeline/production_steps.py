@@ -2558,7 +2558,16 @@ def _apply_sector_heat_factor(dashboard_df: pd.DataFrame) -> None:
         })
         if not sectors:
             return
-        sector_heat_map = compute_sector_heat_factors(sectors)
+        # A wall-clock budget for the GDELT calls (batch review 31, br018):
+        # 0, a negative or a non-finite value means no budget.
+        try:
+            budget = float(getattr(settings, "SECTOR_HEAT_MAX_SECONDS_PER_CYCLE", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            budget = 0.0
+        deadline = (
+            time.monotonic() + budget if math.isfinite(budget) and budget > 0 else None
+        )
+        sector_heat_map = compute_sector_heat_factors(sectors, deadline=deadline)
         if not sector_heat_map:
             return
         dashboard_df['Sector_Heat_Factor'] = dashboard_df['sector'].map(sector_heat_map)

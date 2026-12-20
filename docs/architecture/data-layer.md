@@ -359,7 +359,9 @@ See `docs/known_issues/daemon_cycle_bottleneck_review_2026_11_24.md` for the mea
     `docs/known_issues/sentiment_host_backoff_2026_12.md`.
 - **Sector heat.** `compute_sector_heat_factors` is memoized per (sector, lookback, sigma, ET date) for
   `SECTOR_HEAT_CACHE_TTL_SECONDS`. Only finite values are cached. Reset it with
-  `reset_sector_heat_cache()`.
+  `reset_sector_heat_cache()`. Its GDELT calls take a `deadline`: the pipeline passes
+  `SECTOR_HEAT_MAX_SECONDS_PER_CYCLE` (default 120 s) from the start of the block, and a sector not
+  reached is NaN for the cycle.
 - **FMP headlines.** Superseded on 2026-12-01 (FMP PR 3): the in-memory per-(symbol, lookback) cache is
   gone; `signals/news_catalyst._fetch_company_headlines_fmp` and `FMPNewsSource` read the persisted news
   store `data/fmp_news_store.py` (section above), where `NEWS_HEADLINE_FULL_REFRESH_SECONDS` is the weekly

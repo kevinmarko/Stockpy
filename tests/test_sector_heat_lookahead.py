@@ -101,7 +101,7 @@ class TestComputeSectorHeatFactorsLookahead:
         clean_series = [1.0, 2.0, 3.0, 2.0, 1.0]
         expected = float(gaussian_filter1d(np.asarray(clean_series), sigma=1.0)[-1])
 
-        def _fake_fetch(query, since, until):
+        def _fake_fetch(query, since, until, deadline=None):
             # Real GDELT would never return a point beyond `until`, but this
             # simulates the defensive case where it does -- the future spike
             # must be dropped by fetch_daily_counts itself (see
