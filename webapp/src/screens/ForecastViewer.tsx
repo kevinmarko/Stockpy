@@ -101,8 +101,8 @@ function GateLine({ gate }: { gate: ForecastGateSettings }) {
         ? "the published forecast is the gated blend: only models that beat naive are blended, else naive is published."
         : "the published forecast is the plain blend; the gate's decisions are recorded but not used."}{" "}
       Admits a model whose median log error is at least{" "}
-      {fmtPct(gate.min_improvement, 1, { fromFraction: true })} lower than naive's, on at least {fmtNum(gate.min_obs, 0)} scored
-      pairs over{" "}
+      {fmtPct(gate.min_improvement, 1, { fromFraction: true })} lower than naive's, on at least {fmtNum(gate.min_obs, 0)}{" "}
+      non-overlapping outcomes (forecasts one horizon apart) over{" "}
       {gate.window_days == null ? DASH : `${gate.window_days} days`}.
     </div>
   );

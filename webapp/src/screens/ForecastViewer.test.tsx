@@ -61,7 +61,7 @@ describe("ForecastViewer — Forecasts screen (real mock API)", () => {
     const line = await screen.findByTestId("forecast-gate-line");
     expect(line.textContent).toContain("Naive gate: on");
     expect(line.textContent).toContain("1.0%");
-    expect(line.textContent).toContain("40 scored pairs");
+    expect(line.textContent).toContain("40 non-overlapping outcomes (forecasts one horizon apart)");
     expect(line.textContent).toContain("365 days");
     expect(screen.getByText(/forecasting rebuild F5 is not built/, { selector: "div" })).toBeInTheDocument();
   });

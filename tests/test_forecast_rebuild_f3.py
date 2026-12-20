@@ -826,6 +826,80 @@ class TestGateReport:
         assert "models admitted per day: no recorded gate decisions; 3 rows with no recorded decision" \
             in render_gate_text(rep)
 
+    def test_gate_lock_locked_on_a_young_ledger(self, tmp_path, monkeypatch):
+        """The gate judges min_obs on NON-overlapping outcomes (n_eff), so a
+        young ledger can hold it shut whatever the models' skill (2026-12:
+        the live ledger admitted nothing after 2026-11-19). The report says
+        so: no symbol ready, the best n_eff and the earliest date one more
+        outcome per h trading days could reach min_obs. The retired
+        CNN-LSTM is skipped even with more history, as the gate skips it."""
+        from scripts.forecast_skill_report import build_gate_report, render_gate_text
+        monkeypatch.setattr(settings, "FORECAST_NAIVE_GATE_MIN_OBS", 60)
+        t = _tracker(tmp_path)
+        today = pd.Timestamp(_today_et())
+        days = pd.bdate_range(end=today - pd.offsets.BDay(15), periods=30)
+        _seed_ledger(t._db_path, "AAPL", 10, days, {MODEL_ARIMA: 0.01})
+        _seed_ledger(t._db_path, "MSFT", 10, days[-11:], {MODEL_ARIMA: 0.01})
+        old = pd.bdate_range(end=today - pd.offsets.BDay(15), periods=60)
+        _seed_ledger(t._db_path, "ZZZ", 10, old, {"cnn_lstm": 0.01})
+        rep = build_gate_report([10], window_days=365, db_path=t._db_path)
+        lock = rep["horizons"][0]["lock"]
+        assert lock["reason"] is None
+        assert lock["symbols"] == 3
+        assert lock["symbols_ready"] == 0
+        assert lock["error_symbols"] == 0
+        # 30 consecutive business days, h=10: days 0, 10 and 20 do not overlap.
+        assert (lock["best_n_eff"], lock["best_symbol"], lock["best_model"]) == (3, "AAPL", MODEL_ARIMA)
+        expected = (today + pd.offsets.BDay(57 * 10)).strftime("%Y-%m-%d")
+        assert lock["earliest_admission"] == expected
+        text = render_gate_text(rep)
+        assert ("gate lock: LOCKED, 0 of 3 symbols have min_obs 60 non-overlapping outcomes, "
+                "so it publishes naive whatever the models' skill; best n_eff 3 (AAPL arima); "
+                f"earliest possible admission ~{expected} (one new non-overlapping outcome "
+                "per 10 trading days)") in text
+
+    def test_gate_lock_open_when_history_is_enough(self, tmp_path, monkeypatch):
+        from scripts.forecast_skill_report import build_gate_report, render_gate_text
+        monkeypatch.setattr(settings, "FORECAST_NAIVE_GATE_MIN_OBS", 3)
+        t = _tracker(tmp_path)
+        today = pd.Timestamp(_today_et())
+        days = pd.bdate_range(end=today - pd.offsets.BDay(15), periods=30)
+        _seed_ledger(t._db_path, "AAPL", 10, days, {MODEL_ARIMA: 0.01})
+        rep = build_gate_report([10], window_days=365, db_path=t._db_path)
+        lock = rep["horizons"][0]["lock"]
+        assert lock["symbols_ready"] == 1
+        assert lock["earliest_admission"] is None
+        assert ("gate lock: OPEN for 1 of 1 symbols (n_eff >= min_obs 3); "
+                "best n_eff 3 (AAPL arima)") in render_gate_text(rep)
+
+    def test_gate_lock_unreadable_stats_are_unknown_not_zero(self, tmp_path, monkeypatch):
+        from scripts.forecast_skill_report import build_gate_report, render_gate_text
+        t = _tracker(tmp_path)
+        today = pd.Timestamp(_today_et())
+        days = pd.bdate_range(end=today - pd.offsets.BDay(15), periods=30)
+        _seed_ledger(t._db_path, "AAPL", 10, days, {MODEL_ARIMA: 0.01})
+        _seed_ledger(t._db_path, "MSFT", 10, days, {MODEL_ARIMA: 0.01})
+        real = ForecastTracker.naive_gate_stats_many
+
+        def _one_symbol_fails(self, symbols, *a, **k):
+            out = real(self, symbols, *a, **k)
+            out["MSFT"] = {"by_horizon": {}, "reason": "error"}
+            return out
+
+        monkeypatch.setattr(ForecastTracker, "naive_gate_stats_many", _one_symbol_fails)
+        lock = build_gate_report([10], window_days=365, db_path=t._db_path)["horizons"][0]["lock"]
+        assert lock["error_symbols"] == 1
+        assert lock["symbols"] == 2
+        assert lock["best_symbol"] == "AAPL"
+
+        def _boom(self, *a, **k):
+            raise RuntimeError("disk gone")
+
+        monkeypatch.setattr(ForecastTracker, "naive_gate_stats_many", _boom)
+        rep = build_gate_report([10], window_days=365, db_path=t._db_path)
+        assert rep["horizons"][0]["lock"]["reason"] == "error: disk gone"
+        assert "gate lock: unknown (error: disk gone)" in render_gate_text(rep)
+
     def test_pending_only_reports_when_first_rows_mature(self, tmp_path):
         from scripts.forecast_skill_report import build_gate_report, render_gate_text
         t = _tracker(tmp_path)
