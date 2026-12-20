@@ -362,6 +362,28 @@ def effective_lookback_days(window_days: int, horizon_days: int, min_obs: int) -
     return max(int(window_days), needed)
 
 
+def band_calibration_lookback_days(
+    window_days: int, horizon_days: int, min_rows: int, min_independent: int
+) -> int:
+    """Calendar-day lookback for the Monte Carlo band calibration of one
+    horizon: the configured ``window_days``, widened when it is too short to
+    ever hold ``min_rows`` matured rows or ``min_independent`` non-overlapping
+    outcomes (the same reasoning as :func:`effective_lookback_days`).
+
+    ``min_independent`` non-overlapping h-day outcomes span
+    ``min_independent * h`` trading days of forecasts and the newest needs
+    another ``h`` to mature: ``(min_independent + 1) * h`` sessions. A row
+    matures ``h`` sessions after it is made, so ``min_rows`` matured rows
+    need ``min_rows + h`` sessions. Sessions convert to calendar days at
+    365.25/252. ``window_days`` is a floor, never shortened.
+    """
+    h = max(1, int(horizon_days))
+    by_independent = int(math.ceil(
+        (max(0, int(min_independent)) + 1) * h * _CALENDAR_DAYS_PER_TRADING_DAY))
+    by_rows = int(math.ceil((max(0, int(min_rows)) + h) * _CALENDAR_DAYS_PER_TRADING_DAY))
+    return max(int(window_days), by_independent, by_rows)
+
+
 def compute_skill_weights_from_stats(
     model_stats: Dict[str, Tuple[int, float]],
     min_obs: int,
@@ -3762,7 +3784,15 @@ class ForecastTracker:
             if as_of_day is None:
                 return {s_: _fresh(s_, "no as_of day") for s_ in syms}
             all_h = sorted({h for hs in hz_by.values() for h in hs})
-            since_iso = (as_of_ts - pd.Timedelta(days=int(window_days))).isoformat()
+            # Each horizon has its own lookback (a long horizon needs a wider
+            # window to ever calibrate); one query from the widest, then a
+            # per-horizon filter on forecast_ts below.
+            since_by_h: Dict[int, str] = {
+                h: (as_of_ts - pd.Timedelta(days=band_calibration_lookback_days(
+                    window_days, h, min_rows, min_independent))).isoformat()
+                for h in all_h
+            }
+            since_iso = min(since_by_h.values()) if since_by_h else as_of_ts.isoformat()
             rows: list = []
             failed: set = set()
             queried = [s_ for s_ in syms if hz_by[s_]]
@@ -3783,7 +3813,7 @@ class ForecastTracker:
                         outcome = band_actual_sql(cols)
                         return conn.execute(
                             f"""SELECT symbol, horizon_days, forecast_day, {outcome},
-                                       forecast_lower, forecast_upper, {scale_col}
+                                       forecast_lower, forecast_upper, {scale_col}, forecast_ts
                                 FROM forecast_errors
                                 WHERE symbol         IN ({sph})
                                   AND model_name     = ?
@@ -3857,7 +3887,11 @@ class ForecastTracker:
                 for h in horizons:
                     matured = []
                     days = []
-                    for hz, day, actual, lo, hi, scale in rows_by_hz.get(h, ()):
+                    since_h = since_by_h.get(h)
+                    for hz, day, actual, lo, hi, scale, fts in rows_by_hz.get(h, ()):
+                        # Same string comparison the SQL used for the window.
+                        if since_h is not None and not (str(fts) >= since_h):
+                            continue
                         if _is_matured(day, h) is not True:
                             continue
                         matured.append((actual, lo, hi, scale))

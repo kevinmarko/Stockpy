@@ -115,7 +115,7 @@ def _old_gate(rows, failed, syms, horizons, since_by_h, cutoff, min_price):
     return out
 
 
-def _old_band(rows, failed, hz_by, cutoff, window, min_rows, min_indep, max_scale, nominal):
+def _old_band(rows, failed, hz_by, cutoff, window, min_rows, min_indep, max_scale, nominal, as_of=None):
     def _blank(reason):
         return {"scale": 1.0, "n": 0, "n_eff": 0, "reason": reason}
 
@@ -141,8 +141,10 @@ def _old_band(rows, failed, hz_by, cutoff, window, min_rows, min_indep, max_scal
             for h in horizons:
                 matured = []
                 days = []
-                for hz, day, actual, lo, hi, scale in srows:
-                    if int(hz) != h:
+                since_h = (pd.Timestamp(as_of) - pd.Timedelta(days=ft.band_calibration_lookback_days(
+                    window, h, min_rows, min_indep))).isoformat()
+                for hz, day, actual, lo, hi, scale, fts in srows:
+                    if int(hz) != h or str(fts) < since_h:
                         continue
                     try:
                         due = pd.Timestamp(day) + pd.offsets.BDay(h)
@@ -356,7 +358,7 @@ class TestBandEquivalence:
         cutoff = pd.Timestamp(eastern_trading_day(pd.Timestamp(AS_OF)))
         old = _old_band(seen["rows"], seen["failed"], {k.upper(): v for k, v in hz_by.items()},
                         cutoff, 400, min_rows, min_indep, ft.MC_BAND_CALIBRATION_MAX_SCALE,
-                        ft.MC_NOMINAL_COVERAGE)
+                        ft.MC_NOMINAL_COVERAGE, as_of=AS_OF)
         _same(new, old)
         if min_rows == 20:
             assert any(v["reason"] is None for v in new["A01"]["by_horizon"].values())
@@ -368,7 +370,7 @@ class TestBandEquivalence:
         new = tracker.mc_band_calibration_many(hz_by, AS_OF, window_days=400, min_rows=5, min_independent=2)
         cutoff = pd.Timestamp(eastern_trading_day(pd.Timestamp(AS_OF)))
         old = _old_band(seen["rows"], seen["failed"], hz_by, cutoff, 400, 5, 2,
-                        ft.MC_BAND_CALIBRATION_MAX_SCALE, ft.MC_NOMINAL_COVERAGE)
+                        ft.MC_BAND_CALIBRATION_MAX_SCALE, ft.MC_NOMINAL_COVERAGE, as_of=AS_OF)
         _same(new, old)
 
 
