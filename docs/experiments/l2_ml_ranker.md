@@ -430,3 +430,24 @@ result that is neither. Run 12 more months, no change, read again.
   This PR was also rebased onto main on 2026-12-07 (main's history was
   rewritten on 2026-12-02); the rebase changed no method
   (`.claude/lab_l2_ml_ranker_walkthrough.md`, "Rebase onto the rewritten main").
+
+- 2026-12-20 (batch review 30 br016 and br019 for L2; operator: "fix br016 and br019 for L2 too"). This is a
+  **measurement change made before L2's backtest read is frozen**: L2 waited on its cooling period, and the next
+  lab pass is 2026-12-22. The coverage frozen on 2026-12-12 is not re-run. Nothing above is edited, and no rule,
+  arm, gate or date changes.
+  - **Why it changes:** amendment item 1 registers L2's market value as "L8's E/P code path on main", pinned by a
+    test. L8's code path changed on 2026-12-20 (L8's two dated notes of that day):
+    - The share count, its filed date, its cover date and its class count now come from one filing (br016).
+    - A value repeated inside one filing, which the sum doubles, is multi-class (br019).
+    - The split factor runs from the count's cover date, not its filed date.
+  - **What L2 does now:** it follows L8's code path, as registered: `market_value_asof` and `book_to_market_asof`
+    read `lab_value.share_count_one_filing` and take the split factor from the cover date. The old reader,
+    `lab_value.share_count`, had no caller left and was removed.
+  - **Unchanged:**
+    - B/M = book equity / market value;
+    - the 400-day age limits on filed dates (no lookahead);
+    - no FMP market-value cross-check (the 2026-12-07 decision);
+    - multi-class names left missing;
+    - every rule, arm, gate and date.
+  - Test: `tests/test_lab_ml_ranker.py::test_market_value_stays_on_l8s_path_in_the_2026_12_20_edge_cases` pins L2
+    to L8 in the amendment, split-between-cover-and-filing and repeat cases. It fails on the pre-change code.
