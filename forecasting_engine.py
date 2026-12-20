@@ -273,6 +273,28 @@ def realized_daily_log_sigma(
         return None
 
 
+def clean_log_returns(closes: Optional[Union[pd.Series, np.ndarray, Sequence[float]]]) -> pd.Series:
+    """Daily log returns of ``closes`` with bad bars dropped first.
+
+    Same rule as ``realized_daily_log_sigma``: non-finite and non-positive
+    closes are dropped (the bars either side of one form a single multi-day
+    return), then any non-finite return is dropped, so ``len()`` is the count
+    of valid returns. A zero close would otherwise give +/-inf and a negative
+    one NaN, silently removing Monte Carlo for the symbol. Uses only the bars
+    passed in (lookahead-free). Pure; returns an empty Series on bad input.
+    """
+    try:
+        s = closes if isinstance(closes, pd.Series) else pd.Series(np.asarray(closes, dtype=float))
+        s = pd.to_numeric(s, errors="coerce").astype(float)
+        s = s[np.isfinite(s) & (s > 0)]
+        if len(s) < 2:
+            return pd.Series(dtype=float)
+        rets = np.log(s).diff().dropna()
+        return rets[np.isfinite(rets)]
+    except Exception:  # pragma: no cover - defensive
+        return pd.Series(dtype=float)
+
+
 def apply_forecast_guards(
     model_forecasts: Mapping[str, float],
     anchors: Mapping[str, Optional[float]],
@@ -1622,7 +1644,7 @@ class ForecastingEngine:
             # Extract Close price series array
             if history_series is not None and not history_series.empty:
                 history = history_series
-                log_returns = np.log(history / history.shift(1)).dropna()
+                log_returns = clean_log_returns(history)
                 # mu feeds Monte Carlo only (both run_monte_carlo calls
                 # below) and is never published, so the shrunk drift is the
                 # only one used: the raw trailing mean extrapolated the last
@@ -1689,7 +1711,12 @@ class ForecastingEngine:
             # sigma exists (clamp_sigma_by_horizon below).
             last_close: Optional[float] = None
             if len(close_prices) > 0:
-                last_close = float(close_prices[-1])
+                # Last finite positive close: a trailing NaN/bad bar must not
+                # switch the F2 guards off (the honest reference is the last
+                # valid close, never an invented value).
+                _cp = np.asarray(close_prices, dtype=float)
+                _ok = _cp[np.isfinite(_cp) & (_cp > 0)]
+                last_close = float(_ok[-1]) if _ok.size else float(_cp[-1])
             elif history_df is not None and 'Close' in history_df and len(history_df) > 0:
                 last_close = float(history_df['Close'].iloc[-1])
             if last_close is not None and not (math.isfinite(last_close) and last_close > 0):

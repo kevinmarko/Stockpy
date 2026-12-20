@@ -2030,7 +2030,8 @@ class ForecastingStep(PipelineStep):
                 mu = float('nan')
                 sigma = float('nan')
                 if history_series is not None and len(history_series) > 1:
-                    returns = np.log(history_series / history_series.shift(1)).dropna()
+                    from forecasting_engine import clean_log_returns
+                    returns = clean_log_returns(history_series)
                     sigma = float(returns.std())
                     # Same drift shrinkage as generate_forecast (finding 12):
                     # the fallback must not extrapolate the trailing trend
