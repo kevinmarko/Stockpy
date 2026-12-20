@@ -342,6 +342,11 @@ def report(conn: sqlite3.Connection, since: Optional[str] = None) -> Dict[str, A
             d["caught_misses"] += 1
     for d in by.values():
         d["exact_share_of_events"] = (d["exact"] / d["events"]) if d["events"] else None
+        # The dividend-rescale signature is ``every_bar``; the other patterns are
+        # late revisions or mid-history corrections that full refetch keeps
+        # handling. The phase-2 rule reads this share (batch review 30 br006).
+        eb = d["by_pattern"].get("every_bar")
+        d["every_bar_exact_share"] = (eb["exact"] / eb["events"]) if eb and eb["events"] else None
     return {"events": len(events), "since": since, "by_estimator": by}
 
 
@@ -352,7 +357,9 @@ def report_text(rep: Dict[str, Any]) -> str:
              + (f" since {rep['since']}" if rep.get("since") else "")]
     for est, d in sorted(rep["by_estimator"].items()):
         share = d["exact_share_of_events"]
-        lines.append(f"  {est}: exact {d['exact']}/{d['events']} "
+        eb = d.get("every_bar_exact_share")
+        lines.append(f"  {est}: every_bar (dividend rescale) exact {'n/a' if eb is None else f'{eb:.1%}'}; "
+                     f"all events exact {d['exact']}/{d['events']} "
                      f"({'n/a' if share is None else f'{share:.1%}'}); misses the overlap caught "
                      f"{d['caught_misses']}, misses it would NOT catch {d['unsafe_misses']}; "
                      f"not measurable {json.dumps(d['not_measurable'], sort_keys=True)}")

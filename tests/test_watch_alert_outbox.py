@@ -637,3 +637,63 @@ class TestBatchReview29RetryHookInTheCycle:
             [], rules_file=None, state_path=None, dashboard_url=None, owner_token="stale"
         )
         assert out is None and calls == []
+
+
+class TestBatchReview30KeepFailedSyncPushes:
+    """br008: the synchronous ``dispatch_watch_alerts`` path keeps a failed push
+    (topic configured) in the outbox and the dispatcher's kept set, like the
+    background path; a later retry sends it as [Delayed]."""
+
+    @staticmethod
+    def _notify(monkeypatch, outcomes: List[Any]) -> List[str]:
+        import alerting
+
+        titles: List[str] = []
+        seq = list(outcomes)
+
+        def _n(title, message, priority="default"):
+            titles.append(title)
+            out = seq.pop(0) if seq else True
+            if isinstance(out, Exception):
+                raise out
+            return out
+
+        monkeypatch.setattr(alerting, "notify", _n)
+        return titles
+
+    def test_a_failed_sync_push_is_kept_and_retried_as_delayed(self, monkeypatch, outbox_file):
+        _no_llm(monkeypatch)
+        monkeypatch.setattr(S, "ALERT_NTFY_TOPIC", "topic", raising=False)
+        titles = self._notify(monkeypatch, [False])
+        watch_engine.dispatch_watch_alerts([_alert(0)])
+        assert _titles_in(outbox_file) == ["Alert 0"]
+        assert len(watch_engine._get_dispatcher()._kept) == 1
+        watch_engine.retry_kept_watch_alerts()
+        _drain()
+        assert titles[-1].startswith("[Delayed] Alert 0") and len(titles) == 2
+        assert _titles_in(outbox_file) == []
+        assert watch_engine._get_dispatcher()._kept == {}
+
+    def test_a_raising_sync_push_is_kept_too(self, monkeypatch, outbox_file):
+        _no_llm(monkeypatch)
+        monkeypatch.setattr(S, "ALERT_NTFY_TOPIC", "topic", raising=False)
+        self._notify(monkeypatch, [RuntimeError("ntfy down")])
+        watch_engine.dispatch_watch_alerts([_alert(0)])
+        assert _titles_in(outbox_file) == ["Alert 0"]
+        assert len(watch_engine._get_dispatcher()._kept) == 1
+
+    def test_without_a_topic_nothing_is_kept(self, monkeypatch, outbox_file):
+        _no_llm(monkeypatch)
+        monkeypatch.setattr(S, "ALERT_NTFY_TOPIC", "", raising=False)
+        self._notify(monkeypatch, [False])
+        watch_engine.dispatch_watch_alerts([_alert(0)])
+        assert _titles_in(outbox_file) == []
+        assert watch_engine._get_dispatcher()._kept == {}
+
+    def test_a_successful_sync_push_keeps_nothing(self, monkeypatch, outbox_file):
+        _no_llm(monkeypatch)
+        monkeypatch.setattr(S, "ALERT_NTFY_TOPIC", "topic", raising=False)
+        self._notify(monkeypatch, [True])
+        watch_engine.dispatch_watch_alerts([_alert(0)])
+        assert _titles_in(outbox_file) == []
+        assert watch_engine._get_dispatcher()._kept == {}

@@ -246,7 +246,8 @@ def read_replay_days(sleeve_ids: Iterable[str], *, store: Any = None) -> List[Di
 
 def latest_marks_total(*, store: Any = None) -> Optional[Dict[str, Any]]:
     """The most recent stored session's marks, pooled over every sleeve marked
-    that session: ``{"as_of", "n_sleeves", "nav_total"}``; None when there is no
+    that session: ``{"as_of", "n_sleeves", "nav_total", "prev_as_of", "n_sleeves_prev"}``
+    (the previous stored session and how many sleeves it marked, or None); None when there is no
     stored mark (no table, no rows, or the ledger is unreadable), never zeros.
 
     Quote-free (a plain table read) and deliberately pooled: the total mixes
@@ -271,9 +272,16 @@ def latest_marks_total(*, store: Any = None) -> Optional[Dict[str, Any]]:
                 return None
             navs = [r[0] for r in conn.execute(
                 select(marks.c.nav).where(marks.c.session_date == as_of))]
+            # The session before, for a count only: a latest session that marked
+            # fewer sleeves is a partial total, not a drawdown (batch review 30 br001).
+            prev_as_of = conn.execute(select(func.max(marks.c.session_date))
+                                      .where(marks.c.session_date < as_of)).scalar()
+            n_prev = (None if prev_as_of is None else int(conn.execute(
+                select(func.count()).select_from(marks).where(marks.c.session_date == prev_as_of)).scalar()))
         if not navs or not all(_finite(n) for n in navs):
             return None  # an unreadable NAV makes the total unknown, not smaller
-        return {"as_of": str(as_of), "n_sleeves": len(navs), "nav_total": float(sum(float(n) for n in navs))}
+        return {"as_of": str(as_of), "n_sleeves": len(navs), "nav_total": float(sum(float(n) for n in navs)),
+                "prev_as_of": None if prev_as_of is None else str(prev_as_of), "n_sleeves_prev": n_prev}
     except Exception as exc:  # noqa: BLE001 -- CONSTRAINT #6
         logger.warning("lab sleeve store: latest marks read failed: %s: %s", type(exc).__name__, exc)
         return None

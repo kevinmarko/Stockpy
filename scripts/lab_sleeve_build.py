@@ -1293,7 +1293,8 @@ class SleeveBuilder:
         self.emit("estimates_snapshot", "l7",
                   f"{n} pre-report EPS estimates recorded or updated for {len(symbols)} names; "
                   f"{failed['failed']} fetches failed (retried next pass); "
-                  f"/earnings fetched for {st.get('refetched', 0)} of {st.get('requested', len(symbols))} names, "
+                  f"/earnings requested for {st.get('refetched', 0)} of {st.get('requested', len(symbols))} names "
+                  f"(from FMP or today's cache file), "
                   f"{st.get('reused', 0)} reused from the store (refetch reasons: {reasons})", push=False)
 
     # -- safety stops (C1 PR 2) --------------------------------------------

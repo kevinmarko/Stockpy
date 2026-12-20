@@ -201,3 +201,16 @@ or read. The rule above comes from the published issuance literature
   outlier, ok; `ok` means measured. The STOP rule, the usable-year rule and every threshold are as registered.
   The run: `python scripts/lab_backtest.py --study l11 --coverage-only` (it refuses without
   `--coverage-only` and never freezes). The result goes here as its own dated note.
+
+- 2026-12-20 (batch review 30 br010; nothing above is edited; **no rule, threshold, date or decision changes**).
+  - **A failed EDGAR fetch now has its own status, `fetch_failed`, listed right after `error`.** Before this, it was
+    counted as `no_facts`. A failed fetch means unknown, not that EDGAR has nothing, so a transient SEC outage could
+    pass for thin coverage in the STOP rule.
+  - **The STOP verdict now carries `provisional: true` when any member-quarter had a failed fetch**, together with
+    `fetch_failed_member_quarters`. The coverage text then says to re-run before reading the verdict.
+  - **Unchanged:**
+    - a failed name is still unmeasured;
+    - the usable-year rule;
+    - the STOP rule and its thresholds.
+  - **Statuses, in order:** error, fetch_failed, no_facts, multi_class, no_shares, stale_shares, no_prior_shares,
+    no_split_data, outlier, ok.

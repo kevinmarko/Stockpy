@@ -1284,7 +1284,7 @@ class EodBarStore:
                          and (n >= 2 or cov.covered_from == cov.last_bar))
         if bad and not late_revision:
             self._log_compare(conn, ctx, cov.variant, cov.symbol, "top_up", bad, n, cov.last_bar, "full_refetch")
-            shadow = self._rescale_shadow_predict(conn, cov, fetched)
+            shadow = self._rescale_shadow_predict(conn, ctx, cov, fetched)
             refetched = self._full_refetch(conn, ctx, cov, start, end, "top_up")
             if shadow is not None and refetched:
                 self._rescale_shadow_record(conn, ctx, cov, pattern, shadow, fetched)
@@ -1326,7 +1326,7 @@ class EodBarStore:
         return ctx.now_et.astimezone(timezone.utc) - last >= AUDIT_INTERVAL
 
     # -- dividend-rescale shadow (measurement only; plan phase 1) ----------
-    def _rescale_shadow_predict(self, conn: sqlite3.Connection, cov: Coverage,
+    def _rescale_shadow_predict(self, conn: sqlite3.Connection, ctx: _JobContext, cov: Coverage,
                                 fetched: pd.DataFrame) -> Optional[Tuple[pd.DataFrame, pd.DataFrame, Dict[str, Any]]]:
         """Before a top-up's full refetch of a ``dividend-adjusted`` history:
         predict the refetched history from local rows (``data.eod_rescale_shadow``).
@@ -1334,6 +1334,8 @@ class EodBarStore:
         never affected)."""
         if not RESCALE_SHADOW_ENABLED or cov.variant != RETURNS_VARIANT:
             return None
+        if ctx.refetch_used >= ctx.refetch_allowance:
+            return None  # the refetch cannot run, so there is nothing to score (batch review 30 br005)
         try:
             from data import eod_rescale_shadow as shadow
 
@@ -1356,6 +1358,10 @@ class EodBarStore:
 
             old, raw, preds = shadow_state
             new = self._stored(conn, cov.variant, cov.symbol)
+            if new.equals(old):
+                # FMP answered the refetch with nothing and the stored rows were
+                # kept: no new history to score (batch review 30 br004).
+                return
             results = shadow.score(preds, old, new, fetched, raw)
             with self._tx(conn):
                 shadow.write_rows(conn, _now_utc_iso(), ctx.name, cov.variant, cov.symbol, pattern, results)
@@ -2222,7 +2228,10 @@ def _rescale_shadow_report(store: "EodBarStore", since: Optional[str], as_json: 
 
     try:
         path = store._require()
-        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=BUSY_TIMEOUT_MS / 1000.0)
+        # as_uri() percent-encodes the path, so a '?', '#' or '%' in it cannot
+        # change which file opens (batch review 30 br007).
+        conn = sqlite3.connect(f"{Path(path).resolve().as_uri()}?mode=ro", uri=True,
+                               timeout=BUSY_TIMEOUT_MS / 1000.0)
     except (EodBarsUnavailable, sqlite3.Error) as exc:
         print(f"unavailable: {exc}", file=sys.stderr)
         return 1
