@@ -158,6 +158,20 @@ See [`docs/VALIDATION_STRATEGY_FIX_LOG.md`](../VALIDATION_STRATEGY_FIX_LOG.md) f
 | **Max Drawdown** | 8.13% |
 | **Deployable** | ✅ True |
 
+### 2026-12-18 re-run (window now ends 2026-12-18)
+
+Run: `python -m scripts.refresh_validations --strategies aroon_trend,coppock_momentum,garch_vol_target,macd_trend,relative_strength_xsec,rsi14_extremes,rsi2_mean_reversion --workers 2 --json`, on the operator's Mac at main `6f6b10f7`, 2026-12-18 21:36-21:38 ET (FMP bulk hours, no `--force`). The 2026-12-12 run ended this strategy's window at 2026-12-04 because the FMP bar store served a phantom Sunday bar (2026-12-06), which left SPY blank on that date; #1709 (bar store never serves weekend/holiday bars) fixed it, and the equity curve now ends 2026-12-18.
+
+| Metric | Value | Gate |
+|---|---|---|
+| Sharpe | 0.575 | > 0.50 ✅ |
+| PBO | 1-trial (single fixed setting: passes the PBO gate by convention, unmeasured) | < 0.50 ✅ |
+| DSR | 0.995 | > 0.95 ✅ |
+| MaxDD | 8.2% | < 30% ✅ |
+| `deployable` | True | |
+
+Verdict unchanged (deployable). Source: `reports/rsi2_mean_reversion_validation_summary.json` (equity curve last point 2026-12-18) and `docs/VALIDATION_STRATEGY_FIX_LOG.md`, 2026-12-18 entry.
+
 
 ## Backfill-Screen Live Meta-Labeler Bridge
 

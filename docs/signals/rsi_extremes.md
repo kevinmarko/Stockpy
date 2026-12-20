@@ -137,3 +137,17 @@ cover different amounts of trailing data) can flip which variant wins that race,
 variant with a different net-of-cost Sharpe/MaxDD profile. This mechanism is plausible and grounded
 in the adapter's documented behavior, but the exact magnitude of any single swing was not pinned to
 a specific trigger — treat this as a medium-confidence explanation, not a closed investigation.
+
+### 2026-12-18 re-run (window now ends 2026-12-18)
+
+Run: `python -m scripts.refresh_validations --strategies aroon_trend,coppock_momentum,garch_vol_target,macd_trend,relative_strength_xsec,rsi14_extremes,rsi2_mean_reversion --workers 2 --json`, on the operator's Mac at main `6f6b10f7`, 2026-12-18 21:36-21:38 ET (FMP bulk hours, no `--force`). The 2026-12-12 run ended this strategy's window at 2026-12-04 because the FMP bar store served a phantom Sunday bar (2026-12-06), which left SPY blank on that date; #1709 (bar store never serves weekend/holiday bars) fixed it, and the equity curve now ends 2026-12-18.
+
+| Metric | Value | Gate |
+|---|---|---|
+| Sharpe | 0.436 | > 0.50 ❌ |
+| PBO | 0.000 | < 0.50 ✅ |
+| DSR | 0.937 | > 0.95 ❌ |
+| MaxDD | 12.5% | < 30% ✅ |
+| `deployable` | **False** | |
+
+Still FAIL: Sharpe 0.436 < 0.50 and DSR 0.937 < 0.95 (the regression recorded above is confirmed on the full window). Source: `reports/rsi14_extremes_validation_summary.json` (equity curve last point 2026-12-18) and `docs/VALIDATION_STRATEGY_FIX_LOG.md`, 2026-12-18 entry.

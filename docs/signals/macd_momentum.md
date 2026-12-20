@@ -122,6 +122,20 @@ The window ends 2026-12-04, not the run's 2026-12-11, as it does for six other e
 run; the bar store holds SPY through 2026-12-11, so the cause is not established yet. Detail:
 `docs/VALIDATION_STRATEGY_FIX_LOG.md`, 2026-12-12 entry.
 
+### 2026-12-18 re-run (window now ends 2026-12-18)
+
+Run: `python -m scripts.refresh_validations --strategies aroon_trend,coppock_momentum,garch_vol_target,macd_trend,relative_strength_xsec,rsi14_extremes,rsi2_mean_reversion --workers 2 --json`, on the operator's Mac at main `6f6b10f7`, 2026-12-18 21:36-21:38 ET (FMP bulk hours, no `--force`). The 2026-12-12 run ended this strategy's window at 2026-12-04 because the FMP bar store served a phantom Sunday bar (2026-12-06), which left SPY blank on that date; #1709 (bar store never serves weekend/holiday bars) fixed it, and the equity curve now ends 2026-12-18.
+
+| Metric | Value | Gate |
+|---|---|---|
+| Sharpe | 0.526 | > 0.50 ✅ |
+| PBO | 0.044 | < 0.50 ✅ |
+| DSR | 0.932 | > 0.95 ❌ |
+| MaxDD | 15.2% | < 30% ✅ |
+| `deployable` | **False** | |
+
+Still FAIL on DSR alone (0.932 < 0.95); the 2026-12-12 run read 0.551 / 0.947 on a window cut short at 2026-12-04. On the full window DSR moves further below the bar, so the FAIL does not come from the short window. Reported honestly; the gate was not loosened. Source: `reports/macd_trend_validation_summary.json` (equity curve last point 2026-12-18) and `docs/VALIDATION_STRATEGY_FIX_LOG.md`, 2026-12-18 entry.
+
 ## Module paper sleeve (`module/macd_momentum`)
 
 **2026-11-30: the sleeve now trades.** The module scores per stock +1 or -1 (live 2026-11-30: 45 positive, 80 negative of 125). Before this date `execution/module_sleeves.py::select_top_k` treated more than K tied positives as "no cross-sectional dispersion" and skipped the module, although its positives are a real selection against its negatives. Now only a module that scores every symbol the same is market-level; the K names are drawn from the tied top score, names the sleeve already holds first, then a per-session hash (the tie is disclosed in the selection's `note`). Paper only; the score itself is unchanged. See `.claude/module_sleeve_coverage_walkthrough.md`.
