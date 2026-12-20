@@ -149,6 +149,27 @@ class TestForecastingStepFallbackDisclosureHappyPath:
                 assert pd.isna(row[col]), f"{col} must be NaN for a dead-lettered row, got {row[col]!r}"
 
 
+class _FakeEngineBlowsUpMcRefuses:
+    """generate_forecast raises and run_monte_carlo refuses (NaN tuple, as the
+    real engine does for out-of-range daily mu/sigma)."""
+
+    def generate_forecast(self, *a, **k):
+        raise RuntimeError("simulated ForecastingEngine failure")
+
+    def run_monte_carlo(self, price, mu, sigma, days_forward, return_median=False):
+        return (float("nan"),) * (4 if return_median else 3)
+
+
+class TestForecastingStepMcRefusalStaysNaN:
+    def test_nan_monte_carlo_is_never_zero_filled(self):
+        df = pd.DataFrame({"Symbol": ["MSFT"], "Price": [300.0]})
+        ForecastingStep().run(_ctx(df, _FakeEngineBlowsUpMcRefuses()))
+        row = df.iloc[0]
+        for col in ("MC_Target", "MC_Lower", "MC_Upper", "Forecast_10", "Forecast_30",
+                    "Forecast_60", "Forecast_90", "Forecast_30_Lower", "Forecast_30_Upper"):
+            assert pd.isna(row[col]), f"{col} must stay NaN, got {row[col]!r}"
+
+
 class TestForecastingStepExceptionPathDisclosure:
     def test_engine_exception_marks_every_horizon_as_fallback_and_writes_positive_finite_bands(self):
         df = pd.DataFrame({"Symbol": ["MSFT"], "Price": [300.0]})
