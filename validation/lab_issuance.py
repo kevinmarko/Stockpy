@@ -10,7 +10,8 @@ book, no return and no comparison here: the ``low_issuance`` book is a later PR.
 Pure functions over EDGAR ``companyfacts`` dicts and price frames: no network,
 no database. ``scripts/lab_backtest.py --study l11 --coverage-only`` fetches
 the facts through the shared EDGAR client (its SEC throttle) and calls these.
-Share counts are read by :func:`share_count_one_filing`: the same sources as
+Share counts are read by :func:`share_count_one_filing` (in ``lab_value``
+since 2026-12-20, shared with L8): the same sources as
 L8's :func:`validation.lab_value.share_count` (the dei cover page with every
 class record of one filing summed, else the us-gaap instant), but the count,
 its filed date, its cover date and its class count all come from **one
@@ -59,6 +60,7 @@ import numpy as np
 import pandas as pd
 
 from validation import lab_quality, lab_value
+from validation.lab_value import share_count_one_filing  # noqa: F401 -- L11's reader lives with L8's since 2026-12-20
 
 __all__ = [
     "SHARE_CONCEPTS",
@@ -145,63 +147,6 @@ def trim_companyfacts(facts: Optional[Mapping[str, Any]]) -> Dict[str, Any]:
 # ---------------------------------------------------------------------------
 # One name, one signal day
 # ---------------------------------------------------------------------------
-
-def _dei_records(facts: Mapping[str, Any]) -> List[Mapping[str, Any]]:
-    try:
-        pts = facts["facts"]["dei"]["EntityCommonStockSharesOutstanding"]["units"]["shares"]
-    except (KeyError, TypeError):
-        return []
-    return [p for p in pts if isinstance(p, Mapping)] if isinstance(pts, list) else []
-
-
-def share_count_one_filing(facts: Mapping[str, Any], as_of: Any) -> Dict[str, Any]:
-    """Shares outstanding as of ``as_of`` with every field from ONE filing.
-
-    ``{"value", "filed", "cover", "namespace", "has_dei", "classes"}``. The
-    dei cover page is read through ``fundamentals_crosscheck.edgar_shares`` (the
-    latest filing on or before ``as_of``, every class record of it summed);
-    ``filed`` and ``cover`` (its ``end``, the date the count is as of) are that
-    filing's, and ``classes`` is how many records that filing summed. Counting
-    records, not distinct values, means two classes with equal counts (A = B =
-    50M, which the sum doubles) are caught as multi-class (batch review 30
-    br019). Without a dei count, the us-gaap ``CommonStockSharesOutstanding``
-    instant with the latest end, value and dates from the same point
-    (``classes`` 0: no class information). ``value`` is None unless a positive
-    finite number (never 0.0). L8's ``lab_value.share_count`` took ``filed``
-    from the latest cover date instead, so a later-filed amendment with an
-    older cover date could pair one filing's count with another's date (br016);
-    it is left as it is for L2 and L8 (their own decision)."""
-    from data.fundamentals_crosscheck import edgar_latest_instant, edgar_shares
-
-    out: Dict[str, Any] = {"value": None, "filed": None, "cover": None, "namespace": None,
-                           "has_dei": False, "classes": 0}
-    day = pd.Timestamp(as_of).date()
-    dei, _why = edgar_shares(facts, day)
-    if dei is not None:
-        out.update({"has_dei": True, "namespace": "dei", "filed": dei.filed, "cover": dei.period_end})
-        same = [p for p in _dei_records(facts)
-                if str(p.get("filed") or "")[:10] == dei.filed and str(p.get("end") or "")[:10] == dei.period_end
-                and p.get("val") is not None]
-        by_accn: Dict[Any, int] = {}
-        for p in same:
-            by_accn[p.get("accn")] = by_accn.get(p.get("accn"), 0) + 1
-        # edgar_shares sums the accession with the most records: the same one here.
-        out["classes"] = max(by_accn.values()) if by_accn else 0
-        v = dei.value
-    else:
-        sv = edgar_latest_instant(facts, "CommonStockSharesOutstanding", day, unit="shares", namespace="us-gaap")
-        if sv is None:
-            return out
-        out.update({"namespace": "us-gaap", "filed": sv.filed, "cover": sv.period_end})
-        v = sv.value
-    try:
-        fv = float(v)
-    except (TypeError, ValueError):
-        return out
-    if math.isfinite(fv) and fv > 0:
-        out["value"] = fv
-    return out
-
 
 class ShareCountMemo:
     """:func:`share_count_one_filing` memoised for one coverage pass (batch
