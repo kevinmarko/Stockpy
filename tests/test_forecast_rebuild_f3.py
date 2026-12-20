@@ -767,6 +767,64 @@ class TestGateReport:
         assert rep["horizons"][1]["models"] == {}
         assert "n=0, not yet scorable" in text
 
+    def test_admission_size_counts(self, tmp_path):
+        """How many models the gate admitted per day (2026-12): the
+        equal-weight shrink can only act on days with k >= 2, so the report
+        counts k per day, the days and symbols with k >= 2 and the most
+        common admitted sets, and reports rows with no recorded decision
+        instead of counting them as any k."""
+        from scripts.forecast_skill_report import build_gate_report, render_gate_text
+        t = _tracker(tmp_path)
+        today = pd.Timestamp(_today_et())
+        days = pd.bdate_range(end=today - pd.offsets.BDay(15), periods=10)
+        for sym in ("AAPL", "MSFT"):
+            _seed_ledger(t._db_path, sym, 10, days, {MODEL_BLEND: 0.03, MODEL_GATED_BLEND: 0.01})
+        # AAPL: 4 naive fallbacks, 3 single, 2 pairs, 1 triple.
+        aapl = (["fb"] * 4 + ["arima"] * 3 + ["holt_winters,arima"] * 2
+                + ["arima,holt_winters,monte_carlo_median"])
+        # MSFT: 8 single, 2 unrecorded (both gate columns NULL).
+        msft = ["monte_carlo_median"] * 8 + [None, None]
+        with closing(sqlite3.connect(t._db_path)) as conn, conn:
+            for sym, plan in (("AAPL", aapl), ("MSFT", msft)):
+                for d, adm in zip(days, plan):
+                    if adm is None:
+                        continue  # leave gate_fallback / gate_admitted NULL
+                    fb, names = (1, "") if adm == "fb" else (0, adm)
+                    conn.execute(
+                        "UPDATE forecast_errors SET gate_fallback = ?, gate_admitted = ? "
+                        "WHERE model_name = 'gated_blend' AND symbol = ? AND forecast_day = ?",
+                        (fb, names, sym, d.strftime("%Y-%m-%d")),
+                    )
+        rep = build_gate_report([10], window_days=365, db_path=t._db_path)
+        act = rep["horizons"][0]["activity"]
+        assert act["days"] == 20
+        assert act["admitted_size_counts"] == {0: 4, 1: 11, 2: 2, 3: 1}
+        assert act["unrecorded_days"] == 2
+        assert act["multi_model_days"] == 3
+        assert act["multi_model_symbols"] == 1
+        # Names are sorted inside a set, so "holt_winters,arima" counts as arima+holt_winters.
+        assert act["multi_model_sets"] == {
+            "arima+holt_winters": 2, "arima+holt_winters+monte_carlo_median": 1}
+        text = render_gate_text(rep)
+        assert "models admitted per day: naive (0) 4 (22.2%), 1 model 11 (61.1%), " \
+               "2 models 2 (11.1%), 3 models 1 (5.6%); 2 rows with no recorded decision" in text
+        assert "equal-weight shrink can act (>=2 admitted) on 3 of 18 days (16.7%), 1 symbols" in text
+        assert "most common sets: arima+holt_winters 2, arima+holt_winters+monte_carlo_median 1" in text
+
+    def test_admission_size_with_no_recorded_decisions(self, tmp_path):
+        from scripts.forecast_skill_report import build_gate_report, render_gate_text
+        t = _tracker(tmp_path)
+        today = pd.Timestamp(_today_et())
+        days = pd.bdate_range(end=today - pd.offsets.BDay(15), periods=3)
+        _seed_ledger(t._db_path, "AAPL", 10, days, {MODEL_BLEND: 0.03, MODEL_GATED_BLEND: 0.01})
+        rep = build_gate_report([10], window_days=365, db_path=t._db_path)
+        act = rep["horizons"][0]["activity"]
+        assert act["admitted_size_counts"] == {}
+        assert act["unrecorded_days"] == 3
+        assert act["multi_model_days"] == 0
+        assert "models admitted per day: no recorded gate decisions; 3 rows with no recorded decision" \
+            in render_gate_text(rep)
+
     def test_pending_only_reports_when_first_rows_mature(self, tmp_path):
         from scripts.forecast_skill_report import build_gate_report, render_gate_text
         t = _tracker(tmp_path)
