@@ -217,10 +217,15 @@ class TestBlendRenormalizesSurvivors:
         assert out == pytest.approx(21.5)
 
     def test_static_blend_with_mc_present_is_unchanged(self):
-        # Exact pre-F2 arithmetic when MC is present.
+        # Exact pre-F2 arithmetic when MC is present. The static blend's MC
+        # input is the GBM median since the 2026-12 forecast review.
+        assert ForecastingEngine._blend_with_skill(
+            {"arima": 19.0, "monte_carlo_median": 20.5}, {}, "MC", 20.0,
+        ) == 19.0 * 0.4 + 20.5 * 0.6
+        # The mean (measurement-only) is not a static-blend input any more.
         assert ForecastingEngine._blend_with_skill(
             {"arima": 19.0, "monte_carlo": 20.5}, {}, "MC", 20.0,
-        ) == 19.0 * 0.4 + 20.5 * 0.6
+        ) == 19.0
 
 
 # ============================================================================
@@ -559,8 +564,12 @@ class TestForecastAlignmentNeutralOnMissing:
             return self.sig.compute(pd.Series({"current_price": 20.0, "forecast_price": fc,
                                                "forecast_is_fallback": fb}), None).score
         assert s(20.0 * 1.02) == 1.0
-        assert s(20.0 * 1.01) == 0.5
-        assert s(20.0) == -1.0  # a real flat blend is still bearish, as before
+        assert s(20.0 * 1.012) == 0.5
+        # 2026-12 neutral band: a real forecast within +/-1% of price is a
+        # measured "no directional view" (0), no longer bearish (-1) / +0.5.
+        assert s(20.0) == 0.0
+        assert s(20.0 * 1.005) == 0.0
+        assert s(20.0 * 0.995) == 0.0
         assert s(19.0) == -1.0
         # Unknown flag (NaN / None / missing key) is not a fallback.
         assert s(19.0, float("nan")) == -1.0
@@ -574,7 +583,8 @@ class TestForecastAlignmentNeutralOnMissing:
             "forecast_is_fallback": [False, False, True, False, False, False, np.nan, False],
         }, index=list("ABCDEFGH"))
         vec = self.sig.compute_vectorized(df, None)
-        expected = [0.0, 0.0, 0.0, -1.0, 1.0, 1.0, -1.0, 0.0]
+        # D (a real flat forecast) is 0 since the 2026-12 neutral band.
+        expected = [0.0, 0.0, 0.0, 0.0, 1.0, 1.0, -1.0, 0.0]
         assert list(vec["score"]) == expected
         for i, sym in enumerate(df.index):
             row = df.loc[sym]
@@ -603,8 +613,10 @@ class TestStrategyEngineThreadsFallbackFlag:
                                  nominal_10y=4.0, vix_value=15.0)
         se = StrategyEngine()
 
+        # 19.0 (-5%): outside the 2026-12 +/-1% neutral band, so a real
+        # forecast reads bearish and only the fallback flag neutralises it.
         def comp(flag):
-            out = se.evaluate_security(bar=bar, fundamentals=fund, macro=macro, forecast_price=20.0,
+            out = se.evaluate_security(bar=bar, fundamentals=fund, macro=macro, forecast_price=19.0,
                                        trend_strength=50.0, atr=0.4, forecast_is_fallback=flag)
             return out["Score_Components"].get("forecast_alignment")
 

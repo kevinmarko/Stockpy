@@ -301,8 +301,8 @@ class TestForecastAlignment:
         assert out.score == pytest.approx(1.0)
 
     def test_moderate_upside_adds_5pts(self):
-        # +0.5% gain → moderate (> 0 but < 1.5%)
-        out = self._score(current_price=100.0, forecast_price=100.5)
+        # +1.2% gain → moderate (outside the +/-1% neutral band, < 1.5%)
+        out = self._score(current_price=100.0, forecast_price=101.2)
         assert out.score == pytest.approx(5.0 / 10.0)
         assert "Moderate positive forecast" in out.explanation
 
@@ -311,9 +311,19 @@ class TestForecastAlignment:
         assert out.score == pytest.approx(-1.0)
         assert "structural price erosion" in out.explanation
 
-    def test_forecast_equal_to_price_is_erosion_branch(self):
-        # The else branch fires when forecast is NOT strictly greater than price.
-        out = self._score(current_price=100.0, forecast_price=100.0)
+    @pytest.mark.parametrize("forecast", [99.5, 100.0, 100.5, 100.99])
+    def test_forecast_within_one_percent_is_neutral(self, forecast):
+        # 2026-12 forecast review: a forecast within +/-1% of price is a
+        # measured "no directional view" (0). Before it, forecast == price
+        # took the erosion branch (-10) and +0.5% scored +5; a zero-drift
+        # Monte Carlo median sits there by sampling noise alone.
+        out = self._score(current_price=100.0, forecast_price=forecast)
+        assert out.score == pytest.approx(0.0)
+        assert "no directional view" in out.explanation
+        assert not ForecastAlignmentSignal().is_missing_input("X", out)
+
+    def test_just_outside_the_band_below_is_erosion(self):
+        out = self._score(current_price=100.0, forecast_price=98.9)
         assert out.score == pytest.approx(-1.0)
 
 

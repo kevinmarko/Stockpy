@@ -183,6 +183,21 @@ precedent in `docs/known_issues/pr872_live_db_test_contamination_2026.md`) runs 
 | **F6** | **Holt-Winters launders a naive last-price forecast under its own name**, inflating its measured skill. | `forecast_from_hw_fit` returned `float(history[-1])` on fit failure; ARIMA's sibling correctly returns `nan`. |
 | **F7** | **Transformer `h=1` vol label is identically zero.** | `np.std(future_rets, ddof=0)` over a single return is exactly `0.0` by construction. |
 
+### 2026-12 follow-up: the published Monte Carlo point is the median
+
+The F1 fix above made the simulation's drift honest, but the published Monte Carlo point
+stayed `np.mean(terminal_prices)`. Once `shrink_drift` (2026-11) set the daily log drift to
+0 for most symbols, that mean, `S0*exp(mu*h + sigma^2*h/2)`, became a pure variance-driven
+upward bias (+4.5% at h=90 for a 50%-annual-vol name) on a ledger scored by median
+|ln(forecast/actual)|, which the predictive median minimises. Since the 2026-12 forecast
+review the published Monte Carlo point (blend input, `MC_Target`, the ForecastingStep
+fallback) is the GBM **median** under `monte_carlo_median`; `monte_carlo` (the mean) is
+still recorded with its band but is measurement-only (`NON_BLEND_MODEL_NAMES`,
+`_SKILL_ARITHMETIC_EXCLUDED`). `run_monte_carlo`'s return order is unchanged. Details:
+`docs/architecture/signal-engines.md` (forecasting_engine entry, "Monte Carlo point
+forecast = GBM median") and `docs/signals/forecast_alignment.md` (the ±1% neutral band it
+needed).
+
 ## 4. Verification
 
 - `pytest tests/test_forecasting_engine.py -k monte_carlo` — the rewritten Monte Carlo tests recover a
@@ -206,3 +221,15 @@ precedent in `docs/known_issues/pr872_live_db_test_contamination_2026.md`) runs 
 - `cd webapp && npm run typecheck && npx vitest run src/screens/Observability.test.tsx` — the frontend
   rendering of the new fields (and the `decay_pct`/`n_by_model` fields that existed in the backend but
   were never wired to the UI until this pass).
+
+## 2026-12 note: `run_monte_carlo` no longer rescales "annualized-looking" inputs
+
+`run_monte_carlo` used to divide `mu` by 252 when `|mu| > 0.05` and `sigma` by `sqrt(252)` when
+`sigma > 0.20`. A real daily sigma above 0.20 (very volatile names) was therefore silently shrunk
+~16x, giving far too narrow bands. No caller passes annualized values (`generate_forecast`, the
+`ForecastingStep` fallback and the Gravity literals all pass daily log-return drift/vol), so both
+branches were removed. The inputs are now bounded by `MC_DAILY_MU_MAX = 0.05` and
+`MC_DAILY_SIGMA_MAX = 0.5`; a value outside them is refused with a warning and a NaN result
+(CONSTRAINT #4), which `generate_forecast` / the fallback treat as "no Monte Carlo forecast"
+(excluded from the blend, ledger and band). Tests: `tests/test_forecasting_engine.py`
+(`TestMonteCarlo*`).

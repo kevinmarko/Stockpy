@@ -35,6 +35,7 @@ from forecasting.forecast_tracker import (
     MODEL_ARIMA,
     MODEL_CNN_LSTM,
     MODEL_MONTE_CARLO,
+    MODEL_MONTE_CARLO_MEDIAN,
     RETIRED_MODEL_NAMES,
     ForecastTracker,
     compute_naive_gate,
@@ -201,10 +202,12 @@ class TestGateRejectsRetiredModel:
         stats = {
             MODEL_CNN_LSTM: _stats(500, 0.001, 0.02),
             MODEL_ARIMA: _stats(500, 0.010, 0.02),
-            MODEL_MONTE_CARLO: _stats(500, 0.005, 0.02),
+            # 2026-12 forecast review: the blend-eligible Monte Carlo model is
+            # the GBM median; monte_carlo (the mean) is measurement-only.
+            MODEL_MONTE_CARLO_MEDIAN: _stats(500, 0.005, 0.02),
         }
-        d = compute_naive_gate(stats, [MODEL_CNN_LSTM, MODEL_ARIMA, MODEL_MONTE_CARLO], 0.005, 60)
-        assert d["admitted"] == [MODEL_ARIMA, MODEL_MONTE_CARLO]
+        d = compute_naive_gate(stats, [MODEL_CNN_LSTM, MODEL_ARIMA, MODEL_MONTE_CARLO_MEDIAN], 0.005, 60)
+        assert d["admitted"] == [MODEL_ARIMA, MODEL_MONTE_CARLO_MEDIAN]
         assert MODEL_CNN_LSTM not in d["weights"]
         assert sum(d["weights"].values()) == pytest.approx(1.0)
         assert d["rejected"] == {MODEL_CNN_LSTM: GATE_REASON_RETIRED}

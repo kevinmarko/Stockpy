@@ -134,7 +134,11 @@ class TestGenerateForecastUsesShrunkDrift:
             {"sector": sector, "Symbol": "TEST"}, current_price=float(s.iloc[-1]),
             history_series=s, precomputed_garch_term_structure={h: 0.30 for h in (10, 30, 60, 90)},
         )
-        lr = np.log(s / s.shift(1)).dropna()
+        # Same return series generate_forecast uses (fix 4, 2026-12: bad closes
+        # dropped before differencing). log(s).diff() and log(s/s.shift(1))
+        # differ in the last bit, and the assertions below compare exactly.
+        from forecasting_engine import clean_log_returns
+        lr = clean_log_returns(s)
         return seen, float(lr.mean()), float(lr.std()), len(lr)
 
     def test_weak_trailing_drift_reaches_monte_carlo_as_zero(self, engine, monkeypatch):

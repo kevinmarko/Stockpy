@@ -161,7 +161,9 @@ SECTOR_FORECAST_CONFIGS_FROZEN: Dict[str, Dict[str, Any]] = {
 
 
 # Forecasting rebuild F3: the shadow naive-gated forecast's ledger name.
-from forecasting.forecast_tracker import MODEL_GATED_BLEND, MODEL_MONTE_CARLO_MEDIAN  # noqa: E402
+from forecasting.forecast_tracker import (  # noqa: E402
+    MODEL_GATED_BLEND, MODEL_MONTE_CARLO, MODEL_MONTE_CARLO_MEDIAN, MODEL_MONTE_CARLO_T,
+)
 
 # Drop reasons reported by apply_forecast_guards (forecasting rebuild F2).
 GUARD_REASON_INPUT_PRICE = "input_price"
@@ -217,6 +219,17 @@ class LedgerSnapshot:
     skill_weights_by_h: Dict[int, Dict[str, float]] = field(default_factory=dict)
 # A reported yield at or above this is treated as bad data, not a dividend.
 MC_DIVIDEND_YIELD_MAX = 1.0
+# run_monte_carlo inputs are DAILY log-return drift/vol. Values above these
+# cannot be a daily estimate of a tradable equity and are refused (NaN result)
+# rather than guessed at / rescaled.
+MC_DAILY_MU_MAX = 0.05
+MC_DAILY_SIGMA_MAX = 0.5
+# The ``monte_carlo_t`` shadow (2026-12) needs a Student-t with a finite
+# variance to rescale to unit variance: nu must exceed 2. At nu <= 2.05 the
+# scale factor sqrt((nu-2)/nu) is ~0.16 or less and the draws are dominated by
+# a handful of enormous shocks, so the fit is treated as giving no usable tail
+# estimate and no row is recorded (never a band from a degenerate nu).
+MC_T_MIN_NU = 2.05
 
 
 def realized_daily_log_sigma(
@@ -271,6 +284,28 @@ def realized_daily_log_sigma(
         return sd
     except Exception:  # pragma: no cover - defensive, pure math
         return None
+
+
+def clean_log_returns(closes: Optional[Union[pd.Series, np.ndarray, Sequence[float]]]) -> pd.Series:
+    """Daily log returns of ``closes`` with bad bars dropped first.
+
+    Same rule as ``realized_daily_log_sigma``: non-finite and non-positive
+    closes are dropped (the bars either side of one form a single multi-day
+    return), then any non-finite return is dropped, so ``len()`` is the count
+    of valid returns. A zero close would otherwise give +/-inf and a negative
+    one NaN, silently removing Monte Carlo for the symbol. Uses only the bars
+    passed in (lookahead-free). Pure; returns an empty Series on bad input.
+    """
+    try:
+        s = closes if isinstance(closes, pd.Series) else pd.Series(np.asarray(closes, dtype=float))
+        s = pd.to_numeric(s, errors="coerce").astype(float)
+        s = s[np.isfinite(s) & (s > 0)]
+        if len(s) < 2:
+            return pd.Series(dtype=float)
+        rets = np.log(s).diff().dropna()
+        return rets[np.isfinite(rets)]
+    except Exception:  # pragma: no cover - defensive
+        return pd.Series(dtype=float)
 
 
 def apply_forecast_guards(
@@ -758,6 +793,7 @@ class ForecastingEngine:
                 stats_h, model_forecasts.keys(),
                 min_improvement=float(gate["min_improvement"]),
                 min_obs=int(gate["min_obs"]),
+                equal_weight_shrink=float(gate.get("equal_weight_shrink", 0.0)),
             )
         except Exception as exc:  # pragma: no cover - pure function, defensive
             logger.debug("compute_naive_gate failed for h=%d: %s", horizon, exc)
@@ -779,6 +815,7 @@ class ForecastingEngine:
         defaults (gate OFF)."""
         out: Dict[str, Any] = {
             "enabled": False, "min_improvement": 0.005, "min_obs": 60, "window_days": 180,
+            "equal_weight_shrink": 0.0,
         }
         try:
             from settings import settings as _s
@@ -786,6 +823,9 @@ class ForecastingEngine:
             out["min_improvement"] = float(getattr(_s, "FORECAST_NAIVE_GATE_MIN_IMPROVEMENT", 0.005))
             out["min_obs"] = int(getattr(_s, "FORECAST_NAIVE_GATE_MIN_OBS", 60))
             out["window_days"] = int(getattr(_s, "FORECAST_SKILL_WINDOW_DAYS", 180))
+            out["equal_weight_shrink"] = float(
+                getattr(_s, "FORECAST_NAIVE_GATE_EQUAL_WEIGHT_SHRINK", 0.0)
+            )
         except Exception as exc:  # pragma: no cover - defensive
             logger.debug("naive gate settings unavailable, using defaults: %s", exc)
         return out
@@ -879,14 +919,24 @@ class ForecastingEngine:
 
         Returns ``(mean, p5, p95)`` of the simulated terminal prices. With
         ``return_median=True`` it returns ``(mean, p5, p95, median)`` from the
-        SAME simulation -- the median is recorded to the forecast ledger as
-        the measurement-only ``monte_carlo_median`` row (2026-11); the
-        published Monte Carlo forecast stays the mean. Every early return
-        carries the same fourth element (NaN on a failure).
+        SAME simulation. Since the 2026-12 forecast review the MEDIAN is the
+        published Monte Carlo point forecast (the blend input, ``MC_Target``,
+        the ``monte_carlo_median`` ledger row): with the drift shrunk to 0
+        for most symbols the lognormal mean sits above it by
+        ``exp(sigma^2 T / 2)``, a variance-only upward bias, and the
+        ledger's median |log error| is minimised by the median. The mean is
+        still recorded as the measurement-only ``monte_carlo`` row (with the
+        band). The return order is unchanged for compatibility, so callers
+        that publish a point forecast pass ``return_median=True`` and take
+        index 3. Every early return carries the same fourth element (NaN on
+        a failure).
 
         F-05 FIX: Explicit daily-units contract enforced.
         IMPORTANT: mu and sigma MUST be expressed as DAILY values (i.e. daily log-return
-        mean and std). If annualized values are passed, drift will be 252x too large.
+        mean and std). Out-of-range values (``|mu| > MC_DAILY_MU_MAX`` or
+        ``sigma > MC_DAILY_SIGMA_MAX``) are refused with a NaN result and a
+        warning; they are NOT rescaled (the former "looks annualized"
+        heuristic narrowed genuine daily sigmas above 0.20 by ~16x).
 
         Formula: S_T = S_0 * exp(mu*T + sigma*sqrt(T)*Z), Z ~ N(0,1)
 
@@ -904,7 +954,7 @@ class ForecastingEngine:
         band in log space around the simulated MEDIAN:
         ``p = median * (p_raw / median) ** band_scale``. The mean and the
         median themselves are untouched, so the Monte Carlo point forecast
-        and the blend do not move. It is the calibration factor
+        (the median) and the blend do not move. It is the calibration factor
         ``ForecastTracker.mc_band_calibration`` measures (2026-11-25); a
         non-finite or non-positive value is ignored (treated as 1.0).
 
@@ -913,7 +963,7 @@ class ForecastingEngine:
         alone. ``generate_forecast`` passes ``-dividend_daily_log_drift(y) * h``
         so the band is the PRICE band of the same paths (a dividend payer's
         price ends lower than its total return by the dividends paid), while
-        the mean stays a total-return forecast. Under GBM this equals running
+        the mean and the median stay total-return forecasts. Under GBM this equals running
         the simulation with the drift lowered by the dividend, draw for draw.
         A non-finite value is ignored.
         """
@@ -933,23 +983,21 @@ class ForecastingEngine:
             except (TypeError, ValueError):
                 return nan_triplet
 
-            # F-05 GUARD: if mu looks annualized (|mu| >> typical daily range),
-            # normalize to daily to prevent silent 252x drift explosion.
-            # Decoupled checks for mu and sigma so a corrupted sigma doesn't
-            # silently ride along un-normalized just because mu looked fine
-            # (and vice versa) -- each is tested and scaled independently.
-            if abs(mu) > 0.05:
+            # F-05 GUARD (2026-12 rewrite): mu and sigma are DAILY log-return
+            # drift/vol. A value above the bounds cannot be a daily estimate
+            # of a tradable equity (it is almost surely annualized or
+            # corrupted), so it is refused, never rescaled: the old
+            # "looks annualized" heuristic silently divided a genuine daily
+            # sigma in (0.20, 0.5] by sqrt(252) (bands ~16x too narrow).
+            # NaN, never a guessed value (CONSTRAINT #4).
+            if abs(float(mu)) > MC_DAILY_MU_MAX or float(sigma) > MC_DAILY_SIGMA_MAX:
                 logger.warning(
-                    f"Monte Carlo: mu={mu:.4f} appears annualized. "
-                    f"Normalizing to daily (dividing by 252)."
+                    "Monte Carlo: mu=%.4f / sigma=%.4f outside the daily-units bounds "
+                    "(|mu| <= %.2f, sigma <= %.2f); no forecast (inputs must be DAILY "
+                    "log-return drift/vol).",
+                    float(mu), float(sigma), MC_DAILY_MU_MAX, MC_DAILY_SIGMA_MAX,
                 )
-                mu = mu / 252
-            if sigma > 0.20:
-                logger.warning(
-                    f"Monte Carlo: sigma={sigma:.4f} appears annualized. "
-                    f"Normalizing to daily (dividing by sqrt(252))."
-                )
-                sigma = sigma / np.sqrt(252)
+                return nan_triplet
 
             # dt = 1 trading day (mu and sigma are daily)
             dt = 1
@@ -994,6 +1042,65 @@ class ForecastingEngine:
             # read downstream as genuine model output (CONSTRAINT #4/#6).
             logger.error(f"Monte Carlo simulation failed: {e}")
             return nan_triplet
+
+    def _mc_student_t_band(self, start_price: float, mu: float, sigma: float, nu: Optional[float],
+                           days_forward: int, simulations: int = 4000, seed: Optional[int] = None,
+                           band_log_shift: float = 0.0) -> Optional[Tuple[float, float, float]]:
+        """The ``monte_carlo_t`` SHADOW band (2026-12): measurement only.
+
+        Same simulation as :meth:`run_monte_carlo` (same daily drift
+        convention -- the terminal log-return is ``mu*T`` plus the summed
+        daily shocks, no Ito term, since ``mu`` is already the mean of the
+        log returns -- same seed setting ``FORECAST_MC_RANDOM_SEED``, same
+        default path count) except that each daily shock is a Student-t draw
+        with the GJR-GARCH fit's own ``nu``, rescaled to UNIT variance by
+        ``sqrt((nu-2)/nu)`` and then multiplied by ``sigma``, so the per-day
+        variance matches the Gaussian simulation exactly and only the shape
+        differs. The dividend ``band_log_shift`` is applied to p5/p95 the same
+        way; the calibration ``band_scale`` is NOT (it was measured on the
+        Gaussian band and would hide the comparison this row exists for).
+
+        Returns ``(point, p5, p95)``, where ``point = start_price *
+        exp(mu * T)`` is the median of the terminal price (the shocks are
+        symmetric about 0), or ``None`` when there is nothing honest to
+        record: non-finite inputs, ``mu``/``sigma`` outside the same daily
+        bounds ``run_monte_carlo`` refuses, ``nu`` missing, non-finite or
+        ``<= MC_T_MIN_NU``, or any failure. Never feeds a published value.
+        """
+        try:
+            from settings import settings as _settings
+            s0, m, sg = float(start_price), float(mu), float(sigma)
+            T, n = int(days_forward), int(simulations)
+            if nu is None:
+                return None
+            v = float(nu)
+            if not all(math.isfinite(x) for x in (s0, m, sg, v)):
+                return None
+            if s0 <= 0 or sg < 0 or T <= 0 or n <= 0 or v <= MC_T_MIN_NU:
+                return None
+            if abs(m) > MC_DAILY_MU_MAX or sg > MC_DAILY_SIGMA_MAX:
+                return None
+            mc_seed = seed if seed is not None else getattr(_settings, "FORECAST_MC_RANDOM_SEED", None)
+            rng = np.random.default_rng(mc_seed)
+            shock = rng.standard_t(v, (n, T)) * math.sqrt((v - 2.0) / v)
+            total_log_return = m * T + sg * np.sum(shock, axis=1)
+            terminal = s0 * np.exp(total_log_return)
+            p5 = float(np.percentile(terminal, 5))
+            p95 = float(np.percentile(terminal, 95))
+            point = s0 * math.exp(m * T)
+            try:
+                shift = float(band_log_shift)
+            except (TypeError, ValueError):
+                shift = 0.0
+            if math.isfinite(shift) and shift != 0.0:
+                p5 *= math.exp(shift)
+                p95 *= math.exp(shift)
+            if not all(math.isfinite(x) and x > 0 for x in (point, p5, p95)):
+                return None
+            return point, p5, p95
+        except Exception as exc:  # noqa: BLE001 - a shadow never breaks the forecast
+            logger.debug("Student-t Monte Carlo shadow failed: %s", exc)
+            return None
 
     def _get_last_forecast_value(self, forecast):
         """Extracts the last value from a forecast result."""
@@ -1342,7 +1449,9 @@ class ForecastingEngine:
 
         hw_price = model_forecasts.get("holt_winters", 0.0)
         arima_price = model_forecasts.get("arima", 0.0)
-        mc_price = model_forecasts.get("monte_carlo", 0.0)
+        # The Monte Carlo blend input is the GBM MEDIAN since the 2026-12
+        # forecast review (``monte_carlo``, the mean, is measurement-only).
+        mc_price = model_forecasts.get(MODEL_MONTE_CARLO_MEDIAN, 0.0)
 
         # Compute the original static blend result into `base` (unchanged weights).
         if preferred_model == "HW" and hw_price > 0:
@@ -1356,10 +1465,10 @@ class ForecastingEngine:
             # The general static blend (the CNN-LSTM term it once carried was
             # removed with the forecaster's archive, 2026-12).
             base = arima_price * 0.4 + mc_price * 0.6
-            used = ["arima", "monte_carlo"]
+            used = ["arima", MODEL_MONTE_CARLO_MEDIAN]
         elif arima_price > 0 or mc_price > 0:
             base = arima_price if arima_price > 0 else mc_price
-            used = ["arima" if arima_price > 0 else "monte_carlo"]
+            used = ["arima" if arima_price > 0 else MODEL_MONTE_CARLO_MEDIAN]
         elif hw_price > 0:
             # F2: ARIMA and MC both dropped; Holt-Winters is the survivor.
             # Pre-F2 this branch was unreachable (MC always produced output).
@@ -1394,8 +1503,8 @@ class ForecastingEngine:
         historical daily stdev.
 
         CRITICAL UNIT CONVERSION: estimate_gjr_garch_volatility returns ANNUALIZED
-        vol; Monte Carlo needs DAILY. We divide by sqrt(252). See run_monte_carlo's
-        guard (keys on mu only) -- it will NOT auto-correct an annualized sigma.
+        vol; Monte Carlo needs DAILY. We divide by sqrt(252). run_monte_carlo does
+        not auto-correct units: an out-of-range (e.g. annualized) mu/sigma gives NaN.
 
         precomputed_garch_annual_vol lets a caller (e.g. main_orchestrator, which
         already fit GJR-GARCH per ticker) supply the SAME annualized vol this method
@@ -1434,7 +1543,10 @@ class ForecastingEngine:
     def _estimate_daily_sigma_multi_horizon(self, history_df, fallback_daily_sigma: float,
                                              horizons, precomputed_garch_term_structure: Optional[Dict[int, float]] = None,
                                              return_source: bool = False,
-                                             ) -> Union[Dict[int, float], Tuple[Dict[int, float], bool]]:
+                                             precomputed_garch_nu: Optional[float] = None,
+                                             return_tail: bool = False,
+                                             ) -> Union[Dict[int, float], Tuple[Dict[int, float], bool],
+                                                        Tuple[Dict[int, float], bool, Optional[float]]]:
         """Per-horizon counterpart to _estimate_daily_sigma: returns a DAILY
         volatility for Monte Carlo for EACH requested horizon, sourced from
         the GJR-GARCH(1,1) term structure (volatility/garch.py's
@@ -1469,11 +1581,29 @@ class ForecastingEngine:
         GARCH estimator itself degrades to a 20-day realized vol when arch
         fails (see volatility/garch.py); that still counts as ``True`` here,
         since it is the engine's own term-structure source.
+
+        ``return_tail=True`` (2026-12, the ``monte_carlo_t`` shadow) returns
+        ``(sigmas, from_garch, nu)``: ``nu`` is the Student-t degrees of
+        freedom of the SAME GJR-GARCH-t fit the sigmas come from, or None
+        when there is none to report -- the flat historical fallback, the
+        estimator's own 20-day fallback (``fitted`` False), a fit without a
+        finite nu, or a precomputed term structure supplied without
+        ``precomputed_garch_nu`` (no refit just to get nu). Measurement only:
+        nu never changes a sigma.
         """
         horizons = sorted({int(h) for h in horizons})
 
-        def _out(sigmas: Dict[int, float], from_garch: bool):
+        def _out(sigmas: Dict[int, float], from_garch: bool, nu: Optional[float] = None):
+            if return_tail:
+                return sigmas, from_garch, nu
             return (sigmas, from_garch) if return_source else sigmas
+
+        def _finite_nu(v) -> Optional[float]:
+            try:
+                f = float(v)
+            except (TypeError, ValueError):
+                return None
+            return f if math.isfinite(f) else None
 
         from settings import settings as _settings
         if not _settings.FORECAST_USE_GARCH_SIGMA:
@@ -1495,13 +1625,16 @@ class ForecastingEngine:
         if precomputed_garch_term_structure:
             daily_by_horizon = {h: _annual_to_daily(precomputed_garch_term_structure.get(h)) for h in horizons}
             if all(v is not None for v in daily_by_horizon.values()):
-                return _out(daily_by_horizon, True)
+                # The caller vouches for nu (it passes one only from a
+                # converged fit of this same frame); without one there is no
+                # nu, and none is invented by refitting.
+                return _out(daily_by_horizon, True, _finite_nu(precomputed_garch_nu))
 
         try:
             from volatility.garch import GarchVolatilityEstimator
-            term_structure = GarchVolatilityEstimator().estimate_gjr_garch_volatility_term_structure(
-                history_df, horizons=horizons
-            )
+            fit = GarchVolatilityEstimator().estimate_gjr_garch_fit(history_df, horizons=horizons)
+            term_structure = fit["term_structure"] if fit is not None else None
+            fit_nu = _finite_nu(fit.get("nu")) if (fit is not None and fit.get("fitted")) else None
             # None means "not enough history to measure anything" (CONSTRAINT
             # #4 -- see the estimator's own docstring); fall straight through
             # to the flat historical-stdev fallback below rather than
@@ -1511,7 +1644,7 @@ class ForecastingEngine:
                 raise ValueError("GARCH term structure unavailable (insufficient history)")
             daily_by_horizon = {h: _annual_to_daily(term_structure.get(h)) for h in horizons}
             if all(v is not None for v in daily_by_horizon.values()):
-                return _out(daily_by_horizon, True)
+                return _out(daily_by_horizon, True, fit_nu)
         except Exception as _exc:
             logger.debug("GJR-GARCH term-structure sigma estimation failed; using historical stdev: %s", _exc)
 
@@ -1521,7 +1654,7 @@ class ForecastingEngine:
     # ORCHESTRATOR
     # =========================================================================
 
-    def generate_forecast(self, row: Union[pd.Series, Mapping[str, Any]], current_price: float, history_series: Optional[pd.Series] = None, history_df: Optional[pd.DataFrame] = None, precomputed_garch_annual_vol: Optional[float] = None, precomputed_garch_term_structure: Optional[Dict[int, float]] = None, *, persist: bool = True, cycle_bars: Optional[pd.DataFrame] = None, ledger: Optional["LedgerSnapshot"] = None, record_sink: Optional[List[Tuple[tuple, Dict[str, Any]]]] = None, forecast_now: Optional[datetime] = None) -> Dict[str, Any]:
+    def generate_forecast(self, row: Union[pd.Series, Mapping[str, Any]], current_price: float, history_series: Optional[pd.Series] = None, history_df: Optional[pd.DataFrame] = None, precomputed_garch_annual_vol: Optional[float] = None, precomputed_garch_term_structure: Optional[Dict[int, float]] = None, *, persist: bool = True, cycle_bars: Optional[pd.DataFrame] = None, ledger: Optional["LedgerSnapshot"] = None, record_sink: Optional[List[Tuple[tuple, Dict[str, Any]]]] = None, forecast_now: Optional[datetime] = None, precomputed_garch_nu: Optional[float] = None) -> Dict[str, Any]:
         """
         Generates forecasts and maps them to SCHEMA KEYS:
         Forecast_10, Forecast_30, Forecast_60, Forecast_90.
@@ -1542,6 +1675,12 @@ class ForecastingEngine:
         estimate cannot supply a genuine per-horizon answer, so when no term
         structure is supplied the engine fits one fresh from ``history_df``
         instead of naively broadcasting the scalar via ``sigma*sqrt(T)``.
+
+        ``precomputed_garch_nu`` (keyword) is the Student-t degrees of freedom
+        of the SAME converged GJR-GARCH-t fit that produced
+        ``precomputed_garch_term_structure`` (``TrendVolatilityStep`` threads
+        it). It feeds only the measurement-only ``monte_carlo_t`` ledger row;
+        a term structure supplied without it records no such row.
 
         ``persist=False`` (a synthetic-data cycle, ``pipeline/synthetic_gate.py``)
         leaves no durable trace: no ``tracker.update_actuals`` (it would stamp
@@ -1580,8 +1719,9 @@ class ForecastingEngine:
             and so does its Monte Carlo band."""
             if "arima" in guarded:
                 results['ARIMA'] = float(guarded["arima"])
-            if "monte_carlo" in guarded:
-                results['MC_Target'] = float(guarded["monte_carlo"])
+            # MC_Target is the GBM MEDIAN (2026-12 forecast review).
+            if MODEL_MONTE_CARLO_MEDIAN in guarded:
+                results['MC_Target'] = float(guarded[MODEL_MONTE_CARLO_MEDIAN])
                 if mc_lo is not None and math.isfinite(mc_lo) and mc_lo > 0:
                     results['MC_Lower'] = float(mc_lo)
                 if mc_hi is not None and math.isfinite(mc_hi) and mc_hi > 0:
@@ -1622,7 +1762,7 @@ class ForecastingEngine:
             # Extract Close price series array
             if history_series is not None and not history_series.empty:
                 history = history_series
-                log_returns = np.log(history / history.shift(1)).dropna()
+                log_returns = clean_log_returns(history)
                 # mu feeds Monte Carlo only (both run_monte_carlo calls
                 # below) and is never published, so the shrunk drift is the
                 # only one used: the raw trailing mean extrapolated the last
@@ -1672,10 +1812,15 @@ class ForecastingEngine:
             # DataFrame) avoids a redundant refit inside the engine.
             needed_horizons = sorted(set(horizons) | {target_days})
             with self._phase("garch_sigma"):
-                mc_sigma_by_horizon, sigma_from_garch = self._estimate_daily_sigma_multi_horizon(
+                mc_sigma_by_horizon, sigma_from_garch, garch_nu = self._estimate_daily_sigma_multi_horizon(
                     history_df, sigma, needed_horizons, precomputed_garch_term_structure,
-                    return_source=True,
+                    return_source=True, precomputed_garch_nu=precomputed_garch_nu, return_tail=True,
                 )
+            # garch_nu feeds ONLY the measurement-only monte_carlo_t row below
+            # (None unless a converged GJR-GARCH-t fit measured it, and never
+            # when the sigmas are a fallback).
+            if not sigma_from_garch:
+                garch_nu = None
 
             # Forecasting rebuild F2 guard inputs (see apply_forecast_guards).
             # last_close: the last Close of the price history the models were
@@ -1689,7 +1834,12 @@ class ForecastingEngine:
             # sigma exists (clamp_sigma_by_horizon below).
             last_close: Optional[float] = None
             if len(close_prices) > 0:
-                last_close = float(close_prices[-1])
+                # Last finite positive close: a trailing NaN/bad bar must not
+                # switch the F2 guards off (the honest reference is the last
+                # valid close, never an invented value).
+                _cp = np.asarray(close_prices, dtype=float)
+                _ok = _cp[np.isfinite(_cp) & (_cp > 0)]
+                last_close = float(_ok[-1]) if _ok.size else float(_cp[-1])
             elif history_df is not None and 'Close' in history_df and len(history_df) > 0:
                 last_close = float(history_df['Close'].iloc[-1])
             if last_close is not None and not (math.isfinite(last_close) and last_close > 0):
@@ -1698,7 +1848,7 @@ class ForecastingEngine:
                 "arima": last_close,
                 "holt_winters": last_close,
                 "prophet": last_close,
-                "monte_carlo": float(current_price),
+                MODEL_MONTE_CARLO_MEDIAN: float(current_price),
             }
             from settings import settings as _guard_settings
             clamp_k = float(getattr(_guard_settings, "FORECAST_CLAMP_SIGMA_K", 4.0) or 0.0)
@@ -1850,10 +2000,16 @@ class ForecastingEngine:
                         current_price, mu, mc_sigma_by_horizon[h], days_forward=h, return_median=True,
                         **_mc_band_kwargs(h), **_mc_price_band_kwargs(h),
                     )
-                m_res, mc_lo, mc_hi = _mc[0], _mc[1], _mc[2]
-                # The median (4th element) feeds only the measurement-only
-                # monte_carlo_median ledger row below; None if absent.
-                mc_median = _mc[3] if len(_mc) > 3 else None
+                mc_mean, mc_lo, mc_hi = _mc[0], _mc[1], _mc[2]
+                # The MEDIAN (4th element) is the published Monte Carlo point
+                # forecast since the 2026-12 forecast review: it enters the
+                # guards, the gate and the blend as monte_carlo_median. The
+                # MEAN only rides along as the measurement-only monte_carlo
+                # ledger row (with the band) below. None if absent: a
+                # 3-tuple has no median, and the mean is never substituted.
+                m_res = _mc[3] if len(_mc) > 3 else None
+                if m_res is None or not math.isfinite(m_res):
+                    m_res = 0.0
 
                 # Collect per-model prices for skill tracking and skill-weighted blend.
                 # Only include models that produced a positive price (CONSTRAINT #4).
@@ -1861,7 +2017,7 @@ class ForecastingEngine:
                 if a_res > 0:
                     model_forecasts["arima"] = a_res
                 if m_res > 0:
-                    model_forecasts["monte_carlo"] = m_res
+                    model_forecasts[MODEL_MONTE_CARLO_MEDIAN] = m_res
                 if h_res > 0:
                     model_forecasts["holt_winters"] = h_res
                 # Prophet only participates in the 30-day horizon (it is computed
@@ -1982,14 +2138,38 @@ class ForecastingEngine:
                 # untrusted decision is not scored). Same COPY-only rule:
                 # gated_blend is in NON_BLEND_MODEL_NAMES and
                 # _SKILL_ARITHMETIC_EXCLUDED.
-                # The MEDIAN of the same Monte Carlo simulation, as its own
-                # measurement-only row (2026-11): recorded exactly when the
-                # MC mean's own raw row is (same inputs, same guards), never
-                # published, never blended (MODEL_MONTE_CARLO_MEDIAN is in
-                # NON_BLEND_MODEL_NAMES and _SKILL_ARITHMETIC_EXCLUDED).
-                if ("monte_carlo" in recordable_forecasts and mc_median is not None
-                        and math.isfinite(mc_median) and mc_median > 0):
-                    recordable_forecasts[MODEL_MONTE_CARLO_MEDIAN] = float(mc_median)
+                # The MEAN of the same Monte Carlo simulation, as its own
+                # measurement-only row (since the 2026-12 forecast review):
+                # recorded exactly when the median's own raw row is (same
+                # inputs, same guards), never published, never blended
+                # (MODEL_MONTE_CARLO is in NON_BLEND_MODEL_NAMES and
+                # _SKILL_ARITHMETIC_EXCLUDED). It keeps the band
+                # (model_bounds / model_band_scales below), so every band
+                # reader (mc_band_calibration, coverage_report,
+                # interval_score_stats) keeps reading monte_carlo rows.
+                if (MODEL_MONTE_CARLO_MEDIAN in recordable_forecasts and mc_mean is not None
+                        and math.isfinite(mc_mean) and mc_mean > 0):
+                    recordable_forecasts[MODEL_MONTE_CARLO] = float(mc_mean)
+                # Student-t SHADOW (2026-12, measurement only): the same
+                # simulation with unit-variance Student-t daily shocks at the
+                # GJR-GARCH fit's own nu, recorded with its band so the
+                # coverage / interval-score readers can compare it with the
+                # Gaussian monte_carlo band. Recorded only next to a real
+                # Gaussian row (same inputs, same guards) and only when a
+                # converged fit measured nu: never a Gaussian band under this
+                # name. It touches nothing published (Forecast_*, MC_*, the
+                # blend, the gate): MODEL_MONTE_CARLO_T is in
+                # NON_BLEND_MODEL_NAMES and _SKILL_ARITHMETIC_EXCLUDED.
+                mc_t_band: Optional[Tuple[float, float, float]] = None
+                if (garch_nu is not None and MODEL_MONTE_CARLO in recordable_forecasts
+                        and self._tracker is not None and persist):
+                    with self._phase("monte_carlo_t"):
+                        mc_t_band = self._mc_student_t_band(
+                            current_price, mu, mc_sigma_by_horizon[h], garch_nu, h,
+                            band_log_shift=-mc_div_drift * int(h),
+                        )
+                    if mc_t_band is not None:
+                        recordable_forecasts[MODEL_MONTE_CARLO_T] = float(mc_t_band[0])
                 gate_meta = None
                 if (gate_decision is not None and gate_trusted and gated_price is not None
                         and math.isfinite(gated_price) and gated_price > 0):
@@ -2005,8 +2185,14 @@ class ForecastingEngine:
                         if "monte_carlo" in recordable_forecasts and _mc_band_kwargs(h):
                             record_kwargs["model_band_scales"] = {"monte_carlo": band_scale_by_h[h]}
                         _rec_args = (symbol, h, recordable_forecasts, now_utc)
-                        record_kwargs["model_bounds"] = (
-                            {"monte_carlo": (mc_lo, mc_hi)} if "monte_carlo" in recordable_forecasts else None)
+                        _bounds: Dict[str, Tuple[float, float]] = {}
+                        if "monte_carlo" in recordable_forecasts:
+                            _bounds["monte_carlo"] = (mc_lo, mc_hi)
+                        if mc_t_band is not None and MODEL_MONTE_CARLO_T in recordable_forecasts:
+                            # Its own band, never band-scaled (no
+                            # model_band_scales entry).
+                            _bounds[MODEL_MONTE_CARLO_T] = (mc_t_band[1], mc_t_band[2])
+                        record_kwargs["model_bounds"] = _bounds or None
                         if record_sink is not None:
                             # ForecastingStep writes these after the pool, in
                             # one commit (flush_ledger_records, backlog C1).
@@ -2063,7 +2249,8 @@ class ForecastingEngine:
                 # F2: when a guard dropped Monte Carlo (wrong anchor price or a
                 # clamped path), its band is as wrong as its mean, so the band
                 # keys stay unset too rather than publishing it.
-                mc_band_ok = "monte_carlo" in model_forecasts or "monte_carlo" not in raw_model_forecasts
+                mc_band_ok = (MODEL_MONTE_CARLO_MEDIAN in model_forecasts
+                              or MODEL_MONTE_CARLO_MEDIAN not in raw_model_forecasts)
                 if mc_lo > 0 and mc_band_ok:
                     results[f'Forecast_{h}_Lower'] = mc_lo
                 if mc_hi > 0 and mc_band_ok:
@@ -2083,12 +2270,16 @@ class ForecastingEngine:
                     if t_arima > 0:
                         t_raw["arima"] = t_arima
                 with self._phase("monte_carlo"):
-                    t_mc, t_lo, t_hi = self.run_monte_carlo(
+                    _t_mc = self.run_monte_carlo(
                         current_price, mu, mc_sigma_by_horizon[target_days], days_forward=target_days,
+                        return_median=True,
                         **_mc_band_kwargs(target_days), **_mc_price_band_kwargs(target_days),
                     )
-                if t_mc > 0:
-                    t_raw["monte_carlo"] = t_mc
+                t_lo, t_hi = _t_mc[1], _t_mc[2]
+                # The published MC point is the median (2026-12 review).
+                t_mc = _t_mc[3] if len(_t_mc) > 3 else None
+                if t_mc is not None and math.isfinite(t_mc) and t_mc > 0:
+                    t_raw[MODEL_MONTE_CARLO_MEDIAN] = t_mc
                 t_guarded, _t_drops = apply_forecast_guards(
                     t_raw, guard_anchors, last_close,
                     clamp_sigma_by_horizon[target_days] if clamp_sigma_by_horizon is not None else None,

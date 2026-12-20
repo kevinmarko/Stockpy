@@ -640,6 +640,8 @@ def get_symbol_signals(symbol: str) -> Dict[str, Any]:
             market=provider,
             snapshot=None,
             macro_dto=None,
+            # sw080: an ad-hoc read must not write forecast-ledger rows.
+            persist_forecast=False,
         )
         action = rec.action
         conviction = rec.conviction

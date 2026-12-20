@@ -3545,6 +3545,22 @@ class Settings(BaseSettings):
             "as independent (2026-11-19 review, finding 12)."
         ),
     )
+    FORECAST_NAIVE_GATE_EQUAL_WEIGHT_SHRINK: float = Field(
+        default=0.5,
+        ge=0.0,
+        le=1.0,
+        description=(
+            "Forecasting rebuild F3 naive gate: shrink the inverse-median-|log "
+            "error| weights of the admitted models toward equal weights, "
+            "w_i = lam/k + (1-lam) * inv_i/sum(inv) over the k admitted models "
+            "that produced a forecast (0 = pure inverse-error weights, 1 = equal "
+            "weights; a single admitted model is unaffected). The forecast "
+            "combination puzzle: estimated combination weights are noisy and "
+            "simple/equal weights are hard to beat (Claeskens et al. 2016, "
+            "'The forecast combination puzzle'). Ships on at 0.5 per the "
+            "default-value policy."
+        ),
+    )
     FORECAST_TRACKER_DUE_DATE_LOOKUP_ENABLED: bool = Field(
         default=True,
         description=(

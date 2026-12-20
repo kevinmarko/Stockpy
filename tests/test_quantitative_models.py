@@ -218,10 +218,14 @@ def test_strategy_engine_buy_range_and_options_overlays(monkeypatch):
     assert "Option Strategy" not in result_reit  # options overlay removed (steps 3d, 4f)
 
     # Case 3: Neutral Stock in HOLD setup
-    # Make trend strength neutral (40.0)
+    # Make trend strength neutral (40.0). The forecast sits 1.6% below the
+    # price: since the 2026-12 forecast review a forecast within +/-1% of the
+    # price is a measured "no directional view" (0 pts, not -10), so an exact
+    # flat forecast no longer carries the bearish forecast points this HOLD
+    # setup was built on.
     result_hold = engine.evaluate_security(
         bar=bar_equity, fundamentals=fund_equity, macro=macro_safe,
-        forecast_price=157.50, trend_strength=40.0, atr=2.50
+        forecast_price=155.0, trend_strength=40.0, atr=2.50
     )
     assert result_hold["Action Signal"] == "HOLD"
     # Hold Range: Price - 2 * ATR to Price + 2 * ATR -> 157.50 - 5 = 152.50 to 157.50 + 5 = 162.50
@@ -1024,13 +1028,14 @@ def test_garch_and_edge_scoring(monkeypatch):
     # Case B: High GARCH penalty (> 40% vol) -> Deducts 20pts
     res_garch_penalty = engine.evaluate_security(
         bar=bar, fundamentals=fundamentals, macro=macro,
-        forecast_price=150.0, trend_strength=40.0, atr=2.5,
+        forecast_price=148.0, trend_strength=40.0, atr=2.5,
         macd_line=0.5, macd_signal=1.0, aroon_osc=None, # legacy mode
         rsi=50.0, sortino_ratio=0.5, max_drawdown=-0.10, relative_strength=-0.05,
         garch_vol=0.45, edge_ratio=0.0
     )
     # Base: 50 + 10 (RISK ON) + 15 (Graham) + 10 (div) = 85
-    # Forecast: flat (-10pts) -> 75
+    # Forecast: 148 vs 150 = -1.3%, outside the +/-1% neutral band (-10pts) -> 75
+    # (an exactly flat forecast scores 0 since the 2026-12 forecast review)
     # Trend: 40.0 legacy neutral (-5pts) -> 70
     # RS: -0.05 -> underperforming (-10pts) -> 60
     # GARCH: 0.45 -> extreme vol penalty (-20pts) -> 40
@@ -1040,7 +1045,7 @@ def test_garch_and_edge_scoring(monkeypatch):
     # Case C: Negative Edge Penalty (Edge < 0.8) -> Deducts 15pts
     res_negative_edge = engine.evaluate_security(
         bar=bar, fundamentals=fundamentals, macro=macro,
-        forecast_price=150.0, trend_strength=40.0, atr=2.5,
+        forecast_price=148.0, trend_strength=40.0, atr=2.5,
         macd_line=0.5, macd_signal=1.0, aroon_osc=None,
         rsi=50.0, sortino_ratio=0.5, max_drawdown=-0.10, relative_strength=-0.05,
         garch_vol=0.15, edge_ratio=0.5

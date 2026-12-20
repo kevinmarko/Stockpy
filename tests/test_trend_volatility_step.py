@@ -166,3 +166,24 @@ class TestTrendVolOneSurvivesInsufficientGarchHistory:
         result = ctx.context_extras["trend_vol_indicators"]["LONGHIST"]
         assert math.isfinite(result["GARCH_Vol"])
         assert result["GARCH_Vol"] > 0.0
+
+
+class TestGarchNuThreadedForTheStudentTShadow:
+    """TrendVolatilityStep also publishes the converged fit's Student-t nu
+    (``garch_nus``, read only by the measurement-only ``monte_carlo_t``
+    ledger row); a ticker whose fit fell back or had too little history has
+    no entry."""
+
+    def test_converged_fit_has_a_nu_short_history_has_none(self):
+        pytest.importorskip("arch")
+        rng = np.random.default_rng(3)
+        close = 100.0 * np.exp(np.cumsum(0.015 * rng.standard_t(5, 300) * math.sqrt(3 / 5)))
+        dates = pd.bdate_range("2025-01-01", periods=300)
+        long_df = pd.DataFrame({"Open": close, "High": close * 1.005, "Low": close * 0.995,
+                                "Close": close, "Volume": np.full(300, 1_000_000.0)}, index=dates)
+        ctx = _make_ctx(["LONG", "SHORTHIST"], {"LONG": long_df, "SHORTHIST": _short_ohlcv(15)})
+        TrendVolatilityStep().run(ctx)
+        nus = ctx.context_extras["garch_nus"]
+        assert "SHORTHIST" not in nus
+        assert math.isfinite(nus["LONG"]) and nus["LONG"] > 2.0
+        assert "LONG" in ctx.context_extras["garch_term_structures"]

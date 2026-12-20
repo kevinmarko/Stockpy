@@ -2201,8 +2201,13 @@ class _FakeForecastEngine:
             raise RuntimeError("model blew up")
         return {"Target_Days": 30, "Forecast_30": price * 1.1, "Forecast_30_Is_Fallback": False}
 
-    def run_monte_carlo(self, price, mu, sigma, days):
-        return price * (1 + days / 1000.0), price * 0.9, price * 1.2
+    def run_monte_carlo(self, price, mu, sigma, days, return_median=False):
+        # (mean, p5, p95[, median]). The fallback publishes the MEDIAN since
+        # the 2026-12 forecast review; the stub's mean sits 5% above it so a
+        # test can tell them apart.
+        median = price * (1 + days / 1000.0)
+        out = (median * 1.05, price * 0.9, price * 1.2)
+        return out + (median,) if return_median else out
 
     def pop_guard_stats(self):
         if isinstance(self._guard, Exception):
@@ -2282,7 +2287,8 @@ class TestForecastingStep:
         assert pd.isna(row["ARIMA"])                          # no ARIMA ran: NaN, not price
         assert bool(row["Forecast_30_Is_Fallback"]) is True
         assert row["Forecast_30"] == pytest.approx(100.0 * 1.03, abs=1e-9)
-        assert row["MC_Target"] == pytest.approx(100.0 * 1.01, abs=1e-9)  # the sector horizon
+        assert row["MC_Target"] == pytest.approx(100.0 * 1.01, abs=1e-9)  # the sector horizon's median
+        assert row["Forecast_10"] == pytest.approx(100.0 * 1.01, abs=1e-9)  # median, not mean (x1.05)
         assert row["Forecast_10_Lower"] == pytest.approx(90.0, abs=1e-9)
         assert pd.isna(row["Forecast_30_Prophet"])            # MC percentiles are not Prophet's
 
@@ -2293,9 +2299,9 @@ class TestForecastingStep:
         seen = []
         orig = eng.run_monte_carlo
 
-        def spy(price, mu, sigma, days):
+        def spy(price, mu, sigma, days, **kw):
             seen.append((mu, sigma))
-            return orig(price, mu, sigma, days)
+            return orig(price, mu, sigma, days, **kw)
 
         eng.run_monte_carlo = spy
         ps.ForecastingStep().run(ctx)
@@ -2306,7 +2312,7 @@ class TestForecastingStep:
         ctx = self._ctx(eng)
         seen = []
         orig = eng.run_monte_carlo
-        eng.run_monte_carlo = lambda p, mu, sg, d: (seen.append((mu, sg)), orig(p, mu, sg, d))[1]
+        eng.run_monte_carlo = lambda p, mu, sg, d, **kw: (seen.append((mu, sg)), orig(p, mu, sg, d, **kw))[1]
         ps.ForecastingStep().run(ctx)
         assert all(np.isfinite(mu) and np.isfinite(sg) for mu, sg in seen)
 

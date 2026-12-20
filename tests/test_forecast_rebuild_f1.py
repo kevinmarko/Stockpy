@@ -254,7 +254,10 @@ def _pre_f1_compute_skill_weights_from_stats(
 
 
 class TestSkillWeightExclusion:
-    _REAL = ("arima", "monte_carlo", "holt_winters", "cnn_lstm", "prophet")
+    # The blend-eligible model names. The Monte Carlo one is the GBM median
+    # since the 2026-12 forecast review (``monte_carlo``, the mean, became
+    # measurement-only and is excluded from the arithmetic like ``blend``).
+    _REAL = ("arima", "monte_carlo_median", "holt_winters", "cnn_lstm", "prophet")
 
     def test_byte_identical_to_pre_f1_outside_the_leak_regime(self):
         """For every pre-F1-possible ledger state (real models + naive, no
@@ -286,11 +289,12 @@ class TestSkillWeightExclusion:
             assert MODEL_BLEND not in compute_skill_weights_from_stats(with_blend, 30)
 
     def test_leak_regime_is_the_cold_start_not_naive_only(self):
-        stats = {"arima": (5, 4.0), "monte_carlo": (5, 1.0), "naive": (80, 0.01)}
+        # monte_carlo_median: the blend-eligible MC name since 2026-12.
+        stats = {"arima": (5, 4.0), "monte_carlo_median": (5, 1.0), "naive": (80, 0.01)}
         pre = _pre_f1_compute_skill_weights_from_stats(stats, 30)
         assert pre == {"naive": 1.0}  # the pre-F1 leak
         now = compute_skill_weights_from_stats(stats, 30)
-        assert now == {"arima": 1 / 3, "monte_carlo": 1 / 3, "naive": 1 / 3}
+        assert now == {"arima": 1 / 3, "monte_carlo_median": 1 / 3, "naive": 1 / 3}
 
     def test_only_measurement_names(self):
         assert compute_skill_weights_from_stats({"blend": (100, 1.0)}, 30) == {}
@@ -735,9 +739,13 @@ class TestCleanForecastLedgerCategories:
         assert "APPLIED" in out and "CATEGORY (c) IS A LIVE DECISION CHANGE" in out
         assert _rows(db, "SELECT COUNT(*) FROM forecast_errors WHERE symbol = 'KEEP'")[0][0] == 1
 
-    def test_weight_shift_is_reported_without_any_cold_start(self, tmp_path):
-        """Deleting a bad completed MC seed row moves the MC weight of a
-        symbol that stays warm; the estimate must say so."""
+    def test_mc_seed_row_deletion_no_longer_moves_live_weights(self, tmp_path):
+        """Deleting a bad completed MC seed row (a ``monte_carlo`` MEAN row)
+        used to move the MC weight of a symbol that stays warm, and the
+        estimate said so. Since the 2026-12 forecast review ``monte_carlo``
+        is measurement-only (out of the skill arithmetic; the median is the
+        blend input), so the same deletion moves no live weight and the
+        estimate must report none -- no false LIVE SKILL WEIGHTS warning."""
         db = str(tmp_path / "w.db")
         ForecastTracker(db_path=db)
         now = datetime.now(timezone.utc)
@@ -752,9 +760,9 @@ class TestCleanForecastLedgerCategories:
         cs = summary["cold_start"]
         assert summary["b_mc_seed_rows"] == 1
         assert cs["symbol_horizon_pairs_dropping_to_cold_start"] == 0
-        assert cs["symbol_horizon_pairs_with_weight_change"] == 1
-        assert cs["max_model_weight_shift"] > 0.3
-        assert any("LIVE SKILL WEIGHTS CHANGE for 1" in w for w in summary["warnings"])
+        assert cs["symbol_horizon_pairs_with_weight_change"] == 0
+        assert cs["max_model_weight_shift"] == 0.0
+        assert not any("LIVE SKILL WEIGHTS CHANGE" in w for w in summary["warnings"])
 
 class TestForecastSkillReportScript:
     def test_json_report(self, tmp_path, capsys):

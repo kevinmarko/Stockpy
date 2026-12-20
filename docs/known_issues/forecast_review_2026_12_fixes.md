@@ -1,0 +1,57 @@
+# Forecast review fixes and playbook follow-ups (2026-12-20)
+
+**Status:** fixed in code (branch `goteamgo/affectionate-dirac-7uq0wq`). Paper behaviour changes are listed
+at the end. Source: a `/code-review` (xhigh) pass over the forecasting subsystem on 2026-12-20, plus four
+follow-ups from the operator's *Stockpy Forecasting Playbook* (2026-12-14).
+
+## Live symptom
+
+The discovery-scan summaries of 2026-12-16 and 12-17 report "All forecasts used the fallback (0.0%
+upside)". That is the F3 naive gate working as designed (no model has yet beaten the price-stays-flat
+forecast by the required margin), not a crash. The fixes below make what the gate scores honest and
+make the long-horizon bands calibratable. None of them forces a model past the gate.
+
+## The five findings
+
+| # | Where | Defect | Fix |
+|---|---|---|---|
+| 1 | `forecasting_engine.py::run_monte_carlo` / `generate_forecast` | The published Monte Carlo point was the lognormal **mean** `S0·exp(μh + ½σ²h)`. With `shrink_drift` zeroing μ for most symbols, the ½σ²h term became the forecast's direction: about +4.5% at h=90 for a 50%-vol name, purely from variance. | Publish the **median** `S0·exp(μh)`, which minimises the ledger's median \|log error\| metric. `monte_carlo_median` became blend-eligible; `monte_carlo` (the mean) stays recorded, with its band and `band_scale`, as measurement-only. The two series never mix under one name. |
+| 2 | `forecast_tracker.py::mc_band_calibration_many` | A fixed 180-day window can never hold 40 matured rows / 3 non-overlapping outcomes at h=60/90, so those bands could never be calibrated. | `band_calibration_lookback_days`: per horizon, `max(window, ⌈(min_indep+1)·h·365.25/252⌉, ⌈(min_rows+h)·365.25/252⌉)`, which gives 180/180/348/522 days for h=10/30/60/90. One query from the widest window, filtered per horizon. |
+| 3 | `run_monte_carlo` | A "looks annualized" heuristic divided a real daily σ > 0.20 by √252 and a real \|μ\| > 0.05 by 252, giving a band ~16× too narrow for very volatile names. | Both branches deleted. Daily \|μ\| > `MC_DAILY_MU_MAX` (0.05) or σ > `MC_DAILY_SIGMA_MAX` (0.5) returns the NaN tuple (CONSTRAINT #4). Monte Carlo drops out and the other models renormalise. |
+| 4 | `generate_forecast` log returns | `np.log(h/h.shift(1)).dropna()` keeps ±inf from a zero close, so μ and σ become NaN and Monte Carlo was silently dropped. A trailing NaN close also switched off the F2 input-price guard. | `clean_log_returns` drops non-finite and non-positive closes before differencing. `last_close` is the last finite positive close. The ForecastingStep fallback uses the same helper. |
+| 5 | `api/metrics_api.py`, `engine/llm_commentary.py` | Read-only paths called `advisory.evaluate()` without `persist_forecast=False`, so browsing a symbol wrote forecast-ledger rows. | Both pass `persist_forecast=False` (as the MCP server already did, sw080). |
+
+### Side decision in fix 1: forecast-alignment neutral band
+
+With μ=0 and Monte Carlo as the sole survivor, the seeded median sits a hair below the price, and
+`signals/forecast_alignment.py` scored any forecast ≤ price as −10 ("structural price erosion"). It now
+has `NEUTRAL_BAND_PCT = 1.0`: a forecast within ±1% of the price scores 0 ("no directional view").
+Side effect: a real blend between 0% and +1% scores 0 instead of +5, and between −1% and 0% scores 0
+instead of −10. The advisory goldens changed only for MSFT (−10 → 0, score 58 → 68).
+
+## Playbook follow-ups
+
+| Item | What | Paper behaviour |
+|---|---|---|
+| (a) Forecast-combination puzzle | `compute_naive_gate(equal_weight_shrink=)` and the setting `FORECAST_NAIVE_GATE_EQUAL_WEIGHT_SHRINK` (default 0.5): `w = λ/k + (1−λ)·inv_i/Σinv` over the admitted-and-produced survivors. Estimated combination weights are noisy and rarely beat equal weights (Claeskens et al. 2016). The backfill script keeps λ=0. | Yes, wherever ≥2 models are admitted. |
+| (b) Fat-tailed Monte Carlo | `monte_carlo_t`: a measurement-only shadow row with Student-t shocks (ν from the GJR-GARCH-t fit), recorded with its band for coverage scoring. **Expected result:** the band will be equal or slightly *narrower* than the Gaussian one. A unit-variance t has narrower 5/95 quantiles (ν=5: 1.56σ vs 1.645σ), and summed i.i.d. shocks converge to Gaussian. Real multi-day fat tails come from volatility clustering, which a constant-σ simulation lacks. | None. |
+| (c) Adaptive conformal | `forecasting/forecast_band_aci.py` + `scripts/forecast_skill_report.py --aci`: Gibbs–Candès ACI with **delayed feedback** (an h-day miss counts only after its due day). Coverage of the raw, published (split-conformal) and ACI bands per horizon, over the same per-horizon pool as the published calibration. Report-only. | None. |
+| (d) Evaluation | The skill report's HAR t-test on by-date loss differentials is already a DM-type test (fixed-b EWC variance, more robust than the HLN correction), now labelled as such. `scripts/garch_vol_qlike_report.py` does a walk-forward QLIKE comparison of GJR-GARCH-t vs EWMA (λ 0.94) vs 20-day std on offline bars. | None. |
+
+## Paper behaviour changes (`git pull` changes these)
+
+1. `MC_Target`, the static blend and the fallback `Forecast_h` use the GBM median (lower by about ½σ²h).
+2. Forecast-alignment neutral band (±1% → 0).
+3. Gate weights shrink halfway to equal when ≥2 models are admitted.
+4. Out-of-range daily μ/σ refuse Monte Carlo instead of rescaling it.
+5. `monte_carlo_median` has about one month of ledger history, so the naive gate treats it as immature at
+   first: more symbols publish the naive price until it earns admission.
+
+## Follow-ups not done here
+
+- A closed-form Monte Carlo (the GBM median and quantiles are analytic). It moves every band value, so it
+  needs its own cutover.
+- Count how often ≥2 models are admitted: `forecast_errors` rows with `model_name='gated_blend'` whose
+  `gate_admitted` contains a comma.
+- Read `--aci` and the QLIKE report on the live ledger and bars (Mac), then decide whether ACI should feed
+  `band_scale`.

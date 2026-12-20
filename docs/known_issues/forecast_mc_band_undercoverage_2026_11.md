@@ -106,6 +106,19 @@ The dividend fix balances the misses; the calibration closes the coverage gap.
   `actual_price`, for calibration and coverage alike. See
   `forecast_scoring_dividend_readjustment_2026_11.md`.
 
+## Adaptive Conformal Inference, reported alongside (2026-12, report-only)
+
+Split-conformal assumes past errors are exchangeable with today's; under a
+regime change it covers the past. `scripts/forecast_skill_report.py --aci`
+(`forecasting/forecast_band_aci.py`) now reports, per horizon and pooled
+across symbols, the realized coverage of the raw band, the band as published
+(this split-conformal factor) and the band Adaptive Conformal Inference
+(Gibbs & Candès 2021; gamma 0.005, target 90%, delayed feedback at each row's
+due day) would have produced. It is measurement only: no forecast, band,
+`band_scale` or ledger row changes. Whether to publish the ACI band instead is
+a later decision, to be taken on that report once h=30 has enough matured rows.
+Detail: `docs/architecture/signal-engines.md` (forecasting_engine.py section).
+
 ## Not done / open
 
 * The other models (ARIMA, Holt-Winters, Prophet, CNN-LSTM) also extrapolate the
@@ -118,3 +131,18 @@ The dividend fix balances the misses; the calibration closes the coverage gap.
 * The flags are module constants, not `settings` fields, because adding settings
   fields means regenerating `docs/settings_field_census.*` and
   `docs/settings_liveness.json`, which this sandbox could not run.
+
+## 2026-12 follow-up: per-horizon calibration window
+
+`mc_band_calibration_many` read matured rows from one fixed window
+(`MC_BAND_CALIBRATION_WINDOW_DAYS`, 180 days). With one row per ET day that holds at most
+~69 matured h=60 rows (n_eff 2) and ~39 h=90 rows (n_eff 1), so the h=60/h=90 bands could never
+reach `MC_BAND_CALIBRATION_MIN_ROWS` (40) / `MC_BAND_CALIBRATION_MIN_INDEPENDENT` (3) and stayed
+uncalibrated. `forecast_tracker.band_calibration_lookback_days` now gives each horizon
+`max(window_days, ceil((min_independent + 1) * h * 365.25/252), ceil((min_rows + h) * 365.25/252))`
+calendar days (h=10: 180, h=30: 180, h=60: 348, h=90: 522 with the defaults); `window_days` stays a
+floor. The read queries once from the widest horizon's start and filters each horizon's rows by
+`forecast_ts` in Python (the same comparison the SQL used); the `forecast_ts <= as_of` bound and the
+`day + BDay(h) < as_of day` maturity check are unchanged, so it is still lookahead-free and h=10/h=30
+results are identical. A young ledger simply reads what it holds.
+

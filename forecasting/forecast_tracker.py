@@ -48,7 +48,11 @@ Database table: ``forecast_errors``
 |                |            | cnn_lstm, prophet, naive (a zero-cost            |
 |                |            | flat/random-walk baseline, never blend-eligible), |
 |                |            | blend (the PUBLISHED Forecast_{h}, F1; never      |
-|                |            | blend-eligible).                                  |
+|                |            | blend-eligible), monte_carlo_median (the GBM      |
+|                |            | median: the Monte Carlo blend input since the     |
+|                |            | 2026-12 review; monte_carlo, the mean, is         |
+|                |            | measurement-only since then), monte_carlo_t (the  |
+|                |            | Student-t Monte Carlo shadow, measurement only).  |
 | horizon_days   | INTEGER    | Forecast horizon (e.g. 10, 30, 60, 90).          |
 | forecast_ts    | TEXT       | UTC ISO-8601 when the forecast was made.         |
 | forecast_price | REAL       | Predicted terminal price.                        |
@@ -56,11 +60,12 @@ Database table: ``forecast_errors``
 | squared_error  | REAL       | (actual_price - forecast_price)^2; NULL while    |
 |                |            | actual_price is still NULL.                      |
 | forecast_lower | REAL       | Published prediction-interval lower bound (only  |
-|                |            | monte_carlo rows publish one today -- the 5th     |
-|                |            | percentile of run_monte_carlo's simulated paths). |
+|                |            | monte_carlo and monte_carlo_t rows carry one --   |
+|                |            | the 5th percentile of the simulated paths).       |
 |                |            | NULL for every model without a genuine interval.  |
 | forecast_upper | REAL       | Published prediction-interval upper bound (95th   |
-|                |            | percentile for monte_carlo). NULL otherwise.      |
+|                |            | percentile for monte_carlo / monte_carlo_t).      |
+|                |            | NULL otherwise.                                   |
 | recorded_at    | TEXT       | UTC ISO-8601 when the row was last written.      |
 | forecast_day   | TEXT       | US/Eastern date of forecast_ts (F1 upsert key).  |
 |                |            | NULL on rows written before F1.                  |
@@ -154,16 +159,30 @@ MODEL_BLEND = "blend"
 # carries ``gate_fallback`` / ``gate_admitted``. Measurement only: never
 # blend-eligible and never in the skill-weight arithmetic.
 MODEL_GATED_BLEND = "gated_blend"
-# The MEDIAN of the same Monte Carlo simulation whose MEAN is published as
-# ``monte_carlo`` (2026-11, forecast-ledger honesty). Measurement only: the
-# lognormal mean sits above the median by exp(sigma^2 T / 2), so on |log
-# error| the median is the natural point forecast and the ledger can now say
-# which of the two scores better. Never blend-eligible, never in the
-# skill-weight arithmetic, never published.
+# The MEDIAN of the Monte Carlo (GBM) simulation. Recorded since 2026-11;
+# since the 2026-12 forecast review it is the PUBLISHED Monte Carlo point
+# forecast and the blend-eligible Monte Carlo model. With the daily log drift
+# shrunk to 0 for most symbols, the lognormal MEAN sits above the median by
+# exp(sigma^2 T / 2) -- a pure variance-driven upward bias (+4.5% at h=90 for
+# a 50%-vol name) -- and the ledger's skill metric, median |ln(forecast /
+# actual)|, is minimised by the predictive median. ``monte_carlo`` (the
+# MEAN, below) keeps being recorded, with its p5/p95 band, but is
+# measurement-only from that change on. The names were NOT reused: years of
+# old mean rows sit under ``monte_carlo`` and the naive gate reads rows per
+# model_name, so mean and median rows must never share a name.
 MODEL_MONTE_CARLO_MEDIAN = "monte_carlo_median"
+# Student-t Monte Carlo SHADOW (2026-12): the same simulation as monte_carlo
+# with unit-variance Student-t daily shocks at the GJR-GARCH-t fit's own nu,
+# recorded with its own p5/p95 band (never band-scaled) so coverage_report /
+# interval_score_stats can compare it with the Gaussian band. Its point is
+# the median S0*exp(mu*T). Measurement only: never blend-eligible, never in
+# the skill-weight arithmetic, never published. Recorded only when a
+# converged fit measured nu (ForecastingEngine._mc_student_t_band).
+MODEL_MONTE_CARLO_T = "monte_carlo_t"
 ALL_MODEL_NAMES = (
     MODEL_ARIMA, MODEL_MONTE_CARLO, MODEL_HOLT_WINTERS, MODEL_CNN_LSTM,
     MODEL_NAIVE, MODEL_BLEND, MODEL_GATED_BLEND, MODEL_MONTE_CARLO_MEDIAN,
+    MODEL_MONTE_CARLO_T,
 )
 
 # Models archived 2026-12 (docs/known_issues/cnn_lstm_unvalidated_in_published_blend_2026_11.md):
@@ -182,8 +201,13 @@ RETIRED_MODEL_NAMES = frozenset({MODEL_CNN_LSTM})
 # published forecast from the equal-weight cold start to the static sector
 # blend. (Zero (symbol, horizon) pairs were in that state on the live ledger
 # on 2026-09-27, so closing it changed no published value.)
+# ``monte_carlo`` (the GBM MEAN) has been here since the 2026-12 forecast
+# review: it is still recorded (with the band every coverage/calibration
+# reader uses) but its point value is measurement-only; ``monte_carlo_median``
+# is the Monte Carlo blend input instead.
 NON_BLEND_MODEL_NAMES = frozenset({
-    MODEL_NAIVE, MODEL_BLEND, MODEL_GATED_BLEND, MODEL_MONTE_CARLO_MEDIAN,
+    MODEL_NAIVE, MODEL_BLEND, MODEL_GATED_BLEND, MODEL_MONTE_CARLO,
+    MODEL_MONTE_CARLO_T,
 })
 
 # The subset dropped from the skill-weight ARITHMETIC altogether. ``naive``
@@ -195,8 +219,12 @@ NON_BLEND_MODEL_NAMES = frozenset({
 # result unchanged. (The never-run BERT-LLA ablation names that used to sit
 # here and in NON_BLEND_MODEL_NAMES were removed with BERT-LLA itself in
 # forecasting rebuild F4 part 1; the ledger never held a row for them.)
+# ``monte_carlo`` (the mean, measurement-only since the 2026-12 forecast
+# review) is excluded too, so its rows never scale the skill weights of the
+# models that are blended; ``monte_carlo_median`` took its place in the
+# arithmetic.
 _SKILL_ARITHMETIC_EXCLUDED = frozenset({
-    MODEL_BLEND, MODEL_GATED_BLEND, MODEL_MONTE_CARLO_MEDIAN,
+    MODEL_BLEND, MODEL_GATED_BLEND, MODEL_MONTE_CARLO, MODEL_MONTE_CARLO_T,
 })
 
 # --- Minimum scorable price (2026-11, forecast-ledger honesty) ---------------
@@ -251,9 +279,10 @@ _MIN_MSE = 0.0001
 
 # run_monte_carlo publishes the 5th/95th simulated-path percentiles as
 # MC_Lower/MC_Upper (forecasting_engine.py) -- a 90% prediction interval,
-# alpha = 1 - 0.90 = 0.10. Only monte_carlo rows ever populate
-# forecast_lower/forecast_upper today; every other model is a point
-# forecast with no published interval.
+# alpha = 1 - 0.90 = 0.10. Only monte_carlo rows (and, since 2026-12, the
+# measurement-only monte_carlo_t shadow's own 5th/95th band) populate
+# forecast_lower/forecast_upper; every other model is a point forecast with
+# no interval.
 MC_NOMINAL_COVERAGE = 0.90
 MC_INTERVAL_ALPHA = 1.0 - MC_NOMINAL_COVERAGE
 
@@ -362,6 +391,28 @@ def effective_lookback_days(window_days: int, horizon_days: int, min_obs: int) -
     return max(int(window_days), needed)
 
 
+def band_calibration_lookback_days(
+    window_days: int, horizon_days: int, min_rows: int, min_independent: int
+) -> int:
+    """Calendar-day lookback for the Monte Carlo band calibration of one
+    horizon: the configured ``window_days``, widened when it is too short to
+    ever hold ``min_rows`` matured rows or ``min_independent`` non-overlapping
+    outcomes (the same reasoning as :func:`effective_lookback_days`).
+
+    ``min_independent`` non-overlapping h-day outcomes span
+    ``min_independent * h`` trading days of forecasts and the newest needs
+    another ``h`` to mature: ``(min_independent + 1) * h`` sessions. A row
+    matures ``h`` sessions after it is made, so ``min_rows`` matured rows
+    need ``min_rows + h`` sessions. Sessions convert to calendar days at
+    365.25/252. ``window_days`` is a floor, never shortened.
+    """
+    h = max(1, int(horizon_days))
+    by_independent = int(math.ceil(
+        (max(0, int(min_independent)) + 1) * h * _CALENDAR_DAYS_PER_TRADING_DAY))
+    by_rows = int(math.ceil((max(0, int(min_rows)) + h) * _CALENDAR_DAYS_PER_TRADING_DAY))
+    return max(int(window_days), by_independent, by_rows)
+
+
 def compute_skill_weights_from_stats(
     model_stats: Dict[str, Tuple[int, float]],
     min_obs: int,
@@ -382,8 +433,9 @@ def compute_skill_weights_from_stats(
        from the returned dict (not weight 0.0) -- one cold model no longer
        drags N-1 warm models back to uniform.
 
-    Measurement-only names (forecasting rebuild F1/F3): ``blend`` and
-    ``gated_blend`` are dropped from ``model_stats`` entirely, and no
+    Measurement-only names (forecasting rebuild F1/F3, and the Monte Carlo
+    mean since the 2026-12 review): ``blend``, ``gated_blend`` and
+    ``monte_carlo`` are dropped from ``model_stats`` entirely, and no
     NON_BLEND_MODEL_NAMES entry (``naive`` included) can end the cold start
     on its own -- case 1 applies unless at least one blend-eligible model is
     mature. ``naive`` otherwise stays in the arithmetic exactly as before F1
@@ -465,6 +517,34 @@ def compute_coverage_and_interval_score(
     return covered / n, float(sum(scores) / n)
 
 
+def standardized_abs_band_error(row, z: float) -> Optional[float]:
+    """``|e|`` for one matured ``(actual_price, forecast_lower, forecast_upper,
+    band_scale)`` row, measured against the RAW model band (see
+    :func:`compute_band_scale`): ``|band_scale * z * (ln actual - c) / w|``
+    with ``c``/``w`` the log-space centre/half-width of the recorded band and
+    ``band_scale`` ``None`` -> 1.0. The row's raw band covers the outcome iff
+    ``|e| <= z``; a band widened by ``k`` around the same centre covers it iff
+    ``|e| <= k * z``. ``None`` for an unusable row (non-finite or
+    non-positive price/bound/scale, ``upper <= lower``, half-width < 1e-12).
+    Shared by :func:`compute_band_scale` and
+    ``forecasting/forecast_band_aci.py``. Never raises."""
+    try:
+        actual, lo, hi, scale = row
+        actual, lo, hi = float(actual), float(lo), float(hi)
+        k_row = 1.0 if scale is None else float(scale)
+    except (TypeError, ValueError):
+        return None
+    if not all(math.isfinite(v) and v > 0 for v in (actual, lo, hi, k_row)):
+        return None
+    if hi <= lo:
+        return None
+    w = (math.log(hi) - math.log(lo)) / 2.0
+    if w < 1e-12:
+        return None
+    c = (math.log(hi) + math.log(lo)) / 2.0
+    return abs(k_row * z * (math.log(actual) - c) / w)
+
+
 def compute_band_scale(
     rows: "Iterable[Tuple[float, float, float, Optional[float]]]",
     nominal_coverage: float = MC_NOMINAL_COVERAGE,
@@ -502,21 +582,9 @@ def compute_band_scale(
         return None, 0
     errs = []
     for row in rows or ():
-        try:
-            actual, lo, hi, scale = row
-            actual, lo, hi = float(actual), float(lo), float(hi)
-            k_row = 1.0 if scale is None else float(scale)
-        except (TypeError, ValueError):
-            continue
-        if not all(math.isfinite(v) and v > 0 for v in (actual, lo, hi, k_row)):
-            continue
-        if hi <= lo:
-            continue
-        w = (math.log(hi) - math.log(lo)) / 2.0
-        if w < 1e-12:
-            continue
-        c = (math.log(hi) + math.log(lo)) / 2.0
-        errs.append(abs(k_row * z * (math.log(actual) - c) / w))
+        e = standardized_abs_band_error(row, z)
+        if e is not None:
+            errs.append(e)
     if not errs:
         return None, 0
     errs.sort()
@@ -728,6 +796,7 @@ def compute_naive_gate(
     candidates: Iterable[str],
     min_improvement: float,
     min_obs: int,
+    equal_weight_shrink: float = 0.0,
 ) -> Dict[str, object]:
     """Pure function: the forecasting rebuild F3 naive gate for one
     (symbol, horizon).
@@ -756,6 +825,16 @@ def compute_naive_gate(
     (graduated degrade). When nothing is left, ``fallback_to_naive`` is True
     and ``weights`` is empty: the caller publishes naive (the price at
     forecast time), never a blend of models that failed the gate.
+
+    ``equal_weight_shrink`` (``lam``) shrinks those inverse-error weights
+    toward equal weights (the forecast combination puzzle: estimated
+    weights are noisy, equal weights are hard to beat). It is applied AFTER
+    the final admitted-and-produced set of ``k`` survivors is known:
+    ``w_i = lam / k + (1 - lam) * inv_i / sum(inv)``. Non-finite ``lam``
+    counts as 0.0 (checked before the clamp, because a NaN passes a
+    ``min``/``max`` clamp), and ``lam`` is clamped to [0, 1]. ``0.0`` (the
+    default here) is bit-identical to the unshrunk weights; ``k == 1`` is
+    unchanged for any ``lam``.
 
     Returns ``{"weights": {model: w}, "admitted": [...sorted],
     "rejected": {model: reason}, "fallback_to_naive": bool}``. ``admitted``
@@ -796,6 +875,16 @@ def compute_naive_gate(
 
     total = sum(inv.values())
     weights = {name: v / total for name, v in inv.items()} if total > 0 else {}
+    try:
+        lam = float(equal_weight_shrink)
+    except (TypeError, ValueError):
+        lam = 0.0
+    if not math.isfinite(lam):
+        lam = 0.0
+    lam = min(1.0, max(0.0, lam))
+    if lam > 0.0 and len(weights) > 1:
+        k = len(weights)
+        weights = {name: lam / k + (1.0 - lam) * w for name, w in weights.items()}
     return {
         "weights": weights,
         "admitted": sorted(weights),
@@ -3585,8 +3674,9 @@ class ForecastTracker:
         ``actual_price_raw``, else ``actual_price``: :func:`band_actual_sql`)
         falling within ``[forecast_lower, forecast_upper]`` against ``nominal_coverage``
         (0.90 for ``monte_carlo`` -- run_monte_carlo's own 5th/95th simulated
-        -path percentile contract). Only rows that carry BOTH bounds are
-        counted -- every model besides ``monte_carlo`` is a point forecast
+        -path percentile contract; the same 0.90 holds for the
+        ``monte_carlo_t`` shadow). Only rows that carry BOTH bounds are
+        counted -- every model besides ``monte_carlo`` / ``monte_carlo_t`` is a point forecast
         with no published interval and is silently excluded rather than
         treated as "0% covered" (that would conflate "no interval published"
         with "the interval missed").
@@ -3610,8 +3700,9 @@ class ForecastTracker:
             (CONSTRAINT #4: never fabricate a measurement from insufficient
             data).
         model_name : str
-            Which model's rows to score (default ``monte_carlo`` -- the only
-            model that publishes bounds today).
+            Which model's rows to score (default ``monte_carlo``, the
+            published band; ``monte_carlo_t`` scores the Student-t shadow's
+            band, the only other model that records bounds).
         nominal_coverage : float
             The interval's advertised coverage (default 0.90).
 
@@ -3762,7 +3853,15 @@ class ForecastTracker:
             if as_of_day is None:
                 return {s_: _fresh(s_, "no as_of day") for s_ in syms}
             all_h = sorted({h for hs in hz_by.values() for h in hs})
-            since_iso = (as_of_ts - pd.Timedelta(days=int(window_days))).isoformat()
+            # Each horizon has its own lookback (a long horizon needs a wider
+            # window to ever calibrate); one query from the widest, then a
+            # per-horizon filter on forecast_ts below.
+            since_by_h: Dict[int, str] = {
+                h: (as_of_ts - pd.Timedelta(days=band_calibration_lookback_days(
+                    window_days, h, min_rows, min_independent))).isoformat()
+                for h in all_h
+            }
+            since_iso = min(since_by_h.values()) if since_by_h else as_of_ts.isoformat()
             rows: list = []
             failed: set = set()
             queried = [s_ for s_ in syms if hz_by[s_]]
@@ -3783,7 +3882,7 @@ class ForecastTracker:
                         outcome = band_actual_sql(cols)
                         return conn.execute(
                             f"""SELECT symbol, horizon_days, forecast_day, {outcome},
-                                       forecast_lower, forecast_upper, {scale_col}
+                                       forecast_lower, forecast_upper, {scale_col}, forecast_ts
                                 FROM forecast_errors
                                 WHERE symbol         IN ({sph})
                                   AND model_name     = ?
@@ -3857,7 +3956,11 @@ class ForecastTracker:
                 for h in horizons:
                     matured = []
                     days = []
-                    for hz, day, actual, lo, hi, scale in rows_by_hz.get(h, ()):
+                    since_h = since_by_h.get(h)
+                    for hz, day, actual, lo, hi, scale, fts in rows_by_hz.get(h, ()):
+                        # Same string comparison the SQL used for the window.
+                        if since_h is not None and not (str(fts) >= since_h):
+                            continue
                         if _is_matured(day, h) is not True:
                             continue
                         matured.append((actual, lo, hi, scale))
@@ -4235,6 +4338,54 @@ class ForecastTracker:
             return result
         except Exception as exc:
             logger.warning("ForecastTracker.completed_rows_frame(h=%s) failed: %s", horizon_days, exc)
+            result["frame"] = None
+            result["reason"] = "error"
+            return result
+
+    def mc_band_rows_frame(self, horizon_days: int, window_days: int) -> Dict[str, object]:
+        """Read-only: the matured ``monte_carlo`` band rows of one horizon made
+        in the last ``window_days`` -- the rows :meth:`mc_band_calibration_many`
+        reads (bounds, an F1 ``forecast_day``, scorable, the PRICE outcome via
+        :func:`band_actual_sql`, the recorded ``band_scale``), for every symbol,
+        collapsed to the last row (highest id) per (symbol, forecast_day). For
+        the report-only ACI comparison (``forecasting/forecast_band_aci.py``).
+
+        Returns ``{"frame": DataFrame | None, "raw_rows": int, "reason":
+        str | None}`` with frame columns ``symbol, forecast_day, actual,
+        lower, upper, band_scale``. Never raises (CONSTRAINT #6)."""
+        result: Dict[str, object] = {"frame": None, "raw_rows": 0, "reason": None}
+        try:
+            since_iso = (datetime.now(timezone.utc) - timedelta(days=int(window_days))).isoformat()
+            with self._lock:
+                conn = self._get_conn()
+                cols = ledger_columns(conn)
+                scale_col = "band_scale" if "band_scale" in cols else "NULL"
+                outcome = band_actual_sql(cols)
+                rows = conn.execute(
+                    f"""SELECT id, symbol, forecast_day, {outcome},
+                               forecast_lower, forecast_upper, {scale_col}
+                        FROM forecast_errors
+                        WHERE model_name     = ?
+                          AND horizon_days   = ?
+                          AND actual_price   IS NOT NULL
+                          AND forecast_lower IS NOT NULL
+                          AND forecast_upper IS NOT NULL
+                          AND forecast_day   IS NOT NULL
+                          AND forecast_ts    >= ?{scorable_rows_sql(cols)}
+                        ORDER BY id""",  # nosec B608 -- fixed SQL text and "?" only
+                    [MODEL_MONTE_CARLO, int(horizon_days), since_iso],
+                ).fetchall()
+            result["raw_rows"] = len(rows)
+            if not rows:
+                result["reason"] = "no matured monte_carlo band rows in window"
+                return result
+            df = pd.DataFrame(rows, columns=["id", "symbol", "forecast_day", "actual",
+                                             "lower", "upper", "band_scale"])
+            df = df.drop_duplicates(["symbol", "forecast_day"], keep="last").drop(columns="id")
+            result["frame"] = df.reset_index(drop=True)
+            return result
+        except Exception as exc:
+            logger.warning("ForecastTracker.mc_band_rows_frame(h=%s) failed: %s", horizon_days, exc)
             result["frame"] = None
             result["reason"] = "error"
             return result

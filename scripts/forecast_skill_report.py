@@ -39,7 +39,8 @@ the raw ``n`` and sign test overstate the evidence. Per model it shows raw
 ``n`` beside distinct origin dates and independent windows (~dates / h);
 the win share (wins / (wins + losses), ties shown separately) and sign test
 on pairs THINNED to origins >= h business days apart per symbol; an
-overlap-robust HAR t-test over the per-date mean log-error difference
+overlap-robust HAR t-test (a DM-type test, EWC fixed-b: the Diebold-Mariano
+idea with a fixed-b equal-weighted-cosine variance and a t reference) over the per-date mean log-error difference
 model - naive (EWC long-run variance, t with B = dates // 2h dof; n/a below
 max(10, 4h) dates) and a sign test on non-overlapping dates (the
 conservative headline); the error ratio (model median / naive median
@@ -59,14 +60,24 @@ recorded in shadow) vs ``naive``, scored on the same matured days, plus how
 often the gate fell back to naive and which models it admitted. This is the
 review to run before turning ``FORECAST_NAIVE_GATE_ENABLED`` on.
 
+``--aci`` (2026-12, report-only) prints, per horizon, the realized coverage
+of the Monte Carlo 90% band three ways on the same matured rows: the raw
+model band, the band as published (the split-conformal ``band_scale`` it was
+recorded with) and the band Adaptive Conformal Inference (Gibbs & Candes
+2021) would have produced with delayed feedback, pooled across symbols
+(``forecasting/forecast_band_aci.py``). It changes no forecast, band or
+ledger row. ``--aci-gamma`` / ``--aci-alpha`` set the step size and target
+miscoverage (defaults 0.005 / 0.10).
+
 Usage::
 
     python scripts/forecast_skill_report.py                      # all horizons
     python scripts/forecast_skill_report.py --horizon 10 --window-days 365
     python scripts/forecast_skill_report.py --json
-    python scripts/forecast_skill_report.py --models arima,monte_carlo,monte_carlo_median,blend
+    python scripts/forecast_skill_report.py --models arima,monte_carlo,monte_carlo_median,monte_carlo_t,blend
     python scripts/forecast_skill_report.py --gate               # F3 side-by-side
     python scripts/forecast_skill_report.py --horizon 10 --non-overlapping
+    python scripts/forecast_skill_report.py --aci --window-days 365   # band coverage: raw / published / ACI
 """
 from __future__ import annotations
 
@@ -261,12 +272,12 @@ def _honest_lines(res: Dict[str, Any], show_thinned_table: bool = False) -> List
     lines.append(
         f"  HONEST N on {which}, h={h} (daily origins overlap; symbols share a day; "
         f"n/a below {honest.get('min_dates')} dates / {honest.get('min_thinned_pairs')} thinned pairs; "
-        f"HAR test n/a below {honest.get('hac_min_dates')} dates):"
+        f"HAR = DM-type test (EWC fixed-b), n/a below {honest.get('hac_min_dates')} dates):"
     )
     lines.append(
         "  indep ~ dates / h; thin = per-symbol origins >= h business days apart (thin win = wins / "
-        "(wins + losses), ties = model error == naive error, excluded); HAR t / HAR p = overlap-robust "
-        "test over ALL dates of the per-date mean |lnE model| - |lnE naive| (EWC variance, t_B; t > 0: "
+        "(wins + losses), ties = model error == naive error, excluded); HAR t / HAR p = DM-type test (EWC fixed-b), overlap-robust "
+        "over ALL dates of the per-date mean |lnE model| - |lnE naive| (EWC variance, t_B; t > 0: "
         "model worse); nonov p = sign test on non-overlapping dates; err ratio = model / naive median "
         "|lnE| (< 1 beats naive; rows sorted by it, n/a last)"
     )
@@ -330,6 +341,90 @@ def _honest_lines(res: Dict[str, Any], show_thinned_table: bool = False) -> List
         else:
             lines.append("  (no thinned matched pairs)")
     return lines
+
+
+def build_aci_report(
+    horizons: Sequence[int],
+    window_days: Optional[int] = None,
+    db_path: Optional[str] = None,
+    gamma: Optional[float] = None,
+    alpha: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Report-only ACI band comparison: one
+    ``forecast_band_aci.aci_band_report`` per horizon over the matured
+    ``monte_carlo`` rows ``ForecastTracker.mc_band_rows_frame`` reads (all
+    symbols, last ``window_days``). Read-only; a horizon whose read fails
+    carries ``reason`` and ``None`` coverages. Never raises."""
+    from forecasting.forecast_band_aci import (
+        ACI_DEFAULT_ALPHA,
+        ACI_DEFAULT_GAMMA,
+        aci_band_report,
+    )
+    from forecasting.forecast_tracker import (
+        MC_BAND_CALIBRATION_MIN_INDEPENDENT,
+        MC_BAND_CALIBRATION_MIN_ROWS,
+        MC_BAND_CALIBRATION_WINDOW_DAYS,
+        ForecastTracker,
+        band_calibration_lookback_days,
+    )
+    from settings import settings
+
+    window = int(window_days) if window_days is not None else int(settings.FORECAST_SKILL_WINDOW_DAYS)
+    g = float(gamma) if gamma is not None else ACI_DEFAULT_GAMMA
+    a = float(alpha) if alpha is not None else ACI_DEFAULT_ALPHA
+    tracker = ForecastTracker(db_path=db_path, readonly=True)
+    out: List[Dict[str, Any]] = []
+    for h in horizons:
+        # Same per-horizon pool the published calibration uses (a long
+        # horizon needs a wider window to ever hold enough matured rows);
+        # the read reaches back at least that far so the pool can fill.
+        pool = band_calibration_lookback_days(
+            MC_BAND_CALIBRATION_WINDOW_DAYS, int(h),
+            MC_BAND_CALIBRATION_MIN_ROWS, MC_BAND_CALIBRATION_MIN_INDEPENDENT)
+        read = tracker.mc_band_rows_frame(int(h), max(window, pool))
+        frame = read.get("frame")
+        if frame is None:
+            res = aci_band_report([], int(h), alpha=a, gamma=g, window_days=pool)
+            res["reason"] = read.get("reason") or res.get("reason")
+        else:
+            res = aci_band_report(frame, int(h), alpha=a, gamma=g, window_days=pool)
+        res["rows_read"] = int(read.get("raw_rows") or 0)
+        res["pool_window_days"] = int(pool)
+        out.append(res)
+    return {
+        "window_days": window,
+        "pool_window_days": MC_BAND_CALIBRATION_WINDOW_DAYS,  # floor; per-horizon value on each row
+        "gamma": g,
+        "target_alpha": a,
+        "db_path": tracker._db_path,  # noqa: SLF001 -- report which ledger was read
+        "horizons": out,
+    }
+
+
+def render_aci_text(report: Dict[str, Any]) -> str:
+    target = 1.0 - float(report["target_alpha"])
+    lines: List[str] = [
+        f"Monte Carlo band coverage: raw vs published (split-conformal) vs ACI  "
+        f"window={report['window_days']}d  target={target * 100:.0f}%  "
+        f"gamma={report['gamma']:g}  ACI pool>={report['pool_window_days']}d per horizon  (report-only)",
+        f"ledger: {report['db_path']}",
+        f"  {'h':>4}{'n':>8}{'n_eff':>7}{'raw':>9}{'published':>11}{'ACI':>9}"
+        f"{'alpha_T':>9}{'ACI k':>8}{'pub k':>8}",
+    ]
+    for res in report["horizons"]:
+        h = res["horizon_days"]
+        if res.get("reason"):
+            lines.append(f"  {h:>4}  n/a -- {res['reason']} (rows read: {res.get('rows_read', 0)})")
+            continue
+        lines.append(
+            f"  {h:>4}{res['n']:>8}{res['n_eff']:>7}{_pct(res['coverage_raw'], 9)}"
+            f"{_pct(res['coverage_published'], 11)}{_pct(res['coverage_aci'], 9)}"
+            f"{_num(res['final_alpha'], '>9.3f')}{_num(res['mean_aci_scale'], '>8.2f')}"
+            f"{_num(res['mean_published_scale'], '>8.2f')}"
+        )
+    lines.append("  coverage on the same rows (those with an ACI band); k = mean widening factor;")
+    lines.append("  alpha_T = ACI miscoverage level on the last day. Nothing here changes a band.")
+    return "\n".join(lines)
 
 
 def _json_safe(obj: Any) -> Any:
@@ -414,6 +509,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         help="Skip the honest-N block (thinned pairs, by-date tests, direction baseline).")
     parser.add_argument("--non-overlapping", action="store_true",
                         help="Also print the model table on matched pairs thinned to origins >= h days apart.")
+    parser.add_argument("--aci", action="store_true",
+                        help="Report-only: Monte Carlo band coverage raw vs published vs Adaptive Conformal Inference.")
+    parser.add_argument("--aci-gamma", type=float, default=None, help="ACI step size (default 0.005).")
+    parser.add_argument("--aci-alpha", type=float, default=None, help="ACI target miscoverage (default 0.10).")
     args = parser.parse_args(argv)
     models = [m.strip() for m in args.models.split(",") if m.strip()] if args.models else None
 
@@ -425,6 +524,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             db_path=args.db,
         )
         print(json.dumps(report, indent=2, default=str) if args.json else render_gate_text(report))
+        return 0
+
+    if args.aci:
+        report = build_aci_report(
+            args.horizon or DEFAULT_HORIZONS,
+            window_days=args.window_days,
+            db_path=args.db,
+            gamma=args.aci_gamma,
+            alpha=args.aci_alpha,
+        )
+        print(json.dumps(_json_safe(report), indent=2, default=str) if args.json else render_aci_text(report))
         return 0
 
     report = build_report(
