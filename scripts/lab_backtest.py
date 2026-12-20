@@ -2190,7 +2190,7 @@ def issuance_coverage_lines(report: Dict[str, Any]) -> List[str]:
     """L11's net-issuance coverage by year and by sector, the usable years and
     the STOP verdict. No returns."""
     heads = {"measured": "measured", "ranked": "ranked", "with_sector": "sector", "error": "error",
-             "no_facts": "no facts", "multi_class": "multi-cls", "no_shares": "no shares",
+             "fetch_failed": "fetch fail", "no_facts": "no facts", "multi_class": "multi-cls", "no_shares": "no shares",
              "stale_shares": "stale sh", "no_prior_shares": "no prior", "no_split_data": "no split",
              "outlier": "outlier"}
     cols = ("measured", "ranked", "with_sector") + tuple(c for c in lab_issuance.STATUSES if c != "ok")
@@ -2213,6 +2213,9 @@ def issuance_coverage_lines(report: Dict[str, Any]) -> List[str]:
     lines.append(f"STOP rule (fewer than {stop['thresholds']['min_usable_years']} usable years, or fewer than "
                  f"{stop['thresholds']['min_ranked_median']} ranked in the median quarter): "
                  + ("STOP (" + "; ".join(stop["reasons"]) + ")" if stop["stop"] else "not triggered"))
+    if stop.get("provisional"):
+        lines.append(f"PROVISIONAL: {stop['fetch_failed_member_quarters']} member-quarters had a failed EDGAR "
+                     "fetch (counted as unmeasured); re-run the pass with none before reading the verdict")
     lines.append(f"Names dropped as outliers at some signal: {len(report['outlier_names'])}; "
                  f"multi-class filers left unmeasured: {len(report['multi_class_names'])}")
     s = report["sectors"]

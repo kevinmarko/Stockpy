@@ -239,7 +239,7 @@ def test_a_second_pass_the_same_night_fetches_nothing_more(lab, tmp_path):
 def test_the_pass_reports_how_many_names_were_fetched(lab, tmp_path):
     b = make_builder(lab, tmp_path, "report", Vendor(vendor_rows(1)), NIGHT)
     ev = [e for e in b.run() if e.kind == "estimates_snapshot"]
-    assert ev and f"fetched for {len(NAMES)} of {len(NAMES)} names" in ev[0].detail and "reused" in ev[0].detail
+    assert ev and f"requested for {len(NAMES)} of {len(NAMES)} names" in ev[0].detail and "reused" in ev[0].detail
 
 
 # ---------------------------------------------------------------------------

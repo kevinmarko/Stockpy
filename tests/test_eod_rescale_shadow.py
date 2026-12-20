@@ -215,3 +215,83 @@ def test_report_cli_is_read_only(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(ebs, "get_store", lambda: store2)
     assert ebs.main(["rescale-shadow-report"]) == 0
     assert "dividend-rescale shadow: 1 refetch events" in capsys.readouterr().out
+
+
+# ---------------------------------------------------------------------------
+# batch review 30: br004 empty refetch, br005 allowance, br006 every_bar share,
+# br007 report path with URI characters
+# ---------------------------------------------------------------------------
+
+def _ctx(allowance=1, used=0):
+    return ebs._JobContext(job=None, name="job", now_et=et(2026, 12, 1, 20), end="2026-12-01",
+                           refetch_allowance=allowance, refetch_used=used)
+
+
+def test_an_empty_refetch_that_kept_the_stored_rows_writes_no_shadow_row(tmp_path, monkeypatch):
+    monkeypatch.setattr(ebs, "RESCALE_SHADOW_ENABLED", True)
+    vendor = install_fake_vendor(monkeypatch)
+    store = ebs.EodBarStore(db_path=tmp_path / "bars.db")
+    full = make_bars(START, "2026-11-30", seed=11)
+    vendor.set(DIV, "AAA", full)
+    vendor.set(RAW, "AAA", full)
+    store.ensure(object(), ["AAA"], [RAW, DIV], START, "2026-11-30")
+    conn = store._connect()
+    try:
+        old = store._stored(conn, DIV, "AAA")
+        raw = store._stored(conn, RAW, "AAA")
+        fetched = old.iloc[-6:]
+        preds = sh.predict(old, raw, fetched)
+        cov = ebs.Coverage(variant=DIV, symbol="AAA")
+        store._rescale_shadow_record(conn, _ctx(), cov, "every_bar", (old, raw, preds), fetched)
+        has = conn.execute("SELECT count(*) FROM sqlite_master WHERE name='eod_rescale_shadow'").fetchone()[0]
+        n = conn.execute("SELECT count(*) FROM eod_rescale_shadow").fetchone()[0] if has else 0
+    finally:
+        conn.close()
+    assert n == 0
+
+
+def test_the_shadow_predicts_nothing_when_the_refetch_allowance_is_spent():
+    class NoReads:
+        def __getattr__(self, name):
+            raise AssertionError("the shadow read the database although no refetch can run")
+
+    cov = ebs.Coverage(variant=DIV, symbol="AAA")
+    store = ebs.EodBarStore.__new__(ebs.EodBarStore)  # no database: the guard must return first
+    out = store._rescale_shadow_predict(NoReads(), _ctx(allowance=1, used=1), cov, pd.DataFrame())
+    assert out is None
+
+
+def test_report_gives_every_bar_exact_share_over_every_bar_rows_only():
+    conn = sqlite3.connect(":memory:")
+    ok = sh.ShadowResult("E1", "measured", n_bars=10, n_exact_close=10, n_exact_ohlc=10, max_abs_cents=0.0,
+                         r_estimate=0.99, overlap_exact=True)
+    bad = sh.ShadowResult("E1", "measured", n_bars=10, n_exact_close=5, n_exact_ohlc=5, max_abs_cents=3.0,
+                          r_estimate=0.98, first_diff_date="2024-01-02", overlap_exact=False)
+    sh.write_rows(conn, "2026-12-18T07:40:00Z", "j", DIV, "AAA", "every_bar", [ok])
+    sh.write_rows(conn, "2026-12-18T07:41:00Z", "j", DIV, "BBB", "every_bar", [bad])
+    sh.write_rows(conn, "2026-12-18T07:42:00Z", "j", DIV, "CCC", "scattered", [ok])
+    sh.write_rows(conn, "2026-12-18T07:43:00Z", "j", DIV, "DDD", "scattered", [ok])
+    rep = sh.report(conn)
+    e1 = rep["by_estimator"]["E1"]
+    assert e1["every_bar_exact_share"] == pytest.approx(0.5)       # 1 of 2 every_bar rows
+    assert e1["exact_share_of_events"] == pytest.approx(3 / 4)     # the all-pattern share is unchanged
+    assert "every_bar (dividend rescale) exact 50.0%" in sh.report_text(rep)
+
+
+def test_every_bar_exact_share_is_none_without_every_bar_rows():
+    conn = sqlite3.connect(":memory:")
+    ok = sh.ShadowResult("E1", "measured", n_bars=10, n_exact_close=10, n_exact_ohlc=10, max_abs_cents=0.0,
+                         r_estimate=0.99, overlap_exact=True)
+    sh.write_rows(conn, "2026-12-18T07:42:00Z", "j", DIV, "CCC", "scattered", [ok])
+    rep = sh.report(conn)
+    assert rep["by_estimator"]["E1"]["every_bar_exact_share"] is None
+    assert "every_bar (dividend rescale) exact n/a" in sh.report_text(rep)
+
+
+def test_report_cli_opens_a_database_whose_path_has_uri_characters(tmp_path, monkeypatch, capsys):
+    weird = tmp_path / "a#b?c%d"
+    _rescale_run(weird, monkeypatch, True)
+    store = ebs.EodBarStore(db_path=weird / "bars_True.db")
+    monkeypatch.setattr(ebs, "get_store", lambda: store)
+    assert ebs.main(["rescale-shadow-report"]) == 0
+    assert "dividend-rescale shadow: 1 refetch events" in capsys.readouterr().out

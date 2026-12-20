@@ -750,3 +750,104 @@ def test_lab_status_started_compares_the_et_date(monkeypatch, now, started):
     the UTC date said "started" from 19:00 ET the evening before."""
     monkeypatch.setattr(settings, "PAPER_LAB_START_DATE", "2026-12-01")
     assert paper_lab_ledger.lab_status(now)["started"] is started
+
+
+# ---------------------------------------------------------------------------
+# batch review 30: partial-session label (br001), no 0.0 equity without an
+# account row (br002), live marks priced at cost are said so (br003)
+# ---------------------------------------------------------------------------
+
+def _mark_row(sid, day, nav):
+    return {"sleeve_id": sid, "session_date": day, "nav": nav, "market_value": 100.0,
+            "cash": nav - 100.0, "realized_pnl": 0.0, "income_pnl": 0.0, "n_positions": 1, "source": "test"}
+
+
+class TestBatchReview30LabEquity:
+    SIDS = ["lab/l1_momentum/managed", "lab/l1_momentum/control", "lab/l2_value/managed"]
+
+    def test_latest_marks_total_reports_the_previous_session(self, lab_store):
+        from execution import lab_sleeve_store
+
+        rows = [_mark_row(s, "2026-12-01", 1000.0) for s in self.SIDS]
+        rows += [_mark_row(s, "2026-12-02", 1000.0) for s in self.SIDS[:2]]
+        assert lab_sleeve_store.insert_marks(rows) == 5
+        m = lab_sleeve_store.latest_marks_total()
+        assert m["as_of"] == "2026-12-02" and m["n_sleeves"] == 2
+        assert m["prev_as_of"] == "2026-12-01" and m["n_sleeves_prev"] == 3
+
+    def test_single_session_has_no_previous_count(self, lab_store):
+        from execution import lab_sleeve_store
+
+        assert lab_sleeve_store.insert_marks([_mark_row(self.SIDS[0], "2026-12-02", 1000.0)]) == 1
+        m = lab_sleeve_store.latest_marks_total()
+        assert m["n_sleeves_prev"] is None and m["prev_as_of"] is None
+
+    def test_fewer_sleeves_than_the_session_before_is_labelled_partial(self, lab_store):
+        from execution import lab_sleeve_store
+        from scripts import paper_lab_ledger as cli
+
+        rows = [_mark_row(s, "2026-12-01", 1000.0) for s in self.SIDS]
+        rows += [_mark_row(s, "2026-12-02", 1000.0) for s in self.SIDS[:2]]
+        lab_sleeve_store.insert_marks(rows)
+        out = cli._stored_equity()
+        assert "PARTIAL" in out["equity_label"] and "2 sleeves marked, 3 on 2026-12-01" in out["equity_label"]
+        assert out["marks"]["partial"] is True and out["marks"]["n_sleeves_marked_prev_session"] == 3
+
+    def test_equal_sleeve_counts_are_not_partial(self, lab_store):
+        from execution import lab_sleeve_store
+        from scripts import paper_lab_ledger as cli
+
+        rows = [_mark_row(s, d, 1000.0) for s in self.SIDS[:2] for d in ("2026-12-01", "2026-12-02")]
+        lab_sleeve_store.insert_marks(rows)
+        out = cli._stored_equity()
+        assert out["equity_label"] == "as of 2026-12-02" and out["marks"]["partial"] is False
+
+    def test_live_equity_without_an_account_row_is_unmarked_and_never_asks_the_store(self):
+        from scripts import paper_lab_ledger as cli
+
+        class Boom:
+            def get_account(self):
+                raise AssertionError("get_account must not be called without an account row")
+
+        out = cli._live_equity(Boom(), None)
+        assert out["equity"] is None and out["equity_label"] == "unmarked"
+
+    def test_status_live_marks_on_a_ledger_without_the_account_table(self, lab_store, monkeypatch):
+        from scripts import paper_lab_ledger as cli
+
+        calls = []
+        monkeypatch.setattr(paper_lab_ledger, "stored_snapshot", lambda store: {"cash": None, "positions": None})
+        monkeypatch.setattr(PaperAccountStore, "get_account", lambda self: calls.append(1))
+        out = cli._status(live_marks=True)
+        assert out["equity"] is None and out["equity_label"] == "unmarked" and calls == []
+
+    @staticmethod
+    def _store_with_account(**kw):
+        from execution.broker_base import AccountSnapshot
+
+        class FakeStore:
+            def get_account(self):
+                return AccountSnapshot(equity=5000.0, cash=1000.0, buying_power=1000.0, **kw)
+
+        return FakeStore()
+
+    def test_estimated_marks_name_the_unpriced_value(self):
+        from scripts import paper_lab_ledger as cli
+
+        out = cli._live_equity(self._store_with_account(mark_is_estimated=True, unpriced_value=123.0,
+                                                        unpriced_symbols=("AAPL",)), 1000.0)
+        assert "partly estimated at cost" in out["equity_label"] and "$123.00" in out["equity_label"]
+        assert out["marks"]["unpriced_value"] == 123.0 and out["marks"]["unpriced_symbols"] == ["AAPL"]
+        assert out["equity"] == 5000.0
+
+    def test_estimated_marks_with_unmeasured_value_say_so(self):
+        from scripts import paper_lab_ledger as cli
+
+        out = cli._live_equity(self._store_with_account(mark_is_estimated=True), 1000.0)
+        assert "partly estimated at cost" in out["equity_label"] and "value not measured" in out["equity_label"]
+
+    def test_fully_priced_marks_keep_the_plain_label(self):
+        from scripts import paper_lab_ledger as cli
+
+        out = cli._live_equity(self._store_with_account(), 1000.0)
+        assert out["equity_label"] == "live quotes (--live-marks)"

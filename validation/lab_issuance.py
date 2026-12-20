@@ -74,6 +74,7 @@ SHARE_CONCEPTS: Tuple[Tuple[str, str], ...] = lab_value.SHARE_CONCEPTS
 #: One status per name per signal day, tested in this order. ``ok`` is measured.
 STATUSES: Tuple[str, ...] = (
     "error",
+    "fetch_failed",
     "no_facts",
     "multi_class",
     "no_shares",
@@ -166,6 +167,11 @@ def issuance_asof(facts: Optional[Mapping[str, Any]], splits: Optional[pd.Series
         out["status"] = status
         return out
 
+    if facts is None:
+        # The EDGAR fetch failed (retried next run): unknown, not "EDGAR has
+        # nothing". Kept apart so a transient SEC outage cannot pass for thin
+        # coverage in the STOP rule (batch review 30 br010).
+        return done("fetch_failed")
     if not facts or not (facts.get("facts") if isinstance(facts, Mapping) else None):
         return done("no_facts")
     new = lab_value.share_count(facts, day.date())
@@ -372,7 +378,12 @@ def stop_verdict(coverage: Sequence[Mapping[str, Any]], params: L11Params = L11P
     elif median_ranked < params.min_ranked_median:
         reasons.append(f"{median_ranked:g} names ranked in the median usable quarter, "
                        f"fewer than {params.min_ranked_median}")
-    return {"stop": bool(reasons), "usable_years": years, "n_usable_years": len(years),
+    # A fetch failure lowers ``measured`` for a reason that says nothing about
+    # the signal: the verdict is then provisional until a run with none
+    # (batch review 30 br010). The thresholds and the rule are unchanged.
+    failed = int(sum(int(r.get("fetch_failed", 0) or 0) for r in coverage))
+    return {"stop": bool(reasons), "provisional": failed > 0, "fetch_failed_member_quarters": failed,
+            "usable_years": years, "n_usable_years": len(years),
             "median_ranked_in_usable_quarters": median_ranked,
             "thresholds": {"usable_share": params.usable_share, "min_usable_years": params.min_usable_years,
                            "min_ranked_median": params.min_ranked_median},

@@ -95,7 +95,7 @@ def test_stale_and_missing_shares_and_missing_facts():
     assert (pd.Timestamp("2021-03-20") - pd.Timestamp("2020-02-14")).days == 400
     assert _iss(_pair(), day=pd.Timestamp("2021-03-20"))["status"] == "ok"
     assert _iss(_pair(), day=pd.Timestamp("2021-03-21"))["status"] == "stale_shares"
-    assert _iss(None)["status"] == "no_facts" and _iss({})["status"] == "no_facts"
+    assert _iss(None)["status"] == "fetch_failed" and _iss({})["status"] == "no_facts"  # br010
     assert _iss({"facts": {"us-gaap": {"Assets": {}}}})["status"] == "no_shares"  # facts, but no share count
     zero = _facts(dei=[_pt("2019-02-01", 1e6, "2019-02-14"), _pt("2020-02-01", 0.0, "2020-02-14")])
     assert _iss(zero)["status"] in ("no_shares", "no_prior_shares")  # a reported 0 is missing, never zero shares
@@ -226,7 +226,7 @@ def test_every_status_column_adds_up_to_the_members():
         assert sum(r[s] for s in li.STATUSES) == r["members"] == 12
         assert r["measured"] == r["ok"]
     first = rows[1]  # 2020-06-30
-    assert first["no_facts"] == 1 and first["outlier"] == 1 and first["no_prior_shares"] == 1
+    assert first["fetch_failed"] == 1 and first["no_facts"] == 0 and first["outlier"] == 1 and first["no_prior_shares"] == 1
     assert first["measured"] == 9 and first["ranked"] == 9 and first["outlier_names"] == ["N01"]
     assert first["issuance_median"] == pytest.approx(math.log(1.05))
 
@@ -358,3 +358,34 @@ def test_the_perturbation_test_catches_a_leaky_reader():
     assert li.issuance_asof(perturbed, _splits(), day)["issuance"] == clean["issuance"]
     # The same mutation moves a reader that looks past the signal day, so the check above can fail.
     assert _leaky_issuance(perturbed, _splits(), day)["issuance"] != _leaky_issuance(facts, _splits(), day)["issuance"]
+
+
+# --- batch review 30 br010: a failed EDGAR fetch is its own status -----------
+
+def test_a_failed_fetch_is_not_no_facts_and_sits_right_after_error():
+    assert _iss(None)["status"] == "fetch_failed"
+    assert _iss({})["status"] == "no_facts"
+    assert li.STATUSES[:3] == ("error", "fetch_failed", "no_facts")
+
+
+def test_a_stop_verdict_with_failed_fetches_is_provisional():
+    rows = _years(8)
+    rows[0]["fetch_failed"] = 3
+    rows[5]["fetch_failed"] = 2
+    v = li.stop_verdict(rows)
+    assert v["provisional"] is True and v["fetch_failed_member_quarters"] == 5
+    assert v["stop"] is False  # the rule and its thresholds are unchanged
+
+
+def test_a_stop_verdict_without_failed_fetches_is_not_provisional():
+    v = li.stop_verdict(_years(8))
+    assert v["provisional"] is False and v["fetch_failed_member_quarters"] == 0
+
+
+def test_coverage_rows_count_failed_fetches_and_still_add_up():
+    facts = {f"N{i:02d}": _name_facts() for i in range(12)}
+    facts["N00"] = None
+    facts["N01"] = None
+    for r in _cov(facts):
+        assert r["fetch_failed"] == 2 and r["no_facts"] == 0
+        assert sum(r[s] for s in li.STATUSES) == r["members"] == 12

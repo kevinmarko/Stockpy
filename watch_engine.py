@@ -818,7 +818,31 @@ def dispatch_watch_alerts(
     from alerting import notify  # noqa: PLC0415
 
     for alert in alerts:
-        _send_one_alert(alert, _fetch_alert_commentary(alert), dashboard_url, notify)
+        if not _send_one_alert(alert, _fetch_alert_commentary(alert), dashboard_url, notify):
+            _keep_failed_sync_push(alert, dashboard_url)
+
+
+def _keep_failed_sync_push(alert: WatchAlert, dashboard_url: Optional[str]) -> None:
+    """A push the synchronous path failed (a topic configured, ntfy down) goes
+    to the outbox and the dispatcher's kept set, exactly like a failed
+    background push: the next cycle retries it as ``[Delayed]`` and a daemon
+    restart replays it, within ``WATCH_ALERT_OUTBOX_MAX_AGE_HOURS`` (batch review
+    30 br008; the operator's br004 decision of 2026-12-18: a late alert beats a
+    lost one, since the watch state is saved and the edge will not fire again).
+    Without a topic a push can never succeed, so nothing is kept. Never raises."""
+    try:
+        if not (getattr(settings, "ALERT_NTFY_TOPIC", "") or "").strip():
+            return
+        entries = _outbox_entries_for([alert], dashboard_url)
+        if not _outbox_add(entries):
+            logger.warning("Watch alert for %s (%s) failed and could not be kept: it is lost",
+                           alert.symbol, alert.rule_type)
+            return
+        _get_dispatcher().keep_failed(entries[0]["id"], alert, dashboard_url)
+        logger.warning("Watch alert push failed for %s (%s); kept in the outbox and retried, marked Delayed, "
+                       "at the next cycle (or replayed at the next daemon start)", alert.symbol, alert.rule_type)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Watch alert for %s not kept after a failed push: %s", alert.symbol, exc)
 
 
 # ---------------------------------------------------------------------------
@@ -1233,6 +1257,13 @@ class _AlertDispatcher:
                 "at the next cycle (or replayed at the next daemon start)",
                 kept_n,
             )
+
+    def keep_failed(self, entry_id: str, alert: WatchAlert, dashboard_url: Optional[str]) -> None:
+        """Track a failed push that is already in the outbox (the synchronous
+        path's, br008) so ``request_retry`` retries it with the rest."""
+        with self._kept_lock:
+            self._kept[entry_id] = {"alert": alert, "url": dashboard_url,
+                                    "queued_at": datetime.now(timezone.utc)}
 
     def request_retry(self) -> None:
         """Queue one retry of this process's failed pushes. Non-blocking; a

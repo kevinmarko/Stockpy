@@ -50,20 +50,44 @@ def _stored_equity() -> dict:
         return {"equity": None, "equity_label": "unmarked",
                 "marks": {"state": "unmarked", "reason": "no stored lab_sleeve_marks yet"}}
     label = f"as of {marks['as_of']}"
+    n_prev = marks.get("n_sleeves_prev")
+    partial = n_prev is not None and marks["n_sleeves"] < n_prev
+    if partial:
+        # Fewer sleeves than the session before: a smaller total, not a loss
+        # (batch review 30 br001).
+        label += f" (PARTIAL: {marks['n_sleeves']} sleeves marked, {n_prev} on {marks['prev_as_of']})"
     return {"equity": marks["nav_total"], "equity_label": label,
             "marks": {"state": "stored", "as_of": marks["as_of"], "n_sleeves_marked": marks["n_sleeves"],
+                      "n_sleeves_marked_prev_session": n_prev, "partial": partial,
                       "basis": "sum of the marked sleeves' NAV (each sleeve's arm cash plus its P&L) at that "
                                "session's close, from lab_sleeve_marks; not ledger cash + positions. "
                                "A sleeve with no mark that session is left out, not counted as 0. "
                                "Pooled over treatments and controls: no per-sleeve value."}}
 
 
-def _live_equity(store) -> dict:
-    """Current equity at live quotes: a provider pull. Never raises."""
+def _live_equity(store, cash: Optional[float] = None) -> dict:
+    """Current equity at live quotes: a provider pull. Never raises.
+
+    ``cash`` is the stored snapshot's cash: None means the ledger has no
+    account row, and then the equity is unknown too (``get_account`` would
+    answer 0.0 for a missing table; batch review 30 br002). Positions valued at
+    cost because no quote came back are said so in the label, with their value
+    (br003)."""
+    if cash is None:
+        return {"equity": None, "equity_label": "unmarked",
+                "marks": {"state": "unmarked", "reason": "lab ledger has no account row"}}
     try:
         acc = store.get_account()
-        return {"equity": acc.equity, "equity_label": "live quotes (--live-marks)",
-                "marks": {"state": "live", "mark_is_estimated": bool(getattr(acc, "mark_is_estimated", False))}}
+        estimated = bool(getattr(acc, "mark_is_estimated", False))
+        unpriced = getattr(acc, "unpriced_value", None)
+        label = "live quotes (--live-marks)"
+        if estimated:
+            label += (", partly estimated at cost: "
+                      + ("value not measured" if unpriced is None else f"${float(unpriced):,.2f}")
+                      + " unpriced")
+        return {"equity": acc.equity, "equity_label": label,
+                "marks": {"state": "live", "mark_is_estimated": estimated, "unpriced_value": unpriced,
+                          "unpriced_symbols": list(getattr(acc, "unpriced_symbols", ()) or ())}}
     except Exception as exc:  # noqa: BLE001 -- the status JSON must still print
         logging.getLogger(__name__).warning("live marks failed: %s: %s", type(exc).__name__, exc)
         return {"equity": None, "equity_label": "unmarked",
@@ -81,7 +105,7 @@ def _status(live_marks: bool = False) -> dict:
         try:
             snap = _lab.stored_snapshot(store)
             out.update({"cash": snap["cash"], "positions": snap["positions"]})
-            out.update(_live_equity(store) if live_marks else _stored_equity())
+            out.update(_live_equity(store, snap["cash"]) if live_marks else _stored_equity())
         finally:
             store.release()
     out["cash_changes"] = _lab.cash_changes()
