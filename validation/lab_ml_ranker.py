@@ -370,7 +370,11 @@ def market_value_asof(facts: Mapping[str, Any], raw_close: Optional[pd.Series], 
         out["status"] = status
         return out
 
-    shares = lab_value.share_count(facts, day.date())
+    # L8's code path, as registered (study file, amendment item 1): the share
+    # count, its dates and its class count from one filing, and the split
+    # factor from the count's cover date (L8's dated notes of 2026-12-20; batch
+    # review 30 br016, br019 and the br015 analogue).
+    shares = lab_value.share_count_one_filing(facts, day.date())
     out["has_dei"] = bool(shares["has_dei"])
     if shares["classes"] > 1:
         return done("multi_class")
@@ -379,14 +383,14 @@ def market_value_asof(facts: Mapping[str, Any], raw_close: Optional[pd.Series], 
     out["shares"], out["shares_filed"] = shares["value"], shares["filed"]
     if not shares["filed"] or (day - pd.Timestamp(shares["filed"])).days > int(max_age_days):
         return done("stale_shares")
-    filed = pd.Timestamp(shares["filed"])
-    if splits is None or len(splits) == 0 or filed < pd.Timestamp(splits.index[0]):
+    units = pd.Timestamp(shares["cover"]) if shares.get("cover") else pd.Timestamp(shares["filed"])
+    if splits is None or len(splits) == 0 or units < pd.Timestamp(splits.index[0]):
         return done("no_split_data")
-    c_filed = lab_value._value_at(splits, filed, exact=False)
+    c_units = lab_value._value_at(splits, units, exact=False)
     c_day = lab_value._value_at(splits.loc[:day], day, exact=False)
-    if c_filed is None or c_day is None:
+    if c_units is None or c_day is None:
         return done("no_split_data")
-    factor = c_filed / c_day
+    factor = c_units / c_day
     out["split_factor"] = factor
     price = lab_value._value_at(raw_close.loc[:day] if raw_close is not None else None, day, exact=True)
     if price is None:
@@ -415,7 +419,7 @@ def book_to_market_asof(facts: Optional[Mapping[str, Any]], raw_close: Optional[
         return done("no_facts")
     from validation import lab_value
 
-    shares = lab_value.share_count(facts, day.date())
+    shares = lab_value.share_count_one_filing(facts, day.date())
     if shares["classes"] > 1:
         return done("multi_class")
     eq, ns = book_equity_asof(facts, day)
