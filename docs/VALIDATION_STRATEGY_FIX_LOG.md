@@ -4457,3 +4457,36 @@ made the union-dated frame NaN for SPY, and the rolling-window adapters truncate
 the session filter in `data/eod_bar_store.py`:
 [`docs/known_issues/fmp_eod_phantom_weekend_bars_2026_12.md`](known_issues/fmp_eod_phantom_weekend_bars_2026_12.md).
 The affected verdicts are not re-run yet and need a re-run to confirm them.
+
+## 2026-12-18 — Re-run of the seven strategies whose window ended 2026-12-04: windows now end 2026-12-18; verdicts unchanged (5 PASS, 2 FAIL)
+
+**Run:** `python -m scripts.refresh_validations --strategies aroon_trend,coppock_momentum,garch_vol_target,macd_trend,relative_strength_xsec,rsi14_extremes,rsi2_mean_reversion --workers 2 --json`, on the operator's Mac at main `6f6b10f7`, 2026-12-18 21:36-21:38 ET (FMP bulk hours, no `--force`). Exit 1 only because two strategies fail the gate (no admission refusal, no crash).
+
+**The 2026-12-04 window end (the 2026-12-12 entry's open question) is explained and fixed.** The FMP bar
+store held phantom weekend bars (Sunday 2026-12-06 for nine symbols, Saturday 2025-11-08 for BEP).
+`refresh_validations` builds `closes_df` as a union-date frame, so SPY was NaN on the Sunday, and the
+rolling-window adapters (SMA-200, RSI, GARCH, Aroon, Coppock, cross-sectional) went NaN from there and
+dropped the last sessions. #1709 (the bar store never serves a weekend or NYSE-holiday bar, on ingest and
+on every read; `docs/known_issues/fmp_eod_phantom_weekend_bars_2026_12.md`) removed it. Every one of the seven
+equity curves now ends 2026-12-18 (checked on the curve's last point, not the requested end date), with
+`bars_served_through` 2026-12-18.
+
+| Strategy | Sharpe | PBO | DSR | MaxDD | Deployable | Change vs last recorded |
+|---|---|---|---|---|---|---|
+| `aroon_trend` | 0.648 | 1-trial | 0.998 | 11.9% | ✅ True | unchanged |
+| `coppock_momentum` | 0.593 | 0.178 | 0.989 | 15.7% | ✅ True | unchanged |
+| `garch_vol_target` | 0.737 | 0.289 | 0.999 | 13.2% | ✅ True | unchanged |
+| `macd_trend` | 0.526 | 0.044 | **0.932** | 15.2% | ❌ False | still DSR FAIL (12-12: 0.551 / 0.947 on the short window) |
+| `relative_strength_xsec` | 0.908 | 1-trial | 1.000 | 15.8% | ✅ True | unchanged; coverage 504/504 |
+| `rsi14_extremes` | **0.436** | 0.000 | **0.937** | 12.5% | ❌ False | still FAIL (Sharpe and DSR) |
+| `rsi2_mean_reversion` | 0.575 | 1-trial | 0.995 | 8.2% | ✅ True | unchanged |
+
+"1-trial" PBO: a single fixed setting, so there is nothing to overfit across; it passes the PBO gate by
+convention and is unmeasured, not 0.
+
+**`macd_trend`.** Its DSR has read 0.9558 (08-18), 0.9519 (09-26), 0.9493 (11-15), 0.953 (11-21), 0.947
+(12-12, short window) and now 0.932 on the full window: a borderline strategy drifting below the bar, not a
+data artifact. No threshold, filter or parameter was changed.
+
+`coppock_momentum` has no `docs/signals/` page; this entry is its
+record. The other six pages carry a "2026-12-18 re-run" subsection in their Backtest Validation section.

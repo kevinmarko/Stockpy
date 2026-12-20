@@ -236,6 +236,20 @@ the same conclusion. See
 | **Max Drawdown** | 13.64% |
 | **Deployable** | ✅ True |
 
+### 2026-12-18 re-run (window now ends 2026-12-18)
+
+Run: `python -m scripts.refresh_validations --strategies aroon_trend,coppock_momentum,garch_vol_target,macd_trend,relative_strength_xsec,rsi14_extremes,rsi2_mean_reversion --workers 2 --json`, on the operator's Mac at main `6f6b10f7`, 2026-12-18 21:36-21:38 ET (FMP bulk hours, no `--force`). The 2026-12-12 run ended this strategy's window at 2026-12-04 because the FMP bar store served a phantom Sunday bar (2026-12-06), which left SPY blank on that date; #1709 (bar store never serves weekend/holiday bars) fixed it, and the equity curve now ends 2026-12-18.
+
+| Metric | Value | Gate |
+|---|---|---|
+| Sharpe | 0.737 | > 0.50 ✅ |
+| PBO | 0.289 | < 0.50 ✅ |
+| DSR | 0.999 | > 0.95 ✅ |
+| MaxDD | 13.2% | < 30% ✅ |
+| `deployable` | True | |
+
+Verdict unchanged (deployable). Source: `reports/garch_vol_target_validation_summary.json` (equity curve last point 2026-12-18) and `docs/VALIDATION_STRATEGY_FIX_LOG.md`, 2026-12-18 entry.
+
 ## Module paper sleeve (`module/edge_garch`)
 
 The module is mostly a risk penalty: it is positive only for an edge ratio >= 1.2 without extreme GARCH volatility (live 2026-11-30: 0 positive, 83 zero, 44 negative of 127). Its sleeve is not forced to trade: it buys only such positive names. Since 2026-11-30 its skip reason says so (`EdgeGarchSignal.sleeve_note`, appended to "no positive score this session (N scored: z zero, n negative)").

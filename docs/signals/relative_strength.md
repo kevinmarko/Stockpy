@@ -182,6 +182,20 @@ was removed in 2026-08 and the FMP fallback needs an unconfigured API key in thi
 environment). See `docs/VALIDATION_STRATEGY_FIX_LOG.md`'s 2026-08-21 entry for the full
 before/after table across all 7 affected strategies and the complete scope statement.
 
+### 2026-12-18 re-run (window now ends 2026-12-18)
+
+Run: `python -m scripts.refresh_validations --strategies aroon_trend,coppock_momentum,garch_vol_target,macd_trend,relative_strength_xsec,rsi14_extremes,rsi2_mean_reversion --workers 2 --json`, on the operator's Mac at main `6f6b10f7`, 2026-12-18 21:36-21:38 ET (FMP bulk hours, no `--force`). The 2026-12-12 run ended this strategy's window at 2026-12-04 because the FMP bar store served a phantom Sunday bar (2026-12-06), which left SPY blank on that date; #1709 (bar store never serves weekend/holiday bars) fixed it, and the equity curve now ends 2026-12-18.
+
+| Metric | Value | Gate |
+|---|---|---|
+| Sharpe | 0.908 | > 0.50 ✅ |
+| PBO | 1-trial (single fixed setting: passes the PBO gate by convention, unmeasured) | < 0.50 ✅ |
+| DSR | 1.000 | > 0.95 ✅ |
+| MaxDD | 15.8% | < 30% ✅ |
+| `deployable` | True | |
+
+Verdict unchanged (deployable); universe coverage 504/504. Source: `reports/relative_strength_xsec_validation_summary.json` (equity curve last point 2026-12-18) and `docs/VALIDATION_STRATEGY_FIX_LOG.md`, 2026-12-18 entry.
+
 ## Module paper sleeve (`module/relative_strength`)
 
 **2026-11-30: the sleeve now trades.** The module scores per stock +1 or -1 (live 2026-11-30: 76 positive, 49 negative of 125). Before this date `execution/module_sleeves.py::select_top_k` treated more than K tied positives as "no cross-sectional dispersion" and skipped the module, although its positives are a real selection against its negatives. Now only a module that scores every symbol the same is market-level; the K names are drawn from the tied top score, names the sleeve already holds first, then a per-session hash (the tie is disclosed in the selection's `note`). Paper only; the score itself is unchanged. See `.claude/module_sleeve_coverage_walkthrough.md`.
