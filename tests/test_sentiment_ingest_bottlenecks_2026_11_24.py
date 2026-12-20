@@ -88,6 +88,10 @@ def limiter_settings(monkeypatch):
     monkeypatch.setattr(settings, "GDELT_COOLDOWN_SECONDS", 300.0)
     monkeypatch.setattr(settings, "GDELT_COOLDOWN_CLEAR_SUCCESSES", 2)
     monkeypatch.setattr(settings, "GDELT_REQUEST_TIMEOUT_SECONDS", 5.0)
+    # A short connect timeout: these tests exercise the throttle/retry deadline
+    # logic with deadlines of a few seconds, which the 20 s production connect
+    # timeout would (correctly) refuse to start a request inside.
+    monkeypatch.setattr("data.sentiment_sources._GDELT_CONNECT_TIMEOUT_SECONDS", 1.0)
     return settings
 
 
@@ -657,6 +661,8 @@ class TestGDELTDeadline:
 class TestGDELTTimeout:
     def test_requests_use_connect_and_read_timeout(self, clock, limiter_settings, monkeypatch):
         monkeypatch.setattr(settings, "GDELT_REQUEST_TIMEOUT_SECONDS", 7.5)
+        # The production connect timeout (the fixture shortens it for the deadline tests).
+        monkeypatch.setattr(ss, "_GDELT_CONNECT_TIMEOUT_SECONDS", 20.0)
         with patch("data.sentiment_sources.requests.get", return_value=_resp(200)) as get:
             GDELTSource()._fetch_window(
                 "AAPL",

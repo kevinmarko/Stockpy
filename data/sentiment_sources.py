@@ -820,6 +820,70 @@ def _gdelt_request_timeout() -> Tuple[float, float]:
     return (_GDELT_CONNECT_TIMEOUT_SECONDS, read)
 
 
+# Connection reuse (2026-12-20). A bare ``requests.get`` opens a new TCP + TLS
+# connection per call, and GDELT's TLS handshake takes 10-12 s, so a symbol's
+# ~13 window requests spent minutes on handshakes. One ``requests.Session`` PER
+# THREAD (a Session is not guaranteed thread-safe) keeps the connection alive
+# between calls, the same pattern as ``data/fmp_client.py::_http_get``. Requests
+# still pass the shared ``_gdelt_throttle`` limiter first.
+_gdelt_http_local = threading.local()
+
+# ``requests.get`` as captured at import. Many tests patch
+# ``sentiment_sources.requests.get``; while it is not this original function the
+# helper calls ``requests.get`` exactly as before, so those patches see every
+# request and the session path is taken only for real traffic.
+_ORIGINAL_REQUESTS_GET = requests.get
+
+
+def _gdelt_http_get(params: Dict[str, Any], timeout: Any) -> Any:
+    """GET the GDELT DOC API over this thread's keep-alive Session."""
+    if requests.get is not _ORIGINAL_REQUESTS_GET:
+        return requests.get(_GDELT_API_URL, params=params, timeout=timeout)
+    session = getattr(_gdelt_http_local, "session", None)
+    reused = session is not None
+    if session is None:
+        session = _gdelt_http_local.session = requests.Session()
+    try:
+        return session.get(_GDELT_API_URL, params=params, timeout=timeout)
+    except (requests.exceptions.ConnectTimeout, requests.exceptions.ReadTimeout):
+        raise
+    except requests.exceptions.ConnectionError:
+        # A pooled connection GDELT closed while idle fails on first reuse:
+        # drop the session and replay ONCE on a fresh connection. A failure on
+        # a brand-new session is a real connection problem and propagates.
+        _gdelt_http_local.session = None
+        try:
+            session.close()
+        except Exception:  # noqa: BLE001
+            pass
+        if not reused:
+            raise
+        session = _gdelt_http_local.session = requests.Session()
+        return session.get(_GDELT_API_URL, params=params, timeout=timeout)
+
+
+def _gdelt_timeout_within_deadline(timeout: Any, deadline: Optional[float]) -> Any:
+    """``timeout`` with each part clamped to the time left before ``deadline``
+    (monotonic; ``None`` = unbounded, returned unchanged). Raises
+    ``GDELTDeadlineReached`` when less than the connect timeout is left: a
+    request that cannot even finish its handshake in time is not started."""
+    if deadline is None:
+        return timeout
+    remaining = deadline - time.monotonic()
+    if isinstance(timeout, tuple) and len(timeout) == 2:
+        connect, read = float(timeout[0]), float(timeout[1])
+    else:
+        connect = read = float(timeout)
+    if not math.isfinite(remaining) or remaining < connect:
+        raise GDELTDeadlineReached(
+            f"GDELT request not started: {max(0.0, remaining):.1f}s left before the "
+            f"deadline, under the {connect:.0f}s connect timeout"
+        )
+    # connect + read never exceeds what is left (a zero read timeout is
+    # rejected by urllib3, hence the 1 ms floor).
+    return (connect, max(0.001, min(read, remaining - connect)))
+
+
 class GDELTUnavailable(Exception):
     """Raised internally when a GDELT request was skipped because the
     cooldown is open, or exhausted its retries against a 429/5xx.
@@ -1359,8 +1423,10 @@ def _gdelt_get_admitted(
     last_exc: Optional[Exception] = None
     for attempt in range(max(0, max_retries) + 1):
         _gdelt_throttle(min_interval, deadline, skip_if_tripped=not probe)
+        # The deadline also bounds the request itself, not only the waits.
+        req_timeout = _gdelt_timeout_within_deadline(timeout, deadline)
         try:
-            resp = requests.get(_GDELT_API_URL, params=params, timeout=timeout)
+            resp = _gdelt_http_get(params, req_timeout)
         except Exception:
             # A transport error (read timeout / DNS / connection reset) is NOT
             # retried here -- an immediate retry of a timeout just times out
