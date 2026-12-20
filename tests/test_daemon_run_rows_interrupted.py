@@ -237,9 +237,10 @@ class TestOwnerPid:
     def _set_owner(self, db_url, run_id, pid, started_at=None):
         import json
         import sqlite3
+        from contextlib import closing
 
         path = db_url.replace("sqlite:///", "")
-        with sqlite3.connect(path) as conn:
+        with closing(sqlite3.connect(path)) as conn, conn:
             conn.execute(
                 "UPDATE pipeline_runs SET progress_json = ? WHERE run_id = ?",
                 (json.dumps({"_owner_pid": pid}), run_id),

@@ -10,13 +10,14 @@ ratio (1.5). ``HistoricalStore._ensure_tables`` now runs
 import json
 import math
 import sqlite3
+from contextlib import closing
 
 import data.historical_store as _hs
 from data.historical_store import HistoricalStore, _EDGAR_DE_RATIO_MIGRATION
 
 
 def _rows(db):
-    with sqlite3.connect(db) as conn:
+    with closing(sqlite3.connect(db)) as conn, conn:
         return {
             (sym, as_of, src): (de, raw)
             for sym, as_of, src, de, raw in conn.execute(
@@ -26,7 +27,7 @@ def _rows(db):
 
 
 def _marker_count(db):
-    with sqlite3.connect(db) as conn:
+    with closing(sqlite3.connect(db)) as conn, conn:
         return conn.execute(
             "SELECT COUNT(*) FROM data_migrations WHERE name = ?", (_EDGAR_DE_RATIO_MIGRATION,)
         ).fetchone()[0]
@@ -55,7 +56,7 @@ def _legacy_db(tmp_path):
     )
     # The fresh DB above already recorded the migration (0 rows); drop the
     # marker so the next construction sees a pre-migration DB.
-    with sqlite3.connect(db) as conn:
+    with closing(sqlite3.connect(db)) as conn, conn:
         conn.execute("DELETE FROM data_migrations")
     # The schema step runs once per process per DB file; the next
     # construction stands for the next process start, so forget this one.

@@ -11,6 +11,7 @@ series and complete caches keep the normal refresh window.
 from __future__ import annotations
 
 import sqlite3
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from unittest.mock import MagicMock
 
@@ -29,7 +30,7 @@ def _engine(macro_df: pd.DataFrame) -> MagicMock:
 
 def _age_fetch(db: str, hours: float) -> None:
     ts = (datetime.now(timezone.utc) - timedelta(hours=hours)).isoformat()
-    with sqlite3.connect(db) as conn:
+    with closing(sqlite3.connect(db)) as conn, conn:
         conn.execute("UPDATE macro_history SET fetched_at=?", (ts,))
         conn.commit()
 

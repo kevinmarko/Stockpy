@@ -41,6 +41,7 @@ from __future__ import annotations
 import logging
 import math
 import sqlite3
+from contextlib import closing
 from datetime import datetime, timezone
 from unittest.mock import MagicMock
 
@@ -582,7 +583,7 @@ class TestReadErrorsFailClosed:
 
     def test_db_without_the_macro_table_is_no_cache(self, tmp_path, monkeypatch, caplog):
         db_path = tmp_path / "other.db"
-        with sqlite3.connect(db_path) as conn:
+        with closing(sqlite3.connect(db_path)) as conn, conn:
             conn.execute("CREATE TABLE something_else (x INTEGER)")
         _point_database_url_at(monkeypatch, str(db_path))
 

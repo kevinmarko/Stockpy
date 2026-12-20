@@ -8,6 +8,7 @@ table held ~45 copies of each document
 from __future__ import annotations
 
 import sqlite3
+from contextlib import closing
 from datetime import datetime, timezone
 
 from data.historical_store import HistoricalStore
@@ -24,7 +25,7 @@ def _doc(text="headline", as_of=datetime(2026, 7, 21, 14, 0, tzinfo=timezone.utc
 
 
 def _count(db):
-    with sqlite3.connect(db) as c:
+    with closing(sqlite3.connect(db)) as c, c:
         return c.execute("SELECT COUNT(*) FROM sentiment_ingestion_audit").fetchone()[0]
 
 
@@ -41,7 +42,7 @@ class TestSaveIsIdempotentAcrossCycles:
         store = HistoricalStore(db_path=db)
         store.save_sentiment_documents([_doc("a", raw_sentiment_score=0.1)])
         store.save_sentiment_documents([_doc("a", raw_sentiment_score=0.9)])
-        with sqlite3.connect(db) as c:
+        with closing(sqlite3.connect(db)) as c, c:
             assert c.execute("SELECT raw_sentiment_score FROM sentiment_ingestion_audit").fetchall() == [(0.1,)]
 
     def test_symbol_case_is_one_document(self, tmp_path):
@@ -80,7 +81,7 @@ class TestSaveIsIdempotentAcrossCycles:
 
 def _legacy_db_with_duplicates(path):
     """A pre-fix table: no doc_key column, three copies of one document."""
-    with sqlite3.connect(path) as c:
+    with closing(sqlite3.connect(path)) as c, c:
         c.execute("""
             CREATE TABLE sentiment_ingestion_audit (
                 ingest_id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -106,7 +107,7 @@ class TestLegacyMigrationAndCleanup:
         db = str(tmp_path / "legacy.db")
         _legacy_db_with_duplicates(db)
         store = HistoricalStore(db_path=db)
-        with sqlite3.connect(db) as c:
+        with closing(sqlite3.connect(db)) as c, c:
             cols = {r[1] for r in c.execute("PRAGMA table_info(sentiment_ingestion_audit)")}
             idx = {r[1] for r in c.execute("PRAGMA index_list(sentiment_ingestion_audit)")}
         assert "doc_key" in cols
@@ -128,7 +129,7 @@ class TestLegacyMigrationAndCleanup:
         _legacy_db_with_duplicates(db)
         store = HistoricalStore(db_path=db)
         assert dedupe.main(["--db", db, "--apply"]) == 0
-        with sqlite3.connect(db) as c:
+        with closing(sqlite3.connect(db)) as c, c:
             rows = c.execute(
                 "SELECT ingest_id, text_content, doc_key FROM sentiment_ingestion_audit ORDER BY ingest_id"
             ).fetchall()
@@ -144,12 +145,12 @@ class TestLegacyMigrationAndCleanup:
         store = HistoricalStore(db_path=db)
         # A post-deploy keyed copy of "a" (ingest_id 5) plus a RAG reference to
         # row 2: the keyed row is kept, row 2 is spared, rows 1 and 3 go.
-        with sqlite3.connect(db) as c:
+        with closing(sqlite3.connect(db)) as c, c:
             c.execute("DELETE FROM sentiment_ingestion_audit WHERE ingest_id = 4")
         store.save_sentiment_documents([_doc("a")])  # keyed copy, ingest_id 5
-        with sqlite3.connect(db) as c:
+        with closing(sqlite3.connect(db)) as c, c:
             c.execute("INSERT INTO rag_indexed_docs (ingest_id, doc_hash, faiss_row, indexed_at) VALUES (2, 'h', 0, '2026-07-22')")
         assert dedupe.main(["--db", db, "--apply"]) == 0
-        with sqlite3.connect(db) as c:
+        with closing(sqlite3.connect(db)) as c, c:
             ids = [r[0] for r in c.execute("SELECT ingest_id FROM sentiment_ingestion_audit ORDER BY ingest_id")]
         assert ids == [2, 5]

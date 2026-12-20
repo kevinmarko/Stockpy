@@ -1056,6 +1056,7 @@ class TestF1BlendRecordingNeverLeaksIntoBlend:
 
     def test_blend_row_equals_published_forecast_and_never_enters_the_blend(self, tmp_path, monkeypatch):
         import sqlite3
+        from contextlib import closing
 
         from forecasting.forecast_tracker import ForecastTracker
 
@@ -1086,7 +1087,7 @@ class TestF1BlendRecordingNeverLeaksIntoBlend:
             # stays in it, as before F1 -- harmless, see above).
             assert "blend" not in weight_keys
 
-        with sqlite3.connect(db) as conn:
+        with closing(sqlite3.connect(db)) as conn, conn:
             rows = dict(conn.execute(
                 "SELECT horizon_days, forecast_price FROM forecast_errors "
                 "WHERE model_name = 'blend' AND actual_price IS NULL"

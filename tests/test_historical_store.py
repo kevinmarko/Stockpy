@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import math
 import sqlite3
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from unittest.mock import MagicMock, patch
 
@@ -130,7 +131,7 @@ class TestTableCreation:
     def test_table_created_on_init(self, tmp_path):
         db = str(tmp_path / "test.db")
         HistoricalStore(db_path=db)
-        with sqlite3.connect(db) as conn:
+        with closing(sqlite3.connect(db)) as conn, conn:
             tables = {r[0] for r in conn.execute(
                 "SELECT name FROM sqlite_master WHERE type='table'"
             ).fetchall()}
@@ -189,7 +190,7 @@ class TestSchemaVersion:
         db = str(tmp_path / "test.db")
         # Seed a pre-existing DB stamped at an older version.
         HistoricalStore(db_path=db)
-        with sqlite3.connect(db) as conn:
+        with closing(sqlite3.connect(db)) as conn, conn:
             conn.execute("UPDATE schema_version SET version = 0 WHERE id = 1")
             conn.commit()
 
@@ -204,7 +205,7 @@ class TestSchemaVersion:
 
         db = str(tmp_path / "test.db")
         HistoricalStore(db_path=db)
-        with sqlite3.connect(db) as conn:
+        with closing(sqlite3.connect(db)) as conn, conn:
             conn.execute("UPDATE schema_version SET version = 999 WHERE id = 1")
             conn.commit()
 
@@ -223,7 +224,7 @@ class TestSchemaVersion:
 
         db = str(tmp_path / "test.db")
         HistoricalStore(db_path=db)
-        with sqlite3.connect(db) as conn:
+        with closing(sqlite3.connect(db)) as conn, conn:
             conn.execute("UPDATE schema_version SET version = 998 WHERE id = 1")
             conn.commit()
 
@@ -257,7 +258,7 @@ class TestSchemaVersion:
         degrades to None, never a fabricated version number."""
         db = str(tmp_path / "test.db")
         store = HistoricalStore(db_path=db)
-        with sqlite3.connect(db) as conn:
+        with closing(sqlite3.connect(db)) as conn, conn:
             conn.execute("DELETE FROM schema_version")
             conn.commit()
         assert store.get_schema_version() is None
@@ -309,7 +310,7 @@ class TestGetBars:
         assert lookback_passed == settings.BARS_BACKFILL_DAYS
         # DB was populated and result is non-empty.
         assert len(result) > 0
-        with sqlite3.connect(db) as conn:
+        with closing(sqlite3.connect(db)) as conn, conn:
             count = conn.execute(
                 "SELECT COUNT(*) FROM price_bars WHERE symbol='AAPL'"
             ).fetchone()[0]
@@ -390,7 +391,7 @@ class TestGetBars:
         store._upsert_bars("AAPL", df, source="yfinance")
         store._upsert_bars("AAPL", df, source="yfinance")  # second write
 
-        with sqlite3.connect(db) as conn:
+        with closing(sqlite3.connect(db)) as conn, conn:
             count = conn.execute(
                 "SELECT COUNT(*) FROM price_bars WHERE symbol='AAPL'"
             ).fetchone()[0]
@@ -644,7 +645,7 @@ class TestAccountSnapshotPersistence:
         HistoricalStore(db_path=db)
 
         forbidden = {"password", "mfa", "token", "secret", "credential"}
-        with sqlite3.connect(db) as conn:
+        with closing(sqlite3.connect(db)) as conn, conn:
             for table in ("account_snapshots", "account_positions"):
                 pragma = conn.execute(f"PRAGMA table_info({table})").fetchall()
                 col_names = {row[1].lower() for row in pragma}
@@ -1467,7 +1468,7 @@ class TestNewsSentimentHistory:
             {"AAPL": float("nan")}, datetime(2026, 7, 1, tzinfo=timezone.utc)
         )
 
-        with sqlite3.connect(db) as conn:
+        with closing(sqlite3.connect(db)) as conn, conn:
             raw = conn.execute(
                 "SELECT score FROM news_history WHERE symbol='AAPL'"
             ).fetchone()[0]
@@ -1934,14 +1935,14 @@ _FMP_INDEXES = (
 
 
 def _table_names(db: str) -> set:
-    with sqlite3.connect(db) as conn:
+    with closing(sqlite3.connect(db)) as conn, conn:
         return {r[0] for r in conn.execute(
             "SELECT name FROM sqlite_master WHERE type='table'"
         ).fetchall()}
 
 
 def _index_names(db: str) -> set:
-    with sqlite3.connect(db) as conn:
+    with closing(sqlite3.connect(db)) as conn, conn:
         return {r[0] for r in conn.execute(
             "SELECT name FROM sqlite_master WHERE type='index'"
         ).fetchall()}
@@ -1981,7 +1982,7 @@ class TestFMPTableCreation:
         store._upsert_bars("AAPL", _make_ohlcv(5), source="yfinance")
 
         # Simulate a legacy DB: drop the four new tables entirely.
-        with sqlite3.connect(db) as conn:
+        with closing(sqlite3.connect(db)) as conn, conn:
             for name in _FMP_TABLES:
                 conn.execute(f"DROP TABLE IF EXISTS {name}")
             conn.commit()
@@ -2053,7 +2054,7 @@ class TestAnalystHistory:
         store.upsert_analyst_snapshot("AAPL", "2026-07-30", target_consensus=250.0)
         store.upsert_analyst_snapshot("AAPL", "2026-07-30", target_consensus=255.0)
 
-        with sqlite3.connect(db) as conn:
+        with closing(sqlite3.connect(db)) as conn, conn:
             count = conn.execute("SELECT COUNT(*) FROM analyst_history").fetchone()[0]
         assert count == 1
         assert store.get_analyst_snapshot("AAPL")["target_consensus"] == pytest.approx(255.0)
@@ -2163,7 +2164,7 @@ class TestEarningsEvents:
             {"symbol": "AAPL", "event_date": "2026-08-01",
              "eps_estimated": 1.60, "eps_actual": 1.71, "last_updated": "2026-08-02"},
         ])
-        with sqlite3.connect(db) as conn:
+        with closing(sqlite3.connect(db)) as conn, conn:
             assert conn.execute("SELECT COUNT(*) FROM earnings_events").fetchone()[0] == 1
         assert store.get_earnings_events("AAPL")[0]["eps_actual"] == pytest.approx(1.71)
 
@@ -2225,7 +2226,7 @@ class TestInsiderStats:
             {"symbol": "AAPL", "year": 2026, "quarter": 1, "acquired_transactions": 15,
              "source": "fmp"},
         ])
-        with sqlite3.connect(db) as conn:
+        with closing(sqlite3.connect(db)) as conn, conn:
             assert conn.execute("SELECT COUNT(*) FROM insider_stats").fetchone()[0] == 1
         assert store.get_insider_stats("AAPL")[0]["acquired_transactions"] == 15
 
@@ -2399,7 +2400,7 @@ class TestEtfHoldingsTableRetired:
     def test_fresh_db_has_no_etf_holdings_table(self, tmp_path):
         db = tmp_path / "fresh.db"
         HistoricalStore(db_path=str(db))
-        with sqlite3.connect(db) as conn:
+        with closing(sqlite3.connect(db)) as conn, conn:
             names = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         assert "etf_holdings" not in names
         assert not hasattr(HistoricalStore, "get_etf_holdings")
@@ -2408,7 +2409,7 @@ class TestEtfHoldingsTableRetired:
 
     def test_existing_etf_holdings_table_and_rows_are_left_alone(self, tmp_path):
         db = tmp_path / "old.db"
-        with sqlite3.connect(db) as conn:
+        with closing(sqlite3.connect(db)) as conn, conn:
             conn.execute(
                 "CREATE TABLE etf_holdings (etf_symbol TEXT NOT NULL, holding_symbol TEXT NOT NULL, "
                 "as_of_date TEXT NOT NULL, weight REAL, shares_held REAL, source TEXT, "
@@ -2419,7 +2420,7 @@ class TestEtfHoldingsTableRetired:
                 "('SPY', 'AAPL', '2026-06-30', 0.07, 1.0, 'sec_nport', '2026-08-01')"
             )
         HistoricalStore(db_path=str(db))
-        with sqlite3.connect(db) as conn:
+        with closing(sqlite3.connect(db)) as conn, conn:
             rows = conn.execute("SELECT etf_symbol, holding_symbol, weight FROM etf_holdings").fetchall()
         assert rows == [("SPY", "AAPL", 0.07)]
 
@@ -2620,7 +2621,7 @@ def _pr1b_get(store, monkeypatch, fmp, yf, *, day="2026-11-19", hour=17, minute=
 
 
 def _pr1b_rows(db: str) -> pd.DataFrame:
-    with sqlite3.connect(db) as conn:
+    with closing(sqlite3.connect(db)) as conn, conn:
         return pd.read_sql_query(
             "SELECT date, close, source, fetched_at FROM price_bars WHERE symbol = ? ORDER BY date",
             conn, params=(_PR1B_SYM,),
@@ -2628,7 +2629,7 @@ def _pr1b_rows(db: str) -> pd.DataFrame:
 
 
 def _pr1b_scale_checks(db: str) -> int:
-    with sqlite3.connect(db) as conn:
+    with closing(sqlite3.connect(db)) as conn, conn:
         return conn.execute(
             "SELECT COUNT(*) FROM price_bars_scale_check WHERE symbol = ?", (_PR1B_SYM,)
         ).fetchone()[0]

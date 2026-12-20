@@ -18,6 +18,7 @@ the parameter; the readonly guard and the optional series still behave.
 from __future__ import annotations
 
 import sqlite3
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from typing import Dict, List, Optional
 
@@ -90,13 +91,13 @@ def _engine(monkeypatch, fred: _CountingFred) -> DataEngine:
 
 def _age_all_fetches(db: str, hours: float) -> None:
     ts = (datetime.now(timezone.utc) - timedelta(hours=hours)).isoformat()
-    with sqlite3.connect(db) as conn:
+    with closing(sqlite3.connect(db)) as conn, conn:
         conn.execute("UPDATE macro_history SET fetched_at=?", (ts,))
         conn.commit()
 
 
 def _stored(db: str, series_id: str) -> Dict[str, Optional[float]]:
-    with sqlite3.connect(db) as conn:
+    with closing(sqlite3.connect(db)) as conn, conn:
         rows = conn.execute(
             "SELECT date, value FROM macro_history WHERE series_id=?", (series_id,)
         ).fetchall()
@@ -219,7 +220,7 @@ class TestMerge:
 class TestFullPullFallbacks:
     def test_series_with_no_rows_forces_a_full_pull(self, monkeypatch, tmp_path):
         db, store, fred, de = _seed(monkeypatch, tmp_path)
-        with sqlite3.connect(db) as conn:
+        with closing(sqlite3.connect(db)) as conn, conn:
             conn.execute("DELETE FROM macro_history WHERE series_id='BAA10Y'")
             conn.commit()
         _age_all_fetches(db, 30.0)
@@ -230,11 +231,11 @@ class TestFullPullFallbacks:
     def test_oldest_row_past_the_full_refresh_window_forces_a_full_pull(self, monkeypatch, tmp_path):
         db, store, fred, de = _seed(monkeypatch, tmp_path)
         old = (datetime.now(timezone.utc) - timedelta(days=_MACRO_FULL_REFRESH_DAYS + 1)).isoformat()
-        with sqlite3.connect(db) as conn:
+        with closing(sqlite3.connect(db)) as conn, conn:
             conn.execute("UPDATE macro_history SET fetched_at=? WHERE series_id='UNRATE' AND date=(SELECT MIN(date) FROM macro_history WHERE series_id='UNRATE')", (old,))
             conn.commit()
         recent = (datetime.now(timezone.utc) - timedelta(hours=30)).isoformat()
-        with sqlite3.connect(db) as conn:
+        with closing(sqlite3.connect(db)) as conn, conn:
             conn.execute("UPDATE macro_history SET fetched_at=? WHERE fetched_at > ?", (recent, old))
             conn.commit()
         store.get_macro("VIXCLS", data_engine=de)

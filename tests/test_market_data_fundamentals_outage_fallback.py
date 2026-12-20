@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import math
 import sqlite3
+from contextlib import closing
 from unittest.mock import patch
 
 import pytest
@@ -159,7 +160,7 @@ class _ShellProvider:
 
 
 def _row_count(db: str, symbol: str) -> int:
-    with sqlite3.connect(db) as conn:
+    with closing(sqlite3.connect(db)) as conn, conn:
         return conn.execute(
             "SELECT COUNT(*) FROM fundamentals_history WHERE symbol = ?", (symbol,)
         ).fetchone()[0]

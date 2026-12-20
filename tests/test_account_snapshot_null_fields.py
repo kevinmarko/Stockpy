@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import logging
 import sqlite3
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Dict, List
@@ -66,7 +67,7 @@ def _store_with_raw_rows(tmp_path, *, bp, eq, div, positions):
     # account values / positions with raw SQL so NULLs reach the reader.
     snap_id = store.save_account_snapshot(_snapshot(_position("SEED")))
     assert snap_id > 0
-    with sqlite3.connect(db) as conn:
+    with closing(sqlite3.connect(db)) as conn, conn:
         conn.execute("DELETE FROM account_positions WHERE snapshot_id = ?", (snap_id,))
         conn.execute(
             "UPDATE account_snapshots SET buying_power = ?, total_equity = ?,"

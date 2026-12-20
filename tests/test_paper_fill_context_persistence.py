@@ -11,6 +11,7 @@ import asyncio
 import json
 import math
 import sqlite3
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
@@ -186,13 +187,13 @@ def test_migration_adds_every_missing_paper_orders_column(tmp_path):
     added after it gets each of them (they used to be one try block, so the
     first duplicate-column error skipped the rest)."""
     path = tmp_path / "paper.db"
-    with sqlite3.connect(path) as con:
+    with closing(sqlite3.connect(path)) as con, con:
         con.execute("CREATE TABLE paper_orders (client_order_id VARCHAR(100) PRIMARY KEY, "
                     "broker_order_id VARCHAR(100), symbol VARCHAR(64) NOT NULL, side VARCHAR(10) NOT NULL, "
                     "qty FLOAT NOT NULL, target_qty FLOAT, filled_qty FLOAT NOT NULL, filled_avg_price FLOAT, "
                     "status VARCHAR(20) NOT NULL, strategy_id VARCHAR(100), timestamp DATETIME NOT NULL)")
     st = PaperAccountStore(_db(tmp_path))
-    with sqlite3.connect(path) as con:
+    with closing(sqlite3.connect(path)) as con, con:
         cols = {r[1] for r in con.execute("PRAGMA table_info(paper_orders)")}
     assert {"pilot_id", "experiment_arm", "leg_group_id", "order_kind", "fill_context_json"} <= cols
     assert st.apply_fill("o1", "AAPL", "buy", 1.0, 100.0, strategy_id="s",
@@ -278,7 +279,7 @@ def test_read_only_store_lists_orders_on_a_ledger_without_the_column(tmp_path):
     migrated yet still lists orders (fill_context None) instead of failing on
     'no such column'."""
     path = tmp_path / "paper.db"
-    with sqlite3.connect(path) as con:
+    with closing(sqlite3.connect(path)) as con, con:
         con.execute("CREATE TABLE paper_orders (client_order_id VARCHAR(100) PRIMARY KEY, "
                     "broker_order_id VARCHAR(100), symbol VARCHAR(64) NOT NULL, side VARCHAR(10) NOT NULL, "
                     "qty FLOAT NOT NULL, target_qty FLOAT, filled_qty FLOAT NOT NULL, filled_avg_price FLOAT, "

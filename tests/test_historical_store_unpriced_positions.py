@@ -14,6 +14,7 @@ tests/test_historical_store.py.
 from __future__ import annotations
 
 import sqlite3
+from contextlib import closing
 from datetime import datetime, timezone
 
 import pytest
@@ -77,7 +78,7 @@ def test_legacy_zero_price_row_reads_back_unpriced(tmp_path):
     store = HistoricalStore(db_path=str(db))
     snap_id = store.save_account_snapshot(_snapshot(_priced()))
     assert snap_id > 0
-    with sqlite3.connect(db) as conn:
+    with closing(sqlite3.connect(db)) as conn, conn:
         conn.execute(
             "INSERT INTO account_positions (snapshot_id, symbol, qty, avg_cost, current_price,"
             " market_value, unrealized_pl, dividends_received, name)"

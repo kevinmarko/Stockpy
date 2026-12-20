@@ -21,6 +21,7 @@ from __future__ import annotations
 import math
 import random
 import sqlite3
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Dict, Tuple
@@ -48,7 +49,7 @@ def _tracker(tmp_path, name="t.db") -> ForecastTracker:
 
 
 def _rows(db: str, sql: str, params=()):
-    with sqlite3.connect(db) as conn:
+    with closing(sqlite3.connect(db)) as conn, conn:
         return conn.execute(sql, params).fetchall()
 
 
@@ -130,7 +131,7 @@ class TestRecordForecastsUpsert:
         t = _tracker(tmp_path)
         ts = datetime(2026, 9, 21, 14, 0, tzinfo=timezone.utc)
         t.record_forecasts("AAPL", 30, {MODEL_ARIMA: 100.0}, ts)
-        with sqlite3.connect(t._db_path) as conn:
+        with closing(sqlite3.connect(t._db_path)) as conn, conn:
             conn.execute("UPDATE forecast_errors SET actual_price = 110.0, squared_error = 100.0")
         t.record_forecasts("AAPL", 30, {MODEL_ARIMA: 555.0}, ts + timedelta(hours=1))
         rows = _rows(
@@ -144,7 +145,7 @@ class TestRecordForecastsUpsert:
     def test_legacy_null_day_rows_are_left_alone(self, tmp_path):
         t = _tracker(tmp_path)
         ts = datetime(2026, 9, 21, 14, 0, tzinfo=timezone.utc)
-        with sqlite3.connect(t._db_path) as conn:
+        with closing(sqlite3.connect(t._db_path)) as conn, conn:
             conn.execute(
                 "INSERT INTO forecast_errors (symbol, model_name, horizon_days, forecast_ts, "
                 "forecast_price, recorded_at) VALUES ('AAPL', 'arima', 30, ?, 42.0, ?)",
@@ -204,7 +205,7 @@ class TestMigrationOnPreF1Schema:
     def test_adds_column_and_index_and_keeps_rows(self, tmp_path):
         db = str(tmp_path / "pre_f1.db")
         ts = datetime(2026, 9, 21, 14, 0, tzinfo=timezone.utc)
-        with sqlite3.connect(db) as conn:
+        with closing(sqlite3.connect(db)) as conn, conn:
             conn.execute(self._PRE_F1_DDL)
             conn.execute(
                 "INSERT INTO forecast_errors (symbol, model_name, horizon_days, forecast_ts, "
@@ -298,7 +299,7 @@ class TestSkillWeightExclusion:
     def test_get_skill_weights_ignores_blend_rows(self, tmp_path):
         t = _tracker(tmp_path)
         now = datetime.now(timezone.utc)
-        with sqlite3.connect(t._db_path) as conn:
+        with closing(sqlite3.connect(t._db_path)) as conn, conn:
             # One row every 50 calendar days (>= 30 business days): 40
             # non-overlapping 30-day outcomes, so the warm path applies.
             for i in range(40):
@@ -408,7 +409,7 @@ class TestComputeSkillVsNaive:
 
 
 def _insert(db, symbol, model, h, ts, price, actual, day=None):
-    with sqlite3.connect(db) as conn:
+    with closing(sqlite3.connect(db)) as conn, conn:
         conn.execute(
             "INSERT INTO forecast_errors (symbol, model_name, horizon_days, forecast_ts, forecast_price, "
             "actual_price, squared_error, recorded_at, forecast_day) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",

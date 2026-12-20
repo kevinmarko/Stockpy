@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import logging
 import sqlite3
+from contextlib import closing
 import time
 from datetime import datetime, timedelta, timezone
 
@@ -219,7 +220,7 @@ class TestLiveTradeProposalsReadonly:
 
         db = tmp_path / "setup.db"
         database_setup.initialize_database(str(db))
-        with sqlite3.connect(db) as conn:
+        with closing(sqlite3.connect(db)) as conn, conn:
             names = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         assert "live_trade_proposals" in names
 
@@ -246,7 +247,7 @@ class TestLiveTradeProposalsReadonly:
         try:
             ro = ltp.LiveTradeProposalStore(f"sqlite:///{db}", readonly=True)
             assert ro.get_pending() == []
-            with sqlite3.connect(db) as conn:
+            with closing(sqlite3.connect(db)) as conn, conn:
                 names = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             assert "live_trade_proposals" in names
         finally:
@@ -281,7 +282,7 @@ class TestReadonlyFundamentalsWriteBack:
         assert out  # served from the live fetch
         assert provider.calls == 1
         assert not [r for r in caplog.records if "DB write failed" in r.getMessage()]
-        with sqlite3.connect(db) as conn:
+        with closing(sqlite3.connect(db)) as conn, conn:
             assert conn.execute("SELECT COUNT(*) FROM fundamentals_history").fetchone()[0] == 0
 
     def test_write_mode_still_caches(self, tmp_path):
@@ -290,5 +291,5 @@ class TestReadonlyFundamentalsWriteBack:
         db = str(tmp_path / "f.db")
         store = HistoricalStore(db_path=db)
         store.get_fundamentals_raw("ZZTA", provider=_FakeFundamentalsProvider())
-        with sqlite3.connect(db) as conn:
+        with closing(sqlite3.connect(db)) as conn, conn:
             assert conn.execute("SELECT COUNT(*) FROM fundamentals_history").fetchone()[0] == 1

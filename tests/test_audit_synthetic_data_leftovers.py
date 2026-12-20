@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import sqlite3
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -93,7 +94,7 @@ class TestForecastActuals:
         assert r["near_certain"]["forecast_ts_range"] is None
 
     def test_missing_table_is_unavailable_not_zero(self, tmp_path: Path) -> None:
-        with sqlite3.connect(tmp_path / "empty.db") as c:
+        with closing(sqlite3.connect(tmp_path / "empty.db")) as c, c:
             r = audit.scan_forecast_actuals(c)
         assert r == {"available": False, "reason": "no forecast_errors table"}
 

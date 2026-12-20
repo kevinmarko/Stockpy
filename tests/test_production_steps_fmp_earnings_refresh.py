@@ -16,6 +16,7 @@ symbol's full earnings history every ``FMP_EARNINGS_REFRESH_HOURS`` (12 h). Now
 from __future__ import annotations
 
 import sqlite3
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 
@@ -68,7 +69,7 @@ def _row(symbol: str, days_from_today: int) -> dict:
 def _age(store: HistoricalStore, symbol: str, hours: float) -> None:
     """Make every stored row of ``symbol`` look fetched ``hours`` ago."""
     stamp = (datetime.now(timezone.utc) - timedelta(hours=hours)).isoformat()
-    with sqlite3.connect(str(store.test_path)) as conn:  # type: ignore[attr-defined]
+    with closing(sqlite3.connect(str(store.test_path))) as conn, conn:  # type: ignore[attr-defined]
         conn.execute("UPDATE earnings_events SET fetched_at = ? WHERE symbol = ?", (stamp, symbol))
 
 

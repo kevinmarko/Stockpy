@@ -10,6 +10,7 @@ Doc: ``docs/known_issues/batch_review_14_fixes_2026_12.md``.
 from __future__ import annotations
 
 import sqlite3
+from contextlib import closing
 
 import data.historical_store as hs
 from tests.test_historical_store_stale_primary_substitution import (  # noqa: F401
@@ -26,7 +27,7 @@ SHORT_WINDOW = 100  # a top-up window; the deep check asks for the whole stored 
 
 
 def _forget_scale_check(db: str) -> None:
-    with sqlite3.connect(db) as conn:
+    with closing(sqlite3.connect(db)) as conn, conn:
         conn.execute("DELETE FROM price_bars_scale_check WHERE symbol = ?", (SYM,))
         conn.commit()
 

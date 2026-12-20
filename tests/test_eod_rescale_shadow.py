@@ -8,6 +8,7 @@ Offline: FMP is ``tests._eod_bar_store_fakes.FakeVendor``.
 from __future__ import annotations
 
 import sqlite3
+from contextlib import closing
 
 import numpy as np
 import pandas as pd
@@ -169,7 +170,7 @@ def _rescale_run(tmp_path, monkeypatch, enabled):
     vendor.set(RAW, "AAA", full)
     pin_clock(monkeypatch, et(2026, 12, 1, 20))
     store.ensure(object(), ["AAA"], [RAW, DIV], START, "2026-12-01")
-    with sqlite3.connect(store.db_path) as conn:
+    with closing(sqlite3.connect(store.db_path)) as conn, conn:
         bars = conn.execute("SELECT variant, symbol, date, open, high, low, close, volume FROM eod_bars "
                             "ORDER BY variant, symbol, date").fetchall()
         cov = conn.execute("SELECT variant, symbol, covered_from, last_bar, checked_through, status "

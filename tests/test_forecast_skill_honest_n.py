@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import math
 import sqlite3
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 
 import pandas as pd
@@ -362,7 +363,7 @@ class TestErrorRatioAndFallback:
 # ---------------------------------------------------------------------------
 
 def _insert(db, symbol, model, h, ts, price, actual, day=None):
-    with sqlite3.connect(db) as conn:
+    with closing(sqlite3.connect(db)) as conn, conn:
         conn.execute(
             "INSERT INTO forecast_errors (symbol, model_name, horizon_days, forecast_ts, forecast_price, "
             "actual_price, squared_error, recorded_at, forecast_day) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -414,10 +415,10 @@ class TestEndToEnd:
         ts = (datetime.now(timezone.utc) - timedelta(days=20)).isoformat()
         _insert(db, "AAPL", MODEL_ARIMA, 10, ts, 101.0, 102.0)
         _insert(db, "AAPL", MODEL_NAIVE, 10, ts, 100.0, 102.0)
-        with sqlite3.connect(db) as conn:
+        with closing(sqlite3.connect(db)) as conn, conn:
             before = conn.execute("SELECT * FROM forecast_errors ORDER BY id").fetchall()
         fsr.build_report([10, 30], window_days=365, db_path=db)
-        with sqlite3.connect(db) as conn:
+        with closing(sqlite3.connect(db)) as conn, conn:
             after = conn.execute("SELECT * FROM forecast_errors ORDER BY id").fetchall()
         assert before == after
 

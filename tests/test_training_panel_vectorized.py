@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import math
 import sqlite3
+from contextlib import closing
 from datetime import datetime, timezone
 
 import numpy as np
@@ -147,7 +148,7 @@ class TestPitFundamentals:
         quarter end (report_date 2019-12-31) carries 2020-03-01's ratios: it
         must not answer a 2020-01-15 decision."""
         store = self._store(tmp_path)
-        with sqlite3.connect(str(tmp_path / "pit.db")) as c:
+        with closing(sqlite3.connect(str(tmp_path / "pit.db"))) as c, c:
             c.execute(
                 "INSERT INTO fundamentals_history (symbol, as_of, pe_ratio, report_date, source, fetched_at) "
                 "VALUES ('AAPL', '2020-03-01', 99.0, '2019-12-31', 'yahoo_computed', '2020-03-01T12:00:00')"

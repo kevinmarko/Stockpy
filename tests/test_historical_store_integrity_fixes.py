@@ -31,6 +31,7 @@ from __future__ import annotations
 import ast
 import logging
 import sqlite3
+from contextlib import closing
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -136,7 +137,7 @@ class _SessionVendor(_Vendor):
 
 
 def _db_rows(db: str, symbol: str) -> pd.DataFrame:
-    with sqlite3.connect(db) as conn:
+    with closing(sqlite3.connect(db)) as conn, conn:
         return pd.read_sql_query(
             "SELECT date, close, source, fetched_at FROM price_bars "
             "WHERE symbol = ? ORDER BY date",
