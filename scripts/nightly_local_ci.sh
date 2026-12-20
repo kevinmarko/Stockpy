@@ -145,6 +145,9 @@ NOTIFY="${NIGHTLY_CI_NOTIFY:-1}"
 NOTIFY_SCRIPT="$REPO_ROOT/scripts/nightly_ci_notify.py"
 if [ "$NOTIFY" = "1" ] && [ -x "$PYTHON" ] && [ -f "$NOTIFY_SCRIPT" ]; then
     "$PYTHON" "$NOTIFY_SCRIPT" --log "$LOG" --result "$RESULT" >>"$LOG" 2>&1 || true
+elif [ "$NOTIFY" = "1" ]; then
+    # Say so in the log: no push must never read as "no news, so green".
+    echo "nightly notify: skipped (python $PYTHON or $NOTIFY_SCRIPT missing)" >>"$LOG"
 fi
 
 find "$LOG_DIR" -name 'nightly_ci_*.log' -type f -mtime +30 -delete 2>/dev/null
