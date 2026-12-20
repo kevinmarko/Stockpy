@@ -221,3 +221,15 @@ needed).
 - `cd webapp && npm run typecheck && npx vitest run src/screens/Observability.test.tsx` — the frontend
   rendering of the new fields (and the `decay_pct`/`n_by_model` fields that existed in the backend but
   were never wired to the UI until this pass).
+
+## 2026-12 note: `run_monte_carlo` no longer rescales "annualized-looking" inputs
+
+`run_monte_carlo` used to divide `mu` by 252 when `|mu| > 0.05` and `sigma` by `sqrt(252)` when
+`sigma > 0.20`. A real daily sigma above 0.20 (very volatile names) was therefore silently shrunk
+~16x, giving far too narrow bands. No caller passes annualized values (`generate_forecast`, the
+`ForecastingStep` fallback and the Gravity literals all pass daily log-return drift/vol), so both
+branches were removed. The inputs are now bounded by `MC_DAILY_MU_MAX = 0.05` and
+`MC_DAILY_SIGMA_MAX = 0.5`; a value outside them is refused with a warning and a NaN result
+(CONSTRAINT #4), which `generate_forecast` / the fallback treat as "no Monte Carlo forecast"
+(excluded from the blend, ledger and band). Tests: `tests/test_forecasting_engine.py`
+(`TestMonteCarlo*`).

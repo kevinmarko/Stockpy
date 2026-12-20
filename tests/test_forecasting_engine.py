@@ -130,20 +130,37 @@ class TestRunMonteCarlo:
         
         assert math.isclose(mean, expected_mean, rel_tol=1e-3)
 
-    def test_annualized_mu_sigma_are_normalized_to_daily(self, engine):
-        """F-05 guard: when |mu| > 0.05 or sigma > 0.20, normalize."""
-        annualized_mu, annualized_sigma = 0.20, 0.30
-        from unittest import mock
-        
-        mean, low, high = engine.run_monte_carlo(
-            100.0, annualized_mu, annualized_sigma, days_forward=30, simulations=10000, seed=42
-        )
+    def test_out_of_range_mu_sigma_are_refused_not_rescaled(self, engine):
+        """F-05 guard (2026-12): annualized-looking inputs give NaN, never a rescale."""
+        res = engine.run_monte_carlo(100.0, 0.20, 0.30, days_forward=30, simulations=2000, seed=42)
+        assert len(res) == 3 and all(math.isnan(v) for v in res)
 
-        daily_mu = annualized_mu / 252
-        daily_sigma = annualized_sigma / np.sqrt(252)
-        expected_mean = 100.0 * np.exp((daily_mu + 0.5 * daily_sigma ** 2) * 30)
+    def test_mu_above_bound_is_nan(self, engine):
+        res = engine.run_monte_carlo(100.0, 0.06, 0.02, 30, return_median=True)
+        assert len(res) == 4 and all(math.isnan(v) for v in res)
+        res = engine.run_monte_carlo(100.0, -0.06, 0.02, 30)
+        assert all(math.isnan(v) for v in res)
 
-        assert math.isclose(mean, expected_mean, rel_tol=1e-2)
+    def test_sigma_above_bound_is_nan(self, engine):
+        res = engine.run_monte_carlo(100.0, 0.0, 0.6, 30, return_median=True)
+        assert len(res) == 4 and all(math.isnan(v) for v in res)
+
+    def test_boundary_values_accepted(self, engine):
+        res = engine.run_monte_carlo(100.0, 0.05, 0.5, 5, simulations=2000, seed=1)
+        assert all(math.isfinite(v) for v in res)
+
+    def test_high_daily_sigma_is_used_as_is(self, engine):
+        """A genuine daily sigma of 0.25 is no longer divided by sqrt(252)."""
+        from statistics import NormalDist
+        S0, sigma, T = 100.0, 0.25, 10
+        _, p5, p95 = engine.run_monte_carlo(S0, 0.0, sigma, T, simulations=40000, seed=3)
+        z = NormalDist().inv_cdf(0.95)
+        exp_p5 = S0 * math.exp(-z * sigma * math.sqrt(T))
+        exp_p95 = S0 * math.exp(z * sigma * math.sqrt(T))
+        assert math.isclose(p5, exp_p5, rel_tol=0.03)
+        assert math.isclose(p95, exp_p95, rel_tol=0.03)
+        # The old behaviour (sigma/sqrt(252)) would give a ~16x narrower band.
+        assert (p95 - p5) > 10 * S0 * 2 * z * (sigma / math.sqrt(252)) * math.sqrt(T)
 
 
 class TestMonteCarloMedianLedgerRow:

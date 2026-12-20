@@ -219,6 +219,11 @@ class LedgerSnapshot:
     skill_weights_by_h: Dict[int, Dict[str, float]] = field(default_factory=dict)
 # A reported yield at or above this is treated as bad data, not a dividend.
 MC_DIVIDEND_YIELD_MAX = 1.0
+# run_monte_carlo inputs are DAILY log-return drift/vol. Values above these
+# cannot be a daily estimate of a tradable equity and are refused (NaN result)
+# rather than guessed at / rescaled.
+MC_DAILY_MU_MAX = 0.05
+MC_DAILY_SIGMA_MAX = 0.5
 
 
 def realized_daily_log_sigma(
@@ -922,7 +927,10 @@ class ForecastingEngine:
 
         F-05 FIX: Explicit daily-units contract enforced.
         IMPORTANT: mu and sigma MUST be expressed as DAILY values (i.e. daily log-return
-        mean and std). If annualized values are passed, drift will be 252x too large.
+        mean and std). Out-of-range values (``|mu| > MC_DAILY_MU_MAX`` or
+        ``sigma > MC_DAILY_SIGMA_MAX``) are refused with a NaN result and a
+        warning; they are NOT rescaled (the former "looks annualized"
+        heuristic narrowed genuine daily sigmas above 0.20 by ~16x).
 
         Formula: S_T = S_0 * exp(mu*T + sigma*sqrt(T)*Z), Z ~ N(0,1)
 
@@ -969,23 +977,21 @@ class ForecastingEngine:
             except (TypeError, ValueError):
                 return nan_triplet
 
-            # F-05 GUARD: if mu looks annualized (|mu| >> typical daily range),
-            # normalize to daily to prevent silent 252x drift explosion.
-            # Decoupled checks for mu and sigma so a corrupted sigma doesn't
-            # silently ride along un-normalized just because mu looked fine
-            # (and vice versa) -- each is tested and scaled independently.
-            if abs(mu) > 0.05:
+            # F-05 GUARD (2026-12 rewrite): mu and sigma are DAILY log-return
+            # drift/vol. A value above the bounds cannot be a daily estimate
+            # of a tradable equity (it is almost surely annualized or
+            # corrupted), so it is refused, never rescaled: the old
+            # "looks annualized" heuristic silently divided a genuine daily
+            # sigma in (0.20, 0.5] by sqrt(252) (bands ~16x too narrow).
+            # NaN, never a guessed value (CONSTRAINT #4).
+            if abs(float(mu)) > MC_DAILY_MU_MAX or float(sigma) > MC_DAILY_SIGMA_MAX:
                 logger.warning(
-                    f"Monte Carlo: mu={mu:.4f} appears annualized. "
-                    f"Normalizing to daily (dividing by 252)."
+                    "Monte Carlo: mu=%.4f / sigma=%.4f outside the daily-units bounds "
+                    "(|mu| <= %.2f, sigma <= %.2f); no forecast (inputs must be DAILY "
+                    "log-return drift/vol).",
+                    float(mu), float(sigma), MC_DAILY_MU_MAX, MC_DAILY_SIGMA_MAX,
                 )
-                mu = mu / 252
-            if sigma > 0.20:
-                logger.warning(
-                    f"Monte Carlo: sigma={sigma:.4f} appears annualized. "
-                    f"Normalizing to daily (dividing by sqrt(252))."
-                )
-                sigma = sigma / np.sqrt(252)
+                return nan_triplet
 
             # dt = 1 trading day (mu and sigma are daily)
             dt = 1
@@ -1432,8 +1438,8 @@ class ForecastingEngine:
         historical daily stdev.
 
         CRITICAL UNIT CONVERSION: estimate_gjr_garch_volatility returns ANNUALIZED
-        vol; Monte Carlo needs DAILY. We divide by sqrt(252). See run_monte_carlo's
-        guard (keys on mu only) -- it will NOT auto-correct an annualized sigma.
+        vol; Monte Carlo needs DAILY. We divide by sqrt(252). run_monte_carlo does
+        not auto-correct units: an out-of-range (e.g. annualized) mu/sigma gives NaN.
 
         precomputed_garch_annual_vol lets a caller (e.g. main_orchestrator, which
         already fit GJR-GARCH per ticker) supply the SAME annualized vol this method
