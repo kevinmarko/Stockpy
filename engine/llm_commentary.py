@@ -158,6 +158,8 @@ def main(argv: Optional[list] = None) -> int:
             macro_dto=None,
             transactions_store=None,
             context_extras=None,
+            # sw080: an ad-hoc read must not write forecast-ledger rows.
+            persist_forecast=False,
         )
     except Exception as exc:
         print(f"ERROR: advisory evaluate() raised: {exc}", file=sys.stderr)
