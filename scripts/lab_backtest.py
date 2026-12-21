@@ -1345,8 +1345,15 @@ def run_l12(data: Dict[str, Any], u: Dict[str, Any], cost_model: Any, *,
     # registered draws' alpha against the same book, built on that book's universe and bars (this
     # read's monthly universe). A failure building them raises: the read errors, nothing freezes.
     ew = books["equal_weight"]
+    lot_books = wave2_lottery_books(data, u, cost_model)
     report["guard_inputs"]["wave2_lottery"] = wave2_lottery_block(
-        lab_lottery.alpha_vs_equal_weight(res, ew, t0), wave2_lottery_books(data, u, cost_model), ew, t0)
+        lab_lottery.alpha_vs_equal_weight(res, ew, t0), lot_books, ew, t0)
+    report[EXPLORATORY_REVIEW_KEY] = {
+        "note": EXPLORATORY_REVIEW_NOTE,
+        "lottery_null_diagnostics": wave2_lottery_diagnostics(res, ew, lot_books,
+                                                              report["guard_inputs"]["wave2_lottery"], t0),
+    }
+    del lot_books
     if gate is not None:
         report["gate"] = {arm: gate(books[arm], t0) for arm in ("residual", "raw")}
     return report
@@ -1858,9 +1865,14 @@ def last_bar_day(data: Dict[str, Any]) -> pd.Timestamp:
 def l7_event_inputs(data: Dict[str, Any], u: Dict[str, Any],
                     events_by_symbol: Mapping[str, Optional[List[Dict[str, Any]]]],
                     params: lab_events.L7Params = lab_events.L7Params(), *,
-                    bounded_split: bool = False, require_estimate: bool = True) -> Dict[str, Any]:
+                    bounded_split: bool = False, require_estimate: bool = True,
+                    split_cutoffs: bool = True) -> Dict[str, Any]:
     """L7's usable events as the coverage pass reads them (registered rules,
     the split check and its cutoffs), dated no later than the last bar.
+    ``split_cutoffs=False`` (EXPLORATORY, L13 only, 2026-12-21) keeps a flagged
+    name's events before a later split: the cutoff reads the first post-split EPS,
+    which is future information for those events; the split check is still
+    reported (``split_rows``/``cutoffs``) but not applied.
     ``bounded_split`` is the exploratory split flag of decision 4(c) (never the
     registered read). ``require_estimate=False`` is L13's event set (L7's rules
     without the two estimate rules; l13_announcement_return.md)."""
@@ -1875,7 +1887,8 @@ def l7_event_inputs(data: Dict[str, Any], u: Dict[str, Any],
     splits = lab_events.split_days(data["raw_close"].reindex(cal)[cols], data["adj_close"].reindex(cal)[cols],
                                    params.split_threshold)
     split_rows, cutoffs = lab_events.split_check(es.usable, splits, bounded=bounded_split)
-    es = lab_events.apply_split_cutoffs(es, cutoffs)
+    if split_cutoffs:
+        es = lab_events.apply_split_cutoffs(es, cutoffs)
     return {"as_of": as_of, "members": members, "fetched": fetched, "event_set": es,
             "split_rows": split_rows, "cutoffs": cutoffs}
 
@@ -1965,6 +1978,48 @@ def run_l13_coverage(data: Dict[str, Any], u: Dict[str, Any],
         "params": asdict(params),
         "l13_params": asdict(l13_params),
         "universe": _universe_block(u),
+    }
+
+
+def l13_design_review_block(data: Dict[str, Any], u: Dict[str, Any],
+                            events_by_symbol: Mapping[str, Optional[List[Dict[str, Any]]]], cost_model: Any,
+                            books: Mapping[str, "lab_books.BookResult"], t0: pd.Timestamp, *,
+                            seed: int = lab_stats.DEFAULT_SEED, n_draws: int = lab_stats.DEFAULT_N_DRAWS,
+                            params: lab_events.L7Params = lab_events.L7Params(),
+                            l13_params: lab_announcement.L13Params = lab_announcement.L13Params()
+                            ) -> Dict[str, Any]:
+    """L13's EXPLORATORY design-review block (decides nothing): the registered pair's
+    beta/alpha and alpha bootstrap (top_ear on all_reporters_ear), and the pair rebuilt
+    with no split cutoff (raw d_t and beta/alpha), from the same comparison start."""
+    cal = u["calendar"]
+    closes = data["adj_close"].reindex(cal)
+    raw = data["raw_close"].reindex(cal)
+    top, allr = books["top_ear"], books["all_reporters_ear"]
+    nc = l13_no_split_cutoff_schedules(data, u, events_by_symbol, params, l13_params)
+    sch = nc["built"]["schedules"]
+    nc_books = {arm: lab_books.simulate_book(f"{arm}_no_split_cutoff", closes, sch[arm], cost_model, SLEEVE_CASH,
+                                             raw) for arm in ("top_ear", "all_reporters_ear")}
+    nt, na = nc_books["top_ear"], nc_books["all_reporters_ear"]
+    usable_nc = nc["inputs"]["event_set"].usable
+    no_cut: Dict[str, Any] = {
+        "what": ("top_ear vs all_reporters_ear built with no split cutoff (the registered read keeps it; the "
+                 "cutoff uses the first post-split EPS, future information, and EAR reads no EPS)"),
+        "split_flagged_kept": sorted(nc["inputs"]["cutoffs"]),
+        "usable_events": int(len(usable_nc)),
+    }
+    if nt.start is None or na.start is None:
+        no_cut["d_t"] = {"d_t": {"reason": "unavailable: an arm never held a name"}}
+        no_cut["beta_alpha_top_ear_on_all_reporters_ear"] = {"beta": None, "alpha_annualized": None, "days": 0}
+    else:
+        no_cut["d_t"] = compare(nt.returns, na.returns, t0, seed, n_draws)
+        no_cut["beta_alpha_top_ear_on_all_reporters_ear"] = lab_price_books.beta_alpha(nt.returns, na.returns, t0)
+        no_cut["arms"] = {k: b.summary(t0) for k, b in nc_books.items()}
+    return {
+        "note": EXPLORATORY_REVIEW_NOTE,
+        "beta_alpha_top_ear_on_all_reporters_ear": lab_price_books.beta_alpha(top.returns, allr.returns, t0),
+        "alpha_vs_control_bootstrap": lab_stats.alpha_vs_control_bootstrap(
+            _window(top.returns, t0), _window(allr.returns, t0), seed=seed, n_draws=n_draws),
+        "no_split_cutoff": no_cut,
     }
 
 
@@ -2089,9 +2144,15 @@ def run_l13(data: Dict[str, Any], u: Dict[str, Any],
     # strategies, on that control's universe and bars (as L11). A failure building the books raises:
     # the read errors and nothing is frozen.
     group_alpha = lab_lottery.alpha_vs_equal_weight(books["top_ear"], books["equal_weight"], t0)
+    lot_books = wave2_lottery_books(data, u, cost_model, strategies=lottery_strategies)
     report["guard_inputs"]["wave2_lottery"] = wave2_lottery_block(
-        group_alpha, wave2_lottery_books(data, u, cost_model, strategies=lottery_strategies),
-        books["equal_weight"], t0, strategies=lottery_strategies)
+        group_alpha, lot_books, books["equal_weight"], t0, strategies=lottery_strategies)
+    report[EXPLORATORY_REVIEW_KEY] = l13_design_review_block(
+        data, u, events_by_symbol, cost_model, books, t0, seed=seed, n_draws=n_draws, params=params,
+        l13_params=l13_params)
+    report[EXPLORATORY_REVIEW_KEY]["lottery_null_diagnostics"] = wave2_lottery_diagnostics(
+        books["top_ear"], books["equal_weight"], lot_books, report["guard_inputs"]["wave2_lottery"], t0)
+    del lot_books
     if gate is not None:
         report["gate"] = {arm: gate(books[arm], t0) for arm in arms}
     return report
@@ -2185,6 +2246,126 @@ def run_l11_coverage(data: Dict[str, Any], u: Dict[str, Any], facts: Dict[str, A
         "params": asdict(params),
         "universe": _universe_block(u),
     }
+
+
+#: The wave-2 reads' design-review block (operator request of 2026-12-21, after an
+#: independent design review, before any wave-2 read existed). EXPLORATORY: it decides
+#: nothing. No guard, Holm family, gate, freeze check or decision reads it (pinned in
+#: tests/test_lab_wave2_exploratory.py); the registered primary, arms and guards are unchanged.
+EXPLORATORY_REVIEW_KEY = "exploratory_design_review"
+EXPLORATORY_REVIEW_NOTE = ("exploratory, decides nothing: added 2026-12-21 at the operator's request after a "
+                           "design review, before any wave-2 read existed; no guard, Holm, gate or decision "
+                           "reads this block")
+#: The lottery draws "matched" to the wave-2 groups' own holding shape: a 63-session
+#: hold and a 100-name book, where the registered table has them.
+MATCHED_DRAW_HOLD = 63
+MATCHED_DRAW_TOP_N = 100
+
+
+def _gross_alpha_vs(book: "lab_books.BookResult", control: "lab_books.BookResult",
+                    start: Optional[pd.Timestamp], end: Optional[pd.Timestamp] = None) -> Optional[float]:
+    """``lab_lottery.alpha_vs_equal_weight`` on the books' gross (pre-cost) returns;
+    None when unmeasurable (too few common days, a degenerate control)."""
+    def cut(x: pd.Series) -> pd.Series:
+        x = pd.Series(x, dtype=float).dropna()
+        return x.loc[pd.Timestamp(start) if start is not None else None:
+                     pd.Timestamp(end) if end is not None else None]
+
+    g = getattr(book, "gross_returns", None)
+    c = getattr(control, "gross_returns", None)
+    if not isinstance(g, pd.Series) or not isinstance(c, pd.Series):
+        return None
+    frame = pd.concat([cut(g).rename("r"), cut(c).rename("c")], axis=1, join="inner").dropna()
+    if len(frame) < lab_stats.MIN_OBS:
+        return None
+    a = lab_price_books.beta_alpha(frame["r"], frame["c"])["alpha_annualized"]
+    return float(a) if a is not None and math.isfinite(a) else None
+
+
+def wave2_lottery_diagnostics(group_book: "lab_books.BookResult", control: "lab_books.BookResult",
+                              books: Mapping[str, "lab_books.BookResult"], block: Mapping[str, Any],
+                              start: Optional[pd.Timestamp], end: Optional[pd.Timestamp] = None) -> Dict[str, Any]:
+    """EXPLORATORY diagnostics of the 200-draw null (decides nothing; the guard is
+    ``guard_inputs.wave2_lottery``, unchanged):
+
+    * ``matched_draws``: the group's alpha rank among only the draws with a
+      ``MATCHED_DRAW_HOLD``-session hold and a ``MATCHED_DRAW_TOP_N``-name book (from the
+      block's kept ``alphas`` and ``strategies``), with the number of draws used.
+    * ``gross_guard``: the guard's rule recomputed on gross (pre-cost) alphas of the same
+      books and window: the group's gross alpha against the draws' 90th percentile.
+
+    Each is ``unavailable`` with a reason when it cannot be measured; never a filler."""
+    out: Dict[str, Any] = {"note": EXPLORATORY_REVIEW_NOTE}
+    specs = block.get("strategies") if isinstance(block.get("strategies"), Mapping) else {}
+    ids = sorted(sid for sid, sp in specs.items()
+                 if isinstance(sp, Mapping) and sp.get("hold") == MATCHED_DRAW_HOLD
+                 and sp.get("top_n") == MATCHED_DRAW_TOP_N)
+    matched: Dict[str, Any] = {"hold": MATCHED_DRAW_HOLD, "top_n": MATCHED_DRAW_TOP_N, "ids": ids,
+                               "n_draws_matched": len(ids), "n_draws_used": 0, "status": "unavailable",
+                               "group_alpha": block.get("e_t_mean_annualized"), "percentile_rank": None,
+                               "reason": None}
+    alphas = block.get("alphas") if isinstance(block.get("alphas"), Mapping) else None
+    if not ids:
+        matched["reason"] = (f"unavailable: the table has no draw with a {MATCHED_DRAW_HOLD}-session hold and "
+                             f"top {MATCHED_DRAW_TOP_N}")
+    elif block.get("status") != "measured" or alphas is None:
+        matched["reason"] = "unavailable: the 200-draw guard is not measured, so no draw alphas are kept" + (
+            f" ({block['reason']})" if block.get("reason") else "")
+    else:
+        vals = [float(alphas[i]) for i in ids if i in alphas and lab_lottery._finite(alphas[i])]
+        matched["n_draws_used"] = len(vals)
+        rank = lab_stats.percentile_rank(matched["group_alpha"], vals)
+        if rank is None:
+            matched["reason"] = "unavailable: the group's alpha or every matched draw's alpha is not finite"
+        else:
+            matched.update({"status": "measured", "percentile_rank": rank,
+                            "n_draws_below": int(sum(1 for v in vals if v < float(matched["group_alpha"])))})
+    out["matched_draws"] = matched
+
+    gross: Dict[str, Any] = {"metric": "gross_alpha_vs_equal_weight", "status": "unavailable",
+                             "group_gross_alpha": None, "lottery_p90": None, "passes": None,
+                             "percentile_rank": None, "n_measured": 0, "n_strategies": int(len(books)),
+                             "reason": None}
+    registered = {st.id for st in lab_lottery.draw_wave2_strategies()}
+    if start is None:
+        gross["reason"] = "unavailable: no comparison start"
+    else:
+        ga = _gross_alpha_vs(group_book, control, start, end)
+        draws = [a for a in (_gross_alpha_vs(b, control, start, end) for b in books.values()) if a is not None]
+        gross.update({"group_gross_alpha": ga, "n_measured": len(draws)})
+        why = []
+        if set(books) != registered:
+            why.append("the registered table's books")
+        if ga is None:
+            why.append("the group's gross alpha")
+        if len(draws) < lab_lottery.WAVE2_N_STRATEGIES:
+            why.append(f"{lab_lottery.WAVE2_N_STRATEGIES} draws' gross alpha (only {len(draws)} measurable)")
+        if why:
+            gross["reason"] = "unavailable: " + " and ".join(why)
+        else:
+            p90 = float(np.percentile(draws, 90))
+            gross.update({"status": "measured", "lottery_p90": p90, "passes": bool(ga > p90),
+                          "percentile_rank": lab_stats.percentile_rank(ga, draws)})
+    out["gross_guard"] = gross
+    return out
+
+
+def l13_no_split_cutoff_schedules(data: Dict[str, Any], u: Dict[str, Any],
+                                  events_by_symbol: Mapping[str, Optional[List[Dict[str, Any]]]],
+                                  params: lab_events.L7Params = lab_events.L7Params(),
+                                  l13_params: lab_announcement.L13Params = lab_announcement.L13Params()
+                                  ) -> Dict[str, Any]:
+    """EXPLORATORY (decides nothing; the registered L13 keeps the cutoff): L13's
+    top_ear and all_reporters_ear schedules built from the raw earnings rows with
+    no split cutoff. The registered cutoff drops a flagged name's events before a
+    later split using the first post-split EPS, which is future information; EAR
+    reads no EPS, so this pair needs no cutoff. Returns the inputs (with the split
+    check as reported) and ``lab_announcement.l13_schedules``' result."""
+    cal = u["calendar"]
+    inp = l7_event_inputs(data, u, events_by_symbol, params, require_estimate=False, split_cutoffs=False)
+    built = lab_announcement.l13_schedules(inp["event_set"].usable, data["adj_close"].reindex(cal), u["universe"],
+                                           params=l13_params)
+    return {"inputs": inp, "built": built}
 
 
 def wave2_lottery_books(data: Dict[str, Any], control_universe: Dict[str, Any], cost_model: Any, *,
@@ -2312,6 +2493,11 @@ def wave2_draw_window(books: Mapping[str, "lab_books.BookResult"], control: "lab
                 "reason": f"unavailable: {type(exc).__name__}"}
 
 
+#: L11's exploratory rankable-names comparison is also read from this day (the design
+#: review of 2026-12-21; the registered comparison start is unchanged).
+L11_RANKABLE_ALSO_FROM = "2012-01-01"
+
+
 def run_l11(data: Dict[str, Any], u: Dict[str, Any], ew_universe: Dict[str, Any], facts: Dict[str, Any],
             sector_of: Dict[str, str], cost_model: Any, *,
             seed: int = lab_stats.DEFAULT_SEED, n_draws: int = lab_stats.DEFAULT_N_DRAWS,
@@ -2393,9 +2579,16 @@ def run_l11(data: Dict[str, Any], u: Dict[str, Any], ew_universe: Dict[str, Any]
     primary = compare(low.returns, ew.returns, t0, seed, n_draws)
     primary["metric"] = "raw_d_t"
     group_alpha = lab_lottery.alpha_vs_equal_weight(low, ew, t0)
-    lottery = wave2_lottery_block(
-        group_alpha, wave2_lottery_books(data, ew_universe, cost_model, strategies=lottery_strategies), ew, t0,
-        strategies=lottery_strategies)
+    lot_books = wave2_lottery_books(data, ew_universe, cost_model, strategies=lottery_strategies)
+    lottery = wave2_lottery_block(group_alpha, lot_books, ew, t0, strategies=lottery_strategies)
+    diagnostics = wave2_lottery_diagnostics(low, ew, lot_books, lottery, t0)
+    del lot_books
+    # EXPLORATORY (decides nothing): an equal-weight book of every name L11 ranked at each
+    # rebalance (EDGAR-measured, sector-labelled), and low_issuance's d_t against it.
+    rankable = lab_books.simulate_book("rankable_equal_weight", closes,
+                                       lab_price_books.from_first_holding(built["rankable_schedule"]),
+                                       cost_model, SLEEVE_CASH, raw)
+    r2012 = max(pd.Timestamp(L11_RANKABLE_ALSO_FROM), t0)
     report.update({
         "primary_read": primary,
         "subperiod_2015": compare(low.returns, ew.returns, sub0, seed, n_draws),
@@ -2418,6 +2611,23 @@ def run_l11(data: Dict[str, Any], u: Dict[str, Any], ew_universe: Dict[str, Any]
         "guard_inputs": {
             "e_t_vs_equal_weight": equal_weight_guard_input(low, ew, t0, guard_start, seed=seed, n_draws=n_draws),
             "wave2_lottery": lottery,
+        },
+        EXPLORATORY_REVIEW_KEY: {
+            "note": EXPLORATORY_REVIEW_NOTE,
+            "lottery_null_diagnostics": diagnostics,
+            "low_issuance_vs_rankable_equal_weight": {
+                "what": ("low_issuance against an equal-weight book of every name L11 ranked at each quarterly "
+                         "rebalance (EDGAR-measured and in a sector peer group), net of costs"),
+                "from_comparison_start": (compare(low.returns, rankable.returns, t0, seed, n_draws)
+                                          if rankable.start is not None
+                                          else {"d_t": {"reason": "unavailable: the rankable book never held "
+                                                                  "a name"}}),
+                "from_2012": (compare(low.returns, rankable.returns, r2012, seed, n_draws)
+                              if rankable.start is not None
+                              else {"d_t": {"reason": "unavailable: the rankable book never held a name"}}),
+                "from_2012_start": str(r2012.date()),
+                "rankable_arm": rankable.summary(t0),
+            },
         },
     })
     if gate is not None:

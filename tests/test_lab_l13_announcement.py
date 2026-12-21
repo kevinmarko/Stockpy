@@ -607,3 +607,24 @@ def test_the_scheduler_passes_l13_its_own_cache_and_the_store():
     assert argv[argv.index("--events-cache") + 1] == "/c/l13_events_2026-12-18.pkl"
     assert argv[argv.index("--events-store") + 1] == "/c/l7_events_store.json"
     assert "--events-store" not in s.argv("l7", _d(2026, 12, 18))
+
+
+def test_l13_read_carries_the_exploratory_block_and_nothing_reads_it(env, capsys, few_draws, tmp_path):  # noqa: F811
+    # Operator request 2026-12-21 (design review): no-split-cutoff pair, beta/alpha and the alpha
+    # bootstrap, lottery-null diagnostics. Exploratory: the primary, gate and guards are unchanged.
+    from tests.test_lab_wave2_exploratory import assert_block_is_inert
+
+    _main(env, "l13", "--json", harness_cls=FakeHarness)
+    rep = json.loads(capsys.readouterr().out)
+    blk = rep["exploratory_design_review"]
+    ba, boot = blk["beta_alpha_top_ear_on_all_reporters_ear"], blk["alpha_vs_control_bootstrap"]
+    assert boot["metric"] == "alpha_vs_control"
+    assert ba["alpha_annualized"] is not None and boot["alpha_annualized"] is not None
+    assert boot["alpha_annualized"] == pytest.approx(ba["alpha_annualized"], rel=1e-9)  # the same point estimate
+    assert boot["beta"] == pytest.approx(ba["beta"], rel=1e-9)
+    nc = blk["no_split_cutoff"]
+    assert "d_t" in nc and "beta_alpha_top_ear_on_all_reporters_ear" in nc and "split_flagged_kept" in nc
+    assert nc["usable_events"] >= rep["events"]["usable"]  # no event is cut
+    assert set(rep["gate"]) == {"top_ear", "all_reporters_ear"}
+    assert "lottery_null_diagnostics" in blk
+    assert_block_is_inert("l13", rep, tmp_path)

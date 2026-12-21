@@ -445,3 +445,36 @@ def test_a_failed_200_book_build_errors_and_never_freezes(env, capsys, lenient, 
                    peer_groups_fn=_groups, value_facts_fetch=FakeIssuanceFacts())
     assert code == 1
     assert not (env["out"] / "lab_studies" / "l11_net_issuance_backtest.json").exists()
+
+
+# --- exploratory design-review block (operator request 2026-12-21; decides nothing) ---
+
+def test_rankable_schedule_is_equal_weight_over_every_ranked_name():
+    facts = {f"A{i}": _facts(i / 100) for i in range(10)}
+    facts["Z0"] = None                                     # unmeasured: never in the rankable book
+    sector_of = {n: "tech" for n in facts}
+    sector_of["A9"] = None                                 # no sector label: not ranked either
+    out = _sched(facts, sector_of)
+    first = min(out["rankable_schedule"])
+    w = out["rankable_schedule"][first]
+    assert sorted(w) == [f"A{i}" for i in range(9)]
+    assert len(set(w.values())) == 1 and sum(w.values()) == pytest.approx(1.0)
+    assert set(out["rankable_schedule"]) == set(out["schedules"]["low_issuance"])   # same fill days
+    assert set(out["schedules"]) == set(li.TAILS)          # the registered tails are unchanged
+
+
+def test_l11_read_carries_the_exploratory_block_and_nothing_reads_it(env, capsys, lenient, tmp_path):  # noqa: F811
+    from tests.test_lab_wave2_exploratory import assert_block_is_inert
+
+    _l11_read(env, "--json", "--no-gate")
+    rep = json.loads(capsys.readouterr().out)
+    blk = rep["exploratory_design_review"]
+    rk = blk["low_issuance_vs_rankable_equal_weight"]
+    assert rk["from_comparison_start"]["d_t"].get("n", 0) > 0 and rk["from_2012_start"] >= "2012-01-01"
+    assert rk["from_2012"]["d_t"]["n"] > 0 and rk["from_2012"]["d_t"]["start"] >= "2012-01-01"
+    assert rk["from_2012"]["d_t"]["n"] <= rk["from_comparison_start"]["d_t"]["n"]
+    assert "rankable_equal_weight" not in rep["arms"]      # not an arm of the read
+    diag = blk["lottery_null_diagnostics"]
+    assert diag["matched_draws"]["status"] == "unavailable"   # three draws stand in for the 200
+    assert diag["gross_guard"]["status"] == "unavailable"
+    assert_block_is_inert("l11", rep, tmp_path)

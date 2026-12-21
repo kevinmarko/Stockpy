@@ -281,3 +281,15 @@ computed or read.
      pool includes member events with an EAR but no session left to enter on (`no_entry_session`); they
      can only occur at the end of the bars, so they move only the thresholds of events signalled on those
      last sessions.
+
+- 2026-12-21, later (exploratory additions; nothing above is edited). The read gains an `exploratory_design_review`
+  block, exploratory, decides nothing (no registered rule, arm, metric, guard, gate or decision changes; no guard, Holm family, gate, freeze check or decision reads it); added before any wave-2 read existed, at the operator's request after an independent design review. (1) `no_split_cutoff`: top_ear vs all_reporters_ear rebuilt with no split cutoff (raw d_t and
+  beta/alpha). The registered cutoff drops a flagged name's events before a later split using the first post-split
+  EPS, which is future information for those events; EAR reads no EPS. The operator chose "extra report only": the
+  registered read keeps the cutoff. A perturbation test from the raw earnings rows on (rows and bars after a cutoff
+  mutated, including a later split) leaves the no-cutoff pair's fills up to the session after it bit-identical,
+  and the same test fails with the registered cutoff (`tests/test_lab_wave2_exploratory.py`). (2)
+  `beta_alpha_top_ear_on_all_reporters_ear` and `alpha_vs_control_bootstrap` (top_ear on all_reporters_ear, from
+  the comparison start). (3) `lottery_null_diagnostics`: top_ear's alpha rank among the draws with a 63-session
+  hold and top 100 only, and the guard's rule on gross alphas. The registered primary (raw d_t), arms, gate and
+  guards are unchanged.

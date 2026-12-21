@@ -546,7 +546,12 @@ def l11_schedules(raw_close: pd.DataFrame, adj_close: pd.DataFrame,
 
     The log has one row per signal: members, measured, ranked, groups, held per
     tail, outliers dropped, and the us-gaap-fallback counts (ranked names, and
-    low_issuance's held names, whose newer count is the us-gaap instant)."""
+    low_issuance's held names, whose newer count is the us-gaap instant).
+
+    ``rankable_schedule`` (EXPLORATORY, operator request of 2026-12-21 after a design
+    review; decides nothing): equal weight across every name ranked that signal day
+    (EDGAR-measured and in a sector peer group), filled on the same day, so
+    low_issuance can be read against the names L11 could rank."""
     from validation.lab_books import _equal_weights, fill_days
 
     peer_groups_fn = peer_groups_fn or _default_peer_groups
@@ -557,6 +562,7 @@ def l11_schedules(raw_close: pd.DataFrame, adj_close: pd.DataFrame,
     fills = fill_days(cal, signals, exec_lag)
     sched: Dict[str, Dict[pd.Timestamp, Dict[str, float]]] = {t: {} for t in TAILS}
     held: Dict[str, List[str]] = {t: [] for t in TAILS}
+    rankable: Dict[pd.Timestamp, Dict[str, float]] = {}
     log: List[Dict[str, Any]] = []
     memo = ShareCountMemo()
     for s in signals:
@@ -574,6 +580,7 @@ def l11_schedules(raw_close: pd.DataFrame, adj_close: pd.DataFrame,
                                                           book_params.exit_frac)
             sched[tail][fills[s]] = _equal_weights(held[tail])
         ranked_names = {m for v in ranked_low.values() for m in v}
+        rankable[fills[s]] = _equal_weights(sorted(ranked_names))
         gaap = set(inputs.index[inputs["namespace"] == US_GAAP])
         log.append({
             "signal_day": s.strftime("%Y-%m-%d"),
@@ -588,7 +595,7 @@ def l11_schedules(raw_close: pd.DataFrame, adj_close: pd.DataFrame,
             "us_gaap_fallback_ranked": len(ranked_names & gaap),
             "us_gaap_fallback_held": len(set(held["low_issuance"]) & gaap),
         })
-    return {"schedules": sched, "log": log}
+    return {"schedules": sched, "log": log, "rankable_schedule": rankable}
 
 
 def first_fill_from(schedule: Mapping[pd.Timestamp, Mapping[str, float]], floor: Any) -> Optional[pd.Timestamp]:
@@ -665,4 +672,4 @@ def build_l11_books(raw_close: pd.DataFrame, adj_close: pd.DataFrame,
                               cost_model=cost_model, trade_prices=trade)
              for t in TAILS}
     return {"books": books, "schedules": built["schedules"], "log": built["log"], "params": params,
-            "book_params": book_params}
+            "book_params": book_params, "rankable_schedule": built["rankable_schedule"]}
