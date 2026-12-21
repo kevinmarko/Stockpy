@@ -1853,6 +1853,17 @@ def grades_summary(symbol: str) -> Any:
     return _fmp_get("grades-consensus", {"symbol": _sym(symbol)})
 
 
+def grades(symbol: str, *, job: Any = None) -> Any:
+    """Per-event analyst rating changes (``/grades``): ``symbol``, ``date``,
+    ``gradingCompany``, ``previousGrade``, ``newGrade``, ``action``.
+
+    Research use only (``scripts/lab_grades_coverage.py``, inside an admitted
+    job). Whether the history is point-in-time is exactly what that script
+    measures; nothing in the pipeline reads this.
+    """
+    return _fmp_get("grades", {"symbol": _sym(symbol)}, job=job)
+
+
 def earnings(symbol: str, limit: Optional[int] = None) -> Any:
     """Earnings calendar + surprises for one symbol (``/earnings``).
 

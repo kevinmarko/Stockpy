@@ -1530,3 +1530,19 @@ uncertain, and a factor known only to about 1e-5 slips a cent on some bars. If t
 local rescale needs the exact factors, which means each event's dividend amounts (FMP `/dividends`, about 20 KB
 for a full history against about 290 KB for the bars). That is a new FMP call in an admitted job. It would be a
 separate plan and is not built.
+
+## 30. `/grades` coverage check for the paper lab (2026-12-21)
+
+`scripts/lab_grades_coverage.py` is a research-only check run before anyone registers wave-3 idea #1 (analyst
+rating-change drift, `.claude/lab_wave3_strategy_shortlist.md`). It calls FMP stable `/grades?symbol=X` (per-event
+rows: `symbol`, `date`, `gradingCompany`, `previousGrade`, `newGrade`, `action`) through `data.fmp_client.grades`
+(`_fmp_get`, the one throttle and ledger). **Call budget: one call per universe name per run** (the lab candidate
+list, about 1,170 names), inside one admitted `fmp_usage.admit` job for the whole list (exit 75 on refusal, nothing
+fetched or written; bulk hours or `--force`). The admission estimate is 120 KB a name, a guess: replace it with the
+measured mean from the first real run. A same-day snapshot of the same universe is reused with no admission and no
+call. Snapshots are gzip JSON under `LOCAL_DATA_ROOT/lab_caches/grades/grades_<date>.json.gz` (`--limit N` writes
+its own `_limitN` file). The report gives events, upgrades, downgrades and names covered per year, per-name status
+(`ok`, `empty`, `fetch_failed`, `not_fetched`: a failed or unfetched name is unavailable, never zero events) and the
+earliest event. One snapshot cannot show point-in-time status; `--diff OLD_SNAPSHOT` counts events dated before the
+old snapshot's date that only the newer snapshot holds (back-filled history). Nothing in the pipeline reads
+`/grades`, no study or lab registry entry exists, and no setting was added. Tests: `tests/test_lab_grades_coverage.py`.
