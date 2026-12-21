@@ -1781,6 +1781,14 @@ At the end of every daemon cycle, `watch_engine.py`:
 4. Fires alerts for any matched rules.
 5. Saves updated state atomically for the next run.
 
+**A burst arrives as one push (since 2026-12-21).** When one cycle fires more than
+`WATCH_ALERT_DIGEST_THRESHOLD` alerts (default 5), you get a single "🔔 N watch alerts"
+push instead of N separate ones. It is grouped by transition, for example
+`HOLD → BUY (12): ATI, CNQ, …`, with every symbol named up to 15 per line and then
+"+N more". The digest gets no LLM commentary. It uses the same outbox and `[Delayed]`
+retry as a single alert. Set the threshold to `0` to get one push per alert again.
+Why: 20-60 alerts at once tripped ntfy's rate limit, and pushes were lost.
+
 ### Rule schema (`watch_rules.yaml`)
 
 ```yaml
