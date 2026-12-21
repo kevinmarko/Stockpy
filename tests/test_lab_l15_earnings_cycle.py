@@ -154,10 +154,10 @@ def test_both_arms_draw_on_one_pool_of_members_only():
 
 def test_the_latest_universe_on_or_before_the_signal():
     uni = {pd.Timestamp("2019-01-01"): ["A"], SIGNAL: ["B"]}
-    events = _ev(_four("A", CAL[S_POS - 5]) + _four("B", CAL[S_POS - 5]))
+    events = _ev(_four("A", CAL[S_POS - 8]) + _four("B", CAL[S_POS - 8]))
     out = l15.l15_schedules(events, pd.DataFrame(index=CAL), uni, l15.L15Params(floor_names=0))
     assert _held(out, "always_in", SIGNAL) == ["B"]
-    assert _held(out, "always_in", SIGNAL - pd.Timedelta(days=7)) in ([], ["A"])
+    assert _held(out, "always_in", SIGNAL - pd.Timedelta(days=7)) == ["A"]
 
 
 def test_a_holiday_week_signals_on_the_last_session_and_counts_sessions():
