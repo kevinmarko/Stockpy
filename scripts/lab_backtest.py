@@ -305,8 +305,9 @@ COVERAGE_STUDIES += ("l11",)
 # --- L12 (residual momentum vs L1's raw rule; operator OK to build 2026-12-21,
 # docs/experiments/l12_residual_momentum.md): wave 2, backtest only (no sleeve, no paper arm).
 # Prices only, so it reuses the from2005 bars L1, L5 and L6 share. Its first read is frozen by the
-# nightly scheduler; the wave-2 Holm and lottery guards are attached by scripts/lab_guards.py once
-# that code exists (until then the read says "unavailable" and decides nothing).
+# nightly scheduler; main() attaches the wave-2 guards (Holm m = 3 and the 200-draw lottery guard,
+# scripts/lab_guards.py). Primary metric stays raw d_t. The lottery guard is "unavailable" until a
+# read carries guard_inputs.wave2_lottery (its books are a later change).
 STUDIES += ("l12",)
 STUDY_FILES["l12"] = "l12_residual_momentum"
 DEFAULT_STARTS["l12"] = "2005-01-01"
@@ -1255,9 +1256,6 @@ def run_l12(data: Dict[str, Any], u: Dict[str, Any], cost_model: Any, *,
             "raw": lab_price_books.name_turnover(lab_price_books.from_first_holding(sch["raw"])),
             "by_signal": sch["log"],
         },
-        # Wave 2's Holm (m = 3) and 200-draw lottery guard are a separate change (PR #1715); until
-        # lab_guards carries them nothing is attached, and the lottery guard is never "pass" or "fail".
-        "guard_status": "unavailable: the wave-2 Holm and lottery guards are not attached to this read",
     }
     if coverage_only:
         report["coverage_only"] = True
@@ -3265,7 +3263,7 @@ def main(argv: Optional[Sequence[str]] = None, *, fetch: Optional[BarsFetcher] =
         print(f"lab backtest failed: {exc}", file=sys.stderr)
         return 1
 
-    if not report.get("coverage_only") and report.get("study") in lab_guards.GUARD_GROUP_FILES:
+    if not report.get("coverage_only") and lab_guards.family_of(report.get("study")) is not None:
         # lab_README.md guard (2026-11-25): Holm is re-run whenever a read is
         # frozen and kept with it; both guards are printed beside every read.
         try:

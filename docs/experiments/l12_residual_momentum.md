@@ -198,3 +198,9 @@ from any lab result.
      guard code was written here.
   12. **The nightly read.** The scheduler freezes the real read once, as for the other groups. Nothing is read before
      then; the decision rule above is unchanged.
+- 2026-12-21 (later the same day; nothing above is edited; still no L12 return read). The wave-2 guard code (PR #1715) was
+  merged before this build's PR, so item 11 above is superseded: `l12_residual_momentum` is in
+  `scripts/lab_guards.py::WAVE2_GROUP_FILES`, the read attaches the wave-2 report (Holm, m = 3, over L11 to L13, and the
+  200-draw lottery guard), and the scheduler logs it. L12's primary metric stays raw d_t (it is fully invested and long
+  only). The lottery guard reads "unavailable" until a read carries its 200-draw input (the L12 lottery books are a later
+  change), never pass or fail. The scheduler still does not wait for L12 before L9's read and asks L9 for no L12 window.

@@ -453,6 +453,7 @@ def test_l12_is_registered_with_its_study_file_start_and_coverage_pass():
     assert "l12" not in bt.PRICE_STUDIES and "l12" not in bt.COVERAGE_ONLY_STUDIES
     # Wave 2: outside the m = 8 Holm family and L9's lottery table.
     assert "l12_residual_momentum" not in lab_guards.GUARD_GROUP_FILES
+    assert "l12_residual_momentum" in lab_guards.WAVE2_GROUP_FILES
     assert "l12_residual_momentum" not in bt.LOTTERY_GROUP_FILES
 
 
@@ -489,8 +490,14 @@ def test_the_read_compares_residual_with_raw_and_gates_those_two_arms(env, capsy
     assert rep["membership"]["residual"]["fills"] > 0 and rep["membership"]["raw"]["fills"] > 0
     # Both arms hold names from the comparison start (the later arm's first fill).
     assert rep["arms"]["residual"]["start"] >= rep["comparison_start"]
-    # The wave-2 guards are not attached: no m = 8 guard block, and the read says why.
-    assert "guards" not in rep and rep["guard_status"].startswith("unavailable")
+    # The wave-2 guards attach through lab_guards: Holm over L11 to L13 (m = 3), the lottery guard
+    # unavailable (no 200-draw input yet), never a fail; the primary metric stays raw d_t.
+    g = rep["guards"]
+    assert g["wave"] == "wave2" and g["m"] == 3 and "l12_residual_momentum" in g["family"]
+    grp = g["groups"]["l12_residual_momentum"]
+    assert grp["lottery_status"] == "unavailable" and grp["lottery"]["passes"] is False
+    assert rep["primary_read"].get("metric") != "alpha_vs_control"
+    assert "guard_status" not in rep
     assert rep["guard_inputs"]["e_t_vs_equal_weight"]["control_sleeve_id"] == "lab/control/equal_weight"
 
 
@@ -508,7 +515,7 @@ def test_freeze_names_the_study_file(env, capsys):
     path = env["out"] / "lab_studies" / "l12_residual_momentum_backtest.json"
     assert path.exists()
     rep = json.loads(path.read_text())
-    assert rep["labels"]["treatment"] == "residual" and "guards" not in rep
+    assert rep["labels"]["treatment"] == "residual" and rep["guards"]["wave"] == "wave2"
 
 
 def test_coverage_only_flag_rules(env, capsys):
@@ -524,11 +531,10 @@ def test_scheduler_entry_shares_the_from2005_bars_and_is_outside_l9():
     assert ls.file_name("l12") == "l12_residual_momentum"
 
 
-def test_guard_summary_says_unavailable_for_a_group_with_no_guard_entry():
-    text = ls.guard_summary({})
-    assert "unavailable" in text and "fail" in text and "Holm fail" not in text
-    assert ls.guard_summary({"holm": {"passes": False}, "lottery": {"measurable": True, "passes": False}}).startswith(
-        "Holm fail, lottery fail")
+def test_guard_summary_says_unavailable_for_a_missing_entry_and_for_an_unmeasured_lottery():
+    assert "unavailable" in ls.guard_summary({}) and "Holm fail" not in ls.guard_summary({})
+    g = {"holm": {"passes": True}, "lottery": {"measurable": False, "passes": False}}
+    assert ls.guard_summary(g).startswith("Holm pass, lottery unavailable")
 
 
 def test_a_pass_freezes_l12_without_an_l9_window_and_l9_does_not_wait_for_it(tmp_path):
@@ -551,7 +557,9 @@ def test_a_pass_freezes_l12_without_an_l9_window_and_l9_does_not_wait_for_it(tmp
     assert _flag(read[0], "--bars-cache").endswith("from2005_bars_snapshot.pkl")
     assert _flag(read[0], "--guard-window-start") is not None
     note = (out / "lab_studies" / f"{name}_note.md").read_text()
-    assert "unavailable" in note and "Holm fail" not in note
+    assert "Holm pass, lottery unavailable" in note       # its own Holm family (m = 3); no draw yet
+    log = [json.loads(x) for x in (out / "lab_studies" / ls.LOG_FILE).read_text().splitlines()]
+    assert [x["guards"]["wave"] for x in log if x["trigger"].startswith("l12_residual_momentum")] == ["wave2", "wave2"]
     assert any(e.study == "l12" and e.kind == "guards" for e in events)
     # L9's own read still waits only for the m = 8 groups (L2 is cooling), not for L12.
     assert not (out / "lab_studies" / "l9_random_lottery_backtest.json").exists()

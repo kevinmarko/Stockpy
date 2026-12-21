@@ -296,3 +296,6 @@ signal close.
   (`data/eod_bar_store.py`): its last bar is mid-session. The store is seeded from the scheduler's
   `from2005_bars_2026-11-27.pkl` instead, and later runs read the store (`docs/experiments/lab_README.md`,
   2026-12-01). The frozen coverage and read above are unchanged and are not re-run.
+- 2026-12-17: wave 2 (L11 to L13) has its own 200-draw lottery table (`lab_lottery.draw_wave2_strategies`, seed
+  2026121601) scored on alpha against equal weight, registered in [lab_README.md](lab_README.md)'s note of this
+  date. **This file's 20-strategy table, its seed, its reads and its bar for L1 to L8 are unchanged.**

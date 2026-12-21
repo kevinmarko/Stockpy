@@ -244,3 +244,34 @@ or read. The rule above comes from the published issuance literature
 - 2026-12-20, later the same day (batch review 31; nothing above is edited, and no rule changes). A cover date later
   than the count's filed date (a source-data error) is capped at the filed date in `share_count_one_filing`. The
   cover-date split factor therefore never reads a split index from after the filing.
+
+- 2026-12-21 (operator decision; before the books are written; nothing above is edited): **no FMP market-value
+  cross-check.** The books use EDGAR share counts only, as the coverage pass does (the open method question
+  of the 2026-12-16 note, choice 3). The multi-class screen, the outlier rule and the 400-day age limit stay
+  the only filters. Also recorded: the operator's go-ahead of 2026-12-21 to build L11's books and scheduler
+  entry as a new strategy (backtest only; no paper arm).
+
+- 2026-12-21: **coverage pass, run on real data** (coverage only: no book, no return, no ranking read). Command:
+  `python scripts/lab_backtest.py --study l11 --coverage-only --json --end 2026-12-18` with the scheduler's
+  `from2005` bars snapshot, the lab candidates and exclusions files and a fresh EDGAR facts cache
+  (`l11_facts_2026-12-21.pkl`). Output archived as
+  `LOCAL_DATA_ROOT/output/lab_studies/l11_net_issuance_coverage_pass_2026-12-21.json`.
+  - **STOP rule: not triggered.** 15 usable years (2012 to 2026; at least 8 needed); median names ranked in the
+    usable quarters 379 (at least 25 needed); 0 member-quarters with a failed fetch, so the verdict is not
+    provisional. EDGAR facts: 784 requested, 724 with facts; names with no CIK or no facts are `no_facts`.
+  - Measured share by year (lowest quarter in brackets), mean names ranked: 2010 22% (0%), 104; 2011 60%
+    (48%), 266; 2012 75% (73%), 322; 2014 80% (79%), 346; 2016 82% (81%), 362; 2018 83% (83%), 377;
+    2020 87% (86%), 390; 2022 87% (87%), 391; 2024 88% (88%), 399; 2026 89% (89%), 396. 2005 to 2009 measure
+    nothing (pre-XBRL). Outliers dropped per rebalance: 0.25 to 6.25; 62 distinct names over the sample.
+    Share of members with a sector label: 74% (2005) to 90% (2024); unlabelled names are not ranked.
+  - So the comparison window under the registered rules starts in 2012, not 2011 as the power math assumed
+    (about 15 years; detectable ΔSR ≈ 2.487 × √0.3 / √15 ≈ 0.35 stays as registered).
+  - **Disclosed finding: the multi-class screen never fires on this data (0 names in every year).** The SEC
+    companyfacts feed omits dimensional facts, so a multi-class issuer's per-class `dei` cover counts are not
+    in it; those issuers fall back to the `us-gaap` instant, which is one total across classes. At
+    2025-06-30, 702 names used a single `dei` count, 17 the `us-gaap` total (for example GOOGL and NWSA) and 5
+    had none. A total across classes still measures net issuance; the risk is a total that mixes classes
+    differently between the two filings, which the outlier rule bounds. Three names carry implausible counts
+    (BRK-B 941,481 filed 2011; FOX and FOXA 1.0 filed 2019) and all are older than the 400-day age limit, so
+    they are `stale_shares`, not ranked. No rule or threshold changes; the read reports the us-gaap-fallback
+    count as exploratory context.

@@ -120,7 +120,7 @@ STUDY_COOLING_DAYS = {"l2": 7}
 # --- L12 (residual momentum vs L1's raw rule; operator OK to build 2026-12-21), appended so the
 # entries above stay untouched. Wave 2, backtest only: the read is frozen like any group's, but L12
 # is outside L9's 20-strategy lottery and the m = 8 Holm family, so the scheduler neither waits for
-# it before L9's read nor asks L9 for a window (the wave-2 guards are attached by lab_guards).
+# it before L9's read nor asks L9 for a window (its Holm m = 3 and 200-draw guards come from lab_guards).
 # Prices only, so it shares the from2005 bars snapshot with L1, L5 and L6.
 GROUP_ORDER += ("l12",)
 BARS_FAMILY["l12"] = "from2005"
@@ -589,8 +589,9 @@ class Scheduler:
         write_once(self.window_path(study), json.dumps(bt._jsonable(record), indent=2, sort_keys=True))
         return True
 
-    def log_guards(self, trigger: str) -> Dict[str, Any]:
-        guards = lab_guards.guard_report(self.output_dir)
+    def log_guards(self, trigger: str, current: Optional[Tuple[str, Dict[str, Any]]] = None) -> Dict[str, Any]:
+        """``current`` = ``(study file, frozen read)`` selects a wave-2 family's report."""
+        guards = lab_guards.guard_report(self.output_dir, current=current)
         line = {"at": self.now_utc.isoformat(), "trigger": trigger, "guards": guards}
         if not self.dry_run:
             self.studies_dir.mkdir(parents=True, exist_ok=True)
@@ -604,7 +605,7 @@ class Scheduler:
         if self.note_path(study).exists():
             return
         if file_name(study) == lab_guards.L4_FILE or file_name(study) not in lab_guards.GUARD_GROUP_FILES:
-            # Wave-2 groups (L12) are outside L9's lottery windows: no L9 window to build or wait for.
+            # Wave-2 groups (L12) have their own 200-draw table: no L9 window to build or wait for.
             # br018 (batch review 16, operator 2026-12-02): L4's guard B is its own 20 random
             # in/out rules (lab_guards.l4_random_rules_guard) and never reads L9's window, so an
             # L9 window failure must not hold L4's guard line and draft note. Only the L9 window
@@ -620,9 +621,12 @@ class Scheduler:
         # The freeze line was written when the read froze (freeze_read); this
         # line carries the guards once L9's window for the group exists (L4 has
         # none, but keeps the same trigger label: log consumers read it by name).
-        guards = self.log_guards(f"{file_name(study)} lottery window" if self.has_trigger(frozen_trigger)
-                                 else frozen_trigger)
         rep, _ = lab_guards.read_frozen(self.output_dir, file_name(study))
+        # A wave-2 group (L12) is in its own Holm family (m = 3): its report is built with its own read.
+        current = ((file_name(study), rep) if rep and lab_guards.family_of(file_name(study)) == "wave2"
+                   else None)
+        guards = self.log_guards(f"{file_name(study)} lottery window" if self.has_trigger(frozen_trigger)
+                                 else frozen_trigger, current)
         g = (guards.get("groups") or {}).get(file_name(study)) or {}
         text = draft_note(study, rep or {}, g, self.read_path(study), self.now_utc)
         if write_once(self.note_path(study), text):
@@ -738,9 +742,8 @@ def read_summary(rep: Dict[str, Any]) -> str:
 
 def guard_summary(g: Dict[str, Any]) -> str:
     if not g:
-        # A wave-2 group (L12) has no entry in the m = 8 guard report: its Holm and lottery guards
-        # are not attached yet, which is "unavailable", never a fail.
-        return "unavailable (the wave-2 Holm and lottery guards are not attached to this read; not a fail)"
+        # No guard entry at all (never a fail).
+        return "unavailable (no guard entry for this read; not a fail)"
     h = g.get("holm") or {}
     lot = g.get("lottery") or {}
     return (f"Holm {'pass' if h.get('passes') else 'fail'}, lottery "

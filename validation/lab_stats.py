@@ -54,6 +54,8 @@ __all__ = [
     "holm_thresholds",
     "holm_step_down",
     "beats_lottery",
+    "alpha_vs_control_bootstrap",
+    "percentile_rank",
 ]
 
 #: Fewer finite days than this is not enough to bootstrap honestly.
@@ -356,3 +358,112 @@ def beats_lottery(group_e_t_mean_annualized: Optional[float],
         "lottery_p90": bar,
         "reason": None,
     }
+
+
+# --- Wave-2 scoring amendments (lab_README.md, 2026-12-08, corrected the same day) ---------
+
+def alpha_vs_control_bootstrap(
+    treatment: pd.Series,
+    control: pd.Series,
+    *,
+    block_len: int = DEFAULT_BLOCK_LEN,
+    n_draws: int = DEFAULT_N_DRAWS,
+    seed: int = DEFAULT_SEED,
+) -> Dict[str, Any]:
+    """One-sided moving-block bootstrap test of ``alpha > 0`` against a control.
+
+    The primary metric of a risk-changing treatment (amendment (a), 2026-12-08):
+    alpha is the intercept of an OLS fit of the treatment's net daily return on
+    the control's, over their common finite days, annualized by 252. The test is
+    rule 7's: 20-day moving blocks of the **paired** days, one-sided. Each
+    resample refits beta and alpha together (the correction of 2026-12-08); beta
+    is never held at its full-sample value, so the spread of alpha includes the
+    uncertainty in beta. As in :func:`moving_block_bootstrap_mean` the resampled
+    alphas are centered on the observed alpha and
+
+        p_better = (1 + #{a*_b - a >= a}) / (1 + B)
+
+    over the resamples whose control had a usable variance (``n_draws_used``).
+
+    Honesty rules: fewer than ``MIN_OBS`` common finite days, or a control whose
+    variance is degenerate, returns ``None`` statistics with a reason. The
+    point estimate equals ``lab_price_books.beta_alpha`` on the same days.
+    """
+    block_len = max(1, int(block_len))
+    n_draws = int(n_draws)
+    frame = pd.concat([pd.Series(treatment, dtype=float).rename("t"),
+                       pd.Series(control, dtype=float).rename("c")], axis=1, join="inner")
+    frame = frame.replace([np.inf, -np.inf], np.nan).dropna()
+    n = len(frame)
+    out = _empty(n, block_len, n_draws, seed, "")
+    out.update({"reason": None, "beta": None, "alpha_daily": None, "alpha_annualized": None,
+                "n_draws_used": 0, "metric": "alpha_vs_control"})
+    out.pop("mean_daily"), out.pop("mean_annualized")  # this metric's keys are alpha_*
+    if n < MIN_OBS:
+        out["reason"] = f"only {n} finite days (< {MIN_OBS})"
+        return out
+    if n_draws < 1:
+        out["reason"] = "n_draws < 1"
+        return out
+    tv = frame["t"].to_numpy(dtype=float)
+    cv = frame["c"].to_numpy(dtype=float)
+    var_c = float(np.var(cv, ddof=0))
+    if not math.isfinite(var_c) or var_c < _DEGENERATE_STD ** 2:
+        out["reason"] = "the control's daily return has no variance, so beta is not defined"
+        return out
+    beta = float(np.mean((tv - tv.mean()) * (cv - cv.mean())) / var_c)
+    alpha = float(tv.mean() - beta * cv.mean())
+    block_len = min(block_len, n)
+    n_blocks = int(math.ceil(n / block_len))
+    offsets = np.arange(block_len)
+    rng = np.random.default_rng(int(seed))
+    alphas = np.empty(n_draws, dtype=float)
+    done = 0
+    while done < n_draws:
+        m = min(_CHUNK, n_draws - done)
+        starts = rng.integers(0, n - block_len + 1, size=(m, n_blocks))
+        idx = (starts[:, :, None] + offsets[None, None, :]).reshape(m, -1)[:, :n]
+        t, c = tv[idx], cv[idx]
+        tm, cm = t.mean(axis=1), c.mean(axis=1)
+        vc = ((c - cm[:, None]) ** 2).mean(axis=1)
+        cov = ((t - tm[:, None]) * (c - cm[:, None])).mean(axis=1)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            b = np.where(vc >= _DEGENERATE_STD ** 2, cov / vc, np.nan)
+        alphas[done:done + m] = tm - b * cm
+        done += m
+    alphas = alphas[np.isfinite(alphas)]
+    used = len(alphas)
+    if used < 1:
+        out["reason"] = "every resample's control had no variance"
+        return out
+    centered = alphas - alpha
+    out.update({
+        "beta": beta,
+        "alpha_daily": alpha,
+        "alpha_annualized": alpha * TRADING_DAYS_PER_YEAR,
+        "n_draws_used": int(used),
+        "p_better": (1.0 + float(np.sum(centered >= alpha))) / (1.0 + used),
+        "p_worse": (1.0 + float(np.sum(centered <= alpha))) / (1.0 + used),
+        "start": str(pd.Timestamp(frame.index[0]).date()) if isinstance(frame.index[0], (pd.Timestamp, np.datetime64)) else str(frame.index[0]),
+        "end": str(pd.Timestamp(frame.index[-1]).date()) if isinstance(frame.index[-1], (pd.Timestamp, np.datetime64)) else str(frame.index[-1]),
+    })
+    lo, hi = (float(v) * TRADING_DAYS_PER_YEAR for v in np.percentile(alphas, [5.0, 95.0]))
+    out["ci90_low_annualized"], out["ci90_high_annualized"] = lo, hi
+    return out
+
+
+def percentile_rank(value: Optional[float], sample: Sequence[Any]) -> Optional[float]:
+    """Where ``value`` sits among ``sample``: the share of finite sample values
+    strictly below it plus half the share equal to it, in [0, 1] (the mid-rank,
+    so a value tied with every draw is 0.5, never 0 or 1). ``None`` when the
+    value or the finite sample is missing. Non-finite sample values are left
+    out, never counted."""
+    if not _finite_number(value):
+        return None
+    good = [float(v) for v in sample if _finite_number(v)]
+    if not good:
+        return None
+    v = float(value)
+    below = sum(1 for x in good if x < v)
+    equal = sum(1 for x in good if x == v)
+    return (below + 0.5 * equal) / len(good)

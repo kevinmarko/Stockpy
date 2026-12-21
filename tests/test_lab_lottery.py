@@ -399,3 +399,89 @@ def test_the_lookahead_check_catches_a_planted_one_day_peek(monkeypatch, strat):
                                           strategies=[strat])["books"][strat.id].holdings)
     checked = fills[2::max(1, len(fills) // 6)][:6]
     assert not all(_decisions_ignore_data_from(bars, universe, f, [strat]) for f in checked)
+
+
+# --- Wave 2's 200-draw table and guard (lab_README.md, 2026-12-08 (c); registered 2026-12-17) ----
+
+def test_the_wave2_table_is_pinned_and_l9s_is_untouched():
+    import hashlib
+
+    table = ll.draw_wave2_strategies()
+    assert ll.WAVE2_SEED == 2026121601 and ll.WAVE2_N_STRATEGIES == 200 and len(table) == 200
+    assert len({s.as_tuple() for s in table}) == 200
+    assert [s.id for s in table[:2]] == ["R01", "R02"] and table[-1].id == "R200"
+    assert table[0].as_tuple() == ("high_proximity", 21, -1, 21, 50)
+    assert table[-1].as_tuple() == ("dollar_volume", 126, 1, 21, 25)
+    assert hashlib.sha256(repr([s.as_tuple() for s in table]).encode()).hexdigest() == \
+        "8a2276298e7c22e8b7a8df0629e7a1a9e80cf5bf2d01753f055e9c4309cd2b1e"
+    # L9's registered 20-strategy table is the same call as before and is not a prefix of wave 2's.
+    assert [s.as_tuple() for s in ll.draw_strategies()][0] == ("dollar_volume", 252, 1, 5, 50)
+    assert ll.N_STRATEGIES == 20 and ll.SEED == 2026112509
+    assert [s.as_tuple() for s in ll.draw_strategies()] != [s.as_tuple() for s in table[:20]]
+
+
+def _w2_book(returns: pd.Series, name: str = "b") -> lb.BookResult:
+    z = pd.Series(0.0, index=returns.index)
+    return lb.BookResult(name, returns, returns, z, z + 1.0, z)
+
+
+def _wave2_books(n=200, days=400, seed=0, alpha_scale=0.0001):
+    rng = np.random.default_rng(seed)
+    idx = pd.bdate_range("2015-01-02", periods=days)
+    ctrl = pd.Series(rng.normal(0.0004, 0.01, days), index=idx)
+    books = {}
+    for i in range(n):
+        r = 0.8 * ctrl + (i - n / 2) * alpha_scale / n + pd.Series(rng.normal(0, 0.003, days), index=idx)
+        books[f"R{i + 1:02d}"] = _w2_book(r)
+    return books, _w2_book(ctrl, "equal_weight"), idx
+
+
+def test_wave2_guard_passes_only_strictly_above_the_p90_of_200_alphas():
+    books, ctrl, idx = _wave2_books()
+    alphas = [ll.alpha_vs_equal_weight(b, ctrl, idx[0]) for b in books.values()]
+    p90 = float(np.percentile(alphas, 90))
+    hi = ll.wave2_lottery_guard(p90 + 1e-6, books, ctrl, idx[0])
+    assert hi["status"] == "measured" and hi["measurable"] and hi["passes"] is True
+    assert hi["lottery_p90"] == pytest.approx(p90) and hi["n_measured"] == 200 and hi["seed"] == ll.WAVE2_SEED
+    assert 0.89 < hi["percentile_rank"] < 0.93 and hi["metric"] == "alpha_vs_equal_weight"
+    tie = ll.wave2_lottery_guard(p90, books, ctrl, idx[0])
+    assert tie["measurable"] and tie["passes"] is False  # strictly above, never equal
+    low = ll.wave2_lottery_guard(float(np.median(alphas)), books, ctrl, idx[0])
+    assert low["passes"] is False and low["percentile_rank"] == pytest.approx(0.5, abs=0.01)
+
+
+def test_wave2_guard_is_unavailable_never_a_fail_when_it_cannot_be_measured():
+    books, ctrl, idx = _wave2_books()
+    short = dict(list(books.items())[:199])
+    for g in (ll.wave2_lottery_guard(0.5, short, ctrl, idx[0]),            # one draw short: never shrunk
+              ll.wave2_lottery_guard(None, books, ctrl, idx[0]),           # no group alpha
+              ll.wave2_lottery_guard(float("nan"), books, ctrl, idx[0]),
+              ll.wave2_lottery_guard(0.5, {}, ctrl, idx[0])):               # no draw yet
+        assert g["status"] == "unavailable" and g["measurable"] is False and g["passes"] is False
+        assert g["reason"].startswith("unavailable:") and g["lottery_p90"] is None and g["percentile_rank"] is None
+    assert "199 of 199" in ll.wave2_lottery_guard(0.5, short, ctrl, idx[0])["reason"]
+    # A window too short for any alpha leaves every draw unmeasurable.
+    assert ll.wave2_lottery_guard(0.5, books, ctrl, idx[-10])["status"] == "unavailable"
+
+
+def test_wave2_guard_does_not_fill_an_unmeasurable_draw():
+    books, ctrl, idx = _wave2_books()
+    broken = dict(books)
+    broken["R05"] = _w2_book(pd.Series(np.nan, index=idx))
+    g = ll.wave2_lottery_guard(0.5, broken, ctrl, idx[0])
+    assert g["status"] == "unavailable" and g["n_measured"] == 199 and g["n_strategies"] == 200
+    assert ll.wave2_lottery_guard(0.5, broken, ctrl, idx[0], min_strategies=199)["status"] == "measured"
+
+
+def test_wave2_guard_requires_exactly_the_registered_strategy_ids():
+    books, ctrl, idx = _wave2_books()
+    registered = [s.id for s in ll.draw_wave2_strategies()]
+    assert sorted(books) == sorted(registered) and ll.wave2_lottery_guard(0.5, books, ctrl, idx[0])["status"] == "measured"
+    wrong = {f"X{i:03d}": b for i, b in enumerate(books.values())}  # any 200 books are not the table
+    g = ll.wave2_lottery_guard(0.5, wrong, ctrl, idx[0])
+    assert g["status"] == "unavailable" and g["measurable"] is False and g["passes"] is False
+    assert "registered table" in g["reason"] and "200 unregistered" in g["reason"]
+    swapped = dict(books)
+    swapped["R999"] = swapped.pop("R05")
+    g = ll.wave2_lottery_guard(0.5, swapped, ctrl, idx[0])
+    assert g["status"] == "unavailable" and "1 missing, 1 unregistered" in g["reason"]
