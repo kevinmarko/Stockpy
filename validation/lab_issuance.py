@@ -4,8 +4,12 @@ coverage-only pass (``docs/experiments/l11_net_issuance.md``).
 Phase 1 of L11 (``.claude/lab_l11_phase1_coverage_implementation_plan.md``).
 This module measures each name's net issuance as it stood on a quarterly
 signal day and builds the coverage table, the usable-year count and the STOP
-verdict the study file asks for **before any return is computed**. There is no
-book, no return and no comparison here: the ``low_issuance`` book is a later PR.
+verdict the study file asks for **before any return is computed**. Since the
+operator's go-ahead of 2026-12-21 it also builds the books (:func:`l11_schedules`,
+:func:`build_l11_books`; the study file's dated note of 2026-12-21, later):
+quarterly, within each sector peer group the lowest 20% of issuance enters and
+a held name stays while in the group's lowest 40%, equal weight, fully
+invested; the opposite tail is the exploratory ``high_issuance`` book.
 
 Pure functions over EDGAR ``companyfacts`` dicts and price frames: no network,
 no database. ``scripts/lab_backtest.py --study l11 --coverage-only`` fetches
@@ -77,6 +81,16 @@ __all__ = [
     "coverage_by_sector",
     "usable_years",
     "stop_verdict",
+    "REBALANCE_MONTHS",
+    "TAILS",
+    "L11BookParams",
+    "rank_by_issuance",
+    "l11_schedules",
+    "first_fill_from",
+    "comparison_start",
+    "window_from_coverage",
+    "schedule_overlap",
+    "build_l11_books",
 ]
 
 #: Share count concepts, in L8's (``extract_shares``'s) order.
@@ -226,7 +240,7 @@ def issuance_asof(facts: Optional[Mapping[str, Any]], splits: Optional[pd.Series
     out: Dict[str, Any] = {"issuance": float("nan"), "status": None, "shares_new": None, "shares_new_filed": None,
                            "shares_new_cover": None, "shares_old": None, "shares_old_filed": None,
                            "shares_old_cover": None, "split_factor": None,
-                           "mixed_namespace": False, "gap_days": None}
+                           "mixed_namespace": False, "gap_days": None, "namespace": None}
 
     def done(status: str) -> Dict[str, Any]:
         out["status"] = status
@@ -246,6 +260,7 @@ def issuance_asof(facts: Optional[Mapping[str, Any]], splits: Optional[pd.Series
         return done("no_shares")
     filed_new = pd.Timestamp(new["filed"])
     out["shares_new"], out["shares_new_filed"] = new["value"], new["filed"]
+    out["namespace"] = new.get("namespace")
     if (day - filed_new).days > params.max_input_age_days:
         return done("stale_shares")
     old_as_of = (filed_new - timedelta(days=params.old_min_gap_days)).date()
@@ -309,8 +324,10 @@ def issuance_inputs_asof(facts: Mapping[str, Optional[Mapping[str, Any]]], split
             r["error"] = str(exc)
         rows[sym] = {"issuance": r["issuance"], "status": r["status"],
                      "mixed_namespace": bool(r.get("mixed_namespace")),
-                     "gap_days": r.get("gap_days") if r.get("gap_days") is not None else float("nan")}
-    return pd.DataFrame.from_dict(rows, orient="index", columns=["issuance", "status", "mixed_namespace", "gap_days"])
+                     "gap_days": r.get("gap_days") if r.get("gap_days") is not None else float("nan"),
+                     "namespace": r.get("namespace")}
+    return pd.DataFrame.from_dict(rows, orient="index",
+                                  columns=["issuance", "status", "mixed_namespace", "gap_days", "namespace"])
 
 
 # ---------------------------------------------------------------------------
@@ -466,3 +483,184 @@ def stop_verdict(coverage: Sequence[Mapping[str, Any]], params: L11Params = L11P
             "thresholds": {"usable_share": params.usable_share, "min_usable_years": params.min_usable_years,
                            "min_ranked_median": params.min_ranked_median},
             "reasons": reasons}
+
+
+# ---------------------------------------------------------------------------
+# The books (operator go-ahead of 2026-12-21; the study file's dated note of
+# 2026-12-21, later, fixes the choices below before any real data was read)
+# ---------------------------------------------------------------------------
+
+#: Signal months: the last session of March, June, September and December (L8's days).
+REBALANCE_MONTHS: Tuple[int, ...] = lab_value.REBALANCE_MONTHS
+#: The two tails a schedule pass builds: the treatment and the exploratory opposite tail.
+TAILS: Tuple[str, ...] = ("low_issuance", "high_issuance")
+#: ``issuance_asof``'s namespace for a count that fell back to the us-gaap instant.
+US_GAAP = "us-gaap"
+
+
+@dataclass(frozen=True)
+class L11BookParams:
+    """The ``low_issuance`` book's constants (study file, 2026-12-08 and the
+    dated note of 2026-12-21, later). Fixed; never tuned."""
+
+    #: A group enters its lowest ``enter_frac`` (``lab_value.round_count``: half up, at least one) ...
+    enter_frac: float = 0.2
+    #: ... and keeps a held name while it is in the group's lowest ``exit_frac``.
+    exit_frac: float = 0.4
+    #: The comparison starts at the first fill on or after this day at which both arms
+    #: hold names (2012 is the first usable year, the coverage note of 2026-12-21) ...
+    study_start: str = "2012-01-01"
+    #: ... never before the registration's floor.
+    registered_floor: str = "2010-01-01"
+
+
+def rank_by_issuance(inputs: pd.DataFrame, groups: Mapping[str, Sequence[str]], *,
+                     lowest_first: bool = True) -> Dict[str, List[str]]:
+    """Each peer group's ``ok`` names by issuance, lowest first (``lowest_first``)
+    or highest first, ties by symbol (``lab_books.rank_members``). A name that
+    is not ``ok`` or is in no group is not ranked, never given a filler value."""
+    from validation.lab_books import rank_members
+
+    ok = inputs.index[inputs["status"] == "ok"]
+    iss = inputs.loc[ok, "issuance"].astype(float)
+    score = -iss if lowest_first else iss
+    return {g: rank_members(score, [m for m in ms if m in score.index]) for g, ms in groups.items()}
+
+
+def l11_schedules(raw_close: pd.DataFrame, adj_close: pd.DataFrame,
+                  universe: Mapping[pd.Timestamp, Sequence[str]],
+                  facts: Mapping[str, Optional[Mapping[str, Any]]], sector_of: Mapping[str, Any], *,
+                  params: L11Params = L11Params(), book_params: L11BookParams = L11BookParams(),
+                  exec_lag: int = 1,
+                  peer_groups_fn: Optional[Callable[[Mapping[str, Any]], Dict[str, List[str]]]] = None
+                  ) -> Dict[str, Any]:
+    """The fill-day targets of ``low_issuance`` (the treatment) and
+    ``high_issuance`` (the exploratory opposite tail). ``universe`` maps each
+    quarterly signal day to its members; issuance is read as of that day's
+    close (:func:`issuance_inputs_asof`, filed dates only), ranked within each
+    ``sector_peer_groups`` group of that day's members, banded per group
+    (``lab_value.group_banded_selection``), equal weight across every held
+    name, filled ``exec_lag`` sessions later. ``adj_close``'s index is the
+    calendar. Computes no return.
+
+    The log has one row per signal: members, measured, ranked, groups, held per
+    tail, outliers dropped, and the us-gaap-fallback counts (ranked names, and
+    low_issuance's held names, whose newer count is the us-gaap instant)."""
+    from validation.lab_books import _equal_weights, fill_days
+
+    peer_groups_fn = peer_groups_fn or _default_peer_groups
+    cal = pd.DatetimeIndex(adj_close.index)
+    raw = raw_close.reindex(cal)
+    splits = lab_quality.split_index(raw, adj_close, params.split_threshold)
+    signals = sorted(pd.Timestamp(d) for d in universe)
+    fills = fill_days(cal, signals, exec_lag)
+    sched: Dict[str, Dict[pd.Timestamp, Dict[str, float]]] = {t: {} for t in TAILS}
+    held: Dict[str, List[str]] = {t: [] for t in TAILS}
+    log: List[Dict[str, Any]] = []
+    memo = ShareCountMemo()
+    for s in signals:
+        if s not in fills:
+            continue
+        members = [str(m) for m in universe[s]]
+        if not members:
+            continue
+        inputs = issuance_inputs_asof(facts, splits, members, s, params, memo=memo)
+        groups = peer_groups_fn({m: sector_of.get(m) for m in members})
+        ranked_low = rank_by_issuance(inputs, groups, lowest_first=True)
+        ranked_high = rank_by_issuance(inputs, groups, lowest_first=False)
+        for tail, ranked in (("low_issuance", ranked_low), ("high_issuance", ranked_high)):
+            held[tail] = lab_value.group_banded_selection(ranked, held[tail], book_params.enter_frac,
+                                                          book_params.exit_frac)
+            sched[tail][fills[s]] = _equal_weights(held[tail])
+        ranked_names = {m for v in ranked_low.values() for m in v}
+        gaap = set(inputs.index[inputs["namespace"] == US_GAAP])
+        log.append({
+            "signal_day": s.strftime("%Y-%m-%d"),
+            "fill_day": fills[s].strftime("%Y-%m-%d"),
+            "members": len(members),
+            "measured": int((inputs["status"] == "ok").sum()),
+            "ranked": len(ranked_names),
+            "groups": int(sum(1 for v in ranked_low.values() if v)),
+            "held_low_issuance": len(held["low_issuance"]),
+            "held_high_issuance": len(held["high_issuance"]),
+            "outliers": int((inputs["status"] == "outlier").sum()),
+            "us_gaap_fallback_ranked": len(ranked_names & gaap),
+            "us_gaap_fallback_held": len(set(held["low_issuance"]) & gaap),
+        })
+    return {"schedules": sched, "log": log}
+
+
+def first_fill_from(schedule: Mapping[pd.Timestamp, Mapping[str, float]], floor: Any) -> Optional[pd.Timestamp]:
+    """The first fill on or after ``floor`` that holds names, else None."""
+    floor = pd.Timestamp(floor)
+    return next((pd.Timestamp(f) for f in sorted(schedule) if schedule[f] and pd.Timestamp(f) >= floor), None)
+
+
+def comparison_start(calendar: pd.DatetimeIndex, treatment_schedule: Mapping[pd.Timestamp, Mapping[str, float]],
+                     control_start: Optional[pd.Timestamp],
+                     book_params: L11BookParams = L11BookParams()) -> Optional[pd.Timestamp]:
+    """The session after the later of (the treatment's first fill on or after
+    ``study_start``, never before ``registered_floor``, that holds names) and
+    the control's first fill: both arms invested, as ``_later_start``. None
+    when either arm never holds names."""
+    floor = max(pd.Timestamp(book_params.study_start), pd.Timestamp(book_params.registered_floor))
+    first = first_fill_from(treatment_schedule, floor)
+    if first is None or control_start is None:
+        return None
+    t = max(first, pd.Timestamp(control_start))
+    cal = pd.DatetimeIndex(calendar)
+    later = cal[cal > t]
+    return pd.Timestamp(later[0]) if len(later) else None
+
+
+def window_from_coverage(coverage: Sequence[Mapping[str, Any]], params: L11Params = L11Params()) -> Dict[str, Any]:
+    """The comparison floor the coverage table itself implies: January 1 of the
+    first usable year (never before ``params.study_start``). Reported beside
+    ``L11BookParams.study_start``; a mismatch is reported, never acted on."""
+    years = usable_years(coverage, params)
+    if not years:
+        return {"first_usable_year": None, "start_date": None}
+    start = max(pd.Timestamp(f"{min(years)}-01-01"), pd.Timestamp(params.study_start))
+    return {"first_usable_year": int(min(years)), "start_date": start.strftime("%Y-%m-%d")}
+
+
+def schedule_overlap(a: Mapping[pd.Timestamp, Mapping[str, float]],
+                     b: Mapping[pd.Timestamp, Mapping[str, float]]) -> Dict[str, Any]:
+    """Names shared by two books, from names alone: at each of ``a``'s fills,
+    the share of ``a``'s names held by ``b``'s latest fill on or before it.
+    ``None`` when the two never hold names at the same time."""
+    b_days = sorted(pd.Timestamp(d) for d in b)
+    shares: List[float] = []
+    for f in sorted(pd.Timestamp(d) for d in a):
+        names = set(a[f])
+        i = bisect.bisect_right(b_days, f)
+        if not names or i == 0:
+            continue
+        other = set(b[b_days[i - 1]])
+        if other:
+            shares.append(len(names & other) / len(names))
+    return {"fills_compared": len(shares), "mean_share_of_names_shared": float(np.mean(shares)) if shares else None}
+
+
+def build_l11_books(raw_close: pd.DataFrame, adj_close: pd.DataFrame,
+                    universe: Mapping[pd.Timestamp, Sequence[str]],
+                    facts: Mapping[str, Optional[Mapping[str, Any]]], sector_of: Mapping[str, Any],
+                    cost_model: Any, *, sleeve_cash: float = 5_000.0, params: L11Params = L11Params(),
+                    book_params: L11BookParams = L11BookParams(),
+                    peer_groups_fn: Optional[Callable[[Mapping[str, Any]], Dict[str, List[str]]]] = None
+                    ) -> Dict[str, Any]:
+    """``low_issuance`` and ``high_issuance``, net of ``TieredCostModel`` costs
+    (as-traded closes price the trades, adjusted closes give the returns), each
+    simulated from its first fill that holds names. The comparison start needs
+    the control too, so it is set by the caller (:func:`comparison_start`)."""
+    from validation.lab_books import simulate_book
+    from validation.lab_price_books import from_first_holding
+
+    built = l11_schedules(raw_close, adj_close, universe, facts, sector_of, params=params,
+                          book_params=book_params, peer_groups_fn=peer_groups_fn)
+    trade = raw_close.reindex(adj_close.index)
+    books = {t: simulate_book(t, adj_close, from_first_holding(built["schedules"][t]), sleeve_cash=sleeve_cash,
+                              cost_model=cost_model, trade_prices=trade)
+             for t in TAILS}
+    return {"books": books, "schedules": built["schedules"], "log": built["log"], "params": params,
+            "book_params": book_params}

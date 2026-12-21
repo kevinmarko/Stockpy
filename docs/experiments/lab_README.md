@@ -178,7 +178,7 @@ README.md ledger.
 | L8 | Sector-neutral earnings yield vs the equal-weight universe | lab sleeves + backtest | registered 2026-11-25 (added later) | [l8_value.md](l8_value.md) |
 | L9 | 20 seeded random strategies: the luck benchmark, never adopted | backtest only | registered 2026-11-25 (added later) | [l9_random_lottery.md](l9_random_lottery.md) |
 | L10 | Insider purchase-count entry tilt and abnormal-selling exit flag, from FMP quarterly counts | backtest only | registered 2026-12-01; no paper arm unless a later amendment after a pass says so | [l10_insider.md](l10_insider.md) |
-| L11 | Lowest net share issuance per sector (EDGAR share counts) vs the equal-weight universe | backtest only | registered 2026-12-08; wave 2; no paper arm unless a later amendment after a pass says so | [l11_net_issuance.md](l11_net_issuance.md) |
+| L11 | Lowest net share issuance per sector (EDGAR share counts) vs the equal-weight universe | backtest only | registered 2026-12-08; wave 2; coverage pass 2026-12-21 (STOP not triggered); books and scheduler entry built 2026-12-21 (read not yet frozen); no paper arm unless a later amendment after a pass says so | [l11_net_issuance.md](l11_net_issuance.md) |
 | L12 | Residual (market-adjusted) 12-1 momentum vs raw 12-1 momentum | backtest only | registered 2026-12-08; wave 2; no paper arm unless a later amendment after a pass says so | [l12_residual_momentum.md](l12_residual_momentum.md) |
 | L13 | Top announcement-return events vs all recent reporters, an L7 replication that needs no analyst estimates | backtest only | registered 2026-12-08; wave 2; no paper arm unless a later amendment after a pass says so | [l13_announcement_return.md](l13_announcement_return.md) |
 

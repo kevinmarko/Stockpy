@@ -275,3 +275,50 @@ or read. The rule above comes from the published issuance literature
     (BRK-B 941,481 filed 2011; FOX and FOXA 1.0 filed 2019) and all are older than the 400-day age limit, so
     they are `stale_shares`, not ranked. No rule or threshold changes; the read reports the us-gaap-fallback
     count as exploratory context.
+
+- 2026-12-21, later (the books' choices, fixed before any book reads real data; nothing above is edited, and no
+  rule, threshold or registered date changes). Written with the book code (`validation/lab_issuance.py::l11_schedules`
+  / `build_l11_books`, `scripts/lab_backtest.py::run_l11`, plan `.claude/lab_wave2_l11_books_implementation_plan.md`).
+  No L11 return, rank or Sharpe on real data had been computed or read when this was written; the code was tested on
+  synthetic frames only. The choices the file still left open:
+  1. **Signal and fill days.** The Timing bullet governs the backtest: signal at the last session of March, June,
+     September and December (`lab_value.REBALANCE_MONTHS`, L8's days), trade at the next session's close, returns
+     from the session after. The arm table's "first regular-hours cycle of January, April, July and October" is the
+     same rebalance seen from a paper sleeve, which this group does not have.
+  2. **Ranking and the band.** Issuance is read by the existing `issuance_inputs_asof` (statuses unchanged); only
+     `ok` names rank. Peer groups are `sector_peer_groups` of the signal day's members (thin sectors pooled as L3 and
+     L8; no label, no group), and a group ranks its `ok` members, lowest issuance first, ties by symbol. A group
+     enters its lowest 20% (`lab_value.round_count`: rounded half up, at least one name) and keeps a held name while
+     it is in the group's lowest 40% (`lab_value.group_banded_selection`, L8's band code). A held name that is no
+     longer ranked (unmeasured, no group, out of the universe) is sold. Equal weight across every held name, fully
+     invested. The book is simulated from its first fill that holds names, so the band has its history by the time
+     the comparison starts.
+  3. **The comparison start is 2012-01-01** (`L11BookParams.study_start`): the first fill on or after it at which both
+     arms hold names, read from the session after (`lab_price_books._later_start`'s rule). The registration's
+     "on or after 2010-01-01" is kept as the floor, and the coverage note above already records that under the
+     registered rules the window starts in 2012 (2010 and 2011 are not usable years). The read recomputes the first
+     usable year from its own coverage table and reports whether it still says 2012 (`window_matches_registered`);
+     a mismatch is reported, never acted on.
+  4. **The STOP rule is applied again inside the read**, from the read's own coverage table: if it says stop, no
+     book is simulated and no return is computed (the primary read is "unavailable"). A failed EDGAR fetch refuses
+     the freeze (as L7 and L8: `FETCHED_INPUTS["l11"] = ("facts",)`), so a provisional coverage verdict can never be
+     frozen.
+  5. **Guards: the wave-2 family.** The primary is raw d_t = low_issuance − equal_weight (not a risk-changing
+     treatment; no alpha metric). Holm reads it in `lab_guards.WAVE2_GROUP_FILES` (L11 to L13, m = 3). Guard B is
+     `lab_lottery.wave2_lottery_guard`: low_issuance's annualized alpha against `lab/control/equal_weight` over the
+     comparison window, against the 90th percentile of the 200 registered wave-2 strategies' alpha against the same
+     book over the same window, the strategies built on the equal-weight book's monthly universe and bars. Fewer
+     than 200 measurable draws is "unavailable", never a failure. The wave-1 `e_t_vs_equal_weight` block is carried
+     too (as L8), for the log only.
+  6. **Gate:** both arms (low_issuance and equal_weight), as L8.
+  7. **Exploratory, none of which can change the decision:** the opposite tail is the highest-issuance fifth under
+     the same rules and band (`high_issuance`) against equal weight; beta and alpha of each arm on the other
+     (`lab_price_books.beta_alpha`); turnover (cost-weighted per fill, and the share of names replaced); the arm
+     against `lab/control/random`; the 2015 to 2026 sub-period; and, per rebalance, the count of ranked names (and of
+     held names) whose newer count is the us-gaap instant (the us-gaap-fallback count promised above), with the
+     outliers dropped. **Overlap with L3's and L8's books is not computed by this read**: it needs those groups'
+     books, and L8's needs the FMP market values this group does not fetch (the no-cross-check decision above). It is
+     reported as "not computed", never estimated.
+  8. **Scheduler:** `scripts/lab_scheduler.py` drives L11 on the `from2005` bars family (the coverage pass's) with
+     its own EDGAR cache (`l11_facts_<end>.pkl`). The read freezes once, through the nightly scheduler; no paper arm
+     or sleeve exists (`execution/lab_eligibility.py` does not list it).

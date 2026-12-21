@@ -292,10 +292,10 @@ STUDY_FILES["l10"] = "l10_insider"
 DEFAULT_STARTS["l10"] = "2004-01-01"
 COVERAGE_STUDIES += ("l10",)
 # --- end L10
-# --- L11 (net share issuance; docs/experiments/l11_net_issuance.md): the coverage-only pass
-# (validation/lab_issuance.py). Its return books are a later PR, so without --coverage-only it
-# refuses, as L10 does; it has no freeze and no scheduler entry. Data starts 2005 so the pass reuses
-# the from2005 bars cache (the study file's dated note of 2026-12-16).
+# --- L11 (net share issuance; docs/experiments/l11_net_issuance.md): the coverage-only pass and,
+# since the operator's go-ahead of 2026-12-21, the low_issuance read (run_l11; wave 2's Holm family
+# and 200-draw lottery, scripts/lab_guards.py). Data starts 2005 so it reuses the from2005 bars
+# cache (the study file's dated note of 2026-12-16).
 STUDIES += ("l11",)
 STUDY_FILES["l11"] = "l11_net_issuance"
 DEFAULT_STARTS["l11"] = "2005-01-01"
@@ -356,6 +356,8 @@ PIT_REVIEW_EXIT = 5
 #: non-registered ``--start`` (review lr011; the reads of L1, L3, L5, L6 and L9
 #: froze before this rule, through the scheduler, which passes neither).
 FETCHED_INPUTS: Dict[str, Tuple[str, ...]] = {"l7": ("events",), "l8": ("facts", "market_caps")}
+# L11's read (2026-12-21): a failed EDGAR fetch refuses the freeze, as L7 and L8.
+FETCHED_INPUTS["l11"] = ("facts",)
 
 
 # ---------------------------------------------------------------------------
@@ -1787,6 +1789,149 @@ def run_l11_coverage(data: Dict[str, Any], u: Dict[str, Any], facts: Dict[str, A
     }
 
 
+def wave2_lottery_books(data: Dict[str, Any], ew_universe: Dict[str, Any], cost_model: Any, *,
+                        strategies: Optional[Sequence["lab_lottery.LotteryStrategy"]] = None
+                        ) -> Dict[str, "lab_books.BookResult"]:
+    """Wave 2's registered random strategies (``lab_lottery.draw_wave2_strategies``,
+    200 of them) on the equal-weight book's monthly universe and bars, net of
+    costs, for guard B of a wave-2 read (lab_README.md, 2026-12-08 (c)).
+
+    Built one (factor, lookback) family at a time so only one wide factor frame
+    is held at once (200 strategies share at most 30 such frames)."""
+    cal = ew_universe["calendar"]
+    cols = data["adj_close"].columns
+    bars = lab_lottery.LotteryBars(
+        adj_close=data["adj_close"].reindex(cal),
+        raw_close=data["raw_close"].reindex(index=cal, columns=cols),
+        volume=data["raw_volume"].reindex(index=cal, columns=cols),
+    )
+    strategies = list(strategies) if strategies is not None else lab_lottery.draw_wave2_strategies()
+    families: Dict[Tuple[str, int], List[Any]] = {}
+    for st in strategies:
+        families.setdefault((st.factor, st.lookback), []).append(st)
+    books: Dict[str, lab_books.BookResult] = {}
+    for fam in families.values():
+        sch = lab_lottery.lottery_schedules(bars, ew_universe["universe"], fam)
+        for st in fam:
+            books[st.id] = lab_books.simulate_book(st.id, bars.adj_close,
+                                                   lab_price_books.from_first_holding(sch["schedules"][st.id]),
+                                                   cost_model, SLEEVE_CASH, bars.raw_close)
+    return books
+
+
+def run_l11(data: Dict[str, Any], u: Dict[str, Any], ew_universe: Dict[str, Any], facts: Dict[str, Any],
+            sector_of: Dict[str, str], cost_model: Any, *,
+            seed: int = lab_stats.DEFAULT_SEED, n_draws: int = lab_stats.DEFAULT_N_DRAWS,
+            gate: Optional[Callable[..., Dict[str, Any]]] = None,
+            peer_groups_fn: Optional[Callable[..., Any]] = None,
+            guard_start: Optional[pd.Timestamp] = None,
+            params: Optional[lab_issuance.L11Params] = None,
+            book_params: Optional[lab_issuance.L11BookParams] = None,
+            lottery_strategies: Optional[Sequence[Any]] = None) -> Dict[str, Any]:
+    """L11's books and read (``docs/experiments/l11_net_issuance.md``, dated note of
+    2026-12-21, later): low_issuance (quarterly, sector-neutral, 20/40 band)
+    against the shared monthly ``lab/control/equal_weight``; primary raw d_t.
+
+    The STOP rule is applied again from this read's own coverage table first:
+    if it stops, no book is simulated and no return is computed. Both arms are
+    gated; guard B is wave 2's 200-draw lottery (alpha against equal weight).
+    The opposite tail, beta/alpha, turnover, the random control and the 2015+
+    sub-period are exploratory."""
+    params = params or lab_issuance.L11Params()
+    book_params = book_params or lab_issuance.L11BookParams()
+    cal = u["calendar"]
+    closes = data["adj_close"].reindex(cal)
+    raw = data["raw_close"].reindex(cal)
+    rows = lab_issuance.l11_coverage(raw, closes, u["universe"], facts, sector_of, params=params,
+                                     peer_groups_fn=peer_groups_fn)
+    stop = lab_issuance.stop_verdict(rows, params)
+    window = lab_issuance.window_from_coverage(rows, params)
+    report: Dict[str, Any] = {
+        "study": STUDY_FILES["l11"],
+        "wave": "wave2",
+        "labels": {"treatment": "low_issuance", "control": "equal_weight"},
+        "control_sleeve_id": lab_price_books.EQUAL_WEIGHT_SLEEVE_ID,
+        "primary": "d_t = low_issuance - equal_weight, net daily return (raw; not a risk-changing treatment)",
+        "params": asdict(params),
+        "book_params": asdict(book_params),
+        "registered_start": book_params.study_start,
+        "window_recomputed": window,
+        "window_matches_registered": window.get("start_date") == book_params.study_start,
+        "universe": _universe_block(u),
+        "equal_weight_universe": _universe_block(ew_universe),
+        "issuance_coverage": lab_issuance.coverage_by_year(rows, params),
+        "issuance_by_sector": lab_issuance.coverage_by_sector(rows),
+        "stop_rule": stop,
+        "share_class_screen": "EDGAR counts only: multi-class screen, outlier rule, 400-day age limit "
+                              "(no FMP cross-check; l11_net_issuance.md, 2026-12-21)",
+        "sectors": _sector_coverage(u["members"], sector_of),
+        "l11_inputs": {"edgar_symbols_with_facts": int(sum(1 for f in facts.values() if f))},
+    }
+    unavailable = {"d_t": {"reason": ""}, "years": None, "rho": None, "detectable_sharpe_gain": None,
+                   "sharpe_treatment": None, "sharpe_control": None, "max_drawdown_treatment": None,
+                   "max_drawdown_control": None, "metric": "raw_d_t"}
+    if stop["stop"]:
+        report["comparison_start"] = None
+        report["primary_read"] = {**unavailable, "d_t": {"reason": "unavailable: the STOP rule stopped the group ("
+                                                         + "; ".join(stop["reasons"]) + "); no return computed"}}
+        report["subperiod_2015"] = {"d_t": {}}
+        return report
+    built = lab_issuance.build_l11_books(raw, closes, u["universe"], facts, sector_of, cost_model,
+                                         sleeve_cash=SLEEVE_CASH, params=params, book_params=book_params,
+                                         peer_groups_fn=peer_groups_fn)
+    books: Dict[str, lab_books.BookResult] = dict(built["books"])
+    books["equal_weight"] = equal_weight_book(data, ew_universe, cost_model)
+    ecal = ew_universe["calendar"]
+    books["control"] = lab_books.simulate_book(
+        "control", data["adj_close"].reindex(ecal), lab_price_books.random_schedule(ecal, ew_universe["universe"]),
+        cost_model, SLEEVE_CASH, data["raw_close"].reindex(ecal))
+    sched = built["schedules"]
+    t0 = lab_issuance.comparison_start(cal, sched["low_issuance"], books["equal_weight"].start, book_params)
+    report["comparison_start"] = str(t0.date()) if t0 is not None else None
+    report["selection_log"] = built["log"]
+    if t0 is None:
+        report["primary_read"] = {**unavailable, "d_t": {"reason": "unavailable: low_issuance never held a name "
+                                                         f"from {book_params.study_start}, or the equal-weight "
+                                                         "arm was never invested"}}
+        report["subperiod_2015"] = {"d_t": {}}
+        return report
+    sub0 = max(pd.Timestamp(SUBPERIOD_START), t0)
+    low, ew = books["low_issuance"], books["equal_weight"]
+    primary = compare(low.returns, ew.returns, t0, seed, n_draws)
+    primary["metric"] = "raw_d_t"
+    group_alpha = lab_lottery.alpha_vs_equal_weight(low, ew, t0)
+    lottery = lab_lottery.wave2_lottery_guard(
+        group_alpha, wave2_lottery_books(data, ew_universe, cost_model, strategies=lottery_strategies), ew, t0)
+    lottery.pop("alphas", None)  # 200 numbers; the guard keeps p90, rank and counts
+    report.update({
+        "primary_read": primary,
+        "subperiod_2015": compare(low.returns, ew.returns, sub0, seed, n_draws),
+        "exploratory": {
+            "gross_d_t": compare(low.gross_returns, ew.gross_returns, t0, seed, n_draws),
+            "opposite_tail_high_issuance_vs_equal_weight": compare(books["high_issuance"].returns, ew.returns, t0,
+                                                                   seed, n_draws),
+            "low_issuance_vs_control": compare(low.returns, books["control"].returns, t0, seed, n_draws),
+            "beta_alpha_low_issuance_on_equal_weight": lab_price_books.beta_alpha(low.returns, ew.returns, t0),
+            "beta_alpha_equal_weight_on_low_issuance": lab_price_books.beta_alpha(ew.returns, low.returns, t0),
+            "name_turnover": {t: lab_price_books.name_turnover(sched[t]) for t in lab_issuance.TAILS},
+            "us_gaap_fallback_by_rebalance": [{k: r[k] for k in ("signal_day", "ranked", "us_gaap_fallback_ranked",
+                                                                 "held_low_issuance", "us_gaap_fallback_held")}
+                                              for r in built["log"]],
+            "overlap_with_l3_quality": "not computed: needs L3's books, which this read does not build",
+            "overlap_with_l8_value": ("not computed: needs L8's books, which need the FMP market values L11 "
+                                      "does not fetch (l11_net_issuance.md, 2026-12-21)"),
+        },
+        "arms": {k: b.summary(t0) for k, b in books.items()},
+        "guard_inputs": {
+            "e_t_vs_equal_weight": equal_weight_guard_input(low, ew, t0, guard_start, seed=seed, n_draws=n_draws),
+            "wave2_lottery": lottery,
+        },
+    })
+    if gate is not None:
+        report["gate"] = {arm: gate(books[arm], t0) for arm in ("low_issuance", "equal_weight")}
+    return report
+
+
 def _comparison_start(books: Sequence["lab_books.BookResult"], calendar: pd.DatetimeIndex,
                       floor: str) -> Optional[pd.Timestamp]:
     """The first session on or after ``floor`` on which every book has started."""
@@ -2923,10 +3068,6 @@ def main(argv: Optional[Sequence[str]] = None, *, fetch: Optional[BarsFetcher] =
         print("--study l10: only --coverage-only runs (a backtest, if any, needs a dated amendment "
               "after the coverage note)", file=sys.stderr)
         return 1
-    if args.study == "l11" and not args.coverage_only:
-        print("--study l11: only --coverage-only runs (the low_issuance book is a later PR, after the "
-              "coverage note; l11_net_issuance.md)", file=sys.stderr)
-        return 1
     export_sha: Optional[str] = None
     if args.study == "l10":
         if args.insider_export is None:
@@ -3071,9 +3212,15 @@ def main(argv: Optional[Sequence[str]] = None, *, fetch: Optional[BarsFetcher] =
                                       args.facts_cache, kind="edgar_l11_issuance_facts", as_of=args.end,
                                       keep=bool)
             fetch_block = {"facts": fetch_failures(facts, u["members"])}
-            report = run_l11_coverage(data, u, facts,
-                                      sector_of if sector_of is not None else default_sector_map(),
-                                      peer_groups_fn=peer_groups_fn)
+            if args.freeze and _refuse_freeze(args.study, fetch_block, args.json):
+                return FREEZE_REFUSED_EXIT
+            sectors = sector_of if sector_of is not None else default_sector_map()
+            if args.coverage_only:
+                report = run_l11_coverage(data, u, facts, sectors, peer_groups_fn=peer_groups_fn)
+            else:
+                report = run_l11(data, u, price_universe(data, exclusions, ex_sha), facts, sectors, cost_model,
+                                 n_draws=args.n_draws, gate=gate, peer_groups_fn=peer_groups_fn,
+                                 guard_start=guard_start)
         elif args.study == "l8":
             u = l8_universe(data, exclusions, ex_sha)
             facts = load_symbol_cache(u["members"], value_facts_fetch or edgar_fetch_value_facts,

@@ -117,6 +117,21 @@ EXTRA_CACHES["l2"] = ("--facts-cache", "l2_facts")
 STUDY_COOLING_DAYS = {"l2": 7}
 # --- end L2
 
+# --- L11 (net share issuance; operator go-ahead 2026-12-21, l11_net_issuance.md), appended so
+# the entries above stay untouched. Its bars are the from2005 snapshot its coverage pass used;
+# its trimmed EDGAR share counts have their own dated cache (never L3's or L8's file). It is in
+# wave 2's Holm family (lab_guards.WAVE2_GROUP_FILES): its guard B is the 200-draw lottery its
+# read carries, so it never needs L9's window, and L9's read never waits for it.
+GROUP_ORDER += ("l11",)
+BARS_FAMILY["l11"] = "from2005"
+EXTRA_CACHES["l11"] = ("--facts-cache", "l11_facts")
+# --- end L11
+
+
+def is_wave2(study: str) -> bool:
+    """Whether ``study`` is in wave 2's Holm family (L11 to L13)."""
+    return lab_guards.family_of(bt.STUDY_FILES.get(study)) == "wave2"
+
 LOG_FILE = "lab_guards_log.jsonl"
 CANDIDATES_FILE = "lab_candidates.txt"
 EXCLUSIONS_FILE = "lab_exclusions.txt"
@@ -437,8 +452,11 @@ class Scheduler:
             return None, "L9's frozen coverage has no common start"
         return str(start), None
 
-    def freeze_read(self, study: str, end: date, guard_start: str) -> bool:
-        argv = self.argv(study, end, "--freeze", "--guard-window-start", guard_start)
+    def freeze_read(self, study: str, end: date, guard_start: Optional[str]) -> bool:
+        # A wave-2 read carries its own 200-draw guard; L9's start only places its
+        # (log-only) e_t_vs_equal_weight block, so it is passed when known.
+        extra = ("--freeze",) + (("--guard-window-start", guard_start) if guard_start else ())
+        argv = self.argv(study, end, *extra)
         if self.pit_release_path(study).exists():
             argv.append("--accept-pit-coverage")
         if self.dry_run:
@@ -463,7 +481,7 @@ class Scheduler:
         # later: a failed L9 window must not hold back or move a group's start.
         try:
             if not self.has_trigger(f"{file_name(study)} frozen"):
-                self.log_guards(f"{file_name(study)} frozen")
+                self.log_guards(f"{file_name(study)} frozen", study=study)
         except Exception as exc:  # noqa: BLE001 -- finish_group logs it again if this failed
             logger.error("%s: guard log line at freeze failed: %s", study, exc, exc_info=True)
         return True
@@ -580,8 +598,15 @@ class Scheduler:
         write_once(self.window_path(study), json.dumps(bt._jsonable(record), indent=2, sort_keys=True))
         return True
 
-    def log_guards(self, trigger: str) -> Dict[str, Any]:
-        guards = lab_guards.guard_report(self.output_dir)
+    def log_guards(self, trigger: str, study: Optional[str] = None) -> Dict[str, Any]:
+        """One guards-log line. Wave 1 (L1 to L8) by default; a wave-2 group's
+        line holds its own family (L11 to L13), from its frozen read."""
+        if study is not None and is_wave2(study):
+            rep, err = lab_guards.read_frozen(self.output_dir, file_name(study))
+            guards = (lab_guards.guard_report(self.output_dir, current=(file_name(study), rep))
+                      if rep is not None and not err else lab_guards.guard_report(self.output_dir))
+        else:
+            guards = lab_guards.guard_report(self.output_dir)
         line = {"at": self.now_utc.isoformat(), "trigger": trigger, "guards": guards}
         if not self.dry_run:
             self.studies_dir.mkdir(parents=True, exist_ok=True)
@@ -594,11 +619,12 @@ class Scheduler:
         window, the guard log, the push and the draft note, each once."""
         if self.note_path(study).exists():
             return
-        if file_name(study) == lab_guards.L4_FILE:
+        if file_name(study) == lab_guards.L4_FILE or is_wave2(study):
             # br018 (batch review 16, operator 2026-12-02): L4's guard B is its own 20 random
             # in/out rules (lab_guards.l4_random_rules_guard) and never reads L9's window, so an
             # L9 window failure must not hold L4's guard line and draft note. Only the L9 window
             # build is skipped; the read's own readability check and the dry-run stop stay.
+            # A wave-2 group (L11) likewise: its guard B is the 200-draw lottery its read carries.
             if self.dry_run:
                 return
             rep0, err0 = lab_guards.read_frozen(self.output_dir, file_name(study))
@@ -611,7 +637,7 @@ class Scheduler:
         # line carries the guards once L9's window for the group exists (L4 has
         # none, but keeps the same trigger label: log consumers read it by name).
         guards = self.log_guards(f"{file_name(study)} lottery window" if self.has_trigger(frozen_trigger)
-                                 else frozen_trigger)
+                                 else frozen_trigger, study=study)
         rep, _ = lab_guards.read_frozen(self.output_dir, file_name(study))
         g = (guards.get("groups") or {}).get(file_name(study)) or {}
         text = draft_note(study, rep or {}, g, self.read_path(study), self.now_utc)
@@ -624,7 +650,8 @@ class Scheduler:
         path = lab_guards.frozen_path(self.output_dir, lab_guards.LOTTERY_FILE)
         if path.exists():
             return
-        readable = [s for s in GROUP_ORDER if s not in bt.COVERAGE_ONLY_STUDIES]
+        # L9 is wave 1's lottery: a wave-2 group's read is never waited for.
+        readable = [s for s in GROUP_ORDER if s not in bt.COVERAGE_ONLY_STUDIES and not is_wave2(s)]
         if not all(self.read_path(s).exists() for s in readable):
             return
         end, why = self.coverage_ready(LOTTERY)
@@ -668,7 +695,7 @@ class Scheduler:
                     self.emit(Event(study, "waiting", "freeze held by the point-in-time coverage flag; "
                                     f"with the operator (--release-pit-coverage {study})", push=False))
                     continue
-                if guard_start is None:
+                if guard_start is None and not is_wave2(study):
                     # A read frozen without guard B's window could never pass it.
                     self.emit(Event(study, "waiting", guard_why or "L9's common start unknown", push=False))
                     continue
