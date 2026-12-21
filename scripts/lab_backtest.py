@@ -1316,6 +1316,13 @@ def run_l12(data: Dict[str, Any], u: Dict[str, Any], cost_model: Any, *,
         "guard_inputs": {"e_t_vs_equal_weight": equal_weight_guard_input(
             res, books["equal_weight"], t0, guard_start, seed=seed, n_draws=n_draws)},
     })
+    # Wave 2's guard B (lab_README.md, 2026-12-08 (c) and 2026-12-17 item 3): residual's alpha
+    # against the shared equal-weight book, whatever its primary control (raw), against the 200
+    # registered draws' alpha against the same book, built on that book's universe and bars (this
+    # read's monthly universe). A failure building them raises: the read errors, nothing freezes.
+    ew = books["equal_weight"]
+    report["guard_inputs"]["wave2_lottery"] = wave2_lottery_block(
+        lab_lottery.alpha_vs_equal_weight(res, ew, t0), wave2_lottery_books(data, u, cost_model), ew, t0)
     if gate is not None:
         report["gate"] = {arm: gate(books[arm], t0) for arm in ("residual", "raw")}
     return report

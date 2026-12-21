@@ -204,3 +204,16 @@ from any lab result.
   200-draw lottery guard), and the scheduler logs it. L12's primary metric stays raw d_t (it is fully invested and long
   only). The lottery guard reads "unavailable" until a read carries its 200-draw input (the L12 lottery books are a later
   change), never pass or fail. The scheduler still does not wait for L12 before L9's read and asks L9 for no L12 window.
+- 2026-12-21 (later still; nothing above is edited; no L12 read existed when this was added: the coordinator held L12's
+  read until this change merged). **The lottery guard is now measured.** The read builds wave 2's 200 registered random
+  strategies (`lab_lottery.draw_wave2_strategies`, seed 2026121601) through the shared builder
+  `scripts/lab_backtest.py::wave2_lottery_books` and records `guard_inputs.wave2_lottery` through `wave2_lottery_block`
+  (as L11 does), with the table's provenance (`table.n_strategies`, `table.strategy_ids_sha256`, `table_registered`) and
+  without the 200 per-strategy alphas. **The guard measures against equal weight, not against `raw`:** lab_README.md's
+  amendment (c) of 2026-12-08 and item 3 of its 2026-12-17 note define guard B as the group's alpha against the shared
+  equal-weight book, "whatever its primary control", against the draws' alpha against that same book over the group's
+  window. So the 200 books are built on the equal-weight book's universe and bars (this read's monthly lab universe and
+  from2005 bars), and the group's alpha is residual's against `equal_weight` from L12's comparison start. The guard is
+  "measured" only if all 200 draws and residual's alpha are finite (else "unavailable", never a fail). A failure building
+  the books makes the run error and nothing freezes. L12's primary metric (raw d_t, residual − raw), its gate and its
+  decision rule are unchanged.
