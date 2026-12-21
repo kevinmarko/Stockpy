@@ -5,7 +5,8 @@
 - [x] Stage 1: `lab_backtest.py --study l13 --coverage-only`, refusal otherwise
 - [x] Stage 1: study-file dated note 2026-12-21 and lab_README note
 - [x] Stage 1: `tests/test_lab_l13_announcement.py`
-- [ ] Coordinator: run the coverage pass on real data, record the coverage note
-- [ ] Stage 2: books, read, scheduler entry, guards wiring
-- [ ] Stage 2: tests (lookahead perturbation, wiring)
-- [ ] Stage 2: docs (lab_README index, architecture, testing) and draft PR
+- [x] Coordinator: run the coverage pass on real data, record the coverage note
+- [x] Stage 2: books, read, scheduler entry, guards wiring
+- [x] Stage 2: tests (lookahead perturbation, wiring)
+- [x] Stage 2: docs (lab_README index, architecture, testing) and draft PR
+- [ ] Follow-up (another PR): wire L11's shared `wave2_lottery_books` into L13; L13's freeze held until then

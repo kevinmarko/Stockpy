@@ -117,6 +117,17 @@ EXTRA_CACHES["l2"] = ("--facts-cache", "l2_facts")
 STUDY_COOLING_DAYS = {"l2": 7}
 # --- end L2
 
+# --- L13 (announcement-return drift, an L7 replication; operator OK to build 2026-12-21), appended so
+# the entries above stay untouched. Wave 2, backtest only (no sleeve): the read is frozen like any
+# group's, its guards are wave 2's (Holm m = 3 and the 200-draw lottery carried in the read), and it is
+# outside L9's 20-strategy lottery, so no L9 window is built or waited for. It reads L7's bars family
+# and L7's dated events cache (the same FMP /earnings rows and cache kind; the sleeve builder writes
+# l7_events_<date>.pkl nightly), so the same night's rows are not downloaded twice.
+GROUP_ORDER += ("l13",)
+BARS_FAMILY["l13"] = "from2004"
+EXTRA_CACHES["l13"] = ("--events-cache", "l7_events")
+# --- end L13
+
 LOG_FILE = "lab_guards_log.jsonl"
 CANDIDATES_FILE = "lab_candidates.txt"
 EXCLUSIONS_FILE = "lab_exclusions.txt"
@@ -463,7 +474,7 @@ class Scheduler:
         # later: a failed L9 window must not hold back or move a group's start.
         try:
             if not self.has_trigger(f"{file_name(study)} frozen"):
-                self.log_guards(f"{file_name(study)} frozen")
+                self.log_guards(f"{file_name(study)} frozen", lab_guards.family_of(file_name(study)))
         except Exception as exc:  # noqa: BLE001 -- finish_group logs it again if this failed
             logger.error("%s: guard log line at freeze failed: %s", study, exc, exc_info=True)
         return True
@@ -580,8 +591,10 @@ class Scheduler:
         write_once(self.window_path(study), json.dumps(bt._jsonable(record), indent=2, sort_keys=True))
         return True
 
-    def log_guards(self, trigger: str) -> Dict[str, Any]:
-        guards = lab_guards.guard_report(self.output_dir)
+    def log_guards(self, trigger: str, family: Optional[str] = None) -> Dict[str, Any]:
+        """One guards-log line. ``family`` is the Holm family whose guards the line
+        carries (``"wave1"`` by default; ``"wave2"`` for a wave-2 group's lines)."""
+        guards = lab_guards.guard_report(self.output_dir, family=family)
         line = {"at": self.now_utc.isoformat(), "trigger": trigger, "guards": guards}
         if not self.dry_run:
             self.studies_dir.mkdir(parents=True, exist_ok=True)
@@ -594,7 +607,8 @@ class Scheduler:
         window, the guard log, the push and the draft note, each once."""
         if self.note_path(study).exists():
             return
-        if file_name(study) == lab_guards.L4_FILE:
+        if file_name(study) == lab_guards.L4_FILE or file_name(study) not in lab_guards.GUARD_GROUP_FILES:
+            # Wave-2 groups (L12) are outside L9's lottery windows: no L9 window to build or wait for.
             # br018 (batch review 16, operator 2026-12-02): L4's guard B is its own 20 random
             # in/out rules (lab_guards.l4_random_rules_guard) and never reads L9's window, so an
             # L9 window failure must not hold L4's guard line and draft note. Only the L9 window
@@ -611,7 +625,7 @@ class Scheduler:
         # line carries the guards once L9's window for the group exists (L4 has
         # none, but keeps the same trigger label: log consumers read it by name).
         guards = self.log_guards(f"{file_name(study)} lottery window" if self.has_trigger(frozen_trigger)
-                                 else frozen_trigger)
+                                 else frozen_trigger, lab_guards.family_of(file_name(study)))
         rep, _ = lab_guards.read_frozen(self.output_dir, file_name(study))
         g = (guards.get("groups") or {}).get(file_name(study)) or {}
         text = draft_note(study, rep or {}, g, self.read_path(study), self.now_utc)
@@ -624,7 +638,8 @@ class Scheduler:
         path = lab_guards.frozen_path(self.output_dir, lab_guards.LOTTERY_FILE)
         if path.exists():
             return
-        readable = [s for s in GROUP_ORDER if s not in bt.COVERAGE_ONLY_STUDIES]
+        readable = [s for s in GROUP_ORDER
+                    if s not in bt.COVERAGE_ONLY_STUDIES and file_name(s) in lab_guards.GUARD_GROUP_FILES]
         if not all(self.read_path(s).exists() for s in readable):
             return
         end, why = self.coverage_ready(LOTTERY)

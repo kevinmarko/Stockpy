@@ -42,6 +42,11 @@ data was read:
   an arm holds nothing after the previous close (its return that day is 0%),
   from the scheduled holding intervals.
 
+Phase 2 (the books, after the coverage note of 2026-12-21, later): :func:`l13_schedules`
+gives both arms' schedules for ``scripts/lab_backtest.py --study l13``;
+:func:`l7_overlap` and :func:`subset_schedule` serve the exploratory overlap with
+L7's top_surprise events and the books of the events where L7 and L13 disagree.
+
 Pure pandas/numpy: no network, no database.
 """
 from __future__ import annotations
@@ -68,6 +73,10 @@ __all__ = [
     "cash_days",
     "l13_window",
     "l13_coverage",
+    "l13_schedules",
+    "event_keys",
+    "l7_overlap",
+    "subset_schedule",
 ]
 
 #: L7's drop reasons without the two estimate rules L13 does not apply.
@@ -352,3 +361,92 @@ def l13_coverage(event_set: lab_events.EventSet, adj_close: pd.DataFrame, calend
         "cash_days": cash,
         "estimate_rows_kept": estimate_rows_kept(event_set),
     }
+
+
+# ---------------------------------------------------------------------------
+# Phase 2: the books (after the coverage note; the study file's notes of 2026-12-21)
+# ---------------------------------------------------------------------------
+
+def l13_schedules(events: pd.DataFrame, adj_close: pd.DataFrame,
+                  universe: Mapping[pd.Timestamp, Sequence[str]], *,
+                  params: L13Params = L13Params()) -> Dict[str, Any]:
+    """Both arms' schedules from usable events (after the split cutoffs).
+
+    Point in time: an event's EAR uses closes up to its signal session D+1, its
+    top_ear flag only EARs whose signal session is on or before its own, and it
+    is entered at the close of D+2. ``adj_close`` is on the trading calendar.
+    Returns ``schedules`` (``top_ear``, ``all_reporters_ear``: fill day -> equal
+    weights, only on sessions where the set changes), the classified ``events``
+    (with a ``top_ear`` column), ``events_by_year``, the ``intervals`` and
+    their counts."""
+    cal = pd.DatetimeIndex(adj_close.index)
+    ev = event_ears(events, adj_close, cal, universe, params)
+    flags = top_ear_flags(ev, params)
+    if len(ev):
+        ev["top_ear"] = (flags.reindex(ev.index, fill_value=False).to_numpy(dtype=bool)
+                         & (ev["status"] == "ok").to_numpy())
+    ivs = l13_intervals(ev, flags, params)
+    by_year: List[Dict[str, Any]] = []
+    if len(ev):
+        years = ev["event_date"].dt.year
+        for y in sorted({int(v) for v in years.dropna()}):
+            g = ev[years == y]
+            row: Dict[str, Any] = {"year": y, "events": int(len(g))}
+            for st in EAR_STATUSES:
+                row[st] = int((g["status"] == st).sum())
+            row["top_ear"] = int(g["top_ear"].sum())
+            by_year.append(row)
+    return {
+        "schedules": {arm: lab_events.event_schedule(cal, ivs[arm]) for arm in ("top_ear", "all_reporters_ear")},
+        "events": ev,
+        "events_by_year": by_year,
+        "intervals": ivs,
+        "interval_counts": {arm: len(v) for arm, v in ivs.items()},
+        "params": params,
+    }
+
+
+def event_keys(ev: pd.DataFrame, mask: Optional[pd.Series] = None) -> set:
+    """``{(symbol, event_date)}`` of the rows of ``ev`` (where ``mask``)."""
+    if ev is None or ev.empty:
+        return set()
+    sub = ev if mask is None else ev[mask.reindex(ev.index, fill_value=False).to_numpy(dtype=bool)]
+    return set(zip(sub["symbol"].astype(str), pd.DatetimeIndex(sub["event_date"])))
+
+
+def l7_overlap(l13_events: pd.DataFrame, l7_events: pd.DataFrame) -> Dict[str, Any]:
+    """How much of top_ear is L7's top_surprise (exploratory; counts only).
+
+    Events are matched by symbol and ``event_date``. ``common`` are the events
+    in both groups' candidate sets (status ``ok`` in each); the selections are
+    compared on those. ``top_ear_not_top_surprise`` and
+    ``top_surprise_not_top_ear`` are the two disagreement sets (keys)."""
+    l13_ok = event_keys(l13_events, l13_events["status"] == "ok") if len(l13_events) else set()
+    l7_ok = event_keys(l7_events, l7_events["status"] == "ok") if len(l7_events) else set()
+    common = l13_ok & l7_ok
+    top13 = event_keys(l13_events, l13_events["top_ear"]) & common if len(l13_events) else set()
+    top7 = (event_keys(l7_events, (l7_events["status"] == "ok") & l7_events["top_surprise"]) & common
+            if len(l7_events) else set())
+    both = top13 & top7
+    return {
+        "l13_candidates": len(l13_ok), "l7_candidates": len(l7_ok), "common_candidates": len(common),
+        "top_ear_in_common": len(top13), "top_surprise_in_common": len(top7), "both": len(both),
+        "share_of_top_ear_also_top_surprise": (len(both) / len(top13)) if top13 else None,
+        "share_of_top_surprise_also_top_ear": (len(both) / len(top7)) if top7 else None,
+        "top_ear_not_top_surprise": top13 - top7,
+        "top_surprise_not_top_ear": top7 - top13,
+    }
+
+
+def subset_schedule(l13_events: pd.DataFrame, keys: set, calendar: pd.DatetimeIndex,
+                    params: L13Params = L13Params()) -> Dict[pd.Timestamp, Dict[str, float]]:
+    """An exploratory book of the ``ok`` L13 events in ``keys``, on L13's timing
+    (entry at D+2, 60-session hold, the restart rule, equal weight)."""
+    if l13_events is None or l13_events.empty or not keys:
+        return {}
+    ok = l13_events[l13_events["status"] == "ok"]
+    k = pd.Series([(s, pd.Timestamp(d)) in keys for s, d in zip(ok["symbol"].astype(str), ok["event_date"])],
+                  index=ok.index, dtype=bool)
+    sel = ok[k.to_numpy()]
+    ivs = lab_events.holding_intervals(sel["symbol"].tolist(), sel["entry"].tolist(), int(params.hold_sessions))
+    return lab_events.event_schedule(pd.DatetimeIndex(calendar), ivs)

@@ -230,3 +230,30 @@ computed or read.
   - **Cash days.** Over 5,526 sessions: 0 in both arms (33,133 holding intervals in all_reporters_ear,
     8,067 in top_ear). The primary metric stays raw d_t.
   The study start 2005-01-01 is fixed by this note.
+- 2026-12-21, later still (phase 2: the books, built after the coverage note above and before any L13 return
+  was computed; nothing above is edited). The read is `scripts/lab_backtest.py --study l13` with
+  `validation/lab_announcement.py::l13_schedules`; the nightly scheduler freezes it (`l13` in
+  `scripts/lab_scheduler.py`'s `GROUP_ORDER`, L7's `from2004` bars snapshot and L7's dated events cache, the
+  same rows and cache kind). How the rest of the file is read in code, fixed now:
+  1. **Books.** Both arms from the usable events and readings 1 to 10 of the first note of this date;
+     `lab_books.simulate_book` with `TieredCostModel`, $5,000, dividend-adjusted closes for returns and
+     as-traded closes for costs (every lab group's accounting).
+  2. **Primary.** Raw d_t = top_ear − all_reporters_ear, net daily, from the first session on or after
+     2005-01-01 on which both arms have started (the coverage note's comparison start), 20-day block
+     bootstrap, one-sided (`compare`). Both arms are gated (rule 4 with the relative drawdown leg).
+  3. **Guards (wave 2, PR #1715).** Holm m = 3 over L11 to L13 (`scripts/lab_guards.py`'s wave-2 family;
+     the scheduler's guards-log lines for L13 carry that family, and no L9 window is built for it). The
+     200-draw lottery guard needs the 200 registered strategies' books, built by a shared builder that a
+     follow-up PR wires into L12 and L13; until then this read carries no lottery input and the guard is
+     reported as **unavailable**, never as pass or fail (lab_README.md, 2026-12-08 (c)). L13's freeze is
+     held until that is wired, so the frozen read carries the measured guard.
+  4. **Exploratory (decides nothing).** Gross d_t; the 2015 sub-period; each arm against
+     `lab/control/equal_weight` and `lab/control/random`; events per year and per status; holdings and
+     turnover (`arms`); cash days; the overlap with L7's top_surprise events, matched by symbol and
+     `event_date` among events that are candidates in both groups; and, for the events where they disagree,
+     two books on L13's timing (top_ear events L7 did not pick; L7's top_surprise events top_ear did not
+     pick), each against all_reporters_ear.
+  5. **Fail closed.** A `--freeze` with any member's `/earnings` fetch failed is refused (exit 3, nothing
+     written), as for L7; the scheduler retries on its next pass.
+  6. **No sleeve.** L13 is backtest only: it is not a live group (`execution/lab_eligibility.py`), and a
+     pass adopts nothing.

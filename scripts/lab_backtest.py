@@ -146,8 +146,8 @@ distribution, whether FMP omits no-transaction quarters, and the registered
 STOP verdict. It reads only ``total_purchases`` and ``total_sales`` and
 computes no return and no momentum. Without ``--coverage-only`` it exits 1.
 
-Study L13 (``--study l13 --coverage-only``)
--------------------------------------------
+Study L13 (``--study l13``)
+---------------------------
 Announcement-return drift, an L7 replication
 (``docs/experiments/l13_announcement_return.md``,
 ``validation/lab_announcement.py``; operator go-ahead 2026-12-21). Same FMP
@@ -157,7 +157,11 @@ year, L13's own 80% start and the study start (L7's 2005-01-01 unless that is
 later), the drops, the rows L7's estimate rules would drop, the split check,
 event status counts and each arm's scheduled cash days. It computes EARs only
 to know top_ear's holdings and prints no EAR, rank, threshold or return.
-Without ``--coverage-only`` it exits 1 until its books exist.
+Without ``--coverage-only`` it runs the read (``run_l13``, built after the
+coverage note): raw d_t = top_ear - all_reporters_ear from 2005-01-01, both arms
+gated, the wave-2 Holm family, and the exploratory overlap with L7's
+top_surprise events. Its 200-draw lottery guard reads "unavailable" until the
+shared builder is wired in (a follow-up PR).
 
 Study L9 (``--study l9``)
 -------------------------
@@ -316,9 +320,11 @@ DEFAULT_STARTS["l11"] = "2005-01-01"
 COVERAGE_STUDIES += ("l11",)
 # --- end L11
 # --- L13 (announcement-return drift, an L7 replication; docs/experiments/l13_announcement_return.md):
-# the coverage-only pass (validation/lab_announcement.py). Operator go-ahead 2026-12-21. Its read is a
-# later stage, after the coverage note, so without --coverage-only it refuses, as L10 and L11 do; no
-# freeze and no scheduler entry yet. Data start 2004 and the events cache kind are L7's (same rows).
+# the coverage pass and the read (validation/lab_announcement.py). Operator go-ahead 2026-12-21; the
+# books were built after the coverage note of the same day. Wave 2, backtest only (no sleeve): primary
+# raw d_t = top_ear - all_reporters_ear, the wave-2 Holm family (m = 3); its 200-draw lottery guard is
+# "unavailable" until the shared builder is wired in (follow-up PR).
+# Data start 2004 and the events cache kind are L7's (same rows); the read is frozen by the scheduler.
 STUDIES += ("l13",)
 STUDY_FILES["l13"] = "l13_announcement_return"
 DEFAULT_STARTS["l13"] = "2004-01-01"
@@ -379,6 +385,7 @@ PIT_REVIEW_EXIT = 5
 #: non-registered ``--start`` (review lr011; the reads of L1, L3, L5, L6 and L9
 #: froze before this rule, through the scheduler, which passes neither).
 FETCHED_INPUTS: Dict[str, Tuple[str, ...]] = {"l7": ("events",), "l8": ("facts", "market_caps")}
+FETCHED_INPUTS["l13"] = ("events",)  # L13 reads L7's /earnings rows (l13_announcement_return.md)
 
 
 # ---------------------------------------------------------------------------
@@ -1772,6 +1779,128 @@ def run_l13_coverage(data: Dict[str, Any], u: Dict[str, Any],
     }
 
 
+def run_l13(data: Dict[str, Any], u: Dict[str, Any],
+            events_by_symbol: Mapping[str, Optional[List[Dict[str, Any]]]], cost_model: Any, *,
+            seed: int = lab_stats.DEFAULT_SEED, n_draws: int = lab_stats.DEFAULT_N_DRAWS,
+            gate: Optional[Callable[..., Dict[str, Any]]] = None,
+            guard_start: Optional[pd.Timestamp] = None,
+            params: lab_events.L7Params = lab_events.L7Params(),
+            l13_params: lab_announcement.L13Params = lab_announcement.L13Params()) -> Dict[str, Any]:
+    """L13's books and read (``docs/experiments/l13_announcement_return.md``):
+    top_ear against all_reporters_ear, raw net d_t (the note of 2026-12-08,
+    later), from the 2005-01-01 start the coverage note fixed. Both arms are
+    gated. Exploratory: gross d_t, the 2015 sub-period, each arm against the
+    shared equal-weight and random books, the overlap with L7's top_surprise
+    events and the books of the events where L7 and L13 disagree. Guard input:
+    e_t against equal weight. The wave-2 Holm family is attached by
+    ``scripts/lab_guards.py``. The 200-draw lottery input is not built here (a
+    shared builder, L11's PR #1746, is wired in by a follow-up), so the lottery
+    guard reads "unavailable", never pass or fail."""
+    cal = u["calendar"]
+    inp = l7_event_inputs(data, u, events_by_symbol, params, require_estimate=False)
+    es = inp["event_set"]
+    usable = es.usable
+    closes = data["adj_close"].reindex(cal)
+    raw = data["raw_close"].reindex(cal)
+    built = lab_announcement.l13_schedules(usable, closes, u["universe"], params=l13_params)
+    sch = built["schedules"]
+    arms = ("top_ear", "all_reporters_ear")
+    books: Dict[str, lab_books.BookResult] = {
+        arm: lab_books.simulate_book(arm, closes, sch[arm], cost_model, SLEEVE_CASH, raw) for arm in arms}
+    books["control"] = lab_books.simulate_book("control", closes, lab_price_books.random_schedule(cal, u["universe"]),
+                                               cost_model, SLEEVE_CASH, raw)
+    books["equal_weight"] = lab_books.simulate_book(
+        "equal_weight", closes, lab_price_books.equal_weight_schedule(cal, u["universe"]), cost_model,
+        SLEEVE_CASH, raw)
+    # L7's events and selection on the same rows, for the overlap (exploratory).
+    l7_inp = l7_event_inputs(data, u, events_by_symbol, params)
+    l7_built = lab_events.l7_schedules(l7_inp["event_set"].usable, raw, closes, u["universe"],
+                                       split_threshold=params.split_threshold)
+    ev = built["events"]
+    overlap = lab_announcement.l7_overlap(ev, l7_built["events"])
+    for key in ("top_ear_not_top_surprise", "top_surprise_not_top_ear"):
+        books[key] = lab_books.simulate_book(key, closes, lab_announcement.subset_schedule(ev, overlap[key], cal,
+                                                                                           l13_params),
+                                             cost_model, SLEEVE_CASH, raw)
+    t0 = _comparison_start([books["top_ear"], books["all_reporters_ear"]], cal, l13_params.l7_study_start)
+    sub0 = max(pd.Timestamp(SUBPERIOD_START), t0) if t0 is not None else None
+    table = lab_events.coverage_by_year(usable, u["universe"], end=inp["as_of"])
+    window = lab_announcement.l13_window(table, end=inp["as_of"], params=l13_params, l7_params=params)
+    report: Dict[str, Any] = {
+        "study": STUDY_FILES["l13"],
+        "wave": 2,
+        "labels": {"treatment": "top_ear", "control": "all_reporters_ear"},
+        "control_sleeve_id": "lab/l13_announcement_return/all_reporters_ear (backtest only, no sleeve)",
+        "primary": "d_t = top_ear - all_reporters_ear, net daily return (raw d_t, not alpha)",
+        "comparison_start": str(t0.date()) if t0 is not None else None,
+        "registered_start": l13_params.l7_study_start,
+        "window_recomputed": window,
+        "window_matches_registered": window.get("study_start") == l13_params.l7_study_start,
+        "params": asdict(params),
+        "l13_params": asdict(l13_params),
+        "universe": _universe_block(u),
+        "events": {
+            "rows": int(len(es.rows)),
+            "usable": int(len(usable)),
+            "split_flagged": sorted(inp["cutoffs"]),
+            "by_status": {st: int((ev["status"] == st).sum()) if len(ev) else 0
+                          for st in lab_announcement.EAR_STATUSES},
+            "top_ear": int(ev["top_ear"].sum()) if len(ev) and "top_ear" in ev else 0,
+            "holding_intervals": built["interval_counts"],
+        },
+        "events_by_year": built["events_by_year"],
+        "drops_by_year": es.drops_by_year(),
+        "estimate_rows_kept": lab_announcement.estimate_rows_kept(es),
+    }
+    overlap_counts = {k: v for k, v in overlap.items() if not isinstance(v, set)}
+    overlap_counts["top_ear_not_top_surprise"] = len(overlap["top_ear_not_top_surprise"])
+    overlap_counts["top_surprise_not_top_ear"] = len(overlap["top_surprise_not_top_ear"])
+    if t0 is None:
+        report["primary_read"] = {"d_t": {"reason": "unavailable: an arm never held a name"}, "years": None,
+                                  "rho": None, "detectable_sharpe_gain": None, "sharpe_treatment": None,
+                                  "sharpe_control": None, "max_drawdown_treatment": None,
+                                  "max_drawdown_control": None}
+        report["subperiod_2015"] = {"d_t": {}}
+        report["exploratory"] = {"overlap_with_l7_top_surprise": overlap_counts}
+        return report
+    cash = lab_announcement.cash_days(cal, built["intervals"], t0)
+
+    def vs(a: str, b: str, start: Optional[pd.Timestamp] = t0) -> Dict[str, Any]:
+        return compare(books[a].returns, books[b].returns, start, seed, n_draws)
+
+    def maybe(a: str, b: str) -> Dict[str, Any]:
+        if books[a].start is None:
+            return {"d_t": {"reason": f"unavailable: {a} never held a name"}}
+        return vs(a, b)
+
+    report.update({
+        "primary_read": vs("top_ear", "all_reporters_ear"),
+        "subperiod_2015": vs("top_ear", "all_reporters_ear", sub0),
+        "exploratory": {
+            "gross_d_t": compare(books["top_ear"].gross_returns, books["all_reporters_ear"].gross_returns, t0,
+                                 seed, n_draws),
+            "top_ear_vs_control": vs("top_ear", "control"),
+            "all_reporters_ear_vs_control": vs("all_reporters_ear", "control"),
+            "top_ear_vs_equal_weight": vs("top_ear", "equal_weight"),
+            "all_reporters_ear_vs_equal_weight": vs("all_reporters_ear", "equal_weight"),
+            "overlap_with_l7_top_surprise": overlap_counts,
+            "disagreement_top_ear_not_top_surprise_vs_all_reporters_ear":
+                maybe("top_ear_not_top_surprise", "all_reporters_ear"),
+            "disagreement_top_surprise_not_top_ear_vs_all_reporters_ear":
+                maybe("top_surprise_not_top_ear", "all_reporters_ear"),
+            "cash_days": cash,
+        },
+        "arms": {k: b.summary(t0) for k, b in books.items()},
+        "guard_inputs": {"e_t_vs_equal_weight": equal_weight_guard_input(
+            books["top_ear"], books["equal_weight"], t0, guard_start, seed=seed, n_draws=n_draws)},
+    })
+    report["guard_inputs"]["wave2_lottery_status"] = ("unavailable: the 200-draw lottery books are not built "
+                                                      "for this read yet (shared builder, a follow-up PR)")
+    if gate is not None:
+        report["gate"] = {arm: gate(books[arm], t0) for arm in arms}
+    return report
+
+
 def _mv_check_block(rows: List[Dict[str, Any]], with_market_caps: bool) -> Dict[str, Any]:
     """The share-class screen's per-year table and the pre-registered
     point-in-time verdict (l8_value.md, 2026-11-30, later). Pops the raw
@@ -3062,10 +3191,6 @@ def main(argv: Optional[Sequence[str]] = None, *, fetch: Optional[BarsFetcher] =
         print("--study l11: only --coverage-only runs (the low_issuance book is a later PR, after the "
               "coverage note; l11_net_issuance.md)", file=sys.stderr)
         return 1
-    if args.study == "l13" and not args.coverage_only:
-        print("--study l13: only --coverage-only runs (the books are a later stage, after the coverage "
-              "note; l13_announcement_return.md)", file=sys.stderr)
-        return 1
     export_sha: Optional[str] = None
     if args.study == "l10":
         if args.insider_export is None:
@@ -3204,7 +3329,13 @@ def main(argv: Optional[Sequence[str]] = None, *, fetch: Optional[BarsFetcher] =
                                        kind="fmp_earnings_rows", as_of=args.end,
                                        keep=lambda rows: rows is not None)
             fetch_block = {"events": fetch_failures(events, u["members"])}
-            report = run_l13_coverage(data, u, events)
+            if args.freeze and _refuse_freeze(args.study, fetch_block, args.json):
+                return FREEZE_REFUSED_EXIT
+            if args.coverage_only:
+                report = run_l13_coverage(data, u, events)
+            else:
+                report = run_l13(data, u, events, cost_model, n_draws=args.n_draws, gate=gate,
+                                 guard_start=guard_start)
         elif args.study == "l10":
             u = l10_universe(data, exclusions, ex_sha)
             report = run_l10_coverage(lab_insider.read_export(args.insider_export), u,

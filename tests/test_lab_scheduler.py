@@ -143,10 +143,18 @@ def test_a_pass_freezes_coverage_then_the_read_then_the_window_and_guards(sched)
     # The guard log: each group's "frozen" line is written when its read
     # freezes (it fixes the read date), then one line once L9's window exists.
     lines = [json.loads(x) for x in (out / ls.LOG_FILE).read_text().splitlines()]
-    groups = ("l1", "l3", "l5", "l6", "l7", "l8", "l4")
+    # L13 (wave 2) is last in the pass order; like L4 it has no L9 window, but its read still gets both
+    # lines, and they carry wave 2's guards (Holm m = 3), not L1 to L8's.
+    groups = ("l1", "l3", "l5", "l6", "l7", "l8", "l4", "l13")
     expect = [t for st in groups for t in (f"{ls.file_name(st)} frozen", f"{ls.file_name(st)} lottery window")]
     assert [x["trigger"] for x in lines] == expect
-    g5 = lines[-1]["guards"]["groups"]["l5_short_term_reversal"]
+    assert lines[-1]["guards"]["wave"] == "wave2" and lines[-1]["guards"]["m"] == 3
+    assert "l13_announcement_return" in lines[-1]["guards"]["groups"]
+    assert not (out / "l9_windows" / f"{ls.file_name('l13')}.json").exists()
+    l13_read = [c for c in sched["runner"].calls if _flag(c, "--study") == "l13" and "--freeze" in c]
+    assert l13_read and _flag(l13_read[0], "--events-cache").endswith(f"l7_events_{END}.pkl")
+    assert _flag(l13_read[0], "--bars-cache").endswith("from2004_bars_snapshot.pkl")
+    g5 = [x for x in lines if x["guards"]["wave"] == "wave1"][-1]["guards"]["groups"]["l5_short_term_reversal"]
     assert g5["lottery"]["measurable"] and g5["lottery"]["passes"]     # 3% > the 1% bar
     # L2 froze its coverage and cools 7 days before its read (its amendment item 3),
     # so L9's benchmark read, which comes after every readable group, waits too.
@@ -462,8 +470,8 @@ def test_a_group_without_e_t_still_freezes_and_its_lottery_guard_is_unavailable(
     sched["runner"].control = "raw"            # an L1-style read with no guard input
     sched["runner"].guard_inputs = False
     sched["make"]().run_pass()
-    lines = (sched["out"] / "lab_studies" / ls.LOG_FILE).read_text().splitlines()
-    g = json.loads(lines[-1])["guards"]["groups"]["l1_momentum"]
+    lines = [json.loads(x) for x in (sched["out"] / "lab_studies" / ls.LOG_FILE).read_text().splitlines()]
+    g = [x for x in lines if x["guards"]["wave"] == "wave1"][-1]["guards"]["groups"]["l1_momentum"]
     assert not g["lottery"]["measurable"] and "carries no e_t" in g["lottery"]["reason"]
 
 
