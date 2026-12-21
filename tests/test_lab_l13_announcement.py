@@ -628,3 +628,46 @@ def test_l13_read_carries_the_exploratory_block_and_nothing_reads_it(env, capsys
     assert set(rep["gate"]) == {"top_ear", "all_reporters_ear"}
     assert "lottery_null_diagnostics" in blk
     assert_block_is_inert("l13", rep, tmp_path)
+
+
+def test_l13_exploratory_failures_leave_the_read_identical(env, capsys, few_draws, monkeypatch, tmp_path):  # noqa: F811
+    from tests import test_lab_wave2_exploratory as wx
+
+    code = _main(env, "l13", "--json", harness_cls=FakeHarness)
+    normal = json.loads(capsys.readouterr().out)
+    for name, msg in (("wave2_lottery_diagnostics", "diag"), ("l13_no_split_cutoff_schedules", "pair"),
+                      ("l13_alpha_bootstrap", "boot")):
+        monkeypatch.setattr(bt, name, wx.raiser(msg))
+    assert _main(env, "l13", "--json", harness_cls=FakeHarness) == code
+    broken = json.loads(capsys.readouterr().out)
+    wx.assert_only_the_block_differs(normal, broken)
+    assert set(normal["gate"]) == {"top_ear", "all_reporters_ear"}
+    blk = broken[wx.KEY]
+    assert blk["lottery_null_diagnostics"] == wx.unavailable("diag")
+    assert blk["no_split_cutoff"] == wx.unavailable("pair")
+    assert blk["alpha_vs_control_bootstrap"] == wx.unavailable("boot")
+    # Each computation is isolated on its own: the one that did not fail is still reported.
+    key = "beta_alpha_top_ear_on_all_reporters_ear"
+    assert blk[key] == normal[wx.KEY][key] and blk[key]["alpha_annualized"] is not None
+    wx.assert_block_is_inert("l13", broken, tmp_path)
+
+
+def test_l13_builds_the_exploratory_pair_before_the_lottery_books(env, capsys, few_draws, monkeypatch):  # noqa: F811
+    # Memory: the 200 lottery books are not held while the no-cutoff pair is built.
+    order = []
+    for name in ("l13_no_split_cutoff_schedules", "wave2_lottery_books"):
+        real = getattr(bt, name)
+        monkeypatch.setattr(bt, name, lambda *a, _n=name, _r=real, **k: (order.append(_n), _r(*a, **k))[1])
+    _main(env, "l13", "--json", "--no-gate")
+    capsys.readouterr()
+    assert order == ["l13_no_split_cutoff_schedules", "wave2_lottery_books"]
+
+
+def test_a_failed_wave2_guard_still_errors_and_never_freezes(env, capsys, few_draws, monkeypatch):  # noqa: F811
+    # The registered guard is not isolated, only the exploratory code is.
+    from tests import test_lab_wave2_exploratory as wx
+
+    monkeypatch.setattr(bt, "wave2_lottery_block", wx.raiser("guard"))
+    code = bt.main(_freeze_argv(env), fetch=env["fetch"], harness_cls=FakeHarness, events_fetch=FakeEvents())
+    assert code == 1
+    assert not (env["out"] / "lab_studies" / "l13_announcement_return_backtest.json").exists()

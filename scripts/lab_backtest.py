@@ -1350,8 +1350,9 @@ def run_l12(data: Dict[str, Any], u: Dict[str, Any], cost_model: Any, *,
         lab_lottery.alpha_vs_equal_weight(res, ew, t0), lot_books, ew, t0)
     report[EXPLORATORY_REVIEW_KEY] = {
         "note": EXPLORATORY_REVIEW_NOTE,
-        "lottery_null_diagnostics": wave2_lottery_diagnostics(res, ew, lot_books,
-                                                              report["guard_inputs"]["wave2_lottery"], t0),
+        "lottery_null_diagnostics": isolated_exploratory(
+            "L12 lottery-null diagnostics", wave2_lottery_diagnostics, res, ew, lot_books,
+            report["guard_inputs"]["wave2_lottery"], t0),
     }
     del lot_books
     if gate is not None:
@@ -1981,20 +1982,18 @@ def run_l13_coverage(data: Dict[str, Any], u: Dict[str, Any],
     }
 
 
-def l13_design_review_block(data: Dict[str, Any], u: Dict[str, Any],
-                            events_by_symbol: Mapping[str, Optional[List[Dict[str, Any]]]], cost_model: Any,
-                            books: Mapping[str, "lab_books.BookResult"], t0: pd.Timestamp, *,
-                            seed: int = lab_stats.DEFAULT_SEED, n_draws: int = lab_stats.DEFAULT_N_DRAWS,
-                            params: lab_events.L7Params = lab_events.L7Params(),
-                            l13_params: lab_announcement.L13Params = lab_announcement.L13Params()
-                            ) -> Dict[str, Any]:
-    """L13's EXPLORATORY design-review block (decides nothing): the registered pair's
-    beta/alpha and alpha bootstrap (top_ear on all_reporters_ear), and the pair rebuilt
-    with no split cutoff (raw d_t and beta/alpha), from the same comparison start."""
+def l13_no_split_cutoff_block(data: Dict[str, Any], u: Dict[str, Any],
+                              events_by_symbol: Mapping[str, Optional[List[Dict[str, Any]]]], cost_model: Any,
+                              t0: pd.Timestamp, *,
+                              seed: int = lab_stats.DEFAULT_SEED, n_draws: int = lab_stats.DEFAULT_N_DRAWS,
+                              params: lab_events.L7Params = lab_events.L7Params(),
+                              l13_params: lab_announcement.L13Params = lab_announcement.L13Params()
+                              ) -> Dict[str, Any]:
+    """EXPLORATORY (decides nothing): L13's pair rebuilt with no split cutoff, its raw
+    d_t and beta/alpha from the registered read's comparison start."""
     cal = u["calendar"]
     closes = data["adj_close"].reindex(cal)
     raw = data["raw_close"].reindex(cal)
-    top, allr = books["top_ear"], books["all_reporters_ear"]
     nc = l13_no_split_cutoff_schedules(data, u, events_by_symbol, params, l13_params)
     sch = nc["built"]["schedules"]
     nc_books = {arm: lab_books.simulate_book(f"{arm}_no_split_cutoff", closes, sch[arm], cost_model, SLEEVE_CASH,
@@ -2014,12 +2013,37 @@ def l13_design_review_block(data: Dict[str, Any], u: Dict[str, Any],
         no_cut["d_t"] = compare(nt.returns, na.returns, t0, seed, n_draws)
         no_cut["beta_alpha_top_ear_on_all_reporters_ear"] = lab_price_books.beta_alpha(nt.returns, na.returns, t0)
         no_cut["arms"] = {k: b.summary(t0) for k, b in nc_books.items()}
+    return no_cut
+
+
+def l13_alpha_bootstrap(top: pd.Series, allr: pd.Series, t0: pd.Timestamp, seed: int,
+                        n_draws: int) -> Dict[str, Any]:
+    """EXPLORATORY (decides nothing): the alpha bootstrap of top_ear on all_reporters_ear from ``t0``."""
+    return lab_stats.alpha_vs_control_bootstrap(_window(top, t0), _window(allr, t0), seed=seed, n_draws=n_draws)
+
+
+def l13_design_review_block(data: Dict[str, Any], u: Dict[str, Any],
+                            events_by_symbol: Mapping[str, Optional[List[Dict[str, Any]]]], cost_model: Any,
+                            books: Mapping[str, "lab_books.BookResult"], t0: pd.Timestamp, *,
+                            seed: int = lab_stats.DEFAULT_SEED, n_draws: int = lab_stats.DEFAULT_N_DRAWS,
+                            params: lab_events.L7Params = lab_events.L7Params(),
+                            l13_params: lab_announcement.L13Params = lab_announcement.L13Params()
+                            ) -> Dict[str, Any]:
+    """L13's EXPLORATORY design-review block (decides nothing): the registered pair's
+    beta/alpha and alpha bootstrap (top_ear on all_reporters_ear), and the pair rebuilt
+    with no split cutoff, from the same comparison start. Each computation is isolated
+    (:func:`isolated_exploratory`): one failing leaves the others and the read alone."""
+    top, allr = books["top_ear"].returns, books["all_reporters_ear"].returns
     return {
         "note": EXPLORATORY_REVIEW_NOTE,
-        "beta_alpha_top_ear_on_all_reporters_ear": lab_price_books.beta_alpha(top.returns, allr.returns, t0),
-        "alpha_vs_control_bootstrap": lab_stats.alpha_vs_control_bootstrap(
-            _window(top.returns, t0), _window(allr.returns, t0), seed=seed, n_draws=n_draws),
-        "no_split_cutoff": no_cut,
+        "beta_alpha_top_ear_on_all_reporters_ear": isolated_exploratory(
+            "L13 beta/alpha", lab_price_books.beta_alpha, top, allr, t0),
+        "alpha_vs_control_bootstrap": isolated_exploratory(
+            "L13 alpha bootstrap", l13_alpha_bootstrap, top, allr, t0, seed, n_draws),
+        "no_split_cutoff": isolated_exploratory(
+            "L13 no-split-cutoff pair", l13_no_split_cutoff_block,
+            {k: data[k] for k in ("adj_close", "raw_close")}, u, events_by_symbol, cost_model, t0,
+            seed=seed, n_draws=n_draws, params=params, l13_params=l13_params),
     }
 
 
@@ -2140,6 +2164,9 @@ def run_l13(data: Dict[str, Any], u: Dict[str, Any],
         "guard_inputs": {"e_t_vs_equal_weight": equal_weight_guard_input(
             books["top_ear"], books["equal_weight"], t0, guard_start, seed=seed, n_draws=n_draws)},
     })
+    # EXPLORATORY (decides nothing), built before the 200 lottery books so both are never in memory at once.
+    review = l13_design_review_block(data, u, events_by_symbol, cost_model, books, t0, seed=seed, n_draws=n_draws,
+                                     params=params, l13_params=l13_params)
     # Guard B (wave 2): top_ear's alpha against the equal-weight book and the 200 registered random
     # strategies, on that control's universe and bars (as L11). A failure building the books raises:
     # the read errors and nothing is frozen.
@@ -2147,11 +2174,10 @@ def run_l13(data: Dict[str, Any], u: Dict[str, Any],
     lot_books = wave2_lottery_books(data, u, cost_model, strategies=lottery_strategies)
     report["guard_inputs"]["wave2_lottery"] = wave2_lottery_block(
         group_alpha, lot_books, books["equal_weight"], t0, strategies=lottery_strategies)
-    report[EXPLORATORY_REVIEW_KEY] = l13_design_review_block(
-        data, u, events_by_symbol, cost_model, books, t0, seed=seed, n_draws=n_draws, params=params,
-        l13_params=l13_params)
-    report[EXPLORATORY_REVIEW_KEY]["lottery_null_diagnostics"] = wave2_lottery_diagnostics(
-        books["top_ear"], books["equal_weight"], lot_books, report["guard_inputs"]["wave2_lottery"], t0)
+    review["lottery_null_diagnostics"] = isolated_exploratory(
+        "L13 lottery-null diagnostics", wave2_lottery_diagnostics, books["top_ear"], books["equal_weight"],
+        lot_books, report["guard_inputs"]["wave2_lottery"], t0)
+    report[EXPLORATORY_REVIEW_KEY] = review
     del lot_books
     if gate is not None:
         report["gate"] = {arm: gate(books[arm], t0) for arm in arms}
@@ -2260,6 +2286,43 @@ EXPLORATORY_REVIEW_NOTE = ("exploratory, decides nothing: added 2026-12-21 at th
 #: hold and a 100-name book, where the registered table has them.
 MATCHED_DRAW_HOLD = 63
 MATCHED_DRAW_TOP_N = 100
+
+
+def _private_copy(x: Any) -> Any:
+    """A copy of an exploratory computation's input that shares no mutable data with the
+    original: frames and series are deep-copied, containers and books rebuilt. Anything
+    else (timestamps, calendars, frozen params, the cost model) is passed as is."""
+    if isinstance(x, (pd.DataFrame, pd.Series)):
+        return x.copy(deep=True)
+    if isinstance(x, lab_books.BookResult):
+        # holdings' values are tuples of names, so a new dict is a full copy.
+        return replace(x, returns=_private_copy(x.returns), gross_returns=_private_copy(x.gross_returns),
+                       costs=_private_copy(x.costs), exposure=_private_copy(x.exposure),
+                       turnover=_private_copy(x.turnover), holdings=dict(x.holdings))
+    if isinstance(x, Mapping):
+        return {k: _private_copy(v) for k, v in x.items()}
+    if type(x) in (list, tuple, set):
+        return type(x)(_private_copy(v) for v in x)
+    return x
+
+
+def isolated_exploratory(what: str, fn: Callable[..., Dict[str, Any]], *args: Any, **kwargs: Any) -> Dict[str, Any]:
+    """Run one EXPLORATORY computation so that it can never stop or change a registered read
+    (batch review of #1755, 2026-12-21; the precedent is :func:`wave2_draw_window`).
+
+    It works on private copies of its inputs, so a bug in it cannot alter the bars, books or
+    report the registered read still uses, and any exception (or a result that would not
+    serialize when the read is frozen) is logged and returned as ``{"status": "unavailable",
+    "reason": ...}``. Never wrap a registered computation in this: the primary read, the
+    200-book build, the guard and the gate must raise."""
+    try:
+        out = fn(*_private_copy(args), **_private_copy(kwargs))
+        json.dumps(_jsonable(out), sort_keys=True)
+        return out
+    except Exception as exc:  # noqa: BLE001 - an exploratory number must never fail a read
+        logger.warning("exploratory computation unavailable (%s); the registered read is unaffected", what,
+                       exc_info=True)
+        return {"status": "unavailable", "reason": f"{type(exc).__name__}: {exc}"}
 
 
 def _gross_alpha_vs(book: "lab_books.BookResult", control: "lab_books.BookResult",
@@ -2498,6 +2561,40 @@ def wave2_draw_window(books: Mapping[str, "lab_books.BookResult"], control: "lab
 L11_RANKABLE_ALSO_FROM = "2012-01-01"
 
 
+def l11_rankable_block(closes: pd.DataFrame, raw: pd.DataFrame, rankable_schedule: Mapping[Any, Any],
+                       low_returns: pd.Series, cost_model: Any, t0: pd.Timestamp, t_reg: Optional[pd.Timestamp], *,
+                       seed: int = lab_stats.DEFAULT_SEED, n_draws: int = lab_stats.DEFAULT_N_DRAWS
+                       ) -> Dict[str, Any]:
+    """EXPLORATORY (decides nothing): low_issuance's d_t against an equal-weight book of
+    every name L11 ranked at each rebalance (EDGAR-measured, sector-labelled).
+
+    The primary window is the first usable year (operator, 2026-12-21); the registered 2010
+    start and 2012-01-01 are read beside it, each only when it is a different window (else
+    marked ``same_as``, never read twice)."""
+    rankable = lab_books.simulate_book("rankable_equal_weight", closes,
+                                       lab_price_books.from_first_holding(rankable_schedule),
+                                       cost_model, SLEEVE_CASH, raw)
+    r2012 = max(pd.Timestamp(L11_RANKABLE_ALSO_FROM), t0)
+
+    def read(start: Optional[pd.Timestamp]) -> Dict[str, Any]:
+        if rankable.start is None:
+            return {"d_t": {"reason": "unavailable: the rankable book never held a name"}}
+        if start is None:
+            return {"d_t": {"reason": "unavailable: no registered-start fill held names"}}
+        return compare(low_returns, rankable.returns, start, seed, n_draws)
+
+    same = {"same_as": "from_comparison_start"}
+    return {
+        "what": ("low_issuance against an equal-weight book of every name L11 ranked at each quarterly "
+                 "rebalance (EDGAR-measured and in a sector peer group), net of costs"),
+        "from_comparison_start": read(t0),
+        "from_registered_start": dict(same) if t_reg == t0 else read(t_reg),
+        "from_2012": dict(same) if r2012 == t0 else read(r2012),
+        "from_2012_start": str(r2012.date()),
+        "rankable_arm": rankable.summary(t0),
+    }
+
+
 def run_l11(data: Dict[str, Any], u: Dict[str, Any], ew_universe: Dict[str, Any], facts: Dict[str, Any],
             sector_of: Dict[str, str], cost_model: Any, *,
             seed: int = lab_stats.DEFAULT_SEED, n_draws: int = lab_stats.DEFAULT_N_DRAWS,
@@ -2590,14 +2687,12 @@ def run_l11(data: Dict[str, Any], u: Dict[str, Any], ew_universe: Dict[str, Any]
     group_alpha = lab_lottery.alpha_vs_equal_weight(low, ew, t0)
     lot_books = wave2_lottery_books(data, ew_universe, cost_model, strategies=lottery_strategies)
     lottery = wave2_lottery_block(group_alpha, lot_books, ew, t0, strategies=lottery_strategies)
-    diagnostics = wave2_lottery_diagnostics(low, ew, lot_books, lottery, t0)
+    diagnostics = isolated_exploratory("L11 lottery-null diagnostics", wave2_lottery_diagnostics, low, ew, lot_books,
+                                       lottery, t0)
     del lot_books
-    # EXPLORATORY (decides nothing): an equal-weight book of every name L11 ranked at each
-    # rebalance (EDGAR-measured, sector-labelled), and low_issuance's d_t against it.
-    rankable = lab_books.simulate_book("rankable_equal_weight", closes,
-                                       lab_price_books.from_first_holding(built["rankable_schedule"]),
-                                       cost_model, SLEEVE_CASH, raw)
-    r2012 = max(pd.Timestamp(L11_RANKABLE_ALSO_FROM), t0)
+    rankable_block = isolated_exploratory("L11 rankable-names book", l11_rankable_block, closes, raw,
+                                          built.get("rankable_schedule"), low.returns, cost_model, t0, t_reg,
+                                          seed=seed, n_draws=n_draws)
     report.update({
         "primary_read": primary,
         "subperiod_2015": compare(low.returns, ew.returns, sub0, seed, n_draws),
@@ -2626,26 +2721,7 @@ def run_l11(data: Dict[str, Any], u: Dict[str, Any], ew_universe: Dict[str, Any]
         EXPLORATORY_REVIEW_KEY: {
             "note": EXPLORATORY_REVIEW_NOTE,
             "lottery_null_diagnostics": diagnostics,
-            "low_issuance_vs_rankable_equal_weight": {
-                "what": ("low_issuance against an equal-weight book of every name L11 ranked at each quarterly "
-                         "rebalance (EDGAR-measured and in a sector peer group), net of costs"),
-                "from_comparison_start": (compare(low.returns, rankable.returns, t0, seed, n_draws)
-                                          if rankable.start is not None
-                                          else {"d_t": {"reason": "unavailable: the rankable book never held "
-                                                                  "a name"}}),
-                # The primary window is the first usable year (operator, 2026-12-21); the registered 2010
-                # start and 2012-01-01 are read beside it, the 2012 one only when it is a different window.
-                "from_registered_start": (compare(low.returns, rankable.returns, t_reg, seed, n_draws)
-                                          if rankable.start is not None and t_reg is not None
-                                          else {"d_t": {"reason": "unavailable: no registered-start fill held "
-                                                                  "names, or the rankable book never held a name"}}),
-                "from_2012": ({"same_as": "from_comparison_start"} if r2012 == t0
-                              else compare(low.returns, rankable.returns, r2012, seed, n_draws)
-                              if rankable.start is not None
-                              else {"d_t": {"reason": "unavailable: the rankable book never held a name"}}),
-                "from_2012_start": str(r2012.date()),
-                "rankable_arm": rankable.summary(t0),
-            },
+            "low_issuance_vs_rankable_equal_weight": rankable_block,
         },
     })
     if gate is not None:

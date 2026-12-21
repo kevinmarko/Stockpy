@@ -291,5 +291,5 @@ computed or read.
   and the same test fails with the registered cutoff (`tests/test_lab_wave2_exploratory.py`). (2)
   `beta_alpha_top_ear_on_all_reporters_ear` and `alpha_vs_control_bootstrap` (top_ear on all_reporters_ear, from
   the comparison start). (3) `lottery_null_diagnostics`: top_ear's alpha rank among the draws with a 63-session
-  hold and top 100 only, and the guard's rule on gross alphas. The registered primary (raw d_t), arms, gate and
+  hold and top 100 only, and the guard's rule on gross alphas. Each exploratory computation is isolated: if one fails, the block says "unavailable" with the error and the registered read is unaffected. The registered primary (raw d_t), arms, gate and
   guards are unchanged.

@@ -653,3 +653,19 @@ def test_l12_read_carries_the_exploratory_diagnostics_and_nothing_reads_them(env
     assert diag["matched_draws"]["reason"] and diag["gross_guard"]["reason"]    # 3 draws: unavailable
     assert diag["matched_draws"]["hold"] == 63 and diag["matched_draws"]["top_n"] == 100
     assert_block_is_inert("l12", rep, tmp_path)
+
+
+def test_l12_exploratory_failure_leaves_the_read_identical(env, capsys, monkeypatch, tmp_path):
+    from tests import test_lab_wave2_exploratory as wx
+
+    few = lab_lottery.draw_wave2_strategies()[:3]
+    real = bt.wave2_lottery_books
+    monkeypatch.setattr(bt, "wave2_lottery_books", lambda *a, **k: real(*a, **{**k, "strategies": few}))
+    code = bt.main(_argv(env, "--json", "--no-gate"), fetch=env["fetch"])
+    normal = json.loads(capsys.readouterr().out)
+    monkeypatch.setattr(bt, "wave2_lottery_diagnostics", wx.raiser("diag"))
+    assert bt.main(_argv(env, "--json", "--no-gate"), fetch=env["fetch"]) == code
+    broken = json.loads(capsys.readouterr().out)
+    wx.assert_only_the_block_differs(normal, broken)
+    assert broken[wx.KEY]["lottery_null_diagnostics"] == wx.unavailable("diag")
+    wx.assert_block_is_inert("l12", broken, tmp_path)

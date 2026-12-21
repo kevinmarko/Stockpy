@@ -59,6 +59,60 @@ def test_only_lab_backtest_names_the_block():
     assert hits == ["scripts/lab_backtest.py"]
 
 
+def assert_only_the_block_differs(normal: dict, broken: dict) -> None:
+    """A read whose exploratory code raised equals the normal read in everything else."""
+    a, b = ({k: v for k, v in r.items() if k != KEY} for r in (normal, broken))
+    assert json.dumps(a, sort_keys=True) == json.dumps(b, sort_keys=True)
+
+
+def raiser(message: str):
+    def boom(*a, **k):
+        raise RuntimeError(message)
+    return boom
+
+
+def unavailable(message: str) -> dict:
+    return {"status": "unavailable", "reason": f"RuntimeError: {message}"}
+
+
+# ---------------------------------------------------------------------------
+# Isolation: an exploratory failure never reaches the registered read
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("raises", [True, False])
+def test_an_isolated_computation_cannot_change_its_inputs(raises, caplog):
+    cal, group, _, _ = _null_books(table=[])
+    data = {"adj_close": pd.DataFrame({"A": [1.0, 2.0]}), "names": ["A"], "nested": {"x": [1, {"y": 2}]}}
+    before = copy.deepcopy(data)
+    returns, holdings = group.returns.copy(), dict(group.holdings)
+
+    def vandal(d, book, *, report):
+        d["adj_close"].iloc[0, 0] = -9.0
+        d["names"].append("Z")
+        d["nested"]["x"][1]["y"] = -9
+        book.returns.iloc[:] = -9.0
+        book.holdings.clear()
+        report["guard"]["status"] = "measured"
+        if raises:
+            raise ValueError("boom")
+        return {"ok": 1}
+
+    report = {"guard": {"status": "unavailable"}}
+    out = bt.isolated_exploratory("vandal", vandal, data, group, report=report)
+    assert out == ({"status": "unavailable", "reason": "ValueError: boom"} if raises else {"ok": 1})
+    pd.testing.assert_frame_equal(data["adj_close"], before["adj_close"])
+    assert data["names"] == ["A"] and data["nested"] == before["nested"]
+    pd.testing.assert_series_equal(group.returns, returns)
+    assert group.holdings == holdings and report == {"guard": {"status": "unavailable"}}
+    logged = [r for r in caplog.records if "vandal" in r.getMessage()]
+    assert bool(logged) is raises and all(r.exc_info for r in logged)
+
+
+def test_a_result_that_cannot_be_frozen_is_unavailable():
+    out = bt.isolated_exploratory("x", lambda: {"bad": object()})
+    assert out["status"] == "unavailable" and out["reason"].startswith("TypeError: ")
+
+
 # ---------------------------------------------------------------------------
 # Item 2: lottery-null diagnostics
 # ---------------------------------------------------------------------------

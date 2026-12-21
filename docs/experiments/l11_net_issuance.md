@@ -349,9 +349,9 @@ or read. The rule above comes from the published issuance literature
   every name L11 ranked at each quarterly rebalance (EDGAR-measured and in a sector peer group; `rankable_schedule`
   of `validation/lab_issuance.py::l11_schedules`, filled with the treatment), over the primary window (from the
   first usable year, the operator's decision of the same day), from the registered 2010 start (as the read's own
-  `from_registered_start`), and from 2012-01-01 when that is a different window (else marked the same as the
-  primary window, never read twice). (2) `lottery_null_diagnostics`: low_issuance's
+  `from_registered_start`), and from 2012-01-01, each only when it is a different window (else marked the
+  same as the primary window, never read twice). (2) `lottery_null_diagnostics`: low_issuance's
   alpha rank among only the registered draws with a 63-session hold and top 100 (19 of the 200; the count used is
   reported), and the 200-draw guard's rule recomputed on gross (pre-cost) alphas. Each is "unavailable" with a
-  reason when it cannot be measured. The registered primary (raw d_t against `lab/control/equal_weight`), arms,
+  reason when it cannot be measured. Each exploratory computation is isolated: if one fails, the block says "unavailable" with the error and the registered read is unaffected. The registered primary (raw d_t against `lab/control/equal_weight`), arms,
   gate and guards are unchanged.
