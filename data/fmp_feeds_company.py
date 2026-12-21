@@ -101,7 +101,7 @@ def earnings_fetch_limit() -> Optional[int]:
     return n if n > 0 else None
 
 
-def earnings_payload(symbol: str, *, limit: Optional[int] = None) -> List[Any]:
+def earnings_payload(symbol: str, *, limit: Optional[int] = None, job: Any = None) -> List[Any]:
     """The raw ``/earnings`` list for ``symbol``, memoised per cycle.
 
     Raises whatever ``fmp_client.earnings`` raises (``FMPUnavailable`` ...) and
@@ -126,7 +126,10 @@ def earnings_payload(symbol: str, *, limit: Optional[int] = None) -> List[Any]:
             if now - hit[0] < _EARNINGS_MEMO_SECONDS:
                 return hit[1]
             _EARNINGS_MEMO.pop(key, None)
-        payload = fmp_client.earnings(symbol, limit=limit)
+        # ``job`` (an admitted fmp_usage.Job, the lab's L13 events fetch) is passed only when
+        # given, so every other caller's call is unchanged.
+        jk: Dict[str, Any] = {"job": job} if job is not None else {}
+        payload = fmp_client.earnings(symbol, limit=limit, **jk)
         if (
             limit is not None
             and isinstance(payload, list)
@@ -138,7 +141,7 @@ def earnings_payload(symbol: str, *, limit: Optional[int] = None) -> List[Any]:
                 "rows are missing; refetching without limit. Set FMP_EARNINGS_FETCH_LIMIT=0.",
                 symbol, limit,
             )
-            payload = fmp_client.earnings(symbol)
+            payload = fmp_client.earnings(symbol, **jk)
         if isinstance(payload, list):
             _EARNINGS_MEMO[key] = (time.monotonic(), payload)
         return payload
@@ -282,7 +285,7 @@ def fetch_analyst_snapshot(symbol: str) -> Dict[str, Any]:
 
 
 def fetch_earnings_rows(
-    symbol: str, *, limit: Optional[int] = None, strict: bool = False,
+    symbol: str, *, limit: Optional[int] = None, strict: bool = False, job: Any = None,
 ) -> Optional[List[Dict[str, Any]]]:
     """Fetch the earnings calendar for one symbol via ``fmp_client.earnings``,
     shaped as a list of dicts matching
@@ -318,10 +321,14 @@ def fetch_earnings_rows(
     only, never for a failed fetch (the paper path's earnings blackout reads
     that sentinel as "allowed"). Default ``False`` keeps every other caller's
     ``[]`` contract.
+
+    ``job`` (an admitted ``data.fmp_usage.Job``) runs the request inside that
+    bulk job; a refused job request is a failed fetch (``None`` when strict).
     """
     failed: Optional[List[Dict[str, Any]]] = None if strict else []
     try:
-        payload = earnings_payload(symbol, limit=limit)
+        payload = (earnings_payload(symbol, limit=limit, job=job) if job is not None
+                   else earnings_payload(symbol, limit=limit))
     except FMPUnavailable as exc:
         logger.info("FMP earnings unavailable for %s: %s", symbol, exc)
         return failed

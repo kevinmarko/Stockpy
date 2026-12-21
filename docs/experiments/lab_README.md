@@ -180,7 +180,7 @@ README.md ledger.
 | L10 | Insider purchase-count entry tilt and abnormal-selling exit flag, from FMP quarterly counts | backtest only | registered 2026-12-01; no paper arm unless a later amendment after a pass says so | [l10_insider.md](l10_insider.md) |
 | L11 | Lowest net share issuance per sector (EDGAR share counts) vs the equal-weight universe | backtest only | registered 2026-12-08; wave 2; coverage pass 2026-12-21 (STOP not triggered); books and scheduler entry built 2026-12-21 (read not yet frozen); no paper arm unless a later amendment after a pass says so | [l11_net_issuance.md](l11_net_issuance.md) |
 | L12 | Residual (market-adjusted) 12-1 momentum vs raw 12-1 momentum | backtest only | registered 2026-12-08; wave 2; operator OK to build 2026-12-21 (books, runner, scheduler entry; choices in its dated note; the read is frozen by the nightly scheduler); no paper arm unless a later amendment after a pass says so | [l12_residual_momentum.md](l12_residual_momentum.md) |
-| L13 | Top announcement-return events vs all recent reporters, an L7 replication that needs no analyst estimates | backtest only | registered 2026-12-08; wave 2; no paper arm unless a later amendment after a pass says so | [l13_announcement_return.md](l13_announcement_return.md) |
+| L13 | Top announcement-return events vs all recent reporters, an L7 replication that needs no analyst estimates | backtest only | registered 2026-12-08; wave 2; coverage pass 2026-12-21 (start 2005-01-01); books and scheduler entry built 2026-12-21, read frozen by the nightly scheduler; no paper arm unless a later amendment after a pass says so | [l13_announcement_return.md](l13_announcement_return.md) |
 
 F3 (does the forecast-alignment signal earn its weight) is not a lab study:
 it is answered by the forecast scoring work in PR #1376 (forecast scoring
@@ -1204,3 +1204,28 @@ on one bar series, with a re-score tool) once that lands.
 - 2026-12-21 (later; nothing above is edited). L12 is wired into the wave-2 guards merged in #1715 (Holm m = 3 over L11 to
   L13, 200-draw lottery guard "unavailable" until its books exist); the line above that says its wave-2 guards were
   separate code is superseded.
+
+- 2026-12-21 (L13 phase 1; operator go-ahead to build L13; nothing above is edited). L13's coverage-only pass
+  is `scripts/lab_backtest.py --study l13 --coverage-only` (`validation/lab_announcement.py`, reusing L7's
+  `validation/lab_events.py`). It computes no return and prints no EAR, rank or threshold: coverage by year,
+  the window (L7's 2005-01-01 unless L13's own 80% start is later), the drops, the split check and each arm's
+  scheduled cash days (the correction note of 2026-12-08, item 3). Without `--coverage-only` it exits 1; it has
+  no freeze and no scheduler entry until its books are built after the coverage note. The choices the
+  registration left open (both estimate rules dropped, D as the last session on or before the report, the
+  dividend-adjusted close for EAR, the window on signal sessions, the cash-day count) are fixed in
+  [l13_announcement_return.md](l13_announcement_return.md)'s dated note of the same date, before any L13
+  data was read. L11 and L12 are untouched.
+
+- 2026-12-21, later (L13 phase 2: the books; nothing above is edited; no L13 return was read). After the coverage
+  note (study start 2005-01-01, 0 cash days in both arms), `scripts/lab_backtest.py --study l13` runs the read:
+  raw d_t = top_ear − all_reporters_ear, both arms gated, and the wave-2 Holm family (m = 3, through
+  `scripts/lab_guards.py`); its 200-draw lottery guard is "unavailable" until a follow-up PR wires the shared
+  builder in, and L13's freeze is held until then. The nightly scheduler
+  freezes it (`l13` in `GROUP_ORDER`, L7's `from2004` bars and dated events cache); it builds no L9 window for it,
+  and its guards-log lines carry its wave-2 report (`wave2_guards`). L13 has no sleeve (`execution/lab_eligibility.py::LIVE_GROUPS`
+  is unchanged). Detail: [l13_announcement_return.md](l13_announcement_return.md), note of the same date.
+- 2026-12-21, later (L13 review fixes; nothing above is edited; no L13 return was read). L13's FMP `/earnings`
+  rows now come from its own dated cache, then the sleeve builder's reuse store (read only), and the rest from one
+  admitted FMP job (a refusal exits 75, nothing frozen), never from L7's partial nightly pickle; and its read
+  carries wave 2's 200-draw lottery guard through L11's shared builder (#1746). Detail:
+  [l13_announcement_return.md](l13_announcement_return.md), review note of the same date.

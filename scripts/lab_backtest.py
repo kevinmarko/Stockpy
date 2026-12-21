@@ -146,6 +146,23 @@ distribution, whether FMP omits no-transaction quarters, and the registered
 STOP verdict. It reads only ``total_purchases`` and ``total_sales`` and
 computes no return and no momentum. Without ``--coverage-only`` it exits 1.
 
+Study L13 (``--study l13``)
+---------------------------
+Announcement-return drift, an L7 replication
+(``docs/experiments/l13_announcement_return.md``,
+``validation/lab_announcement.py``; operator go-ahead 2026-12-21). Same FMP
+``/earnings`` rows, cache kind (``--events-cache``) and universe as L7; the
+usable events are L7's without the two estimate rules. Prints coverage by
+year, L13's own 80% start and the study start (L7's 2005-01-01 unless that is
+later), the drops, the rows L7's estimate rules would drop, the split check,
+event status counts and each arm's scheduled cash days. It computes EARs only
+to know top_ear's holdings and prints no EAR, rank, threshold or return.
+Without ``--coverage-only`` it runs the read (``run_l13``, built after the
+coverage note): raw d_t = top_ear - all_reporters_ear from 2005-01-01, both arms
+gated, the wave-2 Holm family, and the exploratory overlap with L7's
+top_surprise events. Its 200-draw lottery guard reads "unavailable" until the
+shared builder is wired in (a follow-up PR).
+
 Study L9 (``--study l9``)
 -------------------------
 The luck benchmark (``docs/experiments/l9_random_lottery.md``,
@@ -254,6 +271,7 @@ from validation import lab_insider  # noqa: E402
 from validation import lab_etf_trend  # noqa: E402
 from validation import lab_issuance  # noqa: E402
 from validation import lab_residual_momentum  # noqa: E402
+from validation import lab_announcement  # noqa: E402
 from scripts import lab_guards  # noqa: E402
 
 logger = logging.getLogger("lab_backtest")
@@ -313,6 +331,17 @@ STUDY_FILES["l12"] = "l12_residual_momentum"
 DEFAULT_STARTS["l12"] = "2005-01-01"
 COVERAGE_STUDIES += ("l12",)
 # --- end L12
+# --- L13 (announcement-return drift, an L7 replication; docs/experiments/l13_announcement_return.md):
+# the coverage pass and the read (validation/lab_announcement.py). Operator go-ahead 2026-12-21; the
+# books were built after the coverage note of the same day. Wave 2, backtest only (no sleeve): primary
+# raw d_t = top_ear - all_reporters_ear, the wave-2 Holm family (m = 3); its 200-draw lottery guard is
+# "unavailable" until the shared builder is wired in (follow-up PR).
+# Data start 2004 and the events cache kind are L7's (same rows); the read is frozen by the scheduler.
+STUDIES += ("l13",)
+STUDY_FILES["l13"] = "l13_announcement_return"
+DEFAULT_STARTS["l13"] = "2004-01-01"
+COVERAGE_STUDIES += ("l13",)
+# --- end L13
 
 # --- L4 (ETF trend vs 60/40; operator OK 2026-11-30, docs/experiments/l4_etf_trend.md):
 # registered separately so the other studies' entries above stay untouched. It
@@ -370,6 +399,7 @@ PIT_REVIEW_EXIT = 5
 FETCHED_INPUTS: Dict[str, Tuple[str, ...]] = {"l7": ("events",), "l8": ("facts", "market_caps")}
 # L11's read (2026-12-21): a failed EDGAR fetch refuses the freeze, as L7 and L8.
 FETCHED_INPUTS["l11"] = ("facts",)
+FETCHED_INPUTS["l13"] = ("events",)  # L13 reads L7's /earnings rows (l13_announcement_return.md)
 
 
 # ---------------------------------------------------------------------------
@@ -1578,13 +1608,98 @@ def l2_read_lines(report: Dict[str, Any]) -> List[str]:
 # Studies L7 and L8: coverage-only passes (lab plan PR 2). No returns.
 # ---------------------------------------------------------------------------
 
-def fmp_fetch_events(symbol: str) -> Optional[List[Dict[str, Any]]]:
+def fmp_fetch_events(symbol: str, job: Any = None) -> Optional[List[Dict[str, Any]]]:
     """One symbol's FMP ``/earnings`` rows through the shared FMP client
     (``fetch_earnings_rows``, strict: ``None`` when the fetch failed, ``[]``
-    when FMP lists none). Read-only; nothing is written to the database."""
+    when FMP lists none). Read-only; nothing is written to the database.
+    ``job`` (L13) runs the request inside an admitted ``fmp_usage`` job."""
     from data.fmp_feeds_company import fetch_earnings_rows
 
+    if job is not None:
+        return fetch_earnings_rows(symbol, strict=True, job=job)
     return fetch_earnings_rows(symbol, strict=True)
+
+
+#: Budget estimate for one name's full FMP ``/earnings`` history: measured at 21.4 KB a call
+#: (l7_earnings_drift.md, note of 2026-12-03), rounded up for the deepest histories.
+L13_EVENTS_ESTIMATE_BYTES = 40_000
+#: The reads' events-cache kind (L7's and L13's rows are the same FMP ``/earnings`` rows).
+EVENTS_CACHE_KIND = "fmp_earnings_rows"
+
+
+def load_l13_events(members: Sequence[str], end: str, *, fetch: Optional[EventsFetcher] = None,
+                    cache: Optional[Path] = None, store: Optional[Path] = None,
+                    force: bool = False) -> Dict[str, Any]:
+    """L13's FMP ``/earnings`` rows for ``members`` (``None`` = the fetch failed).
+
+    In order: rows already in L13's own dated ``cache`` for this ``end`` (an earlier
+    L13 run); rows the sleeve builder's reuse ``store``
+    (``lab_caches/scheduler/l7_events_store.json``) holds and
+    ``lab_events.l7_reuse_plan`` says may be reused for the pinned session ``end``
+    (the policy L7's nightly targets use: l7_earnings_drift.md, note of
+    2026-12-03); everything else fetched inside ONE admitted FMP bulk job
+    (``data.fmp_usage.admit`` for the whole list, else ``NotAdmitted``: exit 75,
+    nothing fetched or written, the scheduler retries on its next pass). The
+    store and L7's files are only read, never written. Fetched rows (not failures)
+    go into ``cache``, atomically. Returns ``{"rows": {symbol: rows | None},
+    "stats": {...}}``."""
+    from data import fmp_usage
+
+    fetch = fetch or fmp_fetch_events
+    syms = [str(m) for m in members]
+    held: Dict[str, Any] = {}
+    if cache is not None and Path(cache).exists():
+        payload = pd.read_pickle(cache)  # nosec B301 - the operator's own cache file, written by this script
+        if not (isinstance(payload, dict) and payload.get("kind") == EVENTS_CACHE_KIND):
+            found = payload.get("kind") if isinstance(payload, dict) else type(payload).__name__
+            raise RuntimeError(f"{cache} holds {found!r}, not {EVENTS_CACHE_KIND!r}; pass a separate cache file")
+        if str(payload.get("as_of")) == str(end):
+            held = {k: v for k, v in dict(payload["items"]).items() if v is not None}
+    todo = [s for s in syms if s not in held]
+    stored: Dict[str, Dict[str, Any]] = {}
+    if store is not None:
+        from scripts.lab_sleeve_build import read_l7_store
+
+        stored = read_l7_store(Path(store))
+    reuse, refetch = lab_events.l7_reuse_plan(todo, stored, date.fromisoformat(str(end)[:10]))
+    rows: Dict[str, Any] = {s: held[s] for s in syms if s in held}
+    rows.update({s: list(stored[s]["rows"]) for s in reuse})
+    fetched: Dict[str, Any] = {}
+    if refetch:
+        names = sorted(refetch)
+        estimates = {s: L13_EVENTS_ESTIMATE_BYTES for s in names}
+        allowance_mb = max(1.0, 0.1 * L13_EVENTS_ESTIMATE_BYTES * len(names) / fmp_usage.MB)
+        job = fmp_usage.admit("lab_backtest:l13_events", estimates, refetch_allowance_mb=allowance_mb,
+                              force=force)
+        print(job.describe(), file=sys.stderr)
+        job.require_complete()  # NotAdmitted (exit 75) before any request
+        try:
+            pass_job = _accepts_job(fetch) and bool(getattr(job, "metered", False))
+            for sym in names:
+                if job.request_refusal():
+                    fetched[sym] = None  # the reservation is used or the quota stop is on: a failed fetch
+                    continue
+                try:
+                    fetched[sym] = fetch(sym, job=job) if pass_job else fetch(sym)
+                except Exception as exc:  # noqa: BLE001 -- per-symbol dead-letter
+                    logger.warning("fmp_earnings_rows fetch failed for %s: %s", sym, exc)
+                    fetched[sym] = None
+        finally:
+            job.close()
+    rows.update(fetched)
+    kept = {s: v for s, v in fetched.items() if v is not None}
+    if cache is not None and kept:
+        Path(cache).parent.mkdir(parents=True, exist_ok=True)
+        tmp = Path(str(cache) + ".tmp")
+        pd.to_pickle({"kind": EVENTS_CACHE_KIND, "items": {**held, **kept}, "as_of": str(end)}, tmp)
+        tmp.replace(cache)
+    reasons: Dict[str, int] = {}
+    for why in refetch.values():
+        reasons[why] = reasons.get(why, 0) + 1
+    stats = {"requested": len(syms), "from_l13_cache": len(held), "reused_from_store": len(reuse),
+             "fetched": len(refetch), "failed": len(fetched) - len(kept), "reasons": dict(sorted(reasons.items())),
+             "store": str(store) if store is not None else None}
+    return {"rows": {s: rows.get(s) for s in syms}, "stats": stats}
 
 
 def edgar_fetch_value_facts(symbol: str, trim: Optional[Callable[[Any], Dict[str, Any]]] = None
@@ -1719,16 +1834,19 @@ def last_bar_day(data: Dict[str, Any]) -> pd.Timestamp:
 def l7_event_inputs(data: Dict[str, Any], u: Dict[str, Any],
                     events_by_symbol: Mapping[str, Optional[List[Dict[str, Any]]]],
                     params: lab_events.L7Params = lab_events.L7Params(), *,
-                    bounded_split: bool = False) -> Dict[str, Any]:
+                    bounded_split: bool = False, require_estimate: bool = True) -> Dict[str, Any]:
     """L7's usable events as the coverage pass reads them (registered rules,
     the split check and its cutoffs), dated no later than the last bar.
     ``bounded_split`` is the exploratory split flag of decision 4(c) (never the
-    registered read)."""
+    registered read). ``require_estimate=False`` is L13's event set (L7's rules
+    without the two estimate rules; l13_announcement_return.md)."""
     cal = u["calendar"]
     as_of = last_bar_day(data)
     members = [m for m in u["members"]]
     fetched = {s: events_by_symbol.get(s) for s in members if events_by_symbol.get(s) is not None}
-    es = lab_events.usable_events(fetched, as_of=as_of, params=params)
+    # L7's call is unchanged (no extra keyword); only L13 passes require_estimate=False.
+    extra = {} if require_estimate else {"require_estimate": False}
+    es = lab_events.usable_events(fetched, as_of=as_of, params=params, **extra)
     cols = [m for m in members if m in data["raw_close"].columns and m in data["adj_close"].columns]
     splits = lab_events.split_days(data["raw_close"].reindex(cal)[cols], data["adj_close"].reindex(cal)[cols],
                                    params.split_threshold)
@@ -1775,6 +1893,184 @@ def run_l7_coverage(data: Dict[str, Any], u: Dict[str, Any],
         "params": asdict(params),
         "universe": _universe_block(u),
     }
+
+
+def run_l13_coverage(data: Dict[str, Any], u: Dict[str, Any],
+                     events_by_symbol: Mapping[str, Optional[List[Dict[str, Any]]]],
+                     params: lab_events.L7Params = lab_events.L7Params(),
+                     l13_params: lab_announcement.L13Params = lab_announcement.L13Params()) -> Dict[str, Any]:
+    """L13's coverage pass (l13_announcement_return.md, dated note of
+    2026-12-21): usable events (L7's rules without the estimate rules), the
+    split check, coverage by year, the window (L7's start unless L13's own 80%
+    rule gives a later one) and each arm's scheduled cash days. No book, no
+    return; no EAR, rank or threshold is printed or kept."""
+    inp = l7_event_inputs(data, u, events_by_symbol, params, require_estimate=False)
+    as_of, members, fetched, es = inp["as_of"], inp["members"], inp["fetched"], inp["event_set"]
+    cal = u["calendar"]
+    cov = lab_announcement.l13_coverage(es, data["adj_close"].reindex(cal), cal, u["universe"], end=as_of,
+                                        params=l13_params, l7_params=params)
+    usable = es.usable
+    first = usable.groupby("symbol")["event_date"].min() if not usable.empty else pd.Series(dtype="datetime64[ns]")
+    return {
+        "study": STUDY_FILES["l13"],
+        "coverage_only": True,
+        "labels": {"treatment": "top_ear", "control": "all_reporters_ear"},
+        "announcement_coverage": cov["events_coverage"],
+        "window": cov["window"],
+        "drops_by_year": es.drops_by_year(),
+        "estimate_rows_kept": cov["estimate_rows_kept"],
+        "split_check": inp["split_rows"],
+        "split_flagged": sorted(inp["cutoffs"]),
+        "events_by_year": cov["events_by_year"],
+        "by_status": cov["by_status"],
+        "arm_events": cov["arm_events"],
+        "comparison_start": cov["comparison_start"],
+        "cash_days": cov["cash_days"],
+        "events": {
+            "symbols_requested": len(members),
+            "symbols_fetched": len(fetched),
+            "fetch_failed": len(members) - len(fetched),
+            "symbols_with_rows": int(sum(1 for v in fetched.values() if v)),
+            "rows": int(len(es.rows)),
+            "usable": int(len(usable)),
+            "symbols_with_usable": int(usable["symbol"].nunique()) if not usable.empty else 0,
+            "first_usable_event_min": first.min().strftime("%Y-%m-%d") if len(first) else None,
+            "first_usable_event_median": (first.sort_values().iloc[len(first) // 2].strftime("%Y-%m-%d")
+                                          if len(first) else None),
+        },
+        "params": asdict(params),
+        "l13_params": asdict(l13_params),
+        "universe": _universe_block(u),
+    }
+
+
+def run_l13(data: Dict[str, Any], u: Dict[str, Any],
+            events_by_symbol: Mapping[str, Optional[List[Dict[str, Any]]]], cost_model: Any, *,
+            seed: int = lab_stats.DEFAULT_SEED, n_draws: int = lab_stats.DEFAULT_N_DRAWS,
+            gate: Optional[Callable[..., Dict[str, Any]]] = None,
+            guard_start: Optional[pd.Timestamp] = None,
+            params: lab_events.L7Params = lab_events.L7Params(),
+            l13_params: lab_announcement.L13Params = lab_announcement.L13Params(),
+            lottery_strategies: Optional[Sequence[Any]] = None) -> Dict[str, Any]:
+    """L13's books and read (``docs/experiments/l13_announcement_return.md``):
+    top_ear against all_reporters_ear, raw net d_t (the note of 2026-12-08,
+    later), from the 2005-01-01 start the coverage note fixed. Both arms are
+    gated. Exploratory: gross d_t, the 2015 sub-period, each arm against the
+    shared equal-weight and random books, the overlap with L7's top_surprise
+    events and the books of the events where L7 and L13 disagree. Guard inputs:
+    e_t against equal weight, and wave 2's 200-draw lottery
+    (``guard_inputs.wave2_lottery``: top_ear's alpha against the equal-weight
+    book vs the registered table, with the table's provenance;
+    ``lottery_strategies`` replaces the table in tests only). The wave-2 Holm
+    family is attached by ``scripts/lab_guards.py``."""
+    cal = u["calendar"]
+    inp = l7_event_inputs(data, u, events_by_symbol, params, require_estimate=False)
+    es = inp["event_set"]
+    usable = es.usable
+    closes = data["adj_close"].reindex(cal)
+    raw = data["raw_close"].reindex(cal)
+    built = lab_announcement.l13_schedules(usable, closes, u["universe"], params=l13_params)
+    sch = built["schedules"]
+    arms = ("top_ear", "all_reporters_ear")
+    books: Dict[str, lab_books.BookResult] = {
+        arm: lab_books.simulate_book(arm, closes, sch[arm], cost_model, SLEEVE_CASH, raw) for arm in arms}
+    books["control"] = lab_books.simulate_book("control", closes, lab_price_books.random_schedule(cal, u["universe"]),
+                                               cost_model, SLEEVE_CASH, raw)
+    books["equal_weight"] = lab_books.simulate_book(
+        "equal_weight", closes, lab_price_books.equal_weight_schedule(cal, u["universe"]), cost_model,
+        SLEEVE_CASH, raw)
+    # L7's events and selection on the same rows, for the overlap (exploratory).
+    l7_inp = l7_event_inputs(data, u, events_by_symbol, params)
+    l7_built = lab_events.l7_schedules(l7_inp["event_set"].usable, raw, closes, u["universe"],
+                                       split_threshold=params.split_threshold)
+    ev = built["events"]
+    overlap = lab_announcement.l7_overlap(ev, l7_built["events"])
+    for key in ("top_ear_not_top_surprise", "top_surprise_not_top_ear"):
+        books[key] = lab_books.simulate_book(key, closes, lab_announcement.subset_schedule(ev, overlap[key], cal,
+                                                                                           l13_params),
+                                             cost_model, SLEEVE_CASH, raw)
+    t0 = _comparison_start([books["top_ear"], books["all_reporters_ear"]], cal, l13_params.l7_study_start)
+    sub0 = max(pd.Timestamp(SUBPERIOD_START), t0) if t0 is not None else None
+    table = lab_events.coverage_by_year(usable, u["universe"], end=inp["as_of"])
+    window = lab_announcement.l13_window(table, end=inp["as_of"], params=l13_params, l7_params=params)
+    report: Dict[str, Any] = {
+        "study": STUDY_FILES["l13"],
+        "wave": 2,
+        "labels": {"treatment": "top_ear", "control": "all_reporters_ear"},
+        "control_sleeve_id": "lab/l13_announcement_return/all_reporters_ear (backtest only, no sleeve)",
+        "primary": "d_t = top_ear - all_reporters_ear, net daily return (raw d_t, not alpha)",
+        "comparison_start": str(t0.date()) if t0 is not None else None,
+        "registered_start": l13_params.l7_study_start,
+        "window_recomputed": window,
+        "window_matches_registered": window.get("study_start") == l13_params.l7_study_start,
+        "params": asdict(params),
+        "l13_params": asdict(l13_params),
+        "universe": _universe_block(u),
+        "events": {
+            "rows": int(len(es.rows)),
+            "usable": int(len(usable)),
+            "split_flagged": sorted(inp["cutoffs"]),
+            "by_status": {st: int((ev["status"] == st).sum()) if len(ev) else 0
+                          for st in lab_announcement.EAR_STATUSES},
+            "top_ear": int(ev["top_ear"].sum()) if len(ev) and "top_ear" in ev else 0,
+            "holding_intervals": built["interval_counts"],
+        },
+        "events_by_year": built["events_by_year"],
+        "drops_by_year": es.drops_by_year(),
+        "estimate_rows_kept": lab_announcement.estimate_rows_kept(es),
+    }
+    overlap_counts = {k: v for k, v in overlap.items() if not isinstance(v, set)}
+    overlap_counts["top_ear_not_top_surprise"] = len(overlap["top_ear_not_top_surprise"])
+    overlap_counts["top_surprise_not_top_ear"] = len(overlap["top_surprise_not_top_ear"])
+    if t0 is None:
+        report["primary_read"] = {"d_t": {"reason": "unavailable: an arm never held a name"}, "years": None,
+                                  "rho": None, "detectable_sharpe_gain": None, "sharpe_treatment": None,
+                                  "sharpe_control": None, "max_drawdown_treatment": None,
+                                  "max_drawdown_control": None}
+        report["subperiod_2015"] = {"d_t": {}}
+        report["exploratory"] = {"overlap_with_l7_top_surprise": overlap_counts}
+        return report
+    cash = lab_announcement.cash_days(cal, built["intervals"], t0)
+
+    def vs(a: str, b: str, start: Optional[pd.Timestamp] = t0) -> Dict[str, Any]:
+        return compare(books[a].returns, books[b].returns, start, seed, n_draws)
+
+    def maybe(a: str, b: str) -> Dict[str, Any]:
+        if books[a].start is None:
+            return {"d_t": {"reason": f"unavailable: {a} never held a name"}}
+        return vs(a, b)
+
+    report.update({
+        "primary_read": vs("top_ear", "all_reporters_ear"),
+        "subperiod_2015": vs("top_ear", "all_reporters_ear", sub0),
+        "exploratory": {
+            "gross_d_t": compare(books["top_ear"].gross_returns, books["all_reporters_ear"].gross_returns, t0,
+                                 seed, n_draws),
+            "top_ear_vs_control": vs("top_ear", "control"),
+            "all_reporters_ear_vs_control": vs("all_reporters_ear", "control"),
+            "top_ear_vs_equal_weight": vs("top_ear", "equal_weight"),
+            "all_reporters_ear_vs_equal_weight": vs("all_reporters_ear", "equal_weight"),
+            "overlap_with_l7_top_surprise": overlap_counts,
+            "disagreement_top_ear_not_top_surprise_vs_all_reporters_ear":
+                maybe("top_ear_not_top_surprise", "all_reporters_ear"),
+            "disagreement_top_surprise_not_top_ear_vs_all_reporters_ear":
+                maybe("top_surprise_not_top_ear", "all_reporters_ear"),
+            "cash_days": cash,
+        },
+        "arms": {k: b.summary(t0) for k, b in books.items()},
+        "guard_inputs": {"e_t_vs_equal_weight": equal_weight_guard_input(
+            books["top_ear"], books["equal_weight"], t0, guard_start, seed=seed, n_draws=n_draws)},
+    })
+    # Guard B (wave 2): top_ear's alpha against the equal-weight book and the 200 registered random
+    # strategies, on that control's universe and bars (as L11). A failure building the books raises:
+    # the read errors and nothing is frozen.
+    group_alpha = lab_lottery.alpha_vs_equal_weight(books["top_ear"], books["equal_weight"], t0)
+    report["guard_inputs"]["wave2_lottery"] = wave2_lottery_block(
+        group_alpha, wave2_lottery_books(data, u, cost_model, strategies=lottery_strategies),
+        books["equal_weight"], t0)
+    if gate is not None:
+        report["gate"] = {arm: gate(books[arm], t0) for arm in arms}
+    return report
 
 
 def _mv_check_block(rows: List[Dict[str, Any]], with_market_caps: bool) -> Dict[str, Any]:
@@ -2401,6 +2697,62 @@ def events_coverage_lines(report: Dict[str, Any]) -> List[str]:
     return lines
 
 
+def announcement_coverage_lines(report: Dict[str, Any]) -> List[str]:
+    """L13's coverage table, window, drops, split check and cash days. Counts
+    only: no return, EAR, rank or threshold."""
+    lines = [f"Study {report['study']}: usable-event coverage by year (no returns computed; "
+             "no EAR printed)",
+             "year   names  with event  coverage  events"]
+    for r in report["announcement_coverage"]:
+        lines.append(f"{r['year']}  {r['names']:>6}  {r['with_event']:>10}  "
+                     f"{_fmt(r['coverage'], pct=True):>8}  {r['events']:>6}")
+    w = report["window"]
+    own = w["own"]
+    lines.append(f"L13's own 80% start: {own.get('start_date') or 'none'}"
+                 + (f" ({own['reason']})" if own.get("reason") and not own.get("start_date") else ""))
+    lines.append(f"Study start: {w['study_start'] or 'none'} ({w['start_source']}; L7's registered start "
+                 f"{w['l7_registered_start']}), {_fmt(w['years'], digits=1)} years to the last bar")
+    heads = ("rows", "usable") + lab_announcement.L13_DROP_REASONS
+    lines.append("Rows by event year: year  " + "  ".join(heads))
+    for r in report["drops_by_year"]:
+        lines.append(f"{r['year'] if r['year'] is not None else 'none'}  " + "  ".join(str(r[h]) for h in heads))
+    lines.append("Usable L13 events L7's estimate rules would drop: year  usable  null_estimate  filled_estimate")
+    for r in report["estimate_rows_kept"]:
+        lines.append(f"{r['year']}  {r['usable']}  {r['null_estimate']}  {r['filled_estimate']}")
+    checks = report["split_check"]
+    undetermined = sum(1 for c in checks if c["status"] == "undetermined")
+    lines.append(f"Split check: {len(checks)} splits on {len({c['symbol'] for c in checks})} names; "
+                 f"{len(report['split_flagged'])} names flagged (events before the split dropped); "
+                 f"{undetermined} undetermined")
+    for c in checks:
+        if c["flagged"] or c["status"] == "undetermined":
+            lines.append(f"  {c['symbol']} {c['split_day']} factor {_fmt(c['factor'], digits=3)}: "
+                         f"{c['status']} (ratio {_fmt(c['ratio'], digits=3)})")
+    st = report["by_status"]
+    lines.append("Events by status: " + ", ".join(f"{k} {v}" for k, v in st.items()))
+    lines.append("Events by year: year  events  " + "  ".join(lab_announcement.EAR_STATUSES) + "  top_ear")
+    for r in report["events_by_year"]:
+        lines.append(f"{r['year']}  {r['events']}  " + "  ".join(str(r[s]) for s in lab_announcement.EAR_STATUSES)
+                     + f"  {r['top_ear']}")
+    ae = report["arm_events"]
+    cd = report["cash_days"]
+    lines.append(f"Arm events: all_reporters_ear {ae['all_reporters_ear']}, top_ear {ae['top_ear']}; "
+                 f"comparison start {report['comparison_start'] or 'none'}, {cd['sessions']} sessions")
+    for arm in lab_announcement.ARMS[::-1]:
+        a = cd["arms"].get(arm) or {}
+        lines.append(f"Cash days {arm}: {a.get('cash_days')} of {cd['sessions']} "
+                     f"({a.get('holding_intervals', 0)} holding intervals); by year: "
+                     + ", ".join(f"{r['year']} {r['cash_days']}/{r['sessions']}" for r in a.get("by_year", [])))
+    e = report["events"]
+    lines.append(f"Events: {e['symbols_fetched']} of {e['symbols_requested']} names fetched "
+                 f"({e['fetch_failed']} failed, retried next run), {e['usable']} usable of {e['rows']} rows; "
+                 f"first usable event earliest {e['first_usable_event_min']}, median {e['first_usable_event_median']}")
+    u = report["universe"]
+    lines.append(f"Universe: {u['rebalances']} rebalances, {u['short_rebalances']} short of {u['rule']['size']} (smallest {u['min_size']})")
+    lines.extend(_data_lines(report))
+    return lines
+
+
 def value_coverage_lines(report: Dict[str, Any]) -> List[str]:
     """L8's E/P coverage by year and by sector. No returns."""
     heads = {"ranked": "ranked", "with_sector": "sector", "negative_ep": "neg E/P", "error": "error",
@@ -2854,6 +3206,8 @@ def summary_lines(report: Dict[str, Any]) -> List[str]:
     if report.get("coverage_only"):
         if "events_coverage" in report:
             return events_coverage_lines(report)
+        if "announcement_coverage" in report:
+            return announcement_coverage_lines(report)
         if "value_coverage" in report:
             return value_coverage_lines(report)
         if "issuance_coverage" in report:
@@ -3106,7 +3460,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--study", choices=STUDIES, required=True)
     p.add_argument("--start", type=_parse_date, default=None,
-                   help="first day of data (default: 2009-01-01 for l3 and l8, 2004-01-01 for l7, "
+                   help="first day of data (default: 2009-01-01 for l3 and l8, 2004-01-01 for l7 and l13, "
                         "2005-01-01 for the others)")
     p.add_argument("--end", type=_parse_date, default=None,
                    help=("last day of bars (default: the last final session; the bar store clamps a later "
@@ -3127,7 +3481,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--facts-cache", type=Path, default=None,
                    help="l3, l8: pickle to reuse EDGAR facts across runs (one file per study)")
     p.add_argument("--events-cache", type=Path, default=None,
-                   help="l7: pickle to reuse FMP /earnings rows across runs (never the earnings_events table)")
+                   help="l7, l13: pickle to reuse FMP /earnings rows across runs (never the earnings_events "
+                        "table; L13 reads the same rows and cache kind as L7)")
+    p.add_argument("--events-store", type=Path, default=None,
+                   help=("l13: the sleeve builder's L7 rows store (l7_events_store.json), read only: rows it may "
+                         "reuse for --end are not fetched again (lab_events.l7_reuse_plan)"))
     p.add_argument("--mcap-cache", type=Path, default=None,
                    help="l8: pickle to reuse FMP daily market values (the share-class screen) across runs")
     p.add_argument("--insider-export", type=Path, default=None, metavar="CSV",
@@ -3138,7 +3496,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="l3: print each input's coverage by year; l5, l6, l9: print each arm's membership "
                         "counts and name turnover; l7: usable-event coverage and the backtest window; "
                         "l8: E/P coverage by year and sector; l10: insider-count coverage, flags and the STOP rule; "
-                        "l11: net-issuance coverage by year and sector and the STOP rule. "
+                        "l11: net-issuance coverage by year and sector and the STOP rule; "
+                        "l13: usable-event coverage, the window and each arm's cash days (no EAR). "
                         "Stops before any return is computed")
     p.add_argument("--guard-window-start", type=_parse_date, default=None, metavar="YYYY-MM-DD",
                    help=("L9's common start (from L9's frozen coverage): guard B's e_t against "
@@ -3202,6 +3561,9 @@ def main(argv: Optional[Sequence[str]] = None, *, fetch: Optional[BarsFetcher] =
         except OSError as exc:
             print(f"lab backtest: cannot read the export: {exc}", file=sys.stderr)
             return 1
+    elif args.events_store is not None and args.study != "l13":
+        print("--events-store is for --study l13", file=sys.stderr)
+        return 1
     elif args.insider_export is not None or args.insider_export_sha256 is not None:
         print("--insider-export and --insider-export-sha256 are for --study l10", file=sys.stderr)
         return 1
@@ -3315,6 +3677,19 @@ def main(argv: Optional[Sequence[str]] = None, *, fetch: Optional[BarsFetcher] =
             else:
                 report = run_l7(data, u, events, cost_model, n_draws=args.n_draws, gate=gate,
                                 guard_start=guard_start)
+        elif args.study == "l13":
+            u = price_universe(data, exclusions, ex_sha)
+            loaded = load_l13_events(u["members"], args.end, fetch=events_fetch, cache=args.events_cache,
+                                     store=args.events_store, force=args.force)
+            events = loaded["rows"]
+            fetch_block = {"events": fetch_failures(events, u["members"]), "events_sources": loaded["stats"]}
+            if args.freeze and _refuse_freeze(args.study, fetch_block, args.json):
+                return FREEZE_REFUSED_EXIT
+            if args.coverage_only:
+                report = run_l13_coverage(data, u, events)
+            else:
+                report = run_l13(data, u, events, cost_model, n_draws=args.n_draws, gate=gate,
+                                 guard_start=guard_start)
         elif args.study == "l10":
             u = l10_universe(data, exclusions, ex_sha)
             report = run_l10_coverage(lab_insider.read_export(args.insider_export), u,

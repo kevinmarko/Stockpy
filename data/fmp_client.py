@@ -1864,8 +1864,12 @@ def grades(symbol: str, *, job: Any = None) -> Any:
     return _fmp_get("grades", {"symbol": _sym(symbol)}, job=job)
 
 
-def earnings(symbol: str, limit: Optional[int] = None) -> Any:
+def earnings(symbol: str, limit: Optional[int] = None, *, job: Any = None) -> Any:
     """Earnings calendar + surprises for one symbol (``/earnings``).
+
+    ``job`` is an admitted ``data.fmp_usage.Job`` for bulk work (the lab's L13
+    events fetch): its requests are tagged with its id and refused once its
+    reservation is used. ``None`` (every other caller) is unchanged.
 
     Rows are BOTH historical and future-dated. A row is "actual" **iff**
     ``epsActual is not None`` — never treat ``null`` as ``0``. Knowing a
@@ -1876,6 +1880,8 @@ def earnings(symbol: str, limit: Optional[int] = None) -> Any:
     params: Dict[str, Any] = {"symbol": _sym(symbol)}
     if limit is not None:
         params["limit"] = int(limit)
+    if job is not None:
+        return _fmp_get("earnings", params, job=job)
     return _fmp_get("earnings", params)
 
 

@@ -136,6 +136,20 @@ BARS_FAMILY["l11"] = "from2005"
 EXTRA_CACHES["l11"] = ("--facts-cache", "l11_facts")
 # --- end L11
 
+# --- L13 (announcement-return drift, an L7 replication; operator OK to build 2026-12-21), appended so
+# the entries above stay untouched. Wave 2, backtest only (no sleeve), handled like L11 and L12: no L9
+# window, its wave-2 report rides beside each guards-log line, and guard B is the 200-draw lottery its
+# read carries. Bars: L7's from2004 family. Events: the same FMP /earnings rows as L7, taken first from
+# the sleeve builder's reuse store (l7_events_store.json, read only, through lab_events.l7_reuse_plan),
+# the rest fetched inside an admitted FMP job (a refusal exits 75: no freeze, retried next pass) into
+# L13's own dated cache (l13_events_<end>.pkl). L7's and the sleeve builder's files are never written.
+GROUP_ORDER += ("l13",)
+BARS_FAMILY["l13"] = "from2004"
+EXTRA_CACHES["l13"] = ("--events-cache", "l13_events")
+#: Undated per-study inputs in the cache folder: (lab_backtest flag, file name), passed as is.
+STORE_FILES: Dict[str, Tuple[Tuple[str, str], ...]] = {"l13": (("--events-store", "l7_events_store.json"),)}
+# --- end L13
+
 
 def is_wave2(study: str) -> bool:
     """Whether ``study`` is in wave 2's Holm family (L11 to L13)."""
@@ -361,6 +375,8 @@ class Scheduler:
         if study in SNAPSHOT_CACHES:
             flag, family = SNAPSHOT_CACHES[study]
             out += [flag, str(Path(self.cache_dir) / f"{family}_bars_snapshot.pkl")]
+        for flag, fname in STORE_FILES.get(study, ()):
+            out += [flag, str(Path(self.cache_dir) / fname)]
         if self.db is not None:
             out += ["--db", str(self.db)]
         out += ["--exclude-file", str(self.exclusions_file())]

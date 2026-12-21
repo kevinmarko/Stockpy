@@ -160,3 +160,124 @@ computed or read.
   a 60-session hold this is expected to be rare after the first weeks, and more often in top_ear than
   in all_reporters_ear. The coverage pass reports each arm's cash-day count. The primary metric stays
   raw d_t (a cash day enters as a 0% return) whatever that count shows; L13 is not scored on alpha.
+- 2026-12-21 (operator go-ahead to build L13; phase 1, the coverage-only pass, written before any L13 code
+  ran on real data and before any L13 data was read; nothing above is edited). The operator approved
+  building L13's coverage pass and, after its coverage note, its books, on 2026-12-21. The pass is
+  `scripts/lab_backtest.py --study l13 --coverage-only` with `validation/lab_announcement.py`; without
+  `--coverage-only` it exits 1 until the books exist, and it has no `--freeze` and no scheduler entry yet.
+  How the rules above are read, fixed now, before any data:
+  1. **Data.** The same FMP `/earnings` rows, cache kind (`fmp_earnings_rows`, `--events-cache`) and
+     universe (`price_universe`, the monthly point-in-time rebuild) as L7; bars from 2004-01-01 (L7's
+     `from2004` family) so the trailing window and open positions are warm on 1 January 2005. The
+     `earnings_events` table is never read or written.
+  2. **Usable rows.** L7's rules in L7's order (`lab_events.usable_events`), without the two estimate
+     rules: `null_estimate` **and** `filled_estimate`. The file says L13 "needs only an `event_date` and a
+     non-null `eps_actual`"; L7's filled-in rule is part of what makes an estimate usable (l7_earnings_drift.md,
+     "Usable row"), and a row whose estimate was filled from the actual is still a real report, so it is
+     kept, as a row with no estimate is. Every other rule applies (bad date, after the last bar, before
+     1993, a calendar quarter-end date, a null actual, a duplicate date keeping FMP's first row, the split
+     cutoffs). The pass prints, per year, how many usable L13 events L7's estimate rules would have dropped.
+  3. **Split check.** Applied as in L7 (same code, on L13's own usable events), although EAR reads no EPS:
+     a flagged name loses its events before the flagged split. Disclosed, not changed: this drops events
+     EAR would not need to drop; it never adds a wrong one.
+  4. **Session D.** The last session on or before `event_date` (L7's `session`). For a report on a weekend
+     or holiday D is the session before it, so D+1 is the first session after the report. D−2, D+1 and
+     D+2 are calendar positions around D.
+  5. **"Adjusted close".** The lab's dividend-adjusted close (the series every lab return uses), for the
+     stock and for SPY, on the bars as loaded. A ratio of two dividend-adjusted closes depends only on the
+     dividends inside the window. No close is carried: a missing or non-positive close at D−2 or D+1 for
+     the stock or SPY means the event has no EAR and is left out of both arms (`no_ear_price`), so the arms
+     still differ only in the selection; D−2 before the first bar or D+1 after the last is the same case.
+  6. **Membership.** An event is the group's when its name is a member of the latest monthly rebuild on
+     or before `event_date` (L7's rule). A member event with an EAR but no session D+2 to enter on
+     (`no_entry_session`) is in later signals' windows and in no arm.
+  7. **The window.** An event's window is the EAR of every member event with an EAR whose signal session
+     D+1 is within the 63 sessions ending with its own signal session, itself and same-day signals
+     included; all of those reactions are complete by its signal close. top_ear needs EAR > 0 and EAR at
+     or above the window's 80th percentile (numpy's linear interpolation), L7's thresholding code
+     (`lab_events.top_surprise_flags`) applied to signal sessions.
+  8. **Holding.** Entry at the close of D+2, exit at the close 60 sessions later; L7's restart rule
+     (`lab_events.holding_intervals`: a qualifying new event while held, or on the exit day, restarts the
+     clock in that arm; never held twice); equal weight, trading only when the set changes; all cash when
+     nothing is open.
+  9. **Window of the read.** The coverage table and L7's 80% rule are recomputed on L13's usable events;
+     the study start is the later of L7's registered 2005-01-01 and L13's own start (never earlier). The
+     coverage note fixes it before any return is computed.
+  10. **Cash days (the note of 2026-12-08, later).** A cash day is a session from the comparison start
+      (the first session on or after the study start on which both arms have made their first scheduled
+      entry) to the last bar on which the arm holds nothing after the previous close, so its return that
+      day is 0%. Counted from the scheduled holding intervals, per arm, in total and by year. The read will
+      score raw d_t whatever the count.
+  11. **No peeking.** The pass computes each event's EAR only to know which events top_ear holds (its
+      cash-day count needs it). It prints and keeps counts and dates only: no EAR, rank, threshold, return,
+      Sharpe or d_t.
+- 2026-12-21, later (coverage pass on real data, before any return was computed; nothing above is edited).
+  The operator accepted the seven readings of the note above as written, including keeping rows with a
+  filled-in estimate. The pass ran at the branch head `c8db3afc6`: `python -m scripts.lab_backtest --study
+  l13 --coverage-only --end 2026-12-18`, on the scheduler's `from2004` bars snapshot (no bar fetch was
+  needed) and a copy of L7's events cache for 2026-12-18. The output is archived at
+  `~/.stockpy_local/output/lab_studies/l13_announcement_return_coverage_pass_2026-12-21.json` on the
+  operator's machine. **Coverage only: no return, EAR value or ranking was read.**
+  - **Events.** 798 symbols requested, 0 fetches failed, 797 with usable rows; 78,041 usable events since
+    1993. From 2005 on, 58,894 usable events, of which 1,244 have a filled-in estimate and 2,208 a null
+    estimate (events L7's estimate rules would have dropped).
+  - **Window.** L13's own 80% rule also gives 2005-01-01 (about 22 years to the last bar), so the study
+    start is L7's registered 2005-01-01; the comparison start is 2005-01-03. Coverage of universe members
+    with an event, by year from 2005: lowest 84.9% (2005), highest 97.8% (2026).
+  - **Status in the universe.** ok 42,650; not_member 35,382; no_ear_price 3; no_entry_session 6. Arm
+    events: all_reporters_ear 42,650, top_ear 8,535.
+  - **Split check.** 70 symbols flagged; their events before the flagged split are dropped (L7's rule).
+  - **Cash days.** Over 5,526 sessions: 0 in both arms (33,133 holding intervals in all_reporters_ear,
+    8,067 in top_ear). The primary metric stays raw d_t.
+  The study start 2005-01-01 is fixed by this note.
+- 2026-12-21, later still (phase 2: the books, built after the coverage note above and before any L13 return
+  was computed; nothing above is edited). The read is `scripts/lab_backtest.py --study l13` with
+  `validation/lab_announcement.py::l13_schedules`; the nightly scheduler freezes it (`l13` in
+  `scripts/lab_scheduler.py`'s `GROUP_ORDER`, L7's `from2004` bars snapshot and L7's dated events cache, the
+  same rows and cache kind). How the rest of the file is read in code, fixed now:
+  1. **Books.** Both arms from the usable events and readings 1 to 10 of the first note of this date;
+     `lab_books.simulate_book` with `TieredCostModel`, $5,000, dividend-adjusted closes for returns and
+     as-traded closes for costs (every lab group's accounting).
+  2. **Primary.** Raw d_t = top_ear − all_reporters_ear, net daily, from the first session on or after
+     2005-01-01 on which both arms have started (the coverage note's comparison start), 20-day block
+     bootstrap, one-sided (`compare`). Both arms are gated (rule 4 with the relative drawdown leg).
+  3. **Guards (wave 2, PR #1715).** Holm m = 3 over L11 to L13 (`scripts/lab_guards.py`'s wave-2 family;
+     the scheduler's guards-log lines carry L13's wave-2 report as `wave2_guards`, and no L9 window is built for it). The
+     200-draw lottery guard needs the 200 registered strategies' books, built by a shared builder that a
+     follow-up PR wires into L12 and L13; until then this read carries no lottery input and the guard is
+     reported as **unavailable**, never as pass or fail (lab_README.md, 2026-12-08 (c)). L13's freeze is
+     held until that is wired, so the frozen read carries the measured guard.
+  4. **Exploratory (decides nothing).** Gross d_t; the 2015 sub-period; each arm against
+     `lab/control/equal_weight` and `lab/control/random`; events per year and per status; holdings and
+     turnover (`arms`); cash days; the overlap with L7's top_surprise events, matched by symbol and
+     `event_date` among events that are candidates in both groups; and, for the events where they disagree,
+     two books on L13's timing (top_ear events L7 did not pick; L7's top_surprise events top_ear did not
+     pick), each against all_reporters_ear.
+  5. **Fail closed.** A `--freeze` with any member's `/earnings` fetch failed is refused (exit 3, nothing
+     written), as for L7; the scheduler retries on its next pass.
+  6. **No sleeve.** L13 is backtest only: it is not a live group (`execution/lab_eligibility.py`), and a
+     pass adopts nothing.
+- 2026-12-21, review of the books PR (#1748), before any L13 return was computed; nothing above is edited,
+  and the arms, EAR, window, hold, primary metric and decision rule are unchanged.
+  1. **Events source (replaces "L7's dated events cache" in the note above).** The sleeve builder writes
+     `l7_events_<date>.pkl` with only the names it refetched that night (the rest live in its reuse store),
+     so reading that file would have fetched about a thousand names outside any admitted FMP job. L13's
+     rows now come, in order, from its own dated cache `l13_events_<end>.pkl` (an earlier L13 run for the
+     same end), then from the sleeve builder's reuse store `l7_events_store.json` for every name
+     `lab_events.l7_reuse_plan` says may be reused for the pinned session (L7's own nightly policy, note of
+     2026-12-03 in l7_earnings_drift.md), and the rest from FMP inside one admitted bulk job
+     (`data.fmp_usage.admit`, about 40 KB a name). A refused job exits 75 with nothing fetched, written or
+     frozen, and the scheduler retries on its next pass; a fetch that fails inside the job is a failed
+     fetch, so a `--freeze` is refused (exit 3). The store and L7's files are only read, never written.
+     Disclosed: a reused row can be up to 13 days old (L7's age cap) when the read is frozen; L7's disclosed
+     limits of 2026-12-03 apply to L13's read the same way.
+  2. **Guard B is now built (replaces item 3's "unavailable" in the note above).** With L11's shared
+     builder merged (#1746), the read carries `guard_inputs.wave2_lottery`: top_ear's annualized alpha
+     against the equal-weight book (the same `price_universe` and bars) against the 90th percentile of the
+     200 registered strategies' alphas (`wave2_lottery_books`, `wave2_lottery_block`), from the comparison
+     start, with the table's provenance (count, id hash, registered or not). A failure building the 200
+     books is an error: nothing is frozen. The primary metric stays raw d_t.
+  3. **Disclosed, by design (reading 7 of the first note of this date).** top_ear's 63-session threshold
+     pool includes member events with an EAR but no session left to enter on (`no_entry_session`); they
+     can only occur at the end of the bars, so they move only the thresholds of events signalled on those
+     last sessions.

@@ -339,7 +339,7 @@ def test_l11_text_read_prints(env, capsys, lenient):  # noqa: F811
 def test_scheduler_drives_l11_on_the_from2005_bars_with_its_own_facts_cache(tmp_path):
     from scripts import lab_scheduler as ls
 
-    assert ls.GROUP_ORDER[-1] == "l11" and ls.BARS_FAMILY["l11"] == "from2005"
+    assert "l11" in ls.GROUP_ORDER and ls.BARS_FAMILY["l11"] == "from2005"  # L13 follows it (2026-12-21)
     assert ls.EXTRA_CACHES["l11"] == ("--facts-cache", "l11_facts")
     assert ls.is_wave2("l11") and not ls.is_wave2("l8")
     ex = tmp_path / "exclude.txt"
