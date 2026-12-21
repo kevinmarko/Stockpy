@@ -522,12 +522,19 @@ def test_text_read_names_the_arms(env, capsys):
     assert "Primary d_t (residual - raw)" in out and "Sharpe raw" in out
 
 
-def test_freeze_names_the_study_file(env, capsys):
-    argv = ["--study", "l12", "--start", "2015-01-01", "--end", "2020-12-31", "--db", str(env["db"]),
-            "--exclude-file", str(env["exclude"]), "--output-dir", str(env["out"]), "--no-gate", "--freeze"]
-    assert bt.main(argv + ["--n-draws", "300"], fetch=env["fetch"]) == 1      # a frozen read uses 10,000 draws
-    bt.main(argv, fetch=env["fetch"])
+def test_freeze_names_the_study_file(env, capsys, monkeypatch):
+    base = ["--study", "l12", "--end", "2020-12-31", "--db", str(env["db"]),
+            "--exclude-file", str(env["exclude"]), "--output-dir", str(env["out"]), "--freeze"]
     path = env["out"] / "lab_studies" / "l12_residual_momentum_backtest.json"
+    assert bt.main(base + ["--n-draws", "300"], fetch=env["fetch"]) == 1      # a frozen read uses 10,000 draws
+    # Freeze safety (2026-12-21): L12 (no fetched inputs) takes the wave-2 argument guard too.
+    assert bt.main(base + ["--no-gate"], fetch=env["fetch"]) == 1
+    assert bt.main(base + ["--start", "2015-01-01"], fetch=env["fetch"]) == 1
+    assert not path.exists()
+    # The synthetic read cannot pass the pre-freeze check (3 draws stand in for 200, 30 names);
+    # that check has its own tests (tests/test_lab_wave2_freeze_safety.py).
+    monkeypatch.setattr(bt, "wave2_freeze_problems", lambda *a, **k: [])
+    bt.main(base, fetch=env["fetch"], harness_cls=FakeHarness)
     assert path.exists()
     rep = json.loads(path.read_text())
     assert rep["labels"]["treatment"] == "residual" and rep["guards"]["wave"] == "wave2"
@@ -572,7 +579,9 @@ def test_a_pass_freezes_l12_without_an_l9_window_and_l9_does_not_wait_for_it(tmp
     assert _flag(read[0], "--bars-cache").endswith("from2005_bars_snapshot.pkl")
     assert _flag(read[0], "--guard-window-start") is not None
     note = (out / "lab_studies" / f"{name}_note.md").read_text()
-    assert "Holm pass, lottery unavailable" in note       # its own Holm family (m = 3); no draw yet
+    # Its own Holm family (m = 3); no draw yet. L11 and L13 freeze later in the pass, so the verdict
+    # written with L12's note is provisional (freeze safety, 2026-12-21).
+    assert "Holm pass [provisional (1 of 3 frozen)], lottery unavailable" in note
     log = [json.loads(x) for x in (out / "lab_studies" / ls.LOG_FILE).read_text().splitlines()]
     # One wave-2 line per wave-2 group frozen in the pass (L11 and L13 joined the scheduler on 2026-12-21).
     assert [x["wave2_guards"]["wave"] for x in log

@@ -84,7 +84,9 @@ lines) is public once frozen. Report it freely.
      flips the record.
 4. **Guards:** `.venv/bin/python -m scripts.lab_guards --json` (Holm across
    the groups' backtest p-values, guard B "beats the lottery"). These are
-   adoption conditions, not trading conditions.
+   adoption conditions, not trading conditions. Add `--family wave2` for
+   L11 to L13 (Holm m = 3); their Holm verdicts stay "provisional (k of 3
+   frozen)" until all three reads are frozen.
 5. **Draft notes:** each `lab_studies/<file>_note.md` is a dated note the
    scheduler wrote for an agent to commit to the study file and lab_README.
    Copy it in verbatim as a new dated note (append-only). Commit it as a
