@@ -1459,6 +1459,19 @@ class TestPlanTableAndBadRequest:
         assert not hasattr(fmp_client, "standard_deviation")
 
 
+class TestDividendsJob:
+    def test_job_is_forwarded_only_when_given(self, monkeypatch):
+        from data import fmp_client
+
+        seen = []
+        monkeypatch.setattr(fmp_client, "_fmp_get",
+                            lambda path, params=None, **kw: seen.append((path, params, kw)) or [])
+        job = object()
+        fmp_client.dividends("aapl", job=job)
+        fmp_client.dividends("aapl")
+        assert seen == [("dividends", {"symbol": "AAPL"}, {"job": job}), ("dividends", {"symbol": "AAPL"}, {})]
+
+
 def _page(*dates):
     return [{"date": d, "close": 1.0} for d in dates]
 
