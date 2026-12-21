@@ -11,7 +11,8 @@ Sources (each degrades on its own; ``sources[<name>]`` says whether it was read)
   ``scripts/nightly_local_ci.sh`` writes after every run:
   ``"<YYYYmmdd_HHMMSS> exit=<rc|deferred> log=<path>"`` (the stamp is the Mac's local
   time with no zone, so it is passed on as ``stamp_local`` and the age comes from the
-  file's mtime). ``exit=0`` is ok, any other code is bad, ``deferred`` (the memory
+  file's mtime). ``exit=0`` is ok, any other code is bad, ``unfinished`` (the next run
+  found the run's marker with no live process) is bad with that reason, ``deferred`` (the memory
   precheck never passed, nothing ran) is a warning, never green. The failed steps come
   from the ``== summary`` block ``scripts/local_ci.py::print_summary`` prints at the end
   of the run's log (read only when the log is inside ``logs/nightly_ci/``; only its last
@@ -60,7 +61,9 @@ NIGHTLY_SUBDIR = ("logs", "nightly_ci")
 LAST_STATUS_FILE = "last_status"
 SETTINGS_ARTIFACTS_FILE = "settings_artifacts_status"
 #: scripts/nightly_local_ci.sh:121,125 -- "$STAMP exit=deferred log=$LOG" / "$STAMP exit=$RC log=$LOG".
-_LAST_STATUS_RE = re.compile(r"^(\d{8})_(\d{6}) exit=(\d+|deferred) log=(.+)$")
+#: ``exit=unfinished`` (batch review 32 br007): the NEXT run found this run's
+#: ``running`` marker with no live process (SIGKILL, a crash, a restart).
+_LAST_STATUS_RE = re.compile(r"^(\d{8})_(\d{6}) exit=(\d+|deferred|unfinished) log=(.+)$")
 #: scripts/nightly_local_ci.sh:100,103,109.
 _ARTIFACTS_RE = re.compile(r"^\d{8}_\d{6} (?:exit=(\d+)|skipped \(([^)]*)\)) log=")
 #: scripts/local_ci.py::print_summary -- "   <id>  <STATUS> <secs>s[  detail]".
@@ -279,6 +282,12 @@ def nightly_ci(data_root: Optional[Path] = None) -> Tuple[Dict[str, Any], Dict[s
     if parsed["exit"] == "deferred":
         block.update(state="warn", result="deferred")
         reasons.append("deferred: the memory precheck never passed, so nothing ran")
+    elif parsed["exit"] == "unfinished":
+        # "failed" keeps the webapp's result union (passed/failed/deferred/unknown);
+        # the reason says how it failed.
+        block.update(state="bad", result="failed")
+        reasons.append("unfinished: the run was killed (SIGKILL), crashed or the Mac restarted "
+                       "before it ended; found by the next run")
     else:
         code = int(parsed["exit"])
         block["exit_code"] = code
@@ -295,7 +304,7 @@ def nightly_ci(data_root: Optional[Path] = None) -> Tuple[Dict[str, Any], Dict[s
         block["log_name"] = log_real.name
         try:
             summary = parse_summary(_read_tail(log_real)) if log_real.is_file() else None
-            if summary is None and log_real.is_file() and parsed["exit"] != "deferred":
+            if summary is None and log_real.is_file() and parsed["exit"] not in ("deferred", "unfinished"):
                 reasons.append("the run log has no summary block")
             elif not log_real.is_file():
                 reasons.append(f"the run log {log_real.name} is gone")

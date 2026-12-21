@@ -851,7 +851,13 @@ def build_macro_dto(*, persist: bool = True) -> MacroEconomicDTO:
                 # cache's top-up is live-fetched instead of upserted.
                 _spy_store = HistoricalStore(readonly=True) if not persist else HistoricalStore()
                 market = get_provider()
-                _spy_candidate = _spy_store.get_bars("SPY", lookback_days=504, provider=market)
+                # The window the pipeline's HMM sees in ctx.tech_raw["SPY"]
+                # (batch review 32 br014: a literal 504 matched it only while
+                # BARS_BACKFILL_DAYS was 504).
+                from data.bars_window import serving_lookback_days
+
+                _spy_candidate = _spy_store.get_bars(
+                    "SPY", lookback_days=serving_lookback_days(), provider=market)
                 if _spy_candidate is not None and not _spy_candidate.empty:
                     spy_df = _spy_candidate
                     spy_from_store = True
