@@ -559,7 +559,9 @@ def test_a_pass_freezes_l12_without_an_l9_window_and_l9_does_not_wait_for_it(tmp
     note = (out / "lab_studies" / f"{name}_note.md").read_text()
     assert "Holm pass, lottery unavailable" in note       # its own Holm family (m = 3); no draw yet
     log = [json.loads(x) for x in (out / "lab_studies" / ls.LOG_FILE).read_text().splitlines()]
-    assert [x["wave2_guards"]["wave"] for x in log if "wave2_guards" in x] == ["wave2"]
+    # L13 (also wave 2) logs its own line; L12's own lines carry one wave-2 report.
+    assert [x["wave2_guards"]["wave"] for x in log
+            if "wave2_guards" in x and x["trigger"].startswith(name)] == ["wave2"]
     assert all(x["guards"]["wave"] == "wave1" for x in log)
     assert any(e.study == "l12" and e.kind == "guards" for e in events)
     # L9's own read still waits only for the m = 8 groups (L2 is cooling), not for L12.
