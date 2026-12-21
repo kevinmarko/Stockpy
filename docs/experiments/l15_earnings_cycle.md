@@ -1,0 +1,147 @@
+# L15: the earnings cycle's late phase
+
+Status: registered 2026-12-21 (operator decision of 2026-12-21, "All three, corrected"; see the note of that
+date in [lab_README.md](lab_README.md)). **Backtest only. There is no paper sleeve and no live trading arm, and
+none is created unless a later dated amendment, written after a pass, says so. A pass adopts nothing by itself.**
+Nothing here touches scoring, sizing, exits, the queue or a setting. Shared lab rules:
+[lab_README.md](lab_README.md). Template: [README.md](README.md).
+
+## Question
+
+Does leaving a stock out during the late phase of its earnings cycle, about 35 to 50 trading days after its last
+report, earn more net of costs than always holding it?
+
+**Correction to the shortlist.** `.claude/lab_wave3_strategy_shortlist.md` proposed leaving a stock out in the two
+weeks *before* its predicted report. That was wrong. Linnainmaa and Zhang define the earnings-announcement premium
+period as "running from two weeks before an announcement to a week after it", so that rule would skip days the paper
+finds good. Their weak stretch comes earlier, about trading days 35 to 50 after the previous report. The rule below
+uses that, and needs no date prediction.
+
+## Evidence source
+
+Backtest only, on the lab universe (lab_README.md rule 1), with the same bars, `TieredCostModel` costs and timing as
+every other lab group. Report dates come from the FMP `/earnings` rows L13 reads. Inference: `validation/lab_stats.py`.
+
+## Arms
+
+Both arms are long only, equal weight, fully invested, rebalanced on the same weekly days, and draw on the **same
+eligible pool**: members of the latest monthly universe with at least 4 usable reports dated from 400 calendar
+days before the signal day up to the day before it (the paper's screen for regular quarterly reporters).
+
+| Arm | Rule | Role |
+|-----|------|------|
+| always_in | Every eligible name | control |
+| skip_late | Every eligible name except those in the late phase | treatment |
+
+**Late phase.** Let n = (calendar index of the signal session) − (calendar index of D), where D is the last session
+on or before the last usable report's date (L13's rule), so D itself is 0. A book signalled at n is filled at n+1 and
+earns sessions n+2 to n+6 in a normal week, whose middle session is n+4. The name is in the late phase when n+4 is
+from 35 to 50, that is **31 ≤ n ≤ 46**. That is 16 sessions of a cycle of about 63, so on average about a quarter
+of the pool is out. But reports cluster: in the weeks before each earnings season most of the pool can be out at once,
+and at other times almost none. After n = 46 a name returns on its own, whether or not its next report is on time.
+
+**Floor.** At a signal where fewer than 100 eligible names are outside the late phase, skip_late holds every eligible
+name that week.
+
+The window, the floor and the weekly step are fixed now and not tuned. The paper's daily trading would cost more.
+
+**Usable report.** L13's row filter (a parseable date, not after the data end, from 1993 on, not a calendar
+quarter-end placeholder, a non-null `eps_actual`, one per name and date), **without** its split cutoff: that rule
+uses a later split to drop earlier events, and nothing here reads an EPS value. At each signal only reports dated
+before the signal session are used, so an after-close report on the signal day is never used early.
+
+## Timing
+
+Signal at the last session's close of each calendar week, trade at the next session's close, returns from the
+session after (lab_README.md phase-1 choice 2, applied weekly as in L5).
+d_t is read from the session after the later of the two arms' first non-empty fills on or after the start date.
+Lookbacks may read earlier data, so there is no warm-up inside the window.
+
+## Primary metric
+
+d_t = skip_late's net daily return − always_in's net daily return (lab_README.md rule 6). Both arms are fully
+invested and differ in selection only, so raw d_t applies (amendment (a) of 2026-12-08).
+
+Exploratory, cannot change the decision: gross d_t; the names left out, held as their own equal-weight book,
+against always_in (gross and net); turnover; skip_late's beta and alpha on always_in; each arm against
+`lab/control/equal_weight` and `lab/control/random`; the 2015 to 2026 sub-period.
+
+## Unit of analysis and inference
+
+One trading day, paired; moving-block bootstrap, 20-day blocks, one-sided (lab_README.md rule 7). Reports cluster
+by season; 20-day blocks keep a season's days together.
+
+## Minimum n, with the power math
+
+skip_late holds most of always_in in most weeks but much less before each season, so ρ is assumed between 0.97 and
+0.99, to be measured: about 21 years detect ΔSR ≈ 2.487 × √(2(1 − ρ)) / √21 ≈ 0.08 to 0.13 at one-sided 0.05. The possible gain is small too. If the late phase lost the
+paper's full 2.5 bp a day, leaving a quarter of names out would add about 0.8 bp a day, roughly 2% a year, before
+costs of roughly 0.4% to 0.8% a year. In the paper's three largest size groups the late-phase loss is not
+distinguishable from zero.
+
+**Planned n: every weekly signal in the coverage-set window.**
+
+## One fixed-horizon read
+
+- Coverage-only pass first (below; no return). It also reports the number of names left out per weekly signal
+  (minimum, median, maximum) and the weeks at the floor.
+- Backtest read: frozen once by the nightly scheduler, as a dated note here. Nothing is read before then.
+
+## Decision rule
+
+The group **passes** only if: both arms clear the harness gate (DSR > 0.95, net Sharpe > 0.5, max drawdown < 30%
+or within 15 points of SPY's on the same days; PBO not measurable for a single-configuration arm), skip_late beats
+always_in on d_t with one-sided p < 0.05, and wave 3's two guards hold (Holm across L14 to L16, m = 3, and the
+200-draw lottery guard; lab_README.md, note of 2026-12-21, wave 3). A pass allows a dated amendment adding a paper
+arm. It adopts nothing.
+
+## What counts as inconclusive
+
+Anything else. The result is recorded as it stands; no parameter is changed and the read is never re-run.
+
+**Window and STOP (coverage, before any return):** the backtest starts on 1 January of the first year, not before
+2005, from which that year and every later year have on average at least 80% of universe members eligible at the
+weekly signals. If that leaves fewer than 10 years, the read does not run.
+
+## Data sources and point-in-time handling
+
+- Report dates: FMP `/earnings`, fetched only inside an admitted FMP job; the report's own date, never a scheduled
+  future date.
+- Prices: the FMP bars every lab group uses.
+
+## Honest data gaps
+
+- **Guard B is a separate hurdle.** It measures the treatment's alpha against equal weight, not against its control,
+  and the bar comes from concentrated random books. The group can beat its control and still fail it. That rule was
+  fixed for wave 2 "and any later group" before this file existed, and is kept.
+- **Calendar effects are mixed in.** Most large companies report in the same few weeks, so names are left out mainly in
+  March, June, September and December, and skip_late then leans toward off-cycle reporters such as retailers. d_t
+  cannot separate a company's own earnings cycle from such calendar or sector effects.
+- **The eligibility screen is strict.** One missing FMP row can drop a name for up to a year, and companies that report
+  twice a year never qualify. The window may start late, or the read may not run.
+- **FMP's report dates may have been corrected later.** The rows are not an archive of what was known at the time.
+  A date wrong by a few days moves a name in or out a week early or late, in either direction.
+- **No report timing flag** (before the open or after the close). At n of 31 or more, one session does not matter.
+- **Large caps are where the paper finds least.** Its sample is stocks with at least five analysts, equal weighted,
+  1985 to 2016. A null here is the likely outcome.
+- **The late phase is measured from the last report,** so a company on a cycle far from 63 sessions is timed badly.
+  The 4-in-400-days screen removes most of them.
+- **Survivorship before 2015** (lab_README.md rule 1).
+
+## Disclosure: what was known when this was written
+
+Written after the frozen reads of L1, L3 to L7 and L9 were public in the repo, and after L13's coverage pass, which
+reads the same event rows and showed no return. No L11, L12 or L13 read existed. No L15 return, phase or count has
+been computed or read. The rule was corrected from the papers, not from any result of ours.
+
+## Sources read
+
+- Linnainmaa and Zhang, "The Earnings Announcement Return Cycle" (2018 draft, main text; 2019 draft, excerpts and
+  tables). The SSRN entry has since been retitled; the current version was not read.
+- Frazzini and Lamont, "The Earnings Announcement Premium and Trading Volume" (NBER 13090, excerpts): above-median
+  size firms earn about +0.34% in the ten days before a report.
+- Heitz, Narayanamoorthy and Zekhnini, "The Disappearing Earnings Announcement Premium" (2020 draft, excerpts).
+
+## Dated notes
+
+- 2026-12-21: registered, backtest only, in wave 3 (L14 to L16), with the shortlist's rule corrected as above.

@@ -1,0 +1,128 @@
+# L14: sector-adjusted short-term reversal
+
+Status: registered 2026-12-21 (operator decision of 2026-12-21, "All three, corrected"; see the note of that
+date in [lab_README.md](lab_README.md)). **Backtest only. There is no paper sleeve and no live trading arm, and
+none is created unless a later dated amendment, written after a pass, says so. A pass adopts nothing by itself.**
+Nothing here touches scoring, sizing, exits, the queue or a setting. Shared lab rules:
+[lab_README.md](lab_README.md). Template: [README.md](README.md).
+
+## Question
+
+Among last week's biggest losers, does choosing them by how far they fell **relative to their own sector**, and
+not by their raw fall, earn more net of costs over the next week?
+
+A raw loser list is partly a list of the week's worst sectors, and sector moves tend not to reverse. Removing the
+sector move should leave the part that does.
+
+## Evidence source
+
+Backtest only, on the lab universe (lab_README.md rule 1), 2005 to 2026, with the same bars, `TieredCostModel`
+costs and timing as every other lab group. Inference: `validation/lab_stats.py`. L5's frozen read is never opened,
+re-run or rewritten: this group builds its own control.
+
+## Arms
+
+Both arms are long only, equal weight, fully invested, and pick from the **same pool**: the members of the latest
+monthly universe that have a sector label and all 6 closes of the 5-session window.
+
+| Arm | Rule | Role |
+|-----|------|------|
+| raw_losers | Each week, rank the pool by its 5-session total return to the week's last close; hold the bottom 10%, never fewer than 50 names (L5's `losers_count`; with a pool of about 370 to 450 names that is 50 each week); replace the whole book at the next weekly rebalance | control |
+| sector_losers | The same, ranked on the sector-adjusted return defined below | treatment |
+
+The one thing that differs is the score. The control is L5's rule on the labelled pool, not L5's exact book: only
+74% (2005) to 90% (2024) of members carry a label, and a control free to pick unlabelled names would mix a
+difference in pools into d_t.
+
+**The score.** Peer groups are `signals/sector_quality_rank.py::sector_peer_groups` of the pool (sectors with at
+least 5 names, thin sectors pooled together), as L3, L8 and L11 use. Score = the name's 5-session return minus the
+equal-weight mean 5-session return of its peer group's pool members, itself included. If the pooled thin sectors
+still hold fewer than 5 names, those names are ranked by neither arm that week.
+
+No market beta is estimated and the score is not divided by its volatility. Subtracting a peer mean already
+removes the market's move from the ranking. The reading behind this file found support for a within-industry
+adjustment, none for a daily-estimated beta on a weekly signal, and a statement that volatility scaling makes no
+material difference (sources below). Nothing is tuned.
+
+## Timing
+
+Signal at the last session's close of each calendar week, trade at the next session's close, returns from the
+session after (L5's timing, lab_README.md phase-1 choice 2). The one-session wait gives up part of the reversal.
+d_t is read from the session after the later of the two arms' first non-empty fills on or after the start date.
+Lookbacks may read earlier data, so there is no warm-up inside the window.
+
+## Primary metric
+
+d_t = sector_losers' net daily return − raw_losers' net daily return (lab_README.md rule 6). Both arms are fully
+invested and differ in selection only, so raw d_t applies (amendment (a) of 2026-12-08).
+
+Exploratory, cannot change the decision: gross d_t; turnover of each arm; each arm against
+`lab/control/equal_weight` and `lab/control/random`; sector_losers' beta and alpha on raw_losers and on equal
+weight; the mean largest-sector share of each book; overlap of the two books; the 2015 to 2026 sub-period.
+
+## Unit of analysis and inference
+
+One trading day, paired; moving-block bootstrap, 20-day blocks, one-sided (lab_README.md rule 7).
+
+## Minimum n, with the power math
+
+Two loser books from one pool: ρ ≈ 0.85 is assumed, to be measured. About 21 years detect
+ΔSR ≈ 2.487 × √0.3 / √21 ≈ 0.30 with 80% power at one-sided 0.05; the first Holm step (0.0167) needs about 20%
+more. A 12-month paper run would detect only about 1.4, which is why the group is backtest only.
+
+**Planned n: every weekly signal of the 2005 to 2026 backtest.**
+
+## One fixed-horizon read
+
+- Coverage-only pass first (pool size, names ranked, name turnover; no return).
+- Backtest read: frozen once by the nightly scheduler, as a dated note here. Nothing is read before then.
+
+## Decision rule
+
+The group **passes** only if: both arms clear the harness gate (DSR > 0.95, net Sharpe > 0.5, max drawdown < 30%
+or within 15 points of SPY's on the same days; PBO not measurable for a single-configuration arm), sector_losers
+beats raw_losers on d_t with one-sided p < 0.05, and wave 3's two guards hold (Holm across L14 to L16, m = 3, and
+the 200-draw lottery guard; lab_README.md, note of 2026-12-21, wave 3). A pass allows a dated amendment adding a
+paper arm. It adopts nothing.
+
+## What counts as inconclusive
+
+Anything else. The result is recorded as it stands; no parameter is changed and the read is never re-run.
+
+**STOP (coverage, before any return):** if fewer than 10 full calendar years have a median pool of at least 250
+names, the read does not run.
+
+## Data sources and point-in-time handling
+
+FMP bars only, as L5. Sector labels are today's `forecasting/data/ticker_sectors.csv` applied to all of history,
+the approximation L3, L8 and L11 already use. That is a mild lookahead for a company that changed sector.
+
+## Honest data gaps
+
+- **Guard B is a separate hurdle.** It measures the treatment's alpha against equal weight, not against its control,
+  and the bar comes from concentrated random books. The group can beat its control and still fail it. That rule was
+  fixed for wave 2 "and any later group" before this file existed, and is kept.
+- **Not a replication.** Blitz, Huij, Lansdorp and Verbeek remove Fama-French exposures monthly and trade
+  long-short; this removes a sector mean weekly and is long only. A null here does not refute them.
+- **The published edge may not survive here.** For the 500 largest US stocks, a closely related weekly rule's long
+  leg earned about 3.5 bp a week net (de Groot, Huij and Zhou, 1990 to 2009). A net result near zero is likely.
+- **Unlabelled names are left out,** more of them in early years, and they are more often companies that no longer
+  exist.
+- **Survivorship before 2015** (lab_README.md rule 1) flatters any buy-the-losers rule, both arms alike.
+- **Cost sensitivity.** Weekly turnover near 85% of names makes both arms depend on the large-cap spread tier.
+
+## Disclosure: what was known when this was written
+
+Written after the frozen reads of L1, L3 to L7 and L9 were public in the repo, including L5's, whose raw rule this
+control resembles. No L11, L12 or L13 read existed. No L14 return, rank or score has been computed or read.
+
+## Sources read
+
+- Blitz, Huij, Lansdorp, Verbeek, "Short-Term Residual Reversal" (2012 working paper, full text).
+- Da, Liu, Schaumburg, "A Closer Look at the Short-Term Return Reversal" (NY Fed Staff Report 513, main text).
+- De Groot, Huij, Zhou, "Another Look at Trading Costs and Short-Term Reversal Profits" (working paper, key sections).
+- Dai, Medhat, Novy-Marx, Rizova, "Reversals and the Returns to Liquidity Provision" (NBER 30917, sections).
+
+## Dated notes
+
+- 2026-12-21: registered, backtest only, in wave 3 (L14 to L16).

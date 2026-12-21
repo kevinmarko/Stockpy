@@ -203,3 +203,4 @@ random-strategy lottery (a luck benchmark, never adopted) were added on
 L10 insider (a purchase-count entry tilt and an abnormal-selling exit flag on
 FMP's quarterly counts; backtest only, no paper arm) was registered on
 2026-12-01: [l10_insider.md](l10_insider.md).
+Waves 2 (L11 to L13, 2026-12-08) and 3 (L14 to L16, 2026-12-21) are also backtest only.
