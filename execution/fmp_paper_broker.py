@@ -98,6 +98,28 @@ def _fetch_fill_quote(symbol: str):
     return fmp_client.quote(symbol)
 
 
+def _validated_quote_price(resp) -> Optional[float]:
+    """The price of a raw FMP ``/quote`` answer when this broker would size on
+    it: a list whose first row has a finite, positive ``price`` and, when
+    ``PAPER_FILL_MAX_QUOTE_AGE_SECONDS`` is set, a vendor timestamp no older
+    than that. Else None (never a fabricated price). May raise on a malformed
+    row; callers fail closed."""
+    if not resp or not isinstance(resp, list):
+        return None
+    quote_data = resp[0]
+    price = float(quote_data.get("price", 0.0))
+    if not (math.isfinite(price) and price > 0):
+        return None
+    max_age = float(getattr(settings, "PAPER_FILL_MAX_QUOTE_AGE_SECONDS", 900) or 0)
+    if max_age > 0:
+        from data.market_data import parse_fmp_quote_timestamp
+
+        quote_dt, _reason = parse_fmp_quote_timestamp(quote_data.get("timestamp"))
+        if quote_dt is None or time.time() - quote_dt.timestamp() > max_age:
+            return None
+    return price
+
+
 def _json_safe(value):
     """``value`` with every non-finite float replaced by None (recursively), so
     the stored JSON is strict (no NaN/Infinity a JavaScript reader rejects) and
@@ -1452,23 +1474,37 @@ class FMPPaperBroker(BrokerBase):
             )
             return None
         try:
-            if not resp or not isinstance(resp, list):
-                return None
-            quote_data = resp[0]
-            price = float(quote_data.get("price", 0.0))
-            if not (math.isfinite(price) and price > 0):
-                return None
-            max_age = float(getattr(settings, "PAPER_FILL_MAX_QUOTE_AGE_SECONDS", 900) or 0)
-            if max_age > 0:
-                from data.market_data import parse_fmp_quote_timestamp
-
-                quote_dt, _reason = parse_fmp_quote_timestamp(quote_data.get("timestamp"))
-                if quote_dt is None or time.time() - quote_dt.timestamp() > max_age:
-                    return None
-            return price
+            return _validated_quote_price(resp)
         except Exception as exc:  # noqa: BLE001 - fail closed: no quote, no sizing
             logger.warning(f"FMPPaperBroker: live quote for {symbol} unavailable: {exc}")
             return None
+
+    async def get_planning_quote(self, symbol: str) -> Tuple[Optional[float], bool]:
+        """``(price, reused)`` for sizing a plan (never for a fill).
+
+        Inside a pipeline cycle, first the cycle's own recent FMP ``/quote``
+        answer for ``symbol`` (``CompositeProvider.peek_recent_fmp_quote``: at
+        most ``CYCLE_QUOTE_REUSE_SECONDS`` old, no request made), passed
+        through the same validity and freshness rules as
+        :meth:`get_live_quote_price` -> ``(price, True)``. Otherwise, or when
+        that answer fails the rules, :meth:`get_live_quote_price` ->
+        ``(price or None, False)``. Fills (``submit_order``) never read it:
+        every order still fetches its own quote. Never raises."""
+        try:
+            from data.market_data import get_provider
+
+            hit = await asyncio.to_thread(get_provider().peek_recent_fmp_quote, symbol)
+        except Exception as exc:  # noqa: BLE001 -- no reuse, fetch as before
+            logger.debug("FMPPaperBroker: quote reuse peek for %s failed: %s", symbol, exc)
+            hit = None
+        if hit is not None:
+            try:
+                price = _validated_quote_price(hit[0])
+            except Exception:  # noqa: BLE001 -- an unusable reused answer is just not reused
+                price = None
+            if price is not None:
+                return price, True
+        return await self.get_live_quote_price(symbol), False
 
     async def _yahoo_outage_quote(self, symbol: str, fmp_exc: BaseException, *,
                                   intent_session: Optional[str] = None):

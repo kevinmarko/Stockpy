@@ -1584,6 +1584,35 @@ class FMPProvider(MarketDataProvider):
                 self._quote_flights.pop(sym, None)
             flight.done.set()
 
+    def peek_quote_payload(self, symbol: str, max_age_s: float) -> Optional[Tuple[Any, float]]:
+        """``(raw /quote payload, fetched_at)`` from this provider's quote memo
+        when a USABLE answer for ``symbol`` arrived at most ``max_age_s``
+        seconds ago, else None.
+
+        Read only: never makes a request, never joins an in-flight fetch,
+        never stores anything, and returns a deep copy. Used by the paper lab's
+        planning prelude to reuse the cycle's own /quote answers (the live
+        mark fetched them a minute earlier) instead of asking FMP again; fills
+        never use it."""
+        import copy
+
+        try:
+            max_age = float(max_age_s)
+        except (TypeError, ValueError):
+            return None
+        if not (math.isfinite(max_age) and max_age > 0):
+            return None
+        self._ensure_local_caches()
+        sym = str(symbol).strip().upper()
+        with self._quote_lock:
+            hit = self._quote_memo.get(sym)
+        if hit is None:
+            return None
+        age = _wall_clock() - hit[1]
+        if not (0 <= age <= max_age):
+            return None
+        return copy.deepcopy(hit[0]), hit[1]
+
     def take_unusable_quotes(self) -> set:
         """Symbols the last per-symbol quote pass of THIS thread found FMP
         answered with no usable price (see :class:`FMPQuoteUnusable`); cleared
@@ -3064,6 +3093,27 @@ class CompositeProvider(MarketDataProvider):
         ):
             return getattr(self, "_default_quote_provider", None) or provider
         return provider
+
+    def peek_recent_fmp_quote(self, symbol: str) -> Optional[Tuple[Any, float]]:
+        """The cycle's own recent FMP ``/quote`` answer for ``symbol``
+        (``(raw payload, fetched_at)``), or None.
+
+        Only inside a pipeline cycle (the reuse window,
+        :func:`current_quote_reuse_seconds`, is above zero there and 0
+        everywhere else) and only when FMP actually serves quotes (the
+        ``FMP_QUOTES_ENABLED`` gate). Read only: never makes a request. The
+        caller applies its own validity and freshness rules to the payload."""
+        window = current_quote_reuse_seconds()
+        if window <= 0:
+            return None
+        provider = self._effective_quote_provider
+        if not isinstance(provider, FMPProvider):
+            return None
+        try:
+            return provider.peek_quote_payload(symbol, window)
+        except Exception as exc:  # noqa: BLE001 -- a peek never breaks the caller
+            logger.debug("CompositeProvider: quote memo peek for %s failed: %s", symbol, exc)
+            return None
 
     @property
     def _effective_bars_provider(self) -> Optional[MarketDataProvider]:
