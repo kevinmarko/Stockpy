@@ -139,6 +139,23 @@ def test_skipped_request_stops_remaining_as_not_fetched():
     assert [out[s]["status"] for s in "ABC"] == ["ok", "not_fetched", "not_fetched"]
 
 
+def test_dead_param_value_skips_only_that_name():
+    from data.fmp_client import FMPRequestSkipped
+
+    out = lg.fetch_grades(["A", "B", "C"], _fetcher({"A": FMPRequestSkipped("x", "dead_param_value"),
+                                                      "B": [_row("B", "2020-01-01")], "C": []}))
+    assert [out[s]["status"] for s in "ABC"] == ["not_fetched", "ok", "empty"]
+    assert out["A"]["cause"] == "dead_param_value"
+
+
+@pytest.mark.parametrize("cause", ["no_api_key", "cooldown", "dead_endpoint", "not_in_plan", "not_admitted", "local_cap"])
+def test_run_ending_causes_stop(cause):
+    from data.fmp_client import FMPRequestSkipped
+
+    out = lg.fetch_grades(["A", "B"], _fetcher({"A": FMPRequestSkipped("x", cause), "B": []}))
+    assert out["B"]["status"] == "not_fetched" and out["A"]["cause"] == cause
+
+
 def test_job_refusal_midway_marks_rest_not_fetched():
     job = FakeJob(refuse_after=1)
 
@@ -203,10 +220,11 @@ def test_job_closed_and_snapshot_written(env):
 
 
 def test_same_day_snapshot_reused_no_admit_no_fetch(env):
-    lg.main(_args(env), fetch=_fetcher(PAYLOADS), today=date(2026, 12, 21))
+    good = dict(PAYLOADS, DDD=[])
+    lg.main(_args(env), fetch=_fetcher(good), today=date(2026, 12, 21))
     assert len(env["admits"]) == 1
     log = []
-    rc = lg.main(_args(env), fetch=_fetcher(PAYLOADS, log), today=date(2026, 12, 21))
+    rc = lg.main(_args(env), fetch=_fetcher(good, log), today=date(2026, 12, 21))
     assert rc == 0 and log == [] and len(env["admits"]) == 1
 
 
@@ -299,3 +317,47 @@ def test_corrupt_snapshot_is_not_reused(env):
     log = []
     lg.main(_args(env), fetch=_fetcher(PAYLOADS, log), today=date(2026, 12, 21))
     assert len(log) == 4
+
+
+def test_snapshot_with_unavailable_names_fetches_only_those_and_merges(env):
+    lg.main(_args(env), fetch=_fetcher(PAYLOADS), today=date(2026, 12, 21))   # DDD fails
+    log = []
+    fixed = dict(PAYLOADS, DDD=[_row("DDD", "2015-01-01")])
+    rc = lg.main(_args(env), fetch=_fetcher(fixed, log), today=date(2026, 12, 21))
+    assert rc == 0 and log == ["DDD"]
+    assert env["admits"][-1] == ["DDD"] and len(env["admits"]) == 2
+    snap = lg.load_snapshot(lg.snapshot_path(env["snaps"], "2026-12-21", None))
+    assert snap["names"]["DDD"]["status"] == "ok"
+    assert snap["names"]["AAA"]["status"] == "ok" and len(snap["names"]["AAA"]["rows"]) == 3
+
+
+def test_dry_run_counts_only_unavailable_names(env, capsys):
+    lg.main(_args(env), fetch=_fetcher(PAYLOADS), today=date(2026, 12, 21))
+    capsys.readouterr()
+    lg.main(_args(env, "--dry-run", "--json"), today=date(2026, 12, 21))
+    plan = json.loads(capsys.readouterr().out)
+    assert plan["calls"] == 1 and plan["merge_into_existing"] is True
+
+
+@pytest.mark.parametrize("bad", ["0", "-3"])
+def test_limit_must_be_positive(env, bad):
+    with pytest.raises(SystemExit):
+        lg.main(_args(env, "--limit", bad), fetch=_fetcher(PAYLOADS))
+
+
+def test_snapshot_write_oserror_exits_1(env, monkeypatch, capsys):
+    def boom(*a, **k):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(lg, "write_snapshot", boom)
+    rc = lg.main(_args(env), fetch=_fetcher(PAYLOADS), today=date(2026, 12, 21))
+    assert rc == 1 and "could not be written" in capsys.readouterr().err
+
+
+def test_row_key_normalizes_date_format():
+    a = _row("A", "2020-01-01")
+    b = _row("A", "2020-01-01T00:00:00.000Z")
+    assert lg.row_key(a) == lg.row_key(b)
+    old = _snap("2026-12-21", {"A": _ok(a)})
+    new = _snap("2027-01-20", {"A": _ok(b)})
+    assert lg.diff_snapshots(old, new)["backfilled_events"] == 0

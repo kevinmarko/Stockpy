@@ -69,7 +69,7 @@ JOB_NAME = "lab_grades_coverage"
 
 #: Admission estimate per name (bytes). A guess: the ledger measures the real
 #: size; the first real run should replace this with the measured mean.
-ESTIMATE_BYTES_PER_NAME = 120_000
+ESTIMATE_BYTES_PER_NAME = 120_000  # measured live: one name (PG) was ~51 KB for 388 events, so a safe over-estimate
 
 STATUS_OK = "ok"
 STATUS_EMPTY = "empty"
@@ -143,7 +143,16 @@ def clean_rows(payload: Any, symbol: str) -> Optional[List[Dict[str, Any]]]:
 
 
 def row_key(row: Mapping[str, Any]) -> Tuple[Any, ...]:
-    return tuple(str(row.get(k) or "") for k in _ROW_KEY_FIELDS)
+    """Identity of one event; the date is normalized to YYYY-MM-DD so a format
+    change alone never reads as a back-fill."""
+    parts = []
+    for k in _ROW_KEY_FIELDS:
+        v = row.get(k)
+        if k == "date":
+            d = parse_event_date(v)
+            v = d.isoformat() if d else v
+        parts.append(str(v or ""))
+    return tuple(parts)
 
 
 # ---------------------------------------------------------------------------
@@ -171,8 +180,13 @@ def fetch_grades(symbols: Sequence[str], fetch: Fetcher, *, job: Any = None
         try:
             payload = fetch(sym, job=job) if job is not None else fetch(sym)
         except FMPRequestSkipped as exc:
-            out[sym] = {"status": STATUS_NOT_FETCHED, "rows": [], "error": str(exc)[:200]}
-            stopped = True
+            cause = str(getattr(exc, "cause", "") or "unknown")
+            out[sym] = {"status": STATUS_NOT_FETCHED, "rows": [], "cause": cause, "error": str(exc)[:200]}
+            # dead_param_value is latched for this one symbol value only: carry on.
+            # Every other cause (no_api_key, cooldown, dead_endpoint, not_in_plan,
+            # not_admitted, local_cap) ends the run.
+            if cause != "dead_param_value":
+                stopped = True
             continue
         except Exception as exc:  # noqa: BLE001 -- one bad name never aborts the run
             out[sym] = {"status": STATUS_FAILED, "rows": [], "error": f"{type(exc).__name__}: {exc}"[:200]}
@@ -449,7 +463,10 @@ def run_diff(args: argparse.Namespace, directory: Path) -> int:
 
 def main(argv: Optional[Sequence[str]] = None, *, fetch: Optional[Fetcher] = None,
          today: Optional[date] = None) -> int:
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.limit is not None and args.limit < 1:
+        parser.error("--limit must be at least 1")
     directory = args.snapshot_dir or snapshot_dir()
     if args.diff:
         return run_diff(args, directory)
@@ -467,15 +484,23 @@ def main(argv: Optional[Sequence[str]] = None, *, fetch: Optional[Fetcher] = Non
     day = (today or date.today()).isoformat()
     path = snapshot_path(directory, day, args.limit)
     snap = load_snapshot(path)
-    reusable = snap is not None and list(snap.get("universe") or []) == universe
+    same = snap is not None and list(snap.get("universe") or []) == universe
+    if same:
+        todo = [s for s in universe
+                if (snap["names"].get(s) or {}).get("status") in (STATUS_FAILED, STATUS_NOT_FETCHED, None)]
+    else:
+        todo = list(universe)
+    reusable = same and not todo
 
     if args.dry_run:
-        plan = {"dry_run": True, "universe_size": len(universe), "calls": 0 if reusable else len(universe),
-                "estimate_mb": round(len(universe) * ESTIMATE_BYTES_PER_NAME / 1e6, 1),
-                "snapshot": str(path), "snapshot_reused": reusable, "candidates_file": str(cand)}
+        plan = {"dry_run": True, "universe_size": len(universe), "calls": len(todo),
+                "estimate_mb": round(len(todo) * ESTIMATE_BYTES_PER_NAME / 1e6, 1),
+                "snapshot": str(path), "snapshot_reused": reusable, "merge_into_existing": same and bool(todo),
+                "candidates_file": str(cand)}
         _emit(plan, [f"dry run: {plan['calls']} /grades calls for {plan['universe_size']} names "
                      f"(about {plan['estimate_mb']} MB, estimated); snapshot {path} "
-                     f"{'would be reused' if reusable else 'would be written'}"], args.json)
+                     f"{'would be reused' if reusable else 'would be merged' if plan['merge_into_existing'] else 'would be written'}"],
+              args.json)
         return EXIT_OK
 
     if not reusable:
@@ -486,21 +511,27 @@ def main(argv: Optional[Sequence[str]] = None, *, fetch: Optional[Fetcher] = Non
         from data.fmp_usage import NotAdmitted
 
         try:
-            job = admit_job(universe, force=args.force)
+            job = admit_job(todo, force=args.force)
         except NotAdmitted as exc:
             print(f"FMP job not admitted; nothing fetched or written: {exc}", file=sys.stderr)
             return exc.exit_code
         try:
-            names = fetch_grades(universe, fetch, job=job if getattr(job, "metered", False) else None)
+            fetched = fetch_grades(todo, fetch, job=job if getattr(job, "metered", False) else None)
         finally:
             job.close()
-        write_snapshot(path, names, universe, day=day, limit=args.limit)
+        names = dict(snap["names"]) if same else {}
+        names.update(fetched)  # ok/empty rows already paid for are kept
+        try:
+            write_snapshot(path, names, universe, day=day, limit=args.limit)
+        except OSError as exc:
+            print(f"snapshot {path} could not be written: {exc}", file=sys.stderr)
+            return EXIT_ERROR
         snap = load_snapshot(path)
         if snap is None:
-            print(f"snapshot {path} could not be written", file=sys.stderr)
+            print(f"snapshot {path} could not be read back after writing", file=sys.stderr)
             return EXIT_ERROR
     else:
-        print(f"reusing same-day snapshot {path}", file=sys.stderr)
+        print(f"reusing same-day snapshot {path} (no unavailable names)", file=sys.stderr)
 
     report = build_report(snap)  # type: ignore[arg-type]
     report["snapshot_path"] = str(path)
