@@ -101,6 +101,7 @@ import json
 import logging
 import os
 import queue
+import re
 import threading
 import time
 import uuid
@@ -548,6 +549,97 @@ def _build_conviction_alert(
 
 
 # ---------------------------------------------------------------------------
+# Digest: one push for a burst (2026-12-21)
+# ---------------------------------------------------------------------------
+
+#: ``WatchAlert.rule_type`` of a digest. No LLM commentary is fetched for it.
+DIGEST_RULE_TYPE = "digest"
+#: Symbols named per group line before "+N more".
+_DIGEST_SYMBOLS_PER_LINE = 15
+#: Keep the body well under ntfy's 4,096-byte message limit (longer bodies
+#: become an attachment on the phone).
+_DIGEST_MAX_CHARS = 3000
+#: ntfy priorities, lowest to highest; a digest takes its members' highest.
+_PRIORITY_ORDER = ("min", "low", "default", "high", "urgent", "max")
+_THRESHOLD_RE = re.compile(r"threshold=([0-9.]+)")
+
+
+def _priority_rank(priority: str) -> int:
+    p = str(priority or "default").strip().lower()
+    aliases = {"1": "min", "2": "low", "3": "default", "4": "high", "5": "urgent"}
+    p = aliases.get(p, p)
+    return _PRIORITY_ORDER.index(p) if p in _PRIORITY_ORDER else _PRIORITY_ORDER.index("default")
+
+
+def _digest_group(alert: WatchAlert) -> str:
+    """The digest line an alert belongs to: its transition or its threshold."""
+    if alert.rule_type == "action_change":
+        return alert.trigger_detail or "action change"
+    m = _THRESHOLD_RE.search(alert.trigger_detail or "")
+    thr = m.group(1) if m else "?"
+    if alert.rule_type == "conviction_above":
+        return f"Conviction ≥ {thr}"
+    if alert.rule_type == "conviction_below":
+        return f"Conviction < {thr}"
+    return alert.rule_type
+
+
+def digest_watch_alerts(
+    alerts: List[WatchAlert], threshold: Optional[int] = None
+) -> List[WatchAlert]:
+    """``alerts`` unchanged when there are at most ``threshold`` of them, else
+    ONE digest ``WatchAlert`` naming every member, grouped by transition.
+
+    ``threshold`` defaults to ``settings.WATCH_ALERT_DIGEST_THRESHOLD``; 0
+    never digests. The digest goes through the same dispatch, outbox and
+    ``[Delayed]`` retry as any alert; it takes its members' highest priority
+    and gets no LLM commentary. Every member symbol is named (up to
+    ``_DIGEST_SYMBOLS_PER_LINE`` per group, then "+N more"); nothing is
+    dropped silently. Never raises: on any error the alerts are returned
+    unchanged.
+    """
+    try:
+        if threshold is None:
+            threshold = int(getattr(settings, "WATCH_ALERT_DIGEST_THRESHOLD", 0) or 0)
+        if threshold <= 0 or len(alerts) <= threshold:
+            return list(alerts)
+        groups: Dict[str, List[str]] = {}
+        kinds: Dict[str, int] = {}
+        for a in alerts:
+            groups.setdefault(_digest_group(a), []).append(a.symbol)
+            kinds[a.rule_type] = kinds.get(a.rule_type, 0) + 1
+        n = len(alerts)
+        kind_txt = ", ".join(
+            f"{c} {k.replace('_', ' ')}" for k, c in sorted(kinds.items(), key=lambda kv: (-kv[1], kv[0]))
+        )
+        lines = [f"{n} watch alerts this cycle ({kind_txt})."]
+        for group, syms in sorted(groups.items(), key=lambda kv: (-len(kv[1]), kv[0])):
+            uniq = sorted(dict.fromkeys(syms))
+            shown = ", ".join(uniq[:_DIGEST_SYMBOLS_PER_LINE])
+            more = f" +{len(uniq) - _DIGEST_SYMBOLS_PER_LINE} more" if len(uniq) > _DIGEST_SYMBOLS_PER_LINE else ""
+            lines.append(f"{group} ({len(syms)}): {shown}{more}")
+        body = "\n".join(lines)
+        if len(body) > _DIGEST_MAX_CHARS:
+            body = body[: _DIGEST_MAX_CHARS - 40].rsplit("\n", 1)[0] + "\n(truncated: see the dashboard)"
+        priority = max((a.priority for a in alerts), key=_priority_rank)
+        detail = "digest of " + str(n) + ": " + "; ".join(
+            f"{g}={len(s)}" for g, s in sorted(groups.items())
+        )
+        logger.info("Watch alerts: %d alerts this cycle sent as one digest (threshold %d).", n, threshold)
+        return [WatchAlert(
+            symbol="*",
+            rule_type=DIGEST_RULE_TYPE,
+            priority=priority,
+            title=f"InvestYo 🔔 {n} watch alerts",
+            message=body,
+            trigger_detail=detail,
+        )]
+    except Exception as exc:  # noqa: BLE001 - never lose alerts over a digest bug
+        logger.warning("Watch alert digest failed (%s); sending %d alert(s) one by one.", exc, len(alerts))
+        return list(alerts)
+
+
+# ---------------------------------------------------------------------------
 # Core evaluation engine
 # ---------------------------------------------------------------------------
 
@@ -725,6 +817,8 @@ def _fetch_alert_commentary(alert: WatchAlert, provider: Any = None) -> Optional
     """
     if not getattr(settings, "LLM_COMMENTARY_ENABLED", False):
         return None
+    if alert.rule_type == DIGEST_RULE_TYPE:
+        return None  # a digest is a list, not one call for the LLM to comment on
     try:
         from llm.commentary import generate_alert_commentary  # noqa: PLC0415
 
@@ -1404,6 +1498,12 @@ class _AlertDispatcher:
                 try:
                     if cancelled.is_set() or self._abort.is_set():
                         return
+                    if alerts[idx].rule_type == DIGEST_RULE_TYPE:
+                        # No LLM call for a digest; not a failure either.
+                        results[idx] = None
+                        failed[idx] = False
+                        finished[idx].set()
+                        continue
                     body = _fetch_alert_commentary(alerts[idx], provider)
                     results[idx] = body
                     failed[idx] = body is None

@@ -43,7 +43,7 @@ At 10:15 ET on 2026-12-21 the watch engine sent 63 alerts in about five seconds:
 
 ## Not changed / still open
 - The weekday ~10:20 alert bursts on other days (20-43 changes on 12-16 to 12-18, with full momentum coverage) are new prices at the open, a milder and legitimate effect.
-- Batching alert bursts into one push (the ntfy 429s) is a separate follow-up.
+- Alert bursts now go out as one digest push (`WATCH_ALERT_DIGEST_THRESHOLD`, default 5, branch `watch-alert-digest`, 2026-12-21), which ends the ntfy 429s and the per-alert LLM calls whatever causes a burst.
 - The rejected Anthropic key is the operator's to replace in `.env`.
 
 Tests: `tests/test_bars_window.py`; `tests/test_production_steps_coverage_wave2.py` updated for the floored window.

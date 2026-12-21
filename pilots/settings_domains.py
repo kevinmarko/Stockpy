@@ -103,6 +103,7 @@ _OVERRIDE_DOMAINS: Dict[str, str] = {
     "AGENTIC_DISCOVERY_ENABLED": "Universe/Watchlist",
     "AGENTIC_MAX_CANDIDATES": "Universe/Watchlist",
     "WATCH_RULES_FILE": "Universe/Watchlist",
+    "WATCH_ALERT_DIGEST_THRESHOLD": "Universe/Watchlist",
 
     # Forecasting / ML
     "META_LABELING_ENABLED": "Forecasting/ML",

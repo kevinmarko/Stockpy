@@ -5924,6 +5924,17 @@ class Settings(BaseSettings):
             "is misleading.  0 drops every leftover alert at start."
         ),
     )
+    WATCH_ALERT_DIGEST_THRESHOLD: int = Field(
+        default=5,
+        ge=0,
+        description=(
+            "When one cycle fires MORE than this many watch alerts, they are sent as ONE digest "
+            "push (grouped by transition, e.g. 'HOLD → BUY (12): ...') instead of one push each, "
+            "and no LLM commentary is requested for it. Bursts of 20-60 alerts at the first "
+            "regular-hours cycle were tripping ntfy's rate limit (HTTP 429, pushes lost) and making "
+            "one LLM call per alert. 0 never digests (one push per alert, the old behaviour)."
+        ),
+    )
     LLM_COMMENTARY_CACHE_PATH: str = Field(
         default="output/llm_commentary_cache.json",
         description=(

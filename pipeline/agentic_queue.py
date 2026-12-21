@@ -175,6 +175,7 @@ def run_watch_engine(
     try:
         from watch_engine import (  # noqa: PLC0415
             background_alerts_active,
+            digest_watch_alerts,
             dispatch_watch_alerts,
             evaluate_watch_rules,
             load_watch_rules,
@@ -196,14 +197,18 @@ def run_watch_engine(
         # Pushes an earlier cycle failed go out again (as [Delayed]) before
         # this cycle's alerts; gated by the same ownership check (br004).
         retry_kept_watch_alerts()
+        # A burst (more than WATCH_ALERT_DIGEST_THRESHOLD) goes out as ONE
+        # digest push: one-by-one, 60 pushes in seconds tripped ntfy's rate
+        # limit (429, pushes lost) and made one LLM call each (2026-12-21).
+        to_send = digest_watch_alerts(alerts)
         # With LLM commentary on, the alerts go to the background dispatcher so
         # the cycle never waits on an LLM; otherwise the synchronous path has
         # no LLM wait at all.
-        queued = bool(alerts) and background_alerts_active()
+        queued = bool(to_send) and background_alerts_active()
         if queued:
-            submit_watch_alerts(alerts, dashboard_url=dashboard_url)
+            submit_watch_alerts(to_send, dashboard_url=dashboard_url)
         else:
-            dispatch_watch_alerts(alerts, dashboard_url=dashboard_url)
+            dispatch_watch_alerts(to_send, dashboard_url=dashboard_url)
         # Always save -- keeps edge-trigger state current even on quiet runs.
         if owner_token is None:
             save_watch_state(new_state, state_path)
@@ -215,8 +220,9 @@ def run_watch_engine(
                     logger.warning("Symbol watch: ownership lost before the state save; not saved.")
         if alerts:
             logger.info(
-                "Symbol watch: %d alert(s) %s across %d rule(s).",
+                "Symbol watch: %d alert(s) %s across %d rule(s)%s.",
                 len(alerts), "queued" if queued else "dispatched", len(watch_rules),
+                " as one digest push" if len(to_send) < len(alerts) else "",
             )
         return alerts
     except Exception as exc:  # noqa: BLE001 - non-critical, as in main.py
