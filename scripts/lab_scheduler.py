@@ -117,6 +117,15 @@ EXTRA_CACHES["l2"] = ("--facts-cache", "l2_facts")
 STUDY_COOLING_DAYS = {"l2": 7}
 # --- end L2
 
+# --- L12 (residual momentum vs L1's raw rule; operator OK to build 2026-12-21), appended so the
+# entries above stay untouched. Wave 2, backtest only: the read is frozen like any group's, but L12
+# is outside L9's 20-strategy lottery and the m = 8 Holm family, so the scheduler neither waits for
+# it before L9's read nor asks L9 for a window (the wave-2 guards are attached by lab_guards).
+# Prices only, so it shares the from2005 bars snapshot with L1, L5 and L6.
+GROUP_ORDER += ("l12",)
+BARS_FAMILY["l12"] = "from2005"
+# --- end L12
+
 LOG_FILE = "lab_guards_log.jsonl"
 CANDIDATES_FILE = "lab_candidates.txt"
 EXCLUSIONS_FILE = "lab_exclusions.txt"
@@ -594,7 +603,8 @@ class Scheduler:
         window, the guard log, the push and the draft note, each once."""
         if self.note_path(study).exists():
             return
-        if file_name(study) == lab_guards.L4_FILE:
+        if file_name(study) == lab_guards.L4_FILE or file_name(study) not in lab_guards.GUARD_GROUP_FILES:
+            # Wave-2 groups (L12) are outside L9's lottery windows: no L9 window to build or wait for.
             # br018 (batch review 16, operator 2026-12-02): L4's guard B is its own 20 random
             # in/out rules (lab_guards.l4_random_rules_guard) and never reads L9's window, so an
             # L9 window failure must not hold L4's guard line and draft note. Only the L9 window
@@ -624,7 +634,8 @@ class Scheduler:
         path = lab_guards.frozen_path(self.output_dir, lab_guards.LOTTERY_FILE)
         if path.exists():
             return
-        readable = [s for s in GROUP_ORDER if s not in bt.COVERAGE_ONLY_STUDIES]
+        readable = [s for s in GROUP_ORDER
+                    if s not in bt.COVERAGE_ONLY_STUDIES and file_name(s) in lab_guards.GUARD_GROUP_FILES]
         if not all(self.read_path(s).exists() for s in readable):
             return
         end, why = self.coverage_ready(LOTTERY)
@@ -726,6 +737,10 @@ def read_summary(rep: Dict[str, Any]) -> str:
 
 
 def guard_summary(g: Dict[str, Any]) -> str:
+    if not g:
+        # A wave-2 group (L12) has no entry in the m = 8 guard report: its Holm and lottery guards
+        # are not attached yet, which is "unavailable", never a fail.
+        return "unavailable (the wave-2 Holm and lottery guards are not attached to this read; not a fail)"
     h = g.get("holm") or {}
     lot = g.get("lottery") or {}
     return (f"Holm {'pass' if h.get('passes') else 'fail'}, lottery "

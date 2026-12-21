@@ -253,6 +253,7 @@ from validation import lab_lottery  # noqa: E402
 from validation import lab_insider  # noqa: E402
 from validation import lab_etf_trend  # noqa: E402
 from validation import lab_issuance  # noqa: E402
+from validation import lab_residual_momentum  # noqa: E402
 from scripts import lab_guards  # noqa: E402
 
 logger = logging.getLogger("lab_backtest")
@@ -301,6 +302,16 @@ STUDY_FILES["l11"] = "l11_net_issuance"
 DEFAULT_STARTS["l11"] = "2005-01-01"
 COVERAGE_STUDIES += ("l11",)
 # --- end L11
+# --- L12 (residual momentum vs L1's raw rule; operator OK to build 2026-12-21,
+# docs/experiments/l12_residual_momentum.md): wave 2, backtest only (no sleeve, no paper arm).
+# Prices only, so it reuses the from2005 bars L1, L5 and L6 share. Its first read is frozen by the
+# nightly scheduler; the wave-2 Holm and lottery guards are attached by scripts/lab_guards.py once
+# that code exists (until then the read says "unavailable" and decides nothing).
+STUDIES += ("l12",)
+STUDY_FILES["l12"] = "l12_residual_momentum"
+DEFAULT_STARTS["l12"] = "2005-01-01"
+COVERAGE_STUDIES += ("l12",)
+# --- end L12
 
 # --- L4 (ETF trend vs 60/40; operator OK 2026-11-30, docs/experiments/l4_etf_trend.md):
 # registered separately so the other studies' entries above stay untouched. It
@@ -1215,6 +1226,68 @@ def run_price_study(study: str, data: Dict[str, Any], u: Dict[str, Any], cost_mo
     })
     if gate is not None:
         report["gate"] = {arm: gate(books[arm], t0) for arm in (trt, "equal_weight", "control")}
+    return report
+
+
+def run_l12(data: Dict[str, Any], u: Dict[str, Any], cost_model: Any, *,
+            seed: int = lab_stats.DEFAULT_SEED, n_draws: int = lab_stats.DEFAULT_N_DRAWS,
+            gate: Optional[Callable[..., Dict[str, Any]]] = None, coverage_only: bool = False,
+            guard_start: Optional[pd.Timestamp] = None) -> Dict[str, Any]:
+    """L12's read: ``residual`` (treatment) against L1's ``raw`` rule (control),
+    primary d_t = residual - raw (``l12_residual_momentum.md``). With
+    ``coverage_only`` the report holds each arm's membership counts and name
+    turnover from the names alone, and no returns."""
+    params = lab_residual_momentum.L12Params()
+    cal = u["calendar"]
+    closes = data["adj_close"].reindex(cal)
+    trade_prices = data["raw_close"].reindex(cal)
+    sch = lab_residual_momentum.l12_schedules(closes, u["universe"], params)
+    report: Dict[str, Any] = {
+        "study": STUDY_FILES["l12"],
+        "wave": 2,
+        "labels": {"treatment": "residual", "control": "raw"},
+        "control_sleeve_id": "l1_momentum/raw",
+        "primary": "d_t = residual - raw, net daily return",
+        "params": asdict(params),
+        "universe": _universe_block(u),
+        "membership": {
+            "residual": lab_price_books.name_turnover(lab_price_books.from_first_holding(sch["residual"])),
+            "raw": lab_price_books.name_turnover(lab_price_books.from_first_holding(sch["raw"])),
+            "by_signal": sch["log"],
+        },
+        # Wave 2's Holm (m = 3) and 200-draw lottery guard are a separate change (PR #1715); until
+        # lab_guards carries them nothing is attached, and the lottery guard is never "pass" or "fail".
+        "guard_status": "unavailable: the wave-2 Holm and lottery guards are not attached to this read",
+    }
+    if coverage_only:
+        report["coverage_only"] = True
+        return report
+    built = lab_residual_momentum.build_l12_books(closes, u["universe"], cost_model, sleeve_cash=SLEEVE_CASH,
+                                                  params=params, trade_prices=trade_prices)
+    books: Dict[str, lab_books.BookResult] = built["books"]
+    t0 = built["comparison_start"]
+    sub0 = max(pd.Timestamp(SUBPERIOD_START), t0) if t0 is not None else None
+    res, raw = books["residual"], books["raw"]
+    report.update({
+        "comparison_start": str(t0.date()) if t0 is not None else None,
+        "primary_read": compare(res.returns, raw.returns, t0, seed, n_draws),
+        "subperiod_2015": compare(res.returns, raw.returns, sub0, seed, n_draws),
+        "exploratory": {
+            "residual_vs_equal_weight": compare(res.returns, books["equal_weight"].returns, t0, seed, n_draws),
+            "raw_vs_equal_weight": compare(raw.returns, books["equal_weight"].returns, t0, seed, n_draws),
+            "residual_vs_control": compare(res.returns, books["control"].returns, t0, seed, n_draws),
+            "raw_vs_control": compare(raw.returns, books["control"].returns, t0, seed, n_draws),
+            "beta_alpha_residual_on_raw": lab_price_books.beta_alpha(res.returns, raw.returns, t0),
+            "worst_five_raw_months": lab_residual_momentum.worst_months(raw.returns, res.returns, 5, t0),
+            "overlap_residual_in_raw": lab_residual_momentum.book_overlap(
+                built["schedules"]["residual"], built["schedules"]["raw"], t0),
+        },
+        "arms": {k: b.summary(t0) for k, b in books.items()},
+        "guard_inputs": {"e_t_vs_equal_weight": equal_weight_guard_input(
+            res, books["equal_weight"], t0, guard_start, seed=seed, n_draws=n_draws)},
+    })
+    if gate is not None:
+        report["gate"] = {arm: gate(books[arm], t0) for arm in ("residual", "raw")}
     return report
 
 
@@ -2659,16 +2732,20 @@ def membership_lines(report: Dict[str, Any]) -> List[str]:
     """L5's or L6's membership counts and name turnover. No returns."""
     trt = report["labels"]["treatment"]
     lines = [f"Study {report['study']}: membership and turnover (no returns computed)"]
-    for arm in (trt, "equal_weight"):
+    for arm in (trt, report["labels"]["control"]):
         m = report["membership"][arm]
         lines.append(
             f"{arm}: {m['fills']} fills, {_fmt(m['mean_names_held'], digits=1)} names held on average "
             f"(fewest {m['min_names_held'] if m['min_names_held'] is not None else 'unavailable'}), "
             f"{_fmt(m['mean_name_turnover_per_fill'], pct=True)} of names replaced per fill")
     by = report["membership"]["by_signal"]
-    ranked = [r["ranked"] for r in by]
+    ranked = [r["ranked"] for r in by if "ranked" in r]
     if ranked:
         lines.append(f"{trt}: names ranked per signal {min(ranked)} to {max(ranked)} over {len(ranked)} signals")
+    for arm in (trt, report["labels"]["control"]):  # L12 logs each arm's own ranked count
+        per_arm = [r[f"ranked_{arm}"] for r in by if f"ranked_{arm}" in r]
+        if per_arm:
+            lines.append(f"{arm}: names ranked per signal {min(per_arm)} to {max(per_arm)} over {len(per_arm)} signals")
     u = report["universe"]
     lines.append(f"Universe: {u['rebalances']} rebalances, {u['short_rebalances']} short of {u['rule']['size']} (smallest {u['min_size']})")
     lines.extend(_data_lines(report))
@@ -3136,6 +3213,11 @@ def main(argv: Optional[Sequence[str]] = None, *, fetch: Optional[BarsFetcher] =
                             gate=None if args.coverage_only else gate, coverage_only=args.coverage_only,
                             ew_universe=None if args.coverage_only else price_universe(data, exclusions, ex_sha),
                             guard_start=guard_start)
+        elif args.study == "l12":
+            u = price_universe(data, exclusions, ex_sha)
+            report = run_l12(data, u, cost_model, n_draws=args.n_draws,
+                             gate=None if args.coverage_only else gate,
+                             coverage_only=args.coverage_only, guard_start=guard_start)
         elif args.study in PRICE_STUDIES:
             u = price_universe(data, exclusions, ex_sha)
             report = run_price_study(args.study, data, u, cost_model, n_draws=args.n_draws,
