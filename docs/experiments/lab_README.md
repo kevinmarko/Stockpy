@@ -179,7 +179,7 @@ README.md ledger.
 | L9 | 20 seeded random strategies: the luck benchmark, never adopted | backtest only | registered 2026-11-25 (added later) | [l9_random_lottery.md](l9_random_lottery.md) |
 | L10 | Insider purchase-count entry tilt and abnormal-selling exit flag, from FMP quarterly counts | backtest only | registered 2026-12-01; no paper arm unless a later amendment after a pass says so | [l10_insider.md](l10_insider.md) |
 | L11 | Lowest net share issuance per sector (EDGAR share counts) vs the equal-weight universe | backtest only | registered 2026-12-08; wave 2; no paper arm unless a later amendment after a pass says so | [l11_net_issuance.md](l11_net_issuance.md) |
-| L12 | Residual (market-adjusted) 12-1 momentum vs raw 12-1 momentum | backtest only | registered 2026-12-08; wave 2; no paper arm unless a later amendment after a pass says so | [l12_residual_momentum.md](l12_residual_momentum.md) |
+| L12 | Residual (market-adjusted) 12-1 momentum vs raw 12-1 momentum | backtest only | registered 2026-12-08; wave 2; operator OK to build 2026-12-21 (books, runner, scheduler entry; choices in its dated note; the read is frozen by the nightly scheduler); no paper arm unless a later amendment after a pass says so | [l12_residual_momentum.md](l12_residual_momentum.md) |
 | L13 | Top announcement-return events vs all recent reporters, an L7 replication that needs no analyst estimates | backtest only | registered 2026-12-08; wave 2; no paper arm unless a later amendment after a pass says so | [l13_announcement_return.md](l13_announcement_return.md) |
 
 F3 (does the forecast-alignment signal earn its weight) is not a lab study:
@@ -1196,3 +1196,11 @@ on one bar series, with a re-score tool) once that lands.
   (`CYCLE_QUOTE_REUSE_SECONDS`), under the same validity and age rules, instead of a new request; each
   plan lists those names (`quotes_reused`). Fills are unchanged: every order still fetches its own
   quote. Detail: `docs/known_issues/lab_sleeve_fill_day_duration_2026_12.md`, note of the same date.
+- 2026-12-21 (L12 build; nothing above is edited; no return was read). The operator approved building L12 (residual
+  momentum against L1's raw rule): `validation/lab_residual_momentum.py`, `scripts/lab_backtest.py --study l12` (its
+  coverage-only pass and its read), and a `scripts/lab_scheduler.py` entry on the from2005 bars. It is backtest only and
+  the choices the study file leaves open are in [l12_residual_momentum.md](l12_residual_momentum.md)'s dated note. L12 is
+  outside the m = 8 family and L9's table; its wave-2 guards are separate code and print "unavailable" until they exist.
+- 2026-12-21 (later; nothing above is edited). L12 is wired into the wave-2 guards merged in #1715 (Holm m = 3 over L11 to
+  L13, 200-draw lottery guard "unavailable" until its books exist); the line above that says its wave-2 guards were
+  separate code is superseded.
