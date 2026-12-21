@@ -293,9 +293,11 @@ DEFAULT_STARTS["l10"] = "2004-01-01"
 COVERAGE_STUDIES += ("l10",)
 # --- end L10
 # --- L11 (net share issuance; docs/experiments/l11_net_issuance.md): the coverage-only pass
-# (validation/lab_issuance.py). Its return books are a later PR, so without --coverage-only it
-# refuses, as L10 does; it has no freeze and no scheduler entry. Data starts 2005 so the pass reuses
-# the from2005 bars cache (the study file's dated note of 2026-12-16).
+# (validation/lab_issuance.py) and, on the operator's go-ahead of 2026-12-21, its books: backtest only
+# (no sleeve, no paper arm). Data starts 2005 so it reuses the from2005 bars cache (the study file's
+# dated note of 2026-12-16). Wave 2: its Holm (m = 3) and 200-draw lottery guard are attached by
+# scripts/lab_guards.py; until the runner that builds the lottery's books exists the lottery guard reads
+# "unavailable", never pass or fail.
 STUDIES += ("l11",)
 STUDY_FILES["l11"] = "l11_net_issuance"
 DEFAULT_STARTS["l11"] = "2005-01-01"
@@ -355,7 +357,8 @@ PIT_REVIEW_EXIT = 5
 #: keys). Their ``--freeze`` is also refused with ``--no-gate`` or a
 #: non-registered ``--start`` (review lr011; the reads of L1, L3, L5, L6 and L9
 #: froze before this rule, through the scheduler, which passes neither).
-FETCHED_INPUTS: Dict[str, Tuple[str, ...]] = {"l7": ("events",), "l8": ("facts", "market_caps")}
+FETCHED_INPUTS: Dict[str, Tuple[str, ...]] = {"l7": ("events",), "l8": ("facts", "market_caps"),
+                                              "l11": ("facts",)}
 
 
 # ---------------------------------------------------------------------------
@@ -1787,6 +1790,86 @@ def run_l11_coverage(data: Dict[str, Any], u: Dict[str, Any], facts: Dict[str, A
     }
 
 
+def run_l11(data: Dict[str, Any], u: Dict[str, Any], ew_universe: Dict[str, Any], facts: Dict[str, Any],
+            sector_of: Dict[str, str], cost_model: Any, *,
+            seed: int = lab_stats.DEFAULT_SEED, n_draws: int = lab_stats.DEFAULT_N_DRAWS,
+            gate: Optional[Callable[..., Dict[str, Any]]] = None,
+            peer_groups_fn: Optional[Callable[..., Any]] = None,
+            guard_start: Optional[pd.Timestamp] = None,
+            params: lab_issuance.L11Params = lab_issuance.L11Params()) -> Dict[str, Any]:
+    """L11's books and read (``docs/experiments/l11_net_issuance.md``):
+    ``low_issuance`` (the lowest-issuance fifth of each sector peer group,
+    quarterly, banded) against the shared monthly ``lab/control/equal_weight``,
+    primary d_t = low_issuance - equal_weight (raw: not a risk-changing
+    treatment). Both arms are gated (rule 4); the random control and the
+    opposite tail (``high_issuance``) are exploratory. The primary window
+    starts at the first fill of the first usable year; the literal registered
+    start is read beside it as exploratory."""
+    cal = u["calendar"]
+    closes = data["adj_close"].reindex(cal)
+    raw = data["raw_close"].reindex(cal)
+    built = lab_issuance.build_l11_books(raw, closes, u["universe"], facts, sector_of, cost_model,
+                                         sleeve_cash=SLEEVE_CASH, params=params, peer_groups_fn=peer_groups_fn)
+    books: Dict[str, lab_books.BookResult] = dict(built["books"])
+    books["equal_weight"] = equal_weight_book(data, ew_universe, cost_model)
+    ecal = ew_universe["calendar"]
+    books["control"] = lab_books.simulate_book(
+        "control", data["adj_close"].reindex(ecal), lab_price_books.random_schedule(ecal, ew_universe["universe"]),
+        cost_model, SLEEVE_CASH, data["raw_close"].reindex(ecal))
+    t0 = built["comparison_start"]
+    reg0 = built["registered_start"]
+    sub0 = max(pd.Timestamp(SUBPERIOD_START), t0) if t0 is not None else None
+    log = built["log"]
+    report: Dict[str, Any] = {
+        "study": STUDY_FILES["l11"],
+        "wave": 2,
+        "labels": {"treatment": "low_issuance", "control": "equal_weight"},
+        "control_sleeve_id": lab_price_books.EQUAL_WEIGHT_SLEEVE_ID,
+        "primary": "d_t = low_issuance - equal_weight, net daily return",
+        "comparison_start": str(t0.date()) if t0 is not None else None,
+        "registered_start": str(reg0.date()) if reg0 is not None else None,
+        "usable_years": built["usable_years"],
+        "params": asdict(params),
+        "universe": _universe_block(u),
+        "equal_weight_universe": _universe_block(ew_universe),
+        "issuance_coverage": lab_issuance.coverage_by_year(log, params),
+        "stop_rule": lab_issuance.stop_verdict(log, params),
+        "selection_log": log,
+        "sectors": _sector_coverage(u["members"], sector_of),
+        "l11_inputs": {"edgar_symbols_with_facts": int(sum(1 for f in facts.values() if f))},
+        "guard_status": "wave-2 Holm (m = 3) and lottery guards: see report['guards']",
+    }
+    ew = books["equal_weight"]
+    if t0 is None or ew.start is None or ew.start > t0:
+        report["primary_read"] = {"d_t": {"reason": "unavailable: low_issuance never held a name in a usable "
+                                                    "year, or the equal-weight arm was not invested by then"},
+                                  "years": None, "rho": None, "detectable_sharpe_gain": None,
+                                  "sharpe_treatment": None, "sharpe_control": None,
+                                  "max_drawdown_treatment": None, "max_drawdown_control": None}
+        report["subperiod_2015"] = {"d_t": {}}
+        return report
+    low, high = books["low_issuance"], books["high_issuance"]
+    report.update({
+        "primary_read": compare(low.returns, ew.returns, t0, seed, n_draws),
+        "subperiod_2015": compare(low.returns, ew.returns, sub0, seed, n_draws),
+        "exploratory": {
+            "gross_d_t": compare(low.gross_returns, ew.gross_returns, t0, seed, n_draws),
+            "from_registered_start": (compare(low.returns, ew.returns, reg0, seed, n_draws)
+                                      if reg0 is not None else {"d_t": {"reason": "unavailable: no fill held names"}}),
+            "high_issuance_vs_equal_weight": compare(high.returns, ew.returns, t0, seed, n_draws),
+            "low_issuance_vs_control": compare(low.returns, books["control"].returns, t0, seed, n_draws),
+            "beta_alpha_low_on_equal_weight": lab_price_books.beta_alpha(low.returns, ew.returns, t0),
+            "overlap_with_l3_and_l8": "not computed: needs L3's and L8's books, which this run does not build",
+        },
+        "arms": {k: b.summary(t0) for k, b in books.items()},
+        "guard_inputs": {"e_t_vs_equal_weight": equal_weight_guard_input(
+            low, ew, t0, guard_start, seed=seed, n_draws=n_draws)},
+    })
+    if gate is not None:
+        report["gate"] = {arm: gate(books[arm], t0) for arm in ("low_issuance", "equal_weight")}
+    return report
+
+
 def _comparison_start(books: Sequence["lab_books.BookResult"], calendar: pd.DatetimeIndex,
                       floor: str) -> Optional[pd.Timestamp]:
     """The first session on or after ``floor`` on which every book has started."""
@@ -2865,7 +2948,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--freeze", action="store_true", help="save the read; refuses if one was saved already")
     p.add_argument("--json", action="store_true", help="print the whole read as JSON")
     p.add_argument("--facts-cache", type=Path, default=None,
-                   help="l3, l8: pickle to reuse EDGAR facts across runs (one file per study)")
+                   help="l3, l8, l11: pickle to reuse EDGAR facts across runs (one file per study)")
     p.add_argument("--events-cache", type=Path, default=None,
                    help="l7: pickle to reuse FMP /earnings rows across runs (never the earnings_events table)")
     p.add_argument("--mcap-cache", type=Path, default=None,
@@ -2922,10 +3005,6 @@ def main(argv: Optional[Sequence[str]] = None, *, fetch: Optional[BarsFetcher] =
     if args.study == "l10" and not args.coverage_only:
         print("--study l10: only --coverage-only runs (a backtest, if any, needs a dated amendment "
               "after the coverage note)", file=sys.stderr)
-        return 1
-    if args.study == "l11" and not args.coverage_only:
-        print("--study l11: only --coverage-only runs (the low_issuance book is a later PR, after the "
-              "coverage note; l11_net_issuance.md)", file=sys.stderr)
         return 1
     export_sha: Optional[str] = None
     if args.study == "l10":
@@ -3071,9 +3150,16 @@ def main(argv: Optional[Sequence[str]] = None, *, fetch: Optional[BarsFetcher] =
                                       args.facts_cache, kind="edgar_l11_issuance_facts", as_of=args.end,
                                       keep=bool)
             fetch_block = {"facts": fetch_failures(facts, u["members"])}
-            report = run_l11_coverage(data, u, facts,
-                                      sector_of if sector_of is not None else default_sector_map(),
-                                      peer_groups_fn=peer_groups_fn)
+            sectors = sector_of if sector_of is not None else default_sector_map()
+            if args.coverage_only:
+                report = run_l11_coverage(data, u, facts, sectors, peer_groups_fn=peer_groups_fn)
+            else:
+                # A read is never frozen on a partial EDGAR fetch (decision 4(a), as L7 and L8).
+                if args.freeze and _refuse_freeze(args.study, fetch_block, args.json):
+                    return FREEZE_REFUSED_EXIT
+                report = run_l11(data, u, price_universe(data, exclusions, ex_sha), facts, sectors, cost_model,
+                                 n_draws=args.n_draws, gate=gate, peer_groups_fn=peer_groups_fn,
+                                 guard_start=guard_start)
         elif args.study == "l8":
             u = l8_universe(data, exclusions, ex_sha)
             facts = load_symbol_cache(u["members"], value_facts_fetch or edgar_fetch_value_facts,

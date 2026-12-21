@@ -1196,3 +1196,13 @@ on one bar series, with a re-score tool) once that lands.
   (`CYCLE_QUOTE_REUSE_SECONDS`), under the same validity and age rules, instead of a new request; each
   plan lists those names (`quotes_reused`). Fills are unchanged: every order still fetches its own
   quote. Detail: `docs/known_issues/lab_sleeve_fill_day_duration_2026_12.md`, note of the same date.
+
+- 2026-12-21 (L11's books; no rule above is changed). The operator's go-ahead of 2026-12-21 for L11 as a new
+  strategy (backtest only) is now built: `validation/lab_issuance.py::l11_schedules` / `build_l11_books`,
+  `scripts/lab_backtest.py --study l11` (the read, `--freeze`, with `--coverage-only` unchanged) and a
+  `scripts/lab_scheduler.py` entry on the from2005 bars with its own EDGAR facts cache. The study file's dated note
+  of the same date lists every choice (selection and band, cash when nothing is ranked, the exploratory opposite
+  tail, the comparison window that starts at the first usable year with the literal registered start read beside
+  it). L11's lottery guard reads **unavailable** until the wave-2 runner that builds the 200 books exists
+  (note of 2026-12-17, item 5); that runner is the next separate change. No sleeve, no paper arm, no registry or
+  scoreboard row.

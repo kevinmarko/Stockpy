@@ -329,15 +329,49 @@ def test_l11_text_lines_name_the_stop_rule_and_the_columns(env, capsys, no_books
     assert "Usable years (" in out and "measured" in out and "no prior" in out
 
 
-def test_l11_has_no_return_path_freeze_or_scheduler_entry(env, capsys):  # noqa: F811
-    assert _main(env, "l11") == 1
-    assert "only --coverage-only runs" in capsys.readouterr().err
-    assert _main(env, "l11", "--freeze") == 1
-    assert _main(env, "l11", "--coverage-only", "--freeze") == 1
-    assert not (env["out"] / "lab_studies" / "l11_net_issuance_backtest.json").exists()
+def test_l11_builds_books_and_has_a_scheduler_entry(env, capsys):  # noqa: F811
+    # The operator's go-ahead of 2026-12-21: L11's books and scheduler entry (backtest only; the
+    # coverage pass of phase 1 is unchanged and still runs with --coverage-only).
     from scripts import lab_scheduler
 
-    assert "l11" not in lab_scheduler.GROUP_ORDER and "l11" not in lab_scheduler.BARS_FAMILY
+    assert _main(env, "l11", "--json", harness_cls=FakeHarness, value_facts_fetch=FakeIssuanceFacts()) == 2
+    rep = json.loads(capsys.readouterr().out)  # 2: a 30-name universe is short of 500
+    assert rep["study"] == "l11_net_issuance" and not rep.get("coverage_only")
+    assert rep["labels"] == {"treatment": "low_issuance", "control": "equal_weight"} and rep["wave"] == 2
+    assert "primary_read" in rep and set(rep["gate"]) == {"low_issuance", "equal_weight"}
+    assert rep["control_sleeve_id"] == "lab/control/equal_weight"
+    assert set(rep["arms"]) >= {"low_issuance", "high_issuance", "equal_weight", "control"}
+    assert {"high_issuance_vs_equal_weight", "from_registered_start", "gross_d_t"} <= set(rep["exploratory"])
+    assert rep["stop_rule"]["n_usable_years"] == len(rep["usable_years"])
+    assert rep["fetch"]["facts"]["failed"] == 0 and rep["data"]["start"] == "2005-01-01"
+    assert lab_scheduler.GROUP_ORDER[-1] == "l11" and lab_scheduler.BARS_FAMILY["l11"] == "from2005"
+    assert lab_scheduler.EXTRA_CACHES["l11"] == ("--facts-cache", "l11_facts")
+    assert bt.FETCHED_INPUTS["l11"] == ("facts",)
+
+
+def test_l11_freeze_is_refused_on_a_partial_edgar_fetch_and_otherwise_writes_once(env, capsys):  # noqa: F811
+    out = env["out"] / "lab_studies" / "l11_net_issuance_backtest.json"
+    assert _main(env, "l11", "--freeze", "--n-draws", "10000", harness_cls=FakeHarness,
+                 value_facts_fetch=FakeIssuanceFacts(fail={"S05"})) == bt.FREEZE_REFUSED_EXIT
+    assert not out.exists()
+    assert "--freeze refused for l11_net_issuance" in capsys.readouterr().err
+    assert _main(env, "l11", "--freeze", "--n-draws", "10000", harness_cls=FakeHarness,
+                 value_facts_fetch=FakeIssuanceFacts()) == 2
+    frozen = json.loads(out.read_text(encoding="utf-8"))
+    assert frozen["study"] == "l11_net_issuance" and frozen["guards"]["wave"] == "wave2"
+    capsys.readouterr()
+    assert _main(env, "l11", "--freeze", "--n-draws", "10000", harness_cls=FakeHarness,
+                 value_facts_fetch=FakeIssuanceFacts()) in (0, 1, 2)
+    assert json.loads(out.read_text(encoding="utf-8")) == frozen  # write-once: a frozen read is never re-run
+
+
+def test_l11_read_reports_the_wave_2_family_not_the_m_8_one(env, capsys):  # noqa: F811
+    _main(env, "l11", "--json", harness_cls=FakeHarness, value_facts_fetch=FakeIssuanceFacts())
+    rep = json.loads(capsys.readouterr().out)
+    guards = rep["guards"]
+    assert guards["wave"] == "wave2" and "l11_net_issuance" in guards["groups"]
+    g = guards["groups"]["l11_net_issuance"]
+    assert g["lottery_status"] == "unavailable" and guards["m"] == 3 and guards["family"][0] == "l11_net_issuance"
 
 
 def test_l11_facts_cache_uses_its_own_kind_and_retries_failures(env, capsys, tmp_path):  # noqa: F811

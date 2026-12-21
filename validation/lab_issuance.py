@@ -77,6 +77,9 @@ __all__ = [
     "coverage_by_sector",
     "usable_years",
     "stop_verdict",
+    "l11_schedules",
+    "comparison_starts",
+    "build_l11_books",
 ]
 
 #: Share count concepts, in L8's (``extract_shares``'s) order.
@@ -123,6 +126,10 @@ class L11Params:
     min_ranked_median: int = 25
     #: The comparison starts at the first fill on or after this day.
     study_start: str = "2010-01-01"
+    #: The books (study file, "Arms"): enter in a peer group's lowest-issuance fifth ...
+    enter_frac: float = 0.2
+    #: ... and hold while the name stays inside the group's lowest 40%.
+    exit_frac: float = 0.4
 
 
 # ---------------------------------------------------------------------------
@@ -466,3 +473,122 @@ def stop_verdict(coverage: Sequence[Mapping[str, Any]], params: L11Params = L11P
             "thresholds": {"usable_share": params.usable_share, "min_usable_years": params.min_usable_years,
                            "min_ranked_median": params.min_ranked_median},
             "reasons": reasons}
+
+
+# ---------------------------------------------------------------------------
+# The books (study file "Arms"; the operator's go-ahead of 2026-12-21)
+# ---------------------------------------------------------------------------
+
+#: The treatment book and the exploratory opposite tail. Only ``low_issuance``
+#: is compared to the control; ``high_issuance`` is an exploratory read.
+ARMS: Tuple[str, ...] = ("low_issuance", "high_issuance")
+
+
+def l11_schedules(raw_close: pd.DataFrame, adj_close: pd.DataFrame,
+                  universe: Mapping[pd.Timestamp, Sequence[str]],
+                  facts: Mapping[str, Optional[Mapping[str, Any]]], sector_of: Mapping[str, Any], *,
+                  params: L11Params = L11Params(), exec_lag: int = 1,
+                  peer_groups_fn: Optional[Callable[[Mapping[str, Any]], Dict[str, List[str]]]] = None
+                  ) -> Dict[str, Any]:
+    """Fill-day targets of ``low_issuance`` (the lowest-issuance fifth of each
+    sector peer group, banded at 40%) and, exploratory, ``high_issuance`` (the
+    highest fifth, the same band). ``universe`` maps each quarterly signal day
+    to its members; issuance is read as of that day's close
+    (:func:`issuance_inputs_asof`), only ``ok`` names are ranked (an outlier,
+    multi-class or unmeasured name is not), each group's names are ranked
+    within ``sector_peer_groups`` of that day's members, equal weight across
+    every held name, filled ``exec_lag`` sessions later. A signal with no
+    ranked name holds nothing (the book goes to cash), never a filler. ``log``
+    carries one coverage-shaped row per signal (usable years read it).
+    ``adj_close``'s index is the calendar."""
+    from validation.lab_books import _equal_weights, fill_days, rank_members
+
+    peer_groups_fn = peer_groups_fn or _default_peer_groups
+    cal = pd.DatetimeIndex(adj_close.index)
+    raw = raw_close.reindex(cal)
+    splits = lab_quality.split_index(raw, adj_close, params.split_threshold)
+    signals = sorted(pd.Timestamp(d) for d in universe)
+    fills = fill_days(cal, signals, exec_lag)
+    sched: Dict[str, Dict[pd.Timestamp, Dict[str, float]]] = {a: {} for a in ARMS}
+    held: Dict[str, List[str]] = {a: [] for a in ARMS}
+    log: List[Dict[str, Any]] = []
+    memo = ShareCountMemo()
+    for s in signals:
+        if s not in fills:
+            continue
+        members = [str(m) for m in universe[s]]
+        if not members:
+            continue
+        inputs = issuance_inputs_asof(facts, splits, members, s, params, memo=memo)
+        groups = peer_groups_fn({m: sector_of.get(m) for m in members})
+        group_of = {m: g for g, ms in groups.items() for m in ms}
+        ok_names = inputs.index[inputs["status"] == "ok"]
+        iss = inputs.loc[ok_names, "issuance"].astype(float)
+        by_group = {g: [m for m in ms if m in iss.index] for g, ms in groups.items()}
+        # rank_members puts the highest score first: low issuance is the negated value.
+        ranked = {"low_issuance": {g: rank_members(-iss, ms) for g, ms in by_group.items()},
+                  "high_issuance": {g: rank_members(iss, ms) for g, ms in by_group.items()}}
+        for arm in ARMS:
+            held[arm] = lab_value.group_banded_selection(ranked[arm], held[arm], params.enter_frac,
+                                                         params.exit_frac)
+            sched[arm][fills[s]] = _equal_weights(held[arm])
+        row: Dict[str, Any] = {"signal_day": s.strftime("%Y-%m-%d"), "fill_day": fills[s].strftime("%Y-%m-%d"),
+                               "members": len(members)}
+        for st in STATUSES:
+            row[st] = int((inputs["status"] == st).sum())
+        row["measured"] = int(len(ok_names))
+        row["with_sector"] = int(sum(1 for m in members if m in group_of))
+        row["ranked"] = int(sum(len(v) for v in by_group.values()))
+        row["groups"] = int(sum(1 for v in by_group.values() if v))
+        row["issuance_median"] = float(iss.median()) if len(iss) else None
+        row["held_low_issuance"] = len(held["low_issuance"])
+        row["held_high_issuance"] = len(held["high_issuance"])
+        log.append(row)
+    return {"schedules": sched, "log": log}
+
+
+def comparison_starts(sched: Mapping[pd.Timestamp, Mapping[str, float]], log: Sequence[Mapping[str, Any]],
+                      params: L11Params = L11Params()) -> Dict[str, Any]:
+    """The two candidate comparison starts for a treatment schedule.
+
+    ``registered``: the study file's rule, the first fill on or after
+    ``params.study_start`` at which the book holds names. ``primary``: the
+    first such fill whose signal falls in the first **usable** year (the STOP
+    rule's year, the coverage note of 2026-12-21: "the comparison window starts
+    in 2012"), never earlier than ``registered``. ``None`` when no fill
+    qualifies, never a filler date."""
+    fill_signal_year = {pd.Timestamp(r["fill_day"]): int(str(r["signal_day"])[:4]) for r in log}
+    years = usable_years(log, params)
+    first_year = min(years) if years else None
+    floor = pd.Timestamp(params.study_start)
+    registered = next((f for f in sorted(sched) if sched[f] and f >= floor), None)
+    primary = None
+    if first_year is not None:
+        primary = next((f for f in sorted(sched) if sched[f] and f >= floor
+                        and fill_signal_year.get(f, 0) >= first_year), None)
+    return {"registered": registered, "primary": primary, "usable_years": years,
+            "first_usable_year": first_year}
+
+
+def build_l11_books(raw_close: pd.DataFrame, adj_close: pd.DataFrame,
+                    universe: Mapping[pd.Timestamp, Sequence[str]],
+                    facts: Mapping[str, Optional[Mapping[str, Any]]], sector_of: Mapping[str, Any],
+                    cost_model: Any, *, sleeve_cash: float = 5_000.0, params: L11Params = L11Params(),
+                    peer_groups_fn: Optional[Callable[[Mapping[str, Any]], Dict[str, List[str]]]] = None
+                    ) -> Dict[str, Any]:
+    """``low_issuance`` and ``high_issuance`` books net of ``TieredCostModel``
+    costs (as-traded closes price the trades, adjusted closes give the
+    returns). ``comparison_start`` is the primary start of
+    :func:`comparison_starts`; ``registered_start`` the literal registered
+    one."""
+    from validation.lab_books import simulate_book
+
+    built = l11_schedules(raw_close, adj_close, universe, facts, sector_of, params=params,
+                          peer_groups_fn=peer_groups_fn)
+    raw = raw_close.reindex(adj_close.index)
+    books = {arm: simulate_book(arm, adj_close, built["schedules"][arm], cost_model, sleeve_cash, raw)
+             for arm in ARMS}
+    starts = comparison_starts(built["schedules"]["low_issuance"], built["log"], params)
+    return {"books": books, "schedules": built["schedules"], "log": built["log"],
+            "comparison_start": starts["primary"], "registered_start": starts["registered"],
+            "usable_years": starts["usable_years"], "params": params}

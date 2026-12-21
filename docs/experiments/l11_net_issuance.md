@@ -275,3 +275,40 @@ or read. The rule above comes from the published issuance literature
     (BRK-B 941,481 filed 2011; FOX and FOXA 1.0 filed 2019) and all are older than the 400-day age limit, so
     they are `stale_shares`, not ranked. No rule or threshold changes; the read reports the us-gaap-fallback
     count as exploratory context.
+
+- 2026-12-21 (books; written with the code, before any L11 return, ranking or gate was computed or read; nothing
+  above is edited; plan `.claude/lab_l11_books_implementation_plan.md`). **The operator's go-ahead of 2026-12-21
+  covers L11's books, runner and scheduler entry as a new strategy: backtest only, no sleeve, no paper arm.**
+  What the code does, so the first read has nothing left to choose:
+  1. **Selection is the registered rule.** Each quarterly signal day, only `ok` names are ranked (an outlier,
+     multi-class, stale, split-unknown or fetch-failed name is not, and is never held). Inside each
+     `sector_peer_groups` group of that day's members the names rank by issuance, lowest first; `low_issuance`
+     enters the lowest 20% (rounded half up, at least one name per group) and holds a name while it stays inside
+     the group's lowest 40% (`lab_value.group_banded_selection`, as L3 and L8); equal weight across every held
+     name, fully invested, filled the next session. A signal with no ranked name holds nothing, so the book is in
+     cash and never filled with anything.
+  2. **Exploratory opposite tail, same machinery:** `high_issuance` is the highest 20%, held inside the highest
+     40%. It is read against equal weight and cannot change the decision.
+  3. **Control and gate:** the shared monthly `lab/control/equal_weight`; both `low_issuance` and `equal_weight` go
+     through the harness gate (rule 4); the random control is exploratory. Primary metric: raw net d_t, as
+     registered (not a risk-changing treatment).
+  4. **The comparison window.** The registered start is the first fill on or after 2010-01-01 at which the book
+     holds names. The coverage note of 2026-12-21 says the window "starts in 2012" under the registered rules,
+     and 2010 and 2011 measure only 22% to 60% of the names. So the read uses **the first fill of the first usable
+     year** (the STOP rule's year, 2012 on the real coverage) as its primary window, and reports d_t from the
+     literal registered start beside it as exploratory (`exploratory.from_registered_start`), in the same read, so
+     neither can be chosen after the fact. This choice was put to the operator on 2026-12-21 with the first usable
+     year recommended; if the operator picks the literal rule instead, a dated note and a one-line change to
+     `comparison_starts` follow before the first nightly read.
+  5. **Guards.** L11 is in the wave-2 Holm family (m = 3, `scripts/lab_guards.py`). The runner that builds the
+     200 lottery books does not exist yet, so a frozen L11 read carries no `guard_inputs.wave2_lottery` and its
+     lottery guard reads **unavailable** (never pass or fail); Holm reads the primary one-sided p. Nothing is
+     adopted by a pass.
+  6. **Scheduler.** `lab_scheduler.GROUP_ORDER` gains `l11` (from2005 bars, its own EDGAR facts cache
+     `l11_facts`). It freezes its own coverage first, then the read after the usual cooling days, once. A frozen
+     read is never re-run. L11 is outside L9's lottery windows and outside the m = 8 family, so the scheduler
+     neither waits for it before L9's read nor builds an L9 window for it.
+  7. **Not changed:** the share-count reader, the 400-day age limit, the 330 to 455 day pairing, the 20% split
+     threshold, the outlier rule, the statuses, the STOP rule, no FMP market-value cross-check (2026-12-21
+     decision above), every threshold and every date above. The read is frozen by the nightly scheduler; this PR
+     reads no return.
