@@ -312,7 +312,10 @@ def build_live_inputs(
     fund_info: Dict[str, Dict[str, Any]] = {}
     for sym in list(universe) + ["SPY"]:
         try:
-            df = market.get_intraday_bars(sym, lookback_days=int(settings.BARS_BACKFILL_DAYS))
+            # The window both live paths serve (data/bars_window.py).
+            from data.bars_window import serving_lookback_days
+
+            df = market.get_intraday_bars(sym, lookback_days=serving_lookback_days())
             if df is not None and not df.empty:
                 bars[sym] = df
         except Exception as exc:

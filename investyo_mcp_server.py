@@ -1072,8 +1072,10 @@ def trigger_data_engine(symbol: str, timeframe: str = "1D") -> str:
         from settings import settings
 
         sym = symbol.upper().strip()
+        from data.bars_window import serving_lookback_days
+
         df = HistoricalStore().get_bars(
-            sym, lookback_days=settings.BARS_BACKFILL_DAYS, provider=get_provider()
+            sym, lookback_days=serving_lookback_days(), provider=get_provider()
         )
         if df is None or df.empty:
             return (
@@ -3260,15 +3262,18 @@ def trigger_full_pipeline(tickers: str = "") -> str:
             from data.historical_store import HistoricalStore
             from data.market_data import get_provider
 
+            from data.bars_window import serving_lookback_days
+
             provider = get_provider()
             store = HistoricalStore()
+            _serving_days = serving_lookback_days()
             ok_count = 0
             fail_syms = []
             for sym in ticker_list:
                 try:
                     df = store.get_bars(
                         sym,
-                        lookback_days=settings.BARS_BACKFILL_DAYS,
+                        lookback_days=_serving_days,
                         provider=provider,
                     )
                     if df is not None and not df.empty:

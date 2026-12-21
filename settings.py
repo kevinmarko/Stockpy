@@ -4357,8 +4357,10 @@ class Settings(BaseSettings):
     BARS_BACKFILL_DAYS: int = Field(
         default=504,
         description=(
-            "CALENDAR days of daily bars the pipeline reads (504 ≈ 1.4 years ≈ 347 trading days); the first-ever "
-            "fetch for a symbol asks the provider for this many BARS (≈ 2 years). Subsequent fetches are incremental."
+            "CALENDAR days of daily bars the pipeline reads (504 ≈ 1.4 years ≈ 347 trading days), never fewer "
+            "than 450 (data/bars_window.py: the 12-1m cross-sectional momentum needs 275 closes, and a "
+            "400-day window held only 274 on Monday mornings); the first-ever fetch for a symbol asks the "
+            "provider for this many BARS (≈ 2 years). Subsequent fetches are incremental."
         ),
     )
     BARS_INTRADAY_REFRESH_MINUTES: float = Field(

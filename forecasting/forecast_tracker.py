@@ -2806,7 +2806,11 @@ class ForecastTracker:
                 return None
             from settings import settings as _settings
             lookback_days = self._store_lookback_days(oldest_day)
-            if lookback_days > int(getattr(_settings, "BARS_BACKFILL_DAYS", 504)):
+            from data.bars_window import serving_lookback_days
+
+            # The cycle's frames cover serving_lookback_days() (the
+            # BARS_BACKFILL_DAYS window, floored at 450 since 2026-12-21).
+            if lookback_days > serving_lookback_days():
                 return None
             # Same cutoff as data/historical_store.py::_bars_lookback_cutoff.
             cutoff = pd.Timestamp(

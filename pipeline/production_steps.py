@@ -3869,6 +3869,48 @@ def _compute_xsec_momentum(
     return returns, ranks
 
 
+#: Below this share of priced symbols ranked, the cross-sectional momentum
+#: input is treated as collapsed and a WARNING names the likely cause.
+XSEC_COLLAPSE_SHARE = 0.5
+#: Too few symbols to judge a cross-section (tests, tiny universes).
+XSEC_COLLAPSE_MIN_SYMBOLS = 20
+
+
+def _warn_if_xsec_coverage_collapsed(frames: dict, ranked: dict) -> Optional[str]:
+    """WARNING when cross-sectional momentum ranked under half the priced
+    symbols (batch-review follow-up, 2026-12-21).
+
+    On 2026-12-07, 12-14 and 12-21 a 400-calendar-day bar window held 274 of
+    the 275 closes the 12-1m formula needs, so the rank vanished for nearly
+    every symbol on Monday mornings and the only trace was an INFO line
+    ("2 xsec ranks"). Ratings flipped and flipped back after the open
+    (docs/known_issues/xsec_momentum_short_bar_window_2026_12.md). Returns the
+    message it logged, or None. Never raises.
+    """
+    try:
+        from data.bars_window import XSEC_REQUIRED_BARS, serving_lookback_days
+
+        lengths = []
+        for df in frames.values():
+            if isinstance(df, pd.DataFrame) and not df.empty and "Close" in df.columns:
+                lengths.append(int(df["Close"].notna().sum()))
+        priced = len(lengths)
+        if priced < XSEC_COLLAPSE_MIN_SYMBOLS or len(ranked) >= XSEC_COLLAPSE_SHARE * priced:
+            return None
+        median_bars = int(np.median(lengths))
+        message = (
+            f"Cross-sectional momentum ranked only {len(ranked)} of {priced} priced symbols: "
+            f"the 12-1m rank needs {XSEC_REQUIRED_BARS} closes and the median symbol has "
+            f"{median_bars} (bar window {serving_lookback_days()} calendar days). Its signal "
+            "module scores without it this cycle, so ratings near a threshold can flip."
+        )
+        telemetry.warning(message)
+        return message
+    except Exception as exc:  # noqa: BLE001 - a diagnostic must never fail the step
+        logger.debug("xsec coverage check skipped: %s", exc)
+        return None
+
+
 def _refresh_dynamic_signal_weights(ctx: RunContext, *, persist: bool) -> Optional[dict]:
     """This cycle's dynamic signal-weight decision block (None in ``off``).
 
@@ -4237,9 +4279,9 @@ class StrategyEvalStep(PipelineStep):
         # formula implementations that could silently diverge.
         # Ranked over the cycle universe only (as main.py's cross-section was): tech_raw
         # also holds the benchmark, which must not shift every symbol's rank.
-        xsec_return_dict, xsec_rank_series = _compute_xsec_momentum(
-            {t: ctx.tech_raw[t] for t in ctx.symbols if t in ctx.tech_raw}
-        )
+        _xsec_frames = {t: ctx.tech_raw[t] for t in ctx.symbols if t in ctx.tech_raw}
+        xsec_return_dict, xsec_rank_series = _compute_xsec_momentum(_xsec_frames)
+        _warn_if_xsec_coverage_collapsed(_xsec_frames, xsec_return_dict)
 
         ctx.dashboard_df['XSec_12_1M'] = ctx.dashboard_df['Symbol'].map(xsec_return_dict)
         ctx.dashboard_df['XSec_Momentum_Rank'] = ctx.dashboard_df['Symbol'].map(xsec_rank_series)
@@ -5197,9 +5239,9 @@ def _cycle_bars_for_advisory(ctx: RunContext, symbols: List[str]) -> Dict[str, p
     They stand in only when (a) the cycle is not synthetic -- a mock-fallback
     cycle's tech_raw is MockDataEngine data, while the advisory path has always
     read the real provider -- and (b) the pipeline's window
-    (``settings.BARS_BACKFILL_DAYS``) equals the advisory window
-    (``advisory_bars_lookback_days()``, never below 450 days): a shorter
-    pipeline window would cut indicators that need the longer one. Empty or
+    (``data.bars_window.serving_lookback_days()``) equals the advisory window
+    (``advisory_bars_lookback_days()``); both floor at 450 days since
+    2026-12-21, so they are equal by construction. Empty or
     non-DataFrame entries are left for the fetch. Never raises.
     """
     try:
@@ -5207,7 +5249,11 @@ def _cycle_bars_for_advisory(ctx: RunContext, symbols: List[str]) -> Dict[str, p
 
         if is_cycle_synthetic(ctx):
             return {}
-        if int(settings.BARS_BACKFILL_DAYS) != advisory_bars_lookback_days():
+        from data.bars_window import serving_lookback_days
+
+        # Equal by construction since 2026-12-21 (both floor at 450); kept as
+        # a guard should either window rule change on its own.
+        if serving_lookback_days() != advisory_bars_lookback_days():
             return {}
         tech_raw = getattr(ctx, "tech_raw", None) or {}
         out: Dict[str, pd.DataFrame] = {}

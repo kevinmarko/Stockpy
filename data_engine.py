@@ -906,8 +906,9 @@ class DataEngine(IDataProvider):
           Stock Splits columns). This intentionally reproduces the pre-store
           behavior and is not normalized.
         * Store path (the default) -- ``HistoricalStore.get_bars_bulk()``: the
-          trailing ``settings.BARS_BACKFILL_DAYS`` CALENDAR days (~361 rows for
-          504) as Open/High/Low/Close/Volume with a tz-naive ``DatetimeIndex``.
+          trailing ``data.bars_window.serving_lookback_days()`` CALENDAR days
+          (``settings.BARS_BACKFILL_DAYS``, never below 450; ~349 rows for 504)
+          as Open/High/Low/Close/Volume with a tz-naive ``DatetimeIndex``.
 
         A catastrophic ``HistoricalStore``/provider construction or import
         failure falls back to ``fetch_technical_raw()`` but then normalizes
@@ -943,7 +944,11 @@ class DataEngine(IDataProvider):
             _store = HistoricalStore()
             _provider = get_provider()
 
-            lookback_days = int(getattr(settings, "BARS_BACKFILL_DAYS", 504))
+            # BARS_BACKFILL_DAYS, never below the 450-day floor that keeps the
+            # 275-bar cross-sectional momentum clear (data/bars_window.py).
+            from data.bars_window import serving_lookback_days
+
+            lookback_days = serving_lookback_days()
             bulk_map = _store.get_bars_bulk(
                 tickers, lookback_days=lookback_days, provider=_provider, sink=sink,
             )
@@ -1223,11 +1228,13 @@ def _fetch_technical_raw_in_store_window(
     """``engine.fetch_technical_raw`` whose frames honour the store path's contract.
 
     Used only by ``fetch_technical_raw_cached``'s catastrophic-failure fallback:
-    tz-naive index and the trailing ``BARS_BACKFILL_DAYS`` CALENDAR days, the
+    tz-naive index and the trailing ``serving_lookback_days()`` CALENDAR days, the
     same cutoff ``HistoricalStore._read_from_db`` applies. Result order follows
     ``tickers``.
     """
-    lookback_days = int(getattr(settings, "BARS_BACKFILL_DAYS", 504))
+    from data.bars_window import serving_lookback_days
+
+    lookback_days = serving_lookback_days()
     adapter = _StoreWindowSink(sink, _store_window_cutoff(lookback_days))
     raw = engine.fetch_technical_raw(tickers, sink=adapter)
     return {sym: adapter.frames[sym] for sym in raw if sym in adapter.frames}

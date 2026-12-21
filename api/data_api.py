@@ -279,7 +279,9 @@ def trigger_symbol_backfill(symbol: str) -> Dict[str, Any]:
 
     try:
         store = HistoricalStore()  # write mode, deliberately not readonly=True
-        df = store.get_bars(sym, lookback_days=settings.BARS_BACKFILL_DAYS, provider=get_provider())
+        from data.bars_window import serving_lookback_days
+
+        df = store.get_bars(sym, lookback_days=serving_lookback_days(), provider=get_provider())
     except Exception as exc:  # noqa: BLE001 -- dead-letter: bad symbol / provider outage / DB hiccup
         logger.warning("data_api: symbol backfill failed for %s: %s", sym, exc)
         df = None

@@ -357,6 +357,12 @@ See `docs/known_issues/daemon_cycle_bottleneck_review_2026_11_24.md` for the mea
     `docs/known_issues/gdelt_persistent_429_cycle_budget_2026_12.md`. Yahoo RSS has the same escalation, probation and single probe
     (`YAHOO_RSS_COOLDOWN_BACKOFF_FACTOR`, `YAHOO_RSS_COOLDOWN_MAX_SECONDS`). See
     `docs/known_issues/sentiment_host_backoff_2026_12.md`.
+- **Served bar window.** Every cycle reads `data/bars_window.py::serving_lookback_days()` calendar days of
+  bars from the store: `BARS_BACKFILL_DAYS`, never below 450 (the 12-1m cross-sectional momentum needs 275
+  closes; a 400-day window held 274 on Monday mornings,
+  `docs/known_issues/xsec_momentum_short_bar_window_2026_12.md`). The pipeline, the advisory path, the
+  PIT HMM replay and the bar-refresh tools all use it. `BARS_BACKFILL_DAYS` alone still sets how many BARS a
+  cold-start or re-backfill downloads.
 - **Sector heat.** `compute_sector_heat_factors` is memoized per (sector, lookback, sigma, ET date) for
   `SECTOR_HEAT_CACHE_TTL_SECONDS`. Only finite values are cached. Reset it with
   `reset_sector_heat_cache()`. Its GDELT calls take a `deadline`: the pipeline passes

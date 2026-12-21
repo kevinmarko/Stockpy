@@ -15,15 +15,16 @@ WHAT IT MIRRORS (and how)
   ``compute_hmm_risk_on_probability`` does.
 * **Same trailing window.** The daemon hands the HMM ``ctx.tech_raw["SPY"]``,
   which ``DataEngine.fetch_technical_raw_cached`` serves from
-  ``HistoricalStore.get_bars_bulk(lookback_days=settings.BARS_BACKFILL_DAYS)``:
-  the trailing ``BARS_BACKFILL_DAYS`` CALENDAR days of SPY bars (the store's
+  ``HistoricalStore.get_bars_bulk(lookback_days=serving_lookback_days())``:
+  the trailing ``BARS_BACKFILL_DAYS`` CALENDAR days of SPY bars, never fewer
+  than 450 (``data/bars_window.py``, since 2026-12-21) (the store's
   ``_bars_lookback_cutoff``: ``date >= now - N days``). The macro history is
   not trimmed, so the SPY window bounds the feature frame. Here, for decision
   date ``t``, the SPY window is ``[t - N days, t]`` and the features are built
   from that window alone (so the 20-day realized-vol warm-up is dropped inside
   each window exactly as it is live). ``N`` defaults to
-  ``settings.BARS_BACKFILL_DAYS`` (the live ``.env`` sets 400 at the time of
-  writing; the field default is 504).
+  ``data.bars_window.serving_lookback_days()`` (``BARS_BACKFILL_DAYS``, field
+  default 504, never below 450).
 * **Refit cadence, cold refits.** One ``HMMRegimeDetector`` is handed
   each date's window in date order; ``fit()``'s own gate refits only when
   ``retrain_freq_days`` calendar days have passed since the last fit, so each
@@ -130,6 +131,13 @@ def cal_column(temperature: float, smoothing_sessions: int, field: str) -> str:
     return f"cal_{cell_key(temperature, smoothing_sessions)}_{field}"
 
 
+def _serving_window_days() -> int:
+    """The calendar-day SPY window production serves (data/bars_window.py)."""
+    from data.bars_window import serving_lookback_days
+
+    return serving_lookback_days()
+
+
 @dataclass(frozen=True)
 class PitHmmConfig:
     """Detector + feature settings for the replay (production's by default)."""
@@ -184,7 +192,9 @@ class PitHmmConfig:
             inflation_feature=bool(getattr(s, "HMM_INFLATION_FEATURE_ENABLED", False)),
             vol_term_spread_feature=bool(s.HMM_VOL_TERM_SPREAD_FEATURE_ENABLED),
             standardize_features=bool(s.HMM_STANDARDIZE_FEATURES_ENABLED),
-            window_calendar_days=int(s.BARS_BACKFILL_DAYS),
+            # The window the daemon actually serves (BARS_BACKFILL_DAYS,
+            # floored at 450 since 2026-12-21: data/bars_window.py).
+            window_calendar_days=_serving_window_days(),
             transition_floor=float(s.HMM_CALIBRATION_TRANSITION_FLOOR),
             ensemble_seeds=tuple(int(x) for x in s.HMM_ENSEMBLE_SEEDS),
             ensemble_window_days=tuple(int(x) for x in s.HMM_ENSEMBLE_WINDOW_DAYS),
