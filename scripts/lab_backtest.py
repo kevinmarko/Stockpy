@@ -1894,6 +1894,36 @@ def wave2_lottery_books(data: Dict[str, Any], control_universe: Dict[str, Any], 
     return books
 
 
+def wave2_table_provenance(strategy_ids: Iterable[str]) -> Dict[str, Any]:
+    """Which random-strategy table a wave-2 guard was measured on: the count, the
+    SHA-256 (first 16 hex) of the sorted ids joined by newlines, and whether that
+    hash equals the registered table's (``lab_lottery.draw_wave2_strategies``)."""
+    import hashlib
+
+    def digest(ids: Iterable[str]) -> str:
+        return hashlib.sha256("\n".join(sorted(str(i) for i in ids)).encode("utf-8")).hexdigest()[:16]
+
+    ids = list(strategy_ids)
+    h = digest(ids)
+    return {"n_strategies": len(ids), "strategy_ids_sha256": h,
+            "table_registered": h == digest(s.id for s in lab_lottery.draw_wave2_strategies())}
+
+
+def wave2_lottery_block(group_alpha: Optional[float], books: Mapping[str, "lab_books.BookResult"],
+                        control: "lab_books.BookResult", start: Optional[pd.Timestamp],
+                        end: Optional[pd.Timestamp] = None) -> Dict[str, Any]:
+    """A wave-2 read's ``guard_inputs.wave2_lottery`` (L11 to L13): the guard
+    (``lab_lottery.wave2_lottery_guard``) over ``books`` (from
+    :func:`wave2_lottery_books`), without the per-strategy alphas, plus the
+    table's provenance (:func:`wave2_table_provenance`), so a frozen read shows
+    the registered R01 to R200 table was used. A failure building the books is
+    raised by the caller, never recorded as a guard."""
+    block = lab_lottery.wave2_lottery_guard(group_alpha, books, control, start, end)
+    block.pop("alphas", None)  # 200 numbers; the guard keeps p90, rank and counts
+    block["table"] = wave2_table_provenance(books.keys())
+    return block
+
+
 def run_l11(data: Dict[str, Any], u: Dict[str, Any], ew_universe: Dict[str, Any], facts: Dict[str, Any],
             sector_of: Dict[str, str], cost_model: Any, *,
             seed: int = lab_stats.DEFAULT_SEED, n_draws: int = lab_stats.DEFAULT_N_DRAWS,
@@ -1975,9 +2005,8 @@ def run_l11(data: Dict[str, Any], u: Dict[str, Any], ew_universe: Dict[str, Any]
     primary = compare(low.returns, ew.returns, t0, seed, n_draws)
     primary["metric"] = "raw_d_t"
     group_alpha = lab_lottery.alpha_vs_equal_weight(low, ew, t0)
-    lottery = lab_lottery.wave2_lottery_guard(
+    lottery = wave2_lottery_block(
         group_alpha, wave2_lottery_books(data, ew_universe, cost_model, strategies=lottery_strategies), ew, t0)
-    lottery.pop("alphas", None)  # 200 numbers; the guard keeps p90, rank and counts
     report.update({
         "primary_read": primary,
         "subperiod_2015": compare(low.returns, ew.returns, sub0, seed, n_draws),

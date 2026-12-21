@@ -288,6 +288,8 @@ def test_l11_read_report_shape_and_wave2_guards(env, capsys, lenient):  # noqa: 
     lot = rep["guard_inputs"]["wave2_lottery"]
     assert lot["status"] == "unavailable" and lot["measurable"] is False and lot["n_strategies"] == 3
     assert "alphas" not in lot
+    assert lot["table"]["n_strategies"] == 3 and lot["table"]["table_registered"] is False
+    assert len(lot["table"]["strategy_ids_sha256"]) == 16
     g = rep["guards"]
     assert g["wave"] == "wave2" and g["m"] == 3 and g["family"] == list(
         ("l11_net_issuance", "l12_residual_momentum", "l13_announcement_return"))
@@ -396,3 +398,43 @@ def test_wave2_lottery_books_are_the_registered_200_by_default(env, monkeypatch)
     books = bt.wave2_lottery_books(data, {"calendar": cal, "universe": {cal[300]: tuple(cols)}}, cost_model=None)
     ids = {s.id for s in lab_lottery.draw_wave2_strategies()}
     assert set(books) == ids and len(ids) == lab_lottery.WAVE2_N_STRATEGIES and sorted(calls) == sorted(ids)
+
+
+def test_wave2_table_provenance_recognises_only_the_registered_table():
+    from scripts import lab_backtest as bt
+
+    ids = [s.id for s in lab_lottery.draw_wave2_strategies()]
+    full = bt.wave2_table_provenance(reversed(ids))      # order never matters
+    assert full["n_strategies"] == 200 and full["table_registered"] is True
+    assert full == bt.wave2_table_provenance(ids)
+    assert bt.wave2_table_provenance(ids[:-1])["table_registered"] is False
+    assert bt.wave2_table_provenance(ids[:-1] + ["R999"])["table_registered"] is False
+    assert bt.wave2_table_provenance(ids[:-1] + ["R999"])["strategy_ids_sha256"] != full["strategy_ids_sha256"]
+
+
+def test_wave2_lottery_block_keeps_provenance_and_drops_alphas(monkeypatch):
+    from scripts import lab_backtest as bt
+
+    ids = [s.id for s in lab_lottery.draw_wave2_strategies()]
+    books = {i: object() for i in ids}
+    fake = {"status": "measured", "measurable": True, "alphas": {i: 0.0 for i in ids}, "lottery_p90": 0.0}
+    monkeypatch.setattr(bt.lab_lottery, "wave2_lottery_guard", lambda *a, **k: dict(fake))
+    block = bt.wave2_lottery_block(0.1, books, object(), pd.Timestamp("2012-01-03"))
+    assert "alphas" not in block and block["table"]["table_registered"] is True
+
+
+def test_a_failed_200_book_build_errors_and_never_freezes(env, capsys, lenient, monkeypatch):  # noqa: F811
+    from scripts import lab_backtest as bt
+    from tests.test_lab_backtest import FakeHarness
+    from tests.test_lab_backtest_coverage_studies import _groups, _sectors
+
+    def boom(*a, **k):
+        raise RuntimeError("lottery build failed")
+
+    monkeypatch.setattr(bt, "wave2_lottery_books", boom)
+    argv = ["--study", "l11", "--end", "2018-06-30", "--db", str(env["db"]), "--exclude-file",
+            str(env["exclude"]), "--output-dir", str(env["out"]), "--freeze", "--json"]
+    code = bt.main(argv, fetch=env["fetch"], harness_cls=FakeHarness, sector_of=_sectors(),
+                   peer_groups_fn=_groups, value_facts_fetch=FakeIssuanceFacts())
+    assert code == 1
+    assert not (env["out"] / "lab_studies" / "l11_net_issuance_backtest.json").exists()
