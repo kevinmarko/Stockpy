@@ -332,3 +332,15 @@ or read. The rule above comes from the published issuance literature
   **disclosed, not dropped**: the read still reports the first usable year from its own coverage table and whether it
   matches (`window_recomputed`, `window_matches_registered`), and acts on neither. No L11 read had been run or frozen
   when this was corrected. Nothing else in the note above changes.
+
+- 2026-12-21, operator decision on the comparison window (before any L11 read existed; nothing above is edited).
+  Asked directly, the operator chose **the first usable year as the primary comparison window** (first usable
+  year of the read's own coverage table, January 1 of it, 2012 on the real coverage pass), over the literal
+  registered 2010 floor of the correction note above. This **supersedes that note's window choice only**; the
+  note's other points stand (the usable-year test stays part of the STOP rule; no market-value cross-check).
+  What the read does: `comparison_start` is the session after the later of the first fill on or after that
+  floor at which `low_issuance` holds names and the control's first fill; `primary_floor`,
+  `primary_window_rule` and `registered_comparison_start` are recorded in the read. **The literal registered
+  start (the 2010 floor) is read beside it, exploratory, in the same frozen read** (`exploratory.from_registered_start`),
+  so neither window can be chosen after the fact, and the thin 2010 and 2011 quarters stay disclosed. The
+  Holm p, the gate and the guards use the primary window. Nothing else changes.

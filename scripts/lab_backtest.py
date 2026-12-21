@@ -2379,8 +2379,17 @@ def run_l11(data: Dict[str, Any], u: Dict[str, Any], ew_universe: Dict[str, Any]
         "control", data["adj_close"].reindex(ecal), lab_price_books.random_schedule(ecal, ew_universe["universe"]),
         cost_model, SLEEVE_CASH, data["raw_close"].reindex(ecal))
     sched = built["schedules"]
-    t0 = lab_issuance.comparison_start(cal, sched["low_issuance"], books["equal_weight"].start, book_params)
+    # Operator decision of 2026-12-21 (the card answered after the correction note): the primary window starts at
+    # the first usable year of this read's own coverage table; the literal registered start (the 2010 floor) is
+    # read beside it, exploratory, in this same frozen read. Without a usable year the STOP rule has stopped above.
+    primary_floor = window.get("start_date") or book_params.study_start
+    t0 = lab_issuance.comparison_start(cal, sched["low_issuance"], books["equal_weight"].start,
+                                       replace(book_params, study_start=primary_floor))
+    t_reg = lab_issuance.comparison_start(cal, sched["low_issuance"], books["equal_weight"].start, book_params)
     report["comparison_start"] = str(t0.date()) if t0 is not None else None
+    report["primary_window_rule"] = "first usable year (operator, 2026-12-21)"
+    report["primary_floor"] = primary_floor
+    report["registered_comparison_start"] = str(t_reg.date()) if t_reg is not None else None
     report["selection_log"] = built["log"]
     if t0 is None:
         report["primary_read"] = {**unavailable, "d_t": {"reason": "unavailable: low_issuance never held a name "
@@ -2401,6 +2410,8 @@ def run_l11(data: Dict[str, Any], u: Dict[str, Any], ew_universe: Dict[str, Any]
         "subperiod_2015": compare(low.returns, ew.returns, sub0, seed, n_draws),
         "exploratory": {
             "gross_d_t": compare(low.gross_returns, ew.gross_returns, t0, seed, n_draws),
+            "from_registered_start": (compare(low.returns, ew.returns, t_reg, seed, n_draws) if t_reg is not None
+                                      else {"d_t": {"reason": "unavailable: no fill held names"}}),
             "opposite_tail_high_issuance_vs_equal_weight": compare(books["high_issuance"].returns, ew.returns, t0,
                                                                    seed, n_draws),
             "low_issuance_vs_control": compare(low.returns, books["control"].returns, t0, seed, n_draws),
