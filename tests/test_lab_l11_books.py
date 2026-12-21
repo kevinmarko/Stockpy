@@ -452,3 +452,77 @@ def test_a_failed_200_book_build_errors_and_never_freezes(env, capsys, lenient, 
                    peer_groups_fn=_groups, value_facts_fetch=FakeIssuanceFacts())
     assert code == 1
     assert not (env["out"] / "lab_studies" / "l11_net_issuance_backtest.json").exists()
+
+
+# --- exploratory design-review block (operator request 2026-12-21; decides nothing) ---
+
+def test_rankable_schedule_is_equal_weight_over_every_ranked_name():
+    facts = {f"A{i}": _facts(i / 100) for i in range(10)}
+    facts["Z0"] = None                                     # unmeasured: never in the rankable book
+    sector_of = {n: "tech" for n in facts}
+    sector_of["A9"] = None                                 # no sector label: not ranked either
+    out = _sched(facts, sector_of)
+    first = min(out["rankable_schedule"])
+    w = out["rankable_schedule"][first]
+    assert sorted(w) == [f"A{i}" for i in range(9)]
+    assert len(set(w.values())) == 1 and sum(w.values()) == pytest.approx(1.0)
+    assert set(out["rankable_schedule"]) == set(out["schedules"]["low_issuance"])   # same fill days
+    assert set(out["schedules"]) == set(li.TAILS)          # the registered tails are unchanged
+
+
+def test_l11_read_carries_the_exploratory_block_and_nothing_reads_it(env, capsys, lenient, tmp_path):  # noqa: F811
+    from tests.test_lab_wave2_exploratory import assert_block_is_inert
+
+    _l11_read(env, "--json", "--no-gate")
+    rep = json.loads(capsys.readouterr().out)
+    blk = rep["exploratory_design_review"]
+    rk = blk["low_issuance_vs_rankable_equal_weight"]
+    assert rk["from_comparison_start"]["d_t"].get("n", 0) > 0 and rk["from_2012_start"] >= "2012-01-01"
+    if rk["from_2012_start"] == rep["comparison_start"]:
+        assert rk["from_2012"] == {"same_as": "from_comparison_start"}   # never a duplicate read
+    else:
+        assert rk["from_2012"]["d_t"]["n"] > 0 and rk["from_2012"]["d_t"]["start"] >= "2012-01-01"
+    # The registered (2010 floor) start is read only when it is a different window; here it is the same one.
+    assert rep["registered_comparison_start"] == rep["comparison_start"]
+    assert rk["from_registered_start"] == {"same_as": "from_comparison_start"}
+    assert "rankable_equal_weight" not in rep["arms"]      # not an arm of the read
+    diag = blk["lottery_null_diagnostics"]
+    assert diag["matched_draws"]["status"] == "unavailable"   # three draws stand in for the 200
+    assert diag["gross_guard"]["status"] == "unavailable"
+    assert_block_is_inert("l11", rep, tmp_path)
+
+
+def test_l11_rankable_block_reads_an_earlier_registered_start_separately():
+    from scripts import lab_backtest as bt
+    from tests.test_lab_wave2_exploratory import _Cost
+
+    cal = pd.bdate_range("2010-01-01", "2013-12-31")
+    rng = np.random.default_rng(5)
+    px = pd.DataFrame({s: 100 * np.exp(np.cumsum(rng.normal(0, 0.01, len(cal)))) for s in "AB"}, index=cal)
+    low = px["A"].pct_change().fillna(0.0)
+    t_reg, t0 = cal[5], pd.Timestamp("2011-01-03")
+    blk = bt.l11_rankable_block(px, px, {cal[1]: {"A": 0.5, "B": 0.5}}, low, _Cost(), t0, t_reg, n_draws=50)
+    assert blk["from_comparison_start"]["d_t"]["start"] == "2011-01-03"
+    assert blk["from_registered_start"]["d_t"]["start"] == str(t_reg.date())
+    assert blk["from_registered_start"]["d_t"]["n"] > blk["from_comparison_start"]["d_t"]["n"]
+    assert blk["from_2012"]["d_t"]["start"] == "2012-01-02" and blk["from_2012_start"] == "2012-01-01"
+    none = bt.l11_rankable_block(px, px, {cal[1]: {"A": 1.0}}, low, _Cost(), t0, None, n_draws=50)
+    assert "no registered-start fill" in none["from_registered_start"]["d_t"]["reason"]
+
+
+def test_l11_exploratory_failures_leave_the_read_identical(env, capsys, lenient, monkeypatch, tmp_path):  # noqa: F811
+    from scripts import lab_backtest as bt
+    from tests import test_lab_wave2_exploratory as wx
+    from tests.test_lab_backtest import FakeHarness
+
+    code = _l11_read(env, "--json", harness_cls=FakeHarness)
+    normal = json.loads(capsys.readouterr().out)
+    monkeypatch.setattr(bt, "wave2_lottery_diagnostics", wx.raiser("diag"))
+    monkeypatch.setattr(bt, "l11_rankable_block", wx.raiser("rankable"))
+    assert _l11_read(env, "--json", harness_cls=FakeHarness) == code
+    broken = json.loads(capsys.readouterr().out)
+    wx.assert_only_the_block_differs(normal, broken)
+    assert set(normal["gate"]) == {"low_issuance", "equal_weight"}
+    assert broken[wx.KEY]["lottery_null_diagnostics"] == wx.unavailable("diag")
+    assert broken[wx.KEY]["low_issuance_vs_rankable_equal_weight"] == wx.unavailable("rankable")
+    wx.assert_block_is_inert("l11", broken, tmp_path)

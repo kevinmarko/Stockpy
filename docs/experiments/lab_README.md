@@ -1271,3 +1271,10 @@ on one bar series, with a re-score tool) once that lands.
 - 2026-12-21 (L11's comparison window; the study file's dated note of the same date has the detail; no other rule
   changes). The operator chose the first usable year, not the 2010 registered floor, as L11's primary window; the
   registered start is read beside it, exploratory, in the same read. Made before any L11 read existed.
+- 2026-12-21, later (wave-2 exploratory additions; nothing above is edited). Each wave-2 read (L11 to L13) gains an
+  `exploratory_design_review` block, exploratory, decides nothing (no registered rule, arm, metric, guard, gate or decision changes; no guard, Holm family, gate, freeze check or decision reads it); added before any wave-2 read existed, at the operator's request after an independent design review: lottery-null diagnostics in all three (the group's alpha rank among
+  the 19 registered draws with a 63-session hold and top 100, and the guard's rule on gross alphas; "unavailable"
+  with a reason when not measurable); for L13 the pair with no split cutoff and the beta/alpha and alpha bootstrap
+  of top_ear on all_reporters_ear; for L11 low_issuance against an equal-weight book of its rankable names (from
+  the primary window (first usable year), from the registered 2010 start and from 2012-01-01, each when it differs). Each exploratory computation is isolated: if one fails, the block says "unavailable" with the error and the registered read is unaffected. Detail: the dated notes of the same day in
+  [l11_net_issuance.md](l11_net_issuance.md) and [l13_announcement_return.md](l13_announcement_return.md).
