@@ -16,6 +16,7 @@ from scripts import lab_guards
 from scripts import lab_scheduler as ls
 from tests.test_lab_backtest import N_NAMES, FakeFetch, FakeHarness, _make_db
 from validation import lab_books
+from validation import lab_lottery
 from validation import lab_residual_momentum as lr
 from validation.lab_residual_momentum import L12Params
 
@@ -431,6 +432,16 @@ def test_name_overlap_and_worst_months():
 # The runner (scripts/lab_backtest.py --study l12)
 # ---------------------------------------------------------------------------
 
+@pytest.fixture(autouse=True)
+def _few_wave2_draws(monkeypatch):
+    """Three registered draws stand in for the 200 (speed): the read's lottery guard is then
+    ``unavailable`` with ``table_registered`` False. ``test_the_read_carries_the_wave2_lottery``
+    checks the default path builds the registered table."""
+    few = lab_lottery.draw_wave2_strategies()[:3]
+    real = bt.wave2_lottery_books
+    monkeypatch.setattr(bt, "wave2_lottery_books", lambda *a, **k: real(*a, **{**k, "strategies": few}))
+
+
 @pytest.fixture()
 def env(tmp_path):
     symbols = [f"S{i:02d}" for i in range(N_NAMES)] + ["SPY", "QQQ"]
@@ -499,6 +510,10 @@ def test_the_read_compares_residual_with_raw_and_gates_those_two_arms(env, capsy
     assert rep["primary_read"].get("metric") != "alpha_vs_control"
     assert "guard_status" not in rep
     assert rep["guard_inputs"]["e_t_vs_equal_weight"]["control_sleeve_id"] == "lab/control/equal_weight"
+    lot = rep["guard_inputs"]["wave2_lottery"]
+    assert lot["metric"] == "alpha_vs_equal_weight" and lot["status"] == "unavailable" and "alphas" not in lot
+    assert lot["table"]["n_strategies"] == 3 and lot["table"]["table_registered"] is False
+    assert lot["e_t_mean_annualized"] is not None      # residual's alpha against equal weight
 
 
 def test_text_read_names_the_arms(env, capsys):
@@ -583,3 +598,37 @@ def test_the_scheduler_still_holds_l9_until_every_m8_group_has_read(tmp_path):
     assert lab_guards.frozen_path(out, "l12_residual_momentum").exists()
     assert not lab_guards.frozen_path(out, "l9_random_lottery").exists()
 
+
+
+def test_the_read_carries_the_wave2_lottery_on_the_equal_weight_books_universe(env, capsys, monkeypatch):
+    # The default path asks for the registered table (no injected strategies) on the read's own
+    # universe and bars, and measures against the equal-weight book (lab_README.md 2026-12-17 item 3).
+    seen = {}
+
+    def spy(data, control_universe, cost_model, *, strategies=None):
+        seen.update(strategies=strategies, universe=control_universe)
+        return {s.id: None for s in lab_lottery.draw_wave2_strategies()}
+
+    def fake_block(alpha, books, control, start, end=None):
+        seen.update(n=len(books), control=control.name, start=start)
+        return {"status": "unavailable", "table": bt.wave2_table_provenance(books)}
+
+    monkeypatch.setattr(bt, "wave2_lottery_books", spy)
+    monkeypatch.setattr(bt, "wave2_lottery_block", fake_block)
+    bt.main(_argv(env, "--json", "--no-gate"), fetch=env["fetch"])
+    rep = json.loads(capsys.readouterr().out)
+    assert seen["universe"]["universe"] and seen["universe"]["calendar"] is not None
+    assert seen["strategies"] is None and seen["n"] == 200 and seen["control"] == "equal_weight"
+    assert seen["start"] == pd.Timestamp(rep["comparison_start"])
+    assert rep["guard_inputs"]["wave2_lottery"]["table"]["table_registered"] is True
+
+
+def test_a_failed_lottery_build_errors_and_never_freezes(env, capsys, monkeypatch):
+    def boom(*a, **k):
+        raise RuntimeError("lottery build failed")
+
+    monkeypatch.setattr(bt, "wave2_lottery_books", boom)
+    argv = ["--study", "l12", "--start", "2015-01-01", "--end", "2020-12-31", "--db", str(env["db"]),
+            "--exclude-file", str(env["exclude"]), "--output-dir", str(env["out"]), "--no-gate", "--freeze"]
+    assert bt.main(argv, fetch=env["fetch"]) == 1
+    assert not (env["out"] / "lab_studies" / "l12_residual_momentum_backtest.json").exists()
