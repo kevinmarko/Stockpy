@@ -1045,15 +1045,27 @@ class TestAdvisoryHelpers:
         with mock.patch("pipeline.advisory_inputs.advisory_bars_lookback_days", lambda: 450):
             monkeypatch.setattr(settings_mod.settings, "BARS_BACKFILL_DAYS", 450)
             assert ps._cycle_bars_for_advisory(ctx, ["A", "B", "C", "Z"]) == {"A": good}
-            # a shorter pipeline window must not stand in for the advisory window
+            # Since 2026-12-21 a short setting is floored to the same 450-day
+            # window (data/bars_window.py), so the cycle's bars stand in.
             monkeypatch.setattr(settings_mod.settings, "BARS_BACKFILL_DAYS", 200)
-            assert ps._cycle_bars_for_advisory(ctx, ["A"]) == {}
+            assert ps._cycle_bars_for_advisory(ctx, ["A"]) == {"A": good}
             monkeypatch.setattr(settings_mod.settings, "BARS_BACKFILL_DAYS", 450)
             mark_cycle_synthetic(ctx, REASON_MOCK_ENGINE)
             assert ps._cycle_bars_for_advisory(ctx, ["A"]) == {}
+        # A pipeline window that differs from the advisory window must not
+        # stand in for it (the guard stays should the two rules diverge).
+        ctx2 = _ctx(tech_raw={"A": good})
+        with mock.patch("pipeline.advisory_inputs.advisory_bars_lookback_days", lambda: 600):
+            monkeypatch.setattr(settings_mod.settings, "BARS_BACKFILL_DAYS", 450)
+            assert ps._cycle_bars_for_advisory(ctx2, ["A"]) == {}
 
     def test_cycle_bars_failure_falls_back_to_full_fetch(self, monkeypatch):
-        monkeypatch.setattr(settings_mod.settings, "BARS_BACKFILL_DAYS", "not-a-number")
+        # An unreadable setting now serves the 450-day floor rather than
+        # raising, so the failure is simulated in the window rule itself.
+        def _boom():
+            raise RuntimeError("window rule unavailable")
+
+        monkeypatch.setattr("data.bars_window.serving_lookback_days", _boom)
         assert ps._cycle_bars_for_advisory(_ctx(tech_raw={"A": _closes(3)}), ["A"]) == {}
 
 

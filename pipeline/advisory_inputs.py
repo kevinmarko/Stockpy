@@ -959,7 +959,7 @@ BENCHMARK_SYMBOL = "SPY"
 #: 450 calendar days (~310 trading days) clears that with headroom (it also
 #: maps yfinance to its "2y" period, avoiding a "1y" pull that tops out near
 #: 252 rows).
-_MIN_BARS_LOOKBACK_DAYS = 450
+_MIN_BARS_LOOKBACK_DAYS = 450  # == data.bars_window.MIN_SERVING_LOOKBACK_DAYS (pinned by a test)
 
 
 def advisory_bars_lookback_days() -> int:
@@ -972,12 +972,14 @@ def advisory_bars_lookback_days() -> int:
     unmeasured, so timeseries_momentum scored 0 on every live-queue symbol --
     scoring-parity reason G), and "RS vs SPY", Sortino and max drawdown are
     measured over the whole window. Never below ``_MIN_BARS_LOOKBACK_DAYS``.
+
+    Since 2026-12-21 the pipeline applies the same floor
+    (``data.bars_window.serving_lookback_days``), so both paths serve one
+    window whatever ``BARS_BACKFILL_DAYS`` says.
     """
-    try:
-        configured = int(settings.BARS_BACKFILL_DAYS)
-    except (TypeError, ValueError, AttributeError):
-        configured = 0
-    return max(_MIN_BARS_LOOKBACK_DAYS, configured)
+    from data.bars_window import serving_lookback_days
+
+    return serving_lookback_days()
 
 
 def _fetch_bars_one(sym: str, market: MarketDataProvider, store: Any, lookback_days: int) -> Optional[pd.DataFrame]:
