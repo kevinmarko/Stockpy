@@ -17,3 +17,11 @@ seed was fixed on 2026-12-17, before any wave-2 data existed. The guard needs al
 
 **Unchanged:** every L1 to L10 rule, table and frozen read; L9's 20-strategy table. The new `status` keys on guard
 blocks are additive.
+
+## Review follow-up (2026-12-21)
+
+- `wave2_lottery_guard` now also requires the books' ids to be exactly the registered
+  `draw_wave2_strategies()` table (R01 to R200); otherwise the guard is `unavailable` with a reason, never
+  pass or fail. Test: `test_wave2_guard_requires_exactly_the_registered_strategy_ids`.
+- Known follow-ups, deliberately left: `guard_report` for a wave-2 group with `current=None`; nothing yet
+  produces `primary_read.alpha` (the wave-2 runner and group books are not built here).

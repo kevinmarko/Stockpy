@@ -564,6 +564,11 @@ def wave2_lottery_guard(group_alpha_annualized: Optional[float], books: Mapping[
         "end": str(pd.Timestamp(end).date()) if end is not None else None, "reason": None,
     }
     why = []
+    registered = {s.id for s in draw_wave2_strategies()}
+    if set(books) != registered:
+        missing, extra = registered - set(books), set(books) - registered
+        why.append(f"the registered table's books (ids must be exactly R01 to R{WAVE2_N_STRATEGIES}: "
+                   f"{len(missing)} missing, {len(extra)} unregistered)")
     if not _finite(group_alpha_annualized):
         why.append("the group's alpha against equal weight")
     if len(good) < int(min_strategies):

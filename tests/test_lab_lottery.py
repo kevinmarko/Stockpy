@@ -459,7 +459,7 @@ def test_wave2_guard_is_unavailable_never_a_fail_when_it_cannot_be_measured():
               ll.wave2_lottery_guard(0.5, {}, ctrl, idx[0])):               # no draw yet
         assert g["status"] == "unavailable" and g["measurable"] is False and g["passes"] is False
         assert g["reason"].startswith("unavailable:") and g["lottery_p90"] is None and g["percentile_rank"] is None
-    assert "only 199 of 199" in ll.wave2_lottery_guard(0.5, short, ctrl, idx[0])["reason"]
+    assert "199 of 199" in ll.wave2_lottery_guard(0.5, short, ctrl, idx[0])["reason"]
     # A window too short for any alpha leaves every draw unmeasurable.
     assert ll.wave2_lottery_guard(0.5, books, ctrl, idx[-10])["status"] == "unavailable"
 
@@ -471,3 +471,17 @@ def test_wave2_guard_does_not_fill_an_unmeasurable_draw():
     g = ll.wave2_lottery_guard(0.5, broken, ctrl, idx[0])
     assert g["status"] == "unavailable" and g["n_measured"] == 199 and g["n_strategies"] == 200
     assert ll.wave2_lottery_guard(0.5, broken, ctrl, idx[0], min_strategies=199)["status"] == "measured"
+
+
+def test_wave2_guard_requires_exactly_the_registered_strategy_ids():
+    books, ctrl, idx = _wave2_books()
+    registered = [s.id for s in ll.draw_wave2_strategies()]
+    assert sorted(books) == sorted(registered) and ll.wave2_lottery_guard(0.5, books, ctrl, idx[0])["status"] == "measured"
+    wrong = {f"X{i:03d}": b for i, b in enumerate(books.values())}  # any 200 books are not the table
+    g = ll.wave2_lottery_guard(0.5, wrong, ctrl, idx[0])
+    assert g["status"] == "unavailable" and g["measurable"] is False and g["passes"] is False
+    assert "registered table" in g["reason"] and "200 unregistered" in g["reason"]
+    swapped = dict(books)
+    swapped["R999"] = swapped.pop("R05")
+    g = ll.wave2_lottery_guard(0.5, swapped, ctrl, idx[0])
+    assert g["status"] == "unavailable" and "1 missing, 1 unregistered" in g["reason"]
