@@ -54,3 +54,18 @@ before the scheduled time, once per day then the next day again, a forced succes
 force never gated, the time rule off or unparseable, calendar unavailable, an unreadable state file,
 the logged reason). The existing tier tests hold the gate open, with a per-test state file, so they
 are clock-independent. Every test file touching the module, the flag or settings: 2,723 passed.
+
+## Follow-up: the cycle never logs in (2026-12-21)
+
+The limits above still let one unattended prompt through per trading day, after the scheduled login
+time. The operator asked for the cycle never to log in at all. `AsyncDataFetchStep` now calls
+`fetch_account_snapshot(allow_live_fetch=False)`: the cycle uses the best cached snapshot (stale or
+not, with its true age) and never starts a login, whatever `ROBINHOOD_AUTO_REFRESH_ENABLED` says.
+That was the only daemon-cycle caller on the default; every other in-cycle reader already opted
+out or takes the step's snapshot. The daemon logs in only through the scheduled login and Settings
+→ Brokers → Refresh (`force=True`). The live Mac also has the setting turned off in the runtime
+flags store since 16:22 ET the same day.
+
+Tests: `tests/test_production_steps_universe.py::TestDataStepNeverLogsIn`. One drives the real
+`fetch_account_snapshot` with the setting on, a 67 h old cache and a time the limits would allow,
+and asserts no login starts. Both fail with the old call.

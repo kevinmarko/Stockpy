@@ -257,10 +257,10 @@ class TestSafetyOverrides:
         assert settings_module.settings.SIZING_CAP_AUDIT_ENABLED is True
 
     def test_account_snapshot_fetch_never_starts_a_live_login(self, install, capsys):
-        # AsyncDataFetchStep calls main_orchestrator.fetch_account_snapshot() with defaults; with
-        # ROBINHOOD_AUTO_REFRESH_ENABLED on and a stale cache that is a device-approval login.
+        # AsyncDataFetchStep already passes allow_live_fetch=False; the verify wrapper is a second
+        # guard, so a bare call (or one asking for a live fetch) must stay cache-only too.
         async def cycle(mod, rec):
-            mod.fetch_account_snapshot()  # exactly how the step calls it
+            mod.fetch_account_snapshot()  # a bare call
             mod.fetch_account_snapshot(max_age_hours=20.0, allow_live_fetch=True)  # even if asked to
             await good_cycle(mod, rec)
 

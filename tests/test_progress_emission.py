@@ -268,7 +268,7 @@ class TestMainOrchestratorProgressFatalPath:
         monkeypatch.setattr(_de, "live_data_configured", lambda: False)
         monkeypatch.setattr(_settings, "OUTPUT_DIR", tmp_path)
 
-        monkeypatch.setattr(mo, "fetch_account_snapshot", lambda: None)
+        monkeypatch.setattr(mo, "fetch_account_snapshot", lambda **_kw: None)
 
         async def _boom(*_a, **_k):
             raise RuntimeError("simulated network collapse")

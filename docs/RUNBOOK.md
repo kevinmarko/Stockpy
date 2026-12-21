@@ -2422,9 +2422,16 @@ harmless otherwise).
   disabled and the daemon logs a warning.
 - **Turn off:** `ROBINHOOD_SCHEDULED_LOGIN_ENABLED=false`.
 
+**The pipeline cycle never logs in (since 2026-12-21, later the same day).** The daemon's data
+step reads the account snapshot from the cache only (`allow_live_fetch=False`), whatever
+`ROBINHOOD_AUTO_REFRESH_ENABLED` says. A stale snapshot is used with its true age. Fresh holdings
+come from the scheduled login and Settings → Brokers → Refresh. The limits below now apply only to
+the remaining non-forced callers outside the cycle (for example `python -m engine.llm_commentary`
+or `GET /data/account`).
+
 **Unattended logins with `ROBINHOOD_AUTO_REFRESH_ENABLED` on (limits since 2026-12-21).** With
-auto-refresh on, a cycle that finds the account snapshot older than 20 h may start a login itself.
-That only happens:
+auto-refresh on, a non-forced caller that finds the account snapshot older than 20 h may start a
+login itself. That only happens:
 - on an NYSE trading day;
 - not before the scheduled login time while the scheduled login is on;
 - at most once per US/Eastern day if nobody approves it.
