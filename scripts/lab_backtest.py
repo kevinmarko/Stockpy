@@ -400,11 +400,17 @@ FETCHED_INPUTS: Dict[str, Tuple[str, ...]] = {"l7": ("events",), "l8": ("facts",
 # L11's read (2026-12-21): a failed EDGAR fetch refuses the freeze, as L7 and L8.
 FETCHED_INPUTS["l11"] = ("facts",)
 FETCHED_INPUTS["l13"] = ("events",)  # L13 reads L7's /earnings rows (l13_announcement_return.md)
-#: Wave 2's studies (L11 to L13, lab_guards.WAVE2_GROUP_FILES). Their ``--freeze`` takes the
-#: same argument guard as FETCHED_INPUTS (L12 included) and the pre-freeze check
-#: ``_refuse_freeze_wave2`` (freeze safety, 2026-12-21: a failure mode that would otherwise
-#: freeze a write-once read is refused instead, and the scheduler retries it).
+#: Wave 2's studies (L11 to L13, lab_guards.WAVE2_GROUP_FILES).
 WAVE2_STUDIES: Tuple[str, ...] = tuple(s for s in STUDIES if lab_guards.family_of(STUDY_FILES[s]) == "wave2")
+
+
+def takes_prefreeze_check(study: str) -> bool:
+    """Whether ``study`` is in wave 2 or wave 3 (``lab_guards.OWN_LOTTERY_FAMILIES``). Its
+    ``--freeze`` takes the same argument guard as FETCHED_INPUTS (L12 included) and the
+    pre-freeze check ``_refuse_freeze_wave2`` (freeze safety, 2026-12-21: a failure mode that
+    would otherwise freeze a write-once read is refused instead, and the scheduler retries
+    it). Looked up when called, so registering a study in STUDY_FILES is all it needs."""
+    return lab_guards.carries_own_lottery(STUDY_FILES.get(study))
 
 
 # ---------------------------------------------------------------------------
@@ -3768,14 +3774,67 @@ def _refuse_freeze(study: str, fetch_block: Mapping[str, Mapping[str, Any]], as_
     return True
 
 
-#: The gate metrics a wave-2 arm's gate block must carry as finite numbers to freeze
+#: The gate metrics a wave-2 or wave-3 arm's gate block must carry as finite numbers to freeze
 #: (``gate_book`` copies them from the harness summary; ``lab_gate_verdict`` reads them).
 WAVE2_GATE_METRICS: Tuple[str, ...] = ("dsr", "sharpe", "max_drawdown")
 
 
+#: Studies ranked within sectors: their read must carry ``report["sector_map"]``
+#: (:func:`sector_map_record`) with at least one symbol, or its freeze is refused.
+SECTOR_MAP_STUDIES: Tuple[str, ...] = ("l11", "l14")
+
+
+def wave3_stop_problems(study: str, report: Mapping[str, Any]) -> List[str]:
+    """Why a wave-3 read's STOP rule or registered window forbids freezing it.
+
+    **The convention every wave-3 read (L14 to L16) follows.** ``report["stop"]`` holds
+    the study file's registered window and STOP rule, applied again from the read's own
+    coverage before any book is simulated::
+
+        report["stop"] = {
+            "triggered": False,            # a real bool: the study file's STOP rule
+            "reasons": [],                 # list of str; why it triggered (no return in them)
+            "window_start": "2008-01-01",  # ISO date of the registered window's first day,
+        }                                  # or None when it cannot be measured
+
+    Other keys (usable years, thresholds, the coverage table) are free. L15 and L16 take
+    ``window_start`` from their coverage rule, L14 from its fixed start. The freeze is
+    refused when the block is missing, ``triggered`` is not a bool or is true,
+    ``window_start`` is not a date (unmeasurable window), or ``comparison_start`` is not a
+    date on or after it (the read did not apply its window). Fails closed. L11 keeps its own
+    ``stop_rule`` block, and L13 only records ``window_recomputed``; neither is read here."""
+    who = str(study).upper()
+    stop = report.get("stop")
+    if not isinstance(stop, Mapping) or not isinstance(stop.get("triggered"), (bool, np.bool_)):
+        return [f"{who}'s read has no STOP verdict (report['stop']['triggered'])"]
+    why = "; ".join(map(str, stop.get("reasons") or [])) or "no reason recorded"
+    out: List[str] = []
+    if stop["triggered"]:
+        out.append(f"{who}'s STOP rule triggered at read time ({why})")
+    start = _iso_date(stop.get("window_start"))
+    if start is None:
+        out.append(f"{who}'s registered window is not measurable at read time ({why})")
+    else:
+        comparison = _iso_date(report.get("comparison_start"))
+        if comparison is None and not stop["triggered"]:
+            out.append(f"{who}'s read has no comparison start date")
+        elif comparison is not None and comparison < start:
+            out.append(f"{who}'s comparison starts {comparison}, before its registered window ({start})")
+    return out
+
+
+def _iso_date(v: Any) -> Optional[date]:
+    """``v`` as a date when it is an ISO ``YYYY-MM-DD`` string, else None."""
+    try:
+        return date.fromisoformat(v) if isinstance(v, str) else None
+    except ValueError:
+        return None
+
+
 def wave2_freeze_problems(study: str, report: Mapping[str, Any],
                           released_short: Optional[int] = None) -> List[str]:
-    """Why a wave-2 read (L11 to L13) must not be frozen yet; empty when it may.
+    """Why a wave-2 or wave-3 read (L11 to L16) must not be frozen yet; empty when it may.
+    (The name is wave 2's; wave 3 takes the same checks plus :func:`wave3_stop_problems`.)
 
     Freeze safety (2026-12-21, design review of wave 2): each failure mode below
     would otherwise freeze a write-once read that can never be repaired, though it
@@ -3837,6 +3896,9 @@ def wave2_freeze_problems(study: str, report: Mapping[str, Any],
             why_stop = "; ".join(map(str, stop.get("reasons") or []))
             reasons.append(f"L11's STOP rule triggered at read time ({why_stop}); the 2026-12-21 coverage "
                            "pass did not stop, so the inputs changed")
+    if lab_guards.family_of(STUDY_FILES.get(study)) == "wave3":
+        reasons.extend(wave3_stop_problems(study, report))
+    if study in SECTOR_MAP_STUDIES:
         sm = report.get("sector_map")
         if not isinstance(sm, Mapping) or not sm.get("n_symbols"):
             reasons.append("the sector map is empty or unread (data/sneqr_quality_facts.py::load_ticker_sectors "
@@ -3856,15 +3918,16 @@ def _refuse_freeze_wave2(study: str, report: Mapping[str, Any], as_json: bool,
     """``FREEZE_REFUSED_EXIT`` (nothing written, the reasons on stderr and, with
     ``--json``, a ``freeze_refused`` record instead of the read) when
     :func:`wave2_freeze_problems` finds any reason; ``None`` (freeze) otherwise.
-    Only for :data:`WAVE2_STUDIES`."""
-    if study not in WAVE2_STUDIES:
+    Only for the studies of :func:`takes_prefreeze_check` (waves 2 and 3)."""
+    if not takes_prefreeze_check(study):
         return None
     reasons = wave2_freeze_problems(study, report, released_short)
     if not reasons:
         return None
     if as_json:
+        wave = lab_guards.family_label(lab_guards.family_of(STUDY_FILES[study]) or "wave2", "-")
         print(json.dumps(_jsonable({"study": STUDY_FILES[study], "freeze_refused": True,
-                                    "reason": "a wave-2 pre-freeze check failed", "reasons": reasons}),
+                                    "reason": f"a {wave} pre-freeze check failed", "reasons": reasons}),
                          indent=2, sort_keys=True))
     print(f"--freeze refused for {STUDY_FILES[study]}: " + "; ".join(reasons)
           + ". Nothing written; retried on the next run.", file=sys.stderr)
@@ -3989,7 +4052,7 @@ def build_parser() -> argparse.ArgumentParser:
                    help="L8 --freeze only: accept a bring_to_operator PIT verdict (the operator's release); "
                         "never overrides abort, unmeasurable or a missing check")
     p.add_argument("--released-short-rebalances", type=int, default=None, metavar="N",
-                   help="wave-2 --freeze only: the operator released this study's short coverage "
+                   help="wave-2 and wave-3 --freeze only: the operator released this study's short coverage "
                         "(lab_scheduler --release-short), which recorded N short rebalances; a read-time "
                         "universe short by at most N is then not a refusal reason")
     p.add_argument("--freeze", action="store_true", help="save the read; refuses if one was saved already")
@@ -4097,10 +4160,10 @@ def main(argv: Optional[Sequence[str]] = None, *, fetch: Optional[BarsFetcher] =
     if args.freeze and args.n_draws != lab_stats.DEFAULT_N_DRAWS:
         print("a frozen read must use the registered 10,000 draws", file=sys.stderr)
         return 1
-    if args.freeze and (args.study in FETCHED_INPUTS or args.study in WAVE2_STUDIES):
+    if args.freeze and (args.study in FETCHED_INPUTS or takes_prefreeze_check(args.study)):
         # Review lr011: a frozen read is never re-run, so one with no gate or on a
-        # non-registered data window could never be repaired. Wave 2 (L12 included,
-        # which fetches nothing) takes the same guard (freeze safety, 2026-12-21).
+        # non-registered data window could never be repaired. Waves 2 and 3 (L12
+        # included, which fetches nothing) take the same guard (freeze safety, 2026-12-21).
         if args.no_gate:
             print("a frozen read must be gated: --freeze with --no-gate is refused", file=sys.stderr)
             return 1
@@ -4351,7 +4414,7 @@ def main(argv: Optional[Sequence[str]] = None, *, fetch: Optional[BarsFetcher] =
         except Exception as exc:  # noqa: BLE001 -- a guard problem never hides the read
             report["guards"] = {"error": str(exc)}
     if args.freeze and not report.get("coverage_only"):
-        # Freeze safety (2026-12-21): a wave-2 read is checked before it is printed or frozen;
+        # Freeze safety (2026-12-21): a wave-2 or wave-3 read is checked before it is printed or frozen;
         # a refusal prints only the reasons, never the read.
         refused = _refuse_freeze_wave2(args.study, report, args.json, args.released_short_rebalances)
         if refused is not None:

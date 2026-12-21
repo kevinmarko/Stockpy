@@ -25,7 +25,7 @@ mismatched input never passes.
 
 Usage::
 
-    python -m scripts.lab_guards [--output-dir DIR] [--json] [--family wave1|wave2]
+    python -m scripts.lab_guards [--output-dir DIR] [--json] [--family wave1|wave2|wave3]
 """
 from __future__ import annotations
 
@@ -54,23 +54,45 @@ EQUAL_WEIGHT_LABEL = "equal_weight"
 #: Wave 2's own Holm family (m = 3), fixed before any wave-2 read. A family's size
 #: is never reduced to let a group pass, and L1 to L8 stay m = 8.
 WAVE2_GROUP_FILES: Tuple[str, ...] = ("l11_net_issuance", "l12_residual_momentum", "l13_announcement_return")
-#: The two families, by label. ``guard_report`` picks one from the read it is given.
-FAMILIES: Dict[str, Tuple[str, ...]] = {"wave1": GUARD_GROUP_FILES, "wave2": WAVE2_GROUP_FILES}
+#: Wave 3's own Holm family (m = 3), registered 2026-12-21 before any wave-3 read
+#: (lab_README.md, note "wave 3 registered"). Same rules as wave 2.
+WAVE3_GROUP_FILES: Tuple[str, ...] = ("l14_residual_reversal", "l15_earnings_cycle", "l16_dividend_month")
+#: The families, by label. ``guard_report`` picks one from the read it is given.
+FAMILIES: Dict[str, Tuple[str, ...]] = {"wave1": GUARD_GROUP_FILES, "wave2": WAVE2_GROUP_FILES,
+                                        "wave3": WAVE3_GROUP_FILES}
+#: The families whose reads carry their own 200-draw lottery (always under
+#: ``guard_inputs.wave2_lottery``: wave 3 uses wave 2's registered table, so it keeps
+#: the key), take the pre-freeze check (``lab_backtest.wave2_freeze_problems``), never
+#: use L9's window, and get provisional/final Holm labels and a family-final line. The
+#: one place that says so: the scheduler and the runner read it through
+#: :func:`carries_own_lottery`.
+OWN_LOTTERY_FAMILIES: Tuple[str, ...] = ("wave2", "wave3")
 #: A read's ``primary_read.metric`` when its primary metric is alpha against the control.
 ALPHA_METRIC = "alpha_vs_control"
 #: The corrected false-adoption bounds reported beside every read (note of 2026-12-08, later):
 #: Holm keeps each family's chance of any false adoption at or below alpha; the union bound
-#: covers both families.
-BOUNDS_LINE = ("false-adoption bound: within a family <= 5% (Holm, alpha 0.05); across the two families "
-               "(L1 to L8 and L11 to L13) <= 10% (union bound)")
+#: covers all three families. A read frozen before wave 3 existed keeps its own 10% line (two
+#: families): it is stored in the read and never rewritten.
+BOUNDS_LINE = ("false-adoption bound: within a family <= 5% (Holm, alpha 0.05); across the three families "
+               "(L1 to L8, L11 to L13 and L14 to L16) <= 15% (union bound)")
 
 
 def family_of(name: Optional[str]) -> Optional[str]:
-    """``"wave1"`` or ``"wave2"`` for a study file name in a Holm family, else ``None``."""
+    """``"wave1"``, ``"wave2"`` or ``"wave3"`` for a study file name in a Holm family, else ``None``."""
     for fam, names in FAMILIES.items():
         if name in names:
             return fam
     return None
+
+
+def carries_own_lottery(name: Optional[str]) -> bool:
+    """Whether a study file's family is in :data:`OWN_LOTTERY_FAMILIES`."""
+    return family_of(name) in OWN_LOTTERY_FAMILIES
+
+
+def family_label(family: str, sep: str = " ") -> str:
+    """``"wave2"`` -> ``"wave 2"`` (or ``"wave-2"`` with ``sep="-"``), for messages."""
+    return f"{family[:4]}{sep}{family[4:]}"
 # --- end wave 2
 
 
@@ -232,7 +254,7 @@ def l4_random_rules_guard(report: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def wave2_lottery_guard(report: Dict[str, Any]) -> Dict[str, Any]:
-    """Guard B for a wave-2 group from its read's ``guard_inputs.wave2_lottery``
+    """Guard B for a wave-2 or wave-3 group from its read's ``guard_inputs.wave2_lottery``
     (``validation/lab_lottery.py::wave2_lottery_guard``: the group's alpha against
     equal weight against the 90th percentile of 200 seeded random strategies' alpha).
     A read with no such block has no draw yet: the guard is **unavailable**, never
@@ -265,7 +287,7 @@ def guard_report(output_dir: Path,
     yet (``scripts/lab_backtest.py`` passes the read it is printing), so Holm
     is shown as it would stand if that read were frozen. A frozen file for the
     same group is ignored in that case: the current read replaces it.
-    ``family`` (``"wave1"`` or ``"wave2"``) picks the family when there is no
+    ``family`` (a key of :data:`FAMILIES`) picks the family when there is no
     ``current`` read; the default stays wave 1.
 
     ``holm_final`` is True only when every group of the family has a read (this
@@ -275,7 +297,7 @@ def guard_report(output_dir: Path,
     freeze, while a pass stands (a group ranked ahead of it later must itself pass).
     """
     if current is not None and family_of(current[0]) is None:
-        raise ValueError(f"{current[0]} is not in a Holm family (L1 to L8, or L11 to L13)")
+        raise ValueError(f"{current[0]} is not in a Holm family (L1 to L8, L11 to L13, or L14 to L16)")
     if family is not None and family not in FAMILIES:
         raise ValueError(f"family must be one of {', '.join(FAMILIES)}")
     if current is not None and family is not None and family != family_of(current[0]):
@@ -289,9 +311,10 @@ def guard_report(output_dir: Path,
             reports[name], notes[name] = current[1], None
         else:
             reports[name], notes[name] = read_frozen(output_dir, name)
-    if family == "wave1":
+    own_lottery = family in OWN_LOTTERY_FAMILIES
+    if not own_lottery:
         lottery, lottery_error = read_frozen(output_dir, LOTTERY_FILE)
-    else:  # wave 2 has its own 200-draw table, carried in each read; L9's is not used
+    else:  # waves 2 and 3 carry the 200-draw table's result in each read; L9's is not used
         lottery, lottery_error = None, None
 
     pvalues: Dict[str, Optional[float]] = {}
@@ -319,7 +342,7 @@ def guard_report(output_dir: Path,
         if rep is None:
             b = lab_stats.beats_lottery(None, None)
             b["reason"] = "unavailable: no read"
-        elif family == "wave2":
+        elif own_lottery:
             b = wave2_lottery_guard(rep)
         elif name == L4_FILE:
             b = l4_random_rules_guard(rep)
@@ -365,7 +388,7 @@ def guard_report(output_dir: Path,
         "holm_final": holm_final,
         "holm_label": holm_label,
         "lottery_read": (("frozen" if lottery is not None else (lottery_error or "not frozen"))
-                         if family == "wave1" else "200 seeded random strategies, carried in each read"),
+                         if not own_lottery else "200 seeded random strategies, carried in each read"),
         "groups": groups,
         "note": ("Exploratory input to each group's decision, not an adoption: a group also needs its "
                  "own rule and its 12-month paper edge read (lab_README.md, 2026-11-25)."),
@@ -388,8 +411,9 @@ def guard_lines(guards: Dict[str, Any], only: Optional[str] = None) -> List[str]
         metric = "alpha" if b.get("metric") == "alpha_vs_equal_weight" else "e_t"
         rank = b.get("percentile_rank")
         rank_txt = f", rank {rank * 100:.0f}th percentile of {b.get('n_measured')} draws" if rank is not None else ""
-        # Wave 2's verdicts say whether they can still change (freeze safety, 2026-12-21).
-        prov = (f", {g.get('holm_label')}" if guards.get("wave") == "wave2" and g.get("holm_label") else "")
+        # Wave 2's and 3's verdicts say whether they can still change (freeze safety, 2026-12-21).
+        prov = (f", {g.get('holm_label')}" if guards.get("wave") in OWN_LOTTERY_FAMILIES and g.get("holm_label")
+                else "")
         holm_txt = (f"Holm rank {h['rank']}, {p} vs {h['threshold']:.5f}: "
                     f"{'PASS' if h['passes'] else 'fail'} [measured{prov}]" if h["read"]
                     else f"Holm rank {h['rank']}, {p} [unavailable{prov}]")
@@ -425,7 +449,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p.add_argument("--output-dir", type=Path, default=None)
     p.add_argument("--json", action="store_true")
     p.add_argument("--family", choices=sorted(FAMILIES), default="wave1",
-                   help="the Holm family to report: wave1 (L1 to L8, the default) or wave2 (L11 to L13)")
+                   help="the Holm family to report: wave1 (L1 to L8, the default), wave2 (L11 to L13) "
+                        "or wave3 (L14 to L16)")
     args = p.parse_args(argv)
     guards = guard_report(args.output_dir or default_output_dir(), family=args.family)
     if args.json:

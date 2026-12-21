@@ -288,7 +288,7 @@ def test_every_guard_line_says_measured_or_unavailable_and_carries_the_bounds(tm
     assert "l11_net_issuance: Holm rank 1" in text and "PASS [measured]" in text
     assert "alpha 6.00% vs 90th pct 3.00%, rank 97th percentile of 200 draws: PASS [measured]" in text
     assert "l12_residual_momentum: Holm rank" in text and "[unavailable]" in text and "no draw yet" not in text.split("l11_net_issuance")[0]
-    assert "within a family <= 5% (Holm, alpha 0.05); across the two families (L1 to L8 and L11 to L13) <= 10% (union bound)" in text
+    assert "within a family <= 5% (Holm, alpha 0.05); across the three families (L1 to L8, L11 to L13 and L14 to L16) <= 15% (union bound)" in text
     assert "1 - 0.95" not in text and "14.3" not in text and "43.1" not in text  # the corrected bounds only
     # An unavailable lottery is not printed as a failure.
     un = lg.guard_report(tmp_path, current=("l11_net_issuance", _w2_read("l11_net_issuance", 0.01)))

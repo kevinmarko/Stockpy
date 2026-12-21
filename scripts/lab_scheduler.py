@@ -151,9 +151,12 @@ STORE_FILES: Dict[str, Tuple[Tuple[str, str], ...]] = {"l13": (("--events-store"
 # --- end L13
 
 
-def is_wave2(study: str) -> bool:
-    """Whether ``study`` is in wave 2's Holm family (L11 to L13)."""
-    return lab_guards.family_of(bt.STUDY_FILES.get(study)) == "wave2"
+def carries_own_lottery(study: str) -> bool:
+    """Whether ``study`` is in a family whose reads carry their own 200-draw lottery
+    (``lab_guards.OWN_LOTTERY_FAMILIES``: waves 2 and 3). Such a study needs no L9 window
+    or start, takes ``--release-short`` into its pre-freeze check, and has its own
+    family's report beside each guards-log line."""
+    return lab_guards.carries_own_lottery(bt.STUDY_FILES.get(study))
 
 LOG_FILE = "lab_guards_log.jsonl"
 CANDIDATES_FILE = "lab_candidates.txt"
@@ -478,13 +481,13 @@ class Scheduler:
         return str(start), None
 
     def freeze_read(self, study: str, end: date, guard_start: Optional[str]) -> bool:
-        # A wave-2 read carries its own 200-draw guard; L9's start only places its
+        # A wave-2 or wave-3 read carries its own 200-draw guard; L9's start only places its
         # (log-only) e_t_vs_equal_weight block, so it is passed when known.
         extra = ("--freeze",) + (("--guard-window-start", guard_start) if guard_start else ())
         argv = self.argv(study, end, *extra)
         if self.pit_release_path(study).exists():
             argv.append("--accept-pit-coverage")
-        if is_wave2(study) and study in self.releases():
+        if carries_own_lottery(study) and study in self.releases():
             # The operator's --release-short (the coverage hold's release) carries into the
             # read's pre-freeze check, capped at the frozen coverage's own short count.
             # No readable coverage record -> nothing passed (the read refuses a short universe).
@@ -583,7 +586,7 @@ class Scheduler:
         fetch = rep.get("fetch") if isinstance(rep.get("fetch"), dict) else {}
         counts = {k: {"requested": v.get("requested"), "failed": v.get("failed")}
                   for k, v in fetch.items() if isinstance(v, dict) and "failed" in v}
-        # A wave-2 pre-freeze check (lab_backtest._refuse_freeze_wave2, 2026-12-21) gives its reasons.
+        # A wave-2 or wave-3 pre-freeze check (lab_backtest._refuse_freeze_wave2, 2026-12-21) gives its reasons.
         reasons = [str(r) for r in (rep.get("reasons") or [])] if isinstance(rep.get("reasons"), list) else []
         line: Dict[str, Any] = {"at": self.now_utc.isoformat(), "trigger": f"{file_name(study)} freeze refused",
                                 "fetch": counts}
@@ -594,7 +597,8 @@ class Scheduler:
             with open(self.studies_dir / LOG_FILE, "a", encoding="utf-8") as fh:
                 fh.write(json.dumps(line, sort_keys=True) + "\n")
         if reasons:
-            self.emit(Event(study, "error", "freeze refused: a wave-2 pre-freeze check failed ("
+            wave = lab_guards.family_label(lab_guards.family_of(file_name(study)) or "wave2", "-")
+            self.emit(Event(study, "error", f"freeze refused: a {wave} pre-freeze check failed ("
                                             + "; ".join(reasons) + "); nothing frozen, retried next pass"))
             return
         detail = "; ".join(f"{k} {v['failed']} of {v['requested']} failed" for k, v in counts.items()) or "unknown"
@@ -640,14 +644,15 @@ class Scheduler:
         return True
 
     def log_guards(self, trigger: str, current: Optional[Tuple[str, Dict[str, Any]]] = None) -> Dict[str, Any]:
-        """``current`` = ``(study file, frozen read)`` selects a wave-2 family's report."""
-        # The line's "guards" stays the m = 8 report (what the log's readers expect); a wave-2 group's
-        # own report (Holm m = 3, 200-draw lottery) rides beside it as "wave2_guards" and is returned.
+        """``current`` = ``(study file, frozen read)`` selects that study's own family's report."""
+        # The line's "guards" stays the m = 8 report (what the log's readers expect); a wave-2 or wave-3
+        # group's own report (Holm m = 3, 200-draw lottery) rides beside it as "<family>_guards"
+        # ("wave2_guards", "wave3_guards") and is returned.
         guards = lab_guards.guard_report(self.output_dir)
         line = {"at": self.now_utc.isoformat(), "trigger": trigger, "guards": guards}
         if current is not None:
             guards = lab_guards.guard_report(self.output_dir, current=current)
-            line["wave2_guards"] = guards
+            line[f"{guards['wave']}_guards"] = guards
         if not self.dry_run:
             self.studies_dir.mkdir(parents=True, exist_ok=True)
             with open(self.studies_dir / LOG_FILE, "a", encoding="utf-8") as fh:
@@ -665,7 +670,7 @@ class Scheduler:
             # in/out rules (lab_guards.l4_random_rules_guard) and never reads L9's window, so an
             # L9 window failure must not hold L4's guard line and draft note. Only the L9 window
             # build is skipped; the read's own readability check and the dry-run stop stay.
-            # A wave-2 group (L11) likewise: its guard B is the 200-draw lottery its read carries.
+            # A wave-2 or wave-3 group (L11) likewise: its guard B is the 200-draw lottery its read carries.
             if self.dry_run:
                 return
             rep0, err0 = lab_guards.read_frozen(self.output_dir, file_name(study))
@@ -678,9 +683,8 @@ class Scheduler:
         # line carries the guards once L9's window for the group exists (L4 has
         # none, but keeps the same trigger label: log consumers read it by name).
         rep, _ = lab_guards.read_frozen(self.output_dir, file_name(study))
-        # A wave-2 group (L12) is in its own Holm family (m = 3): its report is built with its own read.
-        current = ((file_name(study), rep) if rep and lab_guards.family_of(file_name(study)) == "wave2"
-                   else None)
+        # A wave-2 or wave-3 group is in its own Holm family (m = 3): its report is built with its own read.
+        current = (file_name(study), rep) if rep and carries_own_lottery(study) else None
         guards = self.log_guards(f"{file_name(study)} lottery window" if self.has_trigger(frozen_trigger)
                                  else frozen_trigger, current)
         g = (guards.get("groups") or {}).get(file_name(study)) or {}
@@ -689,28 +693,30 @@ class Scheduler:
             self.emit(Event(study, "guards", guard_summary(g) + "; draft dated note written",
                             str(self.note_path(study))))
 
-    def maybe_wave2_final(self) -> None:
-        """Freeze safety (2026-12-21): each wave-2 group's note was written when its read froze,
-        with any unfrozen sibling counted as p = 1 (a provisional Holm verdict). Once all three
-        wave-2 reads are frozen, one family-final guards line (``"wave2 Holm family final"``,
-        the m = 3 report) and one push are written, once."""
-        trigger = "wave2 Holm family final"
-        names = lab_guards.WAVE2_GROUP_FILES
+    def maybe_family_final(self, family: str) -> None:
+        """Freeze safety (2026-12-21): each wave-2 or wave-3 group's note was written when its read
+        froze, with any unfrozen sibling counted as p = 1 (a provisional Holm verdict). Once all three
+        of ``family``'s reads are frozen, one family-final guards line (``"<family> Holm family
+        final"``, the m = 3 report) and one push are written, once. The trigger is the log's
+        idempotence key: never reword it."""
+        trigger = f"{family} Holm family final"
+        names = lab_guards.FAMILIES[family]
         if self.dry_run or self.has_trigger(trigger):
             return
         if not all(lab_guards.frozen_path(self.output_dir, n).exists() for n in names):
             return
-        guards = lab_guards.guard_report(self.output_dir, family="wave2")
+        guards = lab_guards.guard_report(self.output_dir, family=family)
         if not guards.get("holm_final"):
             return  # a read is unreadable: nothing final to say yet
         # "guards" stays the m = 8 report on every line (what the log's readers expect).
         line = {"at": self.now_utc.isoformat(), "trigger": trigger,
-                "guards": lab_guards.guard_report(self.output_dir), "wave2_guards": guards}
+                "guards": lab_guards.guard_report(self.output_dir), f"{family}_guards": guards}
         self.studies_dir.mkdir(parents=True, exist_ok=True)
         with open(self.studies_dir / LOG_FILE, "a", encoding="utf-8") as fh:
             fh.write(json.dumps(bt._jsonable(line), sort_keys=True) + "\n")
         summary = "; ".join(f"{n}: {guard_summary((guards.get('groups') or {}).get(n) or {})}" for n in names)
-        self.emit(Event("wave2", "guards", "wave 2's Holm family is final (all three reads frozen): " + summary))
+        self.emit(Event(family, "guards", f"{lab_guards.family_label(family)}'s Holm family is final (all three "
+                                          "reads frozen): " + summary))
 
     def maybe_freeze_lottery(self) -> None:
         """L9's benchmark read, once every group that can read has frozen."""
@@ -762,7 +768,7 @@ class Scheduler:
                     self.emit(Event(study, "waiting", "freeze held by the point-in-time coverage flag; "
                                     f"with the operator (--release-pit-coverage {study})", push=False))
                     continue
-                if guard_start is None and not is_wave2(study):
+                if guard_start is None and not carries_own_lottery(study):
                     # A read frozen without guard B's window could never pass it.
                     self.emit(Event(study, "waiting", guard_why or "L9's common start unknown", push=False))
                     continue
@@ -776,11 +782,12 @@ class Scheduler:
         except Exception as exc:  # noqa: BLE001
             logger.error("l9 failed: %s", exc, exc_info=True)
             self.emit(Event(LOTTERY, "error", f"{type(exc).__name__}: {exc}"))
-        try:
-            self.maybe_wave2_final()
-        except Exception as exc:  # noqa: BLE001 -- never stops the pass
-            logger.error("wave 2 family-final guards failed: %s", exc, exc_info=True)
-            self.emit(Event("wave2", "error", f"{type(exc).__name__}: {exc}"))
+        for family in lab_guards.OWN_LOTTERY_FAMILIES:
+            try:
+                self.maybe_family_final(family)
+            except Exception as exc:  # noqa: BLE001 -- never stops the pass or the other family
+                logger.error("%s family-final guards failed: %s", lab_guards.family_label(family), exc, exc_info=True)
+                self.emit(Event(family, "error", f"{type(exc).__name__}: {exc}"))
         self.run_sleeve_stage()
         return self.events
 
@@ -830,10 +837,10 @@ def guard_summary(g: Dict[str, Any]) -> str:
         return "unavailable (no guard entry for this read; not a fail)"
     h = g.get("holm") or {}
     lot = g.get("lottery") or {}
-    # Wave 2 (freeze safety, 2026-12-21): until all three reads are frozen an unfrozen sibling counts as
+    # Waves 2 and 3 (freeze safety, 2026-12-21): until all three reads are frozen an unfrozen sibling counts as
     # p = 1, so the verdict is labelled provisional (a pass stands; a fail can still turn into a pass).
     prov = (f" [{g.get('holm_label') or 'provisional'}]"
-            if g.get("wave") == "wave2" and g.get("holm_final") is not True else "")
+            if g.get("wave") in lab_guards.OWN_LOTTERY_FAMILIES and g.get("holm_final") is not True else "")
     return (f"Holm {'pass' if h.get('passes') else 'fail'}{prov}, lottery "
             f"{'pass' if lot.get('passes') else ('unavailable' if not lot.get('measurable') else 'fail')}"
             " (exploratory input, not an adoption)")

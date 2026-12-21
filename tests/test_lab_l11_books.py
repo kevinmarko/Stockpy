@@ -350,7 +350,7 @@ def test_scheduler_drives_l11_on_the_from2005_bars_with_its_own_facts_cache(tmp_
 
     assert "l11" in ls.GROUP_ORDER and ls.BARS_FAMILY["l11"] == "from2005"  # L13 follows it (2026-12-21)
     assert ls.EXTRA_CACHES["l11"] == ("--facts-cache", "l11_facts")
-    assert ls.is_wave2("l11") and not ls.is_wave2("l8")
+    assert ls.carries_own_lottery("l11") and not ls.carries_own_lottery("l8")
     ex = tmp_path / "exclude.txt"
     ex.write_text("XLE\n", encoding="utf-8")
     s = ls.Scheduler(output_dir=tmp_path, cache_dir=tmp_path / "c", exclude_file=ex,
