@@ -1153,3 +1153,13 @@ on one bar series, with a re-score tool) once that lands.
   pre-event estimate snapshots, the fail-closed fetch (no target, `--freeze` exit 3) and every frozen read
   are unchanged; no FMP call is added. Detail and the disclosed limit: `l7_earnings_drift.md`, note of the
   same date.
+
+- 2026-12-20 (lab sleeve cycle speed; no rule, arm, gate, statistic or read date above is changed;
+  operator chose both parts). Two changes to how the trading rules above are carried out, for speed:
+  (1) a fill day can now be marked done in the cycle that fills it: when every order filled and the
+  lab ledger's own quantities leave nothing to send (`done_reason: "settled_in_cycle"`), instead of
+  only at the next cycle; nothing is traded differently. (2) The live price that sizes a plan (rule 2)
+  may be the cycle's own FMP quote for the name fetched up to 8 minutes earlier
+  (`CYCLE_QUOTE_REUSE_SECONDS`), under the same validity and age rules, instead of a new request; each
+  plan lists those names (`quotes_reused`). Fills are unchanged: every order still fetches its own
+  quote. Detail: `docs/known_issues/lab_sleeve_fill_day_duration_2026_12.md`, note of the same date.

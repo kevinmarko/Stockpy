@@ -274,6 +274,35 @@ def _cash_limited_remainder(orders: Sequence[Tuple[str, str, float]], results: S
     return short <= CASH_LIMITED_TOL_FRAC * nav
 
 
+async def _settled_after_fills(store: Any, sid: str, plan: Mapping[str, Any],
+                               results: Sequence[Mapping[str, Any]], prices: Mapping[str, float],
+                               free_cash: float) -> bool:
+    """True when every order this cycle sent for ``sid`` filled AND the lab
+    ledger's own open quantities for it (``open_positions_by_strategy``: a
+    table read, no quote fetch) leave :func:`remaining_orders` nothing to send.
+
+    Anything else is False and the next cycle checks as before: no order, an
+    order not filled (deferred, skipped, rejected, errored, partial), or a
+    ledger read that fails (logged at DEBUG; never raises)."""
+    if not results or any(str(r.get("status", "")).lower() != "filled" for r in results):
+        return False
+    reader = getattr(store, "open_positions_by_strategy", None)
+    if reader is None:
+        return False
+    try:
+        rows = (await asyncio.to_thread(reader, [sid]) or {}).get(sid, [])
+        held_after: Dict[str, float] = {}
+        for r in rows:
+            sym = str(r["symbol"]).upper()
+            held_after[sym] = held_after.get(sym, 0.0) + float(r["qty"])
+    except Exception as exc:  # noqa: BLE001 -- unknown holdings: leave it to the next cycle
+        logger.debug("lab sleeves %s: post-fill position read failed (%s); the next cycle checks", sid, exc)
+        return False
+    left = remaining_orders(plan.get("target_qty") or {}, held_after, prices,
+                            free_cash=free_cash, band_frac=REBALANCE_BAND_FRAC)
+    return not left
+
+
 def remaining_orders(target_qty: Mapping[str, float], held: Mapping[str, float],
                      prices: Mapping[str, float], *, free_cash: Optional[float] = None,
                      band_frac: float = REBALANCE_BAND_FRAC) -> List[Tuple[str, str, float]]:
@@ -397,9 +426,12 @@ def summary_line(report: LabSleeveReport) -> str:
         v = t.get(key)
         return f"{v:.1f} s" if isinstance(v, (int, float)) and math.isfinite(v) else "n/a"
 
+    n_reused = t.get("quotes_reused")
+    reused_note = f", {n_reused} reused" if n_reused else ""
     return (f"lab sleeves: {len(report.sleeves)} sleeves, {with_work} with work, {submitted} orders submitted "
             f"({detail}){unsent}, {report.deferred} deferred; mark {_s('mark_s')} ({t.get('positions_marked', 'n/a')} positions), "
-            f"ledger reads {_s('ledger_reads_s')}, quotes {_s('quotes_s')} ({t.get('quotes_fetched', 'n/a')} of {t.get('quotes_needed', 'n/a')}), "
+            f"ledger reads {_s('ledger_reads_s')}, quotes {_s('quotes_s')} ({t.get('quotes_fetched', 'n/a')} of {t.get('quotes_needed', 'n/a')}"
+            f"{reused_note}), "
             f"orders {_s('orders_s')}; step {_s('step_s')} (session {report.session_date}"
             f"{', preview' if report.preview else ''})")
 
@@ -618,7 +650,13 @@ async def run_lab_sleeves(
             need |= set(plan.get("target_qty") or tgt["weights"])
             need |= set(pos_by.get(sid, {}))
         quotes: Dict[str, float] = {}
+        # Planning quotes only size the frozen plan (every order fetches its own fill quote),
+        # so the cycle's own recent /quote answer -- the live mark above fetched most of these
+        # names a minute ago -- is reused when the broker offers it (get_planning_quote),
+        # instead of asking FMP again through the 0.25 s throttle. Each reused name is listed.
+        planning_fn = getattr(broker, "get_planning_quote", None)
         quote_fn = getattr(broker, "get_live_quote_price", None)
+        reused: set = set()
         # The same deadline the order loop uses (same clock, same t0, same value), now also
         # bounding the serial quote prelude: an FMP cooldown there must not use the whole step
         # timeout with nothing ordered or recorded.
@@ -627,14 +665,20 @@ async def run_lab_sleeves(
         prelude_cut = False
         t_quotes = clock()
         for sym in sorted(need):
-            if quote_fn is None:
+            if quote_fn is None and planning_fn is None:
                 break
             if not preview and clock() - t0 > deadline_s:
                 prelude_cut = True
                 break
             try:
-                px = await quote_fn(sym)
+                was_reused = False
+                if planning_fn is not None:
+                    px, was_reused = await planning_fn(sym)
+                else:
+                    px = await quote_fn(sym)
                 px = float(px) if px is not None else float("nan")
+                if was_reused and math.isfinite(px) and px > 0:
+                    reused.add(sym)
             except Exception as exc:  # noqa: BLE001 -- no quote -> not planned / not sent
                 logger.debug("lab sleeves: quote for %s failed (%s)", sym, exc)
                 continue
@@ -642,7 +686,7 @@ async def run_lab_sleeves(
                 quotes[sym] = px
 
         report.timings.update({"quotes_s": clock() - t_quotes, "quotes_fetched": len(quotes),
-                               "quotes_needed": len(need)})
+                               "quotes_needed": len(need), "quotes_reused": len(reused)})
         t_orders = clock()
         from execution.broker_base import OrderIntent, OrderPriority, OrderSide, OrderType
         from execution.kill_switch import KillSwitchActiveError
@@ -716,6 +760,9 @@ async def run_lab_sleeves(
                     "nav": equity, "invested": float(sum(tgt["weights"].values())),
                     "prices": {s: quotes[s] for s in sorted(set(target_qty) | set(held)) if s in quotes},
                     "target_qty": target_qty, "unfillable": unfillable,
+                    # Names whose plan price is the cycle's own earlier /quote answer
+                    # (at most CYCLE_QUOTE_REUSE_SECONDS old) rather than a new request.
+                    "quotes_reused": sorted(s for s in (set(target_qty) | set(held)) if s in reused),
                     "rule": ("target = weight x NAV / quote at plan time; entries/exits always traded; kept names "
                              "traded only when off target by >=5% of target (in-band trims added only to fund entries)"),
                 }
@@ -853,6 +900,17 @@ async def run_lab_sleeves(
                     status["done"] = True
                     status["done_at"] = now.isoformat()
                     status["done_reason"] = "cash_limited_remainder"
+                elif not halted and _may_persist() and await _settled_after_fills(
+                        store, sid, plan, results, {**plan.get("prices", {}), **quotes}, free):
+                    # Every order filled and the ledger's own quantities (re-read, no mark)
+                    # leave nothing to send: the same check the next cycle would make, made
+                    # now, so the next cycle does not mark and re-quote the book just to
+                    # find nothing to do (2026-12-20 cycle profile: ~225-230 s at 11:16).
+                    status["done"] = True
+                    status["done_at"] = now.isoformat()
+                    status["done_reason"] = "settled_in_cycle"
+                    status["remaining"] = 0
+                    row["settled_in_cycle"] = True
                 if _may_persist():
                     lab_files.replace_atomic(status_path(output_dir, sid, fill), lab_files.to_json(status) + "\n")
             row["plan"] = {k: plan.get(k) for k in ("fill_day", "signal_day", "nav", "invested", "unfillable")}

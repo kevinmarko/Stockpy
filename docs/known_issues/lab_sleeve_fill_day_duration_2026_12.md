@@ -118,3 +118,48 @@ figures go into `LabSleeveReport.timings` and so into `lab_sleeves_status.json`.
 `summary`/`timings` tests at the end). Batch review 26 (same day) added `ledger reads X s` after
 the mark (the lab-DB closed-trade and income reads, no longer counted in `mark_s`, br007) and `, M not sent (...)` after
 the submitted count when a kill-switch refusal or a pre-broker exception stopped an order (br006).
+
+## 2026-12-20: the check-only pass and the double quote fetch
+
+**Status: fixed in code (plan `.claude/lab_sleeve_cycle_speed_implementation_plan.md`). Paper only.**
+
+**What the summary line showed** (cycle profile of the live log, warm weekday cycles):
+
+| Cycle | Orders | mark | quotes | step |
+|---|---|---|---|---|
+| 12-17 10:16 | 160 | 120.4 s | 139.8 s (487 of 489) | 393.9 s |
+| 12-17 11:16 | **0** | 99.4 s | 131.0 s (487 of 487) | 230.5 s |
+| 12-18 10:16 | 52 | 93.2 s | 126.8 s (489 of 491) | 237.8 s |
+| 12-18 11:16 | **0** | 93.9 s | 131.1 s (488 of 488) | 225.3 s |
+
+**Cause 1: a check-only cycle.** A fill day's `status.json` got `done` only when a cycle computed no orders.
+The cycle that placed the orders could not close the day, so the next cycle marked the whole lab book and
+re-quoted every name just to find nothing to send: about 225-230 s every weekday at 11:16.
+
+**Cause 2: the same quotes fetched twice.** The live mark (`PaperAccountStore._resolve_position_prices` ->
+`CompositeProvider` -> `FMPProvider`) fetches a `/quote` for every held name and keeps each usable answer in
+`FMPProvider._quote_memo`. A minute later the planning prelude asked FMP again for most of the same names,
+one at a time through the shared 0.25 s throttle (487 x 0.25 s ~ 122 s, measured 127-140 s). `/batch-quote`
+is not in the plan, so concurrency or batching could not help; only not asking twice could.
+
+**Fix.**
+1. `run_lab_sleeves` settles a fill day in the cycle that fills it: when every order of a sleeve filled
+   (`_settled_after_fills`), it re-reads the sleeve's quantities from the lab ledger
+   (`open_positions_by_strategy`, a table read, no quote and no mark) and runs `remaining_orders` on them
+   with the cycle's prices. Nothing left means `done`, with `done_reason: "settled_in_cycle"`. Any order not
+   filled, a failed read, a halt, or preview leaves it to the next cycle exactly as before.
+2. The prelude calls `FMPPaperBroker.get_planning_quote`: inside a pipeline cycle it first takes the cycle's
+   own `/quote` answer for the name (`CompositeProvider.peek_recent_fmp_quote` ->
+   `FMPProvider.peek_quote_payload`: at most `CYCLE_QUOTE_REUSE_SECONDS` (480 s) old, no request, only when
+   FMP serves quotes), through the same rules as a fresh quote (finite positive price, vendor timestamp
+   within `PAPER_FILL_MAX_QUOTE_AGE_SECONDS`); otherwise it fetches as before. Each plan lists the names
+   whose size came from a reused quote (`quotes_reused`), and the summary line adds `, N reused`.
+   **Fills are unchanged**: every order still fetches its own quote (`submit_order` never reads the memo).
+
+**Disclosed trade-off (operator, 2026-12-20).** A plan's share counts can now be sized on a quote up to
+8 minutes old instead of seconds old. The frozen plan records which.
+
+**Expected effect (an estimate until a fill day is profiled):** the 11:16 pass logs "none with work"
+(about 225-230 s saved, from the measured passes above); the 10:16 prelude saves up to about 130 s,
+depending on how many target names the mark already priced (`quotes_reused` will show it).
+Tests: `tests/test_lab_sleeve_cycle_speed.py`.
