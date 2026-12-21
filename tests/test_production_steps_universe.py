@@ -468,3 +468,63 @@ class TestStaleDiscoveryAlertFromTheCycle:
         )
         assert "DISC" in ctx.symbols  # stale candidates still merged
         assert sent == [("discovery_candidates_stale", "WARNING", "STALE MSG")] * expected
+
+
+class TestDataStepNeverLogsIn:
+    """2026-12-21: the cycle's account snapshot is cache-only. With
+    ROBINHOOD_AUTO_REFRESH_ENABLED on and a weekend-stale cache, the step used to
+    start a device-approval login (a phone prompt plus a 180 s blocked cycle).
+    Fresh holdings come only from force=True callers (the scheduled login,
+    Settings -> Brokers -> Refresh)."""
+
+    def test_step_asks_for_cache_only(self, tmp_path, monkeypatch):
+        ctx = _make_ctx()
+        ctx.watchlist_file = _set_universe_inputs(
+            watchlist_file_tickers=["WLST"], tmp_path=tmp_path, monkeypatch=monkeypatch,
+        )
+        fetch = mock.MagicMock(return_value=_snapshot(("HELD",)))
+        with mock.patch("main_orchestrator.fetch_account_snapshot", fetch), \
+             mock.patch("main_orchestrator.fetch_all_data_async", _ok_fetch), \
+             mock.patch("main_orchestrator.GlobalKillSwitch", lambda *a, **k: _inactive_kill_switch()), \
+             mock.patch("main_orchestrator._mark_data_refreshed", lambda: None):
+            asyncio.run(AsyncDataFetchStep().run(ctx))
+        fetch.assert_called_once_with(allow_live_fetch=False)
+        assert set(ctx.context_extras["robinhood_positions"]) == {"HELD"}
+
+    def test_stale_cache_with_auto_refresh_on_starts_no_login(self, tmp_path, monkeypatch):
+        import data.robinhood_portfolio as rp
+
+        # Everything that would let an unattended login through: the setting on,
+        # a 67 h old cache, and a trading-day time after the scheduled login.
+        monkeypatch.setattr("settings.settings.ROBINHOOD_AUTO_REFRESH_ENABLED", True)
+        monkeypatch.setattr("settings.settings.ROBINHOOD_SCHEDULED_LOGIN_ENABLED", True)
+        monkeypatch.setattr("settings.settings.ROBINHOOD_SCHEDULED_LOGIN_TIME_ET", "08:40")
+        monkeypatch.setattr(rp, "_now_utc", lambda: datetime(2026, 12, 21, 15, 14, tzinfo=timezone.utc))
+        monkeypatch.setattr(rp, "_auto_refresh_state_path", lambda: tmp_path / "rh_auto_refresh_state.json")
+        store = mock.MagicMock()
+        store.latest_account_snapshot.return_value = None
+        monkeypatch.setattr("data.historical_store.HistoricalStore", lambda **kw: store)
+        monkeypatch.setattr(rp, "_CACHE_PATH", tmp_path / "account_snapshot.json")
+        import dataclasses
+
+        stale = dataclasses.replace(
+            _snapshot(("HELD",)), fetched_at=datetime(2026, 12, 18, 20, 0, tzinfo=timezone.utc),
+        )
+        rp._write_cache(stale)
+        assert rp._auto_refresh_login_allowed(rp._now_utc())[0] is True  # the gate alone would allow it
+        logins = []
+        monkeypatch.setattr(rp, "_fetch_live_snapshot", lambda: logins.append(1))
+
+        ctx = _make_ctx()
+        ctx.watchlist_file = _set_universe_inputs(
+            watchlist_file_tickers=["WLST"], tmp_path=tmp_path, monkeypatch=monkeypatch,
+        )
+        with mock.patch("main_orchestrator.fetch_all_data_async", _ok_fetch), \
+             mock.patch("main_orchestrator.GlobalKillSwitch", lambda *a, **k: _inactive_kill_switch()), \
+             mock.patch("main_orchestrator._mark_data_refreshed", lambda: None):
+            asyncio.run(AsyncDataFetchStep().run(ctx))
+
+        assert logins == []
+        assert ctx.snapshot is not None and ctx.snapshot.is_stale()
+        assert set(ctx.context_extras["robinhood_positions"]) == {"HELD"}
+        assert "HELD" in ctx.symbols

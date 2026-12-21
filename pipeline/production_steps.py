@@ -1096,13 +1096,20 @@ class AsyncDataFetchStep(PipelineStep):
         settings.warn_if_fred_key_leaked(telemetry)
 
         # Robinhood account snapshot first: its held symbols are one of the
-        # universe's inputs. Same call as before step 5.1 (20 h cache, then
-        # the existing ROBINHOOD_AUTO_REFRESH_ENABLED-gated live tier); it
-        # only moved up from below the data-engine setup. No new login path.
+        # universe's inputs. Cache only (allow_live_fetch=False): a cycle
+        # never starts a Robinhood login, whatever ROBINHOOD_AUTO_REFRESH_ENABLED
+        # says. A device-approval login needs a human tap; started from an
+        # unattended cycle it only sends a phone prompt and blocks the cycle
+        # for RH_LOGIN_DEADLINE_SECONDS (docs/known_issues/
+        # robinhood_auto_refresh_prompts_2026_12.md). The best cached snapshot
+        # is used, with its true age (stale or not); fresh holdings come from
+        # the scheduled login and Settings -> Brokers -> Refresh (force=True).
         rh_positions = {}
         snapshot = None
         try:
-            snapshot = await asyncio.to_thread(main_orchestrator.fetch_account_snapshot)
+            snapshot = await asyncio.to_thread(
+                main_orchestrator.fetch_account_snapshot, allow_live_fetch=False
+            )
             rh_positions = main_orchestrator.account_snapshot_to_robinhood_positions(snapshot)
         except Exception as rh_exc:
             snapshot = None

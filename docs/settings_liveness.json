@@ -12,10 +12,10 @@
     "This is a STATIC analysis of read SITES. It cannot see reflection, importlib-driven dispatch, or a value copied into another long-lived object by code that never names the settings field."
   ],
   "counts": {
-    "live_safe": 434,
+    "live_safe": 435,
     "no_op": 2,
     "restart_required": 90,
-    "total": 526
+    "total": 527
   },
   "dynamic_sites": [
     {
@@ -245,7 +245,7 @@
     {
       "expr": "getattr(settings, name, None)",
       "file": "pipeline/production_steps.py",
-      "line": 3406,
+      "line": 3413,
       "resolved_by_factory": null,
       "rules": []
     },
@@ -266,7 +266,7 @@
     {
       "expr": "getattr(settings, key)",
       "file": "scripts/scoring_parity_diff.py",
-      "line": 453,
+      "line": 464,
       "resolved_by_factory": null,
       "rules": []
     },
@@ -285,7 +285,7 @@
       "rules": []
     }
   ],
-  "files_scanned": 525,
+  "files_scanned": 529,
   "generator": "scripts/settings_liveness.py",
   "live_safe": [
     "ADVISORY_LIVE_QUOTE_CANDIDATES_ONLY",
@@ -712,6 +712,7 @@
     "VALIDATION_DSR_SINGLE_TRIAL_CORRECTION_ENABLED",
     "VALIDATION_HARNESS_OOS_GATE_ENABLED",
     "VOL_TARGET",
+    "WATCH_ALERT_DIGEST_THRESHOLD",
     "WATCH_ALERT_OUTBOX_MAX_AGE_HOURS",
     "WATCH_RULES_FILE",
     "WEEKLY_DIGEST_ENABLED",
@@ -729,15 +730,15 @@
   ],
   "poisoned_dynamic_sites": [],
   "read_forms": {
-    "attr": 1084,
+    "attr": 1081,
     "factory_param": 4,
-    "getattr_const": 524,
+    "getattr_const": 522,
     "os_environ": 2
   },
   "read_forms_distinct_fields": {
-    "attr": 298,
+    "attr": 299,
     "factory_param": 4,
-    "getattr_const": 282,
+    "getattr_const": 283,
     "os_environ": 2
   },
   "regenerate": "python3 scripts/settings_liveness.py --write",
@@ -1793,7 +1794,7 @@
         "rules": [
           "dynamic_name_literal_unattributable"
         ],
-        "site": "pipeline/production_steps.py:3475",
+        "site": "pipeline/production_steps.py:3482",
         "via": []
       }
     ],
@@ -1813,7 +1814,7 @@
         "rules": [
           "dynamic_name_literal_unattributable"
         ],
-        "site": "pipeline/production_steps.py:3474",
+        "site": "pipeline/production_steps.py:3481",
         "via": []
       }
     ],
@@ -2298,7 +2299,7 @@
         "rules": [
           "init_body"
         ],
-        "site": "watch_engine.py:1098",
+        "site": "watch_engine.py:1199",
         "via": []
       }
     ],
@@ -2696,7 +2697,7 @@
         "rules": [
           "module_level"
         ],
-        "site": "investyo_mcp_server.py:7047",
+        "site": "investyo_mcp_server.py:7052",
         "via": []
       }
     ],
@@ -2716,7 +2717,7 @@
         "rules": [
           "module_level"
         ],
-        "site": "investyo_mcp_server.py:6992",
+        "site": "investyo_mcp_server.py:6997",
         "via": []
       }
     ],
@@ -2756,7 +2757,7 @@
         "rules": [
           "module_level"
         ],
-        "site": "investyo_mcp_server.py:7000",
+        "site": "investyo_mcp_server.py:7005",
         "via": []
       }
     ],

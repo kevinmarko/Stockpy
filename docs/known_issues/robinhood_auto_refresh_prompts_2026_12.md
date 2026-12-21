@@ -66,3 +66,18 @@ are clock-independent. Every test file touching the module, the flag or settings
   path's login was running and no prompt of ours went out, so it is no longer recorded as a failed attempt.
 - **The served snapshot's age is logged (br003).** When no login runs, the cached snapshot served now logs its
   age: a WARNING past 24 h, INFO otherwise. Before, the held path said nothing about how old the holdings were.
+
+## Follow-up: the cycle never logs in (2026-12-21)
+
+The limits above, batch review 32's included, still let one unattended prompt through on a trading
+day when the scheduled login had not already gone unanswered. The operator asked for the cycle never to log in at all. `AsyncDataFetchStep` now calls
+`fetch_account_snapshot(allow_live_fetch=False)`: the cycle uses the best cached snapshot (stale or
+not, with its true age) and never starts a login, whatever `ROBINHOOD_AUTO_REFRESH_ENABLED` says.
+That was the only daemon-cycle caller on the default; every other in-cycle reader already opted
+out or takes the step's snapshot. The daemon logs in only through the scheduled login and Settings
+→ Brokers → Refresh (`force=True`). The live Mac also has the setting turned off in the runtime
+flags store since 16:22 ET the same day.
+
+Tests: `tests/test_production_steps_universe.py::TestDataStepNeverLogsIn`. One drives the real
+`fetch_account_snapshot` with the setting on, a 67 h old cache and a time the limits would allow,
+and asserts no login starts. Both fail with the old call.

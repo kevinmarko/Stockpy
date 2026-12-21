@@ -845,7 +845,7 @@ class TestRobinhoodAccountCacheIntegration:
             fetched_at=datetime.now(),
         )
 
-        monkeypatch.setattr(mo, "fetch_account_snapshot", lambda: snapshot)
+        monkeypatch.setattr(mo, "fetch_account_snapshot", lambda **_kw: snapshot)
 
         captured: dict = {}
         monkeypatch.setattr(mo, "run_pipeline", _fake_run_pipeline_factory(captured))

@@ -37,7 +37,7 @@ class TestMainBodyFatalPaths:
 
         # No cached/live Robinhood account snapshot available -- the adapter
         # degrades a None snapshot to {} positions (dead-letter, CONSTRAINT #6).
-        monkeypatch.setattr(mo, "fetch_account_snapshot", lambda: None)
+        monkeypatch.setattr(mo, "fetch_account_snapshot", lambda **_kw: None)
 
         async def _boom(*_a, **_k):
             raise RuntimeError("simulated network collapse")
@@ -52,7 +52,7 @@ class TestMainBodyFatalPaths:
 
         # No cached/live Robinhood account snapshot available -- the adapter
         # degrades a None snapshot to {} positions (dead-letter, CONSTRAINT #6).
-        monkeypatch.setattr(mo, "fetch_account_snapshot", lambda: None)
+        monkeypatch.setattr(mo, "fetch_account_snapshot", lambda **_kw: None)
 
         # Fetch succeeds with non-empty data so we skip the empty-fallback and
         # reach run_pipeline...

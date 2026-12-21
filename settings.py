@@ -2477,7 +2477,9 @@ class Settings(BaseSettings):
             "(2026-12-21): only on NYSE trading days, not before "
             "ROBINHOOD_SCHEDULED_LOGIN_TIME_ET while the scheduled login is on, "
             "and at most one unanswered attempt per US/Eastern day (any "
-            "successful login clears it). Forced refreshes are never limited."
+            "successful login clears it). Forced refreshes are never limited. "
+            "The daemon's pipeline cycle never logs in, whatever this says "
+            "(2026-12-21): it reads the cached snapshot only."
         ),
     )
     # Daemon-scheduled daily Robinhood device-approval login (shrink step 5,
