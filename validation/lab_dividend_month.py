@@ -98,23 +98,24 @@ def _date_text(value: Any) -> Optional[str]:
     return None
 
 
-def _regular(row: Mapping[str, Any]) -> bool:
-    """A positive finite amount and a frequency that is not "Special". The
-    amount is ``adjDividend``, else ``dividend``
-    (``data.fmp_fundamentals._dividends_to_series``'s convention)."""
-    freq = row.get("frequency")
-    if isinstance(freq, str) and freq.strip().casefold() == "special":
-        return False
-    amount = row.get("adjDividend")
-    if amount is None:
-        amount = row.get("dividend")
-    if amount is None or isinstance(amount, bool):
+def _positive(value: Any) -> bool:
+    if value is None or isinstance(value, bool):
         return False
     try:
-        x = float(amount)
+        x = float(value)
     except (TypeError, ValueError):
         return False
     return math.isfinite(x) and x > 0
+
+
+def _regular(row: Mapping[str, Any]) -> bool:
+    """A positive finite amount and a frequency that is not "Special". Either of
+    ``dividend`` and ``adjDividend`` may be the positive one: only the date is
+    used, and a split-adjusted amount can round to 0.0 for an old, small payment."""
+    freq = row.get("frequency")
+    if isinstance(freq, str) and freq.strip().casefold() == "special":
+        return False
+    return _positive(row.get("dividend")) or _positive(row.get("adjDividend"))
 
 
 def regular_ex_dates(rows: Any) -> Dict[str, pd.DatetimeIndex]:

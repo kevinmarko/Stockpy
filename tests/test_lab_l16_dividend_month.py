@@ -66,12 +66,12 @@ def test_regular_rows_only():
         _row("2012-01-03", frequency=None),                  # no label is not "Special"
         _row("2012-04-02", frequency="Special"),
         _row("2012-05-02", frequency="  sPeCiAl "),
-        _row("2012-06-01", adjDividend=0.0),                 # adjDividend wins over dividend
+        _row("2012-06-01", adjDividend=0.0, dividend=0.0),
         _row("2012-07-02", adjDividend=None, dividend=0.2),  # falls back to dividend
         _row("2012-08-01", adjDividend=None, dividend=None),
-        _row("2012-09-04", adjDividend=-1.0),
-        _row("2012-10-01", adjDividend=float("nan")),
-        _row("2012-11-01", adjDividend="x"),
+        _row("2012-09-04", adjDividend=-1.0, dividend=-1.0),
+        _row("2012-10-01", adjDividend=float("nan"), dividend=None),
+        _row("2012-11-01", adjDividend="x", dividend="x"),
         _row("not a date"),
         _row(None),
         "junk",
@@ -361,3 +361,14 @@ def test_empty_inputs_never_raise(closes, universe):
         cov = ld.l16_coverage(ex, closes, universe)
         assert cov["window"]["run"] is False and cov["followup"]["share_followed"] is None
         assert ld.build_l16_books(ex, closes, universe, FlatCost())["comparison_start"] is None
+
+
+def test_a_split_adjusted_amount_rounded_to_zero_keeps_the_real_dividend():
+    from validation.lab_dividend_month import regular_ex_dates
+
+    row = {"date": "2006-02-15", "frequency": "Quarterly"}
+    rows = {"KEEP": [{**row, "adjDividend": 0.0, "dividend": 0.12}],
+            "ADJ": [{**row, "adjDividend": 0.12, "dividend": None}],
+            "ZERO": [{**row, "adjDividend": 0.0, "dividend": 0.0}],
+            "BAD": [{**row, "adjDividend": float("nan"), "dividend": "x"}]}
+    assert sorted(regular_ex_dates(rows)) == ["ADJ", "KEEP"]
