@@ -239,6 +239,23 @@ LAB_STUDIES: Tuple[LabStudy, ...] = (
         "docs/experiments/l13_announcement_return.md", STATUS_BACKTEST_ONLY, "2026-12-08",
         (), None, None, None, None, None, None, None,
     ),
+    # Operator, 2026-12-21: wave 3, "All three, corrected". Backtest only, like wave 2: no paper arm
+    # or sleeve id unless a dated amendment adds one after a pass. Registered before any code.
+    LabStudy(
+        "L14", "l14_residual_reversal", "sector-adjusted short-term reversal",
+        "docs/experiments/l14_residual_reversal.md", STATUS_BACKTEST_ONLY, "2026-12-21",
+        (), None, None, None, None, None, None, None,
+    ),
+    LabStudy(
+        "L15", "l15_earnings_cycle", "the earnings cycle's late phase",
+        "docs/experiments/l15_earnings_cycle.md", STATUS_BACKTEST_ONLY, "2026-12-21",
+        (), None, None, None, None, None, None, None,
+    ),
+    LabStudy(
+        "L16", "l16_dividend_month", "the dividend month",
+        "docs/experiments/l16_dividend_month.md", STATUS_BACKTEST_ONLY, "2026-12-21",
+        (), None, None, None, None, None, None, None,
+    ),
 )
 
 SHARED_CONTROLS: Tuple[SharedControl, ...] = (
@@ -249,13 +266,13 @@ SHARED_CONTROLS: Tuple[SharedControl, ...] = (
         # Backtest-only studies sit here, not in primary_for, even when their
         # primary d_t reads against this book (L11): primary_for pins the
         # study's ``primary_control``, which a backtest-only study leaves unset.
-        secondary_for=("L7", "L9", "L11", "L12", "L13"),
+        secondary_for=("L7", "L9", "L11", "L12", "L13", "L14", "L15", "L16"),
     ),
     SharedControl(
         RANDOM_CONTROL_SLEEVE_ID,
         "100 random names, monthly: a sanity floor for every stock group, never a primary comparison",
         primary_for=(),
-        secondary_for=("L1", "L2", "L3", "L5", "L6", "L7", "L8", "L11", "L12", "L13"),
+        secondary_for=("L1", "L2", "L3", "L5", "L6", "L7", "L8", "L11", "L12", "L13", "L14", "L15", "L16"),
     ),
 )
 

@@ -181,6 +181,9 @@ README.md ledger.
 | L11 | Lowest net share issuance per sector (EDGAR share counts) vs the equal-weight universe | backtest only | registered 2026-12-08; wave 2; coverage pass 2026-12-21 (STOP not triggered); books and scheduler entry built 2026-12-21 (read not yet frozen); no paper arm unless a later amendment after a pass says so | [l11_net_issuance.md](l11_net_issuance.md) |
 | L12 | Residual (market-adjusted) 12-1 momentum vs raw 12-1 momentum | backtest only | registered 2026-12-08; wave 2; operator OK to build 2026-12-21 (books, runner, scheduler entry; choices in its dated note; the read is frozen by the nightly scheduler); no paper arm unless a later amendment after a pass says so | [l12_residual_momentum.md](l12_residual_momentum.md) |
 | L13 | Top announcement-return events vs all recent reporters, an L7 replication that needs no analyst estimates | backtest only | registered 2026-12-08; wave 2; coverage pass 2026-12-21 (start 2005-01-01); books and scheduler entry built 2026-12-21, read frozen by the nightly scheduler; no paper arm unless a later amendment after a pass says so | [l13_announcement_return.md](l13_announcement_return.md) |
+| L14 | Last week's biggest losers chosen by sector-adjusted return vs by raw return | backtest only | registered 2026-12-21; wave 3; not built; no paper arm unless a later amendment after a pass says so | [l14_residual_reversal.md](l14_residual_reversal.md) |
+| L15 | Leaving a stock out 35 to 50 trading days after its last report vs always holding it | backtest only | registered 2026-12-21; wave 3; not built; no paper arm unless a later amendment after a pass says so | [l15_earnings_cycle.md](l15_earnings_cycle.md) |
+| L16 | Dividend payers expected to go ex-dividend next month vs all payers | backtest only | registered 2026-12-21; wave 3; not built; no paper arm unless a later amendment after a pass says so | [l16_dividend_month.md](l16_dividend_month.md) |
 
 F3 (does the forecast-alignment signal earn its weight) is not a lab study:
 it is answered by the forecast scoring work in PR #1376 (forecast scoring
@@ -1278,3 +1281,26 @@ on one bar series, with a re-score tool) once that lands.
   of top_ear on all_reporters_ear; for L11 low_issuance against an equal-weight book of its rankable names (from
   the primary window (first usable year), from the registered 2010 start and from 2012-01-01, each when it differs). Each exploratory computation is isolated: if one fails, the block says "unavailable" with the error and the registered read is unaffected. Detail: the dated notes of the same day in
   [l11_net_issuance.md](l11_net_issuance.md) and [l13_announcement_return.md](l13_announcement_return.md).
+- 2026-12-21, wave 3 registered (nothing above is edited; no frozen read is re-run or rewritten; no rule, arm, date
+  or guard of L1 to L13 changes; no L11, L12 or L13 read existed when this was written, and no return of any wave-3
+  arm had been computed or read).
+  **Operator decision of 2026-12-21, "All three, corrected".**
+  1. **The groups.** L14 (sector-adjusted reversal), L15 (the earnings cycle's late phase) and L16 (the dividend
+     month) are registered, **backtest only** like L10 to L13: no paper sleeve or arm exists unless a later dated
+     amendment adds one after a pass. "Corrected" is L15's rule: the shortlist had the paper's weak window wrong
+     (detail in its file). The operator also approved building them. Their code comes after this note.
+  2. **Holm family.** L14 to L16 are their own family of m = 3 at one-sided alpha 0.05 (thresholds 0.01667, 0.025,
+     0.05), fixed now. L1 to L8 stay m = 8 and L11 to L13 stay m = 3. A family is never shrunk to let a group pass.
+     The bounds reported beside every wave-3 read are: within wave 3 at most 5% (Holm); across the three families at
+     most 15% (union bound). The 10% bound stays in reads frozen before the wave-3 code exists; it covered two families.
+  3. **Lottery guard.** Wave 3 uses the 2026-12-17 table and rule unchanged: the same 200 strategies (seed
+     2026121601, `R01` to `R200`), alpha against `lab/control/equal_weight` over the group's own window, strictly
+     above the 90th percentile, measured only with all 200 draws. No new table is drawn, so nobody can pick a kinder
+     one. Because waves 2 and 3 share the draws, their guard results are not independent of each other.
+     The guard scores each treatment against equal weight, not its own control, so a group can beat its control and
+     still fail it; each file says so.
+  4. **Everything else** follows the wave-2 rules in force today: the 2026-12-08 scoring amendments and their
+     correction, and the 2026-12-21 freeze-safety checks (a broken or incomplete read is refused, never frozen).
+  5. **What was known.** The frozen reads of L1, L3 to L7 and L9 were public. For L16 a published replication
+     covering most of the same years had been seen and shows about no effect in larger stocks since 2012; its file
+     gives the numbers. No such result was seen for L14 or L15 beyond the papers each file lists.

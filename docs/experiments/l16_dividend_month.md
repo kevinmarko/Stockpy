@@ -1,0 +1,154 @@
+# L16: the dividend month
+
+Status: registered 2026-12-21 (operator decision of 2026-12-21, "All three, corrected"; see the note of that
+date in [lab_README.md](lab_README.md)). **Backtest only. There is no paper sleeve and no live trading arm, and
+none is created unless a later dated amendment, written after a pass, says so. A pass adopts nothing by itself.**
+Nothing here touches scoring, sizing, exits, the queue or a setting. Shared lab rules:
+[lab_README.md](lab_README.md). Template: [README.md](README.md).
+
+## Question
+
+Among regular dividend payers, does holding only the ones expected to go ex-dividend next month earn more, net of
+costs, than holding all of them?
+
+## Evidence source
+
+Backtest only, on the lab universe (lab_README.md rule 1), 2005 to 2026, with the same bars, `TieredCostModel` costs
+and timing as every other lab group. Ex-dates come from FMP `/dividends`. Inference: `validation/lab_stats.py`.
+
+## Arms
+
+Both arms are long only, equal weight, fully invested, rebalanced monthly on the same days, and draw on one **pool**:
+members of that month's universe with at least one regular ex-date in the 12 calendar months ending with the signal
+month, monthly payers left out.
+
+| Arm | Rule | Role |
+|-----|------|------|
+| all_payers | Every pool name | control |
+| predicted | Every pool name predicted to go ex-dividend next month | treatment |
+
+The control is every payer, not the payers left out. Leaving the predicted names in shrinks the gap by about a third,
+but it shrinks the noise by the same share, so the test loses no power. What it fixes is cost: a "not predicted" book
+would itself swap about half its names every month, so subtracting it would hide about half of the treatment's real
+rotation cost. all_payers is what an investor would hold without the timing.
+
+**Thin month.** At a signal where fewer than 10 names are predicted, `predicted` holds the whole pool that month.
+
+**Prediction (Hartzmark and Solomon's rule, from past ex-dates only).** With the signal at the end of month m, the
+name is predicted for month m+1 when it had a regular ex-date in one of these months:
+
+| Payer type | Months that predict m+1 |
+|---|---|
+| quarterly, or type unknown | m−2, m−5, m−8, m−11 |
+| semi-annual | m−5, m−11 |
+| annual | m−11 |
+
+**Payer type** is worked out from the name's own past, not from FMP's `frequency` label, which is sometimes wrong
+(Costco's August 2017 row reads "Semi-Annual"). Take the distinct calendar months with a regular ex-date in the 24
+months ending with month m, and the median gap in months between neighbours: up to 1.5 is monthly (left out), up to 4
+quarterly, up to 9 semi-annual, more is annual. With one such month only, the type is unknown.
+
+**Regular dividend.** A row with a parseable ex-date, a positive amount, and a `frequency` that is not "Special"
+(any case). Only rows with an ex-date on or before the signal day are used. A declared but future ex-date is never
+used, even though it would be known: that is a different strategy.
+
+No rule drops a payer that skipped its last payment, as in the paper; the 12-month pool rule ends it. The lags,
+gaps and pool rule are fixed now and not tuned.
+
+## Timing
+
+Signal at the month-end close, trade at the next session's close, returns from the session after (lab_README.md
+phase-1 choice 2). An ex-date on the month's first session is therefore missed; one on the second session is held for
+the ex-day only. d_t is read from the session after the later of the two arms' first non-empty fills on or after the start date.
+Lookbacks may read earlier data, so there is no warm-up inside the window.
+
+## Primary metric
+
+d_t = predicted's net daily return − all_payers' net daily return (lab_README.md rule 6). Both arms are fully
+invested and differ in selection only, so raw d_t applies (amendment (a) of 2026-12-08). Returns are total returns
+(dividend-adjusted closes), so the ex-day price drop is offset by the dividend.
+
+Exploratory, cannot change the decision: gross d_t; predicted against the pool names not predicted, held as their own
+equal-weight book (gross and net, the paper's within-payer comparison);
+turnover of each arm; the share of predictions followed by a regular ex-date in month m+1, and the share of those on
+its first session; beta and alpha of predicted on all_payers; each arm against `lab/control/equal_weight` and
+`lab/control/random`; the 2015 to 2026 sub-period.
+
+## Unit of analysis and inference
+
+One trading day, paired; moving-block bootstrap, 20-day blocks, one-sided (lab_README.md rule 7).
+
+## Minimum n, with the power math
+
+predicted is about a third of all_payers: ρ ≈ 0.98 is assumed, to be measured. About 21 years detect
+ΔSR ≈ 2.487 × √0.04 / √21 ≈ 0.11 at one-sided 0.05. At 15% volatility that is about 0.14% a month, more than the
+published effect in large stocks since 2012 (below).
+
+**Planned n: every monthly signal in the coverage-set window.**
+
+## One fixed-horizon read
+
+- Coverage-only pass first (below; no return).
+- Backtest read: frozen once by the nightly scheduler, as a dated note here. Nothing is read before then.
+
+## Decision rule
+
+The group **passes** only if: both arms clear the harness gate (DSR > 0.95, net Sharpe > 0.5, max drawdown < 30%
+or within 15 points of SPY's on the same days; PBO not measurable for a single-configuration arm), predicted beats
+all_payers on d_t with one-sided p < 0.05, and wave 3's two guards hold (Holm across L14 to L16, m = 3, and the
+200-draw lottery guard; lab_README.md, note of 2026-12-21, wave 3). A pass allows a dated amendment adding a paper
+arm. It adopts nothing.
+
+## What counts as inconclusive
+
+Anything else. The result is recorded as it stands; no parameter is changed and the read is never re-run.
+
+**Window and STOP (coverage, before any return):** the backtest starts on 1 January of the first year, not before
+2005, from which that year and every later year have (a) a median of at least 150 names in the pool and
+(b) a median of at least 25 predicted names. If that leaves fewer than 10 years, the read does not run.
+
+## Data sources and point-in-time handling
+
+- Ex-dates: FMP `/dividends`, one call per universe member, only inside an admitted FMP job, into this group's own
+  dated cache.
+- Prices: the FMP bars every lab group uses.
+
+## Honest data gaps
+
+- **Guard B is a separate hurdle.** It measures the treatment's alpha against equal weight, not against its control,
+  and the bar comes from concentrated random books. The group can beat its control and still fail it. That rule was
+  fixed for wave 2 "and any later group" before this file existed, and is kept.
+- **Part of the answer is already public.** See the disclosure below.
+- **The "Special" label may have been added later,** and dividend rows can be missing for some names and years. A
+  missed quarter weakens a prediction; it cannot use the future.
+- **The pool includes REITs and US-listed foreign companies,** which the paper leaves out. Both arms hold them alike.
+- **Taxes are ignored.** Monthly rotation would mostly miss the holding period for the lower dividend tax rate.
+- **Survivorship before 2015** (lab_README.md rule 1).
+
+## Disclosure: what was known when this was written
+
+Written after the frozen reads of L1, L3 to L7 and L9 were public in the repo. No L11, L12 or L13 read existed. No
+L16 return, prediction or count has been computed or read.
+
+**Published results that overlap this backtest were seen first.** Chen and Zimmermann's open replication of this
+signal (`DivSeason`, release 2026.10), predicted minus other recent payers (long-short, so about 1.5 times the gap this test's d_t would show), in percent a
+month before costs:
+
+| Version | 2005 to 2011 | 2012 to 2025 | 2005 to 2025 |
+|---|---|---|---|
+| above the NYSE 20th size percentile | 0.19 (t 2.9) | −0.00 (t −0.1) | 0.06 (t 1.7) |
+| value weighted | 0.25 (t 2.8) | 0.03 (t 0.3) | 0.10 (t 1.4) |
+
+The operator was shown this, and that a monthly rotation costs roughly 0.10% a month, and chose to run the test
+anyway. **The expected result is no effect.** A pass here would need explaining, since it would disagree with data
+that largely overlaps ours; a null is recorded as a confirmation, not a discovery.
+
+## Sources read
+
+- Hartzmark and Solomon, "The Dividend Month Premium" (September 2011 draft, text and main tables; the published 2013
+  version was read as an abstract only).
+- Chen and Zimmermann, Open Source Asset Pricing: the `DivSeason` code and published returns.
+
+## Dated notes
+
+- 2026-12-21: registered, backtest only, in wave 3 (L14 to L16).

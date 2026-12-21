@@ -77,3 +77,14 @@ make this list, so any item can still be pre-registered cleanly.
 **Dropped in this pass:** S&P 500 addition effect ("The Disappearing Index Effect", HBS working paper 23-025); volatility-managed market exposure (Cederburg et al. 2020 find most gains fail out of sample, and L1 already tests managed momentum); 10-K text changes (Cohen, Malloy and Nguyen 2020: large reported effect, but it needs a new full-text filing pipeline and the sample ends in 2014); end-of-month S&P 500 reversal (Graziani 2024 working paper: only 12 signals a year, so very low power).
 
 Sources were read at abstract or excerpt level, not in full. Read the papers behind A, B and C in full before registering.
+
+**2026-12-21, later still (corrections after reading the papers; nothing above is edited; no return computed):**
+
+- **B is wrong as written.** Linnainmaa and Zhang's premium period runs from two weeks *before* a report to a week
+  after it, so leaving a stock out before its predicted report skips days the paper finds good. The weak stretch is
+  about trading days 35 to 50 after the *last* report, and needs no date prediction. Registered that way as L15.
+- **C now has a post-publication check.** Chen and Zimmermann's replication shows about no effect from 2012 to 2025
+  once small stocks are left out (numbers in `docs/experiments/l16_dividend_month.md`). Registered as L16 with that
+  disclosed.
+- **A** is supported as an industry-relative rule, not as a market-beta regression. Registered as L14.
+- The operator chose "All three, corrected" on 2026-12-21: L14, L15 and L16, one Holm family of three, backtest only.
