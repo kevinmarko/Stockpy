@@ -147,10 +147,13 @@ def test_a_pass_freezes_coverage_then_the_read_then_the_window_and_guards(sched)
     # read still gets both lines, with its own m = 3 report beside the m = 8 one.
     groups = ("l1", "l3", "l5", "l6", "l7", "l8", "l4", "l12", "l11", "l13")
     expect = [t for st in groups for t in (f"{ls.file_name(st)} frozen", f"{ls.file_name(st)} lottery window")]
-    assert [x["trigger"] for x in lines] == expect
-    assert lines[-1]["wave2_guards"]["wave"] == "wave2" and lines[-1]["wave2_guards"]["m"] == 3
-    assert "l13_announcement_return" in lines[-1]["wave2_guards"]["groups"]
-    assert lines[-1]["guards"]["wave"] == "wave1"
+    # Freeze safety (2026-12-21): once all three wave-2 reads are frozen, one family-final line.
+    assert [x["trigger"] for x in lines] == expect + ["wave2 Holm family final"]
+    assert lines[-1]["wave2_guards"]["holm_final"] is True and lines[-1]["wave2_guards"]["n_read"] == 3
+    last = lines[-2]
+    assert last["wave2_guards"]["wave"] == "wave2" and last["wave2_guards"]["m"] == 3
+    assert "l13_announcement_return" in last["wave2_guards"]["groups"]
+    assert last["guards"]["wave"] == "wave1" and lines[-1]["guards"]["wave"] == "wave1"
     l11_line = [x for x in lines if x["trigger"] == "l11_net_issuance lottery window"][0]
     assert "l11_net_issuance" in l11_line["wave2_guards"]["groups"]
     assert not (out / "l9_windows" / "l11_net_issuance.json").exists()   # its guard B never reads L9
@@ -168,8 +171,8 @@ def test_a_pass_freezes_coverage_then_the_read_then_the_window_and_guards(sched)
     assert not (out / "l9_random_lottery_backtest.json").exists()
     later = sched["make"](now_utc=NOW + timedelta(days=7)).run_pass()
     lines = [json.loads(x) for x in (out / ls.LOG_FILE).read_text().splitlines()]
-    assert [x["trigger"] for x in lines] == expect + ["l2_ml_ranker frozen", "l2_ml_ranker lottery window",
-                                                      "l9_random_lottery frozen"]
+    assert [x["trigger"] for x in lines] == expect + ["wave2 Holm family final", "l2_ml_ranker frozen",
+                                                      "l2_ml_ranker lottery window", "l9_random_lottery frozen"]
     assert (out / "l9_random_lottery_backtest.json").exists()
     assert "lottery_frozen" in _kinds(later, "l9")
     titles = [t for t, _, _ in sched["pushes"]]

@@ -400,6 +400,11 @@ FETCHED_INPUTS: Dict[str, Tuple[str, ...]] = {"l7": ("events",), "l8": ("facts",
 # L11's read (2026-12-21): a failed EDGAR fetch refuses the freeze, as L7 and L8.
 FETCHED_INPUTS["l11"] = ("facts",)
 FETCHED_INPUTS["l13"] = ("events",)  # L13 reads L7's /earnings rows (l13_announcement_return.md)
+#: Wave 2's studies (L11 to L13, lab_guards.WAVE2_GROUP_FILES). Their ``--freeze`` takes the
+#: same argument guard as FETCHED_INPUTS (L12 included) and the pre-freeze check
+#: ``_refuse_freeze_wave2`` (freeze safety, 2026-12-21: a failure mode that would otherwise
+#: freeze a write-once read is refused instead, and the scheduler retries it).
+WAVE2_STUDIES: Tuple[str, ...] = tuple(s for s in STUDIES if lab_guards.family_of(STUDY_FILES[s]) == "wave2")
 
 
 # ---------------------------------------------------------------------------
@@ -523,6 +528,11 @@ def load_edgar_facts(symbols: Sequence[str], fetch: FactsFetcher,
         keep = {s: f for s, f in held.items() if f is not None and not f.empty}
         pd.to_pickle({"kind": "edgar_sneqr_facts", "facts": keep, "as_of": as_of}, cache)
     return {s: held[s] for s in symbols}
+
+
+#: The sector CSV ``data/sneqr_quality_facts.py::load_ticker_sectors`` reads.
+REPO_ROOT = Path(__file__).resolve().parent.parent
+SECTOR_CSV = REPO_ROOT / "forecasting" / "data" / "ticker_sectors.csv"
 
 
 def default_sector_map() -> Dict[str, str]:
@@ -979,10 +989,24 @@ def gate_book(book: lab_books.BookResult, start: Optional[pd.Timestamp], study: 
         out["harness_deployable"] = summary.get("deployable")
         out.update(lab_gate_verdict(summary, r, benchmark))
         out["gate_basis"] = LAB_GATE_BASIS
+        out["dsr_single_trial_correction_enabled"] = dsr_single_trial_setting()
         return out
     except Exception as exc:  # noqa: BLE001 -- a gate failure is a result, not a crash
         logger.error("gate failed for %s: %s", name, exc, exc_info=True)
-        return {"deployable": False, "error": str(exc)}
+        return {"deployable": False, "error": str(exc),
+                "dsr_single_trial_correction_enabled": dsr_single_trial_setting()}
+
+
+def dsr_single_trial_setting() -> Optional[bool]:
+    """``settings.VALIDATION_DSR_SINGLE_TRIAL_CORRECTION_ENABLED`` as the harness
+    saw it: it changes a one-trial arm's DSR (``validation/metrics.py``), so every
+    gate block records it. ``None`` when settings cannot be read (never a guess)."""
+    try:
+        from settings import settings
+
+        return bool(settings.VALIDATION_DSR_SINGLE_TRIAL_CORRECTION_ENABLED)
+    except Exception:  # noqa: BLE001 -- a record, never a reason to fail the gate
+        return None
 
 
 def run_l1(data: Dict[str, Any], vix: pd.Series, exclusions: Iterable[str], exclusions_sha: Optional[str],
@@ -2067,7 +2091,7 @@ def run_l13(data: Dict[str, Any], u: Dict[str, Any],
     group_alpha = lab_lottery.alpha_vs_equal_weight(books["top_ear"], books["equal_weight"], t0)
     report["guard_inputs"]["wave2_lottery"] = wave2_lottery_block(
         group_alpha, wave2_lottery_books(data, u, cost_model, strategies=lottery_strategies),
-        books["equal_weight"], t0)
+        books["equal_weight"], t0, strategies=lottery_strategies)
     if gate is not None:
         report["gate"] = {arm: gate(books[arm], t0) for arm in arms}
     return report
@@ -2212,17 +2236,36 @@ def wave2_table_provenance(strategy_ids: Iterable[str]) -> Dict[str, Any]:
             "table_registered": h == digest(s.id for s in lab_lottery.draw_wave2_strategies())}
 
 
+def _mean_turnover(book: Any, start: Optional[pd.Timestamp], end: Optional[pd.Timestamp]) -> Optional[float]:
+    """A book's mean turnover per fill over ``start`` .. ``end``; None when unmeasurable."""
+    t = getattr(book, "turnover", None)
+    if not isinstance(t, pd.Series):
+        return None
+    t = t.loc[pd.Timestamp(start) if start is not None else None:pd.Timestamp(end) if end is not None else None]
+    t = t.dropna()
+    return float(t.mean()) if len(t) else None
+
+
 def wave2_lottery_block(group_alpha: Optional[float], books: Mapping[str, "lab_books.BookResult"],
                         control: "lab_books.BookResult", start: Optional[pd.Timestamp],
-                        end: Optional[pd.Timestamp] = None) -> Dict[str, Any]:
+                        end: Optional[pd.Timestamp] = None, *,
+                        strategies: Optional[Sequence["lab_lottery.LotteryStrategy"]] = None) -> Dict[str, Any]:
     """A wave-2 read's ``guard_inputs.wave2_lottery`` (L11 to L13): the guard
     (``lab_lottery.wave2_lottery_guard``) over ``books`` (from
-    :func:`wave2_lottery_books`), without the per-strategy alphas, plus the
-    table's provenance (:func:`wave2_table_provenance`), so a frozen read shows
-    the registered R01 to R200 table was used. A failure building the books is
-    raised by the caller, never recorded as a guard."""
+    :func:`wave2_lottery_books`), plus the table's provenance
+    (:func:`wave2_table_provenance`), so a frozen read shows the registered R01 to
+    R200 table was used. The per-strategy alphas the guard returns when measured
+    (``alphas``, keyed by strategy id) are kept, with each draw's spec
+    (``strategies``: factor, lookback, direction, hold, top N; ``strategies`` or the
+    registered table) and its mean turnover per fill over the window (``turnover``),
+    so the null can be audited later (freeze safety, 2026-12-21; they were dropped
+    before). A failure building the books is raised by the caller, never recorded
+    as a guard."""
     block = lab_lottery.wave2_lottery_guard(group_alpha, books, control, start, end)
-    block.pop("alphas", None)  # 200 numbers; the guard keeps p90, rank and counts
+    table = list(strategies) if strategies is not None else lab_lottery.draw_wave2_strategies()
+    spec = {st.id: st.as_dict() for st in table}
+    block["strategies"] = {sid: spec.get(sid) for sid in books}
+    block["turnover"] = {sid: _mean_turnover(b, start, end) for sid, b in books.items()}
     block["table"] = wave2_table_provenance(books.keys())
     return block
 
@@ -2309,7 +2352,8 @@ def run_l11(data: Dict[str, Any], u: Dict[str, Any], ew_universe: Dict[str, Any]
     primary["metric"] = "raw_d_t"
     group_alpha = lab_lottery.alpha_vs_equal_weight(low, ew, t0)
     lottery = wave2_lottery_block(
-        group_alpha, wave2_lottery_books(data, ew_universe, cost_model, strategies=lottery_strategies), ew, t0)
+        group_alpha, wave2_lottery_books(data, ew_universe, cost_model, strategies=lottery_strategies), ew, t0,
+        strategies=lottery_strategies)
     report.update({
         "primary_read": primary,
         "subperiod_2015": compare(low.returns, ew.returns, sub0, seed, n_draws),
@@ -3378,6 +3422,98 @@ def _refuse_freeze(study: str, fetch_block: Mapping[str, Mapping[str, Any]], as_
     return True
 
 
+def wave2_freeze_problems(study: str, report: Mapping[str, Any]) -> List[str]:
+    """Why a wave-2 read (L11 to L13) must not be frozen yet; empty when it may.
+
+    Freeze safety (2026-12-21, design review of wave 2): each failure mode below
+    would otherwise freeze a write-once read that can never be repaired, though it
+    is transient or means the inputs changed. Refused instead, the scheduler retries
+    it on its next pass. Fails closed: a missing block is a reason, never a pass.
+    The reasons carry no return, alpha or p value."""
+    reasons: List[str] = []
+    gates = report.get("gate")
+    if not isinstance(gates, Mapping) or not gates:
+        reasons.append("no gate verdict (a frozen read must be gated)")
+    else:
+        for arm, g in gates.items():
+            if not isinstance(g, Mapping):
+                reasons.append(f"the gate verdict of arm {arm} is not a record")
+            elif g.get("error"):
+                reasons.append(f"the gate of arm {arm} errored ({g['error']}): a harness or disk failure is "
+                               "retried, never frozen as a FAIL")
+    lot = (report.get("guard_inputs") or {}).get("wave2_lottery")
+    if not isinstance(lot, Mapping):
+        reasons.append("guard_inputs.wave2_lottery is missing")
+    else:
+        if lot.get("status") != "measured":
+            reasons.append(f"the 200-draw lottery guard is {lot.get('status')!s}, not measured"
+                           + (f" ({lot['reason']})" if lot.get("reason") else ""))
+        if (lot.get("table") or {}).get("table_registered") is not True:
+            reasons.append("the lottery's strategy table is not the registered R01 to R200 table")
+    p, why = lab_guards.read_p_value(dict(report))
+    if p is None or not math.isfinite(p):
+        reasons.append("the primary d_t has no finite one-sided p" + (f" ({why})" if why else ""))
+    for key in ("universe", "equal_weight_universe"):
+        blk = report.get(key)
+        if key == "universe" and not isinstance(blk, Mapping):
+            reasons.append("the read has no universe block")
+        elif isinstance(blk, Mapping) and int(blk.get("short_rebalances") or 0) > 0:
+            size = (blk.get("rule") or {}).get("size")
+            reasons.append(f"{key}: {int(blk['short_rebalances'])} rebalances short of {size} at read time "
+                           "(the coverage pass recorded none)")
+    if study == "l11":
+        stop = report.get("stop_rule")
+        if not isinstance(stop, Mapping):
+            reasons.append("L11's read has no STOP verdict")
+        elif stop.get("stop"):
+            why_stop = "; ".join(map(str, stop.get("reasons") or []))
+            reasons.append(f"L11's STOP rule triggered at read time ({why_stop}); the 2026-12-21 coverage "
+                           "pass did not stop, so the inputs changed")
+        sm = report.get("sector_map")
+        if not isinstance(sm, Mapping) or not sm.get("n_symbols"):
+            reasons.append("the sector map is empty or unread (data/sneqr_quality_facts.py::load_ticker_sectors "
+                           "returns {} on a read error)")
+    return reasons
+
+
+def _refuse_freeze_wave2(study: str, report: Mapping[str, Any], as_json: bool) -> Optional[int]:
+    """``FREEZE_REFUSED_EXIT`` (nothing written, the reasons on stderr and, with
+    ``--json``, a ``freeze_refused`` record instead of the read) when
+    :func:`wave2_freeze_problems` finds any reason; ``None`` (freeze) otherwise.
+    Only for :data:`WAVE2_STUDIES`."""
+    if study not in WAVE2_STUDIES:
+        return None
+    reasons = wave2_freeze_problems(study, report)
+    if not reasons:
+        return None
+    if as_json:
+        print(json.dumps(_jsonable({"study": STUDY_FILES[study], "freeze_refused": True,
+                                    "reason": "a wave-2 pre-freeze check failed", "reasons": reasons}),
+                         indent=2, sort_keys=True))
+    print(f"--freeze refused for {STUDY_FILES[study]}: " + "; ".join(reasons)
+          + ". Nothing written; retried on the next run.", file=sys.stderr)
+    return FREEZE_REFUSED_EXIT
+
+
+def sector_map_record(sectors: Mapping[str, str], injected: bool) -> Dict[str, Any]:
+    """Which sector map a read used: the CSV's path and SHA-256 (or ``injected``)
+    and how many symbols it holds (0 = empty or unread)."""
+    import hashlib
+
+    rec: Dict[str, Any] = {"n_symbols": int(len(sectors))}
+    if injected:
+        rec["source"] = "injected"
+        return rec
+    path = SECTOR_CSV
+    rec["source"] = str(path.relative_to(REPO_ROOT)) if path.is_relative_to(REPO_ROOT) else str(path)
+    try:
+        rec["sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+    except OSError as exc:
+        rec["sha256"] = None
+        rec["sha256_reason"] = f"unreadable: {exc}"
+    return rec
+
+
 def _refuse_freeze_pit(study: str, pit: Any, as_json: bool, *, accept_coverage: bool = False,
                        mv_by_year: Any = None) -> Optional[int]:
     """Operator decisions, 2026-12-02: L8's read is never frozen unless its
@@ -3581,9 +3717,10 @@ def main(argv: Optional[Sequence[str]] = None, *, fetch: Optional[BarsFetcher] =
     if args.freeze and args.n_draws != lab_stats.DEFAULT_N_DRAWS:
         print("a frozen read must use the registered 10,000 draws", file=sys.stderr)
         return 1
-    if args.freeze and args.study in FETCHED_INPUTS:
+    if args.freeze and (args.study in FETCHED_INPUTS or args.study in WAVE2_STUDIES):
         # Review lr011: a frozen read is never re-run, so one with no gate or on a
-        # non-registered data window could never be repaired.
+        # non-registered data window could never be repaired. Wave 2 (L12 included,
+        # which fetches nothing) takes the same guard (freeze safety, 2026-12-21).
         if args.no_gate:
             print("a frozen read must be gated: --freeze with --no-gate is refused", file=sys.stderr)
             return 1
@@ -3711,6 +3848,7 @@ def main(argv: Optional[Sequence[str]] = None, *, fetch: Optional[BarsFetcher] =
                 report = run_l11(data, u, price_universe(data, exclusions, ex_sha), facts, sectors, cost_model,
                                  n_draws=args.n_draws, gate=gate, peer_groups_fn=peer_groups_fn,
                                  guard_start=guard_start)
+                report["sector_map"] = sector_map_record(sectors, injected=sector_of is not None)
         elif args.study == "l8":
             u = l8_universe(data, exclusions, ex_sha)
             facts = load_symbol_cache(u["members"], value_facts_fetch or edgar_fetch_value_facts,
@@ -3832,6 +3970,12 @@ def main(argv: Optional[Sequence[str]] = None, *, fetch: Optional[BarsFetcher] =
             report["guards"] = lab_guards.guard_report(output_dir, current=(report["study"], report))
         except Exception as exc:  # noqa: BLE001 -- a guard problem never hides the read
             report["guards"] = {"error": str(exc)}
+    if args.freeze and not report.get("coverage_only"):
+        # Freeze safety (2026-12-21): a wave-2 read is checked before it is printed or frozen;
+        # a refusal prints only the reasons, never the read.
+        refused = _refuse_freeze_wave2(args.study, report, args.json)
+        if refused is not None:
+            return refused
     if args.json:
         print(json.dumps(_jsonable(report), indent=2, sort_keys=True))
     else:

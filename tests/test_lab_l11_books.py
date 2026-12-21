@@ -287,7 +287,9 @@ def test_l11_read_report_shape_and_wave2_guards(env, capsys, lenient):  # noqa: 
     assert ex["overlap_with_l8_value"].startswith("not computed")
     lot = rep["guard_inputs"]["wave2_lottery"]
     assert lot["status"] == "unavailable" and lot["measurable"] is False and lot["n_strategies"] == 3
-    assert "alphas" not in lot
+    assert "alphas" not in lot  # the guard reports alphas only when measured (3 draws stand in for 200)
+    assert set(lot["strategies"]) == set(lot["turnover"]) and len(lot["strategies"]) == 3
+    assert all(v is None or v >= 0 for v in lot["turnover"].values())
     assert lot["table"]["n_strategies"] == 3 and lot["table"]["table_registered"] is False
     assert len(lot["table"]["strategy_ids_sha256"]) == 16
     g = rep["guards"]
@@ -412,15 +414,20 @@ def test_wave2_table_provenance_recognises_only_the_registered_table():
     assert bt.wave2_table_provenance(ids[:-1] + ["R999"])["strategy_ids_sha256"] != full["strategy_ids_sha256"]
 
 
-def test_wave2_lottery_block_keeps_provenance_and_drops_alphas(monkeypatch):
+def test_wave2_lottery_block_keeps_provenance_alphas_specs_and_turnover(monkeypatch):
+    # Freeze safety (2026-12-21): the 200 draw alphas are kept in the frozen read (they were dropped),
+    # with each draw's spec and mean turnover per fill, so the null can be audited later.
     from scripts import lab_backtest as bt
 
-    ids = [s.id for s in lab_lottery.draw_wave2_strategies()]
+    table = lab_lottery.draw_wave2_strategies()
+    ids = [s.id for s in table]
     books = {i: object() for i in ids}
     fake = {"status": "measured", "measurable": True, "alphas": {i: 0.0 for i in ids}, "lottery_p90": 0.0}
     monkeypatch.setattr(bt.lab_lottery, "wave2_lottery_guard", lambda *a, **k: dict(fake))
     block = bt.wave2_lottery_block(0.1, books, object(), pd.Timestamp("2012-01-03"))
-    assert "alphas" not in block and block["table"]["table_registered"] is True
+    assert block["alphas"] == {i: 0.0 for i in ids} and block["table"]["table_registered"] is True
+    assert block["strategies"]["R01"] == table[0].as_dict() and set(block["strategies"]) == set(ids)
+    assert block["turnover"] == {i: None for i in ids}  # no turnover series on these stand-ins
 
 
 def test_a_failed_200_book_build_errors_and_never_freezes(env, capsys, lenient, monkeypatch):  # noqa: F811

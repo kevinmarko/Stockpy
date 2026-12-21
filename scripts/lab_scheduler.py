@@ -575,13 +575,22 @@ class Scheduler:
         set) and one error push; retried on the next pass."""
         fetch = rep.get("fetch") if isinstance(rep.get("fetch"), dict) else {}
         counts = {k: {"requested": v.get("requested"), "failed": v.get("failed")}
-                  for k, v in fetch.items() if isinstance(v, dict)}
-        detail = "; ".join(f"{k} {v['failed']} of {v['requested']} failed" for k, v in counts.items()) or "unknown"
+                  for k, v in fetch.items() if isinstance(v, dict) and "failed" in v}
+        # A wave-2 pre-freeze check (lab_backtest._refuse_freeze_wave2, 2026-12-21) gives its reasons.
+        reasons = [str(r) for r in (rep.get("reasons") or [])] if isinstance(rep.get("reasons"), list) else []
+        line: Dict[str, Any] = {"at": self.now_utc.isoformat(), "trigger": f"{file_name(study)} freeze refused",
+                                "fetch": counts}
+        if reasons:
+            line["reasons"] = reasons
         if not self.dry_run:
             self.studies_dir.mkdir(parents=True, exist_ok=True)
             with open(self.studies_dir / LOG_FILE, "a", encoding="utf-8") as fh:
-                fh.write(json.dumps({"at": self.now_utc.isoformat(), "trigger": f"{file_name(study)} freeze refused",
-                                     "fetch": counts}, sort_keys=True) + "\n")
+                fh.write(json.dumps(line, sort_keys=True) + "\n")
+        if reasons:
+            self.emit(Event(study, "error", "freeze refused: a wave-2 pre-freeze check failed ("
+                                            + "; ".join(reasons) + "); nothing frozen, retried next pass"))
+            return
+        detail = "; ".join(f"{k} {v['failed']} of {v['requested']} failed" for k, v in counts.items()) or "unknown"
         self.emit(Event(study, "error", f"freeze refused: a member's vendor fetch failed ({detail}); nothing "
                                         "frozen, retried next pass"))
 
@@ -673,6 +682,29 @@ class Scheduler:
             self.emit(Event(study, "guards", guard_summary(g) + "; draft dated note written",
                             str(self.note_path(study))))
 
+    def maybe_wave2_final(self) -> None:
+        """Freeze safety (2026-12-21): each wave-2 group's note was written when its read froze,
+        with any unfrozen sibling counted as p = 1 (a provisional Holm verdict). Once all three
+        wave-2 reads are frozen, one family-final guards line (``"wave2 Holm family final"``,
+        the m = 3 report) and one push are written, once."""
+        trigger = "wave2 Holm family final"
+        names = lab_guards.WAVE2_GROUP_FILES
+        if self.dry_run or self.has_trigger(trigger):
+            return
+        if not all(lab_guards.frozen_path(self.output_dir, n).exists() for n in names):
+            return
+        guards = lab_guards.guard_report(self.output_dir, family="wave2")
+        if not guards.get("holm_final"):
+            return  # a read is unreadable: nothing final to say yet
+        # "guards" stays the m = 8 report on every line (what the log's readers expect).
+        line = {"at": self.now_utc.isoformat(), "trigger": trigger,
+                "guards": lab_guards.guard_report(self.output_dir), "wave2_guards": guards}
+        self.studies_dir.mkdir(parents=True, exist_ok=True)
+        with open(self.studies_dir / LOG_FILE, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(bt._jsonable(line), sort_keys=True) + "\n")
+        summary = "; ".join(f"{n}: {guard_summary((guards.get('groups') or {}).get(n) or {})}" for n in names)
+        self.emit(Event("wave2", "guards", "wave 2's Holm family is final (all three reads frozen): " + summary))
+
     def maybe_freeze_lottery(self) -> None:
         """L9's benchmark read, once every group that can read has frozen."""
         path = lab_guards.frozen_path(self.output_dir, lab_guards.LOTTERY_FILE)
@@ -737,6 +769,11 @@ class Scheduler:
         except Exception as exc:  # noqa: BLE001
             logger.error("l9 failed: %s", exc, exc_info=True)
             self.emit(Event(LOTTERY, "error", f"{type(exc).__name__}: {exc}"))
+        try:
+            self.maybe_wave2_final()
+        except Exception as exc:  # noqa: BLE001 -- never stops the pass
+            logger.error("wave 2 family-final guards failed: %s", exc, exc_info=True)
+            self.emit(Event("wave2", "error", f"{type(exc).__name__}: {exc}"))
         self.run_sleeve_stage()
         return self.events
 
@@ -786,7 +823,11 @@ def guard_summary(g: Dict[str, Any]) -> str:
         return "unavailable (no guard entry for this read; not a fail)"
     h = g.get("holm") or {}
     lot = g.get("lottery") or {}
-    return (f"Holm {'pass' if h.get('passes') else 'fail'}, lottery "
+    # Wave 2 (freeze safety, 2026-12-21): until all three reads are frozen an unfrozen sibling counts as
+    # p = 1, so the verdict is labelled provisional (a pass stands; a fail can still turn into a pass).
+    prov = (f" [{g.get('holm_label') or 'provisional'}]"
+            if g.get("wave") == "wave2" and g.get("holm_final") is not True else "")
+    return (f"Holm {'pass' if h.get('passes') else 'fail'}{prov}, lottery "
             f"{'pass' if lot.get('passes') else ('unavailable' if not lot.get('measurable') else 'fail')}"
             " (exploratory input, not an adoption)")
 
