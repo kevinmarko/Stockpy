@@ -56,8 +56,9 @@
 #   * SIGKILL, a crash or a reboot cannot be trapped. Each run writes
 #     <LOG_DIR>/running ("<stamp> pid=<pid> log=<path>") at the start and removes it at
 #     the end; the NEXT run that finds it with no live nightly process behind it appends
-#     an end line to that log and sends "unfinished". last_status is left as it was (the
-#     exit code of a killed process is unknown, so none is written).
+#     an end line to that log, records "<its stamp> exit=unfinished log=<its log>" in
+#     last_status (read as a failed night by the Testing health strip) and sends "unfinished".
+#     The killed process's exit code is unknown, so "unfinished" is written, never a number.
 #
 # Exit code: the exit code of `make local-ci` (0 = every step passed), 0 for a deferred run,
 # 128+signal for a run stopped by a caught signal, or 1 if the log directory cannot be created.
@@ -116,6 +117,7 @@ if [ -f "$RUNNING" ]; then
     PREV_LINE="$(head -n 1 "$RUNNING" 2>/dev/null)"
     PREV_PID="$(printf '%s\n' "$PREV_LINE" | sed -n 's/.* pid=\([0-9][0-9]*\) .*/\1/p')"
     PREV_LOG="$(printf '%s\n' "$PREV_LINE" | sed -n 's/.* log=\(.*\)$/\1/p')"
+    PREV_STAMP="$(printf '%s\n' "$PREV_LINE" | sed -n 's/^\([0-9]\{8\}_[0-9]\{6\}\) .*/\1/p')"
     PREV_ALIVE=0
     if [ -n "$PREV_PID" ] && ps -p "$PREV_PID" -o command= 2>/dev/null | grep -q 'nightly_local_ci.sh'; then
         PREV_ALIVE=1
@@ -126,6 +128,12 @@ if [ -f "$RUNNING" ]; then
                 echo ""
                 echo "nightly local CI: end (found $(date '+%Y-%m-%d %H:%M:%S %Z') by the next run) exit=unfinished (the run never finished: SIGKILL, a crash or a restart)"
             } >>"$PREV_LOG"
+            # Recorded for the Testing health strip as a failed night (pilots/testing_health.py
+            # reads exit=unfinished as bad); this run's own result replaces it when it ends
+            # (batch review 32 br007). No exit code is invented: "unfinished" is the fact.
+            if [ -n "$PREV_STAMP" ]; then
+                echo "$PREV_STAMP exit=unfinished log=$PREV_LOG" >"$LOG_DIR/last_status"
+            fi
             notify "$PREV_LOG" unfinished
         fi
         rm -f "$RUNNING"
@@ -217,6 +225,11 @@ if [ "$RC" -ne 0 ] && grep -q '^== deferred, nothing ran:' "$LOG"; then
     RC=$EX_DEFERRED
 fi
 
+# The suite has ended: from here a stop signal must not relabel a finished run as
+# killed (batch review 32 br009). Ignore the three while the result is recorded and
+# the marker removed; the defaults come back right after.
+trap '' TERM INT HUP
+
 echo "" >>"$LOG"
 ln -sf "$LOG" "$LOG_DIR/latest.log"
 if [ "$RC" -eq "$EX_DEFERRED" ]; then
@@ -231,9 +244,9 @@ else
     if [ "$RC" -eq 0 ]; then RESULT=green; else RESULT=red; fi
 fi
 
-# The run has ended: from here a stop signal no longer means "did not finish".
-trap - TERM INT HUP
 if grep -q " pid=$$ " "$RUNNING" 2>/dev/null; then rm -f "$RUNNING"; fi
+# The run has ended and is recorded: a stop signal now just ends the push step.
+trap - TERM INT HUP
 
 # ── Push the result to the operator's phone (ntfy) ──
 # scripts/nightly_ci_notify.py reads this run's log and sends one alerting.notify push

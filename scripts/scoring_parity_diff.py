@@ -223,6 +223,14 @@ class FixtureMarket:
         return dict(self._inputs.fund_info[symbol])
 
 
+def _served_window_days() -> int:
+    """The calendar-day bar window both live paths serve (data/bars_window.py;
+    batch review 32 br016: this script kept its own copy of the 450 floor)."""
+    from data.bars_window import serving_lookback_days
+
+    return serving_lookback_days()
+
+
 class _CachingLiveMarket:
     """Wraps the live provider so each symbol's bars/fundamentals/quote are
     fetched ONCE and both paths read the same data. Bars are fetched at the
@@ -306,7 +314,7 @@ def build_live_inputs(
             "main-account holdings are not included (no login from a script)"
         )
     if market is None:
-        market = _CachingLiveMarket(get_provider(), max(450, int(settings.BARS_BACKFILL_DAYS)))
+        market = _CachingLiveMarket(get_provider(), _served_window_days())
 
     bars: Dict[str, Any] = {}
     fund_info: Dict[str, Dict[str, Any]] = {}
@@ -835,7 +843,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
             # One caching market for the input build AND both paths, so every
             # path reads the same fetched data.
-            market = _CachingLiveMarket(get_provider(), max(450, int(settings.BARS_BACKFILL_DAYS)))
+            market = _CachingLiveMarket(get_provider(), _served_window_days())
             with read_only_mode():
                 inputs = build_live_inputs(
                     args.symbols.split(",") if args.symbols else None,

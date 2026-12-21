@@ -2224,7 +2224,49 @@ def wave2_lottery_block(group_alpha: Optional[float], books: Mapping[str, "lab_b
     block = lab_lottery.wave2_lottery_guard(group_alpha, books, control, start, end)
     block.pop("alphas", None)  # 200 numbers; the guard keeps p90, rank and counts
     block["table"] = wave2_table_provenance(books.keys())
+    block["draw_window"] = wave2_draw_window(books, control, start, end)
+    if start is None:
+        # No comparison start (the arms never co-invested): the draws and the
+        # group would be measured over whole histories, not the group's window
+        # (batch review 32 br021). Unavailable, never a pass or a fail.
+        block.update({"status": "unavailable", "measurable": False, "passes": False,
+                      "reason": "unavailable: no comparison start (the arms never co-invest)"})
     return block
+
+
+def wave2_draw_window(books: Mapping[str, "lab_books.BookResult"], control: "lab_books.BookResult",
+                      start: Optional[pd.Timestamp], end: Optional[pd.Timestamp] = None) -> Dict[str, Any]:
+    """Where each draw's alpha window starts, against the group's (batch review 32 br020).
+
+    ``lab_lottery.alpha_vs_equal_weight`` measures each draw on the days it and the
+    control both have a return inside ``start`` .. ``end``. A draw still warming up
+    (a 252-day lookback, a thin early universe) starts later than the window, so its
+    alpha covers fewer days than the group's. This records how many do and the latest
+    start, so a frozen read shows whether the 200 alphas share the group's window. It
+    is a measurement only: the guard's verdict is unchanged. Never raises.
+    """
+    try:
+        ctrl = lab_lottery._slice(control.returns, start, end)
+        if ctrl.empty:
+            return {"window_first_day": None, "n_draws_start_late": None, "latest_draw_start": None,
+                    "reason": "the control has no return in the window"}
+        first_day = ctrl.index[0]
+        late, latest = 0, None
+        for b in books.values():
+            r = lab_lottery._slice(b.returns, start, end)
+            common = r.index.intersection(ctrl.index)
+            if len(common) == 0:
+                continue
+            d0 = common.min()
+            if d0 > first_day:
+                late += 1
+                latest = d0 if latest is None or d0 > latest else latest
+        return {"window_first_day": str(pd.Timestamp(first_day).date()), "n_draws_start_late": int(late),
+                "latest_draw_start": str(pd.Timestamp(latest).date()) if latest is not None else None,
+                "reason": None}
+    except Exception as exc:  # noqa: BLE001 - a diagnostic must never fail a read
+        return {"window_first_day": None, "n_draws_start_late": None, "latest_draw_start": None,
+                "reason": f"unavailable: {type(exc).__name__}"}
 
 
 def run_l11(data: Dict[str, Any], u: Dict[str, Any], ew_universe: Dict[str, Any], facts: Dict[str, Any],
