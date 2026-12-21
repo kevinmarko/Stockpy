@@ -1229,3 +1229,14 @@ on one bar series, with a re-score tool) once that lands.
   admitted FMP job (a refusal exits 75, nothing frozen), never from L7's partial nightly pickle; and its read
   carries wave 2's 200-draw lottery guard through L11's shared builder (#1746). Detail:
   [l13_announcement_return.md](l13_announcement_return.md), review note of the same date.
+- 2026-12-21, batch review 32 (nothing above is edited; no wave-2 result was read; the wave-2 groups had not
+  frozen a read yet). Two changes to the wave-2 lottery block every L11 to L13 read carries
+  (`scripts/lab_backtest.py::wave2_lottery_block`); the registered guard
+  (`validation/lab_lottery.py::wave2_lottery_guard`, its table, seed, bar and rule) is unchanged:
+  (a) the block records `draw_window`: the window's first day, how many of the 200 draws start after it (a
+  draw still warming up, such as a 252-day lookback or a thin early universe, is measured on fewer days than
+  the group) and the latest such start. It is a measurement beside the verdict, never part of it (br020).
+  (b) A read with no comparison start (the arms never co-invested, so `t0` is None) gets an **unavailable**
+  lottery guard, never a pass or a fail: before, the draws and the group were measured over their whole
+  histories, not the group's window. L11 already returned before reaching the guard in that case; L12 and L13
+  did not (br021). Detail: `docs/known_issues/batch_review_32_fixes_2026_12.md`.

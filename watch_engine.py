@@ -604,26 +604,33 @@ def digest_watch_alerts(
         if threshold <= 0 or len(alerts) <= threshold:
             return list(alerts)
         groups: Dict[str, List[str]] = {}
+        group_rank: Dict[str, int] = {}
         kinds: Dict[str, int] = {}
         for a in alerts:
-            groups.setdefault(_digest_group(a), []).append(a.symbol)
+            g = _digest_group(a)
+            groups.setdefault(g, []).append(a.symbol)
+            group_rank[g] = max(group_rank.get(g, 0), _priority_rank(a.priority))
             kinds[a.rule_type] = kinds.get(a.rule_type, 0) + 1
         n = len(alerts)
         kind_txt = ", ".join(
             f"{c} {k.replace('_', ' ')}" for k, c in sorted(kinds.items(), key=lambda kv: (-kv[1], kv[0]))
         )
         lines = [f"{n} watch alerts this cycle ({kind_txt})."]
-        for group, syms in sorted(groups.items(), key=lambda kv: (-len(kv[1]), kv[0])):
-            uniq = sorted(dict.fromkeys(syms))
+        # Highest-priority groups first, then the largest (batch review 32 br017:
+        # truncation cuts from the end, so a lone high-priority alert must never
+        # sit there); counts are distinct symbols, the names shown (br018).
+        uniq_by_group = {g: sorted(dict.fromkeys(syms)) for g, syms in groups.items()}
+        for group, uniq in sorted(uniq_by_group.items(),
+                                  key=lambda kv: (-group_rank[kv[0]], -len(kv[1]), kv[0])):
             shown = ", ".join(uniq[:_DIGEST_SYMBOLS_PER_LINE])
             more = f" +{len(uniq) - _DIGEST_SYMBOLS_PER_LINE} more" if len(uniq) > _DIGEST_SYMBOLS_PER_LINE else ""
-            lines.append(f"{group} ({len(syms)}): {shown}{more}")
+            lines.append(f"{group} ({len(uniq)}): {shown}{more}")
         body = "\n".join(lines)
         if len(body) > _DIGEST_MAX_CHARS:
             body = body[: _DIGEST_MAX_CHARS - 40].rsplit("\n", 1)[0] + "\n(truncated: see the dashboard)"
         priority = max((a.priority for a in alerts), key=_priority_rank)
         detail = "digest of " + str(n) + ": " + "; ".join(
-            f"{g}={len(s)}" for g, s in sorted(groups.items())
+            f"{g}={len(u)}" for g, u in sorted(uniq_by_group.items())
         )
         logger.info("Watch alerts: %d alerts this cycle sent as one digest (threshold %d).", n, threshold)
         return [WatchAlert(

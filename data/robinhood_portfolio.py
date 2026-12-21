@@ -761,6 +761,22 @@ def _read_auto_refresh_state() -> dict:
         return {}
 
 
+def _is_login_in_progress(exc: BaseException) -> bool:
+    """True for ``data.robinhood_login.RobinhoodLoginInProgress`` (anywhere in
+    the cause chain). Never raises."""
+    try:
+        from data.robinhood_login import RobinhoodLoginInProgress
+    except Exception:  # noqa: BLE001
+        return False
+    seen = 0
+    while exc is not None and seen < 5:
+        if isinstance(exc, RobinhoodLoginInProgress):
+            return True
+        exc = exc.__cause__ or exc.__context__
+        seen += 1
+    return False
+
+
 def _record_auto_refresh_failure(now_utc: datetime, exc: BaseException) -> None:
     """Remember that today's (ET) unattended login failed. Never raises."""
     try:
@@ -786,6 +802,41 @@ def _clear_auto_refresh_failure() -> None:
         logger.warning("Robinhood auto-refresh state not cleared (%s).", exc)
 
 
+#: The daemon's scheduled-login state file (desktop/daemon_runtime.py
+#: ``_SCHEDULED_LOGIN_STATE_FILENAME``), read here as plain JSON so this module
+#: stays off the daemon's import graph.
+_SCHEDULED_LOGIN_STATE_FILENAME = "robinhood_scheduled_login_state.json"
+#: Scheduled-login outcomes that mean today's morning prompt was sent and not
+#: approved (``data.robinhood_login.LoginState`` end states other than success).
+_SCHEDULED_LOGIN_UNANSWERED = frozenset({"timeout", "failed", "cancelled"})
+
+
+def _scheduled_login_state_path() -> Path:
+    return Path(_settings.OUTPUT_DIR) / _SCHEDULED_LOGIN_STATE_FILENAME
+
+
+def _scheduled_login_unanswered_on(day_iso: str) -> bool:
+    """True when the daemon's scheduled login ran on ``day_iso`` (ET) and ended
+    unanswered or failed. Missing or unreadable state -> False. Never raises.
+
+    Batch review 32 br001: the scheduled login's failure was not counted by
+    rule 3, so after an unanswered 08:40 prompt the next cycle sent a second
+    prompt and blocked for ``RH_LOGIN_DEADLINE_SECONDS``.
+    """
+    try:
+        path = _scheduled_login_state_path()
+        if not path.exists():
+            return False
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return False
+        return (str(data.get("last_attempted_et_date") or "") == day_iso
+                and str(data.get("last_outcome") or "") in _SCHEDULED_LOGIN_UNANSWERED)
+    except Exception as exc:  # noqa: BLE001 -- unreadable state = nothing recorded
+        logger.debug("scheduled-login state unreadable (%s); treating as none.", exc)
+        return False
+
+
 def _auto_refresh_login_allowed(now_utc: datetime) -> tuple[bool, str]:
     """Whether an UNATTENDED (non-forced) Tier-3 login may start now.
 
@@ -802,7 +853,9 @@ def _auto_refresh_login_allowed(now_utc: datetime) -> tuple[bool, str]:
        morning prompt. An unparseable time skips this rule, as the daemon
        treats it as "scheduled login disabled".
     3. At most one failed unattended attempt per ET day; a successful live
-       fetch from any path clears it.
+       fetch from any path clears it. The daemon's scheduled login counts as
+       that attempt: when it ended unanswered (timeout, failed, cancelled)
+       today, no further unattended login runs (batch review 32 br001).
 
     ``force=True`` callers never reach this. Returns ``(allowed, reason)``.
     """
@@ -824,10 +877,30 @@ def _auto_refresh_login_allowed(now_utc: datetime) -> tuple[bool, str]:
             if (now_et.hour, now_et.minute) < hm:
                 return False, (f"auto-refresh login held until the scheduled login at "
                                f"{hm[0]:02d}:{hm[1]:02d} ET")
+    if _scheduled_login_unanswered_on(today.isoformat()):
+        return False, ("auto-refresh login held: today's scheduled login prompt "
+                       f"({today.isoformat()}) went unanswered; Settings → Brokers → Refresh still works")
     if _read_auto_refresh_state().get("failed_et_date") == today.isoformat():
         return False, ("auto-refresh login held: an unattended login already went unanswered "
                        f"today ({today.isoformat()}); Settings → Brokers → Refresh still works")
     return True, ""
+
+
+def _log_served_snapshot_age(snapshot: Any, reason: str) -> None:
+    """Say how old the cached snapshot served without a live login is
+    (batch review 32 br003: the held path logged no age). WARNING past a day,
+    INFO otherwise; an unreadable age says so. Never raises."""
+    try:
+        age = snapshot.age_hours()
+        if age is None or not math.isfinite(float(age)):
+            logger.info("Serving the cached Robinhood snapshot (age unknown; %s).", reason)
+        elif float(age) > 24.0:
+            logger.warning("Serving a cached Robinhood snapshot %.1f h old (%s); holdings "
+                           "may be out of date until a login refreshes it.", float(age), reason)
+        else:
+            logger.info("Serving the cached Robinhood snapshot (age %.1f h).", float(age))
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("snapshot age unavailable: %s", exc)
 
 
 def fetch_account_snapshot(
@@ -949,12 +1022,14 @@ def fetch_account_snapshot(
                 from data.historical_store import HistoricalStore
                 _db_snap = HistoricalStore().latest_account_snapshot(raise_on_error=True)
                 if _db_snap is not None:
+                    _log_served_snapshot_age(_db_snap, reason)
                     return _db_snap
             except Exception as _exc:
                 _db_error = _exc
                 logger.debug("DB snapshot read failed, falling through: %s", _exc)
             cached = _read_cache()
             if cached is not None:
+                _log_served_snapshot_age(cached, reason)
                 return cached
             if _db_error is None and _CACHE_PATH.exists():
                 # The JSON cache file is there but did not parse (_read_cache
@@ -989,8 +1064,10 @@ def fetch_account_snapshot(
         return snapshot
     except Exception as exc:
         logger.error("Live Robinhood fetch failed: %s", exc)
-        if not force:
+        if not force and not _is_login_in_progress(exc):
             # Rule 3 of _auto_refresh_login_allowed: no more unattended tries today.
+            # A login already in progress elsewhere sent no prompt of ours, so
+            # it does not use up the day's attempt (batch review 32 br004).
             _record_auto_refresh_failure(_now_utc(), exc)
         if not allow_stale_fallback:
             raise
