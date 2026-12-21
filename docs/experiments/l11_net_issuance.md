@@ -333,6 +333,17 @@ or read. The rule above comes from the published issuance literature
   matches (`window_recomputed`, `window_matches_registered`), and acts on neither. No L11 read had been run or frozen
   when this was corrected. Nothing else in the note above changes.
 
+- 2026-12-21, operator decision on the comparison window (before any L11 read existed; nothing above is edited).
+  Asked directly, the operator chose **the first usable year as the primary comparison window** (first usable
+  year of the read's own coverage table, January 1 of it, 2012 on the real coverage pass), over the literal
+  registered 2010 floor of the correction note above. This **supersedes that note's window choice only**; the
+  note's other points stand (the usable-year test stays part of the STOP rule; no market-value cross-check).
+  What the read does: `comparison_start` is the session after the later of the first fill on or after that
+  floor at which `low_issuance` holds names and the control's first fill; `primary_floor`,
+  `primary_window_rule` and `registered_comparison_start` are recorded in the read. **The literal registered
+  start (the 2010 floor) is read beside it, exploratory, in the same frozen read** (`exploratory.from_registered_start`),
+  so neither window can be chosen after the fact, and the thin 2010 and 2011 quarters stay disclosed. The
+  Holm p, the gate and the guards use the primary window. Nothing else changes.
 - 2026-12-21, later (exploratory additions; nothing above is edited). The read gains an `exploratory_design_review`
   block, exploratory, decides nothing (no registered rule, arm, metric, guard, gate or decision changes; no guard, Holm family, gate, freeze check or decision reads it); added before any wave-2 read existed, at the operator's request after an independent design review. (1) `low_issuance_vs_rankable_equal_weight`: low_issuance's net d_t against an equal-weight book of
   every name L11 ranked at each quarterly rebalance (EDGAR-measured and in a sector peer group; `rankable_schedule`

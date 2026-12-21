@@ -1267,6 +1267,10 @@ on one bar series, with a re-score tool) once that lands.
   readable record), and a read-time universe short by at most N is not a reason, more than N still is; (2) an arm
   whose gate returned normally but with a missing or non-finite `dsr`, `sharpe` or `max_drawdown` (for example CPCV
   measuring no path) is refused, never frozen as a FAIL.
+
+- 2026-12-21 (L11's comparison window; the study file's dated note of the same date has the detail; no other rule
+  changes). The operator chose the first usable year, not the 2010 registered floor, as L11's primary window; the
+  registered start is read beside it, exploratory, in the same read. Made before any L11 read existed.
 - 2026-12-21, later (wave-2 exploratory additions; nothing above is edited). Each wave-2 read (L11 to L13) gains an
   `exploratory_design_review` block, exploratory, decides nothing (no registered rule, arm, metric, guard, gate or decision changes; no guard, Holm family, gate, freeze check or decision reads it); added before any wave-2 read existed, at the operator's request after an independent design review: lottery-null diagnostics in all three (the group's alpha rank among
   the 19 registered draws with a 63-session hold and top 100, and the guard's rule on gross alphas; "unavailable"
