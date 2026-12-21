@@ -285,6 +285,13 @@ def test_l11_read_report_shape_and_wave2_guards(env, capsys, lenient):  # noqa: 
                 "name_turnover", "us_gaap_fallback_by_rebalance"):
         assert key in ex
     assert ex["overlap_with_l8_value"].startswith("not computed")
+    # Operator, 2026-12-21: the primary window starts at the first usable year; the literal registered
+    # start is read beside it in the same read.
+    assert rep["primary_window_rule"].startswith("first usable year")
+    assert rep["primary_floor"] == rep["window_recomputed"]["start_date"]
+    assert rep["comparison_start"] >= rep["primary_floor"]
+    assert rep["registered_comparison_start"] <= rep["comparison_start"]
+    assert "d_t" in ex["from_registered_start"]
     lot = rep["guard_inputs"]["wave2_lottery"]
     assert lot["status"] == "unavailable" and lot["measurable"] is False and lot["n_strategies"] == 3
     assert "alphas" not in lot  # the guard reports alphas only when measured (3 draws stand in for 200)

@@ -1267,3 +1267,7 @@ on one bar series, with a re-score tool) once that lands.
   readable record), and a read-time universe short by at most N is not a reason, more than N still is; (2) an arm
   whose gate returned normally but with a missing or non-finite `dsr`, `sharpe` or `max_drawdown` (for example CPCV
   measuring no path) is refused, never frozen as a FAIL.
+
+- 2026-12-21 (L11's comparison window; the study file's dated note of the same date has the detail; no other rule
+  changes). The operator chose the first usable year, not the 2010 registered floor, as L11's primary window; the
+  registered start is read beside it, exploratory, in the same read. Made before any L11 read existed.
