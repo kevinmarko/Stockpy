@@ -119,6 +119,7 @@ _OVERRIDE_DOMAINS: Dict[str, str] = {
     "SECTOR_HEAT_SMOOTHING_SIGMA": "Sentiment/News/Attention",
     "SECTOR_HEAT_LOOKBACK_DAYS": "Sentiment/News/Attention",
     "SECTOR_HEAT_CACHE_TTL_SECONDS": "Sentiment/News/Attention",
+    "SECTOR_HEAT_MAX_SECONDS_PER_CYCLE": "Sentiment/News/Attention",
 
     # AI / LLM / RAG
     "RATIONALE_VERBOSITY": "AI/LLM/RAG",

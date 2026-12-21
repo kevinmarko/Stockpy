@@ -5018,6 +5018,20 @@ class Settings(BaseSettings):
             "sector is retried next cycle. 0 disables the cache."
         ),
     )
+    SECTOR_HEAT_MAX_SECONDS_PER_CYCLE: float = Field(
+        default=120.0,
+        ge=0.0,
+        description=(
+            "Wall-clock budget for the Sector Heat Factor's GDELT calls in one "
+            "cycle. compute_sector_heat_factors() stops starting new GDELT "
+            "calls once it is spent (each call's throttle wait, retry sleep "
+            "and request are also clamped to it), and a sector it did not "
+            "reach stays NaN for the cycle. Cached sectors are still served. "
+            "The default fits ~11 sectors at the 5 s GDELT spacing. 0 means "
+            "no budget (the old unbounded behaviour). Only consulted once "
+            "SECTOR_HEAT_ENABLED is True."
+        ),
+    )
 
     # --- Sector Selection Heat (data/sector_selection_heat.py) ---
     # A DIFFERENT feature from SECTOR_HEAT_* above despite the name overlap

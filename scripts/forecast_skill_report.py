@@ -323,8 +323,14 @@ def render_gate_text(report: Dict[str, Any]) -> str:
             fb = act.get("fallback_days", 0)
             adm = act.get("admitted_counts") or {}
             adm_txt = ", ".join(f"{m} {c}" for m, c in adm.items()) or "none"
+            # Activity counts every day the gate decided, sub-$1 and unscorable
+            # days included, so it can exceed the scored pairs above; say how
+            # many of them the comparison cannot score (batch review 31, br008).
+            unsc = int(act.get("unscorable_days") or 0)
+            unsc_txt = f", {unsc} unscorable" if unsc else ""
             lines.append(
-                f"  gate activity: {days} symbol-days recorded ({act.get('matured_days', 0)} matured); "
+                f"  gate activity (every decided day): {days} symbol-days recorded "
+                f"({act.get('matured_days', 0)} matured{unsc_txt}); "
                 f"fell back to naive on {fb} ({fb / days:.1%}); admitted: {adm_txt}"
             )
             lines.append(_admission_size_line(act))

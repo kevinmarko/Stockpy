@@ -4626,6 +4626,10 @@ class ForecastTracker:
           k >= 2 days, most common first) and ``unrecorded_days`` (rows that
           record no decision: not a fallback and ``gate_admitted`` NULL, e.g.
           written before F3 stored the columns; never counted as any k).
+          ``activity`` reads every gated_blend row, scorable or not (a sub-$1
+          or otherwise unscorable day is still a day the gate decided);
+          ``unscorable_days`` says how many of ``days`` the scored comparison
+          cannot use. ``models`` and ``head_to_head`` read scorable rows only.
 
         ``reason`` explains an empty result (never a fabricated number).
         Never raises (CONSTRAINT #6).
@@ -4641,7 +4645,7 @@ class ForecastTracker:
                          "admitted_counts": {}, "first_pending_due": None,
                          "admitted_size_counts": {}, "multi_model_days": 0,
                          "multi_model_symbols": 0, "multi_model_sets": {},
-                         "unrecorded_days": 0},
+                         "unrecorded_days": 0, "unscorable_days": 0},
             "reason": None,
         }
         try:
@@ -4652,26 +4656,36 @@ class ForecastTracker:
                 if "gate_fallback" not in cols:
                     result["reason"] = "ledger predates F3 (no gated_blend rows yet)"
                     return result
+                # Every row is read, each tagged with the scorable predicate
+                # (the same ``scorable_rows_sql`` fragment, evaluated as a
+                # column). ``activity`` counts the gate's decisions on EVERY
+                # day, sub-$1 and unscorable days included, because the live
+                # gate decided those too; the scored comparison below keeps
+                # only the scorable rows, as before (batch review 31, br008).
                 rows = conn.execute(
                     f"""SELECT id, symbol, model_name, forecast_ts, forecast_day,
-                              forecast_price, actual_price, gate_fallback, gate_admitted
+                              forecast_price, actual_price, gate_fallback, gate_admitted,
+                              (1{scorable_rows_sql(cols)}) AS scorable
                        FROM forecast_errors
                        WHERE horizon_days = ?
                          AND forecast_ts  >= ?
-                         AND model_name IN (?, ?, ?){scorable_rows_sql(cols)}""",  # nosec B608
+                         AND model_name IN (?, ?, ?)""",  # nosec B608
                     (int(horizon_days), since_iso, MODEL_NAIVE, MODEL_BLEND, MODEL_GATED_BLEND),
                 ).fetchall()
-            df = pd.DataFrame(
+            df_all = pd.DataFrame(
                 rows,
                 columns=["id", "symbol", "model_name", "forecast_ts", "forecast_day",
-                         "forecast_price", "actual_price", "gate_fallback", "gate_admitted"],
+                         "forecast_price", "actual_price", "gate_fallback", "gate_admitted",
+                         "scorable"],
             )
-            if df.empty:
+            if df_all.empty:
                 result["reason"] = "no gated_blend rows in window"
                 return result
-            df = _latest_row_per_day(df)
+            is_scorable = df_all["scorable"].fillna(0).astype(int) == 1
+            df = _latest_row_per_day(df_all[is_scorable].drop(columns=["scorable"]))
+            every_day = _latest_row_per_day(df_all.drop(columns=["scorable"]))
 
-            gated = df[df["model_name"] == MODEL_GATED_BLEND]
+            gated = every_day[every_day["model_name"] == MODEL_GATED_BLEND]
             activity = result["activity"]
             activity["days"] = int(len(gated))
             activity["matured_days"] = int(gated["actual_price"].notna().sum())
@@ -4705,6 +4719,11 @@ class ForecastTracker:
             activity["multi_model_symbols"] = len(multi_symbols)
             activity["multi_model_sets"] = dict(sorted(set_counts.items(), key=lambda kv: (-kv[1], kv[0])))
             activity["unrecorded_days"] = int(unrecorded)
+            scorable_days = set(zip(df.loc[df["model_name"] == MODEL_GATED_BLEND, "symbol"],
+                                    df.loc[df["model_name"] == MODEL_GATED_BLEND, "day"]))
+            activity["unscorable_days"] = int(sum(
+                1 for key in zip(gated["symbol"], gated["day"]) if key not in scorable_days
+            ))
             pending = gated[gated["actual_price"].isna()]
             if not pending.empty:
                 first_day = pd.to_datetime(pending["day"], errors="coerce").min()

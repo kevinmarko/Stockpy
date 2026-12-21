@@ -102,6 +102,8 @@ Higher `SECTOR_HEAT_SMOOTHING_SIGMA` trades responsiveness for smoothness.
 | `SECTOR_HEAT_ENABLED` | `False` | Master gate. `False` is a complete no-op — `compute_sector_heat_factors()` returns `{}` immediately with **no network call**, and `Sector_Heat_Factor` stays `NaN` for every row (byte-identical to the pre-existing PR #416 placeholder behavior). |
 | `SECTOR_HEAT_SMOOTHING_SIGMA` | `1.0` | Gaussian smoothing sigma applied to each sector's raw daily article-count series. |
 | `SECTOR_HEAT_LOOKBACK_DAYS` | `7` | Calendar days of GDELT article-volume history requested per sector per cycle. |
+| `SECTOR_HEAT_CACHE_TTL_SECONDS` | `21600` | How long a sector's computed value is reused (keyed by sector, lookback, sigma and ET date) before GDELT is asked again. `0` disables the cache. |
+| `SECTOR_HEAT_MAX_SECONDS_PER_CYCLE` | `120` | Wall-clock budget for the cycle's sector GDELT calls (added 2026-12-20, batch review 31 br018). Once spent, no further call starts and a sector not reached stays `NaN` for the cycle; each call's throttle wait, retry sleep and request are also clamped to it. Cached sectors are still served. `0` = no budget. |
 
 ## Causality (no lookahead)
 
@@ -128,6 +130,9 @@ raising or fabricating a value:
   `dashboard_df['sector'].map(sector_heat_map)` then leaves every ticker in
   that sector `NaN` (pandas `Series.map` returns `NaN` for an unmapped key)
   — other sectors' values are unaffected.
+- The cycle's sector budget (`SECTOR_HEAT_MAX_SECONDS_PER_CYCLE`) runs out →
+  the sectors not yet queried are absent (`NaN`) for that cycle, with one
+  INFO log line naming them; they are retried next cycle.
 - A ticker with no `sector` value (`NaN`/`""`/`"Unknown"`) is excluded from
   the sector list built for the GDELT query entirely, and therefore always
   reads `NaN` in this column.

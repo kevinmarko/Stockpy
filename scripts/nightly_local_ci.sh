@@ -48,8 +48,19 @@
 # (alerting.notify, ALERT_NTFY_TOPIC): green, red with the failing tests, or deferred with the
 # reason. It never changes the exit code. NIGHTLY_CI_NOTIFY=0 turns it off.
 #
+# A RUN THAT NEVER FINISHES still gets a push (batch review 31, br004):
+#   * SIGTERM / SIGINT / SIGHUP (a launchd stop, a shutdown, Ctrl-C): a trap stops the
+#     suite, writes the end line and last_status (exit=128+signal), and sends "killed".
+#     The suite runs as a background child the script waits on, so the trap runs at once
+#     instead of after the suite ends.
+#   * SIGKILL, a crash or a reboot cannot be trapped. Each run writes
+#     <LOG_DIR>/running ("<stamp> pid=<pid> log=<path>") at the start and removes it at
+#     the end; the NEXT run that finds it with no live nightly process behind it appends
+#     an end line to that log and sends "unfinished". last_status is left as it was (the
+#     exit code of a killed process is unknown, so none is written).
+#
 # Exit code: the exit code of `make local-ci` (0 = every step passed), 0 for a deferred run,
-# or 1 if the log directory cannot be created.
+# 128+signal for a run stopped by a caught signal, or 1 if the log directory cannot be created.
 # =============================================================================
 
 set -u
@@ -82,6 +93,89 @@ PRECHECK_WAIT="${NIGHTLY_CI_PRECHECK_WAIT_SECONDS:-3600}"
 CI_ARGS="--profile nightly --max-workers $MAX_WORKERS --precheck-gib $MIN_FREE_GIB --precheck-wait $PRECHECK_WAIT"
 EX_DEFERRED=75
 
+NOTIFY="${NIGHTLY_CI_NOTIFY:-1}"
+NOTIFY_SCRIPT="$REPO_ROOT/scripts/nightly_ci_notify.py"
+RUNNING="$LOG_DIR/running"
+
+# notify <log> <result>: one push through scripts/nightly_ci_notify.py, output to <log>.
+# Never changes the exit code. NIGHTLY_CI_NOTIFY=0 turns it off; with no
+# ALERT_NTFY_TOPIC it sends nothing.
+notify() {
+    if [ "$NOTIFY" = "1" ] && [ -x "$PYTHON" ] && [ -f "$NOTIFY_SCRIPT" ]; then
+        "$PYTHON" "$NOTIFY_SCRIPT" --log "$1" --result "$2" >>"$1" 2>&1 || true
+    elif [ "$NOTIFY" = "1" ]; then
+        # Say so in the log: no push must never read as "no news, so green".
+        echo "nightly notify: skipped (python $PYTHON or $NOTIFY_SCRIPT missing)" >>"$1"
+    fi
+}
+
+# ── A previous run that never finished (SIGKILL, crash, reboot) ──
+# Its marker is still here. If the pid in it is not a live nightly_local_ci.sh (a
+# concurrent run is left alone), close its log with an end line and push "unfinished".
+if [ -f "$RUNNING" ]; then
+    PREV_LINE="$(head -n 1 "$RUNNING" 2>/dev/null)"
+    PREV_PID="$(printf '%s\n' "$PREV_LINE" | sed -n 's/.* pid=\([0-9][0-9]*\) .*/\1/p')"
+    PREV_LOG="$(printf '%s\n' "$PREV_LINE" | sed -n 's/.* log=\(.*\)$/\1/p')"
+    PREV_ALIVE=0
+    if [ -n "$PREV_PID" ] && ps -p "$PREV_PID" -o command= 2>/dev/null | grep -q 'nightly_local_ci.sh'; then
+        PREV_ALIVE=1
+    fi
+    if [ "$PREV_ALIVE" = "0" ]; then
+        if [ -n "$PREV_LOG" ] && [ -f "$PREV_LOG" ]; then
+            {
+                echo ""
+                echo "nightly local CI: end (found $(date '+%Y-%m-%d %H:%M:%S %Z') by the next run) exit=unfinished (the run never finished: SIGKILL, a crash or a restart)"
+            } >>"$PREV_LOG"
+            notify "$PREV_LOG" unfinished
+        fi
+        rm -f "$RUNNING"
+    fi
+fi
+echo "$STAMP pid=$$ log=$LOG" >"$RUNNING"
+
+# ── Stop signals: end the run honestly instead of silently ──
+CHILD=""
+# kill_tree <pid>: SIGTERM the process and everything under it, deepest first. A
+# background child of a non-interactive script ignores SIGINT, and make does not pass
+# a signal on to its recipe, so each process is signalled itself.
+kill_tree() {
+    local kid
+    for kid in $(pgrep -P "$1" 2>/dev/null); do
+        kill_tree "$kid"
+    done
+    kill -TERM "$1" 2>/dev/null
+}
+on_signal() {
+    local sig="$1" code="$2"
+    trap - TERM INT HUP
+    if [ -n "$CHILD" ]; then
+        kill_tree "$CHILD"
+    fi
+    {
+        echo ""
+        echo "nightly local CI: end $(date '+%Y-%m-%d %H:%M:%S %Z') exit=$code (stopped by SIG$sig before it finished)"
+    } >>"$LOG"
+    ln -sf "$LOG" "$LOG_DIR/latest.log"
+    echo "$STAMP exit=$code log=$LOG" >"$LOG_DIR/last_status"
+    notify "$LOG" killed
+    if grep -q " pid=$$ " "$RUNNING" 2>/dev/null; then rm -f "$RUNNING"; fi
+    exit "$code"
+}
+trap 'on_signal TERM 143' TERM
+trap 'on_signal INT 130' INT
+trap 'on_signal HUP 129' HUP
+
+# run_child <cmd...>: run it as a background child and wait, so a caught signal
+# interrupts the wait and the trap runs now, not when the child ends.
+run_child() {
+    "$@" &
+    CHILD=$!
+    wait "$CHILD"
+    local rc=$?
+    CHILD=""
+    return $rc
+}
+
 {
     echo "nightly local CI: start $(date '+%Y-%m-%d %H:%M:%S %Z')"
     echo "repo: $REPO_ROOT"
@@ -107,14 +201,14 @@ elif [ ! -x "$PYTHON" ]; then
     echo "$STAMP skipped (no .venv) log=$LOG" >"$REGEN_STATUS"
 else
     echo "settings artifacts: start $(date '+%H:%M:%S')" >>"$LOG"
-    "$PYTHON" "$REPO_ROOT/scripts/regenerate_settings_artifacts.py" --push >>"$LOG" 2>&1
+    run_child "$PYTHON" "$REPO_ROOT/scripts/regenerate_settings_artifacts.py" --push >>"$LOG" 2>&1
     REGEN_RC=$?
     echo "settings artifacts: exit=$REGEN_RC" >>"$LOG"
     echo "$STAMP exit=$REGEN_RC log=$LOG" >"$REGEN_STATUS"
 fi
 echo "" >>"$LOG"
 
-make local-ci ARGS="$CI_ARGS" >>"$LOG" 2>&1
+run_child make local-ci ARGS="$CI_ARGS" >>"$LOG" 2>&1
 RC=$?
 # make turns any failing recipe into its own exit 2, so local_ci.py's EX_DEFERRED (75) never
 # reaches $RC through make. local_ci.py prints "== deferred, nothing ran: <why>" only on that
@@ -137,18 +231,14 @@ else
     if [ "$RC" -eq 0 ]; then RESULT=green; else RESULT=red; fi
 fi
 
+# The run has ended: from here a stop signal no longer means "did not finish".
+trap - TERM INT HUP
+if grep -q " pid=$$ " "$RUNNING" 2>/dev/null; then rm -f "$RUNNING"; fi
+
 # ── Push the result to the operator's phone (ntfy) ──
 # scripts/nightly_ci_notify.py reads this run's log and sends one alerting.notify push
-# (green / red with the failing tests / deferred with the reason). It never changes this
-# job's exit code. NIGHTLY_CI_NOTIFY=0 turns it off; with no ALERT_NTFY_TOPIC it sends nothing.
-NOTIFY="${NIGHTLY_CI_NOTIFY:-1}"
-NOTIFY_SCRIPT="$REPO_ROOT/scripts/nightly_ci_notify.py"
-if [ "$NOTIFY" = "1" ] && [ -x "$PYTHON" ] && [ -f "$NOTIFY_SCRIPT" ]; then
-    "$PYTHON" "$NOTIFY_SCRIPT" --log "$LOG" --result "$RESULT" >>"$LOG" 2>&1 || true
-elif [ "$NOTIFY" = "1" ]; then
-    # Say so in the log: no push must never read as "no news, so green".
-    echo "nightly notify: skipped (python $PYTHON or $NOTIFY_SCRIPT missing)" >>"$LOG"
-fi
+# (green / red with the failing tests / deferred with the reason).
+notify "$LOG" "$RESULT"
 
 find "$LOG_DIR" -name 'nightly_ci_*.log' -type f -mtime +30 -delete 2>/dev/null
 

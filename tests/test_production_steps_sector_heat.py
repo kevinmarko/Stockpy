@@ -139,3 +139,30 @@ class TestApplySectorHeatFactor:
             with patch("data.sentiment_sources.compute_sector_heat_factors", return_value={}):
                 _apply_sector_heat_factor(df)
         assert df["Sector_Heat_Factor"].isna().all()
+
+
+class TestSectorHeatBudgetReview31:
+    """Batch review 31, br018: the pipeline hands compute_sector_heat_factors
+    a deadline SECTOR_HEAT_MAX_SECONDS_PER_CYCLE from now; 0 means none."""
+
+    def _run(self, budget):
+        import time as _time
+
+        df = _df([{"Symbol": "AAPL", "sector": "Technology"}])
+        with patch("settings.settings.SECTOR_HEAT_ENABLED", True), \
+             patch("settings.settings.SECTOR_HEAT_MAX_SECONDS_PER_CYCLE", budget):
+            with patch(
+                "data.sentiment_sources.compute_sector_heat_factors", return_value={"Technology": 1.0},
+            ) as mock_compute:
+                before = _time.monotonic()
+                _apply_sector_heat_factor(df)
+                after = _time.monotonic()
+        return mock_compute.call_args.kwargs["deadline"], before, after
+
+    def test_a_budget_becomes_a_deadline(self):
+        deadline, before, after = self._run(120.0)
+        assert before + 120.0 <= deadline <= after + 120.0
+
+    def test_zero_means_no_deadline(self):
+        deadline, _b, _a = self._run(0.0)
+        assert deadline is None

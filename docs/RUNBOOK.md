@@ -2513,6 +2513,17 @@ run log and otherwise ignored. `NIGHTLY_CI_NOTIFY=0` in the plist's `Environment
 off, and with no topic configured nothing is sent. It needs no reinstall: the plist runs the
 wrapper from the checkout, so a pull is enough.
 
+**A run that never finishes is pushed too (since 2026-12-20, batch review 31 br004).** A stop
+signal (SIGTERM from a launchd stop or a shutdown, SIGINT, SIGHUP) is trapped: the wrapper stops
+the suite and everything under it, writes the end line and `last_status` as `exit=143` (130, 129),
+and sends a high-priority "KILLED (did not finish)" push naming anything that failed before the
+stop. SIGKILL, a crash or a restart cannot be trapped, so each run writes
+`logs/nightly_ci/running` ("<stamp> pid=<pid> log=<path>") at the start and removes it at the end.
+The next run that finds it with no live `nightly_local_ci.sh` behind that pid appends an
+`exit=unfinished` end line to the old log and sends "UNFINISHED (previous run)". `last_status` is
+not rewritten for that run (the killed process's exit code is unknown). A red push's pytest
+counts line is the one printed under the failing step, labelled with it (br005).
+
 To change a threshold, add it to the installed plist's `EnvironmentVariables` (e.g.
 `NIGHTLY_CI_MAX_WORKERS`) and `launchctl unload` / `load` it again.
 

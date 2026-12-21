@@ -408,3 +408,128 @@ def test_testing_health_reads_disabled_regeneration(tmp_path):
     _run_wrapper(tmp_path, 0, extra_env={"NIGHTLY_REGEN_SETTINGS_ARTIFACTS": "0"})
     block, _ = th.nightly_ci(tmp_path / "data_root")
     assert block["settings_artifacts"] == {"result": "skipped", "reason": "disabled"}
+
+
+# ── A run that never finishes still gets a push (batch review 31, br004) ────────
+
+def _checkout_with_stubs(tmp_path: Path, make_body: str) -> tuple[Path, dict, Path]:
+    """A copy of the wrapper with a recording stub .venv python, the notify
+    script present, and a fake make running ``make_body``."""
+    checkout = tmp_path / "checkout"
+    (checkout / "scripts").mkdir(parents=True)
+    script = checkout / "scripts" / "nightly_local_ci.sh"
+    shutil.copy2(WRAPPER, script)
+    (checkout / "scripts" / "nightly_ci_notify.py").write_text("# stub\n")
+    venv_bin = checkout / ".venv" / "bin"
+    venv_bin.mkdir(parents=True)
+    stub = venv_bin / "python3"
+    stub.write_text(
+        "#!/bin/bash\n"
+        'if [ "$1" = "-c" ]; then exit 1; fi\n'
+        f'echo "venv python called with: $*" >> "{tmp_path}/python_calls"\n'
+        "exit 0\n"
+    )
+    stub.chmod(0o755)
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    fake_make = bin_dir / "make"
+    fake_make.write_text("#!/bin/bash\n" + make_body)
+    fake_make.chmod(0o755)
+    env = {
+        "PATH": f"{bin_dir}:/usr/bin:/bin",
+        "HOME": str(tmp_path / "home"),
+        "LOCAL_DATA_ROOT": str(tmp_path / "data_root"),
+        "NIGHTLY_REGEN_SETTINGS_ARTIFACTS": "0",
+    }
+    return script, env, tmp_path / "data_root" / "logs" / "nightly_ci"
+
+
+def _wait_for(predicate, timeout: float = 20.0) -> bool:
+    import time
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        if predicate():
+            return True
+        time.sleep(0.05)
+    return False
+
+
+def _alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    return True
+
+
+@pytest.mark.skipif(not Path("/bin/bash").exists() or not shutil.which("pgrep"),
+                    reason="needs /bin/bash and pgrep")
+def test_sigterm_ends_the_run_with_a_killed_push_and_stops_the_suite(tmp_path):
+    import signal
+
+    pidfile = tmp_path / "suite.pid"
+    # The fake suite: a long sleep under make, as pytest runs under local_ci.py.
+    script, env, log_dir = _checkout_with_stubs(
+        tmp_path, f'sleep 60 &\necho $! > "{pidfile}"\nwait\n',
+    )
+    proc = subprocess.Popen(["/bin/bash", str(script)], env=env,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        assert _wait_for(lambda: pidfile.exists() and pidfile.read_text().strip()), "suite never started"
+        suite_pid = int(pidfile.read_text().strip())
+        assert (log_dir / "running").exists()
+        proc.send_signal(signal.SIGTERM)
+        proc.wait(timeout=20)  # at once, not after the 60 s suite
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+    assert proc.returncode == 143, proc.stderr.read()
+    assert _wait_for(lambda: not _alive(suite_pid), 10.0), "the suite kept running"
+    assert "exit=143" in (log_dir / "last_status").read_text()
+    log = sorted(log_dir.glob("nightly_ci_*.log"))[0].read_text()
+    assert "exit=143 (stopped by SIGTERM before it finished)" in log
+    assert any("--result killed" in c for c in _notify_calls(tmp_path))
+    assert not (log_dir / "running").exists()
+
+
+@pytest.mark.skipif(not Path("/bin/bash").exists(), reason="needs /bin/bash")
+def test_a_previous_run_that_never_finished_gets_an_unfinished_push(tmp_path):
+    script, env, log_dir = _checkout_with_stubs(tmp_path, "exit 0\n")
+    log_dir.mkdir(parents=True)
+    old_log = log_dir / "nightly_ci_20261219_203000.log"
+    old_log.write_text("nightly local CI: start 2026-12-19 20:30:00 EST\nhead: abc1234 (main)\n")
+    # pid 999999 is no live nightly_local_ci.sh: a SIGKILLed or rebooted run.
+    (log_dir / "running").write_text(f"20261219_203000 pid=999999 log={old_log}\n")
+    proc = subprocess.run(["/bin/bash", str(script)], env=env, capture_output=True,
+                          text=True, timeout=60)
+    assert proc.returncode == 0, proc.stderr
+    calls = _notify_calls(tmp_path)
+    assert any("--result unfinished" in c and str(old_log) in c for c in calls)
+    assert any("--result green" in c for c in calls)
+    assert "exit=unfinished" in old_log.read_text()
+    assert not (log_dir / "running").exists()
+    assert "exit=0" in (log_dir / "last_status").read_text()
+
+
+@pytest.mark.skipif(not Path("/bin/bash").exists(), reason="needs /bin/bash")
+def test_a_concurrent_live_run_is_not_reported_unfinished(tmp_path):
+    script, env, log_dir = _checkout_with_stubs(tmp_path, "exit 0\n")
+    log_dir.mkdir(parents=True)
+    other_log = log_dir / "nightly_ci_20261220_203000.log"
+    other_log.write_text("nightly local CI: start\n")
+    # A live process whose command line names nightly_local_ci.sh.
+    other = tmp_path / "other" / "nightly_local_ci.sh"
+    other.parent.mkdir()
+    other.write_text("#!/bin/bash\nsleep 30\n")
+    other.chmod(0o755)
+    live = subprocess.Popen(["/bin/bash", str(other)])
+    try:
+        (log_dir / "running").write_text(f"20261220_203000 pid={live.pid} log={other_log}\n")
+        proc = subprocess.run(["/bin/bash", str(script)], env=env, capture_output=True,
+                              text=True, timeout=60)
+    finally:
+        live.kill()
+        live.wait(timeout=10)
+    assert proc.returncode == 0, proc.stderr
+    assert not any("--result unfinished" in c for c in _notify_calls(tmp_path))
+    assert "exit=unfinished" not in other_log.read_text()
