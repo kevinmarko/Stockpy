@@ -126,6 +126,21 @@ GROUP_ORDER += ("l12",)
 BARS_FAMILY["l12"] = "from2005"
 # --- end L12
 
+# --- L11 (net share issuance; operator go-ahead 2026-12-21, l11_net_issuance.md), appended so
+# the entries above stay untouched. Its bars are the from2005 snapshot its coverage pass used;
+# its trimmed EDGAR share counts have their own dated cache (never L3's or L8's file). It is in
+# wave 2's Holm family (lab_guards.WAVE2_GROUP_FILES): its guard B is the 200-draw lottery its
+# read carries, so it never needs L9's window, and L9's read never waits for it.
+GROUP_ORDER += ("l11",)
+BARS_FAMILY["l11"] = "from2005"
+EXTRA_CACHES["l11"] = ("--facts-cache", "l11_facts")
+# --- end L11
+
+
+def is_wave2(study: str) -> bool:
+    """Whether ``study`` is in wave 2's Holm family (L11 to L13)."""
+    return lab_guards.family_of(bt.STUDY_FILES.get(study)) == "wave2"
+
 LOG_FILE = "lab_guards_log.jsonl"
 CANDIDATES_FILE = "lab_candidates.txt"
 EXCLUSIONS_FILE = "lab_exclusions.txt"
@@ -446,8 +461,11 @@ class Scheduler:
             return None, "L9's frozen coverage has no common start"
         return str(start), None
 
-    def freeze_read(self, study: str, end: date, guard_start: str) -> bool:
-        argv = self.argv(study, end, "--freeze", "--guard-window-start", guard_start)
+    def freeze_read(self, study: str, end: date, guard_start: Optional[str]) -> bool:
+        # A wave-2 read carries its own 200-draw guard; L9's start only places its
+        # (log-only) e_t_vs_equal_weight block, so it is passed when known.
+        extra = ("--freeze",) + (("--guard-window-start", guard_start) if guard_start else ())
+        argv = self.argv(study, end, *extra)
         if self.pit_release_path(study).exists():
             argv.append("--accept-pit-coverage")
         if self.dry_run:
@@ -615,6 +633,7 @@ class Scheduler:
             # in/out rules (lab_guards.l4_random_rules_guard) and never reads L9's window, so an
             # L9 window failure must not hold L4's guard line and draft note. Only the L9 window
             # build is skipped; the read's own readability check and the dry-run stop stay.
+            # A wave-2 group (L11) likewise: its guard B is the 200-draw lottery its read carries.
             if self.dry_run:
                 return
             rep0, err0 = lab_guards.read_frozen(self.output_dir, file_name(study))
@@ -688,7 +707,7 @@ class Scheduler:
                     self.emit(Event(study, "waiting", "freeze held by the point-in-time coverage flag; "
                                     f"with the operator (--release-pit-coverage {study})", push=False))
                     continue
-                if guard_start is None:
+                if guard_start is None and not is_wave2(study):
                     # A read frozen without guard B's window could never pass it.
                     self.emit(Event(study, "waiting", guard_why or "L9's common start unknown", push=False))
                     continue

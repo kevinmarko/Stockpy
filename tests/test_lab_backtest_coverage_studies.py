@@ -329,15 +329,14 @@ def test_l11_text_lines_name_the_stop_rule_and_the_columns(env, capsys, no_books
     assert "Usable years (" in out and "measured" in out and "no prior" in out
 
 
-def test_l11_has_no_return_path_freeze_or_scheduler_entry(env, capsys):  # noqa: F811
-    assert _main(env, "l11") == 1
-    assert "only --coverage-only runs" in capsys.readouterr().err
-    assert _main(env, "l11", "--freeze") == 1
+def test_l11_coverage_only_never_freezes_and_the_read_is_scheduled(env, capsys):  # noqa: F811
+    # Since the operator's go-ahead of 2026-12-21 L11 has a read (tests/test_lab_l11_books.py);
+    # its coverage pass still never freezes, and the scheduler drives the read.
     assert _main(env, "l11", "--coverage-only", "--freeze") == 1
     assert not (env["out"] / "lab_studies" / "l11_net_issuance_backtest.json").exists()
     from scripts import lab_scheduler
 
-    assert "l11" not in lab_scheduler.GROUP_ORDER and "l11" not in lab_scheduler.BARS_FAMILY
+    assert "l11" in lab_scheduler.GROUP_ORDER and lab_scheduler.BARS_FAMILY["l11"] == "from2005"
 
 
 def test_l11_facts_cache_uses_its_own_kind_and_retries_failures(env, capsys, tmp_path):  # noqa: F811
