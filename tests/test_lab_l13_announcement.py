@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import zlib
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -284,7 +285,8 @@ def test_l13_is_registered_for_coverage_read_freeze_and_the_scheduler():  # noqa
     assert "l13" in bt.COVERAGE_STUDIES and bt.STUDY_FILES["l13"] == "l13_announcement_return"
     assert "l13" not in bt.COVERAGE_ONLY_STUDIES and bt.FETCHED_INPUTS["l13"] == ("events",)
     assert "l13" in lab_scheduler.GROUP_ORDER and lab_scheduler.BARS_FAMILY["l13"] == "from2004"
-    assert lab_scheduler.EXTRA_CACHES["l13"] == ("--events-cache", "l7_events")
+    assert lab_scheduler.EXTRA_CACHES["l13"] == ("--events-cache", "l13_events")
+    assert lab_scheduler.STORE_FILES["l13"] == (("--events-store", "l7_events_store.json"),)
     from scripts import lab_guards
 
     assert lab_guards.family_of("l13_announcement_return") == "wave2"
@@ -327,7 +329,17 @@ def test_l13_text_lines_print_counts_only(env, capsys, no_books):  # noqa: F811
     assert "Primary" not in out and "Gate" not in out and "Sharpe" not in out
 
 
-def test_l13_read_scores_raw_d_t_gates_both_arms_and_carries_the_wave2_guards(env, capsys):  # noqa: F811
+@pytest.fixture()
+def few_draws(monkeypatch):
+    """Three registered wave-2 strategies stand in for the 200 (speed): the guard is then unavailable."""
+    from validation import lab_lottery
+
+    few = lab_lottery.draw_wave2_strategies()[:3]
+    real = bt.wave2_lottery_books
+    monkeypatch.setattr(bt, "wave2_lottery_books", lambda *a, **k: real(*a, **{**k, "strategies": few}))
+
+
+def test_l13_read_scores_raw_d_t_gates_both_arms_and_carries_the_wave2_guards(env, capsys, few_draws):  # noqa: F811
     code = _main(env, "l13", "--json", harness_cls=FakeHarness)
     rep = json.loads(capsys.readouterr().out)
     assert code == 2  # a 30-name universe is short of 500
@@ -343,16 +355,20 @@ def test_l13_read_scores_raw_d_t_gates_both_arms_and_carries_the_wave2_guards(en
         assert key in ex
     ov = ex["overlap_with_l7_top_surprise"]
     assert ov["both"] <= min(ov["top_ear_in_common"], ov["top_surprise_in_common"])
-    # The 200-draw lottery books are a follow-up (shared builder): the guard is unavailable, never a fail.
-    assert "wave2_lottery" not in rep["guard_inputs"]
-    assert rep["guard_inputs"]["wave2_lottery_status"].startswith("unavailable")
+    # Guard B: the shared wave-2 lottery (three registered strategies stand in for the 200 here, so it is
+    # unavailable, never a fail) with the table's provenance; no per-strategy alphas are kept.
+    lot = rep["guard_inputs"]["wave2_lottery"]
+    assert lot["metric"] == "alpha_vs_equal_weight" and "alphas" not in lot
+    assert lot["status"] == "unavailable" and lot["measurable"] is False and lot["n_strategies"] == 3
+    assert lot["table"]["n_strategies"] == 3 and lot["table"]["table_registered"] is False
+    assert len(lot["table"]["strategy_ids_sha256"]) == 16
     g = rep["guards"]
     assert g["wave"] == "wave2" and g["m"] == 3 and "l13_announcement_return" in g["groups"]
     mine = g["groups"]["l13_announcement_return"]
     assert mine["lottery_status"] == "unavailable" and mine["lottery"]["measurable"] is False
 
 
-def test_l13_freeze_is_refused_on_a_failed_events_fetch(env, capsys):  # noqa: F811
+def test_l13_freeze_is_refused_on_a_failed_events_fetch(env, capsys, few_draws):  # noqa: F811
     argv = ["--study", "l13", "--end", "2018-06-30", "--db", str(env["db"]), "--exclude-file",
             str(env["exclude"]), "--output-dir", str(env["out"]), "--freeze", "--json"]
     FakeHarness.instances.clear()
@@ -488,3 +504,106 @@ def test_subset_schedule_uses_l13_timing():
     sch = la.subset_schedule(ev, {("B", CAL[20])}, CAL)
     assert sch == {CAL[22]: {"B": 1.0}, CAL[82]: {}}
     assert la.subset_schedule(ev, set(), CAL) == {}
+
+
+
+# --- the wave-2 lottery and the events loader (review of #1748) ------------------------
+
+def _freeze_argv(env, *extra):  # noqa: F811
+    return ["--study", "l13", "--end", "2018-06-30", "--db", str(env["db"]), "--exclude-file",
+            str(env["exclude"]), "--output-dir", str(env["out"]), "--freeze", "--json", *extra]
+
+
+def test_a_failed_200_book_build_errors_and_never_freezes(env, capsys, monkeypatch):  # noqa: F811
+    def boom(*a, **k):
+        raise RuntimeError("lottery build failed")
+
+    monkeypatch.setattr(bt, "wave2_lottery_books", boom)
+    code = bt.main(_freeze_argv(env), fetch=env["fetch"], harness_cls=FakeHarness, events_fetch=FakeEvents())
+    assert code == 1
+    assert not (env["out"] / "lab_studies" / "l13_announcement_return_backtest.json").exists()
+
+
+def _store(path, items):
+    from scripts import lab_sleeve_build as lsb
+
+    path.write_text(json.dumps({"kind": lsb.L7_STORE_KIND, "version": lsb.L7_STORE_VERSION, "items": items}))
+    return path
+
+
+def _old_rows(sym):
+    """Rows whose latest report is long past (> 200 days before the pinned session): reusable."""
+    return [{"symbol": sym, "event_date": "2017-02-10", "eps_actual": 1.0, "eps_estimated": 0.9,
+             "revenue_actual": 1.0, "revenue_estimated": 1.0}]
+
+
+def test_events_come_from_the_store_first_and_only_the_rest_is_fetched_in_a_job(tmp_path):
+    store = _store(tmp_path / "l7_events_store.json",
+                   {"A": {"fetched_on": "2018-06-25", "rows": _old_rows("A")},
+                    "B": {"fetched_on": "2018-06-01", "rows": _old_rows("B")}})  # past its age cap: refetched
+    before = store.read_bytes()
+    calls = []
+
+    def fetch(sym, job=None):
+        calls.append((sym, job is not None))
+        return [] if sym != "C" else None  # C's fetch fails
+
+    cache = tmp_path / "l13_events_2018-06-29.pkl"
+    out = bt.load_l13_events(["A", "B", "C"], "2018-06-29", fetch=fetch, cache=cache, store=store)
+    assert out["rows"]["A"] == _old_rows("A") and out["rows"]["B"] == [] and out["rows"]["C"] is None
+    assert sorted(c[0] for c in calls) == ["B", "C"]
+    st = out["stats"]
+    assert st["reused_from_store"] == 1 and st["fetched"] == 2 and st["failed"] == 1
+    assert st["reasons"] == {"max_age": 1, "no_entry": 1}
+    assert store.read_bytes() == before  # the sleeve builder's store is never written
+    payload = pd.read_pickle(cache)
+    assert payload["kind"] == "fmp_earnings_rows" and set(payload["items"]) == {"B"}  # a failure is not cached
+    # A second run for the same end reads its own cache, reuses the store, refetches only the failure.
+    calls.clear()
+    bt.load_l13_events(["A", "B", "C"], "2018-06-29", fetch=fetch, cache=cache, store=store)
+    assert [c[0] for c in calls] == ["C"]
+
+
+def test_a_refused_fmp_job_exits_75_with_nothing_fetched_written_or_frozen(env, capsys, monkeypatch, tmp_path):  # noqa: F811
+    from data import fmp_usage
+
+    class Refused:
+        metered, complete = True, False
+
+        def describe(self):
+            return "FMP job 'lab_backtest:l13_events': admitted 0 symbols. Refused: test"
+
+        def require_complete(self):
+            raise fmp_usage.NotAdmitted(self)
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(fmp_usage, "admit", lambda *a, **k: Refused())
+    events = FakeEvents()
+    cache = tmp_path / "l13_events.pkl"
+    code = bt.main(_freeze_argv(env, "--events-cache", str(cache)), fetch=env["fetch"], harness_cls=FakeHarness,
+                   events_fetch=events)
+    assert code == fmp_usage.EXIT_NOT_ADMITTED == 75
+    assert events.calls == [] and not cache.exists()
+    assert not (env["out"] / "lab_studies" / "l13_announcement_return_backtest.json").exists()
+
+
+def test_events_store_flag_is_for_l13_only(env, capsys, tmp_path):  # noqa: F811
+    assert _main(env, "l7", "--coverage-only", "--events-store", str(tmp_path / "s.json")) == 1
+    assert "--events-store is for --study l13" in capsys.readouterr().err
+
+
+def test_the_scheduler_passes_l13_its_own_cache_and_the_store():
+    from datetime import date as _d
+
+    from scripts import lab_scheduler as ls
+
+    s = ls.Scheduler(output_dir=Path("/nonexistent/out"), cache_dir=Path("/c"), now_utc=None, runner=None,
+                     notifier=None, candidates_reader=lambda: [])
+    s.candidates_file = lambda: Path("/c/cands.txt")
+    s.exclusions_file = lambda: Path("/c/ex.txt")
+    argv = s.argv("l13", _d(2026, 12, 18))
+    assert argv[argv.index("--events-cache") + 1] == "/c/l13_events_2026-12-18.pkl"
+    assert argv[argv.index("--events-store") + 1] == "/c/l7_events_store.json"
+    assert "--events-store" not in s.argv("l7", _d(2026, 12, 18))

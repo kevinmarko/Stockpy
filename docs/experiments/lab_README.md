@@ -1224,3 +1224,8 @@ on one bar series, with a re-score tool) once that lands.
   freezes it (`l13` in `GROUP_ORDER`, L7's `from2004` bars and dated events cache); it builds no L9 window for it,
   and its guards-log lines carry its wave-2 report (`wave2_guards`). L13 has no sleeve (`execution/lab_eligibility.py::LIVE_GROUPS`
   is unchanged). Detail: [l13_announcement_return.md](l13_announcement_return.md), note of the same date.
+- 2026-12-21, later (L13 review fixes; nothing above is edited; no L13 return was read). L13's FMP `/earnings`
+  rows now come from its own dated cache, then the sleeve builder's reuse store (read only), and the rest from one
+  admitted FMP job (a refusal exits 75, nothing frozen), never from L7's partial nightly pickle; and its read
+  carries wave 2's 200-draw lottery guard through L11's shared builder (#1746). Detail:
+  [l13_announcement_return.md](l13_announcement_return.md), review note of the same date.

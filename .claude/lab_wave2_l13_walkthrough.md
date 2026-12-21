@@ -26,3 +26,11 @@ arms; recorded in the study file. No return, EAR or rank was read.
   in favour of main's.
 - Tests: `tests/test_lab_l13_announcement.py` (incl. the lookahead perturbation and its mutation check);
   `tests/test_lab_scheduler.py` updated for L13's place in a pass.
+
+## Review fixes (#1748, 2026-12-21)
+- Events: `load_l13_events` (own dated cache, then the sleeve builder's reuse store, read only, via `l7_reuse_plan`,
+  then one admitted FMP job for the rest; refusal exits 75). `fmp_client.earnings` / `fmp_feeds_company.fetch_earnings_rows`
+  take an optional `job=` (default call unchanged). Scheduler: `EXTRA_CACHES["l13"] = l13_events`,
+  `STORE_FILES["l13"] = --events-store l7_events_store.json`.
+- Guard B: merged main with #1746 and wired `wave2_lottery_books` / `wave2_lottery_block` into `run_l13`.
+- Study-file note discloses the `no_entry_session` events in the threshold pool.

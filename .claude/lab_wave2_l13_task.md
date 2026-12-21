@@ -9,4 +9,5 @@
 - [x] Stage 2: books, read, scheduler entry, guards wiring
 - [x] Stage 2: tests (lookahead perturbation, wiring)
 - [x] Stage 2: docs (lab_README index, architecture, testing) and draft PR
-- [ ] Follow-up (another PR): wire L11's shared `wave2_lottery_books` into L13; L13's freeze held until then
+- [x] Wire L11's shared `wave2_lottery_books` into L13 (#1746 merged)
+- [x] Review fix: L13 events from the reuse store, the rest in an admitted FMP job

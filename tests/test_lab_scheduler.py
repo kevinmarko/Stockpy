@@ -665,9 +665,10 @@ def test_l4_dry_run_writes_no_note(sched):
 def test_a_missing_l9_coverage_holds_every_group_read(sched):
     sched["runner"].fail = {"l9"}
     ev = sched["make"]().run_pass()
-    # Wave 2 (L11, L12) carries its own 200-draw guard, so only wave 1's reads wait for L9.
+    # Wave 2 (L11, L12, L13) carries its own 200-draw guard, so only wave 1's reads wait for L9.
     frozen = sorted(p.name for p in (sched["out"] / "lab_studies").glob("*_backtest.json"))
-    assert frozen == ["l11_net_issuance_backtest.json", "l12_residual_momentum_backtest.json"]
+    assert frozen == ["l11_net_issuance_backtest.json", "l12_residual_momentum_backtest.json",
+                      "l13_announcement_return_backtest.json"]
     l11 = [c for c in sched["runner"].calls if _flag(c, "--study") == "l11" and "--freeze" in c]
     assert l11 and "--guard-window-start" not in l11[0]
     assert any(e.study == "l5" and e.kind == "waiting" and "L9" in e.detail for e in ev)

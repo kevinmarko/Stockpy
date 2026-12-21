@@ -257,3 +257,27 @@ computed or read.
      written), as for L7; the scheduler retries on its next pass.
   6. **No sleeve.** L13 is backtest only: it is not a live group (`execution/lab_eligibility.py`), and a
      pass adopts nothing.
+- 2026-12-21, review of the books PR (#1748), before any L13 return was computed; nothing above is edited,
+  and the arms, EAR, window, hold, primary metric and decision rule are unchanged.
+  1. **Events source (replaces "L7's dated events cache" in the note above).** The sleeve builder writes
+     `l7_events_<date>.pkl` with only the names it refetched that night (the rest live in its reuse store),
+     so reading that file would have fetched about a thousand names outside any admitted FMP job. L13's
+     rows now come, in order, from its own dated cache `l13_events_<end>.pkl` (an earlier L13 run for the
+     same end), then from the sleeve builder's reuse store `l7_events_store.json` for every name
+     `lab_events.l7_reuse_plan` says may be reused for the pinned session (L7's own nightly policy, note of
+     2026-12-03 in l7_earnings_drift.md), and the rest from FMP inside one admitted bulk job
+     (`data.fmp_usage.admit`, about 40 KB a name). A refused job exits 75 with nothing fetched, written or
+     frozen, and the scheduler retries on its next pass; a fetch that fails inside the job is a failed
+     fetch, so a `--freeze` is refused (exit 3). The store and L7's files are only read, never written.
+     Disclosed: a reused row can be up to 13 days old (L7's age cap) when the read is frozen; L7's disclosed
+     limits of 2026-12-03 apply to L13's read the same way.
+  2. **Guard B is now built (replaces item 3's "unavailable" in the note above).** With L11's shared
+     builder merged (#1746), the read carries `guard_inputs.wave2_lottery`: top_ear's annualized alpha
+     against the equal-weight book (the same `price_universe` and bars) against the 90th percentile of the
+     200 registered strategies' alphas (`wave2_lottery_books`, `wave2_lottery_block`), from the comparison
+     start, with the table's provenance (count, id hash, registered or not). A failure building the 200
+     books is an error: nothing is frozen. The primary metric stays raw d_t.
+  3. **Disclosed, by design (reading 7 of the first note of this date).** top_ear's 63-session threshold
+     pool includes member events with an EAR but no session left to enter on (`no_entry_session`); they
+     can only occur at the end of the bars, so they move only the thresholds of events signalled on those
+     last sessions.
