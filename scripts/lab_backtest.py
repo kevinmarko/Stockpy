@@ -3464,14 +3464,25 @@ def _refuse_freeze(study: str, fetch_block: Mapping[str, Mapping[str, Any]], as_
     return True
 
 
-def wave2_freeze_problems(study: str, report: Mapping[str, Any]) -> List[str]:
+#: The gate metrics a wave-2 arm's gate block must carry as finite numbers to freeze
+#: (``gate_book`` copies them from the harness summary; ``lab_gate_verdict`` reads them).
+WAVE2_GATE_METRICS: Tuple[str, ...] = ("dsr", "sharpe", "max_drawdown")
+
+
+def wave2_freeze_problems(study: str, report: Mapping[str, Any],
+                          released_short: Optional[int] = None) -> List[str]:
     """Why a wave-2 read (L11 to L13) must not be frozen yet; empty when it may.
 
     Freeze safety (2026-12-21, design review of wave 2): each failure mode below
     would otherwise freeze a write-once read that can never be repaired, though it
     is transient or means the inputs changed. Refused instead, the scheduler retries
     it on its next pass. Fails closed: a missing block is a reason, never a pass.
-    The reasons carry no return, alpha or p value."""
+    The reasons carry no return, alpha or p value.
+
+    ``released_short`` is the operator's ``--release-short`` of this study's short
+    coverage (the scheduler passes the frozen coverage record's own short count): a
+    read-time universe short by no more than that is not a reason; a larger shortfall,
+    or any shortfall without a release, still is (batch review of #1752)."""
     reasons: List[str] = []
     gates = report.get("gate")
     if not isinstance(gates, Mapping) or not gates:
@@ -3483,6 +3494,13 @@ def wave2_freeze_problems(study: str, report: Mapping[str, Any]) -> List[str]:
             elif g.get("error"):
                 reasons.append(f"the gate of arm {arm} errored ({g['error']}): a harness or disk failure is "
                                "retried, never frozen as a FAIL")
+            else:
+                # A gate that returned normally but measured nothing (e.g. CPCV with no path ->
+                # all-NaN) is not a verdict either: refused, never frozen as a FAIL.
+                bad = [k for k in WAVE2_GATE_METRICS if not _finite_number(g.get(k))]
+                if bad:
+                    reasons.append(f"the gate of arm {arm} has no finite {', '.join(bad)}: not measured, "
+                                   "retried, never frozen as a FAIL")
     lot = (report.get("guard_inputs") or {}).get("wave2_lottery")
     if not isinstance(lot, Mapping):
         reasons.append("guard_inputs.wave2_lottery is missing")
@@ -3500,9 +3518,13 @@ def wave2_freeze_problems(study: str, report: Mapping[str, Any]) -> List[str]:
         if key == "universe" and not isinstance(blk, Mapping):
             reasons.append("the read has no universe block")
         elif isinstance(blk, Mapping) and int(blk.get("short_rebalances") or 0) > 0:
+            short = int(blk["short_rebalances"])
+            if released_short is not None and short <= int(released_short):
+                continue  # the operator released a shortfall at least this large
             size = (blk.get("rule") or {}).get("size")
-            reasons.append(f"{key}: {int(blk['short_rebalances'])} rebalances short of {size} at read time "
-                           "(the coverage pass recorded none)")
+            reasons.append(f"{key}: {short} rebalances short of {size} at read time ("
+                           + ("no --release-short for this study" if released_short is None
+                              else f"more than the {int(released_short)} the operator released") + ")")
     if study == "l11":
         stop = report.get("stop_rule")
         if not isinstance(stop, Mapping):
@@ -3518,14 +3540,22 @@ def wave2_freeze_problems(study: str, report: Mapping[str, Any]) -> List[str]:
     return reasons
 
 
-def _refuse_freeze_wave2(study: str, report: Mapping[str, Any], as_json: bool) -> Optional[int]:
+def _finite_number(v: Any) -> bool:
+    try:
+        return v is not None and not isinstance(v, bool) and math.isfinite(float(v))
+    except (TypeError, ValueError):
+        return False
+
+
+def _refuse_freeze_wave2(study: str, report: Mapping[str, Any], as_json: bool,
+                         released_short: Optional[int] = None) -> Optional[int]:
     """``FREEZE_REFUSED_EXIT`` (nothing written, the reasons on stderr and, with
     ``--json``, a ``freeze_refused`` record instead of the read) when
     :func:`wave2_freeze_problems` finds any reason; ``None`` (freeze) otherwise.
     Only for :data:`WAVE2_STUDIES`."""
     if study not in WAVE2_STUDIES:
         return None
-    reasons = wave2_freeze_problems(study, report)
+    reasons = wave2_freeze_problems(study, report, released_short)
     if not reasons:
         return None
     if as_json:
@@ -3654,6 +3684,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--accept-pit-coverage", action="store_true",
                    help="L8 --freeze only: accept a bring_to_operator PIT verdict (the operator's release); "
                         "never overrides abort, unmeasurable or a missing check")
+    p.add_argument("--released-short-rebalances", type=int, default=None, metavar="N",
+                   help="wave-2 --freeze only: the operator released this study's short coverage "
+                        "(lab_scheduler --release-short), which recorded N short rebalances; a read-time "
+                        "universe short by at most N is then not a refusal reason")
     p.add_argument("--freeze", action="store_true", help="save the read; refuses if one was saved already")
     p.add_argument("--json", action="store_true", help="print the whole read as JSON")
     p.add_argument("--facts-cache", type=Path, default=None,
@@ -4015,7 +4049,7 @@ def main(argv: Optional[Sequence[str]] = None, *, fetch: Optional[BarsFetcher] =
     if args.freeze and not report.get("coverage_only"):
         # Freeze safety (2026-12-21): a wave-2 read is checked before it is printed or frozen;
         # a refusal prints only the reasons, never the read.
-        refused = _refuse_freeze_wave2(args.study, report, args.json)
+        refused = _refuse_freeze_wave2(args.study, report, args.json, args.released_short_rebalances)
         if refused is not None:
             return refused
     if args.json:

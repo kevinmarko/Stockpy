@@ -26,6 +26,14 @@ wave-2 read existed and none was run (synthetic tests only). Defaults changed: n
   (with the m = 8 `guards` as every line) and one push; `log_freeze_refused` records a wave-2 refusal's
   reasons.
 
+## Review fixes (coordinator review of #1752)
+
+- The short-universe refusal honours `--release-short`: `lab_scheduler.freeze_read` passes
+  `--released-short-rebalances N` (N from the frozen coverage record; nothing without one) for a
+  released wave-2 study; a read-time shortfall of at most N is not a reason.
+- An arm's gate block with a missing or non-finite `dsr`, `sharpe` or `max_drawdown`
+  (`WAVE2_GATE_METRICS`, the keys `gate_book` copies and `lab_gate_verdict` reads) is refused.
+
 ## Checked and confirmed
 
 - `gate_book`'s catch-all returns `{"deployable": False, "error": ...}` and `main` froze regardless.

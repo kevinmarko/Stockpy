@@ -484,6 +484,13 @@ class Scheduler:
         argv = self.argv(study, end, *extra)
         if self.pit_release_path(study).exists():
             argv.append("--accept-pit-coverage")
+        if is_wave2(study) and study in self.releases():
+            # The operator's --release-short (the coverage hold's release) carries into the
+            # read's pre-freeze check, capped at the frozen coverage's own short count.
+            # No readable coverage record -> nothing passed (the read refuses a short universe).
+            short = (self.coverage_record(study) or {}).get("short_rebalances")
+            if isinstance(short, int) and not isinstance(short, bool):
+                argv += ["--released-short-rebalances", str(short)]
         if self.dry_run:
             self.emit(Event(study, "waiting", f"would freeze the read: {' '.join(argv)}", push=False))
             return False

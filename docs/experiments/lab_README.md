@@ -1260,3 +1260,10 @@ on one bar series, with a re-score tool) once that lands.
   frozen (an unfrozen sibling counts as p = 1, so a fail can still turn into a pass; a pass stands), and once the
   third freezes the scheduler writes one `"wave2 Holm family final"` guards-log line and push.
   `python -m scripts.lab_guards --family wave2` prints wave 2's family (the default stays wave 1).
+- 2026-12-21, later (freeze safety review fixes; nothing above is edited; no rule, arm, date or read changes;
+  no wave-2 read existed). Two refinements to the wave-2 pre-freeze check above: (1) an operator's
+  `--release-short` now carries into it, so a release no longer leaves a short read refused forever: the scheduler
+  passes `--released-short-rebalances N` (N = the frozen coverage record's own short count; nothing without a
+  readable record), and a read-time universe short by at most N is not a reason, more than N still is; (2) an arm
+  whose gate returned normally but with a missing or non-finite `dsr`, `sharpe` or `max_drawdown` (for example CPCV
+  measuring no path) is refused, never frozen as a FAIL.

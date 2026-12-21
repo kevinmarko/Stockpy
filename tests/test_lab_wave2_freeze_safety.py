@@ -25,6 +25,9 @@ NOW = datetime(2026, 12, 22, 3, 0, tzinfo=timezone.utc)
 L12_FILE = "l12_residual_momentum"
 
 
+_GATE = {"deployable": False, "dsr": 0.5, "sharpe": 0.3, "max_drawdown": -0.2}
+
+
 def _clean(study: str = "l12") -> dict:
     """A synthetic wave-2 read that passes every pre-freeze check (no real figure)."""
     rep = {
@@ -38,7 +41,7 @@ def _clean(study: str = "l12") -> dict:
         "guard_inputs": {"wave2_lottery": {"status": "measured", "measurable": True, "passes": False,
                                            "e_t_mean_annualized": 0.0, "lottery_p90": 0.01,
                                            "table": {"table_registered": True}}},
-        "gate": {"t": {"deployable": False}, "c": {"deployable": False}},
+        "gate": {"t": dict(_GATE), "c": dict(_GATE)},
     }
     if study == "l11":
         rep["equal_weight_universe"] = dict(rep["universe"])
@@ -75,6 +78,11 @@ def _mutate(rep, path, value):
 @pytest.mark.parametrize("path,value,needle", [
     (("gate", "t"), {"deployable": False, "error": "disk full"}, "the gate of arm t errored (disk full)"),
     (("gate",), KeyError, "no gate verdict"),
+    (("gate", "t", "dsr"), float("nan"), "the gate of arm t has no finite dsr"),
+    (("gate", "t", "sharpe"), KeyError, "the gate of arm t has no finite sharpe"),
+    (("gate", "t", "max_drawdown"), None, "the gate of arm t has no finite max_drawdown"),
+    (("gate", "c"), {"deployable": False, "dsr": float("nan"), "sharpe": float("nan"),
+                     "max_drawdown": float("nan")}, "no finite dsr, sharpe, max_drawdown"),
     (("gate",), {}, "no gate verdict"),
     (("guard_inputs", "wave2_lottery"), KeyError, "wave2_lottery is missing"),
     (("guard_inputs", "wave2_lottery", "status"), "unavailable", "lottery guard is unavailable, not measured"),
@@ -82,7 +90,7 @@ def _mutate(rep, path, value):
     (("guard_inputs", "wave2_lottery", "table"), KeyError, "not the registered R01 to R200"),
     (("primary_read", "d_t", "p_better"), None, "no finite one-sided p"),
     (("primary_read", "d_t", "p_better"), float("nan"), "no finite one-sided p"),
-    (("universe", "short_rebalances"), 2, "universe: 2 rebalances short of 500"),
+    (("universe", "short_rebalances"), 2, "universe: 2 rebalances short of 500 at read time (no --release-short"),
     (("universe",), KeyError, "no universe block"),
 ])
 def test_each_failure_mode_is_a_reason(path, value, needle):
@@ -100,6 +108,17 @@ def test_each_failure_mode_is_a_reason(path, value, needle):
 def test_l11_failure_modes(path, value, needle):
     reasons = bt.wave2_freeze_problems("l11", _mutate(_clean("l11"), path, value))
     assert len(reasons) == 1 and needle in reasons[0], reasons
+
+
+def test_a_released_shortfall_is_not_a_reason_up_to_the_released_count():
+    # The operator's --release-short carries through (the scheduler passes the coverage's own count).
+    rep = _mutate(_mutate(_clean("l11"), ("universe", "short_rebalances"), 2),
+                  ("equal_weight_universe", "short_rebalances"), 1)
+    assert bt.wave2_freeze_problems("l11", rep, released_short=2) == []
+    reasons = bt.wave2_freeze_problems("l11", rep, released_short=1)
+    assert len(reasons) == 1 and "more than the 1 the operator released" in reasons[0]
+    assert len(bt.wave2_freeze_problems("l11", rep)) == 2          # no release: both refuse
+    assert len(bt.wave2_freeze_problems("l11", rep, released_short=0)) == 2
 
 
 def test_a_wave1_study_is_never_checked(capsys):
@@ -151,6 +170,44 @@ def test_each_refusal_exits_with_the_refusal_code_and_writes_nothing(env, capsys
     assert code == bt.FREEZE_REFUSED_EXIT and not _frozen(env).exists()
     out = json.loads(capsys.readouterr().out)
     assert out["freeze_refused"] is True and out["reasons"]
+
+
+def test_a_released_short_universe_freezes_and_a_larger_one_refuses(env, capsys, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(bt, "run_l12", lambda *a, **k: _mutate(_clean(), ("universe", "short_rebalances"), 3))
+    code = bt.main(_l12_argv(env, "--freeze", "--released-short-rebalances", "2"), fetch=env["fetch"],
+                   harness_cls=FakeHarness)
+    assert code == bt.FREEZE_REFUSED_EXIT and not _frozen(env).exists()
+    capsys.readouterr()
+    code = bt.main(_l12_argv(env, "--freeze", "--released-short-rebalances", "3"), fetch=env["fetch"],
+                   harness_cls=FakeHarness)
+    assert code == 2 and _frozen(env).exists()     # frozen; still exit 2 for the short universe
+
+
+def test_the_scheduler_passes_the_release_with_the_coverage_short_count(tmp_path):
+    out = tmp_path / "out"
+    calls = []
+
+    def runner(argv):
+        calls.append(list(argv))
+        return bt.FREEZE_REFUSED_EXIT
+
+    s = ls.Scheduler(output_dir=out, cache_dir=tmp_path / "cache", now_utc=NOW, runner=runner,
+                     candidates_reader=lambda: ["AAA"])
+    s.studies_dir.mkdir(parents=True, exist_ok=True)
+    s.coverage_path("l12").write_text(json.dumps({"short_rebalances": 4}), encoding="utf-8")
+    s.freeze_read("l12", NOW.date(), None)
+    assert "--released-short-rebalances" not in calls[-1]               # not released: nothing passed
+    ls.release_short(out, "l12", NOW)
+    s.freeze_read("l12", NOW.date(), None)
+    i = calls[-1].index("--released-short-rebalances")
+    assert calls[-1][i + 1] == "4"
+    s.coverage_path("l12").unlink()                                      # no coverage record: fail closed
+    s.freeze_read("l12", NOW.date(), None)
+    assert "--released-short-rebalances" not in calls[-1]
+    ls.release_short(out, "l5", NOW)                                     # wave 1 never gets the flag
+    s.coverage_path("l5").write_text(json.dumps({"short_rebalances": 4}), encoding="utf-8")
+    s.freeze_read("l5", NOW.date(), None)
+    assert "--released-short-rebalances" not in calls[-1]
 
 
 def test_without_freeze_the_check_never_runs(env, capsys, monkeypatch):  # noqa: F811
