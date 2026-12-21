@@ -185,11 +185,24 @@ class EventSet:
         return out
 
 
+def filled_estimate_mask(frame: pd.DataFrame) -> pd.Series:
+    """L7's filled-in estimate rule: EPS actual equals the estimate **and**
+    revenue actual equals the revenue estimate, exactly, all four present."""
+    return ((frame["eps_actual"] == frame["eps_estimated"])
+            & frame["revenue_actual"].notna() & frame["revenue_estimated"].notna()
+            & (frame["revenue_actual"] == frame["revenue_estimated"]))
+
+
 def usable_events(rows: Any, *, as_of: Optional[pd.Timestamp] = None,
-                  params: L7Params = L7Params()) -> EventSet:
+                  params: L7Params = L7Params(), require_estimate: bool = True) -> EventSet:
     """Classify every earnings row by the registered rules (see the module
     docstring for the order). ``as_of`` is the last day the read may see;
-    a row dated after it is dropped as ``after_as_of``."""
+    a row dated after it is dropped as ``after_as_of``.
+
+    ``require_estimate=False`` is L13's reading (``validation/lab_announcement.py``,
+    ``docs/experiments/l13_announcement_return.md``): the two estimate rules
+    (``null_estimate``, ``filled_estimate``) are not applied, every other rule
+    is, in the same order. L7 always uses the default."""
     frame = events_frame(rows)
     reason = pd.Series([None] * len(frame), index=frame.index, dtype=object)
 
@@ -205,11 +218,9 @@ def usable_events(rows: Any, *, as_of: Optional[pd.Timestamp] = None,
     md = list(zip(date.dt.month, date.dt.day))
     mark(pd.Series([m in QUARTER_ENDS for m in md], index=frame.index), "quarter_end_date")
     mark(frame["eps_actual"].isna(), "null_actual")
-    mark(frame["eps_estimated"].isna(), "null_estimate")
-    filled = ((frame["eps_actual"] == frame["eps_estimated"])
-              & frame["revenue_actual"].notna() & frame["revenue_estimated"].notna()
-              & (frame["revenue_actual"] == frame["revenue_estimated"]))
-    mark(filled, "filled_estimate")
+    if require_estimate:
+        mark(frame["eps_estimated"].isna(), "null_estimate")
+        mark(filled_estimate_mask(frame), "filled_estimate")
     alive = reason.isna()
     dup = (frame.loc[alive].duplicated(["symbol", "event_date"], keep="first")
            .reindex(frame.index, fill_value=False).astype(bool))

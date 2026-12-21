@@ -1196,3 +1196,14 @@ on one bar series, with a re-score tool) once that lands.
   (`CYCLE_QUOTE_REUSE_SECONDS`), under the same validity and age rules, instead of a new request; each
   plan lists those names (`quotes_reused`). Fills are unchanged: every order still fetches its own
   quote. Detail: `docs/known_issues/lab_sleeve_fill_day_duration_2026_12.md`, note of the same date.
+
+- 2026-12-21 (L13 phase 1; operator go-ahead to build L13; nothing above is edited). L13's coverage-only pass
+  is `scripts/lab_backtest.py --study l13 --coverage-only` (`validation/lab_announcement.py`, reusing L7's
+  `validation/lab_events.py`). It computes no return and prints no EAR, rank or threshold: coverage by year,
+  the window (L7's 2005-01-01 unless L13's own 80% start is later), the drops, the split check and each arm's
+  scheduled cash days (the correction note of 2026-12-08, item 3). Without `--coverage-only` it exits 1; it has
+  no freeze and no scheduler entry until its books are built after the coverage note. The choices the
+  registration left open (both estimate rules dropped, D as the last session on or before the report, the
+  dividend-adjusted close for EAR, the window on signal sessions, the cash-day count) are fixed in
+  [l13_announcement_return.md](l13_announcement_return.md)'s dated note of the same date, before any L13
+  data was read. L11 and L12 are untouched.

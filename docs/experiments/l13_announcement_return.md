@@ -160,3 +160,54 @@ computed or read.
   a 60-session hold this is expected to be rare after the first weeks, and more often in top_ear than
   in all_reporters_ear. The coverage pass reports each arm's cash-day count. The primary metric stays
   raw d_t (a cash day enters as a 0% return) whatever that count shows; L13 is not scored on alpha.
+- 2026-12-21 (operator go-ahead to build L13; phase 1, the coverage-only pass, written before any L13 code
+  ran on real data and before any L13 data was read; nothing above is edited). The operator approved
+  building L13's coverage pass and, after its coverage note, its books, on 2026-12-21. The pass is
+  `scripts/lab_backtest.py --study l13 --coverage-only` with `validation/lab_announcement.py`; without
+  `--coverage-only` it exits 1 until the books exist, and it has no `--freeze` and no scheduler entry yet.
+  How the rules above are read, fixed now, before any data:
+  1. **Data.** The same FMP `/earnings` rows, cache kind (`fmp_earnings_rows`, `--events-cache`) and
+     universe (`price_universe`, the monthly point-in-time rebuild) as L7; bars from 2004-01-01 (L7's
+     `from2004` family) so the trailing window and open positions are warm on 1 January 2005. The
+     `earnings_events` table is never read or written.
+  2. **Usable rows.** L7's rules in L7's order (`lab_events.usable_events`), without the two estimate
+     rules: `null_estimate` **and** `filled_estimate`. The file says L13 "needs only an `event_date` and a
+     non-null `eps_actual`"; L7's filled-in rule is part of what makes an estimate usable (l7_earnings_drift.md,
+     "Usable row"), and a row whose estimate was filled from the actual is still a real report, so it is
+     kept, as a row with no estimate is. Every other rule applies (bad date, after the last bar, before
+     1993, a calendar quarter-end date, a null actual, a duplicate date keeping FMP's first row, the split
+     cutoffs). The pass prints, per year, how many usable L13 events L7's estimate rules would have dropped.
+  3. **Split check.** Applied as in L7 (same code, on L13's own usable events), although EAR reads no EPS:
+     a flagged name loses its events before the flagged split. Disclosed, not changed: this drops events
+     EAR would not need to drop; it never adds a wrong one.
+  4. **Session D.** The last session on or before `event_date` (L7's `session`). For a report on a weekend
+     or holiday D is the session before it, so D+1 is the first session after the report. D−2, D+1 and
+     D+2 are calendar positions around D.
+  5. **"Adjusted close".** The lab's dividend-adjusted close (the series every lab return uses), for the
+     stock and for SPY, on the bars as loaded. A ratio of two dividend-adjusted closes depends only on the
+     dividends inside the window. No close is carried: a missing or non-positive close at D−2 or D+1 for
+     the stock or SPY means the event has no EAR and is left out of both arms (`no_ear_price`), so the arms
+     still differ only in the selection; D−2 before the first bar or D+1 after the last is the same case.
+  6. **Membership.** An event is the group's when its name is a member of the latest monthly rebuild on
+     or before `event_date` (L7's rule). A member event with an EAR but no session D+2 to enter on
+     (`no_entry_session`) is in later signals' windows and in no arm.
+  7. **The window.** An event's window is the EAR of every member event with an EAR whose signal session
+     D+1 is within the 63 sessions ending with its own signal session, itself and same-day signals
+     included; all of those reactions are complete by its signal close. top_ear needs EAR > 0 and EAR at
+     or above the window's 80th percentile (numpy's linear interpolation), L7's thresholding code
+     (`lab_events.top_surprise_flags`) applied to signal sessions.
+  8. **Holding.** Entry at the close of D+2, exit at the close 60 sessions later; L7's restart rule
+     (`lab_events.holding_intervals`: a qualifying new event while held, or on the exit day, restarts the
+     clock in that arm; never held twice); equal weight, trading only when the set changes; all cash when
+     nothing is open.
+  9. **Window of the read.** The coverage table and L7's 80% rule are recomputed on L13's usable events;
+     the study start is the later of L7's registered 2005-01-01 and L13's own start (never earlier). The
+     coverage note fixes it before any return is computed.
+  10. **Cash days (the note of 2026-12-08, later).** A cash day is a session from the comparison start
+      (the first session on or after the study start on which both arms have made their first scheduled
+      entry) to the last bar on which the arm holds nothing after the previous close, so its return that
+      day is 0%. Counted from the scheduled holding intervals, per arm, in total and by year. The read will
+      score raw d_t whatever the count.
+  11. **No peeking.** The pass computes each event's EAR only to know which events top_ear holds (its
+      cash-day count needs it). It prints and keeps counts and dates only: no EAR, rank, threshold, return,
+      Sharpe or d_t.
