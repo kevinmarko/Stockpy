@@ -559,7 +559,7 @@ def test_a_pass_freezes_l12_without_an_l9_window_and_l9_does_not_wait_for_it(tmp
     note = (out / "lab_studies" / f"{name}_note.md").read_text()
     assert "Holm pass, lottery unavailable" in note       # its own Holm family (m = 3); no draw yet
     log = [json.loads(x) for x in (out / "lab_studies" / ls.LOG_FILE).read_text().splitlines()]
-    # L13 (also wave 2) logs its own line; L12's own lines carry one wave-2 report.
+    # One wave-2 line per wave-2 group frozen in the pass (L11 and L13 joined the scheduler on 2026-12-21).
     assert [x["wave2_guards"]["wave"] for x in log
             if "wave2_guards" in x and x["trigger"].startswith(name)] == ["wave2"]
     assert all(x["guards"]["wave"] == "wave1" for x in log)
