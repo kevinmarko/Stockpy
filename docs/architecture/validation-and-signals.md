@@ -168,6 +168,8 @@ Rules: the 2026-11-30 notes in `docs/experiments/l7_earnings_drift.md` and `l8_v
 
 Wave-2 scoring (2026-12-17): `lab_stats.alpha_vs_control_bootstrap` (alpha against a control, beta refit in every resample), `lab_stats.percentile_rank`, `lab_lottery.draw_wave2_strategies` / `wave2_lottery_guard` (200 seeded random strategies, seed 2026121601, alpha against equal weight, all 200 must be measurable) and `scripts/lab_guards.py`'s second Holm family (L11 to L13, m = 3), the corrected false-adoption bounds and the measured/unavailable labels on every guard.
 
+`lab_residual_momentum.py` (paper lab L12, 2026-12-21): residual 12-1 momentum against L1's raw rule. `residual_momentum_scores` regresses a name's 36 monthly returns on SPY's (OLS, at least 30 finite months), sums the residuals of the 11 months before the latest (at least 9 present) and divides by the residuals' sample deviation (a deviation under 1e-12 is NaN); the latest month is in the fit, not the sum. `l12_schedules` / `build_l12_books` hold the top 20% by it (treatment `residual`) and by `lab_books.momentum_12_1` with `L1Params` (control `raw`) monthly, equal weight, whole book replaced, through `simulate_book`, and the shared equal-weight and random books beside them; the comparison starts after the later first fill. Run with `lab_backtest.py --study l12` (`--coverage-only` prints membership and turnover only); backtest only, with a `lab_scheduler.py` entry on the from2005 bars and no paper arm.
+
 **L2, the ML ranker (operator OK 2026-11-30; the method is pre-registered in
 `docs/experiments/l2_ml_ranker.md`'s dated note of that day).** `validation/lab_ml_ranker.py` builds
 a stacked monthly panel on the lab universe from 2010: seven features (12-1 and 6-1 momentum, 1-month

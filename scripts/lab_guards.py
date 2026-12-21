@@ -257,23 +257,17 @@ def wave2_lottery_guard(report: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def guard_report(output_dir: Path,
-                 current: Optional[Tuple[str, Dict[str, Any]]] = None, *,
-                 family: Optional[str] = None) -> Dict[str, Any]:
+                 current: Optional[Tuple[str, Dict[str, Any]]] = None) -> Dict[str, Any]:
     """Both guards for every group, from the frozen reads under ``output_dir``.
 
     ``current`` = ``(study file name, report)`` adds a read that is not frozen
     yet (``scripts/lab_backtest.py`` passes the read it is printing), so Holm
     is shown as it would stand if that read were frozen. A frozen file for the
     same group is ignored in that case: the current read replaces it.
-
-    Without ``current`` the family is ``family`` (``"wave1"`` by default, or
-    ``"wave2"``: the scheduler's guard log for a frozen wave-2 read, L13 first).
     """
     if current is not None and family_of(current[0]) is None:
         raise ValueError(f"{current[0]} is not in a Holm family (L1 to L8, or L11 to L13)")
-    if family is not None and family not in FAMILIES:
-        raise ValueError(f"unknown Holm family {family!r}")
-    family = family_of(current[0]) if current is not None else (family or "wave1")
+    family = family_of(current[0]) if current is not None else "wave1"
     names_in_family = FAMILIES[family]
     reports: Dict[str, Optional[Dict[str, Any]]] = {}
     notes: Dict[str, Optional[str]] = {}

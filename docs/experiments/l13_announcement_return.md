@@ -242,7 +242,7 @@ computed or read.
      2005-01-01 on which both arms have started (the coverage note's comparison start), 20-day block
      bootstrap, one-sided (`compare`). Both arms are gated (rule 4 with the relative drawdown leg).
   3. **Guards (wave 2, PR #1715).** Holm m = 3 over L11 to L13 (`scripts/lab_guards.py`'s wave-2 family;
-     the scheduler's guards-log lines for L13 carry that family, and no L9 window is built for it). The
+     the scheduler's guards-log lines carry L13's wave-2 report as `wave2_guards`, and no L9 window is built for it). The
      200-draw lottery guard needs the 200 registered strategies' books, built by a shared builder that a
      follow-up PR wires into L12 and L13; until then this read carries no lottery input and the guard is
      reported as **unavailable**, never as pass or fail (lab_README.md, 2026-12-08 (c)). L13's freeze is

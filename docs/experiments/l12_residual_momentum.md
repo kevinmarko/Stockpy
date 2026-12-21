@@ -146,3 +146,61 @@ from any lab result.
 ## Dated notes
 
 - 2026-12-08: registered, backtest only, with L1's raw rule as its control.
+
+- 2026-12-21 (operator go-ahead to build; nothing above is edited; written before any L12 return, rank or score
+  was computed or read: the code was tested on synthetic frames only). **The operator approved building L12's books,
+  runner and scheduler entry on 2026-12-21.** Code: `validation/lab_residual_momentum.py`; runner:
+  `scripts/lab_backtest.py --study l12`; scheduler: `scripts/lab_scheduler.py`. Still backtest only: no sleeve, no
+  paper arm, nothing adopted. The choices the file above leaves open, fixed now:
+  1. **Month-end series.** Each month's close is the last session of that calendar month in the lab calendar
+     (SPY's sessions), on the same dividend-adjusted bars every other lab group's returns use. A monthly return is
+     close / previous month's close - 1 and needs both closes present and positive: no price is carried forward, so
+     one missing month-end close costs that month and the next. SPY is the market return m, from the same bars.
+  2. **Short history.** Months before a name's bars (or before the data start) count as missing, not as zero. The
+     "at least 30 finite months of the 36" rule is the only warm-up rule; a month counts only when both the name's
+     and SPY's returns are finite.
+  3. **The sum.** The 11 summed months are the 11 months just before the latest one, within the 36. When 9 or 10 are
+     present the sum is over the present ones and is not scaled up. The standard deviation is the sample deviation
+     (ddof 1) of the residuals over every month used in the fit, not only the window. A residual deviation, or SPY's
+     return deviation, below 1e-12 gives no score (NaN).
+  4. **Ranking and selection.** Each arm ranks the names of that month's point-in-time universe it can score
+     (`lab_books.rank_members`: a name with no finite score is left out, ties by symbol) and holds the top 20% of
+     them (`top_selection`: the floor of 20% of the ranked count, at least one name), equal weight, fully invested,
+     the whole book replaced each month, so a name is sold as soon as it leaves the top 20%. Because raw needs 252
+     sessions and residual needs 30 months, raw ranks more names early on; residual's first holdings come in about
+     2008, as the file says. The control's rule is L1's own: `momentum_12_1` with `L1Params`' 22 and 252 sessions and
+     its 20% (a test pins both to `L1Params`).
+  5. **Control book.** `raw` is rebuilt inside L12's own run on the same bars, universe, costs and timing; L1's frozen
+     read is never opened. The shared `lab/control/equal_weight` and `lab/control/random` books are built beside them
+     for the exploratory comparisons only.
+  6. **Universe and data.** The monthly point-in-time universe is the one L5 and L6 use (`price_universe`: lab rule 1,
+     FMP non-split-adjusted bars for the universe, adjusted bars for returns, from 2005-01-01 so the from2005 bars
+     snapshot L1, L5 and L6 share serves it). No SPY price level is needed.
+  7. **Comparison start.** `lab_price_books._later_start`: the session after the later of the two arms' first fills
+     that hold names (empty warm-up fills dropped by `from_first_holding`), so d_t is never read while one arm is in
+     cash. The 2015-or-later sub-period starts at the later of 2015-01-01 and that day.
+  8. **Gate.** Harness verdicts are run for `residual` and `raw` only (the decision rule needs both arms to clear it;
+     PBO is not measurable for a single configuration, as for every lab arm). The random control and equal-weight
+     arms get no verdict.
+  9. **Exploratory items, defined.** (a) each arm's Sharpe and max drawdown: the arm summaries over the comparison
+     window; (b) residual's beta and annualized alpha on raw's daily returns (`beta_alpha`); (c) the five calendar
+     months with raw's lowest compounded net return in the window, with residual's return in those months;
+     (d) turnover: each arm's mean name turnover per fill and mean turnover of weights; (e) overlap: the mean share of
+     residual's names also in raw at each fill where both hold names, and the mean Jaccard overlap; (f) each arm
+     against `lab/control/equal_weight` and `lab/control/random` (d_t, Sharpe, drawdown); (g) the 2015 to 2026
+     sub-period. None can change the decision.
+  10. **Coverage pass.** `--coverage-only` prints each arm's names ranked, names held and name turnover per signal,
+     from names alone (no return, no book), as L5 and L6 do; the scheduler freezes it before the read.
+  11. **Guards.** L12 is not in the m = 8 Holm family or L9's 20-strategy table. Its wave-2 guards (Holm, m = 3, and the
+     200-draw lottery guard) are separate code (PR #1715). Until `scripts/lab_guards.py` carries them the read attaches
+     none and says so in `guard_status`, the draft note and the scheduler event print the guards as "unavailable"
+     (never pass or fail), and the scheduler neither waits for L12 before L9's read nor asks L9 for an L12 window. No
+     guard code was written here.
+  12. **The nightly read.** The scheduler freezes the real read once, as for the other groups. Nothing is read before
+     then; the decision rule above is unchanged.
+- 2026-12-21 (later the same day; nothing above is edited; still no L12 return read). The wave-2 guard code (PR #1715) was
+  merged before this build's PR, so item 11 above is superseded: `l12_residual_momentum` is in
+  `scripts/lab_guards.py::WAVE2_GROUP_FILES`, the read attaches the wave-2 report (Holm, m = 3, over L11 to L13, and the
+  200-draw lottery guard), and the scheduler logs it. L12's primary metric stays raw d_t (it is fully invested and long
+  only). The lottery guard reads "unavailable" until a read carries its 200-draw input (the L12 lottery books are a later
+  change), never pass or fail. The scheduler still does not wait for L12 before L9's read and asks L9 for no L12 window.

@@ -55,3 +55,5 @@ make this list, so any item can still be pre-registered cleanly.
 2. Run a free coverage pass for #1 (is `/grades` point-in-time, and how many events per year across the
    universe) before registering it.
 3. If wave 3 goes ahead: register #1-#3 as one Holm family of three, backtest only, the L10-L13 precedent.
+
+**2026-12-21 update:** the free coverage check for #1 now exists: `scripts/lab_grades_coverage.py` (research only, nothing registered, nothing traded). Run it after 20:00 ET: `NO_VENV_REEXEC=1 .venv/bin/python -m scripts.lab_grades_coverage --dry-run`, then `--limit 25` for a trial, then the full run (one `/grades` call per name in one admitted job; exit 75 if refused). A week or more later, re-run and compare with `--diff <first snapshot>` for the back-fill (point-in-time) test. Detail: `docs/FMP_INTEGRATION.md` section 30.

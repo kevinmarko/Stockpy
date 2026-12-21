@@ -20,9 +20,9 @@ arms; recorded in the study file. No return, EAR or rank was read.
   `FETCHED_INPUTS["l13"]` so a freeze with a failed fetch is refused. No lottery books (L11's PR #1746 adds the
   shared `wave2_lottery_books`; a follow-up wires it in and L13's freeze is held until then), so the wave-2
   lottery guard reads "unavailable", never pass or fail.
-- `scripts/lab_guards.py`: `guard_report(..., family=)` so a frozen wave-2 read's guards-log line carries the
-  wave-2 family (#1715's follow-up "guard_report for a wave-2 group with current=None").
-- `scripts/lab_scheduler.py`: `l13` in `GROUP_ORDER` (from2004 bars, L7's dated events cache); wave-2 groups skip
-  the L9 window and L9's "every readable group" wait; guards-log lines use the group's family.
+- `scripts/lab_scheduler.py`: `l13` in `GROUP_ORDER` (from2004 bars, L7's dated events cache). Merged with main
+  after L12 (#1745): L12's generic wave-2 handling (no L9 window, the group's wave-2 report as `wave2_guards`
+  beside each guards-log line) covers L13, so my own `guard_report(family=)` / `log_guards` change was dropped
+  in favour of main's.
 - Tests: `tests/test_lab_l13_announcement.py` (incl. the lookahead perturbation and its mutation check);
   `tests/test_lab_scheduler.py` updated for L13's place in a pass.

@@ -488,14 +488,3 @@ def test_subset_schedule_uses_l13_timing():
     sch = la.subset_schedule(ev, {("B", CAL[20])}, CAL)
     assert sch == {CAL[22]: {"B": 1.0}, CAL[82]: {}}
     assert la.subset_schedule(ev, set(), CAL) == {}
-
-
-def test_guard_report_takes_the_wave2_family_without_a_current_read(tmp_path):
-    from scripts import lab_guards
-
-    g = lab_guards.guard_report(tmp_path, family="wave2")
-    assert g["wave"] == "wave2" and g["m"] == 3 and set(g["groups"]) == set(lab_guards.WAVE2_GROUP_FILES)
-    assert all(v["lottery_status"] == "unavailable" for v in g["groups"].values())  # no read yet: never a fail
-    assert lab_guards.guard_report(tmp_path)["wave"] == "wave1"
-    with pytest.raises(ValueError):
-        lab_guards.guard_report(tmp_path, family="wave9")
