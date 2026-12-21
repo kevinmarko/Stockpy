@@ -42,12 +42,21 @@ pytestmark = pytest.mark.network
 @pytest.fixture(scope="module")
 def real_closes() -> pd.DataFrame:
     data = {}
-    for ticker in _capped_universe():
-        df = yf.download(ticker, start="2015-01-01", end="2024-12-31", progress=False)
+    universe = list(_capped_universe())
+    for ticker in universe:
+        try:
+            df = yf.download(ticker, start="2015-01-01", end="2024-12-31", progress=False)
+        except Exception:  # noqa: BLE001 - a Yahoo error is a missing ticker, judged below
+            continue
         if df is not None and not df.empty:
             df.index = pd.to_datetime(df.index)
             data[ticker] = df["Close"].squeeze()
-    assert len(data) >= 10, "Failed to download enough tickers for a meaningful cross-section"
+    if len(data) < 10:
+        # Upstream data, not a code failure: skip (visible in the summary) rather than
+        # error, so one bad Yahoo night cannot turn the nightly red.
+        missing = sorted(set(universe) - set(data))
+        pytest.skip(f"Yahoo returned {len(data)} of {len(universe)} tickers (need 10); "
+                    f"missing: {', '.join(missing[:10])}")
     common_index = None
     for s in data.values():
         common_index = s.index if common_index is None else common_index.intersection(s.index)

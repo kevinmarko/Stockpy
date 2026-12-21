@@ -49,12 +49,21 @@ TICKERS = ["AAPL", "MSFT", "JNJ", "XOM", "KO", "JPM", "PG", "INTC", "T", "WMT"]
 @pytest.fixture(scope="module")
 def price_history() -> dict:
     data = {}
-    for ticker in TICKERS:
-        df = yf.download(ticker, start="2018-01-01", end="2024-12-31", progress=False)
+    universe = list(TICKERS)
+    for ticker in universe:
+        try:
+            df = yf.download(ticker, start="2018-01-01", end="2024-12-31", progress=False)
+        except Exception:  # noqa: BLE001 - a Yahoo error is a missing ticker, judged below
+            continue
         if df is not None and not df.empty:
             df.index = pd.to_datetime(df.index)
             data[ticker] = df
-    assert len(data) >= 5, "Failed to download enough tickers for a meaningful cross-section"
+    if len(data) < 5:
+        # Upstream data, not a code failure: skip (visible in the summary) rather than
+        # error, so one bad Yahoo night cannot turn the nightly red.
+        missing = sorted(set(universe) - set(data))
+        pytest.skip(f"Yahoo returned {len(data)} of {len(universe)} tickers (need 5); "
+                    f"missing: {', '.join(missing[:10])}")
     return data
 
 

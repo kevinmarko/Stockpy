@@ -55,3 +55,20 @@ before a collection frees them.
 - **Raise the nightly's open-file limit** in `scripts/com.investyo.nightly-local-ci.plist`
   (`SoftResourceLimits` → `NumberOfFiles`, for example 4096). That would be defence in depth for the
   next handle leak of any kind. It is a launchd change on the Mac, so it is left to the operator.
+
+## Follow-up: the 2026-12-20 nightly (leak fix confirmed; red from Yahoo)
+
+The 12-20 nightly (head `2dcf358f`, with the fix) had **0 failed tests** (27,323 passed), which confirms
+the fix on the Mac. It was still red from **2 errors** in
+`tests/test_validation_xsec_momentum_registry.py`: its network fixture downloads 9 tickers from Yahoo
+and asserted at least 5, but Yahoo returned 2. That is upstream data, not code. (The traceback named
+`/Users/kevinlee/Desktop/Stockpy/...`, a directory that no longer exists: the stale `.pyc` still
+records where the repo was compiled before it moved. It is harmless.)
+
+The same assert sat in five network-marked fixtures (`test_validation_{xsec_momentum_registry,
+multifactor,lgbm_ranker_registry,edgar_pit_strategies,sector_quality_rank}.py`). Each now:
+- treats a raising `yf.download` as a missing ticker;
+- **skips** with a message naming how many came back and which are missing, instead of erroring.
+
+`xsec_momentum` also skips when SPY, the adapter's required benchmark, is missing. Simulated short
+night: 16 errors on the old code, 16 skips with reasons on the new. Healthy Yahoo: 17 passed.
