@@ -733,6 +733,103 @@ class NoCachedAccountSnapshot(RuntimeError):
     ``except RuntimeError`` caller keeps working."""
 
 
+#: Rule-3 state of the auto-refresh login limits (see ``_auto_refresh_login_allowed``):
+#: the US/Eastern date of the last failed UNATTENDED (non-forced) login. File-backed
+#: so it survives daemon restarts and is shared with the Pilots API process.
+_AUTO_REFRESH_STATE_FILENAME = "robinhood_auto_refresh_state.json"
+
+
+def _now_utc() -> datetime:
+    """The clock the auto-refresh login limits read (one seam for tests)."""
+    return datetime.now(timezone.utc)
+
+
+def _auto_refresh_state_path() -> Path:
+    return Path(_settings.OUTPUT_DIR) / _AUTO_REFRESH_STATE_FILENAME
+
+
+def _read_auto_refresh_state() -> dict:
+    """The rule-3 state, or ``{}`` when missing or unreadable (never raises)."""
+    try:
+        path = _auto_refresh_state_path()
+        if not path.exists():
+            return {}
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception as exc:  # noqa: BLE001 -- unreadable state = no failure recorded
+        logger.warning("Robinhood auto-refresh state unreadable (%s); treating as none.", exc)
+        return {}
+
+
+def _record_auto_refresh_failure(now_utc: datetime, exc: BaseException) -> None:
+    """Remember that today's (ET) unattended login failed. Never raises."""
+    try:
+        from reporting.atomic_write import atomic_write_json
+        from shared.market_hours import et_session_date
+
+        atomic_write_json(_auto_refresh_state_path(), {
+            "failed_et_date": et_session_date(now_utc).isoformat(),
+            "reason": f"{type(exc).__name__}: {exc}"[:300],
+            "at": now_utc.isoformat(),
+        })
+    except Exception as write_exc:  # noqa: BLE001
+        logger.warning("Robinhood auto-refresh state not saved (%s).", write_exc)
+
+
+def _clear_auto_refresh_failure() -> None:
+    """A live fetch succeeded (any path): unattended logins may run again. Never raises."""
+    try:
+        path = _auto_refresh_state_path()
+        if path.exists():
+            path.unlink()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Robinhood auto-refresh state not cleared (%s).", exc)
+
+
+def _auto_refresh_login_allowed(now_utc: datetime) -> tuple[bool, str]:
+    """Whether an UNATTENDED (non-forced) Tier-3 login may start now.
+
+    A device-approval login needs a human to tap approve, so an unattended one
+    that nobody answers only sends a phone prompt and blocks its caller for
+    ``RH_LOGIN_DEADLINE_SECONDS`` (2026-12-21: five hourly prompts from 04:14 ET
+    after a weekend; ``docs/known_issues/robinhood_auto_refresh_prompts_2026_12.md``).
+    Rules, in order:
+
+    1. Only on NYSE trading days (``None`` = calendar unavailable -> no: the
+       cost of skipping is a stale cache, never a wrong number).
+    2. With ``ROBINHOOD_SCHEDULED_LOGIN_ENABLED``, not before
+       ``ROBINHOOD_SCHEDULED_LOGIN_TIME_ET``: the scheduled login is the
+       morning prompt. An unparseable time skips this rule, as the daemon
+       treats it as "scheduled login disabled".
+    3. At most one failed unattended attempt per ET day; a successful live
+       fetch from any path clears it.
+
+    ``force=True`` callers never reach this. Returns ``(allowed, reason)``.
+    """
+    from settings import parse_scheduled_login_time
+    from settings import settings as _s
+    from shared.market_hours import et_session_date, is_nyse_trading_day
+    from zoneinfo import ZoneInfo
+
+    today = et_session_date(now_utc)
+    trading = is_nyse_trading_day(today)
+    if trading is None:
+        return False, "auto-refresh login held: NYSE calendar unavailable"
+    if not trading:
+        return False, f"auto-refresh login held: {today.isoformat()} is not a trading day"
+    if _s.ROBINHOOD_SCHEDULED_LOGIN_ENABLED:
+        hm = parse_scheduled_login_time(_s.ROBINHOOD_SCHEDULED_LOGIN_TIME_ET)
+        if hm is not None:
+            now_et = now_utc.astimezone(ZoneInfo("America/New_York"))
+            if (now_et.hour, now_et.minute) < hm:
+                return False, (f"auto-refresh login held until the scheduled login at "
+                               f"{hm[0]:02d}:{hm[1]:02d} ET")
+    if _read_auto_refresh_state().get("failed_et_date") == today.isoformat():
+        return False, ("auto-refresh login held: an unattended login already went unanswered "
+                       f"today ({today.isoformat()}); Settings → Brokers → Refresh still works")
+    return True, ""
+
+
 def fetch_account_snapshot(
     max_age_hours: float = 20.0,
     force: bool = False,
@@ -828,12 +925,16 @@ def fetch_account_snapshot(
     if not force:
         from settings import settings as _settings
 
-        if not _settings.ROBINHOOD_AUTO_REFRESH_ENABLED or not allow_live_fetch:
-            reason = (
-                "ROBINHOOD_AUTO_REFRESH_ENABLED=False"
-                if not _settings.ROBINHOOD_AUTO_REFRESH_ENABLED
-                else "allow_live_fetch=False"
-            )
+        reason: Optional[str] = None
+        if not _settings.ROBINHOOD_AUTO_REFRESH_ENABLED:
+            reason = "ROBINHOOD_AUTO_REFRESH_ENABLED=False"
+        elif not allow_live_fetch:
+            reason = "allow_live_fetch=False"
+        else:
+            _allowed, _why = _auto_refresh_login_allowed(_now_utc())
+            if not _allowed:
+                reason = _why
+        if reason is not None:
             logger.info(
                 "%s — skipping live Robinhood login, returning best available "
                 "cached snapshot regardless of staleness. To fetch fresh data "
@@ -884,9 +985,13 @@ def fetch_account_snapshot(
             _store.save_account_snapshot(snapshot)
         except Exception as _exc:
             logger.warning("DB snapshot write failed (non-fatal): %s", _exc)
+        _clear_auto_refresh_failure()
         return snapshot
     except Exception as exc:
         logger.error("Live Robinhood fetch failed: %s", exc)
+        if not force:
+            # Rule 3 of _auto_refresh_login_allowed: no more unattended tries today.
+            _record_auto_refresh_failure(_now_utc(), exc)
         if not allow_stale_fallback:
             raise
         # Check both fallback tiers, DB first then JSON — same order as the

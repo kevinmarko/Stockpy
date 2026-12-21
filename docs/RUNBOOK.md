@@ -2422,6 +2422,20 @@ harmless otherwise).
   disabled and the daemon logs a warning.
 - **Turn off:** `ROBINHOOD_SCHEDULED_LOGIN_ENABLED=false`.
 
+**Unattended logins with `ROBINHOOD_AUTO_REFRESH_ENABLED` on (limits since 2026-12-21).** With
+auto-refresh on, a cycle that finds the account snapshot older than 20 h may start a login itself.
+That only happens:
+- on an NYSE trading day;
+- not before the scheduled login time while the scheduled login is on;
+- at most once per US/Eastern day if nobody approves it.
+
+After one unanswered prompt, the rest of the day uses the cached snapshot, and the log says why
+("auto-refresh login held: ..."). Settings → Brokers → Refresh, and the scheduled login itself,
+are never limited, and any successful login re-enables auto-refresh for the day. To re-enable it
+by hand, delete `<OUTPUT_DIR>/robinhood_auto_refresh_state.json`. Before this change, a weekend
+left the snapshot stale, and every pre-market cycle (04:14, 05:14, ...) sent an approval prompt and
+waited 180 s (`docs/known_issues/robinhood_auto_refresh_prompts_2026_12.md`).
+
 #### 5.1c Paper lab read scheduler (optional timer)
 
 `scripts/com.investyo.lab-scheduler.plist` runs `scripts/lab_scheduler.py` Tuesday to Saturday

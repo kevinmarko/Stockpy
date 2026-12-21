@@ -2473,7 +2473,11 @@ class Settings(BaseSettings):
             "happens when explicitly forced (the webapp's Connect/Refresh flows, "
             "or the daemon's ROBINHOOD_SCHEDULED_LOGIN_ENABLED weekday-morning "
             "login); all other callers get the cached snapshot regardless of "
-            "staleness."
+            "staleness. When True, unattended logins are still limited "
+            "(2026-12-21): only on NYSE trading days, not before "
+            "ROBINHOOD_SCHEDULED_LOGIN_TIME_ET while the scheduled login is on, "
+            "and at most one unanswered attempt per US/Eastern day (any "
+            "successful login clears it). Forced refreshes are never limited."
         ),
     )
     # Daemon-scheduled daily Robinhood device-approval login (shrink step 5,
