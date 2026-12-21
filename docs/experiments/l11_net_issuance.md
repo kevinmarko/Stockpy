@@ -322,3 +322,13 @@ or read. The rule above comes from the published issuance literature
   8. **Scheduler:** `scripts/lab_scheduler.py` drives L11 on the `from2005` bars family (the coverage pass's) with
      its own EDGAR cache (`l11_facts_<end>.pkl`). The read freezes once, through the nightly scheduler; no paper arm
      or sleeve exists (`execution/lab_eligibility.py` does not list it).
+
+- 2026-12-21, correction (operator's coordinator, before any L11 read existed; nothing above is edited). **The
+  comparison starts at the registered floor, 2010-01-01**: the first fill on or after 2010-01-01 at which both arms
+  hold names, read from the session after (`L11BookParams.study_start` is now "2010-01-01"). The coverage note of
+  2026-12-21 misread the window when it said the comparison "under the registered rules starts in 2012": the
+  usable-year test is part of the STOP rule, not of the window, and item 3 of the note just above followed that
+  misreading. The thin 2010 and 2011 quarters (measured 22% and 60% of members on average in the coverage pass) are
+  **disclosed, not dropped**: the read still reports the first usable year from its own coverage table and whether it
+  matches (`window_recomputed`, `window_matches_registered`), and acts on neither. No L11 read had been run or frozen
+  when this was corrected. Nothing else in the note above changes.

@@ -508,9 +508,10 @@ class L11BookParams:
     #: ... and keeps a held name while it is in the group's lowest ``exit_frac``.
     exit_frac: float = 0.4
     #: The comparison starts at the first fill on or after this day at which both arms
-    #: hold names (2012 is the first usable year, the coverage note of 2026-12-21) ...
-    study_start: str = "2012-01-01"
-    #: ... never before the registration's floor.
+    #: hold names: the registered floor (the correction note of 2026-12-21; the thin
+    #: 2010 and 2011 quarters are disclosed, not dropped) ...
+    study_start: str = "2010-01-01"
+    #: ... and never before the registration's floor.
     registered_floor: str = "2010-01-01"
 
 
@@ -614,9 +615,10 @@ def comparison_start(calendar: pd.DatetimeIndex, treatment_schedule: Mapping[pd.
 
 
 def window_from_coverage(coverage: Sequence[Mapping[str, Any]], params: L11Params = L11Params()) -> Dict[str, Any]:
-    """The comparison floor the coverage table itself implies: January 1 of the
-    first usable year (never before ``params.study_start``). Reported beside
-    ``L11BookParams.study_start``; a mismatch is reported, never acted on."""
+    """January 1 of the first usable year in the coverage table (never before
+    ``params.study_start``). Reported beside ``L11BookParams.study_start``: the
+    usable-year test belongs to the STOP rule, not the window (correction note of
+    2026-12-21), so a difference is disclosed, never acted on."""
     years = usable_years(coverage, params)
     if not years:
         return {"first_usable_year": None, "start_date": None}

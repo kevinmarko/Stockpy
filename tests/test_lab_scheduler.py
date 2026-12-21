@@ -143,14 +143,16 @@ def test_a_pass_freezes_coverage_then_the_read_then_the_window_and_guards(sched)
     # The guard log: each group's "frozen" line is written when its read
     # freezes (it fixes the read date), then one line once L9's window exists.
     lines = [json.loads(x) for x in (out / ls.LOG_FILE).read_text().splitlines()]
-    # L11 (wave 2, 2026-12-21) freezes in the same pass; its lines carry wave 2's family.
-    groups = ("l1", "l3", "l5", "l6", "l7", "l8", "l4", "l11")
+    # L12 and L11 (wave 2) come last in the pass order; like L4 they have no L9 window, but each
+    # read still gets both lines, with its own m = 3 report beside the m = 8 one.
+    groups = ("l1", "l3", "l5", "l6", "l7", "l8", "l4", "l12", "l11")
     expect = [t for st in groups for t in (f"{ls.file_name(st)} frozen", f"{ls.file_name(st)} lottery window")]
     assert [x["trigger"] for x in lines] == expect
-    assert lines[-1]["guards"]["wave"] == "wave2" and lines[-1]["guards"]["m"] == 3
-    assert lines[-3]["guards"]["wave"] == "wave1"
+    assert lines[-1]["wave2_guards"]["wave"] == "wave2" and lines[-1]["wave2_guards"]["m"] == 3
+    assert "l11_net_issuance" in lines[-1]["wave2_guards"]["groups"]
+    assert lines[-1]["guards"]["wave"] == "wave1"
     assert not (out / "l9_windows" / "l11_net_issuance.json").exists()   # its guard B never reads L9
-    g5 = lines[-3]["guards"]["groups"]["l5_short_term_reversal"]
+    g5 = lines[-1]["guards"]["groups"]["l5_short_term_reversal"]
     assert g5["lottery"]["measurable"] and g5["lottery"]["passes"]     # 3% > the 1% bar
     # L2 froze its coverage and cools 7 days before its read (its amendment item 3),
     # so L9's benchmark read, which comes after every readable group, waits too.
@@ -656,9 +658,9 @@ def test_l4_dry_run_writes_no_note(sched):
 def test_a_missing_l9_coverage_holds_every_group_read(sched):
     sched["runner"].fail = {"l9"}
     ev = sched["make"]().run_pass()
-    # Wave 2 (L11) carries its own 200-draw guard, so only wave 1's reads wait for L9.
-    frozen = [p.name for p in (sched["out"] / "lab_studies").glob("*_backtest.json")]
-    assert frozen == ["l11_net_issuance_backtest.json"]
+    # Wave 2 (L11, L12) carries its own 200-draw guard, so only wave 1's reads wait for L9.
+    frozen = sorted(p.name for p in (sched["out"] / "lab_studies").glob("*_backtest.json"))
+    assert frozen == ["l11_net_issuance_backtest.json", "l12_residual_momentum_backtest.json"]
     l11 = [c for c in sched["runner"].calls if _flag(c, "--study") == "l11" and "--freeze" in c]
     assert l11 and "--guard-window-start" not in l11[0]
     assert any(e.study == "l5" and e.kind == "waiting" and "L9" in e.detail for e in ev)

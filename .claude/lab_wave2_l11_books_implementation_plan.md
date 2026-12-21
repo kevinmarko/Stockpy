@@ -3,7 +3,7 @@
 Operator go-ahead 2026-12-21 (recorded in `docs/experiments/l11_net_issuance.md`). Backtest only; no paper arm.
 
 1. **Dated note first** (append-only) in `docs/experiments/l11_net_issuance.md` fixing the open choices: signal/fill
-   days, ranking and band code, comparison start 2012-01-01 (the coverage note's first usable year), STOP rule
+   days, ranking and band code, comparison start (first 2012, then corrected to the registered 2010-01-01 floor), STOP rule
    re-applied in the read, wave-2 guards, gate on both arms, exploratory list (overlap with L3/L8 not computed).
 2. **Books** in `validation/lab_issuance.py`: `L11BookParams`, `rank_by_issuance`, `l11_schedules` (both tails, one
    pass, us-gaap-fallback counts in the log), `build_l11_books`, `comparison_start`, `window_from_coverage`,

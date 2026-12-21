@@ -207,17 +207,18 @@ def test_lookahead_perturbation_facts_and_bars_after_a_signal_leave_the_schedule
 
 # --- comparison window -----------------------------------------------------------
 
-def test_comparison_starts_the_session_after_the_first_2012_fill_holding_names():
-    cal = pd.bdate_range("2010-01-04", "2013-12-31")
-    sched = {pd.Timestamp("2010-04-01"): {"A": 1.0}, pd.Timestamp("2011-10-03"): {"A": 1.0},
-             pd.Timestamp("2012-01-03"): {}, pd.Timestamp("2012-04-02"): {"B": 1.0}}
-    t0 = li.comparison_start(cal, sched, pd.Timestamp("2010-02-01"))
-    assert t0 == pd.Timestamp("2012-04-03")
+def test_comparison_starts_the_session_after_the_first_fill_from_2010_holding_names():
+    # The registered floor, 2010-01-01 (correction note of 2026-12-21): thin years are not dropped.
+    cal = pd.bdate_range("2009-01-02", "2013-12-31")
+    sched = {pd.Timestamp("2009-10-01"): {"A": 1.0}, pd.Timestamp("2010-01-04"): {},
+             pd.Timestamp("2010-04-01"): {"B": 1.0}, pd.Timestamp("2012-04-02"): {"B": 1.0}}
+    t0 = li.comparison_start(cal, sched, pd.Timestamp("2009-02-02"))
+    assert t0 == pd.Timestamp("2010-04-02")
     # A control invested later still moves the start.
     assert li.comparison_start(cal, sched, pd.Timestamp("2012-06-01")) == pd.Timestamp("2012-06-04")
     assert li.comparison_start(cal, sched, None) is None
-    assert li.comparison_start(cal, {pd.Timestamp("2011-01-03"): {"A": 1.0}}, pd.Timestamp("2010-02-01")) is None
-    assert li.L11BookParams().study_start == "2012-01-01" and li.L11BookParams().registered_floor == "2010-01-01"
+    assert li.comparison_start(cal, {pd.Timestamp("2009-01-05"): {"A": 1.0}}, pd.Timestamp("2009-02-02")) is None
+    assert li.L11BookParams().study_start == "2010-01-01" and li.L11BookParams().registered_floor == "2010-01-01"
 
 
 def test_window_from_coverage_reports_the_first_usable_year():
@@ -275,7 +276,8 @@ def test_l11_read_report_shape_and_wave2_guards(env, capsys, lenient):  # noqa: 
     assert code in (0, 2) and rep["study"] == "l11_net_issuance" and "coverage_only" not in rep
     assert rep["labels"] == {"treatment": "low_issuance", "control": "equal_weight"}
     assert rep["primary_read"]["metric"] == "raw_d_t" and rep["wave"] == "wave2"
-    assert rep["comparison_start"] >= "2012-01-01" and rep["registered_start"] == "2012-01-01"
+    assert rep["comparison_start"] >= "2010-01-01" and rep["registered_start"] == "2010-01-01"
+    assert "window_matches_registered" in rep and "first_usable_year" in rep["window_recomputed"]
     assert {"low_issuance", "high_issuance", "equal_weight", "control"} == set(rep["arms"])
     ex = rep["exploratory"]
     for key in ("opposite_tail_high_issuance_vs_equal_weight", "low_issuance_vs_control",
@@ -349,10 +351,25 @@ def test_scheduler_drives_l11_on_the_from2005_bars_with_its_own_facts_cache(tmp_
 
 def test_l9_never_waits_for_a_wave2_read_and_wave2_freezes_without_l9s_start(tmp_path):
     from scripts import lab_scheduler as ls
+    from tests.test_lab_scheduler import NOW, FakeRunner, _flag
 
-    src = open(ls.__file__, encoding="utf-8").read()
-    assert "not is_wave2(s)" in src and "guard_start is None and not is_wave2(study)" in src
     assert "l11_net_issuance" not in ls.bt.LOTTERY_GROUP_FILES
+    out = tmp_path / "out"
+    runner = FakeRunner(out)
+    runner.fail = {"l9"}                                   # L9's coverage never freezes
+    ls.Scheduler(output_dir=out, cache_dir=tmp_path / "cache", now_utc=NOW, runner=runner,
+                 candidates_reader=lambda: ["AAA", "BBB"]).run_pass()
+    name = "l11_net_issuance"
+    assert (out / "lab_studies" / f"{name}_backtest.json").exists()
+    assert (out / "lab_studies" / f"{name}_note.md").exists()
+    assert not (out / "lab_studies" / "l9_windows" / f"{name}.json").exists()
+    read = [c for c in runner.calls if _flag(c, "--study") == "l11" and "--freeze" in c]
+    assert len(read) == 1 and "--guard-window-start" not in read[0]
+    assert _flag(read[0], "--facts-cache").endswith("l11_facts_2026-11-27.pkl")
+    log = [json.loads(x) for x in (out / "lab_studies" / ls.LOG_FILE).read_text().splitlines()]
+    w2 = [x["wave2_guards"] for x in log if "wave2_guards" in x and x["trigger"].startswith(name)]
+    assert len(w2) == 1 and w2[0]["m"] == 3 and name in w2[0]["groups"]
+    assert not (out / "lab_studies" / "l1_momentum_backtest.json").exists()   # wave 1 still waits for L9
 
 
 def test_l11_read_with_the_gate_gates_both_arms(env, capsys, lenient):  # noqa: F811

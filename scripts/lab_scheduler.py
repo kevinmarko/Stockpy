@@ -117,6 +117,15 @@ EXTRA_CACHES["l2"] = ("--facts-cache", "l2_facts")
 STUDY_COOLING_DAYS = {"l2": 7}
 # --- end L2
 
+# --- L12 (residual momentum vs L1's raw rule; operator OK to build 2026-12-21), appended so the
+# entries above stay untouched. Wave 2, backtest only: the read is frozen like any group's, but L12
+# is outside L9's 20-strategy lottery and the m = 8 Holm family, so the scheduler neither waits for
+# it before L9's read nor asks L9 for a window (its Holm m = 3 and 200-draw guards come from lab_guards).
+# Prices only, so it shares the from2005 bars snapshot with L1, L5 and L6.
+GROUP_ORDER += ("l12",)
+BARS_FAMILY["l12"] = "from2005"
+# --- end L12
+
 # --- L11 (net share issuance; operator go-ahead 2026-12-21, l11_net_issuance.md), appended so
 # the entries above stay untouched. Its bars are the from2005 snapshot its coverage pass used;
 # its trimmed EDGAR share counts have their own dated cache (never L3's or L8's file). It is in
@@ -481,7 +490,7 @@ class Scheduler:
         # later: a failed L9 window must not hold back or move a group's start.
         try:
             if not self.has_trigger(f"{file_name(study)} frozen"):
-                self.log_guards(f"{file_name(study)} frozen", study=study)
+                self.log_guards(f"{file_name(study)} frozen")
         except Exception as exc:  # noqa: BLE001 -- finish_group logs it again if this failed
             logger.error("%s: guard log line at freeze failed: %s", study, exc, exc_info=True)
         return True
@@ -598,16 +607,15 @@ class Scheduler:
         write_once(self.window_path(study), json.dumps(bt._jsonable(record), indent=2, sort_keys=True))
         return True
 
-    def log_guards(self, trigger: str, study: Optional[str] = None) -> Dict[str, Any]:
-        """One guards-log line. Wave 1 (L1 to L8) by default; a wave-2 group's
-        line holds its own family (L11 to L13), from its frozen read."""
-        if study is not None and is_wave2(study):
-            rep, err = lab_guards.read_frozen(self.output_dir, file_name(study))
-            guards = (lab_guards.guard_report(self.output_dir, current=(file_name(study), rep))
-                      if rep is not None and not err else lab_guards.guard_report(self.output_dir))
-        else:
-            guards = lab_guards.guard_report(self.output_dir)
+    def log_guards(self, trigger: str, current: Optional[Tuple[str, Dict[str, Any]]] = None) -> Dict[str, Any]:
+        """``current`` = ``(study file, frozen read)`` selects a wave-2 family's report."""
+        # The line's "guards" stays the m = 8 report (what the log's readers expect); a wave-2 group's
+        # own report (Holm m = 3, 200-draw lottery) rides beside it as "wave2_guards" and is returned.
+        guards = lab_guards.guard_report(self.output_dir)
         line = {"at": self.now_utc.isoformat(), "trigger": trigger, "guards": guards}
+        if current is not None:
+            guards = lab_guards.guard_report(self.output_dir, current=current)
+            line["wave2_guards"] = guards
         if not self.dry_run:
             self.studies_dir.mkdir(parents=True, exist_ok=True)
             with open(self.studies_dir / LOG_FILE, "a", encoding="utf-8") as fh:
@@ -619,7 +627,8 @@ class Scheduler:
         window, the guard log, the push and the draft note, each once."""
         if self.note_path(study).exists():
             return
-        if file_name(study) == lab_guards.L4_FILE or is_wave2(study):
+        if file_name(study) == lab_guards.L4_FILE or file_name(study) not in lab_guards.GUARD_GROUP_FILES:
+            # Wave-2 groups (L12) have their own 200-draw table: no L9 window to build or wait for.
             # br018 (batch review 16, operator 2026-12-02): L4's guard B is its own 20 random
             # in/out rules (lab_guards.l4_random_rules_guard) and never reads L9's window, so an
             # L9 window failure must not hold L4's guard line and draft note. Only the L9 window
@@ -636,9 +645,12 @@ class Scheduler:
         # The freeze line was written when the read froze (freeze_read); this
         # line carries the guards once L9's window for the group exists (L4 has
         # none, but keeps the same trigger label: log consumers read it by name).
-        guards = self.log_guards(f"{file_name(study)} lottery window" if self.has_trigger(frozen_trigger)
-                                 else frozen_trigger, study=study)
         rep, _ = lab_guards.read_frozen(self.output_dir, file_name(study))
+        # A wave-2 group (L12) is in its own Holm family (m = 3): its report is built with its own read.
+        current = ((file_name(study), rep) if rep and lab_guards.family_of(file_name(study)) == "wave2"
+                   else None)
+        guards = self.log_guards(f"{file_name(study)} lottery window" if self.has_trigger(frozen_trigger)
+                                 else frozen_trigger, current)
         g = (guards.get("groups") or {}).get(file_name(study)) or {}
         text = draft_note(study, rep or {}, g, self.read_path(study), self.now_utc)
         if write_once(self.note_path(study), text):
@@ -650,8 +662,8 @@ class Scheduler:
         path = lab_guards.frozen_path(self.output_dir, lab_guards.LOTTERY_FILE)
         if path.exists():
             return
-        # L9 is wave 1's lottery: a wave-2 group's read is never waited for.
-        readable = [s for s in GROUP_ORDER if s not in bt.COVERAGE_ONLY_STUDIES and not is_wave2(s)]
+        readable = [s for s in GROUP_ORDER
+                    if s not in bt.COVERAGE_ONLY_STUDIES and file_name(s) in lab_guards.GUARD_GROUP_FILES]
         if not all(self.read_path(s).exists() for s in readable):
             return
         end, why = self.coverage_ready(LOTTERY)
@@ -753,6 +765,9 @@ def read_summary(rep: Dict[str, Any]) -> str:
 
 
 def guard_summary(g: Dict[str, Any]) -> str:
+    if not g:
+        # No guard entry at all (never a fail).
+        return "unavailable (no guard entry for this read; not a fail)"
     h = g.get("holm") or {}
     lot = g.get("lottery") or {}
     return (f"Holm {'pass' if h.get('passes') else 'fail'}, lottery "
