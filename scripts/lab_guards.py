@@ -25,7 +25,7 @@ mismatched input never passes.
 
 Usage::
 
-    python -m scripts.lab_guards [--output-dir DIR] [--json]
+    python -m scripts.lab_guards [--output-dir DIR] [--json] [--family wave1|wave2]
 """
 from __future__ import annotations
 
@@ -257,17 +257,30 @@ def wave2_lottery_guard(report: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def guard_report(output_dir: Path,
-                 current: Optional[Tuple[str, Dict[str, Any]]] = None) -> Dict[str, Any]:
+                 current: Optional[Tuple[str, Dict[str, Any]]] = None,
+                 family: Optional[str] = None) -> Dict[str, Any]:
     """Both guards for every group, from the frozen reads under ``output_dir``.
 
     ``current`` = ``(study file name, report)`` adds a read that is not frozen
     yet (``scripts/lab_backtest.py`` passes the read it is printing), so Holm
     is shown as it would stand if that read were frozen. A frozen file for the
     same group is ignored in that case: the current read replaces it.
+    ``family`` (``"wave1"`` or ``"wave2"``) picks the family when there is no
+    ``current`` read; the default stays wave 1.
+
+    ``holm_final`` is True only when every group of the family has a read (this
+    read counted as frozen). Until then each group's Holm verdict is
+    **provisional** (``holm_label`` "provisional (k of m frozen)"): a missing group
+    counts as p = 1, so a printed fail can turn into a pass once the others
+    freeze, while a pass stands (a group ranked ahead of it later must itself pass).
     """
     if current is not None and family_of(current[0]) is None:
         raise ValueError(f"{current[0]} is not in a Holm family (L1 to L8, or L11 to L13)")
-    family = family_of(current[0]) if current is not None else "wave1"
+    if family is not None and family not in FAMILIES:
+        raise ValueError(f"family must be one of {', '.join(FAMILIES)}")
+    if current is not None and family is not None and family != family_of(current[0]):
+        raise ValueError(f"{current[0]} is not in {family}")
+    family = family_of(current[0]) if current is not None else (family or "wave1")
     names_in_family = FAMILIES[family]
     reports: Dict[str, Optional[Dict[str, Any]]] = {}
     notes: Dict[str, Optional[str]] = {}
@@ -295,6 +308,9 @@ def guard_report(output_dir: Path,
         sources[name] = {"read": "this read (not frozen yet)" if is_current else "frozen",
                          "p_reason": why}
     holm = lab_stats.holm_step_down(pvalues, names_in_family)
+    n_read = int(sum(1 for name in names_in_family if reports[name] is not None))
+    holm_final = n_read == len(names_in_family)
+    holm_label = "final" if holm_final else f"provisional ({n_read} of {len(names_in_family)} frozen)"
 
     groups: Dict[str, Dict[str, Any]] = {}
     for name in names_in_family:
@@ -332,6 +348,10 @@ def guard_report(output_dir: Path,
             "holm_status": "measured" if h["read"] else "unavailable",
             "lottery_status": "measured" if b.get("measurable") else "unavailable",
             "both_pass": bool(h["passes"] and b["passes"]),
+            # Freeze safety (2026-12-21): whether this Holm verdict can still change.
+            "wave": family,
+            "holm_final": holm_final,
+            "holm_label": holm_label,
         }
     return {
         "wave": family,
@@ -341,6 +361,9 @@ def guard_report(output_dir: Path,
         "alpha": holm["alpha"],
         "thresholds": holm["thresholds"],
         "holm_order": holm["order"],
+        "n_read": n_read,
+        "holm_final": holm_final,
+        "holm_label": holm_label,
         "lottery_read": (("frozen" if lottery is not None else (lottery_error or "not frozen"))
                          if family == "wave1" else "200 seeded random strategies, carried in each read"),
         "groups": groups,
@@ -365,9 +388,11 @@ def guard_lines(guards: Dict[str, Any], only: Optional[str] = None) -> List[str]
         metric = "alpha" if b.get("metric") == "alpha_vs_equal_weight" else "e_t"
         rank = b.get("percentile_rank")
         rank_txt = f", rank {rank * 100:.0f}th percentile of {b.get('n_measured')} draws" if rank is not None else ""
+        # Wave 2's verdicts say whether they can still change (freeze safety, 2026-12-21).
+        prov = (f", {g.get('holm_label')}" if guards.get("wave") == "wave2" and g.get("holm_label") else "")
         holm_txt = (f"Holm rank {h['rank']}, {p} vs {h['threshold']:.5f}: "
-                    f"{'PASS' if h['passes'] else 'fail'} [measured]" if h["read"]
-                    else f"Holm rank {h['rank']}, {p} [unavailable]")
+                    f"{'PASS' if h['passes'] else 'fail'} [measured{prov}]" if h["read"]
+                    else f"Holm rank {h['rank']}, {p} [unavailable{prov}]")
         lines.append(
             f"  {name}: {holm_txt}; "
             f"lottery: " + (
@@ -399,8 +424,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
     p.add_argument("--output-dir", type=Path, default=None)
     p.add_argument("--json", action="store_true")
+    p.add_argument("--family", choices=sorted(FAMILIES), default="wave1",
+                   help="the Holm family to report: wave1 (L1 to L8, the default) or wave2 (L11 to L13)")
     args = p.parse_args(argv)
-    guards = guard_report(args.output_dir or default_output_dir())
+    guards = guard_report(args.output_dir or default_output_dir(), family=args.family)
     if args.json:
         print(json.dumps(guards, indent=2, sort_keys=True))
     else:

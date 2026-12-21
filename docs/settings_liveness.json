@@ -266,7 +266,7 @@
     {
       "expr": "getattr(settings, key)",
       "file": "scripts/scoring_parity_diff.py",
-      "line": 456,
+      "line": 464,
       "resolved_by_factory": null,
       "rules": []
     },
@@ -736,7 +736,7 @@
     "os_environ": 2
   },
   "read_forms_distinct_fields": {
-    "attr": 298,
+    "attr": 299,
     "factory_param": 4,
     "getattr_const": 283,
     "os_environ": 2
@@ -2299,7 +2299,7 @@
         "rules": [
           "init_body"
         ],
-        "site": "watch_engine.py:1192",
+        "site": "watch_engine.py:1199",
         "via": []
       }
     ],

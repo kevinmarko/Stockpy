@@ -1,6 +1,6 @@
 {
   "meta": {
-    "git_commit": "e9d816ee4562d8046301760d99a2eb0b5150f6bc",
+    "git_commit": "5ca1535c8ef134dcece7c725536a2d4c46736a51",
     "generator": "scripts/measure_settings_census.py"
   },
   "field_types": {
@@ -3456,9 +3456,9 @@
     "distinct_settings_alias_count": 25,
     "form_a_attribute": {
       "total_reads": 971,
-      "distinct_fields": 295,
+      "distinct_fields": 296,
       "counts": {
-        "OUTPUT_DIR": 160,
+        "OUTPUT_DIR": 161,
         "LOCAL_DATA_ROOT": 45,
         "SIGNAL_WEIGHTS": 24,
         "DISABLED_SIGNAL_MODULES": 18,
@@ -3484,7 +3484,6 @@
         "HMM_RETRAIN_FREQ_DAYS": 6,
         "STATE_API_TOKEN": 6,
         "AI_CHAT_TIMEOUT_SECONDS": 5,
-        "BARS_BACKFILL_DAYS": 5,
         "CORS_ALLOWED_ORIGINS": 5,
         "FINBERT_ENABLED": 5,
         "GOOGLE_TRENDS_COOLDOWN_THRESHOLD": 5,
@@ -3528,6 +3527,7 @@
         "ALERT_EMAIL_FROM": 3,
         "ALERT_EMAIL_TO": 3,
         "ANTHROPIC_API_KEY": 3,
+        "BARS_BACKFILL_DAYS": 3,
         "BROWSER_DIAGNOSTICS_ENABLED": 3,
         "BROWSER_DIAGNOSTICS_TIMEOUT_SECONDS": 3,
         "DISCOVERY_AUTO_WATCH_MAX_ACTIVE": 3,
@@ -3749,6 +3749,7 @@
         "SYMBOL_RATING_BAD_SCORE_THRESHOLD": 1,
         "SYNC_WATCHLIST_FILES": 1,
         "USE_DUAL_MOMENTUM_OVERLAY": 1,
+        "VALIDATION_DSR_SINGLE_TRIAL_CORRECTION_ENABLED": 1,
         "WEEKLY_DIGEST_INTERVAL_HOURS": 1,
         "WIKIPEDIA_ATTENTION_ENABLED": 1,
         "YAHOO_RSS_MAX_SYMBOLS_PER_CYCLE": 1,
@@ -4224,7 +4225,7 @@
         },
         {
           "file": "scripts/scoring_parity_diff.py",
-          "line": 456,
+          "line": 464,
           "expr": "getattr(settings, key)"
         },
         {
@@ -4461,14 +4462,13 @@
       "SECTOR_HEAT_MAX_SECONDS_PER_CYCLE",
       "SENTIMENT_LLM_VERIFICATION_ENABLED",
       "SENTIMENT_LLM_VERIFICATION_PROVIDER",
-      "VALIDATION_DSR_SINGLE_TRIAL_CORRECTION_ENABLED",
       "VALIDATION_HARNESS_OOS_GATE_ENABLED",
       "WATCH_ALERT_DIGEST_THRESHOLD",
       "WATCH_ALERT_OUTBOX_MAX_AGE_HOURS",
       "YAHOO_RSS_COOLDOWN_BACKOFF_FACTOR",
       "YAHOO_RSS_COOLDOWN_MAX_SECONDS"
     ],
-    "fields_only_via_b_or_d_count": 215,
+    "fields_only_via_b_or_d_count": 214,
     "fields_only_via_b": [
       "ADVISORY_LIVE_QUOTE_CANDIDATES_ONLY",
       "ADVISORY_MACRO_SCORE_PENALTY",
@@ -4677,7 +4677,6 @@
       "SECTOR_HEAT_MAX_SECONDS_PER_CYCLE",
       "SENTIMENT_LLM_VERIFICATION_ENABLED",
       "SENTIMENT_LLM_VERIFICATION_PROVIDER",
-      "VALIDATION_DSR_SINGLE_TRIAL_CORRECTION_ENABLED",
       "VALIDATION_HARNESS_OOS_GATE_ENABLED",
       "WATCH_ALERT_DIGEST_THRESHOLD",
       "WATCH_ALERT_OUTBOX_MAX_AGE_HOURS",

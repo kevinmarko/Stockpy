@@ -1229,3 +1229,41 @@ on one bar series, with a re-score tool) once that lands.
   admitted FMP job (a refusal exits 75, nothing frozen), never from L7's partial nightly pickle; and its read
   carries wave 2's 200-draw lottery guard through L11's shared builder (#1746). Detail:
   [l13_announcement_return.md](l13_announcement_return.md), review note of the same date.
+- 2026-12-21, batch review 32 (nothing above is edited; no wave-2 result was read; the wave-2 groups had not
+  frozen a read yet). Two changes to the wave-2 lottery block every L11 to L13 read carries
+  (`scripts/lab_backtest.py::wave2_lottery_block`); the registered guard
+  (`validation/lab_lottery.py::wave2_lottery_guard`, its table, seed, bar and rule) is unchanged:
+  (a) the block records `draw_window`: the window's first day, how many of the 200 draws start after it (a
+  draw still warming up, such as a 252-day lookback or a thin early universe, is measured on fewer days than
+  the group) and the latest such start. It is a measurement beside the verdict, never part of it (br020).
+  (b) A read with no comparison start (the arms never co-invested, so `t0` is None) gets an **unavailable**
+  lottery guard, never a pass or a fail: before, the draws and the group were measured over their whole
+  histories, not the group's window. L11 already returned before reaching the guard in that case; L12 and L13
+  did not (br021). Detail: `docs/known_issues/batch_review_32_fixes_2026_12.md`.
+- 2026-12-21, later (freeze safety for wave 2; nothing above is edited; no rule, arm, date or read changes;
+  no wave-2 read existed when this was written, and none was run). An independent design review found failure
+  modes that would freeze a write-once wave-2 read (L11 to L13) instead of refusing it. Now `scripts/lab_backtest.py`
+  checks a wave-2 read before printing or freezing it (`wave2_freeze_problems`) and refuses the freeze with
+  `FREEZE_REFUSED_EXIT` (nothing written; the reasons on stderr and, with `--json`, a `freeze_refused` record in
+  place of the read; the scheduler logs `"<file> freeze refused"` with the reasons and retries next pass) when: an
+  arm's gate verdict carries `error` (a harness or disk failure, which used to freeze as a gate FAIL); the
+  read's `guard_inputs.wave2_lottery` is missing, not `measured`, or not on the registered R01 to R200 table; the
+  primary d_t has no finite one-sided p; a universe block has `short_rebalances > 0` at read time (the coverage
+  passes recorded 0); or, for L11, the STOP rule triggers at read time (the coverage pass of 2026-12-21 did not
+  stop, so the inputs changed) or the sector map is empty (`data/sneqr_quality_facts.py::load_ticker_sectors`
+  returns `{}` on a read error). L11's read records the sector CSV's path and SHA-256 (`sector_map`). The freeze
+  argument guard (`--freeze` refused with `--no-gate` or a non-registered `--start`) now covers every wave-2
+  study, L12 included. The 200 draw alphas are kept in the frozen read (`alphas` by strategy id, with each draw's
+  spec in `strategies` and mean turnover per fill in `turnover`) so the null can be audited. Every gate block
+  records `dsr_single_trial_correction_enabled` (the setting changes a one-trial arm's DSR). Wave 2's Holm
+  verdicts in notes, pushes and guard lines are labelled "provisional (k of 3 frozen)" until all three reads are
+  frozen (an unfrozen sibling counts as p = 1, so a fail can still turn into a pass; a pass stands), and once the
+  third freezes the scheduler writes one `"wave2 Holm family final"` guards-log line and push.
+  `python -m scripts.lab_guards --family wave2` prints wave 2's family (the default stays wave 1).
+- 2026-12-21, later (freeze safety review fixes; nothing above is edited; no rule, arm, date or read changes;
+  no wave-2 read existed). Two refinements to the wave-2 pre-freeze check above: (1) an operator's
+  `--release-short` now carries into it, so a release no longer leaves a short read refused forever: the scheduler
+  passes `--released-short-rebalances N` (N = the frozen coverage record's own short count; nothing without a
+  readable record), and a read-time universe short by at most N is not a reason, more than N still is; (2) an arm
+  whose gate returned normally but with a missing or non-finite `dsr`, `sharpe` or `max_drawdown` (for example CPCV
+  measuring no path) is refused, never frozen as a FAIL.

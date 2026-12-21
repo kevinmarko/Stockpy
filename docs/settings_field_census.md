@@ -4,7 +4,7 @@
 > `scripts/measure_settings_census.py` and re-derived on each run. Regenerate with:
 > `python3 scripts/measure_settings_census.py --write`
 
-- Measured at commit: `e9d816ee4562d8046301760d99a2eb0b5150f6bc`
+- Measured at commit: `5ca1535c8ef134dcece7c725536a2d4c46736a51`
 - Machine-readable companion: [`settings_field_census.json`](settings_field_census.json)
 - Prose triage of these findings: [`settings_partition_notes.md`](settings_partition_notes.md)
 
@@ -248,7 +248,7 @@ _S.settings, _dsr_settings, _gravity_settings, _guard_settings, _mt_settings, _o
 
 | Form | Total reads | Distinct fields reached |
 |---|---|---|
-| (a) `settings.KEY` | 971 | 295 |
+| (a) `settings.KEY` | 971 | 296 |
 | (b) `getattr(settings, "KEY", default)` | 522 | 283 |
 | (c) `getattr(settings, <var>)` (dynamic) | 38 sites | n/a — key not statically known |
 | (d) `os.environ` / `os.getenv("KEY")` | 2 | 2 |
@@ -282,7 +282,7 @@ referenced by name somewhere and is probably read dynamically.
 | `SENTIMENT_PIT_MIN_MONTHS` | _none_ | no read and no name reference found |
 | `UNIVERSE_SYNC_ENABLED` | `api/data_api.py:1677`, `pilots/feature_flags.py:49` | likely read dynamically |
 
-### Fields reachable ONLY via form (b) or (d), never via (a) — **215**
+### Fields reachable ONLY via form (b) or (d), never via (a) — **214**
 
 These are exactly the keys an attribute-only static analysis would miss entirely.
 
@@ -497,7 +497,6 @@ These are exactly the keys an attribute-only static analysis would miss entirely
 | `SECTOR_HEAT_MAX_SECONDS_PER_CYCLE` | b | 1 | 0 |
 | `SENTIMENT_LLM_VERIFICATION_ENABLED` | b | 2 | 0 |
 | `SENTIMENT_LLM_VERIFICATION_PROVIDER` | b | 1 | 0 |
-| `VALIDATION_DSR_SINGLE_TRIAL_CORRECTION_ENABLED` | b | 2 | 0 |
 | `VALIDATION_HARNESS_OOS_GATE_ENABLED` | b | 1 | 0 |
 | `WATCH_ALERT_DIGEST_THRESHOLD` | b | 1 | 0 |
 | `WATCH_ALERT_OUTBOX_MAX_AGE_HOURS` | b | 2 | 0 |
@@ -545,7 +544,7 @@ The key is not a literal, so no static analysis can attribute these to a field n
 | `pipeline/production_steps.py:3413` | `getattr(settings, name, None)` |
 | `runtime_flags_writer.py:969` | `getattr(settings_module.settings, key, None)` |
 | `runtime_flags_writer.py:978` | `getattr(settings_module.settings, key, None)` |
-| `scripts/scoring_parity_diff.py:456` | `getattr(settings, key)` |
+| `scripts/scoring_parity_diff.py:464` | `getattr(settings, key)` |
 | `scripts/step5_4_verify_cycle.py:167` | `getattr(settings, key, None)` |
 | `scripts/step5_4_verify_cycle.py:275` | `getattr(settings, name)` |
 

@@ -55,10 +55,22 @@ force never gated, the time rule off or unparseable, calendar unavailable, an un
 the logged reason). The existing tier tests hold the gate open, with a per-test state file, so they
 are clock-independent. Every test file touching the module, the flag or settings: 2,723 passed.
 
+## Follow-up: batch review 32 (2026-12-21)
+- **The scheduled login counts as the day's attempt (br001).** Rule 3 only knew the auto-refresh path's
+  own failures. If the daemon's 08:40 scheduled prompt went unanswered (`robinhood_scheduled_login_state.json`:
+  `last_outcome` timeout, failed or cancelled, `last_attempted_et_date` today), the next cycle at 09:14 found a
+  stale snapshot and no marker. It sent a second prompt and blocked the cycle for 180 s. The 12-21 state file
+  showed exactly that setup (`timeout` at 08:43). `_auto_refresh_login_allowed` now reads that file and holds
+  for the rest of the ET day. Settings → Brokers → Refresh still works.
+- **A login already in progress does not use up the day (br004).** `RobinhoodLoginInProgress` means another
+  path's login was running and no prompt of ours went out, so it is no longer recorded as a failed attempt.
+- **The served snapshot's age is logged (br003).** When no login runs, the cached snapshot served now logs its
+  age: a WARNING past 24 h, INFO otherwise. Before, the held path said nothing about how old the holdings were.
+
 ## Follow-up: the cycle never logs in (2026-12-21)
 
-The limits above still let one unattended prompt through per trading day, after the scheduled login
-time. The operator asked for the cycle never to log in at all. `AsyncDataFetchStep` now calls
+The limits above, batch review 32's included, still let one unattended prompt through on a trading
+day when the scheduled login had not already gone unanswered. The operator asked for the cycle never to log in at all. `AsyncDataFetchStep` now calls
 `fetch_account_snapshot(allow_live_fetch=False)`: the cycle uses the best cached snapshot (stale or
 not, with its true age) and never starts a login, whatever `ROBINHOOD_AUTO_REFRESH_ENABLED` says.
 That was the only daemon-cycle caller on the default; every other in-cycle reader already opted

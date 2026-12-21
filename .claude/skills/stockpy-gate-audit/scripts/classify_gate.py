@@ -49,7 +49,7 @@ def load_records(text: str) -> list[dict]:
         return load_records(obj["result"])
     if isinstance(obj, list):
         return obj
-    m = re.search(r"```json\s*(\[.*?\])\s*```", text, re.S)
+    m = re.search(r"```json\s*(\[.*?\])\s*```", text, re.DOTALL)
     if m:
         return json.loads(m.group(1))
     start, end = text.find("["), text.rfind("]")
@@ -177,7 +177,9 @@ def render_table(rows: list[dict]) -> str:
         pbo = fmt(m["pbo"])
         if r["pbo_basis"]:
             pbo += f" ({r['pbo_basis']})"
-        mark = lambda k: ("✗ " if k in r["failing"] else "") + fmt(m[k])  # noqa: E731
+        def mark(k, r=r, m=m):
+            return ("✗ " if k in r["failing"] else "") + fmt(m[k])
+
         plat = {True: "deployable", False: "not deployable", None: "—"}[r["platform_deployable"]]
         lines.append(
             f"| `{r['id']}` | `{r['validation_strategy_id'] or '—'}` | **{r['state']}** | "
@@ -203,7 +205,11 @@ def main() -> int:
     ap.add_argument("--only", help="comma-separated pilot ids to keep")
     args = ap.parse_args()
 
-    text = sys.stdin.read() if args.path == "-" else open(args.path, encoding="utf-8").read()
+    if args.path == "-":
+        text = sys.stdin.read()
+    else:
+        with open(args.path, encoding="utf-8") as fh:
+            text = fh.read()
     records = load_records(text)
     # Cross-check before --only narrows anything, so a dropped record is seen.
     warnings = crosscheck(text if not text.lstrip().startswith("{") else _unwrap(text), records)

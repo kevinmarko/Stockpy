@@ -2541,9 +2541,12 @@ and sends a high-priority "KILLED (did not finish)" push naming anything that fa
 stop. SIGKILL, a crash or a restart cannot be trapped, so each run writes
 `logs/nightly_ci/running` ("<stamp> pid=<pid> log=<path>") at the start and removes it at the end.
 The next run that finds it with no live `nightly_local_ci.sh` behind that pid appends an
-`exit=unfinished` end line to the old log and sends "UNFINISHED (previous run)". `last_status` is
-not rewritten for that run (the killed process's exit code is unknown). A red push's pytest
-counts line is the one printed under the failing step, labelled with it (br005).
+`exit=unfinished` end line to the old log, records `<its stamp> exit=unfinished log=<its log>` in
+`last_status` (the Testing health strip shows that as a failed night, the reason saying unfinished;
+no exit code is invented), and sends "UNFINISHED (previous run)" (batch review 32 br007). The new run's
+own result replaces that line when it ends. While a run records its result and removes its marker it
+ignores stop signals, so a late SIGTERM can no longer relabel a finished run as killed (br009). A red
+push's pytest counts line is the one printed under the failing step, labelled with it (br005).
 
 To change a threshold, add it to the installed plist's `EnvironmentVariables` (e.g.
 `NIGHTLY_CI_MAX_WORKERS`) and `launchctl unload` / `load` it again.
