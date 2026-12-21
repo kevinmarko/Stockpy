@@ -772,10 +772,41 @@ class TestAdvisoryReusesCycleBars:
         assert capture["fetched"] == ["AAPL", "MSFT"]
 
     def test_shorter_pipeline_window_fetches_everything(self, capture, monkeypatch):
+        """The window guard in ``_reusable_cycle_bars``: should the pipeline's
+        window and the advisory window ever differ, the cycle's bars are not
+        reused and every symbol is fetched.
+
+        Since #1741 both windows floor at 450 days, so no setting makes them
+        differ; the test drives the guard by making the advisory window longer.
+        It patches ``advisory_bars_lookback_days`` rather than
+        ``data.bars_window.serving_lookback_days``, because the advisory window
+        delegates to the latter and would move with it.
+        """
+        from data.bars_window import serving_lookback_days
         from pipeline.production_steps import AdvisoryOverlayStep
 
-        monkeypatch.setattr("settings.settings.BARS_BACKFILL_DAYS", 300)  # advisory floor is 450
+        monkeypatch.setattr(
+            "pipeline.advisory_inputs.advisory_bars_lookback_days",
+            lambda: serving_lookback_days() + 100,
+        )
+        ctx = _overlay_ctx(("AAPL", "MSFT"))
+        ctx.tech_raw = {"AAPL": self._bars(), "MSFT": self._bars()}
+        AdvisoryOverlayStep().run(ctx)
+        assert capture["fetched"] == ["AAPL", "MSFT"]
+
+    @pytest.mark.parametrize("backfill_days", [504, 450, 300, 0])
+    def test_windows_equal_so_cycle_bars_are_reused(self, capture, monkeypatch,
+                                                    backfill_days):
+        """Both windows floor at 450 days (#1741), so whatever
+        ``BARS_BACKFILL_DAYS`` says they are equal and the overlay fetches
+        nothing for symbols the cycle already holds."""
+        from data.bars_window import serving_lookback_days
+        from pipeline.advisory_inputs import advisory_bars_lookback_days
+        from pipeline.production_steps import AdvisoryOverlayStep
+
+        monkeypatch.setattr("settings.settings.BARS_BACKFILL_DAYS", backfill_days)
+        assert serving_lookback_days() == advisory_bars_lookback_days() == max(450, backfill_days)
         ctx = _overlay_ctx(("AAPL",))
         ctx.tech_raw = {"AAPL": self._bars()}
         AdvisoryOverlayStep().run(ctx)
-        assert capture["fetched"] == ["AAPL"]
+        assert "fetched" not in capture
