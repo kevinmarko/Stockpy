@@ -351,3 +351,28 @@ verdict (`validation/harness.py`'s gate still applies).
     the hard stop, the bootstrap, Holm, the floor, the decision rule and the blinding.
   - Threat added: the cash and cap environment changed mid-sample (more free cash, a new cap base) for every
     sleeve and the control alike, at one instant.
+
+- 2026-12-21: **dated note: the cross-sectional momentum sleeve's Monday picks were made without momentum
+  scores (a data bug, not the module; no M1 outcome was read; nothing above is edited).** The live bar window
+  (`BARS_BACKFILL_DAYS` = 400) held one close fewer than cross-sectional momentum needs on Monday mornings, so
+  its rank was missing for almost every name (`docs/known_issues/xsec_momentum_short_bar_window_2026_12.md`).
+  The module sleeves pick once per ET session from the first cycle, so on 2026-12-07, 12-14 and 12-21 this
+  sleeve's pick came from a handful of scored names (12-21: 2 scored, 1 positive; the module-score table holds
+  271 for that day). What it did, from the ledgers (counts and exit reasons only; no returns were looked at):
+  - 2026-12-14: 5 exits tagged `left_top_k` (MSGK and MGRT on main; MRNA, ATEX and KELYB on the sleeves
+    ledger). It bought RS from the two-name pick and sold it on 12-15 (`left_top_k`) once scores returned;
+    MRNA, KELYB, ATEX and MSGK were bought back on 12-15.
+  - 2026-12-21: 6 exit rows tagged `left_top_k` on the sleeves ledger (MRNA, ATEX, PBF, MSGK and KELYB, which
+    closed in two rows), and RS was bought again from the degraded pick (open at this note).
+  - 2026-12-07 (the ledger switch day): no exits from this sleeve are recorded.
+  - These trips were entered after 2026-11-28, so they count under the sample rule as written. 12 of the
+    sleeve's 24 closed-trip rows at this note (both ledgers) end in a bug-forced exit (RS on 12-15 included),
+    and these exits shorten holds, which the per-trip metric does not adjust for.
+  - The fix: the runtime flags store set `BARS_BACKFILL_DAYS` = 504 on 2026-12-21, and #1741 (merged the same
+    day) serves at least 450 calendar days whatever the setting. Today's pick was frozen before the daemon
+    restarted, so the first pick made under the fix is 2026-12-22's.
+  - Unchanged: m, the module list and the control, the metric, eligibility, the sample rule, the read point,
+    the hard stop, the bootstrap, Holm, the floor, the decision rule and the blinding. The read discloses these
+    trips (for example as a count of `left_top_k` exits on 12-14, 12-15 and 12-21). Leaving them out would
+    need a separate amendment decided before the read, never after.
+  - Threat added: for this one sleeve, part of the sample reflects a missing input rather than the module.
