@@ -14,7 +14,9 @@ wave-2 read existed and none was run. Defaults changed: none.
   - `_gross_alpha_vs`, `wave2_lottery_diagnostics` (item 2), wired into L11, L12 and L13; the lottery
     books are held in a local and released after the guard and the diagnostics.
   - `run_l11`: the rankable book (outside `books`, so `arms` and the gate are unchanged) and
-    `low_issuance_vs_rankable_equal_weight` (from the comparison start and from 2012).
+    `low_issuance_vs_rankable_equal_weight` (the primary window, which since main's ff7f412cd starts at the first usable year; the registered 2010
+    start, mirroring the read's `from_registered_start`; and 2012-01-01 only when it differs from the
+    primary window, so nothing is read twice).
 - `validation/lab_issuance.py`: `l11_schedules` / `build_l11_books` also return `rankable_schedule`;
   the registered tails' schedules are unchanged.
 

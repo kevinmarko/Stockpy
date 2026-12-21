@@ -1276,5 +1276,5 @@ on one bar series, with a re-score tool) once that lands.
   the 19 registered draws with a 63-session hold and top 100, and the guard's rule on gross alphas; "unavailable"
   with a reason when not measurable); for L13 the pair with no split cutoff and the beta/alpha and alpha bootstrap
   of top_ear on all_reporters_ear; for L11 low_issuance against an equal-weight book of its rankable names (from
-  the comparison start and from 2012-01-01). Detail: the dated notes of the same day in
+  the primary window (first usable year), from the registered 2010 start, and from 2012-01-01 when that differs). Detail: the dated notes of the same day in
   [l11_net_issuance.md](l11_net_issuance.md) and [l13_announcement_return.md](l13_announcement_return.md).

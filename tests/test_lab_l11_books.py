@@ -478,8 +478,12 @@ def test_l11_read_carries_the_exploratory_block_and_nothing_reads_it(env, capsys
     blk = rep["exploratory_design_review"]
     rk = blk["low_issuance_vs_rankable_equal_weight"]
     assert rk["from_comparison_start"]["d_t"].get("n", 0) > 0 and rk["from_2012_start"] >= "2012-01-01"
-    assert rk["from_2012"]["d_t"]["n"] > 0 and rk["from_2012"]["d_t"]["start"] >= "2012-01-01"
-    assert rk["from_2012"]["d_t"]["n"] <= rk["from_comparison_start"]["d_t"]["n"]
+    if rk["from_2012_start"] == rep["comparison_start"]:
+        assert rk["from_2012"] == {"same_as": "from_comparison_start"}   # never a duplicate read
+    else:
+        assert rk["from_2012"]["d_t"]["n"] > 0 and rk["from_2012"]["d_t"]["start"] >= "2012-01-01"
+    # The registered (2010 floor) start beside the primary window, as main's from_registered_start.
+    assert rk["from_registered_start"]["d_t"]["n"] >= rk["from_comparison_start"]["d_t"]["n"]
     assert "rankable_equal_weight" not in rep["arms"]      # not an arm of the read
     diag = blk["lottery_null_diagnostics"]
     assert diag["matched_draws"]["status"] == "unavailable"   # three draws stand in for the 200

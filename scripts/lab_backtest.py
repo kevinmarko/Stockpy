@@ -2633,7 +2633,14 @@ def run_l11(data: Dict[str, Any], u: Dict[str, Any], ew_universe: Dict[str, Any]
                                           if rankable.start is not None
                                           else {"d_t": {"reason": "unavailable: the rankable book never held "
                                                                   "a name"}}),
-                "from_2012": (compare(low.returns, rankable.returns, r2012, seed, n_draws)
+                # The primary window is the first usable year (operator, 2026-12-21); the registered 2010
+                # start and 2012-01-01 are read beside it, the 2012 one only when it is a different window.
+                "from_registered_start": (compare(low.returns, rankable.returns, t_reg, seed, n_draws)
+                                          if rankable.start is not None and t_reg is not None
+                                          else {"d_t": {"reason": "unavailable: no registered-start fill held "
+                                                                  "names, or the rankable book never held a name"}}),
+                "from_2012": ({"same_as": "from_comparison_start"} if r2012 == t0
+                              else compare(low.returns, rankable.returns, r2012, seed, n_draws)
                               if rankable.start is not None
                               else {"d_t": {"reason": "unavailable: the rankable book never held a name"}}),
                 "from_2012_start": str(r2012.date()),

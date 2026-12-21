@@ -21,7 +21,8 @@ no guard, Holm family, gate, freeze check or decision reads (pinned by tests).
    (Correction to the brief: L11/L12 report `beta_alpha` only; no read used the alpha bootstrap before.)
 4. **L11 vs rankable names**: `lab_issuance.l11_schedules` also returns `rankable_schedule` (equal weight
    over every ranked name each quarterly signal, same fill days); low_issuance's d_t against that book,
-   from the comparison start and from 2012-01-01.
+   over the primary window (first usable year, main's ff7f412cd), from the registered 2010 start, and from
+   2012-01-01 only when that is a different window (else `{"same_as": "from_comparison_start"}`).
 
 ## Cost on the 16 GB Mac
 
