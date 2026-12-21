@@ -591,8 +591,13 @@ class Scheduler:
 
     def log_guards(self, trigger: str, current: Optional[Tuple[str, Dict[str, Any]]] = None) -> Dict[str, Any]:
         """``current`` = ``(study file, frozen read)`` selects a wave-2 family's report."""
-        guards = lab_guards.guard_report(self.output_dir, current=current)
+        # The line's "guards" stays the m = 8 report (what the log's readers expect); a wave-2 group's
+        # own report (Holm m = 3, 200-draw lottery) rides beside it as "wave2_guards" and is returned.
+        guards = lab_guards.guard_report(self.output_dir)
         line = {"at": self.now_utc.isoformat(), "trigger": trigger, "guards": guards}
+        if current is not None:
+            guards = lab_guards.guard_report(self.output_dir, current=current)
+            line["wave2_guards"] = guards
         if not self.dry_run:
             self.studies_dir.mkdir(parents=True, exist_ok=True)
             with open(self.studies_dir / LOG_FILE, "a", encoding="utf-8") as fh:
