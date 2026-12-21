@@ -211,3 +211,22 @@ computed or read.
   11. **No peeking.** The pass computes each event's EAR only to know which events top_ear holds (its
       cash-day count needs it). It prints and keeps counts and dates only: no EAR, rank, threshold, return,
       Sharpe or d_t.
+- 2026-12-21, later (coverage pass on real data, before any return was computed; nothing above is edited).
+  The operator accepted the seven readings of the note above as written, including keeping rows with a
+  filled-in estimate. The pass ran at the branch head `c8db3afc6`: `python -m scripts.lab_backtest --study
+  l13 --coverage-only --end 2026-12-18`, on the scheduler's `from2004` bars snapshot (no bar fetch was
+  needed) and a copy of L7's events cache for 2026-12-18. The output is archived at
+  `~/.stockpy_local/output/lab_studies/l13_announcement_return_coverage_pass_2026-12-21.json` on the
+  operator's machine. **Coverage only: no return, EAR value or ranking was read.**
+  - **Events.** 798 symbols requested, 0 fetches failed, 797 with usable rows; 78,041 usable events since
+    1993. From 2005 on, 58,894 usable events, of which 1,244 have a filled-in estimate and 2,208 a null
+    estimate (events L7's estimate rules would have dropped).
+  - **Window.** L13's own 80% rule also gives 2005-01-01 (about 22 years to the last bar), so the study
+    start is L7's registered 2005-01-01; the comparison start is 2005-01-03. Coverage of universe members
+    with an event, by year from 2005: lowest 84.9% (2005), highest 97.8% (2026).
+  - **Status in the universe.** ok 42,650; not_member 35,382; no_ear_price 3; no_entry_session 6. Arm
+    events: all_reporters_ear 42,650, top_ear 8,535.
+  - **Split check.** 70 symbols flagged; their events before the flagged split are dropped (L7's rule).
+  - **Cash days.** Over 5,526 sessions: 0 in both arms (33,133 holding intervals in all_reporters_ear,
+    8,067 in top_ear). The primary metric stays raw d_t.
+  The study start 2005-01-01 is fixed by this note.
