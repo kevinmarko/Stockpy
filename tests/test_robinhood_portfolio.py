@@ -266,6 +266,19 @@ class TestFetchAccountSnapshot:
         fixture's earlier one."""
         monkeypatch.setattr("settings.settings.ROBINHOOD_AUTO_REFRESH_ENABLED", True)
 
+    @pytest.fixture(autouse=True)
+    def _login_limits_open(self, monkeypatch, tmp_path):
+        """The 2026-12-21 auto-refresh login limits (trading day, not before the
+        scheduled login, one failure per ET day) depend on the clock and on a
+        state file. These tests are about the read tiers, not the limits
+        (``TestAutoRefreshLoginLimits`` covers those), so the gate is held open
+        and its state file lives in this test's own tmp dir: a failure one test
+        records can never gate another."""
+        monkeypatch.setattr("data.robinhood_portfolio._auto_refresh_state_path",
+                            lambda: tmp_path / "rh_auto_refresh_state.json")
+        monkeypatch.setattr("data.robinhood_portfolio._auto_refresh_login_allowed",
+                            lambda now_utc: (True, ""))
+
     def _setup(self, monkeypatch, tmp_path, live_snap=None):
         """Redirect cache path and wire in a fake live-fetch function."""
         cache_file = tmp_path / "account_snapshot.json"
@@ -1569,3 +1582,109 @@ class TestAccountSnapshotToRobinhoodPositions:
         for symbol, dto in result.items():
             assert symbol == dto.ticker
             assert symbol == symbol.upper()
+
+
+class TestAutoRefreshLoginLimits:
+    """2026-12-21: unattended (non-forced) Tier-3 logins are limited to NYSE
+    trading days, not before the scheduled login time, and one failed attempt
+    per ET day. Clock pinned through ``_now_utc``; ``_fetch_live_snapshot``
+    stubbed; no network, no real login. The state file is per test."""
+
+    MON_0414 = datetime(2026, 12, 21, 9, 14, tzinfo=timezone.utc)   # 04:14 ET, trading day
+    MON_0914 = datetime(2026, 12, 21, 14, 14, tzinfo=timezone.utc)  # 09:14 ET
+    MON_1014 = datetime(2026, 12, 21, 15, 14, tzinfo=timezone.utc)  # 10:14 ET
+    TUE_0914 = datetime(2026, 12, 22, 14, 14, tzinfo=timezone.utc)  # next trading day
+    SAT_1200 = datetime(2026, 12, 19, 17, 0, tzinfo=timezone.utc)   # Saturday
+    XMAS_1200 = datetime(2026, 12, 25, 17, 0, tzinfo=timezone.utc)  # NYSE holiday
+
+    @pytest.fixture(autouse=True)
+    def _env(self, monkeypatch, tmp_path):
+        from unittest.mock import MagicMock
+        store = MagicMock()
+        store.latest_account_snapshot.return_value = None
+        monkeypatch.setattr("data.historical_store.HistoricalStore", lambda **kw: store)
+        monkeypatch.setattr("settings.settings.ROBINHOOD_AUTO_REFRESH_ENABLED", True)
+        monkeypatch.setattr("settings.settings.ROBINHOOD_SCHEDULED_LOGIN_ENABLED", True)
+        monkeypatch.setattr("settings.settings.ROBINHOOD_SCHEDULED_LOGIN_TIME_ET", "08:40")
+        monkeypatch.setattr("data.robinhood_portfolio._auto_refresh_state_path",
+                            lambda: tmp_path / "rh_auto_refresh_state.json")
+        self.cache = tmp_path / "account_snapshot.json"
+        monkeypatch.setattr("data.robinhood_portfolio._CACHE_PATH", self.cache)
+        _write_cache(_make_snapshot(age_hours=67.0))  # the weekend-stale cache
+        self.live = []
+        self.live_result = "fail"
+
+        def fake_live():
+            self.live.append(1)
+            if self.live_result == "fail":
+                raise RuntimeError("Robinhood login did not receive approval within 180s.")
+            return _make_snapshot(age_hours=0.0)
+
+        monkeypatch.setattr("data.robinhood_portfolio._fetch_live_snapshot", fake_live)
+        self.mp = monkeypatch
+
+    def _at(self, when):
+        self.mp.setattr("data.robinhood_portfolio._now_utc", lambda: when)
+        return fetch_account_snapshot(max_age_hours=20.0)
+
+    def test_no_login_on_a_weekend(self):
+        snap = self._at(self.SAT_1200)
+        assert self.live == [] and snap.age_hours() > 60  # the stale cache, honestly aged
+
+    def test_no_login_on_an_nyse_holiday(self):
+        self._at(self.XMAS_1200)
+        assert self.live == []
+
+    def test_no_login_before_the_scheduled_login_time(self):
+        self._at(self.MON_0414)
+        assert self.live == []
+
+    def test_one_attempt_after_the_scheduled_time_then_held_for_the_day(self):
+        self._at(self.MON_0914)
+        assert self.live == [1]                     # the one unattended attempt
+        self._at(self.MON_1014)
+        assert self.live == [1]                     # held: already unanswered today
+        self._at(self.TUE_0914)
+        assert self.live == [1, 1]                  # a new ET day: allowed again
+
+    def test_a_successful_forced_refresh_clears_the_day(self):
+        self._at(self.MON_0914)                     # unattended attempt fails
+        self.live_result = "ok"
+        self.mp.setattr("data.robinhood_portfolio._now_utc", lambda: self.MON_1014)
+        fetch_account_snapshot(force=True)          # the operator's Refresh
+        assert self.live == [1, 1]
+        self.cache.unlink()
+        _write_cache(_make_snapshot(age_hours=30.0))
+        self._at(self.MON_1014)                     # unattended allowed again
+        assert self.live == [1, 1, 1]
+
+    def test_force_is_never_gated(self):
+        self.live_result = "ok"
+        self.mp.setattr("data.robinhood_portfolio._now_utc", lambda: self.SAT_1200)
+        fetch_account_snapshot(force=True)
+        assert self.live == [1]
+
+    def test_without_a_scheduled_login_the_time_rule_is_skipped(self):
+        self.mp.setattr("settings.settings.ROBINHOOD_SCHEDULED_LOGIN_ENABLED", False)
+        self._at(self.MON_0414)
+        assert self.live == [1]
+
+    def test_an_unparseable_scheduled_time_skips_the_time_rule(self):
+        self.mp.setattr("settings.settings.ROBINHOOD_SCHEDULED_LOGIN_TIME_ET", "nonsense")
+        self._at(self.MON_0414)
+        assert self.live == [1]
+
+    def test_calendar_unavailable_fails_closed(self):
+        self.mp.setattr("shared.market_hours.is_nyse_trading_day", lambda d: None)
+        self._at(self.MON_0914)
+        assert self.live == []
+
+    def test_an_unreadable_state_file_never_raises(self, tmp_path):
+        (tmp_path / "rh_auto_refresh_state.json").write_text("{not json")
+        self._at(self.MON_0914)
+        assert self.live == [1]
+
+    def test_the_reason_is_logged(self, caplog):
+        with caplog.at_level("INFO", logger="data.robinhood_portfolio"):
+            self._at(self.MON_0414)
+        assert any("held until the scheduled login at 08:40 ET" in r.getMessage() for r in caplog.records)
