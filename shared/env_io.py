@@ -730,6 +730,7 @@ ALLOWED_KEYS: tuple[str, ...] = (
     "PAPER_LAB_START_DATE",
     "LAB_COVERAGE_COOLING_DAYS",  # int — lab scheduler's coverage-to-read wait (#1531; was unclassified)
     "LAB_SLEEVES_ENABLED",  # bool — LabSleeveStep places lab-ledger paper orders (C1 PR 3, 2026-11-27)
+    "OPTIONS_SHADOW_ENABLED",  # bool — study O1 options recorder and no-cash shadow book
     "PAPER_LAB_MAX_ORDER_RATE_PER_MIN",  # int — the lab ledger's own order-rate limit (2026-11-27)
     "PAPER_SLEEVES_MAX_ORDER_RATE_PER_MIN",  # int — the paper sleeves' own order-rate limit (2026-12-22)
     # Paper-sleeves ledger (execution/paper_sleeves_ledger.py, 2026-12-01) — paper only.

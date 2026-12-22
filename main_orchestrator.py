@@ -4637,6 +4637,7 @@ async def _main_body_impl(effective_dry_run: bool, strict: bool = False,
         StrategyForwardTestStep,
         ModuleSleeveStep,
         LabSleeveStep,
+        OptionsShadowStep,
         DiscoveryWatchlistStep,
         StateSnapshotStep
     )
@@ -4679,6 +4680,8 @@ async def _main_body_impl(effective_dry_run: bool, strict: bool = False,
             RuleArmSleeveStep(),
             # The paper lab's sleeves, on their own ledger (execution/lab_sleeves.py).
             LabSleeveStep(),
+            # SPY chain snapshot and no-cash option shadow book (execution/options_shadow.py).
+            OptionsShadowStep(),
             # After every trading step: a watchlist change applies next cycle.
             DiscoveryWatchlistStep(),
             StateSnapshotStep(),

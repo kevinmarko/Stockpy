@@ -294,6 +294,15 @@ class Settings(BaseSettings):
             "stops keep running)."
         ),
     )
+    OPTIONS_SHADOW_ENABLED: bool = Field(
+        default=True,
+        description=(
+            "Save one SPY option-chain snapshot per session and run the no-cash option shadow book "
+            "of study O1 (OptionsShadowStep, execution/options_shadow.py), in its own database. No "
+            "order, no cash, never the paper account, Kelly or Robinhood. False = nothing is "
+            "recorded, settled or entered."
+        ),
+    )
     PAPER_LAB_MAX_ORDER_RATE_PER_MIN: int = Field(
         default=60,
         ge=1,

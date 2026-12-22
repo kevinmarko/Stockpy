@@ -124,6 +124,10 @@ def lab(tmp_path, monkeypatch):
 
     monkeypatch.setattr(eq, "paper_session_or_regular", lambda now, mo=None, label="": "regular")
     out = tmp_path / "out"
+    # start_of_day_equity writes to settings.OUTPUT_DIR, one directory for every
+    # xdist worker: another worker's lab cycle on another date would replace the file
+    # between this cycle's write and read, and the gate would then block every BUY.
+    monkeypatch.setattr(settings, "OUTPUT_DIR", out, raising=False)
     edir = le.eligibility_dir(out)
     edir.mkdir(parents=True)
     (edir / "l5_short_term_reversal.json").write_text(json.dumps({

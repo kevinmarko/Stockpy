@@ -17929,6 +17929,14 @@ const PAPER_BROKER_TUNABLE_DEFS: MockTunableDef[] = [
     description: "Paper-trade the paper lab's eligible arms on the lab ledger (LabSleeveStep). Off: no lab order; positions held.",
   },
   {
+    group: "Options shadow book",
+    key: "OPTIONS_SHADOW_ENABLED",
+    type: "boolean",
+    value: true,
+    default: true,
+    description: "Record one SPY option-chain snapshot per session and run the no-cash shadow book (study O1). No orders.",
+  },
+  {
     group: "Paper-lab ledger",
     key: "PAPER_LAB_MAX_ORDER_RATE_PER_MIN",
     type: "number",

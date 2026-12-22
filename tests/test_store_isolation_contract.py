@@ -146,6 +146,12 @@ NON_SQL_STORES: Dict[str, str] = {
         "db_config.resolve_eod_bar_store_url -- never quant_platform.db. The root "
         "conftest redirects it (_isolate_eod_bar_store_in_tests and the session baseline)."
     ),
+    "data/options_snapshot_store.py": (
+        "SQLAlchemy at its own file, {LOCAL_DATA_ROOT}/options_snapshots.db, resolved "
+        "through db_config.resolve_options_snapshot_database_url (which refuses the main "
+        "database) -- never quant_platform.db. The root conftest redirects it "
+        "(_isolate_options_snapshot_db_in_tests and the session baseline)."
+    ),
     "data/fmp_news_store.py": (
         "Raw sqlite3 at its own file, {LOCAL_DATA_ROOT}/fmp_news/news.db, resolved from "
         "settings.LOCAL_DATA_ROOT by store_dir() (a per-file cache under the data root, "

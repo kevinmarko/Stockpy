@@ -6679,6 +6679,49 @@ class LabSleeveStep(PipelineStep):
             telemetry.error(f"Lab sleeves failed: {exc}")
 
 
+class OptionsShadowStep(PipelineStep):
+    """Study O1 (``execution/options_shadow.py``,
+    ``docs/experiments/o1_options_shadow.md``): one SPY option-chain snapshot
+    per session and a no-cash shadow book. No order, no account.
+
+    Nothing on a synthetic, abandoned or dry-run cycle (``may_persist`` is
+    re-checked before every write); ``OPTIONS_SHADOW_ENABLED`` is the off
+    switch. The blocking runner goes to a worker thread, bounded by
+    ``PIPELINE_STEP_TIMEOUT_SECONDS`` and a stop flag; never raises.
+    """
+    name = "options_shadow"
+
+    async def run(self, ctx: RunContext) -> None:
+        if not getattr(settings, "OPTIONS_SHADOW_ENABLED", True):
+            return
+        if not should_persist(ctx) or ctx.force_account:
+            telemetry.info("Options shadow skipped: synthetic, abandoned or dry-run cycle.")
+            return
+        timeout = float(getattr(settings, "PIPELINE_STEP_TIMEOUT_SECONDS", 300) or 300)
+        stop = threading.Event()
+        try:
+            from execution.options_shadow import run_options_shadow
+
+            report = await asyncio.wait_for(
+                asyncio.to_thread(
+                    run_options_shadow,
+                    may_persist=lambda: not stop.is_set() and should_persist(ctx),
+                    stop=stop,
+                ),
+                timeout=timeout,
+            )
+            ctx.context_extras["options_shadow"] = report
+        except asyncio.TimeoutError:
+            stop.set()
+            ctx.context_extras["options_shadow"] = {"ran": False, "reason": "timed_out"}
+            telemetry.error(f"Options shadow timed out after {timeout:g}s; nothing more is written.")
+        except asyncio.CancelledError:
+            stop.set()
+            raise
+        except Exception as exc:  # noqa: BLE001 - never crash the cycle
+            telemetry.error(f"Options shadow failed: {exc}")
+
+
 def _advisory_readings(recommendations: Any) -> Dict[str, Optional[str]]:
     """Symbol -> this cycle's advisory action, or None when it is not a
     measurement: synthetic bars or no RSI is the engine's no-data HOLD; no

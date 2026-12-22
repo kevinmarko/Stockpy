@@ -1388,6 +1388,10 @@ def _session_baseline_store_isolation(tmp_path_factory) -> Any:
     import execution.paper_lab_ledger as _pll
     _session_lab_url = f"sqlite:///{base / 'session_paper_lab.db'}"
     mp.setattr(_pll, "resolve_paper_lab_database_url", lambda: (_session_lab_url, None))
+    # The options recorder's own database (OptionsShadowStep writes it).
+    import data.options_snapshot_store as _oss
+    _session_options_url = f"sqlite:///{base / 'session_options_snapshots.db'}"
+    mp.setattr(_oss, "resolve_options_snapshot_database_url", lambda: (_session_options_url, None))
     # The separate paper-sleeves ledger (OrchestratorDaemon.start() seeds it too).
     import execution.paper_sleeves_ledger as _psl
     _session_sleeves_url = f"sqlite:///{base / 'session_paper_sleeves.db'}"
@@ -1679,6 +1683,17 @@ def _isolate_paper_lab_db_in_tests(monkeypatch: pytest.MonkeyPatch, tmp_path) ->
 
     lab_url = f"sqlite:///{tmp_path / 'pytest_isolated_paper_lab.db'}"
     monkeypatch.setattr(_pll, "resolve_paper_lab_database_url", lambda: (lab_url, None))
+
+
+@pytest.fixture(autouse=True)
+def _isolate_options_snapshot_db_in_tests(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+    """Point the options recorder's store (data/options_snapshot_store.py) at a
+    private per-test file, so no test can write the operator's real
+    ``LOCAL_DATA_ROOT/options_snapshots.db``."""
+    import data.options_snapshot_store as _oss
+
+    url = f"sqlite:///{tmp_path / 'pytest_isolated_options_snapshots.db'}"
+    monkeypatch.setattr(_oss, "resolve_options_snapshot_database_url", lambda: (url, None))
 
 
 @pytest.fixture(autouse=True)
