@@ -41,16 +41,20 @@ class FakeEvents:
 
 
 class FakeValueFacts:
-    """Trimmed EDGAR company facts: an annual net income and a dei share
-    count each year. ``multi`` symbols report two share classes."""
+    """Trimmed EDGAR company facts: an annual net income, a dei share count
+    and the same filing's average share count each year. ``multi`` symbols
+    report two share classes, ``mismatch`` symbols report an average of twice
+    the count, ``no_average`` symbols report none (the share check's inputs)."""
 
-    def __init__(self, multi=()):
+    def __init__(self, multi=(), mismatch=(), no_average=()):
         self.calls = []
         self.multi = set(multi)
+        self.mismatch = set(mismatch)
+        self.no_average = set(no_average)
 
     def __call__(self, sym):
         self.calls.append(sym)
-        ni, sh = [], []
+        ni, sh, av = [], [], []
         for y in range(2013, 2019):
             filed = f"{y + 1}-02-14"
             ni.append({"start": f"{y}-01-01", "end": f"{y}-12-31", "val": 1e6 * (1 + int(sym[1:]) % 3) - 1.5e6,
@@ -58,29 +62,13 @@ class FakeValueFacts:
             sh.append({"end": f"{y + 1}-02-01", "val": 1e6, "filed": filed, "form": "10-K", "accn": f"a{y}"})
             if sym in self.multi:
                 sh.append({"end": f"{y + 1}-02-01", "val": 3e5, "filed": filed, "form": "10-K", "accn": f"a{y}"})
-        return {"facts": {"us-gaap": {"NetIncomeLoss": {"units": {"USD": ni}}},
+            if sym not in self.no_average:
+                av.append({"start": f"{y}-01-01", "end": f"{y}-12-31",
+                           "val": 2e6 if sym in self.mismatch else 1e6,
+                           "filed": filed, "form": "10-K", "accn": f"a{y}"})
+        return {"facts": {"us-gaap": {"NetIncomeLoss": {"units": {"USD": ni}},
+                                      "WeightedAverageNumberOfSharesOutstandingBasic": {"units": {"shares": av}}},
                           "dei": {"EntityCommonStockSharesOutstanding": {"units": {"shares": sh}}}}}
-
-
-class FakeMcaps:
-    """FMP-style daily market values: 1e6 shares (FakeValueFacts' dei count)
-    times the fake as-traded close, so the share-class screen passes; a
-    ``factor`` per symbol scales FMP's value (a share-count mismatch)."""
-
-    def __init__(self, fetch, names, factor=None, missing=()):
-        self.calls = []
-        self.bars = fetch.__class__()(sorted(set(names) | {"SPY"}), None, None, "x")
-        self.factor = dict(factor or {})
-        self.missing = set(missing)
-
-    def __call__(self, sym, start, end):
-        self.calls.append(sym)
-        if sym in self.missing:
-            return []
-        c = self.bars[sym]["Close"]
-        k = self.factor.get(sym, 1.0)
-        return [{"symbol": sym, "date": d.strftime("%Y-%m-%d"), "marketCap": float(v) * 1e6 * k}
-                for d, v in c.items()]
 
 
 def _groups(sector_of):
@@ -104,7 +92,6 @@ def _main(env, study, *extra, **kw):  # noqa: F811
     kw.setdefault("fetch", env["fetch"])
     kw.setdefault("events_fetch", FakeEvents())
     kw.setdefault("value_facts_fetch", FakeValueFacts())
-    kw.setdefault("mcap_fetch", FakeMcaps(env["fetch"], NAMES))
     return bt.main(_argv(env, study, *extra), sector_of=_sectors(), peer_groups_fn=_groups, **kw)
 
 
@@ -193,13 +180,15 @@ def test_the_return_path_is_built(env, capsys, study):  # noqa: F811
 
 
 def test_l8_coverage_applies_the_share_class_screen(env, capsys):  # noqa: F811
-    mc = FakeMcaps(env["fetch"], NAMES, factor={"S04": 1000.0}, missing={"S05"})
-    _main(env, "l8", "--coverage-only", "--json", mcap_fetch=mc)
+    facts = FakeValueFacts(mismatch={"S04"}, no_average={"S05"})
+    _main(env, "l8", "--coverage-only", "--json", value_facts_fetch=facts)
     rep = json.loads(capsys.readouterr().out)
-    assert rep["mv_mismatch_names"] == ["S04"] and rep["share_class_screen"].startswith("FMP market-value")
+    assert rep["share_mismatch_names"] == ["S04"] and rep["share_class_screen"].startswith("same-filing")
     years = {r["year"]: r for r in rep["value_coverage"]}
-    assert years[2016]["mv_mismatch"] > 0 and years[2016]["no_mv_check"] > 0
-    assert set(mc.calls) <= NAMES
+    assert years[2016]["share_mismatch"] > 0 and years[2016]["no_share_check"] > 0
+    checks = {r["year"]: r for r in rep["share_check_by_year"]}
+    assert checks[2016]["share_mismatch"] > 0 and checks[2016]["no_share_check"] > 0
+    assert set(facts.calls) <= NAMES
 
 
 def test_events_cache_is_reused_and_a_failed_fetch_is_retried(env, capsys):  # noqa: F811
@@ -231,7 +220,7 @@ def test_an_empty_event_list_is_a_real_answer_and_is_cached(env, tmp_path):  # n
 def test_l8_facts_cache_is_reused_and_never_overwrites_l3s(env, capsys, tmp_path):  # noqa: F811
     cache = tmp_path / "l8_facts.pkl"
     _main(env, "l8", "--coverage-only", "--facts-cache", str(cache))
-    assert pd.read_pickle(cache)["kind"] == "edgar_l8_value_facts"
+    assert pd.read_pickle(cache)["kind"] == "edgar_l8_value_facts_v2"
 
     def refuse(sym):
         raise AssertionError("should have used the facts cache")
@@ -350,7 +339,7 @@ def test_l11_facts_cache_uses_its_own_kind_and_retries_failures(env, capsys, tmp
     assert again.calls == ["S05"]  # only the failed symbol is fetched again
 
     l8_cache = tmp_path / "l8_facts.pkl"
-    pd.to_pickle({"kind": "edgar_l8_value_facts", "items": {}, "as_of": "2026-11-27"}, l8_cache)
+    pd.to_pickle({"kind": "edgar_l8_value_facts_v2", "items": {}, "as_of": "2026-11-27"}, l8_cache)
     before = _sha(l8_cache)
     capsys.readouterr()
     assert _l11(env, "--facts-cache", str(l8_cache)) == 1  # never overwrites another study's cache

@@ -129,8 +129,8 @@ def test_a_pass_freezes_coverage_then_the_read_then_the_window_and_guards(sched)
     # L7 and L8 froze coverage first, then their reads (lab plan PR 4).
     assert (out / "l7_earnings_drift_coverage.json").exists() and (out / "l8_value_coverage.json").exists()
     l8_read = [c for c in sched["runner"].calls if _flag(c, "--study") == "l8" and "--freeze" in c]
-    assert l8_read and _flag(l8_read[0], "--mcap-cache").endswith(f"l8_mcaps_{END}.pkl")
-    assert _flag(l8_read[0], "--facts-cache").endswith(f"l8_facts_{END}.pkl")
+    assert l8_read and "--mcap-cache" not in l8_read[0]
+    assert _flag(l8_read[0], "--facts-cache").endswith(f"l8_facts_v2_{END}.pkl")
     # Every run used the snapshot universe and the pinned end; reads used --freeze once.
     calls = sched["runner"].calls
     assert all(_flag(c, "--end") == END for c in calls)
@@ -308,7 +308,7 @@ def test_a_pit_abort_is_recorded_once_pushed_once_and_not_retried(sched):
 def test_an_unmeasurable_pit_refusal_is_retried_next_pass(sched):
     from scripts import lab_backtest as bt
 
-    pit = {"verdict": "unmeasurable", "reasons": ["no market-value cross-check in 2010-2014"]}
+    pit = {"verdict": "unmeasurable", "reasons": ["no name passed to the share check from 2010"]}
     runner, _ = _l8_refusing_runner(sched["out"], bt.FREEZE_REFUSED_EXIT, pit)
     sched["make"](runner=runner).run_pass()
     out = sched["out"]

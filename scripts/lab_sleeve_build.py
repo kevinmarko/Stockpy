@@ -238,8 +238,8 @@ class FetchIncomplete(RuntimeError):
 L3Loader = Callable[[Sequence[str]], Tuple[Dict[str, pd.DataFrame], Dict[str, pd.DataFrame], Dict[str, str]]]
 #: L7's FMP /earnings rows for the names ever in its universe (pre-event estimates applied for paper).
 L7Loader = Callable[[Sequence[str]], Dict[str, Optional[List[Dict[str, Any]]]]]
-#: L8's inputs: (trimmed EDGAR facts, FMP market value rows, sector map).
-L8Loader = Callable[[Sequence[str]], Tuple[Dict[str, Any], Dict[str, Any], Dict[str, str]]]
+#: L8's inputs: (trimmed EDGAR facts, sector map).
+L8Loader = Callable[[Sequence[str]], Tuple[Dict[str, Any], Dict[str, str]]]
 
 
 # ---------------------------------------------------------------------------
@@ -307,13 +307,12 @@ def family_schedules(family: str, data: Dict[str, Any], exclusions: Iterable[str
         from validation import lab_value
 
         if l8_loader is None:
-            raise ValueError("the l8 family needs its EDGAR facts, FMP market values and sectors (l8_loader)")
+            raise ValueError("the l8 family needs its EDGAR facts and sectors (l8_loader)")
         u = bt.l8_universe(data, exclusions, exclusions_sha, extra_sessions=extra_sessions, results_out=results)
         cal = u["calendar"]
-        facts, mcap_rows, sector_of = l8_loader(u["members"])
-        mcaps = {sym: lab_value.market_cap_series(v) for sym, v in mcap_rows.items()}
+        facts, sector_of = l8_loader(u["members"])
         built = lab_value.l8_schedules(data["raw_close"].reindex(cal), data["adj_close"].reindex(cal),
-                                       u["universe"], facts, sector_of, mcaps)
+                                       u["universe"], facts, sector_of)
         schedules = {"cheap": built["schedules"]["cheap"]}
         extras["selection_log"] = built["log"]
     elif family == "l4":
@@ -819,7 +818,6 @@ class SleeveBuilder:
     fundamentals_reader: Optional[Callable[[Sequence[str]], Dict[str, pd.DataFrame]]] = None
     events_fetch: Callable[[str], Any] = bt.fmp_fetch_events
     value_facts_fetch: Callable[[str], Dict[str, Any]] = bt.edgar_fetch_value_facts
-    mcap_fetch: Callable[[str, str, str], Any] = bt.fmp_fetch_market_caps
     #: Where L7's and L8's per-symbol caches go (default ``cache_dir``). A
     #: rehearsal gives its own, so it never writes into the nightly scheduler's
     #: cache (review lr010, for the L7/L8 code paths).
@@ -975,20 +973,14 @@ class SleeveBuilder:
 
     def _l8_loader(self, end: str) -> L8Loader:
         def load(members: Sequence[str]):
-            start = bt.DEFAULT_STARTS["l8"]
             facts = bt.load_symbol_cache(list(members), self.value_facts_fetch,
-                                         self.symbol_cache_dir / f"l8_facts_{end}.pkl", kind="edgar_l8_value_facts",
+                                         self.symbol_cache_dir / f"l8_facts_v2_{end}.pkl", kind=bt.L8_FACTS_KIND,
                                          as_of=end, keep=bool)
-            mcaps = bt.load_symbol_cache(list(members), lambda sym: self.mcap_fetch(sym, start, end),
-                                         self.symbol_cache_dir / f"l8_mcaps_{end}.pkl", kind="fmp_market_caps",
-                                         as_of=end, keep=lambda r: r is not None)
-            bad = {k: bt.fetch_failures(v, list(members)) for k, v in (("EDGAR facts", facts),
-                                                                       ("FMP market values", mcaps))}
-            if any(v["failed"] for v in bad.values()):
-                raise FetchIncomplete("; ".join(f"{k} failed for {v['failed']} of {v['requested']} members"
-                                                for k, v in bad.items() if v["failed"]))
+            bad = bt.fetch_failures(facts, list(members))
+            if bad["failed"]:
+                raise FetchIncomplete(f"EDGAR facts failed for {bad['failed']} of {bad['requested']} members")
             sector_of = self.sector_of if self.sector_of is not None else bt.default_sector_map()
-            return facts, mcaps, sector_of
+            return facts, sector_of
         return load
 
     def _l2_loader(self, end: str) -> L3Loader:
@@ -997,7 +989,7 @@ class SleeveBuilder:
         fundamentals rows L3's quality inputs read (read-only) and the sector map."""
         def load(members: Sequence[str]):
             frames = bt.load_symbol_cache(list(members), self.l2_facts_fetch,
-                                          self.symbol_cache_dir / f"l2_facts_{end}.pkl", kind=bt.L2_FACTS_KIND,
+                                          self.symbol_cache_dir / f"l2_facts_v2_{end}.pkl", kind=bt.L2_FACTS_KIND,
                                           as_of=end, keep=lambda v: v is not None)
             if self.fundamentals_reader is not None:
                 fundamentals = self.fundamentals_reader(members)
@@ -1007,7 +999,7 @@ class SleeveBuilder:
                     fundamentals = bt.read_l2_fundamentals(conn, members)
                 finally:
                     conn.close()
-            sector_of = self.sector_of if self.sector_of is not None else bt.default_sector_map()
+            sector_of = self.sector_of if self.sector_of is not None else bt.l2_sector_map()
             return frames, fundamentals, sector_of
         return load
 
@@ -1068,7 +1060,7 @@ class SleeveBuilder:
                                    l2_params=self.l2_params)
         except FetchIncomplete as exc:
             self.emit("error", family, f"fetch incomplete: {exc}; no targets built (a failed fetch is never "
-                                       "read as no events or no market value); retried next pass")
+                                       "read as no events or no facts); retried next pass")
             return None
         fam["data_end"] = e
         fam["manifest_sha"] = data.get("manifest_sha")
@@ -1770,7 +1762,6 @@ def rehearse(signal_day: date, out_dir: Path, *, output_dir: Path, cache_dir: Pa
              sector_of: Optional[Dict[str, str]] = None, force: bool = False, with_l7_l8: bool = False,
              events_fetch: Optional[Callable[[str], Any]] = None,
              value_facts_fetch: Optional[Callable[[str], Any]] = None,
-             mcap_fetch: Optional[Callable[[str, str, str], Any]] = None,
              l2_facts_fetch: Optional[Callable[[str], pd.DataFrame]] = None, l2_params: Any = None) -> Dict[str, Any]:
     """Every C1 arm's target for ``signal_day`` (its bars end that day), into
     ``out_dir``; eligibility is ignored. Refuses an ``out_dir`` inside
@@ -1778,7 +1769,7 @@ def rehearse(signal_day: date, out_dir: Path, *, output_dir: Path, cache_dir: Pa
     (lr030: a rehearsal's bars, under the scheduler's own file names, would
     feed the live targets) and a ``signal_day`` that is not a finished ET
     session (its bars may still be forming). ``with_l7_l8`` adds L7's and L8's
-    arms (FMP /earnings, EDGAR facts and FMP market values for every member);
+    arms (FMP /earnings and EDGAR facts for every member);
     their per-symbol caches go to ``out_dir/cache``, never ``cache_dir``, so a
     rehearsal never feeds a live target (review lr010)."""
     from scripts import lab_scheduler
@@ -1801,8 +1792,7 @@ def rehearse(signal_day: date, out_dir: Path, *, output_dir: Path, cache_dir: Pa
                       force=force, symbol_cache_dir=out_dir / "cache",
                       l2_facts_fetch=l2_facts_fetch or bt.edgar_fetch_l2_facts, l2_params=l2_params,
                       l2_require_pin=False, l2_record_fits=False)
-    for name, fn in (("events_fetch", events_fetch), ("value_facts_fetch", value_facts_fetch),
-                     ("mcap_fetch", mcap_fetch)):
+    for name, fn in (("events_fetch", events_fetch), ("value_facts_fetch", value_facts_fetch)):
         if fn is not None:
             setattr(b, name, fn)
     ok = b.is_trading_day(signal_day)
@@ -1916,7 +1906,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--out", type=Path, default=None, help="--rehearse: the scratch folder")
     p.add_argument("--skip-l3", action="store_true", help="--rehearse: leave out L3 and L2 (EDGAR fetches)")
     p.add_argument("--with-l7-l8", action="store_true",
-                   help="--rehearse: add L7 and L8 (FMP /earnings, EDGAR facts, FMP market values)")
+                   help="--rehearse: add L7 and L8 (FMP /earnings, EDGAR facts)")
     p.add_argument("--output-dir", type=Path, default=None)
     p.add_argument("--cache-dir", type=Path, default=None)
     p.add_argument("--db", type=Path, default=None)

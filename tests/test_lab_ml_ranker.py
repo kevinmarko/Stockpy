@@ -59,6 +59,10 @@ def make_companyfacts(seed: int, first_year: int = 2006, last_year: int = 2019, 
     usg = {c: {"units": {"USD": v}} for c, v in flows.items()}
     usg["Assets"] = {"units": {"USD": assets}}
     usg["StockholdersEquity"] = {"units": {"USD": equity}}
+    total = float(sum(shares * (1 + 0.5 * k) for k in range(class_counts)))
+    usg["WeightedAverageNumberOfSharesOutstandingBasic"] = {"units": {"shares": [
+        {"start": f"{y}-01-01", "end": f"{y}-12-31", "filed": f"{y + 1}-02-15", "form": "10-K", "val": total}
+        for y in range(first_year, last_year + 1)]}}
     return {"facts": {"us-gaap": usg, "dei": {"EntityCommonStockSharesOutstanding": {"units": {"shares": dei}}}}}
 
 
@@ -792,7 +796,12 @@ def test_market_value_stays_on_l8s_path_in_the_2026_12_20_edge_cases():
     def facts(dei):
         ni = {"start": "2019-01-01", "end": "2019-12-31", "val": 1e6, "filed": "2020-02-14", "form": "10-K",
               "fy": 2019, "fp": "FY", "accn": "ni"}
-        return {"facts": {"us-gaap": {"NetIncomeLoss": {"units": {"USD": [ni]}}},
+        # Each share filing also reports an average equal to its count, so the
+        # share check of 2026-12-22 passes and the values are compared.
+        av = [{"start": "2019-01-01", "end": p["end"], "val": p["val"], "filed": p["filed"], "form": "10-K",
+               "accn": p["accn"]} for p in dei]
+        return {"facts": {"us-gaap": {"NetIncomeLoss": {"units": {"USD": [ni]}},
+                                      "WeightedAverageNumberOfSharesOutstandingBasic": {"units": {"shares": av}}},
                           "dei": {"EntityCommonStockSharesOutstanding": {"units": {"shares": list(dei)}}}}}
 
     cal = pd.bdate_range("2019-06-03", "2021-12-31")
@@ -814,6 +823,8 @@ def test_market_value_stays_on_l8s_path_in_the_2026_12_20_edge_cases():
         b = lab_value.earnings_yield_asof(f, raw, splits, day)
         assert a["status"] == b["status"], name
         assert a.get("market_value") == b.get("market_value"), name
+        if name == "split_cover_to_filing":
+            assert a["status"] == "ok", name      # not two failures agreeing
     # The repeat is multi-class on both sides; the split case is scaled on both.
     assert m.market_value_asof(*([cases["repeat_in_one_filing"][0]] + [None, None, day]))["status"] == "multi_class"
 
@@ -844,3 +855,71 @@ def test_market_value_with_shares_passed_equals_without():
     plain = m.market_value_asof(facts, raw, splits, day)
     given = m.market_value_asof(facts, raw, splits, day, shares=lab_value.share_count_one_filing(facts, day.date()))
     assert plain["status"] == "ok" and given == plain
+
+
+# --- the data fixes of 2026-12-22 (L2's dated note) ----------------------------
+
+TOTAL_EQ = "StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest"
+
+
+def _instant(end, val, filed):
+    return {"end": end, "val": val, "filed": filed, "form": "10-K", "accn": f"eq-{filed}"}
+
+
+def _equity_facts(parent=(), total=(), minority=(), ifrs=()):
+    facts = {"facts": {}}
+    for ns, concept, pts in (("us-gaap", "StockholdersEquity", parent), ("us-gaap", TOTAL_EQ, total),
+                             ("us-gaap", "MinorityInterest", minority),
+                             ("ifrs-full", "EquityAttributableToOwnersOfParent", ifrs)):
+        if pts:
+            facts["facts"].setdefault(ns, {})[concept] = {"units": {"USD": list(pts)}}
+    return facts
+
+
+def _equity(facts, day="2020-06-30"):
+    value, ns = m.book_equity_asof(facts, pd.Timestamp(day))
+    return (None, None) if value is None else (value.value, ns)
+
+
+def test_book_equity_uses_the_total_less_the_minority_share_when_the_parent_label_is_missing():
+    end, filed = "2019-12-31", "2020-02-14"
+    both = _equity_facts(total=[_instant(end, 100.0, filed)], minority=[_instant(end, 15.0, filed)])
+    assert _equity(both) == (85.0, "us-gaap")
+    # No minority share reported: the total is used as filed.
+    assert _equity(_equity_facts(total=[_instant(end, 100.0, filed)])) == (100.0, "us-gaap")
+    # A minority share of another period is never subtracted.
+    other = _equity_facts(total=[_instant(end, 100.0, filed)],
+                          minority=[_instant("2018-12-31", 15.0, "2019-02-14")])
+    assert _equity(other) == (100.0, "us-gaap")
+    # Both labels for the same period: the parent's own figure wins.
+    tie = _equity_facts(parent=[_instant(end, 80.0, filed)], total=[_instant(end, 100.0, filed)],
+                        minority=[_instant(end, 15.0, filed)])
+    assert _equity(tie) == (80.0, "us-gaap")
+    # The parent label stopped a year ago: the later total is used.
+    stopped = _equity_facts(parent=[_instant("2018-12-31", 80.0, "2019-02-14")],
+                            total=[_instant(end, 100.0, filed)], minority=[_instant(end, 15.0, filed)])
+    assert _equity(stopped) == (85.0, "us-gaap")
+    ifrs = _equity_facts(ifrs=[_instant(end, 70.0, filed)])
+    assert _equity(ifrs) == (70.0, "ifrs-full")
+    assert _equity(_equity_facts()) == (None, None)
+
+
+def test_book_equity_never_reads_a_fact_filed_after_the_day():
+    base = _equity_facts(total=[_instant("2019-12-31", 100.0, "2020-02-14")])
+    later = _equity_facts(total=[_instant("2019-12-31", 100.0, "2020-02-14")],
+                          parent=[_instant("2020-03-31", 1.0, "2020-07-01")],
+                          minority=[_instant("2019-12-31", 40.0, "2020-07-01")])
+    assert _equity(base) == _equity(later) == (100.0, "us-gaap")
+    assert _equity(later, day="2020-08-31") == (1.0, "us-gaap")     # the perturbation is not a no-op
+
+
+def test_a_count_that_disagrees_with_its_filings_average_gives_no_book_to_market():
+    facts = make_companyfacts(3, first_year=2015, last_year=2018, shares=2e8)
+    for p in facts["facts"]["us-gaap"]["WeightedAverageNumberOfSharesOutstandingBasic"]["units"]["shares"]:
+        p["val"] = 4e8                                   # the count is half: one of two classes
+    days = pd.bdate_range("2017-01-02", "2019-12-31")
+    out = m.book_to_market_asof(facts, _px(days, 40.0), _px(days, 1.0), pd.Timestamp("2018-06-29"))
+    assert out["status"] == "share_mismatch" and math.isnan(out["bm"]) and out["market_value"] is None
+    del facts["facts"]["us-gaap"]["WeightedAverageNumberOfSharesOutstandingBasic"]
+    out = m.book_to_market_asof(facts, _px(days, 40.0), _px(days, 1.0), pd.Timestamp("2018-06-29"))
+    assert out["status"] == "no_share_check" and out["market_value"] is None

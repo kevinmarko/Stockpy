@@ -139,11 +139,14 @@ Choices: `docs/experiments/l4_etf_trend.md` (both 2026-11-30 notes). Tests: `tes
 the report, entry the session after, 60-session holds with restarts, top_surprise = s > 0 at or
 above the trailing 63-session 80th percentile; equal weight reset only when the set changes) and
 `lab_value.py::l8_schedules` / `build_l8_books` (quarterly E/P, banded 20/40 within each
-`sector_peer_groups` group, rounded half up, with the share-class screen: the filing-count market
-value must be within a factor of 1.25 of FMP's `/historical-market-capitalization` value,
-`data/fmp_client.py::historical_market_cap`, else `mv_mismatch` / `no_mv_check`). Runner:
-`scripts/lab_backtest.py::run_l7` / `run_l8` (`--mcap-cache` for L8's FMP values); the scheduler
-passes it as `l8_mcaps_<end>.pkl`. The scheduler now writes a group's `"<group> frozen"` guard-log
+`sector_peer_groups` group, rounded half up, with the share check (`lab_value.share_count_check`,
+`l8_value.md`'s note of 2026-12-22): the filing's share count must be within a factor of 1.25 of an
+average share count reported in the same filing, else `share_mismatch`, or `no_share_check` when the
+filing has none; a mis-scaled average (x10^3, x10^6) is excused only when the count matches the
+filer's own earlier directly checked counts. It reads EDGAR only, so no vendor history enters the
+screen; it replaced the FMP market-value cross-check of 2026-11-30, which failed its own
+point-in-time check). Runner: `scripts/lab_backtest.py::run_l7` / `run_l8`; L8's facts cache is
+`l8_facts_v2_<end>.pkl`. The scheduler now writes a group's `"<group> frozen"` guard-log
 line (its read date) in the pass that froze the read, independent of L9's window. Live: families
 `l7` (cadence `event`, "no change" target records, pre-event estimate snapshots under
 `OUTPUT_DIR/lab_sleeves/l7_estimates/`) and `l8` (quarterly) in `scripts/lab_sleeve_build.py`.
@@ -156,10 +159,10 @@ Operator decisions of 2026-11-30 (later): `--freeze` of L7/L8 refuses (exit
 and the scheduler logs `"<group> freeze refused"` and retries; each read records `fetch` counts;
 `--freeze` needs the gate and the registered `--start`; `freeze()` is write-once (temp file +
 hard link). L7's read adds `exploratory.d_t_bounded_split_flag` (`lab_events.split_check(...,
-bounded=True)`: sqrt(f) < ratio < f*sqrt(f)), never gating. L8's reads add `mv_check_by_year` and
-`pit_check` (`lab_value.mv_check_by_year` / `pit_verdict`, thresholds `PIT_*` registered in
-`l8_value.md` before the run); `--coverage-only --coverage-table CSV` writes the table for the
-point-in-time check of FMP's market value history.
+bounded=True)`: sqrt(f) < ratio < f*sqrt(f)), never gating. L8's reads add `share_check_by_year` and
+`pit_check` (`lab_value.share_check_by_year` / `pit_verdict`, thresholds `PIT_*` registered in
+`l8_value.md`: from 2010, a year with over 5% mismatches or over 10% of names without an average is
+`bring_to_operator`); `--coverage-only --coverage-table CSV` writes the by-year table.
 Rules: the 2026-11-30 notes in `docs/experiments/l7_earnings_drift.md` and `l8_value.md`.
 
 `lab_issuance.py` (paper lab L11, 2026-12-16): the coverage-only pass for net share issuance, `ln(S_new / S_old adjusted)` from EDGAR share counts filed about a year apart (`share_count_one_filing`: L8's sources, but value, filed date, cover date and class count from one filing, since 2026-12-20; the 400-day age limit, splits from `lab_quality.split_index` at 20% or more between the two counts' cover dates, |ln| above 1.0 an outlier), per-signal status counts, usable years and the study file's STOP rule (`stop_verdict`). Run with `lab_backtest.py --study l11 --coverage-only`. Since 2026-12-21 it also builds the books (`l11_schedules` / `build_l11_books`, `L11BookParams`): quarterly, within each `sector_peer_groups` group the lowest 20% of issuance enters (`lab_value.round_count`, at least one per group) and a held name stays while in the lowest 40% (`lab_value.group_banded_selection`), equal weight; `high_issuance` is the exploratory opposite tail; the log counts us-gaap-fallback names per rebalance. `lab_backtest.py::run_l11` re-applies the STOP rule, then reads raw d_t against `lab/control/equal_weight` from the session after the first fill, on or after January 1 of the read's own first usable year (operator, 2026-12-21), at which both arms hold names; the registered 2010-01-01 floor is read beside it, exploratory, and `window_matches_coverage_pass` says whether that year is still the coverage pass's 2012 (a label, never acted on). It gates both arms, and carries wave 2's guards (Holm m = 3 and the 200-draw lottery, `wave2_lottery_books`, study-agnostic for L12 and L13). `lab_scheduler.py` freezes it nightly (`from2005` bars, `l11_facts` cache); a wave-2 read never waits for L9. After each pass the scheduler prunes wave 2's end-dated caches (`l11_facts`, `l13_events`) with `execution/lab_files.py::prune_dated_caches` (newest 3 and 7 days, plus the coverage `end` that `--freeze` reads); not on a dry run, nor with `--output-dir` and no `--cache-dir`.
@@ -176,8 +179,8 @@ Paper lab wave 3 (L14 to L16, 2026-12-21; backtest only, own Holm family of m = 
 `docs/experiments/l2_ml_ranker.md`'s dated note of that day).** `validation/lab_ml_ranker.py` builds
 a stacked monthly panel on the lab universe from 2010: seven features (12-1 and 6-1 momentum, 1-month
 reversal, 6-month volatility, the month's largest daily return, book-to-market (EDGAR book equity
-filed by the signal day over L8's market value: EDGAR shares, the split factor and the as-traded
-close that day; `book_to_market_asof`), and L3's sector-neutral quality composite through
+filed by the signal day over L8's market value: EDGAR shares, the split factor, the as-traded
+close that day and L8's share check; `book_to_market_asof`), and L3's sector-neutral quality composite through
 `lab_quality`'s own functions), each a rank in [0, 1] within the month; the label is the
 dividend-adjusted return from the fill day to the next month's fill day, with its end `t1`. `blend`
 averages the signed ranks; `gbm` is a fixed LightGBM regressor (depth 3, 200 rows per leaf, 200
@@ -188,7 +191,10 @@ and above blend's) and the model's own CPCV (purged on the real `t1`, DSR with `
 not measurable), each arm's monthly share of its book missing B/M or quality, and a coverage floor
 (amendment item 3: in every walk-forward year, 2019 on, at least 80% of universe members with a finite B/M and
 80% with a finite quality score, `L2Params.bm_coverage_floor` / `quality_coverage_floor`, or the read
-refuses to freeze). It fails closed (`L2DataError`, `L2FitError`): a universe member without adjusted
+refuses to freeze). Since the note of 2026-12-22, book equity is the latest of `StockholdersEquity` and the figure
+including noncontrolling interests less `MinorityInterest` (`book_equity_asof`; ifrs-full as the
+fallback), and L2 alone adds FMP profile sectors for names the shared map lacks
+(`lab_backtest.l2_sector_map`, `forecasting/data/ticker_sectors_l2_supplement.csv`). It fails closed (`L2DataError`, `L2FitError`): a universe member without adjusted
 bars, a failed EDGAR fetch (`scripts/lab_backtest.py::edgar_fetch_l2_facts` is strict: only a
 definite no-CIK or HTTP 404 is an empty answer; it keeps the trimmed companyfacts, from which
 `data/sneqr_quality_facts.py::sneqr_quality_frame` derives L3's ratios), an unreadable fundamentals

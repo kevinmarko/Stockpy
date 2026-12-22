@@ -338,5 +338,18 @@ def test_the_scheduler_reads_l2_with_its_own_facts_cache_and_the_from2009_bars(t
     a = s.argv("l2", date(2026, 12, 4), "--freeze")
     # The FMP bar store's one snapshot per family (PR 2b), the one L3 and L8 share.
     assert a[a.index("--bars-cache") + 1].endswith("from2009_bars_snapshot.pkl")
-    assert a[a.index("--facts-cache") + 1].endswith("l2_facts_2026-12-04.pkl")
+    assert a[a.index("--facts-cache") + 1].endswith("l2_facts_v2_2026-12-04.pkl")
     assert a[a.index("--study") + 1] == "l2"
+
+
+def test_l2s_sector_map_adds_labels_only_for_names_the_shared_map_lacks(tmp_path, monkeypatch):
+    supplement = tmp_path / "supplement.csv"
+    supplement.write_text("symbol,sector\nAAA,Energy\nBBB,Utilities\nCCC, \n")
+    monkeypatch.setattr(bt, "L2_SECTOR_SUPPLEMENT_CSV", supplement)
+    monkeypatch.setattr(bt, "default_sector_map", lambda: {"AAA": "Tech"})
+    assert bt.l2_sector_map() == {"AAA": "Tech", "BBB": "Utilities"}   # the shared label wins
+    monkeypatch.setattr(bt, "L2_SECTOR_SUPPLEMENT_CSV", tmp_path / "missing.csv")
+    assert bt.l2_sector_map() == {"AAA": "Tech"}                       # unreadable: adds nothing
+    monkeypatch.setattr(bt, "L2_SECTOR_SUPPLEMENT_CSV", supplement)
+    monkeypatch.setattr(bt, "default_sector_map", lambda: {})
+    assert bt.l2_sector_map() == {}                                    # no shared map: still refuses
