@@ -147,6 +147,9 @@ class TestStepTable:
         # The nightly job ran the COMPLETE suite: no `-m <marker>` filter after `python -m pytest`.
         assert nightly.cmd[:3] == ("/usr/bin/python3", "-m", "pytest")
         assert "-m" not in nightly.cmd[3:]
+        # Skip reasons must reach the log, and f/E must stay: -r replaces the default "fE",
+        # and the notifier reads the FAILED/ERROR summary lines.
+        assert "-rfEs" in nightly.cmd
 
     def test_xdist_steps_are_thread_capped_and_the_others_are_not(self):
         """LightGBM starts one OpenMP thread per core in EVERY xdist worker, and OpenBLAS/MKL one

@@ -292,7 +292,10 @@ def build_steps(*, python: str, coverage: bool, site_packages: str) -> list[Step
               "--timeout-method=thread"),
              3600, "ci.yml / test (slow suite)", ("pr",), env=XDIST_ENV, heavy=True),
         Step("nightly", "full suite, no marker filter (network + slow)",
-             (python, "-m", "pytest", "-q", "--tb=short", "-n", WORKERS_TOKEN,
+             # -rfEs adds skip reasons (e.g. "Yahoo returned 2 of 9 tickers") to the
+             # short summary. Keep f and E: -r replaces pytest's default "fE", and
+             # nightly_ci_notify.py names failing tests from the FAILED/ERROR lines.
+             (python, "-m", "pytest", "-q", "--tb=short", "-rfEs", "-n", WORKERS_TOKEN,
               "--dist", "loadgroup", "--timeout=600", "--timeout-method=thread"),
              # 4 h: the full suite on the nightly timer's 2 workers reached 99% at
              # 3 h (2026-11-25). 20:30 start + up to 1 h precheck wait + 4 h ends by
