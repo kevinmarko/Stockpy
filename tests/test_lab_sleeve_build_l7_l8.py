@@ -16,6 +16,7 @@ import pytest
 from execution import lab_eligibility as le
 from execution import lab_sleeves as ls_mod
 from scripts import lab_backtest as bt
+from scripts import lab_guards, lab_scheduler
 from scripts import lab_sleeve_build as sb
 from tests.test_lab_sleeve_build import (CAL, COST, FILL, NAMES, NIGHT, SIGNAL, VIX, FakeFetch, _freeze,  # noqa: F401
                                          lab, make_bars, truncate)
@@ -438,3 +439,65 @@ def test_br17_006_a_nightly_pass_prunes_the_stale_cache(lab):
     names = sorted(p.name for p in cache.glob("l7_events_*.pkl"))
     assert "l7_events_2018-06-01.pkl" not in names and "l7_events_2018-06-02.pkl" not in names
     assert f"l7_events_{SIGNAL.date()}.pkl" in names
+
+
+# -- the builder keeps the cache a pending L7 --freeze reads ------------------
+
+_STALE_L7 = ("2018-06-01", "2018-06-02", "2018-06-03", "2018-06-04", "2018-06-05")
+#: Older than every file in ``_STALE_L7``, so neither the keep-3 nor the age rule saves it.
+_PENDING_L7 = "2018-01-02"
+
+
+def _l7_stale_cache(lab, record: str):
+    """A builder whose cache holds stale L7 files; ``record`` is L7's coverage record text."""
+    rows = {n: [{"symbol": n, "event_date": "2019-05-02", "eps_actual": None, "eps_estimated": 2.0}]
+            for n in ("S01", "S02")}
+    facts, mcaps, sectors = l8_inputs(lab["data"])
+    b = _l7_l8_builder(lab, rows, facts, mcaps, sectors)
+    cache = b.symbol_cache_dir
+    cache.mkdir(parents=True, exist_ok=True)
+    _touch_l7(cache, [_PENDING_L7, *_STALE_L7])
+    lab_guards.coverage_path(lab["out"], "l7_earnings_drift").write_text(record)
+    return b, cache
+
+
+def _l7_dates_left(cache):
+    return {p.name[len("l7_events_"):-len(".pkl")] for p in cache.glob("l7_events_*.pkl")}
+
+
+def test_the_builder_keeps_the_cache_l7s_coverage_record_names(lab):
+    b, cache = _l7_stale_cache(lab, json.dumps({"end": _PENDING_L7}))
+    b.run()
+    left = _l7_dates_left(cache)
+    assert _PENDING_L7 in left                                   # a pending --freeze reads it
+    assert "2018-06-01" not in left                              # the rest is still pruned
+
+
+def test_the_builder_deletes_nothing_when_l7s_coverage_record_is_unreadable(lab, caplog):
+    b, cache = _l7_stale_cache(lab, "{not json")
+    with caplog.at_level("WARNING", logger="lab_sleeve_build"):
+        b.run()
+    assert set(_STALE_L7) | {_PENDING_L7} <= _l7_dates_left(cache)
+    assert any("l7: caches not pruned" in r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.parametrize("prune", [True, False])
+def test_the_scheduler_stage_prunes_only_when_the_scheduler_does(lab, monkeypatch, prune):
+    seen = []
+    monkeypatch.setattr(sb.SleeveBuilder, "run", lambda self: seen.append(self.prune_caches) or [])
+    sched = lab_scheduler.Scheduler(output_dir=lab["out"], cache_dir=lab["out"] / "c", now_utc=NIGHT,
+                                    prune_caches=prune)
+    sb.scheduler_stage(sched)
+    assert seen == [prune]
+
+
+@pytest.mark.parametrize("args, prunes", [
+    (("--output-dir", "OUT"), False),                            # the shared cache, unknown records
+    ((), True),
+])
+def test_the_run_cli_follows_the_schedulers_pruning_rule(tmp_path, monkeypatch, args, prunes):
+    seen = []
+    monkeypatch.setattr(sb, "_default_paths", lambda: (tmp_path / "out", tmp_path / "caches"))
+    monkeypatch.setattr(sb.SleeveBuilder, "run", lambda self: seen.append(self.prune_caches) or [])
+    assert sb.main(["--run", "--dry-run", *[str(tmp_path / "other") if a == "OUT" else a for a in args]]) == 0
+    assert seen == [prunes]

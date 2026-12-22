@@ -48,7 +48,13 @@ then an offline read. An incomplete manifest builds nothing ("no targets built;
 retried next pass"), and every target and universe record carries the store's
 ``manifest_sha`` and ``epoch_sha``, so a later drift push can be traced to a
 re-adjustment. The snapshots under ``LOCAL_DATA_ROOT/lab_caches/scheduler`` share
-the reads' names. Nothing here fetches anything until a sleeve trades,
+the reads' names. L7's dated events cache is pruned to the newest few, never the one
+L7's coverage record names (a pending ``--freeze`` reads it; it also gets a ``.keep``
+mark, so a run on another ``OUTPUT_DIR`` keeps it too), and not at all with
+``--run --output-dir`` and no ``--cache-dir``, though the mark is still written
+(never on a dry run). Every scheduler pass but a dry run writes marks (at the coverage
+freeze, at pass start and before pruning); this builder alone (``--run``) marks L7 only
+when it reaches L7's rows. Nothing here fetches anything until a sleeve trades,
 except L7's pre-report EPS estimates (FMP ``/earnings`` for every candidate),
 snapshotted on every pass from merge (operator decision 4(d), 2026-11-30). Those
 rows are not downloaded again every night: ``l7_events_store.json`` keeps each name's
@@ -94,20 +100,22 @@ import pandas as pd  # noqa: E402
 from execution import lab_eligibility as le  # noqa: E402
 from execution import lab_files  # noqa: E402
 from scripts import lab_backtest as bt  # noqa: E402
+from scripts import lab_guards  # noqa: E402
 
 logger = logging.getLogger("lab_sleeve_build")
 
 _ET = ZoneInfo("America/New_York")
 
 #: The dated ``l7_events_<pinned>.pkl`` caches pile up one per night (batch review 17 br006).
-#: Fixed housekeeping constants, shared with wave 2's caches (``lab_files.prune_dated_caches``).
+#: Fixed housekeeping constants, shared with every group's dated caches (``lab_files.prune_dated_caches``).
 L7_EVENT_CACHE_KEEP = lab_files.DATED_CACHE_KEEP
 L7_EVENT_CACHE_MAX_AGE_DAYS = lab_files.DATED_CACHE_MAX_AGE_DAYS
 
 
-def prune_l7_event_caches(cache_dir: Path, current_end: str) -> List[str]:
-    """``lab_files.prune_dated_caches`` for ``l7_events_<date>.pkl``. Returns the names removed."""
-    return lab_files.prune_dated_caches(cache_dir, "l7_events", current_end,
+def prune_l7_event_caches(cache_dir: Path, current_end: str, *, protect: Iterable[str] = ()) -> List[str]:
+    """``lab_files.prune_dated_caches`` for ``l7_events_<date>.pkl``. ``protect`` = dates still
+    needed, such as the end L7's coverage record names. Returns the names removed."""
+    return lab_files.prune_dated_caches(cache_dir, "l7_events", current_end, protect=protect,
                                         keep=L7_EVENT_CACHE_KEEP, max_age_days=L7_EVENT_CACHE_MAX_AGE_DAYS)
 
 
@@ -824,6 +832,9 @@ class SleeveBuilder:
     #: rehearsal gives its own, so it never writes into the nightly scheduler's
     #: cache (review lr010, for the L7/L8 code paths).
     symbol_cache_dir: Optional[Path] = None
+    #: Off when the cache may serve another output dir's reads, whose needs this run's records
+    #: cannot name (``Scheduler.prune_caches``); marks are still written.
+    prune_caches: bool = True
     #: L2's strict EDGAR fetcher (a failure raises; scripts/lab_backtest.py::edgar_fetch_l2_facts).
     l2_facts_fetch: Callable[[str], pd.DataFrame] = bt.edgar_fetch_l2_facts
     #: L2's constants (None = the registered ``L2Params()``; tests pass smaller ones).
@@ -969,9 +980,28 @@ class SleeveBuilder:
             reasons[why] = reasons.get(why, 0) + 1
         self.l7_fetch_stats = {"requested": len(symbols), "reused": len(reuse), "refetched": len(refetch),
                                "failed": len(fetched) - len(ok), "reasons": dict(sorted(reasons.items()))}
-        if not self.dry_run:
-            prune_l7_event_caches(self.symbol_cache_dir, end)   # br17-006: one dated file per night
+        self._prune_l7_caches(end)
         return {s: rows.get(s) for s in symbols}
+
+    def _prune_l7_caches(self, end: str) -> None:
+        """br17-006: one dated L7 cache per night. L7's ``--freeze`` reads the one its coverage
+        record's ``end`` names, so that file gets a keep mark before anything is pruned
+        (``lab_files.keep_record_caches``) and is protected. An unreadable record, or a mark that
+        cannot be written, deletes nothing. With ``prune_caches`` off the mark is still written and
+        nothing is deleted. A dry run does neither. The builder run on its own marks L7 only here,
+        that is only when it reaches L7's rows; a scheduler pass also marks at the coverage freeze
+        and at pass start."""
+        if self.dry_run:
+            return
+        try:
+            needed = lab_files.keep_record_caches(
+                self.symbol_cache_dir, lab_guards.coverage_path(self.output_dir, bt.STUDY_FILES["l7"]),
+                ["l7_events"])
+        except Exception as exc:  # noqa: BLE001 -- the needed date is unknown: delete nothing
+            logger.warning("l7: caches not pruned (%s)", exc)
+            return
+        if self.prune_caches:
+            prune_l7_event_caches(self.symbol_cache_dir, end, protect=needed)
 
     def _l8_loader(self, end: str) -> L8Loader:
         def load(members: Sequence[str]):
@@ -1739,8 +1769,6 @@ def _num(x: Any) -> Optional[float]:
 
 
 def _default_guards(output_dir: Path) -> Mapping[str, Any]:
-    from scripts import lab_guards
-
     return lab_guards.guard_report(output_dir)
 
 
@@ -1753,7 +1781,7 @@ def scheduler_stage(sched: Any, *, force: bool = False) -> List[le.Event]:
     (``force`` only from this CLI's ``--run --force``; the scheduler never forces)."""
     builder = SleeveBuilder(output_dir=sched.output_dir, cache_dir=sched.cache_dir, now_utc=sched.now_utc,
                             candidates_file=sched.candidates_file, exclusions_file=sched.exclusions_file,
-                            db=sched.db, dry_run=sched.dry_run, force=force)
+                            db=sched.db, dry_run=sched.dry_run, force=force, prune_caches=sched.prune_caches)
     return builder.run()
 
 
@@ -1952,7 +1980,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         from scripts import lab_scheduler
 
         sched = lab_scheduler.Scheduler(output_dir=Path(output_dir), cache_dir=Path(cache_dir),
-                                        db=args.db, dry_run=args.dry_run)
+                                        db=args.db, dry_run=args.dry_run,
+                                        prune_caches=lab_scheduler.may_prune_caches(args.output_dir, args.cache_dir))
         events = scheduler_stage(sched, force=args.force)
         for e in events:
             print(f"{e.subject}: {e.kind}: {e.detail}" + (f" ({e.path})" if e.path else ""))

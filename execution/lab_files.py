@@ -10,6 +10,17 @@ then hard-linked into place, which fails if the target exists. A crash or a
 full disk never leaves a partial file behind, and two writers can never both
 "win". It lives here so code under ``execution/`` (the eligibility reader the
 daemon step will use) does not import ``scripts``.
+
+Keep marks: the dated caches live in one machine-wide folder, but the coverage
+records that say which of them a ``--freeze`` reads live under ``OUTPUT_DIR``,
+which env or ``.env`` can change per checkout. So an empty
+``<stem>_<date>.pkl.keep`` is left beside each cache a record names
+(:func:`keep_record_caches`), and every :func:`prune_dated_caches` run honours it,
+whatever records it can see. Marks are never deleted.
+
+Who writes them: every ``scripts/lab_scheduler.py`` pass but a dry run (at the
+coverage freeze, at pass start and before pruning); the sleeve builder
+(``scripts/lab_sleeve_build.py``) alone marks L7 only when it reaches L7's rows.
 """
 from __future__ import annotations
 
@@ -91,27 +102,64 @@ def read_json(path: Path) -> Any:
     return json.loads(Path(path).read_text(encoding="utf-8"))
 
 
+def coverage_record_ends(record_path: Path) -> List[str]:
+    """The dates a frozen coverage record keeps a dated cache needed for, as ``prune_dated_caches``'s
+    ``protect``: ``[]`` when there is no record, else ``[its end]`` (``--freeze`` reads that file).
+    Raises when a record exists but gives no readable ISO ``end`` (bad JSON, ``null``, no key, not a
+    date), so a caller can delete nothing instead of guessing."""
+    try:
+        record = read_json(record_path)
+    except FileNotFoundError:
+        return []
+    return [date.fromisoformat(record["end"]).isoformat()]
+
+
+def keep_dated_cache(cache_dir: Path, stem: str, end: str) -> None:
+    """Mark ``<stem>_<end>.pkl`` as needed for good: an empty ``<stem>_<end>.pkl.keep`` beside it,
+    so a run that cannot see the record naming it still keeps it. Raises on an ``end`` that is not an
+    ISO date and on an I/O error, so a caller can delete nothing when the mark is not written."""
+    day = date.fromisoformat(str(end)).isoformat()
+    write_once(Path(cache_dir) / f"{stem}_{day}.pkl.keep", "")
+
+
+def keep_record_caches(cache_dir: Path, record_path: Path, stems: Iterable[str]) -> List[str]:
+    """Mark, before any pruning, every ``stems`` cache that the coverage record at ``record_path``
+    names (:func:`keep_dated_cache`). Returns the record's ends (:func:`coverage_record_ends`), for
+    ``prune_dated_caches``'s ``protect`` as well. Raises when the record is unreadable or a mark
+    cannot be written, so a caller can delete nothing."""
+    ends = coverage_record_ends(record_path)
+    for stem in stems:
+        for end in ends:
+            keep_dated_cache(cache_dir, stem, end)
+    return ends
+
+
 def prune_dated_caches(cache_dir: Path, stem: str, current_end: str, *, protect: Iterable[str] = (),
                        keep: int = DATED_CACHE_KEEP, max_age_days: int = DATED_CACHE_MAX_AGE_DAYS) -> List[str]:
     """Delete ``<stem>_<date>.pkl`` files dated more than ``max_age_days`` before ``current_end``,
-    always keeping the newest ``keep``, the file of ``current_end`` and the files of the ``protect``
-    dates (a date still needed, such as a pending freeze's). Only that exact filename pattern is
-    touched. Never raises: an unreadable ``current_end`` or ``protect`` date deletes nothing, and a
-    failed delete is logged and the file stays. Returns the names removed."""
+    always keeping the newest ``keep``, the file of ``current_end``, the files of the ``protect``
+    dates (a date still needed, such as a pending freeze's) and every file with a keep mark
+    (:func:`keep_dated_cache`). Only that exact filename pattern is deleted, never a mark. Never
+    raises: an unreadable ``current_end`` or ``protect`` date deletes nothing, and a failed delete
+    is logged and the file stays. Returns the names removed."""
     removed: List[str] = []
     try:
         current = date.fromisoformat(str(current_end))
         needed = {current, *(date.fromisoformat(str(d)) for d in protect)}
-        pattern = re.compile(re.escape(stem) + r"_(\d{4}-\d{2}-\d{2})\.pkl")
+        pattern = re.compile(re.escape(stem) + r"_(\d{4}-\d{2}-\d{2})\.pkl(\.keep)?")
         dated: List[Tuple[date, Path]] = []
         for p in Path(cache_dir).iterdir():
             m = pattern.fullmatch(p.name)
             if m is None:
                 continue
             try:
-                dated.append((date.fromisoformat(m.group(1)), p))
+                day = date.fromisoformat(m.group(1))
             except ValueError:
                 continue
+            if m.group(2):  # a keep mark: its date is needed
+                needed.add(day)
+            else:
+                dated.append((day, p))
         dated.sort(key=lambda dp: dp[0], reverse=True)
         for d, p in dated[keep:]:
             if d in needed or (current - d).days <= max_age_days:
