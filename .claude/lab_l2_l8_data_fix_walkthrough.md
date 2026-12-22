@@ -25,3 +25,11 @@ the company-wide average; a count in thousands is 1000 times off. Both show up a
 ## What it costs
 Some real names are dropped: filings that report no average (more common in 2010 and 2011), and young
 filers whose average is mis-scaled and who have no earlier filing to vouch for the count.
+
+## Coverage on real data (operator's Mac, 2026-12-22, no returns computed)
+Both coverage-only passes exited 0.
+- **L2:** both 80% floors met in every year from 2017 (lowest: 2017 book-to-market, 80.1%), so the walk-forward
+  returns to the registered 2017 start. 747 of 748 names have a sector (246 from the new supplement).
+- **L8:** share-check mismatch rate is under 5% in every year from 2010. The one flag is 2010's no-check rate,
+  17.4% against a limit of 10% (2011: 8.2%, later about 1.5%), so the verdict is `bring_to_operator`: the freeze
+  is held until the operator runs `lab_scheduler.py --release-pit-coverage l8`.

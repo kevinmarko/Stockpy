@@ -1592,7 +1592,7 @@ def run_l2(data: Dict[str, Any], u: Dict[str, Any], edgar_facts: Mapping[str, An
     report.update({
         "comparison_start": str(t0.date()) if t0 is not None else None,
         "primary_read": compare(books["gbm"].returns, books["blend"].returns, t0, seed, n_draws),
-        # The walk-forward starts in 2019 (amendment of 2026-12-22), so the 2015-on check is the same window.
+        # The walk-forward starts in 2017, so the 2015-on check is the same window.
         "subperiod_2015": compare(books["gbm"].returns, books["blend"].returns, sub0, seed, n_draws),
         "ic_gate": {k: v for k, v in built["ic_gate"].items()},
         "model": {"walk_forward": built["walk_forward"], "fits": built["fits"], "cv": built["cv"],

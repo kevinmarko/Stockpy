@@ -123,7 +123,7 @@ class L2FitError(RuntimeError):
 @dataclass(frozen=True)
 class L2Params:
     """L2's constants (``l2_ml_ranker.md``, the registration and its dated notes of
-    2026-11-30 and, for the walk-forward start, 2026-12-22). Never searched."""
+    2026-11-30 and 2026-12-22. Never searched."""
 
     top_frac: float = 0.2
     mom12_skip: int = 22
@@ -144,10 +144,10 @@ class L2Params:
     quality_coverage_floor: float = 0.80
     #: The first panel month end is on or after this (EDGAR facts are reliable from 2010).
     panel_start: str = "2010-01-01"
-    #: The first walk-forward fill is on or after this (the book held in January 2019; the
-    #: registered 2017 was moved by the operator's amendment of 2026-12-22, because 2017 and
-    #: 2018 miss the coverage floor above. They are training years now).
-    walk_forward_start: str = "2019-01-01"
+    #: The first walk-forward fill is on or after this (the book held in January 2017, as
+    #: registered). It was 2019 for part of 2026-12-22, while 2017 and 2018 missed the coverage
+    #: floor above; the measurement fixes of that date clear the floor from 2017.
+    walk_forward_start: str = "2017-01-01"
     #: The IC gate reads walk-forward months whose fill is on or before this.
     ic_gate_end: str = "2026-12-31"
     #: Months whose signal day retrains the model (plus the first walk-forward signal).

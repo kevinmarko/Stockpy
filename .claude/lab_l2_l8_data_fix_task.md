@@ -5,7 +5,7 @@
 - [x] L2: second equity label, share check, L2-only sector supplement (code)
 - [x] Tests updated and added (lookahead perturbation and mutation checks included)
 - [x] Architecture and testing docs
-- [ ] Coverage-only passes on real data (no returns); sector supplement file
-- [ ] L2 walk-forward start set by the registered rule (2017 or 2019)
+- [x] Coverage-only passes on real data (no returns); sector supplement file
+- [x] L2 walk-forward start set by the registered rule (2017: coverage clears every year)
 - [ ] Operator sees the counts before merge
 - [ ] Deploy: pull on the Mac before the 31 December pass, unhold L2, remove `.pit_abort_l8_value`

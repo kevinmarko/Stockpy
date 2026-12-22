@@ -152,7 +152,7 @@ LAB_STUDIES: Tuple[LabStudy, ...] = (
         (LabArm("blend", ROLE_CONTROL), LabArm("gbm", ROLE_TREATMENT)),
         "lab/l2_ml_ranker/blend", "only if both arms pass the gate and the IC gate passes", None,
         "2027-02-01", "2027-05-03", "2028-02-01",
-        "96 walk-forward months, and 12 months of paper days",  # 120 until the amendment of 2026-12-22
+        "120 walk-forward months, and 12 months of paper days",
     ),
     LabStudy(
         "L3", "l3_quality", "a sector-neutral quality tilt", "docs/experiments/l3_quality.md",

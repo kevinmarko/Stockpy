@@ -120,7 +120,7 @@ def test_registered_constants_are_the_study_files():
     assert p.top_frac == 0.2
     assert (p.mom12_skip, p.mom12_lookback, p.mom6_skip, p.mom6_lookback) == (22, 252, 22, 126)
     assert (p.vol_window, p.vol_min_returns, p.max_min_returns, p.bm_max_age_days) == (126, 100, 15, 400)
-    assert (p.panel_start, p.walk_forward_start, p.ic_gate_end) == ("2010-01-01", "2019-01-01", "2026-12-31")
+    assert (p.panel_start, p.walk_forward_start, p.ic_gate_end) == ("2010-01-01", "2017-01-01", "2026-12-31")
     assert p.retrain_months == (3, 6, 9, 12)
     assert (p.min_train_months, p.min_train_rows, p.ic_min_names, p.ic_t_bar) == (24, 1600, 30, 3.0)
     assert (p.cv_splits, p.cv_test_splits, p.cv_embargo_pct) == (6, 2, 0.01)
@@ -721,22 +721,23 @@ def test_coverage_floor_is_80_percent_per_walk_forward_year_and_fails_the_read(d
         "reason"] == "no walk-forward month in the coverage"
 
 
-def test_the_floor_judges_2019_on_and_not_the_2017_and_2018_training_years():
-    """Operator amendment of 2026-12-22: the shares are the frozen coverage's own (2026-12-12)."""
-    shares = {2016: (0.779, 0.782), 2017: (0.773, 0.786), 2018: (0.793, 0.807), 2019: (0.803, 0.831)}
+def test_the_floor_judges_2017_on_and_not_the_training_years_before_it():
+    """The start is the registered 2017 again (2026-12-22, fourth note): 2017's shares are
+    the coverage pass's own, 2016's are below the floor and only reported."""
+    shares = {2016: (0.779, 0.782), 2017: (0.8013, 0.878), 2018: (0.8225, 0.9027)}
 
     def coverage(by_year):
-        return [{"fill_day": f"{y}-{mo:02d}-03", "members": 1000, "book_to_market": bm * 1000, "quality": q * 1000}
-                for y, (bm, q) in by_year.items() for mo in range(1, 13)]
+        return [{"fill_day": f"{y}-{mo:02d}-03", "members": 10000, "book_to_market": bm * 10000,
+                 "quality": q * 10000} for y, (bm, q) in by_year.items() for mo in range(1, 13)]
 
     got = m.coverage_floor(coverage(shares))
-    assert got["passes"] is True and [y["year"] for y in got["years"]] == [2019]
+    assert got["passes"] is True and [y["year"] for y in got["years"]] == [2017, 2018]
     # The floor itself did not move: a judged year just below it still refuses the read.
-    low = m.coverage_floor(coverage({**shares, 2019: (0.799, 0.831)}))
-    assert low["passes"] is False and "2019: book_to_market" in low["reason"]
-    # The book filled on the first session of January 2019 is the first judged month.
-    edge = [{"fill_day": d, "members": 10, "book_to_market": 0, "quality": 0} for d in ("2018-12-03", "2019-01-02")]
-    assert [(y["year"], y["months"]) for y in m.coverage_floor(edge)["years"]] == [(2019, 1)]
+    low = m.coverage_floor(coverage({**shares, 2017: (0.799, 0.878)}))
+    assert low["passes"] is False and "2017: book_to_market" in low["reason"]
+    # The book filled on the first session of January 2017 is the first judged month.
+    edge = [{"fill_day": d, "members": 10, "book_to_market": 0, "quality": 0} for d in ("2016-12-01", "2017-01-03")]
+    assert [(y["year"], y["months"]) for y in m.coverage_floor(edge)["years"]] == [(2017, 1)]
 
 
 def test_every_fit_carries_its_model_hash_string_version_and_seed(built):
