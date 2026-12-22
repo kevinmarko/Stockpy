@@ -1366,10 +1366,17 @@ on one bar series, with a re-score tool) once that lands.
   and the freeze would then have fetched it again, possibly with different rows. (3) Neither prunes on a run with
   `--output-dir` and no `--cache-dir`. (4) A checkout can also override `OUTPUT_DIR` without that flag
   (`.env.example` ships a relative `./output`) while the cache folder is shared, and a run there sees no coverage
-  records. So every run but a dry run (even one that prunes nothing) writes an empty marker,
-  `<stem>_<end>.pkl.keep`, beside every cache that a frozen coverage record names, and no run deletes a marked date,
-  whatever its `OUTPUT_DIR`; a marker that cannot be written deletes nothing of that group. **Limits:** a marker
-  exists only once a pass with this change has run, so until then such a run can still delete a pending read's
-  cache; the end a refused coverage pass pinned (not frozen) is not marked; and a checkout still on older code
-  ignores markers. **Not checked:** whether any wave-1 read was still waiting when this was written; the
+  records. So an empty marker, `<stem>_<end>.pkl.keep`, is written beside every cache that a coverage record
+  names, and no run deletes a marked date, whatever its `OUTPUT_DIR`. Markers are written by the coverage pass,
+  before it writes the record (if a marker cannot be written the coverage is not frozen: an error event, retried
+  next pass), at the start of every scheduler pass but a dry run for records that already exist, and before
+  anything is pruned. The sleeve builder on its own marks L7 only, and only when it reaches L7's rows. A marker
+  that cannot be written before pruning deletes nothing of that group. **Rollout order:** the first lab run after
+  deploying this should be a real (not dry) scheduler pass from the live checkout (`lab_sleeve_build --run` is
+  not enough, it marks L7 only), because wave 1's caches were never pruned before and have no markers yet; a
+  checkout still on older code ignores markers and should be updated or not used for lab runs. **Limits:** the
+  end a refused coverage pass pinned (not frozen) is not marked (that costs only a refetch); two runs on
+  different output dirs share no lock, so one pruning while another is still in its coverage pass can delete a
+  cache before it is marked; and markers are permanent, also those from scratch `--output-dir` runs, so disk use
+  grows slowly. **Not checked:** whether any wave-1 read was still waiting when this was written; the
   operator's computer could not be reached. A cache deleted before this change stays deleted.

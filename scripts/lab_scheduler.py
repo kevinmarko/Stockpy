@@ -44,9 +44,13 @@ per-family bar snapshots and the end-keyed facts caches live under
 to the newest few at the end of each pass (the one a coverage record's ``end``
 names is always kept, and an unreadable record deletes nothing of its group). That
 file also gets a ``.keep`` mark beside it (``lab_files.keep_dated_cache``), so a run
-on another ``OUTPUT_DIR`` that shares the cache folder keeps it too. With
-``--output-dir`` and no ``--cache-dir`` none of them is pruned, here or by the
-sleeve stage: that output dir's records say nothing about the shared cache.
+on another ``OUTPUT_DIR`` that shares the cache folder keeps it too. Every pass but a
+dry run writes marks: at the coverage freeze (no record is frozen if a mark cannot be
+written), at pass start for every record already there, and before pruning. (The
+sleeve builder run on its own marks L7 only when it reaches L7's rows.) With
+``--output-dir`` and no ``--cache-dir`` nothing is pruned, here or by the sleeve
+stage, since the shared cache may hold files that output dir's records cannot name;
+marks are still written.
 
 Nothing here is adopted, ordered or sized: the reads write files under
 ``OUTPUT_DIR/lab_studies`` only, and the sleeve stage writes files under
@@ -187,6 +191,16 @@ def may_prune_caches(output_dir_arg: Optional[Path], cache_dir_arg: Optional[Pat
     with ``--output-dir`` alone, whose coverage records say nothing about the shared default cache. An
     ``OUTPUT_DIR`` set by env or ``.env`` is not seen here; the caches' ``.keep`` marks cover that."""
     return output_dir_arg is None or cache_dir_arg is not None
+
+
+def dated_stems(study: str) -> List[str]:
+    """The stems of ``study``'s own end-keyed caches (``<stem>_<end>.pkl``): those it marks and
+    prunes. One that another group owns (L15 reads L13's) is left to that group."""
+    others = {name for other, (_, name) in EXTRA_CACHES.items() if other != study}
+    stems = [name for _, name in MORE_CACHES.get(study, ()) if name not in others]
+    if study in EXTRA_CACHES:
+        stems.append(EXTRA_CACHES[study][1])
+    return stems
 
 
 def carries_own_lottery(study: str) -> bool:
@@ -344,8 +358,8 @@ class Scheduler:
     sleeve_stage: Optional[Callable[["Scheduler"], List[Any]]] = None
     #: The running code's revision; ``None`` = unknown (a refused read is then always retried).
     revision: Callable[[], Optional[str]] = code_revision
-    #: Off when ``cache_dir`` may serve another output dir's reads: the dates to
-    #: protect come from the coverage records under ``output_dir`` only.
+    #: Off when the cache may serve another output dir's reads, whose needs this
+    #: run's records cannot name; marks are still written.
     prune_caches: bool = True
     events: List[Event] = field(default_factory=list)
 
@@ -556,6 +570,11 @@ class Scheduler:
         record = {"study": file_name(study), "frozen_at": self.now_utc.isoformat(), "end": end.isoformat(),
                   "exit_code": code, "short_rebalances": short, "argv": argv, "report": rep}
         path = self.coverage_path(study)
+        # Mark first: a pass that dies after the freeze must not leave its cache unmarked, and a
+        # mark that cannot be written raises, so no record is frozen and the next pass retries.
+        # Not before the run above: a pass that freezes nothing leaves no permanent mark.
+        for stem in dated_stems(study):
+            lab_files.keep_dated_cache(self.cache_dir, stem, end.isoformat())
         wrote = write_once(path, json.dumps(bt._jsonable(record), indent=2, sort_keys=True))
         self.coverage_pending_path(study).unlink(missing_ok=True)
         if not wrote:
@@ -977,6 +996,21 @@ class Scheduler:
         else:
             self.emit(Event(LOTTERY, "error", f"L9's read did not freeze (exit {code}); retried next pass"))
 
+    def mark_recorded_caches(self) -> None:
+        """Keep marks for the caches every existing coverage record names, at the start of a pass:
+        a record whose marks were never written (a crash, a freeze by older code) gets them before
+        anything can die or prune. Written with ``prune_caches`` off too; not on a dry run. A failure
+        for one study is logged, and never fails the pass or stops the others."""
+        if self.dry_run:
+            return
+        for study in GROUP_ORDER:
+            try:
+                stems = dated_stems(study)
+                if stems:
+                    lab_files.keep_record_caches(self.cache_dir, self.coverage_path(study), stems)
+            except Exception as exc:  # noqa: BLE001 -- the end-of-pass pruning retries it
+                logger.warning("%s: keep marks not written (%s)", study, exc)
+
     def prune_group_caches(self) -> None:
         """Batch review 32 br024 and its follow-up: keep only the newest few of each group's dated
         caches, every wave's (``lab_files.prune_dated_caches``). ``--freeze`` finds its cache by the
@@ -999,17 +1033,11 @@ class Scheduler:
             except Exception as exc:  # noqa: BLE001 -- the current end is unknown: delete nothing
                 logger.warning("caches not pruned (%s)", exc)
         for study in GROUP_ORDER:
-            others = {name for other, (_, name) in EXTRA_CACHES.items() if other != study}
-            stems = [name for _, name in MORE_CACHES.get(study, ()) if name not in others]
-            if study in EXTRA_CACHES:
-                stems.append(EXTRA_CACHES[study][1])
+            stems = dated_stems(study)
             if not stems:
                 continue
             try:
-                frozen = lab_files.coverage_record_ends(self.coverage_path(study))
-                for stem in stems:
-                    for end in frozen:
-                        lab_files.keep_dated_cache(self.cache_dir, stem, end)
+                frozen = lab_files.keep_record_caches(self.cache_dir, self.coverage_path(study), stems)
                 if current is None:
                     continue
                 needed = [self.coverage_end(study).isoformat(), *frozen]
@@ -1022,6 +1050,7 @@ class Scheduler:
                     logger.info("%s: pruned %d stale cache(s): %s", study, len(removed), ", ".join(sorted(removed)))
 
     def run_pass(self) -> List[Event]:
+        self.mark_recorded_caches()
         try:
             guard_start, guard_why = self.lottery_start()
         except Exception as exc:  # noqa: BLE001

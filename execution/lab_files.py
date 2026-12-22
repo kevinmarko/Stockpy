@@ -13,10 +13,14 @@ daemon step will use) does not import ``scripts``.
 
 Keep marks: the dated caches live in one machine-wide folder, but the coverage
 records that say which of them a ``--freeze`` reads live under ``OUTPUT_DIR``,
-which env or ``.env`` can change per checkout. So every run but a dry run leaves an empty
-``<stem>_<date>.pkl.keep`` beside each cache its own records name
-(:func:`keep_dated_cache`), and every :func:`prune_dated_caches` run honours it,
+which env or ``.env`` can change per checkout. So an empty
+``<stem>_<date>.pkl.keep`` is left beside each cache a record names
+(:func:`keep_record_caches`), and every :func:`prune_dated_caches` run honours it,
 whatever records it can see. Marks are never deleted.
+
+Who writes them: every ``scripts/lab_scheduler.py`` pass but a dry run (at the
+coverage freeze, at pass start and before pruning); the sleeve builder
+(``scripts/lab_sleeve_build.py``) alone marks L7 only when it reaches L7's rows.
 """
 from __future__ import annotations
 
@@ -116,6 +120,18 @@ def keep_dated_cache(cache_dir: Path, stem: str, end: str) -> None:
     ISO date and on an I/O error, so a caller can delete nothing when the mark is not written."""
     day = date.fromisoformat(str(end)).isoformat()
     write_once(Path(cache_dir) / f"{stem}_{day}.pkl.keep", "")
+
+
+def keep_record_caches(cache_dir: Path, record_path: Path, stems: Iterable[str]) -> List[str]:
+    """Mark, before any pruning, every ``stems`` cache that the coverage record at ``record_path``
+    names (:func:`keep_dated_cache`). Returns the record's ends (:func:`coverage_record_ends`), for
+    ``prune_dated_caches``'s ``protect`` as well. Raises when the record is unreadable or a mark
+    cannot be written, so a caller can delete nothing."""
+    ends = coverage_record_ends(record_path)
+    for stem in stems:
+        for end in ends:
+            keep_dated_cache(cache_dir, stem, end)
+    return ends
 
 
 def prune_dated_caches(cache_dir: Path, stem: str, current_end: str, *, protect: Iterable[str] = (),

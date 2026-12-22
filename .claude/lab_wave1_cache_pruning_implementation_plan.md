@@ -5,8 +5,8 @@ Follow-up to #1758 (br024), which pruned waves 2 and 3's dated caches and listed
 
 ## §0 Dependency check
 
-- `execution/lab_files.py::prune_dated_caches` (br024) exists and does the deleting. No new logic
-  for retention.
+- `execution/lab_files.py::prune_dated_caches` (br024) exists and does the deleting. The retention
+  numbers are unchanged; review added one thing it honours, the keep marker (see below).
 - `scripts/lab_guards.py::coverage_path(output_dir, name)` already names a coverage record's path.
 - Pending-read status on the operator's Mac: **could not be checked** (the computer refused the
   attach, `at_capacity`). The design must be safe either way.
@@ -33,7 +33,7 @@ Follow-up to #1758 (br024), which pruned waves 2 and 3's dated caches and listed
 | L15 | L13's cache, same end only |
 
 So a group's needed files are: current end, its coverage record's `end`, its pending pinned end.
-All three are already what `prune_group_caches` protects.
+All three are what `prune_group_caches` protects for the records under its own `OUTPUT_DIR`.
 
 ## Change
 
@@ -47,18 +47,35 @@ All three are already what `prune_group_caches` protects.
    - `SleeveBuilder.prune_caches: bool = True`; a `_prune_l7_caches(end)` method that reads L7's
      record first and deletes nothing (with a warning) when it can't.
    - `scheduler_stage` passes `sched.prune_caches`.
-   - CLI `--run`: `prune_caches=args.output_dir is None or args.cache_dir is not None`, the
-     scheduler CLI's rule.
+   - CLI `--run`: `prune_caches` from the scheduler CLI's rule.
 
-No setting, no default change, no new dependency, no change to any read, target or result. The only
-behaviour change is which cache files get deleted.
+No setting, no default change, no new dependency. What changes: which cache files get deleted, and
+(added after review) `.keep` marker files in the cache folder and a coverage that is not frozen when
+its marker cannot be written.
+
+## Added after review
+
+- **Keep markers.** `<stem>_<end>.pkl.keep`, an empty file beside each cache a coverage record
+  names (`lab_files.keep_dated_cache`). `prune_dated_caches` never deletes a marked date. Reason:
+  `OUTPUT_DIR` can differ per checkout through env or `.env` while the cache folder is shared.
+- **Three marking points.** (a) `freeze_coverage`, before it writes the coverage record, so a
+  record never exists without its markers; if a marker cannot be written the coverage is not frozen
+  (error event, retried next pass). (b) The start of every scheduler pass but a dry run, for the
+  records that already exist. (c) Before anything is pruned, in both pruners. The sleeve builder on
+  its own marks L7 only, and only when it reaches L7's rows.
+- **`lab_scheduler.may_prune_caches(output_dir_arg, cache_dir_arg)`** is the one CLI rule, used by
+  both CLIs.
+- **Rollout order** and the remaining limits: `docs/RUNBOOK.md` §3.25.
 
 ## Alternatives not taken
 
 - Remove the builder's L7 pruning and leave it to the scheduler: `lab_sleeve_build --run` on its
   own would then prune nothing, and the change is bigger than the task.
-- Keep every file a coverage record ever named in a separate list: records are write-once, so the
-  record itself is that list.
+- Keep every file a coverage record ever named in a separate list: first rejected because records
+  are write-once. Review showed a run on another `OUTPUT_DIR` cannot see them, so the markers above
+  now do this job.
+- Compare resolved output paths before pruning: it would turn nightly pruning off on any machine
+  whose `.env` sets its own `OUTPUT_DIR`.
 
 ## Tests (written first, watched failing)
 
@@ -69,15 +86,16 @@ behaviour change is which cache files get deleted.
 - `tests/test_lab_sleeve_build_l7_l8.py`: builder keeps L7's coverage-end cache; deletes nothing
   with an unreadable record; `scheduler_stage` honours `prune_caches=False`; CLI `--run
   --output-dir` without `--cache-dir` prunes nothing.
-- `tests/test_lab_scheduler.py` or `test_lab_*`: the helper's cases.
+- `tests/test_lab_cache_keep_marks.py`: the helper's cases, the markers and the marking points.
 
 ## Documentation updates
 
 - `docs/RUNBOOK.md` §3.25 (pruning sentence).
 - `docs/architecture/validation-and-signals.md`, `docs/architecture/testing.md`.
-- `docs/known_issues/batch_review_32_fixes_2026_12.md` + `README.md` (br024 follow-up).
+- `docs/known_issues/batch_review_32_fixes_2026_12.md` (br024 follow-up; its `README.md` index line
+  needed no change).
 - `docs/experiments/lab_README.md`: a new dated note, **appended only**.
-- Module docstrings in both scripts.
+- Module docstrings in both scripts and `lab_files.py`.
 
 ## Verification
 

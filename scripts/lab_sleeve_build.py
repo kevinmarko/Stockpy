@@ -51,7 +51,10 @@ re-adjustment. The snapshots under ``LOCAL_DATA_ROOT/lab_caches/scheduler`` shar
 the reads' names. L7's dated events cache is pruned to the newest few, never the one
 L7's coverage record names (a pending ``--freeze`` reads it; it also gets a ``.keep``
 mark, so a run on another ``OUTPUT_DIR`` keeps it too), and not at all with
-``--run --output-dir`` and no ``--cache-dir``. Nothing here fetches anything until a sleeve trades,
+``--run --output-dir`` and no ``--cache-dir``, though the mark is still written
+(never on a dry run). Every scheduler pass but a dry run writes marks (at the coverage
+freeze, at pass start and before pruning); this builder alone (``--run``) marks L7 only
+when it reaches L7's rows. Nothing here fetches anything until a sleeve trades,
 except L7's pre-report EPS estimates (FMP ``/earnings`` for every candidate),
 snapshotted on every pass from merge (operator decision 4(d), 2026-11-30). Those
 rows are not downloaded again every night: ``l7_events_store.json`` keeps each name's
@@ -829,8 +832,8 @@ class SleeveBuilder:
     #: rehearsal gives its own, so it never writes into the nightly scheduler's
     #: cache (review lr010, for the L7/L8 code paths).
     symbol_cache_dir: Optional[Path] = None
-    #: Off when the cache may serve another output dir's reads (``Scheduler.prune_caches``): the
-    #: date a pending ``--freeze`` needs comes from the coverage record under ``output_dir`` only.
+    #: Off when the cache may serve another output dir's reads, whose needs this run's records
+    #: cannot name (``Scheduler.prune_caches``); marks are still written.
     prune_caches: bool = True
     #: L2's strict EDGAR fetcher (a failure raises; scripts/lab_backtest.py::edgar_fetch_l2_facts).
     l2_facts_fetch: Callable[[str], pd.DataFrame] = bt.edgar_fetch_l2_facts
@@ -982,16 +985,18 @@ class SleeveBuilder:
 
     def _prune_l7_caches(self, end: str) -> None:
         """br17-006: one dated L7 cache per night. L7's ``--freeze`` reads the one its coverage
-        record's ``end`` names, so that file is kept and gets a keep mark
-        (``lab_files.keep_dated_cache``). An unreadable record, or a mark that cannot be written,
-        deletes nothing. With ``prune_caches`` off the mark is still written and nothing is deleted.
-        A dry run does neither."""
+        record's ``end`` names, so that file gets a keep mark before anything is pruned
+        (``lab_files.keep_record_caches``) and is protected. An unreadable record, or a mark that
+        cannot be written, deletes nothing. With ``prune_caches`` off the mark is still written and
+        nothing is deleted. A dry run does neither. The builder run on its own marks L7 only here,
+        that is only when it reaches L7's rows; a scheduler pass also marks at the coverage freeze
+        and at pass start."""
         if self.dry_run:
             return
         try:
-            needed = lab_files.coverage_record_ends(lab_guards.coverage_path(self.output_dir, bt.STUDY_FILES["l7"]))
-            for day in needed:
-                lab_files.keep_dated_cache(self.symbol_cache_dir, "l7_events", day)
+            needed = lab_files.keep_record_caches(
+                self.symbol_cache_dir, lab_guards.coverage_path(self.output_dir, bt.STUDY_FILES["l7"]),
+                ["l7_events"])
         except Exception as exc:  # noqa: BLE001 -- the needed date is unknown: delete nothing
             logger.warning("l7: caches not pruned (%s)", exc)
             return

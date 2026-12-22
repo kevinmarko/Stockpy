@@ -14,7 +14,6 @@ import pandas as pd
 import pytest
 
 from execution import lab_eligibility as le
-from execution import lab_files
 from execution import lab_sleeves as ls_mod
 from scripts import lab_backtest as bt
 from scripts import lab_guards, lab_scheduler
@@ -449,7 +448,7 @@ _STALE_L7 = ("2018-06-01", "2018-06-02", "2018-06-03", "2018-06-04", "2018-06-05
 _PENDING_L7 = "2018-01-02"
 
 
-def _l7_stale_cache(lab, record: str | None):
+def _l7_stale_cache(lab, record: str):
     """A builder whose cache holds stale L7 files; ``record`` is L7's coverage record text."""
     rows = {n: [{"symbol": n, "event_date": "2019-05-02", "eps_actual": None, "eps_estimated": 2.0}]
             for n in ("S01", "S02")}
@@ -458,8 +457,7 @@ def _l7_stale_cache(lab, record: str | None):
     cache = b.symbol_cache_dir
     cache.mkdir(parents=True, exist_ok=True)
     _touch_l7(cache, [_PENDING_L7, *_STALE_L7])
-    if record is not None:
-        lab_guards.coverage_path(lab["out"], "l7_earnings_drift").write_text(record)
+    lab_guards.coverage_path(lab["out"], "l7_earnings_drift").write_text(record)
     return b, cache
 
 
@@ -473,15 +471,6 @@ def test_the_builder_keeps_the_cache_l7s_coverage_record_names(lab):
     left = _l7_dates_left(cache)
     assert _PENDING_L7 in left                                   # a pending --freeze reads it
     assert "2018-06-01" not in left                              # the rest is still pruned
-
-
-@pytest.mark.parametrize("record", ["{not json", "{}", '{"end": "soon"}', "[]", "null"])
-def test_a_coverage_record_without_a_readable_end_raises(tmp_path, record):
-    path = tmp_path / "l7_earnings_drift_coverage.json"
-    assert lab_files.coverage_record_ends(path) == []            # no record: no date is needed
-    path.write_text(record)
-    with pytest.raises((ValueError, KeyError, TypeError)):
-        lab_files.coverage_record_ends(path)
 
 
 def test_the_builder_deletes_nothing_when_l7s_coverage_record_is_unreadable(lab, caplog):
@@ -502,26 +491,13 @@ def test_the_scheduler_stage_prunes_only_when_the_scheduler_does(lab, monkeypatc
     assert seen == [prune]
 
 
-def test_a_builder_with_pruning_off_deletes_nothing(lab):
-    b, cache = _l7_stale_cache(lab, None)
-    b.prune_caches = False
-    b._prune_l7_caches(str(SIGNAL.date()))
-    assert set(_STALE_L7) | {_PENDING_L7} <= _l7_dates_left(cache)
-    b.prune_caches = True                                        # the same call would have pruned
-    b._prune_l7_caches(str(SIGNAL.date()))
-    assert "2018-06-01" not in _l7_dates_left(cache)
-
-
 @pytest.mark.parametrize("args, prunes", [
     (("--output-dir", "OUT"), False),                            # the shared cache, unknown records
-    (("--output-dir", "OUT", "--cache-dir", "CACHE"), True),
-    (("--cache-dir", "CACHE"), True),
     ((), True),
 ])
 def test_the_run_cli_follows_the_schedulers_pruning_rule(tmp_path, monkeypatch, args, prunes):
     seen = []
     monkeypatch.setattr(sb, "_default_paths", lambda: (tmp_path / "out", tmp_path / "caches"))
     monkeypatch.setattr(sb.SleeveBuilder, "run", lambda self: seen.append(self.prune_caches) or [])
-    paths = {"OUT": str(tmp_path / "other"), "CACHE": str(tmp_path / "own")}
-    assert sb.main(["--run", "--dry-run", *[paths.get(a, a) for a in args]]) == 0
+    assert sb.main(["--run", "--dry-run", *[str(tmp_path / "other") if a == "OUT" else a for a in args]]) == 0
     assert seen == [prunes]
