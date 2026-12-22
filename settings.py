@@ -305,6 +305,17 @@ class Settings(BaseSettings):
             "changed by this."
         ),
     )
+    PAPER_SLEEVES_MAX_ORDER_RATE_PER_MIN: int = Field(
+        default=60,
+        ge=1,
+        le=600,
+        description=(
+            "Order-rate limit (orders per rolling minute) for the forward-test, signal-module "
+            "and S3 rule-arm paper sleeves' own PreTradeRiskGate and pacer. Paper only. At the "
+            "main account's 10 a minute a 24-order cycle spent about 110 s waiting. The main "
+            "account's MAX_ORDER_RATE_PER_MIN is not changed by this."
+        ),
+    )
     PAPER_LAB_DATABASE_URL: Optional[str] = Field(
         default=None,
         description=(

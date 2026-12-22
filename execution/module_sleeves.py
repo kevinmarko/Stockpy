@@ -70,7 +70,7 @@ Gates
     (``sleeve_risk_skip_keeping_missing_macro``: the macro check stays on
     when the cycle's macro data is unavailable, a missing-data fail-closed
     rather than a regime veto, as for main_pipeline). Orders
-    are paced under ``MAX_ORDER_RATE_PER_MIN`` (``RateWindowPacer``) and each
+    are paced under ``PAPER_SLEEVES_MAX_ORDER_RATE_PER_MIN`` (``RateWindowPacer``) and each
     is judged at its own submission time. The pipeline step checks the
     synthetic / abandoned-cycle gate. One failing order never stops the
     others (CONSTRAINT #6); an active kill switch stops them all.
@@ -896,8 +896,8 @@ async def run_module_sleeves(
         risk_skip = sleeve_risk_skip_keeping_missing_macro(macro_dto)
         report.skipped_risk_checks = sorted(risk_skip)
         if not led.switched:
-            om_main = OrderManager(broker, dry_run=dry_run, risk_gate=PreTradeRiskGate(),
-                                   risk_skip=risk_skip)
+            gate = PreTradeRiskGate(max_order_rate_per_min=slg.sleeve_order_rate())
+            om_main = OrderManager(broker, dry_run=dry_run, risk_gate=gate, risk_skip=risk_skip)
 
             def _om(_ledger: str) -> Any:
                 return om_main
@@ -905,8 +905,7 @@ async def run_module_sleeves(
             def _om(ledger_: str) -> Any:
                 return led.order_manager(ledger_, risk_skip=risk_skip)
         # One pacer for the run, across both ledgers' gates.
-        pacer = pacer if pacer is not None else RateWindowPacer(
-            getattr(settings, "MAX_ORDER_RATE_PER_MIN", None))
+        pacer = pacer if pacer is not None else RateWindowPacer(slg.sleeve_order_rate())
         if deadline_s is None:
             deadline_s = _DEADLINE_FRACTION * float(
                 getattr(settings, "PIPELINE_STEP_TIMEOUT_SECONDS", 1800) or 1800)

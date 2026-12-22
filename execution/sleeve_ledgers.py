@@ -55,6 +55,8 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
+from settings import settings
+
 logger = logging.getLogger(__name__)
 
 MAIN = "main"
@@ -76,6 +78,13 @@ SKIP_LEDGER_UNAVAILABLE = "sleeves_ledger_unavailable"
 def _wall_clock_utc() -> datetime:
     """The real time (UTC). Module level so tests can pin it."""
     return datetime.now(timezone.utc)
+
+
+def sleeve_order_rate() -> int:
+    """Orders per minute for the paper sleeves' own risk gates and pacers
+    (``PAPER_SLEEVES_MAX_ORDER_RATE_PER_MIN``). main_pipeline's
+    ``MAX_ORDER_RATE_PER_MIN`` does not apply to the sleeves."""
+    return int(getattr(settings, "PAPER_SLEEVES_MAX_ORDER_RATE_PER_MIN", 60))
 
 
 def coid_timestamp(ts: datetime, ledger: str) -> datetime:
@@ -168,8 +177,9 @@ class SleeveLedgers:
                 from execution.order_manager import OrderManager
                 from execution.risk_gate import PreTradeRiskGate
 
+                gate = PreTradeRiskGate(max_order_rate_per_min=sleeve_order_rate())
                 self._oms[ledger] = OrderManager(self.broker(ledger), dry_run=self.dry_run,
-                                                 risk_gate=PreTradeRiskGate(), risk_skip=risk_skip)
+                                                 risk_gate=gate, risk_skip=risk_skip)
         return self._oms[ledger]
 
     def ensure_marked(self, may_persist: Any = None) -> Optional[Dict[str, Any]]:

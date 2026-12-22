@@ -17961,6 +17961,17 @@ const PAPER_BROKER_TUNABLE_DEFS: MockTunableDef[] = [
     description: "Cash the paper-sleeves ledger starts with (seeded once; never re-seeds an existing ledger).",
   },
   {
+    group: "Paper sleeves ledger",
+    key: "PAPER_SLEEVES_MAX_ORDER_RATE_PER_MIN",
+    type: "number",
+    value: 60,
+    default: 60,
+    min: 1,
+    max: 600,
+    step: 1,
+    description: "The forward-test, module and rule-arm sleeves' own order-rate limit (orders per minute). The main account's limit is unchanged.",
+  },
+  {
     group: "Extended-hours paper fills",
     key: "PAPER_EXT_MAX_SPREAD_BPS",
     type: "number",
