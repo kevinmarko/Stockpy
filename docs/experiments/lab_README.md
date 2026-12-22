@@ -1362,3 +1362,7 @@ on one bar series, with a re-score tool) once that lands.
   point-in-time check a coverage check; L2 reads a second equity concept, its own sector supplement and the same
   share-count check, and returns to a 2017 start only if that clears the 80% floors. No return of either group has been
   seen. Detail: [l8_value.md](l8_value.md) and [l2_ml_ranker.md](l2_ml_ranker.md), notes of the same date.
+- 2026-12-22, last (L2 only; nothing above is edited; no other group's rule changes). With the measurement fixes of this
+  date, L2's coverage meets its 80% floors in every year from 2017, so its walk-forward returns to the registered 2017
+  start, as the operator's rule required. No L2 result has been seen. Detail: [l2_ml_ranker.md](l2_ml_ranker.md),
+  fourth note of this date.

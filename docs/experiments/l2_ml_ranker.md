@@ -522,3 +522,34 @@ result that is neither. Run 12 more months, no change, read again.
      stays 2019-01. This is decided from coverage alone, before any result.
   **Unchanged:** the universe, the features, the models, the labels, the IC gate (t > 3), the 80% floors, costs, gate,
   dates and every other rule.
+- 2026-12-22, fourth note (the outcome of item 4 of the third note, recorded before its code; nothing above is edited.
+  No L2 model, book or result has been produced or seen).
+  1. **Coverage with items 1 to 3.** A coverage-only pass on the operator's Mac, on the code of commit `992dca1d` with
+     the sector supplement, computed no label, return or fit. Both floors (80%) are met in every walk-forward year from
+     2017:
+
+     | Year | Book-to-market | Quality |
+     |------|----------------|---------|
+     | 2017 | 80.1% | 87.8% |
+     | 2018 | 82.3% | 90.3% |
+     | 2019 | 82.3% | 92.0% |
+     | 2020 | 83.7% | 93.7% |
+     | 2021 | 83.4% | 93.5% |
+     | 2022 | 83.5% | 93.8% |
+     | 2023 | 84.2% | 94.2% |
+     | 2024 | 83.8% | 94.2% |
+     | 2025 | 85.6% | 95.7% |
+     | 2026 | 85.4% | 95.2% |
+
+     Sector labels: 747 of 748 names have one (247 lacked one in the shared file; FMP labelled 246 of them).
+  2. **The walk-forward returns to 2017-01**, by the rule fixed in the third note
+     (`L2Params.walk_forward_start = "2017-01-01"`). This replaces items 1, 3 and 4 of the amendment "Start L2 in 2019":
+     2017 and 2018 are judged again, training years are 2010 to 2016, **Planned n is 120 walk-forward months, and 12
+     months of paper days**, and the Backtest and IC gate power figures of the registration apply again.
+  3. **Disclosed.** 2017's book-to-market share clears the floor by 0.1 points. The read recomputes the floor from its
+     own inputs, so it refuses, and gives no result, if any year from 2017 has fallen below 80% by then.
+  4. **Cooling.** The 7-day cooling week that followed the coverage frozen on 2026-12-12 ended on 2026-12-19 and is not
+     restarted. That frozen file is not re-run or rewritten, and its "fails" floor block describes the inputs before
+     items 1 to 3. The operator is shown the new counts before the change merges, which is what the week was for.
+  **Unchanged:** the universe, the features, the models, the labels, the IC gate (t > 3), the 80% floors, costs, the
+  gate, the dates and every other rule.
