@@ -469,8 +469,8 @@ result that is neither. Run 12 more months, no change, read again.
      The read recomputes the floor, and still refuses if any year from 2019 is below it.
   3. **2017 and 2018 become training years**, like 2010 to 2016: reported, not gated. The panel still starts in 2010, so
      the first model trains on about nine years instead of seven. Nothing else about the fit changes.
-  4. **Cost, disclosed.** The planned walk-forward is 96 months, not 120 (about 95 with a complete label in a read frozen
-     in December 2026).
+  4. **Cost, disclosed.** **Planned n: 96 walk-forward months, and 12 months of paper days** (it was 120; about 95 have a
+     complete label in a read frozen in December 2026).
      - Backtest: detects a Sharpe gain of about 2.487 x sqrt(0.3) / sqrt(8) = 0.48, not 0.43.
      - IC gate: **the bar stays t > 3.** The registered example (true mean IC 0.03, monthly sd 0.10) now gives an expected
        t of 0.03 / (0.10 / sqrt(96)) = 2.94 instead of 3.3, so a signal of that size is now slightly more likely to miss

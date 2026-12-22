@@ -186,7 +186,7 @@ is on or before the retrain day (the one-month purge), predicting each month wit
 both hold the top 20%. Each read adds the IC gate (Newey-West t of gbm's mean monthly rank IC above 3
 and above blend's) and the model's own CPCV (purged on the real `t1`, DSR with `n_trials = 1`, PBO
 not measurable), each arm's monthly share of its book missing B/M or quality, and a coverage floor
-(amendment item 3: in every walk-forward year at least 80% of universe members with a finite B/M and
+(amendment item 3: in every walk-forward year, 2019 on, at least 80% of universe members with a finite B/M and
 80% with a finite quality score, `L2Params.bm_coverage_floor` / `quality_coverage_floor`, or the read
 refuses to freeze). It fails closed (`L2DataError`, `L2FitError`): a universe member without adjusted
 bars, a failed EDGAR fetch (`scripts/lab_backtest.py::edgar_fetch_l2_facts` is strict: only a
