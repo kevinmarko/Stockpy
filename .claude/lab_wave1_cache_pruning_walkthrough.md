@@ -97,4 +97,13 @@ ls <OUTPUT_DIR>/lab_studies/
 
 ## Verification
 
-Filled from the run on the rebased tree; see the PR body.
+Run on commit `75c79d7` (clean worktree, rebased on `origin/main`):
+
+- `tests/test_lab_*.py` plus the agent-docs, artifact-naming, settings-census and no-iterrows guards:
+  1678 passed, 3 skipped.
+- `make local-ci ARGS="--profile quick"`: lint, webapp typecheck, webapp tests, webapp build and
+  bandit PASS; `ml-audit` and `ml-lookahead` skipped (no watched path changed).
+- Mutation checks: removing the freeze-time marker fails 3 tests; removing the pass-start marker
+  fails 4; ignoring markers in the pruner fails 5.
+
+The only commit after `75c79d7` is this section.

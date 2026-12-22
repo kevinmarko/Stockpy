@@ -6,6 +6,6 @@
 - [x] Implementation
 - [x] Two rounds of two independent reviews, fix findings
 - [x] Docs (append-only for `docs/experiments/`)
-- [ ] `tests/test_lab_*.py` and `make local-ci ARGS="--profile quick"`
-- [ ] Push
-- [ ] Draft PR
+- [x] `tests/test_lab_*.py` and `make local-ci ARGS="--profile quick"`
+- [x] Push
+- [x] Draft PR
