@@ -1304,3 +1304,12 @@ on one bar series, with a re-score tool) once that lands.
   5. **What was known.** The frozen reads of L1, L3 to L7 and L9 were public. For L16 a published replication
      covering most of the same years had been seen and shows about no effect in larger stocks since 2012; its file
      gives the numbers. No such result was seen for L14 or L15 beyond the papers each file lists.
+- 2026-12-21, later (batch review 32 br024 and br029; housekeeping and one label; nothing above is edited; no rule,
+  arm, date, metric, guard or read changes). (1) The scheduler now prunes wave 2's dated caches
+  (`l11_facts_<end>.pkl`, `l13_events_<end>.pkl`) at the end of each pass, with L7's retention: the newest 3 and
+  anything within 7 days are kept, and so is the file named by the group's coverage `end`, which is the one
+  `--freeze` reads, however old. A coverage record file with no readable `end` (including `null`) deletes nothing of
+  that group. A dry run prunes none of them, and neither does a pass started with `--output-dir` and no `--cache-dir`:
+  the `end` to keep would come from that folder while the files deleted would be in the shared cache folder. (2)
+  L11's `window_matches_registered` is replaced by `window_matches_coverage_pass`
+  ([l11_net_issuance.md](l11_net_issuance.md), note of the same date).

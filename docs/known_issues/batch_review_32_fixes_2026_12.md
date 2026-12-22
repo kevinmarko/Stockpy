@@ -1,6 +1,6 @@
 # Batch review 32 fixes (2026-12-21)
 
-A post-merge review of 13 PRs raised 32 findings (br001-br032). 1 is important, and it is fixed. 11 are fixed in all, 2 are left open (minor) and 19 need no change.
+A post-merge review of 13 PRs raised 32 findings (br001-br032). 1 is important, and it is fixed. 13 are fixed in all (br024 and br029 in a follow-up PR) and 19 need no change.
 
 **The PRs:**
 - #1737 (re-read: review 31's fix PR)
@@ -15,7 +15,7 @@ A post-merge review of 13 PRs raised 32 findings (br001-br032). 1 is important, 
 **How it ran.** In session (§2b): eight Sonnet reviewer subagents, one per group, each given the code only, with the two lenses (defects and speed). **$0 API spend.**
 - Every finding was checked against current main before being classed.
 - br001 was also checked against the live state file on the Mac.
-- Every fix has a regression test in `tests/test_batch_review_32_fixes.py`. Each fails on the pre-fix code; that was checked by running the file against unfixed main.
+- Every fix in the first PR has a regression test in `tests/test_batch_review_32_fixes.py`. Each fails on the pre-fix code; that was checked by running the file against unfixed main. The br024 and br029 follow-up's tests sit beside the code they cover (named in their rows).
 
 **Not reviewed (test-only):** #1724 and #1740.
 
@@ -44,12 +44,12 @@ A post-merge review of 13 PRs raised 32 findings (br001-br032). 1 is important, 
 | br021 | `scripts/lab_backtest.py::wave2_lottery_block` (#1749) | With no comparison start (`t0` None) the L12/L13 lottery guard was measured over whole histories, not a window. | Fixed: unavailable, never a pass or a fail. Dated note in `lab_README.md`. |
 | br022 | `scripts/lab_guards.py::guard_report` (#1715) | It cannot report a wave-2 family when `current` is None. | No change needed: a follow-up already listed in #1715, with no producer yet. |
 | br023 | `scripts/lab_backtest.py` L13 events (#1748) | L13 never reads L7's dated `l7_events_<end>.pkl`, so the same `/earnings` rows can be pulled twice on one night. | No change needed. Deliberate: the 2026-12-21 L13 review note says L13 must never read L7's partial nightly pickle. It reads its own cache, then the reuse store, then one admitted job. |
-| br024 | `scripts/lab_scheduler.py` (#1748, also L11 and L12) | `l13_events_<date>.pkl` and the other wave-2 dated caches are never pruned. Only L7's are. | **Open (minor, disk).** One file a night while a group is pending; follow-up. |
+| br024 | `scripts/lab_scheduler.py` (#1748, also L11 and L12) | `l13_events_<date>.pkl` and the other wave-2 dated caches are never pruned. Only L7's are. | **Fixed (follow-up).** The scheduler prunes wave 2's dated caches after each pass (`Scheduler.prune_wave2_caches`, L7's retention, one shared `execution/lab_files.py::prune_dated_caches`). The file named by the coverage `end`, which `--freeze` reads, is always kept. A coverage record file with no readable `end` (including `null`) deletes nothing, and a pass started with `--output-dir` and no `--cache-dir` skips the pruning. L12 has no dated cache. The growth was smaller than first written: a pending read reuses the coverage `end`, so new dated files come only from coverage runs (failed ones, and the successful one, whose file `--freeze` later reuses), not one a night while a read waits. Tests: `tests/test_lab_scheduler.py -k br024`. |
 | br025 | `scripts/lab_backtest.py::run_l13` (#1748) | The comparison start floors at 2005-01-01 and ignores L13's own coverage window. | No change needed: the recorded coverage pass gives 2005-01-01. |
 | br026 | `scripts/lab_backtest.py::run_l13` (#1748) | `l7_event_inputs` is built twice per run. | No change needed: once at freeze, seconds. |
 | br027 | `scripts/lab_grades_coverage.py` (#1744) | The snapshot is dated by the machine's local date, and a merge rewrites `fetched_at`. | No change needed: a manual research script, and the date is a file label. |
 | br028 | same (#1744) | Duplicate rows are counted in the back-fill shares. | No change needed: it does not change the zero-or-not conclusion. |
-| br029 | `scripts/lab_backtest.py::run_l11` (#1746) | `window_matches_registered` compares the coverage start (2012-01-01) with `book_params.study_start` (2010-01-01 since the correction note), so it reads False on every real run and looks like an anomaly. | **Open (minor, label).** Nothing acts on it. Which date it should compare against is a study-wording question for the L11 note; follow-up. |
+| br029 | `scripts/lab_backtest.py::run_l11` (#1746) | `window_matches_registered` compares the coverage start (2012-01-01) with `book_params.study_start` (2010-01-01 since the correction note), so it reads False on every real run and looks like an anomaly. | **Fixed (follow-up).** Replaced by `window_matches_coverage_pass`: the read's first usable year against the 2012 the coverage pass found. The L11 note calls only the 2010 floor "registered", and the primary window is a rule, not a date. A label: nothing acts on it. Dated note in `l11_net_issuance.md`. The draft note never printed the flag; only the frozen read carries it. Tests: `tests/test_lab_l11_books.py -k br029`. |
 | br030 | `validation/lab_issuance.py` (#1746) | Coverage and schedules each parse every filing again. | No change needed: seconds to minutes at freeze. |
 | br031 | `scripts/lab_backtest.py::run_l12` (#1745) | `l12_schedules` runs twice. | No change needed: already listed as a nit in #1745; seconds. |
 | br032 | `scripts/lab_scheduler.py::freeze_coverage` for L11 (#1746) | A coverage-only pass on a failed EDGAR fetch writes a provisional coverage record. | No change needed. The read itself is refused until the fetch is clean, the same as L7 and L8. |
@@ -63,6 +63,7 @@ A post-merge review of 13 PRs raised 32 findings (br001-br032). 1 is important, 
 - br007 and br009: what the nightly records.
 - br017 and br018: digest order and counts.
 - br021: one lab guard can now be unavailable.
+- br024: the lab scheduler now deletes old wave-2 dated caches.
 - The rest are labels or measurement.
 
-<!-- batch-review: raised=32 fixed=11 open=2 -->
+<!-- batch-review: raised=32 fixed=13 open=0 -->

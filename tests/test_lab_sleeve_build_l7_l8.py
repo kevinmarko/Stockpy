@@ -418,7 +418,7 @@ def test_br17_006_pruning_never_raises_and_logs_a_failed_delete(tmp_path, monkey
         return real(self, *a, **k)
 
     monkeypatch.setattr(sb.Path, "unlink", boom)
-    with caplog.at_level("WARNING", logger="lab_sleeve_build"):
+    with caplog.at_level("WARNING", logger="execution.lab_files"):
         removed = sb.prune_l7_event_caches(cache, "2019-03-29")
     assert "l7_events_2019-01-01.pkl" not in removed and "l7_events_2019-01-02.pkl" in removed
     assert any("l7_events_2019-01-01.pkl" in r.getMessage() for r in caplog.records)
