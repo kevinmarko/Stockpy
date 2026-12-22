@@ -42,5 +42,11 @@ Tables: `option_snapshots` (id, underlying, session_date, fetched_at, underlying
 ## Task 4: study file, status script, docs
 O1: question, both arms, metric d = option P&L - control P&L per trade, start, no verdict before 24 closed put trades or 2029-01-31, "not evidence of edge before then", limits, data. Status script prints counts, open trades and missing sessions, never P&L difference. Update docs: `docs/experiments/README.md`, `docs/architecture/execution.md`, `data-layer.md`, `testing.md`, `docs/RUNBOOK.md`, CLAUDE.md + AGENTS.md step list.
 
+## Task 5: review fixes (2026-12-22)
+- [x] Null or unlisted dividend keeps the trade pending; implausible quote or chain is not stored.
+- [x] Exit saved at once (`exited`), P&L later (`closed`); `missed` outcomes; no late decision.
+- [x] Short rate at entry, financing, `d_pct` and `d_raw_pct`; a missing rate blocks the entry.
+- [x] Warning on a missing close; status script lists missed outcomes and unsettleable trades; docs.
+
 ## Review focus
 Dividend-adjusted close; stale Yahoo quotes; partial chains; half-day sessions; daemon restart mid-session.

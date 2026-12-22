@@ -5825,6 +5825,14 @@ _PAPER_BROKER_GROUPS = [
         ],
     ),
     (
+        # Study O1: option-chain recorder and no-cash shadow book
+        # (execution/options_shadow.py). No orders.
+        "Options shadow book",
+        [
+            ("OPTIONS_SHADOW_ENABLED", "bool", {}),
+        ],
+    ),
+    (
         # The separate paper-sleeves ledger (execution/paper_sleeves_ledger.py,
         # 2026-12-01). Starting cash gt=0 (settings.py; GUI min = one step). The switch date is a
         # BOOTSTRAP key (.env + restart) and the DSN a secret: neither is here.

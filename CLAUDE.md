@@ -226,7 +226,10 @@ reads a gated execution queue the pipeline writes.
   lab's eligible arms, `lab/<group>/<arm>`, from `PAPER_LAB_START_DATE` 2026-12-01, toward the target
   books the nightly `lab_scheduler` stage froze (eligibility on the gate only), at the first
   regular-hours cycle of each fill day, held while a lab safety stop pauses a sleeve:
-  `execution/lab_sleeves.py`, `lab_eligibility.py`, `lab_safety_stops.py`) → `DiscoveryWatchlistStep`
+  `execution/lab_sleeves.py`, `lab_eligibility.py`, `lab_safety_stops.py`) → `OptionsShadowStep`
+  (study O1: one SPY option-chain snapshot per session and two no-cash option strategies against
+  delta-matched SPY in their own `options_snapshots.db`; no orders, never the track record or Kelly:
+  `execution/options_shadow.py`, `docs/experiments/o1_options_shadow.md`) → `DiscoveryWatchlistStep`
   (adds each new scan's candidates to `watchlist.txt` and trims only the names it added, effective
   next cycle: `pilots/discovery_watchlist_sync.py`) → `StateSnapshotStep`.
   Two **separate paper ledgers** sit beside the main account. The paper lab's sleeves trade the lab

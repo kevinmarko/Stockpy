@@ -111,6 +111,22 @@ def _ledger_candidate_url(configured: object, setting: str, filename: str, main:
     return f"sqlite:///{Path(settings.LOCAL_DATA_ROOT) / filename}", None
 
 
+OPTIONS_SNAPSHOT_DB_FILENAME = "options_snapshots.db"
+
+
+def resolve_options_snapshot_database_url(main_url: str | None = None) -> tuple[str | None, str | None]:
+    """``(url, None)`` for the options recorder's own database
+    (``LOCAL_DATA_ROOT/options_snapshots.db``), or ``(None, reason)``. Never
+    the main database: chain snapshots and the no-cash shadow book
+    (``data/options_snapshot_store.py``) stay out of every account reader.
+    The reason never contains a URL."""
+    main = main_url or resolve_database_url()
+    url = f"sqlite:///{Path(settings.LOCAL_DATA_ROOT) / OPTIONS_SNAPSHOT_DB_FILENAME}"
+    if same_database(url, main):
+        return None, "options recorder unavailable: its database file is the main database"
+    return url, None
+
+
 def resolve_paper_lab_database_url(main_url: str | None = None) -> tuple[str | None, str | None]:
     """``(url, None)`` for the paper-lab ledger's own database, or
     ``(None, reason)`` when there is no safe one (fail closed, CONSTRAINT #6).

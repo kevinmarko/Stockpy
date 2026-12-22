@@ -2341,6 +2341,24 @@ Run these three only on a checkout that has the 2026-11-30 sweep fixes
 - **`scripts/backfill_edgar_fundamentals.py`.** Unchanged by this sweep, but run it before the cleanup
   above, never after a pre-fix cleanup without the check.
 
+### 3.39 Options recorder and shadow book (study O1, 2026-12-22)
+
+`OptionsShadowStep` saves one SPY option-chain snapshot per session and keeps a no-cash shadow book
+(`docs/experiments/o1_options_shadow.md`). It places no order.
+
+- **Progress:** `python scripts/options_shadow_status.py` (`--json`). It never shows P&L.
+- **Off:** `OPTIONS_SHADOW_ENABLED=false`. Open shadow trades stay open until it is on again.
+- **Data:** `LOCAL_DATA_ROOT/options_snapshots.db`. A missed session cannot be re-recorded.
+
+| Symptom | Meaning |
+|---|---|
+| `recorder snapshot` missed | The reason is the last rejection of the day: `no_cycle_in_window` (no cycle between 10:00 ET and the close), a rate limit, a stale or implausible SPY quote, an unusable chain. Rejections are retried every cycle until the close. |
+| `entry` or `exit` missed | `no_snapshot`; `not_decided_in_time` (restart or crash after the snapshot, more than 20 minutes before the next cycle); `no_short_rate` (FMP `/treasury-rates` unread for 7 days); `awaiting_settlement`. Never decided late. |
+| `pending_reason=settlement_pending` | The expiry close was not available yet; every later cycle retries it and warns. |
+| "Needs an operator decision" | Expired more than four days ago and still no close, most likely an unscheduled market closure. Retrying will not fix it: decide the settlement. |
+| Trade `exited`, `pending_reason=dividends_unavailable`, `expected_dividend_not_listed` or `dividend_amount_missing` | The exit is saved and final, and the arm is free. Only its P&L waits, until FMP answers and lists the dividend with an amount. Checked every cycle. |
+| `status=partial` snapshots | Some expiries that no arm needs did not come back. |
+
 ## 4. Contacts
 
 | Role | Contact | Notes |
