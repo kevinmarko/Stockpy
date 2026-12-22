@@ -5,4 +5,4 @@
 - [x] L11 flag replaced, dated note
 - [x] Docs and batch review 32 rows
 - [x] Two independent reviews and their fixes
-- [ ] Quick local-ci gate
+- [x] Quick local-ci gate (table in the PR)

@@ -32,4 +32,5 @@ Item 3 of the books' choices note had defined the flag as "still says 2012". A l
   pass that freezes it.
 
 ## Verification
-Recorded in the PR (targeted lab tests and the quick local gate).
+On `fcda1a9`: all `tests/test_lab_*.py` plus the review-32, agent-docs, artifact-naming and settings tests, 1273 passed, 3
+skipped; `ruff --select=F821,F822,F823,E9` clean. The quick local gate table is in the PR.
