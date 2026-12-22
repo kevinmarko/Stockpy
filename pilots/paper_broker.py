@@ -22,6 +22,14 @@ logger = logging.getLogger(__name__)
 #: PAPER_SLEEVES_LEDGER_SWITCH_DATE.
 LEDGERS = ("main", "lab", "sleeves")
 
+#: The agent-test ledger (execution/paper_agent_ledger.py) is deliberately not
+#: in LEDGERS: its rows would show the two arms' P&L before the read date.
+AGENT_LEDGER = "agent"
+AGENT_LEDGER_WITHHELD = (
+    "the agent-test ledger is withheld: the two arms' results are not shown before "
+    "study A1's read date (docs/experiments/a1_agent_picks.md)"
+)
+
 
 class LedgerUnavailable(RuntimeError):
     """A separate ledger (lab or sleeves) cannot be read (disabled, no safe
@@ -34,6 +42,8 @@ LabLedgerUnavailable = LedgerUnavailable
 
 
 def _check_ledger(ledger: str) -> None:
+    if ledger == AGENT_LEDGER:  # never opened here
+        raise LedgerUnavailable(AGENT_LEDGER_WITHHELD)
     if ledger not in LEDGERS:
         raise ValueError(f"unknown paper ledger {ledger!r}; expected one of {list(LEDGERS)}")
 
@@ -155,6 +165,8 @@ def get_account(ledger: str = "main") -> Dict[str, Any]:
     positions with no live mark; while it is non-empty, ``equity`` values those
     positions at cost basis (partly at cost, not a market value).
     """
+    if ledger == AGENT_LEDGER:
+        return {**_account_unavailable(AGENT_LEDGER_WITHHELD), "ledger": AGENT_LEDGER}
     _check_ledger(ledger)
     result = _account_totals(ledger)
     if ledger == "lab":

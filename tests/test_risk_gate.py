@@ -1355,3 +1355,22 @@ class TestLongOnlyVerdictsUnchanged:
         assert gate.daily_loss_limit_check(buy, ctx).passed is (sod == 100_000.0)
         assert gate.macro_kill_switch_check(buy, ctx).passed is (not macro_kwargs.get("kill_switch"))
         assert gate.hmm_regime_check(buy, ctx).passed is ("hmm_risk_on_probability" not in macro_kwargs)
+
+
+@pytest.mark.parametrize("redact", [False, True])
+def test_redact_reasons_keeps_only_the_check_name(monkeypatch, tmp_path, caplog, redact):
+    """The agent paper test (study A1) is blinded: a refusal must not show an
+    arm's P&L in the log, the block log, an alert or the returned reason."""
+    import observability.alerts as alerts
+
+    sent = []
+    monkeypatch.setattr(alerts, "send_alert", lambda *a, **k: sent.append(a))
+    monkeypatch.setattr(settings, "OUTPUT_DIR", tmp_path)
+    gate = PreTradeRiskGate(max_portfolio_heat=0.06, enforce_market_hours=False, redact_reasons=redact)
+    ctx = RiskContext(account=_account(100_000.0), open_positions=[_position("ZZZ", 1.0, -12_345.0)],
+                      current_prices={"AAPL": 100.0}, start_of_day_equity=100_000.0)
+    ok, results = gate.run_all(_buy(qty=1.0), ctx, skip={"macro_kill_switch"})
+    assert not ok and results[-1].check_name == "portfolio_heat"
+    text = caplog.text + (tmp_path / "risk_gate_blocks.jsonl").read_text() + results[-1].reason + str(sent)
+    assert ("12.3" in text) is not redact and bool(sent) is not redact
+    assert "portfolio_heat" in text

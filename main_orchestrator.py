@@ -4638,6 +4638,7 @@ async def _main_body_impl(effective_dry_run: bool, strict: bool = False,
         ModuleSleeveStep,
         LabSleeveStep,
         OptionsShadowStep,
+        AgentPaperStep,
         DiscoveryWatchlistStep,
         StateSnapshotStep
     )
@@ -4682,6 +4683,8 @@ async def _main_body_impl(effective_dry_run: bool, strict: bool = False,
             LabSleeveStep(),
             # SPY chain snapshot and no-cash option shadow book (execution/options_shadow.py).
             OptionsShadowStep(),
+            # The agent paper test (study A1), on its own ledger (execution/agent_paper.py).
+            AgentPaperStep(),
             # After every trading step: a watchlist change applies next cycle.
             DiscoveryWatchlistStep(),
             StateSnapshotStep(),

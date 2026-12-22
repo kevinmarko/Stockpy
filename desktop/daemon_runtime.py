@@ -716,6 +716,7 @@ class OrchestratorDaemon:
         self._ensure_live_trade_proposals_table()
         self._ensure_paper_lab_ledger()
         self._ensure_paper_sleeves_ledger()
+        self._ensure_paper_agent_ledger()
         self._start_finbert_preload()
         # Synthetic-data gate (pipeline/synthetic_gate.py): every cycle on this
         # engine computes but writes nothing (no queue, snapshot, dashboards,
@@ -1288,6 +1289,19 @@ class OrchestratorDaemon:
                 logger.info("OrchestratorDaemon: paper-lab ledger not opened (disabled or unavailable).")
         except Exception as exc:  # noqa: BLE001 - CONSTRAINT #6
             logger.warning("OrchestratorDaemon: could not ensure the paper-lab ledger: %s", exc)
+
+    @staticmethod
+    def _ensure_paper_agent_ledger() -> None:
+        """Create and seed the agent-test ledger if it does not exist yet
+        (execution/paper_agent_ledger.py). Seeds 2 x PAPER_AGENT_ARM_CASH once,
+        never re-seeds, places no orders. Paper only. Best-effort; never raises."""
+        try:
+            from execution.paper_agent_ledger import ensure_agent_ledger
+
+            if not ensure_agent_ledger():
+                logger.info("OrchestratorDaemon: agent-test ledger not opened (disabled or unavailable).")
+        except Exception as exc:  # noqa: BLE001 - CONSTRAINT #6
+            logger.warning("OrchestratorDaemon: could not ensure the agent-test ledger: %s", exc)
 
     @staticmethod
     def _ensure_paper_sleeves_ledger() -> None:

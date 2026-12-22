@@ -352,6 +352,7 @@ class TestBootstrapRefusal:
         assert sorted(k for k in ks.BOOTSTRAP_KEYS if k in env_io.SECRET_KEYS) == [
             "DATABASE_URL",
             "MCP_DATABASE_URL_RO",
+            "PAPER_AGENT_DATABASE_URL",
             "PAPER_LAB_DATABASE_URL",
             "PAPER_SLEEVES_DATABASE_URL",
         ]

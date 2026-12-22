@@ -5845,6 +5845,16 @@ _PAPER_BROKER_GROUPS = [
         ],
     ),
     (
+        # The agent paper test's own ledger (execution/paper_agent_ledger.py).
+        # The DSN is a secret and not here. Bounds mirror settings.py.
+        "Agent paper test",
+        [
+            ("AGENT_PAPER_ENABLED", "bool", {}),
+            ("PAPER_AGENT_ARM_CASH", "float", {"min": 1000.0, "max": 1000000.0, "step": 1000.0}),
+            ("PAPER_AGENT_MAX_ORDER_RATE_PER_MIN", "int", {"min": 1, "max": 600, "step": 1}),
+        ],
+    ),
+    (
         "Extended-hours paper fills",
         [
             # Bounds mirror settings.py: spread gt=0, buffers ge=0, age gt=0.
@@ -6881,7 +6891,10 @@ class RollOrderRequest(BaseModel):
 #: paper account, response unchanged), "lab" (the separate paper-lab ledger,
 #: execution/paper_lab_ledger.py) or "sleeves" (the separate paper-sleeves
 #: ledger, execution/paper_sleeves_ledger.py). Any other value is a 422.
-PaperLedgerParam = Literal["main", "lab", "sleeves"]
+#: "agent" (the agent-test ledger) is accepted only to be refused with its
+#: reason (pilots/paper_broker.py::AGENT_LEDGER_WITHHELD): the account route
+#: returns it as ``error``, the list routes as a 503.
+PaperLedgerParam = Literal["main", "lab", "sleeves", "agent"]
 
 
 def _ledger_unavailable_503(what: str, exc: Exception) -> HTTPException:

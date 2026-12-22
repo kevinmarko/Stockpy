@@ -6063,6 +6063,12 @@ class PaperCorporateActionsStep(PipelineStep):
         if lab_report is not None:
             ctx.context_extras["paper_corporate_actions_lab"] = lab_report.to_dict()
             self._log(lab_report, "lab ledger")
+        # The agent-test ledger (execution/paper_agent_ledger.py): same splits
+        # and dividends, its own store; nothing held = no FMP call.
+        agent_report = await asyncio.to_thread(self._run_agent, ctx, memo)
+        if agent_report is not None:
+            ctx.context_extras["paper_corporate_actions_agent"] = agent_report.to_dict()
+            self._log(agent_report, "agent ledger")
         if report is None:
             return
         ctx.context_extras["paper_corporate_actions"] = report.to_dict()
@@ -6152,6 +6158,31 @@ class PaperCorporateActionsStep(PipelineStep):
                 store.release()
         except Exception as exc:  # noqa: BLE001 -- CONSTRAINT #6
             telemetry.error(f"Paper corporate actions (sleeves ledger) failed (nothing applied): {exc}")
+            return None
+
+    @staticmethod
+    def _run_agent(ctx: RunContext, memo: Any = None) -> Any:
+        """The agent-test ledger's corporate actions, or None when it is
+        disabled, not created yet (never created here), or the run failed
+        (logged)."""
+        try:
+            from execution import paper_agent_ledger as _pal
+            from execution.paper_corporate_actions import run_paper_corporate_actions
+
+            url, _reason = _pal.agent_ledger_url()
+            if url is None or not _pal.database_exists(url):
+                return None
+            store = _pal.open_agent_store()
+            if store is None:
+                return None
+            try:
+                return run_paper_corporate_actions(
+                    store, may_persist=lambda: should_persist(ctx),
+                    **PaperCorporateActionsStep._memo_kwargs(run_paper_corporate_actions, memo))
+            finally:
+                store.release()
+        except Exception as exc:  # noqa: BLE001 -- CONSTRAINT #6
+            telemetry.error(f"Paper corporate actions (agent ledger) failed (nothing applied): {exc}")
             return None
 
     @staticmethod
@@ -6722,6 +6753,61 @@ class OptionsShadowStep(PipelineStep):
             telemetry.error(f"Options shadow failed: {exc}")
 
 
+class AgentPaperStep(PipelineStep):
+    """The agent paper test (study A1, ``execution/agent_paper.py``;
+    ``docs/experiments/a1_agent_picks.md``): the AI agent's picks and their
+    no-agent twin, on the separate agent ledger, from 2027-01-04.
+
+    The packet's candidates come from the cycle's dashboard rows; the
+    observe-only rows (held names main_pipeline no longer tracks) are passed
+    apart, for exit signals. Nothing on a synthetic, abandoned or
+    forced-account cycle. Its trades never reach the main account, the track
+    record, Kelly or main_pipeline's risk context. Bounded by
+    ``PIPELINE_STEP_TIMEOUT_SECONDS``; never raises.
+    """
+    name = "agent_paper"
+
+    async def run(self, ctx: RunContext) -> None:
+        if not getattr(settings, "AGENT_PAPER_ENABLED", True):
+            return
+        if not should_persist(ctx) or ctx.force_account:
+            telemetry.info("Agent paper test skipped: synthetic, abandoned or dry-run cycle.")
+            return
+        timeout = float(getattr(settings, "PIPELINE_STEP_TIMEOUT_SECONDS", 300) or 300)
+        stop = threading.Event()
+        try:
+            from execution.agent_paper import run_agent_paper
+
+            def _rows(frame: Any) -> List[Dict[str, Any]]:
+                return frame.to_dict("records") if isinstance(frame, pd.DataFrame) else []
+
+            report = await asyncio.wait_for(
+                run_agent_paper(
+                    dashboard_rows=_rows(ctx.dashboard_df),
+                    observe_rows=_rows(ctx.context_extras.get(_RULE_STUDY_OBSERVE_ROWS_KEY)),
+                    output_dir=Path(settings.OUTPUT_DIR),
+                    macro_dto=ctx.macro_dto,
+                    may_persist=lambda: not stop.is_set() and should_persist(ctx),
+                    deadline_s=0.8 * timeout,
+                    quote_book=_cycle_quote_book(ctx),
+                ),
+                timeout=timeout,
+            )
+            ctx.context_extras["agent_paper"] = {
+                "ran": report.ran, "reason": report.reason, "packet": report.packet,
+                "entries": report.entries, "orders": len(report.orders), "marked": report.marked,
+            }
+        except asyncio.TimeoutError:
+            stop.set()
+            ctx.context_extras["agent_paper"] = {"ran": False, "reason": "timed_out"}
+            telemetry.error(f"Agent paper test timed out after {timeout:g}s; nothing more is ordered this cycle.")
+        except asyncio.CancelledError:
+            stop.set()
+            raise
+        except Exception as exc:  # noqa: BLE001 - never crash the cycle
+            telemetry.error(f"Agent paper test failed: {exc}")
+
+
 def _advisory_readings(recommendations: Any) -> Dict[str, Optional[str]]:
     """Symbol -> this cycle's advisory action, or None when it is not a
     measurement: synthetic bars or no RSI is the engine's no-data HOLD; no
@@ -6767,6 +6853,7 @@ def _discovery_watch_protected(ctx: "RunContext") -> Optional[set]:
         return unknown("no account snapshot")
     try:
         from data.paper_account_store import PaperAccountStore
+        from execution import paper_agent_ledger as agent
         from execution import paper_lab_ledger as lab
         from execution import paper_sleeves_ledger as sleeves
         from execution.agentic_holdings import MAX_AGE_HOURS, read_held_symbols
@@ -6782,6 +6869,7 @@ def _discovery_watch_protected(ctx: "RunContext") -> Optional[set]:
         for enabled, url_of, opener in (
             (lab.ledger_enabled, lab.lab_ledger_url, lab.open_lab_store),
             (sleeves.ledger_enabled, sleeves.sleeves_ledger_url, sleeves.open_sleeves_store),
+            (agent.ledger_enabled, agent.agent_ledger_url, agent.open_agent_store),
         ):
             if not enabled():  # switched off on purpose
                 continue

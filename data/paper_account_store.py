@@ -425,12 +425,14 @@ def _option_mark_per_share(
 Base = declarative_base()
 
 #: The paper ledgers (``PaperAccountStore(ledger=...)``): the main FMP paper
-#: account, the separate paper-lab ledger (execution/paper_lab_ledger.py) and
-#: the separate paper-sleeves ledger (execution/paper_sleeves_ledger.py).
+#: account, the separate paper-lab ledger (execution/paper_lab_ledger.py), the
+#: separate paper-sleeves ledger (execution/paper_sleeves_ledger.py) and the
+#: agent-test ledger (execution/paper_agent_ledger.py).
 LEDGER_MAIN = "main"
 LEDGER_LAB = "lab"
 LEDGER_SLEEVES = "sleeves"
-_LEDGERS = frozenset({LEDGER_MAIN, LEDGER_LAB, LEDGER_SLEEVES})
+LEDGER_AGENT = "agent"
+_LEDGERS = frozenset({LEDGER_MAIN, LEDGER_LAB, LEDGER_SLEEVES, LEDGER_AGENT})
 
 class PaperAccount(Base):
     __tablename__ = 'paper_account'
@@ -913,6 +915,8 @@ def _other_ledger_url(ledger: str) -> Optional[str]:
             from execution.paper_lab_ledger import resolve_paper_lab_database_url as _r
         elif ledger == LEDGER_SLEEVES:
             from execution.paper_sleeves_ledger import resolve_paper_sleeves_database_url as _r
+        elif ledger == LEDGER_AGENT:
+            from execution.paper_agent_ledger import resolve_paper_agent_database_url as _r
         else:
             return None
         url, _reason = _r()
@@ -940,7 +944,11 @@ class PaperAccountStore:
         ``execution/paper_sleeves_ledger.py``) is the separate paper-sleeves
         ledger: it accepts ONLY paper-sleeve ids (forward-test, signal-module,
         rule-arm), never starts the bridge, and may not be built on the main
-        or the lab database. From the sleeves switch, the main ledger refuses
+        or the lab database. ``"agent"``
+        (``execution/paper_agent_ledger.py``) is the agent-test ledger: it
+        accepts ONLY ``agent/`` ids (every other ledger refuses them), never
+        starts the bridge, and may not be built on the main, lab or sleeves
+        database. From the sleeves switch, the main ledger refuses
         a sleeve fill that opens or adds exposure (:meth:`_switch_refusal`).
         Each ledger is its own database file, so its one ``paper_account``
         row is its own cash.
@@ -990,6 +998,21 @@ class PaperAccountStore:
             _other = _other_ledger_url(LEDGER_LAB)
             if _other is not None and same_database(db_url, _other):
                 raise ValueError("the sleeves ledger may not use the paper-lab ledger's database")
+        if ledger == LEDGER_AGENT:
+            if not db_url:
+                raise ValueError(
+                    "the agent ledger needs an explicit db_url (execution/paper_agent_ledger.py)")
+            from db_config import same_database
+
+            if same_database(db_url, resolve_database_url()):
+                raise ValueError(
+                    "the agent ledger may not use the main paper database: its cash would be "
+                    "the main account's cash"
+                )
+            for _name, _kind in (("paper-lab", LEDGER_LAB), ("paper-sleeves", LEDGER_SLEEVES)):
+                _other = _other_ledger_url(_kind)
+                if _other is not None and same_database(db_url, _other):
+                    raise ValueError(f"the agent ledger may not use the {_name} ledger's database")
         db_url = db_url or resolve_database_url()
         self._readonly = readonly
         self._shared_engine = shared_engine
@@ -1036,7 +1059,7 @@ class PaperAccountStore:
         if not readonly:
             self._ensure_account_exists()
             self._ensure_read_indexes()
-            # The lab and sleeves ledgers never feed transactions_store
+            # The lab, sleeves and agent ledgers never feed transactions_store
             # (Kelly), whatever the bridge setting says: their trades are not
             # model outcomes.
             if (self._ledger == LEDGER_MAIN
@@ -1045,7 +1068,7 @@ class PaperAccountStore:
 
     @property
     def ledger(self) -> str:
-        """``"main"``, ``"lab"`` or ``"sleeves"`` (see ``__init__``)."""
+        """``"main"``, ``"lab"``, ``"sleeves"`` or ``"agent"`` (see ``__init__``)."""
         return self._ledger
 
     def _seed_cash(self) -> float:
@@ -1059,13 +1082,24 @@ class PaperAccountStore:
 
         The main ledger refuses every ``lab/`` id; the lab ledger accepts only
         ``lab/`` ids; the sleeves ledger accepts only paper-sleeve ids
-        (forward-test, signal-module, rule-arm). This is the structural check
+        (forward-test, signal-module, rule-arm); the agent ledger accepts only
+        ``agent/`` ids, which every other ledger refuses. This is the structural check
         only: the main ledger's date-keyed refusal of NEW sleeve exposure is
         :meth:`_switch_refusal`. Nothing is written for a refused order: a
         refused id never leaves a row in the other ledger's database."""
+        from execution.agent_paper_ids import is_agent_paper_id
         from execution.lab_sleeve_ids import is_lab_strategy
         from execution.module_sleeve_ids import is_paper_sleeve_strategy
 
+        is_agent = is_agent_paper_id(strategy_id)
+        if self._ledger == LEDGER_AGENT:
+            if is_agent:
+                return None
+            return (f"strategy_id {strategy_id!r} is not an agent-test arm; the agent "
+                    "ledger accepts only agent/<arm> ids")
+        if is_agent:
+            return (f"strategy_id {strategy_id!r} is an agent-test arm; it trades only "
+                    "the agent ledger (execution/paper_agent_ledger.py)")
         is_lab = is_lab_strategy(strategy_id)
         if self._ledger == LEDGER_MAIN and is_lab:
             return (f"strategy_id {strategy_id!r} is a lab sleeve; lab sleeves trade only "
@@ -1138,9 +1172,10 @@ class PaperAccountStore:
         for a lab id, an entry, a flip or an unreadable position."""
         if self._ledger != LEDGER_SLEEVES or not strategy_id:
             return False
+        from execution.agent_paper_ids import is_agent_paper_id
         from execution.lab_sleeve_ids import is_lab_strategy
 
-        if is_lab_strategy(strategy_id):
+        if is_lab_strategy(strategy_id) or is_agent_paper_id(strategy_id):
             return False
         held = self._held_qty(strategy_id, symbol)
         if held is None or abs(held) <= _QTY_EPSILON:
@@ -3025,7 +3060,10 @@ class PaperAccountStore:
                     total_cost = cost_basis_impact + commission_and_fees
                     free_cash = acc.cash_balance - self._reserved_short_proceeds_in(session)
                     if not (free_cash >= total_cost):  # NaN-safe
-                        logger.warning(f"Insufficient funds for paper buy of {qty} {symbol}: cash={acc.cash_balance}, free cash={free_cash}, cost={total_cost}")
+                        # The agent ledger is a blinded study's account: no balance in the log.
+                        amounts = ("amounts withheld" if self._ledger == LEDGER_AGENT else
+                                   f"cash={acc.cash_balance}, free cash={free_cash}, cost={total_cost}")
+                        logger.warning(f"Insufficient funds for paper buy of {qty} {symbol}: {amounts}")
                         self._insert_order(session, client_order_id, symbol, side, qty, 0.0, None, OrderStatus.REJECTED, target_qty, strategy_id, pilot_id, experiment_arm, leg_group_id, order_kind)
                         return False
 
@@ -5458,6 +5496,12 @@ class PaperAccountStore:
 
         if is_lab_strategy(sid):
             return "excluded: paper-lab sleeve: lab trades never reach the Kelly ledger"
+        # Agent-test arms (execution/agent_paper_ids.py): own ledger, no bridge;
+        # refused here too, by name.
+        from execution.agent_paper_ids import is_agent_paper_id
+
+        if is_agent_paper_id(sid):
+            return "excluded: agent-test arm: its trades never reach the Kelly ledger"
         if not is_model_strategy(pos.strategy_id):
             return f"excluded: strategy_id {sid!r} is not in the MODEL_TRADE_STRATEGIES allowlist"
         ruled_out = excluded_trade_reason(

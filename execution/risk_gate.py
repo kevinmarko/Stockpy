@@ -274,6 +274,7 @@ class PreTradeRiskGate:
         enforce_market_hours: Optional[bool] = None,
         require_validation_report: bool = False,
         side_effects: bool = True,
+        redact_reasons: bool = False,
         max_unpriced_equity_fraction: Optional[float] = None,
     ) -> None:
         self.max_position_size_pct = (
@@ -324,6 +325,11 @@ class PreTradeRiskGate:
         # count the dashboard shows. Default True keeps every existing
         # caller's behaviour.
         self.side_effects = bool(side_effects)
+        # True = a blinded study's account (the agent paper test): ``run_all``
+        # reports, logs and records only the NAME of a check, and the heat alert
+        # is not sent, because the reason text states the account's equity, heat
+        # or loss. The verdict is the same. Default False changes nothing.
+        self.redact_reasons = bool(redact_reasons)
 
         # Rolling deque of UTC timestamps for rate-limit tracking.
         # Only populated when ALL prior checks pass — blocked orders never burn budget.
@@ -620,7 +626,7 @@ class PreTradeRiskGate:
         (CONSTRAINT #6) — a broken alert channel must never affect the
         already-computed risk-gate verdict.
         """
-        if not getattr(self, "side_effects", True):
+        if not getattr(self, "side_effects", True) or getattr(self, "redact_reasons", False):
             return
         try:
             from observability.alerts import send_alert
@@ -1063,6 +1069,8 @@ class PreTradeRiskGate:
         results: list[RiskCheckResult] = []
         for fn in checks:
             result = fn(intent, context)
+            if getattr(self, "redact_reasons", False):
+                result = RiskCheckResult(result.check_name, result.passed, result.check_name)
             results.append(result)
             if not result.passed:
                 logger.warning(

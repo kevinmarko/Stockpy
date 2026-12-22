@@ -223,11 +223,14 @@ class TestSetRelationships:
         paper-lab ledger's database (execution/paper_lab_ledger.py): the same
         kind of DSN with the same split-brain risk. The fourth,
         PAPER_SLEEVES_DATABASE_URL (2026-12-01), is the paper-sleeves ledger's
-        (execution/paper_sleeves_ledger.py), for the same reason.
+        (execution/paper_sleeves_ledger.py), for the same reason. The fifth,
+        PAPER_AGENT_DATABASE_URL, is the agent paper test's
+        (execution/paper_agent_ledger.py), likewise.
         """
         assert sorted(ks.BOOTSTRAP_KEYS & set(env_io.SECRET_KEYS)) == [
             "DATABASE_URL",
             "MCP_DATABASE_URL_RO",
+            "PAPER_AGENT_DATABASE_URL",
             "PAPER_LAB_DATABASE_URL",
             "PAPER_SLEEVES_DATABASE_URL",
         ]
@@ -429,6 +432,8 @@ class TestLivenessCrossReference:
         # 2026-12-01, the paper-sleeves ledger's DSN (execution/paper_sleeves_ledger.py):
         # the same disagreement, for the same reason.
         "PAPER_SLEEVES_DATABASE_URL": "live_safe",
+        # The agent paper test's DSN (execution/paper_agent_ledger.py): the same.
+        "PAPER_AGENT_DATABASE_URL": "live_safe",
         # The switch date is read fresh on every guard check (live_safe to the
         # classifier); it is bootstrap because a mid-session change would split
         # one session's sleeve routing across two ledgers.
@@ -440,6 +445,7 @@ class TestLivenessCrossReference:
     # does, nightly on main), so until then it reports them "absent". Remove a
     # key from here once the nightly run has added it.
     PENDING_NIGHTLY_REGEN = frozenset({
+        "PAPER_AGENT_DATABASE_URL",
         "PAPER_LAB_DATABASE_URL",
         "PAPER_SLEEVES_DATABASE_URL",
         "PAPER_SLEEVES_LEDGER_SWITCH_DATE",
