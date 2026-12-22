@@ -500,3 +500,56 @@ result that is neither. Run 12 more months, no change, read again.
   5. **Disclosed edit.** The amendment was committed before its code (`3c5f84d1`), then the first sentence of its item 4 was
      reworded in the code's commit (`9f241be4`) to state "Planned n" in the form the registry test reads. The number, 96
      months, did not change. Both commits are in this change's pull request, which main receives as one squashed commit.
+
+- 2026-12-22, third note (operator decisions "Yes, fix both" and "2017 if the fix clears 80%"; a measurement amendment
+  before L2's backtest read. No L2 model, book or result has been produced or seen; the refused reads computed forward
+  returns in memory and nothing else, as the note above discloses. Nothing above is edited).
+  1. **Book equity.** It is the latest-period-end value of us-gaap `StockholdersEquity` or of us-gaap
+     `StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest` less `MinorityInterest` (when that is
+     reported for the same period end; otherwise the including figure as filed, which overstates the parent's share by
+     the minority interest). A tie goes to `StockholdersEquity`. With neither, ifrs-full
+     `EquityAttributableToOwnersOfParent`, as before. Reason: CAT, PG, VZ, T, ADM and others file only the including
+     concept at SEC.
+  2. **Sector labels.** A name with no label in `forecasting/data/ticker_sectors.csv` takes FMP's `/profile` sector
+     from `forecasting/data/ticker_sectors_l2_supplement.csv`, which only L2 reads. The shared file and every other
+     group are unchanged. The labels are today's, not point in time, as the shared file's are. A name FMP gives no
+     sector stays unlabeled.
+  3. **Share counts.** Book-to-market's share count passes the same-filing check L8 registered today
+     ([l8_value.md](l8_value.md), note of 2026-12-22, items 1 and 2); a name that fails it has no book-to-market that
+     month (`share_mismatch` or `no_share_check`), never a filled value.
+  4. **Start.** The walk-forward returns to the registered 2017-01 if the coverage pass, with items 1 to 3, shows both
+     the book-to-market and the quality floor (80%, unchanged) met in every walk-forward year from 2017. Otherwise it
+     stays 2019-01. This is decided from coverage alone, before any result.
+  **Unchanged:** the universe, the features, the models, the labels, the IC gate (t > 3), the 80% floors, costs, gate,
+  dates and every other rule.
+- 2026-12-22, fourth note (the outcome of item 4 of the third note, recorded before its code; nothing above is edited.
+  No L2 model, book or result has been produced or seen).
+  1. **Coverage with items 1 to 3.** A coverage-only pass on the operator's Mac, on the code of commit `992dca1d` with
+     the sector supplement, computed no label, return or fit. Both floors (80%) are met in every walk-forward year from
+     2017:
+
+     | Year | Book-to-market | Quality |
+     |------|----------------|---------|
+     | 2017 | 80.1% | 87.8% |
+     | 2018 | 82.3% | 90.3% |
+     | 2019 | 82.3% | 92.0% |
+     | 2020 | 83.7% | 93.7% |
+     | 2021 | 83.4% | 93.5% |
+     | 2022 | 83.5% | 93.8% |
+     | 2023 | 84.2% | 94.2% |
+     | 2024 | 83.8% | 94.2% |
+     | 2025 | 85.6% | 95.7% |
+     | 2026 | 85.4% | 95.2% |
+
+     Sector labels: 747 of 748 names have one (247 lacked one in the shared file; FMP labelled 246 of them).
+  2. **The walk-forward returns to 2017-01**, by the rule fixed in the third note
+     (`L2Params.walk_forward_start = "2017-01-01"`). This replaces items 1, 3 and 4 of the amendment "Start L2 in 2019":
+     2017 and 2018 are judged again, training years are 2010 to 2016, **Planned n is 120 walk-forward months, and 12
+     months of paper days**, and the Backtest and IC gate power figures of the registration apply again.
+  3. **Disclosed.** 2017's book-to-market share clears the floor by 0.1 points. The read recomputes the floor from its
+     own inputs, so it refuses, and gives no result, if any year from 2017 has fallen below 80% by then.
+  4. **Cooling.** The 7-day cooling week that followed the coverage frozen on 2026-12-12 ended on 2026-12-19 and is not
+     restarted. That frozen file is not re-run or rewritten, and its "fails" floor block describes the inputs before
+     items 1 to 3. The operator is shown the new counts before the change merges, which is what the week was for.
+  **Unchanged:** the universe, the features, the models, the labels, the IC gate (t > 3), the 80% floors, costs, the
+  gate, the dates and every other rule.

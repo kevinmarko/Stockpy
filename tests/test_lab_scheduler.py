@@ -129,8 +129,8 @@ def test_a_pass_freezes_coverage_then_the_read_then_the_window_and_guards(sched)
     # L7 and L8 froze coverage first, then their reads (lab plan PR 4).
     assert (out / "l7_earnings_drift_coverage.json").exists() and (out / "l8_value_coverage.json").exists()
     l8_read = [c for c in sched["runner"].calls if _flag(c, "--study") == "l8" and "--freeze" in c]
-    assert l8_read and _flag(l8_read[0], "--mcap-cache").endswith(f"l8_mcaps_{END}.pkl")
-    assert _flag(l8_read[0], "--facts-cache").endswith(f"l8_facts_{END}.pkl")
+    assert l8_read and "--mcap-cache" not in l8_read[0]
+    assert _flag(l8_read[0], "--facts-cache").endswith(f"l8_facts_v2_{END}.pkl")
     # Every run used the snapshot universe and the pinned end; reads used --freeze once.
     calls = sched["runner"].calls
     assert all(_flag(c, "--end") == END for c in calls)
@@ -308,7 +308,7 @@ def test_a_pit_abort_is_recorded_once_pushed_once_and_not_retried(sched):
 def test_an_unmeasurable_pit_refusal_is_retried_next_pass(sched):
     from scripts import lab_backtest as bt
 
-    pit = {"verdict": "unmeasurable", "reasons": ["no market-value cross-check in 2010-2014"]}
+    pit = {"verdict": "unmeasurable", "reasons": ["no name passed to the share check from 2010"]}
     runner, _ = _l8_refusing_runner(sched["out"], bt.FREEZE_REFUSED_EXIT, pit)
     sched["make"](runner=runner).run_pass()
     out = sched["out"]
@@ -828,7 +828,7 @@ _KEPT_DATES = ("2026-11-20", "2026-11-23", "2026-11-24", "2026-11-25", END)
 _STALE_DATES = ("2026-09-01", "2026-09-02", "2026-11-19")
 _WAVE2_CACHES = ("l11_facts", "l13_events")
 #: Wave 1's dated caches.
-_WAVE1_CACHES = ("l2_facts", "l3_facts", "l7_events", "l8_facts", "l8_mcaps")
+_WAVE1_CACHES = ("l2_facts_v2", "l3_facts", "l7_events", "l8_facts_v2")
 #: More stale files of one stem than keep=3 protects.
 _OLD_DATES = ("2026-09-01", "2026-09-02", "2026-09-03", "2026-09-04", "2026-09-05", "2026-09-08")
 
@@ -859,10 +859,10 @@ def test_a_pass_prunes_every_groups_stale_dated_caches_and_nothing_else(sched, t
 
 
 #: (study, stem) for every wave 1 group with a dated cache, and one wave 2 group.
-_HELD_GROUP_CACHES = (("l2", "l2_facts"), ("l3", "l3_facts"), ("l7", "l7_events"),
-                      ("l8", "l8_facts"), ("l8", "l8_mcaps"), ("l13", "l13_events"))
-_CACHE_FLAGS = {"l2_facts": "--facts-cache", "l3_facts": "--facts-cache", "l7_events": "--events-cache",
-                "l8_facts": "--facts-cache", "l8_mcaps": "--mcap-cache", "l13_events": "--events-cache"}
+_HELD_GROUP_CACHES = (("l2", "l2_facts_v2"), ("l3", "l3_facts"), ("l7", "l7_events"),
+                      ("l8", "l8_facts_v2"), ("l13", "l13_events"))
+_CACHE_FLAGS = {"l2_facts_v2": "--facts-cache", "l3_facts": "--facts-cache", "l7_events": "--events-cache",
+                "l8_facts_v2": "--facts-cache", "l13_events": "--events-cache"}
 
 
 @pytest.mark.parametrize("study, stem", _HELD_GROUP_CACHES)
@@ -889,7 +889,7 @@ def test_br024_a_pending_reads_cache_is_kept_however_old_and_the_freeze_uses_it(
 @pytest.mark.parametrize("record", ["{not json", "{}", '{"end": "soon"}', "[]", "null"])
 def test_br024_an_unreadable_coverage_record_deletes_nothing_of_that_group(sched, tmp_path, record):
     cache = tmp_path / "cache"
-    spared = ("l8_facts", "l8_mcaps", "l11_facts")    # a wave 1 group with two caches, a wave 2 group
+    spared = ("l8_facts_v2", "l11_facts")    # a wave 1 group and a wave 2 group
     pruned = ("l3_facts", "l13_events")               # groups with no record
     _touch(cache, *[f"{n}_{d}.pkl" for n in spared + pruned for d in _KEPT_DATES + _STALE_DATES])
     s = _quiet(sched)
@@ -929,7 +929,7 @@ def _main_with_stale_caches(sched, tmp_path, monkeypatch, *args):
     monkeypatch.setattr(settings, "LOCAL_DATA_ROOT", str(tmp_path / "root"))
     monkeypatch.setattr(ls.Scheduler, "run_sleeve_stage", lambda self: None)
     dirs = {"shared": tmp_path / "root" / "lab_caches" / "scheduler", "own": tmp_path / "c"}
-    names = [f"{n}_{d}.pkl" for n in ("l11_facts", "l8_mcaps") for d in _OLD_DATES]
+    names = [f"{n}_{d}.pkl" for n in ("l11_facts", "l8_facts_v2") for d in _OLD_DATES]
     for d in dirs.values():
         _touch(d, *names)
     ls.main(list(args), runner=sched["runner"], notifier=lambda *a: None, now_utc=NOW,

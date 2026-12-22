@@ -42,19 +42,19 @@ def earnings_rows(cal=CAL, names=NAMES, seed=3):
 def l8_inputs(data, names=NAMES):
     facts = {}
     for i, n in enumerate(names):
-        ni, sh = [], []
+        ni, sh, av = [], [], []
         for y in range(2015, 2020):
             filed = f"{y + 1}-02-14"
             ni.append({"start": f"{y}-01-01", "end": f"{y}-12-31", "val": 1e6 * ((i * 7) % 11 - 2),
                        "filed": filed, "form": "10-K", "accn": f"a{y}"})
             sh.append({"end": f"{y + 1}-02-01", "val": SHARES, "filed": filed, "form": "10-K", "accn": f"a{y}"})
-        facts[n] = {"facts": {"us-gaap": {"NetIncomeLoss": {"units": {"USD": ni}}},
+            av.append({"start": f"{y}-01-01", "end": f"{y}-12-31", "val": SHARES, "filed": filed, "form": "10-K",
+                       "accn": f"a{y}"})
+        facts[n] = {"facts": {"us-gaap": {"NetIncomeLoss": {"units": {"USD": ni}},
+                                          "WeightedAverageNumberOfSharesOutstandingBasic": {"units": {"shares": av}}},
                               "dei": {"EntityCommonStockSharesOutstanding": {"units": {"shares": sh}}}}}
-    raw = data["raw_close"]
-    mcaps = {n: [{"date": d.strftime("%Y-%m-%d"), "marketCap": float(v) * SHARES} for d, v in raw[n].items()]
-             for n in names}
     sectors = {n: f"sec{i % 3}" for i, n in enumerate(names)}
-    return facts, mcaps, sectors
+    return facts, sectors
 
 
 def groups(sector_of):
@@ -74,8 +74,8 @@ def l7_loader(rows):
     return lambda members: {m: rows.get(m) for m in members}
 
 
-def l8_loader(facts, mcaps, sectors):
-    return lambda members: (facts, mcaps, sectors)
+def l8_loader(facts, sectors):
+    return lambda members: (facts, sectors)
 
 
 def consistent_perturb_after(data, day, seed=99):
@@ -95,14 +95,13 @@ def consistent_perturb_after(data, day, seed=99):
 
 def test_l8_targets_equal_the_backtest_schedule():
     data = make_bars()
-    facts, mcaps, sectors = l8_inputs(data)
+    facts, sectors = l8_inputs(data)
     live = sb.family_schedules("l8", truncate(data, SIGNAL), set(), None, COST, extra_sessions=[FILL],
-                               l8_loader=l8_loader(facts, mcaps, sectors))
+                               l8_loader=l8_loader(facts, sectors))
     u = bt.l8_universe(data, set(), None)
     cal = u["calendar"]
-    series = {n: lab_value.market_cap_series(v) for n, v in mcaps.items()}
     full = lab_value.l8_schedules(data["raw_close"].reindex(cal), data["adj_close"].reindex(cal), u["universe"],
-                                  facts, sectors, series)
+                                  facts, sectors)
     assert live["schedules"]["cheap"][FILL] == full["schedules"]["cheap"][FILL]
     assert live["schedules"]["cheap"][FILL]
 
@@ -129,8 +128,8 @@ def test_l7_targets_equal_the_backtest_schedule():
 def test_perturbing_everything_after_the_signal_leaves_its_target_bit_identical(family):
     data = make_bars()
     rows = earnings_rows()
-    facts, mcaps, sectors = l8_inputs(data)
-    kw = {"l7_loader": l7_loader(rows)} if family == "l7" else {"l8_loader": l8_loader(facts, mcaps, sectors)}
+    facts, sectors = l8_inputs(data)
+    kw = {"l7_loader": l7_loader(rows)} if family == "l7" else {"l8_loader": l8_loader(facts, sectors)}
     base = sb.family_schedules(family, data, set(), None, COST, **kw)["schedules"]
     bad = consistent_perturb_after(data, SIGNAL)
     if family == "l7":
@@ -138,9 +137,15 @@ def test_perturbing_everything_after_the_signal_leaves_its_target_bit_identical(
                  for n, rs in rows.items()}
         kw2 = {"l7_loader": l7_loader(rows2)}
     else:
-        mc2 = {n: [({**r, "marketCap": r["marketCap"] * 40} if r["date"] > str(SIGNAL.date()) else r) for r in rs]
-               for n, rs in mcaps.items()}
-        kw2 = {"l8_loader": l8_loader(facts, mc2, sectors)}
+        # Facts filed after the signal day, wildly different: the signal day's book ignores them.
+        facts2 = json.loads(json.dumps(facts))
+        for f in facts2.values():
+            for concept in ("NetIncomeLoss", "WeightedAverageNumberOfSharesOutstandingBasic"):
+                for points in f["facts"]["us-gaap"][concept]["units"].values():
+                    for p in points:
+                        if p["filed"] > str(SIGNAL.date()):
+                            p["val"] *= 40
+        kw2 = {"l8_loader": l8_loader(facts2, sectors)}
     moved = sb.family_schedules(family, bad, set(), None, COST, **kw2)["schedules"]
     for key in base:
         assert {d: w for d, w in moved[key].items() if d <= FILL} == {d: w for d, w in base[key].items()
@@ -192,13 +197,12 @@ def test_a_pass_writes_l7_and_l8_targets_and_no_change_records(lab):
     _freeze(out, "l7_earnings_drift", ["all_reporters", "top_surprise"])
     _freeze(out, "l8_value", ["cheap", "equal_weight"])
     rows = earnings_rows()
-    facts, mcaps, sectors = l8_inputs(lab["data"])
+    facts, sectors = l8_inputs(lab["data"])
     rows["S01"] = rows["S01"] + [{"symbol": "S01", "event_date": "2019-04-25", "eps_actual": None,
                                   "eps_estimated": 0.9, "revenue_actual": None, "revenue_estimated": None}]
     b = lab["builder"](NIGHT)
     b.events_fetch = lambda sym: rows.get(sym)
     b.value_facts_fetch = lambda sym: facts.get(sym, {})
-    b.mcap_fetch = lambda sym, s, e: mcaps.get(sym)
     b.sector_of = sectors
     events = b.run()
     errors = [e for e in events if e.kind == "error"]
@@ -234,11 +238,10 @@ NIGHT2 = datetime(2019, 4, 2, 6, 30, tzinfo=timezone.utc)    # 02:30 ET after th
 L7_ALL = "lab/l7_earnings_drift/all_reporters"
 
 
-def _l7_l8_builder(lab, rows, facts, mcaps, sectors, now=NIGHT):
+def _l7_l8_builder(lab, rows, facts, sectors, now=NIGHT):
     b = lab["builder"](now)
     b.events_fetch = lambda sym: rows.get(sym)
     b.value_facts_fetch = lambda sym: facts.get(sym, {})
-    b.mcap_fetch = lambda sym, s, e: mcaps.get(sym)
     b.sector_of = sectors
     return b
 
@@ -274,17 +277,17 @@ def test_a_failed_member_fetch_writes_no_target_and_the_next_pass_does(lab, fami
         _freeze(out, "l8_value", ["cheap", "equal_weight"])
         sid = "lab/l8_value/cheap"
     rows = earnings_rows()
-    facts, mcaps, sectors = l8_inputs(lab["data"])
-    b = _l7_l8_builder(lab, rows, facts, mcaps, sectors)
+    facts, sectors = l8_inputs(lab["data"])
+    b = _l7_l8_builder(lab, rows, facts, sectors)
     if family == "l7":
         b.events_fetch = lambda sym: None if sym == "S03" else rows.get(sym)
     else:
-        b.mcap_fetch = lambda sym, s, e: None if sym == "S03" else mcaps.get(sym)
+        b.value_facts_fetch = lambda sym: None if sym == "S03" else facts.get(sym, {})
     events = b.run()
     errs = [e for e in events if e.kind == "error" and e.subject == family]
     assert errs and "fetch incomplete" in errs[0].detail and "retried next pass" in errs[0].detail
     assert not sb.target_path(out, sid, SIGNAL).exists()
-    again = _l7_l8_builder(lab, rows, facts, mcaps, sectors).run()
+    again = _l7_l8_builder(lab, rows, facts, sectors).run()
     assert not [e for e in again if e.kind == "error"]
     assert sb.target_path(out, sid, SIGNAL).exists()
 
@@ -295,8 +298,8 @@ def test_the_first_fill_buys_the_book_open_that_day(lab):
     out = lab["out"]
     _freeze(out, "l7_earnings_drift", ["all_reporters", "top_surprise"])
     rows = earnings_rows()
-    facts, mcaps, sectors = l8_inputs(lab["data"])
-    _l7_l8_builder(lab, rows, facts, mcaps, sectors).run()
+    facts, sectors = l8_inputs(lab["data"])
+    _l7_l8_builder(lab, rows, facts, sectors).run()
     fam = sb.family_schedules("l7", truncate(lab["data"], SIGNAL), {"SPY"}, None, COST, extra_sessions=[FILL],
                               l7_loader=l7_loader(rows))
     sch = fam["schedules"]["all_reporters"]
@@ -315,7 +318,7 @@ def test_an_event_whose_actual_arrives_a_night_late_is_caught_up_at_the_next_fil
     # fill buys it (a counted catch-up), never a frozen "no change".
     out = lab["out"]
     _freeze(out, "l7_earnings_drift", ["all_reporters", "top_surprise"])
-    facts, mcaps, sectors = l8_inputs(lab["data"])
+    facts, sectors = l8_inputs(lab["data"])
 
     def row(n, d, actual):
         return {"symbol": n, "event_date": d, "eps_actual": actual, "eps_estimated": 1.0,
@@ -325,11 +328,11 @@ def test_an_event_whose_actual_arrives_a_night_late_is_caught_up_at_the_next_fil
     late = sorted(u["universe"][max(u["universe"])])[0]          # a member on the 03-29 report
     base = {n: [row(n, "2019-01-15", 1.0 + 0.01 * k)] for k, n in enumerate(NAMES) if n != late}
     night1 = {**base, late: [row(late, "2019-03-29", None)]}
-    _l7_l8_builder(lab, night1, facts, mcaps, sectors).run()
+    _l7_l8_builder(lab, night1, facts, sectors).run()
     first = json.loads(sb.target_path(out, L7_ALL, SIGNAL).read_text())
     assert first["first_fill"] is True and first["weights"] and late not in first["weights"]
     night2 = {**base, late: [row(late, "2019-03-29", 1.3)]}
-    events = _l7_l8_builder(lab, night2, facts, mcaps, sectors, now=NIGHT2).run()
+    events = _l7_l8_builder(lab, night2, facts, sectors, now=NIGHT2).run()
     rec = json.loads(sb.target_path(out, L7_ALL, FILL).read_text())     # signal 04-01, fill 04-02
     assert rec["fill_day"] == "2019-04-02" and rec.get("no_change") is None
     assert late in rec["weights"] and rec["catch_up"] is True and rec["catch_up_detail"]["added"] == [late]
@@ -342,8 +345,8 @@ def test_l7_estimates_are_snapshotted_before_l7_is_decided(lab):
     # Decision 4(d): from the first pass after merge, not from L7's paper start.
     rows = {n: [{"symbol": n, "event_date": "2019-05-02", "eps_actual": None, "eps_estimated": 2.0}]
             for n in ("S01", "S02")}
-    facts, mcaps, sectors = l8_inputs(lab["data"])
-    events = _l7_l8_builder(lab, rows, facts, mcaps, sectors).run()
+    facts, sectors = l8_inputs(lab["data"])
+    events = _l7_l8_builder(lab, rows, facts, sectors).run()
     assert le.read_record(le.group_path(lab["out"], "l7_earnings_drift")) is None    # L7 not decided
     assert sorted(p.name for p in (lab["out"] / "lab_sleeves" / sb.ESTIMATES_DIRNAME).glob("*.json")) == [
         "S01.json", "S02.json"]
@@ -352,7 +355,7 @@ def test_l7_estimates_are_snapshotted_before_l7_is_decided(lab):
     le_path = le.group_path(lab["out"], "l7_earnings_drift")
     le_path.write_text(json.dumps({"group": "l7_earnings_drift", "trades": False}))
     rows2 = {"S09": [{"symbol": "S09", "event_date": "2019-05-02", "eps_actual": None, "eps_estimated": 2.0}]}
-    _l7_l8_builder(lab, rows2, facts, mcaps, sectors).run()
+    _l7_l8_builder(lab, rows2, facts, sectors).run()
     assert not sb.estimates_path(lab["out"], "S09").exists()
 
 
@@ -360,18 +363,17 @@ def test_a_rehearsal_keeps_l7_and_l8_caches_out_of_the_scheduler_cache(lab, tmp_
     # lr010 (the L7/L8 paths): a rehearsal's per-symbol caches go to its scratch folder.
     out = lab["out"]
     rows = earnings_rows()
-    facts, mcaps, sectors = l8_inputs(lab["data"])
+    facts, sectors = l8_inputs(lab["data"])
     sched_cache = tmp_path / "scheduler"
     scratch = tmp_path / "rehearsal"
     summary = sb.rehearse(SIGNAL.date(), scratch, output_dir=out, cache_dir=sched_cache,
                           candidates=out / "lab_studies" / "lab_candidates.txt",
                           exclusions=out / "lab_studies" / "lab_exclusions.txt", fetch=lab["fetch"],
                           skip_l3=True, with_l7_l8=True, sector_of=sectors,
-                          events_fetch=lambda s: rows.get(s), value_facts_fetch=lambda s: facts.get(s, {}),
-                          mcap_fetch=lambda s, a, b: mcaps.get(s))
+                          events_fetch=lambda s: rows.get(s), value_facts_fetch=lambda s: facts.get(s, {}))
     assert "error" not in summary["arms"].get("l7", {}) and "error" not in summary["arms"].get("l8", {})
     names = sorted(p.name for p in (scratch / "cache").glob("*.pkl"))
-    assert names == ["l7_events_2019-03-29.pkl", "l8_facts_2019-03-29.pkl", "l8_mcaps_2019-03-29.pkl"]
+    assert names == ["l7_events_2019-03-29.pkl", "l8_facts_v2_2019-03-29.pkl"]
     assert not list(sched_cache.glob("l7_*")) and not list(sched_cache.glob("l8_*"))
 
 
@@ -430,8 +432,8 @@ def test_br17_006_pruning_never_raises_and_logs_a_failed_delete(tmp_path, monkey
 def test_br17_006_a_nightly_pass_prunes_the_stale_cache(lab):
     rows = {n: [{"symbol": n, "event_date": "2019-05-02", "eps_actual": None, "eps_estimated": 2.0}]
             for n in ("S01", "S02")}
-    facts, mcaps, sectors = l8_inputs(lab["data"])
-    b = _l7_l8_builder(lab, rows, facts, mcaps, sectors)
+    facts, sectors = l8_inputs(lab["data"])
+    b = _l7_l8_builder(lab, rows, facts, sectors)
     cache = b.symbol_cache_dir
     cache.mkdir(parents=True, exist_ok=True)
     _touch_l7(cache, ["2018-06-01", "2018-06-02", "2018-06-03", "2018-06-04", "2018-06-05"])
@@ -452,8 +454,8 @@ def _l7_stale_cache(lab, record: str):
     """A builder whose cache holds stale L7 files; ``record`` is L7's coverage record text."""
     rows = {n: [{"symbol": n, "event_date": "2019-05-02", "eps_actual": None, "eps_estimated": 2.0}]
             for n in ("S01", "S02")}
-    facts, mcaps, sectors = l8_inputs(lab["data"])
-    b = _l7_l8_builder(lab, rows, facts, mcaps, sectors)
+    facts, sectors = l8_inputs(lab["data"])
+    b = _l7_l8_builder(lab, rows, facts, sectors)
     cache = b.symbol_cache_dir
     cache.mkdir(parents=True, exist_ok=True)
     _touch_l7(cache, [_PENDING_L7, *_STALE_L7])

@@ -1380,3 +1380,15 @@ on one bar series, with a re-score tool) once that lands.
   cache before it is marked; and markers are permanent, also those from scratch `--output-dir` runs, so disk use
   grows slowly. **Not checked:** whether any wave-1 read was still waiting when this was written; the
   operator's computer could not be reached. A cache deleted before this change stays deleted.
+- 2026-12-22, later still (L2 and L8 only; nothing above is edited; no other group's rule changes). Operator decisions:
+  measurement fixes before either read. L8's FMP market-value screen becomes a same-filing share-count check and its
+  point-in-time check a coverage check; L2 reads a second equity concept, its own sector supplement and the same
+  share-count check, and returns to a 2017 start only if that clears the 80% floors. No return of either group has been
+  seen. Detail: [l8_value.md](l8_value.md) and [l2_ml_ranker.md](l2_ml_ranker.md), notes of the same date.
+- 2026-12-22, last (L2 only; nothing above is edited; no other group's rule changes). With the measurement fixes of this
+  date, L2's coverage meets its 80% floors in every year from 2017, so its walk-forward returns to the registered 2017
+  start, as the operator's rule required. No L2 result has been seen. Detail: [l2_ml_ranker.md](l2_ml_ranker.md),
+  fourth note of this date.
+- 2026-12-22, caches (housekeeping; L2 and L8 only; nothing above is edited). The data fixes of this date give L2 and L8
+  new facts cache names (`l2_facts_v2`, `l8_facts_v2`) and L8 no longer writes `l8_mcaps`, so the wave 1 pruning above
+  covers the new names. Files already written under the old names are no longer read, pruned or deleted.

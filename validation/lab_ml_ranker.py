@@ -46,6 +46,7 @@ and freezes nothing, and the sleeve builder writes no target.
 """
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import math
 import warnings
@@ -122,7 +123,7 @@ class L2FitError(RuntimeError):
 @dataclass(frozen=True)
 class L2Params:
     """L2's constants (``l2_ml_ranker.md``, the registration and its dated notes of
-    2026-11-30 and, for the walk-forward start, 2026-12-22). Never searched."""
+    2026-11-30 and 2026-12-22). Never searched."""
 
     top_frac: float = 0.2
     mom12_skip: int = 22
@@ -143,10 +144,10 @@ class L2Params:
     quality_coverage_floor: float = 0.80
     #: The first panel month end is on or after this (EDGAR facts are reliable from 2010).
     panel_start: str = "2010-01-01"
-    #: The first walk-forward fill is on or after this (the book held in January 2019; the
-    #: registered 2017 was moved by the operator's amendment of 2026-12-22, because 2017 and
-    #: 2018 miss the coverage floor above. They are training years now).
-    walk_forward_start: str = "2019-01-01"
+    #: The first walk-forward fill is on or after this (the book held in January 2017, as
+    #: registered). It was 2019 for part of 2026-12-22, while 2017 and 2018 missed the coverage
+    #: floor above; the measurement fixes of that date clear the floor from 2017.
+    walk_forward_start: str = "2017-01-01"
     #: The IC gate reads walk-forward months whose fill is on or before this.
     ic_gate_end: str = "2026-12-31"
     #: Months whose signal day retrains the model (plus the first walk-forward signal).
@@ -304,23 +305,27 @@ def label_returns(closes: pd.DataFrame, signal_days: Sequence[pd.Timestamp],
 
 
 #: The EDGAR concepts L2 keeps from a companyfacts payload: L3's quality
-#: concepts (both taxonomies), book equity, and L8's share counts.
+#: concepts (both taxonomies), book equity, and L8's share counts and averages.
+#: Book equity (:func:`book_equity_asof`; dated note of 2026-12-22, item 1).
 L2_EQUITY_CONCEPTS: Tuple[Tuple[str, str], ...] = (
     ("us-gaap", "StockholdersEquity"),
+    ("us-gaap", "StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest"),
+    ("us-gaap", "MinorityInterest"),
     ("ifrs-full", "EquityAttributableToOwnersOfParent"),
 )
 #: One status per name per signal day for book-to-market, the first that applies.
 BM_STATUSES: Tuple[str, ...] = ("error", "no_facts", "multi_class", "ifrs_no_dei_shares", "no_equity",
-                                "stale_equity", "no_shares", "stale_shares", "no_split_data", "no_price", "ok")
+                                "stale_equity", "no_shares", "stale_shares", "no_split_data", "no_price",
+                                "no_share_check", "share_mismatch", "ok")
 
 
 def l2_concepts() -> Dict[str, Tuple[str, ...]]:
     """Every concept L2 reads, per namespace (the trimmed cache's contract)."""
     from data.sneqr_quality_facts import SNEQR_CONCEPTS_BY_NAMESPACE
-    from validation.lab_value import SHARE_CONCEPTS
+    from validation.lab_value import AVERAGE_SHARE_CONCEPTS, SHARE_CONCEPTS
 
     keep: Dict[str, List[str]] = {ns: list(cs) for ns, cs in SNEQR_CONCEPTS_BY_NAMESPACE.items()}
-    for ns, c in list(L2_EQUITY_CONCEPTS) + list(SHARE_CONCEPTS):
+    for ns, c in L2_EQUITY_CONCEPTS + SHARE_CONCEPTS + AVERAGE_SHARE_CONCEPTS:
         keep.setdefault(ns, []).append(c)
     return {ns: tuple(dict.fromkeys(cs)) for ns, cs in keep.items()}
 
@@ -341,24 +346,39 @@ def trim_l2_companyfacts(facts: Optional[Mapping[str, Any]]) -> Dict[str, Any]:
 
 
 def book_equity_asof(facts: Mapping[str, Any], day: pd.Timestamp) -> Tuple[Optional[Any], Optional[str]]:
-    """Book equity as of ``day``: the latest-period-end instant filed on or
-    before it, us-gaap ``StockholdersEquity`` first, else ifrs-full
-    ``EquityAttributableToOwnersOfParent`` (USD). ``(SourceValue, namespace)``."""
+    """Book equity as of ``day``, ``(SourceValue, namespace)`` (dated note of
+    2026-12-22, item 1). Of us-gaap ``StockholdersEquity`` and the figure
+    including noncontrolling interests less ``MinorityInterest`` (when reported
+    for the same period end; else as filed), the latest period end wins, a tie
+    going to ``StockholdersEquity``; with neither, ifrs-full
+    ``EquityAttributableToOwnersOfParent``. Instants filed on or before ``day``."""
     from data.fundamentals_crosscheck import edgar_latest_instant
 
     as_of = pd.Timestamp(day).date()
-    for ns, concept in L2_EQUITY_CONCEPTS:
-        v = edgar_latest_instant(facts, concept, as_of, namespace=ns)
-        if v is not None and v.value is not None and math.isfinite(float(v.value)):
-            return v, ns
-    return None, None
+
+    def latest(namespace: str, concept: str) -> Optional[Any]:
+        v = edgar_latest_instant(facts, concept, as_of, namespace=namespace)
+        ok = v is not None and v.value is not None and math.isfinite(float(v.value))
+        return v if ok else None
+
+    parent = latest("us-gaap", "StockholdersEquity")
+    total = latest("us-gaap", "StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest")
+    if total is not None and (parent is None or (total.period_end or "") > (parent.period_end or "")):
+        minority = latest("us-gaap", "MinorityInterest")
+        if minority is not None and minority.period_end == total.period_end:
+            total = dataclasses.replace(total, value=float(total.value) - float(minority.value))
+        return total, "us-gaap"
+    if parent is not None:
+        return parent, "us-gaap"
+    ifrs = latest("ifrs-full", "EquityAttributableToOwnersOfParent")
+    return (ifrs, "ifrs-full") if ifrs is not None else (None, None)
 
 
 def market_value_asof(facts: Mapping[str, Any], raw_close: Optional[pd.Series], splits: Optional[pd.Series],
                       day: pd.Timestamp, max_age_days: int = 400,
                       shares: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
     """L8's market value on ``day`` (``validation/lab_value.py::earnings_yield_asof``'s
-    share, split and price steps, reused through its own helpers): the share count
+    share, split, price and share-check steps, reused through its own helpers): the share count
     filed on or before ``day`` (missing for a multi-class filing or when older than
     ``max_age_days``), moved into ``day``'s share units by the split factor, times
     the **as-traded** close on ``day`` itself. ``{"market_value", "status", ...}``;
@@ -402,6 +422,9 @@ def market_value_asof(facts: Mapping[str, Any], raw_close: Optional[pd.Series], 
     if price is None:
         return done("no_price")
     out["price"] = price
+    check = lab_value.share_count_check(facts, shares)
+    if check["status"] != "ok":
+        return done(check["status"])
     out["market_value"] = shares["value"] * factor * price
     return done("ok")
 

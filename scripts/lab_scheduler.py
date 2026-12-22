@@ -103,11 +103,10 @@ LOTTERY = "l9"
 BARS_FAMILY = {"l1": "from2005", "l5": "from2005", "l6": "from2005", "l9": "from2005",
                "l3": "from2009", "l8": "from2009", "l7": "from2004"}
 #: Extra per-study caches: (lab_backtest flag, cache name).
-EXTRA_CACHES = {"l3": ("--facts-cache", "l3_facts"), "l8": ("--facts-cache", "l8_facts"),
+EXTRA_CACHES = {"l3": ("--facts-cache", "l3_facts"), "l8": ("--facts-cache", "l8_facts_v2"),
                 "l7": ("--events-cache", "l7_events")}
-#: Further per-study caches beyond EXTRA_CACHES: L8's FMP market values for its
-#: share-class screen (l8_value.md, dated note of 2026-11-30).
-MORE_CACHES = {"l8": (("--mcap-cache", "l8_mcaps"),)}
+#: Further per-study caches beyond EXTRA_CACHES: (flag, cache name) pairs.
+MORE_CACHES: Dict[str, Tuple[Tuple[str, str], ...]] = {}
 
 # --- L4 (ETF trend vs 60/40; operator OK 2026-11-30), appended so the entries
 # above stay untouched. Its stock bars (guard B's equal-weight book) are the
@@ -126,7 +125,7 @@ SNAPSHOT_CACHES: Dict[str, Tuple[str, str]] = {"l4": ("--etf-bars-cache", "l4_et
 # ratio frames have their own cache (never L3's file).
 GROUP_ORDER += ("l2",)
 BARS_FAMILY["l2"] = "from2009"
-EXTRA_CACHES["l2"] = ("--facts-cache", "l2_facts")
+EXTRA_CACHES["l2"] = ("--facts-cache", "l2_facts_v2")
 #: Per-study cooling days between a frozen coverage and its read, on top of
 #: the global ``LAB_COVERAGE_COOLING_DAYS`` (the larger of the two applies).
 #: L2: 7 calendar days, so the operator can read its coverage push first
@@ -771,8 +770,10 @@ class Scheduler:
 
     def log_pit_abort(self, study: str, rep: Dict[str, Any]) -> None:
         """Operator decision, 2026-12-02: L8's point-in-time check aborted, so the
-        read is refused (nothing written). An abort is FMP's data, not a transient
-        gap, so it is recorded once (write-once marker, one guards-log line
+        read is refused (nothing written). Only the FMP market-value check of
+        2026-11-30 returned ``abort``; L8's share check of 2026-12-22 never does,
+        so a marker on disk is from the old check and is removed by hand when the
+        new one is deployed. An abort is recorded once (write-once marker, one guards-log line
         ``"<file> freeze refused (pit abort)"``, one error push) and later passes
         skip the group without re-fetching, until the operator removes the marker."""
         pit = rep.get("pit_check") if isinstance(rep.get("pit_check"), dict) else {}
@@ -787,7 +788,7 @@ class Scheduler:
                                          "trigger": f"{file_name(study)} freeze refused (pit abort)",
                                          "reasons": reasons}, sort_keys=True) + "\n")
         self.emit(Event(study, "error", push=first, detail=(
-            "freeze refused: the point-in-time check of FMP's market values aborted "
+            "freeze refused: the point-in-time check aborted "
             f"({'; '.join(reasons) or 'no reason recorded'}); nothing frozen. Not retried automatically: "
             "bring to the operator")))
 
@@ -798,20 +799,20 @@ class Scheduler:
         return self.studies_dir / f".pit_release_{file_name(study)}"
 
     def log_pit_review(self, study: str, rep: Dict[str, Any]) -> None:
-        """L8's PIT check said ``bring_to_operator`` (thin market-value coverage): the
-        read is not frozen and is held for the operator. Recorded once (write-once
+        """L8's share check said ``bring_to_operator`` (too many names removed or
+        unchecked in some year): the read is not frozen and is held for the operator. Recorded once (write-once
         ``.pit_review_<file>`` marker with the verdict, reasons and the by-year table,
         one ``"<file> freeze refused (pit coverage, with the operator)"`` guards-log
         line, one error push naming the thin years); later passes skip the group
         until ``--release-pit-coverage`` writes the release. Never released automatically."""
         pit = rep.get("pit_check") if isinstance(rep.get("pit_check"), dict) else {}
         reasons = [str(r) for r in (pit.get("reasons") or [])]
-        table = rep.get("mv_check_by_year") if isinstance(rep.get("mv_check_by_year"), list) else []
+        table = rep.get("share_check_by_year") if isinstance(rep.get("share_check_by_year"), list) else []
         first = False
         if not self.dry_run:
             first = write_once(self.pit_review_marker(study), json.dumps(
                 {"at": self.now_utc.isoformat(), "verdict": "bring_to_operator", "reasons": reasons,
-                 "mv_check_by_year": table}, sort_keys=True))
+                 "share_check_by_year": table}, sort_keys=True))
             if first:
                 with open(self.studies_dir / LOG_FILE, "a", encoding="utf-8") as fh:
                     fh.write(json.dumps({"at": self.now_utc.isoformat(),
@@ -819,7 +820,7 @@ class Scheduler:
                                                     "with the operator)",
                                          "reasons": reasons}, sort_keys=True) + "\n")
         self.emit(Event(study, "error", push=first, detail=(
-            "freeze held: the point-in-time check flagged thin FMP market-value coverage "
+            "freeze held: the share check flagged thin coverage "
             f"({'; '.join(reasons) or 'no reason recorded'}); nothing frozen. Not retried until the "
             f"operator runs --release-pit-coverage {study}")))
 
@@ -1322,7 +1323,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--symbols", default="", metavar="SYM[,SYM...]", help="with --release-failed: the names")
     p.add_argument("--release-pit-coverage", choices=("l8",), default=None,
                    help="operator only: let L8's read freeze although its point-in-time check said "
-                        "bring_to_operator (thin market-value coverage); never overrides an abort")
+                        "bring_to_operator (thin share-check coverage); never overrides an abort")
     p.add_argument("--reason", default="", help="with --hold or --release-failed: why (recorded)")
     return p
 

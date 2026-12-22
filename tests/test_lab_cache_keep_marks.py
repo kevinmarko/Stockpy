@@ -171,20 +171,18 @@ def test_the_scheduler_marks_only_the_frozen_coverage_ends(sched, tmp_path):
         _record(sched["out"], ls.file_name(study))
     s.coverage_pending_path("l16").write_text(json.dumps({"end": "2018-06-01"}))
     s.prune_group_caches()
-    assert _marks(cache) == {f"{stem}_{PENDING}.pkl.keep" for stem in ("l3_facts", "l8_facts", "l8_mcaps")}
+    assert _marks(cache) == {f"{stem}_{PENDING}.pkl.keep" for stem in ("l3_facts", "l8_facts_v2")}
 
 
-@pytest.mark.parametrize("failing", ["l8_facts", "l8_mcaps"])
 def test_a_scheduler_mark_that_cannot_be_written_deletes_nothing_of_that_group(
-        sched, tmp_path, monkeypatch, failing):
+        sched, tmp_path, monkeypatch):
     cache = tmp_path / "cache"
-    _fill(cache, "l3_facts", "l8_facts", "l8_mcaps")
+    _fill(cache, "l3_facts", "l8_facts_v2")
     for study in ("l3", "l8"):
         _record(sched["out"], ls.file_name(study))
-    _fail_marks(monkeypatch, failing)
+    _fail_marks(monkeypatch, "l8_facts_v2")
     sched["make"]().prune_group_caches()
-    for stem in ("l8_facts", "l8_mcaps"):
-        assert _left(cache, stem) == {PENDING, *STALE}, stem
+    assert _left(cache, "l8_facts_v2") == {PENDING, *STALE}
     assert _left(cache, "l3_facts") == {PENDING, *STALE[-3:]}          # the other group is still pruned
 
 
@@ -239,7 +237,7 @@ def test_a_pass_that_dies_after_a_coverage_freeze_has_already_marked_its_caches(
     cache = tmp_path / "cache"
     with pytest.raises(KeyboardInterrupt):
         sched["make"](sleeve_stage=_die).run_pass()                # never reaches the end-of-pass pruning
-    assert {f"{stem}_{END}.pkl.keep" for stem in ("l3_facts", "l7_events", "l8_facts", "l8_mcaps")} <= _marks(cache)
+    assert {f"{stem}_{END}.pkl.keep" for stem in ("l3_facts", "l7_events", "l8_facts_v2")} <= _marks(cache)
     for d in (END, "2026-12-01", "2026-12-02", "2026-12-03", "2026-12-04"):
         (cache / f"l3_facts_{d}.pkl").write_bytes(b"x")
     other = replace(sched["make"](now_utc=LATER), output_dir=tmp_path / "other")
@@ -247,8 +245,8 @@ def test_a_pass_that_dies_after_a_coverage_freeze_has_already_marked_its_caches(
     assert _left(cache, "l3_facts") == {END, "2026-12-02", "2026-12-03", "2026-12-04"}
 
 
-@pytest.mark.parametrize("failing", ["l8_facts", "l8_mcaps"])
-def test_no_coverage_is_frozen_when_its_mark_cannot_be_written(sched, tmp_path, monkeypatch, failing):
+def test_no_coverage_is_frozen_when_its_mark_cannot_be_written(sched, tmp_path, monkeypatch):
+    failing = "l8_facts_v2"
     record = lab_guards.coverage_path(sched["out"], ls.file_name("l8"))
     with monkeypatch.context() as m:
         _fail_marks(m, failing)
@@ -275,7 +273,7 @@ def test_a_pass_marks_every_recorded_cache_before_it_runs_anything(sched, tmp_pa
     _record(sched["out"], ls.file_name("l8"))
     with pytest.raises(KeyboardInterrupt):
         sched["make"](runner=_die, prune_caches=prune).run_pass()
-    assert _marks(tmp_path / "cache") == {f"{stem}_{PENDING}.pkl.keep" for stem in ("l8_facts", "l8_mcaps")}
+    assert _marks(tmp_path / "cache") == {f"{stem}_{PENDING}.pkl.keep" for stem in ("l8_facts_v2",)}
 
 
 def test_an_unreadable_record_at_pass_start_is_logged_and_the_others_are_still_marked(sched, tmp_path, caplog):
@@ -283,7 +281,7 @@ def test_an_unreadable_record_at_pass_start_is_logged_and_the_others_are_still_m
     lab_guards.coverage_path(sched["out"], ls.file_name("l3")).write_text("{not json")
     with caplog.at_level("WARNING", logger=ls.logger.name), pytest.raises(KeyboardInterrupt):
         sched["make"](runner=_die).run_pass()
-    assert f"l8_facts_{PENDING}.pkl.keep" in _marks(tmp_path / "cache")
+    assert f"l8_facts_v2_{PENDING}.pkl.keep" in _marks(tmp_path / "cache")
     assert any("l3: keep marks not written" in r.getMessage() for r in caplog.records)
 
 
