@@ -1772,8 +1772,12 @@ def historical_market_cap(symbol: str, *, from_date: str, to_date: str, chunk_ye
     return [rows[d] for d in sorted(rows)]
 
 
-def dividends(symbol: str, limit: Optional[int] = None) -> Any:
+def dividends(symbol: str, limit: Optional[int] = None, *, job: Any = None) -> Any:
     """Historical dividend record (``/dividends``), newest first.
+
+    ``job`` is an admitted ``data.fmp_usage.Job`` for bulk work (the lab's L16
+    dividend fetch): its requests are tagged with its id and refused once its
+    reservation is used. ``None`` (every other caller) is unchanged.
 
     The real-history replacement for the fabricated 2% constant that
     ``dto_models.py`` currently falls back to for ``dividend_growth_rate``.
@@ -1786,6 +1790,8 @@ def dividends(symbol: str, limit: Optional[int] = None) -> Any:
     params: Dict[str, Any] = {"symbol": _sym(symbol)}
     if limit is not None:
         params["limit"] = int(limit)
+    if job is not None:
+        return _fmp_get("dividends", params, job=job)
     return _fmp_get("dividends", params)
 
 

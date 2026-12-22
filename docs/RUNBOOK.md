@@ -1560,8 +1560,9 @@ The operator chose "Auto-run and push" for the paper lab's one-time backtest rea
    their books): coverage frozen once, then the one `lab_backtest --freeze` read in the same
    pass (`LAB_COVERAGE_COOLING_DAYS`, default 0). Every run uses
    `lab_studies/lab_candidates.txt` (snapshot once) and the last NYSE session before the pass
-   as its end. Caches: `LOCAL_DATA_ROOT/lab_caches/scheduler/` (keyed by that end; wave 2's are
-   pruned to the newest few after each pass, never the one its coverage record names; a pass
+   as its end. Caches: `LOCAL_DATA_ROOT/lab_caches/scheduler/` (keyed by that end; waves 2 and
+   3's are pruned to the newest few after each pass, never the one a group's coverage record names or
+   a refused coverage pass pinned; a pass
    with `--output-dir` and no `--cache-dir` prunes none of them).
 3. **After a read freezes:** L9's window for that group (`lab_studies/l9_windows/<study>.json`),
    both guards appended to `lab_studies/lab_guards_log.jsonl`, a push, and a draft dated note
@@ -1578,6 +1579,23 @@ Everything is write-once: a frozen file is never rewritten or re-run. Nothing is
 | Push "Lab Lx: error" | A run failed; nothing was frozen | It is retried next pass; read `~/.stockpy_local/output/scheduled_lab_scheduler.err` |
 | "waiting: L9's coverage is not ready" | Every group waits for L9's common start | Release or fix L9's coverage first |
 | A read you think is wrong | Frozen files are never deleted to re-run | Add a dated note to the study file; the read stays as the record |
+
+**Wave 3 (L14 to L16, 2026-12-21).** Their coverage can end in a STOP, which is permanent, so a
+pass on broken inputs is refused instead of judged. `lx` below is `l14`, `l15` or `l16`.
+
+| You see | Meaning | Do |
+|---|---|---|
+| "Lab Lx: stopped" | The frozen coverage triggered the study's own STOP rule. The read never runs; the group counts as p = 1 | Nothing. It cannot be undone |
+| "Lab Lx: held", "its STOP rule triggered on it ... not final" | The STOP was counted on a universe short of 500 names, which may have caused it | Read `lab_studies/<study>_coverage.json`. To accept it, which makes the STOP final: `python scripts/lab_scheduler.py --release-short lx`. Otherwise leave it held and have the shortfall looked into; there is no command that redoes a frozen coverage |
+| "Lab Lx: held" without a STOP | As for every group: short coverage | `python scripts/lab_scheduler.py --release-short lx` lets the read run |
+| "Lab Lx: error", "coverage refused ... fetches failed (NAMES)" | Some downloads failed. The end is pinned, so the next pass asks only for those | Wait a few nights. If the same names keep failing (`lab_studies/.coverage_pending_<study>` counts the passes) and you accept them as having no rows: `python scripts/lab_scheduler.py --release-failed l15 --symbols AAA,BBB --reason "delisted, FMP errors"` (L15 and L16 only). It refuses a name that did not fail, and works only before the coverage freezes |
+| "coverage refused ... below the N% sanity floor", "not one name has ...", "sector map ..." | The input arrived but is mostly unusable: a renamed field, an empty download, a bad `forecasting/data/ticker_sectors.csv` | Have the input or the parser fixed. Each pass downloads L15's or L16's rows again (about 25 MB); to pause that, unload the timer (§5.1), since `--hold` stops only the read |
+| "freeze refused: a wave-3 pre-freeze check failed (...)", "retried next pass" | The read did not match its frozen coverage, or something in it was not measured. Nothing was frozen | Nothing yet; it is tried once more |
+| "freeze refused ... not re-run until one changes" (waves 2 and 3) | The same refusal twice, on the same code and inputs | Fix the cause; a new commit or changed input runs it again by itself. After a fix it cannot see (bars, disk): `python scripts/lab_scheduler.py --release-refused lx` |
+
+Each distinct set of coverage reasons is pushed once; repeats are in the last-pass record only.
+To stop a read for any other reason: `python scripts/lab_scheduler.py --hold lx --reason "..."`,
+then `--unhold lx`.
 
 **See what would run:** `python scripts/lab_scheduler.py --dry-run` (runs, writes and pushes
 nothing). **Turn it off:** unload the timer (§5.1). **Run now:**

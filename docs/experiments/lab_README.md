@@ -181,9 +181,9 @@ README.md ledger.
 | L11 | Lowest net share issuance per sector (EDGAR share counts) vs the equal-weight universe | backtest only | registered 2026-12-08; wave 2; coverage pass 2026-12-21 (STOP not triggered); books and scheduler entry built 2026-12-21 (read not yet frozen); no paper arm unless a later amendment after a pass says so | [l11_net_issuance.md](l11_net_issuance.md) |
 | L12 | Residual (market-adjusted) 12-1 momentum vs raw 12-1 momentum | backtest only | registered 2026-12-08; wave 2; operator OK to build 2026-12-21 (books, runner, scheduler entry; choices in its dated note; the read is frozen by the nightly scheduler); no paper arm unless a later amendment after a pass says so | [l12_residual_momentum.md](l12_residual_momentum.md) |
 | L13 | Top announcement-return events vs all recent reporters, an L7 replication that needs no analyst estimates | backtest only | registered 2026-12-08; wave 2; coverage pass 2026-12-21 (start 2005-01-01); books and scheduler entry built 2026-12-21, read frozen by the nightly scheduler; no paper arm unless a later amendment after a pass says so | [l13_announcement_return.md](l13_announcement_return.md) |
-| L14 | Last week's biggest losers chosen by sector-adjusted return vs by raw return | backtest only | registered 2026-12-21; wave 3; not built; no paper arm unless a later amendment after a pass says so | [l14_residual_reversal.md](l14_residual_reversal.md) |
-| L15 | Leaving a stock out 35 to 50 trading days after its last report vs always holding it | backtest only | registered 2026-12-21; wave 3; not built; no paper arm unless a later amendment after a pass says so | [l15_earnings_cycle.md](l15_earnings_cycle.md) |
-| L16 | Dividend payers expected to go ex-dividend next month vs all payers | backtest only | registered 2026-12-21; wave 3; not built; no paper arm unless a later amendment after a pass says so | [l16_dividend_month.md](l16_dividend_month.md) |
+| L14 | Last week's biggest losers chosen by sector-adjusted return vs by raw return | backtest only | registered 2026-12-21; wave 3; runner and scheduler entry built 2026-12-21, no real data read yet (the nightly scheduler freezes the coverage pass, then the read unless it stops); no paper arm unless a later amendment after a pass says so | [l14_residual_reversal.md](l14_residual_reversal.md) |
+| L15 | Leaving a stock out 35 to 50 trading days after its last report vs always holding it | backtest only | registered 2026-12-21; wave 3; runner and scheduler entry built 2026-12-21, no real data read yet (the nightly scheduler freezes the coverage pass, then the read unless it stops); no paper arm unless a later amendment after a pass says so | [l15_earnings_cycle.md](l15_earnings_cycle.md) |
+| L16 | Dividend payers expected to go ex-dividend next month vs all payers | backtest only | registered 2026-12-21; wave 3; runner and scheduler entry built 2026-12-21, no real data read yet (the nightly scheduler freezes the coverage pass, then the read unless it stops); no paper arm unless a later amendment after a pass says so | [l16_dividend_month.md](l16_dividend_month.md) |
 
 F3 (does the forecast-alignment signal earn its weight) is not a lab study:
 it is answered by the forecast scoring work in PR #1376 (forecast scoring
@@ -1313,3 +1313,31 @@ on one bar series, with a re-score tool) once that lands.
   the `end` to keep would come from that folder while the files deleted would be in the shared cache folder. (2)
   L11's `window_matches_registered` is replaced by `window_matches_coverage_pass`
   ([l11_net_issuance.md](l11_net_issuance.md), note of the same date).
+- 2026-12-21, wave 3 built (nothing above is edited; no rule, arm, date, guard or frozen read of any group changes).
+  `scripts/lab_backtest.py --study l14|l15|l16` and their scheduler entries exist. **No real data has been read by them**;
+  each file's note of the same day lists the choices its text left open. Rules of the shared code:
+  1. **The STOP rule is permanent.** The coverage pass is frozen once, so when a wave-3 group's frozen coverage says STOP
+     its read never runs, then or later; a manual `--freeze` is refused too. The scheduler records and pushes this once.
+     In wave 3's Holm family the group counts as p = 1 and m stays 3, and the "Holm family final" line names it. The
+     read also re-applies its STOP rule before any book is built.
+  2. **So a coverage pass is refused, and retried the next night, on broken inputs**: a failed vendor fetch, no vendor row
+     for any name, an empty sector map, or bars that start late. A group that keeps failing stays unread.
+  3. **Bars** are the from2004 set L7 and L13 already use, for all three: the registered windows can start on 2005-01-01
+     with no warm-up inside them. No new bar download.
+  4. **A failure in one group does not touch another.** Waves 1 and 2 behave as before.
+- 2026-12-21, wave 3 freeze integrity (after two code reviews; nothing above is edited; no rule, arm, window, STOP limit,
+  guard or frozen read changes). **No real data has been read** by L14 to L16. A frozen coverage or read is never redone, so:
+  1. **Sanity floors.** A wave-3 coverage pass or read is refused when too few of a month's universe members have usable
+     input, averaged over the monthly signals: a sector label for L14 (floor 60%), a usable report at any time for L15
+     (50%), a regular ex-date at any time for L16 (25%). Member-months, not names ever in. Refused is not a STOP.
+  2. **A STOP on a coverage with short rebalances is held**, not final, until `--release-short`. This narrows point 1 of the
+     note above: only a STOP on a full universe is permanent at once.
+  3. **A read needs its frozen coverage**: readable, not stopped, with the same window start and data end.
+  4. **A name whose download keeps failing** can be released by the operator for L15 and L16 (`--release-failed`), by name
+     and with a reason; it then counts as having no rows and is listed in the coverage and the read.
+  5. **A repeated refusal is not re-run every night** (waves 2 and 3, `--release-refused`). It changes when a read is tried,
+     never what it computes. Commands: `docs/RUNBOOK.md` section 3.25.
+- 2026-12-21, wave 3 caches (housekeeping; nothing above is edited; no rule, arm, date, metric, guard or read changes).
+  The cache pruning of the "batch review 32" note above now also covers L15's and L16's dated caches, with the same
+  retention and the same protection of the coverage `end`. It also keeps the file of an end a refused coverage pass
+  pinned, so its retry still fetches only what failed. L15 reads L13's cache but never prunes it.

@@ -358,18 +358,20 @@ def sneqr_quality_frame(facts: Mapping[str, Any], since: str = SNEQR_BACKTEST_ST
 
 def load_ticker_sectors() -> Dict[str, str]:
     """Read ``forecasting/data/ticker_sectors.csv`` (symbol -> yfinance-style
-    sector). Verbatim logic mirroring
-    ``scripts/refresh_validations.py::_load_ticker_sectors`` -- see that
+    sector). The same file as
+    ``scripts/refresh_validations.py::_load_ticker_sectors`` reads -- see that
     function's own docstring for the "current sector snapshot applied across
     full history" accepted-approximation caveat (also documented at length in
     ``signals/sector_quality_rank.py``'s module docstring). A ticker absent
-    from the CSV simply has no sector entry (never fabricated).
+    from the CSV, or whose sector cell is blank, simply has no sector entry
+    (never fabricated; a blank cell used to become the label ``"nan"``).
     """
     from pathlib import Path
 
     path = Path(__file__).resolve().parent.parent / "forecasting" / "data" / "ticker_sectors.csv"
     try:
-        df = pd.read_csv(path)
+        df = pd.read_csv(path).dropna(subset=["symbol", "sector"])
+        df = df[df["sector"].astype(str).str.strip() != ""]
         return dict(zip(df["symbol"].astype(str), df["sector"].astype(str)))
     except Exception as exc:  # noqa: BLE001 -- dead-letter: missing/malformed file
         logger.warning("load_ticker_sectors: failed to read %s: %s", path, exc)

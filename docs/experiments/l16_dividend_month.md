@@ -152,3 +152,44 @@ that largely overlaps ours; a null is recorded as a confirmation, not a discover
 ## Dated notes
 
 - 2026-12-21: registered, backtest only, in wave 3 (L14 to L16).
+- 2026-12-21, later (build note; nothing above is edited). Written with the code and before any backtest data was
+  read for this group: **no real bar, dividend row, count, return or rank has been read by this code; every test uses
+  synthetic data.** The registered rule is unchanged. Code: `validation/lab_dividend_month.py`, `scripts/lab_backtest.py::run_l16`
+  (`--study l16`), and its entry in `scripts/lab_scheduler.py`. Choices the text leaves open:
+  1. **Data start 2004-01-01** (L7's and L13's existing from2004 bars, nothing new downloaded), so the 60-session
+     universe rule is met before the earliest possible window start of 2005-01-01. The 24 months of ex-dates come from
+     the dividend rows, not the bars.
+  2. **A row is regular when either `dividend` or `adjDividend` is a positive finite number** and its frequency is not
+     "Special". Either is enough because a split-adjusted amount can round to 0 for an old, small payment, and only the
+     date is used. The row's `date` is the ex-date; several rows on one date count once.
+  3. **Months are calendar months.** The payer type is the median gap between the distinct months with a regular ex-date
+     in the 24 months ending with the signal month; fewer than two such months is "unknown" and is predicted like a
+     quarterly payer. Monthly payers are in neither arm.
+  4. **Only ex-dates on or before the signal day are used.** A declared future ex-date is never used, and rows dated after
+     the last bar are dropped. FMP's history is today's: a row added or corrected later cannot be told apart.
+  5. **A thin month** (fewer than 10 predicted names): `predicted` holds the whole pool, as registered.
+  6. **The window** uses each year's median pool and median predicted count, the last, partial year included. It depends on
+     counts from every later year, as registered, and on no price or return. Every book takes its fills from it on.
+  7. **"Followed by an ex-date" reads the next month on purpose.** It is a diagnostic, never an input to a book, and
+     leaves out predictions whose next month is not complete.
+  8. **The rows** are fetched with one FMP `/dividends` call a name in one admitted job, into this group's own dated
+     cache. An empty list is a real answer; a failed call is not, and is never cached.
+  9. **A coverage pass is not judged on a partial fetch.** With any failed fetch, or no row for any name, the pass is
+     refused and retried the next night, because a frozen STOP is permanent.
+  10. **Every listed exploratory item is isolated**: one that fails is reported "unavailable" with its error and changes
+      nothing else. The read also carries the wave-2 reads' lottery-null diagnostics. None of these decides anything.
+- 2026-12-21, freeze integrity (after two code reviews; appended, nothing above is edited, and no rule, arm, window, STOP
+  limit or metric changes). **No real data has been read.** Every point below only makes the platform refuse and ask:
+  1. **A sanity floor on the input.** A coverage pass or read is refused when, on average over the monthly universe
+     signals, fewer than **25% of that month's members** have at least one regular ex-date at any time. It is a check that the
+     dividend rows were read properly, not a STOP rule: a STOP is never judged below it. It reads no date
+     for any schedule.
+  2. **A STOP counted on a short universe is not final.** The coverage is kept, the group is held, and it counts as p = 1
+     only once the operator accepts that coverage (`--release-short l16`).
+  3. **The read is held to its frozen coverage.** It is refused without a readable coverage whose STOP verdict is exactly
+     false, or when its window start or data end differs from the coverage's.
+  4. **A name whose download keeps failing** keeps the pass refused, on one pinned end so that only the failures are
+     fetched again. Only the operator can release it (`--release-failed l16 --symbols ...`, with a reason). It then counts as
+     having no rows, and the coverage and the read both list it.
+  5. **A read refused twice in a row for the same reasons** on the same code and inputs is not re-run until one of them
+     changes or the operator releases it (`--release-refused l16`).

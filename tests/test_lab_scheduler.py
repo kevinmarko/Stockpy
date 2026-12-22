@@ -143,14 +143,16 @@ def test_a_pass_freezes_coverage_then_the_read_then_the_window_and_guards(sched)
     # The guard log: each group's "frozen" line is written when its read
     # freezes (it fixes the read date), then one line once L9's window exists.
     lines = [json.loads(x) for x in (out / ls.LOG_FILE).read_text().splitlines()]
-    # L12, L11 and L13 (wave 2) come last in the pass order; like L4 they have no L9 window, but each
-    # read still gets both lines, with its own m = 3 report beside the m = 8 one.
-    groups = ("l1", "l3", "l5", "l6", "l7", "l8", "l4", "l12", "l11", "l13")
+    # L12, L11 and L13 (wave 2), then L14 to L16 (wave 3) come last in the pass order; like L4 they have
+    # no L9 window, but each read still gets both lines, with its own m = 3 report beside the m = 8 one.
+    groups = ("l1", "l3", "l5", "l6", "l7", "l8", "l4", "l12", "l11", "l13", "l14", "l15", "l16")
     expect = [t for st in groups for t in (f"{ls.file_name(st)} frozen", f"{ls.file_name(st)} lottery window")]
-    # Freeze safety (2026-12-21): once all three wave-2 reads are frozen, one family-final line.
-    assert [x["trigger"] for x in lines] == expect + ["wave2 Holm family final"]
-    assert lines[-1]["wave2_guards"]["holm_final"] is True and lines[-1]["wave2_guards"]["n_read"] == 3
-    last = lines[-2]
+    # Freeze safety (2026-12-21): once all three reads of wave 2 (then wave 3) are frozen, one family-final line.
+    finals = ["wave2 Holm family final", "wave3 Holm family final"]
+    assert [x["trigger"] for x in lines] == expect + finals
+    for line, key in zip(lines[-2:], ("wave2_guards", "wave3_guards")):
+        assert line[key]["holm_final"] is True and line[key]["n_read"] == 3
+    last = [x for x in lines if x["trigger"] == "l13_announcement_return lottery window"][0]
     assert last["wave2_guards"]["wave"] == "wave2" and last["wave2_guards"]["m"] == 3
     assert "l13_announcement_return" in last["wave2_guards"]["groups"]
     assert last["guards"]["wave"] == "wave1" and lines[-1]["guards"]["wave"] == "wave1"
@@ -171,8 +173,8 @@ def test_a_pass_freezes_coverage_then_the_read_then_the_window_and_guards(sched)
     assert not (out / "l9_random_lottery_backtest.json").exists()
     later = sched["make"](now_utc=NOW + timedelta(days=7)).run_pass()
     lines = [json.loads(x) for x in (out / ls.LOG_FILE).read_text().splitlines()]
-    assert [x["trigger"] for x in lines] == expect + ["wave2 Holm family final", "l2_ml_ranker frozen",
-                                                      "l2_ml_ranker lottery window", "l9_random_lottery frozen"]
+    assert [x["trigger"] for x in lines] == expect + finals + ["l2_ml_ranker frozen", "l2_ml_ranker lottery window",
+                                                               "l9_random_lottery frozen"]
     assert (out / "l9_random_lottery_backtest.json").exists()
     assert "lottery_frozen" in _kinds(later, "l9")
     titles = [t for t, _, _ in sched["pushes"]]
@@ -668,10 +670,11 @@ def test_l4_dry_run_writes_no_note(sched):
 def test_a_missing_l9_coverage_holds_every_group_read(sched):
     sched["runner"].fail = {"l9"}
     ev = sched["make"]().run_pass()
-    # Wave 2 (L11, L12, L13) carries its own 200-draw guard, so only wave 1's reads wait for L9.
+    # Waves 2 and 3 (L11 to L16) carry their own 200-draw guard, so only wave 1's reads wait for L9.
     frozen = sorted(p.name for p in (sched["out"] / "lab_studies").glob("*_backtest.json"))
     assert frozen == ["l11_net_issuance_backtest.json", "l12_residual_momentum_backtest.json",
-                      "l13_announcement_return_backtest.json"]
+                      "l13_announcement_return_backtest.json", "l14_residual_reversal_backtest.json",
+                      "l15_earnings_cycle_backtest.json", "l16_dividend_month_backtest.json"]
     l11 = [c for c in sched["runner"].calls if _flag(c, "--study") == "l11" and "--freeze" in c]
     assert l11 and "--guard-window-start" not in l11[0]
     assert any(e.study == "l5" and e.kind == "waiting" and "L9" in e.detail for e in ev)
@@ -884,7 +887,7 @@ def test_br024_an_unreadable_coverage_record_deletes_nothing_of_that_group(sched
     s = _quiet(sched)
     s.studies_dir.mkdir(parents=True, exist_ok=True)
     s.coverage_path("l11").write_text(record)
-    s.prune_wave2_caches()
+    s.prune_group_caches()
     assert all((cache / f"l11_facts_{d}.pkl").exists() for d in _KEPT_DATES + _STALE_DATES)
     assert not (cache / "l13_events_2026-09-01.pkl").exists()     # the other group is still pruned
 
@@ -892,7 +895,7 @@ def test_br024_an_unreadable_coverage_record_deletes_nothing_of_that_group(sched
 def test_br024_the_newest_three_survive_when_all_are_older_than_the_age_window(sched, tmp_path):
     cache = tmp_path / "cache"
     _touch(cache, *[f"{n}_{d}.pkl" for n in _WAVE2_CACHES for d in _OLD_DATES])
-    _quiet(sched).prune_wave2_caches()
+    _quiet(sched).prune_group_caches()
     for name in _WAVE2_CACHES:
         left = sorted(p.name for p in cache.glob(f"{name}_*.pkl"))
         assert left == [f"{name}_{d}.pkl" for d in _OLD_DATES[-3:]], name
@@ -903,7 +906,7 @@ def test_br024_no_calendar_deletes_nothing_and_does_not_raise(sched, tmp_path, m
     names = [f"{n}_{d}.pkl" for n in _WAVE2_CACHES for d in _OLD_DATES]
     _touch(cache, *names)
     monkeypatch.setattr("shared.market_hours.is_nyse_trading_day", lambda d: None)
-    _quiet(sched).prune_wave2_caches()
+    _quiet(sched).prune_group_caches()
     assert all((cache / n).exists() for n in names)
 
 
@@ -957,8 +960,41 @@ def test_br024_a_wave2_group_that_gains_a_dated_cache_is_covered(sched, tmp_path
     cache = tmp_path / "cache"
     stems = ("l12_new", "l12_more", "l2_facts", "l8_mcaps")
     _touch(cache, *[f"{n}_{d}.pkl" for n in stems for d in _KEPT_DATES + _STALE_DATES])
-    _quiet(sched).prune_wave2_caches()
+    _quiet(sched).prune_group_caches()
     for stem in ("l12_new", "l12_more"):
         assert not (cache / f"{stem}_2026-09-01.pkl").exists(), stem
     for stem in ("l2_facts", "l8_mcaps"):
         assert (cache / f"{stem}_2026-09-01.pkl").exists(), stem
+
+
+def test_wave3_caches_are_pruned_and_a_whole_pass_reaches_it(sched, tmp_path):
+    cache = tmp_path / "cache"
+    stems = ("l15_events", "l16_dividends")
+    _touch(cache, *[f"{n}_{d}.pkl" for n in stems for d in _KEPT_DATES + _STALE_DATES])
+    _quiet(sched).run_pass()
+    for stem in stems:
+        left = sorted(p.name for p in cache.glob(f"{stem}_*.pkl"))
+        assert left == [f"{stem}_{d}.pkl" for d in _KEPT_DATES], stem
+
+
+def test_l15_never_prunes_the_l13_cache_it_only_reads(sched, tmp_path):
+    """L15 lists L13's cache as a peer. L13's record is unreadable here, so its files must all stay."""
+    cache = tmp_path / "cache"
+    _touch(cache, *[f"{n}_{d}.pkl" for n in ("l13_events", "l15_events") for d in _KEPT_DATES + _STALE_DATES])
+    s = _quiet(sched)
+    s.studies_dir.mkdir(parents=True, exist_ok=True)
+    s.coverage_path("l13").write_text("{not json")
+    s.prune_group_caches()
+    assert all((cache / f"l13_events_{d}.pkl").exists() for d in _KEPT_DATES + _STALE_DATES)
+    assert not (cache / "l15_events_2026-09-01.pkl").exists()
+
+
+def test_the_cache_of_a_refused_coverages_pinned_end_is_kept(sched, tmp_path):
+    cache = tmp_path / "cache"
+    _touch(cache, *[f"l16_dividends_{d}.pkl" for d in _KEPT_DATES + _STALE_DATES])
+    s = _quiet(sched)
+    s.studies_dir.mkdir(parents=True, exist_ok=True)
+    s.coverage_pending_path("l16").write_text(json.dumps({"end": "2026-09-02"}))
+    s.prune_group_caches()
+    assert (cache / "l16_dividends_2026-09-02.pkl").exists()
+    assert not (cache / "l16_dividends_2026-09-01.pkl").exists()

@@ -358,7 +358,7 @@ def test_wave1_text_is_unchanged_and_the_default_family_is_wave1(tmp_path):
     assert "provisional" not in "\n".join(lab_guards.guard_lines(g))
     assert "provisional" not in ls.guard_summary(g["groups"]["l1_momentum"])
     with pytest.raises(ValueError):
-        lab_guards.guard_report(tmp_path, family="wave3")
+        lab_guards.guard_report(tmp_path, family="wave9")
     with pytest.raises(ValueError):
         lab_guards.guard_report(tmp_path, current=("l1_momentum", {}), family="wave2")
 
@@ -379,11 +379,11 @@ def test_the_scheduler_writes_one_family_final_line_and_push(tmp_path):
                      notifier=lambda t, m, p: pushes.append((t, m)))
     _freeze_p(out, "l11_net_issuance", 0.3)
     _freeze_p(out, "l12_residual_momentum", 0.3)
-    s.maybe_wave2_final()
+    s.maybe_family_final("wave2")
     assert not (out / "lab_studies" / ls.LOG_FILE).exists() and pushes == []
     _freeze_p(out, "l13_announcement_return", 0.3)
-    s.maybe_wave2_final()
-    s.maybe_wave2_final()
+    s.maybe_family_final("wave2")
+    s.maybe_family_final("wave2")
     lines = [json.loads(x) for x in (out / "lab_studies" / ls.LOG_FILE).read_text().splitlines()]
     assert [x["trigger"] for x in lines] == ["wave2 Holm family final"]
     assert lines[0]["wave2_guards"]["holm_final"] is True and lines[0]["guards"]["wave"] == "wave1"
