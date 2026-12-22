@@ -451,3 +451,8 @@ result that is neither. Run 12 more months, no change, read again.
     - every rule, arm, gate and date.
   - Test: `tests/test_lab_ml_ranker.py::test_market_value_stays_on_l8s_path_in_the_2026_12_20_edge_cases` pins L2
     to L8 in the amendment, split-between-cover-and-filing and repeat cases. It fails on the pre-change code.
+- 2026-12-22 (status; nothing above is edited; no rule, arm, date, metric or gate changes; no L2 return was computed).
+  The nightly 02:30 ET pass refused L2's read by its registered 80% coverage floor: 2017 book-to-market 77.3% and
+  quality 78.6%; 2018 book-to-market 79.3%. The coverage frozen on 2026-12-12 shows the same figures. Every year from
+  2019 meets the floor. Unless this changes, the read is refused, and the pass exits 1, every night. Whether the
+  judged period changes is the operator's decision; none has been made.

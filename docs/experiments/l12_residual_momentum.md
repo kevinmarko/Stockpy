@@ -217,3 +217,11 @@ from any lab result.
   "measured" only if all 200 draws and residual's alpha are finite (else "unavailable", never a fail). A failure building
   the books makes the run error and nothing freezes. L12's primary metric (raw d_t, residual − raw), its gate and its
   decision rule are unchanged.
+- 2026-12-22 (the nightly 02:30 ET pass froze this group's backtest read; nothing above is edited; no rule, arm,
+  metric, guard or gate changes). The scheduler's draft note:
+  L12: "2026-12-22 (backtest read, frozen by scripts/lab_scheduler.py): `python -m scripts.lab_backtest --study l12 --freeze`, data 2005-01-01 to 2026-12-21, comparison from 2007-08-02. d_t mean -1.14%/yr, one-sided p 0.7753, n 4878; gate: raw pass, residual pass. Guards: Holm fail [provisional (1 of 3 frozen)], lottery fail (exploratory input, not an adoption)."
+  Frozen file `OUTPUT_DIR/lab_studies/l12_residual_momentum_backtest.json`, SHA-256 `f59c4084d0824755db8a704d2d8a87f128fd8e1b2e5ac0df0b81633a6ba93208`.
+  1. **Holm, final: fail** (rank 3 of 3, needs 0.05). **Lottery guard: fail**: residual's alpha against equal weight is
+     0.96%/yr against a 90th percentile of 2.59%/yr (68th percentile).
+  2. **Decision: inconclusive, as registered.** Residual momentum did not beat raw momentum (90% interval of d_t -3.64%
+     to 1.52%/yr). No paper arm, nothing adopted, no re-run.

@@ -293,3 +293,13 @@ computed or read.
   the comparison start). (3) `lottery_null_diagnostics`: top_ear's alpha rank among the draws with a 63-session
   hold and top 100 only, and the guard's rule on gross alphas. Each exploratory computation is isolated: if one fails, the block says "unavailable" with the error and the registered read is unaffected. The registered primary (raw d_t), arms, gate and
   guards are unchanged.
+- 2026-12-22 (the nightly 02:30 ET pass froze this group's backtest read; nothing above is edited; no rule, arm,
+  metric, guard or gate changes). The scheduler's draft note:
+  L13: "2026-12-22 (backtest read, frozen by scripts/lab_scheduler.py): `python -m scripts.lab_backtest --study l13 --freeze`, data 2004-01-01 to 2026-12-21, comparison from 2005-01-03. d_t mean 2.11%/yr, one-sided p 0.0137, n 5527; gate: all_reporters_ear pass, top_ear pass. Guards: Holm pass, lottery fail (exploratory input, not an adoption)."
+  Frozen file `OUTPUT_DIR/lab_studies/l13_announcement_return_backtest.json`, SHA-256 `f82db9327b0a7cf3d56b9f48c0ff0654443350eedac0f4830b1807c00775c20d`.
+  1. **Holm, final: pass** (rank 1 of 3, needs 0.0167). **Lottery guard: fail**: top_ear's alpha against equal weight is
+     0.76%/yr against a 90th percentile of 3.04%/yr (62nd percentile).
+  2. **Decision: inconclusive, as registered** (a pass needs both guards). No paper arm, nothing adopted, no re-run.
+  3. Exploratory, decides nothing: 90% interval of d_t 0.56% to 3.68%/yr. The control itself trails equal weight by
+     0.45%/yr, which is why top_ear can beat it and still not stand out against equal weight. top_ear's beta to the
+     control is 1.05 and its alpha against it 1.43%/yr (p 0.072).
