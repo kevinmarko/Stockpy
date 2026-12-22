@@ -738,6 +738,11 @@ ALLOWED_KEYS: tuple[str, ...] = (
     # neither is PAPER_SLEEVES_LEDGER_SWITCH_DATE (EXCLUDED_FROM_GUI + BOOTSTRAP_KEYS).
     "PAPER_SLEEVES_LEDGER_ENABLED",
     "PAPER_SLEEVES_STARTING_CASH",
+    # Agent paper test (execution/paper_agent_ledger.py) — paper only.
+    # PAPER_AGENT_DATABASE_URL is NOT here: a DSN, in SECRET_KEYS below.
+    "AGENT_PAPER_ENABLED",
+    "PAPER_AGENT_ARM_CASH",
+    "PAPER_AGENT_MAX_ORDER_RATE_PER_MIN",
     # Fields flagged by scripts/auditor/stockpy_codebase_auditor.py's
     # undeclared_env_var check (2026-08) — non-secret tunables.
     "WATCHLIST",                # comma-separated ticker list; see main._load_watchlist()
@@ -863,6 +868,8 @@ SECRET_KEYS: tuple[str, ...] = (
     # The paper-sleeves ledger's own database (execution/paper_sleeves_ledger.py).
     # Same treatment as DATABASE_URL.
     "PAPER_SLEEVES_DATABASE_URL",
+    # The agent paper test's own database (execution/paper_agent_ledger.py).
+    "PAPER_AGENT_DATABASE_URL",
     "ALERT_WEBHOOK_URL",
     # Bearer token for the read-only State API (api/state_api.py). Treated like a
     # webhook/token secret — masked, never GUI-writable (CONSTRAINT #3).

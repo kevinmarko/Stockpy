@@ -2359,6 +2359,74 @@ Run these three only on a checkout that has the 2026-11-30 sweep fixes
 | Trade `exited`, `pending_reason=dividends_unavailable`, `expected_dividend_not_listed` or `dividend_amount_missing` | The exit is saved and final, and the arm is free. Only its P&L waits, until FMP answers and lists the dividend with an amount. Checked every cycle. |
 | `status=partial` snapshots | Some expiries that no arm needs did not come back. |
 
+### 3.40 The agent paper test (study A1, from 2027-01-04)
+
+Paper only. Each session the daemon writes a candidate list, a timer asks Claude (web search only) for
+picks, and the next daemon cycle fills two paper arms on their own ledger. Study and limits:
+`docs/experiments/a1_agent_picks.md`. Nothing trades before 2027-01-04.
+
+**It needs** the daemon cycling during regular hours: one cycle to write the list, one after the answer
+(before 15:45 ET, or 12:45 on a half day), and one from 15:45 ET on for the day's mark. With
+`ORCHESTRATOR_INTERVAL_SECONDS=0` that means triggering those cycles by hand.
+
+**Install, check, remove the timer** (weekdays every 15 minutes, 09:45 to 15:00; the Mac must be on US
+Eastern time):
+
+```bash
+./scripts/install_agent_paper_timer.command              # install (re-run after the plist changes)
+./scripts/install_agent_paper_timer.command --check      # status, changes nothing
+./scripts/install_agent_paper_timer.command --uninstall
+```
+
+Install and `--check` read `claude --help` and list any flag the launcher passes that this `claude`
+does not know. Install refuses then (update Claude Code); if the help can't be read they say "could not
+check" and an unknown option would show as `cli_nonzero` in `attempt_1.json`.
+
+Unloading or re-installing the timer, or logging out, while an answer is being fetched also stops
+`claude`; that attempt still counts as one of the two.
+
+**First-install checks.** These were not tested on the Mac:
+
+1. `--check` reports that `claude` supports every flag (it cannot show that each flag behaves as
+   expected).
+2. The CLI finds its keychain login when started by launchd with the launcher's short list of
+   environment variables.
+3. `launchctl load` accepts the job: `launchctl list | grep com.investyo.agent-paper`.
+4. On the first session, `decision.json` appears within 15 minutes of `packet.json`.
+
+**Check it:**
+
+```bash
+python -m execution.agent_paper status          # sessions, decisions, rejections, fills, costs, missed days
+python -m execution.agent_paper_launch --check  # would the launcher run now, and if not, why
+tail -50 output/agent_paper.out output/agent_paper.err   # timer log, in the main checkout
+```
+
+`status` never shows an arm's value or P&L, and the API refuses `?ledger=agent`: both are withheld until
+the study's read. Don't open the database or `marks.jsonl` to look.
+
+| Symptom | Cause and fix |
+|---|---|
+| Push "Agent paper test: no decision today" | Both attempts failed, or the last tick (15:00 ET, 12:15 on a half day) passed with no decision: the message says which, with the reason (`packet_missing`, `packet_invalid`, an attempt's code, or `outside_window` when the Mac woke late). Sent once per session; not sent while the kill switch is on. Read `OUTPUT_DIR/agent_paper/<date>/attempt_1.json` (`code`, `raw_output`) if there is one. Neither arm enters that day; exits still run. A Mac that stays asleep or off past midnight sends nothing: see `status` missed days |
+| `cli_nonzero` or `cli_error`, with login or authentication text in `raw_output`, day after day | The Claude login expired. Run `claude` in Terminal on the Mac and log in again. The next session picks it up |
+| `packet_missing` in the timer log | No daemon cycle ran in regular hours yet, or it had synthetic data |
+| `entries blocked: the arms' cash does not add up` or `... could not be read` | The ledger's cash row disagrees with its trades, or the arm cash recorded at seeding is missing. Not caused by changing `PAPER_AGENT_ARM_CASH`: that only applies to a new ledger. No entries and no NAV in either arm until fixed; look for a store error in the daemon log |
+| `entries held for both arms this cycle: no usable price for X` | One arm holds X and it has no live quote, or its splits were not checked today. Neither arm enters; retried every cycle. If it lasts, check X's quote and the corporate-actions line in the daemon log |
+| `packet not written: no row has both a price and a score` | The cycle had no usable data. The next cycle tries again |
+| `No NAV on <date>: ...` in `status` | That session does not count towards the 252. Nothing to fix afterwards; a mark is never rewritten |
+| `stop not checked: ... splits not checked today` | The FMP split check failed for that name; retried each cycle. Nothing sells it until then |
+| `sell X: deferred: splits not checked today`, or `expired: ...` | Same cause: a sale at a possibly post-split price is held back in both arms. It goes out once the check succeeds. An agent's sell expires at the end of its session. Check the corporate-actions line in the daemon log |
+
+**Stop it:**
+
+- *No new entries, exits still run (the usual way):* uninstall the timer.
+- *Everything:* `AGENT_PAPER_ENABLED=False`. This opens no ledger, so **exits and marks stop too** and
+  positions are held as they are.
+- The global kill switch blocks every order in both arms, exits included.
+
+Files are in `OUTPUT_DIR/agent_paper/<date>/`: `packet.json`, `decision.json`, `plan.json`,
+`fills.json`, `attempt_*`. Never edit or delete them during a session: they are what makes a restart safe.
+
 ## 4. Contacts
 
 | Role | Contact | Notes |
@@ -2870,6 +2938,7 @@ Once the marker is recorded, moving or clearing the date does not reopen main en
 
 ```bash
 cp ~/.stockpy_local/paper_sleeves.db ~/.stockpy_local/paper_sleeves_backup_$(date +%Y%m%d_%H%M%S).db
+cp ~/.stockpy_local/paper_agent.db ~/.stockpy_local/paper_agent_backup_$(date +%Y%m%d_%H%M%S).db   # agent test ledger (§3.40)
 python scripts/paper_sleeves_ledger.py --status
 python scripts/paper_sleeves_ledger.py --set-starting-cash 1000000 --reason "why"   # only before it has traded
 ```

@@ -50,6 +50,9 @@ from dataclasses import dataclass, field  # noqa: E402
 from typing import Any, Callable, List, Optional, Tuple  # noqa: E402
 
 LABELS: Tuple[str, ...] = ("com.investyo.rh-agentic-cycle", "com.investyo.rh-agentic-review")
+#: Other timers that only reuse ``render`` (their own installer loads them; the
+#: agent paper test touches no Robinhood setting).
+RENDER_ONLY_LABELS: Tuple[str, ...] = ("com.investyo.agent-paper",)
 
 #: The path every plist template in scripts/ ships with (install_schedule.command
 #: rewrites the same string).
@@ -413,7 +416,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("find-claude")
     rp = sub.add_parser("render")
-    rp.add_argument("--label", required=True, choices=LABELS)
+    rp.add_argument("--label", required=True, choices=LABELS + RENDER_ONLY_LABELS)
     rp.add_argument("--out", required=True)
     rp.add_argument("--claude", default=None, help="path to the claude executable")
     sub.add_parser("check")

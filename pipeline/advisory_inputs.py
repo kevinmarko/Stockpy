@@ -218,7 +218,8 @@ class UniverseBuild:
     #: so a leg main_pipeline already closed still gets a dashboard row to exit on.
     rule_study_legs: FrozenSet[str] = frozenset()
     #: The subset of ``rule_study_legs`` that is in the universe ONLY because
-    #: of a shadow leg (no other source added it). These are observe-only:
+    #: of a shadow leg (no other source added it), plus names in it only because
+    #: an agent-test arm holds them (step 8). These are observe-only:
     #: kept out of the tradeable inner pipeline and scored in a separate
     #: compute-only pass against its cross-section (``pipeline/production_steps.py
     #: ::RunPipelineStep``), so they change no tradeable name's score and no
@@ -271,6 +272,25 @@ def _open_pipeline_paper_symbols() -> set:
         return PaperAccountStore(readonly=True).open_position_symbols(_PIPELINE_STRATEGY_ID)
     except Exception as exc:  # noqa: BLE001 -- universe build must never fail on this
         logger.warning("Universe: could not read open pipeline paper positions: %s", exc)
+        return set()
+
+
+def _agent_paper_held_symbols() -> set:
+    """Symbols an arm of the agent paper test holds on its own ledger
+    (``execution/paper_agent_ledger.py``). Database only. Fails soft to an empty
+    set (CONSTRAINT #6); no ledger yet (or switched off) is an empty set."""
+    try:
+        from execution.paper_agent_ledger import open_agent_store
+
+        store = open_agent_store(readonly=True)
+        if store is None:
+            return set()
+        try:
+            return store.all_open_position_symbols()
+        finally:
+            store.release()
+    except Exception as exc:  # noqa: BLE001 -- universe build must never fail on this
+        logger.warning("Universe: could not read open agent-test paper positions: %s", exc)
         return set()
 
 
@@ -505,6 +525,7 @@ def build_universe_detailed(
          shadow leg of an active rule study (the ones no other source added,
          up to ``RULE_STUDY_MAX_UNIVERSE_SYMBOLS`` per study), unioned after 5 for the
          same reasons.
+      8. Symbols an agent-test arm holds (observe-only).
 
     When ``settings.SYMBOL_RATING_AUTO_DROP_ENABLED`` is on, the held ∪
     watchlist ∪ discovered union is additionally subtracted by whatever
@@ -614,6 +635,17 @@ def build_universe_detailed(
         )
         universe = sorted(set(universe) | rule_study_added)
 
+    # 8. Agent-test paper positions (both arms): a held name no other source
+    # added keeps a row to exit on, observe-only like a rule-study symbol, so
+    # an arm's holding never becomes a main_pipeline or queue candidate.
+    agent_added = _agent_paper_held_symbols() - set(universe)
+    if agent_added:
+        logger.info(
+            "Universe: retaining %d open agent-test paper position(s), observe-only: %s",
+            len(agent_added), ", ".join(sorted(agent_added)),
+        )
+        universe = sorted(set(universe) | agent_added)
+
     logger.info(
         "Universe: %d symbols (%d held, %d watchlist-only, %d discovered, %d recently-closed).",
         len(universe),
@@ -636,7 +668,7 @@ def build_universe_detailed(
         agentic_held=frozenset(agentic_held),
         pipeline_held=frozenset(open_paper),
         rule_study_legs=frozenset(rule_study_legs),
-        rule_study_observe_only=frozenset(rule_study_added),
+        rule_study_observe_only=frozenset(rule_study_added | agent_added),
         stale_discovery_alert=stale_alert,
     )
 

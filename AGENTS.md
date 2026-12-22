@@ -229,10 +229,15 @@ reads a gated execution queue the pipeline writes.
   `execution/lab_sleeves.py`, `lab_eligibility.py`, `lab_safety_stops.py`) → `OptionsShadowStep`
   (study O1: one SPY option-chain snapshot per session and two no-cash option strategies against
   delta-matched SPY in their own `options_snapshots.db`; no orders, never the track record or Kelly:
-  `execution/options_shadow.py`, `docs/experiments/o1_options_shadow.md`) → `DiscoveryWatchlistStep`
+  `execution/options_shadow.py`, `docs/experiments/o1_options_shadow.md`) → `AgentPaperStep`
+  (study A1, from 2027-01-04: `agent/picks`, an AI agent's paper picks, against `agent/twin`, the same
+  candidates by score; own ledger `LOCAL_DATA_ROOT/paper_agent.db`, opened only through
+  `execution/paper_agent_ledger.py`; same isolation as the lab; never show or read an arm's value
+  before the study's read: `execution/agent_paper.py`, `docs/experiments/a1_agent_picks.md`,
+  `docs/RUNBOOK.md` §3.40) → `DiscoveryWatchlistStep`
   (adds each new scan's candidates to `watchlist.txt` and trims only the names it added, effective
   next cycle: `pilots/discovery_watchlist_sync.py`) → `StateSnapshotStep`.
-  Two **separate paper ledgers** sit beside the main account. The paper lab's sleeves trade the lab
+  Two more **separate paper ledgers** sit beside the main account. The paper lab's sleeves trade the lab
   ledger: its own database file (`LOCAL_DATA_ROOT/paper_lab.db`) and cash ($100,000, $5,000 per
   arm), opened only through `execution/paper_lab_ledger.py`; the main store refuses `lab/` ids and
   the lab store accepts nothing else. From `PAPER_SLEEVES_LEDGER_SWITCH_DATE` (2026-12-07, ET

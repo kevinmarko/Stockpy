@@ -90,3 +90,13 @@ def test_default_location_is_settings_output_dir(monkeypatch, tmp_path):
     sod.record_if_new_session(123_456.0, MORNING)
     assert (tmp_path / sod.FILENAME).exists()
     assert sod.get(MORNING) == 123_456.0
+
+
+@pytest.mark.parametrize("ledger,shown", [("agent", False), ("main", True), ("lab", True)])
+def test_the_agent_ledgers_amount_is_never_logged(tmp_path, caplog, ledger, shown):
+    """Study A1 is blinded: an arm's equity must not be readable in the log."""
+    caplog.set_level("INFO")
+    now = datetime(2027, 1, 4, 15, 0, tzinfo=timezone.utc)
+    assert sod.record_if_new_session(24_680.13, now, output_dir=tmp_path, ledger=ledger) == 24_680.13
+    sod.record_if_new_session(-24_680.13, now, output_dir=tmp_path / "x", ledger=ledger)
+    assert "recorded" in caplog.text and ("24680.13" in caplog.text) is shown

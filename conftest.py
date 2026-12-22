@@ -1396,6 +1396,10 @@ def _session_baseline_store_isolation(tmp_path_factory) -> Any:
     import execution.paper_sleeves_ledger as _psl
     _session_sleeves_url = f"sqlite:///{base / 'session_paper_sleeves.db'}"
     mp.setattr(_psl, "resolve_paper_sleeves_database_url", lambda: (_session_sleeves_url, None))
+    # The agent-test ledger (OrchestratorDaemon.start() seeds it too).
+    import execution.paper_agent_ledger as _pal
+    _session_agent_url = f"sqlite:///{base / 'session_paper_agent.db'}"
+    mp.setattr(_pal, "resolve_paper_agent_database_url", lambda: (_session_agent_url, None))
     # The paper-sleeves switch date ships set (2026-12-07). Most of the suite
     # pins sleeve orders on the main account, and a clock past that date would
     # route them to the sleeves ledger (and write the sticky switch marker), so
@@ -1708,6 +1712,18 @@ def _isolate_paper_sleeves_db_in_tests(monkeypatch: pytest.MonkeyPatch, tmp_path
 
     sleeves_url = f"sqlite:///{tmp_path / 'pytest_isolated_paper_sleeves.db'}"
     monkeypatch.setattr(_psl, "resolve_paper_sleeves_database_url", lambda: (sleeves_url, None))
+
+
+@pytest.fixture(autouse=True)
+def _isolate_paper_agent_db_in_tests(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+    """Point the agent-test ledger (execution/paper_agent_ledger.py) at a private
+    per-test temp file, so no test can create or write the operator's real
+    ``LOCAL_DATA_ROOT/paper_agent.db``. Tests of the resolver itself call
+    ``db_config.resolve_paper_agent_database_url`` directly."""
+    import execution.paper_agent_ledger as _pal
+
+    agent_url = f"sqlite:///{tmp_path / 'pytest_isolated_paper_agent.db'}"
+    monkeypatch.setattr(_pal, "resolve_paper_agent_database_url", lambda: (agent_url, None))
 
 
 @pytest.fixture(autouse=True)

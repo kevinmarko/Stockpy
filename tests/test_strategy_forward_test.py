@@ -1059,6 +1059,9 @@ _RISK_SKIP_ALLOWED_FILES = frozenset({
     # lab's backtests are not regime-gated, so the paper arm trades the same
     # rule as its read. Lab ledger only; never main_pipeline or real money.
     "execution/lab_sleeves.py",
+    # Study A1's two arms: the same skip as the lab sleeves, identical for both arms
+    # (docs/experiments/a1_agent_picks.md). Agent ledger only; never real money.
+    "execution/agent_paper.py",
     "execution/module_sleeves.py",
     "execution/rule_arm_sleeves.py",
     # The paper-sleeves routing (PR 2): builds the per-ledger OrderManager for
