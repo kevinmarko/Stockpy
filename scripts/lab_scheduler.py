@@ -40,10 +40,13 @@ come from the FMP bar store (``data/eod_bar_store.py``, PR 2b; the pass runs
 at 02:30 ET, inside the bulk hours its admitted job needs): an incomplete
 manifest fails the run (exit 75 or 1), which is retried next pass. The
 per-family bar snapshots and the end-keyed facts caches live under
-``LOCAL_DATA_ROOT/lab_caches/scheduler``; waves 2 and 3's end-keyed caches are pruned
+``LOCAL_DATA_ROOT/lab_caches/scheduler``; every group's end-keyed caches are pruned
 to the newest few at the end of each pass (the one a coverage record's ``end``
-names is always kept). With ``--output-dir`` and no ``--cache-dir`` none of them
-is pruned: that output dir's records say nothing about the shared cache.
+names is always kept, and an unreadable record deletes nothing of its group). That
+file also gets a ``.keep`` mark beside it (``lab_files.keep_dated_cache``), so a run
+on another ``OUTPUT_DIR`` that shares the cache folder keeps it too. With
+``--output-dir`` and no ``--cache-dir`` none of them is pruned, here or by the
+sleeve stage: that output dir's records say nothing about the shared cache.
 
 Nothing here is adopted, ordered or sized: the reads write files under
 ``OUTPUT_DIR/lab_studies`` only, and the sleeve stage writes files under
@@ -177,6 +180,13 @@ MORE_CACHES["l15"] = (("--events-peer-cache", "l13_events"),)
 STORE_FILES["l15"] = (("--events-store", "l7_events_store.json"),)
 EXTRA_CACHES["l16"] = ("--dividends-cache", "l16_dividends")
 # --- end wave 3
+
+
+def may_prune_caches(output_dir_arg: Optional[Path], cache_dir_arg: Optional[Path]) -> bool:
+    """Whether a CLI run may prune its cache dir, from the raw ``--output-dir`` and ``--cache-dir``: not
+    with ``--output-dir`` alone, whose coverage records say nothing about the shared default cache. An
+    ``OUTPUT_DIR`` set by env or ``.env`` is not seen here; the caches' ``.keep`` marks cover that."""
+    return output_dir_arg is None or cache_dir_arg is not None
 
 
 def carries_own_lottery(study: str) -> bool:
@@ -345,7 +355,7 @@ class Scheduler:
         return Path(self.output_dir) / "lab_studies"
 
     def coverage_path(self, study: str) -> Path:
-        return self.studies_dir / f"{file_name(study)}_coverage.json"
+        return lab_guards.coverage_path(self.output_dir, file_name(study))
 
     def read_path(self, study: str) -> Path:
         return lab_guards.frozen_path(self.output_dir, file_name(study))
@@ -968,24 +978,27 @@ class Scheduler:
             self.emit(Event(LOTTERY, "error", f"L9's read did not freeze (exit {code}); retried next pass"))
 
     def prune_group_caches(self) -> None:
-        """Batch review 32 br024: keep only the newest few of each wave-2 and wave-3 group's dated
-        caches (``lab_files.prune_dated_caches``, L7's retention). ``--freeze`` finds its cache by the
+        """Batch review 32 br024 and its follow-up: keep only the newest few of each group's dated
+        caches, every wave's (``lab_files.prune_dated_caches``). ``--freeze`` finds its cache by the
         coverage record's ``end``, so that file is always kept (pending or already read), and so is the
         file of the end a refused wave-3 coverage pass pinned (:meth:`coverage_end`): its retry fetches
         only what failed. A group prunes only its own caches: L15 also reads L13's, whose needed date
-        only L13's record knows. A record file that exists but gives no readable ``end`` deletes nothing
-        of that group, and an unknown pinned end deletes nothing at all. Does nothing on a dry run or
-        with ``prune_caches`` off. Never fails the pass."""
-        if self.dry_run or not self.prune_caches:
+        only L13's record knows. Before pruning, each of the group's caches gets a keep mark for its
+        record's ``end`` (not the current or the pinned end), which protects it from runs that see other
+        records. A record file that exists but gives no readable ``end``, or a mark that cannot be written,
+        deletes nothing of that group, and an unknown current end deletes nothing at all. With
+        ``prune_caches`` off the marks are still written (marking only protects, and this run may have
+        frozen a coverage into the shared cache) and nothing is deleted. A dry run does neither. Never
+        fails the pass."""
+        if self.dry_run:
             return
-        try:
-            current = pinned_end(self.now_utc).isoformat()
-        except Exception as exc:  # noqa: BLE001 -- the current end is unknown: delete nothing
-            logger.warning("caches not pruned (%s)", exc)
-            return
+        current: Optional[str] = None
+        if self.prune_caches:
+            try:
+                current = pinned_end(self.now_utc).isoformat()
+            except Exception as exc:  # noqa: BLE001 -- the current end is unknown: delete nothing
+                logger.warning("caches not pruned (%s)", exc)
         for study in GROUP_ORDER:
-            if not carries_own_lottery(study):
-                continue
             others = {name for other, (_, name) in EXTRA_CACHES.items() if other != study}
             stems = [name for _, name in MORE_CACHES.get(study, ()) if name not in others]
             if study in EXTRA_CACHES:
@@ -993,10 +1006,13 @@ class Scheduler:
             if not stems:
                 continue
             try:
-                # Only a missing file means no date is needed: a file holding ``null`` parses to None.
-                needed = [self.coverage_end(study).isoformat()]
-                if self.coverage_path(study).exists():
-                    needed.append(date.fromisoformat(self.coverage_record(study)["end"]).isoformat())
+                frozen = lab_files.coverage_record_ends(self.coverage_path(study))
+                for stem in stems:
+                    for end in frozen:
+                        lab_files.keep_dated_cache(self.cache_dir, stem, end)
+                if current is None:
+                    continue
+                needed = [self.coverage_end(study).isoformat(), *frozen]
             except Exception as exc:  # noqa: BLE001 -- the needed date is unknown: delete nothing
                 logger.warning("%s: caches not pruned (%s)", study, exc)
                 continue
@@ -1333,9 +1349,7 @@ def main(argv: Optional[Sequence[str]] = None, *, runner: Optional[Runner] = Non
                           runner=runner or bt.main, notifier=notifier, db=args.db,
                           exclude_file=args.exclude_file, dry_run=args.dry_run,
                           candidates_reader=candidates_reader,
-                          # Another output dir's coverage records do not say what a pending read in the
-                          # real one still needs from the shared default cache, so never prune it then.
-                          prune_caches=args.output_dir is None or args.cache_dir is not None)
+                          prune_caches=may_prune_caches(args.output_dir, args.cache_dir))
         started_at = _now_utc()
         try:
             events = sched.run_pass()

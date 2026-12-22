@@ -821,14 +821,15 @@ def test_a_pass_that_raises_still_records_an_error(sched, tmp_path, monkeypatch)
                                  "path": None}
 
 
-# -- batch review 32 br024: the wave-2 groups' dated caches are pruned --------
+# -- batch review 32 br024 and follow-up: every group's dated caches are pruned --
 
 #: Newest first from END (2026-11-27): the newest 3 and anything within 7 days stay.
 _KEPT_DATES = ("2026-11-20", "2026-11-23", "2026-11-24", "2026-11-25", END)
 _STALE_DATES = ("2026-09-01", "2026-09-02", "2026-11-19")
 _WAVE2_CACHES = ("l11_facts", "l13_events")
-#: Wave 1's dated caches, and more stale files of each than keep=3 would protect.
+#: Wave 1's dated caches.
 _WAVE1_CACHES = ("l2_facts", "l3_facts", "l7_events", "l8_facts", "l8_mcaps")
+#: More stale files of one stem than keep=3 protects.
 _OLD_DATES = ("2026-09-01", "2026-09-02", "2026-09-03", "2026-09-04", "2026-09-05", "2026-09-08")
 
 
@@ -843,53 +844,63 @@ def _quiet(sched, **kw):
     return sched["make"](sleeve_stage=lambda s: [], **kw)
 
 
-def test_br024_a_pass_prunes_the_stale_wave2_caches_and_nothing_else(sched, tmp_path):
+def test_a_pass_prunes_every_groups_stale_dated_caches_and_nothing_else(sched, tmp_path):
     cache = tmp_path / "cache"
-    dated = [f"{n}_{d}.pkl" for n in _WAVE2_CACHES for d in _KEPT_DATES + _STALE_DATES]
-    others = [f"{n}_{d}.pkl" for n in _WAVE1_CACHES for d in _OLD_DATES]
-    others += ["l7_events_store.json", "from2005_bars_snapshot.pkl", "l11_facts_2026-09-01.pkl.tmp",
-               "l13_events_notadate.pkl"]
+    stems = _WAVE1_CACHES + _WAVE2_CACHES
+    dated = [f"{n}_{d}.pkl" for n in stems for d in _KEPT_DATES + _STALE_DATES]
+    others = ["l7_events_store.json", "from2005_bars_snapshot.pkl", "l4_etf_bars_snapshot.pkl",
+              "l11_facts_2026-09-01.pkl.tmp", "l13_events_notadate.pkl", "xl3_facts_2026-09-01.pkl"]
     _touch(cache, *dated, *others)
     _quiet(sched).run_pass()
-    for name in _WAVE2_CACHES:
+    for name in stems:
         left = sorted(p.name for p in cache.glob(f"{name}_2026-*.pkl"))
         assert left == [f"{name}_{d}.pkl" for d in _KEPT_DATES], name
     assert all((cache / n).exists() for n in others)
 
 
-def test_br024_a_pending_reads_cache_is_kept_however_old_and_the_freeze_uses_it(sched, tmp_path):
+#: (study, stem) for every wave 1 group with a dated cache, and one wave 2 group.
+_HELD_GROUP_CACHES = (("l2", "l2_facts"), ("l3", "l3_facts"), ("l7", "l7_events"),
+                      ("l8", "l8_facts"), ("l8", "l8_mcaps"), ("l13", "l13_events"))
+_CACHE_FLAGS = {"l2_facts": "--facts-cache", "l3_facts": "--facts-cache", "l7_events": "--events-cache",
+                "l8_facts": "--facts-cache", "l8_mcaps": "--mcap-cache", "l13_events": "--events-cache"}
+
+
+@pytest.mark.parametrize("study, stem", _HELD_GROUP_CACHES)
+def test_br024_a_pending_reads_cache_is_kept_however_old_and_the_freeze_uses_it(sched, tmp_path, study, stem):
     """--freeze finds its dated cache by the coverage record's ``end``, so a read held for weeks
     still needs that file after newer ones exist."""
     cache = tmp_path / "cache"
-    ls.hold(sched["out"], "l13", NOW, "test")
-    _quiet(sched).run_pass()                                     # coverage frozen at END; l13 held
+    ls.hold(sched["out"], study, NOW, "test")
+    _quiet(sched).run_pass()                                     # coverage frozen at END; held
     later = ("2026-12-21", "2026-12-22", "2026-12-23", "2026-12-24")
-    _touch(cache, f"l13_events_{END}.pkl", "l13_events_2026-09-01.pkl",
-           *[f"l13_events_{d}.pkl" for d in later])
+    _touch(cache, f"{stem}_{END}.pkl", f"{stem}_2026-09-01.pkl", *[f"{stem}_{d}.pkl" for d in later])
     month_on = datetime(2026, 12, 29, 2, 30, tzinfo=timezone.utc)
     _quiet(sched, now_utc=month_on).run_pass()
-    assert (cache / f"l13_events_{END}.pkl").exists()            # pending: never removed
-    assert not (cache / "l13_events_2026-09-01.pkl").exists()    # the rest is still pruned
-    ls.unhold(sched["out"], "l13")
+    assert (cache / f"{stem}_{END}.pkl").exists()                # pending: never removed
+    assert not (cache / f"{stem}_2026-09-01.pkl").exists()       # the rest is still pruned
+    ls.unhold(sched["out"], study)
     _quiet(sched, now_utc=month_on + timedelta(days=1)).run_pass()
-    (freeze,) = [c for c in sched["runner"].calls
-                 if _flag(c, "--study") == "l13" and "--freeze" in c]
-    assert Path(_flag(freeze, "--events-cache")) == cache / f"l13_events_{END}.pkl"
+    (freeze,) = [c for c in sched["runner"].calls if _flag(c, "--study") == study and "--freeze" in c]
+    assert Path(_flag(freeze, _CACHE_FLAGS[stem])) == cache / f"{stem}_{END}.pkl"
     _quiet(sched, now_utc=month_on + timedelta(days=2)).run_pass()
-    assert (cache / f"l13_events_{END}.pkl").exists()            # the frozen read's input stays
+    assert (cache / f"{stem}_{END}.pkl").exists()                # the frozen read's input stays
 
 
 @pytest.mark.parametrize("record", ["{not json", "{}", '{"end": "soon"}', "[]", "null"])
 def test_br024_an_unreadable_coverage_record_deletes_nothing_of_that_group(sched, tmp_path, record):
     cache = tmp_path / "cache"
-    names = [f"{n}_{d}.pkl" for n in _WAVE2_CACHES for d in _KEPT_DATES + _STALE_DATES]
-    _touch(cache, *names)
+    spared = ("l8_facts", "l8_mcaps", "l11_facts")    # a wave 1 group with two caches, a wave 2 group
+    pruned = ("l3_facts", "l13_events")               # groups with no record
+    _touch(cache, *[f"{n}_{d}.pkl" for n in spared + pruned for d in _KEPT_DATES + _STALE_DATES])
     s = _quiet(sched)
     s.studies_dir.mkdir(parents=True, exist_ok=True)
-    s.coverage_path("l11").write_text(record)
+    for study in ("l8", "l11"):
+        s.coverage_path(study).write_text(record)
     s.prune_group_caches()
-    assert all((cache / f"l11_facts_{d}.pkl").exists() for d in _KEPT_DATES + _STALE_DATES)
-    assert not (cache / "l13_events_2026-09-01.pkl").exists()     # the other group is still pruned
+    for stem in spared:
+        assert all((cache / f"{stem}_{d}.pkl").exists() for d in _KEPT_DATES + _STALE_DATES), stem
+    for stem in pruned:
+        assert not (cache / f"{stem}_2026-09-01.pkl").exists(), stem
 
 
 def test_br024_the_newest_three_survive_when_all_are_older_than_the_age_window(sched, tmp_path):
@@ -911,14 +922,14 @@ def test_br024_no_calendar_deletes_nothing_and_does_not_raise(sched, tmp_path, m
 
 
 def _main_with_stale_caches(sched, tmp_path, monkeypatch, *args):
-    """One ``main()`` pass with stale wave-2 files in the shared default cache dir and in ``tmp_path/c``.
-    Returns, per dir, how many of them are left."""
+    """One ``main()`` pass with stale files of a wave 1 and a wave 2 cache in the shared default cache
+    dir and in ``tmp_path/c``. Returns, per dir, how many of them are left."""
     from settings import settings
 
     monkeypatch.setattr(settings, "LOCAL_DATA_ROOT", str(tmp_path / "root"))
     monkeypatch.setattr(ls.Scheduler, "run_sleeve_stage", lambda self: None)
     dirs = {"shared": tmp_path / "root" / "lab_caches" / "scheduler", "own": tmp_path / "c"}
-    names = [f"{n}_{d}.pkl" for n in _WAVE2_CACHES for d in _OLD_DATES]
+    names = [f"{n}_{d}.pkl" for n in ("l11_facts", "l8_mcaps") for d in _OLD_DATES]
     for d in dirs.values():
         _touch(d, *names)
     ls.main(list(args), runner=sched["runner"], notifier=lambda *a: None, now_utc=NOW,
@@ -952,19 +963,16 @@ def test_br024_a_dry_run_deletes_nothing(sched, tmp_path):
     assert all((cache / f"l11_facts_{d}.pkl").exists() for d in _KEPT_DATES + _STALE_DATES)
 
 
-def test_br024_a_wave2_group_that_gains_a_dated_cache_is_covered(sched, tmp_path, monkeypatch):
-    """The pruner reads the scheduler's own cache tables, not a second list of names. Wave 1's dated
-    caches stay out (br024 is about wave 2; L7's are pruned by the sleeve builder)."""
+def test_br024_a_group_that_gains_a_dated_cache_is_covered(sched, tmp_path, monkeypatch):
+    """The pruner reads the scheduler's own cache tables, not a second list of names."""
     monkeypatch.setitem(ls.EXTRA_CACHES, "l12", ("--facts-cache", "l12_new"))
     monkeypatch.setitem(ls.MORE_CACHES, "l12", (("--mcap-cache", "l12_more"),))
     cache = tmp_path / "cache"
-    stems = ("l12_new", "l12_more", "l2_facts", "l8_mcaps")
+    stems = ("l12_new", "l12_more")
     _touch(cache, *[f"{n}_{d}.pkl" for n in stems for d in _KEPT_DATES + _STALE_DATES])
     _quiet(sched).prune_group_caches()
-    for stem in ("l12_new", "l12_more"):
+    for stem in stems:
         assert not (cache / f"{stem}_2026-09-01.pkl").exists(), stem
-    for stem in ("l2_facts", "l8_mcaps"):
-        assert (cache / f"{stem}_2026-09-01.pkl").exists(), stem
 
 
 def test_wave3_caches_are_pruned_and_a_whole_pass_reaches_it(sched, tmp_path):

@@ -1357,3 +1357,19 @@ on one bar series, with a re-score tool) once that lands.
   decision: L2's walk-forward starts in 2019, not 2017, because 2017 and 2018 miss its registered 80% coverage floor. The
   floor and the IC bar (t > 3) stay. No L2 return has been seen. Detail and cost in power:
   [l2_ml_ranker.md](l2_ml_ranker.md), note of the same date.
+- 2026-12-22, wave 1 caches (housekeeping; nothing above is edited; no rule, arm, date, metric, guard or read
+  changes). (1) The scheduler's pruning now also covers wave 1's dated caches (`l2_facts`, `l3_facts`, `l7_events`,
+  `l8_facts`, `l8_mcaps`), with the retention and the protection of the notes above: the file a coverage record's
+  `end` names is kept, pending or already read, and a record that gives no readable `end` deletes nothing of its
+  group. (2) The sleeve builder's own pruning of L7's events cache now keeps that file too. Before this, it kept
+  only the newest few, so a read held or cooling for long enough could have lost the file its coverage pass wrote,
+  and the freeze would then have fetched it again, possibly with different rows. (3) Neither prunes on a run with
+  `--output-dir` and no `--cache-dir`. (4) A checkout can also override `OUTPUT_DIR` without that flag
+  (`.env.example` ships a relative `./output`) while the cache folder is shared, and a run there sees no coverage
+  records. So every run but a dry run (even one that prunes nothing) writes an empty marker,
+  `<stem>_<end>.pkl.keep`, beside every cache that a frozen coverage record names, and no run deletes a marked date,
+  whatever its `OUTPUT_DIR`; a marker that cannot be written deletes nothing of that group. **Limits:** a marker
+  exists only once a pass with this change has run, so until then such a run can still delete a pending read's
+  cache; the end a refused coverage pass pinned (not frozen) is not marked; and a checkout still on older code
+  ignores markers. **Not checked:** whether any wave-1 read was still waiting when this was written; the
+  operator's computer could not be reached. A cache deleted before this change stays deleted.

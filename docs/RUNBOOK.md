@@ -1560,10 +1560,21 @@ The operator chose "Auto-run and push" for the paper lab's one-time backtest rea
    their books): coverage frozen once, then the one `lab_backtest --freeze` read in the same
    pass (`LAB_COVERAGE_COOLING_DAYS`, default 0). Every run uses
    `lab_studies/lab_candidates.txt` (snapshot once) and the last NYSE session before the pass
-   as its end. Caches: `LOCAL_DATA_ROOT/lab_caches/scheduler/` (keyed by that end; waves 2 and
-   3's are pruned to the newest few after each pass, never the one a group's coverage record names or
-   a refused coverage pass pinned; a pass
-   with `--output-dir` and no `--cache-dir` prunes none of them).
+   as its end. Caches: `LOCAL_DATA_ROOT/lab_caches/scheduler/` (keyed by that end; every group's are
+   pruned to the newest few after each pass, never the one a group's coverage record names or a
+   refused coverage pass pinned. An unreadable coverage record deletes nothing of that group (look
+   for `caches not pruned` in the scheduler's log). The sleeve stage prunes L7's events cache by the
+   same rule. A pass, or `lab_sleeve_build --run`, with `--output-dir` and no `--cache-dir` prunes
+   none of them).
+   **Keep markers.** On every run but a dry run (even one that prunes nothing), each pruner writes an
+   empty marker, `<stem>_<end>.pkl.keep`, beside every cache that a frozen coverage record names,
+   before it deletes anything of that group, and no run
+   deletes a marked date, whatever its `OUTPUT_DIR`. This matters because a checkout can override
+   `OUTPUT_DIR` (`.env.example` ships a relative `./output`) while the cache folder is shared, so a
+   run there sees no coverage records. A marker that cannot be written deletes nothing of that group
+   (the same `caches not pruned` log line). **Do not delete `.keep` files.** Limits: a marker exists only
+   once a pass with this change has run against the records; the end a refused coverage pass
+   pinned (not frozen) is not marked; and a checkout still on older code ignores markers.
 3. **After a read freezes:** L9's window for that group (`lab_studies/l9_windows/<study>.json`),
    both guards appended to `lab_studies/lab_guards_log.jsonl`, a push, and a draft dated note
    `lab_studies/<study>_note.md`. An agent copies the note into the study file in a docs PR.
