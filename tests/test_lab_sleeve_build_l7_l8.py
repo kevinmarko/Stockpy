@@ -454,8 +454,8 @@ def _l7_stale_cache(lab, record: str):
     """A builder whose cache holds stale L7 files; ``record`` is L7's coverage record text."""
     rows = {n: [{"symbol": n, "event_date": "2019-05-02", "eps_actual": None, "eps_estimated": 2.0}]
             for n in ("S01", "S02")}
-    facts, mcaps, sectors = l8_inputs(lab["data"])
-    b = _l7_l8_builder(lab, rows, facts, mcaps, sectors)
+    facts, sectors = l8_inputs(lab["data"])
+    b = _l7_l8_builder(lab, rows, facts, sectors)
     cache = b.symbol_cache_dir
     cache.mkdir(parents=True, exist_ok=True)
     _touch_l7(cache, [_PENDING_L7, *_STALE_L7])

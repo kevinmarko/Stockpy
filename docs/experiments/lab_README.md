@@ -1389,3 +1389,6 @@ on one bar series, with a re-score tool) once that lands.
   date, L2's coverage meets its 80% floors in every year from 2017, so its walk-forward returns to the registered 2017
   start, as the operator's rule required. No L2 result has been seen. Detail: [l2_ml_ranker.md](l2_ml_ranker.md),
   fourth note of this date.
+- 2026-12-22, caches (housekeeping; L2 and L8 only; nothing above is edited). The data fixes of this date give L2 and L8
+  new facts cache names (`l2_facts_v2`, `l8_facts_v2`) and L8 no longer writes `l8_mcaps`, so the wave 1 pruning above
+  covers the new names. Files already written under the old names are no longer read, pruned or deleted.
