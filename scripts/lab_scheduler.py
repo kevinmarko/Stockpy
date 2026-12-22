@@ -40,7 +40,10 @@ come from the FMP bar store (``data/eod_bar_store.py``, PR 2b; the pass runs
 at 02:30 ET, inside the bulk hours its admitted job needs): an incomplete
 manifest fails the run (exit 75 or 1), which is retried next pass. The
 per-family bar snapshots and the end-keyed facts caches live under
-``LOCAL_DATA_ROOT/lab_caches/scheduler``.
+``LOCAL_DATA_ROOT/lab_caches/scheduler``; wave 2's end-keyed caches are pruned
+to the newest few at the end of each pass (the one a coverage record's ``end``
+names is always kept). With ``--output-dir`` and no ``--cache-dir`` none of them
+is pruned: that output dir's records say nothing about the shared cache.
 
 Nothing here is adopted, ordered or sized: the reads write files under
 ``OUTPUT_DIR/lab_studies`` only, and the sleeve stage writes files under
@@ -73,6 +76,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from execution import lab_files  # noqa: E402
 from scripts import lab_backtest as bt  # noqa: E402
 from scripts import lab_guards  # noqa: E402
 
@@ -265,6 +269,9 @@ class Scheduler:
     #: The paper-lab sleeve builder stage (``scripts/lab_sleeve_build.py``,
     #: lab plan C1 PR 1), run after the reads; None = the real one.
     sleeve_stage: Optional[Callable[["Scheduler"], List[Any]]] = None
+    #: Off when ``cache_dir`` may serve another output dir's reads: the dates to
+    #: protect come from the coverage records under ``output_dir`` only.
+    prune_caches: bool = True
     events: List[Event] = field(default_factory=list)
 
     # -- paths -----------------------------------------------------------
@@ -735,6 +742,40 @@ class Scheduler:
         else:
             self.emit(Event(LOTTERY, "error", f"L9's read did not freeze (exit {code}); retried next pass"))
 
+    def prune_wave2_caches(self) -> None:
+        """Batch review 32 br024: keep only the newest few of each wave-2 group's dated caches
+        (``lab_files.prune_dated_caches``, L7's retention). ``--freeze`` finds its cache by the
+        coverage record's ``end``, so that file is always kept (pending or already read). A record
+        file that exists but gives no readable ``end`` deletes nothing of that group, and an unknown
+        pinned end deletes nothing at all. Does nothing on a dry run or with ``prune_caches`` off.
+        Never fails the pass."""
+        if self.dry_run or not self.prune_caches:
+            return
+        try:
+            current = pinned_end(self.now_utc).isoformat()
+        except Exception as exc:  # noqa: BLE001 -- the current end is unknown: delete nothing
+            logger.warning("caches not pruned (%s)", exc)
+            return
+        for study in GROUP_ORDER:
+            if not is_wave2(study):
+                continue
+            stems = [name for _, name in MORE_CACHES.get(study, ())]
+            if study in EXTRA_CACHES:
+                stems.append(EXTRA_CACHES[study][1])
+            if not stems:
+                continue
+            try:
+                # Only a missing file means no date is needed: a file holding ``null`` parses to None.
+                needed = ([date.fromisoformat(self.coverage_record(study)["end"]).isoformat()]
+                          if self.coverage_path(study).exists() else [])
+            except Exception as exc:  # noqa: BLE001 -- the needed date is unknown: delete nothing
+                logger.warning("%s: caches not pruned (%s)", study, exc)
+                continue
+            for stem in stems:
+                removed = lab_files.prune_dated_caches(self.cache_dir, stem, current, protect=needed)
+                if removed:
+                    logger.info("%s: pruned %d stale cache(s): %s", study, len(removed), ", ".join(sorted(removed)))
+
     def run_pass(self) -> List[Event]:
         try:
             guard_start, guard_why = self.lottery_start()
@@ -782,6 +823,7 @@ class Scheduler:
             logger.error("wave 2 family-final guards failed: %s", exc, exc_info=True)
             self.emit(Event("wave2", "error", f"{type(exc).__name__}: {exc}"))
         self.run_sleeve_stage()
+        self.prune_wave2_caches()
         return self.events
 
     def run_sleeve_stage(self) -> None:
@@ -991,7 +1033,10 @@ def main(argv: Optional[Sequence[str]] = None, *, runner: Optional[Runner] = Non
                           cooling_days=int(settings.LAB_COVERAGE_COOLING_DAYS),
                           runner=runner or bt.main, notifier=notifier, db=args.db,
                           exclude_file=args.exclude_file, dry_run=args.dry_run,
-                          candidates_reader=candidates_reader)
+                          candidates_reader=candidates_reader,
+                          # Another output dir's coverage records do not say what a pending read in the
+                          # real one still needs from the shared default cache, so never prune it then.
+                          prune_caches=args.output_dir is None or args.cache_dir is not None)
         started_at = _now_utc()
         try:
             events = sched.run_pass()

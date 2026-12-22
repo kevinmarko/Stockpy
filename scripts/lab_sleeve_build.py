@@ -76,7 +76,6 @@ import argparse
 import json
 import logging
 import math
-import re
 import sys
 from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta, timezone
@@ -101,41 +100,15 @@ logger = logging.getLogger("lab_sleeve_build")
 _ET = ZoneInfo("America/New_York")
 
 #: The dated ``l7_events_<pinned>.pkl`` caches pile up one per night (batch review 17 br006).
-#: Fixed housekeeping constants: keep the newest few and anything within the age window.
-L7_EVENT_CACHE_KEEP = 3
-L7_EVENT_CACHE_MAX_AGE_DAYS = 7
-_L7_EVENT_CACHE_RE = re.compile(r"^l7_events_(\d{4}-\d{2}-\d{2})\.pkl$")
+#: Fixed housekeeping constants, shared with wave 2's caches (``lab_files.prune_dated_caches``).
+L7_EVENT_CACHE_KEEP = lab_files.DATED_CACHE_KEEP
+L7_EVENT_CACHE_MAX_AGE_DAYS = lab_files.DATED_CACHE_MAX_AGE_DAYS
 
 
 def prune_l7_event_caches(cache_dir: Path, current_end: str) -> List[str]:
-    """Delete ``l7_events_<date>.pkl`` files older than ``L7_EVENT_CACHE_MAX_AGE_DAYS`` days before
-    ``current_end``, always keeping the newest ``L7_EVENT_CACHE_KEEP`` and the current pinned file.
-    Only that exact filename pattern is touched. Never raises: a failed delete is logged and the file
-    stays. Returns the names removed."""
-    removed: List[str] = []
-    try:
-        pinned = date.fromisoformat(str(current_end))
-        dated: List[Tuple[date, Path]] = []
-        for p in Path(cache_dir).iterdir():
-            m = _L7_EVENT_CACHE_RE.match(p.name)
-            if m is None:
-                continue
-            try:
-                dated.append((date.fromisoformat(m.group(1)), p))
-            except ValueError:
-                continue
-        dated.sort(key=lambda dp: dp[0], reverse=True)
-        for d, p in dated[L7_EVENT_CACHE_KEEP:]:
-            if d == pinned or (pinned - d).days <= L7_EVENT_CACHE_MAX_AGE_DAYS:
-                continue
-            try:
-                p.unlink()
-                removed.append(p.name)
-            except Exception as exc:  # noqa: BLE001 - housekeeping must never break the pass
-                logger.warning("could not prune the stale L7 events cache %s: %s", p.name, exc)
-    except Exception as exc:  # noqa: BLE001
-        logger.debug("L7 events cache pruning skipped (%s)", exc)
-    return removed
+    """``lab_files.prune_dated_caches`` for ``l7_events_<date>.pkl``. Returns the names removed."""
+    return lab_files.prune_dated_caches(cache_dir, "l7_events", current_end,
+                                        keep=L7_EVENT_CACHE_KEEP, max_age_days=L7_EVENT_CACHE_MAX_AGE_DAYS)
 
 
 #: The L7 rows reuse store (batch review 17 br006 follow-up, 2026-12-03): one undated JSON file beside the
