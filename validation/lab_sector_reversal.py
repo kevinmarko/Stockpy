@@ -93,8 +93,10 @@ def l14_schedules(
     sector_by_ticker: Mapping[str, Any],
     params: L14Params = L14Params(),
     exec_lag: int = 1,
+    start: Optional[pd.Timestamp] = None,
 ) -> Dict[str, Any]:
-    """Both arms' weekly schedules.
+    """Both arms' weekly schedules. ``start`` keeps the signals whose fill day is
+    on or after it (closes and universes before it are still read).
 
     Returns ``{"sector_losers", "raw_losers", "log"}``. The log has one row per
     weekly signal day that has a fill: universe size, pool size, names ranked
@@ -115,7 +117,7 @@ def l14_schedules(
     scores.columns = [str(c) for c in scores.columns]
     labelled = {str(t) for t, label in sector_by_ticker.items() if _has_sector_label(label)}
     for s in signals:
-        if s not in fills:
+        if s not in fills or (start is not None and fills[s] < pd.Timestamp(start)):
             continue
         members = list(dict.fromkeys(str(m) for m in (universe_asof(universe, s) or ())))
         row = scores.loc[s]
@@ -173,14 +175,16 @@ def l14_coverage(
     sector_by_ticker: Mapping[str, Any],
     params: L14Params = L14Params(),
     exec_lag: int = 1,
+    start: Optional[pd.Timestamp] = None,
 ) -> Dict[str, Any]:
     """The coverage-only pass: counts and shares of names, and the STOP
-    decision. Holds no return and no price.
+    decision, over the signals filled on or after ``start``. Holds no return
+    and no price.
 
     STOP reads the **pool** (labelled, all 6 closes), before a too-small thin
     group is left unranked.
     """
-    sch = l14_schedules(closes, universe, sector_by_ticker, params, exec_lag)
+    sch = l14_schedules(closes, universe, sector_by_ticker, params, exec_lag, start)
     log = sch["log"]
     years = _years(log, params)
     full_years = sum(1 for y in years if y["full"])
@@ -211,12 +215,14 @@ def build_l14_books(
     params: L14Params = L14Params(),
     exec_lag: int = 1,
     trade_prices: Optional[pd.DataFrame] = None,
+    start: Optional[pd.Timestamp] = None,
 ) -> Dict[str, Any]:
     """L14's arms: ``sector_losers`` (treatment), ``raw_losers`` (control),
     ``equal_weight`` and the shared random ``control`` (both exploratory), all
-    net of costs. The comparison starts the session after the later of the two
+    net of costs. ``start`` is the registered start: the two loser arms take no
+    fill before it (the shared books use the whole history). The comparison starts the session after the later of the two
     loser arms' first non-empty fills."""
-    sch = l14_schedules(closes, universe, sector_by_ticker, params, exec_lag)
+    sch = l14_schedules(closes, universe, sector_by_ticker, params, exec_lag, start)
     cal = pd.DatetimeIndex([] if closes.empty else closes.index)
     shared = {} if closes.empty else universe
     schedules = {arm: sch[arm] for arm in ARMS}

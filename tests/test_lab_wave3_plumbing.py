@@ -3,9 +3,10 @@
 The guard, scheduler and pre-freeze code treat wave 3 like wave 2: its own Holm family
 (m = 3), the same registered 200-draw lottery under ``guard_inputs.wave2_lottery``, its own
 guards-log key and family-final line, and a refused freeze for a broken read, a triggered
-STOP or an unmeasurable registered window. The three studies are not in STUDIES yet, so the
-fixtures register them; the mutation tests drop wave 3 from ``OWN_LOTTERY_FAMILIES`` and
-show the behaviour goes with it. Synthetic reports only: no network, no real read.
+STOP or an unmeasurable registered window. The mutation tests drop wave 3 from
+``OWN_LOTTERY_FAMILIES`` and show the behaviour goes with it. The runners, loaders and the
+permanent STOP are in ``test_lab_wave3_runners.py``. Synthetic reports only: no network, no
+real read.
 """
 from __future__ import annotations
 
@@ -14,7 +15,6 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import numpy as np
-import pandas as pd
 import pytest
 
 from scripts import lab_backtest as bt
@@ -27,19 +27,6 @@ NOW = datetime(2026, 12, 23, 3, 0, tzinfo=timezone.utc)
 WAVE3 = {"l14": "l14_residual_reversal", "l15": "l15_earnings_cycle", "l16": "l16_dividend_month"}
 WAVE2 = ("l11_net_issuance", "l12_residual_momentum", "l13_announcement_return")
 _GATE = {"deployable": False, "dsr": 0.5, "sharpe": 0.3, "max_drawdown": -0.2}
-
-
-@pytest.fixture()
-def registered(monkeypatch):
-    """What the wiring step will add, minus the runners: registration entries only."""
-    new = tuple(s for s in WAVE3 if s not in bt.STUDIES)
-    monkeypatch.setattr(bt, "STUDIES", bt.STUDIES + new)
-    monkeypatch.setattr(bt, "COVERAGE_STUDIES", tuple(dict.fromkeys(bt.COVERAGE_STUDIES + new)))
-    monkeypatch.setattr(ls, "GROUP_ORDER", tuple(dict.fromkeys(ls.GROUP_ORDER + new)))
-    for s, name in WAVE3.items():
-        monkeypatch.setitem(bt.STUDY_FILES, s, name)
-        monkeypatch.setitem(bt.DEFAULT_STARTS, s, "2005-01-01")
-        monkeypatch.setitem(ls.BARS_FAMILY, s, "from2005")
 
 
 @pytest.fixture()
@@ -184,7 +171,7 @@ def test_each_family_gets_one_final_line_with_its_own_key(tmp_path, family, name
     assert pushes[0][1].startswith(f"{label}'s Holm family is final (all three reads frozen): {names[0]}: Holm fail")
 
 
-def test_wave2s_family_final_already_logged_does_not_stop_wave3s(tmp_path, registered):
+def test_wave2s_family_final_already_logged_does_not_stop_wave3s(tmp_path):
     out = tmp_path / "out"
     for name in (*WAVE2, *WAVE3.values()):
         _freeze_p(out, name, 0.3)
@@ -237,7 +224,7 @@ def _pass_without_l9(tmp_path):
     return out, runner, s
 
 
-def test_a_pass_freezes_wave3_without_l9_and_logs_its_own_guards(tmp_path, registered):
+def test_a_pass_freezes_wave3_without_l9_and_logs_its_own_guards(tmp_path):
     out, runner, s = _pass_without_l9(tmp_path)
     log = _log(out)
     for study, name in WAVE3.items():
@@ -257,7 +244,7 @@ def test_a_pass_freezes_wave3_without_l9_and_logs_its_own_guards(tmp_path, regis
     assert "l1_momentum frozen" not in [x["trigger"] for x in log]          # wave 1 still waits for L9
 
 
-def test_mutation_without_wave3_in_the_tuple_the_reads_wait_for_l9(tmp_path, registered, without_wave3):
+def test_mutation_without_wave3_in_the_tuple_the_reads_wait_for_l9(tmp_path, without_wave3):
     out, _, s = _pass_without_l9(tmp_path)
     assert not any(lg.frozen_path(out, name).exists() for name in WAVE3.values())
     assert all(lg.frozen_path(out, name).exists() for name in WAVE2)
@@ -275,19 +262,19 @@ def _released_argv(tmp_path):
     return calls
 
 
-def test_release_short_carries_into_a_wave3_read(tmp_path, registered):
+def test_release_short_carries_into_a_wave3_read(tmp_path):
     before, after = _released_argv(tmp_path)
     assert "--released-short-rebalances" not in before
     assert _flag(after, "--released-short-rebalances") == "4"
 
 
-def test_mutation_without_wave3_in_the_tuple_the_release_is_dropped(tmp_path, registered, without_wave3):
+def test_mutation_without_wave3_in_the_tuple_the_release_is_dropped(tmp_path, without_wave3):
     assert "--released-short-rebalances" not in _released_argv(tmp_path)[1]
 
 
 @pytest.mark.parametrize("study,text", [("l12", "a wave-2 pre-freeze check failed (why)"),
                                         ("l15", "a wave-3 pre-freeze check failed (why)")])
-def test_a_refusal_event_names_the_right_wave(tmp_path, registered, study, text):
+def test_a_refusal_event_names_the_right_wave(tmp_path, study, text):
     s = _sched(tmp_path)
     s.log_freeze_refused(study, {"freeze_refused": True, "reasons": ["why"]})
     assert s.events[-1].detail == f"freeze refused: {text}; nothing frozen, retried next pass"
@@ -298,13 +285,13 @@ def test_a_refusal_event_names_the_right_wave(tmp_path, registered, study, text)
 # lab_backtest: the pre-freeze check
 # ---------------------------------------------------------------------------
 
-def test_the_check_covers_waves_2_and_3_only(registered):
+def test_the_check_covers_waves_2_and_3_only():
     assert sorted(s for s in bt.STUDIES if bt.takes_prefreeze_check(s)) == ["l11", "l12", "l13", "l14", "l15", "l16"]
     assert bt.WAVE2_STUDIES == ("l11", "l12", "l13")
 
 
 @pytest.mark.parametrize("study", list(WAVE3))
-def test_a_clean_wave3_read_has_no_problem(registered, study):
+def test_a_clean_wave3_read_has_no_problem(study):
     assert bt.wave2_freeze_problems(study, _clean(study)) == []
     rep = _clean(study)
     rep["stop"]["triggered"] = np.bool_(False)              # numpy's bool is a bool here
@@ -327,7 +314,7 @@ STOP_CASES = [
 
 @pytest.mark.parametrize("study", list(WAVE3))
 @pytest.mark.parametrize("change,needle", STOP_CASES)
-def test_a_stop_or_an_unmeasurable_window_refuses(registered, study, change, needle):
+def test_a_stop_or_an_unmeasurable_window_refuses(study, change, needle):
     rep = _clean(study)
     rep["stop"].update(change)
     reasons = bt.wave2_freeze_problems(study, rep)
@@ -335,7 +322,7 @@ def test_a_stop_or_an_unmeasurable_window_refuses(registered, study, change, nee
 
 
 @pytest.mark.parametrize("study", list(WAVE3))
-def test_a_missing_stop_block_window_key_or_comparison_start_refuses(registered, study):
+def test_a_missing_stop_block_window_key_or_comparison_start_refuses(study):
     rep = _clean(study)
     del rep["stop"]
     assert ["no STOP verdict" in r for r in bt.wave2_freeze_problems(study, rep)] == [True]
@@ -359,7 +346,7 @@ def test_wave2_reads_are_not_asked_for_wave3s_stop_block():
         assert "stop" not in clean2(study) and bt.wave2_freeze_problems(study, clean2(study)) == []
 
 
-def test_l14_needs_its_sector_map_and_l15_l16_do_not(registered):
+def test_l14_needs_its_sector_map_and_l15_l16_do_not():
     for bad in (None, {"n_symbols": 0}):
         rep = _clean("l14")
         rep["sector_map"] = bad
@@ -374,7 +361,7 @@ def test_l14_needs_its_sector_map_and_l15_l16_do_not(registered):
     (("primary_read", "d_t", "p_better"), None, "no finite one-sided p"),
     (("universe", "short_rebalances"), 2, "2 rebalances short of 500"),
 ])
-def test_the_wave2_checks_apply_to_wave3(registered, path, value, needle):
+def test_the_wave2_checks_apply_to_wave3(path, value, needle):
     rep = _clean("l16")
     d = rep
     for k in path[:-1]:
@@ -384,7 +371,7 @@ def test_the_wave2_checks_apply_to_wave3(registered, path, value, needle):
     assert len(reasons) == 1 and needle in reasons[0], reasons
 
 
-def test_the_refusal_record_names_its_wave(registered, capsys):
+def test_the_refusal_record_names_its_wave(capsys):
     rep = _clean("l15")
     rep["stop"]["triggered"] = True
     assert bt._refuse_freeze_wave2("l15", rep, True) == bt.FREEZE_REFUSED_EXIT
@@ -394,24 +381,23 @@ def test_the_refusal_record_names_its_wave(registered, capsys):
     assert bt._refuse_freeze_wave2("l1", {}, True) is None
 
 
-def test_mutation_without_wave3_in_the_tuple_a_stopped_read_would_freeze(registered, without_wave3):
+def test_mutation_without_wave3_in_the_tuple_a_stopped_read_would_freeze(without_wave3):
     rep = _clean("l15")
     rep["stop"]["triggered"] = True
     assert bt._refuse_freeze_wave2("l15", rep, True) is None and not bt.takes_prefreeze_check("l15")
 
 
-# -- main() (a runner that is not wired falls to the last branch, so run_l3 stands in for it) --------
+# -- main() with run_l15 replaced by a canned report --------------------------------------------------
 
 def _main(env, monkeypatch, rep, *extra):  # noqa: F811
-    monkeypatch.setattr(bt, "run_l3", lambda *a, **k: rep)
+    monkeypatch.setattr(bt, "run_l15", lambda *a, **k: rep)
     argv = ["--study", "l15", "--end", "2018-06-30", "--db", str(env["db"]), "--exclude-file", str(env["exclude"]),
             "--output-dir", str(env["out"]), "--json", "--freeze", *extra]
-    code = bt.main(argv, fetch=env["fetch"], harness_cls=FakeHarness, facts_fetch=lambda s: pd.DataFrame(),
-                   sector_of={})
+    code = bt.main(argv, fetch=env["fetch"], harness_cls=FakeHarness, events_fetch=lambda s: [])
     return code, lg.frozen_path(env["out"], WAVE3["l15"])
 
 
-def test_main_freezes_a_clean_wave3_read_with_its_family_guards(env, monkeypatch, registered):  # noqa: F811
+def test_main_freezes_a_clean_wave3_read_with_its_family_guards(env, monkeypatch):  # noqa: F811
     code, path = _main(env, monkeypatch, _clean("l15"))
     assert code in (0, 2) and path.exists()
     guards = json.loads(path.read_text())["guards"]
@@ -419,7 +405,7 @@ def test_main_freezes_a_clean_wave3_read_with_its_family_guards(env, monkeypatch
     assert guards["holm_label"] == "provisional (1 of 3 frozen)"
 
 
-def test_main_refuses_a_stopped_wave3_read_and_writes_nothing(env, monkeypatch, capsys, registered):  # noqa: F811
+def test_main_refuses_a_stopped_wave3_read_and_writes_nothing(env, monkeypatch, capsys):  # noqa: F811
     rep = _clean("l15")
     rep["stop"].update(triggered=True, reasons=["7 years, fewer than 10"], window_start=None)
     code, path = _main(env, monkeypatch, rep)
@@ -428,7 +414,7 @@ def test_main_refuses_a_stopped_wave3_read_and_writes_nothing(env, monkeypatch, 
     assert out["freeze_refused"] is True and len(out["reasons"]) == 2 and "primary_read" not in out
 
 
-def test_main_applies_the_freeze_argument_guard_to_wave3(env, monkeypatch, capsys, registered):  # noqa: F811
+def test_main_applies_the_freeze_argument_guard_to_wave3(env, monkeypatch, capsys):  # noqa: F811
     for extra, text in ((("--no-gate",), "must be gated"), (("--start", "2015-01-01"), "registered data start")):
         code, path = _main(env, monkeypatch, _clean("l15"), *extra)
         assert code == 1 and not path.exists() and text in capsys.readouterr().err

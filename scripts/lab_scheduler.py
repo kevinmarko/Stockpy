@@ -150,6 +150,24 @@ EXTRA_CACHES["l13"] = ("--events-cache", "l13_events")
 STORE_FILES: Dict[str, Tuple[Tuple[str, str], ...]] = {"l13": (("--events-store", "l7_events_store.json"),)}
 # --- end L13
 
+# --- Wave 3 (L14 to L16; registered and approved for building 2026-12-21), appended so the entries above
+# stay untouched: after wave 2, backtest only (no sleeve), handled like wave 2 (no L9 window, own Holm
+# family, the 200-draw lottery carried in the read), plus the permanent STOP (Scheduler.stopped).
+# Bars: L7's from2004 family for all three. The registered windows can start on 2005-01-01 with no warm-up
+# inside them, and the 60-session universe rule needs the bars before that; no family starts earlier and
+# nothing new is downloaded. L15's 400 days of reports and L16's 24 months of ex-dates come from the FMP
+# rows, not the bars.
+# L15's /earnings rows are L13's: L13's dated cache (same end only) and the sleeve builder's reuse store
+# are read, never written; what is left is fetched inside an admitted job into L15's own dated cache.
+# L16: one admitted /dividends job into its own dated cache. A refused job exits 75: retried next pass.
+GROUP_ORDER += ("l14", "l15", "l16")
+BARS_FAMILY.update({"l14": "from2004", "l15": "from2004", "l16": "from2004"})
+EXTRA_CACHES["l15"] = ("--events-cache", "l15_events")
+MORE_CACHES["l15"] = (("--events-peer-cache", "l13_events"),)
+STORE_FILES["l15"] = (("--events-store", "l7_events_store.json"),)
+EXTRA_CACHES["l16"] = ("--dividends-cache", "l16_dividends")
+# --- end wave 3
+
 
 def carries_own_lottery(study: str) -> bool:
     """Whether ``study`` is in a family whose reads carry their own 200-draw lottery
@@ -244,7 +262,7 @@ def parse_json_prefix(text: str) -> Optional[Dict[str, Any]]:
 @dataclass
 class Event:
     study: str
-    kind: str          # coverage_frozen | read_frozen | guards | lottery_frozen | held | waiting | error
+    kind: str          # coverage_frozen | read_frozen | guards | lottery_frozen | held | stopped | waiting | error
     detail: str
     path: Optional[str] = None
     push: bool = True
@@ -442,6 +460,8 @@ class Scheduler:
         rec = self.coverage_record(study) or self.freeze_coverage(study)
         if rec is None:
             return None, "coverage not frozen"
+        if self.stopped(study):
+            return None, "stopped by its coverage STOP rule; the read never runs"
         reason = self.operator_hold(study)
         if reason is not None:
             # Pushed once per hold (the marker is removed by --unhold), then quiet.
@@ -467,6 +487,31 @@ class Scheduler:
         if self.now_utc < frozen_at + timedelta(days=cooling):
             return None, f"cooling until {(frozen_at + timedelta(days=cooling)).date()}"
         return date.fromisoformat(rec["end"]), None
+
+    def stopped(self, study: str) -> bool:
+        """Whether ``study``'s **frozen** coverage triggered its STOP rule (wave 3 only,
+        ``lab_guards.coverage_stop``). The coverage is write-once, so this is permanent: the read
+        never runs, whatever is held, released or refetched later. Recorded once (one guards-log
+        line ``"<file> stopped (coverage STOP rule)"``, never ``"<file> frozen"``, so no read date
+        is set) and pushed once (a write-once marker); later passes only wait, quietly."""
+        name = file_name(study)
+        stop = lab_guards.coverage_stop(self.output_dir, name)
+        if stop is None:
+            return False
+        marker = self.studies_dir / f".stopped_{name}"
+        if self.dry_run or marker.exists():
+            return True
+        trigger = f"{name} stopped (coverage STOP rule)"
+        if not self.has_trigger(trigger):
+            with open(self.studies_dir / LOG_FILE, "a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"at": self.now_utc.isoformat(), "trigger": trigger,
+                                     "reasons": stop["reasons"]}, sort_keys=True) + "\n")
+        if write_once(marker, self.now_utc.isoformat()):
+            self.emit(Event(study, "stopped", "stopped by its registered STOP rule, before any return: "
+                            + "; ".join(stop["reasons"]) + ". The read never runs; the group counts as p = 1 in "
+                            f"{lab_guards.family_label(lab_guards.family_of(name) or 'wave3')}'s Holm family. "
+                            "Add a dated note to its study file", str(self.coverage_path(study))))
+        return True
 
     def lottery_start(self) -> Tuple[Optional[str], Optional[str]]:
         """L9's common start from its frozen coverage (frozen first, so every
@@ -697,13 +742,15 @@ class Scheduler:
         """Freeze safety (2026-12-21): each wave-2 or wave-3 group's note was written when its read
         froze, with any unfrozen sibling counted as p = 1 (a provisional Holm verdict). Once all three
         of ``family``'s reads are frozen, one family-final guards line (``"<family> Holm family
-        final"``, the m = 3 report) and one push are written, once. The trigger is the log's
-        idempotence key: never reword it."""
+        final"``, the m = 3 report) and one push are written, once. A wave-3 group stopped by its
+        frozen coverage never has a read: it is resolved as p = 1 and named in the text. The trigger
+        is the log's idempotence key: never reword it."""
         trigger = f"{family} Holm family final"
         names = lab_guards.FAMILIES[family]
         if self.dry_run or self.has_trigger(trigger):
             return
-        if not all(lab_guards.frozen_path(self.output_dir, n).exists() for n in names):
+        unread = [n for n in names if not lab_guards.frozen_path(self.output_dir, n).exists()]
+        if any(lab_guards.coverage_stop(self.output_dir, n) is None for n in unread):
             return
         guards = lab_guards.guard_report(self.output_dir, family=family)
         if not guards.get("holm_final"):
@@ -715,8 +762,11 @@ class Scheduler:
         with open(self.studies_dir / LOG_FILE, "a", encoding="utf-8") as fh:
             fh.write(json.dumps(bt._jsonable(line), sort_keys=True) + "\n")
         summary = "; ".join(f"{n}: {guard_summary((guards.get('groups') or {}).get(n) or {})}" for n in names)
-        self.emit(Event(family, "guards", f"{lab_guards.family_label(family)}'s Holm family is final (all three "
-                                          "reads frozen): " + summary))
+        how = ("all three reads frozen" if not unread else
+               f"{len(names) - len(unread)} of {len(names)} reads frozen; stopped by the coverage STOP rule, never "
+               f"read, counted as p = 1: {', '.join(unread)}")
+        self.emit(Event(family, "guards", f"{lab_guards.family_label(family)}'s Holm family is final ({how}): "
+                                          + summary))
 
     def maybe_freeze_lottery(self) -> None:
         """L9's benchmark read, once every group that can read has frozen."""
@@ -835,6 +885,8 @@ def guard_summary(g: Dict[str, Any]) -> str:
     if not g:
         # No guard entry at all (never a fail).
         return "unavailable (no guard entry for this read; not a fail)"
+    if g.get("stopped"):
+        return "stopped by its coverage STOP rule, no read (p = 1)"
     h = g.get("holm") or {}
     lot = g.get("lottery") or {}
     # Waves 2 and 3 (freeze safety, 2026-12-21): until all three reads are frozen an unfrozen sibling counts as

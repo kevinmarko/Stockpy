@@ -143,14 +143,16 @@ def test_a_pass_freezes_coverage_then_the_read_then_the_window_and_guards(sched)
     # The guard log: each group's "frozen" line is written when its read
     # freezes (it fixes the read date), then one line once L9's window exists.
     lines = [json.loads(x) for x in (out / ls.LOG_FILE).read_text().splitlines()]
-    # L12, L11 and L13 (wave 2) come last in the pass order; like L4 they have no L9 window, but each
-    # read still gets both lines, with its own m = 3 report beside the m = 8 one.
-    groups = ("l1", "l3", "l5", "l6", "l7", "l8", "l4", "l12", "l11", "l13")
+    # L12, L11 and L13 (wave 2), then L14 to L16 (wave 3) come last in the pass order; like L4 they have
+    # no L9 window, but each read still gets both lines, with its own m = 3 report beside the m = 8 one.
+    groups = ("l1", "l3", "l5", "l6", "l7", "l8", "l4", "l12", "l11", "l13", "l14", "l15", "l16")
     expect = [t for st in groups for t in (f"{ls.file_name(st)} frozen", f"{ls.file_name(st)} lottery window")]
-    # Freeze safety (2026-12-21): once all three wave-2 reads are frozen, one family-final line.
-    assert [x["trigger"] for x in lines] == expect + ["wave2 Holm family final"]
-    assert lines[-1]["wave2_guards"]["holm_final"] is True and lines[-1]["wave2_guards"]["n_read"] == 3
-    last = lines[-2]
+    # Freeze safety (2026-12-21): once all three reads of wave 2 (then wave 3) are frozen, one family-final line.
+    finals = ["wave2 Holm family final", "wave3 Holm family final"]
+    assert [x["trigger"] for x in lines] == expect + finals
+    for line, key in zip(lines[-2:], ("wave2_guards", "wave3_guards")):
+        assert line[key]["holm_final"] is True and line[key]["n_read"] == 3
+    last = [x for x in lines if x["trigger"] == "l13_announcement_return lottery window"][0]
     assert last["wave2_guards"]["wave"] == "wave2" and last["wave2_guards"]["m"] == 3
     assert "l13_announcement_return" in last["wave2_guards"]["groups"]
     assert last["guards"]["wave"] == "wave1" and lines[-1]["guards"]["wave"] == "wave1"
@@ -171,8 +173,8 @@ def test_a_pass_freezes_coverage_then_the_read_then_the_window_and_guards(sched)
     assert not (out / "l9_random_lottery_backtest.json").exists()
     later = sched["make"](now_utc=NOW + timedelta(days=7)).run_pass()
     lines = [json.loads(x) for x in (out / ls.LOG_FILE).read_text().splitlines()]
-    assert [x["trigger"] for x in lines] == expect + ["wave2 Holm family final", "l2_ml_ranker frozen",
-                                                      "l2_ml_ranker lottery window", "l9_random_lottery frozen"]
+    assert [x["trigger"] for x in lines] == expect + finals + ["l2_ml_ranker frozen", "l2_ml_ranker lottery window",
+                                                               "l9_random_lottery frozen"]
     assert (out / "l9_random_lottery_backtest.json").exists()
     assert "lottery_frozen" in _kinds(later, "l9")
     titles = [t for t, _, _ in sched["pushes"]]
@@ -668,10 +670,11 @@ def test_l4_dry_run_writes_no_note(sched):
 def test_a_missing_l9_coverage_holds_every_group_read(sched):
     sched["runner"].fail = {"l9"}
     ev = sched["make"]().run_pass()
-    # Wave 2 (L11, L12, L13) carries its own 200-draw guard, so only wave 1's reads wait for L9.
+    # Waves 2 and 3 (L11 to L16) carry their own 200-draw guard, so only wave 1's reads wait for L9.
     frozen = sorted(p.name for p in (sched["out"] / "lab_studies").glob("*_backtest.json"))
     assert frozen == ["l11_net_issuance_backtest.json", "l12_residual_momentum_backtest.json",
-                      "l13_announcement_return_backtest.json"]
+                      "l13_announcement_return_backtest.json", "l14_residual_reversal_backtest.json",
+                      "l15_earnings_cycle_backtest.json", "l16_dividend_month_backtest.json"]
     l11 = [c for c in sched["runner"].calls if _flag(c, "--study") == "l11" and "--freeze" in c]
     assert l11 and "--guard-window-start" not in l11[0]
     assert any(e.study == "l5" and e.kind == "waiting" and "L9" in e.detail for e in ev)

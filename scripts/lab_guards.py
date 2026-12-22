@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -39,6 +40,8 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from validation import lab_stats  # noqa: E402
+
+logger = logging.getLogger("lab_guards")
 
 #: The fixed Holm family: the groups that can adopt (L1 to L8), by study file
 #: name. L9 is a benchmark and never counted. Must match
@@ -67,6 +70,9 @@ FAMILIES: Dict[str, Tuple[str, ...]] = {"wave1": GUARD_GROUP_FILES, "wave2": WAV
 #: one place that says so: the scheduler and the runner read it through
 #: :func:`carries_own_lottery`.
 OWN_LOTTERY_FAMILIES: Tuple[str, ...] = ("wave2", "wave3")
+#: The families whose registrations say a STOP in the coverage means the read never runs
+#: (:func:`coverage_stop`). Wave 2's L11 keeps its own ``stop_rule`` block, not read here.
+STOP_FAMILIES: Tuple[str, ...] = ("wave3",)
 #: A read's ``primary_read.metric`` when its primary metric is alpha against the control.
 ALPHA_METRIC = "alpha_vs_control"
 #: The corrected false-adoption bounds reported beside every read (note of 2026-12-08, later):
@@ -134,6 +140,32 @@ def read_frozen(output_dir: Path, name: str) -> Tuple[Optional[Dict[str, Any]], 
         return rep, None
     except Exception as exc:  # noqa: BLE001 -- an unreadable file is reported, never skipped silently
         return None, f"unreadable: {exc}"
+
+
+def coverage_path(output_dir: Path, name: str) -> Path:
+    return Path(output_dir) / "lab_studies" / f"{name}_coverage.json"
+
+
+def coverage_stop(output_dir: Path, name: Optional[str]) -> Optional[Dict[str, Any]]:
+    """The STOP verdict of ``name``'s **frozen** coverage (``{"reasons", "frozen_at"}``), or
+    ``None``. Only wave 3 (:data:`STOP_FAMILIES`): the coverage is write-once, so a STOP in it
+    is permanent and the read never runs. Only a real ``True`` counts: an unreadable file or a
+    missing verdict is not a STOP (the group stays unresolved)."""
+    if family_of(name) not in STOP_FAMILIES:
+        return None
+    try:
+        rec = json.loads(coverage_path(output_dir, str(name)).read_text(encoding="utf-8"))
+        stop = rec["report"]["stop"]
+        if stop["triggered"] is not True:
+            return None
+        reasons = stop.get("reasons")
+        return {"reasons": [str(r) for r in reasons] if isinstance(reasons, list) and reasons
+                else ["no reason recorded"], "frozen_at": rec.get("frozen_at")}
+    except FileNotFoundError:
+        return None
+    except Exception as exc:  # noqa: BLE001 -- unreadable is unresolved, never a STOP
+        logger.warning("%s's frozen coverage has no readable STOP verdict: %s", name, exc)
+        return None
 
 
 def read_p_value(report: Dict[str, Any]) -> Tuple[Optional[float], Optional[str]]:
@@ -295,6 +327,9 @@ def guard_report(output_dir: Path,
     **provisional** (``holm_label`` "provisional (k of m frozen)"): a missing group
     counts as p = 1, so a printed fail can turn into a pass once the others
     freeze, while a pass stands (a group ranked ahead of it later must itself pass).
+    A wave-3 group whose frozen coverage triggered its STOP rule never gets a read: it
+    counts as p = 1 for good (m stays 3) and as resolved for ``holm_final``; its row says so
+    (``stopped``, ``stop_reasons``) and the report lists it (``stopped``).
     """
     if current is not None and family_of(current[0]) is None:
         raise ValueError(f"{current[0]} is not in a Holm family (L1 to L8, L11 to L13, or L14 to L16)")
@@ -317,6 +352,9 @@ def guard_report(output_dir: Path,
     else:  # waves 2 and 3 carry the 200-draw table's result in each read; L9's is not used
         lottery, lottery_error = None, None
 
+    stops = {name: st for name in names_in_family if reports[name] is None and notes[name] is None
+             and (st := coverage_stop(output_dir, name)) is not None}
+
     pvalues: Dict[str, Optional[float]] = {}
     sources: Dict[str, Dict[str, Any]] = {}
     for name in names_in_family:
@@ -324,6 +362,9 @@ def guard_report(output_dir: Path,
         if rep is None:
             pvalues[name] = None
             sources[name] = {"read": "not frozen" if err is None else err}
+            if name in stops:
+                sources[name] = {"read": "stopped by its coverage STOP rule; it never runs", "stopped": True,
+                                 "stop_reasons": stops[name]["reasons"]}
             continue
         p, why = read_p_value(rep)
         pvalues[name] = p
@@ -332,8 +373,9 @@ def guard_report(output_dir: Path,
                          "p_reason": why}
     holm = lab_stats.holm_step_down(pvalues, names_in_family)
     n_read = int(sum(1 for name in names_in_family if reports[name] is not None))
-    holm_final = n_read == len(names_in_family)
-    holm_label = "final" if holm_final else f"provisional ({n_read} of {len(names_in_family)} frozen)"
+    holm_final = n_read + len(stops) == len(names_in_family)
+    holm_label = "final" if holm_final else (f"provisional ({n_read} of {len(names_in_family)} frozen"
+                                             + (f", {len(stops)} stopped)" if stops else ")"))
 
     groups: Dict[str, Dict[str, Any]] = {}
     for name in names_in_family:
@@ -341,7 +383,7 @@ def guard_report(output_dir: Path,
         h = holm["groups"][name]
         if rep is None:
             b = lab_stats.beats_lottery(None, None)
-            b["reason"] = "unavailable: no read"
+            b["reason"] = "unavailable: " + ("stopped, no read" if name in stops else "no read")
         elif own_lottery:
             b = wave2_lottery_guard(rep)
         elif name == L4_FILE:
@@ -377,6 +419,7 @@ def guard_report(output_dir: Path,
             "holm_label": holm_label,
         }
     return {
+        **({"stopped": sorted(stops)} if stops else {}),
         "wave": family,
         "bounds": BOUNDS_LINE,
         "family": list(names_in_family),
@@ -407,7 +450,8 @@ def guard_lines(guards: Dict[str, Any], only: Optional[str] = None) -> List[str]
     for name in names:
         g = guards["groups"][name]
         h, b = g["holm"], g["lottery"]
-        p = f"p = {h['p']:.4f}" if h["read"] else "p = 1 (no read)"
+        p = f"p = {h['p']:.4f}" if h["read"] else ("p = 1 (stopped by its coverage STOP rule)" if g.get("stopped")
+                                                   else "p = 1 (no read)")
         metric = "alpha" if b.get("metric") == "alpha_vs_equal_weight" else "e_t"
         rank = b.get("percentile_rank")
         rank_txt = f", rank {rank * 100:.0f}th percentile of {b.get('n_measured')} draws" if rank is not None else ""
