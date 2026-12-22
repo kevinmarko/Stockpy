@@ -72,3 +72,6 @@ multifactor,lgbm_ranker_registry,edgar_pit_strategies,sector_quality_rank}.py`).
 
 `xsec_momentum` also skips when SPY, the adapter's required benchmark, is missing. Simulated short
 night: 16 errors on the old code, 16 skips with reasons on the new. Healthy Yahoo: 17 passed.
+
+Since 2026-12-22 the nightly's pytest call uses `-rfEs`, so the log says why each test skipped. Before
+that, `-q` hid the reasons and a Yahoo skip could not be told apart from any other skip.

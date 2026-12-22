@@ -2517,6 +2517,10 @@ Like every `local_ci.py` run, its pytest suite takes the machine-wide suite lock
 (`<LOCAL_DATA_ROOT>/locks/local_ci_suite.lock`), so if a PR gate is still running at 22:30 the
 nightly run waits for it instead of running a second suite beside it.
 
+The log's short test summary lists every skipped test with its reason (`SKIPPED [n] file:line:
+reason`, from `-rfEs`), next to the `FAILED` and `ERROR` lines. A test that skips because an
+upstream source was short (for example "Yahoo returned 2 of 9 tickers") shows up there.
+
 **Memory guard (2026-11-25).** The Mac mini has 16 GB, and on 2026-11-25 the Claude app crashed
 out of RAM while test suites, webapp builds, the daemon and several agent sessions ran at once
 (`docs/known_issues/mac_mini_ram_exhaustion_2026_11.md`). So the nightly run:
