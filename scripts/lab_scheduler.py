@@ -52,17 +52,22 @@ Usage::
     python -m scripts.lab_scheduler [--dry-run] [--json] [--release-short l5] [--release-pit-coverage l8]
     python -m scripts.lab_scheduler --hold l2 --reason "1990s B/M thin"   # stop a read
     python -m scripts.lab_scheduler --unhold l2                           # let it run
+    python -m scripts.lab_scheduler --release-failed l15 --symbols AAA,BBB --reason "..."
+    python -m scripts.lab_scheduler --release-refused l14                 # try a repeated refusal again
 """
 from __future__ import annotations
 
 import argparse
 import contextlib
 import fcntl
+import hashlib
 import io
 import json
 import logging
 import os
+import re
 import shutil
+import subprocess  # nosec B404 -- two bounded, fixed git reads (code_revision)
 import sys
 import tempfile
 from dataclasses import dataclass, field
@@ -75,6 +80,7 @@ if __package__ in (None, ""):
 
 from scripts import lab_backtest as bt  # noqa: E402
 from scripts import lab_guards  # noqa: E402
+from execution.lab_files import replace_atomic  # noqa: E402
 
 logger = logging.getLogger("lab_scheduler")
 
@@ -179,10 +185,18 @@ def carries_own_lottery(study: str) -> bool:
 LOG_FILE = "lab_guards_log.jsonl"
 CANDIDATES_FILE = "lab_candidates.txt"
 EXCLUSIONS_FILE = "lab_exclusions.txt"
-RELEASES_FILE = "lab_scheduler_releases.json"
+RELEASES_FILE = lab_guards.RELEASES_FILE
+#: The operator's ``--release-failed`` record: ``{study: {end, symbols, log}}``. The names count
+#: as having no vendor rows in that group's coverage pass for that ``end``, and in its read.
+FAILED_RELEASES_FILE = "lab_scheduler_failed_releases.json"
+#: Groups whose coverage pass needs one vendor fetch a name, so a name can fail for good.
+FAILED_RELEASE_STUDIES: Tuple[str, ...] = ("l15", "l16")
+#: A read refused this many passes in a row for the same reasons, on the same end, code and
+#: inputs, is not run again (own-lottery families only: each run rebuilds 200 books).
+REFUSALS_BEFORE_HOLD = 2
 #: The last real pass's record (``OUTPUT_DIR/lab_studies/lab_scheduler_last_pass.json``):
 #: ``{started_at, finished_at, exit_code, events}``, read by ``pilots/testing_health.py``.
-#: Not written by a dry run, ``--release-short`` or a pass that found the lock held.
+#: Not written by a dry run, an operator command (``--release-short``) or a pass that found the lock held.
 LAST_PASS_FILE = "lab_scheduler_last_pass.json"
 #: Studies the operator has held (``--hold <study>``): the coverage still
 #: freezes, the read waits until ``--unhold <study>``. Mainly for L2's cooling
@@ -246,6 +260,34 @@ def write_once(path: Path, text: str) -> bool:
             pass
 
 
+def _read_json_object(path: Path) -> Dict[str, Any]:
+    """A small state file's object; ``{}`` when it is missing or unreadable (logged)."""
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except FileNotFoundError:
+        return {}
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("%s unreadable (%s)", path, exc)
+        return {}
+
+
+def code_revision() -> Optional[str]:
+    """The checkout's commit plus a hash of its uncommitted ``.py`` changes, or ``None`` when
+    git cannot say (the caller then never treats two runs as the same code)."""
+    def git(*args: str) -> bytes:
+        return subprocess.run(  # nosec B603 B607 -- fixed argv, no shell
+            ["git", "-C", str(bt.REPO_ROOT), *args], capture_output=True, timeout=20, check=True).stdout
+
+    try:
+        head = git("rev-parse", "HEAD").decode().strip()
+        diff = git("diff", "HEAD", "--", "*.py")
+    except Exception as exc:  # noqa: BLE001 -- unknown revision
+        logger.warning("code revision unknown: %s", exc)
+        return None
+    return f"{head}+{hashlib.sha256(diff).hexdigest()[:12]}" if head else None
+
+
 def parse_json_prefix(text: str) -> Optional[Dict[str, Any]]:
     """The JSON object ``lab_backtest --json`` printed first (a trailing
     "Frozen read saved to ..." line is ignored)."""
@@ -286,6 +328,8 @@ class Scheduler:
     #: The paper-lab sleeve builder stage (``scripts/lab_sleeve_build.py``,
     #: lab plan C1 PR 1), run after the reads; None = the real one.
     sleeve_stage: Optional[Callable[["Scheduler"], List[Any]]] = None
+    #: The running code's revision; ``None`` = unknown (a refused read is then always retried).
+    revision: Callable[[], Optional[str]] = code_revision
     events: List[Event] = field(default_factory=list)
 
     # -- paths -----------------------------------------------------------
@@ -429,13 +473,65 @@ class Scheduler:
             return None
         return json.loads(path.read_text(encoding="utf-8"))
 
+    def coverage_pending_path(self, study: str) -> Path:
+        return coverage_pending_path(self.output_dir, study)
+
+    def coverage_end(self, study: str) -> date:
+        """The coverage pass's end: the one a refused pass with failed fetches pinned, so its
+        retries fetch only what failed (the dated caches are named by the end), else
+        :func:`pinned_end`."""
+        text = _read_json_object(self.coverage_pending_path(study)).get("end")
+        try:
+            return date.fromisoformat(text) if text else pinned_end(self.now_utc)
+        except (TypeError, ValueError):
+            logger.warning("%s: the pinned end %r is not a date; pinning a new one", study, text)
+            return pinned_end(self.now_utc)
+
+    def log_coverage_refused(self, study: str, end: date, rep: Dict[str, Any]) -> None:
+        """``lab_backtest`` refused a wave-3 coverage pass on broken inputs: keep which symbols
+        failed (and on how many passes), and push once per distinct set of reasons (their
+        numbers aside: a share that drifts is not news); every later pass logs it quietly.
+
+        The end is pinned only while a fetch is missing. A complete download that cannot be
+        used is in the dated cache of its end, so pinning that end would reuse it for good:
+        the next pass takes its own end and asks the vendor again. The file goes when the
+        coverage freezes."""
+        path = self.coverage_pending_path(study)
+        old = _read_json_object(path)
+        reasons = sorted(str(r) for r in rep.get("reasons") or []) or ["no reason recorded"]
+        failed = sorted(str(s) for s in rep.get("failed_symbols") or [])
+        pin = bool(failed or rep.get("not_requested_symbols"))
+        before = old.get("failed_symbols") if old.get("end") == end.isoformat() else None
+        before = before if isinstance(before, dict) else {}
+        key = hashlib.sha256(json.dumps([re.sub(r"[\d.,]+", "#", " ".join(reasons)), failed]).encode()).hexdigest()
+        pushed = [str(k) for k in old.get("pushed") or []]
+        replace_atomic(path, json.dumps({
+            "study": file_name(study), "end": end.isoformat() if pin else None, "at": self.now_utc.isoformat(),
+            "reasons": reasons, "failed_symbols": {s: int(before.get(s) or 0) + 1 for s in failed},
+            "pushed": sorted({*pushed, key})}, indent=2, sort_keys=True))
+        how = (f". If a name keeps failing: --release-failed {study} --symbols SYM[,SYM...]"
+               if failed and study in FAILED_RELEASE_STUDIES else "")
+        self.emit(Event(study, "error", push=key not in pushed, detail=(
+            f"coverage refused (end {end}{', pinned' if pin else ''}): " + "; ".join(reasons) + f"; nothing frozen, retried next pass{how}")))
+
+    def released_failed(self, study: str, end: date) -> List[str]:
+        entry = _read_json_object(self.studies_dir / FAILED_RELEASES_FILE).get(study)
+        if not isinstance(entry, dict) or entry.get("end") != end.isoformat():
+            return []
+        return sorted(str(s) for s in entry.get("symbols") or [])
+
     def freeze_coverage(self, study: str) -> Optional[Dict[str, Any]]:
-        end = pinned_end(self.now_utc)
-        argv = self.argv(study, end, "--coverage-only")
+        end = self.coverage_end(study)
+        gone = self.released_failed(study, end) if study in FAILED_RELEASE_STUDIES else []
+        argv = self.argv(study, end, "--coverage-only",
+                         *(("--released-failed-symbols", ",".join(gone)) if gone else ()))
         if self.dry_run:
             self.emit(Event(study, "waiting", f"would run coverage: {' '.join(argv)}", push=False))
             return None
         code, rep, out = self.run(argv)
+        if code == bt.FREEZE_REFUSED_EXIT and rep and rep.get("coverage_refused"):
+            self.log_coverage_refused(study, end, rep)
+            return None
         if code not in (0, 2) or rep is None:
             self.emit(Event(study, "error", f"coverage pass failed (exit {code}); retried next pass"))
             return None
@@ -443,7 +539,9 @@ class Scheduler:
         record = {"study": file_name(study), "frozen_at": self.now_utc.isoformat(), "end": end.isoformat(),
                   "exit_code": code, "short_rebalances": short, "argv": argv, "report": rep}
         path = self.coverage_path(study)
-        if not write_once(path, json.dumps(bt._jsonable(record), indent=2, sort_keys=True)):
+        wrote = write_once(path, json.dumps(bt._jsonable(record), indent=2, sort_keys=True))
+        self.coverage_pending_path(study).unlink(missing_ok=True)
+        if not wrote:
             return self.coverage_record(study)
         # L4 trades its ten ETFs, not the 500-name stock universe: "short" is a month with an ETF data gap.
         shortfall = ("rebalance months with an ETF data gap (its ten ETFs)" if study == "l4"
@@ -477,10 +575,16 @@ class Scheduler:
                                                self.now_utc.isoformat())
             universe_what = ("its ten ETFs (a data gap in an ETF)" if study == "l4"
                              else "the 500-name universe")
+            # Wave 3: a STOP counted on a short universe is not final (lab_guards.coverage_stop).
+            stop = (rec.get("report") or {}).get("stop") if lab_guards.family_of(file_name(study)) in \
+                lab_guards.STOP_FAMILIES else None
+            stop_what = (" and its STOP rule triggered on it (" + "; ".join(map(str, stop.get("reasons") or [])) +
+                         "), which is not final: --release-short accepts this coverage and makes the STOP permanent"
+                         if isinstance(stop, dict) and stop.get("triggered") is True else "")
             self.emit(Event(study, "held", push=first, detail=
                             f"coverage is short of {universe_what} on {rec['short_rebalances']} "
-                            f"{'rebalance months' if study == 'l4' else 'rebalances'}; the read is held until the operator runs "
-                            f"--release-short {study}", path=str(self.coverage_path(study))))
+                            f"{'rebalance months' if study == 'l4' else 'rebalances'}{stop_what}; the read is held until the "
+                            f"operator runs --release-short {study}", path=str(self.coverage_path(study))))
             return None, "short coverage held"
         frozen_at = datetime.fromisoformat(rec["frozen_at"])
         cooling = max(int(self.cooling_days), int(STUDY_COOLING_DAYS.get(study, 0)))
@@ -491,9 +595,10 @@ class Scheduler:
     def stopped(self, study: str) -> bool:
         """Whether ``study``'s **frozen** coverage triggered its STOP rule (wave 3 only,
         ``lab_guards.coverage_stop``). The coverage is write-once, so this is permanent: the read
-        never runs, whatever is held, released or refetched later. Recorded once (one guards-log
-        line ``"<file> stopped (coverage STOP rule)"``, never ``"<file> frozen"``, so no read date
-        is set) and pushed once (a write-once marker); later passes only wait, quietly."""
+        never runs, whatever is held, released or refetched later. A STOP on a short coverage is
+        not final until ``--release-short`` accepts it (it stays held until then). Recorded once
+        (one guards-log line ``"<file> stopped (coverage STOP rule)"``, never ``"<file> frozen"``,
+        so no read date is set) and pushed once (a write-once marker); later passes only wait."""
         name = file_name(study)
         stop = lab_guards.coverage_stop(self.output_dir, name)
         if stop is None:
@@ -525,7 +630,60 @@ class Scheduler:
             return None, "L9's frozen coverage has no common start"
         return str(start), None
 
+    def refused_path(self, study: str) -> Path:
+        return refused_path(self.output_dir, study)
+
+    def read_inputs(self, study: str, end: date) -> Dict[str, Optional[str]]:
+        """SHA-256 of the files a refused read's reasons can come from (``None`` = absent): its
+        frozen coverage, its dated vendor caches, its ``--release-short`` entry, and for a
+        sector-ranked group the sector map. Bars are left out (the store changes every night):
+        when bars were the reason, the operator releases the read."""
+        paths = [self.coverage_path(study)]
+        paths += [Path(self.cache_dir) / f"{name}_{end.isoformat()}.pkl"
+                  for _flag, name in (*([EXTRA_CACHES[study]] if study in EXTRA_CACHES else []),
+                                      *MORE_CACHES.get(study, ()))]
+        if study in bt.SECTOR_MAP_STUDIES:
+            paths.append(bt.SECTOR_CSV)
+        out = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() if p.exists() else None for p in paths}
+        return {**out, "release_short": json.dumps(self.releases().get(study), sort_keys=True)}
+
+    def refusal_key(self, study: str, end: date) -> Optional[Dict[str, Any]]:
+        """What must be unchanged for a refused read to be the same run again; ``None`` when
+        the code revision or an input cannot be read (then it is always retried)."""
+        rev = self.revision()
+        if not rev:
+            return None
+        try:
+            return {"end": end.isoformat(), "revision": rev, "inputs": self.read_inputs(study, end)}
+        except OSError as exc:
+            logger.warning("%s: the read's inputs could not be hashed: %s", study, exc)
+            return None
+
+    def refusal_repeats(self, study: str, end: date) -> bool:
+        """Whether the read was refused :data:`REFUSALS_BEFORE_HOLD` passes in a row for the same
+        reasons and nothing it depends on has changed since."""
+        rec = _read_json_object(self.refused_path(study))
+        if int(rec.get("count") or 0) < REFUSALS_BEFORE_HOLD:
+            return False
+        return rec.get("key") is not None and rec["key"] == self.refusal_key(study, end)
+
+    def count_refusal(self, study: str, end: date, reasons: List[str]) -> bool:
+        """Record a refused read; True when it now repeats and will not be run again."""
+        key = self.refusal_key(study, end)
+        old = _read_json_object(self.refused_path(study))
+        same = key is not None and old.get("key") == key and old.get("reasons") == sorted(reasons)
+        count = int(old.get("count") or 0) + 1 if same else 1
+        replace_atomic(self.refused_path(study), json.dumps(
+            {"study": file_name(study), "at": self.now_utc.isoformat(), "key": key, "reasons": sorted(reasons),
+             "count": count}, indent=2, sort_keys=True))
+        return count >= REFUSALS_BEFORE_HOLD
+
     def freeze_read(self, study: str, end: date, guard_start: Optional[str]) -> bool:
+        if carries_own_lottery(study) and self.refusal_repeats(study, end):
+            self.emit(Event(study, "waiting", "freeze refused again and again for the same reasons on the same "
+                            "code and inputs; not re-run until one changes or the operator runs "
+                            f"--release-refused {study}", push=False))
+            return False
         # A wave-2 or wave-3 read carries its own 200-draw guard; L9's start only places its
         # (log-only) e_t_vs_equal_weight block, so it is passed when known.
         extra = ("--freeze",) + (("--guard-window-start", guard_start) if guard_start else ())
@@ -539,6 +697,11 @@ class Scheduler:
             short = (self.coverage_record(study) or {}).get("short_rebalances")
             if isinstance(short, int) and not isinstance(short, bool):
                 argv += ["--released-short-rebalances", str(short)]
+        if study in FAILED_RELEASE_STUDIES:
+            # The names its frozen coverage counted as having no rows, whatever is released since.
+            gone = ((self.coverage_record(study) or {}).get("report") or {}).get("released_failed_symbols")
+            if gone:
+                argv += ["--released-failed-symbols", ",".join(map(str, gone))]
         if self.dry_run:
             self.emit(Event(study, "waiting", f"would freeze the read: {' '.join(argv)}", push=False))
             return False
@@ -551,10 +714,11 @@ class Scheduler:
                 self.log_pit_review(study, rep or {})
                 return False
             if code == bt.FREEZE_REFUSED_EXIT:
-                self.log_freeze_refused(study, rep or {})
+                self.log_freeze_refused(study, rep or {}, end)
                 return False
             self.emit(Event(study, "error", f"the read did not freeze (exit {code}); retried next pass"))
             return False
+        self.refused_path(study).unlink(missing_ok=True)
         self.emit(Event(study, "read_frozen", read_summary(rep or {}), str(self.read_path(study))))
         # The read date (execution/lab_eligibility.py::read_date reads the first
         # "<file> frozen" line) is fixed in the pass that froze the read, never
@@ -623,11 +787,12 @@ class Scheduler:
             f"({'; '.join(reasons) or 'no reason recorded'}); nothing frozen. Not retried until the "
             f"operator runs --release-pit-coverage {study}")))
 
-    def log_freeze_refused(self, study: str, rep: Dict[str, Any]) -> None:
+    def log_freeze_refused(self, study: str, rep: Dict[str, Any], end: Optional[date] = None) -> None:
         """Operator decision 4(a), 2026-11-30: ``lab_backtest`` refused to freeze
         an L7/L8 read because a member's vendor fetch failed. One guards-log line
         ``"<file> freeze refused"`` (never ``"<file> frozen"``, so no read date is
-        set) and one error push; retried on the next pass."""
+        set) and one error push; retried on the next pass. A pre-freeze check of an own-lottery
+        family that repeats (:meth:`count_refusal`) says so and is not re-run."""
         fetch = rep.get("fetch") if isinstance(rep.get("fetch"), dict) else {}
         counts = {k: {"requested": v.get("requested"), "failed": v.get("failed")}
                   for k, v in fetch.items() if isinstance(v, dict) and "failed" in v}
@@ -643,8 +808,12 @@ class Scheduler:
                 fh.write(json.dumps(line, sort_keys=True) + "\n")
         if reasons:
             wave = lab_guards.family_label(lab_guards.family_of(file_name(study)) or "wave2", "-")
+            stops = (end is not None and not self.dry_run and carries_own_lottery(study)
+                     and self.count_refusal(study, end, reasons))
+            then = (f"the same as the last pass, on the same code and inputs, so it is not re-run until one changes "
+                    f"or the operator runs --release-refused {study}" if stops else "retried next pass")
             self.emit(Event(study, "error", f"freeze refused: a {wave} pre-freeze check failed ("
-                                            + "; ".join(reasons) + "); nothing frozen, retried next pass"))
+                                            + "; ".join(reasons) + f"); nothing frozen, {then}"))
             return
         detail = "; ".join(f"{k} {v['failed']} of {v['requested']} failed" for k, v in counts.items()) or "unknown"
         self.emit(Event(study, "error", f"freeze refused: a member's vendor fetch failed ({detail}); nothing "
@@ -927,6 +1096,54 @@ def release_short(output_dir: Path, study: str, now_utc: datetime) -> Path:
     return path
 
 
+def coverage_pending_path(output_dir: Path, study: str) -> Path:
+    """The state of a refused wave-3 coverage pass (:meth:`Scheduler.log_coverage_refused`)."""
+    return Path(output_dir) / "lab_studies" / f".coverage_pending_{file_name(study)}"
+
+
+def refused_path(output_dir: Path, study: str) -> Path:
+    """The state of a refused read (:meth:`Scheduler.count_refusal`)."""
+    return Path(output_dir) / "lab_studies" / f".freeze_refused_{file_name(study)}"
+
+
+def release_failed(output_dir: Path, study: str, symbols: Sequence[str], now_utc: datetime,
+                   reason: str = "") -> Path:
+    """The operator's release of names whose vendor fetch keeps failing: from the next pass they
+    count as having no rows in ``study``'s coverage and read, which both list them. Only names
+    that failed on the last refused coverage pass can be released, all or none (``ValueError``),
+    and only before the coverage freezes. Never automatic."""
+    names = sorted({str(s).strip().upper() for s in symbols if str(s).strip()})
+    if not names:
+        raise ValueError("no symbol named (--symbols SYM[,SYM...])")
+    studies = Path(output_dir) / "lab_studies"
+    if (studies / f"{file_name(study)}_coverage.json").exists():
+        raise ValueError(f"{study}'s coverage is already frozen; nothing can be released")
+    pending = _read_json_object(coverage_pending_path(output_dir, study))
+    failed = pending.get("failed_symbols") or {}
+    wrong = [s for s in names if s not in failed]
+    if wrong or not pending.get("end"):
+        raise ValueError(f"{', '.join(wrong or names)} did not fail on {study}'s last refused coverage pass "
+                         f"(failed: {', '.join(sorted(failed)) or 'none'})")
+    path = studies / FAILED_RELEASES_FILE
+    data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}  # unreadable: raise, change nothing
+    old = data.get(study) or {}
+    keep = old.get("symbols") or [] if old.get("end") == pending["end"] else []
+    data[study] = {"end": pending["end"], "symbols": sorted({*keep, *names}),
+                   "log": [*(old.get("log") or []), {"released_at": now_utc.isoformat(), "end": pending["end"],
+                                                     "symbols": names, "reason": reason or "no reason given"}]}
+    replace_atomic(path, json.dumps(data, indent=2, sort_keys=True))
+    return path
+
+
+def release_refused(output_dir: Path, study: str) -> bool:
+    """Let a read that is no longer re-run (the same refusal twice) run again at the next pass.
+    False when nothing was recorded."""
+    path = refused_path(output_dir, study)
+    had = path.exists()
+    path.unlink(missing_ok=True)
+    return had
+
+
 def release_pit_coverage(output_dir: Path, study: str, now_utc: datetime) -> Path:
     """The operator's release of a ``bring_to_operator`` PIT verdict: a write-once
     file, so the next pass freezes with ``--accept-pit-coverage``. It never overrides
@@ -1005,10 +1222,17 @@ def build_parser() -> argparse.ArgumentParser:
                      help="hold a study's read (its coverage still freezes) until --unhold")
     ops.add_argument("--unhold", choices=GROUP_ORDER + (LOTTERY,), default=None,
                      help="lift an operator hold; the read runs at the next pass if nothing else holds it")
+    ops.add_argument("--release-failed", choices=FAILED_RELEASE_STUDIES, default=None,
+                     help="operator only, with --symbols: count names whose vendor fetch keeps failing as having no "
+                          "rows in this study's coverage and read; refuses a name that did not fail")
+    ops.add_argument("--release-refused", default=None,
+                     choices=tuple(s for s in GROUP_ORDER if carries_own_lottery(s)),
+                     help="run a read again that was refused twice for the same reasons")
+    p.add_argument("--symbols", default="", metavar="SYM[,SYM...]", help="with --release-failed: the names")
     p.add_argument("--release-pit-coverage", choices=("l8",), default=None,
                    help="operator only: let L8's read freeze although its point-in-time check said "
                         "bring_to_operator (thin market-value coverage); never overrides an abort")
-    p.add_argument("--reason", default="", help="with --hold: why (shown in the held push)")
+    p.add_argument("--reason", default="", help="with --hold or --release-failed: why (recorded)")
     return p
 
 
@@ -1026,6 +1250,18 @@ def main(argv: Optional[Sequence[str]] = None, *, runner: Optional[Runner] = Non
         return 0
     if args.release_short:
         print(f"released {args.release_short}: {release_short(output_dir, args.release_short, now)}")
+        return 0
+    if args.release_failed:
+        try:
+            path = release_failed(output_dir, args.release_failed, args.symbols.split(","), now, args.reason)
+        except ValueError as exc:
+            print(f"not released: {exc}", file=sys.stderr)
+            return 1
+        print(f"released {args.release_failed}'s failed symbols {args.symbols}: {path}")
+        return 0
+    if args.release_refused:
+        had = release_refused(output_dir, args.release_refused)
+        print(f"{args.release_refused}: " + ("its read runs again at the next pass" if had else "no refused read recorded"))
         return 0
     if args.hold:
         print(f"held {args.hold}: {hold(output_dir, args.hold, now, args.reason)}")

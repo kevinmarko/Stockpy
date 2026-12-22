@@ -391,6 +391,11 @@ def test_mutation_without_wave3_in_the_tuple_a_stopped_read_would_freeze(without
 
 def _main(env, monkeypatch, rep, *extra):  # noqa: F811
     monkeypatch.setattr(bt, "run_l15", lambda *a, **k: rep)
+    monkeypatch.setattr(bt, "wave3_input_problems", lambda *a, **k: [])  # its rows are canned too
+    path = lg.coverage_path(env["out"], WAVE3["l15"])
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"report": {"stop": {"triggered": False, "window_start": "2008-01-01"},
+                                           "data": {"end": "2018-06-30"}}}))
     argv = ["--study", "l15", "--end", "2018-06-30", "--db", str(env["db"]), "--exclude-file", str(env["exclude"]),
             "--output-dir", str(env["out"]), "--json", "--freeze", *extra]
     code = bt.main(argv, fetch=env["fetch"], harness_cls=FakeHarness, events_fetch=lambda s: [])

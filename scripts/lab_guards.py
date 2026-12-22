@@ -74,6 +74,8 @@ OWN_LOTTERY_FAMILIES: Tuple[str, ...] = ("wave2", "wave3")
 #: (:func:`coverage_stop`). Wave 2's L11 keeps its own ``stop_rule`` block, not read here.
 STOP_FAMILIES: Tuple[str, ...] = ("wave3",)
 #: A read's ``primary_read.metric`` when its primary metric is alpha against the control.
+#: The operator's ``--release-short`` record, written by ``scripts/lab_scheduler.py``.
+RELEASES_FILE = "lab_scheduler_releases.json"
 ALPHA_METRIC = "alpha_vs_control"
 #: The corrected false-adoption bounds reported beside every read (note of 2026-12-08, later):
 #: Holm keeps each family's chance of any false adoption at or below alpha; the union bound
@@ -146,17 +148,40 @@ def coverage_path(output_dir: Path, name: str) -> Path:
     return Path(output_dir) / "lab_studies" / f"{name}_coverage.json"
 
 
+def short_released(output_dir: Path, name: str) -> bool:
+    """Whether the operator released ``name``'s short coverage (``--release-short``). An
+    unreadable releases file is no release."""
+    try:
+        data = json.loads((Path(output_dir) / "lab_studies" / RELEASES_FILE).read_text(encoding="utf-8"))
+        return isinstance(data, dict) and str(name).split("_", 1)[0] in data
+    except FileNotFoundError:
+        return False
+    except Exception as exc:  # noqa: BLE001 -- fail closed: not released
+        logger.warning("releases file unreadable (%s): nothing is released", exc)
+        return False
+
+
+def coverage_short(record: Dict[str, Any]) -> int:
+    """How many rebalances a coverage record says were short of the universe size."""
+    blocks = (record, (record.get("report") or {}).get("universe") or {})
+    return max(int(b.get("short_rebalances") or 0) for b in blocks)
+
+
 def coverage_stop(output_dir: Path, name: Optional[str]) -> Optional[Dict[str, Any]]:
     """The STOP verdict of ``name``'s **frozen** coverage (``{"reasons", "frozen_at"}``), or
     ``None``. Only wave 3 (:data:`STOP_FAMILIES`): the coverage is write-once, so a STOP in it
     is permanent and the read never runs. Only a real ``True`` counts: an unreadable file or a
-    missing verdict is not a STOP (the group stays unresolved)."""
+    missing verdict is not a STOP (the group stays unresolved). A STOP counted on a short
+    universe is not final either, until the operator accepts that coverage with
+    ``--release-short``: the shortfall itself may have caused it."""
     if family_of(name) not in STOP_FAMILIES:
         return None
     try:
         rec = json.loads(coverage_path(output_dir, str(name)).read_text(encoding="utf-8"))
         stop = rec["report"]["stop"]
         if stop["triggered"] is not True:
+            return None
+        if coverage_short(rec) > 0 and not short_released(output_dir, str(name)):
             return None
         reasons = stop.get("reasons")
         return {"reasons": [str(r) for r in reasons] if isinstance(reasons, list) and reasons

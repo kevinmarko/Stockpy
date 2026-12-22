@@ -7,6 +7,8 @@ The registered thresholds need 250 to 500 names, so ``small`` lowers them for 30
 """
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 from datetime import date, datetime, timezone
 from pathlib import Path
@@ -113,6 +115,19 @@ def _run(w3, study, *extra, **kw):
     kw.setdefault("sector_of", SECTORS)
     kw.setdefault("fetch", w3["fetch"])
     return bt.main(argv, harness_cls=FakeHarness, **kw)
+
+
+def _cover(w3, study, **kw):
+    """Freeze ``study``'s coverage pass, as the scheduler does before any read. Returns its report."""
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        assert _run(w3, study, "--coverage-only", **kw) in (0, 2)
+    rep = json.loads(buf.getvalue())
+    path = lg.coverage_path(w3["out"], WAVE3[study])
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"study": WAVE3[study], "frozen_at": "2007-11-01T03:00:00+00:00", "end": END,
+                                "short_rebalances": rep["universe"]["short_rebalances"], "report": rep}))
+    return rep
 
 
 def _json(capsys):
@@ -368,6 +383,7 @@ def test_no_arm_fills_before_the_registered_window(small, monkeypatch):
 # ---------------------------------------------------------------------------
 
 def test_freeze_with_the_real_200_draws_round_trips_through_the_guards(w3, small, capsys):
+    _cover(w3, "l14")
     assert _run(w3, "l14", "--freeze") == 0
     capsys.readouterr()
     rep = json.loads(_frozen(w3, "l14").read_text())
@@ -381,6 +397,7 @@ def test_freeze_with_the_real_200_draws_round_trips_through_the_guards(w3, small
 
 @pytest.mark.parametrize("study", STUDIES)
 def test_a_clean_read_freezes_once(w3, small, measured, capsys, study):
+    _cover(w3, study)
     assert _run(w3, study, "--freeze") == 0
     before = _frozen(w3, study).read_bytes()
     capsys.readouterr()
@@ -394,18 +411,22 @@ def test_a_clean_read_freezes_once(w3, small, measured, capsys, study):
 ])
 def test_a_partial_fetch_refuses_the_freeze_before_any_book(w3, small, capsys, monkeypatch, study, kw):
     _no_books(monkeypatch)
+    _cover(w3, study)
     assert _run(w3, study, "--freeze", **kw) == bt.FREEZE_REFUSED_EXIT
     assert _json(capsys)["freeze_refused"] is True and not _frozen(w3, study).exists()
 
 
 def test_l14_with_an_empty_sector_map_is_not_frozen(w3, small, measured, capsys):
+    _cover(w3, "l14")
     assert _run(w3, "l14", "--freeze", sector_of={}) == bt.FREEZE_REFUSED_EXIT
+    assert any("sector map is empty" in r for r in _json(capsys)["reasons"])
     assert not _frozen(w3, "l14").exists()
 
 
 @pytest.mark.parametrize("study", STUDIES)
 def test_an_unavailable_lottery_an_errored_gate_or_a_short_universe_is_not_frozen(w3, small, capsys, monkeypatch,
                                                                                   few_draws, study):
+    _cover(w3, study)
     assert _run(w3, study, "--freeze") == bt.FREEZE_REFUSED_EXIT  # three draws are not the registered 200
     assert any("lottery" in r for r in _json(capsys)["reasons"])
     monkeypatch.setattr(FakeHarness, "run", wx.raiser("disk full"))
@@ -419,6 +440,7 @@ def test_an_unavailable_lottery_an_errored_gate_or_a_short_universe_is_not_froze
 
 @pytest.mark.parametrize("study", STUDIES)
 def test_a_lottery_build_failure_raises_and_freezes_nothing(w3, small, monkeypatch, study):
+    _cover(w3, study)
     monkeypatch.setattr(bt, "wave2_lottery_books", wx.raiser("lottery build failed"))
     assert _run(w3, study, "--freeze") == 1
     assert not _frozen(w3, study).exists()
@@ -514,6 +536,8 @@ def test_the_dividends_fetch_tells_a_failure_from_an_empty_list(monkeypatch):
                                             ("l16", "--dividends-cache", "dividends")])
 def test_a_refused_job_exits_75_with_nothing_fetched_or_written(w3, small, monkeypatch, study, flag, key):
     cache = w3["tmp"] / "rows.pkl"
+    _cover(w3, study)
+    w3[key].calls.clear()
 
     def admit(name, estimates, **kw):
         # The bars' own job is admitted; only the vendor rows' job is refused.
@@ -525,7 +549,7 @@ def test_a_refused_job_exits_75_with_nothing_fetched_or_written(w3, small, monke
     assert w3[key].calls == [] and not cache.exists() and not _frozen(w3, study).exists()
 
 
-def test_l15_reads_l13s_cache_for_the_same_end_only_and_writes_only_its_own(admits, tmp_path):
+def test_l15_reads_l13s_cache_for_the_same_end_only_and_writes_every_row_to_its_own(admits, tmp_path):
     peer, own = tmp_path / "l13.pkl", tmp_path / "l15.pkl"
     bt.load_l13_events(NAMES[:3], END, fetch=Rows(_reports), cache=peer)
     before = peer.read_bytes()
@@ -534,7 +558,7 @@ def test_l15_reads_l13s_cache_for_the_same_end_only_and_writes_only_its_own(admi
     assert fetch.calls == ["S03"] and out["stats"]["from_peer_cache"] == 3
     assert admits["calls"][-1][0] == "lab_backtest:l15_events" and set(admits["calls"][-1][1]) == {"S03"}
     assert out["rows"]["S00"] == _reports("S00")
-    assert peer.read_bytes() == before and set(pd.read_pickle(own)["items"]) == {"S03"}
+    assert peer.read_bytes() == before and set(pd.read_pickle(own)["items"]) == set(NAMES[:4])
     stale = Rows(_reports)
     bt.load_l13_events(NAMES[:3], "2007-11-30", fetch=stale, study="l15", peer_cache=peer)
     assert stale.calls == NAMES[:3]
