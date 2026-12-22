@@ -1666,6 +1666,8 @@ and that cycle and the next ones send only what is left (sells first). The live 
 hourly (`ORCHESTRATOR_INTERVAL_SECONDS=3600`), so the first rebalance (2026-12-01 under the 2026-11-30 move) (about 950 orders if
 every stock arm trades) spreads over the first regular-hours cycles at the lab's own limit of
 `PAPER_LAB_MAX_ORDER_RATE_PER_MIN` (60) orders a minute; the main account's limit (10) is unchanged.
+The forward-test, module and rule-arm sleeves have their own limit too,
+`PAPER_SLEEVES_MAX_ORDER_RATE_PER_MIN` (60, since 2026-12-22). Set it to 10 to restore the old pacing.
 It never trades pre/post, a paused sleeve, or a sleeve whose stops were not evaluated for the last
 session.
 

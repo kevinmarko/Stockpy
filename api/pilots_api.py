@@ -5832,6 +5832,8 @@ _PAPER_BROKER_GROUPS = [
         [
             ("PAPER_SLEEVES_LEDGER_ENABLED", "bool", {}),
             ("PAPER_SLEEVES_STARTING_CASH", "float", {"min": 1000.0, "max": 10000000.0, "step": 1000.0}),
+            # The sleeves' own order rate (settings.py: ge=1, le=600).
+            ("PAPER_SLEEVES_MAX_ORDER_RATE_PER_MIN", "int", {"min": 1, "max": 600, "step": 1}),
         ],
     ),
     (

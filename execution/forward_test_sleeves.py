@@ -986,8 +986,8 @@ async def run_forward_tests(
             logger.info("forward test: sleeve orders skip the risk checks %s "
                         "(FORWARD_TEST_SKIP_REGIME_GATES)", ", ".join(sorted(risk_skip)))
         if not led.switched:
-            om_main = OrderManager(broker, dry_run=dry_run, risk_gate=PreTradeRiskGate(),
-                                   risk_skip=risk_skip)
+            gate = PreTradeRiskGate(max_order_rate_per_min=slg.sleeve_order_rate())
+            om_main = OrderManager(broker, dry_run=dry_run, risk_gate=gate, risk_skip=risk_skip)
 
             def _om(_ledger: str) -> Any:
                 return om_main
@@ -999,7 +999,7 @@ async def run_forward_tests(
             if pacer is None:
                 from execution.priority_queue import RateWindowPacer
 
-                pacer = RateWindowPacer(getattr(settings, "MAX_ORDER_RATE_PER_MIN", None))
+                pacer = RateWindowPacer(slg.sleeve_order_rate())
         results: Dict[str, List[Dict[str, Any]]] = {}
         # Short collateral: a new long BUY may spend only the cash beyond
         # every sleeve short's buy-back reserve, tracked through this run's
