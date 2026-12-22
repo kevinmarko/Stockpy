@@ -553,3 +553,33 @@ result that is neither. Run 12 more months, no change, read again.
      items 1 to 3. The operator is shown the new counts before the change merges, which is what the week was for.
   **Unchanged:** the universe, the features, the models, the labels, the IC gate (t > 3), the 80% floors, costs, the
   gate, the dates and every other rule.
+- 2026-12-22, fifth note (a disclosure written before L2's backtest read; nothing above is edited and no code, input,
+  floor, date or rule changes. No L2 model, book or result has been produced or seen; the counts below come from the
+  coverage pass's own saved filings and prices, with no return, label or fit computed).
+  1. **2017 clears the floor only through nine broken values.** The coverage of the fourth note counts 4,808 of 6,000
+     name-months with a book-to-market in 2017 (80.13%). Nine of them rest on a share count that cannot be right:
+
+     | Name | Signal days | Share count filed | Implied market value | FMP's value |
+     |------|-------------|-------------------|----------------------|-------------|
+     | FTI | 4: 2017-01-31 to 2017-04-28 | 1 | $66 to $74 | $11.5bn to $12.8bn |
+     | BKR | 5: 2017-07-31 to 2017-11-30 | 100 | $5,247 to $6,511 | $12.7bn to $15.8bn |
+
+     Without them 2017 is 4,799 of 6,000, **79.98%, below the 80% floor**; every later year still clears it (2018:
+     81.97%). Had these values been treated as missing, item 4 of the third note would have kept the start at 2019-01.
+  2. **Why the share check passes them.** It compares the count with an average in the same filing. Both numbers are
+     equally tiny there, so they agree. These look like filings made around a merger, before the listed company's real
+     shares existed (inferred, not verified in the filings' text). The same pattern, an implied market value under
+     $10 million, occurs in 37 name-months in all: FTI 4, BKR 14 (to 2018-08-31), LIN 8 (2018), AMCR 1 (2019) and
+     VTRS 10 (2020-05-29 to 2021-02-26).
+  3. **US-listed foreign shares.** One US share can stand for several ordinary shares, but the market value multiplies
+     the ordinary count by the US price. Against FMP's values the market value is about 5 times too large for TSM (96
+     name-months), HSBC (52) and UMC (10), about 2 times for SHEL (45) and TS (14), and about 13 times for ONC (16),
+     all from 2018 on, so their book-to-market is too low by the same factor. This list is names found more than 1.8
+     times above FMP's value; it is not proven complete.
+  4. **Size.** Items 2 and 3 are 37 and 233 of about 79,800 name-months with a book-to-market from 2010. The feature is
+     a rank within the month, so a broken value puts its name at the wrong place in the ranking but cannot stretch the
+     scale. The effect on the result is not measured.
+  5. **Operator decision of 2026-12-22.** Shown items 1 and 3 and a recommendation to hold the read, the operator chose
+     to let L2's read run as merged, with the 2017 start. The result is to be read with this note, whatever it shows.
+     The read recomputes the floor from its own inputs, so it may still refuse.
+  **Unchanged:** everything. A later fix of either error would need its own dated note and would not re-run a frozen read.
