@@ -500,3 +500,25 @@ result that is neither. Run 12 more months, no change, read again.
   5. **Disclosed edit.** The amendment was committed before its code (`3c5f84d1`), then the first sentence of its item 4 was
      reworded in the code's commit (`9f241be4`) to state "Planned n" in the form the registry test reads. The number, 96
      months, did not change. Both commits are in this change's pull request, which main receives as one squashed commit.
+
+- 2026-12-22, third note (operator decisions "Yes, fix both" and "2017 if the fix clears 80%"; a measurement amendment
+  before L2's backtest read. No L2 model, book or result has been produced or seen; the refused reads computed forward
+  returns in memory and nothing else, as the note above discloses. Nothing above is edited).
+  1. **Book equity.** It is the latest-period-end value of us-gaap `StockholdersEquity` or of us-gaap
+     `StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest` less `MinorityInterest` (when that is
+     reported for the same period end; otherwise the including figure as filed, which overstates the parent's share by
+     the minority interest). A tie goes to `StockholdersEquity`. With neither, ifrs-full
+     `EquityAttributableToOwnersOfParent`, as before. Reason: CAT, PG, VZ, T, ADM and others file only the including
+     concept at SEC.
+  2. **Sector labels.** A name with no label in `forecasting/data/ticker_sectors.csv` takes FMP's `/profile` sector
+     from `forecasting/data/ticker_sectors_l2_supplement.csv`, which only L2 reads. The shared file and every other
+     group are unchanged. The labels are today's, not point in time, as the shared file's are. A name FMP gives no
+     sector stays unlabeled.
+  3. **Share counts.** Book-to-market's share count passes the same-filing check L8 registered today
+     ([l8_value.md](l8_value.md), note of 2026-12-22, items 1 and 2); a name that fails it has no book-to-market that
+     month (`share_mismatch` or `no_share_check`), never a filled value.
+  4. **Start.** The walk-forward returns to the registered 2017-01 if the coverage pass, with items 1 to 3, shows both
+     the book-to-market and the quality floor (80%, unchanged) met in every walk-forward year from 2017. Otherwise it
+     stays 2019-01. This is decided from coverage alone, before any result.
+  **Unchanged:** the universe, the features, the models, the labels, the IC gate (t > 3), the 80% floors, costs, gate,
+  dates and every other rule.

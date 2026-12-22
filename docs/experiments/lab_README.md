@@ -1357,3 +1357,8 @@ on one bar series, with a re-score tool) once that lands.
   decision: L2's walk-forward starts in 2019, not 2017, because 2017 and 2018 miss its registered 80% coverage floor. The
   floor and the IC bar (t > 3) stay. No L2 return has been seen. Detail and cost in power:
   [l2_ml_ranker.md](l2_ml_ranker.md), note of the same date.
+- 2026-12-22, later still (L2 and L8 only; nothing above is edited; no other group's rule changes). Operator decisions:
+  measurement fixes before either read. L8's FMP market-value screen becomes a same-filing share-count check and its
+  point-in-time check a coverage check; L2 reads a second equity concept, its own sector supplement and the same
+  share-count check, and returns to a 2017 start only if that clears the 80% floors. No return of either group has been
+  seen. Detail: [l8_value.md](l8_value.md) and [l2_ml_ranker.md](l2_ml_ranker.md), notes of the same date.

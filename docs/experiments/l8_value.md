@@ -473,3 +473,40 @@ Anything else. Run 12 more months with no change, read again.
   - One lookahead guard was added to the shared reader. A cover date later than the count's filed date (a
     source-data error EDGAR occasionally carries) is capped at the filed date. A split index after the filing is
     therefore never read. No rule changes.
+
+- 2026-12-22 (operator decision "Yes, fix both"; a measurement amendment before L8's backtest read; written before any
+  return of this group was computed. The read is not frozen: the point-in-time check aborted it on 2026-12-04. Nothing
+  above is edited).
+  - **Why.** The abort came from check (B): the FMP market-value mismatch rate was 5 to 13% a year from 2010 to 2018.
+    Most of those name-days had no split or unit explanation, and FMP's history for names with later spin-offs (HPQ,
+    EBAY) looks adjusted after the fact. A sample of SEC filings (no returns) showed those names' own filings are
+    consistent. So the FMP history, not the filings, is the weaker source.
+  - **1. The share-class screen becomes a same-filing check.** It replaces item 1 of the 2026-11-30 note. The share
+    count L8 uses (`share_count_one_filing`) is compared with the average share count reported in the **same filing**
+    (same filed date). The averages read are us-gaap `WeightedAverageNumberOfSharesOutstandingBasic`,
+    `WeightedAverageNumberOfDilutedSharesOutstanding`, `WeightedAverageNumberOfShareOutstandingBasicAndDiluted` (also
+    spelled `...SharesOutstandingBasicAndDiluted`), `WeightedAverageLimitedPartnershipUnitsOutstanding` and
+    `...Diluted`, and ifrs-full `WeightedAverageShares`. For each, the positive value with the latest period end, and
+    of those the shortest period. The ratio count / average closest to 1 must lie within 1.25 either way, else the name
+    is not ranked (`share_mismatch`). With no positive average in the filing it is not ranked either
+    (`no_share_check`, fail closed).
+  - **2. A mis-scaled average is excused.** Filers sometimes tag the average in thousands or millions. A name outside
+    the band still passes when (a) the ratio times 10^3, 10^-3, 10^6 or 10^-6 is inside the band, and (b) the count is
+    within the band of the median count of the up to four latest earlier filings that pass item 1 directly. With no
+    such earlier filing it is not ranked.
+  - **3. The point-in-time check becomes a share-check coverage check.** It replaces item 4 of the 2026-11-30 note and
+    the gate of 2026-12-02. The new check reads no external history, so check (A) is dropped and nothing aborts. Per
+    year from 2010, with the registered numbers unchanged: (B) a mismatch rate above 5% of names checked, or (C) a
+    no-check rate above 10% of names reaching the check, is `bring_to_operator`; the freeze is held until
+    `--release-pit-coverage l8`. Otherwise `pass`. No checked name in a period is `unmeasurable`, never a pass. The
+    `.pit_abort_l8_value` marker of 2026-12-04 belongs to the replaced check and is removed once, by hand, when this
+    note's code is deployed (the only retry, as registered on 2026-12-02).
+  - **4. What it cannot see.** A count and an average that are both wrong by the same factor; a count of one class, or
+    of issued rather than outstanding shares, within 25% of the average.
+  - **5. Seen before this note was written.** Filings of 348 names (no price, no return): about 16% of a random sample
+    had no average to compare in 2010 and 11% in 2011, above (C)'s 10%. The mismatch rate in that sample was about 4%
+    in 2010, near (B)'s 5%. The thresholds are not moved because of this.
+  - **6. Data.** The EDGAR facts cache now also keeps the average concepts, under a new cache name. L8 no longer
+    fetches FMP market values, in the read or the live sleeve.
+  - **Unchanged.** The universe, E/P, the 400-day age rule, rule 7's split rule, the books, bands, gate, dates and the
+    dates-move rule, the controls and every other rule.
