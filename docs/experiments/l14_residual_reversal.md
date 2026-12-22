@@ -126,3 +126,21 @@ control resembles. No L11, L12 or L13 read existed. No L14 return, rank or score
 ## Dated notes
 
 - 2026-12-21: registered, backtest only, in wave 3 (L14 to L16).
+- 2026-12-21, later (build note; nothing above is edited). Written with the code and before any backtest data was
+  read for this group: **no real bar, sector row, count, return or rank has been read by this code; every test uses
+  synthetic data.** The registered rule is unchanged. Code: `validation/lab_sector_reversal.py`, `scripts/lab_backtest.py::run_l14`
+  (`--study l14`), and its entry in `scripts/lab_scheduler.py`. Choices the text leaves open:
+  1. **Data start 2004-01-01, comparison from 2005-01-01.** The universe rule needs 60 earlier sessions and "there is
+     no warm-up inside the window", so the bars are L7's and L13's existing from2004 set (nothing new is downloaded).
+     No fill of either loser arm is before 2005-01-01; the signal of the week before may supply the first one.
+  2. **Pool**: members of the latest monthly universe with a sector label and all 6 closes of the 5-session window.
+     Sector groups are formed afresh from each week's pool: a sector with at least 5 names stands alone, thinner ones
+     are pooled together, and names left in a pooled group that still has fewer than 5 are ranked by **neither** arm.
+     A group's mean includes the name itself. Both arms rank the same names, so they differ only in the sort key.
+  3. **STOP** counts full calendar years only (every weekly signal of the year is present) whose median weekly pool
+     is at least 250. It is decided from the coverage pass and re-applied by the read before any book is built.
+  4. **The largest-sector share** uses each name's own sector label, not the pooled group. The overlap is the share of
+     `sector_losers`' names that `raw_losers` also holds. The sector map is today's, applied to all of history (stated
+     above); the read records its SHA-256 and is not frozen when the map is empty.
+  5. **Every listed exploratory item is isolated**: one that fails is reported "unavailable" with its error and changes
+     nothing else. The read also carries the wave-2 reads' lottery-null diagnostics. None of these decides anything.

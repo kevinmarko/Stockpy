@@ -1546,3 +1546,22 @@ its own `_limitN` file). The report gives events, upgrades, downgrades and names
 earliest event. One snapshot cannot show point-in-time status; `--diff OLD_SNAPSHOT` counts events dated before the
 old snapshot's date that only the newer snapshot holds (back-filled history). Nothing in the pipeline reads
 `/grades`, no study or lab registry entry exists, and no setting was added. Tests: `tests/test_lab_grades_coverage.py`.
+
+## 31. Paper lab wave 3: `/dividends` for L16, `/earnings` reuse for L15 (2026-12-21)
+
+**L16 `/dividends`** (`scripts/lab_backtest.py::load_l16_dividends`, job `lab_backtest:l16_dividends`): one
+`fmp_client.dividends` call a universe member, full history, in ONE admitted job for the whole missing list. Refused:
+exit 75, nothing fetched or written. The estimate is **60 KB a call, an estimate and not a measurement of this job**:
+the ledger's full-history calls averaged 21 to 24 KB (§15, §19) and a row is about 224 bytes, so 60 KB covers about 265
+rows. About 1,170 names reserve about 70 MB, plus a 10% refetch allowance; at the measured mean the job would use
+about 25 to 28 MB. Replace the estimate with the measured mean after the first real run. Rows go to L16's own dated cache
+`l16_dividends_<end>.pkl` (kind `fmp_dividend_rows`, atomic): a second run for the same end refetches only failures.
+An empty list is a real answer and is cached; a failed call is not.
+
+**L15 `/earnings`**: the same rows as L13, through the same loader (`load_l13_events`, job `lab_backtest:l15_events`,
+estimate 40 KB a call as for L13). It reads, in order, its own dated cache `l15_events_<end>.pkl`, L13's dated cache
+`l13_events_<end>.pkl` (read only, and only when it was fetched for the same end) and the sleeve builder's reuse store
+(read only). Only what is left is fetched. When L13's read and L15's run on different nights, the peer cache does not
+apply and only the store saves calls; with neither, about 1,170 names reserve about 47 MB.
+
+No real run of either job has been made. No new bar history is downloaded: all three groups read the from2004 bars.

@@ -181,9 +181,9 @@ README.md ledger.
 | L11 | Lowest net share issuance per sector (EDGAR share counts) vs the equal-weight universe | backtest only | registered 2026-12-08; wave 2; coverage pass 2026-12-21 (STOP not triggered); books and scheduler entry built 2026-12-21 (read not yet frozen); no paper arm unless a later amendment after a pass says so | [l11_net_issuance.md](l11_net_issuance.md) |
 | L12 | Residual (market-adjusted) 12-1 momentum vs raw 12-1 momentum | backtest only | registered 2026-12-08; wave 2; operator OK to build 2026-12-21 (books, runner, scheduler entry; choices in its dated note; the read is frozen by the nightly scheduler); no paper arm unless a later amendment after a pass says so | [l12_residual_momentum.md](l12_residual_momentum.md) |
 | L13 | Top announcement-return events vs all recent reporters, an L7 replication that needs no analyst estimates | backtest only | registered 2026-12-08; wave 2; coverage pass 2026-12-21 (start 2005-01-01); books and scheduler entry built 2026-12-21, read frozen by the nightly scheduler; no paper arm unless a later amendment after a pass says so | [l13_announcement_return.md](l13_announcement_return.md) |
-| L14 | Last week's biggest losers chosen by sector-adjusted return vs by raw return | backtest only | registered 2026-12-21; wave 3; not built; no paper arm unless a later amendment after a pass says so | [l14_residual_reversal.md](l14_residual_reversal.md) |
-| L15 | Leaving a stock out 35 to 50 trading days after its last report vs always holding it | backtest only | registered 2026-12-21; wave 3; not built; no paper arm unless a later amendment after a pass says so | [l15_earnings_cycle.md](l15_earnings_cycle.md) |
-| L16 | Dividend payers expected to go ex-dividend next month vs all payers | backtest only | registered 2026-12-21; wave 3; not built; no paper arm unless a later amendment after a pass says so | [l16_dividend_month.md](l16_dividend_month.md) |
+| L14 | Last week's biggest losers chosen by sector-adjusted return vs by raw return | backtest only | registered 2026-12-21; wave 3; runner and scheduler entry built 2026-12-21, no real data read yet (the nightly scheduler freezes the coverage pass, then the read unless it stops); no paper arm unless a later amendment after a pass says so | [l14_residual_reversal.md](l14_residual_reversal.md) |
+| L15 | Leaving a stock out 35 to 50 trading days after its last report vs always holding it | backtest only | registered 2026-12-21; wave 3; runner and scheduler entry built 2026-12-21, no real data read yet (the nightly scheduler freezes the coverage pass, then the read unless it stops); no paper arm unless a later amendment after a pass says so | [l15_earnings_cycle.md](l15_earnings_cycle.md) |
+| L16 | Dividend payers expected to go ex-dividend next month vs all payers | backtest only | registered 2026-12-21; wave 3; runner and scheduler entry built 2026-12-21, no real data read yet (the nightly scheduler freezes the coverage pass, then the read unless it stops); no paper arm unless a later amendment after a pass says so | [l16_dividend_month.md](l16_dividend_month.md) |
 
 F3 (does the forecast-alignment signal earn its weight) is not a lab study:
 it is answered by the forecast scoring work in PR #1376 (forecast scoring
@@ -1304,3 +1304,15 @@ on one bar series, with a re-score tool) once that lands.
   5. **What was known.** The frozen reads of L1, L3 to L7 and L9 were public. For L16 a published replication
      covering most of the same years had been seen and shows about no effect in larger stocks since 2012; its file
      gives the numbers. No such result was seen for L14 or L15 beyond the papers each file lists.
+- 2026-12-21, wave 3 built (nothing above is edited; no rule, arm, date, guard or frozen read of any group changes).
+  `scripts/lab_backtest.py --study l14|l15|l16` and their scheduler entries exist. **No real data has been read by them**;
+  each file's note of the same day lists the choices its text left open. Rules of the shared code:
+  1. **The STOP rule is permanent.** The coverage pass is frozen once, so when a wave-3 group's frozen coverage says STOP
+     its read never runs, then or later; a manual `--freeze` is refused too. The scheduler records and pushes this once.
+     In wave 3's Holm family the group counts as p = 1 and m stays 3, and the "Holm family final" line names it. The
+     read also re-applies its STOP rule before any book is built.
+  2. **So a coverage pass is refused, and retried the next night, on broken inputs**: a failed vendor fetch, no vendor row
+     for any name, an empty sector map, or bars that start late. A group that keeps failing stays unread.
+  3. **Bars** are the from2004 set L7 and L13 already use, for all three: the registered windows can start on 2005-01-01
+     with no warm-up inside them. No new bar download.
+  4. **A failure in one group does not touch another.** Waves 1 and 2 behave as before.
