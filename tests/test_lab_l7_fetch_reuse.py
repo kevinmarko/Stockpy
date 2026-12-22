@@ -10,13 +10,13 @@ rows, a counting fake for the vendor call."""
 from __future__ import annotations
 
 import json
-import re
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
 
 from execution import lab_eligibility as le
+from execution import lab_files
 from scripts import lab_sleeve_build as sb
 from tests.test_lab_sleeve_build import (CAL, COST, FILL, NAMES, NIGHT, SIGNAL, VIX,  # noqa: F401
                                          _freeze, lab, make_bars, truncate)
@@ -118,9 +118,14 @@ def test_the_plan_splits_reuse_from_refetch_with_reasons():
     assert reuse == ["A"] and refetch == {"B": "upcoming", "C": "no_entry", "D": "no_entry"}
 
 
-def test_the_store_filename_is_not_one_the_dated_cache_pruner_touches():
-    assert sb._L7_EVENT_CACHE_RE.match(sb.L7_STORE_NAME) is None
-    assert not re.match(r"^l7_events_\d{4}-\d{2}-\d{2}\.pkl$", sb.L7_STORE_NAME)
+def test_the_store_filename_is_not_one_the_dated_cache_pruner_touches(tmp_path):
+    dated = tmp_path / "l7_events_2019-01-01.pkl"
+    for p in (dated, tmp_path / sb.L7_STORE_NAME):
+        p.write_bytes(b"x")
+    # keep nothing: every file the pattern matches is deleted, so what survives did not match
+    removed = lab_files.prune_dated_caches(tmp_path, "l7_events", "2019-03-29", keep=0, max_age_days=0)
+    assert removed == [dated.name]
+    assert (tmp_path / sb.L7_STORE_NAME).exists()
 
 
 # ---------------------------------------------------------------------------

@@ -277,7 +277,11 @@ def test_l11_read_report_shape_and_wave2_guards(env, capsys, lenient):  # noqa: 
     assert rep["labels"] == {"treatment": "low_issuance", "control": "equal_weight"}
     assert rep["primary_read"]["metric"] == "raw_d_t" and rep["wave"] == "wave2"
     assert rep["comparison_start"] >= "2010-01-01" and rep["registered_start"] == "2010-01-01"
-    assert "window_matches_registered" in rep and "first_usable_year" in rep["window_recomputed"]
+    assert "first_usable_year" in rep["window_recomputed"]
+    # br029: the primary window is a rule, not a registered date, so the flag says whether the read's
+    # first usable year is still the coverage pass's. No flag compares it with the 2010 floor.
+    assert "window_matches_registered" not in rep and rep["coverage_pass_first_usable_year"] == 2012
+    assert rep["window_matches_coverage_pass"] is (rep["window_recomputed"]["first_usable_year"] == 2012)
     assert {"low_issuance", "high_issuance", "equal_weight", "control"} == set(rep["arms"])
     ex = rep["exploratory"]
     for key in ("opposite_tail_high_issuance_vs_equal_weight", "low_issuance_vs_control",
@@ -304,6 +308,25 @@ def test_l11_read_report_shape_and_wave2_guards(env, capsys, lenient):  # noqa: 
         ("l11_net_issuance", "l12_residual_momentum", "l13_announcement_return"))
     assert g["groups"]["l11_net_issuance"]["lottery_status"] == "unavailable"
     assert rep["selection_log"] and "us_gaap_fallback_ranked" in rep["selection_log"][0]
+
+
+@pytest.mark.parametrize("offset, expected", [(0, True), (1, False)])
+def test_br029_the_window_flag_follows_the_reads_own_first_usable_year(env, capsys, lenient, monkeypatch,  # noqa: F811
+                                                                     offset, expected):
+    _l11_read(env, "--json", "--no-gate")
+    year = json.loads(capsys.readouterr().out)["window_recomputed"]["first_usable_year"]
+    monkeypatch.setattr(li, "COVERAGE_PASS_FIRST_USABLE_YEAR", year + offset)
+    _l11_read(env, "--json", "--no-gate")
+    rep = json.loads(capsys.readouterr().out)
+    assert rep["window_matches_coverage_pass"] is expected
+    assert rep["coverage_pass_first_usable_year"] == year + offset
+    assert rep["primary_floor"] == f"{year}-01-01"  # a label only: it never moves the window
+
+
+def test_br029_the_flag_is_unmeasured_without_a_usable_year():
+    assert li.window_matches_coverage_pass({"first_usable_year": 2012}) is True
+    assert li.window_matches_coverage_pass({"first_usable_year": 2013}) is False
+    assert li.window_matches_coverage_pass({"first_usable_year": None}) is None
 
 
 def test_l11_read_stops_before_any_return_when_the_stop_rule_fires(env, capsys, monkeypatch):  # noqa: F811

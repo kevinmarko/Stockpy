@@ -355,3 +355,17 @@ or read. The rule above comes from the published issuance literature
   reported), and the 200-draw guard's rule recomputed on gross (pre-cost) alphas. Each is "unavailable" with a
   reason when it cannot be measured. Each exploratory computation is isolated: if one fails, the block says "unavailable" with the error and the registered read is unaffected. The registered primary (raw d_t against `lab/control/equal_weight`), arms,
   gate and guards are unchanged.
+- 2026-12-21, later still (batch review 32 br029; a label fix; nothing above is edited; no rule, arm, window, date,
+  metric, guard or gate changes; no L11 read was recorded in the repo when this was written). The read's flag
+  `window_matches_registered` compared the first usable year's start (2012-01-01 on the coverage pass) with the
+  registered floor (2010-01-01), so it would have read False on every real read. That was not its meaning: item 3 of
+  the books' choices note above defined it as reporting whether the read's first usable year "still says 2012"
+  (`study_start` was 2012-01-01 then, and the correction note moved it to 2010-01-01). The registered start here is
+  the 2010 floor; the primary window is a rule (the first usable year of the read's own table, the operator's
+  decision above), not a registered date. The flag is replaced by `window_matches_coverage_pass`: whether the read's
+  first usable year is still the one the coverage pass of 2026-12-21 found (2012, recorded beside it as
+  `coverage_pass_first_usable_year`). True is expected. False means the inputs have moved the first usable year, and
+  with it the primary window, since that pass; `window_recomputed.start_date` shows where to. That field is in every
+  read; `primary_floor` is not, because a read the STOP rule stops returns before it is set. `null` means the read
+  had no usable year. Nothing acts on the flag. `registered_start`, `primary_floor` and
+  `registered_comparison_start` are unchanged.

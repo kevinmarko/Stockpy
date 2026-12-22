@@ -1560,7 +1560,10 @@ The operator chose "Auto-run and push" for the paper lab's one-time backtest rea
    their books): coverage frozen once, then the one `lab_backtest --freeze` read in the same
    pass (`LAB_COVERAGE_COOLING_DAYS`, default 0). Every run uses
    `lab_studies/lab_candidates.txt` (snapshot once) and the last NYSE session before the pass
-   as its end. Caches: `LOCAL_DATA_ROOT/lab_caches/scheduler/` (keyed by that end).
+   as its end. Caches: `LOCAL_DATA_ROOT/lab_caches/scheduler/` (keyed by that end; waves 2 and
+   3's are pruned to the newest few after each pass, never the one a group's coverage record names or
+   a refused coverage pass pinned; a pass
+   with `--output-dir` and no `--cache-dir` prunes none of them).
 3. **After a read freezes:** L9's window for that group (`lab_studies/l9_windows/<study>.json`),
    both guards appended to `lab_studies/lab_guards_log.jsonl`, a push, and a draft dated note
    `lab_studies/<study>_note.md`. An agent copies the note into the study file in a docs PR.

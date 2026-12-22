@@ -73,9 +73,9 @@ OWN_LOTTERY_FAMILIES: Tuple[str, ...] = ("wave2", "wave3")
 #: The families whose registrations say a STOP in the coverage means the read never runs
 #: (:func:`coverage_stop`). Wave 2's L11 keeps its own ``stop_rule`` block, not read here.
 STOP_FAMILIES: Tuple[str, ...] = ("wave3",)
-#: A read's ``primary_read.metric`` when its primary metric is alpha against the control.
 #: The operator's ``--release-short`` record, written by ``scripts/lab_scheduler.py``.
 RELEASES_FILE = "lab_scheduler_releases.json"
+#: A read's ``primary_read.metric`` when its primary metric is alpha against the control.
 ALPHA_METRIC = "alpha_vs_control"
 #: The corrected false-adoption bounds reported beside every read (note of 2026-12-08, later):
 #: Holm keeps each family's chance of any false adoption at or below alpha; the union bound

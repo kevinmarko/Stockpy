@@ -135,7 +135,9 @@ class L11Params:
     min_usable_years: int = 8
     #: STOP rule: fewer names ranked than this in the median quarter stops the group.
     min_ranked_median: int = 25
-    #: The comparison starts at the first fill on or after this day.
+    #: The floor of :func:`window_from_coverage`: January 1 of the read's first usable
+    #: year, never before this day. The primary comparison starts from that year
+    #: (operator, 2026-12-21), not from this day.
     study_start: str = "2010-01-01"
 
 
@@ -508,8 +510,9 @@ class L11BookParams:
     #: ... and keeps a held name while it is in the group's lowest ``exit_frac``.
     exit_frac: float = 0.4
     #: The comparison starts at the first fill on or after this day at which both arms
-    #: hold names: the registered floor (the correction note of 2026-12-21; the thin
-    #: 2010 and 2011 quarters are disclosed, not dropped) ...
+    #: hold names. The default is the registered 2010 floor, which gives the exploratory
+    #: ``from_registered_start`` read. The primary read replaces it with January 1 of
+    #: the read's own first usable year (operator, 2026-12-21) ...
     study_start: str = "2010-01-01"
     #: ... and never before the registration's floor.
     registered_floor: str = "2010-01-01"
@@ -621,16 +624,29 @@ def comparison_start(calendar: pd.DatetimeIndex, treatment_schedule: Mapping[pd.
     return pd.Timestamp(later[0]) if len(later) else None
 
 
+#: The first usable year the coverage pass found on real data (l11_net_issuance.md, note of
+#: 2026-12-21). A recorded result, not a registered date: the registered floor is ``study_start``.
+COVERAGE_PASS_FIRST_USABLE_YEAR: int = 2012
+
+
 def window_from_coverage(coverage: Sequence[Mapping[str, Any]], params: L11Params = L11Params()) -> Dict[str, Any]:
     """January 1 of the first usable year in the coverage table (never before
-    ``params.study_start``). Reported beside ``L11BookParams.study_start``: the
-    usable-year test belongs to the STOP rule, not the window (correction note of
-    2026-12-21), so a difference is disclosed, never acted on."""
+    ``params.study_start``). The read's primary window starts here (operator,
+    2026-12-21); the registered floor ``L11BookParams.study_start`` is read
+    beside it, exploratory."""
     years = usable_years(coverage, params)
     if not years:
         return {"first_usable_year": None, "start_date": None}
     start = max(pd.Timestamp(f"{min(years)}-01-01"), pd.Timestamp(params.study_start))
     return {"first_usable_year": int(min(years)), "start_date": start.strftime("%Y-%m-%d")}
+
+
+def window_matches_coverage_pass(window: Mapping[str, Any]) -> Optional[bool]:
+    """Whether ``window`` (:func:`window_from_coverage`) still starts at the coverage pass's first
+    usable year. A label for the read: False means the inputs have moved the primary window since
+    that pass. ``None`` when the read has no usable year. Nothing acts on it."""
+    year = window.get("first_usable_year")
+    return None if year is None else year == COVERAGE_PASS_FIRST_USABLE_YEAR
 
 
 def schedule_overlap(a: Mapping[pd.Timestamp, Mapping[str, float]],
