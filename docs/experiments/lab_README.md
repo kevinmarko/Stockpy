@@ -1392,3 +1392,7 @@ on one bar series, with a re-score tool) once that lands.
 - 2026-12-22, caches (housekeeping; L2 and L8 only; nothing above is edited). The data fixes of this date give L2 and L8
   new facts cache names (`l2_facts_v2`, `l8_facts_v2`) and L8 no longer writes `l8_mcaps`, so the wave 1 pruning above
   covers the new names. Files already written under the old names are no longer read, pruned or deleted.
+- 2026-12-22, disclosure (L2 only; written before its read; nothing above is edited and no rule changes). L2's 2017
+  coverage clears the 80% floor only by counting nine impossible market values (79.98% without them), and some US-listed
+  foreign shares have a market value several times too large. The operator chose to let the read run as merged. Detail:
+  [l2_ml_ranker.md](l2_ml_ranker.md), fifth note of this date.
