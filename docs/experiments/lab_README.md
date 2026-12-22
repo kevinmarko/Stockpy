@@ -1353,3 +1353,7 @@ on one bar series, with a re-score tool) once that lands.
 
   L11's and L12's own frozen files carry the provisional Holm lines of the moment they were read; the final ones are in
   L13's frozen read. Detail and file hashes: each study file's note of this date.
+- 2026-12-22, later (L2 only; nothing above is edited; no other group's rule, date, metric, guard or gate changes). Operator
+  decision: L2's walk-forward starts in 2019, not 2017, because 2017 and 2018 miss its registered 80% coverage floor. The
+  floor and the IC bar (t > 3) stay. No L2 return has been seen. Detail and cost in power:
+  [l2_ml_ranker.md](l2_ml_ranker.md), note of the same date.

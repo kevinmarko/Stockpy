@@ -456,3 +456,47 @@ result that is neither. Run 12 more months, no change, read again.
   quality 78.6%; 2018 book-to-market 79.3%. The coverage frozen on 2026-12-12 shows the same figures. Every year from
   2019 meets the floor. Unless this changes, the read is refused, and the pass exits 1, every night. Whether the
   judged period changes is the operator's decision; none has been made.
+- 2026-12-22, later (**amendment, operator decision: "Start L2 in 2019"**; recorded before its code; nothing above is
+  edited). No L2 read is frozen and no L2 return, label, model fit or IC has been reported: every pass so far stopped at
+  the coverage floor, which is checked before any model is fitted.
+  1. **What changes.** The walk-forward (the judged period) starts with the book filled on the first session of January
+     2019 (signal on the last session of December 2018) instead of January 2017. This replaces the start year in "Extra
+     gate before any paper cash", in "Minimum n", and in item 9 of the note of 2026-11-30, and the "2017 on" of item 3 of
+     that day's amendment. Code: `L2Params.walk_forward_start = "2019-01-01"`.
+  2. **Why.** 2017 and 2018 are below the registered 80% floor (2017: B/M 77.3%, quality 78.6%; 2018: B/M 79.3%); every
+     later year meets it. 2019 is the first year from which every year passes, so it was chosen from coverage counts alone.
+     The floor itself is not lowered. Disclosed: 2019 clears it narrowly (B/M 80.3%, quality 83.1% on the frozen coverage).
+     The read recomputes the floor, and still refuses if any year from 2019 is below it.
+  3. **2017 and 2018 become training years**, like 2010 to 2016: reported, not gated. The panel still starts in 2010, so
+     the first model trains on about nine years instead of seven. Nothing else about the fit changes.
+  4. **Cost, disclosed.** **Planned n: 96 walk-forward months, and 12 months of paper days** (it was 120; about 95 have a
+     complete label in a read frozen in December 2026).
+     - Backtest: detects a Sharpe gain of about 2.487 x sqrt(0.3) / sqrt(8) = 0.48, not 0.43.
+     - IC gate: **the bar stays t > 3.** The registered example (true mean IC 0.03, monthly sd 0.10) now gives an expected
+       t of 0.03 / (0.10 / sqrt(96)) = 2.94 instead of 3.3, so a signal of that size is now slightly more likely to miss
+       the bar than to clear it. This makes a pass harder, never easier.
+     - The Newey-West lag formula is unchanged; at 95 or 96 months it gives 3 lags, not 4.
+  5. **Unchanged:** both arms, the features, the model, the retrain months, the costs, d_t, the inference, the gate, the
+     decision rule, the guards (Holm m = 8; L9's window is built from this read's own comparison start), the IC gate's end
+     (2026-12) and the start and dates-move rules. A read frozen in December 2026 still starts L2 on 2027-01-04.
+  6. **The coverage frozen on 2026-12-12 is not re-run or rewritten.** Its floor block says "fails" for the 2017 start; its
+     per-year counts are the evidence for item 2. Its cooling week ended on 2026-12-19 and is not restarted: nothing
+     in the coverage was re-measured, and the refused read of 2026-12-22 found the same 2017 and 2018 shares.
+- 2026-12-22, later still (corrections to the two notes of this date, from an independent review; nothing above is edited;
+  no rule, arm, date, metric, guard or gate changes; still no L2 read is frozen).
+  1. **"No L2 return was computed" (status note) is wrong.** The refused read builds its panel, forward label returns
+     included, in memory before it checks the floor. It stopped there: no model was fitted, no book, IC or d_t was
+     computed, and no return was printed, saved or seen. The start year was chosen from coverage counts alone.
+  2. **"Every pass so far stopped at the coverage floor" (amendment) is loose.** The coverage pass of 2026-12-12 froze as
+     designed and computes no label or fit. The read of 2026-12-22 was refused at the floor.
+  3. **"This makes a pass harder, never easier" (item 4) is too strong.** Fewer months lower the expected t of a given
+     signal. The realised result can move either way: 2017 and 2018, with the late-2018 sell-off, leave d_t, the Sharpe
+     and drawdown gate, the IC months and guard B's input, and the lag count drops from 4 to 3. The direction is unknown,
+     because neither window has been read.
+  4. **Statements the amendment also changes and did not name.** "Evidence source": the roughly 60,000 rows from 2017 are
+     about 48,000 from 2019 (500 names x 96 months; training still uses every row from 2010). In item 5 of the 2026-11-30
+     amendment: the "about 118 complete IC months" are about 95, and the walk-forward starts in 2019, so the "2015+"
+     sub-period still equals the full window and is still not an independent check.
+  5. **Disclosed edit.** The amendment was committed before its code (`3c5f84d1`), then the first sentence of its item 4 was
+     reworded in the code's commit (`9f241be4`) to state "Planned n" in the form the registry test reads. The number, 96
+     months, did not change. Both commits are in this change's pull request, which main receives as one squashed commit.
