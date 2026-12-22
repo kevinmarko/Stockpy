@@ -369,3 +369,16 @@ or read. The rule above comes from the published issuance literature
   read; `primary_floor` is not, because a read the STOP rule stops returns before it is set. `null` means the read
   had no usable year. Nothing acts on the flag. `registered_start`, `primary_floor` and
   `registered_comparison_start` are unchanged.
+- 2026-12-22 (the nightly 02:30 ET pass froze this group's backtest read; nothing above is edited; no rule, arm,
+  metric, guard or gate changes). The scheduler's draft note:
+  L11: "2026-12-22 (backtest read, frozen by scripts/lab_scheduler.py): `python -m scripts.lab_backtest --study l11 --freeze`, data 2005-01-01 to 2026-12-21, comparison from 2012-01-04. d_t mean 1.90%/yr, one-sided p 0.0230, n 3763; gate: equal_weight pass, low_issuance pass. Guards: Holm fail [provisional (2 of 3 frozen)], lottery fail (exploratory input, not an adoption)."
+  Frozen file `OUTPUT_DIR/lab_studies/l11_net_issuance_backtest.json`, SHA-256 `9c2d2133a27b5e6d956f73173be403ff096a80f9328bcaebf00a2192a8d6fc6b`.
+  1. **Holm, final: pass.** The draft note's "Holm fail" was provisional: L13 had not been read. With all three wave-2
+     reads frozen (`guards` in L13's frozen read, `holm_label` "final"), L13 ranks first (p 0.0137) and L11 second, so
+     L11's 0.0230 is compared with 0.025. The frozen file of L11 still carries the provisional line and is not rewritten.
+  2. **Lottery guard: fail.** low_issuance's alpha against equal weight is 2.26%/yr; the 90th percentile of the 200
+     registered random strategies is 2.81%/yr (its rank is the 84th percentile).
+  3. **Decision: inconclusive, as registered** (a pass needs both guards). No paper arm, nothing adopted, no re-run.
+  4. Exploratory, decides nothing: 90% interval of d_t 0.55% to 3.46%/yr; against an equal-weight book of the names L11
+     could rank the difference is 0.50%/yr (p 0.29), which suggests, but does not prove, that much of the gain over
+     equal weight comes from which names are rankable rather than from low issuance among them.

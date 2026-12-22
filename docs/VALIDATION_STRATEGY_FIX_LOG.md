@@ -4490,3 +4490,21 @@ data artifact. No threshold, filter or parameter was changed.
 
 `coppock_momentum` has no `docs/signals/` page; this entry is its
 record. The other six pages carry a "2026-12-18 re-run" subsection in their Backtest Validation section.
+## 2026-12-22 — Lab wave 2 (L11 to L13): gate PASS on every arm, no group passes both wave-2 guards, nothing adopted
+
+First and only reads, frozen by the nightly lab pass on the operator's Mac. No threshold, rule or guard was changed. PBO
+is not measurable for a single configuration; the drawdown rule is below 30% or within 15 points of SPY's on the same
+days.
+
+| Arm | Sharpe | DSR | MaxDD | Gate |
+|---|---|---|---|---|
+| L11 `low_issuance` | 1.098 | 1.000 | 24.7% | PASS |
+| L11 `equal_weight` (control) | 0.964 | 1.000 | 26.3% | PASS |
+| L12 `residual` | 0.746 | 0.999 | 36.9% | PASS (relative drawdown) |
+| L12 `raw` (control) | 0.717 | 0.999 | 39.0% | PASS (relative drawdown) |
+| L13 `top_ear` | 0.810 | 1.000 | 34.6% | PASS (relative drawdown) |
+| L13 `all_reporters_ear` (control) | 0.765 | 1.000 | 34.2% | PASS (relative drawdown) |
+
+The gate only says each book was a sound portfolio; the controls pass it too. The studies ask whether the treatment beats
+its control and luck: L11 and L13 pass Holm but fail the lottery guard, L12 fails both. Results table:
+`docs/experiments/lab_README.md`, note of the same date.
