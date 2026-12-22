@@ -170,3 +170,19 @@ been computed or read. The rule was corrected from the papers, not from any resu
      refused and retried the next night, because a frozen STOP is permanent.
   8. **Every listed exploratory item is isolated**: one that fails is reported "unavailable" with its error and changes
      nothing else. The read also carries the wave-2 reads' lottery-null diagnostics. None of these decides anything.
+- 2026-12-21, freeze integrity (after two code reviews; appended, nothing above is edited, and no rule, arm, window, STOP
+  limit or metric changes). **No real data has been read.** Every point below only makes the platform refuse and ask:
+  1. **A sanity floor on the input.** A coverage pass or read is refused when, on average over the monthly universe
+     signals, fewer than **50% of that month's members** have at least one usable report at any time. It is a check that the
+     reports were read properly, not a STOP rule: a STOP is never judged below it. It reads no date
+     for any schedule.
+  2. **A STOP counted on a short universe is not final.** The coverage is kept, the group is held, and it counts as p = 1
+     only once the operator accepts that coverage (`--release-short l15`).
+  3. **The read is held to its frozen coverage.** It is refused without a readable coverage whose STOP verdict is exactly
+     false, or when its window start or data end differs from the coverage's. Its own dated cache now keeps every
+     row the coverage used, L13's and the reuse store's included, so the read uses the same rows.
+  4. **A name whose download keeps failing** keeps the pass refused, on one pinned end so that only the failures are
+     fetched again. Only the operator can release it (`--release-failed l15 --symbols ...`, with a reason). It then counts as
+     having no rows, and the coverage and the read both list it.
+  5. **A read refused twice in a row for the same reasons** on the same code and inputs is not re-run until one of them
+     changes or the operator releases it (`--release-refused l15`).

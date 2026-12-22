@@ -1316,3 +1316,15 @@ on one bar series, with a re-score tool) once that lands.
   3. **Bars** are the from2004 set L7 and L13 already use, for all three: the registered windows can start on 2005-01-01
      with no warm-up inside them. No new bar download.
   4. **A failure in one group does not touch another.** Waves 1 and 2 behave as before.
+- 2026-12-21, wave 3 freeze integrity (after two code reviews; nothing above is edited; no rule, arm, window, STOP limit,
+  guard or frozen read changes). **No real data has been read** by L14 to L16. A frozen coverage or read is never redone, so:
+  1. **Sanity floors.** A wave-3 coverage pass or read is refused when too few of a month's universe members have usable
+     input, averaged over the monthly signals: a sector label for L14 (floor 60%), a usable report at any time for L15
+     (50%), a regular ex-date at any time for L16 (25%). Member-months, not names ever in. Refused is not a STOP.
+  2. **A STOP on a coverage with short rebalances is held**, not final, until `--release-short`. This narrows point 1 of the
+     note above: only a STOP on a full universe is permanent at once.
+  3. **A read needs its frozen coverage**: readable, not stopped, with the same window start and data end.
+  4. **A name whose download keeps failing** can be released by the operator for L15 and L16 (`--release-failed`), by name
+     and with a reason; it then counts as having no rows and is listed in the coverage and the read.
+  5. **A repeated refusal is not re-run every night** (waves 2 and 3, `--release-refused`). It changes when a read is tried,
+     never what it computes. Commands: `docs/RUNBOOK.md` section 3.25.

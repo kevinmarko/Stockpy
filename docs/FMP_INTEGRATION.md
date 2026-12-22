@@ -1562,6 +1562,11 @@ An empty list is a real answer and is cached; a failed call is not.
 estimate 40 KB a call as for L13). It reads, in order, its own dated cache `l15_events_<end>.pkl`, L13's dated cache
 `l13_events_<end>.pkl` (read only, and only when it was fetched for the same end) and the sleeve builder's reuse store
 (read only). Only what is left is fetched. When L13's read and L15's run on different nights, the peer cache does not
-apply and only the store saves calls; with neither, about 1,170 names reserve about 47 MB.
+apply and only the store saves calls; with neither, about 1,170 names reserve about 47 MB. Its own cache then holds every
+row it used, whatever the source, so its read uses the rows of its coverage pass (L13's cache still holds only what L13
+fetched). Both loaders also save what they fetched when an exception escapes the loop.
+
+**A refused coverage pass** keeps its end while a fetch is missing, so the next night asks only for the failures. A complete
+download that is unusable is not pinned: the next night downloads again (`docs/RUNBOOK.md` §3.25).
 
 No real run of either job has been made. No new bar history is downloaded: all three groups read the from2004 bars.

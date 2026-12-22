@@ -24,6 +24,21 @@ synthetic data. Plan: `.claude/lab_wave3_implementation_plan.md`; law: the three
   the family-final line names the group. `--freeze` by hand is refused too.
 - Tests: `tests/test_lab_wave3_runners.py`; `test_lab_wave3_plumbing.py` and `test_lab_scheduler.py` updated.
 
+## Phase C (freeze integrity, 2026-12-21, after two reviews)
+- `wave3_input_problems`: sanity floors on usable input by member-month (`WAVE3_INPUT_FLOORS`: 60 / 50 / 25%), at the
+  coverage pass and before the read's books. Refused, never a STOP.
+- `lab_guards.coverage_stop`: a STOP with short rebalances is not final until `--release-short`.
+- `wave3_frozen_coverage` / `wave3_pin_problems`: a read needs a readable, not-stopped coverage with its window start and
+  data end; L15's own cache keeps every row it resolved (L13's is unchanged).
+- Scheduler: `.coverage_pending_<study>` pins the end while a fetch is missing (not for a complete but unusable download,
+  whose cache would be reused for good) and pushes once per reason set; `--release-failed`; `.freeze_refused_<study>`
+  stops a repeated refusal of waves 2 and 3, `--release-refused`.
+- `load_l16_dividends` and L15's use of `load_l13_events` save what they fetched when an exception escapes the loop.
+- `load_ticker_sectors`: a blank cell is no label (today's file: same map).
+- Declined: an in-process memo of the lottery books, and a run time limit. No pruning of dated caches: the scheduler has
+  no precedent, and pinning ends the pile-up.
+- Tests: `tests/test_lab_wave3_freeze_integrity.py`.
+
 ## Cost (synthetic, 1,064 universe members, 2004 to 2026, 4-core container, other jobs partly running beside it)
 Read without the gate: 347 s (L14), 367 s (L15), 357 s (L16), peak about 1.1 GB; the 200 lottery books dominate.
 Universe build about 25 s, coverage 1 to 8 s. The gate, the bar load and the downloads are not in these figures. Each read

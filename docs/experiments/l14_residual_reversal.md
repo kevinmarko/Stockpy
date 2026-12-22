@@ -144,3 +144,15 @@ control resembles. No L11, L12 or L13 read existed. No L14 return, rank or score
      above); the read records its SHA-256 and is not frozen when the map is empty.
   5. **Every listed exploratory item is isolated**: one that fails is reported "unavailable" with its error and changes
      nothing else. The read also carries the wave-2 reads' lottery-null diagnostics. None of these decides anything.
+- 2026-12-21, freeze integrity (after two code reviews; appended, nothing above is edited, and no rule, arm, window, STOP
+  limit or metric changes). **No real data has been read.** Every point below only makes the platform refuse and ask:
+  1. **A sanity floor on the input.** A coverage pass or read is refused when, on average over the monthly universe
+     signals, fewer than **60% of that month's members** have a sector label. It is a check that the
+     sector map was read properly, not a STOP rule: a STOP is never judged below it. The registered yearly lows are
+     about 74%. A map giving every labelled member one sector is refused too, and a blank sector cell is no label.
+  2. **A STOP counted on a short universe is not final.** The coverage is kept, the group is held, and it counts as p = 1
+     only once the operator accepts that coverage (`--release-short l14`).
+  3. **The read is held to its frozen coverage.** It is refused without a readable coverage whose STOP verdict is exactly
+     false, or when its window start or data end differs from the coverage's.
+  4. **A read refused twice in a row for the same reasons** on the same code and inputs is not re-run until one of them
+     changes or the operator releases it (`--release-refused l14`).
