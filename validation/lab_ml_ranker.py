@@ -123,7 +123,7 @@ class L2FitError(RuntimeError):
 @dataclass(frozen=True)
 class L2Params:
     """L2's constants (``l2_ml_ranker.md``, the registration and its dated notes of
-    2026-11-30 and 2026-12-22. Never searched."""
+    2026-11-30 and 2026-12-22). Never searched."""
 
     top_frac: float = 0.2
     mom12_skip: int = 22
