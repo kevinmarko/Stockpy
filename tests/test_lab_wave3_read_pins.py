@@ -110,7 +110,7 @@ def test_the_primary_is_treatment_minus_control_with_its_sign(small, panel, monk
     assert primary["d_t"]["n"] == len(d)
     assert primary["d_t"]["mean_daily"] == pytest.approx(d.mean(), rel=1e-12)
     assert primary["d_t"]["mean_annualized"] == pytest.approx(d.mean() * 252, rel=1e-12)
-    assert primary["d_t"]["p_better"] < 0.05 < 0.95 < primary["d_t"]["p_worse"]
+    assert primary["d_t"]["p_better"] < 0.05 and primary["d_t"]["p_worse"] > 0.95
     assert primary["sharpe_treatment"] > primary["sharpe_control"]
     gross = report["exploratory"]["gross_d_t"]["d_t"]
     assert gross["mean_daily"] == pytest.approx(d.mean(), rel=1e-9) and gross["p_better"] < 0.05
@@ -182,8 +182,8 @@ def test_the_arm_books_are_costed_at_the_as_traded_close(small, panel, monkeypat
     _run_runner(study, data, events)
     cal = got["cal"]
     for arm in ARMS[study]:
-        def costs(trade_prices):
-            return bt.lab_books.simulate_book(arm, data["adj_close"].reindex(cal), got["schedules"][arm],
+        def costs(trade_prices, name=arm):
+            return bt.lab_books.simulate_book(name, data["adj_close"].reindex(cal), got["schedules"][name],
                                               TieredCostModel(), bt.SLEEVE_CASH, trade_prices).costs
 
         at_raw, at_adjusted = costs(data["raw_close"].reindex(cal)), costs(None)
