@@ -482,3 +482,21 @@ result that is neither. Run 12 more months, no change, read again.
   6. **The coverage frozen on 2026-12-12 is not re-run or rewritten.** Its floor block says "fails" for the 2017 start; its
      per-year counts are the evidence for item 2. Its cooling week ended on 2026-12-19 and is not restarted: nothing
      in the coverage was re-measured, and the refused read of 2026-12-22 found the same 2017 and 2018 shares.
+- 2026-12-22, later still (corrections to the two notes of this date, from an independent review; nothing above is edited;
+  no rule, arm, date, metric, guard or gate changes; still no L2 read is frozen).
+  1. **"No L2 return was computed" (status note) is wrong.** The refused read builds its panel, forward label returns
+     included, in memory before it checks the floor. It stopped there: no model was fitted, no book, IC or d_t was
+     computed, and no return was printed, saved or seen. The start year was chosen from coverage counts alone.
+  2. **"Every pass so far stopped at the coverage floor" (amendment) is loose.** The coverage pass of 2026-12-12 froze as
+     designed and computes no label or fit. The read of 2026-12-22 was refused at the floor.
+  3. **"This makes a pass harder, never easier" (item 4) is too strong.** Fewer months lower the expected t of a given
+     signal. The realised result can move either way: 2017 and 2018, with the late-2018 sell-off, leave d_t, the Sharpe
+     and drawdown gate, the IC months and guard B's input, and the lag count drops from 4 to 3. The direction is unknown,
+     because neither window has been read.
+  4. **Statements the amendment also changes and did not name.** "Evidence source": the roughly 60,000 rows from 2017 are
+     about 48,000 from 2019 (500 names x 96 months; training still uses every row from 2010). In item 5 of the 2026-11-30
+     amendment: the "about 118 complete IC months" are about 95, and the walk-forward starts in 2019, so the "2015+"
+     sub-period still equals the full window and is still not an independent check.
+  5. **Disclosed edit.** The amendment was committed before its code (`3c5f84d1`), then the first sentence of its item 4 was
+     reworded in the code's commit (`9f241be4`) to state "Planned n" in the form the registry test reads. The number, 96
+     months, did not change. Both commits are in this change's pull request, which main receives as one squashed commit.
