@@ -170,8 +170,8 @@ README.md ledger.
 | L2 | GBM ranker on a stacked panel vs equal-weight blend | lab sleeves + backtest | registered 2026-11-25; operator OK to build 2026-11-30 (method in its dated note; IC gate before paper); read frozen 2026-12-23: IC gate fail, both guards fail, not adopted, never trades | [l2_ml_ranker.md](l2_ml_ranker.md) |
 | L3 | Sector-neutral quality vs Multifactor | lab sleeves + backtest | registered 2026-11-25 | [l3_quality.md](l3_quality.md) |
 | L4 | ETF trend following vs 60/40 | lab sleeves + backtest | registered 2026-11-30 (operator OK; proposed 2026-11-25) | [l4_etf_trend.md](l4_etf_trend.md) |
-| F1 | HAR, GJR-GARCH or a blend vs EWMA volatility | replay + shadow | registered 2026-11-25 | [f1_volatility.md](f1_volatility.md) |
-| F2 | Adaptive conformal bands vs today's Monte Carlo bands | replay + shadow | registered 2026-11-25; waits on the Monte Carlo band fix | [f2_bands.md](f2_bands.md) |
+| F1 | HAR, GJR-GARCH or a blend vs EWMA volatility | replay + shadow | registered 2026-11-25; baseline is the live GJR-GARCH estimate (operator, 2026-12-23); replay built, read 2027-01-15 | [f1_volatility.md](f1_volatility.md) |
+| F2 | Adaptive conformal bands vs today's Monte Carlo bands | replay + shadow | registered 2026-11-25; band fix (#1366) merged 2026-11-25; replay built, read 2027-01-15 | [f2_bands.md](f2_bands.md) |
 | L5 | Last week's biggest losers vs the equal-weight universe | lab sleeves + backtest | registered 2026-11-25 (added later the same day, see dated notes) | [l5_short_term_reversal.md](l5_short_term_reversal.md) |
 | L6 | Lowest-volatility fifth vs the equal-weight universe | lab sleeves + backtest | registered 2026-11-25 (added later) | [l6_low_volatility.md](l6_low_volatility.md) |
 | L7 | Top positive earnings surprises vs all recent reporters | lab sleeves + backtest | registered 2026-11-25 (added later); window set by a coverage pass | [l7_earnings_drift.md](l7_earnings_drift.md) |
@@ -1428,3 +1428,9 @@ on one bar series, with a re-score tool) once that lands.
   `lab/l1_momentum/managed`, `lab/l1_momentum/raw`, `lab/l6_low_volatility/low_vol` and
   `lab/l7_earnings_drift/all_reporters`. They place no orders until a pass marks them. Detail and file hashes: each study
   file's note of this date.
+- 2026-12-23 (F1 and F2, before any data was read; nothing above is edited other than the two index rows' status). The
+  replay for both is built (`validation/lab_forecast.py`, `scripts/lab_forecast_replay.py`). F1's question line in the
+  index still says "vs EWMA": the estimate Stockpy actually uses is GJR-GARCH, so by the operator's decision of this
+  date it is F1's baseline and EWMA is a candidate. The runner is run by hand on or after 2027-01-15, is not part of the
+  nightly lab scheduler, and writes each result once. F1's live shadow table (`vol_forecasts`) and F2's live
+  `band_calibration` shadow are not built.

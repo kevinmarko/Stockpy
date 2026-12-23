@@ -87,3 +87,38 @@ shadow keeps running.
 ## Dated notes
 
 - 2026-11-25: registered.
+- 2026-12-23 (before any data was read; method choices the text above leaves
+  open; code `validation/lab_forecast.py`, runner
+  `scripts/lab_forecast_replay.py`; #1366 merged 2026-11-25, so the read stays
+  2027-01-15):
+  - **Bars, universe, data end and failures** as in
+    [f1_volatility.md](f1_volatility.md)'s note of this date.
+  - **mc** is the band today's code publishes: it includes #1366 (dividend price
+    drift and the per-symbol widening factor) and the later #1730 changes. So:
+    the shrunk drift of the last 504 sessions, the live GJR 10-day sigma, the
+    dividend shift, times the name's widening factor computed from the replay's
+    own earlier bands with the live rule and limits.
+  - **aci** is the same band without the widening factor, at quantiles α_t,
+    with α_1 = 0.10 and one update for each band that had fallen due strictly
+    before t.
+  - **Warm-up**: daily bands start one calendar year before a name's first
+    universe year (never before 2014). Bands are scored from the first session
+    of 2015, every 10th session.
+  - **Realized** is the price move: the total-return log move plus
+    Σ ln(1 − D / P_prev), with D the dividend as paid (FMP `/dividends`,
+    `dividend`) and P_prev the as-traded close before the ex-date.
+  - **Yield** at the origin is Σ D / P_prev over the previous 365 days; groups
+    are 6% or more, other payers and non-payers. A dividend that cannot be
+    sized leaves the yield unknown and the band unscored.
+  - **D** is averaged over the groups with at least 250 bands; a smaller group
+    is reported UNDERPOWERED. **Width** is the log width, and the guard (median
+    aci ≤ 1.25 × mc) applies to every group that has bands.
+  - **Bootstrap**: blocks of 6 origin dates, 10,000 draws, seed 20261125,
+    one-sided p from the centred draws.
+  - **Exploratory**: coverage by year, the Winkler score, and the 30-day horizon
+    on every 30th session.
+  - Dividends are fetched by the replay's own admitted FMP job (one call a
+    name). If any name's fetch fails, F2 is not read until it succeeds or the
+    name is released by hand (`--release-failed`, recorded in the result).
+  - The result is written once to
+    `OUTPUT_DIR/lab_studies/f2_bands_replay.json`.
