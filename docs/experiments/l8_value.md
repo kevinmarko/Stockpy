@@ -533,3 +533,32 @@ Anything else. Run 12 more months with no change, read again.
      result but run after it; it would not re-run or change the frozen read.
   4. **Operator decision of 2026-12-22.** Shown items 1 to 3 and a recommendation to hold the read, the operator chose
      to let L8's read run as merged. The result is to be read with this note, whatever it shows.
+- 2026-12-23 (the nightly 02:30 ET pass froze L8's backtest read; nothing above is edited; no rule, arm, metric, guard or
+  gate changes). The scheduler's draft note:
+  L8: "2026-12-23 (backtest read, frozen by scripts/lab_scheduler.py): `python -m scripts.lab_backtest --study l8
+  --freeze`, data 2009-01-01 to 2026-11-27, comparison from 2010-01-04. d_t mean 0.39%/yr, one-sided p 0.3802, n 4252;
+  gate: cheap pass, equal_weight pass. Guards: Holm fail, lottery fail (exploratory input, not an adoption)."
+  Frozen file `OUTPUT_DIR/lab_studies/l8_value_backtest.json`, SHA-256
+  `c85bd937aec25b1c98b6a62e849f0529e763ea4ce490a0706ad875b0c8e00afb`.
+  1. **Harness gate: pass on both arms.** Both drawdown tests passed too (the rule needs only one). SPY's drawdown on
+     the same days is 33.7%.
+
+     | Arm | Sharpe | DSR | MaxDD (harness) | Drawdown on SPY's days |
+     |---|---|---|---|---|
+     | cheap | 0.923 | 1.000 | 27.4% | 41.5% |
+     | equal_weight (control) | 0.920 | 1.000 | 26.9% | 39.2% |
+
+  2. **Primary metric: no measurable edge.** d_t (cheap minus equal_weight) 0.39%/yr, 90% interval -1.33% to 2.27%,
+     one-sided p 0.380, n 4252; the arms' correlation is 0.97. Exploratory, decides nothing: from 2015 d_t is 1.27%/yr
+     (p 0.167).
+  3. **Guards, both fail.** The frozen file was written before L2's read, so it says Holm "provisional (7 of 8 frozen)"
+     (rank 4, needs 0.01) and lottery "unavailable" (L9's window for a group is computed after that group's read).
+     Recomputed after the pass with `scripts/lab_guards.py`: Holm is final, p 0.380 ranks fifth and needs 0.0125; cheap's
+     return over the equal-weight book is 0.39%/yr against L9's 90th percentile of 7.28%. The frozen file is not
+     rewritten.
+  4. **Read it with the last note of 2026-12-22** (which names can be ranked depends on hindsight, in cheap's favour). So
+     the small positive d_t cannot be credited to cheapness. The read also records its point-in-time check as
+     `bring_to_operator` (2010 no-check rate 17.37%, limit 10%), which the operator released on 2026-12-22.
+  5. **Decision: inconclusive, as registered**; cheap cannot be adopted from this backtest. Paper eligibility depends on
+     the harness gate only and is recorded by the sleeve stage on the night of 2026-12-31. It is not decided as of this
+     note. Both arms pass the gate, so the expected start is 2027-01-04, with the registered read dates. No re-run.

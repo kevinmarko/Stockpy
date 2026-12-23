@@ -4508,3 +4508,22 @@ days.
 The gate only says each book was a sound portfolio; the controls pass it too. The studies ask whether the treatment beats
 its control and luck: L11 and L13 pass Holm but fail the lottery guard, L12 fails both. Results table:
 `docs/experiments/lab_README.md`, note of the same date.
+
+## 2026-12-23 — Lab L2 and L8: gate PASS on every arm, L2 fails its IC gate, neither adopted
+
+First and only reads, frozen by the nightly lab pass on the operator's Mac. No threshold, rule or guard was changed. PBO
+is not measurable for a single configuration; the drawdown rule is below 30% or within 15 points of SPY's on the same
+days.
+
+| Arm | Sharpe | DSR | MaxDD | Gate |
+|---|---|---|---|---|
+| L2 `gbm` | 0.968 | 0.999 | 28.1% | PASS |
+| L2 `blend` | 0.798 | 0.993 | 22.5% | PASS |
+| L2 `control` | 0.920 | 0.998 | 24.3% | PASS |
+| L8 `cheap` | 0.923 | 1.000 | 27.4% | PASS |
+| L8 `equal_weight` (control) | 0.920 | 1.000 | 26.9% | PASS |
+
+L2's extra gate (the model's monthly rank IC, Newey-West t above 3) **FAILS** at t 1.51 over 119 months, so L2 never
+trades, even though gbm beats blend by 7.83%/yr (p 0.0135). L8's `cheap` beats equal weight by 0.39%/yr (p 0.380). Both
+groups fail the Holm and lottery guards. Read L2 with its broken 2017 market values and L8 with its sector-label
+selection effect (each study file's notes of 2026-12-22 and 2026-12-23).
