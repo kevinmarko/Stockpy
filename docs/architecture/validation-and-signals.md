@@ -191,6 +191,17 @@ Wave-2 scoring (2026-12-17): `lab_stats.alpha_vs_control_bootstrap` (alpha again
 
 Paper lab wave 3 (L14 to L16, 2026-12-21; backtest only, own Holm family of m = 3, the wave-2 lottery table): `lab_sector_reversal.py` (L14: weekly losers by 5-session return less their sector group's mean, against the raw losers of the same ranked names), `lab_earnings_cycle.py` (L15: every name with 4 reports in 400 days, against the same names less those 31 to 46 sessions after their last report) and `lab_dividend_month.py` (L16: monthly, dividend payers predicted to go ex next month against all payers). Each module has its coverage pass (counts, the registered window, the STOP verdict) and its books; `scripts/lab_backtest.py::run_l14` / `run_l15` / `run_l16` turn them into one report shape through `_wave3_report` and `_wave3_read` (raw d_t, both arms gated, `guard_inputs.wave2_lottery`, exploratory items isolated). `report["stop"]` (`triggered`, `reasons`, `window_start`) is in the coverage pass and the read, and a triggered STOP returns before any book is simulated. `wave3_input_problems` refuses a coverage pass on broken inputs (exit 3), because the STOP in a frozen coverage is permanent: `scripts/lab_guards.py::coverage_stop` reads it, `guard_report` counts the group as p = 1 with m unchanged, and `scripts/lab_scheduler.py::Scheduler.stopped` never runs the read and pushes once. L15's rows come from `load_l13_events(study="l15", peer_cache=...)`, L16's from `load_l16_dividends`.
 
+`lab_forecast.py` (studies F1 and F2, 2026-12-23): the pure rules of the two forecast replays,
+run by hand with `scripts/lab_forecast_replay.py` (not by the nightly lab scheduler). F1 scores
+5-day variance forecasts by QLIKE: the live GJR-GARCH estimate (baseline) against HAR, EWMA and a
+HAR + GJR blend. F2 scores the live Monte Carlo 90% band against adaptive conformal inference.
+Both rebuild what the daemon publishes (`gjr_path` matches `volatility/garch.py` on a refit day,
+including arch's forecast backcast; the band reuses `ForecastingEngine.shrink_drift`, the dividend
+drift shift and the ledger's widening-factor rule), pinned by parity and lookahead tests. The
+runner has `--coverage-only` and `--read` (refused before 2027-01-15, each study frozen once to
+`OUTPUT_DIR/lab_studies/<file>_replay.json`). Method: the 2026-12-23 notes in
+`docs/experiments/f1_volatility.md` and `f2_bands.md`.
+
 **L2, the ML ranker (operator OK 2026-11-30; the method is pre-registered in
 `docs/experiments/l2_ml_ranker.md`'s dated note of that day).** `validation/lab_ml_ranker.py` builds
 a stacked monthly panel on the lab universe from 2010: seven features (12-1 and 6-1 momentum, 1-month
