@@ -135,3 +135,29 @@ re-read (with its own dated registration) has live data.
     `OUTPUT_DIR/lab_studies/f1_volatility_replay.json`. The runner refuses to
     score anything before 2027-01-15, and refuses to write when more than 2% of
     names fail to compute.
+- 2026-12-23, later (before any data was read; the runner's safety rules and the live shadow; no metric, test or
+  threshold changes):
+  - **One stock list.** The first study to be written also writes its candidate list once
+    (`OUTPUT_DIR/lab_studies/f1_f2_candidates.json`); a later read of the other study uses the same list and the
+    same exclusions.
+  - **A broken run is not written.** Refused, on counts alone and never on a result: more than 20% of the GJR fits on
+    the 20-day fallback, or fewer than 90% of the origin days scored. Names with no bars and names that were never
+    scored are listed in the result.
+  - **Live shadow** (`validation/lab_vol_shadow.py`, table `vol_forecasts` in `LOCAL_DATA_ROOT/lab_forecast_shadow.db`).
+    It is written by the nightly lab pass, not beside `_estimate_daily_sigma` as the text above says: the live forecast
+    has no 5-day sigma, no HAR and no EWMA. The rows are the replay's own rules on the FMP bar store's final bars, for
+    the year's lab universe, on the replay's origin grid from 2027-01-01, 5-day horizon only. They are written before
+    the next session opens or not at all; nothing is backfilled. When the window has ended, the row gets the realized
+    variance and the same forecast recomputed from that night's bars, which shows whether later data changes moved it.
+  - On its origin nights the shadow tops up its universe's bars with one admitted FMP job (total-return closes). A
+    refused job means no rows that night. The same holds when more than 2% of names lack a bar for that day; names that
+    stopped trading are counted apart.
+  - `scripts/lab_report.py --study f1` prints counts and the largest recomputation gap only, never a comparison between
+    models.
+- 2026-12-23, method amendment (before any data was read; operator decision of 2026-12-23). **`gjr` is refitted at every
+  origin**, on the 504 closes ending that day, and no longer held for a month. The live estimator refits every cycle. On
+  synthetic data a fresh GJR fit beat the month-old one at p < 0.002, so a candidate could have passed only because the
+  baseline was stale. `blend` uses the same fresh fits. HAR's monthly refit, the metric, the test, α and the read date
+  are unchanged. When reading the result: the test's true false-positive rate is about 2% to 2.5% with the
+  autocorrelation seen in simulation, so treat a p between 0.005 and 0.0167 as weak. The blend also won in simulation
+  when GJR was the true model, because averaging reduces estimation noise. A win does not show that GJR is wrong.

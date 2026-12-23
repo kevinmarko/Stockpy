@@ -22,7 +22,7 @@ import math
 import statistics
 import warnings
 from dataclasses import dataclass
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 import pandas as pd
@@ -140,7 +140,7 @@ def month_start_positions(dates: pd.DatetimeIndex) -> List[int]:
 
 
 # ---------------------------------------------------------------------------
-# GJR-GARCH: the live estimator, refit monthly and filtered daily
+# GJR-GARCH: the live estimator (F1 refits at every origin, F2 monthly)
 # ---------------------------------------------------------------------------
 
 def fit_gjr(scaled_returns: np.ndarray) -> Optional[Dict[str, float]]:
@@ -191,54 +191,78 @@ class GjrPath:
         return h * annual ** 2 / TRADING_DAYS
 
 
+def _empty_path(n: int) -> GjrPath:
+    return GjrPath(*(np.full(n, np.nan) for _ in range(3)), np.zeros(n, dtype=bool))
+
+
+def _simple_returns_pct(c: np.ndarray) -> np.ndarray:
+    x = np.full(c.size, np.nan)
+    x[1:] = (c[1:] / c[:-1] - 1.0) * 100.0  # simple returns, as production
+    return x
+
+
+def _fit_and_filter(path: GjrPath, x: np.ndarray, m0: int, m1: int, stats: Optional[Dict[str, int]],
+                    fit: Callable[[np.ndarray], Optional[Dict[str, float]]]) -> None:
+    """Fit on the :data:`GARCH_WINDOW` closes ending at ``m0`` and fill ``path``
+    for positions ``m0 .. m1 - 1`` with those parameters held."""
+    lo = max(1, m0 - GARCH_WINDOW + 2)
+    window = x[lo:m0 + 1]
+    if m0 + 1 < GARCH_MIN_CLOSES or window.size < GARCH_MIN_RETURNS:
+        return
+    params = fit(window)
+    if stats is not None:
+        stats["fits"] = stats.get("fits", 0) + 1
+        if params is None:
+            stats["fallbacks"] = stats.get("fallbacks", 0) + 1
+    if params is None:
+        for t in range(m0, m1):
+            tail = x[max(1, t - FALLBACK_WINDOW + 1):t + 1]
+            if tail.size < 2:
+                continue
+            var = float(np.var(tail, ddof=1))
+            path.next_var[t], path.omega[t], path.persistence[t] = var, var, 0.0
+        return
+    omega, alpha, gamma, beta = (params[k] for k in ("omega", "alpha", "gamma", "beta"))
+    eps = x[lo:m1] - params["mu"]
+    sigma2 = omega + (alpha + 0.5 * gamma + beta) * params["backcast"]
+    for i, e in enumerate(eps):
+        sq = float(e) * float(e)
+        sigma2 = omega + alpha * sq + gamma * sq * (e < 0) + beta * sigma2
+        t = lo + i
+        if t >= m0:
+            path.next_var[t] = sigma2
+            path.omega[t] = omega
+            path.persistence[t] = alpha + 0.5 * gamma + beta
+            path.fitted[t] = True
+
+
 def gjr_path(closes: np.ndarray, dates: pd.DatetimeIndex, first_pos: int = 0,
              stats: Optional[Dict[str, int]] = None) -> GjrPath:
-    """Walk one symbol. At the first bar of each month (from the month holding
+    """F2's daily path. At the first bar of each month (from the month holding
     ``first_pos``) the model is refitted on the last :data:`GARCH_WINDOW`
     closes; the parameters are then held and the variance updated daily with
     that month's returns. Position ``t`` uses closes up to ``t`` only."""
     c = np.asarray(closes, dtype=float)
-    n = c.size
-    nan = np.full(n, np.nan)
-    path = GjrPath(nan.copy(), nan.copy(), nan.copy(), np.zeros(n, dtype=bool))
-    if n < GARCH_MIN_CLOSES:
-        return path
-    x = np.full(n, np.nan)
-    x[1:] = (c[1:] / c[:-1] - 1.0) * 100.0  # simple returns, as production
+    path = _empty_path(c.size)
+    x = _simple_returns_pct(c)
     starts = month_start_positions(dates)
     for k, m0 in enumerate(starts):
-        m1 = starts[k + 1] if k + 1 < len(starts) else n
-        if m1 <= first_pos:
-            continue
-        lo = max(1, m0 - GARCH_WINDOW + 2)  # GARCH_WINDOW closes ending at m0
-        window = x[lo:m0 + 1]
-        if m0 + 1 < GARCH_MIN_CLOSES or window.size < GARCH_MIN_RETURNS:
-            continue
-        params = fit_gjr(window)
-        if stats is not None:
-            stats["fits"] = stats.get("fits", 0) + 1
-            if params is None:
-                stats["fallback_months"] = stats.get("fallback_months", 0) + 1
-        if params is None:
-            for t in range(m0, m1):
-                tail = x[max(1, t - FALLBACK_WINDOW + 1):t + 1]
-                if tail.size < 2:
-                    continue
-                var = float(np.var(tail, ddof=1))
-                path.next_var[t], path.omega[t], path.persistence[t] = var, var, 0.0
-            continue
-        omega, alpha, gamma, beta = (params[k_] for k_ in ("omega", "alpha", "gamma", "beta"))
-        eps = x[lo:m1] - params["mu"]
-        sigma2 = omega + (alpha + 0.5 * gamma + beta) * params["backcast"]
-        for i, e in enumerate(eps):
-            sq = float(e) * float(e)
-            sigma2 = omega + alpha * sq + gamma * sq * (e < 0) + beta * sigma2
-            t = lo + i
-            if t >= m0:
-                path.next_var[t] = sigma2
-                path.omega[t] = omega
-                path.persistence[t] = alpha + 0.5 * gamma + beta
-                path.fitted[t] = True
+        m1 = starts[k + 1] if k + 1 < len(starts) else c.size
+        if m1 > first_pos:
+            _fit_and_filter(path, x, m0, m1, stats, fit_gjr)
+    return path
+
+
+def gjr_origin_path(closes: np.ndarray, positions: Sequence[int], stats: Optional[Dict[str, int]] = None,
+                    fit: Optional[Callable[[np.ndarray], Optional[Dict[str, float]]]] = None) -> GjrPath:
+    """F1's baseline: the model refitted at every one of ``positions``, as the
+    live estimator refits every cycle; NaN elsewhere. A month-old fit loses
+    measurably to a fresh one, so holding it would flatter every candidate."""
+    c = np.asarray(closes, dtype=float)
+    path = _empty_path(c.size)
+    x = _simple_returns_pct(c)
+    for t in positions:
+        _fit_and_filter(path, x, int(t), int(t) + 1, stats, fit or fit_gjr)
     return path
 
 
@@ -566,9 +590,12 @@ def f2_symbol(closes: np.ndarray, ratios: np.ndarray, dates: pd.DatetimeIndex, h
 
 
 def _block_bootstrap_d(n_by: np.ndarray, mc_by: np.ndarray, aci_by: np.ndarray, use: List[int],
-                       observed: float, n_draws: int, seed: int) -> Dict[str, Any]:
+                       n_draws: int, seed: int) -> Dict[str, Any]:
     """Moving-block bootstrap over origin dates of D. Arrays are dates x groups:
-    band counts and covered counts."""
+    band counts and covered counts. ``p`` is the share of draws with no gain
+    (``D* <= 0``). Centring the draws on the observed D is not valid here: D is
+    a difference of absolute gaps, so near 90% coverage the centred draws cannot
+    reach the observed value and p collapses to its minimum."""
     n = n_by.shape[0]
     block = min(BLOCK_ORIGINS, n)
     rng = np.random.default_rng(seed)
@@ -588,7 +615,7 @@ def _block_bootstrap_d(n_by: np.ndarray, mc_by: np.ndarray, aci_by: np.ndarray, 
         done += m
     d = np.concatenate(draws)
     d = d[np.isfinite(d)]
-    p = (1.0 + float(np.sum(d - observed >= observed))) / (1.0 + d.size)
+    p = (1.0 + float(np.sum(d <= 0.0))) / (1.0 + d.size)
     lo, hi = (float(v) for v in np.percentile(d, [5.0, 95.0]))
     return {"p": p, "n_draws": int(d.size), "block_origins": block, "seed": seed, "ci90": [lo, hi]}
 
@@ -633,7 +660,7 @@ def f2_result(rows: pd.DataFrame, *, n_draws: int = N_DRAWS, seed: int = SEED) -
         return agg[(column, stat)].unstack().reindex(columns=list(GROUPS)).fillna(0).to_numpy(dtype=float)
 
     boot = _block_bootstrap_d(table("cover_mc", "size"), table("cover_mc", "sum"), table("cover_aci", "sum"),
-                              [GROUPS.index(g) for g in powered], observed, n_draws, seed)
+                              [GROUPS.index(g) for g in powered], n_draws, seed)
     guard = all(groups[g]["width_ok"] for g in GROUPS if groups[g]["n"])
     out.update({"D": observed, "bootstrap": boot, "width_guard": guard,
                 "recommend": bool(observed > 0 and boot["p"] < F2_ALPHA and guard)})
