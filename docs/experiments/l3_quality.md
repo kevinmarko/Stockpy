@@ -265,3 +265,31 @@ rule.
      availability" because rankable also means having at least one quality input.
   3. **A stricter stop.** `as_frozen` must also give the frozen file's input counts at every rebalance, because d_t alone
      cannot show that facts are missing for names the frozen read never ranked on quality.
+- 2026-12-23, result of the label check (exploratory; the frozen read is unchanged and nothing is adopted). Run once to a
+  result on the operator's Mac, script as of `41c1cb43`. **Verdict by the rule above: "holds up".** The labels do not
+  explain L3's lead over multifactor. The suspicion that led to the check was wrong for this comparison.
+
+  | Version | Quality minus multifactor, net, per year | 90% interval | One-sided p | Quality minus its own pool | p |
+  |---|---|---|---|---|---|
+  | (a) `as_frozen` (reproduced exactly) | 5.47% | 2.11% to 8.86% | 0.003 | 0.94% | 0.120 |
+  | (b) `rankable_only` (diagnostic) | 5.49% | 1.90% to 8.95% | 0.004 | 0.91% | 0.120 |
+  | (c) `full_labels` | 5.20% | 1.61% to 8.82% | 0.007 | 1.32% | 0.052 |
+  | **(d) both, the main comparison** | **5.41%** | 1.56% to 9.11% | 0.007 | 1.19% | 0.064 |
+
+  1. **The drop from the frozen figure to (d) is 0.06%/yr**, 90% interval -0.84% to 1.18%. From 2015, (d) is 6.01%/yr
+     (p 0.023). The label map covers 737 of the 745 names, against 501.
+  2. **Most of the lead is the control doing badly.** In (d), multifactor trails an equal-weight book of the same names by
+     4.22%/yr, while quality leads it by 1.19%/yr (p 0.064). So the 5.4%/yr says quality beat this low-volatility rule
+     by a lot, not that quality beats simply holding the names by a lot. This fits L3's lottery guard failing.
+  3. **The labels do help against the whole universe.** The labelled pool alone, equal weight, beat equal weight of everyone
+     by 0.86%/yr (p 0.025); the pool under L2's labels did so by 0.21%/yr (p 0.262). So L3's frozen lead over equal weight
+     (2.00%/yr) is probably flattered, unlike its lead over multifactor.
+  4. **One refused run came first.** On today's database the rebuild gave 5.60%/yr and the check stopped, as designed:
+     `fundamentals_history` has grown from 62 to 326 of the candidate names since the read. The run above used that table
+     from the operator's backup of 2026-11-22, which held the same 62 names, and matched the frozen d_t and all input
+     counts.
+  5. **For the paper sleeves:** their first targets (signal 2026-12-31) will use today's table, so leverage, earnings
+     volatility and size will cover far more names than in the frozen backtest. The registered rule allows it ("the
+     composite uses the inputs that exist"). Expect the paper books to differ somewhat from the backtest's.
+  Result file: `LOCAL_DATA_ROOT/lab_caches/l3_label_check/result_2026-12-23.json`, SHA-256
+  `2e8a049383881169b588f34e4226880a439e7843ddbc81eaf38b8af778484716`.
