@@ -1,4 +1,4 @@
-"""Paper position quotes fetched beside forecasting (pipeline/production_steps.py
+"""Paper position quotes fetched beside the analysis steps (pipeline/production_steps.py
 ``_start_paper_mark_prewarm``): StrategyEvalStep's account marking then finds
 them in the cycle's quote reuse window instead of waiting ~29 s for them
 (docs/FMP_INTEGRATION.md section 32)."""
@@ -8,7 +8,6 @@ import threading
 import time
 from types import SimpleNamespace
 
-import pandas as pd
 import pytest
 
 import data.paper_account_store as pas
@@ -58,10 +57,9 @@ def test_not_started_where_the_quotes_could_not_be_reused(held, fetched):
     assert fetched == []
 
 
-@pytest.mark.parametrize("extras", [{"data_is_synthetic": True}, {ps._RULE_STUDY_OBSERVE_PASS_KEY: True}])
-def test_not_started_on_synthetic_or_observe_passes(held, fetched, extras):
+def test_not_started_on_a_synthetic_cycle(held, fetched):
     with cycle_quote_reuse(480):
-        assert ps._start_paper_mark_prewarm(_ctx(**extras)) is None
+        assert ps._start_paper_mark_prewarm(_ctx(data_is_synthetic=True)) is None
     assert fetched == []
 
 
@@ -89,17 +87,24 @@ def test_does_not_wait_for_the_fetch(held, monkeypatch):
     assert not thread.is_alive()
 
 
-def test_the_forecasting_step_starts_it(monkeypatch):
-    seen = []
-    monkeypatch.setattr(ps, "_start_paper_mark_prewarm", seen.append)
-    engine = SimpleNamespace(forecasting_engine=SimpleNamespace())
-    ctx = SimpleNamespace(progress=None, dashboard_df=pd.DataFrame({"Symbol": [], "Price": []}),
-                          engine_context=engine, tech_raw={}, context_extras={})
-    try:
-        ps.ForecastingStep().run(ctx)
-    except Exception:  # noqa: BLE001 -- only the start is under test; the fake engine forecasts nothing
-        pass
-    assert seen == [ctx]
+def test_starts_before_the_first_analysis_step(monkeypatch):
+    """Started before run_pipeline, so the requests are done before Strategy's
+    own FMP calls; and exactly once per cycle."""
+    import main_orchestrator
+
+    order = []
+    monkeypatch.setattr(ps, "_start_paper_mark_prewarm", lambda ctx: order.append("prewarm"))
+
+    def _run_pipeline(**_kwargs):
+        order.append("run_pipeline")
+        raise RuntimeError("stop here")
+
+    monkeypatch.setattr(main_orchestrator, "run_pipeline", _run_pipeline)
+    ctx = SimpleNamespace(progress=None, symbols=[], tech_raw={}, fund_raw={}, macro_raw={}, market=None,
+                          engine_context=None, context_extras={})
+    with pytest.raises(main_orchestrator.PipelineFatalError):
+        ps.RunPipelineStep().run(ctx)
+    assert order == ["prewarm", "run_pipeline"]
 
 
 @pytest.mark.real_paper_marking

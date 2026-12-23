@@ -1571,21 +1571,30 @@ download that is unusable is not pinned: the next night downloads again (`docs/R
 
 No real run of either job has been made. No new bar history is downloaded: all three groups read the from2004 bars.
 
-## 32. Position marks are fetched beside forecasting (2026-12-23)
+## 32. Position marks are fetched beside the analysis steps (2026-12-23)
 
 **Why.** In the 11:03 ET cycle on 2026-12-23, `StrategyEvalStep` stood still for 29 s of a 222 s cycle: it marks the
 main paper account for portfolio heat (`_paper_account_equity`), and that is one `/quote` per open symbol through the
 shared throttle (107 requests, about 3.7 a second). The 10:03 cycle spent 24 s on 87. In the 100 s before the feeds,
 while the forecasts and news scores were computed, the throttle was almost idle.
 
-**Change (`pipeline/production_steps.py::_start_paper_mark_prewarm`).** `ForecastingStep` starts one background thread
+**Change (`pipeline/production_steps.py::_start_paper_mark_prewarm`).** `RunPipelineStep` starts one background thread
 that asks for the same quotes. Marking then finds them inside the cycle reuse window (§27), or joins the fetch if it is
 still running. Same requests, same count, earlier. Nothing reads the thread's result, so a failed prewarm only costs
-time. It does not start when `CYCLE_QUOTE_REUSE_SECONDS` is 0 (each quote would be asked twice), on a synthetic cycle or
-in the rule-study observe pass. No new setting.
+time. It does not start when `CYCLE_QUOTE_REUSE_SECONDS` is 0 (each quote would be asked twice) or on a synthetic
+cycle. No new setting.
 
-**What it does to paper.** Marks, and the advisory step's `current_price` for held names, are typically one to two
-minutes older than before, still inside the 480 s window. Paper fills ask for their own fresh quote, as before. A cycle
+**Why that early.** The first version (#1781) started with `ForecastingStep`. `post` fell from 29.5 s to 0.3 s at 12:03 and
+13:03 ET, but forecasting takes 16 s and the quotes 30 to 38 s, so 14 to 22 s of them ran on into Strategy, whose news
+refresh shares the throttle. `pre_compute` took 64 s in both cycles, against 43 to 56 s in the six profiled before. The
+macro, trend and processing steps add 12 to 25 s of near-idle throttle, enough for the quotes to finish first.
+
+**Measured after the move (14:03 and 15:03 ET, 2026-12-23).** `pre_compute` plus `post` took 53.3 and 51.4 s, against
+62.5 to 85.5 s in the six cycles profiled before #1781 and 64.5 s with #1781 alone. The quotes ended 13 s before Strategy
+started at 14:03 and 6 s after it at 15:03. No symbol was asked twice.
+
+**What it does to paper.** Marks, and the advisory step's `current_price` for held names, are typically two to
+three minutes older than before, still inside the 480 s window. Paper fills ask for their own fresh quote, as before. A cycle
 so slow that a later step runs more than 480 s after the prewarm asks for those quotes again.
 
 Tests: `tests/test_paper_mark_prewarm.py`. Measure with the `cycle-profile` skill: the Strategy phases line's `post`

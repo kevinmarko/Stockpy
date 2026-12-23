@@ -3,7 +3,8 @@
 **Problem (measured 2026-12-23, FMP ledger and cycle profile).** The Strategy step's `post` bucket takes 16-30 s in
 every regular-hours cycle. It is `_paper_account_equity()` waiting on one FMP `/quote` per open paper symbol.
 
-**Change.** Start those same requests in a background thread when `ForecastingStep` begins. That step is CPU work with
+**Change.** Start those same requests in a background thread when `RunPipelineStep` begins (first shipped at
+`ForecastingStep`; moved earlier after measuring). The steps before Strategy are CPU work with almost
 no FMP traffic. The existing cycle quote reuse window hands the quotes to the marking step.
 
 **Rejected.** More parallel requests (the plan's rate limit is the bound, not latency). Valuing the account from the
