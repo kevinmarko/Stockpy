@@ -510,3 +510,26 @@ Anything else. Run 12 more months with no change, read again.
     fetches FMP market values, in the read or the live sleeve.
   - **Unchanged.** The universe, E/P, the 400-day age rule, rule 7's split rule, the books, bands, gate, dates and the
     dates-move rule, the controls and every other rule.
+- 2026-12-22, last (a disclosure written before L8's backtest read; nothing above is edited and no code, input, arm,
+  metric, guard, gate, threshold or date changes. No L8 return or result has been computed or seen.
+  The review of #1767 earlier today built `cheap`'s holdings schedule in memory while counting broken share counts; it
+  computed no return and printed no holding).
+  1. **Which names can be ranked depends on hindsight.** `cheap` holds only names with a sector label in
+     `forecasting/data/ticker_sectors.csv`. That file was built from the S&P 500 members on the day it was built
+     (`scripts/build_ticker_sector_map.py`), not the members on each signal day. A labelled name on an old date is
+     therefore one that was in the index when the file was built, usually years later. The control, `lab/control/equal_weight`, also holds the
+     unlabelled names (about a quarter of member-rebalances, item 2 of this file's coverage note), so d_t compares a
+     favoured pool with the whole universe. The use of today's labels was disclosed at registration; this effect on
+     the primary metric was not.
+  2. **Evidence from L11** (frozen 2026-12-22; same label file, same within-sector rule, same control). Its d_t against
+     equal weight is 1.90%/yr (p 0.023). Against an equal-weight book of only the names it could rank it is 0.50%/yr
+     (p 0.29), and its opposite tail, high issuance, beats equal weight by more (3.42%/yr). So, by point estimates, about 1.4%/yr of
+     L11's d_t comes from which names are rankable. L11 also needs EDGAR share counts to rank a name, so not all of that is
+     proven to be the label. The size of the effect in L8 is not measured.
+  3. **How to read L8.** The expected direction is in favour of `cheap`. A positive d_t cannot by itself be credited to
+     cheapness; a zero or negative one is not explained by this. The read has no comparison against the names L8 could
+     rank. Neither the gate nor the Holm guard detects the effect, and the lottery guard's random strategies
+     need no label, so they do not share it. Such a comparison may be made later as a separate analysis, labelled as chosen before the
+     result but run after it; it would not re-run or change the frozen read.
+  4. **Operator decision of 2026-12-22.** Shown items 1 to 3 and a recommendation to hold the read, the operator chose
+     to let L8's read run as merged. The result is to be read with this note, whatever it shows.
