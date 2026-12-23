@@ -156,3 +156,22 @@ control resembles. No L11, L12 or L13 read existed. No L14 return, rank or score
      false, or when its window start or data end differs from the coverage's.
   4. **A read refused twice in a row for the same reasons** on the same code and inputs is not re-run until one of them
      changes or the operator releases it (`--release-refused l14`).
+- 2026-12-23 (the nightly 02:30 ET pass froze L14's coverage, STOP not triggered, and then its backtest read; nothing
+  above is edited; no rule, arm, metric, guard or gate changes). The scheduler's draft note:
+  L14: "2026-12-23 (backtest read, frozen by scripts/lab_scheduler.py): `python -m scripts.lab_backtest --study l14
+  --freeze`, data 2004-01-01 to 2026-12-22, comparison from 2005-01-04. d_t mean -0.21%/yr, one-sided p 0.5890, n 5527;
+  gate: raw_losers pass, sector_losers pass. Guards: Holm fail [provisional (1 of 3 frozen)], lottery fail (exploratory
+  input, not an adoption)."
+  Frozen file `OUTPUT_DIR/lab_studies/l14_residual_reversal_backtest.json`, SHA-256
+  `2d3a378c530e1679ca3848ab09d39a2f9c0800be393143d1de4f9eda2b76179c`.
+  1. **Primary metric: no measurable difference.** d_t (sector_losers minus raw_losers) -0.21%/yr, 90% interval -1.90%
+     to 1.53%, one-sided p 0.589. It misses the group's own p < 0.05, so L14 cannot pass whatever L16 shows.
+  2. **Harness gate: pass on both arms**, on the relative drawdown leg (within 15 points of SPY's on the same days).
+     Sharpe 0.753 (sector_losers) and 0.733 (raw_losers).
+  3. **Guards.** Holm fails and stays provisional until L16 is read. Lottery: fail; sector_losers' alpha against equal
+     weight is 0.31%/yr against a 90th percentile of 2.98%/yr (54.5th percentile).
+  4. **Decision: inconclusive, as registered.** No paper arm, nothing adopted, no re-run.
+  5. Exploratory, decides nothing: the arms are nearly the same book (correlation 0.98, against 0.85 assumed; 72% of
+     sector_losers' names are also in raw_losers), so the adjustment had little to act on. From 2015 d_t is -0.06%/yr
+     (p 0.533). sector_losers led equal weight by 2.99%/yr (p 0.066), but with a beta of 1.18, which is why its alpha
+     is only 0.31%/yr.

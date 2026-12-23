@@ -4527,3 +4527,20 @@ L2's extra gate (the model's monthly rank IC, Newey-West t above 3) **FAILS** at
 trades, even though gbm beats blend by 7.83%/yr (p 0.0135). L8's `cheap` beats equal weight by 0.39%/yr (p 0.380). Both
 groups fail the Holm and lottery guards. Read L2 with its broken 2017 market values and L8 with its sector-label
 selection effect (each study file's notes of 2026-12-22 and 2026-12-23).
+
+## 2026-12-23 — Lab L14 and L15 (wave 3): gate PASS on every arm, neither adopted
+
+First and only reads, frozen by the nightly lab pass on the operator's Mac. No threshold, rule or guard was changed. PBO
+is not measurable for a single configuration; the drawdown rule is below 30% or within 15 points of SPY's on the same
+days.
+
+| Arm | Sharpe | DSR | MaxDD | Gate |
+|---|---|---|---|---|
+| L14 `sector_losers` | 0.753 | 1.000 | 40.0% | PASS (relative drawdown) |
+| L14 `raw_losers` (control) | 0.733 | 1.000 | 40.6% | PASS (relative drawdown) |
+| L15 `skip_late` | 0.760 | 1.000 | 34.3% | PASS (relative drawdown) |
+| L15 `always_in` (control) | 0.818 | 1.000 | 34.3% | PASS (relative drawdown) |
+
+The gate only says each book was a sound portfolio. Against its control, L14 shows no difference (-0.21%/yr, p 0.589) and
+L15 is worse (-1.02%/yr, p 0.9999), the loss coming from trading costs. Both fail the lottery guard and, provisionally
+until L16 is read, Holm. Results table: `docs/experiments/lab_README.md`, note of the same date.

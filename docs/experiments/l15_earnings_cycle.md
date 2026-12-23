@@ -186,3 +186,24 @@ been computed or read. The rule was corrected from the papers, not from any resu
      having no rows, and the coverage and the read both list it.
   5. **A read refused twice in a row for the same reasons** on the same code and inputs is not re-run until one of them
      changes or the operator releases it (`--release-refused l15`).
+- 2026-12-23 (the nightly 02:30 ET pass froze L15's coverage, STOP not triggered, window from 2005-01-01, and then its
+  backtest read; nothing above is edited; no rule, arm, metric, guard or gate changes). The scheduler's draft note:
+  L15: "2026-12-23 (backtest read, frozen by scripts/lab_scheduler.py): `python -m scripts.lab_backtest --study l15
+  --freeze`, data 2004-01-01 to 2026-12-22, comparison from 2005-01-04. d_t mean -1.02%/yr, one-sided p 0.9999, n 5527;
+  gate: always_in pass, skip_late pass. Guards: Holm fail [provisional (2 of 3 frozen)], lottery fail (exploratory
+  input, not an adoption)."
+  Frozen file `OUTPUT_DIR/lab_studies/l15_earnings_cycle_backtest.json`, SHA-256
+  `10674202718715099319a57743c2d9c5b65986d57a068ce0bd527b7711978b2b`.
+  1. **Primary metric: skipping made it worse.** d_t (skip_late minus always_in) -1.02%/yr, 90% interval -1.54% to
+     -0.51%, one-sided p 0.9999 for "better" and 0.0002 for "worse". It misses the group's own p < 0.05, so L15 cannot
+     pass whatever L16 shows.
+  2. **Harness gate: pass on both arms**, on the relative drawdown leg (within 15 points of SPY's on the same days).
+     Sharpe 0.760 (skip_late) and 0.818 (always_in).
+  3. **Guards.** Holm fails and stays provisional until L16 is read. Lottery: fail; skip_late's alpha against equal
+     weight is -0.66%/yr against a 90th percentile of 2.98%/yr (37th percentile).
+  4. **Decision: inconclusive, as registered** (the rule has no "worse" outcome; "anything else" is inconclusive). No
+     paper arm, nothing adopted, no re-run.
+  5. Exploratory, decides nothing: **the loss is trading cost.** Before costs d_t is +0.17%/yr (p 0.275), so costs took
+     about 1.2%/yr, more than the 0.4% to 0.8% the registration expected. skip_late traded 44% of its value per weekly
+     fill against always_in's 3.5%. The names left out trailed always_in by 0.93%/yr before costs (p 0.249), not
+     distinguishable from zero. From 2015 d_t is -1.25%/yr. At 21 of 1,147 weekly signals the floor held every name.

@@ -615,3 +615,8 @@ result that is neither. Run 12 more months, no change, read again.
      2017-01-04. The errors described there are in this result.
   6. **Decision: not adopted.** Recorded here and in `docs/VALIDATION_STRATEGY_FIX_LOG.md`. No re-run. The large d_t is
      not evidence enough on its own: it fails the IC gate and both guards.
+- 2026-12-23, later (one exploratory figure from the same frozen file, left out of the note above; nothing above is
+  edited and nothing is recomputed). **Part of gbm's lead comes from a weak blend.** blend trailed the random control by
+  3.79%/yr (90% interval -7.93% to 0.47%), while gbm led it by 4.04%/yr (one-sided p 0.047) and led equal weight by
+  3.82%/yr (p 0.049). So the 7.83%/yr against blend overstates what the model adds to simply holding the universe.
+  Exploratory, decides nothing; the decision above stands.
