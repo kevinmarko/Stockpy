@@ -184,7 +184,7 @@ README.md ledger.
 | L14 | Last week's biggest losers chosen by sector-adjusted return vs by raw return | backtest only | registered 2026-12-21; wave 3; runner and scheduler entry built 2026-12-21, read frozen 2026-12-23: no measurable difference, both guards fail (Holm provisional until L16), not adopted; no paper arm unless a later amendment after a pass says so | [l14_residual_reversal.md](l14_residual_reversal.md) |
 | L15 | Leaving a stock out 35 to 50 trading days after its last report vs always holding it | backtest only | registered 2026-12-21; wave 3; runner and scheduler entry built 2026-12-21, read frozen 2026-12-23: worse than its control after costs, both guards fail (Holm provisional until L16), not adopted; no paper arm unless a later amendment after a pass says so | [l15_earnings_cycle.md](l15_earnings_cycle.md) |
 | L16 | Dividend payers expected to go ex-dividend next month vs all payers | backtest only | registered 2026-12-21; wave 3; runner and scheduler entry built 2026-12-21, no real data read yet (the nightly scheduler freezes the coverage pass, then the read unless it stops); no paper arm unless a later amendment after a pass says so | [l16_dividend_month.md](l16_dividend_month.md) |
-| L17 | Selling last week's losers only once they recover vs replacing them all every week (L5's rule) | lab sleeve + backtest | registered 2026-12-23; own guard family (p below 0.01667); code not built yet; paper only if the gate passes | [l17_low_turnover_reversal.md](l17_low_turnover_reversal.md) |
+| L17 | Selling last week's losers only once they recover vs replacing them all every week (L5's rule) | lab sleeve + backtest | registered 2026-12-23; own guard family (p below 0.01667); built 2026-12-23, not read yet; paper only if the gate passes | [l17_low_turnover_reversal.md](l17_low_turnover_reversal.md) |
 
 F3 (does the forecast-alignment signal earn its weight) is not a lab study:
 it is answered by the forecast scoring work in PR #1376 (forecast scoring
@@ -1455,3 +1455,6 @@ on one bar series, with a re-score tool) once that lands.
      read **and** L5's sleeve is eligible. L17 adds no second copy of the control and gates neither shared control.
   5. **Cash.** One more possible paper arm: **16 arms**, $80,000 of the lab ledger's $100,000 (it was 15 arms, $75,000).
      Per-arm cash stays $5,000 and no other arm's cash changes.
+- 2026-12-23, L17 built (code only, nothing read; no rule, arm, date or guard of any group changes). What the build
+  settles is in `l17_low_turnover_reversal.md`'s dated note: the book is rebuilt from 2005 every night, how a late or paused
+  L5 sleeve is handled, and what a restated price can do. L17 is read by the nightly scheduler, last in the order.

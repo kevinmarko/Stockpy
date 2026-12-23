@@ -191,6 +191,15 @@ Wave-2 scoring (2026-12-17): `lab_stats.alpha_vs_control_bootstrap` (alpha again
 
 Paper lab wave 3 (L14 to L16, 2026-12-21; backtest only, own Holm family of m = 3, the wave-2 lottery table): `lab_sector_reversal.py` (L14: weekly losers by 5-session return less their sector group's mean, against the raw losers of the same ranked names), `lab_earnings_cycle.py` (L15: every name with 4 reports in 400 days, against the same names less those 31 to 46 sessions after their last report) and `lab_dividend_month.py` (L16: monthly, dividend payers predicted to go ex next month against all payers). Each module has its coverage pass (counts, the registered window, the STOP verdict) and its books; `scripts/lab_backtest.py::run_l14` / `run_l15` / `run_l16` turn them into one report shape through `_wave3_report` and `_wave3_read` (raw d_t, both arms gated, `guard_inputs.wave2_lottery`, exploratory items isolated). `report["stop"]` (`triggered`, `reasons`, `window_start`) is in the coverage pass and the read, and a triggered STOP returns before any book is simulated. `wave3_input_problems` refuses a coverage pass on broken inputs (exit 3), because the STOP in a frozen coverage is permanent: `scripts/lab_guards.py::coverage_stop` reads it, `guard_report` counts the group as p = 1 with m unchanged, and `scripts/lab_scheduler.py::Scheduler.stopped` never runs the read and pushes once. L15's rows come from `load_l13_events(study="l15", peer_cache=...)`, L16's from `load_l16_dividends`.
 
+`lab_patient_reversal.py` (paper lab L17, 2026-12-23): L5's losers, each kept while it ranks in the worse
+half (`patient_selection`), against L5's own schedule (`lab_price_books.l5_schedules`, the control). Both
+rank through `lab_price_books.weekly_loser_ranks`. The book depends on its own past, so `l17_schedules`
+always runs from the first signal of the bars, and the read and the live sleeve builder both start on
+2005-01-01. Run with `lab_backtest.py --study l17` (`run_l17`, through `_wave3_read`; `--coverage-only` prints
+membership and turnover). It is its own guard family (`lab_guards.FAMILIES["wave4"]`, alpha 0.05 / 3) and has a
+live arm whose primary control is L5's sleeve: `lab_eligibility.cross_group_control` needs both arms' gates in
+L17's own read and L5's sleeve trading.
+
 `lab_forecast.py` (studies F1 and F2, 2026-12-23): the pure rules of the two forecast replays,
 run by hand with `scripts/lab_forecast_replay.py` (not by the nightly lab scheduler). F1 scores
 5-day variance forecasts by QLIKE: the live GJR-GARCH estimate (baseline) against HAR, EWMA and a

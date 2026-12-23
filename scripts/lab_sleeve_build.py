@@ -1768,7 +1768,12 @@ def _num(x: Any) -> Optional[float]:
 
 
 def _default_guards(output_dir: Path) -> Mapping[str, Any]:
-    return lab_guards.guard_report(output_dir)
+    """Every live group's guard row, each from its own family (L17 is not in wave 1's)."""
+    families = {lab_guards.family_of(g) for g in le.LIVE_GROUPS} - {None}
+    groups: Dict[str, Any] = {}
+    for family in sorted(families):
+        groups.update(lab_guards.guard_report(output_dir, family=family)["groups"])
+    return {"groups": groups}
 
 
 # ---------------------------------------------------------------------------

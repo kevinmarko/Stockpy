@@ -3256,9 +3256,8 @@ def run_l17(data: Dict[str, Any], u: Dict[str, Any], cost_model: Any, *,
     books, sch, t0 = built["books"], built["schedules"], built["comparison_start"]
     report["membership"] = membership(sch, built["log"])
     extra: Dict[str, Tuple[Callable[..., Any], Tuple[Any, ...]]] = {
-        f"beta_alpha_{arm}_on_equal_weight": (lab_price_books.beta_alpha,
-                                              (books[arm].returns, books["equal_weight"].returns, t0))
-        for arm in (patient, losers)}
+        f"beta_alpha_{arm}_on_{label}": (lab_price_books.beta_alpha, (books[arm].returns, books[ref].returns, t0))
+        for arm in (patient, losers) for label, ref in (("equal_weight", "equal_weight"), ("random", "control"))}
     extra.update({f"holding_time_{arm}": (lab_patient_reversal.holding_time, (sch[arm], t0))
                   for arm in (patient, losers)})
     extra[f"overlap_{patient}_in_{losers}"] = (lab_residual_momentum.book_overlap, (sch[patient], sch[losers], t0))

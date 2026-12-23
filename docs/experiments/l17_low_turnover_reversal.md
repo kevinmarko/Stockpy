@@ -149,3 +149,17 @@ De Groot, Huij and Zhou, "Another Look at Trading Costs and Short-Term Reversal 
 ## Dated notes
 
 - 2026-12-23: registered, before any code and before any data was read.
+- 2026-12-23, L17 built (code only; before any real data was read, and no return, rank, count or turnover of L17 has been
+  computed). No rule changes. The build and its two reviews settle these points:
+  1. **One ranking.** L5 and L17 rank through the same function, and L5's schedules are unchanged.
+  2. **The book is always rebuilt from the first signal on 2005-01-01 bars,** in the read and every live night, because it
+     depends on its own past. The candidate and exclusion lists are the write-once snapshots. The bars are not: if the
+     vendor restates an old price, the rebuilt book can differ for some weeks. The builder logs a difference only for a week whose
+     target was already written, so a restatement between the read and the first live night would not be seen. On
+     synthetic prices one 30% restatement changed the book for 1 to 11 weeks, after which it was identical again.
+  3. **If L5's sleeve has no readable decision** on the night before L17's start, L17 is not decided that night. Once it
+     is, L17 starts at the next session, never in the past, and both paper reads move by the same number of days.
+  4. **If L5's sleeve is paused** by a safety stop, the rules for a paused sleeve apply unchanged (a pause is never a
+     verdict): it keeps its positions and its days stay in the paper comparison, and L17 neither stops nor waits. On those days
+     the control is not following its weekly rule, so a paper read that contains any must say how many.
+  5. "Return, beta and alpha against `lab/control/random`" is computed for both arms, as against equal weight.

@@ -661,6 +661,7 @@ def _decide_group(output_dir: Path, group: str, *, pinned_end: date, now_utc: da
     study_ok = rep.get("study") == group
     primary = study.primary_control
     control_rec: Optional[Dict[str, Any]] = None
+    delayed_from: Optional[date] = None
     if primary == EQUAL_WEIGHT_SLEEVE_ID:
         control_rec = _decide_shared(output_dir, file_name=EQUAL_WEIGHT_FILE,
                                      sleeve_id=EQUAL_WEIGHT_SLEEVE_ID, gate_key=EQUAL_WEIGHT_GATE_KEY,
@@ -679,6 +680,15 @@ def _decide_group(output_dir: Path, group: str, *, pinned_end: date, now_utc: da
                                 push=_push_once(output_dir, f"control_undecided:{group}")))
             return
         control_ok = control_rec["passes"]
+        # Decided late (the control had no readable decision on the night of decide_on): start at the
+        # next session, never in the past, so the reads below move with the actual start.
+        late_start = next_session(pinned_end, is_trading_day)
+        if late_start is None:
+            events.append(Event("error", group, "NYSE holiday calendar unavailable; not decided",
+                                push=_push_once(output_dir, f"calendar:{group}")))
+            return
+        if late_start > start:
+            delayed_from, start = start, late_start
     reasons = []
     if not study_ok:
         reasons.append(f"the read names study {rep.get('study')!r}, not {group!r}")
@@ -728,6 +738,9 @@ def _decide_group(output_dir: Path, group: str, *, pinned_end: date, now_utc: da
         rec["extra_gate"] = extra_gate
     if control_rec is not None and primary != EQUAL_WEIGHT_SLEEVE_ID:
         rec["primary_control_check"] = control_rec
+    if delayed_from is not None:
+        rec["start_delayed_from"] = delayed_from.isoformat()
+        rec["start_rule"] = "the next NYSE session: the control was undecided on the night before the planned start"
     if after_freeze:
         rec["fidelity_read"], rec["edge_read"] = reads_from_start(start)
         rec["reads_rule"] = "the registered reads moved by the actual start's offset (dates-move rule)"

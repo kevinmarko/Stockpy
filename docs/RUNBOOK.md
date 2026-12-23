@@ -1620,6 +1620,10 @@ Each distinct set of coverage reasons is pushed once; repeats are in the last-pa
 To stop a read for any other reason: `python scripts/lab_scheduler.py --hold lx --reason "..."`,
 then `--unhold lx`.
 
+**L17 (2026-12-23)** has no STOP rule and no other new command. "control_undecided" for it means L5's
+eligibility record is missing or unreadable, so L17 was not decided; it is tried again the next night. Never
+write either record by hand.
+
 **See what would run:** `python scripts/lab_scheduler.py --dry-run` (runs, writes and pushes
 nothing). **Turn it off:** unload the timer (§5.1). **Run now:**
 `launchctl kickstart gui/$(id -u)/com.investyo.lab-scheduler`. The first pass fetches bars

@@ -224,6 +224,8 @@ def test_the_read_has_every_registered_part_and_freezes(w3, small17, measured): 
     ex = rep["exploratory"]
     assert {"gross_d_t", "turnover", "holding_time_patient_losers", "holding_time_losers",
             "beta_alpha_patient_losers_on_equal_weight", "beta_alpha_losers_on_equal_weight",
+            "beta_alpha_patient_losers_on_random", "beta_alpha_losers_on_random", "patient_losers_vs_equal_weight",
+            "losers_vs_control",
             "overlap_patient_losers_in_losers", "losers_vs_equal_weight", "patient_losers_vs_control"} <= set(ex)
     assert not [k for k, v in ex.items() if isinstance(v, dict) and "error" in v]
     g = rep["guards"]
@@ -338,6 +340,31 @@ def test_an_undecided_l5_leaves_l17_undecided(tmp_path):
     events = _decide(tmp_path)
     assert not le.group_path(tmp_path, GROUP).exists()
     assert [e for e in events if e.kind == "control_undecided" and e.subject == GROUP]
+
+
+def test_a_decision_delayed_by_l5_starts_at_the_next_session_and_moves_the_reads(tmp_path):
+    """L5's record becomes readable only in March: no backdated fills, and both reads move with the start."""
+    freeze(tmp_path, GROUP, {"patient_losers": lab_gate(), "losers": lab_gate()}, frozen_on=READ_ON)
+    _decide(tmp_path)
+    _l5(tmp_path)
+    _decide(tmp_path, pinned=date(2027, 3, 12))                             # a Friday
+    rec = _rec(tmp_path)
+    assert rec["trades"] is True and rec["start"] == "2027-03-15" and rec["start_delayed_from"] == "2027-01-04"
+    shift = date(2027, 3, 15) - date(2027, 1, 4)
+    assert date.fromisoformat(rec["fidelity_read"]) == date(2027, 4, 1) + shift
+    assert date.fromisoformat(rec["edge_read"]) == date(2028, 1, 3) + shift
+
+
+def test_the_decision_records_l17s_own_guards(tmp_path):
+    _l5(tmp_path)
+    freeze(tmp_path, GROUP, {"patient_losers": lab_gate(), "losers": lab_gate()}, frozen_on=READ_ON, p=0.01)
+    guards = sb._default_guards(tmp_path)
+    assert set(guards["groups"]) >= set(le.LIVE_GROUPS)
+    le.decide_all(tmp_path, pinned_end=JAN, now_utc=datetime(2027, 1, 1, 7, 30, tzinfo=timezone.utc),
+                  paper_start=date(2026, 12, 1), is_trading_day=weekdays, guards=guards)
+    info = _rec(tmp_path)["not_a_trading_condition"]
+    assert info["available"] is True and info["holm_passes"] is True
+    assert info["holm_threshold"] == pytest.approx(0.05 / 3)
 
 
 def test_l17_waits_for_the_night_before_its_start(tmp_path):
