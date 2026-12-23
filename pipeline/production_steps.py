@@ -814,6 +814,48 @@ def _paper_pipeline_holdings() -> Optional[Dict[str, float]]:
         return None
 
 
+def _start_paper_mark_prewarm(ctx: RunContext) -> Optional[threading.Thread]:
+    """Fetch the main paper account's position quotes in the background, so
+    they are already here when ``StrategyEvalStep`` marks the account.
+
+    Without ``/batch-quote`` in the FMP plan, marking is one ``/quote`` per open
+    symbol through the shared throttle: 107 symbols held ``StrategyEvalStep``
+    for 29 s of a 222 s cycle (2026-12-23). Forecasting is CPU work that makes
+    no FMP request, so the same requests run beside it instead.
+
+    Nothing reads this thread's result. ``get_account`` asks for the same quotes
+    as before and either finds them inside the cycle's quote reuse window
+    (``CYCLE_QUOTE_REUSE_SECONDS``) or joins the fetch still in flight, and
+    fetches whatever is missing itself. So a failed prewarm costs time, never a
+    price. Paper fills keep fetching their own fresh quote.
+
+    Returns the started thread, or None: outside a cycle or with reuse turned
+    off (the quotes could not be reused, so each would be asked twice), on a
+    synthetic cycle, in the rule-study observe pass, or with nothing held.
+    Never raises (CONSTRAINT #6)."""
+    try:
+        from data.market_data import current_quote_reuse_seconds
+
+        if (current_quote_reuse_seconds() <= 0 or is_cycle_synthetic(ctx)
+                or ctx.context_extras.get(_RULE_STUDY_OBSERVE_PASS_KEY)):
+            return None
+        from data import paper_account_store as pas
+
+        symbols = pas.PaperAccountStore(readonly=True).marking_symbols()
+        if not symbols:
+            return None
+        # The thread needs this context: it carries the reuse window.
+        thread = threading.Thread(
+            target=contextvars.copy_context().run, args=(pas._fetch_stock_prices, symbols),
+            name="paper-mark-prewarm", daemon=True,
+        )
+        thread.start()
+        return thread
+    except Exception as exc:  # noqa: BLE001 -- only an optimization; marking fetches on its own
+        telemetry.warning("Paper mark prewarm not started (%s); marking fetches its own quotes.", exc)
+        return None
+
+
 def _paper_account_equity() -> Optional[float]:
     """Total equity of the FMP paper ledger (cash + marked positions), the
     portfolio-heat denominator; None when unknown (unreadable ledger, or a
@@ -1926,6 +1968,7 @@ class ForecastingStep(PipelineStep):
         telemetry.info("Routing data through Forecasting Engine...")
         if ctx.progress is not None:
             ctx.progress.start_stage("forecasting", symbols_total=len(ctx.dashboard_df))
+        _start_paper_mark_prewarm(ctx)
 
         engines = ctx.engine_context
         # A ForecastTracker is ALWAYS attached (2026-09 fix) so forecast-
