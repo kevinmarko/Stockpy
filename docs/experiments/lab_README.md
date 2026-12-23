@@ -1434,3 +1434,11 @@ on one bar series, with a re-score tool) once that lands.
   date it is F1's baseline and EWMA is a candidate. The runner is run by hand on or after 2027-01-15, is not part of the
   nightly lab scheduler, and writes each result once. F1's live shadow table (`vol_forecasts`) and F2's live
   `band_calibration` shadow are not built.
+- 2026-12-23, later (F1 and F2, before any data was read; nothing above is edited). Both live shadows are built and run
+  inside the nightly lab pass from 2027-01-01, in their own database
+  (`LOCAL_DATA_ROOT/lab_forecast_shadow.db`). They are measurement only: nothing sizes, trades or publishes from them.
+  `scripts/lab_report.py --study f1|f2` prints their progress as counts. The sleeve progress the text above also gives
+  that script is on the Experiments screen instead. Method detail: each study file's note of this date.
+- 2026-12-23, method amendment (F1 and F2, before any data was read; operator decision of 2026-12-23). F1's GJR baseline
+  is refitted at every origin, and F2's bootstrap p is the share of draws with no gain. Each study file's note of this
+  date gives the reason.

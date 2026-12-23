@@ -32,6 +32,9 @@ L9's own benchmark read is frozen once every group that can read has.
    PR 1): eligibility on the gate only, target books on signal nights, dated
    universe snapshots, the replay twin and the marks, then the three safety
    stops (PR 2; a pause is pushed at high priority). It places no order.
+6. **The F1/F2 live shadows** (:meth:`Scheduler.run_shadow_stages`, from
+   2027-01-01): forecasts and price bands recorded ahead of their outcomes, in
+   their own database. Measurement only.
 
 Every run uses one universe and one end date per group: the candidate list is
 snapshot once to ``lab_studies/lab_candidates.txt`` (write-once), and the end
@@ -183,6 +186,12 @@ MORE_CACHES["l15"] = (("--events-peer-cache", "l13_events"),)
 STORE_FILES["l15"] = (("--events-store", "l7_events_store.json"),)
 EXTRA_CACHES["l16"] = ("--dividends-cache", "l16_dividends")
 # --- end wave 3
+
+#: The F1/F2 live shadows as (module, function). F2 (seconds) and F1's bar
+#: top-up go first: behind a long read they could miss the 04:00 ET bulk-job
+#: cut or the 09:30 open. F1's fits (up to an hour) wait for the sleeves.
+SHADOWS_EARLY = (("forecasting.forecast_band_shadow", "scheduler_stage"), ("validation.lab_vol_shadow", "prepare"))
+SHADOWS_LATE = (("validation.lab_vol_shadow", "scheduler_stage"),)
 
 
 def may_prune_caches(output_dir_arg: Optional[Path], cache_dir_arg: Optional[Path]) -> bool:
@@ -1052,6 +1061,7 @@ class Scheduler:
 
     def run_pass(self) -> List[Event]:
         self.mark_recorded_caches()
+        self.run_shadow_stages(SHADOWS_EARLY)
         try:
             guard_start, guard_why = self.lottery_start()
         except Exception as exc:  # noqa: BLE001
@@ -1099,6 +1109,7 @@ class Scheduler:
                 logger.error("%s family-final guards failed: %s", lab_guards.family_label(family), exc, exc_info=True)
                 self.emit(Event(family, "error", f"{type(exc).__name__}: {exc}"))
         self.run_sleeve_stage()
+        self.run_shadow_stages(SHADOWS_LATE)
         self.prune_group_caches()
         return self.events
 
@@ -1119,6 +1130,21 @@ class Scheduler:
         except Exception as exc:  # noqa: BLE001 -- the sleeve stage never stops the reads
             logger.error("lab sleeve stage failed: %s", exc, exc_info=True)
             self.emit(Event("sleeves", "error", f"{type(exc).__name__}: {exc}"))
+
+    def run_shadow_stages(self, stages: Sequence[Tuple[str, str]]) -> None:
+        """The F1 and F2 live shadows (measurement only: nothing reads them for
+        sizing, trading or a published forecast), as ``(module, function)``. Each
+        is silent before its start date and on a dry run; a failure is an error
+        event, never a failed pass for the reads or another stage."""
+        import importlib
+
+        for name, function in stages:
+            try:
+                for ev in getattr(importlib.import_module(name), function)(self) or []:
+                    self.emit(ev)
+            except Exception as exc:  # noqa: BLE001 -- a shadow never stops the pass
+                logger.error("%s.%s failed: %s", name, function, exc, exc_info=True)
+                self.emit(Event(name.rsplit(".", 1)[-1], "error", f"{type(exc).__name__}: {exc}"))
 
 
 # ---------------------------------------------------------------------------

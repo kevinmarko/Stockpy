@@ -265,6 +265,31 @@ def resolve_eod_bar_store_url(main_url: str | None = None) -> tuple[str | None, 
     return url, None
 
 
+LAB_FORECAST_SHADOW_DB_FILENAME = "lab_forecast_shadow.db"
+
+
+def resolve_lab_forecast_shadow_database_url(main_url: str | None = None) -> tuple[str | None, str | None]:
+    """``(url, None)`` for the F1/F2 live shadow's own database
+    (``LOCAL_DATA_ROOT/lab_forecast_shadow.db``; ``validation/lab_vol_shadow.py``,
+    ``forecasting/forecast_band_shadow.py``), or ``(None, reason)`` when there is
+    no safe one (fail closed, CONSTRAINT #6).
+
+    Measurement only, so always that sibling SQLite file whatever backend the
+    main database uses, with no override. It is never the main, bar-store or a
+    paper ledger's database. The reason strings never contain a URL.
+    """
+    url = f"sqlite:///{Path(settings.LOCAL_DATA_ROOT) / LAB_FORECAST_SHADOW_DB_FILENAME}"
+    main = main_url or resolve_database_url()
+    if same_database(url, main):
+        return None, "forecast shadow unavailable: the main database is the shadow's file"
+    for setting in ("PAPER_LAB_DATABASE_URL", "PAPER_SLEEVES_DATABASE_URL",
+                    "PAPER_AGENT_DATABASE_URL"):
+        configured = getattr(settings, setting, None)
+        if configured and str(configured).strip() and same_database(url, str(configured).strip()):
+            return None, f"forecast shadow unavailable: {setting} names the shadow's file"
+    return url, None
+
+
 def create_db_engine(db_url: str | None = None) -> Engine:
     """Construct a SQLAlchemy engine tuned for the resolved backend.
 
