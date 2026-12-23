@@ -13,7 +13,9 @@ One cycle (``AgentPaperStep``, regular hours only, from :data:`START_DATE`):
 3. a later cycle that finds a valid ``decision.json`` before the entry cutoff
    freezes ``plan.json`` for BOTH arms before the first order;
 4. the agent's sells, then the buys, in rounds that alternate between the arms;
-5. from the cutoff on (or after the close), one mark line for both arms.
+5. from the cutoff on (or after the close), one mark line for both arms, tried
+   again by later cycles until both arms have a NAV; one push when the session's
+   decision was never planned.
 
 How the arms stay comparable
 ----------------------------
@@ -33,6 +35,10 @@ How the arms stay comparable
   not checked today) holds the entries of BOTH arms until a later cycle.
 * A name either arm held overnight is sold by neither until its splits were checked
   today: the old share count at a post-split price would book a false loss.
+* A held name priced below half its entry in either arm is not sold, valued or
+  traded around by either arm until a later quote confirms it (``_judge_prices``):
+  one bad print must not sell.
+* The risk gate's limits are the study's own (:data:`RISK_LIMITS`), not settings.
 * No valid decision by the cutoff: no entries in either arm.
 
 Crash safety: quantities come from the frozen plan and every order id uses the
@@ -40,7 +46,8 @@ session's fixed timestamp, so a resend after a crash is the same
 ``client_order_id`` and the broker returns the stored fill.
 
 Files: ``OUTPUT_DIR/agent_paper/<session>/{packet,decision,plan,fills}.json``,
-``OUTPUT_DIR/agent_paper/marks.jsonl`` and ``last_run.json``. Paper only.
+``OUTPUT_DIR/agent_paper/marks.jsonl`` (the last line of a date is its mark),
+``unconfirmed_prices.json`` and ``last_run.json``. Paper only.
 :func:`run_agent_paper` never raises (CONSTRAINT #6) and, before
 :data:`START_DATE`, opens and writes nothing.
 
@@ -80,6 +87,18 @@ _ET = ZoneInfo("America/New_York")
 ENTRY_CUTOFF, ENTRY_CUTOFF_HALF_DAY = time(15, 45), time(12, 45)
 CLOSE, CLOSE_HALF_DAY = time(16, 0), time(13, 0)
 
+#: The study's own risk-gate limits, so changing a main-account setting moves neither
+#: arm: open loss 6% and daily loss 2% of the arm, position limit never binding.
+MAX_UNPRICED_FRACTION = 0.005
+RISK_LIMITS: Dict[str, Any] = {
+    "max_portfolio_heat": 0.06, "daily_loss_limit_pct": 0.02, "max_position_size_pct": 1.0,
+    "max_unpriced_equity_fraction": MAX_UNPRICED_FRACTION, "enforce_market_hours": True,
+}
+#: A held name below this fraction of its entry price needs a second sighting, in a
+#: cycle at least this much later.
+CONFIRM_BELOW_FRAC = 0.5
+CONFIRM_AFTER = timedelta(minutes=5)
+
 #: Cash kept free for a buy's own costs, as a fraction of its notional.
 COST_BUFFER_FRAC = 0.01
 #: The arms' cash must add up to the ledger's cash row within this many dollars.
@@ -90,10 +109,14 @@ _DEADLINE_FRACTION = 0.8
 RECONCILE_DAYS = 10
 _FILLED = ("filled", "partially_filled")
 _DEFERRED = "deferred"
+_SPLITS_WAIT = "splits not checked"
+_PRICE_WAIT = "price not confirmed by a second quote"
 _SECTOR_KEY = "agent_paper_sector"
 
 MARKS_FILE = "marks.jsonl"
 LAST_RUN_FILE = "last_run.json"
+UNCONFIRMED_FILE = "unconfirmed_prices.json"
+UNUSED_ALERT_FILE = "unused_decision_alert.json"
 
 
 # ---------------------------------------------------------------------------
@@ -202,6 +225,11 @@ def read_marks(output_dir: Optional[Path] = None) -> List[Dict[str, Any]]:
         if isinstance(row, dict) and isinstance(row.get("date"), str):
             out.append(row)
     return out
+
+
+def latest_marks(output_dir: Optional[Path] = None) -> Dict[str, Dict[str, Any]]:
+    """``{date: mark}``: a session can have several lines, and its last one counts."""
+    return {m["date"]: m for m in read_marks(output_dir)}
 
 
 # ---------------------------------------------------------------------------
@@ -358,6 +386,17 @@ def _default_fetch(symbol: str) -> Any:
     from execution import fmp_paper_broker
 
     return fmp_paper_broker._fetch_fill_quote(symbol)
+
+
+def quote_time(memo: QuoteMemo, symbol: str) -> Optional[str]:
+    """The quote's own time stamp, or None when it has none."""
+    from data.market_data import parse_fmp_quote_timestamp
+
+    try:
+        stamp, _why = parse_fmp_quote_timestamp(memo(symbol)[0].get("timestamp"))
+    except Exception:  # noqa: BLE001 - unknown
+        return None
+    return None if stamp is None else stamp.isoformat()
 
 
 def mark_price(memo: QuoteMemo, symbol: str, session: date) -> Optional[float]:
@@ -535,11 +574,12 @@ class _Cycle:
         self.skip = sleeve_risk_skip_keeping_missing_macro(macro_dto)
         self.managers = {arm: OrderManager(broker, dry_run=False, risk_skip=self.skip,
                                            risk_gate=PreTradeRiskGate(max_order_rate_per_min=rate,
-                                                                      redact_reasons=True))
+                                                                      redact_reasons=True, **RISK_LIMITS))
                          for arm in ARMS}
         self.probe_gate = lambda: PreTradeRiskGate(max_order_rate_per_min=rate, side_effects=False,
-                                                   redact_reasons=True)
+                                                   redact_reasons=True, **RISK_LIMITS)
         self.checked: Optional[set] = set()     # load_split_checks()
+        self.unconfirmed: set = set()           # confirm_prices()
 
     # -- basics -------------------------------------------------------------
 
@@ -634,11 +674,13 @@ class _Cycle:
         return filled
 
     async def sell(self, books: Books, arm: str, holding: rules.Holding, reason: str) -> bool:
-        """The only way anything is sold; waits for today's split check."""
+        """The only way anything is sold; waits for today's split check and for a
+        price below half the entry to be confirmed."""
         book = books.arms[arm]
-        if self.split_pending(books, holding.symbol):
+        wait = self.sale_wait(books, holding.symbol)
+        if wait is not None:
             self.note(arm, holding.symbol, "sell", _DEFERRED, qty=holding.qty, why=reason,
-                      error="deferred: splits not checked today")
+                      error=f"deferred: {wait}")
             return False
         context = {"kind": "exit", "close_reason": reason,
                    "exit_context_json": json.dumps({"rule": reason, "session": self.session.isoformat()})}
@@ -670,9 +712,60 @@ class _Cycle:
         return any(self.split_unknown(h) for b in books.arms.values() for h in b.holdings
                    if h.symbol == symbol)
 
+    def sale_wait(self, books: Books, symbol: str) -> Optional[str]:
+        """Why neither arm may sell ``symbol`` this cycle, or None."""
+        if self.split_pending(books, symbol):
+            return f"{_SPLITS_WAIT} today"
+        return _PRICE_WAIT if symbol in self.unconfirmed else None
+
+    async def confirm_prices(self, books: Books, prices: Mapping[str, Optional[float]]) -> None:
+        self.unconfirmed = await asyncio.to_thread(self._judge_prices, books, prices)
+
+    def _judge_prices(self, books: Books, prices: Mapping[str, Optional[float]]) -> set:
+        """The held names whose price is below half the entry (of either arm) and not
+        confirmed yet.
+
+        The first sighting is saved. A later cycle confirms it with another such
+        price at least :data:`CONFIRM_AFTER` on, unless it is the same print (same
+        quote time) again or has no quote time (a fallback price) to tell. A plausible price clears it. No quote, or splits not
+        checked, changes nothing. Unreadable state counts as no sighting yet."""
+        path = root_dir(self.output_dir) / UNCONFIRMED_FILE
+        seen, why = _read_dict(path)
+        if why is not None:
+            logger.warning("agent paper: %s: every sighting starts again", why)
+        entries: Dict[str, float] = {}
+        for h in (h for b in books.arms.values() for h in b.holdings):
+            entries[h.symbol] = max(h.entry_price, entries.get(h.symbol, 0.0))
+        keep: Dict[str, Dict[str, Any]] = {}
+        for symbol, entry in entries.items():
+            item = (seen or {}).get(symbol)
+            try:
+                first = datetime.fromisoformat(item["first_seen"])
+                waited = self.now - first
+            except (KeyError, TypeError, ValueError):
+                item, waited = None, timedelta(0)
+            price = None if self.split_pending(books, symbol) else prices.get(symbol)
+            if price is not None:
+                if not price < CONFIRM_BELOW_FRAC * entry:
+                    continue
+                stamp = quote_time(self.memo, symbol)
+                if item is None:
+                    item = {"first_seen": self.now.astimezone(timezone.utc).isoformat(), "quote_time": stamp}
+                elif (not item.get("confirmed") and waited >= CONFIRM_AFTER
+                      and stamp is not None and stamp != item.get("quote_time")):
+                    item = {**item, "confirmed": self.now.astimezone(timezone.utc).isoformat()}
+            if item is not None:
+                keep[symbol] = item
+        if (why is not None or keep != (seen or {})) and self.may_persist():
+            try:
+                lab_files.replace_atomic(path, lab_files.to_json(keep) + "\n")
+            except OSError as exc:      # not saved = never confirmed: nothing is sold on it
+                logger.error("agent paper: %s not written (%s)", UNCONFIRMED_FILE, type(exc).__name__)
+        return {s for s, item in keep.items() if not item.get("confirmed")}
+
     def usable_prices(self, book: ArmBook) -> Dict[str, Optional[float]]:
-        return {h.symbol: None if self.split_unknown(h) else self.prices.get(h.symbol)
-                for h in book.holdings}
+        return {h.symbol: None if self.split_unknown(h) or h.symbol in self.unconfirmed
+                else self.prices.get(h.symbol) for h in book.holdings}
 
     async def unpriced_held(self, books: Books) -> List[str]:
         """Names either arm holds that have no usable price this cycle."""
@@ -690,8 +783,8 @@ class _Cycle:
                     continue
                 # An unapplied split looks like a crash: no stop until it is ruled out.
                 # A name bought today was bought after any split of today.
-                pending = self.split_pending(books, symbol)
-                price = None if pending else self.prices.get(symbol)
+                wait = self.sale_wait(books, symbol)
+                price = None if wait else self.prices.get(symbol)
                 ruled_out = self.checked is not None
                 reason = rules.shared_exit(holding, signal=signals.get(symbol), price=price,
                                            splits_checked=ruled_out)
@@ -699,13 +792,13 @@ class _Cycle:
                     await self.sell(books, arm, holding, reason)
                     continue
                 _hit, why = rules.stop_check(holding, price, splits_checked=ruled_out)
-                if pending:
-                    why = "splits not checked today"
+                why = wait or why
                 if why is not None:
                     self.report.stop_checks_skipped.append(f"{arm} {symbol}: {why}")
 
     async def record_start_equity(self) -> None:
-        """Each arm's own start-of-day equity for its daily-loss check."""
+        """Each arm's own start-of-day equity for its daily-loss check. The cycle's
+        first look at the held names' prices, so they are judged here."""
         from execution import start_of_day_equity as sod
 
         books = await self.books()
@@ -718,10 +811,12 @@ class _Cycle:
                     folder.mkdir(parents=True, exist_ok=True)
                 account, positions = account_view(book, self.usable_prices(book))
                 out[arm] = sod.for_risk_gate(account, positions, self.now, ledger="agent",
-                                             record=self.may_persist(), output_dir=folder)
+                                             record=self.may_persist(), output_dir=folder,
+                                             max_fraction=MAX_UNPRICED_FRACTION)
             return out
 
         await self.price_all(s for b in books.arms.values() for s in b.symbols)
+        await self.confirm_prices(books, self.prices)
         self.start_equity = await asyncio.to_thread(_record)
 
     async def write_packet(self, dashboard: Sequence[Mapping[str, Any]],
@@ -763,7 +858,7 @@ class _Cycle:
                 self.report.entries = "packet written this cycle"
                 return None
             if self.wall() >= self.cutoff:
-                self.report.entries = "no valid decision before the cutoff: no entries in either arm"
+                self.report.entries = "past the entry cutoff without a plan: no entries in either arm"
                 return None
             decision, why = await asyncio.to_thread(read_decision, self.dir, self.session, packet)
             if decision is None:
@@ -775,11 +870,16 @@ class _Cycle:
                 logger.error("agent paper: %s: no entries in either arm", problem)
                 self.report.entries = f"blocked: {problem}"
                 return None
-            await self.price_all([p.symbol for p in decision.buys]
-                                 + [b.symbol for b in rules.plan_twin_entries(
-                                     packet, books.arms[TWIN].holdings,
-                                     sold_symbols=books.arms[TWIN].sold_today,
-                                     already_opened_this_session=books.arms[TWIN].opened_today)])
+            wanted = {p.symbol for p in decision.buys} | {b.symbol for b in rules.plan_twin_entries(
+                packet, books.arms[TWIN].holdings, sold_symbols=books.arms[TWIN].sold_today,
+                already_opened_this_session=books.arms[TWIN].opened_today)}
+            waiting = sorted(wanted & self.unconfirmed)
+            if waiting:
+                # The plan is frozen for the session: a bad print must not drop a buy
+                # from one arm for good. Entries are held this cycle anyway.
+                self.report.entries = f"plan waits: {', '.join(waiting)}: {_PRICE_WAIT}"
+                return None
+            await self.price_all(wanted)
             fresh = build_plan(session=self.session, now=self.wall(), packet=packet, decision=decision,
                                books=books, prices=self.prices)
             self.check_go()
@@ -898,40 +998,73 @@ class _Cycle:
                         self.note(other.arm, symbol, "buy", "skipped", error="the other arm's order was not filled")
                     break
 
+    async def alert_unused_decision(self) -> None:
+        """Past the cutoff: one push per session when its valid decision was never
+        planned, so neither arm acted on it. Not while the kill switch is on. Never raises."""
+        from execution.kill_switch import GlobalKillSwitch
+
+        def _alert() -> None:
+            if (self.dir / "plan.json").exists():
+                return
+            packet, _why = read_packet(self.dir, self.session)
+            decision = read_decision(self.dir, self.session, packet)[0] if packet else None
+            if decision is None or GlobalKillSwitch().is_active() or not self.may_persist():
+                return
+            if not lab_files.write_once_json(self.dir / UNUSED_ALERT_FILE, {"at": self.wall().isoformat()}):
+                return
+            from alerting import notify
+
+            notify("Agent paper test: decision not used",
+                   f"The decision for {self.session.isoformat()} was never planned before the entry "
+                   "cutoff; neither arm entered this session.", priority="high")
+
+        try:
+            await asyncio.to_thread(_alert)
+        except Exception as exc:  # noqa: BLE001 - an alert never stops the mark
+            logger.warning("agent paper: unused-decision alert failed (%s)", type(exc).__name__)
+
     async def mark(self) -> None:
-        """One line for both arms, once a session. A name with no quote of today, or
-        not checked for splits today, is listed and makes that arm's NAV null; cash
-        that does not add up makes both null."""
+        """One line for both arms. A name with no quote of today, not checked for
+        splits today or with an unconfirmed price is listed and makes that arm's NAV
+        null; cash that does not add up makes both null. A later cycle tries again,
+        with its own quotes, until both arms have a NAV; that mark is never replaced,
+        and a new null line is added only when the reason changed."""
         path = root_dir(self.output_dir) / MARKS_FILE
         day = self.session.isoformat()
-        if any(m["date"] == day for m in await asyncio.to_thread(read_marks, self.output_dir)):
+        last = (await asyncio.to_thread(latest_marks, self.output_dir)).get(day)
+        if last is not None and mark_gap(last) is None:
             return
         books = await self.books()
         prices = {}
         for symbol in sorted({s for b in books.arms.values() for s in b.symbols}):
             self.check_go()
             prices[symbol] = await asyncio.to_thread(mark_price, self.memo, symbol, self.session)
+        await self.confirm_prices(books, prices)
         problem = books.cash_problem()
         arms = {}
         for arm, book in books.arms.items():
             split_unknown = [h.symbol for h in book.holdings if self.split_unknown(h)]
             unpriced = [h.symbol for h in book.holdings
-                        if prices[h.symbol] is None or h.symbol in split_unknown]
+                        if prices[h.symbol] is None or h.symbol in split_unknown
+                        or h.symbol in self.unconfirmed]
             nav = None if unpriced or problem else (
                 book.cash + book.accrued + sum(h.qty * prices[h.symbol] for h in book.holdings))
             arms[arm] = {"nav": nav, "cash": book.cash if math.isfinite(book.cash) else None,
                          "accrued_dividends": book.accrued, "n_positions": len(book.holdings),
-                         "unpriced": unpriced, "splits_not_checked": split_unknown}
+                         "unpriced": unpriced, "splits_not_checked": split_unknown,
+                         "price_not_confirmed": sorted(self.unconfirmed & book.symbols)}
         self.check_go()
+        line = {"date": day, "marked_at": self.wall().astimezone(timezone.utc).isoformat(),
+                "arms": arms, "cash_problem": problem}
+        if last is not None and mark_gap(line) == mark_gap(last):
+            return
 
         def _append() -> None:
             # A torn last line (a crash mid-append) must not swallow this one.
             if path.exists() and path.stat().st_size and not path.read_bytes().endswith(b"\n"):
                 with path.open("a", encoding="utf-8") as fh:
                     fh.write("\n")
-            lab_files.append_line(path, {
-                "date": day, "marked_at": self.wall().astimezone(timezone.utc).isoformat(),
-                "arms": arms, "cash_problem": problem})
+            lab_files.append_line(path, line)
 
         await asyncio.to_thread(_append)
         self.report.marked = True
@@ -1100,6 +1233,7 @@ async def run_agent_paper(
                         await cycle.agent_sells(plan)
                         await cycle.buys(plan, signals)
             if after_close or cycle.wall() >= cycle.cutoff:
+                await cycle.alert_unused_decision()
                 await cycle.mark()
         except _Stop as stop:
             report.reason = f"stopped: {stop}"
@@ -1165,20 +1299,25 @@ def _ledger_activity(store: Any) -> Dict[str, Dict[str, Any]]:
 def _not_filled(order: Mapping[str, Any], session_over: bool) -> str:
     why = order.get("error") or order.get("status")
     if order.get("status") == _DEFERRED and order.get("why") == "agent_sell" and session_over:
-        why = "expired: splits not checked that session"     # an agent's sell is for its session only
+        # An agent's sell is for its session only.
+        why = f"expired: {_PRICE_WAIT if _PRICE_WAIT in str(why) else f'{_SPLITS_WAIT} that session'}"
     return f"{order.get('arm')} {order.get('side')} {order.get('symbol')}: {why}"
 
 
-def status(output_dir: Optional[Path] = None, *, today: Optional[date] = None) -> Dict[str, Any]:
+def status(output_dir: Optional[Path] = None, *, today: Optional[date] = None,
+           now: Optional[datetime] = None) -> Dict[str, Any]:
     """What happened, never how either arm is doing. Read-only."""
     from execution import paper_agent_ledger as ledger
     from shared.market_hours import et_session_date, is_nyse_trading_day
 
-    today = today or et_session_date(datetime.now(timezone.utc))
-    marks = {m["date"]: m for m in read_marks(output_dir)}
+    now = now or datetime.now(timezone.utc)
+    today = today or et_session_date(now)
+    marks = latest_marks(output_dir)
     out: Dict[str, Any] = {
         "start": START_DATE.isoformat(), "enabled": ledger.ledger_enabled(), "started": today >= START_DATE,
         "sessions": [], "missed_decisions": [], "missed_marks": [],
+        # A valid decision that was never planned: neither arm acted on it.
+        "decisions_not_used": [],
         # Only a session where both arms have a NAV gives a paired return.
         "marked_sessions": sum(1 for m in marks.values() if mark_gap(m) is None),
         "null_marks": [{"date": d, "reason": mark_gap(m)} for d, m in sorted(marks.items())
@@ -1202,13 +1341,16 @@ def status(output_dir: Optional[Path] = None, *, today: Optional[date] = None) -
                 failures.append(str((attempt or {}).get("code") or bad))
             fills, _why = _read_dict(directory / "fills.json")
             orders = [o for o in (fills or {}).get("orders", []) if isinstance(o, dict)]
+            planned = (directory / "plan.json").exists()
+            if decision is not None and not planned and (day < today or now >= entry_cutoff(day)):
+                out["decisions_not_used"].append(iso)
             out["sessions"].append({
                 "date": iso, "packet": packet is not None, "decision": decision is not None,
                 "decision_problem": why, "model": (record or {}).get("model"),
                 "model_source": (record or {}).get("model_source"),
                 "agent_buys": len(decision.buys) if decision else None,
                 "agent_sells": len(decision.sells) if decision else None,
-                "failed_attempts": failures, "planned": (directory / "plan.json").exists(),
+                "failed_attempts": failures, "planned": planned,
                 "fills": {a: sum(1 for o in orders if o.get("arm") == a
                                  and o.get("status") in _FILLED) for a in ARMS},
                 "not_filled": [_not_filled(o, day < today) for o in orders if o.get("status") not in _FILLED],
@@ -1262,6 +1404,7 @@ def format_status(s: Mapping[str, Any]) -> str:
     else:
         lines.append(f"Ledger: {s.get('activity_error') or 'not created or not readable'}")
     lines.append(f"Sessions without a valid decision: {', '.join(s['missed_decisions']) or 'none'}")
+    lines.append(f"Sessions with a decision that was never used: {', '.join(s['decisions_not_used']) or 'none'}")
     lines.append(f"Sessions without a mark: {', '.join(s['missed_marks']) or 'none'}")
     for m in s["null_marks"]:
         lines.append(f"No NAV on {m['date']}: {m['reason']}")

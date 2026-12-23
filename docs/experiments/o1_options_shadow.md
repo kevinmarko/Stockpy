@@ -36,7 +36,8 @@ A no-cash shadow book on recorded quotes. No order, no broker, no account, no co
 `100 × net short-put delta` SPY shares, fixed at entry: bought at SPY's ask, sold at SPY's bid on an early
 exit, marked at the official close at expiry. Raw cash dividends with entry date < ex-date <= exit date are
 credited. An exited trade gets its P&L only once FMP lists every dividend expected in that window with an amount;
-until then it is `exited` with a `pending_reason`. Its exit prices are already saved and cannot change.
+until then it is `exited` with a `pending_reason`. A dividend expected up to 7 days outside the trade is
+waited for too, because its real ex-date may fall inside. Its exit prices are already saved and cannot change.
 
 **Financing.** The option arm's collateral earns interest that the control's shares do not. Without a correction a
 fairly priced put would show about -$125 per trade. The control is therefore charged
@@ -82,3 +83,8 @@ build would need its own plan and the operator's approval.
   (its arm cannot enter) until the operator decides how to settle it. The status script lists it under
   "Needs an operator decision" once the expiry is more than four days past.
 - Dividends come from FMP's `/dividends`.
+
+## Dated notes
+
+- 2026-12-23: before any trade, after a second review: a dividend expected up to 7 days outside the trade is
+  waited for too.
