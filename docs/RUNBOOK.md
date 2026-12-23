@@ -2692,7 +2692,8 @@ To change a threshold, add it to the installed plist's `EnvironmentVariables` (e
 Check the Mac's memory by hand (cheap, read-only): `memory_pressure | tail -1` (free percentage),
 `sysctl kern.memorystatus_vm_pressure_level` (1 normal, 2 warn, 4 critical) and
 `sysctl vm.swapusage`. The daemon logs its own RSS after every cycle (`Daemon memory (after run …)`)
-and alerts above `DAEMON_MEMORY_WARN_RSS_GB`.
+and alerts above `DAEMON_MEMORY_WARN_RSS_GB`. The `Memory by app (after run …)` line under it names the
+apps holding the most memory: read it first when every phase of a cycle was slow at once.
 
 `install_schedule.command` does **not** install it. Install it by hand, from the repo root:
 
