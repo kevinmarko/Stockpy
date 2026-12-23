@@ -741,7 +741,8 @@ def test_the_stop_fires_below_half_the_entry_once_splits_are_checked(world):
     open_session(world, buys=("AAA",))
     world.checked("AAA", "BBB", "CCC", day=TUE)
     world.quotes["AAA"] = 45.0
-    rep = world.at(10, day=TUE).run()
+    world.at(10, day=TUE).run()
+    rep = world.at(10, 5, day=TUE).run()                   # the second sighting confirms it
     assert "AAA" not in world.held(PICKS) and "AAA" not in world.held(TWIN)
     assert rep.stop_checks_skipped == []
 
@@ -818,6 +819,7 @@ def test_the_stop_fires_below_half_the_entry_on_the_entry_day(world):
     open_session(world, buys=("AAA",))
     world.quotes["AAA"] = 45.0
     world.at(12).run()
+    world.at(12, 30).run()
     assert "AAA" not in world.held(PICKS)
 
 
@@ -833,7 +835,372 @@ def test_every_skipped_stop_check_is_reported(world, monkeypatch):
     monkeypatch.setattr(settings, "PAPER_CORPORATE_ACTIONS_ENABLED", False)
     world.quotes["AAA"] = 45.0
     rep = world.at(10, 30, day=TUE).run()
+    assert f"{PICKS} AAA: price not confirmed by a second quote" in rep.stop_checks_skipped
+    rep = world.at(11, day=TUE).run()
     assert "AAA" in world.held(PICKS) and f"{PICKS} AAA: price implausible against entry" in rep.stop_checks_skipped
+
+
+# ---------------------------------------------------------------------------
+# A price below half the entry needs a second sighting
+# ---------------------------------------------------------------------------
+
+NOT_CONFIRMED = "price not confirmed by a second quote"
+
+
+def _tuesday(world, buys=("AAA", "DDD")):
+    """Both arms hold AAA, picks DDD, twin BBB and CCC; Tuesday's splits are checked."""
+    open_session(world, buys=buys)
+    world.checked("AAA", "BBB", "CCC", "DDD", day=TUE)
+
+
+def _sightings(world):
+    return json.loads((ap.root_dir(world.out) / ap.UNCONFIRMED_FILE).read_text())
+
+
+def test_one_bad_print_sells_nothing_and_holds_both_arms(world):
+    _tuesday(world)
+    world.rows[3]["Action Signal"] = "HOLD"                # DDD: no buy for the twin, so the plan need not wait
+    world.at(9, 35, day=TUE).run()
+    world.decide(["EEE"], ["AAA"], day=TUE)                # the agent sells AAA
+    world.rows[3]["Action Signal"] = "SELL"                # DDD: signal exit
+    before = world.orders()
+    world.quotes.update(AAA=10.0, DDD=10.0)
+    rep = world.at(10, day=TUE).run()
+    assert world.orders() == before
+    assert {(o["arm"], o["symbol"], o["why"]) for o in rep.orders if o["status"] == "deferred"} == {
+        (PICKS, "AAA", "agent_sell"), (PICKS, "DDD", "signal_sell")}
+    assert {o["error"] for o in rep.orders if o["status"] == "deferred"} == {f"deferred: {NOT_CONFIRMED}"}
+    assert {f"{a} AAA: {NOT_CONFIRMED}" for a in ARMS} <= set(rep.stop_checks_skipped)
+    assert rep.entries == "held for both arms this cycle: no usable price for AAA, DDD"
+    # A good price again: cleared, sales and entries go on, nothing sold at 10.
+    world.quotes.update(AAA=100.0, DDD=100.0)
+    world.at(10, 30, day=TUE).run()
+    assert _sightings(world) == {}
+    assert set(world.held(PICKS)) == {"EEE"} and "AAA" in world.held(TWIN)
+    assert all(o[4] > 90 for o in world.orders())
+    # The next low price is a first sighting again.
+    world.quotes["BBB"] = 10.0
+    world.at(11, day=TUE).run()
+    assert "BBB" in world.held(TWIN)
+
+
+def test_a_real_crash_is_confirmed_by_a_later_cycle_only(world):
+    _tuesday(world)
+    world.quotes["AAA"] = 40.0
+    world.at(10, day=TUE).run()
+    world.at(10, 4, day=TUE).run()                         # too soon
+    assert "AAA" in world.held(PICKS) and "AAA" in world.held(TWIN)
+    world.quotes["AAA"] = None
+    world.at(10, 20, day=TUE).run()                        # no quote: neither confirms nor clears
+    assert list(_sightings(world)) == ["AAA"] and not _sightings(world)["AAA"].get("confirmed")
+    world.quotes["AAA"] = 41.0
+    world.at(10, 21, day=TUE).run()
+    assert "AAA" not in world.held(PICKS) and "AAA" not in world.held(TWIN)
+    world.at(10, 40, day=TUE).run()
+    assert _sightings(world) == {}                         # nobody holds it: dropped
+
+
+def test_the_same_print_does_not_confirm_itself(world):
+    _tuesday(world)
+    world.quotes["AAA"] = 40.0
+    world.stamp = world.at(10, day=TUE).now
+    world.run()
+    world.at(10, 10, day=TUE).run()
+    assert "AAA" in world.held(PICKS)
+    world.at(18, day=TUE).run()                            # nor does it become the day's mark
+    assert ap.read_marks(world.out)[-1]["arms"][PICKS]["nav"] is None
+    world.stamp = None
+    world.at(10, day=TUE + timedelta(days=1))
+    world.checked("AAA", "BBB", "CCC", "DDD", day=TUE + timedelta(days=1))
+    world.run()
+    assert "AAA" not in world.held(PICKS)
+
+
+def test_half_the_entry_of_either_arm_waits_in_both(world):
+    store = paper_agent_ledger.open_agent_store()
+    for arm, price in ((PICKS, 100.0), (TWIN, 60.0)):
+        assert store.apply_fill(f"seed-{arm}", "ZZZ", "buy", 10.0, price, 0.0, strategy_id=arm)
+    store.release()
+    world.rows.append(row("ZZZ", 1, signal="SELL"))
+    world.quotes["ZZZ"] = 40.0                             # below half for picks only
+    world.checked("ZZZ")
+    world.run()
+    assert world.held(PICKS) == world.held(TWIN) == {"ZZZ": 10.0}
+    world.at(10, 30).run()
+    assert world.held(PICKS) == world.held(TWIN) == {}
+
+
+@pytest.mark.parametrize("content", ["{torn", "[]", '{"AAA": 3}', '{"AAA": {"first_seen": "soon"}}'])
+def test_unreadable_sightings_start_again(world, content):
+    _tuesday(world)
+    world.quotes["AAA"] = 40.0
+    world.at(10, day=TUE).run()
+    (ap.root_dir(world.out) / ap.UNCONFIRMED_FILE).write_text(content)
+    world.at(11, day=TUE).run()
+    assert "AAA" in world.held(PICKS)
+    world.at(11, 30, day=TUE).run()
+    assert "AAA" not in world.held(PICKS)
+
+
+def test_sightings_that_cannot_be_saved_never_sell(world, monkeypatch):
+    _tuesday(world)
+    world.quotes["AAA"] = 40.0
+    real = ap.lab_files.replace_atomic
+
+    def full_disk(path, text):
+        if path.name == ap.UNCONFIRMED_FILE:
+            raise OSError("disk full")
+        real(path, text)
+
+    monkeypatch.setattr(ap.lab_files, "replace_atomic", full_disk)
+    for hour in (10, 11, 12):
+        assert world.at(hour, day=TUE).run().ran
+    assert "AAA" in world.held(PICKS)
+
+
+def test_an_unapplied_split_is_no_sighting(world):
+    open_session(world, buys=("AAA",))
+    world.checked("BBB", "CCC", day=TUE)
+    world.quotes["AAA"] = 10.0
+    for minute in (0, 10):
+        rep = world.at(10, minute, day=TUE).run()
+        assert f"{PICKS} AAA: splits not checked today" in rep.stop_checks_skipped
+    world.checked("AAA", day=TUE)
+    world.at(10, 20, day=TUE).run()                        # the first sighting after the check
+    assert "AAA" in world.held(PICKS)
+    world.at(10, 30, day=TUE).run()
+    assert "AAA" not in world.held(PICKS)
+
+
+def test_an_unconfirmed_price_never_sizes_a_buy(world):
+    """AAA, held by the twin, prints 10: 240 shares would be frozen into the plan.
+    Dropping it instead would cost only the agent's arm its buy, so the plan waits."""
+    open_session(world, buys=("DDD",))
+    world.checked("AAA", "BBB", "CCC", "DDD", day=TUE)
+    world.at(10, day=TUE).run()
+    world.decide(["AAA", "EEE"], day=TUE)
+    world.quotes["AAA"] = 10.0
+    rep = world.at(11, day=TUE).run()
+    path = world.dir(TUE) / "plan.json"
+    assert not path.exists() and rep.entries == f"plan waits: AAA: {NOT_CONFIRMED}"
+    world.quotes["AAA"] = 100.0                            # it was a bad print
+    world.at(12, day=TUE).run()
+    plan = json.loads(path.read_text())
+    assert [(b["symbol"], b["qty"]) for b in plan["buys"][PICKS]] == [("AAA", 24.0), ("EEE", 24.0)]
+    assert {"AAA", "EEE"} <= set(world.held(PICKS))
+
+
+def test_a_price_without_a_quote_time_confirms_nothing(world, monkeypatch):
+    _tuesday(world)
+    world.quotes["AAA"] = 40.0
+    monkeypatch.setattr(ap, "quote_time", lambda memo, symbol: None)
+    for minute in (0, 10, 20):
+        world.at(10, minute, day=TUE).run()
+    assert "AAA" in world.held(PICKS)
+
+
+def test_an_unconfirmed_holding_leaves_no_start_of_day_equity(world, monkeypatch):
+    """The study's own 0.5% limit on unpriced equity, not the main account's setting."""
+    _tuesday(world)
+    monkeypatch.setattr(settings, "RISK_GATE_MAX_UNPRICED_EQUITY_FRACTION", 1.0)
+    before = {p: p.read_text() for p in (ap.root_dir(world.out) / "start_of_day").glob("*/*.json")}
+    world.quotes["AAA"] = 40.0
+    world.at(10, day=TUE).run()
+    assert {p: p.read_text() for p in (ap.root_dir(world.out) / "start_of_day").glob("*/*.json")} == before
+
+
+def test_an_abandoned_cycle_saves_no_sighting(world, monkeypatch):
+    _tuesday(world)
+    world.quotes["AAA"] = 40.0
+    alive = {"now": True}
+    real = ap.quote_time
+
+    def then_abandoned(memo, symbol):
+        alive["now"] = False
+        return real(memo, symbol)
+
+    monkeypatch.setattr(ap, "quote_time", then_abandoned)
+    world.at(10, day=TUE).run(may_persist=lambda: alive["now"])
+    assert not (ap.root_dir(world.out) / ap.UNCONFIRMED_FILE).exists()
+
+
+def test_the_mark_waits_for_the_second_sighting_too(world):
+    """Also when only after-close cycles are left."""
+    _tuesday(world)
+    world.at(15, 30, day=TUE).run()
+    world.quotes["AAA"] = 40.0
+    n = len(world.orders())
+    world.stamp = world.at(16, 5, day=TUE).now - timedelta(minutes=6)
+    assert world.run().marked
+    mark = ap.read_marks(world.out)[-1]
+    assert [mark["arms"][a]["nav"] for a in ARMS] == [None, None]
+    assert mark["arms"][PICKS]["price_not_confirmed"] == ["AAA"]
+    world.stamp = world.at(16, 35, day=TUE).now - timedelta(minutes=35)
+    assert world.run().marked and len(world.orders()) == n
+    mark = ap.read_marks(world.out)[-1]
+    assert mark["arms"][PICKS]["nav"] == pytest.approx(25_000 - 24 * 60, abs=5)
+
+
+def test_a_sighting_counts_while_the_kill_switch_is_on(world):
+    _tuesday(world)
+    world.quotes["AAA"] = 40.0
+    GlobalKillSwitch().activate("test")
+    world.at(10, day=TUE).run()
+    GlobalKillSwitch().deactivate()
+    world.at(10, 30, day=TUE).run()
+    assert "AAA" not in world.held(PICKS)
+
+
+def test_an_agent_sell_never_confirmed_is_reported_as_expired(world):
+    _tuesday(world, buys=("DDD",))
+    world.rows[3]["Action Signal"] = "HOLD"                # no buy for the twin
+    world.at(15, day=TUE).run()
+    world.decide([], ["DDD"], day=TUE)
+    world.quotes["DDD"] = 40.0
+    world.at(15, 30, day=TUE).run()
+    s = ap.status(world.out, today=TUE + timedelta(days=1))
+    assert f"{PICKS} sell DDD: expired: {NOT_CONFIRMED}" in s["sessions"][1]["not_filled"]
+
+
+# ---------------------------------------------------------------------------
+# The study's own risk limits
+# ---------------------------------------------------------------------------
+
+def test_main_account_limits_do_not_move_the_study(world, monkeypatch):
+    for key, value in {"MAX_PORTFOLIO_HEAT": 0.0, "DAILY_LOSS_LIMIT_PCT": 0.0, "MAX_POSITION_WEIGHT": 0.01,
+                       "RISK_GATE_MAX_UNPRICED_EQUITY_FRACTION": 0.0}.items():
+        monkeypatch.setattr(settings, key, value)
+    store = paper_agent_ledger.open_agent_store()
+    for arm in ARMS:                                       # a small open and daily loss
+        assert store.apply_fill(f"seed-{arm}", "ZZZ", "buy", 10.0, 100.0, 0.0, strategy_id=arm)
+    store.release()
+    world.quotes["ZZZ"] = 100.0
+    world.run()
+    world.decide(["AAA"])
+    world.quotes["ZZZ"] = 97.0
+    world.at(11).run()
+    assert "AAA" in world.held(PICKS)
+    assert set(world.held(TWIN)) == {"AAA", "BBB", "ZZZ"}  # the seed counts as one of 3 new names
+
+
+@pytest.mark.parametrize("seed_day,check", [(DAY, "daily_loss_limit"), (None, "portfolio_heat")])
+def test_loosened_main_account_limits_do_not_free_an_arm(world, monkeypatch, seed_day, check):
+    for key in ("MAX_PORTFOLIO_HEAT", "DAILY_LOSS_LIMIT_PCT"):
+        monkeypatch.setattr(settings, key, 0.99)
+    store = paper_agent_ledger.open_agent_store()
+    assert store.apply_fill("seed", "ZZZ", "buy", 100.0, 100.0, 0.0, strategy_id=PICKS)
+    store.release()
+    # Daily loss: -3% today. Heat: -8%, all of it before today's first cycle.
+    world.quotes["ZZZ"] = 100.0 if seed_day else 80.0
+    world.run()
+    world.decide(["AAA"])
+    world.quotes["ZZZ"] = 92.0 if seed_day else 80.0
+    rep = world.at(11).run()
+    assert [o["error"] for o in rep.orders if o["arm"] == PICKS] == [check]
+    assert "AAA" in world.held(TWIN)
+
+
+def test_both_gates_get_the_study_limits(world, monkeypatch):
+    import execution.risk_gate as rg
+
+    seen, real = [], rg.PreTradeRiskGate.__init__
+
+    def init(self, **kw):
+        seen.append(kw)
+        real(self, **kw)
+
+    monkeypatch.setattr(rg.PreTradeRiskGate, "__init__", init)
+    open_session(world, buys=("AAA",))
+    assert {kw.get("side_effects", True) for kw in seen} == {True, False}
+    assert all(kw["max_portfolio_heat"] == 0.06 and kw["daily_loss_limit_pct"] == 0.02
+               and kw["max_position_size_pct"] == 1.0 and kw["enforce_market_hours"] is True for kw in seen)
+
+
+# ---------------------------------------------------------------------------
+# A decision that was never used
+# ---------------------------------------------------------------------------
+
+@pytest.fixture()
+def pushes(monkeypatch):
+    import alerting
+
+    sent = []
+    monkeypatch.setattr(alerting, "notify", lambda title, message, priority="default": sent.append(
+        (title, message)) or True)
+    return sent
+
+
+def test_a_late_decision_is_listed_as_not_used_and_pushed_once(world, pushes):
+    world.run()
+    world.decide(["AAA"])
+    world.at(15, 40)
+    assert ap.status(world.out, now=world.now)["decisions_not_used"] == []    # could still trade
+    world.at(15, 46).run()
+    s = ap.status(world.out, now=world.now)
+    assert s["decisions_not_used"] == ["2027-01-04"] and s["missed_decisions"] == []
+    assert "never used: 2027-01-04" in ap.format_status(s)
+    assert ap.status(world.out, today=TUE)["decisions_not_used"] == ["2027-01-04"]
+    world.at(15, 55).run()
+    world.at(18).run()
+    ((title, message),) = pushes
+    assert "not used" in title and "2027-01-04" in message and "$" not in message and "AAA" not in message
+
+
+def test_the_first_cycle_after_the_close_pushes_too(world, pushes):
+    world.run()
+    world.decide(["AAA"])
+    world.at(18).run()
+    assert len(pushes) == 1
+
+
+def test_a_half_day_uses_its_own_cutoff(world):
+    friday = date(2027, 11, 26)
+    world.at(10, day=friday).run()
+    world.decide(["AAA"], day=friday)
+    for hour, minute, want in ((12, 44, []), (12, 45, [friday.isoformat()])):
+        s = ap.status(world.out, now=world.at(hour, minute, day=friday).now)
+        assert s["decisions_not_used"] == want
+
+
+def test_no_push_when_the_decision_was_used_or_is_missing(world, pushes):
+    open_session(world, buys=("AAA",))
+    world.at(15, 50).run()
+    world.checked("AAA", "BBB", "CCC", day=TUE)
+    world.at(10, day=TUE).run()
+    world.at(15, 50, day=TUE).run()                        # no decision: the launcher's alert
+    assert pushes == []
+    s = ap.status(world.out, today=TUE + timedelta(days=1), now=world.now)
+    assert s["decisions_not_used"] == [] and s["missed_decisions"] == [TUE.isoformat()]
+
+
+def test_no_push_under_the_kill_switch_or_from_an_abandoned_cycle(world, pushes, monkeypatch):
+    world.run()
+    world.decide(["AAA"])
+    GlobalKillSwitch().activate("test")
+    world.at(15, 50).run()
+    world.at(18).run()
+    GlobalKillSwitch().deactivate()
+    alive = {"now": True}
+    real = ap.read_decision
+
+    def then_abandoned(*args):
+        alive["now"] = False
+        return real(*args)
+
+    with monkeypatch.context() as m:
+        m.setattr(ap, "read_decision", then_abandoned)
+        world.at(18, 5).run(may_persist=lambda: alive["now"])
+    assert not alive["now"] and pushes == [] and not (world.dir() / ap.UNUSED_ALERT_FILE).exists()
+
+
+def test_a_failing_push_never_stops_the_mark(world, monkeypatch):
+    import alerting
+
+    monkeypatch.setattr(alerting, "notify", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("down")))
+    world.run()
+    world.decide(["AAA"])
+    rep = world.at(15, 50).run()
+    assert rep.marked and rep.ran and rep.reason is None
 
 
 # ---------------------------------------------------------------------------
@@ -877,18 +1244,37 @@ def test_no_packet_without_dashboard_rows(world):
 # Marks
 # ---------------------------------------------------------------------------
 
-def test_marks_once_a_session_from_the_cutoff_and_lists_unpriced_names(world):
+def test_a_null_mark_is_tried_again_until_both_arms_have_a_nav(world):
+    """One failed quote used to lose the day."""
     open_session(world, buys=("AAA",))
     assert ap.read_marks(world.out) == []
     world.quotes["AAA"], world.quotes["BBB"] = 110.0, None
     assert world.at(15, 50).run().marked
-    world.quotes["BBB"] = 100.0
-    assert not world.at(15, 55).run().marked
-    (mark,) = ap.read_marks(world.out)
-    assert mark["date"] == "2027-01-04"
-    assert mark["arms"][PICKS]["nav"] == pytest.approx(25_000 + 240, abs=5)
-    assert mark["arms"][TWIN]["nav"] is None and mark["arms"][TWIN]["unpriced"] == ["BBB"]
-    assert mark["arms"][TWIN]["n_positions"] == 3
+    assert not world.at(15, 52).run().marked               # the same gap: no second line
+    world.quotes["CCC"] = None
+    assert world.at(15, 54).run().marked                   # another reason: recorded
+    (first, second) = ap.read_marks(world.out)
+    assert first["arms"][TWIN]["nav"] is None and first["arms"][TWIN]["unpriced"] == ["BBB"]
+    assert first["arms"][TWIN]["n_positions"] == 3 and second["arms"][TWIN]["unpriced"] == ["BBB", "CCC"]
+    assert ap.status(world.out, today=DAY)["marked_sessions"] == 0
+    world.quotes.update(AAA=111.0, BBB=100.0, CCC=100.0)
+    assert world.at(18).run().marked                       # after the close, with its own quotes
+    marks = ap.read_marks(world.out)
+    assert len(marks) == 3 and {m["date"] for m in marks} == {"2027-01-04"}
+    assert marks[-1]["arms"][PICKS]["nav"] == pytest.approx(25_000 + 24 * 11, abs=5)
+    assert ap.latest_marks(world.out) == {"2027-01-04": marks[-1]}
+    s = ap.status(world.out, today=DAY)
+    assert s["marked_sessions"] == 1 and s["null_marks"] == [] and s["sessions"][0]["marked"]
+
+
+def test_a_usable_mark_is_never_replaced(world):
+    open_session(world, buys=("AAA",))
+    assert world.at(15, 50).run().marked
+    before = (ap.root_dir(world.out) / ap.MARKS_FILE).read_text()
+    for price in (150.0, None):
+        world.quotes["AAA"] = price
+        assert not world.at(15, 55).run().marked and not world.at(18).run().marked
+    assert (ap.root_dir(world.out) / ap.MARKS_FILE).read_text() == before
 
 
 def test_the_first_cycle_after_the_close_marks_and_orders_nothing(world):

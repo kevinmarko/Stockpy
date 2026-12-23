@@ -3,10 +3,11 @@
 # install_agent_paper_timer.command: install the agent paper test's timer
 # =============================================================================
 #
-# com.investyo.agent-paper: weekdays every 15 min, 09:45-15:00 local time (this
+# com.investyo.agent-paper: weekdays every 15 min, 09:45-14:00 local time (this
 # Mac is assumed to be on US Eastern time). Each tick runs
-# `python -m execution.agent_paper_launch`, which gates itself and, at most
-# twice a session, asks claude (web search only) for paper picks. Paper only.
+# `python -m execution.agent_paper_launch`, which gates itself (no launch after
+# 11:00 on a half day) and asks claude (web search only) for paper picks: per
+# session at most 2 rejected answers and 8 launches. Paper only.
 #
 # USAGE:
 #   ./scripts/install_agent_paper_timer.command                install the timer
@@ -31,7 +32,7 @@ while [[ $# -gt 0 ]]; do
         --claude) shift; CLAUDE_ARG="${1:-}"; [[ -z "$CLAUDE_ARG" ]] && { echo "--claude needs a path"; exit 2; } ;;
         --check) ACTION="check" ;;
         --uninstall) ACTION="uninstall" ;;
-        -h|--help) sed -n '2,23p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,24p' "$0"; exit 0 ;;
         *) echo "Unknown argument: $1 (see --help)"; exit 2 ;;
     esac
     shift

@@ -2,8 +2,11 @@
 from __future__ import annotations
 
 import ast
+import hashlib
 import json
 import math
+from collections import Counter
+from datetime import date, timedelta
 from pathlib import Path
 
 import pytest
@@ -48,13 +51,70 @@ def test_fixed_constants():
             r.MAX_CANDIDATES, r.ATR_STOP_MULTIPLE, r.REASON_MAX_CHARS) == (2400.0, 10, 3, 3, 40, 2.5, 300)
 
 
+def tie_order(symbols, session=SESSION):
+    return sorted(symbols, key=lambda s: (hashlib.sha256(f"{session}|{s}".encode()).hexdigest(), s))
+
+
+PINNED_0104 = ["DDD", "AAA", "BBB", "CCC"]
+PINNED_0105 = ["AAA", "BBB", "DDD", "CCC"]
+
+
 def test_candidates_filter_and_rank():
     rows = [row("HOLDX", 99, "HOLD"), row("RISK", 99, "RISK REDUCE"),
             row("NOPRICE", 99, price=float("nan")), row("ZERO", 99, price=0.0),
             row("NOSCORE", float("nan")), row("INF", float("inf")), row("", 99),
             row("BBB", 70), row("AAA", 70), row("CCC", 90, "STRONG BUY"), row("low", 55, "buy")]
     got = [c["symbol"] for c in packet(rows)["candidates"]]
-    assert got == ["CCC", "AAA", "BBB", "LOW"]
+    assert got == ["CCC", *tie_order(["AAA", "BBB"]), "LOW"]
+
+
+def tied_packet(session, symbols=("AAA", "BBB", "CCC", "DDD"), reverse=False):
+    rows = [row(s, 100, sector=f"sec{s}") for s in symbols]
+    return r.build_packet(rows[::-1] if reverse else rows, [], session=session, generated_at=NOW)
+
+
+def test_tied_scores_are_ordered_by_session_hash_not_row_order():
+    pkt_ = tied_packet(SESSION)
+    got = [c["symbol"] for c in pkt_["candidates"]]
+    assert got == tie_order(["AAA", "BBB", "CCC", "DDD"])
+    assert tied_packet(SESSION, reverse=True) == pkt_
+    assert syms(r.plan_twin_entries(pkt_, [])) == got[:3]
+    shuffled = {k: v for k, v in pkt_.items() if k != "packet_hash"}
+    shuffled["candidates"] = shuffled["candidates"][::-1]
+    shuffled["packet_hash"] = r._hash(shuffled)
+    assert syms(r.plan_twin_entries(shuffled, [])) == got[:3]
+
+
+def test_tie_order_is_pinned_across_processes():
+    # A literal: fails if the key ever uses the per-process salted hash().
+    assert [c["symbol"] for c in tied_packet("2027-01-04")["candidates"]] == PINNED_0104
+    assert [c["symbol"] for c in tied_packet("2027-01-05")["candidates"]] == PINNED_0105
+    assert PINNED_0104 != PINNED_0105
+
+
+def test_tied_first_place_is_roughly_even_over_sessions():
+    symbols = ("AAA", "BBB", "CCC", "DDD")
+    first = Counter(
+        r.plan_twin_entries(tied_packet(str(date(2027, 1, 4) + timedelta(days=n))), [])[0].symbol
+        for n in range(1000))
+    assert set(first) == set(symbols)
+    assert all(200 <= n <= 300 for n in first.values()), first
+
+
+def test_higher_score_always_beats_the_tie_order():
+    for n in range(50):
+        session = str(date(2027, 1, 4) + timedelta(days=n))
+        pkt_ = r.build_packet([row("AAA", 99.9), row("ZZZ", 100), row("MMM", 99)], [],
+                              session=session, generated_at=NOW)
+        assert [c["symbol"] for c in pkt_["candidates"]] == ["ZZZ", "AAA", "MMM"]
+        assert syms(r.plan_twin_entries(pkt_, [])) == ["ZZZ", "AAA", "MMM"]
+
+
+def test_the_candidate_cut_uses_the_tie_order():
+    symbols = [f"S{i:02d}" for i in range(60)]
+    got = [c["symbol"] for c in tied_packet(SESSION, symbols)["candidates"]]
+    assert got == tie_order(symbols)[:r.MAX_CANDIDATES]
+    assert got != symbols[:r.MAX_CANDIDATES]
 
 
 def test_candidates_capped_at_40_highest_score():
@@ -269,12 +329,12 @@ def test_cap_held_and_duplicate():
     assert skips == [("A", r.SKIP_DUPLICATE), ("H", r.SKIP_HELD)]
 
 
-def test_twin_takes_top_score_with_ties_by_symbol_and_skips_held():
+def test_twin_takes_top_score_with_ties_by_session_hash_and_skips_held():
     pkt_ = packet([row("CCC", 80), row("BBB", 80), row("AAA", 70, sector="Energy"),
                    row("HELD", 99), row("DDD", 60, sector=None)])
     got = r.plan_twin_entries(pkt_, [holding("HELD", sector="Util")])
-    assert got == [r.PlannedBuy("BBB", 2400.0, "Tech"), r.PlannedBuy("CCC", 2400.0, "Tech"),
-                   r.PlannedBuy("AAA", 2400.0, "Energy")]
+    assert got == [r.PlannedBuy(s, 2400.0, "Tech") for s in tie_order(["BBB", "CCC"])] + [
+        r.PlannedBuy("AAA", 2400.0, "Energy")]
 
 
 def test_twin_sector_cap_passes_to_next_and_respects_sold_and_opened():

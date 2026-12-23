@@ -14,7 +14,7 @@ import sys
 import threading
 import time
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from zoneinfo import ZoneInfo
@@ -197,23 +197,23 @@ def test_not_a_session(env, day):
     _skips(env, "not_a_session", _now(day=day))
 
 
-@pytest.mark.parametrize("hm", [(9, 44), (15, 1), (20, 0)])
+@pytest.mark.parametrize("hm", [(9, 44), (14, 1), (15, 0), (20, 0)])
 def test_outside_window(env, hm):
     _skips(env, "outside_window", _now(*hm))
 
 
-@pytest.mark.parametrize("hm", [(9, 45), (15, 0)])
+@pytest.mark.parametrize("hm", [(9, 45), (14, 0)])
 def test_window_edges_are_open(env, hm):
     assert apl.run(check=True, now=_now(*hm)) == (0, "gate_open")
 
 
-def test_half_day_closes_at_1215(env):
+def test_half_day_closes_at_1100(env):
     half = date(2026, 11, 27)
     directory = env.root / "agent_paper" / half.isoformat()
     directory.mkdir()
     (directory / "packet.json").write_text(json.dumps({"session": half.isoformat(), "packet_hash": "h1"}))
-    assert apl.run(check=True, now=_now(12, 15, half)) == (0, "gate_open")
-    assert apl.run(check=True, now=_now(12, 16, half)) == (3, "outside_window")
+    assert apl.run(check=True, now=_now(11, 0, half)) == (0, "gate_open")
+    assert apl.run(check=True, now=_now(11, 1, half)) == (3, "outside_window")
 
 
 def test_packet_missing(env):
@@ -286,32 +286,170 @@ def test_raw_output_is_truncated(env):
     assert len(json.loads((env.dir / "attempt_1.json").read_text())["raw_output"]) == 4000
 
 
-def test_third_attempt_is_refused_and_one_push_is_sent(env):
-    cli = _use(env, Cli(stdout="garbage"))
-    assert apl.run(now=_now())[0] == 1 and env.pushes == []
-    assert apl.run(now=_now(10, 15))[0] == 1 and len(env.pushes) == 1
-    assert apl.run(now=_now(10, 30)) == (3, "attempts_exhausted")
+REJECTED = _ok_stdout(answer="I pick AAPL")  # an answer our validator refuses
+OUTAGE = dict(stdout="", code=2, stderr="no network")
+
+
+def _tick(n):
+    """The n-th timer tick of the session, from 09:45."""
+    return _now(*apl.tick_times()[n])
+
+
+def _record(env, n):
+    return json.loads((env.dir / f"attempt_{n}.json").read_text())
+
+
+@pytest.mark.parametrize("cli,answered", [
+    (dict(stdout="garbage"), False),
+    (dict(stdout=json.dumps({"type": "result", "subtype": "error_max_turns"})), False),
+    (dict(stdout=_ok_stdout(answer="  ")), False),
+    (dict(stdout="", code=2), False),
+    (dict(raises=subprocess.TimeoutExpired("claude", 600)), False),
+    (dict(raises=FileNotFoundError()), False),
+    (dict(raises=RuntimeError("odd")), False),
+    (dict(stdout=REJECTED), True),
+])
+def test_the_record_says_whether_the_model_answered(env, cli, answered):
+    _use(env, Cli(**cli))
+    apl.run(now=_now())
+    assert _record(env, 1)["answered"] is answered
+
+
+def test_a_crash_after_the_answer_still_counts_as_answered(env, monkeypatch):
+    def boom(raw_text, packet):
+        raise RuntimeError("validator bug")
+
+    monkeypatch.setattr(FakeRules, "validate_decision", staticmethod(boom))
+    assert apl.run(now=_now()) == (1, "internal_error")
+    assert _record(env, 1)["answered"] is True
+
+
+def test_an_outage_at_two_ticks_then_success_at_the_third(env):
+    _use(env, Cli(**OUTAGE))
+    for n in (0, 1):
+        assert apl.run(now=_tick(n)) == (1, "cli_nonzero")
+    _use(env, Cli())
+    assert apl.run(now=_tick(2)) == (0, "decided")
+    assert json.loads((env.dir / "decision.json").read_text())["attempt"] == 3
+    assert env.pushes == []
+
+
+def test_two_rejected_answers_stop_the_day(env):
+    cli = _use(env, Cli(stdout=REJECTED))
+    assert apl.run(now=_tick(0))[0] == 1 and env.pushes == []
+    assert apl.run(now=_tick(1))[0] == 1 and len(env.pushes) == 1
+    assert "2 answered attempts failed" in env.pushes[0][1]
+    assert apl.run(now=_tick(2)) == (3, "attempts_exhausted")
+    assert apl.run(check=True, now=_tick(2)) == (3, "attempts_exhausted")
     assert len(cli.calls) == 2 and len(env.pushes) == 1
 
 
-def test_an_interrupted_attempt_counts(env):
+def test_an_outage_does_not_use_up_an_answered_attempt(env):
+    _use(env, Cli(stdout=REJECTED))
+    apl.run(now=_tick(0))
+    _use(env, Cli(**OUTAGE))
+    apl.run(now=_tick(1))
+    _use(env, Cli())
+    assert apl.run(now=_tick(2)) == (0, "decided")
+
+
+def test_the_launch_limit_stops_the_day(env):
+    cli = _use(env, Cli(**OUTAGE))
+    for n in range(apl.MAX_LAUNCHES - 1):
+        assert apl.run(now=_now())[0] == 1
+    assert env.pushes == []
+    assert apl.run(now=_now())[0] == 1 and len(env.pushes) == 1
+    assert "all 18 launches are used" in env.pushes[0][1]
+    assert apl.run(now=_now()) == (3, "attempts_exhausted")
+    assert len(cli.calls) == 18 and len(env.pushes) == 1
+    assert sorted(_record(env, n)["attempt"] for n in range(1, 19)) == list(range(1, 19))
+
+
+def test_interrupted_attempts_count_as_launches_only(env):
     _use(env, Cli(raises=KeyboardInterrupt()))
-    for minute in (0, 15):
+    for n in range(apl.MAX_LAUNCHES):
         with pytest.raises(KeyboardInterrupt):
-            apl.run(now=_now(10, minute))
+            apl.run(now=_now())
     assert not list(env.dir.glob("attempt_*.json"))
-    assert apl.run(now=_now(10, 30)) == (3, "attempts_exhausted")
-    assert apl.run(now=_now(10, 45)) == (3, "attempts_exhausted")
+    assert apl.attempts_used(env.dir) == 18 and apl.answered_attempts(env.dir) == 0
+    assert apl.run(now=_now()) == (3, "attempts_exhausted")
+    assert apl.run(now=_now()) == (3, "attempts_exhausted")
+    assert len(env.pushes) == 1 and "all 18 launches are used" in env.pushes[0][1]
+
+
+def test_an_outage_can_last_until_the_last_tick():
+    assert apl.MAX_LAUNCHES == len(apl.tick_times())
+
+
+def test_a_valid_answer_that_cannot_be_saved_is_never_asked_for_again(env, monkeypatch):
+    real = apl.write_once_json
+
+    def fail_on_decision(path, payload):
+        if path.name == "decision.json":
+            raise OSError("disk full")
+        return real(path, payload)
+
+    monkeypatch.setattr(apl, "write_once_json", fail_on_decision)
+    assert apl.run(now=_tick(0)) == (1, "internal_error")
+    monkeypatch.setattr(apl, "write_once_json", real)
+    assert apl.run(now=_tick(1)) == (3, "attempts_exhausted")
+    assert len(env.cli.calls) == 1 and not (env.dir / "decision.json").exists()
+    assert len(env.pushes) == 1 and "could not be saved" in env.pushes[0][1]
+
+
+def test_answers_count_even_when_the_failure_record_cannot_be_written(env, monkeypatch):
+    cli = _use(env, Cli(stdout=REJECTED))
+
+    def no_records(path, payload):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(apl, "write_once_json", no_records)
+    for n in range(4):
+        apl.run(now=_tick(n))
+    assert len(cli.calls) == 2 and apl.answered_attempts(env.dir) == 2
+
+
+def test_no_push_at_the_limit_while_the_kill_switch_is_on(env, monkeypatch):
+    _use(env, Cli(stdout=REJECTED))
+    apl.run(now=_tick(0))
+    active = [False]
+    monkeypatch.setattr(apl, "_kill_switch_active", lambda: active[0])
+
+    def trip(*a, **k):
+        active[0] = True                      # turned on while the model was answering
+        return 0, REJECTED, ""
+
+    monkeypatch.setattr(apl, "_run_cli", trip)
+    apl.run(now=_tick(1))
+    assert apl.run(now=_tick(2)) == (3, "attempts_exhausted") and env.pushes == []
+    active[0] = False
+    apl.run(now=_tick(3))
     assert len(env.pushes) == 1
 
 
-def test_second_attempt_can_decide(env):
-    _use(env, Cli(stdout="garbage"))
-    apl.run(now=_now())
+@pytest.mark.parametrize("body", [
+    b"not json", b"[1]", b"\xff\xfe", b"{}", b'{"answered": null}', b'{"answered": 0}', None,
+])
+def test_an_unreadable_or_silent_attempt_file_counts_as_answered(env, body):
+    for n in (1, 2):
+        path = env.dir / f"attempt_{n}.json"
+        if body is None:
+            path.mkdir()  # reading it raises OSError
+        else:
+            path.write_bytes(body)
+    assert apl.answered_attempts(env.dir) == 2
+    _skips(env, "attempts_exhausted")
+    assert len(env.pushes) == 1
+
+
+def test_second_answered_attempt_can_decide(env):
+    _use(env, Cli(stdout=REJECTED))
+    apl.run(now=_tick(0))
     _use(env, Cli())
-    assert apl.run(now=_now(10, 15)) == (0, "decided")
+    assert apl.run(now=_tick(1)) == (0, "decided")
     assert json.loads((env.dir / "decision.json").read_text())["attempt"] == 2
     assert env.pushes == []
+    assert apl.run(now=_tick(2)) == (3, "decision_exists")
 
 
 def test_a_failing_push_never_raises(env, monkeypatch):
@@ -321,9 +459,9 @@ def test_a_failing_push_never_raises(env, monkeypatch):
         raise RuntimeError("ntfy down")
 
     monkeypatch.setattr(alerting, "notify", boom)
-    _use(env, Cli(stdout="garbage"))
+    _use(env, Cli(stdout=REJECTED))
     apl.run(now=_now())
-    assert apl.run(now=_now(10, 15)) == (1, "cli_bad_output")
+    assert apl.run(now=_now(10, 15)) == (1, "bad_json")
 
 
 def test_main_exit_code_and_line(env, monkeypatch, capsys):
@@ -458,16 +596,25 @@ def test_run_cli_leaves_signals_alone_off_the_main_thread(tmp_path, monkeypatch)
 HALF_DAY = date(2027, 11, 26)
 
 
+@pytest.mark.parametrize("day,half_day", [(SESSION, False), (HALF_DAY, True)])
+def test_the_last_tick_leaves_time_for_an_answer_and_a_cycle(day, half_day):
+    from execution.agent_paper import entry_cutoff
+
+    last = _now(*apl.last_tick(half_day=half_day), day).replace(second=0)
+    latest_fill = last + timedelta(seconds=apl.TIMEOUT_SECONDS, minutes=75)
+    assert latest_fill <= entry_cutoff(day)
+
+
 def _no_packet(env):
     (env.dir / "packet.json").unlink()
 
 
 def test_missing_packet_alerts_on_the_last_tick_only_once(env):
     _no_packet(env)
-    assert apl.run(now=_now(14, 45)) == (3, "packet_missing") and env.pushes == []
-    assert apl.run(now=_now(15, 0)) == (3, "packet_missing") and len(env.pushes) == 1
-    assert "2027-01-04" in env.pushes[0][1]
-    apl.run(now=_now(15, 20))
+    assert apl.run(now=_now(13, 45)) == (3, "packet_missing") and env.pushes == []
+    assert apl.run(now=_now(14, 0)) == (3, "packet_missing") and len(env.pushes) == 1
+    assert "2027-01-04" in env.pushes[0][1] and "No timer tick is left" in env.pushes[0][1]
+    apl.run(now=_now(14, 20))
     apl.run(now=_now(20, 0))
     assert len(env.pushes) == 1
 
@@ -481,32 +628,32 @@ def test_a_mac_that_wakes_after_the_window_alerts_once(env):
 
 def test_an_unusable_packet_alerts_on_the_last_tick(env):
     (env.dir / "packet.json").write_text("not json")
-    apl.run(now=_now(15, 0))
+    apl.run(now=_now(14, 0))
     assert len(env.pushes) == 1
 
 
 def test_a_single_failed_attempt_with_no_tick_left_alerts(env):
     _use(env, Cli(stdout="garbage"))
-    assert apl.run(now=_now(15, 0))[0] == 1
-    assert len(env.pushes) == 1
+    assert apl.run(now=_now(14, 0))[0] == 1
+    assert len(env.pushes) == 1 and "No timer tick is left" in env.pushes[0][1]
 
 
 def test_a_failed_attempt_that_ran_past_the_last_tick_alerts(env, monkeypatch):
     clock = iter([0.0, 600.0])
     monkeypatch.setattr(apl, "_monotonic", lambda: next(clock))
     _use(env, Cli(stdout="garbage"))
-    apl.run(now=_now(14, 55))
+    apl.run(now=_now(13, 55))
     assert len(env.pushes) == 1
 
 
 def test_a_half_day_has_its_own_last_tick(env):
-    assert apl.run(now=_now(12, 0, HALF_DAY)) == (3, "packet_missing") and env.pushes == []
-    apl.run(now=_now(12, 15, HALF_DAY))
+    assert apl.run(now=_now(10, 45, HALF_DAY)) == (3, "packet_missing") and env.pushes == []
+    apl.run(now=_now(11, 0, HALF_DAY))
     assert len(env.pushes) == 1
 
 
 def test_a_decision_on_the_last_tick_sends_nothing(env):
-    assert apl.run(now=_now(15, 0)) == (0, "decided")
+    assert apl.run(now=_now(14, 0)) == (0, "decided")
     apl.run(now=_now(16, 0))
     assert env.pushes == []
 
@@ -515,13 +662,13 @@ def test_a_decision_on_the_last_tick_sends_nothing(env):
                                   "before_window", "check"])
 def test_no_alert_when_nothing_was_lost(env, monkeypatch, case):
     _no_packet(env)
-    now, check = _now(15, 0), False
+    now, check = _now(14, 0), False
     if case == "disabled":
         monkeypatch.setattr(settings, "AGENT_PAPER_ENABLED", False, raising=False)
     elif case == "kill_switch":
         (env.root / "KILL_SWITCH").write_text("stop")
     elif case == "before_start":
-        now = _now(15, 0, date(2026, 12, 31))
+        now = _now(14, 0, date(2026, 12, 31))
     elif case == "saturday":
         now = _now(16, 0, date(2027, 1, 9))
     elif case == "before_window":
@@ -641,12 +788,12 @@ def test_the_launcher_and_the_plist_share_one_schedule():
     d = plistlib.loads(_template())
     assert d["StartCalendarInterval"] == [
         {"Weekday": wd, "Hour": h, "Minute": m} for wd in range(1, 6) for h, m in apl.tick_times()]
-    assert apl.last_tick(half_day=False) == (15, 0) and apl.last_tick(half_day=True) == (12, 15)
+    assert apl.last_tick(half_day=False) == (14, 0) and apl.last_tick(half_day=True) == (11, 0)
 
 
-def test_schedule_is_every_15_minutes_0945_to_1500_on_weekdays():
+def test_schedule_is_every_15_minutes_0945_to_1400_on_weekdays():
     d = plistlib.loads(_template())
-    ticks = [divmod(m, 60) for m in range(9 * 60 + 45, 15 * 60 + 1, 15)]
+    ticks = [divmod(m, 60) for m in range(9 * 60 + 45, 14 * 60 + 1, 15)]
     assert d["StartCalendarInterval"] == [
         {"Weekday": wd, "Hour": h, "Minute": m} for wd in range(1, 6) for h, m in ticks]
     assert d["RunAtLoad"] is False and not d.get("KeepAlive") and d["ProcessType"] == "Background"

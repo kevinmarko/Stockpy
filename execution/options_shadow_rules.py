@@ -315,20 +315,27 @@ def capital_base(trade: Mapping[str, Any]) -> float:
 
 
 def _expected_ex_dates(entry: date, exit_day: date) -> Iterable[date]:
-    """SPY's quarterly expected ex-dates with ``entry < date <= exit_day``."""
-    for year in range(entry.year, exit_day.year + 1):
+    """SPY's quarterly expected ex-dates whose real ex-date (up to
+    ``EXPECTED_DIVIDEND_TOLERANCE_DAYS`` either side) could fall in
+    ``entry < ex <= exit_day``."""
+    tolerance = timedelta(days=EXPECTED_DIVIDEND_TOLERANCE_DAYS)
+    first, last = entry - tolerance, exit_day + tolerance
+    for year in range(first.year, last.year + 1):
         for month in EXPECTED_DIVIDEND_MONTHS:
             day = third_friday(year, month)
             while is_nyse_trading_day(day) is False:
                 day -= timedelta(days=1)
-            if entry < day <= exit_day:
+            if first < day <= last:
                 yield day
 
 
 def dividends_in_window(rows: Iterable[Tuple[date, Optional[float]]], entry_session: date,
                         exit_session: date) -> Tuple[Optional[list], Optional[str]]:
     """``(rows with entry < ex-date <= exit, None)``, or ``(None, reason)`` when
-    the cash owed to the control cannot be known."""
+    the cash owed to the control cannot be known. Only listed ex-dates inside the
+    window are credited. An expected date that could belong to the window, even
+    one just outside it, must first have a listed ex-date (inside the window or
+    not) within the tolerance."""
     listed = list(rows)
     inside = []
     for ex, amount in listed:

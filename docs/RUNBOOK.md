@@ -2369,7 +2369,7 @@ picks, and the next daemon cycle fills two paper arms on their own ledger. Study
 (before 15:45 ET, or 12:45 on a half day), and one from 15:45 ET on for the day's mark. With
 `ORCHESTRATOR_INTERVAL_SECONDS=0` that means triggering those cycles by hand.
 
-**Install, check, remove the timer** (weekdays every 15 minutes, 09:45 to 15:00; the Mac must be on US
+**Install, check, remove the timer** (weekdays every 15 minutes, 09:45 to 14:00; the Mac must be on US
 Eastern time):
 
 ```bash
@@ -2380,10 +2380,10 @@ Eastern time):
 
 Install and `--check` read `claude --help` and list any flag the launcher passes that this `claude`
 does not know. Install refuses then (update Claude Code); if the help can't be read they say "could not
-check" and an unknown option would show as `cli_nonzero` in `attempt_1.json`.
+check" and an unknown option would show as `cli_nonzero` in `attempt_<n>.json`.
 
 Unloading or re-installing the timer, or logging out, while an answer is being fetched also stops
-`claude`; that attempt still counts as one of the two.
+`claude`; that counts as one of the session's 18 launches, not as one of its 2 answers.
 
 **First-install checks.** These were not tested on the Mac:
 
@@ -2407,14 +2407,16 @@ the study's read. Don't open the database or `marks.jsonl` to look.
 
 | Symptom | Cause and fix |
 |---|---|
-| Push "Agent paper test: no decision today" | Both attempts failed, or the last tick (15:00 ET, 12:15 on a half day) passed with no decision: the message says which, with the reason (`packet_missing`, `packet_invalid`, an attempt's code, or `outside_window` when the Mac woke late). Sent once per session; not sent while the kill switch is on. Read `OUTPUT_DIR/agent_paper/<date>/attempt_1.json` (`code`, `raw_output`) if there is one. Neither arm enters that day; exits still run. A Mac that stays asleep or off past midnight sends nothing: see `status` missed days |
+| Push "Agent paper test: no decision today" | Two answers were rejected, all 18 launches were used, a valid answer could not be saved, or the last tick (14:00 ET, 11:00 on a half day) passed with no decision: the message says which, and for the last tick the reason (`packet_missing`, `packet_invalid`, an attempt's code, or `outside_window` when the Mac woke late). Sent once per session; not sent while the kill switch is on. Read the `OUTPUT_DIR/agent_paper/<date>/attempt_<n>.json` files (`code`, `raw_output`) if there is one. Neither arm enters that day; exits still run. A Mac that stays asleep or off past midnight sends nothing: see `status` missed days |
+| Push "Agent paper test: decision not used", or `Sessions with a decision that was never used` in `status` | The agent answered, but no daemon cycle turned it into orders before 15:45 ET (12:45 on a half day). Neither arm entered. Check that the daemon was cycling that afternoon. The session does not count as valid |
 | `cli_nonzero` or `cli_error`, with login or authentication text in `raw_output`, day after day | The Claude login expired. Run `claude` in Terminal on the Mac and log in again. The next session picks it up |
 | `packet_missing` in the timer log | No daemon cycle ran in regular hours yet, or it had synthetic data |
 | `entries blocked: the arms' cash does not add up` or `... could not be read` | The ledger's cash row disagrees with its trades, or the arm cash recorded at seeding is missing. Not caused by changing `PAPER_AGENT_ARM_CASH`: that only applies to a new ledger. No entries and no NAV in either arm until fixed; look for a store error in the daemon log |
 | `entries held for both arms this cycle: no usable price for X` | One arm holds X and it has no live quote, or its splits were not checked today. Neither arm enters; retried every cycle. If it lasts, check X's quote and the corporate-actions line in the daemon log |
 | `packet not written: no row has both a price and a score` | The cycle had no usable data. The next cycle tries again |
-| `No NAV on <date>: ...` in `status` | That session does not count towards the 252. Nothing to fix afterwards; a mark is never rewritten |
+| `No NAV on <date>: ...` in `status` | That session does not count towards the 252. Later cycles that day retry it; after midnight nothing can fix it, and a mark with a NAV is never rewritten |
 | `stop not checked: ... splits not checked today` | The FMP split check failed for that name; retried each cycle. Nothing sells it until then |
+| `price not confirmed by a second quote` | X is quoted below half its entry. Nothing sells it, and neither arm enters or has a NAV, until a later cycle sees another such quote or a normal one. Waiting state: `OUTPUT_DIR/agent_paper/unconfirmed_prices.json` |
 | `sell X: deferred: splits not checked today`, or `expired: ...` | Same cause: a sale at a possibly post-split price is held back in both arms. It goes out once the check succeeds. An agent's sell expires at the end of its session. Check the corporate-actions line in the daemon log |
 
 **Stop it:**

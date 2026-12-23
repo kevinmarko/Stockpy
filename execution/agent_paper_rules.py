@@ -189,8 +189,14 @@ def _hash(body: Mapping[str, Any]) -> str:
     return hashlib.sha256(_canonical(body).encode("utf-8")).hexdigest()
 
 
-def _rank(candidate: Mapping[str, Any]) -> Tuple[float, str]:
-    return (-candidate["score"], candidate["symbol"])
+def _rank(candidate: Mapping[str, Any], session: str) -> Tuple[float, str, str]:
+    """Highest score first. Equal scores (common: they are capped at 100) are
+    ordered by ``sha256("<session>|<symbol>")``, then symbol, so the alphabet
+    never decides and the order changes from session to session. ``session`` is
+    the ISO session date."""
+    symbol = candidate["symbol"]
+    tie = hashlib.sha256(f"{session}|{symbol}".encode("utf-8")).hexdigest()
+    return (-candidate["score"], tie, symbol)
 
 
 def _caps() -> dict:
@@ -210,7 +216,8 @@ def build_packet(
 ) -> dict:
     """The frozen JSON-safe candidate packet the agent decides on. A holding named
     in ``split_unknown`` gets no price and no return: today's price may be on
-    another share basis than its entry."""
+    another share basis than its entry. Candidates are the top
+    ``MAX_CANDIDATES`` in :func:`_rank` order."""
     unknown = {_sym(s) for s in split_unknown}
     records: dict = {}
     for row in rows:
@@ -224,7 +231,7 @@ def build_packet(
     candidates = sorted(
         (rec for rec in records.values()
          if rec["signal"] in BUY_SIGNALS and rec["price"] is not None and rec["score"] is not None),
-        key=_rank,
+        key=lambda rec: _rank(rec, str(session)),
     )[:MAX_CANDIDATES]
 
     holdings = []
@@ -440,10 +447,12 @@ def plan_twin_entries(
     sold_symbols: Iterable[str] = (),
     already_opened_this_session: int = 0,
 ) -> List[PlannedBuy]:
-    """Highest score first (ties: symbol). Pass the same keywords as for picks."""
+    """Highest score first, ties in the packet's session order (:func:`_rank`).
+    Pass the same keywords as for picks."""
     if not verify_packet(packet):
         return []
-    ranked = [c["symbol"] for c in sorted(packet["candidates"], key=_rank)]
+    ranked = [c["symbol"] for c in
+              sorted(packet["candidates"], key=lambda c: _rank(c, packet["session"]))]
     return _plan(ranked, packet, holdings, sold_symbols, already_opened_this_session)
 
 

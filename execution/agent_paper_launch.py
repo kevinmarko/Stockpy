@@ -13,9 +13,15 @@ order; the daemon's next cycle fills both arms from ``decision.json``.
 
 Files under ``OUTPUT_DIR/agent_paper/<ET session>/``: ``packet.json`` (read),
 ``decision.json`` (write-once), ``attempt_<n>.started`` (written before the
-model is launched, so an interrupted attempt still counts) and
-``attempt_<n>.json`` for a failed attempt, ``alert_sent`` once a push went out
+model is launched, so an interrupted attempt still counts as a launch) and
+``attempt_<n>.json`` for a failed attempt, ``attempt_<n>.answered`` as soon as the
+model's answer is in, ``attempt_<n>.valid`` before a valid answer is saved, ``alert_sent`` once a push went out
 for a session without a decision.
+
+A session gets at most ``MAX_ANSWERED`` attempts in which the model returned an
+answer that was then rejected, and at most ``MAX_LAUNCHES`` launches in all. An outage, a timeout or an
+interrupted attempt is a launch only. A valid answer ends the session, even one
+that could not be saved: asking again would replace it.
 """
 from __future__ import annotations
 
@@ -52,13 +58,18 @@ _monotonic = time.monotonic
 MODEL = "opus"
 PROMPT_PATH = Path(__file__).resolve().parent / "agent_paper_prompt.md"
 TIMEOUT_SECONDS = 600
-MAX_ATTEMPTS = 2
+#: Per session: attempts that got an answer, and launches of any kind (one for every
+#: timer tick of a full day, so an outage can last until the last tick).
+MAX_ANSWERED = 2
+MAX_LAUNCHES = 18
 RAW_LIMIT = 4000
 
 _ET = ZoneInfo("America/New_York")
 WINDOW_OPEN_HM = (9, 45)
-WINDOW_CLOSE_HM = (15, 0)
-WINDOW_CLOSE_HALF_DAY_HM = (12, 15)
+#: Early enough that an answer (TIMEOUT_SECONDS) and then a daemon cycle (up to
+#: about 75 minutes apart) still come before agent_paper's entry cutoff.
+WINDOW_CLOSE_HM = (14, 0)
+WINDOW_CLOSE_HALF_DAY_HM = (11, 0)
 #: The timer's step. The plist's ticks are :func:`tick_times` (pinned by a test).
 TICK_MINUTES = 15
 
@@ -234,6 +245,40 @@ def attempts_used(directory: Path) -> int:
     return max(numbers)
 
 
+def answered_attempts(directory: Path) -> int:
+    """Attempts counting towards ``MAX_ANSWERED``: an ``.answered`` marker, or a
+    failure record. Fail closed: only a record that says ``"answered": false`` is
+    left out, so an unreadable one counts. A start marker alone (interrupted)
+    does not."""
+    numbers = set()
+    if directory.is_dir():
+        for p in directory.iterdir():
+            m = re.fullmatch(r"attempt_(\d+)\.(answered|json)", p.name)
+            if not m:
+                continue
+            if m.group(2) == "answered":
+                numbers.add(int(m.group(1)))
+                continue
+            try:
+                record = json.loads(p.read_text(encoding="utf-8"))
+            except (OSError, ValueError, RecursionError):
+                record = None
+            if not (isinstance(record, dict) and record.get("answered") is False):
+                numbers.add(int(m.group(1)))
+    return len(numbers)
+
+
+def limit_reached(directory: Path) -> Optional[str]:
+    """Why no further attempt is possible this session (alert text), or None."""
+    if directory.is_dir() and any(directory.glob("attempt_*.valid")):
+        return "A valid answer could not be saved, and it is not asked for again"
+    if answered_attempts(directory) >= MAX_ANSWERED:
+        return f"No attempt is left: {MAX_ANSWERED} answered attempts failed"
+    if attempts_used(directory) >= MAX_LAUNCHES:
+        return f"No attempt is left: all {MAX_LAUNCHES} launches are used"
+    return None
+
+
 @contextlib.contextmanager
 def launch_lock(*, create: bool = True) -> Iterator[bool]:
     """Non-blocking single-flight lock. False when held or unavailable.
@@ -285,7 +330,8 @@ def _alert_once(directory: Path, session: date, why: str) -> None:
 
 def _alert_if_lost(now: datetime, reason: str) -> None:
     """Alert when no timer tick is left to get this session's decision: on the
-    last tick, or after the window (a Mac that woke late). Never raises."""
+    last tick, or after the window (a Mac that woke late). A reached attempt
+    limit is named instead of the tick. Never raises."""
     try:
         if not getattr(settings, "AGENT_PAPER_ENABLED", True):
             return
@@ -303,7 +349,8 @@ def _alert_if_lost(now: datetime, reason: str) -> None:
         directory = session_dir(session)
         if session < START_DATE or (directory / "decision.json").exists() or _kill_switch_active():
             return
-        _alert_once(directory, session, f"No timer tick is left ({reason})")
+        _alert_once(directory, session,
+                    limit_reached(directory) or f"No timer tick is left ({reason})")
     except Exception as exc:  # noqa: BLE001
         logger.warning("agent_paper_launch: could not check for a lost session (%s)", exc)
 
@@ -352,7 +399,7 @@ def evaluate_gate(now: datetime) -> Gate:
     directory = session_dir(session)
     if (directory / "decision.json").exists():
         return Gate("decision_exists", session)
-    if attempts_used(directory) >= MAX_ATTEMPTS:
+    if limit_reached(directory):
         return Gate("attempts_exhausted", session)
     try:
         text = (directory / "packet.json").read_text(encoding="utf-8")
@@ -382,6 +429,7 @@ class AttemptFailed(Exception):
     def __init__(self, code: str, detail: str, raw: str = "") -> None:
         super().__init__(f"{code}: {detail}")
         self.code, self.detail, self.raw = code, detail, raw
+        self.answered = False  # set by run(), from what the attempt reached
 
 
 def parse_cli_result(stdout: str) -> Tuple[str, str, str]:
@@ -405,8 +453,11 @@ def parse_cli_result(stdout: str) -> Tuple[str, str, str]:
     return answer, MODEL, "requested_alias"
 
 
-def _attempt(gate: Gate, number: int) -> Dict[str, Any]:
-    """Launch once and return the decision record, or raise :class:`AttemptFailed`."""
+def _attempt(gate: Gate, number: int, progress: Dict[str, bool]) -> Dict[str, Any]:
+    """Launch once and return the decision record, or raise :class:`AttemptFailed`.
+
+    Once the model's answer text has been parsed, sets ``progress["answered"]`` and
+    writes the ``.answered`` marker (before validation, so no later failure hides it)."""
     prompt = PROMPT_PATH.read_text(encoding="utf-8")
     claude = find_claude()
     if not claude:
@@ -422,6 +473,8 @@ def _attempt(gate: Gate, number: int) -> Dict[str, Any]:
     if code != 0:
         raise AttemptFailed("cli_nonzero", f"exit code {code}", (err or "") + (out or ""))
     answer, model, source = parse_cli_result(out)
+    progress["answered"] = True
+    write_once(session_dir(gate.session) / f"attempt_{number}.answered", "")
     rules = _rules()
     verdict = rules.validate_decision(answer, gate.packet)
     if isinstance(verdict, rules.Rejection):
@@ -451,8 +504,10 @@ def run(*, check: bool = False, now: Optional[datetime] = None) -> Tuple[int, st
         if gate.reason is not None:
             if gate.reason == "attempts_exhausted":
                 # Covers a last attempt that was interrupted and so never alerted.
-                _alert_once(session_dir(gate.session), gate.session,
-                            f"All {MAX_ATTEMPTS} attempts failed")
+                directory = session_dir(gate.session)
+                if not _kill_switch_active():
+                    _alert_once(directory, gate.session,
+                                limit_reached(directory) or "No attempt is left")
             else:
                 _alert_if_lost(now, gate.reason)
             return EXIT_SKIPPED, gate.reason
@@ -462,24 +517,30 @@ def run(*, check: bool = False, now: Optional[datetime] = None) -> Tuple[int, st
         if not write_once(directory / f"attempt_{number}.started",
                           datetime.now(timezone.utc).isoformat() + "\n"):
             return EXIT_SKIPPED, "attempt_already_started"
+        progress = {"answered": False}
         try:
-            record = _attempt(gate, number)
+            record = _attempt(gate, number, progress)
+            write_once(directory / f"attempt_{number}.valid", "")
             if not write_once_json(directory / "decision.json", record):
                 return EXIT_SKIPPED, "decision_exists"
         except Exception as exc:  # noqa: BLE001 - every failure is recorded
             failure = exc if isinstance(exc, AttemptFailed) else AttemptFailed(
                 "internal_error", f"{type(exc).__name__}: {exc}")
+            failure.answered = progress["answered"]
             logger.warning("agent_paper_launch: attempt %d failed: %s", number, failure)
             try:
                 write_once_json(directory / f"attempt_{number}.json", {
                     "session": gate.session.isoformat(), "attempt": number,
+                    "answered": failure.answered,
                     "code": failure.code, "detail": failure.detail[:RAW_LIMIT],
                     "raw_output": failure.raw[:RAW_LIMIT],
                 })
             except Exception as write_exc:  # noqa: BLE001
                 logger.error("agent_paper_launch: could not record the failure (%s)", write_exc)
-            if number >= MAX_ATTEMPTS:
-                _alert_once(directory, gate.session, f"All {MAX_ATTEMPTS} attempts failed")
+            why = limit_reached(directory)
+            if why:
+                if not _kill_switch_active():
+                    _alert_once(directory, gate.session, why)
             else:
                 # The attempt may have run past the last tick.
                 _alert_if_lost(now + timedelta(seconds=_monotonic() - started), failure.code)

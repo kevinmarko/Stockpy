@@ -321,16 +321,49 @@ def test_expected_dividend_must_be_listed():
     assert r.dividends_in_window([(date(2027, 3, 26), 1.8)], TODAY, date(2027, 3, 22)) == ([], None)
 
 
-def test_expected_dividend_at_the_window_edges():
-    assert r.dividends_in_window([], TODAY, date(2027, 3, 18)) == ([], None)  # ends before the ex-date
-    assert r.dividends_in_window([], MAR_EX, date(2027, 4, 16)) == ([], None)  # entered on it
+NOT_LISTED = (None, "expected_dividend_not_listed")
+
+
+@pytest.mark.parametrize("entry,exit_day,inside,outside", [
+    # expected (Mar 19) one day after the exit
+    (TODAY, date(2027, 3, 18), date(2027, 3, 18), date(2027, 3, 19)),
+    # the mirror case: entered on the expected date, or one day after it
+    (MAR_EX, date(2027, 4, 16), date(2027, 3, 22), MAR_EX),
+    (date(2027, 3, 20), date(2027, 4, 16), date(2027, 3, 22), MAR_EX),
+])
+def test_an_expected_date_just_outside_the_window_waits_for_the_listing(entry, exit_day, inside, outside):
+    assert r.dividends_in_window([], entry, exit_day) == NOT_LISTED
+    assert r.dividends_in_window([(inside, 1.8)], entry, exit_day) == ([(inside, 1.8)], None)
+    assert r.dividends_in_window([(outside, 1.8)], entry, exit_day) == ([], None)
+
+
+def test_expected_dividend_tolerance_boundaries():
+    assert r.dividends_in_window([], TODAY, date(2027, 3, 12)) == NOT_LISTED  # 7 days before
+    assert r.dividends_in_window([], TODAY, date(2027, 3, 11)) == ([], None)
+    assert r.dividends_in_window([], date(2027, 3, 25), date(2027, 4, 16)) == NOT_LISTED
+    # entered 7 days after: the latest possible ex-date is the entry day itself
+    assert r.dividends_in_window([], date(2027, 3, 26), date(2027, 4, 16)) == ([], None)
+
+
+def test_a_trade_far_from_any_expected_date_needs_no_listing():
+    assert r.dividends_in_window([], TODAY, FEB) == ([], None)
+    assert r.dividends_in_window([], date(2027, 4, 1), date(2027, 5, 21)) == ([], None)
+
+
+def test_expected_dividend_across_the_year_end():
+    assert r.dividends_in_window([], date(2027, 12, 23), date(2028, 1, 21)) == NOT_LISTED  # Dec 17 2027
+    assert r.dividends_in_window([], date(2027, 12, 24), date(2028, 1, 21)) == ([], None)
+    assert r.dividends_in_window([], date(2027, 12, 27), date(2027, 12, 31)) == ([], None)
+    assert r.dividends_in_window([], date(2027, 1, 1), date(2027, 1, 8)) == ([], None)
 
 
 def test_expected_dividend_on_a_holiday_third_friday():
     # 2027-06-18 is a holiday: the expected ex-date is Thursday the 17th.
-    assert r.dividends_in_window([], date(2027, 6, 1), date(2027, 6, 17)) == (
-        None, "expected_dividend_not_listed")
-    assert r.dividends_in_window([], date(2027, 6, 1), date(2027, 6, 16)) == ([], None)
+    entry = date(2027, 5, 20)
+    assert r.dividends_in_window([], entry, date(2027, 6, 10)) == NOT_LISTED  # 7 days before the 17th
+    assert r.dividends_in_window([], entry, date(2027, 6, 9)) == ([], None)
+    assert r.dividends_in_window([], date(2027, 6, 23), date(2027, 7, 16)) == NOT_LISTED
+    assert r.dividends_in_window([], date(2027, 6, 24), date(2027, 7, 16)) == ([], None)
 
 
 # -- financing ----------------------------------------------------------------
