@@ -235,3 +235,21 @@ rule.
   and `PAPER_LAB_START_DATE` stand), its targets, its safety stops (they start at its first fill,
   as for every sleeve) and every other group's dates. `execution/lab_registry.py` carries the
   restored dates; `tests/test_lab_registry.py` pins them.
+- 2026-12-23 (a separate, exploratory check, fixed here before any of its numbers existed; the frozen read is not
+  re-run and nothing above changes). **Why.** The quality arm ranks only names with a sector label, and
+  `forecasting/data/ticker_sectors.csv` holds the S&P 500 members on the day it was built: 501 of the 745 names ever in
+  L3's universe. A name labelled in 2012 is one that was still in, or later joined, that index. The control can hold any
+  name. So quality chose from a pool favoured by hindsight and the control did not (as L8's note of 2026-12-22 and
+  L11's exploratory item 4 found). Registration disclosed today's labels, not this effect on d_t.
+  1. **Method** (`scripts/lab_l3_label_check.py`): L3's books rebuilt by the read's own code on the read's own cached
+     bars and EDGAR facts, in four versions, all judged from 2010-04-01. (a) `as_frozen` must reproduce the frozen d_t to
+     1e-7 a year, or the check stops with no result. (b) `rankable_only`: at each signal day both arms choose from the
+     names both could rank. **This is the main comparison.** (c) `full_labels`: L2's label map, which covers nearly every
+     name, on the full universe. (d) both changes. Each version also compares each arm with an equal-weight book of its
+     rankable pool, and each pool with equal weight of everyone.
+  2. **How it is read.** On (b)'s net d_t, quality minus multifactor: "mostly the labels" if it is below half of the
+     frozen 5.47%/yr; "holds up" if it is at least half and its one-sided p is below 0.05; anything else is
+     "unclear". (c) and (d) support or question that and cannot change it.
+  3. **What it cannot do.** It decides nothing: no adoption, gate, guard, eligibility or paper date changes because of
+     it. It does not remove the survivorship bias of the whole lab (every candidate exists today), and L2's extra labels
+     are also today's.
