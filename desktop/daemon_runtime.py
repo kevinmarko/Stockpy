@@ -1710,7 +1710,8 @@ class OrchestratorDaemon:
 
         Added 2026-11-25 after the 16 GB Mac mini ran out of RAM
         (docs/known_issues/mac_mini_ram_exhaustion_2026_11.md). Logs one INFO
-        line with this process's RSS and the host's available memory, and
+        line with this process's RSS and the host's available memory, a second
+        with the apps holding the most memory (macOS), and
         fires a WARNING alert (``dedup_key='daemon_memory'``, so a lasting
         problem re-fires as a periodic reminder, not every wake) when RSS is
         above ``DAEMON_MEMORY_WARN_RSS_GB``, available memory is below
@@ -1726,12 +1727,18 @@ class OrchestratorDaemon:
         try:
             if not settings.DAEMON_MEMORY_GUARD_ENABLED:
                 return None
-            from shared.memory_guard import GIB, process_rss_bytes, read_snapshot
+            from shared.memory_guard import (GIB, process_rss_bytes, read_snapshot,
+                                             top_memory_users)
             rss = process_rss_bytes()
             snap = read_snapshot()
             rss_text = "unavailable" if rss is None else f"{rss / GIB:.2f} GiB"
             host_text = "host memory unavailable" if snap is None else snap.describe()
             logger.info("Daemon memory (%s): RSS %s; %s", context, rss_text, host_text)
+            # Which apps hold the memory, so a cycle slowed by swapping can be explained
+            # afterwards. Its own line: tools parse the one above.
+            users = top_memory_users()
+            users_text = "; ".join(u.describe() for u in users) if users else "unavailable"
+            logger.info("Memory by app (%s), compressed pages included: %s", context, users_text)
 
             problems = []
             rss_limit = float(settings.DAEMON_MEMORY_WARN_RSS_GB)
@@ -1747,7 +1754,7 @@ class OrchestratorDaemon:
             if not problems:
                 return None
             message = (f"Memory warning ({context}): " + "; ".join(problems)
-                       + f". Host: {host_text}. Close heavy jobs (test suites, builds, extra "
+                       + f". Host: {host_text}. Biggest users: {users_text}. Close heavy jobs (test suites, builds, extra "
                        "agent sessions) or restart the daemon if its RSS keeps growing. See "
                        "docs/known_issues/mac_mini_ram_exhaustion_2026_11.md.")
             logger.warning(message)

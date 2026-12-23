@@ -4,7 +4,7 @@ Why this exists
 ---------------
 On 2026-11-25 the Claude desktop app on the 16 GB Mac mini crashed from running out of RAM
 while full ``make local-ci`` runs, webapp builds, the daemon's forecasting models and several
-Claude sessions ran at once. This module answers three questions, cheaply and without ever
+Claude sessions ran at once. This module answers four questions, cheaply and without ever
 raising:
 
 1. *How much memory is free, and how stressed is the OS?* (``read_snapshot``)
@@ -12,6 +12,7 @@ raising:
    or a webapp build that is not part of our own process tree. ``local_ci.py``'s suite lock only
    sees other ``local_ci.py`` runs; an agent's bare ``pytest -n 3`` bypasses it.
 3. *Is it safe to start a heavy job now?* (``headroom_problem``)
+4. *Which apps hold the memory?* (``top_memory_users``, macOS only)
 
 Teaching note: "free memory" on macOS
 -------------------------------------
@@ -35,6 +36,7 @@ hide real failures; the daemon guard simply logs that it could not measure).
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 import sys
 from dataclasses import dataclass
@@ -138,6 +140,96 @@ def process_rss_bytes(pid: Optional[int] = None) -> Optional[int]:
         import psutil
         return int(psutil.Process(pid or os.getpid()).memory_info().rss)
     except Exception:  # noqa: BLE001
+        return None
+
+
+@dataclass(frozen=True)
+class MemoryUser:
+    """One app (or script) and the memory all of its processes hold together."""
+    name: str
+    bytes: int
+    processes: int
+
+    def describe(self) -> str:
+        count = f" ({self.processes} processes)" if self.processes > 1 else ""
+        return f"{self.name} {self.bytes / GIB:.1f} GiB{count}"
+
+
+_TOP_ROW = re.compile(r"^\s*(\d+)\s+([\d.]+)([BKMGT])[+-]?\s+(.+?)\s*$")
+_UNIT_BYTES = {"B": 1, "K": 2**10, "M": 2**20, "G": 2**30, "T": 2**40}
+_APP_BUNDLE = re.compile(r"/([^/]+)\.app/")
+
+
+def _script_label(cmdline: Sequence[str]) -> Optional[str]:
+    """The script or module an interpreter runs, by name only.
+
+    Never returns other arguments: a command line can carry a token."""
+    args = list(cmdline[1:])
+    for i, arg in enumerate(args):
+        if arg == "-m":
+            return args[i + 1] if i + 1 < len(args) else None
+        if arg in ("-c", "-e"):
+            return "inline code"
+        if not arg.startswith("-"):
+            return os.path.basename(arg) or None
+    return None
+
+
+def _user_name(exe: str, cmdline: Sequence[str], fallback: str) -> str:
+    """Which app a process belongs to: an interpreter's script, the outermost .app, or
+    the name ``top`` printed (all we get for another user's process)."""
+    base = os.path.basename(exe).lower()
+    if base.startswith("python") or base == "node":
+        kind = "python" if base.startswith("python") else "node"
+        label = _script_label(cmdline)
+        return f"{kind} {label}" if label else kind
+    bundle = _APP_BUNDLE.search(exe)
+    return bundle.group(1) if bundle else fallback
+
+
+def top_memory_users(limit: int = 6, *, timeout: float = 10.0) -> Optional[list[MemoryUser]]:
+    """The apps holding the most memory on this Mac, largest first, or None if unreadable.
+
+    Uses ``top``'s MEM column, which includes a process's compressed and swapped-out pages.
+    RSS does not: under pressure an app that was paged out looks small by RSS although it is
+    what filled the swap. psutil also cannot read other users' processes on macOS; ``top``
+    can. So the sum can exceed physical RAM: use it to compare apps, not as a total.
+    macOS only (None elsewhere). Never raises."""
+    if sys.platform != "darwin":
+        return None
+    try:
+        import psutil
+        out = subprocess.run(  # noqa: S603 - fixed argv, no shell
+            ["/usr/bin/top", "-l", "1", "-o", "mem", "-stats", "pid,mem,command"],
+            capture_output=True, text=True, timeout=timeout, check=False,
+        )
+        if out.returncode != 0:
+            return None
+        totals: dict[str, list[int]] = {}
+        in_table = False
+        for line in out.stdout.splitlines():
+            if not in_table:
+                in_table = line.split()[:2] == ["PID", "MEM"]
+                continue
+            row = _TOP_ROW.match(line)
+            if row is None:
+                continue
+            pid, size, unit, command = row.groups()
+            exe, cmdline = "", []
+            try:
+                proc = psutil.Process(int(pid))
+                exe = proc.exe() or ""
+                cmdline = proc.cmdline()
+            except (psutil.Error, OSError):
+                pass  # another user's process, or it just ended: keep top's own name
+            entry = totals.setdefault(_user_name(exe, cmdline, command), [0, 0])
+            entry[0] += int(float(size) * _UNIT_BYTES[unit])
+            entry[1] += 1
+        if not totals:
+            return None
+        users = [MemoryUser(name, size, count) for name, (size, count) in totals.items()]
+        return sorted(users, key=lambda u: -u.bytes)[:limit]
+    except Exception:  # noqa: BLE001 - CONSTRAINT #6: a probe never crashes its caller
         return None
 
 

@@ -113,6 +113,23 @@ Tests: `tests/test_memory_guard.py`, `tests/test_local_ci_memory_guard.py`,
 `tests/test_daemon_memory_guard.py`, plus the changes to `tests/test_local_ci.py` (reserve) and
 `tests/test_nightly_local_ci_schedule.py` (wrapper arguments, deferred status).
 
+### Follow-up: slow cycles while the Mac swaps (2026-12-22)
+
+Three daemon cycles on 2026-12-22 took 1062 s (14:15 ET), 892 s (16:12) and 1539 s (17:23); the
+normal median is 349 s. Every phase slowed together, swap was at 6.4 to 10.1 GiB, and the daemon's
+RSS after those runs was only 0.19 to 0.25 GiB: macOS had paged it out, so each phase waited for
+its own memory to come back. A *small* RSS on a slow cycle is a sign of that, not of a lean daemon.
+
+Which apps filled the memory that afternoon was never recorded. A read-only look the next morning
+found browsers at 7.1 GiB, the Claude app and CLI sessions at 3.1 and everything Stockpy at 2.2
+(sizes include compressed pages). That points at the other apps, but it does not prove what ran then.
+
+So the daemon now logs `Memory by app (<context>), compressed pages included: …` beside its
+`Daemon memory` line, and the memory alert names the biggest users
+(`shared/memory_guard.py::top_memory_users`). It reads `top`'s MEM column, not RSS, because RSS
+leaves out exactly the pages that were compressed or swapped, and psutil cannot read other users'
+processes on macOS. Names are the app or script only, never the command line's arguments.
+
 ## Policy (not code)
 
 - Headless `claude -p` waves, full test suites and webapp builds run in **cloud sessions**, not on
