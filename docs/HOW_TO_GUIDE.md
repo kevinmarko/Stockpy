@@ -119,8 +119,8 @@ There are no broker API keys to configure: Alpaca was removed 2026-09-30 and the
 | `PAPER_TRADING` | `true` | Paper vs live posture (live = the automated pipeline places no orders) |
 | `MAX_CORRELATION` | `0.85` | Blocks a new position if it's too correlated with an existing one |
 | `DAILY_LOSS_LIMIT_PCT` | `0.02` | Halts new buys if you're down 2% on the day |
-| `PAPER_SLEEVES_MAX_ORDER_RATE_PER_MIN` | `60` | The same limit for the forward-test, module and rule-arm paper sleeves only |
 | `MAX_ORDER_RATE_PER_MIN` | `10` | Rate limiter on order submissions |
+| `PAPER_SLEEVES_MAX_ORDER_RATE_PER_MIN` | `60` | Order-rate limit (orders per minute) for the forward-test, module and rule-arm paper sleeves only |
 | `VOL_TARGET` | `0.10` | Target annualized volatility for position sizing (10%) |
 | `KELLY_FRACTION` | `0.5` | Half-Kelly (conservative) — reduces the raw Kelly bet by 50% |
 | `KELLY_CAP` | `0.20` | Maximum allocation from Kelly formula alone (20%) |
