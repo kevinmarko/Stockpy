@@ -64,7 +64,8 @@ class LabStudy:
     status: str                        # registered | proposed | backtest_only
     registered_on: str                 # the doc's status date
     arms: Tuple[LabArm, ...]           # () for a backtest-only study
-    #: The sleeve d_t is read against: the study's own control arm or a shared control.
+    #: The sleeve d_t is read against: the study's own control arm, a shared control, or another
+    #: study's arm (L17 reads against L5's losers).
     primary_control: Optional[str]
     #: The doc's own words for when paper trading starts (None when it gives none).
     paper_condition: Optional[str]
@@ -256,6 +257,18 @@ LAB_STUDIES: Tuple[LabStudy, ...] = (
         "docs/experiments/l16_dividend_month.md", STATUS_BACKTEST_ONLY, "2026-12-21",
         (), None, None, None, None, None, None, None,
     ),
+    # Operator, 2026-12-23: "Build L17 as recommended" (built, one paper arm, p below 0.05 / 3). Its
+    # primary control is another group's sleeve, L5's losers: the paper arm needs both arms' gate in
+    # L17's own read and an eligible L5 sleeve. Start by the default dates-move rule.
+    LabStudy(
+        "L17", "l17_low_turnover_reversal", "lower-turnover short-term reversal",
+        "docs/experiments/l17_low_turnover_reversal.md", STATUS_REGISTERED, "2026-12-23",
+        (LabArm("patient_losers", ROLE_TREATMENT),),
+        "lab/l5_short_term_reversal/losers",
+        "only if the treatment arm and lab/l5_short_term_reversal/losers both pass the gate", None,
+        _REGISTERED_START, _REGISTERED_FIDELITY, _REGISTERED_EDGE,
+        "every weekly signal of the 2005 to 2026 backtest, and 12 months of paper days",
+    ),
 )
 
 SHARED_CONTROLS: Tuple[SharedControl, ...] = (
@@ -266,13 +279,13 @@ SHARED_CONTROLS: Tuple[SharedControl, ...] = (
         # Backtest-only studies sit here, not in primary_for, even when their
         # primary d_t reads against this book (L11): primary_for pins the
         # study's ``primary_control``, which a backtest-only study leaves unset.
-        secondary_for=("L7", "L9", "L11", "L12", "L13", "L14", "L15", "L16"),
+        secondary_for=("L7", "L9", "L11", "L12", "L13", "L14", "L15", "L16", "L17"),
     ),
     SharedControl(
         RANDOM_CONTROL_SLEEVE_ID,
         "100 random names, monthly: a sanity floor for every stock group, never a primary comparison",
         primary_for=(),
-        secondary_for=("L1", "L2", "L3", "L5", "L6", "L7", "L8", "L11", "L12", "L13", "L14", "L15", "L16"),
+        secondary_for=("L1", "L2", "L3", "L5", "L6", "L7", "L8", "L11", "L12", "L13", "L14", "L15", "L16", "L17"),
     ),
 )
 
