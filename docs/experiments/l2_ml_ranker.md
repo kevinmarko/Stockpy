@@ -583,3 +583,35 @@ result that is neither. Run 12 more months, no change, read again.
      to let L2's read run as merged, with the 2017 start. The result is to be read with this note, whatever it shows.
      The read recomputes the floor from its own inputs, so it may still refuse.
   **Unchanged:** everything. A later fix of either error would need its own dated note and would not re-run a frozen read.
+- 2026-12-23 (the nightly 02:30 ET pass froze L2's backtest read; nothing above is edited; no rule, arm, metric, guard or
+  gate changes). The scheduler's draft note:
+  L2: "2026-12-23 (backtest read, frozen by scripts/lab_scheduler.py): `python -m scripts.lab_backtest --study l2
+  --freeze`, data 2009-01-01 to 2026-12-11, comparison from 2017-01-04. d_t mean 7.83%/yr, one-sided p 0.0135, n 2499;
+  gate: blend pass, control pass, gbm pass. Guards: Holm fail, lottery fail (exploratory input, not an adoption)."
+  Frozen file `OUTPUT_DIR/lab_studies/l2_ml_ranker_backtest.json`, SHA-256
+  `beea9743f30cc4bbde62cdd2e2c635ea1a327e5f8a9f155fe66a491c265fcd9c`.
+  1. **IC gate: fail.** gbm's mean monthly rank IC is 0.018 with a Newey-West t of 1.51 over 119 months; the bar is above
+     3. blend's mean IC is -0.011 (t -0.69), so gbm ranks above blend on mean IC, but both conditions were required. The
+     months run from 2017-01 to 2026-11: 119 of the 120 planned, because December 2026 could not yet be measured. One
+     more month could not lift t above 3 (an estimate from the mean and sd, ignoring the lag terms: even a December IC
+     of 1 gives a t near 2). **As registered, L2 never trades**: no paper arm or sleeve for the group.
+  2. **Harness gate: pass on every arm.** Both drawdown tests passed too (the rule needs only one). SPY's drawdown on the
+     same days is 33.7%.
+
+     | Arm | Sharpe | DSR | MaxDD (harness) | Drawdown on SPY's days |
+     |---|---|---|---|---|
+     | gbm | 0.968 | 0.999 | 28.1% | 36.8% |
+     | blend | 0.798 | 0.993 | 22.5% | 39.4% |
+     | control | 0.920 | 0.998 | 24.3% | 39.3% |
+
+  3. **Primary metric.** d_t (gbm minus blend) 7.83%/yr, 90% interval 1.51% to 13.63%, one-sided p 0.0135, n 2499. The
+     arms' correlation is 0.82 (0.85 was assumed).
+  4. **Guards, both fail.** Holm, final with all eight wave-1 reads frozen: p 0.0135 ranks second and needs 0.0071.
+     Lottery: the frozen file records it "unavailable", because L9's window for a group is computed after that group's
+     read. Recomputed after the pass with `scripts/lab_guards.py`: gbm's return over the equal-weight book (e_t) is
+     3.82%/yr against L9's 90th percentile of 10.47%. The frozen file is not rewritten.
+  5. **Read it with the fifth note of 2026-12-22.** The read's own coverage floor passed with 2017's book-to-market at
+     80.13%, the figure that note shows rests on nine impossible market values. The walk-forward therefore starts
+     2017-01-04. The errors described there are in this result.
+  6. **Decision: not adopted.** Recorded here and in `docs/VALIDATION_STRATEGY_FIX_LOG.md`. No re-run. The large d_t is
+     not evidence enough on its own: it fails the IC gate and both guards.

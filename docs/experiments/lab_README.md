@@ -167,7 +167,7 @@ README.md ledger.
 | Study | Question in short | Evidence | Status | File |
 |-------|-------------------|----------|--------|------|
 | L1 | Risk-managed vs raw momentum | lab sleeves + backtest | registered 2026-11-25 | [l1_momentum.md](l1_momentum.md) |
-| L2 | GBM ranker on a stacked panel vs equal-weight blend | lab sleeves + backtest | registered 2026-11-25; operator OK to build 2026-11-30 (method in its dated note; IC gate before paper) | [l2_ml_ranker.md](l2_ml_ranker.md) |
+| L2 | GBM ranker on a stacked panel vs equal-weight blend | lab sleeves + backtest | registered 2026-11-25; operator OK to build 2026-11-30 (method in its dated note; IC gate before paper); read frozen 2026-12-23: IC gate fail, both guards fail, not adopted, never trades | [l2_ml_ranker.md](l2_ml_ranker.md) |
 | L3 | Sector-neutral quality vs Multifactor | lab sleeves + backtest | registered 2026-11-25 | [l3_quality.md](l3_quality.md) |
 | L4 | ETF trend following vs 60/40 | lab sleeves + backtest | registered 2026-11-30 (operator OK; proposed 2026-11-25) | [l4_etf_trend.md](l4_etf_trend.md) |
 | F1 | HAR, GJR-GARCH or a blend vs EWMA volatility | replay + shadow | registered 2026-11-25 | [f1_volatility.md](f1_volatility.md) |
@@ -175,7 +175,7 @@ README.md ledger.
 | L5 | Last week's biggest losers vs the equal-weight universe | lab sleeves + backtest | registered 2026-11-25 (added later the same day, see dated notes) | [l5_short_term_reversal.md](l5_short_term_reversal.md) |
 | L6 | Lowest-volatility fifth vs the equal-weight universe | lab sleeves + backtest | registered 2026-11-25 (added later) | [l6_low_volatility.md](l6_low_volatility.md) |
 | L7 | Top positive earnings surprises vs all recent reporters | lab sleeves + backtest | registered 2026-11-25 (added later); window set by a coverage pass | [l7_earnings_drift.md](l7_earnings_drift.md) |
-| L8 | Sector-neutral earnings yield vs the equal-weight universe | lab sleeves + backtest | registered 2026-11-25 (added later) | [l8_value.md](l8_value.md) |
+| L8 | Sector-neutral earnings yield vs the equal-weight universe | lab sleeves + backtest | registered 2026-11-25 (added later); read frozen 2026-12-23: both guards fail, not adopted; both arms pass the gate (paper eligibility not yet decided) | [l8_value.md](l8_value.md) |
 | L9 | 20 seeded random strategies: the luck benchmark, never adopted | backtest only | registered 2026-11-25 (added later) | [l9_random_lottery.md](l9_random_lottery.md) |
 | L10 | Insider purchase-count entry tilt and abnormal-selling exit flag, from FMP quarterly counts | backtest only | registered 2026-12-01; no paper arm unless a later amendment after a pass says so | [l10_insider.md](l10_insider.md) |
 | L11 | Lowest net share issuance per sector (EDGAR share counts) vs the equal-weight universe | backtest only | registered 2026-12-08; wave 2; coverage pass 2026-12-21 (STOP not triggered); books and scheduler entry built 2026-12-21; read frozen 2026-12-22: Holm pass, lottery guard fail, not adopted; no paper arm unless a later amendment after a pass says so | [l11_net_issuance.md](l11_net_issuance.md) |
@@ -1401,3 +1401,15 @@ on one bar series, with a re-score tool) once that lands.
   L11 the same design gave about 1.4%/yr of apparent edge from which names are rankable. L3's quality score needs the
   same labels while its control can rank unlabelled names; the effect there is not measured. The operator chose to let
   L8's read run as merged. Detail: [l8_value.md](l8_value.md), last note of this date.
+- 2026-12-23 (L2's and L8's reads are frozen; nothing above is edited; no rule, metric, guard or gate changes). With
+  them all eight wave-1 reads are frozen, so guard A (Holm, m = 8) is final. L2 and L8 fail both guards; **neither is
+  adopted.** L2 also fails its IC gate (t 1.51, needs above 3), so it never trades. L8's eligibility for paper trading
+  is recorded on the night of 2026-12-31.
+
+  | Group | d_t, net, per year | One-sided p | Holm needs | Holm | e_t vs equal weight | Lottery needs | Lottery |
+  |---|---|---|---|---|---|---|---|
+  | L2 | +7.83% | 0.0135 | 0.0071 | fail | 3.82% | 10.47% | fail |
+  | L8 | +0.39% | 0.380 | 0.0125 | fail | 0.39% | 7.28% | fail |
+
+  The two frozen files carry the guard lines of the moment they were read; the figures above were recomputed after both
+  with `scripts/lab_guards.py`. Detail and file hashes: each study file's note of this date.
