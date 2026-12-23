@@ -1589,6 +1589,10 @@ cycle. No new setting.
 refresh shares the throttle. `pre_compute` took 64 s in both cycles, against 43 to 56 s in the six profiled before. The
 macro, trend and processing steps add 12 to 25 s of near-idle throttle, enough for the quotes to finish first.
 
+**Measured after the move (14:03 and 15:03 ET, 2026-12-23).** `pre_compute` plus `post` took 53.3 and 51.4 s, against
+62.5 to 85.5 s in the six cycles profiled before #1781 and 64.5 s with #1781 alone. The quotes ended 13 s before Strategy
+started at 14:03 and 6 s after it at 15:03. No symbol was asked twice.
+
 **What it does to paper.** Marks, and the advisory step's `current_price` for held names, are typically two to
 three minutes older than before, still inside the 480 s window. Paper fills ask for their own fresh quote, as before. A cycle
 so slow that a later step runs more than 480 s after the prewarm asks for those quotes again.

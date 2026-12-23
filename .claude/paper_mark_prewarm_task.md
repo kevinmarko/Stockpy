@@ -6,4 +6,4 @@
 - [x] Docs
 - [x] After deploy: `post` 29.5 s to 0.3 s, no symbol asked twice, but `pre_compute` rose to 64 s (quotes overlap it)
 - [x] Start at `RunPipelineStep` instead of `ForecastingStep`, so the quotes finish before Strategy begins
-- [ ] After that deploy: `pre_compute` back to 43-56 s with `post` still near 0
+- [x] After that deploy (14:03 and 15:03 ET): `pre_compute` 53.1 and 51.1 s, `post` 0.26 and 0.27 s, no symbol asked twice
