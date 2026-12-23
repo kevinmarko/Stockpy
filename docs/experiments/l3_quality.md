@@ -253,3 +253,15 @@ rule.
   3. **What it cannot do.** It decides nothing: no adoption, gate, guard, eligibility or paper date changes because of
      it. It does not remove the survivorship bias of the whole lab (every candidate exists today), and L2's extra labels
      are also today's.
+- 2026-12-23, later (corrections to the check above after two independent reviews; still **before any of its numbers
+  existed**; no real data had been read by it. The frozen read and everything above it are unchanged).
+  1. **The main comparison is now (d)**, both arms choosing from the rankable names under L2's labels, not (b). Inside a
+     pool of later index members, the control's tilt to small names picks later winners (a name small in 2012 and in the
+     index today mostly grew), so (b) favours the control. A reviewer's simulation with no quality effect showed it. (b)
+     is reported as a diagnostic with that bias and decides nothing.
+  2. **The reading rule is replaced.** On (d)'s net d_t: "mostly labels or data availability" if it is below half of the
+     frozen 5.47%/yr and the 90% interval of the paired daily drop (frozen d_t minus (d)'s) lies above zero; "holds up"
+     if it is at least half and its one-sided p is below 0.05; anything else is "unclear". The first name says "data
+     availability" because rankable also means having at least one quality input.
+  3. **A stricter stop.** `as_frozen` must also give the frozen file's input counts at every rebalance, because d_t alone
+     cannot show that facts are missing for names the frozen read never ranked on quality.

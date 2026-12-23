@@ -12,12 +12,13 @@ file was built. Its control ranks any name. The check rebuilds L3's books, by
 the same code (``validation/lab_quality.py::build_l3_books``) on the same
 inputs, in four versions:
 
-* ``as_frozen``: the read's own inputs. Must reproduce the frozen d_t, or the
-  run stops.
+* ``as_frozen``: the read's own inputs. Must reproduce the frozen d_t and the
+  frozen input counts at every rebalance, or the run stops.
 * ``rankable_only``: at each signal day both arms choose from the names both
-  could rank. The main comparison.
+  could rank. A diagnostic only: inside a pool of later index members the
+  control's tilt to small names picks later winners, which favours it.
 * ``full_labels``: L2's label map (nearly every name labelled), same universe.
-* ``full_labels_rankable_only``: both changes.
+* ``full_labels_rankable_only``: both changes. The main comparison.
 
 Offline and read-only: it reads the read's cached bars and EDGAR facts, opens
 the database read-only, and writes only ``--out``. Example (on the Mac)::
@@ -37,8 +38,11 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence
 
 import pandas as pd
 
-from scripts import lab_backtest as lb
-from validation import lab_books, lab_quality
+# bootstrap() re-runs this file by path, which puts scripts/ first on sys.path.
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from scripts import lab_backtest as lb  # noqa: E402
+from validation import lab_books, lab_quality  # noqa: E402
 
 logger = logging.getLogger("lab_l3_label_check")
 
@@ -46,6 +50,7 @@ logger = logging.getLogger("lab_l3_label_check")
 #: return (0.00001%/yr): floating-point noise only.
 REPRODUCE_TOL = 1e-7
 VARIANTS = ("as_frozen", "rankable_only", "full_labels", "full_labels_rankable_only")
+MAIN_VERSION = "full_labels_rankable_only"
 PAIRS = (("quality", "multifactor"), ("quality", "pool_equal_weight"), ("multifactor", "pool_equal_weight"))
 
 
@@ -81,6 +86,19 @@ def _equal_weight(name: str, closes: pd.DataFrame, raw_close: pd.DataFrame,
     return lab_books.simulate_book(name, closes, sched, cost_model, lb.SLEEVE_CASH, raw_close)
 
 
+def verdict(frozen_mean: float, main: Mapping[str, Any], drop: Mapping[str, Any]) -> str:
+    """The reading rule of the study file, on the main comparison's d_t and the
+    paired drop from the frozen d_t. An unmeasured number is never a verdict."""
+    mean, p, low = main["mean_annualized"], main["p_better"], drop["ci90_low_annualized"]
+    if mean is None or p is None or low is None:
+        return "unavailable"
+    if mean < frozen_mean / 2 and low > 0:
+        return "mostly labels or data availability"
+    if mean >= frozen_mean / 2 and p < 0.05:
+        return "holds up"
+    return "unclear"
+
+
 def _overlap(a: lab_books.BookResult, b: lab_books.BookResult, start: pd.Timestamp) -> Optional[float]:
     """Mean share of ``a``'s names also in ``b``, over fills from ``start``."""
     days = [d for d in a.holdings if d >= start and a.holdings[d] and d in b.holdings]
@@ -111,7 +129,11 @@ def run_check(data: Dict[str, Any], u: Dict[str, Any], edgar_facts: Mapping[str,
     got = first["d_t"]
     same = (str(t0.date()) if t0 is not None else None) == frozen["comparison_start"] and got["n"] == want["n"] \
         and got["mean_annualized"] is not None and abs(got["mean_annualized"] - want["mean_annualized"]) <= tol
-    reproduction = {"matches": bool(same), "rebuilt": got["mean_annualized"], "frozen": want["mean_annualized"],
+    # Quality never ranks an unlabelled name here, so d_t alone cannot see that such a
+    # name's inputs are missing; the input counts, over every member, can.
+    inputs_same = lb._jsonable(base["coverage"]) == frozen["coverage_by_rebalance"]
+    same = bool(same and inputs_same)
+    reproduction = {"matches": same, "input_counts_match": inputs_same, "rebuilt": got["mean_annualized"], "frozen": want["mean_annualized"],
                     "n_rebuilt": got["n"], "n_frozen": want["n"], "tolerance": tol}
     if not same:
         return {"status": "not_reproduced", "reproduction": reproduction}
@@ -135,6 +157,9 @@ def run_check(data: Dict[str, Any], u: Dict[str, Any], edgar_facts: Mapping[str,
         versions[name] = {
             "d_t": {f"{a}_minus_{b}": lb.compare(books[a].returns, books[b].returns, t0, n_draws=n_draws)
                     for a, b in PAIRS},
+            "drop_from_frozen": lb.compare(
+                q0.returns - m0.returns, books["quality"].returns - books["multifactor"].returns, t0,
+                n_draws=n_draws)["d_t"],
             "since_2015": lb.compare(books["quality"].returns, books["multifactor"].returns, sub0, n_draws=n_draws),
             "gross": lb.compare(books["quality"].gross_returns, books["multifactor"].gross_returns, t0,
                                 n_draws=n_draws),
@@ -145,8 +170,12 @@ def run_check(data: Dict[str, Any], u: Dict[str, Any], edgar_facts: Mapping[str,
                                          "multifactor": _overlap(books["multifactor"], m0, t0)},
             "comparison_start_own": str(built["comparison_start"].date()) if built["comparison_start"] else None,
         }
+    main = versions[MAIN_VERSION]
     return {
-        "status": "ok", "comparison_start": str(t0.date()), "reproduction": reproduction, "versions": versions,
+        "status": "ok", "main_version": MAIN_VERSION,
+        "verdict": verdict(want["mean_annualized"], main["d_t"]["quality_minus_multifactor"]["d_t"],
+                           main["drop_from_frozen"]),
+        "comparison_start": str(t0.date()), "reproduction": reproduction, "versions": versions,
         # Does the pool alone, with no quality ranking, beat the whole universe?
         "pool_vs_everyone": {k: lb.compare(b.returns, everyone.returns, t0, n_draws=n_draws)
                              for k, b in pool_books.items()},
@@ -173,12 +202,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.out.resolve().parent == args.frozen.resolve().parent:
         print("--out may not sit beside the frozen reads", file=sys.stderr)
         return 1
+    db_path = Path(args.db or lb.default_db_path())
+    # Checked before the long part, so a bad path neither loses the result nor replaces an input.
+    if args.out.exists() or not args.out.resolve().parent.is_dir():
+        print("--out must be a new file in an existing folder", file=sys.stderr)
+        return 1
     frozen = json.loads(args.frozen.read_text(encoding="utf-8"))
     data = pd.read_pickle(args.bars)["data"]  # nosec B301 - this repo's own cache file
     edgar = pd.read_pickle(args.facts)["facts"]  # nosec B301 - this repo's own cache file
     exclusions, ex_sha = lb.read_exclusions(lb.DEFAULT_EXCLUDE_FILE)
     symbols = sorted((set(lb.read_candidates_file(args.candidates)) - exclusions) | {lb.CALENDAR_SYMBOL})
-    conn = lb.connect_readonly(args.db or lb.default_db_path())
+    conn = lb.connect_readonly(db_path)
     try:
         fundamentals = lb.read_fundamentals(conn, symbols)
     finally:
@@ -190,7 +224,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     result = run_check(data, u, edgar, fundamentals, lb.default_sector_map(), lb.l2_sector_map(), frozen,
                        TieredCostModel())
     result["inputs_sha256"] = {k: _sha(getattr(args, k)) for k in ("bars", "facts", "candidates", "frozen")}
-    args.out.write_text(json.dumps(result, indent=1, default=str), encoding="utf-8")
+    args.out.write_text(json.dumps(lb._jsonable(result), indent=1, allow_nan=False), encoding="utf-8")
     print(json.dumps({"status": result["status"], "reproduction": result["reproduction"], "out": str(args.out)}))
     return 0 if result["status"] == "ok" else 1
 
