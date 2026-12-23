@@ -1396,3 +1396,8 @@ on one bar series, with a re-score tool) once that lands.
   coverage clears the 80% floor only by counting nine impossible market values (79.98% without them), and some US-listed
   foreign shares have a market value several times too large. The operator chose to let the read run as merged. Detail:
   [l2_ml_ranker.md](l2_ml_ranker.md), fifth note of this date.
+- 2026-12-22, disclosure (L8; written before its read; nothing above is edited and no rule changes). L8 ranks only names
+  with a sector label, and the label file was built from a recent S&P 500 list, while its control holds every name. In
+  L11 the same design gave about 1.4%/yr of apparent edge from which names are rankable. L3's quality score needs the
+  same labels while its control can rank unlabelled names; the effect there is not measured. The operator chose to let
+  L8's read run as merged. Detail: [l8_value.md](l8_value.md), last note of this date.
