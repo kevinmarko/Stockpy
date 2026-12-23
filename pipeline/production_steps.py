@@ -820,8 +820,10 @@ def _start_paper_mark_prewarm(ctx: RunContext) -> Optional[threading.Thread]:
 
     Without ``/batch-quote`` in the FMP plan, marking is one ``/quote`` per open
     symbol through the shared throttle: 107 symbols held ``StrategyEvalStep``
-    for 29 s of a 222 s cycle (2026-12-23). Forecasting is CPU work that makes
-    no FMP request, so the same requests run beside it instead.
+    for 29 s of a 222 s cycle (2026-12-23). The steps from macro to forecasting
+    make almost no FMP request, so the same requests run beside them instead.
+    ``RunPipelineStep`` starts it before all of them: the requests must be done
+    when StrategyEvalStep begins, because its news refresh shares the throttle.
 
     Nothing reads this thread's result. ``get_account`` asks for the same quotes
     as before and either finds them inside the cycle's quote reuse window
@@ -831,13 +833,11 @@ def _start_paper_mark_prewarm(ctx: RunContext) -> Optional[threading.Thread]:
 
     Returns the started thread, or None: outside a cycle or with reuse turned
     off (the quotes could not be reused, so each would be asked twice), on a
-    synthetic cycle, in the rule-study observe pass, or with nothing held.
-    Never raises (CONSTRAINT #6)."""
+    synthetic cycle, or with nothing held. Never raises (CONSTRAINT #6)."""
     try:
         from data.market_data import current_quote_reuse_seconds
 
-        if (current_quote_reuse_seconds() <= 0 or is_cycle_synthetic(ctx)
-                or ctx.context_extras.get(_RULE_STUDY_OBSERVE_PASS_KEY)):
+        if current_quote_reuse_seconds() <= 0 or is_cycle_synthetic(ctx):
             return None
         from data import paper_account_store as pas
 
@@ -1439,6 +1439,7 @@ class RunPipelineStep(PipelineStep):
     def run(self, ctx: RunContext) -> None:
         """Execute the synchronous run_pipeline stage over the fetched data."""
         import main_orchestrator
+        _start_paper_mark_prewarm(ctx)
         # MacroStep runs on run_pipeline's own inner RunContext and cannot see
         # this one's context_extras, so the fabricated-key set captured with
         # macro_raw is handed over as an argument. Only to a callee that names
@@ -1968,7 +1969,6 @@ class ForecastingStep(PipelineStep):
         telemetry.info("Routing data through Forecasting Engine...")
         if ctx.progress is not None:
             ctx.progress.start_stage("forecasting", symbols_total=len(ctx.dashboard_df))
-        _start_paper_mark_prewarm(ctx)
 
         engines = ctx.engine_context
         # A ForecastTracker is ALWAYS attached (2026-09 fix) so forecast-
