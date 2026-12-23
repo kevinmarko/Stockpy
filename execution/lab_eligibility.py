@@ -205,7 +205,8 @@ EXTRA_GATES: Dict[str, Callable[[Mapping[str, Any]], Dict[str, Any]]] = {"l2_ml_
 
 # --- L17 (losers kept until they recover; registered 2026-12-23): in L5's price family. Its primary
 # control is L5's own sleeve, not one of its arms and not a shared control (lab_README.md, 2026-12-23,
-# L17 item 4). It starts by the default dates-move rule and gates neither shared control.
+# L17 item 4). It starts by the default dates-move rule and gates neither shared control;
+# like every stock group it has the random control as a sanity floor.
 LIVE_GROUPS += ("l17_low_turnover_reversal",)
 RANDOM_SERVES += ("l17_low_turnover_reversal",)
 #: Groups that start by the default dates-move rule and whose decision records the moved reads.

@@ -335,6 +335,15 @@ def test_l17_does_not_trade_when_any_condition_fails(tmp_path, gate, l5_trades, 
     assert SLEEVE not in le.trading_sleeves(tmp_path)
 
 
+def test_an_l5_record_that_trades_without_its_losers_sleeve_is_not_a_control(tmp_path):
+    _l5(tmp_path)
+    path = le.group_path(tmp_path, L5)
+    path.write_text(json.dumps({**json.loads(path.read_text()), "sleeves": {}}))
+    freeze(tmp_path, GROUP, {"patient_losers": lab_gate(), "losers": lab_gate()}, frozen_on=READ_ON)
+    _decide(tmp_path)
+    assert _rec(tmp_path)["trades"] is False
+
+
 def test_an_undecided_l5_leaves_l17_undecided(tmp_path):
     freeze(tmp_path, GROUP, {"patient_losers": lab_gate(), "losers": lab_gate()}, frozen_on=READ_ON)
     events = _decide(tmp_path)
@@ -378,18 +387,44 @@ def test_l17_waits_for_the_night_before_its_start(tmp_path):
 # Sleeve parity
 # ---------------------------------------------------------------------------
 
-def test_the_sleeve_target_is_the_backtests_book():
+def test_the_sleeve_target_is_the_backtests_book_every_week(monkeypatch):
+    """Whole schedules, not one fill: the book depends on its past, so a builder that started late
+    or on other bars would differ in the early weeks and agree later."""
     from tests.test_lab_sleeve_build import FILL, SIGNAL, make_bars, truncate
 
     assert sb.ARMS[SLEEVE] == sb.ArmSpec("price", "patient_losers", "weekly") and lab_sleeves.CADENCE[SLEEVE] == "weekly"
     assert sb.FAMILIES["price"][1] == ls.BARS_FAMILY["l17"]
+    # The registered 50-name floor would hold all 40 fake names in both arms, so the arms could not differ.
+    monkeypatch.setattr(pr.l17_schedules, "__defaults__", (SMALL, 1))
     data = make_bars()
     full = bt.price_universe(data, {"SPY"}, None)
-    back = pr.build_l17_books(data["adj_close"].reindex(full["calendar"]), full["universe"], TieredCostModel())
-    fam = sb.family_schedules("price", truncate(data, SIGNAL), {"SPY"}, None, TieredCostModel(), extra_sessions=[FILL])
+    back = pr.build_l17_books(data["adj_close"].reindex(full["calendar"]), full["universe"], TieredCostModel(),
+                              params=SMALL)["schedules"]
+    assert back["patient_losers"][FILL] != back["losers"][FILL]
+    live = sb.family_schedules("price", truncate(data, SIGNAL), {"SPY"}, None, TieredCostModel(),
+                               extra_sessions=[FILL])["schedules"]
     for arm in pr.ARMS:
-        assert fam["schedules"][arm][FILL] == back["schedules"][arm][FILL], arm
-    assert fam["schedules"]["patient_losers"][FILL]
+        want = {f: w for f, w in back[arm].items() if f <= FILL}
+        assert len(want) > 100 and live[arm] == want, arm
+
+
+def test_as_traded_prices_reach_the_cost_model(w3, small17, few_draws):  # noqa: F811
+    """A $2 stock and a $200 stock with the same return cost differently to trade."""
+    closes, universe = _panel()
+    costs = {name: pr.build_l17_books(closes, universe, TieredCostModel(), params=SMALL, trade_prices=prices)
+             ["books"]["patient_losers"].costs.sum() for name, prices in (("adj", None), ("raw", closes / 50))}
+    assert costs["raw"] != pytest.approx(costs["adj"], rel=0.01)
+    seen = []
+    real = bt.lab_patient_reversal.build_l17_books
+    with pytest.MonkeyPatch.context() as m:
+        m.setattr(bt.lab_patient_reversal, "build_l17_books", lambda *a, **k: seen.append(k) or real(*a, **k))
+        _json(w3)
+    assert seen and seen[0]["trade_prices"] is not None and not seen[0]["trade_prices"].empty
+
+
+def test_the_random_control_is_a_floor_for_l17_and_l17_gates_neither_shared_control():
+    assert GROUP in le.RANDOM_SERVES
+    assert GROUP not in le.RANDOM_GATE_READS and GROUP not in le.EQUAL_WEIGHT_GATE_READS
 
 
 def test_the_registry_entry_is_the_study_files():
