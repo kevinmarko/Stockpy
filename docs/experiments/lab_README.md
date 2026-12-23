@@ -181,8 +181,8 @@ README.md ledger.
 | L11 | Lowest net share issuance per sector (EDGAR share counts) vs the equal-weight universe | backtest only | registered 2026-12-08; wave 2; coverage pass 2026-12-21 (STOP not triggered); books and scheduler entry built 2026-12-21; read frozen 2026-12-22: Holm pass, lottery guard fail, not adopted; no paper arm unless a later amendment after a pass says so | [l11_net_issuance.md](l11_net_issuance.md) |
 | L12 | Residual (market-adjusted) 12-1 momentum vs raw 12-1 momentum | backtest only | registered 2026-12-08; wave 2; operator OK to build 2026-12-21 (books, runner, scheduler entry; choices in its dated note); read frozen 2026-12-22: both guards fail, not adopted; no paper arm unless a later amendment after a pass says so | [l12_residual_momentum.md](l12_residual_momentum.md) |
 | L13 | Top announcement-return events vs all recent reporters, an L7 replication that needs no analyst estimates | backtest only | registered 2026-12-08; wave 2; coverage pass 2026-12-21 (start 2005-01-01); books and scheduler entry built 2026-12-21; read frozen 2026-12-22: Holm pass, lottery guard fail, not adopted; no paper arm unless a later amendment after a pass says so | [l13_announcement_return.md](l13_announcement_return.md) |
-| L14 | Last week's biggest losers chosen by sector-adjusted return vs by raw return | backtest only | registered 2026-12-21; wave 3; runner and scheduler entry built 2026-12-21, no real data read yet (the nightly scheduler freezes the coverage pass, then the read unless it stops); no paper arm unless a later amendment after a pass says so | [l14_residual_reversal.md](l14_residual_reversal.md) |
-| L15 | Leaving a stock out 35 to 50 trading days after its last report vs always holding it | backtest only | registered 2026-12-21; wave 3; runner and scheduler entry built 2026-12-21, no real data read yet (the nightly scheduler freezes the coverage pass, then the read unless it stops); no paper arm unless a later amendment after a pass says so | [l15_earnings_cycle.md](l15_earnings_cycle.md) |
+| L14 | Last week's biggest losers chosen by sector-adjusted return vs by raw return | backtest only | registered 2026-12-21; wave 3; runner and scheduler entry built 2026-12-21, read frozen 2026-12-23: no measurable difference, both guards fail (Holm provisional until L16), not adopted; no paper arm unless a later amendment after a pass says so | [l14_residual_reversal.md](l14_residual_reversal.md) |
+| L15 | Leaving a stock out 35 to 50 trading days after its last report vs always holding it | backtest only | registered 2026-12-21; wave 3; runner and scheduler entry built 2026-12-21, read frozen 2026-12-23: worse than its control after costs, both guards fail (Holm provisional until L16), not adopted; no paper arm unless a later amendment after a pass says so | [l15_earnings_cycle.md](l15_earnings_cycle.md) |
 | L16 | Dividend payers expected to go ex-dividend next month vs all payers | backtest only | registered 2026-12-21; wave 3; runner and scheduler entry built 2026-12-21, no real data read yet (the nightly scheduler freezes the coverage pass, then the read unless it stops); no paper arm unless a later amendment after a pass says so | [l16_dividend_month.md](l16_dividend_month.md) |
 
 F3 (does the forecast-alignment signal earn its weight) is not a lab study:
@@ -1413,3 +1413,18 @@ on one bar series, with a re-score tool) once that lands.
 
   The two frozen files carry the guard lines of the moment they were read; the figures above were recomputed after both
   with `scripts/lab_guards.py`. Detail and file hashes: each study file's note of this date.
+- 2026-12-23, later (L14's and L15's reads are frozen; nothing above is edited; no rule, metric, guard or gate
+  changes). Both miss their own p < 0.05 and both wave-3 guards; **neither is adopted**, whatever L16 shows. Holm (m = 3)
+  stays provisional until L16 is read.
+
+  | Group | d_t, net, per year | One-sided p | Holm needs (provisional) | Holm | Alpha vs equal weight | Lottery needs | Lottery |
+  |---|---|---|---|---|---|---|---|
+  | L14 | -0.21% | 0.589 | 0.0167 | fail | 0.31% | 2.98% | fail |
+  | L15 | -1.02% | 0.9999 | 0.025 | fail | -0.66% | 2.98% | fail |
+
+  L16 was not reached in time: its dividend download was refused at 04:11 ET because bulk jobs stop at 04:00 ET. No L16
+  data was read; the next pass retries it. The same late finish left six sleeves without a 2026-12-22 mark, because the
+  daemon had already booked that morning's dividends: `lab/control/equal_weight`, `lab/control/random`,
+  `lab/l1_momentum/managed`, `lab/l1_momentum/raw`, `lab/l6_low_volatility/low_vol` and
+  `lab/l7_earnings_drift/all_reporters`. They place no orders until a pass marks them. Detail and file hashes: each study
+  file's note of this date.
