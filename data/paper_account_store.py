@@ -75,6 +75,16 @@ def _is_option_symbol(sym: str) -> bool:
     return " " in sym and "$" in sym
 
 
+def _marking_symbols(position_symbols: Iterable[str]) -> List[str]:
+    """The stock symbols whose quotes mark these positions, sorted and unique
+    (an option is marked from its underlying)."""
+    out = set()
+    for raw in position_symbols:
+        sym = raw.upper().strip()
+        out.add(sym.split()[0] if _is_option_symbol(sym) else sym)
+    return sorted(out)
+
+
 def _naive_utc_or_none(value: Any) -> Optional[datetime]:
     """A naive-UTC datetime from a DB value (a datetime, or SQLite's text
     form ``YYYY-MM-DD HH:MM:SS[.ffffff]`` from a raw ``text()`` query)."""
@@ -1648,17 +1658,10 @@ class PaperAccountStore:
         if not positions:
             return _MarkedPrices()
 
-        stock_symbols = set()
-        option_positions = []
-        for p in positions:
-            sym = p.symbol.upper().strip()
-            if _is_option_symbol(sym):
-                option_positions.append(p)
-                stock_symbols.add(sym.split()[0])
-            else:
-                stock_symbols.add(sym)
+        option_positions = [p for p in positions if _is_option_symbol(p.symbol.upper().strip())]
+        stock_symbols = _marking_symbols(p.symbol for p in positions)
 
-        spot_prices = _fetch_stock_prices(sorted(stock_symbols)) if stock_symbols else {}
+        spot_prices = _fetch_stock_prices(stock_symbols) if stock_symbols else {}
         prices: Dict[str, float] = _MarkedPrices()
         unpriced: List[str] = []
 
@@ -1781,6 +1784,16 @@ class PaperAccountStore:
             # PaperPosition has no ``id`` column (PK is (symbol, strategy_id));
             # selecting it raised AttributeError on every call.
             return session.query(PaperPosition.symbol).filter(PaperPosition.qty != 0).first() is not None
+
+    def marking_symbols(self) -> List[str]:
+        """The stock symbols ``get_account()`` quotes to mark every open
+        position. Database only: never fetches a price. ``[]`` when nothing is
+        held or the ledger has no positions table yet."""
+        if self._readonly and not inspect(self.engine).has_table("paper_positions"):
+            return []
+        with session_scope(self.Session) as session:
+            rows = session.query(PaperPosition.symbol).filter(PaperPosition.qty != 0).all()
+        return _marking_symbols(sym for (sym,) in rows if sym)
 
     def open_position_symbols(self, strategy_id: str) -> set:
         """Symbols with a non-zero open position tagged ``strategy_id``.
