@@ -234,6 +234,12 @@ ARMS["lab/l2_ml_ranker/blend"] = ArmSpec("l2", "blend", "monthly")
 ARMS["lab/l2_ml_ranker/gbm"] = ArmSpec("l2", "gbm", "monthly")
 # --- end L2
 
+# --- L17 (losers kept until they recover; registered 2026-12-23). In the price family, so on the bars
+# and universe its backtest and its control (L5's losers) use. Its book depends on its own past, so the
+# family's bars must start where the read's do (2005-01-01).
+ARMS["lab/l17_low_turnover_reversal/patient_losers"] = ArmSpec("price", "patient_losers", "weekly")
+# --- end L17
+
 Schedule = Dict[pd.Timestamp, Dict[str, float]]
 
 
@@ -262,7 +268,7 @@ def family_schedules(family: str, data: Dict[str, Any], exclusions: Iterable[str
     """One family's schedules (fill day -> target weights), its calendar, its
     universe and each signal day's ``UniverseResult``, built by the same
     functions ``scripts/lab_backtest.py`` uses for the frozen reads."""
-    from validation import lab_books, lab_price_books, lab_quality
+    from validation import lab_books, lab_patient_reversal, lab_price_books, lab_quality
 
     results: Dict[pd.Timestamp, Any] = {}
     extras: Dict[str, Any] = {}
@@ -282,8 +288,9 @@ def family_schedules(family: str, data: Dict[str, Any], exclusions: Iterable[str
         u = bt.price_universe(data, exclusions, exclusions_sha, extra_sessions=extra_sessions, results_out=results)
         cal = u["calendar"]
         closes = data["adj_close"].reindex(cal)
+        l17 = lab_patient_reversal.l17_schedules(closes, u["universe"])
         schedules = {
-            "losers": lab_price_books.l5_schedules(closes, u["universe"])["losers"],
+            **{arm: l17[arm] for arm in lab_patient_reversal.ARMS},  # L5's losers and L17's patient_losers
             "low_vol": lab_price_books.l6_schedules(closes, u["universe"])["low_vol"],
             "equal_weight": lab_price_books.equal_weight_schedule(cal, u["universe"]),
             "random": lab_price_books.random_schedule(cal, u["universe"]),

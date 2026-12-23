@@ -184,6 +184,13 @@ STORE_FILES["l15"] = (("--events-store", "l7_events_store.json"),)
 EXTRA_CACHES["l16"] = ("--dividends-cache", "l16_dividends")
 # --- end wave 3
 
+# --- L17 (losers kept until they recover vs L5's rule; registered 2026-12-23), appended so the entries
+# above stay untouched. Prices only, on the from2005 snapshot L5 uses. Its own guard family with the
+# 200-draw lottery carried in the read, so no L9 window and no wait for L9. It has a live sleeve.
+GROUP_ORDER += ("l17",)
+BARS_FAMILY["l17"] = "from2005"
+# --- end L17
+
 
 def may_prune_caches(output_dir_arg: Optional[Path], cache_dir_arg: Optional[Path]) -> bool:
     """Whether a CLI run may prune its cache dir, from the raw ``--output-dir`` and ``--cache-dir``: not
@@ -204,7 +211,7 @@ def dated_stems(study: str) -> List[str]:
 
 def carries_own_lottery(study: str) -> bool:
     """Whether ``study`` is in a family whose reads carry their own 200-draw lottery
-    (``lab_guards.OWN_LOTTERY_FAMILIES``: waves 2 and 3). Such a study needs no L9 window
+    (``lab_guards.OWN_LOTTERY_FAMILIES``: waves 2 to 4). Such a study needs no L9 window
     or start, takes ``--release-short`` into its pre-freeze check, and has its own
     family's report beside each guards-log line."""
     return lab_guards.carries_own_lottery(bt.STUDY_FILES.get(study))
@@ -953,8 +960,8 @@ class Scheduler:
         is the log's idempotence key: never reword it."""
         trigger = f"{family} Holm family final"
         names = lab_guards.FAMILIES[family]
-        if self.dry_run or self.has_trigger(trigger):
-            return
+        if len(names) == 1 or self.dry_run or self.has_trigger(trigger):
+            return  # a family of one (L17) is final in its own read's line and note
         unread = [n for n in names if not lab_guards.frozen_path(self.output_dir, n).exists()]
         if any(lab_guards.coverage_stop(self.output_dir, n) is None for n in unread):
             return

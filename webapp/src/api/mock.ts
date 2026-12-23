@@ -12181,6 +12181,14 @@ const SB_LAB_ROWS: LabScoreboardRow[] = [
     readable_on: { date: null, kind: null, latest: null, reason: SB_LAB_AFTER_FREEZE_REASON },
     reads: [],
   }),
+  sbLabStudy("L17", "lower-turnover short-term reversal", [["patient_losers", "treatment"]], "l17_low_turnover_reversal", "lab/l5_short_term_reversal/losers", {
+    status_reason: "L17: paper from 2027-01-04 only if the treatment arm and lab/l5_short_term_reversal/losers both pass the gate",
+    readable_on: { date: "2027-04-01", kind: "fidelity read", latest: "2028-01-03", reason: SB_LAB_READ_REASON },
+    reads: [
+      { kind: "fidelity read", date: "2027-04-01" },
+      { kind: "edge read", date: "2028-01-03" },
+    ],
+  }),
   sbLabStudy("L9", "the random-strategy lottery (luck benchmark)", [], "l9_random_lottery", null, {
     tests: "the random-strategy lottery (luck benchmark) (backtest only).",
     status: "backtest_only",

@@ -76,12 +76,13 @@ def _sched(tmp_path, pushes=None, **kw):
 # lab_guards
 # ---------------------------------------------------------------------------
 
-def test_the_three_families_are_fixed_and_disjoint():
+def test_the_families_are_fixed_and_disjoint():
     assert lg.WAVE3_GROUP_FILES == tuple(WAVE3.values()) and lg.WAVE2_GROUP_FILES == WAVE2
-    assert lg.FAMILIES == {"wave1": lg.GUARD_GROUP_FILES, "wave2": WAVE2, "wave3": tuple(WAVE3.values())}
+    assert lg.FAMILIES == {"wave1": lg.GUARD_GROUP_FILES, "wave2": WAVE2, "wave3": tuple(WAVE3.values()),
+                           "wave4": ("l17_low_turnover_reversal",)}
     names = [n for fam in lg.FAMILIES.values() for n in fam]
-    assert len(names) == len(set(names)) == 8 + 3 + 3
-    assert lg.OWN_LOTTERY_FAMILIES == ("wave2", "wave3")
+    assert len(names) == len(set(names)) == 8 + 3 + 3 + 1
+    assert lg.OWN_LOTTERY_FAMILIES == ("wave2", "wave3", "wave4")
     for name in WAVE3.values():
         assert lg.family_of(name) == "wave3" and lg.carries_own_lottery(name)
         assert (Path(__file__).resolve().parent.parent / "docs" / "experiments" / f"{name}.md").exists()
@@ -286,7 +287,7 @@ def test_a_refusal_event_names_the_right_wave(tmp_path, study, text):
 # ---------------------------------------------------------------------------
 
 def test_the_check_covers_waves_2_and_3_only():
-    assert sorted(s for s in bt.STUDIES if bt.takes_prefreeze_check(s)) == ["l11", "l12", "l13", "l14", "l15", "l16"]
+    assert sorted(s for s in bt.STUDIES if bt.takes_prefreeze_check(s)) == ["l11", "l12", "l13", "l14", "l15", "l16", "l17"]
     assert bt.WAVE2_STUDIES == ("l11", "l12", "l13")
 
 

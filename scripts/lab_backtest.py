@@ -273,6 +273,7 @@ from validation import lab_issuance  # noqa: E402
 from validation import lab_residual_momentum  # noqa: E402
 from validation import lab_announcement  # noqa: E402
 from validation import lab_dividend_month, lab_earnings_cycle, lab_sector_reversal  # noqa: E402  (wave 3)
+from validation import lab_patient_reversal  # noqa: E402  (L17)
 from scripts import lab_guards  # noqa: E402
 
 logger = logging.getLogger("lab_backtest")
@@ -369,6 +370,15 @@ STUDY_FILES["l16"] = "l16_dividend_month"
 DEFAULT_STARTS["l16"] = "2004-01-01"
 COVERAGE_STUDIES += ("l16",)
 # --- end L16
+# --- L17 (losers kept until they recover vs L5's rule; registered and approved for building 2026-12-23,
+# docs/experiments/l17_low_turnover_reversal.md). Prices only, on L5's from2005 bars: its control is L5's
+# own rule, and its book depends on its past, so the live sleeve builder must start from the same bars.
+# Its own guard family (alpha 0.05 / 3) with the registered 200-draw lottery; no STOP rule.
+STUDIES += ("l17",)
+STUDY_FILES["l17"] = "l17_low_turnover_reversal"
+DEFAULT_STARTS["l17"] = "2005-01-01"
+COVERAGE_STUDIES += ("l17",)
+# --- end L17
 
 # --- L4 (ETF trend vs 60/40; operator OK 2026-11-30, docs/experiments/l4_etf_trend.md):
 # registered separately so the other studies' entries above stay untouched. It
@@ -434,7 +444,7 @@ WAVE2_STUDIES: Tuple[str, ...] = tuple(s for s in STUDIES if lab_guards.family_o
 
 
 def takes_prefreeze_check(study: str) -> bool:
-    """Whether ``study`` is in wave 2 or wave 3 (``lab_guards.OWN_LOTTERY_FAMILIES``). Its
+    """Whether ``study`` is in waves 2 to 4 (``lab_guards.OWN_LOTTERY_FAMILIES``). Its
     ``--freeze`` takes the same argument guard as FETCHED_INPUTS (L12 included) and the
     pre-freeze check ``_refuse_freeze_wave2`` (freeze safety, 2026-12-21: a failure mode that
     would otherwise freeze a write-once read is refused instead, and the scheduler retries
@@ -2964,7 +2974,7 @@ def _wave3_read(report: Dict[str, Any], data: Dict[str, Any], u: Dict[str, Any],
                 cost_model: Any, extra: Mapping[str, Tuple[Callable[..., Any], Tuple[Any, ...]]], *,
                 seed: int, n_draws: int, gate: Optional[Callable[..., Dict[str, Any]]],
                 guard_start: Optional[pd.Timestamp]) -> Dict[str, Any]:
-    """The read every wave-3 group shares: raw d_t, the sub-period, the listed exploratory
+    """The read every wave-3 group and L17 share: raw d_t, the sub-period, the listed exploratory
     items, guard B on the registered 200 draws and the gate of both arms.
 
     ``extra`` holds a group's own exploratory items (name -> function and arguments). Every
@@ -3207,6 +3217,54 @@ def run_l14(data: Dict[str, Any], u: Dict[str, Any], sector_of: Dict[str, str], 
     return _wave3_read(report, data, u, built, cost_model, extra, seed=seed, n_draws=n_draws, gate=gate,
                        guard_start=guard_start)
 # --- end L14
+
+
+# --- L17 -------------------------------------------------------------------
+def run_l17(data: Dict[str, Any], u: Dict[str, Any], cost_model: Any, *,
+            seed: int = lab_stats.DEFAULT_SEED, n_draws: int = lab_stats.DEFAULT_N_DRAWS,
+            gate: Optional[Callable[..., Dict[str, Any]]] = None, coverage_only: bool = False,
+            guard_start: Optional[pd.Timestamp] = None, params: Any = None) -> Dict[str, Any]:
+    """L17: ``patient_losers`` (treatment) against ``losers``, L5's own rule (control), weekly,
+    primary raw d_t (``l17_low_turnover_reversal.md``). Not a wave-3 group, but its read has the
+    same parts, so it goes through :func:`_wave3_read`. With ``coverage_only`` the report holds
+    names ranked, names held and name turnover, and no return."""
+    params = params or lab_patient_reversal.L17Params()
+    cal = u["calendar"]
+    closes = data["adj_close"].reindex(cal)
+    patient, losers = lab_patient_reversal.ARMS
+    report: Dict[str, Any] = {
+        "study": STUDY_FILES["l17"],
+        "wave": 4,
+        "labels": {"treatment": patient, "control": losers},
+        "control_sleeve_id": f"{STUDY_FILES['l5']}/{losers}",
+        "primary": "d_t = patient_losers - losers, net daily return",
+        "params": asdict(params),
+        "universe": _universe_block(u),
+    }
+
+    def membership(sch: Mapping[str, Any], log: List[Dict[str, Any]]) -> Dict[str, Any]:
+        return {**{arm: lab_price_books.name_turnover(lab_price_books.from_first_holding(sch[arm]))
+                   for arm in (patient, losers)}, "by_signal": log}
+
+    if coverage_only:
+        sch = lab_patient_reversal.l17_schedules(closes, u["universe"], params)
+        report["membership"] = membership(sch, sch["log"])
+        report["coverage_only"] = True
+        return report
+    built = lab_patient_reversal.build_l17_books(closes, u["universe"], cost_model, sleeve_cash=SLEEVE_CASH,
+                                                 params=params, trade_prices=data["raw_close"].reindex(cal))
+    books, sch, t0 = built["books"], built["schedules"], built["comparison_start"]
+    report["membership"] = membership(sch, built["log"])
+    extra: Dict[str, Tuple[Callable[..., Any], Tuple[Any, ...]]] = {
+        f"beta_alpha_{arm}_on_equal_weight": (lab_price_books.beta_alpha,
+                                              (books[arm].returns, books["equal_weight"].returns, t0))
+        for arm in (patient, losers)}
+    extra.update({f"holding_time_{arm}": (lab_patient_reversal.holding_time, (sch[arm], t0))
+                  for arm in (patient, losers)})
+    extra[f"overlap_{patient}_in_{losers}"] = (lab_residual_momentum.book_overlap, (sch[patient], sch[losers], t0))
+    return _wave3_read(report, data, u, built, cost_model, extra, seed=seed, n_draws=n_draws, gate=gate,
+                       guard_start=guard_start)
+# --- end L17
 
 
 # --- L15 -------------------------------------------------------------------
@@ -5057,6 +5115,11 @@ def main(argv: Optional[Sequence[str]] = None, *, fetch: Optional[BarsFetcher] =
         elif args.study == "l12":
             u = price_universe(data, exclusions, ex_sha)
             report = run_l12(data, u, cost_model, n_draws=args.n_draws,
+                             gate=None if args.coverage_only else gate,
+                             coverage_only=args.coverage_only, guard_start=guard_start)
+        elif args.study == "l17":
+            u = price_universe(data, exclusions, ex_sha)
+            report = run_l17(data, u, cost_model, n_draws=args.n_draws,
                              gate=None if args.coverage_only else gate,
                              coverage_only=args.coverage_only, guard_start=guard_start)
         elif args.study in PRICE_STUDIES:

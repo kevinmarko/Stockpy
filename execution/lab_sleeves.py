@@ -111,6 +111,9 @@ CADENCE.update({"lab/l4_etf_trend/sixty_forty": "monthly", "lab/l4_etf_trend/tre
 # (docs/experiments/l2_ml_ranker.md, "hold the top 20% ... monthly").
 CADENCE.update({"lab/l2_ml_ranker/blend": "monthly", "lab/l2_ml_ranker/gbm": "monthly"})
 # --- end L2
+# --- L17 (losers kept until they recover; registered 2026-12-23): weekly, like L5's losers, its control.
+CADENCE["lab/l17_low_turnover_reversal/patient_losers"] = "weekly"
+# --- end L17
 
 #: A remaining difference this small is done (shares; and notional dollars).
 #: Exits are the exception: a name leaving the book sells all of it, dust included.
