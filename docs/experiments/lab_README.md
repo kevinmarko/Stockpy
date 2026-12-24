@@ -1469,3 +1469,20 @@ on one bar series, with a re-score tool) once that lands.
   (L5's read, 2005-04-05 to 2026-11-27) against 11.7% for RSP, the equal-weight S&P 500 fund, on the same days. The two
   hold different names, so not all of the 2.2 points is bias. Read "2015 to 2026" as a less biased check, not an
   unbiased one. A dated candidate list for tests from 2016 on is scoped, not built.
+- 2026-12-24, later (the fuller dated candidate list is built; no rule, arm, metric, date, guard or gate changes, nothing
+  above is edited, no frozen read is re-run). `docs/experiments/lab_dated_candidates.csv` holds 175 names our list lacks
+  that were in the S&P 500 in some January from 2016 on: 64 still trade, 100 were taken over, 10 failed, 1 was converted.
+  `validation/lab_candidates.py` adds them to a run's bars. **No registered study uses it**: L1 to L16, F1 and F2 keep the
+  `price_bars` list, and that stays the default. A new study may opt in only by saying so in its study file before any
+  data is read, and only for results from 2016 on. Its rules, fixed before any of these prices were downloaded:
+  - a name can be picked only from the first January the index list held it (10 January, the lists' date);
+  - its bars stop at its last bar with real volume. If that is more than 45 days from the day the company left, the
+    vendor is serving another company under the same ticker (FMP's BBBY is Overstock) and the name is rejected, not trimmed;
+  - a taken-over company keeps its last price until the next rebalance; a failed one loses 100% on its next session.
+    That is a little harsh: some failed shares kept a few cents over the counter;
+  - names used, rejected and without prices are counted in the report, so the list's own gaps stay visible.
+
+  Limits: a yearly list misses names that joined and left between two Januaries; the lab ranks by dollar volume, so names
+  never in the S&P 500 are still missing; the `price_bars` names themselves are not dated; the endings and dates in the
+  file were recalled and spot-checked, with the last vendor bar as the check on each. `scripts/lab_candidate_compare.py`
+  measures the effect once, on `lab/control/equal_weight` alone and no treatment arm; the result gets its own dated note.

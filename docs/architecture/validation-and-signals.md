@@ -88,6 +88,10 @@ window). Each group read carries guard B's input, `guard_inputs.e_t_vs_equal_wei
 the later of its comparison start and L9's common start; L9's window for a group comes from L9's own
 frozen read or, for a group frozen after it, `lab_studies/l9_windows/<group>.json`.
 
+`validation/lab_candidates.py` (opt-in, no registered study uses it) adds the S&P 500 members since 2016 that
+`price_bars` lacks, from the reviewed `docs/experiments/lab_dated_candidates.csv`: dated entry, reused tickers
+rejected, -100% for a failure. `scripts/lab_candidate_compare.py` measures its effect once on the equal-weight control.
+
 `scripts/lab_scheduler.py` (timer `com.investyo.lab-scheduler`, RUNBOOK §3.25) runs those reads
 automatically, write-once and in a fixed order: L9's coverage, each group's coverage and read, its L9
 window and the guard log, then L9's read. It adopts nothing. Paper lab adoption is a separate,
