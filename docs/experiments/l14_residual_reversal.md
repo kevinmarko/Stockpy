@@ -175,3 +175,5 @@ control resembles. No L11, L12 or L13 read existed. No L14 return, rank or score
      sector_losers' names are also in raw_losers), so the adjustment had little to act on. From 2015 d_t is -0.06%/yr
      (p 0.533). sector_losers led equal weight by 2.99%/yr (p 0.066), but with a beta of 1.18, which is why its alpha
      is only 0.31%/yr.
+- 2026-12-24 (wave-3 Holm is final now that L16 is read; nothing above is edited): fail, p 0.589 against 0.0167. The
+  decision does not change.

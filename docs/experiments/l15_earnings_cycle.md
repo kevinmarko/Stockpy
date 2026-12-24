@@ -207,3 +207,5 @@ been computed or read. The rule was corrected from the papers, not from any resu
      about 1.2%/yr, more than the 0.4% to 0.8% the registration expected. skip_late traded 44% of its value per weekly
      fill against always_in's 3.5%. The names left out trailed always_in by 0.93%/yr before costs (p 0.249), not
      distinguishable from zero. From 2015 d_t is -1.25%/yr. At 21 of 1,147 weekly signals the floor held every name.
+- 2026-12-24 (wave-3 Holm is final now that L16 is read; nothing above is edited): fail, p 0.9999 against 0.05. The
+  decision does not change.
