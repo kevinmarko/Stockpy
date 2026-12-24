@@ -181,9 +181,9 @@ README.md ledger.
 | L11 | Lowest net share issuance per sector (EDGAR share counts) vs the equal-weight universe | backtest only | registered 2026-12-08; wave 2; coverage pass 2026-12-21 (STOP not triggered); books and scheduler entry built 2026-12-21; read frozen 2026-12-22: Holm pass, lottery guard fail, not adopted; no paper arm unless a later amendment after a pass says so | [l11_net_issuance.md](l11_net_issuance.md) |
 | L12 | Residual (market-adjusted) 12-1 momentum vs raw 12-1 momentum | backtest only | registered 2026-12-08; wave 2; operator OK to build 2026-12-21 (books, runner, scheduler entry; choices in its dated note); read frozen 2026-12-22: both guards fail, not adopted; no paper arm unless a later amendment after a pass says so | [l12_residual_momentum.md](l12_residual_momentum.md) |
 | L13 | Top announcement-return events vs all recent reporters, an L7 replication that needs no analyst estimates | backtest only | registered 2026-12-08; wave 2; coverage pass 2026-12-21 (start 2005-01-01); books and scheduler entry built 2026-12-21; read frozen 2026-12-22: Holm pass, lottery guard fail, not adopted; no paper arm unless a later amendment after a pass says so | [l13_announcement_return.md](l13_announcement_return.md) |
-| L14 | Last week's biggest losers chosen by sector-adjusted return vs by raw return | backtest only | registered 2026-12-21; wave 3; runner and scheduler entry built 2026-12-21, read frozen 2026-12-23: no measurable difference, both guards fail (Holm provisional until L16), not adopted; no paper arm unless a later amendment after a pass says so | [l14_residual_reversal.md](l14_residual_reversal.md) |
-| L15 | Leaving a stock out 35 to 50 trading days after its last report vs always holding it | backtest only | registered 2026-12-21; wave 3; runner and scheduler entry built 2026-12-21, read frozen 2026-12-23: worse than its control after costs, both guards fail (Holm provisional until L16), not adopted; no paper arm unless a later amendment after a pass says so | [l15_earnings_cycle.md](l15_earnings_cycle.md) |
-| L16 | Dividend payers expected to go ex-dividend next month vs all payers | backtest only | registered 2026-12-21; wave 3; runner and scheduler entry built 2026-12-21, no real data read yet (the nightly scheduler freezes the coverage pass, then the read unless it stops); no paper arm unless a later amendment after a pass says so | [l16_dividend_month.md](l16_dividend_month.md) |
+| L14 | Last week's biggest losers chosen by sector-adjusted return vs by raw return | backtest only | registered 2026-12-21; wave 3; runner and scheduler entry built 2026-12-21, read frozen 2026-12-23: no measurable difference, both guards fail, not adopted; no paper arm unless a later amendment after a pass says so | [l14_residual_reversal.md](l14_residual_reversal.md) |
+| L15 | Leaving a stock out 35 to 50 trading days after its last report vs always holding it | backtest only | registered 2026-12-21; wave 3; runner and scheduler entry built 2026-12-21, read frozen 2026-12-23: worse than its control after costs, both guards fail, not adopted; no paper arm unless a later amendment after a pass says so | [l15_earnings_cycle.md](l15_earnings_cycle.md) |
+| L16 | Dividend payers expected to go ex-dividend next month vs all payers | backtest only | registered 2026-12-21; wave 3; runner and scheduler entry built 2026-12-21, read frozen 2026-12-24: worse than its control after costs, both guards fail, not adopted; no paper arm unless a later amendment after a pass says so | [l16_dividend_month.md](l16_dividend_month.md) |
 
 F3 (does the forecast-alignment signal earn its weight) is not a lab study:
 it is answered by the forecast scoring work in PR #1376 (forecast scoring
@@ -1492,3 +1492,34 @@ on one bar series, with a re-score tool) once that lands.
   rejected it and hidden a failure). Denbury's (DNR) end moves from its July 2020 filing to 2020-09-18, when the old shares
   were cancelled. The counts become 65 trading, 100 taken over, 9 failed, 1 converted. `--names-only` on
   `scripts/lab_candidate_compare.py` lists the names used and rejected without computing a return.
+- 2026-12-24, wave 3 complete (L16's read is frozen; nothing above is edited other than the L14 to L16 index rows' status;
+  no rule, metric, guard or gate changes). Holm (m = 3) is final. **None of the three is adopted.**
+
+  | Group | d_t, net, per year | One-sided p | Holm needs | Holm | Alpha vs equal weight | Lottery needs | Lottery |
+  |---|---|---|---|---|---|---|---|
+  | L14 | -0.21% | 0.589 | 0.0167 | fail | 0.31% | 2.98% | fail |
+  | L15 | -1.02% | 0.9999 | 0.05 | fail | -0.66% | 2.98% | fail |
+  | L16 | -0.78% | 0.981 | 0.025 | fail | -1.61% | 2.91% | fail |
+
+  L15 and L16 share a lesson: each was slightly ahead before costs (+0.17% and +0.33% a year, neither distinguishable
+  from zero) and lost about 1.1% to 1.2% a year to trading.
+- 2026-12-24, measurement (how much the `price_bars` candidate list flatters a backtest from 2016 on; one run of
+  `scripts/lab_candidate_compare.py`, equal-weight control only; no rule, guard or gate changes, and no read is re-run or
+  adjusted). Fills 2016-01-04 to 2026-12-22, net of costs. Result file `OUTPUT_DIR/lab_candidates/equal_weight_compare.json`,
+  SHA-256 `6890df790b0c639e50d70fc0241152b17dabf4d84369b796f62bd7010b87a4f4`.
+
+  | `lab/control/equal_weight` | Current list | Fuller list | Difference |
+  |---|---|---|---|
+  | Average return per year | 16.29% | 15.27% | 1.02 points |
+  | Compound return per year | 15.70% | 14.48% | 1.21 points |
+  | Sharpe | 0.883 | 0.819 | 0.063 |
+  | Max drawdown | 38.5% | 38.6% | none |
+
+  The current list was ahead in 10 of 11 years (2021 went the other way, by 2.1 points). The share of January S&P 500
+  members with no usable prices falls from 25.6% to 6.3% in 2016, 16.0% to 0.6% in 2020 and 2.0% to 0.0% in 2026. Of the
+  175 listed names 140 were used, 23 rejected (the bars after the company left belong to someone else, or the vendor's
+  history does not end where it should) and 12 had no bars. **Still a floor, not the full size**: of ten failures the list
+  covers six (DNR, ENDP, FRC, FTR, SIVB, and SBNY through its own prices); BBBY, DO, MNK and WIN have no usable prices, and
+  names never in the index are not counted. How to use it: take about 1 point a year and 0.06 of Sharpe off an absolute
+  figure for a broad book since 2016. It is not a correction for d_t, which cancels what both arms share, nor for a book
+  concentrated in losers or low-quality names, which may be flattered by more.
