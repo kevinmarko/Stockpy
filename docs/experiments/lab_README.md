@@ -1448,3 +1448,24 @@ on one bar series, with a re-score tool) once that lands.
   decided the same night. Reason: on 2026-12-23 long reads pushed the marks past 04:00 ET, the daemon had already booked
   that morning's dividends, and six sleeves got no mark and could place no orders. The same records are written with the
   same content; only the time of night changes.
+- 2026-12-24, disclosure (rule 1's survivorship caveat was too narrow; no rule, arm, metric, date, guard or gate changes,
+  nothing above is edited, no frozen read is re-run, and L16 had not been read). Rule 1 says the candidates are names that
+  still exist "before 2015", and every group reports 2015 to 2026 on its own as the check for it. **That sub-period is not
+  clean either.** From 2015 the candidates are still the symbols `price_bars` holds today, so a name that left before we
+  began following it is missing in every year. Counted against the S&P 500 members Wikipedia listed each January
+  (renames matched by hand; a yardstick, since the lab ranks by dollar volume and not by index membership):
+
+  | January | Members missing | of which still trade today | of which no longer trade |
+  |---|---|---|---|
+  | 2008 | 42% | 9% | 33% |
+  | 2015 | 28% | 9% | 20% |
+  | 2016 | 26% | 8% | 17% |
+  | 2020 | 16% | 7% | 9% |
+  | 2026 | 2% | 1% | 1% |
+
+  So the gap is hindsight in what we follow, not only delisting. What it means for the reads: d_t still cancels the part
+  both arms share, less so for arms that tilt to losers, cheap or low-quality names. The gate's Sharpe and drawdown are
+  absolute and are flattered directly. A rough size: the frozen `lab/control/equal_weight` averages 13.95% a year net
+  (L5's read, 2005-04-05 to 2026-11-27) against 11.7% for RSP, the equal-weight S&P 500 fund, on the same days. The two
+  hold different names, so not all of the 2.2 points is bias. Read "2015 to 2026" as a less biased check, not an
+  unbiased one. A dated candidate list for tests from 2016 on is scoped, not built.
