@@ -24,7 +24,11 @@ sys.path.insert(0, os.path.dirname(__file__))
 # finished in 7m26s capped (18,720 passed). scripts/local_ci.py already sets OMP_THREAD_LIMIT for its
 # xdist steps; setting them here covers `pytest -n auto`, `make ci` and the Claude hooks too.
 # setdefault: an operator who deliberately exports another value keeps it.
-for _thread_cap_var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "OMP_THREAD_LIMIT"):
+# LOKY_MAX_CPU_COUNT is the same rule for joblib: code under test that passes n_jobs=-1
+# (ml/forecast_backfill.py) otherwise starts one process per core inside every worker. Measured
+# 2026-12-23 on that module's tests: 233s -> 138s serial, 88s -> 64s on 3 workers.
+for _thread_cap_var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "OMP_THREAD_LIMIT",
+                        "LOKY_MAX_CPU_COUNT"):
     os.environ.setdefault(_thread_cap_var, "1")
 
 # Keep the test suite out of the operator's live OUTPUT_DIR
