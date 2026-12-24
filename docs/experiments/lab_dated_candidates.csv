@@ -2,6 +2,7 @@
 # Read by validation/lab_candidates.py. Method and limits: docs/experiments/lab_README.md, note of 2026-12-24.
 # first_listed: the first January (2008 on) Wikipedia's S&P 500 list held the name; it is not a candidate before then.
 # ending: trading | taken_over (last price kept) | converted (became another security, last price kept) | failed (-100%).
+# SBNY is 'trading': the failed bank's shares went over the counter under the same ticker, so its real prices book the loss.
 # ended: the last regular trading day, recalled and spot-checked, NOT the price record: the last vendor bar decides, and
 # must fall within 45 days of it, or the vendor's bars belong to another company and the name is rejected.
 symbol,company,first_listed,ending,ended
@@ -49,7 +50,7 @@ DAY,Dayforce,2022,taken_over,2026-02-03
 DFS,Discover Financial,2009,taken_over,2025-05-16
 DISH,Dish Network,2018,taken_over,2023-12-29
 DNB,Dun & Bradstreet,2009,taken_over,2019-02-08
-DNR,Denbury Resources Inc.,2010,failed,2020-07-29
+DNR,Denbury Resources Inc.,2010,failed,2020-09-18
 DO,Diamond Offshore Drilling,2010,failed,2020-04-27
 DRE,Duke Realty,2018,taken_over,2022-09-30
 DXC,DXC Technology,2008,trading,
@@ -138,7 +139,7 @@ QRVO,Qorvo,2016,taken_over,2026-10-02
 RAI,Reynolds American Inc.,2008,taken_over,2017-07-24
 RHT,Red Hat Inc.,2010,taken_over,2019-07-08
 RTN,Raytheon Co.,2008,taken_over,2020-04-02
-SBNY,Signature Bank,2022,failed,2023-03-10
+SBNY,Signature Bank,2022,trading,
 SCG,SCANA Corp,2010,taken_over,2018-12-31
 SE,Spectra Energy Corp.,2008,taken_over,2017-02-24
 SEDG,SolarEdge,2022,trading,

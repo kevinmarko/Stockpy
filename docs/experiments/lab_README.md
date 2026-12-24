@@ -1486,3 +1486,9 @@ on one bar series, with a re-score tool) once that lands.
   never in the S&P 500 are still missing; the `price_bars` names themselves are not dated; the endings and dates in the
   file were recalled and spot-checked, with the last vendor bar as the check on each. `scripts/lab_candidate_compare.py`
   measures the effect once, on `lab/control/equal_weight` alone and no treatment arm; the result gets its own dated note.
+- 2026-12-24, later still (two rows of the dated list, before any of its prices or returns were looked at; nothing above
+  is edited). After the download only each name's last bar date was read. Signature Bank (SBNY) kept trading over the
+  counter under the same ticker, so it is now marked `trading` and its own prices book the loss (the -100% rule would have
+  rejected it and hidden a failure). Denbury's (DNR) end moves from its July 2020 filing to 2020-09-18, when the old shares
+  were cancelled. The counts become 65 trading, 100 taken over, 9 failed, 1 converted. `--names-only` on
+  `scripts/lab_candidate_compare.py` lists the names used and rejected without computing a return.

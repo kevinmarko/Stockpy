@@ -46,7 +46,7 @@ def test_committed_list_parses_and_covers_departures_from_2016_only():
     assert len(sha) == 64 and len(rows) > 150
     assert all(r.ended is None or r.ended >= date(2016, 1, 1) for r in rows)
     failed = {r.symbol for r in rows if r.ending == lc.FAILED}
-    assert {"SIVB", "FRC", "SBNY", "BBBY"} <= failed
+    assert {"SIVB", "FRC", "DNR", "BBBY"} <= failed
     # Another company or already followed under a new name: never listed as its old self.
     assert not {"AA", "ACT", "ALTR", "UA"} & {r.symbol for r in rows}
 
@@ -155,6 +155,18 @@ def test_main_measures_once_and_writes_the_seed_list(tmp_path, monkeypatch, caps
     monkeypatch.setattr(cmp, "read_bars", lambda *a, **k: pytest.fail("re-ran a finished measurement"))
     assert cmp.main(["--output-dir", str(tmp_path)]) == 0
     assert json.loads(done.read_text()) == {"kept": 1}
+
+
+def test_names_only_checks_the_list_without_computing_or_writing_a_return(tmp_path, monkeypatch, capsys):
+    rows = [_row("BUST", "failed", "2016-05-10"), _row("REUSED", "taken_over", "2016-05-10")]
+    data = _data(CAL, ["SPY", "BUST", "REUSED"], {"BUST": "2016-05-10"})
+    monkeypatch.setattr(cmp.lab_candidates, "read_dated_candidates", lambda p: (rows, "0" * 64))
+    monkeypatch.setattr(cmp, "read_bars", lambda symbols, *a: data)
+    monkeypatch.setattr(cmp, "compare", lambda *a, **k: pytest.fail("computed a return"))
+    assert cmp.main(["--names-only", "--output-dir", str(tmp_path)]) == 0
+    rep = json.loads(capsys.readouterr().out)
+    assert set(rep["used"]) == {"BUST"} and set(rep["rejected"]) == {"REUSED"}
+    assert list(tmp_path.iterdir()) == []
 
 
 def test_no_registered_study_reads_the_dated_list():

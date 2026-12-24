@@ -12,6 +12,7 @@ in bulk hours::
 
     python -m scripts.lab_candidate_compare --write-symbols FILE
     python -m data.eod_bar_store seed --symbols-file FILE --start 2014-01-01
+    python -m scripts.lab_candidate_compare --names-only   # which names are usable; no return
     python -m scripts.lab_candidate_compare
 
 The result is written once to ``OUTPUT_DIR/lab_candidates/equal_weight_compare.json``
@@ -116,11 +117,24 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--dated-file", type=Path, default=lab_candidates.DEFAULT_PATH)
     ap.add_argument("--write-symbols", type=Path, default=None, metavar="FILE",
                     help="write the listed names, one per line, for the bar store's seed job; computes nothing")
+    ap.add_argument("--names-only", action="store_true",
+                    help="print which listed names are used, rejected or without bars; computes and writes nothing")
     args = ap.parse_args(argv)
     rows, sha = lab_candidates.read_dated_candidates(args.dated_file)
     if args.write_symbols is not None:
         args.write_symbols.write_text("".join(f"{r.symbol}\n" for r in rows), encoding="utf-8")
         print(f"{len(rows)} names written to {args.write_symbols}")
+        return 0
+    from data.eod_bar_store import EodBarsUnavailable
+
+    if args.names_only:
+        try:
+            data = read_bars(sorted({r.symbol for r in rows} | {bt.CALENDAR_SYMBOL}), DATA_START, args.end)
+        except (bt.BarsUnavailable, EodBarsUnavailable) as exc:
+            print(f"bars unavailable: {exc}", file=sys.stderr)
+            return 1
+        print(json.dumps(lab_candidates.apply_dated_candidates(data, rows, bt.lab_calendar(data))[1], indent=2,
+                         sort_keys=True))
         return 0
     out = (args.output_dir or bt.default_output_dir()) / "lab_candidates" / "equal_weight_compare.json"
     if out.exists():
@@ -137,7 +151,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         current = sorted((set(bt.read_candidates(conn)) - set(exclusions)) | {bt.CALENDAR_SYMBOL})
     finally:
         conn.close()
-    from data.eod_bar_store import EodBarsUnavailable
     from execution.cost_model import TieredCostModel
 
     try:
