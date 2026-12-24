@@ -105,7 +105,7 @@ function GateLine({ gate }: { gate: ForecastGateSettings }) {
       non-overlapping outcomes (forecasts one horizon apart) over{" "}
       {gate.window_days == null ? DASH : `${gate.window_days} days`}
       {gate.max_p_value != null && gate.max_p_value < 1
-        ? `, and only if a statistical test puts the chance of that being luck at ${fmtPct(gate.max_p_value, 0, { fromFraction: true })} or less`
+        ? `, and only if a model with no skill would look that good at most ${fmtPct(gate.max_p_value, 0, { fromFraction: true })} of the time`
         : ""}
       .
     </div>
