@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from contextlib import closing
 from datetime import date
 
 import numpy as np
@@ -45,7 +46,7 @@ def dividends(symbol, job=None):
 @pytest.fixture
 def args(tmp_path):
     db = tmp_path / "candidates.db"
-    with sqlite3.connect(db) as conn:
+    with closing(sqlite3.connect(db)) as conn, conn:
         conn.execute("CREATE TABLE price_bars (symbol TEXT, date TEXT)")
         conn.executemany("INSERT INTO price_bars VALUES (?, '2016-01-04')", [(s,) for s in NAMES])
     return ["--db", str(db), "--output-dir", str(tmp_path / "out")]
@@ -134,7 +135,7 @@ def test_both_studies_use_the_candidate_list_of_the_first_read(args, tmp_path):
         return None
 
     assert _read(args, dividends_fetch=broken) == rp.EXIT_FAILED  # F1 frozen, F2 not
-    with sqlite3.connect(args[1]) as conn:
+    with closing(sqlite3.connect(args[1])) as conn, conn:
         conn.execute("INSERT INTO price_bars VALUES ('EEE', '2016-01-04')")
     assert _read(args) == 0
     f1, f2 = (json.loads(rp.frozen_path(tmp_path / "out", s).read_text()) for s in ("f1", "f2"))
