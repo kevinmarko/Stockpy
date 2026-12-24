@@ -15,10 +15,10 @@ import { ErrorState, Loading, Notice, StaleDataNotice } from "./ui";
 
 /**
  * Paper lab scoreboard (GET /strategy/lab-scoreboard; backend `pilots/lab_scoreboard.py`): every
- * thing the platform is paper-testing, in five sections, each row with what it tests, its
+ * thing the platform is paper-testing, in six sections, each row with what it tests, its
  * control, its status, closed / open counts and when it becomes readable.
  *
- * No peeking (docs/experiments/README.md Rules, lab_README.md, M1): rule-study and lab rows are
+ * No peeking (docs/experiments/README.md Rules, lab_README.md, M1): rule-study, lab, O1 and A1 rows are
  * counts and status only; the backend sends `realized_pnl` null with a reason for them (and for
  * module sleeves until M1's read is frozen), and a verdict only from a frozen read. This
  * component renders what it is given and never derives an outcome. A value the backend could not
@@ -164,9 +164,16 @@ function RowCard({ r }: { r: LabScoreboardRow }) {
           {r.readable_on.latest && <div style={muted}>Latest: {isoDay(r.readable_on.latest)}</div>}
           {r.readable_on.reason && <div style={muted}>{r.readable_on.reason}</div>}
           {r.reads.length > 1 && (
-            <div style={muted}>{r.reads.map((x) => `${x.kind} ${isoDay(x.date)}`).join(" · ")}</div>
+            <div style={muted}>{r.reads.map((x) => `${x.kind.replace(/_/g, " ")} ${isoDay(x.date)}`).join(" · ")}</div>
           )}
         </Fact>
+        {/* `?? []`: a cached response from before this field existed. */}
+        {(r.facts ?? []).map((f) => (
+          <Fact key={f.label} label={f.label} testId={`sb-fact-${r.id}-${f.label.toLowerCase().replace(/[^a-z]+/g, "-")}`}>
+            <span className="num">{f.value ?? "—"}</span>
+            {f.reason && <div style={muted}>{f.reason}</div>}
+          </Fact>
+        ))}
       </dl>
       {r.verdict && (
         <p style={{ margin: "var(--s-2) 0 0", fontSize: "var(--t-footnote)" }} data-testid={`sb-verdict-${r.id}`}>
@@ -189,6 +196,10 @@ function RowCard({ r }: { r: LabScoreboardRow }) {
     </li>
   );
 }
+
+/** Sections whose switches the Paper Broker settings page edits (api/pilots_api.py::
+ *  _PAPER_BROKER_GROUPS). No settings page edits the others, so they get no link. */
+const EDITABLE_SECTIONS = new Set<string>(["lab", "standalone_study"]);
 
 function Section({ s }: { s: LabScoreboardSection }) {
   // Forward tests are grouped by their strategy: a block per group when there is more than one.
@@ -214,9 +225,11 @@ function Section({ s }: { s: LabScoreboardSection }) {
               {w.label}: {w.enabled == null ? "unknown" : w.enabled ? "on" : "off"}
             </span>
           ))}
-          <Link to="/settings/feature-flags" className="muted" style={{ fontSize: "var(--t-footnote)" }}>
-            Change in Feature flags
-          </Link>
+          {EDITABLE_SECTIONS.has(s.kind) && (
+            <Link to="/settings/paper-broker" className="muted" style={{ fontSize: "var(--t-footnote)" }}>
+              Change in Paper Broker settings
+            </Link>
+          )}
         </div>
       )}
       {s.study && (

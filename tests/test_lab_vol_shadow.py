@@ -3,6 +3,7 @@ scheduler's shadow stages. Synthetic bars only, no network."""
 from __future__ import annotations
 
 import sqlite3
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -123,7 +124,7 @@ def world(tmp_path, monkeypatch):
 
         def rows(self, sql="SELECT symbol, origin, horizon, model, forecast, written_at, realized, "
                            "forecast_recheck FROM vol_forecasts ORDER BY 1, 2, 4"):
-            with sqlite3.connect(self.db) as conn:
+            with closing(sqlite3.connect(self.db)) as conn, conn:
                 return conn.execute(sql).fetchall()
 
     return World()
@@ -171,7 +172,7 @@ def test_outcomes_fill_later_and_a_missing_session_stays_null(world):
     vs.scheduler_stage(world.scheduler(night(later) + timedelta(hours=1)))
     assert world.rows() == before
 
-    with sqlite3.connect(world.db) as conn:
+    with closing(sqlite3.connect(world.db)) as conn, conn:
         counts = vs.progress(conn)
     assert counts == {"rows": 24, "origin_days": 2, "symbols": 3, "matured_rows": 8, "pending_rows": 16,
                       "matured_origin_days": 1, "max_windows_per_symbol": 1, "symbols_at_target": 0,
@@ -287,7 +288,7 @@ def test_a_store_behind_the_pinned_end_says_so(world):
 
 
 def test_progress_on_an_empty_database(tmp_path):
-    with sqlite3.connect(tmp_path / "x.db") as conn:
+    with closing(sqlite3.connect(tmp_path / "x.db")) as conn, conn:
         counts = vs.progress(conn)
     assert counts["rows"] == 0 and counts["target_windows"] == 60
 

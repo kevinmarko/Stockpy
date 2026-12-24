@@ -1270,7 +1270,8 @@ def summary_line(report: AgentPaperReport) -> str:
 # ---------------------------------------------------------------------------
 
 def _ledger_activity(store: Any) -> Dict[str, Dict[str, Any]]:
-    """Per arm: filled buys and sells, and costs charged. No price, value or P&L."""
+    """Per arm: filled buys and sells, closed and open positions, and costs charged.
+    No price, value or P&L."""
     from sqlalchemy import func
 
     from data.paper_account_store import PaperClosedTrade, PaperOrder, PaperPosition
@@ -1291,7 +1292,12 @@ def _ledger_activity(store: Any) -> Dict[str, Dict[str, Any]]:
                 - PaperClosedTrade.realized_pnl)).filter(PaperClosedTrade.strategy_id == arm).scalar()
             open_fees = db.query(func.sum(PaperPosition.entry_fees)).filter(
                 PaperPosition.strategy_id == arm, PaperPosition.qty != 0).scalar()
+            n_closed = db.query(func.count(PaperClosedTrade.trade_id)).filter(
+                PaperClosedTrade.strategy_id == arm).scalar()
+            n_open = db.query(func.count(PaperPosition.symbol)).filter(
+                PaperPosition.strategy_id == arm, PaperPosition.qty != 0).scalar()
             out[arm] = {"buys": counts.get("buy", 0), "sells": counts.get("sell", 0),
+                        "closed": int(n_closed), "open": int(n_open),
                         "costs_usd": float(closed or 0.0) + float(open_fees or 0.0)}
     return out
 

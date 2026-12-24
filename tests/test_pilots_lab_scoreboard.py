@@ -3,7 +3,7 @@
 The scoreboard re-composes the Experiments hub, the rule-study cards and the lab registry, so
 the tests build the hub payload with the real ``pilots.experiments.build_experiments`` (fixtures
 shared with ``tests/test_pilots_experiments.py``) and feed it to the pure
-:func:`pilots.lab_scoreboard.build_scoreboard`. They pin: the five sections, per-row
+:func:`pilots.lab_scoreboard.build_scoreboard`. They pin: the six sections, per-row
 fields, each degraded source, and the no-peek rules (counts and status only for rule-study and
 lab rows; a module sleeve's P&L only after M1's read is frozen; a verdict only from a frozen read).
 """
@@ -53,10 +53,10 @@ def _row(board, kind, rid):
 # ---------------------------------------------------------------------------
 # shape
 # ---------------------------------------------------------------------------
-def test_five_sections_in_fixed_order_and_json_safe():
+def test_six_sections_in_fixed_order_and_json_safe():
     b = _board()
     assert [s["kind"] for s in b["sections"]] == ["main_pipeline", "forward_test", "module_sleeve",
-                                                  "rule_study", "lab"]
+                                                  "rule_study", "lab", "standalone_study"]
     json.dumps(b, allow_nan=False)
     assert b["error"] is None and b["no_peek_note"]
     assert all(s["available"] for s in b["sections"])
@@ -403,6 +403,180 @@ def test_summary_counts_exclude_controls():
     assert b["summary"]["tests"] == total
     assert sum(b["summary"]["by_status"].values()) == total
     assert "control" not in b["summary"]["by_status"]
+
+
+# ---------------------------------------------------------------------------
+# O1 (options shadow book) and A1 (agent paper test)
+# ---------------------------------------------------------------------------
+def _o1(**over):
+    st = {"start_date": "2027-01-04", "snapshots": 3, "first_session": "2026-12-23", "last_session": "2026-12-28",
+          "missing_sessions": [], "arms": {a: {"open": 0, "exited": 0, "closed": 0} for a in ("put", "spread")},
+          "unfinished_trades": [], "needs_operator": [], "missed": []}
+    st.update(over)
+    return st
+
+
+def _a1(**over):
+    st = {"start": "2027-01-04", "enabled": True, "started": True, "sessions": [], "missed_decisions": [],
+          "missed_marks": [], "decisions_not_used": [], "marked_sessions": 0, "null_marks": [],
+          "health_check_at": 63, "verdict_at": 252, "activity": None, "last_run": None, "calendar_unknown": 0}
+    st.update(over)
+    return st
+
+
+def _studies(now, o1=None, a1=None, *, errors=None, enabled=True):
+    b = sb.build_scoreboard({"options_shadow": o1, "agent_paper": a1}, errors or {}, now,
+                            switch_reader=lambda name: enabled)
+    json.dumps(b, allow_nan=False)
+    return _row(b, "standalone_study", "O1"), _row(b, "standalone_study", "A1"), b
+
+
+def _facts(row):
+    return {f["label"]: (f["value"], f["reason"]) for f in row["facts"]}
+
+
+def _utc(*a):
+    return datetime(*a, 18, 0, tzinfo=timezone.utc)
+
+
+def test_o1_and_a1_before_their_start():
+    o1, a1, b = _studies(_utc(2026, 12, 28), _o1(), _a1(started=False))
+    assert o1["status"] == a1["status"] == "not_started"
+    assert "2027-01-04" in o1["status_reason"] and "already being recorded" in o1["status_reason"]
+    assert _facts(o1)["Days recorded"] == (3, "2026-12-23 to 2026-12-28")
+    assert (o1["n_closed"], o1["n_open"]) == (0, 0)
+    assert o1["readable_on"]["date"] is None and o1["readable_on"]["latest"] == "2029-01-31"
+    # 63 and 252 usable days from 2027-01-04; the read is the next trading day.
+    assert a1["readable_on"]["date"] == "2028-01-04" and "projected" in a1["readable_on"]["reason"]
+    assert a1["reads"] == [{"kind": "health check", "date": "2027-04-06"}, {"kind": "verdict", "date": "2028-01-04"}]
+    assert a1["n_closed"] is None and a1["counts_reason"] == "no trades before the start"
+    assert b["sources"]["options_shadow"] == b["sources"]["agent_paper"] == {"ok": True, "reason": None}
+
+
+def test_o1_counts_misses_and_a_trade_that_needs_a_decision():
+    o1, _a, _b = _studies(_utc(2027, 3, 1), _o1(
+        arms={"put": {"open": 1, "exited": 1, "closed": 2}, "spread": {"open": 0, "exited": 1, "closed": 3}},
+        missing_sessions=[f"2027-02-{d:02d}" for d in (1, 2, 3, 4, 5, 8)],
+        missed=[{"session": "2027-02-01", "arm": "put", "phase": "entry", "reason": "no_snapshot"},
+                {"session": "2027-02-01", "arm": "spread", "phase": "entry", "reason": "no_snapshot"}],
+        needs_operator=[{"arm": "put"}]), _a1())
+    assert o1["status"] == "collecting" and "1 trade expired" in o1["status_reason"]
+    assert "needs an operator decision" in o1["status_reason"]
+    assert (o1["n_closed"], o1["n_open"], o1["sample"]["n"], o1["sample"]["planned_n"]) == (5, 1, 2, 24)
+    f = _facts(o1)
+    assert f["Days missed"] == (6, "latest: 2027-02-02, 2027-02-03, 2027-02-04, 2027-02-05, 2027-02-08")
+    assert f["Decisions missed"] == (2, "2027-02-01") and f["Exited, result pending"] == (2, None)
+
+
+@pytest.mark.parametrize("now,puts,status", [
+    (_utc(2028, 6, 1), 23, "collecting"), (_utc(2028, 6, 1), 24, "ready"),
+    (_utc(2029, 1, 30), 3, "collecting"), (_utc(2029, 1, 31), 3, "ready"),
+])
+def test_o1_is_ready_at_24_closed_puts_or_the_latest_date(now, puts, status):
+    arms = {"put": {"open": 0, "exited": 0, "closed": puts}, "spread": {"open": 0, "exited": 0, "closed": 40}}
+    assert _studies(now, _o1(arms=arms), _a1())[0]["status"] == status
+
+
+def test_a1_counts_usable_days_and_moves_its_read_date():
+    act = {"agent/picks": {"buys": 7, "sells": 2, "closed": 2, "open": 5, "costs_usd": 987.65},
+           "agent/twin": {"buys": 11, "sells": 3, "closed": 3, "open": 8, "costs_usd": 876.54}}
+    a1st = _a1(marked_sessions=6, activity=act,
+               null_marks=[{"date": "2027-01-08", "reason": "no usable price: DDD"},
+                           {"date": "2027-01-14", "reason": "no usable price: DDD"}],
+               missed_marks=["2027-01-13"], missed_decisions=["2027-01-13"], decisions_not_used=["2027-01-12"])
+    _o, a1, _b = _studies(_utc(2027, 1, 14), _o1(), a1st)
+    assert a1["status"] == "collecting" and (a1["n_closed"], a1["n_open"]) == (5, 13)
+    assert a1["sample"]["n"] == 6 and a1["control"]["id"] == "agent/twin"
+    # Today's unusable value is still retried, so it is not a lost day yet.
+    assert _facts(a1)["Days without a usable value"] == (2, "2027-01-08, 2027-01-13")
+    assert _facts(a1)["Answers not used"] == (1, "2027-01-12")
+    assert a1["readable_on"]["date"] == "2028-01-06"  # two lost days
+    marked = _a1(marked_sessions=9, sessions=[{"date": "2027-01-14", "marked": True}])
+    unmarked = _a1(marked_sessions=8, sessions=[{"date": "2027-01-14", "marked": False}])
+    # Today counts once, whether or not its value is in yet.
+    assert {_studies(_utc(2027, 1, 14), _o1(), s)[1]["readable_on"]["date"] for s in (marked, unmarked)} == {
+        "2028-01-04"}
+    done = _studies(_utc(2028, 1, 4), _o1(), _a1(marked_sessions=252))[1]
+    assert done["status"] == "ready" and done["readable_on"]["reason"] == "read point reached"
+
+
+def test_o1_and_a1_never_show_a_result():
+    act = {a: {"buys": 1, "sells": 1, "closed": 1, "open": 0, "costs_usd": 987.65, "realized_pnl": 987.65}
+           for a in ("agent/picks", "agent/twin")}
+    trade = {"arm": "put", "status": "exited", "short_strike": 987.65, "d_pct": 987.65, "expiry": "2027-02-19"}
+    o1, a1, b = _studies(_utc(2028, 6, 1), _o1(
+        arms={"put": {"open": 0, "exited": 0, "closed": 24}, "spread": {"open": 0, "exited": 1, "closed": 9}},
+        unfinished_trades=[trade], needs_operator=[trade], d_pct=987.65),
+                         _a1(marked_sessions=300, activity=act, nav=987.65))
+    assert "987" not in json.dumps(b["sections"][-1])
+    for r in (o1, a1):
+        assert r["status"] == "ready" and r["realized_pnl"] is None and r["verdict"] is None
+        assert "withheld" in r["realized_pnl_reason"]
+        assert all(a["verdict"] is None for a in r["arms"])
+
+
+def test_o1_and_a1_degrade_alone_with_unknown_counts():
+    o1, a1, b = _studies(_utc(2027, 2, 1), None, _a1(activity=None, activity_error="unreadable (OperationalError)"),
+                         errors={"options_shadow": "OperationalError: no such table"})
+    assert o1["status"] == "unavailable" and "no such table" in o1["status_reason"]
+    assert (o1["n_closed"], o1["n_open"], o1["facts"], o1["sample"]) == (None, None, [], None)
+    assert b["sources"]["options_shadow"]["ok"] is False and b["sources"]["agent_paper"]["ok"] is True
+    assert a1["status"] == "collecting" and a1["n_closed"] is None and "unreadable" in a1["counts_reason"]
+    # A malformed payload costs only its own row.
+    o1, a1, _b = _studies(_utc(2027, 2, 1), {"arms": None}, _a1())
+    assert o1["status"] == "unavailable" and a1["status"] == "collecting"
+
+
+def test_a1_unknown_calendar_gives_null_counts_and_no_date(monkeypatch):
+    from shared import market_hours
+
+    monkeypatch.setattr(market_hours, "is_nyse_trading_day", lambda d: None)
+    a1 = _studies(_utc(2027, 2, 1), _o1(), _a1(calendar_unknown=20))[1]
+    assert all(v is None and why for v, why in _facts(a1).values())
+    assert a1["readable_on"]["date"] is None and "calendar" in a1["readable_on"]["reason"] and a1["reads"] == []
+
+
+def test_o1_and_a1_switched_off_are_paused():
+    o1, a1, _b = _studies(_utc(2027, 2, 1), _o1(), _a1(enabled=False), enabled=False)
+    assert o1["status"] == a1["status"] == "paused" and o1["status_reason"] and a1["status_reason"]
+
+
+def test_o1_a_lost_recording_day_is_a_missed_day_not_a_missed_decision():
+    missed = [{"session": "2026-12-28", "arm": "recorder", "phase": "snapshot", "reason": "no_cycle_in_window"},
+              {"session": "2027-01-05", "arm": "put", "phase": "entry", "reason": "no_snapshot"}]
+    o1, _a, _b = _studies(_utc(2027, 1, 6), _o1(snapshots=1, missing_sessions=["2027-01-05"], missed=missed), _a1())
+    assert _facts(o1)["Days missed"] == (2, "2026-12-28, 2027-01-05")
+    assert _facts(o1)["Decisions missed"] == (1, "2027-01-05")
+
+
+def test_o1_unknown_calendar_gives_an_unknown_missed_count():
+    o1, _a, _b = _studies(_utc(2027, 1, 6), _o1(calendar_unknown=True), _a1())
+    value, why = _facts(o1)["Days missed"]
+    assert value is None and "calendar" in why
+
+
+@pytest.mark.parametrize("make,status", [(None, "not_started"), (b"not a database, just some bytes", "unavailable")])
+def test_o1_without_a_database_has_not_started_but_an_unreadable_one_is_unavailable(tmp_path, monkeypatch, make, status):
+    from data import options_snapshot_store as oss
+
+    path = tmp_path / "o.db"
+    if make:
+        path.write_bytes(make * 100)
+    monkeypatch.setattr(oss, "resolve_options_snapshot_database_url", lambda: (f"sqlite:///{path}", None))
+    o1 = _row(sb.compute_lab_scoreboard(now=_utc(2026, 12, 28)), "standalone_study", "O1")
+    assert o1["status"] == status and path.exists() is bool(make)  # reading never creates it
+
+
+def test_o1_row_reads_the_real_store(tmp_path, monkeypatch):
+    from data import options_snapshot_store as oss
+
+    url = f"sqlite:///{tmp_path / 'o.db'}"
+    monkeypatch.setattr(oss, "resolve_options_snapshot_database_url", lambda: (url, None))
+    oss.OptionsSnapshotStore()  # creates the empty tables
+    out = sb.compute_lab_scoreboard(now=_utc(2026, 12, 28))
+    o1 = _row(out, "standalone_study", "O1")
+    assert out["sources"]["options_shadow"]["ok"] is True and o1["status"] == "not_started"
+    assert _facts(o1)["Days recorded"] == (0, None) and "recorded" not in o1["status_reason"]
 
 
 # ---------------------------------------------------------------------------

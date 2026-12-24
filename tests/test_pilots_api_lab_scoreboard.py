@@ -67,7 +67,7 @@ def test_real_helper_fail_open_200(monkeypatch):
     assert r.status_code == 200
     body = r.json()
     assert [s["kind"] for s in body["sections"]] == ["main_pipeline", "forward_test", "module_sleeve",
-                                                     "rule_study", "lab"]
+                                                     "rule_study", "lab", "standalone_study"]
 
 
 def test_read_token_enforced_when_set(monkeypatch):
@@ -76,3 +76,12 @@ def test_read_token_enforced_when_set(monkeypatch):
     assert client.get("/strategy/lab-scoreboard").status_code == 401
     assert client.get("/strategy/lab-scoreboard", headers={"Authorization": "Bearer wrong"}).status_code == 401
     assert client.get("/strategy/lab-scoreboard", headers={"Authorization": "Bearer read-tok"}).status_code == 200
+
+
+def test_the_linked_settings_page_edits_the_study_switches():
+    """The Scoreboard links the lab and O1/A1 switches to /settings/paper-broker."""
+    from api import pilots_api
+    from pilots.lab_scoreboard import _SWITCHES
+
+    keys = {spec[0] for _name, specs in pilots_api._PAPER_BROKER_GROUPS for spec in specs}
+    assert {name for kind in ("lab", "standalone_study") for name, _label in _SWITCHES[kind]} <= keys

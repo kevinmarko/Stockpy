@@ -6542,11 +6542,17 @@ export interface ExperimentsSnapshot {
 
 // ── Paper lab scoreboard (GET /strategy/lab-scoreboard, pilots/lab_scoreboard.py) ──────────
 // One page for everything the platform is paper-testing, grouped by kind. It re-composes the
-// Experiments hub, the rule-study cards and the lab registry, and keeps their no-peek rules:
-// rule-study and lab rows carry counts and status only (`realized_pnl` null with a reason, a
+// Experiments hub, the rule-study cards, the lab registry and the status of the options (O1) and
+// agent (A1) studies, and keeps their no-peek rules: rule-study, lab, O1 and A1 rows carry counts and status only (`realized_pnl` null with a reason, a
 // verdict only from a frozen read); module-sleeve P&L stays null until M1's read is frozen. A
 // value the backend could not measure is null with a reason and renders "—" (CONSTRAINT #4).
-export type LabScoreboardKind = "main_pipeline" | "forward_test" | "module_sleeve" | "rule_study" | "lab";
+export type LabScoreboardKind =
+  | "main_pipeline"
+  | "forward_test"
+  | "module_sleeve"
+  | "rule_study"
+  | "lab"
+  | "standalone_study";
 export type LabScoreboardStatus =
   | "collecting"
   | "not_started"
@@ -6599,6 +6605,15 @@ export interface LabScoreboardArm {
   verdict_reason?: string | null;
 }
 
+/** One operating count of a study (days recorded, days missed). Never an outcome. */
+export interface LabScoreboardFact {
+  label: string;
+  /** null = unknown, with `reason`. */
+  value: number | null;
+  /** Why it is unknown, or a detail of the count (its dates). */
+  reason: string | null;
+}
+
 export interface LabScoreboardRow {
   id: string;
   kind: LabScoreboardKind;
@@ -6628,6 +6643,8 @@ export interface LabScoreboardRow {
   skip_note: string | null;
   skip_session_date: string | null;
   arms: LabScoreboardArm[];
+  /** Operating counts (the options and agent studies); [] on every other row. */
+  facts: LabScoreboardFact[];
   doc_path: string | null;
 }
 

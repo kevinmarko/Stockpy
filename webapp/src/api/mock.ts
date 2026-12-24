@@ -12046,7 +12046,7 @@ export const MOCK_DIAGNOSTIC_SLEEVE_IC_WITHHELD: DiagnosticCard = fe2Card("sleev
 // route's own fallback. A row's `realized_pnl` is null with a reason everywhere the no-peek rules
 // apply: rule-study and lab rows, and module sleeves while M1 collects.
 const SB_NO_PEEK_NOTE =
-  "Rule-study and lab rows show counts and status only. Outcomes, arm comparisons and P&L stay hidden until each study's pre-registered read is frozen (docs/experiments/README.md Rules, lab_README.md); module-sleeve P&L stays hidden until M1's read is frozen.";
+  "Rule-study, lab, options and agent rows show counts and status only. Outcomes, arm comparisons and P&L stay hidden until each study's pre-registered read is frozen (docs/experiments/README.md Rules, lab_README.md); module-sleeve P&L stays hidden until M1's read is frozen.";
 const SB_STUDY_PNL =
   "withheld: per-arm results exist only in the study's frozen read (Rule Tests); counts and status only before it";
 const SB_LAB_PNL = "withheld until the group's pre-registered read (docs/experiments/lab_README.md, no-peeking rule)";
@@ -12078,6 +12078,7 @@ function sbRow(over: Partial<LabScoreboardRow> & Pick<LabScoreboardRow, "id" | "
     skip_note: null,
     skip_session_date: null,
     arms: [],
+    facts: [],
     doc_path: null,
     ...over,
   };
@@ -12094,6 +12095,10 @@ const SB_SWITCHES: Record<string, LabScoreboardSection["switches"]> = {
   lab: [
     { setting: "PAPER_LAB_LEDGER_ENABLED", label: "Lab ledger", enabled: true },
     { setting: "LAB_SLEEVES_ENABLED", label: "Lab sleeves", enabled: null },
+  ],
+  standalone_study: [
+    { setting: "OPTIONS_SHADOW_ENABLED", label: "Options study", enabled: true },
+    { setting: "AGENT_PAPER_ENABLED", label: "Agent test", enabled: true },
   ],
 };
 
@@ -12232,12 +12237,84 @@ function sbSummary(sections: LabScoreboardSection[]): LabScoreboardSnapshot["sum
   return { tests, by_status: by };
 }
 
+// O1 before its first trade (recording already) and A1 mid-study, with a missed day and an unknown
+// count: the two shapes pilots/lab_scoreboard.py::_options_row / _agent_row send.
+const SB_STANDALONE_PNL = "withheld until the study's pre-registered read; counts and status only before it";
+function sbStudyArm(arm: string, role: "control" | "treatment", closed: number, open: number): LabScoreboardRow["arms"][number] {
+  return sbArm(arm, role, closed, open, { n_unit: "trades", status: null, status_reason: null });
+}
+const SB_STANDALONE_ROWS: LabScoreboardRow[] = [
+  sbRow({
+    id: "O1",
+    kind: "standalone_study",
+    label: "O1: selling SPY options (no cash, no orders)",
+    tests:
+      "Whether selling SPY puts, or put spreads, at real quoted prices earns more per trade than holding SPY shares with the same market exposure over the same days.",
+    control: { id: null, label: "SPY shares with the same exposure", reason: "fixed when each trade opens, and charged interest on its cost" },
+    status: "not_started",
+    status_reason: "no trade opens before 2027-01-04; option prices are already being recorded",
+    n_closed: 0,
+    n_open: 0,
+    n_unit: "trades",
+    sample: { n: 0, planned_n: 24, unit: "put trades", basis: "closed put trades needed for the read" },
+    planned: "24 closed put trades",
+    realized_pnl_reason: SB_STANDALONE_PNL,
+    readable_on: { date: null, kind: "verdict", latest: "2029-01-31", reason: "after 24 closed put trades or on the latest date, whichever comes first" },
+    reads: [{ kind: "verdict", date: "2029-01-31" }],
+    arms: [sbStudyArm("put", "treatment", 0, 0), sbStudyArm("spread", "treatment", 0, 0)],
+    facts: [
+      { label: "Days recorded", value: 3, reason: "2026-12-23 to 2026-12-28" },
+      { label: "Days missed", value: 0, reason: null },
+      { label: "Decisions missed", value: 0, reason: null },
+      { label: "Exited, result pending", value: 0, reason: null },
+    ],
+    doc_path: "docs/experiments/o1_options_shadow.md",
+  }),
+  sbRow({
+    id: "A1",
+    kind: "standalone_study",
+    label: "A1: an AI agent's stock picks (paper only)",
+    tests:
+      "Whether an AI agent that reads the news picks better from the platform's daily candidates than simply taking the highest scores.",
+    control: {
+      id: "agent/twin",
+      label: "the twin: same candidates, picked by score",
+      reason: "same cash, limits and exits; compared only at the pre-registered read",
+    },
+    status: "collecting",
+    n_closed: 5,
+    n_open: 13,
+    n_unit: "trades",
+    sample: { n: 11, planned_n: 252, unit: "usable days", basis: "days on which both arms had a value" },
+    planned: "252 usable days, then a second and last look at 504 if the first is inconclusive; an operations-only health check after 63",
+    realized_pnl_reason: SB_STANDALONE_PNL,
+    readable_on: { date: "2028-01-06", kind: "verdict", latest: null, reason: "projected; every day without a usable value moves it a day later" },
+    reads: [
+      { kind: "health check", date: "2027-04-08" },
+      { kind: "verdict", date: "2028-01-06" },
+    ],
+    arms: [sbStudyArm("agent/picks", "treatment", 2, 5), sbStudyArm("agent/twin", "control", 3, 8)],
+    facts: [
+      { label: "Days without a usable value", value: 2, reason: "2027-01-08, 2027-01-13" },
+      { label: "Days without a valid answer", value: 1, reason: "2027-01-13" },
+      { label: "Answers not used", value: 0, reason: null },
+    ],
+    doc_path: "docs/experiments/a1_agent_picks.md",
+  }),
+];
+
 export const MOCK_LAB_SCOREBOARD: LabScoreboardSnapshot = {
   generated_at: "2026-11-30T15:00:00+00:00",
   no_peek_note: SB_NO_PEEK_NOTE,
   track_record: { closed: 38, target: 50, kelly_pace: MOCK_EXPERIMENTS.track_record.kelly_pace, reason: null },
   summary: { tests: 0, by_status: {} }, // replaced below by sbSummary
-  sources: { experiments: { ok: true, reason: null }, rule_studies: { ok: true, reason: null }, module_targets: { ok: true, reason: null } },
+  sources: {
+    experiments: { ok: true, reason: null },
+    rule_studies: { ok: true, reason: null },
+    module_targets: { ok: true, reason: null },
+    options_shadow: { ok: true, reason: null },
+    agent_paper: { ok: true, reason: null },
+  },
   error: null,
   sections: [
     {
@@ -12468,6 +12545,15 @@ export const MOCK_LAB_SCOREBOARD: LabScoreboardSnapshot = {
       ledger: { started: false, start_date: "2026-12-01", arm_cash: 5000 },
       rows: SB_LAB_ROWS,
     },
+    {
+      kind: "standalone_study",
+      label: "Options and agent studies",
+      blurb: "Two pre-registered paper studies with their own records: selling SPY options, and an AI agent's stock picks.",
+      available: true,
+      reason: null,
+      switches: SB_SWITCHES.standalone_study,
+      rows: SB_STANDALONE_ROWS,
+    },
   ],
 };
 
@@ -12477,12 +12563,19 @@ MOCK_LAB_SCOREBOARD.summary = sbSummary(MOCK_LAB_SCOREBOARD.sections);
  *  cards with unknown (null, never 0) counts, lab rows are unavailable. */
 export const MOCK_LAB_SCOREBOARD_DEGRADED: LabScoreboardSnapshot = (() => {
   const why = "RuntimeError: paper account database unreadable (database is locked)";
+  const optionsWhy = "OperationalError: unable to open database file";
   const rules = MOCK_LAB_SCOREBOARD.sections.find((s) => s.kind === "rule_study")!;
   return {
     ...MOCK_LAB_SCOREBOARD,
     track_record: { closed: null, target: null, kelly_pace: null, reason: why },
     summary: { tests: 0, by_status: {} },
-    sources: { experiments: { ok: false, reason: why }, rule_studies: { ok: true, reason: null }, module_targets: { ok: true, reason: null } },
+    sources: {
+      experiments: { ok: false, reason: why },
+      rule_studies: { ok: true, reason: null },
+      module_targets: { ok: true, reason: null },
+      options_shadow: { ok: false, reason: optionsWhy },
+      agent_paper: { ok: true, reason: null },
+    },
     sections: [
       {
         ...MOCK_LAB_SCOREBOARD.sections[0],
@@ -12539,6 +12632,25 @@ export const MOCK_LAB_SCOREBOARD_DEGRADED: LabScoreboardSnapshot = (() => {
                 arms: r.arms.map((a) => ({ ...a, n_closed: null, n_open: null, status: null })),
               }
         ),
+      },
+      {
+        // One study's own records down: the other keeps its row.
+        ...MOCK_LAB_SCOREBOARD.sections[5],
+        rows: [
+          {
+            ...SB_STANDALONE_ROWS[0],
+            status: "unavailable" as const,
+            status_reason: optionsWhy,
+            n_closed: null,
+            n_open: null,
+            counts_reason: "counts unavailable: the study's records could not be read",
+            sample: null,
+            readable_on: { date: null, kind: null, latest: null, reason: "unknown: the study's records could not be read" },
+            arms: [],
+            facts: [],
+          },
+          SB_STANDALONE_ROWS[1],
+        ],
       },
     ],
   };

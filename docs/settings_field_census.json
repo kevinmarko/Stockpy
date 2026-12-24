@@ -1,6 +1,6 @@
 {
   "meta": {
-    "git_commit": "af0ce23121124b287ba17703fd2fd2526845fbf9",
+    "git_commit": "95028e596dc9f6f057c9b2e955ade5de3b0a6b57",
     "generator": "scripts/measure_settings_census.py"
   },
   "field_types": {
@@ -3080,7 +3080,7 @@
         "route": "/pilots/paper-broker/reset",
         "method": "POST",
         "function": "post_paper_broker_reset",
-        "line": 7156,
+        "line": 7170,
         "writes_env": false,
         "env_write_calls_direct": [],
         "env_write_calls_via_helper": [],
@@ -3097,7 +3097,7 @@
         "route": "/pilots/paper-broker/order",
         "method": "POST",
         "function": "post_paper_broker_equity_order",
-        "line": 7170,
+        "line": 7184,
         "writes_env": false,
         "env_write_calls_direct": [],
         "env_write_calls_via_helper": [],
@@ -3114,7 +3114,7 @@
         "route": "/pilots/execution/{token}/approve",
         "method": "POST",
         "function": "post_live_trade_approve",
-        "line": 7198,
+        "line": 7212,
         "writes_env": false,
         "env_write_calls_direct": [],
         "env_write_calls_via_helper": [],
@@ -3131,7 +3131,7 @@
         "route": "/pilots/execution/{token}/reject",
         "method": "POST",
         "function": "post_live_trade_reject",
-        "line": 7222,
+        "line": 7236,
         "writes_env": false,
         "env_write_calls_direct": [],
         "env_write_calls_via_helper": [],
@@ -3443,7 +3443,7 @@
     }
   ],
   "read_forms": {
-    "files_scanned": 547,
+    "files_scanned": 549,
     "files_unparseable_count": 0,
     "files_unparseable": [],
     "distinct_settings_aliases_found": [
@@ -3475,10 +3475,10 @@
     ],
     "distinct_settings_alias_count": 25,
     "form_a_attribute": {
-      "total_reads": 979,
+      "total_reads": 981,
       "distinct_fields": 298,
       "counts": {
-        "OUTPUT_DIR": 164,
+        "OUTPUT_DIR": 165,
         "LOCAL_DATA_ROOT": 47,
         "SIGNAL_WEIGHTS": 24,
         "DISABLED_SIGNAL_MODULES": 18,
@@ -3623,6 +3623,7 @@
         "MACRO_GATE_WRITES_ENABLED": 2,
         "MARKET_DATA_BARS_TTL_SECONDS": 2,
         "MARKET_DATA_LATENCY_TRACKING_ENABLED": 2,
+        "MAX_CORRELATION": 2,
         "MCP_OAUTH_ENABLED": 2,
         "MCP_OAUTH_PASSWORD": 2,
         "NEWS_HISTORY_CAPTURE_ENABLED": 2,
@@ -3702,7 +3703,6 @@
         "LOG_LEVEL": 1,
         "MARKET_DATA_PROVIDER": 1,
         "MARKET_RISK_PREMIUM": 1,
-        "MAX_CORRELATION": 1,
         "MAX_ORDER_RATE_PER_MIN": 1,
         "MCP_HTTP_BEARER_TOKEN": 1,
         "NTFY_DASHBOARD_URL": 1,
@@ -4236,7 +4236,7 @@
         },
         {
           "file": "pilots/lab_scoreboard.py",
-          "line": 757,
+          "line": 957,
           "expr": "getattr(_s, name, None)"
         },
         {
