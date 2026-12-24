@@ -2639,6 +2639,19 @@ The log's short test summary lists every skipped test with its reason (`SKIPPED 
 reason`, from `-rfEs`), next to the `FAILED` and `ERROR` lines. A test that skips because an
 upstream source was short (for example "Yahoo returned 2 of 9 tickers") shows up there.
 
+**`pip-audit` findings with no fix (2026-12-24).** A flaw with no released fix would keep this run
+red and hide the next one, so `scripts/pip_audit_gate.py` lets a finding through while all of these
+hold: it is in that file's `EXCEPTIONS` for the package (by ID or alias), `pip-audit` reports no fixed
+version, and its `review_by` date has not passed. Allowed findings are printed on every run; anything
+else fails, including unreadable output or a report that audited nothing.
+
+- **Red with "fix released":** upgrade the package and delete the entry.
+- **Red with "exception expired":** check that there is still no fix and the reason still holds, then
+  renew the date or remove the entry.
+- **Adding or renewing an entry needs the operator's approval.** Give the ID, the package, why the
+  flaw is not reachable here, and a `review_by` about 30 days out.
+- **Check it alone:** `make local-ci ARGS="--only pip-audit"`. The quick profile does not run it.
+
 **Memory guard (2026-11-25).** The Mac mini has 16 GB, and on 2026-11-25 the Claude app crashed
 out of RAM while test suites, webapp builds, the daemon and several agent sessions ran at once
 (`docs/known_issues/mac_mini_ram_exhaustion_2026_11.md`). So the nightly run:

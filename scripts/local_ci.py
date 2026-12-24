@@ -24,7 +24,7 @@ missing ``node_modules`` is reported before the ~10-minute suites start)
     bandit            ci.yml / bandit (SAST)                    bandit -r . -x ... -ll -ii (agent worktrees excluded)
     ml-audit          ml_leakage_audit.yml                      stockpy_codebase_auditor.py
     ml-lookahead      ml_leakage_audit.yml                      pytest <3 leakage test files>
-    pip-audit         ci.yml / security (pip-audit)             pip-audit --desc
+    pip-audit         ci.yml / security (pip-audit)             pip_audit_gate.py (dated exceptions)
     offline           ci.yml / test shards 1-4                  pytest -m "not network and not slow"
     coverage          ci.yml / test (offline suite)             coverage report  (fail_under in .coveragerc)
     slow              ci.yml / test (slow suite)                pytest -m "slow and not network"
@@ -281,7 +281,8 @@ def build_steps(*, python: str, coverage: bool, site_packages: str) -> list[Step
              1800, "ml_leakage_audit.yml", ("pr", "quick"), only_if_paths=ML_WATCHED_PATHS,
              env=XDIST_ENV, heavy=True),
         Step("pip-audit", "dependency vulnerability audit of this environment",
-             ("uvx", PIP_AUDIT_PIN, "--desc", "--path", site_packages),
+             (python, "scripts/pip_audit_gate.py", "--pip-audit", PIP_AUDIT_PIN,
+              "--path", site_packages),
              900, "ci.yml / security (pip-audit); needs network", ("pr",)),
         Step("offline", "offline test suite (not network, not slow)",
              tuple(offline), 7200, "ci.yml / test shards 1-4", ("pr",), env=XDIST_ENV,

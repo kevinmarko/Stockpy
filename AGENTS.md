@@ -76,7 +76,9 @@ Applies to whichever agent does the work — Claude Code or Antigravity — with
     (lint, webapp typecheck/test/build, bandit, ML-leakage steps).
   - *The full suite* (`--profile nightly`: offline + slow + network, coverage, pip-audit) runs once
     a night on main via `scripts/com.investyo.nightly-local-ci.plist` (`docs/RUNBOOK.md` §5.1b).
-    A red nightly run is fixed first, before more runtime PRs merge. Run the full `make local-ci`
+    A red nightly run is fixed first, before more runtime PRs merge. A `pip-audit` finding with no released
+    fix passes only through a dated entry in `scripts/pip_audit_gate.py`; adding or renewing one needs the
+    operator's approval (`docs/RUNBOOK.md` §5.1b). Run the full `make local-ci`
     before merging only when a PR touches shared test infrastructure (`conftest.py`,
     `tests/_*.py`) or dependencies (`requirements*.txt`, `webapp/package*.json`). **Real-money /
     live-execution changes** (Robinhood queue sizing or gating, `DANGEROUS_KEYS`) take the quick tier
