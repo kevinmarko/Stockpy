@@ -1523,3 +1523,5 @@ on one bar series, with a re-score tool) once that lands.
   names never in the index are not counted. How to use it: take about 1 point a year and 0.06 of Sharpe off an absolute
   figure for a broad book since 2016. It is not a correction for d_t, which cancels what both arms share, nor for a book
   concentrated in losers or low-quality names, which may be flattered by more.
+- 2026-12-24, correction to the measurement note above: the Sharpe difference is 0.064 (0.8828 less 0.8192), not 0.063.
+  Every other figure stands.
