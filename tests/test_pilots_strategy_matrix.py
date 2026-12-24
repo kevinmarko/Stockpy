@@ -605,6 +605,14 @@ def test_pilots_read_helpers_stay_dependency_light(module_name):
         # uses). datetime is stdlib.
         # `pilots` for pilots.paper_sessions (the extended-hours session tags).
         allowed = allowed | {"data", "execution", "scripts", "datetime", "pilots"}
+    if module_name == "paper_book_risk":
+        # GET /pilots/paper-broker/risk: the least-squares fit and the
+        # correlations need numpy/pandas, imported inside the functions (like
+        # pilots.attribution, whose clustering it reuses). The rest is also
+        # lazy: data.paper_account_store (readonly), data.historical_store,
+        # execution.paper_entry_rules (sector normalizer), scripts.
+        # feature_freeze_status (stored sectors), shared.market_hours.
+        allowed = allowed | {"data", "datetime", "execution", "numpy", "pandas", "pilots", "scripts", "shared"}
     if module_name == "paper_corporate_actions_view":
         # GET /pilots/paper-broker/corporate-actions: lazy, function-local imports
         # only -- pilots.paper_broker._read_store (shared read-only store),

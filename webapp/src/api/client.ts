@@ -1252,6 +1252,7 @@ const liveApi = {
   getPaperBrokerAccount: (ledger?: PaperLedger) =>
     http<PaperBrokerAccount>(`/pilots/paper-broker/account${ledgerQs(ledger, "?")}`),
   getPaperPortfolio: () => http<import("./types").PaperPortfolioResponse>("/pilots/paper-broker/portfolio"),
+  getPaperBookRisk: () => http<import("./types").PaperBookRiskResponse>("/pilots/paper-broker/risk"),
   getPaperPositionDetail: (symbol: string) =>
     http<import("./types").PaperPositionDetailResponse>(
       `/pilots/paper-broker/positions/${encodeURIComponent(symbol)}/detail`

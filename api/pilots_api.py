@@ -7035,6 +7035,20 @@ def get_paper_broker_portfolio() -> Dict[str, Any]:
                                  "main_pipeline": {"trades": 0, "realized_pnl": None, "win_rate": None}},
                     "track_record": {"closed": None, "target": None, "reason": "unavailable"}}
 
+@app.get("/pilots/paper-broker/risk", dependencies=[Depends(require_read_token)])
+def get_paper_broker_risk() -> Dict[str, Any]:
+    """What the main_pipeline paper book is betting on: sector shares, joint
+    sensitivities to stocks, Treasury prices and credit, independent bets,
+    groups that move together, and how many recent entries a working
+    correlation limit would have stopped (pilots/paper_book_risk.py).
+    Descriptive only. A sync ``def`` (threadpool). Never 500s."""
+    from pilots.paper_book_risk import book_risk_fallback, compute_book_risk
+    try:
+        return compute_book_risk()
+    except Exception as exc:  # noqa: BLE001 -- honest empty shape, never a 500
+        logger.warning("GET /pilots/paper-broker/risk failed: %s", exc)
+        return book_risk_fallback(exc)
+
 # ── BE-2: corporate actions + today changes ──
 @app.get("/pilots/paper-broker/corporate-actions", dependencies=[Depends(require_read_token)])
 def get_paper_broker_corporate_actions(limit: int = Query(100, ge=1, le=500)) -> Dict[str, Any]:

@@ -235,8 +235,16 @@ def _die(*_args):
 
 def test_a_pass_that_dies_after_a_coverage_freeze_has_already_marked_its_caches(sched, tmp_path):
     cache = tmp_path / "cache"
+    runs = []
+
+    def die_after_the_reads(_sched):
+        runs.append(1)
+        if len(runs) == 2:                                         # the repeat run, after a read froze
+            raise KeyboardInterrupt
+        return []
+
     with pytest.raises(KeyboardInterrupt):
-        sched["make"](sleeve_stage=_die).run_pass()                # never reaches the end-of-pass pruning
+        sched["make"](sleeve_stage=die_after_the_reads).run_pass()  # never reaches the end-of-pass pruning
     assert {f"{stem}_{END}.pkl.keep" for stem in ("l3_facts", "l7_events", "l8_facts_v2")} <= _marks(cache)
     for d in (END, "2026-12-01", "2026-12-02", "2026-12-03", "2026-12-04"):
         (cache / f"l3_facts_{d}.pkl").write_bytes(b"x")
