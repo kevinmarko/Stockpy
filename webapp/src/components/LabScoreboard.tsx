@@ -114,6 +114,9 @@ const OUTCOME_VIEW: Record<NonNullable<LabBacktest["outcome"]>, { glyph: string;
 /** Shown under every result, so a pass is never read without it. */
 export const SURVIVORSHIP_WARNING =
   "Survivorship bias: the test uses companies that exist today, which makes the past look better than it was.";
+/** For a study whose bias does not cancel between the idea and its control (`gap_flattered`). */
+export const GAP_FLATTERED_WARNING =
+  "Survivorship bias: the funds were picked with hindsight, and that helps the idea more than its control, so the gap itself looks better than it was.";
 
 /** The yearly gap in one sentence, judged on the study's own one-sided bar (`p_bar`), either way.
  *  A small p says such a gap is rare by chance; it is not the chance that the idea works. */
@@ -145,7 +148,7 @@ function BacktestResult({ rowId, b }: { rowId: string; b: LabBacktest }) {
       ) : (
         <>
           <p style={{ margin: "var(--s-1) 0 0" }}>{backtestSentence(b)}</p>
-          <p style={{ ...muted, margin: "var(--s-1) 0 0" }}>{SURVIVORSHIP_WARNING}</p>
+          <p style={{ ...muted, margin: "var(--s-1) 0 0" }}>{b.gap_flattered ? GAP_FLATTERED_WARNING : SURVIVORSHIP_WARNING}</p>
           <details className="sb-arms">
             <summary>
               Checks met: {met} of {b.checks.length}

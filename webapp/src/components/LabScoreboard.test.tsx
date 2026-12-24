@@ -9,7 +9,7 @@
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { MemoryRouter } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { LabScoreboard, SURVIVORSHIP_WARNING, backtestSentence, summaryParts } from "./LabScoreboard";
+import { GAP_FLATTERED_WARNING, LabScoreboard, SURVIVORSHIP_WARNING, backtestSentence, summaryParts } from "./LabScoreboard";
 import { Experiments } from "../screens/Experiments";
 import { api } from "../api/client";
 import {
@@ -134,7 +134,7 @@ describe("healthy scoreboard", () => {
         const pnl = screen.getByTestId(`sb-pnl-${r.id}`);
         expect(pnl).toHaveTextContent("—");
         expect(pnl).not.toHaveTextContent("$");
-        expect(pnl.textContent).toMatch(/withheld|nothing is traded/);
+        expect(pnl.textContent).toMatch(/withheld|nothing is traded|no paper P&L/);
       }
     }
     // Only the decided (frozen) study shows verdicts; every other study's arms show none.
@@ -232,6 +232,7 @@ describe("finished backtests", () => {
     expect(l3).toHaveTextContent("Checks met: 5 of 5");
     // Outside the collapsed list: a pass is never shown without it.
     expect(within(l3).getByText(SURVIVORSHIP_WARNING).closest("details")).toBeNull();
+    expect(within(screen.getByTestId("sb-backtest-L4")).getByText(GAP_FLATTERED_WARNING).closest("details")).toBeNull();
     const l1 = screen.getByTestId("sb-backtest-L1");
     expect(l1).toHaveTextContent("Not passed");
     expect(l1).toHaveTextContent("-4.0% a year against raw: worse");

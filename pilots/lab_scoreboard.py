@@ -74,7 +74,7 @@ NO_PEEK_NOTE = ("Paper results: rule-study, lab, options, agent and forecast row
                 "hidden until M1's read is frozen.")
 STUDY_PNL_REASON = ("withheld: per-arm results exist only in the study's frozen read (Rule Tests); "
                     "counts and status only before it")
-BACKTEST_ONLY_PNL_REASON = "backtest only: no paper sleeve, so no paper P&L (its result is the backtest above)"
+BACKTEST_ONLY_PNL_REASON = "backtest only: no paper sleeve, so no paper P&L"
 LAB_PNL_REASON = ("paper result withheld until the group's pre-registered read "
                   "(docs/experiments/lab_README.md, no-peeking rule)")
 STANDALONE_PNL_REASON = "withheld until the study's pre-registered read; counts and status only before it"
@@ -865,8 +865,10 @@ def _forecast_row(s: Mapping[str, Any], today: date) -> Dict[str, Any]:
     row["realized_pnl_reason"] = "a forecast study: nothing is traded"
     row["counts_reason"] = "a forecast study: no trades"
     row["reads"] = [{"kind": "read", "date": s["read_on"]}]
-    row["readable_on"] = _readable(None if date.fromisoformat(s["read_on"]) < today else s["read_on"], "read",
-                                   None, "its registered read, on or after this date")
+    past = date.fromisoformat(s["read_on"]) < today
+    row["readable_on"] = _readable(None if past else s["read_on"], "read", None,
+                                   f"its registered read date was {s['read_on']}" if past else
+                                   "its registered read, on or after this date")
     if s["frozen"]:
         row["status"], row["status_reason"] = "decided", "its result is saved; see the study file"
     elif date.fromisoformat(s["read_on"]) <= today:

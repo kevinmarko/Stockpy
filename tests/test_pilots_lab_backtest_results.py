@@ -71,7 +71,10 @@ def test_a_pass_needs_every_check(tmp_path):
     assert b["state"] == "frozen" and b["outcome"] == "passed"
     assert _checks(b) == {"gate_treatment": True, "gate_control": True, "beats_control": True, "holm": True, "lottery": True}
     assert (b["diff_annualized"], b["p_better"], b["treatment"], b["control"]) == (0.05, 0.003, "quality", "multifactor")
-    assert b["caveat"] == "today's names"
+    assert b["caveat"] == "today's names" and b["gap_flattered"] is False
+    _save(tmp_path, G, _read(etf_data={"survivorship": "picked in 2026; favours the idea"}))
+    b = _load(tmp_path)   # L4's own, stronger note wins over the generic one
+    assert b["caveat"] == "picked in 2026; favours the idea" and b["gap_flattered"] is True
     # The full-period drop beside SPY's, never the harness's smaller figure alone.
     assert "worst drop -39.0%" in b["checks"][0]["detail"] and "20.0%" not in b["checks"][0]["detail"]
 
@@ -294,6 +297,7 @@ def test_forecast_status_after_the_read_date(tmp_path):
         return next(r for r in secs["standalone_study"]["rows"] if r["id"] == "F1")
 
     assert f1()["status"] == "ready" and f1()["readable_on"]["date"] is None
+    assert "2027-01-15" in f1()["readable_on"]["reason"]
     (tmp_path / "lab_studies").mkdir()
     (tmp_path / "lab_studies" / "f1_volatility_replay.json").write_text("{}")
     assert f1()["status"] == "decided"

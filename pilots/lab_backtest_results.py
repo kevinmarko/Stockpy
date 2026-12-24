@@ -71,7 +71,8 @@ def _blank(state: str, reason: Optional[str]) -> Dict[str, Any]:
             "metric": None, "p_bar": None, "diff_annualized": None, "ci90_low": None, "ci90_high": None,
             "p_better": None, "p_worse": None, "start": None, "end": None, "years": None,
             "sharpe_treatment": None, "sharpe_control": None,
-            "checks": [], "guards_as_of": None, "guards_label": None, "caveat": None}
+            "checks": [], "guards_as_of": None, "guards_label": None, "caveat": None,
+            "gap_flattered": False}
 
 
 def unavailable(reason: str) -> Dict[str, Any]:
@@ -203,6 +204,7 @@ def _block(group: str, read: Mapping[str, Any], latest: Mapping[str, Dict[str, A
     labels = _map(read.get("labels"))
     treatment, control = labels.get("treatment"), labels.get("control")
     p = _fin(stat.get("p_better"))
+    etf_note = _map(read.get("etf_data")).get("survivorship")
     bar = P_BARS.get(group, P_MAX)
     out = _blank("frozen", stat.get("reason"))
     out.update({
@@ -213,7 +215,8 @@ def _block(group: str, read: Mapping[str, Any], latest: Mapping[str, Dict[str, A
         "p_better": p, "p_worse": _fin(stat.get("p_worse")),
         "start": stat.get("start"), "end": stat.get("end"), "years": _fin(pr.get("years")),
         "sharpe_treatment": _fin(pr.get("sharpe_treatment")), "sharpe_control": _fin(pr.get("sharpe_control")),
-        "caveat": _map(read.get("data")).get("survivorship"),
+        # L4 picks from ten named funds, and its own note says hindsight in that pick favours the idea itself.
+        "caveat": etf_note or _map(read.get("data")).get("survivorship"), "gap_flattered": bool(etf_note),
     })
     checks = [
         _gate_check(read, "gate_treatment", treatment, "The idea"),

@@ -12135,6 +12135,7 @@ function sbBacktest(over: Partial<LabBacktest> = {}): LabBacktest {
     guards_as_of: null,
     guards_label: null,
     caveat: null,
+    gap_flattered: false,
     ...over,
   };
 }
@@ -12167,6 +12168,11 @@ const SB_FROZEN: Partial<LabBacktest> = {
 /** Every state: passed, not passed, waiting for its family, no answer, closed, the benchmark, an
  *  unreadable file and (the default) not read yet; L17 has its own stricter bar. */
 const SB_BACKTESTS: Record<string, LabBacktest> = {
+  L4: sbBacktest({
+    ...SB_FROZEN, outcome: "not_passed", treatment: "trend", control: "sixty_forty", diff_annualized: -0.01, ci90_low: -0.04, ci90_high: 0.02,
+    p_better: 0.7, p_worse: 0.3, caveat: "the ten ETFs were chosen in 2026; any hindsight in that choice favours the trend arm", gap_flattered: true,
+    checks: sbChecks([false, "p 0.7000"], [false, "p 0.7000 against 0.0125, 8 studies in the family"], [true, "+6.0% a year over its benchmark, against a bar of +5.0%"]),
+  }),
   L1: sbBacktest({
     ...SB_FROZEN, outcome: "not_passed", treatment: "managed", control: "raw", diff_annualized: -0.04, ci90_low: -0.07, ci90_high: -0.01,
     p_better: 0.985, p_worse: 0.015,
@@ -12228,7 +12234,7 @@ function sbLabStudy(
     n_open: 0,
     n_unit: "trades",
     planned: "the full backtest, and 12 months of paper days",
-    realized_pnl_reason: SB_LAB_PNL,
+    realized_pnl_reason: arms.length ? SB_LAB_PNL : "backtest only: no paper sleeve, so no paper P&L",
     backtest: SB_BACKTESTS[id] ?? sbBacktest(),
     readable_on: { date: SB_LAB_READ_FIDELITY, kind: "fidelity read", latest: SB_LAB_READ_EDGE, reason: SB_LAB_READ_REASON },
     reads: [
@@ -12355,7 +12361,7 @@ const SB_FORECAST_ROWS: LabScoreboardRow[] = [
     control: { id: null, label: "mc (today's bands)", reason: null },
     status: "decided", status_reason: "its result is saved; see the study file", counts_reason: "a forecast study: no trades",
     realized_pnl_reason: "a forecast study: nothing is traded",
-    readable_on: { date: null, kind: "read", latest: null, reason: "its registered read, on or after this date" },
+    readable_on: { date: "2027-01-15", kind: "read", latest: null, reason: "its registered read, on or after this date" },
     reads: [{ kind: "read", date: "2027-01-15" }],
     doc_path: "docs/experiments/f2_bands.md",
   }),
@@ -12455,6 +12461,8 @@ export const MOCK_LAB_SCOREBOARD: LabScoreboardSnapshot = {
     module_targets: { ok: true, reason: null },
     options_shadow: { ok: true, reason: null },
     agent_paper: { ok: true, reason: null },
+    lab_backtests: { ok: true, reason: null },
+    forecast_studies: { ok: true, reason: null },
   },
   error: null,
   sections: [
@@ -12716,6 +12724,8 @@ export const MOCK_LAB_SCOREBOARD_DEGRADED: LabScoreboardSnapshot = (() => {
       module_targets: { ok: true, reason: null },
       options_shadow: { ok: false, reason: optionsWhy },
       agent_paper: { ok: true, reason: null },
+    lab_backtests: { ok: true, reason: null },
+    forecast_studies: { ok: true, reason: null },
     },
     sections: [
       {

@@ -944,18 +944,19 @@ forecast studies). O1 and A1 also list days recorded, days missed and answers no
 what it tests, its control, its status, its closed and open counts, and the date it becomes readable: a rule study's projected read
 point (and its hard stop), a lab study's next planned fidelity or edge read, M1's read day. Each section also shows the setting that
 switches that kind on (read only here; the paper lab, options and agent switches are on Settings, Paper Broker). The scoreboard re-uses the Leaderboard's and Rule Tests' numbers
-and obeys the same no-peek rule: rule-study, lab, options and agent rows show counts and status only (realized P&L is "—" with the reason), a
+and obeys the same no-peek rule: rule-study, lab, options, agent and forecast rows show counts and status only (realized P&L is "—" with the reason), a
 verdict appears only from a frozen read, and module-sleeve P&L stays hidden until M1's read is frozen. A section whose source
 cannot be read says so and shows no rows; unknown counts are "—", never 0.
 
 **Backtest result (paper lab rows).** Once a lab study's backtest is final, its row shows it: *Passed*, *Not passed*,
 *Waiting on a check* or *No answer* (the finished test could not measure it), the yearly gap against its control in one sentence, and under "Checks met" each condition with its numbers.
 Passing needs all of them: both arms clear the quality gate, the idea beats its control (one-sided p below 0.05; 0.0167 for L17), it survives the
-correction for testing many ideas (Holm), and it beats 90% of random strategies. The last two use the newest line of the lab's
+correction for testing many ideas (Holm), and it beats 90% of random strategies (L2 also has its own forecast-skill gate). The last two use the newest line of the lab's
 guard log, because the copy saved with a result can predate the other studies of its family. L9 is the luck benchmark and can
 neither pass nor fail. *Not passed* means the idea is not proven (the study files say "inconclusive"), not that it is disproven.
-A pass is not proof either: the test uses companies that exist today, which flatters the past (survivorship bias), and the paper
-comparison, which has to confirm it, stays hidden until its own read date. A study that will never be read (closed, or stopped by
+A pass is not proof either: the test uses companies that exist today, which flatters the past (survivorship bias; for L4, whose
+funds were picked with hindsight, the gap itself is flattered and the row says so). Where a study also trades on paper, that
+comparison has to confirm it and stays hidden until its own read date. A study that will never be read (closed, or stopped by
 its data check) says why.
 
 **The Testing health strip.** Above the Leaderboard / Scoreboard buttons, four tiles say whether the testing machinery itself is

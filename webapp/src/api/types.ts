@@ -6655,6 +6655,8 @@ export interface LabBacktest {
   guards_as_of: string | null;
   guards_label: string | null;
   caveat: string | null;
+  /** true = the bias in `caveat` favours the idea over its control, so the gap itself is too good (L4). */
+  gap_flattered: boolean;
 }
 
 export interface LabScoreboardRow {
