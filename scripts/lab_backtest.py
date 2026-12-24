@@ -638,6 +638,16 @@ def _write_pickle_atomic(path: Path, obj: Any) -> None:
             os.unlink(tmp)
 
 
+def top_up_store(job_name: str, symbols: Sequence[str], variant: str, start: str, end: str) -> Optional[str]:
+    """One admitted job bringing ``symbols`` through ``end`` in the bar store,
+    with nothing read back; the reason it fell short, or None. Work the store
+    already holds needs no admission."""
+    from data import eod_bar_store as ebs
+
+    manifest = ebs.get_store().run_job(job_name, list(symbols), [variant], start, end, echo=logger.info)
+    return None if manifest.complete else manifest.summary()
+
+
 def store_bars(symbols: List[str], start: str, end: str, cache: Optional[Path], *,
                job_name: str = "lab_backtest", force: bool = False) -> Dict[str, Any]:
     """The lab's bars from the FMP bar store: one admitted job tops the store up

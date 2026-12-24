@@ -489,6 +489,21 @@ def test_weekly_audit_runs_once_a_week_and_refetches_on_mismatch(store, vendor, 
     assert len(vendor.calls) == n  # audited: nothing more this week
 
 
+def test_a_refetch_by_a_job_pinned_to_a_past_end_keeps_the_newer_bars(store, vendor, monkeypatch):
+    full = make_bars("2026-01-02", "2026-12-08", seed=14)
+    vendor.set(DIV, "AAA", full)
+    pin_clock(monkeypatch, et(2026, 12, 8, 20))
+    _ensure(store, ["AAA"], start="2026-01-02", end="2026-12-08")
+    revised = full.copy()
+    revised["Close"] *= 1.0001
+    vendor.set(DIV, "AAA", revised)
+    pin_clock(monkeypatch, et(2026, 12, 16, 20))  # the weekly audit is due
+    _ensure(store, ["AAA"], start="2026-01-02", end="2026-11-02")
+    assert store.coverage(DIV, "AAA").checked_through == "2026-12-08"
+    pd.testing.assert_series_equal(store.read("AAA", DIV, "2026-01-02", "2026-12-08")["Close"], revised["Close"],
+                                   check_freq=False, check_names=False)
+
+
 def test_mismatch_rate_above_twenty_percent_alerts(store, vendor, monkeypatch):
     alerts = []
     monkeypatch.setattr(ebs, "_alert", lambda t, msg: alerts.append(t))

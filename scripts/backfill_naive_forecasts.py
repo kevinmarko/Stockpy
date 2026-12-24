@@ -579,7 +579,7 @@ def project_first_n(
 
 def projection_report(
     ctx: Dict[str, Any], rows: pd.DataFrame, window_days: int, gate_min_obs: int,
-    min_improvement: float, horizons: Sequence[int] = PROJECTION_HORIZONS,
+    min_improvement: float, horizons: Sequence[int] = PROJECTION_HORIZONS, max_p_value: float = 1.0,
 ) -> Dict[str, Any]:
     from forecasting.forecast_tracker import compute_naive_gate
 
@@ -601,7 +601,8 @@ def projection_report(
         rec: Dict[str, Any] = {"active": sym in active_symbols}
         for h in horizons:
             st = after_now[(sym, h)]["stats"]
-            dec = compute_naive_gate(st, candidates=list(st), min_improvement=min_improvement, min_obs=gate_min_obs)
+            dec = compute_naive_gate(st, candidates=list(st), min_improvement=min_improvement,
+                                     min_obs=gate_min_obs, max_p_value=max_p_value)
             if dec["admitted"]:
                 admitted_now[h] += 1
             pa = proj_after.get((sym, h), {})
@@ -842,7 +843,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         summary["reconstruction_check"] = reconstruction_check(ctx)
         summary["skill_weight_impact"] = skill_weight_impact(ctx, rows, window, skill_min_obs)
         if not args.no_projection:
-            summary["projection"] = projection_report(ctx, rows, window, gate_min_obs, margin)
+            summary["projection"] = projection_report(
+                ctx, rows, window, gate_min_obs, margin,
+                max_p_value=float(settings.FORECAST_NAIVE_GATE_MAX_P_VALUE),
+            )
 
     if args.json:
         print(json.dumps(summary, indent=2, default=_json_default))

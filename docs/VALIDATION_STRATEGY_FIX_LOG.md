@@ -4544,3 +4544,16 @@ days.
 The gate only says each book was a sound portfolio. Against its control, L14 shows no difference (-0.21%/yr, p 0.589) and
 L15 is worse (-1.02%/yr, p 0.9999), the loss coming from trading costs. Both fail the lottery guard and, provisionally
 until L16 is read, Holm. Results table: `docs/experiments/lab_README.md`, note of the same date.
+
+## 2026-12-24 — Lab L16 (wave 3): gate PASS on both arms, not adopted
+
+First and only read, frozen by the nightly lab pass on the operator's Mac. No threshold, rule or guard was changed.
+
+| Arm | Sharpe | DSR | MaxDD | Gate |
+|---|---|---|---|---|
+| L16 `predicted` | 0.714 | 1.000 | 34.0% | PASS (relative drawdown) |
+| L16 `all_payers` (control) | 0.759 | 1.000 | 34.6% | PASS (relative drawdown) |
+
+Against its control L16 is worse (-0.78%/yr, p 0.981), the loss coming from trading costs. It fails the lottery guard and
+Holm, which is now final for wave 3: L14, L15 and L16 all fail. Results table: `docs/experiments/lab_README.md`, note of
+the same date.

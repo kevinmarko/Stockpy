@@ -34,10 +34,11 @@ function renderBoard() {
 
 afterEach(() => vi.restoreAllMocks());
 
+const NO_PEEK_KINDS = ["rule_study", "lab", "standalone_study"];
 const row = (id: string) => screen.getByTestId(`sb-row-${id}`);
 
 describe("healthy scoreboard", () => {
-  it("renders the five sections in order with their rows", async () => {
+  it("renders the six sections in order with their rows", async () => {
     stub(MOCK_LAB_SCOREBOARD);
     renderBoard();
     await screen.findByTestId("sb-section-main_pipeline");
@@ -50,6 +51,7 @@ describe("healthy scoreboard", () => {
       "sb-section-module_sleeve",
       "sb-section-rule_study",
       "sb-section-lab",
+      "sb-section-standalone_study",
     ]);
     for (const s of MOCK_LAB_SCOREBOARD.sections) {
       for (const r of s.rows) expect(screen.getByTestId(`sb-row-${r.id}`)).toBeInTheDocument();
@@ -127,7 +129,7 @@ describe("healthy scoreboard", () => {
     stub(MOCK_LAB_SCOREBOARD);
     renderBoard();
     await screen.findByTestId("sb-section-lab");
-    for (const sec of MOCK_LAB_SCOREBOARD.sections.filter((s) => s.kind === "rule_study" || s.kind === "lab")) {
+    for (const sec of MOCK_LAB_SCOREBOARD.sections.filter((s) => NO_PEEK_KINDS.includes(s.kind))) {
       for (const r of sec.rows) {
         const pnl = screen.getByTestId(`sb-pnl-${r.id}`);
         expect(pnl).toHaveTextContent("—");
@@ -155,6 +157,50 @@ describe("healthy scoreboard", () => {
     expect(within(row("L9")).getByTestId("sb-status-backtest_only")).toBeInTheDocument();
     expect(screen.getByTestId("sb-counts-L9")).toHaveTextContent("— closed · — open");
     expect(screen.getByTestId("sb-lab-ledger")).toHaveTextContent(/not started, planned start 2026-12-01/);
+  });
+
+  it("links to the settings page only where that page edits the section's switches", async () => {
+    stub(MOCK_LAB_SCOREBOARD);
+    renderBoard();
+    for (const kind of ["lab", "standalone_study"]) {
+      expect(within(await screen.findByTestId(`sb-switches-${kind}`)).getByRole("link")).toHaveAttribute("href", "/settings/paper-broker");
+    }
+    for (const kind of ["forward_test", "module_sleeve", "rule_study"]) {
+      expect(within(screen.getByTestId(`sb-switches-${kind}`)).queryByRole("link")).not.toBeInTheDocument();
+    }
+  });
+
+  it("options and agent studies: counts, missed days, read dates and no result", async () => {
+    stub(MOCK_LAB_SCOREBOARD);
+    renderBoard();
+    await screen.findByTestId("sb-section-standalone_study");
+    expect(within(row("O1")).getByTestId("sb-status-not_started")).toBeInTheDocument();
+    expect(screen.getByTestId("sb-status-reason-O1")).toHaveTextContent("no trade opens before 2027-01-04");
+    expect(screen.getByTestId("sb-fact-O1-days-recorded")).toHaveTextContent(/3.*2026-12-23 to 2026-12-28/);
+    expect(screen.getByTestId("sb-fact-O1-days-missed")).toHaveTextContent("0");
+    expect(screen.getByTestId("sb-readable-O1")).toHaveTextContent("Latest: 2029-01-31");
+    expect(within(row("A1")).getByTestId("sb-status-collecting")).toBeInTheDocument();
+    expect(screen.getByTestId("sb-counts-A1")).toHaveTextContent("5 closed · 13 open trades");
+    expect(screen.getByTestId("sb-sample-A1")).toHaveTextContent("11 / 252 usable days");
+    expect(screen.getByTestId("sb-readable-A1")).toHaveTextContent("health check 2027-04-08 · verdict 2028-01-06");
+    expect(screen.getByTestId("sb-fact-A1-days-without-a-usable-value")).toHaveTextContent("2027-01-08, 2027-01-13");
+    for (const id of ["O1", "A1"]) {
+      expect(screen.getByTestId(`sb-pnl-${id}`)).toHaveTextContent(/^Realized P&L—withheld until/);
+      expect(screen.queryByTestId(`sb-verdict-${id}`)).not.toBeInTheDocument();
+    }
+  });
+
+  it("an unknown operating count is a dash with its reason, and a row without facts still renders", async () => {
+    const snap: LabScoreboardSnapshot = structuredClone(MOCK_LAB_SCOREBOARD);
+    const rows = snap.sections[5].rows;
+    rows[0].facts = [{ label: "Days missed", value: null, reason: "the market calendar could not be read" }];
+    delete (rows[1] as Partial<(typeof rows)[number]>).facts; // a response cached before the field existed
+    stub(snap);
+    renderBoard();
+    const fact = await screen.findByTestId("sb-fact-O1-days-missed");
+    expect(fact).toHaveTextContent("—the market calendar could not be read");
+    expect(fact).not.toHaveTextContent("0");
+    expect(row("A1")).toBeInTheDocument();
   });
 
   it("each section names the setting that switches it, unknown when unreadable", async () => {
@@ -229,7 +275,7 @@ describe("fixtures", () => {
 
   it("no rule-study or lab fixture row carries a P&L or an unfrozen verdict", () => {
     for (const snap of [MOCK_LAB_SCOREBOARD, MOCK_LAB_SCOREBOARD_DEGRADED]) {
-      for (const s of snap.sections.filter((x) => x.kind === "rule_study" || x.kind === "lab")) {
+      for (const s of snap.sections.filter((x) => NO_PEEK_KINDS.includes(x.kind))) {
         for (const r of s.rows) {
           expect(r.realized_pnl).toBeNull();
           expect(r.realized_pnl_reason).toBeTruthy();

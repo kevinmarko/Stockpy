@@ -12,6 +12,7 @@ from pathlib import Path
 
 import pytest
 
+from execution import lab_eligibility as le
 from scripts import lab_guards
 from scripts import lab_scheduler as ls
 
@@ -928,7 +929,7 @@ def _main_with_stale_caches(sched, tmp_path, monkeypatch, *args):
     from settings import settings
 
     monkeypatch.setattr(settings, "LOCAL_DATA_ROOT", str(tmp_path / "root"))
-    monkeypatch.setattr(ls.Scheduler, "run_sleeve_stage", lambda self: None)
+    monkeypatch.setattr(ls.Scheduler, "run_sleeve_stage", lambda self, **kw: None)
     dirs = {"shared": tmp_path / "root" / "lab_caches" / "scheduler", "own": tmp_path / "c"}
     names = [f"{n}_{d}.pkl" for n in ("l11_facts", "l8_facts_v2") for d in _OLD_DATES]
     for d in dirs.values():
@@ -1007,3 +1008,41 @@ def test_the_cache_of_a_refused_coverages_pinned_end_is_kept(sched, tmp_path):
     s.prune_group_caches()
     assert (cache / "l16_dividends_2026-09-02.pkl").exists()
     assert not (cache / "l16_dividends_2026-09-01.pkl").exists()
+
+
+# -- the sleeve stage goes before the reads (a slow read cost six sleeves a mark on 2026-12-23) -------
+
+def _ordered(sched, order, fail_reads=False):
+    def runner(argv):
+        order.append("read")
+        if fail_reads:
+            raise RuntimeError("slow or broken read")
+        return sched["runner"](argv)
+
+    def stage(s):
+        order.append("sleeves")
+        return [le.Event("stops_not_current", "lab", "no mark"), le.Event("decided", "x", f"run {order.count('sleeves')}")]
+
+    return runner, stage
+
+
+def test_the_sleeve_stage_runs_before_any_read_even_when_the_reads_fail(sched):
+    order = []
+    runner, stage = _ordered(sched, order, fail_reads=True)
+    sched["make"](runner=runner, sleeve_stage=stage).run_pass()
+    assert order[0] == "sleeves" and "read" in order
+    assert order.count("sleeves") == 1                                 # nothing froze: no second run
+
+
+def test_a_pass_that_freezes_a_read_runs_the_stage_again_and_repeats_no_event(sched):
+    order = []
+    runner, stage = _ordered(sched, order)
+    events = sched["make"](runner=runner, sleeve_stage=stage).run_pass()
+    assert order[0] == order[-1] == "sleeves" and order.count("sleeves") == 2
+    mine = [e for e in events if e.study == "sleeves"]
+    assert [e.detail for e in mine] == ["lab: no mark", "x: run 1", "x: run 2"]
+    order.clear()
+    later = sched["make"](runner=runner, sleeve_stage=stage, now_utc=NOW + timedelta(days=30))
+    later.freeze_read = lambda *a: False
+    later.run_pass()
+    assert order.count("sleeves") == 1

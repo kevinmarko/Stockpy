@@ -1519,6 +1519,8 @@ def test_status_shows_operations_but_no_value_or_pnl(world):
     assert s["missed_decisions"] == ["2027-01-05"] == s["missed_marks"]
     assert s["activity"][PICKS]["buys"] == 1 and s["activity"][TWIN]["buys"] == 3
     assert s["activity"][TWIN]["costs_usd"] > 0
+    assert (s["activity"][PICKS]["closed"], s["activity"][PICKS]["open"]) == (0, 1)
+    assert (s["activity"][TWIN]["closed"], s["activity"][TWIN]["open"]) == (0, 3)
     assert s["sessions"][0]["model"] == "claude-opus-x"
     (mark,) = ap.read_marks(world.out)
     blob = json.dumps(s) + text

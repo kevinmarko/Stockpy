@@ -88,6 +88,10 @@ window). Each group read carries guard B's input, `guard_inputs.e_t_vs_equal_wei
 the later of its comparison start and L9's common start; L9's window for a group comes from L9's own
 frozen read or, for a group frozen after it, `lab_studies/l9_windows/<group>.json`.
 
+`validation/lab_candidates.py` (opt-in, no registered study uses it) adds the S&P 500 members since 2016 that
+`price_bars` lacks, from the reviewed `docs/experiments/lab_dated_candidates.csv`: dated entry, reused tickers
+rejected, -100% for a failure. `scripts/lab_candidate_compare.py` measures its effect once on the equal-weight control.
+
 `scripts/lab_scheduler.py` (timer `com.investyo.lab-scheduler`, RUNBOOK §3.25) runs those reads
 automatically, write-once and in a fixed order: L9's coverage, each group's coverage and read, its L9
 window and the guard log, then L9's read. It adopts nothing. Paper lab adoption is a separate,
@@ -209,7 +213,17 @@ including arch's forecast backcast; the band reuses `ForecastingEngine.shrink_dr
 drift shift and the ledger's widening-factor rule), pinned by parity and lookahead tests. The
 runner has `--coverage-only` and `--read` (refused before 2027-01-15, each study frozen once to
 `OUTPUT_DIR/lab_studies/<file>_replay.json`). Method: the 2026-12-23 notes in
-`docs/experiments/f1_volatility.md` and `f2_bands.md`.
+`docs/experiments/f1_volatility.md` and `f2_bands.md`. `gjr_origin_path` refits at every scored
+origin (F1); `gjr_path` refits monthly and filters daily (F2). The runner refuses to freeze a broken
+run on counts alone (`broken_run`) and pins the first read's candidate list for both studies.
+
+**F1/F2 live shadows** (2026-12-23, from 2027-01-01, measurement only):
+`scripts/lab_scheduler.py::Scheduler.run_shadow_stages` runs `forecasting/forecast_band_shadow.py`
+(F2) and `validation/lab_vol_shadow.py::prepare` (F1's bar top-up) first in the pass, then the sleeve
+stage, then the reads (the sleeve stage again if one froze), and F1's fits last, each in its own try/except.
+Rows are written before the next session opens or never, into `LOCAL_DATA_ROOT/lab_forecast_shadow.db`.
+F1 writes every fifth session, after one admitted bar top-up. F2 reads the forecast ledger
+read-only and stamps the day's last `monte_carlo` row. `scripts/lab_report.py` prints counts only.
 
 **L2, the ML ranker (operator OK 2026-11-30; the method is pre-registered in
 `docs/experiments/l2_ml_ranker.md`'s dated note of that day).** `validation/lab_ml_ranker.py` builds

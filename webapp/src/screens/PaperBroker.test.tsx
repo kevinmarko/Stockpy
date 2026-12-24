@@ -46,6 +46,7 @@ vi.mock("../api/client", async (importOriginal) => {
       getPaperBrokerPositions: vi.fn(),
       // Portfolio tab (analytics band + position workbench).
       getPaperPortfolio: vi.fn(),
+      getPaperBookRisk: vi.fn(() => new Promise(() => {})),
       getPaperPositionDetail: vi.fn(),
       getPaperBrokerOrders: vi.fn(),
       getPaperBrokerClosedTrades: vi.fn(),

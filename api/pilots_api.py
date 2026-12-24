@@ -2187,6 +2187,7 @@ def get_thresholds() -> Dict[str, Optional[float]]:
         # Forecasts screen's help text quotes them instead of literals.
         "forecast_gate_min_improvement": float(settings.FORECAST_NAIVE_GATE_MIN_IMPROVEMENT),
         "forecast_gate_min_obs": float(settings.FORECAST_NAIVE_GATE_MIN_OBS),
+        "forecast_gate_max_p": float(settings.FORECAST_NAIVE_GATE_MAX_P_VALUE),
         # Dynamic signal weights: the engine's live settings (so the panel's help
         # text quotes them, never a literal). None until the engine's settings
         # exist on this checkout - honest "unavailable", never a guessed default.
@@ -2554,9 +2555,9 @@ def get_strategy_experiment_detail(sleeve_id: str = "") -> Dict[str, Any]:
 @app.get("/strategy/lab-scoreboard", dependencies=[Depends(require_read_token)])
 def get_strategy_lab_scoreboard() -> Dict[str, Any]:
     """The paper lab scoreboard (``pilots/lab_scoreboard.py::compute_lab_scoreboard``): everything
-    the platform is paper-testing, in five sections (main pipeline, forward tests, module sleeves,
-    rule studies, paper lab), each row with what it tests, its control, status, closed / open counts
-    and when it becomes readable. It re-composes the Experiments hub, the rule-study cards and the
+    the platform is paper-testing, in six sections (main pipeline, forward tests, module sleeves,
+    rule studies, paper lab, options and agent studies), each row with what it tests, its control,
+    status, closed / open counts and when it becomes readable. It re-composes the Experiments hub, the rule-study cards and the
     lab registry (no second computation) and keeps their no-peek rules: rule-study, shadow, rule-arm
     and lab rows carry counts and status only (``realized_pnl`` null with a reason; a verdict only
     from a frozen read), and a module sleeve's P&L stays hidden until M1's read is frozen. Each
@@ -7034,6 +7035,20 @@ def get_paper_broker_portfolio() -> Dict[str, Any]:
                                  "win_rate": None, "by_close_reason": [],
                                  "main_pipeline": {"trades": 0, "realized_pnl": None, "win_rate": None}},
                     "track_record": {"closed": None, "target": None, "reason": "unavailable"}}
+
+@app.get("/pilots/paper-broker/risk", dependencies=[Depends(require_read_token)])
+def get_paper_broker_risk() -> Dict[str, Any]:
+    """What the main_pipeline paper book is betting on: sector shares, joint
+    sensitivities to stocks, Treasury prices and credit, independent bets,
+    groups that move together, and how many recent entries a working
+    correlation limit would have stopped (pilots/paper_book_risk.py).
+    Descriptive only. A sync ``def`` (threadpool). Never 500s."""
+    from pilots.paper_book_risk import book_risk_fallback, compute_book_risk
+    try:
+        return compute_book_risk()
+    except Exception as exc:  # noqa: BLE001 -- honest empty shape, never a 500
+        logger.warning("GET /pilots/paper-broker/risk failed: %s", exc)
+        return book_risk_fallback(exc)
 
 # ── BE-2: corporate actions + today changes ──
 @app.get("/pilots/paper-broker/corporate-actions", dependencies=[Depends(require_read_token)])

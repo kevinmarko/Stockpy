@@ -540,7 +540,8 @@ def test_dividends_are_raw_and_an_empty_answer_is_unavailable(monkeypatch):
 
 
 MODULES = ["data/options_snapshot_store.py", "execution/options_shadow_rules.py",
-           "execution/options_shadow.py", "scripts/options_shadow_status.py"]
+           "execution/options_shadow.py", "execution/options_shadow_status.py",
+           "scripts/options_shadow_status.py"]
 FORBIDDEN = ("legacy", "execution.order_manager", "execution.fmp_paper_broker", "execution.broker",
              "data.paper_account_store", "transactions_store", "data.robinhood")
 

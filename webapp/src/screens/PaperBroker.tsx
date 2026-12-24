@@ -13,6 +13,7 @@ import { EquityOrderTicket } from "../components/EquityOrderTicket";
 import { TradeQualityControlsPanel } from "../components/TradeQualityControlsPanel";
 import type { PaperBrokerClosedTrade, PaperBrokerOrder, PaperOwnerKind, PaperPortfolioResponse, Quote } from "../api/types";
 import { PortfolioAnalytics } from "../components/paper/PortfolioAnalytics";
+import { PaperBookRisk } from "../components/paper/PaperBookRisk";
 import { PositionWorkbench } from "../components/paper/PositionWorkbench";
 import { fmtUsd } from "../format";
 import { closeReasonLabel } from "../lib/closeReasons";
@@ -714,6 +715,7 @@ export function PaperBroker() {
                   onOwnerSelect={setOwnerFilter}
                   onSymbolSelect={(sym) => setSelectedSymbol(sym)}
                 />
+                <PaperBookRisk />
                 {!portfolio.data.error && (
                   <PositionWorkbench
                     portfolio={portfolio.data}

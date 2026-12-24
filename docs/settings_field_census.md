@@ -4,7 +4,7 @@
 > `scripts/measure_settings_census.py` and re-derived on each run. Regenerate with:
 > `python3 scripts/measure_settings_census.py --write`
 
-- Measured at commit: `3e7d2189b5d3fb8dd6d7ec48fd011a192bbf6f2c`
+- Measured at commit: `95028e596dc9f6f057c9b2e955ade5de3b0a6b57`
 - Machine-readable companion: [`settings_field_census.json`](settings_field_census.json)
 - Prose triage of these findings: [`settings_partition_notes.md`](settings_partition_notes.md)
 
@@ -235,7 +235,7 @@ Module-level helpers in this file that write `.env` directly: `_validate_and_wri
 
 ## 7. Read-form census
 
-Scope: **541** production `.py` files (excludes `tests/`, `test_*.py`, `conftest.py`, `.venv/`, `webapp/`, `node_modules/`).
+Scope: **549** production `.py` files (excludes `tests/`, `test_*.py`, `conftest.py`, `.venv/`, `webapp/`, `node_modules/`).
 
 Files that could not be parsed: **0**
 
@@ -248,9 +248,9 @@ _S.settings, _dsr_settings, _gravity_settings, _guard_settings, _mt_settings, _o
 
 | Form | Total reads | Distinct fields reached |
 |---|---|---|
-| (a) `settings.KEY` | 978 | 298 |
+| (a) `settings.KEY` | 981 | 298 |
 | (b) `getattr(settings, "KEY", default)` | 533 | 287 |
-| (c) `getattr(settings, <var>)` (dynamic) | 38 sites | n/a — key not statically known |
+| (c) `getattr(settings, <var>)` (dynamic) | 39 sites | n/a — key not statically known |
 | (d) `os.environ` / `os.getenv("KEY")` | 2 | 2 |
 
 Fields reached by at least one form: **516** of 533.
@@ -271,8 +271,8 @@ referenced by name somewhere and is probably read dynamically.
 | `FMP_BULK_DAILY_BUDGET_MB` | `data/fmp_usage.py:794`, `settings_keysets.py:452` | likely read dynamically |
 | `FMP_BULK_WEEKLY_BUDGET_MB` | `data/fmp_usage.py:795`, `settings_keysets.py:456` | likely read dynamically |
 | `FMP_ECON_INDICATORS` | `api/pilots_api.py:5942` | likely read dynamically |
-| `FMP_INSIDER_MIN_LAG_DAYS` | `api/pilots_api.py:5946`, `pipeline/production_steps.py:3482` | likely read dynamically |
-| `FMP_INSIDER_REFRESH_DAYS` | `api/pilots_api.py:5945`, `pipeline/production_steps.py:3481` | likely read dynamically |
+| `FMP_INSIDER_MIN_LAG_DAYS` | `api/pilots_api.py:5946`, `pipeline/production_steps.py:3525` | likely read dynamically |
+| `FMP_INSIDER_REFRESH_DAYS` | `api/pilots_api.py:5945`, `pipeline/production_steps.py:3524` | likely read dynamically |
 | `FMP_PLAN_30D_LIMIT_MB` | `data/fmp_usage.py:546`, `settings_keysets.py:439` | likely read dynamically |
 | `FMP_PLAN_BOOST_MB` | `data/fmp_usage.py:547`, `settings_keysets.py:444` | likely read dynamically |
 | `FMP_PLAN_BOOST_UNTIL` | `api/pilots_api.py:6073`, `data/fmp_usage.py:548`, `settings_keysets.py:448` | likely read dynamically |
@@ -507,7 +507,7 @@ These are exactly the keys an attribute-only static analysis would miss entirely
 | `YAHOO_RSS_COOLDOWN_BACKOFF_FACTOR` | b | 1 | 0 |
 | `YAHOO_RSS_COOLDOWN_MAX_SECONDS` | b | 1 | 0 |
 
-### Dynamic `getattr` sites (form c) — **38**
+### Dynamic `getattr` sites (form c) — **39**
 
 The key is not a literal, so no static analysis can attribute these to a field name.
 
@@ -525,6 +525,7 @@ The key is not a literal, so no static analysis can attribute these to a field n
 | `data/brokerage_credentials.py:125` | `getattr(_settings, k, None)` |
 | `data/robinhood_portfolio.py:85` | `getattr(_settings, name, None)` |
 | `db_config.py:262` | `getattr(settings, setting, None)` |
+| `db_config.py:287` | `getattr(settings, setting, None)` |
 | `execution/agentic_preflight.py:1201` | `getattr(settings, name)` |
 | `execution/extended_quotes.py:1018` | `getattr(settings, key, default)` |
 | `execution/rule_shadow.py:670` | `getattr(live, name, None)` |
@@ -544,8 +545,8 @@ The key is not a literal, so no static analysis can attribute these to a field n
 | `llm/status_store.py:212` | `getattr(settings, attr, None)` |
 | `observability/data_health.py:585` | `getattr(settings, name)` |
 | `pilots/experiments.py:195` | `getattr(settings, name, None)` |
-| `pilots/lab_scoreboard.py:757` | `getattr(_s, name, None)` |
-| `pipeline/production_steps.py:3413` | `getattr(settings, name, None)` |
+| `pilots/lab_scoreboard.py:957` | `getattr(_s, name, None)` |
+| `pipeline/production_steps.py:3456` | `getattr(settings, name, None)` |
 | `runtime_flags_writer.py:969` | `getattr(settings_module.settings, key, None)` |
 | `runtime_flags_writer.py:978` | `getattr(settings_module.settings, key, None)` |
 | `scripts/scoring_parity_diff.py:464` | `getattr(settings, key)` |

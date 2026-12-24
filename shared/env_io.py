@@ -314,6 +314,7 @@ ALLOWED_KEYS: tuple[str, ...] = (
     "FORECAST_NAIVE_GATE_ENABLED",  # bool — F3: publish the naive-gated forecast (default False = shadow-record only)
     "FORECAST_NAIVE_GATE_MIN_IMPROVEMENT",  # float — F3: required relative median |log error| improvement over naive (0.005 = 0.5%)
     "FORECAST_NAIVE_GATE_MIN_OBS",  # int — F3: min NON-overlapping scored outcomes (n_eff) per symbol x horizon before a model can be admitted
+    "FORECAST_NAIVE_GATE_MAX_P_VALUE",  # float — naive gate: max one-sided p-value for beating naive, split over the models tested (0.05; 1.0 = test off)
     "FORECAST_NAIVE_GATE_EQUAL_WEIGHT_SHRINK",  # float — F3: shrink inverse-error gate weights toward equal (0 = off, 1 = equal; default 0.5)
     "FORECAST_TRACKER_DUE_DATE_LOOKUP_ENABLED",  # bool — ForecastTracker looks up each row's own due-date close instead of today's price
     "FORECAST_SKILL_WEIGHTING_ENABLED",  # bool — opt-in inverse-RMSE skill-weighted blend

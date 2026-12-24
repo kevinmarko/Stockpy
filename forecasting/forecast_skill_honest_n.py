@@ -142,13 +142,9 @@ from forecasting.forecast_tracker import (
     compute_skill_vs_naive,
     count_non_overlapping_outcomes,
 )
+from forecasting.overlap_robust_test import HAC_MIN_DATES_PER_H, MIN_DATES, har_t_test
 
-MIN_DATES = 10
 MIN_THINNED_PAIRS = 10
-# HAR t-test needs n_dates >= 4h so the EWC estimator has B = n // (2h) >= 2
-# cosine terms (t with 2 dof); below that it has too few low frequencies
-# that are free of the MA(h-1) overlap. See the module docstring table.
-HAC_MIN_DATES_PER_H = 4
 _DEGENERATE = 1e-12
 _NAN = float("nan")
 # Relative tolerance for "gated_blend published exactly the naive price".
@@ -246,44 +242,6 @@ def _t_newey_west(x: Sequence[float], lag: int) -> float:
     if not math.isfinite(var) or var < _DEGENERATE:
         return _NAN
     return mu / math.sqrt(var / n)
-
-
-def har_t_test(x: Sequence[float], horizon_days: int) -> Dict[str, object]:
-    """DM-type test (EWC fixed-b): overlap-robust t-test of ``mean(x) == 0`` for a series whose
-    consecutive values share ``h - 1`` days of outcome (MA(h-1) under the
-    null): equal-weighted cosine (EWC) long-run variance with
-    ``B = n // (2h)`` terms, t referred to Student t with ``B`` dof.
-
-    Returns ``{"t", "p", "dof", "method", "reason"}``; ``t``/``p`` are NaN
-    with a reason when ``n < max(MIN_DATES, 4h)`` or the variance is
-    degenerate. Never raises."""
-    h = max(1, int(horizon_days))
-    vals = np.asarray([float(v) for v in x], dtype=float)
-    n = int(vals.size)
-    out: Dict[str, object] = {"t": _NAN, "p": _NAN, "dof": None,
-                              "method": "EWC (equal-weighted cosine), t_B", "reason": None}
-    need = max(MIN_DATES, HAC_MIN_DATES_PER_H * h)
-    if n < need or not np.isfinite(vals).all():
-        out["reason"] = (f"only {n} dates (< {need} = max({MIN_DATES}, {HAC_MIN_DATES_PER_H}h)); "
-                         "too few for an overlap-robust test")
-        return out
-    b = n // (2 * h)
-    e = vals - vals.mean()
-    t_idx = np.arange(1, n + 1, dtype=float)
-    j = np.arange(1, b + 1, dtype=float)[:, None]
-    proj = math.sqrt(2.0 / n) * (np.cos(np.pi * j * (t_idx[None, :] - 0.5) / n) @ e)
-    omega = float(np.mean(proj ** 2))
-    if not math.isfinite(omega) or omega < _DEGENERATE:
-        out["reason"] = "degenerate long-run variance (~0)"
-        return out
-    t = float(vals.mean() / math.sqrt(omega / n))
-    out["t"], out["dof"] = t, int(b)
-    try:
-        from scipy.stats import t as student_t
-        out["p"] = float(2.0 * student_t.sf(abs(t), b))
-    except Exception as exc:  # pragma: no cover - scipy is a hard dependency
-        out["reason"] = f"p-value unavailable: {type(exc).__name__}"
-    return out
 
 
 def _date_block(series: pd.Series, horizon_days: int, label: str) -> Dict[str, object]:

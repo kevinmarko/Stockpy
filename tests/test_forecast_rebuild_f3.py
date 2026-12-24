@@ -144,6 +144,8 @@ def _deterministic_engine(monkeypatch):
     monkeypatch.setattr(settings, "FORECAST_NAIVE_GATE_ENABLED", False)
     monkeypatch.setattr(settings, "FORECAST_NAIVE_GATE_MIN_IMPROVEMENT", 0.005)
     monkeypatch.setattr(settings, "FORECAST_NAIVE_GATE_MIN_OBS", 60)
+    # Margin-only rule: the significance test has its own file (test_naive_gate_significance.py).
+    monkeypatch.setattr(settings, "FORECAST_NAIVE_GATE_MAX_P_VALUE", 1.0)
 
 
 # ============================================================================

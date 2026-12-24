@@ -269,3 +269,32 @@ def test_f2_recommends_aci_only_with_closer_coverage_and_a_passing_width_guard()
 def test_f2_with_no_powered_group_gives_no_verdict():
     out = lf.f2_result(_bands(3, 0.8, 0.9), n_draws=100)
     assert out["D"] is None and out["recommend"] is False and out["reason"]
+
+
+def test_the_f1_baseline_is_a_fresh_live_fit_at_every_origin_and_sees_no_future():
+    from volatility.garch import GarchVolatilityEstimator
+
+    closes, dates = _series()
+    at = [700, 707, 800]
+    path = lf.gjr_origin_path(closes, at)
+    for t in at:  # the live estimator on the two years ending that day
+        window = pd.Series(closes[t - lf.GARCH_WINDOW + 1:t + 1], index=dates[t - lf.GARCH_WINDOW + 1:t + 1])
+        frame = pd.DataFrame({"Open": window, "High": window, "Low": window, "Close": window, "Volume": 1.0})
+        live = GarchVolatilityEstimator().estimate_gjr_garch_fit(frame, horizons=[5])["term_structure"][5]
+        assert path.horizon_variance(5)[t] == pytest.approx(5 * live ** 2 / 252.0, rel=1e-8)
+    assert np.isfinite(path.next_var).sum() == len(at)
+    moved = closes.copy()
+    moved[801:] *= 1.5
+    np.testing.assert_array_equal(path.next_var, lf.gjr_origin_path(moved, at).next_var)
+
+
+def test_f2_does_not_reject_when_both_bands_are_equally_far_from_90_percent():
+    """Regression: with both coverages just above 90% the old centred p-value
+    always sat at its minimum, so an ACI band no closer to 90% was recommended."""
+    rng = np.random.default_rng(0)
+    rejected = 0
+    n = np.full((303, 1), 150.0)
+    for _ in range(200):
+        mc = np.round(np.where(rng.random(303) < 0.1, 80, 141.55) + rng.random(303) - 0.5)
+        rejected += lf._block_bootstrap_d(n, mc[:, None], mc[:, None] - 1.0, [0], 300, 1)["p"] < lf.F2_ALPHA
+    assert rejected / 200 <= 0.05

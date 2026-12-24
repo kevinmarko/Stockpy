@@ -773,7 +773,7 @@ def _fetch_frame(ctx: "_JobContext", variant: str, symbol: str, lo: str, hi: str
     except Exception as exc:  # noqa: BLE001 -- one symbol's error never stops the others
         raise _SymbolFailed(f"error:{type(exc).__name__}") from exc
     try:
-        frame = _parse_payload(payload, ctx.end)
+        frame = _parse_payload(payload, hi)
     except _SymbolFailed:
         raise
     except Exception as exc:  # noqa: BLE001 -- a malformed answer is that symbol's failure
@@ -1407,7 +1407,13 @@ class EodBarStore:
         one transaction, recording a new ``adjustment_epoch``. False (nothing
         appended, ``rescale_pending``) once the job's refetch allowance is used
         up, and (``vendor_truncated``, nothing written, an alert) when FMP no
-        longer serves history we hold."""
+        longer serves history we hold.
+
+        A job whose ``end`` is older than what the store already answers (a
+        read pinned to a past date) still refetches through ``checked_through``:
+        the replacement deletes every row, so stopping at ``end`` would drop
+        the newer bars other readers rely on."""
+        end = max(end, cov.checked_through or end)
         lo = min(x for x in (start, cov.covered_from) if x) if (start or cov.covered_from) else None
         if lo is None:
             raise _SymbolFailed("no_window")
@@ -1481,7 +1487,7 @@ class EodBarStore:
                    "more than the newest bar (review rule 1, RUNBOOK).")
 
     # -- the manifest ------------------------------------------------------
-    def _last_bars_through(self, variant: str, end: str) -> Dict[str, str]:
+    def last_bars_through(self, variant: str, end: str) -> Dict[str, str]:
         with self._conn() as conn:
             return {r[0]: r[1] for r in conn.execute(
                 "SELECT symbol, MAX(date) FROM eod_bars WHERE variant = ? AND date <= ? GROUP BY symbol",
@@ -1509,7 +1515,7 @@ class EodBarStore:
         failed = {(o.variant, o.symbol): o.cause for o in outcomes if not o.ok}
         for v in variants:
             covs = self.coverage_many(v, syms)
-            served = self._last_bars_through(v, end)
+            served = self.last_bars_through(v, end)
             last_bars[v] = {}
             for s in syms:
                 cov = covs.get(s)

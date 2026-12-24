@@ -1642,7 +1642,8 @@ results). Before the first record exists the strip shows "no last-pass record ye
 `at` stamp of `lab_guards_log.jsonl`. A pass older than 96 h (the timer skips Sunday and Monday)
 turns the tile amber.
 
-**Addendum: the paper-lab sleeve stage (C1 PR 1, 2026-11-27).** After the reads, each pass runs
+**Addendum: the paper-lab sleeve stage (C1 PR 1, 2026-11-27).** Before the reads (since
+2026-12-24; and once more after them when a read froze in that pass), each pass runs
 `scripts/lab_sleeve_build.py` (it places **no order**; the trading step is a later PR). It decides
 each group once, on the gate only, into `OUTPUT_DIR/lab_sleeves/eligibility/`; on signal nights it
 writes each trading sleeve's target book once to `lab_sleeves/targets/` and each signal day's
@@ -2352,6 +2353,7 @@ Run these three only on a checkout that has the 2026-11-30 sweep fixes
 (`docs/experiments/o1_options_shadow.md`). It places no order.
 
 - **Progress:** `python scripts/options_shadow_status.py` (`--json`). It never shows P&L.
+  The app shows the same counts: Strategies, Experiments, Scoreboard, row O1.
 - **Off:** `OPTIONS_SHADOW_ENABLED=false`. Open shadow trades stay open until it is on again.
 - **Data:** `LOCAL_DATA_ROOT/options_snapshots.db`. A missed session cannot be re-recorded.
 
@@ -2406,6 +2408,8 @@ python -m execution.agent_paper status          # sessions, decisions, rejection
 python -m execution.agent_paper_launch --check  # would the launcher run now, and if not, why
 tail -50 output/agent_paper.out output/agent_paper.err   # timer log, in the main checkout
 ```
+
+The app shows the same operating counts: Strategies, Experiments, Scoreboard, row A1.
 
 `status` never shows an arm's value or P&L, and the API refuses `?ledger=agent`: both are withheld until
 the study's read. Don't open the database or `marks.jsonl` to look.
