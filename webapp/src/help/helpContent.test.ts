@@ -103,6 +103,9 @@ describe("glossaryDef", () => {
     const def = glossaryDef("naive gate", { ...LIVE, forecast_gate_min_improvement: 0.01, forecast_gate_min_obs: 40 });
     expect(def).toContain("1.0%");
     expect(def).toContain("40 non-overlapping outcomes");
+    expect(def).not.toContain("no skill would look");
+    expect(glossaryDef("naive gate", { ...LIVE, forecast_gate_max_p: 0.05 })).toContain("at most 5% of the time");
+    expect(glossaryDef("naive gate", { ...LIVE, forecast_gate_max_p: 1 })).not.toContain("of the time");
   });
 
   it("degrades the naive gate numbers to '—' when thresholds are null (not a guess)", () => {

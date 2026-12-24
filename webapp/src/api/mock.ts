@@ -13938,6 +13938,7 @@ export const mockApi = {
       // settings.FORECAST_NAIVE_GATE_MIN_IMPROVEMENT / _MIN_OBS field defaults.
       forecast_gate_min_improvement: 0.005,
       forecast_gate_min_obs: 60,
+      forecast_gate_max_p: 0.05,
       // Dynamic weights settings field defaults (plan 2026-11-21).
       dynamic_weights_min_multiplier: 0.25,
       dynamic_weights_ic_horizon_days: 10,
@@ -17445,6 +17446,7 @@ const MOCK_FORECAST_GATE: ForecastGateSettings = {
   enabled: false,
   min_improvement: 0.005,
   min_obs: 60,
+  max_p_value: 0.05,
   window_days: 180,
 };
 

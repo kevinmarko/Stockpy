@@ -819,6 +819,7 @@ class ForecastingEngine:
                 min_improvement=float(gate["min_improvement"]),
                 min_obs=int(gate["min_obs"]),
                 equal_weight_shrink=float(gate.get("equal_weight_shrink", 0.0)),
+                max_p_value=float(gate.get("max_p_value", 0.05)),
             )
         except Exception as exc:  # pragma: no cover - pure function, defensive
             logger.debug("compute_naive_gate failed for h=%d: %s", horizon, exc)
@@ -840,13 +841,14 @@ class ForecastingEngine:
         defaults (gate OFF)."""
         out: Dict[str, Any] = {
             "enabled": False, "min_improvement": 0.005, "min_obs": 60, "window_days": 180,
-            "equal_weight_shrink": 0.0,
+            "equal_weight_shrink": 0.0, "max_p_value": 0.05,
         }
         try:
             from settings import settings as _s
             out["enabled"] = bool(getattr(_s, "FORECAST_NAIVE_GATE_ENABLED", False))
             out["min_improvement"] = float(getattr(_s, "FORECAST_NAIVE_GATE_MIN_IMPROVEMENT", 0.005))
             out["min_obs"] = int(getattr(_s, "FORECAST_NAIVE_GATE_MIN_OBS", 60))
+            out["max_p_value"] = float(getattr(_s, "FORECAST_NAIVE_GATE_MAX_P_VALUE", 0.05))
             out["window_days"] = int(getattr(_s, "FORECAST_SKILL_WINDOW_DAYS", 180))
             out["equal_weight_shrink"] = float(
                 getattr(_s, "FORECAST_NAIVE_GATE_EQUAL_WEIGHT_SHRINK", 0.0)

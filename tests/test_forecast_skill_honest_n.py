@@ -448,7 +448,8 @@ class TestEndToEnd:
 
         db = str(tmp_path / "lib.db")
         ForecastTracker(db_path=db)
-        base = datetime.now(timezone.utc) - timedelta(days=60)
+        # Fixed mid-day hour: at 00:xx ET a DST change in the window folds two days into one.
+        base = datetime.now(timezone.utc).replace(hour=15, minute=0, second=0, microsecond=0) - timedelta(days=60)
         for k in range(12):
             ts = (base + timedelta(days=k)).isoformat()
             _insert(db, "AAPL", MODEL_ARIMA, 10, ts, 101.0, 102.0)

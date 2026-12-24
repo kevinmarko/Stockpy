@@ -98,6 +98,8 @@ def window_365(monkeypatch):
     monkeypatch.setattr(settings, "FORECAST_SKILL_WINDOW_DAYS", 365)
     monkeypatch.setattr(settings, "FORECAST_NAIVE_GATE_MIN_IMPROVEMENT", 0.005)
     monkeypatch.setattr(settings, "FORECAST_NAIVE_GATE_MIN_OBS", 60)
+    # Margin-only rule: the significance test has its own file (test_naive_gate_significance.py).
+    monkeypatch.setattr(settings, "FORECAST_NAIVE_GATE_MAX_P_VALUE", 1.0)
     monkeypatch.setattr(settings, "FORECAST_NAIVE_GATE_ENABLED", False)
 
 
@@ -197,7 +199,8 @@ class TestForecastsView:
         assert out["rows"] == []
         assert out["reason"]
         assert out["z"] is None
-        assert out["gate"] == {"enabled": False, "min_improvement": 0.005, "min_obs": 60, "window_days": 365}
+        assert out["gate"] == {"enabled": False, "min_improvement": 0.005, "min_obs": 60, "max_p_value": 1.0,
+                               "window_days": 365}
 
     def test_row_shape_and_values(self, window_365):
         out = forecasts.forecasts_view(_snapshot(_signal()))
