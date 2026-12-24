@@ -1,6 +1,6 @@
 {
   "meta": {
-    "git_commit": "3e7d2189b5d3fb8dd6d7ec48fd011a192bbf6f2c",
+    "git_commit": "af0ce23121124b287ba17703fd2fd2526845fbf9",
     "generator": "scripts/measure_settings_census.py"
   },
   "field_types": {
@@ -3443,7 +3443,7 @@
     }
   ],
   "read_forms": {
-    "files_scanned": 541,
+    "files_scanned": 547,
     "files_unparseable_count": 0,
     "files_unparseable": [],
     "distinct_settings_aliases_found": [
@@ -3475,11 +3475,11 @@
     ],
     "distinct_settings_alias_count": 25,
     "form_a_attribute": {
-      "total_reads": 978,
+      "total_reads": 979,
       "distinct_fields": 298,
       "counts": {
         "OUTPUT_DIR": 164,
-        "LOCAL_DATA_ROOT": 46,
+        "LOCAL_DATA_ROOT": 47,
         "SIGNAL_WEIGHTS": 24,
         "DISABLED_SIGNAL_MODULES": 18,
         "FORECAST_SKILL_WINDOW_DAYS": 14,
@@ -4072,7 +4072,7 @@
       }
     },
     "form_c_getattr_dynamic": {
-      "total_sites": 38,
+      "total_sites": 39,
       "sites": [
         {
           "file": "Gravity AI Review Suite.py",
@@ -4132,6 +4132,11 @@
         {
           "file": "db_config.py",
           "line": 262,
+          "expr": "getattr(settings, setting, None)"
+        },
+        {
+          "file": "db_config.py",
+          "line": 287,
           "expr": "getattr(settings, setting, None)"
         },
         {
@@ -4236,7 +4241,7 @@
         },
         {
           "file": "pipeline/production_steps.py",
-          "line": 3413,
+          "line": 3456,
           "expr": "getattr(settings, name, None)"
         },
         {
@@ -4805,7 +4810,7 @@
         "field": "FMP_INSIDER_MIN_LAG_DAYS",
         "name_literal_sites": [
           "api/pilots_api.py:5946",
-          "pipeline/production_steps.py:3482"
+          "pipeline/production_steps.py:3525"
         ],
         "name_literal_site_count": 2,
         "likely_dynamic_read": true
@@ -4814,7 +4819,7 @@
         "field": "FMP_INSIDER_REFRESH_DAYS",
         "name_literal_sites": [
           "api/pilots_api.py:5945",
-          "pipeline/production_steps.py:3481"
+          "pipeline/production_steps.py:3524"
         ],
         "name_literal_site_count": 2,
         "likely_dynamic_read": true
