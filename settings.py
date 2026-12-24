@@ -3617,6 +3617,19 @@ class Settings(BaseSettings):
             "per horizon with the best n_eff and the earliest possible admission."
         ),
     )
+    FORECAST_NAIVE_GATE_MAX_P_VALUE: float = Field(
+        default=0.05,
+        ge=0.0,
+        le=1.0,
+        description=(
+            "Naive gate significance test (2026-12): besides the 0.5% margin, a "
+            "model's lower mean |log error| must be unlikely to be luck. One-sided "
+            "Diebold-Mariano type test, robust to overlapping outcomes and "
+            "volatility clustering; its p-value must be <= this divided by the "
+            "number of models tested for that symbol and horizon. 1.0 turns the "
+            "test off and restores the margin-only rule; 0 admits nothing."
+        ),
+    )
     FORECAST_NAIVE_GATE_EQUAL_WEIGHT_SHRINK: float = Field(
         default=0.5,
         ge=0.0,

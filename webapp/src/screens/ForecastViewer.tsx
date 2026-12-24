@@ -103,7 +103,11 @@ function GateLine({ gate }: { gate: ForecastGateSettings }) {
       Admits a model whose median log error is at least{" "}
       {fmtPct(gate.min_improvement, 1, { fromFraction: true })} lower than naive's, on at least {fmtNum(gate.min_obs, 0)}{" "}
       non-overlapping outcomes (forecasts one horizon apart) over{" "}
-      {gate.window_days == null ? DASH : `${gate.window_days} days`}.
+      {gate.window_days == null ? DASH : `${gate.window_days} days`}
+      {gate.max_p_value != null && gate.max_p_value < 1
+        ? `, and only if a statistical test puts the chance of that being luck at ${fmtPct(gate.max_p_value, 0, { fromFraction: true })} or less`
+        : ""}
+      .
     </div>
   );
 }

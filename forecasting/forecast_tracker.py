@@ -123,6 +123,7 @@ import pandas as pd
 # investyo_mcp_server.py, scripts/preflight_check.py). No circular-import
 # risk: db_config.py only imports settings/sqlalchemy/stdlib.
 from db_config import resolve_database_url
+from forecasting.overlap_robust_test import lower_loss_p_value
 
 logger = logging.getLogger(__name__)
 
@@ -715,6 +716,10 @@ def compute_skill_vs_naive(
       (:func:`count_non_overlapping_outcomes`). ``n`` counts daily pairs,
       whose h-day outcomes overlap; ``n_eff`` is the independent count the
       F3 gate's ``min_obs`` is judged on.
+    * ``skill_p`` -- alongside ``n_eff``: one-sided p-value that the model's
+      mean ``|log error|`` is below naive's on the same pairs, in day order
+      (:func:`forecasting.overlap_robust_test.lower_loss_p_value`); ``None``
+      when it cannot be tested.
 
     A model with zero scored pairs is omitted. ``naive`` itself is never
     scored against itself. Never raises on well-formed numeric input.
@@ -777,6 +782,10 @@ def compute_skill_vs_naive(
             out[model_name]["n_eff"] = count_non_overlapping_outcomes(
                 days_by_model[model_name], horizon_days,
             )
+            order = np.argsort(np.asarray([str(d)[:10] for d in days_by_model[model_name]]), kind="stable")
+            out[model_name]["skill_p"] = lower_loss_p_value(
+                (np.asarray(m_err) - np.asarray(n_err))[order], horizon_days,
+            )
     return out
 
 
@@ -788,6 +797,7 @@ _MIN_LOG_ERROR = 1e-6
 GATE_REASON_NO_STATS = "no scored pairs"
 GATE_REASON_TOO_FEW = "too few scored pairs"
 GATE_REASON_NOT_BETTER = "does not beat naive by the required margin"
+GATE_REASON_NOT_SIGNIFICANT = "its edge over naive could be luck (significance test not passed)"
 GATE_REASON_NOT_PRODUCED = "admitted but produced no forecast this cycle"
 GATE_REASON_RETIRED = "retired (archived 2026-12)"
 
@@ -798,6 +808,7 @@ def compute_naive_gate(
     min_improvement: float,
     min_obs: int,
     equal_weight_shrink: float = 0.0,
+    max_p_value: float = 1.0,
 ) -> Dict[str, object]:
     """Pure function: the forecasting rebuild F3 naive gate for one
     (symbol, horizon).
@@ -818,7 +829,14 @@ def compute_naive_gate(
       daily count ``n`` overstates the evidence about h-fold). Stats without
       ``n_eff`` fail closed (rejected as too few): ``naive_gate_stats``
       always supplies it;
-    * ``median_model <= median_naive * (1 - min_improvement)``.
+    * ``median_model <= median_naive * (1 - min_improvement)``;
+    * its edge is unlikely to be luck (2026-12): the one-sided ``skill_p`` is
+      ``<= max_p_value / m``, where ``m`` counts the eligible models with
+      ``n_eff >= min_obs`` here (Bonferroni; ``m`` never depends on how well
+      they did). A missing ``skill_p`` fails closed. ``max_p_value >= 1``
+      skips this condition: the margin-only rule used before 2026-12. A
+      non-finite ``max_p_value`` admits nothing. Rule, simulation and limits:
+      ``.claude/naive_gate_significance_implementation_plan.md``.
 
     Weights over the admitted models that are also in ``candidates`` are
     ``1 / median_model``, normalized to sum to 1. An admitted model that did
@@ -845,6 +863,18 @@ def compute_naive_gate(
     cand = {c for c in candidates if c not in NON_BLEND_MODEL_NAMES}
     rejected: Dict[str, str] = {}
     inv: Dict[str, float] = {}
+    try:
+        alpha = float(max_p_value)
+    except (TypeError, ValueError):
+        alpha = float("nan")
+    test_on = not alpha >= 1.0  # NaN: the test stays on and nothing passes it
+    n_tested = 0
+    if test_on:
+        for name, st in skill_stats.items():
+            if name in NON_BLEND_MODEL_NAMES or name in RETIRED_MODEL_NAMES or not st:
+                continue
+            n_eff = st.get("n_eff")
+            n_tested += int(n_eff is not None and int(n_eff) >= int(min_obs))
     for name in sorted(cand | {m for m in skill_stats if m not in NON_BLEND_MODEL_NAMES}):
         if name in RETIRED_MODEL_NAMES:
             # Retired: never admitted, whatever its old stats say.
@@ -869,6 +899,11 @@ def compute_naive_gate(
                 and med <= naive_med * (1.0 - float(min_improvement))):
             rejected[name] = GATE_REASON_NOT_BETTER
             continue
+        if test_on:
+            p = stats.get("skill_p")
+            if p is None or not float(p) <= alpha / max(1, n_tested):
+                rejected[name] = GATE_REASON_NOT_SIGNIFICANT
+                continue
         if name not in cand:
             rejected[name] = GATE_REASON_NOT_PRODUCED
             continue
@@ -1066,6 +1101,9 @@ def _skill_stats_from_columns(
             "direction_hit_rate": (hits / dir_n) if dir_n else None,
             "direction_n": dir_n,
             "n_eff": _count_non_overlapping_codes(day_codes[sel], cal, horizon_days),
+            "skill_p": lower_loss_p_value(
+                (em[sel] - en[sel])[np.argsort(day_codes[sel], kind="stable")], horizon_days,
+            ),
         }
     return out
 

@@ -446,8 +446,8 @@ forecast ledger. Nothing is refit when you open it, so it shows exactly what the
   the models did not converge. "Forecast pts" is the forecast's contribution to the composite score
   (`forecast_alignment`); the tier column shows the action tier with, and in brackets without, those points.
 - **Naive gate line**: whether the gate is on (the gated blend is published) or in shadow (the plain blend is
-  published and the gate's decisions are only recorded), and the live minimum improvement, minimum scored pairs and
-  window. The numbers come from the backend's settings, never from the page.
+  published and the gate's decisions are only recorded), and the live minimum improvement, minimum scored pairs,
+  window and the significance test (a model must also pass a test that its edge over naive is not luck). The numbers come from the backend's settings, never from the page.
 - **Symbol panel** (click a row, type a symbol, or arrive with `?symbol=`): the four horizons with their badges; a
   price chart with the forecast cone; **What the forecast changed this cycle** (score points, the tier without them,
   the advisory rules it fired such as Case A or Case C, and whether the sell-zone top came from the 30-day forecast);

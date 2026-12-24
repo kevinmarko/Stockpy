@@ -614,6 +614,8 @@ export interface Thresholds {
   forecast_gate_min_improvement: number;
   /** Live settings.FORECAST_NAIVE_GATE_MIN_OBS — scored daily pairs a model needs before the gate can admit it. */
   forecast_gate_min_obs: number;
+  /** Live settings.FORECAST_NAIVE_GATE_MAX_P_VALUE; 1 = no significance test. Absent on an older backend. */
+  forecast_gate_max_p?: number;
   /**
    * Dynamic signal weights (live settings). `null`/absent when the backend has
    * no such setting yet — help text then shows "—", never a guessed value.
@@ -2903,6 +2905,8 @@ export interface ForecastGateSettings {
   enabled: boolean;
   min_improvement: number | null;
   min_obs: number | null;
+  /** FORECAST_NAIVE_GATE_MAX_P_VALUE: max chance the edge is luck; 1 = no test. Absent on an older backend. */
+  max_p_value?: number | null;
   window_days: number | null;
 }
 

@@ -2187,6 +2187,7 @@ def get_thresholds() -> Dict[str, Optional[float]]:
         # Forecasts screen's help text quotes them instead of literals.
         "forecast_gate_min_improvement": float(settings.FORECAST_NAIVE_GATE_MIN_IMPROVEMENT),
         "forecast_gate_min_obs": float(settings.FORECAST_NAIVE_GATE_MIN_OBS),
+        "forecast_gate_max_p": float(settings.FORECAST_NAIVE_GATE_MAX_P_VALUE),
         # Dynamic signal weights: the engine's live settings (so the panel's help
         # text quotes them, never a literal). None until the engine's settings
         # exist on this checkout - honest "unavailable", never a guessed default.

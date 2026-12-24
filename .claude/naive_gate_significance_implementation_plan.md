@@ -44,6 +44,17 @@ second run:** the test's dependence length is `max(h, 60)` trading days (a quart
 B = n // (2 x max(h, 60)) and at least 240 daily pairs are needed. The second run uses a new seed (20261224) and the
 same cases and bar.
 
+### Second run: passed
+Seed 20261224, 2,000 cells. Worst no-skill share with the test 5.7% (bar 7.5%). Share of no-skill cells admitted:
+
+| No-skill case | Old rule | New rule |
+|---|---|---|
+| Exact boundary (as accurate as naive, no better) | 78% to 81% | 4.0% to 5.7% |
+| Naive plus small persistent noise (0.25 sd) | 31% to 63% | 0.4% or less |
+
+Power, new rule: a model that removes 10% of the move is admitted in 32% to 94% of cells, 20% in 84% to 100%.
+Reproduce: `python scripts/naive_gate_null_check.py`.
+
 ## Known limits
 - The gate is re-evaluated daily, so 5% is the chance on a given day, not over years.
 - It is per cell: over ~1,000 symbol x horizon cells some unskilled ones still pass. No correction across symbols.

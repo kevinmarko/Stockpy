@@ -675,7 +675,7 @@ def test_thresholds_shape_and_live_values(monkeypatch):
         "robinhood_max_notional_per_order",
         "agentic_max_candidates", "retrain_window_days",
         "discovery_auto_watch_max_active", "discovery_auto_watch_sell_days",
-        "forecast_gate_min_improvement", "forecast_gate_min_obs",
+        "forecast_gate_min_improvement", "forecast_gate_min_obs", "forecast_gate_max_p",
         "dynamic_weights_min_multiplier", "dynamic_weights_ic_horizon_days",
         "dynamic_weights_ic_window_days",
         "paper_ext_max_spread_bps", "paper_ext_limit_buffer_bps", "paper_ext_max_quote_age_seconds",
@@ -698,6 +698,7 @@ def test_thresholds_shape_and_live_values(monkeypatch):
     assert body["retrain_window_days"] == float(MODEL_RETRAIN_WINDOW_DAYS)
     assert body["forecast_gate_min_improvement"] == settings.FORECAST_NAIVE_GATE_MIN_IMPROVEMENT
     assert body["forecast_gate_min_obs"] == float(settings.FORECAST_NAIVE_GATE_MIN_OBS)
+    assert body["forecast_gate_max_p"] == settings.FORECAST_NAIVE_GATE_MAX_P_VALUE
     # Dynamic-weights keys mirror the engine's settings when present, else null (never a guess).
     for key, field in (
         ("dynamic_weights_min_multiplier", "DYNAMIC_SIGNAL_WEIGHTS_MIN_MULTIPLIER"),

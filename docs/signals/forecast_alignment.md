@@ -80,6 +80,8 @@ forecast scored **-10 (bearish)** in two ways:
 * The engine's fallback: when every model fails (or, since F2, every model is dropped by
   the safety guards), `Forecast_30` is today's price with `Forecast_30_Is_Fallback=True`.
   `forecast_price == current_price` also landed in the bearish branch.
+* Since 2026-12 the naive gate also needs a significance test (`FORECAST_NAIVE_GATE_MAX_P_VALUE`, 0.05), so
+  fewer horizons can carry a model forecast into this module.
 * Forecasting rebuild F3: with `FORECAST_NAIVE_GATE_ENABLED=True`, a horizon where the
   naive gate admits no model publishes naive (today's price) and sets
   `Forecast_30_Is_Fallback=True` (plus `Forecast_30_Gated_Naive=True`), so it takes this

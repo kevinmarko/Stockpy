@@ -84,7 +84,7 @@ def test_read_settings_reads_it(monkeypatch):
 def test_engine_passes_setting_to_compute_naive_gate(monkeypatch):
     monkeypatch.setattr(settings, "FORECAST_NAIVE_GATE_EQUAL_WEIGHT_SHRINK", 1.0)
     gate = ForecastingEngine._read_naive_gate_settings()
-    gate.update(min_improvement=0.005, min_obs=60)
+    gate.update(min_improvement=0.005, min_obs=60, max_p_value=1.0)
     mf = {"arima": 100.0, "holt_winters": 110.0, "prophet": 120.0}
     gate_stats = {"by_horizon": {5: STATS}}
     price, decision, trusted = ForecastingEngine._naive_gated_forecast(

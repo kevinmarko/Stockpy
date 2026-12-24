@@ -9,7 +9,6 @@ docstring holds the size table) so the naive forecast gate in
 """
 from __future__ import annotations
 
-import functools
 import math
 from typing import Dict, Optional, Sequence
 
@@ -27,17 +26,6 @@ HAC_MIN_DATES_PER_H = 4
 VOL_CLUSTER_DAYS = 60
 _DEGENERATE = 1e-12
 _NAN = float("nan")
-
-
-@functools.lru_cache(maxsize=32)
-def _cosine_basis(n: int, b: int) -> np.ndarray:
-    """``cos(pi j (t - 1/2) / n)`` for ``j = 1..b``, ``t = 1..n`` (read-only:
-    most symbols share ``n``, so one forecasting cycle reuses a few of these)."""
-    t_idx = np.arange(1, n + 1, dtype=float)
-    j = np.arange(1, b + 1, dtype=float)[:, None]
-    basis = np.cos(np.pi * j * (t_idx[None, :] - 0.5) / n)
-    basis.setflags(write=False)
-    return basis
 
 
 def har_t_test(x: Sequence[float], horizon_days: int) -> Dict[str, object]:
@@ -61,7 +49,9 @@ def har_t_test(x: Sequence[float], horizon_days: int) -> Dict[str, object]:
         return out
     b = n // (2 * h)
     e = vals - vals.mean()
-    proj = math.sqrt(2.0 / n) * (_cosine_basis(n, b) @ e)
+    t_idx = np.arange(1, n + 1, dtype=float)
+    j = np.arange(1, b + 1, dtype=float)[:, None]
+    proj = math.sqrt(2.0 / n) * (np.cos(np.pi * j * (t_idx[None, :] - 0.5) / n) @ e)
     omega = float(np.mean(proj ** 2))
     if not math.isfinite(omega) or omega < _DEGENERATE:
         out["reason"] = "degenerate long-run variance (~0)"
