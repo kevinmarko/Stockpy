@@ -245,7 +245,7 @@
     {
       "expr": "getattr(_s, name, None)",
       "file": "pilots/lab_scoreboard.py",
-      "line": 757,
+      "line": 957,
       "resolved_by_factory": null,
       "rules": []
     },
@@ -292,7 +292,7 @@
       "rules": []
     }
   ],
-  "files_scanned": 547,
+  "files_scanned": 548,
   "generator": "scripts/settings_liveness.py",
   "live_safe": [
     "ADVISORY_LIVE_QUOTE_CANDIDATES_ONLY",

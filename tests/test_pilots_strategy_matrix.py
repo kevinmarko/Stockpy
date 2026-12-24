@@ -666,8 +666,9 @@ def test_pilots_read_helpers_stay_dependency_light(module_name):
     if module_name == "lab_scoreboard":
         # GET /strategy/lab-scoreboard: re-composes pilots.experiments / pilots.rule_studies
         # (lazy, function-local) and reads the stdlib-only execution.lab_registry; datetime
-        # the timestamps. No store, no engine, no sqlalchemy.
-        allowed = allowed | {"datetime", "execution", "pilots"}
+        # the timestamps. O1 and A1 come from their own status functions (execution.*);
+        # shared.market_hours the ET session date.
+        allowed = allowed | {"datetime", "execution", "pilots", "shared"}
     if module_name == "testing_health":
         # GET /system/testing-health: stdlib re (the last_status / summary / batch-review
         # formats), time (file mtimes) and datetime (timestamps); `pilots` for the lazy,

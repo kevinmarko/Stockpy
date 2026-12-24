@@ -1,6 +1,6 @@
 {
   "meta": {
-    "git_commit": "af0ce23121124b287ba17703fd2fd2526845fbf9",
+    "git_commit": "4b4deaf415c2d549caeec4c20848b16bce4dbee8",
     "generator": "scripts/measure_settings_census.py"
   },
   "field_types": {
@@ -3443,7 +3443,7 @@
     }
   ],
   "read_forms": {
-    "files_scanned": 547,
+    "files_scanned": 548,
     "files_unparseable_count": 0,
     "files_unparseable": [],
     "distinct_settings_aliases_found": [
@@ -4236,7 +4236,7 @@
         },
         {
           "file": "pilots/lab_scoreboard.py",
-          "line": 757,
+          "line": 957,
           "expr": "getattr(_s, name, None)"
         },
         {
