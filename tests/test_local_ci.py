@@ -142,7 +142,8 @@ class TestStepTable:
         assert "-m slow and not network" in by["slow"] and "--timeout=600" in by["slow"]
         assert "-r . -x ./tests,./webapp,./.venv,./node_modules,./legacy,./.claude/worktrees -ll -ii" in by["bandit"]
         assert "--fail-on HIGH" in by["ml-audit"]
-        assert "--desc --path /venv/lib/python3.12/site-packages" in by["pip-audit"]
+        assert (f"scripts/pip_audit_gate.py --pip-audit {local_ci.PIP_AUDIT_PIN} "
+                "--path /venv/lib/python3.12/site-packages") in by["pip-audit"]
         for sid in ("slow", "nightly"):  # xdist_group markers mean nothing without loadgroup
             assert "--dist loadgroup" in by[sid], sid
         nightly = next(s for s in _steps() if s.id == "nightly")
@@ -383,7 +384,7 @@ class TestRunOrder:
     def test_security_tools_are_pinned(self):
         by = {s.id: s.cmd for s in _steps()}
         assert by["bandit"][1] == local_ci.BANDIT_PIN and "@" in local_ci.BANDIT_PIN
-        assert by["pip-audit"][1] == local_ci.PIP_AUDIT_PIN and "@" in local_ci.PIP_AUDIT_PIN
+        assert local_ci.PIP_AUDIT_PIN in by["pip-audit"] and "@" in local_ci.PIP_AUDIT_PIN
 
     def test_only_the_multi_worker_pytest_steps_are_heavy(self):
         """A step that fans out across workers must hold the suite lock (16 GB Mac)."""
