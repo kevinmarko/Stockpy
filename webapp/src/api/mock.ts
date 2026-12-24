@@ -16472,6 +16472,9 @@ export const mockApi = {
   async getPaperPortfolio() {
     return delay(mockPaperPortfolioFor(mockPaperSleeves.current));
   },
+  async getPaperBookRisk() {
+    return delay(structuredClone(MOCK_PAPER_BOOK_RISK));
+  },
   async getPaperPositionDetail(symbol: string) {
     const sym = symbol.toUpperCase();
     if (sym === MOCK_PAPER_POSITION_DETAIL.symbol) return delay(MOCK_PAPER_POSITION_DETAIL);
@@ -19159,6 +19162,30 @@ export function mockPaperPortfolioFor(state: MockPaperSleevesState): import("./t
 
 // The default (post-switch, mixed-ledger) shape is what MOCK_PAPER_PORTFOLIO holds from here on.
 Object.assign(MOCK_PAPER_PORTFOLIO, mockPaperPortfolioFor("running"));
+
+/** GET /pilots/paper-broker/risk. Credit is the honest unavailable branch (no HYG bars yet). */
+export const MOCK_PAPER_BOOK_RISK: import("./types").PaperBookRiskResponse = {
+  generated_at: "2026-11-25T15:00:00+00:00", error: null, positions: 12, unpriced_positions: 0,
+  gross_value: 6120.4, pct_of_equity: 0.0061,
+  sectors: [
+    { sector: "Financial Services", positions: 5, net_value: 2754.2, share: 0.45 },
+    { sector: "Real Estate", positions: 3, net_value: 1407.7, share: 0.23 },
+    { sector: "Energy", positions: 2, net_value: 1101.7, share: 0.18 },
+    { sector: "Unknown", positions: 2, net_value: 856.8, share: 0.14 },
+  ],
+  sensitivities: [
+    { key: "stocks", label: "Stock market (SPY)", beta: 0.94, std_error: 0.08, usd_per_1pct_fall: -57.53, clear: true, reason: null },
+    { key: "rates", label: "Treasury prices (IEF)", beta: 0.21, std_error: 0.19, usd_per_1pct_fall: -12.85, clear: false, reason: null },
+    { key: "credit", label: "Credit (HYG minus IEF)", beta: null, std_error: null, usd_per_1pct_fall: null, clear: null, reason: "no HYG or IEF bars" },
+  ],
+  r_squared: 0.58, sessions: 120, window_sessions: 120, covered_share: 0.97, independent_bets: 3.4,
+  groups: [{ symbols: ["ABR", "MFIN", "RITM", "TWO"], share: 0.38, avg_correlation: 0.71 }],
+  reason: null,
+  correlation_limit: {
+    limit: 0.85, lookback_days: 60, entries: 41, checked: 39, would_block: 4, active: false, reason: null,
+    examples: [{ symbol: "TWO", held: "RITM", correlation: 0.88, entry_ts: "2026-11-20T15:02:00+00:00" }],
+  },
+};
 
 export const MOCK_PAPER_POSITION_DETAIL: import("./types").PaperPositionDetailResponse = {
  "generated_at": "2026-11-25T15:00:00+00:00",

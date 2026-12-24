@@ -1,7 +1,7 @@
 """The paper lab's nightly read scheduler (operator decision, 2026-11-27:
 "Auto-run and push"; plan ``.claude/study_automation_implementation_plan.md`` B).
 
-Each pass, for every lab group that has code, in order:
+Each pass, for every lab group that has code, in order (after step 5, which goes first):
 
 1. **Coverage first.** A group with a ``--coverage-only`` pass and no frozen
    coverage runs it and freezes the output, write-once, to
@@ -29,9 +29,11 @@ Each pass, for every lab group that has code, in order:
 L9's own benchmark read is frozen once every group that can read has.
 
 5. **The paper-lab sleeve stage** (``scripts/lab_sleeve_build.py``, lab plan C1
-   PR 1): eligibility on the gate only, target books on signal nights, dated
-   universe snapshots, the replay twin and the marks, then the three safety
-   stops (PR 2; a pause is pushed at high priority). It places no order.
+   PR 1): runs **before** steps 1 to 4, so a slow read never costs the sleeves
+   their marks (an unmarked sleeve places no orders), and once more after them
+   when a read froze in this pass. It covers eligibility on the gate only,
+   target books on signal nights, dated universe snapshots, the replay twin and
+   the marks, then the three safety stops (PR 2; a pause is pushed at high priority). It places no order.
 6. **The F1/F2 live shadows** (:meth:`Scheduler.run_shadow_stages`, from
    2027-01-01): forecasts and price bands recorded ahead of their outcomes, in
    their own database. Measurement only.
@@ -362,7 +364,7 @@ class Scheduler:
     dry_run: bool = False
     candidates_reader: Optional[Callable[[], List[str]]] = None
     #: The paper-lab sleeve builder stage (``scripts/lab_sleeve_build.py``,
-    #: lab plan C1 PR 1), run after the reads; None = the real one.
+    #: lab plan C1 PR 1), run before the reads; None = the real one.
     sleeve_stage: Optional[Callable[["Scheduler"], List[Any]]] = None
     #: The running code's revision; ``None`` = unknown (a refused read is then always retried).
     revision: Callable[[], Optional[str]] = code_revision
@@ -1062,6 +1064,10 @@ class Scheduler:
     def run_pass(self) -> List[Event]:
         self.mark_recorded_caches()
         self.run_shadow_stages(SHADOWS_EARLY)
+        # Before the reads: a sleeve with no mark for the last session places no orders the next day,
+        # and a read can run for hours, past the 04:00 ET bulk-job cut and the 09:30 open.
+        self.run_sleeve_stage()
+        froze = False
         try:
             guard_start, guard_why = self.lottery_start()
         except Exception as exc:  # noqa: BLE001
@@ -1093,6 +1099,7 @@ class Scheduler:
                     self.emit(Event(study, "waiting", guard_why or "L9's common start unknown", push=False))
                     continue
                 if self.freeze_read(study, end, guard_start):
+                    froze = True
                     self.finish_group(study)
             except Exception as exc:  # noqa: BLE001 -- one group's problem never stops the pass
                 logger.error("%s failed: %s", study, exc, exc_info=True)
@@ -1108,16 +1115,28 @@ class Scheduler:
             except Exception as exc:  # noqa: BLE001 -- never stops the pass or the other family
                 logger.error("%s family-final guards failed: %s", lab_guards.family_label(family), exc, exc_info=True)
                 self.emit(Event(family, "error", f"{type(exc).__name__}: {exc}"))
-        self.run_sleeve_stage()
+        if froze:
+            # A read frozen this pass is decided (eligibility, first targets) the same night. The
+            # stage's records are write-once or insert-if-absent, so this run only adds what is new.
+            self.run_sleeve_stage(repeat=True)
         self.run_shadow_stages(SHADOWS_LATE)
         self.prune_group_caches()
         return self.events
 
-    def run_sleeve_stage(self) -> None:
-        """The paper-lab sleeves' nightly stage, after the reads: eligibility
+    def run_sleeve_stage(self, *, repeat: bool = False) -> None:
+        """The paper-lab sleeves' nightly stage, before the reads: eligibility
         (gate only), target books on signal nights, dated universe snapshots, the
         replay twin and the marks (``scripts/lab_sleeve_build.py``). It places no
-        order. A failure is an error event, never a failed pass for the reads."""
+        order. A failure is an error event, never a failed pass for the reads.
+
+        ``repeat`` is the second run of a pass that froze a read: an event the
+        first run already emitted, word for word, is not emitted (or pushed) again."""
+        seen = {(e.kind, e.detail) for e in self.events if e.study == "sleeves"} if repeat else set()
+
+        def emit(event: Event) -> None:
+            if (event.kind, event.detail) not in seen:
+                self.emit(event)
+
         try:
             stage = self.sleeve_stage
             if stage is None:
@@ -1126,10 +1145,10 @@ class Scheduler:
                 stage = lab_sleeve_build.scheduler_stage
             for ev in stage(self) or []:
                 kind = "error" if ev.kind == "error" else f"sleeves_{ev.kind}"
-                self.emit(Event("sleeves", kind, f"{ev.subject}: {ev.detail}", ev.path, push=ev.push))
+                emit(Event("sleeves", kind, f"{ev.subject}: {ev.detail}", ev.path, push=ev.push))
         except Exception as exc:  # noqa: BLE001 -- the sleeve stage never stops the reads
             logger.error("lab sleeve stage failed: %s", exc, exc_info=True)
-            self.emit(Event("sleeves", "error", f"{type(exc).__name__}: {exc}"))
+            emit(Event("sleeves", "error", f"{type(exc).__name__}: {exc}"))
 
     def run_shadow_stages(self, stages: Sequence[Tuple[str, str]]) -> None:
         """The F1 and F2 live shadows (measurement only: nothing reads them for
