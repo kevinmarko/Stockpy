@@ -1442,3 +1442,9 @@ on one bar series, with a re-score tool) once that lands.
 - 2026-12-23, method amendment (F1 and F2, before any data was read; operator decision of 2026-12-23). F1's GJR baseline
   is refitted at every origin, and F2's bootstrap p is the share of draws with no gain. Each study file's note of this
   date gives the reason.
+- 2026-12-24, housekeeping (nightly order only; no rule, arm, metric, date, guard or gate changes, and nothing above is
+  edited). The nightly pass now runs the sleeve stage (eligibility, targets, replay twin, marks, safety stops) **before**
+  the research reads, not after them, and once more after them when a read froze in that pass, so a new read is still
+  decided the same night. Reason: on 2026-12-23 long reads pushed the marks past 04:00 ET, the daemon had already booked
+  that morning's dividends, and six sleeves got no mark and could place no orders. The same records are written with the
+  same content; only the time of night changes.

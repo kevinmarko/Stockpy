@@ -1638,7 +1638,8 @@ results). Before the first record exists the strip shows "no last-pass record ye
 `at` stamp of `lab_guards_log.jsonl`. A pass older than 96 h (the timer skips Sunday and Monday)
 turns the tile amber.
 
-**Addendum: the paper-lab sleeve stage (C1 PR 1, 2026-11-27).** After the reads, each pass runs
+**Addendum: the paper-lab sleeve stage (C1 PR 1, 2026-11-27).** Before the reads (since
+2026-12-24; and once more after them when a read froze in that pass), each pass runs
 `scripts/lab_sleeve_build.py` (it places **no order**; the trading step is a later PR). It decides
 each group once, on the gate only, into `OUTPUT_DIR/lab_sleeves/eligibility/`; on signal nights it
 writes each trading sleeve's target book once to `lab_sleeves/targets/` and each signal day's

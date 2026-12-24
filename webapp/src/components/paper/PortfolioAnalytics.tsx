@@ -7,6 +7,7 @@ import type {
 import { fmtPct, fmtSignedUsd, fmtUsd } from "../../format";
 import { SECTOR_PALETTE, theme } from "../../theme";
 import { InfoTip, Notice, Tile } from "../ui";
+import { TIP_TRIGGER } from "./tipTrigger";
 
 /**
  * PortfolioAnalytics — the KPI row and analysis band of the paper portfolio
@@ -210,6 +211,7 @@ export function PortfolioAnalytics({
               <Sub>
                 {pct(account?.gross_pct)} of equity{" "}
                 <InfoTip
+                  triggerStyle={TIP_TRIGGER}
                   ariaLabel="Gross versus net exposure"
                   content="Gross is every long plus the absolute value of every short; net is longs minus shorts. A short counts against net exposure but adds to gross, so a hedged book can show high gross and low net."
                 >
@@ -249,6 +251,7 @@ export function PortfolioAnalytics({
               <Sub>
                 closed main_pipeline trades{tr.closed == null && tr.reason ? ` (${tr.reason})` : ""}{" "}
                 <InfoTip
+                  triggerStyle={TIP_TRIGGER}
                   ariaLabel="What counts toward the track record"
                   content="Only closed main_pipeline paper trades count toward the track record and Kelly sizing. Sleeves, shadow legs, rule arms, manual and hedge trades never do."
                 >

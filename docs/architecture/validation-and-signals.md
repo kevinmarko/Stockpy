@@ -206,8 +206,8 @@ run on counts alone (`broken_run`) and pins the first read's candidate list for 
 
 **F1/F2 live shadows** (2026-12-23, from 2027-01-01, measurement only):
 `scripts/lab_scheduler.py::Scheduler.run_shadow_stages` runs `forecasting/forecast_band_shadow.py`
-(F2) and `validation/lab_vol_shadow.py::prepare` (F1's bar top-up) first in the pass, and F1's fits
-after the sleeve stage, each in its own try/except.
+(F2) and `validation/lab_vol_shadow.py::prepare` (F1's bar top-up) first in the pass, then the sleeve
+stage, then the reads (the sleeve stage again if one froze), and F1's fits last, each in its own try/except.
 Rows are written before the next session opens or never, into `LOCAL_DATA_ROOT/lab_forecast_shadow.db`.
 F1 writes every fifth session, after one admitted bar top-up. F2 reads the forecast ledger
 read-only and stamps the day's last `monte_carlo` row. `scripts/lab_report.py` prints counts only.
