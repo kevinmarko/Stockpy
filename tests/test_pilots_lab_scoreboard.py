@@ -17,6 +17,7 @@ import pytest
 
 from execution import lab_registry as lr
 from pilots import experiments as ex
+from pilots import lab_backtest_results as lbr
 from pilots import lab_scoreboard as sb
 from tests.test_pilots_experiments import (
     NOW, _lab, _m1_collecting, _payloads, _promotions, _rule_studies, _s2_card, _s3_card, _strategy,
@@ -37,7 +38,9 @@ def _hub(**over):
 def _board(hub=None, *, rs=None, targets=MODULE_TARGETS, ex_err=None, rs_err=None, targets_err=None, **hub_over):
     payloads = {"experiments": hub if hub is not None else _hub(**hub_over),
                 "rule_studies": rs if rs is not None else _rule_studies(),
-                "module_targets": targets}
+                "module_targets": targets,
+                "lab_backtests": lbr.load_backtests("/nonexistent", [s.group for s in lr.LAB_STUDIES]),
+                "forecast_studies": lbr.load_forecast_studies("/nonexistent")}
     errors = {"experiments": ex_err, "rule_studies": rs_err, "module_targets": targets_err}
     return sb.build_scoreboard(payloads, errors, NOW, switch_reader=lambda name: True)
 

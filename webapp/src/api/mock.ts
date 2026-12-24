@@ -11,6 +11,7 @@ import { MOCK_MODE } from "./mockMode";
 import { ApiError, ForecastBackfillConflictError, JobConflictError, JobsListResponse } from "./types";
 import type {
   DiagnosticCard, DiagnosticsIndex, ExperimentCurvePoint, ExperimentDetail, ExperimentRow, ExperimentTrade, ExperimentsSnapshot,
+  LabBacktest,
   LabScoreboardRow, LabScoreboardSection, LabScoreboardSnapshot, TestingHealth,
   M1Block, M1Blinding, RuleStudyPreregistered, RuleStudyQueueRow, RuleStudySlots,
 } from "./types"; // FE-2
@@ -12046,10 +12047,10 @@ export const MOCK_DIAGNOSTIC_SLEEVE_IC_WITHHELD: DiagnosticCard = fe2Card("sleev
 // route's own fallback. A row's `realized_pnl` is null with a reason everywhere the no-peek rules
 // apply: rule-study and lab rows, and module sleeves while M1 collects.
 const SB_NO_PEEK_NOTE =
-  "Rule-study, lab, options and agent rows show counts and status only. Outcomes, arm comparisons and P&L stay hidden until each study's pre-registered read is frozen (docs/experiments/README.md Rules, lab_README.md); module-sleeve P&L stays hidden until M1's read is frozen.";
+  "Paper results: rule-study, lab, options, agent and forecast rows show counts and status only. Outcomes, arm comparisons and P&L stay hidden until each study's pre-registered read is frozen (docs/experiments/README.md Rules, lab_README.md). A lab row's backtest result is shown once it is final; module-sleeve P&L stays hidden until M1's read is frozen.";
 const SB_STUDY_PNL =
   "withheld: per-arm results exist only in the study's frozen read (Rule Tests); counts and status only before it";
-const SB_LAB_PNL = "withheld until the group's pre-registered read (docs/experiments/lab_README.md, no-peeking rule)";
+const SB_LAB_PNL = "paper result withheld until the group's pre-registered read (docs/experiments/lab_README.md, no-peeking rule)";
 const SB_M1_PNL =
   "withheld until M1's read is frozen (docs/experiments/m1_module_sleeves.md, operator answer 5); counts only";
 
@@ -12079,6 +12080,7 @@ function sbRow(over: Partial<LabScoreboardRow> & Pick<LabScoreboardRow, "id" | "
     skip_session_date: null,
     arms: [],
     facts: [],
+    backtest: null,
     doc_path: null,
     ...over,
   };
@@ -12109,6 +12111,100 @@ const SB_LAB_AFTER_FREEZE_REASON =
 const SB_LAB_READ_REASON =
   "planned; a group whose backtest read is not written into its file by then starts on the first trading day of the month after its read, and its fidelity and edge reads move by the same amount.";
 
+/** Invented numbers in the real block's shape (pilots/lab_backtest_results.py). */
+function sbBacktest(over: Partial<LabBacktest> = {}): LabBacktest {
+  return {
+    state: "not_frozen",
+    reason: "the backtest has not been read yet",
+    outcome: null,
+    treatment: null,
+    control: null,
+    metric: null,
+    p_bar: null,
+    diff_annualized: null,
+    ci90_low: null,
+    ci90_high: null,
+    p_better: null,
+    p_worse: null,
+    start: null,
+    end: null,
+    years: null,
+    sharpe_treatment: null,
+    sharpe_control: null,
+    checks: [],
+    guards_as_of: null,
+    guards_label: null,
+    caveat: null,
+    ...over,
+  };
+}
+
+function sbChecks(beats: [boolean, string], holm: [boolean | null, string], lottery: [boolean | null, string]): LabBacktest["checks"] {
+  return [
+    { id: "gate_treatment", label: "The idea passes the quality gate", passes: true, detail: "Sharpe 0.80; DSR 0.999; worst drop -24.0%; SPY's on the same days -34.0%" },
+    { id: "gate_control", label: "Its control passes the quality gate", passes: true, detail: "Sharpe 0.70; DSR 0.998; worst drop -25.0%; SPY's on the same days -34.0%" },
+    { id: "beats_control", label: "Beats its control (one-sided p below 0.05)", passes: beats[0], detail: beats[1] },
+    { id: "holm", label: "Survives testing many ideas (Holm)", passes: holm[0], detail: holm[1] },
+    { id: "lottery", label: "Beats 90% of random strategies", passes: lottery[0], detail: lottery[1] },
+  ];
+}
+
+const SB_FROZEN: Partial<LabBacktest> = {
+  state: "frozen",
+  reason: null,
+  metric: "return_difference",
+  p_bar: 0.05,
+  start: "2010-01-04",
+  end: "2026-11-27",
+  years: 16.9,
+  sharpe_treatment: 0.8,
+  sharpe_control: 0.7,
+  guards_as_of: "2026-12-20T07:30:00+00:00",
+  guards_label: "final",
+  caveat: "candidates are symbols that exist today; see lab_README.md rule 1",
+};
+
+/** Every state: passed, not passed, waiting for its family, no answer, closed, the benchmark, an
+ *  unreadable file and (the default) not read yet; L17 has its own stricter bar. */
+const SB_BACKTESTS: Record<string, LabBacktest> = {
+  L1: sbBacktest({
+    ...SB_FROZEN, outcome: "not_passed", treatment: "managed", control: "raw", diff_annualized: -0.04, ci90_low: -0.07, ci90_high: -0.01,
+    p_better: 0.985, p_worse: 0.015,
+    checks: sbChecks([false, "p 0.9850"], [false, "p 0.9850 against 0.0500, 8 studies in the family"], [false, "-3.0% a year over its benchmark, against a bar of +5.0%"]),
+  }),
+  L3: sbBacktest({
+    ...SB_FROZEN, outcome: "passed", treatment: "quality", control: "multifactor", diff_annualized: 0.06, ci90_low: 0.03, ci90_high: 0.09,
+    p_better: 0.002, p_worse: 0.998,
+    checks: sbChecks([true, "p 0.0020"], [true, "p 0.0020 against 0.0063, 8 studies in the family"], [true, "+8.0% a year over its benchmark, against a bar of +5.0%"]),
+  }),
+  L5: sbBacktest({ state: "unavailable", reason: "the saved result is unreadable" }),
+  L6: sbBacktest({
+    ...SB_FROZEN, outcome: "pending", treatment: "low_vol", control: "equal_weight", metric: "alpha", diff_annualized: 0.03, ci90_low: 0.01, ci90_high: 0.05,
+    p_better: 0.02, p_worse: 0.98, guards_label: "provisional (3 of 8 frozen)",
+    checks: sbChecks(
+      [true, "p 0.0200"],
+      [null, "p 0.0200 against 0.0071, 8 studies in the family; not final until the whole family is read"],
+      [null, "unavailable: L9's read is not frozen yet"]
+    ),
+  }),
+  L8: sbBacktest({
+    ...SB_FROZEN, outcome: "not_measurable", reason: "an arm never held a name", treatment: "cheap", control: "equal_weight",
+    start: null, end: null, years: null, sharpe_treatment: null, sharpe_control: null,
+    checks: sbChecks([false, ""], [null, "not measured"], [null, "not measured"]).map((c) =>
+      c.id === "beats_control" ? { ...c, passes: null, detail: "an arm never held a name" } : c
+    ),
+  }),
+  L9: sbBacktest({ state: "benchmark", reason: "the luck benchmark the other studies are measured against: it cannot pass or fail" }),
+  L10: sbBacktest({ state: "closed", reason: "closed on 2026-12-02 before any backtest: too few companies had net insider buying (a median of 23 a quarter, 25 required)" }),
+  L17: sbBacktest({
+    ...SB_FROZEN, outcome: "not_passed", treatment: "patient_losers", control: "losers", p_bar: 0.05 / 3, diff_annualized: 0.02,
+    ci90_low: 0, ci90_high: 0.04, p_better: 0.03, p_worse: 0.97,
+    checks: sbChecks([false, "p 0.0300"], [false, "p 0.0300 against 0.0167, 1 study in the family"], [true, "+6.0% a year over its benchmark, against a bar of +5.0%"]).map((c) =>
+      c.id === "beats_control" ? { ...c, label: "Beats its control (one-sided p below 0.0167)" } : c
+    ),
+  }),
+};
+
 function sbLabStudy(
   id: string,
   title: string,
@@ -12124,7 +12220,7 @@ function sbLabStudy(
     group: "studies",
     tests: `${title} (${arms.map(([a]) => a).join(" vs ")}).`,
     control: control
-      ? { id: control, label: control, reason: "d_t is read against it at the pre-registered read; no comparison before" }
+      ? { id: control, label: control, reason: "paper results are read against it at the pre-registered read; no comparison before" }
       : { id: null, label: null, reason: "no paper control: backtest only" },
     status: "not_started",
     status_reason: `${id}: paper from 2026-12-01 if both arms pass the gate`,
@@ -12133,6 +12229,7 @@ function sbLabStudy(
     n_unit: "trades",
     planned: "the full backtest, and 12 months of paper days",
     realized_pnl_reason: SB_LAB_PNL,
+    backtest: SB_BACKTESTS[id] ?? sbBacktest(),
     readable_on: { date: SB_LAB_READ_FIDELITY, kind: "fidelity read", latest: SB_LAB_READ_EDGE, reason: SB_LAB_READ_REASON },
     reads: [
       { kind: "fidelity read", date: SB_LAB_READ_FIDELITY },
@@ -12206,6 +12303,18 @@ const SB_LAB_ROWS: LabScoreboardRow[] = [
     reads: [],
     arms: [],
   }),
+  sbLabStudy("L10", "insider purchase and selling counts (entry tilt and exit flag)", [], "l10_insider", null, {
+    tests: "insider purchase and selling counts (entry tilt and exit flag) (backtest only).",
+    status: "backtest_only",
+    status_reason: "backtest only: this study has no paper sleeve",
+    n_closed: null,
+    n_open: null,
+    counts_reason: "no paper sleeve",
+    planned: null,
+    readable_on: { date: null, kind: null, latest: null, reason: "no paper read planned" },
+    reads: [],
+    arms: [],
+  }),
   ...(["equal_weight", "random"] as const).map((c) =>
     sbRow({
       id: `lab/control/${c}`,
@@ -12226,6 +12335,30 @@ const SB_LAB_ROWS: LabScoreboardRow[] = [
       doc_path: "docs/experiments/lab_README.md",
     })
   ),
+];
+
+/** F1 and F2 (pilots/lab_scoreboard.py::_forecast_row): F1 before its read, F2 after it. */
+const SB_FORECAST_ROWS: LabScoreboardRow[] = [
+  sbRow({
+    id: "F1", kind: "standalone_study", label: "F1: better volatility forecasts",
+    tests: "Do other volatility models forecast the next five days better than the one Stockpy uses today?",
+    control: { id: null, label: "gjr (the live model)", reason: null },
+    status: "not_started", status_reason: "scored once, on its read date", counts_reason: "a forecast study: no trades",
+    realized_pnl_reason: "a forecast study: nothing is traded",
+    readable_on: { date: "2027-01-15", kind: "read", latest: null, reason: "its registered read, on or after this date" },
+    reads: [{ kind: "read", date: "2027-01-15" }],
+    doc_path: "docs/experiments/f1_volatility.md",
+  }),
+  sbRow({
+    id: "F2", kind: "standalone_study", label: "F2: better price-forecast bands",
+    tests: "Do self-correcting bands hold the real price 90% of the time, as a 90% band should?",
+    control: { id: null, label: "mc (today's bands)", reason: null },
+    status: "decided", status_reason: "its result is saved; see the study file", counts_reason: "a forecast study: no trades",
+    realized_pnl_reason: "a forecast study: nothing is traded",
+    readable_on: { date: null, kind: "read", latest: null, reason: "its registered read, on or after this date" },
+    reads: [{ kind: "read", date: "2027-01-15" }],
+    doc_path: "docs/experiments/f2_bands.md",
+  }),
 ];
 
 function sbArm(arm: string, role: "control" | "treatment", closed: number, open: number, extra: Partial<LabScoreboardRow["arms"][number]> = {}): LabScoreboardRow["arms"][number] {
@@ -12555,12 +12688,12 @@ export const MOCK_LAB_SCOREBOARD: LabScoreboardSnapshot = {
     },
     {
       kind: "standalone_study",
-      label: "Options and agent studies",
-      blurb: "Two pre-registered paper studies with their own records: selling SPY options, and an AI agent's stock picks.",
+      label: "Options, agent and forecast studies",
+      blurb: "Pre-registered studies outside the lab: selling SPY options, an AI agent's stock picks, and two forecast studies.",
       available: true,
       reason: null,
       switches: SB_SWITCHES.standalone_study,
-      rows: SB_STANDALONE_ROWS,
+      rows: [...SB_STANDALONE_ROWS, ...SB_FORECAST_ROWS],
     },
   ],
 };
@@ -12658,6 +12791,7 @@ export const MOCK_LAB_SCOREBOARD_DEGRADED: LabScoreboardSnapshot = (() => {
             facts: [],
           },
           SB_STANDALONE_ROWS[1],
+          ...SB_FORECAST_ROWS,
         ],
       },
     ],

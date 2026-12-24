@@ -6618,6 +6618,45 @@ export interface LabScoreboardFact {
   reason: string | null;
 }
 
+/** One pass condition of a finished lab backtest. `passes` null = not measured or not final yet. */
+export interface LabBacktestCheck {
+  id: string;
+  label: string;
+  passes: boolean | null;
+  detail: string | null;
+}
+
+/** A lab study's finished backtest (pilots/lab_backtest_results.py), copied from its write-once
+ *  saved read. Every number is null unless `state` is "frozen". Fractions, not percent. */
+export interface LabBacktest {
+  /** "closed" = it will never be read (closed, or a final data-check STOP); "benchmark" = the luck
+   *  benchmark (L9), which cannot pass or fail. */
+  state: "frozen" | "not_frozen" | "closed" | "benchmark" | "unavailable";
+  reason: string | null;
+  /** "not_measurable" = the finished read has no p-value or no gate result, and it is never re-run. */
+  outcome: "passed" | "not_passed" | "pending" | "not_measurable" | null;
+  treatment: string | null;
+  control: string | null;
+  /** What `diff_annualized` is: the plain yearly return gap, or the gap after adjusting for market risk. */
+  metric: "return_difference" | "alpha" | null;
+  /** The study's own one-sided bar for `p_better` (0.05; stricter for L17). */
+  p_bar: number | null;
+  diff_annualized: number | null;
+  ci90_low: number | null;
+  ci90_high: number | null;
+  p_better: number | null;
+  p_worse: number | null;
+  start: string | null;
+  end: string | null;
+  years: number | null;
+  sharpe_treatment: number | null;
+  sharpe_control: number | null;
+  checks: LabBacktestCheck[];
+  guards_as_of: string | null;
+  guards_label: string | null;
+  caveat: string | null;
+}
+
 export interface LabScoreboardRow {
   id: string;
   kind: LabScoreboardKind;
@@ -6649,6 +6688,8 @@ export interface LabScoreboardRow {
   arms: LabScoreboardArm[];
   /** Operating counts (the options and agent studies); [] on every other row. */
   facts: LabScoreboardFact[];
+  /** Lab study rows only; null on every other row (controls included). */
+  backtest: LabBacktest | null;
   doc_path: string | null;
 }
 
