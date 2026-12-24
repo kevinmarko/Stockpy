@@ -1597,5 +1597,12 @@ started at 14:03 and 6 s after it at 15:03. No symbol was asked twice.
 three minutes older than before, still inside the 480 s window. Paper fills ask for their own fresh quote, as before. A cycle
 so slow that a later step runs more than 480 s after the prewarm asks for those quotes again.
 
+**Not extended to the advisory step (2026-12-24).** The operator OK'd fetching its quotes the same way, but measuring
+first showed no need. The 96 to 152 advisory `/quote`s per cycle on 12-23 (10:03 to 15:03 ET, step 28 to 42 s) came from
+`pipeline/advisory_quote_set.py` failing open: `agentic_holdings.json` had been stale since the agents' login lapsed, so
+every symbol got a live quote. With a fresh file (from 16:03 ET) it is 25 to 43 requests and the step takes 6 to 16 s.
+A prewarm would save at most about 10 s and make the queue's `decision_price` older. If the step is slow again, look for
+the "could not build the candidate set" warning first: it means the rh-* agents have stopped refreshing that file.
+
 Tests: `tests/test_paper_mark_prewarm.py`. Measure with the `cycle-profile` skill: the Strategy phases line's `post`
 should fall from 16-30 s to a few seconds, with the cycle's `/quote` count unchanged.
