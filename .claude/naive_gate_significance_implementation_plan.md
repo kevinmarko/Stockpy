@@ -22,11 +22,27 @@ For one (symbol, horizon h) cell a model is admitted when **all** hold:
 - `FORECAST_NAIVE_GATE_MAX_P_VALUE = 1.0` skips condition 3 and restores the old rule exactly.
 
 ## Acceptance check (fixed here, simulated data only)
-No-skill models on the boundary of the null (forecast = naive + small noise unrelated to the outcome, so expected
-loss difference is ~0), 4 models per cell, h = 10 and 30, n = 60h days, returns i.i.d. normal and GARCH-type with
-Student-t(5) shocks. The share of cells that admit any model must be **<= 7.5%** under the new rule in every
-setting (nominal 5% plus simulation and small-sample slack). Report the old rule's share next to it, and the new
-rule's power for a model with real skill. If it fails, alpha is not tuned to pass: the rule is reconsidered and the change noted here.
+Amended 2026-12-23 after a Fable review of the text above, still before any result:
+
+- `har_t_test`'s own p is two-sided. Take its `t` and `dof`: `p_one = StudentT(dof).cdf(t)`; pass when
+  `p_one <= alpha / m`. A NaN `t` fails. (One-sided 0.05 is laxer than a two-sided DM test at 0.05.)
+- `d` uses exactly the scored pairs behind the medians (after the `min_price` and positive-price filters), one per day.
+- No-skill cases, 4 models per cell, h = 10 and 30, n = 60h days, 2,000 cells per setting, fixed seed, daily returns
+  i.i.d. normal and GARCH(1,1) with Student-t(5) shocks:
+  A. *Exact boundary*: model error = |x'|, the overlapping h-day log return of an independent path of the same
+     process, so E[d] = 0 and d carries the full overlap.
+  B. *Naive plus noise*: noise sd 0.25, 0.5, 1.0 x the h-day return sd, i.i.d. and AR(1) 0.9 across days.
+- Bar: the share of cells admitting any of the 4 models is **<= 7.5%** for conditions 1+3 alone **and** for the full
+  rule, in every setting. Report the old rule's share next to it and the new rule's power for real skill.
+- If it fails, alpha is not tuned to pass: the rule is reconsidered and the change noted here.
+
+### First run: failed, rule reconsidered (2026-12-23)
+Seed 20261223, 2,000 cells: 27 of 28 no-skill settings were at or under 7.4%, but the exact boundary at h = 10 with
+GARCH-type returns admitted 19.2% of cells. Cause: volatility clusters for months, so `d` is correlated over far more
+than the h days of overlap, and B = n // 2h assumes it is not. Alpha is unchanged. **Correction, written before the
+second run:** the test's dependence length is `max(h, 60)` trading days (a quarter; `VOL_CLUSTER_DAYS`), so
+B = n // (2 x max(h, 60)) and at least 240 daily pairs are needed. The second run uses a new seed (20261224) and the
+same cases and bar.
 
 ## Known limits
 - The gate is re-evaluated daily, so 5% is the chance on a given day, not over years.
