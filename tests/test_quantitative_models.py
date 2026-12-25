@@ -16,6 +16,7 @@ from datetime import datetime
 from dto_models import MarketBarDTO, FundamentalDataDTO, MacroEconomicDTO
 from data_engine import MockDataEngine
 from processing_engine import ProcessingEngine
+from tests.lookahead_check import make_synthetic_ohlcv
 from settings import settings
 from strategy_engine import StrategyEngine
 
@@ -755,53 +756,54 @@ def test_macd_gap_shock_volatility():
     assert max_consecutive <= 1, f"False crossover sustained for {max_consecutive} periods after mean reversion"
 
 
-def test_lookahead_bias_prevention():
+def test_lookahead_bias_prevention(monkeypatch):
+    """No indicator ``ProcessingEngine`` computes for day t may depend on a later day.
+
+    The engine returns only the latest row, which cannot show a look-ahead: there is nothing after
+    it to read. So this keeps the full indicator table the engine builds on the way (it passes it
+    through ``calculate_momentum_metrics``), then changes every bar from ``cut`` onward and requires
+    every earlier row to be bit-identical.
     """
-    Asserts strict boundary conditions: Indicators at time 't' must NEVER 
-    be mathematically influenced by the price at time 't+1'.
-    """
-    # 1. Create a baseline array
-    prices_base = [50.0] * 30
-    
-    # 2. Inject a future shock exactly at index 20
-    prices_shock = [50.0] * 30
-    prices_shock[20] = 200.0
-    
-    # 3. Inject both via MockDataEngine to compare
-    mock_base = MockDataEngine(preset_prices=prices_base)
-    mock_shock = MockDataEngine(preset_prices=prices_shock)
-    
-    df_base = mock_base.fetch_technical_raw(['AAPL'])['AAPL']
-    df_shock = mock_shock.fetch_technical_raw(['AAPL'])['AAPL']
-    
-    try:
-        import pandas_ta as ta
-    except ImportError:
-        import pandas_ta_classic as ta
-    
-    # Calculate indicators on both series
-    df_base['RSI'] = ta.rsi(df_base['Close'], length=14)
-    macd_base = ta.macd(df_base['Close'], fast=12, slow=26, signal=9)
-    if macd_base is not None:
-        df_base['MACD_Line'] = macd_base['MACD_12_26_9']
-        df_base['MACD_Signal'] = macd_base['MACDs_12_26_9']
-        
-    df_shock['RSI'] = ta.rsi(df_shock['Close'], length=14)
-    macd_shock = ta.macd(df_shock['Close'], fast=12, slow=26, signal=9)
-    if macd_shock is not None:
-        df_shock['MACD_Line'] = macd_shock['MACD_12_26_9']
-        df_shock['MACD_Signal'] = macd_shock['MACDs_12_26_9']
-        
-    # Assert that before index 20, the calculated values are identical
-    for i in range(20):
-        if not pd.isna(df_base['RSI'].iloc[i]):
-            assert math.isclose(df_base['RSI'].iloc[i], df_shock['RSI'].iloc[i], abs_tol=1e-5), (
-                f"RSI lookahead bias detected at index {i}"
-            )
-        if macd_base is not None and not pd.isna(df_base['MACD_Line'].iloc[i]):
-            assert math.isclose(df_base['MACD_Line'].iloc[i], df_shock['MACD_Line'].iloc[i], abs_tol=1e-5), (
-                f"MACD lookahead bias detected at index {i}"
-            )
+    engine = ProcessingEngine()
+    frames = []
+    real_momentum = engine.calculate_momentum_metrics
+
+    def keep_frame(df):
+        frames.append(real_momentum(df))
+        return frames[-1]
+
+    monkeypatch.setattr(engine, "calculate_momentum_metrics", keep_frame)
+
+    # 300 bars: ROC_12M needs 253 and SMA_200 needs 200 before they have any value.
+    base = make_synthetic_ohlcv(periods=300, seed=7)
+    cut = 270
+    shocked = base.copy()
+    shocked.loc[shocked.index[cut]:, ["Open", "High", "Low", "Close"]] *= 4.0
+    shocked.loc[shocked.index[cut]:, "Volume"] *= 10.0
+
+    for bars in (base, shocked):
+        engine.calculate_technical_metrics({"AAPL": bars.copy()})
+    before, after = frames
+
+    # Every column the engine added, so a new indicator is covered without editing this test.
+    indicators = [c for c in before.columns if c not in base.columns]
+    expected = {
+        "RSI", "RSI_2", "MACD_Line", "MACD_Signal", "ATR", "SMA_5", "SMA_50", "SMA_200",
+        "Vol_20", "Vol_50", "Vol_Ratio", "ROC_5", "ROC_20", "Aroon_Up", "Aroon_Down",
+        "Aroon_Oscillator", "Coppock_Curve", "Chandelier_Exit", "ROC_12M", "ROC_6M",
+        "Realized_Vol_60D", "Momentum_Vol_Scaled",
+    }
+    assert expected <= set(indicators)
+
+    for column in indicators:
+        past = before[column].iloc[:cut]
+        # Guards against a test that compares nothing: there must be values before the cut,
+        # and the change must actually move this column after it.
+        assert past.notna().any(), f"{column}: nothing to compare before the cut"
+        assert not before[column].iloc[cut:].equals(after[column].iloc[cut:]), (
+            f"{column}: the changed bars had no effect, so this proves nothing"
+        )
+        pd.testing.assert_series_equal(past, after[column].iloc[:cut], check_exact=True)
 
 
 def test_evaluation_engine_evaluate_portfolio():
