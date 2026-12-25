@@ -1,6 +1,7 @@
 import pandas as pd
 import numpy as np
 from typing import Callable, Any, Union, Optional
+from unittest import mock
 
 
 def make_synthetic_ohlcv(periods: int, seed: Optional[int] = None, end: str = "2026-06-24") -> pd.DataFrame:
@@ -28,6 +29,24 @@ def make_synthetic_ohlcv(periods: int, seed: Optional[int] = None, end: str = "2
     )
 
 
+def engine_indicator_frame(engine: Any, bars: pd.DataFrame) -> pd.DataFrame:
+    """``bars`` plus every indicator column ``ProcessingEngine`` computes for it, one row per day.
+
+    ``calculate_technical_metrics`` returns only the latest row. On the way it passes the whole
+    table through ``calculate_momentum_metrics``, and that is where this takes a copy.
+    """
+    frames: list[pd.DataFrame] = []
+    real = engine.calculate_momentum_metrics
+
+    def keep(df: pd.DataFrame) -> pd.DataFrame:
+        frames.append(real(df))
+        return frames[-1]
+
+    with mock.patch.object(engine, "calculate_momentum_metrics", keep):
+        engine.calculate_technical_metrics({"AAPL": bars.copy()})
+    return frames[0]
+
+
 def verify_no_lookahead(
     func: Callable[[Union[pd.Series, pd.DataFrame], int], Any],
     data: Union[pd.Series, pd.DataFrame],
@@ -36,6 +55,9 @@ def verify_no_lookahead(
     """
     Given a function func(data, t) -> signal, perturb data at indices > t
     and assert that the returned signal is unchanged.
+
+    ``func`` must hand ALL of ``data`` to the code under test and read the answer at ``t``. If it
+    cuts ``data`` to ``t`` first, the perturbed rows never reach the code and the check cannot fail.
     """
     # 1. Run func on original data at index t
     original_signal = func(data, t)
@@ -57,7 +79,7 @@ def verify_no_lookahead(
     
     # 4. Assert equality (accounting for float tolerance or NaN)
     if pd.isna(original_signal) and pd.isna(perturbed_signal):
-        return True
+        raise AssertionError(f"nothing to compare: the value at t={t} is missing in both runs")
     
     if isinstance(original_signal, (float, int, np.number)) and isinstance(perturbed_signal, (float, int, np.number)):
         return bool(np.isclose(original_signal, perturbed_signal, equal_nan=True))
