@@ -595,7 +595,7 @@ def _triggers(w3):
 
 
 def test_the_scheduler_gives_each_group_its_bars_and_its_own_caches():
-    assert ls.GROUP_ORDER[-4:] == (*STUDIES, "l17")
+    assert ls.GROUP_ORDER[-7:] == (*STUDIES, "l17", "l18", "l19", "l20")
     assert {ls.BARS_FAMILY[s] for s in STUDIES} == {"from2004"} == {ls.BARS_FAMILY["l7"]}
     s = ls.Scheduler(output_dir=Path("/nonexistent/out"), cache_dir=Path("/c"), now_utc=None, runner=None,
                      notifier=None, candidates_reader=lambda: [])

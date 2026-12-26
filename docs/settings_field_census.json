@@ -1,6 +1,6 @@
 {
   "meta": {
-    "git_commit": "8fe799f55b72ca5710b0d3dc7bbe24810edcf2cc",
+    "git_commit": "f0e8c2768219f50154f53002b0a44f31919df113",
     "generator": "scripts/measure_settings_census.py"
   },
   "field_types": {
@@ -3446,7 +3446,7 @@
     }
   ],
   "read_forms": {
-    "files_scanned": 553,
+    "files_scanned": 560,
     "files_unparseable_count": 0,
     "files_unparseable": [],
     "distinct_settings_aliases_found": [
@@ -3479,10 +3479,10 @@
     ],
     "distinct_settings_alias_count": 26,
     "form_a_attribute": {
-      "total_reads": 986,
+      "total_reads": 988,
       "distinct_fields": 299,
       "counts": {
-        "OUTPUT_DIR": 165,
+        "OUTPUT_DIR": 167,
         "LOCAL_DATA_ROOT": 47,
         "SIGNAL_WEIGHTS": 24,
         "DISABLED_SIGNAL_MODULES": 18,
@@ -4242,7 +4242,7 @@
         },
         {
           "file": "pilots/lab_scoreboard.py",
-          "line": 957,
+          "line": 998,
           "expr": "getattr(_s, name, None)"
         },
         {

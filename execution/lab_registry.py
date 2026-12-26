@@ -269,6 +269,22 @@ LAB_STUDIES: Tuple[LabStudy, ...] = (
         _REGISTERED_START, _REGISTERED_FIDELITY, _REGISTERED_EDGE,
         "every weekly signal of the 2005 to 2026 backtest, and 12 months of paper days",
     ),
+    # Wave 5 (operator, 2026-12-26: "Build all three"). Backtest only, each against its own ranked pool.
+    LabStudy(
+        "L18", "l18_cash_profitability", "cash profitability",
+        "docs/experiments/l18_cash_profitability.md", STATUS_BACKTEST_ONLY, "2026-12-26",
+        (), None, None, None, None, None, None, None,
+    ),
+    LabStudy(
+        "L19", "l19_volume_trend", "declining trading volume",
+        "docs/experiments/l19_volume_trend.md", STATUS_BACKTEST_ONLY, "2026-12-26",
+        (), None, None, None, None, None, None, None,
+    ),
+    LabStudy(
+        "L20", "l20_profitable_low_issuance", "profitable companies that issue few shares",
+        "docs/experiments/l20_profitable_low_issuance.md", STATUS_BACKTEST_ONLY, "2026-12-26",
+        (), None, None, None, None, None, None, None,
+    ),
 )
 
 SHARED_CONTROLS: Tuple[SharedControl, ...] = (
@@ -279,13 +295,15 @@ SHARED_CONTROLS: Tuple[SharedControl, ...] = (
         # Backtest-only studies sit here, not in primary_for, even when their
         # primary d_t reads against this book (L11): primary_for pins the
         # study's ``primary_control``, which a backtest-only study leaves unset.
-        secondary_for=("L7", "L9", "L11", "L12", "L13", "L14", "L15", "L16", "L17"),
+        secondary_for=("L7", "L9", "L11", "L12", "L13", "L14", "L15", "L16", "L17",
+                       "L18", "L19", "L20"),
     ),
     SharedControl(
         RANDOM_CONTROL_SLEEVE_ID,
         "100 random names, monthly: a sanity floor for every stock group, never a primary comparison",
         primary_for=(),
-        secondary_for=("L1", "L2", "L3", "L5", "L6", "L7", "L8", "L11", "L12", "L13", "L14", "L15", "L16", "L17"),
+        secondary_for=("L1", "L2", "L3", "L5", "L6", "L7", "L8", "L11", "L12", "L13", "L14", "L15", "L16", "L17",
+                       "L18", "L19", "L20"),
     ),
 )
 

@@ -25,7 +25,7 @@ mismatched input never passes.
 
 Usage::
 
-    python -m scripts.lab_guards [--output-dir DIR] [--json] [--family wave1|wave2|wave3|wave4]
+    python -m scripts.lab_guards [--output-dir DIR] [--json] [--family wave1|wave2|wave3|wave4|wave5]
 """
 from __future__ import annotations
 
@@ -64,21 +64,25 @@ WAVE3_GROUP_FILES: Tuple[str, ...] = ("l14_residual_reversal", "l15_earnings_cyc
 #: third loser study on the same bars, so its one test uses alpha 0.05 / 3 (:data:`FAMILY_ALPHA`).
 #: No later group joins this family.
 WAVE4_GROUP_FILES: Tuple[str, ...] = ("l17_low_turnover_reversal",)
+#: Wave 5's own Holm family (m = 3), registered 2026-12-26 before its code (lab_README.md, note "wave 5
+#: registered"). Same rules as wave 3, the STOP included.
+WAVE5_GROUP_FILES: Tuple[str, ...] = ("l18_cash_profitability", "l19_volume_trend", "l20_profitable_low_issuance")
 #: The families, by label. ``guard_report`` picks one from the read it is given.
 FAMILIES: Dict[str, Tuple[str, ...]] = {"wave1": GUARD_GROUP_FILES, "wave2": WAVE2_GROUP_FILES,
-                                        "wave3": WAVE3_GROUP_FILES, "wave4": WAVE4_GROUP_FILES}
+                                        "wave3": WAVE3_GROUP_FILES, "wave4": WAVE4_GROUP_FILES,
+                                        "wave5": WAVE5_GROUP_FILES}
 #: A family's own Holm alpha where it is not ``lab_stats.HOLM_ALPHA`` (0.05).
 FAMILY_ALPHA: Dict[str, float] = {"wave4": lab_stats.HOLM_ALPHA / 3}
 #: The families whose reads carry their own 200-draw lottery (always under
-#: ``guard_inputs.wave2_lottery``: waves 3 and 4 use wave 2's registered table, so they keep
+#: ``guard_inputs.wave2_lottery``: waves 3 to 5 use wave 2's registered table, so they keep
 #: the key), take the pre-freeze check (``lab_backtest.wave2_freeze_problems``), never
 #: use L9's window, and get provisional/final Holm labels and a family-final line. The
 #: one place that says so: the scheduler and the runner read it through
 #: :func:`carries_own_lottery`.
-OWN_LOTTERY_FAMILIES: Tuple[str, ...] = ("wave2", "wave3", "wave4")
+OWN_LOTTERY_FAMILIES: Tuple[str, ...] = ("wave2", "wave3", "wave4", "wave5")
 #: The families whose registrations say a STOP in the coverage means the read never runs
 #: (:func:`coverage_stop`). Wave 2's L11 keeps its own ``stop_rule`` block, not read here.
-STOP_FAMILIES: Tuple[str, ...] = ("wave3",)
+STOP_FAMILIES: Tuple[str, ...] = ("wave3", "wave5")
 #: The operator's ``--release-short`` record, written by ``scripts/lab_scheduler.py``.
 RELEASES_FILE = "lab_scheduler_releases.json"
 #: A read's ``primary_read.metric`` when its primary metric is alpha against the control.
@@ -92,11 +96,14 @@ BOUNDS_LINE = ("false-adoption bound: within a family <= 5% (Holm, alpha 0.05); 
 #: L17's own line (lab_README.md, 2026-12-23): the earlier families' reads keep the one above.
 FAMILY_BOUNDS: Dict[str, str] = {
     "wave4": "false-adoption bound: L17's own <= 1.67% (one test, alpha 0.05 / 3); across the four families "
-             "(L1 to L8, L11 to L13, L14 to L16 and L17) <= 16.7% (union bound)"}
+             "(L1 to L8, L11 to L13, L14 to L16 and L17) <= 16.7% (union bound)",
+    "wave5": "false-adoption bound: within the family <= 5% (Holm, alpha 0.05); across the five families "
+             "(L1 to L8, L11 to L13, L14 to L16, L17 and L18 to L20) <= 21.7% (union bound). Neither covers the "
+             "screen of 206 published signals these three came from"}
 
 
 def family_of(name: Optional[str]) -> Optional[str]:
-    """``"wave1"`` to ``"wave4"`` for a study file name in a Holm family, else ``None``."""
+    """``"wave1"`` to ``"wave5"`` for a study file name in a Holm family, else ``None``."""
     for fam, names in FAMILIES.items():
         if name in names:
             return fam
@@ -179,7 +186,7 @@ def coverage_short(record: Dict[str, Any]) -> int:
 
 def coverage_stop(output_dir: Path, name: Optional[str]) -> Optional[Dict[str, Any]]:
     """The STOP verdict of ``name``'s **frozen** coverage (``{"reasons", "frozen_at"}``), or
-    ``None``. Only wave 3 (:data:`STOP_FAMILIES`): the coverage is write-once, so a STOP in it
+    ``None``. Only waves 3 and 5 (:data:`STOP_FAMILIES`): the coverage is write-once, so a STOP in it
     is permanent and the read never runs. Only a real ``True`` counts: an unreadable file or a
     missing verdict is not a STOP (the group stays unresolved). A STOP counted on a short
     universe is not final either, until the operator accepts that coverage with
@@ -367,7 +374,7 @@ def guard_report(output_dir: Path,
     (``stopped``, ``stop_reasons``) and the report lists it (``stopped``).
     """
     if current is not None and family_of(current[0]) is None:
-        raise ValueError(f"{current[0]} is not in a Holm family (L1 to L8, L11 to L13, L14 to L16, or L17)")
+        raise ValueError(f"{current[0]} is not in a Holm family (L1 to L8, L11 to L13, L14 to L16, L17, or L18 to L20)")
     if family is not None and family not in FAMILIES:
         raise ValueError(f"family must be one of {', '.join(FAMILIES)}")
     if current is not None and family is not None and family != family_of(current[0]):
@@ -384,7 +391,7 @@ def guard_report(output_dir: Path,
     own_lottery = family in OWN_LOTTERY_FAMILIES
     if not own_lottery:
         lottery, lottery_error = read_frozen(output_dir, LOTTERY_FILE)
-    else:  # waves 2 to 4 carry the 200-draw table's result in each read; L9's is not used
+    else:  # waves 2 to 5 carry the 200-draw table's result in each read; L9's is not used
         lottery, lottery_error = None, None
 
     stops = {name: st for name in names_in_family if reports[name] is None and notes[name] is None
@@ -530,7 +537,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p.add_argument("--json", action="store_true")
     p.add_argument("--family", choices=sorted(FAMILIES), default="wave1",
                    help="the Holm family to report: wave1 (L1 to L8, the default), wave2 (L11 to L13), "
-                        "wave3 (L14 to L16) or wave4 (L17)")
+                        "wave3 (L14 to L16), wave4 (L17) or wave5 (L18 to L20)")
     args = p.parse_args(argv)
     guards = guard_report(args.output_dir or default_output_dir(), family=args.family)
     if args.json:

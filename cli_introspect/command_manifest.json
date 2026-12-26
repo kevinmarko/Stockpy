@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-11-21T21:10:43.189209+00:00",
+  "generated_at": "2026-12-26T18:33:11.925260+00:00",
   "command_count": 16,
   "dead_letters": [],
   "commands": [
@@ -621,6 +621,19 @@
           "arg_kind": "optional",
           "metavar": null,
           "takes_value": false
+        },
+        {
+          "name": "--force",
+          "aliases": [
+            "--force"
+          ],
+          "description": "Let FMP bar downloads run in daytime (04:00-20:00 ET on weekdays). Bulk FMP jobs otherwise run 20:00-04:00 ET on weekdays and any time on weekends; the byte budget still applies. Logged.",
+          "default": false,
+          "choices": null,
+          "required": false,
+          "arg_kind": "optional",
+          "metavar": null,
+          "takes_value": false
         }
       ],
       "positionals": [],
@@ -800,6 +813,19 @@
           "arg_kind": "optional",
           "metavar": null,
           "takes_value": true
+        },
+        {
+          "name": "--recompute",
+          "aliases": [
+            "--recompute"
+          ],
+          "description": "Recompute and overwrite report dates already stored from an earlier EDGAR run (default: skip them). Use after a fix to the EDGAR computation itself, e.g. the multi-class share-count fix.",
+          "default": false,
+          "choices": null,
+          "required": false,
+          "arg_kind": "optional",
+          "metavar": null,
+          "takes_value": false
         }
       ],
       "positionals": [],

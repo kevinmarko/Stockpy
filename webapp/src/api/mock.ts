@@ -12330,7 +12330,7 @@ const SB_LAB_ROWS: LabScoreboardRow[] = [
       sleeve_id: `lab/control/${c}`,
       tests: c === "equal_weight" ? "Shared control: every universe member, equal weight, monthly." : "Shared control: 100 random names, monthly: a sanity floor for every stock group, never a primary comparison.",
       is_control: true,
-      control: { id: null, label: "this row is the control", reason: c === "equal_weight" ? "primary for L5, L6, L8; also used by L7, L9, L11, L12, L13, L14, L15, L16, L17" : "sanity floor; also used by L1, L2, L3, L5, L6, L7, L8, L11, L12, L13, L14, L15, L16, L17" },
+      control: { id: null, label: "this row is the control", reason: c === "equal_weight" ? "primary for L5, L6, L8; also used by L7, L9, L11, L12, L13, L14, L15, L16, L17, L18, L19, L20" : "sanity floor; also used by L1, L2, L3, L5, L6, L7, L8, L11, L12, L13, L14, L15, L16, L17, L18, L19, L20" },
       status: "not_started",
       status_reason: "paper from 2026-12-01",
       n_closed: 0,

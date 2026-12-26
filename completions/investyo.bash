@@ -65,12 +65,12 @@ _investyo_complete() {
     prompt_registry/verify) kind='opts'; cands=() ;;
     prompt_registry/publish) kind='opts'; cands=(--version -v --author --notes) ;;
     preflight_check.py) kind='opts'; cands=(--json --skip --fire-alerts --validation-staleness-only) ;;
-    scripts.refresh_validations) kind='opts'; cands=(--strategies --start --end --output-dir --n-cpcv-splits --n-test-splits --workers -w --json) ;;
+    scripts.refresh_validations) kind='opts'; cands=(--strategies --start --end --output-dir --n-cpcv-splits --n-test-splits --workers -w --json --force) ;;
     daily_briefing.py) kind='opts'; cands=(--output-dir --print) ;;
     track_record_status.py) kind='opts'; cands=(--output-dir --json) ;;
     database_setup.py) kind='opts'; cands=() ;;
     repair_price_bars_adjustment.py) kind='opts'; cands=(--tickers --random --source --dry-run) ;;
-    backfill_edgar_fundamentals.py) kind='opts'; cands=(--tickers --since) ;;
+    backfill_edgar_fundamentals.py) kind='opts'; cands=(--tickers --since --recompute) ;;
     backfill_news_history.py) kind='opts'; cands=(--tickers --months) ;;
     backfill_news_history_from_audit.py) kind='opts'; cands=(--tickers --months) ;;
     backfill_sentiment_history.py) kind='opts'; cands=(--tickers --months --sources --max-seconds-per-symbol) ;;

@@ -270,8 +270,8 @@ def test_the_other_families_keep_alpha_and_bounds(tmp_path):
         assert g["alpha"] == 0.05 and g["bounds"] == lg.BOUNDS_LINE and "alpha = 0.05;" in lg.guard_lines(g)[0]
 
 
-def test_the_scheduler_runs_l17_last_on_l5s_bars_and_a_family_of_one_has_no_family_final(tmp_path):
-    assert ls.GROUP_ORDER[-1] == "l17" and ls.BARS_FAMILY["l17"] == ls.BARS_FAMILY["l5"] == "from2005"
+def test_the_scheduler_runs_l17_after_wave_3_on_l5s_bars_and_a_family_of_one_has_no_family_final(tmp_path):
+    assert ls.GROUP_ORDER[-5:] == ("l16", "l17", "l18", "l19", "l20") and ls.BARS_FAMILY["l17"] == ls.BARS_FAMILY["l5"] == "from2005"
     assert bt.DEFAULT_STARTS["l17"] == bt.DEFAULT_STARTS["l5"] == "2005-01-01"
     assert ls.carries_own_lottery("l17") and lg.family_of(GROUP) not in lg.STOP_FAMILIES
     path = lg.frozen_path(tmp_path, GROUP)

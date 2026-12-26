@@ -63,7 +63,8 @@ def test_unusable_vendor_rows_refuse_the_coverage_pass(w3, small, capsys, study,
 
 
 def test_the_floors_are_far_below_real_levels_and_pass_a_plain_input(w3, small, capsys):
-    assert {k: v[1] for k, v in bt.WAVE3_INPUT_FLOORS.items()} == {"l14": 0.60, "l15": 0.50, "l16": 0.25}
+    assert {k: v[1] for k, v in bt.WAVE3_INPUT_FLOORS.items()} == {"l14": 0.60, "l15": 0.50, "l16": 0.25,
+                                                                  "l18": 0.50, "l19": 0.50, "l20": 0.50}
     # A third of the names pay nothing, a quarter are unlabelled: ordinary, not refused.
     assert _run(w3, "l16", "--coverage-only", dividends_fetch=Rows(_dividends, empty=NAMES[::3])) == 0
     capsys.readouterr()
