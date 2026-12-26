@@ -2640,19 +2640,33 @@ cd /Users/kevinlee/Stockpy-live && python3 scripts/lab_backtest.py --study l10 -
 #### 5.1b Nightly local CI (optional timer)
 
 `scripts/com.investyo.nightly-local-ci.plist` runs `scripts/nightly_local_ci.sh` every day at
-20:30 local time (22:30 until 2026-11-26), which runs `make local-ci ARGS="--profile nightly"`: the full pytest suite with
-no marker filter (network and slow tests included), the local replacement for the retired
+20:30 local time (22:30 until 2026-11-26), which runs `make local-ci ARGS="--profile nightly"`: `pip-audit`, the full pytest
+suite with no marker filter (network and slow tests included) and the coverage floor over that run, the local replacement for the retired
 `nightly.yml`. There is no GitHub Actions in this repo, so this timer is the only scheduled CI. It
 tests the checkout it is installed from exactly as it is (no fetch, pull or checkout), so install it
 from the checkout that tracks `main`. 20:30 is after the close and after the daemon's 04:00–20:00 ET
-window. The run has a 4 h budget (raised from 3 h on 2026-11-26: on the timer's 2 workers the full suite reached 99% at 3 h and timed out). It normally ends by 00:30; after the full 1 h memory-precheck wait it ends by 01:30, before the Sunday 02:00 `weekly-edgar` job and the daemon's 04:00 window. A schedule change only takes effect once the plist is reinstalled (the `sed ... | launchctl` steps above). A step that times out is sent SIGINT first and given 45 s, so pytest prints the failures it has so far (its short test summary) before the step is killed.
+window. The pytest step has a 5 h budget (3 h until 2026-11-26, 4 h until coverage was added on 2026-12-26). With the full 30-minute memory-precheck wait it ends by 02:00, before the Sunday `weekly-edgar` job and the daemon's 04:00 window. A schedule change only takes effect once the plist is reinstalled (the `sed ... | launchctl` steps above). A step that times out is sent SIGINT first and given 45 s, so pytest prints the failures it has so far (its short test summary) before the step is killed.
 Since 2026-11-25 this run is part of the pre-merge gate (CLAUDE.md, "Verification is mandatory"):
 PRs merge on targeted tests plus `--profile quick`, and this nightly run is where the full suite
 catches what those miss, so it must be installed on the Mac that tracks `main`, and a red run is
 fixed before more runtime PRs merge.
 Like every `local_ci.py` run, its pytest suite takes the machine-wide suite lock
-(`<LOCAL_DATA_ROOT>/locks/local_ci_suite.lock`), so if a PR gate is still running at 22:30 the
+(`<LOCAL_DATA_ROOT>/locks/local_ci_suite.lock`), so if a PR gate is still running at 20:30 the
 nightly run waits for it instead of running a second suite beside it.
+
+**Coverage floor and `pip-audit` (since 2026-12-26).** Until then the nightly profile ran plain
+`pytest` only, so neither check ran unless someone did a full `make local-ci`.
+
+- `nightly-coverage` checks `fail_under` (`.coveragerc`) over the whole nightly run, network and
+  slow tests included, so it is a little more forgiving than the offline-only `coverage` step of a
+  full run. It is judged whenever pytest finished (all passed, or some failed), and skipped with
+  the reason when pytest timed out or broke off. A test that hits its per-test timeout takes its
+  worker's coverage data with it, so a floor failure on such a night is worth re-checking.
+- `pip-audit` needs `uvx` and the network. uv's own installer puts `uvx` in `~/.local/bin`, which
+  the plist's `PATH` does not have, so the wrapper appends it; no plist reinstall is needed.
+- Timing: coverage made the suite about 1.65x slower on a 4-core Linux box. It has not been timed
+  on the Mac, where the 1-worker run without it took 2 h 46 min on 2026-12-25. If `nightly` reads
+  TIMEOUT, that budget is the thing to revisit.
 
 The log's short test summary lists every skipped test with its reason (`SKIPPED [n] file:line:
 reason`, from `-rfEs`), next to the `FAILED` and `ERROR` lines. A test that skips because an
@@ -2680,7 +2694,7 @@ out of RAM while test suites, webapp builds, the daemon and several agent sessio
 - **starts only when the Mac has room** (`--precheck-gib`): at least 5 GiB available
   (`NIGHTLY_CI_MIN_FREE_GIB`), macOS memory pressure "normal", and no other test suite, vitest or
   webapp build running (an agent's bare `pytest -n 3` counts, even though it skips the suite lock).
-  It looks again every minute for up to an hour (`NIGHTLY_CI_PRECHECK_WAIT_SECONDS`). If the Mac
+  It looks again every minute for up to 30 minutes (`NIGHTLY_CI_PRECHECK_WAIT_SECONDS`). If the Mac
   never frees up, nothing runs and `last_status` reads `exit=deferred`; that is not a red run, but
   a few deferred nights in a row mean the full suite is not being checked, so free the Mac up;
 - **stops itself** if free memory stays under 1 GiB or pressure turns "critical" mid-run (every

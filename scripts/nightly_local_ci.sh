@@ -8,10 +8,11 @@
 #
 #     make local-ci ARGS="--profile nightly"
 #
-# in the checkout this script lives in. That is the full pytest suite with no
-# marker filter (network + slow tests included), the local replacement for the
-# retired nightly.yml workflow. There is no GitHub Actions in this repo, by
-# standing policy; this timer is local only.
+# in the checkout this script lives in. That is pip-audit, then the full pytest
+# suite with no marker filter (network + slow tests included) and the coverage
+# floor over it, the local replacement for the retired nightly.yml workflow.
+# There is no GitHub Actions in this repo, by standing policy; this timer is
+# local only.
 #
 # It tests the checkout exactly as it is: no fetch, no pull, no checkout. A red
 # run can be upstream flake (the nightly suite hits live APIs); read the log.
@@ -37,7 +38,7 @@
 #                                             macOS memory pressure and no other test suite or
 #                                             webapp build running (default 5)
 #   --precheck-wait $NIGHTLY_CI_PRECHECK_WAIT_SECONDS   keep looking for this long (default
-#                                             3600 = until 23:30) before giving up
+#                                             1800 = until 21:00) before giving up
 # and local_ci.py's own mid-run guard kills the suite if free memory stays under 1 GiB or
 # pressure turns critical. A run the precheck gives up on is DEFERRED: nothing ran, the log and
 # last_status say why, and the job exits 0 (it is not a red run, but it is not a green one
@@ -66,6 +67,12 @@
 
 set -u
 
+# uv's own installer puts uvx in ~/.local/bin, which the plist's PATH does not have, and the
+# pip-audit step needs it. Appended, so a Homebrew or system uvx still wins.
+if [ -n "${HOME:-}" ]; then
+    export PATH="$PATH:$HOME/.local/bin"
+fi
+
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)" || exit 1
 cd "$REPO_ROOT" || exit 1
 
@@ -90,7 +97,7 @@ LOG="$LOG_DIR/nightly_ci_$STAMP.log"
 
 MAX_WORKERS="${NIGHTLY_CI_MAX_WORKERS:-2}"
 MIN_FREE_GIB="${NIGHTLY_CI_MIN_FREE_GIB:-5}"
-PRECHECK_WAIT="${NIGHTLY_CI_PRECHECK_WAIT_SECONDS:-3600}"
+PRECHECK_WAIT="${NIGHTLY_CI_PRECHECK_WAIT_SECONDS:-1800}"
 CI_ARGS="--profile nightly --max-workers $MAX_WORKERS --precheck-gib $MIN_FREE_GIB --precheck-wait $PRECHECK_WAIT"
 EX_DEFERRED=75
 

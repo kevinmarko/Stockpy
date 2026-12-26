@@ -24,11 +24,12 @@ missing ``node_modules`` is reported before the ~10-minute suites start)
     bandit            ci.yml / bandit (SAST)                    bandit -r . -x ... -ll -ii (agent worktrees excluded)
     ml-audit          ml_leakage_audit.yml                      stockpy_codebase_auditor.py
     ml-lookahead      ml_leakage_audit.yml                      pytest <3 leakage test files> (quick)
-    pip-audit         ci.yml / security (pip-audit)             pip_audit_gate.py (dated exceptions)
+    pip-audit         ci.yml / security (pip-audit)             pip_audit_gate.py (dated exceptions); also nightly
     offline           ci.yml / test shards 1-4                  pytest -m "not network and not slow"
     coverage          ci.yml / test (offline suite)             coverage report  (fail_under in .coveragerc)
     slow              ci.yml / test (slow suite)                pytest -m "slow and not network"
     nightly           nightly.yml                               pytest (no marker filter)
+    nightly-coverage  (none: added 2026-12-26)                  coverage report on the nightly run
 
 Deliberately NOT reproduced
 ---------------------------
@@ -44,7 +45,8 @@ Fail-closed behaviour
 A step whose tool is missing, whose command cannot start, or that exceeds its timeout is
 an ERROR/TIMEOUT, never a skip. The only legitimate skips are shown with their reason:
 ``--skip``/``--no-coverage`` (you asked), an unmet dependency (``coverage`` when ``offline``
-did not pass in THIS run: a ``.coverage`` file left by an earlier run is not evidence), and
+did not pass, or ``nightly-coverage`` when ``nightly`` did not finish, in THIS run: a
+``.coverage`` file left by an earlier run is not evidence), and
 the path-gated ML-leakage steps when git says nothing watched changed (and when git cannot
 say, they RUN).
 
@@ -202,6 +204,10 @@ GIB = 2**30
 
 WEBAPP_NODE_MODULES = "webapp/node_modules"
 
+# pytest exit codes of a run that got to the end: 0 all passed, 1 some tests failed. Only then
+# is there coverage data for the whole run.
+PYTEST_FINISHED = (0, 1)
+
 ML_LOOKAHEAD_TESTS = (
     "tests/test_lgbm_no_leakage.py",
     "tests/test_forecasting_lookahead.py",
@@ -218,6 +224,8 @@ class Step:
     mirrors: str  # which old workflow job this reproduces
     profiles: tuple[str, ...]
     needs: tuple[str, ...] = ()  # step ids that must PASS earlier in this same run
+    # pytest step ids that must have run to the end earlier in this same run, passing or not.
+    needs_ran: tuple[str, ...] = ()
     only_if_paths: tuple[str, ...] = ()  # run only if a changed file matches; empty = always
     skip_reason: str = ""  # non-empty = reported SKIPPED with this reason
     env: tuple[str, ...] = ()  # "KEY=VALUE" settings, applied by running the command under `env`
@@ -239,6 +247,7 @@ class Result:
     status: str
     seconds: float
     detail: str = ""
+    exit_code: Optional[int] = None  # None = the command never returned one
 
 
 Runner = Callable[[Sequence[str], int, Path], int]
@@ -251,8 +260,19 @@ def build_steps(*, python: str, coverage: bool, site_packages: str) -> list[Step
         python, "-m", "pytest", "-m", "not network and not slow", "-q", "--tb=short",
         "-n", WORKERS_TOKEN, "--dist", "loadgroup", "--timeout=180", "--timeout-method=thread",
     ]
+    # -rfEs adds skip reasons (e.g. "Yahoo returned 2 of 9 tickers") to the short summary.
+    # Keep f and E: -r replaces pytest's default "fE", and nightly_ci_notify.py names failing
+    # tests from the FAILED/ERROR lines.
+    nightly = [
+        python, "-m", "pytest", "-q", "--tb=short", "-rfEs", "-n", WORKERS_TOKEN,
+        "--dist", "loadgroup", "--timeout=600", "--timeout-method=thread",
+    ]
     if coverage:
-        offline += ["--cov", "--cov-report=", "--cov-fail-under=0"]
+        measure = ["--cov", "--cov-report=", "--cov-fail-under=0"]
+        offline += measure
+        nightly += measure
+    floor = (python, "-m", "coverage", "report", "--skip-covered")
+    no_floor = "" if coverage else "--no-coverage given"
     webapp = ((WEBAPP_NODE_MODULES, "npm ci --prefix webapp"),)
     return [
         Step("lint", "ruff genuine-bug rules",
@@ -285,30 +305,32 @@ def build_steps(*, python: str, coverage: bool, site_packages: str) -> list[Step
         Step("pip-audit", "dependency vulnerability audit of this environment",
              (python, "scripts/pip_audit_gate.py", "--pip-audit", PIP_AUDIT_PIN,
               "--path", site_packages),
-             900, "ci.yml / security (pip-audit); needs network", ("pr",)),
+             900, "ci.yml / security (pip-audit); needs network", ("pr", "nightly")),
         Step("offline", "offline test suite (not network, not slow)",
              tuple(offline), 7200, "ci.yml / test shards 1-4", ("pr",), env=XDIST_ENV,
              heavy=True),
         Step("coverage", "coverage floor (fail_under in .coveragerc)",
-             (python, "-m", "coverage", "report", "--skip-covered"),
-             600, "ci.yml / test (offline suite)", ("pr",), needs=("offline",),
-             skip_reason="" if coverage else "--no-coverage given"),
+             floor, 600, "ci.yml / test (offline suite)", ("pr",), needs=("offline",),
+             skip_reason=no_floor),
         Step("slow", "slow-marked test suite",
              (python, "-m", "pytest", "-m", "slow and not network", "-q", "--tb=short",
               "-n", WORKERS_TOKEN, "--dist", "loadgroup", "--timeout=600",
               "--timeout-method=thread"),
              3600, "ci.yml / test (slow suite)", ("pr",), env=XDIST_ENV, heavy=True),
         Step("nightly", "full suite, no marker filter (network + slow)",
-             # -rfEs adds skip reasons (e.g. "Yahoo returned 2 of 9 tickers") to the
-             # short summary. Keep f and E: -r replaces pytest's default "fE", and
-             # nightly_ci_notify.py names failing tests from the FAILED/ERROR lines.
-             (python, "-m", "pytest", "-q", "--tb=short", "-rfEs", "-n", WORKERS_TOKEN,
-              "--dist", "loadgroup", "--timeout=600", "--timeout-method=thread"),
-             # 4 h: the full suite on the nightly timer's 2 workers reached 99% at
-             # 3 h (2026-11-25). 20:30 start + up to 1 h precheck wait + 4 h ends by
-             # 01:30: before the Sunday 02:00 weekly-edgar job and the 04:00 ET window.
-             14400, "nightly.yml (hits live upstreams; a red run can be upstream flake)",
+             tuple(nightly),
+             # 5 h: on 2026-12-25 the Mac's 1-worker run took 2 h 46 min without coverage,
+             # and coverage made this suite about 1.65x slower (measured 2026-12-26).
+             # 20:30 start + up to 30 min precheck wait + 5 h ends by 02:00: before the
+             # Sunday weekly-edgar job and the 04:00 ET window.
+             18000, "nightly.yml (hits live upstreams; a red run can be upstream flake)",
              ("nightly",), env=XDIST_ENV, heavy=True),
+        # Over the whole suite (network and slow too), so a little more forgiving than the
+        # offline-only "coverage" step. Judged even when some tests failed: one upstream
+        # failure must not switch the floor off for the night.
+        Step("nightly-coverage", "coverage floor over the nightly run",
+             floor, 600, "coverage report (fail_under in .coveragerc)", ("nightly",),
+             needs_ran=("nightly",), skip_reason=no_floor),
     ]
 
 
@@ -710,6 +732,10 @@ def run_steps(steps: Sequence[Step], *, runner: Runner, changed: ChangedFiles, b
     resolved_workers: list[str] = []
     stop = False
 
+    def unmet_why(ids: Sequence[str], met: Callable[[Result], bool], verb: str) -> list[str]:
+        return [f"{n} to {verb} first" if n in by_id else f"{n} in this run"
+                for n in ids if n not in by_id or not met(by_id[n])]
+
     def record(res: Result) -> None:
         results.append(res)
         by_id[res.id] = res
@@ -727,10 +753,10 @@ def run_steps(steps: Sequence[Step], *, runner: Runner, changed: ChangedFiles, b
             continue
         # A dependency must PASS earlier in this same run. Not selected counts as unmet: e.g. a
         # .coverage file left by an earlier run (maybe another branch) is not evidence.
-        unmet = [n for n in step.needs if by_id.get(n) is None or by_id[n].status != PASS]
-        if unmet:
-            why = [f"{n} to pass first" if n in by_id else f"{n} in this run" for n in unmet]
-            record(Result(step.id, SKIPPED, 0.0, f"needs {', '.join(why)}"))
+        why_unmet = (unmet_why(step.needs, lambda r: r.status == PASS, "pass")
+                     + unmet_why(step.needs_ran, lambda r: r.exit_code in PYTEST_FINISHED, "finish"))
+        if why_unmet:
+            record(Result(step.id, SKIPPED, 0.0, f"needs {', '.join(why_unmet)}"))
             continue
         note = ""
         if step.only_if_paths and not all_paths:
@@ -790,7 +816,7 @@ def run_steps(steps: Sequence[Step], *, runner: Runner, changed: ChangedFiles, b
             else:
                 elapsed = time.monotonic() - started
                 record(Result(step.id, PASS if code == 0 else FAIL, elapsed,
-                              "" if code == 0 else f"exit {code}"))
+                              "" if code == 0 else f"exit {code}", exit_code=code))
         if fail_fast and results[-1].status in BAD_STATUSES:
             stop = True
     return results
@@ -819,14 +845,16 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--profile", choices=PROFILES, default="pr",
                    help="pr = everything CI ran on a PR (default); quick = pr minus the long/"
-                        "network suites (offline, coverage, slow, pip-audit); nightly = full suite")
+                        "network suites (offline, coverage, slow, pip-audit); nightly = full suite, "
+                        "coverage floor and pip-audit")
     p.add_argument("--only", default="", help="comma-separated step ids; overrides --profile")
     p.add_argument("--skip", default="", help="comma-separated step ids to leave out")
     p.add_argument("--list", action="store_true", help="show the steps and commands, then exit")
     p.add_argument("--dry-run", action="store_true", help="show what would run, run nothing")
     p.add_argument("--fail-fast", action="store_true", help="stop after the first failing step")
     p.add_argument("--no-coverage", action="store_true",
-                   help="run the offline suite without coverage (about twice as fast) and skip the floor")
+                   help="run the offline and nightly suites without coverage (much faster) and skip "
+                        "the floor")
     p.add_argument("--all-paths", action="store_true",
                    help="run the path-gated ML-leakage steps even if no watched file changed")
     p.add_argument("--base", default="origin/main",
@@ -881,7 +909,8 @@ def main(argv: Optional[Sequence[str]] = None, *, runner: Runner = default_runne
     if args.list or args.dry_run:
         for s in selected if args.dry_run else steps:
             gate = f"  [only if changed: {', '.join(s.only_if_paths)}]" if s.only_if_paths else ""
-            needs = f"  [needs: {', '.join(s.needs)}]" if s.needs else ""
+            needed = (*s.needs, *s.needs_ran)
+            needs = f"  [needs: {', '.join(needed)}]" if needed else ""
             lock = "  [suite lock]" if s.heavy else ""
             print(f"{s.id:<17} profiles={','.join(s.profiles):<9} timeout={s.timeout:>5}s  "
                   f"{s.mirrors}{needs}{gate}{lock}\n{'':<17} $ {' '.join(s.argv)}", file=out)

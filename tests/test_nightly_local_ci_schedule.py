@@ -136,6 +136,7 @@ def _run_wrapper(tmp_path: Path, make_exit: int, *, venv_python_exit: int | None
         "#!/bin/bash\n"
         'echo "fake make called with: $*"\n'
         'echo "cwd: $PWD"\n'
+        'echo "uvx: $(command -v uvx)"\n'
         f'cat "{stdout_file}"\n'
         f"exit {make_exit}\n"
     )
@@ -204,7 +205,20 @@ def test_wrapper_caps_workers_and_prechecks_memory(tmp_path):
     assert proc.returncode == 0, proc.stderr
     text = (log_dir / "latest.log").read_text()
     assert ("fake make called with: local-ci ARGS=--profile nightly --max-workers 2 "
-            "--precheck-gib 5 --precheck-wait 3600") in text
+            "--precheck-gib 5 --precheck-wait 1800") in text
+
+
+@pytest.mark.skipif(not Path("/bin/bash").exists(), reason="needs /bin/bash")
+def test_wrapper_finds_uvx_installed_under_the_home_directory(tmp_path):
+    """The plist's PATH has no ~/.local/bin, where uv's own installer puts uvx, and
+    the nightly run's pip-audit step needs it (2026-12-26, the operator's Mac)."""
+    uvx = tmp_path / "home" / ".local" / "bin" / "uvx"
+    uvx.parent.mkdir(parents=True)
+    uvx.write_text("#!/bin/bash\n")
+    uvx.chmod(0o755)
+    proc, log_dir = _run_wrapper(tmp_path, 0)
+    assert proc.returncode == 0, proc.stderr
+    assert f"uvx: {uvx}" in (log_dir / "latest.log").read_text()
 
 
 @pytest.mark.skipif(not Path("/bin/bash").exists(), reason="needs /bin/bash")
