@@ -1626,7 +1626,7 @@ write either record by hand.
 
 **Wave 5 (L18 to L20, 2026-12-26).** Backtest only, no paper sleeve, read after L17 on the `from2005` bars, own
 Holm family (m = 3). The wave-3 STOP rules and the wave-3 table above apply, with `lx` = `l18`, `l19` or `l20`.
-L18 and L20 each keep their own EDGAR facts cache (`l18_facts_<end>.pkl`, `l20_facts_<end>.pkl`); L20 copies what
+L18 and L20 each keep their own EDGAR facts cache (`l18_facts_v2_<end>.pkl`, `l20_facts_v2_<end>.pkl`); L20 copies what
 L18's holds for the same end, so a name is normally fetched once. A pass that could not read more than 1% of the names
 (status `error`) is refused and retried, never frozen as a STOP. L19's pass is
 refused when the vendor's volume looks already split-adjusted (`volume_unit_check`): bring that one to a developer.

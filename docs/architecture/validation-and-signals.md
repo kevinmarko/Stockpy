@@ -99,7 +99,7 @@ later step (study automation plan, phase C).
 
 **Dated caches and keep markers, every wave (2026-12-22; RUNBOOK §3.25).** Under
 `LOCAL_DATA_ROOT/lab_caches/scheduler/`, each group's end-dated caches (`l2_facts`, `l3_facts`, `l7_events`,
-`l8_facts`, `l8_mcaps`, `l11_facts`, `l13_events`, `l15_events`, `l16_dividends`, `l18_facts`, `l20_facts`) are pruned after each
+`l8_facts`, `l8_mcaps`, `l11_facts`, `l13_events`, `l15_events`, `l16_dividends`, `l18_facts_v2`, `l20_facts_v2`) are pruned after each
 scheduler pass with `execution/lab_files.py::prune_dated_caches` (newest 3 and 7 days, plus the coverage `end`
 that `--freeze` reads, and in the scheduler the end a refused coverage pass pinned; `coverage_record_ends`
 makes an unreadable record delete nothing of its group). The sleeve builder prunes `l7_events`, keeping the
@@ -213,7 +213,7 @@ operating profit over assets from EDGAR, within sectors), `lab_volume_trend.py` 
 fall in monthly volume, across the whole pool) and `lab_profitable_issuance.py` (L20: gross profitability and low
 five-year share growth, within sectors, with each half also built alone as exploratory books).
 `scripts/lab_backtest.py::run_wave5` produces the report through `_wave3_report` and `_wave3_read`. L18 and L20
-leave out Financial Services and Real Estate and read the same EDGAR facts, each from its own dated cache (`l18_facts`, `l20_facts`; L20 copies what L18 fetched for the same end). The nightly
+leave out Financial Services and Real Estate and read the same EDGAR facts, each from its own dated cache (`l18_facts_v2`, `l20_facts_v2`; L20 copies what L18 fetched for the same end). The nightly
 scheduler reads them after L17 (`lab_guards.FAMILIES["wave5"]`).
 
 `lab_forecast.py` (studies F1 and F2, 2026-12-23): the pure rules of the two forecast replays,
