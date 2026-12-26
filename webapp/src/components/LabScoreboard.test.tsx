@@ -439,7 +439,7 @@ describe("price checks", () => {
     stub(MOCK_LAB_SCOREBOARD);
     renderBoard();
     const box = await screen.findByTestId("sb-price-checks");
-    expect(box).toHaveTextContent("12 days where a stock's adjusted and real prices disagree, 1,843 stocks checked so far, 27 waiting");
+    expect(box).toHaveTextContent("12 days where a heavily traded stock's adjusted and real prices disagree, 1,843 stocks checked so far, 27 waiting; 1 more on stocks whose trading volume could not be judged.");
     expect(box).toHaveTextContent("MOCKB on 2024-04-02: adjusted +11.8%, real -0.4%");
     expect(box).toHaveTextContent("and 10 more.");
   });

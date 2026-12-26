@@ -6708,6 +6708,8 @@ export interface LabScoreboardSwitch {
 export interface LabPriceChecks {
   /** Every open case; `cases` names only the newest ones. null = could not be read (`reason`). */
   open: number | null;
+  /** Open days on a stock whose trading volume could not be judged; not counted in `open`. */
+  unmeasured: number | null;
   checked: number | null;
   pending: number | null;
   latest_checked_at: string | null;

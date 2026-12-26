@@ -6,4 +6,4 @@
 - [x] S1 retired (`execution/entry_decision_stats.py`, `EntryDecisionPanel.tsx`)
 - [x] File name instead of a server path (`pilots/rule_studies.py`)
 - [x] Tests and docs
-- [ ] Two reviews, quick gate, browser check
+- [x] Two reviews, quick gate, browser check

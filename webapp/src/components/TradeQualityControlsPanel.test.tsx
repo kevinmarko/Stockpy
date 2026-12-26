@@ -265,7 +265,7 @@ describe("TradeQualityControlsPanel", () => {
     vi.mocked(api.getFeatureFlags).mockResolvedValue(flags());
     renderPanel();
     expect(await screen.findByTestId("trade-quality-s1-note")).toHaveTextContent(
-      "Study S1 (entry-decision log) is measuring this rule; see Strategy Report Card → Rule testing.",
+      "Study S1 of this rule was retired on 2026-11-27. Study S3, arm C, tests it now; see Strategies → Rule Tests.",
     );
   });
 

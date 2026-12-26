@@ -1034,7 +1034,7 @@ def _apply_lab_registry(row: Dict[str, Any], p: Mapping[str, Any], today: Any, t
         row["status"] = "not_started"
         row["status_reason"] = (f"{study} {p['start_rule']}" + (f", {cond}" if cond else "")
                                 if not start and p.get("start_rule")
-                                else f"{study}: no paper trade yet; paper from {start}" + (f" {cond}" if cond else ""))
+                                else f"{study}: {p.get('arm')} has no paper trade yet; paper from {start}" + (f" {cond}" if cond else ""))
 
 
 def _ledgers(po_err: Optional[str], lab: Optional[Mapping[str, Any]], lab_err: Optional[str],

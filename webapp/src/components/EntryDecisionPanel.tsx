@@ -87,7 +87,7 @@ function EntryDecisionView({ state }: { state: EntryDecisionsState }) {
         <h2 style={{ fontSize: "var(--t-title)", margin: 0, color: theme.textPrimary }}>Entry decisions</h2>
         <InfoTip
           triggerClassName="chip"
-          content="Every candidate entry the paper pipeline took or skipped, with the reason. Skipped vs taken forward returns are descriptive only, not causal, and the pre-registered S1 result is withheld until its planned sample is reached."
+          content="Every candidate entry the paper pipeline took or skipped, with the reason. Skipped vs taken forward returns are descriptive only, not causal. S1, the study of the run-up cap, was retired on 2026-11-27, so its result will not be read."
         >
           ?
         </InfoTip>

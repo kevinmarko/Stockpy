@@ -558,6 +558,22 @@ def _lab_status(arms: List[Mapping[str, Any]], backtest_only: bool, reg_reason: 
     return str(next(s for s in sts if s)), first_reason
 
 
+def _apply_decision(row: Dict[str, Any], rec: Optional[Mapping[str, Any]]) -> None:
+    """A study that has not traded yet, once its one-time gate decision exists: say what was
+    decided, not what the registry planned. Only the arms with no trade take the new wording."""
+    if row["status"] != "not_started" or not isinstance(rec, Mapping):
+        return
+    if rec.get("trades") is True:
+        status, why = "not_started", ("passed its gate; waiting for its first fill day"
+                                      + (f", on or after {rec['start']}" if rec.get("start") else ""))
+    else:
+        status, why = "skipped", f"does not paper trade: {rec.get('reason') or 'its gate decision'}"
+    row["status"], row["status_reason"] = status, why
+    for a in row["arms"]:
+        if a.get("status") == "not_started":
+            a["status"], a["status_reason"] = status, why
+
+
 def _sum_counts(arms: List[Mapping[str, Any]], key: str) -> Optional[int]:
     vals = [a.get(key) for a in arms]
     if not vals or any(v is None for v in vals):
@@ -613,10 +629,11 @@ def _price_checks(payload: Optional[Mapping[str, Any]], err: Optional[str]) -> D
     """Days on which a stock's adjusted and as-traded prices disagree (``data/eod_jump_check.py``),
     with how many stocks were checked at all, so "none found" is never read as "all clean"."""
     if payload is None:
-        return {"open": None, "checked": None, "pending": None, "latest_checked_at": None, "cases": [],
+        return {"open": None, "unmeasured": None, "checked": None, "pending": None, "latest_checked_at": None, "cases": [],
                 "reason": err or "the price checks could not be read"}
     cov, found = payload.get("coverage") or {}, list(payload.get("cases") or [])
-    return {"open": len(found), "checked": _count(cov.get("checked")), "pending": _count(cov.get("pending")),
+    # ``unmeasured``: open days on a stock whose trading volume could not be judged; not in ``open``.
+    return {"open": len(found), "unmeasured": _count(cov.get("open_unmeasured")), "checked": _count(cov.get("checked")), "pending": _count(cov.get("pending")),
             "latest_checked_at": cov.get("latest_checked_utc"), "reason": None,
             "cases": [{"symbol": str(c.get("symbol")), "date": _iso_date(c.get("date")),
                        "adj_return": _fin(c.get("adj_return")), "raw_return": _fin(c.get("raw_return"))}
@@ -649,6 +666,7 @@ def _lab_section(ex: Optional[Mapping[str, Any]], ex_err: Optional[str], now: da
         row["status"], row["status_reason"] = _lab_status(arms, st.status == lr.STATUS_BACKTEST_ONLY, reg_reason)
         if st.status == lr.STATUS_PROPOSED and row["status"] == "not_started" and st.needs_operator_ok:
             row["status_reason"] = f"proposed: {st.needs_operator_ok}"
+        _apply_decision(row, (decided or {}).get(st.group))
         row["n_unit"] = "trades"
         if st.arms:
             row["n_closed"], row["n_open"] = _sum_counts(arms, "n_closed"), _sum_counts(arms, "n_open")
@@ -1090,6 +1108,8 @@ def compute_lab_scoreboard(*, now: Optional[datetime] = None) -> Dict[str, Any]:
             from data.eod_bar_store import EodBarStore
 
             store = EodBarStore()
+            if store.db_path is not None and not store.db_path.exists():
+                return {"cases": [], "coverage": {"checked": 0}}  # no bar job has run yet: nothing checked
             return {"cases": store.price_jump_cases(), "coverage": store.price_jump_coverage()}
 
         loaders: Dict[str, Callable[[], Any]] = {

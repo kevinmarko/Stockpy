@@ -100,6 +100,22 @@ def _protected_group_names() -> Dict[str, str]:
     return out
 
 
+def _withhold_retired(rep: Dict[str, Any]) -> None:
+    """A retired study is never read, so its comparison stays out even if its gate were met."""
+    from execution.entry_decision_stats import REGISTERED_STUDIES
+
+    retired = {n: c["retired_on"] for n, c in REGISTERED_STUDIES.items() if c.get("retired_on")}
+    study = rep.get("study")
+    if isinstance(study, dict) and study.get("study") in retired:
+        study.pop("pooled", None)
+    protected = _protected_group_names()
+    for g in rep.get("groups") or []:
+        name = protected.get(g.get("name"))
+        if name in retired:
+            g.pop("by_horizon", None)
+            g["withheld"] = f"{name.upper()} was retired on {retired[name]}: its comparison will not be read"
+
+
 def _compute(since: Optional[str]) -> Dict[str, Any]:
     from data.entry_decision_store import EntryDecisionStore
     from execution import entry_decision_read as edr
@@ -132,6 +148,7 @@ def _compute(since: Optional[str]) -> Dict[str, Any]:
                 g.pop("by_horizon", None)
                 g["withheld"] = (f"{prot.upper()} is read on the full log only: its comparison is "
                                  "withheld while a since filter is set")
+    _withhold_retired(rep)
     rep["study_scope"] = "full_log"
     rep["fill_freshness"] = _fill_freshness(df)
     rep["today_et"] = today.date().isoformat()

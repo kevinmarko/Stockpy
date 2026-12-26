@@ -288,7 +288,7 @@ function PriceChecks({ p }: { p: LabPriceChecks }) {
         ? `unavailable (${p.reason ?? "no reason given"})`
         : !p.checked
           ? "no stock has been checked yet"
-          : `${p.open} ${p.open === 1 ? "day" : "days"} where a stock's adjusted and real prices disagree, ${p.checked.toLocaleString("en-US")} ${p.checked === 1 ? "stock" : "stocks"} checked so far${p.pending ? `, ${p.pending.toLocaleString("en-US")} waiting` : ""}`}
+          : `${p.open} ${p.open === 1 ? "day" : "days"} where a heavily traded stock's adjusted and real prices disagree, ${p.checked.toLocaleString("en-US")} ${p.checked === 1 ? "stock" : "stocks"} checked so far${p.pending ? `, ${p.pending.toLocaleString("en-US")} waiting` : ""}${p.unmeasured ? `; ${p.unmeasured} more on stocks whose trading volume could not be judged` : ""}`}
       .
       {p.cases.length > 0 && (
         <details>

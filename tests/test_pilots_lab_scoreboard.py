@@ -701,7 +701,7 @@ def test_a_running_lab_study_with_no_trade_yet_is_not_started():
     l8, l3, l5 = (_row(b, "lab", s) for s in ("L8", "L3", "L5"))
     assert l8["status"] == "not_started" and "first fill after its backtest read freezes" in l8["status_reason"]
     # L3's control arm reads "control"; the study is judged on the arm under test.
-    assert l3["status"] == "not_started" and l3["status_reason"].startswith("L3: no paper trade yet; paper from 2026-12-01")
+    assert l3["status"] == "not_started" and l3["status_reason"].startswith("L3: quality has no paper trade yet; paper from 2026-12-01")
     assert [a["status"] for a in l3["arms"]] == ["control", "not_started"]
     assert l5["status"] == "not_started"
     # L1's control has traded and its treatment has not: that is not collecting a comparison yet.
@@ -710,6 +710,22 @@ def test_a_running_lab_study_with_no_trade_yet_is_not_started():
     b2 = sb.build_scoreboard({"experiments": _hub(_utc(2027, 1, 5), lab=traded), "rule_studies": _rule_studies(),
                               "module_targets": MODULE_TARGETS}, {}, _utc(2027, 1, 5), switch_reader=lambda n: True)
     assert _row(b2, "lab", "L3")["status"] == "collecting"
+
+
+def test_an_untraded_study_says_what_its_gate_decided():
+    now = _utc(2027, 3, 1)
+    decided = {"l2_ml_ranker": {"trades": False, "start": "2027-02-01", "reason": "IC gate: t 1.51, 3 required"},
+               "l3_quality": {"trades": True, "start": "2027-01-04", "reason": "ok"},
+               "l1_momentum": {"trades": True, "start": "2026-12-01", "reason": "ok"}}
+    lab = _lab(stats={"lab/l1_momentum/raw": {"n": 4}, "lab/l1_momentum/managed": {"n": 2}}, started=True)
+    b = sb.build_scoreboard({"experiments": _hub(now, lab=lab), "lab_decided": decided}, {}, now,
+                            switch_reader=lambda n: True)
+    l2, l3 = _row(b, "lab", "L2"), _row(b, "lab", "L3")
+    assert (l2["status"], l2["status_reason"]) == ("skipped", "does not paper trade: IC gate: t 1.51, 3 required")
+    assert l2["arms"][1]["status"] == "skipped"
+    assert l3["status"] == "not_started"
+    assert l3["status_reason"] == "passed its gate; waiting for its first fill day, on or after 2027-01-04"
+    assert _row(b, "lab", "L1")["status"] == "collecting"  # a study that trades is never reworded
 
 
 def test_an_unreadable_running_lab_ledger_is_unavailable_never_not_started():
@@ -727,10 +743,10 @@ def _price_board(payload, err=None):
 
 def test_price_checks_count_every_case_and_name_only_the_newest():
     case = {"symbol": "ABC", "date": "2021-03-29", "adj_return": 0.1176, "raw_return": -0.0044, "liquid": 1}
-    b, p = _price_board({"cases": [case] * 12, "coverage": {"checked": 40, "pending": 3,
+    b, p = _price_board({"cases": [case] * 12, "coverage": {"checked": 40, "pending": 3, "open_unmeasured": 2,
                                                           "latest_checked_utc": "2026-12-26T19:09:26+00:00"}})
     assert (p["open"], p["checked"], p["pending"], p["reason"]) == (12, 40, 3, None)
-    assert len(p["cases"]) == sb.MAX_PRICE_CASES
+    assert len(p["cases"]) == sb.MAX_PRICE_CASES and p["unmeasured"] == 2
     assert p["cases"][0] == {"symbol": "ABC", "date": "2021-03-29", "adj_return": 0.1176, "raw_return": -0.0044}
     assert b["sources"]["price_checks"] == {"ok": True, "reason": None}
 
@@ -741,12 +757,24 @@ def test_unreadable_price_checks_are_null_with_the_reason_never_zero():
     assert b["sources"]["price_checks"]["ok"] is False
 
 
-def test_price_checks_read_the_real_bar_store_without_creating_it(tmp_path):
-    from data.eod_bar_store import EodBarStore
+def test_price_checks_come_from_the_real_bar_store(tmp_path, monkeypatch):
+    import sqlite3
+    from data import eod_bar_store as ebs
+    from data import eod_jump_check as ejc
 
-    db = EodBarStore().db_path
-    existed = Path(db).exists()
-    out = sb.compute_lab_scoreboard(now=NOW)
-    p = _sec(out, "lab")["price_checks"]
-    assert Path(db).exists() is existed
-    assert (p["open"] is None) is (p["reason"] is not None)
+    db, real = tmp_path / "bars.db", ebs.EodBarStore
+    monkeypatch.setattr(ebs, "EodBarStore", lambda: real(db_path=db))
+    p = _sec(sb.compute_lab_scoreboard(now=NOW), "lab")["price_checks"]
+    assert (p["open"], p["checked"], p["reason"]) == (0, 0, None) and not db.exists()  # reading creates nothing
+    with sqlite3.connect(db) as conn:
+        for ddl in ejc.DDL:
+            conn.execute(ddl)
+        conn.executemany("INSERT INTO eod_jump_log (symbol, date, adj_return, raw_return, liquid, first_seen_utc) "
+                         "VALUES (?, ?, 0.12, -0.01, ?, 'x')", [("AAA", "2024-01-03", 1), ("BBB", "2025-01-03", 1),
+                                                                ("CCC", "2025-02-03", None)])
+    p = _sec(sb.compute_lab_scoreboard(now=NOW), "lab")["price_checks"]
+    assert (p["open"], p["unmeasured"]) == (2, 1)
+    assert [c["symbol"] for c in p["cases"]] == ["BBB", "AAA"]  # newest first
+    db.write_bytes(b"not a database" * 100)
+    p = _sec(sb.compute_lab_scoreboard(now=NOW), "lab")["price_checks"]
+    assert p["open"] is None and p["reason"]

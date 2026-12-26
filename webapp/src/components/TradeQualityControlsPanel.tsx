@@ -365,8 +365,8 @@ export function TradeQualityControlsPanel() {
               )}
               {def.key === RUNUP_KEY && (
                 <div data-testid="trade-quality-s1-note" style={{ color: theme.textMuted, fontSize: 12 }}>
-                  Study S1 (entry-decision log) is measuring this rule; see Strategy Report Card →
-                  Rule testing.
+                  Study S1 of this rule was retired on 2026-11-27. Study S3, arm C, tests it now; see
+                  Strategies → Rule Tests.
                 </div>
               )}
               {def.key === ATR_KEY && (studiesUnavailable || (someStudyUnreadable && note == null)) && (

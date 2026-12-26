@@ -12704,6 +12704,7 @@ export const MOCK_LAB_SCOREBOARD: LabScoreboardSnapshot = {
       ledger: { started: false, start_date: "2026-12-01", arm_cash: 5000 },
       price_checks: {
         open: 12,
+        unmeasured: 1,
         checked: 1843,
         pending: 27,
         latest_checked_at: "2026-12-26T07:41:00+00:00",
