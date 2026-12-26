@@ -111,3 +111,15 @@ and the new ones passed 10 of 10. Without the plugin, under 16 burners, the new 
   `tests/fixtures/multifactor_capped_pre_change_golden.json` (+ `tests/fixtures/README.md`)
 * `tests/test_daemon_runtime.py` (`_TestThreadClock`, the two rewritten tests)
 * PR artifacts: `.claude/fix_nightly_platform_timing_tests_{implementation_plan,task,walkthrough}.md`
+
+## Follow-up: two more clock-dependent tests (nightly 2026-12-25)
+The nightly of 2026-12-25 was red on two tests; neither is a product defect.
+
+* `test_production_steps_fmp_earnings_refresh.py::TestRefetchHoursHelper::test_read_failure_falls_back_to_the_refresh_cadence`
+  got 6.34 h instead of 12 h. It ran at 22:20 ET on a Friday, when the weekend rule rightly shortens the allowed age. It was
+  the one test of its group without the `store` fixture that pins a weekday night. It now uses it.
+* `test_daemon_runtime.py::TestTimerThread::test_interval_triggers_run_when_inside_extended_hours` waited 3 s for a run due
+  after 1 s, on a Mac whose suite took 2 h 45 min that night. That cause is inferred from the load, not reproduced on the Mac.
+  It and its two siblings now wait up to 30 s; the poll still returns as soon as the run appears.
+
+With a Friday-night clock and a timer thread woken 3 s late, the old versions failed and the new ones pass.

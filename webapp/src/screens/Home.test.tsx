@@ -5,7 +5,7 @@
  */
 import { act, render, screen } from "@testing-library/react";
 import { MemoryRouter, Route, Routes } from "react-router";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Home } from "./Home";
 import {
   __resetCustomViewsForTests,
@@ -44,6 +44,11 @@ afterEach(() => {
   localStorage.clear();
   __resetCustomViewsForTests();
 });
+
+// CustomView is code-split: load it first, or a busy machine spends findBy*'s 1 s on the import itself.
+beforeAll(async () => {
+  await import("./CustomView");
+}, 30_000);
 
 describe("Home (/)", () => {
   it("no home set -> the Today cockpit", async () => {

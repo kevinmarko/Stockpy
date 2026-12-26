@@ -12186,6 +12186,14 @@ const SB_LAB_ROWS: LabScoreboardRow[] = [
     readable_on: { date: null, kind: null, latest: null, reason: SB_LAB_AFTER_FREEZE_REASON },
     reads: [],
   }),
+  sbLabStudy("L17", "lower-turnover short-term reversal", [["patient_losers", "treatment"]], "l17_low_turnover_reversal", "lab/l5_short_term_reversal/losers", {
+    status_reason: "L17: paper from 2027-01-04 only if the treatment arm and lab/l5_short_term_reversal/losers both pass the gate",
+    readable_on: { date: "2027-04-01", kind: "fidelity read", latest: "2028-01-03", reason: SB_LAB_READ_REASON },
+    reads: [
+      { kind: "fidelity read", date: "2027-04-01" },
+      { kind: "edge read", date: "2028-01-03" },
+    ],
+  }),
   sbLabStudy("L9", "the random-strategy lottery (luck benchmark)", [], "l9_random_lottery", null, {
     tests: "the random-strategy lottery (luck benchmark) (backtest only).",
     status: "backtest_only",
@@ -12207,7 +12215,7 @@ const SB_LAB_ROWS: LabScoreboardRow[] = [
       sleeve_id: `lab/control/${c}`,
       tests: c === "equal_weight" ? "Shared control: every universe member, equal weight, monthly." : "Shared control: 100 random names, monthly: a sanity floor for every stock group, never a primary comparison.",
       is_control: true,
-      control: { id: null, label: "this row is the control", reason: c === "equal_weight" ? "primary for L5, L6, L8; also used by L7, L9" : "sanity floor; also used by L1, L2, L3, L5, L6, L7, L8" },
+      control: { id: null, label: "this row is the control", reason: c === "equal_weight" ? "primary for L5, L6, L8; also used by L7, L9, L11, L12, L13, L14, L15, L16, L17" : "sanity floor; also used by L1, L2, L3, L5, L6, L7, L8, L11, L12, L13, L14, L15, L16, L17" },
       status: "not_started",
       status_reason: "paper from 2026-12-01",
       n_closed: 0,

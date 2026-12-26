@@ -21,6 +21,10 @@ EXP = REPO / "docs" / "experiments"
 _ID_RE = re.compile(r"lab/[a-z][a-z0-9_]*/[a-z][a-z0-9_]*")
 
 
+#: Studies whose primary control is another study's arm (lab_README, 2026-12-23, L17 item 4).
+CROSS_GROUP_CONTROLS = {"L17": ("lab/l5_short_term_reversal/losers",)}
+
+
 def _norm(text: str) -> str:
     return re.sub(r"\s+", " ", text.replace("**", "")).strip()
 
@@ -84,7 +88,7 @@ def test_sleeve_ids_are_valid_and_stated_by_the_doc(study):
         sid = lab_sleeve_id(study.group, a.arm)
         assert sid in text, f"{sid} is not stated in {study.doc_path}"
     assert study.primary_control in study.sleeve_ids() or study.primary_control in {
-        c.sleeve_id for c in lr.SHARED_CONTROLS}
+        c.sleeve_id for c in lr.SHARED_CONTROLS} | set(CROSS_GROUP_CONTROLS.get(study.study_id, ()))
     roles = {a.role for a in study.arms}
     assert lr.ROLE_TREATMENT in roles
 
@@ -109,8 +113,8 @@ def test_shared_controls_match_the_code_and_the_docs_that_use_them():
             assert c.sleeve_id in _doc(by_id[sid].doc_path), f"{sid}'s doc does not mention {c.sleeve_id}"
 
 
-@pytest.mark.parametrize("study_id", ["L11", "L12", "L13", "L14", "L15", "L16"])
-def test_backtest_only_waves_are_listed_by_the_shared_controls_their_docs_read_against(study_id):
+@pytest.mark.parametrize("study_id", ["L11", "L12", "L13", "L14", "L15", "L16", "L17"])
+def test_later_groups_are_listed_by_the_shared_controls_their_docs_read_against(study_id):
     """Batch review 27 br004: L11's primary d_t reads against the equal-weight
     book, and L11-L13 each pre-register comparisons against both shared
     controls, but the controls' lists (the Experiments screen's "used by")
@@ -125,10 +129,11 @@ def test_backtest_only_waves_are_listed_by_the_shared_controls_their_docs_read_a
 
 
 def test_planned_sleeves_match_the_lab_readme_cash_table():
-    """lab_README's cash table counts 15 arms that could get paper cash; L9 gets none."""
+    """lab_README's cash table counts 16 arms that could get paper cash (15 until L17, 2026-12-23);
+    L9 gets none."""
     planned = lr.planned_sleeves()
-    assert len(planned) == 15
-    assert "**15 arms**" in _doc(lr.LAB_README)
+    assert len(planned) == 16
+    assert "**16 arms**" in _doc(lr.LAB_README)
     assert not [p for p in planned if p.study_id == "L9"]
     assert len({p.sleeve_id for p in planned}) == len(planned)
     eq = next(p for p in planned if p.sleeve_id == lr.EQUAL_WEIGHT_SLEEVE_ID)
@@ -152,6 +157,14 @@ def test_paper_condition_requires_the_primary_control_to_pass(study):
     else:
         assert study.primary_control in cond and "both pass the gate" in cond, (study.study_id, cond)
         assert lr.RANDOM_CONTROL_SLEEVE_ID not in cond
+
+
+def test_a_cross_group_control_is_a_real_arm_of_another_study():
+    for study_id, controls in CROSS_GROUP_CONTROLS.items():
+        st = next(s for s in lr.LAB_STUDIES if s.study_id == study_id)
+        assert (st.primary_control,) == controls
+        owner = lr.study_for_sleeve(st.primary_control)
+        assert owner is not None and owner.study_id != study_id
 
 
 def test_dates_move_rule_is_lab_readme_text():

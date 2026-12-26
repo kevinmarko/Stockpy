@@ -31,13 +31,12 @@ import math
 import re
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict
 from unittest.mock import MagicMock, patch
 
-import numpy as np
 import pandas as pd
 import pytest
-from sqlalchemy import inspect, text
+from sqlalchemy import create_engine, inspect, text
 
 from settings import settings
 
@@ -131,6 +130,119 @@ def transactions_store_inst(isolated_db_url: str):
     return TransactionsStore(db_url=isolated_db_url)
 
 
+# ---------------------------------------------------------------------------
+# Helpers: every test below drives real application code through these
+# ---------------------------------------------------------------------------
+
+def _new_store(db_url: str):
+    from data.paper_account_store import PaperAccountStore
+    return PaperAccountStore(db_url=db_url)
+
+
+def _position(store, symbol: str):
+    from data.paper_account_store import PaperPosition
+    with store.Session() as session:
+        return session.query(PaperPosition).filter_by(symbol=symbol).first()
+
+
+def _round_trip(store, symbol: str, entry: float = 100.0, exit_price: float = 110.0, **context) -> Dict[str, Any]:
+    """Open and close 10 shares; ``context`` is the entry-time decision context."""
+    assert store.apply_fill(f"{symbol}-open", symbol, "buy", 10.0, entry, **context)
+    assert store.apply_fill(f"{symbol}-close", symbol, "sell", 10.0, exit_price)
+    closed = store.get_full_closed_trades(symbol=symbol, limit=1)
+    assert len(closed) == 1
+    return closed[0]
+
+
+def _composer(store, db_url: str):
+    from pilots.retrospective_composer import RetrospectiveComposer
+    return RetrospectiveComposer(paper_store=store, db_url=db_url, historical_store=_NoOpHistoricalStore())
+
+
+def _bars(symbol: str) -> Dict[str, pd.DataFrame]:
+    """Daily bars around today: low 94, high 112."""
+    index = pd.date_range(end=pd.Timestamp.now().normalize() + pd.Timedelta(days=1), periods=8, freq="D")
+    return {symbol: pd.DataFrame({"High": 112.0, "Low": 94.0, "Close": 100.0}, index=index)}
+
+
+def _break_bridge(store, monkeypatch, message: str = "Simulated bridge DB failure", step: str = "record_trade"):
+    assert store._transactions_store is not None, "the bridge must be on for this test"
+    monkeypatch.setattr(store._transactions_store, step, MagicMock(side_effect=RuntimeError(message)))
+
+
+def _ledger_trades(db_url: str, convictions_and_exits) -> Any:
+    """Closed long trades at 100.0 written straight to the transactions ledger."""
+    from transactions_store import TransactionsStore
+    store = TransactionsStore(db_url=db_url)
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    for i, (conviction, exit_price) in enumerate(convictions_and_exits):
+        trade_id = store.record_trade(
+            f"LDG{i}", "long", now - timedelta(days=2), 100.0, 10.0,
+            strategy="main_pipeline", conviction=conviction,
+        )
+        store.close_trade(trade_id, now, exit_price)
+    return store
+
+
+def _dump(db_url: str) -> Dict[str, list]:
+    """Every row of every table, to prove a read changed nothing."""
+    engine = create_engine(db_url)
+    try:
+        with engine.connect() as conn:
+            return {
+                name: sorted(repr(tuple(row)) for row in conn.execute(text(f'SELECT * FROM "{name}"')))
+                for name in inspect(engine).get_table_names()
+            }
+    finally:
+        engine.dispose()
+
+
+def _rec(provenance: str, pnl: float, symbol: str = "AAA", **extra) -> Dict[str, Any]:
+    """One composed record, in the shape the insights generator consumes."""
+    return {"provenance": provenance, "captured": provenance != "unknown", "realized_pnl": pnl,
+            "symbol": symbol, **extra}
+
+
+def _insights(records, **kwargs) -> Dict[str, Any]:
+    from pilots.retrospective_insights import generate_batch_retrospective_insights
+    return generate_batch_retrospective_insights(composed_records=records, **kwargs)
+
+
+_BLENDED_KEYS = {
+    "total_win_rate", "blended_win_rate", "aggregate_win_rate", "overall_win_rate",
+    "total_pnl", "blended_pnl", "aggregate_pnl", "blended_sharpe", "aggregate_profit_factor",
+}
+
+
+def _client():
+    from fastapi.testclient import TestClient
+    from api.pilots_api import app
+    return TestClient(app, client=("127.0.0.1", 54123))
+
+
+@pytest.fixture
+def api(monkeypatch):
+    """The real Pilots API over this test's isolated default database, with no network bars."""
+    monkeypatch.setattr(settings, "STATE_API_TOKEN", None)
+    monkeypatch.setattr("data.historical_store.HistoricalStore.get_bars", lambda *a, **k: pd.DataFrame())
+    return _client()
+
+
+def _default_store():
+    from data.paper_account_store import PaperAccountStore
+    return PaperAccountStore()
+
+
+def _ts_required_fields(interface: str) -> set:
+    """Non-optional field names of one TypeScript interface in webapp/src/api/types.ts."""
+    source = (Path(__file__).resolve().parent.parent / "webapp" / "src" / "api" / "types.ts").read_text()
+    body = re.search(rf"^export interface {interface} \{{$(.*?)^\}}$", source, re.M | re.S)
+    assert body, f"interface {interface} not found in types.ts"
+    fields = set(re.findall(r"^  (\w+):", body.group(1), re.M))
+    assert fields, f"no required fields parsed from {interface}"
+    return fields
+
+
 # ===========================================================================
 # TIER 1: FEATURE COVERAGE (>=5 tests per feature across R1-R6) [30 tests]
 # ===========================================================================
@@ -174,83 +286,54 @@ class TestTier1FeatureCoverage:
             "macro_regime", "signal_score", "raw_forecast", "key_indicators_json"
         }
         inspector = inspect(paper_store.engine)
-        tables = inspector.get_table_names()
-        if "paper_entry_snapshots" in tables:
-            col_names = {col["name"] for col in inspector.get_columns("paper_entry_snapshots")}
-            assert expected_fields.issubset(col_names)
-        else:
-            # Schema contract verification
-            assert len(expected_fields) == 13
+        assert "paper_entry_snapshots" in inspector.get_table_names()
+        col_names = {col["name"] for col in inspector.get_columns("paper_entry_snapshots")}
+        assert expected_fields.issubset(col_names)
 
-    def test_r1_paper_closed_trades_consumer_read_only(self, paper_store):
+    def test_r1_paper_closed_trades_consumer_read_only(self, paper_store, isolated_db_url):
         """R1.4: Verify querying closed trades is strictly read-only and doesn't alter records."""
-        trades_before = paper_store.get_full_closed_trades(limit=10)
-        assert isinstance(trades_before, list)
-        trades_after = paper_store.get_full_closed_trades(limit=10)
-        assert len(trades_before) == len(trades_after)
+        # Fill without reading: a reader that writes must not get to run before the snapshot.
+        assert paper_store.apply_fill("ro1", "AAPL", "buy", 10.0, 100.0, provenance="signal_driven")
+        assert paper_store.apply_fill("ro2", "AAPL", "sell", 10.0, 110.0)
+        before = _dump(isolated_db_url)
+        assert before["paper_closed_trades"], "nothing to protect"
+        assert len(paper_store.get_full_closed_trades(limit=10)) == 1
+        assert _dump(isolated_db_url) == before
 
     def test_r1_calibration_curve_requires_conviction(self, isolated_db_url):
         """R1.5: Confirm evaluation_engine.calibration_curve drops trades without conviction."""
         from evaluation_engine import calibration_curve
-        from transactions_store import TransactionsStore
 
-        store = TransactionsStore(db_url=isolated_db_url)
-        now = datetime.now(timezone.utc).replace(tzinfo=None)
-
-        # Trade 1: Has conviction
-        t1 = store.record_trade("AAPL", "buy", now - timedelta(days=2), 100.0, 10.0, conviction=0.85)
-        store.close_trade(t1, now, 110.0)
-
-        # Trade 2: Lacks conviction (None)
-        t2 = store.record_trade("MSFT", "buy", now - timedelta(days=2), 200.0, 10.0, conviction=None)
-        store.close_trade(t2, now, 210.0)
-
+        store = _ledger_trades(isolated_db_url, [(0.85, 110.0), (None, 110.0)])
         cal_df = calibration_curve(store, n_bins=5, min_trades_per_bin=1)
-        if cal_df is not None and not cal_df.empty:
-            total_counted = cal_df["count"].sum()
-            # Only trade 1 with conviction should be counted
-            assert total_counted == 1
+        assert not cal_df.empty
+        assert cal_df["count"].sum() == 1
 
     # -----------------------------------------------------------------------
     # R2: Entry-Time Decision Snapshot Capture (Forward-Only)
     # -----------------------------------------------------------------------
     def test_r2_forward_only_snapshot_on_buy_open(self, paper_store):
         """R2.1: Opening an automated paper trade captures forward-only snapshot."""
-        # Test contract: apply_fill with signal metadata
-        has_snapshot_param = "provenance" in paper_store.apply_fill.__code__.co_varnames
-        if has_snapshot_param:
-            success = paper_store.apply_fill(
-                client_order_id="ord_auto_1",
-                symbol="AAPL",
-                side="buy",
-                qty=10.0,
-                fill_price=150.0,
-                strategy_id="trend_following",
-                provenance="signal_driven",
-                conviction=0.88,
-                macro_regime="expansion",
-            )
-            assert success is True
-        else:
-            success = paper_store.apply_fill("ord_auto_1", "AAPL", "buy", 10.0, 150.0)
-            assert success is True
+        assert paper_store.apply_fill(
+            "ord_auto_1", "AAPL", "buy", 10.0, 150.0, strategy_id="trend_following",
+            provenance="signal_driven", conviction=0.88, macro_regime="expansion",
+        )
+        snap = paper_store.get_entry_snapshot(_position(paper_store, "AAPL").entry_snapshot_id)
+        assert snap is not None
+        assert snap["provenance"] == "signal_driven"
+        assert snap["conviction"] == pytest.approx(0.88)
+        assert snap["macro_regime"] == "expansion"
+        assert snap["entry_price"] == pytest.approx(150.0)
 
     def test_r2_manual_provenance_tagged_on_discretionary_open(self, paper_store):
-        """R2.2: Manual discretionary orders record manual provenance."""
-        has_provenance = "provenance" in paper_store.apply_fill.__code__.co_varnames
-        if has_provenance:
-            success = paper_store.apply_fill(
-                client_order_id="ord_man_1",
-                symbol="TSLA",
-                side="buy",
-                qty=5.0,
-                fill_price=200.0,
-                provenance="manual",
-            )
-            assert success is True
-        else:
-            success = paper_store.apply_fill("ord_man_1", "TSLA", "buy", 5.0, 200.0)
-            assert success is True
+        """R2.2: Manual orders record manual provenance and keep no model conviction."""
+        assert paper_store.apply_fill(
+            "ord_man_1", "TSLA", "buy", 5.0, 200.0, provenance="manual", conviction=0.9, raw_forecast=0.2,
+        )
+        snap = paper_store.get_entry_snapshot(_position(paper_store, "TSLA").entry_snapshot_id)
+        assert snap["provenance"] == "manual"
+        assert snap["conviction"] is None
+        assert snap["raw_forecast"] is None
 
     def test_r2_historical_trade_lacks_snapshot_reports_not_captured(self, paper_store):
         """R2.3: Historical trade without entry snapshot reports 'not captured'."""
@@ -263,28 +346,38 @@ class TestTier1FeatureCoverage:
         entry_snap_id = t.get("entry_snapshot_id")
         assert entry_snap_id is None, "Historical trade must have None entry_snapshot_id"
 
-    def test_r2_snapshot_preserves_regime_and_scores(self):
+    def test_r2_snapshot_preserves_regime_and_scores(self, paper_store):
         """R2.4: Snapshot payload preserves macro regime, forecast score, and indicators."""
-        snapshot_dict = {
-            "snapshot_id": "snap_123",
-            "symbol": "GOOGL",
-            "strategy_id": "momentum",
-            "provenance": "signal_driven",
-            "conviction": 0.75,
-            "macro_regime": "stagflation",
-            "signal_score": 1.45,
-            "raw_forecast": 0.035,
-            "key_indicators_json": json.dumps({"rsi": 65.2, "macd": 1.1}),
-        }
-        assert snapshot_dict["macro_regime"] == "stagflation"
-        assert math.isclose(snapshot_dict["conviction"], 0.75)
-        parsed_indicators = json.loads(snapshot_dict["key_indicators_json"])
-        assert parsed_indicators["rsi"] == 65.2
+        indicators = json.dumps({"rsi": 65.2, "macd": 1.1})
+        closed = _round_trip(
+            paper_store, "GOOGL", provenance="signal_driven", conviction=0.75, macro_regime="stagflation",
+            signal_score=1.45, raw_forecast=0.035, key_indicators_json=indicators,
+        )
+        snap = paper_store.get_entry_snapshot(closed["entry_snapshot_id"])
+        assert snap["macro_regime"] == "stagflation"
+        assert snap["conviction"] == pytest.approx(0.75)
+        assert snap["signal_score"] == pytest.approx(1.45)
+        assert snap["raw_forecast"] == pytest.approx(0.035)
+        assert json.loads(snap["key_indicators_json"]) == {"rsi": 65.2, "macd": 1.1}
 
     def test_r2_multi_leg_and_roll_snapshot_capture(self, paper_store):
-        """R2.5: Multi-leg and roll fills support snapshot provenance contracts."""
-        assert hasattr(paper_store, "apply_multi_leg_fill")
-        assert hasattr(paper_store, "apply_roll_fill")
+        """R2.5: Multi-leg and roll fills capture the entry context of the position they open."""
+        near, far = "AAPL 2027-12-17 $160 CALL", "AAPL 2028-01-21 $165 CALL"
+        assert paper_store.apply_multi_leg_fill(
+            "ml_1", "AAPL", "single_call", 1, [{"symbol": near, "side": "buy", "qty": 1, "fill_price": 5.0}],
+            net_cash_impact=-500.0, commission_and_fees=0.0, provenance="signal_driven", conviction=0.72,
+        )
+        first = paper_store.get_entry_snapshot(_position(paper_store, near).entry_snapshot_id)
+        assert first["conviction"] == pytest.approx(0.72)
+
+        assert paper_store.apply_roll_fill(
+            "roll_1", "AAPL", [{"symbol": near, "side": "sell", "qty": 1, "fill_price": 6.0}],
+            [{"symbol": far, "side": "buy", "qty": 1, "fill_price": 4.0}],
+            net_cash_impact=200.0, commission_and_fees=0.0, provenance="signal_driven", conviction=0.61,
+        )
+        second = paper_store.get_entry_snapshot(_position(paper_store, far).entry_snapshot_id)
+        assert second["conviction"] == pytest.approx(0.61)
+        assert second["snapshot_id"] != first["snapshot_id"]
 
     # -----------------------------------------------------------------------
     # R3: Bridge Reliability Metric
@@ -292,88 +385,48 @@ class TestTier1FeatureCoverage:
     def test_r3_bridge_status_persisted_as_bridged_when_enabled(self, monkeypatch, isolated_db_url):
         """R3.1: Closing a trade with bridge enabled records bridge_status='bridged'."""
         monkeypatch.setattr(settings, "PAPER_TRADES_BRIDGE_TO_TRANSACTIONS_ENABLED", True)
-        from data.paper_account_store import PaperAccountStore
-        store = PaperAccountStore(db_url=isolated_db_url)
-
-        store.apply_fill("o1", "SPY", "buy", 10.0, 400.0)
-        store.apply_fill("o2", "SPY", "sell", 10.0, 410.0)
-
-        closed = store.get_full_closed_trades(limit=1)
-        assert len(closed) == 1
-        t = closed[0]
-        if "bridge_status" in t:
-            assert t["bridge_status"] == "bridged"
+        closed = _round_trip(_new_store(isolated_db_url), "SPY", 400.0, 410.0)
+        assert closed["bridge_status"] == "bridged"
+        assert closed["bridged_trade_id"] is not None
 
     def test_r3_bridge_status_persisted_as_disabled_when_flag_false(self, monkeypatch, isolated_db_url):
         """R3.2: Closing a trade with bridge disabled records bridge_status='disabled'."""
         monkeypatch.setattr(settings, "PAPER_TRADES_BRIDGE_TO_TRANSACTIONS_ENABLED", False)
-        from data.paper_account_store import PaperAccountStore
-        store = PaperAccountStore(db_url=isolated_db_url)
-
-        store.apply_fill("o1", "QQQ", "buy", 10.0, 300.0)
-        store.apply_fill("o2", "QQQ", "sell", 10.0, 305.0)
-
-        closed = store.get_full_closed_trades(limit=1)
-        assert len(closed) == 1
-        t = closed[0]
-        if "bridge_status" in t:
-            assert t["bridge_status"] in ("disabled", "not_attempted")
+        closed = _round_trip(_new_store(isolated_db_url), "QQQ", 300.0, 305.0)
+        assert closed["bridge_status"] == "disabled"
+        assert closed["bridged_trade_id"] is None
 
     def test_r3_bridge_status_persisted_as_failed_on_exception(self, monkeypatch, isolated_db_url):
         """R3.3: Forced bridge exception fails open and sets bridge_status='failed'."""
         monkeypatch.setattr(settings, "PAPER_TRADES_BRIDGE_TO_TRANSACTIONS_ENABLED", True)
-        from data.paper_account_store import PaperAccountStore
-        store = PaperAccountStore(db_url=isolated_db_url)
+        store = _new_store(isolated_db_url)
+        _break_bridge(store, monkeypatch)
+        closed = _round_trip(store, "IWM", 180.0, 185.0)  # the paper close still succeeds
+        assert closed["bridge_status"] == "failed"
+        assert "Simulated bridge DB failure" in closed["bridge_error"]
 
-        if store._transactions_store is not None:
-            monkeypatch.setattr(
-                store._transactions_store,
-                "record_trade",
-                MagicMock(side_effect=RuntimeError("Simulated bridge DB failure")),
-            )
-
-        store.apply_fill("o1", "IWM", "buy", 10.0, 180.0)
-        # Paper close must succeed (fail open)
-        success = store.apply_fill("o2", "IWM", "sell", 10.0, 185.0)
-        assert success is True
-
-        closed = store.get_full_closed_trades(limit=1)
-        assert len(closed) == 1
-        t = closed[0]
-        if "bridge_status" in t:
-            assert t["bridge_status"] == "failed"
-
-    def test_r3_completeness_metric_calculation(self, paper_store):
+    def test_r3_completeness_metric_calculation(self, monkeypatch, isolated_db_url):
         """R3.4: get_bridge_completeness_metrics computes accurate percentage."""
-        get_metrics = getattr(paper_store, "get_bridge_completeness_metrics", None)
-        if get_metrics is not None:
-            metrics = get_metrics()
-            assert "total_closed_trades" in metrics
-            assert "completeness_pct" in metrics
-            # None = genuinely unmeasured (bridge on, nothing attempted yet).
-            pct = metrics["completeness_pct"]
-            assert pct is None or 0.0 <= pct <= 100.0
-        else:
-            # Verify mathematical definition
-            total = 10
-            bridged = 8
-            pct = (bridged / total) * 100.0
-            assert math.isclose(pct, 80.0)
+        monkeypatch.setattr(settings, "PAPER_TRADES_BRIDGE_TO_TRANSACTIONS_ENABLED", True)
+        store = _new_store(isolated_db_url)
+        for symbol in ("AAA", "BBB", "CCC"):
+            _round_trip(store, symbol)
+        _break_bridge(store, monkeypatch)
+        _round_trip(store, "DDD")
+        metrics = store.get_bridge_completeness_metrics()
+        assert (metrics["total_closed_trades"], metrics["bridged_count"], metrics["failed_count"]) == (4, 3, 1)
+        assert metrics["completeness_pct"] == pytest.approx(75.0)
 
     def test_r3_bridge_threads_conviction_to_transactions(self, monkeypatch, isolated_db_url):
         """R3.5: Forward conviction across bridge into transactions_store.trades."""
         monkeypatch.setattr(settings, "PAPER_TRADES_BRIDGE_TO_TRANSACTIONS_ENABLED", True)
-        from data.paper_account_store import PaperAccountStore
         from transactions_store import TransactionsStore
 
-        store = PaperAccountStore(db_url=isolated_db_url)
-        t_store = TransactionsStore(db_url=isolated_db_url)
-
-        store.apply_fill("o1", "DIA", "buy", 10.0, 350.0)
-        store.apply_fill("o2", "DIA", "sell", 10.0, 355.0)
-
-        trades_df = t_store.closed_trades_df()
-        assert isinstance(trades_df, pd.DataFrame)
+        _round_trip(_new_store(isolated_db_url), "DIA", 350.0, 355.0,
+                    provenance="signal_driven", conviction=0.77)
+        trades_df = TransactionsStore(db_url=isolated_db_url).closed_trades_df()
+        assert list(trades_df["symbol"]) == ["DIA"]
+        assert trades_df["conviction"].iloc[0] == pytest.approx(0.77)
 
     # -----------------------------------------------------------------------
     # R4: Read-Only Retrospective Composer
@@ -464,17 +517,28 @@ class TestTier1FeatureCoverage:
         assert record["excursion"]["mae"] is None
         assert record["excursion"]["mfe"] is None
 
-    def test_r4_composer_integrates_calibration_bin(self):
+    def test_r4_composer_integrates_calibration_bin(self, monkeypatch, isolated_db_url):
         """R4.4: Calibration binning maps conviction score to empirical win rate."""
-        conviction = 0.82
-        bin_low, bin_high = 0.8, 0.9
-        assert bin_low <= conviction < bin_high
+        monkeypatch.setattr(settings, "PAPER_TRADES_BRIDGE_TO_TRANSACTIONS_ENABLED", False)
+        # Six earlier model trades in the 0.8-0.9 bin: four won, two lost.
+        _ledger_trades(isolated_db_url, [(0.82, 110.0)] * 4 + [(0.82, 90.0)] * 2)
+        store = _new_store(isolated_db_url)
+        closed = _round_trip(store, "AAPL", provenance="signal_driven", conviction=0.82)
 
-    def test_r4_composer_is_strictly_read_only(self, paper_store):
+        calibration = _composer(store, isolated_db_url).compose_trade_retrospective(closed["trade_id"])["calibration"]
+        assert calibration["status"] == "available"
+        assert calibration["bin_range"] == [0.8, 0.9]
+        assert calibration["bin_trade_count"] == 6
+        assert calibration["bin_win_rate"] == pytest.approx(4 / 6)
+
+    def test_r4_composer_is_strictly_read_only(self, paper_store, isolated_db_url):
         """R4.5: Composer execution never writes to SQLite or alters trade status."""
-        trades_before = paper_store.get_full_closed_trades(limit=10)
-        trades_after = paper_store.get_full_closed_trades(limit=10)
-        assert len(trades_before) == len(trades_after)
+        closed = _round_trip(paper_store, "AAPL", provenance="signal_driven", conviction=0.8)
+        composer = _composer(paper_store, isolated_db_url)
+        before = _dump(isolated_db_url)
+        assert composer.compose_trade_retrospective(closed["trade_id"], data_provider=_bars("AAPL")) is not None
+        assert len(composer.compose_retrospectives_batch(limit=10)) == 1
+        assert _dump(isolated_db_url) == before
 
     # -----------------------------------------------------------------------
     # R5: Templated Narrative & Batch Insights
@@ -548,60 +612,91 @@ class TestTier1FeatureCoverage:
 
     def test_r5_batch_insights_strictly_partitions_cohorts(self):
         """R5.4: Batch insights strictly separates signal_driven, manual, and unrecorded cohorts."""
-        insights_contract = {
-            "signal_driven_cohort": {"trade_count": 10, "win_rate": 0.70},
-            "manual_cohort": {"trade_count": 5, "win_rate": 0.40},
-            "unrecorded_cohort": {"trade_count": 2, "win_rate": 0.50},
-            "contrastive_insights": ["Automated win rate (70.0%) outperformed manual (40.0%)."],
-            "bridge_health": {"completeness_pct": 95.0},
-        }
-        assert "signal_driven_cohort" in insights_contract
-        assert "manual_cohort" in insights_contract
-        assert "unrecorded_cohort" in insights_contract
+        batch = _insights([
+            _rec("signal_driven", 10.0), _rec("signal_driven", -5.0), _rec("signal_driven", 7.0),
+            _rec("manual", -3.0), _rec("manual", -4.0),
+            _rec("unknown", 9.0),
+        ])
+        cohorts = [batch[k] for k in ("signal_driven_cohort", "manual_cohort", "unrecorded_cohort")]
+        assert [c["trade_count"] for c in cohorts] == [3, 2, 1]
+        assert [c["total_realized_pnl"] for c in cohorts] == [12.0, -7.0, 9.0]
+        assert cohorts[0]["win_rate"] == pytest.approx(2 / 3, abs=1e-4)
+        assert cohorts[1]["win_rate"] == 0.0
 
     def test_r5_batch_insights_zero_combined_aggregates(self):
         """R5.5: Zero blended aggregate performance metrics exist across cohorts."""
-        forbidden_aggregate_keys = {
-            "total_win_rate", "blended_win_rate", "aggregate_win_rate",
-            "total_pnl", "blended_sharpe", "aggregate_profit_factor"
-        }
-        batch_insights = {
-            "signal_driven_cohort": {"win_rate": 0.6},
-            "manual_cohort": {"win_rate": 0.3},
-        }
-        for k in forbidden_aggregate_keys:
-            assert k not in batch_insights, f"Quant integrity breach: forbidden combined aggregate key '{k}' found"
+        automated = [_rec("signal_driven", 10.0), _rec("signal_driven", -5.0)]
+        alone = _insights(automated)
+        mixed = _insights(automated + [_rec("manual", 500.0)] * 3)
+        assert not _BLENDED_KEYS & set(mixed), "blended aggregate key in batch insights"
+        assert mixed["automated_cohort"] == alone["automated_cohort"], "manual trades leaked into automated"
 
     # -----------------------------------------------------------------------
     # R6: Webapp UI & Documentation Sync
     # -----------------------------------------------------------------------
-    def test_r6_api_retrospective_per_trade_endpoint_contract(self):
-        """R6.1: Per-trade retrospective endpoint path contract."""
-        endpoint_path = "/pilots/paper-broker/trades/{trade_id}/retrospective"
-        assert "{trade_id}" in endpoint_path
+    def test_r6_api_retrospective_per_trade_endpoint_contract(self, api):
+        """R6.1: Per-trade retrospective endpoint returns the composed record, 404 when unknown."""
+        closed = _round_trip(_default_store(), "AAPL", provenance="signal_driven", conviction=0.8)
+        res = api.get(f"/pilots/paper-broker/trades/{closed['trade_id']}/retrospective")
+        assert res.status_code == 200
+        assert res.json()["symbol"] == "AAPL"
+        assert res.json()["provenance"] == "signal_driven"
+        missing = api.get("/pilots/paper-broker/trades/999999/retrospective")
+        assert missing.status_code == 404
+        assert "999999" in missing.json()["detail"]
 
-    def test_r6_api_batch_insights_endpoint_contract(self):
-        """R6.2: Batch insights endpoint path contract."""
-        endpoint_path = "/pilots/paper-broker/retrospective/insights"
-        assert endpoint_path.startswith("/pilots/paper-broker/")
+    def test_r6_api_batch_insights_endpoint_contract(self, api):
+        """R6.2: Batch insights endpoint returns the partitioned cohorts."""
+        _round_trip(_default_store(), "AAPL", provenance="signal_driven", conviction=0.8)
+        res = api.get("/pilots/paper-broker/retrospective/insights")
+        assert res.status_code == 200
+        assert res.json()["automated_cohort"]["trade_count"] == 1
+        assert res.json()["manual_cohort"]["trade_count"] == 0
+        assert not _BLENDED_KEYS & set(res.json())
 
-    def test_r6_api_bridge_metrics_endpoint_contract(self):
-        """R6.3: Bridge completeness metrics endpoint path contract."""
-        endpoint_path = "/pilots/paper-broker/bridge/metrics"
-        assert "bridge/metrics" in endpoint_path
+    def test_r6_api_bridge_metrics_endpoint_contract(self, api, monkeypatch):
+        """R6.3: Bridge completeness metrics endpoint reports what the store measured."""
+        monkeypatch.setattr(settings, "PAPER_TRADES_BRIDGE_TO_TRANSACTIONS_ENABLED", True)
+        _round_trip(_default_store(), "AAPL")
+        res = api.get("/pilots/paper-broker/bridge/metrics")
+        assert res.status_code == 200
+        body = res.json()
+        assert (body["total_closed_trades"], body["bridged_count"], body["completeness_pct"]) == (1, 1, 100.0)
 
-    def test_r6_client_mock_data_parity(self):
-        """R6.4: Mock data fixtures in webapp maintain structural schema parity."""
-        mock_file = Path(__file__).resolve().parent.parent / "webapp" / "src" / "api" / "mockData.ts"
-        if mock_file.exists():
-            content = mock_file.read_text()
-            assert len(content) > 0
+    def test_r6_client_mock_data_parity(self, paper_store, isolated_db_url):
+        """R6.4: The backend emits every field the webapp's types (and so its mocks) require.
 
-    def test_r6_api_authentication_enforced(self):
-        """R6.5: Endpoints require read token dependencies."""
-        from api.pilots_api import app
-        routes = [r.path for r in app.routes]
-        assert len(routes) > 0
+        ``npm run typecheck`` ties mock.ts to types.ts; this ties types.ts to Python.
+        """
+        mock = (Path(__file__).resolve().parent.parent / "webapp" / "src" / "api" / "mock.ts").read_text()
+        assert "MOCK_RETROSPECTIVE_TRADES: RetrospectiveTradeRecord[]" in mock
+        assert "MOCK_RETROSPECTIVE_INSIGHTS: BatchRetrospectiveInsightsResponse" in mock
+
+        closed = _round_trip(paper_store, "AAPL", provenance="signal_driven", conviction=0.8)
+        record = _composer(paper_store, isolated_db_url).compose_trade_retrospective(closed["trade_id"])
+        batch = _insights([record], paper_store=paper_store)
+        for interface, payload in (
+            ("RetrospectiveTradeRecord", record),
+            ("RetrospectiveSnapshot", record["snapshot"]),
+            ("RetrospectiveExcursion", record["excursion"]),
+            ("RetrospectiveCalibration", record["calibration"]),
+            ("BatchRetrospectiveInsightsResponse", batch),
+            ("BridgeHealthMetrics", batch["bridge_health"]),
+        ):
+            missing = _ts_required_fields(interface) - set(payload)
+            assert not missing, f"{interface}: the backend never sends {sorted(missing)}"
+
+    def test_r6_api_authentication_enforced(self, api, monkeypatch):
+        """R6.5: All three retrospective endpoints require the read token once one is set."""
+        monkeypatch.setattr(settings, "STATE_API_TOKEN", "real-configured-token")
+        good = {"Authorization": "Bearer real-configured-token"}
+        for path, ok_status in (
+            ("/pilots/paper-broker/trades/999999/retrospective", 404),
+            ("/pilots/paper-broker/retrospective/insights", 200),
+            ("/pilots/paper-broker/bridge/metrics", 200),
+        ):
+            assert api.get(path).status_code == 401, path
+            assert api.get(path, headers=good).status_code == ok_status, path
 
 
 # ===========================================================================
@@ -621,10 +716,12 @@ class TestTier2BoundaryAndCornerCases:
 
     def test_r1_bnd_schema_reinit_idempotent(self, isolated_db_url):
         """R1.BND.2: Re-instantiating store multiple times is idempotent."""
-        from data.paper_account_store import PaperAccountStore
-        s1 = PaperAccountStore(db_url=isolated_db_url)
-        s2 = PaperAccountStore(db_url=isolated_db_url)
-        assert s1.get_full_closed_trades() == s2.get_full_closed_trades()
+        first = _new_store(isolated_db_url)
+        _round_trip(first, "AAPL")
+        before = _dump(isolated_db_url)
+        second = _new_store(isolated_db_url)
+        assert _dump(isolated_db_url) == before
+        assert len(second.get_full_closed_trades()) == 1
 
     def test_r1_bnd_legacy_positions_null_entry_ts(self, paper_store):
         """R1.BND.3: Position with null entry_ts closes with holding_period_days=None."""
@@ -632,9 +729,9 @@ class TestTier2BoundaryAndCornerCases:
         with paper_store.Session() as s:
             from data.paper_account_store import PaperPosition
             pos = s.query(PaperPosition).filter_by(symbol="AAPL").first()
-            if pos:
-                pos.entry_ts = None
-                s.commit()
+            assert pos is not None
+            pos.entry_ts = None
+            s.commit()
         paper_store.apply_fill("o_null_close", "AAPL", "sell", 10.0, 155.0)
         closed = paper_store.get_full_closed_trades(limit=1)
         assert len(closed) == 1
@@ -661,17 +758,14 @@ class TestTier2BoundaryAndCornerCases:
     # -----------------------------------------------------------------------
     # R2 Boundary
     # -----------------------------------------------------------------------
-    def test_r2_bnd_conviction_exact_boundaries(self):
-        """R2.BND.1: Conviction at exact boundaries (0.0, 1.0, and out-of-bounds)."""
-        valid_low = 0.0
-        valid_high = 1.0
-        assert 0.0 <= valid_low <= 1.0
-        assert 0.0 <= valid_high <= 1.0
+    def test_r2_bnd_conviction_exact_boundaries(self, isolated_db_url):
+        """R2.BND.1: 0.0 and 1.0 are binned; a conviction outside [0, 1] lands in no bin."""
+        from evaluation_engine import calibration_curve
 
-        clamped_neg = max(0.0, min(1.0, -0.05))
-        assert clamped_neg == 0.0
-        clamped_excess = max(0.0, min(1.0, 1.05))
-        assert clamped_excess == 1.0
+        store = _ledger_trades(isolated_db_url, [(c, 110.0) for c in (0.0, 1.0, -0.05, 1.05)])
+        cal_df = calibration_curve(store, n_bins=10, min_trades_per_bin=1)
+        assert cal_df["count"].sum() == 2
+        assert cal_df["count"].iloc[0] == 1 and cal_df["count"].iloc[-1] == 1
 
     def test_r2_bnd_degenerate_entry_prices(self, paper_store):
         """R2.BND.2: Degenerate entry price (< 1e-12) produces realized_pnl_pct=None, never 0.0."""
@@ -684,14 +778,16 @@ class TestTier2BoundaryAndCornerCases:
         assert len(closed) == 1
         assert closed[0]["realized_pnl_pct"] is None, "Degenerate entry price must report None (never fabricated 0.0)"
 
-    def test_r2_bnd_malformed_indicators_json(self):
-        """R2.BND.3: Malformed or empty JSON strings degrade gracefully."""
-        bad_json = "{not valid json}"
-        try:
-            parsed = json.loads(bad_json)
-        except Exception:
-            parsed = {}
-        assert parsed == {}
+    def test_r2_bnd_malformed_indicators_json(self, paper_store, isolated_db_url):
+        """R2.BND.3: Malformed stored JSON degrades the record, never crashes it."""
+        assert paper_store.apply_fill("j1", "AAPL", "buy", 10.0, 100.0,
+                                      provenance="signal_driven", key_indicators_json="{not valid json}")
+        assert paper_store.apply_fill("j2", "AAPL", "sell", 10.0, 101.0, exit_context_json="{not valid json}")
+        trade_id = paper_store.get_full_closed_trades(limit=1)[0]["trade_id"]
+        record = _composer(paper_store, isolated_db_url).compose_trade_retrospective(trade_id)
+        assert record["snapshot"]["key_indicators_json"] == "{not valid json}"
+        assert record["exit_context"] is None
+        assert record["exit_context_status"] == "unparseable"
 
     def test_r2_bnd_extreme_symbol_and_strategy_lengths(self, paper_store):
         """R2.BND.4: Very long symbol and strategy IDs do not crash the store."""
@@ -718,50 +814,52 @@ class TestTier2BoundaryAndCornerCases:
     # -----------------------------------------------------------------------
     # R3 Boundary
     # -----------------------------------------------------------------------
-    def test_r3_bnd_zero_total_closed_trades_division_guard(self):
-        """R3.BND.1: Zero total closed trades guards against ZeroDivisionError."""
-        total = 0
-        bridged = 0
-        completeness_pct = (bridged / total * 100.0) if total > 0 else 100.0
-        assert completeness_pct == 100.0
+    def test_r3_bnd_zero_total_closed_trades_division_guard(self, monkeypatch, isolated_db_url):
+        """R3.BND.1: With nothing attempted, completeness is unmeasured (None), never 100%."""
+        monkeypatch.setattr(settings, "PAPER_TRADES_BRIDGE_TO_TRANSACTIONS_ENABLED", True)
+        metrics = _new_store(isolated_db_url).get_bridge_completeness_metrics()
+        assert metrics["total_closed_trades"] == 0
+        assert metrics["completeness_pct"] is None
+        assert metrics["status"] == "unknown"
 
-    def test_r3_bnd_100_percent_failed_bridge(self):
+    def test_r3_bnd_100_percent_failed_bridge(self, monkeypatch, isolated_db_url):
         """R3.BND.2: 100% bridge failure gives 0.0% completeness."""
-        total = 10
-        failed = 10
-        bridged = 0
-        completeness_pct = (bridged / total * 100.0) if total > 0 else 100.0
-        assert completeness_pct == 0.0
+        monkeypatch.setattr(settings, "PAPER_TRADES_BRIDGE_TO_TRANSACTIONS_ENABLED", True)
+        store = _new_store(isolated_db_url)
+        _break_bridge(store, monkeypatch)
+        for symbol in ("AAA", "BBB"):
+            _round_trip(store, symbol)
+        metrics = store.get_bridge_completeness_metrics()
+        assert (metrics["completeness_pct"], metrics["status"]) == (0.0, "degraded")
 
-    def test_r3_bnd_100_percent_bridged(self):
+    def test_r3_bnd_100_percent_bridged(self, monkeypatch, isolated_db_url):
         """R3.BND.3: 100% bridge success gives 100.0% completeness."""
-        total = 5
-        bridged = 5
-        completeness_pct = (bridged / total * 100.0) if total > 0 else 100.0
-        assert completeness_pct == 100.0
+        monkeypatch.setattr(settings, "PAPER_TRADES_BRIDGE_TO_TRANSACTIONS_ENABLED", True)
+        store = _new_store(isolated_db_url)
+        for symbol in ("AAA", "BBB"):
+            _round_trip(store, symbol)
+        metrics = store.get_bridge_completeness_metrics()
+        assert (metrics["completeness_pct"], metrics["status"]) == (100.0, "healthy")
 
-    def test_r3_bnd_extreme_length_bridge_error_message(self):
+    def test_r3_bnd_extreme_length_bridge_error_message(self, monkeypatch, isolated_db_url):
         """R3.BND.4: Massive exception message is safely truncated."""
-        massive_err = "Error: " + ("x" * 10000)
-        truncated = massive_err[:500]
-        assert len(truncated) == 500
+        monkeypatch.setattr(settings, "PAPER_TRADES_BRIDGE_TO_TRANSACTIONS_ENABLED", True)
+        store = _new_store(isolated_db_url)
+        _break_bridge(store, monkeypatch, message="Error: " + "x" * 10000)
+        closed = _round_trip(store, "AAPL")
+        assert closed["bridge_error"].startswith("Error: xxx")
+        assert len(closed["bridge_error"]) == 500
 
     def test_r3_bnd_bridge_failure_session_isolation(self, monkeypatch, isolated_db_url):
-        """R3.BND.5: Bridge failure inside savepoint leaves outer transaction healthy."""
+        """R3.BND.5: A bridge failing half way leaves no partial ledger row and a healthy store."""
         monkeypatch.setattr(settings, "PAPER_TRADES_BRIDGE_TO_TRANSACTIONS_ENABLED", True)
-        from data.paper_account_store import PaperAccountStore
-        store = PaperAccountStore(db_url=isolated_db_url)
-
-        if store._transactions_store is not None:
-            monkeypatch.setattr(
-                store._transactions_store,
-                "record_trade",
-                MagicMock(side_effect=Exception("Database lock contention")),
-            )
-
-        store.apply_fill("o_bnd_1", "AMZN", "buy", 5.0, 100.0)
-        res = store.apply_fill("o_bnd_2", "AMZN", "sell", 5.0, 105.0)
-        assert res is True
+        store = _new_store(isolated_db_url)
+        with monkeypatch.context() as m:
+            _break_bridge(store, m, step="close_trade")  # fails AFTER the ledger row was inserted
+            closed = _round_trip(store, "AMZN", 100.0, 105.0)
+        assert closed["bridge_status"] == "failed"
+        assert _dump(isolated_db_url)["trades"] == [], "the half-written ledger row survived"
+        assert _round_trip(store, "MSFT")["bridge_status"] == "bridged"
 
     # -----------------------------------------------------------------------
     # R4 Boundary
@@ -779,33 +877,37 @@ class TestTier2BoundaryAndCornerCases:
         assert closed[0]["holding_period_days"] is not None
         assert math.isclose(closed[0]["holding_period_days"], 0.0, abs_tol=1e-3)
 
-    def test_r4_bnd_missing_ohlc_bars_for_hold_period(self):
-        """R4.BND.2: Slicing empty OHLC dataframe returns NaN excursion without raising."""
-        empty_history = pd.DataFrame(columns=["High", "Low", "Close"])
-        assert empty_history.empty
-        mae = np.nan
-        mfe = np.nan
-        assert np.isnan(mae) and np.isnan(mfe)
+    def test_r4_bnd_missing_ohlc_bars_for_hold_period(self, paper_store, isolated_db_url):
+        """R4.BND.2: Empty price history gives no excursion numbers, without raising."""
+        closed = _round_trip(paper_store, "AAPL")
+        empty = {"AAPL": pd.DataFrame(columns=["High", "Low", "Close"])}
+        record = _composer(paper_store, isolated_db_url).compose_trade_retrospective(
+            closed["trade_id"], data_provider=empty)
+        excursion = record["excursion"]
+        assert excursion["evaluation_status"] == "evaluation data unavailable"
+        assert (excursion["mae"], excursion["mfe"], excursion["edge_ratio"]) == (None, None, None)
 
-    def test_r4_bnd_empty_calibration_bins_insufficient_sample(self):
-        """R4.BND.3: Bin with count < min_trades_per_bin reports win_rate=None."""
-        bin_count = 2
-        min_trades = 5
-        win_rate = 1.0 if bin_count >= min_trades else None
-        assert win_rate is None
+    def test_r4_bnd_empty_calibration_bins_insufficient_sample(self, isolated_db_url):
+        """R4.BND.3: Bin with count < min_trades_per_bin reports no win rate."""
+        from evaluation_engine import calibration_curve
 
-    def test_r4_bnd_extreme_pnl_or_price_levels(self):
-        """R4.BND.4: Extreme price jumps (e.g. 1000% penny stock) compute without overflow."""
-        entry = 0.01
-        exit_p = 100.0
-        pnl_pct = (exit_p - entry) / entry
-        assert pnl_pct == 9999.0
-        assert math.isfinite(pnl_pct)
+        store = _ledger_trades(isolated_db_url, [(0.82, 110.0)] * 2)
+        row = calibration_curve(store, n_bins=10, min_trades_per_bin=5).iloc[8]
+        assert row["count"] == 2
+        assert math.isnan(row["win_rate"])
 
-    def test_r4_bnd_nonexistent_trade_id(self, paper_store):
-        """R4.BND.5: Querying nonexistent trade returns empty or None, never raises."""
-        closed = [t for t in paper_store.get_full_closed_trades(limit=100) if t["trade_id"] == 99999999]
-        assert closed == []
+    def test_r4_bnd_extreme_pnl_or_price_levels(self, paper_store):
+        """R4.BND.4: Extreme price jumps (a 10,000x penny stock) are recorded as they are."""
+        closed = _round_trip(paper_store, "PNY", entry=0.01, exit_price=100.0)
+        assert closed["realized_pnl"] == pytest.approx(999.9)
+        assert closed["realized_pnl_pct"] == pytest.approx(9999.0)
+
+    def test_r4_bnd_nonexistent_trade_id(self, paper_store, isolated_db_url):
+        """R4.BND.5: Composing a nonexistent trade returns None, never raises."""
+        _round_trip(paper_store, "AAPL")
+        composer = _composer(paper_store, isolated_db_url)
+        assert composer.compose_trade_retrospective(99999999) is None
+        assert composer.compose_trade_retrospective("not-a-number") is None
 
     # -----------------------------------------------------------------------
     # R5 Boundary
@@ -852,22 +954,25 @@ class TestTier2BoundaryAndCornerCases:
 
     def test_r5_bnd_empty_cohort_groups_in_batch_insights(self):
         """R5.BND.2: Batch insights with zero trades returns zero counts, not divide-by-zero."""
-        empty_cohort = {"trade_count": 0, "win_rate": None, "avg_pnl": None}
-        assert empty_cohort["trade_count"] == 0
-        assert empty_cohort["win_rate"] is None
+        batch = _insights([])
+        for key in ("automated_cohort", "manual_cohort", "unrecorded_cohort"):
+            assert batch[key]["trade_count"] == 0
+            assert batch[key]["win_rate"] is None
+        assert batch["bridge_health"]["completeness_pct"] is None
 
     def test_r5_bnd_single_trade_cohort_no_std_crash(self):
-        """R5.BND.3: Single trade cohort returns None for std/volatility, never raises."""
-        returns = [0.05]
-        std = float(pd.Series(returns).std()) if len(returns) > 1 else None
-        assert std is None
+        """R5.BND.3: A one-trade cohort reports no profit factor (no losses), never raises."""
+        cohort = _insights([_rec("signal_driven", 5.0)])["automated_cohort"]
+        assert cohort["win_rate"] == 1.0
+        assert cohort["profit_factor"] is None
+        assert cohort["mean_edge_ratio"] is None
 
     def test_r5_bnd_all_breakeven_trades_cohort(self):
-        """R5.BND.4: Cohort where all trades have 0 PnL returns win_rate=0.0."""
-        pnls = [0.0, 0.0, 0.0]
-        wins = sum(1 for p in pnls if p > 0)
-        win_rate = wins / len(pnls)
-        assert win_rate == 0.0
+        """R5.BND.4: Cohort where all trades have 0 PnL (within float noise) returns win_rate=0.0."""
+        cohort = _insights([_rec("manual", p) for p in (0.0, 5.55e-17, -5.55e-17)])["manual_cohort"]
+        assert cohort["win_rate"] == 0.0
+        assert (cohort["winning_trades"], cohort["losing_trades"], cohort["breakeven_trades"]) == (0, 0, 3)
+        assert cohort["profit_factor"] is None
 
     def test_r5_bnd_unknown_provenance_fallback(self):
         """R5.BND.5: Arbitrary unexpected provenance string falls back to unknown."""
@@ -895,46 +1000,34 @@ class TestTier2BoundaryAndCornerCases:
             )
         assert res.status_code == 401
 
-    def test_r6_bnd_api_malformed_trade_id_path(self):
-        """R6.BND.2: Non-numeric trade_id in path yields 422 or 404."""
-        from fastapi.testclient import TestClient
-        from api.pilots_api import app
-        client = TestClient(app, client=("127.0.0.1", 54123))
-        res = client.get("/pilots/paper-broker/trades/not_an_int/retrospective")
-        assert res.status_code in (401, 403, 404, 422)
+    def test_r6_bnd_api_malformed_trade_id_path(self, api):
+        """R6.BND.2: Non-numeric trade_id in path is rejected by validation."""
+        assert api.get("/pilots/paper-broker/trades/not_an_int/retrospective").status_code == 422
 
-    def test_r6_bnd_api_extreme_limit_query_param(self):
-        """R6.BND.3: Negative or massive limit parameters are handled safely."""
-        from fastapi.testclient import TestClient
-        from api.pilots_api import app
-        client = TestClient(app, client=("127.0.0.1", 54123))
-        res = client.get("/pilots/paper-broker/retrospective/insights?limit=-10")
-        assert res.status_code in (401, 403, 404, 422)
+    def test_r6_bnd_api_extreme_limit_query_param(self, api):
+        """R6.BND.3: Negative or massive limit parameters are rejected by validation."""
+        for limit in (-10, 0, 10**9):
+            res = api.get(f"/pilots/paper-broker/retrospective/insights?limit={limit}")
+            assert res.status_code == 422, limit
 
-    def test_r6_bnd_api_cold_start_empty_db(self):
-        """R6.BND.4: Cold start empty database returns valid JSON shape."""
-        empty_payload = {
-            "total_closed_trades": 0,
-            "bridged_count": 0,
-            "failed_count": 0,
-            "disabled_count": 0,
-            "completeness_pct": 100.0,
-        }
-        raw_json = json.dumps(empty_payload)
-        parsed = json.loads(raw_json)
-        assert parsed["total_closed_trades"] == 0
+    def test_r6_bnd_api_cold_start_empty_db(self, api, monkeypatch, tmp_path):
+        """R6.BND.4: A database with no tables yet reports zero trades, completeness unmeasured."""
+        monkeypatch.setattr(settings, "PAPER_TRADES_BRIDGE_TO_TRANSACTIONS_ENABLED", True)
+        empty = tmp_path / "cold_start.db"
+        empty.touch()
+        monkeypatch.setattr("data.paper_account_store.resolve_database_url", lambda *a, **k: f"sqlite:///{empty}")
+        res = api.get("/pilots/paper-broker/bridge/metrics")
+        assert res.status_code == 200
+        assert res.json()["total_closed_trades"] == 0
+        assert res.json()["completeness_pct"] is None
 
-    def test_r6_bnd_api_null_excursion_json_serialization(self):
-        """R6.BND.5: Null excursion fields serialize cleanly as JSON null."""
-        data = {
-            "evaluation_status": "evaluation data unavailable",
-            "mae": None,
-            "mfe": None,
-            "edge_ratio": None,
-        }
-        serialized = json.dumps(data)
-        assert '"mae": null' in serialized
-        assert '"mfe": null' in serialized
+    def test_r6_bnd_api_null_excursion_json_serialization(self, api):
+        """R6.BND.5: Unmeasured excursion fields reach the client as JSON null."""
+        closed = _round_trip(_default_store(), "AAPL")
+        res = api.get(f"/pilots/paper-broker/trades/{closed['trade_id']}/retrospective")
+        assert res.status_code == 200
+        assert '"mae":null' in res.text.replace(" ", "")
+        assert '"mfe":null' in res.text.replace(" ", "")
 
 
 # ===========================================================================
@@ -944,111 +1037,75 @@ class TestTier2BoundaryAndCornerCases:
 class TestTier3CrossFeatureCombinations:
     """Tier 3: Pairwise and multi-feature interaction coverage."""
 
-    def test_t3_r2_snapshot_r3_failed_bridge_r4_composer_degradation(self):
-        """T3.1 (R2+R3+R4): Captured snapshot with failed bridge degrades excursion while keeping snapshot."""
-        snapshot = {"status": "captured", "provenance": "signal_driven", "conviction": 0.9}
-        bridge_status = "failed"
-        excursion = {
-            "status": "evaluation data unavailable",
-            "mae": None,
-            "mfe": None,
-        } if bridge_status != "bridged" else {"status": "available", "mae": 0.01}
+    def test_t3_r2_snapshot_r3_failed_bridge_r4_composer_still_measures(self, monkeypatch, isolated_db_url):
+        """T3.1 (R2+R3+R4): A failed bridge is reported, and does not withhold snapshot or excursion."""
+        store = _new_store(isolated_db_url)
+        _break_bridge(store, monkeypatch)
+        closed = _round_trip(store, "AAPL", provenance="signal_driven", conviction=0.9)
+        record = _composer(store, isolated_db_url).compose_trade_retrospective(
+            closed["trade_id"], data_provider=_bars("AAPL"))
+        assert record["bridge_status"] == "failed"
+        assert record["snapshot"]["captured"] is True
+        assert record["excursion"]["evaluation_status"] == "available"
+        assert record["excursion"]["mae"] == pytest.approx(0.06)
+        assert record["excursion"]["mfe"] == pytest.approx(0.12)
 
-        assert snapshot["status"] == "captured"
-        assert excursion["status"] == "evaluation data unavailable"
-        assert excursion["mae"] is None
-
-    def test_t3_r2_manual_r3_bridged_r5_narrative_r5_batch(self):
+    def test_t3_r2_manual_r3_bridged_r5_narrative_r5_batch(self, paper_store, isolated_db_url):
         """T3.2 (R2+R3+R5): Manual trade bridged successfully triggers manual narrative and manual cohort."""
-        provenance = "manual"
-        bridge_status = "bridged"
+        closed = _round_trip(paper_store, "TSLA", provenance="manual")
+        record = _composer(paper_store, isolated_db_url).compose_trade_retrospective(closed["trade_id"])
+        assert record["bridge_status"] == "bridged"
+        assert "model calibration not applicable for manual trades" in record["narrative"]
+        batch = _insights([record])
+        assert batch["manual_cohort"]["trade_count"] == 1
+        assert batch["automated_cohort"]["trade_count"] == 0
 
-        narrative = build_trade_narrative(
-            provenance=provenance,
-            side="buy",
-            entry_price=100.0,
-            exit_price=105.0,
-            holding_days=1.0,
-            pnl=5.0,
-            pnl_pct=0.05,
-            mfe=0.06,
-            mae=0.01,
-            edge_ratio=6.0,
-            bridge_reached=(bridge_status == "bridged"),
-        )
-        assert "model calibration not applicable for manual trades" in narrative
-
-        batch = {"signal_driven_cohort": [], "manual_cohort": []}
-        if provenance == "manual":
-            batch["manual_cohort"].append({"pnl": 5.0})
-        assert len(batch["manual_cohort"]) == 1
-        assert len(batch["signal_driven_cohort"]) == 0
-
-    def test_t3_r2_historical_r3_bridged_r4_composer_r5_narrative(self):
+    def test_t3_r2_historical_r3_bridged_r4_composer_r5_narrative(self, paper_store, isolated_db_url):
         """T3.3 (R2+R3+R4+R5): Pre-feature trade (no snapshot) bridged successfully."""
-        has_snapshot = False
-        bridge_status = "bridged"
+        closed = _round_trip(paper_store, "IBM")
+        record = _composer(paper_store, isolated_db_url).compose_trade_retrospective(
+            closed["trade_id"], data_provider=_bars("IBM"))
+        assert record["bridge_status"] == "bridged"
+        assert record["snapshot"]["decision_context_status"] == "not_captured"
+        assert record["excursion"]["evaluation_status"] == "available"
+        assert record["calibration"]["status"] == "not_applicable"
+        assert "unrecorded provenance" in record["narrative"]
 
-        excursion_status = "available" if bridge_status == "bridged" else "unavailable"
-        context_status = "captured" if has_snapshot else "not captured"
+    def test_t3_r2_automated_r3_disabled_bridge_r4_composer_r5_narrative(self, monkeypatch, isolated_db_url):
+        """T3.4 (R2+R3+R4+R5): A disabled bridge does not make the narrative claim evaluation was missed."""
+        monkeypatch.setattr(settings, "PAPER_TRADES_BRIDGE_TO_TRANSACTIONS_ENABLED", False)
+        store = _new_store(isolated_db_url)
+        closed = _round_trip(store, "AAPL", provenance="signal_driven", conviction=0.7)
+        record = _composer(store, isolated_db_url).compose_trade_retrospective(
+            closed["trade_id"], data_provider=_bars("AAPL"))
+        assert record["bridge_status"] == "disabled"
+        assert record["excursion"]["evaluation_status"] == "available"
+        assert "did not reach evaluation bridge" not in record["narrative"]
 
-        narrative = build_trade_narrative(
-            provenance="unknown",
-            side="buy",
-            entry_price=50.0,
-            exit_price=55.0,
-            holding_days=2.0,
-            pnl=5.0,
-            pnl_pct=0.10,
-            mfe=0.12,
-            mae=0.01,
-            edge_ratio=12.0,
-            bridge_reached=True,
-        )
-        assert context_status == "not captured"
-        assert excursion_status == "available"
-        assert "unrecorded provenance" in narrative
-        assert "conviction calibration unavailable" in narrative
+    def test_t3_r3_metrics_r6_api_r5_batch_insights(self, api, monkeypatch):
+        """T3.5 (R3+R5+R6): The insights endpoint's bridge_health is the metrics endpoint's answer."""
+        monkeypatch.setattr(settings, "PAPER_TRADES_BRIDGE_TO_TRANSACTIONS_ENABLED", True)
+        store = _default_store()
+        _round_trip(store, "AAA")
+        _break_bridge(store, monkeypatch)
+        _round_trip(store, "BBB")
+        metrics = api.get("/pilots/paper-broker/bridge/metrics").json()
+        health = api.get("/pilots/paper-broker/retrospective/insights").json()["bridge_health"]
+        assert metrics["completeness_pct"] == 50.0
+        assert health == metrics
 
-    def test_t3_r2_automated_r3_disabled_bridge_r4_composer_r5_narrative(self):
-        """T3.4 (R2+R3+R4+R5): Automated trade with disabled bridge."""
-        bridge_status = "disabled"
-        narrative = build_trade_narrative(
-            provenance="signal_driven",
-            side="buy",
-            strategy_id="breakout",
-            entry_price=100.0,
-            exit_price=110.0,
-            pnl=10.0,
-            pnl_pct=0.10,
-            bridge_reached=(bridge_status == "bridged"),
-        )
-        assert "did not reach evaluation bridge" in narrative
-
-    def test_t3_r3_metrics_r6_api_r5_batch_insights(self):
-        """T3.5 (R3+R5+R6): Completeness metric matches bridge_health inside batch insights."""
-        store_metrics = {
-            "total_closed_trades": 20,
-            "bridged_count": 18,
-            "failed_count": 2,
-            "completeness_pct": 90.0,
-        }
-        batch_insights = {
-            "bridge_health": store_metrics,
-        }
-        assert batch_insights["bridge_health"]["completeness_pct"] == 90.0
-
-    def test_t3_r2_multiple_symbols_r4_composer_r5_contrastive_insights(self):
+    def test_t3_r2_multiple_symbols_r4_composer_r5_contrastive_insights(self, paper_store, isolated_db_url):
         """T3.6 (R2+R4+R5): Multi-symbol trades generate contrastive insights without cohort merging."""
-        batch_insights = {
-            "signal_driven_cohort": {"symbols": ["AAPL", "MSFT"], "win_rate": 0.80},
-            "manual_cohort": {"symbols": ["TSLA", "GME"], "win_rate": 0.25},
-            "contrastive_insights": [
-                "Automated strategies achieved 80.0% win rate vs 25.0% for manual discretionary trades."
-            ]
-        }
-        assert len(batch_insights["contrastive_insights"]) > 0
-        assert "blended_win_rate" not in batch_insights
+        for symbol, provenance, exit_price in (
+            ("AAPL", "signal_driven", 110.0), ("MSFT", "signal_driven", 111.0),
+            ("TSLA", "manual", 90.0), ("GME", "manual", 91.0),
+        ):
+            _round_trip(paper_store, symbol, exit_price=exit_price, provenance=provenance)
+        batch = _insights(_composer(paper_store, isolated_db_url).compose_retrospectives_batch(limit=10))
+        assert batch["automated_cohort"]["symbols"] == ["AAPL", "MSFT"]
+        assert batch["manual_cohort"]["symbols"] == ["GME", "TSLA"]
+        assert batch["contrastive_insights"][0].count("(N=2)") == 2, "each cohort states its sample size"
+        assert not _BLENDED_KEYS & set(batch)
 
 
 # ===========================================================================
@@ -1110,14 +1167,9 @@ class TestTier4RealWorldScenarios:
         closed = store.get_full_closed_trades(limit=10)
         assert len(closed) == 2
 
-        get_metrics = getattr(store, "get_bridge_completeness_metrics", None)
-        if get_metrics is not None:
-            m = get_metrics()
-            assert m["failed_count"] >= 1
-            assert m["completeness_pct"] < 100.0
-        else:
-            failed_count = store._transactions_bridge_failures
-            assert failed_count >= 1, "Bridge failure counter must increment on forced failure"
+        m = store.get_bridge_completeness_metrics()
+        assert (m["bridged_count"], m["failed_count"]) == (1, 1)
+        assert m["completeness_pct"] == pytest.approx(50.0)
 
     def test_wp_e_composer_mae_mfe_edge_ratio_matches_evaluate_portfolio_byte_for_byte(self, isolated_db_url):
         """WP-E: Byte-for-byte fidelity of composer MAE/MFE/Edge Ratio against direct evaluate_portfolio() call."""
@@ -1277,53 +1329,25 @@ class TestTier4RealWorldScenarios:
         for k in forbidden_keys:
             assert k not in batch, f"Violation of WP-G: Found blended aggregate key '{k}' in batch insights!"
 
-    def test_wp_h_worst_case_multi_failure_honest_ui_data_state(self):
-        """WP-H: Verify UI/data state for worst-case multi-failure (manual + pre-feature + failed bridge)."""
-        trade_state = {
-            "trade_id": "tc_worst_case_999",
-            "symbol": "MEME",
-            "provenance": "manual",
-            "entry_snapshot_id": None,
-            "bridge_status": "failed",
-            "bridge_error": "OperationalError: database is locked",
-        }
+    def test_wp_h_worst_case_multi_failure_honest_ui_data_state(self, paper_store, isolated_db_url):
+        """WP-H: Worst case (pre-feature manual ticket, failed bridge, no bars) stays honest."""
+        from data.paper_account_store import PaperClosedTrade, session_scope
 
-        composed = {
-            "trade_id": trade_state["trade_id"],
-            "symbol": trade_state["symbol"],
-            "provenance": "manual",
-            "snapshot": {
-                "decision_context_status": "not captured",
-                "reason": "historical trade predating snapshot capture",
-            },
-            "bridge_status": "failed",
-            "excursion": {
-                "evaluation_status": "evaluation data unavailable (trade did not reach evaluation bridge)",
-                "mae": None,
-                "mfe": None,
-                "edge_ratio": None,
-            },
-            "calibration": {
-                "status": "not applicable",
-                "reason": "model calibration not applicable for manual trades",
-            },
-        }
-
-        narrative = build_trade_narrative(
-            provenance="manual",
-            side="buy",
-            entry_price=10.0,
-            exit_price=5.0,
-            holding_days=1.0,
-            pnl=-5.0,
-            pnl_pct=-0.50,
-            bridge_reached=False,
-        )
-
-        assert composed["snapshot"]["decision_context_status"] == "not captured"
-        assert "evaluation data unavailable" in composed["excursion"]["evaluation_status"]
-        assert composed["calibration"]["status"] == "not applicable"
-        assert "did not reach evaluation bridge" in narrative
-        assert "model calibration not applicable for manual trades" in narrative
-        assert "None" not in narrative
-        assert "NaN" not in narrative
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+        with session_scope(paper_store.Session) as session:
+            session.add(PaperClosedTrade(
+                trade_id=999, strategy_id="Manual Trade", symbol="MEME", side="BUY", qty=1.0,
+                entry_ts=now - timedelta(days=1), entry_price=10.0, exit_ts=now, exit_price=5.0,
+                commission=0.0, realized_pnl=-5.0, realized_pnl_pct=-0.5, holding_period_days=1.0,
+                close_reason="close", bridge_status="failed", bridge_error="OperationalError: database is locked",
+            ))
+        record = _composer(paper_store, isolated_db_url).compose_trade_retrospective(999)
+        # No snapshot: "manual" is never inferred from the strategy name.
+        assert record["provenance"] == "unknown"
+        assert record["snapshot"]["decision_context_status"] == "not_captured"
+        assert record["bridge_status"] == "failed"
+        assert record["excursion"]["evaluation_status"] == "evaluation data unavailable"
+        assert record["excursion"]["mae"] is None
+        assert record["calibration"]["status"] == "not_applicable"
+        assert "unrecorded provenance" in record["narrative"]
+        assert not re.search(r"\b(None|NaN|nan|null)\b", record["narrative"])

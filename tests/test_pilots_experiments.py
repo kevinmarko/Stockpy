@@ -470,7 +470,7 @@ def _lab_registry():
 def test_every_registered_lab_arm_is_listed_before_the_lab_starts():
     out = _build(lab=_lab(started=False), lab_registry=_lab_registry())
     lab = {r["sleeve_id"]: r for r in out["rows"] if r["family"] == "lab"}
-    assert len(lab) == 15  # lab_README's cash table
+    assert len(lab) == 16  # lab_README's cash table
     m = lab["lab/l1_momentum/managed"]
     assert m["group"] == "l1_momentum" and m["n_closed"] == 0 and m["n_open"] == 0  # nothing can have traded
     assert m["control"]["sleeve_id"] == "lab/l1_momentum/raw"

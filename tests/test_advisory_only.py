@@ -50,21 +50,20 @@ def test_execute_broker_orders_skips_when_advisory_only(monkeypatch, caplog):
 
 
 def test_execute_broker_orders_does_not_log_quarantine_when_flag_disabled(monkeypatch, caplog):
-    """When ADVISORY_ONLY is False the function does NOT emit the
-    "quarantined" early-return INFO log.  It may still fail downstream
-    (broker imports etc) — that path is exercised separately — but the
-    Tier 5.1 quarantine guard must not fire."""
+    """When ADVISORY_ONLY is False the function goes past the quarantine guard to
+    the broker selection, and does not log the quarantine message."""
     import main_orchestrator
+    from execution import broker_selection
 
     monkeypatch.setattr(main_orchestrator.settings, "ADVISORY_ONLY", False, raising=False)
+    asked = []
+    # None = "no automated broker", so the function stops right there: no orders.
+    monkeypatch.setattr(broker_selection, "resolve_broker_backend", lambda: asked.append(True))
 
-    df = pd.DataFrame()  # empty — function will reach the broker-import branch
     with caplog.at_level("INFO"):
-        try:
-            asyncio.run(main_orchestrator._execute_broker_orders(df, dry_run=True, macro_dto=None))
-        except Exception:
-            pass  # broker stack may not be configured in the test env; ignore
+        asyncio.run(main_orchestrator._execute_broker_orders(pd.DataFrame(), dry_run=True, macro_dto=None))
 
+    assert asked, "the function returned before reaching broker selection"
     msgs = " ".join(rec.getMessage() for rec in caplog.records)
     assert "ADVISORY_ONLY=True" not in msgs, (
         "Quarantine log fired with ADVISORY_ONLY=False — early-return guard "
