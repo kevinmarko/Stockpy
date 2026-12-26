@@ -2,5 +2,5 @@
 - [x] Confirm the fixed versions with pip-audit
 - [x] Raise the two floors
 - [x] Audit the floor versions and resolve both requirement files
-- [ ] Full `make local-ci`
-- [ ] Open the pull request
+- [x] Full `make local-ci`
+- [x] Open the pull request
