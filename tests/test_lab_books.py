@@ -461,3 +461,70 @@ def test_summary_reports_the_worst_month_of_its_window():
     assert (s["worst_month_period"], s["worst_month"]) == want and s["worst_month"] < 0
     empty = lb.simulate_book("t", close, {}, ZeroCost()).summary()
     assert empty["worst_month"] is None and empty["worst_month_period"] is None
+
+
+def test_simulate_book_is_quiet_and_bit_identical_when_matmul_raises_false_flags():
+    """macOS Accelerate can set floating-point flags for finite inputs: no warning, and the same
+    bits as a plain ``w @ r`` book. The flags need about 1,000 names or more (at 500 none were
+    seen); on a BLAS without them the quiet half passes trivially, so the next test forces one."""
+    import warnings
+
+    n = 1200
+    rng = np.random.default_rng(3)
+    cal = pd.bdate_range("2024-01-02", periods=60)
+    cols = [f"S{i:04d}" for i in range(n)]
+    close = pd.DataFrame(50 * np.exp(np.cumsum(rng.normal(0, 0.02, (60, n)), axis=0)), index=cal, columns=cols)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        book = lb.simulate_book("t", close, {cal[1]: dict.fromkeys(cols, 1 / n)}, ZeroCost())
+    w = np.full(n, 1 / n)
+    # The same array layout as simulate_book: a dot product over another stride rounds differently.
+    held = pd.DataFrame(close.to_numpy(dtype=float), index=cal).ffill().to_numpy(dtype=float)
+    rets = np.where(True, np.vstack([np.zeros((1, n)), held[1:] / held[:-1] - 1.0]), 0.0)
+    want = []
+    for r in rets[2:]:
+        with np.errstate(all="ignore"):
+            g = float(w @ r)
+        want.append(g)
+        w = w * (1.0 + r) / (1.0 + g)
+    assert list(book.gross_returns)[2:] == want
+
+
+def test_simulate_book_silences_a_flag_raised_inside_the_product(monkeypatch):
+    """Platform-independent half of the guard: a weights array whose ``@`` always raises the
+    divide and invalid flags."""
+    import warnings
+
+    products = []
+
+    class Flagging(np.ndarray):
+        def __matmul__(self, other):
+            products.append(1)
+            np.ones(1) / np.zeros(1)
+            np.zeros(1) / np.zeros(1)
+            return np.asarray(self) @ other
+
+    class NumpyWithFlaggingZeros:
+        def __getattr__(self, name):
+            return getattr(np, name)
+
+        def zeros(self, *args, **kwargs):
+            return np.zeros(*args, **kwargs).view(Flagging)
+
+    cal = pd.bdate_range("2024-01-02", periods=5)
+    close = pd.DataFrame({"A": [10.0, 11.0, 12.0, 13.0, 14.0]}, index=cal)
+    monkeypatch.setattr(lb, "np", NumpyWithFlaggingZeros())
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        book = lb.simulate_book("t", close, {cal[1]: {"A": 1.0}}, ZeroCost())
+    assert products
+    assert book.gross_returns.iloc[2] == pytest.approx(12.0 / 11.0 - 1.0)
+
+
+def test_simulate_book_refuses_a_return_that_is_not_finite():
+    """The silenced flags must not hide a real problem: a NaN weight used to turn the rest of the
+    book into NaN without a word."""
+    cal = pd.bdate_range("2024-01-02", periods=5)
+    close = pd.DataFrame({"A": [10.0, 11.0, 12.0, 13.0, 14.0]}, index=cal)
+    with pytest.raises(ValueError, match="2024-01-04 is not finite"):
+        lb.simulate_book("t", close, {cal[1]: {"A": float("nan")}}, ZeroCost())

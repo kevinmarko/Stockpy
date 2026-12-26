@@ -86,7 +86,7 @@ import sys
 from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 
 import sqlite3
 from zoneinfo import ZoneInfo
@@ -810,6 +810,36 @@ def read_targets(output_dir: Path, sleeve_id: str, *, include_no_change: bool = 
     return out
 
 
+#: Sessions back from the bars' end an open price-jump case still concerns a new target: the
+#: longest look-back a live arm ranks on (L1's 12-1 momentum) plus slack.
+PRICE_CHECK_SESSIONS = 275
+
+
+def price_check_note(names: Iterable[str], data_end: Any) -> str:
+    """``; check prices: SYM (date)`` for the names with an open, liquid day on which their
+    adjusted and as-traded prices disagree (``data/eod_jump_check.py``), else ``""``. Wording only:
+    no weight or name depends on it, and a store that cannot be read adds nothing."""
+    names = set(names)
+    if not names:
+        return ""
+    try:
+        from data import eod_bar_store, eod_jump_check
+
+        store = eod_bar_store.get_store()
+        if store.db_path is None or not store.db_path.exists():
+            return ""
+        since = eod_bar_store._shift_sessions(str(data_end)[:10], -PRICE_CHECK_SESSIONS)
+        found = store.price_jump_cases(since=since, symbols=names)
+        if not found:
+            return ""
+        more = len(found) - eod_jump_check.MAX_NAMES
+        return ("; check prices: " + ", ".join(f"{c['symbol']} ({c['date']})" for c in found[:eod_jump_check.MAX_NAMES])
+                + (f", +{more} more" if more > 0 else ""))
+    except Exception as exc:  # noqa: BLE001 -- wording only: never costs a target (CONSTRAINT #6)
+        logger.warning("price-check wording skipped (%s: %s)", type(exc).__name__, exc)
+        return ""
+
+
 @dataclass
 class SleeveBuilder:
     output_dir: Path
@@ -1408,6 +1438,7 @@ class SleeveBuilder:
         cal = fam["calendar"]
         limit = pd.Timestamp(nxt)
         written: List[str] = []
+        names: Set[str] = set()  # every name in a target written now (for the price-check wording)
         snap_sha: Dict[pd.Timestamp, str] = {}
         first_fill = min(pd.Timestamp(ts.start) for ts in trading.values())
         for s, result in sorted(fam["results"].items()):
@@ -1463,18 +1494,21 @@ class SleeveBuilder:
                 rec["written_late"] = f.date() <= pd.Timestamp(fam["data_end"]).date()
                 rec["created_at"] = self.now_utc.isoformat()
                 if not self.dry_run and lab_files.write_once_json(path, rec):
+                    names.update(rec["weights"])
                     written.append(f"{sid} ({rec['n_names']} names, fill {rec['fill_day']}"
                                    f"{', late' if rec['written_late'] else ''})")
         for sid, ts in sorted(trading.items()):
             if ARMS[sid].cadence == EVENT_CADENCE:
-                written.extend(self._write_event_book(sid, ts, fam, snap_sha, limit))
+                written.extend(self._write_event_book(sid, ts, fam, snap_sha, limit, names))
         if written:
-            self.emit("targets_written", fam["family"], "; ".join(written),
+            self.emit("targets_written", fam["family"], "; ".join(written) + price_check_note(names, fam["data_end"]),
                       sleeves_dir(self.output_dir) / TARGETS_DIRNAME)
 
     def _write_event_book(self, sid: str, ts: le.TradingSleeve, fam: Dict[str, Any],
-                          snap_sha: Mapping[pd.Timestamp, str], limit: pd.Timestamp) -> List[str]:
-        """An event book's targets, one file per session from the sleeve's start.
+                          snap_sha: Mapping[pd.Timestamp, str], limit: pd.Timestamp,
+                          names: Optional[Set[str]] = None) -> List[str]:
+        """An event book's targets, one file per session from the sleeve's start
+        (``names`` collects the names of the real targets written).
 
         Each fill session f gets the book the recomputed schedule holds on f
         (its last change on or before f). It is compared with the book the
@@ -1549,6 +1583,8 @@ class SleeveBuilder:
                                                   "hold (a late vendor row); traded at this fill, counted"}
             if not self.dry_run and lab_files.write_once_json(path, rec):
                 n_real += 1
+                if names is not None:
+                    names.update(rec["weights"])
                 n_catch += int(rec["catch_up"])
                 if rec["catch_up"]:
                     self.emit("catch_up", sid, f"fill {f.date()}: the frozen targets missed "

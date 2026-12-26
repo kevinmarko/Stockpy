@@ -1549,3 +1549,7 @@ on one bar series, with a re-score tool) once that lands.
   concentrated in losers or low-quality names, which may be flattered by more.
 - 2026-12-24, correction to the measurement note above: the Sharpe difference is 0.064 (0.8828 less 0.8192), not 0.063.
   Every other figure stands.
+- 2026-12-26, data note, no rule change: FMP's adjusted history has false one-day jumps around some spin-offs and mergers.
+  A side check on 2026-12-22 (frozen reads untouched) replaced those days' returns with SPY's: no Holm or lottery verdict
+  changes for L1, L3, L5, L6, L7, L11, L12 or L13. The bar store now warns about such days
+  (`docs/known_issues/eod_adjusted_price_jumps_2026_12.md`). No arm skips a flagged stock and no price is corrected.
