@@ -6,8 +6,9 @@ gate: the step table mirrors the old jobs, a failing/missing/slow step makes the
 non-zero (fail closed, CONSTRAINT #6), skips are limited to the documented legitimate
 reasons and are always labelled, and ``--dry-run``/``--list`` never execute anything.
 
-Nothing here runs a real subprocess: a fake runner stands in for it and ``shutil.which`` is
-stubbed so the tests do not depend on npm/uvx being installed.
+A fake runner stands in for subprocesses and ``shutil.which`` is stubbed so the tests do
+not depend on npm/uvx being installed. The exceptions use real child processes: the
+timeout/interrupt tests, and one tiny pytest+coverage run in a temporary project.
 """
 
 from __future__ import annotations
@@ -15,6 +16,8 @@ from __future__ import annotations
 import io
 import json
 import os
+import re
+import shutil
 import subprocess
 import sys
 import sysconfig
@@ -123,7 +126,7 @@ class TestStepTable:
         assert len(ids) == len(set(ids))
         assert {"lint", "offline", "coverage", "slow", "webapp-typecheck", "webapp-test",
                 "webapp-build", "bandit", "pip-audit", "ml-audit", "ml-lookahead",
-                "nightly"} <= set(ids)
+                "nightly", "nightly-coverage"} <= set(ids)
 
     def test_every_step_is_well_formed(self):
         ids = {s.id for s in _steps()}
@@ -133,6 +136,7 @@ class TestStepTable:
             assert s.mirrors, s.id
             assert set(s.profiles) <= set(local_ci.PROFILES), s.id
             assert set(s.needs) <= ids, s.id
+            assert set(s.needs_ran) <= ids, s.id
 
     def test_commands_match_what_the_old_workflows_ran(self):
         by = {s.id: " ".join(s.cmd) for s in _steps()}
@@ -175,6 +179,9 @@ class TestStepTable:
         assert "--cov" in on["offline"].cmd and not on["coverage"].skip_reason
         assert "--cov" not in off["offline"].cmd
         assert off["coverage"].skip_reason  # labelled skip, not silently dropped
+        assert "--cov" in on["nightly"].cmd and not on["nightly-coverage"].skip_reason
+        assert "--cov" not in off["nightly"].cmd
+        assert off["nightly-coverage"].skip_reason
 
     def test_profiles(self):
         steps = _steps()
@@ -184,7 +191,10 @@ class TestStepTable:
         assert {"offline", "coverage", "slow", "pip-audit"} <= pr
         assert not ({"offline", "coverage", "slow", "pip-audit", "nightly"} & quick)
         assert {"lint", "bandit", "webapp-test"} <= quick
-        assert nightly == {"nightly"}
+        # CLAUDE.md: the nightly run is the full suite, coverage and pip-audit.
+        assert [s.id for s in local_ci.select_steps(steps, profile="nightly", only=[], skip=[])] == [
+            "pip-audit", "nightly", "nightly-coverage"]
+        assert nightly == {"pip-audit", "nightly", "nightly-coverage"}
 
     def test_pr_runs_the_lookahead_files_through_offline_and_slow(self):
         """ml-lookahead is quick-only. In "pr" its files are covered by offline ("not network
@@ -704,6 +714,91 @@ class TestDotenvExportsDoNotReachSteps:
         assert "STOCKPY_TEST_DOTENV_ONLY_KEY" not in os.environ
 
 
+class TestNightlyCoverageDependency:
+    """The nightly run hits live services, so one upstream failure must not also
+    switch off the coverage floor for that night: a finished pytest run (exit 0,
+    or 1 = some tests failed) has written this run's coverage data. Any other
+    ending has not, so the floor is skipped with the reason."""
+
+    ONLY = ["--only", "nightly,nightly-coverage"]
+
+    def test_runs_after_a_passing_nightly(self):
+        code, text, _ = _run(self.ONLY)
+        assert code == 0
+        assert _statuses(text) == {"nightly": local_ci.PASS, "nightly-coverage": local_ci.PASS}
+
+    def test_still_judged_when_some_tests_failed(self):
+        code, text, _ = _run(self.ONLY, runner=FakeRunner(codes={"nightly": 1}))
+        assert code == 1  # the run is still red
+        assert _statuses(text) == {"nightly": local_ci.FAIL, "nightly-coverage": local_ci.PASS}
+
+    @pytest.mark.parametrize("exit_code", [2, 3, 4, 5, -9])
+    def test_skipped_when_pytest_did_not_finish(self, exit_code):
+        runner = FakeRunner(codes={"nightly": exit_code})
+        code, text, _ = _run(self.ONLY, runner=runner)
+        assert code == 1
+        assert _statuses(text)["nightly-coverage"] == local_ci.SKIPPED
+        assert "needs nightly to finish first" in text
+        assert len(runner.calls) == 1
+
+    def test_skipped_when_nightly_times_out(self):
+        runner = FakeRunner(raises={"nightly": subprocess.TimeoutExpired("pytest", 1)})
+        code, text, _ = _run(self.ONLY, runner=runner)
+        assert code == 1
+        assert _statuses(text) == {"nightly": local_ci.TIMEOUT, "nightly-coverage": local_ci.SKIPPED}
+
+    def test_skipped_without_a_nightly_run_to_judge(self):
+        code, text, runner = _run(["--only", "nightly-coverage"])
+        assert _statuses(text)["nightly-coverage"] == local_ci.SKIPPED
+        assert "needs nightly in this run" in text
+        assert runner.calls == []
+
+    def test_a_missed_floor_fails_the_run(self):
+        # nightly-coverage runs the same command as the "coverage" step.
+        code, text, _ = _run(self.ONLY, runner=FakeRunner(codes={"coverage": 2}))
+        assert code == 1
+        assert _statuses(text)["nightly-coverage"] == local_ci.FAIL
+
+    def test_a_failed_audit_does_not_stop_the_nightly_suite(self):
+        runner = FakeRunner(codes={"pip-audit": 1})
+        code, text, _ = _run(["--profile", "nightly"], runner=runner)
+        status = _statuses(text)
+        if sys.prefix == sys.base_prefix:
+            pytest.skip("pip-audit is a preflight error outside a virtualenv")
+        assert code == 1
+        assert status == {"pip-audit": local_ci.FAIL, "nightly": local_ci.PASS,
+                          "nightly-coverage": local_ci.PASS}
+
+    def test_real_tools_judge_coverage_after_a_failing_test(self, tmp_path, monkeypatch):
+        """The two facts the rule rests on, checked against the installed pytest and
+        pytest-cov: a failing test exits 1, and this run's coverage data is still
+        written (and replaces an older file)."""
+        monkeypatch.setattr(local_ci.shutil, "which", shutil.which)
+        root = tmp_path / "project"
+        (root / "tests").mkdir(parents=True)
+        (root / ".coveragerc").write_text(
+            "[run]\nsource = .\nomit = tests/*\n[report]\nfail_under = 90\n", encoding="utf-8")
+        (root / "covered.py").write_text(
+            "def used():\n    return 1\n\n\ndef unused():\n    a = 2\n    b = 3\n    return a + b\n",
+            encoding="utf-8")
+        (root / "tests" / "test_one.py").write_text(
+            "import sys, pathlib\n"
+            "sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))\n"
+            "import covered\n\n\n"
+            "def test_fails_after_running_code():\n    assert covered.used() == 2\n",
+            encoding="utf-8")
+        (root / ".coverage").write_text("left over from an earlier run", encoding="utf-8")
+
+        out = io.StringIO()
+        code = local_ci.main(self.ONLY + ["--workers", "1"], out=out, root=root,
+                             describe=lambda: "tmp project", changed=lambda base: [])
+        status = _statuses(out.getvalue())
+        assert code == 1
+        # 3 of 6 statements run: below the 90% floor, so it was really measured.
+        assert status == {"nightly": local_ci.FAIL, "nightly-coverage": local_ci.FAIL}
+        assert (root / ".coverage").read_bytes()[:15] == b"SQLite format 3"
+
+
 class TestTimeoutInterruptsFirst:
     """2026-11-26: the 2026-11-25 nightly timed out at 99% and its log named no
     failure -- SIGTERM/SIGKILL stop pytest before its short test summary. A
@@ -734,10 +829,12 @@ class TestTimeoutInterruptsFirst:
 
     def test_nightly_budget_fits_before_the_daemon_window(self):
         by = {s.id: s for s in _steps()}
-        # 20:30 start (the plist) + up to 1 h precheck wait + the budget must end
+        wrapper = (REPO_ROOT / "scripts" / "nightly_local_ci.sh").read_text(encoding="utf-8")
+        wait = int(re.search(r"NIGHTLY_CI_PRECHECK_WAIT_SECONDS:-(\d+)", wrapper).group(1))
+        # 20:30 start (the plist) + the longest precheck wait + the budget must end
         # before the Sunday 02:00 weekly-edgar job (and so before 04:00).
-        assert by["nightly"].timeout == 14400
-        assert 20.5 + 1 + by["nightly"].timeout / 3600 <= 24 + 2
+        assert by["nightly"].timeout == 18000
+        assert 20.5 + wait / 3600 + by["nightly"].timeout / 3600 <= 24 + 2
 
 
 def test_second_ctrl_c_during_the_sigint_grace_still_kills_the_group(monkeypatch):
