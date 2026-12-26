@@ -205,3 +205,21 @@ been computed.
      selling costs; both at once would flatter it.
 
   The number of ranked names that needed one of these labels is reported at each signal.
+- 2026-12-26, tightening of the amendment above, after code review and **before the coverage with the new labels was counted
+  or any score or return was seen**. The review showed on made-up filings that the three guards miss other partial cost lines
+  (restaurants, refiners, insurers with another claims label, revenue that includes excise tax), and that a fresher new label
+  could replace a whole registered line. Both flatter the treatment. Everything below can only remove names that the
+  amendment above would have let in.
+  1. **The new labels are a strict fallback.** The registered labels are tried first, for the latest four quarters and then for
+     the latest fiscal year. Only a name that they leave unranked is tried again, the same way, with a new label. A name that
+     the registered labels rank keeps its score, and a name that nothing ranks keeps the reason the registered labels gave.
+  2. **The costs must add up.** Cost of revenue plus SG&A plus R&D, and depreciation where the cost label leaves it out, must
+     be at least 90% of the company's total costs over the same twelve months. Total costs are `CostsAndExpenses`, and revenue
+     minus `OperatingIncomeLoss`; where both exist, both must hold; where neither exists, the new label is not used. R&D
+     (`ResearchAndDevelopmentExpense`) and depreciation (`DepreciationDepletionAndAmortization`, `DepreciationAndAmortization`,
+     `DepreciationAmortizationAndAccretionNet`, the first with a figure) are read for this check only and count as zero in it
+     when missing, which makes it stricter. Neither enters the score.
+  3. Guards 1 to 3 stay. Among the new-label routes that match SG&A's twelve months and pass every guard, the first in the
+     order listed is used, registered revenue labels before new ones.
+
+  The 90% was fixed here without looking at its effect, and is not changed again.
