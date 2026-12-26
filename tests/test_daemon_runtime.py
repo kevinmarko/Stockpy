@@ -512,6 +512,11 @@ class TestGetRunUnknown:
             d.shutdown(timeout=2.0)
 
 
+#: Bound for a run due after 1 s. 3 s was too tight on a starved Mac (nightly 2026-12-25). The poll
+#: returns as soon as the run appears, so a larger bound costs nothing when the timer works.
+_INTERVAL_RUN_TIMEOUT = 30.0
+
+
 class TestTimerThread:
     def test_interval_skips_run_when_outside_extended_hours_with_gate_on(self, monkeypatch):
         _fast_ok_main_body(monkeypatch)
@@ -538,7 +543,7 @@ class TestTimerThread:
                     d.get_run(rid) is not None and d.get_run(rid).reason == "interval"
                     for rid in list(d._run_order)
                 ),
-                timeout=3.0,
+                timeout=_INTERVAL_RUN_TIMEOUT,
             )
             assert saw_interval_run, "no interval-triggered run completed within timeout"
         finally:
@@ -555,7 +560,7 @@ class TestTimerThread:
                     d.get_run(rid) is not None and d.get_run(rid).reason == "interval"
                     for rid in list(d._run_order)
                 ),
-                timeout=3.0,
+                timeout=_INTERVAL_RUN_TIMEOUT,
             )
             assert saw_interval_run, "no interval-triggered run completed within timeout"
         finally:
@@ -578,7 +583,7 @@ class TestTimerThread:
                     d.get_run(rid) is not None and d.get_run(rid).reason == "interval"
                     for rid in list(d._run_order)
                 ),
-                timeout=3.0,
+                timeout=_INTERVAL_RUN_TIMEOUT,
             )
             assert saw_interval_run, "no interval-triggered run completed within timeout"
         finally:
