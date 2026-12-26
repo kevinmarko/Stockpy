@@ -148,7 +148,8 @@ class TestRefetchHoursHelper:
                 settings.model_copy(), "FMP_EARNINGS_STALE_HOURS", 168,
             )
 
-    def test_read_failure_falls_back_to_the_refresh_cadence(self):
+    def test_read_failure_falls_back_to_the_refresh_cadence(self, store):
+        # ``store`` pins a weekday night: on a real Friday evening the weekend rule rightly gives less than 12 h.
         class _Broken:
             def get_earnings_events(self, *a, **k):
                 raise RuntimeError("db down")

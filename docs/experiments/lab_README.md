@@ -184,6 +184,7 @@ README.md ledger.
 | L14 | Last week's biggest losers chosen by sector-adjusted return vs by raw return | backtest only | registered 2026-12-21; wave 3; runner and scheduler entry built 2026-12-21, read frozen 2026-12-23: no measurable difference, both guards fail, not adopted; no paper arm unless a later amendment after a pass says so | [l14_residual_reversal.md](l14_residual_reversal.md) |
 | L15 | Leaving a stock out 35 to 50 trading days after its last report vs always holding it | backtest only | registered 2026-12-21; wave 3; runner and scheduler entry built 2026-12-21, read frozen 2026-12-23: worse than its control after costs, both guards fail, not adopted; no paper arm unless a later amendment after a pass says so | [l15_earnings_cycle.md](l15_earnings_cycle.md) |
 | L16 | Dividend payers expected to go ex-dividend next month vs all payers | backtest only | registered 2026-12-21; wave 3; runner and scheduler entry built 2026-12-21, read frozen 2026-12-24: worse than its control after costs, both guards fail, not adopted; no paper arm unless a later amendment after a pass says so | [l16_dividend_month.md](l16_dividend_month.md) |
+| L17 | Selling last week's losers only once they recover vs replacing them all every week (L5's rule) | lab sleeve + backtest | registered 2026-12-23; own guard family (p below 0.01667); built 2026-12-23, not read yet; paper only if the gate passes | [l17_low_turnover_reversal.md](l17_low_turnover_reversal.md) |
 
 F3 (does the forecast-alignment signal earn its weight) is not a lab study:
 it is answered by the forecast scoring work in PR #1376 (forecast scoring
@@ -1434,6 +1435,29 @@ on one bar series, with a re-score tool) once that lands.
   date it is F1's baseline and EWMA is a candidate. The runner is run by hand on or after 2027-01-15, is not part of the
   nightly lab scheduler, and writes each result once. F1's live shadow table (`vol_forecasts`) and F2's live
   `band_calibration` shadow are not built.
+- 2026-12-23, L17 registered (nothing above is edited other than the new index row; no frozen read is re-run or
+  rewritten; no rule, arm, date or guard of L1 to L16 changes). No return, rank, count or turnover of L17 had been
+  computed when this was written, and its code comes after this note.
+  **Operator decision of 2026-12-23, "Build L17 as recommended"**, on the three points of the draft
+  (`.claude/lab_l17_low_turnover_reversal_draft_registration.md`): build it, one $5,000 paper arm if the gate passes, and
+  a stricter pass mark.
+  1. **The group.** [l17_low_turnover_reversal.md](l17_low_turnover_reversal.md): L5's weekly losers, but a held name is
+     sold only once it ranks in the better half. Control: L5's own rule. Prices only, on L5's bars.
+  2. **Guard A.** L17 is a family of one with its own alpha of 0.05 / 3 = 0.01667, fixed now: it is the third loser study
+     on the same bars (after L5 and L14). No later group joins this family. L1 to L8 stay m = 8, L11 to L13 and L14
+     to L16 stay m = 3, all at 0.05. The bounds reported beside L17's read are: L17's own false-pass chance at most 1.67%;
+     across all four families at most 16.7% (union bound). Reads frozen earlier keep the bounds they carry.
+  3. **Guard B.** The 2026-12-17 table and rule unchanged (200 strategies, seed 2026121601, alpha against
+     `lab/control/equal_weight` over the group's own window, strictly above the 90th percentile). The freeze-safety
+     checks of 2026-12-21 apply: a broken or incomplete read is refused, never frozen.
+  4. **Paper.** Rule 4 decides, not the guards. The control on paper is L5's existing sleeve, the first time one group's
+     sleeve is another group's primary control. So `patient_losers` trades only if both arms pass the gate in L17's own
+     read **and** L5's sleeve is eligible. L17 adds no second copy of the control and gates neither shared control.
+  5. **Cash.** One more possible paper arm: **16 arms**, $80,000 of the lab ledger's $100,000 (it was 15 arms, $75,000).
+     Per-arm cash stays $5,000 and no other arm's cash changes.
+- 2026-12-23, L17 built (code only, nothing read; no rule, arm, date or guard of any group changes). What the build
+  settles is in `l17_low_turnover_reversal.md`'s dated note: the book is rebuilt from 2005 every night, how a late or paused
+  L5 sleeve is handled, and what a restated price can do. L17 is read by the nightly scheduler, last in the order.
 - 2026-12-23, later (F1 and F2, before any data was read; nothing above is edited). Both live shadows are built and run
   inside the nightly lab pass from 2027-01-01, in their own database
   (`LOCAL_DATA_ROOT/lab_forecast_shadow.db`). They are measurement only: nothing sizes, trades or publishes from them.

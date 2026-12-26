@@ -261,7 +261,7 @@ class Settings(BaseSettings):
             "created. Like FMP_PAPER_STARTING_CASH, changing it never re-seeds an existing "
             "ledger (scripts/paper_lab_ledger.py --set-starting-cash changes it, audited, "
             "only before the lab has traded). Default $100,000 (operator, 2026-11-26): "
-            "lab_README's cash check needs $75,000 if all 15 possible paper arms pass the "
+            "lab_README's cash check needs $80,000 if all 16 possible paper arms pass the "
             "gate at $5,000 each, plus a cushion."
         ),
     )

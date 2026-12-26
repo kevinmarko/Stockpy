@@ -474,8 +474,8 @@ def test_settings_defaults():
     assert fields["PAPER_LAB_ARM_CASH"].default == 5000.0
     assert fields["PAPER_LAB_START_DATE"].default == "2026-12-01"
     assert fields["PAPER_LAB_DATABASE_URL"].default is None
-    # 15 possible paper arms (lab_README cash check) x $5,000 = $75,000 fit the ledger.
-    assert 15 * fields["PAPER_LAB_ARM_CASH"].default <= fields["PAPER_LAB_STARTING_CASH"].default
+    # 16 possible paper arms (lab_README cash check) x $5,000 = $80,000 fit the ledger.
+    assert 16 * fields["PAPER_LAB_ARM_CASH"].default <= fields["PAPER_LAB_STARTING_CASH"].default
 
 
 def _validate(field, value):

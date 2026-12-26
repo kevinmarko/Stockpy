@@ -203,6 +203,34 @@ def l2_ic_gate(report: Mapping[str, Any]) -> Dict[str, Any]:
 EXTRA_GATES: Dict[str, Callable[[Mapping[str, Any]], Dict[str, Any]]] = {"l2_ml_ranker": l2_ic_gate}
 # --- end L2
 
+# --- L17 (losers kept until they recover; registered 2026-12-23): in L5's price family. Its primary
+# control is L5's own sleeve, not one of its arms and not a shared control (lab_README.md, 2026-12-23,
+# L17 item 4). It starts by the default dates-move rule and gates neither shared control;
+# like every stock group it has the random control as a sanity floor.
+LIVE_GROUPS += ("l17_low_turnover_reversal",)
+RANDOM_SERVES += ("l17_low_turnover_reversal",)
+#: Groups that start by the default dates-move rule and whose decision records the moved reads.
+MOVED_READS_GROUPS: Tuple[str, ...] = ("l2_ml_ranker", "l17_low_turnover_reversal")
+
+
+def cross_group_control(output_dir: Path, report: Mapping[str, Any], control: str) -> Optional[Dict[str, Any]]:
+    """The verdict on a primary control that is another group's sleeve: it passes when ``report``
+    (the deciding group's own read) gates that arm and it passes, **and** the group that owns it
+    paper trades. ``None`` while the owning group has no readable decision yet: undecided, never a
+    pass or a fail."""
+    _, owner, arm = control.split("/")
+    rec = read_record(group_path(output_dir, owner))
+    if rec is None:
+        return None
+    gate = arm_gate(report, arm)
+    trades = rec.get("trades") is True and (rec.get("sleeves") or {}).get(arm) == control
+    why = [] if gate["passes"] else [f"{arm}: {gate['reason']}"]
+    if not trades:
+        why.append(f"{control} does not paper trade")
+    return {"sleeve_id": control, "passes": gate["passes"] and trades, "gate": gate, "sleeve_trades": trades,
+            "reason": "; ".join(why) or "gate passed and its sleeve paper trades"}
+# --- end L17
+
 
 def _lab_gate_basis() -> str:
     from validation.lab_stats import LAB_GATE_BASIS
@@ -634,6 +662,7 @@ def _decide_group(output_dir: Path, group: str, *, pinned_end: date, now_utc: da
     study_ok = rep.get("study") == group
     primary = study.primary_control
     control_rec: Optional[Dict[str, Any]] = None
+    delayed_from: Optional[date] = None
     if primary == EQUAL_WEIGHT_SLEEVE_ID:
         control_rec = _decide_shared(output_dir, file_name=EQUAL_WEIGHT_FILE,
                                      sleeve_id=EQUAL_WEIGHT_SLEEVE_ID, gate_key=EQUAL_WEIGHT_GATE_KEY,
@@ -642,8 +671,25 @@ def _decide_group(output_dir: Path, group: str, *, pinned_end: date, now_utc: da
         if control_rec is None:
             return  # the shared control could not be decided: neither is the group
         control_ok = bool(control_rec.get("gate_passes"))
-    else:
+    elif primary in study.sleeve_ids():
         control_ok = True  # its primary control is one of its own arms, checked above
+    else:  # another group's sleeve (L17 reads against L5's losers)
+        control_rec = cross_group_control(output_dir, rep, str(primary))
+        if control_rec is None:
+            events.append(Event("control_undecided", group,
+                                f"its primary control {primary} has no readable decision; not decided this pass",
+                                push=_push_once(output_dir, f"control_undecided:{group}")))
+            return
+        control_ok = control_rec["passes"]
+        # Decided late (the control had no readable decision on the night of decide_on): start at the
+        # next session, never in the past, so the reads below move with the actual start.
+        late_start = next_session(pinned_end, is_trading_day)
+        if late_start is None:
+            events.append(Event("error", group, "NYSE holiday calendar unavailable; not decided",
+                                push=_push_once(output_dir, f"calendar:{group}")))
+            return
+        if late_start > start:
+            delayed_from, start = start, late_start
     reasons = []
     if not study_ok:
         reasons.append(f"the read names study {rep.get('study')!r}, not {group!r}")
@@ -655,7 +701,8 @@ def _decide_group(output_dir: Path, group: str, *, pinned_end: date, now_utc: da
     if extra_gate is not None and not extra_gate["passes"]:
         reasons.append(f"{extra_gate['name']}: {extra_gate['reason']}")
     if not control_ok:
-        reasons.append(f"its primary control {primary} failed its gate")
+        reasons.append(f"its primary control {primary} failed its gate" if primary == EQUAL_WEIGHT_SLEEVE_ID
+                       else f"its primary control does not qualify ({control_rec['reason']})")
     trades = study_ok and not reasons
     rec = {
         "group": group,
@@ -690,13 +737,18 @@ def _decide_group(output_dir: Path, group: str, *, pinned_end: date, now_utc: da
     }
     if extra_gate is not None:
         rec["extra_gate"] = extra_gate
+    if control_rec is not None and primary != EQUAL_WEIGHT_SLEEVE_ID:
+        rec["primary_control_check"] = control_rec
+    if delayed_from is not None:
+        rec["start_delayed_from"] = delayed_from.isoformat()
+        rec["start_rule"] = "the next NYSE session: the control was undecided on the night before the planned start"
     if after_freeze:
         rec["fidelity_read"], rec["edge_read"] = reads_from_start(start)
         rec["reads_rule"] = "the registered reads moved by the actual start's offset (dates-move rule)"
     elif group in DAY_AFTER_FREEZE_GROUPS:
         rec.update(_day_after_freeze_reads(study, start, is_trading_day))
-    elif group == "l2_ml_ranker":
-        # L2 starts by the default dates-move rule (amendment item 2); its reads move
+    elif group in MOVED_READS_GROUPS:
+        # L2 (and L17) starts by the default dates-move rule (amendment item 2); its reads move
         # by its start minus the registered start (moved_reads above, L4's helper).
         rec.update(moved_reads(study, start))
         rec["reads_rule"] = "the registered reads moved by the start minus the registered start (dates-move rule)"

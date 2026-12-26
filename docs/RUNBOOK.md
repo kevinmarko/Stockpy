@@ -1614,11 +1614,15 @@ pass on broken inputs is refused instead of judged. `lx` below is `l14`, `l15` o
 | "Lab Lx: error", "coverage refused ... fetches failed (NAMES)" | Some downloads failed. The end is pinned, so the next pass asks only for those | Wait a few nights. If the same names keep failing (`lab_studies/.coverage_pending_<study>` counts the passes) and you accept them as having no rows: `python scripts/lab_scheduler.py --release-failed l15 --symbols AAA,BBB --reason "delisted, FMP errors"` (L15 and L16 only). It refuses a name that did not fail, and works only before the coverage freezes |
 | "coverage refused ... below the N% sanity floor", "not one name has ...", "sector map ..." | The input arrived but is mostly unusable: a renamed field, an empty download, a bad `forecasting/data/ticker_sectors.csv` | Have the input or the parser fixed. Each pass downloads L15's or L16's rows again (about 25 MB); to pause that, unload the timer (§5.1), since `--hold` stops only the read |
 | "freeze refused: a wave-3 pre-freeze check failed (...)", "retried next pass" | The read did not match its frozen coverage, or something in it was not measured. Nothing was frozen | Nothing yet; it is tried once more |
-| "freeze refused ... not re-run until one changes" (waves 2 and 3) | The same refusal twice, on the same code and inputs | Fix the cause; a new commit or changed input runs it again by itself. After a fix it cannot see (bars, disk): `python scripts/lab_scheduler.py --release-refused lx` |
+| "freeze refused ... not re-run until one changes" (waves 2 and 3, and L17) | The same refusal twice, on the same code and inputs | Fix the cause; a new commit or changed input runs it again by itself. After a fix it cannot see (bars, disk): `python scripts/lab_scheduler.py --release-refused lx` |
 
 Each distinct set of coverage reasons is pushed once; repeats are in the last-pass record only.
 To stop a read for any other reason: `python scripts/lab_scheduler.py --hold lx --reason "..."`,
 then `--unhold lx`.
+
+**L17 (2026-12-23)** has no STOP rule and no other new command. "control_undecided" for it means L5's
+eligibility record is missing or unreadable, so L17 was not decided; it is tried again the next night. Never
+write either record by hand.
 
 **See what would run:** `python scripts/lab_scheduler.py --dry-run` (runs, writes and pushes
 nothing). **Turn it off:** unload the timer (§5.1). **Run now:**

@@ -35,7 +35,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 import pandas as pd
@@ -61,6 +61,7 @@ __all__ = [
     "short_term_return",
     "trailing_vol",
     "losers_count",
+    "weekly_loser_ranks",
     "equal_weight_schedule",
     "l5_schedules",
     "l6_schedules",
@@ -210,6 +211,31 @@ def random_schedule(
     return {fills[s]: _equal_weights(random_selection(universe[s], s)) for s in signals if s in fills}
 
 
+def weekly_loser_ranks(
+    closes: pd.DataFrame,
+    universe: Mapping[pd.Timestamp, Sequence[str]],
+    window: int = 5,
+    exec_lag: int = 1,
+) -> Iterator[Tuple[pd.Timestamp, pd.Timestamp, Tuple[str, ...], List[str]]]:
+    """``(signal day, fill day, universe members, ranked names)`` for each weekly signal that has a
+    fill: the latest universe ranked by ``window``-session return, biggest loser first. The one
+    ranking of L5 and L17."""
+    first_universe = min((pd.Timestamp(d) for d in universe), default=None)
+    if first_universe is None:
+        return
+    cal = pd.DatetimeIndex(closes.index)
+    signals = week_end_signal_days(cal, start=first_universe)
+    fills = fill_days(cal, signals, exec_lag)
+    scores = short_term_return(closes, window)
+    cols = set(map(str, scores.columns))
+    for s in signals:
+        if s not in fills:
+            continue
+        members = universe_asof(universe, s) or ()
+        # Biggest losers first: rank on the negated return.
+        yield s, fills[s], members, rank_members(-scores.loc[s], [m for m in members if m in cols])
+
+
 def l5_schedules(
     closes: pd.DataFrame,
     universe: Mapping[pd.Timestamp, Sequence[str]],
@@ -222,25 +248,11 @@ def l5_schedules(
     Returns ``{"losers": schedule, "log": [...]}``; the log has one row per
     weekly signal day (universe size, names ranked, names held).
     """
-    cal = pd.DatetimeIndex(closes.index)
-    first_universe = min((pd.Timestamp(d) for d in universe), default=None)
-    if first_universe is None:
-        return {"losers": {}, "log": []}
-    signals = week_end_signal_days(cal, start=first_universe)
-    fills = fill_days(cal, signals, exec_lag)
-    scores = short_term_return(closes, params.window)
-    cols = set(map(str, scores.columns))
     sched: Schedule = {}
     log: List[Dict[str, Any]] = []
-    for s in signals:
-        if s not in fills:
-            continue
-        members = universe_asof(universe, s) or ()
-        # Biggest losers first: rank on the negated return.
-        ranked = rank_members(-scores.loc[s], [m for m in members if m in cols])
-        # ranked is best (highest -return) first, so the losers are its head.
+    for s, fill, members, ranked in weekly_loser_ranks(closes, universe, params.window, exec_lag):
         held = sorted(ranked[: losers_count(len(ranked), params.frac, params.min_names)])
-        sched[fills[s]] = _equal_weights(held)
+        sched[fill] = _equal_weights(held)
         log.append({"signal_day": s.strftime("%Y-%m-%d"), "universe": len(members),
                     "ranked": len(ranked), "held": len(held)})
     return {"losers": sched, "log": log}
