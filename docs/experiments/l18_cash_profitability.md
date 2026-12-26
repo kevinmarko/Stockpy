@@ -236,3 +236,10 @@ been computed.
      only. (e) Excise tax inside the including-tax revenue label is caught only when operating income is reported.
   3. For these reasons the read must be judged together with the number of ranked names that needed a new label, which is
      reported at each signal. A pass that rests on them is weaker evidence.
+- 2026-12-26, coverage counted once with the tightened rule (rehearsal on real filings to 2026-12-24, in a scratch folder; no
+  score, rank, holding or return was printed or read, and nothing was frozen). The STOP no longer triggers. The window is 2019
+  to 2026, exactly the 8 years needed, and it is close: the worst quarter ranks 51.2% of the eligible names in 2019 (48.7%
+  before) and 51.2% in 2026 (49.0% before). 2010 to 2018 stay unusable (43.4% in 2018). In the window 6 to 11 of about 220
+  ranked names a quarter needed a new label, and every count of names ranked without one is unchanged. **So the window exists
+  only because of this amendment**, which was written after the first counts; the read must say so. The nightly pass makes
+  its own count, and that one is final.
