@@ -16,7 +16,7 @@ from datetime import datetime
 from dto_models import MarketBarDTO, FundamentalDataDTO, MacroEconomicDTO
 from data_engine import MockDataEngine
 from processing_engine import ProcessingEngine
-from tests.lookahead_check import make_synthetic_ohlcv
+from tests.lookahead_check import engine_indicator_frame, make_synthetic_ohlcv
 from settings import settings
 from strategy_engine import StrategyEngine
 
@@ -756,23 +756,14 @@ def test_macd_gap_shock_volatility():
     assert max_consecutive <= 1, f"False crossover sustained for {max_consecutive} periods after mean reversion"
 
 
-def test_lookahead_bias_prevention(monkeypatch):
+def test_lookahead_bias_prevention():
     """No indicator ``ProcessingEngine`` computes for day t may depend on a later day.
 
     The engine returns only the latest row, which cannot show a look-ahead: there is nothing after
-    it to read. So this keeps the full indicator table the engine builds on the way (it passes it
-    through ``calculate_momentum_metrics``), then changes every bar from ``cut`` onward and requires
-    every earlier row to be bit-identical.
+    it to read. So this takes the full indicator table the engine builds on the way, changes every
+    bar from ``cut`` onward and requires every earlier row to be bit-identical.
     """
     engine = ProcessingEngine()
-    frames = []
-    real_momentum = engine.calculate_momentum_metrics
-
-    def keep_frame(df):
-        frames.append(real_momentum(df))
-        return frames[-1]
-
-    monkeypatch.setattr(engine, "calculate_momentum_metrics", keep_frame)
 
     # 300 bars: ROC_12M needs 253 and SMA_200 needs 200 before they have any value.
     base = make_synthetic_ohlcv(periods=300, seed=7)
@@ -781,9 +772,8 @@ def test_lookahead_bias_prevention(monkeypatch):
     shocked.loc[shocked.index[cut]:, ["Open", "High", "Low", "Close"]] *= 4.0
     shocked.loc[shocked.index[cut]:, "Volume"] *= 10.0
 
-    for bars in (base, shocked):
-        engine.calculate_technical_metrics({"AAPL": bars.copy()})
-    before, after = frames
+    before = engine_indicator_frame(engine, base)
+    after = engine_indicator_frame(engine, shocked)
 
     # Every column the engine added, so a new indicator is covered without editing this test.
     indicators = [c for c in before.columns if c not in base.columns]
