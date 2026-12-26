@@ -26,6 +26,13 @@ def _setup(monkeypatch):
     ped.clear_cache()
 
 
+def _unretire_s1(monkeypatch):
+    """S1 as it was before 2026-11-27, to test the gate of an active study."""
+    from execution.entry_decision_stats import REGISTERED_STUDIES
+
+    monkeypatch.delitem(REGISTERED_STUDIES["s1"], "retired_on")
+
+
 def _feed(monkeypatch, df):
     monkeypatch.setattr(eds.EntryDecisionStore, "read_frame", lambda self, since_trading_date=None, **k: df)
     monkeypatch.setattr(eds.EntryDecisionStore, "_table_columns", lambda self: set(eds.FRAME_COLUMNS))
@@ -54,7 +61,16 @@ def test_s1_is_withheld_until_the_gate(monkeypatch):
     assert "EXPLORATORY" in out["exploratory_header"]
 
 
+def test_a_retired_s1_is_never_shown_even_if_its_gate_is_met(monkeypatch):
+    _feed(monkeypatch, _study_df(45, 3))
+    out = _get()
+    assert out["study"]["gate_met"] is True and "pooled" not in out["study"]
+    g = _s1_group(out)
+    assert "by_horizon" not in g and "retired on 2026-11-27" in g["withheld"]
+
+
 def test_s1_result_shown_once_the_gate_is_met(monkeypatch):
+    _unretire_s1(monkeypatch)
     _feed(monkeypatch, _study_df(45, 3))
     out = _get()
     assert out["study"]["gate_met"] is True and out["study"]["pooled"]["diff"] is not None
@@ -91,7 +107,9 @@ def test_fill_freshness_and_registered_studies(monkeypatch):
     reg = _get()["registered_studies"]["s1"]
     assert reg == {"reason": "runup_20d_above_max", "rule_column": "rule_runup", "horizon": 10,
                    "min_dates": 40, "min_rows": 100, "max_no_bars_share": 0.10,
-                   "doc": "docs/experiments/s1_runup_cap.md"}
+                   "doc": "docs/experiments/s1_runup_cap.md", "retired_on": "2026-11-27",
+                   "retired_reason": reg["retired_reason"]}
+    assert "run-up cap has been off" in reg["retired_reason"]
 
 
 def test_never_filled_has_null_last_filled_at(monkeypatch):
@@ -210,6 +228,7 @@ def test_since_never_opens_the_s1_gate(monkeypatch):
 
 
 def test_since_withholds_s1_groups_even_after_the_gate(monkeypatch):
+    _unretire_s1(monkeypatch)
     df = _study_df(45, 3)
     _feed(monkeypatch, df)
     since = sorted(df["trading_date"].unique())[5]

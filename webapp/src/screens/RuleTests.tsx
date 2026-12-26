@@ -266,7 +266,8 @@ function StudyRail({
   horizontal: boolean;
 }) {
   const s1 = entryLog?.study ?? null;
-  const s1Label = entryLog == null ? "loading" : s1 == null ? "unavailable" : s1.gate_met ? "Gate met" : "Collecting";
+  const s1Retired = entryLog?.registered_studies?.[S1_ID]?.retired_on != null;
+  const s1Label = entryLog == null ? "loading" : s1 == null ? "unavailable" : s1Retired ? "Retired" : s1.gate_met ? "Gate met" : "Collecting";
   return (
     <nav
       aria-label="Rule studies"
@@ -299,7 +300,7 @@ function StudyRail({
         name="S1"
         sub="20-day run-up cap (entry-decision log)"
         chip={s1Label}
-        chipColor={s1?.gate_met ? theme.growth : theme.textSecondary}
+        chipColor={s1?.gate_met && !s1Retired ? theme.growth : theme.textSecondary}
         paused={false}
       />
     </nav>
@@ -365,13 +366,15 @@ function RailButton({
 // ---------------------------------------------------------------------------
 
 function S1Pane({ entryLog }: { entryLog: ReturnType<typeof useApi<EntryDecisionsResponse>> }) {
+  const retired = entryLog.currentData?.registered_studies?.[S1_ID]?.retired_on != null;
   return (
     <div data-testid="rule-tests-s1" style={{ minWidth: 0 }}>
       <p style={{ fontSize: "var(--t-caption)", color: theme.textSecondary, marginTop: 0 }}>
         S1 is a log study: it compares the BUY candidates the run-up cap would skip with the ones it would take, using
-        stored forward returns. It costs no capital and has no arms. Its comparison stays withheld until its gate is met.
+        stored forward returns. It costs no capital and has no arms.{" "}
+        {retired ? "It is retired: no comparison will be read." : "Its comparison stays withheld until its gate is met."}
       </p>
-      <S1SampleEta eta={entryLog.currentData?.study?.sample_eta ?? null} />
+      {!retired && <S1SampleEta eta={entryLog.currentData?.study?.sample_eta ?? null} />}
       <EntryDecisionPanel prefetched={entryLog} />
     </div>
   );

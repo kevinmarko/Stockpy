@@ -4,6 +4,7 @@ import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router";
 import { ArmsTab, RuleTests, estimatePace, newestFirst } from "./RuleTests";
 import { api } from "../api/client";
+import { MOCK_ENTRY_DECISIONS } from "../api/mock";
 import {
   MOCK_RULE_STUDIES,
   MOCK_RULE_STUDY_DETAIL,
@@ -605,7 +606,19 @@ describe("RuleTests polling, S1 prefetch, unknown id, entries paging", () => {
     expect(within(table).getByTestId("rule-tests-eta-s3_entry_rules-H")).toHaveTextContent("unavailable");
   });
 
+  it("S1 reads Retired in the rail and its pane, with no projected date", async () => {
+    renderAt("/strategies/rule-tests?study=s1");
+    expect(await screen.findByTestId("entry-decision-gate-retired")).toBeInTheDocument();
+    expect(screen.getByTestId("rule-tests-rail-s1")).toHaveTextContent("Retired");
+    expect(screen.getByTestId("rule-tests-s1")).toHaveTextContent("It is retired: no comparison will be read.");
+    expect(screen.queryByTestId("rule-tests-eta-s1")).not.toBeInTheDocument();
+  });
+
   it("sample ETA: S1 shows the skipped group unavailable (too few rows) and the taken group's date", async () => {
+    vi.spyOn(api, "getEntryDecisions").mockResolvedValue({
+      ...MOCK_ENTRY_DECISIONS.withheld,
+      registered_studies: MOCK_ENTRY_DECISIONS.gate_met.registered_studies,
+    });
     renderAt("/strategies/rule-tests?study=s1");
     const table = await screen.findByTestId("rule-tests-eta-s1");
     expect(within(table).getByTestId("rule-tests-eta-s1-skipped-eta")).toHaveTextContent(/^unavailable: too few thinned rows/);

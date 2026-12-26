@@ -547,13 +547,31 @@ def _lab_status(arms: List[Mapping[str, Any]], backtest_only: bool, reg_reason: 
         return "collecting", first_reason
     if "unavailable" in sts:
         return "unavailable", first_reason
-    if all(s in ("not_started",) for s in sts):
-        return "not_started", first_reason
+    # A control arm says nothing about the study: it has started once an arm under test has.
+    tested = [a for a in arms if a.get("status") != "control"]
+    if tested and all(a.get("status") == "not_started" for a in tested):
+        return "not_started", next((a.get("status_reason") for a in tested if a.get("status_reason")), None)
     if all(s == "control" for s in sts):
         return "control", first_reason
     if "ready" in sts:
         return "ready", first_reason
     return str(next(s for s in sts if s)), first_reason
+
+
+def _apply_decision(row: Dict[str, Any], rec: Optional[Mapping[str, Any]]) -> None:
+    """A study that has not traded yet, once its one-time gate decision exists: say what was
+    decided, not what the registry planned. Only the arms with no trade take the new wording."""
+    if row["status"] != "not_started" or not isinstance(rec, Mapping):
+        return
+    if rec.get("trades") is True:
+        status, why = "not_started", ("passed its gate; waiting for its first fill day"
+                                      + (f", on or after {rec['start']}" if rec.get("start") else ""))
+    else:
+        status, why = "skipped", f"does not paper trade: {rec.get('reason') or 'its gate decision'}"
+    row["status"], row["status_reason"] = status, why
+    for a in row["arms"]:
+        if a.get("status") == "not_started":
+            a["status"], a["status_reason"] = status, why
 
 
 def _sum_counts(arms: List[Mapping[str, Any]], key: str) -> Optional[int]:
@@ -603,9 +621,29 @@ def _lab_reads(st: Any, decided: Optional[Mapping[str, Any]], decided_err: Optio
     return reads, (None if reads else "its eligibility record has no read dates"), bool(reads)
 
 
+#: Days named on the lab section's price-check line; ``open`` is always the full count.
+MAX_PRICE_CASES = 10
+
+
+def _price_checks(payload: Optional[Mapping[str, Any]], err: Optional[str]) -> Dict[str, Any]:
+    """Days on which a stock's adjusted and as-traded prices disagree (``data/eod_jump_check.py``),
+    with how many stocks were checked at all, so "none found" is never read as "all clean"."""
+    if payload is None:
+        return {"open": None, "unmeasured": None, "checked": None, "pending": None, "latest_checked_at": None, "cases": [],
+                "reason": err or "the price checks could not be read"}
+    cov, found = payload.get("coverage") or {}, list(payload.get("cases") or [])
+    # ``unmeasured``: open days on a stock whose trading volume could not be judged; not in ``open``.
+    return {"open": len(found), "unmeasured": _count(cov.get("open_unmeasured")), "checked": _count(cov.get("checked")), "pending": _count(cov.get("pending")),
+            "latest_checked_at": cov.get("latest_checked_utc"), "reason": None,
+            "cases": [{"symbol": str(c.get("symbol")), "date": _iso_date(c.get("date")),
+                       "adj_return": _fin(c.get("adj_return")), "raw_return": _fin(c.get("raw_return"))}
+                      for c in found[:MAX_PRICE_CASES]]}
+
+
 def _lab_section(ex: Optional[Mapping[str, Any]], ex_err: Optional[str], now: datetime,
                  decided: Optional[Mapping[str, Any]] = None, decided_err: Optional[str] = None,
-                 backtests: Optional[Mapping[str, Any]] = None, backtests_err: Optional[str] = None) -> Dict[str, Any]:
+                 backtests: Optional[Mapping[str, Any]] = None, backtests_err: Optional[str] = None,
+                 prices: Optional[Mapping[str, Any]] = None, prices_err: Optional[str] = None) -> Dict[str, Any]:
     from execution import lab_registry as lr
     from pilots import lab_backtest_results as lbr
 
@@ -628,6 +666,7 @@ def _lab_section(ex: Optional[Mapping[str, Any]], ex_err: Optional[str], now: da
         row["status"], row["status_reason"] = _lab_status(arms, st.status == lr.STATUS_BACKTEST_ONLY, reg_reason)
         if st.status == lr.STATUS_PROPOSED and row["status"] == "not_started" and st.needs_operator_ok:
             row["status_reason"] = f"proposed: {st.needs_operator_ok}"
+        _apply_decision(row, (decided or {}).get(st.group))
         row["n_unit"] = "trades"
         if st.arms:
             row["n_closed"], row["n_open"] = _sum_counts(arms, "n_closed"), _sum_counts(arms, "n_open")
@@ -683,7 +722,8 @@ def _lab_section(ex: Optional[Mapping[str, Any]], ex_err: Optional[str], now: da
     elif isinstance(ledger, Mapping) and ledger.get("started") is not True:
         reason = ledger.get("reason") or "the lab ledger has not started"
     extra = {"ledger": ({"started": ledger.get("started"), "start_date": ledger.get("start_date"),
-                         "arm_cash": ledger.get("arm_cash")} if isinstance(ledger, Mapping) else None)}
+                         "arm_cash": ledger.get("arm_cash")} if isinstance(ledger, Mapping) else None),
+             "price_checks": _price_checks(prices, prices_err)}
     return _section("lab", rows, available=True, reason=reason, extra=extra)
 
 
@@ -938,7 +978,7 @@ def build_scoreboard(payloads: Mapping[str, Any], errors: Mapping[str, Optional[
                      switch_reader: Optional[Callable[[str], Any]] = None) -> Dict[str, Any]:
     """Compose the payload from already-loaded source payloads (``experiments``,
     ``rule_studies``, ``module_targets``, ``options_shadow``, ``agent_paper``,
-    ``lab_backtests``, ``forecast_studies``). ``errors[name]`` is a source's failure
+    ``lab_backtests``, ``forecast_studies``, ``price_checks``). ``errors[name]`` is a source's failure
     reason (None when it loaded). Pure but for ``switch_reader`` (default: ``settings``)."""
     now = now or datetime.now(timezone.utc)
     ex, ex_err = payloads.get("experiments"), errors.get("experiments")
@@ -959,7 +999,8 @@ def build_scoreboard(payloads: Mapping[str, Any], errors: Mapping[str, Optional[
         ("module_sleeve", lambda: _module_section(ex, ex_err, targets, targets_err)),
         ("rule_study", lambda: _rule_section(ex, rs, rs_err, now)),
         ("lab", lambda: _lab_section(ex, ex_err, now, payloads.get("lab_decided"), errors.get("lab_decided"),
-                                     payloads.get("lab_backtests"), errors.get("lab_backtests"))),
+                                     payloads.get("lab_backtests"), errors.get("lab_backtests"),
+                                     payloads.get("price_checks"), errors.get("price_checks"))),
         ("standalone_study", lambda: _standalone_section(payloads, errors, now, switches["standalone_study"])),
     ]
     for kind, build in builders:
@@ -976,7 +1017,7 @@ def build_scoreboard(payloads: Mapping[str, Any], errors: Mapping[str, Optional[
         "module_targets": {"ok": targets is not None and not targets_err, "reason": targets_err},
         **{name: {"ok": payloads.get(name) is not None and not errors.get(name),
                   "reason": errors.get(name) or (None if payloads.get(name) is not None else "not loaded")}
-           for name in ("options_shadow", "agent_paper", "lab_backtests", "forecast_studies")},
+           for name in ("options_shadow", "agent_paper", "lab_backtests", "forecast_studies", "price_checks")},
     }
     return _json_safe({
         "generated_at": now.astimezone(timezone.utc).isoformat(),
@@ -1063,10 +1104,19 @@ def compute_lab_scoreboard(*, now: Optional[datetime] = None) -> Dict[str, Any]:
 
             return _lbr.load_forecast_studies(_s.OUTPUT_DIR)
 
+        def _price_check_store() -> Any:
+            from data.eod_bar_store import EodBarStore
+
+            store = EodBarStore()
+            if store.db_path is not None and not store.db_path.exists():
+                return {"cases": [], "coverage": {"checked": 0}}  # no bar job has run yet: nothing checked
+            return {"cases": store.price_jump_cases(), "coverage": store.price_jump_coverage()}
+
         loaders: Dict[str, Callable[[], Any]] = {
             "experiments": _experiments, "rule_studies": _rule_studies, "module_targets": _targets,
             "lab_decided": _lab_decided, "options_shadow": _options_shadow, "agent_paper": _agent_paper,
-            "lab_backtests": _lab_backtests, "forecast_studies": _forecast_studies}
+            "lab_backtests": _lab_backtests, "forecast_studies": _forecast_studies,
+            "price_checks": _price_check_store}
         payloads: Dict[str, Any] = {}
         errors: Dict[str, Optional[str]] = {}
         for name, load in loaders.items():

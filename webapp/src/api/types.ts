@@ -6377,6 +6377,9 @@ export interface EntryDecisionRegisteredStudy {
   min_rows: number;
   max_no_bars_share: number;
   doc: string;
+  /** Set when the operator retired the study: no read will ever be made. */
+  retired_on?: string | null;
+  retired_reason?: string | null;
 }
 
 export interface EntryDecisionsResponse {
@@ -6702,6 +6705,18 @@ export interface LabScoreboardSwitch {
   enabled: boolean | null;
 }
 
+export interface LabPriceChecks {
+  /** Every open case; `cases` names only the newest ones. null = could not be read (`reason`). */
+  open: number | null;
+  /** Open days on a stock whose trading volume could not be judged; not counted in `open`. */
+  unmeasured: number | null;
+  checked: number | null;
+  pending: number | null;
+  latest_checked_at: string | null;
+  cases: Array<{ symbol: string; date: string | null; adj_return: number | null; raw_return: number | null }>;
+  reason: string | null;
+}
+
 export interface LabScoreboardSection {
   kind: LabScoreboardKind;
   label: string;
@@ -6713,6 +6728,8 @@ export interface LabScoreboardSection {
   rows: LabScoreboardRow[];
   slots?: { max: number | null; held: number | null } | null;
   ledger?: { started: boolean | null; start_date: string | null; arm_cash: number | null } | null;
+  /** Lab only: days on which a stock's adjusted and as-traded prices disagree. */
+  price_checks?: LabPriceChecks | null;
   study?: {
     study_id: string | null;
     read_state: string | null;
