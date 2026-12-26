@@ -185,6 +185,9 @@ README.md ledger.
 | L15 | Leaving a stock out 35 to 50 trading days after its last report vs always holding it | backtest only | registered 2026-12-21; wave 3; runner and scheduler entry built 2026-12-21, read frozen 2026-12-23: worse than its control after costs, both guards fail, not adopted; no paper arm unless a later amendment after a pass says so | [l15_earnings_cycle.md](l15_earnings_cycle.md) |
 | L16 | Dividend payers expected to go ex-dividend next month vs all payers | backtest only | registered 2026-12-21; wave 3; runner and scheduler entry built 2026-12-21, read frozen 2026-12-24: worse than its control after costs, both guards fail, not adopted; no paper arm unless a later amendment after a pass says so | [l16_dividend_month.md](l16_dividend_month.md) |
 | L17 | Selling last week's losers only once they recover vs replacing them all every week (L5's rule) | lab sleeve + backtest | registered 2026-12-23; own guard family (p below 0.01667); built 2026-12-23, not read yet; paper only if the gate passes | [l17_low_turnover_reversal.md](l17_low_turnover_reversal.md) |
+| L18 | Companies earning the most cash per dollar of assets, within sectors, vs all the companies it could rank | backtest only | registered 2026-12-26; wave 5; no paper arm unless a later amendment after a pass says so | [l18_cash_profitability.md](l18_cash_profitability.md) |
+| L19 | Stocks with steadily falling trading volume vs all the stocks it could rank | backtest only | registered 2026-12-26; wave 5; no paper arm unless a later amendment after a pass says so | [l19_volume_trend.md](l19_volume_trend.md) |
+| L20 | Profitable companies that issue few shares, within sectors, vs all the companies it could rank | backtest only | registered 2026-12-26; wave 5; circular by its own disclosure (L3 and L11 were read on the same years); no paper arm unless a later amendment after a pass says so | [l20_profitable_low_issuance.md](l20_profitable_low_issuance.md) |
 
 F3 (does the forecast-alignment signal earn its weight) is not a lab study:
 it is answered by the forecast scoring work in PR #1376 (forecast scoring
@@ -1553,3 +1556,25 @@ on one bar series, with a re-score tool) once that lands.
   A side check on 2026-12-22 (frozen reads untouched) replaced those days' returns with SPY's: no Holm or lottery verdict
   changes for L1, L3, L5, L6, L7, L11, L12 or L13. The bar store now warns about such days
   (`docs/known_issues/eod_adjusted_price_jumps_2026_12.md`). No arm skips a flagged stock and no price is corrected.
+- 2026-12-26, wave 5 registered (L18 to L20; nothing above is edited other than the three new index rows; no rule, arm,
+  date, guard or frozen read of L1 to L17 changes). No score, rank, count or return of any of the three had been
+  computed when this was written, and no code exists.
+  1. **Operator decision of 2026-12-26, "Build all three".** The author had proposed two (L18, L19) and advised against L20
+     as circular. L20 is built with that written at the top of its file.
+  2. **Control.** All three read against their own `ranked_pool`: every name the rule could rank that day, equal weight, same
+     days. Comparing a filings-based rule with the whole universe also rewards "has readable filings" (L11: 1.90% a year over
+     the universe, 0.50% over its own rankable names). `lab/control/equal_weight` stays guard B's baseline and an
+     exploratory line.
+  3. **Guard A.** L18 to L20 are their own Holm family, m = 3, one-sided alpha 0.05 (thresholds 0.01667, 0.025, 0.05). A
+     group its STOP rule ends counts as p = 1. No earlier family changes. Bounds: within the family at most 5%; across the
+     five families (L1 to L8, L11 to L13, L14 to L16, L17, and L18 to L20) at most 21.7%, by adding them up. **Those bounds
+     do not cover the screen of 206 published signals the ideas came from.**
+  4. **Guard B** is wave 2's registered 200-draw table and rule, unchanged.
+  5. **STOP, frozen coverage and refusals** work as in wave 3: coverage is frozen first, a STOP is permanent once the
+     coverage is accepted, and a read is held to its frozen coverage's window start and data end. A coverage pass or read is
+     refused, and retried, when a fetch failed or when on average fewer than half of a month's universe members have any
+     usable input (a filing with facts for L18 and L20, a session with volume for L19). That floor is a check that the input
+     was read at all, never a STOP.
+  6. **Paper.** None. The lab ledger has $20,000 unassigned (16 possible arms at $5,000 out of $100,000), which is four arms.
+     Three groups with their pools would need six, so even three passes could not all get a sleeve without a further
+     operator decision.

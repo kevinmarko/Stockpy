@@ -1,6 +1,19 @@
 # Paper lab wave 5 (part 3 of the paper strategy expansion): implementation plan
 
-Status: **proposed 2026-12-26, waiting for the operator's review.** No code, study file or return exists yet.
+Status: **approved 2026-12-26 with one change: "Build all three".** The rules are registered in
+`docs/experiments/l18_cash_profitability.md`, `l19_volume_trend.md` and `l20_profitable_low_issuance.md`; where this plan
+and a study file differ, the study file is right.
+
+**Changes from the proposal below (2026-12-26, before any code):**
+- Profitability + low five-year issuance is built as **L20**, not dropped. Its study file says at the top that it is
+  circular. The family stays Holm m = 3, now with three real members.
+- **L18 never subtracts or adds back R&D.** The formula below is the paper's, for a database that folds R&D into SG&A. EDGAR's
+  SG&A line normally leaves R&D out, so "SG&A - R&D" would count R&D as income.
+- L18 and L20 also leave out Real Estate (the paper's industry codes 6000 to 6999 include it).
+- An L18 item counts as 0 when no balance of it exists at either end of the twelve months; a balance at one end only makes
+  the name unranked. ("Never reported in any filing" would have shut out companies that dropped a line years ago.)
+- L19's run on the dated candidate list is a separate, optional follow-up after its read, not part of it.
+- Paper room: three groups with their pools are six arms; the lab ledger has room for four.
 Design: `.claude/paper_strategy_expansion_design.md`, part 3. Lab rules: `docs/experiments/lab_README.md`.
 
 ## What is really new in each idea

@@ -1,0 +1,161 @@
+# L18: cash profitability
+
+Status: registered 2026-12-26 (operator decision of 2026-12-26, "Build all three"; see the note of that date in
+[lab_README.md](lab_README.md)). **Backtest only. There is no paper sleeve and no live trading arm, and none is
+created unless a later dated amendment, written after a pass, says so. A pass adopts nothing by itself.** Nothing
+here touches scoring, sizing, exits, the queue or a setting. Shared lab rules: [lab_README.md](lab_README.md).
+Template: [README.md](README.md).
+
+## Question
+
+Within each sector, do the fifth of companies earning the most cash from operations per dollar of assets beat all the
+companies that could be ranked that day, net of costs?
+
+## Evidence source
+
+Backtest only, on the lab universe (lab_README.md rule 1), from the coverage-set window to 2026. Company figures are SEC
+EDGAR XBRL facts. The rule is Ball, Gerakos, Linnainmaa and Nikolaev (2016), "Accruals, cash flows, and operating
+profitability in the cross section of stock returns". L3 already uses gross profit and accruals, but mixed with leverage
+and earnings stability. This tests one measure on its own.
+
+## Arms
+
+Both arms are long only, equal weight, fully invested, and rebalance on the same days.
+
+| Arm | Rule | Role |
+|-----|------|------|
+| ranked_pool | Every name the rule could rank that day | control |
+| cash_profitable | Within each sector group of the ranked pool, enter the 20% with the highest score (rounded, at least one name), keep a held name while it is in the group's top 40% | treatment |
+
+The control is the ranked pool, not the whole universe, because companies whose filings can be read are not a random
+sample: in L11, 1.90% a year over the universe shrank to 0.50% over the names it could rank.
+
+**Score** = cash operating profit over twelve months, divided by total assets at the end of those twelve months:
+
+    gross profit - SG&A
+      - rise in receivables - rise in inventory - rise in prepaid expenses
+      + rise in deferred revenue + rise in payables + rise in accrued expenses
+
+A rise is the balance at the end of the twelve months minus the balance a year earlier.
+
+**R&D is not touched.** The paper subtracts "SG&A minus R&D" because its database folds R&D into SG&A, so taking it back
+out leaves R&D undeducted. EDGAR's SG&A tag is the company's own line, which normally excludes R&D. Subtracting R&D from
+it would add R&D back a second time and flatter every research-heavy company. The formula above has the paper's
+meaning on EDGAR's data.
+
+**Which figures** (us-gaap tags; the first listed that works is used):
+
+| Item | Tags | If missing |
+|---|---|---|
+| Gross profit | `GrossProfit`, or revenue minus cost of revenue with SNEQR's tags (`data/sneqr_quality_facts.py`) | not ranked |
+| SG&A | `SellingGeneralAndAdministrativeExpense`; else a selling tag (`SellingAndMarketingExpense`, `SellingExpense`, `MarketingExpense`) plus `GeneralAndAdministrativeExpense`; else `GeneralAndAdministrativeExpense` alone | not ranked |
+| Total assets | `Assets` | not ranked |
+| Receivables | `AccountsReceivableNetCurrent`, `ReceivablesNetCurrent`, `AccountsNotesAndLoansReceivableNetCurrent` | not ranked |
+| Payables | `AccountsPayableCurrent`, `AccountsPayableTradeCurrent`; else `AccountsPayableAndAccruedLiabilitiesCurrent`, and then accrued expenses are not added again | not ranked |
+| Inventory | `InventoryNet` | see below |
+| Prepaid expenses | `PrepaidExpenseCurrent`, `PrepaidExpenseAndOtherAssetsCurrent` | see below |
+| Deferred revenue, current and noncurrent, each | `ContractWithCustomerLiabilityCurrent`, `DeferredRevenueCurrent`; `ContractWithCustomerLiabilityNoncurrent`, `DeferredRevenueNoncurrent` | see below |
+| Accrued expenses | `AccruedLiabilitiesCurrent` | see below |
+
+The paper sets every missing item to zero. We do not. An item in the last four rows counts as zero only when none of its
+tags has a balance at **either** end of the twelve months, which is what a balance sheet without that line looks like. A
+balance at one end only is an unknown change, so the name is not ranked for that period. A change always uses
+one tag at both ends. How often zeros and the G&A-only fallback are used is reported.
+
+**Which twelve months.** The latest four quarters if every figure exists for them, else the latest fiscal year. All flows
+must cover the same period. A balance must be dated within 10 days of the period's end, or of the day a year before it.
+A period that ended more than 460 days before the signal is too old. Figures count from the day they were filed; a later
+restatement counts from its own filing day.
+
+**Left out:** Financial Services and Real Estate (the paper drops industry codes 6000 to 6999, which include both), and
+companies that file under IFRS. **Sectors** are L2's label map (`scripts/lab_backtest.py::l2_sector_map`) and SNEQR's
+peer groups (`signals/sector_quality_rank.py::sector_peer_groups`). A name with no label is not ranked. Ties break by
+symbol. None of these numbers was tuned.
+
+## Timing
+
+Signal at the close of the last session of March, June, September and December, trade at the next session's close,
+returns from the session after (lab_README.md phase-1 choice 2). The universe is the shared monthly one; the signal
+days are its quarter-end months. d_t is read from the session after the later of the two arms' first non-empty fills on
+or after the window start. Lookbacks may read earlier data.
+
+## Primary metric
+
+d_t = cash_profitable's net daily return − ranked_pool's net daily return (lab_README.md rule 6). Both arms are fully
+invested and hold the same sector mix, so raw d_t applies.
+
+Exploratory, cannot change the decision: gross d_t; beta and alpha of the treatment on the control, on
+`lab/control/equal_weight` and on `lab/control/random`; each arm against those two books; turnover; the 2015 to 2026
+sub-period.
+
+## Unit of analysis and inference
+
+One trading day, paired; moving-block bootstrap, 20-day blocks, 10,000 draws, one-sided (lab_README.md rule 7).
+
+## Minimum n, with the power math
+
+L11, the same kind of book against its own ranked names, had noise of about 3.5% a year. Over about 15 years that detects
+2.97 × 3.5% / √15 ≈ 2.7% a year at the strictest Holm step (p 0.0167) and about 2.2% at p 0.05, both at 80% power. The
+published best tenth earned more than that before costs, in a wider universe with smaller companies.
+**An inconclusive result is the likeliest one.**
+
+**Planned n: every quarterly signal in the coverage-set window.**
+
+## One fixed-horizon read
+
+- Coverage-only pass first (below; no return).
+- Backtest read: frozen once by the nightly scheduler, as a dated note here. Nothing is read before then.
+
+## Decision rule
+
+The group **passes** only if: both arms clear the harness gate (DSR > 0.95, net Sharpe > 0.5, max drawdown < 30%
+or within 15 points of SPY's on the same days; PBO not measurable for a single-configuration arm), cash_profitable beats
+ranked_pool on d_t with one-sided p < 0.05, and wave 5's two guards hold (Holm across L18 to L20, m = 3, and the
+200-draw lottery guard; lab_README.md, note of 2026-12-26). A pass allows a dated amendment adding a paper arm. It
+adopts nothing.
+
+## What counts as inconclusive
+
+Anything else. The result is recorded as it stands; no parameter is changed and the read is never re-run.
+
+**Window and STOP (coverage, before any return).** A year is usable when at every quarterly signal in it at least 50%
+of the universe's names outside Financial Services and Real Estate is ranked (every required figure present and a sector group; names with no label stay in the denominator). The backtest starts on 1 January of the first year, not before 2010, from
+which that year and every later year is usable (the last, partial year is judged on the signals it has). The read
+does not run if that leaves fewer than 8 calendar years, or fewer than 25 names ranked in the median quarter of the
+window. The thresholds are not changed after the pass.
+
+## Data sources and point-in-time handling
+
+- Company figures: EDGAR company facts through `data/edgar_fundamentals.py` (its SEC throttle), into wave 5's own cache,
+  shared with L20. Only facts filed on or before the signal day are read.
+- Prices: the FMP bars every lab group uses.
+- Costs: `TieredCostModel` on every trade of both arms.
+
+## Honest data gaps
+
+- **Tags are not standardised.** Companies choose their own lines. Cost of revenue may or may not include depreciation;
+  a company that folds R&D into SG&A looks less profitable here than in the paper.
+- **Utilities, energy and some service companies often report no SG&A or cost line,** so many will not be ranked. If too
+  many are missing, the STOP rule ends the group.
+- **Acquisitions** move balances for reasons that are not cash flow, as in the paper.
+- **Sector labels are today's,** applied to all of history.
+- **No usable EDGAR history before about 2010.**
+- **Guard B is a separate hurdle.** It measures the treatment's alpha against `lab/control/equal_weight`, not against its
+  control, and the bar comes from concentrated random books.
+- **Survivorship** (lab_README.md rule 1): candidates are companies that exist today. The dated candidate list is not
+  used. Comparing with a pool drawn from the same names removes most of that from d_t, not all of it.
+
+## Disclosure: what was known when this was written
+
+**The idea was picked after seeing its returns.** On 2026-12-26, 206 published signals were screened on their published
+2005 to 2025 portfolio returns, the same years as this backtest, and the three groups of this wave came out of that
+screen. Holm across three groups does not correct for a choice among 206. A pass is weaker evidence than its p value looks.
+
+Seen first, before costs and in other universes: the published best tenth on this measure earned about 3.0% a year more
+than the market value-weighted and 4.4% equal-weighted, 2005 to 2025. Also known: L3's quality mix beat its own
+ranked pool by 0.94% a year (p 0.12), on largely the same years and companies. No L18 score, count, rank or return has
+been computed.
+
+## Dated notes
+
+- 2026-12-26: registered, backtest only, in wave 5 (L18 to L20).
