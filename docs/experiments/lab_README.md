@@ -1578,3 +1578,8 @@ on one bar series, with a re-score tool) once that lands.
   6. **Paper.** None. The lab ledger has $20,000 unassigned (16 possible arms at $5,000 out of $100,000), which is four arms.
      Three groups with their pools would need six, so even three passes could not all get a sleeve without a further
      operator decision.
+- 2026-12-26, wave 5, one more refusal (before any wave-5 coverage pass has run): a coverage pass or read is also refused,
+  and retried, when at any quarterly signal more than 1% of the eligible names end in the status `error`. That status means
+  the code could not read a name, not that the name lacks data. Without this check a software fault would look like thin
+  coverage and freeze a permanent STOP. It is an input check, never a STOP. L18 and L20 also have dated notes of today that
+  settle how a yearly-only line, G&A alone, IFRS filers and a name's first bar are read.

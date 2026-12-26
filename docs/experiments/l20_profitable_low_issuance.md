@@ -133,3 +133,10 @@ count, rank or return has been computed.
 ## Dated notes
 
 - 2026-12-26: registered, backtest only, in wave 5 (L18 to L20).
+- 2026-12-26, readings written down before any real filing, count or return was read for L20 (no rule changes):
+  1. **IFRS filers are ranked** when SNEQR's reader and the share counts can measure them. "As in L18" covers the two
+     sectors left out, not L18's us-gaap limit; gross profitability is "read exactly as SNEQR reads it", which reads both.
+  2. **"Before the first bar" means the name's own first bar**, as L11's rule says. A split before a name was listed
+     cannot be seen, and with this group's wider cut-off (1.6) a 2-, 3- or 4-for-1 would pass as real issuance. A count
+     whose cover date is before the name's first price is `no_split_data`.
+  3. **Ties in the score** are ties in the exact sum of the two ranks, so floating-point noise never decides one.

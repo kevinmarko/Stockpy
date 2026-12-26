@@ -159,3 +159,21 @@ been computed.
 ## Dated notes
 
 - 2026-12-26: registered, backtest only, in wave 5 (L18 to L20).
+- 2026-12-26, amendment before any real filing, count or return was read for L18 (found while testing on made-up filings,
+  and by the code review). Both changes stop a line that a company reports only once a year from being misread at a
+  mid-year signal. Nothing else changes.
+  1. **An optional item counts as zero only when none of its tags has a balance dated anywhere in the twelve months**
+     (from 10 days before the start to 10 days after the end), not only at the two ends. Many companies tag accrued
+     expenses, prepaid expenses or deferred revenue only in the annual report. For a year to June neither end shows the
+     line, though the December balance inside those months proves it exists. That is now an unknown change: the latest
+     four quarters fail, and the latest fiscal year, which has both ends, is used.
+  2. **G&A alone stands for SG&A only when neither the SG&A tag nor a selling tag has a quarterly or annual figure whose
+     period ends within the twelve months.** Otherwise a company that tags its full SG&A once a year and G&A every quarter
+     would be scored with its selling costs left out, which flatters it. In that case the period is not ranked and the
+     latest fiscal year is tried.
+
+  Read as registered, and recorded here for the reader: gross profit and SG&A each use their tag (or pair) with the latest
+  period, list order breaking ties, because a company that changed tags has old figures under the first one. If gross
+  profit and SG&A then cover different periods, that period fails.
+- 2026-12-26, data gap, no rule change: companies that moved from `DeferredRevenue*` to `ContractWithCustomerLiability*`
+  around 2018 without restating have one end only for about a year and are not ranked then.

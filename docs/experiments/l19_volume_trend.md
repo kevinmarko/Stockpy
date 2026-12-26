@@ -126,3 +126,6 @@ the relevant figure. No L19 score, count, rank or return has been computed.
 ## Dated notes
 
 - 2026-12-26: registered, backtest only, in wave 5 (L18 to L20).
+- 2026-12-26, data gap, no rule change (written before any real volume, count or return was read for L19): a spin-off
+  worth more than the 20% split threshold looks like a split to `split_index`, which then rescales the volume before it.
+  A name with flat volume would read as slightly falling. The registered helper is used as it is.
