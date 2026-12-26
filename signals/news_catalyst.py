@@ -173,7 +173,7 @@ _POSITIVE_WORDS: frozenset = frozenset({
     "momentum", "crushed", "crush", "top", "tops", "boosted", "acquires",
     "acquisition", "breakout", "invest", "innovation", "partnership", "deal",
     "approval", "approved", "dividend", "increase", "increased", "launch",
-    "better", "above", "strong",
+    "better", "above", "strong", "surges", "rallies", "soars", "jumps",
 })
 
 _NEGATIVE_WORDS: frozenset = frozenset({
@@ -184,7 +184,8 @@ _NEGATIVE_WORDS: frozenset = frozenset({
     "warning", "shortfall", "disappointment", "below", "concern", "risk", "threat",
     "fail", "failed", "bankrupt", "recall", "controversy", "delay", "lower",
     "disappointing", "underperform", "negative", "withdrew", "withdraw", "withdraws",
-    "downward", "reduced", "reduce", "reject", "rejection", "crashes",
+    "downward", "reduced", "reduce", "reject", "rejection", "crashes", "falls",
+    "plunges", "drops", "declines", "slumps",
 })
 
 
