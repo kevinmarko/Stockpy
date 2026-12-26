@@ -9,7 +9,7 @@
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { MemoryRouter } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { LabScoreboard, summaryParts } from "./LabScoreboard";
+import { GAP_FLATTERED_WARNING, LabScoreboard, SURVIVORSHIP_WARNING, backtestSentence, summaryParts } from "./LabScoreboard";
 import { Experiments } from "../screens/Experiments";
 import { api } from "../api/client";
 import {
@@ -134,7 +134,7 @@ describe("healthy scoreboard", () => {
         const pnl = screen.getByTestId(`sb-pnl-${r.id}`);
         expect(pnl).toHaveTextContent("—");
         expect(pnl).not.toHaveTextContent("$");
-        expect(pnl.textContent).toMatch(/withheld/);
+        expect(pnl.textContent).toMatch(/withheld|nothing is traded|no paper P&L/);
       }
     }
     // Only the decided (frozen) study shows verdicts; every other study's arms show none.
@@ -219,6 +219,82 @@ describe("healthy scoreboard", () => {
     const arm = screen.getByTestId("sb-arm-s3_entry_rules-B");
     expect(arm).toHaveTextContent("5 closed · 2 open legs");
     expect(arm).toHaveTextContent("rulearm/s3_entry_rules/B");
+  });
+});
+
+describe("finished backtests", () => {
+  it("shows the outcome, the yearly gap in words and each check, with an unknown check never a yes or no", async () => {
+    stub(MOCK_LAB_SCOREBOARD);
+    renderBoard();
+    const l3 = await screen.findByTestId("sb-backtest-L3");
+    expect(l3).toHaveTextContent("Passed");
+    expect(l3).toHaveTextContent("+6.0% a year against multifactor: better");
+    expect(l3).toHaveTextContent("Checks met: 5 of 5");
+    // Outside the collapsed list: a pass is never shown without it.
+    expect(within(l3).getByText(SURVIVORSHIP_WARNING).closest("details")).toBeNull();
+    expect(within(screen.getByTestId("sb-backtest-L4")).getByText(GAP_FLATTERED_WARNING).closest("details")).toBeNull();
+    const l1 = screen.getByTestId("sb-backtest-L1");
+    expect(l1).toHaveTextContent("Not passed");
+    expect(l1).toHaveTextContent("-4.0% a year against raw: worse");
+    const l6 = screen.getByTestId("sb-backtest-L6");
+    expect(l6).toHaveTextContent("Waiting on a check");
+    expect(l6).toHaveTextContent("after adjusting for market risk");
+    expect(screen.getByTestId("sb-check-L6-lottery")).toHaveTextContent(/^Not known yet/);
+  });
+
+  it("a study with no result says why and shows no badge or number", async () => {
+    stub(MOCK_LAB_SCOREBOARD);
+    renderBoard();
+    expect(await screen.findByTestId("sb-backtest-L7")).toHaveTextContent("Backtest resultthe backtest has not been read yet");
+    expect(screen.getByTestId("sb-backtest-L10")).toHaveTextContent(/closed on 2026-12-02/);
+    expect(screen.getByTestId("sb-backtest-L5")).toHaveTextContent(/unreadable/);
+    expect(screen.getByTestId("sb-backtest-L9")).toHaveTextContent(/luck benchmark/);
+    for (const id of ["L5", "L7", "L9", "L10"]) expect(screen.getByTestId(`sb-backtest-${id}`).querySelector(".badge")).toBeNull();
+    expect(screen.queryByTestId("sb-backtest-lab/control/random")).toBeNull();
+    expect(screen.queryByTestId("sb-backtest-main_pipeline")).toBeNull();
+  });
+
+  it("a finished read with no numbers says No answer and why, not that it is waiting", async () => {
+    stub(MOCK_LAB_SCOREBOARD);
+    renderBoard();
+    const l8 = await screen.findByTestId("sb-backtest-L8");
+    expect(l8).toHaveTextContent("No answer");
+    expect(l8).toHaveTextContent("an arm never held a name");
+    expect(l8).not.toHaveTextContent("Waiting on a check");
+  });
+
+  it("judges L17 on its own stricter bar", async () => {
+    stub(MOCK_LAB_SCOREBOARD);
+    renderBoard();
+    const l17 = await screen.findByTestId("sb-backtest-L17");
+    expect(l17).toHaveTextContent("Not passed");
+    expect(l17).toHaveTextContent("too small to tell from chance");
+  });
+
+  it("an older cached payload (five sections, rows without the field) still renders", async () => {
+    const old = JSON.parse(JSON.stringify(MOCK_LAB_SCOREBOARD)) as typeof MOCK_LAB_SCOREBOARD;
+    old.sections = old.sections.slice(0, 5);
+    for (const s of old.sections) for (const r of s.rows) delete (r as Partial<typeof r>).backtest;
+    stub(old);
+    renderBoard();
+    expect(await screen.findByTestId("sb-row-L3")).toBeInTheDocument();
+    expect(screen.queryByTestId("sb-backtest-L3")).toBeNull();
+  });
+
+  it("calls a gap too small to tell from chance when neither side is significant", () => {
+    const b = MOCK_LAB_SCOREBOARD.sections.flatMap((s) => s.rows).find((r) => r.id === "L3")!.backtest!;
+    expect(backtestSentence({ ...b, p_better: 0.4, p_worse: 0.6 })).toMatch(/too small to tell from chance/);
+    expect(backtestSentence({ ...b, p_better: null, p_worse: null })).not.toMatch(/better|worse/);
+    expect(backtestSentence({ ...b, diff_annualized: null, reason: "no days" })).toBe("no days");
+  });
+
+  it("forecast studies show a status and read date, never a result", async () => {
+    stub(MOCK_LAB_SCOREBOARD);
+    renderBoard();
+    await screen.findByTestId("sb-section-standalone_study");
+    expect(screen.getByTestId("sb-readable-F1")).toHaveTextContent("2027-01-15");
+    expect(screen.getByTestId("sb-row-F2")).toHaveTextContent("its result is saved");
+    for (const id of ["F1", "F2"]) expect(screen.getByTestId(`sb-pnl-${id}`)).toHaveTextContent(/nothing is traded/);
   });
 });
 

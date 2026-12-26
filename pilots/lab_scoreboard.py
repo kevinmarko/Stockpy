@@ -18,6 +18,8 @@ re-composition of helpers that already exist, never a second computation:
 * :func:`execution.options_shadow_status.status` (study O1) and
   :func:`execution.agent_paper.status` (study A1) -- the same operations-only counts their
   command-line status shows.
+* :mod:`pilots.lab_backtest_results` -- each lab study's FINISHED backtest (its write-once frozen
+  read, ``row["backtest"]``) and the forecast studies F1 and F2.
 * ``settings`` -- the master switch of each kind, read only (``switches``).
 
 Sections (fixed order): ``main_pipeline``, ``forward_test``, ``module_sleeve``,
@@ -28,7 +30,8 @@ Sections (fixed order): ``main_pipeline``, ``forward_test``, ``module_sleeve``,
 No peeking (``docs/experiments/README.md`` Rules, ``lab_README.md``, M1): the scoreboard
 shows exactly what the Experiments and Rule Tests screens show and nothing more.
 Rule-study, shadow, rule-arm, lab, O1 and A1 rows carry counts and status only: ``realized_pnl``
-is null with a reason and a verdict appears only from a study's FROZEN read. A module
+is null with a reason and a verdict appears only from a study's FROZEN read. A lab row's
+``backtest`` block is such a read (final, never the running paper comparison). A module
 sleeve's realized P&L is shown only once M1's read is frozen (the hub's pre-freeze rate
 metrics cover already-seen trips and stay out of this page). A source that cannot be read
 degrades its own section to an explicit reason; nothing is guessed, and a missing value is
@@ -59,18 +62,20 @@ SECTIONS: Tuple[Tuple[str, str, str], ...] = (
      "Pre-registered studies of one trading rule each, run as zero-capital shadow legs and, for entry rules, paper sleeves."),
     ("lab", "Paper lab",
      "The lab's pre-registered strategy studies in their own paper ledger, against shared controls."),
-    ("standalone_study", "Options and agent studies",
-     "Two pre-registered paper studies with their own records: selling SPY options, and an AI agent's stock picks."),
+    ("standalone_study", "Options, agent and forecast studies",
+     "Pre-registered studies outside the lab: selling SPY options, an AI agent's stock picks, and two forecast studies."),
 )
 STATUSES = ("collecting", "not_started", "skipped", "paused", "ready", "decided", "adopted",
             "rolled_back", "control", "backtest_only", "unavailable")
 
-NO_PEEK_NOTE = ("Rule-study, lab, options and agent rows show counts and status only. Outcomes, arm comparisons and P&L stay "
-                "hidden until each study's pre-registered read is frozen (docs/experiments/README.md Rules, "
-                "lab_README.md); module-sleeve P&L stays hidden until M1's read is frozen.")
+NO_PEEK_NOTE = ("Paper results: rule-study, lab, options, agent and forecast rows show counts and status only. "
+                "Outcomes, arm comparisons and P&L stay hidden until each study's pre-registered read is frozen (docs/experiments/README.md Rules, "
+                "lab_README.md). A lab row's backtest result is shown once it is final; module-sleeve P&L stays "
+                "hidden until M1's read is frozen.")
 STUDY_PNL_REASON = ("withheld: per-arm results exist only in the study's frozen read (Rule Tests); "
                     "counts and status only before it")
-LAB_PNL_REASON = ("withheld until the group's pre-registered read "
+BACKTEST_ONLY_PNL_REASON = "backtest only: no paper sleeve, so no paper P&L"
+LAB_PNL_REASON = ("paper result withheld until the group's pre-registered read "
                   "(docs/experiments/lab_README.md, no-peeking rule)")
 STANDALONE_PNL_REASON = "withheld until the study's pre-registered read; counts and status only before it"
 M1_PNL_REASON = ("withheld until M1's read is frozen (docs/experiments/m1_module_sleeves.md, "
@@ -162,6 +167,7 @@ def _blank_row(row_id: str, kind: str, label: str, *, group: Optional[str] = Non
         "skip_reason": None, "skip_note": None, "skip_session_date": None,
         "arms": [],
         "facts": [],                     # [{label, value, reason}] operating counts (O1, A1)
+        "backtest": None,                # a lab study's finished backtest (pilots/lab_backtest_results.py)
         "doc_path": None,
     }
 
@@ -598,8 +604,10 @@ def _lab_reads(st: Any, decided: Optional[Mapping[str, Any]], decided_err: Optio
 
 
 def _lab_section(ex: Optional[Mapping[str, Any]], ex_err: Optional[str], now: datetime,
-                 decided: Optional[Mapping[str, Any]] = None, decided_err: Optional[str] = None) -> Dict[str, Any]:
+                 decided: Optional[Mapping[str, Any]] = None, decided_err: Optional[str] = None,
+                 backtests: Optional[Mapping[str, Any]] = None, backtests_err: Optional[str] = None) -> Dict[str, Any]:
     from execution import lab_registry as lr
+    from pilots import lab_backtest_results as lbr
 
     hub_rows = _hub_rows(ex)
     ledger = ((ex or {}).get("ledgers") or {}).get("lab") if ex is not None else None
@@ -614,7 +622,7 @@ def _lab_section(ex: Optional[Mapping[str, Any]], ex_err: Optional[str], now: da
         names = " vs ".join(f"{a.arm}" for a in st.arms) if st.arms else "backtest only"
         row["tests"] = f"{st.title} ({names})."
         ctl = st.primary_control
-        row["control"] = ({"id": ctl, "label": ctl, "reason": "d_t is read against it at the pre-registered read; "
+        row["control"] = ({"id": ctl, "label": ctl, "reason": "paper results are read against it at the pre-registered read; "
                                                               "no comparison before"}
                           if ctl else {"id": None, "label": None, "reason": "no paper control: backtest only"})
         row["status"], row["status_reason"] = _lab_status(arms, st.status == lr.STATUS_BACKTEST_ONLY, reg_reason)
@@ -628,7 +636,9 @@ def _lab_section(ex: Optional[Mapping[str, Any]], ex_err: Optional[str], now: da
         else:
             row["counts_reason"] = "no paper sleeve"
         row["planned"] = st.planned_n
-        row["realized_pnl_reason"] = LAB_PNL_REASON
+        row["backtest"] = ((backtests or {}).get(st.group)
+                           or lbr.unavailable(backtests_err or "the saved backtests could not be read"))
+        row["realized_pnl_reason"] = LAB_PNL_REASON if st.arms else BACKTEST_ONLY_PNL_REASON
         reads, no_reads_reason, from_record = _lab_reads(st, decided, decided_err)
         row["reads"] = reads
         today = now.astimezone(timezone.utc).date()
@@ -847,6 +857,27 @@ def _agent_row(st: Optional[Mapping[str, Any]], err: Optional[str], enabled: Opt
     return row
 
 
+def _forecast_row(s: Mapping[str, Any], today: date) -> Dict[str, Any]:
+    """F1 or F2: a forecast study read once by a replay over stored prices. No trades, no arms' figures."""
+    row = _blank_row(s["id"], "standalone_study", f"{s['id']}: {s['title']}")
+    row["tests"], row["doc_path"] = s["tests"], s["doc_path"]
+    row["control"] = {"id": None, "label": s["control"], "reason": None}
+    row["realized_pnl_reason"] = "a forecast study: nothing is traded"
+    row["counts_reason"] = "a forecast study: no trades"
+    row["reads"] = [{"kind": "read", "date": s["read_on"]}]
+    past = date.fromisoformat(s["read_on"]) < today
+    row["readable_on"] = _readable(None if past else s["read_on"], "read", None,
+                                   f"its registered read date was {s['read_on']}" if past else
+                                   "its registered read, on or after this date")
+    if s["frozen"]:
+        row["status"], row["status_reason"] = "decided", "its result is saved; see the study file"
+    elif date.fromisoformat(s["read_on"]) <= today:
+        row["status"], row["status_reason"] = "ready", "read point reached; the read has not been run"
+    else:
+        row["status"], row["status_reason"] = "not_started", "scored once, on its read date"
+    return row
+
+
 def _standalone_section(payloads: Mapping[str, Any], errors: Mapping[str, Optional[str]], now: datetime,
                         switches: List[Mapping[str, Any]]) -> Dict[str, Any]:
     from shared.market_hours import et_session_date
@@ -862,7 +893,15 @@ def _standalone_section(payloads: Mapping[str, Any], errors: Mapping[str, Option
             logger.warning("lab scoreboard: %s row failed: %s", source, exc)
             row = build(None, _err(exc), on.get(setting), today)
         rows.append(row)
-    return _section("standalone_study", rows)
+    err = errors.get("forecast_studies")
+    studies = payloads.get("forecast_studies")
+    try:
+        rows += [_forecast_row(s, today) for s in studies or []]
+    except Exception as exc:  # noqa: BLE001 -- never blanks O1 and A1
+        logger.warning("lab scoreboard: forecast study rows failed: %s", exc)
+        err = _err(exc)
+    return _section("standalone_study", rows,
+                    reason=f"F1 and F2 could not be listed: {err or 'not loaded'}" if err or studies is None else None)
 
 
 # ---------------------------------------------------------------------------
@@ -898,7 +937,8 @@ def build_scoreboard(payloads: Mapping[str, Any], errors: Mapping[str, Optional[
                      now: Optional[datetime] = None,
                      switch_reader: Optional[Callable[[str], Any]] = None) -> Dict[str, Any]:
     """Compose the payload from already-loaded source payloads (``experiments``,
-    ``rule_studies``, ``module_targets``, ``options_shadow``, ``agent_paper``). ``errors[name]`` is a source's failure
+    ``rule_studies``, ``module_targets``, ``options_shadow``, ``agent_paper``,
+    ``lab_backtests``, ``forecast_studies``). ``errors[name]`` is a source's failure
     reason (None when it loaded). Pure but for ``switch_reader`` (default: ``settings``)."""
     now = now or datetime.now(timezone.utc)
     ex, ex_err = payloads.get("experiments"), errors.get("experiments")
@@ -918,7 +958,8 @@ def build_scoreboard(payloads: Mapping[str, Any], errors: Mapping[str, Optional[
         ("forward_test", lambda: _forward_section(ex, ex_err)),
         ("module_sleeve", lambda: _module_section(ex, ex_err, targets, targets_err)),
         ("rule_study", lambda: _rule_section(ex, rs, rs_err, now)),
-        ("lab", lambda: _lab_section(ex, ex_err, now, payloads.get("lab_decided"), errors.get("lab_decided"))),
+        ("lab", lambda: _lab_section(ex, ex_err, now, payloads.get("lab_decided"), errors.get("lab_decided"),
+                                     payloads.get("lab_backtests"), errors.get("lab_backtests"))),
         ("standalone_study", lambda: _standalone_section(payloads, errors, now, switches["standalone_study"])),
     ]
     for kind, build in builders:
@@ -935,7 +976,7 @@ def build_scoreboard(payloads: Mapping[str, Any], errors: Mapping[str, Optional[
         "module_targets": {"ok": targets is not None and not targets_err, "reason": targets_err},
         **{name: {"ok": payloads.get(name) is not None and not errors.get(name),
                   "reason": errors.get(name) or (None if payloads.get(name) is not None else "not loaded")}
-           for name in ("options_shadow", "agent_paper")},
+           for name in ("options_shadow", "agent_paper", "lab_backtests", "forecast_studies")},
     }
     return _json_safe({
         "generated_at": now.astimezone(timezone.utc).isoformat(),
@@ -1009,9 +1050,23 @@ def compute_lab_scoreboard(*, now: Optional[datetime] = None) -> Dict[str, Any]:
 
             return _ap.status(now=now)
 
+        def _lab_backtests() -> Any:
+            from execution import lab_registry as _lr
+            from pilots import lab_backtest_results as _lbr
+            from settings import settings as _s
+
+            return _lbr.load_backtests(_s.OUTPUT_DIR, [st.group for st in _lr.LAB_STUDIES])
+
+        def _forecast_studies() -> Any:
+            from pilots import lab_backtest_results as _lbr
+            from settings import settings as _s
+
+            return _lbr.load_forecast_studies(_s.OUTPUT_DIR)
+
         loaders: Dict[str, Callable[[], Any]] = {
             "experiments": _experiments, "rule_studies": _rule_studies, "module_targets": _targets,
-            "lab_decided": _lab_decided, "options_shadow": _options_shadow, "agent_paper": _agent_paper}
+            "lab_decided": _lab_decided, "options_shadow": _options_shadow, "agent_paper": _agent_paper,
+            "lab_backtests": _lab_backtests, "forecast_studies": _forecast_studies}
         payloads: Dict[str, Any] = {}
         errors: Dict[str, Optional[str]] = {}
         for name, load in loaders.items():

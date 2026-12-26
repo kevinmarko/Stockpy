@@ -242,16 +242,18 @@ A `NetworkFirst` runtime caching rule is configured for API `GET` requests (excl
   `tests/test_pilots_experiments.py`.
 - **Experiments, the Scoreboard view (2026-11-30, the paper lab scoreboard)**. The Experiments tab has a Leaderboard / Scoreboard toggle
   (`?view=scoreboard`; only the active view fetches). The Scoreboard (`components/LabScoreboard.tsx`, `GET /strategy/lab-scoreboard`,
-  `pilots/lab_scoreboard.py`) lists everything the platform is paper-testing in six sections (main pipeline, forward tests grouped by
+  `pilots/lab_scoreboard.py`) lists everything the platform is testing in six sections (main pipeline, forward tests grouped by
   strategy, module sleeves with each module's latest skip reason and the M1 plan, rule studies S2 to S6 including queued ones, the paper lab
-  L1 to L9 with the shared controls, and since 2026-12-24 the options shadow study O1 and the agent paper test A1, whose operating counts
+  with the shared controls, and since 2026-12-24 the forecast studies F1 and F2, the options shadow study O1 and the agent paper test A1, whose operating counts
   such as days recorded and days missed come in the row's `facts[]`). Each row is a card (no sideways scroll at 390 px): what it tests, its control, a status badge
   (glyph plus words), closed / open counts (a dash with the reason when unknown, never 0), the sample against its planned n, realized P&L,
   and "readable on" as an ISO day (a lab read falls in 2027 or 2028, which a month-day label would hide) with the latest date and the
   reason when there is none; arms open under `<details>`. Each section shows its master setting (read only; the lab and the options and agent sections link to `/settings/paper-broker`, which edits theirs).
   No-peek is the backend's: rule-study, lab, O1 and A1 rows come with `realized_pnl: null` and a reason, an arm verdict only from a frozen read,
   and module-sleeve P&L stays withheld until M1's read is frozen; the component never derives an outcome. A section whose source is down
-  shows its reason and no rows. Help: `TAB_HELP.experiments` plus the glossary terms "readable on" and "no peeking". Mock fixtures:
+  shows its reason and no rows. **Backtest result (2026-12-23):** a lab row's `backtest` block (`pilots/lab_backtest_results.py`) is
+  its finished, write-once read: an outcome badge, the yearly gap in words, and the checks under `<details>`; a check that is not
+  measured or not final reads "Not known yet". Help: `TAB_HELP.experiments` plus the glossary terms "readable on" and "no peeking". Mock fixtures:
   `MOCK_LAB_SCOREBOARD` (healthy, every status and no-peek branch), `MOCK_LAB_SCOREBOARD_DEGRADED` (Experiments sources down) and
   `MOCK_LAB_SCOREBOARD_EMPTY` (the route's fallback); in mock mode `localStorage["stockpy.mock.lab_scoreboard"]` = `"degraded"` or
   `"empty"` serves the others. Tests: `components/LabScoreboard.test.tsx`, `tests/test_pilots_lab_scoreboard.py`,

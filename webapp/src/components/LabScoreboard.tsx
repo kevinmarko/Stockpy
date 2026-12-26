@@ -2,6 +2,7 @@ import { useMemo } from "react";
 import { Link } from "react-router";
 import { api } from "../api/client";
 import type {
+  LabBacktest,
   LabScoreboardArm,
   LabScoreboardRow,
   LabScoreboardSection,
@@ -9,7 +10,7 @@ import type {
   LabScoreboardStatus,
 } from "../api/types";
 import { useApi } from "../hooks/useApi";
-import { fmtUsd, timeAgo } from "../format";
+import { fmtPct, fmtUsd, timeAgo } from "../format";
 import { theme } from "../theme";
 import { ErrorState, Loading, Notice, StaleDataNotice } from "./ui";
 
@@ -21,7 +22,8 @@ import { ErrorState, Loading, Notice, StaleDataNotice } from "./ui";
  * No peeking (docs/experiments/README.md Rules, lab_README.md, M1): rule-study, lab, O1 and A1 rows are
  * counts and status only; the backend sends `realized_pnl` null with a reason for them (and for
  * module sleeves until M1's read is frozen), and a verdict only from a frozen read. This
- * component renders what it is given and never derives an outcome. A value the backend could not
+ * component renders what it is given and never derives an outcome. A lab row's `backtest` is a
+ * finished read copied from its saved file (pilots/lab_backtest_results.py), so it is shown. A value the backend could not
  * measure is null with a reason and renders "—" (CONSTRAINT #4), never 0.
  */
 
@@ -102,6 +104,79 @@ function Arms({ rowId, arms }: { rowId: string; arms: LabScoreboardArm[] }) {
   );
 }
 
+const OUTCOME_VIEW: Record<NonNullable<LabBacktest["outcome"]>, { glyph: string; text: string; cls: string }> = {
+  passed: { glyph: "✓", text: "Passed", cls: "badge-good" },
+  not_passed: { glyph: "✕", text: "Not passed", cls: "badge-warn" },
+  pending: { glyph: "…", text: "Waiting on a check", cls: "badge-neutral" },
+  not_measurable: { glyph: "—", text: "No answer", cls: "badge-neutral" },
+};
+
+/** Shown under every result, so a pass is never read without it. */
+export const SURVIVORSHIP_WARNING =
+  "Survivorship bias: the test uses companies that exist today, which makes the past look better than it was.";
+/** For a study whose bias does not cancel between the idea and its control (`gap_flattered`). */
+export const GAP_FLATTERED_WARNING =
+  "Survivorship bias: the funds were picked with hindsight, and that helps the idea more than its control, so the gap itself looks better than it was.";
+
+/** The yearly gap in one sentence, judged on the study's own one-sided bar (`p_bar`), either way.
+ *  A small p says such a gap is rare by chance; it is not the chance that the idea works. */
+export function backtestSentence(b: LabBacktest): string {
+  if (b.diff_annualized == null) return b.reason ?? "The saved result has no yearly difference.";
+  const gap = `${pct(b.diff_annualized)} a year against ${b.control ?? "its control"}${b.metric === "alpha" ? ", after adjusting for market risk" : ""}`;
+  if (b.p_better == null || b.p_worse == null || b.p_bar == null) return `${gap}.`;
+  if (b.p_better < b.p_bar) return `${gap}: better. Chance alone would rarely give a gap this large in a single test.`;
+  if (b.p_worse < b.p_bar) return `${gap}: worse. Chance alone would rarely give a gap this large in a single test.`;
+  return `${gap}: too small to tell from chance.`;
+}
+
+function BacktestResult({ rowId, b }: { rowId: string; b: LabBacktest }) {
+  const v = b.outcome ? OUTCOME_VIEW[b.outcome] : null;
+  const met = b.checks.filter((c) => c.passes === true).length;
+  return (
+    <div data-testid={`sb-backtest-${rowId}`} style={{ marginTop: "var(--s-2)", fontSize: "var(--t-footnote)" }}>
+      <div style={{ display: "flex", gap: "var(--s-2)", flexWrap: "wrap", alignItems: "center" }}>
+        <strong>Backtest result</strong>
+        {v && (
+          <span className={`badge ${v.cls}`}>
+            <span aria-hidden="true">{v.glyph}</span>
+            {v.text}
+          </span>
+        )}
+      </div>
+      {b.state !== "frozen" ? (
+        <div style={muted}>{b.reason ?? "unavailable"}</div>
+      ) : (
+        <>
+          <p style={{ margin: "var(--s-1) 0 0" }}>{backtestSentence(b)}</p>
+          <p style={{ ...muted, margin: "var(--s-1) 0 0" }}>{b.gap_flattered ? GAP_FLATTERED_WARNING : SURVIVORSHIP_WARNING}</p>
+          <details className="sb-arms">
+            <summary>
+              Checks met: {met} of {b.checks.length}
+            </summary>
+            <ul style={{ listStyle: "none", margin: "var(--s-2) 0 0", padding: 0, display: "grid", gap: "var(--s-1)" }}>
+              {b.checks.map((c) => (
+                <li key={c.id} data-testid={`sb-check-${rowId}-${c.id}`}>
+                  <strong>{c.passes == null ? "Not known yet" : c.passes ? "Yes" : "No"}</strong> · {c.label}
+                  {c.detail && <span style={muted}> ({c.detail})</span>}
+                </li>
+              ))}
+            </ul>
+            <div style={{ ...muted, marginTop: "var(--s-2)" }}>
+              {b.treatment ?? "—"} against {b.control ?? "—"}, {isoDay(b.start)} to {isoDay(b.end)}. 90% range of the yearly gap:{" "}
+              {pct(b.ci90_low)} to {pct(b.ci90_high)}. Sharpe {num(b.sharpe_treatment)} against {num(b.sharpe_control)}.
+              {b.guards_label ? ` Luck checks: ${b.guards_label}${b.guards_as_of ? `, as of ${isoDay(b.guards_as_of)}` : ""}.` : ""}
+            </div>
+            {b.caveat && <div style={muted}>From the saved result: {b.caveat}</div>}
+          </details>
+        </>
+      )}
+    </div>
+  );
+}
+
+const pct = (v: number | null) => fmtPct(v, 1, { fromFraction: true, signed: true });
+const num = (v: number | null) => (v == null ? "—" : v.toFixed(2));
+
 function RowCard({ r }: { r: LabScoreboardRow }) {
   const s = r.sample;
   const progress = s && s.n != null && s.planned_n != null && s.planned_n > 0 ? Math.min(1, s.n / s.planned_n) : null;
@@ -120,6 +195,7 @@ function RowCard({ r }: { r: LabScoreboardRow }) {
           {r.status_reason}
         </p>
       )}
+      {r.backtest && <BacktestResult rowId={r.id} b={r.backtest} />}
       <dl className="sb-facts">
         <Fact label="Control" testId={`sb-control-${r.id}`}>
           {r.control?.label ?? (r.is_control ? "this row" : "—")}
@@ -319,7 +395,7 @@ function Summary({ data }: { data: LabScoreboardSnapshot }) {
         <div style={{ ...muted, marginTop: 4 }}>{tr.closed == null || tr.target == null ? (tr.reason ?? "Track record unavailable.") : "closed paper trades toward the target"}</div>
       </div>
       <div className="tile" data-testid="sb-tile-tests">
-        <div className="tile-label">Paper tests (ex. controls)</div>
+        <div className="tile-label">Tests (ex. controls)</div>
         <div className="tile-value num">{data.summary.tests}</div>
         <div style={{ ...muted, marginTop: 4 }}>
           {summaryParts(by).join(" · ") || "None."}

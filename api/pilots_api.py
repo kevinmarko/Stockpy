@@ -2555,12 +2555,12 @@ def get_strategy_experiment_detail(sleeve_id: str = "") -> Dict[str, Any]:
 @app.get("/strategy/lab-scoreboard", dependencies=[Depends(require_read_token)])
 def get_strategy_lab_scoreboard() -> Dict[str, Any]:
     """The paper lab scoreboard (``pilots/lab_scoreboard.py::compute_lab_scoreboard``): everything
-    the platform is paper-testing, in six sections (main pipeline, forward tests, module sleeves,
-    rule studies, paper lab, options and agent studies), each row with what it tests, its control,
+    the platform is testing, in six sections (main pipeline, forward tests, module sleeves,
+    rule studies, paper lab, options / agent / forecast studies), each row with what it tests, its control,
     status, closed / open counts and when it becomes readable. It re-composes the Experiments hub, the rule-study cards and the
     lab registry (no second computation) and keeps their no-peek rules: rule-study, shadow, rule-arm
     and lab rows carry counts and status only (``realized_pnl`` null with a reason; a verdict only
-    from a frozen read), and a module sleeve's P&L stays hidden until M1's read is frozen. Each
+    from a frozen read; a lab row's ``backtest`` is one), and a module sleeve's P&L stays hidden until M1's read is frozen. Each
     section degrades on its own with a ``reason``. Fail-open read tier; lazy import; any failure is
     an honest empty payload with ``error`` set, never a 500 (CONSTRAINT #6)."""
     try:
