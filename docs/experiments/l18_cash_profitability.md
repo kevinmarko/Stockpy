@@ -177,3 +177,31 @@ been computed.
   profit and SG&A then cover different periods, that period fails.
 - 2026-12-26, data gap, no rule change: companies that moved from `DeferredRevenue*` to `ContractWithCustomerLiability*`
   around 2018 without restating have one end only for about a year and are not ranked then.
+- 2026-12-26, amendment after counts, before any score or return was seen for L18 (operator decision, "Fix L18 labels").
+  **What was seen.** A rehearsal of the coverage-only pass on real filings, in a scratch folder: how many names could be
+  ranked each quarter and why the others could not, by status, sector and tag. No score, rank, holding or return was printed
+  or read. It would have frozen a permanent STOP: 2020 to 2025 are usable, 2019 (48.7% in its worst quarter) and 2026 (49.0%)
+  are not, and 8 years are needed. About 115 names a quarter had no gross profit. Many report no cost line at all, which is a
+  real limit. Others use a standard label that the table above leaves out: of 190 such candidates in mid 2012, 47 had a recent
+  `CostOfGoodsSold` figure. **So this change was made knowing that it raises coverage.** The 50% share, the 8 years, the floor
+  year and every other number stay. The labels and the guards below were fixed before their effect was measured, and they
+  are not changed again to reach a window. If the group still stops, it stops.
+
+  **More labels for gross profit**, tried after the registered ones (the latest period wins, a tie goes to the registered label):
+  1. Revenue: `RevenueFromContractWithCustomerIncludingAssessedTax`; else `SalesRevenueGoodsNet` plus
+     `SalesRevenueServicesNet`; else `SalesRevenueGoodsNet` alone.
+  2. Cost: `CostOfGoodsAndServiceExcludingDepreciationDepletionAndAmortization`; else a goods cost (`CostOfGoodsSold`,
+     `CostOfGoodsSoldExcludingDepreciationDepletionAndAmortization`) plus a services cost (`CostOfServices`,
+     `CostOfServicesExcludingDepreciationDepletionAndAmortization`); else a goods cost alone.
+
+  A cost line without depreciation is what the paper's database uses, and the registered tags already mix both kinds.
+
+  **Guards, so that a partial cost line never passes for the whole.** They apply only where one of these labels is used:
+  1. A goods figure stands alone only when no services figure (the two services costs or `SalesRevenueServicesNet`) has a
+     quarterly or annual period ending within the twelve months. A services cost never stands alone.
+  2. Not used when an insurance claims figure (`PolicyholderBenefitsAndClaimsIncurredNet`) ends within the twelve months:
+     claims are such a company's main cost and sit outside its goods line.
+  3. Not used together with G&A alone. A restaurant's or producer's cost line can cover a part of its costs, and G&A leaves out
+     selling costs; both at once would flatter it.
+
+  The number of ranked names that needed one of these labels is reported at each signal.
