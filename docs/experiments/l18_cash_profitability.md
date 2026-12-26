@@ -223,3 +223,16 @@ been computed.
      order listed is used, registered revenue labels before new ones.
 
   The 90% was fixed here without looking at its effect, and is not changed again.
+- 2026-12-26, disclosures after a second review of the tightened rule, still **before the coverage with the new labels was
+  counted or any score or return was seen**. No rule or number changes here.
+  1. **Correction.** The note above says it "can only remove names that the amendment above would have let in". There is one
+     rare exception: when the registered gross profit is fresher than SG&A, a new label that matches SG&A's months can now rank
+     a name which that amendment would have left unranked.
+  2. **What the 90% check still lets through**, all of it in the treatment's favour. (a) Up to 10% of total costs can be
+     missing, but the score divides by assets, so for a company with thin margins and fast turnover (refiners, distributors,
+     fuel and drug retailers) the score can be too high by up to 0.10 times total costs over assets. (b) R&D or depreciation
+     that already sits inside SG&A or the cost line is counted twice in the check. (c) A gain in operating income can hide a
+     missing cost where `CostsAndExpenses` is not reported. (d) Some companies use `CostsAndExpenses` for a part of their costs
+     only. (e) Excise tax inside the including-tax revenue label is caught only when operating income is reported.
+  3. For these reasons the read must be judged together with the number of ranked names that needed a new label, which is
+     reported at each signal. A pass that rests on them is weaker evidence.
