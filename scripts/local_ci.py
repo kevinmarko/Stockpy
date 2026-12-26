@@ -20,11 +20,11 @@ missing ``node_modules`` is reported before the ~10-minute suites start)
     lint              ci.yml / test shard 1 / Lint (ruff)       ruff check . --select=F821,...
     webapp-typecheck  ci.yml / webapp (Pilots PWA)              npm run typecheck
     webapp-test       ci.yml / webapp (Pilots PWA)              npm run test
-    webapp-build      ci.yml / webapp (Pilots PWA)              npm run build
+    webapp-build      ci.yml / webapp (Pilots PWA)              npm run build:bundle (typecheck is its own step)
     bandit            ci.yml / bandit (SAST)                    bandit -r . -x ... -ll -ii (agent worktrees excluded)
     ml-audit          ml_leakage_audit.yml                      stockpy_codebase_auditor.py
     ml-lookahead      ml_leakage_audit.yml                      pytest <3 leakage test files>
-    pip-audit         ci.yml / security (pip-audit)             pip-audit --desc
+    pip-audit         ci.yml / security (pip-audit)             pip_audit_gate.py (dated exceptions)
     offline           ci.yml / test shards 1-4                  pytest -m "not network and not slow"
     coverage          ci.yml / test (offline suite)             coverage report  (fail_under in .coveragerc)
     slow              ci.yml / test (slow suite)                pytest -m "slow and not network"
@@ -50,7 +50,7 @@ say, they RUN).
 
 One suite at a time, machine-wide
 ---------------------------------
-The pytest suites (``offline``, ``slow``, ``nightly``) take an exclusive lock
+The multi-worker pytest steps (``ml-lookahead``, ``offline``, ``slow``, ``nightly``) take an exclusive lock
 (``<LOCAL_DATA_ROOT>/locks/local_ci_suite.lock``, an ``fcntl`` lock the OS releases if the
 holder dies) before they start, and hold it until the run ends. Two suites at once on the
 16 GB Mac swapped or got workers killed; sessions used to queue with ``while pgrep ...;
@@ -175,6 +175,7 @@ XDIST_ENV = (
     "OPENBLAS_NUM_THREADS=1",
     "MKL_NUM_THREADS=1",
     "OMP_THREAD_LIMIT=1",
+    "LOKY_MAX_CPU_COUNT=1",  # joblib's n_jobs=-1, the same oversubscription one level up
 )
 
 # Placeholder for the xdist worker count, filled in at run time once the suite lock is held.
@@ -220,7 +221,7 @@ class Step:
     only_if_paths: tuple[str, ...] = ()  # run only if a changed file matches; empty = always
     skip_reason: str = ""  # non-empty = reported SKIPPED with this reason
     env: tuple[str, ...] = ()  # "KEY=VALUE" settings, applied by running the command under `env`
-    heavy: bool = False  # a full pytest suite: runs only while holding the machine-wide lock
+    heavy: bool = False  # a multi-worker pytest run: runs only while holding the machine-wide lock
     requires: tuple[tuple[str, str], ...] = ()  # (repo-relative path, how to create it)
     preflight_error: str = ""  # non-empty = reported ERROR with this reason, never run
 
@@ -264,7 +265,8 @@ def build_steps(*, python: str, coverage: bool, site_packages: str) -> list[Step
              ("npm", "--prefix", "webapp", "run", "test"),
              900, "ci.yml / webapp (Pilots PWA)", ("pr", "quick"), requires=webapp),
         Step("webapp-build", "webapp production build",
-             ("npm", "--prefix", "webapp", "run", "build"),
+             # bundle only: webapp-typecheck above already ran the same `tsc --noEmit`.
+             ("npm", "--prefix", "webapp", "run", "build:bundle"),
              900, "ci.yml / webapp (Pilots PWA)", ("pr", "quick"), requires=webapp),
         Step("bandit", "bandit SAST (medium+ severity, medium+ confidence)",
              ("uvx", BANDIT_PIN, "-r", ".", "-x", BANDIT_EXCLUDES, "-ll", "-ii"),
@@ -274,10 +276,13 @@ def build_steps(*, python: str, coverage: bool, site_packages: str) -> list[Step
               "--fail-on", "HIGH"),
              900, "ml_leakage_audit.yml", ("pr", "quick"), only_if_paths=ML_WATCHED_PATHS),
         Step("ml-lookahead", "ML lookahead/leakage tests",
-             (python, "-m", "pytest", *ML_LOOKAHEAD_TESTS, "-q"),
-             1800, "ml_leakage_audit.yml", ("pr", "quick"), only_if_paths=ML_WATCHED_PATHS),
+             (python, "-m", "pytest", *ML_LOOKAHEAD_TESTS, "-q",
+              "-n", WORKERS_TOKEN, "--dist", "loadgroup"),
+             1800, "ml_leakage_audit.yml", ("pr", "quick"), only_if_paths=ML_WATCHED_PATHS,
+             env=XDIST_ENV, heavy=True),
         Step("pip-audit", "dependency vulnerability audit of this environment",
-             ("uvx", PIP_AUDIT_PIN, "--desc", "--path", site_packages),
+             (python, "scripts/pip_audit_gate.py", "--pip-audit", PIP_AUDIT_PIN,
+              "--path", site_packages),
              900, "ci.yml / security (pip-audit); needs network", ("pr",)),
         Step("offline", "offline test suite (not network, not slow)",
              tuple(offline), 7200, "ci.yml / test shards 1-4", ("pr",), env=XDIST_ENV,

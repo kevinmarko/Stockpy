@@ -13,6 +13,7 @@ stubbed so the tests do not depend on npm/uvx being installed.
 from __future__ import annotations
 
 import io
+import json
 import os
 import subprocess
 import sys
@@ -29,13 +30,14 @@ if str(REPO_ROOT) not in sys.path:
 from scripts import local_ci  # noqa: E402
 
 # The native-thread cap every xdist step must run under, pinned as a literal (not read back from
-# local_ci.XDIST_ENV) so a dropped variable fails here. Same four names, same order as the root
+# local_ci.XDIST_ENV) so a dropped variable fails here. Same names, same order as the root
 # conftest.py's os.environ.setdefault loop.
 FULL_THREAD_CAP = (
     "OMP_NUM_THREADS=1",
     "OPENBLAS_NUM_THREADS=1",
     "MKL_NUM_THREADS=1",
     "OMP_THREAD_LIMIT=1",
+    "LOKY_MAX_CPU_COUNT=1",
 )
 
 
@@ -140,7 +142,8 @@ class TestStepTable:
         assert "-m slow and not network" in by["slow"] and "--timeout=600" in by["slow"]
         assert "-r . -x ./tests,./webapp,./.venv,./node_modules,./legacy,./.claude/worktrees -ll -ii" in by["bandit"]
         assert "--fail-on HIGH" in by["ml-audit"]
-        assert "--desc --path /venv/lib/python3.12/site-packages" in by["pip-audit"]
+        assert (f"scripts/pip_audit_gate.py --pip-audit {local_ci.PIP_AUDIT_PIN} "
+                "--path /venv/lib/python3.12/site-packages") in by["pip-audit"]
         for sid in ("slow", "nightly"):  # xdist_group markers mean nothing without loadgroup
             assert "--dist loadgroup" in by[sid], sid
         nightly = next(s for s in _steps() if s.id == "nightly")
@@ -158,13 +161,12 @@ class TestStepTable:
         minutes, the four-variable cap finished it in 7m26s). OMP_THREAD_LIMIT alone does not cap
         OpenBLAS's own pool. Exactly the steps that fan out across workers carry the full cap."""
         steps = {s.id: s for s in _steps()}
-        for sid in ("offline", "slow", "nightly"):
+        for sid in ("offline", "slow", "nightly", "ml-lookahead"):
             assert "-n" in steps[sid].cmd, f"{sid} is expected to be an xdist step"
             assert steps[sid].env == FULL_THREAD_CAP, sid
             assert steps[sid].argv[:1 + len(FULL_THREAD_CAP)] == ("env", *FULL_THREAD_CAP), sid
             assert steps[sid].argv[1 + len(FULL_THREAD_CAP):] == steps[sid].cmd, sid
-        for sid in ("lint", "coverage", "webapp-test", "bandit", "pip-audit", "ml-audit",
-                    "ml-lookahead"):
+        for sid in ("lint", "coverage", "webapp-test", "bandit", "pip-audit", "ml-audit"):
             assert steps[sid].env == () and steps[sid].argv == steps[sid].cmd, sid
 
     def test_coverage_arguments_only_when_enabled(self):
@@ -382,11 +384,25 @@ class TestRunOrder:
     def test_security_tools_are_pinned(self):
         by = {s.id: s.cmd for s in _steps()}
         assert by["bandit"][1] == local_ci.BANDIT_PIN and "@" in local_ci.BANDIT_PIN
-        assert by["pip-audit"][1] == local_ci.PIP_AUDIT_PIN and "@" in local_ci.PIP_AUDIT_PIN
+        assert local_ci.PIP_AUDIT_PIN in by["pip-audit"] and "@" in local_ci.PIP_AUDIT_PIN
 
-    def test_only_the_pytest_suites_are_heavy(self):
+    def test_only_the_multi_worker_pytest_steps_are_heavy(self):
+        """A step that fans out across workers must hold the suite lock (16 GB Mac)."""
         heavy = {s.id for s in _steps() if s.heavy}
-        assert heavy == {"offline", "slow", "nightly"}
+        assert heavy == {"offline", "slow", "nightly", "ml-lookahead"}
+        assert heavy == {s.id for s in _steps() if local_ci.WORKERS_TOKEN in s.cmd}
+
+    def test_every_profile_that_bundles_the_webapp_also_typechecks_it_first(self):
+        """webapp-build runs `vite build` only, so the typecheck step must go with it."""
+        ids = [s.id for s in _steps()]
+        assert ids.index("webapp-typecheck") < ids.index("webapp-build")
+        for profile in local_ci.PROFILES:
+            chosen = {s.id for s in _steps() if profile in s.profiles}
+            assert "webapp-build" not in chosen or "webapp-typecheck" in chosen, profile
+        scripts = json.loads((REPO_ROOT / "webapp" / "package.json").read_text())["scripts"]
+        assert scripts["build:bundle"] == "vite build"
+        assert scripts["typecheck"] == "tsc --noEmit"
+        assert scripts["build"].startswith("tsc --noEmit && ")  # a manual build still typechecks
 
 
 class TestWorkers:

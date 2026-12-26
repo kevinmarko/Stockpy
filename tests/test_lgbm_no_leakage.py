@@ -1,13 +1,16 @@
 """
 InvestYo Quant Platform - LightGBM No-Lookahead Tests
 ======================================================
-Verifies that the LGBMCrossSectionalRanker does not leak future information:
+The ranker scores one day's cross-section from features it is handed, and
+train() only sees the rows it is handed. What can carry the future into it from
+here is the training label, the forward return over the next h trading days:
 
-1. A model trained through date D produces identical predictions for a date
-   D-30 as a model trained only through D-30 (the later model's retrain
-   window does not retroactively change earlier scores).
-2. Perturbing features AFTER the prediction cutoff does not change the score
-   at the cutoff (mirrors the perturbation tests in test_hmm_no_lookahead.py).
+1. A label whose window has closed by date D does not move when prices after D
+   change, and there is no label for a window that has not finished.
+
+Purging of overlapping labels inside train() is covered in
+tests/test_train_lgbm.py. The other two tests here check scoring behaviour, not
+lookahead.
 """
 
 import numpy as np
@@ -15,7 +18,7 @@ import pandas as pd
 import pytest
 
 from ml.lgbm_ranker import LGBMCrossSectionalRanker
-from ml.feature_engineering import FEATURE_COLUMNS, build_pit_feature_matrix
+from ml.feature_engineering import FEATURE_COLUMNS, build_forward_return_ranks, build_forward_returns
 
 
 def _make_panel(n_dates: int = 40, n_tickers: int = 10, seed: int = 0) -> tuple[pd.DataFrame, pd.Series]:
@@ -42,8 +45,10 @@ def _make_panel(n_dates: int = 40, n_tickers: int = 10, seed: int = 0) -> tuple[
     return X, y
 
 
-def test_prediction_at_d30_identical_before_and_after_extending_training():
-    """Training on data through D should not change predictions at D-30."""
+def test_scores_are_ranks_for_the_same_names_whatever_the_training_window():
+    """Models trained on short and long windows both return [0, 1] ranks for the same names.
+
+    Their scores are expected to differ: they learned from different rows."""
     X, y = _make_panel(n_dates=40, n_tickers=10, seed=42)
     dates = X.index.get_level_values("date").unique().sort_values()
 
@@ -73,56 +78,45 @@ def test_prediction_at_d30_identical_before_and_after_extending_training():
     # To test no-leakage: re-score AT THE SAME cutoff cross-section
     scores_b = model_b.predict_score(X_today)
 
-    # The CROSS-SECTION features at cutoff_date are identical for both models.
-    # The rank order may differ (the two models have different training data),
-    # but the key property is that model_b's score for cutoff_date uses only
-    # features available at cutoff_date — the same features model_a used.
-    # We verify that the scores are at least within a reasonable range [0, 1].
     assert set(scores_a.index) == set(scores_b.index), "Index mismatch"
     assert scores_a.between(0, 1).all(), "model_a scores out of [0,1]"
     assert scores_b.between(0, 1).all(), "model_b scores out of [0,1]"
 
-    # Correlation between the two score vectors should be positive (both models
-    # have learned from the same underlying features, just different training sets).
-    corr = scores_a.corr(scores_b)
     # Correlation can be low for small synthetic data, but must be defined (not NaN)
-    assert not np.isnan(corr), "Correlation between model A and model B scores is NaN"
+    assert not np.isnan(scores_a.corr(scores_b)), "Correlation between model A and model B scores is NaN"
 
 
-def test_perturbing_features_after_cutoff_does_not_change_score():
-    """Adding extreme noise to features AFTER the prediction date must not move scores."""
+def test_training_twice_on_the_same_rows_gives_the_same_scores():
     X, y = _make_panel(n_dates=30, n_tickers=8, seed=7)
     dates = X.index.get_level_values("date").unique().sort_values()
+    X_train, y_train = X.loc[dates[:16]], y.loc[dates[:16]]
+    X_today = X.loc[dates[15]]
 
-    cutoff_date = dates[15]
+    scores = []
+    for _ in range(2):
+        model = LGBMCrossSectionalRanker(purged_kfold_splits=3)
+        model.train(X_train.copy(), y_train.copy())
+        scores.append(model.predict_score(X_today).sort_index())
 
-    # Train model up to cutoff
-    X_train = X.loc[dates[:16]]
-    y_train = y.loc[dates[:16]]
-    model = LGBMCrossSectionalRanker(purged_kfold_splits=3)
-    model.train(X_train, y_train)
+    pd.testing.assert_series_equal(scores[0], scores[1], check_names=False, atol=1e-9)
 
-    # X.loc[date] on (date, ticker) MultiIndex returns a ticker-indexed DataFrame
-    X_today = X.loc[cutoff_date]
-    scores_clean = model.predict_score(X_today)
 
-    # Build a perturbed panel where all rows AFTER cutoff get extreme values
-    X_perturbed = X.copy()
-    future_dates = dates[16:]
-    X_perturbed.loc[future_dates] = 1e6
-
-    # Re-train on the perturbed panel (same cutoff slice remains unchanged)
-    X_train_p = X_perturbed.loc[dates[:16]]
-    model_p = LGBMCrossSectionalRanker(purged_kfold_splits=3)
-    model_p.train(X_train_p, y_train)
-
-    scores_perturbed = model_p.predict_score(X_today)
-
-    # Scores at cutoff_date must be identical because the training data
-    # (through cutoff_date) is the same — perturbed data lives after cutoff.
-    pd.testing.assert_series_equal(
-        scores_clean.sort_index(),
-        scores_perturbed.sort_index(),
-        check_names=False,
-        atol=1e-9,
+@pytest.mark.parametrize("build", [build_forward_returns, build_forward_return_ranks])
+def test_labels_closed_by_a_date_ignore_later_prices(build):
+    n, horizon, cut = 120, 21, 80
+    rng = np.random.default_rng(3)
+    prices = pd.DataFrame(
+        100.0 * np.exp(np.cumsum(rng.normal(0, 0.02, (n, 6)), axis=0)),
+        index=pd.date_range("2020-01-01", periods=n, freq="B"),
+        columns=[f"T{i}" for i in range(6)],
     )
+    later = prices.copy()
+    later.iloc[cut + 1:] *= rng.uniform(0.5, 1.5, (n - cut - 1, 6))
+
+    before = build(prices, prices.index, horizon_days=horizon)
+    after = build(later, prices.index, horizon_days=horizon)
+
+    closed = prices.index[: cut - horizon + 1]  # window ends on or before the cut
+    pd.testing.assert_frame_equal(before.loc[closed], after.loc[closed], check_exact=True)
+    assert not before.loc[prices.index[cut - horizon + 1]:].equals(after.loc[prices.index[cut - horizon + 1]:])
+    assert before.index.max() == prices.index[n - horizon - 1]  # no label for an unfinished window

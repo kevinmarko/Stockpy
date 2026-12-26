@@ -21,32 +21,45 @@ import numpy as np
 import pandas as pd
 import pytest
 
+from signals import pairs_trading
 from signals.pairs_trading import generate_pairs_signals
 
 
+def _two_futures(y: pd.Series, x: pd.Series, cutoff: int) -> dict:
+    """Two different versions of what happens after ``cutoff``.
+
+    An extreme future alone is not enough: the half-life that sets the z-score
+    window can come out the same for it, which hid a full-history half-life. A
+    drifting future of ordinary size moves the half-life.
+    """
+    extreme_y, extreme_x = y.copy(), x.copy()
+    extreme_y.iloc[cutoff + 1:] = extreme_y.iloc[cutoff + 1:] * 5.0 + 1000.0
+    extreme_x.iloc[cutoff + 1:] = extreme_x.iloc[cutoff + 1:] * 0.2 - 500.0
+    step = 3.0 * float(y.iloc[: cutoff + 1].diff().std())
+    drifting_y = y.copy()
+    drifting_y.iloc[cutoff + 1:] += np.cumsum(
+        np.random.default_rng(3).normal(0, step, len(y) - cutoff - 1)
+    )
+    return {"extreme": (extreme_y, extreme_x), "drifting": (drifting_y, x)}
+
+
 def _assert_causal_up_to_cutoff(y: pd.Series, x: pd.Series, cutoff: int) -> None:
-    """Perturb both price series strictly after `cutoff`; assert z_score and
-    position at indices <= cutoff are unchanged (bit-for-bit, modulo NaN)."""
+    """Change both futures after `cutoff`; assert z_score and position at indices
+    <= cutoff are unchanged (bit-for-bit, modulo NaN)."""
     base = generate_pairs_signals(y, x)
 
-    y_pert = y.copy()
-    x_pert = x.copy()
-    # Inflate everything after the cutoff to an extreme value — a future that a
-    # non-causal window-size estimate would "see".
-    y_pert.iloc[cutoff + 1:] = y_pert.iloc[cutoff + 1:] * 5.0 + 1000.0
-    x_pert.iloc[cutoff + 1:] = x_pert.iloc[cutoff + 1:] * 0.2 - 500.0
-    pert = generate_pairs_signals(y_pert, x_pert)
-
-    for col in ("z_score", "position"):
-        a = base[col].iloc[: cutoff + 1].to_numpy()
-        b = pert[col].iloc[: cutoff + 1].to_numpy()
-        # NaNs must line up; finite values must match exactly.
-        assert np.array_equal(np.isnan(a), np.isnan(b)), f"{col}: NaN mask diverged before cutoff"
-        mask = ~np.isnan(a)
-        np.testing.assert_allclose(
-            a[mask], b[mask], rtol=0, atol=0,
-            err_msg=f"{col} changed at/before cutoff after perturbing future data (lookahead!)",
-        )
+    for future, (y_pert, x_pert) in _two_futures(y, x, cutoff).items():
+        pert = generate_pairs_signals(y_pert, x_pert)
+        for col in ("z_score", "position"):
+            a = base[col].iloc[: cutoff + 1].to_numpy()
+            b = pert[col].iloc[: cutoff + 1].to_numpy()
+            # NaNs must line up; finite values must match exactly.
+            assert np.array_equal(np.isnan(a), np.isnan(b)), f"{col}: NaN mask diverged before cutoff ({future})"
+            mask = ~np.isnan(a)
+            np.testing.assert_allclose(
+                a[mask], b[mask], rtol=0, atol=0,
+                err_msg=f"{col} changed at/before cutoff after a {future} future (lookahead!)",
+            )
 
 
 def _download_yahoo_pair():
@@ -100,7 +113,7 @@ def test_pairs_no_lookahead_synthetic_offline():
     _assert_causal_up_to_cutoff(y_s, x_s, cutoff=250)
 
 
-def test_half_life_lookback_prefix_only_uses_warmup():
+def test_half_life_lookback_prefix_only_uses_warmup(monkeypatch):
     """The half-life window is derived from the first `half_life_lookback` bars,
     so changing data only AFTER that prefix leaves zscore_window (hence the whole
     pre-cutoff signal) unchanged — a direct check of the fix's mechanism."""
@@ -115,8 +128,20 @@ def test_half_life_lookback_prefix_only_uses_warmup():
     y_s = pd.Series(y, index=dates)
     x_s = pd.Series(x, index=dates)
 
+    # Look at what the half-life is fitted on. Changing the future is not enough here:
+    # the Kalman filter absorbs a change that starts this early, so a full-history
+    # fit can return the same number.
+    fitted_on = []
+    real = pairs_trading.compute_half_life
+
+    def keep_length(series):
+        fitted_on.append(len(series))
+        return real(series)
+
+    monkeypatch.setattr(pairs_trading, "compute_half_life", keep_length)
     # Perturb everything after the warmup prefix; the pre-cutoff signal is causal.
     _assert_causal_up_to_cutoff(y_s, x_s, cutoff=63)
+    assert fitted_on and set(fitted_on) == {63}
 
 
 def test_pairs_no_lookahead_inside_the_warmup_prefix():

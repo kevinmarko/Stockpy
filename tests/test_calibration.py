@@ -187,7 +187,9 @@ class TestBinning:
 
     def test_bin_center_is_midpoint(self):
         store = make_store()
-        df = calibration_curve(make_store(), n_bins=4)
+        add_closed_trade(store, conviction=0.6, exit_price=110.0)
+        df = calibration_curve(store, n_bins=4)
+        assert len(df) == 4  # an empty frame would make the loop below check nothing
         for _, row in df.iterrows():
             assert row["bin_center"] == pytest.approx((row["bin_low"] + row["bin_high"]) / 2, abs=1e-9)
 
