@@ -90,35 +90,29 @@ class TestGDELTVolumeSourceFutureDatedPointDropped:
 
 class TestComputeSectorHeatFactorsLookahead:
     def test_future_dated_volume_spike_never_changes_todays_heat_value(self):
-        """End-to-end through the actual feature entry point: a GDELT
-        response smuggling in a huge future-dated spike (simulating a clock-
-        skew bug or a malformed API response) must not move the computed
-        Sector Heat Factor for 'today' at all -- the point is dropped before
-        smoothing ever sees it."""
+        """End-to-end through the actual feature entry point, with only the HTTP
+        call faked: the response carries a huge point dated after ``now`` (a
+        clock-skew bug or a malformed response), which must not move the
+        computed Sector Heat Factor."""
         import numpy as np
         from scipy.ndimage import gaussian_filter1d
 
         clean_series = [1.0, 2.0, 3.0, 2.0, 1.0]
         expected = float(gaussian_filter1d(np.asarray(clean_series), sigma=1.0)[-1])
 
-        def _fake_fetch(query, since, until, deadline=None):
-            # Real GDELT would never return a point beyond `until`, but this
-            # simulates the defensive case where it does -- the future spike
-            # must be dropped by fetch_daily_counts itself (see
-            # TestGDELTVolumeSourceFutureDatedPointDropped above), so
-            # compute_sector_heat_factors receives only the clean series.
-            return {
-                f"2026-07-{15 + i:02d}": v for i, v in enumerate(clean_series)
-            }
-
-        fake_source = MagicMock()
-        fake_source.fetch_daily_counts.side_effect = _fake_fetch
+        points = [{"date": f"202607{15 + i:02d}000000", "value": v} for i, v in enumerate(clean_series)]
+        points.append({"date": "20260725000000", "value": 999.0})
+        mock_resp = MagicMock()
+        mock_resp.raise_for_status = MagicMock()
+        mock_resp.json.return_value = {"timeline": [{"data": points}]}
 
         with patch("settings.settings.SECTOR_HEAT_ENABLED", True), \
              patch("settings.settings.SECTOR_HEAT_SMOOTHING_SIGMA", 1.0), \
-             patch("settings.settings.SECTOR_HEAT_LOOKBACK_DAYS", 5), \
-             patch("data.sentiment_sources.GDELTVolumeSource", return_value=fake_source):
-            result = compute_sector_heat_factors(["Technology"])
+             patch("settings.settings.SECTOR_HEAT_LOOKBACK_DAYS", 7), \
+             patch("data.sentiment_sources.requests.get", return_value=mock_resp):
+            result = compute_sector_heat_factors(
+                ["Technology"], now=datetime(2026, 7, 21, 12, 0, tzinfo=timezone.utc)
+            )
 
         assert result["Technology"] == pytest.approx(expected)
 

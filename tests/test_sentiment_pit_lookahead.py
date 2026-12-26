@@ -33,6 +33,20 @@ def _doc(as_of: datetime, score: float) -> SentimentDocument:
     )
 
 
+def _store_at(db: str):
+    """``HistoricalStore`` pointed at a test file.
+
+    A subclass, not a lambda: the code under test also calls static methods on
+    the class, and a lambda has none. The signal swallows that error and returns
+    ``{}``, which looks exactly like "nothing leaked".
+    """
+    class _Redirected(HistoricalStore):
+        def __init__(self, *args, **kwargs):
+            super().__init__(db_path=db)
+
+    return _Redirected
+
+
 class TestSentimentPipelinePITLookahead:
     def test_post_close_document_excluded_from_same_day_aggregate(self, tmp_path):
         db = str(tmp_path / "sentiment_pit.db")
@@ -40,7 +54,7 @@ class TestSentimentPipelinePITLookahead:
         same_day_doc = _doc(datetime(2026, 7, 21, 14, 0, tzinfo=timezone.utc), score=0.9)  # 10:00 ET
         post_close_doc = _doc(datetime(2026, 7, 21, 20, 1, tzinfo=timezone.utc), score=-0.9)  # 16:01 ET
 
-        with patch("data.historical_store.HistoricalStore", lambda: HistoricalStore(db_path=db)):
+        with patch("data.historical_store.HistoricalStore", _store_at(db)):
             CompositeSentimentSource._archive([same_day_doc, post_close_doc])
 
         store = HistoricalStore(db_path=db)
@@ -62,22 +76,22 @@ class TestSentimentPipelinePITLookahead:
 
         db = str(tmp_path / "sentiment_pit.db")
         # A document that landed on trading_day "2026-07-21" (via the write-side
-        # roll) must NOT appear when the signal resolves "now" to 2026-07-22.
-        with patch("data.historical_store.HistoricalStore", lambda: HistoricalStore(db_path=db)):
+        # roll) is read that day, and not when "now" resolves to 2026-07-22.
+        redirected = _store_at(db)
+        with patch("data.historical_store.HistoricalStore", redirected):
             CompositeSentimentSource._archive([
                 _doc(datetime(2026, 7, 21, 14, 0, tzinfo=timezone.utc), score=0.9),
             ])
 
-        sig = object.__new__(NewsCatalystSignal)
-        sig._news_scores = {}
-        sig._earnings_dt = {}
-        sig._sentiment_credibility = {}
+        def read_on(day: int) -> dict:
+            sig = object.__new__(NewsCatalystSignal)
+            sig._sentiment_credibility = {}
+            with patch("data.historical_store.HistoricalStore", redirected):
+                with patch("signals.news_catalyst.datetime") as mock_dt:
+                    mock_dt.now.return_value = datetime(2026, 7, day, 14, 0, tzinfo=timezone.utc)
+                    sig._read_sentiment_credibility_aggregate()
+            return sig._sentiment_credibility
 
-        fixed_now = datetime(2026, 7, 22, 14, 0, tzinfo=timezone.utc)  # next session
-        with patch("data.historical_store.HistoricalStore", lambda: HistoricalStore(db_path=db)):
-            with patch("signals.news_catalyst.datetime") as mock_dt:
-                mock_dt.now.return_value = fixed_now
-                sig._read_sentiment_credibility_aggregate()
-
-        # 2026-07-21's document must not appear in 2026-07-22's read.
-        assert sig._sentiment_credibility == {}
+        # Without this first line a read that always failed would pass the second.
+        assert read_on(21)["AAPL"]["credibility_weighted_sentiment"] == pytest.approx(0.9)
+        assert read_on(22) == {}

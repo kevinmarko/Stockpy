@@ -79,4 +79,5 @@ class TestNoLookahead:
             wide = compute_sentiment_index(
                 ["AAPL"], "2026-07-01", "2026-07-21", w1=0.4, w2=0.1, historical_store=store
             )
-        assert narrow["AAPL"]["2026-07-10"]["news_score"] == wide["AAPL"]["2026-07-10"]["news_score"]
+        assert narrow["AAPL"]["2026-07-10"]["s_t"] is not None
+        assert narrow["AAPL"]["2026-07-10"] == wide["AAPL"]["2026-07-10"]

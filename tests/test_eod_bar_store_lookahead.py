@@ -18,6 +18,7 @@ from tests._eod_bar_store_fakes import et, install_fake_vendor, make_bars, pin_c
 
 DIV, RAW = ebs.RETURNS_VARIANT, ebs.UNIVERSE_VARIANT
 START, T, END = "2024-06-03", "2026-10-30", "2026-11-20"
+NEXT_SESSION = "2026-11-02"  # the session after T
 SYMBOLS = ["SPY", "AAA", "BBB", "CCC", "DDD", "EEE"]
 
 
@@ -78,8 +79,23 @@ def _indicators(store, end: str) -> dict:
     u = bt.price_universe(data, set(), None)
     out["universe"] = {k: tuple(v) for k, v in u["universe"].items()}
     adj = data["adj_close"].reindex(u["calendar"])
-    out["losers"] = lpb.l5_schedules(adj, u["universe"])["losers"]
+    # The registered rule holds at least 50 names, which with these 6 symbols is every
+    # one of them, whatever the prices. A floor of 2 makes the picks depend on returns.
+    out["losers"] = lpb.l5_schedules(adj, u["universe"], lpb.L5Params(min_names=2))["losers"]
     out["low_vol"] = lpb.l6_schedules(adj, u["universe"])["low_vol"]
+    return out
+
+
+def _decided_by(indicators: dict, day: str, next_session: str) -> dict:
+    """The part of ``indicators`` settled on ``day``: values and universes dated up to it, and
+    books filled up to the session after it (a book is chosen the session before it is filled)."""
+    out = {}
+    for k, v in indicators.items():
+        if isinstance(v, pd.Series):
+            out[k] = v.loc[:day]
+        else:
+            last = pd.Timestamp(next_session if k in ("losers", "low_vol") else day)
+            out[k] = {d: w for d, w in v.items() if pd.Timestamp(d) <= last}
     return out
 
 
@@ -109,12 +125,16 @@ def test_future_perturbation_leaves_reads_and_indicators_through_t_bit_identical
         for v in (DIV, RAW):
             for s in SYMBOLS:
                 pd.testing.assert_frame_equal(a.read(s, v, START, T), other.read(s, v, START, T), check_exact=True)
-    ia = _indicators(a, T)
+    # Computed on ALL the bars, future included: cutting the bars to T first would hide a
+    # lookahead inside an indicator or a schedule.
+    wa, wb, wc = (_indicators(s, END) for s in (a, b, c))
+    ia = _decided_by(wa, T, NEXT_SESSION)
     assert len(ia["universe"]) > 3 and ia["losers"] and ia["low_vol"]
-    _assert_identical(ia, _indicators(b, T))
-    _assert_identical(ia, _indicators(c, T))
+    _assert_identical(ia, _decided_by(wb, T, NEXT_SESSION))
+    _assert_identical(ia, _decided_by(wc, T, NEXT_SESSION))
     # ...and the future really differs, so the test can fail.
     assert not a.read("AAA", DIV, T, END).equals(c.read("AAA", DIV, T, END))
+    assert any(not wa[k].equals(wc[k]) for k in wa if isinstance(wa[k], pd.Series))
 
 
 def test_a_readjustment_leaves_returns_within_1e_12(tmp_path, monkeypatch):
