@@ -2,6 +2,8 @@
 Unit tests for scripts/bug_hunter.py CLI runner.
 """
 
+import contextlib
+import io
 import json
 import sys
 import tempfile
@@ -9,11 +11,14 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch, MagicMock
 
+import pytest
+
 # Ensure project root is in sys.path
 ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
+from scripts import bug_hunter
 from scripts.bug_hunter import (
     scan_known_issues_and_incidents,
     run_static_ast_audit,
@@ -25,6 +30,31 @@ from scripts.bug_hunter import (
     SEVERITY_LEVELS,
     FAIL_STATUSES,
 )
+
+
+def _run_main(*, preflight="PASS", pytest_="PASS", webapp="PASS", ast="PASS", gravity="PASS",
+              findings=(), extra_args=()):
+    """Run the real ``bug_hunter.main()`` with its slow steps replaced by fixed results.
+    Returns ``(exit_code, json_report)``."""
+    results = {
+        "run_static_ast_audit": {"status": ast, "findings": list(findings)},
+        "run_webapp_typecheck": {"status": webapp},
+        "run_preflight_check": {"status": preflight},
+        "run_pytest_verification": {"status": pytest_},
+        "run_gravity_audit": {"status": gravity},
+        "check_validation_reports": {"status": "PASS"},
+    }
+    with tempfile.TemporaryDirectory() as folder, contextlib.ExitStack() as stack:
+        for name, result in results.items():
+            stack.enter_context(patch.object(bug_hunter, name, return_value=result))
+        report = Path(folder) / "report.json"
+        stack.enter_context(patch.object(sys, "argv", ["bug_hunter.py", "--json", str(report), *extra_args]))
+        stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+        try:
+            bug_hunter.main()
+        except SystemExit as done:
+            return done.code, json.loads(report.read_text(encoding="utf-8"))
+    raise AssertionError("main() returned without exiting")
 
 
 class TestSeverityModel(unittest.TestCase):
@@ -174,15 +204,14 @@ class TestOverallPassLogic(unittest.TestCase):
     def _compute_overall_pass(self, preflight_status, pytest_status,
                               webapp_status, ast_status, gravity_status,
                               high_critical_count=0):
-        """Reproduce the overall_pass logic from main()."""
-        has_preflight_failure = preflight_status in FAIL_STATUSES
-        has_test_failure = (pytest_status in FAIL_STATUSES
-                           or webapp_status in FAIL_STATUSES)
-        has_ast_failure = (high_critical_count > 0
-                          or ast_status in FAIL_STATUSES)
-        has_gravity_failure = gravity_status in FAIL_STATUSES
-        return not (has_preflight_failure or has_test_failure
-                    or has_ast_failure or has_gravity_failure)
+        """The real main()'s verdict for these step results (comprehensive mode, so the
+        Gravity step counts)."""
+        findings = [{"severity": "HIGH", "module": "m", "message": "x"}] * high_critical_count
+        code, report = _run_main(preflight=preflight_status, pytest_=pytest_status,
+                                 webapp=webapp_status, ast=ast_status,
+                                 gravity=gravity_status, findings=findings)
+        self.assertEqual(code, 0 if report["overall_pass"] else 1)
+        return report["overall_pass"]
 
     def test_all_pass(self):
         """All PASS statuses should yield overall PASS."""
@@ -233,6 +262,22 @@ class TestOverallPassLogic(unittest.TestCase):
 class TestJsonReportOutput(unittest.TestCase):
     """Verify --json report file generation."""
 
+    def test_every_step_result_lands_in_the_report(self):
+        code, report = _run_main(webapp="FAIL", extra_args=("--quick",))
+        scans = report["scans"]
+        self.assertEqual((code, report["overall_pass"], report["quick"]), (1, False, True))
+        self.assertIn("timestamp", report)
+        self.assertEqual(
+            {k: scans[k]["status"] for k in ("ast_audit", "webapp_typecheck", "preflight", "pytest")},
+            {"ast_audit": "PASS", "webapp_typecheck": "FAIL", "preflight": "PASS", "pytest": "PASS"})
+        self.assertEqual(scans["gravity_audit"]["status"], "SKIPPED")
+        self.assertEqual(scans["validation_reports"]["status"], "SKIPPED")
+        self.assertGreater(scans["known_issues"]["known_issue_documents_count"], 0)
+
+    # The end-to-end run starts an AST audit, an npm typecheck, preflight and three test files
+    # (about 26 s). It runs in the pr and nightly tiers, and whenever bug_hunter.py's own tests
+    # are run without a marker filter.
+    @pytest.mark.slow
     def test_json_report_writes_valid_file(self):
         """Running bug_hunter with --json should produce valid JSON with expected keys."""
         with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as tmp:

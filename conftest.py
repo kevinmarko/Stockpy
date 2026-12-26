@@ -8,6 +8,8 @@ manually.
 """
 import sys
 import os
+import re
+from pathlib import Path
 from typing import Any, Iterator, Optional
 
 import pytest
@@ -74,6 +76,19 @@ import tempfile as _tempfile  # noqa: E402
 
 os.environ["LOCAL_DATA_ROOT"] = _tempfile.mkdtemp(prefix="stockpy_test_local_data_root_")
 _atexit.register(_shutil.rmtree, os.environ["LOCAL_DATA_ROOT"], True)
+
+@pytest.fixture
+def tmp_path(request: pytest.FixtureRequest, tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """pytest's ``tmp_path`` with a random suffix in place of a number.
+
+    The built-in picks the next number by listing every folder already in the run's
+    base folder, so its cost grows with each test (9,500 empty tests: 43.6 s against
+    5.9 s here). The folder is still new, private, named after the test and inside the
+    same base folder, so pytest's clean-up of old runs covers it.
+    ``tests/test_conftest_tmp_path.py`` pins this."""
+    name = re.sub(r"\W", "_", request.node.name)[:30]
+    return Path(_tempfile.mkdtemp(prefix=f"{name}_", dir=tmp_path_factory.getbasetemp()))
+
 
 def _field_default(model_cls: type, name: str) -> Any:
     """The TRUE coded default for a Settings field, independent of .env, real

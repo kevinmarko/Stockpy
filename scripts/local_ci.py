@@ -23,7 +23,7 @@ missing ``node_modules`` is reported before the ~10-minute suites start)
     webapp-build      ci.yml / webapp (Pilots PWA)              npm run build:bundle (typecheck is its own step)
     bandit            ci.yml / bandit (SAST)                    bandit -r . -x ... -ll -ii (agent worktrees excluded)
     ml-audit          ml_leakage_audit.yml                      stockpy_codebase_auditor.py
-    ml-lookahead      ml_leakage_audit.yml                      pytest <3 leakage test files>
+    ml-lookahead      ml_leakage_audit.yml                      pytest <3 leakage test files> (quick)
     pip-audit         ci.yml / security (pip-audit)             pip_audit_gate.py (dated exceptions)
     offline           ci.yml / test shards 1-4                  pytest -m "not network and not slow"
     coverage          ci.yml / test (offline suite)             coverage report  (fail_under in .coveragerc)
@@ -278,7 +278,9 @@ def build_steps(*, python: str, coverage: bool, site_packages: str) -> list[Step
         Step("ml-lookahead", "ML lookahead/leakage tests",
              (python, "-m", "pytest", *ML_LOOKAHEAD_TESTS, "-q",
               "-n", WORKERS_TOKEN, "--dist", "loadgroup"),
-             1800, "ml_leakage_audit.yml", ("pr", "quick"), only_if_paths=ML_WATCHED_PATHS,
+             # quick only: in "pr" the offline and slow steps already run every test in
+             # these files (tests/test_local_ci.py pins that none of them needs the network).
+             1800, "ml_leakage_audit.yml", ("quick",), only_if_paths=ML_WATCHED_PATHS,
              env=XDIST_ENV, heavy=True),
         Step("pip-audit", "dependency vulnerability audit of this environment",
              (python, "scripts/pip_audit_gate.py", "--pip-audit", PIP_AUDIT_PIN,

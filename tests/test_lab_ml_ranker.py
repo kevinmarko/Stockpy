@@ -101,6 +101,10 @@ def build(d, **kw):
                             peer_groups_fn=groups, **kw)
 
 
+# One worker for the file, so its module fixtures are built once.
+pytestmark = pytest.mark.xdist_group("lab_ml_ranker")
+
+
 @pytest.fixture(scope="module")
 def data():
     return make()
@@ -109,6 +113,18 @@ def data():
 @pytest.fixture(scope="module")
 def built(data):
     return build(data)
+
+
+@pytest.fixture(scope="module")
+def shared_panel(data):
+    return m.build_panel(data["closes"], data["raw"], data["universe"], data["fund"], data["edgar"],
+                         data["sectors"], params=P, peer_groups_fn=groups)
+
+
+@pytest.fixture
+def panel(shared_panel):
+    """The panel of the unchanged data, built once. Each test gets its own copy of the table."""
+    return {**shared_panel, "rows": shared_panel["rows"].copy()}
 
 
 # ---------------------------------------------------------------------------
@@ -284,9 +300,8 @@ def test_a_later_split_or_dividend_does_not_change_past_book_to_market():
     assert later["status"] == "ok"
 
 
-def test_quality_feature_is_l3s_composite_ranked_within_the_month(data):
-    rows = m.build_panel(data["closes"], data["raw"], data["universe"], data["fund"], data["edgar"],
-                         data["sectors"], params=P, peer_groups_fn=groups)["rows"]
+def test_quality_feature_is_l3s_composite_ranked_within_the_month(data, panel):
+    rows = panel["rows"]
     s = sorted(data["universe"])[30]
     cal = data["closes"].index
     members = list(data["universe"][s])
@@ -343,9 +358,7 @@ def test_every_fit_uses_only_labels_ended_by_its_retrain_day_the_one_month_purge
         assert pd.Timestamp(f["last_month"]) == sigs[k - 2]
 
 
-def test_a_retrain_day_t1_on_the_cutoff_is_in_and_one_day_later_is_out(data):
-    panel = m.build_panel(data["closes"], data["raw"], data["universe"], data["fund"], data["edgar"],
-                          data["sectors"], params=P, peer_groups_fn=groups)
+def test_a_retrain_day_t1_on_the_cutoff_is_in_and_one_day_later_is_out(data, panel):
     rows = panel["rows"]
     r = sorted(set(rows.index.get_level_values(0)))[24]
     seen = {}
@@ -557,9 +570,7 @@ def test_cv_diagnostics_report_n_trials_one_and_no_pbo(built):
     assert cv["dsr"] is None or 0.0 <= cv["dsr"] <= 1.0
 
 
-def test_cpcv_purging_zero_train_rows_whose_label_overlaps_a_test_block(data):
-    panel = m.build_panel(data["closes"], data["raw"], data["universe"], data["fund"], data["edgar"],
-                          data["sectors"], params=P, peer_groups_fn=groups)
+def test_cpcv_purging_zero_train_rows_whose_label_overlaps_a_test_block(data, panel):
     d = panel["rows"][panel["rows"]["label_rank"].notna()].sort_index(level=[0, 1])
     starts = d.index.get_level_values(0).to_numpy()
     t1 = pd.to_datetime(d["t1"]).to_numpy()
@@ -573,9 +584,7 @@ def test_cpcv_purging_zero_train_rows_whose_label_overlaps_a_test_block(data):
     assert n >= P.cv_splits
 
 
-def test_cv_diagnostics_fail_closed_when_the_splitter_does_not_purge(data, monkeypatch):
-    panel = m.build_panel(data["closes"], data["raw"], data["universe"], data["fund"], data["edgar"],
-                          data["sectors"], params=P, peer_groups_fn=groups)
+def test_cv_diagnostics_fail_closed_when_the_splitter_does_not_purge(data, panel, monkeypatch):
 
     def leaky(self, X, y=None, t1=None):
         n = len(X)
@@ -615,11 +624,10 @@ def test_too_little_training_data_is_a_failed_fit(data):
         build(data, params=replace(P, min_train_months=10**3), schedules_only=True)
 
 
-def test_a_fit_that_raises_or_predicts_no_spread_fails_closed(data, monkeypatch):
+def test_a_fit_that_raises_or_predicts_no_spread_fails_closed(data, panel, monkeypatch):
     import lightgbm
 
-    rows = m.build_panel(data["closes"], data["raw"], data["universe"], data["fund"], data["edgar"],
-                         data["sectors"], params=P, peer_groups_fn=groups)["rows"]
+    rows = panel["rows"]
     rows = rows[rows["label_rank"].notna()]
     X, y = rows[list(m.FEATURES)], rows["label_rank"]
     with pytest.raises(m.L2FitError, match="no spread"):

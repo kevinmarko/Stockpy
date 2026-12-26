@@ -186,6 +186,17 @@ class TestStepTable:
         assert {"lint", "bandit", "webapp-test"} <= quick
         assert nightly == {"nightly"}
 
+    def test_pr_runs_the_lookahead_files_through_offline_and_slow(self):
+        """ml-lookahead is quick-only. In "pr" its files are covered by offline ("not network
+        and not slow") plus slow ("slow and not network"), which together are every test that
+        is not network-marked, so these files must not have one."""
+        steps = {s.id: s for s in _steps()}
+        assert steps["ml-lookahead"].profiles == ("quick",)
+        assert "not network and not slow" in steps["offline"].cmd and "pr" in steps["offline"].profiles
+        assert "slow and not network" in steps["slow"].cmd and "pr" in steps["slow"].profiles
+        for name in local_ci.ML_LOOKAHEAD_TESTS:
+            assert "mark.network" not in (REPO_ROOT / name).read_text(encoding="utf-8"), name
+
     def test_only_overrides_profile_and_skip_removes(self):
         steps = _steps()
         only = local_ci.select_steps(steps, profile="quick", only=["offline"], skip=[])

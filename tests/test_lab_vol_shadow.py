@@ -17,9 +17,12 @@ from scripts import lab_forecast_replay as rp
 from scripts import lab_scheduler as ls
 from settings import settings
 from tests._eod_bar_store_fakes import et, install_fake_usage, install_fake_vendor, make_bars, pin_clock, sessions
+from tests._lab_fit_reuse import reuse_identical_fits
 from validation import lab_forecast as lf
 from validation import lab_vol_shadow as vs
 
+# One worker for the file, so the fits one test made are there for the next.
+pytestmark = pytest.mark.xdist_group("lab_vol_shadow")
 NAMES = ["AAA", "BBB", "CCC"]
 FIRST, LAST = "2004-01-01", "2027-02-26"
 CAL = sessions(FIRST, LAST)
@@ -78,6 +81,7 @@ def test_short_history_gives_no_forecast():
 
 @pytest.fixture
 def world(tmp_path, monkeypatch):
+    reuse_identical_fits(monkeypatch)
     monkeypatch.setattr(settings, "LOCAL_DATA_ROOT", tmp_path / "root")
     vendor = install_fake_vendor(monkeypatch)
     install_fake_usage(monkeypatch)
