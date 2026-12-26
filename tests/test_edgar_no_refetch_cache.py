@@ -586,15 +586,19 @@ class TestBackfillSkipsUnchangedCompanies:
         assert net.calls["facts"] == 2
 
     def test_skip_never_changes_what_a_run_writes(self, net):
-        """A skipped second run writes nothing; the first run's rows are exactly what
-        an uncached run writes (the as-of computation is untouched)."""
+        """The rows a run with the skip state writes are exactly what an uncached run
+        writes (the as-of computation is untouched)."""
         net.payload = _facts()
         store = _store()
         backfill._process_one("AAA", store, "2015-01-01")
         rows_cached_world = [c.args[1] for c in store.upsert_fundamentals_pit.call_args_list]
         ref_store = _store()
-        with patch.object(disk, "write_backfill_state"):
+        # The first run saved its state, so the reference run must not see it, or it
+        # skips and writes nothing to compare against.
+        with patch.object(disk, "read_backfill_state", return_value=None):
             backfill._process_one("AAA", ref_store, "2015-01-01")
         rows_ref = [c.args[1] for c in ref_store.upsert_fundamentals_pit.call_args_list]
+        assert rows_ref and len(rows_cached_world) == len(rows_ref)
+        assert rows_ref[0]["pe_ratio"] == 2.0  # close 10.0 / EPS 5.0, worked by hand
         for a, b in zip(rows_cached_world, rows_ref):
             assert {k: _bits(v) for k, v in a.items()} == {k: _bits(v) for k, v in b.items()}
