@@ -3319,7 +3319,8 @@ WAVE5_RECIPES: Dict[str, lab_recipe.Recipe] = {
                              sides=lab_profitable_issuance.SIDES),
 }
 #: The kind of L18's and L20's EDGAR facts caches: one trim, so either can be copied from the other.
-WAVE5_FACTS_KIND = "edgar_wave5_facts"
+#: ``v2``: the trim keeps more labels (2026-12-26); a file trimmed to the first list is never reused.
+WAVE5_FACTS_KIND = "edgar_wave5_facts_v2"
 
 
 def trim_wave5_facts(facts: Any) -> Dict[str, Any]:

@@ -40,3 +40,15 @@ lookahead or a change to L1 to L17. The shortcut that skips replaced filings was
 - L18 may be stopped by its own coverage rule: many companies do not tag every line it needs.
 - L20 combines two things the lab already tested, on largely the same data. It was built by operator decision.
 - Paper sleeves would need a further decision: $20,000 is unassigned, enough for four arms, and three groups need six.
+
+## L18 label amendment (2026-12-26)
+
+A rehearsed coverage count (no return or score) showed that L18 would have stopped for good at its first nightly pass, partly
+because it did not read some standard revenue and cost labels. The operator asked for the labels to be added. The rule, its
+tightening after review and its known gaps are dated notes in the study file, each committed before the coverage with the
+new labels was counted. Every threshold is unchanged.
+
+- The new labels are a strict fallback: a name the registered labels rank keeps its score (checked on 6,524 made-up cases).
+- A partial cost line must not pass for the whole: three named guards, and the costs must explain 90% of total costs.
+- The filings caches of L18 and L20 are now `v2`, so a file trimmed to the first label list is never reused.
+- L20 and SNEQR read the same labels as before.

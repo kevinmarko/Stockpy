@@ -123,7 +123,6 @@ def test_each_balance_moves_the_score_the_registered_way(tag, sign):
 def test_research_and_development_is_ignored():
     f = _facts(ResearchAndDevelopmentExpense=_quarterly(30.0))
     assert _same(_score(f), _score(_facts()))
-    assert not any("Research" in t for t in cp.US_GAAP_CONCEPTS)
 
 
 def test_concepts_are_unique_and_a_trimmed_payload_scores_the_same():
@@ -595,3 +594,166 @@ def test_an_unreadable_filer_is_named_in_the_log_once(caplog):
     for day in ("2020-03-31", "2020-06-30"):
         assert scorer(["BAD"], day)["status"].tolist() == ["error"]
     assert [r.getMessage().split(" could")[0] for r in caplog.records] == ["L18: BAD"]
+
+
+# --- more gross-profit labels (dated note, 2026-12-26) -----------------------
+
+GOODS, SERVICES = "CostOfGoodsSold", "CostOfServices"
+EX_DDA = "CostOfGoodsAndServiceExcludingDepreciationDepletionAndAmortization"
+CLAIMS = "PolicyholderBenefitsAndClaimsIncurredNet"
+
+
+def _labels(total=240.0, **tags):
+    """No gross-profit tag; revenue and cost only under the given labels. Total costs are 240 a quarter: a
+    cost of 200 plus SG&A of 40."""
+    if total is not None:
+        tags["CostsAndExpenses"] = total
+    f = _facts(drop=("GrossProfit",), **{t: _quarterly(v) for t, v in tags.items()})
+    return f
+
+
+def _expect(gross_quarter):
+    return pytest.approx(TTM_SCORE + (4 * gross_quarter - GP_TTM) / 2000)
+
+
+@pytest.mark.parametrize("tags", [
+    {"Revenues": 300.0, GOODS: 200.0},
+    {"Revenues": 300.0, "CostOfGoodsSoldExcludingDepreciationDepletionAndAmortization": 200.0},
+    {"Revenues": 300.0, EX_DDA: 200.0},
+    {"RevenueFromContractWithCustomerIncludingAssessedTax": 300.0, "CostOfRevenue": 200.0},
+    {"SalesRevenueGoodsNet": 300.0, GOODS: 200.0},
+])
+def test_each_new_label_gives_revenue_minus_cost_and_is_flagged(tags):
+    r = _score(_labels(**tags))
+    assert r["status"] == "ok" and r["more_labels"]
+    assert r["score"] == _expect(100.0)
+
+
+def test_goods_and_services_are_added_on_both_sides():
+    # Each quarter i adds i to every line, so 180 + 120 - 130 - 70 keeps a constant 100.
+    r = _score(_labels(SalesRevenueGoodsNet=180.0, SalesRevenueServicesNet=120.0, **{GOODS: 130.0, SERVICES: 70.0}))
+    assert r["score"] == _expect(100.0)
+
+
+@pytest.mark.parametrize("tags", [
+    {"Revenues": 300.0, SERVICES: 200.0},                                      # a services cost alone
+    {"Revenues": 300.0, GOODS: 200.0, "SalesRevenueServicesNet": 50.0},        # services sold, their cost unknown
+    {"SalesRevenueGoodsNet": 250.0, "SalesRevenueServicesNet": 50.0, GOODS: 200.0},
+    {"Revenues": 300.0, GOODS: 20.0, CLAIMS: 180.0},                           # an insurer's pharmacy line
+    {"Revenues": 300.0, EX_DDA: 20.0, CLAIMS: 180.0},
+])
+def test_a_partial_cost_line_is_never_taken_for_the_whole(tags):
+    r = _score(_labels(total=30.0, **tags))      # the cost check alone would let every one through
+    assert r["status"] == "missing_gross_profit" and math.isnan(r["score"]) and not r["more_labels"]
+
+
+@pytest.mark.parametrize("SERVICES", ["CostOfServices", "CostOfServicesExcludingDepreciationDepletionAndAmortization"])
+def test_a_yearly_services_cost_bars_the_goods_cost_alone_for_later_quarters(SERVICES):
+    f = _labels(Revenues=300.0, **{GOODS: 200.0})
+    f["facts"]["us-gaap"][SERVICES] = {"units": {"USD": [
+        _dur("2019-01-01", "2019-12-31", 40.0, "2020-02-15", "10-K")]}}
+    r = _score(f)       # the twelve months to March 2020 fail; the fiscal year has both
+    assert (r["status"], r["basis"], r["period_end"]) == ("ok", "annual", "2019-12-31")
+    assert r["components"]["gross_profit"] == pytest.approx(4 * 100.0 - 40.0)
+
+
+@pytest.mark.parametrize("start, end, barred", [
+    ("2020-04-01", "2020-04-30", False),      # after the twelve months to March 2020
+    ("2018-04-03", "2019-04-03", False),      # the year before, ending inside the one-week margin
+    ("2019-01-01", "2019-12-31", True),
+])
+def test_only_a_services_figure_inside_the_twelve_months_bars_a_goods_cost(start, end, barred):
+    f = _labels(Revenues=300.0, **{GOODS: 200.0})
+    f["facts"]["us-gaap"][SERVICES] = {"units": {"USD": [_dur(start, end, 40.0, "2020-05-05", "10-Q")]}}
+    r = _score(f)
+    assert ((r["status"], r["basis"]) == ("ok", "ttm")) is not barred
+
+
+def test_new_labels_are_never_combined_with_g_and_a_alone():
+    f = _labels(Revenues=300.0, **{GOODS: 200.0, "GeneralAndAdministrativeExpense": 10.0})
+    del f["facts"]["us-gaap"]["SellingGeneralAndAdministrativeExpense"]
+    assert _score(f)["status"] == "missing_gross_profit"
+    f["facts"]["us-gaap"]["CostOfRevenue"] = {"units": {"USD": _quarterly(200.0)}}
+    r = _score(f)       # a registered cost label still works with it
+    assert r["status"] == "ok" and r["ga_only"] and not r["more_labels"]
+
+
+def test_registered_labels_keep_their_score_even_when_a_new_label_is_fresher():
+    base = _facts()
+    more = _facts(Revenues=_quarterly(300.0), CostsAndExpenses=_quarterly(240.0), **{GOODS: _quarterly(200.0)})
+    assert _same(_score(more), _score(base))
+    # The registered cost line only once a year, a new one every quarter.
+    yearly = _labels(Revenues=300.0, **{GOODS: 200.0})
+    yearly["facts"]["us-gaap"]["CostOfRevenue"] = {"units": {"USD": [
+        p for p in _quarterly(210.0) if p["form"] == "10-K"]}}
+    r = _score(yearly)
+    assert (r["status"], r["basis"], r["more_labels"]) == ("ok", "annual", False)
+    del yearly["facts"]["us-gaap"][GOODS]
+    assert _same(_score(yearly), r)
+
+
+def test_a_new_label_takes_over_only_once_the_registered_figures_are_too_old():
+    f = _labels(Revenues=300.0, **{GOODS: 200.0})
+    f["facts"]["us-gaap"]["CostOfRevenue"] = {"units": {"USD": [
+        p for p in _quarterly(210.0) if p["end"] == "2018-12-31" and p["form"] == "10-K"]}}
+    r = _score(f)
+    assert r["status"] == "ok" and r["more_labels"] and r["period_end"] == "2020-03-31"
+
+
+def test_a_name_nothing_ranks_keeps_the_registered_reason():
+    f = _drop_points(_labels(Revenues=300.0, **{GOODS: 200.0}), "AccountsPayableCurrent", "2019-03-31", "2018-12-31")
+    assert _score(f)["status"] == "missing_gross_profit"
+    late = _labels(Revenues=300.0, **{GOODS: 200.0})
+    assert _score(late, day="2021-12-31")["status"] == "missing_gross_profit"      # not stale_period
+
+
+@pytest.mark.parametrize("total, ok", [(240.0, True), (260.0, True), (280.0, False), (None, False)])
+def test_the_costs_must_explain_ninety_percent_of_the_total(total, ok):
+    # 240 a quarter is explained: over 0.9 x 260 = 234, under 0.9 x 280 = 252 (the quarterly steps are small).
+    r = _score(_labels(total=total, Revenues=300.0, **{GOODS: 200.0}))
+    assert (r["status"] == "ok") is ok and r["more_labels"] is ok
+
+
+def test_operating_income_gives_the_total_when_costs_and_expenses_is_not_tagged():
+    good = _labels(total=None, Revenues=300.0, OperatingIncomeLoss=55.0, **{GOODS: 200.0})
+    assert _score(good)["score"] == _expect(100.0)
+    partial = _labels(total=None, Revenues=300.0, OperatingIncomeLoss=10.0, **{GOODS: 200.0})
+    assert _score(partial)["status"] == "missing_gross_profit"
+    # Where both exist, both must hold.
+    both = _labels(total=240.0, Revenues=300.0, OperatingIncomeLoss=10.0, **{GOODS: 200.0})
+    assert _score(both)["status"] == "missing_gross_profit"
+
+
+@pytest.mark.parametrize("dep", ["DepreciationDepletionAndAmortization", "DepreciationAndAmortization",
+                                 "DepreciationAmortizationAndAccretionNet"])
+def test_research_and_depreciation_count_in_the_check_but_never_in_the_score(dep):
+    assert _score(_labels(total=300.0, Revenues=300.0, **{GOODS: 200.0}))["status"] == "missing_gross_profit"
+    r = _score(_labels(total=300.0, Revenues=300.0, ResearchAndDevelopmentExpense=60.0, **{GOODS: 200.0}))
+    assert r["score"] == _expect(100.0)
+    r = _score(_labels(total=300.0, Revenues=300.0, **{EX_DDA: 200.0, dep: 60.0}))
+    assert r["score"] == _expect(100.0)
+    # Depreciation is added only where the cost label leaves it out.
+    r = _score(_labels(total=300.0, Revenues=300.0, **{GOODS: 200.0, dep: 60.0}))
+    assert r["status"] == "missing_gross_profit"
+
+
+@pytest.mark.parametrize("tags", [
+    {"Revenues": 300.0, GOODS: 80.0, "MarketingExpense": 6.0, "GeneralAndAdministrativeExpense": 20.0},  # food only
+    {"Revenues": 300.0, EX_DDA: 120.0, SERVICES: 80.0},
+    {"RevenueFromContractWithCustomerIncludingAssessedTax": 380.0, GOODS: 150.0, "OperatingIncomeLoss": 60.0},
+    {"Revenues": 300.0, GOODS: 20.0, "PolicyholderBenefitsAndClaimsIncurredHealthCare": 180.0},
+])
+def test_partial_lines_the_named_guards_miss_do_not_add_up(tags):
+    f = _labels(**tags)
+    if "MarketingExpense" in tags:
+        del f["facts"]["us-gaap"]["SellingGeneralAndAdministrativeExpense"]
+    assert _score(f)["status"] == "missing_gross_profit"
+
+
+def test_a_new_label_filed_later_changes_no_earlier_answer():
+    f = _labels(Revenues=300.0, **{GOODS: 200.0})
+    before = _score(f)
+    for tag, val in ((SERVICES, 90.0), (CLAIMS, 90.0), (EX_DDA, 1.0)):
+        f["facts"]["us-gaap"][tag] = {"units": {"USD": [
+            _dur("2019-04-01", "2020-03-31", val, "2030-01-01", "10-K")]}}
+    assert _same(_score(f), before)
