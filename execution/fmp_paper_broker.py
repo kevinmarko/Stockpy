@@ -377,6 +377,17 @@ def _ext_codes():
 
 
 class FMPPaperBroker(BrokerBase):
+    #: Optional ``symbol -> raw /quote answer`` used in place of
+    #: :func:`_fetch_fill_quote` for regular-hours sizing and fills. Set only by
+    #: ``execution/agent_paper.py``, whose two arms must fill a symbol off one
+    #: answer per cycle; every validity and age rule below still applies.
+    fill_quote_fn = None
+    #: True: the participation cap counts only the ordering strategy's own fills
+    #: in the window, not every strategy's. Set only by
+    #: ``execution/agent_paper.py``: its two arms are alternatives to each
+    #: other, so one arm's fill must not shrink the other's.
+    cap_per_strategy = False
+
     def __init__(self, db_url: Optional[str] = None, *, readonly: bool = False, quote_book=None,
                  ledger: str = "main", starting_cash: Optional[float] = None):
         # Extended-hours quote source (execution/extended_quotes.py
@@ -682,7 +693,7 @@ class FMPPaperBroker(BrokerBase):
             try:
 
                 # quote() returns a list of dicts, e.g. [{"symbol": "AAPL", "price": 150.0, "marketCap": 2e9}]
-                resp = await asyncio.to_thread(_fetch_fill_quote, intent.symbol)
+                resp = await asyncio.to_thread(self.fill_quote_fn or _fetch_fill_quote, intent.symbol)
                 quote_fetched = True
                 quote_source = FMP_QUOTE_SOURCE
                 if not resp or not isinstance(resp, list):
@@ -1152,6 +1163,7 @@ class FMPPaperBroker(BrokerBase):
             reduces = await asyncio.to_thread(self._reduces_existing_position, intent)
             used_today, window_label = await asyncio.to_thread(
                 self._filled_in_window, intent.symbol, ext_session, reduces,
+                *((intent.strategy_id,) if self.cap_per_strategy else ()),
             )
             if used_today is None:
                 notes.append(
@@ -1244,9 +1256,32 @@ class FMPPaperBroker(BrokerBase):
                 })
         return fill_qty, market_cap, cost_kwargs, fill_context
 
-    def _filled_in_window(self, symbol: str, ext_session, reduces: bool):
+    def _strategy_fills_between(self, symbol: str, strategy_id: str, start, end, reduces: bool) -> float:
+        """One strategy's filled (``reduces``: closed) shares in ``symbol``, the
+        ``cap_per_strategy`` twin of the store's ``filled_qty_between`` /
+        ``reduced_qty_between``. Raises on a database error."""
+        from sqlalchemy import func
+
+        from data.paper_account_store import _TERMINAL_FILL_STATUSES, PaperClosedTrade, PaperOrder
+        from db_config import session_scope
+
+        sym = str(symbol).upper()
+        with session_scope(self.store.Session) as session:
+            if reduces:
+                q = session.query(func.sum(PaperClosedTrade.qty)).filter(
+                    PaperClosedTrade.symbol == sym, PaperClosedTrade.strategy_id == strategy_id,
+                    PaperClosedTrade.exit_ts >= start, PaperClosedTrade.exit_ts < end)
+            else:
+                q = session.query(func.sum(PaperOrder.filled_qty)).filter(
+                    PaperOrder.symbol == sym, PaperOrder.strategy_id == strategy_id,
+                    func.lower(PaperOrder.status).in_(tuple(_TERMINAL_FILL_STATUSES)),
+                    PaperOrder.timestamp >= start, PaperOrder.timestamp < end)
+            return float(q.scalar() or 0.0)
+
+    def _filled_in_window(self, symbol: str, ext_session, reduces: bool,
+                          strategy_id: Optional[str] = None):
         """``(shares, window_label)`` the participation cap subtracts: fills in
-        ``symbol`` (all strategies) inside the cap window -- the ``ext_session``
+        ``symbol`` (all strategies, or only ``strategy_id``'s when given) inside the cap window -- the ``ext_session``
         window in extended hours, else the ET day -- counting only
         position-reducing fills when ``reduces``. ``shares`` is None when the
         ledger can't be read (the caller fails closed). An unknown extended
@@ -1271,6 +1306,9 @@ class FMPPaperBroker(BrokerBase):
                         for w in win
                     )
                     label = f"this {ext_session}-market session's"
+            if strategy_id is not None:
+                return (self._strategy_fills_between(symbol, strategy_id, start, end, reduces),
+                        f"{label} own reducing" if reduces else f"{label} own")
             if reduces:
                 return float(self.store.reduced_qty_between(symbol, start, end)), f"{label} reducing"
             return float(self.store.filled_qty_between(symbol, start, end)), label
@@ -1463,7 +1501,7 @@ class FMPPaperBroker(BrokerBase):
         uses the same Yahoo trade the order was sized on. Never raises.
         """
         try:
-            resp = await asyncio.to_thread(_fetch_fill_quote, symbol)
+            resp = await asyncio.to_thread(self.fill_quote_fn or _fetch_fill_quote, symbol)
         except Exception as exc:  # noqa: BLE001
             yahoo, why = await self._yahoo_outage_quote(symbol, exc)
             if yahoo is not None:

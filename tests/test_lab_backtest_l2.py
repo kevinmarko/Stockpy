@@ -4,8 +4,8 @@ ranker) and its scheduler wiring.
 No network: bars come from a fake fetcher, EDGAR ratio frames from a fake
 fetcher, the harness is a fake class, and the database is a temporary SQLite
 file the runner opens read-only. The registered constants are used unchanged
-(walk-forward from 2019, 1,600-row and 24-month fit floors, 200 rows per leaf),
-so the synthetic bars run from 2009 to mid-2020.
+(walk-forward from 2017, 1,600-row and 24-month fit floors, 200 rows per leaf),
+so the synthetic bars run from 2009 to mid-2018.
 """
 from __future__ import annotations
 
@@ -27,7 +27,7 @@ from validation.lab_stats import LAB_GATE_BASIS
 
 N_NAMES = 30
 NAMES = [f"S{i:02d}" for i in range(N_NAMES)]
-CAL = pd.bdate_range("2009-01-01", "2020-06-30")
+CAL = pd.bdate_range("2009-01-01", "2018-06-29")
 SECTORS = {s: ["Tech", "Energy", "Health"][i % 3] for i, s in enumerate(NAMES)}
 
 
@@ -58,7 +58,7 @@ class FakeFetch:
 
 def facts_for(sym: str) -> dict:
     """Synthetic trimmed EDGAR companyfacts (book equity, shares, L3's concepts)."""
-    return make_companyfacts(sum(map(ord, sym)), first_year=2006, last_year=2020,
+    return make_companyfacts(sum(map(ord, sym)), first_year=2006, last_year=2018,
                              shares=float(1e8 + 1e6 * sum(map(ord, sym))))
 
 
@@ -83,7 +83,7 @@ def _db(path: Path, *, fundamentals: bool = True) -> Path:
     conn = sqlite3.connect(path)
     conn.execute("CREATE TABLE price_bars (symbol TEXT, date TEXT, close REAL, volume INTEGER, "
                  "source TEXT, fetched_at TEXT, PRIMARY KEY (symbol, date))")
-    conn.executemany("INSERT INTO price_bars VALUES (?, '2020-06-30', 10, 1000, 't', 't')",
+    conn.executemany("INSERT INTO price_bars VALUES (?, '2018-06-29', 10, 1000, 't', 't')",
                      [(s,) for s in NAMES + ["SPY"]])
     if fundamentals:
         conn.execute("CREATE TABLE fundamentals_history (symbol TEXT, as_of TEXT, pe_ratio REAL, pb_ratio REAL, "
@@ -92,7 +92,7 @@ def _db(path: Path, *, fundamentals: bool = True) -> Path:
         rows = []
         for i, s in enumerate(NAMES):
             rng = np.random.default_rng(7 + i)
-            for q in pd.date_range("2008-03-31", "2020-03-31", freq="QE"):
+            for q in pd.date_range("2008-03-31", "2018-03-31", freq="QE"):
                 wrote = (q + pd.Timedelta(days=35)).strftime("%Y-%m-%d")
                 rows.append((s, wrote, float(rng.uniform(0.5, 6.0)), float(rng.uniform(1e9, 5e10)),
                              float(rng.normal(2, 0.3)), float(rng.uniform(0.1, 2.0)), q.strftime("%Y-%m-%d")))
@@ -121,7 +121,7 @@ def env(tmp_path):
 
 
 def argv(env, *extra, db=None):
-    return ["--study", "l2", "--start", "2009-01-01", "--end", "2020-06-30", "--db", str(db or env["db"]),
+    return ["--study", "l2", "--start", "2009-01-01", "--end", "2018-06-29", "--db", str(db or env["db"]),
             "--exclude-file", str(env["exclude"]), "--output-dir", str(env["out"]), *extra]
 
 
@@ -160,7 +160,7 @@ def test_coverage_only_prints_feature_coverage_and_computes_no_label_or_fit(env,
     assert code == 2  # 30 names is short of the 500-name universe
     assert rep["coverage_only"] is True and rep["feature_coverage"] and "primary_read" not in rep
     assert rep["panel"]["rows"] > 0 and not frozen(env).exists()
-    assert {r["year"] for r in rep["feature_coverage"]} >= {2010, 2019}
+    assert {r["year"] for r in rep["feature_coverage"]} >= {2010, 2017}
 
 
 def test_the_frozen_read_carries_d_t_the_ic_gate_and_the_fit_diagnostics(env, capsys):
@@ -170,16 +170,16 @@ def test_the_frozen_read_carries_d_t_the_ic_gate_and_the_fit_diagnostics(env, ca
     assert "IC gate:" in text and "n_trials = 1" in text and "Primary d_t (gbm - blend)" in text
     rep = json.loads(frozen(env).read_text())
     assert rep["study"] == "l2_ml_ranker" and rep["labels"] == {"treatment": "gbm", "control": "blend"}
-    assert "2019-01-01" <= rep["comparison_start"] < "2019-02-01"
+    assert rep["comparison_start"] >= "2017-01-01"
     assert set(rep["gate"]) == {"gbm", "blend", "control"}
     assert all(g["gate_basis"] == LAB_GATE_BASIS for g in rep["gate"].values())
     ic = rep["ic_gate"]
-    assert isinstance(ic["passes"], bool) and ic["t_bar"] == 3.0 and ic["first_month"] >= "2019-01-01"
+    assert isinstance(ic["passes"], bool) and ic["t_bar"] == 3.0 and ic["first_month"] >= "2017-01-01"
     cv = rep["model"]["cv"]
     assert cv["n_trials"] == 1 and cv["pbo"] is None and cv["train_rows_overlapping_test"] == 0
     assert cv["n_splits"] == 15
     fits = rep["model"]["fits"]
-    assert fits[0]["retrain_day"] == "2018-12-31" and all(f["max_t1"] <= f["retrain_day"] for f in fits)
+    assert fits[0]["retrain_day"] == "2016-12-30" and all(f["max_t1"] <= f["retrain_day"] for f in fits)
     assert rep["params"]["lgbm"]["max_depth"] == 3 and rep["params"]["lgbm"]["min_child_samples"] == 200
     assert "e_t_vs_equal_weight" in rep["guard_inputs"]
     # Amendment of 2026-11-30: the floor, the version, the diagnostics and the registry records.
@@ -338,5 +338,32 @@ def test_the_scheduler_reads_l2_with_its_own_facts_cache_and_the_from2009_bars(t
     a = s.argv("l2", date(2026, 12, 4), "--freeze")
     # The FMP bar store's one snapshot per family (PR 2b), the one L3 and L8 share.
     assert a[a.index("--bars-cache") + 1].endswith("from2009_bars_snapshot.pkl")
-    assert a[a.index("--facts-cache") + 1].endswith("l2_facts_2026-12-04.pkl")
+    assert a[a.index("--facts-cache") + 1].endswith("l2_facts_v2_2026-12-04.pkl")
     assert a[a.index("--study") + 1] == "l2"
+
+
+def test_l2s_sector_map_adds_labels_only_for_names_the_shared_map_lacks(tmp_path, monkeypatch):
+    supplement = tmp_path / "supplement.csv"
+    supplement.write_text("symbol,sector\nAAA,Energy\nBBB,Utilities\nCCC, \n")
+    monkeypatch.setattr(bt, "L2_SECTOR_SUPPLEMENT_CSV", supplement)
+    monkeypatch.setattr(bt, "default_sector_map", lambda: {"AAA": "Tech"})
+    assert bt.l2_sector_map() == {"AAA": "Tech", "BBB": "Utilities"}   # the shared label wins
+    monkeypatch.setattr(bt, "L2_SECTOR_SUPPLEMENT_CSV", tmp_path / "missing.csv")
+    assert bt.l2_sector_map() == {"AAA": "Tech"}                       # unreadable: adds nothing
+    monkeypatch.setattr(bt, "L2_SECTOR_SUPPLEMENT_CSV", supplement)
+    monkeypatch.setattr(bt, "default_sector_map", lambda: {})
+    assert bt.l2_sector_map() == {}                                    # no shared map: still refuses
+
+
+def test_the_committed_l2_supplement_ships_adds_only_missing_names_and_uses_known_sectors():
+    """The real file, not a stand-in: ``*.csv`` is git-ignored, so a missing exception would
+    leave L2 without it on every other machine."""
+    import csv
+
+    with open(bt.L2_SECTOR_SUPPLEMENT_CSV, newline="") as fh:
+        rows = list(csv.DictReader(fh))
+    shared = bt.default_sector_map()
+    names = [r["symbol"] for r in rows]
+    assert len(names) == len(set(names)) == 246
+    assert {r["sector"] for r in rows} <= set(shared.values())
+    assert bt.l2_sector_map() == {**{r["symbol"]: r["sector"] for r in rows}, **shared}

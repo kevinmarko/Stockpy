@@ -500,3 +500,123 @@ result that is neither. Run 12 more months, no change, read again.
   5. **Disclosed edit.** The amendment was committed before its code (`3c5f84d1`), then the first sentence of its item 4 was
      reworded in the code's commit (`9f241be4`) to state "Planned n" in the form the registry test reads. The number, 96
      months, did not change. Both commits are in this change's pull request, which main receives as one squashed commit.
+
+- 2026-12-22, third note (operator decisions "Yes, fix both" and "2017 if the fix clears 80%"; a measurement amendment
+  before L2's backtest read. No L2 model, book or result has been produced or seen; the refused reads computed forward
+  returns in memory and nothing else, as the note above discloses. Nothing above is edited).
+  1. **Book equity.** It is the latest-period-end value of us-gaap `StockholdersEquity` or of us-gaap
+     `StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest` less `MinorityInterest` (when that is
+     reported for the same period end; otherwise the including figure as filed, which overstates the parent's share by
+     the minority interest). A tie goes to `StockholdersEquity`. With neither, ifrs-full
+     `EquityAttributableToOwnersOfParent`, as before. Reason: CAT, PG, VZ, T, ADM and others file only the including
+     concept at SEC.
+  2. **Sector labels.** A name with no label in `forecasting/data/ticker_sectors.csv` takes FMP's `/profile` sector
+     from `forecasting/data/ticker_sectors_l2_supplement.csv`, which only L2 reads. The shared file and every other
+     group are unchanged. The labels are today's, not point in time, as the shared file's are. A name FMP gives no
+     sector stays unlabeled.
+  3. **Share counts.** Book-to-market's share count passes the same-filing check L8 registered today
+     ([l8_value.md](l8_value.md), note of 2026-12-22, items 1 and 2); a name that fails it has no book-to-market that
+     month (`share_mismatch` or `no_share_check`), never a filled value.
+  4. **Start.** The walk-forward returns to the registered 2017-01 if the coverage pass, with items 1 to 3, shows both
+     the book-to-market and the quality floor (80%, unchanged) met in every walk-forward year from 2017. Otherwise it
+     stays 2019-01. This is decided from coverage alone, before any result.
+  **Unchanged:** the universe, the features, the models, the labels, the IC gate (t > 3), the 80% floors, costs, gate,
+  dates and every other rule.
+- 2026-12-22, fourth note (the outcome of item 4 of the third note, recorded before its code; nothing above is edited.
+  No L2 model, book or result has been produced or seen).
+  1. **Coverage with items 1 to 3.** A coverage-only pass on the operator's Mac, on the code of commit `992dca1d` with
+     the sector supplement, computed no label, return or fit. Both floors (80%) are met in every walk-forward year from
+     2017:
+
+     | Year | Book-to-market | Quality |
+     |------|----------------|---------|
+     | 2017 | 80.1% | 87.8% |
+     | 2018 | 82.3% | 90.3% |
+     | 2019 | 82.3% | 92.0% |
+     | 2020 | 83.7% | 93.7% |
+     | 2021 | 83.4% | 93.5% |
+     | 2022 | 83.5% | 93.8% |
+     | 2023 | 84.2% | 94.2% |
+     | 2024 | 83.8% | 94.2% |
+     | 2025 | 85.6% | 95.7% |
+     | 2026 | 85.4% | 95.2% |
+
+     Sector labels: 747 of 748 names have one (247 lacked one in the shared file; FMP labelled 246 of them).
+  2. **The walk-forward returns to 2017-01**, by the rule fixed in the third note
+     (`L2Params.walk_forward_start = "2017-01-01"`). This replaces items 1, 3 and 4 of the amendment "Start L2 in 2019":
+     2017 and 2018 are judged again, training years are 2010 to 2016, **Planned n is 120 walk-forward months, and 12
+     months of paper days**, and the Backtest and IC gate power figures of the registration apply again.
+  3. **Disclosed.** 2017's book-to-market share clears the floor by 0.1 points. The read recomputes the floor from its
+     own inputs, so it refuses, and gives no result, if any year from 2017 has fallen below 80% by then.
+  4. **Cooling.** The 7-day cooling week that followed the coverage frozen on 2026-12-12 ended on 2026-12-19 and is not
+     restarted. That frozen file is not re-run or rewritten, and its "fails" floor block describes the inputs before
+     items 1 to 3. The operator is shown the new counts before the change merges, which is what the week was for.
+  **Unchanged:** the universe, the features, the models, the labels, the IC gate (t > 3), the 80% floors, costs, the
+  gate, the dates and every other rule.
+- 2026-12-22, fifth note (a disclosure written before L2's backtest read; nothing above is edited and no code, input,
+  floor, date or rule changes. No L2 model, book or result has been produced or seen; the counts below come from the
+  coverage pass's own saved filings and prices, with no return, label or fit computed).
+  1. **2017 clears the floor only through nine broken values.** The coverage of the fourth note counts 4,808 of 6,000
+     name-months with a book-to-market in 2017 (80.13%). Nine of them rest on a share count that cannot be right:
+
+     | Name | Signal days | Share count filed | Implied market value | FMP's value |
+     |------|-------------|-------------------|----------------------|-------------|
+     | FTI | 4: 2017-01-31 to 2017-04-28 | 1 | $66 to $74 | $11.5bn to $12.8bn |
+     | BKR | 5: 2017-07-31 to 2017-11-30 | 100 | $5,247 to $6,511 | $12.7bn to $15.8bn |
+
+     Without them 2017 is 4,799 of 6,000, **79.98%, below the 80% floor**; every later year still clears it (2018:
+     81.97%). Had these values been treated as missing, item 4 of the third note would have kept the start at 2019-01.
+  2. **Why the share check passes them.** It compares the count with an average in the same filing. Both numbers are
+     equally tiny there, so they agree. These look like filings made around a merger, before the listed company's real
+     shares existed (inferred, not verified in the filings' text). The same pattern, an implied market value under
+     $10 million, occurs in 37 name-months in all: FTI 4, BKR 14 (to 2018-08-31), LIN 8 (2018), AMCR 1 (2019) and
+     VTRS 10 (2020-05-29 to 2021-02-26).
+  3. **US-listed foreign shares.** One US share can stand for several ordinary shares, but the market value multiplies
+     the ordinary count by the US price. Against FMP's values the market value is about 5 times too large for TSM (96
+     name-months), HSBC (52) and UMC (10), about 2 times for SHEL (45) and TS (14), and about 13 times for ONC (16),
+     all from 2018 on, so their book-to-market is too low by the same factor. This list is names found more than 1.8
+     times above FMP's value; it is not proven complete.
+  4. **Size.** Items 2 and 3 are 37 and 233 of about 79,800 name-months with a book-to-market from 2010. The feature is
+     a rank within the month, so a broken value puts its name at the wrong place in the ranking but cannot stretch the
+     scale. The effect on the result is not measured.
+  5. **Operator decision of 2026-12-22.** Shown items 1 and 3 and a recommendation to hold the read, the operator chose
+     to let L2's read run as merged, with the 2017 start. The result is to be read with this note, whatever it shows.
+     The read recomputes the floor from its own inputs, so it may still refuse.
+  **Unchanged:** everything. A later fix of either error would need its own dated note and would not re-run a frozen read.
+- 2026-12-23 (the nightly 02:30 ET pass froze L2's backtest read; nothing above is edited; no rule, arm, metric, guard or
+  gate changes). The scheduler's draft note:
+  L2: "2026-12-23 (backtest read, frozen by scripts/lab_scheduler.py): `python -m scripts.lab_backtest --study l2
+  --freeze`, data 2009-01-01 to 2026-12-11, comparison from 2017-01-04. d_t mean 7.83%/yr, one-sided p 0.0135, n 2499;
+  gate: blend pass, control pass, gbm pass. Guards: Holm fail, lottery fail (exploratory input, not an adoption)."
+  Frozen file `OUTPUT_DIR/lab_studies/l2_ml_ranker_backtest.json`, SHA-256
+  `beea9743f30cc4bbde62cdd2e2c635ea1a327e5f8a9f155fe66a491c265fcd9c`.
+  1. **IC gate: fail.** gbm's mean monthly rank IC is 0.018 with a Newey-West t of 1.51 over 119 months; the bar is above
+     3. blend's mean IC is -0.011 (t -0.69), so gbm ranks above blend on mean IC, but both conditions were required. The
+     months run from 2017-01 to 2026-11: 119 of the 120 planned, because December 2026 could not yet be measured. One
+     more month could not lift t above 3 (an estimate from the mean and sd, ignoring the lag terms: even a December IC
+     of 1 gives a t near 2). **As registered, L2 never trades**: no paper arm or sleeve for the group.
+  2. **Harness gate: pass on every arm.** Both drawdown tests passed too (the rule needs only one). SPY's drawdown on the
+     same days is 33.7%.
+
+     | Arm | Sharpe | DSR | MaxDD (harness) | Drawdown on SPY's days |
+     |---|---|---|---|---|
+     | gbm | 0.968 | 0.999 | 28.1% | 36.8% |
+     | blend | 0.798 | 0.993 | 22.5% | 39.4% |
+     | control | 0.920 | 0.998 | 24.3% | 39.3% |
+
+  3. **Primary metric.** d_t (gbm minus blend) 7.83%/yr, 90% interval 1.51% to 13.63%, one-sided p 0.0135, n 2499. The
+     arms' correlation is 0.82 (0.85 was assumed).
+  4. **Guards, both fail.** Holm, final with all eight wave-1 reads frozen: p 0.0135 ranks second and needs 0.0071.
+     Lottery: the frozen file records it "unavailable", because L9's window for a group is computed after that group's
+     read. Recomputed after the pass with `scripts/lab_guards.py`: gbm's return over the equal-weight book (e_t) is
+     3.82%/yr against L9's 90th percentile of 10.47%. The frozen file is not rewritten.
+  5. **Read it with the fifth note of 2026-12-22.** The read's own coverage floor passed with 2017's book-to-market at
+     80.13%, the figure that note shows rests on nine impossible market values. The walk-forward therefore starts
+     2017-01-04. The errors described there are in this result.
+  6. **Decision: not adopted.** Recorded here and in `docs/VALIDATION_STRATEGY_FIX_LOG.md`. No re-run. The large d_t is
+     not evidence enough on its own: it fails the IC gate and both guards.
+- 2026-12-23, later (one exploratory figure from the same frozen file, left out of the note above; nothing above is
+  edited and nothing is recomputed). **Part of gbm's lead comes from a weak blend.** blend trailed the random control by
+  3.79%/yr (90% interval -7.93% to 0.47%), while gbm led it by 4.04%/yr (one-sided p 0.047) and led equal weight by
+  3.82%/yr (p 0.049). So the 7.83%/yr against blend overstates what the model adds to simply holding the universe.
+  Exploratory, decides nothing; the decision above stands.

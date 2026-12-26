@@ -180,6 +180,12 @@ BOOTSTRAP_KEY_REASONS: dict[str, str] = {
         "ledger's cash across two files with no error. SECRET too (a DSN may embed "
         "credentials)."
     ),
+    "PAPER_AGENT_DATABASE_URL": (
+        "Same split-brain as PAPER_LAB_DATABASE_URL, for the agent paper test's ledger "
+        "(execution/paper_agent_ledger.py). A live change would split its cash and "
+        "positions across two files with no error. SECRET too (a DSN may embed "
+        "credentials)."
+    ),
     "PAPER_SLEEVES_LEDGER_SWITCH_DATE": (
         "Decides which paper ledger a sleeve ENTRY may trade on, per ET session "
         "(execution/paper_sleeves_ledger.py). A live change in the middle of a "

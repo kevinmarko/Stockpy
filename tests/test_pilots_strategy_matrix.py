@@ -605,6 +605,14 @@ def test_pilots_read_helpers_stay_dependency_light(module_name):
         # uses). datetime is stdlib.
         # `pilots` for pilots.paper_sessions (the extended-hours session tags).
         allowed = allowed | {"data", "execution", "scripts", "datetime", "pilots"}
+    if module_name == "paper_book_risk":
+        # GET /pilots/paper-broker/risk: the least-squares fit and the
+        # correlations need numpy/pandas, imported inside the functions (like
+        # pilots.attribution, whose clustering it reuses). The rest is also
+        # lazy: data.paper_account_store (readonly), data.historical_store,
+        # execution.paper_entry_rules (sector normalizer), scripts.
+        # feature_freeze_status (stored sectors), shared.market_hours.
+        allowed = allowed | {"data", "datetime", "execution", "numpy", "pandas", "pilots", "scripts", "shared"}
     if module_name == "paper_corporate_actions_view":
         # GET /pilots/paper-broker/corporate-actions: lazy, function-local imports
         # only -- pilots.paper_broker._read_store (shared read-only store),
@@ -666,8 +674,9 @@ def test_pilots_read_helpers_stay_dependency_light(module_name):
     if module_name == "lab_scoreboard":
         # GET /strategy/lab-scoreboard: re-composes pilots.experiments / pilots.rule_studies
         # (lazy, function-local) and reads the stdlib-only execution.lab_registry; datetime
-        # the timestamps. No store, no engine, no sqlalchemy.
-        allowed = allowed | {"datetime", "execution", "pilots"}
+        # the timestamps. O1 and A1 come from their own status functions (execution.*);
+        # shared.market_hours the ET session date.
+        allowed = allowed | {"datetime", "execution", "pilots", "shared"}
     if module_name == "testing_health":
         # GET /system/testing-health: stdlib re (the last_status / summary / batch-review
         # formats), time (file mtimes) and datetime (timestamps); `pilots` for the lazy,

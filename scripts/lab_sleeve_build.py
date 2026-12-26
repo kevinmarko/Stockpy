@@ -48,7 +48,13 @@ then an offline read. An incomplete manifest builds nothing ("no targets built;
 retried next pass"), and every target and universe record carries the store's
 ``manifest_sha`` and ``epoch_sha``, so a later drift push can be traced to a
 re-adjustment. The snapshots under ``LOCAL_DATA_ROOT/lab_caches/scheduler`` share
-the reads' names. Nothing here fetches anything until a sleeve trades,
+the reads' names. L7's dated events cache is pruned to the newest few, never the one
+L7's coverage record names (a pending ``--freeze`` reads it; it also gets a ``.keep``
+mark, so a run on another ``OUTPUT_DIR`` keeps it too), and not at all with
+``--run --output-dir`` and no ``--cache-dir``, though the mark is still written
+(never on a dry run). Every scheduler pass but a dry run writes marks (at the coverage
+freeze, at pass start and before pruning); this builder alone (``--run``) marks L7 only
+when it reaches L7's rows. Nothing here fetches anything until a sleeve trades,
 except L7's pre-report EPS estimates (FMP ``/earnings`` for every candidate),
 snapshotted on every pass from merge (operator decision 4(d), 2026-11-30). Those
 rows are not downloaded again every night: ``l7_events_store.json`` keeps each name's
@@ -94,20 +100,22 @@ import pandas as pd  # noqa: E402
 from execution import lab_eligibility as le  # noqa: E402
 from execution import lab_files  # noqa: E402
 from scripts import lab_backtest as bt  # noqa: E402
+from scripts import lab_guards  # noqa: E402
 
 logger = logging.getLogger("lab_sleeve_build")
 
 _ET = ZoneInfo("America/New_York")
 
 #: The dated ``l7_events_<pinned>.pkl`` caches pile up one per night (batch review 17 br006).
-#: Fixed housekeeping constants, shared with wave 2's caches (``lab_files.prune_dated_caches``).
+#: Fixed housekeeping constants, shared with every group's dated caches (``lab_files.prune_dated_caches``).
 L7_EVENT_CACHE_KEEP = lab_files.DATED_CACHE_KEEP
 L7_EVENT_CACHE_MAX_AGE_DAYS = lab_files.DATED_CACHE_MAX_AGE_DAYS
 
 
-def prune_l7_event_caches(cache_dir: Path, current_end: str) -> List[str]:
-    """``lab_files.prune_dated_caches`` for ``l7_events_<date>.pkl``. Returns the names removed."""
-    return lab_files.prune_dated_caches(cache_dir, "l7_events", current_end,
+def prune_l7_event_caches(cache_dir: Path, current_end: str, *, protect: Iterable[str] = ()) -> List[str]:
+    """``lab_files.prune_dated_caches`` for ``l7_events_<date>.pkl``. ``protect`` = dates still
+    needed, such as the end L7's coverage record names. Returns the names removed."""
+    return lab_files.prune_dated_caches(cache_dir, "l7_events", current_end, protect=protect,
                                         keep=L7_EVENT_CACHE_KEEP, max_age_days=L7_EVENT_CACHE_MAX_AGE_DAYS)
 
 
@@ -238,8 +246,8 @@ class FetchIncomplete(RuntimeError):
 L3Loader = Callable[[Sequence[str]], Tuple[Dict[str, pd.DataFrame], Dict[str, pd.DataFrame], Dict[str, str]]]
 #: L7's FMP /earnings rows for the names ever in its universe (pre-event estimates applied for paper).
 L7Loader = Callable[[Sequence[str]], Dict[str, Optional[List[Dict[str, Any]]]]]
-#: L8's inputs: (trimmed EDGAR facts, FMP market value rows, sector map).
-L8Loader = Callable[[Sequence[str]], Tuple[Dict[str, Any], Dict[str, Any], Dict[str, str]]]
+#: L8's inputs: (trimmed EDGAR facts, sector map).
+L8Loader = Callable[[Sequence[str]], Tuple[Dict[str, Any], Dict[str, str]]]
 
 
 # ---------------------------------------------------------------------------
@@ -307,13 +315,12 @@ def family_schedules(family: str, data: Dict[str, Any], exclusions: Iterable[str
         from validation import lab_value
 
         if l8_loader is None:
-            raise ValueError("the l8 family needs its EDGAR facts, FMP market values and sectors (l8_loader)")
+            raise ValueError("the l8 family needs its EDGAR facts and sectors (l8_loader)")
         u = bt.l8_universe(data, exclusions, exclusions_sha, extra_sessions=extra_sessions, results_out=results)
         cal = u["calendar"]
-        facts, mcap_rows, sector_of = l8_loader(u["members"])
-        mcaps = {sym: lab_value.market_cap_series(v) for sym, v in mcap_rows.items()}
+        facts, sector_of = l8_loader(u["members"])
         built = lab_value.l8_schedules(data["raw_close"].reindex(cal), data["adj_close"].reindex(cal),
-                                       u["universe"], facts, sector_of, mcaps)
+                                       u["universe"], facts, sector_of)
         schedules = {"cheap": built["schedules"]["cheap"]}
         extras["selection_log"] = built["log"]
     elif family == "l4":
@@ -819,11 +826,13 @@ class SleeveBuilder:
     fundamentals_reader: Optional[Callable[[Sequence[str]], Dict[str, pd.DataFrame]]] = None
     events_fetch: Callable[[str], Any] = bt.fmp_fetch_events
     value_facts_fetch: Callable[[str], Dict[str, Any]] = bt.edgar_fetch_value_facts
-    mcap_fetch: Callable[[str, str, str], Any] = bt.fmp_fetch_market_caps
     #: Where L7's and L8's per-symbol caches go (default ``cache_dir``). A
     #: rehearsal gives its own, so it never writes into the nightly scheduler's
     #: cache (review lr010, for the L7/L8 code paths).
     symbol_cache_dir: Optional[Path] = None
+    #: Off when the cache may serve another output dir's reads, whose needs this run's records
+    #: cannot name (``Scheduler.prune_caches``); marks are still written.
+    prune_caches: bool = True
     #: L2's strict EDGAR fetcher (a failure raises; scripts/lab_backtest.py::edgar_fetch_l2_facts).
     l2_facts_fetch: Callable[[str], pd.DataFrame] = bt.edgar_fetch_l2_facts
     #: L2's constants (None = the registered ``L2Params()``; tests pass smaller ones).
@@ -969,26 +978,39 @@ class SleeveBuilder:
             reasons[why] = reasons.get(why, 0) + 1
         self.l7_fetch_stats = {"requested": len(symbols), "reused": len(reuse), "refetched": len(refetch),
                                "failed": len(fetched) - len(ok), "reasons": dict(sorted(reasons.items()))}
-        if not self.dry_run:
-            prune_l7_event_caches(self.symbol_cache_dir, end)   # br17-006: one dated file per night
+        self._prune_l7_caches(end)
         return {s: rows.get(s) for s in symbols}
+
+    def _prune_l7_caches(self, end: str) -> None:
+        """br17-006: one dated L7 cache per night. L7's ``--freeze`` reads the one its coverage
+        record's ``end`` names, so that file gets a keep mark before anything is pruned
+        (``lab_files.keep_record_caches``) and is protected. An unreadable record, or a mark that
+        cannot be written, deletes nothing. With ``prune_caches`` off the mark is still written and
+        nothing is deleted. A dry run does neither. The builder run on its own marks L7 only here,
+        that is only when it reaches L7's rows; a scheduler pass also marks at the coverage freeze
+        and at pass start."""
+        if self.dry_run:
+            return
+        try:
+            needed = lab_files.keep_record_caches(
+                self.symbol_cache_dir, lab_guards.coverage_path(self.output_dir, bt.STUDY_FILES["l7"]),
+                ["l7_events"])
+        except Exception as exc:  # noqa: BLE001 -- the needed date is unknown: delete nothing
+            logger.warning("l7: caches not pruned (%s)", exc)
+            return
+        if self.prune_caches:
+            prune_l7_event_caches(self.symbol_cache_dir, end, protect=needed)
 
     def _l8_loader(self, end: str) -> L8Loader:
         def load(members: Sequence[str]):
-            start = bt.DEFAULT_STARTS["l8"]
             facts = bt.load_symbol_cache(list(members), self.value_facts_fetch,
-                                         self.symbol_cache_dir / f"l8_facts_{end}.pkl", kind="edgar_l8_value_facts",
+                                         self.symbol_cache_dir / f"l8_facts_v2_{end}.pkl", kind=bt.L8_FACTS_KIND,
                                          as_of=end, keep=bool)
-            mcaps = bt.load_symbol_cache(list(members), lambda sym: self.mcap_fetch(sym, start, end),
-                                         self.symbol_cache_dir / f"l8_mcaps_{end}.pkl", kind="fmp_market_caps",
-                                         as_of=end, keep=lambda r: r is not None)
-            bad = {k: bt.fetch_failures(v, list(members)) for k, v in (("EDGAR facts", facts),
-                                                                       ("FMP market values", mcaps))}
-            if any(v["failed"] for v in bad.values()):
-                raise FetchIncomplete("; ".join(f"{k} failed for {v['failed']} of {v['requested']} members"
-                                                for k, v in bad.items() if v["failed"]))
+            bad = bt.fetch_failures(facts, list(members))
+            if bad["failed"]:
+                raise FetchIncomplete(f"EDGAR facts failed for {bad['failed']} of {bad['requested']} members")
             sector_of = self.sector_of if self.sector_of is not None else bt.default_sector_map()
-            return facts, mcaps, sector_of
+            return facts, sector_of
         return load
 
     def _l2_loader(self, end: str) -> L3Loader:
@@ -997,7 +1019,7 @@ class SleeveBuilder:
         fundamentals rows L3's quality inputs read (read-only) and the sector map."""
         def load(members: Sequence[str]):
             frames = bt.load_symbol_cache(list(members), self.l2_facts_fetch,
-                                          self.symbol_cache_dir / f"l2_facts_{end}.pkl", kind=bt.L2_FACTS_KIND,
+                                          self.symbol_cache_dir / f"l2_facts_v2_{end}.pkl", kind=bt.L2_FACTS_KIND,
                                           as_of=end, keep=lambda v: v is not None)
             if self.fundamentals_reader is not None:
                 fundamentals = self.fundamentals_reader(members)
@@ -1007,7 +1029,7 @@ class SleeveBuilder:
                     fundamentals = bt.read_l2_fundamentals(conn, members)
                 finally:
                     conn.close()
-            sector_of = self.sector_of if self.sector_of is not None else bt.default_sector_map()
+            sector_of = self.sector_of if self.sector_of is not None else bt.l2_sector_map()
             return frames, fundamentals, sector_of
         return load
 
@@ -1068,7 +1090,7 @@ class SleeveBuilder:
                                    l2_params=self.l2_params)
         except FetchIncomplete as exc:
             self.emit("error", family, f"fetch incomplete: {exc}; no targets built (a failed fetch is never "
-                                       "read as no events or no market value); retried next pass")
+                                       "read as no events or no facts); retried next pass")
             return None
         fam["data_end"] = e
         fam["manifest_sha"] = data.get("manifest_sha")
@@ -1739,8 +1761,6 @@ def _num(x: Any) -> Optional[float]:
 
 
 def _default_guards(output_dir: Path) -> Mapping[str, Any]:
-    from scripts import lab_guards
-
     return lab_guards.guard_report(output_dir)
 
 
@@ -1753,7 +1773,7 @@ def scheduler_stage(sched: Any, *, force: bool = False) -> List[le.Event]:
     (``force`` only from this CLI's ``--run --force``; the scheduler never forces)."""
     builder = SleeveBuilder(output_dir=sched.output_dir, cache_dir=sched.cache_dir, now_utc=sched.now_utc,
                             candidates_file=sched.candidates_file, exclusions_file=sched.exclusions_file,
-                            db=sched.db, dry_run=sched.dry_run, force=force)
+                            db=sched.db, dry_run=sched.dry_run, force=force, prune_caches=sched.prune_caches)
     return builder.run()
 
 
@@ -1770,7 +1790,6 @@ def rehearse(signal_day: date, out_dir: Path, *, output_dir: Path, cache_dir: Pa
              sector_of: Optional[Dict[str, str]] = None, force: bool = False, with_l7_l8: bool = False,
              events_fetch: Optional[Callable[[str], Any]] = None,
              value_facts_fetch: Optional[Callable[[str], Any]] = None,
-             mcap_fetch: Optional[Callable[[str, str, str], Any]] = None,
              l2_facts_fetch: Optional[Callable[[str], pd.DataFrame]] = None, l2_params: Any = None) -> Dict[str, Any]:
     """Every C1 arm's target for ``signal_day`` (its bars end that day), into
     ``out_dir``; eligibility is ignored. Refuses an ``out_dir`` inside
@@ -1778,7 +1797,7 @@ def rehearse(signal_day: date, out_dir: Path, *, output_dir: Path, cache_dir: Pa
     (lr030: a rehearsal's bars, under the scheduler's own file names, would
     feed the live targets) and a ``signal_day`` that is not a finished ET
     session (its bars may still be forming). ``with_l7_l8`` adds L7's and L8's
-    arms (FMP /earnings, EDGAR facts and FMP market values for every member);
+    arms (FMP /earnings and EDGAR facts for every member);
     their per-symbol caches go to ``out_dir/cache``, never ``cache_dir``, so a
     rehearsal never feeds a live target (review lr010)."""
     from scripts import lab_scheduler
@@ -1801,8 +1820,7 @@ def rehearse(signal_day: date, out_dir: Path, *, output_dir: Path, cache_dir: Pa
                       force=force, symbol_cache_dir=out_dir / "cache",
                       l2_facts_fetch=l2_facts_fetch or bt.edgar_fetch_l2_facts, l2_params=l2_params,
                       l2_require_pin=False, l2_record_fits=False)
-    for name, fn in (("events_fetch", events_fetch), ("value_facts_fetch", value_facts_fetch),
-                     ("mcap_fetch", mcap_fetch)):
+    for name, fn in (("events_fetch", events_fetch), ("value_facts_fetch", value_facts_fetch)):
         if fn is not None:
             setattr(b, name, fn)
     ok = b.is_trading_day(signal_day)
@@ -1916,7 +1934,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--out", type=Path, default=None, help="--rehearse: the scratch folder")
     p.add_argument("--skip-l3", action="store_true", help="--rehearse: leave out L3 and L2 (EDGAR fetches)")
     p.add_argument("--with-l7-l8", action="store_true",
-                   help="--rehearse: add L7 and L8 (FMP /earnings, EDGAR facts, FMP market values)")
+                   help="--rehearse: add L7 and L8 (FMP /earnings, EDGAR facts)")
     p.add_argument("--output-dir", type=Path, default=None)
     p.add_argument("--cache-dir", type=Path, default=None)
     p.add_argument("--db", type=Path, default=None)
@@ -1952,7 +1970,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         from scripts import lab_scheduler
 
         sched = lab_scheduler.Scheduler(output_dir=Path(output_dir), cache_dir=Path(cache_dir),
-                                        db=args.db, dry_run=args.dry_run)
+                                        db=args.db, dry_run=args.dry_run,
+                                        prune_caches=lab_scheduler.may_prune_caches(args.output_dir, args.cache_dir))
         events = scheduler_stage(sched, force=args.force)
         for e in events:
             print(f"{e.subject}: {e.kind}: {e.detail}" + (f" ({e.path})" if e.path else ""))

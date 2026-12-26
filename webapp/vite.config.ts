@@ -1,4 +1,5 @@
 /// <reference types="vitest/config" />
+import { availableParallelism } from "node:os";
 import { defineConfig } from "vitest/config";
 import { loadEnv } from "vite";
 import react from "@vitejs/plugin-react";
@@ -126,6 +127,9 @@ export default defineConfig(({ mode }) => {
     // jsdom gives the mock layer a localStorage (follows persistence) to run against.
     test: {
       environment: "jsdom",
+      // Vitest's default is cores - 1. On a small machine that idle core costs real time (4 cores,
+      // 2026-12-23: 155s -> 127s), so use them all there; bigger machines keep the default.
+      maxWorkers: availableParallelism() <= 4 ? availableParallelism() : undefined,
       include: ["src/**/*.test.{ts,tsx}", "vite.pwa-runtime-caching.test.ts"],
       setupFiles: ["./src/test-setup.ts"],
       // Vitest's own default (5000ms) was the same ceiling as the explicit

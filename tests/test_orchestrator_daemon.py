@@ -1754,6 +1754,10 @@ class TestMainBodyStepSelection(unittest.TestCase):
                 "RuleArmSleeveStep",
                 # The paper lab's sleeves, on the separate lab ledger (C1 PR 3).
                 "LabSleeveStep",
+                # SPY option-chain snapshot and no-cash shadow book (study O1).
+                "OptionsShadowStep",
+                # The agent paper test (study A1), on the separate agent ledger.
+                "AgentPaperStep",
                 # Watchlist add/trim from the discovery scan; applies next cycle.
                 "DiscoveryWatchlistStep",
                 "StateSnapshotStep",

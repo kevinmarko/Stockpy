@@ -119,8 +119,8 @@ There are no broker API keys to configure: Alpaca was removed 2026-09-30 and the
 | `PAPER_TRADING` | `true` | Paper vs live posture (live = the automated pipeline places no orders) |
 | `MAX_CORRELATION` | `0.85` | Blocks a new position if it's too correlated with an existing one |
 | `DAILY_LOSS_LIMIT_PCT` | `0.02` | Halts new buys if you're down 2% on the day |
-| `PAPER_SLEEVES_MAX_ORDER_RATE_PER_MIN` | `60` | The same limit for the forward-test, module and rule-arm paper sleeves only |
 | `MAX_ORDER_RATE_PER_MIN` | `10` | Rate limiter on order submissions |
+| `PAPER_SLEEVES_MAX_ORDER_RATE_PER_MIN` | `60` | Order-rate limit (orders per minute) for the forward-test, module and rule-arm paper sleeves only |
 | `VOL_TARGET` | `0.10` | Target annualized volatility for position sizing (10%) |
 | `KELLY_FRACTION` | `0.5` | Half-Kelly (conservative) — reduces the raw Kelly bet by 50% |
 | `KELLY_CAP` | `0.20` | Maximum allocation from Kelly formula alone (20%) |
@@ -446,8 +446,8 @@ forecast ledger. Nothing is refit when you open it, so it shows exactly what the
   the models did not converge. "Forecast pts" is the forecast's contribution to the composite score
   (`forecast_alignment`); the tier column shows the action tier with, and in brackets without, those points.
 - **Naive gate line**: whether the gate is on (the gated blend is published) or in shadow (the plain blend is
-  published and the gate's decisions are only recorded), and the live minimum improvement, minimum scored pairs and
-  window. The numbers come from the backend's settings, never from the page.
+  published and the gate's decisions are only recorded), and the live minimum improvement, minimum scored pairs,
+  window and the significance test (a model must also pass a test that its edge over naive is not luck). The numbers come from the backend's settings, never from the page.
 - **Symbol panel** (click a row, type a symbol, or arrive with `?symbol=`): the four horizons with their badges; a
   price chart with the forecast cone; **What the forecast changed this cycle** (score points, the tier without them,
   the advisory rules it fired such as Case A or Case C, and whether the sell-zone top came from the 30-day forecast);
@@ -936,13 +936,15 @@ newest 200 closed trades. Escape or the Close button closes it.
 
 **The Scoreboard view (Strategies, Experiments, Scoreboard).** The Leaderboard / Scoreboard buttons at the top of the tab switch
 between the per-sleeve table and the paper lab scoreboard (`/strategies/experiments?view=scoreboard`). The scoreboard lists
-everything the platform is paper-testing in five sections: the main pipeline (closed trades against the track-record target),
+everything the platform is paper-testing in six sections: the main pipeline (closed trades against the track-record target),
 the forward-test sleeves (grouped by strategy), the module sleeves (with each module's latest skip reason and the M1 plan), the
-rule studies S2 to S6 (including the queued ones) and the paper lab studies L1 to L9 with their shared controls. Each row says
+rule studies S2 to S6 (including the queued ones), the paper lab studies L1 to L9 with their shared controls, and the options and
+agent studies (O1, selling SPY options with no cash; A1, an AI agent's stock picks against the same candidates picked by score), whose
+rows also list days recorded, days missed and answers not used. Each row says
 what it tests, its control, its status, its closed and open counts, and the date it becomes readable: a rule study's projected read
 point (and its hard stop), a lab study's next planned fidelity or edge read, M1's read day. Each section also shows the setting that
-switches that kind on (read only; change it in Feature flags). The scoreboard re-uses the Leaderboard's and Rule Tests' numbers
-and obeys the same no-peek rule: rule-study and lab rows show counts and status only (realized P&L is "—" with the reason), a
+switches that kind on (read only here; the paper lab, options and agent switches are on Settings, Paper Broker). The scoreboard re-uses the Leaderboard's and Rule Tests' numbers
+and obeys the same no-peek rule: rule-study, lab, options and agent rows show counts and status only (realized P&L is "—" with the reason), a
 verdict appears only from a frozen read, and module-sleeve P&L stays hidden until M1's read is frozen. A section whose source
 cannot be read says so and shows no rows; unknown counts are "—", never 0.
 

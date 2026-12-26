@@ -165,6 +165,9 @@ _REVIEWED_RISK_CONTEXT_BUILDERS = {
     "execution/lab_sleeves.py":
         "paper-lab sleeve (lab ledger only): every order, buy or sell, needs a finite positive live "
         "quote before it is built (`skipped: no live quote`), so current_prices is never missing or NaN",
+    "execution/agent_paper.py":
+        "agent paper test (agent ledger only): a BUY with no finite live quote is skipped in both arms "
+        "before its intent is built; an exit with no quote passes NaN",
     "execution/flatten_proposal.py":
         "flatten proposals emit SELLs only (risk-reducing: the size check skips)",
     "execution/regime_explainer.py":

@@ -1560,10 +1560,33 @@ The operator chose "Auto-run and push" for the paper lab's one-time backtest rea
    their books): coverage frozen once, then the one `lab_backtest --freeze` read in the same
    pass (`LAB_COVERAGE_COOLING_DAYS`, default 0). Every run uses
    `lab_studies/lab_candidates.txt` (snapshot once) and the last NYSE session before the pass
-   as its end. Caches: `LOCAL_DATA_ROOT/lab_caches/scheduler/` (keyed by that end; waves 2 and
-   3's are pruned to the newest few after each pass, never the one a group's coverage record names or
-   a refused coverage pass pinned; a pass
-   with `--output-dir` and no `--cache-dir` prunes none of them).
+   as its end. Caches: `LOCAL_DATA_ROOT/lab_caches/scheduler/` (keyed by that end; every group's are
+   pruned to the newest few after each pass, never the one a group's coverage record names or a
+   refused coverage pass pinned. An unreadable coverage record deletes nothing of that group (look
+   for `caches not pruned` in the scheduler's log). The sleeve stage prunes L7's events cache by the
+   same rule. A pass, or `lab_sleeve_build --run`, with `--output-dir` and no `--cache-dir` prunes
+   none of them).
+   **Keep markers.** `<stem>_<end>.pkl.keep` is an empty file beside a cache that a coverage record
+   names, and no run deletes a marked date, whatever its `OUTPUT_DIR`. This matters because a checkout
+   can override `OUTPUT_DIR` (`.env.example` ships a relative `./output`) while the cache folder is
+   shared, so a run there sees no coverage records. Markers are written at three points: by the
+   coverage pass, before it writes the coverage record (if a marker cannot be written the coverage is
+   not frozen: an `error` event, retried next pass); at the start of every scheduler pass but a dry
+   run, for the records that already exist (a failure there logs `keep marks not written`); and
+   before anything is pruned. `lab_sleeve_build --run`
+   on its own marks L7 only, and only when it reaches L7's rows. A marker that cannot be written
+   before pruning deletes nothing of that group (`caches not pruned` in the log). **Do not delete
+   `.keep` files.**
+   **Rollout order.** The first lab run after deploying this should be a real (not dry) scheduler pass
+   from the live checkout; the nightly timer's pass is one. `lab_sleeve_build --run` is not enough
+   (L7 only). Wave 1's caches were never pruned before, so they have no markers yet and a run on
+   another `OUTPUT_DIR` made first could delete one that a waiting read needs. A checkout on older
+   code ignores markers: update it, or do not use it for lab runs.
+   **Limits.** The end a refused coverage pass pinned (not frozen) is not marked (losing that file
+   costs only a refetch). Two runs on different output dirs share no lock, so one pruning while another
+   is still in its coverage pass can delete a cache before it is marked. Markers are permanent, also
+   those written by scratch `--output-dir` runs, and a marked cache is never deleted, so disk use grows
+   slowly.
 3. **After a read freezes:** L9's window for that group (`lab_studies/l9_windows/<study>.json`),
    both guards appended to `lab_studies/lab_guards_log.jsonl`, a push, and a draft dated note
    `lab_studies/<study>_note.md`. An agent copies the note into the study file in a docs PR.
@@ -1615,7 +1638,8 @@ results). Before the first record exists the strip shows "no last-pass record ye
 `at` stamp of `lab_guards_log.jsonl`. A pass older than 96 h (the timer skips Sunday and Monday)
 turns the tile amber.
 
-**Addendum: the paper-lab sleeve stage (C1 PR 1, 2026-11-27).** After the reads, each pass runs
+**Addendum: the paper-lab sleeve stage (C1 PR 1, 2026-11-27).** Before the reads (since
+2026-12-24; and once more after them when a read froze in that pass), each pass runs
 `scripts/lab_sleeve_build.py` (it places **no order**; the trading step is a later PR). It decides
 each group once, on the gate only, into `OUTPUT_DIR/lab_sleeves/eligibility/`; on signal nights it
 writes each trading sleeve's target book once to `lab_sleeves/targets/` and each signal day's
@@ -1666,10 +1690,11 @@ and that cycle and the next ones send only what is left (sells first). The live 
 hourly (`ORCHESTRATOR_INTERVAL_SECONDS=3600`), so the first rebalance (2026-12-01 under the 2026-11-30 move) (about 950 orders if
 every stock arm trades) spreads over the first regular-hours cycles at the lab's own limit of
 `PAPER_LAB_MAX_ORDER_RATE_PER_MIN` (60) orders a minute; the main account's limit (10) is unchanged.
-The forward-test, module and rule-arm sleeves have their own limit too,
-`PAPER_SLEEVES_MAX_ORDER_RATE_PER_MIN` (60, since 2026-12-22). Set it to 10 to restore the old pacing.
 It never trades pre/post, a paused sleeve, or a sleeve whose stops were not evaluated for the last
 session.
+
+**Order rate of the other paper sleeves.** The forward-test, module and rule-arm sleeves have their own limit,
+`PAPER_SLEEVES_MAX_ORDER_RATE_PER_MIN` (60, since 2026-12-22). Set it to 10 to restore the old pacing.
 
 **Before the start (2026-12-01 since the 2026-11-30 operator move; first targets come from the pass that decides each group):** the scheduler timer installed; after the pass that decides the groups
 `python scripts/lab_sleeve_build.py --status` shows the decided groups and their targets, and
@@ -2318,6 +2343,97 @@ Run these three only on a checkout that has the 2026-11-30 sweep fixes
 - **`scripts/backfill_edgar_fundamentals.py`.** Unchanged by this sweep, but run it before the cleanup
   above, never after a pre-fix cleanup without the check.
 
+### 3.39 Options recorder and shadow book (study O1, 2026-12-22)
+
+`OptionsShadowStep` saves one SPY option-chain snapshot per session and keeps a no-cash shadow book
+(`docs/experiments/o1_options_shadow.md`). It places no order.
+
+- **Progress:** `python scripts/options_shadow_status.py` (`--json`). It never shows P&L.
+  The app shows the same counts: Strategies, Experiments, Scoreboard, row O1.
+- **Off:** `OPTIONS_SHADOW_ENABLED=false`. Open shadow trades stay open until it is on again.
+- **Data:** `LOCAL_DATA_ROOT/options_snapshots.db`. A missed session cannot be re-recorded.
+
+| Symptom | Meaning |
+|---|---|
+| `recorder snapshot` missed | The reason is the last rejection of the day: `no_cycle_in_window` (no cycle between 10:00 ET and the close), a rate limit, a stale or implausible SPY quote, an unusable chain. Rejections are retried every cycle until the close. |
+| `entry` or `exit` missed | `no_snapshot`; `not_decided_in_time` (restart or crash after the snapshot, more than 20 minutes before the next cycle); `no_short_rate` (FMP `/treasury-rates` unread for 7 days); `awaiting_settlement`. Never decided late. |
+| `pending_reason=settlement_pending` | The expiry close was not available yet; every later cycle retries it and warns. |
+| "Needs an operator decision" | Expired more than four days ago and still no close, most likely an unscheduled market closure. Retrying will not fix it: decide the settlement. |
+| Trade `exited`, `pending_reason=dividends_unavailable`, `expected_dividend_not_listed` or `dividend_amount_missing` | The exit is saved and final, and the arm is free. Only its P&L waits, until FMP answers and lists the dividend with an amount. Checked every cycle. |
+| `status=partial` snapshots | Some expiries that no arm needs did not come back. |
+
+### 3.40 The agent paper test (study A1, from 2027-01-04)
+
+Paper only. Each session the daemon writes a candidate list, a timer asks Claude (web search only) for
+picks, and the next daemon cycle fills two paper arms on their own ledger. Study and limits:
+`docs/experiments/a1_agent_picks.md`. Nothing trades before 2027-01-04.
+
+**It needs** the daemon cycling during regular hours: one cycle to write the list, one after the answer
+(before 15:45 ET, or 12:45 on a half day), and one from 15:45 ET on for the day's mark. With
+`ORCHESTRATOR_INTERVAL_SECONDS=0` that means triggering those cycles by hand.
+
+**Install, check, remove the timer** (weekdays every 15 minutes, 09:45 to 14:00; the Mac must be on US
+Eastern time):
+
+```bash
+./scripts/install_agent_paper_timer.command              # install (re-run after the plist changes)
+./scripts/install_agent_paper_timer.command --check      # status, changes nothing
+./scripts/install_agent_paper_timer.command --uninstall
+```
+
+Install and `--check` read `claude --help` and list any flag the launcher passes that this `claude`
+does not know. Install refuses then (update Claude Code); if the help can't be read they say "could not
+check" and an unknown option would show as `cli_nonzero` in `attempt_<n>.json`.
+
+Unloading or re-installing the timer, or logging out, while an answer is being fetched also stops
+`claude`; that counts as one of the session's 18 launches, not as one of its 2 answers.
+
+**First-install checks.** These were not tested on the Mac:
+
+1. `--check` reports that `claude` supports every flag (it cannot show that each flag behaves as
+   expected).
+2. The CLI finds its keychain login when started by launchd with the launcher's short list of
+   environment variables.
+3. `launchctl load` accepts the job: `launchctl list | grep com.investyo.agent-paper`.
+4. On the first session, `decision.json` appears within 15 minutes of `packet.json`.
+
+**Check it:**
+
+```bash
+python -m execution.agent_paper status          # sessions, decisions, rejections, fills, costs, missed days
+python -m execution.agent_paper_launch --check  # would the launcher run now, and if not, why
+tail -50 output/agent_paper.out output/agent_paper.err   # timer log, in the main checkout
+```
+
+The app shows the same operating counts: Strategies, Experiments, Scoreboard, row A1.
+
+`status` never shows an arm's value or P&L, and the API refuses `?ledger=agent`: both are withheld until
+the study's read. Don't open the database or `marks.jsonl` to look.
+
+| Symptom | Cause and fix |
+|---|---|
+| Push "Agent paper test: no decision today" | Two answers were rejected, all 18 launches were used, a valid answer could not be saved, or the last tick (14:00 ET, 11:00 on a half day) passed with no decision: the message says which, and for the last tick the reason (`packet_missing`, `packet_invalid`, an attempt's code, or `outside_window` when the Mac woke late). Sent once per session; not sent while the kill switch is on. Read the `OUTPUT_DIR/agent_paper/<date>/attempt_<n>.json` files (`code`, `raw_output`) if there is one. Neither arm enters that day; exits still run. A Mac that stays asleep or off past midnight sends nothing: see `status` missed days |
+| Push "Agent paper test: decision not used", or `Sessions with a decision that was never used` in `status` | The agent answered, but no daemon cycle turned it into orders before 15:45 ET (12:45 on a half day). Neither arm entered. Check that the daemon was cycling that afternoon. The session does not count as valid |
+| `cli_nonzero` or `cli_error`, with login or authentication text in `raw_output`, day after day | The Claude login expired. Run `claude` in Terminal on the Mac and log in again. The next session picks it up |
+| `packet_missing` in the timer log | No daemon cycle ran in regular hours yet, or it had synthetic data |
+| `entries blocked: the arms' cash does not add up` or `... could not be read` | The ledger's cash row disagrees with its trades, or the arm cash recorded at seeding is missing. Not caused by changing `PAPER_AGENT_ARM_CASH`: that only applies to a new ledger. No entries and no NAV in either arm until fixed; look for a store error in the daemon log |
+| `entries held for both arms this cycle: no usable price for X` | One arm holds X and it has no live quote, or its splits were not checked today. Neither arm enters; retried every cycle. If it lasts, check X's quote and the corporate-actions line in the daemon log |
+| `packet not written: no row has both a price and a score` | The cycle had no usable data. The next cycle tries again |
+| `No NAV on <date>: ...` in `status` | That session does not count towards the 252. Later cycles that day retry it; after midnight nothing can fix it, and a mark with a NAV is never rewritten |
+| `stop not checked: ... splits not checked today` | The FMP split check failed for that name; retried each cycle. Nothing sells it until then |
+| `price not confirmed by a second quote` | X is quoted below half its entry. Nothing sells it, and neither arm enters or has a NAV, until a later cycle sees another such quote or a normal one. Waiting state: `OUTPUT_DIR/agent_paper/unconfirmed_prices.json` |
+| `sell X: deferred: splits not checked today`, or `expired: ...` | Same cause: a sale at a possibly post-split price is held back in both arms. It goes out once the check succeeds. An agent's sell expires at the end of its session. Check the corporate-actions line in the daemon log |
+
+**Stop it:**
+
+- *No new entries, exits still run (the usual way):* uninstall the timer.
+- *Everything:* `AGENT_PAPER_ENABLED=False`. This opens no ledger, so **exits and marks stop too** and
+  positions are held as they are.
+- The global kill switch blocks every order in both arms, exits included.
+
+Files are in `OUTPUT_DIR/agent_paper/<date>/`: `packet.json`, `decision.json`, `plan.json`,
+`fills.json`, `attempt_*`. Never edit or delete them during a session: they are what makes a restart safe.
+
 ## 4. Contacts
 
 | Role | Contact | Notes |
@@ -2523,6 +2639,19 @@ The log's short test summary lists every skipped test with its reason (`SKIPPED 
 reason`, from `-rfEs`), next to the `FAILED` and `ERROR` lines. A test that skips because an
 upstream source was short (for example "Yahoo returned 2 of 9 tickers") shows up there.
 
+**`pip-audit` findings with no fix (2026-12-24).** A flaw with no released fix would keep this run
+red and hide the next one, so `scripts/pip_audit_gate.py` lets a finding through while all of these
+hold: it is in that file's `EXCEPTIONS` for the package (by ID or alias), `pip-audit` reports no fixed
+version, and its `review_by` date has not passed. Allowed findings are printed on every run; anything
+else fails, including unreadable output or a report that audited nothing.
+
+- **Red with "fix released":** upgrade the package and delete the entry.
+- **Red with "exception expired":** check that there is still no fix and the reason still holds, then
+  renew the date or remove the entry.
+- **Adding or renewing an entry needs the operator's approval.** Give the ID, the package, why the
+  flaw is not reachable here, and a `review_by` about 30 days out.
+- **Check it alone:** `make local-ci ARGS="--only pip-audit"`. The quick profile does not run it.
+
 **Memory guard (2026-11-25).** The Mac mini has 16 GB, and on 2026-11-25 the Claude app crashed
 out of RAM while test suites, webapp builds, the daemon and several agent sessions ran at once
 (`docs/known_issues/mac_mini_ram_exhaustion_2026_11.md`). So the nightly run:
@@ -2580,7 +2709,8 @@ To change a threshold, add it to the installed plist's `EnvironmentVariables` (e
 Check the Mac's memory by hand (cheap, read-only): `memory_pressure | tail -1` (free percentage),
 `sysctl kern.memorystatus_vm_pressure_level` (1 normal, 2 warn, 4 critical) and
 `sysctl vm.swapusage`. The daemon logs its own RSS after every cycle (`Daemon memory (after run …)`)
-and alerts above `DAEMON_MEMORY_WARN_RSS_GB`.
+and alerts above `DAEMON_MEMORY_WARN_RSS_GB`. The `Memory by app (after run …)` line under it names the
+apps holding the most memory: read it first when every phase of a cycle was slow at once.
 
 `install_schedule.command` does **not** install it. Install it by hand, from the repo root:
 
@@ -2829,6 +2959,7 @@ Once the marker is recorded, moving or clearing the date does not reopen main en
 
 ```bash
 cp ~/.stockpy_local/paper_sleeves.db ~/.stockpy_local/paper_sleeves_backup_$(date +%Y%m%d_%H%M%S).db
+cp ~/.stockpy_local/paper_agent.db ~/.stockpy_local/paper_agent_backup_$(date +%Y%m%d_%H%M%S).db   # agent test ledger (§3.40)
 python scripts/paper_sleeves_ledger.py --status
 python scripts/paper_sleeves_ledger.py --set-starting-cash 1000000 --reason "why"   # only before it has traded
 ```

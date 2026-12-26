@@ -716,6 +716,7 @@ class OrchestratorDaemon:
         self._ensure_live_trade_proposals_table()
         self._ensure_paper_lab_ledger()
         self._ensure_paper_sleeves_ledger()
+        self._ensure_paper_agent_ledger()
         self._start_finbert_preload()
         # Synthetic-data gate (pipeline/synthetic_gate.py): every cycle on this
         # engine computes but writes nothing (no queue, snapshot, dashboards,
@@ -1290,6 +1291,19 @@ class OrchestratorDaemon:
             logger.warning("OrchestratorDaemon: could not ensure the paper-lab ledger: %s", exc)
 
     @staticmethod
+    def _ensure_paper_agent_ledger() -> None:
+        """Create and seed the agent-test ledger if it does not exist yet
+        (execution/paper_agent_ledger.py). Seeds 2 x PAPER_AGENT_ARM_CASH once,
+        never re-seeds, places no orders. Paper only. Best-effort; never raises."""
+        try:
+            from execution.paper_agent_ledger import ensure_agent_ledger
+
+            if not ensure_agent_ledger():
+                logger.info("OrchestratorDaemon: agent-test ledger not opened (disabled or unavailable).")
+        except Exception as exc:  # noqa: BLE001 - CONSTRAINT #6
+            logger.warning("OrchestratorDaemon: could not ensure the agent-test ledger: %s", exc)
+
+    @staticmethod
     def _ensure_paper_sleeves_ledger() -> None:
         """Create and seed the separate paper-sleeves ledger if it does not
         exist yet (execution/paper_sleeves_ledger.py). Seeds
@@ -1696,7 +1710,8 @@ class OrchestratorDaemon:
 
         Added 2026-11-25 after the 16 GB Mac mini ran out of RAM
         (docs/known_issues/mac_mini_ram_exhaustion_2026_11.md). Logs one INFO
-        line with this process's RSS and the host's available memory, and
+        line with this process's RSS and the host's available memory, a second
+        with the apps holding the most memory (macOS), and
         fires a WARNING alert (``dedup_key='daemon_memory'``, so a lasting
         problem re-fires as a periodic reminder, not every wake) when RSS is
         above ``DAEMON_MEMORY_WARN_RSS_GB``, available memory is below
@@ -1712,12 +1727,18 @@ class OrchestratorDaemon:
         try:
             if not settings.DAEMON_MEMORY_GUARD_ENABLED:
                 return None
-            from shared.memory_guard import GIB, process_rss_bytes, read_snapshot
+            from shared.memory_guard import (GIB, process_rss_bytes, read_snapshot,
+                                             top_memory_users)
             rss = process_rss_bytes()
             snap = read_snapshot()
             rss_text = "unavailable" if rss is None else f"{rss / GIB:.2f} GiB"
             host_text = "host memory unavailable" if snap is None else snap.describe()
             logger.info("Daemon memory (%s): RSS %s; %s", context, rss_text, host_text)
+            # Which apps hold the memory, so a cycle slowed by swapping can be explained
+            # afterwards. Its own line: tools parse the one above.
+            users = top_memory_users()
+            users_text = "; ".join(u.describe() for u in users) if users else "unavailable"
+            logger.info("Memory by app (%s), compressed pages included: %s", context, users_text)
 
             problems = []
             rss_limit = float(settings.DAEMON_MEMORY_WARN_RSS_GB)
@@ -1733,7 +1754,7 @@ class OrchestratorDaemon:
             if not problems:
                 return None
             message = (f"Memory warning ({context}): " + "; ".join(problems)
-                       + f". Host: {host_text}. Close heavy jobs (test suites, builds, extra "
+                       + f". Host: {host_text}. Biggest users: {users_text}. Close heavy jobs (test suites, builds, extra "
                        "agent sessions) or restart the daemon if its RSS keeps growing. See "
                        "docs/known_issues/mac_mini_ram_exhaustion_2026_11.md.")
             logger.warning(message)

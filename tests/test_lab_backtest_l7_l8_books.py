@@ -1,7 +1,7 @@
 """Runner tests for L7's and L8's reads (scripts/lab_backtest.py --study
 l7|l8, lab plan PR 4). No network: the fake bars, harness and read-only
-database of tests/test_lab_backtest.py, and the fake earnings rows, company
-facts and FMP market values of tests/test_lab_backtest_coverage_studies.py.
+database of tests/test_lab_backtest.py, and the fake earnings rows and company
+facts of tests/test_lab_backtest_coverage_studies.py.
 A frozen read must be decidable by execution/lab_eligibility.py."""
 from __future__ import annotations
 
@@ -14,8 +14,7 @@ import pytest
 from execution import lab_eligibility as le
 from scripts import lab_backtest as bt
 from tests.test_lab_backtest import FakeHarness, _sha, env  # noqa: F401  (env is a fixture)
-from tests.test_lab_backtest_coverage_studies import (NAMES, FakeEvents, FakeMcaps, FakeValueFacts, _groups,
-                                                      _main, _sectors)
+from tests.test_lab_backtest_coverage_studies import FakeEvents, FakeValueFacts, _groups, _main, _sectors
 from validation.lab_stats import LAB_GATE_BASIS
 
 
@@ -61,20 +60,19 @@ def test_l7_read_shape_gate_and_controls(env, capsys):  # noqa: F811
 
 
 def test_l8_read_shape_gate_and_share_class_screen(env, capsys):  # noqa: F811
-    mc = FakeMcaps(env["fetch"], NAMES, factor={"S04": 1000.0})
-    code, rep = _read(env, capsys, "l8", mcap_fetch=mc)
+    code, rep = _read(env, capsys, "l8", value_facts_fetch=FakeValueFacts(mismatch={"S04"}))
     assert code == 2 and rep["study"] == "l8_value"
     assert rep["labels"] == {"treatment": "cheap", "control": "equal_weight"}
     assert rep["control_sleeve_id"] == "lab/control/equal_weight"
     assert set(rep["gate"]) == {"cheap", "equal_weight"}
-    assert rep["mv_mismatch_names"] == ["S04"]
-    assert any("S04" in r["mv_mismatch"] for r in rep["selection_log"])
+    assert rep["share_mismatch_names"] == ["S04"]
+    assert any("S04" in r["share_mismatch"] for r in rep["selection_log"])
     assert rep["comparison_start"] >= "2015-01-01"
-    assert rep["share_class_screen"].startswith("FMP market-value cross-check, factor 1.25")
+    assert rep["share_class_screen"].startswith("same-filing average share count, factor 1.25")
     assert "e_t_vs_equal_weight" in rep["guard_inputs"]
 
 
-def test_l8_never_holds_a_name_whose_count_disagrees_with_fmp(env, capsys):  # noqa: F811
+def test_l8_never_holds_a_name_whose_count_disagrees_with_its_filing(env, capsys):  # noqa: F811
     from validation import lab_value
 
     seen = {}
@@ -87,8 +85,8 @@ def test_l8_never_holds_a_name_whose_count_disagrees_with_fmp(env, capsys):  # n
 
     with pytest.MonkeyPatch.context() as m:
         m.setattr(lab_value, "l8_schedules", spy)
-        _read(env, capsys, "l8", mcap_fetch=FakeMcaps(env["fetch"], NAMES, factor={"S04": 1000.0}))
-    assert seen and all("S04" not in w for w in seen.values())
+        _read(env, capsys, "l8", value_facts_fetch=FakeValueFacts(mismatch={"S04"}, no_average={"S06"}))
+    assert seen and all("S04" not in w and "S06" not in w for w in seen.values())
     assert any(w for w in seen.values())
 
 
@@ -97,11 +95,10 @@ def test_a_frozen_read_is_decidable_by_lab_eligibility(env, capsys, study, arms)
     # A frozen read uses the registered 10,000 draws (no --n-draws).
     argv = ["--study", study, "--end", "2018-06-30", "--db", str(env["db"]), "--exclude-file",
             str(env["exclude"]), "--output-dir", str(env["out"]), "--freeze", "--json"]
-    # The synthetic bars start in 2015, so L8's real PIT check is unmeasurable (refused, see the
-    # 2026-12-02 tests below); this test is about the frozen read, so it sees a pass.
+    # This test is about the frozen read, not the share check, so it sees a pass.
     with mock.patch.object(bt.lab_value, "pit_verdict", lambda rows: {"verdict": "pass", "reasons": []}):
         code = bt.main(argv, fetch=env["fetch"], harness_cls=FakeHarness, events_fetch=DriftEvents(),
-                       value_facts_fetch=FakeValueFacts(), mcap_fetch=FakeMcaps(env["fetch"], NAMES),
+                       value_facts_fetch=FakeValueFacts(),
                        sector_of=_sectors(), peer_groups_fn=_groups)
     capsys.readouterr()
     assert code == 2
@@ -117,18 +114,6 @@ def test_a_frozen_read_is_decidable_by_lab_eligibility(env, capsys, study, arms)
     before = _sha(le.frozen_read_path(env["out"], group))
     assert bt.main(argv, fetch=env["fetch"], harness_cls=FakeHarness) == 0
     assert _sha(le.frozen_read_path(env["out"], group)) == before
-
-
-def test_l8_market_values_are_cached_and_a_failed_fetch_is_retried(env, capsys, tmp_path):  # noqa: F811
-    cache = tmp_path / "mcaps.pkl"
-    first = FakeMcaps(env["fetch"], NAMES)
-    failing = lambda sym, s, e: None if sym == "S02" else first(sym, s, e)  # noqa: E731
-    _main(env, "l8", "--coverage-only", "--mcap-cache", str(cache), mcap_fetch=failing)
-    items = pd.read_pickle(cache)
-    assert items["kind"] == "fmp_market_caps" and "S02" not in items["items"]
-    again = FakeMcaps(env["fetch"], NAMES)
-    _main(env, "l8", "--coverage-only", "--mcap-cache", str(cache), mcap_fetch=again)
-    assert again.calls == ["S02"]
 
 
 def test_the_l7_text_read_names_the_arms(env, capsys):  # noqa: F811
@@ -153,12 +138,11 @@ PIT_PASS = {"verdict": "pass", "reasons": []}
 
 
 def _freeze(env, study, *extra, pit=PIT_PASS, **kw):  # noqa: F811
-    """``pit``: the L8 point-in-time verdict the freeze sees. The synthetic bars start in
-    2015, so the real check is "unmeasurable" here; a freeze test that is not about the
-    check stubs a pass. ``pit=None`` runs the real ``lab_value.pit_verdict``."""
+    """``pit``: the L8 share-check verdict the freeze sees; a freeze test that is
+    not about the check stubs a pass. ``pit=None`` runs the real
+    ``lab_value.pit_verdict``."""
     kw.setdefault("events_fetch", DriftEvents())
     kw.setdefault("value_facts_fetch", FakeValueFacts())
-    kw.setdefault("mcap_fetch", FakeMcaps(env["fetch"], NAMES))
     run = lambda: bt.main(_freeze_argv(env, study, *extra), fetch=env["fetch"], harness_cls=FakeHarness,  # noqa: E731
                           sector_of=_sectors(), peer_groups_fn=_groups, **kw)
     if pit is None:
@@ -169,7 +153,6 @@ def _freeze(env, study, *extra, pit=PIT_PASS, **kw):  # noqa: F811
 
 @pytest.mark.parametrize("study, kw", [
     ("l7", lambda env: {"events_fetch": DriftEvents(fail={"S03"})}),
-    ("l8", lambda env: {"mcap_fetch": lambda s, a, b: None if s == "S03" else FakeMcaps(env["fetch"], NAMES)(s, a, b)}),
     ("l8", lambda env: {"value_facts_fetch": lambda s: None if s == "S03" else FakeValueFacts()(s)}),
 ])
 def test_a_freeze_with_a_failed_member_fetch_is_refused_and_writes_nothing(env, capsys, study, kw):  # noqa: F811
@@ -192,13 +175,12 @@ def test_every_l7_and_l8_read_records_its_fetch_failures(env, capsys):  # noqa: 
     _, rep7 = _read(env, capsys, "l7", events_fetch=DriftEvents(fail={"S05"}))
     assert rep7["fetch"]["events"]["failed"] == 1 and rep7["fetch"]["events"]["failed_symbols"] == ["S05"]
     _, rep8 = _read(env, capsys, "l8")
-    assert rep8["fetch"]["market_caps"]["failed"] == 0 and rep8["fetch"]["facts"]["failed"] == 0
-    assert rep8["fetch"]["market_caps"]["requested"] > 0
+    assert rep8["fetch"]["facts"]["failed"] == 0 and rep8["fetch"]["facts"]["requested"] > 0
 
 
 def test_a_real_empty_vendor_answer_is_not_a_failure(env, capsys):  # noqa: F811
-    # FMP listing no market values ([]) is an answer (no_mv_check), not a failed fetch.
-    code = _freeze(env, "l8", mcap_fetch=FakeMcaps(env["fetch"], NAMES, missing={"S03"}))
+    # EDGAR having no facts for a name ({}) is an answer (no_facts), not a failed fetch.
+    code = _freeze(env, "l8", value_facts_fetch=lambda s: {} if s == "S03" else FakeValueFacts()(s))
     capsys.readouterr()
     assert code == 2 and le.frozen_read_path(env["out"], "l8_value").exists()
 
@@ -230,27 +212,24 @@ def test_the_l7_read_carries_an_exploratory_non_gating_bounded_split_d_t(env, ca
     assert set(rep["gate"]) == {"top_surprise", "all_reporters"}   # the gate is unchanged
 
 
-def test_l8_coverage_only_writes_the_market_value_table_with_isolated_caches(env, capsys, tmp_path):  # noqa: F811
+def test_l8_coverage_only_writes_the_share_check_table_with_isolated_caches(env, capsys, tmp_path):  # noqa: F811
     iso = tmp_path / "isolated"
-    table = iso / "l8_mv_by_year.csv"
+    table = iso / "l8_share_check_by_year.csv"
     code = _main(env, "l8", "--coverage-only", "--json", "--bars-cache", str(iso / "bars.pkl"),
-                 "--facts-cache", str(iso / "facts.pkl"), "--mcap-cache", str(iso / "mcaps.pkl"),
-                 "--coverage-table", str(table),
-                 mcap_fetch=FakeMcaps(env["fetch"], NAMES, factor={"S04": 1000.0}))
+                 "--facts-cache", str(iso / "facts.pkl"), "--coverage-table", str(table),
+                 value_facts_fetch=FakeValueFacts(mismatch={"S04"}))
     out = capsys.readouterr().out
     assert code in (0, 2)
     rep = json.loads(out)                     # stdout is the JSON alone (the file note goes to stderr)
-    years = rep["mv_check_by_year"]
-    assert years and all({"checked", "mismatch_rate", "no_mv_check_rate", "median_abs_log_mv"} <= set(r)
-                         for r in years)
-    assert all("abs_log_mv_ratios" not in r for r in rep["coverage_by_rebalance"])
-    assert rep["pit_check"]["verdict"] in ("pass", "abort", "bring_to_operator", "unmeasurable")
+    years = rep["share_check_by_year"]
+    assert years and all({"checked", "mismatch_rate", "no_check_rate", "share_excused"} <= set(r) for r in years)
+    assert rep["pit_check"]["verdict"] in ("pass", "bring_to_operator", "unmeasurable")
     text = table.read_text()
-    assert text.splitlines()[0].startswith("year,rebalances,checked,mv_mismatch,mismatch_rate")
+    assert text.splitlines()[0].startswith("year,rebalances,checked,share_mismatch,mismatch_rate")
     assert "verdict," in text
     # bars.pkl may be absent: the fixture's bars end before 2018-06-30's last session, and main's lr030
     # rule never writes a bars cache the bars do not reach. Every cache this run wrote is under iso.
-    assert {p.name for p in iso.iterdir()} - {"bars.pkl"} == {"facts.pkl", "l8_mv_by_year.csv", "mcaps.pkl"}
+    assert {p.name for p in iso.iterdir()} - {"bars.pkl"} == {"facts.pkl", "l8_share_check_by_year.csv"}
 
 
 def test_coverage_table_is_for_l8_coverage_only(env, capsys, tmp_path):  # noqa: F811
@@ -311,14 +290,22 @@ def test_an_l8_freeze_is_refused_on_a_pit_abort_with_its_reasons(env, capsys):  
 
 def test_an_l8_freeze_is_refused_when_the_pit_check_is_unmeasurable(env, capsys):  # noqa: F811
     FakeHarness.instances.clear()
-    code = _freeze(env, "l8", pit={"verdict": "unmeasurable", "reasons": ["no market-value cross-check in 2010-2014"]})
+    code = _freeze(env, "l8", pit={"verdict": "unmeasurable", "reasons": ["no checked name in 2010-2018"]})
     _assert_pit_refusal(env, capsys, code, bt.FREEZE_REFUSED_EXIT, "unmeasurable")
 
 
-def test_the_real_pit_check_on_short_synthetic_history_is_unmeasurable_and_refuses(env, capsys):  # noqa: F811
+def test_the_real_pit_check_with_no_average_anywhere_is_unmeasurable_and_refuses(env, capsys):  # noqa: F811
+    from tests.test_lab_backtest_coverage_studies import NAMES
+
     FakeHarness.instances.clear()
-    code = _freeze(env, "l8", pit=None)
+    code = _freeze(env, "l8", pit=None, value_facts_fetch=FakeValueFacts(no_average=NAMES))
     _assert_pit_refusal(env, capsys, code, bt.FREEZE_REFUSED_EXIT, "unmeasurable")
+
+
+def test_the_real_pit_check_passes_when_every_filing_has_a_matching_average(env, capsys):  # noqa: F811
+    code = _freeze(env, "l8", pit=None)
+    capsys.readouterr()
+    assert code == 2 and le.frozen_read_path(env["out"], "l8_value").exists()
 
 
 def test_an_l8_freeze_is_refused_when_the_pit_check_is_missing(env, capsys):  # noqa: F811
@@ -335,14 +322,14 @@ def test_an_l8_freeze_goes_ahead_on_a_pit_pass(env, capsys):  # noqa: F811
     assert code == 2 and le.frozen_read_path(env["out"], "l8_value").exists()
 
 
-BRING = {"verdict": "bring_to_operator", "reasons": ["C: 2012 no-check rate 14.00% > 10%"]}
+BRING = {"verdict": "bring_to_operator", "reasons": ["C: 2011 no-check rate 14.00% > 10%"]}
 
 
 def test_an_l8_freeze_is_held_on_bring_to_operator_without_a_release(env, capsys):  # noqa: F811
     FakeHarness.instances.clear()
     code = _freeze(env, "l8", pit=BRING)
     refused = _assert_pit_refusal(env, capsys, code, bt.PIT_REVIEW_EXIT, "bring_to_operator")
-    assert refused["pit_check"]["reasons"] == BRING["reasons"] and "mv_check_by_year" in refused
+    assert refused["pit_check"]["reasons"] == BRING["reasons"] and "share_check_by_year" in refused
     assert len({bt.PIT_REVIEW_EXIT, bt.PIT_ABORT_EXIT, bt.FREEZE_REFUSED_EXIT}) == 3
 
 

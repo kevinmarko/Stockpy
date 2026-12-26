@@ -26,7 +26,24 @@ def _shares(end, val, filed, accn=None):
     return {"end": end, "val": val, "filed": filed, "form": "10-K", "accn": accn or f"sh-{filed}"}
 
 
-def _facts(ni=(), dei=(), gaap_shares=(), ns="us-gaap"):
+BASIC = "WeightedAverageNumberOfSharesOutstandingBasic"
+
+
+def _avg(end, val, filed, start=None):
+    """An average share count over the year to ``end``, as filed."""
+    start = start or (pd.Timestamp(end) - pd.Timedelta(days=364)).strftime("%Y-%m-%d")
+    return {"start": start, "end": end, "val": val, "filed": filed, "form": "10-K", "accn": f"av-{filed}"}
+
+
+def _add_avg(facts, points, concept=BASIC):
+    facts["facts"].setdefault("us-gaap", {}).setdefault(concept, {"units": {"shares": []}})["units"][
+        "shares"].extend(points)
+    return facts
+
+
+def _facts(ni=(), dei=(), gaap_shares=(), ns="us-gaap", averages=True):
+    """``averages``: each share point's filing also reports an average equal to
+    the count, so the share check passes unless a test says otherwise."""
     facts = {"facts": {}}
     for concept, pt in ni:
         facts["facts"].setdefault(ns, {}).setdefault(concept, {"units": {"USD": []}})["units"]["USD"].append(pt)
@@ -35,6 +52,8 @@ def _facts(ni=(), dei=(), gaap_shares=(), ns="us-gaap"):
     if gaap_shares:
         facts["facts"].setdefault("us-gaap", {})["CommonStockSharesOutstanding"] = {
             "units": {"shares": list(gaap_shares)}}
+    if averages and (dei or gaap_shares):
+        _add_avg(facts, [_avg(p["end"], p["val"], p["filed"]) for p in list(dei) + list(gaap_shares) if p["val"]])
     return facts
 
 
@@ -182,7 +201,7 @@ def test_trim_keeps_only_the_concepts_l8_reads():
     full["facts"]["srt"] = {"Other": {}}
     trimmed = lv.trim_companyfacts(full)
     assert set(trimmed["facts"]) == {"us-gaap", "dei"}
-    assert set(trimmed["facts"]["us-gaap"]) == {"NetIncomeLoss"}
+    assert set(trimmed["facts"]["us-gaap"]) == {"NetIncomeLoss", BASIC}
     assert lv.trim_companyfacts({}) == {} and lv.trim_companyfacts(None) == {}
     assert _ep(trimmed) == _ep(full)
 
@@ -198,6 +217,7 @@ def _future_facts():
     ni.append({"start": "2019-01-01", "end": "2019-12-31", "val": -7e7, "filed": "2020-07-15", "form": "10-K/A"})
     f["facts"]["dei"]["EntityCommonStockSharesOutstanding"]["units"]["shares"].append(
         _shares("2020-07-20", 5e9, "2020-07-21"))
+    _add_avg(f, [_avg("2020-07-20", 5e9, "2020-07-21")])
     return f
 
 
@@ -331,3 +351,113 @@ def test_a_us_gaap_cover_date_after_its_filed_date_is_capped_at_the_filed_date()
 def test_a_normal_cover_date_is_kept():
     sc = lv.share_count_one_filing(_base_facts(), DAY.date())
     assert (sc["filed"], sc["cover"]) == ("2020-02-14", "2020-02-01")
+
+
+# --- the share check (study file, dated note of 2026-12-22) --------------------
+
+def _one_filing(count=1e6, average=1e6, filed="2020-02-14", end="2019-12-31", concept=BASIC):
+    facts = _facts(ni=[_annual(2019, 1e6, "2020-02-14")], dei=[_shares("2020-02-01", count, filed)], averages=False)
+    if average is not None:
+        _add_avg(facts, [_avg(end, average, filed)], concept=concept)
+    return facts
+
+
+def _check(facts, day=DAY):
+    shares = lv.share_count_one_filing(facts, day.date())
+    return lv.share_count_check(facts, shares)
+
+
+@pytest.mark.parametrize("average, status", [
+    (1e6, "ok"), (1.2e6, "ok"), (8.1e5, "ok"), (1.25e6, "ok"), (8e5, "ok"),
+    (1.3e6, "share_mismatch"), (7.6e5, "share_mismatch"), (2e6, "share_mismatch"), (5e5, "share_mismatch"),
+])
+def test_the_count_must_be_within_a_factor_of_1_25_of_the_filings_average(average, status):
+    r = _ep(_one_filing(average=average))
+    assert r["status"] == status and math.isnan(r["ep"]) == (status != "ok")
+    assert r["share_ratio"] == pytest.approx(1e6 / average) and r["share_excused"] is False
+
+
+def test_a_filing_with_no_average_of_its_own_fails_closed():
+    assert _ep(_one_filing(average=None))["status"] == "no_share_check"
+    # An average that exists only in another filing is not used.
+    other = _one_filing(average=None)
+    _add_avg(other, [_avg("2018-12-31", 1e6, "2019-02-14")])
+    assert _ep(other)["status"] == "no_share_check"
+
+
+def test_the_closest_of_several_average_concepts_is_used():
+    facts = _one_filing(average=3e6)
+    _add_avg(facts, [_avg("2019-12-31", 1.1e6, "2020-02-14")],
+             concept="WeightedAverageNumberOfDilutedSharesOutstanding")
+    r = _ep(facts)
+    assert r["status"] == "ok" and r["share_ratio"] == pytest.approx(1 / 1.1)
+
+
+def test_limited_partnership_units_count_as_an_average():
+    r = _ep(_one_filing(concept="WeightedAverageLimitedPartnershipUnitsOutstanding"))
+    assert r["status"] == "ok"
+
+
+def test_the_latest_period_and_then_the_shortest_one_is_read():
+    facts = _facts(averages=False, dei=[_shares("2020-02-01", 1e6, "2020-02-14")])
+    _add_avg(facts, [_avg("2018-12-31", 9e6, "2020-02-14"),                        # the prior year's column
+                     _avg("2019-12-31", 8e6, "2020-02-14", start="2019-01-01"),   # the full year
+                     _avg("2019-12-31", 1e6, "2020-02-14", start="2019-10-01")])  # the fourth quarter
+    assert lv.average_shares_in_filing(facts, "2020-02-14") == [1e6]
+
+
+def _history(current_average, *, count=1e6, prior_count=1e6, prior_average=1e6):
+    """Three earlier 10-Ks and the current one. The current filing's average is
+    ``current_average``."""
+    dei = [_shares(f"{y + 1}-02-01", prior_count, f"{y + 1}-02-14") for y in range(2016, 2019)]
+    dei.append(_shares("2020-02-01", count, "2020-02-14"))
+    facts = _facts(ni=[_annual(2019, 1e6, "2020-02-14")], dei=dei, averages=False)
+    _add_avg(facts, [_avg(f"{y}-12-31", prior_average, f"{y + 1}-02-14") for y in range(2016, 2019)])
+    _add_avg(facts, [_avg("2019-12-31", current_average, "2020-02-14")])
+    return facts
+
+
+@pytest.mark.parametrize("scale", [1e-6, 1e-3, 1e3, 1e6])
+def test_a_mis_scaled_average_is_excused_when_the_count_matches_the_filers_history(scale):
+    r = _ep(_history(1e6 * scale))
+    assert r["status"] == "ok" and r["share_excused"] is True
+    assert r["ep"] == pytest.approx(0.02)
+
+
+def test_the_excuse_needs_a_count_that_matches_the_history():
+    # The count itself is 1000 times the earlier ones: a unit error in the
+    # count, not in the average.
+    r = _ep(_history(1e6, count=1e9))
+    assert r["status"] == "share_mismatch" and r["share_excused"] is False
+
+
+def test_a_factor_that_is_not_a_unit_scale_is_never_excused():
+    assert _ep(_history(2e6))["status"] == "share_mismatch"
+
+
+def test_without_a_directly_passing_earlier_filing_nothing_is_excused():
+    # No earlier filing at all.
+    assert _ep(_one_filing(average=1e9))["status"] == "share_mismatch"
+    # Every earlier filing has the same scale error, so none passes directly.
+    assert _ep(_history(1e9, prior_average=1e9))["status"] == "share_mismatch"
+
+
+def _leaky_averages(facts, filed):
+    """A deliberately wrong reader: it takes the average from ANY filing."""
+    out = []
+    for p in facts["facts"]["us-gaap"][BASIC]["units"]["shares"]:
+        out.append(float(p["val"]))
+    return out
+
+
+def _share_check_changes_when_later_averages_are_filed() -> bool:
+    facts = _one_filing(average=2e6)                       # share_mismatch on DAY
+    later = copy.deepcopy(facts)
+    _add_avg(later, [_avg("2020-06-30", 1e6, "2020-08-14")])   # a matching average, filed after DAY
+    return _ep(facts)["status"] != _ep(later)["status"]
+
+
+def test_an_average_filed_later_never_changes_the_signal_days_check(monkeypatch):
+    assert not _share_check_changes_when_later_averages_are_filed()
+    monkeypatch.setattr(lv, "average_shares_in_filing", _leaky_averages)
+    assert _share_check_changes_when_later_averages_are_filed()   # the test can see a leak

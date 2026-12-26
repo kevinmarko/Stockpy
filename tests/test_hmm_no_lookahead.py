@@ -7,11 +7,12 @@ Verifies regime/hmm_regime.py's two distinct no-lookahead guarantees:
    default 7-day window) must be a no-op, so a prediction at date D made
    before vs. after that no-op refit is identical -- adding one more day of
    data must never retroactively perturb a fit that hasn't actually refit.
-2. The deeper guarantee behind predict_proba() itself: probabilities at the
-   last row of a given feature sequence must depend ONLY on that sequence
-   (see module docstring on forward-filtering == last-row of smoothed
-   posterior). Perturbing data strictly AFTER the cutoff date, then
-   re-slicing to the SAME cutoff, must reproduce identical probabilities.
+2. The features predict_proba() is given for a date use no data after it.
+   predict_proba() itself returns one reading for the last row it receives, so
+   it cannot see rows it is not given; a lookahead would have to come from
+   build_feature_matrix(). So the raw inputs after a cutoff are changed and the
+   features up to it must stay bit-identical. (The point-in-time caller has its
+   own test in tests/test_pit_hmm_regime.py.)
 """
 
 import math
@@ -20,7 +21,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from regime.hmm_regime import HMMRegimeDetector
+from regime.hmm_regime import HMMRegimeDetector, build_feature_matrix
 
 
 def _synthetic_features(n: int = 200, seed: int = 5) -> pd.DataFrame:
@@ -94,33 +95,41 @@ def test_retrain_gate_actually_refits_after_window_elapses():
 
 
 # =============================================================================
-# 2. predict_proba's last-row probability depends only on data up to the
-#    cutoff -- perturbing rows strictly after the cutoff must not matter.
+# 2. The features for a date must not move when later raw data changes.
 # =============================================================================
-def test_predict_proba_ignores_rows_after_cutoff():
-    features = _synthetic_features(n=200)
-    cutoff_idx = 150
-    cutoff_date = features.index[cutoff_idx]
+def _raw_inputs(n: int = 420, seed: int = 5):
+    """SPY closes, VIX, yield curve and credit spread, as build_feature_matrix takes them."""
+    rng = np.random.RandomState(seed)
+    dates = pd.bdate_range(end=pd.Timestamp("2024-01-01"), periods=n)
+    spy = pd.DataFrame({"Close": 400.0 * np.exp(np.cumsum(rng.normal(0.0003, 0.01, n)))}, index=dates)
+    vix = pd.Series(np.abs(rng.normal(15.0, 4.0, n)), index=dates)
+    curve = pd.Series(rng.normal(0.5, 0.3, n), index=dates)
+    credit = pd.Series(np.abs(rng.normal(2.0, 0.3, n)), index=dates)
+    return spy, vix, curve, credit
 
-    detector = HMMRegimeDetector(n_states=3, retrain_freq_days=7, random_state=1)
-    detector.fit(features.loc[:cutoff_date])
-    baseline_probs = detector.predict_proba(features.loc[:cutoff_date])
 
-    # Build a second, perturbed version of the dataset where everything AFTER
-    # the cutoff is replaced with extreme values. Slicing both versions to
-    # the SAME cutoff and re-predicting must give identical results --
-    # the perturbed rows must never be allowed to leak into the cutoff's
-    # probability via the model's own state (predict_proba is stateless
-    # across calls; only fit() carries state, and fit() was never re-run
-    # on the perturbed future here).
-    perturbed = features.copy()
-    perturbed.iloc[cutoff_idx + 1:] = 99999.9
-    perturbed_probs = detector.predict_proba(perturbed.loc[:cutoff_date])
+@pytest.mark.parametrize("standardize", [False, True], ids=["raw", "standardized"])
+def test_features_up_to_cutoff_ignore_later_data(standardize):
+    n, cut = 420, 350
+    inputs = _raw_inputs(n)
+    later = []
+    for series in inputs:
+        changed = series.copy()
+        ramp = np.linspace(1.3, 4.0, n - cut - 1)
+        changed.iloc[cut + 1:] = changed.iloc[cut + 1:].mul(ramp, axis=0)
+        later.append(changed)
 
-    assert _dicts_close(baseline_probs, perturbed_probs), (
-        f"predict_proba at cutoff changed after perturbing future-dated rows: "
-        f"{baseline_probs} != {perturbed_probs}"
-    )
+    def features(spy, vix, curve, credit):
+        return build_feature_matrix(
+            spy, vix, curve, credit_spread_series=credit,
+            include_vol_term_spread=True, standardize_features=standardize,
+        )
+
+    before, after = features(*inputs), features(*later)
+    day = inputs[0].index[cut]
+    assert len(before.loc[:day]) > 250
+    assert not before.iloc[-60:].equals(after.iloc[-60:])  # the change does reach later rows
+    pd.testing.assert_frame_equal(before.loc[:day], after.loc[:day], check_exact=True)
 
 
 def test_predict_proba_raises_without_fit():
@@ -171,12 +180,3 @@ def test_no_nans_and_normalized_probabilities():
         assert not any(np.isnan(v) for v in prob_vals), f"NaNs found in probabilities at row {i}: {probs}"
         assert math.isclose(sum(prob_vals), 1.0, rel_tol=1e-5), f"Probabilities do not sum to 1.0 at row {i}: {probs}"
 
-
-# NOTE: a `test_perturbation_after_day_T_leaves_day_T_identical` case previously
-# lived here. It was removed as a no-signal duplicate of
-# `test_predict_proba_ignores_rows_after_cutoff` above: both slice the
-# perturbed frame back down to `.loc[:T_date]` before calling predict_proba(),
-# which excludes every perturbed row, so the two predict_proba() calls receive
-# byte-identical input and the assertion can never fail regardless of whether
-# the implementation actually leaks future data. `test_predict_proba_ignores_rows_after_cutoff`
-# already covers this same (admittedly tautological) shape; no coverage was lost.

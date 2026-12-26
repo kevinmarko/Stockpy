@@ -87,3 +87,66 @@ shadow keeps running.
 ## Dated notes
 
 - 2026-11-25: registered.
+- 2026-12-23 (before any data was read; method choices the text above leaves
+  open; code `validation/lab_forecast.py`, runner
+  `scripts/lab_forecast_replay.py`; #1366 merged 2026-11-25, so the read stays
+  2027-01-15):
+  - **Bars, universe, data end and failures** as in
+    [f1_volatility.md](f1_volatility.md)'s note of this date.
+  - **mc** is the band today's code publishes: it includes #1366 (dividend price
+    drift and the per-symbol widening factor) and the later #1730 changes. So:
+    the shrunk drift of the last 504 sessions, the live GJR 10-day sigma, the
+    dividend shift, times the name's widening factor computed from the replay's
+    own earlier bands with the live rule and limits.
+  - **aci** is the same band without the widening factor, at quantiles α_t,
+    with α_1 = 0.10 and one update for each band that had fallen due strictly
+    before t.
+  - **Warm-up**: daily bands start one calendar year before a name's first
+    universe year (never before 2014). Bands are scored from the first session
+    of 2015, every 10th session.
+  - **Realized** is the price move: the total-return log move plus
+    Σ ln(1 − D / P_prev), with D the dividend as paid (FMP `/dividends`,
+    `dividend`) and P_prev the as-traded close before the ex-date.
+  - **Yield** at the origin is Σ D / P_prev over the previous 365 days; groups
+    are 6% or more, other payers and non-payers. A dividend that cannot be
+    sized leaves the yield unknown and the band unscored.
+  - **D** is averaged over the groups with at least 250 bands; a smaller group
+    is reported UNDERPOWERED. **Width** is the log width, and the guard (median
+    aci ≤ 1.25 × mc) applies to every group that has bands.
+  - **Bootstrap**: blocks of 6 origin dates, 10,000 draws, seed 20261125,
+    one-sided p from the centred draws.
+  - **Exploratory**: coverage by year, the Winkler score, and the 30-day horizon
+    on every 30th session.
+  - Dividends are fetched by the replay's own admitted FMP job (one call a
+    name). If any name's fetch fails, F2 is not read until it succeeds or the
+    name is released by hand (`--release-failed`, recorded in the result).
+  - The result is written once to
+    `OUTPUT_DIR/lab_studies/f2_bands_replay.json`.
+- 2026-12-23, later (before any data was read; the runner's safety rules and the live shadow; no metric or threshold
+  changes):
+  - The stock list, broken-run and origin-day rules of [f1_volatility.md](f1_volatility.md)'s note of this date apply
+    here too. F2 is also not written when more than 1% of dividend rows cannot be read, or when fewer than 20% of names
+    have any dividend (the feed is broken). `--release-failed` accepts only names whose fetch really failed, at most
+    about 2% of them. Identical dividend rows are counted in the result, not dropped.
+  - **Live shadow** (`forecasting/forecast_band_shadow.py`, tables `band_shadow` and `band_calibration` in
+    `LOCAL_DATA_ROOT/lab_forecast_shadow.db`). The nightly lab pass stamps the adaptive band on the day's last
+    `monte_carlo` forecast before the next session opens, from 2027-01-01, for the 10- and 30-day horizons. The live
+    forecast ledger is only read. A missed night is not backfilled.
+  - α starts at 0.10 per name and horizon with no warm-up year. It moves only on outcomes that fell due strictly before
+    the day being stamped.
+  - The outcome is the ledger's `actual_price_raw`. When it differs from `actual_price` by a factor outside 0.80 to 1.25
+    the row is a **scale break** (a split) and is counted, not scored.
+  - **Limits.** A split the ledger did not rescale is scored as a miss. A real move of more than about 20% after the
+    due day's snapshot is dropped as a scale break. The live bands cover the daemon's tracked names, not the lab
+    universe. The dividend group is not stored, so `scripts/lab_report.py --study f2` counts bands for all groups
+    together; groups are assigned at the confirmation read.
+- 2026-12-23, method amendment (before any data was read; operator decision of 2026-12-23). **The one-sided p is the
+  share of bootstrap draws with D ≤ 0**, (1 + #{D* ≤ 0}) ÷ (1 + draws), and no longer comes from draws centred on the
+  observed D. D is a difference of absolute gaps, so when both coverages are just above 90% the centred draws cannot
+  reach the observed value and p falls to its minimum. In simulation that recommended aci in up to about a quarter of
+  histories in which it was no better. The new p is conservative: a true gain of about one point is usually missed.
+  Blocks, draws, seed, D, α and the width guard are unchanged.
+- 2026-12-23 (clarification, no change): both bands share the GJR parameters fitted at the first session of each month
+  and filtered daily, so "live" above means the live model, not its daily refit. aci's α floor of 0.01 limits its
+  widening to about 1.57 times the raw band, while mc's factor may reach 3. If raw coverage is far below 90%, aci can
+  lose for that reason alone.

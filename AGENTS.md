@@ -76,7 +76,9 @@ Applies to whichever agent does the work — Claude Code or Antigravity — with
     (lint, webapp typecheck/test/build, bandit, ML-leakage steps).
   - *The full suite* (`--profile nightly`: offline + slow + network, coverage, pip-audit) runs once
     a night on main via `scripts/com.investyo.nightly-local-ci.plist` (`docs/RUNBOOK.md` §5.1b).
-    A red nightly run is fixed first, before more runtime PRs merge. Run the full `make local-ci`
+    A red nightly run is fixed first, before more runtime PRs merge. A `pip-audit` finding with no released
+    fix passes only through a dated entry in `scripts/pip_audit_gate.py`; adding or renewing one needs the
+    operator's approval (`docs/RUNBOOK.md` §5.1b). Run the full `make local-ci`
     before merging only when a PR touches shared test infrastructure (`conftest.py`,
     `tests/_*.py`) or dependencies (`requirements*.txt`, `webapp/package*.json`). **Real-money /
     live-execution changes** (Robinhood queue sizing or gating, `DANGEROUS_KEYS`) take the quick tier
@@ -226,10 +228,18 @@ reads a gated execution queue the pipeline writes.
   lab's eligible arms, `lab/<group>/<arm>`, from `PAPER_LAB_START_DATE` 2026-12-01, toward the target
   books the nightly `lab_scheduler` stage froze (eligibility on the gate only), at the first
   regular-hours cycle of each fill day, held while a lab safety stop pauses a sleeve:
-  `execution/lab_sleeves.py`, `lab_eligibility.py`, `lab_safety_stops.py`) → `DiscoveryWatchlistStep`
+  `execution/lab_sleeves.py`, `lab_eligibility.py`, `lab_safety_stops.py`) → `OptionsShadowStep`
+  (study O1: one SPY option-chain snapshot per session and two no-cash option strategies against
+  delta-matched SPY in their own `options_snapshots.db`; no orders, never the track record or Kelly:
+  `execution/options_shadow.py`, `docs/experiments/o1_options_shadow.md`) → `AgentPaperStep`
+  (study A1, from 2027-01-04: `agent/picks`, an AI agent's paper picks, against `agent/twin`, the same
+  candidates by score; own ledger `LOCAL_DATA_ROOT/paper_agent.db`, opened only through
+  `execution/paper_agent_ledger.py`; same isolation as the lab; never show or read an arm's value
+  before the study's read: `execution/agent_paper.py`, `docs/experiments/a1_agent_picks.md`,
+  `docs/RUNBOOK.md` §3.40) → `DiscoveryWatchlistStep`
   (adds each new scan's candidates to `watchlist.txt` and trims only the names it added, effective
   next cycle: `pilots/discovery_watchlist_sync.py`) → `StateSnapshotStep`.
-  Two **separate paper ledgers** sit beside the main account. The paper lab's sleeves trade the lab
+  Two more **separate paper ledgers** sit beside the main account. The paper lab's sleeves trade the lab
   ledger: its own database file (`LOCAL_DATA_ROOT/paper_lab.db`) and cash ($100,000, $5,000 per
   arm), opened only through `execution/paper_lab_ledger.py`; the main store refuses `lab/` ids and
   the lab store accepts nothing else. From `PAPER_SLEEVES_LEDGER_SWITCH_DATE` (2026-12-07, ET
@@ -350,8 +360,8 @@ python -c "from shared import daemon_client as d; print(d.trigger_run())"   # on
 
 # ── Tests & gates ─────────────────────────────────────────────────────────────
 pytest tests/test_<module>.py        # targeted tests; add ::test_name for one test
-make ci                              # offline suite: pytest -m "not network and not slow" -n auto --dist loadgroup (root conftest.py caps OMP/OpenBLAS/MKL threads to 1: uncapped, xdist workers oversubscribe the cores and the suite stalls)
-make local-ci [ARGS="--profile quick"]   # everything the retired GitHub Actions ran: lint, offline+slow suites, coverage floor, webapp, bandit, pip-audit, ML leakage (scripts/local_ci.py; --list shows the steps). Its pytest suites hold a machine-wide lock, so a second run waits instead of competing for memory: start it, don't hand-queue it (--no-wait to fail instead; --workers N to pin xdist). Memory guard: auto workers keep 3 GiB free, a step is killed if free memory stays under 1 GiB (--abort-below-gib), --max-workers caps auto and --precheck-gib defers a run (exit 75) while the Mac is busy. Never run full suites, webapp builds or headless agent waves on the 16 GB Mac: use cloud sessions (docs/known_issues/mac_mini_ram_exhaustion_2026_11.md)
+make ci                              # offline suite: pytest -m "not network and not slow" -n auto --dist loadgroup (root conftest.py caps OMP/OpenBLAS/MKL threads and joblib's LOKY_MAX_CPU_COUNT to 1: uncapped, xdist workers oversubscribe the cores and the suite stalls)
+make local-ci [ARGS="--profile quick"]   # everything the retired GitHub Actions ran: lint, offline+slow suites, coverage floor, webapp, bandit, pip-audit, ML leakage (scripts/local_ci.py; --list shows the steps). Its multi-worker pytest steps (the suites and ml-lookahead) hold a machine-wide lock, so a second run waits instead of competing for memory: start it, don't hand-queue it (--no-wait to fail instead; --workers N to pin xdist). Memory guard: auto workers keep 3 GiB free, a step is killed if free memory stays under 1 GiB (--abort-below-gib), --max-workers caps auto and --precheck-gib defers a run (exit 75) while the Mac is busy. Never run full suites, webapp builds or headless agent waves on the 16 GB Mac: use cloud sessions (docs/known_issues/mac_mini_ram_exhaustion_2026_11.md)
 make verify                          # env check + pytest + one standalone dry-run cycle (queue mode forced off: no queue/orders/pushes; fails on synthetic data) + summary (./verify.command = same)
 python scripts/preflight_check.py [--json]   # pre-live readiness gate (exit 0 = all pass)
 

@@ -15,16 +15,19 @@ re-composition of helpers that already exist, never a second computation:
   reason (``OUTPUT_DIR/module_sleeves/module_sleeve_targets.json``).
 * ``execution.lab_registry`` -- each lab study's title, arms, control, planned n and read
   dates (the registry mirrors ``docs/experiments/l<N>_*.md``).
+* :func:`execution.options_shadow_status.status` (study O1) and
+  :func:`execution.agent_paper.status` (study A1) -- the same operations-only counts their
+  command-line status shows.
 * ``settings`` -- the master switch of each kind, read only (``switches``).
 
 Sections (fixed order): ``main_pipeline``, ``forward_test``, ``module_sleeve``,
-``rule_study``, ``lab``. Row statuses: ``collecting`` | ``not_started`` | ``skipped`` |
+``rule_study``, ``lab``, ``standalone_study``. Row statuses: ``collecting`` | ``not_started`` | ``skipped`` |
 ``paused`` | ``ready`` | ``decided`` | ``adopted`` | ``rolled_back`` | ``control`` |
 ``backtest_only`` | ``unavailable``.
 
 No peeking (``docs/experiments/README.md`` Rules, ``lab_README.md``, M1): the scoreboard
 shows exactly what the Experiments and Rule Tests screens show and nothing more.
-Rule-study, shadow, rule-arm and lab rows carry counts and status only: ``realized_pnl``
+Rule-study, shadow, rule-arm, lab, O1 and A1 rows carry counts and status only: ``realized_pnl``
 is null with a reason and a verdict appears only from a study's FROZEN read. A module
 sleeve's realized P&L is shown only once M1's read is frozen (the hub's pre-freeze rate
 metrics cover already-seen trips and stay out of this page). A source that cannot be read
@@ -38,7 +41,7 @@ from __future__ import annotations
 
 import logging
 import math
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 
 logger = logging.getLogger(__name__)
@@ -56,17 +59,20 @@ SECTIONS: Tuple[Tuple[str, str, str], ...] = (
      "Pre-registered studies of one trading rule each, run as zero-capital shadow legs and, for entry rules, paper sleeves."),
     ("lab", "Paper lab",
      "The lab's pre-registered strategy studies in their own paper ledger, against shared controls."),
+    ("standalone_study", "Options and agent studies",
+     "Two pre-registered paper studies with their own records: selling SPY options, and an AI agent's stock picks."),
 )
 STATUSES = ("collecting", "not_started", "skipped", "paused", "ready", "decided", "adopted",
             "rolled_back", "control", "backtest_only", "unavailable")
 
-NO_PEEK_NOTE = ("Rule-study and lab rows show counts and status only. Outcomes, arm comparisons and P&L stay "
+NO_PEEK_NOTE = ("Rule-study, lab, options and agent rows show counts and status only. Outcomes, arm comparisons and P&L stay "
                 "hidden until each study's pre-registered read is frozen (docs/experiments/README.md Rules, "
                 "lab_README.md); module-sleeve P&L stays hidden until M1's read is frozen.")
 STUDY_PNL_REASON = ("withheld: per-arm results exist only in the study's frozen read (Rule Tests); "
                     "counts and status only before it")
 LAB_PNL_REASON = ("withheld until the group's pre-registered read "
                   "(docs/experiments/lab_README.md, no-peeking rule)")
+STANDALONE_PNL_REASON = "withheld until the study's pre-registered read; counts and status only before it"
 M1_PNL_REASON = ("withheld until M1's read is frozen (docs/experiments/m1_module_sleeves.md, "
                  "operator answer 5); counts only")
 
@@ -78,6 +84,7 @@ _SWITCHES: Dict[str, Tuple[Tuple[str, str], ...]] = {
     "rule_study": (("RULE_STUDIES_ENABLED", "Rule-study shadow ledger"),
                    ("RULE_ARM_SLEEVES_ENABLED", "Entry-rule paper sleeves")),
     "lab": (("PAPER_LAB_LEDGER_ENABLED", "Lab ledger"), ("LAB_SLEEVES_ENABLED", "Lab sleeves")),
+    "standalone_study": (("OPTIONS_SHADOW_ENABLED", "Options study"), ("AGENT_PAPER_ENABLED", "Agent test")),
 }
 
 
@@ -154,6 +161,7 @@ def _blank_row(row_id: str, kind: str, label: str, *, group: Optional[str] = Non
         "verdict": None, "verdict_reason": None,
         "skip_reason": None, "skip_note": None, "skip_session_date": None,
         "arms": [],
+        "facts": [],                     # [{label, value, reason}] operating counts (O1, A1)
         "doc_path": None,
     }
 
@@ -670,6 +678,194 @@ def _lab_section(ex: Optional[Mapping[str, Any]], ex_err: Optional[str], now: da
 
 
 # ---------------------------------------------------------------------------
+# O1 (options shadow book) and A1 (agent paper test)
+# ---------------------------------------------------------------------------
+_CALENDAR_UNKNOWN = "the market calendar could not be read"
+
+
+def _fact(label: str, value: Any, detail: Optional[str] = None, reason: Optional[str] = None) -> Dict[str, Any]:
+    """One operating count. A value that is not a count is null with a reason, never 0."""
+    n = _count(value)
+    if n is None:
+        return {"label": label, "value": None, "reason": reason or "could not be read"}
+    return {"label": label, "value": n, "reason": detail}
+
+
+def _some_dates(days: Any) -> Optional[str]:
+    """The newest five of a list of ISO dates, for a fact's detail line."""
+    kept = [str(d) for d in days or []]
+    if not kept:
+        return None
+    return ("latest: " if len(kept) > 5 else "") + ", ".join(kept[-5:])
+
+
+def _standalone_arm(arm: str, role: str, counts: Optional[Mapping[str, Any]], closed: str, open_: str) -> Dict[str, Any]:
+    return {"arm": arm, "role": role, "n_closed": _count((counts or {}).get(closed)),
+            "n_open": _count((counts or {}).get(open_)), "n_unit": "trades", "status": None,
+            "status_reason": None, "paper_sleeve": None, "verdict": None, "verdict_reason": None}
+
+
+def _standalone_unavailable(row: Dict[str, Any], err: Optional[str]) -> Dict[str, Any]:
+    why = err or "the study's records could not be read"
+    row["status"], row["status_reason"] = "unavailable", why
+    row["counts_reason"] = "counts unavailable: the study's records could not be read"
+    row["readable_on"] = _readable(reason="unknown: the study's records could not be read")
+    return row
+
+
+def _options_row(st: Optional[Mapping[str, Any]], err: Optional[str], enabled: Optional[bool],
+                 today: date) -> Dict[str, Any]:
+    from execution import options_shadow_rules as rules
+
+    row = _blank_row("O1", "standalone_study", "O1: selling SPY options (no cash, no orders)")
+    row["tests"] = ("Whether selling SPY puts, or put spreads, at real quoted prices earns more per trade than "
+                    "holding SPY shares with the same market exposure over the same days.")
+    row["control"] = {"id": None, "label": "SPY shares with the same exposure",
+                      "reason": "fixed when each trade opens, and charged interest on its cost"}
+    row["realized_pnl_reason"] = STANDALONE_PNL_REASON
+    row["doc_path"] = "docs/experiments/o1_options_shadow.md"
+    row["n_unit"] = "trades"
+    row["planned"] = f"{rules.READ_PUT_TRADES} closed put trades"
+    row["reads"] = [{"kind": "verdict", "date": rules.READ_LATEST.isoformat()}]
+    if st is None:
+        return _standalone_unavailable(row, err)
+    arms = st["arms"]
+    row["arms"] = [_standalone_arm(a, "treatment", arms.get(a), "closed", "open") for a in rules.ARMS]
+    row["n_closed"], row["n_open"] = _sum_counts(row["arms"], "n_closed"), _sum_counts(row["arms"], "n_open")
+    puts = _count((arms.get(rules.ARM_PUT) or {}).get("closed"))
+    row["sample"] = _sample(puts, rules.READ_PUT_TRADES, "put trades", "closed put trades needed for the read")
+    exited = sum(int(c["exited"]) for c in arms.values())
+    span = f"{st['first_session']} to {st['last_session']}" if st["snapshots"] else None
+    # The recorder's own misses are lost days, not trade decisions. They also cover days lost
+    # before the first snapshot, which ``missing_sessions`` cannot see.
+    decisions = [m for m in st["missed"] if m["arm"] in rules.ARMS]
+    lost = sorted(set(st["missing_sessions"]) | {m["session"] for m in st["missed"] if m["arm"] not in rules.ARMS})
+    unknown = _CALENDAR_UNKNOWN if st.get("calendar_unknown") else None
+    row["facts"] = [
+        _fact("Days recorded", st["snapshots"], span),
+        _fact("Days missed", None if unknown else len(lost), _some_dates(lost), unknown),
+        _fact("Decisions missed", len(decisions), _some_dates(sorted({m["session"] for m in decisions}))),
+        _fact("Exited, result pending", exited),
+    ]
+    row["readable_on"] = _readable(None, "verdict", rules.READ_LATEST.isoformat(),
+                                   f"after {rules.READ_PUT_TRADES} closed put trades or on the latest date, "
+                                   "whichever comes first")
+    stuck = len(st["needs_operator"])
+    note = (f"{stuck} trade{'s' if stuck != 1 else ''} expired without an official close and "
+            f"need{'' if stuck != 1 else 's'} an operator decision" if stuck else None)
+    if enabled is False:
+        row["status"], row["status_reason"] = "paused", _join("switched off: nothing is recorded or decided", note)
+    elif today < rules.START_DATE:
+        row["status"] = "not_started"
+        row["status_reason"] = _join(f"no trade opens before {rules.START_DATE.isoformat()}",
+                                     "option prices are already being recorded" if st["snapshots"] else None, note)
+    elif (puts is not None and puts >= rules.READ_PUT_TRADES) or today >= rules.READ_LATEST:
+        row["status"], row["status_reason"] = "ready", _join("read point reached; the read has not been run", note)
+        row["readable_on"] = _readable(None, "verdict", rules.READ_LATEST.isoformat(), "read point reached")
+    else:
+        row["status"], row["status_reason"] = "collecting", note
+    return row
+
+
+def _session_after(first: date, sessions: int) -> Optional[date]:
+    """The first trading day after ``sessions`` trading days counted from ``first``
+    (itself included), or None when the market calendar is unknown."""
+    from shared.market_hours import is_nyse_trading_day
+
+    day, left = first, sessions
+    for _ in range(sessions * 2 + 30):
+        trading = is_nyse_trading_day(day)
+        if trading is None:
+            return None
+        if trading:
+            if left <= 0:
+                return day
+            left -= 1
+        day += timedelta(days=1)
+    return None
+
+
+def _agent_row(st: Optional[Mapping[str, Any]], err: Optional[str], enabled: Optional[bool],
+               today: date) -> Dict[str, Any]:
+    from execution.agent_paper_ids import PICKS, TWIN
+
+    row = _blank_row("A1", "standalone_study", "A1: an AI agent's stock picks (paper only)")
+    row["tests"] = ("Whether an AI agent that reads the news picks better from the platform's daily candidates than "
+                    "simply taking the highest scores.")
+    row["control"] = {"id": TWIN, "label": "the twin: same candidates, picked by score",
+                      "reason": "same cash, limits and exits; compared only at the pre-registered read"}
+    row["realized_pnl_reason"] = STANDALONE_PNL_REASON
+    row["doc_path"] = "docs/experiments/a1_agent_picks.md"
+    row["n_unit"] = "trades"
+    if st is None:
+        return _standalone_unavailable(row, err)
+    start = date.fromisoformat(str(st["start"]))
+    usable, needed, health = int(st["marked_sessions"]), int(st["verdict_at"]), int(st["health_check_at"])
+    row["planned"] = (f"{needed} usable days, then a second and last look at {2 * needed} if the first is "
+                      f"inconclusive; an operations-only health check after {health}")
+    row["sample"] = _sample(usable, needed, "usable days", "days on which both arms had a value")
+    activity = st.get("activity") or {}
+    row["arms"] = [_standalone_arm(name, role, activity.get(name), "closed", "open")
+                   for name, role in ((PICKS, "treatment"), (TWIN, "control"))]
+    row["n_closed"], row["n_open"] = _sum_counts(row["arms"], "n_closed"), _sum_counts(row["arms"], "n_open")
+    if row["n_closed"] is None or row["n_open"] is None:
+        row["counts_reason"] = ("no trades before the start" if today < start else
+                                f"the agent ledger is {st['activity_error']}" if st.get("activity_error") else
+                                "the agent ledger could not be opened, or has not been created yet")
+    unknown = _CALENDAR_UNKNOWN if st.get("calendar_unknown") else None
+
+    def days(label: str, values: List[str]) -> Dict[str, Any]:
+        return _fact(label, None if unknown else len(values), _some_dates(sorted(values)), unknown)
+
+    no_value = {str(m["date"]) for m in st["null_marks"]} | set(st["missed_marks"])
+    no_value.discard(today.isoformat())  # today's value is retried until the close
+    row["facts"] = [
+        days("Days without a usable value", list(no_value)),
+        days("Days without a valid answer", st["missed_decisions"]),
+        days("Answers not used", st["decisions_not_used"]),
+    ]
+    if usable >= needed:
+        row["readable_on"] = _readable(None, "verdict", None, "read point reached")
+    else:
+        marked_today = any(s["date"] == today.isoformat() and s["marked"] for s in st["sessions"])
+        first = max(start, today + timedelta(days=1) if marked_today else today)
+        dates = {kind: _session_after(first, n - usable)
+                 for kind, n in (("health check", health), ("verdict", needed)) if n > usable}
+        row["reads"] = [{"kind": k, "date": d.isoformat()} for k, d in dates.items() if d is not None]
+        verdict = dates["verdict"]
+        row["readable_on"] = _readable(
+            verdict.isoformat() if verdict else None, "verdict", None,
+            "projected; every day without a usable value moves it a day later" if verdict else _CALENDAR_UNKNOWN)
+    if enabled is False:
+        row["status"], row["status_reason"] = "paused", "switched off: no picks, orders or exits"
+    elif today < start:
+        row["status"], row["status_reason"] = "not_started", f"starts {start.isoformat()}"
+    elif usable >= needed:
+        row["status"], row["status_reason"] = "ready", "read point reached; the read has not been run"
+    else:
+        row["status"] = "collecting"
+    return row
+
+
+def _standalone_section(payloads: Mapping[str, Any], errors: Mapping[str, Optional[str]], now: datetime,
+                        switches: List[Mapping[str, Any]]) -> Dict[str, Any]:
+    from shared.market_hours import et_session_date
+
+    today = et_session_date(now)
+    on = {s["setting"]: s["enabled"] for s in switches}
+    rows = []
+    for source, setting, build in (("options_shadow", "OPTIONS_SHADOW_ENABLED", _options_row),
+                                   ("agent_paper", "AGENT_PAPER_ENABLED", _agent_row)):
+        try:
+            row = build(payloads.get(source), errors.get(source), on.get(setting), today)
+        except Exception as exc:  # noqa: BLE001 -- one study never blanks the other
+            logger.warning("lab scoreboard: %s row failed: %s", source, exc)
+            row = build(None, _err(exc), on.get(setting), today)
+        rows.append(row)
+    return _section("standalone_study", rows)
+
+
+# ---------------------------------------------------------------------------
 # composition
 # ---------------------------------------------------------------------------
 def _switches(read: Callable[[str], Any]) -> Dict[str, List[Dict[str, Any]]]:
@@ -702,7 +898,7 @@ def build_scoreboard(payloads: Mapping[str, Any], errors: Mapping[str, Optional[
                      now: Optional[datetime] = None,
                      switch_reader: Optional[Callable[[str], Any]] = None) -> Dict[str, Any]:
     """Compose the payload from already-loaded source payloads (``experiments``,
-    ``rule_studies``, ``module_targets``). ``errors[name]`` is a source's failure
+    ``rule_studies``, ``module_targets``, ``options_shadow``, ``agent_paper``). ``errors[name]`` is a source's failure
     reason (None when it loaded). Pure but for ``switch_reader`` (default: ``settings``)."""
     now = now or datetime.now(timezone.utc)
     ex, ex_err = payloads.get("experiments"), errors.get("experiments")
@@ -715,6 +911,7 @@ def build_scoreboard(payloads: Mapping[str, Any], errors: Mapping[str, Optional[
         rs_err, rs = rs_err or str(rs["error"]), None
     targets, targets_err = payloads.get("module_targets"), errors.get("module_targets")
 
+    switches = _switches(switch_reader or _settings_reader())
     sections: List[Dict[str, Any]] = []
     builders: List[Tuple[str, Callable[[], Dict[str, Any]]]] = [
         ("main_pipeline", lambda: _main_section(ex, ex_err)),
@@ -722,8 +919,8 @@ def build_scoreboard(payloads: Mapping[str, Any], errors: Mapping[str, Optional[
         ("module_sleeve", lambda: _module_section(ex, ex_err, targets, targets_err)),
         ("rule_study", lambda: _rule_section(ex, rs, rs_err, now)),
         ("lab", lambda: _lab_section(ex, ex_err, now, payloads.get("lab_decided"), errors.get("lab_decided"))),
+        ("standalone_study", lambda: _standalone_section(payloads, errors, now, switches["standalone_study"])),
     ]
-    switches = _switches(switch_reader or _settings_reader())
     for kind, build in builders:
         try:
             sec = build()
@@ -736,6 +933,9 @@ def build_scoreboard(payloads: Mapping[str, Any], errors: Mapping[str, Optional[
         "experiments": {"ok": ex is not None and not ex_err, "reason": ex_err},
         "rule_studies": {"ok": rs is not None and not rs_err, "reason": rs_err},
         "module_targets": {"ok": targets is not None and not targets_err, "reason": targets_err},
+        **{name: {"ok": payloads.get(name) is not None and not errors.get(name),
+                  "reason": errors.get(name) or (None if payloads.get(name) is not None else "not loaded")}
+           for name in ("options_shadow", "agent_paper")},
     }
     return _json_safe({
         "generated_at": now.astimezone(timezone.utc).isoformat(),
@@ -799,9 +999,19 @@ def compute_lab_scoreboard(*, now: Optional[datetime] = None) -> Dict[str, Any]:
 
             return _le.decided_groups(_s.OUTPUT_DIR)
 
+        def _options_shadow() -> Any:
+            from execution.options_shadow_status import read_status
+
+            return read_status(now)
+
+        def _agent_paper() -> Any:
+            from execution import agent_paper as _ap
+
+            return _ap.status(now=now)
+
         loaders: Dict[str, Callable[[], Any]] = {
             "experiments": _experiments, "rule_studies": _rule_studies, "module_targets": _targets,
-            "lab_decided": _lab_decided}
+            "lab_decided": _lab_decided, "options_shadow": _options_shadow, "agent_paper": _agent_paper}
         payloads: Dict[str, Any] = {}
         errors: Dict[str, Optional[str]] = {}
         for name, load in loaders.items():

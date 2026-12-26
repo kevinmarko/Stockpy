@@ -1,0 +1,183 @@
+# Paper lab: dated candidate list (the names price_bars lacks), for tests registered from 2026-12-24 on.
+# Read by validation/lab_candidates.py. Method and limits: docs/experiments/lab_README.md, note of 2026-12-24.
+# first_listed: the first January (2008 on) Wikipedia's S&P 500 list held the name; it is not a candidate before then.
+# ending: trading | taken_over (last price kept) | converted (became another security, last price kept) | failed (-100%).
+# SBNY is 'trading': the failed bank's shares went over the counter under the same ticker, so its real prices book the loss.
+# ended: the last regular trading day, recalled and spot-checked, NOT the price record: the last vendor bar decides, and
+# must fall within 45 days of it, or the vendor's bars belong to another company and the name is rejected.
+symbol,company,first_listed,ending,ended
+AAP,Advance Auto Parts,2016,trading,
+ABMD,Abiomed,2019,taken_over,2022-12-21
+ADT,ADT Corp,2013,taken_over,2016-04-29
+AET,Aetna Inc,2008,taken_over,2018-11-28
+AGN,Allergan (was Actavis),2008,taken_over,2020-05-08
+AIV,Apartment Investment & Management,2008,trading,
+ALK,Alaska Air Group,2017,trading,
+ALXN,Alexion Pharmaceuticals,2013,taken_over,2021-07-20
+AN,AutoNation Inc,2008,trading,
+ANDV,Andeavor,2009,taken_over,2018-09-28
+ANSS,Ansys,2018,taken_over,2025-07-16
+ARG,Airgas Inc,2011,taken_over,2016-05-20
+ATVI,Activision Blizzard,2016,taken_over,2023-10-12
+AVP,Avon Products,2008,taken_over,2020-01-03
+AYI,Acuity Brands Inc,2017,trading,
+BBBY,Bed Bath & Beyond,2008,failed,2023-05-02
+BBWI,"Bath & Body Works, Inc.",2014,trading,
+BCR,Bard (C.R.) Inc.,2008,taken_over,2017-12-28
+BFH,Bread Financial (was Alliance Data),2014,trading,
+BHF,Brighthouse Financial Inc,2018,trading,
+BRCM,Broadcom Corporation,2008,taken_over,2016-01-29
+BWA,BorgWarner,2012,trading,
+BXLT,Baxalta,2016,taken_over,2016-06-02
+CA,"CA, Inc.",2008,taken_over,2018-11-02
+CAM,Cameron International Corp.,2009,taken_over,2016-04-01
+CE,Celanese,2019,trading,
+CELG,Celgene Corp.,2008,taken_over,2019-11-20
+CERN,Cerner,2011,taken_over,2022-06-07
+CMA,Comerica,2008,taken_over,2026-01-30
+COL,Rockwell Collins,2008,taken_over,2018-11-26
+COTY,"Coty, Inc",2017,trading,
+CPGX,Columbia Pipeline Group Inc,2016,taken_over,2016-07-01
+CPRI,Capri Holdings,2014,trading,
+CSRA,CSRA Inc.,2016,taken_over,2018-04-02
+CTLT,Catalent,2021,taken_over,2024-12-17
+CTRA,Coterra,2009,taken_over,2026-05-06
+CTXS,Citrix Systems,2008,taken_over,2022-09-29
+CVC,Cablevision Systems Corp.,2012,taken_over,2016-06-20
+CXO,Concho Resources,2017,taken_over,2021-01-15
+CZR,Caesars Entertainment,2022,trading,
+DAY,Dayforce,2022,taken_over,2026-02-03
+DFS,Discover Financial,2009,taken_over,2025-05-16
+DISH,Dish Network,2018,taken_over,2023-12-29
+DNB,Dun & Bradstreet,2009,taken_over,2019-02-08
+DNR,Denbury Resources Inc.,2010,failed,2020-09-18
+DO,Diamond Offshore Drilling,2010,failed,2020-04-27
+DRE,Duke Realty,2018,taken_over,2022-09-30
+DXC,DXC Technology,2008,trading,
+EA,Electronic Arts,2012,taken_over,2026-08-03
+EMC,EMC Corp.,2008,taken_over,2016-09-06
+ENDP,Endo International,2016,failed,2022-08-25
+ENPH,Enphase Energy,2022,trading,
+EPAM,EPAM Systems,2022,trading,
+ESRX,Express Scripts,2008,taken_over,2018-12-20
+ETFC,E*Trade,2008,taken_over,2020-10-01
+ETSY,Etsy,2021,trading,
+EVHC,Envision Healthcare,2017,taken_over,2018-10-10
+FBIN,Fortune Brands Innovations,2017,trading,
+FISV,Fiserv,2008,trading,
+FL,Foot Locker Inc,2017,taken_over,2025-09-05
+FLIR,FLIR Systems,2010,taken_over,2021-05-13
+FLR,Fluor Corp.,2008,trading,
+FLS,Flowserve Corporation,2009,trading,
+FMC,FMC Corporation,2010,trading,
+FOSL,"Fossil, Inc.",2013,trading,
+FRC,First Republic Bank,2019,failed,2023-04-28
+FTR,Frontier Communications,2009,failed,2020-04-24
+GAP,Gap Inc.,2008,trading,
+GAS,AGL Resources Inc.,2008,taken_over,2016-06-30
+GGP,General Growth Properties Inc.,2009,taken_over,2018-08-27
+GMCR,Keurig Green Mountain,2015,taken_over,2016-03-02
+GME,GameStop Corp.,2009,trading,
+GNW,Genworth Financial Inc.,2008,trading,
+GT,Goodyear Tire & Rubber,2008,trading,
+HAR,Harman Int'l Industries,2008,taken_over,2017-03-10
+HBI,Hanesbrands Inc,2016,taken_over,2025-11-28
+HES,Hess Corporation,2008,taken_over,2025-07-17
+HOG,Harley-Davidson,2008,trading,
+HOLX,Hologic,2017,taken_over,2026-04-06
+HOT,Starwood Hotels & Resorts,2008,taken_over,2016-09-22
+HRB,H&R Block,2008,trading,
+INFO,IHS Markit,2018,taken_over,2022-02-25
+IPG,Interpublic Group of Companies (The),2008,taken_over,2025-11-26
+IPGP,IPG Photonics,2019,trading,
+JEF,Jefferies Financial Group,2009,trading,
+JNPR,Juniper Networks,2008,taken_over,2025-07-01
+JOY,Joy Global Inc.,2012,taken_over,2017-04-05
+JWN,Nordstrom,2008,taken_over,2025-05-19
+K,Kellanova,2008,taken_over,2025-12-10
+KMX,CarMax,2011,trading,
+KSS,Kohl's Corp.,2008,trading,
+KSU,Kansas City Southern,2014,taken_over,2021-12-13
+LEG,Leggett & Platt,2008,taken_over,2026-08-25
+LKQ,LKQ Corporation,2017,trading,
+LLL,L-3 Communications Holdings,2008,taken_over,2019-06-28
+LLTC,Linear Technology Corp.,2008,taken_over,2017-03-10
+LM,Legg Mason,2008,taken_over,2020-07-31
+LNC,Lincoln Financial,2008,trading,
+LUMN,Lumen Technologies,2008,trading,
+LVLT,Level 3 Communications,2015,taken_over,2017-10-31
+LW,Lamb Weston,2019,trading,
+M,Macy's Inc.,2008,trading,
+MAC,Macerich,2014,trading,
+MAT,Mattel Inc.,2008,trading,
+MHK,Mohawk Industries,2014,trading,
+MJN,Mead Johnson,2011,taken_over,2017-06-15
+MNK,Mallinckrodt Plc,2015,failed,2020-10-12
+MOH,Molina Healthcare,2023,trading,
+MON,Monsanto Co.,2008,taken_over,2018-06-06
+MRO,Marathon Oil,2008,taken_over,2024-11-21
+MTCH,Match Group,2022,trading,
+MXIM,Maxim Integrated Products Inc,2008,taken_over,2021-08-25
+NBL,Noble Energy Inc,2009,taken_over,2020-10-02
+NFX,Newfield Exploration Co,2012,taken_over,2019-02-13
+NKTR,Nektar Therapeutics,2019,trading,
+NLSN,Nielsen Holdings,2014,taken_over,2022-10-11
+OGN,Organon & Co.,2022,taken_over,2026-12-10
+OI,Owens-Illinois Inc,2010,trading,
+PAYC,Paycom,2021,trading,
+PBCT,People's United Financial,2010,taken_over,2022-04-01
+PBI,Pitney-Bowes,2008,trading,
+PCL,Plum Creek Timber Co.,2008,taken_over,2016-02-19
+PCP,Precision Castparts,2008,taken_over,2016-01-29
+PDCO,Patterson Companies,2008,taken_over,2025-04-16
+PENN,Penn National Gaming,2022,trading,
+POM,Pepco Holdings Inc.,2009,taken_over,2016-03-23
+PVH,PVH,2014,trading,
+PXD,Pioneer Natural Resources,2009,taken_over,2024-05-02
+QEP,QEP Resources,2011,taken_over,2021-03-16
+QRVO,Qorvo,2016,taken_over,2026-10-02
+RAI,Reynolds American Inc.,2008,taken_over,2017-07-24
+RHT,Red Hat Inc.,2010,taken_over,2019-07-08
+RTN,Raytheon Co.,2008,taken_over,2020-04-02
+SBNY,Signature Bank,2022,trading,
+SCG,SCANA Corp,2010,taken_over,2018-12-31
+SE,Spectra Energy Corp.,2008,taken_over,2017-02-24
+SEDG,SolarEdge,2022,trading,
+SEE,Sealed Air,2008,taken_over,2026-04-08
+SIG,Signet Jewelers,2016,trading,
+SIVB,SVB Financial,2019,failed,2023-03-09
+SNI,Scripps Networks Interactive Inc.,2009,taken_over,2018-03-06
+SPLS,Staples Inc.,2008,taken_over,2017-09-12
+SRCL,Stericycle Inc,2010,taken_over,2024-11-01
+STI,SunTrust Banks,2008,taken_over,2019-12-06
+STJ,St Jude Medical,2008,taken_over,2017-01-04
+SWN,Southwestern Energy,2009,taken_over,2024-09-30
+TDC,Teradata Corp.,2009,trading,
+TE,TECO Energy,2008,taken_over,2016-06-30
+TFX,Teleflex,2020,trading,
+TGNA,"Tegna, Inc.",2008,taken_over,2026-03-18
+TIF,Tiffany & Co.,2008,taken_over,2021-01-06
+TNL,Travel + Leisure (was Wyndham Worldwide),2008,trading,
+TRIP,TripAdvisor,2012,trading,
+TSS,Total System Services,2009,taken_over,2019-09-17
+TWC,Time Warner Cable Inc.,2010,taken_over,2016-05-17
+TWTR,Twitter,2019,taken_over,2022-10-27
+TWX,Time Warner Inc.,2008,taken_over,2018-06-14
+UAA,Under Armour (Class A),2017,trading,
+UNM,Unum Group,2008,trading,
+VAR,Varian Medical Systems,2008,taken_over,2021-04-14
+VFC,VF Corporation,2008,trading,
+VNO,Vornado Realty Trust,2008,trading,
+VNT,Vontier,2021,trading,
+WBA,Walgreens Boots Alliance,2015,taken_over,2025-08-27
+WCG,WellCare,2019,taken_over,2020-01-22
+WFM,Whole Foods Market,2012,taken_over,2017-08-25
+WHR,Whirlpool Corporation,2008,trading,
+WIN,Windstream Communications,2008,failed,2019-03-05
+WU,Western Union Co,2008,trading,
+XEC,Cimarex Energy,2015,taken_over,2021-10-01
+XL,XL Capital,2008,taken_over,2018-09-11
+XLNX,Xilinx,2008,taken_over,2022-02-11
+XRX,Xerox,2008,trading,
+YHOO,Yahoo Inc.,2008,converted,2017-06-16
+ZION,Zions Bancorporation,2008,trading,

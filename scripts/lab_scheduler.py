@@ -1,7 +1,7 @@
 """The paper lab's nightly read scheduler (operator decision, 2026-11-27:
 "Auto-run and push"; plan ``.claude/study_automation_implementation_plan.md`` B).
 
-Each pass, for every lab group that has code, in order:
+Each pass, for every lab group that has code, in order (after step 5, which goes first):
 
 1. **Coverage first.** A group with a ``--coverage-only`` pass and no frozen
    coverage runs it and freezes the output, write-once, to
@@ -29,9 +29,14 @@ Each pass, for every lab group that has code, in order:
 L9's own benchmark read is frozen once every group that can read has.
 
 5. **The paper-lab sleeve stage** (``scripts/lab_sleeve_build.py``, lab plan C1
-   PR 1): eligibility on the gate only, target books on signal nights, dated
-   universe snapshots, the replay twin and the marks, then the three safety
-   stops (PR 2; a pause is pushed at high priority). It places no order.
+   PR 1): runs **before** steps 1 to 4, so a slow read never costs the sleeves
+   their marks (an unmarked sleeve places no orders), and once more after them
+   when a read froze in this pass. It covers eligibility on the gate only,
+   target books on signal nights, dated universe snapshots, the replay twin and
+   the marks, then the three safety stops (PR 2; a pause is pushed at high priority). It places no order.
+6. **The F1/F2 live shadows** (:meth:`Scheduler.run_shadow_stages`, from
+   2027-01-01): forecasts and price bands recorded ahead of their outcomes, in
+   their own database. Measurement only.
 
 Every run uses one universe and one end date per group: the candidate list is
 snapshot once to ``lab_studies/lab_candidates.txt`` (write-once), and the end
@@ -40,10 +45,17 @@ come from the FMP bar store (``data/eod_bar_store.py``, PR 2b; the pass runs
 at 02:30 ET, inside the bulk hours its admitted job needs): an incomplete
 manifest fails the run (exit 75 or 1), which is retried next pass. The
 per-family bar snapshots and the end-keyed facts caches live under
-``LOCAL_DATA_ROOT/lab_caches/scheduler``; waves 2 and 3's end-keyed caches are pruned
+``LOCAL_DATA_ROOT/lab_caches/scheduler``; every group's end-keyed caches are pruned
 to the newest few at the end of each pass (the one a coverage record's ``end``
-names is always kept). With ``--output-dir`` and no ``--cache-dir`` none of them
-is pruned: that output dir's records say nothing about the shared cache.
+names is always kept, and an unreadable record deletes nothing of its group). That
+file also gets a ``.keep`` mark beside it (``lab_files.keep_dated_cache``), so a run
+on another ``OUTPUT_DIR`` that shares the cache folder keeps it too. Every pass but a
+dry run writes marks: at the coverage freeze (no record is frozen if a mark cannot be
+written), at pass start for every record already there, and before pruning. (The
+sleeve builder run on its own marks L7 only when it reaches L7's rows.) With
+``--output-dir`` and no ``--cache-dir`` nothing is pruned, here or by the sleeve
+stage, since the shared cache may hold files that output dir's records cannot name;
+marks are still written.
 
 Nothing here is adopted, ordered or sized: the reads write files under
 ``OUTPUT_DIR/lab_studies`` only, and the sleeve stage writes files under
@@ -96,11 +108,10 @@ LOTTERY = "l9"
 BARS_FAMILY = {"l1": "from2005", "l5": "from2005", "l6": "from2005", "l9": "from2005",
                "l3": "from2009", "l8": "from2009", "l7": "from2004"}
 #: Extra per-study caches: (lab_backtest flag, cache name).
-EXTRA_CACHES = {"l3": ("--facts-cache", "l3_facts"), "l8": ("--facts-cache", "l8_facts"),
+EXTRA_CACHES = {"l3": ("--facts-cache", "l3_facts"), "l8": ("--facts-cache", "l8_facts_v2"),
                 "l7": ("--events-cache", "l7_events")}
-#: Further per-study caches beyond EXTRA_CACHES: L8's FMP market values for its
-#: share-class screen (l8_value.md, dated note of 2026-11-30).
-MORE_CACHES = {"l8": (("--mcap-cache", "l8_mcaps"),)}
+#: Further per-study caches beyond EXTRA_CACHES: (flag, cache name) pairs.
+MORE_CACHES: Dict[str, Tuple[Tuple[str, str], ...]] = {}
 
 # --- L4 (ETF trend vs 60/40; operator OK 2026-11-30), appended so the entries
 # above stay untouched. Its stock bars (guard B's equal-weight book) are the
@@ -119,7 +130,7 @@ SNAPSHOT_CACHES: Dict[str, Tuple[str, str]] = {"l4": ("--etf-bars-cache", "l4_et
 # ratio frames have their own cache (never L3's file).
 GROUP_ORDER += ("l2",)
 BARS_FAMILY["l2"] = "from2009"
-EXTRA_CACHES["l2"] = ("--facts-cache", "l2_facts")
+EXTRA_CACHES["l2"] = ("--facts-cache", "l2_facts_v2")
 #: Per-study cooling days between a frozen coverage and its read, on top of
 #: the global ``LAB_COVERAGE_COOLING_DAYS`` (the larger of the two applies).
 #: L2: 7 calendar days, so the operator can read its coverage push first
@@ -177,6 +188,29 @@ MORE_CACHES["l15"] = (("--events-peer-cache", "l13_events"),)
 STORE_FILES["l15"] = (("--events-store", "l7_events_store.json"),)
 EXTRA_CACHES["l16"] = ("--dividends-cache", "l16_dividends")
 # --- end wave 3
+
+#: The F1/F2 live shadows as (module, function). F2 (seconds) and F1's bar
+#: top-up go first: behind a long read they could miss the 04:00 ET bulk-job
+#: cut or the 09:30 open. F1's fits (up to an hour) wait for the sleeves.
+SHADOWS_EARLY = (("forecasting.forecast_band_shadow", "scheduler_stage"), ("validation.lab_vol_shadow", "prepare"))
+SHADOWS_LATE = (("validation.lab_vol_shadow", "scheduler_stage"),)
+
+
+def may_prune_caches(output_dir_arg: Optional[Path], cache_dir_arg: Optional[Path]) -> bool:
+    """Whether a CLI run may prune its cache dir, from the raw ``--output-dir`` and ``--cache-dir``: not
+    with ``--output-dir`` alone, whose coverage records say nothing about the shared default cache. An
+    ``OUTPUT_DIR`` set by env or ``.env`` is not seen here; the caches' ``.keep`` marks cover that."""
+    return output_dir_arg is None or cache_dir_arg is not None
+
+
+def dated_stems(study: str) -> List[str]:
+    """The stems of ``study``'s own end-keyed caches (``<stem>_<end>.pkl``): those it marks and
+    prunes. One that another group owns (L15 reads L13's) is left to that group."""
+    others = {name for other, (_, name) in EXTRA_CACHES.items() if other != study}
+    stems = [name for _, name in MORE_CACHES.get(study, ()) if name not in others]
+    if study in EXTRA_CACHES:
+        stems.append(EXTRA_CACHES[study][1])
+    return stems
 
 
 def carries_own_lottery(study: str) -> bool:
@@ -330,12 +364,12 @@ class Scheduler:
     dry_run: bool = False
     candidates_reader: Optional[Callable[[], List[str]]] = None
     #: The paper-lab sleeve builder stage (``scripts/lab_sleeve_build.py``,
-    #: lab plan C1 PR 1), run after the reads; None = the real one.
+    #: lab plan C1 PR 1), run before the reads; None = the real one.
     sleeve_stage: Optional[Callable[["Scheduler"], List[Any]]] = None
     #: The running code's revision; ``None`` = unknown (a refused read is then always retried).
     revision: Callable[[], Optional[str]] = code_revision
-    #: Off when ``cache_dir`` may serve another output dir's reads: the dates to
-    #: protect come from the coverage records under ``output_dir`` only.
+    #: Off when the cache may serve another output dir's reads, whose needs this
+    #: run's records cannot name; marks are still written.
     prune_caches: bool = True
     events: List[Event] = field(default_factory=list)
 
@@ -345,7 +379,7 @@ class Scheduler:
         return Path(self.output_dir) / "lab_studies"
 
     def coverage_path(self, study: str) -> Path:
-        return self.studies_dir / f"{file_name(study)}_coverage.json"
+        return lab_guards.coverage_path(self.output_dir, file_name(study))
 
     def read_path(self, study: str) -> Path:
         return lab_guards.frozen_path(self.output_dir, file_name(study))
@@ -546,6 +580,11 @@ class Scheduler:
         record = {"study": file_name(study), "frozen_at": self.now_utc.isoformat(), "end": end.isoformat(),
                   "exit_code": code, "short_rebalances": short, "argv": argv, "report": rep}
         path = self.coverage_path(study)
+        # Mark first: a pass that dies after the freeze must not leave its cache unmarked, and a
+        # mark that cannot be written raises, so no record is frozen and the next pass retries.
+        # Not before the run above: a pass that freezes nothing leaves no permanent mark.
+        for stem in dated_stems(study):
+            lab_files.keep_dated_cache(self.cache_dir, stem, end.isoformat())
         wrote = write_once(path, json.dumps(bt._jsonable(record), indent=2, sort_keys=True))
         self.coverage_pending_path(study).unlink(missing_ok=True)
         if not wrote:
@@ -742,8 +781,10 @@ class Scheduler:
 
     def log_pit_abort(self, study: str, rep: Dict[str, Any]) -> None:
         """Operator decision, 2026-12-02: L8's point-in-time check aborted, so the
-        read is refused (nothing written). An abort is FMP's data, not a transient
-        gap, so it is recorded once (write-once marker, one guards-log line
+        read is refused (nothing written). Only the FMP market-value check of
+        2026-11-30 returned ``abort``; L8's share check of 2026-12-22 never does,
+        so a marker on disk is from the old check and is removed by hand when the
+        new one is deployed. An abort is recorded once (write-once marker, one guards-log line
         ``"<file> freeze refused (pit abort)"``, one error push) and later passes
         skip the group without re-fetching, until the operator removes the marker."""
         pit = rep.get("pit_check") if isinstance(rep.get("pit_check"), dict) else {}
@@ -758,7 +799,7 @@ class Scheduler:
                                          "trigger": f"{file_name(study)} freeze refused (pit abort)",
                                          "reasons": reasons}, sort_keys=True) + "\n")
         self.emit(Event(study, "error", push=first, detail=(
-            "freeze refused: the point-in-time check of FMP's market values aborted "
+            "freeze refused: the point-in-time check aborted "
             f"({'; '.join(reasons) or 'no reason recorded'}); nothing frozen. Not retried automatically: "
             "bring to the operator")))
 
@@ -769,20 +810,20 @@ class Scheduler:
         return self.studies_dir / f".pit_release_{file_name(study)}"
 
     def log_pit_review(self, study: str, rep: Dict[str, Any]) -> None:
-        """L8's PIT check said ``bring_to_operator`` (thin market-value coverage): the
-        read is not frozen and is held for the operator. Recorded once (write-once
+        """L8's share check said ``bring_to_operator`` (too many names removed or
+        unchecked in some year): the read is not frozen and is held for the operator. Recorded once (write-once
         ``.pit_review_<file>`` marker with the verdict, reasons and the by-year table,
         one ``"<file> freeze refused (pit coverage, with the operator)"`` guards-log
         line, one error push naming the thin years); later passes skip the group
         until ``--release-pit-coverage`` writes the release. Never released automatically."""
         pit = rep.get("pit_check") if isinstance(rep.get("pit_check"), dict) else {}
         reasons = [str(r) for r in (pit.get("reasons") or [])]
-        table = rep.get("mv_check_by_year") if isinstance(rep.get("mv_check_by_year"), list) else []
+        table = rep.get("share_check_by_year") if isinstance(rep.get("share_check_by_year"), list) else []
         first = False
         if not self.dry_run:
             first = write_once(self.pit_review_marker(study), json.dumps(
                 {"at": self.now_utc.isoformat(), "verdict": "bring_to_operator", "reasons": reasons,
-                 "mv_check_by_year": table}, sort_keys=True))
+                 "share_check_by_year": table}, sort_keys=True))
             if first:
                 with open(self.studies_dir / LOG_FILE, "a", encoding="utf-8") as fh:
                     fh.write(json.dumps({"at": self.now_utc.isoformat(),
@@ -790,7 +831,7 @@ class Scheduler:
                                                     "with the operator)",
                                          "reasons": reasons}, sort_keys=True) + "\n")
         self.emit(Event(study, "error", push=first, detail=(
-            "freeze held: the point-in-time check flagged thin FMP market-value coverage "
+            "freeze held: the share check flagged thin coverage "
             f"({'; '.join(reasons) or 'no reason recorded'}); nothing frozen. Not retried until the "
             f"operator runs --release-pit-coverage {study}")))
 
@@ -967,36 +1008,51 @@ class Scheduler:
         else:
             self.emit(Event(LOTTERY, "error", f"L9's read did not freeze (exit {code}); retried next pass"))
 
+    def mark_recorded_caches(self) -> None:
+        """Keep marks for the caches every existing coverage record names, at the start of a pass:
+        a record whose marks were never written (a crash, a freeze by older code) gets them before
+        anything can die or prune. Written with ``prune_caches`` off too; not on a dry run. A failure
+        for one study is logged, and never fails the pass or stops the others."""
+        if self.dry_run:
+            return
+        for study in GROUP_ORDER:
+            try:
+                stems = dated_stems(study)
+                if stems:
+                    lab_files.keep_record_caches(self.cache_dir, self.coverage_path(study), stems)
+            except Exception as exc:  # noqa: BLE001 -- the end-of-pass pruning retries it
+                logger.warning("%s: keep marks not written (%s)", study, exc)
+
     def prune_group_caches(self) -> None:
-        """Batch review 32 br024: keep only the newest few of each wave-2 and wave-3 group's dated
-        caches (``lab_files.prune_dated_caches``, L7's retention). ``--freeze`` finds its cache by the
+        """Batch review 32 br024 and its follow-up: keep only the newest few of each group's dated
+        caches, every wave's (``lab_files.prune_dated_caches``). ``--freeze`` finds its cache by the
         coverage record's ``end``, so that file is always kept (pending or already read), and so is the
         file of the end a refused wave-3 coverage pass pinned (:meth:`coverage_end`): its retry fetches
         only what failed. A group prunes only its own caches: L15 also reads L13's, whose needed date
-        only L13's record knows. A record file that exists but gives no readable ``end`` deletes nothing
-        of that group, and an unknown pinned end deletes nothing at all. Does nothing on a dry run or
-        with ``prune_caches`` off. Never fails the pass."""
-        if self.dry_run or not self.prune_caches:
+        only L13's record knows. Before pruning, each of the group's caches gets a keep mark for its
+        record's ``end`` (not the current or the pinned end), which protects it from runs that see other
+        records. A record file that exists but gives no readable ``end``, or a mark that cannot be written,
+        deletes nothing of that group, and an unknown current end deletes nothing at all. With
+        ``prune_caches`` off the marks are still written (marking only protects, and this run may have
+        frozen a coverage into the shared cache) and nothing is deleted. A dry run does neither. Never
+        fails the pass."""
+        if self.dry_run:
             return
-        try:
-            current = pinned_end(self.now_utc).isoformat()
-        except Exception as exc:  # noqa: BLE001 -- the current end is unknown: delete nothing
-            logger.warning("caches not pruned (%s)", exc)
-            return
+        current: Optional[str] = None
+        if self.prune_caches:
+            try:
+                current = pinned_end(self.now_utc).isoformat()
+            except Exception as exc:  # noqa: BLE001 -- the current end is unknown: delete nothing
+                logger.warning("caches not pruned (%s)", exc)
         for study in GROUP_ORDER:
-            if not carries_own_lottery(study):
-                continue
-            others = {name for other, (_, name) in EXTRA_CACHES.items() if other != study}
-            stems = [name for _, name in MORE_CACHES.get(study, ()) if name not in others]
-            if study in EXTRA_CACHES:
-                stems.append(EXTRA_CACHES[study][1])
+            stems = dated_stems(study)
             if not stems:
                 continue
             try:
-                # Only a missing file means no date is needed: a file holding ``null`` parses to None.
-                needed = [self.coverage_end(study).isoformat()]
-                if self.coverage_path(study).exists():
-                    needed.append(date.fromisoformat(self.coverage_record(study)["end"]).isoformat())
+                frozen = lab_files.keep_record_caches(self.cache_dir, self.coverage_path(study), stems)
+                if current is None:
+                    continue
+                needed = [self.coverage_end(study).isoformat(), *frozen]
             except Exception as exc:  # noqa: BLE001 -- the needed date is unknown: delete nothing
                 logger.warning("%s: caches not pruned (%s)", study, exc)
                 continue
@@ -1006,6 +1062,12 @@ class Scheduler:
                     logger.info("%s: pruned %d stale cache(s): %s", study, len(removed), ", ".join(sorted(removed)))
 
     def run_pass(self) -> List[Event]:
+        self.mark_recorded_caches()
+        self.run_shadow_stages(SHADOWS_EARLY)
+        # Before the reads: a sleeve with no mark for the last session places no orders the next day,
+        # and a read can run for hours, past the 04:00 ET bulk-job cut and the 09:30 open.
+        self.run_sleeve_stage()
+        froze = False
         try:
             guard_start, guard_why = self.lottery_start()
         except Exception as exc:  # noqa: BLE001
@@ -1037,6 +1099,7 @@ class Scheduler:
                     self.emit(Event(study, "waiting", guard_why or "L9's common start unknown", push=False))
                     continue
                 if self.freeze_read(study, end, guard_start):
+                    froze = True
                     self.finish_group(study)
             except Exception as exc:  # noqa: BLE001 -- one group's problem never stops the pass
                 logger.error("%s failed: %s", study, exc, exc_info=True)
@@ -1052,15 +1115,28 @@ class Scheduler:
             except Exception as exc:  # noqa: BLE001 -- never stops the pass or the other family
                 logger.error("%s family-final guards failed: %s", lab_guards.family_label(family), exc, exc_info=True)
                 self.emit(Event(family, "error", f"{type(exc).__name__}: {exc}"))
-        self.run_sleeve_stage()
+        if froze:
+            # A read frozen this pass is decided (eligibility, first targets) the same night. The
+            # stage's records are write-once or insert-if-absent, so this run only adds what is new.
+            self.run_sleeve_stage(repeat=True)
+        self.run_shadow_stages(SHADOWS_LATE)
         self.prune_group_caches()
         return self.events
 
-    def run_sleeve_stage(self) -> None:
-        """The paper-lab sleeves' nightly stage, after the reads: eligibility
+    def run_sleeve_stage(self, *, repeat: bool = False) -> None:
+        """The paper-lab sleeves' nightly stage, before the reads: eligibility
         (gate only), target books on signal nights, dated universe snapshots, the
         replay twin and the marks (``scripts/lab_sleeve_build.py``). It places no
-        order. A failure is an error event, never a failed pass for the reads."""
+        order. A failure is an error event, never a failed pass for the reads.
+
+        ``repeat`` is the second run of a pass that froze a read: an event the
+        first run already emitted, word for word, is not emitted (or pushed) again."""
+        seen = {(e.kind, e.detail) for e in self.events if e.study == "sleeves"} if repeat else set()
+
+        def emit(event: Event) -> None:
+            if (event.kind, event.detail) not in seen:
+                self.emit(event)
+
         try:
             stage = self.sleeve_stage
             if stage is None:
@@ -1069,10 +1145,25 @@ class Scheduler:
                 stage = lab_sleeve_build.scheduler_stage
             for ev in stage(self) or []:
                 kind = "error" if ev.kind == "error" else f"sleeves_{ev.kind}"
-                self.emit(Event("sleeves", kind, f"{ev.subject}: {ev.detail}", ev.path, push=ev.push))
+                emit(Event("sleeves", kind, f"{ev.subject}: {ev.detail}", ev.path, push=ev.push))
         except Exception as exc:  # noqa: BLE001 -- the sleeve stage never stops the reads
             logger.error("lab sleeve stage failed: %s", exc, exc_info=True)
-            self.emit(Event("sleeves", "error", f"{type(exc).__name__}: {exc}"))
+            emit(Event("sleeves", "error", f"{type(exc).__name__}: {exc}"))
+
+    def run_shadow_stages(self, stages: Sequence[Tuple[str, str]]) -> None:
+        """The F1 and F2 live shadows (measurement only: nothing reads them for
+        sizing, trading or a published forecast), as ``(module, function)``. Each
+        is silent before its start date and on a dry run; a failure is an error
+        event, never a failed pass for the reads or another stage."""
+        import importlib
+
+        for name, function in stages:
+            try:
+                for ev in getattr(importlib.import_module(name), function)(self) or []:
+                    self.emit(ev)
+            except Exception as exc:  # noqa: BLE001 -- a shadow never stops the pass
+                logger.error("%s.%s failed: %s", name, function, exc, exc_info=True)
+                self.emit(Event(name.rsplit(".", 1)[-1], "error", f"{type(exc).__name__}: {exc}"))
 
 
 # ---------------------------------------------------------------------------
@@ -1277,7 +1368,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--symbols", default="", metavar="SYM[,SYM...]", help="with --release-failed: the names")
     p.add_argument("--release-pit-coverage", choices=("l8",), default=None,
                    help="operator only: let L8's read freeze although its point-in-time check said "
-                        "bring_to_operator (thin market-value coverage); never overrides an abort")
+                        "bring_to_operator (thin share-check coverage); never overrides an abort")
     p.add_argument("--reason", default="", help="with --hold or --release-failed: why (recorded)")
     return p
 
@@ -1333,9 +1424,7 @@ def main(argv: Optional[Sequence[str]] = None, *, runner: Optional[Runner] = Non
                           runner=runner or bt.main, notifier=notifier, db=args.db,
                           exclude_file=args.exclude_file, dry_run=args.dry_run,
                           candidates_reader=candidates_reader,
-                          # Another output dir's coverage records do not say what a pending read in the
-                          # real one still needs from the shared default cache, so never prune it then.
-                          prune_caches=args.output_dir is None or args.cache_dir is not None)
+                          prune_caches=may_prune_caches(args.output_dir, args.cache_dir))
         started_at = _now_utc()
         try:
             events = sched.run_pass()

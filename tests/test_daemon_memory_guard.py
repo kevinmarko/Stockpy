@@ -20,7 +20,7 @@ from desktop.daemon_runtime import OrchestratorDaemon
 from desktop.run_history_store import RunHistoryStore
 from observability.alerts import reset_dedup_state
 from settings import settings
-from shared.memory_guard import GIB, MemorySnapshot
+from shared.memory_guard import GIB, MemorySnapshot, MemoryUser
 from tests._db_isolation import redirect_class_to_memory_db
 from tests.test_daemon_runtime import _poll_until
 
@@ -41,10 +41,11 @@ def _isolate(monkeypatch):
     reset_dedup_state()
 
 
-def _probe(monkeypatch, *, rss_gib, snap):
+def _probe(monkeypatch, *, rss_gib, snap, users=None):
     monkeypatch.setattr(mg, "process_rss_bytes",
                         lambda pid=None: None if rss_gib is None else int(rss_gib * GIB))
     monkeypatch.setattr(mg, "read_snapshot", lambda: snap)
+    monkeypatch.setattr(mg, "top_memory_users", lambda: users)
 
 
 def _check(context="test"):
@@ -100,6 +101,25 @@ def test_unmeasurable_is_logged_as_unavailable_never_zero(monkeypatch, caplog):
     fake_send.assert_not_called()
     line = next(r.message for r in caplog.records if "Daemon memory" in r.message)
     assert "RSS unavailable" in line and "host memory unavailable" in line
+
+
+def test_names_the_biggest_users_in_the_log_and_the_alert(monkeypatch, caplog):
+    users = [MemoryUser("Google Chrome", 7 * GIB, 47), MemoryUser("python pytest", 2 * GIB, 1)]
+    _probe(monkeypatch, rss_gib=0.6, snap=_snap(0.4), users=users)
+    with caplog.at_level(logging.INFO, logger="OrchestratorDaemon"):
+        result, _ = _check()
+    expected = "Google Chrome 7.0 GiB (47 processes); python pytest 2.0 GiB"
+    assert any(r.message.startswith("Memory by app (test)") and expected in r.message
+               for r in caplog.records)
+    assert f"Biggest users: {expected}." in result
+
+
+def test_unreadable_users_are_logged_as_unavailable(monkeypatch, caplog):
+    _probe(monkeypatch, rss_gib=0.6, snap=_snap(8.0), users=None)
+    with caplog.at_level(logging.INFO, logger="OrchestratorDaemon"):
+        _check()
+    assert any(r.message.startswith("Memory by app (test)") and r.message.endswith("unavailable")
+               for r in caplog.records)
 
 
 def test_disabled_does_nothing(monkeypatch):

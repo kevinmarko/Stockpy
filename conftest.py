@@ -24,7 +24,11 @@ sys.path.insert(0, os.path.dirname(__file__))
 # finished in 7m26s capped (18,720 passed). scripts/local_ci.py already sets OMP_THREAD_LIMIT for its
 # xdist steps; setting them here covers `pytest -n auto`, `make ci` and the Claude hooks too.
 # setdefault: an operator who deliberately exports another value keeps it.
-for _thread_cap_var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "OMP_THREAD_LIMIT"):
+# LOKY_MAX_CPU_COUNT is the same rule for joblib: code under test that passes n_jobs=-1
+# (ml/forecast_backfill.py) otherwise starts one process per core inside every worker. Measured
+# 2026-12-23 on that module's tests: 233s -> 138s serial, 88s -> 64s on 3 workers.
+for _thread_cap_var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "OMP_THREAD_LIMIT",
+                        "LOKY_MAX_CPU_COUNT"):
     os.environ.setdefault(_thread_cap_var, "1")
 
 # Keep the test suite out of the operator's live OUTPUT_DIR
@@ -1388,10 +1392,18 @@ def _session_baseline_store_isolation(tmp_path_factory) -> Any:
     import execution.paper_lab_ledger as _pll
     _session_lab_url = f"sqlite:///{base / 'session_paper_lab.db'}"
     mp.setattr(_pll, "resolve_paper_lab_database_url", lambda: (_session_lab_url, None))
+    # The options recorder's own database (OptionsShadowStep writes it).
+    import data.options_snapshot_store as _oss
+    _session_options_url = f"sqlite:///{base / 'session_options_snapshots.db'}"
+    mp.setattr(_oss, "resolve_options_snapshot_database_url", lambda: (_session_options_url, None))
     # The separate paper-sleeves ledger (OrchestratorDaemon.start() seeds it too).
     import execution.paper_sleeves_ledger as _psl
     _session_sleeves_url = f"sqlite:///{base / 'session_paper_sleeves.db'}"
     mp.setattr(_psl, "resolve_paper_sleeves_database_url", lambda: (_session_sleeves_url, None))
+    # The agent-test ledger (OrchestratorDaemon.start() seeds it too).
+    import execution.paper_agent_ledger as _pal
+    _session_agent_url = f"sqlite:///{base / 'session_paper_agent.db'}"
+    mp.setattr(_pal, "resolve_paper_agent_database_url", lambda: (_session_agent_url, None))
     # The paper-sleeves switch date ships set (2026-12-07). Most of the suite
     # pins sleeve orders on the main account, and a clock past that date would
     # route them to the sleeves ledger (and write the sticky switch marker), so
@@ -1682,6 +1694,17 @@ def _isolate_paper_lab_db_in_tests(monkeypatch: pytest.MonkeyPatch, tmp_path) ->
 
 
 @pytest.fixture(autouse=True)
+def _isolate_options_snapshot_db_in_tests(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+    """Point the options recorder's store (data/options_snapshot_store.py) at a
+    private per-test file, so no test can write the operator's real
+    ``LOCAL_DATA_ROOT/options_snapshots.db``."""
+    import data.options_snapshot_store as _oss
+
+    url = f"sqlite:///{tmp_path / 'pytest_isolated_options_snapshots.db'}"
+    monkeypatch.setattr(_oss, "resolve_options_snapshot_database_url", lambda: (url, None))
+
+
+@pytest.fixture(autouse=True)
 def _isolate_paper_sleeves_db_in_tests(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
     """Point the paper-sleeves ledger (execution/paper_sleeves_ledger.py) at a
     private per-test temp file, so no test can create or write the operator's
@@ -1693,6 +1716,18 @@ def _isolate_paper_sleeves_db_in_tests(monkeypatch: pytest.MonkeyPatch, tmp_path
 
     sleeves_url = f"sqlite:///{tmp_path / 'pytest_isolated_paper_sleeves.db'}"
     monkeypatch.setattr(_psl, "resolve_paper_sleeves_database_url", lambda: (sleeves_url, None))
+
+
+@pytest.fixture(autouse=True)
+def _isolate_paper_agent_db_in_tests(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+    """Point the agent-test ledger (execution/paper_agent_ledger.py) at a private
+    per-test temp file, so no test can create or write the operator's real
+    ``LOCAL_DATA_ROOT/paper_agent.db``. Tests of the resolver itself call
+    ``db_config.resolve_paper_agent_database_url`` directly."""
+    import execution.paper_agent_ledger as _pal
+
+    agent_url = f"sqlite:///{tmp_path / 'pytest_isolated_paper_agent.db'}"
+    monkeypatch.setattr(_pal, "resolve_paper_agent_database_url", lambda: (agent_url, None))
 
 
 @pytest.fixture(autouse=True)

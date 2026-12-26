@@ -68,6 +68,7 @@ def resolve_database_url() -> str:
 
 PAPER_LAB_DB_FILENAME = "paper_lab.db"
 PAPER_SLEEVES_DB_FILENAME = "paper_sleeves.db"
+PAPER_AGENT_DB_FILENAME = "paper_agent.db"
 #: The FMP daily-bar store's own SQLite file (``data/eod_bar_store.py``).
 EOD_BAR_STORE_DB_FILENAME = "fmp_eod_bars.db"
 
@@ -109,6 +110,22 @@ def _ledger_candidate_url(configured: object, setting: str, filename: str, main:
             f"{setting} to a separate database for it"
         )
     return f"sqlite:///{Path(settings.LOCAL_DATA_ROOT) / filename}", None
+
+
+OPTIONS_SNAPSHOT_DB_FILENAME = "options_snapshots.db"
+
+
+def resolve_options_snapshot_database_url(main_url: str | None = None) -> tuple[str | None, str | None]:
+    """``(url, None)`` for the options recorder's own database
+    (``LOCAL_DATA_ROOT/options_snapshots.db``), or ``(None, reason)``. Never
+    the main database: chain snapshots and the no-cash shadow book
+    (``data/options_snapshot_store.py``) stay out of every account reader.
+    The reason never contains a URL."""
+    main = main_url or resolve_database_url()
+    url = f"sqlite:///{Path(settings.LOCAL_DATA_ROOT) / OPTIONS_SNAPSHOT_DB_FILENAME}"
+    if same_database(url, main):
+        return None, "options recorder unavailable: its database file is the main database"
+    return url, None
 
 
 def resolve_paper_lab_database_url(main_url: str | None = None) -> tuple[str | None, str | None]:
@@ -186,6 +203,43 @@ def resolve_paper_sleeves_database_url(main_url: str | None = None) -> tuple[str
     return url, None
 
 
+def resolve_paper_agent_database_url(main_url: str | None = None) -> tuple[str | None, str | None]:
+    """``(url, None)`` for the agent-test ledger's own database
+    (``execution/paper_agent_ledger.py``), or ``(None, reason)`` when there is
+    no safe one (fail closed, CONSTRAINT #6).
+
+    ``settings.PAPER_AGENT_DATABASE_URL`` when set, else
+    ``LOCAL_DATA_ROOT/paper_agent.db`` beside a SQLite main database, else none.
+    Never the main, paper-lab or paper-sleeves database. A collision is refused
+    on this side only, so a wrong agent URL never takes another ledger down.
+    The reason strings never contain a URL.
+    """
+    main = main_url or resolve_database_url()
+    url, reason = _ledger_candidate_url(
+        getattr(settings, "PAPER_AGENT_DATABASE_URL", None),
+        "PAPER_AGENT_DATABASE_URL", PAPER_AGENT_DB_FILENAME, main, "agent ledger")
+    if url is None:
+        return None, reason
+    if same_database(url, main):
+        return None, (
+            "agent ledger unavailable: PAPER_AGENT_DATABASE_URL names the main database; "
+            "the agent test must use its own"
+        )
+    lab, _ = _ledger_candidate_url(
+        getattr(settings, "PAPER_LAB_DATABASE_URL", None),
+        "PAPER_LAB_DATABASE_URL", PAPER_LAB_DB_FILENAME, main, "lab ledger")
+    sleeves, _ = _ledger_candidate_url(
+        getattr(settings, "PAPER_SLEEVES_DATABASE_URL", None),
+        "PAPER_SLEEVES_DATABASE_URL", PAPER_SLEEVES_DB_FILENAME, main, "sleeves ledger")
+    for other, name in ((lab, "paper-lab"), (sleeves, "paper-sleeves")):
+        if other is not None and same_database(url, other):
+            return None, (
+                f"agent ledger unavailable: its database is the {name} ledger's database; "
+                "the agent test must use its own"
+            )
+    return url, None
+
+
 def resolve_eod_bar_store_url(main_url: str | None = None) -> tuple[str | None, str | None]:
     """``(url, None)`` for the FMP daily-bar store's database
     (``data/eod_bar_store.py``), or ``(None, reason)`` when there is no safe
@@ -203,10 +257,36 @@ def resolve_eod_bar_store_url(main_url: str | None = None) -> tuple[str | None, 
     main = main_url or resolve_database_url()
     if same_database(url, main):
         return None, "bar store unavailable: the main database is the bar store's file"
-    for setting in ("PAPER_LAB_DATABASE_URL", "PAPER_SLEEVES_DATABASE_URL"):
+    for setting in ("PAPER_LAB_DATABASE_URL", "PAPER_SLEEVES_DATABASE_URL",
+                    "PAPER_AGENT_DATABASE_URL"):
         configured = getattr(settings, setting, None)
         if configured and str(configured).strip() and same_database(url, str(configured).strip()):
             return None, f"bar store unavailable: {setting} names the bar store's file"
+    return url, None
+
+
+LAB_FORECAST_SHADOW_DB_FILENAME = "lab_forecast_shadow.db"
+
+
+def resolve_lab_forecast_shadow_database_url(main_url: str | None = None) -> tuple[str | None, str | None]:
+    """``(url, None)`` for the F1/F2 live shadow's own database
+    (``LOCAL_DATA_ROOT/lab_forecast_shadow.db``; ``validation/lab_vol_shadow.py``,
+    ``forecasting/forecast_band_shadow.py``), or ``(None, reason)`` when there is
+    no safe one (fail closed, CONSTRAINT #6).
+
+    Measurement only, so always that sibling SQLite file whatever backend the
+    main database uses, with no override. It is never the main, bar-store or a
+    paper ledger's database. The reason strings never contain a URL.
+    """
+    url = f"sqlite:///{Path(settings.LOCAL_DATA_ROOT) / LAB_FORECAST_SHADOW_DB_FILENAME}"
+    main = main_url or resolve_database_url()
+    if same_database(url, main):
+        return None, "forecast shadow unavailable: the main database is the shadow's file"
+    for setting in ("PAPER_LAB_DATABASE_URL", "PAPER_SLEEVES_DATABASE_URL",
+                    "PAPER_AGENT_DATABASE_URL"):
+        configured = getattr(settings, setting, None)
+        if configured and str(configured).strip() and same_database(url, str(configured).strip()):
+            return None, f"forecast shadow unavailable: {setting} names the shadow's file"
     return url, None
 
 

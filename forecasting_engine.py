@@ -86,6 +86,23 @@ _PROPHET_IMPORT_LOCK = threading.Lock()
 _PROPHET_IMPORT_ERROR: Optional[BaseException] = None
 
 
+#: Attribute on a pickled Prophet model holding the forecast made right after its
+#: fit: ``{days_forward: (yhat, lower, upper)}``.
+_PROPHET_FORECAST_ATTR = "_stockpy_forecast"
+
+
+def _saved_prophet_forecast(model, days_forward: int) -> Optional[Tuple[float, float, float]]:
+    """The finite forecast saved with ``model`` for this horizon, else None
+    (an artifact from before 2026-12, another horizon, or a malformed value:
+    the caller predicts as before)."""
+    try:
+        a, b, c = getattr(model, _PROPHET_FORECAST_ATTR)[int(days_forward)]
+        out = (float(a), float(b), float(c))
+    except Exception:  # noqa: BLE001 - nothing usable saved -> predict
+        return None
+    return out if all(math.isfinite(v) for v in out) else None
+
+
 def _prophet_class() -> Optional[type]:
     """The ``prophet.Prophet`` class, imported on first use; None when unusable.
 
@@ -802,6 +819,7 @@ class ForecastingEngine:
                 min_improvement=float(gate["min_improvement"]),
                 min_obs=int(gate["min_obs"]),
                 equal_weight_shrink=float(gate.get("equal_weight_shrink", 0.0)),
+                max_p_value=float(gate.get("max_p_value", 0.05)),
             )
         except Exception as exc:  # pragma: no cover - pure function, defensive
             logger.debug("compute_naive_gate failed for h=%d: %s", horizon, exc)
@@ -823,13 +841,14 @@ class ForecastingEngine:
         defaults (gate OFF)."""
         out: Dict[str, Any] = {
             "enabled": False, "min_improvement": 0.005, "min_obs": 60, "window_days": 180,
-            "equal_weight_shrink": 0.0,
+            "equal_weight_shrink": 0.0, "max_p_value": 0.05,
         }
         try:
             from settings import settings as _s
             out["enabled"] = bool(getattr(_s, "FORECAST_NAIVE_GATE_ENABLED", False))
             out["min_improvement"] = float(getattr(_s, "FORECAST_NAIVE_GATE_MIN_IMPROVEMENT", 0.005))
             out["min_obs"] = int(getattr(_s, "FORECAST_NAIVE_GATE_MIN_OBS", 60))
+            out["max_p_value"] = float(getattr(_s, "FORECAST_NAIVE_GATE_MAX_P_VALUE", 0.05))
             out["window_days"] = int(getattr(_s, "FORECAST_SKILL_WINDOW_DAYS", 180))
             out["equal_weight_shrink"] = float(
                 getattr(_s, "FORECAST_NAIVE_GATE_EQUAL_WEIGHT_SHRINK", 0.0)
@@ -1263,6 +1282,12 @@ class ForecastingEngine:
         from scratch on every call. Any load/save failure degrades to the original
         fit-every-call path (never raises -- CONSTRAINT #6).
 
+        The forecast is saved inside the artifact too (2026-12): a later cycle
+        on the same bar reuses the same model, so it would only repeat the same
+        ``predict()`` (most of the cost once the fit is cached). The point
+        forecast is identical; the bounds, which Prophet samples at random, stop
+        moving between cycles of one bar.
+
         ``persist=False`` (a synthetic-data cycle, ``pipeline/synthetic_gate.py``)
         still LOADS a fresh cached model but never SAVES one, so a model fitted
         on synthetic bars is never reused by a later real cycle.
@@ -1334,6 +1359,12 @@ class ForecastingEngine:
                     logger.debug("Prophet cache for %s does not end on the latest bar. Refitting.", ticker)
                     model = None
 
+            fitted_now = model is None
+            if model is not None:
+                saved = _saved_prophet_forecast(model, days_forward)
+                if saved is not None:
+                    return saved
+
             if model is None:
                 # Resolved through the module global (lazy import above); a
                 # broken install yields None -> the NaN triple, never a value.
@@ -1359,15 +1390,6 @@ class ForecastingEngine:
                 with _quiet_fit_warnings():
                     model.fit(df_prophet)
 
-                if persistence_enabled and persist and artifact is not None:
-                    try:
-                        import pickle
-                        with open(artifact, "wb") as f:
-                            pickle.dump(model, f)
-                        touch(artifact)
-                    except Exception as exc:  # noqa: BLE001 - persistence is best-effort
-                        logger.debug("Prophet cache save failed for %s: %s", ticker, exc)
-
             # Forecasting rebuild F2: `days_forward` is in TRADING days like
             # every other model here (h=30 means 30 bars). Prophet's default
             # freq="D" counted calendar days, so its "30-day" forecast was
@@ -1380,7 +1402,19 @@ class ForecastingEngine:
                 forecast = model.predict(future)
 
             latest = forecast.iloc[-1]
-            return float(latest['yhat']), float(latest['yhat_lower']), float(latest['yhat_upper'])
+            result = (float(latest['yhat']), float(latest['yhat_lower']), float(latest['yhat_upper']))
+
+            if fitted_now and persistence_enabled and persist and artifact is not None:
+                try:
+                    import pickle
+                    if all(math.isfinite(v) for v in result):
+                        setattr(model, _PROPHET_FORECAST_ATTR, {int(days_forward): result})
+                    with open(artifact, "wb") as f:
+                        pickle.dump(model, f)
+                    touch(artifact)
+                except Exception as exc:  # noqa: BLE001 - persistence is best-effort
+                    logger.debug("Prophet cache save failed for %s: %s", ticker, exc)
+            return result
         except Exception as e:
             logger.warning(f"Prophet baseline forecast failed: {e}. Excluding Prophet (NaN).")
             return nan_triplet

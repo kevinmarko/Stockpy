@@ -429,7 +429,7 @@ def test_bars_that_miss_the_last_session_build_nothing(lab):
 def test_nothing_but_l7_estimates_is_fetched_until_a_sleeve_trades(tmp_path):
     # Operator decision 4(d), 2026-11-30: L7's pre-report estimate snapshots run
     # from the first pass after merge, before any sleeve trades. Nothing else
-    # (no bars, no facts, no market values) is fetched until a sleeve trades.
+    # (no bars, no facts) is fetched until a sleeve trades.
     called = []
     cand = tmp_path / "cand.txt"
     cand.write_text("A\nB\nSPY\n")
@@ -438,8 +438,7 @@ def test_nothing_but_l7_estimates_is_fetched_until_a_sleeve_trades(tmp_path):
     b = sb.SleeveBuilder(output_dir=tmp_path, cache_dir=tmp_path / "c", now_utc=NIGHT,
                          candidates_file=lambda: cand, exclusions_file=lambda: excl,
                          fetch=lambda *a: called.append("fetch"), guards_fn=lambda _o: {},
-                         value_facts_fetch=lambda s: called.append("facts"),
-                         mcap_fetch=lambda *a: called.append("mcaps"))
+                         value_facts_fetch=lambda s: called.append("facts"))
     b.events_fetch = lambda sym: called.append(("events", sym)) or []
     events = b.run()
     assert sorted(called) == [("events", "A"), ("events", "B")]
@@ -497,7 +496,7 @@ def test_rehearsal_builds_every_arm_and_never_writes_under_lab_sleeves(lab, tmp_
                     exclusions=out / "lab_studies" / "lab_exclusions.txt", fetch=lab["fetch"])
 
 
-def test_the_scheduler_runs_the_stage_after_the_reads_and_relays_its_events(tmp_path):
+def test_the_scheduler_runs_the_stage_and_relays_its_events(tmp_path):
     seen = []
 
     def stage(sched):
@@ -511,7 +510,8 @@ def test_the_scheduler_runs_the_stage_after_the_reads_and_relays_its_events(tmp_
                      sleeve_stage=stage)
     events = s.run_pass()
     assert seen == [tmp_path / "out"]
-    assert events[-1].study == "sleeves" and events[-1].kind == "sleeves_decided"
+    mine = [e for e in events if e.study == "sleeves"]
+    assert [e.kind for e in mine] == ["sleeves_decided"]
     assert "Lab SLEEVES: sleeves decided" in pushes
 
 
@@ -523,7 +523,9 @@ def test_a_failing_stage_is_an_error_event_not_a_failed_pass(tmp_path):
                      now_utc=datetime(2026, 12, 1, 7, tzinfo=timezone.utc), runner=lambda argv: 1,
                      candidates_reader=lambda: ["AAA"], sleeve_stage=stage)
     events = s.run_pass()
-    assert events[-1].study == "sleeves" and events[-1].kind == "error"
+    mine = [e for e in events if e.study == "sleeves"]
+    assert [e.kind for e in mine] == ["error"]
+    assert any(e.study != "sleeves" for e in events)                   # the reads still ran after it
 
 
 def test_marks_not_written_when_the_first_ledger_read_fails(lab):

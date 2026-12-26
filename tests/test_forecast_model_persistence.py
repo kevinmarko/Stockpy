@@ -292,6 +292,75 @@ class TestProphetPersistenceEnabled:
         assert yhat == pytest.approx(float(series.iloc[-1]))
 
 
+class TestProphetForecastSavedWithModel:
+    """2026-12: the forecast is saved in the artifact, so a later cycle on the
+    same bar repeats neither the fit nor the predict."""
+
+    @pytest.fixture(autouse=True)
+    def _persistence_on(self, monkeypatch):
+        monkeypatch.setattr("settings.settings.FORECAST_MODEL_PERSISTENCE_ENABLED", True)
+        monkeypatch.setattr("settings.settings.FORECAST_MODEL_RETRAIN_DAYS", 7)
+
+    @pytest.fixture
+    def predicts(self, monkeypatch):
+        calls = []
+        real = _FakeProphetModel.predict
+
+        def _counting(self, future):
+            calls.append(len(future))
+            return real(self, future)
+
+        monkeypatch.setattr(_FakeProphetModel, "predict", _counting)
+        return calls
+
+    def test_second_cycle_on_the_same_bar_neither_fits_nor_predicts(self, engine, predicts):
+        series = _price_series(60)
+        first = engine.run_prophet_forecast(series, days_forward=30, ticker="AAPL")
+        assert len(predicts) == 1
+        assert engine.run_prophet_forecast(series, days_forward=30, ticker="AAPL") == first
+        assert len(predicts) == 1
+
+    def test_new_bar_refits_and_replaces_the_saved_forecast(self, engine, predicts):
+        series = _price_series(60)
+        engine.run_prophet_forecast(series.iloc[:-1], days_forward=30, ticker="AAPL")
+        yhat, _, _ = engine.run_prophet_forecast(series, days_forward=30, ticker="AAPL")
+        assert yhat == pytest.approx(float(series.iloc[-1]))
+        assert len(predicts) == 2
+        assert engine.run_prophet_forecast(series, days_forward=30, ticker="AAPL")[0] == yhat
+        assert len(predicts) == 2
+
+    def test_another_horizon_is_predicted_not_reused(self, engine, predicts):
+        series = _price_series(60)
+        engine.run_prophet_forecast(series, days_forward=30, ticker="AAPL")
+        engine.run_prophet_forecast(series, days_forward=10, ticker="AAPL")
+        assert len(predicts) == 2
+
+    @pytest.mark.parametrize("saved", [
+        None, {}, {30: (1.0, 2.0)}, {30: (float("nan"), 1.0, 2.0)}, {30: ("x", 1, 2)},
+    ])
+    def test_unusable_saved_forecast_is_predicted(self, engine, predicts, saved):
+        series = _price_series(60)
+        model = _FakeProphetModel()
+        model.fit(pd.DataFrame({"ds": series.index, "y": series.values}))
+        setattr(model, forecasting_engine._PROPHET_FORECAST_ATTR, saved)
+        with open(mp.artifact_path("prophet", "AAPL", ".pkl"), "wb") as f:
+            pickle.dump(model, f)
+        yhat, _, _ = engine.run_prophet_forecast(series, days_forward=30, ticker="AAPL")
+        assert yhat == pytest.approx(float(series.iloc[-1]))
+        assert len(predicts) == 1
+
+    def test_non_finite_forecast_is_never_saved(self, engine, monkeypatch):
+        monkeypatch.setattr(_FakeProphetModel, "predict", lambda self, future: pd.DataFrame({
+            "yhat": [float("nan")], "yhat_lower": [1.0], "yhat_upper": [2.0]}))
+        engine.run_prophet_forecast(_price_series(60), days_forward=30, ticker="AAPL")
+        with open(mp.artifact_path("prophet", "AAPL", ".pkl"), "rb") as f:
+            assert not hasattr(pickle.load(f), forecasting_engine._PROPHET_FORECAST_ATTR)
+
+    def test_persist_false_saves_nothing(self, engine):
+        engine.run_prophet_forecast(_price_series(60), days_forward=30, ticker="AAPL", persist=False)
+        assert not mp.artifact_path("prophet", "AAPL", ".pkl").exists()
+
+
 # ============================================================================
 # metadata sidecar helpers
 # ============================================================================

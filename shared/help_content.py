@@ -266,6 +266,14 @@ def _forecast_gate_min_obs() -> int:
     return int(settings.FORECAST_NAIVE_GATE_MIN_OBS)
 
 
+def _forecast_gate_test_text() -> str:
+    max_p = float(settings.FORECAST_NAIVE_GATE_MAX_P_VALUE)
+    if max_p >= 1.0:
+        return ""
+    return (f", and only if a statistical test gives less than a {max_p:.0%} chance that any "
+            "model with no skill would look this good for that stock and horizon")
+
+
 def _forecast_skill_window_days() -> int:
     return int(settings.FORECAST_SKILL_WINDOW_DAYS)
 
@@ -973,7 +981,8 @@ GLOSSARY: Dict[str, GlossaryEntry] = {
             "'price stays flat' forecast, on at least "
             f"{_forecast_gate_min_obs()} non-overlapping outcomes (forecasts at least "
             "one horizon apart, so at the 10-day horizon each new outcome takes 10 "
-            "trading days and a young ledger keeps the gate shut); if none qualifies "
+            "trading days and a young ledger keeps the gate shut)"
+            f"{_forecast_gate_test_text()}; if none qualifies "
             "the naive forecast is published.  "
             + (
                 "The gate is ON: the gated blend is the published forecast."

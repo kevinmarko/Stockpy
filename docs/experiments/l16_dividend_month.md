@@ -193,3 +193,24 @@ that largely overlaps ours; a null is recorded as a confirmation, not a discover
      having no rows, and the coverage and the read both list it.
   5. **A read refused twice in a row for the same reasons** on the same code and inputs is not re-run until one of them
      changes or the operator releases it (`--release-refused l16`).
+- 2026-12-24 (the nightly 02:30 ET pass froze L16's coverage, STOP not triggered, and then its backtest read; nothing
+  above is edited; no rule, arm, metric, guard or gate changes). The scheduler's draft note:
+  L16: "2026-12-24 (backtest read, frozen by scripts/lab_scheduler.py): `python -m scripts.lab_backtest --study l16
+  --freeze`, data 2004-01-01 to 2026-12-23, comparison from 2005-01-04. d_t mean -0.78%/yr, one-sided p 0.9805, n 5528;
+  gate: all_payers pass, predicted pass. Guards: Holm fail, lottery fail (exploratory input, not an adoption)."
+  Frozen file `OUTPUT_DIR/lab_studies/l16_dividend_month_backtest.json`, SHA-256
+  `d56a4594bd4b6015e5601bea834825ba562556513f05617d2d168401877ed66d`; coverage
+  `91e0241b685d0d38e4fb5055954205c7bcefd7e555989200648bfa7af70d67f1`.
+  1. **Primary metric: buying ahead of the dividend month made it worse.** d_t (predicted minus all_payers) -0.78%/yr, 90%
+     interval -1.41% to -0.16%, one-sided p 0.981 for "better" and 0.020 for "worse". It misses p < 0.05.
+  2. **Harness gate: pass on both arms**, on the relative drawdown leg (within 15 points of SPY's on the same days).
+     Sharpe 0.714 (predicted) and 0.759 (all_payers); 0.644 and 0.685 over the comparison window.
+  3. **Guards, final.** Holm (m = 3): fail, p 0.981 against 0.025. Lottery: fail; predicted's alpha against equal weight
+     is -1.61%/yr against a 90th percentile of 2.91%/yr (19th percentile).
+  4. **Decision: inconclusive, as registered.** No paper arm, nothing adopted, no re-run.
+  5. Exploratory, decides nothing: **the loss is trading cost again.** Before costs d_t is +0.33%/yr (p 0.177), so costs
+     took about 1.1%/yr: predicted replaces 83% of its names each month, all_payers 1.6%. The forecast itself worked, with
+     80.5% of predicted payers going ex-dividend. From 2015 d_t is -0.96%/yr. Payers as a group trailed equal weight by
+     1.29%/yr (p 0.995).
+  6. Coverage: 273 monthly rebalances from 2005-01-01, none short; 383 payers and 147 predicted names held on average (at
+     least 79); no failed or released download.

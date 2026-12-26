@@ -962,9 +962,10 @@ async def run_forward_tests(
                                      record=may_persist is None or bool(may_persist()), **kw)
 
         start_of_day_equity = await asyncio.to_thread(_record_sod)
-        # The sleeves' own risk context: only sleeve positions (the gate's
-        # 10-orders-a-minute limit is per gate, so a busy day's last few
-        # rebalances wait for the next cycle).
+        # The sleeves' own risk context: only sleeve positions. The gate's
+        # order-rate limit (PAPER_SLEEVES_MAX_ORDER_RATE_PER_MIN) is per gate.
+        # Before the ledger switch this path has no pacer, so orders over the
+        # limit are refused and wait for the next cycle.
         risk_ctx = RiskContext(
             macro=macro_dto,
             open_positions=sleeve_pos if not led.switched else slv_pos,

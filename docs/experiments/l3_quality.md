@@ -235,3 +235,61 @@ rule.
   and `PAPER_LAB_START_DATE` stand), its targets, its safety stops (they start at its first fill,
   as for every sleeve) and every other group's dates. `execution/lab_registry.py` carries the
   restored dates; `tests/test_lab_registry.py` pins them.
+- 2026-12-23 (a separate, exploratory check, fixed here before any of its numbers existed; the frozen read is not
+  re-run and nothing above changes). **Why.** The quality arm ranks only names with a sector label, and
+  `forecasting/data/ticker_sectors.csv` holds the S&P 500 members on the day it was built: 501 of the 745 names ever in
+  L3's universe. A name labelled in 2012 is one that was still in, or later joined, that index. The control can hold any
+  name. So quality chose from a pool favoured by hindsight and the control did not (as L8's note of 2026-12-22 and
+  L11's exploratory item 4 found). Registration disclosed today's labels, not this effect on d_t.
+  1. **Method** (`scripts/lab_l3_label_check.py`): L3's books rebuilt by the read's own code on the read's own cached
+     bars and EDGAR facts, in four versions, all judged from 2010-04-01. (a) `as_frozen` must reproduce the frozen d_t to
+     1e-7 a year, or the check stops with no result. (b) `rankable_only`: at each signal day both arms choose from the
+     names both could rank. **This is the main comparison.** (c) `full_labels`: L2's label map, which covers nearly every
+     name, on the full universe. (d) both changes. Each version also compares each arm with an equal-weight book of its
+     rankable pool, and each pool with equal weight of everyone.
+  2. **How it is read.** On (b)'s net d_t, quality minus multifactor: "mostly the labels" if it is below half of the
+     frozen 5.47%/yr; "holds up" if it is at least half and its one-sided p is below 0.05; anything else is
+     "unclear". (c) and (d) support or question that and cannot change it.
+  3. **What it cannot do.** It decides nothing: no adoption, gate, guard, eligibility or paper date changes because of
+     it. It does not remove the survivorship bias of the whole lab (every candidate exists today), and L2's extra labels
+     are also today's.
+- 2026-12-23, later (corrections to the check above after two independent reviews; still **before any of its numbers
+  existed**; no real data had been read by it. The frozen read and everything above it are unchanged).
+  1. **The main comparison is now (d)**, both arms choosing from the rankable names under L2's labels, not (b). Inside a
+     pool of later index members, the control's tilt to small names picks later winners (a name small in 2012 and in the
+     index today mostly grew), so (b) favours the control. A reviewer's simulation with no quality effect showed it. (b)
+     is reported as a diagnostic with that bias and decides nothing.
+  2. **The reading rule is replaced.** On (d)'s net d_t: "mostly labels or data availability" if it is below half of the
+     frozen 5.47%/yr and the 90% interval of the paired daily drop (frozen d_t minus (d)'s) lies above zero; "holds up"
+     if it is at least half and its one-sided p is below 0.05; anything else is "unclear". The first name says "data
+     availability" because rankable also means having at least one quality input.
+  3. **A stricter stop.** `as_frozen` must also give the frozen file's input counts at every rebalance, because d_t alone
+     cannot show that facts are missing for names the frozen read never ranked on quality.
+- 2026-12-23, result of the label check (exploratory; the frozen read is unchanged and nothing is adopted). Run once to a
+  result on the operator's Mac, script as of `41c1cb43`. **Verdict by the rule above: "holds up".** The labels do not
+  explain L3's lead over multifactor. The suspicion that led to the check was wrong for this comparison.
+
+  | Version | Quality minus multifactor, net, per year | 90% interval | One-sided p | Quality minus its own pool | p |
+  |---|---|---|---|---|---|
+  | (a) `as_frozen` (reproduced exactly) | 5.47% | 2.11% to 8.86% | 0.003 | 0.94% | 0.120 |
+  | (b) `rankable_only` (diagnostic) | 5.49% | 1.90% to 8.95% | 0.004 | 0.91% | 0.120 |
+  | (c) `full_labels` | 5.20% | 1.61% to 8.82% | 0.007 | 1.32% | 0.052 |
+  | **(d) both, the main comparison** | **5.41%** | 1.56% to 9.11% | 0.007 | 1.19% | 0.064 |
+
+  1. **The drop from the frozen figure to (d) is 0.06%/yr**, 90% interval -0.84% to 1.18%. From 2015, (d) is 6.01%/yr
+     (p 0.023). The label map covers 737 of the 745 names, against 501.
+  2. **Most of the lead is the control doing badly.** In (d), multifactor trails an equal-weight book of the same names by
+     4.22%/yr, while quality leads it by 1.19%/yr (p 0.064). So the 5.4%/yr says quality beat this low-volatility rule
+     by a lot, not that quality beats simply holding the names by a lot. This fits L3's lottery guard failing.
+  3. **The labels do help against the whole universe.** The labelled pool alone, equal weight, beat equal weight of everyone
+     by 0.86%/yr (p 0.025); the pool under L2's labels did so by 0.21%/yr (p 0.262). So L3's frozen lead over equal weight
+     (2.00%/yr) is probably flattered, unlike its lead over multifactor.
+  4. **One refused run came first.** On today's database the rebuild gave 5.60%/yr and the check stopped, as designed:
+     `fundamentals_history` has grown from 62 to 326 of the candidate names since the read. The run above used that table
+     from the operator's backup of 2026-11-22, which held the same 62 names, and matched the frozen d_t and all input
+     counts.
+  5. **For the paper sleeves:** their first targets (signal 2026-12-31) will use today's table, so leverage, earnings
+     volatility and size will cover far more names than in the frozen backtest. The registered rule allows it ("the
+     composite uses the inputs that exist"). Expect the paper books to differ somewhat from the backtest's.
+  Result file: `LOCAL_DATA_ROOT/lab_caches/l3_label_check/result_2026-12-23.json`, SHA-256
+  `2e8a049383881169b588f34e4226880a439e7843ddbc81eaf38b8af778484716`.

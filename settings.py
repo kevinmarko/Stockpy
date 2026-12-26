@@ -294,6 +294,15 @@ class Settings(BaseSettings):
             "stops keep running)."
         ),
     )
+    OPTIONS_SHADOW_ENABLED: bool = Field(
+        default=True,
+        description=(
+            "Save one SPY option-chain snapshot per session and run the no-cash option shadow book "
+            "of study O1 (OptionsShadowStep, execution/options_shadow.py), in its own database. No "
+            "order, no cash, never the paper account, Kelly or Robinhood. False = nothing is "
+            "recorded, settled or entered."
+        ),
+    )
     PAPER_LAB_MAX_ORDER_RATE_PER_MIN: int = Field(
         default=60,
         ge=1,
@@ -324,6 +333,44 @@ class Settings(BaseSettings):
             "required when DATABASE_URL is Postgres (otherwise the lab ledger is "
             "unavailable). Never the main database: that URL is refused. May embed "
             "credentials; never logged."
+        ),
+    )
+
+    # --- Agent paper test (study A1, execution/paper_agent_ledger.py) ---
+    # An AI agent's picks against a no-agent twin, on their own paper ledger.
+    # Paper only; no real money, no Robinhood.
+    AGENT_PAPER_ENABLED: bool = Field(
+        default=True,
+        description=(
+            "Run the agent paper test (study A1): the agent/picks and agent/twin arms on "
+            "their own paper ledger (default LOCAL_DATA_ROOT/paper_agent.db). Paper only. "
+            "False = its ledger is not opened and nothing of the test runs, exits included."
+        ),
+    )
+    PAPER_AGENT_ARM_CASH: float = Field(
+        default=25000.0,
+        gt=0.0,
+        description=(
+            "Cash per arm of the agent paper test. The ledger is seeded with twice this the "
+            "first time it is created; changing it never re-seeds an existing ledger."
+        ),
+    )
+    PAPER_AGENT_MAX_ORDER_RATE_PER_MIN: int = Field(
+        default=60,
+        ge=1,
+        le=600,
+        description=(
+            "Order-rate limit (orders per rolling minute) on the agent paper test's own "
+            "ledger. The main account's MAX_ORDER_RATE_PER_MIN is not changed by this."
+        ),
+    )
+    PAPER_AGENT_DATABASE_URL: Optional[str] = Field(
+        default=None,
+        description=(
+            "Optional SQLAlchemy URL for the agent paper test's own database. None = "
+            "sqlite file LOCAL_DATA_ROOT/paper_agent.db when the main database is SQLite; "
+            "required when DATABASE_URL is Postgres. Never the main, lab or sleeves "
+            "database: those are refused. May embed credentials; never logged."
         ),
     )
 
@@ -3568,6 +3615,19 @@ class Settings(BaseSettings):
             "young ledger the gate admits nothing and publishes naive. "
             "`scripts/forecast_skill_report.py --gate` prints a 'gate lock' line "
             "per horizon with the best n_eff and the earliest possible admission."
+        ),
+    )
+    FORECAST_NAIVE_GATE_MAX_P_VALUE: float = Field(
+        default=0.05,
+        ge=0.0,
+        le=1.0,
+        description=(
+            "Naive gate significance test (2026-12): besides the 0.5% margin, a "
+            "model's lower mean |log error| must be unlikely to be luck. One-sided "
+            "Diebold-Mariano type test, robust to overlapping outcomes and "
+            "volatility clustering; its p-value must be <= this divided by the "
+            "number of models tested for that symbol and horizon. 1.0 turns the "
+            "test off and restores the margin-only rule; 0 admits nothing."
         ),
     )
     FORECAST_NAIVE_GATE_EQUAL_WEIGHT_SHRINK: float = Field(

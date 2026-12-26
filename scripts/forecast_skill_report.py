@@ -189,7 +189,13 @@ def gate_lock_status(
     try:
         import pandas as pd
 
-        from forecasting.forecast_tracker import NON_BLEND_MODEL_NAMES, RETIRED_MODEL_NAMES
+        from forecasting.forecast_tracker import (
+            NON_BLEND_MODEL_NAMES, RETIRED_MODEL_NAMES, compute_naive_gate,
+        )
+        from settings import settings as _st
+
+        margin = float(_st.FORECAST_NAIVE_GATE_MIN_IMPROVEMENT)
+        max_p = float(_st.FORECAST_NAIVE_GATE_MAX_P_VALUE)
 
         h = int(horizon_days)
         symbols = sorted(set(tracker.get_covered_symbols(horizon_days=h, window_days=int(window_days))))
@@ -197,6 +203,9 @@ def gate_lock_status(
             "reason": None, "min_obs": int(min_obs), "symbols": len(symbols),
             "symbols_ready": 0, "error_symbols": 0, "best_n_eff": 0,
             "best_symbol": None, "best_model": None, "earliest_admission": None,
+            # Symbols publishing a model forecast: on the margin alone (the rule
+            # before 2026-12) and under the rule in force.
+            "symbols_qualifying_margin_only": 0, "symbols_qualifying": 0, "max_p_value": max_p,
         }
         if not symbols:
             out["reason"] = "no symbols forecast at this horizon in the window"
@@ -223,6 +232,11 @@ def gate_lock_status(
                 if (n_eff, sym, model) > best:
                     best = (n_eff, sym, model)
             out["symbols_ready"] += int(ready)
+            if ready:
+                st = (res.get("by_horizon") or {}).get(h) or {}
+                for key, p in (("symbols_qualifying_margin_only", 1.0), ("symbols_qualifying", max_p)):
+                    dec = compute_naive_gate(st, list(st), margin, int(min_obs), max_p_value=p)
+                    out[key] += int(not dec["fallback_to_naive"])
         if best[0] >= 0:
             out["best_n_eff"], out["best_symbol"], out["best_model"] = best
         if out["error_symbols"] == len(symbols):
@@ -256,8 +270,12 @@ def _gate_lock_line(lock: Optional[Dict[str, Any]], horizon_days: int) -> Option
     best = (f"best n_eff {lock['best_n_eff']} ({lock['best_symbol']} {lock['best_model']})"
             if lock.get("best_symbol") else "no scored outcomes yet")
     if ready:
+        qual = ""
+        if "symbols_qualifying" in lock:
+            qual = (f"; {lock['symbols_qualifying']} publish a model forecast now "
+                    f"({lock['symbols_qualifying_margin_only']} on the margin alone, without the test)")
         return (f"  gate lock: OPEN for {ready} of {n_sym} symbols (n_eff >= min_obs {min_obs}); "
-                f"{best}{err_txt}")
+                f"{best}{err_txt}{qual}")
     eta = lock.get("earliest_admission")
     eta_txt = (f"; earliest possible admission ~{eta} (one new non-overlapping outcome per "
                f"{horizon_days} trading days)") if eta else ""

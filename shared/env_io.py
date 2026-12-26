@@ -314,6 +314,7 @@ ALLOWED_KEYS: tuple[str, ...] = (
     "FORECAST_NAIVE_GATE_ENABLED",  # bool — F3: publish the naive-gated forecast (default False = shadow-record only)
     "FORECAST_NAIVE_GATE_MIN_IMPROVEMENT",  # float — F3: required relative median |log error| improvement over naive (0.005 = 0.5%)
     "FORECAST_NAIVE_GATE_MIN_OBS",  # int — F3: min NON-overlapping scored outcomes (n_eff) per symbol x horizon before a model can be admitted
+    "FORECAST_NAIVE_GATE_MAX_P_VALUE",  # float — naive gate: max one-sided p-value for beating naive, split over the models tested (0.05; 1.0 = test off)
     "FORECAST_NAIVE_GATE_EQUAL_WEIGHT_SHRINK",  # float — F3: shrink inverse-error gate weights toward equal (0 = off, 1 = equal; default 0.5)
     "FORECAST_TRACKER_DUE_DATE_LOOKUP_ENABLED",  # bool — ForecastTracker looks up each row's own due-date close instead of today's price
     "FORECAST_SKILL_WEIGHTING_ENABLED",  # bool — opt-in inverse-RMSE skill-weighted blend
@@ -730,6 +731,7 @@ ALLOWED_KEYS: tuple[str, ...] = (
     "PAPER_LAB_START_DATE",
     "LAB_COVERAGE_COOLING_DAYS",  # int — lab scheduler's coverage-to-read wait (#1531; was unclassified)
     "LAB_SLEEVES_ENABLED",  # bool — LabSleeveStep places lab-ledger paper orders (C1 PR 3, 2026-11-27)
+    "OPTIONS_SHADOW_ENABLED",  # bool — study O1 options recorder and no-cash shadow book
     "PAPER_LAB_MAX_ORDER_RATE_PER_MIN",  # int — the lab ledger's own order-rate limit (2026-11-27)
     "PAPER_SLEEVES_MAX_ORDER_RATE_PER_MIN",  # int — the paper sleeves' own order-rate limit (2026-12-22)
     # Paper-sleeves ledger (execution/paper_sleeves_ledger.py, 2026-12-01) — paper only.
@@ -737,6 +739,11 @@ ALLOWED_KEYS: tuple[str, ...] = (
     # neither is PAPER_SLEEVES_LEDGER_SWITCH_DATE (EXCLUDED_FROM_GUI + BOOTSTRAP_KEYS).
     "PAPER_SLEEVES_LEDGER_ENABLED",
     "PAPER_SLEEVES_STARTING_CASH",
+    # Agent paper test (execution/paper_agent_ledger.py) — paper only.
+    # PAPER_AGENT_DATABASE_URL is NOT here: a DSN, in SECRET_KEYS below.
+    "AGENT_PAPER_ENABLED",
+    "PAPER_AGENT_ARM_CASH",
+    "PAPER_AGENT_MAX_ORDER_RATE_PER_MIN",
     # Fields flagged by scripts/auditor/stockpy_codebase_auditor.py's
     # undeclared_env_var check (2026-08) — non-secret tunables.
     "WATCHLIST",                # comma-separated ticker list; see main._load_watchlist()
@@ -862,6 +869,8 @@ SECRET_KEYS: tuple[str, ...] = (
     # The paper-sleeves ledger's own database (execution/paper_sleeves_ledger.py).
     # Same treatment as DATABASE_URL.
     "PAPER_SLEEVES_DATABASE_URL",
+    # The agent paper test's own database (execution/paper_agent_ledger.py).
+    "PAPER_AGENT_DATABASE_URL",
     "ALERT_WEBHOOK_URL",
     # Bearer token for the read-only State API (api/state_api.py). Treated like a
     # webhook/token secret — masked, never GUI-writable (CONSTRAINT #3).

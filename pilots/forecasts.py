@@ -152,6 +152,7 @@ def _gate_settings() -> Dict[str, Any]:
         "enabled": bool(getattr(settings, "FORECAST_NAIVE_GATE_ENABLED", False)),
         "min_improvement": _finite_or_none(getattr(settings, "FORECAST_NAIVE_GATE_MIN_IMPROVEMENT", None)),
         "min_obs": int(getattr(settings, "FORECAST_NAIVE_GATE_MIN_OBS", 0) or 0) or None,
+        "max_p_value": _finite_or_none(getattr(settings, "FORECAST_NAIVE_GATE_MAX_P_VALUE", None)),
         "window_days": int(getattr(settings, "FORECAST_SKILL_WINDOW_DAYS", 0) or 0) or None,
     }
 
@@ -206,7 +207,7 @@ def forecasts_view(snapshot: Any) -> Dict[str, Any]:
 
     Shape::
 
-        {as_of, source, gate: {enabled, min_improvement, min_obs, window_days},
+        {as_of, source, gate: {enabled, min_improvement, min_obs, max_p_value, window_days},
          z: null, horizons: [10, 30, 60, 90],
          rows: [{symbol, price, held, horizons: {"10"|"30"|"60"|"90":
                  {forecast, lower, upper, is_fallback, gated_naive, z, z_reason,
@@ -340,7 +341,7 @@ def forecast_summary(
 
     Shape::
 
-        {symbol, as_of, window_days, gate: {enabled, min_improvement, min_obs,
+        {symbol, as_of, window_days, gate: {enabled, min_improvement, min_obs, max_p_value,
          window_days},
          horizons: {"10"|"30"|"60"|"90": {
             published_model,                        # "gated_blend" or "blend"
@@ -462,6 +463,7 @@ def forecast_summary(
                     stats_h, list(stats_h.keys()),
                     min_improvement=float(gate["min_improvement"] or 0.0),
                     min_obs=int(gate["min_obs"] or 0),
+                    max_p_value=0.05 if gate["max_p_value"] is None else gate["max_p_value"],
                 )
                 evaluation = {
                     "admitted": list(decision.get("admitted") or []),

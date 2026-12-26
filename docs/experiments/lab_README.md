@@ -167,23 +167,23 @@ README.md ledger.
 | Study | Question in short | Evidence | Status | File |
 |-------|-------------------|----------|--------|------|
 | L1 | Risk-managed vs raw momentum | lab sleeves + backtest | registered 2026-11-25 | [l1_momentum.md](l1_momentum.md) |
-| L2 | GBM ranker on a stacked panel vs equal-weight blend | lab sleeves + backtest | registered 2026-11-25; operator OK to build 2026-11-30 (method in its dated note; IC gate before paper) | [l2_ml_ranker.md](l2_ml_ranker.md) |
+| L2 | GBM ranker on a stacked panel vs equal-weight blend | lab sleeves + backtest | registered 2026-11-25; operator OK to build 2026-11-30 (method in its dated note; IC gate before paper); read frozen 2026-12-23: IC gate fail, both guards fail, not adopted, never trades | [l2_ml_ranker.md](l2_ml_ranker.md) |
 | L3 | Sector-neutral quality vs Multifactor | lab sleeves + backtest | registered 2026-11-25 | [l3_quality.md](l3_quality.md) |
 | L4 | ETF trend following vs 60/40 | lab sleeves + backtest | registered 2026-11-30 (operator OK; proposed 2026-11-25) | [l4_etf_trend.md](l4_etf_trend.md) |
-| F1 | HAR, GJR-GARCH or a blend vs EWMA volatility | replay + shadow | registered 2026-11-25 | [f1_volatility.md](f1_volatility.md) |
-| F2 | Adaptive conformal bands vs today's Monte Carlo bands | replay + shadow | registered 2026-11-25; waits on the Monte Carlo band fix | [f2_bands.md](f2_bands.md) |
+| F1 | HAR, GJR-GARCH or a blend vs EWMA volatility | replay + shadow | registered 2026-11-25; baseline is the live GJR-GARCH estimate (operator, 2026-12-23); replay built, read 2027-01-15 | [f1_volatility.md](f1_volatility.md) |
+| F2 | Adaptive conformal bands vs today's Monte Carlo bands | replay + shadow | registered 2026-11-25; band fix (#1366) merged 2026-11-25; replay built, read 2027-01-15 | [f2_bands.md](f2_bands.md) |
 | L5 | Last week's biggest losers vs the equal-weight universe | lab sleeves + backtest | registered 2026-11-25 (added later the same day, see dated notes) | [l5_short_term_reversal.md](l5_short_term_reversal.md) |
 | L6 | Lowest-volatility fifth vs the equal-weight universe | lab sleeves + backtest | registered 2026-11-25 (added later) | [l6_low_volatility.md](l6_low_volatility.md) |
 | L7 | Top positive earnings surprises vs all recent reporters | lab sleeves + backtest | registered 2026-11-25 (added later); window set by a coverage pass | [l7_earnings_drift.md](l7_earnings_drift.md) |
-| L8 | Sector-neutral earnings yield vs the equal-weight universe | lab sleeves + backtest | registered 2026-11-25 (added later) | [l8_value.md](l8_value.md) |
+| L8 | Sector-neutral earnings yield vs the equal-weight universe | lab sleeves + backtest | registered 2026-11-25 (added later); read frozen 2026-12-23: both guards fail, not adopted; both arms pass the gate (paper eligibility not yet decided) | [l8_value.md](l8_value.md) |
 | L9 | 20 seeded random strategies: the luck benchmark, never adopted | backtest only | registered 2026-11-25 (added later) | [l9_random_lottery.md](l9_random_lottery.md) |
 | L10 | Insider purchase-count entry tilt and abnormal-selling exit flag, from FMP quarterly counts | backtest only | registered 2026-12-01; no paper arm unless a later amendment after a pass says so | [l10_insider.md](l10_insider.md) |
 | L11 | Lowest net share issuance per sector (EDGAR share counts) vs the equal-weight universe | backtest only | registered 2026-12-08; wave 2; coverage pass 2026-12-21 (STOP not triggered); books and scheduler entry built 2026-12-21; read frozen 2026-12-22: Holm pass, lottery guard fail, not adopted; no paper arm unless a later amendment after a pass says so | [l11_net_issuance.md](l11_net_issuance.md) |
 | L12 | Residual (market-adjusted) 12-1 momentum vs raw 12-1 momentum | backtest only | registered 2026-12-08; wave 2; operator OK to build 2026-12-21 (books, runner, scheduler entry; choices in its dated note); read frozen 2026-12-22: both guards fail, not adopted; no paper arm unless a later amendment after a pass says so | [l12_residual_momentum.md](l12_residual_momentum.md) |
 | L13 | Top announcement-return events vs all recent reporters, an L7 replication that needs no analyst estimates | backtest only | registered 2026-12-08; wave 2; coverage pass 2026-12-21 (start 2005-01-01); books and scheduler entry built 2026-12-21; read frozen 2026-12-22: Holm pass, lottery guard fail, not adopted; no paper arm unless a later amendment after a pass says so | [l13_announcement_return.md](l13_announcement_return.md) |
-| L14 | Last week's biggest losers chosen by sector-adjusted return vs by raw return | backtest only | registered 2026-12-21; wave 3; runner and scheduler entry built 2026-12-21, no real data read yet (the nightly scheduler freezes the coverage pass, then the read unless it stops); no paper arm unless a later amendment after a pass says so | [l14_residual_reversal.md](l14_residual_reversal.md) |
-| L15 | Leaving a stock out 35 to 50 trading days after its last report vs always holding it | backtest only | registered 2026-12-21; wave 3; runner and scheduler entry built 2026-12-21, no real data read yet (the nightly scheduler freezes the coverage pass, then the read unless it stops); no paper arm unless a later amendment after a pass says so | [l15_earnings_cycle.md](l15_earnings_cycle.md) |
-| L16 | Dividend payers expected to go ex-dividend next month vs all payers | backtest only | registered 2026-12-21; wave 3; runner and scheduler entry built 2026-12-21, no real data read yet (the nightly scheduler freezes the coverage pass, then the read unless it stops); no paper arm unless a later amendment after a pass says so | [l16_dividend_month.md](l16_dividend_month.md) |
+| L14 | Last week's biggest losers chosen by sector-adjusted return vs by raw return | backtest only | registered 2026-12-21; wave 3; runner and scheduler entry built 2026-12-21, read frozen 2026-12-23: no measurable difference, both guards fail, not adopted; no paper arm unless a later amendment after a pass says so | [l14_residual_reversal.md](l14_residual_reversal.md) |
+| L15 | Leaving a stock out 35 to 50 trading days after its last report vs always holding it | backtest only | registered 2026-12-21; wave 3; runner and scheduler entry built 2026-12-21, read frozen 2026-12-23: worse than its control after costs, both guards fail, not adopted; no paper arm unless a later amendment after a pass says so | [l15_earnings_cycle.md](l15_earnings_cycle.md) |
+| L16 | Dividend payers expected to go ex-dividend next month vs all payers | backtest only | registered 2026-12-21; wave 3; runner and scheduler entry built 2026-12-21, read frozen 2026-12-24: worse than its control after costs, both guards fail, not adopted; no paper arm unless a later amendment after a pass says so | [l16_dividend_month.md](l16_dividend_month.md) |
 
 F3 (does the forecast-alignment signal earn its weight) is not a lab study:
 it is answered by the forecast scoring work in PR #1376 (forecast scoring
@@ -1357,3 +1357,171 @@ on one bar series, with a re-score tool) once that lands.
   decision: L2's walk-forward starts in 2019, not 2017, because 2017 and 2018 miss its registered 80% coverage floor. The
   floor and the IC bar (t > 3) stay. No L2 return has been seen. Detail and cost in power:
   [l2_ml_ranker.md](l2_ml_ranker.md), note of the same date.
+- 2026-12-22, wave 1 caches (housekeeping; nothing above is edited; no rule, arm, date, metric, guard or read
+  changes). (1) The scheduler's pruning now also covers wave 1's dated caches (`l2_facts`, `l3_facts`, `l7_events`,
+  `l8_facts`, `l8_mcaps`), with the retention and the protection of the notes above: the file a coverage record's
+  `end` names is kept, pending or already read, and a record that gives no readable `end` deletes nothing of its
+  group. (2) The sleeve builder's own pruning of L7's events cache now keeps that file too. Before this, it kept
+  only the newest few, so a read held or cooling for long enough could have lost the file its coverage pass wrote,
+  and the freeze would then have fetched it again, possibly with different rows. (3) Neither prunes on a run with
+  `--output-dir` and no `--cache-dir`. (4) A checkout can also override `OUTPUT_DIR` without that flag
+  (`.env.example` ships a relative `./output`) while the cache folder is shared, and a run there sees no coverage
+  records. So an empty marker, `<stem>_<end>.pkl.keep`, is written beside every cache that a coverage record
+  names, and no run deletes a marked date, whatever its `OUTPUT_DIR`. Markers are written by the coverage pass,
+  before it writes the record (if a marker cannot be written the coverage is not frozen: an error event, retried
+  next pass), at the start of every scheduler pass but a dry run for records that already exist, and before
+  anything is pruned. The sleeve builder on its own marks L7 only, and only when it reaches L7's rows. A marker
+  that cannot be written before pruning deletes nothing of that group. **Rollout order:** the first lab run after
+  deploying this should be a real (not dry) scheduler pass from the live checkout (`lab_sleeve_build --run` is
+  not enough, it marks L7 only), because wave 1's caches were never pruned before and have no markers yet; a
+  checkout still on older code ignores markers and should be updated or not used for lab runs. **Limits:** the
+  end a refused coverage pass pinned (not frozen) is not marked (that costs only a refetch); two runs on
+  different output dirs share no lock, so one pruning while another is still in its coverage pass can delete a
+  cache before it is marked; and markers are permanent, also those from scratch `--output-dir` runs, so disk use
+  grows slowly. **Not checked:** whether any wave-1 read was still waiting when this was written; the
+  operator's computer could not be reached. A cache deleted before this change stays deleted.
+- 2026-12-22, later still (L2 and L8 only; nothing above is edited; no other group's rule changes). Operator decisions:
+  measurement fixes before either read. L8's FMP market-value screen becomes a same-filing share-count check and its
+  point-in-time check a coverage check; L2 reads a second equity concept, its own sector supplement and the same
+  share-count check, and returns to a 2017 start only if that clears the 80% floors. No return of either group has been
+  seen. Detail: [l8_value.md](l8_value.md) and [l2_ml_ranker.md](l2_ml_ranker.md), notes of the same date.
+- 2026-12-22, last (L2 only; nothing above is edited; no other group's rule changes). With the measurement fixes of this
+  date, L2's coverage meets its 80% floors in every year from 2017, so its walk-forward returns to the registered 2017
+  start, as the operator's rule required. No L2 result has been seen. Detail: [l2_ml_ranker.md](l2_ml_ranker.md),
+  fourth note of this date.
+- 2026-12-22, caches (housekeeping; L2 and L8 only; nothing above is edited). The data fixes of this date give L2 and L8
+  new facts cache names (`l2_facts_v2`, `l8_facts_v2`) and L8 no longer writes `l8_mcaps`, so the wave 1 pruning above
+  covers the new names. Files already written under the old names are no longer read, pruned or deleted.
+- 2026-12-22, disclosure (L2 only; written before its read; nothing above is edited and no rule changes). L2's 2017
+  coverage clears the 80% floor only by counting nine impossible market values (79.98% without them), and some US-listed
+  foreign shares have a market value several times too large. The operator chose to let the read run as merged. Detail:
+  [l2_ml_ranker.md](l2_ml_ranker.md), fifth note of this date.
+- 2026-12-22, disclosure (L8; written before its read; nothing above is edited and no rule changes). L8 ranks only names
+  with a sector label, and the label file was built from a recent S&P 500 list, while its control holds every name. In
+  L11 the same design gave about 1.4%/yr of apparent edge from which names are rankable. L3's quality score needs the
+  same labels while its control can rank unlabelled names; the effect there is not measured. The operator chose to let
+  L8's read run as merged. Detail: [l8_value.md](l8_value.md), last note of this date.
+- 2026-12-23 (L2's and L8's reads are frozen; nothing above is edited; no rule, metric, guard or gate changes). With
+  them all eight wave-1 reads are frozen, so guard A (Holm, m = 8) is final. L2 and L8 fail both guards; **neither is
+  adopted.** L2 also fails its IC gate (t 1.51, needs above 3), so it never trades. L8's eligibility for paper trading
+  is recorded on the night of 2026-12-31.
+
+  | Group | d_t, net, per year | One-sided p | Holm needs | Holm | e_t vs equal weight | Lottery needs | Lottery |
+  |---|---|---|---|---|---|---|---|
+  | L2 | +7.83% | 0.0135 | 0.0071 | fail | 3.82% | 10.47% | fail |
+  | L8 | +0.39% | 0.380 | 0.0125 | fail | 0.39% | 7.28% | fail |
+
+  The two frozen files carry the guard lines of the moment they were read; the figures above were recomputed after both
+  with `scripts/lab_guards.py`. Detail and file hashes: each study file's note of this date.
+- 2026-12-23, later (L14's and L15's reads are frozen; nothing above is edited; no rule, metric, guard or gate
+  changes). Both miss their own p < 0.05 and both wave-3 guards; **neither is adopted**, whatever L16 shows. Holm (m = 3)
+  stays provisional until L16 is read.
+
+  | Group | d_t, net, per year | One-sided p | Holm needs (provisional) | Holm | Alpha vs equal weight | Lottery needs | Lottery |
+  |---|---|---|---|---|---|---|---|
+  | L14 | -0.21% | 0.589 | 0.0167 | fail | 0.31% | 2.98% | fail |
+  | L15 | -1.02% | 0.9999 | 0.025 | fail | -0.66% | 2.98% | fail |
+
+  L16 was not reached in time: its dividend download was refused at 04:11 ET because bulk jobs stop at 04:00 ET. No L16
+  data was read; the next pass retries it. The same late finish left six sleeves without a 2026-12-22 mark, because the
+  daemon had already booked that morning's dividends: `lab/control/equal_weight`, `lab/control/random`,
+  `lab/l1_momentum/managed`, `lab/l1_momentum/raw`, `lab/l6_low_volatility/low_vol` and
+  `lab/l7_earnings_drift/all_reporters`. They place no orders until a pass marks them. Detail and file hashes: each study
+  file's note of this date.
+- 2026-12-23 (F1 and F2, before any data was read; nothing above is edited other than the two index rows' status). The
+  replay for both is built (`validation/lab_forecast.py`, `scripts/lab_forecast_replay.py`). F1's question line in the
+  index still says "vs EWMA": the estimate Stockpy actually uses is GJR-GARCH, so by the operator's decision of this
+  date it is F1's baseline and EWMA is a candidate. The runner is run by hand on or after 2027-01-15, is not part of the
+  nightly lab scheduler, and writes each result once. F1's live shadow table (`vol_forecasts`) and F2's live
+  `band_calibration` shadow are not built.
+- 2026-12-23, later (F1 and F2, before any data was read; nothing above is edited). Both live shadows are built and run
+  inside the nightly lab pass from 2027-01-01, in their own database
+  (`LOCAL_DATA_ROOT/lab_forecast_shadow.db`). They are measurement only: nothing sizes, trades or publishes from them.
+  `scripts/lab_report.py --study f1|f2` prints their progress as counts. The sleeve progress the text above also gives
+  that script is on the Experiments screen instead. Method detail: each study file's note of this date.
+- 2026-12-23, method amendment (F1 and F2, before any data was read; operator decision of 2026-12-23). F1's GJR baseline
+  is refitted at every origin, and F2's bootstrap p is the share of draws with no gain. Each study file's note of this
+  date gives the reason.
+- 2026-12-24, housekeeping (nightly order only; no rule, arm, metric, date, guard or gate changes, and nothing above is
+  edited). The nightly pass now runs the sleeve stage (eligibility, targets, replay twin, marks, safety stops) **before**
+  the research reads, not after them, and once more after them when a read froze in that pass, so a new read is still
+  decided the same night. Reason: on 2026-12-23 long reads pushed the marks past 04:00 ET, the daemon had already booked
+  that morning's dividends, and six sleeves got no mark and could place no orders. The same records are written with the
+  same content; only the time of night changes.
+- 2026-12-24, disclosure (rule 1's survivorship caveat was too narrow; no rule, arm, metric, date, guard or gate changes,
+  nothing above is edited, no frozen read is re-run, and L16 had not been read). Rule 1 says the candidates are names that
+  still exist "before 2015", and every group reports 2015 to 2026 on its own as the check for it. **That sub-period is not
+  clean either.** From 2015 the candidates are still the symbols `price_bars` holds today, so a name that left before we
+  began following it is missing in every year. Counted against the S&P 500 members Wikipedia listed each January
+  (renames matched by hand; a yardstick, since the lab ranks by dollar volume and not by index membership):
+
+  | January | Members missing | of which still trade today | of which no longer trade |
+  |---|---|---|---|
+  | 2008 | 42% | 9% | 33% |
+  | 2015 | 28% | 9% | 20% |
+  | 2016 | 26% | 8% | 17% |
+  | 2020 | 16% | 7% | 9% |
+  | 2026 | 2% | 1% | 1% |
+
+  So the gap is hindsight in what we follow, not only delisting. What it means for the reads: d_t still cancels the part
+  both arms share, less so for arms that tilt to losers, cheap or low-quality names. The gate's Sharpe and drawdown are
+  absolute and are flattered directly. A rough size: the frozen `lab/control/equal_weight` averages 13.95% a year net
+  (L5's read, 2005-04-05 to 2026-11-27) against 11.7% for RSP, the equal-weight S&P 500 fund, on the same days. The two
+  hold different names, so not all of the 2.2 points is bias. Read "2015 to 2026" as a less biased check, not an
+  unbiased one. A dated candidate list for tests from 2016 on is scoped, not built.
+- 2026-12-24, later (the fuller dated candidate list is built; no rule, arm, metric, date, guard or gate changes, nothing
+  above is edited, no frozen read is re-run). `docs/experiments/lab_dated_candidates.csv` holds 175 names our list lacks
+  that were in the S&P 500 in some January from 2016 on: 64 still trade, 100 were taken over, 10 failed, 1 was converted.
+  `validation/lab_candidates.py` adds them to a run's bars. **No registered study uses it**: L1 to L16, F1 and F2 keep the
+  `price_bars` list, and that stays the default. A new study may opt in only by saying so in its study file before any
+  data is read, and only for results from 2016 on. Its rules, fixed before any of these prices were downloaded:
+  - a name can be picked only from the first January the index list held it (10 January, the lists' date);
+  - its bars stop at its last bar with real volume. If that is more than 45 days from the day the company left, the
+    vendor is serving another company under the same ticker (FMP's BBBY is Overstock) and the name is rejected, not trimmed;
+  - a taken-over company keeps its last price until the next rebalance; a failed one loses 100% on its next session.
+    That is a little harsh: some failed shares kept a few cents over the counter;
+  - names used, rejected and without prices are counted in the report, so the list's own gaps stay visible.
+
+  Limits: a yearly list misses names that joined and left between two Januaries; the lab ranks by dollar volume, so names
+  never in the S&P 500 are still missing; the `price_bars` names themselves are not dated; the endings and dates in the
+  file were recalled and spot-checked, with the last vendor bar as the check on each. `scripts/lab_candidate_compare.py`
+  measures the effect once, on `lab/control/equal_weight` alone and no treatment arm; the result gets its own dated note.
+- 2026-12-24, later still (two rows of the dated list, before any of its prices or returns were looked at; nothing above
+  is edited). After the download only each name's last bar date was read. Signature Bank (SBNY) kept trading over the
+  counter under the same ticker, so it is now marked `trading` and its own prices book the loss (the -100% rule would have
+  rejected it and hidden a failure). Denbury's (DNR) end moves from its July 2020 filing to 2020-09-18, when the old shares
+  were cancelled. The counts become 65 trading, 100 taken over, 9 failed, 1 converted. `--names-only` on
+  `scripts/lab_candidate_compare.py` lists the names used and rejected without computing a return.
+- 2026-12-24, wave 3 complete (L16's read is frozen; nothing above is edited other than the L14 to L16 index rows' status;
+  no rule, metric, guard or gate changes). Holm (m = 3) is final. **None of the three is adopted.**
+
+  | Group | d_t, net, per year | One-sided p | Holm needs | Holm | Alpha vs equal weight | Lottery needs | Lottery |
+  |---|---|---|---|---|---|---|---|
+  | L14 | -0.21% | 0.589 | 0.0167 | fail | 0.31% | 2.98% | fail |
+  | L15 | -1.02% | 0.9999 | 0.05 | fail | -0.66% | 2.98% | fail |
+  | L16 | -0.78% | 0.981 | 0.025 | fail | -1.61% | 2.91% | fail |
+
+  L15 and L16 share a lesson: each was slightly ahead before costs (+0.17% and +0.33% a year, neither distinguishable
+  from zero) and lost about 1.1% to 1.2% a year to trading.
+- 2026-12-24, measurement (how much the `price_bars` candidate list flatters a backtest from 2016 on; one run of
+  `scripts/lab_candidate_compare.py`, equal-weight control only; no rule, guard or gate changes, and no read is re-run or
+  adjusted). Fills 2016-01-04 to 2026-12-22, net of costs. Result file `OUTPUT_DIR/lab_candidates/equal_weight_compare.json`,
+  SHA-256 `6890df790b0c639e50d70fc0241152b17dabf4d84369b796f62bd7010b87a4f4`.
+
+  | `lab/control/equal_weight` | Current list | Fuller list | Difference |
+  |---|---|---|---|
+  | Average return per year | 16.29% | 15.27% | 1.02 points |
+  | Compound return per year | 15.70% | 14.48% | 1.21 points |
+  | Sharpe | 0.883 | 0.819 | 0.063 |
+  | Max drawdown | 38.5% | 38.6% | none |
+
+  The current list was ahead in 10 of 11 years (2021 went the other way, by 2.1 points). The share of January S&P 500
+  members with no usable prices falls from 25.6% to 6.3% in 2016, 16.0% to 0.6% in 2020 and 2.0% to 0.0% in 2026. Of the
+  175 listed names 140 were used, 23 rejected (the bars after the company left belong to someone else, or the vendor's
+  history does not end where it should) and 12 had no bars. **Still a floor, not the full size**: of ten failures the list
+  covers six (DNR, ENDP, FRC, FTR, SIVB, and SBNY through its own prices); BBBY, DO, MNK and WIN have no usable prices, and
+  names never in the index are not counted. How to use it: take about 1 point a year and 0.06 of Sharpe off an absolute
+  figure for a broad book since 2016. It is not a correction for d_t, which cancels what both arms share, nor for a book
+  concentrated in losers or low-quality names, which may be flattered by more.
+- 2026-12-24, correction to the measurement note above: the Sharpe difference is 0.064 (0.8828 less 0.8192), not 0.063.
+  Every other figure stands.

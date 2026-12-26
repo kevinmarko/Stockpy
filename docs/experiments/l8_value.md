@@ -473,3 +473,92 @@ Anything else. Run 12 more months with no change, read again.
   - One lookahead guard was added to the shared reader. A cover date later than the count's filed date (a
     source-data error EDGAR occasionally carries) is capped at the filed date. A split index after the filing is
     therefore never read. No rule changes.
+
+- 2026-12-22 (operator decision "Yes, fix both"; a measurement amendment before L8's backtest read; written before any
+  return of this group was computed. The read is not frozen: the point-in-time check aborted it on 2026-12-04. Nothing
+  above is edited).
+  - **Why.** The abort came from check (B): the FMP market-value mismatch rate was 5 to 13% a year from 2010 to 2018.
+    Most of those name-days had no split or unit explanation, and FMP's history for names with later spin-offs (HPQ,
+    EBAY) looks adjusted after the fact. A sample of SEC filings (no returns) showed those names' own filings are
+    consistent. So the FMP history, not the filings, is the weaker source.
+  - **1. The share-class screen becomes a same-filing check.** It replaces item 1 of the 2026-11-30 note. The share
+    count L8 uses (`share_count_one_filing`) is compared with the average share count reported in the **same filing**
+    (same filed date). The averages read are us-gaap `WeightedAverageNumberOfSharesOutstandingBasic`,
+    `WeightedAverageNumberOfDilutedSharesOutstanding`, `WeightedAverageNumberOfShareOutstandingBasicAndDiluted` (also
+    spelled `...SharesOutstandingBasicAndDiluted`), `WeightedAverageLimitedPartnershipUnitsOutstanding` and
+    `...Diluted`, and ifrs-full `WeightedAverageShares`. For each, the positive value with the latest period end, and
+    of those the shortest period. The ratio count / average closest to 1 must lie within 1.25 either way, else the name
+    is not ranked (`share_mismatch`). With no positive average in the filing it is not ranked either
+    (`no_share_check`, fail closed).
+  - **2. A mis-scaled average is excused.** Filers sometimes tag the average in thousands or millions. A name outside
+    the band still passes when (a) the ratio times 10^3, 10^-3, 10^6 or 10^-6 is inside the band, and (b) the count is
+    within the band of the median count of the up to four latest earlier filings that pass item 1 directly. With no
+    such earlier filing it is not ranked.
+  - **3. The point-in-time check becomes a share-check coverage check.** It replaces item 4 of the 2026-11-30 note and
+    the gate of 2026-12-02. The new check reads no external history, so check (A) is dropped and nothing aborts. Per
+    year from 2010, with the registered numbers unchanged: (B) a mismatch rate above 5% of names checked, or (C) a
+    no-check rate above 10% of names reaching the check, is `bring_to_operator`; the freeze is held until
+    `--release-pit-coverage l8`. Otherwise `pass`. No checked name in a period is `unmeasurable`, never a pass. The
+    `.pit_abort_l8_value` marker of 2026-12-04 belongs to the replaced check and is removed once, by hand, when this
+    note's code is deployed (the only retry, as registered on 2026-12-02).
+  - **4. What it cannot see.** A count and an average that are both wrong by the same factor; a count of one class, or
+    of issued rather than outstanding shares, within 25% of the average.
+  - **5. Seen before this note was written.** Filings of 348 names (no price, no return): about 16% of a random sample
+    had no average to compare in 2010 and 11% in 2011, above (C)'s 10%. The mismatch rate in that sample was about 4%
+    in 2010, near (B)'s 5%. The thresholds are not moved because of this.
+  - **6. Data.** The EDGAR facts cache now also keeps the average concepts, under a new cache name. L8 no longer
+    fetches FMP market values, in the read or the live sleeve.
+  - **Unchanged.** The universe, E/P, the 400-day age rule, rule 7's split rule, the books, bands, gate, dates and the
+    dates-move rule, the controls and every other rule.
+- 2026-12-22, last (a disclosure written before L8's backtest read; nothing above is edited and no code, input, arm,
+  metric, guard, gate, threshold or date changes. No L8 return or result has been computed or seen.
+  The review of #1767 earlier today built `cheap`'s holdings schedule in memory while counting broken share counts; it
+  computed no return and printed no holding).
+  1. **Which names can be ranked depends on hindsight.** `cheap` holds only names with a sector label in
+     `forecasting/data/ticker_sectors.csv`. That file was built from the S&P 500 members on the day it was built
+     (`scripts/build_ticker_sector_map.py`), not the members on each signal day. A labelled name on an old date is
+     therefore one that was in the index when the file was built, usually years later. The control, `lab/control/equal_weight`, also holds the
+     unlabelled names (about a quarter of member-rebalances, item 2 of this file's coverage note), so d_t compares a
+     favoured pool with the whole universe. The use of today's labels was disclosed at registration; this effect on
+     the primary metric was not.
+  2. **Evidence from L11** (frozen 2026-12-22; same label file, same within-sector rule, same control). Its d_t against
+     equal weight is 1.90%/yr (p 0.023). Against an equal-weight book of only the names it could rank it is 0.50%/yr
+     (p 0.29), and its opposite tail, high issuance, beats equal weight by more (3.42%/yr). So, by point estimates, about 1.4%/yr of
+     L11's d_t comes from which names are rankable. L11 also needs EDGAR share counts to rank a name, so not all of that is
+     proven to be the label. The size of the effect in L8 is not measured.
+  3. **How to read L8.** The expected direction is in favour of `cheap`. A positive d_t cannot by itself be credited to
+     cheapness; a zero or negative one is not explained by this. The read has no comparison against the names L8 could
+     rank. Neither the gate nor the Holm guard detects the effect, and the lottery guard's random strategies
+     need no label, so they do not share it. Such a comparison may be made later as a separate analysis, labelled as chosen before the
+     result but run after it; it would not re-run or change the frozen read.
+  4. **Operator decision of 2026-12-22.** Shown items 1 to 3 and a recommendation to hold the read, the operator chose
+     to let L8's read run as merged. The result is to be read with this note, whatever it shows.
+- 2026-12-23 (the nightly 02:30 ET pass froze L8's backtest read; nothing above is edited; no rule, arm, metric, guard or
+  gate changes). The scheduler's draft note:
+  L8: "2026-12-23 (backtest read, frozen by scripts/lab_scheduler.py): `python -m scripts.lab_backtest --study l8
+  --freeze`, data 2009-01-01 to 2026-11-27, comparison from 2010-01-04. d_t mean 0.39%/yr, one-sided p 0.3802, n 4252;
+  gate: cheap pass, equal_weight pass. Guards: Holm fail, lottery fail (exploratory input, not an adoption)."
+  Frozen file `OUTPUT_DIR/lab_studies/l8_value_backtest.json`, SHA-256
+  `c85bd937aec25b1c98b6a62e849f0529e763ea4ce490a0706ad875b0c8e00afb`.
+  1. **Harness gate: pass on both arms.** Both drawdown tests passed too (the rule needs only one). SPY's drawdown on
+     the same days is 33.7%.
+
+     | Arm | Sharpe | DSR | MaxDD (harness) | Drawdown on SPY's days |
+     |---|---|---|---|---|
+     | cheap | 0.923 | 1.000 | 27.4% | 41.5% |
+     | equal_weight (control) | 0.920 | 1.000 | 26.9% | 39.2% |
+
+  2. **Primary metric: no measurable edge.** d_t (cheap minus equal_weight) 0.39%/yr, 90% interval -1.33% to 2.27%,
+     one-sided p 0.380, n 4252; the arms' correlation is 0.97. Exploratory, decides nothing: from 2015 d_t is 1.27%/yr
+     (p 0.167).
+  3. **Guards, both fail.** The frozen file was written before L2's read, so it says Holm "provisional (7 of 8 frozen)"
+     (rank 4, needs 0.01) and lottery "unavailable" (L9's window for a group is computed after that group's read).
+     Recomputed after the pass with `scripts/lab_guards.py`: Holm is final, p 0.380 ranks fifth and needs 0.0125; cheap's
+     return over the equal-weight book is 0.39%/yr against L9's 90th percentile of 7.28%. The frozen file is not
+     rewritten.
+  4. **Read it with the last note of 2026-12-22** (which names can be ranked depends on hindsight, in cheap's favour). So
+     the small positive d_t cannot be credited to cheapness. The read also records its point-in-time check as
+     `bring_to_operator` (2010 no-check rate 17.37%, limit 10%), which the operator released on 2026-12-22.
+  5. **Decision: inconclusive, as registered**; cheap cannot be adopted from this backtest. Paper eligibility depends on
+     the harness gate only and is recorded by the sleeve stage on the night of 2026-12-31. It is not decided as of this
+     note. Both arms pass the gate, so the expected start is 2027-01-04, with the registered read dates. No re-run.

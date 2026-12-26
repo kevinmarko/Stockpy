@@ -614,6 +614,34 @@ class YFinanceProvider(MarketDataProvider):
             logger.error("YFinanceProvider.get_daily_bars_between(%s) failed: %s", symbol, exc)
             raise MarketDataError(f"yfinance ranged bars fetch failed for {symbol}: {exc}") from exc
 
+    def get_raw_daily_close(self, symbol: str, day: date) -> Optional[float]:
+        """The session's close as traded: ``Close`` from
+        ``Ticker.history(..., auto_adjust=False)``, never ``Adj Close``, so a
+        later dividend cannot move it (option settlement,
+        ``execution/options_shadow.py``). Yahoo still split-adjusts it. None
+        when there is no bar dated ``day`` or its close is not positive and
+        finite, and also when the request failed: yfinance's ``history`` hides
+        most errors and returns an empty frame, so None does not prove there was
+        no session. Raises ``MarketDataError`` only for what it lets through (a
+        rate limit). A caller expecting a bar must report a None."""
+        try:
+            import yfinance as yf  # type: ignore
+
+            df = yf.Ticker(symbol).history(
+                start=day.isoformat(),
+                end=(day + timedelta(days=1)).isoformat(),
+                interval="1d",
+                auto_adjust=False,
+            )
+        except Exception as exc:
+            raise MarketDataError(f"yfinance raw close fetch failed for {symbol}: {exc}") from exc
+        if df is None or df.empty or "Close" not in df.columns:
+            return None
+        for stamp, value in df["Close"].items():
+            if pd.Timestamp(stamp).date() == day:
+                return _usable_price(value)
+        return None
+
     def get_dividends(self, symbol: str) -> pd.Series:
         """Split-adjusted dividend-per-share history from yfinance's
         ``Ticker.dividends``, re-indexed tz-naive and ascending (the same
@@ -4247,6 +4275,25 @@ class YFinanceOptionsProvider(OptionsDataProvider):
             return [] if expiration is None else None
 
 
+class YFinanceOptionChain:
+    """One ``yfinance.Ticker``'s option chain, so an expiry costs one request
+    after the expiry list. Both methods raise on failure (a caller recording
+    quotes must tell a failure from an empty chain)."""
+
+    def __init__(self, symbol: str) -> None:
+        import yfinance as yf
+
+        self._ticker = yf.Ticker(symbol)
+
+    def expirations(self) -> List[str]:
+        return list(self._ticker.options)
+
+    def chain(self, expiration: str) -> Any:
+        """``(calls, puts, underlying)``; ``underlying`` is Yahoo's quote dict
+        (``regularMarketPrice``, ``regularMarketTime``, ``bid``, ``ask``)."""
+        return self._ticker.option_chain(expiration)
+
+
 class CompositeOptionsProvider(OptionsDataProvider):
     """Top-level options provider that routes to the configured backend.
     Currently uses YFinanceOptionsProvider, but structured to support swapping
@@ -4258,6 +4305,9 @@ class CompositeOptionsProvider(OptionsDataProvider):
 
     def fetch_options_chain(self, symbol: str, expiration: Optional[str] = None) -> Any:
         return self._provider.fetch_options_chain(symbol, expiration)
+
+    def open_chain(self, symbol: str) -> YFinanceOptionChain:
+        return YFinanceOptionChain(symbol)
 
 
 _default_options_provider: Optional[CompositeOptionsProvider] = None

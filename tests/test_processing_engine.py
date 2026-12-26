@@ -475,9 +475,7 @@ class TestMomentumMetricsLookahead:
         df = _ohlcv(400, seed=7)
 
         def calc(data, t):
-            sub = data.iloc[: t + 1].copy()
-            out = engine.calculate_momentum_metrics(sub)
-            return out["ROC_12M"].iloc[-1]
+            return engine.calculate_momentum_metrics(data.copy())["ROC_12M"].iloc[t]
 
         assert verify_no_lookahead(calc, df, t=350)
 
@@ -485,9 +483,7 @@ class TestMomentumMetricsLookahead:
         df = _ohlcv(400, seed=9)
 
         def calc(data, t):
-            sub = data.iloc[: t + 1].copy()
-            out = engine.calculate_momentum_metrics(sub)
-            return out["Realized_Vol_60D"].iloc[-1]
+            return engine.calculate_momentum_metrics(data.copy())["Realized_Vol_60D"].iloc[t]
 
         assert verify_no_lookahead(calc, df, t=350)
 
@@ -495,9 +491,7 @@ class TestMomentumMetricsLookahead:
         df = _ohlcv(400, seed=10)
 
         def calc(data, t):
-            sub = data.iloc[: t + 1].copy()
-            out = engine.calculate_momentum_metrics(sub)
-            return out["Momentum_Vol_Scaled"].iloc[-1]
+            return engine.calculate_momentum_metrics(data.copy())["Momentum_Vol_Scaled"].iloc[t]
 
         assert verify_no_lookahead(calc, df, t=350)
 

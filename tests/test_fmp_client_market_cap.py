@@ -1,5 +1,5 @@
-"""Tests for data/fmp_client.py::historical_market_cap (the paper lab's L8
-share-class screen input). ``_fmp_get`` is replaced; no network."""
+"""Tests for data/fmp_client.py::historical_market_cap (L8's share-class
+screen input until 2026-12-22; no production caller now). ``_fmp_get`` is replaced; no network."""
 from __future__ import annotations
 
 import pytest

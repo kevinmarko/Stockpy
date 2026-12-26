@@ -1,7 +1,7 @@
 """The root conftest must cap native thread pools before any heavy import.
 
 ``conftest.py`` does ``os.environ.setdefault(v, "1")`` for the OpenMP / BLAS
-thread-count variables near its top. numpy / scipy / LightGBM / torch read them
+thread-count variables and joblib's ``LOKY_MAX_CPU_COUNT`` near its top. numpy / scipy / LightGBM / torch read them
 once, at load, so the caps only work if they are set BEFORE the first such
 import; under pytest-xdist each worker otherwise starts one thread per core and
 N workers on N cores oversubscribe it N-fold (measured 2026-11-24: the offline
@@ -25,7 +25,8 @@ from pathlib import Path
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 _CONFTEST = _REPO_ROOT / "conftest.py"
 
-_THREAD_CAP_VARS = ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "OMP_THREAD_LIMIT")
+_THREAD_CAP_VARS = ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "OMP_THREAD_LIMIT",
+                    "LOKY_MAX_CPU_COUNT")
 
 # Third-party packages that read the thread-count variables when first imported.
 _HEAVY_THIRD_PARTY = frozenset({
@@ -143,7 +144,8 @@ def test_conftest_sets_thread_caps_before_any_heavy_import():
 _GOOD = '''
 import os
 import sys
-for _v in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "OMP_THREAD_LIMIT"):
+for _v in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "OMP_THREAD_LIMIT",
+                    "LOKY_MAX_CPU_COUNT"):
     os.environ.setdefault(_v, "1")
 import numpy as np
 '''
@@ -171,7 +173,8 @@ def test_guard_flags_heavy_import_ahead_of_loop_and_ignores_function_scope():
     hidden = '''
 import os
 def _cap():
-    for _v in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "OMP_THREAD_LIMIT"):
+    for _v in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "OMP_THREAD_LIMIT",
+                    "LOKY_MAX_CPU_COUNT"):
         os.environ.setdefault(_v, "1")
 import numpy as np
 '''
@@ -186,7 +189,7 @@ def test_guard_flags_a_missing_variable():
 
 # -- behavioral: run the real conftest in a child process ----------------------------
 
-# Runs conftest.py twice in one fresh interpreter: once with the four variables
+# Runs conftest.py twice in one fresh interpreter: once with all the variables
 # absent, once with only OMP_NUM_THREADS pre-exported as "2" (an operator override).
 # runpy re-executes the file each time, so each run sees the environment as set up here.
 _CHILD = """
@@ -210,7 +213,7 @@ print(json.dumps({"unset": unset, "operator": operator}))
 
 def test_conftest_caps_threads_at_one_but_respects_an_operator_value(tmp_path):
     """Unset -> every variable is "1"; a pre-exported OMP_NUM_THREADS=2 stays "2"
-    while the other three are still capped."""
+    while the others are still capped."""
     env = {k: v for k, v in os.environ.items() if k not in _THREAD_CAP_VARS}
     env["TMPDIR"] = str(tmp_path)  # the conftest's temp dirs land here, cleaned with tmp_path
     out = subprocess.run(
@@ -226,4 +229,5 @@ def test_conftest_caps_threads_at_one_but_respects_an_operator_value(tmp_path):
         "OPENBLAS_NUM_THREADS": "1",
         "MKL_NUM_THREADS": "1",
         "OMP_THREAD_LIMIT": "1",
+        "LOKY_MAX_CPU_COUNT": "1",
     }

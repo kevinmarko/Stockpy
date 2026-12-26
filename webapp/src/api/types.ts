@@ -614,6 +614,8 @@ export interface Thresholds {
   forecast_gate_min_improvement: number;
   /** Live settings.FORECAST_NAIVE_GATE_MIN_OBS — scored daily pairs a model needs before the gate can admit it. */
   forecast_gate_min_obs: number;
+  /** Live settings.FORECAST_NAIVE_GATE_MAX_P_VALUE; 1 = no significance test. Absent on an older backend. */
+  forecast_gate_max_p?: number;
   /**
    * Dynamic signal weights (live settings). `null`/absent when the backend has
    * no such setting yet — help text then shows "—", never a guessed value.
@@ -2903,6 +2905,8 @@ export interface ForecastGateSettings {
   enabled: boolean;
   min_improvement: number | null;
   min_obs: number | null;
+  /** FORECAST_NAIVE_GATE_MAX_P_VALUE: max chance the edge is luck; 1 = no test. Absent on an older backend. */
+  max_p_value?: number | null;
   window_days: number | null;
 }
 
@@ -4852,6 +4856,52 @@ export interface PaperPortfolioResponse {
   track_record: { closed: number | null; target: number | null; reason: string | null };
 }
 
+/** GET /pilots/paper-broker/risk (`pilots/paper_book_risk.py`): what the main_pipeline paper book is
+ *  betting on. Descriptive only. `share`, `pct_of_equity` and `covered_share` are fractions. */
+export interface PaperBookRiskResponse {
+  generated_at: string;
+  error: string | null;
+  positions: number;
+  unpriced_positions: number;
+  /** Sum of |market value| over priced positions; null when there is none. */
+  gross_value: number | null;
+  pct_of_equity: number | null;
+  /** Largest first, "Unknown" last. */
+  sectors: { sector: string; positions: number; net_value: number; share: number }[];
+  /** One joint fit; empty when the book itself has too little price history (see `reason`). */
+  sensitivities: {
+    key: "stocks" | "rates" | "credit";
+    label: string;
+    beta: number | null;
+    std_error: number | null;
+    /** Dollars the book moves when this factor falls 1% and the others do not move. */
+    usd_per_1pct_fall: number | null;
+    /** At least two standard errors from zero. */
+    clear: boolean | null;
+    reason: string | null;
+  }[];
+  r_squared: number | null;
+  sessions: number | null;
+  window_sessions: number;
+  covered_share: number | null;
+  /** Squared diversification ratio: 1 = everything moves as one. */
+  independent_bets: number | null;
+  groups: { symbols: string[]; share: number | null; avg_correlation: number | null }[];
+  reason: string | null;
+  /** How many recent entries a working MAX_CORRELATION limit would have stopped. */
+  correlation_limit: {
+    limit: number;
+    lookback_days: number;
+    entries: number | null;
+    checked: number | null;
+    would_block: number | null;
+    examples: { symbol: string; held: string; correlation: number; entry_ts: string | null }[];
+    /** False: the paper pipeline gives the limit no return history, so it passes every order. */
+    active: boolean;
+    reason: string | null;
+  } | null;
+}
+
 export interface PaperPositionLeg extends PaperPortfolioPosition {
   /** main_pipeline longs only: the ATR stop (entry ATR preferred). null + stop_reason otherwise. */
   stop: { level: number; distance_pct: number | null; multiple: number; atr: number; atr_source: string } | null;
@@ -6496,11 +6546,17 @@ export interface ExperimentsSnapshot {
 
 // ── Paper lab scoreboard (GET /strategy/lab-scoreboard, pilots/lab_scoreboard.py) ──────────
 // One page for everything the platform is paper-testing, grouped by kind. It re-composes the
-// Experiments hub, the rule-study cards and the lab registry, and keeps their no-peek rules:
-// rule-study and lab rows carry counts and status only (`realized_pnl` null with a reason, a
+// Experiments hub, the rule-study cards, the lab registry and the status of the options (O1) and
+// agent (A1) studies, and keeps their no-peek rules: rule-study, lab, O1 and A1 rows carry counts and status only (`realized_pnl` null with a reason, a
 // verdict only from a frozen read); module-sleeve P&L stays null until M1's read is frozen. A
 // value the backend could not measure is null with a reason and renders "—" (CONSTRAINT #4).
-export type LabScoreboardKind = "main_pipeline" | "forward_test" | "module_sleeve" | "rule_study" | "lab";
+export type LabScoreboardKind =
+  | "main_pipeline"
+  | "forward_test"
+  | "module_sleeve"
+  | "rule_study"
+  | "lab"
+  | "standalone_study";
 export type LabScoreboardStatus =
   | "collecting"
   | "not_started"
@@ -6553,6 +6609,15 @@ export interface LabScoreboardArm {
   verdict_reason?: string | null;
 }
 
+/** One operating count of a study (days recorded, days missed). Never an outcome. */
+export interface LabScoreboardFact {
+  label: string;
+  /** null = unknown, with `reason`. */
+  value: number | null;
+  /** Why it is unknown, or a detail of the count (its dates). */
+  reason: string | null;
+}
+
 export interface LabScoreboardRow {
   id: string;
   kind: LabScoreboardKind;
@@ -6582,6 +6647,8 @@ export interface LabScoreboardRow {
   skip_note: string | null;
   skip_session_date: string | null;
   arms: LabScoreboardArm[];
+  /** Operating counts (the options and agent studies); [] on every other row. */
+  facts: LabScoreboardFact[];
   doc_path: string | null;
 }
 

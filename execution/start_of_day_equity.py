@@ -68,7 +68,10 @@ LEDGER_FILENAMES = {
     "main": FILENAME,
     "lab": "start_of_day_equity_lab.json",
     "sleeves": "start_of_day_equity_sleeves.json",
+    "agent": "start_of_day_equity_agent.json",
 }
+#: Study A1 is blinded until its read: an agent arm's equity is never logged.
+_AMOUNT_WITHHELD = frozenset({"agent"})
 
 
 def _check_ledger(ledger: str) -> None:
@@ -171,7 +174,8 @@ def record_if_new_session(
     value = _positive_finite(equity)
     if value is None:
         logger.warning(
-            "start_of_day_equity: equity %r is not a finite number > 0; not recorded.", equity,
+            "start_of_day_equity: equity %s is not a finite number > 0; not recorded.",
+            "(withheld)" if ledger in _AMOUNT_WITHHELD else repr(equity),
         )
         return None
     try:
@@ -187,8 +191,9 @@ def record_if_new_session(
     except Exception as exc:  # noqa: BLE001 -- a failed write leaves the value missing (gate fails closed)
         logger.warning("start_of_day_equity: could not save the start-of-day equity (%s).", exc)
         return None
-    logger.info("start_of_day_equity: recorded %.2f for ET session %s (%s ledger).",
-                value, _session_key(now), ledger)
+    logger.info("start_of_day_equity: recorded %s for ET session %s (%s ledger).",
+                "(amount withheld)" if ledger in _AMOUNT_WITHHELD else f"{value:.2f}",
+                _session_key(now), ledger)
     return value
 
 
