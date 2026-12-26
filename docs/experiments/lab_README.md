@@ -1586,3 +1586,8 @@ on one bar series, with a re-score tool) once that lands.
 - 2026-12-26, wave 5, file handling only: L18 and L20 each keep their own cache of company filings, and L20 copies what L18
   already fetched for the same data end. The L18 and L20 study files say "shared"; one shared file would have let one group's fetch
   undo the operator's release of a failed name for the other. No rule, input or date changes.
+- 2026-12-26, wave 5, coverage rehearsed before the first nightly pass. At the operator's request the coverage-only passes of
+  L18, L19 and L20 were run on real data in a scratch folder: counts and input checks, no score, rank, holding or return was
+  printed or read, and nothing was frozen. L19: 594 splits of 1.8-for-1 or more, volume moved by 81% (median) of what they
+  should cause, so it is as traded; window from 2008; no STOP. L20: window from 2019, exactly the 8 years it needs; no STOP. L18
+  would have stopped; its study file has an amendment of today that adds gross-profit labels. L19 and L20 are unchanged.

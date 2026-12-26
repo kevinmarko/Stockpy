@@ -203,8 +203,8 @@ BARS_FAMILY["l17"] = "from2005"
 # from L13's), so a name is fetched once. One shared file would let one group's fetch undo the other's release.
 GROUP_ORDER += ("l18", "l19", "l20")
 BARS_FAMILY.update({"l18": "from2005", "l19": "from2005", "l20": "from2005"})
-EXTRA_CACHES.update({"l18": ("--facts-cache", "l18_facts"), "l20": ("--facts-cache", "l20_facts")})
-MORE_CACHES["l20"] = (("--facts-peer-cache", "l18_facts"),)
+EXTRA_CACHES.update({"l18": ("--facts-cache", "l18_facts_v2"), "l20": ("--facts-cache", "l20_facts_v2")})
+MORE_CACHES["l20"] = (("--facts-peer-cache", "l18_facts_v2"),)
 # --- end wave 5
 
 #: The F1/F2 live shadows as (module, function). F2 (seconds) and F1's bar

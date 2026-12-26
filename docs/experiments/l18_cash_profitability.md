@@ -177,3 +177,69 @@ been computed.
   profit and SG&A then cover different periods, that period fails.
 - 2026-12-26, data gap, no rule change: companies that moved from `DeferredRevenue*` to `ContractWithCustomerLiability*`
   around 2018 without restating have one end only for about a year and are not ranked then.
+- 2026-12-26, amendment after counts, before any score or return was seen for L18 (operator decision, "Fix L18 labels").
+  **What was seen.** A rehearsal of the coverage-only pass on real filings, in a scratch folder: how many names could be
+  ranked each quarter and why the others could not, by status, sector and tag. No score, rank, holding or return was printed
+  or read. It would have frozen a permanent STOP: 2020 to 2025 are usable, 2019 (48.7% in its worst quarter) and 2026 (49.0%)
+  are not, and 8 years are needed. About 115 names a quarter had no gross profit. Many report no cost line at all, which is a
+  real limit. Others use a standard label that the table above leaves out: of 190 such candidates in mid 2012, 47 had a recent
+  `CostOfGoodsSold` figure. **So this change was made knowing that it raises coverage.** The 50% share, the 8 years, the floor
+  year and every other number stay. The labels and the guards below were fixed before their effect was measured, and they
+  are not changed again to reach a window. If the group still stops, it stops.
+
+  **More labels for gross profit**, tried after the registered ones (the latest period wins, a tie goes to the registered label):
+  1. Revenue: `RevenueFromContractWithCustomerIncludingAssessedTax`; else `SalesRevenueGoodsNet` plus
+     `SalesRevenueServicesNet`; else `SalesRevenueGoodsNet` alone.
+  2. Cost: `CostOfGoodsAndServiceExcludingDepreciationDepletionAndAmortization`; else a goods cost (`CostOfGoodsSold`,
+     `CostOfGoodsSoldExcludingDepreciationDepletionAndAmortization`) plus a services cost (`CostOfServices`,
+     `CostOfServicesExcludingDepreciationDepletionAndAmortization`); else a goods cost alone.
+
+  A cost line without depreciation is what the paper's database uses, and the registered tags already mix both kinds.
+
+  **Guards, so that a partial cost line never passes for the whole.** They apply only where one of these labels is used:
+  1. A goods figure stands alone only when no services figure (the two services costs or `SalesRevenueServicesNet`) has a
+     quarterly or annual period ending within the twelve months. A services cost never stands alone.
+  2. Not used when an insurance claims figure (`PolicyholderBenefitsAndClaimsIncurredNet`) ends within the twelve months:
+     claims are such a company's main cost and sit outside its goods line.
+  3. Not used together with G&A alone. A restaurant's or producer's cost line can cover a part of its costs, and G&A leaves out
+     selling costs; both at once would flatter it.
+
+  The number of ranked names that needed one of these labels is reported at each signal.
+- 2026-12-26, tightening of the amendment above, after code review and **before the coverage with the new labels was counted
+  or any score or return was seen**. The review showed on made-up filings that the three guards miss other partial cost lines
+  (restaurants, refiners, insurers with another claims label, revenue that includes excise tax), and that a fresher new label
+  could replace a whole registered line. Both flatter the treatment. Everything below can only remove names that the
+  amendment above would have let in.
+  1. **The new labels are a strict fallback.** The registered labels are tried first, for the latest four quarters and then for
+     the latest fiscal year. Only a name that they leave unranked is tried again, the same way, with a new label. A name that
+     the registered labels rank keeps its score, and a name that nothing ranks keeps the reason the registered labels gave.
+  2. **The costs must add up.** Cost of revenue plus SG&A plus R&D, and depreciation where the cost label leaves it out, must
+     be at least 90% of the company's total costs over the same twelve months. Total costs are `CostsAndExpenses`, and revenue
+     minus `OperatingIncomeLoss`; where both exist, both must hold; where neither exists, the new label is not used. R&D
+     (`ResearchAndDevelopmentExpense`) and depreciation (`DepreciationDepletionAndAmortization`, `DepreciationAndAmortization`,
+     `DepreciationAmortizationAndAccretionNet`, the first with a figure) are read for this check only and count as zero in it
+     when missing, which makes it stricter. Neither enters the score.
+  3. Guards 1 to 3 stay. Among the new-label routes that match SG&A's twelve months and pass every guard, the first in the
+     order listed is used, registered revenue labels before new ones.
+
+  The 90% was fixed here without looking at its effect, and is not changed again.
+- 2026-12-26, disclosures after a second review of the tightened rule, still **before the coverage with the new labels was
+  counted or any score or return was seen**. No rule or number changes here.
+  1. **Correction.** The note above says it "can only remove names that the amendment above would have let in". There is one
+     rare exception: when the registered gross profit is fresher than SG&A, a new label that matches SG&A's months can now rank
+     a name which that amendment would have left unranked.
+  2. **What the 90% check still lets through**, all of it in the treatment's favour. (a) Up to 10% of total costs can be
+     missing, but the score divides by assets, so for a company with thin margins and fast turnover (refiners, distributors,
+     fuel and drug retailers) the score can be too high by up to 0.10 times total costs over assets. (b) R&D or depreciation
+     that already sits inside SG&A or the cost line is counted twice in the check. (c) A gain in operating income can hide a
+     missing cost where `CostsAndExpenses` is not reported. (d) Some companies use `CostsAndExpenses` for a part of their costs
+     only. (e) Excise tax inside the including-tax revenue label is caught only when operating income is reported.
+  3. For these reasons the read must be judged together with the number of ranked names that needed a new label, which is
+     reported at each signal. A pass that rests on them is weaker evidence.
+- 2026-12-26, coverage counted once with the tightened rule (rehearsal on real filings to 2026-12-24, in a scratch folder; no
+  score, rank, holding or return was printed or read, and nothing was frozen). The STOP no longer triggers. The window is 2019
+  to 2026, exactly the 8 years needed, and it is close: the worst quarter ranks 51.2% of the eligible names in 2019 (48.7%
+  before) and 51.2% in 2026 (49.0% before). 2010 to 2018 stay unusable (43.4% in 2018). In the window 6 to 11 of about 220
+  ranked names a quarter needed a new label, and every count of names ranked without one is unchanged. **So the window exists
+  only because of this amendment**, which was written after the first counts; the read must say so. The nightly pass makes
+  its own count, and that one is final.

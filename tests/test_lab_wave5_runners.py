@@ -532,12 +532,12 @@ def test_l20_fetching_a_released_name_does_not_undo_l18s_release(w5, small, meas
 
 def test_trim_wave5_facts_keeps_only_what_l18_and_l20_read():
     full = _companyfacts("S00")
-    full["facts"]["us-gaap"]["ResearchAndDevelopmentExpense"] = {"units": {"USD": []}}
+    full["facts"]["us-gaap"]["InterestExpense"] = {"units": {"USD": []}}
     full["facts"]["srt"] = {"Junk": {}}
     out = bt.trim_wave5_facts(full)
-    assert set(out["facts"]) == {"us-gaap", "dei"} and "ResearchAndDevelopmentExpense" not in out["facts"]["us-gaap"]
+    assert set(out["facts"]) == {"us-gaap", "dei"} and "InterestExpense" not in out["facts"]["us-gaap"]
     assert set(out["facts"]["us-gaap"]) == set(_companyfacts("S00")["facts"]["us-gaap"])
-    for empty in ({}, None, {"facts": {}}, {"facts": {"us-gaap": {"ResearchAndDevelopmentExpense": {}}}}):
+    for empty in ({}, None, {"facts": {}}, {"facts": {"us-gaap": {"InterestExpense": {}}}}):
         assert bt.trim_wave5_facts(empty) == {}
 
 
@@ -545,7 +545,7 @@ def test_the_wave5_fetch_uses_the_edgar_client_and_its_own_trim(monkeypatch):
     from data import edgar_fundamentals as ef
 
     full = _companyfacts("S00")
-    full["facts"]["us-gaap"]["ResearchAndDevelopmentExpense"] = {"units": {"USD": []}}
+    full["facts"]["us-gaap"]["InterestExpense"] = {"units": {"USD": []}}
     monkeypatch.setattr(ef, "get_cik", lambda s: "0000000001")
     monkeypatch.setattr(ef, "_http_get", lambda url: json.dumps(full).encode())
     assert bt.edgar_fetch_wave5_facts("S00") == bt.trim_wave5_facts(full)
@@ -713,12 +713,12 @@ def test_the_scheduler_runs_wave_5_last_on_the_from2005_bars_and_l20_copies_l18s
     argv = {st: s.argv(st, end) for st in (*STUDIES, "l17")}
     assert len({_flag(a, "--bars-cache") for a in argv.values()}) == 1
     assert "from2005" in _flag(argv["l19"], "--bars-cache")
-    assert _flag(argv["l18"], "--facts-cache") == "/c/l18_facts_2026-12-18.pkl"
-    assert _flag(argv["l20"], "--facts-cache") == "/c/l20_facts_2026-12-18.pkl"
-    assert _flag(argv["l20"], "--facts-peer-cache") == "/c/l18_facts_2026-12-18.pkl"
+    assert _flag(argv["l18"], "--facts-cache") == "/c/l18_facts_v2_2026-12-18.pkl"
+    assert _flag(argv["l20"], "--facts-cache") == "/c/l20_facts_v2_2026-12-18.pkl"
+    assert _flag(argv["l20"], "--facts-peer-cache") == "/c/l18_facts_v2_2026-12-18.pkl"
     assert "--facts-peer-cache" not in argv["l18"]
     assert not [a for a in argv["l19"] if a.startswith(("--facts", "--events"))]
-    assert ls.dated_stems("l18") == ["l18_facts"] and ls.dated_stems("l20") == ["l20_facts"]
+    assert ls.dated_stems("l18") == ["l18_facts_v2"] and ls.dated_stems("l20") == ["l20_facts_v2"]
     for st in ("l18", "l20"):
         assert bt.L2_SECTOR_SUPPLEMENT_CSV.name in s.read_inputs(st, end)
     assert bt.L2_SECTOR_SUPPLEMENT_CSV.name not in s.read_inputs("l19", end)

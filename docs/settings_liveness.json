@@ -245,7 +245,7 @@
     {
       "expr": "getattr(_s, name, None)",
       "file": "pilots/lab_scoreboard.py",
-      "line": 998,
+      "line": 1039,
       "resolved_by_factory": null,
       "rules": []
     },

@@ -10,7 +10,7 @@ divided by total assets at their end::
       + rise in deferred revenue + rise in payables + rise in accrued expenses
 
 A rise is the balance at the period's end minus the balance a year earlier,
-always of one tag. R&D is never read: EDGAR's SG&A line normally excludes it.
+always of one tag. R&D is never scored: EDGAR's SG&A line normally excludes it.
 
 Which twelve months (two attempts, the first that has every figure is used)
 ---------------------------------------------------------------------------
@@ -33,6 +33,13 @@ we read was filed by that day", so a later filing cannot change a past status.
 G&A alone stands for SG&A only when neither the SG&A tag nor a selling tag has
 a quarterly or annual figure ending within the G&A figure's twelve months;
 otherwise the period has no G&A-alone route (the amendment of 2026-12-26).
+
+Gross profit also reads a few standard revenue and cost labels outside SNEQR's
+lists (the amendments of 2026-12-26; flag ``more_labels``), only for a name the
+registered labels leave unranked. So that a part of the costs never stands for
+the whole, a goods figure alone needs no services figure in its twelve months,
+insurers are left out, G&A alone is not enough, and cost, SG&A and R&D must
+explain at least 90% of total costs. R&D is read for that check only.
 
 Missing is NaN plus a status, never 0, with the one registered exception: an
 inventory, prepaid, deferred-revenue or accrued line none of whose tags has a
@@ -75,6 +82,23 @@ __all__ = [
     "CashProfitabilityScorer",
 ]
 
+#: More gross-profit labels (dated note, 2026-12-26), tried after SNEQR's and only behind the guards in
+#: :func:`_gross_profit_more_labels`.
+_MORE_REVENUE = ("RevenueFromContractWithCustomerIncludingAssessedTax",)
+_GOODS_REVENUE = "SalesRevenueGoodsNet"
+_SERVICES_REVENUE = "SalesRevenueServicesNet"
+_MORE_COST = ("CostOfGoodsAndServiceExcludingDepreciationDepletionAndAmortization",)
+_GOODS_COST = ("CostOfGoodsSold", "CostOfGoodsSoldExcludingDepreciationDepletionAndAmortization")
+_SERVICES_COST = ("CostOfServices", "CostOfServicesExcludingDepreciationDepletionAndAmortization")
+#: Read only to check that a new cost label is the whole cost line (:func:`_costs_add_up`), never scored.
+_TOTAL_COSTS = "CostsAndExpenses"
+_OPERATING_INCOME = "OperatingIncomeLoss"
+_RESEARCH = ("ResearchAndDevelopmentExpense",)
+_DEPRECIATION = ("DepreciationDepletionAndAmortization", "DepreciationAndAmortization",
+                 "DepreciationAmortizationAndAccretionNet")
+_CLAIMS = "PolicyholderBenefitsAndClaimsIncurredNet"
+_MORE_LABELS = (_MORE_REVENUE + (_GOODS_REVENUE, _SERVICES_REVENUE) + _MORE_COST + _GOODS_COST + _SERVICES_COST)
+
 _SGA = "SellingGeneralAndAdministrativeExpense"
 _SELLING = ("SellingAndMarketingExpense", "SellingExpense", "MarketingExpense")
 _GENERAL_ADMIN = "GeneralAndAdministrativeExpense"
@@ -90,7 +114,8 @@ _DEFERRED_NONCURRENT = ("ContractWithCustomerLiabilityNoncurrent", "DeferredReve
 _ACCRUED = ("AccruedLiabilitiesCurrent",)
 
 _FLOW_CONCEPTS: Tuple[str, ...] = tuple(dict.fromkeys(
-    _GROSS_PROFIT + _REVENUE + _COST_OF_REVENUE + (_SGA,) + _SELLING + (_GENERAL_ADMIN,)))
+    _GROSS_PROFIT + _REVENUE + _COST_OF_REVENUE + _MORE_LABELS + (_CLAIMS, _TOTAL_COSTS, _OPERATING_INCOME)
+    + _RESEARCH + _DEPRECIATION + (_SGA,) + _SELLING + (_GENERAL_ADMIN,)))
 _BALANCE_CONCEPTS: Tuple[str, ...] = tuple(dict.fromkeys(
     (_ASSETS,) + _RECEIVABLES + _PAYABLES + (_PAYABLES_AND_ACCRUED,) + _INVENTORY + _PREPAID
     + _DEFERRED_CURRENT + _DEFERRED_NONCURRENT + _ACCRUED))
@@ -115,7 +140,7 @@ _ORDER = {s: i for i, s in enumerate(STATUSES)}
 
 #: Set only on an ``ok`` name. ``zero_deferred_revenue``: the current part, the
 #: noncurrent part or both counted as zero (``components["zeros"]`` says which).
-FLAGS: Tuple[str, ...] = ("ga_only", "zero_inventory", "zero_prepaid", "zero_deferred_revenue", "zero_accrued")
+FLAGS: Tuple[str, ...] = ("ga_only", "zero_inventory", "zero_prepaid", "zero_deferred_revenue", "zero_accrued", "more_labels")
 
 _DEGENERATE_ASSETS = 1e-12  # CLAUDE.md degenerate-divisor guard
 
@@ -128,6 +153,8 @@ class L18Params:
     balance_window_days: int = 10
     #: A period that ended more than this many days before the signal is too old.
     max_period_age_days: int = 460
+    #: A new gross-profit label counts only when the costs explain this share of total costs.
+    min_cost_share: float = 0.90
 
 
 # ---------------------------------------------------------------------------
@@ -194,6 +221,9 @@ class _Filer:
     filed: List[date] = field(default_factory=list)
     #: ``(filed, end)`` of every SG&A and selling-tag figure (they bar G&A alone).
     fuller_sga: List[Tuple[date, date]] = field(default_factory=list)
+    #: The same for every services figure (they bar a goods figure alone) and every claims figure.
+    services: List[Tuple[date, date]] = field(default_factory=list)
+    claims: List[Tuple[date, date]] = field(default_factory=list)
 
 
 def _prepare(facts: Mapping[str, Any]) -> _Filer:
@@ -237,8 +267,10 @@ def _prepare(facts: Mapping[str, Any]) -> _Filer:
     for tag, body in flows.items():
         filer.rows[tag] = _index_rows(body["units"]["USD"])
         filer.rows_filed[tag] = sorted(row[0] for row in filer.rows[tag])
-        if tag == _SGA or tag in _SELLING:
-            filer.fuller_sga += [(filed, _day(row.get("end"))) for filed, _key, row in filer.rows[tag]]
+        for bars, bar_tags in ((filer.fuller_sga, (_SGA,) + _SELLING),
+                               (filer.services, (_SERVICES_REVENUE,) + _SERVICES_COST), (filer.claims, (_CLAIMS,))):
+            if tag in bar_tags:
+                bars += [(filed, _day(row.get("end"))) for filed, _key, row in filer.rows[tag]]
     filer.filed = sorted(filed_dates)
     return filer
 
@@ -289,6 +321,57 @@ def _gross_profit(f: Mapping[str, _Flow]) -> Optional[_Flow]:
     return _freshest(routes)
 
 
+def _any_within(points: Sequence[Tuple[date, date]], flow: _Flow, as_of: date) -> bool:
+    """Does a figure filed by ``as_of`` end within ``flow``'s twelve months? A 52-week year ends a day after
+    :func:`_year_before`, so the test runs from the period's own start; the margin is for a derived quarter,
+    which starts on the previous one's last day."""
+    first = flow.start + timedelta(days=_CHAIN_GAP_DAYS)
+    return any(filed <= as_of and first < end <= flow.end for filed, end in points)
+
+
+def _costs_add_up(revenue: _Flow, cost: _Flow, sga: _Flow, f: Mapping[str, _Flow], params: L18Params) -> bool:
+    """Do cost, SG&A and R&D (and depreciation, where the cost label leaves it out) explain enough of the
+    company's total costs over the same months? Every total it reports must agree; with none, no."""
+    def same_months(tags: Sequence[str]) -> float:
+        return next((f[t].value for t in tags if t in f and _same_months(cost, f[t])), 0.0)
+
+    explained = cost.value + sga.value + same_months(_RESEARCH)
+    if any("ExcludingDepreciation" in t for t in cost.tags):
+        explained += same_months(_DEPRECIATION)
+    totals = [f.get(_TOTAL_COSTS), _combine(revenue, f.get(_OPERATING_INCOME), -1.0)]
+    totals = [t.value for t in totals if t is not None and _same_months(cost, t)]
+    return bool(totals) and all(explained >= params.min_cost_share * t for t in totals)
+
+
+def _gross_profit_more_labels(f: Mapping[str, _Flow], filer: _Filer, sga: Optional[_Flow], as_of: date,
+                              params: L18Params) -> Optional[_Flow]:
+    """Revenue minus cost where at least one side needs a label outside SNEQR's lists, over SG&A's months:
+    the first route that passes every guard. A goods figure stands alone only when no services figure ends in
+    its twelve months, a services cost never does, a company with insurance claims is left out, SG&A must be
+    more than G&A alone, and the costs must add up."""
+    if sga is None or sga.tags == (_GENERAL_ADMIN,) or _any_within(filer.claims, sga, as_of):
+        return None
+
+    def goods_alone(tag: str) -> Optional[_Flow]:
+        flow = f.get(tag)
+        return None if flow is None or _any_within(filer.services, flow, as_of) else flow
+
+    old_revenue = [f.get(t) for t in _REVENUE]
+    old_cost = [f.get(t) for t in _COST_OF_REVENUE]
+    more_revenue = [f.get(t) for t in _MORE_REVENUE]
+    more_revenue += [_combine(f.get(_GOODS_REVENUE), f.get(_SERVICES_REVENUE), 1.0), goods_alone(_GOODS_REVENUE)]
+    more_cost = [f.get(t) for t in _MORE_COST]
+    more_cost += [_combine(f.get(g), f.get(s), 1.0) for g in _GOODS_COST for s in _SERVICES_COST]
+    more_cost += [goods_alone(g) for g in _GOODS_COST]
+    for revenues, costs in ((old_revenue, more_cost), (more_revenue, old_cost + more_cost)):
+        for r in revenues:
+            for c in costs:
+                gp = _combine(r, c, -1.0)
+                if gp is not None and _same_months(gp, sga) and _costs_add_up(r, c, sga, f, params):
+                    return gp
+    return None
+
+
 def _year_before(day: date) -> date:
     return (pd.Timestamp(day) - pd.DateOffset(years=1)).date()
 
@@ -296,12 +379,8 @@ def _year_before(day: date) -> date:
 def _sga(f: Mapping[str, _Flow], filer: _Filer, as_of: date) -> Optional[_Flow]:
     ga = f.get(_GENERAL_ADMIN)
     routes = [f.get(_SGA)] + [_combine(f.get(s), ga, 1.0) for s in _SELLING]
-    if ga is not None:
-        # A 52-week year ends a day after ``_year_before``, so the test runs from the period's own start; the
-        # margin is for a derived quarter, which starts on the previous one's last day.
-        first = ga.start + timedelta(days=_CHAIN_GAP_DAYS)
-        if not any(filed <= as_of and first < end <= ga.end for filed, end in filer.fuller_sga):
-            routes.append(ga)
+    if ga is not None and not _any_within(filer.fuller_sga, ga, as_of):
+        routes.append(ga)
     return _freshest(routes)
 
 
@@ -345,8 +424,10 @@ def _change(filer: _Filer, tags: Sequence[str], end: date, prior: date, as_of: d
 # One period, one filer
 # ---------------------------------------------------------------------------
 
-def _attempt(filer: _Filer, flows: Mapping[str, _Flow], as_of: date, params: L18Params) -> Dict[str, Any]:
-    """The score over one choice of twelve months; the age limit is not applied here."""
+def _attempt(filer: _Filer, flows: Mapping[str, _Flow], as_of: date, params: L18Params,
+             more_labels: bool = False) -> Dict[str, Any]:
+    """The score over one choice of twelve months; the age limit is not applied here. ``more_labels``: gross
+    profit from the labels outside SNEQR's lists only."""
     comp: Dict[str, Any] = {}
     out: Dict[str, Any] = {"score": float("nan"), "status": None, "period_end": None, "basis": None,
                            "components": comp, "flags": dict.fromkeys(FLAGS, False)}
@@ -355,7 +436,8 @@ def _attempt(filer: _Filer, flows: Mapping[str, _Flow], as_of: date, params: L18
         out["status"] = status
         return out
 
-    gp, sga = _gross_profit(flows), _sga(flows, filer, as_of)
+    sga = _sga(flows, filer, as_of)
+    gp = _gross_profit_more_labels(flows, filer, sga, as_of, params) if more_labels else _gross_profit(flows)
     if gp is None or (sga is not None and gp.end < sga.end):
         return done("missing_gross_profit")
     if sga is None or not _same_months(gp, sga):
@@ -418,6 +500,7 @@ def _attempt(filer: _Filer, flows: Mapping[str, _Flow], as_of: date, params: L18
         "zero_prepaid": "prepaid" in zeros,
         "zero_deferred_revenue": "deferred_revenue_current" in zeros or "deferred_revenue_noncurrent" in zeros,
         "zero_accrued": "accrued" in zeros,
+        "more_labels": more_labels,
     }
     return done("ok")
 
@@ -439,7 +522,8 @@ def _tag_flows(filer: _Filer, tag: str, as_of: date) -> Tuple[Optional[_Flow], O
 
 def _attempts(filer: _Filer, as_of: date, params: L18Params) -> Tuple[Dict[str, Any], ...]:
     """The latest twelve months, then (only if that is not ``ok``) the latest
-    fiscal year. Depends on ``as_of`` only through which points were filed."""
+    fiscal year; then the same two with the new gross-profit labels, kept only
+    where ``ok``, for :func:`_choose` to fall back on. Depends on ``as_of`` only through which points were filed."""
     latest: Dict[str, _Flow] = {}
     annual: Dict[str, _Flow] = {}
     for tag in filer.flow_tags:
@@ -449,7 +533,14 @@ def _attempts(filer: _Filer, as_of: date, params: L18Params) -> Tuple[Dict[str, 
         if pick is not None:
             latest[tag] = pick
     first = _attempt(filer, latest, as_of, params)
-    return (first,) if first["status"] == "ok" else (first, _attempt(filer, annual, as_of, params))
+    out = [first] if first["status"] == "ok" else [first, _attempt(filer, annual, as_of, params)]
+    if any(t in _MORE_LABELS for t in filer.flow_tags):
+        for flows in (latest, annual):
+            more = _attempt(filer, flows, as_of, params, more_labels=True)
+            if more["status"] == "ok":
+                out.append(more)
+                break
+    return tuple(out)
 
 
 def _result(status: str, **extra: Any) -> Dict[str, Any]:
@@ -461,12 +552,16 @@ def _result(status: str, **extra: Any) -> Dict[str, Any]:
 
 def _choose(attempts: Sequence[Mapping[str, Any]], day: date, params: L18Params) -> Dict[str, Any]:
     """Apply the age limit and pick: the first ``ok`` attempt, else the one
-    that got furthest in :data:`STATUSES` (a tie: the latest twelve months)."""
+    that got furthest in :data:`STATUSES` (a tie: the latest twelve months).
+    A new-label attempt comes last and is ``ok`` or absent, so it never
+    replaces a registered score; too old, it never replaces their reason."""
     best: Optional[Tuple[str, Mapping[str, Any]]] = None
     for a in attempts:
         status = a["status"]
         if (_ORDER[status] > _ORDER["stale_period"]
                 and (day - date.fromisoformat(a["period_end"])).days > params.max_period_age_days):
+            if a["flags"]["more_labels"]:
+                continue
             status = "stale_period"
         if best is None or _ORDER[status] > _ORDER[best[0]]:
             best = (status, a)
