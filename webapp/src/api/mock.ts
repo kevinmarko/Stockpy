@@ -11048,6 +11048,15 @@ const ED_S1_REGISTERED = {
   },
 };
 
+/** As served today: the operator retired S1. The gate-met fixture keeps the plain study. */
+const ED_S1_RETIRED = {
+  s1: {
+    ...ED_S1_REGISTERED.s1,
+    retired_on: "2026-11-27",
+    retired_reason: "the run-up cap has been off since 2026-11-25, so nothing is withheld by it any more; study S3's arm C tests putting it back",
+  },
+};
+
 const ED_LABEL = "DESCRIPTIVE ONLY: not a causal estimate; forward returns ignore stops and exits.";
 const ED_HEADER = `EXPLORATORY: every reason and rule verdict, no multiplicity correction. ${ED_LABEL}`;
 
@@ -11152,7 +11161,7 @@ const ED_WITHHELD: EntryDecisionsResponse = {
     },
   },
   fill_freshness: { last_filled_at: null, pending_rows: 159, no_bars_rows: 0, filled_rows: 0 },
-  registered_studies: ED_S1_REGISTERED,
+  registered_studies: ED_S1_RETIRED,
 };
 
 /** Kelly sample pace fixtures (sizing/kelly_pace.py shapes): projected, reached, unavailable. */
@@ -11192,6 +11201,7 @@ export const MOCK_ENTRY_DECISIONS = {
   /** Gate met: the pooled S1 result (with SE) is shown. */
   gate_met: {
     ...ED_WITHHELD,
+    registered_studies: ED_S1_REGISTERED,
     reason_counts: { taken: 410, runup_20d_above_max: 133, earnings_blackout: 40 },
     groups: [
       {
@@ -12692,6 +12702,17 @@ export const MOCK_LAB_SCOREBOARD: LabScoreboardSnapshot = {
       reason: "The lab ledger has not started.",
       switches: SB_SWITCHES.lab,
       ledger: { started: false, start_date: "2026-12-01", arm_cash: 5000 },
+      price_checks: {
+        open: 12,
+        checked: 1843,
+        pending: 27,
+        latest_checked_at: "2026-12-26T07:41:00+00:00",
+        cases: [
+          { symbol: "MOCKA", date: "2026-11-03", adj_return: -0.214, raw_return: -0.006 },
+          { symbol: "MOCKB", date: "2024-04-02", adj_return: 0.118, raw_return: -0.004 },
+        ],
+        reason: null,
+      },
       rows: SB_LAB_ROWS,
     },
     {

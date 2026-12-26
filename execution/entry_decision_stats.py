@@ -39,6 +39,10 @@ REGISTERED_STUDIES: Dict[str, Dict[str, Any]] = {
         "min_rows": 100,
         "max_no_bars_share": 0.10,
         "doc": "docs/experiments/s1_runup_cap.md",
+        # Its study file's note of that day: no read will ever be made.
+        "retired_on": "2026-11-27",
+        "retired_reason": ("the run-up cap has been off since 2026-11-25, so nothing is withheld by it any more; "
+                           "study S3's arm C tests putting it back"),
     },
 }
 # Skip reasons that take priority over other skips when collapsing a day.

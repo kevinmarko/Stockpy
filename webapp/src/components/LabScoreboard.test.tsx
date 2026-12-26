@@ -18,7 +18,7 @@ import {
   MOCK_LAB_SCOREBOARD_DEGRADED,
   MOCK_LAB_SCOREBOARD_EMPTY,
 } from "../api/mock";
-import type { LabScoreboardSnapshot } from "../api/types";
+import type { LabPriceChecks, LabScoreboardSnapshot } from "../api/types";
 
 function stub(snapshot: LabScoreboardSnapshot) {
   return vi.spyOn(api, "getLabScoreboard").mockResolvedValue(snapshot);
@@ -426,5 +426,31 @@ describe("summary breakdown covers every counted status", () => {
 
   it("renders a status key it does not know rather than dropping it", () => {
     expect(summaryParts({ collecting: 1, brand_new_state: 2 })).toEqual(["1 collecting", "2 brand new state"]);
+  });
+});
+
+describe("price checks", () => {
+  const withChecks = (p: Partial<LabPriceChecks>): LabScoreboardSnapshot => ({
+    ...MOCK_LAB_SCOREBOARD,
+    sections: MOCK_LAB_SCOREBOARD.sections.map((s) => (s.kind === "lab" ? { ...s, price_checks: { ...s.price_checks!, ...p } } : s)),
+  });
+
+  it("gives the full count, how many stocks were checked, and the days behind it", async () => {
+    stub(MOCK_LAB_SCOREBOARD);
+    renderBoard();
+    const box = await screen.findByTestId("sb-price-checks");
+    expect(box).toHaveTextContent("12 days where a stock's adjusted and real prices disagree, 1,843 stocks checked so far, 27 waiting");
+    expect(box).toHaveTextContent("MOCKB on 2024-04-02: adjusted +11.8%, real -0.4%");
+    expect(box).toHaveTextContent("and 10 more.");
+  });
+
+  it("never reads an unchecked or unreadable store as clean", async () => {
+    stub(withChecks({ open: 0, checked: 0, pending: 0, cases: [] }));
+    const { unmount } = renderBoard();
+    expect(await screen.findByTestId("sb-price-checks")).toHaveTextContent("Price checks: no stock has been checked yet.");
+    unmount();
+    stub(withChecks({ open: null, checked: null, pending: null, cases: [], reason: "database is locked" }));
+    renderBoard();
+    expect(await screen.findByTestId("sb-price-checks")).toHaveTextContent("unavailable (database is locked)");
   });
 });

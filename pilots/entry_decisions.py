@@ -65,7 +65,8 @@ def clear_cache() -> None:
 def _registered_studies() -> Dict[str, Any]:
     from execution.entry_decision_stats import REGISTERED_STUDIES
 
-    keys = ("reason", "rule_column", "horizon", "min_dates", "min_rows", "max_no_bars_share", "doc")
+    keys = ("reason", "rule_column", "horizon", "min_dates", "min_rows", "max_no_bars_share", "doc",
+            "retired_on", "retired_reason")
     return {name: {k: cfg.get(k) for k in keys} for name, cfg in REGISTERED_STUDIES.items()}
 
 

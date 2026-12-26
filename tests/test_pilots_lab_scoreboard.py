@@ -12,6 +12,7 @@ from __future__ import annotations
 import copy
 import json
 from datetime import datetime, timezone
+from pathlib import Path
 
 import pytest
 
@@ -28,11 +29,11 @@ MODULE_TARGETS = {"sleeves": {"module/value": None, "module/quality": "no scored
                   "session_date": "2026-11-26", "note": None}
 
 
-def _hub(**over):
+def _hub(now=NOW, **over):
     base = dict(lab_registry={"sleeves": lr.planned_sleeve_dicts()}, module_sleeve_targets=MODULE_TARGETS)
     base.update(over)
     payloads = _payloads(**base)
-    return ex.build_experiments(payloads, {k: None for k in payloads}, NOW)
+    return ex.build_experiments(payloads, {k: None for k in payloads}, now)
 
 
 def _board(hub=None, *, rs=None, targets=MODULE_TARGETS, ex_err=None, rs_err=None, targets_err=None, **hub_over):
@@ -688,3 +689,64 @@ def test_main_readable_on_reason_interpolates_the_live_target(target, expected):
     r = _row(_board(_hub(readiness=rd)), "main_pipeline", "main_pipeline")
     assert expected in r["readable_on"]["reason"]
     assert "50-trade" not in r["readable_on"]["reason"]
+
+
+# ---------------------------------------------------------------------------
+# A lab arm that has never traded, and the price checks (2026-12-26)
+# ---------------------------------------------------------------------------
+def test_a_running_lab_study_with_no_trade_yet_is_not_started():
+    lab = _lab(stats={"lab/l1_momentum/raw": {"n": 4}}, opened={}, started=True)
+    b = sb.build_scoreboard({"experiments": _hub(_utc(2026, 12, 26), lab=lab), "rule_studies": _rule_studies(),
+                             "module_targets": MODULE_TARGETS}, {}, _utc(2026, 12, 26), switch_reader=lambda n: True)
+    l8, l3, l5 = (_row(b, "lab", s) for s in ("L8", "L3", "L5"))
+    assert l8["status"] == "not_started" and "first fill after its backtest read freezes" in l8["status_reason"]
+    # L3's control arm reads "control"; the study is judged on the arm under test.
+    assert l3["status"] == "not_started" and l3["status_reason"].startswith("L3: no paper trade yet; paper from 2026-12-01")
+    assert [a["status"] for a in l3["arms"]] == ["control", "not_started"]
+    assert l5["status"] == "not_started"
+    # L1's control has traded and its treatment has not: that is not collecting a comparison yet.
+    assert _row(b, "lab", "L1")["status"] == "not_started"
+    traded = _lab(stats={}, opened={"lab/l3_quality/quality": 90}, started=True)
+    b2 = sb.build_scoreboard({"experiments": _hub(_utc(2027, 1, 5), lab=traded), "rule_studies": _rule_studies(),
+                              "module_targets": MODULE_TARGETS}, {}, _utc(2027, 1, 5), switch_reader=lambda n: True)
+    assert _row(b2, "lab", "L3")["status"] == "collecting"
+
+
+def test_an_unreadable_running_lab_ledger_is_unavailable_never_not_started():
+    lab = {**_lab(started=True), "store_open": False}
+    b = sb.build_scoreboard({"experiments": _hub(_utc(2026, 12, 26), lab=lab), "rule_studies": _rule_studies(),
+                             "module_targets": MODULE_TARGETS}, {}, _utc(2026, 12, 26), switch_reader=lambda n: True)
+    assert _row(b, "lab", "L8")["status"] == _row(b, "lab", "L3")["status"] == "unavailable"
+
+
+def _price_board(payload, err=None):
+    b = sb.build_scoreboard({"experiments": _hub(), "price_checks": payload}, {"price_checks": err}, NOW,
+                            switch_reader=lambda n: True)
+    return b, _sec(b, "lab")["price_checks"]
+
+
+def test_price_checks_count_every_case_and_name_only_the_newest():
+    case = {"symbol": "ABC", "date": "2021-03-29", "adj_return": 0.1176, "raw_return": -0.0044, "liquid": 1}
+    b, p = _price_board({"cases": [case] * 12, "coverage": {"checked": 40, "pending": 3,
+                                                          "latest_checked_utc": "2026-12-26T19:09:26+00:00"}})
+    assert (p["open"], p["checked"], p["pending"], p["reason"]) == (12, 40, 3, None)
+    assert len(p["cases"]) == sb.MAX_PRICE_CASES
+    assert p["cases"][0] == {"symbol": "ABC", "date": "2021-03-29", "adj_return": 0.1176, "raw_return": -0.0044}
+    assert b["sources"]["price_checks"] == {"ok": True, "reason": None}
+
+
+def test_unreadable_price_checks_are_null_with_the_reason_never_zero():
+    b, p = _price_board(None, "OperationalError: unable to open database file")
+    assert p["open"] is None and p["checked"] is None and "unable to open" in p["reason"]
+    assert b["sources"]["price_checks"]["ok"] is False
+
+
+def test_price_checks_read_the_real_bar_store_without_creating_it(tmp_path):
+    from data.eod_bar_store import EodBarStore
+
+    db = EodBarStore().db_path
+    existed = Path(db).exists()
+    out = sb.compute_lab_scoreboard(now=NOW)
+    p = _sec(out, "lab")["price_checks"]
+    assert Path(db).exists() is existed
+    assert (p["open"] is None) is (p["reason"] is not None)

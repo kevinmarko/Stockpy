@@ -91,7 +91,9 @@ def test_fill_freshness_and_registered_studies(monkeypatch):
     reg = _get()["registered_studies"]["s1"]
     assert reg == {"reason": "runup_20d_above_max", "rule_column": "rule_runup", "horizon": 10,
                    "min_dates": 40, "min_rows": 100, "max_no_bars_share": 0.10,
-                   "doc": "docs/experiments/s1_runup_cap.md"}
+                   "doc": "docs/experiments/s1_runup_cap.md", "retired_on": "2026-11-27",
+                   "retired_reason": reg["retired_reason"]}
+    assert "run-up cap has been off" in reg["retired_reason"]
 
 
 def test_never_filled_has_null_last_filled_at(monkeypatch):

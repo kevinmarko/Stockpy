@@ -23,7 +23,8 @@ describe("EntryDecisionPanel", () => {
     expect(within(reasons).getByText("taken")).toBeInTheDocument();
 
     const gate = screen.getByTestId("entry-decision-gate");
-    expect(within(gate).getByTestId("entry-decision-gate-state")).toHaveTextContent("Gate not met: result withheld");
+    expect(within(gate).getByTestId("entry-decision-gate-state")).toHaveTextContent("Retired: no result will be read");
+    expect(within(gate).getByTestId("entry-decision-gate-retired")).toHaveTextContent("Retired on 2026-11-27: the run-up cap has been off since 2026-11-25");
     // floor vs observed, from the payload
     expect(within(gate).getByText("Thinned dates (floor 40)")).toBeInTheDocument();
     expect(within(gate).getByText("Thinned rows (floor 100)")).toBeInTheDocument();
@@ -37,6 +38,14 @@ describe("EntryDecisionPanel", () => {
     expect(failures).toHaveTextContent("skipped: thinned n below the planned floor");
     expect(failures).toHaveTextContent("no_bars share unmeasured");
     expect(within(gate).queryByTestId("entry-decision-gate-pooled")).not.toBeInTheDocument();
+    expect(within(gate).queryByText("No difference or SE is shown until the gate is met.")).not.toBeInTheDocument();
+  });
+
+  it("an active study below its floor says the result is withheld", async () => {
+    renderPanel({ ...MOCK_ENTRY_DECISIONS.withheld, registered_studies: MOCK_ENTRY_DECISIONS.gate_met.registered_studies });
+    const gate = await screen.findByTestId("entry-decision-gate");
+    expect(within(gate).getByTestId("entry-decision-gate-state")).toHaveTextContent("Gate not met: result withheld");
+    expect(within(gate).queryByTestId("entry-decision-gate-retired")).not.toBeInTheDocument();
     expect(within(gate).getByText("No difference or SE is shown until the gate is met.")).toBeInTheDocument();
   });
 

@@ -3,6 +3,7 @@ import { Link } from "react-router";
 import { api } from "../api/client";
 import type {
   LabBacktest,
+  LabPriceChecks,
   LabScoreboardArm,
   LabScoreboardRow,
   LabScoreboardSection,
@@ -277,6 +278,40 @@ function RowCard({ r }: { r: LabScoreboardRow }) {
  *  _PAPER_BROKER_GROUPS). No settings page edits the others, so they get no link. */
 const EDITABLE_SECTIONS = new Set<string>(["lab", "standalone_study"]);
 
+/** The lab's price warnings: "none found" is only said together with how many stocks were checked. */
+function PriceChecks({ p }: { p: LabPriceChecks }) {
+  const more = (p.open ?? 0) - p.cases.length;
+  return (
+    <div style={{ ...muted, margin: "0 0 var(--s-2)" }} data-testid="sb-price-checks">
+      Price checks:{" "}
+      {p.open == null
+        ? `unavailable (${p.reason ?? "no reason given"})`
+        : !p.checked
+          ? "no stock has been checked yet"
+          : `${p.open} ${p.open === 1 ? "day" : "days"} where a stock's adjusted and real prices disagree, ${p.checked.toLocaleString("en-US")} ${p.checked === 1 ? "stock" : "stocks"} checked so far${p.pending ? `, ${p.pending.toLocaleString("en-US")} waiting` : ""}`}
+      .
+      {p.cases.length > 0 && (
+        <details>
+          <summary style={{ cursor: "pointer" }}>Show the days</summary>
+          <p style={{ margin: "var(--s-1) 0" }}>
+            The vendor&apos;s adjusted price moved by a different amount than the stock really did that day, so a backtest that held it can be
+            off. Nothing is corrected automatically.
+          </p>
+          <ul style={{ margin: 0, paddingLeft: "var(--s-4)" }}>
+            {p.cases.map((c) => (
+              <li key={`${c.symbol}-${c.date}`}>
+                {c.symbol} on <span className="num">{c.date ?? "—"}</span>: adjusted <span className="num">{fmtPct(c.adj_return, 1, { fromFraction: true, signed: true })}</span>, real{" "}
+                <span className="num">{fmtPct(c.raw_return, 1, { fromFraction: true, signed: true })}</span>
+              </li>
+            ))}
+          </ul>
+          {more > 0 && <p style={{ margin: "var(--s-1) 0 0" }}>and {more} more.</p>}
+        </details>
+      )}
+    </div>
+  );
+}
+
 function Section({ s }: { s: LabScoreboardSection }) {
   // Forward tests are grouped by their strategy: a block per group when there is more than one.
   const groups = useMemo(() => {
@@ -327,6 +362,7 @@ function Section({ s }: { s: LabScoreboardSection }) {
           account.
         </p>
       )}
+      {s.price_checks && <PriceChecks p={s.price_checks} />}
       {s.reason && (
         <Notice variant={s.available ? "info" : "warn"} style={{ marginBottom: "var(--s-2)" }} data-testid={`sb-reason-${s.kind}`}>
           <span>

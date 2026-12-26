@@ -253,7 +253,8 @@ A `NetworkFirst` runtime caching rule is configured for API `GET` requests (excl
   and module-sleeve P&L stays withheld until M1's read is frozen; the component never derives an outcome. A section whose source is down
   shows its reason and no rows. **Backtest result (2026-12-23):** a lab row's `backtest` block (`pilots/lab_backtest_results.py`) is
   its finished, write-once read: an outcome badge, the yearly gap in words, and the checks under `<details>`; a check that is not
-  measured or not final reads "Not known yet". Help: `TAB_HELP.experiments` plus the glossary terms "readable on" and "no peeking". Mock fixtures:
+  measured or not final reads "Not known yet". The lab section also has a **Price checks** line (2026-12-26): how many days a stock's
+  adjusted and real prices disagree, how many stocks were checked, and the days under `<details>`. Help: `TAB_HELP.experiments` plus the glossary terms "readable on" and "no peeking". Mock fixtures:
   `MOCK_LAB_SCOREBOARD` (healthy, every status and no-peek branch), `MOCK_LAB_SCOREBOARD_DEGRADED` (Experiments sources down) and
   `MOCK_LAB_SCOREBOARD_EMPTY` (the route's fallback); in mock mode `localStorage["stockpy.mock.lab_scoreboard"]` = `"degraded"` or
   `"empty"` serves the others. Tests: `components/LabScoreboard.test.tsx`, `tests/test_pilots_lab_scoreboard.py`,

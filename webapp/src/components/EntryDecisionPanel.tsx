@@ -193,9 +193,14 @@ function GateCard({ gate, data }: { gate: EntryDecisionStudyGate; data: EntryDec
           {gate.study.toUpperCase()} gate{reg ? `: ${reg.reason}` : ""}
         </h3>
         <span className="chip" data-testid="entry-decision-gate-state">
-          {gate.gate_met ? "Gate met" : "Gate not met: result withheld"}
+          {reg?.retired_on ? "Retired: no result will be read" : gate.gate_met ? "Gate met" : "Gate not met: result withheld"}
         </span>
       </div>
+      {reg?.retired_on && (
+        <p style={{ fontSize: "var(--t-caption)", color: theme.textSecondary, margin: "0 0 var(--s-2)" }} data-testid="entry-decision-gate-retired">
+          Retired on {reg.retired_on}{reg.retired_reason ? `: ${reg.retired_reason}` : ""}.
+        </p>
+      )}
       <p style={{ fontSize: "var(--t-caption)", color: theme.textMuted, margin: "0 0 var(--s-2)" }}>
         Pre-registered, read-only{reg ? ` (${reg.doc})` : ""}. Floor: at least {f.min_dates_each} dates and {f.min_rows_each} rows in each
         group ({f.applies_to}), horizon {gate.horizon} sessions, no_bars share at most {pct(f.max_no_bars_share, false)}.
@@ -229,13 +234,13 @@ function GateCard({ gate, data }: { gate: EntryDecisionStudyGate; data: EntryDec
           ))}
         </ul>
       )}
-      {gate.gate_met && gate.pooled && (
+      {gate.gate_met && gate.pooled && !reg?.retired_on && (
         <div style={{ marginTop: "var(--s-2)", fontSize: "var(--t-caption)", color: theme.textPrimary }} data-testid="entry-decision-gate-pooled">
           Pooled, skipped minus taken at {gate.horizon} sessions: <span style={MONO}>{diffText(gate.pooled)}</span> (thinned n{" "}
           {gate.pooled.n_thinned_treated} skipped / {gate.pooled.n_thinned_control} taken). {data.label}
         </div>
       )}
-      {!gate.gate_met && (
+      {!gate.gate_met && !reg?.retired_on && (
         <div style={{ marginTop: "var(--s-2)", fontSize: "var(--t-caption)", color: theme.textMuted }}>
           No difference or SE is shown until the gate is met.
         </div>

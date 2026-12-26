@@ -781,7 +781,7 @@ def _study_card(study: Any, legs: Any, legs_error: Optional[str], real: Any,
             card["read_state_detail"] = f"frozen read unreadable ({path}: {type(exc).__name__}: {exc}); no results shown"
             return card
         card["read_state"] = READ_FROZEN
-        card["read_state_detail"] = f"frozen read of {frozen.get('today_et')} ET ({path})"
+        card["read_state_detail"] = f"frozen read of {frozen.get('today_et')} ET ({Path(path).name})"
         card["frozen_read"] = frozen
         return card
 
