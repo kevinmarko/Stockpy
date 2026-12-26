@@ -759,6 +759,7 @@ def test_unreadable_price_checks_are_null_with_the_reason_never_zero():
 
 def test_price_checks_come_from_the_real_bar_store(tmp_path, monkeypatch):
     import sqlite3
+    from contextlib import closing
     from data import eod_bar_store as ebs
     from data import eod_jump_check as ejc
 
@@ -766,7 +767,7 @@ def test_price_checks_come_from_the_real_bar_store(tmp_path, monkeypatch):
     monkeypatch.setattr(ebs, "EodBarStore", lambda: real(db_path=db))
     p = _sec(sb.compute_lab_scoreboard(now=NOW), "lab")["price_checks"]
     assert (p["open"], p["checked"], p["reason"]) == (0, 0, None) and not db.exists()  # reading creates nothing
-    with sqlite3.connect(db) as conn:
+    with closing(sqlite3.connect(db)) as conn, conn:
         for ddl in ejc.DDL:
             conn.execute(ddl)
         conn.executemany("INSERT INTO eod_jump_log (symbol, date, adj_return, raw_return, liquid, first_seen_utc) "
