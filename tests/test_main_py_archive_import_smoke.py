@@ -18,6 +18,8 @@ import sys
 import textwrap
 from pathlib import Path
 
+import pytest
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 # Literal list (not derived from legacy/) so a forgotten update fails loudly.
@@ -68,6 +70,7 @@ def test_archive_module_list_is_unique():
     assert len(set(_ARCHIVED_DOTTED_MODULES)) == len(_ARCHIVED_DOTTED_MODULES) == 5
 
 
+@pytest.mark.repo_guard
 def test_entry_points_import_cleanly_with_archived_modules_blocked():
     script = textwrap.dedent(
         f"""
@@ -100,6 +103,7 @@ def test_entry_points_import_cleanly_with_archived_modules_blocked():
     assert "IMPORT_SMOKE_OK" in result.stdout
 
 
+@pytest.mark.repo_guard
 def test_no_archived_module_is_importable_from_its_old_path():
     script = textwrap.dedent(
         f"""

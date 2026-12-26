@@ -208,6 +208,46 @@ WEBAPP_NODE_MODULES = "webapp/node_modules"
 # is there coverage data for the whole run.
 PYTEST_FINISHED = (0, 1)
 
+#: Every test file with a ``repo_guard`` test: rules over the whole tree, which no changed module
+#: maps to. Named here because collecting all of tests/ to select them costs minutes.
+#: tests/test_local_ci.py keeps this list equal to the marked files.
+REPO_GUARD_TESTS = (
+    "tests/test_agent_docs_sync.py",
+    "tests/test_claude_artifact_naming.py",
+    "tests/test_cnn_lstm_archive_import_smoke.py",
+    "tests/test_env_loading.py",
+    "tests/test_execute_broker_orders_flat_probe.py",
+    "tests/test_execute_broker_orders_s5_exit_rules.py",
+    "tests/test_fmp_eod_single_store_guard.py",
+    "tests/test_fmp_paper_broker_fmp_outage_yahoo_fallback.py",
+    "tests/test_fmp_pr6_analyst_grade_counts.py",
+    "tests/test_lab_wave2_exploratory.py",
+    "tests/test_local_ci.py",
+    "tests/test_main_py_archive_import_smoke.py",
+    "tests/test_measure_settings_census.py",
+    "tests/test_meta_panel_floor.py",
+    "tests/test_monkeypatch_undo_guard.py",
+    "tests/test_no_bare_settings_model_construct_in_tests.py",
+    "tests/test_no_direct_yfinance_in_feature_code.py",
+    "tests/test_no_hardcoded_db_path_defaults.py",
+    "tests/test_no_iterrows_in_core_engines.py",
+    "tests/test_no_missing_call_timeouts.py",
+    "tests/test_offline_network_guard_pinned.py",
+    "tests/test_pipeline_smoke.py",
+    "tests/test_process_global_cache_isolation.py",
+    "tests/test_rag_index.py",
+    "tests/test_regenerate_settings_artifacts.py",
+    "tests/test_repo_walk.py",
+    "tests/test_risk_gate_missing_price_invariant.py",
+    "tests/test_scripts_bootstrap.py",
+    "tests/test_sqlite_connection_closed_guard.py",
+    "tests/test_store_isolation_contract.py",
+    "tests/test_strategy_forward_test.py",
+    "tests/test_symbol_view_store.py",
+    "tests/test_synthetic_data_gate_keyless.py",
+    "tests/test_tensorflow_stub_scoping.py",
+)
+
 ML_LOOKAHEAD_TESTS = (
     "tests/test_lgbm_no_leakage.py",
     "tests/test_forecasting_lookahead.py",
@@ -302,6 +342,12 @@ def build_steps(*, python: str, coverage: bool, site_packages: str) -> list[Step
              # these files (tests/test_local_ci.py pins that none of them needs the network).
              1800, "ml_leakage_audit.yml", ("quick",), only_if_paths=ML_WATCHED_PATHS,
              env=XDIST_ENV, heavy=True),
+        Step("repo-guards", "tree-wide guard tests (pytest -m repo_guard)",
+             (python, "-m", "pytest", *REPO_GUARD_TESTS, "-m", "repo_guard", "-q", "--tb=short",
+              "-n", "2", "--dist", "loadgroup", "--timeout=180", "--timeout-method=thread"),
+             # quick only: "pr" runs these through offline. No changed module maps to them,
+             # so without this step a runtime PR could merge with one of them red.
+             900, "tests marked repo_guard (pytest.ini)", ("quick",), env=XDIST_ENV),
         Step("pip-audit", "dependency vulnerability audit of this environment",
              (python, "scripts/pip_audit_gate.py", "--pip-audit", PIP_AUDIT_PIN,
               "--path", site_packages),

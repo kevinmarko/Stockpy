@@ -579,6 +579,7 @@ class TestNoOrderFunctions:
                     found.append(name)
         return found
 
+    @pytest.mark.repo_guard
     def test_no_order_functions_outside_execution(self, _repo_py_files) -> None:
         """
         Every .py file in the repository tree that is NOT under execution/ must

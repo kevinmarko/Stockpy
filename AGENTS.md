@@ -73,7 +73,8 @@ Applies to whichever agent does the work — Claude Code or Antigravity — with
     `tests/test_<module>.py` files (plus `tests/test_agent_docs_sync.py` for a CLAUDE.md/AGENTS.md
     edit) must pass.
   - *Runtime code (anything else):* those targeted tests plus `make local-ci ARGS="--profile quick"`
-    (lint, webapp typecheck/test/build, bandit, ML-leakage steps).
+    (lint, webapp typecheck/test/build, bandit, ML-leakage steps, and the tree-wide guard tests:
+    mark a new one `@pytest.mark.repo_guard` and add its file to `REPO_GUARD_TESTS`).
   - *The full suite* (`--profile nightly`: offline + slow + network, coverage, pip-audit) runs once
     a night on main via `scripts/com.investyo.nightly-local-ci.plist` (`docs/RUNBOOK.md` §5.1b).
     A red nightly run is fixed first, before more runtime PRs merge. A `pip-audit` finding with no released

@@ -146,6 +146,7 @@ def _find_banned_calls(path: Path) -> list[tuple[int, str]]:
     return hits
 
 
+@pytest.mark.repo_guard
 @pytest.mark.parametrize(
     "module_path", GUARDED_MODULES, ids=lambda p: str(p.relative_to(REPO_ROOT))
 )

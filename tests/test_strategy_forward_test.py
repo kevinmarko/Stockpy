@@ -1071,6 +1071,7 @@ _RISK_SKIP_ALLOWED_FILES = frozenset({
 })
 
 
+@pytest.mark.repo_guard
 def test_only_forward_test_sleeves_pass_risk_skip():
     """No OrderManager outside the allowlisted paper paths passes risk_skip."""
     import ast

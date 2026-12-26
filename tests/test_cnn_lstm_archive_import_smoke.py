@@ -29,6 +29,8 @@ from pathlib import Path
 
 from tests._repo_walk import iter_repo_files
 
+import pytest
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 _ARCHIVED_DOTTED_MODULES = [
@@ -229,6 +231,7 @@ def _imported_top_names(tree: ast.AST):
             yield node.lineno, node.args[0].value
 
 
+@pytest.mark.repo_guard
 def test_no_active_source_imports_tensorflow_or_an_archived_module():
     """AST scan of every active ``.py`` file (legacy/, tests/ fixtures that only
     name the modules in strings, agent worktrees and vendored trees excluded by

@@ -32,6 +32,8 @@ from pathlib import Path
 from typing import Dict, List, Set, Tuple
 from tests._repo_walk import iter_repo_files
 
+import pytest
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 # Directory names never scanned: tests and test infra, archived code, one-off
@@ -142,6 +144,7 @@ def _is_allowed(rel: str, qualname: str) -> bool:
     return (rel, "*") in ALLOWED or (rel, qualname) in ALLOWED
 
 
+@pytest.mark.repo_guard
 def test_no_direct_yfinance_calls_outside_the_provider_layer():
     violations = [
         f"{rel}:{lineno} in {qualname}: {text}"
@@ -157,6 +160,7 @@ def test_no_direct_yfinance_calls_outside_the_provider_layer():
     )
 
 
+@pytest.mark.repo_guard
 def test_every_allowlist_entry_is_still_used():
     """A stale allowlist entry would silently permit a future regression."""
     hits = {(rel, qualname) for rel, qualname, _lineno, _text in _scan()}
@@ -192,6 +196,7 @@ def test_guard_detects_aliased_and_from_imports():
     assert texts == [("<module>", "from yfinance import download"), ("A.f", "yq.Ticker")]
 
 
+@pytest.mark.repo_guard
 def test_previously_bypassing_modules_are_scanned_and_clean():
     """The five former bypass sites are in scope of the scan (not excluded by
     a directory rule) and no longer reference yfinance Ticker/download."""

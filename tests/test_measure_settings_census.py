@@ -128,6 +128,7 @@ class TestCommittedArtifactIsFresh:
             f"docs/settings_field_census.md is stale. {_REGEN_HINT}"
         )
 
+@pytest.mark.repo_guard
 class TestFormDOsEnvironIsFullyAllowlisted:
     """Gate for ``scripts/measure_settings_census.py``'s ``form_d_os_environ``
     measurement -- the census's count of ``Settings``-field-shaped names read

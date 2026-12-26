@@ -134,6 +134,7 @@ def test_cross_sectional_set_pins_the_registry_decision():
     assert CROSS_SECTIONAL_SIGNAL_IDS <= structural
 
 
+@pytest.mark.repo_guard
 def test_helper_is_pure_and_ml_does_not_import_scripts():
     tree = ast.parse((REPO / "ml" / "meta_panel_floor.py").read_text(encoding="utf-8"))
     mods = set()

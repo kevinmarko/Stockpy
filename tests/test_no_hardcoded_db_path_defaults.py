@@ -419,12 +419,14 @@ def _is_allowlisted(rel_path: str, finding: Finding) -> bool:
 
 
 class TestNoHardcodedDbPathDefaults:
+    @pytest.mark.repo_guard
     def test_at_least_one_production_file_was_found(self) -> None:
         """Sanity guard against _production_py_files() silently collecting
         zero files (e.g. a REPO_ROOT miscalculation, an overbroad skip),
         which would make the scan below vacuously pass."""
         assert len(_PRODUCTION_FILES) > 0
 
+    @pytest.mark.repo_guard
     def test_scan_finds_only_allowlisted_instances(self) -> None:
         """The real guard: walk every production .py file, run both
         detector patterns, and fail loudly (file/line/pattern for each hit)

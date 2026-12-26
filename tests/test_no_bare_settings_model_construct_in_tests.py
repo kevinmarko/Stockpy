@@ -25,6 +25,8 @@ from __future__ import annotations
 import ast
 from pathlib import Path
 
+import pytest
+
 TESTS_DIR = Path(__file__).resolve().parent
 
 
@@ -61,6 +63,7 @@ def test_guard_flags_the_pattern_that_leaked():
     assert _bare_model_construct_calls(leaked) == [2, 4]
 
 
+@pytest.mark.repo_guard
 def test_no_test_builds_a_bare_settings_model_construct():
     offenders = []
     for path in sorted(TESTS_DIR.rglob("*.py")):

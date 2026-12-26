@@ -45,6 +45,8 @@ import ast
 from pathlib import Path
 from tests._repo_walk import iter_repo_files
 
+import pytest
+
 REPO_ROOT = Path(__file__).parent.parent
 
 SUBPROCESS_METHODS = ("run", "call", "check_call", "check_output")
@@ -107,6 +109,7 @@ def check_for_missing_timeouts(directory: Path):
     return errors
 
 
+@pytest.mark.repo_guard
 def test_no_missing_call_timeouts():
     errors = check_for_missing_timeouts(REPO_ROOT)
     filtered_errors = [e for e in errors if e not in ALLOWLIST]

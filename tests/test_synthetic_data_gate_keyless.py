@@ -521,6 +521,7 @@ def _provider_classes() -> set:
 
 
 class TestProviderClassification:
+    @pytest.mark.repo_guard
     def test_t11_every_data_provider_is_classified(self):
         unclassified = _provider_classes() - set(_CLASSIFIED)
         assert not unclassified, (
@@ -544,6 +545,7 @@ class TestProviderClassification:
 # ---------------------------------------------------------------------------
 
 class TestNoAutouseOptOut:
+    @pytest.mark.repo_guard
     def test_t12_no_autouse_fixture_disables_the_gate(self):
         offenders = []
         for path in [_REPO_ROOT / "conftest.py", *(_REPO_ROOT / "tests").rglob("conftest.py")]:

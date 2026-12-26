@@ -15,6 +15,8 @@ from pathlib import Path
 
 from tests._repo_walk import REPO_ROOT, iter_repo_files
 
+import pytest
+
 TESTS_DIR = Path(__file__).resolve().parent
 
 
@@ -161,6 +163,7 @@ def test_guard_detects_each_direct_walk_form():
     assert _direct_repo_walks(src) == [4, 5, 7, 8, 11, 14, 15]
 
 
+@pytest.mark.repo_guard
 def test_no_test_walks_the_whole_repo_directly():
     offenders = []
     for path in sorted(TESTS_DIR.rglob("*.py")):

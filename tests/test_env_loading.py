@@ -208,6 +208,7 @@ def _tracked_python_files(repo_root: Path) -> list[Path]:
     return [repo_root / rel for rel in result.stdout.split("\0") if rel]
 
 
+@pytest.mark.repo_guard
 def test_no_bare_load_dotenv_calls_in_production_code() -> None:
     offenders: list[str] = []
     for path in _tracked_python_files(REPO_ROOT):

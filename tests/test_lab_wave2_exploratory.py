@@ -46,6 +46,7 @@ def assert_block_is_inert(study: str, rep: dict, tmp_path: Path) -> None:
     assert outs[0] == outs[1] == outs[2]
 
 
+@pytest.mark.repo_guard
 def test_only_lab_backtest_names_the_block():
     # No guard, gate, scheduler, eligibility or API module reads the block by name.
     root = Path(__file__).resolve().parent.parent

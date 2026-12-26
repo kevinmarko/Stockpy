@@ -670,6 +670,7 @@ class TestSettingsAndGuard:
             text = fh.read()
         assert "PAPER_FILL_FMP_OUTAGE_YAHOO_FALLBACK_ENABLED=true" in text
 
+    @pytest.mark.repo_guard
     def test_fallback_is_reachable_only_from_the_paper_broker(self):
         """The FMP-outage Yahoo fallback (its setting, its method, its source
         tag, and fmp_client.is_outage) is referenced only by the paper broker,

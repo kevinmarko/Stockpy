@@ -310,6 +310,7 @@ def test_dependent_test_node_ids_exist():
     assert "no tests ran" not in proc.stdout.lower()
 
 
+@pytest.mark.repo_guard
 def test_no_test_outside_the_freshness_classes_reads_a_committed_settings_artifact():
     """The class of bug this PR fixes: a test that reads docs/settings_liveness.json or
     docs/settings_field_census.json directly sees a day-old copy on a PR. Only the freshness

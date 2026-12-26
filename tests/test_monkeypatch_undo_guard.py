@@ -27,6 +27,8 @@ import ast
 from pathlib import Path
 from typing import Dict, List, Tuple
 
+import pytest
+
 _TESTS_DIR = Path(__file__).resolve().parent
 _REPO_ROOT = _TESTS_DIR.parent
 
@@ -94,6 +96,7 @@ def test_detector_flags_fixture_undo_and_ignores_own_instances():
     assert find_fixture_undo_calls(src) == [("test_a", 4), ("_helper", 7), ("test_b", 10)]
 
 
+@pytest.mark.repo_guard
 def test_no_test_undoes_the_monkeypatch_fixture():
     offenders = []
     seen_allowlisted = set()

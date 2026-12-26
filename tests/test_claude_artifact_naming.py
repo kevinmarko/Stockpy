@@ -5,6 +5,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 _CLAUDE_DIR = Path(__file__).resolve().parent.parent / ".claude"
 
 _GENERIC_STEMS = {
@@ -27,6 +29,7 @@ def test_generic_names_are_detected():
         assert not _is_generic(good), good
 
 
+@pytest.mark.repo_guard
 def test_no_generic_artifact_names_at_top_level_of_dot_claude():
     offenders = sorted(
         p.name for p in _CLAUDE_DIR.iterdir() if p.is_file() and _is_generic(p.name)
@@ -37,6 +40,7 @@ def test_no_generic_artifact_names_at_top_level_of_dot_claude():
     )
 
 
+@pytest.mark.repo_guard
 def test_top_level_markdown_is_slug_scoped_or_known_doc():
     # Every top-level *.md must carry a multi-word slug (contain _ or -), so a bare
     # one-word name such as "ideas.md" is also rejected.
