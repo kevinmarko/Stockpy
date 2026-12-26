@@ -129,3 +129,9 @@ the relevant figure. No L19 score, count, rank or return has been computed.
 - 2026-12-26, data gap, no rule change (written before any real volume, count or return was read for L19): a spin-off
   worth more than the 20% split threshold looks like a split to `split_index`, which then rescales the volume before it.
   A name with flat volume would read as slightly falling. The registered helper is used as it is.
+- 2026-12-26, input check, no rule change (before any real volume, count or return was read for L19): the score needs
+  volume as it was traded. If the vendor had already adjusted it for splits, every split would put a false step into the
+  trend. A coverage pass or read therefore first looks at every split of 1.8-for-1 or more, either way: the change in median
+  volume from the 20 sessions before to the 20 from the split day on, as a share of the change the split alone would cause.
+  It is refused, and retried, when the median share is under 50% or when there are fewer than 20 such splits. The share is
+  reported.

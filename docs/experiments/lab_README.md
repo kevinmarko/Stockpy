@@ -1583,3 +1583,6 @@ on one bar series, with a re-score tool) once that lands.
   the code could not read a name, not that the name lacks data. Without this check a software fault would look like thin
   coverage and freeze a permanent STOP. It is an input check, never a STOP. L18 and L20 also have dated notes of today that
   settle how a yearly-only line, G&A alone, IFRS filers and a name's first bar are read.
+- 2026-12-26, wave 5, file handling only: L18 and L20 each keep their own cache of company filings, and L20 copies what L18
+  already fetched for the same data end. The L18 and L20 study files say "shared"; one shared file would have let one group's fetch
+  undo the operator's release of a failed name for the other. No rule, input or date changes.
