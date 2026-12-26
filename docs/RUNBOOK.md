@@ -2205,6 +2205,17 @@ how many it upserted and the largest Close change among them. Mostly `every_bar`
 symbol-variants revised beyond the newest bar, i.e. full refetches), means FMP revises more than the newest
 bar, and rule 1 needs review.
 
+**Alert "Check prices: adjusted and as-traded disagree".** A stock's adjusted and as-traded closes moved very
+differently on one day (`docs/FMP_INTEGRATION.md` §33). Nothing was changed or skipped. Expect one or two a year.
+1. `python -m data.eod_bar_store jump-report` lists the open, liquid cases with both returns (`--all` for the rest).
+2. Compare with the company's news for that day. An ordinary as-traded move beside a huge adjusted one is a false
+   jump in FMP's adjusted history. The reverse is usually a bad as-traded print.
+3. Do not edit the stored prices, and do not skip the stock in a lab arm: that changes a pre-registered rule and
+   needs a dated amendment. If the false jump matters to a read, note it in that study's file.
+4. FMP often corrects its history. The next full refetch then marks the case resolved.
+
+"price-jump check skipped" in the log means the check failed, not the job: bars and targets are unaffected.
+
 **Recheck everything.** Stage it as an admitted multi-night job (`python -m data.eod_bar_store audit`), never
 a daytime `--force` loop: the daily and weekly bulk budgets bound it.
 

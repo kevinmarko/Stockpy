@@ -607,7 +607,12 @@ def simulate_book(
         g = 0.0
         if started:
             r = rets[t]
-            g = float(w @ r)
+            # numpy's matmul can raise false floating-point flags on macOS (Accelerate) for finite
+            # inputs. ``@`` stays, so a frozen read reproduces bit for bit; a non-finite result raises below.
+            with np.errstate(over="ignore", divide="ignore", invalid="ignore", under="ignore"):
+                g = float(w @ r)
+            if not np.isfinite(g):
+                raise ValueError(f"{name}: the book's return on {day.date()} is not finite")
             port = 1.0 + g
             if port <= 0:  # sleeve wiped out; stays at zero
                 w[:] = 0.0

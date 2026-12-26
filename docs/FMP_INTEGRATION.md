@@ -1606,3 +1606,43 @@ the "could not build the candidate set" warning first: it means the rh-* agents 
 
 Tests: `tests/test_paper_mark_prewarm.py`. Measure with the `cycle-profile` skill: the Strategy phases line's `post`
 should fall from 16-30 s to a few seconds, with the cycle's `/quote` count unchanged.
+
+## 33. Bar store: a warning when adjusted and as-traded prices disagree (2026-12-26)
+
+**Why.** FMP's `dividend-adjusted` history has false one-day jumps around some spin-offs, mergers and special payouts:
+FIS on 2008-07-03 is +421% adjusted, while the as-traded price went from $20.36 to $20.14. The lab computes every return
+from the adjusted series. **Warn only**: no price, manifest, target or order changes, and it makes no FMP request.
+
+**The rule (`data/eod_jump_check.py`, constants, not settings).** For consecutive stored bars, `la` and `lw` are the log
+returns of the adjusted and as-traded closes. A day is flagged when `|la| > ln 1.10`, **and** `|la - lw| > ln 1.05` plus the
+most that cent rounding of the two adjusted closes can add, **and** `exp(la - lw)` is not within 2% of a common split ratio
+(1.5 to 50, or the inverse). It is *liquid* when the previous as-traded close is at least $5 and the median dollar volume of
+the 60 sessions before the day is at least $20M; fewer than 60 is "liquidity not measured", which never alerts. A missing,
+zero or non-finite price is "not measured": not flagged, and not counted as clean.
+
+**When it runs.** At the end of each bar job, for the symbols that job updated and that hold both variants. A top-up checks
+the last 30 sessions (further back when the symbol was last checked earlier); a cold fetch, a history extension or a full
+refetch checks the whole history, because FMP can apply a wrong factor to older bars days later. Cost on synthetic bars
+(2005 to 2026): about 22 ms per symbol for the whole history, once, and 4 ms for a top-up.
+
+**What is recorded.** `eod_jump_log` holds one row per (symbol, day): both returns, liquidity, first seen, job, `alerted` and
+`resolved_utc` (set when a later check measures the day and no longer flags it; an unmeasurable day stays open). Rows are
+never deleted. `eod_jump_checked` holds the last date each symbol was checked through.
+
+**What alerts.** One push per job for new liquid cases, at most 10 names, each case once. A symbol's first check of history
+it already held is a silent baseline. A newly added symbol alerts only on a case in the last 30 sessions. Later, a new case
+alerts whatever its date. A failure is one logged warning; the job carries on.
+
+**Replay on the stored history (2004 to 2026-12-21, on 2026-12-22, before the rounding term was added):** 325 days in 120
+symbols, of which 35 liquid days in 30 symbols, about 1.5 a year. The final code has not been replayed on the live store.
+
+| Known miss | Why |
+|---|---|
+| WBD 2008-09-18, AMC 2022-08-22 | the disagreement is almost exactly 2:1, so it reads as a split |
+| IVZ, IDXX 2007 | the bad print is in both series, so they agree |
+| SPGI 2026-07-01, CTVA 2026-10-01 | the move is under 10% |
+
+**Reading it.** `python -m data.eod_bar_store jump-report [--since D] [--all] [--json]` opens the database read-only. The lab
+sleeves' "targets written" event adds "check prices: SYM (date)" for a new target's names with an open liquid case in the
+last 275 sessions (wording only). What to do about an alert: `docs/RUNBOOK.md` §3.35. Tests:
+`tests/test_eod_jump_check.py`, `tests/test_eod_bar_store_jump_log.py`.

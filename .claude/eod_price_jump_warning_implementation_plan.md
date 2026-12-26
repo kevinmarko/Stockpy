@@ -1,6 +1,7 @@
 # Bar store: warn when adjusted and as-traded prices disagree (implementation plan)
 
-Status: **draft for the operator's review, 2026-12-22. Nothing is built.**
+Status: **approved by the operator on 2026-12-26 with the recommended answers in section 8, and built the same day.**
+What differs from this plan: `.claude/eod_price_jump_warning_walkthrough.md`.
 Tier: "Everything else" (`data/eod_bar_store.py`, `validation/lab_books.py`): plan, branch, PR, quick gate.
 This extends the existing store. It adds no data source and makes no FMP request.
 
