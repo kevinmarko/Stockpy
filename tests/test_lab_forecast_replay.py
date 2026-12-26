@@ -12,7 +12,11 @@ import pandas as pd
 import pytest
 
 from scripts import lab_forecast_replay as rp
+from tests._lab_fit_reuse import reuse_identical_fits
 from validation import lab_forecast as lf
+
+# One worker for the file, so the fits one test made are there for the next.
+pytestmark = pytest.mark.xdist_group("lab_forecast_replay")
 
 NAMES = ["AAA", "BBB", "CCC", "DDD"]
 CONFIG = rp.ReplayConfig(data_start="2012-01-02", data_end="2016-12-30", first_year=2015, last_year=2016)
@@ -44,7 +48,8 @@ def dividends(symbol, job=None):
 
 
 @pytest.fixture
-def args(tmp_path):
+def args(tmp_path, monkeypatch):
+    reuse_identical_fits(monkeypatch)
     db = tmp_path / "candidates.db"
     with closing(sqlite3.connect(db)) as conn, conn:
         conn.execute("CREATE TABLE price_bars (symbol TEXT, date TEXT)")

@@ -147,7 +147,6 @@ def test_backfiller_initialization():
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.network
 def test_sneqr_quality_facts_disabled_by_default_adds_no_columns(monkeypatch):
     """The default (flag off) must be byte-identical to pre-WP3 behavior --
     no accrual_ratio/gross_profitability/sector columns, and critically NO
