@@ -1617,24 +1617,33 @@ from the adjusted series. **Warn only**: no price, manifest, target or order cha
 returns of the adjusted and as-traded closes. A day is flagged when `|la| > ln 1.10`, **and** `|la - lw| > ln 1.05` plus the
 most that cent rounding of the two adjusted closes can add, **and** `exp(la - lw)` is not within 2% of a common split ratio
 (1.5 to 50, or the inverse). It is *liquid* when the previous as-traded close is at least $5 and the median dollar volume of
-the 60 sessions before the day is at least $20M; fewer than 60 is "liquidity not measured", which never alerts. A missing,
-zero or non-finite price is "not measured": not flagged, and not counted as clean.
+the 60 sessions before the day is at least $20M. At least 50 of those 60 must be measured. Fewer is "liquidity not
+measured", which never alerts. A missing, zero or non-finite price is "not measured": not flagged, and not counted as clean.
 
 **When it runs.** At the end of each bar job, for the symbols that job updated and that hold both variants. A top-up checks
-the last 30 sessions (further back when the symbol was last checked earlier); a cold fetch, a history extension or a full
-refetch checks the whole history, because FMP can apply a wrong factor to older bars days later. Cost on synthetic bars
-(2005 to 2026): about 22 ms per symbol for the whole history, once, and 4 ms for a top-up.
+the last 30 sessions (further back when the symbol was last checked earlier); a cold fetch, a history extension, an OHLC
+fill or a full refetch checks the whole history, because FMP can apply a wrong factor to older bars days later.
+
+**A missed check is made up.** When a job adds a symbol, extends its history, fills its OHLC or refetches it in full,
+`eod_jump_checked` gets a `pending` mark (`new` for a newly added symbol, `whole` otherwise) in the same transaction as the bars. If
+the check then fails or the job is killed, the symbol's next update does it. The check stops at the first database error,
+so a held write lock costs one wait, not one per symbol; it is retried at the next update.
+
+**Cost** on synthetic bars (2005 to 2026): about 22 ms per symbol for the whole history, once, and 4 ms for a top-up.
 
 **What is recorded.** `eod_jump_log` holds one row per (symbol, day): both returns, liquidity, first seen, job, `alerted` and
 `resolved_utc` (set when a later check measures the day and no longer flags it; an unmeasurable day stays open). Rows are
-never deleted. `eod_jump_checked` holds the last date each symbol was checked through.
+never deleted. `eod_jump_checked` holds the last date each symbol was checked through, and the `pending` mark.
 
-**What alerts.** One push per job for new liquid cases, at most 10 names, each case once. A symbol's first check of history
+**What alerts.** One push per job for new liquid cases, at most 10 names. A case stays `alert_due` until the push. A crash
+between the push and the commit that records it can repeat an alert, but never loses one. A push that
+fails quietly (no network) is not sent again: the ERROR log line and `jump-report` still show the case. A symbol's first check of history
 it already held is a silent baseline. A newly added symbol alerts only on a case in the last 30 sessions. Later, a new case
 alerts whatever its date. A failure is one logged warning; the job carries on.
 
 **Replay on the stored history (2004 to 2026-12-21, on 2026-12-22, before the rounding term was added):** 325 days in 120
-symbols, of which 35 liquid days in 30 symbols, about 1.5 a year. The final code has not been replayed on the live store.
+symbols, of which 35 liquid days in 30 symbols, about 1.5 a year. That replay also required all 60 sessions for liquidity.
+The final code has not been replayed on the live store.
 
 | Known miss | Why |
 |---|---|
@@ -1642,7 +1651,9 @@ symbols, of which 35 liquid days in 30 symbols, about 1.5 a year. The final code
 | IVZ, IDXX 2007 | the bad print is in both series, so they agree |
 | SPGI 2026-07-01, CTVA 2026-10-01 | the move is under 10% |
 
-**Reading it.** `python -m data.eod_bar_store jump-report [--since D] [--all] [--json]` opens the database read-only. The lab
+**Reading it.** `python -m data.eod_bar_store jump-report [--since D] [--all] [--json]` opens the database read-only. It
+says how many symbols were checked and when, how many wait for a check, and how many open cases have unmeasured
+liquidity. Cases are listed newest first. `--json` gives `{"coverage", "cases"}`. The lab
 sleeves' "targets written" event adds "check prices: SYM (date)" for a new target's names with an open liquid case in the
 last 275 sessions (wording only). What to do about an alert: `docs/RUNBOOK.md` §3.35. Tests:
 `tests/test_eod_jump_check.py`, `tests/test_eod_bar_store_jump_log.py`.

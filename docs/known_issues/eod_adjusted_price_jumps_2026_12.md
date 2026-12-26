@@ -9,7 +9,8 @@ FMP's `dividend-adjusted` daily history has false one-day jumps around some spin
 from the adjusted series, and nothing flagged such a day.
 
 Replay of the rule on the stored history (2004 to 2026-12-21, read-only, 2026-12-22): 325 days in 120 symbols, 35 of them
-liquid (30 symbols). Among them: FIS (2006, 2008), MDLZ, EXPE, BKR, DHR, TT, HR. Not all 35 were checked one by one; some may
+liquid (30 symbols). That replay ran before the rounding term was added and required all 60 sessions for
+liquidity; the final rule needs 50 of 60, and it has not been replayed. Among them: FIS (2006, 2008), MDLZ, EXPE, BKR, DHR, TT, HR. Not all 35 were checked one by one; some may
 be real moves beside a bad as-traded print.
 
 ## Effect on past results
@@ -22,6 +23,7 @@ points in one day for L5 (IVZ, 2007-10-01), a case this rule cannot see (below).
 
 - `data/eod_jump_check.py`, run at the end of each bar-store job: log the day, alert once on a new liquid case, change
   nothing. Rule, tables and cost: `docs/FMP_INTEGRATION.md` §33. What to do on the alert: `docs/RUNBOOK.md` §3.35.
+- A failed or killed check is made up at the symbol's next update. An alert can repeat after a crash, but is not lost.
 - The known bad days are **not** corrected: no verdict changes, and the store holds only what FMP answered.
 - Flagged stocks are **not** skipped by the lab: that would change pre-registered rules.
 

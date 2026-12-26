@@ -719,14 +719,12 @@ class _JobContext:
     #: symbol-variant (``None`` until one is measured). Measured, not alerted on.
     newest_max_rel: Optional[float] = None
     newest_max_at: Optional[str] = None
-    #: Symbols whose stored bars this job may have changed (the price-jump check
-    #: looks at these only): True when more than the tail may have changed.
-    jump_touched: Dict[str, bool] = field(default_factory=dict)
-    #: Symbols this job fetched cold (newly added, not a first-run baseline).
-    jump_cold: set = field(default_factory=set)
+    #: Symbols whose stored bars this job may have changed, in order (the
+    #: price-jump check looks at these; how much of each is stored).
+    jump_touched: Dict[str, None] = field(default_factory=dict)
 
-    def touch(self, symbol: str, *, whole: bool) -> None:
-        self.jump_touched[symbol] = whole or self.jump_touched.get(symbol, False)
+    def touch(self, symbol: str) -> None:
+        self.jump_touched[symbol] = None
 
 
 def _note_newest_revision(ctx: "_JobContext", cov: "Coverage", stored: pd.DataFrame,
@@ -1171,10 +1169,10 @@ class EodBarStore:
         with self._tx(conn):
             if not frame.empty:
                 self._upsert(conn, variant, sym, frame, now)
+                eod_jump_check.mark_pending(conn, sym, cold=True)
             self._write_cov(conn, cov)
         if not frame.empty:
-            ctx.touch(sym, whole=True)
-            ctx.jump_cold.add(sym)
+            ctx.touch(sym)
 
     @staticmethod
     def _floor_from_answer(cov: Coverage, lo: str, frame: pd.DataFrame) -> None:
@@ -1220,7 +1218,8 @@ class EodBarStore:
                 cov.ohlc_from = cov.covered_from
             self._floor_from_answer(cov, start, older)
             self._write_cov(conn, cov)
-        ctx.touch(cov.symbol, whole=True)
+            eod_jump_check.mark_pending(conn, cov.symbol, cold=False)
+        ctx.touch(cov.symbol)
 
     def _ohlc_missing(self, cov: Coverage, start: Optional[str],
                       conn: Optional[sqlite3.Connection] = None) -> bool:
@@ -1278,6 +1277,9 @@ class EodBarStore:
             cov.covered_from = first
             cov.ohlc_from = _d(fetched.index.min()) if not fetched.empty else cov.ohlc_from
             self._write_cov(conn, cov)
+            # Replaces old rows' Volume and may add dates: check the whole history.
+            eod_jump_check.mark_pending(conn, cov.symbol, cold=False)
+        ctx.touch(cov.symbol)
 
     def _top_up(self, conn: sqlite3.Connection, ctx: _JobContext, cov: Coverage, start: Optional[str],
                 end: str) -> None:
@@ -1333,7 +1335,7 @@ class EodBarStore:
             cov.covered_from, cov.last_bar = first, last
             cov.checked_through = _covered_through(end, fetched, ctx.now_et)
             self._write_cov(conn, cov)
-        ctx.touch(cov.symbol, whole=False)
+        ctx.touch(cov.symbol)
 
     def _audit_due(self, cov: Coverage, ctx: _JobContext, audit_all: bool) -> bool:
         if audit_all:
@@ -1485,7 +1487,8 @@ class EodBarStore:
             conn.execute("DELETE FROM eod_bars WHERE variant = ? AND symbol = ?", (cov.variant, cov.symbol))
             self._upsert(conn, cov.variant, cov.symbol, frame, now)
             self._write_cov(conn, new)
-        ctx.touch(cov.symbol, whole=True)
+            eod_jump_check.mark_pending(conn, cov.symbol, cold=False)
+        ctx.touch(cov.symbol)
         logger.info("eod bar store: %s %s refetched in full (%s): %d bars from %s", cov.symbol, cov.variant,
                     reason, len(frame), new.covered_from)
         return True
@@ -1516,18 +1519,22 @@ class EodBarStore:
         of a symbol this job updated disagree (``data/eod_jump_check.py``,
         ``docs/FMP_INTEGRATION.md`` section 33). Changes no bar, coverage record
         or outcome, sends no request and never raises: a failure is one warning."""
-        if not ctx.jump_touched:
-            return
         try:
             failed: List[str] = []
             new: List[Dict[str, Any]] = []
             baseline: List[Dict[str, Any]] = []
             n_baseline = 0
             recent = _shift_sessions(ctx.end, 1 - eod_jump_check.RECENT_SESSIONS)
+            symbols = list(ctx.jump_touched)
             with self._conn() as conn:
-                for sym, whole in ctx.jump_touched.items():
+                for i, sym in enumerate(symbols):
                     try:
-                        found, first = self._check_symbol_jumps(conn, ctx, sym, whole, recent)
+                        found, first = self._check_symbol_jumps(conn, ctx, sym, recent)
+                    except sqlite3.Error as exc:
+                        # A held lock would cost the busy timeout on every symbol.
+                        logger.warning("eod bar store: price-jump check stopped by a store error (%s: %s); %d "
+                                       "symbol(s) left for a later job", type(exc).__name__, exc, len(symbols) - i)
+                        break
                     except Exception as exc:  # noqa: BLE001 -- one symbol never stops the others
                         failed.append(f"{sym} ({type(exc).__name__}: {exc})")
                         continue
@@ -1538,49 +1545,65 @@ class EodBarStore:
                             "case(s) recorded without an alert (%d liquid)", n_baseline, len(baseline),
                             sum(c["liquid"] == 1 for c in baseline))
             if new:
+                new.sort(key=lambda c: c["date"], reverse=True)
                 logger.info("eod bar store: %d new day(s) where adjusted and as-traded prices disagree: %s",
                             len(new), eod_jump_check.list_text(new))
             if failed:
                 logger.warning("eod bar store: price-jump check skipped for %d symbol(s): %s", len(failed),
                                "; ".join(failed[:3]))
-            alerts = [c for c in new if c["alerted"]]
-            if alerts:
-                _alert("Check prices: adjusted and as-traded disagree",
-                       f"{len(alerts)} new day(s) in job {ctx.name}: {eod_jump_check.list_text(alerts)}. FMP's "
-                       "adjusted history may hold a false jump (spin-off, merger or special payout), or the "
-                       "as-traded print may be bad. Nothing was changed. RUNBOOK 3.35, `python -m "
-                       "data.eod_bar_store jump-report`.")
+            self._push_due_jumps(ctx)
         except Exception as exc:  # noqa: BLE001 -- a warning must never cost the job (CONSTRAINT #6)
             logger.warning("eod bar store: price-jump check skipped (%s: %s)", type(exc).__name__, exc)
 
-    def _check_symbol_jumps(self, conn: sqlite3.Connection, ctx: _JobContext, sym: str, whole: bool,
+    def _push_due_jumps(self, ctx: _JobContext) -> None:
+        """One push for every case still due, this job's and any an interrupted
+        job left. Marked after the push, so a crash in between can repeat an
+        alert but never lose one. (``_alert`` does not report a failed push.)"""
+        with self._conn() as conn:
+            due = eod_jump_check.due_alerts(conn)
+            if not due:
+                return
+            _alert("Check prices: adjusted and as-traded disagree",
+                   f"{len(due)} new day(s), job {ctx.name}: {eod_jump_check.list_text(due)}. FMP's "
+                   "adjusted history may hold a false jump (spin-off, merger or special payout), or the "
+                   "as-traded print may be bad. Nothing was changed. RUNBOOK 3.35, `python -m "
+                   "data.eod_bar_store jump-report`.")
+            with self._tx(conn):
+                eod_jump_check.mark_alerted(conn, due)
+
+    def _check_symbol_jumps(self, conn: sqlite3.Connection, ctx: _JobContext, sym: str,
                             recent: str) -> Tuple[List[Dict[str, Any]], bool]:
-        """One symbol: ``(new cases, whether this was a silent baseline)``. A
-        symbol not checked before gets its whole history checked. If its bars
-        were already stored that is the baseline and nothing alerts; if this job
-        added it, only a case in the last 30 sessions alerts."""
-        through = eod_jump_check.checked_through(conn, sym)
-        lo: Optional[str] = None
-        load_from: Optional[str] = None
-        if through is not None and not whole:
-            lo = min(recent, through)
-            # Enough bars before ``lo`` for the liquidity window; counted in stored
-            # bars, so a long halt cannot hide the previous close.
-            row = conn.execute(
-                "SELECT date FROM eod_bars WHERE variant = ? AND symbol = ? AND date < ? ORDER BY date DESC "
-                "LIMIT 1 OFFSET ?", (UNIVERSE_VARIANT, sym, lo, eod_jump_check.LIQUIDITY_SESSIONS + 5)).fetchone()
-            load_from = row[0] if row else None
-        adj = self._stored(conn, RETURNS_VARIANT, sym, load_from)
-        raw = self._stored(conn, UNIVERSE_VARIANT, sym, load_from)
-        if adj.empty or raw.empty:
-            return [], False
-        days = eod_jump_check.find_mismatches(adj["Close"], raw["Close"], raw["Volume"])
-        if lo is not None:
-            days = days[days.index >= pd.Timestamp(lo)]
-        first = through is None
-        baseline = first and sym not in ctx.jump_cold
-        alert_from = None if baseline else (recent if first else "")
+        """One symbol: ``(new cases, whether this was a silent baseline)``. No
+        state row: the whole history, nothing alerts. 'new': the whole history,
+        only a case in the last 30 sessions alerts. 'whole': the whole history,
+        any date alerts. Otherwise the tail.
+
+        One write transaction covers reading the state and bars and recording:
+        another process marks ``pending`` inside its own write transaction, so
+        it cannot land in between and be cleared unseen."""
         with self._tx(conn):
+            state = eod_jump_check.check_state(conn, sym)
+            through, pending = state or (None, "")
+            lo: Optional[str] = None
+            load_from: Optional[str] = None
+            if through is not None and not pending:
+                lo = min(recent, through)
+                # Enough bars before ``lo`` for the liquidity window; counted in
+                # stored bars, so a long halt cannot hide the previous close.
+                row = conn.execute(
+                    "SELECT date FROM eod_bars WHERE variant = ? AND symbol = ? AND date < ? ORDER BY date DESC "
+                    "LIMIT 1 OFFSET ?",
+                    (UNIVERSE_VARIANT, sym, lo, eod_jump_check.LIQUIDITY_SESSIONS + 5)).fetchone()
+                load_from = row[0] if row else None
+            adj = self._stored(conn, RETURNS_VARIANT, sym, load_from)
+            raw = self._stored(conn, UNIVERSE_VARIANT, sym, load_from)
+            if adj.empty or raw.empty:
+                return [], False  # the state stays as it is
+            days = eod_jump_check.find_mismatches(adj["Close"], raw["Close"], raw["Volume"])
+            if lo is not None:
+                days = days[days.index >= pd.Timestamp(lo)]
+            baseline = state is None
+            alert_from = None if baseline else (recent if pending == "new" else "")
             found = eod_jump_check.record(
                 conn, sym, days, through=_d(min(adj.index.max(), raw.index.max())), now_utc=_now_utc_iso(),
                 job=ctx.name, alert_from=alert_from)
@@ -1592,6 +1615,11 @@ class EodBarStore:
         database or a table. Raises when the store cannot be opened."""
         with contextlib.closing(self._connect_ro()) as conn:
             return eod_jump_check.cases(conn, since=since, open_liquid_only=open_liquid_only, symbols=symbols)
+
+    def price_jump_coverage(self) -> Dict[str, Any]:
+        """:func:`data.eod_jump_check.coverage`, read with ``mode=ro``."""
+        with contextlib.closing(self._connect_ro()) as conn:
+            return eod_jump_check.coverage(conn)
 
     # -- the manifest ------------------------------------------------------
     def last_bars_through(self, variant: str, end: str) -> Dict[str, str]:
@@ -2348,11 +2376,12 @@ def build_parser() -> argparse.ArgumentParser:
 def _jump_report(store: "EodBarStore", since: Optional[str], everything: bool, as_json: bool) -> int:
     try:
         found = store.price_jump_cases(since=since, open_liquid_only=not everything)
+        cov = store.price_jump_coverage()
     except (EodBarsUnavailable, sqlite3.Error) as exc:
         print(f"unavailable: {exc}", file=sys.stderr)
         return 1
-    print(json.dumps(found, indent=2, sort_keys=True) if as_json
-          else eod_jump_check.report_text(found, everything=everything))
+    print(json.dumps({"coverage": cov, "cases": found}, indent=2, sort_keys=True) if as_json
+          else eod_jump_check.report_text(found, cov, everything=everything))
     return 0
 
 

@@ -89,8 +89,15 @@ def test_liquidity_edges():
     assert liquid(price=5.0, shares=4_000_000) == 1.0
     assert liquid(price=5.0, shares=3_999_999) == 0.0
     assert liquid(price=4.99, shares=1e9) == 0.0
-    assert np.isnan(liquid(n=80, day=59))                # 59 sessions before the day: not measurable
-    assert liquid(n=80, day=60) == 1.0
+    assert np.isnan(liquid(n=80, day=49))                # 49 measured sessions before the day
+    assert liquid(n=80, day=50) == 1.0
+
+
+def test_a_missing_volume_and_a_missing_bar_do_not_hide_a_liquid_case():
+    adj, raw, vol = _series(4.21, 0.0)
+    vol.iloc[DAY - 10] = 0.0
+    out = jc.find_mismatches(adj, raw.drop(raw.index[DAY - 20]), vol)
+    assert out["flagged"].iloc[DAY] and out["liquid"].iloc[DAY] == 1.0
 
 
 def test_liquidity_reads_only_sessions_before_the_day():
