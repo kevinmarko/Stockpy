@@ -342,6 +342,30 @@ def test_a_pass_decides_then_writes_each_trading_sleeves_target_once(lab):
     assert not [e for e in again if e.push]
 
 
+def test_an_open_price_jump_case_changes_the_event_wording_only(lab, monkeypatch):
+    """docs/FMP_INTEGRATION.md section 33: the frozen target files are identical with and without a
+    case; only the "targets written" text differs."""
+    texts, files = [], []
+    for note in ("", "; check prices: AAA (2019-03-20)"):
+        seen = []
+
+        def fake(names, data_end, note=note, seen=seen):
+            seen.append(set(names))
+            return note
+
+        monkeypatch.setattr(sb, "price_check_note", fake)
+        events = lab["builder"](NIGHT).run()
+        texts.append([e.detail for e in events if e.kind == "targets_written"])
+        paths = [sb.target_path(lab["out"], sid, SIGNAL) for sid in le.trading_sleeves(lab["out"])]
+        files.append({p: json.loads(p.read_text()) for p in paths})
+        # The note is asked about exactly the names in the targets just written.
+        assert set().union(*seen) == {n for r in files[-1].values() for n in r["weights"]}
+        for p in paths:
+            p.unlink()
+    assert files[0] == files[1]
+    assert texts[0] and [t + "; check prices: AAA (2019-03-20)" for t in texts[0]] == texts[1]
+
+
 def test_drift_is_logged_and_the_frozen_target_kept(lab):
     lab["builder"](NIGHT).run()
     p = sb.target_path(lab["out"], "lab/control/equal_weight", SIGNAL)
