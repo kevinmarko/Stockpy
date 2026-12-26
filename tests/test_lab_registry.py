@@ -113,7 +113,7 @@ def test_shared_controls_match_the_code_and_the_docs_that_use_them():
             assert c.sleeve_id in _doc(by_id[sid].doc_path), f"{sid}'s doc does not mention {c.sleeve_id}"
 
 
-@pytest.mark.parametrize("study_id", ["L11", "L12", "L13", "L14", "L15", "L16", "L17"])
+@pytest.mark.parametrize("study_id", ["L11", "L12", "L13", "L14", "L15", "L16", "L17", "L18", "L19", "L20"])
 def test_later_groups_are_listed_by_the_shared_controls_their_docs_read_against(study_id):
     """Batch review 27 br004: L11's primary d_t reads against the equal-weight
     book, and L11-L13 each pre-register comparisons against both shared

@@ -79,10 +79,11 @@ def _sched(tmp_path, pushes=None, **kw):
 def test_the_families_are_fixed_and_disjoint():
     assert lg.WAVE3_GROUP_FILES == tuple(WAVE3.values()) and lg.WAVE2_GROUP_FILES == WAVE2
     assert lg.FAMILIES == {"wave1": lg.GUARD_GROUP_FILES, "wave2": WAVE2, "wave3": tuple(WAVE3.values()),
-                           "wave4": ("l17_low_turnover_reversal",)}
+                           "wave4": ("l17_low_turnover_reversal",),
+                           "wave5": ("l18_cash_profitability", "l19_volume_trend", "l20_profitable_low_issuance")}
     names = [n for fam in lg.FAMILIES.values() for n in fam]
-    assert len(names) == len(set(names)) == 8 + 3 + 3 + 1
-    assert lg.OWN_LOTTERY_FAMILIES == ("wave2", "wave3", "wave4")
+    assert len(names) == len(set(names)) == 8 + 3 + 3 + 1 + 3
+    assert lg.OWN_LOTTERY_FAMILIES == ("wave2", "wave3", "wave4", "wave5")
     for name in WAVE3.values():
         assert lg.family_of(name) == "wave3" and lg.carries_own_lottery(name)
         assert (Path(__file__).resolve().parent.parent / "docs" / "experiments" / f"{name}.md").exists()
@@ -97,6 +98,11 @@ def test_the_bounds_line_covers_three_families():
     g = {**lg.guard_report(Path("/nonexistent"), family="wave2"), "bounds": "the stored 10% line"}
     text = "\n".join(lg.guard_lines(g))
     assert "the stored 10% line" in text and "15%" not in text
+    # Wave 5 states its own, over five families.
+    assert lg.FAMILY_BOUNDS["wave5"] == (
+        "false-adoption bound: within the family <= 5% (Holm, alpha 0.05); across the five families (L1 to L8, "
+        "L11 to L13, L14 to L16, L17 and L18 to L20) <= 21.7% (union bound). Neither covers the screen of 206 "
+        "published signals these three came from")
 
 
 def _wave3_lottery_row(tmp_path):
@@ -240,7 +246,8 @@ def test_a_pass_freezes_wave3_without_l9_and_logs_its_own_guards(tmp_path):
     for name in WAVE2:                                      # wave 2's lines keep their one key
         line = [x for x in log if x["trigger"] == f"{name} lottery window"][0]
         assert line["wave2_guards"]["wave"] == "wave2" and "wave3_guards" not in line
-    assert [x["trigger"] for x in log][-2:] == ["wave2 Holm family final", "wave3 Holm family final"]
+    assert [x["trigger"] for x in log][-3:] == ["wave2 Holm family final", "wave3 Holm family final",
+                                               "wave5 Holm family final"]
     assert not any(_flag(c, "--lottery-window-for") in WAVE3.values() for c in runner.calls)
     assert "l1_momentum frozen" not in [x["trigger"] for x in log]          # wave 1 still waits for L9
 
@@ -287,7 +294,7 @@ def test_a_refusal_event_names_the_right_wave(tmp_path, study, text):
 # ---------------------------------------------------------------------------
 
 def test_the_check_covers_waves_2_and_3_only():
-    assert sorted(s for s in bt.STUDIES if bt.takes_prefreeze_check(s)) == ["l11", "l12", "l13", "l14", "l15", "l16", "l17"]
+    assert sorted(s for s in bt.STUDIES if bt.takes_prefreeze_check(s)) == ["l11", "l12", "l13", "l14", "l15", "l16", "l17", "l18", "l19", "l20"]
     assert bt.WAVE2_STUDIES == ("l11", "l12", "l13")
 
 

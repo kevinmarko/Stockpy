@@ -247,8 +247,9 @@ import os
 import sqlite3
 import sys
 import tempfile
-from dataclasses import asdict, replace
+from dataclasses import asdict, dataclass, field, replace
 from datetime import date, timedelta
+from functools import partial
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
@@ -274,6 +275,9 @@ from validation import lab_residual_momentum  # noqa: E402
 from validation import lab_announcement  # noqa: E402
 from validation import lab_dividend_month, lab_earnings_cycle, lab_sector_reversal  # noqa: E402  (wave 3)
 from validation import lab_patient_reversal  # noqa: E402  (L17)
+from validation import (  # noqa: E402  (wave 5: L18 to L20)
+    lab_cash_profitability, lab_profitable_issuance, lab_quality, lab_recipe, lab_volume_trend,
+)
 from scripts import lab_guards  # noqa: E402
 
 logger = logging.getLogger("lab_backtest")
@@ -379,6 +383,15 @@ STUDY_FILES["l17"] = "l17_low_turnover_reversal"
 DEFAULT_STARTS["l17"] = "2005-01-01"
 COVERAGE_STUDIES += ("l17",)
 # --- end L17
+# --- Wave 5 (L18 cash profitability, L19 declining volume, L20 profitability with low five-year issuance;
+# registered and approved for building 2026-12-26, "Build all three"). Backtest only. All three run on
+# validation/lab_recipe.py against their own ranked pool, with wave 3's coverage, STOP and freeze rules.
+# L18 and L20 read the same EDGAR facts, each in its own cache (L20 copies what L18 fetched); L19 reads prices and volume only.
+STUDIES += ("l18", "l19", "l20")
+STUDY_FILES.update({"l18": "l18_cash_profitability", "l19": "l19_volume_trend", "l20": "l20_profitable_low_issuance"})
+DEFAULT_STARTS.update({"l18": "2005-01-01", "l19": "2005-01-01", "l20": "2005-01-01"})
+COVERAGE_STUDIES += ("l18", "l19", "l20")
+# --- end wave 5
 
 # --- L4 (ETF trend vs 60/40; operator OK 2026-11-30, docs/experiments/l4_etf_trend.md):
 # registered separately so the other studies' entries above stay untouched. It
@@ -439,12 +452,15 @@ FETCHED_INPUTS["l11"] = ("facts",)
 FETCHED_INPUTS["l13"] = ("events",)  # L13 reads L7's /earnings rows (l13_announcement_return.md)
 FETCHED_INPUTS["l15"] = ("events",)  # the same /earnings rows as L13 (l15_earnings_cycle.md)
 FETCHED_INPUTS["l16"] = ("dividends",)  # FMP /dividends (l16_dividend_month.md)
+FETCHED_INPUTS.update({"l18": ("facts",), "l20": ("facts",)})  # EDGAR company facts
+#: Studies whose permanently failing fetches the operator can release by name (``--released-failed-symbols``).
+RELEASABLE_STUDIES: Tuple[str, ...] = ("l15", "l16", "l18", "l20")
 #: Wave 2's studies (L11 to L13, lab_guards.WAVE2_GROUP_FILES).
 WAVE2_STUDIES: Tuple[str, ...] = tuple(s for s in STUDIES if lab_guards.family_of(STUDY_FILES[s]) == "wave2")
 
 
 def takes_prefreeze_check(study: str) -> bool:
-    """Whether ``study`` is in waves 2 to 4 (``lab_guards.OWN_LOTTERY_FAMILIES``). Its
+    """Whether ``study`` is in waves 2 to 5 (``lab_guards.OWN_LOTTERY_FAMILIES``). Its
     ``--freeze`` takes the same argument guard as FETCHED_INPUTS (L12 included) and the
     pre-freeze check ``_refuse_freeze_wave2`` (freeze safety, 2026-12-21: a failure mode that
     would otherwise freeze a write-once read is refused instead, and the scheduler retries
@@ -1844,7 +1860,8 @@ def _save_before_raising(save: Callable[[], None]) -> None:
         logger.warning("the rows fetched before the failure were not saved: %s", exc)
 
 
-def read_peer_events(path: Path, end: str, kind: str = EVENTS_CACHE_KIND) -> Dict[str, List[Dict[str, Any]]]:
+def read_peer_events(path: Path, end: str, kind: str = EVENTS_CACHE_KIND,
+                     row_type: type = list) -> Dict[str, Any]:
     """A dated per-symbol rows cache (by default another study's ``/earnings`` rows), read only:
     its rows when it was fetched for exactly ``end``, else ``{}``. It only saves requests, so a
     missing, unreadable or foreign file means a fetch, never an error."""
@@ -1856,7 +1873,7 @@ def read_peer_events(path: Path, end: str, kind: str = EVENTS_CACHE_KIND) -> Dic
         if not (isinstance(payload, dict) and payload.get("kind") == kind
                 and str(payload.get("as_of")) == str(end)):
             return {}
-        return {str(k): v for k, v in dict(payload["items"]).items() if isinstance(v, list)}
+        return {str(k): v for k, v in dict(payload["items"]).items() if isinstance(v, row_type)}
     except Exception as exc:  # noqa: BLE001 -- a cache problem is a fetch
         logger.warning("rows cache %s unreadable (%s); not used", path, exc)
         return {}
@@ -3055,6 +3072,10 @@ WAVE3_INPUT_FLOORS: Dict[str, Tuple[str, float]] = {
     "l14": ("a sector label", 0.60),
     "l15": ("a usable earnings report", 0.50),
     "l16": ("a regular ex-dividend date", 0.25),
+    # Wave 5 (lab_README.md, 2026-12-26, item 5).
+    "l18": ("a filing with a fact this group reads", 0.50),
+    "l19": ("a session with volume", 0.50),
+    "l20": ("a filing with a fact this group reads", 0.50),
 }
 
 
@@ -3124,6 +3145,14 @@ def wave3_input_problems(data: Dict[str, Any], u: Dict[str, Any], start: str,
             out.append("the sector map gives every labelled member the same sector")
     elif study == "l15":
         usable = _l15_events(data, u, rows or {})[1]["symbol"].unique()
+    elif study == "l18":  # share counts are L20's: alone they would hide missing us-gaap figures
+        usable = [s for s, f in (rows or {}).items()
+                  if f and any(c in (f["facts"].get("us-gaap") or {}) for c in lab_cash_profitability.US_GAAP_CONCEPTS)]
+    elif study == "l20":
+        usable = [s for s, f in (rows or {}).items() if f]
+    elif study == "l19":
+        traded = (data["raw_volume"] > 0).any()
+        usable = traded.index[traded]
     else:
         usable = _l16_ex_dates(data, u, rows or {})[1]
     what, floor = WAVE3_INPUT_FLOORS[study]
@@ -3136,12 +3165,12 @@ def wave3_input_problems(data: Dict[str, Any], u: Dict[str, Any], start: str,
 
 
 def released_symbol_problems(released: Sequence[str], members: Sequence[str], cache: Optional[Path], end: str,
-                             kind: str) -> List[str]:
+                             kind: str, row_type: type = list) -> List[str]:
     """Why the operator's ``--released-failed-symbols`` cannot be applied: a name outside the
     universe, or one whose rows this group already holds (it did not fail)."""
     if not released:
         return []
-    held = read_peer_events(cache, end, kind) if cache is not None else {}
+    held = read_peer_events(cache, end, kind, row_type) if cache is not None else {}
     out = [f"released {s} is not a universe member" for s in released if s not in set(members)]
     return out + [f"released {s} did not fail: its rows are in this group's cache" for s in released if s in held]
 
@@ -3274,6 +3303,145 @@ def run_l17(data: Dict[str, Any], u: Dict[str, Any], cost_model: Any, *,
     return _wave3_read(report, data, u, built, cost_model, extra, seed=seed, n_draws=n_draws, gate=gate,
                        guard_start=guard_start)
 # --- end L17
+
+
+# --- Wave 5 (L18 to L20) ---------------------------------------------------
+#: Industry groups L18 and L20 leave out: the papers' SIC 6000 to 6999.
+WAVE5_EXCLUDED_SECTORS: Tuple[str, ...] = ("Financial Services", "Real Estate")
+#: Each group's registered recipe (docs/experiments/l18_*.md, l19_*.md, l20_*.md).
+WAVE5_RECIPES: Dict[str, lab_recipe.Recipe] = {
+    "l18": lab_recipe.Recipe("cash_profitable", lab_cash_profitability.STATUSES, floor_year=2010, min_years=8,
+                             exclude_sectors=WAVE5_EXCLUDED_SECTORS, flags=lab_cash_profitability.FLAGS),
+    "l19": lab_recipe.Recipe("falling_volume", lab_volume_trend.STATUSES, floor_year=2007, min_years=10,
+                             by_sector=False),
+    "l20": lab_recipe.Recipe("profitable_low_issuance", lab_profitable_issuance.STATUSES, floor_year=2010,
+                             min_years=8, exclude_sectors=WAVE5_EXCLUDED_SECTORS,
+                             sides=lab_profitable_issuance.SIDES),
+}
+#: The kind of L18's and L20's EDGAR facts caches: one trim, so either can be copied from the other.
+WAVE5_FACTS_KIND = "edgar_wave5_facts"
+
+
+def trim_wave5_facts(facts: Any) -> Dict[str, Any]:
+    """Only the tags L18 and L20 read, from a full EDGAR ``companyfacts`` dict; ``{}`` when there is
+    none of them (a real "no facts", never a fetch failure)."""
+    ns_all = facts.get("facts") if isinstance(facts, Mapping) else None
+    if not isinstance(ns_all, Mapping):
+        return {}
+    kept: Dict[str, Dict[str, Any]] = {}
+    wanted = dict.fromkeys([*(("us-gaap", c) for c in lab_cash_profitability.US_GAAP_CONCEPTS),
+                            *lab_profitable_issuance.FACT_CONCEPTS])
+    for ns, concept in wanted:
+        src = ns_all.get(ns)
+        if isinstance(src, Mapping) and concept in src:
+            kept.setdefault(ns, {})[concept] = src[concept]
+    return {"facts": kept} if kept else {}
+
+
+def edgar_fetch_wave5_facts(symbol: str) -> Optional[Dict[str, Any]]:
+    """One symbol's EDGAR company facts for L18 and L20 (same client, throttle and ``{}`` / ``None``
+    meanings as :func:`edgar_fetch_value_facts`)."""
+    return edgar_fetch_value_facts(symbol, trim=trim_wave5_facts)
+
+
+def wave5_facts_fetch(fetch: Callable[[str], Any], peer_cache: Optional[Path], end: str) -> Callable[[str], Any]:
+    """``fetch``, answered from ``peer_cache`` (the other group's dated cache, read only and only when it
+    was fetched for exactly ``end``) where that holds the name. It only saves SEC requests: each group
+    keeps its own cache, so what one group fetched or released never changes the other's inputs."""
+    peer = read_peer_events(peer_cache, end, WAVE5_FACTS_KIND, dict) if peer_cache is not None else {}
+    return lambda symbol: peer[symbol] if symbol in peer else fetch(symbol)
+
+
+#: A wave-5 pass is refused when more than this share of the eligible names ends in ``error`` at any
+#: signal (lab_README.md, 2026-12-26): a reader's fault must not freeze a STOP.
+WAVE5_MAX_ERROR_SHARE = 0.01
+
+
+def wave5_error_problems(report: Mapping[str, Any]) -> List[str]:
+    """Why a wave-5 pass's own statuses say that its names were not read (empty: they were)."""
+    out = [(row["status_error"] / row["eligible"], row) for row in report["wave3_coverage"]["by_signal"]
+           if row["eligible"] and row["status_error"] > WAVE5_MAX_ERROR_SHARE * row["eligible"]]
+    if not out:
+        return []
+    _share, worst = max(out, key=lambda x: x[0])
+    return [f"{worst['status_error']} of {worst['eligible']} eligible names could not be read (status error) at the "
+            f"{worst['signal_day']} signal, more than {WAVE5_MAX_ERROR_SHARE:.0%} ({len(out)} signals over the limit)"]
+
+
+#: L19's volume must be as traded (l19_volume_trend.md, 2026-12-26): at least this many splits to judge it on, and
+#: at least this median share of the jump each split should cause.
+L19_MIN_SPLITS = 20
+L19_MIN_SPLIT_JUMP = 0.5
+
+
+def l19_volume_problems(check: Mapping[str, Any]) -> List[str]:
+    """Why the vendor's volume cannot be taken as traded, from ``lab_volume_trend.volume_unit_check``."""
+    if check["splits"] < L19_MIN_SPLITS:
+        return [f"only {check['splits']} splits to check the volume's units on, fewer than {L19_MIN_SPLITS}"]
+    if check["median"] is not None and not check["median"] >= L19_MIN_SPLIT_JUMP:
+        return [f"volume moves by only {check['median']:.0%} of what {check['splits']} splits should cause (at least "
+                f"{L19_MIN_SPLIT_JUMP:.0%} needed): it looks split-adjusted already"]
+    return []
+
+
+@dataclass
+class Wave5Inputs:
+    """What a wave-5 group reads beside the bars. ``built`` keeps the schedules of the first pass,
+    so a read that first rechecks its own coverage does not score every name twice."""
+
+    facts: Optional[Mapping[str, Any]] = None
+    sector_of: Mapping[str, str] = field(default_factory=dict)
+    built: Optional[Dict[str, Any]] = None
+
+
+def _wave5_scorer(study: str, data: Dict[str, Any], cal: pd.DatetimeIndex, inputs: Wave5Inputs) -> lab_recipe.Scorer:
+    raw, adj = data["raw_close"].reindex(cal), data["adj_close"].reindex(cal)
+    if study == "l18":
+        return lab_cash_profitability.CashProfitabilityScorer(inputs.facts or {})
+    if study == "l19":
+        return lab_volume_trend.VolumeTrendScorer(data["raw_volume"].reindex(cal), raw, adj)
+    params = lab_profitable_issuance.L20Params()
+    return lab_profitable_issuance.ProfitableIssuanceScorer(
+        inputs.facts or {}, lab_quality.split_index(raw, adj, params.split_threshold), params,
+        first_bar=lab_profitable_issuance.first_bars(raw, adj))
+
+
+def run_wave5(study: str, data: Dict[str, Any], u: Dict[str, Any], inputs: Wave5Inputs, cost_model: Any, *,
+              seed: int = lab_stats.DEFAULT_SEED, n_draws: int = lab_stats.DEFAULT_N_DRAWS,
+              gate: Optional[Callable[..., Dict[str, Any]]] = None, coverage_only: bool = False,
+              guard_start: Optional[pd.Timestamp] = None) -> Dict[str, Any]:
+    """L18, L19 or L20: the recipe's treatment against ``ranked_pool``, quarterly, primary raw d_t.
+    With ``coverage_only``, or when it stops, no book is simulated."""
+    recipe = WAVE5_RECIPES[study]
+    cal = u["calendar"]
+    if inputs.built is None:
+        inputs.built = lab_recipe.recipe_schedules(recipe, cal, u["universe"],
+                                                   _wave5_scorer(study, data, cal, inputs), inputs.sector_of)
+    cov = lab_recipe.recipe_coverage(recipe, inputs.built["log"])
+    stop = cov.pop("stop")
+    trt, pool = recipe.treatment, lab_recipe.POOL
+    report = _wave3_report(study, u, (trt, pool), f"d_t = {trt} - {pool}, net daily return", recipe, cov, stop)
+    report["wave"] = 5
+    if recipe.by_sector:
+        report["sectors"] = _sector_coverage(u["members"], inputs.sector_of)
+    if coverage_only:
+        report["coverage_only"] = True
+        return report
+    if stop["triggered"]:
+        return _wave3_no_read(report, "the STOP rule stopped the group (" + "; ".join(stop["reasons"])
+                              + "); no return computed")
+    built = lab_recipe.build_recipe_books(recipe, data["adj_close"].reindex(cal), u["universe"],
+                                          inputs.built["schedules"], cost_model, stop["window_start"],
+                                          sleeve_cash=SLEEVE_CASH, trade_prices=data["raw_close"].reindex(cal))
+    books, t0 = built["books"], built["comparison_start"]
+    extra: Dict[str, Tuple[Callable[..., Any], Tuple[Any, ...]]] = {
+        f"beta_alpha_{trt}_on_{label}": (lab_price_books.beta_alpha, (books[trt].returns, books[ref].returns, t0))
+        for label, ref in (("equal_weight", "equal_weight"), ("random", "control"))}
+    extra.update({f"{side}_alone_vs_{pool}": (_side_book_compare, (books[side], books[pool], t0, seed, n_draws))
+                  for side in recipe.sides})
+    return _wave3_read(report, data, u, built, cost_model, extra, seed=seed, n_draws=n_draws, gate=gate,
+                       guard_start=guard_start)
+# --- end wave 5
 
 
 # --- L15 -------------------------------------------------------------------
@@ -4405,7 +4573,7 @@ WAVE2_GATE_METRICS: Tuple[str, ...] = ("dsr", "sharpe", "max_drawdown")
 
 #: Studies ranked within sectors: their read must carry ``report["sector_map"]``
 #: (:func:`sector_map_record`) with at least one symbol, or its freeze is refused.
-SECTOR_MAP_STUDIES: Tuple[str, ...] = ("l11", "l14")
+SECTOR_MAP_STUDIES: Tuple[str, ...] = ("l11", "l14", "l18", "l20")
 
 
 def wave3_stop_problems(study: str, report: Mapping[str, Any]) -> List[str]:
@@ -4567,7 +4735,7 @@ def wave2_freeze_problems(study: str, report: Mapping[str, Any],
             why_stop = "; ".join(map(str, stop.get("reasons") or []))
             reasons.append(f"L11's STOP rule triggered at read time ({why_stop}); the 2026-12-21 coverage "
                            "pass did not stop, so the inputs changed")
-    if lab_guards.family_of(STUDY_FILES.get(study)) == "wave3":
+    if lab_guards.family_of(STUDY_FILES.get(study)) in lab_guards.STOP_FAMILIES:
         reasons.extend(wave3_stop_problems(study, report))
     if study in SECTOR_MAP_STUDIES:
         sm = report.get("sector_map")
@@ -4607,9 +4775,11 @@ def _print_freeze_refusal(study: str, reasons: Sequence[str], as_json: bool) -> 
     return FREEZE_REFUSED_EXIT
 
 
-def sector_map_record(sectors: Mapping[str, str], injected: bool) -> Dict[str, Any]:
+def sector_map_record(sectors: Mapping[str, str], injected: bool, supplement: Optional[Path] = None
+                      ) -> Dict[str, Any]:
     """Which sector map a read used: the CSV's path and SHA-256 (or ``injected``)
-    and how many symbols it holds (0 = empty or unread)."""
+    and how many symbols it holds (0 = empty or unread). ``supplement`` is the second
+    label file of :func:`l2_sector_map`, recorded beside it."""
     import hashlib
 
     rec: Dict[str, Any] = {"n_symbols": int(len(sectors))}
@@ -4623,6 +4793,12 @@ def sector_map_record(sectors: Mapping[str, str], injected: bool) -> Dict[str, A
     except OSError as exc:
         rec["sha256"] = None
         rec["sha256_reason"] = f"unreadable: {exc}"
+    if supplement is not None:
+        try:
+            rec["supplement"] = {"source": supplement.name,
+                                 "sha256": hashlib.sha256(supplement.read_bytes()).hexdigest()}
+        except OSError as exc:
+            rec["supplement"] = {"source": supplement.name, "sha256": None, "sha256_reason": f"unreadable: {exc}"}
     return rec
 
 
@@ -4730,7 +4906,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--freeze", action="store_true", help="save the read; refuses if one was saved already")
     p.add_argument("--json", action="store_true", help="print the whole read as JSON")
     p.add_argument("--facts-cache", type=Path, default=None,
-                   help="l3, l8: pickle to reuse EDGAR facts across runs (one file per study)")
+                   help="l3, l8, l11, l18, l20: pickle to reuse EDGAR facts across runs (one file per study; "
+                        "L18 and L20 may read each other's through --facts-peer-cache)")
+    p.add_argument("--facts-peer-cache", type=Path, default=None,
+                   help="l20: L18's dated EDGAR facts cache, read only (used only when it was fetched for this read's "
+                        "own --end)")
     p.add_argument("--events-cache", type=Path, default=None,
                    help="l7, l13, l15: pickle to reuse FMP /earnings rows across runs (never the earnings_events "
                         "table; L13 and L15 read the same rows and cache kind as L7)")
@@ -4742,7 +4922,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--dividends-cache", type=Path, default=None,
                    help="l16: pickle to reuse FMP /dividends rows across runs")
     p.add_argument("--released-failed-symbols", default=None, metavar="SYM[,SYM...]",
-                   help="l15, l16: names whose fetch keeps failing and that the operator released (lab_scheduler "
+                   help="l15, l16, l18, l20: names whose fetch keeps failing and that the operator released (lab_scheduler "
                         "--release-failed): not fetched, counted as having no rows, listed in the report. A read "
                         "takes exactly the names its frozen coverage lists")
     p.add_argument("--insider-export", type=Path, default=None, metavar="CSV",
@@ -4755,7 +4935,7 @@ def build_parser() -> argparse.ArgumentParser:
                         "l8: E/P coverage by year and sector; l10: insider-count coverage, flags and the STOP rule; "
                         "l11: net-issuance coverage by year and sector and the STOP rule; "
                         "l13: usable-event coverage, the window and each arm's cash days (no EAR); "
-                        "l14 to l16: counts by year, the registered window and the STOP rule. "
+                        "l14 to l16, l18 to l20: counts by year, the registered window and the STOP rule. "
                         "Stops before any return is computed")
     p.add_argument("--guard-window-start", type=_parse_date, default=None, metavar="YYYY-MM-DD",
                    help=("L9's common start (from L9's frozen coverage): guard B's e_t against "
@@ -4822,11 +5002,14 @@ def main(argv: Optional[Sequence[str]] = None, *, fetch: Optional[BarsFetcher] =
     elif args.events_store is not None and args.study not in ("l13", "l15"):
         print("--events-store is for --study l13 and l15", file=sys.stderr)
         return 1
+    elif args.facts_peer_cache is not None and args.study != "l20":
+        print("--facts-peer-cache is for --study l20", file=sys.stderr)
+        return 1
     elif args.events_peer_cache is not None and args.study != "l15":
         print("--events-peer-cache is for --study l15", file=sys.stderr)
         return 1
-    elif args.released_failed_symbols is not None and args.study not in ("l15", "l16"):
-        print("--released-failed-symbols is for --study l15 and l16", file=sys.stderr)
+    elif args.released_failed_symbols is not None and args.study not in RELEASABLE_STUDIES:
+        print(f"--released-failed-symbols is for --study {', '.join(RELEASABLE_STUDIES)}", file=sys.stderr)
         return 1
     elif args.dividends_cache is not None and args.study != "l16":
         print("--dividends-cache is for --study l16", file=sys.stderr)
@@ -5131,6 +5314,45 @@ def main(argv: Optional[Sequence[str]] = None, *, fetch: Optional[BarsFetcher] =
             report = run_l17(data, u, cost_model, n_draws=args.n_draws,
                              gate=None if args.coverage_only else gate,
                              coverage_only=args.coverage_only, guard_start=guard_start)
+        elif args.study in WAVE5_RECIPES:
+            u = price_universe(data, exclusions, ex_sha)
+            facts, sector_map = None, None
+            w5 = Wave5Inputs()
+            if WAVE5_RECIPES[args.study].by_sector:
+                if wave3_refused(released_symbol_problems(released, u["members"], args.facts_cache, args.end,
+                                                          WAVE5_FACTS_KIND, dict)):
+                    return FREEZE_REFUSED_EXIT
+                facts = load_symbol_cache([s for s in u["members"] if s not in released],
+                                          wave5_facts_fetch(value_facts_fetch or edgar_fetch_wave5_facts,
+                                                            args.facts_peer_cache, args.end), args.facts_cache,
+                                          kind=WAVE5_FACTS_KIND, as_of=args.end, keep=lambda v: v is not None)
+                facts.update({s: {} for s in released})
+                fetch_block = {"facts": fetch_failures(facts, u["members"])}
+                if args.freeze and _refuse_freeze(args.study, fetch_block, args.json):
+                    return FREEZE_REFUSED_EXIT
+                w5.facts, w5.sector_of = facts, sector_of if sector_of is not None else l2_sector_map()
+                sector_map = sector_map_record(w5.sector_of, injected=sector_of is not None,
+                                               supplement=L2_SECTOR_SUPPLEMENT_CSV)
+            unit_check = None
+            if args.study == "l19":
+                unit_check = lab_volume_trend.volume_unit_check(data["raw_volume"], data["raw_close"], data["adj_close"])
+                if wave3_refused(l19_volume_problems(unit_check)):
+                    return FREEZE_REFUSED_EXIT
+            run = partial(run_wave5, args.study)
+            if wave3_refused(wave3_input_problems(data, u, args.start, fetch_block, facts, sector_map,
+                                                  study=args.study), {"rows": facts or {}}):
+                return FREEZE_REFUSED_EXIT
+            if (args.coverage_only or args.freeze) and wave3_refused(  # counts only; the schedules are kept in w5
+                    wave5_error_problems(run(data, u, w5, cost_model, coverage_only=True)), {"rows": facts or {}}):
+                return FREEZE_REFUSED_EXIT
+            if wave3_departs(run, w5):
+                return FREEZE_REFUSED_EXIT
+            report = run(data, u, w5, cost_model, n_draws=args.n_draws, gate=gate,
+                         coverage_only=args.coverage_only, guard_start=guard_start)
+            if sector_map is not None:
+                report["sector_map"] = sector_map
+            if unit_check is not None:
+                report["volume_unit_check"] = unit_check
         elif args.study in PRICE_STUDIES:
             u = price_universe(data, exclusions, ex_sha)
             report = run_price_study(args.study, data, u, cost_model, n_draws=args.n_draws,
@@ -5152,7 +5374,7 @@ def main(argv: Optional[Sequence[str]] = None, *, fetch: Optional[BarsFetcher] =
             }
         if fetch_block is not None:
             report["fetch"] = fetch_block
-        if args.study in ("l15", "l16"):
+        if args.study in RELEASABLE_STUDIES:
             report["released_failed_symbols"] = released
         report["data"] = {
             "start": args.start,

@@ -196,6 +196,17 @@ GROUP_ORDER += ("l17",)
 BARS_FAMILY["l17"] = "from2005"
 # --- end L17
 
+# --- Wave 5 (L18 to L20; registered and approved for building 2026-12-26), appended so the entries above stay
+# untouched: last in the order, backtest only (no sleeve), handled like wave 3 (own Holm family, the 200-draw
+# lottery carried in the read, the permanent STOP). All on the from2005 snapshot. L18 and L20 read the same
+# trimmed EDGAR facts, each in its own dated cache; L20 copies what L18's holds for the same end (as L15 does
+# from L13's), so a name is fetched once. One shared file would let one group's fetch undo the other's release.
+GROUP_ORDER += ("l18", "l19", "l20")
+BARS_FAMILY.update({"l18": "from2005", "l19": "from2005", "l20": "from2005"})
+EXTRA_CACHES.update({"l18": ("--facts-cache", "l18_facts"), "l20": ("--facts-cache", "l20_facts")})
+MORE_CACHES["l20"] = (("--facts-peer-cache", "l18_facts"),)
+# --- end wave 5
+
 #: The F1/F2 live shadows as (module, function). F2 (seconds) and F1's bar
 #: top-up go first: behind a long read they could miss the 04:00 ET bulk-job
 #: cut or the 09:30 open. F1's fits (up to an hour) wait for the sleeves.
@@ -222,7 +233,7 @@ def dated_stems(study: str) -> List[str]:
 
 def carries_own_lottery(study: str) -> bool:
     """Whether ``study`` is in a family whose reads carry their own 200-draw lottery
-    (``lab_guards.OWN_LOTTERY_FAMILIES``: waves 2 to 4). Such a study needs no L9 window
+    (``lab_guards.OWN_LOTTERY_FAMILIES``: waves 2 to 5). Such a study needs no L9 window
     or start, takes ``--release-short`` into its pre-freeze check, and has its own
     family's report beside each guards-log line."""
     return lab_guards.carries_own_lottery(bt.STUDY_FILES.get(study))
@@ -235,7 +246,7 @@ RELEASES_FILE = lab_guards.RELEASES_FILE
 #: as having no vendor rows in that group's coverage pass for that ``end``, and in its read.
 FAILED_RELEASES_FILE = "lab_scheduler_failed_releases.json"
 #: Groups whose coverage pass needs one vendor fetch a name, so a name can fail for good.
-FAILED_RELEASE_STUDIES: Tuple[str, ...] = ("l15", "l16")
+FAILED_RELEASE_STUDIES: Tuple[str, ...] = bt.RELEASABLE_STUDIES
 #: A read refused this many passes in a row for the same reasons, on the same end, code and
 #: inputs, is not run again (own-lottery families only: each run rebuilds 200 books).
 REFUSALS_BEFORE_HOLD = 2
@@ -646,7 +657,7 @@ class Scheduler:
         return date.fromisoformat(rec["end"]), None
 
     def stopped(self, study: str) -> bool:
-        """Whether ``study``'s **frozen** coverage triggered its STOP rule (wave 3 only,
+        """Whether ``study``'s **frozen** coverage triggered its STOP rule (waves 3 and 5,
         ``lab_guards.coverage_stop``). The coverage is write-once, so this is permanent: the read
         never runs, whatever is held, released or refetched later. A STOP on a short coverage is
         not final until ``--release-short`` accepts it (it stays held until then). Recorded once
@@ -697,6 +708,8 @@ class Scheduler:
                                       *MORE_CACHES.get(study, ()))]
         if study in bt.SECTOR_MAP_STUDIES:
             paths.append(bt.SECTOR_CSV)
+        if study in bt.WAVE5_RECIPES and study in bt.SECTOR_MAP_STUDIES:
+            paths.append(bt.L2_SECTOR_SUPPLEMENT_CSV)
         out = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() if p.exists() else None for p in paths}
         return {**out, "release_short": json.dumps(self.releases().get(study), sort_keys=True)}
 

@@ -1611,10 +1611,10 @@ pass on broken inputs is refused instead of judged. `lx` below is `l14`, `l15` o
 | "Lab Lx: stopped" | The frozen coverage triggered the study's own STOP rule. The read never runs; the group counts as p = 1 | Nothing. It cannot be undone |
 | "Lab Lx: held", "its STOP rule triggered on it ... not final" | The STOP was counted on a universe short of 500 names, which may have caused it | Read `lab_studies/<study>_coverage.json`. To accept it, which makes the STOP final: `python scripts/lab_scheduler.py --release-short lx`. Otherwise leave it held and have the shortfall looked into; there is no command that redoes a frozen coverage |
 | "Lab Lx: held" without a STOP | As for every group: short coverage | `python scripts/lab_scheduler.py --release-short lx` lets the read run |
-| "Lab Lx: error", "coverage refused ... fetches failed (NAMES)" | Some downloads failed. The end is pinned, so the next pass asks only for those | Wait a few nights. If the same names keep failing (`lab_studies/.coverage_pending_<study>` counts the passes) and you accept them as having no rows: `python scripts/lab_scheduler.py --release-failed l15 --symbols AAA,BBB --reason "delisted, FMP errors"` (L15 and L16 only). It refuses a name that did not fail, and works only before the coverage freezes |
+| "Lab Lx: error", "coverage refused ... fetches failed (NAMES)" | Some downloads failed. The end is pinned, so the next pass asks only for those | Wait a few nights. If the same names keep failing (`lab_studies/.coverage_pending_<study>` counts the passes) and you accept them as having no rows: `python scripts/lab_scheduler.py --release-failed l15 --symbols AAA,BBB --reason "delisted, FMP errors"` (L15, L16, L18 and L20 only). It refuses a name that did not fail, and works only before the coverage freezes |
 | "coverage refused ... below the N% sanity floor", "not one name has ...", "sector map ..." | The input arrived but is mostly unusable: a renamed field, an empty download, a bad `forecasting/data/ticker_sectors.csv` | Have the input or the parser fixed. Each pass downloads L15's or L16's rows again (about 25 MB); to pause that, unload the timer (§5.1), since `--hold` stops only the read |
 | "freeze refused: a wave-3 pre-freeze check failed (...)", "retried next pass" | The read did not match its frozen coverage, or something in it was not measured. Nothing was frozen | Nothing yet; it is tried once more |
-| "freeze refused ... not re-run until one changes" (waves 2 and 3, and L17) | The same refusal twice, on the same code and inputs | Fix the cause; a new commit or changed input runs it again by itself. After a fix it cannot see (bars, disk): `python scripts/lab_scheduler.py --release-refused lx` |
+| "freeze refused ... not re-run until one changes" (waves 2, 3 and 5, and L17) | The same refusal twice, on the same code and inputs | Fix the cause; a new commit or changed input runs it again by itself. After a fix it cannot see (bars, disk): `python scripts/lab_scheduler.py --release-refused lx` |
 
 Each distinct set of coverage reasons is pushed once; repeats are in the last-pass record only.
 To stop a read for any other reason: `python scripts/lab_scheduler.py --hold lx --reason "..."`,
@@ -1623,6 +1623,16 @@ then `--unhold lx`.
 **L17 (2026-12-23)** has no STOP rule and no other new command. "control_undecided" for it means L5's
 eligibility record is missing or unreadable, so L17 was not decided; it is tried again the next night. Never
 write either record by hand.
+
+**Wave 5 (L18 to L20, 2026-12-26).** Backtest only, no paper sleeve, read after L17 on the `from2005` bars, own
+Holm family (m = 3). The wave-3 STOP rules and the wave-3 table above apply, with `lx` = `l18`, `l19` or `l20`.
+L18 and L20 each keep their own EDGAR facts cache (`l18_facts_<end>.pkl`, `l20_facts_<end>.pkl`); L20 copies what
+L18's holds for the same end, so a name is normally fetched once. A pass that could not read more than 1% of the names
+(status `error`) is refused and retried, never frozen as a STOP. L19's pass is
+refused when the vendor's volume looks already split-adjusted (`volume_unit_check`): bring that one to a developer.
+`--release-failed` also takes `l18` and `l20`; L19 reads prices and volume only and takes none. A coverage pass
+or read is also refused when, on average, under half of a month's universe members have any usable input (a
+filing with facts for L18 and L20, a session with volume for L19).
 
 **See what would run:** `python scripts/lab_scheduler.py --dry-run` (runs, writes and pushes
 nothing). **Turn it off:** unload the timer (§5.1). **Run now:**
