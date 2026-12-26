@@ -137,7 +137,7 @@ robin_stocks>=3.1.0
 # Optional: install transformers for FinBERT neural headline sentiment in
 # signals/news_catalyst.py.  Requires either PyTorch or TensorFlow backend.
 # Without it, a built-in keyword lexicon is used automatically (no crash).
-transformers>=5.10.0  # floor raised past the PYSEC-2023..2026 transformers advisories (pip-audit/Dependabot, 2026-11-18)
+transformers>=5.25.0  # floor raised past the transformers advisories (pip-audit/Dependabot, 2026-11-18; CVE-2026-145808, 2026-12-26)
 # PyTorch backend: powers FinBERT neural headline sentiment in signals/news_catalyst.py
 # (via transformers). CPU wheel is resolved automatically by pip across macOS and Linux x86_64/arm64.
 torch>=2.13.0  # floor raised past the PYSEC-2024..2026 torch advisories (pip-audit/Dependabot, 2026-11-18)
@@ -158,7 +158,7 @@ tabulate
 # these is imported directly; each pins the lowest release that clears every
 # advisory reported against the version the venv had. Raise, never lower.
 anyio>=4.14.2      # via httpx, mcp, openai, anthropic, starlette
-filelock>=4.2.1    # via torch, huggingface_hub
+filelock>=4.3.0    # via torch, huggingface_hub
 msgpack>=1.2.3     # via CacheControl (pip-audit)
 pyjwt>=2.15.0      # via mcp
 pip>=26.2          # the venv's own installer (uv venv --seed keeps it)
