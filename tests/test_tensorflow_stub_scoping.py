@@ -18,6 +18,8 @@ import importlib.machinery
 import importlib.util
 from pathlib import Path
 
+import pytest
+
 
 def _tensorflow_on_disk() -> bool:
     return importlib.machinery.PathFinder.find_spec("tensorflow") is not None
@@ -71,6 +73,7 @@ def _writes_sys_modules(stmt) -> bool:
     return False
 
 
+@pytest.mark.repo_guard
 def test_no_test_module_writes_sys_modules_at_module_level():
     """A module-level write is never undone, and collection runs every test
     module's top-level code before any test, so it reaches every later test in

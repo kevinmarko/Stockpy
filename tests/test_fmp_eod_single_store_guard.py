@@ -162,6 +162,7 @@ def test_job_call_detector():
 
 # -- the guards ---------------------------------------------------------------
 
+@pytest.mark.repo_guard
 def test_no_module_outside_the_allowlist_touches_fmp_eod():
     found: Dict[str, List[Tuple[int, str]]] = {}
     for path in _production_files():
@@ -180,6 +181,7 @@ def test_no_module_outside_the_allowlist_touches_fmp_eod():
             assert len(calls) == pinned, f"{rel}: {len(calls)} EOD call sites, pinned at {pinned}: {found[rel]}"
 
 
+@pytest.mark.repo_guard
 def test_fmp_client_holds_the_only_requests_get_to_fmp():
     src = (REPO_ROOT / "data" / "fmp_client.py").read_text(encoding="utf-8")
     tree = ast.parse(src)
@@ -205,6 +207,7 @@ def test_fmp_client_holds_the_only_requests_get_to_fmp():
                     pytest.fail(f"{rel}:{node.lineno} names FMP's host outside data/fmp_client.py")
 
 
+@pytest.mark.repo_guard
 def test_studies_use_only_the_offline_store_api():
     offenders = {}
     for path in _production_files():

@@ -573,6 +573,7 @@ def test_real_faiss_is_blocked_in_this_process():
     assert _faiss_available() is False
 
 
+@pytest.mark.repo_guard
 def test_no_test_module_imports_faiss_outside_the_subprocess_classes():
     """AST guard: the only faiss imports under tests/ are inside this file's
     real-faiss classes (which run in the child) and the blocked-import check

@@ -2660,6 +2660,11 @@ Since 2026-11-25 this run is part of the pre-merge gate (CLAUDE.md, "Verificatio
 PRs merge on targeted tests plus `--profile quick`, and this nightly run is where the full suite
 catches what those miss, so it must be installed on the Mac that tracks `main`, and a red run is
 fixed before more runtime PRs merge.
+Since 2026-12-26 `--profile quick` also runs the tree-wide guard tests (step `repo-guards`: the tests
+marked `repo_guard`, two workers, no suite lock, about 2 minutes on a 4-core cloud session). No changed
+module maps to such a test, so a runtime PR could merge with one red, as happened that day. A new guard
+gets `@pytest.mark.repo_guard` and its file goes in `REPO_GUARD_TESTS` in `scripts/local_ci.py`;
+`tests/test_local_ci.py` fails when the two disagree.
 Like every `local_ci.py` run, its pytest suite takes the machine-wide suite lock
 (`<LOCAL_DATA_ROOT>/locks/local_ci_suite.lock`), so if a PR gate is still running at 20:30 the
 nightly run waits for it instead of running a second suite beside it.

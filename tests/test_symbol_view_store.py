@@ -71,6 +71,7 @@ def test_symbol_view_store_readonly_enforcement():
         readonly_store.record_view("MSFT")
 
 
+@pytest.mark.repo_guard
 def test_symbol_view_store_import_guard():
     """Ensure symbol_view_store is never imported by sizing, signals, or execution."""
     src_dir = Path(__file__).parent.parent

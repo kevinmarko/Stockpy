@@ -225,6 +225,7 @@ _ALLOWED_READERS = {"settings.py", "settings_keysets.py", "shared/env_io.py", "m
                     "execution/validation_owner.py"}
 
 
+@pytest.mark.repo_guard
 def test_only_the_paper_path_and_its_writers_name_the_key():
     named = set()
     for path in iter_repo_files("*.py", _REPO):

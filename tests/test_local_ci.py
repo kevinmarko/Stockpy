@@ -65,15 +65,16 @@ class FakeRunner:
             argv = argv[1:]
             while argv and "=" in argv[0] and not argv[0].startswith("/"):
                 argv = argv[1:]
-        # The worker count is filled in at run time; map it back to the table's placeholder.
-        argv = [local_ci.WORKERS_TOKEN if i and argv[i - 1] == "-n" else a for i, a in enumerate(argv)]
-        text = " ".join(argv)
+        # A worker count filled in at run time maps back to the table's placeholder; a step with a
+        # fixed count (repo-guards) matches as written.
+        filled = [local_ci.WORKERS_TOKEN if i and argv[i - 1] == "-n" else a for i, a in enumerate(argv)]
+        texts = (" ".join(argv), " ".join(filled))
         for coverage in (True, False):
             for step in local_ci.build_steps(python=sys.executable, coverage=coverage,
                                              site_packages=sysconfig.get_paths()["purelib"]):
-                if " ".join(step.cmd) == text:
+                if " ".join(step.cmd) in texts:
                     return step.id
-        return text
+        return texts[0]
 
     def __call__(self, cmd, timeout, cwd) -> int:
         self.calls.append(tuple(cmd))
@@ -859,3 +860,47 @@ def test_second_ctrl_c_during_the_sigint_grace_still_kills_the_group(monkeypatch
         if proc.poll() is None:
             os.killpg(proc.pid, signal.SIGKILL)
             proc.wait()
+
+
+class TestRepoGuards:
+    """Tree-wide guards belong to no changed module, so the quick gate runs them by marker."""
+
+    #: Files that match the scan signs below but are not repo-wide guards, with the reason.
+    NOT_GUARDS = {
+        "test_hook_verify_cache.py": "lists files of a temporary git repo it builds",
+        "test_preflight.py": "mocks the ls-files call of the check it tests",
+    }
+    #: How a test file says it reads the whole tree (built so this file does not match itself).
+    SCAN_SIGNS = ("iter_repo" + "_files(", '"ls' + '-files"', "ls" + " -files", 'rglob("*' + '.py")',
+                  'rglob("test_*' + '.py")')
+
+    MARKED = re.compile(r"^\s*@pytest\.mark\.repo_guard\b", re.M)
+
+    def test_the_quick_gate_runs_the_marked_guards(self):
+        step = {s.id: s for s in _steps()}["repo-guards"]
+        assert step.profiles == ("quick",)  # "pr" already runs them in the offline suite
+        assert step.cmd[step.cmd.index("-m", 2) + 1] == "repo_guard"
+        assert set(local_ci.REPO_GUARD_TESTS) <= set(step.cmd)
+        # A fixed, small worker count and no suite lock: a quick run must never wait behind a suite.
+        assert step.cmd[step.cmd.index("-n") + 1] == "2" and not step.heavy
+
+    @pytest.mark.repo_guard
+    def test_the_gate_lists_exactly_the_files_that_have_a_guard(self):
+        """The step names its files (collecting all of tests/ to select by marker costs minutes)."""
+        marked = {f"tests/{p.name}" for p in (REPO_ROOT / "tests").glob("test_*.py")
+                  if self.MARKED.search(p.read_text(encoding="utf-8"))}
+        assert set(local_ci.REPO_GUARD_TESTS) == marked
+        assert list(local_ci.REPO_GUARD_TESTS) == sorted(local_ci.REPO_GUARD_TESTS)
+
+    @pytest.mark.repo_guard
+    def test_every_whole_tree_scanner_is_marked(self):
+        unmarked = []
+        for path in sorted((REPO_ROOT / "tests").glob("test_*.py")):
+            text = path.read_text(encoding="utf-8")
+            scans = any(sign in text for sign in self.SCAN_SIGNS)
+            if scans and not self.MARKED.search(text) and path.name not in self.NOT_GUARDS:
+                unmarked.append(path.name)
+        assert not unmarked, (
+            "these test files scan the tree; mark the scanning test @pytest.mark.repo_guard "
+            f"(or add the file to NOT_GUARDS with a reason): {unmarked}"
+        )

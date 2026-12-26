@@ -12,9 +12,12 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
+@pytest.mark.repo_guard
 def test_claude_md_and_agents_md_are_byte_identical():
     claude_md = (_REPO_ROOT / "CLAUDE.md").read_text(encoding="utf-8")
     agents_md = (_REPO_ROOT / "AGENTS.md").read_text(encoding="utf-8")

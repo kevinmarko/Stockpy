@@ -20,6 +20,8 @@ from pathlib import Path
 
 from tests._repo_walk import REPO_ROOT, iter_repo_files
 
+import pytest
+
 _SELF = Path(__file__).resolve()
 
 
@@ -52,6 +54,7 @@ def test_guard_detects_the_bare_form_and_accepts_closing():
     assert _offenders(ok) == []
 
 
+@pytest.mark.repo_guard
 def test_no_test_opens_sqlite_with_a_bare_with_block():
     bad = []
     for path in iter_repo_files("*.py", REPO_ROOT / "tests"):

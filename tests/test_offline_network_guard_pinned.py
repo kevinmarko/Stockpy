@@ -295,6 +295,7 @@ def test_guard_module_predicate_reads_the_closest_network_marker():
     assert guard_module_problems(_GUARD_MODULE.read_text(encoding="utf-8")) == []
 
 
+@pytest.mark.repo_guard
 def test_no_test_module_opts_in_to_the_guard_by_hand():
     offenders = []
     for path in sorted(_TESTS_DIR.rglob("*.py")):
@@ -309,6 +310,7 @@ def test_no_test_module_opts_in_to_the_guard_by_hand():
     )
 
 
+@pytest.mark.repo_guard
 def test_modules_that_make_live_vendor_calls_are_network_marked():
     offenders = []
     seen_allowlisted = set()

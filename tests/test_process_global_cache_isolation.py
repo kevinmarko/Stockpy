@@ -277,6 +277,7 @@ def _inventory() -> frozenset:
     return frozenset(found)
 
 
+@pytest.mark.repo_guard
 def test_the_detector_finds_the_known_caches():
     """Self-check: if the AST detector stops finding these, the classification test below is vacuous."""
     found = _inventory()
@@ -290,6 +291,7 @@ def test_the_detector_finds_the_known_caches():
         assert known in found, f"inventory no longer detects {known}"
 
 
+@pytest.mark.repo_guard
 def test_every_module_global_cache_is_classified():
     found = _inventory()
     classified = RESETTABLE_NAMES | set(CLASSIFIED_BENIGN)

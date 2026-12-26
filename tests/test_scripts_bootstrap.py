@@ -127,6 +127,7 @@ def _source_calls_bootstrap(tree: ast.Module) -> bool:
     return False
 
 
+@pytest.mark.repo_guard
 @pytest.mark.parametrize(
     "script_path", _SCRIPT_FILES, ids=[p.name for p in _SCRIPT_FILES]
 )
@@ -154,6 +155,7 @@ def test_script_calls_bootstrap(script_path: Path) -> None:
     )
 
 
+@pytest.mark.repo_guard
 def test_at_least_one_script_file_was_found() -> None:
     """Sanity guard against the parametrized test above silently collecting
     zero cases (e.g. scripts/ moved, glob pattern typo'd) and reporting a

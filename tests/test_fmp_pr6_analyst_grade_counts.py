@@ -421,6 +421,7 @@ class TestReportMergesDaemonRows:
 # 6. forward-archive guard
 # ---------------------------------------------------------------------------
 
+@pytest.mark.repo_guard
 def test_no_scoring_dto_or_signal_file_reads_the_analyst_archive():
     from tests._repo_walk import iter_repo_files
 

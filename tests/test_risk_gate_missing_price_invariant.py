@@ -202,6 +202,7 @@ def _risk_context_builders(root: Path = REPO_ROOT) -> set:
 
 
 class TestEveryRiskContextBuilderIsReviewed:
+    @pytest.mark.repo_guard
     def test_no_unreviewed_builder(self):
         unreviewed = _risk_context_builders() - set(_REVIEWED_RISK_CONTEXT_BUILDERS)
         assert not unreviewed, (
@@ -211,6 +212,7 @@ class TestEveryRiskContextBuilderIsReviewed:
             "(docs/known_issues/risk_gate_missing_price_asymmetry_2026_11.md)."
         )
 
+    @pytest.mark.repo_guard
     def test_no_stale_allowlist_entry(self):
         stale = set(_REVIEWED_RISK_CONTEXT_BUILDERS) - _risk_context_builders()
         assert not stale, f"{sorted(stale)} no longer build a RiskContext: remove or update the entry"

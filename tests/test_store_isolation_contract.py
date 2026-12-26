@@ -184,6 +184,7 @@ def _is_sql_backed(rel_path: Path) -> bool:
     return "resolve_database_url" in text
 
 
+@pytest.mark.repo_guard
 def test_every_store_file_is_classified() -> None:
     """Every *_store.py file is either SQLAlchemy/db_config-backed
     (auto-detected) or explicitly exempted in NON_SQL_STORES with a reason.
@@ -343,6 +344,7 @@ def _check_store_class(rel_path: Path, cls_node: ast.ClassDef) -> List[str]:
     return problems
 
 
+@pytest.mark.repo_guard
 def test_sql_backed_store_init_resolves_via_db_config() -> None:
     """Every SQLAlchemy-backed store's __init__ resolves its default DB
     location via db_config.resolve_database_url(), never a hardcoded
@@ -507,6 +509,7 @@ def _collect_sql_store_classes() -> Dict[str, str]:
     return result
 
 
+@pytest.mark.repo_guard
 def test_bare_construction_in_tests_has_isolation_evidence() -> None:
     """Every DIRECT, implicit (no explicit db_url=/db_path=/sqlite_path=)
     construction of a SQL-backed store class anywhere under tests/ is
