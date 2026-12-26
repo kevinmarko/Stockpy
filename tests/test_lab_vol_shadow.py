@@ -41,6 +41,18 @@ def symbol_bars(seed: int = 3, start: str = "2012-01-03", end: str = "2016-12-30
     return rp.SymbolBars(closes, closes, pd.DatetimeIndex(frame.index))
 
 
+@pytest.fixture(autouse=True)
+def _night_is_the_clock(monkeypatch):
+    """The stage takes max(real clock, scheduler.now_utc). Pin the real side to the
+    past so the night under test decides, on whatever date the suite runs."""
+    class _Past(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime(2000, 1, 1, tzinfo=tz)
+
+    monkeypatch.setattr(vs, "datetime", _Past)
+
+
 # -- the numbers --------------------------------------------------------------
 
 def test_a_past_origin_equals_the_replays_numbers():
@@ -321,3 +333,20 @@ def test_one_failing_shadow_is_an_error_event_and_the_other_still_runs(tmp_path,
     sched = ls.Scheduler(output_dir=tmp_path, cache_dir=tmp_path, now_utc=night(GRID[0]))
     sched.run_shadow_stages(ls.SHADOWS_EARLY[:1] + ls.SHADOWS_LATE)
     assert [(e.study, e.kind) for e in sched.events] == [("forecast_band_shadow", "error"), ("f1", "shadow_recorded")]
+
+
+def test_a_night_replayed_after_the_next_open_writes_nothing(world, monkeypatch):
+    """The real clock wins over the night's own time: no forecast for a day already seen."""
+    d = GRID[0]
+    world.seed()
+    late = vs._deadline(d.date()).astimezone(timezone.utc) + timedelta(minutes=1)
+
+    class _Late(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return late.astimezone(tz)
+
+    monkeypatch.setattr(vs, "datetime", _Late)
+    events = vs.scheduler_stage(world.scheduler(night(d)))
+    assert [e.kind for e in events] == ["waiting"] and "next session has opened" in events[0].detail
+    assert world.rows() == []

@@ -123,3 +123,17 @@ The nightly of 2026-12-25 was red on two tests; neither is a product defect.
   It and its two siblings now wait up to 30 s; the poll still returns as soon as the run appears.
 
 With a Friday-night clock and a timer thread woken 3 s late, the old versions failed and the new ones pass.
+
+## Follow-up: two date bombs found by running the suite on a later clock (2026-12-26)
+Found by running the offline suite (`-m "not network and not slow"`) with the process clock moved to Friday
+2027-01-08 20:30 ET (`time-machine`, ticking). Both passed on the day they were found; neither is a product defect.
+
+* `test_fmp_pr6_analyst_grade_counts.py` passed a fixed `as_of` of 2026-12-31 while its rows are stamped with the wall
+  clock, so the rows would count as future data: two tests would have failed from the evening of 2026-12-30 ET.
+  `as_of` is now one day after "now".
+* `test_lab_vol_shadow.py` drives nights in January 2027, but the stage takes `max(real clock, scheduler.now_utc)`:
+  six tests would have failed from 2027-01-07 09:30 ET. An autouse fixture now pins the real side to the past. No test
+  covered the real-clock guard itself (every night was in the future), so one was added.
+
+To repeat such a run, note that files written during it keep real mtimes and subprocesses (`bash`, `find -mmin`) keep
+the real clock. On a clock 13 days ahead those two effects produced 60 of the 68 failures, all false.

@@ -1027,6 +1027,14 @@ def _apply_lab_registry(row: Dict[str, Any], p: Mapping[str, Any], today: Any, t
                                 else f"paper from {start}" + (f" ({status.get('reason')})" if status.get("reason") else ""))
     elif p.get("role") == ROLE_CONTROL and control is None:
         row["status"], row["status_reason"] = "control", "a lab control arm"
+    elif row["n_closed"] == 0 and row["n_open"] == 0:
+        # The lab is running and this arm has never traded: it collects nothing yet (an undecided
+        # group, one whose first fill day is still ahead, or one its gate keeps out).
+        cond = p.get("paper_condition")
+        row["status"] = "not_started"
+        row["status_reason"] = (f"{study} {p['start_rule']}" + (f", {cond}" if cond else "")
+                                if not start and p.get("start_rule")
+                                else f"{study}: {p.get('arm')} has no paper trade yet; paper from {start}" + (f" {cond}" if cond else ""))
 
 
 def _ledgers(po_err: Optional[str], lab: Optional[Mapping[str, Any]], lab_err: Optional[str],

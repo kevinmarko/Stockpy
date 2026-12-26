@@ -676,7 +676,8 @@ def test_pilots_read_helpers_stay_dependency_light(module_name):
         # (lazy, function-local) and reads the stdlib-only execution.lab_registry; datetime
         # the timestamps. O1 and A1 come from their own status functions (execution.*);
         # shared.market_hours the ET session date.
-        allowed = allowed | {"datetime", "execution", "pilots", "shared"}
+        # data.eod_bar_store (lazy, inside a function, mode=ro) is the price checks.
+        allowed = allowed | {"data", "datetime", "execution", "pilots", "shared"}
     if module_name == "lab_backtest_results":
         # The scoreboard's finished lab backtests and the F1/F2 rows: stdlib plus lazy,
         # function-local execution.lab_eligibility. No store, no engine.

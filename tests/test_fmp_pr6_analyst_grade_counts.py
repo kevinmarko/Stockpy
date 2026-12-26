@@ -364,7 +364,7 @@ class TestReportMergesDaemonRows:
     def test_grade_revision_from_daemon_rows(self, rev_store, daemon_store):
         self._three_days(daemon_store)
         rep = ar.revision_report(rev_store, ["AAPL"], days=30,
-                                 as_of=datetime(2026, 12, 31, tzinfo=timezone.utc))
+                                 as_of=datetime.now(timezone.utc) + timedelta(days=1))
         grades = rep["symbols"]["AAPL"]["grades"]
         assert grades["status"] == "ok" and grades["changed"] is True
         assert grades["net_change"]["grade_strong_buy"] == {"from": 5, "to": 7, "delta": 2}
@@ -385,7 +385,7 @@ class TestReportMergesDaemonRows:
         for day, tc in (("2026-11-10", 100.0), ("2026-11-11", 110.0)):
             daemon_store.upsert_analyst_snapshot("AAPL", day, target_consensus=tc, source="fmp")
         rep = ar.revision_report(rev_store, ["AAPL"], days=30,
-                                 as_of=datetime(2026, 12, 31, tzinfo=timezone.utc))
+                                 as_of=datetime.now(timezone.utc) + timedelta(days=1))
         sym = rep["symbols"]["AAPL"]
         assert sym["grades"]["status"] == "insufficient_history"
         assert sym["target"]["status"] == "ok" and sym["target"]["changed"] is True
@@ -413,7 +413,7 @@ class TestReportMergesDaemonRows:
     def test_no_row_is_ever_reported_from_one_snapshot(self, rev_store, daemon_store):
         _daemon_row(daemon_store, "2026-11-10", strong_buy=5)
         rep = ar.revision_report(rev_store, ["AAPL"], days=30,
-                                 as_of=datetime(2026, 12, 31, tzinfo=timezone.utc))
+                                 as_of=datetime.now(timezone.utc) + timedelta(days=1))
         assert rep["symbols"]["AAPL"]["grades"]["status"] == "insufficient_history"
 
 
