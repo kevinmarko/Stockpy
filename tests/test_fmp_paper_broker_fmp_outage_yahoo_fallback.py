@@ -686,6 +686,9 @@ class TestSettingsAndGuard:
             "is_outage",
         }
         allowed = {"execution/fmp_paper_broker.py", "settings.py", "shared/env_io.py"}
+        # The lab's edge read reports which past fills carry the source tag (lab_README, 2026-12-01: every read says so).
+        # It reads the tag only; the setting, the fallback method and is_outage stay forbidden there.
+        reads_the_tag = {("scripts/paper_study_reads.py", "YAHOO_FMP_UNAVAILABLE_SOURCE")}
         offenders = []
         for path in iter_repo_files("*.py"):
             rel = path.relative_to(REPO_ROOT).as_posix()
@@ -707,6 +710,6 @@ class TestSettingsAndGuard:
                     ident = node.attr
                 elif isinstance(node, ast.Constant) and isinstance(node.value, str):
                     ident = node.value
-                if ident in names:
+                if ident in names and (rel, ident) not in reads_the_tag:
                     offenders.append(f"{rel}: {ident}")
         assert offenders == []
