@@ -231,7 +231,9 @@ including arch's forecast backcast; the band reuses `ForecastingEngine.shrink_dr
 drift shift and the ledger's widening-factor rule), pinned by parity and lookahead tests. The
 runner has `--coverage-only` and `--read` (refused before 2027-01-15, each study frozen once to
 `OUTPUT_DIR/lab_studies/<file>_replay.json`). Method: the 2026-12-23 notes in
-`docs/experiments/f1_volatility.md` and `f2_bands.md`. `gjr_origin_path` refits at every scored
+`docs/experiments/f1_volatility.md` and `f2_bands.md`. Every GJR fit and the Monte Carlo drift see the
+last 504 calendar days (`GARCH_WINDOW_DAYS`, `window_start`), the daemon's served window (amendment of
+2026-12-27; it was 504 sessions). `gjr_origin_path` refits at every scored
 origin (F1); `gjr_path` refits monthly and filters daily (F2). The runner refuses to freeze a broken
 run on counts alone (`broken_run`) and pins the first read's candidate list for both studies.
 

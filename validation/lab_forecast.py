@@ -11,7 +11,7 @@ Pure rules for the two forecast replays:
   published today?
 
 Every choice here is the one fixed in those files, including their dated notes
-of 2026-12-23, written before any price data was read. No database, no
+of 2026-12-23 and 2026-12-27, written before any price data was read. No database, no
 network. Everything computed for day ``t`` uses data up to ``t`` only (and,
 for feedback, outcomes that fell due before ``t``);
 ``tests/test_lab_forecast.py`` pins that with perturbation tests.
@@ -29,8 +29,12 @@ import pandas as pd
 
 TRADING_DAYS = 252.0
 
-#: Sessions of closes a GJR fit sees (the daemon fetches two years).
-GARCH_WINDOW = 504
+#: CALENDAR days of closes a GJR fit and the Monte Carlo drift see, the fit day
+#: included: the window the daemon serves (``data/bars_window.py``; 344 to 351
+#: sessions). Fixed here, not read from settings, so a later settings change
+#: cannot move a registered study. It was 504 SESSIONS until the amendment of
+#: 2026-12-27.
+GARCH_WINDOW_DAYS = 504
 #: The production estimator's floors (``volatility/garch.py``).
 GARCH_MIN_CLOSES = 22
 GARCH_MIN_RETURNS = 10
@@ -139,6 +143,13 @@ def month_start_positions(dates: pd.DatetimeIndex) -> List[int]:
     return [0] + [i for i in range(1, len(dates)) if key[i] != key[i - 1]]
 
 
+def window_start(dates: pd.DatetimeIndex, pos: int) -> int:
+    """Position of the first bar the live engine would read on ``dates[pos]``:
+    the first one dated on or after that day minus :data:`GARCH_WINDOW_DAYS`
+    calendar days (``HistoricalStore._bars_lookback_cutoff``)."""
+    return int(dates.searchsorted(dates[pos] - pd.Timedelta(days=GARCH_WINDOW_DAYS), side="left"))
+
+
 # ---------------------------------------------------------------------------
 # GJR-GARCH: the live estimator (F1 refits at every origin, F2 monthly)
 # ---------------------------------------------------------------------------
@@ -201,13 +212,16 @@ def _simple_returns_pct(c: np.ndarray) -> np.ndarray:
     return x
 
 
-def _fit_and_filter(path: GjrPath, x: np.ndarray, m0: int, m1: int, stats: Optional[Dict[str, int]],
+def _fit_and_filter(path: GjrPath, x: np.ndarray, dates: pd.DatetimeIndex, m0: int, m1: int,
+                    stats: Optional[Dict[str, int]],
                     fit: Callable[[np.ndarray], Optional[Dict[str, float]]]) -> None:
-    """Fit on the :data:`GARCH_WINDOW` closes ending at ``m0`` and fill ``path``
+    """Fit on the live window ending at ``m0`` (:func:`window_start`) and fill ``path``
     for positions ``m0 .. m1 - 1`` with those parameters held."""
-    lo = max(1, m0 - GARCH_WINDOW + 2)
+    lo = window_start(dates, m0) + 1  # the window's first close has no return
     window = x[lo:m0 + 1]
-    if m0 + 1 < GARCH_MIN_CLOSES or window.size < GARCH_MIN_RETURNS:
+    # Closes INSIDE the window, as live counts them: a name back from a long halt
+    # can have plenty of history and almost none of it recent.
+    if window.size + 1 < GARCH_MIN_CLOSES or window.size < GARCH_MIN_RETURNS:
         return
     params = fit(window)
     if stats is not None:
@@ -239,8 +253,8 @@ def _fit_and_filter(path: GjrPath, x: np.ndarray, m0: int, m1: int, stats: Optio
 def gjr_path(closes: np.ndarray, dates: pd.DatetimeIndex, first_pos: int = 0,
              stats: Optional[Dict[str, int]] = None) -> GjrPath:
     """F2's daily path. At the first bar of each month (from the month holding
-    ``first_pos``) the model is refitted on the last :data:`GARCH_WINDOW`
-    closes; the parameters are then held and the variance updated daily with
+    ``first_pos``) the model is refitted on the live window
+    (:func:`window_start`); the parameters are then held and the variance updated daily with
     that month's returns. Position ``t`` uses closes up to ``t`` only."""
     c = np.asarray(closes, dtype=float)
     path = _empty_path(c.size)
@@ -249,11 +263,12 @@ def gjr_path(closes: np.ndarray, dates: pd.DatetimeIndex, first_pos: int = 0,
     for k, m0 in enumerate(starts):
         m1 = starts[k + 1] if k + 1 < len(starts) else c.size
         if m1 > first_pos:
-            _fit_and_filter(path, x, m0, m1, stats, fit_gjr)
+            _fit_and_filter(path, x, dates, m0, m1, stats, fit_gjr)
     return path
 
 
-def gjr_origin_path(closes: np.ndarray, positions: Sequence[int], stats: Optional[Dict[str, int]] = None,
+def gjr_origin_path(closes: np.ndarray, dates: pd.DatetimeIndex, positions: Sequence[int],
+                    stats: Optional[Dict[str, int]] = None,
                     fit: Optional[Callable[[np.ndarray], Optional[Dict[str, float]]]] = None) -> GjrPath:
     """F1's baseline: the model refitted at every one of ``positions``, as the
     live estimator refits every cycle; NaN elsewhere. A month-old fit loses
@@ -262,7 +277,7 @@ def gjr_origin_path(closes: np.ndarray, positions: Sequence[int], stats: Optiona
     path = _empty_path(c.size)
     x = _simple_returns_pct(c)
     for t in positions:
-        _fit_and_filter(path, x, int(t), int(t) + 1, stats, fit or fit_gjr)
+        _fit_and_filter(path, x, dates, int(t), int(t) + 1, stats, fit or fit_gjr)
     return path
 
 
@@ -475,9 +490,10 @@ def yield_group(y: float) -> str:
 # F2: the two bands
 # ---------------------------------------------------------------------------
 
-def monte_carlo_drift(closes: np.ndarray, yields: np.ndarray, first_pos: int = 0) -> np.ndarray:
+def monte_carlo_drift(closes: np.ndarray, dates: pd.DatetimeIndex, yields: np.ndarray,
+                      first_pos: int = 0) -> np.ndarray:
     """The band centre's daily log drift relative to the day's price, by today's
-    rule: the shrunk mean log return of the last :data:`GARCH_WINDOW` closes,
+    rule: the shrunk mean log return of the live window (:func:`window_start`),
     moved down by the trailing dividend yield. ``h`` times this is the centre of
     an ``h``-day band."""
     from forecasting_engine import ForecastingEngine, clean_log_returns
@@ -486,7 +502,7 @@ def monte_carlo_drift(closes: np.ndarray, yields: np.ndarray, first_pos: int = 0
     out = np.full(n, np.nan)
     series = pd.Series(closes)
     for t in range(max(first_pos, MIN_HISTORY), n):
-        r = clean_log_returns(series.iloc[max(0, t - GARCH_WINDOW + 1):t + 1])
+        r = clean_log_returns(series.iloc[window_start(dates, t):t + 1])
         mu = ForecastingEngine.shrink_drift(float(r.mean()), float(r.std()), len(r))
         if not math.isfinite(mu):
             continue
@@ -567,7 +583,7 @@ def f2_symbol(closes: np.ndarray, ratios: np.ndarray, dates: pd.DatetimeIndex, h
     start = max(warmup_pos, MIN_HISTORY)
     yields = trailing_yield(ratios, dates)
     if drift is None:
-        drift = monte_carlo_drift(closes, yields, start)
+        drift = monte_carlo_drift(closes, dates, yields, start)
     centre = drift * h
     sd = np.sqrt(path.horizon_variance(h))  # sigma_daily * sqrt(h)
     realized = price_log_return(closes, ratios, h)

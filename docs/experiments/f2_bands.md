@@ -150,3 +150,15 @@ shadow keeps running.
   and filtered daily, so "live" above means the live model, not its daily refit. aci's α floor of 0.01 limits its
   widening to about 1.57 times the raw band, while mc's factor may reach 3. If raw coverage is far below 90%, aci can
   lose for that reason alone.
+- 2026-12-27, method amendment (before any data was read; operator decision of 2026-12-27: match the live window).
+  **The GJR fits and the Monte Carlo drift use the last 504 CALENDAR days of closes, that day included (344 to 351
+  sessions), and no longer the last 504 sessions.** Where the notes of 2026-12-23 say "the last 504 sessions", read this.
+  - **Why.** The band is meant to be the live one, and the daemon reads 504 calendar days. The reason in full is in
+    [f1_volatility.md](f1_volatility.md)'s note of this date.
+  - **What it changes.** The replay's `mc` and `aci` bands, which share the same fit and drift. The live shadow stamps the
+    live forecast itself and is not affected. The monthly refit, γ, the widening rule, D, the bootstrap, α, the width guard
+    and the read date are unchanged.
+  - **Measured on synthetic data only** (the same simulated names, 149 origins of 10-day bands, a fixed 348
+    sessions standing in for the calendar window). The raw band's width moves
+    by a median of 5%, and its average width by less than 0.5%. Coverage moves by at most 0.5 points for the raw band and
+    0.5 points for `mc` and `aci`.

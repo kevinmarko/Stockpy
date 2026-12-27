@@ -17,9 +17,56 @@ def _series(n: int = 1100, seed: int = 7):
     return closes, pd.bdate_range("2012-01-02", periods=n)
 
 
+def _live_window(closes, dates, t: int) -> pd.Series:
+    """The bars a cycle on ``dates[t]`` reads: 504 CALENDAR days, spelled out here
+    rather than taken from the module under test."""
+    s = pd.Series(closes[:t + 1], index=dates[:t + 1])
+    return s[s.index >= dates[t] - pd.Timedelta(days=504)]
+
+
 # ---------------------------------------------------------------------------
 # Parity with the live code
 # ---------------------------------------------------------------------------
+
+def test_the_window_is_the_one_the_bar_store_serves(monkeypatch):
+    """Amendment of 2026-12-27: 504 calendar days, not 504 sessions. Compared with
+    the store's own trim on days either side of weekends."""
+    from data import historical_store as hs
+    from data.bars_window import serving_lookback_days
+
+    assert lf.GARCH_WINDOW_DAYS == serving_lookback_days(504) == 504
+    closes, dates = _series(700)
+    for t in range(600, 607):
+        now = (dates[t] + pd.Timedelta(hours=17)).tz_localize("America/New_York")
+        monkeypatch.setattr(hs, "_now_et", lambda now=now: now)
+        served = hs._trim_to_lookback(pd.DataFrame({"Close": closes[:t + 1]}, index=dates[:t + 1]), 504)
+        assert dates[lf.window_start(dates, t)] == served.index[0]
+        assert 355 <= len(served) == t + 1 - lf.window_start(dates, t) <= 362  # weekdays, no holidays
+    assert lf.window_start(dates, 100) == 0  # a short history is used whole
+
+
+def test_a_name_back_from_a_long_halt_is_not_fitted_until_live_would_fit_it():
+    closes, _ = _series(330)
+    before = pd.bdate_range("2012-01-02", periods=300)
+    dates = before.append(pd.bdate_range(before[-1] + pd.Timedelta(days=600), periods=30))
+    stats: dict = {}
+    path = lf.gjr_origin_path(closes, dates, [320, 321], stats)  # the 21st and the 22nd close back
+    assert math.isnan(path.next_var[320]) and np.isfinite(path.next_var[321])
+    assert stats["fits"] == 1
+
+
+def test_a_close_older_than_the_window_changes_neither_the_fit_nor_the_drift():
+    closes, dates = _series(700)
+    t = 650
+    start = lf.window_start(dates, t)
+    yields = np.zeros(closes.size)
+    older, first = closes.copy(), closes.copy()
+    older[start - 1] *= 1.3
+    first[start] *= 1.3  # the window's oldest close is read
+    for fn in (lambda c: lf.gjr_origin_path(c, dates, [t]).next_var[t],
+               lambda c: lf.monte_carlo_drift(c * np.exp(0.003 * np.arange(c.size)), dates, yields, t)[t]):
+        assert fn(older) == fn(closes)
+        assert fn(first) != fn(closes)
 
 def test_gjr_matches_the_live_estimator_on_a_refit_day():
     from volatility.garch import GarchVolatilityEstimator
@@ -27,7 +74,7 @@ def test_gjr_matches_the_live_estimator_on_a_refit_day():
     closes, dates = _series()
     path = lf.gjr_path(closes, dates)
     t = lf.month_start_positions(dates)[30]
-    window = pd.Series(closes[t - lf.GARCH_WINDOW + 1:t + 1], index=dates[t - lf.GARCH_WINDOW + 1:t + 1])
+    window = _live_window(closes, dates, t)
     frame = pd.DataFrame({"Open": window, "High": window, "Low": window, "Close": window, "Volume": 1.0})
     live = GarchVolatilityEstimator().estimate_gjr_garch_fit(frame, horizons=[1, 5, 10, 30])
     assert live["fitted"] is True and bool(path.fitted[t])
@@ -53,8 +100,8 @@ def test_the_replayed_band_is_the_live_monte_carlo_band():
     closes, dates = _series(700)
     yields = np.full(closes.size, 0.07)
     t, h = 650, 10
-    drift = lf.monte_carlo_drift(closes, yields, t)
-    r = clean_log_returns(pd.Series(closes[t - lf.GARCH_WINDOW + 1:t + 1]))
+    drift = lf.monte_carlo_drift(closes, dates, yields, t)
+    r = clean_log_returns(_live_window(closes, dates, t))
     mu = ForecastingEngine.shrink_drift(float(r.mean()), float(r.std()), len(r))
     sigma, scale = 0.013, 1.4
     _, lo, hi = ForecastingEngine.run_monte_carlo(
@@ -106,7 +153,7 @@ def test_perturbing_the_future_leaves_every_earlier_forecast_bit_identical():
         path = lf.gjr_path(c, dates, 500)
         r = lf.log_returns(c)
         yields = lf.trailing_yield(ratios, dates)
-        drift = lf.monte_carlo_drift(c, yields, 500)
+        drift = lf.monte_carlo_drift(c, dates, yields, 500)
         h = 10
         sd = np.sqrt(path.horizon_variance(h))
         err = np.abs(lf.price_log_return(c, ratios, h) - drift * h) / sd
@@ -276,16 +323,16 @@ def test_the_f1_baseline_is_a_fresh_live_fit_at_every_origin_and_sees_no_future(
 
     closes, dates = _series()
     at = [700, 707, 800]
-    path = lf.gjr_origin_path(closes, at)
-    for t in at:  # the live estimator on the two years ending that day
-        window = pd.Series(closes[t - lf.GARCH_WINDOW + 1:t + 1], index=dates[t - lf.GARCH_WINDOW + 1:t + 1])
+    path = lf.gjr_origin_path(closes, dates, at)
+    for t in at:  # the live estimator on the bars the store would serve that day
+        window = _live_window(closes, dates, t)
         frame = pd.DataFrame({"Open": window, "High": window, "Low": window, "Close": window, "Volume": 1.0})
         live = GarchVolatilityEstimator().estimate_gjr_garch_fit(frame, horizons=[5])["term_structure"][5]
         assert path.horizon_variance(5)[t] == pytest.approx(5 * live ** 2 / 252.0, rel=1e-8)
     assert np.isfinite(path.next_var).sum() == len(at)
     moved = closes.copy()
     moved[801:] *= 1.5
-    np.testing.assert_array_equal(path.next_var, lf.gjr_origin_path(moved, at).next_var)
+    np.testing.assert_array_equal(path.next_var, lf.gjr_origin_path(moved, dates, at).next_var)
 
 
 def test_f2_does_not_reject_when_both_bands_are_equally_far_from_90_percent():

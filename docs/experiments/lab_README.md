@@ -1640,3 +1640,6 @@ on one bar series, with a re-score tool) once that lands.
   7. **Paused sleeves.** A safety stop's missed rebalances count as rebalances without a plan (overlap 0): the sleeve did not do
      what its replay did. That is a failed fidelity read, not a verdict on the strategy.
   Also known before any read: the nightly mark books an entry's cost only when the position closes, the replay at once (a few basis points).
+- 2026-12-27, method amendment (F1 and F2, before any data was read; operator decision of 2026-12-27; nothing above is
+  edited). Both replays fit GJR, and F2 its Monte Carlo drift, on the last 504 calendar days of closes, as the live
+  pipeline does, not on 504 sessions. Each study file's note of this date gives the reason and the synthetic measurements.

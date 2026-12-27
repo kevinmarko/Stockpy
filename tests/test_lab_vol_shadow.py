@@ -62,7 +62,7 @@ def test_a_past_origin_equals_the_replays_numbers():
     grid = rp.origin_grid(cal, "2015-03-01", lf.F1_HORIZON, lf.BLEND_LOOKBACK)
     pos = rp.positions(bars, grid, cal, lf.F1_HORIZON, start)
     table = lf.f1_symbol(bars.closes, bars.dates, pos, lf.F1_HORIZON,
-                         lf.gjr_origin_path(bars.closes, pos)).set_index("date")
+                         lf.gjr_origin_path(bars.closes, bars.dates, pos)).set_index("date")
     for day in table.index[[0, 40, -1]]:
         got = vs.forecasts_at(bars, cal, day)
         for model in lf.F1_MODELS:
