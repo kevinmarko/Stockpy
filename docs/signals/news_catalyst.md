@@ -189,8 +189,12 @@ ELSE (transformers ImportError OR FINBERT_ENABLED=False):
         (see _lexicon_softmax — not a calibrated probability distribution).
 ```
 
-The lexicon uses ~80 domain-specific words: "bullish", "beat", "exceeded", "acquisition"
-(positive) vs. "miss", "downgrade", "investigation", "lawsuit" (negative).
+The lexicon uses ~115 domain-specific words: "bullish", "beat", "exceeds", "acquisition"
+(positive) vs. "miss", "downgrade", "investigation", "lawsuit" (negative). No word is in both
+lists (`test_word_lists_do_not_overlap`): "guidance" is in neither, so the verb decides
+("raises guidance" +1, "cuts guidance" −1). Known limits: words are matched exactly and without
+context, so "oil price drops help airline" scores −1, and a hyphenated word is one token
+("record-breaking" scores 0).
 
 Both paths ultimately collapse to a directional score ∈ [−1, +1] via
 `positive − negative` net probability mass (`_distribution_to_signed`) wherever a single
