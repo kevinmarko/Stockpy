@@ -1659,3 +1659,14 @@ on one bar series, with a re-score tool) once that lands.
      At least 200 observations are needed; with fewer the read waits.
   6. **Outcomes.** `drop` (paper d_t significantly negative, or fidelity failed twice), else `adopt` (item 4), else `inconclusive`.
      `adopt` changes nothing by itself: it is a proposal for the operator, as under "Promotion".
+- 2026-12-27, second note on the 12-month edge read (before any edge read; from an independent review; nothing above is edited).
+  7. **The window ends on the due date**, however late the read runs. If that window holds fewer than 200 observations, it ends at
+     the 200th. A read delayed by an unsettled fidelity read, an unreadable input or a Mac that was off gains no days.
+  8. **Correction to item 6 above.** For paper, "Promotion" was replaced by the amendment of 2026-11-27 (item 2): a passing arm
+     becomes an `adopted/<study>/<arm>` sleeve automatically. That registered rule stands. Its machinery (`lab_adoptions`) is not
+     built yet, so the read only records `adopt`.
+  9. **Reported beside the read, deciding nothing**, for each of the two sleeves: sessions in the window spent paused by a safety
+     stop (from the session after the stop through the un-pause day); fills priced by Yahoo during an FMP outage and their dates;
+     the closed trades of the window, all of them and without those that have a Yahoo-priced leg (the note of 2026-12-01); and
+     rejected sell orders. For L4 also the two items left for the edge read (l4_etf_trend.md, item 17), over L4's window: trend's
+     daily-return correlation with each other group's treatment sleeve, and the max drawdown of the lab's sleeves pooled.

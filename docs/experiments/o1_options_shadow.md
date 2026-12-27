@@ -91,3 +91,5 @@ build would need its own plan and the operator's approval.
 - 2026-12-27: before any trade, the final read (operator decision of 2026-12-27). It reports numbers only and gives no verdict: per
   arm the closed trades, the mean and median of `d_pct` and `d_raw_pct`, and how many were above zero. No test is run. It is computed
   once, when the 24th `put` trade is closed or on 2029-01-31, and covers trades exited up to that day.
+- 2026-12-27 (from a review, before any trade): the read also waits while a trade that expired on or before its cut-off day is
+  still unsettled, so its numbers do not depend on the night it runs.
