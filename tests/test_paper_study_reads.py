@@ -1,0 +1,338 @@
+"""The 12-month edge read, A1's read and O1's read (validation/paper_edge_reads.py, scripts/paper_study_reads.py). Made-up data only."""
+from __future__ import annotations
+
+import json
+import math
+from datetime import date, datetime, timedelta, timezone
+
+import pandas as pd
+import pytest
+
+from execution import lab_eligibility as le
+from execution import lab_sleeve_store, paper_lab_ledger
+from scripts import lab_guards
+from scripts import lab_paper_read as pr
+from scripts import paper_study_reads as ps
+from validation import paper_edge_reads as per
+from validation.lab_stats import LAB_GATE_BASIS
+
+GROUP = "l5_short_term_reversal"
+ARM, EW = f"lab/{GROUP}/losers", "lab/control/equal_weight"
+START, EDGE = date(2027, 1, 4), date(2027, 11, 30)
+
+
+def weekday(d):
+    return d.weekday() < 5
+
+
+def weekdays(a, b):
+    return [a + timedelta(days=i) for i in range((b - a).days + 1) if weekday(a + timedelta(days=i))]
+
+
+def write(path, rec):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(rec))
+
+
+def reader(out, end, **kw):
+    kw.setdefault("options_store", lambda: None)
+    kw.setdefault("agent_cash", lambda: 25000.0)
+    return ps.StudyReader(out, end=end, now_utc=datetime(end.year, end.month, end.day, 23, tzinfo=timezone.utc),
+                          is_trading_day=weekday, **kw)
+
+
+def kinds(events):
+    return [(e.kind, e.push) for e in events]
+
+
+# -- pure rules ---------------------------------------------------------------
+
+def test_a_gap_is_one_observation_over_the_same_sessions():
+    days = ["d1", "d2", "d3", "d4"]
+    a = {"d1": 100.0, "d2": 110.0, "d4": 121.0}
+    b = {"d1": 100.0, "d2": 100.0, "d3": 101.0, "d4": 102.0}
+    d, info = per.paired_returns(a, b, days)
+    assert list(d.index) == ["d2", "d4"]
+    assert list(d) == pytest.approx([0.10, 0.10 - 0.02]) and info == {"gaps": 1, "missing": 1}
+
+
+def stat(mean, p_worse):
+    return {"mean_daily": mean, "p_worse": p_worse}
+
+
+@pytest.mark.parametrize("paper,flags,outcome", [
+    (stat(-0.001, 0.10), {}, "drop"),
+    (stat(-0.001, 0.101), {}, "adopt"),
+    (stat(0.001, 0.99), {}, "adopt"),
+    (stat(0.001, 0.99), {"gate": False}, "inconclusive"),
+    (stat(0.001, 0.99), {"backtest": False}, "inconclusive"),
+    (stat(0.001, 0.99), {"holm": False}, "inconclusive"),
+    (stat(0.001, 0.99), {"lottery": False}, "inconclusive"),
+])
+def test_the_edge_decision(paper, flags, outcome):
+    kw = {"gate": True, "backtest": True, "holm": True, "lottery": True, **flags}
+    assert per.edge_decision(fidelity="passed", paper=paper, **kw)[0] == outcome
+
+
+def test_twice_failed_fidelity_drops_without_paper_data_and_a_pass_needs_it():
+    kw = {"gate": True, "backtest": True, "holm": True, "lottery": True}
+    assert per.edge_decision(fidelity="failed_twice", paper=None, **kw)[0] == "drop"
+    with pytest.raises(ValueError):
+        per.edge_decision(fidelity="passed", paper=None, **kw)
+
+
+@pytest.mark.parametrize("d,passes", [({"mean_daily": 0.001, "p_better": 0.049}, True), ({"mean_daily": 0.001, "p_better": 0.05}, False),
+                                      ({"mean_daily": -0.001, "p_better": 0.01}, False), ({"reason": "short"}, False)])
+def test_the_backtest_condition(d, passes):
+    assert per.backtest_condition({"primary_read": {"d_t": d}})["passes"] is passes
+
+
+def test_the_backtest_condition_reads_alpha_where_that_is_the_metric():
+    rep = {"primary_read": {"metric": "alpha_vs_control", "alpha": {"alpha_daily": 0.001, "p_better": 0.01},
+                            "d_t": {"mean_daily": -1.0, "p_better": 0.9}}}
+    assert per.backtest_condition(rep)["passes"] is True
+
+
+# -- the edge read ------------------------------------------------------------
+
+def daily_marks(arm_step, ew_step=0.0, end=EDGE, start=START, skip=()):
+    rows = []
+    for sid, step in ((ARM, arm_step), (EW, ew_step)):
+        nav = 5000.0
+        for i, d in enumerate(weekdays(start, end)):
+            nav *= 1.0 + (step + 0.001 * math.sin(i) if i else 0.0) if sid == ARM else 1.0 + (step if i else 0.0)
+            if d not in skip:
+                rows.append({"sleeve_id": sid, "session_date": d.isoformat(), "nav": nav, "market_value": 1.0, "cash": 0.0,
+                             "realized_pnl": 0.0, "income_pnl": 0.0, "n_positions": 1, "source": "test"})
+    lab_sleeve_store.insert_marks(rows)
+
+
+@pytest.fixture
+def out(tmp_path, monkeypatch):
+    paper_lab_ledger.ensure_lab_ledger()
+    write(le.group_path(tmp_path, GROUP), {"group": GROUP, "trades": True, "start": START.isoformat(),
+                                           "sleeves": {"losers": ARM}, "edge_read": EDGE.isoformat()})
+    write(pr.read_file(tmp_path, GROUP), {"passes": True, "window_start": START.isoformat()})
+    write(tmp_path / le.STUDIES_DIRNAME / f"{GROUP}_backtest.json",
+          {"study": GROUP, "gate": {"losers": {"deployable": True, "gate_basis": LAB_GATE_BASIS}},
+           "primary_read": {"d_t": {"mean_daily": 0.001, "p_better": 0.001}}})
+    monkeypatch.setattr(lab_guards, "guard_report",
+                        lambda *a, **k: {"groups": {GROUP: {"holm": {"passes": True}, "lottery": {"passes": True}}}})
+    return tmp_path
+
+
+def frozen(out, reading=1):
+    p = ps.edge_file(out, GROUP, reading)
+    return json.loads(p.read_text()) if p.exists() else None
+
+
+def test_nothing_is_computed_before_the_date(out, monkeypatch):
+    daily_marks(0.002)
+
+    def boom(*a, **k):
+        raise AssertionError("an arm was compared before the read date")
+
+    monkeypatch.setattr(per, "paired_returns", boom)
+    monkeypatch.setattr(ps, "read_navs", boom)
+    assert reader(out, EDGE - timedelta(days=1)).run() == [] and frozen(out) is None
+
+
+def test_a_good_arm_is_adopted_once(out):
+    daily_marks(0.002)
+    assert kinds(reader(out, EDGE).run()) == [("read_frozen", True)]
+    rec = frozen(out)
+    assert rec["outcome"] == "adopt" and rec["due"] == EDGE.isoformat() and rec["observations"] == len(weekdays(START, EDGE)) - 1
+    assert reader(out, EDGE + timedelta(days=300)).run() == [] and frozen(out, 2) is None
+
+
+def test_a_bad_paper_arm_is_dropped(out):
+    daily_marks(-0.002)
+    reader(out, EDGE).run()
+    assert frozen(out)["outcome"] == "drop"
+
+
+def test_inconclusive_is_read_again_a_year_later_on_every_day(out, monkeypatch):
+    monkeypatch.setattr(lab_guards, "guard_report",
+                        lambda *a, **k: {"groups": {GROUP: {"holm": {"passes": False}, "lottery": {"passes": True}}}})
+    later = EDGE.replace(year=2028)
+    daily_marks(0.002, end=later)
+    reader(out, EDGE).run()
+    assert frozen(out)["outcome"] == "inconclusive"
+    assert reader(out, later - timedelta(days=1)).run() == [] and frozen(out, 2) is None
+    reader(out, later).run()
+    second = frozen(out, 2)
+    assert second["due"] == later.isoformat() and second["window_start"] == START.isoformat()
+    assert second["observations"] == len(weekdays(START, later)) - 1
+
+
+def test_it_waits_for_the_fidelity_read_and_for_enough_marks(out):
+    pr.read_file(out, GROUP).unlink()
+    daily_marks(0.002, skip=set(weekdays(date(2027, 3, 1), date(2027, 6, 1))))
+    ev = reader(out, EDGE).run()
+    assert kinds(ev) == [("read_waiting", True)] and "fidelity" in ev[0].detail
+    write(pr.read_file(out, GROUP), {"passes": True, "window_start": START.isoformat()})
+    ev = reader(out, EDGE).run()
+    assert kinds(ev) == [("read_waiting", True)] and "of the 200" in ev[0].detail and frozen(out) is None
+    assert kinds(reader(out, EDGE).run()) == [("read_waiting", False)]
+
+
+def test_a_restarted_clock_moves_the_read_and_the_window(out):
+    fix = date(2027, 4, 5)
+    write(pr.read_file(out, GROUP), {"passes": False, "window_start": START.isoformat()})
+    write(pr.restart_file(out, GROUP), {"from": fix.isoformat()})
+    due = EDGE + (fix - START)
+    daily_marks(0.002, end=due)
+    ev = reader(out, EDGE).run()  # the second fidelity read is not there yet
+    assert frozen(out) is None and all(e.kind != "read_frozen" for e in ev)
+    write(pr.read_file(out, GROUP, 2), {"passes": True, "window_start": fix.isoformat()})
+    assert reader(out, due - timedelta(days=1)).run() == []
+    reader(out, due).run()
+    rec = frozen(out)
+    assert rec["window_start"] == fix.isoformat() and rec["observations"] == len(weekdays(fix, due)) - 1
+
+
+def test_a_twice_failed_group_is_dropped_with_no_marks(out):
+    write(pr.read_file(out, GROUP), {"passes": False, "window_start": START.isoformat()})
+    write(pr.restart_file(out, GROUP), {"from": START.isoformat()})
+    write(pr.read_file(out, GROUP, 2), {"passes": False, "window_start": START.isoformat()})
+    reader(out, EDGE).run()
+    assert frozen(out)["outcome"] == "drop" and frozen(out)["paper"] is None
+
+
+def test_a_missing_backtest_read_waits(out):
+    daily_marks(0.002)
+    (out / le.STUDIES_DIRNAME / f"{GROUP}_backtest.json").unlink()
+    ev = reader(out, EDGE).run()
+    assert kinds(ev) == [("read_waiting", True)] and frozen(out) is None
+
+
+# -- A1 ------------------------------------------------------------------------
+
+def a1_marks(out, n, step_picks=0.0, step_twin=0.0, planned=True, nulls=()):
+    from execution import agent_paper as ap
+
+    days, d = [], ap.START_DATE
+    while len(days) < n + len(nulls):
+        if weekday(d):
+            days.append(d)
+        d += timedelta(days=1)
+    path = ap.root_dir(out) / ap.MARKS_FILE
+    path.parent.mkdir(parents=True, exist_ok=True)
+    navs = {ap.PICKS: 25000.0, ap.TWIN: 25000.0}
+    lines = []
+    for i, day in enumerate(days):
+        arms = {}
+        for arm, step in ((ap.PICKS, step_picks), (ap.TWIN, step_twin)):
+            navs[arm] *= 1.0 + step + (0.001 * math.sin(i) if arm == ap.PICKS else 0.0)
+            arms[arm] = {"nav": None if i in nulls else navs[arm], "cash": 0.5 * navs[arm], "accrued_dividends": 0.0}
+        lines.append(json.dumps({"date": day.isoformat(), "arms": arms}))
+        if planned:
+            write(ap.session_dir(day, out) / "plan.json", {})
+    path.write_text("\n".join(lines) + "\n")
+    return days
+
+
+def a1_rec(out, look=1):
+    p = ps.a1_file(out, look)
+    return json.loads(p.read_text()) if p.exists() else None
+
+
+def test_the_first_return_has_no_exposure_match(tmp_path):
+    from execution import agent_paper as ap
+
+    a1_marks(tmp_path, 3, 0.01, 0.0)
+    rows = per.a1_series(ap.latest_marks(tmp_path), 25000.0, ap.PICKS, ap.TWIN)
+    assert len(rows) == 3 and rows[0]["a"] is None and rows[0]["d"] == pytest.approx(0.01)
+    assert rows[1]["ratio"] == pytest.approx(1.0) and rows[1]["a"] == pytest.approx(rows[1]["d"])
+
+
+def test_a1_shows_nothing_before_its_count_and_one_health_check(tmp_path, monkeypatch):
+    days = a1_marks(tmp_path, 251, 0.01, 0.0)
+    monkeypatch.setattr(per, "a1_series", lambda *a, **k: pytest.fail("A1 was compared before the read"))
+    ev = reader(tmp_path, days[-1]).run()
+    assert kinds(ev) == [("read_health_check", True)] and "251" in ev[0].detail and a1_rec(tmp_path) is None
+    assert reader(tmp_path, days[-1]).run() == []
+
+
+def test_a1_is_read_on_exactly_the_first_252_returns(tmp_path):
+    days = a1_marks(tmp_path, 260, 0.01, 0.0, nulls={5})
+    reader(tmp_path, days[-1]).run()
+    rec = a1_rec(tmp_path)
+    assert rec["n"] == 252 and rec["final"] is True and rec["outcome"] == "the agent picks better than the score"
+    assert rec["spans_over_one_session"] == 1 and len(rec["null_sessions"]) == 1 and rec["sessions"] == 253
+
+
+def test_a1_without_enough_decisions_is_inconclusive_then_read_at_504(tmp_path):
+    days = a1_marks(tmp_path, 252, 0.01, 0.0, planned=False)
+    reader(tmp_path, days[-1]).run()
+    assert a1_rec(tmp_path)["final"] is False
+    days = a1_marks(tmp_path, 504, 0.01, 0.0, planned=False)
+    reader(tmp_path, days[-1]).run()
+    assert a1_rec(tmp_path, 2)["final"] is True and a1_rec(tmp_path, 2)["outcome"].startswith("inconclusive")
+
+
+def test_a1_waits_without_the_seeded_cash(tmp_path):
+    days = a1_marks(tmp_path, 252)
+    ev = reader(tmp_path, days[-1], agent_cash=lambda: None).run()
+    assert ("read_waiting", True) in kinds(ev) and a1_rec(tmp_path) is None
+
+
+# -- O1 -------------------------------------------------------------------------
+
+class Store:
+    def __init__(self, rows):
+        self.rows = rows
+
+    def trades(self, status=None):
+        return self.rows
+
+
+def trade(i, arm="put", status="closed", exit_day=None):
+    exit_day = exit_day or date(2027, 1, 15) + timedelta(days=28 * i)
+    return {"id": i, "arm": arm, "status": status, "entry_session": exit_day - timedelta(days=20), "expiry": exit_day,
+            "exit_session": exit_day, "exit_reason": "expiry", "d_pct": float(i % 3 - 1), "d_raw_pct": float(i % 3)}
+
+
+def o1_rec(out):
+    p = ps.o1_file(out)
+    return json.loads(p.read_text()) if p.exists() else None
+
+
+def test_o1_waits_for_24_closed_puts(tmp_path):
+    rows = [trade(i) for i in range(23)]
+    assert reader(tmp_path, date(2028, 12, 1), options_store=lambda: Store(rows)).run() == [] and o1_rec(tmp_path) is None
+    rows += [trade(23), trade(24), trade(99, "spread", exit_day=date(2027, 2, 1))]
+    ev = reader(tmp_path, date(2028, 12, 1), options_store=lambda: Store(rows)).run()
+    rec = o1_rec(tmp_path)
+    assert kinds(ev) == [("read_frozen", True)] and rec["verdict"] is None and rec["arms"]["put"]["closed"] == 24
+    assert rec["arms"]["spread"]["closed"] == 1 and rec["through"] == trade(23)["exit_session"].isoformat()
+
+
+def test_o1_is_read_on_the_last_date_and_waits_for_pending_pnl(tmp_path):
+    rows = [trade(1), trade(2, status="exited")]
+    ev = reader(tmp_path, ps.O1_LAST_DATE, options_store=lambda: Store(rows)).run()
+    assert kinds(ev) == [("read_waiting", True)] and o1_rec(tmp_path) is None
+    rows[1]["status"] = "closed"
+    reader(tmp_path, ps.O1_LAST_DATE, options_store=lambda: Store(rows)).run()
+    assert o1_rec(tmp_path)["trigger"] == "the last read date" and o1_rec(tmp_path)["arms"]["put"]["d_pct"]["n"] == 2
+
+
+def test_o1_summary_of_no_trades_is_empty_not_zero():
+    s = per.o1_summary([])
+    assert s["closed"] == 0 and s["d_pct"]["mean"] is None
+
+
+# -- the stage -------------------------------------------------------------------
+
+def test_one_broken_study_does_not_stop_the_others(out):
+    daily_marks(0.002)
+    ps.a1_file(out, 1).write_text("{")
+    ev = reader(out, EDGE).run()
+    assert sorted((e.subject, e.kind) for e in ev) == [("a1_agent_picks", "read_waiting"), (GROUP, "read_frozen")]
+
+
+def test_status_prints_only_frozen_reads(out):
+    assert ps.status(out) == {}
+    daily_marks(0.002)
+    reader(out, EDGE).run()
+    assert list(ps.status(out)) == [f"{GROUP}_edge"]

@@ -86,3 +86,11 @@ planned after the first fidelity reads.
 ## Safety
 
 Paper only. No order, setting, live switch or credential is touched, and no read changes what trades.
+
+## Step 2 as built (2026-12-27)
+
+- [x] Method notes dated before code: `lab_README.md` (edge read), `a1_agent_picks.md`, `o1_options_shadow.md`.
+  Operator: a fidelity restart moves the edge read; a repeat uses every day; O1 reports numbers only.
+- [x] `validation/paper_edge_reads.py`, `scripts/paper_study_reads.py`, added to `lab_scheduler.PAPER_READS`.
+- [x] `tests/test_paper_study_reads.py`; RUNBOOK, architecture and testing docs.
+- [ ] Two independent reviews, `make ci`, quick gate, draft PR.
