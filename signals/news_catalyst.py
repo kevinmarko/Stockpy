@@ -169,11 +169,11 @@ _POSITIVE_WORDS: frozenset = frozenset({
     "beat", "beats", "beating", "record", "surpass", "surge", "rally", "soar",
     "jump", "upgraded", "upgrade", "outperform", "strong", "growth", "profit",
     "gain", "gains", "bullish", "expansion", "accelerate", "recovery", "revenue",
-    "buyback", "raised", "raise", "positive", "exceeds", "exceed", "upside",
+    "buyback", "raised", "raise", "raises", "positive", "exceeds", "exceed", "upside",
     "momentum", "crushed", "crush", "top", "tops", "boosted", "acquires",
     "acquisition", "breakout", "invest", "innovation", "partnership", "deal",
     "approval", "approved", "dividend", "increase", "increased", "launch",
-    "better", "above", "strong", "guidance", "raised",
+    "better", "above", "strong", "surges", "rallies", "soars", "jumps",
 })
 
 _NEGATIVE_WORDS: frozenset = frozenset({
@@ -183,8 +183,9 @@ _NEGATIVE_WORDS: frozenset = frozenset({
     "lawsuit", "investigate", "investigation", "fraud", "penalty", "fine", "warn",
     "warning", "shortfall", "disappointment", "below", "concern", "risk", "threat",
     "fail", "failed", "bankrupt", "recall", "controversy", "delay", "lower",
-    "disappointing", "underperform", "negative", "withdrew", "withdraw",
-    "downward", "guidance", "reduced", "reduce", "reject", "rejection",
+    "disappointing", "underperform", "negative", "withdrew", "withdraw", "withdraws",
+    "downward", "reduced", "reduce", "reject", "rejection", "crashes", "falls",
+    "plunges", "drops", "declines", "slumps",
 })
 
 

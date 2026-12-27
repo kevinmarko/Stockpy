@@ -228,3 +228,4 @@ mcp_widgets/tests/node_modules/
 
 # Orphaned temp files of reporting/atomic_write.py (a write cut by a power loss): never commit them.
 ml/.*.tmp
+.aider*

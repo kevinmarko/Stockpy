@@ -48,6 +48,8 @@ from signals.news_catalyst import (
     _distribution_to_signed,
     _earnings_proximity_multiplier,
     _fetch_company_headlines_fmp,
+    _NEGATIVE_WORDS,
+    _POSITIVE_WORDS,
     _lexicon_sentiment,
     _lexicon_softmax,
     _score_headline,
@@ -194,6 +196,36 @@ class TestLexiconSentiment:
         ]:
             score = _lexicon_sentiment(headline)
             assert -1.0 <= score <= 1.0
+
+    @pytest.mark.parametrize(
+        ("headline", "expected"),
+        [
+            ("Company cuts guidance", -1.0),
+            ("Company raised guidance", 1.0),
+            ("Company raises guidance", 1.0),
+            ("Company withdraws guidance", -1.0),
+            ("Company issues weak guidance", -1.0),
+            ("Stock crashes despite beat", 0.0),
+            ("Fed raises rates but cuts discount window", 0.0),
+            ("guidance", 0.0),
+        ],
+    )
+    def test_guidance_and_verb_headlines(self, headline, expected):
+        # "guidance" sat in both lists, which softened or cancelled the verb.
+        assert _lexicon_sentiment(headline) == pytest.approx(expected)
+
+    @pytest.mark.parametrize("word", ["raises", "surges", "rallies", "soars", "jumps"])
+    def test_positive_verb_forms(self, word):
+        assert _lexicon_sentiment(word) == 1.0
+
+    @pytest.mark.parametrize(
+        "word", ["withdraws", "falls", "plunges", "drops", "crashes", "declines", "slumps"]
+    )
+    def test_negative_verb_forms(self, word):
+        assert _lexicon_sentiment(word) == -1.0
+
+    def test_word_lists_do_not_overlap(self):
+        assert _POSITIVE_WORDS & _NEGATIVE_WORDS == set()
 
 
 # ===========================================================================
