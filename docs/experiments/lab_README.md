@@ -172,6 +172,7 @@ README.md ledger.
 | L4 | ETF trend following vs 60/40 | lab sleeves + backtest | registered 2026-11-30 (operator OK; proposed 2026-11-25) | [l4_etf_trend.md](l4_etf_trend.md) |
 | F1 | HAR, GJR-GARCH or a blend vs EWMA volatility | replay + shadow | registered 2026-11-25; baseline is the live GJR-GARCH estimate (operator, 2026-12-23); replay built, read 2027-01-15 | [f1_volatility.md](f1_volatility.md) |
 | F2 | Adaptive conformal bands vs today's Monte Carlo bands | replay + shadow | registered 2026-11-25; band fix (#1366) merged 2026-11-25; replay built, read 2027-01-15 | [f2_bands.md](f2_bands.md) |
+| F4 | Do the live price forecasters beat "the price stays flat" at 30 days, over all names together? | replay | registered 2026-12-27; no paper arm; size check first, read 2027-01-22 | [f4_point_skill.md](f4_point_skill.md) |
 | L5 | Last week's biggest losers vs the equal-weight universe | lab sleeves + backtest | registered 2026-11-25 (added later the same day, see dated notes) | [l5_short_term_reversal.md](l5_short_term_reversal.md) |
 | L6 | Lowest-volatility fifth vs the equal-weight universe | lab sleeves + backtest | registered 2026-11-25 (added later) | [l6_low_volatility.md](l6_low_volatility.md) |
 | L7 | Top positive earnings surprises vs all recent reporters | lab sleeves + backtest | registered 2026-11-25 (added later); window set by a coverage pass | [l7_earnings_drift.md](l7_earnings_drift.md) |
@@ -1591,3 +1592,7 @@ on one bar series, with a re-score tool) once that lands.
   printed or read, and nothing was frozen. L19: 594 splits of 1.8-for-1 or more, volume moved by 81% (median) of what they
   should cause, so it is as traded; window from 2008; no STOP. L20: window from 2019, exactly the 8 years it needs; no STOP. L18
   would have stopped; its study file has an amendment of today that adds gross-profit labels. L19 and L20 are unchanged.
+- 2026-12-27, F4 registered (nothing above is edited other than the new index row). It asks whether any live price
+  forecaster beats "the price stays flat" at 30 trading days, over all names together. It is a forecast study like F1 and
+  F2: no arm, no trade, and no share of any lab group's error rate (its five candidates are corrected among themselves). F3 is
+  already used above for the forecast-alignment question. No forecast error of F4 had been computed when this was written.
