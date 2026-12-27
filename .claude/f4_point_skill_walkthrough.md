@@ -37,7 +37,17 @@ Runner (review 2 and advisor):
 - The scoring code was not tied to the size check. An FMP stop during dividends looked like failing names.
 - Stan's log lines and temporary files piled up over the run.
 
+Final reviews of the whole diff:
+- No error in the numbers. One side result ranked names on a day when a model said the same about all of them.
+- 14 deliberate breaks of the rules and 9 of the runner passed the tests. Each rule now has a test that fails without it.
+- A `git pull` during the first download could have mixed two code versions. The fingerprint is now taken first and checked again.
+- Names that failed twice had no way back (`--retry-failed`). A crash between two writes made the run "unfinished" for ever.
+- Comment edits no longer count as changed code. Each finished run prints how often a model gave no output. Stan's empty
+  folders are removed too.
+
 ## Checks
+
+- 29 deliberate breaks of the rules and the runner: every one makes a test fail.
 
 - Replay forecasts equal the live engine's on the same prices. Changing every later bar leaves them bit-identical.
 - A full dry run on made-up prices with the real models: forecasts (stopped and resumed), size check, read, refused repeats.

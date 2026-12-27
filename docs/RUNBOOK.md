@@ -2492,6 +2492,9 @@ OMP_NUM_THREADS=1 nice -n 19 .venv/bin/python -m scripts.lab_point_skill_replay 
   tests (they start at 20:30) and check free memory first. It is safe to stop and repeat: saved names are skipped.
 - Once the size check is written, no more forecasts are added.
 - A name that fails twice is left out and listed in `f4_failed.json`. More than 2% of such names is a broken run (exit 1).
+  After fixing the cause (memory, disk, Stan), `--forecasts --retry-failed` tries them again. Do that before the size check.
+- Each finished run prints how often each model gave no output. Look at it before the size check: those days count as
+  "the price stays flat". On made-up prices it was 0 of 960.
 
 | Exit | Meaning | What to do |
 |---|---|---|

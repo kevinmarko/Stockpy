@@ -369,7 +369,8 @@ def rank_result(rows: pd.DataFrame, h: int = HORIZON) -> Dict[str, Any]:
                 continue
             dev = g[f"{m}_{h}"].fillna(0.0) / g["sigma"]
             real = g[col] / g["sigma"]
-            if float(dev.std()) < _DEGENERATE or float(real.std()) < _DEGENERATE:
+            said = g[f"{m}_{h}"].fillna(0.0).to_numpy(dtype=float)
+            if float(np.ptp(said)) < _DEGENERATE or float(real.std()) < _DEGENERATE:
                 undefined += 1
                 continue
             values.append(float(dev.rank().corr(real.rank())))

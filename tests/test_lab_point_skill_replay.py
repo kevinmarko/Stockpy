@@ -514,3 +514,174 @@ def test_ten_day_moves_are_price_moves_by_hand():
     assert moves[26, 0] == pytest.approx(math.log(closes[at + 10] / closes[at]) + drop, abs=1e-12)
     assert moves[25, 0] == pytest.approx(math.log(closes[at] / closes[at - 10]), abs=1e-12)
     assert math.isnan(moves[-1, 0])  # no bar ten sessions after the last grid day
+
+
+# ---------------------------------------------------------------------------
+# Hours of fitting must not be lost, or mixed, by accident
+# ---------------------------------------------------------------------------
+
+def test_code_that_changes_during_the_download_pins_nothing(lab, monkeypatch, capsys):
+    prints = iter(["at the start", "after a git pull"])
+    monkeypatch.setattr(rs, "model_fingerprint", lambda: next(prints))
+    assert lab.run("--forecasts") == rs.EXIT_FAILED
+    assert "changed while" in capsys.readouterr().err and not lab.folder.manifest.exists()
+
+
+def test_retry_failed_gives_a_broken_run_another_chance(lab, monkeypatch, capsys):
+    with monkeypatch.context() as m:
+        _spy_on_names(m, broken={NAMES[2]})
+        assert lab.run("--forecasts") == rs.EXIT_UNFINISHED
+        assert lab.run("--forecasts") == rs.EXIT_FAILED
+    assert "--retry-failed" in capsys.readouterr().err
+    done = _spy_on_names(monkeypatch)
+    assert lab.run("--forecasts") == rs.EXIT_FAILED and done == []  # not by itself
+    assert lab.run("--forecasts", "--retry-failed") == 0
+    assert done == [NAMES[2]] and _failures(lab) == {}
+
+
+@pytest.mark.parametrize("left_over", [json.dumps({NAMES[0]: {"tries": 1, "error": "x"}}), "", "[1]"])
+def test_a_stale_or_damaged_failure_list_does_not_block_a_finished_run(lab, left_over):
+    assert lab.run("--forecasts") == 0
+    lab.folder.failed.write_text(left_over)
+    assert lab.run("--forecasts") == 0
+    assert _failures(lab) == {} and lab.run("--size-check") == 0
+
+
+def test_a_finished_run_says_how_often_each_model_gave_nothing(lab, capsys):
+    assert lab.run("--forecasts") == 0
+    said = capsys.readouterr().err
+    assert all(f"{m}: no output on 0 of " in said for m in ps.BASE_MODELS)
+
+
+def test_a_model_silent_on_too_many_origins_overall_blocks_the_size_check(lab, monkeypatch, capsys):
+    monkeypatch.setattr(rs, "check_output", lambda rows, symbol: None)
+
+    class Quiet(Engine):
+        def forecast_from_arima_fit(self, c, h):
+            return float("nan") if float(c[-1] * 1e6) % 1 < 0.5 else super().forecast_from_arima_fit(c, h)
+
+    monkeypatch.setattr(rs, "probe", lambda engine: None)
+    assert lab.run("--forecasts", engine=Quiet()) == 0
+    capsys.readouterr()
+    assert lab.run("--size-check") == rs.EXIT_FAILED
+    assert "arima gave no forecast" in capsys.readouterr().err and not lab.folder.size_check.exists()
+
+
+def test_a_second_run_at_the_same_time_is_refused(lab, capsys):
+    import fcntl
+
+    lab.folder.root.mkdir(parents=True)
+    with open(lab.folder.root / "f4.lock", "w") as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        assert lab.run("--forecasts") == rs.EXIT_FAILED
+    assert "another F4 run" in capsys.readouterr().err and lab.bars.calls == 0
+
+
+def test_too_few_scored_days_refuse_the_read(lab, monkeypatch, capsys):
+    assert lab.run("--forecasts") == 0 and lab.run("--size-check") == 0
+    real = rs.add_outcomes
+
+    def half_missing(rows, inputs):
+        out = real(rows, inputs)
+        out.loc[out["date"] < out["date"].median(), "price_30"] = np.nan
+        return out
+
+    monkeypatch.setattr(rs, "scoring_fingerprint", lambda: json.loads(lab.folder.size_check.read_text())[
+        "scoring_fingerprint"])
+    monkeypatch.setattr(rs, "add_outcomes", half_missing)
+    assert lab.run("--read") != 0
+    assert "refused" in capsys.readouterr().err and not lab.frozen.exists()
+
+
+@pytest.mark.parametrize("feed", ["unreadable", "no payers"])
+def test_a_broken_dividend_feed_pins_nothing(lab, feed):
+    def broken(symbol, job=None):
+        bad = [{"date": "2015-02-02", "dividend": "n/a"}] * 5
+        return dividends(symbol) + bad if feed == "unreadable" else []
+
+    assert lab.run("--forecasts", dividends_fetch=broken) == rs.EXIT_FAILED
+    assert not lab.folder.manifest.exists()
+
+
+def test_only_a_few_names_can_be_released(lab, capsys):
+    gone = NAMES[1:9]
+
+    def flaky(symbol, job=None):
+        return None if symbol in gone else dividends(symbol)
+
+    assert lab.run("--forecasts", "--release-failed", ",".join(gone), dividends_fetch=flaky) == rs.EXIT_FAILED
+    assert "too many" in capsys.readouterr().err and not lab.folder.manifest.exists()
+
+
+def test_a_refusal_by_the_bar_store_itself_exits_75(lab, monkeypatch):
+    """The real store reports a refusal as ``BarsUnavailable``, not ``NotAdmitted``."""
+    for refused, code in ((True, rs.EXIT_REFUSED), (False, rs.EXIT_FAILED)):
+        def unavailable(*a, **k):
+            raise rs.bt.BarsUnavailable("no bars", refused=refused)
+
+        monkeypatch.setattr(rs.bt, "load_bars", unavailable)
+        assert lab.run("--forecasts") == code
+        assert not lab.folder.manifest.exists()
+
+
+# ---------------------------------------------------------------------------
+# What the fingerprints cover
+# ---------------------------------------------------------------------------
+
+def _commented(x):
+    """A docstring."""
+    # a comment
+    return x + 1
+
+
+def _reworded(x):
+    """Another docstring, with other words."""
+
+    return x + 1
+
+
+def _changed(x):
+    """A docstring."""
+    return x + 2
+
+
+def test_only_code_counts_not_comments_or_docstrings():
+    one, two, three = (rs._code(f).split("\n", 1)[1] for f in (_commented, _reworded, _changed))
+    assert one == two != three
+
+
+@pytest.mark.parametrize("fingerprint, holder, name", [
+    ("model_fingerprint", "engine", "run_prophet_forecast"), ("model_fingerprint", "engine", "run_arima_fit"),
+    ("model_fingerprint", "ps", "forecast_origin"), ("model_fingerprint", "rs", "origins"),
+    ("scoring_fingerprint", "rs", "add_outcomes"), ("scoring_fingerprint", "rs", "ten_day_moves"),
+    ("scoring_fingerprint", "rs.lf", "price_log_return")])
+def test_a_change_in_the_code_that_matters_changes_the_fingerprint(monkeypatch, fingerprint, holder, name):
+    import forecasting_engine as fe
+
+    target = {"engine": fe.ForecastingEngine, "ps": ps, "rs": rs, "rs.lf": rs.lf}[holder]
+    before = getattr(rs, fingerprint)()
+    assert getattr(rs, fingerprint)() == before
+    monkeypatch.setattr(target, name, _changed)
+    assert getattr(rs, fingerprint)() != before
+
+
+@pytest.mark.parametrize("package", ["prophet", "cmdstanpy", "statsmodels", "numpy"])
+def test_another_library_version_changes_the_model_fingerprint(monkeypatch, package):
+    from importlib import metadata
+
+    before, real = rs.model_fingerprint(), metadata.version
+    monkeypatch.setattr(metadata, "version", lambda name: "99" if name == package else real(name))
+    assert rs.model_fingerprint() != before
+
+
+def test_stans_leftovers_are_removed_folders_too(tmp_path, monkeypatch):
+    import sys
+
+    monkeypatch.setitem(sys.modules, "cmdstanpy", SimpleNamespace(_TMPDIR=str(tmp_path / "stan")))
+    (tmp_path / "stan" / "fit1").mkdir(parents=True)
+    (tmp_path / "stan" / "fit1" / "draws.csv").write_text("x")
+    (tmp_path / "stan" / "data.json").write_text("{}")
+    (tmp_path / "keep.txt").write_text("not Stan's")
+    rs.quiet_cmdstan()()
+    assert list((tmp_path / "stan").iterdir()) == []
+    assert (tmp_path / "keep.txt").exists()

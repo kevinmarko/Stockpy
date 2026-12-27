@@ -513,3 +513,127 @@ def test_the_size_check_reports_what_a_small_real_gain_looks_like(monkeypatch):
         assert loud["peak_gain"] > ps.MIN_GAIN and loud["strength"] > 0.5
         assert math.isfinite(loud["gain"]) and 0.0 <= loud["power"] <= 1.0
     assert set(models["prophet"]["long_runs_not_a_bar"]) == {"passes_at_5pct", "passes_at_1pct"}
+
+
+# ---------------------------------------------------------------------------
+# Each rule on its own: break one, and exactly that test fails
+# ---------------------------------------------------------------------------
+
+GOOD = {"gain": 0.02, "p": 0.001, "gain_upper_99": 0.04, "p_vs_constant_drift": 0.01, "p_demeaned": 0.01,
+        "gain_first_half": 0.02, "gain_second_half": 0.02}
+WEAK = {**GOOD, "gain": 0.0, "p": 0.6, "gain_upper_99": 0.002}
+
+
+def _decide(**changed):
+    models = {m: dict(WEAK) for m in ps.MODELS}
+    models.update(changed)
+    return ps.verdict({"models": models})
+
+
+def test_a_model_that_meets_every_rule_passes():
+    assert _decide(arima=GOOD)["passed"] == ["arima"]
+
+
+@pytest.mark.parametrize("change", [
+    {"gain": 0.003}, {"p_vs_constant_drift": 0.06}, {"p_demeaned": 0.06}, {"p": 0.02},
+    {"gain_first_half": -0.001}, {"gain_second_half": -0.001}, {"gain_second_half": None}, {"p": None}])
+def test_missing_any_one_rule_is_not_a_pass(change):
+    """``p = 0.02`` would do alone; with five models tested it does not (Holm)."""
+    out = _decide(arima={**GOOD, **change})
+    assert out["passed"] == [] and out["verdict"] == "inconclusive"
+    assert list(out["models"]["arima"]["checks"].values()).count(False) == 1
+
+
+def test_a_bounded_no_needs_all_five_under_half_a_percent():
+    assert _decide()["verdict"] == "bounded_no"
+    assert _decide(prophet={**WEAK, "gain_upper_99": 0.006})["verdict"] == "inconclusive"
+    assert _decide(prophet={**WEAK, "gain_upper_99": None})["verdict"] == "inconclusive"
+
+
+def test_dependence_is_at_least_sixty_sessions():
+    assert [ps.dependence_steps(h) for h in (10, 30, 60, 90)] == [6, 6, 6, 9]
+
+
+def test_the_upper_bound_is_the_99_percent_one():
+    signal, noise = _shocks(1)
+    rows = _panel_rows(noise, 0.1 * signal)
+    table = ps._by_date(ps.loss_table(rows))
+    diff, naive = (table["arima"] - table["naive"]).to_numpy(), table["naive"].to_numpy()
+    bound = ps.horizon_result(rows)["models"]["arima"]["gain_upper_99"]
+    assert bound == ps.gain_upper_bound(diff, naive, 30, 0.01) != ps.gain_upper_bound(diff, naive, 30, 0.05)
+
+
+def test_the_total_return_outcome_is_scored_on_total_return():
+    rows = _rows(3, prophet_30=0.05, price_30=0.05, total_30=0.08)
+    scale = 0.02 * math.sqrt(30)
+    assert ps.loss_table(rows)["prophet"].to_numpy() == pytest.approx(0.0, abs=1e-12)
+    assert ps.loss_table(rows, outcome="total")["prophet"].to_numpy() == pytest.approx(0.03 / scale)
+
+
+def test_the_same_forecast_for_every_name_is_no_ranking_whatever_the_volatility():
+    rng = np.random.default_rng(3)
+    rows = _rows(2, prophet_30=0.02, sigma=rng.uniform(0.01, 0.04, (2, 25)), price_30=rng.normal(0, 0.05, (2, 25)))
+    out = ps.rank_result(rows)["prophet"]
+    assert (out["n_dates"], out["dates_without_a_ranking"]) == (0, 2)
+
+
+@pytest.mark.parametrize("days, run", [(60, 6), (120, 12)])
+def test_signs_flip_in_stretches_of_the_stated_length(days, run, monkeypatch):
+    monkeypatch.setattr(ps, "_window_sums", lambda blocks: blocks)
+    flips = ps.flipped_outcomes(np.random.default_rng(4), np.ones((600, 2)), days)[:, 0]
+    changes = np.flatnonzero(np.diff(flips)) + 1
+    assert set(np.diff(changes) % run) == {0} and np.diff(changes).min() == run
+
+
+def _check(monkeypatch, tail=None, bounded=None, curve=None, blocks=None):
+    """A size check with one ingredient replaced."""
+    monkeypatch.setattr(ps, "CALIBRATION_DRAWS", 4)
+    if tail is not None:
+        monkeypatch.setattr(ps, "tail_p", lambda series, h, side: tail(side))
+    if bounded is not None:
+        monkeypatch.setattr(ps, "_bounded", lambda *a: bounded)
+    if curve is not None:
+        monkeypatch.setattr(ps, "detectable_gain", lambda points: curve)
+    panel, real = _size_inputs()
+    return ps.size_check(panel, real if blocks is None else blocks, draws=4, seed=5)
+
+
+def test_the_size_check_passes_only_when_every_bar_holds(monkeypatch):
+    fine = _check(monkeypatch, tail=lambda side: 0.9, bounded=False)
+    assert fine["passed"] is True
+    assert _check(monkeypatch, tail=lambda side: 0.001, bounded=False)["passed"] is False  # no skill, yet it passes
+    assert _check(monkeypatch, tail=lambda side: 0.9, bounded=True)["passed"] is False     # a real gain called bounded
+    broken = _check(monkeypatch, tail=lambda side: None, bounded=False)
+    assert broken["passed"] is False and min(broken["untestable_draws"].values()) > 0
+
+
+def test_power_is_counted_at_the_strictest_holm_step(monkeypatch):
+    out = _check(monkeypatch, tail=lambda side: 0.03, bounded=False)["models"]["prophet"]
+    assert out["no_skill"]["simulated"]["passes_at_5pct"] == 1.0 and out["no_skill"]["simulated"]["passes_at_1pct"] == 0.0
+    assert all(point["power"] == 0.0 for point in out["power_curve"]) and out["at_min_gain"]["simulated"]["power"] == 0.0
+
+
+@pytest.mark.parametrize("gain, cannot", [(0.004, False), (0.01, True)])
+def test_cannot_tell_means_half_a_percent_is_not_detectable(monkeypatch, gain, cannot):
+    assert _check(monkeypatch, curve=gain)["models"]["prophet"]["cannot_tell"] is cannot
+
+
+def test_the_harder_noise_flips_every_120_sessions(monkeypatch):
+    seen = []
+    real = ps.flipped_outcomes
+    monkeypatch.setattr(ps, "flipped_outcomes",
+                        lambda rng, blocks, days=ps.VOL_CLUSTER_DAYS: seen.append(days) or real(rng, blocks, days))
+    _check(monkeypatch)
+    assert set(seen) == {60, 120}
+
+
+def test_simulated_outcomes_exist_only_where_the_read_can_score(monkeypatch):
+    seen = []
+    real = ps.boundary_draw
+    monkeypatch.setattr(ps, "boundary_draw", lambda noise, dev, k: seen.append(np.isnan(noise)) or real(noise, dev, k))
+    _, blocks = _size_inputs()
+    blocks[10, 1] = np.nan
+    _check(monkeypatch, blocks=blocks)
+    expected = np.zeros((38, 22), dtype=bool)
+    expected[8:11, 1] = True  # the three windows that contain that block
+    assert seen and all((mask == expected).all() for mask in seen)

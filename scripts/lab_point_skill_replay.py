@@ -28,11 +28,14 @@ touched. About nine hours on one core.
 from __future__ import annotations
 
 import argparse
+import ast
 import fcntl
 import hashlib
 import inspect
 import json
 import logging
+import os
+import shutil
 import subprocess  # nosec B404 - `git rev-parse` only
 import sys
 import time
@@ -142,13 +145,27 @@ def _sha_text(parts: Sequence[str]) -> str:
     return hashlib.sha256("\n".join(parts).encode()).hexdigest()
 
 
+def _code(obj: Any) -> str:
+    """An object's code as text, without comments, docstrings or layout."""
+    source = inspect.getsource(obj)
+    tree = ast.parse("if True:\n" + source if source[:1].isspace() else source)
+    for node in ast.walk(tree):
+        body = getattr(node, "body", None)
+        if (isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)) and body
+                and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant)
+                and isinstance(body[0].value.value, str)):
+            node.body = body[1:] or [ast.Pass()]
+    return ast.unparse(tree)
+
+
 def model_fingerprint() -> str:
     """Changes when the code or library that makes a forecast changes, and only
-    then: an unrelated ``git pull`` between two nights does not end the run."""
+    then: an unrelated ``git pull`` between two nights, or a reworded comment,
+    does not end the run."""
     import forecasting_engine as fe
 
     engine = fe.ForecastingEngine
-    parts = [inspect.getsource(f) for f in (
+    parts = [_code(f) for f in (
         fe.realized_daily_log_sigma, fe.clean_log_returns, fe.apply_forecast_guards, fe._prophet_class,
         fe._quiet_fit_warnings, engine.shrink_drift, engine.run_arima_fit, engine.forecast_from_arima_fit,
         engine.run_holt_winters_fit, engine.forecast_from_hw_fit, engine.run_prophet_forecast,
@@ -163,10 +180,9 @@ def scoring_fingerprint() -> str:
     """The scoring code: what the size check proved must be what the read runs."""
     from forecasting import overlap_robust_test
 
-    parts = [inspect.getsource(m) for m in (ps, overlap_robust_test)]
-    parts += [inspect.getsource(f) for f in (lf.dividend_ratios, lf.price_log_return, lf.trailing_yield,
-                                             lf.yield_group, rp.symbol_bars, rp.positions, ten_day_moves,
-                                             add_outcomes)]
+    parts = [_code(m) for m in (ps, overlap_robust_test)]
+    parts += [_code(f) for f in (lf.dividend_ratios, lf.price_log_return, lf.trailing_yield, lf.yield_group,
+                                 rp.symbol_bars, rp.positions, ten_day_moves, add_outcomes)]
     return _sha_text(parts + _versions("numpy", "pandas", "scipy"))
 
 
@@ -230,6 +246,8 @@ def pin_inputs(args: argparse.Namespace, config: Config, folder: Folder, today: 
     from data import fmp_usage
     from execution import lab_files
 
+    # Taken before the download: this run forecasts with the code it started with.
+    fingerprint = model_fingerprint()
     lists = read_lists(args)
     data = load_bars(lists, config, config.data_end, fetch)
     calendar = calendar_of(data)
@@ -265,9 +283,13 @@ def pin_inputs(args: argparse.Namespace, config: Config, folder: Folder, today: 
     keep = sorted(set(years) | {bt.CALENDAR_SYMBOL})
     payload = {"years": years, "dividends": {s: rows[s] for s in years},
                **{k: data[k].reindex(columns=keep) for k in ("adj_close", "raw_close")}}
+    if model_fingerprint() != fingerprint:
+        raise Refused("the forecasting code changed while the inputs were downloaded: run again")
     bt._write_pickle_atomic(folder.inputs, payload)
+    with open(folder.inputs, "rb") as fh:
+        os.fsync(fh.fileno())  # the manifest must not outlive its inputs in a power cut
     manifest = {
-        "study": "f4", "pinned_on": today.isoformat(), "model_fingerprint": model_fingerprint(),
+        "study": "f4", "pinned_on": today.isoformat(), "model_fingerprint": fingerprint,
         "code_commit": code_commit(), "inputs_sha256": _sha_file(folder.inputs), **lists,
         "names": len(years), "released_names": failed, "dividends": counts,
         "data": {"start": config.data_start, "end": str(calendar.max().date()),
@@ -368,10 +390,12 @@ def quiet_cmdstan() -> Callable[[], None]:
         return lambda: None
 
     def clear() -> None:
-        for path in folder.glob("**/*"):
-            if path.is_file():
-                with contextlib.suppress(OSError):
-                    path.unlink()
+        with contextlib.suppress(OSError):
+            for path in folder.iterdir():  # this process's own temporary folder
+                if path.is_dir():
+                    shutil.rmtree(path, ignore_errors=True)
+                else:
+                    path.unlink(missing_ok=True)
 
     return clear
 
@@ -393,18 +417,39 @@ def read_saved(inputs: Inputs, folder: Folder, symbol: str) -> Optional[pd.DataF
 
 
 def failed_names(folder: Folder) -> Dict[str, Dict[str, Any]]:
-    return json.loads(folder.failed.read_text(encoding="utf-8")) if folder.failed.exists() else {}
+    """``{name: {"tries", "error"}}``. An unreadable file only costs extra tries."""
+    try:
+        return dict(json.loads(folder.failed.read_text(encoding="utf-8")))
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError, TypeError) as exc:
+        logger.warning("%s cannot be read (%s); those names are tried again", folder.failed, exc)
+        return {}
 
 
-def make_forecasts(inputs: Inputs, folder: Folder, max_minutes: Optional[float], engine: Any = None) -> int:
+def report_silence(inputs: Inputs, folder: Folder) -> None:
+    """How often each model gave nothing, to be looked at before the size check:
+    those origins are scored as naive. Says nothing about how forecasts did."""
+    saved = [f for f in (read_saved(inputs, folder, s) for s in sorted(inputs.years)) if f is not None and len(f)]
+    rows = sum(len(f) for f in saved)
+    for m in ps.BASE_MODELS if rows else ():
+        silent = sum(int((f[f"{m}_{ps.HORIZON}_reason"] == ps.REASON_NO_OUTPUT).sum()) for f in saved)
+        print(f"{m}: no output on {silent} of {rows} origins ({silent / rows:.2%})", file=sys.stderr)
+
+
+def make_forecasts(inputs: Inputs, folder: Folder, max_minutes: Optional[float], engine: Any = None,
+                   retry_failed: bool = False) -> int:
     """Fill the missing per-name files. A name that fails is tried
-    :data:`FAILED_TRIES` times over separate runs, then left out."""
+    :data:`FAILED_TRIES` times over separate runs, then left out;
+    ``retry_failed`` starts that count again."""
     from execution import lab_files
 
-    failed = failed_names(folder)
     total = len(inputs.years)
-    todo = [s for s in sorted(inputs.years) if read_saved(inputs, folder, s) is None
-            and failed.get(s, {}).get("tries", 0) < FAILED_TRIES]
+    unsaved = [s for s in sorted(inputs.years) if read_saved(inputs, folder, s) is None]
+    # A name saved just before a crash may still be listed as failed.
+    failed = {} if retry_failed else {s: f for s, f in failed_names(folder).items() if s in unsaved}
+    todo = [s for s in unsaved if failed.get(s, {}).get("tries", 0) < FAILED_TRIES]
+    lab_files.replace_atomic(folder.failed, json.dumps(failed, indent=2))
     if todo:
         if engine is None:
             from forecasting_engine import ForecastingEngine
@@ -435,11 +480,13 @@ def make_forecasts(inputs: Inputs, folder: Folder, max_minutes: Optional[float],
             logger.info("%d of %d names to go", len(todo) - n - 1, total)
     print(f"{total - len(failed)} of {total} names saved"
           + (f"; not computed: {', '.join(sorted(failed)[:20])}" if failed else ""), file=sys.stderr)
+    report_silence(inputs, folder)
     if any(f["tries"] < FAILED_TRIES for f in failed.values()):
         print("Run it again: those names get one more try.", file=sys.stderr)
         return EXIT_UNFINISHED
     if len(failed) > MAX_FAILED_SHARE * total:
-        raise Refused(f"{len(failed)} of {total} names could not be computed ({folder.failed}): the run is broken")
+        raise Refused(f"{len(failed)} of {total} names could not be computed ({folder.failed}): the run is broken. "
+                      "Fix the cause, then --forecasts --retry-failed")
     return 0
 
 
@@ -611,6 +658,8 @@ def build_parser() -> argparse.ArgumentParser:
     mode.add_argument("--size-check", action="store_true", help="test the test on made-up outcomes; written once")
     mode.add_argument("--read", action="store_true", help=f"the one read, from {READ_DATE}; written once")
     p.add_argument("--max-minutes", type=float, default=None, help="with --forecasts: stop after this long")
+    p.add_argument("--retry-failed", action="store_true",
+                   help="with --forecasts: try the names again that failed too often")
     p.add_argument("--output-dir", type=Path, default=None)
     p.add_argument("--db", type=Path, default=None, help="trading database (read-only) for the candidate names")
     p.add_argument("--exclude-file", type=Path, default=bt.DEFAULT_EXCLUDE_FILE)
@@ -644,7 +693,7 @@ def main(argv: Optional[Sequence[str]] = None, *, today: Optional[date] = None,
                     raise Refused("the size check used the forecasts as they are; no more are added")
                 if not folder.manifest.exists():
                     pin_inputs(args, config, folder, today, fetch, dividends_fetch)
-                return make_forecasts(pinned_inputs(folder, config), folder, args.max_minutes, engine)
+                return make_forecasts(pinned_inputs(folder, config), folder, args.max_minutes, engine, args.retry_failed)
             if args.size_check:
                 return run_size_check(config, folder, today)
             return run_read(config, folder, output_dir, today)
