@@ -88,3 +88,6 @@ build would need its own plan and the operator's approval.
 
 - 2026-12-23: before any trade, after a second review: a dividend expected up to 7 days outside the trade is
   waited for too.
+- 2026-12-27: before any trade, the final read (operator decision of 2026-12-27). It reports numbers only and gives no verdict: per
+  arm the closed trades, the mean and median of `d_pct` and `d_raw_pct`, and how many were above zero. No test is run. It is computed
+  once, when the 24th `put` trade is closed or on 2029-01-31, and covers trades exited up to that day.

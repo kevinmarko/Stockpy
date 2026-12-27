@@ -1640,3 +1640,22 @@ on one bar series, with a re-score tool) once that lands.
   7. **Paused sleeves.** A safety stop's missed rebalances count as rebalances without a plan (overlap 0): the sleeve did not do
      what its replay did. That is a failed fidelity read, not a verdict on the strategy.
   Also known before any read: the nightly mark books an entry's cost only when the position closes, the replay at once (a few basis points).
+- 2026-12-27, the 12-month edge read (before any edge read and before any paper comparison was computed; nothing above is edited).
+  Items 1 and 2 are operator decisions of 2026-12-27.
+  1. **A restarted clock moves the edge read too.** If the fidelity read failed and was restarted, the paper window of the edge read
+     starts on the restart day and is as long as the registered one was. No day before the fix is judged.
+  2. **A later reading is cumulative.** An inconclusive read is repeated 12 months after its due date, on every paper day from the same
+     start (24 months at the second reading), by the same rule. Each repeat is frozen as its own file.
+  3. **When it runs.** In the first nightly pass after the due date in which everything needed can be measured, and only once the
+     fidelity read is settled: passed, or failed twice. A group that failed twice is dropped on the due date.
+  4. **Adoption** needs all of these, each registered above: the treatment arm passed the gate; the frozen backtest read has a positive
+     mean d_t (or alpha, where that is the read's primary metric) with one-sided p < 0.05; Holm and "beat the lottery" both pass
+     (2026-11-25), as computed from the frozen reads on the day; the paper d_t is not significantly negative; fidelity passed.
+     A guard that cannot be measured has not passed.
+  5. **Paper d_t.** Daily return of the treatment sleeve minus its primary control's, from the nightly marks, from the first fill day's
+     close. Across a missing mark, or a day either sleeve has none, both returns are compounded over the same sessions and count as one
+     observation. It is tested with the registered moving-block bootstrap (20-day blocks, 10,000 draws,
+     `validation/lab_stats.py::moving_block_bootstrap_mean`). "Significantly negative" is its one-sided p for worse, at most 0.10.
+     At least 200 observations are needed; with fewer the read waits.
+  6. **Outcomes.** `drop` (paper d_t significantly negative, or fidelity failed twice), else `adopt` (item 4), else `inconclusive`.
+     `adopt` changes nothing by itself: it is a proposal for the operator, as under "Promotion".
