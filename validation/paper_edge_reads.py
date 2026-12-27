@@ -45,11 +45,13 @@ def paired_returns(a: Mapping[str, Any], b: Mapping[str, Any], sessions: Sequenc
     return pd.Series(values, index=index, dtype=float), {"gaps": gaps, "missing": len(sessions) - len(usable)}
 
 
-def edge_window_end(observation_dates: Sequence[str], due: str) -> str:
-    """The due date, or the date of the ``EDGE_MIN_OBS``-th observation when that is later. Never the day the read runs."""
-    if len(observation_dates) < EDGE_MIN_OBS:
-        return due
-    return max(due, observation_dates[EDGE_MIN_OBS - 1])
+def edge_window_end(observation_dates: Sequence[str], anchor: str) -> Optional[str]:
+    """The first observation on or after ``anchor`` (the due date's last session), or the ``EDGE_MIN_OBS``-th observation when
+    that is later; None while no observation reaches the due date. Never the day the read runs."""
+    reached = next((d for d in observation_dates if d >= anchor), None)
+    if reached is None or len(observation_dates) < EDGE_MIN_OBS:
+        return reached
+    return max(reached, observation_dates[EDGE_MIN_OBS - 1])
 
 
 def paused_sessions(rows: Sequence[Mapping[str, Any]], sleeve_id: str, sessions: Sequence[str]) -> int:

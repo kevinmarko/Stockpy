@@ -1749,6 +1749,7 @@ prints the frozen reads. Nothing changes trading.
 |---|---|---|
 | `read_frozen` | A read was saved (pushed once) | Read it. Automatic adoption of an `adopt` is registered (lab_README, 2026-11-27) but not built; a `drop` does not stop sleeves by itself |
 | `read_waiting` | The read is due but an input is missing (the text says which) | Fix the input; it is retried every night and never guessed |
+| `error` | A study read failed with a code error | Report it; the other reads still ran. The pass exits non-zero |
 | `read_health_check` | A1 reached 63 usable marks (once) | Run `python -m execution.agent_paper status`; check operations only, never an arm's value |
 
 **Turn the lab's trading off:** `LAB_SLEEVES_ENABLED=false` (Paper Broker screen, "Paper-lab ledger"

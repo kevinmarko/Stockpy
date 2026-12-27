@@ -27,8 +27,11 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 from zoneinfo import ZoneInfo
 
-if __package__ in (None, ""):
+if __package__ in (None, ""):  # run as a script: into .venv before anything that needs it is imported
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+    from scripts._bootstrap import bootstrap
+
+    bootstrap()
 
 from execution import lab_eligibility as le  # noqa: E402
 from execution import lab_files  # noqa: E402
@@ -563,7 +566,4 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
 
 if __name__ == "__main__":
-    from scripts._bootstrap import bootstrap
-
-    bootstrap()
     raise SystemExit(main())

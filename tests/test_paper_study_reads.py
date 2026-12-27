@@ -118,7 +118,7 @@ def out(tmp_path, monkeypatch):
           {"study": GROUP, "gate": {"losers": {"deployable": True, "gate_basis": LAB_GATE_BASIS}},
            "primary_read": {"d_t": {"mean_daily": 0.001, "p_better": 0.001}}})
     monkeypatch.setattr(lab_guards, "guard_report",
-                        lambda *a, **k: {"groups": {GROUP: {"holm": {"passes": True}, "lottery": {"passes": True}}}})
+                        lambda *a, **k: {"groups": {GROUP: {"holm": {"passes": True}, "lottery": {"passes": True, "measurable": True}}}})
     return tmp_path
 
 
@@ -154,7 +154,7 @@ def test_a_bad_paper_arm_is_dropped(out):
 
 def test_inconclusive_is_read_again_a_year_later_on_every_day(out, monkeypatch):
     monkeypatch.setattr(lab_guards, "guard_report",
-                        lambda *a, **k: {"groups": {GROUP: {"holm": {"passes": False}, "lottery": {"passes": True}}}})
+                        lambda *a, **k: {"groups": {GROUP: {"holm": {"passes": False}, "lottery": {"passes": True, "measurable": True}}}})
     later = EDGE.replace(year=2028)
     daily_marks(0.002, end=later)
     reader(out, EDGE).run()
@@ -321,6 +321,30 @@ def a1_marks(out, n, step_picks=0.0, step_twin=0.0, planned=True, nulls=()):
     return days
 
 
+def a1_exposed(out, n, twin_cash_share=0.55, picks_multiple=2.0):
+    """Picks invested 90%, the twin less; picks' return is a multiple of the twin's, so exposure explains the difference."""
+    from execution import agent_paper as ap
+
+    days, d = [], ap.START_DATE
+    while len(days) < n:
+        if weekday(d):
+            days.append(d)
+        d += timedelta(days=1)
+    navs, lines = {ap.PICKS: 25000.0, ap.TWIN: 25000.0}, []
+    for i, day in enumerate(days):
+        r = 0.002 + 0.001 * math.sin(i)
+        navs[ap.PICKS] *= 1.0 + picks_multiple * r
+        navs[ap.TWIN] *= 1.0 + r
+        arms = {a: {"nav": navs[a], "cash": share * navs[a], "accrued_dividends": 0.0}
+                for a, share in ((ap.PICKS, 0.10), (ap.TWIN, twin_cash_share))}
+        lines.append(json.dumps({"date": day.isoformat(), "arms": arms}))
+        write(ap.session_dir(day, out) / "plan.json", {})
+    path = ap.root_dir(out) / ap.MARKS_FILE
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("\n".join(lines) + "\n")
+    return days
+
+
 def a1_rec(out, look=1):
     p = ps.a1_file(out, look)
     return json.loads(p.read_text()) if p.exists() else None
@@ -364,6 +388,38 @@ def test_a1_waits_without_the_seeded_cash(tmp_path):
     days = a1_marks(tmp_path, 252)
     ev = reader(tmp_path, days[-1], agent_cash=lambda: None).run()
     assert ("read_waiting", True) in kinds(ev) and a1_rec(tmp_path) is None
+
+
+def test_a1_exposure_alone_is_not_picking(tmp_path):
+    days = a1_exposed(tmp_path, 252)
+    reader(tmp_path, days[-1]).run()
+    rec = a1_rec(tmp_path)
+    assert rec["outcome"].startswith("the agent did better, not shown") and rec["final"] is True
+    assert rec["a"]["mean_daily"] == pytest.approx(0.0, abs=2e-4) and rec["largest_ratio"] == pytest.approx(2.0)
+
+
+def test_a1_without_a_comparable_twin_cannot_show_picking(tmp_path):
+    days = a1_exposed(tmp_path, 252, twin_cash_share=0.80, picks_multiple=5.0)  # the twin under 30% invested: no a_k at all
+    reader(tmp_path, days[-1]).run()
+    rec = a1_rec(tmp_path)
+    assert rec["a_missing_share"] == 1.0 and rec["outcome"].startswith("the agent did better, not shown")
+    assert rec["largest_ratio"] is None
+
+
+def test_a1_worse_is_reported_once_and_a_final_look_is_the_last(tmp_path):
+    days = a1_marks(tmp_path, 252, -0.01, 0.0)
+    ev = reader(tmp_path, days[-1]).run()
+    assert a1_rec(tmp_path)["outcome"] == "the agent picks worse than the score"
+    assert [e.kind for e in ev if e.subject == "a1_agent_picks"].count("read_frozen") == 1
+    days = a1_marks(tmp_path, 504, 0.01, 0.0)
+    assert reader(tmp_path, days[-1]).run() == [] and a1_rec(tmp_path, 2) is None
+    assert a1_rec(tmp_path)["outcome"] == "the agent picks worse than the score"
+
+
+def test_a1_ignores_marks_after_the_pass(tmp_path):
+    days = a1_marks(tmp_path, 260, 0.01, 0.0)
+    reader(tmp_path, days[240]).run()
+    assert a1_rec(tmp_path) is None
 
 
 # -- O1 -------------------------------------------------------------------------
@@ -413,6 +469,95 @@ def test_o1_is_read_on_the_last_date_and_waits_for_pending_pnl(tmp_path):
 def test_o1_summary_of_no_trades_is_empty_not_zero():
     s = per.o1_summary([])
     assert s["closed"] == 0 and s["d_pct"]["mean"] is None
+
+
+def test_o1_ignores_a_24th_put_after_the_pass_and_never_recomputes(tmp_path):
+    rows = [trade(i) for i in range(24)]
+    end = trade(23)["exit_session"] - timedelta(days=1)
+    assert reader(tmp_path, end, options_store=lambda: Store(rows)).run() == [] and o1_rec(tmp_path) is None
+    reader(tmp_path, end + timedelta(days=1), options_store=lambda: Store(rows)).run()
+    first = o1_rec(tmp_path)
+    reader(tmp_path, end + timedelta(days=400), options_store=lambda: Store(rows + [trade(30)])).run()
+    assert o1_rec(tmp_path) == first
+
+
+# -- stale marks, guards, errors, the real openers and the scheduler stage ----------
+
+def test_stale_marks_never_decide_a_read(out, monkeypatch):
+    daily_marks(0.002, end=EDGE - timedelta(days=30))
+    ev = reader(out, EDGE).run()
+    assert kinds(ev) == [("read_waiting", True)] and "reaching the due date" in ev[0].detail and frozen(out) is None
+    daily_marks(0.002, start=EDGE - timedelta(days=29), end=EDGE)
+    monkeypatch.setattr(lab_guards, "guard_report",
+                        lambda *a, **k: {"groups": {GROUP: {"holm": {"passes": False}, "lottery": {"passes": True, "measurable": True}}}})
+    reader(out, EDGE).run()
+    assert frozen(out)["outcome"] == "inconclusive"
+    later = EDGE.replace(year=2028)  # no marks at all in the second year
+    assert all(e.kind == "read_waiting" for e in reader(out, later).run()) and frozen(out, 2) is None
+
+
+def test_an_unavailable_lottery_waits_but_does_not_delay_a_drop(out, monkeypatch):
+    monkeypatch.setattr(lab_guards, "guard_report", lambda *a, **k: {"groups": {GROUP: {
+        "holm": {"passes": True}, "lottery": {"passes": False, "measurable": False, "reason": "no window"}}}})
+    daily_marks(0.002)
+    ev = reader(out, EDGE).run()
+    assert kinds(ev) == [("read_waiting", True)] and "lottery" in ev[0].detail and frozen(out) is None
+
+
+def test_an_unavailable_lottery_still_drops_a_bad_arm(out, monkeypatch):
+    monkeypatch.setattr(lab_guards, "guard_report", lambda *a, **k: {"groups": {GROUP: {
+        "holm": {"passes": True}, "lottery": {"passes": False, "measurable": False}}}})
+    daily_marks(-0.002)
+    reader(out, EDGE).run()
+    assert frozen(out)["outcome"] == "drop"
+
+
+def test_a_bug_is_an_error_not_a_wait(out, monkeypatch):
+    daily_marks(0.002)
+    monkeypatch.setattr(per, "edge_decision", lambda **k: (_ for _ in ()).throw(TypeError("bug")))
+    ev = reader(out, EDGE).run()
+    assert kinds(ev) == [("error", True)] and "TypeError" in ev[0].detail and frozen(out) is None
+
+
+def test_a_group_that_does_not_trade_is_not_read(out):
+    write(le.group_path(out, GROUP), {"group": GROUP, "trades": False, "edge_read": EDGE.isoformat()})
+    daily_marks(0.002)
+    assert reader(out, EDGE).run() == [] and frozen(out) is None
+
+
+def test_the_real_options_and_agent_openers_read_only_and_create_nothing():
+    from data import options_snapshot_store as oss
+    from db_config import sqlite_file_path
+    from execution import paper_agent_ledger as pal
+    from pathlib import Path
+
+    options = Path(sqlite_file_path(oss.resolve_options_snapshot_database_url()[0]))
+    agent = Path(sqlite_file_path(pal.agent_ledger_url()[0]))
+    assert ps._open_options_store() is None and ps._seeded_agent_cash() is None
+    assert not options.exists() and not agent.exists()
+    oss.OptionsSnapshotStore()
+    store = pal.open_agent_store()
+    seeded = pal.seeded_arm_cash(store)
+    store.release()
+    assert ps._seeded_agent_cash() == seeded == pytest.approx(25000.0)
+    readonly = ps._open_options_store()
+    assert readonly.trades() == []
+    with pytest.raises(Exception):
+        readonly.record_decision(date(2027, 1, 4), "put", "entry", "no_trade", "x")
+
+
+def test_the_scheduler_stage_is_silent_on_a_dry_run_and_reports_a_real_one(out, monkeypatch):
+    from types import SimpleNamespace
+
+    from scripts import lab_scheduler
+
+    daily_marks(0.002, end=EDGE)
+    monkeypatch.setattr(lab_scheduler, "pinned_end", lambda now: EDGE)
+    now = datetime(2027, 12, 3, 7, tzinfo=timezone.utc)
+    assert ps.scheduler_stage(SimpleNamespace(dry_run=True, output_dir=out, now_utc=now)) == [] and frozen(out) is None
+    events = ps.scheduler_stage(SimpleNamespace(dry_run=False, output_dir=out, now_utc=now))
+    assert [(e.study, e.kind, e.push) for e in events] == [(GROUP, "read_frozen", True)]
+    assert frozen(out)["pinned_end"] == EDGE.isoformat()
 
 
 # -- the stage -------------------------------------------------------------------

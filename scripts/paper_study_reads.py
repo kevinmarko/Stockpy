@@ -24,8 +24,11 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
-if __package__ in (None, ""):
+if __package__ in (None, ""):  # run as a script: into .venv before anything that needs it is imported
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+    from scripts._bootstrap import bootstrap
+
+    bootstrap()
 
 from execution import lab_eligibility as le  # noqa: E402
 from execution import lab_files  # noqa: E402
@@ -167,7 +170,7 @@ class StudyReader:
         self.emit("read_waiting", subject, detail, push=self._push_once(f"waiting_{subject}_{kind}"))
 
     def _announce(self, key: str, subject: str, text: str, path: Path) -> None:
-        """One push per frozen read, from the file, so a crash after freezing only delays it."""
+        """One push per frozen read, made from the file, so a crash before this point only delays it."""
         if self._push_once(f"announced_{key}"):
             self.emit("read_frozen", subject, text, path, push=True)
 
@@ -186,11 +189,11 @@ class StudyReader:
         for subject, job in jobs:
             try:
                 job()
-            except Exception as exc:  # noqa: BLE001 -- one study's broken input never stops the others
-                why = str(exc) if isinstance(exc, Unmeasurable) else f"{type(exc).__name__}: {exc}"
-                if not isinstance(exc, Unmeasurable):
-                    logger.error("paper study read %s: %s", subject, why, exc_info=True)
-                self._waits(subject, f"read waits: {why}")
+            except Unmeasurable as exc:
+                self._waits(subject, f"read waits: {exc}")
+            except Exception as exc:  # noqa: BLE001 -- one study never stops the others; a bug is an error, not a wait
+                logger.error("paper study read %s failed: %s", subject, exc, exc_info=True)
+                self.emit("error", subject, f"study read: {type(exc).__name__}: {exc}", push=True)
         return self.events
 
     # -- the lab's 12-month edge read ------------------------------------------
@@ -227,7 +230,11 @@ class StudyReader:
             raise Unmeasurable("the lab ledger returned no marks for a sleeve (unavailable or empty)")
         sessions = [d.isoformat() for d in sessions_between(start, self.end, self.is_trading_day)]
         every, _ = per.paired_returns(navs[ids[0]], navs[control], sessions)
-        window_end = per.edge_window_end(list(every.index), due.isoformat())
+        window_end = per.edge_window_end(list(every.index), max(d for d in sessions if d <= due.isoformat()))
+        if window_end is None:
+            if state != "failed_twice":
+                raise Unmeasurable("the two sleeves have no marks reaching the due date")
+            window_end = due.isoformat()
         sessions = [d for d in sessions if d <= window_end]
         d, spans = per.paired_returns(navs[ids[0]], navs[control], sessions)
         paper = per.edge_statistic(d) if len(d) >= per.EDGE_MIN_OBS else None
@@ -244,6 +251,8 @@ class StudyReader:
         guard = lab_guards.guard_report(self.output_dir, family=lab_guards.family_of(group))["groups"][group]
         outcome, reasons = per.edge_decision(fidelity=state, paper=paper, gate=bool(gate["passes"]), backtest=backtest["passes"],
                                              holm=bool(guard["holm"].get("passes")), lottery=bool(guard["lottery"].get("passes")))
+        if outcome != per.DROP and not guard["lottery"].get("measurable"):
+            raise Unmeasurable(f"the lottery guard is unavailable ({guard['lottery'].get('reason')})")
         beside: Dict[str, Any] = {"sleeves": read_disclosures(ids, sessions)}
         if group == "l4_etf_trend":
             beside.update(self._l4_exploratory(ids[0], sessions))
@@ -433,7 +442,4 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
 
 if __name__ == "__main__":
-    from scripts._bootstrap import bootstrap
-
-    bootstrap()
     sys.exit(main())
