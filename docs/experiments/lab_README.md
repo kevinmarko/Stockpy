@@ -1670,3 +1670,8 @@ on one bar series, with a re-score tool) once that lands.
      the closed trades of the window, all of them and without those that have a Yahoo-priced leg (the note of 2026-12-01); and
      rejected sell orders. For L4 also the two items left for the edge read (l4_etf_trend.md, item 17), over L4's window: trend's
      daily-return correlation with each other group's treatment sleeve, and the max drawdown of the lab's sleeves pooled.
+- 2026-12-27, third note on the 12-month edge read (before any edge read; from a second review; nothing above is edited).
+  10. **The window must reach the due date** (refines item 7). It ends at the due date's last session, or, when a sleeve has no
+      mark that day, at the next day both are marked. Without such a mark the read waits, so stale marks never decide a read.
+  11. **An unavailable lottery guard makes the read wait** (items 3 and 4 above read together): when its input is missing or
+      unreadable, the read is not frozen as inconclusive. A paper d_t that is significantly negative still drops the group.
