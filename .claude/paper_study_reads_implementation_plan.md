@@ -74,7 +74,7 @@ planned after the first fidelity reads.
 
 - Known answers on small made-up sleeves for each test, just above and just below each limit.
 - Blindness: before the date, no output, log, error or API field contains a comparison; a test plants a marker value and looks for it.
-- A read is written once; a second run prints the saved file; a changed input is refused.
+- A read is written once: a later pass never recomputes a saved read.
 - Gaps, a paused sleeve, a missing replay day and an unreadable ledger all give "waiting", never a pass or a fail.
 - `make ci` and the quick gate; two independent reviews per pull request.
 
