@@ -2463,6 +2463,58 @@ the study's read. Don't open the database or `marks.jsonl` to look.
 Files are in `OUTPUT_DIR/agent_paper/<date>/`: `packet.json`, `decision.json`, `plan.json`,
 `fills.json`, `attempt_*`. Never edit or delete them during a session: they are what makes a restart safe.
 
+### 3.41 The F4 forecast-skill replay (study F4, read 2027-01-22)
+
+Run by hand on the Mac. It asks whether any live price forecaster beats "the price stays flat" at 30 trading
+days: `docs/experiments/f4_point_skill.md`. Nothing is traded, and no forecast, gate or setting changes.
+
+**Nobody may look at how the forecasts did before the read.** Do not score the saved forecasts in any way,
+and do not compare them with later prices.
+
+**Run it in this order**, from the repo root:
+
+```bash
+# 1. Counts only: names and origin days per year. No model is fitted.
+.venv/bin/python -m scripts.lab_point_skill_replay --coverage-only
+# 2. The forecasts. Repeat until it exits 0.
+OMP_NUM_THREADS=1 nice -n 19 .venv/bin/python -m scripts.lab_point_skill_replay --forecasts --max-minutes 240
+# 3. Once, after the forecasts are done. About 20 minutes.
+OMP_NUM_THREADS=1 nice -n 19 .venv/bin/python -m scripts.lab_point_skill_replay --size-check
+# 4. Once, on or after 2027-01-22.
+OMP_NUM_THREADS=1 nice -n 19 .venv/bin/python -m scripts.lab_point_skill_replay --read
+```
+
+- The first `--forecasts` run pins the bars, dividends and candidate list. It needs data through 2026-12-31,
+  so not before 2027-01-01.
+- Bars or dividends not yet on disk need FMP bulk hours (20:00-04:00 ET on weekdays, any time on weekends).
+  There is no `--force` here.
+- The forecasts take about 9 hours on one core (about 220 ms per name and day). Run them after the nightly
+  tests (they start at 20:30) and check free memory first. It is safe to stop and repeat: saved names are skipped.
+- Once the size check is written, no more forecasts are added.
+- A name that fails twice is left out and listed in `f4_failed.json`. More than 2% of such names is a broken run (exit 1).
+
+| Exit | Meaning | What to do |
+|---|---|---|
+| 0 | Done. Also when a passed size check or the read is already written (it is not run again) | Go to the next step |
+| 1 | Failed or refused: the message says why. Includes a size check that did not pass and another F4 run going | Read the message. A failed size check needs a dated amendment to the study file before any read |
+| 2 | Locked: `--read` before 2027-01-22, with no passed size check, or with forecasts or scoring code other than the ones it checked. A mistyped option also exits 2 | Wait, run the missing step, or restore the code of the commit the message names |
+| 3 | Unfinished: the time limit, a name that failed once (it gets a second try), or `--size-check` while names are still to do | Run `--forecasts` again |
+| 75 | The FMP bar or dividend job was refused. Nothing was pinned | Run again in bulk hours, or when the budget allows |
+
+If dividends keep failing for some names, `--forecasts --release-failed SYM1,SYM2` leaves them out and records it.
+
+**"The forecasting code or a library changed".** The pinned run remembers the forecasting functions, the
+registered constants and the numpy, pandas, scipy, statsmodels, prophet and cmdstanpy versions. Old and new forecasts must
+not be mixed. Restore the version the message names, or move `OUTPUT_DIR/lab_point_skill/` away and start
+again. Do not upgrade those libraries while the study is running.
+
+**Files.** Inputs, forecasts and the size check are in `OUTPUT_DIR/lab_point_skill/`. The result is written
+once to `OUTPUT_DIR/lab_studies/f4_point_skill_replay.json`. Add it to the study file as a dated note.
+
+**Live sign check, whatever the verdict.** Once 120 origin days made since 2026-12-21 have a 30-day outcome in
+the live ledger (about July or August 2027), compare the sign of each model's live gain with the replay's.
+A flip is a reason to look for a bug, not a new verdict. No script does this.
+
 ## 4. Contacts
 
 | Role | Contact | Notes |

@@ -160,3 +160,44 @@ The author expects no skill.
 - 2026-12-27: registered, before any price was loaded for it and before its code was committed. Design reviewed by an
   independent advisor, who proposed 1% as the smallest useful gain and Prophet as a side test. 0.5% was kept because it is the
   live gate's margin, and Prophet is a main candidate because it is the model that most often disagrees with the price.
+- 2026-12-27, amendment 1 (after an independent advisor and two code reviews; **before any price was loaded for this study
+  and before its size check ran**). Where it differs from the text above, this note counts.
+  - *Dropped forecasts in decision point 4.* The day's average move is taken over the forecasts a model made. A dropped or
+    failed one stays equal to naive there too.
+  - *Bounded comes before "cannot tell".* A model whose 99% upper bound is below 0.5% is reported as bounded, whatever its
+    power. ARIMA and Holt-Winters stay so close to the price that a 0.5% gain may be out of their reach. That is an
+    answer, not a lack of data. "Cannot tell" is said only of a model that neither passes nor is bounded. For such a model
+    "bounded" follows almost from arithmetic, so its largest reachable gain is reported next to it.
+  - *The bounded-no check* runs at a true gain of 0.5%, the hardest case. It cannot be run for a model that cannot reach 0.5%,
+    which is reported and does not block the read.
+  - *Power* comes from the simulated noise and covers point 1 only (p at 1%). At a true gain of exactly 0.5%, point 2 holds
+    about half the time, so a pass is at most about a coin flip there.
+  - *Calibration.* The strength that gives a stated gain is set on 20 made-up histories and their 20 mirror images. The
+    average gain at "no skill" is then exactly 0. With 40 plain histories it was off by up to 0.4 points on some seeds.
+  - *One harder noise, reported and not a bar:* real moves with market-wide sign flips every 120 sessions, twice the
+    dependence the test assumes. Neither gated noise can show whether 60 sessions is long enough. On made-up series the test keeps
+    its size up to about 120 sessions and passes too often beyond that.
+  - *Rounding.* The rescaled closes are rounded to 8 decimals. Without it, a dividend paid after the origin changed the last binary
+    digit of old prices, and Prophet's optimizer turned that into forecasts up to 0.9% different. Live does not round, so a
+    replayed Prophet forecast can differ from a live one by that much, in no particular direction. A name without an
+    as-traded close on an origin day has no forecast that day.
+  - *A model that always equals naive* gains exactly 0 and is bounded. It does not block the size check.
+  - *Lean and constant drift* are taken over every name with a forecast that day, also those that stop trading later.
+  - *Candidate list:* the `price_bars` list, as F1. There is no option for another. **The dated list
+    (`lab_dated_candidates.csv`) is not used:** it is valid only from 2016 and would change the sample between the two halves.
+  - *Tolerances of the runner.* A name that fails twice is left out, and more than 2% of such names is a broken run. So is a
+    model with no output on more than 20% of origins, or fewer than 90% of origin days scored. Names whose dividends FMP
+    cannot serve are left out only by hand and are listed in the result.
+  - *Code.* The size check stores a fingerprint of the scoring code and the read refuses if it changed. The code that makes the
+    forecasts is pinned the same way.
+- 2026-12-27, disclosures (nothing changes).
+  - *Survivorship is uneven.* 28% of the S&P 500 members of January 2015 are missing from the candidate list, 16% in 2020 and 2%
+    in 2026 (`lab_README.md`, 2026-12-24), so the first half is affected more than the second. In a made-up test that
+    removed every name after a 75% fall, no-skill trend and reversal forecasts gained at most 0.04 points from it and
+    constant drift gained 0.2 points. That points to the upward lean that points 3 and 4 remove, but a toy is not proof.
+  - *The models forecast total return and are scored on price.* They see dividend-adjusted closes, so on a dividend payer a
+    model that carries drift is a little too high (about 0.2% over 30 days at a 2% yield). The total-return result is exploratory.
+  - *0.5% is the gate's number, not its yardstick.* The gate compares the median log error of one symbol. This study compares the mean
+    volatility-scaled error of all. A "no" here does not bound the gate's own measure.
+  - *Busy markets weigh more,* because each error is divided by the volatility of the past two years. The gain is not that of a
+    typical day.

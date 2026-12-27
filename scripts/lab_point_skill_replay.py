@@ -60,6 +60,7 @@ STUDY_FILE = "f4_point_skill"
 MAX_FAILED_SHARE = 0.02          # names that could not be computed
 MAX_NO_OUTPUT_SHARE = 0.20       # origins on which one model gave nothing at all
 MIN_ORIGIN_SHARE = 0.90          # origin days that must hold enough scored names
+FAILED_TRIES = 2                 # a name that failed this often is left out (within MAX_FAILED_SHARE)
 EXIT_FAILED, EXIT_LOCKED, EXIT_REFUSED, EXIT_UNFINISHED = 1, 2, 75, 3
 
 
@@ -115,6 +116,10 @@ class Folder:
     def size_check(self) -> Path:
         return self.root / "f4_size_check.json"
 
+    @property
+    def failed(self) -> Path:
+        return self.root / "f4_failed.json"
+
     def forecasts(self, symbol: str) -> Path:
         return self.root / "forecasts" / f"{symbol.replace('/', '_')}.pkl"
 
@@ -127,11 +132,19 @@ def _sha_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _versions(*names: str) -> List[str]:
+    from importlib import metadata
+
+    return [f"{name} {metadata.version(name)}" for name in names]
+
+
+def _sha_text(parts: Sequence[str]) -> str:
+    return hashlib.sha256("\n".join(parts).encode()).hexdigest()
+
+
 def model_fingerprint() -> str:
     """Changes when the code or library that makes a forecast changes, and only
     then: an unrelated ``git pull`` between two nights does not end the run."""
-    from importlib import metadata
-
     import forecasting_engine as fe
 
     engine = fe.ForecastingEngine
@@ -139,11 +152,22 @@ def model_fingerprint() -> str:
         fe.realized_daily_log_sigma, fe.clean_log_returns, fe.apply_forecast_guards, fe._prophet_class,
         fe._quiet_fit_warnings, engine.shrink_drift, engine.run_arima_fit, engine.forecast_from_arima_fit,
         engine.run_holt_winters_fit, engine.forecast_from_hw_fit, engine.run_prophet_forecast,
-        engine._get_last_forecast_value, ps.window_slice, ps.forecast_origin)]
-    parts.append(repr((engine._HW_CANDIDATES, ps.HORIZON, ps.HORIZONS, ps.STEP, ps.WINDOW_CALENDAR_DAYS,
-                       ps.MIN_WINDOW_BARS, ps.CLAMP_K, ps.INPUT_TOLERANCE)))
-    parts += [f"{name} {metadata.version(name)}" for name in ("numpy", "pandas", "scipy", "statsmodels", "prophet")]
-    return hashlib.sha256("\n".join(parts).encode()).hexdigest()
+        engine._get_last_forecast_value, ps.window_slice, ps.forecast_origin,
+        rp.origin_grid, rp.symbol_bars, rp.positions, origins, forecast_symbol)]
+    parts.append(repr((engine._HW_CANDIDATES, fe.REALIZED_SIGMA_MIN_RETURNS, lf.MIN_HISTORY, ps.HORIZON, ps.HORIZONS,
+                       ps.STEP, ps.WINDOW_CALENDAR_DAYS, ps.MIN_WINDOW_BARS, ps.CLAMP_K, ps.INPUT_TOLERANCE)))
+    return _sha_text(parts + _versions("numpy", "pandas", "scipy", "statsmodels", "prophet", "cmdstanpy"))
+
+
+def scoring_fingerprint() -> str:
+    """The scoring code: what the size check proved must be what the read runs."""
+    from forecasting import overlap_robust_test
+
+    parts = [inspect.getsource(m) for m in (ps, overlap_robust_test)]
+    parts += [inspect.getsource(f) for f in (lf.dividend_ratios, lf.price_log_return, lf.trailing_yield,
+                                             lf.yield_group, rp.symbol_bars, rp.positions, ten_day_moves,
+                                             add_outcomes)]
+    return _sha_text(parts + _versions("numpy", "pandas", "scipy"))
 
 
 def code_commit() -> Optional[str]:
@@ -164,8 +188,7 @@ def read_lists(args: argparse.Namespace) -> Dict[str, Any]:
         raise Refused(f"no exclusion file at {args.exclude_file} (without it ETFs would be scored)")
     conn = bt.connect_readonly(args.db or bt.default_db_path())
     try:
-        candidates = (bt.read_candidates_file(args.candidates_file) if args.candidates_file
-                      else bt.read_candidates(conn))
+        candidates = bt.read_candidates(conn)  # registered: the price_bars list, no other
         exclusions, sha = bt.read_exclusions(args.exclude_file)
     finally:
         conn.close()
@@ -220,6 +243,9 @@ def pin_inputs(args: argparse.Namespace, config: Config, folder: Folder, today: 
         loaded = bt.load_l16_dividends(sorted(years), config.data_end, fetch=dividends_fetch, cache=folder.dividends)
     except fmp_usage.NotAdmitted as exc:
         raise Refused(f"the dividend job was refused ({exc}); run again", EXIT_REFUSED) from exc
+    if loaded["stats"].get("not_requested"):
+        raise Refused(f"the dividend job stopped early: {len(loaded['stats']['not_requested'])} names were never asked "
+                      "for; run again", EXIT_REFUSED)
     rows = loaded["rows"]
     asked = {s.strip().upper() for s in args.release_failed.split(",") if s.strip()}
     failed = sorted(s for s, v in rows.items() if v is None)
@@ -264,6 +290,10 @@ class Inputs:
     calendar: pd.DatetimeIndex
     grid: pd.DatetimeIndex
 
+    @property
+    def stamp(self) -> str:
+        return f"{self.manifest['model_fingerprint']}:{self.manifest['inputs_sha256']}"
+
 
 def pinned_inputs(folder: Folder, config: Config) -> Inputs:
     if not folder.manifest.exists():
@@ -286,8 +316,9 @@ def pinned_inputs(folder: Folder, config: Config) -> Inputs:
 # ---------------------------------------------------------------------------
 
 def origins(bars: rp.SymbolBars, inputs: Inputs, years: Sequence[int]) -> List[int]:
-    """Bar positions this name is forecast at (its shortest window is complete)."""
-    return [i for i in rp.positions(bars, inputs.grid, inputs.calendar, min(ps.HORIZONS), lf.MIN_HISTORY - 1)
+    """Bar positions this name is forecast at: every origin day of its universe
+    years on which it has a bar. Whether it still trades later is not looked at."""
+    return [i for i in rp.positions(bars, inputs.grid, inputs.calendar, 0, lf.MIN_HISTORY - 1)
             if bars.dates[i].year in years]
 
 
@@ -304,50 +335,131 @@ def forecast_symbol(symbol: str, inputs: Inputs, engine: Any) -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
-def make_forecasts(inputs: Inputs, folder: Folder, max_minutes: Optional[float], engine: Any = None) -> int:
-    """Fill the missing per-name files. A name that fails is retried next time."""
-    todo = [s for s in sorted(inputs.years) if not folder.forecasts(s).exists()]
-    done = len(inputs.years) - len(todo)
-    if todo and engine is None:
-        from forecasting_engine import PROPHET_AVAILABLE, ForecastingEngine
+def check_output(rows: pd.DataFrame, symbol: str) -> None:
+    """Raise when a model gave nothing on many origins: a broken model must not
+    be saved and later scored as naive."""
+    for m in ps.BASE_MODELS if len(rows) else ():
+        silent = int((rows[f"{m}_{ps.HORIZON}_reason"] == ps.REASON_NO_OUTPUT).sum())
+        if silent >= 3 and silent > MAX_NO_OUTPUT_SHARE * len(rows):
+            raise RuntimeError(f"{m} gave no forecast on {silent} of {len(rows)} origins of {symbol}")
 
-        if not PROPHET_AVAILABLE:
-            raise Refused("Prophet is not installed here; it is one of the five candidates")
-        engine = ForecastingEngine()
-    started, failed = time.monotonic(), []
-    for n, symbol in enumerate(todo, 1):
+
+def probe(engine: Any) -> None:
+    """Every model must answer on a plain made-up series before hours are spent."""
+    dates = pd.bdate_range("2020-01-01", periods=400)
+    closes = 100.0 * np.exp(np.cumsum(np.random.default_rng(0).normal(0.0005, 0.01, len(dates))))
+    row = ps.forecast_origin(closes, dates, len(dates) - 1, engine) or {}
+    silent = [m for m in ps.BASE_MODELS if row.get(f"{m}_{ps.HORIZON}_reason") != ps.REASON_OK]
+    if silent:
+        raise Refused(f"{', '.join(silent)} gave no forecast on a test series: fix the installation first")
+
+
+def quiet_cmdstan() -> Callable[[], None]:
+    """Silence Stan's two log lines a fit; the returned function deletes the
+    files it keeps for every fit until the process ends."""
+    import contextlib
+
+    logging.getLogger("cmdstanpy").setLevel(logging.WARNING)
+    try:
+        import cmdstanpy
+
+        folder = Path(cmdstanpy._TMPDIR)
+    except (ImportError, AttributeError, TypeError):
+        return lambda: None
+
+    def clear() -> None:
+        for path in folder.glob("**/*"):
+            if path.is_file():
+                with contextlib.suppress(OSError):
+                    path.unlink()
+
+    return clear
+
+
+def read_saved(inputs: Inputs, folder: Folder, symbol: str) -> Optional[pd.DataFrame]:
+    """A name's saved forecasts; None when there are none made by this code on
+    these inputs (missing, unreadable, or left over from another run)."""
+    path = folder.forecasts(symbol)
+    if not path.exists():
+        return None
+    try:
+        saved = pd.read_pickle(path)  # nosec B301 - written by this script
+        if saved["stamp"] == inputs.stamp:
+            return saved["rows"]
+        logger.warning("%s was made by another run; ignored", path)
+    except Exception as exc:  # noqa: BLE001 -- a damaged file is made again
+        logger.warning("%s cannot be read (%s: %s)", path, type(exc).__name__, exc)
+    return None
+
+
+def failed_names(folder: Folder) -> Dict[str, Dict[str, Any]]:
+    return json.loads(folder.failed.read_text(encoding="utf-8")) if folder.failed.exists() else {}
+
+
+def make_forecasts(inputs: Inputs, folder: Folder, max_minutes: Optional[float], engine: Any = None) -> int:
+    """Fill the missing per-name files. A name that fails is tried
+    :data:`FAILED_TRIES` times over separate runs, then left out."""
+    from execution import lab_files
+
+    failed = failed_names(folder)
+    total = len(inputs.years)
+    todo = [s for s in sorted(inputs.years) if read_saved(inputs, folder, s) is None
+            and failed.get(s, {}).get("tries", 0) < FAILED_TRIES]
+    if todo:
+        if engine is None:
+            from forecasting_engine import ForecastingEngine
+
+            engine = ForecastingEngine()
+        probe(engine)
+    clear = quiet_cmdstan()
+    started = time.monotonic()
+    for n, symbol in enumerate(todo):
         if max_minutes is not None and time.monotonic() - started > 60.0 * max_minutes:
-            print(f"stopped after {max_minutes:g} minutes: {done + n - 1 - len(failed)} of {len(inputs.years)} names "
-                  "saved. Run it again to go on.", file=sys.stderr)
+            print(f"stopped after {max_minutes:g} minutes: {len(todo) - n} of {total} names to go. Run it again to "
+                  "go on.", file=sys.stderr)
             return EXIT_UNFINISHED
         try:
-            bt._write_pickle_atomic(folder.forecasts(symbol), forecast_symbol(symbol, inputs, engine))
+            rows = forecast_symbol(symbol, inputs, engine)
+            check_output(rows, symbol)
+            bt._write_pickle_atomic(folder.forecasts(symbol), {"stamp": inputs.stamp, "rows": rows})
+            changed = failed.pop(symbol, None) is not None
         except Exception as exc:  # noqa: BLE001 -- per-name dead-letter
             logger.warning("%s not computed: %s: %s", symbol, type(exc).__name__, exc)
-            failed.append(symbol)
-        if n % 10 == 0:
-            logger.info("%d of %d names saved", done + n - len(failed), len(inputs.years))
-    print(f"{len(inputs.years) - len(failed)} of {len(inputs.years)} names saved"
-          + (f"; not computed: {', '.join(failed[:20])}" if failed else ""), file=sys.stderr)
-    return EXIT_UNFINISHED if failed else 0
+            failed[symbol] = {"tries": failed.get(symbol, {}).get("tries", 0) + 1,
+                              "error": f"{type(exc).__name__}: {exc}"}
+            changed = True
+        if changed:
+            lab_files.replace_atomic(folder.failed, json.dumps(failed, indent=2))
+        clear()
+        if (n + 1) % 10 == 0:
+            logger.info("%d of %d names to go", len(todo) - n - 1, total)
+    print(f"{total - len(failed)} of {total} names saved"
+          + (f"; not computed: {', '.join(sorted(failed)[:20])}" if failed else ""), file=sys.stderr)
+    if any(f["tries"] < FAILED_TRIES for f in failed.values()):
+        print("Run it again: those names get one more try.", file=sys.stderr)
+        return EXIT_UNFINISHED
+    if len(failed) > MAX_FAILED_SHARE * total:
+        raise Refused(f"{len(failed)} of {total} names could not be computed ({folder.failed}): the run is broken")
+    return 0
 
 
 def saved_forecasts(inputs: Inputs, folder: Folder) -> Dict[str, Any]:
     """All saved forecasts in one table, with their hash and what is missing."""
-    frames, missing, empty = [], [], []
+    failed = failed_names(folder)
+    frames, missing, empty, waiting = [], [], [], []
     for symbol in sorted(inputs.years):
-        path = folder.forecasts(symbol)
-        if not path.exists():
-            missing.append(symbol)
-            continue
-        frame = pd.read_pickle(path)  # nosec B301 - written by this script
-        if len(frame):
+        frame = read_saved(inputs, folder, symbol)
+        if frame is None:
+            (missing if failed.get(symbol, {}).get("tries", 0) >= FAILED_TRIES else waiting).append(symbol)
+        elif len(frame):
             frames.append(frame)
         else:
             empty.append(symbol)
+    if waiting:
+        raise Refused(f"{len(waiting)} of {len(inputs.years)} names have no forecasts yet ({', '.join(waiting[:10])}): "
+                      "run --forecasts", EXIT_UNFINISHED)
     if len(missing) > MAX_FAILED_SHARE * len(inputs.years):
-        raise Refused(f"{len(missing)} of {len(inputs.years)} names have no forecasts yet: run --forecasts",
-                      EXIT_UNFINISHED)
+        raise Refused(f"{len(missing)} of {len(inputs.years)} names could not be computed: the run is broken")
     if not frames:
         raise Refused("no forecast was made for any name")
     rows = pd.concat(frames, ignore_index=True)
@@ -429,12 +541,15 @@ def run_size_check(config: Config, folder: Folder, today: date) -> int:
     if folder.size_check.exists():
         print(folder.size_check.read_text(encoding="utf-8"))
         print(f"{folder.size_check} is already written; not re-run.", file=sys.stderr)
-        return 0
+        passed = json.loads(folder.size_check.read_text(encoding="utf-8"))["size_check"]["passed"]
+        return 0 if passed else EXIT_FAILED
+    # Taken now, not after the check: a `git pull` meanwhile would record other code.
+    code = {"code_commit": code_commit(), "scoring_fingerprint": scoring_fingerprint()}
     inputs = pinned_inputs(folder, config)
     saved = saved_forecasts(inputs, folder)
     panel = ps.Panel(saved["rows"], inputs.grid)
     result = ps.size_check(panel, ten_day_moves(inputs, panel.names), draws=config.size_draws)
-    report = {"study": "f4", "checked_on": today.isoformat(), "code_commit": code_commit(),
+    report = {"study": "f4", "checked_on": today.isoformat(), **code,
               "forecasts_sha256": saved["sha256"], "missing_names": saved["missing_names"],
               "forecast_census": {str(h): ps.census(saved["rows"], h) for h in ps.HORIZONS}, "size_check": result}
     bt.freeze(report, folder.size_check)
@@ -452,6 +567,9 @@ def run_read(config: Config, folder: Folder, output_dir: Path, today: date) -> i
     check = json.loads(folder.size_check.read_text(encoding="utf-8"))
     if check["size_check"].get("passed") is not True:
         raise Refused("the size check did not pass: the test needs a dated amendment before any read", EXIT_LOCKED)
+    if check["scoring_fingerprint"] != scoring_fingerprint():
+        raise Refused(f"the scoring code changed since the size check (commit {check['code_commit']}): restore it, or "
+                      f"record a dated amendment, move {folder.size_check} away and check again", EXIT_LOCKED)
     inputs = pinned_inputs(folder, config)
     saved = saved_forecasts(inputs, folder)
     if saved["sha256"] != check["forecasts_sha256"]:
@@ -495,7 +613,6 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-minutes", type=float, default=None, help="with --forecasts: stop after this long")
     p.add_argument("--output-dir", type=Path, default=None)
     p.add_argument("--db", type=Path, default=None, help="trading database (read-only) for the candidate names")
-    p.add_argument("--candidates-file", type=Path, default=None)
     p.add_argument("--exclude-file", type=Path, default=bt.DEFAULT_EXCLUDE_FILE)
     p.add_argument("--release-failed", default="",
                    help="comma-separated names whose dividends cannot be fetched: left out and recorded")

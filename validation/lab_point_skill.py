@@ -47,6 +47,7 @@ OPINION_BAND = 0.01             # the signal ignores forecasts within 1% of pric
 SIZE_DRAWS = 2000
 SIZE_SEED = 20270104
 NOISES = ("simulated", "real_moves")
+LONG_RUN_DAYS = 120             # a harder noise, reported only: regimes twice as long as the test assumes
 SIZE_BAR_05 = 0.075
 SIZE_BAR_01 = 0.02
 POWER_TARGET = 0.80
@@ -76,7 +77,8 @@ def forecast_origin(closes: np.ndarray, dates: pd.DatetimeIndex, pos: int, engin
 
     ``closes`` are dividend-adjusted. The window is rescaled so its last close
     is ``last_price`` (the as-traded close), because an adjusted level depends
-    on dividends paid after the origin.
+    on dividends paid after the origin. ``None`` leaves the level alone; a
+    ``last_price`` that is not a price gives no forecast.
 
     Returns ``{"sigma", "<model>_<h>", "<model>_<h>_reason"}`` with deviations;
     a model that gave nothing, or that a live guard dropped, is NaN with its
@@ -89,8 +91,14 @@ def forecast_origin(closes: np.ndarray, dates: pd.DatetimeIndex, pos: int, engin
     c = np.array(closes[window], dtype=float)
     if c.size < MIN_WINDOW_BARS or not (np.isfinite(c).all() and (c > 0).all()):
         return None
-    if last_price is not None and math.isfinite(last_price) and last_price > 0:
+    if last_price is not None:
+        if not (math.isfinite(last_price) and last_price > 0):
+            return None  # the adjusted level alone would depend on later dividends
         c = c * (float(last_price) / c[-1])
+    # Prophet's optimizer turns a difference in the last binary digit into a
+    # different forecast (up to 0.9% in a test), and a later dividend changes that
+    # digit. Rounding makes the forecast repeatable.
+    c = np.round(c, 8)
     sigma = realized_daily_log_sigma(c)
     if sigma is None:
         return None
@@ -168,7 +176,8 @@ def trailing_price_drift(closes: np.ndarray, ratios: np.ndarray, dates: pd.Datet
 def market_drift(rows: pd.DataFrame) -> pd.Series:
     """The constant-drift control's daily rate at each origin date: the mean
     over names of their trailing price drift, averaged over every origin date up
-    to and including this one. Known at the origin."""
+    to and including this one. Known at the origin: every name with a bar that day
+    counts, whether or not it still trades when the outcome is due."""
     return rows.groupby("date")["drift"].mean().sort_index().expanding().mean()
 
 
@@ -181,6 +190,10 @@ def loss_table(rows: pd.DataFrame, h: int = HORIZON, outcome: str = "price") -> 
     ``<outcome>_<h>``. A row without an outcome is not scored. A model with no
     forecast is scored as naive (deviation 0)."""
     col = f"{outcome}_{h}"
+    used = [f"{m}_{h}" for m in models_at(h)]
+    # Each model's average move of the day, over every forecast it made, also for
+    # names that are not scored later.
+    leans = rows.groupby("date")[used].mean()
     d = rows[np.isfinite(rows[col].to_numpy(dtype=float)) & (rows["sigma"].to_numpy(dtype=float) > _DEGENERATE)]
     counts = d.groupby("date")["sigma"].transform("size")
     d = d[counts >= MIN_NAMES_PER_DATE]
@@ -193,10 +206,11 @@ def loss_table(rows: pd.DataFrame, h: int = HORIZON, outcome: str = "price") -> 
     rate = market_drift(rows).reindex(d["date"]).to_numpy(dtype=float)
     out[DRIFT] = np.abs(rate * h - real) / scale
     for m in models_at(h):
-        dev = np.nan_to_num(d[f"{m}_{h}"].to_numpy(dtype=float), nan=0.0)
-        out[m] = np.abs(dev - real) / scale
-        lean = pd.Series(dev).groupby(out["date"]).transform("mean").to_numpy()
-        out[f"{m}_demeaned"] = np.abs(dev - lean - real) / scale
+        dev = d[f"{m}_{h}"].to_numpy(dtype=float)
+        lean = leans[f"{m}_{h}"].reindex(d["date"]).to_numpy(dtype=float)
+        # No forecast is naive in both columns: nothing was said, so there is no lean to remove.
+        out[m] = np.abs(np.nan_to_num(dev, nan=0.0) - real) / scale
+        out[f"{m}_demeaned"] = np.abs(np.nan_to_num(dev - lean, nan=0.0) - real) / scale
     return out
 
 
@@ -221,11 +235,18 @@ def tail_p(series: np.ndarray, h: int, side: str) -> Optional[float]:
     return float(stdtr(int(dof), t if side == "lower" else -t))
 
 
+def same_as_naive(diff: np.ndarray) -> bool:
+    return bool(diff.size) and float(np.max(np.abs(diff))) < _DEGENERATE
+
+
 def gain_upper_bound(diff: np.ndarray, naive: np.ndarray, h: int, alpha: float) -> Optional[float]:
     """The largest relative gain ``s`` not rejected at one-sided ``alpha``.
 
     A gain of ``s`` or more means ``mean(diff + s * naive) <= 0``, so each ``s``
-    is an ordinary test on one series (no ratio, no delta method)."""
+    is an ordinary test on one series (no ratio, no delta method). A model that
+    always equals naive gains exactly 0."""
+    if same_as_naive(diff):
+        return 0.0
     if tail_p(diff, h, "upper") is None:
         return None
 
@@ -300,7 +321,8 @@ def verdict(primary: Mapping[str, Any], cannot_tell: Sequence[str] = ()) -> Dict
     ``pass``: at least one model clears every bar. ``bounded_no``: every
     model's 99% upper bound is under :data:`MIN_GAIN`. Anything else is
     ``inconclusive``. ``cannot_tell`` names the models whose size check said the
-    study cannot detect a gain of :data:`MIN_GAIN`."""
+    study cannot detect a gain of :data:`MIN_GAIN`; it is only said of a model that
+    neither passed nor was bounded, because a bound is an answer."""
     models = primary.get("models") or {}
     if set(models) != set(MODELS):
         return {"verdict": "inconclusive", "passed": [], "models": {}, "reason": "not every model was scored"}
@@ -317,9 +339,10 @@ def verdict(primary: Mapping[str, Any], cannot_tell: Sequence[str] = ()) -> Dict
             "both_halves_positive": all(g is not None and g > 0 for g in halves),
         }
         upper = r["gain_upper_99"]
+        bounded_model = upper is not None and upper < MIN_GAIN
         detail[m] = {"holm_p": adjusted[m], "checks": checks, "passed": all(checks.values()),
-                     "bounded_below_min_gain": upper is not None and upper < MIN_GAIN,
-                     "cannot_tell": m in cannot_tell and not all(checks.values())}
+                     "bounded_below_min_gain": bounded_model,
+                     "cannot_tell": m in cannot_tell and not bounded_model and not all(checks.values())}
     passed = [m for m in MODELS if detail[m]["passed"]]
     bounded = all(detail[m]["bounded_below_min_gain"] for m in MODELS)
     name = "pass" if passed else "bounded_no" if bounded else "inconclusive"
@@ -358,8 +381,8 @@ def rank_result(rows: pd.DataFrame, h: int = HORIZON) -> Dict[str, Any]:
 
 
 def group_gains(rows: pd.DataFrame, h: int = HORIZON) -> Dict[str, Any]:
-    """Each model's gain inside each dividend group (F2's groups). The groups
-    share the whole panel's constant-drift history, so no test is made here."""
+    """Each model's gain inside each dividend group (F2's groups). Shares only:
+    no test is made here."""
     out: Dict[str, Any] = {}
     for group, sub in rows.dropna(subset=["group"]).groupby("group"):
         losses = loss_table(sub, h)
@@ -431,12 +454,12 @@ def simulated_outcomes(rng: np.random.Generator, n_dates: int, n_names: int) -> 
     return _window_sums(blocks) / math.sqrt(HORIZON)
 
 
-def flipped_outcomes(rng: np.random.Generator, blocks: np.ndarray) -> np.ndarray:
+def flipped_outcomes(rng: np.random.Generator, blocks: np.ndarray, run_days: int = VOL_CLUSTER_DAYS) -> np.ndarray:
     """Real 10-day price moves (dates x names) with the sign of the whole market
-    flipped at random for every stretch of 60 sessions. Real sizes, clustering
+    flipped at random for every stretch of ``run_days`` sessions. Real sizes, clustering
     and co-movement; the direction, which is all a forecast is scored on, is
     made up."""
-    run = VOL_CLUSTER_DAYS // STEP
+    run = run_days // STEP
     offset = int(rng.integers(0, run))
     group = (np.arange(blocks.shape[0]) + offset) // run
     signs = rng.choice((-1.0, 1.0), size=int(group.max()) + 1)
@@ -462,19 +485,22 @@ def boundary_draw(noise: np.ndarray, dev: np.ndarray, k: float) -> Tuple[np.ndar
 
 
 def strength_for_gain(noises: Sequence[np.ndarray], dev: np.ndarray,
-                      targets: Sequence[float]) -> Dict[float, Optional[float]]:
+                      targets: Sequence[float]) -> Tuple[Dict[float, Optional[float]], float]:
     """The skill strength ``k`` whose average gain is each target, from a few
     calibration draws. The gain rises from 0 at ``k = 1/2`` to a peak that depends
     on how far the model strays from the price; a target above the peak is
-    ``None``: this model could not gain that much whatever happened."""
+    ``None``: this model could not gain that much whatever happened. Also returns
+    the peak."""
+    if not np.any(np.abs(np.nan_to_num(dev, nan=0.0)) > _DEGENERATE):
+        return {t: None for t in targets}, 0.0
     ks = 0.5 + np.concatenate([[0.0], np.geomspace(0.02, 400.0, 60)])
     gains = np.zeros(ks.size)
     for i, k in enumerate(ks):
         pairs = [boundary_draw(noise, dev, float(k)) for noise in noises]
-        gains[i] = float(np.mean([_gain(diff, naive) or 0.0 for diff, naive in pairs]))
+        gains[i] = _gain(np.concatenate([d for d, _ in pairs]), np.concatenate([n for _, n in pairs])) or 0.0
     peak = int(np.argmax(gains))
     rising, at = np.maximum.accumulate(gains[: peak + 1]), ks[: peak + 1]
-    return {t: float(np.interp(t, rising, at)) if rising[-1] >= t else None for t in targets}
+    return {t: float(np.interp(t, rising, at)) if rising[-1] >= t else None for t in targets}, float(rising[-1])
 
 
 def size_check(panel: Panel, real_blocks: np.ndarray, draws: int = SIZE_DRAWS,
@@ -491,30 +517,43 @@ def size_check(panel: Panel, real_blocks: np.ndarray, draws: int = SIZE_DRAWS,
     n_dates = panel.scale.shape[0] - HORIZON // STEP + 1
     scale = panel.scale[:n_dates]
     dev = {m: panel.dev[m][:n_dates] for m in MODELS}
+    whole = np.isfinite(_window_sums(real_blocks))  # the names and days the read can score
 
     def noises(stream: int, i: int) -> Dict[str, np.ndarray]:
         rng = np.random.default_rng([seed, stream, i])
-        return {"simulated": simulated_outcomes(rng, n_dates, scale.shape[1]),
-                "real_moves": flipped_outcomes(rng, real_blocks) / scale}
+        return {"simulated": np.where(whole, simulated_outcomes(rng, n_dates, scale.shape[1]), np.nan),
+                "real_moves": flipped_outcomes(rng, real_blocks) / scale,
+                "long_runs": flipped_outcomes(rng, real_blocks, LONG_RUN_DAYS) / scale}
 
-    calibration = [noises(1, i) for i in range(CALIBRATION_DRAWS)]
-    strengths = {src: {m: strength_for_gain([c[src] for c in calibration], dev[m],
-                                            GAIN_TARGETS if src == "simulated" else (MIN_GAIN,))
-                       for m in MODELS} for src in NOISES}
+    # Every draw is used together with its mirror image. The noise is symmetric,
+    # so at k = 1/2 the average gain is then 0 by construction, not by luck.
+    calibration = [noises(1, i) for i in range(CALIBRATION_DRAWS // 2)]
+    fitted = {src: {m: strength_for_gain([s * c[src] for c in calibration for s in (1.0, -1.0)], dev[m],
+                                         GAIN_TARGETS if src == "simulated" else (MIN_GAIN,))
+                    for m in MODELS} for src in NOISES}
+    strengths = {src: {m: fitted[src][m][0] for m in MODELS} for src in NOISES}
     del calibration
 
     size = {src: {m: np.zeros(3) for m in MODELS} for src in NOISES}
     skilled = {src: {m: {t: np.zeros(3) for t, k in strengths[src][m].items() if k is not None}
                      for m in MODELS} for src in NOISES}
     untestable = {m: 0 for m in MODELS}
+    long_runs = {m: np.zeros(2) for m in MODELS}
     for i in range(draws):
         made_up = noises(0, i)
+        longer = made_up.pop("long_runs")
+        for m in MODELS:
+            p = tail_p(boundary_draw(longer, dev[m], 0.5)[0], HORIZON, "lower")
+            long_runs[m] += (_at_most(p, ALPHA), _at_most(p, strict))
         for src, noise in made_up.items():
             for m in MODELS:
                 diff, naive = boundary_draw(noise, dev[m], 0.5)
                 p = tail_p(diff, HORIZON, "lower")
                 if p is None:
-                    untestable[m] += 1
+                    if same_as_naive(diff):  # it can never pass
+                        size[src][m] += (0, 0, 1)
+                    else:
+                        untestable[m] += 1
                     continue
                 size[src][m] += (p <= ALPHA, p <= strict, _bounded(diff, naive, strict))
                 for target, tally in skilled[src][m].items():
@@ -528,8 +567,13 @@ def size_check(panel: Panel, real_blocks: np.ndarray, draws: int = SIZE_DRAWS,
     for m in MODELS:
         no_skill = {src: {"passes_at_5pct": float(c[m][0] / draws), "passes_at_1pct": float(c[m][1] / draws),
                           "called_bounded": float(c[m][2] / draws)} for src, c in size.items()}
-        wrongly_bounded = {src: float(skilled[src][m][MIN_GAIN][1] / draws) if MIN_GAIN in skilled[src][m] else None
-                           for src in NOISES}
+        # What happened when the true gain was MIN_GAIN. None: with its forecasts this
+        # close to the price, the model cannot gain that much, so nothing can be wrongly bounded.
+        at_min_gain = {src: {"peak_gain": fitted[src][m][1], "strength": strengths[src][m][MIN_GAIN],
+                             **dict(zip(("power", "called_bounded", "gain"),
+                                        [float(v / draws) for v in skilled[src][m][MIN_GAIN]]
+                                        if MIN_GAIN in skilled[src][m] else (None, None, None)))} for src in NOISES}
+        wrongly_bounded = {src: at_min_gain[src]["called_bounded"] for src in NOISES}
         within = (all(s["passes_at_5pct"] <= SIZE_BAR_05 and s["passes_at_1pct"] <= SIZE_BAR_01
                       for s in no_skill.values())
                   and all(w is None or w <= SIZE_BAR_01 for w in wrongly_bounded.values()))
@@ -537,6 +581,9 @@ def size_check(panel: Panel, real_blocks: np.ndarray, draws: int = SIZE_DRAWS,
         curve = [(float(t[2] / draws), float(t[0] / draws)) for t in skilled["simulated"][m].values()]
         smallest = detectable_gain(curve)
         out["models"][m] = {"no_skill": no_skill, "wrongly_bounded": wrongly_bounded, "within_bar": within,
+                            "at_min_gain": at_min_gain,
+                            "long_runs_not_a_bar": {"passes_at_5pct": float(long_runs[m][0] / draws),
+                                                    "passes_at_1pct": float(long_runs[m][1] / draws)},
                             "power_curve": [{"gain": g, "power": p} for g, p in curve],
                             "detectable_gain": smallest,
                             "cannot_tell": smallest is None or smallest > MIN_GAIN}
