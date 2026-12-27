@@ -1,6 +1,6 @@
 {
   "meta": {
-    "git_commit": "f5ac5fe30a9b2fa62fd858eb16ac942f951bbbf0",
+    "git_commit": "9b0f8b79188d99e15ef303c6a40b61d719552aae",
     "generator": "scripts/measure_settings_census.py"
   },
   "field_types": {
@@ -3446,7 +3446,7 @@
     }
   ],
   "read_forms": {
-    "files_scanned": 562,
+    "files_scanned": 564,
     "files_unparseable_count": 0,
     "files_unparseable": [],
     "distinct_settings_aliases_found": [

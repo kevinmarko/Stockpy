@@ -243,6 +243,17 @@ Rows are written before the next session opens or never, into `LOCAL_DATA_ROOT/l
 F1 writes every fifth session, after one admitted bar top-up. F2 reads the forecast ledger
 read-only and stamps the day's last `monte_carlo` row. `scripts/lab_report.py` prints counts only.
 
+`lab_point_skill.py` (study F4, 2026-12-27): the pure rules of the replay that asks whether any live
+point forecaster (ARIMA, Holt-Winters, the Monte Carlo median, Prophet, or their equal-weight blend)
+beats "the price stays flat" at 30 trading days over all names together. It calls the live engine's own
+model code and price-distance guard, scores a dropped or failed forecast as naive, and tests one value
+per origin day with `forecasting/overlap_robust_test.py::har_t_test`. Its size check runs the test on
+made-up outcomes and can block the read. `scripts/lab_point_skill_replay.py` runs it by hand
+(`--coverage-only`, `--forecasts`, `--size-check`, `--read`, the last refused before 2027-01-22),
+pins its inputs once, saves forecasts per name and writes the result once to
+`OUTPUT_DIR/lab_studies/f4_point_skill_replay.json`. Method: `docs/experiments/f4_point_skill.md`;
+operation: `docs/RUNBOOK.md` §3.41.
+
 **L2, the ML ranker (operator OK 2026-11-30; the method is pre-registered in
 `docs/experiments/l2_ml_ranker.md`'s dated note of that day).** `validation/lab_ml_ranker.py` builds
 a stacked monthly panel on the lab universe from 2010: seven features (12-1 and 6-1 momentum, 1-month

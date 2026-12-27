@@ -205,4 +205,6 @@ random-strategy lottery (a luck benchmark, never adopted) were added on
 L10 insider (a purchase-count entry tilt and an abnormal-selling exit flag on
 FMP's quarterly counts; backtest only, no paper arm) was registered on
 2026-12-01: [l10_insider.md](l10_insider.md).
+F4, point forecasts against "the price stays flat" (a forecast study, no arm
+and no trade), was registered on 2026-12-27: [f4_point_skill.md](f4_point_skill.md).
 Waves 2 (L11 to L13, 2026-12-08) and 3 (L14 to L16, 2026-12-21) are also backtest only.
