@@ -212,6 +212,8 @@ MORE_CACHES["l20"] = (("--facts-peer-cache", "l18_facts_v2"),)
 #: cut or the 09:30 open. F1's fits (up to an hour) wait for the sleeves.
 SHADOWS_EARLY = (("forecasting.forecast_band_shadow", "scheduler_stage"), ("validation.lab_vol_shadow", "prepare"))
 SHADOWS_LATE = (("validation.lab_vol_shadow", "scheduler_stage"),)
+#: The live groups' fidelity reads: right after the sleeve stage, while the ledger is still the marked session's book.
+PAPER_READS = (("scripts.lab_paper_read", "scheduler_stage"),)
 
 
 def may_prune_caches(output_dir_arg: Optional[Path], cache_dir_arg: Optional[Path]) -> bool:
@@ -518,7 +520,7 @@ class Scheduler:
         self.events.append(ev)
         logger.info("%s %s: %s", ev.study, ev.kind, ev.detail)
         if ev.push and self.notifier is not None and not self.dry_run:
-            prio = "high" if ev.kind in ("error", "held", "sleeves_paused") else "default"
+            prio = "high" if ev.kind in ("error", "held", "sleeves_paused", "fidelity_failed") else "default"
             msg = ev.detail + (f"\n{ev.path}" if ev.path else "")
             try:
                 self.notifier(f"Lab {ev.study.upper()}: {ev.kind.replace('_', ' ')}", msg, prio)
@@ -1087,6 +1089,7 @@ class Scheduler:
         # Before the reads: a sleeve with no mark for the last session places no orders the next day,
         # and a read can run for hours, past the 04:00 ET bulk-job cut and the 09:30 open.
         self.run_sleeve_stage()
+        self.run_shadow_stages(PAPER_READS)
         froze = False
         try:
             guard_start, guard_why = self.lottery_start()
@@ -1171,8 +1174,8 @@ class Scheduler:
             emit(Event("sleeves", "error", f"{type(exc).__name__}: {exc}"))
 
     def run_shadow_stages(self, stages: Sequence[Tuple[str, str]]) -> None:
-        """The F1 and F2 live shadows (measurement only: nothing reads them for
-        sizing, trading or a published forecast), as ``(module, function)``. Each
+        """The F1 and F2 live shadows and the paper reads (measurement only: nothing reads them
+        for sizing, trading or a published forecast), as ``(module, function)``. Each
         is silent before its start date and on a dry run; a failure is an error
         event, never a failed pass for the reads or another stage."""
         import importlib

@@ -1719,9 +1719,21 @@ date (`PAPER_LAB_START_DATE`, 2026-12-01, a Tuesday) would send (it writes, orde
 |---|---|---|
 | Push "Lab sleeves: targets missing" | A fill day with no target for that sleeve (the nightly stage failed or the timer is not installed) | Check `scheduled_lab_scheduler.err`; run `python scripts/lab_sleeve_build.py --run`; the sleeve trades late once the target exists (the lag is recorded) |
 | `lab_sleeves_status.json` row `skip: ...` | Why a sleeve did not trade this cycle (paused, stops not current, done, before start) | Usually nothing; `python scripts/lab_sleeves.py --status` |
-| Plan status `cash_skips` / `blocks` | A buy lacked cash, or the risk gate refused it | Read it; C2's fidelity read counts "no rebalance skipped for lack of cash" |
+| Plan status `cash_skips` / `blocks` | A buy lacked cash, or the risk gate refused it | Read it; the fidelity read fails a rebalance only when more than 0.5% of the sleeve stayed unbought for lack of cash (lab_README, 2026-12-27) |
 | Plan status `done_reason: "cash_limited_remainder"` | The fills cost a little more than the plan's quotes, so the last buy took only the share that fit, and the shortfall left is at most 0.5% of the sleeve's NAV | Nothing; the replay twin's tracking-error stop still sees the difference |
 | The cycle after a lab fill day starts late | A busy fill day (the first session of a month): about 950 orders at 60/min hold `LabSleeveStep` up to 0.8 x `PIPELINE_STEP_TIMEOUT_SECONDS` (~24 min), and cycles run one after another. The pacer admits 59 orders per 61 s, so the time is orders / 59 x 61 s plus ~3.5 min of serial quotes before the first order (measured 2026-12-02: 975 orders, 1231.7 s) | Expected once a month; orders past the deadline are deferred to the next cycle (sleeves that sort last, e.g. `lab/l6_*`, `lab/l7_*`, `lab/l8_*`, lag an hour). 2027-01-04 (monthly + quarterly + weekly arms, first L3 and L8 fills) is estimated at ~1,500-1,700 orders, so expect a deferral; see `docs/known_issues/lab_sleeve_fill_day_duration_2026_12.md` |
+
+**The 3-month fidelity reads (`scripts/lab_paper_read.py`, 2026-12-27).** The nightly pass checks every trading group's
+sleeves against their own replays and freezes each group's read once, in the first pass after its date (first: L1, L5, L6 on 2027-02-26),
+to `lab_studies/<group>_fidelity.json`. It places no order and changes nothing that trades. `python scripts/lab_paper_read.py`
+prints the frozen reads and the progress so far.
+
+| You see | Meaning | Do |
+|---|---|---|
+| `fidelity_early_warning` | Before its date, one test would fail as things stand (pushed once per sleeve and test) | Look for the cause now: a missed rebalance, a short buy, a wrong charge |
+| `fidelity_waiting` | The read is due but something cannot be measured (the text says what) | Fix the input; it is retried every night and never guessed |
+| `fidelity_frozen ... passed` | All four tests passed for every arm and the control | Nothing; the 12-month read is next |
+| `fidelity_failed` (high priority) | A test failed; the file says which | Fix the cause, then the operator restarts the clock: `python scripts/lab_paper_read.py --restart <group> --actor <you> --reason <what was fixed>`, on the Mac, before the open or after the close. The new clock starts at the next open. It works once: after a second failure the group is dropped by rule, but no code stops its sleeves; that is the operator's step |
 
 **Turn the lab's trading off:** `LAB_SLEEVES_ENABLED=false` (Paper Broker screen, "Paper-lab ledger"
 group, or `.env`); positions are held, targets, marks and stops keep running. **Roll back:** revert

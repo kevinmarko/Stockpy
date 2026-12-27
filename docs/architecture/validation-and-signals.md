@@ -88,6 +88,12 @@ window). Each group read carries guard B's input, `guard_inputs.e_t_vs_equal_wei
 the later of its comparison start and L9's common start; L9's window for a group comes from L9's own
 frozen read or, for a group frozen after it, `lab_studies/l9_windows/<group>.json`.
 
+**Paper fidelity reads (2026-12-27).** `validation/lab_paper_reads.py` (pure) holds the four 3-month tests of a live lab
+sleeve against its own replay: overlap, tracking error, cost and cash. `scripts/lab_paper_read.py` rebuilds each sleeve's past holdings
+from the lab ledger's orders and splits, and runs in the nightly pass right after the sleeve stage. It writes progress
+(`lab_sleeves/fidelity_progress.json`) and freezes `lab_studies/<group>_fidelity.json` once, in the first pass after the read date. Anything
+unmeasurable makes the read wait. It never compares two arms. Rules: `lab_README.md`, 2026-12-27.
+
 `validation/lab_candidates.py` (opt-in, no registered study uses it) adds the S&P 500 members since 2016 that
 `price_bars` lacks, from the reviewed `docs/experiments/lab_dated_candidates.csv`: dated entry, reused tickers
 rejected, -100% for a failure. `scripts/lab_candidate_compare.py` measures its effect once on the equal-weight control.
