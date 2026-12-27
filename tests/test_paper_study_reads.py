@@ -7,6 +7,7 @@ from datetime import date, datetime, timedelta, timezone
 
 import pandas as pd
 import pytest
+from sqlalchemy import text
 
 from execution import lab_eligibility as le
 from execution import lab_sleeve_store, paper_lab_ledger
@@ -206,6 +207,94 @@ def test_a_missing_backtest_read_waits(out):
     assert kinds(ev) == [("read_waiting", True)] and frozen(out) is None
 
 
+# -- the window and what is reported beside a read --------------------------------
+
+def test_a_late_run_gives_the_same_read(out):
+    later = EDGE + timedelta(days=90)
+    daily_marks(0.002, end=EDGE)
+    daily_marks(-0.02, end=later, start=EDGE + timedelta(days=1))  # a crash after the due date
+    reader(out, later).run()
+    rec = frozen(out)
+    assert rec["outcome"] == "adopt" and rec["window_end"] == EDGE.isoformat()
+    assert rec["observations"] == len(weekdays(START, EDGE)) - 1 and rec["paper"]["n"] == rec["observations"]
+
+
+def test_a_window_short_of_200_ends_at_the_200th(out):
+    later = EDGE + timedelta(days=200)
+    gap = set(weekdays(date(2027, 3, 1), date(2027, 5, 14)))  # 55 sessions unmarked
+    daily_marks(0.002, end=later, skip=gap)
+    reader(out, later).run()
+    rec = frozen(out)
+    marked = [d for d in weekdays(START, later) if d not in gap]
+    assert rec["observations"] == 200 and rec["window_end"] == marked[200].isoformat() > EDGE.isoformat()
+
+
+def ledger(sql, **kw):
+    store = paper_lab_ledger.open_lab_store()
+    try:
+        with store.engine.begin() as conn:
+            conn.execute(text(sql), kw)
+    finally:
+        store.release()
+
+
+def fill(oid, side, qty, day, source="fmp_quote"):
+    store = paper_lab_ledger.open_lab_store()
+    try:
+        assert store.apply_fill(oid, "AAA", side, qty, 10.0, 0.0, strategy_id=ARM)
+    finally:
+        store.release()
+    ledger("UPDATE paper_orders SET timestamp = :t, fill_context_json = :c WHERE client_order_id = :o",
+           t=f"{day.isoformat()} 16:00:00.000000", c=json.dumps({"quote_source": source}), o=oid)
+
+
+def test_what_is_reported_beside_the_read(out):
+    from execution import lab_sleeve_store
+
+    daily_marks(0.002)
+    buy, sell = date(2027, 2, 1), date(2027, 3, 1)
+    for i, source in enumerate(("fmp_quote", "yahoo_fmp_unavailable")):  # one clean round trip, one with a Yahoo entry
+        entry, leave = buy + timedelta(days=60 * i), sell + timedelta(days=60 * i)
+        fill(f"b{i}", "buy", 10.0, entry, source)
+        fill(f"s{i}", "sell", 10.0, leave)
+        ledger("UPDATE paper_closed_trades SET entry_ts = :a, exit_ts = :b WHERE trade_id = :i",
+               a=f"{entry.isoformat()} 16:00:00.000000", b=f"{leave.isoformat()} 16:00:00.000000", i=i + 1)
+    store = paper_lab_ledger.open_lab_store()
+    lab_sleeve_store.ensure_tables(store.engine)
+    store.release()
+    ledger("INSERT INTO lab_sleeve_pauses (sleeve_id, stop, session_date, value, threshold, evidence, paused_at, unpaused_at) "
+           "VALUES (:s, 'drawdown', '2027-06-01', -0.3, -0.25, '{}', '2027-06-02 06:30:00.000000', '2027-06-04 16:00:00.000000')", s=ARM)
+
+    reader(out, EDGE).run()
+    beside = frozen(out)["beside"]["sleeves"]
+    assert beside[ARM]["paused_sessions"] == 3 and beside[EW]["paused_sessions"] == 0  # 2, 3 and 4 June
+    assert beside[ARM]["yahoo_fills"] == 1 and beside[ARM]["yahoo_days"] == ["2027-04-02"]
+    assert beside[ARM]["closed_trades"]["n"] == 2 and beside[ARM]["closed_trades_without_yahoo"]["n"] == 1
+    assert beside[EW]["closed_trades"] == {"n": 0, "mean_realized_pnl_pct": None, "realized_pnl": None}
+
+
+def test_no_marks_at_all_names_the_ledger(out):
+    ev = reader(out, EDGE).run()
+    assert kinds(ev) == [("read_waiting", True)] and "no marks" in ev[0].detail
+
+
+def test_pooled_drawdown_ignores_a_sleeve_joining_and_correlation_needs_days():
+    days = [f"d{i:02d}" for i in range(30)]
+    a = {d: 100.0 for d in days}
+    a["d10"] = 90.0
+    late = {d: 100.0 for d in days[15:]}
+    assert per.pooled_max_drawdown({"a": a, "late": late}, days) == pytest.approx(-0.10)
+    assert per.pooled_max_drawdown({"a": {}}, days) is None
+    r = per.daily_returns(a, days)
+    assert per.correlation(r, r) == pytest.approx(1.0) and per.correlation(r, {"d01": 0.0}) is None
+
+
+def test_l4_exploratory_has_correlations_and_drawdown(out):
+    daily_marks(0.002)
+    got = reader(out, EDGE)._l4_exploratory(ARM, [d.isoformat() for d in weekdays(START, EDGE)])
+    assert set(got) == {"trend_correlation", "pooled_max_drawdown"}
+
+
 # -- A1 ------------------------------------------------------------------------
 
 def a1_marks(out, n, step_picks=0.0, step_twin=0.0, planned=True, nulls=()):
@@ -313,6 +402,10 @@ def test_o1_is_read_on_the_last_date_and_waits_for_pending_pnl(tmp_path):
     ev = reader(tmp_path, ps.O1_LAST_DATE, options_store=lambda: Store(rows)).run()
     assert kinds(ev) == [("read_waiting", True)] and o1_rec(tmp_path) is None
     rows[1]["status"] = "closed"
+    rows.append(trade(3, status="open", exit_day=date(2029, 1, 19)))  # expired, no close captured yet
+    ev = reader(tmp_path, ps.O1_LAST_DATE, options_store=lambda: Store(rows)).run()
+    assert all(e.kind == "read_waiting" for e in ev) and o1_rec(tmp_path) is None
+    rows.pop()
     reader(tmp_path, ps.O1_LAST_DATE, options_store=lambda: Store(rows)).run()
     assert o1_rec(tmp_path)["trigger"] == "the last read date" and o1_rec(tmp_path)["arms"]["put"]["d_pct"]["n"] == 2
 

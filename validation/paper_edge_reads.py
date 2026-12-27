@@ -45,6 +45,65 @@ def paired_returns(a: Mapping[str, Any], b: Mapping[str, Any], sessions: Sequenc
     return pd.Series(values, index=index, dtype=float), {"gaps": gaps, "missing": len(sessions) - len(usable)}
 
 
+def edge_window_end(observation_dates: Sequence[str], due: str) -> str:
+    """The due date, or the date of the ``EDGE_MIN_OBS``-th observation when that is later. Never the day the read runs."""
+    if len(observation_dates) < EDGE_MIN_OBS:
+        return due
+    return max(due, observation_dates[EDGE_MIN_OBS - 1])
+
+
+def paused_sessions(rows: Sequence[Mapping[str, Any]], sleeve_id: str, sessions: Sequence[str]) -> int:
+    """Sessions after a stop's session through its un-pause day. ``rows``: ``{sleeve_id, session_date, unpaused}`` (ET dates,
+    ``unpaused`` None while still paused)."""
+    mine = [r for r in rows if r.get("sleeve_id") == sleeve_id]
+    return sum(1 for d in sessions
+               if any(r["session_date"] < d and (r["unpaused"] is None or d <= r["unpaused"]) for r in mine))
+
+
+def has_yahoo_leg(trade: Mapping[str, Any], yahoo: Sequence[Mapping[str, Any]], slack: Any) -> bool:
+    """Any Yahoo-priced fill of the trade's symbol while its position was open (``ts``, ``entry_ts``, ``exit_ts``: datetimes).
+    An unknown entry time counts every earlier one."""
+    start, end = trade.get("entry_ts"), trade.get("exit_ts")
+    return any(y["symbol"] == trade["symbol"] and (start is None or y["ts"] >= start - slack)
+               and (end is None or y["ts"] <= end + slack) for y in yahoo)
+
+
+def closed_trade_summary(trades: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
+    pct = [t["realized_pnl_pct"] for t in trades if t.get("realized_pnl_pct") is not None]
+    pnl = [t.get("realized_pnl") for t in trades]
+    return {"n": len(trades), "mean_realized_pnl_pct": statistics.fmean(pct) if pct else None,
+            "realized_pnl": float(sum(pnl)) if trades and all(v is not None for v in pnl) else None}
+
+
+def daily_returns(nav: Mapping[str, float], sessions: Sequence[str]) -> Dict[str, float]:
+    return {d: nav[d] / nav[p] - 1.0 for p, d in zip(sessions, sessions[1:]) if _positive(nav.get(p)) and _positive(nav.get(d))}
+
+
+def correlation(a: Mapping[str, float], b: Mapping[str, float], *, min_obs: int = 20) -> Optional[float]:
+    days = sorted(set(a) & set(b))
+    if len(days) < min_obs:
+        return None
+    x, y = pd.Series([a[d] for d in days]), pd.Series([b[d] for d in days])
+    if x.std() < _DEGENERATE or y.std() < _DEGENERATE:
+        return None
+    return float(x.corr(y))
+
+
+def pooled_max_drawdown(navs: Mapping[str, Mapping[str, float]], sessions: Sequence[str]) -> Optional[float]:
+    """Max drawdown (negative or 0) of the sleeves pooled. Each day's return pools the sleeves marked on it and the day before,
+    so a sleeve that starts later adds no jump."""
+    level, peak, worst, seen = 1.0, 1.0, 0.0, False
+    for p, d in zip(sessions, sessions[1:]):
+        both = [n for n in navs.values() if _positive(n.get(p)) and _positive(n.get(d))]
+        if not both:
+            continue
+        seen = True
+        level *= sum(n[d] for n in both) / sum(n[p] for n in both)
+        peak = max(peak, level)
+        worst = min(worst, level / peak - 1.0)
+    return worst if seen else None
+
+
 def backtest_condition(report: Mapping[str, Any]) -> Dict[str, Any]:
     """"Beat its control on d_t, one-sided p < 0.05" from the frozen backtest's primary read (its alpha where that is the
     primary metric, as ``lab_guards.read_p_value``)."""

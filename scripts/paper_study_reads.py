@@ -89,6 +89,58 @@ def read_navs(ids: Sequence[str]) -> Dict[str, Dict[str, float]]:
     return out
 
 
+def read_disclosures(ids: Sequence[str], sessions: Sequence[str]) -> Dict[str, Dict[str, Any]]:
+    """What is reported beside an edge read and decides nothing: paused sessions, Yahoo-priced fills, the closed trades with and
+    without them, rejected sells. Called only once the read is due."""
+    from sqlalchemy import select
+
+    from data.paper_account_store import PaperOrder
+    from execution import lab_safety_stops, paper_lab_ledger
+    from execution.broker_base import OrderStatus
+    from execution.fmp_paper_broker import YAHOO_FMP_UNAVAILABLE_SOURCE
+    from execution.model_trade_policy import merge_round_trips
+
+    pauses = lab_safety_stops.read_pauses(ids)
+    store = paper_lab_ledger.open_lab_store(readonly=True)
+    if pauses is None or store is None:
+        raise Unmeasurable("the lab ledger is unavailable")
+    try:
+        with store.engine.connect() as conn:
+            orders = conn.execute(select(PaperOrder.strategy_id, PaperOrder.symbol, PaperOrder.side, PaperOrder.filled_qty,
+                                         PaperOrder.status, PaperOrder.timestamp, PaperOrder.fill_context_json)
+                                  .where(PaperOrder.strategy_id.in_(ids))).all()
+        closed = store.closed_trades_for_strategies(ids)
+    except Exception as exc:  # noqa: BLE001 -- unreadable: wait, never freeze a partial report
+        raise Unmeasurable(f"the lab ledger cannot be read ({type(exc).__name__})") from exc
+    finally:
+        store.release()
+
+    pause_rows = [{"sleeve_id": r["sleeve_id"], "session_date": r["session_date"],
+                   "unpaused": lab_safety_stops.et_date(r["unpaused_at"])} for r in pauses]
+    first, last = sessions[0], sessions[-1]
+    out: Dict[str, Dict[str, Any]] = {}
+    for sid in ids:
+        yahoo, rejected = [], 0
+        for o in (o for o in orders if o.strategy_id == sid):
+            day = lab_safety_stops.et_date(o.timestamp)
+            if o.status == OrderStatus.REJECTED and str(o.side).lower() == "sell" and first <= day <= last:
+                rejected += 1
+            try:
+                ctx = json.loads(o.fill_context_json) if o.fill_context_json else {}
+            except (TypeError, ValueError):
+                ctx = {}
+            if o.filled_qty > 0 and isinstance(ctx, dict) and ctx.get("quote_source") == YAHOO_FMP_UNAVAILABLE_SOURCE:
+                yahoo.append({"symbol": o.symbol, "ts": o.timestamp, "day": day})
+        trades = [t for t in merge_round_trips([t for t in closed if t["strategy_id"] == sid])
+                  if first <= lab_safety_stops.et_date(t["exit_ts"]) <= last]
+        clean = [t for t in trades if not per.has_yahoo_leg(t, yahoo, timedelta(seconds=60))]
+        in_window = [y["day"] for y in yahoo if first <= y["day"] <= last]
+        out[sid] = {"paused_sessions": per.paused_sessions(pause_rows, sid, sessions), "yahoo_fills": len(in_window),
+                    "yahoo_days": sorted(set(in_window)), "rejected_sells": rejected,
+                    "closed_trades": per.closed_trade_summary(trades), "closed_trades_without_yahoo": per.closed_trade_summary(clean)}
+    return out
+
+
 class StudyReader:
     """One nightly look at every read that may be due."""
 
@@ -171,7 +223,12 @@ class StudyReader:
         ids = [f"lab/{group}/{treatment[0]}", control]
 
         navs = read_navs(ids)
+        if state != "failed_twice" and not all(navs[i] for i in ids):
+            raise Unmeasurable("the lab ledger returned no marks for a sleeve (unavailable or empty)")
         sessions = [d.isoformat() for d in sessions_between(start, self.end, self.is_trading_day)]
+        every, _ = per.paired_returns(navs[ids[0]], navs[control], sessions)
+        window_end = per.edge_window_end(list(every.index), due.isoformat())
+        sessions = [d for d in sessions if d <= window_end]
         d, spans = per.paired_returns(navs[ids[0]], navs[control], sessions)
         paper = per.edge_statistic(d) if len(d) >= per.EDGE_MIN_OBS else None
         if paper is None and state != "failed_twice":
@@ -187,15 +244,33 @@ class StudyReader:
         guard = lab_guards.guard_report(self.output_dir, family=lab_guards.family_of(group))["groups"][group]
         outcome, reasons = per.edge_decision(fidelity=state, paper=paper, gate=bool(gate["passes"]), backtest=backtest["passes"],
                                              holm=bool(guard["holm"].get("passes")), lottery=bool(guard["lottery"].get("passes")))
+        beside: Dict[str, Any] = {"sleeves": read_disclosures(ids, sessions)}
+        if group == "l4_etf_trend":
+            beside.update(self._l4_exploratory(ids[0], sessions))
         path = edge_file(self.output_dir, group, reading)
-        payload = {"study": group, "read": "edge", "reading": reading, "due": due.isoformat(), "window_start": start.isoformat(),
+        payload = {"study": group, "read": "edge", "reading": reading, "due": due.isoformat(), "window_start": start.isoformat(), "window_end": window_end,
                    "treatment": ids[0], "control": control, "outcome": outcome, "reasons": reasons, "fidelity": state,
                    "paper": paper, "observations": int(len(d)), **spans, "gate": gate, "backtest": backtest,
                    "holm": guard["holm"], "lottery": guard["lottery"],
-                   "inputs_sha256": {s: _digest(navs[s]) for s in ids},
+                   "beside": beside,
+                   "inputs_sha256": {s: _digest({k: v for k, v in navs[s].items() if k <= window_end}) for s in ids},
                    "rules": "docs/experiments/lab_README.md, Two reads per group and the edge note of 2026-12-27"}
         self._freeze(path, payload)
         self._announce(f"edge_{group}_{reading}", group, _edge_text(payload), path)
+
+    def _l4_exploratory(self, trend: str, sessions: Sequence[str]) -> Dict[str, Any]:
+        """l4_etf_trend.md item 17's two items left for the edge read. Correlations and a pooled drawdown: no arm difference."""
+        sleeves = list(le.trading_sleeves(self.output_dir))
+        others = []
+        for group in le.LIVE_GROUPS:
+            study = le.study_by_group(group)
+            if group != "l4_etf_trend" and study is not None:
+                others += [f"lab/{group}/{a.arm}" for a in study.arms if a.role == "treatment"]
+        navs = read_navs(sorted({*sleeves, trend}))
+        mine = per.daily_returns(navs[trend], sessions)
+        return {"trend_correlation": {s: per.correlation(mine, per.daily_returns(navs[s], sessions))
+                                      for s in others if s in sleeves},
+                "pooled_max_drawdown": per.pooled_max_drawdown(navs, sessions)}
 
     # -- study A1 ----------------------------------------------------------------
 
@@ -244,7 +319,7 @@ class StudyReader:
     # -- study O1 ----------------------------------------------------------------
 
     def o1(self) -> None:
-        from data.options_snapshot_store import STATUS_CLOSED, STATUS_EXITED
+        from data.options_snapshot_store import STATUS_CLOSED, STATUS_EXITED, STATUS_OPEN
         from execution.options_shadow_rules import ARM_PUT, ARMS
 
         path = o1_file(self.output_dir)
@@ -266,9 +341,11 @@ class StudyReader:
             cut, trigger = O1_LAST_DATE, "the last read date"
         else:
             return
-        pending = [t for t in trades if t["status"] == STATUS_EXITED and t["exit_session"] <= cut]
-        if pending:
-            raise Unmeasurable(f"{len(pending)} exited trade(s) have no P&L yet")
+        unsettled = [t for t in trades if (t["status"] == STATUS_EXITED and t["exit_session"] <= cut)
+                     or (t["status"] == STATUS_OPEN and t["expiry"] <= cut)]
+        if unsettled:
+            raise Unmeasurable(f"{len(unsettled)} trade(s) exited or expired by {cut} are not settled yet (see "
+                               "`python scripts/options_shadow_status.py`)")
         closed = [t for t in trades if t["status"] == STATUS_CLOSED and t["exit_session"] <= cut]
         arms = {arm: per.o1_summary([t for t in closed if t["arm"] == arm]) for arm in ARMS}
         payload = {"study": "o1_options_shadow", "read": "numbers", "verdict": None, "trigger": trigger, "through": cut.isoformat(),
@@ -276,7 +353,6 @@ class StudyReader:
                    "trades": [{k: str(t[k]) if isinstance(t[k], date) else t[k]
                                for k in ("arm", "entry_session", "exit_session", "expiry", "exit_reason", "d_pct", "d_raw_pct")}
                               for t in closed],
-                   "not_settled": sum(1 for t in trades if t["status"] != STATUS_CLOSED and t["expiry"] <= cut),
                    "rules": "docs/experiments/o1_options_shadow.md"}
         self._freeze(path, payload)
         self._announce("o1", "o1_options_shadow", _o1_text(payload), path)
@@ -284,7 +360,7 @@ class StudyReader:
 
 def _edge_text(rec: Mapping[str, Any]) -> str:
     why = "; ".join(rec.get("reasons") or [])
-    tail = {"adopt": " It is a proposal for you: nothing changes by itself.",
+    tail = {"adopt": " Automatic adoption is not built yet, so nothing changes by itself.",
             "inconclusive": " It runs 12 more months."}.get(rec.get("outcome"), "")
     return f"12-month read: {rec.get('outcome')}{f' ({why})' if why else ''}.{tail}"
 

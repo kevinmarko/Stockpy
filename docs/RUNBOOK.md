@@ -1741,13 +1741,13 @@ prints the frozen reads. Nothing changes trading.
 
 | Read | File | Due | What it says |
 |---|---|---|---|
-| Lab edge read, per group | `<group>_edge.json`, then `_edge_2.json`, ... | The group's `edge_read` date (moved by a fidelity restart), after the fidelity read is settled | `adopt` (a proposal for you), `drop` or `inconclusive` (read again 12 months later, on every day) |
+| Lab edge read, per group | `<group>_edge.json`, then `_edge_2.json`, ... | The group's `edge_read` date (moved by a fidelity restart), after the fidelity read is settled | `adopt` (recorded only), `drop` or `inconclusive` (read again 12 months later, on every day) |
 | A1 agent picks | `a1_agent_picks_read_1.json`, `_2.json` | 252 usable paired returns (504 for the second look) | The study file's decision table |
 | O1 options shadow | `o1_options_shadow_read.json` | 24 closed `put` trades, or 2029-01-31 | Numbers only, no verdict |
 
 | Event | Meaning | What to do |
 |---|---|---|
-| `read_frozen` | A read was saved (pushed once) | Read it. An `adopt` still needs your decision; a `drop` does not stop sleeves by itself |
+| `read_frozen` | A read was saved (pushed once) | Read it. Automatic adoption of an `adopt` is registered (lab_README, 2026-11-27) but not built; a `drop` does not stop sleeves by itself |
 | `read_waiting` | The read is due but an input is missing (the text says which) | Fix the input; it is retried every night and never guessed |
 | `read_health_check` | A1 reached 63 usable marks (once) | Run `python -m execution.agent_paper status`; check operations only, never an arm's value |
 
