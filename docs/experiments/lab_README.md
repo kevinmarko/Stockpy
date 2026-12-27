@@ -1591,3 +1591,47 @@ on one bar series, with a re-score tool) once that lands.
   printed or read, and nothing was frozen. L19: 594 splits of 1.8-for-1 or more, volume moved by 81% (median) of what they
   should cause, so it is as traded; window from 2008; no STOP. L20: window from 2019, exactly the 8 years it needs; no STOP. L18
   would have stopped; its study file has an amendment of today that adds gross-profit labels. L19 and L20 are unchanged.
+- 2026-12-27, how the paper reads are computed (before any paper read; nothing above is edited). No return, overlap, cost ratio or
+  tracking error of any sleeve had been computed when this was written; dates, counts, field names and the size of the two
+  leftovers in item 1 had been seen.
+  1. **Amendment: "no rebalance skipped for lack of cash". Operator decision of 2026-12-27, "Approve with 0.5% limit".** The
+     2026-11-28 note counts every `cash_skips` entry with `bought_qty` 0 as a skip. That would already fail L1 and L7 on
+     leftovers: 0.2% of `lab/l1_momentum/raw` on 2026-12-01 and 0.03% of `lab/l7_earnings_drift/all_reporters` on 2026-12-09. From
+     now a rebalance is skipped for lack of cash only when the buys its plan still lacks, in names with a `cash_skips` entry, are
+     together worth more than 0.5% of the sleeve's plan NAV. This is the runner's own limit for `cash_limited_remainder`. **The change
+     was made after seeing whom the old wording would fail.**
+  2. **Who is read.** All of a group's own arms and its primary control. The group passes only if each of them passes all four tests.
+  3. **Window.** From the group's first fill day (the earliest of its own arms) to the last finished session of the nightly
+     pass that freezes the read, which is the first pass on or after the read date in which everything below can be measured.
+  4. **Overlap.** Per rebalance: the sum over names of the smaller of the live and the target weight, divided by the larger of
+     the two books' invested weights. Live weights use the quantities held when the plan ended and the plan's own prices and NAV; target
+     weights are the frozen target file's. A plan ends on the session it is done, when a newer plan replaces it, or five sessions
+     after its fill day. A held name with no plan price counts as unmatched. A target that never got a plan is an overlap of 0. Every
+     rebalance in the window must be above 95%.
+  5. **Tracking error.** Live return minus replay return, sample standard deviation, times the square root of 252, below 2%.
+     It starts after the first fill day's close. Across a missing mark, both sides are compounded over the same sessions and
+     count as one observation, weighted by its number of sessions. At least 40 observations.
+  6. **Cost.** Dollars the lab ledger charged on the sleeve's trades since its first fill, over what `TieredCostModel` estimates
+     for the same trades as the replay prices them (large-cap spread, no market impact). It passes from 0.5 to 1.5. **Limit:** the
+     paper broker charges by the same model, so this checks the wiring, not real trading costs.
+  7. **Not measurable is never a pass or a fail.** The read is not frozen, is tried again every night, and says why.
+  8. **After a failed read** the operator records the date the cause was fixed (`scripts/lab_paper_read.py --restart`). The second
+     read covers the same length of time from that date. A second failure is final.
+  Known before any read: the replay trades at the close and the sleeve in the morning, and since 2026-12-09 the sleeve leaves
+  differences under 5% of a target alone. Both add tracking error and lower overlap. No limit is loosened for them.
+- 2026-12-27, later (paper reads, before any paper read; nothing above is edited). Two code reviews found cases the note above left
+  open or got wrong. No return, overlap, cost ratio or tracking error of any sleeve had been computed. No limit changes.
+  1. **An unfinished rebalance (items 3 and 4).** One that has not ended when the read is computed is left out and listed in the
+     read. Otherwise a sleeve with weekly or daily targets that got stuck would wait forever instead of failing on its earlier ones.
+  2. **A missing target file (item 7).** A rebalance the schedule calls for with no target file is not measurable, never skipped in silence.
+  3. **Splits (item 4).** When a split is applied while a plan is open, the plan is read just before the split, because its prices and
+     quantities are on the old share basis.
+  4. **A held name with no plan price (item 4)** is valued at its last fill price in the live book and matches nothing.
+  5. **Cost (item 6).** A fill made at the real bid or ask has already paid the spread in its price, and the ledger charges none, so the
+     estimate leaves the spread out for it too. The share of such trades is reported.
+  6. **Second read (items 6 and 8).** The restarted clock begins at the next session's open, not on a date someone types. The cost totals
+     at that moment are saved, and the second read tests only what was charged after it. Otherwise a wrong charge from the first
+     window would fail the second read whatever was fixed.
+  7. **Paused sleeves.** A safety stop's missed rebalances count as rebalances without a plan (overlap 0): the sleeve did not do
+     what its replay did. That is a failed fidelity read, not a verdict on the strategy.
+  Also known before any read: the nightly mark books an entry's cost only when the position closes, the replay at once (a few basis points).

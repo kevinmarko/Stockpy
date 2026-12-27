@@ -292,7 +292,7 @@
       "rules": []
     }
   ],
-  "files_scanned": 560,
+  "files_scanned": 562,
   "generator": "scripts/settings_liveness.py",
   "live_safe": [
     "ADVISORY_LIVE_QUOTE_CANDIDATES_ONLY",
