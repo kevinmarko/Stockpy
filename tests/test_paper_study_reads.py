@@ -321,7 +321,7 @@ def a1_marks(out, n, step_picks=0.0, step_twin=0.0, planned=True, nulls=()):
     return days
 
 
-def a1_exposed(out, n, twin_cash_share=0.55, picks_multiple=2.0):
+def a1_exposed(out, n, twin_cash_share=0.55, picks_multiple=2.0, extra=0.0, thin_days=0):
     """Picks invested 90%, the twin less; picks' return is a multiple of the twin's, so exposure explains the difference."""
     from execution import agent_paper as ap
 
@@ -333,10 +333,10 @@ def a1_exposed(out, n, twin_cash_share=0.55, picks_multiple=2.0):
     navs, lines = {ap.PICKS: 25000.0, ap.TWIN: 25000.0}, []
     for i, day in enumerate(days):
         r = 0.002 + 0.001 * math.sin(i)
-        navs[ap.PICKS] *= 1.0 + picks_multiple * r
+        navs[ap.PICKS] *= 1.0 + picks_multiple * r + extra
         navs[ap.TWIN] *= 1.0 + r
         arms = {a: {"nav": navs[a], "cash": share * navs[a], "accrued_dividends": 0.0}
-                for a, share in ((ap.PICKS, 0.10), (ap.TWIN, twin_cash_share))}
+                for a, share in ((ap.PICKS, 0.10), (ap.TWIN, 0.80 if i < thin_days else twin_cash_share))}
         lines.append(json.dumps({"date": day.isoformat(), "arms": arms}))
         write(ap.session_dir(day, out) / "plan.json", {})
     path = ap.root_dir(out) / ap.MARKS_FILE
@@ -404,6 +404,16 @@ def test_a1_without_a_comparable_twin_cannot_show_picking(tmp_path):
     rec = a1_rec(tmp_path)
     assert rec["a_missing_share"] == 1.0 and rec["outcome"].startswith("the agent did better, not shown")
     assert rec["largest_ratio"] is None
+
+
+@pytest.mark.parametrize("thin_days,outcome", [(20, "the agent picks better than the score"),
+                                              (80, "the agent did better, not shown")])
+def test_a1_drops_a_missing_exposure_match_only_up_to_a_fifth(tmp_path, thin_days, outcome):
+    days = a1_exposed(tmp_path, 252, extra=0.004, thin_days=thin_days)
+    reader(tmp_path, days[-1]).run()
+    rec = a1_rec(tmp_path)
+    assert rec["outcome"].startswith(outcome) and rec["a"]["p_better"] < per.A1_P  # a_k alone would pass both times
+    assert rec["a_missing_share"] == pytest.approx((thin_days) / 252, abs=2 / 252)
 
 
 def test_a1_worse_is_reported_once_and_a_final_look_is_the_last(tmp_path):
