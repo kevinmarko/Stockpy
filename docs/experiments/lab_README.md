@@ -1619,3 +1619,19 @@ on one bar series, with a re-score tool) once that lands.
      read covers the same length of time from that date. A second failure is final.
   Known before any read: the replay trades at the close and the sleeve in the morning, and since 2026-12-09 the sleeve leaves
   differences under 5% of a target alone. Both add tracking error and lower overlap. No limit is loosened for them.
+- 2026-12-27, later (paper reads, before any paper read; nothing above is edited). Two code reviews found cases the note above left
+  open or got wrong. No return, overlap, cost ratio or tracking error of any sleeve had been computed. No limit changes.
+  1. **An unfinished rebalance (items 3 and 4).** One that has not ended when the read is computed is left out and listed in the
+     read. Otherwise a sleeve with weekly or daily targets that got stuck would wait forever instead of failing on its earlier ones.
+  2. **A missing target file (item 7).** A rebalance the schedule calls for with no target file is not measurable, never skipped in silence.
+  3. **Splits (item 4).** When a split is applied while a plan is open, the plan is read just before the split, because its prices and
+     quantities are on the old share basis.
+  4. **A held name with no plan price (item 4)** is valued at its last fill price in the live book and matches nothing.
+  5. **Cost (item 6).** A fill made at the real bid or ask has already paid the spread in its price, and the ledger charges none, so the
+     estimate leaves the spread out for it too. The share of such trades is reported.
+  6. **Second read (items 6 and 8).** The restarted clock begins at the next session's open, not on a date someone types. The cost totals
+     at that moment are saved, and the second read tests only what was charged after it. Otherwise a wrong charge from the first
+     window would fail the second read whatever was fixed.
+  7. **Paused sleeves.** A safety stop's missed rebalances count as rebalances without a plan (overlap 0): the sleeve did not do
+     what its replay did. That is a failed fidelity read, not a verdict on the strategy.
+  Also known before any read: the nightly mark books an entry's cost only when the position closes, the replay at once (a few basis points).
