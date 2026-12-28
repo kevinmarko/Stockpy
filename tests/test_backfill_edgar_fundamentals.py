@@ -3,10 +3,8 @@
 Covers two real bugs found in an independent audit of the concurrent-track
 SEC EDGAR data-layer commits:
 
-1. ``past_bars.iloc[-1]["close"]`` (lowercase) raised ``KeyError`` against
-   ``HistoricalStore.get_bars()``'s real, capitalized OHLCV schema
-   (``["Open", "High", "Low", "Close", "Volume"]``) for essentially any real
-   ticker with cached bars.
+1. The price lookup raised for essentially any real ticker (since 2026-12-28 the
+   price is the as-traded close: ``TestAsTradedPrices``, ``TestLoadTradedCloses``).
 2. The per-ticker loop in ``main()`` had no try/except at all, so that single
    bug (or any other per-ticker failure) aborted the entire backfill batch on
    the first affected ticker, losing every subsequent ticker.
@@ -53,11 +51,10 @@ def _facts_with_one_filing(price_date="2020-01-15"):
     }
 
 
-def _bars_df():
-    return pd.DataFrame(
-        {"Open": [9.0], "High": [11.0], "Low": [8.5], "Close": [10.0], "Volume": [1000]},
-        index=pd.to_datetime(["2020-01-10"]),
-    )
+def _closes(rows=(("2020-01-10", 10.0),), start="2014-12-22", through="2030-01-01"):
+    """As-traded closes for one symbol, known over ``[start, through]``."""
+    return backfill.TradedCloses(start, through, pd.Series(
+        [c for _, c in rows], index=pd.to_datetime([d for d, _ in rows]), dtype="float64"))
 
 
 def _facts_with_filings(filed_dates):
@@ -181,7 +178,7 @@ class TestFiledDateNamespaceFiltering:
 
 
 class _FakeStore:
-    """Records every upsert call; get_bars returns a fixed, real-shaped DataFrame.
+    """Records every upsert call. ``fail_for`` symbols raise on their first write.
 
     ``stored_dates`` seeds ``get_pit_report_dates`` — the set of report_dates a
     prior EDGAR run already persisted (per-symbol dict or a single flat set
@@ -190,33 +187,36 @@ class _FakeStore:
     intact regardless of worker count.
     """
 
-    def __init__(self, bars=None, raise_on_get_bars_for=(), stored_dates=None):
-        self._bars = bars if bars is not None else _bars_df()
-        self._raise_for = set(raise_on_get_bars_for)
+    def __init__(self, fail_for=(), stored_dates=None, unpriced_dates=()):
+        self._raise_for = set(fail_for)
         self._stored = stored_dates or {}
+        self._unpriced = set(unpriced_dates)
         self.pit_calls = []
         self.upserts = []
 
     def get_bars(self, symbol, lookback_days=504):
-        if symbol in self._raise_for:
-            raise RuntimeError(f"simulated get_bars failure for {symbol}")
-        return self._bars
+        raise AssertionError("adjusted bars must never price a filing")
 
-    def get_pit_report_dates(self, symbol, *, source="edgar", since=None):
+    def get_pit_report_dates(self, symbol, *, source="edgar", since=None, priced_only=False):
         self.pit_calls.append((symbol, source, since))
-        if isinstance(self._stored, set):
-            return set(self._stored)
-        return set(self._stored.get(symbol, set()))
+        stored = self._stored if isinstance(self._stored, set) else self._stored.get(symbol, set())
+        return set(stored) - (self._unpriced if priced_only else set())
 
     def upsert_fundamentals_pit(self, symbol, ratios, raw, *, report_date, source):
+        if symbol in self._raise_for:
+            raise RuntimeError(f"simulated write failure for {symbol}")
         self.upserts.append((symbol, report_date, ratios))
 
 
 def _run_main(
     monkeypatch, tickers, store, get_cik=None, fetch_companyfacts=None, since=None,
-    extra_argv=(), fetch_companyfacts_status=None, cik_map_loaded=True,
+    extra_argv=(), fetch_companyfacts_status=None, cik_map_loaded=True, prices=None,
 ):
     monkeypatch.setattr(backfill, "HistoricalStore", lambda: store)
+    monkeypatch.setattr(
+        backfill, "load_traded_closes",
+        lambda syms, since: {s: _closes() for s in syms} if prices is None else prices,
+    )
     # Explicit ticker lists never touch the network via resolve_universe, but
     # neutralise it anyway so a stray '' never triggers a Robinhood snapshot.
     monkeypatch.setattr(
@@ -252,17 +252,15 @@ def _run_main(
     backfill.main()
 
 
-class TestPriceExtractionUsesRealColumnCasing:
-    def test_price_extracted_without_crashing(self, monkeypatch):
-        """Regression test for the lowercase 'close' KeyError. A real (capitalized)
-        bars DataFrame must not raise, and the extracted price must be correct."""
+class TestPriceReachesTheRatio:
+    def test_pe_uses_the_close_on_or_before_the_report_date(self, monkeypatch):
         store = _FakeStore()
         _run_main(monkeypatch, ["AAPL"], store)
 
         assert len(store.upserts) == 1
         symbol, report_date, ratios = store.upserts[0]
         assert symbol == "AAPL"
-        # price=10.0 (from the Close column), shares unavailable -> eps/pe still computed from price.
+        # price=10.0 (the close five days earlier), shares unavailable -> eps/pe still computed from price.
         assert ratios["eps"] == 5.0
         assert ratios["pe_ratio"] == pytest.approx(10.0 / 5.0)
 
@@ -272,7 +270,7 @@ class TestDeadLetterPerTicker:
         """A failure processing one ticker (in the middle of the batch) must be
         caught and logged, and every other ticker must still be processed --
         mirrors this codebase's dead-letter convention (AGENTS.md SS2)."""
-        store = _FakeStore(raise_on_get_bars_for={"BAD"})
+        store = _FakeStore(fail_for={"BAD"})
         _run_main(monkeypatch, ["AAPL", "BAD", "MSFT"], store)
 
         processed_symbols = {u[0] for u in store.upserts}
@@ -431,7 +429,7 @@ class TestConcurrency:
         """One bad ticker still doesn't abort the batch when the pool is active
         (an exception escaping into pool.map would kill every sibling)."""
         monkeypatch.setattr(backfill.settings, "EDGAR_MAX_CONCURRENCY", 4)
-        store = _FakeStore(raise_on_get_bars_for={"BAD"})
+        store = _FakeStore(fail_for={"BAD"})
         _run_main(monkeypatch, ["AAPL", "BAD", "MSFT"], store)
         assert {u[0] for u in store.upserts} == {"AAPL", "MSFT"}
 
@@ -485,7 +483,7 @@ class TestRunSummarySeparatesNoSecDataFromErrors:
 
     def test_no_cik_and_no_facts_are_not_counted_as_errors(self, monkeypatch, caplog):
         caplog.set_level("INFO")
-        store = _FakeStore(raise_on_get_bars_for={"BAD"})
+        store = _FakeStore(fail_for={"BAD"})
 
         def get_cik(sym):
             return None if sym == "ETF1" else f"CIK-{sym}"
@@ -536,3 +534,172 @@ class TestRunSummarySeparatesNoSecDataFromErrors:
         line = self._summary(caplog)
         assert "0 without SEC company data," in line
         assert line.endswith("0 errored.")
+
+
+def _kept_facts():
+    """One 10-K with everything the price ratios need: 1,000 shares, EPS 5,
+    equity 20,000 (book value 20 a share), 1,500 of dividends."""
+    f = _facts_with_one_filing()
+    g = f["facts"]["us-gaap"]
+    g["StockholdersEquity"]["units"]["USD"][0]["val"] = 20000.0
+    g["PaymentsOfDividends"] = {"units": {"USD": [
+        {"val": 1500.0, "start": "2019-01-01", "end": "2019-12-31", "filed": "2020-01-15"}]}}
+    f["facts"]["dei"] = {"EntityCommonStockSharesOutstanding": {"units": {"shares": [
+        {"val": 1000.0, "end": "2020-01-10", "filed": "2020-01-15"}]}}}
+    return f
+
+
+class TestAsTradedPrices:
+    """2026-12-28: filings were priced with dividend- and split-adjusted closes,
+    so KO's Feb 2015 market value read 126.6B against a real 183.6B."""
+
+    def test_every_price_ratio_uses_the_as_traded_close(self, monkeypatch):
+        store = _FakeStore()   # its get_bars (the adjusted series) raises
+        _run_main(monkeypatch, ["KO"], store, fetch_companyfacts=lambda cik: _kept_facts(),
+                  prices={"KO": _closes([("2020-01-15", 50.0), ("2020-01-16", 999.0)])})
+        r = store.upserts[0][2]
+        assert r["market_cap"] == 50_000.0
+        assert r["pb_ratio"] == pytest.approx(2.5)
+        assert r["pe_ratio"] == pytest.approx(10.0)
+        assert r["dividend_yield"] == pytest.approx(0.03)
+
+    def test_a_later_price_never_changes_a_past_report_date(self):
+        base = [("2020-01-10", 10.0), ("2020-01-15", 11.0)]
+        for later in (0.01, 1e6):
+            assert _closes(base + [("2020-01-16", later)]).price_on("2020-01-15") == 11.0
+
+    def test_no_price_for_a_stale_a_pre_listing_or_an_uncovered_date(self):
+        c = _closes([("2020-01-10", 10.0)], start="2019-01-01", through="2020-06-30")
+        assert c.price_on("2020-01-20") == 10.0          # 10 days old: still that week's price
+        assert pd.isna(c.price_on("2020-01-21"))         # halted: too old
+        assert pd.isna(c.price_on("2019-06-01")) and c.covers("2019-06-01")   # before the first bar
+        assert pd.isna(c.price_on("2020-07-01")) and not c.covers("2020-07-01")
+
+    def test_without_prices_the_row_is_kept_with_blank_price_ratios(self, monkeypatch):
+        store = _FakeStore()
+        _run_main(monkeypatch, ["KO"], store, fetch_companyfacts=lambda cik: _kept_facts(), prices={})
+        r = store.upserts[0][2]
+        assert r["eps"] == 5.0
+        assert all(pd.isna(r[k]) for k in ("market_cap", "pb_ratio", "pe_ratio", "dividend_yield"))
+
+    def test_recompute_without_prices_leaves_stored_rows_alone_and_reports_it(self, monkeypatch, caplog):
+        caplog.set_level("INFO")
+        store = _FakeStore(stored_dates={"KO": {"2020-01-15"}})
+        _run_main(monkeypatch, ["KO", "PEP"], store, fetch_companyfacts=lambda cik: _kept_facts(),
+                  prices={"PEP": _closes()}, extra_argv=["--recompute"])
+        assert {u[0] for u in store.upserts} == {"PEP"}
+        assert "1 errored (KO)" in caplog.text
+
+    @pytest.mark.parametrize("prices", [
+        {"start": "2020-06-01"},                 # stored prices begin after the filing
+        {"through": "2020-01-14"},               # stored prices end before it
+        {"rows": ()},                            # the vendor answered with no bars at all
+    ])
+    def test_recompute_never_blanks_a_stored_row_it_cannot_price(self, monkeypatch, prices, caplog):
+        store = _FakeStore(stored_dates={"KO": {"2020-01-15"}})
+        _run_main(monkeypatch, ["KO"], store, fetch_companyfacts=lambda cik: _kept_facts(),
+                  prices={"KO": _closes(**prices)}, extra_argv=["--recompute"])
+        assert store.upserts == []
+        assert "KO" in caplog.text and "left alone" in caplog.text
+
+    def test_a_share_count_or_eps_of_another_share_class_leaves_the_ratios_blank(self, monkeypatch):
+        """BRK-B: Class A share count and EPS against the Class B price; FOX: 1 share filed.
+        A market value under 1% of book is a mismatch, not a cheap stock."""
+        def ratios(price):                    # EPS 5, book value 20 a share
+            store = _FakeStore()
+            _run_main(monkeypatch, ["BRK-B"], store, fetch_companyfacts=lambda cik: _kept_facts(),
+                      prices={"BRK-B": _closes([("2020-01-15", price)])})
+            return store.upserts[0][2]
+        bad = ratios(0.1)                     # P/B 0.005, P/E 0.02
+        assert all(pd.isna(bad[k]) for k in ("market_cap", "pb_ratio", "pe_ratio", "dividend_yield"))
+        assert bad["eps"] == 5.0
+        cheap = ratios(1.0)                   # P/B 0.05, P/E 0.2: distressed, kept
+        assert cheap["market_cap"] == 1000.0 and cheap["pe_ratio"] == pytest.approx(0.2)
+
+    def test_since_is_normalised_to_iso(self, monkeypatch):
+        store = _FakeStore()
+        _run_main(monkeypatch, ["KO"], store, since="2020-1-2")
+        assert {since for _, _, since in store.pit_calls} == {"2020-01-02"}
+
+    def test_a_row_stored_blank_is_redone_once_its_price_is_known(self, monkeypatch):
+        def run(prices):
+            store = _FakeStore(stored_dates={"KO": {"2020-01-15"}}, unpriced_dates={"2020-01-15"})
+            _run_main(monkeypatch, ["KO"], store, fetch_companyfacts=lambda cik: _kept_facts(), prices=prices)
+            return store.upserts
+        assert run({}) == []
+        assert run({"KO": _closes(through="2020-01-14")}) == []
+        assert run({"KO": _closes()})[0][2]["market_cap"] == 10_000.0
+
+
+class TestLoadTradedCloses:
+    """The loader's three outcomes per ticker: served, stored only, nothing."""
+
+    @staticmethod
+    def _frame(day="2020-01-10", close=10.0):
+        return pd.DataFrame({"Close": [close]}, index=pd.to_datetime([day]))
+
+    @staticmethod
+    def _coverage(symbol, exhausted=None):
+        return backfill.eod_bar_store.Coverage(
+            variant="non-split-adjusted", symbol=symbol, covered_from="2020-01-10",
+            checked_through="2020-03-02", history_exhausted=exhausted)
+
+    def _patch(self, monkeypatch, result, coverage=None):
+        asked = []
+
+        def load_frames(name, symbols, variant, start, end, **kw):
+            asked.append((list(symbols), variant, start))
+            if isinstance(result, Exception):
+                raise result
+            return result
+
+        frame = self._frame()
+
+        class Store:
+            def coverage(self, variant, sym):
+                return (coverage or {}).get(sym)
+
+            def read(self, sym, variant, start, end):
+                asked.append(("read", sym, variant, end))
+                return frame
+
+        monkeypatch.setattr(backfill.eod_bar_store, "load_frames", load_frames)
+        monkeypatch.setattr(backfill.eod_bar_store, "get_store", lambda: Store())
+        return asked
+
+    def _result(self, frames, unavailable, through="2020-06-30"):
+        return backfill.eod_bar_store.LoadResult(frames, unavailable, through, None)
+
+    def test_asks_for_the_as_traded_variant_and_serves_each_frame(self, monkeypatch):
+        asked = self._patch(monkeypatch, self._result({"KO": self._frame()}, {}))
+        out = backfill.load_traded_closes(["KO", "NEW"], "2015-01-01")
+        assert asked == [(["KO", "NEW"], "non-split-adjusted", "2014-12-22")]
+        assert out["KO"].price_on("2020-01-10") == 10.0
+        # FMP answered with no bars for NEW: settled as "no price", not awaiting one.
+        assert out["NEW"].covers("2020-01-10") and pd.isna(out["NEW"].price_on("2020-01-10"))
+
+    @pytest.mark.parametrize("result", [
+        "refused", RuntimeError("ledger unreadable")])
+    def test_a_refused_job_uses_what_is_stored_and_nothing_else(self, monkeypatch, result, caplog):
+        if result == "refused":
+            result = self._result({}, {"KO": "refused:outside bulk hours", "GH": "refused:outside bulk hours"})
+        asked = self._patch(monkeypatch, result, {"KO": self._coverage("KO")})
+        out = backfill.load_traded_closes(["KO", "GH"], "2015-01-01")
+        assert set(out) == {"KO"}
+        assert ("read", "KO", "non-split-adjusted", "2020-03-02") in asked
+        assert out["KO"].through == "2020-03-02" and out["KO"].start == "2020-01-10"
+        assert "No as-traded prices for 1 ticker(s): GH" in caplog.text
+
+    def test_dates_before_the_listing_are_settled_when_fmp_has_nothing_older(self, monkeypatch):
+        self._patch(monkeypatch, self._result({}, {"KO": "refused:x"}),
+                    {"KO": self._coverage("KO", exhausted="2014-01-01")})
+        assert backfill.load_traded_closes(["KO"], "2015-01-01")["KO"].start == "2014-12-22"
+
+
+def test_priced_only_reads_the_rows_that_carry_a_market_value(tmp_path):
+    from data.historical_store import HistoricalStore
+    store = HistoricalStore(db_path=str(tmp_path / "h.db"))
+    for day, cap in (("2020-01-15", 5.0), ("2020-04-15", float("nan"))):
+        store.upsert_fundamentals_pit("KO", {"market_cap": cap}, {}, report_date=day, source="edgar")
+    assert store.get_pit_report_dates("KO") == {"2020-01-15", "2020-04-15"}
+    assert store.get_pit_report_dates("KO", priced_only=True) == {"2020-01-15"}

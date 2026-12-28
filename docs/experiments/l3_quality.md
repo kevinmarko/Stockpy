@@ -293,3 +293,9 @@ rule.
      composite uses the inputs that exist"). Expect the paper books to differ somewhat from the backtest's.
   Result file: `LOCAL_DATA_ROOT/lab_caches/l3_label_check/result_2026-12-23.json`, SHA-256
   `2e8a049383881169b588f34e4226880a439e7843ddbc81eaf38b8af778484716`.
+- 2026-12-28 (**input rows rewritten; no code, arm, metric, date or rule changes, and no result was looked at**).
+  `scripts/backfill_edgar_fundamentals.py --recompute` rewrote the stored SEC rows on 2026-12-28, before the first
+  sleeve signal (2026-12-31). EPS is now trailing twelve months in every row (some older rows held one quarter), which
+  feeds earnings volatility. Market value will be rewritten once more, from adjusted to as-traded prices
+  (`docs/known_issues/edgar_adjusted_price_ratios_2026_12.md`); only each company's latest filing sets size, where the
+  two are nearly equal. The frozen backtest used the 2026-11-22 backup and does not change.

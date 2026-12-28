@@ -442,6 +442,14 @@ def _first_ttm(facts: Dict[str, Any], concepts, report_date: str, *, unit: str =
     return None, None
 
 
+# A P/B or P/E below these means the filing's share count or EPS belongs to
+# another share class than the price (BRK-B: Class A units, Class B price) or is
+# broken (FOX's cover page says 1 share). On 2026-12-28 the lowest other stored
+# P/B was 0.08 and P/E 0.92.
+MIN_PLAUSIBLE_PB = 0.01
+MIN_PLAUSIBLE_PE = 0.1
+
+
 def compute_pit_ratios(facts: Dict[str, Any], report_date: str, price: float, shares: float) -> Dict[str, float]:
     """Compute fundamental ratios as they would have appeared on report_date.
 
@@ -543,6 +551,11 @@ def compute_pit_ratios(facts: Dict[str, Any], report_date: str, price: float, sh
         # TTM dividends paid (aggregate dollars) / market cap == per-share
         # TTM dividend / price, as a FRACTION.
         out["dividend_yield"] = float(dividends) / out["market_cap"]
+
+    if out["pb_ratio"] < MIN_PLAUSIBLE_PB:
+        out["market_cap"] = out["pb_ratio"] = out["dividend_yield"] = _NAN
+    if 0 < out["pe_ratio"] < MIN_PLAUSIBLE_PE:
+        out["pe_ratio"] = _NAN
 
     if op_income is not None and revenue is not None and float(revenue) >= 1e-12:
         out["operating_margin"] = float(op_income) / float(revenue)
