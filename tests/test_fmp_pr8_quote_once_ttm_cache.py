@@ -20,7 +20,7 @@ _FMP_COMPOSITE = dict(
     MARKET_DATA_PROVIDER="fmp", FMP_API_KEY="test-key", FMP_FALLBACK_ENABLED=True,
     FMP_QUOTES_ENABLED=True, FMP_BARS_ENABLED=True, FUNDAMENTALS_SOURCE="yahoo",
 )
-_TS = 1_700_000_000
+_TS = int(time.time())  # current: an older FMP quote reads as frozen
 
 
 @pytest.fixture

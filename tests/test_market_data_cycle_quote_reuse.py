@@ -8,6 +8,7 @@ cache from its real fetch, so a reader outside the cycle never gets it.
 """
 from __future__ import annotations
 
+import time
 import asyncio
 import contextvars
 import inspect
@@ -24,9 +25,12 @@ from data.market_data import (
     cycle_quote_reuse,
 )
 
+# A current quote time: an FMP quote from before the last session reads as frozen.
+_NOW_TS = int(time.time())
+
 
 def _payload(symbol: str, price: float = 100.0):
-    return [{"symbol": symbol, "price": price, "timestamp": 1_764_000_000}]
+    return [{"symbol": symbol, "price": price, "timestamp": _NOW_TS}]
 
 
 @pytest.fixture

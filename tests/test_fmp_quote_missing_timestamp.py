@@ -101,6 +101,12 @@ class TestParseFmpQuoteTimestamp:
 # ---------------------------------------------------------------------------
 
 class TestFmpProviderUnknownAge:
+    @pytest.fixture(autouse=True)
+    def _age_check_off(self, monkeypatch):
+        """These are about how the timestamp is parsed. What the provider does
+        with an old or undated quote is in test_fmp_frozen_quote_fallback.py."""
+        monkeypatch.setattr("settings.settings.PAPER_FILL_MAX_QUOTE_AGE_SECONDS", 0)
+
     def _provider(self):
         return FMPProvider(api_key="test-key")
 

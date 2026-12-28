@@ -32,6 +32,7 @@ Classes
                                 skipping, missing-volume default).
 """
 
+import time
 import logging
 import math
 
@@ -40,6 +41,9 @@ import pytest
 from unittest.mock import patch
 
 from data.fmp_client import FMPUnavailable
+
+# A current quote time: an FMP quote from before the last session reads as frozen.
+_NOW_TS = int(time.time())
 
 
 # --------------------------------------------------------------------------- #
@@ -284,7 +288,7 @@ class TestGetLatestQuote:
     def test_quote_fields_mapped_correctly(self):
         from data.market_data import Quote
         provider = self._provider()
-        payload = [{"symbol": "AAPL", "price": 187.32, "timestamp": 1735689000}]
+        payload = [{"symbol": "AAPL", "price": 187.32, "timestamp": _NOW_TS}]
         with patch("data.fmp_client.quote", return_value=payload) as mock_quote:
             q = provider.get_latest_quote("AAPL")
 
@@ -296,7 +300,7 @@ class TestGetLatestQuote:
 
     def test_bid_ask_are_nan_never_zero(self):
         provider = self._provider()
-        payload = [{"symbol": "AAPL", "price": 100.0, "timestamp": 1735689000}]
+        payload = [{"symbol": "AAPL", "price": 100.0, "timestamp": _NOW_TS}]
         with patch("data.fmp_client.quote", return_value=payload):
             q = provider.get_latest_quote("AAPL")
         assert math.isnan(q.bid)
@@ -304,14 +308,14 @@ class TestGetLatestQuote:
 
     def test_is_stale_true_when_not_realtime(self):
         provider = self._provider(realtime=False)
-        payload = [{"symbol": "AAPL", "price": 100.0, "timestamp": 1735689000}]
+        payload = [{"symbol": "AAPL", "price": 100.0, "timestamp": _NOW_TS}]
         with patch("data.fmp_client.quote", return_value=payload):
             q = provider.get_latest_quote("AAPL")
         assert q.is_stale is True
 
     def test_is_stale_false_when_realtime(self):
         provider = self._provider(realtime=True)
-        payload = [{"symbol": "AAPL", "price": 100.0, "timestamp": 1735689000}]
+        payload = [{"symbol": "AAPL", "price": 100.0, "timestamp": _NOW_TS}]
         with patch("data.fmp_client.quote", return_value=payload):
             q = provider.get_latest_quote("AAPL")
         assert q.is_stale is False
@@ -319,16 +323,18 @@ class TestGetLatestQuote:
     def test_timestamp_is_utc_aware_from_epoch(self):
         from datetime import datetime, timezone
         provider = self._provider()
-        epoch = 1735689000
+        epoch = _NOW_TS
         payload = [{"symbol": "AAPL", "price": 100.0, "timestamp": epoch}]
         with patch("data.fmp_client.quote", return_value=payload):
             q = provider.get_latest_quote("AAPL")
         assert q.timestamp.tzinfo is not None
         assert q.timestamp == datetime.fromtimestamp(epoch, tz=timezone.utc)
 
-    def test_missing_timestamp_is_unknown_age_not_fetch_time(self):
+    def test_missing_timestamp_is_unknown_age_not_fetch_time(self, monkeypatch):
         """A missing timestamp is ``None`` + a reason, never the fetch time
         (tests/test_fmp_quote_missing_timestamp.py has the full matrix)."""
+        # Age check off: this is about parsing, not the frozen rule.
+        monkeypatch.setattr("settings.settings.PAPER_FILL_MAX_QUOTE_AGE_SECONDS", 0)
         provider = self._provider()
         payload = [{"symbol": "AAPL", "price": 100.0}]
         with patch("data.fmp_client.quote", return_value=payload):
@@ -340,7 +346,7 @@ class TestGetLatestQuote:
         """FMP responses are typically list-wrapped, but the reshape helper
         also accepts a bare dict defensively."""
         provider = self._provider()
-        payload = {"symbol": "AAPL", "price": 100.0, "timestamp": 1735689000}
+        payload = {"symbol": "AAPL", "price": 100.0, "timestamp": _NOW_TS}
         with patch("data.fmp_client.quote", return_value=payload):
             q = provider.get_latest_quote("AAPL")
         assert q.price == pytest.approx(100.0)
@@ -430,7 +436,7 @@ class TestGetFundamentals:
         def _raise(*_a, **_kw):
             raise FMPUnavailable("Ultimate-only endpoint")
 
-        with patch("data.fmp_client.quote", return_value=[{"price": 150.0}]), \
+        with patch("data.fmp_client.quote", return_value=[{"price": 150.0, "timestamp": _NOW_TS}]), \
              patch("data.fmp_client.profile", return_value=[{
                  "companyName": "Test Co", "sector": "Technology",
                  "marketCap": 1_500_000.0, "price": 150.0,
@@ -463,7 +469,7 @@ class TestGetFundamentals:
         from data.fmp_fundamentals import map_fundamentals
         provider = self._provider()
 
-        quote_payload = [{"price": 150.0}]
+        quote_payload = [{"price": 150.0, "timestamp": _NOW_TS}]
         profile_payload = [{
             "companyName": "Test Co", "sector": "Technology",
             "marketCap": 1_500_000.0, "price": 150.0,
@@ -522,7 +528,7 @@ class TestGetFundamentals:
 
         # The quote alone answers (so this is a partial response, not the
         # total outage that returns {}); every other endpoint is down.
-        with patch("data.fmp_client.quote", return_value=[{"price": 150.0}]), \
+        with patch("data.fmp_client.quote", return_value=[{"price": 150.0, "timestamp": _NOW_TS}]), \
              patch("data.fmp_client.profile", side_effect=_raise), \
              patch("data.fmp_client.key_metrics_ttm", side_effect=_raise), \
              patch("data.fmp_client.ratios_ttm", side_effect=_raise), \
@@ -540,7 +546,7 @@ class TestGetFundamentals:
 
     def test_healthy_response_does_not_log_the_majority_nan_warning(self, caplog):
         provider = self._provider()
-        with patch("data.fmp_client.quote", return_value=[{"price": 150.0}]), \
+        with patch("data.fmp_client.quote", return_value=[{"price": 150.0, "timestamp": _NOW_TS}]), \
              patch("data.fmp_client.profile", return_value=[{
                  "companyName": "Test Co", "sector": "Technology",
                  "marketCap": 1_500_000.0, "price": 150.0,

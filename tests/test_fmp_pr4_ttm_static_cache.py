@@ -8,6 +8,7 @@ conftest redirects the fundamentals disk cache per test.
 from __future__ import annotations
 
 import math
+import time
 
 import pytest
 
@@ -50,7 +51,11 @@ def fmp(monkeypatch):
     def _make(name):
         def _fn(symbol):
             counts[name] = counts.get(name, 0) + 1
-            return payloads[name]
+            if name != "quote":
+                return payloads[name]
+            # A current vendor timestamp: an undated quote counts as frozen
+            # (data/quote_staleness.py) and these tests are about the ratios.
+            return [{"timestamp": int(time.time()), **row} for row in payloads[name]]
         return _fn
 
     for name in payloads:
