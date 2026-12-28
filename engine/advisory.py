@@ -833,7 +833,7 @@ def security_inputs_from_technicals(tech: Dict[str, Any], *, n_bars: int) -> Dic
         "chandelier_short": nan,
         "roc_12m": roc_12m,
         "sma_200": _tech_num(tech, "SMA_200", nan),
-        "rsi_2": _tech_num(tech, "RSI_2", 50.0),
+        "rsi_2": _tech_num(tech, "RSI_2", nan),
         "sma_5": tech.get("SMA_5"),
         "roc_6m": _tech_num(tech, "ROC_6M", nan),
         "vol_20": tech.get("Vol_20"),

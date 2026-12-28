@@ -455,18 +455,18 @@ class ProcessingEngine:
                 results[ticker] = {
                     'Price_Tech': last_row['Close'],
                     'Volume': last_row.get('Volume', 0),
-                    'RSI': last_row.get('RSI', 50),
-                    'RSI_2': float(last_row.get('RSI_2', 50.0)) if pd.notna(last_row.get('RSI_2')) else 50.0,
+                    'RSI': last_row.get('RSI', float('nan')),
+                    'RSI_2': float(last_row['RSI_2']) if pd.notna(last_row.get('RSI_2')) else float('nan'),
                     'MACD_Line': last_row.get('MACD_Line', 0),
                     'MACD_Signal': last_row.get('MACD_Signal', 0),
                     'Vol_20': float(last_row['Vol_20']) if pd.notna(last_row.get('Vol_20')) else float('nan'),
                     'Vol_50': float(last_row['Vol_50']) if pd.notna(last_row.get('Vol_50')) else float('nan'),
                     'Vol_Ratio': float(last_row['Vol_Ratio']) if pd.notna(last_row.get('Vol_Ratio')) else float('nan'),
                     # RSI_14 / MACD / MACD_Signal are aliases of already-computed values under
-                    # their exact `meta_label_features`-declared names (signals/timeseries_momentum.py
-                    # etc. declare "RSI_14"/"MACD"/"MACD_Signal" verbatim) -- no new computation,
+                    # the names the live row uses (meta-labelers train on "RSI_14"; none train on
+                    # MACD) -- no new computation,
                     # just additional dict keys pointing at the same already-computed numbers.
-                    'RSI_14': last_row.get('RSI', 50),
+                    'RSI_14': last_row.get('RSI', float('nan')),
                     'MACD': last_row.get('MACD_Line', 0),
                     'ROC_5': float(last_row['ROC_5']) if pd.notna(last_row.get('ROC_5')) else float('nan'),
                     'ROC_20': float(last_row['ROC_20']) if pd.notna(last_row.get('ROC_20')) else float('nan'),

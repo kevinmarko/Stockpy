@@ -16,7 +16,8 @@ from settings import settings
 class TimeSeriesMomentumSignal(SignalModule):
     name = "timeseries_momentum"
     required_features = ["ROC_12M", "GARCH_Vol"]
-    meta_label_features = ["Vol_20", "Vol_50", "RSI_14", "MACD", "MACD_Signal", "Vol_Ratio", "ROC_12M", "ROC_6M", "GARCH_Vol", "SMA_5", "SMA_200", "RSI_2"]
+    # Scale-free, full-day-independent columns only (docs/architecture/ml-and-reports.md).
+    meta_label_features = ["Vol_20", "Vol_50", "RSI_14", "ROC_12M", "ROC_6M", "RSI_2"]
 
     def is_missing_input(self, ticker: str, output: SignalOutput) -> bool:
         """confidence 0.0 is emitted only for missing ROC_12M / GARCH_Vol (a

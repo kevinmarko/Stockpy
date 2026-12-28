@@ -345,7 +345,7 @@ def test_bootstrap_respects_disabled_setting(tmp_models_dir, tmp_registry, monke
 
 
 def _save_dummy_backfill_model(tmp_models_dir, signal_id, feature_names=None):
-    from ml.meta_labeling import MetaLabeler
+    from ml.meta_labeling import FEATURE_DEFINITIONS, MetaLabeler
     from sklearn.ensemble import RandomForestClassifier
     from datetime import datetime
     
@@ -356,6 +356,7 @@ def _save_dummy_backfill_model(tmp_models_dir, signal_id, feature_names=None):
     labeler = MetaLabeler(signal_id=signal_id)
     labeler._model = RandomForestClassifier()
     labeler._feature_names = feature_names
+    labeler._feature_definitions = FEATURE_DEFINITIONS
     labeler._n_train_samples = 100
     labeler._last_trained = datetime(2025, 1, 1)
     

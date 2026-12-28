@@ -625,8 +625,8 @@ def _build_scoring_inputs(
     * kept NaN, decision-CHANGING (Phase 2): aroon_osc, trend_strength,
       macd_line, macd_signal, relative_strength, SMA_200 (see
       ``MISSING_SCORING_INPUT``).
-    * filled: rsi / RSI_2 with 50.0 (see ``MISSING_NEUTRAL_INPUT``), SMA_5
-      with the price (rsi2's "already reverted" guard then fails closed).
+    * filled: SMA_5 with the price (rsi2's "already reverted" guard then
+      fails closed). No labeler trains on SMA_5.
     * price: ``_scoring_price``.
     """
     idx = dashboard_df.index
@@ -640,7 +640,7 @@ def _build_scoring_inputs(
         fundamentals[sym] = dto if dto is not None else _unavailable_fundamentals(str(sym))
 
     price = _scoring_price(dashboard_df)
-    rsi = _num_series(dashboard_df, ('RSI',), 50.0)
+    rsi = _num_series(dashboard_df, ('RSI',))
     macd_line = _num_series(dashboard_df, ('MACD_Line',), MISSING_SCORING_INPUT)
     macd_signal = _num_series(dashboard_df, ('MACD_Signal',), MISSING_SCORING_INPUT)
     garch = _num_series(dashboard_df, ('GARCH_Vol',), MISSING_NEUTRAL_INPUT)
@@ -691,7 +691,7 @@ def _build_scoring_inputs(
     inputs['roc_12m'] = roc_12m.values
     inputs['ROC_12M'] = roc_12m.values
     inputs['SMA_200'] = _num_series(dashboard_df, ('SMA_200',), MISSING_SCORING_INPUT).values
-    inputs['RSI_2'] = _num_series(dashboard_df, ('RSI_2',), 50.0).values
+    inputs['RSI_2'] = _num_series(dashboard_df, ('RSI_2',)).values
     inputs['SMA_5'] = _num_series(dashboard_df, ('SMA_5',)).fillna(price).values
     # Meta-label features evaluate_security's row carries (reason D): the
     # same values on both paths, NaN when unmeasured.

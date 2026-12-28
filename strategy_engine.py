@@ -309,16 +309,16 @@ class StrategyEngine:
         edge_ratio: Optional[float] = None,
         chandelier_long: float = 0.0,
         chandelier_short: float = 0.0,
-        roc_12m: float = 0.0,
-        sma_200: float = 0.0,
-        rsi_2: float = 50.0,
+        roc_12m: float = float("nan"),
+        sma_200: float = float("nan"),
+        rsi_2: float = float("nan"),
         sma_5: Optional[float] = None,
-        roc_6m: float = 0.0,
+        roc_6m: float = float("nan"),
         vol_20: Optional[float] = None,
         vol_50: Optional[float] = None,
         vol_ratio: Optional[float] = None,
-        roc_5: float = 0.0,
-        roc_20: float = 0.0,
+        roc_5: float = float("nan"),
+        roc_20: float = float("nan"),
     ) -> pd.Series:
         """The per-symbol row every signal module's ``compute()`` reads.
 
@@ -402,16 +402,16 @@ class StrategyEngine:
                           edge_ratio: Optional[float] = None,
                           chandelier_long: float = 0.0,
                           chandelier_short: float = 0.0,
-                          roc_12m: float = 0.0,
-                          sma_200: float = 0.0,
-                          rsi_2: float = 50.0,
+                          roc_12m: float = float("nan"),
+                          sma_200: float = float("nan"),
+                          rsi_2: float = float("nan"),
                           sma_5: Optional[float] = None,
-                          roc_6m: float = 0.0,
+                          roc_6m: float = float("nan"),
                           vol_20: Optional[float] = None,
                           vol_50: Optional[float] = None,
                           vol_ratio: Optional[float] = None,
-                          roc_5: float = 0.0,
-                          roc_20: float = 0.0,
+                          roc_5: float = float("nan"),
+                          roc_20: float = float("nan"),
                           strategy_id: Optional[str] = None,
                           robinhood_position: Optional[RobinhoodPositionDTO] = None,
                           context_extras: Optional[Dict[str, Any]] = None,
@@ -440,8 +440,7 @@ class StrategyEngine:
             Additive feature-widening params feeding the Forecast Backfill
             Meta-Labeler Bridge's live row (see
             ``ml/meta_bootstrap.py::LIVE_ROW_FEATURE_WHITELIST``). All
-            default to today's exact behavior (0.0 / None) when not
-            supplied by a caller. Not consumed by any existing primary-
+            default to missing (NaN / None) when not supplied by a caller. Not consumed by any existing primary-
             signal ``compute()`` method except
             ``signals/options_flow_sentiment.py``, which reads ``ROC_5``/
             ``ROC_20`` as a momentum-proxy fallback for its own score.

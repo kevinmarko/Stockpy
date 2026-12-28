@@ -241,9 +241,9 @@ class TestBridgeFeatureWideningRow:
         assert row["MACD"] == row["macd_line"] == pytest.approx(1.11)
         assert row["MACD_Signal"] == row["macd_signal"] == pytest.approx(0.98)
 
-    def test_bridge_features_default_to_today_exact_behavior_when_omitted(self, monkeypatch):
-        """Every new param is optional; an existing caller that never passes
-        them must see the exact same defaults as before this change."""
+    def test_features_a_caller_omits_are_missing_not_zero(self, monkeypatch):
+        """A feature the caller never passes was not measured: NaN / None, never
+        a 0.0 or 50.0 a meta-labeler would read as a real value (2026-12)."""
         captured: dict = {}
 
         def _fake_aggregate(self_agg, row, context):
@@ -260,13 +260,10 @@ class TestBridgeFeatureWideningRow:
         )
 
         row = captured["row"]
-        assert row["roc_6m"] == 0.0
-        assert row["ROC_6M"] == 0.0
-        assert row["Vol_20"] is None
-        assert row["Vol_50"] is None
-        assert row["Vol_Ratio"] is None
-        assert row["ROC_5"] == 0.0
-        assert row["ROC_20"] == 0.0
+        for name in ("roc_6m", "ROC_6M", "ROC_12M", "ROC_5", "ROC_20", "SMA_200", "RSI_2"):
+            assert row[name] != row[name], name  # NaN
+        for name in ("Vol_20", "Vol_50", "Vol_Ratio"):
+            assert row[name] is None, name
 
 
 # ===========================================================================

@@ -24,7 +24,11 @@ Integration with SignalAggregator
     proba = global_meta_registry.get_proba(signal_id, feature_row)
 If proba < settings.META_LABEL_MIN_CONFIDENCE (default 0.4), the aggregator sets
 meta_label_composite = 0.0, which when multiplied by Kelly Target zeroes the
-position for that cycle.
+position for that cycle. The aggregator asks only about a signal that made a bet
+(a finite, non-zero score), as training keeps only those events.
+
+Missing inputs are never filled: a row with an unmeasured feature gets a NaN
+(unmeasured) probability, and training leaves such rows out.
 """
 
 from __future__ import annotations
@@ -142,6 +146,7 @@ class MetaLabeler(Model):
         self._feature_names: list[str] = []
         self._last_trained: Optional[datetime] = None
         self._n_train_samples: int = 0
+        self._feature_definitions: Optional[str] = None
 
     # ── Model ABC implementation ──────────────────────────────────────────────
 
@@ -231,7 +236,8 @@ class MetaLabeler(Model):
 
         Returns
         -------
-        np.ndarray of ints (0 or 1), shape (n_samples,).
+        np.ndarray of ints (0 or 1), shape (n_samples,); floats with NaN when
+        any row has a missing feature.
         Ones if model has never been trained (neutral: assume correct).
 
         Raises ValueError if any row is missing a trained feature: a class
@@ -309,7 +315,8 @@ class MetaLabeler(Model):
         retrain_freq_days: int = 30,
         trained_at: Optional[datetime] = None,
     ) -> "MetaLabeler":
-        """Wrap a pre-fitted sklearn/lightgbm classifier directly."""
+        """Wrap a pre-fitted sklearn/lightgbm classifier directly, stamped with
+        the current ``FEATURE_DEFINITIONS``."""
         obj = cls(
             signal_id=signal_id,
             lgbm_params=lgbm_params,
@@ -319,6 +326,7 @@ class MetaLabeler(Model):
         obj._feature_names = feature_names
         obj._n_train_samples = n_train_samples
         obj._last_trained = trained_at or datetime.now()
+        obj._feature_definitions = FEATURE_DEFINITIONS
         return obj
 
     # ── Persistence (overrides Model.save/load with signal_id stamping) ───────

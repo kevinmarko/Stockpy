@@ -6572,15 +6572,15 @@ class Settings(BaseSettings):
     )
     FORECAST_BACKFILL_MACD_FAST: int = Field(
         default=12,
-        description="MACD fast exponential moving average span (default 12).",
+        description="MACD fast exponential moving average span (default 12). No meta-labeler trains on MACD.",
     )
     FORECAST_BACKFILL_MACD_SLOW: int = Field(
         default=26,
-        description="MACD slow exponential moving average span (default 26).",
+        description="MACD slow exponential moving average span (default 26). No meta-labeler trains on MACD.",
     )
     FORECAST_BACKFILL_VOL_RATIO_WINDOW: int = Field(
         default=20,
-        description="Volume moving average ratio lookback window in days (default 20 days).",
+        description="Volume moving average ratio lookback window in days (default 20 days). No meta-labeler trains on it.",
     )
     FORECAST_BACKFILL_TRAIN_SPLIT: float = Field(
         default=0.80,

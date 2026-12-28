@@ -7,7 +7,7 @@ The Multi-Horizon Forecast Backfill and Meta-Labeling engine (`ml/forecast_backf
 1. **Time-Series Momentum (TSMOM)**
 2. **Cross-Sectional Momentum (CSMOM)**
 
-The pipeline trains confidence classifiers that evaluate market environment conditions (volatility, RSI, MACD, volume ratio) to output out-of-sample $P(\text{success})$ probabilities for primary signals, per horizon.
+The pipeline trains confidence classifiers that evaluate market environment conditions (volatility, RSI, 6- and 12-month return) to output out-of-sample $P(\text{success})$ probabilities for primary signals, per horizon.
 
 **Current scope: Research/diagnostic with an opt-in live gate bridge.** The trained
 per-horizon models (`ml/models/backfill_meta_{signal_id}_{horizon}d_{stamp}.pkl`) are plain pickled
@@ -16,6 +16,10 @@ classifiers, wrapped as `ml.meta_labeling.MetaLabeler` instances, and can be reg
 feature compatibility check. The operator must explicitly opt a signal in via `settings.META_LABELING_BACKFILL_ELIGIBLE_SIGNALS`
 and enable the bridge via `settings.META_LABELING_BACKFILL_BRIDGE_ENABLED`. When both exist, AFML models are
 prioritized over backfill-screen models as a tie-break.
+
+**2026-12 update:** MACD, volume ratio, price levels and `GARCH_Vol` are no longer model inputs, because their training
+values cannot match what live sees (`docs/architecture/ml-and-reports.md`). Runs with non-live RSI or volatility windows
+train and export but do not register.
 
 **2026-09 update: the feature-compatibility gate no longer refuses all 6 eligible signals by construction.**
 The gate (`ml.meta_bootstrap.LIVE_ROW_FEATURE_WHITELIST`/`check_feature_compatibility`) previously refused
