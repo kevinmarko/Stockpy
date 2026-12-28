@@ -20,6 +20,8 @@ re-composition of helpers that already exist, never a second computation:
   command-line status shows.
 * :mod:`pilots.lab_backtest_results` -- each lab study's FINISHED backtest (its write-once frozen
   read, ``row["backtest"]``) and the forecast studies F1 and F2.
+* :mod:`pilots.lab_paper_read_results` -- the SAVED paper reads of the lab, O1 and A1 (``row["paper_reads"]``) and when
+  the next one is due. It opens only frozen read files.
 * ``settings`` -- the master switch of each kind, read only (``switches``).
 
 Sections (fixed order): ``main_pipeline``, ``forward_test``, ``module_sleeve``,
@@ -70,8 +72,11 @@ STATUSES = ("collecting", "not_started", "skipped", "paused", "ready", "decided"
 
 NO_PEEK_NOTE = ("Paper results: rule-study, lab, options, agent and forecast rows show counts and status only. "
                 "Outcomes, arm comparisons and P&L stay hidden until each study's pre-registered read is frozen (docs/experiments/README.md Rules, "
-                "lab_README.md). A lab row's backtest result is shown once it is final; module-sleeve P&L stays "
-                "hidden until M1's read is frozen.")
+                "lab_README.md). A saved paper read is shown on its row. A lab row's backtest result is shown once it is final; "
+                "module-sleeve P&L stays hidden until M1's read is frozen.")
+SAVED_PNL_REASON = "not shown on this row; see the saved read below"
+NOT_SAVED_REASON = ("this date has arrived and no read is saved yet: the nightly job saves it on its first pass after that "
+                    "day's close, and its lab alert says why if it has to wait")
 STUDY_PNL_REASON = ("withheld: per-arm results exist only in the study's frozen read (Rule Tests); "
                     "counts and status only before it")
 BACKTEST_ONLY_PNL_REASON = "backtest only: no paper sleeve, so no paper P&L"
@@ -168,6 +173,7 @@ def _blank_row(row_id: str, kind: str, label: str, *, group: Optional[str] = Non
         "arms": [],
         "facts": [],                     # [{label, value, reason}] operating counts (O1, A1)
         "backtest": None,                # a lab study's finished backtest (pilots/lab_backtest_results.py)
+        "paper_reads": [],               # saved paper reads only (pilots/lab_paper_read_results.py)
         "doc_path": None,
     }
 
@@ -640,12 +646,45 @@ def _price_checks(payload: Optional[Mapping[str, Any]], err: Optional[str]) -> D
                       for c in found[:MAX_PRICE_CASES]]}
 
 
+def _apply_paper_reads(row: Dict[str, Any], info: Mapping[str, Any], today: str) -> None:
+    """Show a lab group's saved reads, and replace its dates with those of the reads still to come."""
+    saved = list(info.get("saved") or [])
+    row["paper_reads"] = saved
+    if any(b.get("kind") == "edge" for b in saved):
+        row["realized_pnl_reason"] = SAVED_PNL_REASON
+    outcome = info.get("edge_outcome")
+    # "paused" and "unavailable" are operational warnings and stay; "not started" would contradict a final read.
+    if outcome in ("adopt", "drop") and row["status"] in ("collecting", "ready", "not_started"):
+        row["status"] = "decided"
+        row["status_reason"] = f"its 12-month read says {outcome}; nothing changes by itself"
+    due = info.get("due")
+    if due is None:
+        return
+    pending = sorted((d, k) for k, d in (("fidelity read", due.get("fidelity")), ("edge read", due.get("edge"))) if d)
+    row["reads"] = [{"kind": k, "date": d} for d, k in pending]
+    note = info.get("note")
+    if not pending:
+        row["readable_on"] = _readable(reason=note or ("every registered read is saved, below" if saved
+                                                       else "no paper read planned"))
+        return
+    day, kind = pending[0]
+    if day < today:
+        why = NOT_SAVED_REASON
+    elif info.get("moved"):
+        why = "moved by the reads and clock restart saved so far"
+    else:
+        why = row["readable_on"].get("reason") or "planned"
+    row["readable_on"] = _readable(day, kind, pending[-1][0], reason=_join(why, note))
+
+
 def _lab_section(ex: Optional[Mapping[str, Any]], ex_err: Optional[str], now: datetime,
                  decided: Optional[Mapping[str, Any]] = None, decided_err: Optional[str] = None,
                  backtests: Optional[Mapping[str, Any]] = None, backtests_err: Optional[str] = None,
-                 prices: Optional[Mapping[str, Any]] = None, prices_err: Optional[str] = None) -> Dict[str, Any]:
+                 prices: Optional[Mapping[str, Any]] = None, prices_err: Optional[str] = None,
+                 paper: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
     from execution import lab_registry as lr
     from pilots import lab_backtest_results as lbr
+    from shared.market_hours import et_session_date
 
     hub_rows = _hub_rows(ex)
     ledger = ((ex or {}).get("ledgers") or {}).get("lab") if ex is not None else None
@@ -693,6 +732,9 @@ def _lab_section(ex: Optional[Mapping[str, Any]], ex_err: Optional[str], now: da
             row["readable_on"] = _readable(None, None, None, reason=no_reads_reason)
         else:
             row["readable_on"] = _readable(None, None, None, reason="no paper read planned")
+        info = ((paper or {}).get("lab") or {}).get(st.group)
+        if info:
+            _apply_paper_reads(row, info, et_session_date(now).isoformat())
         rows.append(row)
     for c in lr.SHARED_CONTROLS:
         hub = hub_rows.get(c.sleeve_id)
@@ -836,7 +878,7 @@ def _session_after(first: date, sessions: int) -> Optional[date]:
 
 
 def _agent_row(st: Optional[Mapping[str, Any]], err: Optional[str], enabled: Optional[bool],
-               today: date) -> Dict[str, Any]:
+               today: date, *, second_look: bool = False) -> Dict[str, Any]:
     from execution.agent_paper_ids import PICKS, TWIN
 
     row = _blank_row("A1", "standalone_study", "A1: an AI agent's stock picks (paper only)")
@@ -853,6 +895,8 @@ def _agent_row(st: Optional[Mapping[str, Any]], err: Optional[str], enabled: Opt
     usable, needed, health = int(st["marked_sessions"]), int(st["verdict_at"]), int(st["health_check_at"])
     row["planned"] = (f"{needed} usable days, then a second and last look at {2 * needed} if the first is "
                       f"inconclusive; an operations-only health check after {health}")
+    if second_look:   # the first look is saved and was inconclusive: the target is now the second one
+        needed *= 2
     row["sample"] = _sample(usable, needed, "usable days", "days on which both arms had a value")
     activity = st.get("activity") or {}
     row["arms"] = [_standalone_arm(name, role, activity.get(name), "closed", "open")
@@ -894,6 +938,8 @@ def _agent_row(st: Optional[Mapping[str, Any]], err: Optional[str], enabled: Opt
         row["status"], row["status_reason"] = "ready", "read point reached; the read has not been run"
     else:
         row["status"] = "collecting"
+        if second_look:
+            row["status_reason"] = f"the first look is saved; the second is at {needed} usable days"
     return row
 
 
@@ -925,13 +971,21 @@ def _standalone_section(payloads: Mapping[str, Any], errors: Mapping[str, Option
     today = et_session_date(now)
     on = {s["setting"]: s["enabled"] for s in switches}
     rows = []
-    for source, setting, build in (("options_shadow", "OPTIONS_SHADOW_ENABLED", _options_row),
-                                   ("agent_paper", "AGENT_PAPER_ENABLED", _agent_row)):
+    paper = payloads.get("paper_reads") or {}
+    for source, setting, build, key in (("options_shadow", "OPTIONS_SHADOW_ENABLED", _options_row, "o1"),
+                                        ("agent_paper", "AGENT_PAPER_ENABLED", _agent_row, "a1")):
+        info = paper.get(key) or {}
+        kwargs = {"second_look": True} if key == "a1" and info.get("second_look") else {}
         try:
-            row = build(payloads.get(source), errors.get(source), on.get(setting), today)
+            row = build(payloads.get(source), errors.get(source), on.get(setting), today, **kwargs)
         except Exception as exc:  # noqa: BLE001 -- one study never blanks the other
             logger.warning("lab scoreboard: %s row failed: %s", source, exc)
             row = build(None, _err(exc), on.get(setting), today)
+        row["paper_reads"] = list(info.get("saved") or [])
+        if info.get("final"):   # a saved final read decides the row, whatever today's counts say
+            row["status"], row["status_reason"] = "decided", "its read is saved, below"
+            row["readable_on"] = _readable(reason="the read is saved, below")
+            row["reads"], row["realized_pnl_reason"] = [], SAVED_PNL_REASON
         rows.append(row)
     err = errors.get("forecast_studies")
     studies = payloads.get("forecast_studies")
@@ -978,7 +1032,7 @@ def build_scoreboard(payloads: Mapping[str, Any], errors: Mapping[str, Optional[
                      switch_reader: Optional[Callable[[str], Any]] = None) -> Dict[str, Any]:
     """Compose the payload from already-loaded source payloads (``experiments``,
     ``rule_studies``, ``module_targets``, ``options_shadow``, ``agent_paper``,
-    ``lab_backtests``, ``forecast_studies``, ``price_checks``). ``errors[name]`` is a source's failure
+    ``lab_backtests``, ``forecast_studies``, ``price_checks``, ``paper_reads``). ``errors[name]`` is a source's failure
     reason (None when it loaded). Pure but for ``switch_reader`` (default: ``settings``)."""
     now = now or datetime.now(timezone.utc)
     ex, ex_err = payloads.get("experiments"), errors.get("experiments")
@@ -1000,7 +1054,8 @@ def build_scoreboard(payloads: Mapping[str, Any], errors: Mapping[str, Optional[
         ("rule_study", lambda: _rule_section(ex, rs, rs_err, now)),
         ("lab", lambda: _lab_section(ex, ex_err, now, payloads.get("lab_decided"), errors.get("lab_decided"),
                                      payloads.get("lab_backtests"), errors.get("lab_backtests"),
-                                     payloads.get("price_checks"), errors.get("price_checks"))),
+                                     payloads.get("price_checks"), errors.get("price_checks"),
+                                     payloads.get("paper_reads"))),
         ("standalone_study", lambda: _standalone_section(payloads, errors, now, switches["standalone_study"])),
     ]
     for kind, build in builders:
@@ -1017,7 +1072,8 @@ def build_scoreboard(payloads: Mapping[str, Any], errors: Mapping[str, Optional[
         "module_targets": {"ok": targets is not None and not targets_err, "reason": targets_err},
         **{name: {"ok": payloads.get(name) is not None and not errors.get(name),
                   "reason": errors.get(name) or (None if payloads.get(name) is not None else "not loaded")}
-           for name in ("options_shadow", "agent_paper", "lab_backtests", "forecast_studies", "price_checks")},
+           for name in ("options_shadow", "agent_paper", "lab_backtests", "forecast_studies", "price_checks",
+                        "paper_reads")},
     }
     return _json_safe({
         "generated_at": now.astimezone(timezone.utc).isoformat(),
@@ -1112,11 +1168,22 @@ def compute_lab_scoreboard(*, now: Optional[datetime] = None) -> Dict[str, Any]:
                 return {"cases": [], "coverage": {"checked": 0}}  # no bar job has run yet: nothing checked
             return {"cases": store.price_jump_cases(), "coverage": store.price_jump_coverage()}
 
+        def _paper_reads() -> Any:
+            from execution import lab_registry as _lr
+            from pilots import lab_paper_read_results as _lpr
+            from settings import settings as _s
+
+            try:
+                decided = _lab_decided()
+            except Exception:  # noqa: BLE001 -- saved reads still show; the rows keep their own dates
+                decided = None
+            return _lpr.load_paper_reads(_s.OUTPUT_DIR, _lr.LAB_STUDIES, decided)
+
         loaders: Dict[str, Callable[[], Any]] = {
             "experiments": _experiments, "rule_studies": _rule_studies, "module_targets": _targets,
             "lab_decided": _lab_decided, "options_shadow": _options_shadow, "agent_paper": _agent_paper,
             "lab_backtests": _lab_backtests, "forecast_studies": _forecast_studies,
-            "price_checks": _price_check_store}
+            "price_checks": _price_check_store, "paper_reads": _paper_reads}
         payloads: Dict[str, Any] = {}
         errors: Dict[str, Optional[str]] = {}
         for name, load in loaders.items():

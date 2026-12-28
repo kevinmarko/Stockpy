@@ -12,6 +12,7 @@ import { ApiError, ForecastBackfillConflictError, JobConflictError, JobsListResp
 import type {
   DiagnosticCard, DiagnosticsIndex, ExperimentCurvePoint, ExperimentDetail, ExperimentRow, ExperimentTrade, ExperimentsSnapshot,
   LabBacktest,
+  LabPaperRead,
   LabScoreboardRow, LabScoreboardSection, LabScoreboardSnapshot, TestingHealth,
   M1Block, M1Blinding, RuleStudyPreregistered, RuleStudyQueueRow, RuleStudySlots,
 } from "./types"; // FE-2
@@ -12091,6 +12092,7 @@ function sbRow(over: Partial<LabScoreboardRow> & Pick<LabScoreboardRow, "id" | "
     arms: [],
     facts: [],
     backtest: null,
+    paper_reads: [],
     doc_path: null,
     ...over,
   };
@@ -12843,12 +12845,140 @@ export const MOCK_LAB_SCOREBOARD_EMPTY: LabScoreboardSnapshot = {
   error: "lab scoreboard unavailable: RuntimeError: boom",
 };
 
-/** Browser-check switch: `localStorage.setItem("stockpy.mock.lab_scoreboard", "degraded" | "empty")`. */
+/** After some paper reads are saved (pilots/lab_paper_read_results.py): a passed and a failed 3-month read, a 12-month
+ *  "drop", one unreadable file, and the A1 and O1 reads. The healthy fixture above is before any of them. */
+export const MOCK_LAB_SCOREBOARD_READS: LabScoreboardSnapshot = (() => {
+  const savedPnl = "not shown on this row; see the saved read below";
+  const passed: LabPaperRead = {
+    kind: "fidelity",
+    title: "3-month fidelity read",
+    label: "Passed",
+    tone: "good",
+    headline: "The live sleeves matched their backtest replay, 2026-12-01 to 2027-02-26.",
+    details: [
+      "lab/l1_momentum/raw, same holdings: passed (lowest overlap 97.80% on 2027-01-04, 3 rebalance(s); limit above 90% on every rebalance)",
+      "lab/l1_momentum/raw, tracking error: passed (tracking error 1.10% a year from 60 observations, 0 missing mark(s); limit below 3% a year)",
+    ],
+  };
+  const reads: Record<string, Partial<LabScoreboardRow>> = {
+    L1: {
+      status: "collecting",
+      status_reason: null,
+      paper_reads: [passed],
+      readable_on: { date: "2027-11-30", kind: "edge read", latest: "2027-11-30", reason: "planned; it moves with a late backtest read" },
+      reads: [{ kind: "edge read", date: "2027-11-30" }],
+    },
+    L3: {
+      status: "collecting",
+      status_reason: null,
+      paper_reads: [
+        {
+          kind: "fidelity",
+          title: "3-month fidelity read",
+          label: "Unreadable",
+          tone: "warn",
+          headline: "A saved read exists but cannot be read, so nothing is shown for it.",
+          details: [],
+        },
+      ],
+    },
+    L5: {
+      status: "collecting",
+      status_reason: null,
+      paper_reads: [
+        {
+          ...passed,
+          label: "Failed",
+          tone: "warn",
+          headline: "The live sleeves did not match their backtest replay, 2026-12-01 to 2027-02-26.",
+          details: [
+            "lab/l5_short_term_reversal/losers, trading cost: FAILED (charged 2.40 times the estimate over 140 trades; limit 0.5 to 2 times the model's estimate)",
+          ],
+        },
+      ],
+      readable_on: {
+        date: null,
+        kind: null,
+        latest: null,
+        reason:
+          "the 3-month read failed; the second read and the 12-month read get their dates once the clock is restarted (scripts/lab_paper_read.py --restart)",
+      },
+      reads: [],
+    },
+    L6: {
+      status: "decided",
+      status_reason: "its 12-month read says drop; nothing changes by itself",
+      realized_pnl_reason: savedPnl,
+      paper_reads: [
+        { ...passed, details: [] },
+        {
+          kind: "edge",
+          title: "12-month read",
+          label: "Drop",
+          tone: "warn",
+          headline:
+            "lab/l6_low_volatility/low_vol minus lab/control/equal_weight: -4.2% a year over 251 paper observations (2026-12-01 to 2027-11-30). Nothing changes by itself: the sleeves keep trading until you stop them.",
+          details: ["90% range -9.0% to +0.5%; one-sided p: better 0.930, worse 0.070", "0 session(s) without both marks, 0 observation(s) across a gap"],
+        },
+      ],
+      readable_on: { date: null, kind: null, latest: null, reason: "every registered read is saved, below" },
+      reads: [],
+    },
+    A1: {
+      status: "decided",
+      status_reason: "its read is saved, below",
+      realized_pnl_reason: savedPnl,
+      paper_reads: [
+        {
+          kind: "verdict",
+          title: "Read, look 1 of 2",
+          label: "Not shown to be picking",
+          tone: "neutral",
+          headline: "The agent did better, not shown to be from picking.",
+          details: ["Picks minus twin: +3.1% a year; one-sided p: better 0.0210, worse 0.9790"],
+        },
+      ],
+      readable_on: { date: null, kind: null, latest: null, reason: "the read is saved, below" },
+      reads: [],
+    },
+    O1: {
+      status: "decided",
+      status_reason: "its read is saved, below",
+      realized_pnl_reason: savedPnl,
+      paper_reads: [
+        {
+          kind: "numbers",
+          title: "Read (numbers only)",
+          label: "Numbers saved",
+          tone: "neutral",
+          headline: "Saved at 24 closed put trades, covering trades closed by 2028-11-17. The study gives no verdict.",
+          details: ["put: 24 closed; against SPY per trade: mean +0.21%, median +0.40%, 15 of 24 above zero; before financing: mean +0.55%"],
+        },
+      ],
+      readable_on: { date: null, kind: null, latest: null, reason: "the read is saved, below" },
+      reads: [],
+    },
+  };
+  const sections = MOCK_LAB_SCOREBOARD.sections.map((s) => ({
+    ...s,
+    rows: s.rows.map((r) => (reads[r.id] ? { ...r, ...reads[r.id] } : r)),
+  }));
+  return {
+    ...MOCK_LAB_SCOREBOARD,
+    generated_at: "2028-12-01T15:00:00+00:00",
+    sections,
+    summary: sbSummary(sections),
+    sources: { ...MOCK_LAB_SCOREBOARD.sources, paper_reads: { ok: true, reason: null } },
+  };
+})();
+
+/** Browser-check switch: `localStorage.setItem("stockpy.mock.lab_scoreboard", "degraded" | "empty" | "reads")`. */
 function labScoreboardMockVariant(): LabScoreboardSnapshot {
   try {
     const v = localStorage.getItem("stockpy.mock.lab_scoreboard");
     if (v === "degraded") return MOCK_LAB_SCOREBOARD_DEGRADED;
     if (v === "empty") return MOCK_LAB_SCOREBOARD_EMPTY;
+    if (v === "reads") return MOCK_LAB_SCOREBOARD_READS;
   } catch {
     /* storage blocked: the healthy fixture */
   }

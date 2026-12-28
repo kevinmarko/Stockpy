@@ -245,7 +245,7 @@
     {
       "expr": "getattr(_s, name, None)",
       "file": "pilots/lab_scoreboard.py",
-      "line": 1039,
+      "line": 1095,
       "resolved_by_factory": null,
       "rules": []
     },
@@ -292,7 +292,7 @@
       "rules": []
     }
   ],
-  "files_scanned": 566,
+  "files_scanned": 567,
   "generator": "scripts/settings_liveness.py",
   "live_safe": [
     "ADVISORY_LIVE_QUOTE_CANDIDATES_ONLY",
@@ -743,7 +743,7 @@
   ],
   "poisoned_dynamic_sites": [],
   "read_forms": {
-    "attr": 1106,
+    "attr": 1107,
     "factory_param": 4,
     "getattr_const": 535,
     "os_environ": 2
