@@ -82,7 +82,7 @@ if str(_REPO_ROOT) not in sys.path:
 
 from ml.meta_labeling import MetaLabeler, build_meta_label_target  # noqa: E402
 from ml.triple_barrier import apply_triple_barrier, cusum_filter, get_volatility  # noqa: E402
-from ml.meta_bootstrap import META_LABELED_SIGNAL_IDS  # noqa: E402
+from ml.meta_bootstrap import META_LABELED_SIGNAL_IDS, check_feature_compatibility  # noqa: E402
 from ml.registry_io import update_model_metrics  # noqa: E402
 from validation.metrics import horizon_annualization_freq, run_cpcv_evaluation  # noqa: E402
 
@@ -499,11 +499,35 @@ def _build_primary_signal_series(
     return scores
 
 
+#: Live-row columns the meta-labelers train on, beside ``primary_score``.
+_LIVE_ROW_FEATURES = ("ROC_20", "ROC_6M", "Vol_20", "Vol_50", "RSI_14")
+
+
+def _live_row_features(close: pd.Series) -> pd.DataFrame:
+    """The meta-labeler's market-context features on every bar, under the
+    live row's names and from the live row's own code.
+
+    Only columns that mean the same for every name: the model is fitted across
+    all of them, so the live row's price levels (Close, SMA_*, MACD) are left
+    out. Every one is measured by the time a primary score is (254+ bars).
+    """
+    from processing_engine import ProcessingEngine, close_only_indicators
+
+    technical = close_only_indicators(close)
+    momentum = ProcessingEngine().calculate_momentum_metrics(close.to_frame("Close"))
+    return pd.DataFrame({
+        "ROC_20": technical["ROC_20"],
+        "ROC_6M": momentum["ROC_6M"],
+        "Vol_20": technical["Vol_20"],
+        "Vol_50": technical["Vol_50"],
+        "RSI_14": technical["RSI"],
+    })[list(_LIVE_ROW_FEATURES)]
+
+
 def _events_features_labels_for_symbol(
     close: pd.Series,
     *,
     primary_signal: pd.Series,
-    momentum_lookback: int = 63,
 ) -> Tuple[pd.DataFrame, pd.Series, pd.Series, pd.Series]:
     """Build (X, y_primary, y_barrier, t1) for one name's price history.
 
@@ -518,12 +542,9 @@ def _events_features_labels_for_symbol(
     - y_primary: sign of ``primary_signal`` (the live module's score, built by
       ``_build_primary_signal_series``) at each event date — the "primary
       signal" whose correctness the meta-labeler learns to predict.
-    - X: a small PIT feature matrix (trailing return, realized vol, distance
-      from a moving average, and the primary signal's own strength) evaluated
-      at each event date only. The first three are generic market-context
-      inputs (not the primary signal's own definition, so momentum_lookback
-      intentionally stays short-horizon (63d) regardless of which signal_id
-      is being trained); ``primary_score`` is the caller-supplied
+    - X: a small PIT feature matrix (``_live_row_features`` and the primary
+      signal's own strength) evaluated at each event date only.
+      ``primary_score`` is the caller-supplied
       ``primary_signal`` value itself (not just its sign) -- mirroring
       ``signals/aggregator.py``'s live meta-label query, which feeds the
       registered MetaLabeler ``feat_row["primary_score"] = output.score`` so
@@ -581,22 +602,7 @@ def _events_features_labels_for_symbol(
     ev_index = y_barrier.index
 
     # PIT feature matrix at each event date (strictly trailing windows).
-    log_ret = np.log(close / close.shift(1))
-    mom = close.pct_change(momentum_lookback)
-    sma = close.rolling(50).mean()
-    realized_vol = log_ret.rolling(20).std()
-    dist_sma = (close - sma) / sma
-
-    feat = pd.DataFrame(
-        {
-            "momentum": mom,
-            "realized_vol_20d": realized_vol,
-            "dist_sma_50": dist_sma,
-            "vol_ewma": get_volatility(close, span=50),
-            "primary_score": primary_signal,
-        }
-    )
-    X = feat.reindex(ev_index)
+    X = _live_row_features(close).assign(primary_score=primary_signal).reindex(ev_index)
 
     # Primary signal direction = sign of the caller-supplied primary_signal
     # series at the event date (dropna: an event date the cross-sectional
@@ -1025,6 +1031,16 @@ def train_signal(
             "isolated models_dir=... and registry_path=... (or "
             "update_registry=False), or train on real data."
         )
+    # bootstrap_meta_registry would refuse such a model, so don't download
+    # prices, fit or save anything for it.
+    is_compat, missing = check_feature_compatibility([*_LIVE_ROW_FEATURES, "primary_score"])
+    if not is_compat:
+        logger.warning(
+            "Meta-labeler %r: features %s are not in the live row and would be "
+            "filled with 0.0 live -- not trained; the previous model and "
+            "registry row are left unchanged.", signal_id, missing,
+        )
+        return None
     logger.info("Training meta-labeler for %r ...", signal_id)
     # Vary the seed per signal so the two labelers see different (still
     # deterministic) synthetic-panel fallbacks when force_synthetic=True or

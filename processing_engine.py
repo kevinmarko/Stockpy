@@ -35,6 +35,29 @@ from numeric_utils import mean_of_available
 from numeric_utils import finite_or_nan as _finite_or_nan  # shared finite-number helper (one implementation; 2026-11-19)
 
 
+def close_only_indicators(close: pd.Series) -> pd.DataFrame:
+    """The live indicators that need only closes: RSI (14), Vol_20, Vol_50,
+    ROC_5 and ROC_20, on every bar. NaN until each has its own history.
+
+    One implementation for the live row (``calculate_technical_metrics``) and
+    for meta-labeler training (``scripts/train_meta_labelers.py``), so the two
+    cannot drift apart. Causal: row t reads only closes up to t.
+    """
+    returns = close.pct_change(fill_method=None)
+    return pd.DataFrame({
+        'RSI': ta.rsi(close, length=14),
+        # Rolling realized vol of daily returns, annualized. UNSHIFTED, like
+        # RSI/MACD/ATR/SMA: "current state" indicators read today's bar.
+        # Matches ml/forecast_backfill.py's Vol_20/Vol_50; do not add a shift.
+        'Vol_20': returns.rolling(window=20).std() * np.sqrt(252),
+        'Vol_50': returns.rolling(window=50).std() * np.sqrt(252),
+        # Shifted one bar, like ROC_12M/ROC_6M (calculate_momentum_metrics):
+        # these feed signals/options_flow_sentiment.py's primary score too.
+        'ROC_5': close.shift(1) / close.shift(6) - 1.0,
+        'ROC_20': close.shift(1) / close.shift(21) - 1.0,
+    }, index=close.index)
+
+
 def _naive_datetime_index(index) -> Optional[pd.DatetimeIndex]:
     """``index`` as tz-naive calendar DATES (wall-clock date kept, time of
     day dropped), or None when it is not a DatetimeIndex. These are daily
@@ -308,7 +331,9 @@ class ProcessingEngine:
                 df = df.sort_index()
                 
                 # --- A. STANDARD INDICATORS ---
-                df['RSI'] = ta.rsi(df['Close'], length=14)
+                # RSI, Vol_20, Vol_50, ROC_5, ROC_20 (shared with meta-labeler training).
+                shared = close_only_indicators(df['Close'])
+                df[shared.columns] = shared
                 # Connors RSI(2): short-lookback RSI used for mean-reversion entries
                 # (signals/rsi2_mean_reversion.py). Causal — ta.rsi(length=2) at row t
                 # only consumes Close[<=t].
@@ -327,28 +352,9 @@ class ProcessingEngine:
                 # Calculate Returns
                 df['Pct_Change'] = df['Close'].pct_change(fill_method=None)
 
-                # Vol_20 / Vol_50: rolling realized vol of daily returns, annualized.
-                # UNSHIFTED (uses df['Pct_Change'] which already includes today's return) --
-                # this matches the existing unshifted convention for "current state"
-                # indicators in this same function (RSI/MACD/ATR/SMA all read df.iloc[-1]
-                # with no shift), and matches ml/forecast_backfill.py's own Vol_20/Vol_50
-                # training-time formula exactly (Return.rolling(window).std()*sqrt(252)) --
-                # do not add a shift here, it would create a live/training feature mismatch.
-                df['Vol_20'] = df['Pct_Change'].rolling(window=20).std() * np.sqrt(252)
-                df['Vol_50'] = df['Pct_Change'].rolling(window=50).std() * np.sqrt(252)
-
                 # Vol_Ratio: current volume vs its own 20-day moving average. Matches
                 # ml/forecast_backfill.py's vol_ratio_window default (20) exactly.
                 df['Vol_Ratio'] = df['Volume'] / df['Volume'].rolling(window=20).mean().replace(0.0, np.nan)
-
-                # ROC_5 / ROC_20: shorter-window siblings of the existing ROC_12M/ROC_6M
-                # momentum features (computed elsewhere in calculate_momentum_metrics) --
-                # deliberately shift(1)'d to match that established no-lookahead convention
-                # exactly (these feed signals/options_flow_sentiment.py's own PRIMARY score
-                # as a momentum-proxy fallback, not just a meta-label diagnostic input, so
-                # they must meet the same lookahead-perturbation-test bar as ROC_12M/ROC_6M).
-                df['ROC_5'] = df['Close'].shift(1) / df['Close'].shift(6) - 1.0
-                df['ROC_20'] = df['Close'].shift(1) / df['Close'].shift(21) - 1.0
 
                 # 1. VaR 95 (Historical Method, 5th percentile of daily returns)
                 # We assume 1-day VaR. For annual, multiply by sqrt(252)

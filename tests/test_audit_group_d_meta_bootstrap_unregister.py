@@ -17,6 +17,7 @@ class _FakeLabeler:
     def __init__(self, signal_id):
         self.signal_id = signal_id
         self._n_train_samples = 1
+        self._feature_names = ["primary_score"]
 
 
 @pytest.fixture(autouse=True)
