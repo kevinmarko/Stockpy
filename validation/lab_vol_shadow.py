@@ -105,7 +105,7 @@ def forecasts_at(bars: Any, calendar: pd.DatetimeIndex, origin: pd.Timestamp,
                if i >= max(lf.MIN_HISTORY, t - lf.BLEND_LOOKBACK)]
     pos = np.array([*earlier, t], dtype=int)
     r = lf.log_returns(cut.closes)
-    path = lf.gjr_origin_path(cut.closes, pos, fit=fit)
+    path = lf.gjr_origin_path(cut.closes, cut.dates, pos, fit=fit)
     har = lf.har_forecast(r, cut.dates, HORIZON, int(pos[0]))[pos]
     gjr = path.horizon_variance(HORIZON)[pos]
     blend = lf.blend_forecast(pos, har, gjr, lf.forward_rv(r, HORIZON)[pos], HORIZON)

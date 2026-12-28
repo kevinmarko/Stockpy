@@ -235,7 +235,8 @@ def replay(data: Dict[str, Any], calendar: pd.DatetimeIndex, years_by_symbol: Di
                 scored = 0
                 at_h = {h: needed_origins([i for i in positions(bars, f1_grids[h], calendar, h, start)
                                            if i >= lf.MIN_HISTORY], bars.dates, years) for h in f1_h}
-                fresh = lf.gjr_origin_path(bars.closes, sorted(set().union(*at_h.values())), stats["f1"])
+                fresh = lf.gjr_origin_path(bars.closes, bars.dates, sorted(set().union(*at_h.values())),
+                                           stats["f1"])
                 for h in f1_h:
                     table = lf.f1_symbol(bars.closes, bars.dates, at_h[h], h, fresh)
                     if table.empty:  # its columns have no dtype to compare dates with
@@ -251,7 +252,8 @@ def replay(data: Dict[str, Any], calendar: pd.DatetimeIndex, years_by_symbol: Di
                 keys = [json.dumps(row, sort_keys=True, default=str) for row in dividends[symbol]]
                 duplicate_dividends += len(keys) - len(set(keys))
                 path = lf.gjr_path(bars.closes, bars.dates, start, stats["f2"])
-                drift = lf.monte_carlo_drift(bars.closes, lf.trailing_yield(ratios, bars.dates), start)
+                drift = lf.monte_carlo_drift(bars.closes, bars.dates, lf.trailing_yield(ratios, bars.dates),
+                                             start)
                 for h in f2_h:
                     grid = f2_grids[h]
                     at = [i for i in positions(bars, grid, calendar, h, start) if bars.dates[i].year in years]
