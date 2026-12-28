@@ -113,6 +113,7 @@ import pandas as pd
 # bare HistoricalStore() constructions away from the operator's live DB by
 # patching ``data.historical_store.resolve_database_url`` -- the same
 # _isolate_*_db_in_tests pattern every sibling store uses.
+from data.bar_cleaning import drop_interior_gaps, join_bars, last_close_day, usable_rows
 from db_config import resolve_database_url
 from numeric_utils import mean_of_available
 
@@ -1523,13 +1524,20 @@ class HistoricalStore:
     def _latest_bar_date_strict(self, symbol: str) -> Optional[pd.Timestamp]:
         """Like ``latest_bar_date`` but a DB error (or an unparseable stored
         date) RAISES instead of returning ``None``: ``None`` means only "no
-        stored rows for *symbol*"."""
+        stored rows for *symbol*". A row with no close does not count (its
+        session is still missing), unless the symbol has no other rows: then
+        its date is returned, so history is not re-requested on every call."""
         with self._lock:
             conn = self._get_conn()
             row = conn.execute(
-                "SELECT MAX(date) FROM price_bars WHERE symbol = ?",
+                "SELECT MAX(date) FROM price_bars WHERE symbol = ? AND close IS NOT NULL",
                 (symbol.upper(),),
             ).fetchone()
+            if not (row and row[0]):
+                row = conn.execute(
+                    "SELECT MAX(date) FROM price_bars WHERE symbol = ?",
+                    (symbol.upper(),),
+                ).fetchone()
         raw = row[0] if row else None
         return pd.Timestamp(raw) if raw else None
 
@@ -5896,8 +5904,9 @@ class HistoricalStore:
 
     def _merge_tail(self, symbol: str, lookback_days: int, tail: pd.DataFrame) -> pd.DataFrame:
         """The stored window plus *tail* (rows a readonly store fetched but
-        cannot persist): the tail's rows win on any date both hold, exactly
-        as a write-mode upsert would leave the table. Trimmed to the window."""
+        cannot persist): the tail's rows win on any date both hold, except a
+        row with a missing price over a final stored one, exactly as a
+        write-mode upsert would leave the table. Trimmed to the window."""
         db = self._read_from_db(symbol, lookback_days)
         if tail is None or tail.empty:
             return db
@@ -5907,8 +5916,12 @@ class HistoricalStore:
         if db.empty:
             out = t
         else:
-            keep = db[~db.index.normalize().isin(t.index.normalize())]
-            out = pd.concat([keep, t]).sort_index()
+            gone = self._unconfirmed_dates(symbol, t)
+            if gone:
+                db = db[~db.index.strftime("%Y-%m-%d").isin(gone)]
+            out = join_bars(
+                db, t, settled=self._final_stored_dates(symbol, t), label=symbol
+            )
         out.attrs = {}
         return _trim_to_lookback(out, lookback_days)
 
@@ -6009,7 +6022,7 @@ class HistoricalStore:
         try:
             if df is None or df.empty:
                 return df
-            last_bar = pd.Timestamp(df.index[-1]).normalize()
+            last_bar = _last_served_day(df)
             bar_day = last_bar.date()
             now_day = now_et.date()
             if now_day < bar_day or (
@@ -6221,12 +6234,15 @@ class HistoricalStore:
         behind: bool,
         reason: str,
     ) -> pd.DataFrame:
-        """Mark *df* stale when a top-up was due (``behind``) and its last bar
-        still leaves a COMPLETED NYSE session missing. Silent (no log) when
+        """Mark *df* stale when a top-up was due (``behind``), or its latest
+        row has no close, and its last close still leaves a COMPLETED NYSE
+        session missing. Silent (no log) when
         nothing is missing, so a successful top-up logs nothing extra."""
-        if df.empty or not behind:
+        if df.empty:
             return df
-        last_bar = pd.Timestamp(df.index[-1]).normalize()
+        last_bar = _last_served_day(df)
+        if not behind and last_bar == pd.Timestamp(df.index[-1]).normalize():
+            return df
         if _completed_sessions_after(last_bar, now_et) <= 0:
             return df
         last_iso = last_bar.strftime("%Y-%m-%d")
@@ -6264,7 +6280,7 @@ class HistoricalStore:
         )
         if df.empty or not (behind or always_stale):
             return df
-        last_bar = pd.Timestamp(df.index[-1]).normalize()
+        last_bar = _last_served_day(df)
         if always_stale:
             last_iso = last_bar.strftime("%Y-%m-%d")
             df.attrs[STALE_BARS_ATTR] = last_iso
@@ -6574,6 +6590,35 @@ class HistoricalStore:
         transaction (a failure part-way rolls the delete back)."""
         self._write_bars(symbol, df, source, replace_all=True)
 
+    def _final_stored_dates(self, symbol: str, df: pd.DataFrame) -> set:
+        """ISO dates of *df*'s unusable rows whose stored row has prices that
+        were final when stored: the rows *df* must not overwrite. Empty
+        (no query) for a frame with no gap."""
+        bad = pd.to_datetime(df.index[~usable_rows(df, strict=True)]).strftime("%Y-%m-%d")
+        if not len(bad):
+            return set()
+        with self._lock:
+            rows = self._get_conn().execute(
+                "SELECT date, fetched_at FROM price_bars WHERE symbol = ? "
+                "AND date >= ? AND date <= ? AND close IS NOT NULL",
+                (symbol, bad.min(), bad.max()),
+            ).fetchall()
+        return {d for d, fetched_at in rows if _bar_was_final(d, fetched_at)} & set(bad)
+
+    def _unconfirmed_dates(self, symbol: str, df: pd.DataFrame) -> set:
+        """ISO dates stored mid-session that *df* covers on both sides but
+        leaves out: the vendor has no bar for them (or had one with a missing
+        price, dropped by its parser), so the mid-session price must not stand
+        as that day's close."""
+        days = pd.to_datetime(df.index).strftime("%Y-%m-%d")
+        with self._lock:
+            rows = self._get_conn().execute(
+                "SELECT date, fetched_at FROM price_bars WHERE symbol = ? "
+                "AND date > ? AND date < ?",
+                (symbol, days.min(), days.max()),
+            ).fetchall()
+        return {d for d, fetched_at in rows if not _bar_was_final(d, fetched_at)} - set(days)
+
     def _write_bars(
         self, symbol: str, df: pd.DataFrame, source: str, *, replace_all: bool
     ) -> None:
@@ -6596,6 +6641,15 @@ class HistoricalStore:
                 f"{df.attrs.get(BARS_PRIMARY_ATTR)!r}, primary_skip="
                 f"{df.attrs.get(PRIMARY_SKIP_ATTR)!r}) in price_bars"
             )
+        # A bar with a missing price never replaces a final stored one. It does
+        # replace a mid-session one, so an 11:00 price cannot become that day's
+        # permanent close; one the frame leaves out is deleted for that reason.
+        gone: set = set()
+        if not replace_all and len(df):
+            gone = self._unconfirmed_dates(symbol, df)
+            settled = self._final_stored_dates(symbol, df)
+            if settled:
+                df = df[~pd.to_datetime(df.index).strftime("%Y-%m-%d").isin(settled)]
         # fetched_at comes from the module clock seam (same instant as
         # datetime.now(timezone.utc) in production) so a test pinning
         # _now_et() also pins the stored fetch time the finality check reads.
@@ -6637,6 +6691,10 @@ class HistoricalStore:
                 conn = get_dbapi_connection(raw_conn)
                 if replace_all:
                     conn.execute("DELETE FROM price_bars WHERE symbol = ?", (symbol,))
+                conn.executemany(
+                    "DELETE FROM price_bars WHERE symbol = ? AND date = ?",
+                    [(symbol, d) for d in sorted(gone)],
+                )
                 conn.executemany(
                     """
                     INSERT OR REPLACE INTO price_bars
@@ -6682,7 +6740,7 @@ class HistoricalStore:
         df = pd.DataFrame(data, index=idx)
         df.index = df.index.tz_localize(None)
         df.index.name = None
-        return df
+        return drop_interior_gaps(df, symbol)
 
     @staticmethod
     def _normalize_shape(df: pd.DataFrame) -> pd.DataFrame:
@@ -6843,6 +6901,13 @@ def _trim_to_lookback(df: pd.DataFrame, lookback_days: int) -> pd.DataFrame:
     except (TypeError, ValueError) as exc:
         logger.debug("_trim_to_lookback: index not date-like (%s); returning untrimmed.", exc)
         return df
+
+
+def _last_served_day(df: pd.DataFrame) -> pd.Timestamp:
+    """The day a non-empty served frame is current through: its last row with a
+    close (its last row when none has one)."""
+    day = last_close_day(df)
+    return day if day is not None else pd.Timestamp(df.index[-1]).normalize()
 
 
 def _is_substituted(df) -> bool:
@@ -7046,7 +7111,7 @@ def _splice_same_vendor_tail(
     """*kept* (an earlier fallback frame) with *tail* (a fresh small top-up)
     spliced on, when both come from the SAME vendor and agree on every common
     date within the drift tolerance; the tail's rows win on the common dates
-    and the result carries the tail's ``attrs``. None otherwise (no overlap, a
+    (``join_bars``: one with a missing price does not hide a kept one) and the result carries the tail's ``attrs``. None otherwise (no overlap, a
     mismatch such as a dividend re-adjustment, another vendor): the caller then
     re-requests the whole window. Never raises.
 
@@ -7071,7 +7136,7 @@ def _splice_same_vendor_tail(
         k.index = pd.DatetimeIndex(k.index)
         t = tail.copy()
         t.index = pd.DatetimeIndex(t.index)
-        out = pd.concat([k[~k.index.normalize().isin(t.index.normalize())], t]).sort_index()
+        out = join_bars(k, t)
         out.attrs = copy.deepcopy(dict(tail.attrs))
         return out
     except Exception as exc:  # noqa: BLE001 - re-request instead

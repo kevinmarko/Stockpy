@@ -940,7 +940,7 @@ class ProcessingEngine:
 
         # 2. Volatility scaling: 60-day realized vol of daily returns (annualized)
         # Use daily returns shifted by 1 to prevent lookahead
-        daily_returns = df['Close'].pct_change().shift(1)
+        daily_returns = df['Close'].pct_change(fill_method=None).shift(1)
         realized_vol_60d = daily_returns.rolling(window=60).std() * np.sqrt(252)
         # Exposed as a standalone column (in addition to feeding Momentum_Vol_Scaled
         # below) so calculate_technical_metrics can surface it for the low-volatility
@@ -1006,8 +1006,8 @@ def calculate_rolling_beta(
         if len(aligned) < window:
             return pd.Series(dtype=float, index=aligned.index)
 
-        returns = aligned["ticker"].pct_change()
-        spy_returns = aligned["spy"].pct_change()
+        returns = aligned["ticker"].pct_change(fill_method=None)
+        spy_returns = aligned["spy"].pct_change(fill_method=None)
 
         rolling_cov = returns.rolling(window).cov(spy_returns)
         rolling_var = spy_returns.rolling(window).var()

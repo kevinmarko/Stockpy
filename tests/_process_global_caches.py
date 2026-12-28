@@ -59,6 +59,8 @@ RESETTABLE: Tuple[ProcessCache, ...] = (
     # Provider / source singletons are built from the settings and patches live
     # at first call.
     ProcessCache("data.market_data", "_default_provider", "attr", None),
+    # A gap one test warned about would be silent in a later caplog test.
+    ProcessCache("data.bar_cleaning", "_WARNED_GAPS", "container", None),
     ProcessCache("data.market_data", "_default_options_provider", "attr", None),
     ProcessCache("data.market_data", "_PROVIDER_SERVE_COUNTS", "container", None),
     ProcessCache("data.attention_sources", "_default_source", "attr", None),

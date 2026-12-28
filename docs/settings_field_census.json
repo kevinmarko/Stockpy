@@ -1,6 +1,6 @@
 {
   "meta": {
-    "git_commit": "d69d4dd991d4a721a8a9aa408a66f455a90625b0",
+    "git_commit": "785622cd06be913c83e897314529f114c2e1269d",
     "generator": "scripts/measure_settings_census.py"
   },
   "field_types": {
@@ -3446,7 +3446,7 @@
     }
   ],
   "read_forms": {
-    "files_scanned": 570,
+    "files_scanned": 571,
     "files_unparseable_count": 0,
     "files_unparseable": [],
     "distinct_settings_aliases_found": [
@@ -4247,7 +4247,7 @@
         },
         {
           "file": "pipeline/production_steps.py",
-          "line": 3458,
+          "line": 3459,
           "expr": "getattr(settings, name, None)"
         },
         {
@@ -4816,7 +4816,7 @@
         "field": "FMP_INSIDER_MIN_LAG_DAYS",
         "name_literal_sites": [
           "api/pilots_api.py:5947",
-          "pipeline/production_steps.py:3527"
+          "pipeline/production_steps.py:3528"
         ],
         "name_literal_site_count": 2,
         "likely_dynamic_read": true
@@ -4825,7 +4825,7 @@
         "field": "FMP_INSIDER_REFRESH_DAYS",
         "name_literal_sites": [
           "api/pilots_api.py:5946",
-          "pipeline/production_steps.py:3526"
+          "pipeline/production_steps.py:3527"
         ],
         "name_literal_site_count": 2,
         "likely_dynamic_read": true
