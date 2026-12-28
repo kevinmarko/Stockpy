@@ -253,12 +253,14 @@ A `NetworkFirst` runtime caching rule is configured for API `GET` requests (excl
   and module-sleeve P&L stays withheld until M1's read is frozen; the component never derives an outcome. A section whose source is down
   shows its reason and no rows. **Backtest result (2026-12-23):** a lab row's `backtest` block (`pilots/lab_backtest_results.py`) is
   its finished, write-once read: an outcome badge, the yearly gap in words, and the checks under `<details>`; a check that is not
-  measured or not final reads "Not known yet". The lab section also has a **Price checks** line (2026-12-26): how many days a stock's
-  adjusted and real prices disagree, how many stocks were checked, and the days under `<details>`. Help: `TAB_HELP.experiments` plus the glossary terms "readable on" and "no peeking". Mock fixtures:
+  measured or not final reads "Not known yet". **Saved paper reads (2026-12-28):** a lab, A1 or O1 row's `paper_reads[]`
+  (`pilots/lab_paper_read_results.py`) is each write-once read, worded by the backend as title, label, tone, one headline and
+  details; the component derives nothing. `readable_on` / `reads` then list only the reads still to come. The lab section also has a **Price checks** line (2026-12-26): how many days a stock's
+  adjusted and real prices disagree, how many stocks were checked, and the days under `<details>`. Help: `TAB_HELP.experiments` plus the glossary terms "readable on", "no peeking" and "saved read". Mock fixtures:
   `MOCK_LAB_SCOREBOARD` (healthy, every status and no-peek branch), `MOCK_LAB_SCOREBOARD_DEGRADED` (Experiments sources down) and
   `MOCK_LAB_SCOREBOARD_EMPTY` (the route's fallback); in mock mode `localStorage["stockpy.mock.lab_scoreboard"]` = `"degraded"` or
-  `"empty"` serves the others. Tests: `components/LabScoreboard.test.tsx`, `tests/test_pilots_lab_scoreboard.py`,
-  `tests/test_pilots_api_lab_scoreboard.py`.
+  `"empty"` serves the others, and `"reads"` (`MOCK_LAB_SCOREBOARD_READS`) the state after some reads are saved. Tests: `components/LabScoreboard.test.tsx`, `tests/test_pilots_lab_scoreboard.py`,
+  `tests/test_pilots_api_lab_scoreboard.py`, `tests/test_pilots_lab_paper_reads.py`.
 - **Testing health strip (2026-11-30)**. `components/TestingHealthStrip.tsx` (`GET /system/testing-health`,
   `pilots/testing_health.py`) shows whether the testing machinery runs: Nightly CI, Track record, Lab scheduler and Batch review
   tiles, each with a dot (the cockpit `StateDot`: green ok, red bad, grey "?" unknown; an amber "!" for warn, e.g. a deferred
