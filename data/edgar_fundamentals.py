@@ -460,7 +460,9 @@ def compute_pit_ratios(facts: Dict[str, Any], report_date: str, price: float, sh
     * INSTANT facts -- StockholdersEquity, LongTermDebt, AssetsCurrent,
       LiabilitiesCurrent -- are the latest balance-sheet value.
     * ``operating_margin`` needs OperatingIncomeLoss and revenue TTMs ending on
-      the SAME date; otherwise NaN.
+      the SAME date; otherwise NaN. ``grossMargins`` (the vendors' key, read from
+      raw_json by the point-in-time quality score) likewise needs GrossProfit, or
+      revenue less CostOfRevenue, ending on that date.
     * ``debt_to_equity`` is a plain ratio (1.5, not 150), matching the live
       ``fundamentals_history`` writer (``historical_store._raw_to_typed_fundamentals``).
 
@@ -479,6 +481,7 @@ def compute_pit_ratios(facts: Dict[str, Any], report_date: str, price: float, sh
         "market_cap": _NAN,
         "eps": _NAN,
         "operating_margin": _NAN,
+        "grossMargins": _NAN,
         "debt_to_equity": _NAN,
         "current_ratio": _NAN,
     }
@@ -500,6 +503,13 @@ def compute_pit_ratios(facts: Dict[str, Any], report_date: str, price: float, sh
         if sv is not None and sv.period_end == op_sv.period_end:
             revenue = value
             break
+    gross = None
+    if revenue is not None:
+        for concept in ("GrossProfit", "CostOfRevenue"):
+            value, sv = _first_ttm(facts, (concept,), report_date)
+            if sv is not None and sv.period_end == op_sv.period_end:
+                gross = value if concept == "GrossProfit" else revenue - value
+                break
     dividends, _ = _first_ttm(facts, ("PaymentsOfDividends", "PaymentsOfDividendsCommonStock"),
                               report_date)
 
@@ -536,6 +546,8 @@ def compute_pit_ratios(facts: Dict[str, Any], report_date: str, price: float, sh
 
     if op_income is not None and revenue is not None and float(revenue) >= 1e-12:
         out["operating_margin"] = float(op_income) / float(revenue)
+        if gross is not None:
+            out["grossMargins"] = float(gross) / float(revenue)
 
     if debt is not None and equity is not None and float(equity) > 0:
         out["debt_to_equity"] = float(debt) / float(equity)

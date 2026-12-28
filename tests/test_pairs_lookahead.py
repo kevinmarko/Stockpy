@@ -3,10 +3,10 @@
 The pairs signal was previously subtly non-causal: `compute_half_life` ran over
 the ENTIRE spread series and the resulting half-life set the rolling z-score
 window length applied across all of history, so the window at an early bar `t`
-depended on data dated after `t`. The fix estimates the half-life from a causal
-in-sample warmup prefix (`half_life_lookback` bars) instead.
+depended on data dated after `t`. The half-life is now refitted at every bar on
+the spread up to that bar, and there is no z-score before bar 500.
 
-These tests prove the whole pipeline (Kalman forward-filter hedge → spread →
+These tests prove the whole pipeline (forward-filter hedge → spread →
 half-life-derived window → rolling z-score → position state machine) is causal:
 perturbing prices strictly AFTER a cutoff must not change any z-score or position
 at or before that cutoff.
@@ -21,7 +21,6 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from signals import pairs_trading
 from signals.pairs_trading import generate_pairs_signals
 
 
@@ -34,7 +33,7 @@ def _two_futures(y: pd.Series, x: pd.Series, cutoff: int) -> dict:
     """
     extreme_y, extreme_x = y.copy(), x.copy()
     extreme_y.iloc[cutoff + 1:] = extreme_y.iloc[cutoff + 1:] * 5.0 + 1000.0
-    extreme_x.iloc[cutoff + 1:] = extreme_x.iloc[cutoff + 1:] * 0.2 - 500.0
+    extreme_x.iloc[cutoff + 1:] = extreme_x.iloc[cutoff + 1:] * 0.2 + 500.0
     step = 3.0 * float(y.iloc[: cutoff + 1].diff().std())
     drifting_y = y.copy()
     drifting_y.iloc[cutoff + 1:] += np.cumsum(
@@ -96,82 +95,55 @@ def test_pairs_no_lookahead_yahoo_data():
     _assert_causal_up_to_cutoff(y, x, cutoff)
 
 
+def _synthetic_pair(seed: int, n: int, rho: float, beta: float) -> tuple[pd.Series, pd.Series]:
+    """Prices whose logs are cointegrated, with an AR(1) spread."""
+    rng = np.random.default_rng(seed)
+    dates = pd.date_range("2019-01-01", periods=n, freq="B")
+    log_x = np.log(100.0) + np.cumsum(rng.normal(0, 0.012, n))
+    spread = np.zeros(n)
+    for i in range(1, n):
+        spread[i] = rho * spread[i - 1] + rng.normal(0, 0.008)
+    return (
+        pd.Series(np.exp(0.5 + beta * log_x + spread), index=dates),
+        pd.Series(np.exp(log_x), index=dates),
+    )
+
+
 def test_pairs_no_lookahead_synthetic_offline():
     """Always-on offline guarantee on a synthetic cointegrated pair."""
-    rng = np.random.default_rng(7)
-    n = 400
-    dates = pd.date_range("2019-01-01", periods=n, freq="B")
-    x = np.cumsum(rng.normal(0, 0.5, n)) + 100.0
-    spread = np.zeros(n)
-    for i in range(1, n):
-        spread[i] = 0.9 * spread[i - 1] + rng.normal(0, 0.1)
-    y = 0.8 * x + 5.0 + spread
-    y_s = pd.Series(y, index=dates)
-    x_s = pd.Series(x, index=dates)
-
-    # Cutoff comfortably past the default half_life_lookback (63) warmup prefix.
-    _assert_causal_up_to_cutoff(y_s, x_s, cutoff=250)
+    y, x = _synthetic_pair(seed=7, n=1000, rho=0.9, beta=0.8)
+    cutoff = 750
+    # Comfortably past the first signal, and with positions to compare.
+    assert (generate_pairs_signals(y, x)["position"].iloc[: cutoff + 1] != 0).any()
+    _assert_causal_up_to_cutoff(y, x, cutoff=cutoff)
 
 
-def test_half_life_lookback_prefix_only_uses_warmup(monkeypatch):
-    """The half-life window is derived from the first `half_life_lookback` bars,
-    so changing data only AFTER that prefix leaves zscore_window (hence the whole
-    pre-cutoff signal) unchanged — a direct check of the fix's mechanism."""
-    rng = np.random.default_rng(11)
-    n = 300
-    dates = pd.date_range("2019-01-01", periods=n, freq="B")
-    x = np.cumsum(rng.normal(0, 0.5, n)) + 100.0
-    spread = np.zeros(n)
-    for i in range(1, n):
-        spread[i] = 0.85 * spread[i - 1] + rng.normal(0, 0.1)
-    y = 0.7 * x + 3.0 + spread
-    y_s = pd.Series(y, index=dates)
-    x_s = pd.Series(x, index=dates)
+def test_half_life_at_a_bar_uses_only_the_spread_so_far():
+    """The z-score window comes from the half-life column, so look at that column.
 
-    # Look at what the half-life is fitted on. Changing the future is not enough here:
-    # the Kalman filter absorbs a change that starts this early, so a full-history
-    # fit can return the same number.
-    fitted_on = []
-    real = pairs_trading.compute_half_life
-
-    def keep_length(series):
-        fitted_on.append(len(series))
-        return real(series)
-
-    monkeypatch.setattr(pairs_trading, "compute_half_life", keep_length)
-    # Perturb everything after the warmup prefix; the pre-cutoff signal is causal.
-    _assert_causal_up_to_cutoff(y_s, x_s, cutoff=63)
-    assert fitted_on and set(fitted_on) == {63}
+    A full-history fit could return the same number for two different futures;
+    a fit on a longer history at the last bar must differ from an earlier one.
+    """
+    y, x = _synthetic_pair(seed=11, n=900, rho=0.85, beta=0.7)
+    full = generate_pairs_signals(y, x)["half_life"]
+    for end in (500, 640, 899):
+        prefix = generate_pairs_signals(y.iloc[: end], x.iloc[: end])["half_life"]
+        assert np.isfinite(prefix.iloc[-1])
+        pd.testing.assert_series_equal(prefix, full.iloc[: end], check_exact=True)
+    assert full.iloc[499] != full.iloc[899]
 
 
 def test_pairs_no_lookahead_inside_the_warmup_prefix():
-    """Bars BEFORE the end of the half-life warmup prefix must not see it either.
+    """Bars BEFORE the first half-life is fitted must not see it either.
 
-    The z-score window length is fitted on the first ``half_life_lookback``
-    (63) bars, so a z-score at bar 40 computed with that window used bars
-    41..62. Perturbing only bars after 40 used to change 36 of the 40 earlier
-    z-scores (docs/known_issues/pairs_warmup_prefix_lookahead_2026_11.md).
+    The z-score window length used to be fitted on the first 63 bars and
+    applied inside them, so a z-score at bar 40 used bars 41..62
+    (docs/known_issues/pairs_warmup_prefix_lookahead_2026_11.md). Now nothing
+    is reported there at all.
     """
-    rng = np.random.default_rng(1)
-    n = 300
-    dates = pd.date_range("2020-01-01", periods=n, freq="B")
-    x = 100.0 + np.cumsum(rng.normal(0, 1, n))
-    spread = np.zeros(n)
-    for i in range(1, n):
-        spread[i] = 0.8 * spread[i - 1] + rng.normal(0, 1)
-    y = 1.5 * x + 5.0 + spread
-    y_s = pd.Series(y, index=dates)
-    x_s = pd.Series(x, index=dates)
-    cutoff = 40
-    base = generate_pairs_signals(y_s, x_s)
-    # A realistic future (a drifting spread), not an extreme one: the extreme
-    # rescale in _assert_causal_up_to_cutoff clamps to the same half-life.
-    y_pert = y_s.copy()
-    y_pert.iloc[cutoff + 1:] += np.cumsum(rng.normal(0, 3, n - cutoff - 1))
-    pert = generate_pairs_signals(y_pert, x_s)
-    for col in ("z_score", "position"):
-        a = base[col].iloc[: cutoff + 1].to_numpy()
-        b = pert[col].iloc[: cutoff + 1].to_numpy()
-        assert np.array_equal(np.isnan(a), np.isnan(b)), f"{col}: NaN mask diverged before cutoff"
-        mask = ~np.isnan(a)
-        np.testing.assert_allclose(a[mask], b[mask], rtol=0, atol=0, err_msg=f"{col} lookahead")
+    y, x = _synthetic_pair(seed=1, n=800, rho=0.8, beta=1.5)
+    for cutoff in (40, 300, 498):
+        early = generate_pairs_signals(y, x).iloc[: cutoff + 1]
+        assert early[["half_life", "z_score", "rolling_p"]].isna().all().all()
+        assert (early["position"] == 0.0).all()
+        _assert_causal_up_to_cutoff(y, x, cutoff=cutoff)

@@ -35,3 +35,9 @@ old code opened a position inside the first 62 bars loses that trade.
 
 `tests/test_pairs_lookahead.py::test_pairs_no_lookahead_inside_the_warmup_prefix` fails before the fix and
 passes after.
+
+## Later change (2026-12-28)
+
+The pairs rebuild (`docs/VALIDATION_STRATEGY_FIX_LOG.md`, same date) replaced the fixed 63-bar prefix. The half-life is
+now refitted at every bar on the spread up to that bar, and nothing is reported before bar 500, so `half_life_lookback` is
+gone. The rule stands: no bar uses a window length estimated from later bars.

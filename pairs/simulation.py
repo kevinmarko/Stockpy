@@ -14,6 +14,8 @@ class PairsTradingBTStrategy(bt.Strategy):
     """
     Event-driven Backtrader strategy for pairs trading.
     Takes a pre-computed signals DataFrame and executes trades accordingly.
+    `beta` is the log-log hedge ratio of generate_pairs_signals: dollars of X per dollar
+    of Y, so it is used directly as a weight ratio. Prices in the data feeds stay in dollars.
     """
     params = (
         ('signals_df', None),  # DataFrame containing 'position' and 'beta' indexed by date

@@ -447,40 +447,52 @@ class TestGeneratePairsSignalsWarmup:
     def _cointegrated_pair(self, n: int, seed: int = 0):
         rng = np.random.RandomState(seed)
         dates = pd.date_range("2023-01-01", periods=n, freq="B")
-        x = 100.0 + np.cumsum(rng.normal(0, 1.0, n))
-        y = 2.0 * x + 5.0 + rng.normal(0, 0.5, n)  # cointegrated with x
-        return pd.Series(y, index=dates), pd.Series(x, index=dates)
+        log_x = np.log(100.0) + np.cumsum(rng.normal(0, 0.01, n))
+        log_y = 0.7 + 1.0 * log_x + rng.normal(0, 0.005, n)  # cointegrated with x
+        return pd.Series(np.exp(log_y), index=dates), pd.Series(np.exp(log_x), index=dates)
 
-    def test_short_series_entire_warmup_period_stays_flat(self):
-        """10 days is far below the rolling-window requirements -- every
-        position in the warm-up period must be exactly 0.0, never a
-        spurious entry from undefined statistics."""
-        y, x = self._cointegrated_pair(10, seed=1)
+    @pytest.mark.parametrize("n", [10, 499])
+    def test_short_series_entire_warmup_period_stays_flat(self, n):
+        """Below the 500-bar minimum every statistic is NaN and every position
+        is exactly 0.0, never a spurious entry from undefined statistics."""
+        y, x = self._cointegrated_pair(n, seed=1)
         signals_df = generate_pairs_signals(y, x)
+        assert signals_df[["half_life", "z_score", "rolling_p"]].isna().all().all()
         assert (signals_df["position"] == 0.0).all()
 
-    def test_flat_degenerate_price_series_uses_half_life_fallback_and_does_not_crash(self):
-        """A perfectly flat (zero-variance) spread makes compute_half_life
-        numerically degenerate (inf/nan/<=0); the function must engage its
-        documented hl=20.0 fallback and still return a well-formed,
-        non-crashing DataFrame rather than propagating a NaN/inf window size."""
-        dates = pd.date_range("2023-01-01", periods=150, freq="B")
-        y = pd.Series(np.full(150, 100.0), index=dates)
-        x = pd.Series(np.full(150, 50.0), index=dates)
+    def test_flat_degenerate_price_series_has_no_half_life_and_does_not_crash(self):
+        """A perfectly flat X never identifies the hedge ratio, so beta, the
+        spread and the half-life are NaN. The half-life used to become an
+        invented 20 days here."""
+        n = 600
+        dates = pd.date_range("2023-01-01", periods=n, freq="B")
+        y = pd.Series(np.full(n, 100.0), index=dates)
+        x = pd.Series(np.full(n, 50.0), index=dates)
         signals_df = generate_pairs_signals(y, x)
-        assert len(signals_df) == 150
-        assert not signals_df["position"].isna().any()
+        assert len(signals_df) == n
+        assert signals_df[["beta", "spread", "half_life", "z_score", "rolling_p"]].isna().all().all()
+        assert (signals_df["position"] == 0.0).all()
+        assert (signals_df["daily_returns"] == 0.0).all()
 
     @staticmethod
     def _pin_zero_hedge(monkeypatch) -> None:
-        """Pin the Kalman hedge ratio to alpha=0/beta=0 so spread == y_prices
+        """Pin the hedge ratio to alpha=0/beta=0 and the spread to y_prices
         exactly, giving deterministic control over the spread series for the
-        z-score degenerate-std guard tests below."""
+        z-score degenerate-std guard tests below. The half-life and ADF p-value
+        are pinned to values that allow entry, so only the z-score guard can
+        keep the position flat."""
         import signals.pairs_trading as pairs_trading
 
         def _fake_estimate(self, y, x):
             idx = y.index.intersection(x.index)
-            return pd.DataFrame({"alpha": 0.0, "beta": 0.0}, index=idx)
+            return pd.DataFrame({"alpha": 0.0, "beta": 0.0, "spread": y.loc[idx]}, index=idx)
+
+        monkeypatch.setattr(
+            pairs_trading, "expanding_half_life", lambda s, m: pd.Series(10.0, index=s.index)
+        )
+        monkeypatch.setattr(
+            pairs_trading, "rolling_adf_pvalue", lambda s, window: pd.Series(0.01, index=s.index)
+        )
 
         monkeypatch.setattr(
             pairs_trading.KalmanHedgeRatio, "estimate_hedge_ratio", _fake_estimate
@@ -495,7 +507,7 @@ class TestGeneratePairsSignalsWarmup:
         window must be treated as NaN/undefined and the position must stay
         flat throughout -- no spurious ENTRY, and therefore no STOP LOSS."""
         self._pin_zero_hedge(monkeypatch)
-        n = 150
+        n = 600
         dates = pd.date_range("2023-01-01", periods=n, freq="B")
         rng = np.random.RandomState(3)
         # spread == y here (beta=0, alpha=0 pinned above): tiny floating-point
@@ -505,6 +517,7 @@ class TestGeneratePairsSignalsWarmup:
         x = pd.Series(np.full(n, 50.0), index=dates)  # irrelevant, beta pinned to 0
 
         signals_df = generate_pairs_signals(y, x)
+        assert signals_df["z_score"].isna().all()
         assert (signals_df["position"] == 0.0).all()
 
     def test_exactly_constant_spread_no_spurious_entry_or_stop(self, monkeypatch):
@@ -513,12 +526,13 @@ class TestGeneratePairsSignalsWarmup:
         proving the guard (and not a fragile 0/0-happens-to-be-NaN accident)
         is what keeps the position from ever entering or stopping out."""
         self._pin_zero_hedge(monkeypatch)
-        n = 150
+        n = 600
         dates = pd.date_range("2023-01-01", periods=n, freq="B")
         y = pd.Series(np.full(n, 100.0), index=dates)  # spread == y, exactly constant
         x = pd.Series(np.full(n, 50.0), index=dates)  # irrelevant, beta pinned to 0
 
         signals_df = generate_pairs_signals(y, x)
+        assert signals_df["z_score"].isna().all()
         assert (signals_df["position"] == 0.0).all()
 
 

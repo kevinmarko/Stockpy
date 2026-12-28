@@ -3,54 +3,39 @@ import pandas as pd
 import pytest
 from pairs.kalman_hedge import KalmanHedgeRatio, KalmanHedgeRatioTracker
 
+def _stationary_prices(n, alpha, beta, noise, seed=42):
+    """Prices with log y = alpha + beta * log x + noise and log x stationary around 0."""
+    rng = np.random.default_rng(seed)
+    log_x = rng.normal(0, 0.05, n)
+    log_y = alpha + beta * log_x + rng.normal(0, noise, n)
+    return pd.Series(np.exp(log_y)), pd.Series(np.exp(log_x))
+
+
 def test_kalman_hedge_stationary_recovery():
     """
-    Test that the Kalman filter beta estimate converges near OLS beta for a stationary relation.
-    We center x around 0 to avoid collinearity/cross-talk between intercept and slope.
+    The filter recovers the log-log slope and the intercept at the first bar's X
+    (log X is measured from its first value).
     """
-    np.random.seed(42)
-    n = 300
-    x = np.random.normal(0, 5, n)
-    # y = 10 + 1.5 * x + noise
-    y = 10.0 + 1.5 * x + np.random.normal(0, 0.5, n)
-    
-    y_series = pd.Series(y)
-    x_series = pd.Series(x)
-    
-    # Run Kalman Filter
-    kh = KalmanHedgeRatio(transition_covariance_multiplier=1e-5, observation_covariance=1e-3)
-    hedge_df = kh.estimate_hedge_ratio(y_series, x_series)
-    
-    assert len(hedge_df) == n
-    assert 'alpha' in hedge_df.columns
-    assert 'beta' in hedge_df.columns
-    
-    # Check that in the second half of the series, the beta is very close to 1.5
-    final_beta = hedge_df['beta'].iloc[-20:].mean()
-    assert pytest.approx(final_beta, abs=0.1) == 1.5
-    
-    # Check that alpha converges near 10
-    final_alpha = hedge_df['alpha'].iloc[-20:].mean()
-    assert pytest.approx(final_alpha, abs=1.0) == 10.0
+    y, x = _stationary_prices(300, alpha=1.0, beta=1.5, noise=0.005)
+    hedge_df = KalmanHedgeRatio().estimate_hedge_ratio(y, x)
+
+    assert len(hedge_df) == 300
+    assert list(hedge_df.columns) == ['alpha', 'beta', 'spread']
+    assert hedge_df['beta'].iloc[-20:].mean() == pytest.approx(1.5, abs=0.05)
+    assert hedge_df['alpha'].iloc[-20:].mean() == pytest.approx(1.0 + 1.5 * np.log(x.iloc[0]), abs=0.01)
+
 
 def test_kalman_tracker_step_by_step():
-    """
-    Test that the online KalmanHedgeRatioTracker produces updates consistent with the batch class.
-    """
-    np.random.seed(42)
-    n = 50
-    x = np.random.normal(0, 2, n)
-    y = 5.0 - 0.8 * x + np.random.normal(0, 0.2, n)
-    
-    tracker = KalmanHedgeRatioTracker(transition_covariance_multiplier=1e-5, observation_covariance=1e-3)
-    
-    alphas = []
-    betas = []
-    for i in range(n):
-        a, b = tracker.update(y[i], x[i])
-        alphas.append(a)
-        betas.append(b)
-        
-    # Check that final parameters trend towards the true slope of -0.8
-    assert betas[-1] < 0.0
-    assert abs(betas[-1] - (-0.8)) < 0.2
+    """The online tracker converges to a negative slope as well."""
+    y, x = _stationary_prices(50, alpha=0.5, beta=-0.8, noise=0.002)
+    tracker = KalmanHedgeRatioTracker()
+    betas = [tracker.update(y_t, x_t)[1] for y_t, x_t in zip(y, x)]
+    assert betas[-1] == pytest.approx(-0.8, abs=0.1)
+
+
+def test_unusable_prices_are_dropped_not_filled():
+    y, x = _stationary_prices(60, alpha=1.0, beta=1.0, noise=0.005)
+    y.iloc[10], x.iloc[20], x.iloc[30] = np.nan, 0.0, -5.0
+    hedge_df = KalmanHedgeRatio().estimate_hedge_ratio(y, x)
+    assert len(hedge_df) == 57
+    assert not {10, 20, 30} & set(hedge_df.index)
