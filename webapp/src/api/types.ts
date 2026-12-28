@@ -6663,6 +6663,18 @@ export interface LabBacktest {
   gap_flattered: boolean;
 }
 
+/** One SAVED paper read, copied from its write-once file and worded by the backend
+ *  (pilots/lab_paper_read_results.py). Nothing here is computed before the read is frozen. */
+export interface LabPaperRead {
+  /** "read" = a study whose saved reads could not be loaded at all. */
+  kind: "fidelity" | "edge" | "verdict" | "numbers" | "read";
+  title: string;
+  label: string;
+  tone: "good" | "warn" | "neutral";
+  headline: string;
+  details: string[];
+}
+
 export interface LabScoreboardRow {
   id: string;
   kind: LabScoreboardKind;
@@ -6696,6 +6708,8 @@ export interface LabScoreboardRow {
   facts: LabScoreboardFact[];
   /** Lab study rows only; null on every other row (controls included). */
   backtest: LabBacktest | null;
+  /** Saved paper reads of a lab study, O1 or A1; [] before the first one and on every other row. */
+  paper_reads: LabPaperRead[];
   doc_path: string | null;
 }
 

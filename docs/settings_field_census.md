@@ -4,7 +4,7 @@
 > `scripts/measure_settings_census.py` and re-derived on each run. Regenerate with:
 > `python3 scripts/measure_settings_census.py --write`
 
-- Measured at commit: `ca1ad7be962d3835005906c291757dd6abd61f63`
+- Measured at commit: `fa5e164439671744c0409fb665d0a8c61432f895`
 - Machine-readable companion: [`settings_field_census.json`](settings_field_census.json)
 - Prose triage of these findings: [`settings_partition_notes.md`](settings_partition_notes.md)
 
@@ -235,7 +235,7 @@ Module-level helpers in this file that write `.env` directly: `_validate_and_wri
 
 ## 7. Read-form census
 
-Scope: **567** production `.py` files (excludes `tests/`, `test_*.py`, `conftest.py`, `.venv/`, `webapp/`, `node_modules/`).
+Scope: **568** production `.py` files (excludes `tests/`, `test_*.py`, `conftest.py`, `.venv/`, `webapp/`, `node_modules/`).
 
 Files that could not be parsed: **0**
 
@@ -248,7 +248,7 @@ _S.settings, _dsr_settings, _gravity_settings, _guard_settings, _mt_settings, _o
 
 | Form | Total reads | Distinct fields reached |
 |---|---|---|
-| (a) `settings.KEY` | 989 | 299 |
+| (a) `settings.KEY` | 990 | 299 |
 | (b) `getattr(settings, "KEY", default)` | 535 | 288 |
 | (c) `getattr(settings, <var>)` (dynamic) | 39 sites | n/a — key not statically known |
 | (d) `os.environ` / `os.getenv("KEY")` | 2 | 2 |
@@ -545,7 +545,7 @@ The key is not a literal, so no static analysis can attribute these to a field n
 | `llm/status_store.py:212` | `getattr(settings, attr, None)` |
 | `observability/data_health.py:585` | `getattr(settings, name)` |
 | `pilots/experiments.py:195` | `getattr(settings, name, None)` |
-| `pilots/lab_scoreboard.py:1039` | `getattr(_s, name, None)` |
+| `pilots/lab_scoreboard.py:1097` | `getattr(_s, name, None)` |
 | `pipeline/production_steps.py:3456` | `getattr(settings, name, None)` |
 | `runtime_flags_writer.py:969` | `getattr(settings_module.settings, key, None)` |
 | `runtime_flags_writer.py:978` | `getattr(settings_module.settings, key, None)` |

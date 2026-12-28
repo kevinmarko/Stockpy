@@ -20,7 +20,7 @@ import json
 import logging
 import re
 import sys
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
@@ -62,6 +62,13 @@ def add_years(d: date, n: int) -> date:
         return d.replace(year=d.year + n)
     except ValueError:  # 29 February
         return d.replace(year=d.year + n, day=28)
+
+
+def edge_due(registered: date, start: Optional[date], origin: Optional[date], reading: int = 1) -> date:
+    """The edge read's date: the registered one, moved by as much as a restart moved the fidelity window, plus a year for
+    every earlier inconclusive reading. The scoreboard shows the same date."""
+    shift = start - origin if start and origin else timedelta(0)
+    return add_years(registered + shift, reading - 1)
 
 
 def fidelity_state(output_dir: Path, group: str) -> Tuple[Optional[str], Optional[date], Optional[date]]:
@@ -214,7 +221,7 @@ class StudyReader:
         state, start, origin = fidelity_state(self.output_dir, group)
         if start is None or origin is None:
             raise Unmeasurable("the fidelity read is not settled yet")
-        due = add_years(registered + (start - origin), reading - 1)
+        due = edge_due(registered, start, origin, reading)
         if self.end < due:
             return
         if state is None:
