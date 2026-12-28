@@ -512,11 +512,12 @@ class TestSharedSubmissions:
 
 def _store():
     store = MagicMock()
-    store.get_bars.return_value = pd.DataFrame(
-        {"Open": [9.0], "High": [11.0], "Low": [8.5], "Close": [10.0], "Volume": [1000]},
-        index=pd.to_datetime(["2020-01-10"]))
     store.get_pit_report_dates.return_value = set()
     return store
+
+
+PRICES = {"AAA": backfill.TradedCloses(
+    "2014-12-22", "2030-01-01", pd.Series([10.0], index=pd.to_datetime(["2020-01-10"])))}
 
 
 def _facts():
@@ -532,10 +533,10 @@ class TestBackfillSkipsUnchangedCompanies:
     def test_second_run_skips_the_download_when_no_newer_filing(self, net):
         net.payload = _facts()
         store = _store()
-        first = backfill._process_one("AAA", store, "2015-01-01")
+        first = backfill._process_one("AAA", store, "2015-01-01", prices=PRICES)
         assert first[3] is None and net.calls["facts"] == 1
         assert store.upsert_fundamentals_pit.call_count == 1
-        second = backfill._process_one("AAA", store, "2015-01-01")
+        second = backfill._process_one("AAA", store, "2015-01-01", prices=PRICES)
         assert second == ("AAA", 0, 0, None)
         assert net.calls["facts"] == 1
         assert store.upsert_fundamentals_pit.call_count == 1
@@ -543,34 +544,34 @@ class TestBackfillSkipsUnchangedCompanies:
     def test_a_newer_filing_downloads_again(self, net):
         net.payload = _facts()
         store = _store()
-        backfill._process_one("AAA", store, "2015-01-01")
+        backfill._process_one("AAA", store, "2015-01-01", prices=PRICES)
         net.filings = [Q3, K]
         with patch("data.edgar_disk_cache.time.time", return_value=disk.time.time() + 2 * DAY):
-            backfill._process_one("AAA", store, "2015-01-01")
+            backfill._process_one("AAA", store, "2015-01-01", prices=PRICES)
         assert net.calls["facts"] == 2
 
     def test_widened_since_still_processes(self, net):
         net.payload = _facts()
         store = _store()
-        backfill._process_one("AAA", store, "2018-01-01")
-        backfill._process_one("AAA", store, "2015-01-01")
+        backfill._process_one("AAA", store, "2018-01-01", prices=PRICES)
+        backfill._process_one("AAA", store, "2015-01-01", prices=PRICES)
         assert net.calls["facts"] == 2
-        backfill._process_one("AAA", store, "2020-01-01")  # narrower: covered by the wider run
+        backfill._process_one("AAA", store, "2020-01-01", prices=PRICES)  # narrower: covered by the wider run
         assert net.calls["facts"] == 2
 
     def test_recompute_never_skips(self, net):
         net.payload = _facts()
         store = _store()
-        backfill._process_one("AAA", store, "2015-01-01")
-        backfill._process_one("AAA", store, "2015-01-01", recompute=True)
+        backfill._process_one("AAA", store, "2015-01-01", prices=PRICES)
+        backfill._process_one("AAA", store, "2015-01-01", recompute=True, prices=PRICES)
         assert net.calls["facts"] == 2
 
     def test_unreadable_marker_downloads_and_records_nothing(self, net):
         net.payload = _facts()
         net.submissions_ok = False
         store = _store()
-        backfill._process_one("AAA", store, "2015-01-01")
-        backfill._process_one("AAA", store, "2015-01-01")
+        backfill._process_one("AAA", store, "2015-01-01", prices=PRICES)
+        backfill._process_one("AAA", store, "2015-01-01", prices=PRICES)
         assert net.calls["facts"] == 2
         assert disk.read_backfill_state("AAA") is None
 
@@ -578,11 +579,11 @@ class TestBackfillSkipsUnchangedCompanies:
         net.facts_ok = False
         store = _store()
         # A failed fetch (not SEC's 404) is an error, not "no SEC data" (batch review 27 br001).
-        assert backfill._process_one("AAA", store, "2015-01-01")[3] == "facts_fetch_failed"
+        assert backfill._process_one("AAA", store, "2015-01-01", prices=PRICES)[3] == "facts_fetch_failed"
         assert disk.read_backfill_state("AAA") is None
         net.facts_ok = True
         net.payload = _facts()
-        backfill._process_one("AAA", store, "2015-01-01")
+        backfill._process_one("AAA", store, "2015-01-01", prices=PRICES)
         assert net.calls["facts"] == 2
 
     def test_skip_never_changes_what_a_run_writes(self, net):
@@ -590,15 +591,30 @@ class TestBackfillSkipsUnchangedCompanies:
         writes (the as-of computation is untouched)."""
         net.payload = _facts()
         store = _store()
-        backfill._process_one("AAA", store, "2015-01-01")
+        backfill._process_one("AAA", store, "2015-01-01", prices=PRICES)
         rows_cached_world = [c.args[1] for c in store.upsert_fundamentals_pit.call_args_list]
         ref_store = _store()
         # The first run saved its state, so the reference run must not see it, or it
         # skips and writes nothing to compare against.
         with patch.object(disk, "read_backfill_state", return_value=None):
-            backfill._process_one("AAA", ref_store, "2015-01-01")
+            backfill._process_one("AAA", ref_store, "2015-01-01", prices=PRICES)
         rows_ref = [c.args[1] for c in ref_store.upsert_fundamentals_pit.call_args_list]
         assert rows_ref and len(rows_cached_world) == len(rows_ref)
         assert rows_ref[0]["pe_ratio"] == 2.0  # close 10.0 / EPS 5.0, worked by hand
         for a, b in zip(rows_cached_world, rows_ref):
             assert {k: _bits(v) for k, v in a.items()} == {k: _bits(v) for k, v in b.items()}
+
+    def test_a_filing_still_waiting_for_its_price_is_not_marked_done(self, net):
+        """The marker stays off until every filed date has a price, also on a later
+        run that writes nothing new (that date is already stored, blank)."""
+        net.payload = _facts()
+        store = _store()
+        behind = {"AAA": backfill.TradedCloses("2014-12-22", "2020-01-14", PRICES["AAA"].closes)}
+        backfill._process_one("AAA", store, "2015-01-01", prices=behind)
+        assert disk.read_backfill_state("AAA") is None
+        store.get_pit_report_dates.side_effect = (
+            lambda sym, priced_only=False, **kw: set() if priced_only else {"2020-01-15"})
+        assert backfill._process_one("AAA", store, "2015-01-01", prices=behind)[1] == 0
+        assert disk.read_backfill_state("AAA") is None
+        assert backfill._process_one("AAA", store, "2015-01-01", prices=PRICES)[1] == 1
+        assert disk.read_backfill_state("AAA") is not None

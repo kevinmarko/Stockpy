@@ -2879,7 +2879,8 @@ class HistoricalStore:
         return row[0], (row[1] or None), (row[2] or None)
 
     def get_pit_report_dates(
-        self, symbol: str, *, source: str = "edgar", since: Optional[str] = None
+        self, symbol: str, *, source: str = "edgar", since: Optional[str] = None,
+        priced_only: bool = False,
     ) -> set:
         """Return the SET of stored ``report_date`` values for *symbol* from one
         *source* (default ``"edgar"``), optionally limited to ``report_date >= since``.
@@ -2896,6 +2897,9 @@ class HistoricalStore:
         prior run's max. This can therefore only ever remove a redundant refetch,
         never change WHICH rows land.
 
+        ``priced_only`` keeps only rows that carry a ``market_cap``, so the
+        backfill can redo a row it stored before that day's price was known.
+
         Returns ``set()`` on any error (CONSTRAINT #6) → the caller processes every
         date = today's behavior. A broken skip costs time, never rows.
         """
@@ -2908,6 +2912,8 @@ class HistoricalStore:
             if since:
                 sql += " AND report_date >= ?"
                 params.append(since)
+            if priced_only:
+                sql += " AND market_cap IS NOT NULL"
             with self._lock:
                 conn = self._get_conn()
                 rows = conn.execute(sql, tuple(params)).fetchall()
