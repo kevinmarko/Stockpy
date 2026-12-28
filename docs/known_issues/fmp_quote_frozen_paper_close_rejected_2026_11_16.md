@@ -142,9 +142,9 @@ has a WARN-only `fmp_frozen_quotes` check that lists them. The file holds real v
 observations, so a synthetic-data cycle keeps it (the same rule as the other real-vendor
 archives in `pipeline/synthetic_gate.py`); `observe_quotes(..., persist=False)` skips the write.
 
-**Limits (disclosed).** Only symbols that pass through `get_latest_prices` are observed
+**Limits (disclosed).** ~~Only symbols that pass through `get_latest_prices` are observed
 (paper marking, the risk stream, `--live-quotes`), so a frozen symbol nobody holds or marks is
-not seen. An FMP quote with no usable `timestamp` now arrives with `timestamp=None` (see
+not seen.~~ Since 2026-12-28 `FMPProvider` observes every quote it is asked for. An FMP quote with no usable `timestamp` now arrives with `timestamp=None` (see
 "Fixed 2026-11-21: FMP quotes with no timestamp" below) and is classified `unknown`;
 yfinance quotes are not classified.
 
@@ -186,3 +186,51 @@ Tests: `tests/test_fmp_quote_missing_timestamp.py` (parser matrix, provider
 single and batch, fill-path regression across missing/null/NaN/inf/garbage/
 out-of-range for entries and closes with the flag on and off, marking,
 latency).
+
+## Fixed 2026-12-28: the advisory and pipeline used the frozen price as live
+
+**What was still broken.** Only paper fills and paper marking checked a quote's age. Everywhere
+else FMP "answered", so the Yahoo fallback never started. On 2026-12-28 the snapshot priced ET
+at 20.245 (FMP's 2026-10-16 quote; the real price was about 19.61), and its buy zone, stop and
+held value were built on it. Two separate paths carried the price:
+
+1. `CompositeProvider.get_latest_quote` / `get_quotes_batch` (advisory, API, MCP, Quick Trade).
+2. `FMPProvider.get_fundamentals`, whose `currentPrice` is the pipeline's dashboard `Price`
+   (`processing_engine`: fundamentals price first, else the last bar close). Fixing only the
+   quote path would have left the snapshot wrong.
+
+**The rule** now lives in `data/quote_staleness.py` and is the one paper marking already used: a
+quote older than the open of the last completed NYSE session, less
+`PAPER_FILL_MAX_QUOTE_AGE_SECONDS`, is frozen; so is one with no timestamp; `0` turns it off.
+
+- **Live quotes.** `FMPProvider` raises `FMPQuoteFrozen`, so the chain asks Yahoo. Yahoo's
+  answer must pass the same rule, or there is no quote (`MarketDataError`) and the advisory
+  uses the last close, which the Robinhood queue never places. A frozen quote is never cached.
+  "No current quote" is remembered for `MARKET_DATA_QUOTE_TTL_SECONDS`, so a fast caller does
+  not re-request both vendors on every call.
+- **Fundamentals.** A frozen quote gives no `currentPrice` (no fallback to the profile price),
+  and P/E, P/B and dividend yield are unavailable rather than computed or rescaled from it.
+- **Paper marking and Quick Trade are unchanged.** The substitute is tagged
+  `Quote.replaces_frozen`, and these two paths treat it as stale, keeping their stricter rule
+  (the fallback flag, and a Yahoo trade within 900 s). When there is no substitute at all
+  (Yahoo's quote failed or was undated, or `FMP_FALLBACK_ENABLED=False`) the composite raises
+  `FrozenQuoteUnavailable` and lists the symbol in the batch's `frozen_unavailable`, so those
+  two paths still run that fallback. The first version of this fix missed this and left such
+  positions unmarked; the independent review caught it.
+- **Report.** `FMPProvider` itself feeds `data/frozen_quote_detector.py`, so every symbol asked
+  for is covered, not only held ones.
+
+**Limits (disclosed).**
+
+- Only FMP's quote is judged this way. A plain FMP failure keeps the old fallback rule.
+- An unscheduled NYSE closure that the `holidays` calendar does not know about would make every
+  quote look frozen for a day: every symbol would ask Yahoo, and if that is no newer, have no
+  live quote (fails closed).
+- `marketCap` is FMP's own figure and may still reflect the frozen price.
+- Fundamentals cached before the fix keep the old price until they expire: the on-disk
+  provider cache after `FUNDAMENTALS_CACHE_TTL_SECONDS` (6 h), `HistoricalStore`'s rows after
+  `FUNDAMENTALS_REFRESH_DAYS` (1 day).
+- If Yahoo's daily bars also fail, FMP's old bars are still served (ET's stop at 2026-11-11),
+  and the dashboard price would fall back to that close.
+
+Tests: `tests/test_fmp_frozen_quote_fallback.py`.

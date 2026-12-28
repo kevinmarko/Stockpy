@@ -184,7 +184,7 @@ def last_completed_session_open(now_utc: datetime) -> Optional[datetime]:
     every weekday counts as a session, so on a holiday the holiday itself is
     taken as the last session and older quotes read as stale (fails closed).
     Returns ``None`` only if no session is found in the last 15 days.
-    No network. Used by ``pilots/price_provider.py`` to tell a frozen quote
+    No network. Used by ``data/quote_staleness.py`` to tell a frozen quote
     from the last trade of the latest session."""
     from datetime import time as _time, timedelta
 

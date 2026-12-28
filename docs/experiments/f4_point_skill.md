@@ -201,3 +201,13 @@ The author expects no skill.
     volatility-scaled error of all. A "no" here does not bound the gate's own measure.
   - *Busy markets weigh more,* because each error is divided by the volatility of the past two years. The gain is not that of a
     typical day.
+- 2026-12-28, operator decision on a bounded no (before the read; no F4 result had been seen; nothing above is edited
+  and no rule, metric, bar or date changes). The bounded-no clause leaves it to the operator whether the models are worth
+  their run time. Decided now, before the result: **on a bounded no, every live forecaster keeps running, unchanged,
+  until the live sign check above (120 origin days since 2026-12-21 with a 30-day outcome, about July or August 2027),
+  and the run-time decision is taken then.** Two reasons. The live naive gate admits a model only after 60
+  non-overlapping live outcomes (the threshold the operator chose to keep on 2026-12-20,
+  `docs/known_issues/forecast_review_2026_12_fixes.md`), so a stopped model could never earn its way back. And the sign
+  check needs the models' live forecasts. `forecast_alignment` keeps its weight: it scores a forecast within 1% of the
+  price as 0, and while the gate admits no model every published forecast is flat, so a zero weight would change nothing.
+  On a pass or an inconclusive result the rules above apply as written.

@@ -32,6 +32,9 @@ from unittest.mock import MagicMock, patch
 import pandas as pd
 import pytest
 
+# A current quote time: an FMP quote from before the last session reads as frozen.
+_NOW_TS = int(time.time())
+
 # ---------------------------------------------------------------------------
 # Helpers to reset the module-level singleton between tests
 # ---------------------------------------------------------------------------
@@ -1896,7 +1899,7 @@ class TestCompositeProviderGenuineDefaultRouting:
         cp = CompositeProvider()
         assert isinstance(cp._quote_provider, FMPProvider)
 
-        row = {"symbol": "AAPL", "price": 187.43, "timestamp": 1735689600}
+        row = {"symbol": "AAPL", "price": 187.43, "timestamp": _NOW_TS}
         with patch(
             "data.fmp_client.requests.get", return_value=self._fmp_response([row]),
         ) as mock_get:
@@ -1964,7 +1967,7 @@ class TestCompositeProviderGenuineDefaultRouting:
         # per-field mapping math is already covered by
         # tests/test_fmp_fundamentals.py.
         row = {
-            "symbol": "AAPL", "price": 187.43, "companyName": "Apple Fake Co",
+            "symbol": "AAPL", "price": 187.43, "companyName": "Apple Fake Co", "timestamp": _NOW_TS,
             "sector": "Technology", "date": "2026-08-01",
             "adjOpen": 185.0, "adjHigh": 188.0, "adjLow": 184.5, "adjClose": 187.0,
             "volume": 50_000_000, "dividend": 0.24,
@@ -2113,8 +2116,8 @@ class TestFMPProviderGetQuotesBatch:
         def _fake_batch_quote(symbols):
             calls.append(list(symbols))
             return [
-                {"symbol": "AAPL", "price": 150.25, "timestamp": 1700000000},
-                {"symbol": "MSFT", "price": 300.5, "timestamp": 1700000000},
+                {"symbol": "AAPL", "price": 150.25, "timestamp": _NOW_TS},
+                {"symbol": "MSFT", "price": 300.5, "timestamp": _NOW_TS},
             ]
 
         monkeypatch.setattr("data.fmp_client.batch_quote", _fake_batch_quote)
@@ -2137,7 +2140,7 @@ class TestFMPProviderGetQuotesBatch:
         provider = FMPProvider(api_key="test-key-abc123")
         monkeypatch.setattr(
             "data.fmp_client.batch_quote",
-            lambda symbols: [{"symbol": "AAPL", "price": 150.0, "timestamp": 1700000000}],
+            lambda symbols: [{"symbol": "AAPL", "price": 150.0, "timestamp": _NOW_TS}],
         )
 
         result = provider.get_quotes_batch(["AAPL", "DELISTEDCO"])
@@ -2692,7 +2695,7 @@ class TestFMPQuoteRejectsUnusablePrice:
 
         monkeypatch.setattr(
             "data.fmp_client.quote",
-            lambda symbol: [{"symbol": "AAPL", "price": bad, "timestamp": 1700000000}],
+            lambda symbol: [{"symbol": "AAPL", "price": bad, "timestamp": _NOW_TS}],
         )
         with pytest.raises(MarketDataError):
             FMPProvider(api_key="test-key-abc123").get_latest_quote("AAPL")
@@ -2707,8 +2710,8 @@ class TestFMPQuoteRejectsUnusablePrice:
         monkeypatch.setattr(
             "data.fmp_client.batch_quote",
             lambda symbols: [
-                {"symbol": "AAPL", "price": bad, "timestamp": 1700000000},
-                {"symbol": "MSFT", "price": 300.5, "timestamp": 1700000000},
+                {"symbol": "AAPL", "price": bad, "timestamp": _NOW_TS},
+                {"symbol": "MSFT", "price": 300.5, "timestamp": _NOW_TS},
             ],
         )
         out = FMPProvider(api_key="test-key-abc123").get_quotes_batch(["AAPL", "MSFT"])
@@ -2721,7 +2724,7 @@ class TestFMPQuoteRejectsUnusablePrice:
 
         monkeypatch.setattr(
             "data.fmp_client.quote",
-            lambda symbol: [{"symbol": "AAPL", "price": 0, "timestamp": 1700000000}],
+            lambda symbol: [{"symbol": "AAPL", "price": 0, "timestamp": _NOW_TS}],
         )
         with patch.multiple(
             "settings.settings",
@@ -2755,7 +2758,7 @@ class TestFMPQuoteValidityB7:
 
         monkeypatch.setattr(
             "data.fmp_client.quote",
-            lambda symbol: [{"symbol": "AAPL", "price": bad, "timestamp": 1700000000}],
+            lambda symbol: [{"symbol": "AAPL", "price": bad, "timestamp": _NOW_TS}],
         )
         with pytest.raises(MarketDataError):
             FMPProvider(api_key="test-key-abc123").get_latest_quote("AAPL")
@@ -2766,7 +2769,7 @@ class TestFMPQuoteValidityB7:
 
         monkeypatch.setattr(
             "data.fmp_client.quote",
-            lambda symbol: [{"symbol": "AAPL", "price": raw, "timestamp": 1700000000}],
+            lambda symbol: [{"symbol": "AAPL", "price": raw, "timestamp": _NOW_TS}],
         )
         q = FMPProvider(api_key="test-key-abc123").get_latest_quote("aapl")
         assert q.symbol == "AAPL"
@@ -2783,7 +2786,7 @@ class TestFMPQuoteValidityB7:
 
         def _fmp_quote(symbol):
             fmp_calls.append(symbol)
-            return [{"symbol": "AAPL", "price": bad, "timestamp": 1700000000}]
+            return [{"symbol": "AAPL", "price": bad, "timestamp": _NOW_TS}]
 
         monkeypatch.setattr("data.fmp_client.quote", _fmp_quote)
         with patch.multiple("settings.settings", **_COMPOSITE_FMP_SETTINGS):
@@ -2807,7 +2810,7 @@ class TestFMPQuoteValidityB7:
 
         def _fmp_quote(symbol):
             fmp_calls.append(symbol)
-            return [{"symbol": "AAPL", "price": float("nan"), "timestamp": 1700000000}]
+            return [{"symbol": "AAPL", "price": float("nan"), "timestamp": _NOW_TS}]
 
         monkeypatch.setattr("data.fmp_client.quote", _fmp_quote)
         settings_no_fallback = dict(_COMPOSITE_FMP_SETTINGS, FMP_FALLBACK_ENABLED=False)
@@ -2828,15 +2831,15 @@ class TestFMPQuoteValidityB7:
         monkeypatch.setattr(
             "data.fmp_client.batch_quote",
             lambda symbols: [
-                {"symbol": "AAPL", "price": bad, "timestamp": 1700000000},
-                {"symbol": "MSFT", "price": 300.5, "timestamp": 1700000000},
+                {"symbol": "AAPL", "price": bad, "timestamp": _NOW_TS},
+                {"symbol": "MSFT", "price": 300.5, "timestamp": _NOW_TS},
             ],
         )
         monkeypatch.setattr("data.fmp_client.is_endpoint_out_of_plan", lambda endpoint: False)
         # The partial batch keeps FMP's single /quote in the chain; it is bad too.
         monkeypatch.setattr(
             "data.fmp_client.quote",
-            lambda symbol: [{"symbol": symbol, "price": bad, "timestamp": 1700000000}],
+            lambda symbol: [{"symbol": symbol, "price": bad, "timestamp": _NOW_TS}],
         )
         with patch.multiple("settings.settings", **_COMPOSITE_FMP_SETTINGS):
             cp = CompositeProvider()
