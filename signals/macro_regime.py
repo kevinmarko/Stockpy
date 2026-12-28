@@ -11,6 +11,9 @@ from signals.registry import global_registry
 
 _UNKNOWN_SECTOR_LABELS = frozenset({"", "UNKNOWN", "N/A", "NA", "NONE", "NAN"})
 
+# Both spellings: FMP and Yahoo send "Consumer Defensive", GICS says "Consumer Staples".
+_DEFENSIVE_SECTOR_LABELS = ("Consumer Defensive", "Consumer Staples", "Healthcare")
+
 
 def _sector_unknown(sector) -> bool:
     """True when the sector was not reported (None/NaN/""/"Unknown"/"N/A")."""
@@ -79,7 +82,7 @@ class MacroRegimeSignal(SignalModule):
             elif "Financial" in sector or "Real Estate" in sector:
                 exps.append("-15pts: Macro headwind penalty on highly leveraged asset")
                 points -= 15.0
-            elif "Consumer Staples" in sector or "Healthcare" in sector:
+            elif any(label in sector for label in _DEFENSIVE_SECTOR_LABELS):
                 exps.append("+10pts: Defensive sector premium")
                 points += 10.0
                 

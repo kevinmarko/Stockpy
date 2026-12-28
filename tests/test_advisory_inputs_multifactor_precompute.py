@@ -215,7 +215,7 @@ class TestBuildRealizedVol60dMap:
         assert np.isfinite(result["AAPL"])
 
     def test_insufficient_history_is_excluded_not_fabricated(self) -> None:
-        bars = {"NEWCO": _make_bars_df(n=100, seed=2)}  # < 253-row floor
+        bars = {"NEWCO": _make_bars_df(n=61, seed=2)}  # one bar short of the 60-day window
         pe = ProcessingEngine()
 
         result = ai.build_realized_vol_60d_map(bars, pe)
@@ -223,8 +223,8 @@ class TestBuildRealizedVol60dMap:
         assert "NEWCO" not in result
 
     def test_does_not_mutate_caller_bars_dict(self) -> None:
-        """calculate_momentum_metrics()'s early-return branch (< 253 rows)
-        mutates its argument in place; _build_realized_vol_60d_map must pass
+        """calculate_momentum_metrics()
+        adds columns to a short frame in place; _build_realized_vol_60d_map must pass
         a copy so the shared bars_dict used elsewhere in the pre-compute pass
         is never silently altered."""
         df = _make_bars_df(n=100, seed=3)

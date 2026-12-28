@@ -1797,6 +1797,10 @@ At the end of every daemon cycle, `watch_engine.py`:
 4. Fires alerts for any matched rules.
 5. Saves updated state atomically for the next run.
 
+A symbol missing from one cycle keeps its last state, with the time it was last seen. When it
+comes back, a changed action still alerts, and a level that held does not alert again. After 5
+trading days without it, the state is dropped and it counts as new.
+
 **A burst arrives as one push (since 2026-12-21).** When one cycle fires more than
 `WATCH_ALERT_DIGEST_THRESHOLD` alerts (default 5), you get a single "🔔 N watch alerts"
 push instead of N separate ones. It is grouped by transition, for example
@@ -1851,7 +1855,7 @@ Conviction-above/below alerts use edge-triggering to avoid notification spam. If
 | No alerts ever fire | `ALERT_NTFY_TOPIC` is unset or empty (a bare `NTFY_TOPIC` is ignored) | Set `ALERT_NTFY_TOPIC=your-topic` in `.env` |
 | Rule in YAML but no alert | `alert_on` value not recognised, or threshold out of `[0, 1]` | Check `logs/investyo.log` for a WARNING "Skipping rule…" line |
 | `conviction_above` never re-fires | Edge suppression is working as intended | Delete `output/watch_state.json` to reset |
-| Stale symbol keeps alerting | Symbol was removed from universe but `watch_state.json` still has its entry | Automatic: state is pruned to the current universe each run; wait one cycle |
+| Stale symbol keeps alerting | Symbol was removed from universe but `watch_state.json` still has its entry | A removed symbol is not evaluated, so it sends nothing. Its state is dropped after 5 trading days |
 
 ---
 

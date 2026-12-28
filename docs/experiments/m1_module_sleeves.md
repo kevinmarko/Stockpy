@@ -376,3 +376,16 @@ verdict (`validation/harness.py`'s gate still applies).
     trips (for example as a count of `left_top_k` exits on 12-14, 12-15 and 12-21). Leaving them out would
     need a separate amendment decided before the read, never after.
   - Threat added: for this one sleeve, part of the sample reflects a missing input rather than the module.
+- 2026-12-28 (**three input fixes in live module scoring; disclosure only, no sleeve return was looked at**):
+  - *What changed in live scoring.* (1) A foreign company's earnings and book value per share are now in the currency
+    of its price, or unavailable; before, they were in the home currency, so `graham_value` saw a US-listed
+    foreign company as far too cheap (`docs/known_issues/foreign_company_per_share_currency_2026_12.md`).
+    (2) `macro_regime` recognises "Consumer Defensive" as staples. (3) `multifactor` now has 60-day volatility
+    for stocks with 62 to 252 days of history; before it was blank. Volatility is ranked across all names, so every
+    name's low-volatility part can move a little. 6-month return is filled in for the same stocks (from 128 days),
+    but only trade-quality models read it, and none is deployed.
+  - *What it means here.* Picks are made once per session from that cycle's raw scores, so picks from the deploy on
+    can differ for sleeves whose module reads these inputs. Positions picked before it stay as they are and leave by
+    the normal top-k rule. The seeded random control does not use these inputs.
+  - *Unchanged.* m, the module list and the control, the metric, eligibility, the sample rule, the read point, the hard
+    stop, the bootstrap, Holm, the floor and the decision rule. The read discloses the deploy date.

@@ -136,7 +136,7 @@ WARNING; everyone else scores. It used to raise `ValueError`.
 | Name with no reported market cap | Scored on Value / Quality / Low-Vol only (Size left out, composite renormalised); explanation says the size factor was unavailable. Never ranked as a zero cap, never part of the z-scoring population. |
 | Universe has < 2 non-microcap tickers | Z-scoring is meaningless. Composite defaults to 0.0 for all tickers. |
 | `pb_ratio` or `pe_ratio` not available (yfinance NaN) | `book_to_market` and/or `earnings_yield` are NaN. Composite uses only available factors. If all four factors are NaN, composite = 0.0. |
-| `realized_vol_60d` not available (< 60 bars) | `low_vol_score = NaN`. Composite built from remaining 3 factors. |
+| `realized_vol_60d` not available (< 62 bars) | `low_vol_score = NaN`. Composite built from remaining 3 factors. |
 | Earnings not yet reported (stale) | `earnings_yield` may lag by up to 1 quarter. `FUNDAMENTALS_REFRESH_DAYS=1` ensures daily fundamentals updates, but the underlying data source (yfinance trailing-12M EPS) lags earnings releases by 1–2 days. |
 | A ±inf input (one cell) | Fixed 2026-11-26: masked as missing before the z-score statistics, like NaN, so that ticker gets NaN for the factor and everyone else is scored on the finite cross-section. It used to make the mean/std non-finite and return NaN for the whole factor. An inf market cap is "unknown", like NaN. See [`docs/known_issues/signals_sweep_nonfinite_inputs_2026_11.md`](../known_issues/signals_sweep_nonfinite_inputs_2026_11.md). |
 | One extreme outlier distorts z-scores | Winsorisation at ±3 standard deviations prevents any single outlier from collapsing the cross-sectional distribution. |

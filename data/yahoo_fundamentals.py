@@ -45,6 +45,8 @@ from typing import Dict, List, Optional
 import numpy as np
 import pandas as pd
 
+from data.per_share_currency import currencies_match, per_share_in_price_currency
+
 logger = logging.getLogger(__name__)
 
 # --------------------------------------------------------------------------- #
@@ -304,6 +306,8 @@ def compute_fundamentals(
     sector: str = "N/A",
     company_name: str = "",
     now: Optional[object] = None,
+    price_currency: Optional[str] = None,
+    financial_currency: Optional[str] = None,
 ) -> Dict[str, float]:
     """
     Compute 14 fundamental metrics + 3 straight-through fields.
@@ -317,12 +321,20 @@ def compute_fundamentals(
 
     ``now`` (anything ``pd.Timestamp`` accepts; default: the current UTC time)
     anchors the trailing-365-day dividend window. Injectable for tests only.
+
+    ``price_currency`` / ``financial_currency`` are ``.info``'s ``currency`` and
+    ``financialCurrency``. Unless both are known and equal, EPS, book value and
+    the two multiples built on them are NaN.
     """
     out: Dict[str, float] = {}
 
     price_f = _to_float(price)
     shares_cur_f = _to_float(shares_current)
     shares_dil_f = _to_float(shares_diluted)
+    # P/E and P/B here are built from the statements, so they are no independent
+    # evidence: with a currency gap (or an unknown one) there is nothing to
+    # derive from. yfinance's own trailingPE / priceToBook can mix currencies too.
+    currency_match = currencies_match(price_currency, financial_currency)
 
     # --- Straight-through fields (typed as object in the dict; that's fine). --
     out["currentPrice"] = price_f
@@ -345,6 +357,7 @@ def compute_fundamentals(
         trailing_eps = eps if np.isfinite(eps) else _NAN
     except Exception:
         trailing_eps = _NAN
+    trailing_eps = per_share_in_price_currency(trailing_eps, currency_match=currency_match)
     out["trailingEps"] = trailing_eps
 
     # --- 2. trailingPE = price / EPS  (NaN when EPS <= 0, mirrors Yahoo) ---- #
@@ -363,6 +376,7 @@ def compute_fundamentals(
             book_value = equity_latest / shares_cur_f
     except Exception:
         book_value = _NAN
+    book_value = per_share_in_price_currency(book_value, currency_match=currency_match)
     out["bookValue"] = book_value
 
     # --- 4. priceToBook = price / bookValue (NaN when bookValue <= 0) ------ #
@@ -596,6 +610,8 @@ if __name__ == "__main__":  # pragma: no cover - manual smoke trace
         sector="Technology",
         company_name="Test Co",
         now="2025-12-01",
+        price_currency="USD",
+        financial_currency="USD",
     )
     for _k in FUNDAMENTAL_KEYS:
         print(f"{_k:28s} = {_res.get(_k)}")

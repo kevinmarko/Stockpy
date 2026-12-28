@@ -5169,7 +5169,7 @@ class GravityAIAuditor:
             all_pass = all_pass and bug3_numerator
 
             # ------------------------------------------------------------------
-            # BUG-4: calculate_momentum_metrics returns NaN for <253 bars
+            # BUG-4: calculate_momentum_metrics needs each measure's own history
             # ------------------------------------------------------------------
             short_dates = pd.date_range("2024-01-01", periods=100, freq="B")
             short_df = pd.DataFrame({
@@ -5180,15 +5180,17 @@ class GravityAIAuditor:
             out_mom = pe.calculate_momentum_metrics(short_df)
             roc_nan = math.isnan(out_mom["ROC_12M"].iloc[-1])
             audit["checks"].append({
-                "check": "BUG-4: calculate_momentum_metrics returns NaN (not 0.0) for ROC_12M when len(df)<253",
+                "check": "BUG-4: calculate_momentum_metrics returns NaN (not 0.0) for ROC_12M when len(df)<254",
                 "passed": roc_nan,
                 "detail": f"ROC_12M value={out_mom['ROC_12M'].iloc[-1]!r}",
             })
             all_pass = all_pass and roc_nan
 
-            vol_nan = math.isnan(out_mom["Realized_Vol_60D"].iloc[-1])
+            vol_nan = math.isnan(
+                pe.calculate_momentum_metrics(short_df.head(30).copy())["Realized_Vol_60D"].iloc[-1]
+            )
             audit["checks"].append({
-                "check": "BUG-4: calculate_momentum_metrics returns NaN (not 0.0) for Realized_Vol_60D when len(df)<253",
+                "check": "BUG-4: calculate_momentum_metrics returns NaN (not 0.0) for Realized_Vol_60D when len(df)<62",
                 "passed": vol_nan,
                 "detail": f"Realized_Vol_60D value={out_mom['Realized_Vol_60D'].iloc[-1]!r}",
             })

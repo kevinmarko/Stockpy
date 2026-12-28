@@ -1139,7 +1139,7 @@ def build_realized_vol_60d_map(bars_dict: Dict[str, pd.DataFrame], processing_en
     low-volatility factor input is computed identically in both entry points.
 
     Feeds ``calculate_fundamental_metrics()``'s ``low_vol_score``. Missing or
-    insufficient-history (< 253 rows) tickers are simply absent from the
+    insufficient-history (< 62 rows) tickers are simply absent from the
     returned map — NaN downstream, never fabricated (CONSTRAINT #4).
     """
     realized_vol_60d_map: Dict[str, float] = {}
