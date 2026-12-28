@@ -25,6 +25,7 @@
 #                                    that runs the daemon: its checkout is the live app.
 #   NIGHTLY_CI_REPORT_TO=user@host   after the run, send the result to the Mac that serves the
 #                                    app (scripts/nightly_ci_report.py). Never changes the exit code.
+#                                    Implies NIGHTLY_CI_UPDATE=1: a Mac that reports must be current.
 #
 # Before the suite it refreshes the generated settings artifacts on main
 # (scripts/regenerate_settings_artifacts.py --push: a throwaway worktree of
@@ -166,6 +167,19 @@ if [ -f "$RUNNING" ]; then
         rm -f "$RUNNING"
     fi
 fi
+
+UPDATE=0
+if [ "${NIGHTLY_CI_UPDATE:-0}" = "1" ] || [ -n "${NIGHTLY_CI_REPORT_TO:-}" ]; then UPDATE=1; fi
+if [ "$UPDATE" = "1" ] && [ "$PREV_ALIVE" = "1" ]; then
+    # Pulling now would swap the code under the run already going. That run keeps its marker
+    # and records the night's result; this one leaves only its log.
+    {
+        echo "nightly local CI: start $(date '+%Y-%m-%d %H:%M:%S %Z')"
+        echo "another nightly run is still going (pid $PREV_PID); nothing was updated or tested"
+        echo "nightly local CI: end (refused)"
+    } >"$LOG"
+    exit 1
+fi
 echo "$STAMP pid=$$ log=$LOG" >"$RUNNING"
 
 # ── Stop signals: end the run honestly instead of silently ──
@@ -193,8 +207,8 @@ on_signal() {
     ln -sf "$LOG" "$LOG_DIR/latest.log"
     echo "$STAMP exit=$code log=$LOG" >"$LOG_DIR/last_status"
     notify "$LOG" killed
-    report "$LOG"
     if grep -q " pid=$$ " "$RUNNING" 2>/dev/null; then rm -f "$RUNNING"; fi
+    report "$LOG"  # last: it can wait on the network, and launchd kills a slow stop
     exit "$code"
 }
 trap 'on_signal TERM 143' TERM
@@ -214,18 +228,14 @@ run_child() {
 
 echo "nightly local CI: start $(date '+%Y-%m-%d %H:%M:%S %Z')" >"$LOG"
 
-# ── Bring a test-only checkout up to date (NIGHTLY_CI_UPDATE=1; off by default) ──
+# ── Bring a test-only checkout up to date (off by default) ──
 UPDATE_RC=0
-if [ "${NIGHTLY_CI_UPDATE:-0}" = "1" ]; then
-    # Failures below use local_ci.py's summary format, so every reader names the failed step.
-    if [ "$PREV_ALIVE" = "1" ]; then
-        # Pulling now would swap the code under the run already going.
-        printf '== summary\n   update    FAIL         0.0s  another nightly run is still going\n== FAILED: update\n' >>"$LOG"
-        UPDATE_RC=1
-    elif [ -x "$PYTHON" ]; then
+if [ "$UPDATE" = "1" ]; then
+    if [ -x "$PYTHON" ]; then
         run_child env GIT_TERMINAL_PROMPT=0 "$PYTHON" "$REPO_ROOT/scripts/nightly_ci_update.py" >>"$LOG" 2>&1
         UPDATE_RC=$?
     else
+        # local_ci.py's summary format, so every reader names the failed step.
         printf '== summary\n   update    FAIL         0.0s  no .venv interpreter\n== FAILED: update\n' >>"$LOG"
         UPDATE_RC=1
     fi

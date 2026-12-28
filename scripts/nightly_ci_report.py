@@ -11,7 +11,7 @@ to a dedicated key in ``authorized_keys``, so that key can do nothing else (RUNB
 ``pilots/testing_health.py`` shows it.
 
 Always exits 0: a failed send is printed in the run log and never changes the result. The
-app then keeps the older report, which turns amber once it is over 36 hours old.
+app then keeps the older report, shown with its age and never green after 36 hours.
 """
 from __future__ import annotations
 

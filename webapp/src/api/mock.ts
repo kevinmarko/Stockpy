@@ -13098,7 +13098,7 @@ export const MOCK_TESTING_HEALTH_DEFERRED: TestingHealth = {
     settings_artifacts: { result: "skipped", reason: "disabled" },
     reason: "deferred: the memory precheck never passed, so nothing ran",
     host: null, head: null,
-    other: { host: null, result: "unknown", age_hours: null, head: null, reason: "another Mac's nightly report is malformed (not JSON)" },
+    other: { host: null, result: "unknown", age_hours: null, head: null, reason: "another Mac sent a nightly report this app can't read, so it is ignored (not JSON)" },
   },
   lab_scheduler: {
     state: "warn", started_at: thAgo(12.6), finished_at: thAgo(12.5), exit_code: 0, age_hours: 12.5,

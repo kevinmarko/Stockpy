@@ -138,9 +138,19 @@ describe("TestingHealthStrip (fetching)", () => {
   });
 });
 
+it("with another Mac's run shown, a line about this one says which Mac it means", () => {
+  const ci = {
+    ...MOCK_TESTING_HEALTH_DEGRADED.nightly_ci, in_progress: true,
+    other: { host: null, result: "unknown" as const, age_hours: 1, head: null, reason: "last_status is malformed" },
+  };
+  render(<TestingHealthView data={{ ...MOCK_TESTING_HEALTH, nightly_ci: ci }} />);
+  expect(screen.getByTestId("th-nightly-running")).toHaveTextContent("A run is in progress on the Mac running this app");
+  expect(screen.getByTestId("th-nightly-other")).toHaveTextContent("On the Mac running this app: last_status is malformed");
+});
+
 it("a nightly report that cannot be used is named, and an older payload without the new fields still renders", () => {
   const { unmount } = render(<TestingHealthView data={MOCK_TESTING_HEALTH_DEFERRED} />);
-  expect(screen.getByTestId("th-nightly-other")).toHaveTextContent("another Mac's nightly report is malformed");
+  expect(screen.getByTestId("th-nightly-other")).toHaveTextContent("another Mac sent a nightly report this app can't read");
   unmount();
   const { host: _h, head: _c, other: _o, ...old } = MOCK_TESTING_HEALTH.nightly_ci;
   render(<TestingHealthView data={{ ...MOCK_TESTING_HEALTH, nightly_ci: old as TestingHealth["nightly_ci"] }} />);

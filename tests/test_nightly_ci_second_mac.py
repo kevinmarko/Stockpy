@@ -132,6 +132,15 @@ def test_refuses_local_commits_diverged_or_ahead(repos, tmp_path):
     assert _git(co, "rev-parse", "HEAD") == mine
 
 
+def test_a_single_branch_clone_never_passes_on_a_stale_main(repos, tmp_path):
+    up, co, _calls = repos
+    _git(co, "config", "remote.origin.fetch", "+refs/heads/other:refs/remotes/origin/other")
+    want = _commit(up, "code.py", "x = 1\n")
+    _git(up, "push", "-q", "origin", "main")
+    upd.update(co, tmp_path)
+    assert _git(co, "rev-parse", "HEAD") == want
+
+
 def test_an_unreachable_origin_fails_after_retries(repos, tmp_path):
     _up, co, _calls = repos
     shutil.rmtree(tmp_path / "origin.git")
@@ -151,7 +160,7 @@ def test_the_failure_output_reads_as_a_failed_update_step(monkeypatch, capsys):
 
 # ── The wrapper ──────────────────────────────────────────────────────────────
 
-def _run_wrapper(tmp_path: Path, env: dict, *, update_exit: int = 0, running: str = ""):
+def _run_wrapper(tmp_path: Path, env: dict, *, update_exit: int = 0, running: str = "", make_body: str = ""):
     if running:
         log_dir = tmp_path / "root" / "logs" / "nightly_ci"
         log_dir.mkdir(parents=True)
@@ -170,13 +179,13 @@ def _run_wrapper(tmp_path: Path, env: dict, *, update_exit: int = 0, running: st
         f'  if [ {update_exit} -ne 0 ]; then printf "== summary\\n   update    FAIL  0.1s  why\\n== FAILED: update\\n"; fi\n'
         f'  exit {update_exit};; esac\n')
     make = bin_dir / "make"
-    make.write_text(f'#!/bin/bash\necho make >> "{tmp_path}/calls"\n')
+    make.write_text(f'#!/bin/bash\necho make >> "{tmp_path}/calls"\n{make_body}')
     for f in (py, make):
         f.chmod(0o755)
     proc = subprocess.run(
         ["/bin/bash", str(co / "scripts" / "nightly_local_ci.sh")], capture_output=True, text=True, timeout=60,
         env={"PATH": f"{bin_dir}:/usr/bin:/bin", "HOME": str(tmp_path), "LOCAL_DATA_ROOT": str(tmp_path / "root"), **env})
-    calls = (tmp_path / "calls").read_text().splitlines()
+    calls = (tmp_path / "calls").read_text().splitlines() if (tmp_path / "calls").exists() else []
     return proc, [Path(c.split()[0]).name for c in calls], calls
 
 
@@ -185,8 +194,9 @@ def test_the_wrapper_neither_updates_nor_reports_by_default(tmp_path):
     assert proc.returncode == 0 and names == ["regenerate_settings_artifacts.py", "make"]
 
 
-def test_the_wrapper_updates_first_and_reports_last(tmp_path):
-    proc, names, calls = _run_wrapper(tmp_path, {"NIGHTLY_CI_UPDATE": "1", "NIGHTLY_CI_REPORT_TO": "me@mini"})
+@pytest.mark.parametrize("update", [{"NIGHTLY_CI_UPDATE": "1"}, {}], ids=["set", "implied-by-report"])
+def test_the_wrapper_updates_first_and_reports_last(tmp_path, update):
+    proc, names, calls = _run_wrapper(tmp_path, {**update, "NIGHTLY_CI_REPORT_TO": "me@mini"})
     assert proc.returncode == 0
     assert names == ["nightly_ci_update.py", "regenerate_settings_artifacts.py", "make", "nightly_ci_report.py"]
     assert calls[-1].endswith("--to me@mini")
@@ -198,6 +208,18 @@ def test_a_failed_update_runs_no_test_and_is_a_red_night(tmp_path):
     assert names == ["nightly_ci_update.py", "nightly_ci_report.py"]
     block, _src = th.nightly_ci(tmp_path / "root")
     assert block["state"] == "bad" and block["failed_steps"] == ["update"]
+    assert block["reason"] == "no test ran: that Mac could not update its copy of the code"
+
+
+def test_a_stopped_run_is_reported_after_its_marker_is_gone(tmp_path):
+    # make sends the wrapper SIGTERM; the report stub then says whether the marker is still there.
+    marker = tmp_path / "root" / "logs" / "nightly_ci" / "running"
+    proc, names, calls = _run_wrapper(
+        tmp_path, {"NIGHTLY_CI_REPORT_TO": "me@mini"},
+        make_body=f'kill -TERM "$(sed -n "s/.* pid=\\([0-9]*\\) .*/\\1/p" "{marker}")"\nsleep 20\n')
+    assert proc.returncode == 143, proc.stderr
+    assert names[-1] == "nightly_ci_report.py" and not marker.exists()
+    assert "exit=143" in (marker.parent / "last_status").read_text()
 
 
 def test_no_pull_while_another_run_is_going(tmp_path):
@@ -210,7 +232,11 @@ def test_no_pull_while_another_run_is_going(tmp_path):
     finally:
         live.kill()
         live.wait(timeout=10)
-    assert proc.returncode == 1 and names == ["nightly_ci_report.py"]
+    assert proc.returncode == 1 and names == []
+    log_dir = tmp_path / "root" / "logs" / "nightly_ci"
+    assert f"pid={live.pid} " in (log_dir / "running").read_text()  # the live run keeps its marker
+    assert not (log_dir / "last_status").exists()                   # and records the night itself
+    assert "another nightly run is still going" in next(log_dir.glob("nightly_ci_*.log")).read_text()
 
 
 # ── The report's trip to the app ─────────────────────────────────────────────
@@ -274,8 +300,58 @@ def test_a_red_run_on_either_mac_stays_visible(tmp_path, studio_report):
     _run_dir(mini, "0", hours_ago=1)
     _receive(mini, json.dumps(studio_report("2", hours_ago=5)))
     block, _ = th.nightly_ci(mini)
-    assert block["result"] == "passed" and block["host"] is None
+    assert block["result"] == "passed" and block["host"] is None and block["state"] == "warn"
     assert block["other"]["result"] == "failed" and block["other"]["host"] == "Kevins-Mac-Studio"
+
+
+# (this Mac's run, the other Mac's report) as (exit word, hours ago) -> what the tile shows.
+@pytest.mark.parametrize("local,remote,host,result,state,other", [
+    (("0", 3), ("0", 1), "S", "passed", "ok", "passed"),
+    (("0", 1), ("0", 3), None, "passed", "ok", "passed"),
+    (("0", 3), ("2", 1), "S", "failed", "bad", "passed"),
+    (("2", 5), ("0", 3), "S", "passed", "warn", "failed"),        # a recent red is not cleared
+    (("2", 40), ("0", 3), "S", "passed", "ok", None),             # an old one is, by a newer pass
+    (("2", 40), ("deferred", 3), "S", "deferred", "warn", "failed"),
+    (("deferred", 1), ("2", 37), None, "deferred", "warn", "failed"),
+    (("deferred", 1), ("0", 35), "S", "passed", "ok", "deferred"),
+    (("0", 1), ("0", 90), None, "passed", "ok", "passed"),        # the other Mac stopped reporting
+    (("0", 90), ("0", 1), "S", "passed", "ok", None),             # this Mac's timer was retired
+    (("bad line", 0), ("0", 3), "S", "passed", "ok", "unknown"),  # an unreadable file beats nothing
+])
+def test_which_result_is_shown(tmp_path, studio_report, local, remote, host, result, state, other):
+    mini = tmp_path / "mini"
+    _run_dir(mini, local[0], hours_ago=local[1])
+    _receive(mini, json.dumps(studio_report(remote[0], hours_ago=remote[1])))
+    block, _ = th.nightly_ci(mini)
+    assert (block["host"] and "S", block["result"], block["state"]) == (host, result, state)
+    assert (block["other"] or {}).get("result") == other
+
+
+def test_in_progress_is_about_this_mac_even_when_the_other_is_shown(tmp_path, studio_report):
+    mini = tmp_path / "mini"
+    _run_dir(mini, "deferred", hours_ago=20)
+    (mini / "logs" / "nightly_ci" / "nightly_ci_20261228_203000.log").write_text("nightly local CI: start\n")
+    _receive(mini, json.dumps(studio_report("0")))
+    block, _ = th.nightly_ci(mini)
+    assert block["host"] == "Kevins-Mac-Studio" and block["in_progress"] is True
+
+
+def test_no_free_text_from_the_report_reaches_the_app(tmp_path, studio_report):
+    # A lone surrogate is valid JSON but cannot be sent on as UTF-8: it was a 500 for the whole strip.
+    mini = tmp_path / "mini"
+    _receive(mini, json.dumps({**studio_report("0"), "settings_artifacts": {"result": "failed", "reason": "\ud800"}}))
+    block, _ = th.nightly_ci(mini)
+    assert block["settings_artifacts"] == {"result": "failed", "reason": None}
+    json.dumps(block, ensure_ascii=False).encode("utf-8")
+
+
+def test_an_oversized_report_is_refused_by_the_reader(tmp_path, studio_report):
+    mini = tmp_path / "mini"
+    _receive(mini, json.dumps(studio_report("0")))
+    path = mini / "logs" / "nightly_ci" / th.REPORT_FILE
+    path.write_text(path.read_text() + " " * th.MAX_REPORT_BYTES)
+    block, _ = th.nightly_ci(mini)
+    assert block["result"] == "unknown" and "too large" in block["other"]["reason"]
 
 
 def test_an_old_report_is_never_green_and_an_old_other_is_dropped(tmp_path, studio_report):
@@ -294,6 +370,8 @@ def _now_iso(**delta) -> str:
     {"schema": 2}, {"host": "<b>x</b>"}, {"host": None}, {"result": "great"}, {"exit_code": 1}, {"exit_code": True},
     {"finished_at": "yesterday"}, {"finished_at": "2026-12-27T20:30:00"}, {"finished_at": None},
     {"finished_at": _now_iso(hours=2)}, {"failed_steps": ["nightly"]}, {"failed_steps": 7}, {"steps": [1]},
+    {"failed_steps": "nightly"}, {"failed_steps": ["lint failed!"]}, {"steps": [{"id": "a b", "status": "PASS"}]},
+    {"result": "failed", "exit_code": 1, "failed_steps": "nightly"}, {"failed_steps": ["a"] * 41},
     {"steps": [{"id": "nightly", "status": "FAIL"}]}, {"settings_artifacts": None},
 ])
 def test_a_bad_report_is_named_and_never_replaces_this_macs_result(tmp_path, studio_report, change):
@@ -302,7 +380,7 @@ def test_a_bad_report_is_named_and_never_replaces_this_macs_result(tmp_path, stu
     assert _receive(mini, json.dumps({**studio_report("0"), **change})).returncode == 0
     block, src = th.nightly_ci(mini)
     assert src["ok"] and block["result"] == "failed" and block["host"] is None
-    assert block["other"]["result"] == "unknown" and "nightly report is" in block["other"]["reason"]
+    assert block["other"]["result"] == "unknown" and "sent a nightly report this app can't read" in block["other"]["reason"]
 
 
 def test_garbage_and_missing_fields(tmp_path, studio_report):

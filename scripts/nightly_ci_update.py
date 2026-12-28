@@ -2,7 +2,7 @@
 """Bring a test-only checkout up to date before the nightly suite (opt-in).
 
 Run by ``scripts/nightly_local_ci.sh`` first thing, only when ``NIGHTLY_CI_UPDATE=1``
-(set in the installed plist of a Mac that does nothing but run the tests). **Never set it
+or ``NIGHTLY_CI_REPORT_TO`` is set (in the installed plist of a Mac that does nothing but run the tests). **Never set it
 on the Mac that runs the daemon**: that checkout is the live app, and pulling it here would
 deploy code without the ``deploy-and-verify`` checks. This script refuses to run there when
 the ``com.investyo.stack`` launchd job is installed.
@@ -31,6 +31,9 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(_REPO_ROOT))
 
 FETCH_ATTEMPTS = 3
+#: Explicit: a plain ``fetch origin main`` leaves origin/main stale in a single-branch clone
+#: of another branch, and the merge below would then "succeed" on old code.
+MAIN_REFSPEC = "+refs/heads/main:refs/remotes/origin/main"
 FETCH_RETRY_SECONDS = 20
 GIT_TIMEOUT = 300
 INSTALL_TIMEOUT = 1800
@@ -59,7 +62,7 @@ def _run(cmd: List[str], repo: Path, timeout: int) -> str:
 def _fetch(repo: Path) -> None:
     for attempt in range(1, FETCH_ATTEMPTS + 1):
         try:
-            _run(["git", "-c", "credential.interactive=false", "fetch", "--quiet", "origin", "main"],
+            _run(["git", "-c", "credential.interactive=false", "fetch", "--quiet", "origin", MAIN_REFSPEC],
                  repo, GIT_TIMEOUT)
             return
         except UpdateError as exc:
@@ -84,7 +87,7 @@ def update(repo: Path, home: Optional[Path] = None) -> str:
     """One line saying what happened. Raises ``UpdateError`` when not up to date."""
     if ((home or Path.home()) / DAEMON_PLIST).exists():
         raise UpdateError("this Mac runs the daemon (com.investyo.stack), so its checkout is the live "
-                          "app; unset NIGHTLY_CI_UPDATE here")
+                          "app; unset NIGHTLY_CI_UPDATE and NIGHTLY_CI_REPORT_TO here")
     branch = _run(["git", "rev-parse", "--abbrev-ref", "HEAD"], repo, 60)
     if branch != "main":
         raise UpdateError(f"the checkout is on {branch}, not main")

@@ -123,12 +123,14 @@ function NightlyTile({ ci }: { ci: TestingHealthNightlyCi }) {
           Failed: {ci.failed_steps.join(", ")}
         </div>
       )}
-      {ci.in_progress === true && <div style={muted} data-testid="th-nightly-running">A run is in progress</div>}
+      {ci.in_progress === true && (
+        <div style={muted} data-testid="th-nightly-running">A run is in progress{ci.host ? ` on ${ranOn(null)}` : ""}</div>
+      )}
       {ci.reason && <div style={muted} data-testid="th-nightly-reason">{ci.reason}</div>}
       {ci.other && (
         <div style={{ ...muted, ...(ci.other.result === "failed" ? { color: theme.decline } : {}) }} data-testid="th-nightly-other">
           {ci.other.result === "unknown"
-            ? ci.other.reason
+            ? `${ci.host ? `On ${ranOn(ci.other.host)}: ` : ""}${ci.other.reason ?? "result unknown"}`
             : `Also on ${ranOn(ci.other.host)}: ${NIGHTLY_HEADLINE[ci.other.result].toLowerCase()}, ${ageText(ci.other.age_hours)}`}
         </div>
       )}

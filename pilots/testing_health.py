@@ -260,6 +260,28 @@ def _in_progress(log_dir: Path, status_mtime: Optional[float]) -> Optional[bool]
         return None
 
 
+def _valid_steps(raw: Dict[str, Any]) -> Tuple[Optional[List[str]], Optional[List[Dict[str, str]]]]:
+    """``(failed_steps, steps)`` from a report, or ``ValueError``: one bad item rejects it all
+    (dropping a failed step it cannot read could turn a red night green)."""
+    failed, steps = raw["failed_steps"], raw["steps"]
+    if failed is not None and not (isinstance(failed, list) and len(failed) <= MAX_STEPS
+                                   and all(isinstance(s, str) and _STEP_RE.match(s) for s in failed)):
+        raise ValueError("failed steps")
+    if steps is not None:
+        if not isinstance(steps, list) or len(steps) > MAX_STEPS:
+            raise ValueError("steps")
+        steps = [{"id": s["id"], "status": s["status"]} for s in steps]
+        if not all(_STEP_RE.match(v) for s in steps for v in s.values()):
+            raise ValueError("steps")
+    return failed, steps
+
+
+def _name_failed_update(block: Dict[str, Any], reasons: List[str]) -> None:
+    """scripts/nightly_ci_update.py failed, so no test ran: "the suite exited 1" would be false."""
+    if block["failed_steps"] == ["update"]:
+        reasons[:] = ["no test ran: that Mac could not update its copy of the code"]
+
+
 def _set_result(block: Dict[str, Any], exit_code: str) -> List[str]:
     """State, result, exit_code and the reasons for one ``last_status`` exit word."""
     if exit_code == "deferred":
@@ -321,13 +343,7 @@ def _other_mac_report(log_dir: Path) -> Tuple[Optional[Dict[str, Any]], Optional
         age = (_now() - finished).total_seconds() / 3600.0
         if age < -MAX_CLOCK_SKEW_HOURS:
             raise ValueError("finished_at is in the future")
-        failed = raw["failed_steps"]
-        if failed is not None:
-            failed = [s for s in failed[:MAX_STEPS] if _STEP_RE.match(s)]
-        steps = raw["steps"]
-        if steps is not None:
-            steps = [{"id": s["id"], "status": s["status"]} for s in steps[:MAX_STEPS]
-                     if _STEP_RE.match(s["id"]) and _STEP_RE.match(s["status"])]
+        failed, steps = _valid_steps(raw)
         if word == "0" and (failed or any(s["status"] in ("FAIL", "ERROR", "TIMEOUT") for s in steps or [])):
             raise ValueError("a pass with failed steps")
         art = raw["settings_artifacts"]
@@ -335,17 +351,20 @@ def _other_mac_report(log_dir: Path) -> Tuple[Optional[Dict[str, Any]], Optional
         block = _nightly_empty("")
         block.update(
             host=host, age_hours=round(max(age, 0.0), 2), failed_steps=failed, steps=steps,
-            settings_artifacts={"result": art_result, "reason": _clip(art["reason"])},
+            # Its free text is not passed on: nothing the other Mac wrote is shown unchecked.
+            settings_artifacts={"result": art_result, "reason": None},
             stamp_local=raw["stamp_local"] if _STAMP_RE.match(raw["stamp_local"] or "") else None,
             log_name=raw["log_name"] if _LOG_NAME_RE.match(raw["log_name"] or "") else None,
             head=raw["head"] if _HEAD_RE.match(raw["head"] or "") else None,
         )
     except ValueError as exc:
         detail = "not JSON" if isinstance(exc, json.JSONDecodeError) else str(exc)[:80]
-        return None, f"another Mac's nightly report is malformed ({detail})"
+        return None, f"another Mac sent a nightly report this app can't read, so it is ignored ({detail})"
     except Exception as exc:  # noqa: BLE001
-        return None, f"another Mac's nightly report is unreadable ({type(exc).__name__})"
+        return None, ("another Mac sent a nightly report this app can't read, so it is ignored "
+                      f"({type(exc).__name__})")
     reasons = _set_result(block, word)
+    _name_failed_update(block, reasons)
     _apply_age(block, reasons)
     block["reason"] = "; ".join(reasons) or None
     return block, None
@@ -353,11 +372,19 @@ def _other_mac_report(log_dir: Path) -> Tuple[Optional[Dict[str, Any]], Optional
 
 def _pick_nightly(blocks: List[Dict[str, Any]]) -> Dict[str, Any]:
     """The newest recent run that really ran; else the newest result of any kind. A deferred
-    night on one Mac never hides a recent real result from the other. The run not picked is
-    still named in ``other`` while it is recent."""
+    night on one Mac never hides a recent real result from the other."""
     aged = [b for b in blocks if b["age_hours"] is not None]
     ran = [b for b in aged if b["result"] in ("passed", "failed") and b["age_hours"] <= NIGHTLY_STALE_HOURS]
     return min(ran or aged or blocks, key=lambda b: b["age_hours"] if b["age_hours"] is not None else 0.0)
+
+
+def _still_matters(rest: Dict[str, Any], shown: Dict[str, Any]) -> bool:
+    """Whether the run not shown is still named: a recent one; a red one until something
+    passes after it; and the other Mac's last report however old (it may have stopped)."""
+    if rest["age_hours"] is None:
+        return False
+    recent = rest["age_hours"] <= NIGHTLY_STALE_HOURS
+    return recent or rest["host"] is not None or (rest["result"] == "failed" and shown["result"] != "passed")
 
 
 def nightly_ci(data_root: Optional[Path] = None) -> Tuple[Dict[str, Any], Dict[str, Any]]:
@@ -376,8 +403,12 @@ def nightly_ci(data_root: Optional[Path] = None) -> Tuple[Dict[str, Any], Dict[s
     shown = _pick_nightly([local, remote]) if local_source["ok"] else remote
     rest = remote if shown is local else local
     shown["in_progress"] = local["in_progress"]  # the other Mac only reports finished runs
-    if rest["age_hours"] is not None and rest["age_hours"] <= NIGHTLY_STALE_HOURS:
+    if _still_matters(rest, shown):
         shown["other"] = {k: rest[k] for k in ("host", "result", "age_hours", "head", "reason")}
+        if shown["state"] == "ok" and rest["result"] == "failed" and rest["age_hours"] <= NIGHTLY_STALE_HOURS:
+            # The two may have tested different code, so the newer pass does not clear it.
+            shown["state"] = "warn"
+            shown["reason"] = "the other Mac's recent run failed"
     return shown, _source(True, None)
 
 
@@ -440,6 +471,7 @@ def local_nightly_ci(data_root: Optional[Path] = None) -> Tuple[Dict[str, Any], 
             block["steps"] = summary["steps"]
             block["failed_steps"] = summary["failed_steps"]
             block["head"] = summary["head"]
+            _name_failed_update(block, reasons)
 
     _apply_age(block, reasons)
     block["reason"] = "; ".join(reasons) or None
