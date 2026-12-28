@@ -5,11 +5,12 @@ FMP's ``/quote`` can freeze for ONE symbol and keep serving the old price
 The fill fallback and the paper-marking guard work around a frozen quote but
 neither reported WHICH symbols are frozen. This module records them.
 
-Measurement only: it adds no FMP call and changes no price, fill or order. It
-is fed the quotes a caller already holds (``pilots/price_provider.py::
-get_latest_prices`` passes every batch it fetched, with the same staleness
-cutoff it uses to drop a frozen mark: the 09:30 ET open of the last completed
-NYSE session less ``PAPER_FILL_MAX_QUOTE_AGE_SECONDS``).
+Measurement only: it adds no FMP call and changes no price, fill or order (the
+refusal of a frozen price is in ``data/market_data.py``). It is fed every quote
+``FMPProvider`` answers, and the batches ``pilots/price_provider.py::
+get_latest_prices`` holds, with the cutoff of ``data/quote_staleness.py``: the
+09:30 ET open of the last completed NYSE session less
+``PAPER_FILL_MAX_QUOTE_AGE_SECONDS``.
 
 Classification of one FMP quote (CONSTRAINT #4: unmeasurable is "unknown",
 never "fresh"):

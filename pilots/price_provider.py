@@ -24,6 +24,8 @@ import threading
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
+from data import quote_staleness
+
 logger = logging.getLogger(__name__)
 
 
@@ -211,6 +213,10 @@ def _fetch_latest_prices(clean_symbols: List[str]) -> Dict[str, float]:
             stale[key] = reason
             continue
         prices[key] = price
+    # Frozen on FMP with nothing current to replace it: absent from the batch,
+    # but the paper fallback below still applies, as for any frozen quote.
+    for sym in getattr(quotes, "frozen_unavailable", ()):
+        stale[str(sym).strip().upper()] = _FROZEN_REASON
 
     for sym, reason in stale.items():
         fallback = _fresh_fallback_mark(sym, reason)
@@ -220,6 +226,9 @@ def _fetch_latest_prices(clean_symbols: List[str]) -> Dict[str, float]:
     return prices
 
 
+_FROZEN_REASON = "the FMP quote is frozen"
+
+
 def _now_utc() -> datetime:
     """The current time (a seam for tests)."""
     return datetime.now(timezone.utc)
@@ -227,52 +236,19 @@ def _now_utc() -> datetime:
 
 def _stale_quote_cutoff() -> Optional[datetime]:
     """The oldest quote time still accepted as a current mark, or ``None``
-    when the check is off (``PAPER_FILL_MAX_QUOTE_AGE_SECONDS <= 0``, the same
-    switch that turns off ``FMPPaperBroker``'s fill check).
-
-    The cutoff is the open of the most recent COMPLETED regular session
-    (``shared.market_hours.last_completed_session_open``) less
-    ``PAPER_FILL_MAX_QUOTE_AGE_SECONDS``. It is looser than the broker's fill
-    rule (quote within that many seconds of now) on purpose: a mark is still
-    needed overnight, on weekends and holidays, and between the open and a
-    thin name's first trade, when the last trade of the latest session is the
-    honest price. A quote from before that session is a frozen feed, not a
-    quiet market. Worst case a mark is about one and a half sessions old.
-    """
-    from datetime import timedelta
-
-    from settings import settings
-    from shared.market_hours import last_completed_session_open
-
-    try:
-        max_age = float(getattr(settings, "PAPER_FILL_MAX_QUOTE_AGE_SECONDS", 900) or 0)
-    except (TypeError, ValueError):
-        max_age = 900.0
-    if max_age <= 0:
-        return None
-    session_open = last_completed_session_open(_now_utc())
-    if session_open is None:
-        return None
-    return session_open - timedelta(seconds=max_age)
+    when the check is off. The rule is :mod:`data.quote_staleness`, shared with
+    the live quote chain."""
+    return quote_staleness.stale_quote_cutoff(_now_utc())
 
 
 def _quote_staleness(quote: Any, cutoff: Optional[datetime]) -> Optional[str]:
-    """``None`` when ``quote`` is current, else why it is not. A quote with
-    no usable timestamp (``Quote.timestamp is None``: age unknown, e.g. an FMP
-    row with no ``timestamp`` field) is not current (fail closed, as in the
-    broker), so it takes the same yfinance-fallback-or-unknown path as a
-    frozen one."""
-    if cutoff is None:
-        return None
-    ts = getattr(quote, "timestamp", None)
-    if not isinstance(ts, datetime):
-        detail = getattr(quote, "timestamp_unavailable_reason", None)
-        return f"quote age unknown ({detail})" if detail else "quote has no timestamp"
-    if ts.tzinfo is None:
-        ts = ts.replace(tzinfo=timezone.utc)
-    if ts < cutoff:
-        return f"quote is from {ts.isoformat(timespec='minutes')}, before {cutoff.isoformat(timespec='minutes')}"
-    return None
+    """``None`` when ``quote`` is current for a paper mark or fill, else why it
+    is not. A substitute for a frozen FMP quote does not count: paper prices
+    keep their own fallback rule (:func:`_fresh_fallback_mark`: a setting, and a
+    Yahoo trade within ``PAPER_FILL_MAX_QUOTE_AGE_SECONDS``)."""
+    if getattr(quote, "replaces_frozen", False) is True:
+        return _FROZEN_REASON
+    return quote_staleness.quote_staleness(quote, cutoff)
 
 
 # symbol -> (monotonic time, fallback price or None). Paper marking runs on a
@@ -363,11 +339,16 @@ def get_checked_quote(symbol: str) -> Tuple[Optional[float], Optional[str]]:
     """
     import math
 
-    from data.market_data import get_provider
+    from data.market_data import FrozenQuoteUnavailable, get_provider
 
     sym = (symbol or "").strip().upper()
     try:
         quote = get_provider().get_latest_quote(sym)
+    except FrozenQuoteUnavailable:
+        fallback = _fresh_fallback_mark(sym, _FROZEN_REASON)
+        if fallback is not None and math.isfinite(fallback) and fallback > 0.0:
+            return float(fallback), None
+        return None, f"stale quote: {_FROZEN_REASON}"
     except Exception as exc:  # noqa: BLE001 -- fail closed: no price
         logger.warning("get_checked_quote: quote fetch for %s failed: %s", sym, exc)
         return None, f"quote fetch failed ({type(exc).__name__})"

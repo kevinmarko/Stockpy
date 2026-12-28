@@ -19,6 +19,7 @@ in ``data/market_data.py``:
 """
 from __future__ import annotations
 
+import time
 import math
 import zlib
 from datetime import date
@@ -31,6 +32,9 @@ import data.historical_store as hs
 import data.market_data as md
 from data.fmp_client import FMPUnavailable
 from settings import settings
+
+# A current quote time: an FMP quote from before the last session reads as frozen.
+_NOW_TS = int(time.time())
 
 
 # ---------------------------------------------------------------------------
@@ -387,7 +391,7 @@ def fmp_calls(monkeypatch):
 
     counts = {}
     payloads = {
-        "quote": [{"price": 150.0, "marketCap": 2_000_000.0}],
+        "quote": [{"price": 150.0, "marketCap": 2_000_000.0, "timestamp": _NOW_TS}],
         "profile": [{"companyName": "Apple", "sector": "Technology",
                      "marketCap": 1_500_000.0, "price": 140.0}],
         "key_metrics_ttm": [{}],

@@ -39,7 +39,7 @@ import math
 import threading
 import time
 from abc import ABC, abstractmethod
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace as _dc_replace
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -85,6 +85,27 @@ class EmptyBarsPayload(MarketDataError):
     the ``no_data`` primary skip, the one cause besides a latched
     out-of-plan value whose fallback frame ``price_bars`` may store (PR 1b).
     """
+
+
+class FMPQuoteFrozen(FMPQuoteUnusable):
+    """FMP answered with a price from before the last completed session (a
+    frozen feed, :mod:`data.quote_staleness`). Whatever replaces it must be
+    current: an older substitute is no quote at all."""
+
+
+class FrozenQuoteUnavailable(MarketDataError):
+    """FMP is frozen on the symbol and no fallback had a current quote. Paper
+    marking and Quick Trade catch this to run their own Yahoo-trade fallback."""
+
+
+class QuoteBatch(dict):
+    """``CompositeProvider.get_quotes_batch``'s result: symbol -> Quote, plus
+    the symbols left out because FMP is frozen on them and nothing current
+    replaced it (:class:`FrozenQuoteUnavailable` in the single-symbol path)."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.frozen_unavailable: set = set()
 
 
 # ---------------------------------------------------------------------------
@@ -142,6 +163,10 @@ class Quote:
     # reuse window, :func:`cycle_quote_reuse`) rather than fetched for this
     # call: it is not a vendor latency sample (br005). Not part of equality.
     reused: bool = field(default=False, compare=False, repr=False)
+    # True when this quote stands in for a frozen FMP one. Paper marking and
+    # Quick Trade then apply their own, stricter fallback rule. Not part of
+    # equality.
+    replaces_frozen: bool = field(default=False, compare=False, repr=False)
 
 
 # ---------------------------------------------------------------------------
@@ -993,6 +1018,15 @@ _PER_SHARE_RATIO_FIELDS: Tuple[str, ...] = (
 )
 
 
+def _without_fields(payload: Any, fields: Tuple[str, ...]) -> Any:
+    """``payload`` with ``fields`` removed from its first row (a copy)."""
+    first = _fmp_first_row(payload)
+    if first is None:
+        return payload
+    row = {k: v for k, v in first.items() if k not in fields}
+    return [row] + list(payload[1:]) if isinstance(payload, list) else row
+
+
 def _finite_or_none(value: Any) -> Optional[float]:
     try:
         f = float(value)
@@ -1662,6 +1696,31 @@ class FMPProvider(MarketDataProvider):
         self._quote_tls.unusable = set()
         return found
 
+    def take_frozen_quotes(self) -> set:
+        """Symbols the last batch pass of THIS thread found frozen
+        (:class:`FMPQuoteFrozen`); cleared on read. Empty when none ran."""
+        self._ensure_local_caches()
+        found = getattr(self._quote_tls, "frozen", None) or set()
+        self._quote_tls.frozen = set()
+        return found
+
+    @staticmethod
+    def _frozen_reason(quote: "Quote") -> Optional[str]:
+        """Why ``quote`` is not current, or None. Every FMP quote judged here
+        is also recorded for the frozen-quote report
+        (``data/frozen_quote_detector.py``, which ignores other sources), and a
+        later current quote clears it. Never raises: a rule that cannot be
+        applied reads as not current (CONSTRAINT #6)."""
+        try:
+            from data import frozen_quote_detector, quote_staleness
+
+            cutoff = quote_staleness.stale_quote_cutoff()
+            frozen_quote_detector.observe_quotes({quote.symbol: quote}, cutoff)
+            return quote_staleness.quote_staleness(quote, cutoff)
+        except Exception as exc:  # noqa: BLE001 -- fail closed
+            logger.warning("Quote age check failed for %s: %s", quote.symbol, exc)
+            return f"quote age could not be checked ({exc})"
+
     def get_latest_quote(self, symbol: str, reuse_seconds: Optional[float] = None) -> Quote:
         """Fetch the latest quote via FMP's ``/quote`` endpoint.
 
@@ -1709,7 +1768,7 @@ class FMPProvider(MarketDataProvider):
             if timestamp is None:
                 logger.debug("FMPProvider: %s quote age unknown: %s", symbol, ts_reason)
 
-            return Quote(
+            quote = Quote(
                 symbol=symbol.upper(),
                 price=price,
                 bid=float("nan"),
@@ -1721,6 +1780,10 @@ class FMPProvider(MarketDataProvider):
                 fetched_at=fetched_at,
                 reused=reused,
             )
+            frozen = self._frozen_reason(quote)
+            if frozen is not None:
+                raise FMPQuoteFrozen(f"FMP quote for {symbol} is frozen: {frozen}")
+            return quote
         except MarketDataError:
             raise
         except Exception as exc:  # noqa: BLE001 — converted to MarketDataError below
@@ -1752,6 +1815,8 @@ class FMPProvider(MarketDataProvider):
         # Set on the CALLING thread: CompositeProvider reads it there via
         # take_unusable_quotes(), so workers never touch the thread-local.
         self._quote_tls.unusable = unusable
+        frozen: set = set()
+        self._quote_tls.frozen = frozen
         label = fmp_usage.caller_label()
         # Captured here: pool workers do not inherit the calling thread's
         # context variables, so the cycle reuse window is passed explicitly.
@@ -1765,11 +1830,13 @@ class FMPProvider(MarketDataProvider):
         # anyway (same TTL), so freshness is unchanged.
         shared_cache = getattr(self._quote_tls, "shared_cache", None)
 
-        def _one(sym: str) -> Tuple[str, Optional[Quote], bool]:
+        def _one(sym: str) -> Tuple[str, Optional[Quote], Optional[set]]:
+            # The third item is the set the symbol belongs in when FMP
+            # answered without a quote to serve.
             if shared_cache is not None:
                 hit = shared_cache.get(str(sym).upper())
                 if hit is not None:
-                    return sym, hit, False
+                    return sym, hit, None
             with fmp_usage.attributed_to(label):
                 try:
                     # The keyword only inside a reuse window, so every other
@@ -1779,13 +1846,15 @@ class FMPProvider(MarketDataProvider):
                         self.get_latest_quote(sym, reuse_seconds=reuse)
                         if reuse > 0 else self.get_latest_quote(sym)
                     )
+                except FMPQuoteFrozen:
+                    return sym, None, frozen
                 except FMPQuoteUnusable:
-                    return sym, None, True
+                    return sym, None, unusable
                 except Exception:  # noqa: BLE001 -- dead-letter per symbol, CONSTRAINT #6
-                    return sym, None, False
+                    return sym, None, None
             if shared_cache is not None:
                 shared_cache.put(quote)
-            return sym, quote, False
+            return sym, quote, None
 
         syms = list(symbols)
         workers = min(int(_QUOTE_PASS_WORKERS), len(syms))
@@ -1803,11 +1872,11 @@ class FMPProvider(MarketDataProvider):
                 results = None
         if results is None:
             results = [_one(s) for s in syms]
-        for sym, quote, was_unusable in results:
+        for sym, quote, verdict in results:
             if quote is not None:
                 out[sym.upper()] = quote
-            elif was_unusable:
-                unusable.add(sym.upper())
+            elif verdict is not None:
+                verdict.add(sym.upper())
         return out
 
     def get_quotes_batch(self, symbols: List[str]) -> Dict[str, Quote]:
@@ -1839,6 +1908,8 @@ class FMPProvider(MarketDataProvider):
 
         self._ensure_local_caches()
         self._quote_tls.unusable = set()  # a verdict never outlives its own pass
+        frozen: set = set()
+        self._quote_tls.frozen = frozen
         # Plan fallback: some FMP plans (Starter) refuse /batch-quote with
         # HTTP 402 while serving /quote. batch-quote is in
         # fmp_client.NOT_IN_PLAN_PATHS (measured on this account), so this
@@ -1861,7 +1932,7 @@ class FMPProvider(MarketDataProvider):
                     # missing one, so the symbol is left for the next provider.
                     continue
                 timestamp, ts_reason = parse_fmp_quote_timestamp(row.get("timestamp"))
-                out[sym] = Quote(
+                quote = Quote(
                     symbol=sym,
                     price=price_f,
                     bid=float("nan"),
@@ -1871,6 +1942,10 @@ class FMPProvider(MarketDataProvider):
                     source=self.SOURCE,
                     timestamp_unavailable_reason=ts_reason,
                 )
+                if self._frozen_reason(quote) is not None:
+                    frozen.add(sym)
+                    continue
+                out[sym] = quote
         except Exception as exc:  # noqa: BLE001 -- dead-letter the whole batch, CONSTRAINT #6
             if fmp_client.is_endpoint_out_of_plan("batch-quote"):
                 return self._quotes_one_by_one(symbols)
@@ -2168,6 +2243,23 @@ class FMPProvider(MarketDataProvider):
                 _BETA_DAY_CACHE[key] = beta
         return beta
 
+    def _frozen_payload(self, symbol: str, payload: Any) -> bool:
+        """True when a raw ``/quote`` payload has a usable price that is not
+        current. An unusable payload is not "frozen": it has no price to drop."""
+        row = _fmp_first_row(payload)
+        if row is None:
+            return False
+        price = _usable_fmp_price(row.get("price"))
+        if price is None:
+            return False
+        timestamp, ts_reason = parse_fmp_quote_timestamp(row.get("timestamp"))
+        quote = Quote(
+            symbol=str(symbol).strip().upper(), price=price, bid=float("nan"),
+            ask=float("nan"), timestamp=timestamp, is_stale=not self.IS_REALTIME,
+            source=self.SOURCE, timestamp_unavailable_reason=ts_reason,
+        )
+        return self._frozen_reason(quote) is not None
+
     def get_fundamentals(self, symbol: str) -> Dict[str, Any]:
         """Fetch every FMP fundamentals payload for ``symbol`` and delegate
         all math/scale conversion to ``data.fmp_fundamentals.map_fundamentals``.
@@ -2197,6 +2289,12 @@ class FMPProvider(MarketDataProvider):
             # the age the composite quote cache already tolerates is enough.
             quote_entry = _safe(self._quote_payload_entry, symbol, _quote_reuse_seconds())
             quote, quote_at = (quote_entry[0], quote_entry[1]) if quote_entry is not None else (None, None)
+            # A frozen quote prices nothing: not currentPrice, not the profile
+            # fallback, not the price ratios. FMP still answered (not an outage).
+            quote_answered = quote is not None
+            price_frozen = quote is not None and self._frozen_payload(symbol, quote)
+            if price_frozen:
+                quote, quote_at = None, None
             # Slow-moving endpoints: cached for FUNDAMENTALS_STATIC_TTL_SECONDS
             # (dividends: FMP_DIVIDENDS_STATIC_TTL_SECONDS), memory + disk, so a
             # quote/TTM refresh does not refetch them.
@@ -2236,8 +2334,8 @@ class FMPProvider(MarketDataProvider):
                     ttl = 0.0
                 if quote is not None and quote_at is not None and 0 <= _wall_clock() - quote_at <= ttl:
                     return quote, quote_at
-                entry = _safe(self._quote_payload_entry, s, ttl)
-                if entry is None:
+                entry = None if price_frozen else _safe(self._quote_payload_entry, s, ttl)
+                if entry is None or self._frozen_payload(s, entry[0]):
                     return None, None
                 return entry[0], entry[1]
 
@@ -2256,6 +2354,11 @@ class FMPProvider(MarketDataProvider):
                         ratios_ttm, ratios_cached = refetched, False
             if ratios_cached:
                 ratios_ttm = self._refresh_cached_ratios(ratios_ttm, quote, ratios_check)
+            if price_frozen:
+                profile = _without_fields(profile, ("price",))
+                ratios_ttm = _without_fields(
+                    ratios_ttm, _PRICE_SCALED_RATIO_FIELDS + _PRICE_INVERSE_RATIO_FIELDS
+                )
             # income-statement-ttm is not on this plan (measured 402s; it is in
             # fmp_client.NOT_IN_PLAN_PATHS), so it is not requested at all:
             # map_fundamentals takes trailing EPS from ratios-ttm's
@@ -2277,7 +2380,7 @@ class FMPProvider(MarketDataProvider):
             # return {} and let the chain fall back.
             km_fresh = key_metrics_ttm is not None and not km_cached
             ratios_fresh = ratios_ttm is not None and not ratios_cached
-            if quote is None and not km_fresh and not ratios_fresh:
+            if not quote_answered and not km_fresh and not ratios_fresh:
                 logger.warning(
                     "FMPProvider.get_fundamentals(%s): quote, key-metrics-ttm and "
                     "ratios-ttm all failed -- returning empty so the fallback "
@@ -2826,7 +2929,25 @@ class _QuoteCache:
     def __init__(self, ttl_seconds: int = 30) -> None:
         self._ttl = ttl_seconds
         self._store: Dict[str, tuple[Quote, float]] = {}
+        # symbol -> monotonic time no provider had a current quote for it.
+        self._none_current: Dict[str, float] = {}
         self._lock = threading.Lock()
+
+    def put_none_current(self, symbol: str) -> None:
+        """FMP is frozen on ``symbol`` and no fallback had a current quote.
+        Kept for the quote TTL so a fast caller does not re-request both."""
+        with self._lock:
+            self._none_current[symbol] = time.monotonic()
+
+    def none_current(self, symbol: str) -> bool:
+        with self._lock:
+            at = self._none_current.get(symbol)
+            if at is None:
+                return False
+            if time.monotonic() - at > self._ttl:
+                self._none_current.pop(symbol, None)
+                return False
+            return True
 
     def get(self, symbol: str) -> Optional[Quote]:
         """Return the cached Quote or None if absent / expired."""
@@ -2864,11 +2985,13 @@ class _QuoteCache:
         """Remove a symbol's entry (e.g. after a failed trade)."""
         with self._lock:
             self._store.pop(symbol, None)
+            self._none_current.pop(symbol, None)
 
     def clear(self) -> None:
         """Wipe all cached quotes (e.g. on session restart)."""
         with self._lock:
             self._store.clear()
+            self._none_current.clear()
 
 
 class _BarsCache:
@@ -3241,6 +3364,8 @@ class CompositeProvider(MarketDataProvider):
 
         provider = self._effective_quote_provider
         if isinstance(provider, FMPProvider):
+            if self._cache.none_current(sym):
+                raise FrozenQuoteUnavailable(f"No current quote for {sym} (FMP quote frozen)")
             quote = self._get_quote_via_fmp_chain(sym)
         else:
             # ORIGINAL PATH — byte-identical to pre-FMP behavior when
@@ -3316,18 +3441,20 @@ class CompositeProvider(MarketDataProvider):
         if not symbols:
             return {}
         upper_symbols = [s.upper() for s in symbols]
-        out: Dict[str, Quote] = {}
+        out = QuoteBatch()
         missing: List[str] = []
+        provider = self._effective_quote_provider
+        is_fmp = isinstance(provider, FMPProvider)
         for sym in upper_symbols:
             cached = self._cache.get(sym)
             if cached is not None:
                 out[sym] = cached
+            elif is_fmp and self._cache.none_current(sym):
+                out.frozen_unavailable.add(sym)
             else:
                 missing.append(sym)
 
         if missing:
-            provider = self._effective_quote_provider
-            is_fmp = isinstance(provider, FMPProvider)
             if is_fmp:
                 provider._ensure_local_caches()
                 provider._quote_tls.shared_cache = self._cache
@@ -3340,6 +3467,9 @@ class CompositeProvider(MarketDataProvider):
             # second FMP /quote seconds later returns the same answer (FMP PR 8).
             unusable = (
                 provider.take_unusable_quotes() if isinstance(provider, FMPProvider) else set()
+            )
+            frozen = (
+                provider.take_frozen_quotes() if isinstance(provider, FMPProvider) else set()
             )
             for sym, quote in fetched.items():
                 # The FMP pass already stored each quote as it arrived (or
@@ -3356,13 +3486,19 @@ class CompositeProvider(MarketDataProvider):
                 # chain. A WHOLE-batch failure (nothing fetched) means FMP is
                 # down or rate-limiting: go straight to yfinance
                 # instead of issuing N more FMP requests.
-                include_fmp = bool(fetched)
+                include_fmp = bool(fetched) or bool(frozen)
                 for sym in still_missing:
+                    is_frozen = sym.upper() in frozen
                     try:
                         quote = self._get_quote_via_fmp_chain(
-                            sym, include_primary=include_fmp and sym.upper() not in unusable
+                            sym,
+                            include_primary=include_fmp and not is_frozen
+                            and sym.upper() not in unusable,
+                            **({"require_current": True} if is_frozen else {}),
                         )
                     except MarketDataError as exc:
+                        if isinstance(exc, FrozenQuoteUnavailable):
+                            out.frozen_unavailable.add(sym.upper())
                         logger.warning(
                             "CompositeProvider: batch fallback chain also "
                             "failed for %s (%s); leaving it out of the "
@@ -3445,7 +3581,9 @@ class CompositeProvider(MarketDataProvider):
         tail.append(YFinanceProvider())
         return tail
 
-    def _get_quote_via_fmp_chain(self, sym: str, *, include_primary: bool = True) -> Quote:
+    def _get_quote_via_fmp_chain(
+        self, sym: str, *, include_primary: bool = True, require_current: bool = False
+    ) -> Quote:
         """Ordered-chain quote fetch used ONLY when ``self._quote_provider``
         is an ``FMPProvider`` (i.e. ``MARKET_DATA_PROVIDER=fmp``).
 
@@ -3461,7 +3599,14 @@ class CompositeProvider(MarketDataProvider):
         module-level ``_PROVIDER_SERVE_COUNTS[("quote", source)]`` counter is
         bumped on success. Every fallback step logs a WARNING naming the
         provider, the symbol, and the exception — never DEBUG/INFO — so a
-        silent fallback can never masquerade as success.
+        silent fallback can never masquerade as success. The one exception is a
+        frozen FMP quote, which the frozen-quote report already warns about once
+        a day per symbol.
+
+        A frozen FMP quote (:class:`FMPQuoteFrozen`, or ``require_current`` from
+        the batch that found it) holds every substitute to the same age rule:
+        an older or undated one is no quote (CONSTRAINT #4), and that answer is
+        remembered for the quote TTL.
         """
         # include_primary=False skips FMP itself and goes straight to the
         # fallback tail -- used by get_quotes_batch after a WHOLE-batch FMP
@@ -3475,6 +3620,10 @@ class CompositeProvider(MarketDataProvider):
             source = str(getattr(provider, "SOURCE", type(provider).__name__.lower()))
             try:
                 quote = provider.get_latest_quote(sym)
+            except FMPQuoteFrozen as exc:
+                require_current, last_exc = True, exc
+                logger.debug("CompositeProvider: %s; trying next in chain.", exc)
+                continue
             except Exception as exc:  # defense-in-depth; providers already dead-letter internally
                 last_exc = exc
                 logger.warning(
@@ -3483,10 +3632,21 @@ class CompositeProvider(MarketDataProvider):
                     source, sym, exc,
                 )
                 continue
+            if require_current:
+                stale = FMPProvider._frozen_reason(quote)
+                if stale is not None:
+                    last_exc = MarketDataError(f"{source} quote is not current either: {stale}")
+                    logger.warning("CompositeProvider: %s: %s.", sym, last_exc)
+                    continue
+                quote = _dc_replace(quote, replaces_frozen=True)
             _bump_provider_serve_count("quote", source)
             return quote
 
-        raise MarketDataError(
+        error: type = MarketDataError
+        if require_current:
+            self._cache.put_none_current(sym)
+            error = FrozenQuoteUnavailable
+        raise error(
             f"All quote providers in the FMP fallback chain failed for {sym}: {last_exc}"
         ) from last_exc
 
