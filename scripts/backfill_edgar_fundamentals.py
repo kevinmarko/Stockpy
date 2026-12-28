@@ -249,10 +249,20 @@ def _process_one(symbol: str, store: HistoricalStore, since: str, recompute: boo
                 or (d not in priced and traded is not None and pd.notna(traded.price_on(d)))
             ]
 
+        # The filer's share count at every filed date, also before ``since``: each
+        # is checked against the ones before it.
+        all_dates = get_all_filed_dates(facts, "")
+        counts = [edgar_fundamentals.extract_shares(facts, d) for d in all_dates] if pending else []
+
         for report_date in pending:
             price = traded.price_on(report_date) if traded is not None else float("nan")
 
-            shares = edgar_fundamentals.extract_shares(facts, report_date)
+            at = all_dates.index(report_date)
+            shares = counts[at]
+            if shares > 0 and not edgar_fundamentals.share_count_plausible(shares, counts[:at]):
+                logger.warning("%s %s: share count %.6g does not fit its earlier filings; market value, "
+                               "P/B and yield left blank.", symbol, report_date, shares)
+                shares = float("nan")
 
             ratios = edgar_fundamentals.compute_pit_ratios(facts, report_date, price, shares)
             store.upsert_fundamentals_pit(
