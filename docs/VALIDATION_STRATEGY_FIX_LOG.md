@@ -4607,3 +4607,72 @@ Fixed in the backfill; no threshold changed and nothing was re-run. Recompute th
 recorded before that for `dividend_yield_edgar_pit`, `deep_value_edgar_pit`, `value_quality_edgar_pit`,
 the signal-replay family and `lgbm_ranker` may rest on the wrong values.
 Detail: [`known_issues/edgar_adjusted_price_ratios_2026_12.md`](known_issues/edgar_adjusted_price_ratios_2026_12.md).
+
+## 2026-12-28 — Full re-run after the maths, pairs and SEC filing fixes: 28 of 37 pass (27 before)
+
+The re-run the three entries above were waiting for, run offline from a frozen data package on the operator's second
+Mac: commit `3acf7be3`, Python 3.12.16 (the package was built with 3.12.12), prices through 2026-12-18, 52.8 minutes,
+no errors. The 16 "fast" strategies match a run of the same package on the live Mac exactly; the other 21 have no
+second run. The package did not pin 9 `runtime_flags.json` overrides it read (Robinhood, scheduling, preflight,
+`SIZING_CAP_ALERT_ENABLED`, `SNEQR_LIVE_QUALITY_FACTS_ENABLED`).
+
+**These are not stored validation results.** Nothing was written to the validation database, so what the app shows is
+unchanged and still on the old basis. The `docs/signals/*.md` verdicts move when the stored re-run happens. Commits
+after `3acf7be3` are not included.
+
+"Passed before" is the latest earlier result (reports of 2026-12-12 and 2026-12-19). The raw run shows 29 of 37;
+**the count is 28** because `forecast_direction_arima_hw` fails once one symbol with untradeable closes is removed
+([`known_issues/thin_volume_bars_forecast_direction_2026_12.md`](known_issues/thin_volume_bars_forecast_direction_2026_12.md)).
+
+| Strategy | Sharpe before | Sharpe after | DSR before | DSR after | PBO after | Max DD after | Passed before | Passes after |
+|---|---|---|---|---|---|---|---|---|
+| aroon_trend | 0.648 | 0.656 | 0.998 | 0.998 | 0.000 | 0.119 | yes | yes |
+| coppock_momentum | 0.593 | 0.597 | 0.989 | 0.989 | 0.156 | 0.156 | yes | yes |
+| cross_sectional_momentum | 0.971 | 0.940 | 1.000 | 1.000 | 0.533 | 0.155 | no | no |
+| deep_value_edgar_pit | 0.492 | 0.435 | 0.989 | 0.979 | 0.000 | 0.258 | no | no |
+| dividend_yield_edgar_pit | 0.575 | 0.507 | 0.996 | 0.991 | 0.000 | 0.192 | yes | yes |
+| forecast_direction_arima_hw | 0.606 | 0.677 | 0.916 | 0.989 | 0.000 | 0.175 | no | **yes, see note** |
+| garch_vol_target | 0.737 | 0.759 | 0.999 | 1.000 | 0.289 | 0.131 | yes | yes |
+| lgbm_ranker | 0.276 | 0.233 | 0.748 | 0.713 | 0.000 | 0.088 | no | no |
+| macd_trend | 0.526 | 0.489 | 0.932 | 0.893 | 0.044 | 0.154 | no | no |
+| macro_regime_pit | 0.764 | 0.772 | 1.000 | 1.000 | 0.000 | 0.129 | yes | yes |
+| multifactor_lowvol_size | 0.994 | 1.055 | 1.000 | 1.000 | 0.000 | 0.140 | yes | yes |
+| pairs_trading | -0.830 | -0.278 | 0.000 | 0.131 | 0.000 | 0.006 | no | no |
+| paper_rules_family | 0.844 | 0.858 | 1.000 | 1.000 | 0.311 | 0.092 | no | **yes** |
+| paper_rules_naive_sma200_vix | 0.690 | 0.709 | 0.999 | 0.999 | 0.000 | 0.159 | yes | yes |
+| paper_rules_no_regime | 0.777 | 0.747 | 1.000 | 0.999 | 0.000 | 0.169 | yes | yes |
+| paper_rules_v0_hmm_raw | 0.756 | 0.770 | 1.000 | 1.000 | 0.000 | 0.123 | yes | yes |
+| paper_rules_v0x_hmm_raw_runup | 0.769 | 0.746 | 1.000 | 0.999 | 0.000 | 0.122 | yes | yes |
+| paper_rules_v1_hmm_calibrated | 0.719 | 0.759 | 0.999 | 1.000 | 0.000 | 0.145 | yes | yes |
+| paper_rules_v2_caps | 0.768 | 0.807 | 1.000 | 1.000 | 0.000 | 0.120 | yes | yes |
+| paper_rules_v3_caps_stop | 0.715 | 0.734 | 0.999 | 0.999 | 0.000 | 0.120 | yes | yes |
+| paper_rules_v3r_raw_caps_stop | 0.844 | 0.858 | 1.000 | 1.000 | 0.000 | 0.092 | yes | yes |
+| paper_rules_v3rx_raw_caps_stop_runup | 0.831 | 0.816 | 1.000 | 1.000 | 0.000 | 0.095 | yes | yes |
+| paper_rules_v3x_caps_stop_runup | 0.663 | 0.744 | 0.998 | 0.999 | 0.000 | 0.120 | yes | yes |
+| relative_strength_xsec | 0.908 | 0.803 | 1.000 | 1.000 | 0.000 | 0.164 | yes | yes |
+| rsi14_extremes | 0.436 | 0.454 | 0.937 | 0.951 | 0.000 | 0.124 | no | no |
+| rsi2_mean_reversion | 0.575 | 0.454 | 0.995 | 0.980 | 0.000 | 0.087 | yes | **no** |
+| sector_quality_rank | 0.936 | 0.944 | 1.000 | 1.000 | 0.000 | 0.195 | yes | yes |
+| signal_replay_balanced_blend | 0.868 | 0.769 | 1.000 | 1.000 | 0.000 | 0.165 | yes | yes |
+| signal_replay_weighting_ablate_xsec | 0.838 | 0.723 | 1.000 | 0.999 | 0.000 | 0.170 | yes | yes |
+| signal_replay_weighting_ablate_xsec_rs | 0.852 | 0.710 | 1.000 | 0.999 | 0.000 | 0.169 | yes | yes |
+| signal_replay_weighting_dynamic_ic | 0.865 | 0.747 | 1.000 | 0.999 | 0.000 | 0.168 | yes | yes |
+| signal_replay_weighting_family | 0.868 | 0.770 | 1.000 | 1.000 | 0.200 | 0.165 | no | **yes** |
+| signal_replay_weighting_half_xsec | 0.857 | 0.723 | 1.000 | 0.999 | 0.000 | 0.167 | yes | yes |
+| signal_replay_weighting_static | 0.868 | 0.770 | 1.000 | 1.000 | 0.000 | 0.165 | yes | yes |
+| sortino_drawdown | 0.646 | 0.640 | 0.971 | 0.972 | 0.068 | 0.175 | yes | yes |
+| timeseries_momentum | 0.502 | 0.490 | 0.988 | 0.987 | 0.000 | 0.174 | yes | **no** |
+| value_quality_edgar_pit | 0.426 | 0.567 | 0.977 | 0.996 | 0.000 | 0.271 | no | **yes** |
+
+**Verdict changes that stand:**
+
+| Strategy | Change | Attribution |
+|---|---|---|
+| `rsi2_mean_reversion` | pass to FAIL (Sharpe 0.575 to 0.454) | LIKELY the cost fix: turnover typed 0.01, measured 0.064 |
+| `timeseries_momentum` | pass to FAIL (Sharpe 0.502 to 0.490) | LIKELY the cost fix: typed 0.005, measured 0.022. It sat on the line |
+| `value_quality_edgar_pit` | FAIL to pass (Sharpe 0.426 to 0.567, MaxDD 27.1%) | UNPROVEN. The cost saving (typed 0.01, measured 0.0036) is too small; the SEC price fix (#1821) is the first suspect |
+| `paper_rules_family` | FAIL to pass (PBO 0.533 to 0.311) | Not investigated. Selected variant V3R. It does not validate the live paper settings |
+| `signal_replay_weighting_family` | FAIL to pass (PBO 0.844 to 0.200) | Not investigated. `SignalReplay_Static_TopHalf` chosen on all 45 paths |
+
+All seven `signal_replay` strategies lost about 0.10 to 0.14 Sharpe, in line with the measured turnover of 0.174 a day
+against the registered 0.06. No threshold was changed.
