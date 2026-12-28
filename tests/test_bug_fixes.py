@@ -255,7 +255,7 @@ class TestMomentumEarlyReturnNaN:
     BUG-4: calculate_momentum_metrics() returned 0.0 for all ROC columns when
     len(df) < 253. A 0.0 ROC is fabricated data — it looks like a perfectly
     flat-momentum stock rather than "insufficient history". Constraint #4.
-    After the fix the early-return branch sets all columns to NaN.
+    Each column is NaN until its own window is full.
     """
 
     def _short_df(self, n: int = 100) -> pd.DataFrame:
@@ -280,7 +280,7 @@ class TestMomentumEarlyReturnNaN:
 
     def test_realized_vol_is_nan_for_short_history(self):
         pe = ProcessingEngine()
-        df = self._short_df(100)
+        df = self._short_df(61)
         out = pe.calculate_momentum_metrics(df)
         assert pd.isna(out["Realized_Vol_60D"].iloc[-1])
 
@@ -300,9 +300,9 @@ class TestMomentumEarlyReturnNaN:
 
     def test_technical_metrics_surfaces_nan_realized_vol_for_short_series(self):
         """calculate_technical_metrics propagates NaN Realized_Vol_60D for tickers
-        with fewer than 253 bars — confirming the full-stack fix."""
+        with fewer than 62 bars — confirming the full-stack fix."""
         pe = ProcessingEngine()
-        short_df = self._short_df(100)
+        short_df = self._short_df(40)
         raw = {"AAPL": short_df}
         result = pe.calculate_technical_metrics(raw)
         rv = result["AAPL"]["Realized_Vol_60D"]

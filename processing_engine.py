@@ -945,11 +945,7 @@ class ProcessingEngine:
         real downstream consumers). All use .shift(1) to guarantee no lookahead.
         Also computes realized 60-day volatility and Momentum_Vol_Scaled.
         """
-        if df.empty or len(df) < 253:
-            # BUG-FIX: was 0.0 — but 0% momentum is a FABRICATED value for
-            # securities with insufficient history. Downstream signal modules
-            # (CrossSectionalMomentum, TimeSeriesMomentum) must see NaN and
-            # treat these as "no opinion", not "flat". Constraint #4.
+        if df.empty:
             _nan = float('nan')
             df['ROC_12M'] = _nan
             df['ROC_6M'] = _nan
@@ -957,6 +953,9 @@ class ProcessingEngine:
             df['Momentum_Vol_Scaled'] = _nan
             return df
 
+        # No shared length floor: each shift/rolling window below is NaN until
+        # it has its own history (ROC_12M 254 bars, ROC_6M 128, vol 62), so a
+        # young name keeps its short measures and never a fabricated 0.0.
         df = df.sort_index()
 
         # 1. Trailing returns (without skip) shifted by 1 to guarantee no lookahead
@@ -976,8 +975,8 @@ class ProcessingEngine:
         # Momentum Vol Scaled = ROC_12M * (0.10 / realized_vol_60d)
         # Handle zero or NaN volatility safely -- NaN (never a fabricated 0.0)
         # when the scaled value cannot genuinely be computed (CONSTRAINT #4):
-        # a ticker with <60 days of history should read as "no opinion", not
-        # "flat momentum".
+        # a ticker without 12 months of history should read as "no opinion",
+        # not "flat momentum".
         df['Momentum_Vol_Scaled'] = np.where(
             (realized_vol_60d > 0) & (df['ROC_12M'].notna()) & (realized_vol_60d.notna()),
             df['ROC_12M'] * (0.10 / realized_vol_60d),

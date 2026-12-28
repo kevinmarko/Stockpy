@@ -37,7 +37,8 @@ def fmp(monkeypatch):
     counts: dict = {}
     payloads = {
         "quote": [{"price": 100.0, "marketCap": 2_000_000.0}],
-        "profile": [{"companyName": "Apple", "sector": "Technology", "marketCap": 1_500_000.0}],
+        "profile": [{"companyName": "Apple", "sector": "Technology", "marketCap": 1_500_000.0,
+                     "country": "US"}],
         "key_metrics_ttm": [{"returnOnEquityTTM": 0.2}],
         "ratios_ttm": [{"priceToEarningsRatioTTM": 20.0, "netIncomePerShareTTM": 5.0,
                         "priceToBookRatioTTM": 4.0, "bookValuePerShareTTM": 25.0,

@@ -73,9 +73,9 @@ logic. The Sahm reading is the live ``macro_engine.sahm_series_from_unrate``
 formula, visible only from the end of the month after its reference month
 (``_sahm_from_unrate``, shared with ``signal_replay_balanced_blend``).
 Two documented v1 caveats (see ``_build_macro_regime_adapter``'s own
-docstring): the HMM regime-downgrade overlay is not replayed, and sector is a
-CURRENT snapshot (``_load_ticker_sectors``, ``forecasting/data/ticker_sectors.csv``)
-applied across the full backtest history.
+docstring): the HMM regime-downgrade overlay is not replayed, and the live
+module's sector rotation is not replayed either (the scored portfolio uses no
+sector labels).
 
 Narrower forecast-direction proxy (Forecast Aligned)
 --------------------------------------------------------
@@ -4665,8 +4665,7 @@ STRATEGY_REGISTRY: Dict[str, Tuple[Callable, float, Union[List[str], Callable[[]
     ),
     # Real point-in-time macro-regime reconstruction (see
     # _build_macro_regime_adapter's docstring for the full honesty contract:
-    # real MacroEconomicDTO reuse, HMM-downgrade-excluded v1 scope, and the
-    # documented "Consumer Staples" vs "Consumer Defensive" fidelity note).
+    # real MacroEconomicDTO reuse and HMM-downgrade-excluded v1 scope).
     "macro_regime_pit": (_build_macro_regime_adapter, 0.02, _spy_plus_wide_universe),
     # Narrower ARIMA+Holt-Winters forecast-direction proxy (see
     # _build_forecast_direction_adapter's docstring for the full honesty

@@ -10,8 +10,8 @@ a real point-in-time backtest that reconstructs the live `dto_models.MacroEconom
 `.killSwitch` classification at every historical date from persisted FRED history (VIXCLS, T10Y2Y,
 BAMLH0A0HYM2, UNRATE) — the module's inputs (yield curve, HY spreads, VIX, Sahm Rule) are no longer
 "not price/volume-only, so no honest backtest exists"; two v1 caveats remain documented in the
-adapter's own docstring: the HMM regime-downgrade overlay is not replayed, and sector is a current
-snapshot applied across the full backtest history. See `docs/plans/AUTOPILOT_PLAN.md`.
+adapter's own docstring: the HMM regime-downgrade overlay is not replayed, and the sector rotation is
+not replayed either (the scored portfolio uses no sector labels). See `docs/plans/AUTOPILOT_PLAN.md`.
 
 ---
 
@@ -44,7 +44,10 @@ compared to starting with the macro environment and working down.
 | `market_regime == "CREDIT EVENT"` | −25 pts | HY OAS > 6% |
 | `killSwitch == True` | Additional −5 pts | Sahm ≥ 0.5 OR VIX > 30 |
 | Sector = Financials/Real Estate + RECESSION/CREDIT EVENT | Additional −15 pts | Structural exposure |
-| Sector = Consumer Staples/Healthcare + RECESSION | Additional +10 pts | Defensive premium |
+| Sector = Consumer Defensive or Consumer Staples, or Healthcare + RECESSION/CREDIT EVENT | Additional +10 pts | Defensive premium |
+
+FMP and Yahoo call staples "Consumer Defensive". GICS calls them "Consumer Staples". Both count.
+Until 2026-12 only "Consumer Staples" matched, so staples got no premium in live scoring.
 
 **Normalization:** raw points divided by 45.0 → score ∈ [−1, +1].
 

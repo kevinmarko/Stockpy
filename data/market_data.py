@@ -558,12 +558,19 @@ class YFinanceProvider(MarketDataProvider):
         """
         try:
             import yfinance as yf  # type: ignore
+            from data.per_share_currency import currencies_match
             from dto_models import normalize_yfinance_dividend_yield
 
-            info = yf.Ticker(symbol).info or {}
+            info = dict(yf.Ticker(symbol).info or {})
+            # A foreign company's per-share values are in its home currency,
+            # the price is not. Funds report no statement currency.
+            if (info and info.get("quoteType") not in ("ETF", "MUTUALFUND")
+                    and currencies_match(info.get("currency"), info.get("financialCurrency")) is not True):
+                for key in ("trailingEps", "bookValue", "trailingPE", "priceToBook"):
+                    info[key] = float("nan")
             # yfinance returns dividendYield as a PERCENT; normalise to the
             # fraction the platform uses. See the helper.
-            return normalize_yfinance_dividend_yield(dict(info))
+            return normalize_yfinance_dividend_yield(info)
         except Exception as exc:
             logger.warning(
                 "YFinanceProvider.get_fundamentals(%s) failed: %s — returning empty dict",
@@ -880,6 +887,8 @@ class YahooFundamentalsProvider:
                 market_returns=market_returns,
                 sector=sector,
                 company_name=company_name,
+                price_currency=info.get("currency"),
+                financial_currency=info.get("financialCurrency"),
             )
         except Exception as exc:  # noqa: BLE001 — dead-letter, never raise
             logger.warning(

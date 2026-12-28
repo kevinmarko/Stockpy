@@ -405,3 +405,14 @@ Shown in the webapp: Strategy Report Card → Rule testing (read-only).
   is also unavailable (net-of-cost returns slightly lower than an FMP-priced fill of a large cap). Unchanged:
   the arms, metric, read point, decision rule, hard stop and the shadow read. Nothing above is edited by this
   note.
+- 2026-12-28 (**three input fixes in live scoring; disclosure only, no S2 outcome was looked at**):
+  - *What changed in live scoring.* (1) A foreign company's earnings and book value per share are now in the currency
+    of its price, or unavailable; before, they were in the home currency, so `graham_value` saw a US-listed
+    foreign company as far too cheap (`docs/known_issues/foreign_company_per_share_currency_2026_12.md`).
+    (2) `macro_regime` recognises "Consumer Defensive" as staples. (3) `multifactor` now has 60-day volatility
+    for stocks with 62 to 252 days of history; before it was blank. Volatility is ranked across all names, so every
+    name's low-volatility part can move a little. 6-month return is filled in for the same stocks (from 128 days),
+    but only trade-quality models read it, and none is deployed.
+  - *What it means here.* The mix of main_pipeline entries can shift from the deploy on. Every arm of an entry shares
+    that entry, so the paired comparison is unaffected.
+  - *Unchanged.* The arms, metric, read point, decision rule, hard stop and the shadow read.

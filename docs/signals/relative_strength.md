@@ -61,7 +61,7 @@ longer SPY period: a 63-bar stock up 5% against SPY up 35% over two years (3% ov
 |---------|-----------|
 | SPY data unavailable | RS cannot be computed → score = 0.0. SPY is always fetched by `macro_engine.py` for HMM inputs, so this failure is rare. |
 | SPY missing on the paper pipeline (`StrategyEvalStep`) | Fixed 2026-11-17 (scoring-parity Phase 2, reason A): the vectorized input builder filled the NaN `RS vs SPY` with 0.0, which scored "-10 Underperforming S&P 500 (RS: 0.0)" for EVERY symbol in a cycle whose SPY fetch failed (a universe-wide −10 that pushed HOLDs toward RISK REDUCE exits). It now stays NaN on both scoring paths → 0.0, as the row above says. |
-| Stock listed < 12 months ago | RS = NaN → score = 0.0. `calculate_momentum_metrics()` returns NaN explicitly (not 0) when fewer than 253 bars are available. |
+| Stock listed < 12 months ago | RS = NaN → score = 0.0. `RS vs SPY` is measured over the stock's own dates (see below); the 12-month measures from `calculate_momentum_metrics()` are NaN, not 0, below 254 bars. |
 | RS exactly 0.0 | Score = 0.0 — tied with market, no directional signal. |
 | Stock and SPY windows differ (short-history stock, SPY gap on the stock's first date) | SPY's return is measured over the stock's own first..last dates, using SPY's close on or before each. Fixed 2026-11-18; tests: `tests/test_processing_engine.py::TestCalculateTechnicalMetrics::test_rs_vs_spy_*`. |
 | SPY starts after the stock's first date, or SPY and the stock share no dates | RS = NaN → score = 0.0 (unmeasured), never SPY's stale flat return. |

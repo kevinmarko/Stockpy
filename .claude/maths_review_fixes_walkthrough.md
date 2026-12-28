@@ -38,3 +38,23 @@ two stop tests fail when the stop is moved back to the fill bar.
 on the Mac, after PR 5, with a before and after table.
 
 **Checks.** The gate's table is in the PR.
+
+## PR 3: foreign companies, live scores and watch alerts
+
+**Problems.** TSM reports earnings in Taiwan dollars and trades in US dollars. Dividing one by the other made its Graham
+value $3,875 against a $348 price. Smaller faults: the staples premium missed one vendor's label, momentum and
+volatility were blank for young stocks, and a watch alert was lost when a symbol missed one cycle.
+
+**Change.** `data/per_share_currency.py` compares the reported per-share value with price ÷ ratio. When they agree within
+5% nothing changes. When they do not, the price-currency value is used, but only from the live quote price; otherwise
+the value is blank.
+
+**What review changed.** The first version could price a foreign name from an old cached profile price, and the study notes
+named a module that does not exist and a return that module does not read. Both are fixed.
+
+**Proof.** `tests/test_maths_review_{foreign_currency,live_scores_alerts}_2026_12.py`; US values are byte-identical.
+
+**Effect.** Scores of foreign and young stocks can change from the deploy on. Foreign companies with losses or negative
+equity show a blank value. The running studies have dated notes; no arm, metric or read date changes.
+
+**Checks.** The gate's table is in the PR.

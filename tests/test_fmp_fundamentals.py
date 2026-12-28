@@ -48,7 +48,7 @@ def _quote(price=150.0):
 def _profile(price=150.0, market_cap=1_500_000.0, sector="Technology", name="Test Co"):
     return [{
         "symbol": "TEST", "companyName": name, "sector": sector,
-        "marketCap": market_cap, "price": price,
+        "marketCap": market_cap, "price": price, "country": "US",
     }]
 
 
