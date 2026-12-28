@@ -1761,7 +1761,7 @@ reads only the saved files, so it cannot show a comparison early. What a row can
 |---|---|
 | "this date has arrived and no read is saved yet" | Normal until the next 02:30 ET pass. If it persists, look for a `read_waiting` or `fidelity_overdue` event |
 | "the 3-month read failed; ... once the clock is restarted" | No next date exists until you run the `--restart` above |
-| "Unreadable" | The saved file is damaged or not in the expected shape. Do not delete or edit it; report it |
+| "Unreadable" | A saved file is damaged, or `OUTPUT_DIR/lab_studies` cannot be read (the card says which). Do not delete or edit a read; report it |
 
 **Turn the lab's trading off:** `LAB_SLEEVES_ENABLED=false` (Paper Broker screen, "Paper-lab ledger"
 group, or `.env`); positions are held, targets, marks and stops keep running. **Roll back:** revert

@@ -23,6 +23,7 @@ from tests.test_paper_study_reads import (
     GROUP,
     START,
     Store,
+    a1_exposed,
     a1_marks,
     daily_marks,
     out,  # noqa: F401
@@ -31,7 +32,7 @@ from tests.test_paper_study_reads import (
     weekday,
     write,
 )
-from tests.test_pilots_lab_scoreboard import MODULE_TARGETS, _a1, _hub, _row, _rule_studies
+from tests.test_pilots_lab_scoreboard import MODULE_TARGETS, _a1, _hub, _o1, _row, _rule_studies
 
 STUDY = next(s for s in lr.LAB_STUDIES if s.group == GROUP)
 RECORD = {"trades": True, "start": START.isoformat(), "edge_read": EDGE.isoformat(), "fidelity_read": "2027-04-01",
@@ -67,8 +68,8 @@ def test_before_any_saved_read_nothing_is_shown_and_both_dates_stand(tmp_path):
         "2027-04-01", "fidelity read", EDGE.isoformat())
     assert [r["kind"] for r in row["reads"]] == ["fidelity read", "edge read"]
     loaded = load(tmp_path)
-    assert loaded["a1"] == {"saved": [], "final": False, "second_look": False}
-    assert loaded["o1"] == {"saved": [], "final": False, "second_look": False}
+    assert loaded["a1"] == {"saved": [], "final": False, "second_look": False, "unreadable": False}
+    assert loaded["o1"] == {"saved": [], "final": False, "second_look": False, "unreadable": False}
 
 
 def test_a_date_that_has_arrived_without_a_saved_read_says_so(tmp_path):
@@ -105,7 +106,7 @@ def test_a_restart_gives_both_dates_and_the_second_read_is_shown_beside_the_firs
     restarted = fail_then_restart(world)
     info = group(world.out)
     moved = EDGE + (date.fromisoformat(restarted["from"]) - FID_START)
-    assert info["due"] == {"fidelity": restarted["read_date"], "edge": moved.isoformat()} and info["moved"] is True
+    assert info["due"] == {"fidelity": restarted["read_date"], "edge": moved.isoformat()} and info["why"] == "moved by the clock restart"
     second_window(world, [("BBB", "buy", 10.0)])
     world.run(date(2027, 7, 8))
     info = group(world.out)
@@ -146,6 +147,7 @@ def test_an_inconclusive_edge_read_is_due_again_a_year_later(out, monkeypatch): 
     reader(out, EDGE).run()
     info = group(out)
     assert info["saved"][-1]["label"] == "Inconclusive" and info["due"]["edge"] == "2028-11-30"
+    assert "inconclusive" in info["why"] and "restart" not in info["why"]  # no clock was restarted
     reader(out, EDGE.replace(year=2028)).run()
     info = group(out)
     assert info["saved"][-1]["title"] == "12-month read, reading 2" and info["due"]["edge"] == "2029-11-30"
@@ -206,7 +208,7 @@ def test_an_inconclusive_a1_first_look_moves_the_target_to_504(tmp_path):
     info = load(tmp_path)["a1"]
     assert info["final"] is False and info["second_look"] is True
     assert info["saved"][0]["label"] == "Inconclusive" and "A second look follows." in info["saved"][0]["headline"]
-    status = _a1(usable=252, needed=252)
+    status = _a1(marked_sessions=252)
     row = _row(board(tmp_path, noon(days[-1]), payloads={"agent_paper": status}), "standalone_study", "A1")
     assert row["status"] == "collecting" and "504" in row["status_reason"]
 
@@ -248,3 +250,85 @@ def test_a_final_edge_read_never_hides_a_pause_or_an_unreadable_ledger(status, e
     row["status"] = status
     sb._apply_paper_reads(row, {"saved": [{"kind": "edge"}], "edge_outcome": "drop", "due": None}, "2027-12-01")
     assert row["status"] == expected
+
+
+@pytest.mark.parametrize("reading", [1, 2])
+def test_an_unreadable_edge_read_never_says_every_read_is_saved(out, monkeypatch, reading):  # noqa: F811
+    from scripts import lab_guards
+
+    monkeypatch.setattr(lab_guards, "guard_report", lambda *a, **k: {"groups": {GROUP: {
+        "holm": {"passes": False}, "lottery": {"passes": True, "measurable": True}}}})
+    write(pr.read_file(out, GROUP), {"passes": True, "window_start": START.isoformat(), "window_end": "2027-04-01", "sleeves": {}})
+    if reading == 2:  # reading 1 is inconclusive, so more reads are still to come
+        daily_marks(0.002)
+        reader(out, EDGE).run()
+    ps.edge_file(out, GROUP, reading).parent.mkdir(parents=True, exist_ok=True)
+    ps.edge_file(out, GROUP, reading).write_text("{torn")
+    row = _row(board(out, noon(date(2029, 1, 5))), "lab", STUDY.study_id)
+    assert row["readable_on"]["date"] is None
+    assert "cannot be read" in row["readable_on"]["reason"] and "every registered read" not in row["readable_on"]["reason"]
+
+
+@pytest.mark.parametrize("which", ["o1", "a1_1", "a1_2"])
+def test_an_unreadable_a1_or_o1_read_is_never_due_or_not_run(tmp_path, which):
+    if which == "a1_2":
+        days = a1_marks(tmp_path, 252, 0.01, 0.0, planned=False)
+        reader(tmp_path, days[-1]).run()
+    path = {"o1": ps.o1_file(tmp_path), "a1_1": ps.a1_file(tmp_path, 1), "a1_2": ps.a1_file(tmp_path, 2)}[which]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("{torn")
+    sid = "O1" if which == "o1" else "A1"
+    status = {"options_shadow": _o1()} if which == "o1" else {"agent_paper": _a1(marked_sessions=504)}
+    row = _row(board(tmp_path, noon(date(2029, 3, 1)), payloads=status), "standalone_study", sid)
+    assert (row["status"], row["status_reason"]) == ("unavailable", sb.UNREADABLE_READ_REASON)
+    assert row["readable_on"]["date"] is None and row["reads"] == []
+
+
+def test_a1_keeps_the_504_target_once_the_second_look_is_saved(tmp_path):
+    for n in (252, 504):
+        days = a1_marks(tmp_path, n, 0.01, 0.0, planned=False)
+        reader(tmp_path, days[-1]).run()
+    info = load(tmp_path)["a1"]
+    assert info["final"] is True and info["second_look"] is True
+    row = _row(board(tmp_path, noon(days[-1]), payloads={"agent_paper": _a1(marked_sessions=504)}), "standalone_study", "A1")
+    assert row["status"] == "decided" and row["sample"]["planned_n"] == 504
+
+
+@pytest.mark.parametrize("thin_days,said", [(80, True), (20, False)])
+def test_a1_says_when_the_adjusted_figure_was_not_counted(tmp_path, thin_days, said):
+    days = a1_exposed(tmp_path, 252, extra=0.004, thin_days=thin_days)
+    reader(tmp_path, days[-1]).run()
+    (block,) = load(tmp_path)["a1"]["saved"]
+    assert any("not counted:" in d for d in block["details"]) is said
+
+
+def test_studies_without_a_paper_arm_are_never_read_and_a_broken_folder_claims_no_file(tmp_path):
+    (tmp_path / "lab_studies").write_text("a file where the folder should be")
+    loaded = load(tmp_path)
+    no_arms = [s.group for s in lr.LAB_STUDIES if not s.arms]
+    assert no_arms and all(loaded["lab"][g]["saved"] == [] for g in no_arms)
+    text = json.dumps(loaded)
+    assert "could not be loaded" in text and "A saved read exists" not in text and str(tmp_path) not in text
+    assert loaded["a1"]["unreadable"] is True and loaded["o1"]["unreadable"] is True
+
+
+@pytest.mark.parametrize("name,record,drop", [
+    ("fidelity", {"passes": True, "window_start": "2027-01-04", "window_end": "2027-04-01", "sleeves": {}}, "window_start"),
+    ("edge", {"outcome": "adopt", "treatment": "t", "control": "c", "paper": None}, "treatment"),
+    ("o1", {"trigger": "x", "through": "2028-01-01", "arms": {}}, "through"),
+])
+@pytest.mark.parametrize("how", ["absent", "null"])
+def test_a_missing_headline_field_is_unreadable_never_the_word_none(tmp_path, name, record, drop, how):
+    path = {"fidelity": pr.read_file(tmp_path, GROUP), "edge": ps.edge_file(tmp_path, GROUP, 1), "o1": ps.o1_file(tmp_path)}[name]
+    write(path, {k: v for k, v in record.items() if k != drop} if how == "absent" else {**record, drop: None})
+    loaded = load(tmp_path)
+    (block,) = loaded["o1"]["saved"] if name == "o1" else loaded["lab"][GROUP]["saved"]
+    assert block["label"] == "Unreadable" and "None" not in json.dumps(block)
+
+
+def test_missing_counts_read_not_measured_and_a_lone_surrogate_cannot_break_the_response(tmp_path):
+    write(ps.o1_file(tmp_path), {"trigger": "\ud800", "through": "2028-01-01",
+                                 "arms": {"put": {"closed": 3, "d_pct": {}, "d_raw_pct": {}}}})
+    (block,) = load(tmp_path)["o1"]["saved"]
+    json.dumps(block, ensure_ascii=False).encode("utf-8")  # what the API's response does
+    assert "above zero not measured of not measured" in block["details"][0] and "None" not in json.dumps(block)

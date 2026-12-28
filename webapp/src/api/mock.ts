@@ -12856,8 +12856,8 @@ export const MOCK_LAB_SCOREBOARD_READS: LabScoreboardSnapshot = (() => {
     tone: "good",
     headline: "The live sleeves matched their backtest replay, 2026-12-01 to 2027-02-26.",
     details: [
-      "lab/l1_momentum/raw, same holdings: passed (lowest overlap 97.80% on 2027-01-04, 3 rebalance(s); limit above 90% on every rebalance)",
-      "lab/l1_momentum/raw, tracking error: passed (tracking error 1.10% a year from 60 observations, 0 missing mark(s); limit below 3% a year)",
+      "lab/l1_momentum/raw, same holdings: passed (lowest overlap 97.80% on 2027-01-04, 3 rebalance(s); limit above 95% on every rebalance)",
+      "lab/l1_momentum/raw, tracking error: passed (tracking error 1.10% a year from 60 observations, 0 missing mark(s); limit below 2% a year)",
     ],
   };
   const reads: Record<string, Partial<LabScoreboardRow>> = {
@@ -12892,7 +12892,7 @@ export const MOCK_LAB_SCOREBOARD_READS: LabScoreboardSnapshot = (() => {
           tone: "warn",
           headline: "The live sleeves did not match their backtest replay, 2026-12-01 to 2027-02-26.",
           details: [
-            "lab/l5_short_term_reversal/losers, trading cost: FAILED (charged 2.40 times the estimate over 140 trades; limit 0.5 to 2 times the model's estimate)",
+            "lab/l5_short_term_reversal/losers, trading cost: FAILED (charged 2.40 times the estimate over 140 trades; limit 0.5 to 1.5 times the model's estimate)",
           ],
         },
       ],
@@ -12918,7 +12918,11 @@ export const MOCK_LAB_SCOREBOARD_READS: LabScoreboardSnapshot = (() => {
           tone: "warn",
           headline:
             "lab/l6_low_volatility/low_vol minus lab/control/equal_weight: -4.2% a year over 251 paper observations (2026-12-01 to 2027-11-30). Nothing changes by itself: the sleeves keep trading until you stop them.",
-          details: ["90% range -9.0% to +0.5%; one-sided p: better 0.930, worse 0.070", "0 session(s) without both marks, 0 observation(s) across a gap"],
+          details: [
+            "its paper d_t is significantly negative",
+            "90% range -9.0% to -0.4%; one-sided p: better 0.970, worse 0.030",
+            "Sessions without both marks: 0; observations across a gap: 0",
+          ],
         },
       ],
       readable_on: { date: null, kind: null, latest: null, reason: "every registered read is saved, below" },
@@ -12934,8 +12938,11 @@ export const MOCK_LAB_SCOREBOARD_READS: LabScoreboardSnapshot = (() => {
           title: "Read, look 1 of 2",
           label: "Not shown to be picking",
           tone: "neutral",
-          headline: "The agent did better, not shown to be from picking.",
-          details: ["Picks minus twin: +3.1% a year; one-sided p: better 0.0210, worse 0.9790"],
+          headline: "The agent did better, not shown to be picking; exposure may explain it.",
+          details: [
+            "Picks minus twin: +3.1% a year; one-sided p: better 0.0021, worse 0.9979",
+            "The same, adjusted for how much each had invested: +0.4% a year; one-sided p: better 0.3100, worse 0.6900",
+          ],
         },
       ],
       readable_on: { date: null, kind: null, latest: null, reason: "the read is saved, below" },
@@ -12952,7 +12959,7 @@ export const MOCK_LAB_SCOREBOARD_READS: LabScoreboardSnapshot = (() => {
           label: "Numbers saved",
           tone: "neutral",
           headline: "Saved at 24 closed put trades, covering trades closed by 2028-11-17. The study gives no verdict.",
-          details: ["put: 24 closed; against SPY per trade: mean +0.21%, median +0.40%, 15 of 24 above zero; before financing: mean +0.55%"],
+          details: ["put: 24 closed; against SPY per trade: mean +0.21%, median +0.40%, above zero 15 of 24; before financing: mean +0.55%"],
         },
       ],
       readable_on: { date: null, kind: null, latest: null, reason: "the read is saved, below" },

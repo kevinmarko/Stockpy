@@ -75,6 +75,7 @@ NO_PEEK_NOTE = ("Paper results: rule-study, lab, options, agent and forecast row
                 "lab_README.md). A saved paper read is shown on its row. A lab row's backtest result is shown once it is final; "
                 "module-sleeve P&L stays hidden until M1's read is frozen.")
 SAVED_PNL_REASON = "not shown on this row; see the saved read below"
+UNREADABLE_READ_REASON = "the saved reads cannot be read, so no date or status is claimed"
 NOT_SAVED_REASON = ("this date has arrived and no read is saved yet: the nightly job saves it on its first pass after that "
                     "day's close, and its lab alert says why if it has to wait")
 STUDY_PNL_REASON = ("withheld: per-arm results exist only in the study's frozen read (Rule Tests); "
@@ -670,10 +671,8 @@ def _apply_paper_reads(row: Dict[str, Any], info: Mapping[str, Any], today: str)
     day, kind = pending[0]
     if day < today:
         why = NOT_SAVED_REASON
-    elif info.get("moved"):
-        why = "moved by the reads and clock restart saved so far"
     else:
-        why = row["readable_on"].get("reason") or "planned"
+        why = info.get("why") or row["readable_on"].get("reason") or "planned"
     row["readable_on"] = _readable(day, kind, pending[-1][0], reason=_join(why, note))
 
 
@@ -986,6 +985,9 @@ def _standalone_section(payloads: Mapping[str, Any], errors: Mapping[str, Option
             row["status"], row["status_reason"] = "decided", "its read is saved, below"
             row["readable_on"] = _readable(reason="the read is saved, below")
             row["reads"], row["realized_pnl_reason"] = [], SAVED_PNL_REASON
+        elif info.get("unreadable"):   # the nightly reader waits on the damaged file, so no read is due or "not run"
+            row["status"], row["status_reason"] = "unavailable", UNREADABLE_READ_REASON
+            row["readable_on"], row["reads"] = _readable(reason=UNREADABLE_READ_REASON), []
         rows.append(row)
     err = errors.get("forecast_studies")
     studies = payloads.get("forecast_studies")
@@ -1173,11 +1175,8 @@ def compute_lab_scoreboard(*, now: Optional[datetime] = None) -> Dict[str, Any]:
             from pilots import lab_paper_read_results as _lpr
             from settings import settings as _s
 
-            try:
-                decided = _lab_decided()
-            except Exception:  # noqa: BLE001 -- saved reads still show; the rows keep their own dates
-                decided = None
-            return _lpr.load_paper_reads(_s.OUTPUT_DIR, _lr.LAB_STUDIES, decided)
+            # loaded just before this one; None when unreadable: saved reads still show and the rows keep their own dates
+            return _lpr.load_paper_reads(_s.OUTPUT_DIR, _lr.LAB_STUDIES, payloads.get("lab_decided"))
 
         loaders: Dict[str, Callable[[], Any]] = {
             "experiments": _experiments, "rule_studies": _rule_studies, "module_targets": _targets,
