@@ -240,3 +240,7 @@ context (`tests/test_agent_paper.py`, `tests/test_paper_agent_ledger.py`).
   cash were added.
 - 2026-12-22: registered. The read script for the verdict is not written yet; it
   must follow this file.
+- 2026-12-27: before any data, how the read is computed (`scripts/paper_study_reads.py`); no rule changes. It runs in the nightly
+  pass and uses exactly the first 252 usable d_k (504 at look 2), however late it runs. "All sessions since the start" are the NYSE
+  sessions from 2027-01-04 to the date of the last mark used; a session had a decision that became a plan when its `plan.json`
+  exists. The first d_k has no a_k, because neither arm held anything before it.

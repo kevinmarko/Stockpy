@@ -1643,3 +1643,38 @@ on one bar series, with a re-score tool) once that lands.
 - 2026-12-27, method amendment (F1 and F2, before any data was read; operator decision of 2026-12-27; nothing above is
   edited). Both replays fit GJR, and F2 its Monte Carlo drift, on the last 504 calendar days of closes, as the live
   pipeline does, not on 504 sessions. Each study file's note of this date gives the reason and the synthetic measurements.
+- 2026-12-27, the 12-month edge read (before any edge read and before any paper comparison was computed; nothing above is edited).
+  Items 1 and 2 are operator decisions of 2026-12-27.
+  1. **A restarted clock moves the edge read too.** If the fidelity read failed and was restarted, the paper window of the edge read
+     starts on the restart day and is as long as the registered one was. No day before the fix is judged.
+  2. **A later reading is cumulative.** An inconclusive read is repeated 12 months after its due date, on every paper day from the same
+     start (24 months at the second reading), by the same rule. Each repeat is frozen as its own file.
+  3. **When it runs.** In the first nightly pass after the due date in which everything needed can be measured, and only once the
+     fidelity read is settled: passed, or failed twice. A group that failed twice is dropped on the due date.
+  4. **Adoption** needs all of these, each registered above: the treatment arm passed the gate; the frozen backtest read has a positive
+     mean d_t (or alpha, where that is the read's primary metric) with one-sided p < 0.05; Holm and "beat the lottery" both pass
+     (2026-11-25), as computed from the frozen reads on the day; the paper d_t is not significantly negative; fidelity passed.
+     A guard that cannot be measured has not passed.
+  5. **Paper d_t.** Daily return of the treatment sleeve minus its primary control's, from the nightly marks, from the first fill day's
+     close. Across a missing mark, or a day either sleeve has none, both returns are compounded over the same sessions and count as one
+     observation. It is tested with the registered moving-block bootstrap (20-day blocks, 10,000 draws,
+     `validation/lab_stats.py::moving_block_bootstrap_mean`). "Significantly negative" is its one-sided p for worse, at most 0.10.
+     At least 200 observations are needed; with fewer the read waits.
+  6. **Outcomes.** `drop` (paper d_t significantly negative, or fidelity failed twice), else `adopt` (item 4), else `inconclusive`.
+     `adopt` changes nothing by itself: it is a proposal for the operator, as under "Promotion".
+- 2026-12-27, second note on the 12-month edge read (before any edge read; from an independent review; nothing above is edited).
+  7. **The window ends on the due date**, however late the read runs. If that window holds fewer than 200 observations, it ends at
+     the 200th. A read delayed by an unsettled fidelity read, an unreadable input or a Mac that was off gains no days.
+  8. **Correction to item 6 above.** For paper, "Promotion" was replaced by the amendment of 2026-11-27 (item 2): a passing arm
+     becomes an `adopted/<study>/<arm>` sleeve automatically. That registered rule stands. Its machinery (`lab_adoptions`) is not
+     built yet, so the read only records `adopt`.
+  9. **Reported beside the read, deciding nothing**, for each of the two sleeves: sessions in the window spent paused by a safety
+     stop (from the session after the stop through the un-pause day); fills priced by Yahoo during an FMP outage and their dates;
+     the closed trades of the window, all of them and without those that have a Yahoo-priced leg (the note of 2026-12-01); and
+     rejected sell orders. For L4 also the two items left for the edge read (l4_etf_trend.md, item 17), over L4's window: trend's
+     daily-return correlation with each other group's treatment sleeve, and the max drawdown of the lab's sleeves pooled.
+- 2026-12-27, third note on the 12-month edge read (before any edge read; from a second review; nothing above is edited).
+  10. **The window must reach the due date** (refines item 7). It ends at the due date's last session, or, when a sleeve has no
+      mark that day, at the next day both are marked. Without such a mark the read waits, so stale marks never decide a read.
+  11. **An unavailable lottery guard makes the read wait** (items 3 and 4 above read together): when its input is missing or
+      unreadable, the read is not frozen as inconclusive. A paper d_t that is significantly negative still drops the group.

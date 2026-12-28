@@ -213,7 +213,7 @@ MORE_CACHES["l20"] = (("--facts-peer-cache", "l18_facts_v2"),)
 SHADOWS_EARLY = (("forecasting.forecast_band_shadow", "scheduler_stage"), ("validation.lab_vol_shadow", "prepare"))
 SHADOWS_LATE = (("validation.lab_vol_shadow", "scheduler_stage"),)
 #: The live groups' fidelity reads: right after the sleeve stage, while the ledger is still the marked session's book.
-PAPER_READS = (("scripts.lab_paper_read", "scheduler_stage"),)
+PAPER_READS = (("scripts.lab_paper_read", "scheduler_stage"), ("scripts.paper_study_reads", "scheduler_stage"))
 
 
 def may_prune_caches(output_dir_arg: Optional[Path], cache_dir_arg: Optional[Path]) -> bool:

@@ -1735,6 +1735,23 @@ prints the frozen reads and the progress so far.
 | `fidelity_frozen ... passed` | All four tests passed for every arm and the control | Nothing; the 12-month read is next |
 | `fidelity_failed` (high priority) | A test failed; the file says which | Fix the cause, then the operator restarts the clock: `python scripts/lab_paper_read.py --restart <group> --actor <you> --reason <what was fixed>`, on the Mac, before the open or after the close. The new clock starts at the next open. It works once: after a second failure the group is dropped by rule, but no code stops its sleeves; that is the operator's step |
 
+**The 12-month, A1 and O1 reads (`scripts/paper_study_reads.py`, 2026-12-27).** The same nightly pass computes each of these once,
+when due, and freezes it to `OUTPUT_DIR/lab_studies/`. Until a read is due it compares nothing. `python scripts/paper_study_reads.py`
+prints the frozen reads. Nothing changes trading.
+
+| Read | File | Due | What it says |
+|---|---|---|---|
+| Lab edge read, per group | `<group>_edge.json`, then `_edge_2.json`, ... | The group's `edge_read` date (moved by a fidelity restart), after the fidelity read is settled | `adopt` (recorded only), `drop` or `inconclusive` (read again 12 months later, on every day) |
+| A1 agent picks | `a1_agent_picks_read_1.json`, `_2.json` | 252 usable paired returns (504 for the second look) | The study file's decision table |
+| O1 options shadow | `o1_options_shadow_read.json` | 24 closed `put` trades, or 2029-01-31 | Numbers only, no verdict |
+
+| Event | Meaning | What to do |
+|---|---|---|
+| `read_frozen` | A read was saved (pushed once) | Read it. Automatic adoption of an `adopt` is registered (lab_README, 2026-11-27) but not built; a `drop` does not stop sleeves by itself |
+| `read_waiting` | The read is due but an input is missing (the text says which) | Fix the input; it is retried every night and never guessed |
+| `error` | A study read failed with a code error | Report it; the other reads still ran. The pass exits non-zero |
+| `read_health_check` | A1 reached 63 usable marks (once) | Run `python -m execution.agent_paper status`; check operations only, never an arm's value |
+
 **Turn the lab's trading off:** `LAB_SLEEVES_ENABLED=false` (Paper Broker screen, "Paper-lab ledger"
 group, or `.env`); positions are held, targets, marks and stops keep running. **Roll back:** revert
 the PR; lab positions stay on the lab ledger, never on the main account.

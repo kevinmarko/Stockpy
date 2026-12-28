@@ -94,6 +94,11 @@ from the lab ledger's orders and splits, and runs in the nightly pass right afte
 (`lab_sleeves/fidelity_progress.json`) and freezes `lab_studies/<group>_fidelity.json` once, in the first pass after the read date. Anything
 unmeasurable makes the read wait. It never compares two arms. Rules: `lab_README.md`, 2026-12-27.
 
+**12-month, A1 and O1 reads (2026-12-27).** `validation/paper_edge_reads.py` (pure) holds the edge decision, A1's decision
+table and O1's numbers; `scripts/paper_study_reads.py` collects the inputs only once a read is due, and freezes each result once.
+The edge read takes the backtest condition from the frozen read, the two luck guards from `scripts/lab_guards.py` and the paper
+d_t from the nightly marks. No read places an order or changes a setting.
+
 `validation/lab_candidates.py` (opt-in, no registered study uses it) adds the S&P 500 members since 2016 that
 `price_bars` lacks, from the reviewed `docs/experiments/lab_dated_candidates.csv`: dated entry, reused tickers
 rejected, -100% for a failure. `scripts/lab_candidate_compare.py` measures its effect once on the equal-weight control.
