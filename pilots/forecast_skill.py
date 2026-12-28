@@ -117,6 +117,20 @@ def forecast_skill_view(symbol: str, horizon_days: int = _DEFAULT_HORIZON) -> Di
         logger.debug("ForecastTracker unavailable: %s", exc)
         return _empty_view(sym, horizon)
 
+    # The same widened window the live blend uses, so long horizons are not
+    # read through a window too short to hold their outcomes. None on a failure
+    # here: each block below then dead-letters on its own.
+    try:
+        from forecasting.forecast_tracker import effective_lookback_days
+        from settings import settings as _settings
+
+        window = effective_lookback_days(
+            int(_settings.FORECAST_SKILL_WINDOW_DAYS), horizon, int(_settings.FORECAST_SKILL_MIN_OBS)
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("skill window failed for %s: %s", sym, exc)
+        window = None
+
     try:
         curve_df = tracker.get_forecast_reliability_curve(symbol=sym, horizon_days=horizon)
         reliability: List[Dict[str, Any]] = []
@@ -162,7 +176,7 @@ def forecast_skill_view(symbol: str, horizon_days: int = _DEFAULT_HORIZON) -> Di
         skill_weights = {}
 
     try:
-        raw_errors = tracker.get_error_by_model(sym, horizon) or []
+        raw_errors = tracker.get_error_by_model(sym, horizon, window_days=int(window)) or []
         error_by_model: List[Dict[str, Any]] = [
             {
                 "model_name": str(row.get("model_name") or ""),
@@ -182,11 +196,7 @@ def forecast_skill_view(symbol: str, horizon_days: int = _DEFAULT_HORIZON) -> Di
         error_by_model = []
 
     try:
-        from settings import settings as _settings
-
-        matched = _matched_view(tracker.matched_skill_vs_naive(
-            horizon, int(_settings.FORECAST_SKILL_WINDOW_DAYS), symbol=sym,
-        ))
+        matched = _matched_view(tracker.matched_skill_vs_naive(horizon, int(window), symbol=sym))
     except Exception as exc:  # noqa: BLE001
         logger.debug("matched skill failed for %s: %s", sym, exc)
         matched = _empty_matched("error")
@@ -196,7 +206,7 @@ def forecast_skill_view(symbol: str, horizon_days: int = _DEFAULT_HORIZON) -> Di
     except Exception:  # noqa: BLE001
         pending = 0
     try:
-        completed = int(tracker.completed_count(sym, horizon))
+        completed = int(tracker.completed_count(sym, horizon, window_days=int(window)))
     except Exception:  # noqa: BLE001
         completed = 0
 

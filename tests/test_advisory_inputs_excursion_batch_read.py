@@ -77,6 +77,17 @@ def test_one_batch_read_and_one_filter_per_cycle(_env):
         assert set(exc[sym]) == {"MFE", "MAE", "Edge Ratio", "Realized Slippage"}
 
 
+def test_measured_slippage_reaches_the_symbol_it_belongs_to(_env, monkeypatch):
+    bars, store, _calls = _env
+    bbb = int(store._inner.get_trade_history("BBB")["trade_id"].iloc[0])
+    monkeypatch.setattr("execution.trade_context.entry_slippage_by_trade", lambda engine, ids: {bbb: 0.0012})
+    extras = ai.build_context_extras(list(bars), bars, _MACRO, _Market(bars),
+                                     benchmark_bars=_ohlcv(300, 99, 0.1))
+    exc = extras["excursion"]
+    assert exc["BBB"]["Realized Slippage"] == 0.0012
+    assert all(exc[s]["Realized Slippage"] != exc[s]["Realized Slippage"] for s in ("AAA", "CCC"))
+
+
 def test_failed_batch_read_degrades_to_no_excursion(_env, monkeypatch):
     bars, store, _calls = _env
 

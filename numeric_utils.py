@@ -95,3 +95,14 @@ def finite_or_nan(value: Any) -> float:
     numeric columns/series where "not measured" must stay NaN, never a
     plausible 0.0 (CONSTRAINT #4)."""
     return float(value) if is_finite_number(value) else float("nan")
+
+
+def mean_of_available(*values: Any) -> float:
+    """Mean of the values that are finite numbers; NaN when none is.
+
+    A missing value is skipped, never counted as 0; a real 0 or a negative
+    value counts. Used for the multifactor quality factor by both live scoring
+    and the point-in-time fundamentals read, so the two cannot drift apart.
+    """
+    present = [f for f in map(finite_or_none, values) if f is not None]
+    return sum(present) / len(present) if present else float("nan")

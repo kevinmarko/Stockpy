@@ -1168,3 +1168,14 @@ Dated and append-only.
      change.
   4. Threat added: the sleeves' cash and cap environment changes mid-sample (more free cash, no
      reserve), for every arm and the control alike, at one instant.
+- **2026-12-28, note (not an amendment: three input fixes in live scoring; no S3 outcome was looked at).**
+  - *What changed in live scoring.* (1) A foreign company's earnings and book value per share are now in the currency
+    of its price, or unavailable; before, they were in the home currency, so `graham_value` saw a US-listed
+    foreign company as far too cheap (`docs/known_issues/foreign_company_per_share_currency_2026_12.md`).
+    (2) `macro_regime` recognises "Consumer Defensive" as staples. (3) `multifactor` now has 60-day volatility
+    for stocks with 62 to 252 days of history; before it was blank. Volatility is ranked across all names, so every
+    name's low-volatility part can move a little. 6-month return is filled in for the same stocks (from 128 days),
+    but only trade-quality models read it, and none is deployed.
+  - *What it means here.* The candidates and their scores can shift from the deploy on. All arms choose from the same
+    candidates each cycle, so the change is shared. The read discloses the deploy date.
+  - *Unchanged.* The arms, baseline values, metric, read point, hard stop, decision rule, sleeve read and voids.

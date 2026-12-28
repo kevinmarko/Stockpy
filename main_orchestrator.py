@@ -4186,8 +4186,9 @@ def _write_state_snapshot(
                     "realized_slippage": _safe_float_or_none(row.get("Realized Slippage")),
                     # PR2 Agent A — three already-computed operator metrics threaded
                     # into the snapshot for the GUI analytics panels. News_Sentiment
-                    # (FinBERT) is populated ~line 577; CoVaR Proxy + Realized
-                    # Slippage come from processing_engine.calculate_technical_metrics.
+                    # (FinBERT) is populated ~line 577; CoVaR Proxy comes from
+                    # processing_engine.calculate_technical_metrics, Realized Slippage
+                    # from EvaluationEngine.evaluate_portfolio.
                     # NaN (never fabricated 0.0 — CONSTRAINT #4) when absent.
                     "news_sentiment": _safe_float_or_none(row.get("News_Sentiment")),
                     "covar_proxy": _safe_float_or_none(row.get("CoVaR Proxy")),

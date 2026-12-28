@@ -430,7 +430,6 @@ class RetrospectiveComposer:
         eval_mae = None
         eval_mfe = None
         eval_edge = None
-        eval_slippage = None
         bridge_reached = True
 
         try:
@@ -499,13 +498,11 @@ class RetrospectiveComposer:
                 raw_mae = row0.get("MAE")
                 raw_mfe = row0.get("MFE")
                 raw_edge = row0.get("Edge Ratio")
-                raw_slip = row0.get("Realized Slippage")
 
                 # math.isfinite, not pd.notna: an inf passes notna (br002).
                 eval_mae = _finite_or_none(raw_mae)
                 eval_mfe = _finite_or_none(raw_mfe)
                 eval_edge = _finite_or_none(raw_edge)
-                eval_slippage = _finite_or_none(raw_slip)
         except Exception as exc:  # noqa: BLE001
             bridge_reached = False  # br003: the evaluation raised, it did not run
             logger.warning("evaluate_portfolio call failed for trade %s: %s", closed_trade.get("trade_id"), exc)
@@ -518,7 +515,7 @@ class RetrospectiveComposer:
                 "mae": None,
                 "mfe": None,
                 "edge_ratio": None,
-                "realized_slippage": eval_slippage,
+                "realized_slippage": None,  # the caller's, from the entry snapshot
                 "reason": (
                     "Hold-period pricing data missing or insufficient" if bridge_reached
                     else "Evaluation raised before it could measure the hold period"
@@ -533,7 +530,7 @@ class RetrospectiveComposer:
                 "mae": eval_mae,
                 "mfe": eval_mfe,
                 "edge_ratio": eval_edge,
-                "realized_slippage": eval_slippage,
+                "realized_slippage": None,  # the caller's, from the entry snapshot
                 "reason": None,
             }
             bars_available = True
@@ -715,6 +712,12 @@ class RetrospectiveComposer:
             bars_by_symbol=_bars_by_symbol,
             iso_store=_iso_store,
         )
+        if raw_snap is not None:
+            # The entry fill against the decision price: needs no bars.
+            from execution.trade_context import entry_slippage
+
+            excursion_record["realized_slippage"] = entry_slippage(
+                raw_snap.get("entry_price"), raw_snap.get("side"), raw_snap.get("key_indicators_json"))
 
         # 4. Calibration Curve Mapping
         if snapshot_record.get("captured") and provenance == "signal_driven" and conviction is not None:

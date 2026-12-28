@@ -225,6 +225,12 @@ These reads pass a gap through as `None`/null with a reason, never as 0.0 (CONST
   - It is excluded from the `win_rate` denominator, the P&L and drawdown sums, and the
     `MIN_TRADES_FOR_VERDICT` floor (which now counts measured trades).
   - It used to be coerced to 0.0 and counted as a non-win.
+  - `realized_sharpe_proxy` is annualized by the mean hold (`mean/std * sqrt(365.25/mean_hold_days)`,
+    `pilots/paper_outcomes.py::hold_annualized_sharpe`, shared with Paper outcomes), not per-trade
+    `sqrt(252)`. It is null when no hold period is known or the returns have no dispersion.
+- **`GET /symbols/{ticker}/forecast` window** (`pilots/forecast_skill.py`). `error_by_model`, `completed`
+  and `matched_skill` read `effective_lookback_days(FORECAST_SKILL_WINDOW_DAYS, horizon,
+  FORECAST_SKILL_MIN_OBS)` days, the window `skill_weights` (the live blend) already uses.
 - **MCP tools** (`investyo_mcp_server.py`):
   - `get_robinhood_account_snapshot` prints "unavailable" for an unpriced position.
   - `run_stress_scenario_simulation` leaves unpriced holdings out of the weighting and lists them as

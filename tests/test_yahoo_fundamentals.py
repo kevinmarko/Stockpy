@@ -129,6 +129,9 @@ def base_kwargs(**overrides):
         # Pin the trailing-dividend window's anchor so the 2025 fixture
         # dividends stay inside it regardless of the wall clock.
         now=pd.Timestamp("2025-11-01"),
+        # A US filer: EPS and book value are only served when these agree.
+        price_currency="USD",
+        financial_currency="USD",
     )
     kwargs.update(overrides)
     return kwargs

@@ -108,6 +108,7 @@ from typing import Any, Dict, List, Optional
 import numpy as np
 import pandas as pd
 
+from data.per_share_currency import per_share_in_price_currency
 from data.yahoo_fundamentals import FUNDAMENTAL_KEYS
 
 logger = logging.getLogger(__name__)
@@ -317,6 +318,15 @@ def map_fundamentals(
     except Exception:
         out["currentPrice"] = _NAN
 
+    # No payload here names the reporting currency. A US-domiciled non-ADR
+    # reports in dollars, so its raw per-share values are never second-guessed
+    # (a price move since FMP computed its ratios would otherwise look like a
+    # currency gap). Everyone else is checked against the ratio.
+    # Only the live quote may price it: a cached profile price can be days old.
+    ratio_price = _to_float((q or {}).get("price"))
+    domestic = (p or {}).get("country") == "US" and (p or {}).get("isAdr") is not True
+    currency_match = True if domestic else None
+
     # --- shortName = profile.companyName (NOT longName) ----------------- #
     try:
         out["shortName"] = ((p or {}).get("companyName") or "")  # type: ignore[assignment]
@@ -348,6 +358,10 @@ def map_fundamentals(
             trailing_eps = _to_float((r or {}).get("netIncomePerShareTTM"))
         except Exception:
             trailing_eps = _NAN
+    trailing_eps = per_share_in_price_currency(
+        trailing_eps, currency_match=currency_match, price=ratio_price,
+        ratio=_to_float((r or {}).get("priceToEarningsRatioTTM")),
+    )
     out["trailingEps"] = trailing_eps
 
     # --- trailingPE = ratios_ttm.priceToEarningsRatioTTM,               -- #
@@ -370,6 +384,10 @@ def map_fundamentals(
         book_value = _to_float((r or {}).get("bookValuePerShareTTM"))
     except Exception:
         book_value = _NAN
+    book_value = per_share_in_price_currency(
+        book_value, currency_match=currency_match, price=ratio_price,
+        ratio=_to_float((r or {}).get("priceToBookRatioTTM")),
+    )
     out["bookValue"] = book_value
 
     # --- priceToBook = ratios_ttm.priceToBookRatioTTM,                  -- #

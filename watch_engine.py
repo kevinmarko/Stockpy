@@ -58,6 +58,9 @@ State file
       }
     }
 
+A symbol missing from a cycle keeps its last record, with ``timestamp`` still
+the last time it was seen, and is dropped after 5 trading days.
+
 ``alerted_conviction_above[tkey] = True`` means "conviction WAS ≥ threshold
 on the most recent run".  The next run compares against this to detect the
 rising edge (and prevents re-firing while the condition persists).
@@ -105,12 +108,13 @@ import re
 import threading
 import time
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 from settings import settings
+from shared import market_hours
 
 try:  # POSIX only; the cross-process outbox lock degrades to the thread lock without it
     import fcntl
@@ -651,10 +655,47 @@ def digest_watch_alerts(
 # ---------------------------------------------------------------------------
 
 
+#: Trading days an absent symbol's last state stays comparable.
+_ABSENT_STATE_TRADING_DAYS = 5
+
+
+def _carry_absent_state(
+    prev_state: Dict[str, SymbolWatchState],
+    present: Any,
+    now: datetime,
+) -> Dict[str, SymbolWatchState]:
+    """States of symbols missing from this cycle, kept so a change across the
+    gap still alerts and a sustained level does not alert twice.
+
+    ``timestamp`` stays the last time the symbol was seen. An entry without a
+    readable one starts its clock now. It is dropped after
+    ``_ABSENT_STATE_TRADING_DAYS`` NYSE sessions, or when the trading calendar
+    is unavailable: an age that cannot be measured must not drive an alert.
+    """
+    today = market_hours.et_session_date(now)
+    carried: Dict[str, SymbolWatchState] = {}
+    for sym, state in prev_state.items():
+        if sym in present:
+            continue
+        try:
+            seen = datetime.fromisoformat(state.timestamp)
+        except (TypeError, ValueError):
+            carried[sym] = replace(state, timestamp=now.isoformat())
+            continue
+        last_day = market_hours.nyse_session_after(
+            market_hours.et_session_date(seen), _ABSENT_STATE_TRADING_DAYS
+        )
+        if last_day is not None and today <= last_day:
+            carried[sym] = state
+    return carried
+
+
 def evaluate_watch_rules(
     rules: List[WatchRule],
     recommendations: List[Any],
     prev_state: Dict[str, SymbolWatchState],
+    *,
+    now: Optional[datetime] = None,
 ) -> Tuple[List[WatchAlert], Dict[str, SymbolWatchState]]:
     """Evaluate all watch rules against the current run's recommendations.
 
@@ -678,14 +719,18 @@ def evaluate_watch_rules(
         and ``.rationale`` attributes.
     prev_state :
         Per-symbol state from the previous run.  Pass ``{}`` on the first run.
+    now :
+        Current time (UTC); defaults to the clock.
 
     Returns
     -------
     (alerts, new_state)
         ``alerts``    — ``WatchAlert`` list ready for ``dispatch_watch_alerts()``.
-        ``new_state`` — Updated per-symbol state for ``save_watch_state()``.
+        ``new_state`` — Updated per-symbol state for ``save_watch_state()``,
+        including recently seen symbols absent from this run.
     """
-    now_ts = datetime.now(timezone.utc).isoformat()
+    now = now or datetime.now(timezone.utc)
+    now_ts = now.isoformat()
 
     # Build base new_state from current recommendations.
     # alerted_conviction_above/below are populated below as rules are evaluated.
@@ -699,6 +744,8 @@ def evaluate_watch_rules(
             alerted_conviction_below={},
             timestamp=now_ts,
         )
+
+    new_state.update(_carry_absent_state(prev_state, new_state, now))
 
     if not rules:
         # No rules configured → nothing to evaluate; still return updated state

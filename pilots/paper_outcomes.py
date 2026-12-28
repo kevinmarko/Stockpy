@@ -188,6 +188,25 @@ def _spearman(x: List[float], y: List[float]) -> Optional[float]:
     return _pearson(_average_ranks(x), _average_ranks(y))
 
 
+def hold_annualized_sharpe(pcts: List[float], hold_days: List[float]) -> Tuple[Optional[float], Optional[str]]:
+    """``(sharpe_proxy, None)`` or ``(None, why)``: per-trade returns annualized by
+    the mean hold (module docstring). Shared with the Strategy Report Card."""
+    if not hold_days:
+        return None, "sharpe_proxy: no holding period known for the measurable trades"
+    if len(pcts) < 2:
+        return None, "sharpe_proxy: fewer than two measurable returns"
+    sd = statistics.stdev(pcts)
+    if not sd >= _DEGENERATE_STD:
+        return None, "sharpe_proxy: zero dispersion of trade returns"
+    # One slot holding trades back to back: periods/year = 365.25 / mean hold.
+    # Independent of how many positions overlap (see module docstring).
+    mean_hold = max(1.0, statistics.fmean(hold_days))
+    value = statistics.fmean(pcts) / sd * math.sqrt(365.25 / mean_hold)
+    if not math.isfinite(value):
+        return None, "sharpe_proxy: not finite"
+    return value, None
+
+
 def _strategy_stats(rows: List[Dict[str, Any]], n_open: int, open_entries: List[datetime]) -> Dict[str, Any]:
     """Stats for one strategy's closed rows (+ its open positions)."""
     n_closed = len(rows)
@@ -222,20 +241,12 @@ def _strategy_stats(rows: List[Dict[str, Any]], n_open: int, open_entries: List[
             reasons.append("trades_per_day: less than one session of history")
 
     sharpe = None
-    hold_days = _measured_hold_days(rows)
     if n_m < MIN_N["sharpe"]:
         reasons.append(f"n={n_m} < min {MIN_N['sharpe']} for sharpe_proxy")
-    elif not hold_days:
-        reasons.append("sharpe_proxy: no holding period known for the measurable trades")
     else:
-        sd = statistics.stdev(pcts)
-        if sd < _DEGENERATE_STD:
-            reasons.append("sharpe_proxy: zero dispersion of trade returns")
-        else:
-            # One slot holding trades back to back: periods/year = 365.25 / mean hold.
-            # Independent of how many positions overlap (see module docstring).
-            mean_hold = max(1.0, statistics.fmean(hold_days))
-            sharpe = statistics.fmean(pcts) / sd * math.sqrt(365.25 / mean_hold)
+        sharpe, why = hold_annualized_sharpe(pcts, _measured_hold_days(rows))
+        if why:
+            reasons.append(why)
 
     pnls = [p for p in (_fin(r.get("realized_pnl")) for r in rows) if p is not None]
     return {

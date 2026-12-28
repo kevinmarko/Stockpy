@@ -4603,10 +4603,11 @@ def get_options_directive(symbol: str) -> str:
 @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
 def analyze_pairs_arbitrage(symbol_y: str, symbol_x: str) -> dict:
     """
-    Analyzes a specific statistical arbitrage pair (Y, X) using the Kalman-filtered
-    mean-reversion engine. Returns spread z-score, half-life, cointegration p-value,
-    and a trade-signal verdict (ENTRY, EXIT, STOP_LOSS, CASH). Read-only; uses
-    live/cached intraday data but never executes orders.
+    Analyzes a specific statistical arbitrage pair (Y, X) on log prices. Returns the
+    spread z-score, half-life in days, beta (dollars of X per dollar of Y), rolling_p
+    (cointegration p-value over the last 250 bars) and a trade-signal label. Needs 500
+    overlapping daily bars; with fewer it answers found=false and says so. Read-only;
+    uses live/cached daily bars but never executes orders.
     """
     from data.market_data import get_provider
     from pairs_ondemand import analyze_pair
@@ -4623,7 +4624,9 @@ def scan_pairs_arbitrage() -> dict:
     """
     Scans the currently active watchlist/portfolio universe for cointegrated
     statistical arbitrage pairs. Returns the top candidates ranked by cointegration
-    p-value. Read-only.
+    p-value, after correcting for the number of pairs tested (adjusted_p_value), so an
+    empty list is common. Symbols with under 500 daily bars are listed in short_history
+    and not scanned. Read-only.
     """
     from data.market_data import get_provider
     from data.portfolio_sync import resolve_universe

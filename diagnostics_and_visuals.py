@@ -736,7 +736,7 @@ HTML_REPORT_TEMPLATE = """
                                     {% else %}—{% endif %}
                                 </td>
                                 <td class="num" data-sort="{{ row.SuggestedPct }}">
-                                    {{ "%.1f"|format(row.SuggestedPct * 100) }}%
+                                    {{ "%.1f%%"|format(row.SuggestedPct * 100) if row.SuggestedPct is not none else '—' }}
                                 </td>
                                 <td class="num" data-sort="{{ row.Forecast_30D }}">
                                     {{ "$%.2f"|format(row.Forecast_30D) if row.Forecast_30D else '—' }}
@@ -746,12 +746,12 @@ HTML_REPORT_TEMPLATE = """
                                 <td colspan="10">
                                     <div class="detail-grid">
                                         <div><div class="di-label">Strategy</div><div class="di-val">{{ row.Strategy|default('—', true) }}</div></div>
-                                        <div><div class="di-label">Conviction</div><div class="di-val">{{ "%.0f"|format((row.Conviction or 0) * 100) }}%</div></div>
-                                        <div><div class="di-label">Suggested Size</div><div class="di-val">{{ "%.2f"|format((row.SuggestedPct or 0) * 100) }}%</div></div>
+                                        <div><div class="di-label">Conviction</div><div class="di-val">{{ "%.0f%%"|format(row.Conviction * 100) if row.Conviction is not none else '—' }}</div></div>
+                                        <div><div class="di-label">Suggested Size</div><div class="di-val">{{ "%.2f%%"|format(row.SuggestedPct * 100) if row.SuggestedPct is not none else '—' }}</div></div>
                                         <div><div class="di-label">Dividends</div><div class="di-val">{{ "${:,.2f}".format(row.Dividends) if row.Dividends is not none else '—' }}</div></div>
                                         <div><div class="di-label">RSI (14)</div><div class="di-val">{{ "%.1f"|format(row.RSI) if row.RSI else '—' }}</div></div>
-                                        <div><div class="di-label">GARCH Vol</div><div class="di-val">{{ "%.1f"|format((row.GARCH_Vol or 0) * 100) }}%</div></div>
-                                        <div><div class="di-label">Max Drawdown</div><div class="di-val">{{ "%.1f"|format((row.Max_Drawdown or 0) * 100) }}%</div></div>
+                                        <div><div class="di-label">GARCH Vol</div><div class="di-val">{{ "%.1f%%"|format(row.GARCH_Vol * 100) if row.GARCH_Vol is not none else '—' }}</div></div>
+                                        <div><div class="di-label">Max Drawdown</div><div class="di-val">{{ "%.1f%%"|format(row.Max_Drawdown * 100) if row.Max_Drawdown is not none else '—' }}</div></div>
                                         <div><div class="di-label">Data Quality</div><div class="di-val">{{ row.DataQuality|default('OK', true) }}</div></div>
                                     </div>
                                     <div class="rationale">{{ row.Rationale|default('No rationale available.', true) }}</div>
@@ -1035,8 +1035,9 @@ def generate_html_report(
         row["UnrealizedPLPct"] = uplp
 
         # Action & rationale
-        row["Conviction"] = _num(row, "Conviction", "Advisory_Conviction")
-        row["SuggestedPct"] = _num(row, "SuggestedPct", "Advisory_Position_Pct", "Kelly Target", "Kelly_Size")
+        # None (rendered "—") when unmeasured; a measured 0 still prints.
+        row["Conviction"] = _num(row, "Conviction", "Advisory_Conviction", default=None)
+        row["SuggestedPct"] = _num(row, "SuggestedPct", "Advisory_Position_Pct", "Kelly Target", "Kelly_Size", default=None)
         row["Rationale"] = (row.get("Rationale") or row.get("Advisory_Rationale")
                             or row.get("Advice") or "")
         row["Strategy"] = row.get("Strategy") or row.get("strategy") or ""
@@ -1047,8 +1048,8 @@ def generate_html_report(
         row["RSI"] = _num(row, "RSI", default=float("nan"))
         if np.isnan(row["RSI"]):
             row["RSI"] = None
-        row["GARCH_Vol"] = _num(row, "GARCH_Vol", "GARCH Vol")
-        row["Max_Drawdown"] = _num(row, "Max_Drawdown", "Max Drawdown")
+        row["GARCH_Vol"] = _num(row, "GARCH_Vol", "GARCH Vol", default=None)
+        row["Max_Drawdown"] = _num(row, "Max_Drawdown", "Max Drawdown", default=None)
 
     # 4. Portfolio heat (for the regime card) — averaged over the rows where
     # it was MEASURED. A missing/NaN heat is skipped, and with none measured

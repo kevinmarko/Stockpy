@@ -15,7 +15,7 @@ Coverage:
     - calculate_leverage_distress_factor   — standard / REIT / BDC per-branch scores
     - calculate_relative_strength_momentum_slope — signed OLS slope × 1000
     - calculate_realized_slippage          — commission-based bps, case-insensitive codes
-    - calculate_options_volatility_edge    — ATR vol-proxy edge (rich vs. cheap)
+    - calculate_options_volatility_edge    — unavailable without option data (NaN)
     - calculate_portfolio_covar_dependency — max pairwise |corr| tail-dependency
 
 Non-duplication note — verified against the existing owners so this suite fills the
@@ -400,17 +400,8 @@ class TestRealizedSlippageKnownAnswer:
 # Topic 29 — calculate_options_volatility_edge
 # =============================================================================
 class TestOptionsVolatilityEdgeKnownAnswer:
-    def test_rich_premium_positive_edge(self, engine):
-        # atr=1, price=100 → proxy = sqrt(252)/100 ≈ 0.158745; minus HV 0.10 → +0.0587.
-        expected = round((1.0 * math.sqrt(252)) / 100.0 - 0.10, 4)
-        assert engine.calculate_options_volatility_edge(0.10, 1.0, 100.0) == pytest.approx(expected)
-        assert engine.calculate_options_volatility_edge(0.10, 1.0, 100.0) > 0
-
-    def test_cheap_premium_negative_edge(self, engine):
-        # High HV relative to ATR proxy → edge < 0 (selling unfavourable).
-        result = engine.calculate_options_volatility_edge(0.50, 1.0, 100.0)
-        assert result < 0
-        assert result == pytest.approx(round((math.sqrt(252)) / 100.0 - 0.50, 4))
+    def test_unavailable_without_option_data(self, engine):
+        assert math.isnan(engine.calculate_options_volatility_edge(0.10, 1.0, 100.0))
 
 
 # =============================================================================
@@ -466,7 +457,7 @@ class TestNoFabricatedHappyPathContrast:
 class TestRealizedSlippageBatchResilience:
     def test_one_unparseable_row_does_not_abort_batch(self, engine):
         # The method is try/except-guarded: a garbage Amount forces the whole call into
-        # the documented 0.0 sentinel rather than raising mid-batch.
+        # NaN rather than raising mid-batch.
         df = pd.DataFrame(
             {
                 "Trans Code": ["BUY", "SELL"],
@@ -475,7 +466,7 @@ class TestRealizedSlippageBatchResilience:
             }
         )
         result = engine.calculate_realized_slippage(df)
-        assert result == 0.0  # graceful degradation, no exception
+        assert math.isnan(result)  # unmeasured, no exception
 
 
 # =============================================================================

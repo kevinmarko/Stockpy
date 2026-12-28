@@ -393,7 +393,9 @@ def _events_features_labels_for_symbol(
     - Events: sampled by ``cusum_filter`` at a time-varying threshold of 2x
       the TRAILING median EWMA vol (``_trailing_cusum_threshold``; adaptive,
       the AFML convention, and lookahead-free).
-    - y_barrier: triple-barrier label per event.
+    - y_barrier: triple-barrier label per event, as the price direction (+1
+      upper barrier, -1 lower, 0 timeout). Barriers depend on the side of
+      y_primary: profit 2 sigma and stop 1 sigma in the trade's direction.
     - t1: the barrier touch time of each event (the end of the window its
       label looked at), for CPCV purging. All four are indexed by event date.
     - y_primary: sign of ``primary_signal`` (built by
@@ -448,11 +450,27 @@ def _events_features_labels_for_symbol(
     if len(events) == 0:
         return empty
 
-    barrier = apply_triple_barrier(
-        events, close, pt_sl_multiples=(2.0, 1.0), vertical_barrier_days=_VERTICAL_BARRIER_DAYS
-    )
-    if barrier.empty:
+    # Profit at 2 sigma, stop at 1 sigma, in the direction of the trade.
+    # apply_triple_barrier takes (upper, lower) price multiples, so a short is
+    # mirrored: stop above, profit below. Its label stays the PRICE direction
+    # (+1 upper, -1 lower), which build_meta_label_target matches to the side.
+    # An event with no short signal (long, flat or unmeasured) keeps the long
+    # barriers; flat and unmeasured events are not trained on.
+    is_short = primary_signal.reindex(events).to_numpy(dtype=float) < 0
+    parts = [
+        apply_triple_barrier(
+            side_events, close, pt_sl_multiples=multiples,
+            vertical_barrier_days=_VERTICAL_BARRIER_DAYS,
+        )
+        for side_events, multiples in (
+            (events[~is_short], (2.0, 1.0)),
+            (events[is_short], (1.0, 2.0)),
+        )
+    ]
+    parts = [part for part in parts if not part.empty]
+    if not parts:
         return empty
+    barrier = pd.concat(parts).sort_index()
 
     y_barrier = barrier["label"].astype(int)
     ev_index = y_barrier.index

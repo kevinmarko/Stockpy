@@ -8,7 +8,6 @@ already-existing scattered coverage.
 Coverage:
   - EvaluationEngine.calculate_edge_ratio      (DataFrame-slice MFE/MAE/Edge/StdDev)
   - EvaluationEngine.calculate_excursion_metrics (long/short (mae, mfe) tuple, direct)
-  - EvaluationEngine.calculate_realized_slippage (implementation shortfall)
   - EvaluationEngine.calculate_tail_dependency   (CoVaR proxy, beta floor)
   - EvaluationEngine.calculate_brinson_fachler   (Series path + DataFrame compat path)
   - EvaluationEngine.calculate_portfolio_heat    (direct)
@@ -546,41 +545,6 @@ class TestExcursionMetrics:
         mae, mfe = eng.calculate_excursion_metrics(100.0, 100.123456, 99.876543, "long")
         assert mae == round(mae, 4)
         assert mfe == round(mfe, 4)
-
-
-# ===========================================================================
-# TestRealizedSlippage
-# ===========================================================================
-
-class TestRealizedSlippage:
-    """calculate_realized_slippage = (entry - expected)/expected (implementation shortfall)."""
-
-    def test_paid_more_is_positive_drag(self):
-        eng = _engine()
-        # paid 102, expected 100 → +0.02
-        assert eng.calculate_realized_slippage(102.0, 100.0) == pytest.approx(0.02, abs=1e-9)
-
-    def test_paid_less_is_negative(self):
-        eng = _engine()
-        assert eng.calculate_realized_slippage(98.0, 100.0) == pytest.approx(-0.02, abs=1e-9)
-
-    def test_nan_entry_returns_nan(self):
-        eng = _engine()
-        assert math.isnan(eng.calculate_realized_slippage(float("nan"), 100.0))
-
-    def test_nan_expected_returns_nan(self):
-        eng = _engine()
-        assert math.isnan(eng.calculate_realized_slippage(100.0, float("nan")))
-
-    def test_non_positive_expected_returns_nan(self):
-        eng = _engine()
-        assert math.isnan(eng.calculate_realized_slippage(100.0, 0.0))
-        assert math.isnan(eng.calculate_realized_slippage(100.0, -5.0))
-
-    def test_rounded_to_four_places(self):
-        eng = _engine()
-        result = eng.calculate_realized_slippage(100.123456, 100.0)
-        assert result == round(result, 4)
 
 
 # ===========================================================================
@@ -1893,8 +1857,8 @@ class TestEvaluatePortfolioBranches:
         assert prov.calls == [["AAPL", "MSFT"]]  # one batched pre-fetch
         a, m = out.iloc[0], out.iloc[1]
         assert math.isclose(a["MAE"], 0.05) and math.isclose(a["MFE"], 0.10)
-        assert math.isclose(a["Realized Slippage"],
-                            EvaluationEngine().calculate_realized_slippage(100.0, 102.0))
+        # No recorded decision price; the 2% move to today's price is drift, not slippage.
+        assert math.isnan(a["Realized Slippage"])
         assert math.isnan(m["MAE"]) and math.isnan(m["Edge Ratio"])  # no trade history
         # stop_loss_pct is derived from |VaR_95|.
         assert list(out["stop_loss_pct"]) == [0.04, 0.08]

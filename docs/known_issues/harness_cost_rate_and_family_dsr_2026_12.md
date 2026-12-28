@@ -25,7 +25,7 @@ Halving the rate alone would have removed the margin that hid this, so both were
 - Every daily adapter now measures the turnover of the weights it holds, trend gate included, and is charged that
   (`_with_turnover`). The registered number is only a fallback.
 - `lgbm_ranker` measures what changes when a 21-day holding expires (`_cohort_turnover`).
-- `pairs_trading` still uses its registered 0.04; its maths is replaced in a separate change.
+- `pairs_trading` measures both legs, daily re-hedging included (since its rebuild, `docs/signals/pairs_trading.md`).
 
 Cost per year:
 

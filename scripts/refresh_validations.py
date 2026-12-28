@@ -73,9 +73,9 @@ logic. The Sahm reading is the live ``macro_engine.sahm_series_from_unrate``
 formula, visible only from the end of the month after its reference month
 (``_sahm_from_unrate``, shared with ``signal_replay_balanced_blend``).
 Two documented v1 caveats (see ``_build_macro_regime_adapter``'s own
-docstring): the HMM regime-downgrade overlay is not replayed, and sector is a
-CURRENT snapshot (``_load_ticker_sectors``, ``forecasting/data/ticker_sectors.csv``)
-applied across the full backtest history.
+docstring): the HMM regime-downgrade overlay is not replayed, and the live
+module's sector rotation is not replayed either (the scored portfolio uses no
+sector labels).
 
 Narrower forecast-direction proxy (Forecast Aligned)
 --------------------------------------------------------
@@ -149,6 +149,7 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple, Union
 import numpy as np
 import pandas as pd
 
+from numeric_utils import finite_or_nan
 from validation.pbo_basis import pbo_basis_of
 from validation.metrics import rolling_downside_deviation
 from validation.thresholds import (
@@ -728,12 +729,34 @@ def _long_short_weights(ranker: Any, X_panel: pd.DataFrame, feat_cols: List[str]
     return (long - short).div(half, axis=0)[n >= 2]
 
 
+def _gross_margin_from_raw(raw_json_col: Optional[pd.Series], index: pd.Index) -> pd.Series:
+    """``grossMargins`` per row of a ``raw_json`` column; NaN when it has none."""
+    if raw_json_col is None:
+        return pd.Series(np.nan, index=index)
+
+    def parse(text: str) -> float:
+        try:
+            return finite_or_nan(json.loads(text).get("grossMargins"))
+        except (AttributeError, TypeError, ValueError):
+            return float("nan")
+
+    # A payload repeats on every day until the next filing: parse each one once.
+    codes, payloads = pd.factorize(
+        raw_json_col.map(lambda raw: raw if isinstance(raw, str) else json.dumps(raw) if isinstance(raw, dict) else None)
+    )
+    values = np.array([parse(p) for p in payloads] + [np.nan])
+    return pd.Series(values[codes], index=index)
+
+
 def _cohort_turnover(weights: pd.DataFrame, horizon_days: int, step_days: int) -> float:
     """Mean turnover per trading day of a book held ``horizon_days`` and then
     replaced by the one formed when it expires, for books formed every
     ``step_days``. Too few dates to see a replacement: a full sale and rebuy."""
     lag = max(1, round(horizon_days / step_days))
-    traded = (weights - weights.shift(lag)).iloc[lag:].abs().sum(axis=1)
+    traded = (weights - weights.shift(lag)).abs().sum(axis=1)
+    # A CPCV path can join separate blocks of dates; a replacement across the join never happened.
+    dates = pd.Series(weights.index, index=weights.index)
+    traded = traded[(dates - dates.shift(lag)).dt.days <= 2 * horizon_days]
     if traded.empty:
         traded = 2.0 * weights.abs().sum(axis=1)
     return float(traded.mean()) / horizon_days
@@ -2749,7 +2772,10 @@ def _compute_signal_replay_panel(closes: pd.DataFrame) -> Optional["SignalReplay
 
         book_to_market = 1.0 / pb_ratio.replace(0.0, np.nan)
         earnings_yield = 1.0 / pe_ratio.replace(0.0, np.nan)
-        quality_factor_score = pd.concat([roe, op_margin], axis=1).mean(axis=1, skipna=True)
+        # As live scoring: the mean of the available profitability measures.
+        quality_factor_score = pd.concat(
+            [roe, op_margin, _gross_margin_from_raw(raw_json_col, common_index)], axis=1,
+        ).mean(axis=1, skipna=True)
         log_market_cap = np.log(market_cap.where(market_cap > 0))
 
         features[ticker] = pd.DataFrame({
@@ -4326,23 +4352,28 @@ def _build_pairs_trading_adapter(
     closes: pd.DataFrame,
     shares: Optional[Dict[str, float]] = None,
 ) -> Tuple[pd.DataFrame, pd.Series, Dict[str, pd.Series]]:
-    """Kalman-filter dynamic hedge ratio statistical arbitrage on cointegrated pairs
+    """Dynamic hedge ratio statistical arbitrage on cointegrated pairs
     (e.g., XOM / CVX energy pair), gated by a Faber (2007) SMA-200 market-trend filter.
 
     Academic basis & methodology:
       * Engle-Granger (1987) two-step cointegration & half-life of mean reversion.
-      * Dynamic state-space Kalman filter (beta slope and alpha intercept estimation)
-        to adapt to structural hedge ratio drift without in-sample lookahead.
+      * Recursive regression of log Y on log X with a fixed forgetting factor (beta slope and
+        alpha intercept), to follow slow hedge ratio drift without in-sample lookahead. The
+        spread is the one-step-ahead innovation, in log units.
       * Rolling z-score of spread with entry at |Z| > 2.0, exit on 0-cross or cointegration
         break (rolling ADF p > 0.10), and stop loss at |Z| > 4.0.
       * Faber (2007) SMA-200 market-trend de-risking overlay on SPY: when SPY is below its
         200-day SMA at the prior close, pairs exposure is de-risked to cash (0.0).
 
+    History: the first MIN_HISTORY_BARS (500) bars are formation (filter burn-in, then the
+    first half-life and ADF windows). They are left out of the returns, and a pair with no
+    bar beyond them returns empty frames.
+
     Universe:
       Requires a cointegrated pair (default: ["XOM", "CVX"]) and optionally "SPY" as the
       market-trend benchmark. If SPY is omitted, runs ungated by the macro trend filter.
     """
-    from signals.pairs_trading import generate_pairs_signals
+    from signals.pairs_trading import MIN_HISTORY_BARS, generate_pairs_signals
 
     if isinstance(closes, pd.Series):
         raise ValueError("pairs_trading adapter requires a multi-column DataFrame with at least two asset prices.")
@@ -4361,7 +4392,7 @@ def _build_pairs_trading_adapter(
     y_prices = closes[y_col].dropna()
     x_prices = closes[x_col].dropna()
     common_idx = y_prices.index.intersection(x_prices.index)
-    if len(common_idx) < 60:
+    if len(common_idx) < MIN_HISTORY_BARS:
         return pd.DataFrame(), pd.Series(dtype=float), {}
 
     y_prices = y_prices.loc[common_idx]
@@ -4370,6 +4401,7 @@ def _build_pairs_trading_adapter(
     # Generate signals via the production signals.pairs_trading module
     signals_df = generate_pairs_signals(y_prices, x_prices)
     daily_returns = signals_df["daily_returns"].copy()
+    held = signals_df[["weight_y", "weight_x"]].shift(1, fill_value=0.0)
 
     # Apply Faber SMA-200 trend gate on SPY if present
     if "SPY" in closes.columns:
@@ -4378,33 +4410,32 @@ def _build_pairs_trading_adapter(
         uptrend = (spy_close > spy_sma200).astype(float)
         trend_gate = uptrend.shift(1).fillna(0.0) > 0.5
         daily_returns = daily_returns.where(trend_gate, 0.0)
-        # Drop rows where any required copula metric is genuinely missing instead of fabricating zeros (Constraint #4)
-        valid_idx = spy_sma200.dropna().index.intersection(
-            signals_df.dropna(subset=["spread", "z_score", "beta", "position"]).index
-        )
-    else:
-        # Drop rows where any required copula metric is genuinely missing instead of fabricating zeros (Constraint #4)
-        valid_idx = signals_df.dropna(subset=["spread", "z_score", "beta", "position"]).index
-        if len(valid_idx) > 60:
-            valid_idx = valid_idx[60:]
+        held = held.where(trend_gate, 0.0)
 
-    if len(valid_idx) == 0:
+    # Formation ends at the first bar where every statistic is measured. From there every
+    # bar is kept: dropping a later bar for a missing z-score would also drop the return
+    # earned on it by the position held from the bar before. Missing features stay NaN.
+    measured = signals_df[["spread", "z_score", "beta", "rolling_p"]].notna().all(axis=1)
+    if "SPY" in closes.columns:
+        measured &= spy_sma200.notna()
+    if not measured.any():
         return pd.DataFrame(), pd.Series(dtype=float), {}
+    valid_idx = signals_df.index[int(measured.to_numpy().argmax()):]
 
     X = pd.DataFrame(index=valid_idx)
-    X["Z_Score"] = signals_df["z_score"].loc[valid_idx].fillna(0.0)
-    X["Spread"] = signals_df["spread"].loc[valid_idx].fillna(0.0)
-    X["Beta"] = signals_df["beta"].loc[valid_idx].fillna(1.0)
-    X["Alpha"] = signals_df["alpha"].loc[valid_idx].fillna(0.0)
-    X["Rolling_P"] = signals_df["rolling_p"].loc[valid_idx].fillna(1.0)
+    X["Z_Score"] = signals_df["z_score"].loc[valid_idx]
+    X["Spread"] = signals_df["spread"].loc[valid_idx]
+    X["Beta"] = signals_df["beta"].loc[valid_idx]
+    X["Alpha"] = signals_df["alpha"].loc[valid_idx]
+    X["Rolling_P"] = signals_df["rolling_p"].loc[valid_idx]
     if "SPY" in closes.columns:
         X["SPY_SMA_200"] = spy_sma200.loc[valid_idx]
 
     # Benchmark return: equal-weighted pair buy-and-hold
-    y = ((y_prices.pct_change() + x_prices.pct_change()) / 2.0).loc[valid_idx].fillna(0.0)
+    y = ((signals_df["y"].pct_change() + signals_df["x"].pct_change()) / 2.0).loc[valid_idx]
 
     precomputed = {
-        "Pairs_MeanReversion_DynamicHedge": daily_returns.loc[valid_idx],
+        "Pairs_MeanReversion_DynamicHedge": _with_turnover(daily_returns.loc[valid_idx], held),
     }
     return X, y, precomputed
 
@@ -4554,7 +4585,7 @@ def _make_strategy_fn(
 #     ``_make_strategy_fn`` for a plain dict.
 #   * ``turnover`` — fallback average daily turnover. Shape-1 adapters tag each
 #     series with the turnover measured from its own weights (_with_turnover) and
-#     are charged that; only pairs_trading still uses this number.
+#     are charged that; this number is only a fallback.
 #     Unused (baked into the adapter's own returned trials) for shapes 2/3.
 #   * ``universe``  — list of tickers the adapter needs.  A SINGLE-name universe
 #     (``["SPY"]``) means the adapter is invoked with the SPY close ``pd.Series``;
@@ -4665,8 +4696,7 @@ STRATEGY_REGISTRY: Dict[str, Tuple[Callable, float, Union[List[str], Callable[[]
     ),
     # Real point-in-time macro-regime reconstruction (see
     # _build_macro_regime_adapter's docstring for the full honesty contract:
-    # real MacroEconomicDTO reuse, HMM-downgrade-excluded v1 scope, and the
-    # documented "Consumer Staples" vs "Consumer Defensive" fidelity note).
+    # real MacroEconomicDTO reuse and HMM-downgrade-excluded v1 scope).
     "macro_regime_pit": (_build_macro_regime_adapter, 0.02, _spy_plus_wide_universe),
     # Narrower ARIMA+Holt-Winters forecast-direction proxy (see
     # _build_forecast_direction_adapter's docstring for the full honesty

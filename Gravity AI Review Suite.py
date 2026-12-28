@@ -1685,13 +1685,14 @@ class GravityAIAuditor:
             
             # 1. Verify Engle-Granger and half-life on synthetic data
             _np.random.seed(42)
-            n = 252
-            x = _np.cumsum(_np.random.normal(0, 1, n)) + 100.0
+            n = 750  # the signal needs 500 bars before its first z-score
+            log_x = _np.log(100.0) + _np.cumsum(_np.random.normal(0, 0.01, n))
             spread = [0.0]
             for _ in range(n - 1):
-                spread.append(0.9 * spread[-1] + _np.random.normal(0, 0.5))
+                spread.append(0.9 * spread[-1] + _np.random.normal(0, 0.005))
             spread = _np.array(spread)
-            y = 0.5 * x + 10.0 + spread
+            x = _np.exp(log_x)
+            y = _np.exp(0.5 * log_x + 1.0 + spread)
             
             y_series = _pd.Series(y)
             x_series = _pd.Series(x)
@@ -1711,12 +1712,12 @@ class GravityAIAuditor:
             hl_ok = 5.0 <= hl <= 8.0
             pairs_report["half_life_calculation_correct"] = bool(hl_ok)
             
-            # 2. Verify Kalman hedge ratio estimation
-            # Center x to ensure beta converges cleanly to 0.5 without intercept interference
-            x_centered = _np.random.normal(0, 5, n)
-            y_centered = 10.0 + 0.5 * x_centered + _np.random.normal(0, 0.5, n)
-            kh = KalmanHedgeRatio(transition_covariance_multiplier=1e-5, observation_covariance=1e-3)
-            hedge_df = kh.estimate_hedge_ratio(_pd.Series(y_centered), _pd.Series(x_centered))
+            # 2. Verify hedge ratio estimation (log Y on log X) on a stationary relation
+            log_x_flat = _np.random.normal(0, 0.05, n)
+            log_y_flat = 1.0 + 0.5 * log_x_flat + _np.random.normal(0, 0.005, n)
+            hedge_df = KalmanHedgeRatio().estimate_hedge_ratio(
+                _pd.Series(_np.exp(log_y_flat)), _pd.Series(_np.exp(log_x_flat))
+            )
             beta_est = hedge_df['beta'].iloc[-20:].mean()
             beta_ok = abs(beta_est - 0.5) < 0.15
             pairs_report["kalman_beta_correct"] = bool(beta_ok)
@@ -5169,7 +5170,7 @@ class GravityAIAuditor:
             all_pass = all_pass and bug3_numerator
 
             # ------------------------------------------------------------------
-            # BUG-4: calculate_momentum_metrics returns NaN for <253 bars
+            # BUG-4: calculate_momentum_metrics needs each measure's own history
             # ------------------------------------------------------------------
             short_dates = pd.date_range("2024-01-01", periods=100, freq="B")
             short_df = pd.DataFrame({
@@ -5180,15 +5181,17 @@ class GravityAIAuditor:
             out_mom = pe.calculate_momentum_metrics(short_df)
             roc_nan = math.isnan(out_mom["ROC_12M"].iloc[-1])
             audit["checks"].append({
-                "check": "BUG-4: calculate_momentum_metrics returns NaN (not 0.0) for ROC_12M when len(df)<253",
+                "check": "BUG-4: calculate_momentum_metrics returns NaN (not 0.0) for ROC_12M when len(df)<254",
                 "passed": roc_nan,
                 "detail": f"ROC_12M value={out_mom['ROC_12M'].iloc[-1]!r}",
             })
             all_pass = all_pass and roc_nan
 
-            vol_nan = math.isnan(out_mom["Realized_Vol_60D"].iloc[-1])
+            vol_nan = math.isnan(
+                pe.calculate_momentum_metrics(short_df.head(30).copy())["Realized_Vol_60D"].iloc[-1]
+            )
             audit["checks"].append({
-                "check": "BUG-4: calculate_momentum_metrics returns NaN (not 0.0) for Realized_Vol_60D when len(df)<253",
+                "check": "BUG-4: calculate_momentum_metrics returns NaN (not 0.0) for Realized_Vol_60D when len(df)<62",
                 "passed": vol_nan,
                 "detail": f"Realized_Vol_60D value={out_mom['Realized_Vol_60D'].iloc[-1]!r}",
             })

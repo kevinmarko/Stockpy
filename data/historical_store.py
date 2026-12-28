@@ -114,6 +114,7 @@ import pandas as pd
 # patching ``data.historical_store.resolve_database_url`` -- the same
 # _isolate_*_db_in_tests pattern every sibling store uses.
 from db_config import resolve_database_url
+from numeric_utils import mean_of_available
 
 if TYPE_CHECKING:
     from data.robinhood_portfolio import AccountSnapshot
@@ -2329,13 +2330,24 @@ class HistoricalStore:
     )
     _PIT_FUNDAMENTALS_ORDER = "ORDER BY report_date DESC, as_of DESC"
     _PIT_FUNDAMENTALS_COLS = (
-        "pe_ratio, pb_ratio, roe, market_cap, eps, operating_margin, debt_to_equity"
+        "pe_ratio, pb_ratio, roe, market_cap, eps, operating_margin, raw_json"
     )
+
+    @staticmethod
+    def _pit_row_with_gross_margin(row: tuple) -> tuple:
+        """Swap the trailing ``raw_json`` of a ``_PIT_FUNDAMENTALS_COLS`` row
+        for its ``grossMargins`` value (no typed column holds it). ``None``
+        when the payload is absent, unreadable or has no such key."""
+        try:
+            gross = json.loads(row[-1]).get("grossMargins")
+        except (TypeError, ValueError, AttributeError):
+            gross = None
+        return (*row[:-1], gross)
 
     @staticmethod
     def _pit_fundamentals_from_row(row: Optional[tuple]) -> Dict[str, float]:
         """The 9-key dict ``get_fundamentals_asof`` returns, from one
-        ``_PIT_FUNDAMENTALS_COLS`` row (all NaN for ``None``)."""
+        ``_pit_row_with_gross_margin`` row (all NaN for ``None``)."""
         nan = float('nan')
         out = {
             "book_to_market": nan,
@@ -2350,7 +2362,7 @@ class HistoricalStore:
         }
         if not row:
             return out
-        pe, pb, roe_val, mcap, eps_val, op_margin, dte = row
+        pe, pb, roe_val, mcap, eps_val, op_margin, gross_margin = row
 
         if pe is not None:
             out["pe_ratio"] = float(pe)
@@ -2373,11 +2385,9 @@ class HistoricalStore:
         if roe_val is not None:
             out["roe"] = float(roe_val)
 
-        # quality_factor_score
-        if roe_val is not None and op_margin is not None:
-            out["quality_factor_score"] = float(roe_val + op_margin) / 2.0
-        elif dte is not None:
-            out["quality_factor_score"] = -float(dte)
+        # Same definition as live scoring (processing_engine): mean of the
+        # available profitability measures, all fractions; no debt fallback.
+        out["quality_factor_score"] = mean_of_available(roe_val, op_margin, gross_margin)
         return out
 
     def get_fundamentals_asof(self, symbol: str, as_of_date: datetime) -> Dict[str, float]:
@@ -2407,6 +2417,8 @@ class HistoricalStore:
             logger.warning("HistoricalStore.get_fundamentals_asof failed: %s", exc)
             row = None
 
+        if row:
+            row = self._pit_row_with_gross_margin(row)
         return self._pit_fundamentals_from_row(row)
 
     def get_fundamentals_pit_rows(self, symbol: str) -> List[tuple]:
@@ -2427,7 +2439,10 @@ class HistoricalStore:
                     """,  # nosec B608 - class constants, no user input
                     (symbol.upper(),),
                 ).fetchall()
-            return [(str(r[0]), str(r[1]), tuple(r[2:])) for r in rows]
+            return [
+                (str(r[0]), str(r[1]), self._pit_row_with_gross_margin(tuple(r[2:])))
+                for r in rows
+            ]
         except Exception as exc:
             logger.warning("HistoricalStore.get_fundamentals_pit_rows failed: %s", exc)
             return []

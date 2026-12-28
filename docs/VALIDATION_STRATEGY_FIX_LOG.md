@@ -4565,8 +4565,8 @@ Code only. Detail: `docs/known_issues/harness_cost_rate_and_family_dsr_2026_12.m
 - **Costs fall from a flat 11 bps per side to 5.61 (`large_cap`) or 6.61 (`mid_cap`).** This is a correction, but it
   *loosens* the gate: at 0.03/day turnover net return rises by 0.41 or 0.33 points a year. No threshold changed.
 - **Turnover is measured from each strategy's own weights** instead of a registered guess, which *tightens* the gate
-  where the guess was low (`signal_replay_balanced_blend`: 0.06 registered, 0.178 measured). `pairs_trading` keeps its
-  registered 0.04 until its maths is replaced.
+  where the guess was low (`signal_replay_balanced_blend`: 0.06 registered, 0.178 measured). `pairs_trading` measures
+  its own since its rebuild (next entry).
 - **Embargo** starts after the last overlapping label, so long-label CPCV splits train on fewer rows.
 - **Family DSR** now corrects for the other strategies. It is a report, not a gate.
 - **Hit rate and average trade** no longer count days without a position.
@@ -4574,3 +4574,27 @@ Code only. Detail: `docs/known_issues/harness_cost_rate_and_family_dsr_2026_12.m
 **Pending:** one full re-run, after the pairs-trading fix has also merged, at 90% coverage or better, with a table of
 every verdict before and after. Until then a summary without `cost_bps_per_side` is on the old basis, and no verdict
 in this log is changed by this entry.
+## 2026-12-28 — `pairs_trading` rebuilt on log prices: every stored result is pending a re-run
+
+**Defect.** The hedge-ratio filter ran on raw prices with noise settings so loose that alpha and beta absorbed the spread.
+The strategy traded what was left over. No threshold was changed and nothing was tuned on returns.
+
+Simulated pairs (1,500 bars, true half-life 10 days; "unrelated" is two independent random walks):
+
+| | Before (6 pairs) | After (40 pairs) |
+|---|---|---|
+| Correlation of the spread with the true one, median | 0.18 | 0.97 |
+| Half-life read from the spread, median | 0.2 days | 9.5 days |
+| Rolling check passes ($p \le 0.10$) on unrelated pairs | 96% of bars | 5% |
+| Rolling check passes on real pairs | 98% of bars | 57% |
+| Entries per unrelated pair | 44 | 1.5 |
+
+**Fix.** Log prices, a recursive regression with a fixed forgetting factor (0.998), and the one-step-ahead innovation as
+the spread; 250 bars of burn-in and 500 bars before a first signal; a rolling check over 250 bars with Engle-Granger critical
+values; returns and turnover that match a two-leg dollar simulation; pair screening corrected for the number of pairs
+tested. In the validation adapter the first 500 bars are formation and are left out of the returns, and later bars are no
+longer dropped for a missing z-score (that also dropped the return earned on them).
+
+**Status.** The numbers recorded for `pairs_trading` anywhere above (its latest verdict was `deployable=False`) come from the
+old spread. No new validation was run with this change, so there is no new verdict. The harness is charged the
+turnover measured from both leg weights, SPY gate included (the simulated pairs above trade about 0.046 a day). Details: `docs/signals/pairs_trading.md`.

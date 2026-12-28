@@ -329,7 +329,8 @@ class TestYFinanceProvider:
         from data.market_data import YFinanceProvider
         provider = YFinanceProvider()
         mock_ticker = MagicMock()
-        mock_ticker.info = {"trailingPE": 28.5, "shortName": "Apple Inc."}
+        mock_ticker.info = {"trailingPE": 28.5, "shortName": "Apple Inc.",
+                            "currency": "USD", "financialCurrency": "USD"}
         with patch("yfinance.Ticker", return_value=mock_ticker):
             fund = provider.get_fundamentals("AAPL")
         assert fund.get("trailingPE") == 28.5

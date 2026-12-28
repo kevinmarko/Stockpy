@@ -361,3 +361,13 @@ from activation.
     above. If the Kelly sample is in the affected state, more entries diverge from arm B; otherwise the change is nil or negligible.
   - *Unchanged.* Both arms, the metric, the planned n and divergent-pair minimum, the read point, the hard stop and
     the decision rule. The read discloses the deploy date of this fix. Nothing above is edited by this note.
+- 2026-12-28 (**three input fixes in live scoring; disclosure only, no S6 outcome was looked at**):
+  - *What changed in live scoring.* (1) A foreign company's earnings and book value per share are now in the currency
+    of its price, or unavailable; before, they were in the home currency, so `graham_value` saw a US-listed
+    foreign company as far too cheap (`docs/known_issues/foreign_company_per_share_currency_2026_12.md`).
+    (2) `macro_regime` recognises "Consumer Defensive" as staples. (3) `multifactor` now has 60-day volatility
+    for stocks with 62 to 252 days of history; before it was blank. Volatility is ranked across all names, so every
+    name's low-volatility part can move a little. 6-month return is filled in for the same stocks (from 128 days),
+    but only trade-quality models read it, and none is deployed.
+  - *What it means here.* The mix of entries can shift from the deploy on. Both arms size the same entries.
+  - *Unchanged.* Both arms, the metric, the planned n, the read point, the hard stop and the decision rule.

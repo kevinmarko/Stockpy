@@ -376,6 +376,65 @@ def build_entry_context(
         }
 
 
+def entry_slippage(fill_price: Any, side: Any, key_indicators_json: Any) -> Optional[float]:
+    """Opening fill against the price the decision used, as a fraction; positive
+    is a worse fill. None when either price or the side was not recorded.
+
+    A split while the position is held rebases the snapshot's ``entry_price``
+    but not its decision record, so the decision price is rebased here.
+    """
+    fill = _positive_or_none(fill_price)
+    try:
+        context = json.loads(key_indicators_json) if key_indicators_json else None
+    except (TypeError, ValueError):
+        return None
+    decision = _positive_or_none(context.get("price_at_decision")) if isinstance(context, dict) else None
+    sign = {"buy": 1.0, "long": 1.0, "sell": -1.0, "short": -1.0}.get(str(side or "").strip().lower())
+    if fill is None or decision is None or sign is None:
+        return None
+    for action in context.get("corporate_actions") or []:
+        if isinstance(action, dict) and action.get("action") == "split":
+            ratio = _positive_or_none(action.get("ratio"))
+            if ratio is None:
+                return None
+            decision /= ratio
+    return sign * (fill - decision) / decision
+
+
+def entry_slippage_by_trade(engine: Any, trade_ids: Any) -> Dict[int, float]:
+    """``{trades.trade_id: entry_slippage}`` for bridged paper closes, one query.
+
+    Both prices come from the entry snapshot: shares added later do not change
+    them, and :func:`entry_slippage` handles a split. A trade with no snapshot is absent.
+    Never raises: display only.
+    """
+    try:
+        ids = sorted({int(t) for t in trade_ids})
+        if not ids or engine is None:
+            return {}
+        from sqlalchemy import bindparam, inspect, text
+
+        insp = inspect(engine)
+        if not (insp.has_table("paper_closed_trades") and insp.has_table("paper_entry_snapshots")):
+            return {}
+        query = text(
+            "SELECT c.bridged_trade_id, s.entry_price, s.side, s.key_indicators_json "
+            "FROM paper_closed_trades c JOIN paper_entry_snapshots s ON s.snapshot_id = c.entry_snapshot_id "
+            "WHERE c.bridged_trade_id IN :ids"
+        ).bindparams(bindparam("ids", expanding=True))
+        out: Dict[int, float] = {}
+        with engine.connect() as conn:
+            for start in range(0, len(ids), 500):  # SQLite caps bound parameters
+                for tid, fill, side, context in conn.execute(query, {"ids": ids[start:start + 500]}):
+                    value = entry_slippage(fill, side, context)
+                    if value is not None:
+                        out[int(tid)] = value
+        return out
+    except Exception as exc:  # noqa: BLE001 -- telemetry never blocks a cycle
+        logger.warning("entry_slippage_by_trade failed: %s", exc)
+        return {}
+
+
 def build_exit_context(row: Any, *, signal: Any, held_qty: Any, macro_dto: Any = None) -> Dict[str, Any]:
     """Exit context for a pipeline SELL on an EXIT_SIGNALS row. Never raises."""
     try:

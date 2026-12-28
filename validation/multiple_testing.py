@@ -125,6 +125,25 @@ def benjamini_hochberg(pvalues: Sequence[float], alpha: float = 0.05) -> List[bo
     return rejected_mask.tolist()
 
 
+def benjamini_hochberg_adjusted(pvalues: Sequence[float]) -> List[float]:
+    """BH-adjusted p-values, same length and order as *pvalues*: the smallest
+    ``alpha`` at which ``benjamini_hochberg`` would reject each hypothesis.
+
+    NaN counts in ``m`` (as it does there) and stays NaN in the output.
+    """
+    m = len(pvalues)
+    if m == 0:
+        return []
+    pvals = np.asarray(pvalues, dtype=float)
+    safe_pvals = np.where(np.isnan(pvals), 1.0, pvals)
+    order = np.argsort(safe_pvals, kind="stable")
+    scaled = safe_pvals[order] * m / np.arange(1, m + 1)
+    # Step-up: each rank takes the smallest value at its own rank or later.
+    adjusted = np.empty(m)
+    adjusted[order] = np.minimum(np.minimum.accumulate(scaled[::-1])[::-1], 1.0)
+    return np.where(np.isnan(pvals), np.nan, adjusted).tolist()
+
+
 # ---------------------------------------------------------------------------
 # Family-wise Deflated Sharpe Ratio
 # ---------------------------------------------------------------------------

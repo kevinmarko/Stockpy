@@ -29,6 +29,7 @@ from settings import settings
 
 
 from numeric_utils import finite_or_none as _finite_or_none  # shared finite-number helper (one implementation; 2026-11-19)
+from numeric_utils import mean_of_available
 
 
 from numeric_utils import finite_or_nan as _finite_or_nan  # shared finite-number helper (one implementation; 2026-11-19)
@@ -291,12 +292,6 @@ class ProcessingEngine:
             except Exception:
                 spy_rs_by_date = None  # the per-ticker call then builds (or fails) on its own
 
-        # Calculate realized slippage (Topic 28)
-        # EXPLANATION: The research engine returns a float directly for the slippage metric now.
-        avg_slippage = self.research_engine.calculate_realized_slippage(
-            transactions_df if transactions_df is not None else pd.DataFrame()
-        )
-
         # Calculate portfolio tail-dependency covariance risk (Topic 30)
         returns_dict = {}
         for t, d in raw_tech_data.items():
@@ -505,7 +500,8 @@ class ProcessingEngine:
 
                     # Advanced Research Keys mapped to Schema
                     'RS-MACD': rs_slope,
-                    'Realized Slippage': avg_slippage,
+                    # Per trade, a fraction: EvaluationEngine.evaluate_portfolio fills it.
+                    'Realized Slippage': float('nan'),
                     'Options IV Edge': iv_edge,
                     'CoVaR Proxy': max_corr,
                 }
@@ -517,29 +513,8 @@ class ProcessingEngine:
         return results
 
     def calculate_technicals_vectorized(self, raw_tech_data, transactions_df=None):
-        # EXPLANATION: Implements Step 3 of instructions.
-        # Calculates MACD aligned variables and computes the Options IV Edge from historical vol and ATR.
-        res = self.calculate_technical_metrics(raw_tech_data, transactions_df)
-        for ticker, metrics in res.items():
-            # 'MACD' is now set directly inside calculate_technical_metrics() itself
-            # (as an alias of 'MACD_Line'), so both the vectorized and non-vectorized
-            # paths get it from the same single place -- no post-hoc patch needed here.
-            df = raw_tech_data.get(ticker)
-            if df is not None and not df.empty and len(df) >= 14:
-                try:
-                    returns = df['Close'].pct_change().dropna()
-                    atr_series = df['ATR'] if 'ATR' in df.columns else ta.atr(df['High'], df['Low'], df['Close'], length=14)
-                    close_arr = df['Close'].to_numpy()
-                    
-                    options_edge = self.research_engine.calculate_options_volatility_edge(
-                        historical_vol=float(returns.std() * math.sqrt(252)), 
-                        atr=float(atr_series.iloc[-1]), 
-                        price=float(close_arr[-1])
-                    )
-                    metrics['Options IV Edge'] = options_edge
-                except Exception as e:
-                    logging.warning(f"Vectorized Options IV Edge calculation failed for {ticker}: {e}")
-        return res
+        # MACD aligned variables ('MACD' is set inside calculate_technical_metrics()).
+        return self.calculate_technical_metrics(raw_tech_data, transactions_df)
 
     # ==========================================================================
     # ==========================================================================
@@ -807,13 +782,6 @@ class ProcessingEngine:
                 # having more metrics present. grossMargins (emitted by
                 # data/yahoo_fundamentals.py) is now consumed here. Missing metrics
                 # are skipped, never treated as 0.0 (CONSTRAINT #4).
-                _quality_inputs = []
-                for _q in (info.get('returnOnEquity'),
-                           info.get('operatingMargins'),
-                           info.get('grossMargins')):
-                    _qf = _finite_or_none(_q)
-                    if _qf is not None:
-                        _quality_inputs.append(_qf)
                 # NaN when none of the three is available. There is no
                 # -debt_to_equity fallback: a leverage ratio (e.g. -1.5) is in
                 # different units from margin fractions (0.15-0.35), and
@@ -821,9 +789,10 @@ class ProcessingEngine:
                 # so mixing the two put a fallback ticker at an arbitrary
                 # extreme. multifactor drops a NaN Quality factor for that
                 # ticker and averages the factors it does have.
-                quality_factor_score = (
-                    sum(_quality_inputs) / len(_quality_inputs)
-                    if _quality_inputs else float('nan')
+                quality_factor_score = mean_of_available(
+                    info.get('returnOnEquity'),
+                    info.get('operatingMargins'),
+                    info.get('grossMargins'),
                 )
 
                 vol_60d = realized_vol_60d_map.get(ticker)
@@ -945,11 +914,7 @@ class ProcessingEngine:
         real downstream consumers). All use .shift(1) to guarantee no lookahead.
         Also computes realized 60-day volatility and Momentum_Vol_Scaled.
         """
-        if df.empty or len(df) < 253:
-            # BUG-FIX: was 0.0 — but 0% momentum is a FABRICATED value for
-            # securities with insufficient history. Downstream signal modules
-            # (CrossSectionalMomentum, TimeSeriesMomentum) must see NaN and
-            # treat these as "no opinion", not "flat". Constraint #4.
+        if df.empty:
             _nan = float('nan')
             df['ROC_12M'] = _nan
             df['ROC_6M'] = _nan
@@ -957,6 +922,9 @@ class ProcessingEngine:
             df['Momentum_Vol_Scaled'] = _nan
             return df
 
+        # No shared length floor: each shift/rolling window below is NaN until
+        # it has its own history (ROC_12M 254 bars, ROC_6M 128, vol 62), so a
+        # young name keeps its short measures and never a fabricated 0.0.
         df = df.sort_index()
 
         # 1. Trailing returns (without skip) shifted by 1 to guarantee no lookahead
@@ -976,8 +944,8 @@ class ProcessingEngine:
         # Momentum Vol Scaled = ROC_12M * (0.10 / realized_vol_60d)
         # Handle zero or NaN volatility safely -- NaN (never a fabricated 0.0)
         # when the scaled value cannot genuinely be computed (CONSTRAINT #4):
-        # a ticker with <60 days of history should read as "no opinion", not
-        # "flat momentum".
+        # a ticker without 12 months of history should read as "no opinion",
+        # not "flat momentum".
         df['Momentum_Vol_Scaled'] = np.where(
             (realized_vol_60d > 0) & (df['ROC_12M'].notna()) & (realized_vol_60d.notna()),
             df['ROC_12M'] * (0.10 / realized_vol_60d),

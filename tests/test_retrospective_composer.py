@@ -1316,3 +1316,22 @@ def test_evaluator_exception_reports_bridge_not_reached():
 def test_bridge_ran_but_data_missing_keeps_bridge_reached_true():
     rec, bars = _composer_with(_RecordingEngine(result=pd.DataFrame([{"MAE": None, "MFE": None}])))._evaluate_trade_excursion(_good_trade())
     assert bars is False and rec["bridge_reached"] is True
+
+
+@pytest.mark.parametrize("context, expected", [
+    ('{"price_at_decision": 150.0}', (150.3 - 150.0) / 150.0),
+    ('{"score": 1}', None),
+])
+def test_slippage_is_the_fill_against_the_decision_price_and_needs_no_bars(composer, paper_store, context, expected):
+    entry, exit_ = datetime(2026, 6, 1, 14, 30), datetime(2026, 6, 12, 19, 0)
+    with session_scope(paper_store.Session) as session:
+        session.add(PaperEntrySnapshot(
+            snapshot_id="slip-1", symbol="AAPL", strategy_id="main_pipeline", entry_ts=entry,
+            entry_price=150.3, side="buy", qty=10.0, provenance="signal_driven", key_indicators_json=context))
+        session.add(PaperClosedTrade(
+            trade_id=9001, strategy_id="main_pipeline", symbol="AAPL", side="BUY", qty=10.0, entry_ts=entry,
+            entry_price=150.3, exit_ts=exit_, exit_price=300.0, realized_pnl=1497.0,
+            close_reason="signal_flip", entry_snapshot_id="slip-1"))
+    excursion = composer.compose_trade_retrospective(9001)["excursion"]
+    assert excursion["mae"] is None  # no bars
+    assert excursion["realized_slippage"] == (None if expected is None else pytest.approx(expected))

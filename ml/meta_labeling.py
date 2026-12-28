@@ -71,9 +71,13 @@ def build_meta_label_target(
 
     Meta-label = 1 when the primary signal direction matches the barrier outcome:
       primary=+1 and barrier=+1  → meta-label = 1  (long signal, profit-take hit)
-      primary=-1 and barrier=-1  → meta-label = 1  (short signal, stop-out of a long = win)
+      primary=-1 and barrier=-1  → meta-label = 1  (short signal, lower barrier hit)
       vertical barrier (0)       → meta-label = 0  (primary signal inconclusive/wrong)
       primary and barrier differ → meta-label = 0  (primary signal wrong direction)
+
+    ``y_barrier`` is a price direction. For the label to mean "the trade won",
+    the barriers must be placed for the trade's side (a short's profit target
+    below the entry), as ``scripts/train_meta_labelers.py`` does.
 
     Rows where primary signal = 0 (no signal) are excluded by the caller before
     fitting; this function merely computes the target for all provided rows.

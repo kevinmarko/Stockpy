@@ -1991,12 +1991,10 @@ def evaluate(
         "mfe": _safe_float(_excursion_sym.get("MFE"), nan),
         "mae": _safe_float(_excursion_sym.get("MAE"), nan),
         "edge_ratio": _safe_float(_excursion_sym.get("Edge Ratio"), nan),
-        # Per-symbol Realized Slippage (implementation shortfall: entry price vs.
-        # arrival/current price) — evaluation_engine.EvaluationEngine's two-argument
-        # calculate_realized_slippage(entry_price, arrival_price), the SAME method
-        # (and the SAME closed-trade record) evaluate_portfolio() uses to populate
-        # dashboard_df's 'Realized Slippage' column on the rich orchestrator path.
-        # NOT the portfolio-wide bps scalar from research_engine's
+        # Per-symbol Realized Slippage: the latest closed trade's entry fill against
+        # the price its decision used (execution.trade_context.entry_slippage_by_trade),
+        # the same value as dashboard_df's 'Realized Slippage' column; NaN when the
+        # decision price was not recorded. NOT the portfolio-wide bps scalar from research_engine's
         # calculate_realized_slippage(transactions_df) — that needs a Trans-Code/
         # Amount/Commission transactions sheet neither path actually threads into
         # the dashboard. NaN when this symbol has no closed trade history.

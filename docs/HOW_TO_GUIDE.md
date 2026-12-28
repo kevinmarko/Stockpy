@@ -388,7 +388,7 @@ The pipeline prints a JSON payload at the end:
 
 The daemon (and `python3 main_orchestrator.py`) writes the daily report via
 `diagnostics_and_visuals.generate_html_report` to `output/daily_report_dashboard.html` (wide pipeline
-schema). The older holdings-aware `output/daily_report.html` was written only by the archived
+schema). A value that was not measured prints as `—`, not 0.0%. The older holdings-aware `output/daily_report.html` was written only by the archived
 `main.py` and is retired (step 5.5); the web app shows the same holdings, rationale and signal data.
 The holdings-aware layout, which the dashboard report approximates, **leads with Holdings & P&L and Action & Rationale**:
 
@@ -866,6 +866,8 @@ Sleeve trades never count toward the paper track record (closed `main_pipeline` 
 sizing or scoring Edge Ratio, and stay out of the main pipeline's risk checks. See them on
 **Strategies → Report Card**: the *Paper sleeves* panel shows each sleeve's target, holding,
 closed trades and realized P&L, and each Pilot's *Actual* column includes its sleeves' trades.
+Its *Realized Sharpe* is annualized by the average holding period (as in *Paper outcomes*) and reads "—" when
+no holding period is known.
 The *Paper outcomes* panel above it shows what each strategy and each signal module actually earned in paper: a per-strategy table (win rate, expectancy, Sharpe proxy, P&L), a module leaderboard ranked by *excess vs control* (the random-entry control sleeve is the baseline a module must beat), and how well each module's score predicted the main pipeline's own trades. A cell reads "—" until it has the minimum number of closed trades, which the panel states; hover the dash for the reason.
 
 ### Minimum paper trading period
@@ -1434,14 +1436,27 @@ print(f"Survivorship bias estimate: {ue.survivorship_bias_warning()}")
 
 ### Pair trading universe
 
-For pairs trading, pick two tickers that are economically related (same sector, similar business). The cointegration engine will test whether the pair is statistically tradeable:
+For pairs trading, pick tickers that are economically related (same sector, similar business). `price_df` holds one column of daily closes per ticker; the screen tests every pair on log prices:
 
 ```python
-from pairs.cointegration import test_cointegration
-result = test_cointegration(price_series_a, price_series_b)
-# result["cointegrated"] = True/False
-# result["half_life"] = days for spread to mean-revert (target: 5-60)
+from pairs.cointegration import find_cointegrated_pairs
+for pair in find_cointegrated_pairs(price_df):
+    # half_life = days for half the spread to close (kept only between 5 and 60)
+    # adjusted_p_value = corrected for how many pairs were tested (kept at 0.05 or below)
+    print(pair.ticker1, pair.ticker2, pair.half_life, pair.adjusted_p_value)
 ```
+
+Then get the signal for one pair:
+
+```python
+from signals.pairs_trading import generate_pairs_signals
+signals = generate_pairs_signals(price_df["XOM"], price_df["CVX"])
+```
+
+- **You need at least 500 daily bars (about two years).** With fewer, the z-score is blank and the position stays 0.
+- `spread` is in log units: 0.01 is about 1%, not one dollar.
+- `beta` is dollars of the second ticker per dollar of the first.
+- An empty screen is normal. The more tickers you test at once, the stronger the evidence each pair needs.
 
 ---
 
@@ -1797,6 +1812,10 @@ At the end of every daemon cycle, `watch_engine.py`:
 4. Fires alerts for any matched rules.
 5. Saves updated state atomically for the next run.
 
+A symbol missing from one cycle keeps its last state, with the time it was last seen. When it
+comes back, a changed action still alerts, and a level that held does not alert again. After 5
+trading days without it, the state is dropped and it counts as new.
+
 **A burst arrives as one push (since 2026-12-21).** When one cycle fires more than
 `WATCH_ALERT_DIGEST_THRESHOLD` alerts (default 5), you get a single "🔔 N watch alerts"
 push instead of N separate ones. It is grouped by transition, for example
@@ -1851,7 +1870,7 @@ Conviction-above/below alerts use edge-triggering to avoid notification spam. If
 | No alerts ever fire | `ALERT_NTFY_TOPIC` is unset or empty (a bare `NTFY_TOPIC` is ignored) | Set `ALERT_NTFY_TOPIC=your-topic` in `.env` |
 | Rule in YAML but no alert | `alert_on` value not recognised, or threshold out of `[0, 1]` | Check `logs/investyo.log` for a WARNING "Skipping rule…" line |
 | `conviction_above` never re-fires | Edge suppression is working as intended | Delete `output/watch_state.json` to reset |
-| Stale symbol keeps alerting | Symbol was removed from universe but `watch_state.json` still has its entry | Automatic: state is pruned to the current universe each run; wait one cycle |
+| Stale symbol keeps alerting | Symbol was removed from universe but `watch_state.json` still has its entry | A removed symbol is not evaluated, so it sends nothing. Its state is dropped after 5 trading days |
 
 ---
 

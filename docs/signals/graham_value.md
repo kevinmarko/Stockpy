@@ -88,6 +88,8 @@ fed by the **Yahoo statement-derived fundamentals engine** (`data/yahoo_fundamen
 Finnhub is no longer a fundamentals source. The DTO normalises any residual string fields
 (currency symbols, `%`, `"N/A"`) before passing them to calculations.
 
+Both inputs are in the price's currency. A foreign company reports them in its home currency, so the mappers convert through the vendor's own ratio or return NaN. See `docs/known_issues/foreign_company_per_share_currency_2026_12.md`.
+
 ---
 
 ## Failure Modes
