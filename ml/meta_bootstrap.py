@@ -44,6 +44,9 @@ Safety
   within it, can't be read at all, the model is treated as non-deployable
   rather than assumed fine (a missing deployability record is not evidence
   of quality).
+- **Live-feature-gated:** a deployable model trained on any feature the live
+  row lacks (``check_feature_compatibility``) is refused too: those inputs
+  would be silently filled with 0.0.
 - Dead-letter resilient (CONSTRAINT #6): a load/register failure for one
   signal_id is logged and skipped — it NEVER crashes the advisory pipeline.
 - No fabricated behavior: a missing model registers nothing (registry stays
@@ -172,7 +175,8 @@ LIVE_ROW_FEATURE_WHITELIST: frozenset[str] = frozenset([
     # previously always refused, by construction, regardless of DSR/PBO,
     # since these 9 keys were genuinely absent from strategy_engine.py's
     # `row` construction (the source of truth this whitelist mirrors) until
-    # this change added them there too.
+    # this change added them there too. The two AFML meta-labelers train on
+    # Vol_20, Vol_50, RSI_14, ROC_6M and ROC_20 as well (2026-12).
     "Vol_20",
     "Vol_50",
     "Vol_Ratio",
@@ -200,6 +204,13 @@ LIVE_ROW_FEATURE_WHITELIST: frozenset[str] = frozenset([
 ])
 
 def check_feature_compatibility(feature_names: List[str]) -> tuple[bool, List[str]]:
+    """Whether every feature a model was trained on is in the live row, and
+    which are not. ``MetaLabeler._prepare_X`` fills a missing one with 0.0, so
+    such a model must not register. A model that declares no features cannot
+    be checked and is refused (fails closed). Compares names only: it cannot
+    see a feature of the same name computed differently."""
+    if not feature_names:
+        return False, ["<no features declared>"]
     missing = [f for f in feature_names if f not in LIVE_ROW_FEATURE_WHITELIST]
     return len(missing) == 0, missing
 
@@ -368,6 +379,16 @@ def bootstrap_meta_registry(
                 "as P=1.0). Re-run scripts/train_meta_labelers.py and confirm "
                 "deployable:true before this model can activate.",
                 signal_id, dsr, pbo,
+            )
+            continue
+
+        is_compat, missing_features = check_feature_compatibility(getattr(labeler, "_feature_names", []))
+        if not is_compat:
+            logger.warning(
+                "bootstrap_meta_registry: meta-labeler for %r is deployable but its "
+                "features are incompatible with the live row (missing: %s), which "
+                "would be filled with 0.0 -- leaving unregistered.",
+                signal_id, missing_features,
             )
             continue
 

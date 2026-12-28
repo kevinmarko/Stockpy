@@ -437,8 +437,8 @@ def test_bootstrap_prefers_afml_over_backfill_when_both_deployable(tmp_models_di
     monkeypatch.setattr(settings, "META_LABELING_BACKFILL_BRIDGE_ENABLED", True)
     monkeypatch.setattr(settings, "META_LABELING_BACKFILL_ELIGIBLE_SIGNALS", ["timeseries_momentum"])
     
-    _save_dummy_afml_model(tmp_models_dir, "timeseries_momentum", ["f_afml"])
-    _save_dummy_backfill_model(tmp_models_dir, "timeseries_momentum", ["f_bf"])
+    _save_dummy_afml_model(tmp_models_dir, "timeseries_momentum", ["ROC_20"])
+    _save_dummy_backfill_model(tmp_models_dir, "timeseries_momentum", ["Vol_20"])
     _set_registry_deployable(tmp_registry, "meta_labeler_timeseries_momentum", True)
     _set_registry_deployable(tmp_registry, "meta_labeler_backfill_timeseries_momentum", True)
     
@@ -451,7 +451,7 @@ def test_bootstrap_prefers_afml_over_backfill_when_both_deployable(tmp_models_di
     # Actually wait, global_meta_registry.get_proba just returns a number. We need to check labeler object.
     # It's better to just check the loaded instance.
     labeler_obj = global_meta_registry._labelers["timeseries_momentum"]
-    assert labeler_obj._feature_names == ["f_afml"]
+    assert labeler_obj._feature_names == ["ROC_20"]
 
 def test_bootstrap_falls_back_to_backfill_when_afml_not_deployable(tmp_models_dir, tmp_registry, monkeypatch):
     from settings import settings
