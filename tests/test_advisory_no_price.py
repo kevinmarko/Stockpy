@@ -9,7 +9,6 @@ was taken as it came. Both produced sized BUY / SELL recommendations labelled
 
 from __future__ import annotations
 
-import math
 import unittest.mock as mock
 from unittest.mock import patch
 
@@ -109,11 +108,26 @@ def test_outside_live_quote_set_with_no_price_is_an_unsized_hold(quote):
 def test_unusable_quote_is_never_labelled_live_quote(quote):
     """A good stored close still prices the name, honestly labelled and marked PARTIAL."""
     market = _market(quote=quote)
-    close = float(market.get_intraday_bars.return_value["Close"].iloc[-1])
     rec = _evaluate(market)
     assert rec.price_source == "bar_close"
     assert rec.data_quality == "PARTIAL"
-    assert math.isfinite(close) and rec.price_as_of is not None
+    assert rec.price_as_of == str(market.get_intraday_bars.return_value.index[-1].date())
+
+
+@pytest.mark.parametrize("close", [_NAN, _INF])
+def test_final_guard_rejects_a_non_finite_price_from_any_source(close):
+    with patch("engine.advisory._latest_bar_close", return_value=(close, "2026-01-02")):
+        _assert_no_price_hold(_evaluate(_market()))
+
+
+def test_a_recommendation_built_without_a_price_source_is_not_live():
+    from engine.advisory import Recommendation
+
+    rec = Recommendation(
+        symbol="TEST", action="SELL", strategy="t", conviction=0.95, rationale="r",
+        suggested_position_pct=0.0, forecast=None, key_indicators={}, data_quality="OK",
+    )
+    assert rec.price_source == "unavailable"
 
 
 class TestQueueRefuses:
@@ -145,7 +159,12 @@ class TestQueueRefuses:
 
     @pytest.mark.parametrize("held", [False, True], ids=["buy", "held-sell"])
     @pytest.mark.parametrize("quote", [None, _NAN], ids=["quote-raises", "quote-nan"])
-    def test_no_price_queues_nothing(self, live_cap, held, quote):
+    def test_no_price_queues_nothing(self, live_cap, monkeypatch, held, quote):
+        import engine.advisory
+
+        # A raising quote marks the result PARTIAL, whose conviction discount would keep it under
+        # the queue floor whatever its price was. Switch that off so only the price can refuse.
+        monkeypatch.setitem(engine.advisory.CONFIG, "conviction_partial_multiplier", 1.0)
         rec = self._rec(_market(quote=quote, last_close=_NAN), held=held)
         assert self._intents(rec, held=held) == []
 

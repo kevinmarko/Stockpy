@@ -635,8 +635,9 @@ class Recommendation:
     # "bar_close" (the newest stored bar close: the symbol was outside the
     # cycle's live-quote set, or the quote failed) or "unavailable" (no price at
     # all; a fallback HOLD). ``price_as_of`` is the bar's date for "bar_close",
-    # else None. Informational: no score, conviction or data_quality reads them.
-    price_source: str = "live_quote"
+    # else None. No score, conviction or data_quality reads them, but the Robinhood
+    # queue places only "live_quote", so the default must not claim it.
+    price_source: str = "unavailable"
     price_as_of: Optional[str] = None
 
 

@@ -33,9 +33,17 @@ A newest bar with no close is a real input: since
 - A quote counts only if `_usable_price` accepts it; only then is `price_source` `"live_quote"`.
 - A rejected last close is never re-assigned.
 - With no finite positive price the result is the unsized `HOLD`, `price_source="unavailable"`.
+- `Recommendation.price_source` now defaults to `"unavailable"` (it defaulted to `"live_quote"`,
+  so a recommendation built without a quote claimed one; no queue path did that).
 - A NaN quote with a good stored close is priced from the bar, `"bar_close"`, which the queue never
   places.
 
 A held symbol with no price now gets no advisory exit that cycle and is evaluated again next cycle.
+
+## Not covered
+
+The yfinance provider returns `previous_close` as a quote when there is no last price
+(`YFinanceProvider.get_latest_quote`), so the advisory still labels that `"live_quote"`, with the
+quote marked stale.
 
 Tests: `tests/test_advisory_no_price.py`.
