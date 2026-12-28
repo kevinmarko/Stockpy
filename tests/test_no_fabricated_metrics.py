@@ -262,21 +262,12 @@ class TestRelativeStrengthMomentumSlope:
 
 
 class TestOptionsVolatilityEdge:
-    """price<=0 is explicitly guarded -> 0.0; historical_vol/atr have NO
-    guard at all -- a NaN there must propagate honestly through the
-    subtraction, never silently become a fabricated edge reading."""
+    """No option data reaches the pipeline, so the edge is always NaN."""
 
-    def test_non_positive_price_returns_zero(self, research_engine):
-        assert research_engine.calculate_options_volatility_edge(0.15, 2.0, 0.0) == 0.0
-        assert research_engine.calculate_options_volatility_edge(0.15, 2.0, -10.0) == 0.0
-
-    def test_nan_historical_vol_propagates_not_fabricated(self, research_engine):
-        result = research_engine.calculate_options_volatility_edge(float("nan"), 2.0, 100.0)
-        assert math.isnan(result)
-
-    def test_nan_atr_propagates_not_fabricated(self, research_engine):
-        result = research_engine.calculate_options_volatility_edge(0.15, float("nan"), 100.0)
-        assert math.isnan(result)
+    @pytest.mark.parametrize("hv,atr,price", [(0.15, 2.0, 100.0), (0.15, 2.0, 0.0),
+                                              (float("nan"), 2.0, 100.0)])
+    def test_always_nan(self, research_engine, hv, atr, price):
+        assert math.isnan(research_engine.calculate_options_volatility_edge(hv, atr, price))
 
 
 # ============================================================================
@@ -598,9 +589,7 @@ class TestEvaluatePortfolioDefaultInjection:
         assert result["Portfolio_Heat"].isna().all()
 
     def test_realized_slippage_is_nan_not_zero_with_no_trade_history(self):
-        """Distinct from research_engine.calculate_realized_slippage's OWN
-        0.0-on-bad-input contract (a different function entirely) --
-        evaluate_portfolio's per-row 'Realized Slippage' column stays NaN
+        """evaluate_portfolio's per-row 'Realized Slippage' column stays NaN
         (never fabricated 0.0) when there is no matching trade history."""
         ee = _patched_ee()
         df = self._minimal_df()

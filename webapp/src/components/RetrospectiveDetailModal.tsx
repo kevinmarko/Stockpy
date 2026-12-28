@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { Modal } from "./Modal";
 import { api } from "../api/client";
+import { fmtPct } from "../format";
 import { theme } from "../theme";
 import type { RetrospectiveTradeRecord } from "../api/types";
 import {
@@ -432,7 +433,7 @@ export function RetrospectiveDetailModal({
                   <div style={{ fontSize: 11, color: theme.textMuted }}>Realized Slippage</div>
                   <div style={{ fontSize: 16, fontWeight: 700, marginTop: 4, color: theme.textPrimary }}>
                     {trade.excursion.realized_slippage != null ? (
-                      `$${trade.excursion.realized_slippage.toFixed(2)}`
+                      fmtPct(trade.excursion.realized_slippage, 2, { fromFraction: true, signed: true })
                     ) : (
                       <span style={{ color: theme.textMuted }}>—</span>
                     )}

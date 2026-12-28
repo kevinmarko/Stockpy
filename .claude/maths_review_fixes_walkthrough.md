@@ -58,3 +58,22 @@ named a module that does not exist and a return that module does not read. Both 
 equity show a blank value. The running studies have dated notes; no arm, metric or read date changes.
 
 **Checks.** The gate's table is in the PR.
+
+## PR 4: numbers shown on screen
+
+**Problems.** "Realized Slippage" compared the entry price with today's price, so a stock that doubled showed -50%. The
+report card's Sharpe treated a 10-day hold as one day (10.04 where 3.82 is right). The forecast skill screen looked back
+too few days, the HTML report printed missing values as 0.0%, and Options IV Edge used no option data.
+
+**Change.** One formula, `execution/trade_context.py::entry_slippage`, reads the decision price stored at entry. The report
+card uses the Paper outcomes panel's formula. Missing values print a dash.
+
+**What review changed.** A stock split while the position is held would have shown about -75% slippage, and a
+position with one unmeasured partial close would have shown the result of the other parts. Both are fixed.
+
+**Proof.** `tests/test_maths_review_{slippage,displayed_numbers}_2026_12.py`, two web tests, and a browser check: a trade
+shows "+2.00%", an unmeasured one shows a dash, no console errors.
+
+**Effect.** Display only.
+
+**Checks.** The gate's table is in the PR.

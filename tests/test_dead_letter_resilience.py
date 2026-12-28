@@ -59,30 +59,30 @@ def research_engine():
 
 
 class TestRealizedSlippageDeadLetter:
-    """None/empty/missing-column inputs degrade to 0.0 (a documented neutral,
-    distinct from a fabricated nonzero slippage reading); malformed numeric
+    """None/empty/missing-column inputs degrade to NaN (unmeasured, never a
+    fabricated zero); malformed numeric
     content is caught by the function's own except block."""
 
-    def test_none_transactions_df_returns_zero(self, research_engine):
-        assert research_engine.calculate_realized_slippage(None) == 0.0
+    def test_none_transactions_df_returns_nan(self, research_engine):
+        assert math.isnan(research_engine.calculate_realized_slippage(None))
 
-    def test_empty_dataframe_returns_zero(self, research_engine):
-        assert research_engine.calculate_realized_slippage(pd.DataFrame()) == 0.0
+    def test_empty_dataframe_returns_nan(self, research_engine):
+        assert math.isnan(research_engine.calculate_realized_slippage(pd.DataFrame()))
 
-    def test_missing_trans_code_column_returns_zero(self, research_engine):
+    def test_missing_trans_code_column_returns_nan(self, research_engine):
         df = pd.DataFrame({"Amount": ["$100.00"], "Commission": ["$1.00"]})
-        assert research_engine.calculate_realized_slippage(df) == 0.0
+        assert math.isnan(research_engine.calculate_realized_slippage(df))
 
     def test_malformed_amount_values_are_caught_not_raised(self, research_engine):
         """'Amount' values that fail the $/, -strip + float() parse must be
-        caught by the outer except and degrade to 0.0, never propagate."""
+        caught by the outer except and degrade to NaN, never propagate."""
         df = pd.DataFrame({
             "Trans Code": ["BUY"],
             "Amount": ["not-a-number"],
             "Commission": ["$1.00"],
         })
         result = research_engine.calculate_realized_slippage(df)
-        assert result == 0.0
+        assert math.isnan(result)
 
     def test_missing_commission_column_falls_back_to_manual_calc(self, research_engine):
         """No 'Commission' column exercises the fallback Quantity*Price path

@@ -5067,8 +5067,9 @@ export interface StrategyReportCardActual {
   win_rate: number | null;
   avg_realized_pnl_pct: number | null;
   /**
-   * Per-trade `realized_pnl_pct` Sharpe-style proxy (mean / stdev * sqrt(252)
-   * over CLOSED paper trades) -- NOT directly comparable to `predicted.sharpe`
+   * Per-trade `realized_pnl_pct` Sharpe-style proxy (mean / stdev *
+   * sqrt(365.25 / mean hold days) over CLOSED paper trades; null when no hold
+   * period is known) -- NOT directly comparable to `predicted.sharpe`
    * (a true backtest Sharpe over a full daily-return series). Different
    * methodology entirely: this is a trade-level proxy computed over however
    * many round-trips exist, the other a return-series statistic over the

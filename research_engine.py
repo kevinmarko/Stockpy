@@ -334,10 +334,10 @@ class AdvancedResearchEngine:
         """
         [Topic 28] Realized Slippage & Implementation Shortfall Tracker.
         Parses the Transactions sheet to find average realized transaction execution slip.
-        Returns the granular Basis Points (bps) directly as a float.
+        Returns the granular Basis Points (bps) directly as a float, NaN when unmeasurable.
         """
         if transactions_df is None or transactions_df.empty or 'Trans Code' not in transactions_df.columns:
-            return 0.0
+            return float('nan')
 
         try:
             # Filter for execution records (BUY, SELL, SHORT, COVER)
@@ -346,7 +346,7 @@ class AdvancedResearchEngine:
             ].copy()
             
             if exec_df.empty or 'Amount' not in exec_df.columns:
-                return 0.0
+                return float('nan')
 
             if 'Commission' in exec_df.columns:
                 exec_df['Clean_Amount'] = exec_df['Amount'].astype(str).replace({r'\$': '', ',': ''}, regex=True).astype(float)
@@ -373,18 +373,17 @@ class AdvancedResearchEngine:
         except Exception as e:
             logger.warning(f"Slippage tracking bypassed: {e}")
 
-        return 0.0
+        return float('nan')
 
-    # EXPLANATION: Compute options volatility edge using ATR and price versus historical volatility.
     def calculate_options_volatility_edge(self, historical_vol: float, atr: float, price: float) -> float:
         """
-        [Topic 29] Options Implied Volatility Edge.
-        Compares ATR-based volatility proxy against historical volatility (HV).
-        An Edge > 0 indicates option premiums are rich, making credit selling (Puts/Calls) favorable.
+        [Topic 29] Options Implied Volatility Edge: unavailable (always NaN).
+
+        The edge is implied minus realized volatility, and no option data reaches
+        this pipeline. The old ATR-minus-HV figure compared two measures of the
+        same price history, so it said nothing about option premiums.
         """
-        if price <= 0: return 0.0
-        atr_vol_proxy = (atr * math.sqrt(252)) / price
-        return round(atr_vol_proxy - historical_vol, 4)
+        return float("nan")
 
     # EXPLANATION: Calculate portfolio tail-dependency using maximum correlation, returning a float directly.
     def calculate_portfolio_covar_dependency(self, returns_df: pd.DataFrame) -> float:

@@ -318,6 +318,7 @@ describe("Milestone 4 Adversarial UI State Testing (WP-H)", () => {
       expect(screen.getByText("-5.0%")).toBeInTheDocument(); // MAE
       expect(screen.getByText("+10.0%")).toBeInTheDocument(); // MFE
       expect(screen.getByText("12.00x")).toBeInTheDocument(); // Edge ratio
+      expect(screen.getByText("+1.00%")).toBeInTheDocument(); // Realized slippage, a fraction (0.01)
       expect(screen.getByText("0.80 – 1.00")).toBeInTheDocument(); // Bin range
       expect(screen.getByText("85.0%")).toBeInTheDocument(); // Bin win rate
       expect(screen.getByText("30 trades")).toBeInTheDocument(); // Sample count
