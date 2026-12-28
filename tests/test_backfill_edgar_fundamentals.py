@@ -641,8 +641,12 @@ class TestShareCountPlausibility:
         (1.46e5, [1.45e8] * 5, False),                # reported in thousands
         (3.02e8, [3.28e8, 3.17e14], True),            # good again right after a bad one
         (1.35e9, [2.76e7] * 8, True),                 # CMG's real 50-for-1 split
-        (3e11, [1e9] * 5 + [3e11] * 3, False),        # a real 300x change: blank at first
-        (3e11, [1e9] * 4 + [3e11] * 4, True),         # accepted once half repeat it
+        (3.1e11, [1e9, 1.1e9, 1.2e9, 3e11], False),   # a real 300x change: blank at first
+        (3.2e11, [1e9, 1.1e9, 3e11, 3.1e11], True),   # accepted once half the counts agree
+        (1.9e14, [1.85e8] * 5 + [1.9e14] * 7, False), # one bad page carried forward stays bad
+        (1.86e8, [1.84e8, 1.85e8] + [1.9e14] * 7, True),   # and does not outvote the good ones
+        (1.9e14, [], False),                          # no history: more than any company has
+        (1.85e8, [1.9e14], True),                     # and it is no history for the next one
         (1.01e9, [100.0] * 8, True),                  # shell counts are no history
         (100.0, [], False), (1.0, [1.0] * 8, False),
         (5e6, [], True), (float("nan"), [], False), (0.0, [], False),
