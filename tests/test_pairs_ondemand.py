@@ -26,19 +26,19 @@ import pairs_ondemand
 # ---------------------------------------------------------------------------
 
 
-def _cointegrated_frame(n: int = 252, seed: int = 42) -> pd.DataFrame:
+def _cointegrated_frame(n: int = 756, seed: int = 42) -> pd.DataFrame:
     """A random-walk X, a cointegrated Y (spread AR(1) coeff 0.9), and an
-    independent random-walk Z — mirrors tests/test_engle_granger.py's
+    independent random-walk Z, all in logs — mirrors tests/test_engle_granger.py's
     generator, with a real DatetimeIndex so downstream .isoformat() works."""
     rng = np.random.default_rng(seed)
     idx = pd.date_range("2024-01-01", periods=n, freq="B")
-    x = np.cumsum(rng.normal(0, 1, n)) + 100
+    log_x = np.log(100.0) + np.cumsum(rng.normal(0, 0.01, n))
     spread = [0.0]
     for _ in range(n - 1):
-        spread.append(0.9 * spread[-1] + rng.normal(0, 0.5))
-    spread = np.array(spread)
-    y = 0.5 * x + 10.0 + spread
-    z = np.cumsum(rng.normal(0, 1, n)) + 100
+        spread.append(0.9 * spread[-1] + rng.normal(0, 0.01))
+    x = np.exp(log_x)
+    y = np.exp(1.0 + 0.5 * log_x + np.array(spread))
+    z = 100.0 * np.exp(np.cumsum(rng.normal(0, 0.01, n)))
     return pd.DataFrame({"Y": y, "X": x, "Z": z}, index=idx)
 
 
@@ -71,20 +71,34 @@ def test_finite_or_none_handles_nan_inf_and_non_numeric():
     assert pairs_ondemand._finite_or_none("not a number") is None
 
 
-def test_signal_label_matches_reporting_pairs_snapshot_wording():
-    # Mirrors reporting/pairs_snapshot.py's wording (ENTER LONG/SHORT, "Flat —
-    # no entry") -- NOT gui/panels/pairs.py's ("Entry LONG spread ...") --
-    # because PairsRadar.tsx's signalColor() branches on this exact wording.
-    assert "insufficient history" in pairs_ondemand._signal_label(0.0, float("nan"), 0.05)
-    assert "not cointegrated" in pairs_ondemand._signal_label(0.0, 3.0, 0.20)
-    assert pairs_ondemand._signal_label(0.0, -2.5, 0.02) == "ENTER LONG spread"
-    assert pairs_ondemand._signal_label(0.0, 2.5, 0.02) == "ENTER SHORT spread"
-    assert "Flat" in pairs_ondemand._signal_label(0.0, 0.5, 0.02)
-    assert "Hold LONG" in pairs_ondemand._signal_label(1.0, -1.5, 0.02)
-    assert "Hold SHORT" in pairs_ondemand._signal_label(-1.0, 1.5, 0.02)
-    assert "Exit" in pairs_ondemand._signal_label(1.0, 0.1, 0.02)
-    assert "STOP" in pairs_ondemand._signal_label(1.0, -4.5, 0.02)
-    assert "STOP" in pairs_ondemand._signal_label(-1.0, 4.5, 0.02)
+def _label(prev, pos, z, p=0.02, half_life=10.0, bars=2):
+    frame = pd.DataFrame({"position": prev, "z_score": z, "rolling_p": p, "half_life": half_life}, index=range(bars))
+    frame.loc[bars - 1, "position"] = pos
+    return pairs_ondemand._signal_label(frame)
+
+
+def test_signal_label_says_what_the_state_machine_did():
+    assert _label(0.0, 1.0, -2.5) == "ENTER LONG spread"
+    assert _label(0.0, -1.0, 2.5) == "ENTER SHORT spread"
+    assert "Hold LONG" in _label(1.0, 1.0, -1.5)
+    assert "Hold SHORT" in _label(-1.0, -1.0, 1.5)
+    assert "crossed 0" in _label(1.0, 0.0, 0.1)
+    assert _label(1.0, 0.0, -4.5).startswith("STOP")
+    assert _label(-1.0, 0.0, 4.5).startswith("STOP")
+    assert "no longer cointegrated" in _label(1.0, 0.0, -1.0, p=0.20)
+
+
+def test_signal_label_never_says_enter_when_the_machine_stayed_out():
+    assert "past the stop" in _label(0.0, 0.0, -4.5)
+    assert "after a stop" in _label(0.0, 0.0, 3.0)
+    assert "not cointegrated" in _label(0.0, 0.0, 3.0, p=0.20)
+    assert "Flat" in _label(0.0, 0.0, 0.5)
+
+
+def test_signal_label_tells_short_history_from_no_mean_reversion():
+    nan = float("nan")
+    assert "insufficient history" in _label(0.0, 0.0, nan, half_life=nan)
+    assert "not mean-reverting" in _label(0.0, 0.0, nan, half_life=nan, bars=pairs_ondemand.MIN_HISTORY_BARS)
 
 
 def test_align_closes_inner_join_drops_empty_and_nonoverlap():
@@ -147,15 +161,18 @@ def test_analyze_pair_success_on_cointegrated_series():
 
 
 def test_analyze_pair_insufficient_history_is_honest_not_found():
-    # Only 10 overlapping bars -- well under the 60-bar minimum.
-    idx = pd.date_range("2024-01-01", periods=10, freq="D")
-    frame = pd.DataFrame(
-        {"Y": np.linspace(100, 101, 10), "X": np.linspace(50, 50.5, 10)}, index=idx
-    )
-    provider = _FakeProvider(frame)
+    # One bar short of the 500 the signal needs before its first z-score.
+    provider = _FakeProvider(_cointegrated_frame(n=pairs_ondemand.MIN_HISTORY_BARS - 1))
     result = pairs_ondemand.analyze_pair("Y", "X", provider)
     assert result["found"] is False
     assert "Insufficient aligned history" in result["reason"]
+    assert "500+" in result["reason"] and "have 499" in result["reason"]
+    assert result["z_score"] is None and result["half_life"] is None and result["position"] is None
+
+
+def test_default_lookback_covers_the_minimum_history():
+    """252 bars, the old default, could never reach a first z-score."""
+    assert pairs_ondemand.ANALYZE_LOOKBACK_DAYS >= pairs_ondemand.MIN_HISTORY_BARS + 250
 
 
 def test_analyze_pair_provider_failure_is_dead_lettered():
@@ -199,9 +216,25 @@ def test_scan_pairs_finds_the_cointegrated_pair_and_dead_letters_missing():
     assert ("Y", "X") in pair_tickers or ("X", "Y") in pair_tickers
     for row in result["pairs"]:
         assert set(row) == {
-            "ticker1", "ticker2", "p_value", "half_life",
+            "ticker1", "ticker2", "p_value", "adjusted_p_value", "half_life",
             "z_score", "beta", "rolling_p", "position", "signal",
         }
+
+
+def test_scan_pairs_leaves_a_recent_listing_out_instead_of_losing_the_scan():
+    """The inner-join would cut every symbol to the shortest one's history."""
+    frame = _cointegrated_frame()
+    frame["NEW"] = 50.0 * np.exp(np.cumsum(np.random.default_rng(5).normal(0, 0.01, len(frame))))
+    frame.loc[frame.index[:-100], "NEW"] = np.nan
+
+    class _DropsMissing(_FakeProvider):
+        def get_intraday_bars(self, symbol, lookback_days=252):
+            return super().get_intraday_bars(symbol, lookback_days).dropna()
+
+    result = pairs_ondemand.scan_pairs(["Y", "X", "NEW"], _DropsMissing(frame))
+    assert result["short_history"] == ["NEW"]
+    assert result["aligned_bars"] == len(frame)
+    assert {(p["ticker1"], p["ticker2"]) for p in result["pairs"]} & {("X", "Y"), ("Y", "X")}
 
 
 def test_scan_pairs_insufficient_history_is_honest_empty():
@@ -216,13 +249,13 @@ def test_scan_pairs_insufficient_history_is_honest_empty():
 
 
 def test_scan_pairs_no_cointegration_is_honest_empty_not_error():
-    n = 252
+    n = 756
     rng = np.random.default_rng(7)
     idx = pd.date_range("2024-01-01", periods=n, freq="B")
     frame = pd.DataFrame(
         {
-            "A": np.cumsum(rng.normal(0, 1, n)) + 100,
-            "B": np.cumsum(rng.normal(0, 1, n)) + 200,
+            "A": 100.0 * np.exp(np.cumsum(rng.normal(0, 0.01, n))),
+            "B": 200.0 * np.exp(np.cumsum(rng.normal(0, 0.01, n))),
         },
         index=idx,
     )

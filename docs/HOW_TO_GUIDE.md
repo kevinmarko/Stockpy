@@ -1436,14 +1436,27 @@ print(f"Survivorship bias estimate: {ue.survivorship_bias_warning()}")
 
 ### Pair trading universe
 
-For pairs trading, pick two tickers that are economically related (same sector, similar business). The cointegration engine will test whether the pair is statistically tradeable:
+For pairs trading, pick tickers that are economically related (same sector, similar business). `price_df` holds one column of daily closes per ticker; the screen tests every pair on log prices:
 
 ```python
-from pairs.cointegration import test_cointegration
-result = test_cointegration(price_series_a, price_series_b)
-# result["cointegrated"] = True/False
-# result["half_life"] = days for spread to mean-revert (target: 5-60)
+from pairs.cointegration import find_cointegrated_pairs
+for pair in find_cointegrated_pairs(price_df):
+    # half_life = days for half the spread to close (kept only between 5 and 60)
+    # adjusted_p_value = corrected for how many pairs were tested (kept at 0.05 or below)
+    print(pair.ticker1, pair.ticker2, pair.half_life, pair.adjusted_p_value)
 ```
+
+Then get the signal for one pair:
+
+```python
+from signals.pairs_trading import generate_pairs_signals
+signals = generate_pairs_signals(price_df["XOM"], price_df["CVX"])
+```
+
+- **You need at least 500 daily bars (about two years).** With fewer, the z-score is blank and the position stays 0.
+- `spread` is in log units: 0.01 is about 1%, not one dollar.
+- `beta` is dollars of the second ticker per dollar of the first.
+- An empty screen is normal. The more tickers you test at once, the stronger the evidence each pair needs.
 
 ---
 

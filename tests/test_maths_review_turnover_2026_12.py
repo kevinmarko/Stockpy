@@ -100,6 +100,14 @@ def test_ranker_books_and_cohort_turnover():
     assert rv._cohort_turnover(same.iloc[:1], 10, 5) == pytest.approx(0.4)
 
 
+def test_joined_test_blocks_are_not_a_trade():
+    up, down = [1.0, 2.0, 3.0, 4.0], [4.0, 3.0, 2.0, 1.0]
+    weights = rv._long_short_weights(_Ranker(), _panel([up] * 4 + [down] * 4), ["f"])
+    # The second block starts a year later: the picks never flipped while held.
+    weights.index = weights.index[:4].append(weights.index[4:] + pd.Timedelta(days=364))
+    assert rv._cohort_turnover(weights, 10, 5) == 0.0
+
+
 def test_ranker_book_matches_the_returns_it_is_charged_for():
     from scripts.train_lgbm import _long_short_returns
 

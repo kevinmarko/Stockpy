@@ -9,17 +9,9 @@ The Pilots PWA's Pairs radar screen, its ``GET /pairs`` /
 ``legacy/reporting/``).
 
 Row shape mirrors ``reporting.pairs_snapshot.write_pairs_snapshot``'s
-persisted ``pairs[]`` entries 1:1 (``ticker1``/``ticker2``/``p_value``/
-``half_life``/``z_score``/``beta``/``rolling_p``/``position``/``signal``) so
-the webapp can reuse its existing pair-row rendering (``PairRow`` in
-``webapp/src/api/types.ts``) for on-demand results too. This is the THIRD
-independent local port of the ``_signal_label``/``_align_closes`` display
-logic in this codebase (``gui/panels/pairs.py``, ``reporting/pairs_snapshot.py``,
-here) — an accepted pattern in this repo for small, stable, engine-adjacent
-display helpers (see ``docs/VALIDATION_STRATEGY_FIX_LOG.md`` /
-``project_webapp_porting_backlog.md`` item 7 for precedent), rather than
-importing a private (leading-underscore) helper across an unrelated module
-boundary.
+persisted ``pairs[]`` entries: ``ticker1``/``ticker2``/``p_value``/
+``half_life``/``z_score``/``beta``/``rolling_p``/``position``/``signal``. Scan
+rows add ``adjusted_p_value``.
 
 Advisory only (CONSTRAINT: no order code — a signal label is displayed, never
 acted on). Honesty (CONSTRAINT #4): every numeric leaf is ``None`` (never
@@ -30,7 +22,7 @@ raises.
 from __future__ import annotations
 
 import logging
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List
 
 import pandas as pd
 
@@ -53,6 +45,7 @@ __all__ = [
 # Canonical pairs-trading rule thresholds — mirror the defaults in
 # signals.pairs_trading.generate_pairs_signals, gui/panels/pairs.py's module
 # constants, and reporting/pairs_snapshot.py's _ENTRY/_STOP/_EXIT/_ADF_EXIT.
+from signals.pairs_trading import MIN_HISTORY_BARS
 from validation.thresholds import (
     PAIRS_ENTRY_Z_SCORE,
     PAIRS_STOP_LOSS_Z_SCORE,
@@ -65,10 +58,12 @@ STOP_LOSS_THRESHOLD = PAIRS_STOP_LOSS_Z_SCORE
 ADF_EXIT_THRESHOLD = PAIRS_ADF_EXIT_PVALUE
 MIN_HALF_LIFE_DAYS = 5
 MAX_HALF_LIFE_DAYS = 60
-ANALYZE_LOOKBACK_DAYS = 252
+# Bars fetched per symbol: about three years. The signal needs MIN_HISTORY_BARS (500) before
+# its first z-score, so this leaves about a year of readings after it.
+ANALYZE_LOOKBACK_DAYS = 756
 
 # On-demand full-scan cap. The cointegration scan is O(n^2) Engle-Granger
-# tests plus a Kalman-filtered signal per surviving candidate, so this stays
+# tests (both directions per pair) plus a filtered signal per surviving candidate, so this stays
 # well below "whole universe" scale (the gated pipeline writer's job). 2 is
 # the minimum meaningful scan (one candidate pair); 15 symbols is 105 pairwise
 # tests — still comfortably synchronous for a single HTTP request.
@@ -79,36 +74,40 @@ SCAN_MAX_SYMBOLS = 15
 from numeric_utils import safe_float as _finite_or_none  # shared finite-number helper (one implementation; 2026-11-19)
 
 
-def _signal_label(position: Any, z: Any, rolling_p: Any) -> str:
-    """Advisory display label for the current spread state.
+def _signal_label(signals_df: pd.DataFrame) -> str:
+    """Advisory display label for the latest bar of ``generate_pairs_signals``.
 
-    ADVISORY DISPLAY ONLY — returns a *string* describing the current pairs
-    state; never places, modifies, or proposes a trade. Mirrors
-    ``reporting/pairs_snapshot.py::_signal_label`` /
-    ``gui/panels/pairs.py::_signal_label``.
+    ADVISORY DISPLAY ONLY: a *string* saying what the state machine did on this
+    bar; never places, modifies, or proposes a trade. It reads the position of
+    the last two bars, so "ENTER" appears only on the bar the machine entered.
     """
-    zf, pf = _finite_or_none(z), _finite_or_none(rolling_p)
-    if zf is None or pf is None:
+    last = signals_df.iloc[-1]
+    z, p = _finite_or_none(last.get("z_score")), _finite_or_none(last.get("rolling_p"))
+    if z is None or p is None:
+        if len(signals_df) >= MIN_HISTORY_BARS and _finite_or_none(last.get("half_life")) is None:
+            return "No signal — spread is not mean-reverting"
         return "No signal — insufficient history"
-    if pf > ADF_EXIT_THRESHOLD:
-        return "No signal — not cointegrated (ADF p>0.10)"
-    abs_z = abs(zf)
-    pos = _finite_or_none(position) or 0.0
-    if pos > 0:
-        if abs_z > STOP_LOSS_THRESHOLD:
-            return "STOP — |z|>4 (exit long spread)"
-        if zf >= EXIT_THRESHOLD:
-            return "Exit — z-score crossed 0"
-        return "Hold LONG spread (long Y / short X)"
-    if pos < 0:
-        if abs_z > STOP_LOSS_THRESHOLD:
-            return "STOP — |z|>4 (exit short spread)"
-        if zf <= EXIT_THRESHOLD:
-            return "Exit — z-score crossed 0"
-        return "Hold SHORT spread (short Y / long X)"
-    if abs_z > ENTRY_THRESHOLD:
-        return "ENTER SHORT spread" if zf > 0 else "ENTER LONG spread"
-    return "Flat — no entry (|z|<2)"
+    pos = _finite_or_none(last.get("position")) or 0.0
+    prev = (_finite_or_none(signals_df["position"].iloc[-2]) or 0.0) if len(signals_df) > 1 else 0.0
+    if pos != 0.0:
+        side = "LONG" if pos > 0 else "SHORT"
+        if prev == 0.0:
+            return f"ENTER {side} spread"
+        return f"Hold {side} spread " + ("(long Y / short X)" if pos > 0 else "(short Y / long X)")
+    if prev != 0.0:
+        side = "long" if prev > 0 else "short"
+        if abs(z) > STOP_LOSS_THRESHOLD:
+            return f"STOP — |z|>{STOP_LOSS_THRESHOLD:g} (exit {side} spread)"
+        if p > ADF_EXIT_THRESHOLD:
+            return f"Exit — no longer cointegrated (ADF p>{ADF_EXIT_THRESHOLD:.2f})"
+        return "Exit — z-score crossed 0"
+    if p > ADF_EXIT_THRESHOLD:
+        return f"No signal — not cointegrated (ADF p>{ADF_EXIT_THRESHOLD:.2f})"
+    if abs(z) >= STOP_LOSS_THRESHOLD:
+        return f"No entry — |z| at or past the stop ({STOP_LOSS_THRESHOLD:g})"
+    if abs(z) > ENTRY_THRESHOLD:
+        return f"No entry — waiting for |z|<{ENTRY_THRESHOLD:g} after a stop"
+    return f"Flat — no entry (|z|<{ENTRY_THRESHOLD:g})"
 
 
 def _align_closes(series_by_symbol: Dict[str, pd.Series]) -> pd.DataFrame:
@@ -186,11 +185,12 @@ def analyze_pair(symbol_y: str, symbol_x: str, provider: Any) -> Dict[str, Any]:
     y_close = _fetch_close(provider, sym_y)
     x_close = _fetch_close(provider, sym_x)
     aligned = _align_closes({sym_y: y_close, sym_x: x_close})
-    if aligned.shape[0] < 60 or aligned.shape[1] < 2:
+    if aligned.shape[0] < MIN_HISTORY_BARS or aligned.shape[1] < 2:
+        base["aligned_bars"] = int(aligned.shape[0])
         base["reason"] = (
-            f"Insufficient aligned history for {sym_y}/{sym_x} — need ~60+ "
-            "overlapping daily bars. One or both symbols may be unavailable "
-            "from the provider."
+            f"Insufficient aligned history for {sym_y}/{sym_x} — need "
+            f"{MIN_HISTORY_BARS}+ overlapping daily bars, have {aligned.shape[0]}. "
+            "One or both symbols may be newly listed or unavailable from the provider."
         )
         return base
 
@@ -219,23 +219,17 @@ def analyze_pair(symbol_y: str, symbol_x: str, provider: Any) -> Dict[str, Any]:
     base["rolling_p"] = _finite_or_none(last.get("rolling_p"))
     base["position"] = _finite_or_none(last.get("position"))
 
-    half_life: Optional[float] = None
-    try:
-        from pairs.cointegration import compute_half_life
-
-        half_life = _finite_or_none(compute_half_life(signals_df["spread"]))
-    except Exception as exc:  # noqa: BLE001
-        logger.debug(
-            "pairs_ondemand: half-life failed for %s/%s: %s", sym_y, sym_x, exc
-        )
+    # Fitted on the spread after burn-in, up to the last bar. The hedge ratio adapts, so even
+    # unrelated prices leave a spread with a half-life (about 48 days in simulation): it is
+    # called tradeable only while the cointegration check passes.
+    half_life = _finite_or_none(last.get("half_life"))
     base["half_life"] = half_life
     base["half_life_tradeable"] = (
         half_life is not None and MIN_HALF_LIFE_DAYS <= half_life <= MAX_HALF_LIFE_DAYS
+        and base["rolling_p"] is not None and base["rolling_p"] <= ADF_EXIT_THRESHOLD
     )
 
-    base["signal"] = _signal_label(
-        last.get("position"), last.get("z_score"), last.get("rolling_p")
-    )
+    base["signal"] = _signal_label(signals_df)
 
     z = signals_df["z_score"].dropna()
     series: List[Dict[str, Any]] = []
@@ -260,11 +254,13 @@ def scan_pairs(
     """Cointegration scan across an operator-chosen, request-scoped symbol list.
 
     Ports ``gui/panels/pairs.py::_render_scan_mode``. Returns ``{"pairs": [...],
-    "missing": [...], "aligned_symbols": N, "aligned_bars": N, "reason":
-    Optional[str]}``; ``pairs`` rows match ``reporting.pairs_snapshot``'s
-    persisted shape exactly. A symbol that fails to fetch is dead-lettered
-    into ``missing`` rather than aborting the whole scan. Never raises
-    (CONSTRAINT #6).
+    "missing": [...], "short_history": [...], "aligned_symbols": N,
+    "aligned_bars": N, "reason": Optional[str]}``; ``pairs`` rows match
+    ``reporting.pairs_snapshot``'s persisted shape plus ``adjusted_p_value``.
+    ``p_threshold`` is a false-discovery rate over every pair tested. A symbol
+    that fails to fetch is dead-lettered into ``missing``, and one with fewer
+    than ``MIN_HISTORY_BARS`` bars into ``short_history``, rather than aborting
+    the whole scan. Never raises (CONSTRAINT #6).
     """
     syms = sorted({str(s).upper().strip() for s in symbols if str(s or "").strip()})
     series_by_symbol: Dict[str, pd.Series] = {
@@ -274,16 +270,25 @@ def scan_pairs(
     fetched = [s for s, ser in series_by_symbol.items() if not ser.empty]
     missing = [s for s in syms if s not in fetched]
 
-    price_df = _align_closes(series_by_symbol)
-    if price_df.shape[1] < 2 or price_df.shape[0] < 60:
+    # One recent listing would shorten the inner-join for every other symbol, so a symbol
+    # without enough bars of its own is left out and named in the result.
+    short_history = [
+        s for s in fetched if series_by_symbol[s].notna().sum() < MIN_HISTORY_BARS
+    ]
+    price_df = _align_closes(
+        {s: ser for s, ser in series_by_symbol.items() if s not in short_history}
+    )
+    if price_df.shape[1] < 2 or price_df.shape[0] < MIN_HISTORY_BARS:
         return {
             "pairs": [],
             "missing": missing,
+            "short_history": short_history,
             "aligned_symbols": int(price_df.shape[1]) if not price_df.empty else 0,
             "aligned_bars": int(price_df.shape[0]) if not price_df.empty else 0,
             "reason": (
                 "Insufficient aligned history to scan — need at least two "
-                "symbols with ~60+ overlapping daily bars after the inner-join."
+                f"symbols with {MIN_HISTORY_BARS}+ overlapping daily bars after the "
+                "inner-join."
             ),
         }
 
@@ -298,6 +303,7 @@ def scan_pairs(
         return {
             "pairs": [],
             "missing": missing,
+            "short_history": short_history,
             "aligned_symbols": int(price_df.shape[1]),
             "aligned_bars": int(price_df.shape[0]),
             "reason": f"Cointegration scan failed: {exc}",
@@ -317,6 +323,7 @@ def scan_pairs(
             "ticker1": t1,
             "ticker2": t2,
             "p_value": _finite_or_none(getattr(pair, "p_value", None)),
+            "adjusted_p_value": _finite_or_none(getattr(pair, "adjusted_p_value", None)),
             "half_life": _finite_or_none(getattr(pair, "half_life", None)),
             "z_score": None,
             "beta": None,
@@ -333,9 +340,7 @@ def scan_pairs(
                     row["beta"] = _finite_or_none(last.get("beta"))
                     row["rolling_p"] = _finite_or_none(last.get("rolling_p"))
                     row["position"] = _finite_or_none(last.get("position"))
-                    row["signal"] = _signal_label(
-                        last.get("position"), last.get("z_score"), last.get("rolling_p")
-                    )
+                    row["signal"] = _signal_label(sig)
             except Exception as exc:  # noqa: BLE001 - one bad pair never aborts
                 logger.debug(
                     "pairs_ondemand: signal failed for %s/%s: %s", t1, t2, exc
@@ -345,13 +350,15 @@ def scan_pairs(
     return {
         "pairs": rows,
         "missing": missing,
+        "short_history": short_history,
         "aligned_symbols": int(price_df.shape[1]),
         "aligned_bars": int(price_df.shape[0]),
         "reason": None
         if rows
         else (
             "No cointegrated pairs found for this universe at the selected "
-            "p-value with a 5–60 day half-life. Statistical arbitrage "
+            "false-discovery rate (corrected for the number of pairs tested) "
+            "with a 5–60 day half-life. Statistical arbitrage "
             "candidates are genuinely rare — this is an honest empty result."
         ),
     }

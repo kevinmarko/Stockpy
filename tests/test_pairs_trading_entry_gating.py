@@ -50,6 +50,7 @@ def test_adf_break_exit_then_no_flip_flop():
     assert _run(z, p) == [0.0, 1.0, 0.0, 0.0, 0.0]
 
 
-def test_nan_bar_reports_flat_and_keeps_state():
-    z = [0.0, -2.5, np.nan, -1.0, 0.1]
-    assert _run(z, 0.01) == [0.0, 1.0, 0.0, 1.0, 0.0]
+def test_nan_bar_closes_the_position():
+    # -1.0 would have been "still holding"; after the gap it must re-enter past 2.0.
+    z = [0.0, -2.5, np.nan, -1.0, -2.5]
+    assert _run(z, 0.01) == [0.0, 1.0, 0.0, 0.0, 1.0]

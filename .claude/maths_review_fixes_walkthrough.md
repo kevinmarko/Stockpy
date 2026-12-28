@@ -77,3 +77,32 @@ shows "+2.00%", an unmeasured one shows a dash, no console errors.
 **Effect.** Display only.
 
 **Checks.** The gate's table is in the PR.
+
+## PR 5: pairs trading and model training
+
+**Problems.** The pairs hedge ratio followed prices so closely that it erased the gap it should measure. The rolling
+check then passed on 96% of days for unrelated stocks. Screening many pairs had no correction for luck. The quality score
+used in training was not the one used live, and short trades were trained with a long trade's profit and stop levels.
+
+**Change.** `pairs/kalman_hedge.py` is a regression on log prices with a fixed forgetting factor of 0.998 a day, chosen
+before looking at any return. `pairs/cointegration.py` uses Engle-Granger critical values and a false-discovery
+correction. `numeric_utils.py::mean_of_available` is the one quality formula for live and stored data.
+`scripts/train_meta_labelers.py` mirrors the levels for shorts.
+
+| Simulated pairs, true half-life 10 days | Before | After |
+|---|---|---|
+| Match with the true gap | 0.18 | 0.97 |
+| Half-life found | 0.2 days | 9.5 days |
+| Check passes on unrelated pairs | 96% | 5% |
+
+**What review changed.** EDGAR rows had no gross margin, so their score still differed from live. A missing reading no
+longer lets a position return without passing the entry gate. The label said "ENTER" exactly when the strategy had refused
+to enter. Costs are now charged on both legs' measured turnover. Unrelated stocks could
+still be called tradeable from their half-life alone; the cointegration check must now pass too.
+
+**Proof.** `tests/test_maths_review_{pairs,training}_2026_12.py`; 10 deliberate breaks each failed a test.
+
+**Effect.** No live or paper score, order or size changes. Models change only at the next retraining. Pairs need about two
+years of history, slow pairs rarely trade, and empty scans are more common.
+
+**Checks.** The gate's table is in the PR.

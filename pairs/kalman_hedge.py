@@ -1,80 +1,128 @@
-"""Dynamic hedge-ratio estimation for pairs trading using a Kalman filter (pykalman): both a batch filter over a full history and a step-by-step online tracker that updates the time-varying hedge ratio bar by bar."""
+"""Dynamic hedge-ratio estimation for pairs trading: a recursive filter with a fixed forgetting factor that regresses log Y on log X bar by bar. One class runs it over a full history, the other one bar at a time; both give the same numbers."""
+
+import math
 
 import numpy as np
 import pandas as pd
-from pykalman import KalmanFilter
 
-class KalmanHedgeRatio:
-    def __init__(self, transition_covariance_multiplier: float = 1e-5, observation_covariance: float = 1e-3):
-        self.trans_cov = transition_covariance_multiplier * np.eye(2)
-        self.obs_cov = observation_covariance
-        self.initial_state_mean = np.zeros(2)
-        self.initial_state_covariance = np.ones((2, 2))
-        
-    def estimate_hedge_ratio(self, y: pd.Series, x: pd.Series) -> pd.DataFrame:
-        """
-        Estimate time-varying alpha and beta using pykalman.
-        Returns a DataFrame with columns 'alpha' and 'beta' aligned to the inputs.
-        This uses the forward Kalman Filter (kf.filter) which is lookahead-free.
-        """
-        common_idx = y.index.intersection(x.index)
-        y_aligned = y.loc[common_idx].values
-        x_aligned = x.loc[common_idx].values
-        
-        N = len(common_idx)
-        if N == 0:
-            return pd.DataFrame(columns=['alpha', 'beta'])
-            
-        # Construct time-varying observation matrix [1, x_t]
-        obs_matrices = np.zeros((N, 1, 2))
-        obs_matrices[:, 0, 0] = 1.0
-        obs_matrices[:, 0, 1] = x_aligned
-        
-        kf = KalmanFilter(
-            transition_matrices=np.eye(2),
-            observation_matrices=obs_matrices,
-            transition_covariance=self.trans_cov,
-            observation_covariance=self.obs_cov,
-            initial_state_mean=self.initial_state_mean,
-            initial_state_covariance=self.initial_state_covariance
-        )
-        
-        state_means, _ = kf.filter(y_aligned)
-        
-        result = pd.DataFrame(index=common_idx)
-        result['alpha'] = state_means[:, 0]
-        result['beta'] = state_means[:, 1]
-        return result
+# Weight one bar loses per later bar: an effective memory of 1 / (1 - 0.998) = 500 bars.
+# Long against a tradeable half-life (5-60 bars), so alpha and beta follow slow drift in
+# the relationship and leave the spread itself alone. Not tuned on returns.
+FORGETTING_FACTOR = 0.998
+# Bars before the state is used for anything (z-score, half-life, ADF, position).
+BURN_IN_BARS = 250
+# Starting variance of alpha and beta, in units of the observation-noise variance (which
+# is 1 by definition, see KalmanHedgeRatioTracker). Large enough to carry no information.
+_DIFFUSE_VARIANCE = 1e6
+
+
+def usable_price_pair(y: pd.Series, x: pd.Series) -> tuple[pd.Series, pd.Series]:
+    """Both price series on the bars where each is finite and positive.
+
+    A bar with a missing or non-positive price on either leg has no log price: it is
+    dropped, never filled.
+    """
+    common_idx = y.index.intersection(x.index)
+    y = y.loc[common_idx].astype(float)
+    x = x.loc[common_idx].astype(float)
+    usable = np.isfinite(y.to_numpy()) & np.isfinite(x.to_numpy()) & (y.to_numpy() > 0) & (x.to_numpy() > 0)
+    return y[usable], x[usable]
+
 
 class KalmanHedgeRatioTracker:
-    def __init__(self, transition_covariance_multiplier: float = 1e-5, observation_covariance: float = 1e-3):
-        self.trans_cov = transition_covariance_multiplier * np.eye(2)
-        self.obs_cov = observation_covariance
-        self.state_mean = np.zeros(2)
-        self.state_covariance = np.ones((2, 2))
-        
-    def update(self, y_val: float, x_val: float) -> tuple[float, float]:
+    """One-bar-at-a-time filter for ``log y = alpha + beta * (log x - log x_0)``.
+
+    Each step divides the state covariance by the forgetting factor (its prior), then
+    does the usual measurement update. ``beta`` is a dollar ratio: the dollars of X that
+    hedge one dollar of Y.
+
+    Scale. Multiplying the observation noise and the covariance by the same number leaves
+    the gain unchanged, so only their ratio matters: the noise is fixed at 1 and the
+    covariance is read in units of it. The starting covariance is diffuse (1e6), so the
+    result is discounted least squares. The first bar anchors both logs (``x_0``, and
+    ``alpha`` starts at ``log y_0``), so multiplying either price by a constant changes
+    only ``alpha``.
+    """
+
+    def __init__(self, forgetting_factor: float = FORGETTING_FACTOR):
+        if not 0.0 < forgetting_factor <= 1.0:
+            raise ValueError(f"forgetting_factor must be in (0, 1], got {forgetting_factor!r}")
+        self.forgetting_factor = float(forgetting_factor)
+        self.spread = math.nan  # one-step-ahead innovation of the last bar
+        self._log_x0 = None
+        self._alpha = self._beta = math.nan
+        # Upper triangle of the covariance; storing three numbers keeps it symmetric.
+        self._p00 = self._p11 = _DIFFUSE_VARIANCE
+        self._p01 = 0.0
+
+    @property
+    def state_covariance(self) -> np.ndarray:
+        """Covariance of (alpha, beta), in units of the observation-noise variance."""
+        return np.array([[self._p00, self._p01], [self._p01, self._p11]])
+
+    @property
+    def _identified(self) -> bool:
+        # Beta still has its starting uncertainty while X has not moved: no estimate yet.
+        return self._log_x0 is not None and self._p11 < 0.5 * _DIFFUSE_VARIANCE
+
+    def _state(self) -> tuple[float, float]:
+        return (self._alpha, self._beta) if self._identified else (math.nan, math.nan)
+
+    def update(self, y_price: float, x_price: float) -> tuple[float, float]:
+        """Take one bar of prices and return the updated (alpha, beta).
+
+        ``self.spread`` becomes log y minus the prediction from the previous bar's state.
+        An unusable price carries no information: the state stays as it was and the spread
+        is NaN. Alpha and beta are NaN until X has moved enough to identify beta.
         """
-        Perform a single-step online Kalman filter update.
-        Returns the updated (alpha, beta).
+        self.spread = math.nan
+        if not (math.isfinite(y_price) and math.isfinite(x_price) and y_price > 0 and x_price > 0):
+            return self._state()
+        log_y, log_x = math.log(y_price), math.log(x_price)
+        if self._log_x0 is None:
+            self._log_x0 = log_x
+            self._alpha, self._beta = log_y, 0.0
+        had_estimate = self._identified
+
+        # Prior covariance = posterior / forgetting factor.
+        p00 = self._p00 / self.forgetting_factor
+        p01 = self._p01 / self.forgetting_factor
+        p11 = self._p11 / self.forgetting_factor
+
+        h = log_x - self._log_x0
+        innovation = log_y - (self._alpha + self._beta * h)
+        ph0, ph1 = p00 + p01 * h, p01 + p11 * h
+        innovation_var = ph0 + h * ph1 + 1.0
+        k0, k1 = ph0 / innovation_var, ph1 / innovation_var
+
+        self._alpha += k0 * innovation
+        self._beta += k1 * innovation
+        self._p00 = p00 - k0 * ph0
+        self._p01 = p01 - k0 * ph1
+        self._p11 = p11 - k1 * ph1
+        if had_estimate:
+            self.spread = innovation
+        return self._state()
+
+
+class KalmanHedgeRatio:
+    """The same filter over a whole history (it runs the tracker bar by bar)."""
+
+    def __init__(self, forgetting_factor: float = FORGETTING_FACTOR):
+        self.forgetting_factor = forgetting_factor
+
+    def estimate_hedge_ratio(self, y: pd.Series, x: pd.Series) -> pd.DataFrame:
         """
-        # 1. Prediction step
-        state_mean_prior = self.state_mean
-        state_covariance_prior = self.state_covariance + self.trans_cov
-        
-        # 2. Measurement step
-        H = np.array([[1.0, x_val]])
-        y_pred = H @ state_mean_prior
-        innovation = y_val - y_pred[0]
-        
-        # 3. Innovation covariance
-        S = H @ state_covariance_prior @ H.T + self.obs_cov
-        
-        # 4. Kalman Gain
-        K = state_covariance_prior @ H.T / S[0, 0]
-        
-        # 5. Update state
-        self.state_mean = state_mean_prior + K.flatten() * innovation
-        self.state_covariance = (np.eye(2) - K @ H) @ state_covariance_prior
-        
-        return self.state_mean[0], self.state_mean[1]
+        Estimate time-varying alpha and beta from two PRICE series (logs are taken here).
+
+        Returns a DataFrame on the bars where both prices are usable, with 'alpha' and
+        'beta' (state after that bar) and 'spread' (that bar's innovation, in log units,
+        against the state after the bar before). Lookahead-free: a forward recursion.
+        """
+        y, x = usable_price_pair(y, x)
+        tracker = KalmanHedgeRatioTracker(self.forgetting_factor)
+        rows = [
+            (*tracker.update(y_t, x_t), tracker.spread)
+            for y_t, x_t in zip(y.tolist(), x.tolist())
+        ]
+        return pd.DataFrame(rows, index=y.index, columns=['alpha', 'beta', 'spread'], dtype=float)

@@ -29,6 +29,7 @@ from settings import settings
 
 
 from numeric_utils import finite_or_none as _finite_or_none  # shared finite-number helper (one implementation; 2026-11-19)
+from numeric_utils import mean_of_available
 
 
 from numeric_utils import finite_or_nan as _finite_or_nan  # shared finite-number helper (one implementation; 2026-11-19)
@@ -781,13 +782,6 @@ class ProcessingEngine:
                 # having more metrics present. grossMargins (emitted by
                 # data/yahoo_fundamentals.py) is now consumed here. Missing metrics
                 # are skipped, never treated as 0.0 (CONSTRAINT #4).
-                _quality_inputs = []
-                for _q in (info.get('returnOnEquity'),
-                           info.get('operatingMargins'),
-                           info.get('grossMargins')):
-                    _qf = _finite_or_none(_q)
-                    if _qf is not None:
-                        _quality_inputs.append(_qf)
                 # NaN when none of the three is available. There is no
                 # -debt_to_equity fallback: a leverage ratio (e.g. -1.5) is in
                 # different units from margin fractions (0.15-0.35), and
@@ -795,9 +789,10 @@ class ProcessingEngine:
                 # so mixing the two put a fallback ticker at an arbitrary
                 # extreme. multifactor drops a NaN Quality factor for that
                 # ticker and averages the factors it does have.
-                quality_factor_score = (
-                    sum(_quality_inputs) / len(_quality_inputs)
-                    if _quality_inputs else float('nan')
+                quality_factor_score = mean_of_available(
+                    info.get('returnOnEquity'),
+                    info.get('operatingMargins'),
+                    info.get('grossMargins'),
                 )
 
                 vol_60d = realized_vol_60d_map.get(ticker)

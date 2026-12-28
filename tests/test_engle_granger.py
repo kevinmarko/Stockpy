@@ -1,28 +1,26 @@
 import numpy as np
 import pandas as pd
 import pytest
-from pairs.cointegration import find_cointegrated_pairs, compute_half_life
+from pairs.cointegration import COINTEGRATION_WINDOW, find_cointegrated_pairs, compute_half_life
 
 def test_engle_granger_cointegration():
     """
     Test that find_cointegrated_pairs correctly identifies cointegrated series
     and rejects random walk pairs.
     """
-    np.random.seed(42)
-    n = 252
-    # Create a random walk X
-    x = np.cumsum(np.random.normal(0, 1, n)) + 100
-    
-    # Create a cointegrated series Y with AR(1) spread of 0.9 (half life ~ 6.5 days)
-    # y = 0.5 * x + 10 + spread
+    rng = np.random.default_rng(42)
+    n = 750
+    # Log prices: a random walk X, and Y cointegrated with it through an AR(1)
+    # spread of 0.9 (half life ~ 6.5 days)
+    log_x = np.log(100.0) + np.cumsum(rng.normal(0, 0.01, n))
     spread = [0.0]
     for _ in range(n - 1):
-        spread.append(0.9 * spread[-1] + np.random.normal(0, 0.5))
-    spread = np.array(spread)
-    y = 0.5 * x + 10.0 + spread
+        spread.append(0.9 * spread[-1] + rng.normal(0, 0.01))
+    x = np.exp(log_x)
+    y = np.exp(1.0 + 0.5 * log_x + np.array(spread))
     
     # Create another random walk Z that is independent
-    z = np.cumsum(np.random.normal(0, 1, n)) + 100
+    z = 100.0 * np.exp(np.cumsum(rng.normal(0, 0.01, n)))
     
     df = pd.DataFrame({
         'Y': y,
@@ -38,8 +36,14 @@ def test_engle_granger_cointegration():
     assert ('Y', 'X') in pair_names or ('X', 'Y') in pair_names
     
     # The pair (Y, Z) or (X, Z) should NOT be identified
-    assert ('Y', 'Z') not in pair_names
-    assert ('X', 'Z') not in pair_names
+    assert not any('Z' in names for names in pair_names)
+
+def test_short_history_is_not_screened():
+    """Fewer common bars than the cointegration window: the pair is not tested at all."""
+    rng = np.random.default_rng(1)
+    x = 100.0 * np.exp(np.cumsum(rng.normal(0, 0.01, COINTEGRATION_WINDOW - 1)))
+    df = pd.DataFrame({'Y': x * np.exp(rng.normal(0, 0.01, len(x))), 'X': x})
+    assert find_cointegrated_pairs(df) == []
 
 def test_half_life_calculation():
     """

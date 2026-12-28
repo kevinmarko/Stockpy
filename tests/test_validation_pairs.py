@@ -4,12 +4,11 @@ import pytest
 from execution.cost_model import TieredCostModel
 import validation.harness as harness_module
 from validation.harness import StrategyValidationHarness
-import signals.pairs_trading as pairs_trading_module
 from signals.pairs_trading import generate_pairs_signals
 
 def test_validation_harness_runs_on_pairs_strategy(tmp_path, monkeypatch):
     """
-    Smoke-tests the StrategyValidationHarness on our Kalman-based pairs strategy
+    Smoke-tests the StrategyValidationHarness on our pairs strategy
     using synthetic cointegrated series.
     """
     # run() reads the module-level get_universe_with_survivorship_warning
@@ -28,35 +27,17 @@ def test_validation_harness_runs_on_pairs_strategy(tmp_path, monkeypatch):
     # already stubs): ~0.7 s here even with no network, unbounded variance with it.
     monkeypatch.setattr(harness_module, "_spy_return_series", lambda oos_index, s, e: None)
 
-    # ~80% of this test's time is the rolling ADF inside generate_pairs_signals
-    # (one adfuller per bar), and pairs_strategy_fn below calls it once per entry
-    # threshold on the SAME window although the threshold never reaches the ADF:
-    # the spread (hence the ADF series) is identical for both. Memoize the pure
-    # function on the spread's exact bytes so each distinct window is computed
-    # once; every window still goes through the real rolling_adf_pvalue, and the
-    # report's numbers are bit-identical with and without the memo.
-    real_rolling_adf = pairs_trading_module.rolling_adf_pvalue
-    adf_memo = {}
-
-    def memoized_rolling_adf(spread_series, window=60):
-        key = (window, spread_series.index.asi8.tobytes(), spread_series.to_numpy(dtype=float).tobytes())
-        if key not in adf_memo:
-            adf_memo[key] = real_rolling_adf(spread_series, window)
-        return adf_memo[key].copy()
-
-    monkeypatch.setattr(pairs_trading_module, "rolling_adf_pvalue", memoized_rolling_adf)
-
-    np.random.seed(42)
-    n = 300
-    dates = pd.date_range(start='2020-01-01', periods=n, freq='B')
+    rng = np.random.default_rng(42)
+    n = 1500
+    dates = pd.date_range(start='2018-01-01', periods=n, freq='B')
     
-    # 1. Create a synthetic cointegrated pair
-    x = np.cumsum(np.random.normal(0, 0.5, n)) + 100.0
+    # 1. Create a synthetic pair with cointegrated logs
+    log_x = np.log(100.0) + np.cumsum(rng.normal(0, 0.01, n))
     spread = [0.0]
     for _ in range(n - 1):
-        spread.append(0.9 * spread[-1] + np.random.normal(0, 0.1))
-    spread = np.array(spread)
-    y = 0.8 * x + 5.0 + spread
+        spread.append(0.9 * spread[-1] + rng.normal(0, 0.008))
+    x = np.exp(log_x)
+    y = np.exp(0.5 + 0.8 * log_x + np.array(spread))
     
     # 2. Build X features DataFrame (containing prices for both assets)
     X = pd.DataFrame(index=dates)

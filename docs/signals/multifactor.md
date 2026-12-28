@@ -80,6 +80,8 @@ quality_factor_score = mean(available_among(roe, operating_margin, gross_margin)
 # Until 2026-11-18 a ticker with none of the three fell back to -debt_to_equity
 # (e.g. -1.5): a leverage ratio z-scored together with other tickers' margin
 # fractions (0.15-0.35), i.e. mixed units. Removed; the factor is now NaN.
+# The point-in-time read used for training (HistoricalStore.get_fundamentals_asof)
+# uses the same definition. EDGAR backfill rows carry no gross margin.
 
 # Low-Vol (negative realised vol → lower vol = positive score)
 low_vol_score = −realized_vol_60d
