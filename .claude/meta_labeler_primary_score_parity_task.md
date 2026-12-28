@@ -5,5 +5,5 @@
 - [x] Other training features compared with the live row
 - [x] `docs/architecture/ml-and-reports.md`
 - [x] Two independent reviews, findings resolved
-- [ ] `make local-ci ARGS="--profile quick"`
-- [ ] PR
+- [x] `make local-ci ARGS="--profile quick"`
+- [x] PR
