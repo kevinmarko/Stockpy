@@ -324,46 +324,6 @@ def _panel_refusal_reason(
 # 2. Feature + label construction per name
 # ---------------------------------------------------------------------------
 
-def _build_primary_signal_series(
-    signal_id: str,
-    panel: Dict[str, pd.Series],
-) -> Dict[str, pd.Series]:
-    """Per-symbol primary-signal VALUE series (pre-sign; sign is taken at each
-    event date by the caller), matching the REAL production ``SignalModule``
-    each meta-labeler is meant to gate — NOT a proxy that happens to be
-    convenient to compute:
-
-    - ``"timeseries_momentum"``: trailing 252-trading-day (~12-month) return,
-      matching ``signals/timeseries_momentum.py``'s ``ROC_12M`` (sign of
-      ``roc_12m - risk_free_rate``; the risk-free offset is immaterial to the
-      *sign* at typical rates, so trailing return sign is the faithful proxy).
-    - ``"cross_sectional_momentum"``: Jegadeesh-Titman 12-1m return
-      (``price[t-22] / price[t-252] - 1``, skipping the most recent month),
-      ranked cross-sectionally across the WHOLE universe at each date and
-      centered on 0.5 — exactly ``signals/cross_sectional_momentum.py``'s
-      ``pre_compute``/``compute`` formula (``2 * (rank - 0.5)``; only the
-      sign matters here, so the centered value is returned directly).
-
-    Any other/unrecognized ``signal_id`` falls back to the time-series
-    definition (dead-letter: never crashes on an unexpected id).
-
-    This must NOT be per-symbol-independent for cross_sectional_momentum —
-    that would silently degenerate into the time-series definition again
-    (the bug this function replaces: both meta-labelers used to train on the
-    identical per-symbol momentum-sign target, differing only by an RNG seed
-    that only ever affected the synthetic-data fallback, so real-data runs
-    produced byte-identical models under two different names).
-    """
-    if signal_id == "cross_sectional_momentum":
-        close_df = pd.DataFrame(panel)
-        ret_12_1m = close_df.shift(22) / close_df.shift(252) - 1.0
-        ranks = ret_12_1m.rank(axis=1, pct=True)
-        centered = ranks - 0.5
-        return {sym: centered[sym] for sym in centered.columns}
-
-    return {sym: close.pct_change(252) for sym, close in panel.items()}
-
-
 # Bars of EWMA vol the trailing CUSUM threshold needs before any event can
 # fire (about one quarter): an expanding median over fewer bars is noise.
 _CUSUM_VOL_WARMUP_BARS = 63
@@ -382,6 +342,152 @@ def _trailing_cusum_threshold(vol: pd.Series) -> pd.Series:
     return 2.0 * vol.expanding(min_periods=_CUSUM_VOL_WARMUP_BARS).median()
 
 
+def _sample_event_dates(close: pd.Series) -> pd.DatetimeIndex:
+    """CUSUM event dates of one name (``cusum_filter`` at
+    ``_trailing_cusum_threshold``). Empty when there is too little history or
+    volatility to sample from. Lookahead-free."""
+    empty = pd.DatetimeIndex([])
+    if close is None or len(close) < 200:
+        return empty
+    thr = _trailing_cusum_threshold(get_volatility(close, span=50))
+    if not (thr > 0).any():
+        return empty
+    try:
+        return cusum_filter(close, threshold=thr)
+    except ValueError:
+        return empty
+
+
+# Bars ROC_12M needs (Close[t-1] / Close[t-253]). Repeats
+# engine.advisory.ROC_12M_MIN_BARS, whose module is too heavy to import here;
+# tests/test_meta_labeler_primary_score_parity.py pins the two together.
+_ROC_12M_MIN_BARS = 254
+
+
+def _served_window_starts(index: pd.DatetimeIndex) -> np.ndarray:
+    """Position of the first bar a live cycle run on each date of ``index``
+    would have been served (``data/bars_window.py``: a trailing window of
+    calendar days, never the whole history)."""
+    from data.bars_window import serving_lookback_days
+
+    return index.searchsorted(index - pd.Timedelta(days=serving_lookback_days()), side="left")
+
+
+def _bars_served(index: pd.DatetimeIndex) -> np.ndarray:
+    """How many bars that cycle would have had, the date's own bar included."""
+    return np.arange(len(index)) - _served_window_starts(index) + 1
+
+
+def _point_in_time_garch_vol(close: pd.Series, dates: pd.DatetimeIndex) -> pd.Series:
+    """The live ``GARCH_Vol`` at each of ``dates``: the production GJR-GARCH
+    fit on only the bars served on that date. NaN where the estimator cannot
+    measure one (CONSTRAINT #4). One fit per date (about 25 ms)."""
+    from volatility.garch import GarchVolatilityEstimator
+
+    estimator = GarchVolatilityEstimator()
+    # The estimator reads only Close, but drops a bar with any OHLCV field
+    # missing. The panel holds closes, so Close fills the other columns.
+    ohlcv = pd.DataFrame({c: close for c in ("Open", "High", "Low", "Close", "Volume")})
+    ends = close.index.get_indexer(dates)
+    starts = _served_window_starts(close.index)[ends]
+    return pd.Series(
+        [estimator.estimate_gjr_garch_volatility(ohlcv.iloc[i:j + 1]) for i, j in zip(starts, ends)],
+        index=dates, dtype=float,
+    )
+
+
+def _timeseries_momentum_scores(symbol: str, close: pd.Series, dates: pd.DatetimeIndex) -> pd.Series:
+    """The live timeseries_momentum score of ``symbol`` at each of ``dates``
+    (NaN everywhere else and wherever ROC_12M or GARCH_Vol is unmeasured)."""
+    from processing_engine import ProcessingEngine
+    from signals.base import SignalOutput
+    from signals.registry import global_registry
+
+    module = global_registry.get("timeseries_momentum")
+    roc = ProcessingEngine().calculate_momentum_metrics(close.to_frame("Close"))["ROC_12M"]
+    roc = roc.where(_bars_served(close.index) >= _ROC_12M_MIN_BARS).reindex(dates).dropna()
+    inputs = pd.DataFrame({"ROC_12M": roc, "GARCH_Vol": _point_in_time_garch_vol(close, roc.index)})
+    if not inputs.empty and inputs["GARCH_Vol"].isna().any():
+        logger.warning(
+            "%s: GARCH_Vol could not be measured at %d of %d event dates; their "
+            "timeseries_momentum score is unmeasured (NaN) and they are not trained on.",
+            symbol, int(inputs["GARCH_Vol"].isna().sum()), len(inputs),
+        )
+    # The module reads only the row for this score, never the context.
+    out = module.compute_vectorized(inputs, None)
+    measured = [
+        not module.is_missing_input(symbol, SignalOutput(score=s, confidence=c, explanation=""))
+        for s, c in zip(out["score"], out["confidence"])
+    ]
+    return out["score"].where(np.array(measured, dtype=bool)).reindex(close.index)
+
+
+def _cross_sectional_momentum_scores(panel: Dict[str, pd.Series]) -> Dict[str, pd.Series]:
+    """The live cross_sectional_momentum score of every panel name on every
+    date (NaN where live could not rank the name)."""
+    from data.bars_window import XSEC_REQUIRED_BARS
+    from signals.cross_sectional_momentum import xsec_unit_ranks_wide
+    from signals.registry import global_registry
+
+    returns = {}
+    for symbol, close in panel.items():
+        base = close.shift(252)
+        ret = close.shift(22) / base.where(base > 0) - 1.0
+        # Live ranks a name only from XSEC_REQUIRED_BARS served closes.
+        returns[symbol] = ret.where(_bars_served(close.index) >= XSEC_REQUIRED_BARS)
+    ranks = xsec_unit_ranks_wide(pd.DataFrame(returns))
+    scores = global_registry.get("cross_sectional_momentum").compute_batch_xsec(ranks)
+    return {symbol: scores[symbol] for symbol in panel}
+
+
+def _build_primary_signal_series(
+    signal_id: str,
+    panel: Dict[str, pd.Series],
+) -> Dict[str, pd.Series]:
+    """Per-symbol primary-signal SCORE series: the number the live pipeline
+    hands the meta-labeler as ``primary_score``
+    (``signals/aggregator.py``: ``feat_row["primary_score"] = output.score``).
+
+    The caller uses the sign as the trade's side AND the value as a feature,
+    so both must be the live ones. The registered ``SignalModule`` computes
+    the score; this function only supplies its inputs as a cycle run on that
+    date would have had them:
+
+    - ``"timeseries_momentum"``: ``ROC_12M`` lagged one bar
+      (``ProcessingEngine.calculate_momentum_metrics``) and a GJR-GARCH
+      ``GARCH_Vol`` refitted on the bars served that day. Only event dates
+      are scored (every other date is NaN): the fit is too slow for each bar.
+    - ``"cross_sectional_momentum"``: the 12-1m return, unit-ranked across
+      the WHOLE panel at each date. It must never be per-symbol independent:
+      both meta-labelers once trained on the same momentum sign that way.
+
+    An unmeasured score is NaN, not the 0.0 placeholder the modules return
+    for a missing input, and its event is left out of training. Until 2026-12
+    this returned the raw ``pct_change(252)`` and ``rank(pct=True) - 0.5``,
+    which differ from the live scores in scale, shape and sometimes sign.
+
+    Raises ValueError for any other ``signal_id``.
+    """
+    if signal_id not in META_LABELED_SIGNAL_IDS:
+        raise ValueError(f"no primary-signal definition for {signal_id!r}")
+
+    panel = {symbol: close.dropna().sort_index() for symbol, close in panel.items()}
+    events = {symbol: _sample_event_dates(close) for symbol, close in panel.items()}
+    if signal_id == "cross_sectional_momentum":
+        scores = _cross_sectional_momentum_scores(panel)
+    else:
+        scores = {s: _timeseries_momentum_scores(s, close, events[s]) for s, close in panel.items()}
+
+    n_events = sum(len(dates) for dates in events.values())
+    n_unmeasured = sum(int(scores[s].reindex(dates).isna().sum()) for s, dates in events.items())
+    logger.info(
+        "%s: primary score unmeasured at %d of %d sampled events (mostly each "
+        "name's first year of bars); they are not trained on.",
+        signal_id, n_unmeasured, n_events,
+    )
+    return scores
+
+
 def _events_features_labels_for_symbol(
     close: pd.Series,
     *,
@@ -398,10 +504,9 @@ def _events_features_labels_for_symbol(
       y_primary: profit 2 sigma and stop 1 sigma in the trade's direction.
     - t1: the barrier touch time of each event (the end of the window its
       label looked at), for CPCV purging. All four are indexed by event date.
-    - y_primary: sign of ``primary_signal`` (built by
-      ``_build_primary_signal_series``, matching the REAL production signal
-      this meta-labeler is meant to gate) reindexed to each event date — the
-      "primary signal" whose correctness the meta-labeler learns to predict.
+    - y_primary: sign of ``primary_signal`` (the live module's score, built by
+      ``_build_primary_signal_series``) at each event date — the "primary
+      signal" whose correctness the meta-labeler learns to predict.
     - X: a small PIT feature matrix (trailing return, realized vol, distance
       from a moving average, and the primary signal's own strength) evaluated
       at each event date only. The first three are generic market-context
@@ -435,18 +540,7 @@ def _events_features_labels_for_symbol(
         pd.DataFrame(), pd.Series(dtype=int), pd.Series(dtype=int),
         pd.Series(dtype="datetime64[ns]"),
     )
-    if close is None or len(close) < 200:
-        return empty
-
-    vol = get_volatility(close, span=50)
-    thr = _trailing_cusum_threshold(vol)
-    if not (thr > 0).any():
-        return empty
-
-    try:
-        events = cusum_filter(close, threshold=thr)
-    except ValueError:
-        return empty
+    events = _sample_event_dates(close)
     if len(events) == 0:
         return empty
 
@@ -487,7 +581,7 @@ def _events_features_labels_for_symbol(
             "momentum": mom,
             "realized_vol_20d": realized_vol,
             "dist_sma_50": dist_sma,
-            "vol_ewma": vol,
+            "vol_ewma": get_volatility(close, span=50),
             "primary_score": primary_signal,
         }
     )
@@ -495,8 +589,9 @@ def _events_features_labels_for_symbol(
 
     # Primary signal direction = sign of the caller-supplied primary_signal
     # series at the event date (dropna: an event date the cross-sectional
-    # rank has no valid value for -- e.g. outside the panel's common date
-    # range -- is excluded rather than defaulting to a fabricated 0/neutral).
+    # rank or the time-series score has no valid value for -- too little
+    # history, or an unmeasurable GARCH_Vol -- is excluded rather than
+    # defaulting to a fabricated 0/neutral).
     sig_at_event = primary_signal.reindex(ev_index).dropna()
     if sig_at_event.empty:
         return empty

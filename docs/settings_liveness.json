@@ -21,7 +21,7 @@
     {
       "expr": "getattr(_rh_settings, _MISSING_ATTR, None)",
       "file": "Gravity AI Review Suite.py",
-      "line": 2689,
+      "line": 2690,
       "resolved_by_factory": null,
       "rules": []
     },
@@ -292,7 +292,7 @@
       "rules": []
     }
   ],
-  "files_scanned": 566,
+  "files_scanned": 567,
   "generator": "scripts/settings_liveness.py",
   "live_safe": [
     "ADVISORY_LIVE_QUOTE_CANDIDATES_ONLY",
@@ -743,7 +743,7 @@
   ],
   "poisoned_dynamic_sites": [],
   "read_forms": {
-    "attr": 1106,
+    "attr": 1107,
     "factory_param": 4,
     "getattr_const": 535,
     "os_environ": 2
@@ -890,7 +890,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/historical_store.py:1091",
+        "site": "data/historical_store.py:1092",
         "via": []
       },
       {
@@ -1757,7 +1757,7 @@
         "rules": [
           "init_body"
         ],
-        "site": "data/market_data.py:2990",
+        "site": "data/market_data.py:2999",
         "via": []
       },
       {
@@ -1766,9 +1766,9 @@
         "rules": [
           "indirect_init_helper_d1"
         ],
-        "site": "data/market_data.py:3032",
+        "site": "data/market_data.py:3041",
         "via": [
-          2965
+          2974
         ]
       }
     ],
@@ -1779,9 +1779,9 @@
         "rules": [
           "indirect_init_helper_d1"
         ],
-        "site": "data/market_data.py:3043",
+        "site": "data/market_data.py:3052",
         "via": [
-          2965
+          2974
         ]
       }
     ],
@@ -1966,7 +1966,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "data/market_data.py:1325",
+        "site": "data/market_data.py:1334",
         "via": []
       }
     ],
@@ -2173,7 +2173,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "data/market_data.py:2954",
+        "site": "data/market_data.py:2963",
         "via": []
       },
       {
@@ -2182,7 +2182,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "data/market_data.py:2961",
+        "site": "data/market_data.py:2970",
         "via": []
       },
       {
@@ -2191,7 +2191,7 @@
         "rules": [
           "method_self_assign"
         ],
-        "site": "data/market_data.py:3740",
+        "site": "data/market_data.py:3749",
         "via": []
       },
       {
@@ -2200,7 +2200,7 @@
         "rules": [
           "method_self_assign"
         ],
-        "site": "data/market_data.py:3895",
+        "site": "data/market_data.py:3904",
         "via": []
       }
     ],
@@ -2211,7 +2211,7 @@
         "rules": [
           "init_body"
         ],
-        "site": "data/market_data.py:2497",
+        "site": "data/market_data.py:2506",
         "via": []
       },
       {
@@ -2220,7 +2220,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "data/market_data.py:2955",
+        "site": "data/market_data.py:2964",
         "via": []
       },
       {
@@ -2229,7 +2229,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "data/market_data.py:2962",
+        "site": "data/market_data.py:2971",
         "via": []
       },
       {
@@ -2238,7 +2238,7 @@
         "rules": [
           "method_self_assign"
         ],
-        "site": "data/market_data.py:3741",
+        "site": "data/market_data.py:3750",
         "via": []
       },
       {
@@ -2247,7 +2247,7 @@
         "rules": [
           "method_self_assign"
         ],
-        "site": "data/market_data.py:3896",
+        "site": "data/market_data.py:3905",
         "via": []
       }
     ],
@@ -2258,7 +2258,7 @@
         "rules": [
           "init_body"
         ],
-        "site": "data/market_data.py:2988",
+        "site": "data/market_data.py:2997",
         "via": []
       }
     ],
@@ -2357,7 +2357,7 @@
         "rules": [
           "init_body"
         ],
-        "site": "watch_engine.py:1199",
+        "site": "watch_engine.py:1246",
         "via": []
       }
     ],
@@ -2508,7 +2508,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "data/market_data.py:2949",
+        "site": "data/market_data.py:2958",
         "via": []
       },
       {
@@ -2517,7 +2517,7 @@
         "rules": [
           "method_self_assign"
         ],
-        "site": "data/market_data.py:3390",
+        "site": "data/market_data.py:3399",
         "via": []
       }
     ],
@@ -2528,9 +2528,9 @@
         "rules": [
           "indirect_init_helper_d1"
         ],
-        "site": "data/market_data.py:3024",
+        "site": "data/market_data.py:3033",
         "via": [
-          2965
+          2974
         ]
       }
     ],
@@ -2541,7 +2541,7 @@
         "rules": [
           "init_body"
         ],
-        "site": "data/market_data.py:2944",
+        "site": "data/market_data.py:2953",
         "via": []
       }
     ],
@@ -2552,7 +2552,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "processing_engine.py:166",
+        "site": "processing_engine.py:167",
         "via": []
       }
     ],
@@ -2773,7 +2773,7 @@
         "rules": [
           "module_level"
         ],
-        "site": "investyo_mcp_server.py:7052",
+        "site": "investyo_mcp_server.py:7080",
         "via": []
       }
     ],
@@ -2793,7 +2793,7 @@
         "rules": [
           "module_level"
         ],
-        "site": "investyo_mcp_server.py:6997",
+        "site": "investyo_mcp_server.py:7025",
         "via": []
       }
     ],
@@ -2833,7 +2833,7 @@
         "rules": [
           "module_level"
         ],
-        "site": "investyo_mcp_server.py:7005",
+        "site": "investyo_mcp_server.py:7033",
         "via": []
       }
     ],
@@ -3150,7 +3150,7 @@
         "rules": [
           "dynamic_name_literal_unattributable"
         ],
-        "site": "Gravity AI Review Suite.py:10568",
+        "site": "Gravity AI Review Suite.py:10571",
         "via": []
       }
     ],
@@ -3183,7 +3183,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "processing_engine.py:167",
+        "site": "processing_engine.py:168",
         "via": []
       }
     ],
@@ -3194,7 +3194,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "processing_engine.py:165",
+        "site": "processing_engine.py:166",
         "via": []
       }
     ],

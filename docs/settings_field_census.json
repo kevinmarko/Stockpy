@@ -1,6 +1,6 @@
 {
   "meta": {
-    "git_commit": "8722f60609d2eafd241bfe21a6ae36ed868bffe1",
+    "git_commit": "8b52d83ec84569c550d9cb4f504da020c99736d6",
     "generator": "scripts/measure_settings_census.py"
   },
   "field_types": {
@@ -3446,7 +3446,7 @@
     }
   ],
   "read_forms": {
-    "files_scanned": 566,
+    "files_scanned": 567,
     "files_unparseable_count": 0,
     "files_unparseable": [],
     "distinct_settings_aliases_found": [
@@ -3479,7 +3479,7 @@
     ],
     "distinct_settings_alias_count": 26,
     "form_a_attribute": {
-      "total_reads": 988,
+      "total_reads": 989,
       "distinct_fields": 299,
       "counts": {
         "OUTPUT_DIR": 167,
@@ -3491,7 +3491,7 @@
         "FRED_API_KEY": 12,
         "KELLY_CAP": 12,
         "REGIME_SIGNAL_WEIGHTS": 11,
-        "FORECAST_SKILL_MIN_OBS": 9,
+        "FORECAST_SKILL_MIN_OBS": 10,
         "KELLY_FRACTION": 8,
         "MAX_LEVERAGE": 8,
         "DRY_RUN": 7,
@@ -4082,7 +4082,7 @@
       "sites": [
         {
           "file": "Gravity AI Review Suite.py",
-          "line": 2689,
+          "line": 2690,
           "expr": "getattr(_rh_settings, _MISSING_ATTR, None)"
         },
         {
@@ -4876,7 +4876,7 @@
       {
         "field": "PROMPT_REGISTRY_REFRESH_SECONDS",
         "name_literal_sites": [
-          "Gravity AI Review Suite.py:10568"
+          "Gravity AI Review Suite.py:10571"
         ],
         "name_literal_site_count": 1,
         "likely_dynamic_read": true

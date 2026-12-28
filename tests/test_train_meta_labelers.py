@@ -66,6 +66,22 @@ def _reset_registry():
     meta_labeling.global_meta_registry._labelers.clear()
 
 
+@pytest.fixture(autouse=True)
+def _fast_garch_vol(monkeypatch):
+    """20-day realized vol in place of the GJR-GARCH fit.
+
+    Training refits the estimator at every event date (hundreds of ~25 ms fits
+    per train_signal() call). These tests cover wiring, not the volatility
+    value; tests/test_meta_labeler_primary_score_parity.py runs the real fit.
+    """
+    from volatility.garch import GarchVolatilityEstimator
+
+    monkeypatch.setattr(
+        GarchVolatilityEstimator, "estimate_gjr_garch_volatility",
+        lambda self, df: float(df["Close"].iloc[-21:].pct_change().std() * np.sqrt(252)),
+    )
+
+
 @pytest.fixture
 def tmp_models_dir(tmp_path, monkeypatch):
     """Redirect all meta-labeler persistence to a temp dir so the real
