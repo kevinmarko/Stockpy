@@ -1,8 +1,8 @@
 """Every meta-labeler training feature is a column of the live row, with the
 live value, and a model trained on anything else cannot be registered.
 
-A missing column is filled with 0.0 by ``MetaLabeler._prepare_X``, so a name
-that is not in the live row trains on information the live model never gets.
+A model trained on a name that is not in the live row could never be measured
+live (``MetaLabeler.predict_proba`` is NaN when a trained feature is missing).
 ``primary_score`` itself is covered by test_meta_labeler_primary_score_parity.py.
 """
 

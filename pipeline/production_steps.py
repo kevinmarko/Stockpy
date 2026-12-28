@@ -57,9 +57,9 @@ MISSING_EDGE_RATIO = float('nan')
 # Proof per consumer is in _build_scoring_inputs; the decision-identity test is
 # tests/test_production_steps_input_coverage.py (it re-runs the step with
 # this set to 0.0 and asserts identical decision columns). RSI/RSI_2 keep
-# their 50.0 fill: a registered MetaLabeler fills NaN with 0.0, not 50.0, so
-# NaN there is not provably decision-neutral (scores are identical: 50 is
-# "no signal" for rsi_extremes and rsi2 alike).
+# their 50.0 fill for scoring (50 is "no signal" for rsi_extremes and rsi2
+# alike). "Identical" holds with no MetaLabeler registered: one trained on a
+# missing input leaves the meta-label composite unmeasured (2026-12).
 MISSING_NEUTRAL_INPUT = float('nan')
 
 # Phase 2 (plan .claude/scoring_parity_and_input_defaults_implementation_plan.md,
@@ -617,11 +617,11 @@ def _build_scoring_inputs(
 
     * kept NaN, decision-neutral: forecast_price, atr, sortino_ratio,
       max_drawdown, garch_vol, chandelier_*, roc_12m, edge_ratio and the
-      meta-label features (ROC_6M, ROC_5, ROC_20, Vol_*). Every reader
+      meta-label features (ROC_6M, ROC_5, ROC_20, Vol_*, RSI_14). Every reader
       treats NaN as "not measured" (forecast_alignment needs > 0,
       sortino_drawdown/edge_garch/timeseries_momentum need notna(); the
-      range builders use a stop only when > 0; a registered MetaLabeler
-      fills NaN with 0.0).
+      range builders use a stop only when > 0). Exception: a registered
+      MetaLabeler trained on it reports "unmeasured" (new entry sized at 0).
     * kept NaN, decision-CHANGING (Phase 2): aroon_osc, trend_strength,
       macd_line, macd_signal, relative_strength, SMA_200 (see
       ``MISSING_SCORING_INPUT``).
@@ -700,7 +700,8 @@ def _build_scoring_inputs(
     inputs['Vol_20'] = _num_series(dashboard_df, ('Vol_20',)).values
     inputs['Vol_50'] = _num_series(dashboard_df, ('Vol_50',)).values
     inputs['Vol_Ratio'] = _num_series(dashboard_df, ('Vol_Ratio',)).values
-    inputs['RSI_14'] = rsi.values
+    # Meta-label feature: a gap stays a gap (a labeler reads it as unmeasured).
+    inputs['RSI_14'] = _num_series(dashboard_df, ('RSI',)).values
     inputs['MACD'] = macd_line.values
     inputs['MACD_Signal'] = macd_signal.values
     inputs['ROC_5'] = _num_series(dashboard_df, ('ROC_5',)).values
@@ -737,6 +738,7 @@ def _evaluate_security_kwargs(row: pd.Series) -> Dict[str, Any]:
         macd_signal=_f('macd_signal'),
         aroon_osc=_f('aroon_osc'),
         rsi=_f('rsi'),
+        rsi_14=_f('RSI_14'),
         sortino_ratio=_f('sortino_ratio'),
         max_drawdown=_f('max_drawdown'),
         relative_strength=_f('relative_strength'),
@@ -4575,7 +4577,8 @@ class StrategyEvalStep(PipelineStep):
         # (pipeline.advisory_inputs.build_context_extras), so both score alike.
         # NaN -- never 0.0 (CONSTRAINT #4) -- for a symbol with fewer than
         # EDGE_RATIO_SCORING_MIN_TRADES measurable trades: edge_garch scores
-        # only `edge_ratio > 0` and MetaLabeler._prepare_X fills NaN with 0.0.
+        # only `edge_ratio > 0`, and a MetaLabeler trained on it reads NaN as
+        # unmeasured.
         # ee.evaluate_portfolio() below later overwrites this column with its
         # DISPLAY value (the latest trade, open or closed); scoring is done by then.
         from pipeline.advisory_inputs import build_scoring_edge_ratio_map

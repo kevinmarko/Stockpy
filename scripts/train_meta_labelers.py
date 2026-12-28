@@ -1036,8 +1036,8 @@ def train_signal(
     is_compat, missing = check_feature_compatibility([*_LIVE_ROW_FEATURES, "primary_score"])
     if not is_compat:
         logger.warning(
-            "Meta-labeler %r: features %s are not in the live row and would be "
-            "filled with 0.0 live -- not trained; the previous model and "
+            "Meta-labeler %r: features %s are not in the live row, so it could "
+            "never be used live -- not trained; the previous model and "
             "registry row are left unchanged.", signal_id, missing,
         )
         return None

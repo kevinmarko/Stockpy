@@ -46,7 +46,7 @@ Safety
   of quality).
 - **Live-feature-gated:** a deployable model trained on any feature the live
   row lacks (``check_feature_compatibility``) is refused too: those inputs
-  would be silently filled with 0.0.
+  could never be measured, so every name it judged would be sized at 0.
 - Dead-letter resilient (CONSTRAINT #6): a load/register failure for one
   signal_id is logged and skipped — it NEVER crashes the advisory pipeline.
 - No fabricated behavior: a missing model registers nothing (registry stays
@@ -136,8 +136,8 @@ def _is_deployable(
 # itself, so this MUST be kept in sync by hand if that row construction ever
 # changes -- a stale whitelist here would either wrongly refuse a genuinely
 # compatible model or (worse) wrongly admit one whose features aren't really
-# all present, silently zero-filling at inference (see
-# MetaLabeler._prepare_X()). tests/test_train_meta_labelers.py cross-checks
+# all present, whose every probability is then NaN (see
+# MetaLabeler.predict_proba()). tests/test_train_meta_labelers.py cross-checks
 # a live SignalAggregator row shape against this set.
 LIVE_ROW_FEATURE_WHITELIST: frozenset[str] = frozenset([
     "forecast_price",
@@ -205,7 +205,7 @@ LIVE_ROW_FEATURE_WHITELIST: frozenset[str] = frozenset([
 
 def check_feature_compatibility(feature_names: List[str]) -> tuple[bool, List[str]]:
     """Whether every feature a model was trained on is in the live row, and
-    which are not. ``MetaLabeler._prepare_X`` fills a missing one with 0.0, so
+    which are not. ``MetaLabeler.predict_proba`` is NaN when one is missing, so
     such a model must not register. A model that declares no features cannot
     be checked and is refused (fails closed). Compares names only: it cannot
     see a feature of the same name computed differently."""
@@ -387,7 +387,7 @@ def bootstrap_meta_registry(
             logger.warning(
                 "bootstrap_meta_registry: meta-labeler for %r is deployable but its "
                 "features are incompatible with the live row (missing: %s), which "
-                "would be filled with 0.0 -- leaving unregistered.",
+                "would leave every pick it judges unmeasured (size 0) -- leaving unregistered.",
                 signal_id, missing_features,
             )
             continue

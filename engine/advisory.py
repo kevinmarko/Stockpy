@@ -811,7 +811,7 @@ def security_inputs_from_technicals(tech: Dict[str, Any], *, n_bars: int) -> Dic
       the RSI(2) long. Every consumer already handles NaN (the engine emits
       NaN for these on short history): stops/ATR are used only when ``> 0``,
       macd_momentum and rsi2 treat NaN as "not measured", and a registered
-      MetaLabeler fills NaN with 0.0.
+      MetaLabeler trained on one reads NaN as unmeasured (size 0).
     * RSI_2 keeps its 50.0 fill (the pipeline's too); NaN passes through and
       a measured 0.0 is never replaced by a default.
     """
