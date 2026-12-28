@@ -74,6 +74,15 @@ class TestYFinanceQuoteUsablePrice:
         assert q.source == "yfinance"
         assert math.isnan(q.bid) and math.isnan(q.ask)
 
+    @pytest.mark.parametrize("last,expected", [
+        (None, True), (float("nan"), True), (0.0, True), (187.25, False),
+    ])
+    def test_only_the_previous_close_fallback_is_flagged(self, last, expected):
+        """The advisory reads the flag: a previous close is not a live price."""
+        q = _yf_quote(_FakeFastInfo(last_price=last, previous_close=142.0))
+        assert q.from_previous_close is expected
+        assert q.is_stale is True  # displays keep the price, marked stale
+
 
 class TestCompositeNeverCachesAnUnusableYFinanceQuote:
     def test_yfinance_only_path_raises_and_caches_nothing(self):

@@ -369,6 +369,82 @@ def test_symbol_signals_no_bars_empty_modules(monkeypatch):
     assert body["modules"] == []
 
 
+def _newest_bar(**values) -> pd.DataFrame:
+    """Synthetic bars whose newest row is overwritten: ``_newest_bar()`` blanks all of it."""
+    bars = _synthetic_bars()
+    for column in values or dict.fromkeys(bars.columns):
+        bars.iloc[-1, bars.columns.get_loc(column)] = values.get(column, float("nan"))
+    return bars
+
+
+def _signals_response(monkeypatch, bars, quote):
+    monkeypatch.setattr(metrics_api, "_fetch_bars", lambda sym, lb: bars)
+    monkeypatch.setattr(metrics_api, "get_provider", lambda: _FakeProvider(quote=quote))
+    monkeypatch.setattr(
+        metrics_api.engine.advisory, "evaluate",
+        lambda **kw: SimpleNamespace(action="HOLD", conviction=0.55),
+    )
+    with mock.patch.object(settings, "STATE_API_TOKEN", None):
+        # A handler exception must read as the 500 the browser sees.
+        lenient = TestClient(
+            metrics_api.app, client=("127.0.0.1", 54123), raise_server_exceptions=False
+        )
+        return lenient.get("/metrics/signals/AAPL")
+
+
+def test_symbol_signals_blank_newest_bar_is_no_data_not_a_500(monkeypatch):
+    """A blank newest bar is kept in the store on purpose
+    (docs/known_issues/missing_close_bars_2026_12.md); ``int(NaN)`` on its volume was a 500 even
+    with a good live quote."""
+    resp = _signals_response(monkeypatch, _newest_bar(), _quote())
+    assert resp.status_code == 200
+    body = resp.json()
+    assert (body["action"], body["final_score"], body["modules"]) == ("HOLD", None, [])
+
+
+@pytest.mark.parametrize("quote", [None, float("nan"), 0.0, -5.0, float("inf")])
+def test_symbol_signals_without_any_usable_price_is_no_data(monkeypatch, quote):
+    resp = _signals_response(
+        monkeypatch, _newest_bar(Close=float("nan")), None if quote is None else _quote(quote)
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert (body["final_score"], body["modules"]) == (None, [])
+
+
+@pytest.mark.parametrize("quote", [float("nan"), 0.0, -5.0, float("inf")])
+def test_current_price_unusable_quote_falls_back_to_the_bar_close(monkeypatch, quote):
+    bars = _synthetic_bars()
+    monkeypatch.setattr(metrics_api, "get_provider", lambda: _FakeProvider(quote=_quote(quote)))
+    assert metrics_api._current_price("AAPL", bars) == pytest.approx(bars["Close"].iloc[-1])
+
+
+def test_current_price_keeps_a_usable_quote(monkeypatch):
+    monkeypatch.setattr(metrics_api, "get_provider", lambda: _FakeProvider(quote=_quote(105.0)))
+    assert metrics_api._current_price("AAPL", _synthetic_bars()) == 105.0
+
+
+def test_signal_importance_leaves_an_unpriced_symbol_out_of_the_averages(monkeypatch):
+    frames = {"GOOD": _synthetic_bars(), "NOPX": _newest_bar(Close=float("nan"))}
+    monkeypatch.setattr(metrics_api, "_fetch_bars", lambda sym, lb: frames.get(sym, frames["GOOD"]))
+    monkeypatch.setattr(metrics_api, "get_provider", lambda: _FakeProvider(quote=None))
+    both = metrics_api._signal_importance(["GOOD", "NOPX"])
+    assert (both["n_symbols_requested"], both["n_symbols_scored"]) == (2, 1)
+    assert both["rows"] == metrics_api._signal_importance(["GOOD"])["rows"]
+
+
+def test_forecast_without_a_price_still_returns_blanks(monkeypatch):
+    """The forecast screen's no-price state is unchanged: a 200 whose numbers are null."""
+    bars = _newest_bar(Close=float("nan"))
+    monkeypatch.setattr(metrics_api, "_fetch_bars", lambda sym, lb: bars)
+    monkeypatch.setattr(metrics_api, "get_provider", lambda: _FakeProvider(quote=None))
+    with mock.patch.object(settings, "STATE_API_TOKEN", None):
+        resp = client.get("/metrics/forecast/AAPL")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert [body[k] for k in ("Forecast_10", "Forecast_30", "Forecast_60", "Forecast_90")] == [None] * 4
+
+
 # ---------------------------------------------------------------------------
 # GET /metrics/signals/importance  (universe-wide driver weights — NOT SHAP)
 # ---------------------------------------------------------------------------

@@ -48,7 +48,7 @@ _load_dotenv(ENV_PATH, override=False)
 from api.auth import require_read_token as require_token
 from api.cors import LAN_TAILSCALE_ORIGIN_REGEX
 from data.historical_store import HistoricalStore
-from data.market_data import MarketDataError, get_provider
+from data.market_data import _usable_price, get_provider
 from processing_engine import ProcessingEngine
 from forecasting_engine import ForecastingEngine
 from sentiment_risk_engine import SentimentRiskEngine
@@ -121,11 +121,16 @@ def _fetch_bars(symbol: str, lookback_days: int) -> Optional[pd.DataFrame]:
 
 
 def _current_price(symbol: str, bars: pd.DataFrame) -> float:
-    """Live quote price, falling back to the last bar Close (never fabricated)."""
+    """Live quote price, falling back to the last bar Close; NaN when neither is
+    a finite positive number (never fabricated)."""
     try:
-        return float(get_provider().get_latest_quote(symbol).price)
-    except (MarketDataError, Exception):  # noqa: B014 - defensive fallback
-        return float(bars["Close"].iloc[-1])
+        price = _usable_price(get_provider().get_latest_quote(symbol).price)
+    except Exception as exc:  # noqa: BLE001 - any quote failure falls back to the bar
+        logger.debug("metrics_api: quote failed for %s: %s", symbol, exc)
+        price = None
+    if price is None:
+        price = _usable_price(bars["Close"].iloc[-1])
+    return float("nan") if price is None else price
 
 
 class _MacroProxy:
@@ -434,6 +439,14 @@ def _module_breakdown(
     if bars is None:
         return {"final_score": None, "modules": []}
     current_price = _current_price(symbol, bars)
+    if not math.isfinite(current_price):
+        return {"final_score": None, "modules": []}
+    try:
+        bar_dto = _bar_dto(symbol, bars, current_price)
+    except (TypeError, ValueError) as exc:
+        # A blank newest bar (kept in the store on purpose) has no volume to read.
+        logger.warning("metrics_api: newest bar unusable for %s: %s", symbol, exc)
+        return {"final_score": None, "modules": []}
 
     # None -> relative strength unmeasured (NaN), never 0.0. Measured by the
     # advisory path's own helper (same "RS vs SPY" as passing SPY's bars to
@@ -454,7 +467,6 @@ def _module_breakdown(
     fund_raw = provider.get_fundamentals(symbol) or {}
     fund_dto = FundamentalDataDTO.from_raw_dict(symbol, fund_raw)
     macro_dto = _resolved_macro()
-    bar_dto = _bar_dto(symbol, bars, current_price)
 
     # The row StrategyEngine.evaluate_security scores, built by the same
     # builder (StrategyEngine.build_signal_row) from the same technical-input

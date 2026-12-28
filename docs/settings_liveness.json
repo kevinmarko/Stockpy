@@ -292,7 +292,7 @@
       "rules": []
     }
   ],
-  "files_scanned": 571,
+  "files_scanned": 572,
   "generator": "scripts/settings_liveness.py",
   "live_safe": [
     "ADVISORY_LIVE_QUOTE_CANDIDATES_ONLY",
@@ -1757,7 +1757,7 @@
         "rules": [
           "init_body"
         ],
-        "site": "data/market_data.py:3002",
+        "site": "data/market_data.py:3131",
         "via": []
       },
       {
@@ -1766,9 +1766,9 @@
         "rules": [
           "indirect_init_helper_d1"
         ],
-        "site": "data/market_data.py:3044",
+        "site": "data/market_data.py:3173",
         "via": [
-          2977
+          3106
         ]
       }
     ],
@@ -1779,9 +1779,9 @@
         "rules": [
           "indirect_init_helper_d1"
         ],
-        "site": "data/market_data.py:3055",
+        "site": "data/market_data.py:3184",
         "via": [
-          2977
+          3106
         ]
       }
     ],
@@ -1966,7 +1966,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "data/market_data.py:1337",
+        "site": "data/market_data.py:1377",
         "via": []
       }
     ],
@@ -2173,7 +2173,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "data/market_data.py:2966",
+        "site": "data/market_data.py:3095",
         "via": []
       },
       {
@@ -2182,7 +2182,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "data/market_data.py:2973",
+        "site": "data/market_data.py:3102",
         "via": []
       },
       {
@@ -2191,7 +2191,7 @@
         "rules": [
           "method_self_assign"
         ],
-        "site": "data/market_data.py:3752",
+        "site": "data/market_data.py:3918",
         "via": []
       },
       {
@@ -2200,7 +2200,7 @@
         "rules": [
           "method_self_assign"
         ],
-        "site": "data/market_data.py:3907",
+        "site": "data/market_data.py:4073",
         "via": []
       }
     ],
@@ -2211,7 +2211,7 @@
         "rules": [
           "init_body"
         ],
-        "site": "data/market_data.py:2509",
+        "site": "data/market_data.py:2618",
         "via": []
       },
       {
@@ -2220,7 +2220,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "data/market_data.py:2967",
+        "site": "data/market_data.py:3096",
         "via": []
       },
       {
@@ -2229,7 +2229,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "data/market_data.py:2974",
+        "site": "data/market_data.py:3103",
         "via": []
       },
       {
@@ -2238,7 +2238,7 @@
         "rules": [
           "method_self_assign"
         ],
-        "site": "data/market_data.py:3753",
+        "site": "data/market_data.py:3919",
         "via": []
       },
       {
@@ -2247,7 +2247,7 @@
         "rules": [
           "method_self_assign"
         ],
-        "site": "data/market_data.py:3908",
+        "site": "data/market_data.py:4074",
         "via": []
       }
     ],
@@ -2258,7 +2258,7 @@
         "rules": [
           "init_body"
         ],
-        "site": "data/market_data.py:3000",
+        "site": "data/market_data.py:3129",
         "via": []
       }
     ],
@@ -2508,7 +2508,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "data/market_data.py:2961",
+        "site": "data/market_data.py:3090",
         "via": []
       },
       {
@@ -2517,7 +2517,7 @@
         "rules": [
           "method_self_assign"
         ],
-        "site": "data/market_data.py:3402",
+        "site": "data/market_data.py:3544",
         "via": []
       }
     ],
@@ -2528,9 +2528,9 @@
         "rules": [
           "indirect_init_helper_d1"
         ],
-        "site": "data/market_data.py:3036",
+        "site": "data/market_data.py:3165",
         "via": [
-          2977
+          3106
         ]
       }
     ],
@@ -2541,7 +2541,7 @@
         "rules": [
           "init_body"
         ],
-        "site": "data/market_data.py:2956",
+        "site": "data/market_data.py:3085",
         "via": []
       }
     ],
