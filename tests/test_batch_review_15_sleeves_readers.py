@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from datetime import date
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -111,7 +112,7 @@ def test_br15_010_paper_outcomes_keeps_main_pipeline_when_sleeves_unreadable(tmp
     json.dumps(out, allow_nan=False)
 
 
-def test_br15_010_rule_study_report_blames_sleeves_not_main_pipeline(monkeypatch, capsys):
+def test_br15_010_rule_study_report_blames_sleeves_not_main_pipeline(monkeypatch, capsys, tmp_path):
     from data import rule_shadow_store as rss
     from scripts import rule_study_report as rpt
 
@@ -123,6 +124,10 @@ def test_br15_010_rule_study_report_blames_sleeves_not_main_pipeline(monkeypatch
         return []
 
     monkeypatch.setattr(rpt, "_load_closed_trades", closed)
+    # main() reads the wall clock: past a hard stop it freezes a read under the run-wide
+    # OUTPUT_DIR, and a frozen study opens no more shadow legs in later tests.
+    monkeypatch.setattr(rpt, "_today_et", lambda: date(2026, 12, 30))
+    monkeypatch.setattr("settings.settings.OUTPUT_DIR", str(tmp_path / "output"))
     rpt.main(["--json"])
     reports = json.loads(capsys.readouterr().out)
     assert reports

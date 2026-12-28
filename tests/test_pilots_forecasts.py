@@ -94,6 +94,21 @@ def _days_before(as_of: datetime, horizon: int, n: int) -> pd.DatetimeIndex:
 
 
 @pytest.fixture()
+def tracker_clock(monkeypatch):
+    """forecast_summary(as_of=...) pins the gate only: the tracker's skill and
+    coverage windows still count back from the wall clock, so pin that too."""
+    from forecasting import forecast_tracker as ft
+
+    class _Frozen(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return AS_OF if tz else AS_OF.replace(tzinfo=None)
+
+    # For reads only: while patched, a real datetime is not an instance of _Frozen.
+    monkeypatch.setattr(ft, "datetime", _Frozen)
+
+
+@pytest.fixture()
 def window_365(monkeypatch):
     monkeypatch.setattr(settings, "FORECAST_SKILL_WINDOW_DAYS", 365)
     monkeypatch.setattr(settings, "FORECAST_NAIVE_GATE_MIN_IMPROVEMENT", 0.005)
@@ -292,7 +307,7 @@ class TestForecastSummary:
     def test_blank_symbol(self):
         assert forecasts.forecast_summary("  ")["reason"] == "no symbol"
 
-    def test_skill_gate_and_coverage(self, tmp_path, window_365, monkeypatch):
+    def test_skill_gate_and_coverage(self, tmp_path, window_365, monkeypatch, tracker_clock):
         # 60 consecutive scored days of a 10-day forecast are 6 independent
         # outcomes: the gate judges min_obs on that count (n_eff), while the
         # skill table and coverage report the 60 daily rows.
@@ -342,7 +357,7 @@ class TestForecastSummary:
         assert ev["admitted"] == [] and ev["fallback_to_naive"] is True
         assert ev["rejected"][MODEL_ARIMA] == GATE_REASON_TOO_FEW
 
-    def test_overlapping_daily_rows_do_not_reach_min_obs(self, tmp_path, window_365):
+    def test_overlapping_daily_rows_do_not_reach_min_obs(self, tmp_path, window_365, tracker_clock):
         """2026-11-19 review, finding 12: 60 consecutive scored days at h=10
         are 60 daily rows but only 6 independent outcomes, so at
         FORECAST_NAIVE_GATE_MIN_OBS=60 nothing is admitted."""
