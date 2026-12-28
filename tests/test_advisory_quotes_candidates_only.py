@@ -233,7 +233,7 @@ def step_env(tmp_path, monkeypatch):
         calls[kw["symbol"]] = kw.get("live_quote", True)
         return Recommendation(symbol=kw["symbol"], action=actions.get(kw["symbol"], "HOLD"), strategy="t",
                               conviction=0.5, rationale="r", suggested_position_pct=0.0, forecast=None,
-                              key_indicators={}, data_quality="OK")
+                              key_indicators={}, data_quality="OK", price_source="live_quote")
 
     monkeypatch.setattr("engine.advisory.evaluate", _evaluate)
     return tmp_path, calls

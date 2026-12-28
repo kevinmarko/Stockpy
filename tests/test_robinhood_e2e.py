@@ -138,6 +138,7 @@ def _rec(symbol: str, action: str, *, conviction: float, pct: float = 0.05,
         data_quality="OK",
         buy_range=buy_range,
         sector=_SECTORS.get(symbol, ""),
+        price_source="live_quote",
     )
 
 

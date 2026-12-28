@@ -34,7 +34,7 @@ from typing import Any, Dict, Literal, Optional, Tuple
 
 import pandas as pd
 
-from data.market_data import MarketDataError, MarketDataProvider
+from data.market_data import MarketDataError, MarketDataProvider, _usable_price
 from data.robinhood_portfolio import AccountSnapshot, PortfolioPosition
 from dto_models import FundamentalDataDTO, MacroEconomicDTO, MarketBarDTO
 from sizing.kelly import (
@@ -635,8 +635,9 @@ class Recommendation:
     # "bar_close" (the newest stored bar close: the symbol was outside the
     # cycle's live-quote set, or the quote failed) or "unavailable" (no price at
     # all; a fallback HOLD). ``price_as_of`` is the bar's date for "bar_close",
-    # else None. Informational: no score, conviction or data_quality reads them.
-    price_source: str = "live_quote"
+    # else None. No score, conviction or data_quality reads them, but the Robinhood
+    # queue places only "live_quote", so the default must not claim it.
+    price_source: str = "unavailable"
     price_as_of: Optional[str] = None
 
 
@@ -1063,15 +1064,20 @@ def evaluate(
     bars_df: Optional[pd.DataFrame] = None
     current_price: float = 0.0
 
-    price_source = "live_quote"
+    # Only a price that was actually obtained sets this (or current_price).
+    price_source = "unavailable"
     price_as_of: Optional[str] = None
 
     def _fetch_quote() -> None:
-        nonlocal current_price, is_stale
+        nonlocal current_price, is_stale, price_source
         try:
             quote = market.get_latest_quote(symbol)
-            current_price = quote.price
+            price = _usable_price(quote.price)
+            if price is None:
+                raise MarketDataError(f"quote has no usable price ({quote.price!r})")
+            current_price = price
             is_stale = quote.is_stale
+            price_source = "live_quote"
         except Exception as exc:
             logger.warning("advisory[%s]: quote fetch failed — %s", symbol, exc)
             partial_flags.append("quote_unavailable")
@@ -1129,8 +1135,6 @@ def evaluate(
             if _close is not None:
                 current_price, price_as_of = _close
                 price_source = "bar_close"
-            elif live_quote:
-                current_price = float(bars_df["Close"].iloc[-1])
     except Exception as exc:
         logger.warning("advisory[%s]: bars fetch failed — %s", symbol, exc)
         partial_flags.append("bars_unavailable")
@@ -1140,10 +1144,10 @@ def evaluate(
         # quote after all (never a missing or fabricated price).
         _fetch_quote()
 
-    if current_price <= 0.0:
+    if not (math.isfinite(current_price) and current_price > 0.0):
         # Cannot produce any meaningful recommendation without a price.
         logger.error("advisory[%s]: no usable price; returning HOLD/PARTIAL.", symbol)
-        return _fallback_hold(symbol, "No usable price data — provider returned 0 or raised.")
+        return _fallback_hold(symbol, "No usable price data — no usable quote or latest close.")
 
     # ──────────────────────────────────────────────────────────────────────────
     # Step 2 — Build MarketBarDTO (required by StrategyEngine)

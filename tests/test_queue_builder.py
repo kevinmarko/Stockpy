@@ -645,6 +645,7 @@ def _advisory_rec(symbol: str = "NVDA", action: str = "BUY", **overrides):
         sector="Technology",
         sizing_binding_constraint="advisory_max_position_pct" if action == "BUY" else None,
         forecast_effects=(),
+        price_source="live_quote",
     )
     fields.update(overrides)
     return Recommendation(**fields)
