@@ -16,9 +16,7 @@ a view (a finite, non-zero score; otherwise the labeler stays out).  If a
 ``P(primary_signal_correct)`` falls below ``settings.META_LABEL_MIN_CONFIDENCE``
 (default 0.4), the aggregator sets ``meta_label_composite = 0.0`` (a hard gate
 that zeroes the Kelly Target for this cycle). Otherwise it uses the meta-labeler's
-probability instead of ``output.meta_label_proba`` in the geometric mean. Only a
-bet is judged: a score of 0, or an unmeasured one, is neutral (1.0) and the
-MetaLabeler is not asked.
+probability instead of ``output.meta_label_proba`` in the geometric mean.
 
 When ``global_meta_registry`` is empty (the default until real MetaLabelers are
 registered), the behavior is identical to the pre-Stage-4 code: every module's

@@ -24,11 +24,7 @@ Integration with SignalAggregator
     proba = global_meta_registry.get_proba(signal_id, feature_row)
 If proba < settings.META_LABEL_MIN_CONFIDENCE (default 0.4), the aggregator sets
 meta_label_composite = 0.0, which when multiplied by Kelly Target zeroes the
-position for that cycle. The aggregator asks only about a signal that made a bet
-(a finite, non-zero score), as training keeps only those events.
-
-Missing inputs are never filled: a row with an unmeasured feature gets a NaN
-(unmeasured) probability, and training leaves such rows out.
+position for that cycle.
 """
 
 from __future__ import annotations
@@ -104,6 +100,14 @@ def build_meta_label_target(
     # Correct iff directions match AND neither is 0 (vertical timeout counts as wrong)
     correct = ((yp == 1) & (yb == 1)) | ((yp == -1) & (yb == -1))
     return correct.astype(int)
+
+
+#: Which feature formulas a pre-fitted model was trained on. Column names alone
+#: cannot tell (``ml.meta_bootstrap.check_feature_compatibility``), so change
+#: this whenever a trained feature's formula changes: older backfill models are
+#: then refused until retrained. "live_wilder_rsi": RSI_14 / RSI_2 are the live
+#: Wilder RSI, and no feature is an EWMA GARCH_Vol, a price level or Vol_Ratio.
+FEATURE_DEFINITIONS = "live_wilder_rsi"
 
 
 def _measured_rows(X: pd.DataFrame) -> np.ndarray:
@@ -236,8 +240,7 @@ class MetaLabeler(Model):
 
         Returns
         -------
-        np.ndarray of ints (0 or 1), shape (n_samples,); floats with NaN when
-        any row has a missing feature.
+        np.ndarray of ints (0 or 1), shape (n_samples,).
         Ones if model has never been trained (neutral: assume correct).
 
         Raises ValueError if any row is missing a trained feature: a class
@@ -325,8 +328,8 @@ class MetaLabeler(Model):
         obj._model = model
         obj._feature_names = feature_names
         obj._n_train_samples = n_train_samples
-        obj._last_trained = trained_at or datetime.now()
         obj._feature_definitions = FEATURE_DEFINITIONS
+        obj._last_trained = trained_at or datetime.now()
         return obj
 
     # ── Persistence (overrides Model.save/load with signal_id stamping) ───────

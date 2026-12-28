@@ -47,6 +47,10 @@ Safety
 - **Live-feature-gated:** a deployable model trained on any feature the live
   row lacks (``check_feature_compatibility``) is refused too: those inputs
   could never be measured, so every name it judged would be sized at 0.
+- **Formula-gated (backfill models):** the check above compares names only, so
+  a backfill model not stamped with the current
+  ``ml.meta_labeling.FEATURE_DEFINITIONS`` is refused: it was trained on other
+  formulas under the same names.
 - Dead-letter resilient (CONSTRAINT #6): a load/register failure for one
   signal_id is logged and skipped — it NEVER crashes the advisory pipeline.
 - No fabricated behavior: a missing model registers nothing (registry stays
