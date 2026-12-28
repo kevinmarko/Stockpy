@@ -104,6 +104,7 @@ def tracker_clock(monkeypatch):
         def now(cls, tz=None):
             return AS_OF if tz else AS_OF.replace(tzinfo=None)
 
+    # For reads only: while patched, a real datetime is not an instance of _Frozen.
     monkeypatch.setattr(ft, "datetime", _Frozen)
 
 

@@ -148,12 +148,16 @@ assertion changed.
 | 2027-01-21 | `test_research_diagnostics.py` (1) | `build_signal_influence` without `now` |
 | 2027-02-02 | `test_catalyst_calendar.py` (1) | `cc.market_today` (the CLI takes no date) |
 | 2027-02-23 | `test_pilots_forecasts.py` (2) | `forecast_tracker.datetime.now` (skill and coverage windows ignore `as_of`) |
-| 2027-05-25 | `test_rule_study_report.py` (2) | `rpt._today_et`: the studies reach their 26-week hard stop |
+| 2027-05-25 and 05-26 | `test_rule_study_report.py` (2) | `rpt._today_et`: the studies reach their 26-week hard stop |
 | 2027-07-19 | `test_replay_limit_entries.py` (2) | `data.historical_store._now_et` (`run(today=...)` does not reach the store) |
 | 2027-12-01 | `test_naive_gate_significance.py` (1) | `forecast_tracker.datetime.now` (the covered-symbols window) |
 
-Once the entry-study test failed, two more tests failed after it (`test_rule_study_report.py`'s observed-sessions test and
-`test_rule_shadow_s5_exit_rules.py`'s mixed-cycle test); both pass alone and needed no change.
+Order-dependent failures from the same cause: an unpinned `rpt.main()` past a hard stop writes a frozen read under the
+run-wide `OUTPUT_DIR`, and every later test then sees that study as frozen (`test_rule_shadow_s5_exit_rules.py`'s
+mixed-cycle test and the observed-sessions test fail with it). Three more unpinned calls in `test_rule_study_report.py`
+and one in `test_batch_review_15_sleeves_readers.py` did this without failing themselves. The report file now has an
+autouse fixture that pins the CLI's date and gives each test its own `OUTPUT_DIR`; the batch-review test does the same.
+A serial run of one file can hide this: it depends on which tests share a run.
 
 Repeating the run: `libfaketime` (`faketime -f +<seconds>`) also moves subprocess clocks and file mtimes, which removes
 most of the false failures above, but it applies the offset twice to times a test sets with `os.utime`. Keep the clock
