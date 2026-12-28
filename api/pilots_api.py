@@ -4380,7 +4380,7 @@ def get_system_testing_health() -> Dict[str, Any]:
         unknown = {"state": "unknown", "reason": reason}
         return {
             "generated_at": datetime.now(timezone.utc).isoformat(),
-            "nightly_ci": {**unknown, "result": "unknown", "exit_code": None, "stamp_local": None,
+            "nightly_ci": {**unknown, "host": None, "head": None, "other": None, "result": "unknown", "exit_code": None, "stamp_local": None,
                            "age_hours": None, "in_progress": None, "log_name": None, "failed_steps": None,
                            "steps": None, "settings_artifacts": {"result": None, "reason": reason}},
             "track_record": {"closed": None, "target": None, "open": None, "kelly_projected_date": None,

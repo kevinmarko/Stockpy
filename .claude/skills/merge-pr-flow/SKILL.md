@@ -36,6 +36,9 @@ Check these before spending time on a rebase:
   the previous night's `exit=` in the older `nightly_ci_*.log` files, and tell
   the operator the nightly did not run rather than merging as if it had
   passed. Never rerun it yourself on the 16 GB Mac.
+  If a second Mac runs the nightly (RUNBOOK §5.1b), its result is in
+  `~/.stockpy_local/logs/nightly_ci/other_mac_report.json` on the mini
+  (`result`, `finished_at`, `head`); use the newest of the two that really ran.
   The repo rule: a red nightly is fixed first, before more **runtime** PRs
   merge. Docs/tests-only PRs, and the PR that fixes the nightly, may still
   merge. If it's red, read the `FAILED` lines in

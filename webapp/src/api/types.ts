@@ -6792,6 +6792,18 @@ export interface TestingHealthNightlyCi {
   /** `scripts/regenerate_settings_artifacts.py` before the suite: passed | failed | skipped | null. */
   settings_artifacts: { result: string | null; reason: string | null };
   reason: string | null;
+  /** Name of the other Mac that ran it; null when it ran on the Mac serving the app. */
+  host: string | null;
+  /** The commit the run tested; null when its log does not say. */
+  head: string | null;
+  /** The other Mac's recent result, when both ran (or why its report cannot be used). */
+  other: {
+    host: string | null;
+    result: "passed" | "failed" | "deferred" | "unknown";
+    age_hours: number | null;
+    head: string | null;
+    reason: string | null;
+  } | null;
 }
 
 export interface TestingHealthTrackRecord {

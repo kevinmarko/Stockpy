@@ -17,6 +17,9 @@ Sources (each degrades on its own; ``sources[<name>]`` says whether it was read)
   from the ``== summary`` block ``scripts/local_ci.py::print_summary`` prints at the end
   of the run's log (read only when the log is inside ``logs/nightly_ci/``; only its last
   256 KB). ``settings_artifacts`` is the wrapper's ``settings_artifacts_status`` line.
+  When a second Mac runs the suite, its result arrives in ``other_mac_report.json`` (sent by
+  ``scripts/nightly_ci_report.py``; every field validated here). ``_pick_nightly`` shows one
+  and puts the other, while recent, in ``other``. ``host`` is null for this Mac.
 * ``track_record`` -- ``pilots.readiness.cached_readiness()["freeze"]`` (the same count
   ``scripts/feature_freeze_status.py`` reports).
 * ``lab_scheduler`` -- ``OUTPUT_DIR/lab_studies/lab_scheduler_last_pass.json``, written
@@ -68,10 +71,24 @@ _LAST_STATUS_RE = re.compile(r"^(\d{8})_(\d{6}) exit=(\d+|deferred|unfinished) l
 _ARTIFACTS_RE = re.compile(r"^\d{8}_\d{6} (?:exit=(\d+)|skipped \(([^)]*)\)) log=")
 #: scripts/local_ci.py::print_summary -- "   <id>  <STATUS> <secs>s[  detail]".
 _SUMMARY_ROW_RE = re.compile(r"^   (\S+)\s+(PASS|FAIL|ERROR|TIMEOUT|SKIPPED)\s+-?[\d.]+s(?:\s|$)")
+#: scripts/local_ci.py::print_summary -- "   tested: HEAD <sha12> (tree ...), clean worktree".
+_TESTED_RE = re.compile(r"^   tested: HEAD ([0-9a-f]{7,40})\b")
 _END_MARK = "nightly local CI: end"
 LOG_TAIL_BYTES = 256 * 1024
 #: The timer runs once a day (RUNBOOK §5.1b); a "passed" older than this is not green.
 NIGHTLY_STALE_HOURS = 36.0
+#: Another Mac's result (scripts/nightly_ci_receive_report.sh writes it).
+REPORT_FILE = "other_mac_report.json"
+REPORT_SCHEMA = 1
+MAX_REPORT_BYTES = 64 * 1024
+#: A report stamped further ahead than this is a wrong clock, not a fresh run.
+MAX_CLOCK_SKEW_HOURS = 0.25
+_HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{0,62}$")
+_HEAD_RE = re.compile(r"^[0-9a-f]{7,40}$")
+_STEP_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,39}$")
+_LOG_NAME_RE = re.compile(r"^nightly_ci_\d{8}_\d{6}\.log$")
+_STAMP_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}$")
+MAX_STEPS = 40
 
 # --- lab scheduler -----------------------------------------------------------
 LAB_STUDIES_DIR = "lab_studies"
@@ -141,6 +158,7 @@ def _nightly_empty(reason: str) -> Dict[str, Any]:
         "state": "unknown", "result": "unknown", "exit_code": None, "stamp_local": None,
         "age_hours": None, "in_progress": None, "log_name": None, "failed_steps": None,
         "steps": None, "settings_artifacts": {"result": None, "reason": reason}, "reason": reason,
+        "host": None, "head": None, "other": None,
     }
 
 
@@ -159,7 +177,7 @@ def parse_last_status(line: str) -> Optional[Dict[str, Any]]:
 
 
 def parse_summary(text: str) -> Optional[Dict[str, Any]]:
-    """The last ``== summary`` block of a local_ci.py log: ``{"steps", "failed_steps"}``.
+    """The last ``== summary`` block of a local_ci.py log: ``{"steps", "failed_steps", "head"}``.
 
     ``failed_steps`` comes from the verdict line (``== FAILED: a, b`` or ``== all
     selected steps passed``); without a verdict line it is the FAIL/ERROR/TIMEOUT rows.
@@ -174,6 +192,7 @@ def parse_summary(text: str) -> Optional[Dict[str, Any]]:
         return None
     steps: List[Dict[str, str]] = []
     verdict: Optional[List[str]] = None
+    head: Optional[str] = None
     for line in lines[start + 1:]:
         if line.startswith("== "):
             body = line[3:].strip()
@@ -185,9 +204,11 @@ def parse_summary(text: str) -> Optional[Dict[str, Any]]:
         m = _SUMMARY_ROW_RE.match(line)
         if m:
             steps.append({"id": m.group(1), "status": m.group(2)})
+        elif (t := _TESTED_RE.match(line)):
+            head = t.group(1)
     if verdict is None:
         verdict = [s["id"] for s in steps if s["status"] in ("FAIL", "ERROR", "TIMEOUT")]
-    return {"steps": steps, "failed_steps": verdict}
+    return {"steps": steps, "failed_steps": verdict, "head": head}
 
 
 def _read_tail(path: Path, limit: int = LOG_TAIL_BYTES) -> str:
@@ -239,8 +260,129 @@ def _in_progress(log_dir: Path, status_mtime: Optional[float]) -> Optional[bool]
         return None
 
 
+def _set_result(block: Dict[str, Any], exit_code: str) -> List[str]:
+    """State, result, exit_code and the reasons for one ``last_status`` exit word."""
+    if exit_code == "deferred":
+        block.update(state="warn", result="deferred")
+        return ["deferred: the memory precheck never passed, so nothing ran"]
+    if exit_code == "unfinished":
+        # "failed" keeps the webapp's result union (passed/failed/deferred/unknown);
+        # the reason says how it failed.
+        block.update(state="bad", result="failed")
+        return ["unfinished: the run was killed (SIGKILL), crashed or the Mac restarted "
+                "before it ended; found by the next run"]
+    code = int(exit_code)
+    block["exit_code"] = code
+    if code == 0:
+        block.update(state="ok", result="passed")
+        return []
+    block.update(state="bad", result="failed")
+    return [f"the nightly suite exited {code}"]
+
+
+def _apply_age(block: Dict[str, Any], reasons: List[str]) -> None:
+    """A pass is green only while its age is known and recent."""
+    age = block["age_hours"]
+    if block["state"] == "ok":
+        if age is None:
+            block["state"] = "unknown"
+            reasons.append("the run's age is unknown")
+        elif age > NIGHTLY_STALE_HOURS:
+            block["state"] = "warn"
+            reasons.append(f"the last run finished {age:.0f} h ago; is the nightly timer still running?")
+
+
+def _other_mac_report(log_dir: Path) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    """``(block, None)``, ``(None, reason)`` when the report cannot be used, or ``(None, None)``
+    when no other Mac has reported. The file came over the network: nothing in it is trusted."""
+    path = log_dir / REPORT_FILE
+    try:
+        if not path.exists():
+            return None, None
+        if path.stat().st_size > MAX_REPORT_BYTES:
+            raise ValueError("too large")
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if raw["schema"] != REPORT_SCHEMA:
+            raise ValueError("unknown schema")
+        host, result, code = raw["host"], raw["result"], raw["exit_code"]
+        if not _HOST_RE.match(host):
+            raise ValueError("host")
+        if code is not None and (isinstance(code, bool) or not isinstance(code, int) or not 0 <= code <= 255):
+            raise ValueError("exit_code")
+        if result == "passed" and code == 0 or result == "failed" and code not in (None, 0):
+            word = str(code)
+        elif code is None and result in ("deferred", "failed"):
+            word = "deferred" if result == "deferred" else "unfinished"
+        else:
+            raise ValueError("result")
+        finished = datetime.fromisoformat(raw["finished_at"])
+        if finished.tzinfo is None:
+            raise ValueError("finished_at has no zone")
+        age = (_now() - finished).total_seconds() / 3600.0
+        if age < -MAX_CLOCK_SKEW_HOURS:
+            raise ValueError("finished_at is in the future")
+        failed = raw["failed_steps"]
+        if failed is not None:
+            failed = [s for s in failed[:MAX_STEPS] if _STEP_RE.match(s)]
+        steps = raw["steps"]
+        if steps is not None:
+            steps = [{"id": s["id"], "status": s["status"]} for s in steps[:MAX_STEPS]
+                     if _STEP_RE.match(s["id"]) and _STEP_RE.match(s["status"])]
+        if word == "0" and (failed or any(s["status"] in ("FAIL", "ERROR", "TIMEOUT") for s in steps or [])):
+            raise ValueError("a pass with failed steps")
+        art = raw["settings_artifacts"]
+        art_result = art["result"] if art["result"] in ("passed", "failed", "skipped") else None
+        block = _nightly_empty("")
+        block.update(
+            host=host, age_hours=round(max(age, 0.0), 2), failed_steps=failed, steps=steps,
+            settings_artifacts={"result": art_result, "reason": _clip(art["reason"])},
+            stamp_local=raw["stamp_local"] if _STAMP_RE.match(raw["stamp_local"] or "") else None,
+            log_name=raw["log_name"] if _LOG_NAME_RE.match(raw["log_name"] or "") else None,
+            head=raw["head"] if _HEAD_RE.match(raw["head"] or "") else None,
+        )
+    except ValueError as exc:
+        detail = "not JSON" if isinstance(exc, json.JSONDecodeError) else str(exc)[:80]
+        return None, f"another Mac's nightly report is malformed ({detail})"
+    except Exception as exc:  # noqa: BLE001
+        return None, f"another Mac's nightly report is unreadable ({type(exc).__name__})"
+    reasons = _set_result(block, word)
+    _apply_age(block, reasons)
+    block["reason"] = "; ".join(reasons) or None
+    return block, None
+
+
+def _pick_nightly(blocks: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """The newest recent run that really ran; else the newest result of any kind. A deferred
+    night on one Mac never hides a recent real result from the other. The run not picked is
+    still named in ``other`` while it is recent."""
+    aged = [b for b in blocks if b["age_hours"] is not None]
+    ran = [b for b in aged if b["result"] in ("passed", "failed") and b["age_hours"] <= NIGHTLY_STALE_HOURS]
+    return min(ran or aged or blocks, key=lambda b: b["age_hours"] if b["age_hours"] is not None else 0.0)
+
+
 def nightly_ci(data_root: Optional[Path] = None) -> Tuple[Dict[str, Any], Dict[str, Any]]:
-    """``(block, source)``. Never raises."""
+    """``(block, source)`` from this Mac's run and, when one was sent, another Mac's. Never raises."""
+    local, local_source = local_nightly_ci(data_root)
+    try:
+        root = Path(data_root) if data_root is not None else Path(settings.LOCAL_DATA_ROOT).expanduser()
+        remote, problem = _other_mac_report(root.joinpath(*NIGHTLY_SUBDIR))
+    except Exception:  # noqa: BLE001 - LOCAL_DATA_ROOT unusable: the local block already says so
+        return local, local_source
+    if problem is not None:
+        local["other"] = {"host": None, "result": "unknown", "age_hours": None, "head": None, "reason": problem}
+        return local, local_source
+    if remote is None:
+        return local, local_source
+    shown = _pick_nightly([local, remote]) if local_source["ok"] else remote
+    rest = remote if shown is local else local
+    shown["in_progress"] = local["in_progress"]  # the other Mac only reports finished runs
+    if rest["age_hours"] is not None and rest["age_hours"] <= NIGHTLY_STALE_HOURS:
+        shown["other"] = {k: rest[k] for k in ("host", "result", "age_hours", "head", "reason")}
+    return shown, _source(True, None)
+
+
+def local_nightly_ci(data_root: Optional[Path] = None) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """``(block, source)`` for the runs of the Mac this process is on. Never raises."""
     try:
         root = Path(data_root) if data_root is not None else Path(settings.LOCAL_DATA_ROOT).expanduser()
         log_dir = root.joinpath(*NIGHTLY_SUBDIR)
@@ -278,24 +420,7 @@ def nightly_ci(data_root: Optional[Path] = None) -> Tuple[Dict[str, Any], Dict[s
     block["age_hours"] = _age_hours(status_path)
     block["in_progress"] = _in_progress(log_dir, status_mtime)
     block["settings_artifacts"] = _settings_artifacts(log_dir)
-    reasons: List[str] = []
-    if parsed["exit"] == "deferred":
-        block.update(state="warn", result="deferred")
-        reasons.append("deferred: the memory precheck never passed, so nothing ran")
-    elif parsed["exit"] == "unfinished":
-        # "failed" keeps the webapp's result union (passed/failed/deferred/unknown);
-        # the reason says how it failed.
-        block.update(state="bad", result="failed")
-        reasons.append("unfinished: the run was killed (SIGKILL), crashed or the Mac restarted "
-                       "before it ended; found by the next run")
-    else:
-        code = int(parsed["exit"])
-        block["exit_code"] = code
-        if code == 0:
-            block.update(state="ok", result="passed")
-        else:
-            block.update(state="bad", result="failed")
-            reasons.append(f"the nightly suite exited {code}")
+    reasons = _set_result(block, parsed["exit"])
 
     log_real = _inside(Path(parsed["log"]), log_dir)
     if log_real is None:
@@ -314,15 +439,9 @@ def nightly_ci(data_root: Optional[Path] = None) -> Tuple[Dict[str, Any], Dict[s
         if summary is not None:
             block["steps"] = summary["steps"]
             block["failed_steps"] = summary["failed_steps"]
+            block["head"] = summary["head"]
 
-    age = block["age_hours"]
-    if block["state"] == "ok":
-        if age is None:
-            block["state"] = "unknown"
-            reasons.append("the run's age is unknown")
-        elif age > NIGHTLY_STALE_HOURS:
-            block["state"] = "warn"
-            reasons.append(f"the last run finished {age:.0f} h ago; is the nightly timer still running?")
+    _apply_age(block, reasons)
     block["reason"] = "; ".join(reasons) or None
     return block, _source(True, None)
 

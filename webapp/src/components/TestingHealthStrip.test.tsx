@@ -28,6 +28,8 @@ describe("TestingHealthView", () => {
     expect(tile("th-tile-nightly")).toHaveTextContent("Passed");
     expect(tile("th-tile-nightly")).toHaveTextContent("9h ago");
     expect(screen.queryByTestId("th-nightly-failed")).toBeNull();
+    expect(screen.getByTestId("th-nightly-ran-on")).toHaveTextContent(/^Tested version 0aa2ab2b3$/);
+    expect(screen.queryByTestId("th-nightly-other")).toBeNull();
     expect(tile("th-tile-track")).toHaveTextContent("38 / 50 closed");
     expect(tile("th-tile-track")).toHaveTextContent("4 open · Kelly sample ~2027-01-19");
     expect(dotLabel("th-tile-lab")).toBe("healthy");
@@ -47,6 +49,8 @@ describe("TestingHealthView", () => {
     render(<TestingHealthView data={MOCK_TESTING_HEALTH_DEGRADED} />);
     expect(dotLabel("th-tile-nightly")).toBe("needs attention");
     expect(screen.getByTestId("th-nightly-failed")).toHaveTextContent("Failed: nightly");
+    expect(screen.getByTestId("th-nightly-ran-on")).toHaveTextContent("Ran on Kevins-Mac-Studio, tested version 0aa2ab2b3");
+    expect(screen.getByTestId("th-nightly-other")).toHaveTextContent("Also on the Mac running this app: deferred (nothing ran), 10h ago");
     expect(dotLabel("th-tile-lab")).toBe("needs attention");
     const att = screen.getByTestId("th-lab-attention");
     expect(att).toHaveTextContent("L5 held: coverage frozen");
@@ -132,4 +136,14 @@ describe("TestingHealthStrip (fetching)", () => {
     expect(await screen.findByTestId("th-fetch-error")).toHaveTextContent("network down");
     expect(screen.queryByTestId("testing-health-strip")).toBeNull();
   });
+});
+
+it("a nightly report that cannot be used is named, and an older payload without the new fields still renders", () => {
+  const { unmount } = render(<TestingHealthView data={MOCK_TESTING_HEALTH_DEFERRED} />);
+  expect(screen.getByTestId("th-nightly-other")).toHaveTextContent("another Mac's nightly report is malformed");
+  unmount();
+  const { host: _h, head: _c, other: _o, ...old } = MOCK_TESTING_HEALTH.nightly_ci;
+  render(<TestingHealthView data={{ ...MOCK_TESTING_HEALTH, nightly_ci: old as TestingHealth["nightly_ci"] }} />);
+  expect(screen.getByTestId("th-tile-nightly")).toHaveTextContent("Passed");
+  expect(screen.queryByTestId("th-nightly-ran-on")).toBeNull();
 });

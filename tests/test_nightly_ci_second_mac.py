@@ -1,0 +1,353 @@
+"""A second, test-only Mac running the nightly suite (RUNBOOK 5.1b "On a second Mac").
+
+``scripts/nightly_ci_update.py`` against real git repositories, the wrapper's use of it, and
+one report's whole trip: ``nightly_ci_report.py`` -> ``nightly_ci_receive_report.sh`` ->
+``pilots/testing_health.py``. No network: ``ssh`` and ``uv`` are stubs.
+"""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import time
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import pytest
+
+from pilots import testing_health as th
+from scripts import nightly_ci_report as rep
+from scripts import nightly_ci_update as upd
+from scripts.nightly_ci_notify import summarize
+
+REPO = Path(__file__).resolve().parents[1]
+RECEIVER = REPO / "scripts" / "nightly_ci_receive_report.sh"
+GIT_ENV = {
+    "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com", "GIT_COMMITTER_NAME": "t",
+    "GIT_COMMITTER_EMAIL": "t@example.com", "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_SYSTEM": "/dev/null",
+}
+
+
+def _git(cwd: Path, *args: str) -> str:
+    return subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True, text=True, timeout=60,
+                          env={**os.environ, **GIT_ENV}).stdout.strip()
+
+
+def _commit(repo: Path, name: str, text: str) -> str:
+    (repo / name).parent.mkdir(parents=True, exist_ok=True)
+    (repo / name).write_text(text)
+    _git(repo, "add", name)
+    _git(repo, "commit", "-qm", f"change {name}")
+    return _git(repo, "rev-parse", "HEAD")
+
+
+@pytest.fixture
+def repos(tmp_path, monkeypatch):
+    """(upstream work tree, checkout, uv call log). ``git push`` in upstream publishes."""
+    for k, v in GIT_ENV.items():
+        monkeypatch.setenv(k, v)
+    monkeypatch.setattr(upd, "FETCH_RETRY_SECONDS", 0)
+    bare, up, co = tmp_path / "origin.git", tmp_path / "up", tmp_path / "co"
+    _git(tmp_path, "init", "-q", "--bare", "-b", "main", str(bare))
+    _git(tmp_path, "clone", "-q", str(bare), str(up))
+    _git(up, "checkout", "-qB", "main")
+    _commit(up, "requirements.txt", "a==1\n")
+    _git(up, "push", "-q", "origin", "main")
+    _git(tmp_path, "clone", "-q", str(bare), str(co))
+    (co / ".venv" / "bin").mkdir(parents=True)
+    calls = tmp_path / "uv_calls"
+    uv = tmp_path / "bin" / "uv"
+    uv.parent.mkdir()
+    uv.write_text(f'#!/bin/bash\necho "$*" >> "{calls}"\n[ ! -e "{tmp_path}/uv_fails" ]\n')
+    uv.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{uv.parent}:{os.environ['PATH']}")
+    return up, co, calls
+
+
+def _n_calls(calls: Path) -> int:
+    return len(calls.read_text().splitlines()) if calls.exists() else 0
+
+
+# ── The update step ──────────────────────────────────────────────────────────
+
+def test_fast_forwards_and_installs_only_when_requirements_change(repos, tmp_path):
+    up, co, calls = repos
+    upd.update(co, tmp_path)
+    assert _n_calls(calls) == 1  # no stamp yet
+    want = _commit(up, "code.py", "x = 1\n")
+    _git(up, "push", "-q", "origin", "main")
+    line = upd.update(co, tmp_path)
+    assert _git(co, "rev-parse", "HEAD") == want
+    assert "->" in line and "dependencies unchanged" in line and _n_calls(calls) == 1
+    _commit(up, "requirements.txt", "a==2\n")
+    _git(up, "push", "-q", "origin", "main")
+    assert "dependencies installed" in upd.update(co, tmp_path) and _n_calls(calls) == 2
+
+
+def test_a_failed_install_is_retried_next_time(repos, tmp_path):
+    _up, co, calls = repos
+    (tmp_path / "uv_fails").touch()
+    with pytest.raises(upd.UpdateError, match="uv pip install failed"):
+        upd.update(co, tmp_path)
+    (tmp_path / "uv_fails").unlink()
+    assert "dependencies installed" in upd.update(co, tmp_path) and _n_calls(calls) == 2
+
+
+def test_refuses_and_touches_nothing(repos, tmp_path):
+    up, co, _calls = repos
+    _commit(up, "code.py", "x = 1\n")
+    _git(up, "push", "-q", "origin", "main")
+    before = _git(co, "rev-parse", "HEAD")
+
+    (co / "requirements.txt").write_text("mine\n")
+    with pytest.raises(upd.UpdateError, match="uncommitted changes"):
+        upd.update(co, tmp_path)
+    assert (co / "requirements.txt").read_text() == "mine\n"
+    _git(co, "checkout", "-q", "--", "requirements.txt")
+
+    _git(co, "checkout", "-qb", "feature")
+    with pytest.raises(upd.UpdateError, match="on feature, not main"):
+        upd.update(co, tmp_path)
+    _git(co, "checkout", "-q", "main")
+
+    plist = tmp_path / upd.DAEMON_PLIST
+    plist.parent.mkdir(parents=True)
+    plist.touch()
+    with pytest.raises(upd.UpdateError, match="live app"):
+        upd.update(co, tmp_path)
+    plist.unlink()
+    assert _git(co, "rev-parse", "HEAD") == before
+
+
+def test_refuses_local_commits_diverged_or_ahead(repos, tmp_path):
+    up, co, _calls = repos
+    mine = _commit(co, "mine.py", "1\n")
+    with pytest.raises(upd.UpdateError, match="not on origin/main"):
+        upd.update(co, tmp_path)
+    _commit(up, "code.py", "x = 1\n")
+    _git(up, "push", "-q", "origin", "main")
+    with pytest.raises(upd.UpdateError, match="merge"):
+        upd.update(co, tmp_path)
+    assert _git(co, "rev-parse", "HEAD") == mine
+
+
+def test_an_unreachable_origin_fails_after_retries(repos, tmp_path):
+    _up, co, _calls = repos
+    shutil.rmtree(tmp_path / "origin.git")
+    with pytest.raises(upd.UpdateError, match="could not fetch origin/main in 3 tries"):
+        upd.update(co, tmp_path)
+
+
+def test_the_failure_output_reads_as_a_failed_update_step(monkeypatch, capsys):
+    def boom(_repo):
+        raise upd.UpdateError("the checkout is on x, not main")
+    monkeypatch.setattr(upd, "update", boom)
+    assert upd.main() == 1
+    out = capsys.readouterr().out
+    assert th.parse_summary(out)["failed_steps"] == ["update"]
+    assert "Steps: update" in summarize(out, "red")[1]
+
+
+# ── The wrapper ──────────────────────────────────────────────────────────────
+
+def _run_wrapper(tmp_path: Path, env: dict, *, update_exit: int = 0, running: str = ""):
+    if running:
+        log_dir = tmp_path / "root" / "logs" / "nightly_ci"
+        log_dir.mkdir(parents=True)
+        (log_dir / "running").write_text(running)
+    co = tmp_path / "checkout"
+    (co / "scripts").mkdir(parents=True)
+    shutil.copy2(REPO / "scripts" / "nightly_local_ci.sh", co / "scripts")
+    bin_dir = tmp_path / "bin"
+    py = co / ".venv" / "bin" / "python3"
+    py.parent.mkdir(parents=True)
+    bin_dir.mkdir()
+    py.write_text(
+        '#!/bin/bash\n[ "$1" = "-c" ] && exit 1\n'
+        f'echo "$*" >> "{tmp_path}/calls"\n'
+        'case "$1" in *nightly_ci_update.py)\n'
+        f'  if [ {update_exit} -ne 0 ]; then printf "== summary\\n   update    FAIL  0.1s  why\\n== FAILED: update\\n"; fi\n'
+        f'  exit {update_exit};; esac\n')
+    make = bin_dir / "make"
+    make.write_text(f'#!/bin/bash\necho make >> "{tmp_path}/calls"\n')
+    for f in (py, make):
+        f.chmod(0o755)
+    proc = subprocess.run(
+        ["/bin/bash", str(co / "scripts" / "nightly_local_ci.sh")], capture_output=True, text=True, timeout=60,
+        env={"PATH": f"{bin_dir}:/usr/bin:/bin", "HOME": str(tmp_path), "LOCAL_DATA_ROOT": str(tmp_path / "root"), **env})
+    calls = (tmp_path / "calls").read_text().splitlines()
+    return proc, [Path(c.split()[0]).name for c in calls], calls
+
+
+def test_the_wrapper_neither_updates_nor_reports_by_default(tmp_path):
+    proc, names, _ = _run_wrapper(tmp_path, {})
+    assert proc.returncode == 0 and names == ["regenerate_settings_artifacts.py", "make"]
+
+
+def test_the_wrapper_updates_first_and_reports_last(tmp_path):
+    proc, names, calls = _run_wrapper(tmp_path, {"NIGHTLY_CI_UPDATE": "1", "NIGHTLY_CI_REPORT_TO": "me@mini"})
+    assert proc.returncode == 0
+    assert names == ["nightly_ci_update.py", "regenerate_settings_artifacts.py", "make", "nightly_ci_report.py"]
+    assert calls[-1].endswith("--to me@mini")
+
+
+def test_a_failed_update_runs_no_test_and_is_a_red_night(tmp_path):
+    proc, names, _ = _run_wrapper(tmp_path, {"NIGHTLY_CI_UPDATE": "1", "NIGHTLY_CI_REPORT_TO": "me@mini"}, update_exit=1)
+    assert proc.returncode == 1
+    assert names == ["nightly_ci_update.py", "nightly_ci_report.py"]
+    block, _src = th.nightly_ci(tmp_path / "root")
+    assert block["state"] == "bad" and block["failed_steps"] == ["update"]
+
+
+def test_no_pull_while_another_run_is_going(tmp_path):
+    other = tmp_path / "nightly_local_ci.sh"
+    other.write_text("#!/bin/bash\nsleep 30\n")
+    live = subprocess.Popen(["/bin/bash", str(other)])
+    try:
+        proc, names, _ = _run_wrapper(tmp_path, {"NIGHTLY_CI_UPDATE": "1", "NIGHTLY_CI_REPORT_TO": "me@mini"},
+                                      running=f"20261227_203000 pid={live.pid} log=/x\n")
+    finally:
+        live.kill()
+        live.wait(timeout=10)
+    assert proc.returncode == 1 and names == ["nightly_ci_report.py"]
+
+
+# ── The report's trip to the app ─────────────────────────────────────────────
+
+def _run_dir(root: Path, code: str, *, hours_ago: float = 1.0, head: str = "0aa2ab2b3b3a") -> None:
+    d = root / "logs" / "nightly_ci"
+    d.mkdir(parents=True, exist_ok=True)
+    log = d / "nightly_ci_20261227_203000.log"
+    ok = code == "0"
+    log.write_text("" if code == "deferred" else (
+        f"== summary\n   tested: HEAD {head} (tree abc), clean worktree; python x\n"
+        f"   nightly  {'PASS' if ok else 'FAIL'}      12.0s\n"
+        + ("== all selected steps passed\n" if ok else "== FAILED: nightly\n")) + "nightly local CI: end\n")
+    st = d / "last_status"
+    st.write_text(f"20261227_203000 exit={code} log={log}\n")
+    when = time.time() - hours_ago * 3600
+    os.utime(log, (when, when))
+    os.utime(st, (when, when))
+
+
+def _receive(root: Path, body: str) -> subprocess.CompletedProcess:
+    return subprocess.run(["/bin/bash", str(RECEIVER)], input=body, capture_output=True, text=True, timeout=30,
+                          env={"PATH": "/usr/bin:/bin", "HOME": str(root), "LOCAL_DATA_ROOT": str(root)})
+
+
+@pytest.fixture
+def studio_report(tmp_path, monkeypatch):
+    monkeypatch.setattr(rep, "host_name", lambda: "Kevins-Mac-Studio")
+
+    def make(code: str, **kw):
+        _run_dir(tmp_path / "studio", code, **kw)
+        return rep.build_report(tmp_path / "studio")
+    return make
+
+
+@pytest.mark.parametrize("code,result,state", [("0", "passed", "ok"), ("2", "failed", "bad"),
+                                               ("deferred", "deferred", "warn"), ("unfinished", "failed", "bad")])
+def test_a_report_arrives_and_is_shown_with_its_host_and_commit(tmp_path, studio_report, code, result, state):
+    report = studio_report(code)
+    assert str(tmp_path) not in json.dumps(report)  # no path leaves the Mac
+    mini = tmp_path / "mini"
+    assert _receive(mini, json.dumps(report)).returncode == 0
+    block, src = th.nightly_ci(mini)
+    assert src["ok"] and (block["result"], block["state"], block["host"]) == (result, state, "Kevins-Mac-Studio")
+    assert block["head"] == (None if code == "deferred" else "0aa2ab2b3b3a")
+    assert block["age_hours"] == pytest.approx(1.0, abs=0.05)
+    assert block["failed_steps"] == {"0": [], "deferred": None}.get(code, ["nightly"])
+
+
+def test_a_deferred_night_here_does_not_hide_the_other_macs_pass(tmp_path, studio_report):
+    mini = tmp_path / "mini"
+    _run_dir(mini, "deferred", hours_ago=0.5)
+    _receive(mini, json.dumps(studio_report("0", hours_ago=3)))
+    block, _ = th.nightly_ci(mini)
+    assert block["result"] == "passed" and block["host"] == "Kevins-Mac-Studio"
+    assert block["other"]["result"] == "deferred" and block["other"]["host"] is None
+
+
+def test_a_red_run_on_either_mac_stays_visible(tmp_path, studio_report):
+    mini = tmp_path / "mini"
+    _run_dir(mini, "0", hours_ago=1)
+    _receive(mini, json.dumps(studio_report("2", hours_ago=5)))
+    block, _ = th.nightly_ci(mini)
+    assert block["result"] == "passed" and block["host"] is None
+    assert block["other"]["result"] == "failed" and block["other"]["host"] == "Kevins-Mac-Studio"
+
+
+def test_an_old_report_is_never_green_and_an_old_other_is_dropped(tmp_path, studio_report):
+    mini = tmp_path / "mini"
+    _run_dir(mini, "deferred", hours_ago=200)
+    _receive(mini, json.dumps(studio_report("0", hours_ago=40)))
+    block, _ = th.nightly_ci(mini)
+    assert block["state"] == "warn" and "40 h ago" in block["reason"] and block["other"] is None
+
+
+def _now_iso(**delta) -> str:
+    return (datetime.now(timezone.utc) + timedelta(**delta)).isoformat()
+
+
+@pytest.mark.parametrize("change", [
+    {"schema": 2}, {"host": "<b>x</b>"}, {"host": None}, {"result": "great"}, {"exit_code": 1}, {"exit_code": True},
+    {"finished_at": "yesterday"}, {"finished_at": "2026-12-27T20:30:00"}, {"finished_at": None},
+    {"finished_at": _now_iso(hours=2)}, {"failed_steps": ["nightly"]}, {"failed_steps": 7}, {"steps": [1]},
+    {"steps": [{"id": "nightly", "status": "FAIL"}]}, {"settings_artifacts": None},
+])
+def test_a_bad_report_is_named_and_never_replaces_this_macs_result(tmp_path, studio_report, change):
+    mini = tmp_path / "mini"
+    _run_dir(mini, "2")
+    assert _receive(mini, json.dumps({**studio_report("0"), **change})).returncode == 0
+    block, src = th.nightly_ci(mini)
+    assert src["ok"] and block["result"] == "failed" and block["host"] is None
+    assert block["other"]["result"] == "unknown" and "nightly report is" in block["other"]["reason"]
+
+
+def test_garbage_and_missing_fields(tmp_path, studio_report):
+    mini = tmp_path / "mini"
+    for body in ("not json", "[]", "{}", '{"schema": 1}'):
+        _receive(mini, body)
+        block, _ = th.nightly_ci(mini)
+        assert block["state"] == "unknown" and block["other"]["result"] == "unknown", body
+    odd = {**studio_report("0"), "head": "$(x)", "log_name": "../../etc/passwd", "stamp_local": "<i>"}
+    _receive(mini, json.dumps(odd))
+    block, _ = th.nightly_ci(mini)
+    assert block["result"] == "passed" and (block["head"], block["log_name"], block["stamp_local"]) == (None, None, None)
+
+
+def test_the_receiver_keeps_the_last_good_report_and_caps_the_size(tmp_path, studio_report):
+    mini = tmp_path / "mini"
+    _receive(mini, json.dumps(studio_report("0")))
+    saved = mini / "logs" / "nightly_ci" / th.REPORT_FILE
+    good = saved.read_text()
+    assert _receive(mini, "").returncode != 0 and saved.read_text() == good
+    _receive(mini, "x" * 200_000)
+    assert saved.stat().st_size == th.MAX_REPORT_BYTES
+    assert oct(saved.stat().st_mode & 0o777) == "0o600"
+    assert not list(saved.parent.glob(".other_mac_report.*"))
+
+
+@pytest.mark.parametrize("target", ["-oProxyCommand=x@h", "mini", "me@-x", "me@mini; rm", "me@mini\n", ""])
+def test_an_odd_target_is_refused(target):
+    with pytest.raises(ValueError):
+        rep.ssh_command(target)
+
+
+def test_sending_uses_the_dedicated_key_and_never_fails_the_night(monkeypatch, capsys, tmp_path, studio_report):
+    report = studio_report("0")
+    monkeypatch.setattr(rep, "build_report", lambda: report)
+    seen = {}
+
+    def fake_run(cmd, **kw):
+        seen.update(cmd=cmd, **kw)
+        return subprocess.CompletedProcess(cmd, seen_rc[0], "", "Permission denied")
+    monkeypatch.setattr(rep.subprocess, "run", fake_run)
+    seen_rc = [0]
+    assert rep.main(["--to", "me@mini"]) == 0 and "report: sent" in capsys.readouterr().out
+    assert json.loads(seen["input"]) == report and seen["timeout"]
+    assert "IdentitiesOnly=yes" in seen["cmd"] and seen["cmd"][-1] == rep.REMOTE_COMMAND
+    seen_rc[0] = 255
+    assert rep.main(["--to", "me@mini"]) == 0 and "not sent (ssh exit 255: Permission denied)" in capsys.readouterr().out
+    assert rep.main(["--to", "bad"]) == 0 and "not sent (ValueError" in capsys.readouterr().out
