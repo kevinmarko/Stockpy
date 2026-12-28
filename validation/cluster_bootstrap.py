@@ -20,7 +20,8 @@ Statistics (all deterministic for a given ``seed``):
   is total return / total trades over the drawn sessions);
 * the fractional-Kelly 5th/50th percentiles under the same two schemes. Each
   resample's ``(p, b)`` follows ``sizing.kelly.bootstrap_kelly_confidence``'s
-  conventions exactly (breakeven counts in n but is not a loss sample; an
+  conventions exactly (breakeven counts in n but is not a loss sample; wins and
+  no loss score Kelly's no-loss limit ``min(cap, fraction * p)``; any other
   undefined payoff ratio scores 0.0) and the size itself comes from
   ``sizing.kelly.fractional_kelly``. With one trade per cluster, the same seed
   and B, the iid Kelly percentiles equal ``bootstrap_kelly_confidence``'s.
@@ -102,7 +103,9 @@ def _resample_aggregates(agg: np.ndarray, rng: np.random.Generator, n_bootstraps
 def _kelly_from_sums(sums: np.ndarray, fraction: float, cap: float) -> np.ndarray:
     """Fractional Kelly per resample, from summed [n, n_win, sum_win, n_loss, sum_loss].
 
-    Same (p, b) conventions as ``bootstrap_kelly_confidence``; NaN -> 0.0 like it.
+    Same conventions as ``sizing.kelly._resample_kelly``: no win -> 0; wins and no
+    loss (or a rounding-size one) -> Kelly's no-loss limit; anything else undefined
+    -> 0. ``_kelly_block`` calls it only when the whole record holds a loss.
     """
     from sizing.kelly import fractional_kelly
 
@@ -114,6 +117,9 @@ def _kelly_from_sums(sums: np.ndarray, fraction: float, cap: float) -> np.ndarra
         b = avg_win / avg_loss
     undefined = (n_loss == 0) | ~(avg_loss >= _DEGENERATE) | ~np.isfinite(b)
     out = np.zeros(len(sums), dtype=float)
+    no_loss = (n_win > 0) & ((n_loss == 0) | (avg_loss < _DEGENERATE))
+    if math.isfinite(fraction) and math.isfinite(cap):
+        out[no_loss] = np.maximum(0.0, np.minimum(cap, fraction * p[no_loss]))
     # b < 1e-12 is fractional_kelly's own 0.0 branch; skip the call (it logs a
     # warning per call) and evaluate fractional_kelly once per distinct (p, b).
     live = ~undefined & (b >= _DEGENERATE)

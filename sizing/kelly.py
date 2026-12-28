@@ -593,13 +593,44 @@ _BOOTSTRAP_MEMO: Dict[tuple, Tuple[float, float, float]] = {}
 _BOOTSTRAP_MEMO_MAX = 64
 
 
+def _resample_kelly(sample: np.ndarray, fraction: float, cap: float) -> float:
+    """Fractional Kelly of one bootstrap resample; always a finite number in [0, cap].
+
+    A resample that drew no loss has no payoff ratio, but Kelly has a limit
+    there: ``f* = p - (1 - p) / b`` tends to ``p`` as the average loss tends to
+    0. Scoring such a draw 0 instead (as before 2026-12) put the luckiest draws
+    at the bottom of the distribution, so a record of 28 wins and 2 losses got a
+    5th percentile of 0. See
+    docs/known_issues/kelly_lower_bound_rare_losses_2026_12.md.
+    """
+    wins = sample[sample > 0]
+    if len(wins) == 0:
+        return 0.0
+    # Breakeven (== 0) counts in n, never as a loss sample for b.
+    losses = sample[sample < 0]
+    p_boot = len(wins) / len(sample)
+    avg_loss = abs(float(losses.mean())) if len(losses) else 0.0
+    if avg_loss < 1e-12:
+        # Finite first: max(0, min(cap, nan)) is cap, not nan.
+        limit = fraction * p_boot
+        k_val = max(0.0, min(cap, limit)) if math.isfinite(limit) and math.isfinite(cap) else 0.0
+    else:
+        k_val = fractional_kelly(p_boot, wins.mean() / avg_loss, fraction=fraction, cap=cap)
+    return k_val if math.isfinite(k_val) else 0.0
+
+
 def bootstrap_kelly_confidence(
     closed_trades: Union[pd.DataFrame, pd.Series, np.ndarray],
     n_bootstraps: int = 1000,
     fraction: float = 0.5,
     cap: float = 0.20,
 ) -> Tuple[float, float, float]:
-    """Resample trades with replacement; compute fractional Kelly on each; return 5th/50th/95th percentiles."""
+    """Resample trades with replacement; compute fractional Kelly on each; return 5th/50th/95th percentiles.
+
+    A resample without a loss uses Kelly's no-loss limit (:func:`_resample_kelly`).
+    A record that itself holds no loss returns zeros: its payoff ratio is
+    undefined, which is not evidence of an edge.
+    """
     if isinstance(closed_trades, pd.DataFrame):
         if closed_trades.empty:
             return float("nan"), float("nan"), float("nan")
@@ -626,30 +657,18 @@ def bootstrap_kelly_confidence(
     if memo is not None:
         return memo
 
+    # Payoff undefined on the WHOLE record (no loss, or only a rounding-size
+    # one): no evidence about losses to resample, so no Kelly size.
+    record_losses = returns[returns < 0]
+    has_payoff = len(record_losses) > 0 and abs(float(record_losses.mean())) >= 1e-12
+
     kelly_results = []
     # Seed generator for determinism
     rng = np.random.default_rng(42)
 
     for _ in range(n_bootstraps):
         sample = rng.choice(returns, size=n, replace=True)
-        wins = sample[sample > 0]
-        # Breakeven (== 0) counts in n, never as a loss sample for b.
-        losses = sample[sample < 0]
-        p_boot = len(wins) / n
-        if len(losses) == 0:
-            b_boot = float("nan")
-        else:
-            avg_loss = abs(losses.mean())
-            if avg_loss < 1e-12:
-                b_boot = float("nan")
-            else:
-                avg_win = wins.mean() if len(wins) > 0 else 0.0
-                b_boot = avg_win / avg_loss
-
-        k_val = fractional_kelly(p_boot, b_boot, fraction=fraction, cap=cap)
-        if math.isnan(k_val):
-            k_val = 0.0
-        kelly_results.append(k_val)
+        kelly_results.append(_resample_kelly(sample, fraction, cap) if has_payoff else 0.0)
 
     kelly_results = np.array(kelly_results)
     kelly_low = float(np.percentile(kelly_results, 5))
