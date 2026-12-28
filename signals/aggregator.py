@@ -10,7 +10,8 @@ composite is always 1.0 (multiplicative no-op). ``StrategyEngine`` multiplies
 the final Kelly Target by it.
 
 Stage 4 addition (meta-labeling): the aggregator now queries
-``ml.meta_labeling.global_meta_registry`` for each active signal module.  If a
+``ml.meta_labeling.global_meta_registry`` for each active signal module that has
+a view (a finite, non-zero score; otherwise the labeler stays out).  If a
 ``MetaLabeler`` is registered for a signal and its predicted
 ``P(primary_signal_correct)`` falls below ``settings.META_LABEL_MIN_CONFIDENCE``
 (default 0.4), the aggregator sets ``meta_label_composite = 0.0`` (a hard gate
@@ -22,8 +23,8 @@ registered), the behavior is identical to the pre-Stage-4 code: every module's
 ``meta_label_proba`` defaults to 1.0 and the composite is 1.0.
 
 Unmeasured meta-label (operator decision, 2026-11): when a MetaLabeler IS
-registered for an active module but its inference fails (raises) or returns a
-non-finite probability, ``meta_label_composite`` is NaN for that ticker -- not
+registered for an active module with a view but a trained feature is missing,
+its inference raises or it returns a non-finite probability, ``meta_label_composite`` is NaN for that ticker -- not
 1.0, which used to bypass the hard gate. ``sizing.position_sizer.size_position``
 sizes a new entry at 0 on a NaN composite. The hard gate (0.0) still wins when
 another module reports low confidence. A module with NO registered
@@ -274,6 +275,15 @@ def _weighted_contribution(score: Any, weight: Any) -> Optional[Any]:
     except TypeError:
         return None
     return contrib if _finite_float_or_none(contrib) is not None else None
+
+
+def _has_view(score: Any) -> bool:
+    """Whether a module's score is a pick its meta-labeler can judge. A 0 or
+    missing score is not: training skips those events too, so the labeler
+    stays out and the module counts as having none registered (operator
+    decision, 2026-12)."""
+    value = _finite_float_or_none(score)
+    return value is not None and value != 0.0
 
 
 def _fmt_value(value: Any) -> str:
@@ -721,8 +731,9 @@ class SignalAggregator:
             # SignalOutput default (1.0 placeholder). If a MetaLabeler is
             # registered for this signal, query it with the current row features
             # plus the primary signal's own score (the meta-model conditions on
-            # how confident the primary signal is).
-            if meta_registry.has(name):
+            # how confident the primary signal is). A signal with no view has
+            # no pick to judge: its labeler stays out (_has_view).
+            if meta_registry.has(name) and _has_view(output.score):
                 try:
                     feat_row = pd.DataFrame([row.to_dict()])
                     feat_row["primary_score"] = output.score
@@ -749,7 +760,8 @@ class SignalAggregator:
                     meta_hard_gate = True
                     mlp = 0.0
             else:
-                # No MetaLabeler registered for this signal yet: fall back to
+                # No MetaLabeler registered for this signal yet (or it stays
+                # out, see above): fall back to
                 # the SignalOutput placeholder (default 1.0) — this is the
                 # documented pre-Stage-4 behavior (see module docstring: "When
                 # global_meta_registry is empty ... behavior is identical to
@@ -882,7 +894,8 @@ class SignalAggregator:
         # hard-gate/geometric-mean composite collapse to two matrix ops
         # instead of a per-ticker running accumulator.
         clamped_mlp_columns: Dict[str, pd.Series] = {}
-        registered_mlp_names: set = set()
+        # Per module with a registered labeler: the rows it was asked about.
+        asked_rows: Dict[str, np.ndarray] = {}
         unavailable_map: Dict[str, List[str]] = {}
         # Tickers for which a REGISTERED meta-labeler gave no usable
         # probability: their composite is NaN (unmeasured), as in aggregate().
@@ -946,17 +959,20 @@ class SignalAggregator:
                 final_scores += contribs
 
                 # Vectorize Meta Label Proba
+                # Rows whose score is a pick to judge (_has_view); the
+                # labeler stays out of the rest.
                 registered = meta_registry.has(name)
-                if registered:
-                    registered_mlp_names.add(name)
+                asked = df_out['score'].map(_has_view).to_numpy(dtype=bool) & registered
+                if asked.any():
+                    asked_rows[name] = asked
                     try:
-                        feat_df = universe_df.copy()
-                        feat_df["primary_score"] = df_out['score']
+                        feat_df = universe_df[asked].copy()
+                        feat_df["primary_score"] = df_out['score'].to_numpy()[asked]
                         labeler = meta_registry._labelers.get(name)
                         if labeler:
-                            mlps = labeler.predict_proba(feat_df)
-                            df_out['meta_label_proba'] = mlps
-                            mlp_raw = df_out['meta_label_proba'].astype(float)
+                            mlps = np.asarray(labeler.predict_proba(feat_df), dtype=float)
+                            mlp_raw = mlp_raw.copy()
+                            mlp_raw[asked] = mlps
                     except Exception as exc:
                         logger.warning(
                             "MetaLabelerRegistry vectorized predict failed: %s — meta-label "
@@ -969,9 +985,8 @@ class SignalAggregator:
                     # A registered labeler that raised, or gave a non-finite
                     # value, leaves the composite unmeasured (NaN), as in
                     # aggregate(). The 1.0 below only keeps the log-sum finite.
-                    failed = (
-                        pd.Series(True, index=universe_df.index) if meta_raised
-                        else ~pd.Series(mlp_finite, index=universe_df.index)
+                    failed = pd.Series(
+                        asked & (meta_raised | ~mlp_finite.to_numpy()), index=universe_df.index
                     )
                     meta_failed_tickers = set(failed.index[failed])
                     meta_unmeasured = meta_unmeasured | failed
@@ -979,7 +994,7 @@ class SignalAggregator:
                 # is 1.0 (no meta-label information), as in aggregate().
                 clamped_mlp_columns[name] = mlp_raw.where(mlp_finite, 1.0).clip(lower=1e-9, upper=1.0)
                 if meta_raised:
-                    clamped_mlp_columns[name] = pd.Series(1.0, index=universe_df.index)
+                    clamped_mlp_columns[name] = clamped_mlp_columns[name].mask(asked, 1.0)
 
             # Per-ticker SignalOutput construction happens for EVERY module,
             # regardless of gating -- matching aggregate()'s unconditional
@@ -1091,12 +1106,11 @@ class SignalAggregator:
             # Only a module with a REGISTERED labeler is hard-gated, as in
             # aggregate(): an unregistered module's SignalOutput placeholder
             # proba is not a labeler's confidence (it still enters the
-            # geometric mean below, clamped, as in aggregate()).
-            gate_cols = [c for c in mlp_df.columns if c in registered_mlp_names]
-            if gate_cols:
-                hard_gate = (mlp_df[gate_cols] < settings.META_LABEL_MIN_CONFIDENCE).any(axis=1)
-            else:
-                hard_gate = pd.Series(False, index=universe_df.index)
+            # geometric mean below, clamped, as in aggregate()). The same
+            # goes for a row the labeler stayed out of.
+            hard_gate = np.zeros(len(mlp_df), dtype=bool)
+            for name, asked in asked_rows.items():
+                hard_gate |= asked & (mlp_df[name] < settings.META_LABEL_MIN_CONFIDENCE).to_numpy()
             log_sum = np.log(mlp_df).sum(axis=1)
             meta_composite = pd.Series(
                 np.where(

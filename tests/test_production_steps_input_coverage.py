@@ -9,10 +9,10 @@ Phase 0 of ``.claude/scoring_parity_and_input_defaults_implementation_plan.md``
    per-row arguments). The test re-runs the step with the constant set back to
    0.0 (exactly the old fills) and asserts every decision column is identical:
    on the vectorized path and the per-ticker fallback, under measured-Kelly and
-   cold-start vol-target sizing, with a MetaLabeler registered on two modules
-   whose fake model reads every NaN-ified column (proves the meta-label
-   composite, and so sizing, is unchanged: ``MetaLabeler._prepare_X`` fills
-   NaN with 0.0).
+   cold-start vol-target sizing, with no MetaLabeler registered. With one
+   registered whose model reads every NaN-ified column, scores and actions are
+   still identical but a gap leaves the composite unmeasured, so the name is
+   sized at 0 (2026-12; a gap used to be filled with 0.0).
 2. **Input coverage telemetry.** Per-column missing counts measured before any
    fill, exposed as ``ctx.context_extras["input_coverage"]`` (and on the frame's
    attrs, which ``RunPipelineStep`` lifts into the outer context), one INFO
@@ -150,8 +150,7 @@ def _ctx() -> RunContext:
 
 
 class _FeatureSensitiveModel:
-    """Fake classifier whose probability moves with every NaN-ified input, so a
-    0.0-vs-NaN difference reaching it would change the meta-label composite."""
+    """Fake classifier whose probability moves with every NaN-ified input."""
 
     def __init__(self, features):
         self.features = features
@@ -178,7 +177,8 @@ def _register_meta_labelers(monkeypatch):
         monkeypatch.setitem(global_meta_registry._labelers, signal_id, labeler)
 
 
-def _run(monkeypatch, missing_value: float, *, vectorized: bool, sizing: str, tweak=None):
+def _run(monkeypatch, missing_value: float, *, vectorized: bool, sizing: str, tweak=None,
+         labelers: bool = True):
     """One StrategyEvalStep run; returns (dashboard by Symbol, captured vec_df, ctx).
 
     ``tweak`` (optional) is called with the fresh per-run ``RunContext`` just
@@ -199,7 +199,8 @@ def _run(monkeypatch, missing_value: float, *, vectorized: bool, sizing: str, tw
             se_mod, "aggregate_kelly_lower_bound",
             lambda *a, **k: (NAN, 10, 40, "aggregate_kelly_insufficient(n=10,n_all=40)"),
         )
-    _register_meta_labelers(monkeypatch)
+    if labelers:
+        _register_meta_labelers(monkeypatch)
 
     captured = {}
     real_vectorized = SignalAggregator.aggregate_vectorized
@@ -229,8 +230,10 @@ def test_neutral_inputs_nan_leave_every_decision_identical(monkeypatch, vectoriz
     # monkeypatch.undo() would also revert the conftest isolation and
     # features-off baseline for the second run.
     with monkeypatch.context() as legacy_mp:
-        legacy, legacy_vec, _ = _run(legacy_mp, 0.0, vectorized=vectorized, sizing=sizing)
-    fixed, fixed_vec, _ = _run(monkeypatch, NAN, vectorized=vectorized, sizing=sizing)
+        legacy, legacy_vec, _ = _run(legacy_mp, 0.0, vectorized=vectorized, sizing=sizing,
+                                     labelers=False)
+    fixed, fixed_vec, _ = _run(monkeypatch, NAN, vectorized=vectorized, sizing=sizing,
+                               labelers=False)
 
     # The fixture really exercised the old fill: GNO's inputs were 0.0 in the
     # legacy frame and are NaN now, for every NaN-ified column.
@@ -243,8 +246,6 @@ def test_neutral_inputs_nan_leave_every_decision_identical(monkeypatch, vectoriz
     assert math.isnan(fixed_vec.loc["VOL", "chandelier_long"])
     assert math.isnan(fixed_vec.loc["FLT", "chandelier_short"])
     assert legacy_vec.loc["FLT", "chandelier_short"] == 0.0
-    # The meta-labelers actually ran (composite moved off its 1.0 no-op).
-    assert (fixed["Meta_Label_Composite"].drop("ZRO") < 1.0).all()
 
     scored = legacy["Action Signal"] != ""
     assert scored.sum() == len(_SYMS) - 1 and not scored["ZRO"]
@@ -255,6 +256,29 @@ def test_neutral_inputs_nan_leave_every_decision_identical(monkeypatch, vectoriz
     assert math.isnan(fixed.loc["ZRO", "Kelly Target"])
     # Sizing is not trivially zero everywhere (both modes size someone).
     assert (fixed.loc[scored, "Kelly Target"] > 0).any()
+
+
+@pytest.mark.parametrize("vectorized", [True, False], ids=["vectorized", "per_ticker"])
+def test_a_gap_a_registered_labeler_reads_is_unmeasured_not_zero(monkeypatch, vectorized):
+    with monkeypatch.context() as mp:
+        plain, _, _ = _run(mp, NAN, vectorized=vectorized, sizing="kelly", labelers=False)
+    fixed, vec, _ = _run(monkeypatch, NAN, vectorized=vectorized, sizing="kelly")
+
+    pd.testing.assert_frame_equal(fixed[["Score", "Action Signal"]], plain[["Score", "Action Signal"]])
+    # UPT has every input: the labelers ran and moved it off the 1.0 no-op.
+    assert vec.loc["UPT", _META_FEATURES].notna().all()
+    assert 0.0 < fixed.loc["UPT", "Meta_Label_Composite"] < 1.0
+    # These have a forecast view but no measured GARCH vol or chandelier stop.
+    for sym in ("FLT", "SRT", "VOL"):
+        assert vec.loc[sym, _META_FEATURES].isna().any(), sym
+        assert math.isnan(fixed.loc[sym, "Meta_Label_Composite"]), sym
+        assert fixed.loc[sym, "Kelly Target"] == 0.0, sym
+    # Neither labeled signal has a view (no forecast, no measured momentum):
+    # the labelers stay out and the size is the one without them.
+    for sym in ("GNO", "DNT"):
+        assert fixed.loc[sym, "Meta_Label_Composite"] == 1.0, sym
+        assert fixed.loc[sym, "Kelly Target"] == plain.loc[sym, "Kelly Target"], sym
+    assert (plain.loc[["FLT", "SRT", "VOL", "GNO", "DNT"], "Kelly Target"] > 0).any()
 
 
 def test_roc_12m_missing_reads_as_missing_not_bearish(monkeypatch):

@@ -102,6 +102,11 @@ def build_meta_label_target(
     return correct.astype(int)
 
 
+def _measured_rows(X: pd.DataFrame) -> np.ndarray:
+    """Boolean mask of the rows whose every feature is a finite number."""
+    return np.isfinite(X.to_numpy(dtype=float)).all(axis=1)
+
+
 class MetaLabeler(Model):
     """Binary LightGBM classifier predicting P(primary_signal_correct).
 
@@ -156,7 +161,9 @@ class MetaLabeler(Model):
         Parameters
         ----------
         X :
-            Feature matrix (n_samples × n_features). Rows with all-NaN are dropped.
+            Feature matrix (n_samples × n_features). Rows with any missing
+            feature are dropped, never filled: ``predict_proba`` does not
+            score such a row either.
         y :
             Binary meta-label (0 or 1).  Must be aligned with ``X``.
         t1 :
@@ -175,9 +182,9 @@ class MetaLabeler(Model):
         X = X.loc[common].copy()
         y = y.loc[common].copy()
 
-        # Drop rows with NaN target or all-NaN features
-        valid = y.notna() & X.notna().any(axis=1)
-        X = X.loc[valid]
+        # Drop rows with a NaN target or a missing feature
+        valid = y.notna() & _measured_rows(X)
+        X = X.loc[valid].astype(float)
         y = y.loc[valid]
 
         if len(X) < 30:
@@ -189,7 +196,7 @@ class MetaLabeler(Model):
 
         self._feature_names = list(X.columns)
         clf = lgb.LGBMClassifier(**self.lgbm_params)
-        clf.fit(X.fillna(0.0), y.values.astype(int))
+        clf.fit(X, y.values.astype(int))
         self._model = clf
         self._last_trained = datetime.now()
         self._n_train_samples = len(X)
@@ -226,22 +233,36 @@ class MetaLabeler(Model):
         -------
         np.ndarray of ints (0 or 1), shape (n_samples,).
         Ones if model has never been trained (neutral: assume correct).
+
+        Raises ValueError if any row is missing a trained feature: a class
+        label cannot say "unmeasured" (``predict_proba`` returns NaN).
         """
         if self._model is None:
             return np.ones(len(X), dtype=int)
-        return self._model.predict(self._prepare_X(X))
+        X = self._prepare_X(X)
+        if not _measured_rows(X).all():
+            raise ValueError(f"MetaLabeler[{self.signal_id}].predict: missing feature values.")
+        return self._model.predict(X)
 
     def predict_proba(self, X: pd.DataFrame) -> np.ndarray:
         """Return P(primary_signal_correct) for each row in X.
 
         Returns
         -------
-        np.ndarray of floats in [0, 1], shape (n_samples,).
+        np.ndarray of floats in [0, 1], shape (n_samples,). NaN (unmeasured)
+        for a row missing any trained feature: the aggregator then leaves the
+        meta-label composite unmeasured and a new entry is sized at 0. Such a
+        gap was filled with 0.0 until 2026-12.
         All-ones array if model has not been trained.
         """
         if self._model is None:
             return np.ones(len(X), dtype=float)
-        return self._model.predict_proba(self._prepare_X(X))[:, 1]
+        X = self._prepare_X(X)
+        measured = _measured_rows(X)
+        probas = np.full(len(X), np.nan)
+        if measured.any():
+            probas[measured] = self._model.predict_proba(X[measured])[:, 1]
+        return probas
 
     def predict_proba_scalar(self, X: pd.DataFrame) -> float:
         """Mean P(primary_signal_correct) across rows of X (typically one row).
@@ -250,6 +271,7 @@ class MetaLabeler(Model):
 
         Returns 1.0 (neutral, no-op) if the model has not been trained, so
         position sizing is unchanged until a real model is available.
+        NaN if a row is missing a trained feature.
         """
         if self._model is None:
             logger.debug(
@@ -261,15 +283,11 @@ class MetaLabeler(Model):
         return float(np.mean(probas)) if len(probas) > 0 else 1.0
 
     def _prepare_X(self, X: pd.DataFrame) -> pd.DataFrame:
-        """Align columns to training feature set and fill NaN with 0."""
-        if not self._feature_names:
-            return X.fillna(0.0)
-        missing = [c for c in self._feature_names if c not in X.columns]
-        if missing:
-            X = X.copy()
-            for c in missing:
-                X[c] = 0.0
-        return X[self._feature_names].fillna(0.0)
+        """The trained feature columns, in order, as floats. A missing column
+        or value is NaN, never a fill."""
+        if self._feature_names:
+            X = X.reindex(columns=self._feature_names)
+        return X.apply(pd.to_numeric, errors="coerce").astype(float)
 
     # ── Lifecycle helpers ─────────────────────────────────────────────────────
 
@@ -388,13 +406,12 @@ class MetaLabelerRegistry:
             The ``SignalModule.name`` (e.g., "timeseries_momentum").
         features :
             A single-row DataFrame with at least the features the MetaLabeler
-            was trained on; any extra columns are silently ignored; any missing
-            columns are filled with 0.
+            was trained on; any extra columns are silently ignored.
 
         Returns
         -------
         float in [0, 1].  Returns 1.0 if no labeler registered for signal_id.
-        NaN if the registered labeler's inference raised: an unmeasured
+        NaN if a trained feature is missing or inference raised: an unmeasured
         probability, which the aggregator turns into an unmeasured (NaN)
         meta-label composite so a new entry is sized at 0 (operator decision,
         2026-11). It used to return 1.0, which bypassed the hard gate.

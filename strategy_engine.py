@@ -301,6 +301,7 @@ class StrategyEngine:
         macd_signal: float = 0.0,
         aroon_osc: Optional[float] = None,
         rsi: Optional[float] = None,
+        rsi_14: Optional[float] = None,
         sortino_ratio: Optional[float] = None,
         max_drawdown: Optional[float] = None,
         relative_strength: Optional[float] = None,
@@ -372,7 +373,8 @@ class StrategyEngine:
             "Vol_20": vol_20,
             "Vol_50": vol_50,
             "Vol_Ratio": vol_ratio,
-            "RSI_14": rsi,
+            # Meta-label feature. NaN = missing, where the caller filled ``rsi``.
+            "RSI_14": rsi if rsi_14 is None else rsi_14,
             "MACD": macd_line,
             "MACD_Signal": macd_signal,
             "ROC_5": roc_5,
@@ -415,7 +417,8 @@ class StrategyEngine:
                           context_extras: Optional[Dict[str, Any]] = None,
                           precomputed_signal_tuple: Optional[tuple] = None,
                           forecast_is_fallback: Optional[bool] = None,
-                          signal_weights: Optional[Dict[str, float]] = None) -> Dict[str, Any]:
+                          signal_weights: Optional[Dict[str, float]] = None,
+                          rsi_14: Optional[float] = None) -> Dict[str, Any]:
         """
         Executes multi-phase quantitative scoring across the security.
         Synthesizes technical, fundamental, macro, and volatility factors to produce
@@ -430,6 +433,9 @@ class StrategyEngine:
             used as the sizing weight instead of the global aggregate point
             estimate. Pass None (default) to use the existing global pool path
             (backward-compatible).
+        rsi_14 : float or None
+            The row's ``RSI_14`` meta-label feature when it differs from
+            ``rsi`` (NaN where the caller filled ``rsi``). None = ``rsi``.
         roc_6m, vol_20, vol_50, vol_ratio, roc_5, roc_20 : float or None
             Additive feature-widening params feeding the Forecast Backfill
             Meta-Labeler Bridge's live row (see
@@ -456,7 +462,7 @@ class StrategyEngine:
             bar, fundamentals,
             forecast_price=forecast_price, forecast_is_fallback=forecast_is_fallback,
             trend_strength=trend_strength, atr=atr, macd_line=macd_line,
-            macd_signal=macd_signal, aroon_osc=aroon_osc, rsi=rsi,
+            macd_signal=macd_signal, aroon_osc=aroon_osc, rsi=rsi, rsi_14=rsi_14,
             sortino_ratio=sortino_ratio, max_drawdown=max_drawdown,
             relative_strength=relative_strength, garch_vol=garch_vol,
             edge_ratio=edge_ratio, chandelier_long=chandelier_long,

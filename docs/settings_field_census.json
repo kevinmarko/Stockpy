@@ -1,6 +1,6 @@
 {
   "meta": {
-    "git_commit": "d7570e2b3a86c5e9ec05f101b863e58248874a2f",
+    "git_commit": "23b3b0856066a6c52830cd655d86142aeec35a19",
     "generator": "scripts/measure_settings_census.py"
   },
   "field_types": {
@@ -4247,7 +4247,7 @@
         },
         {
           "file": "pipeline/production_steps.py",
-          "line": 3456,
+          "line": 3458,
           "expr": "getattr(settings, name, None)"
         },
         {
@@ -4816,7 +4816,7 @@
         "field": "FMP_INSIDER_MIN_LAG_DAYS",
         "name_literal_sites": [
           "api/pilots_api.py:5947",
-          "pipeline/production_steps.py:3525"
+          "pipeline/production_steps.py:3527"
         ],
         "name_literal_site_count": 2,
         "likely_dynamic_read": true
@@ -4825,7 +4825,7 @@
         "field": "FMP_INSIDER_REFRESH_DAYS",
         "name_literal_sites": [
           "api/pilots_api.py:5946",
-          "pipeline/production_steps.py:3524"
+          "pipeline/production_steps.py:3526"
         ],
         "name_literal_site_count": 2,
         "likely_dynamic_read": true

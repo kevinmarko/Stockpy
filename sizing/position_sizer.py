@@ -327,8 +327,8 @@ def size_position(
         the weight is 0.0 (see "Unmeasured risk inputs" below).
     meta_label_composite : float or None
         Stage 4 meta-label geometric mean; 1.0 = neutral (no MetaLabeler
-        registered), 0.0 = hard gate, None/NaN = a registered MetaLabeler's
-        inference failed (unmeasured): the weight is 0.0.
+        registered), 0.0 = hard gate, None/NaN = a registered MetaLabeler was
+        missing an input or its inference failed (unmeasured): the weight is 0.0.
     max_position_weight : float
         ``settings.MAX_POSITION_WEIGHT``.
     path_tag : str
