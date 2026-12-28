@@ -5,4 +5,5 @@
 - [x] Fix `engine/advisory.py`
 - [x] Two independent reviews; findings fixed
 - [x] Docs (known_issues, architecture)
-- [ ] `make local-ci ARGS="--profile quick"`, PR, merge
+- [x] `make local-ci ARGS="--profile quick"` passed
+- [ ] PR, merge
