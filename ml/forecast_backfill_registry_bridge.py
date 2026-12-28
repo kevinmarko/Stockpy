@@ -365,7 +365,7 @@ def register_backfill_model(
 
         is_compat, missing = check_feature_compatibility(feature_names)
         if not is_compat:
-            return False, f"incompatible_features_missing_{','.join(missing)}"
+            return False, f"incompatible_features_missing_{','.join(missing) or 'none_recorded'}"
 
         from path_confinement import is_confined
 

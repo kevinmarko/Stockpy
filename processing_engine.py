@@ -156,6 +156,31 @@ def _log_fundamentals_breakdown(seconds: float, *, n_in: int, n_out: int,
         pass
 
 
+def short_window_price_metrics(close: pd.Series) -> pd.DataFrame:
+    """``Vol_20``, ``Vol_50``, ``ROC_5`` and ``ROC_20`` on every bar of ``close``.
+
+    The live row (``calculate_technical_metrics``) and the meta-labeler
+    training set (``scripts/train_meta_labelers.py``) both call this, so a
+    trained feature cannot drift from the live one. Lookahead-free; NaN until
+    a window has its own history.
+
+    - ``Vol_N``: std of the last N daily simple returns, annualized. NOT
+      lagged: today's return is included, like the other current-state
+      indicators (RSI, MACD, ATR). ``ml/forecast_backfill.py`` trains on the
+      same formula, so do not add a shift.
+    - ``ROC_N``: ``Close[t-1] / Close[t-1-N] - 1``, lagged one bar like
+      ``ROC_12M`` / ``ROC_6M`` (``calculate_momentum_metrics``).
+    """
+    returns = close.pct_change(fill_method=None)
+    lagged = close.shift(1)
+    return pd.DataFrame({
+        'Vol_20': returns.rolling(window=20).std() * np.sqrt(252),
+        'Vol_50': returns.rolling(window=50).std() * np.sqrt(252),
+        'ROC_5': lagged / close.shift(6) - 1.0,
+        'ROC_20': lagged / close.shift(21) - 1.0,
+    })
+
+
 class ProcessingEngine:
     
     def __init__(self, data_provider=None):
@@ -327,28 +352,14 @@ class ProcessingEngine:
                 # Calculate Returns
                 df['Pct_Change'] = df['Close'].pct_change(fill_method=None)
 
-                # Vol_20 / Vol_50: rolling realized vol of daily returns, annualized.
-                # UNSHIFTED (uses df['Pct_Change'] which already includes today's return) --
-                # this matches the existing unshifted convention for "current state"
-                # indicators in this same function (RSI/MACD/ATR/SMA all read df.iloc[-1]
-                # with no shift), and matches ml/forecast_backfill.py's own Vol_20/Vol_50
-                # training-time formula exactly (Return.rolling(window).std()*sqrt(252)) --
-                # do not add a shift here, it would create a live/training feature mismatch.
-                df['Vol_20'] = df['Pct_Change'].rolling(window=20).std() * np.sqrt(252)
-                df['Vol_50'] = df['Pct_Change'].rolling(window=50).std() * np.sqrt(252)
+                # Vol_20 / Vol_50 / ROC_5 / ROC_20: one definition, shared with the
+                # meta-labeler training script (see the function's docstring).
+                for name, values in short_window_price_metrics(df['Close']).items():
+                    df[name] = values
 
                 # Vol_Ratio: current volume vs its own 20-day moving average. Matches
                 # ml/forecast_backfill.py's vol_ratio_window default (20) exactly.
                 df['Vol_Ratio'] = df['Volume'] / df['Volume'].rolling(window=20).mean().replace(0.0, np.nan)
-
-                # ROC_5 / ROC_20: shorter-window siblings of the existing ROC_12M/ROC_6M
-                # momentum features (computed elsewhere in calculate_momentum_metrics) --
-                # deliberately shift(1)'d to match that established no-lookahead convention
-                # exactly (these feed signals/options_flow_sentiment.py's own PRIMARY score
-                # as a momentum-proxy fallback, not just a meta-label diagnostic input, so
-                # they must meet the same lookahead-perturbation-test bar as ROC_12M/ROC_6M).
-                df['ROC_5'] = df['Close'].shift(1) / df['Close'].shift(6) - 1.0
-                df['ROC_20'] = df['Close'].shift(1) / df['Close'].shift(21) - 1.0
 
                 # 1. VaR 95 (Historical Method, 5th percentile of daily returns)
                 # We assume 1-day VaR. For annual, multiply by sqrt(252)

@@ -499,11 +499,32 @@ def _build_primary_signal_series(
     return scores
 
 
+# The live-row columns a meta-labeler is trained on, plus ``primary_score``,
+# which the aggregator appends. Each one is a column of BOTH live routes
+# (StrategyEngine.build_signal_row and pipeline.production_steps.
+# _build_scoring_inputs) and is NaN in that row when unmeasured
+# (MetaLabeler._prepare_X then fills 0.0; every trained event has all of them).
+# They are scale-free (a dollar level like SMA_200 would identify the stock)
+# and need only closes, which is all the training panel holds. A name outside
+# ml.meta_bootstrap.LIVE_ROW_FEATURE_WHITELIST would be fed 0.0 live, and
+# bootstrap_meta_registry refuses such a model.
+_MARKET_FEATURES: Tuple[str, ...] = ("ROC_6M", "ROC_20", "Vol_20", "Vol_50")
+TRAINING_FEATURES: Tuple[str, ...] = (*_MARKET_FEATURES, "primary_score")
+
+
+def _market_features(close: pd.Series) -> pd.DataFrame:
+    """``_MARKET_FEATURES`` on every bar of ``close``, computed by the live
+    pipeline's own functions. Lookahead-free."""
+    from processing_engine import ProcessingEngine, short_window_price_metrics
+
+    momentum = ProcessingEngine().calculate_momentum_metrics(close.to_frame("Close"))
+    return pd.concat([momentum, short_window_price_metrics(close)], axis=1)[list(_MARKET_FEATURES)]
+
+
 def _events_features_labels_for_symbol(
     close: pd.Series,
     *,
     primary_signal: pd.Series,
-    momentum_lookback: int = 63,
 ) -> Tuple[pd.DataFrame, pd.Series, pd.Series, pd.Series]:
     """Build (X, y_primary, y_barrier, t1) for one name's price history.
 
@@ -518,12 +539,10 @@ def _events_features_labels_for_symbol(
     - y_primary: sign of ``primary_signal`` (the live module's score, built by
       ``_build_primary_signal_series``) at each event date — the "primary
       signal" whose correctness the meta-labeler learns to predict.
-    - X: a small PIT feature matrix (trailing return, realized vol, distance
-      from a moving average, and the primary signal's own strength) evaluated
-      at each event date only. The first three are generic market-context
-      inputs (not the primary signal's own definition, so momentum_lookback
-      intentionally stays short-horizon (63d) regardless of which signal_id
-      is being trained); ``primary_score`` is the caller-supplied
+    - X: ``TRAINING_FEATURES`` at each event date only. The first four are
+      generic market context (6-month and 20-day return, 20- and 50-day
+      volatility), the same for every signal_id and computed exactly as the
+      live row computes them; ``primary_score`` is the caller-supplied
       ``primary_signal`` value itself (not just its sign) -- mirroring
       ``signals/aggregator.py``'s live meta-label query, which feeds the
       registered MetaLabeler ``feat_row["primary_score"] = output.score`` so
@@ -580,23 +599,8 @@ def _events_features_labels_for_symbol(
     y_barrier = barrier["label"].astype(int)
     ev_index = y_barrier.index
 
-    # PIT feature matrix at each event date (strictly trailing windows).
-    log_ret = np.log(close / close.shift(1))
-    mom = close.pct_change(momentum_lookback)
-    sma = close.rolling(50).mean()
-    realized_vol = log_ret.rolling(20).std()
-    dist_sma = (close - sma) / sma
-
-    feat = pd.DataFrame(
-        {
-            "momentum": mom,
-            "realized_vol_20d": realized_vol,
-            "dist_sma_50": dist_sma,
-            "vol_ewma": get_volatility(close, span=50),
-            "primary_score": primary_signal,
-        }
-    )
-    X = feat.reindex(ev_index)
+    # Feature matrix at each event date (strictly trailing windows).
+    X = _market_features(close).assign(primary_score=primary_signal).reindex(ev_index)
 
     # Primary signal direction = sign of the caller-supplied primary_signal
     # series at the event date (dropna: an event date the cross-sectional

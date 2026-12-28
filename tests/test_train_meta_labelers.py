@@ -437,8 +437,8 @@ def test_bootstrap_prefers_afml_over_backfill_when_both_deployable(tmp_models_di
     monkeypatch.setattr(settings, "META_LABELING_BACKFILL_BRIDGE_ENABLED", True)
     monkeypatch.setattr(settings, "META_LABELING_BACKFILL_ELIGIBLE_SIGNALS", ["timeseries_momentum"])
     
-    _save_dummy_afml_model(tmp_models_dir, "timeseries_momentum", ["f_afml"])
-    _save_dummy_backfill_model(tmp_models_dir, "timeseries_momentum", ["f_bf"])
+    _save_dummy_afml_model(tmp_models_dir, "timeseries_momentum", ["Vol_20"])
+    _save_dummy_backfill_model(tmp_models_dir, "timeseries_momentum", ["Vol_50"])
     _set_registry_deployable(tmp_registry, "meta_labeler_timeseries_momentum", True)
     _set_registry_deployable(tmp_registry, "meta_labeler_backfill_timeseries_momentum", True)
     
@@ -451,7 +451,7 @@ def test_bootstrap_prefers_afml_over_backfill_when_both_deployable(tmp_models_di
     # Actually wait, global_meta_registry.get_proba just returns a number. We need to check labeler object.
     # It's better to just check the loaded instance.
     labeler_obj = global_meta_registry._labelers["timeseries_momentum"]
-    assert labeler_obj._feature_names == ["f_afml"]
+    assert labeler_obj._feature_names == ["Vol_20"]
 
 def test_bootstrap_falls_back_to_backfill_when_afml_not_deployable(tmp_models_dir, tmp_registry, monkeypatch):
     from settings import settings
@@ -487,6 +487,29 @@ def test_bootstrap_refuses_registration_on_feature_incompatible_model(tmp_models
     from ml.meta_bootstrap import bootstrap_meta_registry
     registered = bootstrap_meta_registry(signal_ids=("timeseries_momentum",), registry_path=tmp_registry)
     assert registered == []
+
+def test_bootstrap_refuses_incompatible_afml_model_and_uses_a_compatible_backfill(
+    tmp_models_dir, tmp_registry, monkeypatch,
+):
+    """A real pickle marked deployable whose features the live row lacks is
+    refused; a compatible, deployable backfill model may take its place."""
+    from settings import settings
+    sig = "timeseries_momentum"
+    monkeypatch.setattr(settings, "META_LABELING_ENABLED", True)
+    monkeypatch.setattr(settings, "META_LABELING_BACKFILL_BRIDGE_ENABLED", False)
+    monkeypatch.setattr(settings, "META_LABELING_BACKFILL_ELIGIBLE_SIGNALS", [sig])
+
+    _save_dummy_afml_model(tmp_models_dir, sig, ["Vol_20", "vol_ewma"])
+    _save_dummy_backfill_model(tmp_models_dir, sig, ["Vol_50"])
+    _set_registry_deployable(tmp_registry, f"meta_labeler_{sig}", True)
+    _set_registry_deployable(tmp_registry, f"meta_labeler_backfill_{sig}", True)
+
+    assert bootstrap_meta_registry(signal_ids=(sig,), registry_path=tmp_registry) == []
+
+    monkeypatch.setattr(settings, "META_LABELING_BACKFILL_BRIDGE_ENABLED", True)
+    assert bootstrap_meta_registry(signal_ids=(sig,), registry_path=tmp_registry) == [sig]
+    assert meta_labeling.global_meta_registry._labelers[sig]._feature_names == ["Vol_50"]
+
 
 def test_bootstrap_ignores_signal_not_in_eligible_list(tmp_models_dir, tmp_registry, monkeypatch):
     from settings import settings

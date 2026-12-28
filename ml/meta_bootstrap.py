@@ -44,6 +44,14 @@ Safety
   within it, can't be read at all, the model is treated as non-deployable
   rather than assumed fine (a missing deployability record is not evidence
   of quality).
+- **Feature-gated:** a model trained on a column the live row lacks is refused
+  even when ``deployable: true`` (``check_feature_compatibility``):
+  ``MetaLabeler._prepare_X`` would feed it 0.0 for that column every time. Fails
+  CLOSED: a model that records no feature names is refused too. Until 2026-12
+  only backfill models were checked. A matching NAME is all this proves, not
+  that training and live compute the column the same way
+  (``tests/test_meta_labeler_primary_score_parity.py`` does that for
+  ``scripts/train_meta_labelers.py``).
 - Dead-letter resilient (CONSTRAINT #6): a load/register failure for one
   signal_id is logged and skipped — it NEVER crashes the advisory pipeline.
 - No fabricated behavior: a missing model registers nothing (registry stays
@@ -199,9 +207,20 @@ LIVE_ROW_FEATURE_WHITELIST: frozenset[str] = frozenset([
     "primary_score",
 ])
 
-def check_feature_compatibility(feature_names: List[str]) -> tuple[bool, List[str]]:
-    missing = [f for f in feature_names if f not in LIVE_ROW_FEATURE_WHITELIST]
-    return len(missing) == 0, missing
+def check_feature_compatibility(feature_names: Optional[List[str]]) -> tuple[bool, List[str]]:
+    """``(compatible, missing)``: whether the live row has every feature.
+
+    A model with no recorded features (empty or None) is NOT compatible: what
+    it needs is unknown (fail closed), so ``missing`` is empty there.
+    """
+    names = [] if feature_names is None else list(feature_names)
+    missing = [f for f in names if f not in LIVE_ROW_FEATURE_WHITELIST]
+    return bool(names) and not missing, missing
+
+
+def _incompatibility(missing: List[str]) -> str:
+    """Log wording for a refusal by ``check_feature_compatibility``."""
+    return f"missing: {missing}" if missing else "no features recorded"
 
 
 def _unregister_managed(managed_ids, keep) -> None:
@@ -233,7 +252,8 @@ def bootstrap_meta_registry(
     ``ml/registry.yaml``'s ``meta_labeler_<signal_id>.deployable`` field before
     registering it — a saved model that failed the DSR>0.95/PBO<0.5 gate is
     left unregistered exactly like a model that was never trained at all (see
-    module docstring's Safety section for why this check exists).
+    module docstring's Safety section for why this check exists). A deployable
+    model whose features the live row lacks is left unregistered too.
 
     Strict no-op semantics: when no saved model exists for a ``signal_id``, or
     a saved model exists but isn't deployable, nothing is registered for it
@@ -371,6 +391,18 @@ def bootstrap_meta_registry(
             )
             continue
 
+        is_compat, missing_features = check_feature_compatibility(
+            getattr(labeler, "_feature_names", None))
+        if not is_compat:
+            logger.warning(
+                "bootstrap_meta_registry: meta-labeler for %r is deployable but its "
+                "features are incompatible with the live row (%s) — leaving "
+                "unregistered (signal treated as P=1.0). Retrain it on live-row "
+                "features with scripts/train_meta_labelers.py.",
+                signal_id, _incompatibility(missing_features),
+            )
+            continue
+
         try:
             global_meta_registry.register(labeler)
             registered.append(signal_id)
@@ -423,13 +455,14 @@ def bootstrap_meta_registry(
                 )
                 continue
             
-            is_compat, missing_features = check_feature_compatibility(getattr(labeler, "_feature_names", []))
+            is_compat, missing_features = check_feature_compatibility(
+                getattr(labeler, "_feature_names", None))
             if not is_compat:
                 logger.warning(
                     "bootstrap_meta_registry: backfill meta-labeler for %r is deployable "
                     "but its declared features are incompatible with the live row schema "
-                    "(missing: %s) — leaving unregistered.",
-                    signal_id, missing_features
+                    "(%s) — leaving unregistered.",
+                    signal_id, _incompatibility(missing_features),
                 )
                 continue
 

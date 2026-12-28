@@ -104,7 +104,7 @@ def test_bootstrap_registers_real_labeler_without_type_error(
 
     from settings import settings
 
-    _save_labeler(models_dir / f"meta_{SIG}_20260811.pkl", "real")
+    _save_labeler(models_dir / f"meta_{SIG}_20260811.pkl", "Vol_20")
     _save_horizon_files(models_dir)
     reg = tmp_path / "registry.yaml"
     reg.write_text(yaml.safe_dump({"models": {f"meta_labeler_{SIG}": {

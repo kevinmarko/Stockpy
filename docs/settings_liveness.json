@@ -2552,7 +2552,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "processing_engine.py:167",
+        "site": "processing_engine.py:192",
         "via": []
       }
     ],
@@ -3183,7 +3183,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "processing_engine.py:168",
+        "site": "processing_engine.py:193",
         "via": []
       }
     ],
@@ -3194,7 +3194,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "processing_engine.py:166",
+        "site": "processing_engine.py:191",
         "via": []
       }
     ],

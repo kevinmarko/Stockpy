@@ -1,9 +1,9 @@
-"""The meta-labelers' ``primary_score`` training feature is the live score.
+"""Every meta-labeler training feature is the number the live row carries.
 
-``signals/aggregator.py`` queries a meta-labeler with
-``primary_score = output.score``. These tests rebuild that score the way the
-live pipeline does -- production functions on the bars a cycle run on the
-event date would have been served -- and compare it with the column
+``signals/aggregator.py`` queries a meta-labeler with the live signal row plus
+``primary_score = output.score``. These tests rebuild both the way the live
+pipeline does -- production functions on the bars a cycle run on the event
+date would have been served -- and compare them with the columns
 ``scripts/train_meta_labelers.py`` trains on.
 """
 
@@ -17,12 +17,21 @@ import pytest
 
 import scripts.train_meta_labelers as trainer
 from data.bars_window import serving_lookback_days
-from pipeline.production_steps import _compute_xsec_momentum
-from processing_engine import ProcessingEngine
+from dto_models import FundamentalDataDTO, MarketBarDTO
+from engine.advisory import security_inputs_from_technicals
+from ml.meta_bootstrap import LIVE_ROW_FEATURE_WHITELIST, check_feature_compatibility
+from ml.meta_labeling import MetaLabeler
+from pipeline.production_steps import (
+    _build_scoring_inputs,
+    _compute_xsec_momentum,
+    _evaluate_security_kwargs,
+)
+from processing_engine import ProcessingEngine, short_window_price_metrics
 from settings import settings
 from signals.base import SignalContext
 from signals.cross_sectional_momentum import CrossSectionalMomentumSignal
 from signals.timeseries_momentum import TimeSeriesMomentumSignal
+from strategy_engine import StrategyEngine
 from volatility.garch import GarchVolatilityEstimator
 
 TS = "timeseries_momentum"
@@ -165,6 +174,77 @@ def test_return_below_the_risk_free_rate_trains_as_the_short_it_is_live():
     assert (y_primary == -1).all()
 
 
+# ── Parity of the other features with the live row ───────────────────────────
+
+MARKET_FEATURES = ["ROC_6M", "ROC_20", "Vol_20", "Vol_50"]
+
+
+def _signal_row(close, asof, kwargs):
+    c = float(close.loc[asof])
+    bar = MarketBarDTO(asof.to_pydatetime(), "S", c, c, c, c, 0)
+    kwargs = {"forecast_price": float("nan"), **kwargs}
+    return StrategyEngine.build_signal_row(bar, FundamentalDataDTO.unavailable("S"), **kwargs)
+
+
+def _live_rows(close, asof):
+    """{route: one-row frame}: the row a meta-labeler is queried with on
+    ``asof`` by each live route, before ``primary_score`` is appended."""
+    tech = ProcessingEngine().calculate_technical_metrics({"S": _served(close, asof)})["S"]
+    dashboard = pd.DataFrame([{**tech, "Symbol": "S", "Price": tech["Price_Tech"]}])
+    vectorized, _ = _build_scoring_inputs(dashboard, {}, {})
+    kwargs = {
+        "per_ticker": _evaluate_security_kwargs(vectorized.iloc[0]),
+        "advisory": security_inputs_from_technicals(tech, n_bars=len(_served(close, asof))),
+    }
+    return {
+        "vectorized": vectorized,
+        **{k: pd.DataFrame([_signal_row(close, asof, v).to_dict()]) for k, v in kwargs.items()},
+    }
+
+
+@pytest.mark.parametrize("signal_id", [TS, XS])
+def test_market_features_equal_every_live_route(signal_id):
+    panel = {f"S{i}": _close(60 + i, drift=0.0003 * i) for i in range(4)}
+    checked = 0
+    for sym, (X, _) in _trained(signal_id, panel).items():
+        assert list(X.columns) == [*MARKET_FEATURES, "primary_score"]
+        for asof in _spread(X.index, k=3):
+            for route, row in _live_rows(panel[sym], asof).items():
+                for name in MARKET_FEATURES:
+                    assert X.loc[asof, name] == pytest.approx(row[name].iloc[0], rel=1e-9), (
+                        sym, asof, route, name)
+                    checked += 1
+    assert checked > 100
+
+
+@pytest.mark.parametrize("signal_id", [TS, XS])
+def test_the_model_sees_the_trained_values_live_and_nothing_is_zero_filled(signal_id):
+    """The consequence that matters: what _prepare_X hands the model live is the
+    training row, with no declared feature missing and so set to 0.0."""
+    panel = {f"S{i}": _close(70 + i, drift=0.0004 * i) for i in range(4)}
+    X, _ = _trained(signal_id, panel)["S1"]
+    labeler = MetaLabeler(signal_id=signal_id)
+    labeler._feature_names = list(X.columns)
+    asof = X.index[-1]
+    for route, row in _live_rows(panel["S1"], asof).items():
+        seen = labeler._prepare_X(row.assign(primary_score=X.loc[asof, "primary_score"])).iloc[0]
+        assert (seen != 0.0).all(), route
+        assert seen.to_dict() == pytest.approx(X.loc[asof].to_dict(), rel=1e-9), route
+
+
+def test_every_training_feature_passes_the_live_row_check():
+    X, _ = _trained(TS, {"S": _close(3)})["S"]
+    assert check_feature_compatibility(list(X.columns)) == (True, [])
+    assert set(trainer.TRAINING_FEATURES) == set(X.columns) <= LIVE_ROW_FEATURE_WHITELIST
+
+
+def test_training_features_are_measured_at_every_event():
+    for signal_id in (TS, XS):
+        panel = {f"S{i}": _close(80 + i) for i in range(4)}
+        for X, _ in _trained(signal_id, panel).values():
+            assert len(X) and np.isfinite(X.to_numpy(dtype=float)).all()
+
+
 # ── Unmeasured inputs ────────────────────────────────────────────────────────
 
 def test_unmeasurable_garch_is_nan_reported_and_not_trained_on(monkeypatch, caplog):
@@ -253,3 +333,28 @@ def test_future_prices_do_not_change_past_features(signal_id):
         pd.testing.assert_frame_equal(Xa, Xb, check_exact=True)
         pd.testing.assert_series_equal(ya.loc[:cut], yb.loc[:cut], check_exact=True)
         assert not before[s][0].loc[cut:].equals(after[s][0].loc[cut:]), "perturbation had no effect"
+
+
+def test_shared_window_function_ignores_the_future_bit_for_bit():
+    close = _close(9, n=300)
+    changed = close.copy()
+    changed.iloc[200:] *= np.linspace(1.5, 4.0, 100)
+    before, after = short_window_price_metrics(close), short_window_price_metrics(changed)
+    pd.testing.assert_frame_equal(before.iloc[:200], after.iloc[:200], check_exact=True)
+    assert not before.iloc[200:].equals(after.iloc[200:])
+
+
+def test_market_feature_formulas_by_hand():
+    """Training and live share these functions, so parity alone would not notice
+    the shared formula changing under both. Checked against plain arithmetic."""
+    close = _close(11, n=300)
+    c, got = close.to_numpy(), trainer._market_features(close).iloc[-1]
+    roc_5 = short_window_price_metrics(close)["ROC_5"].iloc[-1]
+    assert roc_5 == pytest.approx(c[-2] / c[-7] - 1.0, rel=1e-9)
+    daily = c[1:] / c[:-1] - 1.0
+    assert got.to_dict() == pytest.approx({
+        "ROC_6M": c[-2] / c[-128] - 1.0,
+        "ROC_20": c[-2] / c[-22] - 1.0,
+        "Vol_20": daily[-20:].std(ddof=1) * np.sqrt(252),
+        "Vol_50": daily[-50:].std(ddof=1) * np.sqrt(252),
+    }, rel=1e-9)

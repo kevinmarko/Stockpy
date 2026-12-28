@@ -5,6 +5,7 @@ the old bootstrap only ever called ``register()``, so a labeler that became
 non-deployable (or the feature being switched off) kept gating sizing until a
 restart.
 """
+import numpy as np
 import pytest
 
 import ml.meta_bootstrap as mb
@@ -17,6 +18,7 @@ class _FakeLabeler:
     def __init__(self, signal_id):
         self.signal_id = signal_id
         self._n_train_samples = 1
+        self._feature_names = ["Vol_20", "primary_score"]
 
 
 @pytest.fixture(autouse=True)
@@ -146,3 +148,59 @@ def test_register_error_keeps_existing_registration(monkeypatch):
     monkeypatch.setattr(global_meta_registry, "register", _fail)
     mb.bootstrap_meta_registry()
     assert global_meta_registry.has(sid)
+
+
+# A labeler whose features the live row lacks would be fed 0.0 for them
+# (MetaLabeler._prepare_X), so it must not register whatever its registry row
+# says, and an earlier registration under the same id is revoked.
+
+# The features every meta-labeler saved up to 2026-12 was trained on.
+_PRE_2026_12_FEATURES = ["momentum", "realized_vol_20d", "dist_sma_50", "vol_ewma", "primary_score"]
+
+
+def _load_with_features(monkeypatch, features):
+    def _load(cls, sid, **k):
+        labeler = _FakeLabeler(sid)
+        if features is _ABSENT:
+            del labeler._feature_names
+        else:
+            labeler._feature_names = features
+        return labeler
+
+    monkeypatch.setattr(ml_mod.MetaLabeler, "load_latest", classmethod(_load))
+
+
+_ABSENT = object()
+
+
+@pytest.mark.parametrize("features", [
+    pytest.param(_PRE_2026_12_FEATURES, id="saved_models"),
+    pytest.param(["Vol_20", "vol_ewma", "primary_score"], id="one_bad_feature"),
+    pytest.param([], id="no_features_recorded"),
+    pytest.param(None, id="none"),
+    pytest.param(_ABSENT, id="attribute_absent"),
+])
+def test_incompatible_primary_labeler_is_refused_though_deployable(monkeypatch, caplog, features):
+    sid = mb.META_LABELED_SIGNAL_IDS[0]
+    _deployable(monkeypatch, True)
+    assert sid in mb.bootstrap_meta_registry()
+
+    _load_with_features(monkeypatch, features)
+    with caplog.at_level("WARNING", logger=mb.logger.name):
+        assert mb.bootstrap_meta_registry() == []
+    assert not global_meta_registry.has(sid)
+    why = "missing: ['" if features and features is not _ABSENT else "no features recorded"
+    assert any("incompatible" in m and sid in m and why in m
+               for m in (r.getMessage() for r in caplog.records))
+
+
+def test_a_labeler_without_recorded_features_is_not_compatible():
+    for features in ([], None):
+        assert mb.check_feature_compatibility(features)[0] is False
+
+
+def test_feature_names_stored_as_an_array_are_checked_not_a_crash():
+    """from_fitted keeps whatever sequence it is given; ``array or []`` raises,
+    which would abort the bootstrap before the other signals and revocation."""
+    assert mb.check_feature_compatibility(np.array(["Vol_20", "ROC_6M"])) == (True, [])
+    assert mb.check_feature_compatibility(np.array(["Vol_20", "vol_ewma"])) == (False, ["vol_ewma"])
