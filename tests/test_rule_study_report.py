@@ -238,8 +238,10 @@ def test_close_family():
 
 # -- CLI ---------------------------------------------------------------------------
 
-def test_main_json_on_the_isolated_db(capsys):
+def test_main_json_on_the_isolated_db(capsys, monkeypatch):
     from data.rule_shadow_store import RuleShadowStore
+
+    monkeypatch.setattr(rpt, "_today_et", lambda: TODAY)  # before the real 26-week hard stop
 
     st = RuleShadowStore()  # conftest redirects to a temp DB
     st.open_legs([{"study_id": "s2_atr_stop", "arm": arm, "symbol": "AAPL",
@@ -836,11 +838,12 @@ def test_load_entry_decisions_strict_failure_is_unavailable_and_missing_log_is_e
     assert err is None and df is not None and df.empty
 
 
-def test_main_entry_study_json_on_the_isolated_db(capsys):
+def test_main_entry_study_json_on_the_isolated_db(capsys, monkeypatch):
     from data.entry_decision_store import EntryDecision, EntryDecisionRecorder, EntryDecisionStore
 
     from data.rule_shadow_store import RuleShadowStore
 
+    monkeypatch.setattr(rpt, "_today_et", lambda: TODAY)  # before the real 26-week hard stop
     RuleShadowStore()._ensure_table()  # an empty legs table so the strict legs read succeeds
     st = EntryDecisionStore()  # conftest redirects to a temp DB
     rec = EntryDecisionRecorder("c1", pd.Timestamp("2026-11-25 15:00", tz="UTC").to_pydatetime())

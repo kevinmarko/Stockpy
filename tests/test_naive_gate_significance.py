@@ -140,6 +140,13 @@ def test_ledger_to_decision_and_both_paths_agree(ledger, monkeypatch):
 def test_gate_report_counts_with_and_without_the_test(ledger, monkeypatch):
     from scripts.forecast_skill_report import _gate_lock_line, gate_lock_status
 
+    class _Frozen(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return AS_OF if tz else AS_OF.replace(tzinfo=None)
+
+    # The symbol list is windowed from the wall clock, not from AS_OF.
+    monkeypatch.setattr(ft, "datetime", _Frozen)
     monkeypatch.setattr(settings, "FORECAST_NAIVE_GATE_MAX_P_VALUE", 0.0)
     lock = gate_lock_status(ft.ForecastTracker(db_path=ledger, readonly=True), 10, 365, 60, AS_OF)
     assert (lock["symbols_ready"], lock["symbols_qualifying_margin_only"], lock["symbols_qualifying"]) == (1, 1, 0)
