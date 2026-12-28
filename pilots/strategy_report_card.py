@@ -218,22 +218,22 @@ def _actual_side(trades: List[Dict[str, Any]]) -> Dict[str, Any]:
             except (ValueError, TypeError):
                 pass
 
-    if len(valid_pcts) > 1:
-        avg_pct = sum(valid_pcts) / len(valid_pcts)
-        var = sum((x - avg_pct) ** 2 for x in valid_pcts) / (len(valid_pcts) - 1)
-        stdev = math.sqrt(var) if var > 0 else 0.0
-        if stdev > 1e-12:
-            sharpe_proxy = (avg_pct / stdev) * math.sqrt(252)
-            if not math.isfinite(sharpe_proxy):
-                sharpe_proxy = None
-        else:
-            sharpe_proxy = None
-    elif len(valid_pcts) == 1:
-        avg_pct = valid_pcts[0]
-        sharpe_proxy = None
-    else:
-        avg_pct = None
-        sharpe_proxy = None
+    # Lazy: same formula and trade unit as the Paper outcomes panel (a position
+    # closed in parts is one trade). Unknown hold -> None.
+    from execution.model_trade_policy import merge_round_trips
+    from pilots.paper_outcomes import MIN_N, _fin, _measured_hold_days, hold_annualized_sharpe
+
+    avg_pct = sum(valid_pcts) / len(valid_pcts) if valid_pcts else None
+    # Merge every row, then drop the unmeasured: a position with one unknown part
+    # has an unknown result, not the result of its other parts.
+    round_trips = [
+        t for t in merge_round_trips(sorted(trades, key=lambda t: str(t.get("exit_ts", ""))))
+        if _realized_pnl_or_none(t) is not None
+    ]
+    trip_pcts = [p for p in (_fin(t.get("realized_pnl_pct")) for t in round_trips) if p is not None]
+    sharpe_proxy = None
+    if len(trip_pcts) >= MIN_N["sharpe"]:
+        sharpe_proxy, _ = hold_annualized_sharpe(trip_pcts, _measured_hold_days(round_trips))
         
     return {
         "trade_count": trade_count,

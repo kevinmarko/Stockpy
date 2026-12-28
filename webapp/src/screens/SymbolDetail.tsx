@@ -545,7 +545,7 @@ export function SymbolDetail() {
                 <StatRow label="Macro status" value={risk.macro_status ?? "—"} />
                 <StatRow label="News sentiment" value={<NewsBadge value={risk.news_sentiment} />} />
                 <StatRow label="CoVaR proxy" value={fmtNum(risk.covar_proxy, 2)} />
-                <StatRow label="Realized slippage" value={fmtNum(risk.realized_slippage, 4)} />
+                <StatRow label="Realized slippage" value={fmtPct(risk.realized_slippage, 2, { fromFraction: true, signed: true })} />
                 <StatRow label="MFE" value={fmtNum(risk.mfe, 2)} />
                 <StatRow label="MAE" value={fmtNum(risk.mae, 2)} />
                 <StatRow label="Edge ratio" value={fmtNum(risk.edge_ratio, 2)} />

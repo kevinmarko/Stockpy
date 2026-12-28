@@ -58,6 +58,10 @@ automatically.
 > wired from the SAME per-symbol closed-trade lookup, null until that symbol has a closed
 > trade (honest by construction). MFE/MAE/Edge Ratio/Realized Slippage light up as trade
 > history accrues; news_sentiment needs `FINNHUB_API_KEY`.
+>
+> **Corrected 2026-12-28:** that second figure compared the entry with the current close, which is
+> price drift, not slippage. Both paths now compare the entry fill with the decision price the entry
+> snapshot recorded (`execution/trade_context.py::entry_slippage`).
 
 > **Catalog expansion — why `macro_regime` didn't get a Pilot.** Of the platform's two
 > highest-weighted "orphan" signals (no dedicated Pilot, only riding inside `balanced-blend`),

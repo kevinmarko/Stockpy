@@ -291,12 +291,6 @@ class ProcessingEngine:
             except Exception:
                 spy_rs_by_date = None  # the per-ticker call then builds (or fails) on its own
 
-        # Calculate realized slippage (Topic 28)
-        # EXPLANATION: The research engine returns a float directly for the slippage metric now.
-        avg_slippage = self.research_engine.calculate_realized_slippage(
-            transactions_df if transactions_df is not None else pd.DataFrame()
-        )
-
         # Calculate portfolio tail-dependency covariance risk (Topic 30)
         returns_dict = {}
         for t, d in raw_tech_data.items():
@@ -505,7 +499,8 @@ class ProcessingEngine:
 
                     # Advanced Research Keys mapped to Schema
                     'RS-MACD': rs_slope,
-                    'Realized Slippage': avg_slippage,
+                    # Per trade, a fraction: EvaluationEngine.evaluate_portfolio fills it.
+                    'Realized Slippage': float('nan'),
                     'Options IV Edge': iv_edge,
                     'CoVaR Proxy': max_corr,
                 }
@@ -517,29 +512,8 @@ class ProcessingEngine:
         return results
 
     def calculate_technicals_vectorized(self, raw_tech_data, transactions_df=None):
-        # EXPLANATION: Implements Step 3 of instructions.
-        # Calculates MACD aligned variables and computes the Options IV Edge from historical vol and ATR.
-        res = self.calculate_technical_metrics(raw_tech_data, transactions_df)
-        for ticker, metrics in res.items():
-            # 'MACD' is now set directly inside calculate_technical_metrics() itself
-            # (as an alias of 'MACD_Line'), so both the vectorized and non-vectorized
-            # paths get it from the same single place -- no post-hoc patch needed here.
-            df = raw_tech_data.get(ticker)
-            if df is not None and not df.empty and len(df) >= 14:
-                try:
-                    returns = df['Close'].pct_change().dropna()
-                    atr_series = df['ATR'] if 'ATR' in df.columns else ta.atr(df['High'], df['Low'], df['Close'], length=14)
-                    close_arr = df['Close'].to_numpy()
-                    
-                    options_edge = self.research_engine.calculate_options_volatility_edge(
-                        historical_vol=float(returns.std() * math.sqrt(252)), 
-                        atr=float(atr_series.iloc[-1]), 
-                        price=float(close_arr[-1])
-                    )
-                    metrics['Options IV Edge'] = options_edge
-                except Exception as e:
-                    logging.warning(f"Vectorized Options IV Edge calculation failed for {ticker}: {e}")
-        return res
+        # MACD aligned variables ('MACD' is set inside calculate_technical_metrics()).
+        return self.calculate_technical_metrics(raw_tech_data, transactions_df)
 
     # ==========================================================================
     # ==========================================================================

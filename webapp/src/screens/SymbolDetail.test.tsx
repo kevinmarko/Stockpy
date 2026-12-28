@@ -104,6 +104,17 @@ describe("SymbolDetail screen (real mock API)", () => {
     expect(spy).toHaveBeenLastCalledWith("AAPL", 90);
   });
 
+  it("shows realized slippage as a signed percent, not a raw fraction", async () => {
+    const real = await api.getSymbol("AAPL");
+    vi.spyOn(api, "getSymbol").mockResolvedValueOnce({
+      ...real,
+      risk: { ...real.risk!, realized_slippage: 0.001 },
+    });
+    renderSymbol("AAPL");
+    expect(await screen.findByText("+0.10%")).toBeInTheDocument();
+    vi.restoreAllMocks();
+  });
+
   describe("Rolling beta vs SPY section", () => {
     afterEach(() => vi.restoreAllMocks());
 

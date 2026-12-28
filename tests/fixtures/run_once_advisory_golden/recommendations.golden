@@ -211,7 +211,7 @@
       "multifactor_composite": -0.257358,
       "news_sentiment": NaN,
       "quality_z": 0.22519,
-      "realized_slippage": 0.0757,
+      "realized_slippage": NaN,
       "regime_multiplier": 0.72,
       "rs_vs_spy": 0.03184,
       "rsi": 54.518316,

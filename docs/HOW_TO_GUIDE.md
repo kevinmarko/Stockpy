@@ -388,7 +388,7 @@ The pipeline prints a JSON payload at the end:
 
 The daemon (and `python3 main_orchestrator.py`) writes the daily report via
 `diagnostics_and_visuals.generate_html_report` to `output/daily_report_dashboard.html` (wide pipeline
-schema). The older holdings-aware `output/daily_report.html` was written only by the archived
+schema). A value that was not measured prints as `—`, not 0.0%. The older holdings-aware `output/daily_report.html` was written only by the archived
 `main.py` and is retired (step 5.5); the web app shows the same holdings, rationale and signal data.
 The holdings-aware layout, which the dashboard report approximates, **leads with Holdings & P&L and Action & Rationale**:
 
@@ -866,6 +866,8 @@ Sleeve trades never count toward the paper track record (closed `main_pipeline` 
 sizing or scoring Edge Ratio, and stay out of the main pipeline's risk checks. See them on
 **Strategies → Report Card**: the *Paper sleeves* panel shows each sleeve's target, holding,
 closed trades and realized P&L, and each Pilot's *Actual* column includes its sleeves' trades.
+Its *Realized Sharpe* is annualized by the average holding period (as in *Paper outcomes*) and reads "—" when
+no holding period is known.
 The *Paper outcomes* panel above it shows what each strategy and each signal module actually earned in paper: a per-strategy table (win rate, expectancy, Sharpe proxy, P&L), a module leaderboard ranked by *excess vs control* (the random-entry control sleeve is the baseline a module must beat), and how well each module's score predicted the main pipeline's own trades. A cell reads "—" until it has the minimum number of closed trades, which the panel states; hover the dash for the reason.
 
 ### Minimum paper trading period

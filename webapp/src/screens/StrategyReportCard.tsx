@@ -274,7 +274,7 @@ function ReportCardRow({ row }: { row: StrategyReportCardRow }) {
             <StatRow
               label="Realized Sharpe"
               value={fmtNum(actual.realized_sharpe_proxy, 2)}
-              tip="Per-trade realized-P&L proxy, not directly comparable to the Predicted side's backtest Sharpe (different unit and methodology)."
+              tip="Per-trade realized-P&L proxy, annualized by the average holding period; not directly comparable to the Predicted side's backtest Sharpe (different unit and methodology)."
             />
             <StatRow
               label="Max DD (USD)"
