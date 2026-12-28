@@ -602,6 +602,20 @@ class TestAsTradedPrices:
         assert store.upserts == []
         assert "KO" in caplog.text and "left alone" in caplog.text
 
+    def test_a_share_count_or_eps_of_another_share_class_leaves_the_ratios_blank(self, monkeypatch):
+        """BRK-B: Class A share count and EPS against the Class B price; FOX: 1 share filed.
+        A market value under 1% of book is a mismatch, not a cheap stock."""
+        def ratios(price):                    # EPS 5, book value 20 a share
+            store = _FakeStore()
+            _run_main(monkeypatch, ["BRK-B"], store, fetch_companyfacts=lambda cik: _kept_facts(),
+                      prices={"BRK-B": _closes([("2020-01-15", price)])})
+            return store.upserts[0][2]
+        bad = ratios(0.1)                     # P/B 0.005, P/E 0.02
+        assert all(pd.isna(bad[k]) for k in ("market_cap", "pb_ratio", "pe_ratio", "dividend_yield"))
+        assert bad["eps"] == 5.0
+        cheap = ratios(1.0)                   # P/B 0.05, P/E 0.2: distressed, kept
+        assert cheap["market_cap"] == 1000.0 and cheap["pe_ratio"] == pytest.approx(0.2)
+
     def test_since_is_normalised_to_iso(self, monkeypatch):
         store = _FakeStore()
         _run_main(monkeypatch, ["KO"], store, since="2020-1-2")

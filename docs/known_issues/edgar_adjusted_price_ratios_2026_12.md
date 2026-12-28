@@ -54,15 +54,21 @@ price bases are nearly equal (see the dated note in `docs/experiments/l3_quality
   an old share count with a new price.
 - **Stale share counts.** CMCSA's last undivided cover-page count is from 2009.
 - **Several share classes.** The classes on a cover page are summed and multiplied by one class's price,
-  which is wrong when their prices differ (Berkshire).
+  which is wrong when their prices differ. Only the extreme cases are caught (next section).
 - **US-listed foreign shares.** One US share can stand for several ordinary shares
   (`docs/experiments/l2_ml_ranker.md`, fifth note).
-- **Broken share counts in the filing itself.** FOX's cover pages say 1 share, so ten stored rows since
-  2024-11 carry a market value under $100.
 - A ticker the price vendor never serves downloads its SEC file again every week, since its rows still wait
   for a price.
 - 143 rows carry dates that are not filing dates any more (87 are JPM's).
   `scripts/cleanup_pit_fundamentals_noise.py` lists them; deleting needs the operator.
+
+## Implausible share counts are blank
+
+A trial on real data showed BRK-B, which had no price before, getting a market value of about $0.5B: its
+filings count Class A units and the price is Class B. FOX's cover pages say 1 share ($56 of market value).
+`compute_pit_ratios` now leaves `market_cap`, P/B and yield blank when P/B is under 0.01, and P/E blank
+when it is under 0.1. The lowest other stored values are 0.08 and 0.92. A `--recompute` therefore blanks
+FOX's ten wrong rows.
 
 ## Tests
 
