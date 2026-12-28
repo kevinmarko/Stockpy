@@ -4677,8 +4677,29 @@ after `3acf7be3` are not included.
 All seven `signal_replay` strategies lost about 0.10 to 0.14 Sharpe, in line with the measured turnover of 0.174 a day
 against the registered 0.06. No threshold was changed.
 
-## 2026-12-28 — $1M median dollar-volume floor on long-list backtests: PENDING re-run
+## 2026-12-28 — $1M median dollar-volume floor on long-list backtests: one new FAIL, one new (borderline) PASS
 
 `forecast_direction_arima_hw`, `cross_sectional_momentum`, `relative_strength_xsec`, `multifactor_lowvol_size` and
-`macro_regime_pit` now hold a name only while its 20-session median dollar volume is at least $1,000,000. Threshold set
-before any result under it; no gate threshold changed. Results stored before this entry are on the old basis.
+`macro_regime_pit` now hold a name only while its 20-session median dollar volume is at least $1,000,000. The threshold
+was set before any result under it; no gate threshold changed. All five were re-run at `0a3c38a3` on the same offline
+package as the 2026-12-28 full run (`3acf7be3`). With the floor switched off the new code matched that run exactly, so
+every change below comes from the floor.
+
+| Strategy | Verdict | Net Sharpe | DSR | PBO | MaxDD | Skew | Kurtosis | Symbols |
+|---|---|---|---|---|---|---|---|---|
+| `forecast_direction_arima_hw` | PASS → **FAIL** | 0.677 → 0.364 | 0.989 → 0.791 | 0.000 → 0.000 | 17.5% → 14.8% | 17.69 → -0.30 | 409.5 → 6.85 | 263/278 both |
+| `cross_sectional_momentum` | FAIL → **PASS** | 0.940 → 0.931 | 1.000 → 1.000 | 0.533 → 0.467 | 15.5% → 15.5% | -0.58 → -0.58 | 6.56 → 6.56 | 504/504 both |
+| `relative_strength_xsec` | PASS → PASS | 0.803 → 0.799 | 1.000 → 1.000 | 0.000 → 0.000 | 16.4% → 16.5% | -0.62 → -0.63 | 7.38 → 7.41 | 504/504 both |
+| `multifactor_lowvol_size` | PASS → PASS | 1.055 → 1.031 | 1.000 → 1.000 | 0.000 → 0.000 | 14.0% → 14.4% | -0.50 → -0.50 | 6.84 → 6.84 | 504/504 both |
+| `macro_regime_pit` | PASS → PASS | 0.772 → 0.766 | 1.000 → 1.000 | 0.000 → 0.000 | 12.9% → 12.9% | -0.67 → -0.67 | 8.01 → 8.00 | 504/504 both |
+
+- **`cross_sectional_momentum` is not better.** Its Sharpe fell slightly. PBO is measured over two variants and 45 test
+  paths, and the bad paths went from 24 to 21, so three paths decide the verdict. Its PBO has also read 0.378, 0.356 and
+  0.867 on earlier dates (`docs/signals/cross_sectional_momentum.md`). Treat it as borderline.
+- **How often the floor blocks.** Forecast, inside its five-year window on days with a price: 2.9% below $1M and 1.5%
+  with too few volume readings. The S&P 500 list since 2005: 0.3% and 0.6%.
+- **Gap in this run:** `RDDT`, `SKYD` and `VYLR` had no as-traded bars in the offline copy, so they were never held. The
+  live code downloads them. Effect not measured.
+- **Count:** 29 of 37 pass, assuming the other 32 are unaffected (their code did not change; not re-run). The 2026-12-28
+  full-run entry counted 28 once `SEZL` was set aside.
+- Stored validations on the live Mac are still on the earlier basis until they are re-run there.

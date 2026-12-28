@@ -16,3 +16,6 @@ the 100-name S&P tier and need changes in separate engines. The four whole-S&P-5
 traded under $1M in older years. Skew and kurtosis are not added to the report here.
 
 **Cost.** The first real run downloads as-traded bars for every name on those lists, inside the admitted FMP job.
+
+**Result.** Forecast direction PASS to FAIL; cross-sectional momentum FAIL to PASS (borderline, PBO 0.467); the other
+three unchanged. A floor-off control at the new commit matched the earlier full run exactly.

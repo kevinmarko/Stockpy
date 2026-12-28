@@ -73,3 +73,6 @@ rule). Code: `validation/liquidity_floor.py`; tests: `tests/test_validation_liqu
 - Still assumed: a held name can be left at the close on the day it drops below the floor, and fills cost what
   `TieredCostModel` says.
 - Not addressed: whether `SEZL`'s old bars are also wrongly adjusted.
+
+**Result under the rule** (all of `SEZL` still in the list): Sharpe 0.364, DSR 0.791, skew -0.30, kurtosis 6.85:
+**FAIL**. All five verdicts: `docs/VALIDATION_STRATEGY_FIX_LOG.md`, 2026-12-28 floor entry.
