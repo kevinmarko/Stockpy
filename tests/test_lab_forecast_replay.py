@@ -223,7 +223,7 @@ def test_only_origins_that_can_matter_are_refitted_and_the_scored_rows_are_uncha
     assert len(some) < len(every)
     rows = []
     for at in (every, some):
-        table = lf.f1_symbol(closes, dates, at, 5, lf.gjr_origin_path(closes, at))
+        table = lf.f1_symbol(closes, dates, at, 5, lf.gjr_origin_path(closes, dates, at))
         rows.append(table[table["date"].dt.year.isin(years)].reset_index(drop=True))
     pd.testing.assert_frame_equal(rows[0], rows[1], check_exact=True)
     assert rp.needed_origins(every, dates, [2030]) == []

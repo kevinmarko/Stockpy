@@ -161,3 +161,21 @@ re-read (with its own dated registration) has live data.
   are unchanged. When reading the result: the test's true false-positive rate is about 2% to 2.5% with the
   autocorrelation seen in simulation, so treat a p between 0.005 and 0.0167 as weak. The blend also won in simulation
   when GJR was the true model, because averaging reduces estimation noise. A win does not show that GJR is wrong.
+- 2026-12-27, method amendment (before any data was read; operator decision of 2026-12-27: match the live window).
+  **`gjr` is fitted on the last 504 CALENDAR days of closes, the origin day included (344 to 351 sessions), and no longer
+  on the last 504 closes.** Where the notes of 2026-12-23 say "504 closes", read this.
+  - **Why.** The baseline is meant to be the live estimate. The daemon and the advisory path both fit GJR on the bars
+    `data/bars_window.py::serving_lookback_days` serves, which is `BARS_BACKFILL_DAYS` = 504 calendar days (the live
+    setting since 2026-12-21; 400 before). The code comment "the daemon fetches two years" was wrong. Live reads a longer
+    history (504 bars) only as a fallback: with the bar store switched off, or on the advisory path when the store fails or
+    returns nothing.
+  - **What it changes.** `gjr`, and `blend` through it, in the replay and in the live shadow (which has written no row).
+    `har`, `ewma`, the metric, the test, α, the origins and the read date are unchanged. The window is a constant of the
+    study: a later settings change does not move it.
+  - **Measured on synthetic data only** (16 simulated names in each of two worlds, 149 origins, every 10th session, a
+    fixed 348 sessions standing in for the calendar window). The
+    two windows' 5-day variance forecasts differ by a median of 10% with constant GJR parameters and 9% with shifting
+    volatility levels. The longer window was the more accurate one: mean QLIKE 0.432 against 0.447, and 0.403 against 0.414.
+  - **When reading the result.** The live baseline is therefore easier to beat than the old one. In the constant world
+    `blend` beat it at p < 0.001, against p = 0.016 with 504 sessions, although GJR was the true model. A win may come
+    from the live window being short, not from GJR being the wrong model. Test a longer live window before replacing GJR.
