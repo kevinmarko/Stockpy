@@ -338,7 +338,8 @@ class TestSharedInputBuilder:
         assert a["trend_strength"] == 70.0
         assert a["current_price"] == a["Close"] == 10.0
         assert a["SMA_5"] == 10.0  # filled with the scoring price
-        assert a["rsi"] == 50.0 and a["RSI_2"] == 50.0  # documented neutral fill
+        assert a["rsi"] == 50.0  # documented neutral fill; the model inputs stay NaN
+        assert math.isnan(a["RSI_14"]) and math.isnan(a["RSI_2"])
         assert math.isnan(inputs.loc["BBB", "current_price"])  # not scored
         # No fetched fundamentals: "not reported", never the all-0.0 object.
         assert funds["AAA"].ticker == "AAA" and funds["AAA"].sector == "Unknown"

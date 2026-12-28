@@ -52,7 +52,8 @@ class RSI2MeanReversionSignal(SignalModule):
     # reading's follow-through tends to depend on. All are already computed
     # by AgenticForecastBackfiller.step_2_calculate_technical_features, so no
     # backfiller changes are needed for this module to train/infer.
-    meta_label_features = ["RSI_2", "SMA_5", "SMA_200", "Close", "RSI_14", "Vol_20"]
+    # Scale-free, full-day-independent columns only (docs/architecture/ml-and-reports.md).
+    meta_label_features = ["RSI_2", "RSI_14", "Vol_20"]
 
     def __init__(self, oversold_threshold: float = 10.0):
         self.oversold_threshold = oversold_threshold

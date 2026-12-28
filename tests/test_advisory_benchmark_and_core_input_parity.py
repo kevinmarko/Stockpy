@@ -86,8 +86,8 @@ def test_empty_technicals_keep_pipeline_nan_inputs():
     inputs = security_inputs_from_technicals({}, n_bars=20)
     for key in _NAN_WHEN_ABSENT:
         assert math.isnan(inputs[key]), key
-    # RSI_2 keeps its 50.0 fill (the pipeline's too).
-    assert inputs["rsi_2"] == 50.0
+    # RSI_2 is NaN too: a 50.0 fill would reach a meta-labeler as a reading.
+    assert math.isnan(inputs["rsi_2"])
     # A measured 0.0 is kept, never replaced.
     measured = security_inputs_from_technicals(
         {"MACD_Line": 0.0, "MACD_Signal": 0.0, "SMA_200": 0.0}, n_bars=300)

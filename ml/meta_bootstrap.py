@@ -47,6 +47,10 @@ Safety
 - **Live-feature-gated:** a deployable model trained on any feature the live
   row lacks (``check_feature_compatibility``) is refused too: those inputs
   could never be measured, so every name it judged would be sized at 0.
+- **Formula-gated (backfill models):** the check above compares names only, so
+  a backfill model not stamped with the current
+  ``ml.meta_labeling.FEATURE_DEFINITIONS`` is refused: it was trained on other
+  formulas under the same names.
 - Dead-letter resilient (CONSTRAINT #6): a load/register failure for one
   signal_id is logged and skipped — it NEVER crashes the advisory pipeline.
 - No fabricated behavior: a missing model registers nothing (registry stays
@@ -308,7 +312,7 @@ def bootstrap_meta_registry(
         return []
 
     try:
-        from ml.meta_labeling import MetaLabeler, global_meta_registry  # noqa: PLC0415
+        from ml.meta_labeling import FEATURE_DEFINITIONS, MetaLabeler, global_meta_registry  # noqa: PLC0415
     except Exception as exc:  # pragma: no cover — defensive
         logger.warning(
             "bootstrap_meta_registry: could not import ml.meta_labeling (%s) — "
@@ -451,6 +455,16 @@ def bootstrap_meta_registry(
                     "but its declared features are incompatible with the live row schema "
                     "(missing: %s) — leaving unregistered.",
                     signal_id, missing_features
+                )
+                continue
+
+            trained_on = getattr(labeler, "_feature_definitions", None)
+            if trained_on != FEATURE_DEFINITIONS:
+                logger.warning(
+                    "bootstrap_meta_registry: backfill meta-labeler for %r was trained "
+                    "on other feature definitions (%s, current %s) under the same "
+                    "names -- leaving unregistered until it is retrained.",
+                    signal_id, trained_on, FEATURE_DEFINITIONS,
                 )
                 continue
 

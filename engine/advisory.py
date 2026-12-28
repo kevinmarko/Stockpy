@@ -812,8 +812,8 @@ def security_inputs_from_technicals(tech: Dict[str, Any], *, n_bars: int) -> Dic
       NaN for these on short history): stops/ATR are used only when ``> 0``,
       macd_momentum and rsi2 treat NaN as "not measured", and a registered
       MetaLabeler trained on one reads NaN as unmeasured (size 0).
-    * RSI_2 keeps its 50.0 fill (the pipeline's too); NaN passes through and
-      a measured 0.0 is never replaced by a default.
+    * RSI_2 -- NaN when absent (the pipeline's too): rsi2 scores it 0 as it
+      did 50; a measured 0.0 is never replaced by a default.
     """
     nan = float("nan")
     roc_12m = _tech_num(tech, "ROC_12M", nan) if n_bars >= ROC_12M_MIN_BARS else nan
@@ -833,7 +833,7 @@ def security_inputs_from_technicals(tech: Dict[str, Any], *, n_bars: int) -> Dic
         "chandelier_short": nan,
         "roc_12m": roc_12m,
         "sma_200": _tech_num(tech, "SMA_200", nan),
-        "rsi_2": _tech_num(tech, "RSI_2", 50.0),
+        "rsi_2": _tech_num(tech, "RSI_2", nan),
         "sma_5": tech.get("SMA_5"),
         "roc_6m": _tech_num(tech, "ROC_6M", nan),
         "vol_20": tech.get("Vol_20"),

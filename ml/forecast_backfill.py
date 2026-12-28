@@ -55,8 +55,17 @@ import pandas as pd
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.metrics import classification_report, roc_auc_score
 
+try:  # the library processing_engine computes the live RSI with
+    import pandas_ta as ta  # type: ignore
+except ImportError:
+    import pandas_ta_classic as ta
+
 from path_confinement import is_confined
 from settings import settings
+
+#: The windows the live row uses for the features models here train on. Another
+#: window trains a different number under the same name, so step 7 refuses it.
+LIVE_FEATURE_WINDOWS = {"rsi_window": 14, "vol_short_window": 20, "vol_long_window": 50}
 
 logger = logging.getLogger("ML.ForecastBackfill")
 
@@ -442,12 +451,9 @@ class AgenticForecastBackfiller:
             df["Vol_20"] = df["Return"].rolling(window=self.vol_short_window).std() * np.sqrt(252)
             df["Vol_50"] = df["Return"].rolling(window=self.vol_long_window).std() * np.sqrt(252)
 
-            # RSI (14-day default)
-            delta = df["Close"].diff()
-            gain = (delta.where(delta > 0, 0.0)).rolling(window=self.rsi_window).mean()
-            loss = (-delta.where(delta < 0, 0.0)).rolling(window=self.rsi_window).mean()
-            rs = gain / (loss.replace(0.0, np.nan))
-            df["RSI_14"] = 100.0 - (100.0 / (1.0 + rs))
+            # RSI: the live Wilder RSI (processing_engine), not a simple mean.
+            # Live is fixed at 14 (LIVE_FEATURE_WINDOWS).
+            df["RSI_14"] = ta.rsi(df["Close"], length=self.rsi_window)
 
             # MACD (12, 26 default)
             ema_fast = df["Close"].ewm(span=self.macd_fast, adjust=False).mean()
@@ -473,15 +479,16 @@ class AgenticForecastBackfiller:
             # change) so training and live inference see the same feature definition.
             df["ROC_5"] = df["Close"].shift(1) / df["Close"].shift(6) - 1.0
             df["ROC_20"] = df["Close"].shift(1) / df["Close"].shift(21) - 1.0
+            # An EWMA vol, NOT the live GJR-GARCH fit (too slow to refit per
+            # row here). It only scales timeseries_momentum's score, whose
+            # sign alone is trained on; never declare it in a module's
+            # meta_label_features.
             daily_returns = df["Close"].pct_change().shift(1)
             ewma_var = daily_returns.pow(2).ewm(alpha=0.06, adjust=False).mean()
             df["GARCH_Vol"] = np.sqrt(ewma_var * 252.0)
             df["SMA_5"] = df["Close"].rolling(5).mean()
             df["SMA_200"] = df["Close"].rolling(200).mean()
-            delta = df["Close"].diff()
-            gain_2 = (delta.where(delta > 0, 0.0)).rolling(window=2).mean()
-            loss_2 = (-delta.where(delta < 0, 0.0)).rolling(window=2).mean()
-            df["RSI_2"] = 100.0 - (100.0 / (1.0 + gain_2 / loss_2.replace(0.0, np.nan)))
+            df["RSI_2"] = ta.rsi(df["Close"], length=2)
 
             if sneqr_enabled:
                 # PIT accrual_ratio/gross_profitability -- same merge_asof
@@ -1259,11 +1266,19 @@ class AgenticForecastBackfiller:
         eligible = getattr(settings, "META_LABELING_BACKFILL_ELIGIBLE_SIGNALS", [])
         active_and_eligible = set(self.active_strategies) & set(BACKFILL_ELIGIBLE_SIGNAL_IDS) & set(eligible)
 
+        other_windows = [f"{k}={getattr(self, k)}" for k, live in LIVE_FEATURE_WINDOWS.items()
+                         if getattr(self, k) != live]
+
         for signal_id in active_and_eligible:
             live_horizon = resolve_live_horizon(signal_id)
             model_key = f"{signal_id}_{live_horizon}d"
 
             if model_key not in self.models or model_key not in self._training_sets:
+                continue
+            if other_windows:
+                reason = f"feature_windows_differ_from_live:{','.join(other_windows)}"
+                logger.warning("Backfill meta-labeler %s not registered: %s", model_key, reason)
+                self.metrics.setdefault(model_key, {}).update(registered=False, skip_reason=reason)
                 continue
 
             X, y, dates, features = self._training_sets[model_key]

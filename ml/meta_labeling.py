@@ -102,6 +102,14 @@ def build_meta_label_target(
     return correct.astype(int)
 
 
+#: Which feature formulas a pre-fitted model was trained on. Column names alone
+#: cannot tell (``ml.meta_bootstrap.check_feature_compatibility``), so change
+#: this whenever a trained feature's formula changes: older backfill models are
+#: then refused until retrained. "live_wilder_rsi": RSI_14 / RSI_2 are the live
+#: Wilder RSI, and no feature is an EWMA GARCH_Vol, a price level or Vol_Ratio.
+FEATURE_DEFINITIONS = "live_wilder_rsi"
+
+
 def _measured_rows(X: pd.DataFrame) -> np.ndarray:
     """Boolean mask of the rows whose every feature is a finite number."""
     return np.isfinite(X.to_numpy(dtype=float)).all(axis=1)
@@ -142,6 +150,7 @@ class MetaLabeler(Model):
         self._feature_names: list[str] = []
         self._last_trained: Optional[datetime] = None
         self._n_train_samples: int = 0
+        self._feature_definitions: Optional[str] = None
 
     # ── Model ABC implementation ──────────────────────────────────────────────
 
@@ -309,7 +318,8 @@ class MetaLabeler(Model):
         retrain_freq_days: int = 30,
         trained_at: Optional[datetime] = None,
     ) -> "MetaLabeler":
-        """Wrap a pre-fitted sklearn/lightgbm classifier directly."""
+        """Wrap a pre-fitted sklearn/lightgbm classifier directly, stamped with
+        the current ``FEATURE_DEFINITIONS``."""
         obj = cls(
             signal_id=signal_id,
             lgbm_params=lgbm_params,
@@ -318,6 +328,7 @@ class MetaLabeler(Model):
         obj._model = model
         obj._feature_names = feature_names
         obj._n_train_samples = n_train_samples
+        obj._feature_definitions = FEATURE_DEFINITIONS
         obj._last_trained = trained_at or datetime.now()
         return obj
 
