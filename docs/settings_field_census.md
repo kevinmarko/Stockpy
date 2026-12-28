@@ -4,7 +4,7 @@
 > `scripts/measure_settings_census.py` and re-derived on each run. Regenerate with:
 > `python3 scripts/measure_settings_census.py --write`
 
-- Measured at commit: `c787a377334636dd2ccfe0063bcc41696a915793`
+- Measured at commit: `037f6a5c97772baf95a0284b1d2e5afc1c91e92a`
 - Machine-readable companion: [`settings_field_census.json`](settings_field_census.json)
 - Prose triage of these findings: [`settings_partition_notes.md`](settings_partition_notes.md)
 
@@ -545,7 +545,7 @@ The key is not a literal, so no static analysis can attribute these to a field n
 | `llm/status_store.py:212` | `getattr(settings, attr, None)` |
 | `observability/data_health.py:585` | `getattr(settings, name)` |
 | `pilots/experiments.py:195` | `getattr(settings, name, None)` |
-| `pilots/lab_scoreboard.py:1095` | `getattr(_s, name, None)` |
+| `pilots/lab_scoreboard.py:1097` | `getattr(_s, name, None)` |
 | `pipeline/production_steps.py:3456` | `getattr(settings, name, None)` |
 | `runtime_flags_writer.py:969` | `getattr(settings_module.settings, key, None)` |
 | `runtime_flags_writer.py:978` | `getattr(settings_module.settings, key, None)` |

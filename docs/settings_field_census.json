@@ -1,6 +1,6 @@
 {
   "meta": {
-    "git_commit": "c787a377334636dd2ccfe0063bcc41696a915793",
+    "git_commit": "037f6a5c97772baf95a0284b1d2e5afc1c91e92a",
     "generator": "scripts/measure_settings_census.py"
   },
   "field_types": {
@@ -4242,7 +4242,7 @@
         },
         {
           "file": "pilots/lab_scoreboard.py",
-          "line": 1095,
+          "line": 1097,
           "expr": "getattr(_s, name, None)"
         },
         {
