@@ -41,6 +41,20 @@ from scripts.refresh_validations import (
 )
 
 
+@pytest.fixture(autouse=True)
+def _liquid_dollar_volume(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every name trades $100M a day, so synthetic-price tests never open the bar
+    store (the liquidity floor is tested in test_validation_liquidity_floor.py)."""
+    if request.node.get_closest_marker("network"):
+        return
+    import scripts.refresh_validations as rv
+
+    def _liquid(tickers, first_date, last_date, *, force=False):
+        return pd.DataFrame(100e6, index=pd.bdate_range("1998-01-01", "2030-12-31"), columns=list(tickers))
+
+    monkeypatch.setattr(rv, "_load_dollar_volume", _liquid)
+
+
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------

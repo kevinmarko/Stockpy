@@ -59,6 +59,19 @@ trials — distinct from any single strategy's own within-strategy DSR/PBO
 gates above, which do not account for testing ~17 modules independently."""
 
 # ---------------------------------------------------------------------------
+# Liquidity floor (what a backtest may hold)
+# ---------------------------------------------------------------------------
+MIN_MEDIAN_DOLLAR_VOLUME: float = 1_000_000.0
+"""A backtest may hold a name only while its median daily dollar volume
+(as-traded close x as-traded volume) is at least this. Chosen by the operator on
+2026-12-28, before any result under the rule was seen. A research setting: do not
+tune it until a strategy passes. See ``validation/liquidity_floor.py``."""
+DOLLAR_VOLUME_WINDOW: int = 20
+"""Sessions in the liquidity floor's median."""
+DOLLAR_VOLUME_MIN_SESSIONS: int = 15
+"""Measured sessions the window needs; fewer and the name is not eligible."""
+
+# ---------------------------------------------------------------------------
 # Universe coverage gate (cross-sectional strategies)
 # ---------------------------------------------------------------------------
 MIN_UNIVERSE_COVERAGE_PCT: float = 0.90

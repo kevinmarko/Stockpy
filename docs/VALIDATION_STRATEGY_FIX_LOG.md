@@ -4676,3 +4676,9 @@ after `3acf7be3` are not included.
 
 All seven `signal_replay` strategies lost about 0.10 to 0.14 Sharpe, in line with the measured turnover of 0.174 a day
 against the registered 0.06. No threshold was changed.
+
+## 2026-12-28 — $1M median dollar-volume floor on long-list backtests: PENDING re-run
+
+`forecast_direction_arima_hw`, `cross_sectional_momentum`, `relative_strength_xsec`, `multifactor_lowvol_size` and
+`macro_regime_pit` now hold a name only while its 20-session median dollar volume is at least $1,000,000. Threshold set
+before any result under it; no gate threshold changed. Results stored before this entry are on the old basis.

@@ -291,3 +291,6 @@ A missing or fallback forecast is a missing-input placeholder (`is_missing_input
 A full re-run showed Sharpe 0.677 and DSR 0.989. Removing one symbol, `SEZL`, whose packaged bars include closes on
 zero to a few thousand shares, gives Sharpe 0.408 and DSR 0.817: **FAIL**. The adapter does not look at volume. See
 [`../known_issues/thin_volume_bars_forecast_direction_2026_12.md`](../known_issues/thin_volume_bars_forecast_direction_2026_12.md).
+
+The backtest now holds a name only above a $1M median dollar volume (2026-12-28,
+`validation/liquidity_floor.py`). Re-run under the rule: pending.

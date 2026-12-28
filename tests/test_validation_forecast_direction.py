@@ -35,6 +35,7 @@ from dotenv import dotenv_values
 
 import settings as settings_module
 
+import scripts.refresh_validations as refresh_validations
 from scripts.refresh_validations import (
     FORECAST_DIRECTION_CURATED_UNIVERSE,
     FORECAST_DIRECTION_HORIZON_DAYS,
@@ -54,6 +55,21 @@ def _synthetic_closes(tickers, n_days: int = 90, start: str = "2023-01-01", seed
         rets = rng.normal(drift, vol, n_days)
         data[t] = 150.0 * np.cumprod(1 + rets)
     return pd.DataFrame(data, index=idx)
+
+
+@pytest.fixture(autouse=True)
+def _liquid_dollar_volume(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every name trades $100M a day, so the offline tests never open the bar
+    store. The network test keeps the real loader; the floor itself is tested in
+    ``tests/test_validation_liquidity_floor.py``."""
+    if request.node.get_closest_marker("network"):
+        return
+
+    def _liquid(tickers, first_date, last_date, *, force=False):
+        idx = pd.bdate_range("2004-06-01", "2026-12-31")
+        return pd.DataFrame(100e6, index=idx, columns=list(tickers))
+
+    monkeypatch.setattr(refresh_validations, "_load_dollar_volume", _liquid)
 
 
 # ---------------------------------------------------------------------------

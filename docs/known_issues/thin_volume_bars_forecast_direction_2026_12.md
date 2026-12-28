@@ -1,7 +1,7 @@
 # A backtest passed on prices nobody could have traded (`forecast_direction_arima_hw`, 2026-12)
 
-**Status:** Found 2026-12-28; **not fixed**. Severity 2 (wrong validation numbers). No order, size or live score
-changes. A fix is planned, not built: `.claude/thin_volume_bars_filter_implementation_plan.md`.
+**Status:** Found 2026-12-28; **fixed in the backtest the same day** (see "Fix" below). Severity 2 (wrong validation
+numbers). No order, size or live score changes. Plan: `.claude/thin_volume_bars_filter_implementation_plan.md`.
 
 ## What happened
 
@@ -54,3 +54,22 @@ returns the same 0.677 Sharpe would score about 0.93 instead of 0.989.
 ## Lesson
 
 Check the shape of a result before believing its verdict. A kurtosis in the hundreds is a reason to look at the data.
+
+## Fix (2026-12-28)
+
+A backtest may hold a name only while the median dollar volume of the 20 sessions up to the decision close is at least
+$1,000,000 (`validation/thresholds.py::MIN_MEDIAN_DOLLAR_VOLUME`, chosen by the operator before any result under the
+rule). Code: `validation/liquidity_floor.py`; tests: `tests/test_validation_liquidity_floor.py`.
+
+- Dollar volume is as-traded close x as-traded volume, both from the bar store's `non-split-adjusted` series. An adjusted
+  close times a raw volume is wrong by the split factor (`SEZL`'s 1-for-38 split would have inflated old days 38 times).
+- A median, not a mean: one large print after days of no trading does not qualify a name.
+- Fail closed: a name with fewer than 15 measured sessions in the 20 is not held. If volume is measured for under 90% of
+  a list, the strategy fails to validate.
+- Covered: `forecast_direction_arima_hw`, `cross_sectional_momentum`, `relative_strength_xsec`,
+  `multifactor_lowvol_size`, `macro_regime_pit`.
+- **Not covered:** the 100-name S&P tier (signal replay, paper rules, `sector_quality_rank`, `lgbm_ranker`) and the
+  fixed large-cap and SPY books.
+- Still assumed: a held name can be left at the close on the day it drops below the floor, and fills cost what
+  `TieredCostModel` says.
+- Not addressed: whether `SEZL`'s old bars are also wrongly adjusted.
