@@ -11,6 +11,11 @@ upside)". That is the F3 naive gate working as designed (no model has yet beaten
 forecast by the required margin), not a crash. The fixes below make what the gate scores honest and
 make the long-horizon bands calibratable. None of them forces a model past the gate.
 
+**Label (2026-12-28):** the discovery scans of 12-24, 12-25 and 12-28 still read "0.0% upside" on every
+name. `engine/advisory.py::_build_rationale` now names a stand-in forecast as "no 30-day forecast" with the
+reason, and the MCP `get_recommendation` / `trigger_forecasting` line says "none (stand-in $X, not a
+prediction; scored as neutral)". Wording only: the price, `forecast_30d_pct`, scores and actions are unchanged.
+
 ## The five findings
 
 | # | Where | Defect | Fix |
