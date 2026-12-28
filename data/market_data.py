@@ -167,6 +167,11 @@ class Quote:
     # Quick Trade then apply their own, stricter fallback rule. Not part of
     # equality.
     replaces_frozen: bool = field(default=False, compare=False, repr=False)
+    # True when ``price`` is the provider's previous close because it had no last
+    # price (yfinance only). Fine to display (``is_stale`` is True), never a live
+    # price to decide on: the advisory uses the stored close instead. Not part of
+    # equality.
+    from_previous_close: bool = field(default=False, compare=False, repr=False)
 
 
 # ---------------------------------------------------------------------------
@@ -404,6 +409,7 @@ class YFinanceProvider(MarketDataProvider):
                 is_stale=True,   # yfinance is always considered delayed
                 source=self.SOURCE,
                 timestamp_unavailable_reason=ts_reason,
+                from_previous_close=from_previous_close,
             )
         except MarketDataError:
             raise

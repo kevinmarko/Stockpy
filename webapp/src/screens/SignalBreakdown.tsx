@@ -92,8 +92,8 @@ function Breakdown({ d }: { d: SignalBreakdownData }) {
 
       {modules.length === 0 ? (
         <div className="empty" style={{ padding: "var(--s-6)" }}>
-          No signal modules ran for {d.symbol} yet — this symbol has no bars in the
-          store. Run the pipeline, then reload.
+          No signal modules ran for {d.symbol} yet — this symbol has no usable price
+          or its newest daily bar is missing. Run the pipeline, then reload.
         </div>
       ) : (
         <section className="card card-pad" style={{ display: "flex", flexDirection: "column", height: "100%", padding: 0 }}>

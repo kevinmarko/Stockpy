@@ -10,11 +10,12 @@ was taken as it came. Both produced sized BUY / SELL recommendations labelled
 from __future__ import annotations
 
 import unittest.mock as mock
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
 
-from data.market_data import Quote
+from data.market_data import Quote, YFinanceProvider
 from execution import queue_builder as qb
 from tests.test_advisory import (
     _MOCK_TECH,
@@ -55,7 +56,7 @@ def _market(*, quote=None, last_close=None):
     return market
 
 
-def _evaluate(market, *, signal="STRONG BUY", position=None, **kw):
+def _evaluate(market, *, signal="STRONG BUY", position=None, forecast=110.0, **kw):
     """Real evaluate() with every input that would let it size a BUY or issue a SELL."""
     from engine.advisory import evaluate
     from transactions_store import TransactionsStore
@@ -67,7 +68,7 @@ def _evaluate(market, *, signal="STRONG BUY", position=None, **kw):
          mock.patch("engine.advisory.aggregate_kelly_lower_bound",
                     return_value=(0.04, 40, 40, "kelly_lower_bound")):
         MockPE.return_value.calculate_technical_metrics.return_value = {"TEST": _MOCK_TECH}
-        MockFE.return_value.generate_forecast.return_value = {"Forecast_30": 110.0}
+        MockFE.return_value.generate_forecast.return_value = {"Forecast_30": forecast}
         MockG.return_value.estimate_gjr_garch_volatility_term_structure.return_value = {
             h: 0.18 for h in (1, 10, 30, 60, 90)
         }
@@ -118,6 +119,42 @@ def test_unusable_quote_is_never_labelled_live_quote(quote):
 def test_final_guard_rejects_a_non_finite_price_from_any_source(close):
     with patch("engine.advisory._latest_bar_close", return_value=(close, "2026-01-02")):
         _assert_no_price_hold(_evaluate(_market()))
+
+
+def _yahoo_market(*, last_price, previous_close=90.0, last_close=None):
+    """The market when FMP is down: the quote comes from the real Yahoo provider."""
+    ticker = mock.MagicMock()
+    ticker.fast_info = SimpleNamespace(
+        last_price=last_price, previous_close=previous_close, bid=None, ask=None,
+    )
+    with patch("yfinance.Ticker", return_value=ticker):
+        quote = YFinanceProvider().get_latest_quote("TEST")
+    market = _market(quote=100.0, last_close=last_close)
+    market.get_latest_quote.return_value = quote
+    return market
+
+
+@pytest.mark.parametrize("live_quote", [True, False])
+@pytest.mark.parametrize("last_price", [None, _NAN])
+def test_yahoo_previous_close_is_not_a_live_quote(last_price, live_quote):
+    """The newest stored close prices the name: it can be a session newer than the previous close."""
+    market = _yahoo_market(last_price=last_price)
+    rec = _evaluate(market, live_quote=live_quote)
+    assert rec.price_source == "bar_close"
+    assert rec.price_as_of == str(market.get_intraday_bars.return_value.index[-1].date())
+    if live_quote:
+        assert rec.data_quality == "PARTIAL"
+
+
+@pytest.mark.parametrize("live_quote", [True, False])
+def test_yahoo_previous_close_and_no_stored_close_is_an_unsized_hold(live_quote):
+    market = _yahoo_market(last_price=None, last_close=_NAN)
+    _assert_no_price_hold(_evaluate(market, live_quote=live_quote))
+
+
+def test_control_yahoo_last_price_is_still_a_stale_live_quote():
+    rec = _evaluate(_yahoo_market(last_price=100.0))
+    assert (rec.price_source, rec.data_quality) == ("live_quote", "STALE")
 
 
 def test_a_recommendation_built_without_a_price_source_is_not_live():
@@ -172,3 +209,34 @@ class TestQueueRefuses:
     def test_nan_quote_with_a_good_close_is_never_placeable(self, live_cap, held):
         rec = self._rec(_market(quote=_NAN), held=held)
         assert all(not i["allow_place"] for i in self._intents(rec, held=held))
+
+    @pytest.mark.parametrize("held", [False, True], ids=["buy", "held-sell"])
+    @pytest.mark.parametrize("last_price,placeable", [(None, False), (100.0, True)],
+                             ids=["previous-close", "control-last-price"])
+    def test_yahoo_previous_close_is_refused_by_its_label(
+        self, live_cap, monkeypatch, held, last_price, placeable
+    ):
+        """Both conviction discounts are off, so only the price label can refuse."""
+        import engine.advisory
+
+        monkeypatch.setitem(engine.advisory.CONFIG, "conviction_partial_multiplier", 1.0)
+        monkeypatch.setitem(engine.advisory.CONFIG, "conviction_stale_multiplier", 1.0)
+        rec = self._rec(_yahoo_market(last_price=last_price), held=held)
+        (intent,) = self._intents(rec, held=held)
+        assert intent["allow_place"] is placeable
+        assert any("decision_price_not_live" in r for r in intent["gate_reasons"]) is not placeable
+
+    @pytest.mark.parametrize("last_price,queued", [(None, []), (100.0, [True])],
+                             ids=["previous-close", "control-last-price"])
+    def test_loss_exit_on_a_yahoo_previous_close_is_not_placeable(self, live_cap, last_price, queued):
+        """The case that was placeable with nothing switched off: a held loser with a bearish
+        forecast turns a STRONG BUY into a SELL that keeps its 0.85 conviction, and 0.85 x 0.8
+        (stale) = 0.68 clears the 0.65 SELL floor."""
+        position = _StubPortfolioPosition(
+            symbol="TEST", quantity=10.0, average_cost=130.0, current_price=100.0,
+            market_value=1_000.0, unrealized_pl=-300.0, unrealized_pl_pct=-23.0,
+            dividends_received=0.0, name="Test Corp",
+        )
+        rec = _evaluate(_yahoo_market(last_price=last_price), position=position, forecast=60.0)
+        assert rec.action == "SELL"
+        assert [i["allow_place"] for i in self._intents(rec, held=True)] == queued

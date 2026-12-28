@@ -1075,6 +1075,10 @@ def evaluate(
             price = _usable_price(quote.price)
             if price is None:
                 raise MarketDataError(f"quote has no usable price ({quote.price!r})")
+            # Yahoo's stand-in when it has no last price. It can be a session older than
+            # the stored close, so that is used instead (labelled "bar_close").
+            if getattr(quote, "from_previous_close", False) is True:
+                raise MarketDataError("no live price, only the provider's previous close")
             current_price = price
             is_stale = quote.is_stale
             price_source = "live_quote"

@@ -40,10 +40,9 @@ A newest bar with no close is a real input: since
 
 A held symbol with no price now gets no advisory exit that cycle and is evaluated again next cycle.
 
-## Not covered
+## Follow-up
 
-The yfinance provider returns `previous_close` as a quote when there is no last price
-(`YFinanceProvider.get_latest_quote`), so the advisory still labels that `"live_quote"`, with the
-quote marked stale.
+The yfinance provider's `previous_close` fallback was still labelled `"live_quote"` here. Fixed the same day:
+[`previous_close_labelled_live_2026_12.md`](previous_close_labelled_live_2026_12.md).
 
 Tests: `tests/test_advisory_no_price.py`.
