@@ -292,7 +292,7 @@
       "rules": []
     }
   ],
-  "files_scanned": 568,
+  "files_scanned": 570,
   "generator": "scripts/settings_liveness.py",
   "live_safe": [
     "ADVISORY_LIVE_QUOTE_CANDIDATES_ONLY",
@@ -743,7 +743,7 @@
   ],
   "poisoned_dynamic_sites": [],
   "read_forms": {
-    "attr": 1108,
+    "attr": 1110,
     "factory_param": 4,
     "getattr_const": 535,
     "os_environ": 2
