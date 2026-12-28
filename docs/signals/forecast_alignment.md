@@ -285,3 +285,9 @@ unions the live watchlist, which discovery auto-watch has grown since 2026-12-01
 ## Module paper sleeve (`module/forecast_alignment`)
 
 A missing or fallback forecast is a missing-input placeholder (`is_missing_input`), so it never reaches the score panel or the sleeve. When every name is a placeholder the module has no rows at all (live: no rows on recent days; 0 positives on 2026-11-20..24 while placeholders were still recorded). The likely cause, to confirm on the live dashboard: with `FORECAST_NAIVE_GATE_ENABLED` (default True) the gate admitted no component model, the published forecast is naive and `Forecast_30_Is_Fallback` is True (`Forecast_30_Gated_Naive` says so per row). That is an honest "no model view", not a wiring bug. Since 2026-11-30 the sleeve's skip reason names it: "no scores this cycle: N of N outputs were missing-input placeholders: '0pts: No usable forecast (missing or fallback); neutral'" (payload `unscored`).
+
+### 2026-12-28: a pass that came from untradeable prices (not recorded as a pass)
+
+A full re-run showed Sharpe 0.677 and DSR 0.989. Removing one symbol, `SEZL`, whose packaged bars include closes on
+zero to a few thousand shares, gives Sharpe 0.408 and DSR 0.817: **FAIL**. The adapter does not look at volume. See
+[`../known_issues/thin_volume_bars_forecast_direction_2026_12.md`](../known_issues/thin_volume_bars_forecast_direction_2026_12.md).
