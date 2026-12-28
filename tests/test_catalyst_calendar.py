@@ -319,7 +319,9 @@ class TestCli:
         assert cc.main(["--queue", str(tmp_path / "missing.json"), "--json"]) == 2
         assert "queue unreadable" in json.loads(capsys.readouterr().out)["error"]
 
-    def test_rh_earnings_flag(self, fmp_ok, tmp_path, capsys):
+    def test_rh_earnings_flag(self, fmp_ok, tmp_path, capsys, monkeypatch):
+        # main() has no --now: pin its market date to the fixtures' clock.
+        monkeypatch.setattr(cc, "market_today", lambda now=None: NOW.date())
         p = tmp_path / "earnings.json"
         p.write_text(json.dumps({"AAPL": "2026-11-21"}))
         assert cc.main(["--symbols", "AAPL", "--rh-earnings", str(p), "--json"]) == 0

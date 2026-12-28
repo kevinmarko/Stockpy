@@ -51,8 +51,10 @@ def get_vbt_costs(market_cap: Optional[float] = None) -> Tuple[float, float]:
         model = TieredCostModel()
         tier = model.get_liquidity_tier(market_cap)
         spread_bps = model.spread_bps_by_liquidity[tier]
-        # fees = half-spread + average sell-side reg fee (1.39 bps)
-        fees_pct = ((spread_bps / 2.0) + 1.39) / 10000.0
+        # VectorBT charges both sides alike, so the sell-only SEC fee is halved.
+        # The FINRA TAF is per share and negligible in percentage terms: omitted.
+        sec_bps_per_side = model.sec_fee_rate * 10000.0 / 2.0
+        fees_pct = ((spread_bps / 2.0) + sec_bps_per_side) / 10000.0
         slippage_pct = model.slippage_bps_market_order / 10000.0
         return fees_pct, slippage_pct
     except Exception as e:
@@ -162,7 +164,10 @@ class InstitutionalStrategy(bt.Strategy):
         ('fast_ma', 15),
         ('slow_ma', 50),
         ('atr_period', 14),
-        ('risk_per_trade', 0.02) # Risk 2% of capital per trade
+        ('risk_per_trade', 0.02), # Risk 2% of capital per trade
+        # Cash held back for the next open trading above the signal close;
+        # a larger gap is margin-rejected (no trade) rather than over-bought.
+        ('gap_allowance', 0.05),
     )
 
     def __init__(self):
@@ -171,6 +176,18 @@ class InstitutionalStrategy(bt.Strategy):
         self.crossover = bt.indicators.CrossOver(self.fast_ma, self.slow_ma)
         self.atr = bt.indicators.ATR(self.data, period=self.params.atr_period)
         self.order = None
+        self.stop_order = None
+        self.stop_distance = None
+
+    def _place_stop(self, entry_price):
+        # Sent from next(), once the position exists and only on a bar without an
+        # exit: backtrader cannot cancel an order on the bar it was sent, so a
+        # stop placed on the fill bar could fill next to the exit and open a short.
+        self.stop_order = self.sell(
+            size=self.position.size,
+            exectype=bt.Order.Stop,
+            price=entry_price - self.stop_distance,
+        )
 
     def notify_order(self, order):
         if order.status in [order.Submitted, order.Accepted]:
@@ -181,6 +198,11 @@ class InstitutionalStrategy(bt.Strategy):
             elif order.issell():
                 print(f"SELL EXECUTED: Price: {order.executed.price:.2f}, Cost: {order.executed.value:.2f}, Comm: {order.executed.comm:.2f}")
             self.bar_executed = len(self)
+        if self.stop_order is not None and order.ref == self.stop_order.ref:
+            self.stop_order = None
+            return
+        if self.order is None or order.ref != self.order.ref:
+            return  # e.g. the cancel notice of a stop the crossover exit replaced
         self.order = None
 
     def next(self):
@@ -195,8 +217,14 @@ class InstitutionalStrategy(bt.Strategy):
                 risk_amount = self.broker.getvalue() * self.params.risk_per_trade
                 stop_distance = self.atr[0] * 2.0 # 2 ATR Stop Loss
                 size = int(risk_amount / stop_distance) if stop_distance > 0 else 0
-                
+
+                # A quiet name's risk size can cost more than the account holds.
+                price = self.data.close[0] * (1.0 + self.params.gap_allowance)
+                unit_cost = price + self.broker.getcommissioninfo(self.data).getcommission(1, price)
+                size = min(size, max(int(self.broker.getcash() // unit_cost), 0))
+
                 if size > 0:
+                    self.stop_distance = stop_distance
                     print(f"SIGNAL: BUY Created at close {self.data.close[0]:.2f}. Stop Loss planned at {self.data.close[0] - stop_distance:.2f}")
                     self.order = self.buy(size=size)
         
@@ -204,7 +232,13 @@ class InstitutionalStrategy(bt.Strategy):
         else:
             if self.crossover < 0: # Fast crosses below Slow
                 print(f"SIGNAL: SELL Created at close {self.data.close[0]:.2f}")
+                if self.stop_order is not None:
+                    self.cancel(self.stop_order)
+                    self.stop_order = None
                 self.order = self.sell(size=self.position.size)
+            elif self.stop_order is None:
+                # First bar held, or the last exit or stop was refused.
+                self._place_stop(self.position.price)
 
 def run_backtrader_simulation(dataframe: pd.DataFrame, market_cap: Optional[float] = None):
     """Executes the Backtrader engine with slippage and commission.

@@ -10698,11 +10698,12 @@ class GravityAIAuditor:
 
             # ── Check 2: report_date on/before decision_date -> PASS ─────────
             r_pass = _pf.audit_fundamentals_snapshot(
-                "AAPL", "2024-02-01", {"mostRecentQuarter": _epoch70(_date70(2024, 1, 1))}
+                "AAPL", "2024-02-01", {"mostRecentQuarter": _epoch70(_date70(2024, 1, 1))},
+                row_as_of="2024-02-01",
             )
             c2 = r_pass.verdict == "PASS" and r_pass.passed is True
             audit["checks"].append({
-                "check": "report_date on/before decision_date -> PASS",
+                "check": "report_date on/before decision_date, cached by then -> PASS",
                 "passed": c2,
             })
             all_pass = all_pass and c2

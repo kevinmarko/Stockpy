@@ -3,6 +3,7 @@ import json
 import math
 import sqlite3
 from datetime import date, datetime, timezone
+from zoneinfo import ZoneInfo
 
 import numpy as np
 import pandas as pd
@@ -233,7 +234,11 @@ def _dump(path):
 
 
 @pytest.fixture
-def db(tmp_path):
+def db(tmp_path, monkeypatch):
+    # run(today=TODAY) sizes the bar lookback from TODAY, but the store counts it
+    # back from its own clock seam: pin that to the same day.
+    now_et = datetime(TODAY.year, TODAY.month, TODAY.day, 12, 0, tzinfo=ZoneInfo("America/New_York"))
+    monkeypatch.setattr("data.historical_store._now_et", lambda: now_et)
     path = tmp_path / "replay.db"
     url = f"sqlite:///{path}"
     store = PaperAccountStore(db_url=url)

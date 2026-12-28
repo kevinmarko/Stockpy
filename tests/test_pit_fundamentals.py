@@ -47,7 +47,7 @@ def _epoch(d: date) -> float:
 class TestPassVerdict:
     def test_report_date_before_decision_date_passes(self):
         payload = {"mostRecentQuarter": _epoch(date(2024, 1, 1))}
-        result = audit_fundamentals_snapshot("AAPL", "2024-02-01", payload)
+        result = audit_fundamentals_snapshot("AAPL", "2024-02-01", payload, row_as_of="2024-02-01")
         assert result.verdict == "PASS"
         assert result.passed is True
         assert result.report_date == "2024-01-01"
@@ -57,14 +57,14 @@ class TestPassVerdict:
         """The boundary case: report_date == decision_date is knowable
         (public as of that date), not look-ahead."""
         payload = {"mostRecentQuarter": _epoch(date(2024, 2, 1))}
-        result = audit_fundamentals_snapshot("AAPL", "2024-02-01", payload)
+        result = audit_fundamentals_snapshot("AAPL", "2024-02-01", payload, row_as_of="2024-02-01")
         assert result.verdict == "PASS"
 
     def test_iso_string_report_date_field_passes(self):
         """Platform-added report_date column (persisted by HistoricalStore)
         is an ISO date string, not an epoch timestamp."""
         payload = {"report_date": "2024-01-15"}
-        result = audit_fundamentals_snapshot("MSFT", "2024-02-01", payload)
+        result = audit_fundamentals_snapshot("MSFT", "2024-02-01", payload, row_as_of="2024-02-01")
         assert result.verdict == "PASS"
         assert result.report_date_source_key == "report_date"
 
@@ -249,17 +249,17 @@ class TestDecisionDateTypes:
 
     def test_accepts_date_object(self):
         payload = {"mostRecentQuarter": _epoch(date(2024, 1, 1))}
-        result = audit_fundamentals_snapshot("AAPL", date(2024, 2, 1), payload)
+        result = audit_fundamentals_snapshot("AAPL", date(2024, 2, 1), payload, row_as_of="2024-01-15")
         assert result.verdict == "PASS"
 
     def test_accepts_datetime_object(self):
         payload = {"mostRecentQuarter": _epoch(date(2024, 1, 1))}
-        result = audit_fundamentals_snapshot("AAPL", datetime(2024, 2, 1, 9, 30), payload)
+        result = audit_fundamentals_snapshot("AAPL", datetime(2024, 2, 1, 9, 30), payload, row_as_of="2024-01-15")
         assert result.verdict == "PASS"
 
     def test_accepts_pandas_timestamp(self):
         payload = {"mostRecentQuarter": _epoch(date(2024, 1, 1))}
-        result = audit_fundamentals_snapshot("AAPL", pd.Timestamp("2024-02-01"), payload)
+        result = audit_fundamentals_snapshot("AAPL", pd.Timestamp("2024-02-01"), payload, row_as_of="2024-01-15")
         assert result.verdict == "PASS"
 
 
@@ -283,7 +283,7 @@ class TestFormatSummary:
 
     def test_format_summary_counts_verdicts(self):
         results = [
-            audit_fundamentals_snapshot("AAPL", "2024-02-01", {"mostRecentQuarter": _epoch(date(2024, 1, 1))}),
+            audit_fundamentals_snapshot("AAPL", "2024-02-01", {"mostRecentQuarter": _epoch(date(2024, 1, 1))}, row_as_of="2024-01-15"),
             audit_fundamentals_snapshot("MSFT", "2024-02-01", {"mostRecentQuarter": _epoch(date(2024, 3, 1))}),
             audit_fundamentals_snapshot("GOOG", "2024-02-01", {}),
         ]
@@ -367,8 +367,9 @@ class TestHistoricalStoreIntegration:
 
     def test_audit_from_historical_store_pass(self, tmp_path):
         store = self._make_store(tmp_path)
-        raw = {"mostRecentQuarter": _epoch(date(2024, 1, 1))}
-        store._upsert_fundamentals("AAPL", {"pe_ratio": 20.0}, raw, source="test")
+        store.upsert_fundamentals_pit(
+            "AAPL", {"pe_ratio": 20.0}, {}, report_date="2024-01-15", source="edgar"
+        )
 
         result = audit_from_historical_store(store, "AAPL", "2024-02-01")
         assert result.verdict == "PASS"

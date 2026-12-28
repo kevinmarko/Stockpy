@@ -261,7 +261,7 @@ def test_signal_influence_default_loader_reads_read_only(tmp_path, monkeypatch):
         return real(url, readonly=readonly)
 
     monkeypatch.setattr(sps, "SignalScorePanelStore", spy)
-    env = rd.build_signal_influence(weights={"wide": 1.0, "const_pos": 1.0})
+    env = rd.build_signal_influence(weights={"wide": 1.0, "const_pos": 1.0}, now=NOW)
     assert opened == [True] and env["available"] is True and env["sample"]["n"] == 180
 
 

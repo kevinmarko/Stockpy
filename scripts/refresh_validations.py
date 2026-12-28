@@ -446,7 +446,7 @@ def _build_rsi2_adapter(
 
     if return_positions:
         return {"RSI2_Gated": gated_pos.loc[valid_idx]}
-    gated_ret = (gated_pos.shift(1) * daily_ret).fillna(0.0).loc[valid_idx]
+    gated_ret = _with_turnover((gated_pos.shift(1) * daily_ret).fillna(0.0).loc[valid_idx], gated_pos.shift(1))
 
     precomputed = {"RSI2_Gated": gated_ret}
     return X, y, precomputed
@@ -528,7 +528,7 @@ def _build_tsmom_adapter(
         vol_scalar = np.minimum(1.0, target_vol / vol_safe)
         sign_val = np.sign(roc.values)
         score = pd.Series(sign_val * vol_scalar, index=valid_idx)
-        ret = (score.shift(1) * y).fillna(0.0)
+        ret = _with_turnover((score.shift(1) * y).fillna(0.0), score.shift(1))
         variant = f"TSMOM_{roc_col}_vol{int(target_vol * 100)}pct"
         precomputed[variant] = ret
         positions[variant] = score
@@ -587,9 +587,9 @@ def _build_macd_adapter(
             "MACD_TrendFilter": trend.loc[valid_idx],
         }
     precomputed = {
-        "MACD_LongOnly": (long_only.shift(1) * daily_ret).fillna(0.0).loc[valid_idx],
-        "MACD_LongShort": (long_short.shift(1) * daily_ret).fillna(0.0).loc[valid_idx],
-        "MACD_TrendFilter": (trend.shift(1) * daily_ret).fillna(0.0).loc[valid_idx],
+        "MACD_LongOnly": _with_turnover((long_only.shift(1) * daily_ret).fillna(0.0).loc[valid_idx], long_only.shift(1)),
+        "MACD_LongShort": _with_turnover((long_short.shift(1) * daily_ret).fillna(0.0).loc[valid_idx], long_short.shift(1)),
+        "MACD_TrendFilter": _with_turnover((trend.shift(1) * daily_ret).fillna(0.0).loc[valid_idx], trend.shift(1)),
     }
     return X, y, precomputed
 
@@ -687,10 +687,56 @@ def _build_coppock_adapter(
             "Coppock_Rising": rising_pos.loc[valid_idx],
         }
     precomputed = {
-        "Coppock_Long": (long_pos.shift(1) * daily_ret).fillna(0.0).loc[valid_idx],
-        "Coppock_Rising": (rising_pos.shift(1) * daily_ret).fillna(0.0).loc[valid_idx],
+        "Coppock_Long": _with_turnover((long_pos.shift(1) * daily_ret).fillna(0.0).loc[valid_idx], long_pos.shift(1)),
+        "Coppock_Rising": _with_turnover((rising_pos.shift(1) * daily_ret).fillna(0.0).loc[valid_idx], rising_pos.shift(1)),
     }
     return X, y, precomputed
+
+
+_TURNOVER_ATTR = "mean_daily_turnover"
+
+
+def _with_turnover(returns: pd.Series, held: Union[pd.Series, pd.DataFrame]) -> pd.Series:
+    """``returns`` tagged with its book's measured mean daily turnover.
+
+    ``held`` is what the book holds on each day: the already lagged and gated
+    weights (a column per ticker) or the single-name position. Turnover is
+    ``sum(|change in weight|)`` with cash before the first day, the unit the
+    harness charges one side of cost on (same as
+    ``validation.dynamic_weights_replay.top_half_book``). Trading back to
+    target after prices drift is not counted, so this is a floor.
+    """
+    book = held.to_frame() if isinstance(held, pd.Series) else held
+    book = book.reindex(returns.index).fillna(0.0)
+    returns = returns.copy()
+    if len(book):
+        traded = book.diff().abs().sum(axis=1)
+        traded.iloc[0] = float(book.iloc[0].abs().sum())
+        returns.attrs[_TURNOVER_ATTR] = float(traded.mean())
+    return returns
+
+
+def _long_short_weights(ranker: Any, X_panel: pd.DataFrame, feat_cols: List[str]) -> pd.DataFrame:
+    """The date x ticker book ``scripts.train_lgbm._long_short_returns`` earns:
+    +1 split over the top half by prediction, -1 over the bottom half."""
+    pred = pd.Series(np.asarray(ranker.predict(X_panel[feat_cols]), dtype=float), index=X_panel.index).unstack()
+    rank = pred.rank(axis=1, method="first")
+    n = pred.notna().sum(axis=1)
+    half = (n // 2).clip(lower=1)
+    long = rank.gt(n - half, axis=0).astype(float)
+    short = rank.le(half, axis=0).astype(float)
+    return (long - short).div(half, axis=0)[n >= 2]
+
+
+def _cohort_turnover(weights: pd.DataFrame, horizon_days: int, step_days: int) -> float:
+    """Mean turnover per trading day of a book held ``horizon_days`` and then
+    replaced by the one formed when it expires, for books formed every
+    ``step_days``. Too few dates to see a replacement: a full sale and rebuy."""
+    lag = max(1, round(horizon_days / step_days))
+    traded = (weights - weights.shift(lag)).iloc[lag:].abs().sum(axis=1)
+    if traded.empty:
+        traded = 2.0 * weights.abs().sum(axis=1)
+    return float(traded.mean()) / horizon_days
 
 
 def _xsec_zscore(df: pd.DataFrame) -> pd.DataFrame:
@@ -781,7 +827,8 @@ def _build_lowvol_size_adapter(
 
     weights = composite.rank(axis=1, pct=True).ge(0.5).astype(float)
     weights = weights.div(weights.sum(axis=1).replace(0.0, np.nan), axis=0).fillna(0.0)
-    portfolio_returns = (weights.shift(1) * rets_df).sum(axis=1).fillna(0.0)
+    held = weights.shift(1)
+    portfolio_returns = (held * rets_df).sum(axis=1).fillna(0.0)
 
     if spy_close_raw is not None:
         spy_close = spy_close_raw.reindex(common_index).ffill()
@@ -793,6 +840,7 @@ def _build_lowvol_size_adapter(
         # NOT an uptrend, never fabricated as risk-on.
         trend_gate = uptrend.shift(1, fill_value=False)
         portfolio_returns = portfolio_returns.where(trend_gate, 0.0)
+        held = held.where(trend_gate, 0.0, axis=0)
 
     X = pd.DataFrame(index=common_index)
     X["LowVol_Composite"] = low_vol_xz.mean(axis=1).fillna(0.0)
@@ -804,7 +852,7 @@ def _build_lowvol_size_adapter(
     X = X.loc[valid_idx]
     y = y.loc[valid_idx]
     precomputed = {
-        "Multifactor_LowVol_Size": portfolio_returns.loc[valid_idx],
+        "Multifactor_LowVol_Size": _with_turnover(portfolio_returns.loc[valid_idx], held),
     }
     return X, y, precomputed
 
@@ -931,8 +979,8 @@ def _build_garch_voltarget_adapter(
             "GARCH_VolTarget_15pct": expo_15.loc[valid_idx],
         }
     precomputed = {
-        "GARCH_VolTarget_10pct": (expo_10.shift(1) * daily_ret).fillna(0.0).loc[valid_idx],
-        "GARCH_VolTarget_15pct": (expo_15.shift(1) * daily_ret).fillna(0.0).loc[valid_idx],
+        "GARCH_VolTarget_10pct": _with_turnover((expo_10.shift(1) * daily_ret).fillna(0.0).loc[valid_idx], expo_10.shift(1)),
+        "GARCH_VolTarget_15pct": _with_turnover((expo_15.shift(1) * daily_ret).fillna(0.0).loc[valid_idx], expo_15.shift(1)),
     }
     return X, y, precomputed
 
@@ -1016,7 +1064,8 @@ def _build_xsec_momentum_adapter(
         # Faber SMA-200 trend gate: flat whenever SPY was below its 200-day
         # SMA as of the PRIOR close — de-risks the whole book to cash in a
         # systemic downtrend instead of riding full market beta down.
-        return raw.where(market_in_uptrend, 0.0)
+        return _with_turnover(raw.where(market_in_uptrend, 0.0).loc[valid_idx],
+                              w.shift(1).where(market_in_uptrend, 0.0, axis=0))
 
     X = pd.DataFrame(index=common_index)
     X["XSecMom_Dispersion"] = mom_df.std(axis=1)
@@ -1034,8 +1083,8 @@ def _build_xsec_momentum_adapter(
     if len(valid_idx) == 0:
         return pd.DataFrame(), pd.Series(dtype=float), {}
     precomputed = {
-        "XSecMom_TopHalf": _book(0.50).loc[valid_idx],
-        "XSecMom_TopTertile": _book(0.667).loc[valid_idx],
+        "XSecMom_TopHalf": _book(0.50),
+        "XSecMom_TopTertile": _book(0.667),
     }
     return X.loc[valid_idx], y.loc[valid_idx], precomputed
 
@@ -1138,7 +1187,7 @@ def _build_relative_strength_adapter(
     gate = trend_gate.reindex(valid_idx).fillna(0.0)
     ret = (w.shift(1) * rets_df).sum(axis=1).fillna(0.0).loc[valid_idx]
     precomputed = {
-        "RS_BeatSPY_Absolute": ret * gate,
+        "RS_BeatSPY_Absolute": _with_turnover(ret * gate, w.shift(1).reindex(valid_idx).mul(gate, axis=0)),
     }
     return X.loc[valid_idx], y.loc[valid_idx], precomputed
 
@@ -1251,9 +1300,9 @@ def _build_rsi14_extremes_adapter(
             "RSI14_TrendFilteredLong": pos_trend.loc[valid_idx],
         }
     precomputed = {
-        "RSI14_OversoldLong": (pos_long.shift(1) * daily_ret).fillna(0.0).loc[valid_idx],
-        "RSI14_LongShort": (pos_ls.shift(1) * daily_ret).fillna(0.0).loc[valid_idx],
-        "RSI14_TrendFilteredLong": (pos_trend.shift(1) * daily_ret).fillna(0.0).loc[valid_idx],
+        "RSI14_OversoldLong": _with_turnover((pos_long.shift(1) * daily_ret).fillna(0.0).loc[valid_idx], pos_long.shift(1)),
+        "RSI14_LongShort": _with_turnover((pos_ls.shift(1) * daily_ret).fillna(0.0).loc[valid_idx], pos_ls.shift(1)),
+        "RSI14_TrendFilteredLong": _with_turnover((pos_trend.shift(1) * daily_ret).fillna(0.0).loc[valid_idx], pos_trend.shift(1)),
     }
     return X, y, precomputed
 
@@ -1360,9 +1409,9 @@ def _build_sortino_drawdown_adapter(
             "SortinoDD_Combined": pos_combined.loc[valid_idx],
         }
     precomputed = {
-        "SortinoDD_HighSortino": (pos_sortino.shift(1) * daily_ret).fillna(0.0).loc[valid_idx],
-        "SortinoDD_DrawdownGate": (pos_dd.shift(1) * daily_ret).fillna(0.0).loc[valid_idx],
-        "SortinoDD_Combined": (pos_combined.shift(1) * daily_ret).fillna(0.0).loc[valid_idx],
+        "SortinoDD_HighSortino": _with_turnover((pos_sortino.shift(1) * daily_ret).fillna(0.0).loc[valid_idx], pos_sortino.shift(1)),
+        "SortinoDD_DrawdownGate": _with_turnover((pos_dd.shift(1) * daily_ret).fillna(0.0).loc[valid_idx], pos_dd.shift(1)),
+        "SortinoDD_Combined": _with_turnover((pos_combined.shift(1) * daily_ret).fillna(0.0).loc[valid_idx], pos_combined.shift(1)),
     }
     return X, y, precomputed
 
@@ -1471,7 +1520,7 @@ def _build_dividend_yield_adapter(
     X["DividendYield_Composite"] = composite.mean(axis=1).fillna(0.0)
     y = rets_df.mean(axis=1).fillna(0.0)
 
-    precomputed = {"DividendYield_TopHalf": portfolio_returns}
+    precomputed = {"DividendYield_TopHalf": _with_turnover(portfolio_returns, weights.shift(1))}
     return X, y, precomputed
 
 
@@ -1530,7 +1579,7 @@ def _build_deep_value_adapter(
     X["Value_PB_Composite"] = composite.mean(axis=1).fillna(0.0)
     y = rets_df.mean(axis=1).fillna(0.0)
 
-    precomputed = {"DeepValue_TopHalf": portfolio_returns}
+    precomputed = {"DeepValue_TopHalf": _with_turnover(portfolio_returns, weights.shift(1))}
     return X, y, precomputed
 
 
@@ -1594,7 +1643,7 @@ def _build_value_quality_adapter(
     X["Quality_Composite"] = qual_xz.mean(axis=1).fillna(0.0)
     y = rets_df.mean(axis=1).fillna(0.0)
 
-    precomputed = {"ValueQuality_TopHalf": portfolio_returns}
+    precomputed = {"ValueQuality_TopHalf": _with_turnover(portfolio_returns, weights.shift(1))}
     return X, y, precomputed
 
 
@@ -1927,13 +1976,14 @@ def _build_macro_regime_adapter(
         spy_sma200 = spy_close.rolling(200).mean()
         uptrend = (spy_close > spy_sma200).shift(1).fillna(False)
         portfolio_returns = portfolio_returns.where(uptrend, 0.0)
+        scaled_weights = scaled_weights.where(uptrend, 0.0, axis=0)
 
     X = pd.DataFrame(index=common_index)
     X["MacroRegime_Composite"] = (base_points / 45.0).fillna(0.0)
     y = rets_df.mean(axis=1).fillna(0.0)
 
     precomputed = {
-        "MacroRegime_TrendGated": portfolio_returns,
+        "MacroRegime_TrendGated": _with_turnover(portfolio_returns, scaled_weights),
     }
     return X, y, precomputed
 
@@ -2145,7 +2195,7 @@ def _build_forecast_direction_adapter(
     X["ForecastDirection_Composite"] = score_df.mean(axis=1).fillna(0.0)
     y = rets_df.mean(axis=1).fillna(0.0)
 
-    precomputed = {"ForecastDirection_ScoreWeighted": portfolio_returns}
+    precomputed = {"ForecastDirection_ScoreWeighted": _with_turnover(portfolio_returns, weights.shift(1))}
     return X, y, precomputed
 
 
@@ -2993,7 +3043,9 @@ def _build_signal_replay_adapter(
     X["SignalReplay_Composite"] = score_df.mean(axis=1).fillna(0.0)
     y = rets_df.mean(axis=1).fillna(0.0)
 
-    precomputed = {"SignalReplay_TopHalf": portfolio_returns}
+    precomputed = {
+        "SignalReplay_TopHalf": _with_turnover(portfolio_returns, weights.shift(1).where(trend_gate, 0.0, axis=0)),
+    }
     return X, y, precomputed
 
 
@@ -3023,9 +3075,9 @@ def _build_signal_replay_adapter(
 # return difference dynamic - static, each net of the turnover it actually
 # trades x the harness's cost rate. A 2-trial PBO is not the criterion. Each
 # trial additionally gets its own harness gate (the single-trial entries) and
-# the family entry reports the two-trial harness verdict; their costs use the
-# blend's registered flat turnover (0.06), so the static trial is comparable
-# with signal_replay_balanced_blend.
+# the family entry reports the two-trial harness verdict. Like the blend's, their
+# costs use each book's measured turnover (_with_turnover, 2026-12-28), so the
+# static trial is comparable with signal_replay_balanced_blend.
 #
 # SCOPE LIMITS (also in the diagnostics): IC-only -- the engine's gate prior
 # (a deployability verdict) cannot be reconstructed point in time, so the replay
@@ -3037,7 +3089,7 @@ def _build_signal_replay_adapter(
 WEIGHTING_STATIC_ID = "signal_replay_weighting_static"
 WEIGHTING_DYNAMIC_ID = "signal_replay_weighting_dynamic_ic"
 WEIGHTING_FAMILY_ID = "signal_replay_weighting_family"
-WEIGHTING_REGISTRY_TURNOVER = 0.06  # == signal_replay_balanced_blend's registered turnover
+WEIGHTING_REGISTRY_TURNOVER = 0.06  # the secondary bootstrap's flat rate; the gates use measured turnover
 WEIGHTING_BOOTSTRAP_BLOCK_LEN = 20
 WEIGHTING_BOOTSTRAP_RESAMPLES = 5000
 WEIGHTING_BOOTSTRAP_SEED = 20261121
@@ -3091,16 +3143,17 @@ WEIGHTING_SCOPE_NOTES: List[str] = [
     "(IC horizon, window, multiplier floor and cap, EMA alpha); fixed before the run, "
     "no tuning sweep.",
     "Costs: the primary difference is net of each book's measured daily turnover x the "
-    "harness's flat cost rate; the per-trial harness gates use the blend's registered "
-    "flat turnover (0.06).",
+    "harness's flat cost rate; the per-trial harness gates use the same measured turnover, "
+    "averaged over all days.",
     "Capped 100-name universe, survivorship-biased roster, equal-weight top-half book "
     "with the SPY-SMA200 gate: the blend's own construction.",
 ]
 
 
 def _harness_cost_rate() -> float:
-    """The harness's per-unit-turnover cost (its flat ``_apply_cost_model``
-    rate), read from the harness itself so there is one definition."""
+    """The harness's per-unit-turnover cost at its default (mid-cap) tier, the
+    one the capped-universe weighting trials are charged, read from the harness
+    itself so there is one definition."""
     from validation.harness import StrategyValidationHarness
 
     h = StrategyValidationHarness.__new__(StrategyValidationHarness)
@@ -3197,7 +3250,7 @@ def _compute_weighting_family(closes: pd.DataFrame) -> Optional[Dict[str, Any]]:
                                      valid=panel.close_valid, override=panel.score_override)
         book_a = dwr.top_half_book(score_a, rets_df, panel.spy_close)
         net_a = book_a["gross"] - book_a["turnover"] * rate
-        ablation_returns[spec["trial"]] = book_a["gross"]
+        ablation_returns[spec["trial"]] = _with_turnover(book_a["gross"], book_a["effective_weights"])
         ablation_net[spec["trial"]] = net_a
         ablation_diag[key] = {
             "factors": dict(spec["factors"]),
@@ -3231,7 +3284,8 @@ def _compute_weighting_family(closes: pd.DataFrame) -> Optional[Dict[str, Any]]:
     universe_rets = rets_df.mean(axis=1).fillna(0.0)
     return {
         "dates": dates,
-        "returns": {_WEIGHTING_TRIAL_STATIC: book_s["gross"], _WEIGHTING_TRIAL_DYNAMIC: book_d["gross"],
+        "returns": {_WEIGHTING_TRIAL_STATIC: _with_turnover(book_s["gross"], book_s["effective_weights"]),
+                    _WEIGHTING_TRIAL_DYNAMIC: _with_turnover(book_d["gross"], book_d["effective_weights"]),
                     **ablation_returns},
         "net_returns": {_WEIGHTING_TRIAL_STATIC: net_s, _WEIGHTING_TRIAL_DYNAMIC: net_d, **ablation_net},
         "composite": ((static - 50.0) / 50.0).mean(axis=1).fillna(0.0),
@@ -3708,12 +3762,8 @@ SNEQR_REBALANCE_HORIZON_DAYS = 63
 # NaN inputs for a start date the data genuinely can't cover.
 SNEQR_BACKTEST_START = "2010-01-01"
 
-# Same conservative, quarterly-SEC-filing-driven-cadence default already
-# established for this adapter family (see deep_value_edgar_pit/
-# value_quality_edgar_pit's STRATEGY_REGISTRY comments for the empirical
-# turnover measurements that produced this exact number) -- no equivalent
-# empirical measurement exists yet for THIS adapter (first pass), so the
-# already-vetted conservative default is reused rather than guessed fresh.
+# Fallback only: the adapter charges the turnover measured from its own weights
+# (_with_turnover).
 SNEQR_TURNOVER = 0.01
 
 
@@ -3922,7 +3972,7 @@ def _build_sector_quality_rank_adapter(
     selected = percentile_df.ge(0.5)
     weights = selected.astype(float)
     weights = weights.div(weights.sum(axis=1).replace(0.0, np.nan), axis=0).fillna(0.0)
-    book_returns = (weights.shift(1) * rets_df).sum(axis=1).fillna(0.0)
+    book_returns = _with_turnover((weights.shift(1) * rets_df).sum(axis=1).fillna(0.0), weights.shift(1))
 
     # X/y: genuine (Date, Ticker) MultiIndex panel.
     forward_return = rets_df.shift(-1)
@@ -3969,7 +4019,7 @@ def _build_sector_quality_rank_adapter(
             "params": "SNEQR_TopHalfWithinSector",
             "train_returns": book_returns.reindex(train_dates).fillna(0.0),
             "test_returns": book_returns.reindex(test_dates).fillna(0.0),
-            "turnover": SNEQR_TURNOVER,
+            "turnover": book_returns.attrs.get(_TURNOVER_ATTR, SNEQR_TURNOVER),
         }]
 
     return X, y, (_sneqr_strategy_fn, t1)
@@ -4093,13 +4143,9 @@ def _build_lgbm_ranker_adapter(
       fabricated derivation (the ranker's own ``.fillna(0.0)`` at train/
       predict time handles NaN features the same way it already does for a
       genuinely untrained/missing model).
-    * ``turnover=0.03`` (see ``STRATEGY_REGISTRY`` entry below) is a REASONED
-      estimate matching this registry's other daily-rebalanced cross-sectional
-      top/bottom-half adapters (``cross_sectional_momentum`` /
-      ``relative_strength_xsec``, also 0.03) — not an empirical measurement
-      specific to this adapter's own weight series (see
-      ``docs/signals/lgbm_ranker.md``'s Backtest Validation section for
-      whether a live run was able to measure it directly).
+    * Turnover is measured per fold from the ranker's own long and short books
+      (``_cohort_turnover``): what changes when a 21-day holding expires and the
+      current picks replace it.
 
     Returns ``(X_outer, y_outer, (strategy_fn, t1))``: ``t1`` is the outer
     date's label end (its latest 21-trading-day forward-window end), which
@@ -4239,7 +4285,10 @@ def _build_lgbm_ranker_adapter(
                 "params": "LGBM_Ranker",
                 "train_returns": train_ret,
                 "test_returns": test_ret,
-                "turnover": 0.03,
+                "turnover": _cohort_turnover(
+                    _long_short_weights(ranker, X_te_mi, feat_cols),
+                    LGBM_RANKER_HORIZON_DAYS, LGBM_RANKER_STEP_DAYS,
+                ),
             }]
         except Exception as exc:  # CONSTRAINT #6 — a bad fold must not abort CPCV
             logger.debug("lgbm_ranker strategy_fn fold failed: %s", exc)
@@ -4429,7 +4478,7 @@ def _build_aroon_trend_adapter(
 
     if return_positions:
         return {"Aroon_Trend_Gated": pos.loc[valid_idx]}
-    gated_ret = (pos.shift(1) * daily_ret).fillna(0.0).loc[valid_idx]
+    gated_ret = _with_turnover((pos.shift(1) * daily_ret).fillna(0.0).loc[valid_idx], pos.shift(1))
     precomputed = {
         "Aroon_Trend_Gated": gated_ret,
     }
@@ -4445,6 +4494,9 @@ def _make_strategy_fn(
     The harness calls ``strategy_fn(X_train, y_train, X_test, y_test)`` and
     expects a list of dicts with keys
     ``params`` / ``train_returns`` / ``test_returns`` / ``turnover``.
+
+    A series that carries its own measured turnover (:func:`_with_turnover`)
+    is charged that; ``turnover`` is the fallback for one that does not.
     """
 
     def _slice_returns(full_rets: pd.Series, target_idx: pd.Index) -> pd.Series:
@@ -4469,7 +4521,7 @@ def _make_strategy_fn(
                 "params": name,
                 "train_returns": _slice_returns(full_rets, y_train.index),
                 "test_returns": _slice_returns(full_rets, y_test.index),
-                "turnover": turnover,
+                "turnover": full_rets.attrs.get(_TURNOVER_ATTR, turnover),
             })
         return configs
 
@@ -4500,7 +4552,9 @@ def _make_strategy_fn(
 #     ``run_validations`` dispatches on ``isinstance(X.index, pd.MultiIndex)``
 #     first, then ``callable(precomputed)``, falling back to
 #     ``_make_strategy_fn`` for a plain dict.
-#   * ``turnover`` — average daily turnover fed to the harness cost model.
+#   * ``turnover`` — fallback average daily turnover. Shape-1 adapters tag each
+#     series with the turnover measured from its own weights (_with_turnover) and
+#     are charged that; only pairs_trading still uses this number.
 #     Unused (baked into the adapter's own returned trials) for shapes 2/3.
 #   * ``universe``  — list of tickers the adapter needs.  A SINGLE-name universe
 #     (``["SPY"]``) means the adapter is invoked with the SPY close ``pd.Series``;
@@ -4899,6 +4953,17 @@ def _describe_universe_coverage(
     return "; ".join(bits)
 
 
+def _registry_cost_tier(name: str) -> str:
+    """Liquidity tier a registered strategy's turnover is charged at.
+
+    A fixed ticker list in the registry is SPY or a handful of mega caps
+    (large_cap); a universe function returns a wide or capped index roster,
+    which reaches into mid caps, so the dearer tier is charged on all of it.
+    """
+    entry = STRATEGY_REGISTRY.get(name)
+    return "large_cap" if entry is not None and isinstance(entry[2], list) else "mid_cap"
+
+
 def _validate_single_strategy(
     name: str,
     closes_df: pd.DataFrame,
@@ -5027,6 +5092,8 @@ def _validate_single_strategy(
             start_date_str = str(X.index[0].date())
             end_date_str = str(X.index[-1].date())
 
+        # Read by the harness (strategy_fn.cost_tier), like return_horizon_days.
+        strategy_fn.cost_tier = _registry_cost_tier(name)
         harness = harness_cls(
             strategy_fn=strategy_fn,
             universe_fn=lambda _, u=available: u,

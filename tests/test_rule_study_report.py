@@ -13,11 +13,21 @@ import pytest
 from execution.rule_shadow import leg_returns
 from execution.rule_studies import get_study
 from scripts import rule_study_report as rpt
+from settings import settings
 
 S2 = get_study("s2_atr_stop")
 # A small study so the synthetic cohorts stay readable; same rules as S2.
 SMALL = replace(S2, planned_entries=24, min_divergent=6, min_comparable_closes=10, bootstrap_draws=2000)
 TODAY = date(2026, 12, 30)  # inside the 26-week window
+
+
+@pytest.fixture(autouse=True)
+def _pinned_cli_clock_and_output(monkeypatch, tmp_path):
+    """``rpt.main()`` reads the wall clock: past a study's hard stop it freezes a read
+    under OUTPUT_DIR, which the whole run shares, and a frozen study opens no more
+    shadow legs in later tests. Pin the CLI's date and give each test its own dir."""
+    monkeypatch.setattr(rpt, "_today_et", lambda: TODAY)
+    monkeypatch.setattr(settings, "OUTPUT_DIR", str(tmp_path / "output"))
 
 
 def _entry_ts(i: int) -> pd.Timestamp:

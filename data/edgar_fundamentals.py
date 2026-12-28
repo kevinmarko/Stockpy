@@ -450,8 +450,8 @@ def compute_pit_ratios(facts: Dict[str, Any], report_date: str, price: float, sh
 
     Period basis (one basis per ratio, never a mix of durations):
 
-    * FLOW facts -- EPS, NetIncomeLoss, OperatingIncomeLoss, Revenues /
-      SalesRevenueNet, PaymentsOfDividends -- are trailing twelve months as of
+    * FLOW facts -- EPS, NetIncomeLoss, OperatingIncomeLoss, revenue
+      (``REVENUE_CONCEPTS``), PaymentsOfDividends -- are trailing twelve months as of
       ``report_date`` (latest fiscal-year total, or the sum of the four latest
       discrete quarters, whichever ends later). Before 2026-11-18 the point
       with the latest ``filed`` date was used whatever its duration, so a
@@ -491,7 +491,15 @@ def compute_pit_ratios(facts: Dict[str, Any], report_date: str, price: float, sh
                         report_date, unit="USD/shares")
     net_income, _ = _first_ttm(facts, ("NetIncomeLoss",), report_date)
     op_income, op_sv = _first_ttm(facts, ("OperatingIncomeLoss",), report_date)
-    revenue, rev_sv = _first_ttm(facts, ("Revenues", "SalesRevenueNet"), report_date)
+    # Filers switch revenue tags, leaving an old tag with a stale year, so take
+    # the concept whose TTM ends with operating income's, not the first present.
+    from data.fundamentals_crosscheck import REVENUE_CONCEPTS
+    revenue = None
+    for concept in REVENUE_CONCEPTS if op_sv is not None else ():
+        value, sv = _first_ttm(facts, (concept,), report_date)
+        if sv is not None and sv.period_end == op_sv.period_end:
+            revenue = value
+            break
     dividends, _ = _first_ttm(facts, ("PaymentsOfDividends", "PaymentsOfDividendsCommonStock"),
                               report_date)
 
@@ -526,8 +534,7 @@ def compute_pit_ratios(facts: Dict[str, Any], report_date: str, price: float, sh
         # TTM dividend / price, as a FRACTION.
         out["dividend_yield"] = float(dividends) / out["market_cap"]
 
-    if (op_income is not None and revenue is not None and float(revenue) > 0
-            and op_sv.period_end == rev_sv.period_end):
+    if op_income is not None and revenue is not None and float(revenue) >= 1e-12:
         out["operating_margin"] = float(op_income) / float(revenue)
 
     if debt is not None and equity is not None and float(equity) > 0:

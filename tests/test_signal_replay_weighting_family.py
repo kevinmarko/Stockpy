@@ -299,7 +299,9 @@ class TestFamilyWiring:
             assert len(X) == len(y) > 100
             trials = fn(X, y, X, y)
             assert [t["params"] for t in trials] == ["SignalReplay_Static_TopHalf", "SignalReplay_DynamicIC_TopHalf"]
-            assert all(t["turnover"] == rv.WEIGHTING_REGISTRY_TURNOVER for t in trials)
+            # Each trial is charged what its own book trades (2026-12-28).
+            measured = bundle["diagnostics"]["mean_daily_turnover"]
+            assert [t["turnover"] for t in trials] == pytest.approx([measured["static"], measured["dynamic_ic"]])
             assert fn.weighting_diagnostics["params"]["horizon_days"] == 10
             _X, _y, one = rv.STRATEGY_REGISTRY[rv.WEIGHTING_STATIC_ID][0](closes, {})
             assert [t["params"] for t in one(X, y, X, y)] == ["SignalReplay_Static_TopHalf"]

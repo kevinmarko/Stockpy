@@ -5675,6 +5675,7 @@ def run_stress_scenario_simulation(portfolio_id: str, scenario: str) -> str:
     try:
         import pandas as pd
 
+        from data import eod_bar_store
         from data.historical_store import HistoricalStore
         from data.robinhood_portfolio import fetch_account_snapshot
         from validation.stress_scenarios import STRESS_SCENARIOS, run_stress_scenario
@@ -5720,6 +5721,9 @@ def run_stress_scenario_simulation(portfolio_id: str, scenario: str) -> str:
 
         def returns_fn(start: str, end: str) -> pd.Series:
             store = HistoricalStore()
+            eod_store = eod_bar_store.get_store()
+            # A few sessions before the window, so its first day has a return.
+            pad_start = (pd.Timestamp(start) - pd.Timedelta(days=10)).date().isoformat()
             window_returns: dict = {}
             values: dict = {}
             uncovered: list[str] = []
@@ -5730,19 +5734,40 @@ def run_stress_scenario_simulation(portfolio_id: str, scenario: str) -> str:
                 return pd.Series(dtype=float)
 
             for pos in positions:
+                # Old windows live in the EOD store (offline read, never a
+                # fetch); HistoricalStore's lookback does not reach 2008.
+                bars = None
                 try:
-                    bars = store.get_bars(pos.symbol, lookback_days=5000)
+                    # The existence check keeps a read from creating the file.
+                    if eod_store.db_path is not None and eod_store.db_path.exists():
+                        bars = eod_store.read(
+                            pos.symbol, eod_bar_store.RETURNS_VARIANT, pad_start, end,
+                            allow_fetch=False,
+                        )
+                        if not (bars.index >= pd.to_datetime(start)).any():
+                            bars = None
                 except Exception:
                     bars = None
+                # History that starts inside the window hides part of the shock:
+                # take the other source if it reaches further back.
+                if bars is None or bars.index.min() >= pd.to_datetime(start):
+                    try:
+                        other = store.get_bars(pos.symbol, lookback_days=5000)
+                    except Exception:
+                        other = None
+                    if other is not None and not other.empty and (
+                        bars is None or other.index.min() < bars.index.min()
+                    ):
+                        bars = other
                 r = None
                 if bars is not None and not bars.empty:
-                    # Filter for start/end dates
-                    mask = (bars.index >= pd.to_datetime(start)) & (
-                        bars.index <= pd.to_datetime(end)
-                    )
-                    window_bars = bars.loc[mask]
-                    if not window_bars.empty:
-                        r = window_bars["Close"].pct_change().dropna()
+                    wide = bars.loc[
+                        (bars.index >= pd.to_datetime(pad_start))
+                        & (bars.index <= pd.to_datetime(end)),
+                        "Close",
+                    ]
+                    # Returns first, then the cut: cutting first loses day one.
+                    r = wide.pct_change().loc[pd.to_datetime(start):].dropna()
                 if r is None or r.empty:
                     uncovered.append(pos.symbol)
                     continue

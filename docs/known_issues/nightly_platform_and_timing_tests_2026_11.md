@@ -137,3 +137,29 @@ Found by running the offline suite (`-m "not network and not slow"`) with the pr
 
 To repeat such a run, note that files written during it keep real mtimes and subprocesses (`bash`, `find -mmin`) keep
 the real clock. On a clock 13 days ahead those two effects produced 60 of the 68 failures, all false.
+
+## Follow-up: nine more date bombs (2026-12-27)
+Found by running the offline suite on three later clocks (March 2027, November 2027, January 2028). Each test pinned one
+clock (its data or an `as_of`/`today` argument) while the code under test still read the wall clock. Test-only fixes; no
+assertion changed.
+
+| Would have failed from | Test file (tests) | Unpinned clock, now pinned in the test |
+|---|---|---|
+| 2027-01-21 | `test_research_diagnostics.py` (1) | `build_signal_influence` without `now` |
+| 2027-02-02 | `test_catalyst_calendar.py` (1) | `cc.market_today` (the CLI takes no date) |
+| 2027-02-23 | `test_pilots_forecasts.py` (2) | `forecast_tracker.datetime.now` (skill and coverage windows ignore `as_of`) |
+| 2027-05-25 and 05-26 | `test_rule_study_report.py` (2) | `rpt._today_et`: the studies reach their 26-week hard stop |
+| 2027-07-19 | `test_replay_limit_entries.py` (2) | `data.historical_store._now_et` (`run(today=...)` does not reach the store) |
+| 2027-12-01 | `test_naive_gate_significance.py` (1) | `forecast_tracker.datetime.now` (the covered-symbols window) |
+
+Order-dependent failures from the same cause: an unpinned `rpt.main()` past a hard stop writes a frozen read under the
+run-wide `OUTPUT_DIR`, and every later test then sees that study as frozen (`test_rule_shadow_s5_exit_rules.py`'s
+mixed-cycle test and the observed-sessions test fail with it). Three more unpinned calls in `test_rule_study_report.py`
+and one in `test_batch_review_15_sleeves_readers.py` did this without failing themselves. The report file now has an
+autouse fixture that pins the CLI's date and gives each test its own `OUTPUT_DIR`; the batch-review test does the same.
+A serial run of one file can hide this: it depends on which tests share a run.
+
+Repeating the run: `libfaketime` (`faketime -f +<seconds>`) also moves subprocess clocks and file mtimes, which removes
+most of the false failures above, but it applies the offset twice to times a test sets with `os.utime`. Keep the clock
+plugin in a folder of its own on `PYTHONPATH`: a helper script there that shares a standard-library module's name
+(`bisect.py`) is imported in its place.

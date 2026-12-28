@@ -228,7 +228,8 @@ These reads pass a gap through as `None`/null with a reason, never as 0.0 (CONST
 - **MCP tools** (`investyo_mcp_server.py`):
   - `get_robinhood_account_snapshot` prints "unavailable" for an unpriced position.
   - `run_stress_scenario_simulation` leaves unpriced holdings out of the weighting and lists them as
-    excluded.
+    excluded. It replays real history: `data/eod_bar_store.py` offline, or `HistoricalStore` (which can fetch missing bars) when that
+    reaches further back (2026-12-28; before, windows older than its lookback had no data).
   - `plot_portfolio_equity` omits the SPY line and series when the SPY fetch fails or no SPY bars
     overlap the portfolio window. In that case `benchmark_return_pct` is null,
     `benchmark_unavailable_reason` says why, and the text reads "SPY Benchmark: unavailable". It used

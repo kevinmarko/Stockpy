@@ -8426,13 +8426,23 @@ const PIT_SOURCE: Record<PitAuditMode, string> = {
 
 function pitVerdict(base: PitAuditResponse, reportDate: string, date: string): PitAuditResponse {
   if (reportDate <= date) {
+    // Live: a quarter that had ended is not proof its numbers were public; the
+    // row must also have been cached by the decision date.
+    if (!base.row_as_of || base.row_as_of > date) {
+      return {
+        ...base,
+        report_date: reportDate,
+        report_date_source_key: "report_date",
+        reason: `Report date ${reportDate} (from report_date) is on/before decision date ${date}, but no filing date and no row cached by then shows the figures were public yet.`,
+      };
+    }
     return {
       ...base,
       verdict: "PASS",
       passed: true,
       report_date: reportDate,
       report_date_source_key: "report_date",
-      reason: `Report date ${reportDate} (from report_date) is on/before decision date ${date} — no look-ahead detected.`,
+      reason: `Report date ${reportDate} (from report_date) is on/before decision date ${date} and the figures were cached ${base.row_as_of} — no look-ahead detected.`,
     };
   }
   return {
