@@ -45,6 +45,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import pandas as pd
 
+from data.bar_cleaning import drop_interior_gaps, usable_rows
 from settings import settings
 
 logger = logging.getLogger(__name__)
@@ -542,7 +543,9 @@ class YFinanceProvider(MarketDataProvider):
                 df.index = df.index.normalize()
             df.sort_index(inplace=True)
 
-            return df.tail(lookback_days) if interval == "1d" else df
+            if interval != "1d":
+                return df
+            return drop_interior_gaps(df, symbol).tail(lookback_days)
 
         except MarketDataError:
             raise
@@ -614,7 +617,7 @@ class YFinanceProvider(MarketDataProvider):
                 raise MarketDataError(
                     f"yfinance returned no daily bars for {symbol} between {start} and {end}"
                 )
-            return window
+            return drop_interior_gaps(window, symbol)
         except MarketDataError:
             raise
         except Exception as exc:
@@ -4164,8 +4167,9 @@ def _first_substitution_report(
 
 
 def _last_bar_day(bars: Any) -> Optional[pd.Timestamp]:
-    """The ET trading date (tz-naive midnight) of *bars*' last row, or
-    ``None`` for a non-DataFrame, an empty frame or a non-date index.
+    """The ET trading date (tz-naive midnight) of *bars*' last row with a
+    usable price (a newer row with none does not make a frame fresher), or
+    ``None`` for a non-DataFrame, no such row or a non-date index.
     A tz-aware index (yfinance) is converted to America/New_York first.
     Never raises."""
     try:
@@ -4173,6 +4177,10 @@ def _last_bar_day(bars: Any) -> Optional[pd.Timestamp]:
             return None
         if not isinstance(bars.index, pd.DatetimeIndex):
             return None
+        if "Close" in bars.columns:
+            bars = bars[usable_rows(bars)]
+            if bars.empty:
+                return None
         last = pd.Timestamp(bars.index.max())
         if pd.isna(last):
             return None

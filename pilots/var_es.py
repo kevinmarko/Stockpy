@@ -209,7 +209,7 @@ def _compute(confidence: float, lookback: int, db_path: Optional[str]) -> Dict[s
                 "symbol": sym, "market_value": mv, "reason": "no stored price bars",
             })
             continue
-        rets = df["Close"].astype(float).pct_change()
+        rets = df["Close"].astype(float).pct_change(fill_method=None)
         rets = rets[rets.notna() & rets.abs().ne(float("inf"))]
         if len(rets) < lookback:
             unavailable.append({

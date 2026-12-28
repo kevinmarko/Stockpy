@@ -137,8 +137,8 @@ def rolling_beta_view(
                 f"need at least {win}).",
             )
 
-        returns = aligned["ticker"].pct_change()
-        spy_returns = aligned["spy"].pct_change()
+        returns = aligned["ticker"].pct_change(fill_method=None)
+        spy_returns = aligned["spy"].pct_change(fill_method=None)
         rolling_cov = returns.rolling(win).cov(spy_returns)
         rolling_var = spy_returns.rolling(win).var()
         beta = (rolling_cov / rolling_var).dropna()

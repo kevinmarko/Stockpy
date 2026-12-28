@@ -626,7 +626,8 @@ def _build_scoring_inputs(
       macd_line, macd_signal, relative_strength, SMA_200 (see
       ``MISSING_SCORING_INPUT``).
     * filled: rsi with 50.0 (see ``MISSING_NEUTRAL_INPUT``), SMA_5
-      with the price (rsi2's "already reverted" guard then fails closed).
+      with the price (rsi2's "already reverted" guard, close <= SMA_5, then
+      passes: it fails open).
     * price: ``_scoring_price``.
     """
     idx = dashboard_df.index
