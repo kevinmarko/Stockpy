@@ -4598,3 +4598,12 @@ longer dropped for a missing z-score (that also dropped the return earned on the
 **Status.** The numbers recorded for `pairs_trading` anywhere above (its latest verdict was `deployable=False`) come from the
 old spread. No new validation was run with this change, so there is no new verdict. The harness is charged the
 turnover measured from both leg weights, SPY gate included (the simulated pairs above trade about 0.046 a day). Details: `docs/signals/pairs_trading.md`.
+
+## 2026-12-28 — SEC filing rows priced with adjusted closes: `*_edgar_pit`, replay panels, ranker features — PENDING recompute, then re-run
+
+Stored `market_cap`, `pb_ratio`, `pe_ratio` and `dividend_yield` used a dividend- and split-adjusted
+price against as-filed share counts, so older rows were too low (KO Feb 2015: $126.6B against $183.6B).
+Fixed in the backfill; no threshold changed and nothing was re-run. Recompute the rows first. Every number
+recorded before that for `dividend_yield_edgar_pit`, `deep_value_edgar_pit`, `value_quality_edgar_pit`,
+the signal-replay family and `lgbm_ranker` may rest on the wrong values.
+Detail: [`known_issues/edgar_adjusted_price_ratios_2026_12.md`](known_issues/edgar_adjusted_price_ratios_2026_12.md).

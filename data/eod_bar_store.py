@@ -6,8 +6,9 @@ The one store for FMP daily-bar HISTORY used by studies and bulk jobs (plan
 
 Who uses it: the paper lab (``scripts/lab_backtest.py``, ``lab_sleeve_build.py``,
 ``lab_scheduler.py``), ``scripts/refresh_validations.py``, the harness's SPY
-overlay (``validation/harness.py``) and the forecast backfill
-(``ml/forecast_backfill.py``). The daemon's own bars stay in ``price_bars``
+overlay (``validation/harness.py``), the forecast backfill
+(``ml/forecast_backfill.py``) and the SEC filings backfill
+(``scripts/backfill_edgar_fundamentals.py``). The daemon's own bars stay in ``price_bars``
 (``data/historical_store.py``); this store is a separate SQLite file,
 ``LOCAL_DATA_ROOT/fmp_eod_bars.db`` (``db_config.resolve_eod_bar_store_url``),
 never the trading database.

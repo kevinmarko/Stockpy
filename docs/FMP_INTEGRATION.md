@@ -960,8 +960,10 @@ p50/p90/max per endpoint.
 
 Findings that were checked and needed no change: `evaluate_portfolio` gets the cycle's store-backed bars
 dict in the daemon (and one stored frame in the retrospective composer), so its `fetch_technical_raw`
-branch is not taken; `scripts/backfill_edgar_fundamentals.py` reads a write-mode store, which tops up only
-(a lookback longer than the stored history serves what is stored, it never re-fetches the window).
+branch is not taken. `scripts/backfill_edgar_fundamentals.py` read a write-mode store here until 2026-12-28; it now
+reads as-traded closes from the bar store (§14) through one admitted job, so a daytime run serves what is stored.
+It does not exit 75 on a refusal: EPS, ROE and margins need no price and are still written, and the blank price
+ratios are filled by the next run (weekly, Sundays 02:00, inside bulk hours).
 
 ## 17. News: one merged stream per batch (2026-12-01, PR 5)
 

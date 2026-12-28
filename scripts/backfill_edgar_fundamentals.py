@@ -4,9 +4,13 @@ import argparse
 import logging
 import sys
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime
+from dataclasses import dataclass, field
+from datetime import date, datetime, timedelta
 from functools import partial
 from pathlib import Path
+from typing import Dict, Optional, Sequence
+
+import pandas as pd
 
 # Repo-root import shim so `python scripts/backfill_edgar_fundamentals.py` works
 # from anywhere — WITHOUT it, direct-path invocation (what deploy/crontab.txt and
@@ -22,7 +26,7 @@ if str(_REPO_ROOT) not in sys.path:
 from scripts._bootstrap import bootstrap  # noqa: E402
 bootstrap()
 
-from data import edgar_disk_cache, edgar_fundamentals  # noqa: E402
+from data import edgar_disk_cache, edgar_fundamentals, eod_bar_store  # noqa: E402
 from data.historical_store import HistoricalStore  # noqa: E402
 from data.portfolio_sync import resolve_universe  # noqa: E402
 from settings import settings  # noqa: E402
@@ -40,6 +44,92 @@ logger = logging.getLogger(__name__)
 # (``cik_lookup_failed``) or a timeout/5xx (``facts_fetch_failed``) is an error,
 # so a run that fetched nothing never reads as clean (batch review 27 br001).
 NO_SEC_DATA_REASONS = frozenset({"no_cik", "no_facts"})
+
+# A price older than this many calendar days is not "the price on the report
+# date" (a halted or delisted name): the ratio is blank instead.
+MAX_PRICE_AGE_DAYS = 10
+
+
+@dataclass(frozen=True)
+class TradedCloses:
+    """One symbol's closes AS TRADED (no split or dividend adjustment), known
+    for every session in ``[start, through]``.
+
+    Share counts, EPS and book value come from the filing, so they are in the
+    share units of their day. Only the price of that day pairs with them: an
+    adjusted close is scaled down for every later dividend and split, which
+    understated KO's Feb 2015 market value by 31% and AAPL's by 78%
+    (docs/known_issues/edgar_adjusted_price_ratios_2026_12.md).
+    """
+
+    start: str
+    through: str
+    closes: pd.Series = field(default_factory=lambda: pd.Series(dtype="float64"))
+
+    def covers(self, day: str) -> bool:
+        return self.start <= day <= self.through
+
+    def price_on(self, day: str) -> float:
+        """The latest close on or before ``day``; NaN when it is outside the
+        covered window, before the first bar, or older than ``MAX_PRICE_AGE_DAYS``."""
+        if self.closes.empty or not self.covers(day):
+            return float("nan")
+        past = self.closes[self.closes.index <= pd.Timestamp(day)]
+        if past.empty or (pd.Timestamp(day) - past.index[-1]).days > MAX_PRICE_AGE_DAYS:
+            return float("nan")
+        return float(past.iloc[-1])
+
+
+def load_traded_closes(tickers: Sequence[str], since: str) -> Dict[str, TradedCloses]:
+    """As-traded closes per ticker from the shared FMP bar store
+    (``data/eod_bar_store.py``), topped up by one admitted job.
+
+    When the job is refused (outside bulk hours, over budget) or a symbol's
+    fetch fails, what the store already holds is read offline and ``through``
+    says how far it reaches. A ticker with nothing stored is absent from the
+    result. There is no fallback to an adjusted price. Never raises.
+    """
+    variant = eod_bar_store.UNIVERSE_VARIANT
+    start = (date.fromisoformat(since) - timedelta(days=MAX_PRICE_AGE_DAYS)).isoformat()
+    out: Dict[str, TradedCloses] = {}
+    try:
+        res = eod_bar_store.load_frames(
+            "backfill_edgar_fundamentals", list(tickers), variant, start, date.today().isoformat())
+        frames, unavailable, through = res.frames, res.unavailable, res.served_through
+    except Exception as exc:  # noqa: BLE001 - prices missing must not stop the EPS/margin rows
+        logger.warning("As-traded price job failed: %s", exc)
+        frames, unavailable, through = {}, {}, None
+
+    for ticker in tickers:
+        sym = str(ticker).strip().upper()
+        try:
+            if through is not None and sym not in unavailable:
+                # In neither dict: FMP answered and has no bar in the window.
+                frame = frames.get(sym)
+                closes = frame["Close"].dropna() if frame is not None else pd.Series(dtype="float64")
+                out[ticker] = TradedCloses(start, through, closes)
+                continue
+            if not eod_bar_store.store_enabled():
+                continue
+            store = eod_bar_store.get_store()
+            cov = store.coverage(variant, sym)
+            if cov is None or not cov.checked_through or not cov.covered_from:
+                continue
+            frame = store.read(sym, variant, start, cov.checked_through)
+            # Dates before the first bar are settled only if FMP said there is nothing older.
+            known_from = start if cov.exhausted_for(start) else max(start, cov.covered_from)
+            out[ticker] = TradedCloses(known_from, cov.checked_through,
+                                       frame["Close"].dropna())
+        except Exception as exc:  # noqa: BLE001 - per-ticker dead letter
+            logger.warning("As-traded prices for %s unavailable: %s", ticker, exc)
+    missing = sorted(t for t in tickers if t not in out or out[t].closes.empty)
+    if missing:
+        logger.warning(
+            "No as-traded prices for %d ticker(s): %s. Their price ratios stay blank "
+            "(--recompute leaves their stored rows alone); run again in bulk hours "
+            "(20:00-04:00 ET) to download them.", len(missing), ", ".join(missing))
+    return out
+
 
 def get_all_filed_dates(facts: dict, since: str) -> list[str]:
     """Extract all unique filed dates since the cutoff, from the SAME namespaces
@@ -66,7 +156,8 @@ def get_all_filed_dates(facts: dict, since: str) -> list[str]:
                         dates.add(filed)
     return sorted(list(dates))
 
-def _process_one(symbol: str, store: HistoricalStore, since: str, recompute: bool = False):
+def _process_one(symbol: str, store: HistoricalStore, since: str, recompute: bool = False,
+                 prices: Optional[Dict[str, TradedCloses]] = None):
     """Fetch → compute → upsert one symbol's PIT fundamentals.
 
     Returns a small summary tuple ``(symbol, n_written, n_skipped, error)`` and
@@ -75,8 +166,15 @@ def _process_one(symbol: str, store: HistoricalStore, since: str, recompute: boo
     dead-letter regression the per-symbol try/except exists to prevent. The
     returned tuple stays tiny on purpose: ``pool.map`` retains all N results, so
     returning the parsed (50–150 MB) facts dict would blow up memory at scale.
+
+    ``prices`` is :func:`load_traded_closes`' result. A report date outside a
+    symbol's covered window gets a row with blank price ratios, and the
+    "already processed" marker is withheld so the next run fills them in.
+    ``recompute`` never blanks a stored row: it leaves alone every stored date
+    outside the covered window, and a symbol with no as-traded prices at all.
     """
     try:
+        traded = (prices or {}).get(symbol)
         logger.info("Processing %s...", symbol)
         cik, map_loaded = edgar_fundamentals.get_cik_status(symbol)
         if not cik:
@@ -113,14 +211,10 @@ def _process_one(symbol: str, store: HistoricalStore, since: str, recompute: boo
             logger.warning("No facts returned for %s (CIK %s), skipping.", symbol, cik)
             return (symbol, 0, 0, "no_facts")
 
-        # Get historical bars for price lookup. get_bars()'s lookback_days
-        # defaults to 504 (~2 years) -- far short of a multi-year PIT backfill
-        # (--since defaults to 2015-01-01). Compute a lookback that actually
-        # reaches "since", or every report_date older than ~2 years silently
-        # gets no matching bar -> NaN price -> NaN pe_ratio/pb_ratio/market_cap.
-        since_dt = datetime.strptime(since, "%Y-%m-%d")
-        lookback_days = max((datetime.now() - since_dt).days + 30, 504)
-        bars = store.get_bars(symbol, lookback_days=lookback_days)
+        # Empty closes: the vendor answered and has no bars (renamed, delisted).
+        if recompute and (traded is None or traded.closes.empty):
+            logger.warning("No as-traded prices for %s; its stored rows are left alone.", symbol)
+            return (symbol, 0, 0, "no_traded_prices")
 
         filed_dates = get_all_filed_dates(facts, since)
 
@@ -135,21 +229,28 @@ def _process_one(symbol: str, store: HistoricalStore, since: str, recompute: boo
         # changes (e.g. the 2026-11-30 multi-class share-count fix in
         # ``edgar_fundamentals.extract_shares``), the stored rows are stale and
         # must be rewritten in place (same primary key, so no duplicates).
+        stored = store.get_pit_report_dates(symbol, source="edgar", since=since)
         if recompute:
-            pending = list(filed_dates)
+            priced = set()
+            pending = [d for d in filed_dates if d not in stored or traded.covers(d)]
+            kept = len(filed_dates) - len(pending)
+            if kept:
+                logger.warning(
+                    "%s: %d stored row(s) left alone, no as-traded price for their dates "
+                    "(prices cover %s to %s). Recompute again in bulk hours.",
+                    symbol, kept, traded.start, traded.through)
         else:
-            stored = store.get_pit_report_dates(symbol, source="edgar", since=since)
-            pending = [d for d in filed_dates if d not in stored]
+            # A row stored without a market value is redone once its price is
+            # known (filed after the last covered session, or a refused job).
+            priced = store.get_pit_report_dates(symbol, source="edgar", since=since, priced_only=True)
+            pending = [
+                d for d in filed_dates
+                if d not in stored
+                or (d not in priced and traded is not None and pd.notna(traded.price_on(d)))
+            ]
 
         for report_date in pending:
-            # Find latest price ON OR BEFORE report_date
-            price = float('nan')
-            if not bars.empty:
-                # pandas slicing. Bar columns are capitalized (Open/High/Low/
-                # Close/Volume) -- see HistoricalStore.get_bars's shape contract.
-                past_bars = bars[bars.index <= report_date]
-                if not past_bars.empty:
-                    price = float(past_bars.iloc[-1]["Close"])
+            price = traded.price_on(report_date) if traded is not None else float("nan")
 
             shares = edgar_fundamentals.extract_shares(facts, report_date)
 
@@ -167,7 +268,13 @@ def _process_one(symbol: str, store: HistoricalStore, since: str, recompute: boo
                 source="edgar",
             )
 
-        if marker is not None:
+        # Every filed date still without a price, not only this run's: a row stored
+        # blank last time must keep the marker off until its price is known.
+        unpriced = [d for d in filed_dates if d not in priced and (traded is None or not traded.covers(d))]
+        if unpriced:
+            logger.info("%s: %d report date(s) await an as-traded price; the next run retries them.",
+                        symbol, len(unpriced))
+        if marker is not None and not unpriced:
             # A narrower later run must not shrink what the state says was covered.
             covered_since = since
             if prior_state is not None and prior_state["filing_marker"] == marker:
@@ -202,6 +309,8 @@ def main():
              "computation itself, e.g. the multi-class share-count fix.",
     )
     args = parser.parse_args()
+    # Filed dates are compared as ISO strings, so "2015-1-1" must become "2015-01-01".
+    args.since = datetime.strptime(args.since, "%Y-%m-%d").date().isoformat()
 
     # Shared resolver (data/portfolio_sync.resolve_universe) so the CLI and the
     # trigger_edgar_backfill MCP tool can never drift on what "all" means.
@@ -243,11 +352,13 @@ def main():
     # completion order. The DB write stays inside the worker: HistoricalStore is
     # thread-safe (self._lock), and hoisting the write would force all N parsed
     # facts dicts to be held live at once.
+    prices = load_traded_closes(tickers, args.since)
     workers = max(1, int(getattr(settings, "EDGAR_MAX_CONCURRENCY", 4)))
     if workers == 1 or len(tickers) <= 1:
-        results = [_process_one(s, store, args.since, args.recompute) for s in tickers]
+        results = [_process_one(s, store, args.since, args.recompute, prices) for s in tickers]
     else:
-        worker = partial(_process_one, store=store, since=args.since, recompute=args.recompute)
+        worker = partial(_process_one, store=store, since=args.since, recompute=args.recompute,
+                         prices=prices)
         with ThreadPoolExecutor(max_workers=min(workers, len(tickers))) as pool:
             results = list(pool.map(worker, tickers))
 

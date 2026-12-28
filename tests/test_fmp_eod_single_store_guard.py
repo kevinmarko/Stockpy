@@ -53,6 +53,8 @@ JOB_RUNNERS = frozenset({
     # LGBM ranker 504 bars per ticker).
     "scripts/train_meta_labelers.py",
     "scripts/train_lgbm.py",
+    # The SEC filings backfill prices each filing at the as-traded close (2026-12-28).
+    "scripts/backfill_edgar_fundamentals.py",
 })
 
 FMP_HOST = "financialmodelingprep.com"
