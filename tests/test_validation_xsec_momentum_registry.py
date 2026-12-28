@@ -25,6 +25,19 @@ from execution.cost_model import TieredCostModel
 from validation.harness import StrategyValidationHarness
 from scripts.refresh_validations import _build_xsec_momentum_adapter
 
+
+@pytest.fixture(autouse=True)
+def _liquid_dollar_volume(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every name trades $100M a day: prices here come from Yahoo, so the FMP
+    bar store's volume is not available (the liquidity floor is tested in
+    test_validation_liquidity_floor.py)."""
+    import scripts.refresh_validations as rv
+
+    def _liquid(tickers, first_date, last_date, *, force=False):
+        return pd.DataFrame(100e6, index=pd.bdate_range("1998-01-01", "2030-12-31"), columns=list(tickers))
+
+    monkeypatch.setattr(rv, "_load_dollar_volume", _liquid)
+
 # Downloads real multi-ticker price history live from Yahoo Finance in its
 # module-scoped fixture — network-dependent, deselected in CI via
 # ``pytest -m "not network"``.

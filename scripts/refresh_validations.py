@@ -132,6 +132,7 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import functools
+import inspect
 import hashlib
 import json
 import logging
@@ -151,6 +152,7 @@ import pandas as pd
 
 from numeric_utils import finite_or_nan
 from validation.pbo_basis import pbo_basis_of
+from validation.liquidity_floor import dollar_volume_eligibility
 from validation.metrics import rolling_downside_deviation
 from validation.thresholds import (
     PBO_MAX,
@@ -775,9 +777,60 @@ def _xsec_zscore(df: pd.DataFrame) -> pd.DataFrame:
     return z.clip(lower=-3.0, upper=3.0)
 
 
+def _dollar_volume_window(name: str, index: pd.DatetimeIndex) -> Tuple[pd.Timestamp, pd.Timestamp]:
+    """First and last date of volume a strategy's liquidity floor needs."""
+    first, last = index[0], index[-1]
+    if name == "forecast_direction_arima_hw":
+        first = max(first, last - pd.DateOffset(years=FORECAST_DIRECTION_WINDOW_YEARS))
+    return first - pd.Timedelta(days=_DOLLAR_VOLUME_LEAD_DAYS), last
+
+
+def _load_dollar_volume(
+    tickers: List[str], first_date: pd.Timestamp, last_date: pd.Timestamp, *, force: bool = False
+) -> pd.DataFrame:
+    """As-traded close x volume per ticker, from the FMP bar store (same
+    admitted job and fail-closed rules as the price download). A ticker FMP has
+    no bars for is absent, never 0."""
+    bars = _read_store_bars(
+        list(tickers), str(first_date.date()), str(last_date.date()), _DOLLAR_VOLUME_VARIANT,
+        need_ohlc=False, spy_rides_along=False, force=force,
+    )
+    return pd.DataFrame(
+        {ticker: frame["Close"] * frame["Volume"] for ticker, frame in bars.items()}
+    ).sort_index()
+
+
+def _liquidity_mask(
+    name: str,
+    dollar_volume: Optional[pd.DataFrame],
+    tickers: List[str],
+    calendar: pd.DatetimeIndex,
+) -> pd.DataFrame:
+    """Which of ``tickers`` may be held on each date of ``calendar``. Loads the
+    volume when the caller did not. Raises when volume is measured for too
+    little of the list."""
+    if dollar_volume is None:
+        dollar_volume = _load_dollar_volume(tickers, *_dollar_volume_window(name, calendar))
+    measured = {t for t in tickers if t in dollar_volume.columns and dollar_volume[t].notna().any()}
+    if len(measured) < MIN_UNIVERSE_COVERAGE_PCT * len(tickers):
+        raise RuntimeError(
+            f"{name}: dollar volume is measured for only {len(measured)} of {len(tickers)} names; the "
+            "liquidity floor cannot be applied (nothing is validated without it)"
+        )
+    unmeasured = [t for t in tickers if t not in measured]
+    if unmeasured:
+        logger.warning("%s: no dollar volume for %d name(s), never held: %s", name, len(unmeasured), unmeasured)
+    eligible = dollar_volume_eligibility(dollar_volume, calendar, tickers)
+    logger.info("%s: liquidity floor blocks %d of %d name-days", name,
+                int((~eligible).to_numpy().sum()), eligible.size)
+    return eligible
+
+
 def _build_lowvol_size_adapter(
     closes: pd.DataFrame,
     shares: Optional[Dict[str, float]] = None,
+    *,
+    dollar_volume: Optional[pd.DataFrame] = None,
 ) -> Tuple[pd.DataFrame, pd.Series, Dict[str, pd.Series]]:
     """Cross-sectional Low-Vol + Size proxy over a multi-ticker universe.
 
@@ -842,8 +895,11 @@ def _build_lowvol_size_adapter(
     size_df = pd.DataFrame(size_cols)
     rets_df = pd.DataFrame(ret_cols)
 
-    low_vol_xz = _xsec_zscore(low_vol_df)
-    size_xz = _xsec_zscore(size_df)
+    # Masked BEFORE the z-score, so a thin name cannot move another name's rank
+    # through the cross-sectional mean and std either.
+    eligible = _liquidity_mask("multifactor_lowvol_size", dollar_volume, tradeable, common_index)
+    low_vol_xz = _xsec_zscore(low_vol_df.where(eligible))
+    size_xz = _xsec_zscore(size_df.where(eligible))
     # Where Size is entirely NaN (no shares), fall back to the Low-Vol tilt only
     # rather than blanking the whole composite.
     composite = pd.concat([low_vol_xz, size_xz]).groupby(level=0).mean()
@@ -1011,6 +1067,8 @@ def _build_garch_voltarget_adapter(
 def _build_xsec_momentum_adapter(
     closes: pd.DataFrame,
     shares: Optional[Dict[str, float]] = None,
+    *,
+    dollar_volume: Optional[pd.DataFrame] = None,
 ) -> Tuple[pd.DataFrame, pd.Series, Dict[str, pd.Series]]:
     """Jegadeesh-Titman 12-1 cross-sectional momentum over a multi-name universe.
 
@@ -1078,7 +1136,8 @@ def _build_xsec_momentum_adapter(
     mom_df = pd.DataFrame(mom_cols)
     rets_df = pd.DataFrame(ret_cols)
 
-    ranks = mom_df.rank(axis=1, pct=True)  # per-day cross-sectional rank
+    eligible = _liquidity_mask("cross_sectional_momentum", dollar_volume, tickers, common_index)
+    ranks = mom_df.where(eligible).rank(axis=1, pct=True)  # per-day cross-sectional rank
 
     def _book(threshold: float) -> pd.Series:
         w = ranks.ge(threshold).astype(float)
@@ -1115,6 +1174,8 @@ def _build_xsec_momentum_adapter(
 def _build_relative_strength_adapter(
     closes: pd.DataFrame,
     shares: Optional[Dict[str, float]] = None,
+    *,
+    dollar_volume: Optional[pd.DataFrame] = None,
 ) -> Tuple[pd.DataFrame, pd.Series, Dict[str, pd.Series]]:
     """Cross-sectional relative strength vs the S&P 500 over a multi-name universe.
 
@@ -1191,7 +1252,8 @@ def _build_relative_strength_adapter(
     # dropped — see the docstring's "Single variant" note: under the shared
     # SMA-200 gate the two books are 0.98-correlated, i.e. the same strategy
     # twice, and PBO measured 0.96 with both kept.)
-    pos = (rs_df > 0.0).astype(float)
+    eligible = _liquidity_mask("relative_strength_xsec", dollar_volume, tickers, common_index)
+    pos = ((rs_df > 0.0) & eligible).astype(float)
     w = pos.div(pos.sum(axis=1).replace(0.0, np.nan), axis=0).fillna(0.0)
 
     X = pd.DataFrame(index=common_index)
@@ -1901,6 +1963,8 @@ def _reconstruct_macro_regime_series(
 def _build_macro_regime_adapter(
     closes: pd.DataFrame,
     shares: Optional[Dict[str, float]] = None,
+    *,
+    dollar_volume: Optional[pd.DataFrame] = None,
 ) -> Tuple[pd.DataFrame, pd.Series, Dict[str, pd.Series]]:
     """Real point-in-time macro-regime backtest — the honest backtest for the
     ``regime-navigator`` Pilot (``signals/macro_regime.py``).
@@ -1980,6 +2044,8 @@ def _build_macro_regime_adapter(
     # against a near-zero (not just exactly-zero) std -- repo convention,
     # see CLAUDE.md's "Degenerate-std guard convention".
     inv_vol = 1.0 / vols_df.where(vols_df >= _DEGENERATE_STD, np.nan)
+    eligible = _liquidity_mask("macro_regime_pit", dollar_volume, tradeable, common_index)
+    inv_vol = inv_vol.where(eligible)
     base_weights = inv_vol.div(inv_vol.sum(axis=1), axis=0).fillna(0.0)
 
     # Macro regime exposure scaling. Default (0.7) applies only to a KNOWN,
@@ -2017,6 +2083,19 @@ def _build_macro_regime_adapter(
 
 FORECAST_DIRECTION_WINDOW_YEARS = 5
 FORECAST_DIRECTION_HORIZON_DAYS = 30
+
+# An adapter that picks from a long symbol list takes a ``dollar_volume`` keyword
+# and is limited to names above the dollar-volume floor
+# (validation/liquidity_floor.py): forecast_direction (the operator's tracked
+# symbols) and the four whole-S&P-500 books, whose members include names that
+# traded thinly in older years. NOT covered: the SPY-only and fixed large-cap
+# books, and the 100-name S&P tier (signal replay, paper rules,
+# sector_quality_rank, lgbm_ranker).
+# As-traded prices and share counts: an adjusted close times a raw volume is
+# wrong by the split factor.
+_DOLLAR_VOLUME_VARIANT = "non-split-adjusted"
+# Calendar days before the window so its first sessions have a full median.
+_DOLLAR_VOLUME_LEAD_DAYS = 60
 
 # Curated baseline for forecast_direction_arima_hw: SPY as a benchmark-only
 # market-trend overlay (Faber SMA-200), plus the same 10-ticker liquid-large-
@@ -2093,6 +2172,8 @@ def _weekly_rebalance_dates(common_index: pd.DatetimeIndex) -> List[pd.Timestamp
 def _build_forecast_direction_adapter(
     closes: pd.DataFrame,
     shares: Optional[Dict[str, float]] = None,
+    *,
+    dollar_volume: Optional[pd.DataFrame] = None,
 ) -> Tuple[pd.DataFrame, pd.Series, Dict[str, pd.Series]]:
     """Narrower ARIMA+Holt-Winters forecast-direction proxy — the honest
     backtest for the ``forecast-aligned`` Pilot (``signals/forecast_alignment.py``).
@@ -2135,6 +2216,12 @@ def _build_forecast_direction_adapter(
     Market trend overlay (SPY > SMA-200) and conviction thresholding
     (expected gain >= 1.5%) filter out noise and whipsaws.
     ``.shift(1)`` no-lookahead.
+
+    LIQUIDITY FLOOR: a name is held only while its median dollar volume over
+    the 20 sessions up to the decision close is at least
+    ``MIN_MEDIAN_DOLLAR_VOLUME`` (``validation/liquidity_floor.py``). It still
+    assumes a held name can be left at the close on the day it drops out. Fails
+    with ``RuntimeError`` when volume is measured for too little of the list.
     """
     from forecasting_engine import ForecastingEngine
     from signals.forecast_alignment import ForecastAlignmentSignal
@@ -2209,6 +2296,11 @@ def _build_forecast_direction_adapter(
 
     score_df = pd.DataFrame(score_cols)
     rets_df = pd.DataFrame(ret_cols)
+
+    eligible = _liquidity_mask(
+        "forecast_direction_arima_hw", dollar_volume, list(score_df.columns), full_index
+    ).loc[common_index]
+    score_df = score_df.where(eligible, 0.0)
 
     sum_abs = score_df.abs().sum(axis=1)
     weights = score_df.div(sum_abs.replace(0.0, np.nan), axis=0).fillna(0.0)
@@ -2316,6 +2408,7 @@ def _fetch_fmp_ohlcv_batch(
     ``['Open', 'High', 'Low', 'Close', 'Volume']`` and a tz-naive,
     ascending-sorted ``DatetimeIndex``.
 
+
     FMP bulk admission (``data/fmp_usage.py``, plan §4.3): the batch first
     needs an admitted job for EVERY ticker (tickers x rows x 140 B plus a 10%
     allowance), printed to stderr with the remaining budget. A refusal raises
@@ -2323,24 +2416,34 @@ def _fetch_fmp_ohlcv_batch(
     reports the refusal (``fmp_not_admitted``) and the CLI exits 75. Bulk hours
     are 20:00-04:00 ET on weekdays; ``--force`` lifts only that rule.
     """
-    from data import eod_bar_store
     from data.market_data import _warn_once_if_fmp_bars_adjustment_mismatched
     from settings import settings
+
+    variant = str(getattr(settings, "FMP_BARS_ADJUSTMENT", "dividend-adjusted") or "dividend-adjusted")
+    _warn_once_if_fmp_bars_adjustment_mismatched(variant)
+    return _read_store_bars(tickers, start_date, end_date, variant, need_ohlc=True,
+                            spy_rides_along=True, force=force)
+
+
+def _read_store_bars(
+    tickers: List[str], start_date: str, end_date: str, variant: str, *,
+    need_ohlc: bool, spy_rides_along: bool, force: bool = False,
+) -> Dict[str, pd.DataFrame]:
+    """One admitted bar-store job for ``variant``, then offline reads. Fails
+    closed (see :func:`_fetch_fmp_ohlcv_batch`, the returns series' wrapper)."""
+    from data import eod_bar_store
 
     ordered = list(dict.fromkeys(tickers))
     if not ordered:
         return {}
 
-    variant = str(getattr(settings, "FMP_BARS_ADJUSTMENT", "dividend-adjusted") or "dividend-adjusted")
-    _warn_once_if_fmp_bars_adjustment_mismatched(variant)
-
     # SPY rides along in the same job so the harness's macro overlay
     # (validation/harness.py::_spy_return_series_fmp, an offline store read)
     # finds it; it is returned only when asked for, and its absence alone
     # never fails the download (the overlay is then "unavailable").
-    job_symbols = ordered + ([] if "SPY" in ordered else ["SPY"])
+    job_symbols = ordered + ([] if "SPY" in ordered or not spy_rides_along else ["SPY"])
     res = eod_bar_store.load_frames("refresh_validations.fetch_ohlcv", job_symbols, variant, start_date,
-                                    end_date, need_ohlc=True, force=force,
+                                    end_date, need_ohlc=need_ohlc, force=force,
                                     echo=lambda line: print(line, file=sys.stderr))
     missing = {t: why for t, why in res.unavailable.items() if t in set(ordered)}
     job = res.job
@@ -5003,6 +5106,7 @@ def _validate_single_strategy(
     n_test_splits: int,
     cost_model: Any,
     harness_cls: Any,
+    force_fetch: bool = False,
 ) -> Tuple[str, dict]:
     """Execute walk-forward validation for a single strategy.
 
@@ -5066,6 +5170,14 @@ def _validate_single_strategy(
         if len(universe) == 1:
             # SPY-style single-name adapter: invoked with a pd.Series.
             X, y, precomputed = adapter_fn(closes_df[universe[0]])
+        elif "dollar_volume" in inspect.signature(adapter_fn).parameters:
+            prices = closes_df[available]
+            dollar_volume = _load_dollar_volume(
+                [t for t in available if t != "SPY"],
+                *_dollar_volume_window(name, prices.dropna(how="all").index),
+                force=force_fetch,
+            )
+            X, y, precomputed = adapter_fn(prices, shares, dollar_volume=dollar_volume)
         else:
             # Cross-sectional adapter: invoked with (closes_df, shares).
             X, y, precomputed = adapter_fn(closes_df[available], shares)
@@ -5361,6 +5473,7 @@ def run_validations(
         n_test_splits=n_test_splits,
         cost_model=cost_model,
         harness_cls=StrategyValidationHarness,
+        force_fetch=force_fetch,
     )
 
     workers = int(max_workers) if max_workers is not None else 1

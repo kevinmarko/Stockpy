@@ -255,6 +255,12 @@ Source for the 2026-09-26 column: `reports/history/cross_sectional_momentum_vali
 The only failing gate is PBO, which moved from 0.356 (2026-09-26, passing) to 0.867 (2026-11-15) while Sharpe (1.000 → 0.986), DSR (1.000 on both) and MaxDD (16.7% → 16.4%) barely moved. In the run history the PBO read 0.533 (2026-09-14), 0.378 (2026-09-21), 0.356 (2026-09-26) and then 0.867 (2026-11-15). This strategy's PBO has swung between runs before (see the 2026-08-22 entries in `docs/VALIDATION_STRATEGY_FIX_LOG.md`, which traced that to concurrent FMP throttling). This run had 100% universe coverage and no concurrent validation run, so the swing is not that artefact; the PBO is measured, with `n_trials=2`. Reported honestly as `deployable=False`.
 
 
+### 2026-12-28: liquidity floor added to the backtest (FAIL to PASS, borderline)
+
+The book now holds a name only above a $1M median dollar volume (`validation/liquidity_floor.py`). On the same data:
+Sharpe 0.940 → 0.931, DSR 1.000 → 1.000, PBO 0.533 → **0.467**, MaxDD 15.5% → 15.5%. The pass is PBO moving under 0.50
+on 3 of 45 test paths with two variants, not a better strategy.
+
 ## Backfill-Screen Live Meta-Labeler Bridge
 
 This signal is eligible for the `ml/forecast_backfill.py` meta-labeler bridge.
