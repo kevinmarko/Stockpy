@@ -351,3 +351,13 @@ from activation.
   unknown market cap at the mid_cap tier when the FMP profile is also unavailable (net-of-cost returns
   slightly lower than an FMP-priced fill of a large cap). Unchanged: S6's arms, metric, read point, hard stop
   and decision rule. Nothing above is edited by this note.
+- 2026-12-28 (**a bug fix in the live sizing arm A records; no S6 outcome was looked at**):
+  - *What changed.* The Kelly lower bound was too low when the Kelly sample held about three losing trades or fewer
+    (0 with one or two in 30), because a bootstrap resample without a loss scored 0. It now scores Kelly's no-loss limit
+    (`docs/known_issues/kelly_lower_bound_rare_losses_2026_12.md`). Samples whose resamples all hold a loss give the
+    same number as before.
+  - *What it means here.* Arm A's weight is whatever was logged at the entry, so entries already collected keep the
+    weight they had, and entries after the deploy carry the corrected one. This is the "Kelly will change too" case
+    above. If the Kelly sample is in the affected state, more entries diverge from arm B; otherwise the change is nil or negligible.
+  - *Unchanged.* Both arms, the metric, the planned n and divergent-pair minimum, the read point, the hard stop and
+    the decision rule. The read discloses the deploy date of this fix. Nothing above is edited by this note.
