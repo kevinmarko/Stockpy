@@ -4557,3 +4557,20 @@ First and only read, frozen by the nightly lab pass on the operator's Mac. No th
 Against its control L16 is worse (-0.78%/yr, p 0.981), the loss coming from trading costs. It fails the lottery guard and
 Holm, which is now final for wave 3: L14, L15 and L16 all fail. Results table: `docs/experiments/lab_README.md`, note of
 the same date.
+
+## 2026-12-28 — Harness maths fixes (costs, family DSR, hit rate, embargo): no re-run yet, stored verdicts are on the old basis
+
+Code only. Detail: `docs/known_issues/harness_cost_rate_and_family_dsr_2026_12.md`.
+
+- **Costs fall from a flat 11 bps per side to 5.61 (`large_cap`) or 6.61 (`mid_cap`).** This is a correction, but it
+  *loosens* the gate: at 0.03/day turnover net return rises by 0.41 or 0.33 points a year. No threshold changed.
+- **Turnover is measured from each strategy's own weights** instead of a registered guess, which *tightens* the gate
+  where the guess was low (`signal_replay_balanced_blend`: 0.06 registered, 0.178 measured). `pairs_trading` keeps its
+  registered 0.04 until its maths is replaced.
+- **Embargo** starts after the last overlapping label, so long-label CPCV splits train on fewer rows.
+- **Family DSR** now corrects for the other strategies. It is a report, not a gate.
+- **Hit rate and average trade** no longer count days without a position.
+
+**Pending:** one full re-run, after the pairs-trading fix has also merged, at 90% coverage or better, with a table of
+every verdict before and after. Until then a summary without `cost_bps_per_side` is on the old basis, and no verdict
+in this log is changed by this entry.

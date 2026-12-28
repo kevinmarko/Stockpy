@@ -19,3 +19,22 @@ size; one ruinous loss among small wins still sizes at 0; the report matches pro
 changed. Study S6 has a dated note, because its arm A logs the live weight.
 
 **Checks.** Lint passed. `make ci`: 29,434 passed, 30 skipped, 0 failed. The quick gate's table is in the PR.
+
+## PR 2: backtest and statistics maths
+
+**Problems.** Backtests charged 11 bps on each side of a trade, about a whole round trip, and ignored the cost model they
+were given. The correction for testing many strategies corrected nothing. Seven smaller faults are listed in the
+known-issue file, `docs/known_issues/harness_cost_rate_and_family_dsr_2026_12.md`.
+
+**What review changed.** The first version only halved the cost rate. A reviewer measured what the strategies really
+trade and found the registered turnover was often far too low (0.06 a day against 0.178 for the blend). The old, too-high rate had
+been hiding that. So every adapter now measures its own turnover. Review also found that the new backtest stop could
+leave the account short when the exit came on the same bar, and an advisor found the first family correction too strict.
+
+**Proof.** `tests/test_maths_review_{harness_costs,turnover,family_dsr,leakage_edgar,simulation_stress}_2026_12.py`. The
+two stop tests fail when the stop is moved back to the fill bar.
+
+**Effect.** No threshold, setting, order or live score changes. Stored verdicts are on the old basis until one full re-run
+on the Mac, after PR 5, with a before and after table.
+
+**Checks.** The gate's table is in the PR.

@@ -155,7 +155,8 @@ proven):
   here), removing roughly a third of the live signal's intended feature set.
 * **`turnover=0.03`** is a reasoned estimate (matching `cross_sectional_momentum`/
   `relative_strength_xsec`'s own daily-rebalance figure), not measured directly from this
-  adapter's own weight series — a real measurement was not performed for this entry.
+  adapter's own weight series — a real measurement was not performed for this entry. (Since 2026-12-28 each fold
+  measures it from the ranker's own long and short books; the numbers above were made with 0.03.)
 
 **Not a contradiction of the module's live status**: `signals/lgbm_ranker.py` was already, and
 remains, dormant by default (neutral `0.0` contribution) until `ml/registry.yaml` independently
@@ -380,7 +381,9 @@ Sharpe/PBO/DSR/MaxDD is stated here.
    series `r × 5/21` (each 5-day cohort carries 5/21 of capital for 21 days); compounding raw 21-day
    returns every 5 days would imply 4.2x gross leverage.
 3. **Cost.** The `0.03`/day turnover cost is now charged for all 21 trading days each observation
-   covers (`0.03 × 11 bps × 21 = 6.93 bps` per observation), not once (0.33 bps).
+   covers (`0.03 × 11 bps × 21 = 6.93 bps` per observation), not once (0.33 bps). Since 2026-12-28 the rate is the
+   cost model's mid-cap side, 6.61 bps, and the turnover is measured per fold: up to 4.0 per 21 days (a full sale and
+   rebuy of both legs), so at most 26 bps per observation.
 4. **DSR sample size.** DSR now uses the effective independent count `T × 5/21` instead of counting
    every overlapping observation, which lowers DSR for the same Sharpe.
 

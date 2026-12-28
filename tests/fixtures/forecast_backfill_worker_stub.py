@@ -35,8 +35,8 @@ the child gets the full parent environment):
   no_result      -- emit the first phase event, then exit immediately
                     WITHOUT ever emitting a 'result' event -- exercises
                     _drain_events' EOF-with-no-result fallback.
-  echo_params    -- read the one JSON params line off --params-fd and write
-                    it VERBATIM to the file at the STUB_ECHO_PATH
+  echo_params    -- write the JSON params line read off --params-fd
+                    VERBATIM to the file at the STUB_ECHO_PATH
                     environment variable (a side-channel for test
                     verification only -- never part of the real
                     events-stream protocol), then emit a normal successful
@@ -88,9 +88,11 @@ def main(argv=None) -> int:
     emit = _make_emitter(events_fh)
 
     try:
-        if behavior == "echo_params":
-            params_fh = os.fdopen(args.params_fd, "r", encoding="utf-8", closefd=True)
+        # Read first, like the real worker: exiting before the parent has written gives it a broken pipe.
+        with os.fdopen(args.params_fd, "r", encoding="utf-8", closefd=True) as params_fh:
             raw = params_fh.readline()
+
+        if behavior == "echo_params":
             echo_path = os.environ.get("STUB_ECHO_PATH")
             if echo_path:
                 with open(echo_path, "w", encoding="utf-8") as fh:

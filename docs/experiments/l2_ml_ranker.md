@@ -620,3 +620,7 @@ result that is neither. Run 12 more months, no change, read again.
   3.79%/yr (90% interval -7.93% to 0.47%), while gbm led it by 4.04%/yr (one-sided p 0.047) and led equal weight by
   3.82%/yr (p 0.049). So the 7.83%/yr against blend overstates what the model adds to simply holding the universe.
   Exploratory, decides nothing; the decision above stands.
+- 2026-12-28 (**a fix in shared cross-validation code; L2 is not re-run and nothing above changes**).
+  `validation/purged_cv.py` now starts the embargo after the test labels end. Before, a 12-month label had already
+  purged the embargoed rows, so the CV diagnostic's 1% embargo (item 11) removed nothing extra. The frozen CV figures
+  were computed that way. The walk-forward read, the primary metric, the guards and the decision do not use this code.

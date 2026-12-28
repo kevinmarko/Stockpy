@@ -36,6 +36,11 @@ class CombinatorialPurgedCV:
     ) -> Generator[Tuple[np.ndarray, np.ndarray, Tuple[int, ...]], None, None]:
         """
         Yields (train_idx, test_idx, path_id).
+
+        The embargo (``int(n_samples * embargo_pct)`` rows) follows the end of
+        each test block's labels (Lopez de Prado): it starts after the last row
+        whose time is <= the block's latest ``t1``. Rows up to that point are
+        already purged, so counting from the block's last row would waste it.
         
         Args:
             X: Input features DataFrame.
@@ -169,8 +174,12 @@ class CombinatorialPurgedCV:
             overlaps_start = (t1_vals >= test_start_time) & (X_times <= test_start_time)
             # Case 3: Train starts before max_test_t1 and ends after test start (overlaps end)
             overlaps_end = (X_times >= test_start_time) & (X_times <= max_test_t1)
-            # Embargo: Purge if train starts within embargo window after test block end index
-            embargo = (indices > test_end_idx) & (indices <= test_end_idx + embargo_size)
+            # Embargo: counted from the last row the test labels reach, not the
+            # block's last row -- rows in between are purged already.
+            label_end_idx = np.flatnonzero(X_times <= max_test_t1).max(initial=test_end_idx)
+            # Whole dates: a panel's last embargoed date is not split by ticker.
+            embargo_end = X_times[min(label_end_idx + embargo_size, n_samples - 1)]
+            embargo = (indices > label_end_idx) & (X_times <= embargo_end)
 
             drop_mask = starts_within | overlaps_start | overlaps_end | embargo
             block_drop_masks.append(drop_mask)

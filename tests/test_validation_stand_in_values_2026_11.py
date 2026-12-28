@@ -28,7 +28,9 @@ from validation.harness import (
     compute_family_multiple_testing_report,
 )
 from validation.metrics import deflated_sharpe_ratio, run_cpcv_evaluation
-from validation.multiple_testing import deflated_sharpe_family, format_multiple_testing_summary
+from validation.multiple_testing import (
+    deflated_sharpe_family, family_effective_trials, family_z_variance, format_multiple_testing_summary,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -161,7 +163,15 @@ class TestFamilyMultipleTesting:
         expected_own_a = deflated_sharpe_ratio(1.2, 3, 0.04, -0.3, 4.0, 1000.0, 252.0)
         assert fam["a_tested"].dsr_single_strategy == pytest.approx(expected_own_a)
         # Family total trials = 3 + 1 + 1 + 4 = 9.
-        expected_family_a = deflated_sharpe_ratio(1.2, 9, 0.04, -0.3, 4.0, 1000.0, 252.0)
+        # Spread across the three strategies with measured moments, in A's units.
+        inputs = [a_inputs, d_inputs, {"sr_observed": 0.7, "n_trials": 1, "sr_variance": 1e-6,
+                                       "n_observations": 500.0, "freq": 252.0}]
+        v = family_z_variance(*([i[k] for i in inputs] for k in ("sr_observed", "n_observations", "freq")))
+        # The legacy strategy's one trial counts too; near-copies count once.
+        n_eff = 1 + family_effective_trials(
+            *([i[k] for i in inputs] for k in ("n_trials", "sr_variance", "n_observations", "freq")))
+        assert 4 <= n_eff <= 9
+        expected_family_a = deflated_sharpe_ratio(1.2, n_eff, v * 252.0 / 999.0, -0.3, 4.0, 1000.0, 252.0)
         assert fam["a_tested"].n_trials_family == 9
         assert fam["a_tested"].dsr_family_corrected == pytest.approx(expected_family_a)
         assert fam["a_tested"].dsr_family_corrected <= fam["a_tested"].dsr_single_strategy
@@ -189,13 +199,13 @@ class TestFamilyMultipleTesting:
 
     def test_per_strategy_nan_moment_gives_nan_dsr(self):
         res = deflated_sharpe_family(
-            [1.0, 1.0], [5, 5], sr_variance=[0.05, None], skew=[0.0, 0.0],
-            kurtosis=[3.0, 3.0], n_observations=[500, 500], freq=[252, 252],
+            [1.0, 1.0, 1.2], [5, 5, 5], sr_variance=[0.05, None, 0.05], skew=[0.0] * 3,
+            kurtosis=[3.0] * 3, n_observations=[500] * 3, freq=[252] * 3,
         )
         assert np.isfinite(res[0].dsr_family_corrected)
         assert np.isnan(res[1].dsr_single_strategy) and np.isnan(res[1].dsr_family_corrected)
         # NaN rows print as n/a, never "nan".
-        text = format_multiple_testing_summary([True, None], ["s0", "s1"], res)
+        text = format_multiple_testing_summary([True, None, True], ["s0", "s1", "s2"], res)
         assert "nan" not in text.lower().replace("n/a", "")
 
 

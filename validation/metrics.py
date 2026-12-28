@@ -649,6 +649,9 @@ def run_cpcv_evaluation(
                     **trial,
                     "train_returns": cost_model_fn(trial["train_returns"], trial.get("turnover", 0.05)),
                     "test_returns": cost_model_fn(trial["test_returns"], trial.get("turnover", 0.05)),
+                    # Kept to tell traded days from flat ones below: after costs
+                    # every flat day is a small loss, not 0.
+                    "pre_cost_test_returns": trial["test_returns"],
                 }
                 for trial in trials
             ]
@@ -867,7 +870,7 @@ def run_cpcv_evaluation(
         # True downside deviation over all periods (sortino_ratio); NaN on a
         # degenerate one, as before.
         per_path_sortino.append(sortino_ratio(oos_returns, freq=freq))
-        trade_days = oos_returns != 0
+        trade_days = selected_trial.get("pre_cost_test_returns", oos_returns) != 0
         per_path_hit_rate.append(float((oos_returns[trade_days] > 0).mean()) if trade_days.any() else np.nan)
         per_path_avg_trade.append(float(oos_returns[trade_days].mean()) if trade_days.any() else np.nan)
         per_path_turnover.append(float(selected_trial.get("turnover", 0.05)))
