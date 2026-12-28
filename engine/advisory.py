@@ -1070,7 +1070,10 @@ def evaluate(
         nonlocal current_price, is_stale
         try:
             quote = market.get_latest_quote(symbol)
-            current_price = quote.price
+            price = float(quote.price)
+            if not math.isfinite(price) or price <= 0.0:
+                raise ValueError(f"unusable quote price {price}")
+            current_price = price
             is_stale = quote.is_stale
         except Exception as exc:
             logger.warning("advisory[%s]: quote fetch failed — %s", symbol, exc)
@@ -1129,8 +1132,6 @@ def evaluate(
             if _close is not None:
                 current_price, price_as_of = _close
                 price_source = "bar_close"
-            elif live_quote:
-                current_price = float(bars_df["Close"].iloc[-1])
     except Exception as exc:
         logger.warning("advisory[%s]: bars fetch failed — %s", symbol, exc)
         partial_flags.append("bars_unavailable")
@@ -1140,7 +1141,7 @@ def evaluate(
         # quote after all (never a missing or fabricated price).
         _fetch_quote()
 
-    if current_price <= 0.0:
+    if not current_price > 0.0:  # NaN too: it fails every comparison
         # Cannot produce any meaningful recommendation without a price.
         logger.error("advisory[%s]: no usable price; returning HOLD/PARTIAL.", symbol)
         return _fallback_hold(symbol, "No usable price data — provider returned 0 or raised.")

@@ -19,7 +19,15 @@ import pytest
 from execution import agentic_cycle as ac
 from execution import agentic_preflight as ap
 from execution import queue_builder as qb
-from tests.test_advisory_quotes_candidates_only import _seed, _step_ctx, step_env  # noqa: F401
+from tests.test_advisory_quotes_candidates_only import (  # noqa: F401
+    _evaluate,
+    _held,
+    _market_without_latest_close,
+    _passthrough_historical_store,
+    _seed,
+    _step_ctx,
+    step_env,
+)
 from tests.test_queue_builder import _RTH, _calm_macro, _Pos, _Rec, _rr
 
 
@@ -57,6 +65,22 @@ class TestQueueHoldsNonLiveDecisions:
         i = _live(_Rec("NVDA", "BUY", 0.95, suggested_position_pct=0.05, price_source="bar_close"))
         assert i["allow_place"] is False
         assert "decision_price_not_live: price_source=bar_close" in i["gate_reasons"]
+
+    def test_a_decision_with_no_price_never_becomes_an_order(self, live_cap):
+        """The advisory's real result for a NaN quote plus a missing latest close. A quote
+        that raises is already stopped by its PARTIAL conviction (at most 0.6, below both
+        floors); a returned NaN kept full conviction. A SELL, because the preflight's own
+        missing-price veto covers BUYs only."""
+        held = {"NVDA": _held("NVDA")}
+
+        def intents(**market_kw):
+            rec = _evaluate(_market_without_latest_close(**market_kw), symbol="NVDA",
+                            position=held["NVDA"], signal="SELL")
+            return qb.build_execution_queue(_rr([rec], held=held), mode="live", now=_RTH,
+                                            macro_dto=_calm_macro())["intents"]
+
+        assert [i["allow_place"] for i in intents()] == [True]  # control: with a quote it queues
+        assert intents(price=float("nan")) == []
 
     def test_missing_source_fails_closed(self, live_cap):
         @dataclass

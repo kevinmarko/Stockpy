@@ -24,6 +24,7 @@ from pipeline import advisory_quote_set as aq
 from tests.test_advisory import (
     _MOCK_TECH,
     _PassthroughHistoricalStore,
+    _StubPortfolioPosition,
     _make_account_snapshot,
     _make_bars,
     _make_market_provider,
@@ -42,7 +43,7 @@ def _passthrough_historical_store():
 # evaluate(live_quote=...)
 # ---------------------------------------------------------------------------
 
-def _evaluate(market, symbol="TEST", **kw):
+def _evaluate(market, symbol="TEST", *, position=None, signal="BUY", **kw):
     from engine.advisory import evaluate
     from transactions_store import TransactionsStore
 
@@ -57,10 +58,10 @@ def _evaluate(market, symbol="TEST", **kw):
             h: 0.18 for h in (1, 10, 30, 60, 90)
         }
         MockSE.return_value.evaluate_security.return_value = {
-            "Action Signal": "BUY", "Score": 70, "Kelly Target": 0.02,
+            "Action Signal": signal, "Score": 70, "Kelly Target": 0.02,
         }
         return evaluate(
-            symbol, position=None, market=market, snapshot=_make_account_snapshot(),
+            symbol, position=position, market=market, snapshot=_make_account_snapshot(),
             macro_dto=None, transactions_store=TransactionsStore(db_url="sqlite:///:memory:"),
             persist_forecast=False, **kw,
         )
@@ -119,6 +120,45 @@ class TestEvaluateBarClose:
         market = _make_market_provider(price=0.0, quote_raise=True, bars_raise=True)
         rec = _evaluate(market, live_quote=False)
         assert rec.action == "HOLD" and rec.price_source == "unavailable"
+
+
+def _held(symbol):
+    return _StubPortfolioPosition(
+        symbol=symbol, quantity=10.0, average_cost=100.0, current_price=120.0, market_value=1200.0,
+        unrealized_pl=200.0, unrealized_pl_pct=20.0, dividends_received=0.0, name=symbol,
+    )
+
+
+def _market_without_latest_close(price=100.0, **kw):
+    bars = _make_bars(252, 100.0)
+    bars.iloc[-1, bars.columns.get_loc("Close")] = float("nan")
+    return _make_market_provider(price=price, bars=bars, **kw)
+
+
+class TestNoPriceIsAHold:
+    """No finite positive price is a HOLD. NaN used to pass the guard and keep the "live_quote" label."""
+
+    @staticmethod
+    def _assert_hold(rec):
+        assert (rec.action, rec.suggested_position_pct, rec.price_source) == ("HOLD", 0.0, "unavailable")
+
+    @pytest.mark.parametrize("live_quote", [True, False])
+    @pytest.mark.parametrize("held", [False, True])
+    def test_failed_quote_and_missing_latest_close(self, held, live_quote):
+        market = _market_without_latest_close(quote_raise=True)
+        position = _held("TEST") if held else None
+        self._assert_hold(_evaluate(market, position=position, live_quote=live_quote))
+
+    @pytest.mark.parametrize("live_quote", [True, False])
+    @pytest.mark.parametrize("bad", [float("nan"), float("inf")])
+    def test_non_finite_quote_and_missing_latest_close(self, bad, live_quote):
+        self._assert_hold(_evaluate(_market_without_latest_close(price=bad), live_quote=live_quote))
+
+    @pytest.mark.parametrize("bad", [float("nan"), float("inf"), -5.0])
+    def test_unusable_quote_uses_the_bar_close_and_says_so(self, bad):
+        rec = _evaluate(_make_market_provider(price=bad, bars=_make_bars(252, 100.0)))
+        assert rec.price_source == "bar_close"
+        assert rec.data_quality == "PARTIAL"
 
 
 # ---------------------------------------------------------------------------
