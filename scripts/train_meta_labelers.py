@@ -363,6 +363,10 @@ def _sample_event_dates(close: pd.Series) -> pd.DatetimeIndex:
 # tests/test_meta_labeler_primary_score_parity.py pins the two together.
 _ROC_12M_MIN_BARS = 254
 
+# Sessions a name with no new bar stays in the training cross-section: covers
+# a hole in its stored history, not a name that has stopped trading.
+_XSEC_MISSING_BAR_LIMIT = 5
+
 
 def _served_window_starts(index: pd.DatetimeIndex) -> np.ndarray:
     """Position of the first bar a live cycle run on each date of ``index``
@@ -435,9 +439,16 @@ def _cross_sectional_momentum_scores(panel: Dict[str, pd.Series]) -> Dict[str, p
         ret = close.shift(22) / base.where(base > 0) - 1.0
         # Live ranks a name only from XSEC_REQUIRED_BARS served closes.
         returns[symbol] = ret.where(_bars_served(close.index) >= XSEC_REQUIRED_BARS)
-    ranks = xsec_unit_ranks_wide(pd.DataFrame(returns))
+    # Live ranks each name on its latest closes, so a name with no bar on a
+    # date keeps its last return for a few sessions (only absent dates are
+    # filled: an unmeasured return stays NaN).
+    dates = pd.DatetimeIndex([]).append([r.index for r in returns.values()]).unique().sort_values()
+    ranks = xsec_unit_ranks_wide(pd.DataFrame({
+        symbol: r.reindex(dates, method="ffill", limit=_XSEC_MISSING_BAR_LIMIT)
+        for symbol, r in returns.items()
+    }))
     scores = global_registry.get("cross_sectional_momentum").compute_batch_xsec(ranks)
-    return {symbol: scores[symbol] for symbol in panel}
+    return {symbol: scores[symbol].reindex(close.index) for symbol, close in panel.items()}
 
 
 def _build_primary_signal_series(
@@ -591,8 +602,11 @@ def _events_features_labels_for_symbol(
     # series at the event date (dropna: an event date the cross-sectional
     # rank or the time-series score has no valid value for -- too little
     # history, or an unmeasurable GARCH_Vol -- is excluded rather than
-    # defaulting to a fabricated 0/neutral).
+    # defaulting to a fabricated 0/neutral). A score of exactly 0 (the median
+    # of an odd cross-section) is no trade: fit_from_primary skips it, and here
+    # it would only pad the CPCV returns with zeros.
     sig_at_event = primary_signal.reindex(ev_index).dropna()
+    sig_at_event = sig_at_event[sig_at_event != 0]
     if sig_at_event.empty:
         return empty
     y_primary = np.sign(sig_at_event).astype(int)

@@ -126,6 +126,31 @@ def test_a_name_too_young_for_the_live_rank_is_neither_scored_nor_ranked():
         assert got == pytest.approx({s: o.score for s, o in live.items()}, abs=1e-12)
 
 
+def test_a_name_missing_one_bar_is_still_ranked_as_live_ranks_it():
+    """Live takes each name's latest closes, so a hole in one name's history
+    must not change every other name's rank that day."""
+    panel = {f"S{i}": _close(40 + i) for i in range(5)}
+    asof = panel["S0"].index[500]
+    panel["S4"] = panel["S4"].drop(asof)
+    primary = trainer._build_primary_signal_series(XS, panel)
+    live = _live_xs_outputs(panel, asof)
+    assert len(live) == 5
+    for s in ("S0", "S1", "S2", "S3"):
+        assert primary[s].loc[asof] == pytest.approx(live[s].score, abs=1e-12)
+
+
+def test_flat_median_name_is_not_a_training_event():
+    """The middle of an odd cross-section scores exactly 0: no trade, so it
+    must not enter the CPCV returns as a 0-return observation."""
+    panel = {f"S{i}": _close(50 + i) for i in range(5)}
+    scores = trainer._build_primary_signal_series(XS, panel)
+    flat = sum(int((scores[s].reindex(trainer._sample_event_dates(c)) == 0).sum())
+               for s, c in panel.items())
+    assert flat > 0
+    for X, y_primary in _trained(XS, panel).values():
+        assert (y_primary != 0).all() and (X["primary_score"] != 0).all()
+
+
 def test_return_below_the_risk_free_rate_trains_as_the_short_it_is_live():
     """Same noise every 252 bars plus a 2% drift: ROC_12M is 2% on every bar,
     a positive return but below the risk-free rate."""
@@ -180,6 +205,18 @@ def test_history_gap_longer_than_the_served_window_is_unmeasured(signal_id):
     assert after.notna().any()
 
 
+def test_timeseries_score_starts_at_exactly_the_live_history_floor():
+    """After the gap the served window restarts, so the 254th bar is the first
+    one live can score."""
+    idx = pd.bdate_range("2020-01-01", periods=300).append(pd.bdate_range("2023-06-01", periods=300))
+    close = pd.Series(_close(6, n=600).to_numpy(), index=idx)
+    last_short, first_ok = idx[300 + 252], idx[300 + 253]
+    got = trainer._timeseries_momentum_scores("S", close, pd.DatetimeIndex([last_short, first_ok]))
+    assert np.isnan(got.loc[last_short])
+    assert _live_ts_output(close, last_short).confidence == 0.0
+    assert got.loc[first_ok] == pytest.approx(_live_ts_output(close, first_ok).score, abs=1e-9)
+
+
 def test_history_floor_matches_the_live_constant():
     from engine.advisory import ROC_12M_MIN_BARS
 
@@ -196,7 +233,9 @@ def test_unknown_signal_id_is_refused():
 @pytest.mark.parametrize("signal_id", [TS, XS])
 def test_future_prices_do_not_change_past_features(signal_id):
     panel = {f"S{i}": _close(30 + i) for i in range(3)}
-    cut = panel["S0"].index[480]
+    # Cut ON an event: a one-bar lookahead shows only at the last kept bar.
+    events = trainer._sample_event_dates(panel["S0"])
+    cut = events[events <= panel["S0"].index[480]][-1]
     rng = np.random.default_rng(8)
     changed = {}
     for s, c in panel.items():
@@ -210,6 +249,7 @@ def test_future_prices_do_not_change_past_features(signal_id):
         (Xa, ya), (Xb, yb) = before[s], after[s]
         Xa, Xb = Xa.loc[:cut], Xb.loc[:cut]
         assert len(Xa) > 3
+        assert s != "S0" or Xa.index[-1] == cut
         pd.testing.assert_frame_equal(Xa, Xb, check_exact=True)
         pd.testing.assert_series_equal(ya.loc[:cut], yb.loc[:cut], check_exact=True)
         assert not before[s][0].loc[cut:].equals(after[s][0].loc[cut:]), "perturbation had no effect"
