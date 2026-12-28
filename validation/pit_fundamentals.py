@@ -28,10 +28,13 @@ payloads may carry no such field — see
 ``_extract_report_date`` for the exact keys checked).
 
 This module therefore checks ONLY what is honestly derivable:
-  1. If a report/quarter-end date is present in the raw provider payload,
-     assert it is <= the decision date being evaluated. A date AFTER the
-     decision date is unambiguous look-ahead and FAILS.
-  2. If no such date is present at all, the check FAILS CLOSED as
+  1. A report/quarter-end or filing date AFTER the decision date is
+     unambiguous look-ahead and FAILS.
+  2. A quarter that has ended is not yet public, so a period-end date on or
+     before the decision date does not PASS by itself. PASS also needs a
+     filing/acceptance date on or before the decision date, or the row having
+     been cached (``as_of``) on or before it. Otherwise "unverifiable".
+  3. If no such date is present at all, the check FAILS CLOSED as
      "unverifiable" — it never assumes the data was legitimately available
      just because no contradicting evidence was found. This mirrors
      CONSTRAINT #4's spirit ("never fabricate/assume legitimacy") even
@@ -70,6 +73,11 @@ REPORT_DATE_KEYS: List[str] = [
     "report_date",         # platform-added column (see data/historical_store.py)
     "earningsTimestamp",   # yfinance (occasionally present): next/last earnings call
 ]
+
+# Keys that date the FILING itself, i.e. when the figures became public.
+# ``report_date`` is not one: the column holds a period end for live snapshots
+# and a filing date for EDGAR rows (whose ``as_of`` already proves them).
+FILING_DATE_KEYS: List[str] = ["filingDate", "acceptedDate", "fillingDate"]
 
 
 @dataclass
@@ -145,10 +153,12 @@ def _coerce_decision_date(decision_date) -> date:
     raise ValueError(f"Unparsable decision_date: {decision_date!r}")
 
 
-def _extract_report_date(raw_payload: Dict[str, Any]) -> tuple[Optional[date], Optional[str]]:
+def _extract_report_date(
+    raw_payload: Dict[str, Any], keys: Optional[List[str]] = None,
+) -> tuple[Optional[date], Optional[str]]:
     """Return ``(report_date, source_key)`` recovered from *raw_payload*.
 
-    Checks ``REPORT_DATE_KEYS`` in order; returns the first key present with
+    Checks *keys* (default ``REPORT_DATE_KEYS``) in order; returns the first key present with
     a non-None, parseable value. Handles both epoch-seconds (yfinance's
     convention for ``mostRecentQuarter``/``lastFiscalYearEnd``) and ISO date
     strings (the platform-added ``report_date`` column). Returns
@@ -159,7 +169,7 @@ def _extract_report_date(raw_payload: Dict[str, Any]) -> tuple[Optional[date], O
     if not raw_payload:
         return None, None
 
-    for key in REPORT_DATE_KEYS:
+    for key in keys or REPORT_DATE_KEYS:
         val = raw_payload.get(key)
         if val is None:
             continue
@@ -188,6 +198,7 @@ def audit_fundamentals_snapshot(
     raw_payload: Optional[Dict[str, Any]],
     *,
     fields_checked: Optional[List[str]] = None,
+    row_as_of: Optional[str] = None,
 ) -> PITAuditResult:
     """Audit whether *raw_payload*'s fundamentals were knowable as of
     *decision_date*.
@@ -210,15 +221,19 @@ def audit_fundamentals_snapshot(
         through to the result for reporting; the date check itself is
         company-level (see module docstring).
 
+    row_as_of:
+        Day the payload was cached (``fundamentals_history.as_of``), if known.
+
     Returns
     -------
     PITAuditResult
-        ``verdict="PASS"`` iff a report date was found AND
-        ``report_date <= decision_date``.
-        ``verdict="FAIL"`` iff a report date was found AND it is AFTER
+        ``verdict="PASS"`` iff no date is after ``decision_date`` AND there is
+        public-availability evidence: a filing date in the payload, or
+        ``row_as_of`` on or before ``decision_date``.
+        ``verdict="FAIL"`` iff a report or filing date is AFTER
         ``decision_date`` (unambiguous look-ahead).
-        ``verdict="UNVERIFIABLE"`` iff no usable report-date field was found
-        in the payload at all (fail-closed — never assumes legitimacy).
+        ``verdict="UNVERIFIABLE"`` otherwise: no usable date field, or only a
+        period-end date (fail-closed — never assumes legitimacy).
         Any exception during evaluation degrades to a FAILED result with
         ``error`` set — this function never raises (CONSTRAINT #6).
     """
@@ -243,6 +258,10 @@ def audit_fundamentals_snapshot(
     try:
         payload = raw_payload or {}
         report_d, source_key = _extract_report_date(payload)
+        filed_d, filed_key = _extract_report_date(payload, FILING_DATE_KEYS)
+        # A filing date after the decision outranks an earlier period end.
+        if filed_d is not None and (report_d is None or filed_d > decision_d):
+            report_d, source_key = filed_d, filed_key
 
         if report_d is None:
             return PITAuditResult(
@@ -260,7 +279,33 @@ def audit_fundamentals_snapshot(
                 ),
             )
 
+        cached_d = None
+        if row_as_of:
+            try:
+                cached_d = _coerce_decision_date(str(row_as_of))
+            except ValueError:
+                cached_d = None  # an unreadable cache day is no evidence
+
         if report_d <= decision_d:
+            if filed_d is not None:
+                evidence = f"filed {filed_d.isoformat()}"
+            elif cached_d is not None and cached_d <= decision_d:
+                evidence = f"cached {cached_d.isoformat()}"
+            else:
+                return PITAuditResult(
+                    symbol=symbol,
+                    decision_date=decision_d.isoformat(),
+                    verdict="UNVERIFIABLE",
+                    report_date=report_d.isoformat(),
+                    report_date_source_key=source_key,
+                    fields_checked=fields_checked,
+                    reason=(
+                        f"Report date {report_d.isoformat()} (from {source_key}) is "
+                        f"on/before decision date {decision_d.isoformat()}, but no "
+                        "filing date and no row cached by then shows the figures "
+                        "were public yet."
+                    ),
+                )
             return PITAuditResult(
                 symbol=symbol,
                 decision_date=decision_d.isoformat(),
@@ -270,8 +315,8 @@ def audit_fundamentals_snapshot(
                 fields_checked=fields_checked,
                 reason=(
                     f"Report date {report_d.isoformat()} (from {source_key}) is "
-                    f"on/before decision date {decision_d.isoformat()} — no "
-                    "look-ahead detected."
+                    f"on/before decision date {decision_d.isoformat()} and the "
+                    f"figures were {evidence} — no look-ahead detected."
                 ),
             )
 
@@ -373,25 +418,13 @@ def audit_from_historical_store(
             symbol, exc,
         )
 
-    if stored_report_date:
-        raw_payload: Dict[str, Any] = {"report_date": stored_report_date}
-    else:
-        raw_payload = {}
-        if raw_json_str:
-            try:
-                import json
-                raw_payload = json.loads(raw_json_str)
-            except Exception as exc:
-                logger.warning(
-                    "audit_from_historical_store(%s): raw_json decode failed: %s",
-                    symbol, exc,
-                )
-                raw_payload = {}
-
+    row_as_of = _str_day(row_as_of_str)
     result = audit_fundamentals_snapshot(
-        symbol, decision_date, raw_payload, fields_checked=fields_checked,
+        symbol, decision_date,
+        _payload_from_row(symbol, stored_report_date, raw_json_str),
+        fields_checked=fields_checked, row_as_of=row_as_of,
     )
-    result.row_as_of = _str_day(row_as_of_str)
+    result.row_as_of = row_as_of
     return result
 
 
@@ -401,19 +434,21 @@ def _str_day(value: Any) -> Optional[str]:
 
 def _payload_from_row(symbol: str, report_date: Optional[str],
                       raw_json_str: Optional[str]) -> Dict[str, Any]:
-    """The payload to audit for one stored row: its ``report_date`` column
-    when set, else its decoded ``raw_json`` (rows written before the column
-    existed), else ``{}`` (UNVERIFIABLE downstream)."""
-    if report_date:
-        return {"report_date": report_date}
+    """The payload to audit for one stored row: its decoded ``raw_json``, with
+    the ``report_date`` column taking the place of its date keys when set.
+    Filing-date keys are kept either way. ``{}`` is UNVERIFIABLE downstream."""
+    decoded: Dict[str, Any] = {}
     if raw_json_str:
         try:
             import json
-            decoded = json.loads(raw_json_str)
-            return decoded if isinstance(decoded, dict) else {}
+            loaded = json.loads(raw_json_str)
+            decoded = loaded if isinstance(loaded, dict) else {}
         except Exception as exc:  # noqa: BLE001
             logger.warning("PIT audit(%s): raw_json decode failed: %s", symbol, exc)
-    return {}
+    if not report_date:
+        return decoded
+    filing = {k: decoded[k] for k in FILING_DATE_KEYS if k in decoded}
+    return {"report_date": report_date, **filing}
 
 
 def _audit_row_current_on(store, symbol: str, decision_date,
@@ -449,7 +484,7 @@ def _audit_row_current_on(store, symbol: str, decision_date,
     row_as_of, report_date, raw_json_str = row
     result = audit_fundamentals_snapshot(
         symbol, day, _payload_from_row(symbol, report_date, raw_json_str),
-        fields_checked=fields_checked,
+        fields_checked=fields_checked, row_as_of=_str_day(row_as_of),
     )
     result.row_as_of = _str_day(row_as_of)
     return result

@@ -80,6 +80,11 @@ describe("MOCK_PIT_COVERAGE / mockPitAudit", () => {
     const fail = mockPitAudit("AAPL", "2026-01-02");
     expect(fail.verdict).toBe("FAIL");
     expect(fail.passed).toBe(false);
+    // The quarter had ended but the row was cached two days later: not proven public.
+    const early = mockPitAudit("AAPL", "2026-11-01");
+    expect(early.verdict).toBe("UNVERIFIABLE");
+    expect(early.passed).toBe(false);
+    expect(early.report_date).toBe("2026-10-30");
     const unk = mockPitAudit("ZZZZ", "2026-11-18");
     expect(unk.verdict).toBe("UNVERIFIABLE");
     expect(unk.passed).toBe(false);

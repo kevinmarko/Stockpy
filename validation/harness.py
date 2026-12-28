@@ -298,6 +298,8 @@ class ValidationReport:
         dsr_inputs: Optional[Dict[str, Any]] = None,
         oos_paths_total: Optional[int] = None,
         oos_paths_valid: Optional[int] = None,
+        cost_tier: Optional[str] = None,
+        cost_bps_per_side: Optional[float] = None,
     ):
         self.name = name
         self.start_date = start_date
@@ -387,6 +389,10 @@ class ValidationReport:
         # moments and sample size rather than invented defaults. None when
         # CPCV produced no measurable path (or for a report built without it).
         self.dsr_inputs = dsr_inputs
+        # Liquidity tier and per-side rate every net-of-cost number above used
+        # (None: a report built without them, i.e. before 2026-12-28's flat 11 bps).
+        self.cost_tier = cost_tier
+        self.cost_bps_per_side = cost_bps_per_side
 
     @property
     def universe_coverage_ok(self) -> bool:
@@ -557,6 +563,10 @@ class ValidationReport:
             # on) average only the paths where the strategy was not flat.
             "oos_paths_total": self.oos_paths_total,
             "oos_paths_valid": self.oos_paths_valid,
+            # Cost basis of the net-of-cost numbers. A summary without these keys
+            # was charged the old flat 11 bps per side.
+            "cost_tier": self.cost_tier,
+            "cost_bps_per_side": self.cost_bps_per_side,
             "is_options_selling": self.is_options_selling,
             "stress_gate_passed": self.stress_gate_passed,
             # Universe-fetch coverage for this run (None when not tracked by
@@ -628,8 +638,9 @@ def compute_family_multiple_testing_report(
          strategy's DSR (``p = 1 - dsr``, since DSR is itself already a
          one-sided probability that the true Sharpe is > 0 — see
          ``p_from_dsr``).
-      2. Family-wise Deflated Sharpe Ratio, substituting the TOTAL trial
-         count summed across every strategy for each one's own trial count.
+      2. Family-wise Deflated Sharpe Ratio: the TOTAL trial count across every
+         strategy, and the spread of Sharpes across them, in place of each
+         one's own.
 
     Dead-letter resilient (CONSTRAINT #6): a missing/malformed
     ``reports_dir``, an unreadable JSON file, or a strategy summary lacking
@@ -877,6 +888,10 @@ def _declared_trading_days(value: Any) -> Optional[float]:
     return v
 
 
+#: Tier charged when neither the caller nor the adapter declares one.
+DEFAULT_COST_TIER = "mid_cap"
+
+
 class StrategyValidationHarness:
     """
     Validation harness that runs Walk-Forward and CPCV tests on strategies.
@@ -895,6 +910,7 @@ class StrategyValidationHarness:
         record_to_history_db: bool = True,
         return_horizon_days: Optional[float] = None,
         sampling_step_days: Optional[float] = None,
+        cost_tier: Optional[str] = None,
     ):
         """
         Args:
@@ -944,6 +960,11 @@ class StrategyValidationHarness:
                 (``lgbm_ranker``: 5). Defaults to
                 ``strategy_fn.sampling_step_days`` when the adapter declared
                 it, else to ``return_horizon_days`` (non-overlapping).
+            cost_tier: Liquidity tier (a ``TieredCostModel.
+                spread_bps_by_liquidity`` key) the turnover is charged at.
+                Defaults to ``strategy_fn.cost_tier``, else ``"mid_cap"``: an
+                undeclared universe is charged the dearer of the two tiers the
+                registry uses.
         """
         if return_horizon_days is None:
             return_horizon_days = getattr(strategy_fn, "return_horizon_days", None)
@@ -952,6 +973,7 @@ class StrategyValidationHarness:
         self.return_horizon_days = _declared_trading_days(return_horizon_days)
         step = _declared_trading_days(sampling_step_days)
         self.sampling_step_days = step if step is not None else self.return_horizon_days
+        self.cost_tier = cost_tier or getattr(strategy_fn, "cost_tier", None) or DEFAULT_COST_TIER
         self.strategy_fn = strategy_fn
         self.universe_fn = universe_fn
         self.cost_model = cost_model
@@ -1205,7 +1227,9 @@ class StrategyValidationHarness:
         # Turnover & Trade metrics
         # No trade days -> hit rate and average trade are unmeasured (NaN),
         # never a 0.0 stand-in (CONSTRAINT #4). Neither feeds the gate.
-        trade_days = full_returns != 0
+        # Traded days come from the PRE-cost series: the daily cost makes every
+        # flat day negative, so `full_returns != 0` counted them all as losses.
+        trade_days = (raw_test_returns if raw_test_returns is not None else full_returns) != 0
         hit_rate = float((full_returns[trade_days] > 0).mean()) if trade_days.any() else float("nan")
         avg_trade_pct = float(full_returns[trade_days].mean()) if trade_days.any() else float("nan")
 
@@ -1337,6 +1361,9 @@ class StrategyValidationHarness:
             dsr_inputs=cpcv_results.get("dsr_inputs"),
             oos_paths_total=cpcv_results.get("oos_paths_total"),
             oos_paths_valid=cpcv_results.get("oos_paths_valid"),
+            cost_tier=self.cost_tier,
+            # None: the strategy declared no turnover (it charges its own costs).
+            cost_bps_per_side=self._cost_rate() * 10000.0 if turnover else None,
         )
 
         # Print the stress summary at the TOP of every options-selling report so
@@ -1505,6 +1532,27 @@ class StrategyValidationHarness:
                 "Failed to record validation run to DB for %s: %s", report.name, exc
             )
 
+    def _cost_rate(self) -> float:
+        """Cost of trading 1.0 of turnover, as a fraction.
+
+        ``turnover`` is ``sum(|Δweight|)``, so buying and later selling a full
+        position is 2.0 of turnover and each unit pays ONE side: the average of
+        a buy and a sell from the supplied cost model at ``cost_tier``. Until
+        2026-12-28 this was a hard-coded 11 bps, about a large-cap round trip
+        charged on every side.
+        """
+        # getattr: some tests (and _harness_cost_rate) build the harness via __new__.
+        model = getattr(self, "cost_model", None) or TieredCostModel()
+        tier = getattr(self, "cost_tier", DEFAULT_COST_TIER)
+        if tier not in model.spread_bps_by_liquidity:
+            raise ValueError(f"unknown cost tier {tier!r}")
+        # $100 share price only scales the per-share FINRA TAF (~0.02 bps here).
+        sides = [
+            model.calculate_cost(side, 100.0, 100.0, unknown_cap_tier=tier)["total_bps"]
+            for side in ("BUY", "SELL")
+        ]
+        return float(np.mean(sides)) / 10000.0
+
     def _apply_cost_model(self, returns: pd.Series, turnover: float = 0.05) -> pd.Series:
         """Applies execution costs based on turnover to the return series.
 
@@ -1516,10 +1564,7 @@ class StrategyValidationHarness:
         21). Charging one day's cost against a 21-day return understated its
         cost 21x.
         """
-        # Cost rate for large cap: ~11 bps round-trip
-        # Daily cost = turnover * cost_rate
-        cost_rate = 11.0 / 10000.0
-        daily_cost = turnover * cost_rate
+        daily_cost = turnover * self._cost_rate()
         # getattr: some tests build the harness via __new__ without __init__.
         days_per_obs = getattr(self, "return_horizon_days", None)
         if days_per_obs is not None:

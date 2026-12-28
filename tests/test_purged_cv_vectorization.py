@@ -77,7 +77,11 @@ def _reference_split(
                     continue
 
                 test_end_idx = block_indices[-1]
-                if tr_idx > test_end_idx and tr_idx <= test_end_idx + embargo_size:
+                # The embargo starts after the last row the test labels reach.
+                times = X.index.get_level_values(0) if is_multi else X.index
+                last_label_idx = max(test_end_idx, int(np.flatnonzero(times <= max_test_t1).max()))
+                last_embargoed = min(last_label_idx + embargo_size, len(X) - 1)
+                if tr_idx > test_end_idx and times[tr_idx] <= times[last_embargoed]:
                     purged_train_idx.discard(tr_idx)
 
         results.append((np.sort(list(purged_train_idx)), test_idx, combo))

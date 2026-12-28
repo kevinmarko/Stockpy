@@ -166,8 +166,10 @@ class TestHarnessDeclaredHorizonCost:
             universe_fn=lambda _d: [], cost_model=TieredCostModel(), record_to_history_db=False,
         )
         r = pd.Series([0.0, 0.0])
-        # 0.03 turnover/day * 11 bps * 21 days = 0.03 * 0.0011 * 21 = 6.93e-4 per observation.
-        assert (r - h._apply_cost_model(r, turnover=0.03)).tolist() == pytest.approx([6.93e-4, 6.93e-4])
+        # 0.03 turnover/day * the per-side rate * 21 days per observation.
+        expected = 0.03 * h._cost_rate() * 21
+        assert expected > 0
+        assert (r - h._apply_cost_model(r, turnover=0.03)).tolist() == pytest.approx([expected] * 2)
 
     def test_cost_unchanged_when_undeclared(self):
         h = StrategyValidationHarness(
@@ -175,8 +177,8 @@ class TestHarnessDeclaredHorizonCost:
             universe_fn=lambda _d: [], cost_model=TieredCostModel(), record_to_history_db=False,
         )
         r = pd.Series([0.0, 0.0])
-        # 0.03 * 0.0011 = 3.3e-5 per observation -- exactly the pre-fix charge.
-        assert (r - h._apply_cost_model(r, turnover=0.03)).tolist() == pytest.approx([3.3e-5, 3.3e-5])
+        # One trading day per observation.
+        assert (r - h._apply_cost_model(r, turnover=0.03)).tolist() == pytest.approx([0.03 * h._cost_rate()] * 2)
 
 
 class TestHarnessDeclaredHorizonDrawdown:

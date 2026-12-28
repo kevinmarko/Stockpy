@@ -1064,10 +1064,12 @@ To audit one symbol, pick which cached row to check, enter the symbol with a dec
 
 The result names the row it checked ("checked the row cached on …"). Verdicts:
 
-- **PASS**: that row's report date is on or before the decision date.
+- **PASS**: that row's report date is on or before the decision date, and the row was filed or cached by
+  that day. A quarter that has ended is not enough: results come out weeks later.
 - **FAIL — lookahead**: the report came out after that day, so using it then would be lookahead.
 - **Can't verify** (UNVERIFIABLE): there is no cached row (in "Row on that date": none cached on
-  or before that day) or no report date to compare. This is not a pass.
+  or before that day), no report date to compare, or nothing showing the numbers were out by then. This is
+  not a pass.
 
 The audit is offline: it reads only what is already cached and fetches nothing. The MCP tool
 `run_pit_audit` takes the same choice (`mode="latest"` or `mode="as_of"`).

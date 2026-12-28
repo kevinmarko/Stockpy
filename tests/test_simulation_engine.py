@@ -115,8 +115,8 @@ class TestGetVbtCosts:
     def test_default_large_cap_costs_match_cost_model(self):
         fees, slippage = sim.get_vbt_costs(market_cap=None)
         model = TieredCostModel()
-        # large_cap spread = 1.0 bps -> fees = (1.0/2 + 1.39) / 1e4
-        expected_fees = ((model.spread_bps_by_liquidity["large_cap"] / 2.0) + 1.39) / 10000.0
+        # fees = half-spread + half the sell-only SEC fee (per side)
+        expected_fees = (model.spread_bps_by_liquidity["large_cap"] / 2.0 + model.sec_fee_rate * 10000.0 / 2.0) / 10000.0
         expected_slip = model.slippage_bps_market_order / 10000.0
         assert fees == pytest.approx(expected_fees)
         assert slippage == pytest.approx(expected_slip)

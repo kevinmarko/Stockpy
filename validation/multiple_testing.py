@@ -30,13 +30,12 @@ pipeline in ``validation/harness.py``:
 
 2. ``deflated_sharpe_family`` — extends the existing single-strategy
    ``deflated_sharpe_ratio`` (imported and reused verbatim, never
-   reimplemented) by substituting the TOTAL trial count across the entire
-   signal family for the single-strategy ``n_trials`` argument. Because DSR's
-   expected-max-Sharpe-under-the-null term grows with ``n_trials``, feeding
-   in the family-wide total produces a strictly more conservative (lower)
-   DSR for the same nominal observed Sharpe — exactly the correction needed
-   when "the best of 17 independently-tested strategies" is being evaluated,
-   not "the best of one strategy's own hyperparameter sweep".
+   reimplemented) by substituting BOTH family-wide inputs: the TOTAL trial
+   count, and the spread of Sharpe ratios ACROSS the strategies
+   (``family_z_variance``). The count alone is not enough: the expected
+   maximum is ``sqrt(variance) * E[max of N]``, and a single-trial strategy's
+   own ``sr_variance`` is a 1e-6 placeholder, so until 2026-12-28 the
+   correction multiplied a larger E[max] by almost zero and did nothing.
 
 Neither function requires re-running any backtest: both operate purely on
 already-computed summary statistics (p-values, Sharpe ratios, trial counts),
@@ -151,10 +150,13 @@ class FamilyDSRResult:
         DSR computed the ORIGINAL way, using only this strategy's own trial
         count. Provided for side-by-side comparison in reports.
     dsr_family_corrected : float
-        DSR computed using the family-wide total trial count. Always
-        <= ``dsr_single_strategy`` for the same inputs, since a larger
-        ``n_trials`` raises the expected-max-Sharpe-under-the-null term,
-        which strictly deflates the resulting DSR.
+        DSR computed with the family-wide total trial count and the
+        family-wide Sharpe spread. Always <= ``dsr_single_strategy``: the
+        family's trials contain the strategy's own, so its expected maximum
+        cannot be smaller (enforced with a ``min``, since a pooled spread can
+        be below one strategy's own). NaN when the spread is unmeasured
+        (fewer than 2 strategies with measured moments in a family of 2+). A
+        family of one strategy has nothing to add, so it equals the own DSR.
     family_correction_applied : bool
         ``False`` when ``n_trials_family`` <= 1 AND
         ``settings.VALIDATION_DSR_SINGLE_TRIAL_CORRECTION_ENABLED`` is not
@@ -195,6 +197,64 @@ def _broadcast_per_strategy(value, n: int, name: str) -> List[float]:
     return [float(value)] * n
 
 
+#: Weight, in degrees of freedom, of the null value 1 in the pooled variance.
+#: A sample variance of 2-3 strategies is mostly noise; with ~40 it dominates.
+_FAMILY_VARIANCE_PRIOR_DF = 5.0
+
+
+def family_z_variance(
+    sharpe_ratios: Sequence[float],
+    n_observations: Sequence[float],
+    freq: Sequence[float],
+) -> float:
+    """Variance of the family's trial Sharpe ratios, in t-statistic units.
+
+    Annualized (or per-period) Sharpes of a daily and a monthly strategy, or of
+    a 3-year and a 15-year one, are not comparable: under "no edge" only
+    ``z = SR / sqrt(freq) * sqrt(T - 1)`` has variance 1 for every strategy.
+    So each Sharpe is standardized first; ``var(z, ddof=1)`` across the
+    strategies is then shrunk toward 1, the null value for independent
+    strategies, by ``_FAMILY_VARIANCE_PRIOR_DF``, and capped at 1. Below 1 means
+    the strategies are correlated. Above 1 is real differences in skill or one
+    very bad member, not luck, and must not raise the bar for the others.
+
+    NaN with fewer than 2 strategies whose inputs are all finite: a spread
+    cannot be measured from one (CONSTRAINT #4).
+    """
+    z: List[float] = []
+    for sr, t_obs, f in zip(sharpe_ratios, n_observations, freq):
+        sr = float("nan") if sr is None else float(sr)
+        if all(np.isfinite(v) for v in (sr, t_obs, f)) and t_obs > 1 and f > 0:
+            z.append(sr / np.sqrt(f) * np.sqrt(t_obs - 1))
+    if len(z) < 2:
+        return float("nan")
+    df = len(z) - 1
+    pooled = (_FAMILY_VARIANCE_PRIOR_DF + df * float(np.var(z, ddof=1))) / (_FAMILY_VARIANCE_PRIOR_DF + df)
+    return min(1.0, pooled)
+
+
+def family_effective_trials(
+    n_trials_per_strategy: Sequence[int],
+    sr_variance: Sequence[float],
+    n_observations: Sequence[float],
+    freq: Sequence[float],
+) -> int:
+    """How many independent tries the family's trials are worth.
+
+    A strategy's 20 near-identical parameter settings are about one try, not 20.
+    Its trial variance in t-statistic units is 1 when the settings are
+    independent and near 0 when they are copies, so it counts as
+    ``1 + (n - 1) * min(1, variance)``. An unmeasured variance counts every trial.
+    """
+    total = 0.0
+    for n_own, s_var, t_obs, f in zip(n_trials_per_strategy, sr_variance, n_observations, freq):
+        n_own = int(n_own)
+        measured = all(np.isfinite(v) for v in (s_var, t_obs, f)) and t_obs > 1 and f > 0 and s_var >= 0
+        distinct = min(1.0, s_var * (t_obs - 1) / f) if measured else 1.0
+        total += 1.0 + (n_own - 1) * distinct if n_own > 1 else n_own
+    return int(round(total))
+
+
 def deflated_sharpe_family(
     sharpe_ratios: Sequence[float],
     n_trials_per_strategy: Sequence[int],
@@ -212,8 +272,15 @@ def deflated_sharpe_family(
     This does NOT reimplement the DSR math — it calls
     ``validation.metrics.deflated_sharpe_ratio`` twice per strategy: once with
     the strategy's own ``n_trials`` (reproducing the existing single-strategy
-    behavior) and once with the TOTAL trial count summed across every
-    strategy in the family (the correction this module adds).
+    behavior) and once with the family's total trial count (near-copies
+    counted once, :func:`family_effective_trials`) and the family's own spread
+    (:func:`family_z_variance`, converted back to this strategy's units as
+    ``V * freq / (T - 1)``). A strategy with unmeasured moments still counts
+    toward the total (it was tried) but not toward the spread.
+
+    DSR compares against the EXPECTED maximum of the family, so 0.95 is
+    stricter than a 5% family-wise error rate; it is a ranking of evidence,
+    not a p-value for the family.
 
     Parameters
     ----------
@@ -323,6 +390,15 @@ def deflated_sharpe_family(
             n_trials_family_total,
         )
 
+    family_v = family_z_variance(sharpe_ratios, n_obs_l, freq_l)
+    n_effective = family_effective_trials(n_trials_per_strategy, sr_variance_l, n_obs_l, freq_l)
+    if n > 1 and not np.isfinite(family_v) and family_correction_applied:
+        family_correction_applied = False
+        logger.warning(
+            "deflated_sharpe_family: fewer than 2 of %d strategies have measured moments; "
+            "the family Sharpe spread, and so dsr_family_corrected, is unavailable.", n,
+        )
+
     results: List[FamilyDSRResult] = []
     for i, (sid, sr, n_own) in enumerate(zip(strategy_ids, sharpe_ratios, n_trials_per_strategy)):
         s_var, s_skew, s_kurt, s_nobs, s_freq = (
@@ -360,15 +436,21 @@ def deflated_sharpe_family(
             dsr_own = float("nan")
 
         try:
-            dsr_family = deflated_sharpe_ratio(
-                sr_observed=sr,
-                n_trials=n_trials_family_total,
-                sr_variance=s_var,
-                skew=s_skew,
-                kurtosis=s_kurt,
-                n_observations=s_nobs,
-                freq=s_freq,
-            )
+            if n == 1 or n_trials_family_total <= 1:
+                # Nothing else was tried: the family is this strategy.
+                dsr_family = dsr_own
+            elif not np.isfinite(family_v) or s_nobs <= 1:
+                dsr_family = float("nan")
+            else:
+                dsr_family = float(np.minimum(dsr_own, deflated_sharpe_ratio(
+                    sr_observed=sr,
+                    n_trials=n_effective,
+                    sr_variance=family_v * s_freq / (s_nobs - 1),
+                    skew=s_skew,
+                    kurtosis=s_kurt,
+                    n_observations=s_nobs,
+                    freq=s_freq,
+                )))
         except Exception as exc:  # noqa: BLE001 - dead-letter resilience (CONSTRAINT #6)
             logger.warning(
                 "deflated_sharpe_family(%s): family-corrected DSR failed: %s", sid, exc,
