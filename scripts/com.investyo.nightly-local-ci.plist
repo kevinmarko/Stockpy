@@ -8,7 +8,10 @@
   which runs `make local-ci` with the nightly profile (pip-audit, the full
   pytest suite with network + slow tests included, and the coverage floor over
   it; the local replacement for the retired nightly.yml workflow) in this
-  checkout, as it is (no fetch or pull).
+  checkout, as it is (no fetch or pull). A second Mac that only runs the tests
+  adds NIGHTLY_CI_UPDATE and NIGHTLY_CI_REPORT_TO to its installed copy
+  (RUNBOOK §5.1b "On a second Mac"); never add NIGHTLY_CI_UPDATE on the Mac
+  that runs the daemon.
   There is no GitHub Actions in this repo; this timer is local only.
 
   Schedule: every day at 20:30 local time (22:30 until 2026-11-26). That is

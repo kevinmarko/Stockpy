@@ -17,6 +17,16 @@
 # It tests the checkout exactly as it is: no fetch, no pull, no checkout. A red
 # run can be upstream flake (the nightly suite hits live APIs); read the log.
 #
+# A SECOND, TEST-ONLY MAC (RUNBOOK §5.1b) sets two variables in its installed plist; both are
+# off by default:
+#   NIGHTLY_CI_UPDATE=1              first fast-forward the checkout to origin/main and install
+#                                    changed requirements (scripts/nightly_ci_update.py). If that
+#                                    fails, no test runs and the night is red. NEVER on the Mac
+#                                    that runs the daemon: its checkout is the live app.
+#   NIGHTLY_CI_REPORT_TO=user@host   after the run, send the result to the Mac that serves the
+#                                    app (scripts/nightly_ci_report.py). Never changes the exit code.
+#                                    Implies NIGHTLY_CI_UPDATE=1: a Mac that reports must be current.
+#
 # Before the suite it refreshes the generated settings artifacts on main
 # (scripts/regenerate_settings_artifacts.py --push: a throwaway worktree of
 # origin/main, a commit touching only docs/settings_field_census.{json,md} and
@@ -117,15 +127,26 @@ notify() {
     fi
 }
 
+# report <log>: send the recorded result to the Mac that serves the app, output to <log>.
+# Only with NIGHTLY_CI_REPORT_TO set. Never changes the exit code.
+report() {
+    [ -n "${NIGHTLY_CI_REPORT_TO:-}" ] || return 0
+    if [ -x "$PYTHON" ]; then
+        "$PYTHON" "$REPO_ROOT/scripts/nightly_ci_report.py" --to "$NIGHTLY_CI_REPORT_TO" >>"$1" 2>&1 || true
+    else
+        echo "nightly report: not sent (no $PYTHON)" >>"$1"
+    fi
+}
+
 # ── A previous run that never finished (SIGKILL, crash, reboot) ──
 # Its marker is still here. If the pid in it is not a live nightly_local_ci.sh (a
 # concurrent run is left alone), close its log with an end line and push "unfinished".
+PREV_ALIVE=0
 if [ -f "$RUNNING" ]; then
     PREV_LINE="$(head -n 1 "$RUNNING" 2>/dev/null)"
     PREV_PID="$(printf '%s\n' "$PREV_LINE" | sed -n 's/.* pid=\([0-9][0-9]*\) .*/\1/p')"
     PREV_LOG="$(printf '%s\n' "$PREV_LINE" | sed -n 's/.* log=\(.*\)$/\1/p')"
     PREV_STAMP="$(printf '%s\n' "$PREV_LINE" | sed -n 's/^\([0-9]\{8\}_[0-9]\{6\}\) .*/\1/p')"
-    PREV_ALIVE=0
     if [ -n "$PREV_PID" ] && ps -p "$PREV_PID" -o command= 2>/dev/null | grep -q 'nightly_local_ci.sh'; then
         PREV_ALIVE=1
     fi
@@ -145,6 +166,19 @@ if [ -f "$RUNNING" ]; then
         fi
         rm -f "$RUNNING"
     fi
+fi
+
+UPDATE=0
+if [ "${NIGHTLY_CI_UPDATE:-0}" = "1" ] || [ -n "${NIGHTLY_CI_REPORT_TO:-}" ]; then UPDATE=1; fi
+if [ "$UPDATE" = "1" ] && [ "$PREV_ALIVE" = "1" ]; then
+    # Pulling now would swap the code under the run already going. That run keeps its marker
+    # and records the night's result; this one leaves only its log.
+    {
+        echo "nightly local CI: start $(date '+%Y-%m-%d %H:%M:%S %Z')"
+        echo "another nightly run is still going (pid $PREV_PID); nothing was updated or tested"
+        echo "nightly local CI: end (refused)"
+    } >"$LOG"
+    exit 1
 fi
 echo "$STAMP pid=$$ log=$LOG" >"$RUNNING"
 
@@ -174,6 +208,7 @@ on_signal() {
     echo "$STAMP exit=$code log=$LOG" >"$LOG_DIR/last_status"
     notify "$LOG" killed
     if grep -q " pid=$$ " "$RUNNING" 2>/dev/null; then rm -f "$RUNNING"; fi
+    report "$LOG"  # last: it can wait on the network, and launchd kills a slow stop
     exit "$code"
 }
 trap 'on_signal TERM 143' TERM
@@ -191,13 +226,27 @@ run_child() {
     return $rc
 }
 
+echo "nightly local CI: start $(date '+%Y-%m-%d %H:%M:%S %Z')" >"$LOG"
+
+# ── Bring a test-only checkout up to date (off by default) ──
+UPDATE_RC=0
+if [ "$UPDATE" = "1" ]; then
+    if [ -x "$PYTHON" ]; then
+        run_child env GIT_TERMINAL_PROMPT=0 "$PYTHON" "$REPO_ROOT/scripts/nightly_ci_update.py" >>"$LOG" 2>&1
+        UPDATE_RC=$?
+    else
+        # local_ci.py's summary format, so every reader names the failed step.
+        printf '== summary\n   update    FAIL         0.0s  no .venv interpreter\n== FAILED: update\n' >>"$LOG"
+        UPDATE_RC=1
+    fi
+fi
+
 {
-    echo "nightly local CI: start $(date '+%Y-%m-%d %H:%M:%S %Z')"
     echo "repo: $REPO_ROOT"
     echo "head: $(git rev-parse --short HEAD 2>/dev/null || echo unavailable) ($(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo unavailable))"
     echo "command: make local-ci ARGS=\"$CI_ARGS\""
     echo ""
-} >"$LOG" 2>&1
+} >>"$LOG" 2>&1
 
 # ── Settings artifacts: refresh them on main (before the suite, independent of it) ──
 # scripts/regenerate_settings_artifacts.py regenerates docs/settings_field_census.{json,md}
@@ -208,7 +257,10 @@ run_child() {
 # $LOG_DIR/settings_artifacts_status and never changes this job's exit code.
 REGEN="${NIGHTLY_REGEN_SETTINGS_ARTIFACTS:-1}"
 REGEN_STATUS="$LOG_DIR/settings_artifacts_status"
-if [ "$REGEN" != "1" ]; then
+if [ "$UPDATE_RC" -ne 0 ]; then
+    echo "settings artifacts: skipped (the checkout update failed)" >>"$LOG"
+    echo "$STAMP skipped (the checkout update failed) log=$LOG" >"$REGEN_STATUS"
+elif [ "$REGEN" != "1" ]; then
     echo "settings artifacts: skipped (NIGHTLY_REGEN_SETTINGS_ARTIFACTS=$REGEN)" >>"$LOG"
     echo "$STAMP skipped (disabled) log=$LOG" >"$REGEN_STATUS"
 elif [ ! -x "$PYTHON" ]; then
@@ -223,8 +275,13 @@ else
 fi
 echo "" >>"$LOG"
 
-run_child make local-ci ARGS="$CI_ARGS" >>"$LOG" 2>&1
-RC=$?
+if [ "$UPDATE_RC" -eq 0 ]; then
+    run_child make local-ci ARGS="$CI_ARGS" >>"$LOG" 2>&1
+    RC=$?
+else
+    echo "no test ran: the checkout update failed" >>"$LOG"
+    RC=1
+fi
 # make turns any failing recipe into its own exit 2, so local_ci.py's EX_DEFERRED (75) never
 # reaches $RC through make. local_ci.py prints "== deferred, nothing ran: <why>" only on that
 # path (before any step runs), so read the deferral from the log instead.
@@ -259,6 +316,7 @@ trap - TERM INT HUP
 # scripts/nightly_ci_notify.py reads this run's log and sends one alerting.notify push
 # (green / red with the failing tests / deferred with the reason).
 notify "$LOG" "$RESULT"
+report "$LOG"
 
 find "$LOG_DIR" -name 'nightly_ci_*.log' -type f -mtime +30 -delete 2>/dev/null
 

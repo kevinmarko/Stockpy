@@ -537,15 +537,15 @@ class TestRunSummarySeparatesNoSecDataFromErrors:
 
 
 def _kept_facts():
-    """One 10-K with everything the price ratios need: 1,000 shares, EPS 5,
-    equity 20,000 (book value 20 a share), 1,500 of dividends."""
+    """One 10-K with everything the price ratios need: 1M shares, EPS 5,
+    equity 20M (book value 20 a share), 1.5M of dividends."""
     f = _facts_with_one_filing()
     g = f["facts"]["us-gaap"]
-    g["StockholdersEquity"]["units"]["USD"][0]["val"] = 20000.0
+    g["StockholdersEquity"]["units"]["USD"][0]["val"] = 20e6
     g["PaymentsOfDividends"] = {"units": {"USD": [
-        {"val": 1500.0, "start": "2019-01-01", "end": "2019-12-31", "filed": "2020-01-15"}]}}
+        {"val": 1.5e6, "start": "2019-01-01", "end": "2019-12-31", "filed": "2020-01-15"}]}}
     f["facts"]["dei"] = {"EntityCommonStockSharesOutstanding": {"units": {"shares": [
-        {"val": 1000.0, "end": "2020-01-10", "filed": "2020-01-15"}]}}}
+        {"val": 1e6, "end": "2020-01-10", "filed": "2020-01-15"}]}}}
     return f
 
 
@@ -558,7 +558,7 @@ class TestAsTradedPrices:
         _run_main(monkeypatch, ["KO"], store, fetch_companyfacts=lambda cik: _kept_facts(),
                   prices={"KO": _closes([("2020-01-15", 50.0), ("2020-01-16", 999.0)])})
         r = store.upserts[0][2]
-        assert r["market_cap"] == 50_000.0
+        assert r["market_cap"] == 50e6
         assert r["pb_ratio"] == pytest.approx(2.5)
         assert r["pe_ratio"] == pytest.approx(10.0)
         assert r["dividend_yield"] == pytest.approx(0.03)
@@ -614,7 +614,7 @@ class TestAsTradedPrices:
         assert all(pd.isna(bad[k]) for k in ("market_cap", "pb_ratio", "pe_ratio", "dividend_yield"))
         assert bad["eps"] == 5.0
         cheap = ratios(1.0)                   # P/B 0.05, P/E 0.2: distressed, kept
-        assert cheap["market_cap"] == 1000.0 and cheap["pe_ratio"] == pytest.approx(0.2)
+        assert cheap["market_cap"] == 1e6 and cheap["pe_ratio"] == pytest.approx(0.2)
 
     def test_since_is_normalised_to_iso(self, monkeypatch):
         store = _FakeStore()
@@ -628,7 +628,61 @@ class TestAsTradedPrices:
             return store.upserts
         assert run({}) == []
         assert run({"KO": _closes(through="2020-01-14")}) == []
-        assert run({"KO": _closes()})[0][2]["market_cap"] == 10_000.0
+        assert run({"KO": _closes()})[0][2]["market_cap"] == 10e6
+
+
+class TestShareCountPlausibility:
+    """2026-12-28: AJG's May 2020 cover page says 190 trillion shares, which made
+    its market value $15,763 trillion once the row had a price."""
+
+    @pytest.mark.parametrize("shares, prior, ok", [
+        (1.9e14, [1.85e8] * 5, False),                # a million times too many
+        (1.9e14, [1.85e8] * 5 + [1.9e14], False),     # the next filing repeats it
+        (1.46e5, [1.45e8] * 5, False),                # reported in thousands
+        (3.02e8, [3.28e8, 3.17e14], True),            # good again right after a bad one
+        (1.35e9, [2.76e7] * 8, True),                 # CMG's real 50-for-1 split
+        (3.1e11, [1e9, 1.1e9, 1.2e9, 3e11], False),   # a real 300x change: blank at first
+        (3.2e11, [1e9, 1.1e9, 3e11, 3.1e11], True),   # accepted once half the counts agree
+        (1.9e14, [1.85e8] * 5 + [1.9e14] * 7, False), # one bad page carried forward stays bad
+        (1.86e8, [1.84e8, 1.85e8] + [1.9e14] * 7, True),   # and does not outvote the good ones
+        (1.9e14, [], False),                          # no history: more than any company has
+        (1.85e8, [1.9e14], True),                     # and it is no history for the next one
+        (1.01e9, [100.0] * 8, True),                  # shell counts are no history
+        (100.0, [], False), (1.0, [1.0] * 8, False),
+        (5e6, [], True), (float("nan"), [], False), (0.0, [], False),
+    ])
+    def test_rule(self, shares, prior, ok):
+        assert backfill.edgar_fundamentals.share_count_plausible(shares, prior) is ok
+
+    @staticmethod
+    def _facts(counts):
+        facts = _facts_with_filings(list(counts))
+        facts["facts"]["dei"] = {"EntityCommonStockSharesOutstanding": {"units": {"shares": [
+            {"val": v, "end": d, "filed": d, "accn": d} for d, v in counts.items()]}}}
+        return facts
+
+    def _caps(self, monkeypatch, counts, **kw):
+        store = _FakeStore()
+        _run_main(monkeypatch, ["AJG"], store, fetch_companyfacts=lambda cik: self._facts(counts),
+                  prices={"AJG": _closes([(d, 10.0) for d in counts])}, **kw)
+        return {d: r["market_cap"] for _, d, r in store.upserts}
+
+    def test_only_the_mistyped_filing_is_blank_and_it_is_named(self, monkeypatch, caplog):
+        caps = self._caps(monkeypatch, {"2019-10-30": 1.8e8, "2020-01-30": 1.8e8,
+                                        "2020-05-05": 1.9e14, "2020-08-01": 1.9e8})
+        assert pd.isna(caps.pop("2020-05-05"))
+        assert caps == {"2019-10-30": 1.8e9, "2020-01-30": 1.8e9, "2020-08-01": 1.9e9}
+        assert "AJG 2020-05-05: share count" in caplog.text
+
+    def test_filings_before_since_count_as_history(self, monkeypatch):
+        caps = self._caps(monkeypatch, {"2019-10-30": 1.8e8, "2020-05-05": 1.9e14}, since="2020-01-01")
+        assert list(caps) == ["2020-05-05"] and pd.isna(caps["2020-05-05"])
+
+    def test_later_filings_never_change_an_earlier_row(self, monkeypatch):
+        base = {"2019-10-30": 1.8e8, "2020-01-30": 1.8e8}
+        for later in (1.0, 1.8e8, 1.9e14):
+            caps = self._caps(monkeypatch, {**base, "2020-05-05": later, "2020-08-01": later})
+            assert caps["2020-01-30"] == 1.8e9 and caps["2019-10-30"] == 1.8e9
 
 
 class TestLoadTradedCloses:

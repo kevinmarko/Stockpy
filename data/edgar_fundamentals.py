@@ -9,7 +9,7 @@ import urllib.request
 import urllib.error
 from pathlib import Path
 from datetime import date
-from typing import Dict, Any, Optional, Tuple
+from typing import Dict, Any, Optional, Tuple, Sequence
 import math
 
 import pandas as pd
@@ -427,6 +427,42 @@ def extract_shares(facts: Dict[str, Any], report_date: str) -> float:
     if val is not None:
         return float(val)
     return 0.0
+
+
+# A cover page can state its share count in the wrong unit (AJG 2020: 190
+# trillion) or that of a shell (FOX: 1). On 2026-12-28, over 481 filers, every
+# count off from the filer's others by more than 200x was such an error; real
+# splits and mergers stayed under it. No listed company is assumed to have fewer
+# than 100,000 shares or more than a trillion (the largest have a few hundred billion).
+MIN_PLAUSIBLE_SHARES = 100_000
+MAX_PLAUSIBLE_SHARES = 1e12
+MAX_SHARE_COUNT_RATIO = 200.0
+SHARE_COUNT_HISTORY = 8
+
+
+def share_count_plausible(shares: float, prior: Sequence[float]) -> bool:
+    """Whether ``shares`` can be this filer's share count, given its counts at
+    earlier report dates (``prior``, oldest first; never a later one).
+
+    It must be between the two bounds, and within ``MAX_SHARE_COUNT_RATIO`` of
+    at least half of the last ``SHARE_COUNT_HISTORY`` different prior counts
+    that are. Half, so one bad filing does not reject the good one after it, and
+    a real change of that size is accepted once enough new counts agree. A date
+    with no new cover page repeats the last count, so a run of equal counts is
+    one, and the run ``shares`` itself continues is not evidence for it. With no
+    usable prior count only the bounds apply.
+    """
+    if not MIN_PLAUSIBLE_SHARES <= shares <= MAX_PLAUSIBLE_SHARES:  # also False for NaN
+        return False
+    seen: list = []
+    for p in prior:
+        if MIN_PLAUSIBLE_SHARES <= p <= MAX_PLAUSIBLE_SHARES and (not seen or p != seen[-1]):
+            seen.append(p)
+    if seen and seen[-1] == shares:
+        seen.pop()
+    seen = seen[-SHARE_COUNT_HISTORY:]
+    agree = sum(1 / MAX_SHARE_COUNT_RATIO < shares / p < MAX_SHARE_COUNT_RATIO for p in seen)
+    return 2 * agree >= len(seen)
 
 
 def _first_ttm(facts: Dict[str, Any], concepts, report_date: str, *, unit: str = "USD"):

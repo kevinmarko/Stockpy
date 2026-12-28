@@ -2748,8 +2748,8 @@ cd /Users/kevinlee/Stockpy-live && python3 scripts/lab_backtest.py --study l10 -
 20:30 local time (22:30 until 2026-11-26), which runs `make local-ci ARGS="--profile nightly"`: `pip-audit`, the full pytest
 suite with no marker filter (network and slow tests included) and the coverage floor over that run, the local replacement for the retired
 `nightly.yml`. There is no GitHub Actions in this repo, so this timer is the only scheduled CI. It
-tests the checkout it is installed from exactly as it is (no fetch, pull or checkout), so install it
-from the checkout that tracks `main`. 20:30 is after the close and after the daemon's 04:00–20:00 ET
+tests the checkout it is installed from exactly as it is (no fetch, pull or checkout, unless
+a second Mac turns its update step on: see "On a second Mac" below), so install it from the checkout that tracks `main`. 20:30 is after the close and after the daemon's 04:00–20:00 ET
 window. The pytest step has a 5 h budget (3 h until 2026-11-26, 4 h until coverage was added on 2026-12-26). With the full 30-minute memory-precheck wait it ends by 02:00, before the Sunday `weekly-edgar` job and the daemon's 04:00 window. A schedule change only takes effect once the plist is reinstalled (the `sed ... | launchctl` steps above). A step that times out is sent SIGINT first and given 45 s, so pytest prints the failures it has so far (its short test summary) before the step is killed.
 Since 2026-11-25 this run is part of the pre-merge gate (CLAUDE.md, "Verification is mandatory"):
 PRs merge on targeted tests plus `--profile quick`, and this nightly run is where the full suite
@@ -2889,6 +2889,92 @@ for example by a branch rule), and it never changes the suite's exit code. Turn 
 dry run (no push): `.venv/bin/python scripts/regenerate_settings_artifacts.py`. To check a tree's
 artifacts yourself: `STOCKPY_CHECK_GENERATED_ARTIFACTS=1 pytest tests/test_measure_settings_census.py
 tests/test_settings_liveness.py`.
+
+**On a second Mac (since 2026-12-28).** The 16 GB Mac mini often has too little free memory to start
+the run (`exit=deferred`), so another Mac can do it. That Mac only runs the tests: never start the
+daemon or any other `com.investyo.*` timer there, because a second daemon would write a second
+Robinhood queue and share the same FMP limit. Two settings in its *installed* plist make it work;
+the mini needs neither, and its own behaviour is unchanged.
+
+| Setting | What it does |
+|---|---|
+| `NIGHTLY_CI_UPDATE=1` | Before the suite, `scripts/nightly_ci_update.py` fast-forwards the checkout to `origin/main` and installs `requirements.txt` when it changed. The mini gets new code from deploys; without this, a second Mac would test the same old code forever. |
+| `NIGHTLY_CI_REPORT_TO=user@host` | After the run, `scripts/nightly_ci_report.py` sends the result to the Mac that serves the app, so the Testing health strip shows it. It also turns the update on: a Mac that reports must be current. |
+
+*The update never guesses.* It refuses when the checkout is not on `main`, has uncommitted changes
+to tracked files or commits that are not on `origin/main`, or when `com.investyo.stack` is installed on that Mac (the live app's checkout is moved only by a deploy).
+It never resets, stashes or discards anything. If it fails, **no test runs and the night is red** with the
+failed step `update`: a pass on old code would look like a pass on today's. The reason is in the
+run log. A second run started while one is going stops at once and leaves the first one's result alone.
+A change to the wrapper script itself takes effect the following night.
+
+*The report is small and one-way.* It is one JSON object over `ssh` (result, failed steps, tested commit,
+finish time, the Mac's name): no log text, paths or settings. It uses its own key, which the mini
+ties to one script (`scripts/nightly_ci_receive_report.sh`, saves
+`logs/nightly_ci/other_mac_report.json`), so that key cannot open a shell or run anything else. A failed
+send is noted in the run log and changes nothing; the strip keeps the older report with its age, and
+an old report is never green. A malformed report is named on the strip and never replaces the mini's own result.
+
+*When both Macs have a result* the strip shows the newest one of the last 36 hours that really ran, and
+names the other under it ("Also on ..."), so a deferred night on the mini cannot hide a pass elsewhere.
+A pass next to a recent red on the other Mac is amber, not green: they may have tested different code.
+An older red stays named until something passes after it. The second Mac's last report stays named with
+its age however old, so a Mac that stopped reporting is noticed; if you retire it, delete
+`other_mac_report.json` on the mini.
+
+Setup. Deploy this feature to the mini first (its receiving script must exist there). Then, on the
+second Mac, from its own clone of the repo on `main`, after `./setup.sh`, `npm ci --prefix webapp`, and
+with its own `.env` (copied by you; never by an agent):
+
+1. Make a key used only for this report (no passphrase, because it runs unattended), and copy the line it prints:
+
+   ```bash
+   ssh-keygen -t ed25519 -N "" -C stockpy-nightly-report -f ~/.ssh/stockpy_nightly_report
+   cat ~/.ssh/stockpy_nightly_report.pub
+   ```
+
+2. On the mini, turn on System Settings > General > Sharing > Remote Login. Then add **one line** to
+   `~/.ssh/authorized_keys`: the part up to `.sh"` as shown (with the mini's checkout path), then the line you copied:
+
+   ```text
+   restrict,command="/bin/bash /Users/<you>/Stockpy-live/scripts/nightly_ci_receive_report.sh" ssh-ed25519 AAAA... stockpy-nightly-report
+   ```
+
+   If the mini's `.env` sets `LOCAL_DATA_ROOT`, write `command="LOCAL_DATA_ROOT=<that path> /bin/bash ..."`:
+   the script does not read `.env`, and would save the report where the app never looks.
+
+3. Back on the second Mac, check the key (use the mini's Tailscale name, and accept its host key once):
+
+   ```bash
+   ssh -T -i ~/.ssh/stockpy_nightly_report -o IdentitiesOnly=yes -o PreferredAuthentications=publickey <you>@<mini> </dev/null
+   ```
+
+   **The only good answer is `empty report, nothing saved`.** Anything else, *including no output at all*,
+   means the key is not restricted or not accepted: delete the line from `authorized_keys` and redo step 2.
+   An unrestricted key would give this Mac a full login to the live trading Mac.
+
+4. Install the timer with the two settings:
+
+   ```bash
+   mkdir -p ~/Library/LaunchAgents
+   P=~/Library/LaunchAgents/com.investyo.nightly-local-ci.plist
+   sed "s|__STOCKPY_REPO__|$PWD|g" scripts/com.investyo.nightly-local-ci.plist > "$P"
+   /usr/libexec/PlistBuddy -c "Add :EnvironmentVariables:NIGHTLY_CI_UPDATE string 1" "$P"
+   /usr/libexec/PlistBuddy -c "Add :EnvironmentVariables:NIGHTLY_CI_REPORT_TO string <you>@<mini>" "$P"
+   launchctl load "$P"
+   ```
+
+5. Try one run now, at a time when the mini is not running its own:
+
+   ```bash
+   launchctl start com.investyo.nightly-local-ci
+   ```
+
+A Mac with more memory can raise `NIGHTLY_CI_MAX_WORKERS` the same way (default 2). The settings-artifacts
+step pushes to `main`, so it needs git push access there; without it, that step fails and says so but
+the suite is unaffected (or set `NIGHTLY_REGEN_SETTINGS_ARTIFACTS=0`). Keep the mini's own timer until
+the second Mac has had one good run, never let both run at the same time (they share one FMP limit),
+then unload the mini's. The second Mac must be awake and logged in at 20:30.
 
 **Uninstall:**
 
