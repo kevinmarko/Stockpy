@@ -94,3 +94,20 @@ Paper only. No order, setting, live switch or credential is touched, and no read
 - [x] `validation/paper_edge_reads.py`, `scripts/paper_study_reads.py`, added to `lab_scheduler.PAPER_READS`.
 - [x] `tests/test_paper_study_reads.py`; RUNBOOK, architecture and testing docs.
 - [ ] Two independent reviews, `make ci`, quick gate, draft PR.
+
+## Step 3: the Scoreboard (2026-12-28)
+
+Goal: a saved read is shown on its study's row; before that the row says when it is due.
+
+- New `pilots/lab_paper_read_results.py` (read-only). It opens only saved read files, the clock-restart file and the
+  eligibility records. It never opens marks, ledgers, the fidelity progress file or the agent's records, so it cannot
+  send a comparison that is not saved.
+- Each saved read becomes `{kind, title, label, tone, headline, details}`, worded by the backend so the webapp derives
+  nothing. A lab row, A1 and O1 gain `paper_reads`; an unreadable saved file shows as unreadable, never as a pass.
+- Due dates follow the reader's own rules: a restarted clock moves the second fidelity read and the edge read; an
+  inconclusive edge read repeats after a year (`scripts.paper_study_reads.edge_due`, used by both); A1's second look is
+  at 504 usable days. A date that has arrived without a saved read says "not saved yet", not an error.
+- A saved edge read of adopt or drop, A1's final look and O1's read make the row "Decided". Nothing changes what trades.
+- Not shown: the fidelity tests as they stand before the read (they stay in the nightly file and its alerts).
+- Webapp: `types.ts`, `LabScoreboard.tsx`, `mock.ts` (frozen, failed and unreadable shapes), help text.
+- Docs: RUNBOOK, `docs/architecture/{observability-and-apis,webapp-and-gui,testing}.md`, this plan, task, walkthrough.

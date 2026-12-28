@@ -3,6 +3,7 @@ import { Link } from "react-router";
 import { api } from "../api/client";
 import type {
   LabBacktest,
+  LabPaperRead,
   LabPriceChecks,
   LabScoreboardArm,
   LabScoreboardRow,
@@ -20,11 +21,12 @@ import { ErrorState, Loading, Notice, StaleDataNotice } from "./ui";
  * thing the platform is paper-testing, in six sections, each row with what it tests, its
  * control, its status, closed / open counts and when it becomes readable.
  *
- * No peeking (docs/experiments/README.md Rules, lab_README.md, M1): rule-study, lab, O1 and A1 rows are
- * counts and status only; the backend sends `realized_pnl` null with a reason for them (and for
+ * No peeking (docs/experiments/README.md Rules, lab_README.md, M1): until a read is saved, rule-study,
+ * lab, O1 and A1 rows are counts and status only; the backend sends `realized_pnl` null with a reason for them (and for
  * module sleeves until M1's read is frozen), and a verdict only from a frozen read. This
  * component renders what it is given and never derives an outcome. A lab row's `backtest` is a
- * finished read copied from its saved file (pilots/lab_backtest_results.py), so it is shown. A value the backend could not
+ * finished read copied from its saved file (pilots/lab_backtest_results.py), so it is shown. `paper_reads` are the same for
+ * the paper reads (pilots/lab_paper_read_results.py), already worded. A value the backend could not
  * measure is null with a reason and renders "—" (CONSTRAINT #4), never 0.
  */
 
@@ -178,6 +180,46 @@ function BacktestResult({ rowId, b }: { rowId: string; b: LabBacktest }) {
 const pct = (v: number | null) => fmtPct(v, 1, { fromFraction: true, signed: true });
 const num = (v: number | null) => (v == null ? "—" : v.toFixed(2));
 
+const TONE_VIEW: Record<LabPaperRead["tone"], { glyph: string; cls: string }> = {
+  good: { glyph: "✓", cls: "badge-good" },
+  warn: { glyph: "▲", cls: "badge-warn" },
+  neutral: { glyph: "●", cls: "badge-neutral" },
+};
+
+/** The saved reads, oldest first. A label the backend adds later is shown as sent. */
+function PaperReads({ rowId, reads }: { rowId: string; reads: LabPaperRead[] }) {
+  if (reads.length === 0) return null;
+  return (
+    <div data-testid={`sb-reads-${rowId}`} style={{ marginTop: "var(--s-2)", fontSize: "var(--t-footnote)", overflowWrap: "anywhere" }}>
+      {reads.map((p) => {
+        const v = TONE_VIEW[p.tone] ?? TONE_VIEW.neutral;
+        return (
+          <div key={p.title} style={{ marginTop: "var(--s-2)" }}>
+            <div style={{ display: "flex", gap: "var(--s-2)", flexWrap: "wrap", alignItems: "center" }}>
+              <strong>{p.title}</strong>
+              <span className={`badge ${v.cls}`}>
+                <span aria-hidden="true">{v.glyph}</span>
+                {p.label}
+              </span>
+            </div>
+            <p style={{ margin: "var(--s-1) 0 0" }}>{p.headline}</p>
+            {p.details.length > 0 && (
+              <details className="sb-arms">
+                <summary>Details ({p.details.length})</summary>
+                <ul style={{ listStyle: "none", margin: "var(--s-2) 0 0", padding: 0, display: "grid", gap: "var(--s-1)" }}>
+                  {p.details.map((d) => (
+                    <li key={d}>{d}</li>
+                  ))}
+                </ul>
+              </details>
+            )}
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
 function RowCard({ r }: { r: LabScoreboardRow }) {
   const s = r.sample;
   const progress = s && s.n != null && s.planned_n != null && s.planned_n > 0 ? Math.min(1, s.n / s.planned_n) : null;
@@ -252,6 +294,8 @@ function RowCard({ r }: { r: LabScoreboardRow }) {
           </Fact>
         ))}
       </dl>
+      {/* `?? []`: a cached response from before this field existed. */}
+      <PaperReads rowId={r.id} reads={r.paper_reads ?? []} />
       {r.verdict && (
         <p style={{ margin: "var(--s-2) 0 0", fontSize: "var(--t-footnote)" }} data-testid={`sb-verdict-${r.id}`}>
           Verdict <strong>{r.verdict}</strong>

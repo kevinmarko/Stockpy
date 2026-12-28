@@ -682,6 +682,10 @@ def test_pilots_read_helpers_stay_dependency_light(module_name):
         # The scoreboard's finished lab backtests and the F1/F2 rows: stdlib plus lazy,
         # function-local execution.lab_eligibility. No store, no engine.
         allowed = allowed | {"execution", "pathlib"}
+    if module_name == "lab_paper_read_results":
+        # The scoreboard's saved paper reads: stdlib plus lazy, function-local imports of the two nightly
+        # readers (scripts.lab_paper_read / scripts.paper_study_reads) for their file paths and date rules.
+        allowed = allowed | {"datetime", "pathlib", "scripts"}
     if module_name == "testing_health":
         # GET /system/testing-health: stdlib re (the last_status / summary / batch-review
         # formats), time (file mtimes) and datetime (timestamps); `pilots` for the lazy,

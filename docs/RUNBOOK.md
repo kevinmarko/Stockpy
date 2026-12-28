@@ -1752,6 +1752,17 @@ prints the frozen reads. Nothing changes trading.
 | `error` | A study read failed with a code error | Report it; the other reads still ran. The pass exits non-zero |
 | `read_health_check` | A1 reached 63 usable marks (once) | Run `python -m execution.agent_paper status`; check operations only, never an arm's value |
 
+**Where you see them (2026-12-28).** Strategies, Experiments, Scoreboard: a saved read appears on its study's row (the lab row, O1
+or A1) with its result, one sentence and the details behind it. Before that the row says when the next read is due. A saved
+12-month `adopt` or `drop`, A1's final look and O1's read mark the row **Decided**; nothing changes what trades. The screen
+reads only the saved files, so it cannot show a comparison early. What a row can say instead of a result:
+
+| The row says | Meaning |
+|---|---|
+| "this date has arrived and no read is saved yet" | Normal until the next 02:30 ET pass. If it persists, look for a `read_waiting` or `fidelity_overdue` event |
+| "the 3-month read failed; ... once the clock is restarted" | No next date exists until you run the `--restart` above |
+| "Unreadable" | A saved file is damaged, or `OUTPUT_DIR/lab_studies` cannot be read (the card says which). Do not delete or edit a read; report it |
+
 **Turn the lab's trading off:** `LAB_SLEEVES_ENABLED=false` (Paper Broker screen, "Paper-lab ledger"
 group, or `.env`); positions are held, targets, marks and stops keep running. **Roll back:** revert
 the PR; lab positions stay on the lab ledger, never on the main account.

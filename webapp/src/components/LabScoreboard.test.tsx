@@ -17,6 +17,7 @@ import {
   MOCK_LAB_SCOREBOARD,
   MOCK_LAB_SCOREBOARD_DEGRADED,
   MOCK_LAB_SCOREBOARD_EMPTY,
+  MOCK_LAB_SCOREBOARD_READS,
 } from "../api/mock";
 import type { LabPriceChecks, LabScoreboardSnapshot } from "../api/types";
 
@@ -337,6 +338,60 @@ describe("degraded scoreboard", () => {
     renderBoard();
     expect(await screen.findByText(/boom/)).toBeInTheDocument();
     expect(screen.queryByTestId("sb-section-lab")).toBeNull();
+  });
+});
+
+describe("saved paper reads", () => {
+  it("before any read is saved no row has a read block", async () => {
+    stub(MOCK_LAB_SCOREBOARD);
+    renderBoard();
+    await screen.findByTestId("sb-row-L1");
+    expect(screen.queryByTestId(/^sb-reads-/)).toBeNull();
+  });
+
+  it("shows each saved read with its result, headline and details, and the row's new status and date", async () => {
+    stub(MOCK_LAB_SCOREBOARD_READS);
+    renderBoard();
+    const l1 = await screen.findByTestId("sb-reads-L1");
+    expect(l1).toHaveTextContent("3-month fidelity read");
+    expect(l1).toHaveTextContent("Passed");
+    expect(l1).toHaveTextContent(/matched their backtest replay/);
+    expect(l1).toHaveTextContent("Details (2)");
+    expect(screen.getByTestId("sb-readable-L1")).toHaveTextContent(/2027-11-30 \(edge read\)/);
+    const l6 = screen.getByTestId("sb-reads-L6");
+    expect(l6).toHaveTextContent("Drop");
+    expect(l6).toHaveTextContent(/keep trading until you stop them/);
+    expect(within(row("L6")).getByTestId("sb-status-decided")).toBeInTheDocument();
+    expect(screen.getByTestId("sb-readable-L6")).toHaveTextContent(/every registered read is saved/);
+    expect(screen.getByTestId("sb-reads-A1")).toHaveTextContent("Not shown to be picking");
+    expect(screen.getByTestId("sb-reads-O1")).toHaveTextContent(/The study gives no verdict/);
+  });
+
+  it("a failed read has no next date, and an unreadable file is never shown as a result", async () => {
+    stub(MOCK_LAB_SCOREBOARD_READS);
+    renderBoard();
+    expect(await screen.findByTestId("sb-reads-L5")).toHaveTextContent("Failed");
+    expect(screen.getByTestId("sb-readable-L5")).toHaveTextContent("—");
+    expect(screen.getByTestId("sb-readable-L5")).toHaveTextContent(/clock is restarted/);
+    const l3 = screen.getByTestId("sb-reads-L3");
+    expect(l3).toHaveTextContent("Unreadable");
+    expect(l3).not.toHaveTextContent(/Passed|Failed|Details/);
+  });
+
+  it("a cached response from before the field existed still renders", async () => {
+    const old = structuredClone(MOCK_LAB_SCOREBOARD);
+    for (const s of old.sections) for (const r of s.rows) delete (r as { paper_reads?: unknown }).paper_reads;
+    stub(old);
+    renderBoard();
+    expect(await screen.findByTestId("sb-row-L1")).toBeInTheDocument();
+  });
+
+  it("every saved read in the fixture sits on a lab, options or agent row", () => {
+    const rows = MOCK_LAB_SCOREBOARD_READS.sections.flatMap((s) => s.rows).filter((r) => r.paper_reads.length > 0);
+    expect(rows.map((r) => r.id).sort()).toEqual(["A1", "L1", "L3", "L5", "L6", "O1"]);
+    for (const r of rows) expect(r.realized_pnl).toBeNull();
+    const by = MOCK_LAB_SCOREBOARD_READS.summary.by_status;
+    expect(Object.values(by).reduce((a, b) => a + (b ?? 0), 0)).toBe(MOCK_LAB_SCOREBOARD_READS.summary.tests);
   });
 });
 
