@@ -123,6 +123,36 @@ class TestStandardMode:
 
 
 # ---------------------------------------------------------------------------
+# TestStandInForecastWording — a fallback forecast is named, not "0.0% upside"
+# ---------------------------------------------------------------------------
+
+class TestStandInForecastWording:
+    """A stand-in forecast (today's price published because no model passed the
+    naive gate, or every model failed) must not read as a 0% prediction."""
+
+    def _text(self, monkeypatch, **kw):
+        monkeypatch.setattr(live_settings, "RATIONALE_VERBOSITY", "standard")
+        return _build_rationale(**_default_rationale_kwargs(forecast_price=100.0, **kw))
+
+    def test_gated_stand_in_says_why(self, monkeypatch):
+        text = self._text(monkeypatch, forecast_is_fallback=True, forecast_gated_naive=True)
+        assert "no 30-day forecast" in text
+        assert "price stays flat" in text
+        assert "adds 0 points" in text
+        assert "upside" not in text and "target $" not in text
+
+    def test_stand_in_of_unknown_cause_claims_neither(self, monkeypatch):
+        text = self._text(monkeypatch, forecast_is_fallback=True)
+        assert "failed or was held back" in text
+        assert "upside" not in text
+
+    @pytest.mark.parametrize("flag", [False, None])
+    def test_real_or_unknown_forecast_keeps_old_wording(self, monkeypatch, flag):
+        text = self._text(monkeypatch, forecast_is_fallback=flag)
+        assert "the 30-day blended forecast implies 0.0% upside" in text
+
+
+# ---------------------------------------------------------------------------
 # TestVerboseModePresence — all four section headers appear in verbose mode
 # ---------------------------------------------------------------------------
 

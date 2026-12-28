@@ -1660,7 +1660,7 @@ class TestPrecomputedGarchAndForecast:
     def _run(self, *, precomputed_garch=None, precomputed_forecast=None,
               precomputed_forecast_is_fallback=None,
               garch_fit_value=0.22, forecast_fit_value=105.0,
-              forecast_is_fallback=None):
+              forecast_is_fallback=None, forecast_gated_naive=None):
         """Call evaluate() with heavy engines mocked; return
         (Recommendation, toe_mock, fe_mock, se_mock) so callers can assert on
         call counts / call kwargs.
@@ -1691,6 +1691,8 @@ class TestPrecomputedGarchAndForecast:
             _fc_stub = {"Forecast_30": forecast_fit_value, "MC_Target": forecast_fit_value}
             if forecast_is_fallback is not None:
                 _fc_stub["Forecast_30_Is_Fallback"] = forecast_is_fallback
+            if forecast_gated_naive is not None:
+                _fc_stub["Forecast_30_Gated_Naive"] = forecast_gated_naive
             fe_instance.generate_forecast.return_value = _fc_stub
             MockFE.return_value = fe_instance
 
@@ -1836,6 +1838,17 @@ class TestForecastIsFallbackKeyIndicator:
         (CONSTRAINT #4)."""
         rec, toe, fe, se = self._run()  # forecast_is_fallback=None -> no key in the stub
         assert math.isnan(rec.key_indicators["forecast_is_fallback"])
+
+    def test_gated_stand_in_is_named_in_the_rationale(self):
+        """A naive-gated fresh fit reaches the rationale with its reason, not
+        as "0.0% upside"; a real forecast keeps the forecast sentence."""
+        rec, toe, fe, se = self._run(forecast_is_fallback=True, forecast_gated_naive=True)
+        assert "no 30-day forecast" in rec.rationale
+        assert "price stays flat" in rec.rationale
+        assert "forecast implies" not in rec.rationale
+
+        real, _, _, _ = self._run(forecast_is_fallback=False, forecast_gated_naive=False)
+        assert "forecast implies" in real.rationale
 
     def test_precomputed_forecast_threads_its_own_fallback_flag(self):
         """When ADVISORY_REUSE_PIPELINE_COMPUTE-style reuse skips the fresh

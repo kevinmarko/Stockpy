@@ -2993,6 +2993,25 @@ def get_universe_status() -> str:
     return "\n".join(status)
 
 
+def _forecast_display(rec: Any) -> str:
+    """``rec.forecast`` as text. A known stand-in
+    (``key_indicators["forecast_is_fallback"] == 1.0``) is named as one: the
+    number is not a model's view, so it must not read as a price target
+    (CONSTRAINT #4). The rationale says why."""
+    import math
+
+    try:
+        forecast = float(getattr(rec, "forecast", None))
+    except (TypeError, ValueError):
+        return "unavailable"
+    if not math.isfinite(forecast):
+        return "unavailable"
+    ki = getattr(rec, "key_indicators", None) or {}
+    if isinstance(ki, dict) and ki.get("forecast_is_fallback") == 1.0:
+        return f"none (stand-in ${forecast:,.2f}, not a prediction; scored as neutral)"
+    return f"${forecast:,.2f}"
+
+
 @mcp.tool()
 def trigger_forecasting(symbol: str) -> str:
     """
@@ -3015,9 +3034,7 @@ def trigger_forecasting(symbol: str) -> str:
             persist_forecast=False,
         )
 
-        forecast_str = (
-            f"${rec.forecast:,.2f}" if rec.forecast is not None else "unavailable"
-        )
+        forecast_str = _forecast_display(rec)
         return (
             f"# Forecast: {sym}\n\n"
             f"- **30-day blended forecast**: {forecast_str}\n"
@@ -4540,11 +4557,7 @@ def get_recommendation(symbol: str) -> str:
             if pct is not None
             else "- **Suggested Position %**: N/A"
         )
-        lines.append(
-            f"- **30-Day Forecast**: ${forecast:,.2f}"
-            if forecast is not None
-            else "- **30-Day Forecast**: unavailable"
-        )
+        lines.append(f"- **30-Day Forecast**: {_forecast_display(rec)}")
         lines.append(f"- **Data Quality**: {rec.data_quality}")
 
         ki = getattr(rec, "key_indicators", {}) or {}
