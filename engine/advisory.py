@@ -1305,6 +1305,10 @@ def evaluate(
     # forecasting_engine.py::generate_forecast's Forecast_{h}_Is_Fallback
     # for why the underlying price itself stays current_price, not NaN.
     forecast_is_fallback: Optional[bool] = None
+    # Why it is a fallback, for the rationale's wording only: True when the
+    # naive gate admitted no model (Forecast_30_Gated_Naive), None when not
+    # known (gate off, or a reused pipeline forecast).
+    forecast_gated_naive: Optional[bool] = None
     if precomputed_forecast is not None and precomputed_forecast > 0:
         forecast_price = float(precomputed_forecast)
         forecast_is_fallback = precomputed_forecast_is_fallback
@@ -1339,6 +1343,8 @@ def evaluate(
             forecast_price = float(raw_f30) if raw_f30 and raw_f30 > 0 else None
             _raw_fallback_flag = fc_results.get("Forecast_30_Is_Fallback")
             forecast_is_fallback = _raw_fallback_flag if isinstance(_raw_fallback_flag, bool) else None
+            _raw_gated_flag = fc_results.get("Forecast_30_Gated_Naive")
+            forecast_gated_naive = _raw_gated_flag if isinstance(_raw_gated_flag, bool) else None
         except Exception as exc:
             logger.warning("advisory[%s]: forecast failed — %s", symbol, exc)
             partial_flags.append("forecast_failed")
@@ -1885,6 +1891,8 @@ def evaluate(
         rsi_2=_r_rsi_2,
         sma_200=_r_sma_200,
         sector=fund_dto.sector or "",
+        forecast_is_fallback=forecast_is_fallback,
+        forecast_gated_naive=forecast_gated_naive,
     )
 
     # ──────────────────────────────────────────────────────────────────────────
@@ -2312,6 +2320,23 @@ def _dividends_received_text(dividends_received: Optional[float]) -> str:
     return f"${dividends_received:.0f} cumulative dividends received"
 
 
+def _stand_in_forecast_text(current_price: float, gated_naive: Optional[bool]) -> str:
+    """Rationale wording for a forecast that is only a stand-in
+    (``forecast_is_fallback is True``): the number is today's price (or a
+    coarse recovery), not a model's view, and ``forecast_alignment`` scores it
+    0. Never worded as "0.0% upside", which reads as a prediction
+    (CONSTRAINT #4). ``gated_naive`` True names the reason: the naive gate
+    admitted no model for this symbol."""
+    if gated_naive is True:
+        why = "no model has yet proven more accurate than 'price stays flat' for this symbol"
+    else:
+        why = "every model failed or was held back by the accuracy check"
+    return (
+        f"no 30-day forecast: {why}, so it adds 0 points to the score "
+        f"(current ${current_price:.2f})"
+    )
+
+
 def _build_rationale(
     symbol: str,
     action: str,
@@ -2341,6 +2366,8 @@ def _build_rationale(
     rsi_2: Optional[float] = None,
     sma_200: Optional[float] = None,
     sector: str = "",
+    forecast_is_fallback: Optional[bool] = None,
+    forecast_gated_naive: Optional[bool] = None,
 ) -> str:
     """Build a plain-English rationale for the advisory recommendation.
 
@@ -2396,8 +2423,14 @@ def _build_rationale(
         f"regime: {macro_regime})"
     )
 
-    # Driver 2 — forecast / momentum
-    if forecast_price is not None and forecast_price > 0 and current_price > 0:
+    # Driver 2 — forecast / momentum. A known stand-in (True only; unknown
+    # keeps the old wording) is named as one, never as "0.0% upside".
+    if (
+        forecast_is_fallback is True
+        and forecast_price is not None and forecast_price > 0 and current_price > 0
+    ):
+        drivers.append(_stand_in_forecast_text(current_price, forecast_gated_naive))
+    elif forecast_price is not None and forecast_price > 0 and current_price > 0:
         chg_pct = (forecast_price - current_price) / current_price * 100.0
         direction = "upside" if chg_pct >= 0 else "downside"
         drivers.append(

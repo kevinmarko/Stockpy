@@ -3394,6 +3394,23 @@ class TestGetRecommendation:
         assert len(calls) == 1
         assert calls[0].get("persist_forecast") is False
 
+    @pytest.mark.parametrize("flag,expected", [
+        (1.0, "none (stand-in $155.00, not a prediction; scored as neutral)"),
+        (0.0, "$155.00"),
+        (float("nan"), "$155.00"),
+    ])
+    def test_stand_in_forecast_is_labelled(self, monkeypatch, flag, expected):
+        """A fallback forecast is today's price, not a target: both tools say so."""
+        import engine.advisory as adv_mod
+
+        rec = self._fake_rec()
+        rec.key_indicators = {"forecast_is_fallback": flag}
+        monkeypatch.setattr(adv_mod, "evaluate", lambda *a, **k: rec)
+        _patch_advisory_inputs(monkeypatch)
+
+        assert f"- **30-Day Forecast**: {expected}\n" in srv.get_recommendation("AAPL")
+        assert f"- **30-day blended forecast**: {expected}\n" in srv.trigger_forecasting("AAPL")
+
     def test_docstring_says_it_is_a_fresh_re_evaluation(self):
         doc = (srv.get_recommendation.__doc__ or "").lower()
         assert "fresh" in doc and "queued" in doc and "context" in doc
