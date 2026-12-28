@@ -402,6 +402,27 @@ def test_symbol_signals_blank_newest_bar_is_no_data_not_a_500(monkeypatch):
     assert (body["action"], body["final_score"], body["modules"]) == ("HOLD", None, [])
 
 
+@pytest.mark.parametrize("columns", [("Open", "High", "Low", "Close"), ("High", "Low"), ("Open",)])
+def test_symbol_signals_bar_with_volume_but_blank_prices_is_not_scored(monkeypatch, columns):
+    """The usual blank bar still has a volume. MarketBarDTO's High/Low clamp then turned a good
+    quote into a NaN close, and the modules scored it."""
+    resp = _signals_response(monkeypatch, _newest_bar(**dict.fromkeys(columns, float("nan"))), _quote())
+    assert resp.status_code == 200
+    assert (resp.json()["final_score"], resp.json()["modules"]) == (None, [])
+
+
+def test_symbol_signals_blank_close_alone_is_priced_by_the_quote(monkeypatch):
+    resp = _signals_response(monkeypatch, _newest_bar(Close=float("nan")), _quote())
+    assert resp.status_code == 200
+    assert resp.json()["final_score"] is not None and resp.json()["modules"]
+
+
+def test_symbol_signals_infinite_volume_is_no_data_not_a_500(monkeypatch):
+    resp = _signals_response(monkeypatch, _newest_bar(Volume=float("inf")), _quote())
+    assert resp.status_code == 200
+    assert (resp.json()["final_score"], resp.json()["modules"]) == (None, [])
+
+
 @pytest.mark.parametrize("quote", [None, float("nan"), 0.0, -5.0, float("inf")])
 def test_symbol_signals_without_any_usable_price_is_no_data(monkeypatch, quote):
     resp = _signals_response(
@@ -417,6 +438,16 @@ def test_current_price_unusable_quote_falls_back_to_the_bar_close(monkeypatch, q
     bars = _synthetic_bars()
     monkeypatch.setattr(metrics_api, "get_provider", lambda: _FakeProvider(quote=_quote(quote)))
     assert metrics_api._current_price("AAPL", bars) == pytest.approx(bars["Close"].iloc[-1])
+
+
+@pytest.mark.parametrize("stored_close,expected", [(98.0, 98.0), (float("nan"), None)])
+def test_current_price_does_not_use_yahoos_previous_close(monkeypatch, stored_close, expected):
+    """Same rule as the advisory, whose action is shown beside these scores."""
+    quote = _quote(105.0)
+    quote.from_previous_close = True
+    monkeypatch.setattr(metrics_api, "get_provider", lambda: _FakeProvider(quote=quote))
+    price = metrics_api._current_price("AAPL", _newest_bar(Close=stored_close))
+    assert (None if np.isnan(price) else price) == expected
 
 
 def test_current_price_keeps_a_usable_quote(monkeypatch):

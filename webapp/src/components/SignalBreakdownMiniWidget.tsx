@@ -88,7 +88,7 @@ export function SignalBreakdownMiniWidget() {
       {!loading && !error && (!data || modules.length === 0) && (
         <EmptyState
           title="No signal data yet"
-          hint={`No scored signal modules for ${symbol} yet -- run the pipeline, then reload.`}
+          hint={`No scored signal modules for ${symbol} yet: no usable price, or its newest daily bar is missing. Run the pipeline, then reload.`}
         />
       )}
       {!loading && !error && data && modules.length > 0 && (

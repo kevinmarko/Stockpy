@@ -124,7 +124,10 @@ def _current_price(symbol: str, bars: pd.DataFrame) -> float:
     """Live quote price, falling back to the last bar Close; NaN when neither is
     a finite positive number (never fabricated)."""
     try:
-        price = _usable_price(get_provider().get_latest_quote(symbol).price)
+        quote = get_provider().get_latest_quote(symbol)
+        # Yahoo's previous close is no live price; the advisory uses the stored close too.
+        stand_in = getattr(quote, "from_previous_close", False) is True
+        price = None if stand_in else _usable_price(quote.price)
     except Exception as exc:  # noqa: BLE001 - any quote failure falls back to the bar
         logger.debug("metrics_api: quote failed for %s: %s", symbol, exc)
         price = None
@@ -443,8 +446,13 @@ def _module_breakdown(
         return {"final_score": None, "modules": []}
     try:
         bar_dto = _bar_dto(symbol, bars, current_price)
-    except (TypeError, ValueError) as exc:
-        # A blank newest bar (kept in the store on purpose) has no volume to read.
+        # Checked on the raw bar: MarketBarDTO's clamp turns a blank High/Low into a NaN
+        # close, and a blank Open into the High.
+        newest = bars.iloc[-1]
+        if any(_usable_price(newest.get(c, current_price)) is None for c in ("Open", "High", "Low")):
+            raise ValueError("newest bar has a missing price")
+    except (TypeError, ValueError, OverflowError) as exc:
+        # A blank newest bar is kept in the store on purpose: no data, not a score.
         logger.warning("metrics_api: newest bar unusable for %s: %s", symbol, exc)
         return {"final_score": None, "modules": []}
 

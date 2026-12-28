@@ -137,7 +137,7 @@ describe("SignalBreakdownMiniWidget", () => {
 
     expect(await screen.findByText("No signal data yet")).toBeInTheDocument();
     expect(
-      screen.getByText("No scored signal modules for AAPL yet -- run the pipeline, then reload.")
+      screen.getByText("No scored signal modules for AAPL yet: no usable price, or its newest daily bar is missing. Run the pipeline, then reload.")
     ).toBeInTheDocument();
     expect(screen.queryByTestId("signalBreakdown-widget")).not.toBeInTheDocument();
   });

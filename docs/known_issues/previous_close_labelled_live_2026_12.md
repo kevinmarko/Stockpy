@@ -19,26 +19,36 @@ older than the close already stored.
 | STRONG BUY signal turned into a SELL (held at a loss, bearish forecast) | 0.85 x 0.8 = 0.68 | 0.65 | **Yes** |
 
 1 of 40 synthetic held stocks produced such an order. The agentic preflight's price-drift veto covers BUYs
-only. Every live order still needs the operator's approval, and its limit price comes from a live Robinhood
-quote. Not known to have happened in production.
+only, and `ROBINHOOD_LIMIT_BUFFER_BPS` defaults to 0, so queue orders are market orders. What still stood in the
+way is the operator's approval of every live order. Not known to have happened in production.
 
 **Fix.** `Quote.from_previous_close` marks the fallback. The advisory treats it as no live quote: the newest
 stored close prices the name (`bar_close`, PARTIAL, never placeable), or the result is an unsized HOLD.
-Displays still get the price, marked stale. [#1832](https://github.com/kevinmarko/Stockpy/pull/1832) covers a
+The metrics API (signals and forecast) follows the same rule, so its scores and the
+advisory action beside them use one price. Other displays still get the price, marked stale. [#1832](https://github.com/kevinmarko/Stockpy/pull/1832) covers a
 *frozen* FMP quote; this covers a *failed* one.
 
-## 2. The signals screen returned a 500
+## 2. The signals screen returned a 500, or scored a missing price
 
 The newest daily bar is kept even when it is blank ([`missing_close_bars_2026_12.md`](missing_close_bars_2026_12.md)).
-`GET /metrics/signals/{symbol}` then ran `int(NaN)` on its volume, even with a good live quote. With no price at
-all it scored the missing price, and relative strength read 0 as if measured.
+`GET /metrics/signals/{symbol}` handled one badly even with a good live quote:
 
-**Fix.** With no usable price, or an unreadable newest bar, the breakdown is the existing "no data" shape
-(`final_score: null`, `modules: []`), and `/metrics/signals/importance` leaves the stock out of its averages.
-The forecast endpoint is unchanged: its numbers were already null.
+- **Volume blank too:** a 500, from `int(NaN)`.
+- **Volume present, High/Low blank (the usual shape):** a 200 with a score. `MarketBarDTO` clamps the close
+  between High and Low, which turned the good quote into NaN, and modules read 0 as if measured.
+
+**Fix.** With no usable price, or a newest bar with a missing Open, High, Low or volume, the breakdown is the
+existing "no data" shape (`final_score: null`, `modules: []`), and `/metrics/signals/importance` leaves the stock
+out of its averages. A blank Close alone is still priced by the quote. The web app's message now says so. The
+forecast endpoint is unchanged: its numbers were already null.
 
 ## Not covered
 
+- **The advisory builds its bar the same way** (`engine/advisory.py`, Step 2), so a newest bar with a blank High or
+  Low is scored on a NaN close there too, still labelled `live_quote` / `OK`. In the 40-stock simulation the action
+  changed for 44 of 80 rows. Pre-existing and open.
+- **Yahoo's *last* price has no age check on the advisory path.** yfinance reads it from its daily history, so when
+  that lags it is an older session's close with `from_previous_close` false. Pre-existing and open.
 - An ordinary Yahoo *last* price is still a stale `live_quote`, so the same loss exit can be placeable on a
   delayed price. That is the existing rule for delayed quotes.
 - `YahooFundamentalsProvider.get_fundamentals` lets a NaN last price hide a good previous close. The valuation
