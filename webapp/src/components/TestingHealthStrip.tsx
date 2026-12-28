@@ -103,17 +103,37 @@ const NIGHTLY_HEADLINE: Record<TestingHealthNightlyCi["result"], string> = {
   unknown: "Unknown",
 };
 
+/** Which Mac a run was on; null is the one serving the app. */
+function ranOn(host: string | null | undefined): string {
+  return host ?? "the Mac running this app";
+}
+
 function NightlyTile({ ci }: { ci: TestingHealthNightlyCi }) {
   return (
     <Tile testId="th-tile-nightly" title="Nightly CI" state={ci.state} headline={NIGHTLY_HEADLINE[ci.result] ?? "Unknown"}>
       <div style={muted}>{ci.age_hours != null ? ageText(ci.age_hours) : "no finished run on record"}</div>
+      {(ci.host || ci.head) && (
+        <div style={muted} data-testid="th-nightly-ran-on">
+          {ci.host ? `Ran on ${ci.host}` : ""}
+          {ci.head ? `${ci.host ? ", tested" : "Tested"} version ${ci.head.slice(0, 9)}` : ""}
+        </div>
+      )}
       {ci.failed_steps && ci.failed_steps.length > 0 && (
         <div style={{ ...muted, color: theme.decline }} data-testid="th-nightly-failed">
           Failed: {ci.failed_steps.join(", ")}
         </div>
       )}
-      {ci.in_progress === true && <div style={muted} data-testid="th-nightly-running">A run is in progress</div>}
+      {ci.in_progress === true && (
+        <div style={muted} data-testid="th-nightly-running">A run is in progress{ci.host ? ` on ${ranOn(null)}` : ""}</div>
+      )}
       {ci.reason && <div style={muted} data-testid="th-nightly-reason">{ci.reason}</div>}
+      {ci.other && (
+        <div style={{ ...muted, ...(ci.other.result === "failed" ? { color: theme.decline } : {}) }} data-testid="th-nightly-other">
+          {ci.other.result === "unknown"
+            ? `${ci.host ? `On ${ranOn(ci.other.host)}: ` : ""}${ci.other.reason ?? "result unknown"}`
+            : `Also on ${ranOn(ci.other.host)}: ${NIGHTLY_HEADLINE[ci.other.result].toLowerCase()}, ${ageText(ci.other.age_hours)}`}
+        </div>
+      )}
     </Tile>
   );
 }

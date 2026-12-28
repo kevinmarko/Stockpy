@@ -136,7 +136,7 @@ def test_parse_summary_variants():
     assert th.parse_summary("no summary here") is None
     assert th.parse_summary(SUMMARY_PASS)["failed_steps"] == []
     cut = "== summary\n   nightly  ERROR      5.0s  aborted to protect the machine\n"
-    assert th.parse_summary(cut) == {"steps": [{"id": "nightly", "status": "ERROR"}], "failed_steps": ["nightly"]}
+    assert th.parse_summary(cut) == {"steps": [{"id": "nightly", "status": "ERROR"}], "failed_steps": ["nightly"], "head": None}
     two = SUMMARY_FAIL + "\n" + SUMMARY_PASS          # the LAST block wins
     assert th.parse_summary(two)["failed_steps"] == []
 

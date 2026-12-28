@@ -263,7 +263,7 @@ A `NetworkFirst` runtime caching rule is configured for API `GET` requests (excl
   `tests/test_pilots_api_lab_scoreboard.py`, `tests/test_pilots_lab_paper_reads.py`.
 - **Testing health strip (2026-11-30)**. `components/TestingHealthStrip.tsx` (`GET /system/testing-health`,
   `pilots/testing_health.py`) shows whether the testing machinery runs: Nightly CI, Track record, Lab scheduler and Batch review
-  tiles, each with a dot (the cockpit `StateDot`: green ok, red bad, grey "?" unknown; an amber "!" for warn, e.g. a deferred
+  tiles (the Nightly CI tile also names the Mac that ran it, the tested commit and, when two Macs ran, the other's result), each with a dot (the cockpit `StateDot`: green ok, red bad, grey "?" unknown; an amber "!" for warn, e.g. a deferred
   nightly run, which is never green), and a line of the last cycle's experiment steps. Null counts render "—", never 0. One fetch
   on mount, no polling. Mounted twice: on the Experiments tab under the TabGuide and above the Leaderboard / Scoreboard toggle
   (`variant="full"`, 2x2 on a phone, one row of four from 1024 px, one column under 380 px), and on Today as its own cockpit card

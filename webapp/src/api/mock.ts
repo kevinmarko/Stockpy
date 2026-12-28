@@ -13018,6 +13018,7 @@ export const MOCK_TESTING_HEALTH: TestingHealth = {
     in_progress: false, log_name: "nightly_ci_20261129_203000.log", failed_steps: [],
     steps: [{ id: "nightly", status: "PASS" }],
     settings_artifacts: { result: "passed", reason: null }, reason: null,
+    host: null, head: "0aa2ab2b3b3a", other: null,
   },
   track_record: { closed: 38, target: 50, open: 4, kelly_projected_date: "2027-01-19", reason: null },
   lab_scheduler: {
@@ -13053,6 +13054,8 @@ export const MOCK_TESTING_HEALTH_DEGRADED: TestingHealth = {
     in_progress: false, log_name: "nightly_ci_20261129_203000.log", failed_steps: ["nightly"],
     steps: [{ id: "nightly", status: "FAIL" }],
     settings_artifacts: { result: "failed", reason: "exit 4" }, reason: "the nightly suite exited 2",
+    host: "Kevins-Mac-Studio", head: "0aa2ab2b3b3a",
+    other: { host: null, result: "deferred", age_hours: 10.1, head: null, reason: "deferred: the memory precheck never passed, so nothing ran" },
   },
   track_record: { closed: null, target: null, open: null, kelly_projected_date: null, reason: TH_TRACK_UNAVAILABLE },
   lab_scheduler: {
@@ -13094,6 +13097,8 @@ export const MOCK_TESTING_HEALTH_DEFERRED: TestingHealth = {
     in_progress: false, log_name: "nightly_ci_20261129_203000.log", failed_steps: null, steps: null,
     settings_artifacts: { result: "skipped", reason: "disabled" },
     reason: "deferred: the memory precheck never passed, so nothing ran",
+    host: null, head: null,
+    other: { host: null, result: "unknown", age_hours: null, head: null, reason: "another Mac sent a nightly report this app can't read, so it is ignored (not JSON)" },
   },
   lab_scheduler: {
     state: "warn", started_at: thAgo(12.6), finished_at: thAgo(12.5), exit_code: 0, age_hours: 12.5,
@@ -13112,6 +13117,7 @@ export const MOCK_TESTING_HEALTH_EMPTY: TestingHealth = {
     state: "unknown", result: "unknown", exit_code: null, stamp_local: null, age_hours: null, in_progress: null,
     log_name: null, failed_steps: null, steps: null,
     settings_artifacts: { result: null, reason: TH_EMPTY_REASON }, reason: TH_EMPTY_REASON,
+    host: null, head: null, other: null,
   },
   track_record: { closed: null, target: null, open: null, kelly_projected_date: null, reason: TH_EMPTY_REASON },
   lab_scheduler: {
