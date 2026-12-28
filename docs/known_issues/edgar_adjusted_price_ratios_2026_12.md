@@ -70,7 +70,19 @@ filings count Class A units and the price is Class B. FOX's cover pages say 1 sh
 when it is under 0.1. The lowest other stored values are 0.08 and 0.92. A `--recompute` therefore blanks
 FOX's ten wrong rows.
 
+## Mistyped share counts are blank
+
+The recompute on 2026-12-28 filled 13,594 blank rows, and about 16 came out absurd: the filing states its
+share count in the wrong unit. AJG's May 2020 cover page says 190 trillion shares ($15,763 trillion of
+market value). Others: BTI, CCL and STX (too many), CMG, MFG, RMD and PSA (in thousands or less), BKR and
+LIN (a shell's count).
+
+`share_count_plausible` now blanks the market value, P/B and yield when the count is under 100,000, or more
+than 200 times off more than half of the filer's previous eight counts. Only earlier filings are
+read. Over 481 filers, every count beyond 200x was an error, and real splits and mergers were not. P/E needs no
+share count and stays. Each blanked row is named in the log. These rows need one more `--recompute`.
+
 ## Tests
 
-`tests/test_backfill_edgar_fundamentals.py` (`TestAsTradedPrices`, `TestLoadTradedCloses`; the fake
+`tests/test_backfill_edgar_fundamentals.py` (`TestAsTradedPrices`, `TestShareCountPlausibility`, `TestLoadTradedCloses`; the fake
 store's adjusted-bar method raises if called) and `tests/test_edgar_no_refetch_cache.py`.

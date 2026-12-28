@@ -9,7 +9,7 @@ import urllib.request
 import urllib.error
 from pathlib import Path
 from datetime import date
-from typing import Dict, Any, Optional, Tuple
+from typing import Dict, Any, Optional, Tuple, Sequence
 import math
 
 import pandas as pd
@@ -427,6 +427,31 @@ def extract_shares(facts: Dict[str, Any], report_date: str) -> float:
     if val is not None:
         return float(val)
     return 0.0
+
+
+# A cover page can state its share count in the wrong unit (AJG 2020: 190
+# trillion) or that of a shell (FOX: 1). On 2026-12-28, over 481 filers, every
+# count off from the filer's others by more than 200x was such an error; real
+# splits and mergers stayed under it. A listed company has more than 100,000 shares.
+MIN_PLAUSIBLE_SHARES = 100_000
+MAX_SHARE_COUNT_RATIO = 200.0
+SHARE_COUNT_HISTORY = 8
+
+
+def share_count_plausible(shares: float, prior: Sequence[float]) -> bool:
+    """Whether ``shares`` can be this filer's share count, given its counts at
+    earlier report dates (``prior``, oldest first; never a later one).
+
+    It must be within ``MAX_SHARE_COUNT_RATIO`` of at least half of the last
+    ``SHARE_COUNT_HISTORY`` prior counts. Half, so one bad filing does not
+    reject the good one after it, and a real change of that size is accepted
+    once enough filings repeat it. With no usable prior count only the floor applies.
+    """
+    if not (np.isfinite(shares) and shares >= MIN_PLAUSIBLE_SHARES):
+        return False
+    seen = [p for p in prior if np.isfinite(p) and p >= MIN_PLAUSIBLE_SHARES][-SHARE_COUNT_HISTORY:]
+    agree = sum(1 / MAX_SHARE_COUNT_RATIO < shares / p < MAX_SHARE_COUNT_RATIO for p in seen)
+    return 2 * agree >= len(seen)
 
 
 def _first_ttm(facts: Dict[str, Any], concepts, report_date: str, *, unit: str = "USD"):
