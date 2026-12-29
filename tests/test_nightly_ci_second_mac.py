@@ -1,7 +1,8 @@
 """A second, test-only Mac running the nightly suite (RUNBOOK 5.1b "On a second Mac").
 
 ``scripts/nightly_ci_update.py`` against real git repositories, the wrapper's use of it, and
-one report's whole trip: ``nightly_ci_report.py`` -> ``nightly_ci_receive_report.sh`` ->
+one report's whole trip: ``nightly_ci_report.py`` -> ``nightly_ci_send_report.sh`` ->
+``nightly_ci_receive_report.sh`` ->
 ``pilots/testing_health.py``. No network: ``ssh`` and ``uv`` are stubs.
 """
 from __future__ import annotations
@@ -23,6 +24,7 @@ from scripts.nightly_ci_notify import summarize
 
 REPO = Path(__file__).resolve().parents[1]
 RECEIVER = REPO / "scripts" / "nightly_ci_receive_report.sh"
+SENDER = REPO / "scripts" / "nightly_ci_send_report.sh"
 GIT_ENV = {
     "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com", "GIT_COMMITTER_NAME": "t",
     "GIT_COMMITTER_EMAIL": "t@example.com", "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_SYSTEM": "/dev/null",
@@ -168,6 +170,7 @@ def _run_wrapper(tmp_path: Path, env: dict, *, update_exit: int = 0, running: st
     co = tmp_path / "checkout"
     (co / "scripts").mkdir(parents=True)
     shutil.copy2(REPO / "scripts" / "nightly_local_ci.sh", co / "scripts")
+    shutil.copy2(SENDER, co / "scripts")
     bin_dir = tmp_path / "bin"
     py = co / ".venv" / "bin" / "python3"
     py.parent.mkdir(parents=True)
@@ -410,22 +413,87 @@ def test_the_receiver_keeps_the_last_good_report_and_caps_the_size(tmp_path, stu
 @pytest.mark.parametrize("target", ["-oProxyCommand=x@h", "mini", "me@-x", "me@mini; rm", "me@mini\n", ""])
 def test_an_odd_target_is_refused(target):
     with pytest.raises(ValueError):
-        rep.ssh_command(target)
+        rep.check_target(target)
 
 
-def test_sending_uses_the_dedicated_key_and_never_fails_the_night(monkeypatch, capsys, tmp_path, studio_report):
+def test_the_script_prints_one_report_line_and_opens_no_connection(monkeypatch, capsys, studio_report):
     report = studio_report("0")
     monkeypatch.setattr(rep, "build_report", lambda: report)
-    seen = {}
+    assert not hasattr(rep, "subprocess")  # a login started from Python could not reach the other Mac
+    assert rep.main(["--to", "me@mini"]) == 0
+    assert json.loads(capsys.readouterr().out.splitlines()[-1]) == report
+    assert rep.main(["--to", "bad"]) == 1
+    out = capsys.readouterr()
+    assert out.out == "" and "ValueError" in out.err
 
-    def fake_run(cmd, **kw):
-        seen.update(cmd=cmd, **kw)
-        return subprocess.CompletedProcess(cmd, seen_rc[0], "", "Permission denied")
-    monkeypatch.setattr(rep.subprocess, "run", fake_run)
-    seen_rc = [0]
-    assert rep.main(["--to", "me@mini"]) == 0 and "report: sent" in capsys.readouterr().out
-    assert json.loads(seen["input"]) == report and seen["timeout"]
-    assert "IdentitiesOnly=yes" in seen["cmd"] and seen["cmd"][-1] == rep.REMOTE_COMMAND
-    seen_rc[0] = 255
-    assert rep.main(["--to", "me@mini"]) == 0 and "not sent (ssh exit 255: Permission denied)" in capsys.readouterr().out
-    assert rep.main(["--to", "bad"]) == 0 and "not sent (ValueError" in capsys.readouterr().out
+
+def _send(tmp_path: Path, ssh_body: str, *, py_body: str = "echo noise; echo '{\"schema\": 1}'",
+          ignore_term: bool = False, **env: str):
+    bin_dir = tmp_path / "sendbin"
+    bin_dir.mkdir()
+    for name, body in (("ssh", ssh_body), ("python3", py_body)):
+        (bin_dir / name).write_text("#!/bin/bash\n" + body + "\n")
+        (bin_dir / name).chmod(0o755)
+    argv = ["/bin/bash", str(SENDER), str(bin_dir / "python3"), "me@mini"]
+    if ignore_term:  # inherited by everything below, and a shell cannot take it back
+        argv = ["/bin/bash", "-c", "trap '' TERM; exec \"$@\"", "-", *argv]
+    return subprocess.run(argv, capture_output=True, text=True, timeout=30, check=False,
+                          env={"PATH": f"{bin_dir}:/usr/bin:/bin", "HOME": str(tmp_path), **env})
+
+
+def test_the_shell_itself_starts_ssh_with_the_dedicated_key(tmp_path):
+    proc = _send(tmp_path, f'echo "$*" > "{tmp_path}/argv"\nps -o command= -p "$PPID" > "{tmp_path}/parent"\n'
+                           f'cat > "{tmp_path}/stdin"')
+    assert (proc.returncode, proc.stdout.strip()) == (0, "nightly report: sent"), proc.stderr
+    assert (tmp_path / "stdin").read_text() == '{"schema": 1}'  # the last line only, nothing else Python printed
+    argv = (tmp_path / "argv").read_text().strip()
+    assert f"-i {tmp_path}/.ssh/stockpy_nightly_report" in argv
+    assert "IdentitiesOnly=yes" in argv and "BatchMode=yes" in argv
+    assert argv.endswith("me@mini stockpy-nightly-report")
+    assert "nightly_ci_send_report.sh" in (tmp_path / "parent").read_text()
+
+
+def test_a_failed_send_is_named_and_never_fails_the_night(tmp_path):
+    # OpenSSH ends its stderr lines with CRLF.
+    proc = _send(tmp_path, "cat >/dev/null; printf 'ssh: connect: No route to host\\r\\n\\r\\n' >&2; exit 255")
+    assert proc.returncode == 0
+    assert proc.stdout == "nightly report: not sent (ssh exit 255: ssh: connect: No route to host)\n"
+
+
+def test_no_report_means_no_connection(tmp_path):
+    # A line on stdout from a failed build is not a report: only the exit status says so.
+    proc = _send(tmp_path, f'touch "{tmp_path}/called"',
+                 py_body="echo '{\"schema\": 1}'; echo why >&2; exit 1")
+    assert proc.returncode == 0 and "nightly report: not sent (no report was built)" in proc.stdout
+    assert not (tmp_path / "called").exists()
+
+
+def _left_running(tmp_path: Path) -> str:
+    """Pids of processes of this send still alive (the watchdog's command line names tmp_path)."""
+    return subprocess.run(["pgrep", "-f", str(tmp_path)], capture_output=True, text=True, timeout=10, check=False).stdout
+
+
+# A connected ssh traps SIGTERM and exits 255 without a word; one that ignores it needs SIGKILL.
+@pytest.mark.parametrize("ssh_body", [
+    "trap 'kill -9 $S; exit 255' TERM\nsleep 25 & S=$!\nwait $S",
+    "trap '' TERM\nexec sleep 25",
+], ids=["exits-255-on-term", "ignores-term"])
+def test_a_hung_send_is_ended(tmp_path, ssh_body):
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    started = time.time()
+    proc = _send(tmp_path, f'ls "{scratch}" > "{tmp_path}/during"\n{ssh_body}',
+                 NIGHTLY_CI_REPORT_TIMEOUT_SECONDS="1", TMPDIR=str(scratch))
+    # An orphan holding the captured pipe would show up in the elapsed time.
+    assert time.time() - started < 15
+    assert (proc.returncode, proc.stdout, proc.stderr) == (
+        0, "nightly report: not sent (ssh took longer than 1s)\n", "")
+    assert (tmp_path / "during").read_text() and not list(scratch.iterdir())
+    assert _left_running(tmp_path) == ""
+
+
+@pytest.mark.parametrize("ignore_term", [False, True])
+def test_a_finished_send_leaves_no_watchdog(tmp_path, ignore_term):
+    proc = _send(tmp_path, "cat >/dev/null", ignore_term=ignore_term, NIGHTLY_CI_REPORT_TIMEOUT_SECONDS="20")
+    assert (proc.returncode, proc.stdout, proc.stderr) == (0, "nightly report: sent\n", "")
+    assert _left_running(tmp_path) == ""
