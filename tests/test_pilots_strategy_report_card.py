@@ -262,3 +262,60 @@ class TestUnmeasuredTradesExcludedFromWinRate:
         assert act["unmeasured_trade_count"] == 5
         assert act["win_rate"] is None
         assert "unmeasured" in act["reason"]
+
+
+class TestRoundTripCounting:
+    """A position closed in several partial fills is one trade, as on the Paper
+    outcomes and Experiments screens. It used to count once per close."""
+
+    def _part(self, i, pnl, *, partial, exit_ts, qty=1.0):
+        return {
+            "strategy_id": "x", "symbol": f"S{i}", "side": "long", "qty": qty,
+            "entry_price": 100.0, "exit_price": 100.0 + (0.0 if pnl is None else pnl),
+            "entry_ts": "2026-11-27T15:00:00+00:00", "exit_ts": exit_ts,
+            "realized_pnl": pnl, "realized_pnl_pct": None if pnl is None else pnl / (100.0 * qty),
+            "partial_close": partial,
+        }
+
+    def _sliced(self, i, first, second):
+        return [
+            self._part(i, first, partial=True, exit_ts="2026-12-01T15:00:00+00:00"),
+            self._part(i, second, partial=False, exit_ts="2026-12-02T15:00:00+00:00"),
+        ]
+
+    def test_partial_closes_count_as_one_trade_and_one_result(self):
+        from pilots.strategy_report_card import _actual_side
+
+        trades = []
+        for i in range(MIN_TRADES_FOR_VERDICT):
+            trades += self._sliced(i, 5.0, -15.0)  # a gain first, a net loss overall
+        act = _actual_side(trades)
+        assert act["trade_count"] == MIN_TRADES_FOR_VERDICT
+        assert act["win_rate"] == 0.0  # was 0.5 when each close counted
+        assert act["avg_realized_pnl_pct"] == pytest.approx(-10.0 / 200.0)
+        assert act["total_realized_pnl_usd"] == pytest.approx(-10.0 * MIN_TRADES_FOR_VERDICT)
+        # The gain was realized before the loss, so the dollar drawdown sees both.
+        assert act["max_cumulative_drawdown_usd"] > 10.0 * MIN_TRADES_FOR_VERDICT - 1e-9
+
+    def test_slices_cannot_reach_the_sample_floor(self):
+        from pilots.strategy_report_card import _actual_side
+
+        trades = []
+        for i in range(MIN_TRADES_FOR_VERDICT - 1):
+            trades += self._sliced(i, 5.0, 5.0)
+        act = _actual_side(trades)
+        assert act["trade_count"] == MIN_TRADES_FOR_VERDICT - 1
+        assert act["win_rate"] is None
+        assert "insufficient sample" in act["reason"]
+
+    def test_a_partly_unknown_position_is_unmeasured_but_keeps_its_known_dollars(self):
+        from pilots.strategy_report_card import _actual_side
+
+        trades = [self._part(i, 10.0, partial=False, exit_ts="2026-12-01T15:00:00+00:00")
+                  for i in range(MIN_TRADES_FOR_VERDICT)]
+        trades += self._sliced(99, 7.0, None)
+        act = _actual_side(trades)
+        assert act["trade_count"] == MIN_TRADES_FOR_VERDICT + 1
+        assert act["unmeasured_trade_count"] == 1
+        assert act["win_rate"] == 1.0
+        assert act["total_realized_pnl_usd"] == pytest.approx(10.0 * MIN_TRADES_FOR_VERDICT + 7.0)

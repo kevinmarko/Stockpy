@@ -152,16 +152,30 @@ def _realized_pnl_or_none(trade: Dict[str, Any]) -> Optional[float]:
 def _actual_side(trades: List[Dict[str, Any]]) -> Dict[str, Any]:
     """Return the paper-trading metrics (actual side) given a list of trades.
 
-    A trade whose ``realized_pnl`` is missing/None/NaN is UNMEASURED: it still
-    counts in ``trade_count`` (it is a closed trade) and is reported in
-    ``unmeasured_trade_count``, but it is excluded from the win-rate
-    denominator and from the P&L/drawdown sums (CONSTRAINT #4 -- it used to
-    be coerced to 0.0, a non-win that deflated win_rate). The sample-size
-    floor applies to measured trades.
+    The trade unit is one position ROUND TRIP, as on the Paper outcomes and
+    Experiments screens: a position closed in several partial fills is one
+    trade, and it is a win only if its total P&L is above zero. ``trade_count``,
+    ``unmeasured_trade_count``, ``win_rate``, ``avg_realized_pnl_pct``, the
+    Sharpe proxy and the sample-size floor all use that unit. The dollar total
+    and the dollar drawdown use every measured close, because each one is money
+    realized at its own time.
+
+    A trade whose ``realized_pnl`` is missing/None/NaN (for a round trip: any
+    part of it) is UNMEASURED: it still counts in ``trade_count`` (it is a
+    closed trade) and is reported in ``unmeasured_trade_count``, but it is
+    excluded from the win-rate denominator (CONSTRAINT #4 -- it used to be
+    coerced to 0.0, a non-win that deflated win_rate).
     """
-    trade_count = len(trades)
-    measured = [(t, pnl) for t in trades if (pnl := _realized_pnl_or_none(t)) is not None]
-    n_measured = len(measured)
+    # Lazy: same trade unit and Sharpe formula as the Paper outcomes panel.
+    from execution.model_trade_policy import merge_round_trips
+    from pilots.paper_outcomes import MIN_N, _fin, _measured_hold_days, hold_annualized_sharpe
+
+    # Merge every row, then drop the unmeasured: a position with one unknown part
+    # has an unknown result, not the result of its other parts.
+    all_trips = merge_round_trips(sorted(trades, key=lambda t: str(t.get("exit_ts", ""))))
+    trips = [(t, pnl) for t in all_trips if (pnl := _realized_pnl_or_none(t)) is not None]
+    trade_count = len(all_trips)
+    n_measured = len(trips)
     n_unmeasured = trade_count - n_measured
 
     if n_measured < MIN_TRADES_FOR_VERDICT:
@@ -181,60 +195,35 @@ def _actual_side(trades: List[Dict[str, Any]]) -> Dict[str, Any]:
             "reason": reason,
         }
     
-    wins = 0
+    # Money: every measured close, in exit order (a partly unknown position's
+    # measured closes are still realized dollars).
+    measured = [(t, pnl) for t in trades if (pnl := _realized_pnl_or_none(t)) is not None]
+    # If exit_ts is None for some reason, use a fallback string to avoid crash
+    measured.sort(key=lambda tp: str(tp[0].get("exit_ts", "")))
+
     total_pnl_usd = 0.0
     cum_pnl = 0.0
     max_cum_pnl = 0.0
     max_dd_usd = 0.0
-    
-    # Sort trades by exit_ts ascending to compute drawdown correctly
-    # If exit_ts is None for some reason, use a fallback string to avoid crash
-    measured.sort(key=lambda tp: str(tp[0].get("exit_ts", "")))
-    sorted_trades = [t for t, _ in measured]
-
     for _, pnl in measured:
         total_pnl_usd += pnl
-        if pnl > 0:
-            wins += 1
-            
         cum_pnl += pnl
         if cum_pnl > max_cum_pnl:
             max_cum_pnl = cum_pnl
-            
+
         dd = max_cum_pnl - cum_pnl
         if dd > max_dd_usd:
             max_dd_usd = dd
-            
-    win_rate = wins / n_measured
-    
-    valid_pcts = []
-    for t in sorted_trades:
-        pct_raw = t.get("realized_pnl_pct")
-        if pct_raw is not None:
-            try:
-                pct = float(pct_raw)
-                if math.isfinite(pct):
-                    valid_pcts.append(pct)
-            except (ValueError, TypeError):
-                pass
 
-    # Lazy: same formula and trade unit as the Paper outcomes panel (a position
-    # closed in parts is one trade). Unknown hold -> None.
-    from execution.model_trade_policy import merge_round_trips
-    from pilots.paper_outcomes import MIN_N, _fin, _measured_hold_days, hold_annualized_sharpe
+    win_rate = sum(1 for _, pnl in trips if pnl > 0) / n_measured
 
-    avg_pct = sum(valid_pcts) / len(valid_pcts) if valid_pcts else None
-    # Merge every row, then drop the unmeasured: a position with one unknown part
-    # has an unknown result, not the result of its other parts.
-    round_trips = [
-        t for t in merge_round_trips(sorted(trades, key=lambda t: str(t.get("exit_ts", ""))))
-        if _realized_pnl_or_none(t) is not None
-    ]
+    round_trips = [t for t, _ in trips]
     trip_pcts = [p for p in (_fin(t.get("realized_pnl_pct")) for t in round_trips) if p is not None]
+    avg_pct = sum(trip_pcts) / len(trip_pcts) if trip_pcts else None
     sharpe_proxy = None
     if len(trip_pcts) >= MIN_N["sharpe"]:
         sharpe_proxy, _ = hold_annualized_sharpe(trip_pcts, _measured_hold_days(round_trips))
-        
+
     return {
         "trade_count": trade_count,
         "unmeasured_trade_count": n_unmeasured,
@@ -243,8 +232,8 @@ def _actual_side(trades: List[Dict[str, Any]]) -> Dict[str, Any]:
         "realized_sharpe_proxy": sharpe_proxy,
         "max_cumulative_drawdown_usd": max_dd_usd,
         "total_realized_pnl_usd": total_pnl_usd,
-        "first_exit_ts": sorted_trades[0].get("exit_ts"),
-        "last_exit_ts": sorted_trades[-1].get("exit_ts"),
+        "first_exit_ts": measured[0][0].get("exit_ts"),
+        "last_exit_ts": measured[-1][0].get("exit_ts"),
         "reason": None,
     }
 
