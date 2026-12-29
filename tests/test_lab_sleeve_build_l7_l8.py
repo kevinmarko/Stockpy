@@ -486,11 +486,13 @@ def test_the_builder_deletes_nothing_when_l7s_coverage_record_is_unreadable(lab,
 @pytest.mark.parametrize("prune", [True, False])
 def test_the_scheduler_stage_prunes_only_when_the_scheduler_does(lab, monkeypatch, prune):
     seen = []
-    monkeypatch.setattr(sb.SleeveBuilder, "run", lambda self: seen.append(self.prune_caches) or [])
+    monkeypatch.setattr(sb.SleeveBuilder, "run",
+                        lambda self: seen.append((self.prune_caches, self.clock)) or [])
+    clock = lambda: NIGHT  # noqa: E731
     sched = lab_scheduler.Scheduler(output_dir=lab["out"], cache_dir=lab["out"] / "c", now_utc=NIGHT,
-                                    prune_caches=prune)
+                                    prune_caches=prune, clock=clock)
     sb.scheduler_stage(sched)
-    assert seen == [prune]
+    assert seen == [(prune, clock)]
 
 
 @pytest.mark.parametrize("args, prunes", [

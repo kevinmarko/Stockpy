@@ -230,6 +230,14 @@ context (`tests/test_agent_paper.py`, `tests/test_paper_agent_ledger.py`).
 
 ## Dated notes
 
+- 2026-12-29: before any data, after a code review. (1) Candidates take the action from before
+  the macro kill switch turned a BUY into HOLD, when the arms skip that check and the cycle's
+  macro data is measured: "No regime veto" now holds for the signal too, as for the main paper
+  account. (2) The account heat limit is not a regime veto: while the main account is over it,
+  its BUYs read "AVOID (HEAT LIMIT)", so neither arm gets new candidates. (3)
+  `MACRO_REGIME_GATE_ENABLED` is off on the live Mac, so only a recession or credit-event
+  reading changed signals there; the refusal to buy on missing macro data no longer depends on
+  that setting (the "needs ... to stay on" sentence above concerns the regime veto only).
 - 2026-12-23: before any data, after a second review: seeded tie order, study-own loss limits,
   the secondary metric and its role in the verdict, the threshold for two looks (and the power
   table), the earlier last ask, answers and launches counted apart, retried marks, the

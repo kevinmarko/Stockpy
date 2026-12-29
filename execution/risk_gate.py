@@ -801,14 +801,25 @@ class PreTradeRiskGate:
     ) -> RiskCheckResult:
         """Block all new BUY orders when MacroEconomicDTO.killSwitch is True.
 
-        The check is skipped entirely when ``settings.MACRO_REGIME_GATE_ENABLED``
+        The regime veto is skipped when ``settings.MACRO_REGIME_GATE_ENABLED``
         is ``False`` — the operator has selected hybrid mode (technical signals
         run without macro veto).  The GUI Observability tab controls this flag
-        and displays a persistent warning when it is off.
+        and displays a persistent warning when it is off. Missing macro data
+        (``data_unavailable``) is not a regime reading and still blocks with the
+        flag off (CONSTRAINT #6, as ``strategy_engine._kill_switch_forces_hold``
+        does): the paper sleeves rely on this check to refuse such buys.
         """
         name = "macro_kill_switch"
-        # Operator override: gate disabled → always pass (hybrid mode).
+        # Operator override: gate disabled → no regime veto (hybrid mode).
         if not settings.MACRO_REGIME_GATE_ENABLED:
+            if (getattr(context.macro, "data_unavailable", False) is True
+                    and _increases_risk(intent, context)):
+                # Same reason form as below: execution/gate_digest.py parses it.
+                return RiskCheckResult(
+                    name, False,
+                    "macro kill switch active (macro data unavailable, failing closed; "
+                    f"regime={context.macro.market_regime})",
+                )
             return RiskCheckResult(
                 name, True,
                 "macro regime gate disabled by operator (MACRO_REGIME_GATE_ENABLED=false)"
