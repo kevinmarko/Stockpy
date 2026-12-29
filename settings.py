@@ -5784,6 +5784,38 @@ class Settings(BaseSettings):
             "model exists; set False to disable meta-labeling entirely."
         ),
     )
+    # --- Model champion/challenger check (ml/model_promotion.py) ---
+    # A retrain (scripts/train_lgbm.py, scripts/train_meta_labelers.py, and the
+    # monthly scripts/retrain_models.py) replaces the live model only when the
+    # new one is not clearly worse than the model the registry row describes.
+    ML_CHAMPION_CHALLENGER_ENABLED: bool = Field(
+        default=True,
+        description=(
+            "Before a retrained LGBM ranker or meta-labeler replaces the live model, "
+            "compare its CPCV DSR/PBO with the current registry row's. A model that "
+            "loses is saved under ml_models/challengers/ and the row is left as it "
+            "is; every decision is logged to ml_models/promotion_log.jsonl. False "
+            "restores the old behavior (every retrain goes live)."
+        ),
+    )
+    ML_PROMOTION_DSR_TOLERANCE: float = Field(
+        default=0.05,
+        ge=0.0,
+        description=(
+            "Champion/challenger check: when both models are on the same side of "
+            "the deployability gate, the current model stays if the new one's CPCV "
+            "DSR is lower by more than this."
+        ),
+    )
+    ML_PROMOTION_PBO_TOLERANCE: float = Field(
+        default=0.10,
+        ge=0.0,
+        description=(
+            "Champion/challenger check: when both models are on the same side of "
+            "the deployability gate, the current model stays if the new one's PBO "
+            "is higher by more than this."
+        ),
+    )
     META_LABELING_BACKFILL_BRIDGE_ENABLED: bool = Field(
         default=False,
         description=(

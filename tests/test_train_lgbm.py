@@ -1011,3 +1011,128 @@ class TestLongShortReturnsSinglePredict:
             ref_vals.append(float(grp["_y"].iloc[-half:].mean() - grp["_y"].iloc[:half].mean()))
             ref_idx.append(dt)
         pd.testing.assert_series_equal(got, pd.Series(ref_vals, index=pd.Index(ref_idx)))
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Champion/challenger check (ml/model_promotion.py) wired into run_training
+# ──────────────────────────────────────────────────────────────────────────────
+
+
+class TestChampionChallenger:
+    """A retrain replaces the live model only when it is not clearly worse.
+
+    The champion is a deployable ``lgbm_ranker`` row (DSR 0.99, PBO 0.10)
+    whose pickle sits in the same models dir the run saves into.
+    """
+
+    _CHAMPION_FILE = "lgbm_20260101.pkl"
+
+    @pytest.fixture
+    def champion(self, tmp_path, tmp_registry):
+        models_dir = tmp_path / "models"
+        models_dir.mkdir()
+        (models_dir / self._CHAMPION_FILE).write_bytes(b"champion-pickle")
+        registry_io.update_model_metrics(
+            "lgbm_ranker", trained_date="2026-01-01", cpcv_dsr=0.99, pbo=0.10,
+            n_train=100, path=tmp_registry, artifact_file=self._CHAMPION_FILE,
+        )
+        return {
+            "models_dir": models_dir,
+            "registry": tmp_registry,
+            "save_path": models_dir / "lgbm_20261229.pkl",
+            "registry_bytes": tmp_registry.read_bytes(),
+        }
+
+    @staticmethod
+    def _cpcv(monkeypatch, dsr, pbo):
+        monkeypatch.setattr(
+            train_lgbm, "compute_cpcv_metrics",
+            lambda panel: {"dsr": dsr, "pbo": pbo, "mean_oos_sharpe": 0.1, "mean_oos_max_dd": None},
+        )
+
+    @staticmethod
+    def _log(models_dir):
+        import json
+        from ml.model_promotion import PROMOTION_LOG_NAME
+
+        return [json.loads(l) for l in (models_dir / PROMOTION_LOG_NAME).read_text().splitlines()]
+
+    def test_worse_challenger_is_kept_out_of_the_live_dir(self, champion, monkeypatch):
+        self._cpcv(monkeypatch, 0.40, 0.90)
+        summary = train_lgbm.run_training(
+            _TICKERS, offline=True, save_path=champion["save_path"],
+            registry_path=champion["registry"],
+        )
+        models_dir = champion["models_dir"]
+        challenger = models_dir / "challengers" / "lgbm_20261229.pkl"
+        assert summary["promoted"] is False
+        assert summary["promotion"]["reason"] == "only_champion_deployable"
+        assert summary["model_path"] == str(challenger)
+        assert challenger.is_file()
+        assert not champion["save_path"].exists()
+        # The live pickle and the registry row are byte-identical.
+        assert (models_dir / self._CHAMPION_FILE).read_bytes() == b"champion-pickle"
+        assert champion["registry"].read_bytes() == champion["registry_bytes"]
+        log = self._log(models_dir)
+        assert len(log) == 1 and log[0]["promote"] is False
+        assert log[0]["saved_to"] == str(challenger)
+
+    def test_better_challenger_is_promoted(self, champion, monkeypatch):
+        self._cpcv(monkeypatch, 0.995, 0.05)
+        summary = train_lgbm.run_training(
+            _TICKERS, offline=True, save_path=champion["save_path"],
+            registry_path=champion["registry"],
+        )
+        assert summary["promoted"] is True
+        assert champion["save_path"].is_file()
+        row = yaml.safe_load(champion["registry"].read_text())["models"]["lgbm_ranker"]
+        assert row["artifact_file"] == "lgbm_20261229.pkl"
+        assert row["cpcv_dsr"] == 0.995 and row["deployable"] is True
+        assert self._log(champion["models_dir"])[0]["promote"] is True
+
+    def test_force_promote_overrides_the_check(self, champion, monkeypatch):
+        self._cpcv(monkeypatch, 0.40, 0.90)
+        summary = train_lgbm.run_training(
+            _TICKERS, offline=True, save_path=champion["save_path"],
+            registry_path=champion["registry"], force_promote=True,
+        )
+        assert summary["promoted"] is True
+        assert summary["promotion"]["reason"] == "forced"
+        assert champion["save_path"].is_file()
+        row = yaml.safe_load(champion["registry"].read_text())["models"]["lgbm_ranker"]
+        assert row["artifact_file"] == "lgbm_20261229.pkl"
+
+    def test_unmeasured_challenger_never_replaces_a_measured_champion(self, champion, skip_cpcv):
+        summary = train_lgbm.run_training(
+            _TICKERS, offline=True, save_path=champion["save_path"],
+            registry_path=champion["registry"],
+        )
+        assert summary["promoted"] is False
+        assert summary["promotion"]["reason"] == "challenger_unmeasured"
+        assert champion["registry"].read_bytes() == champion["registry_bytes"]
+
+    def test_empty_panel_leaves_a_measured_champion_untouched(self, champion):
+        summary = train_lgbm.run_training(
+            _TICKERS, data_engine=_EmptyEngine(), save_path=champion["save_path"],
+            registry_path=champion["registry"], historical_store=False,
+        )
+        assert summary["model_path"] is None and summary["promoted"] is False
+        assert not champion["save_path"].exists()
+        assert not (champion["models_dir"] / "challengers").exists()
+        # Before the check, this run nulled the row while the old pickle stayed live.
+        assert champion["registry"].read_bytes() == champion["registry_bytes"]
+        log = self._log(champion["models_dir"])
+        assert log[0]["reason"] == "challenger_unmeasured" and log[0]["saved_to"] is None
+
+    def test_check_switched_off_restores_old_behavior(self, champion, monkeypatch):
+        from settings import settings
+
+        monkeypatch.setattr(settings, "ML_CHAMPION_CHALLENGER_ENABLED", False)
+        self._cpcv(monkeypatch, 0.40, 0.90)
+        summary = train_lgbm.run_training(
+            _TICKERS, offline=True, save_path=champion["save_path"],
+            registry_path=champion["registry"],
+        )
+        assert summary["promoted"] is True
+        assert summary["promotion"]["reason"] == "check_disabled"
+        assert champion["save_path"].is_file()

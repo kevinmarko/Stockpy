@@ -920,6 +920,12 @@ def test_bad_model_stays_non_deployable_gate_is_genuine(tmp_models_dir, tmp_regi
     actually clear DSR>0.95 AND PBO<0.5.
     """
     import yaml
+    from settings import settings
+
+    # Each case retrains over the previous one; this test is about the gate's
+    # honesty, not the champion/challenger check (tests/test_model_promotion.py),
+    # which would otherwise keep the (0.99, 0.90) model over (0.40, 0.10).
+    monkeypatch.setattr(settings, "ML_CHAMPION_CHALLENGER_ENABLED", False)
 
     # (dsr, pbo, expected_deployable)
     cases = [
@@ -1379,3 +1385,91 @@ def test_cross_sectional_signal_needs_eight_names_even_at_full_coverage(
         models_dir=ts_models, registry_path=tmp_registry,
     )
     assert ts_path is not None and ts_path.exists()
+
+
+# ---------------------------------------------------------------------------
+# Champion/challenger check (ml/model_promotion.py) wired into train_signal
+# ---------------------------------------------------------------------------
+
+
+class TestMetaChampionChallenger:
+    """A retrained meta-labeler replaces the live one only when it is not
+    clearly worse; a loser goes to ``challengers/`` and the row is untouched."""
+
+    _CHAMPION_FILE = "meta_timeseries_momentum_20260101.pkl"
+
+    @pytest.fixture
+    def champion(self, tmp_models_dir, tmp_registry):
+        from ml import registry_io
+
+        (tmp_models_dir / self._CHAMPION_FILE).write_bytes(b"champion-pickle")
+        registry_io.update_model_metrics(
+            "meta_labeler_timeseries_momentum", trained_date="2026-01-01",
+            cpcv_dsr=0.99, pbo=0.10, n_train=100, path=tmp_registry,
+            artifact_file=self._CHAMPION_FILE,
+        )
+        return {"models_dir": tmp_models_dir, "registry": tmp_registry,
+                "registry_bytes": tmp_registry.read_bytes()}
+
+    @staticmethod
+    def _cpcv(monkeypatch, stub):
+        monkeypatch.setattr(trainer, "compute_cpcv_metrics", lambda *a, **k: dict(stub))
+
+    def _train(self, champion, **kw):
+        return trainer.train_signal(
+            "timeseries_momentum", force_synthetic=True, seed=3,
+            models_dir=champion["models_dir"], registry_path=champion["registry"], **kw,
+        )
+
+    def test_worse_challenger_is_kept_out_of_the_live_dir(self, champion, monkeypatch):
+        import json
+        from ml.model_promotion import PROMOTION_LOG_NAME
+
+        self._cpcv(monkeypatch, _STUB_CPCV)  # DSR 0.30 / PBO 0.70: not deployable
+        path = self._train(champion)
+        assert path is not None and path.parent.name == "challengers"
+        assert path.is_file()
+        # Only the champion is in the live dir, so load_latest still picks it.
+        live = sorted(p.name for p in champion["models_dir"].glob("meta_*.pkl"))
+        assert live == [self._CHAMPION_FILE]
+        assert champion["registry"].read_bytes() == champion["registry_bytes"]
+        rec = json.loads((champion["models_dir"] / PROMOTION_LOG_NAME).read_text().splitlines()[0])
+        assert rec["model_key"] == "meta_labeler_timeseries_momentum"
+        assert rec["promote"] is False and rec["reason"] == "only_champion_deployable"
+
+    def test_better_challenger_is_promoted(self, champion, monkeypatch):
+        import yaml
+
+        self._cpcv(monkeypatch, {"dsr": 0.995, "pbo": 0.05, "mean_oos_sharpe": 1.3,
+                                 "mean_oos_max_dd": None})
+        path = self._train(champion)
+        assert path is not None and path.parent == champion["models_dir"]
+        row = yaml.safe_load(champion["registry"].read_text())["models"]["meta_labeler_timeseries_momentum"]
+        assert row["artifact_file"] == path.name and row["deployable"] is True
+
+    def test_force_promote_overrides_the_check(self, champion, monkeypatch):
+        self._cpcv(monkeypatch, _STUB_CPCV)
+        path = self._train(champion, force_promote=True)
+        assert path is not None and path.parent == champion["models_dir"]
+
+    def test_no_registry_run_is_not_checked(self, champion, monkeypatch):
+        self._cpcv(monkeypatch, _STUB_CPCV)
+        path = self._train(champion, update_registry=False)
+        assert path is not None and path.parent == champion["models_dir"]
+        assert champion["registry"].read_bytes() == champion["registry_bytes"]
+
+
+def test_retrain_all_reports_a_kept_meta_labeler(tmp_path, monkeypatch):
+    """retrain_models marks a challenger saved under challengers/ as not promoted."""
+    import scripts.retrain_models as rm
+
+    monkeypatch.setattr(rm, "run_training", lambda *a, **k: {
+        "dsr": None, "pbo": None, "n_train": 0, "model_path": None, "promoted": False,
+    })
+    kept = tmp_path / "challengers" / "meta_x_20261229.pkl"
+    monkeypatch.setattr(rm, "train_signal", lambda *a, **k: kept)
+    report = rm.retrain_all(signals=["timeseries_momentum"], registry_path=tmp_path / "r.yaml",
+                            save_dir=tmp_path)
+    by_key = {r.model_key: r for r in report.results}
+    assert by_key["lgbm_ranker"].promoted is None
+    assert by_key["meta_labeler_timeseries_momentum"].promoted is False

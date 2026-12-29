@@ -2558,6 +2558,33 @@ once to `OUTPUT_DIR/lab_studies/f4_point_skill_replay.json`. Add it to the study
 the live ledger (about July or August 2027), compare the sign of each model's live gain with the replay's.
 A flip is a reason to look for a bug, not a new verdict. No script does this.
 
+### 3.42 Model champion/challenger check (2026-12-29; `ml/model_promotion.py`)
+
+A retrain of the LGBM ranker or a meta-labeler (`scripts/train_lgbm.py`, `scripts/train_meta_labelers.py`,
+and the monthly `scripts/retrain_models.py`) now goes live only when it is not clearly worse than the model
+its registry row describes. On by default (`ML_CHAMPION_CHALLENGER_ENABLED`).
+
+- **What "worse" means.** A model that passes the deployability gate (DSR > 0.95, PBO < 0.50) beats one that
+  does not. When both pass, or both fail, the current model stays only if the new one's CPCV DSR is lower by
+  more than `ML_PROMOTION_DSR_TOLERANCE` (0.05) or its PBO is higher by more than `ML_PROMOTION_PBO_TOLERANCE`
+  (0.10). A new model whose CPCV could not run never replaces a measured one. With no current model (no
+  `artifact_file`, its pickle missing, or no measured metrics), the new one goes live as before.
+- **Where a losing model goes.** `{LOCAL_DATA_ROOT}/ml_models/challengers/<same file name>`. The live loaders
+  never read that folder, and the registry row is left unchanged, so its metrics still describe the live
+  pickle.
+- **The log.** One JSON line per decision in `{LOCAL_DATA_ROOT}/ml_models/promotion_log.jsonl`: model key,
+  promote or keep, reason, both models' file, DSR, PBO and deployable, and where the new pickle was saved.
+  `tail -n 5 ~/.stockpy_local/ml_models/promotion_log.jsonl`. The retrain summary also prints "new model
+  promoted" or "kept the current model" per model.
+- **Putting a losing model live anyway.** Rerun its trainer with `--force-promote`
+  (`python scripts/train_lgbm.py --force-promote`, `python scripts/train_meta_labelers.py --signal <id>
+  --force-promote`). Copying a pickle out of `challengers/` by hand is not enough: the registry row would
+  still describe the old artifact, and `ml/meta_bootstrap.py` treats a mismatch as not deployable.
+- **Staleness.** A kept model's `trained_date` does not move, so the model screen keeps flagging it as due for
+  retraining. That is true: the live model is the old one.
+- **Limit.** Both scores are honest out-of-sample CPCV estimates, but over different training windows. It is
+  not a head-to-head on the same dates; that needs a frozen holdout the trainers do not have yet.
+
 ## 4. Contacts
 
 | Role | Contact | Notes |
