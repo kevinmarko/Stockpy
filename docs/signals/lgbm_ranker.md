@@ -455,6 +455,11 @@ Sharpe 0.276, DSR 0.748 (11-21, before the fix: 0.408 / 0.842); still `deployabl
 fold. The ML-registry rows are tracked separately. Detail: `docs/VALIDATION_STRATEGY_FIX_LOG.md`,
 2026-12-12 entry.
 
+### 2026-12-28: liquidity floor added to the backtest — PENDING re-run
+
+The `lgbm_ranker` backtest now keeps names below the floor out of its long and short books (it still trains on them): a 20-session median of at least $1M traded a day
+(`validation/liquidity_floor.py`). The numbers above were measured without it and have not been re-measured.
+
 ## Module paper sleeve (`module/lgbm_ranker`)
 
 While the model is not deployable (`ml/registry.yaml`, `deployable: false`) every output is the 0.5 fallback, a missing-input placeholder, so the module has no score rows and its sleeve never trades. Since 2026-11-30 `LGBMRankerSignal.unscored_reason()` says why its last `pre_compute` measured nothing (not deployable / no persisted model / feature build or predict failed / no finite rank) and the sleeve's skip reason carries it ("no scores this cycle: N of N outputs were missing-input placeholders: lgbm_ranker model is not deployable ...").

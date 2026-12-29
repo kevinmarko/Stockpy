@@ -295,3 +295,5 @@ zero to a few thousand shares, gives Sharpe 0.408 and DSR 0.817: **FAIL**. The a
 The backtest now holds a name only above a $1M median dollar volume (2026-12-28,
 `validation/liquidity_floor.py`). Re-run under the rule: Sharpe 0.364, DSR 0.791, PBO 0.000, MaxDD 14.8%: **FAIL**.
 Kurtosis fell from 409.5 to 6.85, so the earlier pass came from a few huge moves in thinly traded names.
+
+Stored re-run on the live Mac (window ends 2026-12-24): Sharpe 0.129, DSR 0.613, PBO 0.000, MaxDD 18.0%: **FAIL**.

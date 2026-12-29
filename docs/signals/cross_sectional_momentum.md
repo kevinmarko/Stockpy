@@ -261,6 +261,9 @@ The book now holds a name only above a $1M median dollar volume (`validation/liq
 Sharpe 0.940 → 0.931, DSR 1.000 → 1.000, PBO 0.533 → **0.467**, MaxDD 15.5% → 15.5%. The pass is PBO moving under 0.50
 on 3 of 45 test paths with two variants, not a better strategy.
 
+**Stored re-run the same day (live Mac, window ends 2026-12-24): FAIL.** Sharpe 0.931, DSR 1.000, PBO **0.556**,
+MaxDD 15.5%. This is the stored verdict; the borderline pass above did not hold.
+
 ## Backfill-Screen Live Meta-Labeler Bridge
 
 This signal is eligible for the `ml/forecast_backfill.py` meta-labeler bridge.

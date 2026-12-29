@@ -2087,10 +2087,10 @@ FORECAST_DIRECTION_HORIZON_DAYS = 30
 # An adapter that picks from a long symbol list takes a ``dollar_volume`` keyword
 # and is limited to names above the dollar-volume floor
 # (validation/liquidity_floor.py): forecast_direction (the operator's tracked
-# symbols) and the four whole-S&P-500 books, whose members include names that
-# traded thinly in older years. NOT covered: the SPY-only and fixed large-cap
-# books, and the 100-name S&P tier (signal replay, paper rules,
-# sector_quality_rank, lgbm_ranker).
+# symbols), the four whole-S&P-500 books, whose members include names that
+# traded thinly in older years, and the 100-name S&P tier (signal replay and
+# its weighting trials, paper rules, sector_quality_rank, lgbm_ranker).
+# NOT covered: the SPY-only and fixed large-cap books.
 # As-traded prices and share counts: an adjusted close times a raw volume is
 # wrong by the split factor.
 _DOLLAR_VOLUME_VARIANT = "non-split-adjusted"
@@ -3093,6 +3093,8 @@ def _compute_signal_replay_panel(closes: pd.DataFrame) -> Optional["SignalReplay
 def _build_signal_replay_adapter(
     closes: pd.DataFrame,
     shares: Optional[Dict[str, float]] = None,
+    *,
+    dollar_volume: Optional[pd.DataFrame] = None,
 ) -> Tuple[pd.DataFrame, pd.Series, Dict[str, pd.Series]]:
     """Real ``SignalAggregator``/``SignalRegistry`` replay across history —
     the honest backtest for the ``balanced-blend`` Pilot.
@@ -3149,7 +3151,8 @@ def _build_signal_replay_adapter(
     score_df = (panel.raw_scores - 50.0) / 50.0
     rets_df = pd.DataFrame({t: ret_cols[t].reindex(score_df.index) for t in tickers})
 
-    weights = score_df.rank(axis=1, pct=True).ge(0.5).astype(float)
+    eligible = _liquidity_mask("signal_replay_balanced_blend", dollar_volume, tickers, score_df.index)
+    weights = score_df.where(eligible).rank(axis=1, pct=True).ge(0.5).astype(float)
     weights = weights.div(weights.sum(axis=1).replace(0.0, np.nan), axis=0).fillna(0.0)
     portfolio_returns = (weights.shift(1) * rets_df).sum(axis=1).fillna(0.0)
 
@@ -3319,7 +3322,9 @@ def _schedule_summary(schedule: pd.DataFrame) -> Dict[str, Any]:
     return out
 
 
-def _compute_weighting_family(closes: pd.DataFrame) -> Optional[Dict[str, Any]]:
+def _compute_weighting_family(
+    closes: pd.DataFrame, *, dollar_volume: Optional[pd.DataFrame] = None
+) -> Optional[Dict[str, Any]]:
     """Static vs dynamic_ic books on one recombined score panel (see the block
     comment above). Returns None when the window is too short for the panel;
     raises (fail closed) when the recombined static score does not reproduce the
@@ -3361,8 +3366,11 @@ def _compute_weighting_family(closes: pd.DataFrame) -> Optional[Dict[str, Any]]:
                                  valid=panel.close_valid, override=panel.score_override)
 
     rets_df = pd.DataFrame({t: panel.returns[t].reindex(dates) for t in tickers})
-    book_s = dwr.top_half_book(static, rets_df, panel.spy_close)
-    book_d = dwr.top_half_book(dynamic, rets_df, panel.spy_close)
+    # The liquidity floor limits what a book may hold, never how a name is scored:
+    # the schedule's IC statistics and the composite stay on every name.
+    eligible = _liquidity_mask("signal_replay_weighting", dollar_volume, tickers, dates)
+    book_s = dwr.top_half_book(static.where(eligible), rets_df, panel.spy_close)
+    book_d = dwr.top_half_book(dynamic.where(eligible), rets_df, panel.spy_close)
     rate = _harness_cost_rate()
     net_s = book_s["gross"] - book_s["turnover"] * rate
     net_d = book_d["gross"] - book_d["turnover"] * rate
@@ -3377,7 +3385,7 @@ def _compute_weighting_family(closes: pd.DataFrame) -> Optional[Dict[str, Any]]:
         w_a = _ablated_weights(panel.module_weights, spec["factors"])
         score_a = dwr.combine_scores(panel.module_raw, w_a,
                                      valid=panel.close_valid, override=panel.score_override)
-        book_a = dwr.top_half_book(score_a, rets_df, panel.spy_close)
+        book_a = dwr.top_half_book(score_a.where(eligible), rets_df, panel.spy_close)
         net_a = book_a["gross"] - book_a["turnover"] * rate
         ablation_returns[spec["trial"]] = _with_turnover(book_a["gross"], book_a["effective_weights"])
         ablation_net[spec["trial"]] = net_a
@@ -3423,21 +3431,23 @@ def _compute_weighting_family(closes: pd.DataFrame) -> Optional[Dict[str, Any]]:
     }
 
 
-def _weighting_family(closes: pd.DataFrame) -> Optional[Dict[str, Any]]:
+def _weighting_family(
+    closes: pd.DataFrame, *, dollar_volume: Optional[pd.DataFrame] = None
+) -> Optional[Dict[str, Any]]:
     """:func:`_compute_weighting_family`, memoized in the run scope (keyed on the
     closes, the weight vector and the schedule parameters) so the three
     registry entries compute it once."""
     if _SIGNAL_REPLAY_PANEL_MEMO is None:
-        return _compute_weighting_family(closes)
+        return _compute_weighting_family(closes, dollar_volume=dollar_volume)
     with _SIGNAL_REPLAY_PANEL_LOCK:
         memo = _SIGNAL_REPLAY_PANEL_MEMO
         if memo is None:
-            return _compute_weighting_family(closes)
+            return _compute_weighting_family(closes, dollar_volume=dollar_volume)
         key = (f"weighting|{json.dumps(_weighting_params(), sort_keys=True)}|"
                f"{WEIGHTING_BOOTSTRAP_BLOCK_LEN}|{WEIGHTING_BOOTSTRAP_RESAMPLES}|{WEIGHTING_BOOTSTRAP_SEED}|"
                + _signal_replay_panel_key(closes))
         if key not in memo:
-            memo[key] = _compute_weighting_family(closes)
+            memo[key] = _compute_weighting_family(closes, dollar_volume=dollar_volume)
         return memo[key]
 
 
@@ -3448,8 +3458,9 @@ def _build_weighting_adapter(which: str) -> Callable:
              "static": [_WEIGHTING_TRIAL_STATIC], "dynamic_ic": [_WEIGHTING_TRIAL_DYNAMIC],
              **{k: [v["trial"]] for k, v in WEIGHTING_ABLATION_TRIALS.items()}}[which]
 
-    def adapter(closes: pd.DataFrame, shares: Optional[Dict[str, float]] = None):
-        bundle = _weighting_family(closes)
+    def adapter(closes: pd.DataFrame, shares: Optional[Dict[str, float]] = None, *,
+                dollar_volume: Optional[pd.DataFrame] = None):
+        bundle = _weighting_family(closes, dollar_volume=dollar_volume)
         if bundle is None:
             return pd.DataFrame(), pd.Series(dtype=float), {}
         returns = {n: bundle["returns"][n] for n in names}
@@ -3521,6 +3532,7 @@ def _json_safe(value: Any) -> Any:
 
 def _compute_paper_rules_family(
     closes: pd.DataFrame, *, cache: bool = True, lag_sensitivity: bool = True,
+    dollar_volume: Optional[pd.DataFrame] = None,
 ) -> Optional[Dict[str, Any]]:
     """Replay all ten variants on one panel. Returns None when the window
     is too short for the score panel. When no grid cell passes the calibration
@@ -3557,7 +3569,10 @@ def _compute_paper_rules_family(
         bars = panel.ohlcv.get(t)
         opens[t] = (bars["Open"].reindex(dates) if bars is not None and "Open" in bars.columns
                     else pd.Series(np.nan, index=dates))
+    # Read before the PIT HMM fit, so missing volume fails in seconds.
+    eligible = _liquidity_mask("paper_rules", dollar_volume, tickers, dates)
     market = prr.ReplayMarket(
+        eligible=eligible,
         scores=panel.raw_scores,
         open=pd.DataFrame(opens, index=dates),
         close=closes[tickers].reindex(dates),
@@ -3751,18 +3766,20 @@ def _delta(a: Any, b: Any) -> Optional[float]:
         return None
 
 
-def _paper_rules_family(closes: pd.DataFrame, *, cache: bool = True) -> Optional[Dict[str, Any]]:
+def _paper_rules_family(
+    closes: pd.DataFrame, *, cache: bool = True, dollar_volume: Optional[pd.DataFrame] = None
+) -> Optional[Dict[str, Any]]:
     """:func:`_compute_paper_rules_family`, memoized in the same run scope as
     the score panel (so the ten paper_rules_* registry entries simulate once)."""
     if _SIGNAL_REPLAY_PANEL_MEMO is None:
-        return _compute_paper_rules_family(closes, cache=cache)
+        return _compute_paper_rules_family(closes, cache=cache, dollar_volume=dollar_volume)
     with _SIGNAL_REPLAY_PANEL_LOCK:
         memo = _SIGNAL_REPLAY_PANEL_MEMO
         if memo is None:  # the scope closed meanwhile
-            return _compute_paper_rules_family(closes, cache=cache)
+            return _compute_paper_rules_family(closes, cache=cache, dollar_volume=dollar_volume)
         key = f"paper_rules|cache={bool(cache)}|" + _signal_replay_panel_key(closes)
         if key not in memo:
-            memo[key] = _compute_paper_rules_family(closes, cache=cache)
+            memo[key] = _compute_paper_rules_family(closes, cache=cache, dollar_volume=dollar_volume)
         return memo[key]
 
 
@@ -3778,8 +3795,9 @@ def _build_paper_rules_adapter(variant_key: Optional[str]) -> Callable:
     whole family (all ten variants as trials)."""
     from validation import paper_rules_replay as prr
 
-    def adapter(closes: pd.DataFrame, shares: Optional[Dict[str, float]] = None):
-        bundle = _paper_rules_family(closes)
+    def adapter(closes: pd.DataFrame, shares: Optional[Dict[str, float]] = None, *,
+                dollar_volume: Optional[pd.DataFrame] = None):
+        bundle = _paper_rules_family(closes, dollar_volume=dollar_volume)
         if bundle is None:
             return pd.DataFrame(), pd.Series(dtype=float), {}
         keys = [variant_key] if variant_key is not None else list(prr.VARIANTS)
@@ -3920,6 +3938,8 @@ def _fetch_sneqr_quality_facts(ticker: str) -> pd.DataFrame:
 def _build_sector_quality_rank_adapter(
     closes: pd.DataFrame,
     shares: Optional[Dict[str, float]] = None,
+    *,
+    dollar_volume: Optional[pd.DataFrame] = None,
 ) -> Tuple[pd.DataFrame, pd.Series, Tuple[Callable, pd.Series]]:
     """Real point-in-time, sector-neutral earnings-quality backtest -- the
     honest validation for the ``sector-quality-rank`` Pilot.
@@ -4020,6 +4040,7 @@ def _build_sector_quality_rank_adapter(
 
     common_index = closes[universe].dropna(how="all").index
     sector_of = _load_ticker_sectors()
+    eligible = _liquidity_mask("sector_quality_rank", dollar_volume, universe, common_index)
 
     # Real sector-size count within OUR OWN universe (not the live platform's
     # full universe) -- deliberately, since MIN_SECTOR_SIZE's whole purpose is
@@ -4094,7 +4115,9 @@ def _build_sector_quality_rank_adapter(
             warnings.filterwarnings("ignore", message="Mean of empty slice")
             composite = np.nanmean(np.stack([a_z.to_numpy(), g_z.to_numpy()]), axis=0)
         composite_df = pd.DataFrame(composite, index=common_index, columns=members)
-        percentile_df[members] = composite_df.rank(axis=1, pct=True)
+        # z-scores above use every peer, as live does; only names above the
+        # liquidity floor are ranked into the book.
+        percentile_df[members] = composite_df.where(eligible[members]).rank(axis=1, pct=True)
 
     # Step 4: long-only, equal-weighted, top-half WITHIN SECTOR (see docstring
     # for why not a literal top-decile).
@@ -4204,6 +4227,8 @@ LGBM_RANKER_STEP_DAYS = 5
 def _build_lgbm_ranker_adapter(
     closes: pd.DataFrame,
     shares: Optional[Dict[str, float]] = None,
+    *,
+    dollar_volume: Optional[pd.DataFrame] = None,
 ) -> Tuple[pd.DataFrame, pd.Series, Any]:
     """LightGBM cross-sectional ranker (``lgbm_ranker``), validated by
     GENUINELY RETRAINING a fresh model per CPCV fold on real point-in-time
@@ -4358,6 +4383,11 @@ def _build_lgbm_ranker_adapter(
     # the outer row-count/CPCV date range and the report's benchmark curve,
     # never for training). X is a minimal diagnostic frame the harness never
     # reads the values of (only its length/index).
+    # The liquidity floor limits the long and short books. The ranker still
+    # trains on every row: learning from a price is not holding it.
+    eligible = _liquidity_mask("lgbm_ranker", dollar_volume, universe, dates)
+    may_hold = eligible.stack().reindex(X_panel.index, fill_value=False).to_numpy(dtype=bool)
+
     rets = closes[universe].pct_change()
     y_outer = rets.mean(axis=1).reindex(dates).fillna(0.0)
     coverage = X_panel.groupby(level=0).size()
@@ -4401,11 +4431,14 @@ def _build_lgbm_ranker_adapter(
             # to the same rows), so each observation is a genuine 21-trading-
             # day long-short return -- the unit the declared horizon below
             # annualizes, costs and compounds.
+            hold_tr, hold_te = may_hold[mask_tr], may_hold[mask_te]
             train_ret = _long_short_returns(
-                ranker, X_tr_flat, y_tr_flat, feat_cols, fwd_returns=fwd_tr.to_numpy(),
+                ranker, X_tr_flat[hold_tr], y_tr_flat[hold_tr], feat_cols,
+                fwd_returns=fwd_tr.to_numpy()[hold_tr],
             )
             test_ret = _long_short_returns(
-                ranker, X_te_flat, y_te_flat, feat_cols, fwd_returns=fwd_te.to_numpy(),
+                ranker, X_te_flat[hold_te], y_te_flat[hold_te], feat_cols,
+                fwd_returns=fwd_te.to_numpy()[hold_te],
             )
             if train_ret.empty or test_ret.empty:
                 return []
@@ -4415,7 +4448,7 @@ def _build_lgbm_ranker_adapter(
                 "train_returns": train_ret,
                 "test_returns": test_ret,
                 "turnover": _cohort_turnover(
-                    _long_short_weights(ranker, X_te_mi, feat_cols),
+                    _long_short_weights(ranker, X_te_mi[hold_te], feat_cols),
                     LGBM_RANKER_HORIZON_DAYS, LGBM_RANKER_STEP_DAYS,
                 ),
             }]

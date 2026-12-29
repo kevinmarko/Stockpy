@@ -541,6 +541,10 @@ class ReplayMarket:
     # scripts/refresh_validations.py does, or the first 21 rows are NaN and
     # those BUYs are skipped as unavailable).
     runup_20d: Optional[pd.DataFrame] = None
+    # True where a name may be BOUGHT, per (decision date, ticker): the
+    # dollar-volume floor (validation/liquidity_floor.py). None = no floor. A
+    # missing ticker or date is False. Exits never read it.
+    eligible: Optional[pd.DataFrame] = None
 
     def __post_init__(self) -> None:
         if self.runup_20d is None:
@@ -678,6 +682,8 @@ def simulate_paper_rules(
     block = regime.block.reindex(dates).fillna(True).to_numpy(dtype=bool)
     kill = regime.kill.reindex(dates).fillna(True).to_numpy(dtype=bool)
     sector_of = {t: normalize_sector(market.sectors.get(t)) for t in tickers}
+    E = (None if market.eligible is None else
+         market.eligible.reindex(index=dates, columns=tickers, fill_value=False).to_numpy(dtype=bool))
 
     def _fin(x: float) -> bool:
         return x is not None and math.isfinite(x)
@@ -697,7 +703,7 @@ def simulate_paper_rules(
                                # skips where the low side blocked a stop the multiple would have
                                # fired. The position is still held; nothing else changes.
                                "stop_guard_blocked_days", "stop_guard_blocked_positions",
-                               "skipped_runup", "skipped_runup_unavailable",
+                               "skipped_runup", "skipped_runup_unavailable", "skipped_thin",
                                "held_score_missing_position_days", "held_at_end_score_missing")}
     trades: List[Dict[str, Any]] = []
     rec: List[Dict[str, Any]] = []
@@ -884,6 +890,9 @@ def simulate_paper_rules(
                 continue
             w = weights[j]
             if not (_fin(w) and w > 0):
+                continue
+            if E is not None and not E[i, j]:
+                counters["skipped_thin"] += 1
                 continue
             until = cooldown_until.get(j)
             if until is not None and next_day <= until:
@@ -1144,6 +1153,9 @@ SURVIVORSHIP_NOTE = (
 )
 
 FIDELITY_NOTES: Tuple[str, ...] = (
+    "Liquidity floor (backtest only, the live pipeline has no such rule): a BUY whose 20-session "
+    "median as-traded dollar volume is under $1M, or unmeasured, is not bought (counter "
+    "skipped_thin). Positions already held exit by the normal rules.",
     "Scores: 14 of the 18 live modules (4 excluded for the whole replay; graham_value and "
     "dividend_quality degrade to no-data), weights renormalized; compare the replay's "
     "buy_signals_per_day with live dashboards before trusting the entry rate.",

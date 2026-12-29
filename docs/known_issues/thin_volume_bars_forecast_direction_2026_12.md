@@ -59,7 +59,8 @@ Check the shape of a result before believing its verdict. A kurtosis in the hund
 
 A backtest may hold a name only while the median dollar volume of the 20 sessions up to the decision close is at least
 $1,000,000 (`validation/thresholds.py::MIN_MEDIAN_DOLLAR_VOLUME`, chosen by the operator before any result under the
-rule). Code: `validation/liquidity_floor.py`; tests: `tests/test_validation_liquidity_floor.py`.
+rule). Code: `validation/liquidity_floor.py`; tests: `tests/test_validation_liquidity_floor.py` and
+`tests/test_validation_liquidity_floor_capped_tier.py`.
 
 - Dollar volume is as-traded close x as-traded volume, both from the bar store's `non-split-adjusted` series. An adjusted
   close times a raw volume is wrong by the split factor (`SEZL`'s 1-for-38 split would have inflated old days 38 times).
@@ -68,8 +69,10 @@ rule). Code: `validation/liquidity_floor.py`; tests: `tests/test_validation_liqu
   a list, the strategy fails to validate.
 - Covered: `forecast_direction_arima_hw`, `cross_sectional_momentum`, `relative_strength_xsec`,
   `multifactor_lowvol_size`, `macro_regime_pit`.
-- **Not covered:** the 100-name S&P tier (signal replay, paper rules, `sector_quality_rank`, `lgbm_ranker`) and the
-  fixed large-cap and SPY books.
+- Covered since the same evening, the 100-name S&P tier: the signal replay and its weighting trials, the paper rules
+  (new buys only), `sector_quality_rank`, `lgbm_ranker` (books only, not training). Stored results for these are on the
+  old basis until re-run.
+- **Not covered:** the fixed large-cap and SPY books.
 - Still assumed: a held name can be left at the close on the day it drops below the floor, and fills cost what
   `TieredCostModel` says.
 - Not addressed: whether `SEZL`'s old bars are also wrongly adjusted.

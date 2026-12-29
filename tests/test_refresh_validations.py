@@ -1980,7 +1980,13 @@ class TestRunValidations:
         cost on every CI run."""
         from scripts.refresh_validations import run_validations
 
-        with self._patch_closes(), self._patch_shares(), self._patch_harness(), self._patch_cost():
+        def _liquid(tickers, first_date, last_date, *, force=False):
+            return pd.DataFrame(100e6, index=pd.bdate_range("1998-01-01", "2030-12-31"), columns=list(tickers))
+
+        # The autouse volume stub skips network tests; without this one the
+        # sweep would read as-traded bars for the whole S&P 500.
+        with self._patch_closes(), self._patch_shares(), self._patch_harness(), self._patch_cost(), \
+                patch("scripts.refresh_validations._load_dollar_volume", _liquid):
             results = run_validations(output_dir=tmp_path)
 
         assert isinstance(results, dict)

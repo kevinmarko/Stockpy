@@ -37,6 +37,19 @@ from validation.pit_hmm_regime import cal_column
 SIZING = dict(vol_target=0.10, max_leverage=2.0, max_position_weight=1.0, max_portfolio_gross=2.0)
 
 
+def _liquid_volume(tickers, first_date, last_date, *, force=False):
+    return pd.DataFrame(100e6, index=pd.bdate_range("1998-01-01", "2030-12-31"), columns=list(tickers))
+
+
+@pytest.fixture(autouse=True)
+def _liquid_dollar_volume(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every name trades $100M a day, so these tests never open the bar store
+    (the floor is tested in test_validation_liquidity_floor_capped_tier.py)."""
+    import scripts.refresh_validations as rv
+
+    monkeypatch.setattr(rv, "_load_dollar_volume", _liquid_volume)
+
+
 class _ZeroCost:
     def calculate_cost(self, side, shares, price, order_type="market", market_cap=None):
         return {"total_dollars": 0.0}
