@@ -4736,6 +4736,8 @@ had no bar. The previous reports are kept on that Mac in `~/.stockpy_local/backu
 
 ## 2026-12-28 — $1M floor extended to the 100-name S&P backtests: PENDING re-run
 
+**Measured offline on 2026-12-29 (entry at the end of this log): no verdict changes. The stored results are still pending.**
+
 Applies to `signal_replay_balanced_blend`, the six `signal_replay_weighting_*` entries, the eleven `paper_rules_*`
 entries, `sector_quality_rank` and `lgbm_ranker`. Same rule and code as the long-list floor below
 (`validation/liquidity_floor.py`); the paper-rules replay limits new buys only, and `lgbm_ranker` still trains on every
@@ -4769,3 +4771,60 @@ every change below comes from the floor.
 - **Count:** 29 of 37 pass, assuming the other 32 are unaffected (their code did not change; not re-run). The 2026-12-28
   full-run entry counted 28 once `SEZL` was set aside.
 - Stored validations on the live Mac were re-run later that evening (the stored re-run entry above).
+
+## 2026-12-29 — The 100-name floor changes no verdict; why three verdicts had flipped to PASS
+
+Offline on the operator's live Mac, from the frozen data package of the 2026-12-28 full run (built at `3acf7be3`, data
+to 2026-12-18), with the package's stored files left alone. **These are not stored results:** nothing was written to the
+validation database or reports. No threshold, parameter or code was changed.
+
+### The $1M floor on the 100-name tier
+
+Both sides at `f5bd6730`: the code as is, and the same code with the floor switched off by a wrapper. The as-traded bars
+were copied read only from the live bar store (the package has none). All 100 names had dollar volume.
+
+- **19 of 20 entries pass and `lgbm_ranker` fails, with the floor and without it.**
+- Blocked name-days inside the measured window: 1,032 of 466,368 (0.22%, 21 names) for `signal_replay_*` and
+  `paper_rules_*`; 1,074 of 506,090 for `sector_quality_rank`; 7 of 29,629 for `lgbm_ranker`. ARES (602) and CHTR (160)
+  are most of the first figure. The last block is in February 2022.
+- `paper_rules_family` PBO rises from 0.311 to **0.422** (limit 0.50): still a pass, with less room.
+- `signal_replay_weighting_family` PBO falls from 0.200 to 0.133.
+- Sharpe moves: `paper_rules_naive_sma200_vix` 0.709 to 0.759, `no_regime` 0.747 to 0.769, `v0x` 0.746 to 0.768, `v1`
+  0.759 to 0.771, `v0` 0.770 to 0.763. The five capped books (v2, v3, v3x, v3r, v3rx) do not move.
+
+### Why the three flips recorded on 2026-12-28 happened
+
+The cost, turnover and embargo fixes (#1815) caused none of them. Each cause below was found by switching one thing at
+a time on the same data.
+
+**`value_quality_edgar_pit` (FAIL to PASS): different SEC filing rows.** Current code, rows as they were before the
+2026-12-28 recompute, one column swapped at a time:
+
+| Rows | Sharpe | Gate (Sharpe > 0.50) |
+|---|---|---|
+| old | 0.438 | FAIL |
+| new `pb_ratio` only | 0.505 | pass |
+| new operating margin only | 0.548 | pass |
+| new ROE only | 0.430 | FAIL |
+| all three new | 0.570 | pass |
+
+The old code on the old rows, ending 2026-12-11, reproduces the old stored report (Sharpe 0.4258). The old rows look
+wrong in places (Intel operating margin 137% in 2019; Apple 2015 P/B 1.2 against 5.4 now), but neither set was checked
+against the SEC filings. The strategy holds only 10 names, so read the pass cautiously.
+
+**`signal_replay_weighting_family` (FAIL to PASS): two scoring changes.**
+
+| Code | PBO | Static / dynamic Sharpe |
+|---|---|---|
+| before #1815 | 0.778 | 0.875 / 0.871 |
+| at #1815 | 0.778 | 0.768 / 0.764 |
+| plus the "Consumer Defensive" sector label (#1816) | 0.444 | 0.776 / 0.763 |
+| plus gross margin in the quality score (#1818), current | 0.200 | 0.778 / 0.756 |
+
+The family has two near-identical variants, so PBO swings widely on small changes (0.22 to 0.82 across the runs here).
+**Do not treat its pass or fail as evidence about either weighting.**
+
+**`paper_rules_family` (FAIL to PASS): not fully explained.** On this data PBO is 0.489 before #1815, 0.467 after it and
+0.311 with gross margin (#1818), so the last step is gross margin. The old 0.533 is not reproduced: the 2026-12-12 code
+on data ending 2026-12-11 gives 0.489 (and 0.822 against the stored 0.844 for the weighting family), so part of the gap
+is in inputs that were not recovered.
