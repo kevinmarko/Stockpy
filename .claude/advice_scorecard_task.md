@@ -6,5 +6,6 @@
 - [x] Statistics: `shared/advice_scorecard.py`
 - [x] Display: `GET /calibration/advice-scorecard`, Calibration panel, track-record line, MCP text, mock and types
 - [x] Docs: CLAUDE.md / AGENTS.md, architecture, RUNBOOK §3.42, HOW_TO_GUIDE, FEATURE_TIER_HISTORY, in-app help
-- [ ] Full test run with the repo's requirements installed (see the walkthrough for what has and hasn't run)
-- [ ] Web typecheck, vitest and a browser check
+- [x] Full test run with the repo's requirements installed (results in the walkthrough)
+- [x] Web typecheck, vitest and build
+- [ ] Browser check: no browser on the build machine

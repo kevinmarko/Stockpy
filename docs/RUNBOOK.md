@@ -2582,7 +2582,7 @@ sqlite3 ~/.stockpy_local/quant_platform.db \
 
 **Turn it off:** `ADVICE_LOG_ENABLED=false` and restart the daemon. The headline has no switch.
 **Undo it:** revert the PR. The two tables are new and nothing else reads them; to remove them too, back up the
-database, then `drop table advice_calls; drop table advice_settings;`. **Size:** roughly 100 MB a year (an estimate).
+database, then `drop table advice_calls; drop table advice_settings;`. **Size:** roughly 50 to 100 MB a year (an estimate).
 
 ## 4. Contacts
 

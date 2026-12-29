@@ -475,6 +475,15 @@ def test_pilots_read_helpers_stay_dependency_light(module_name):
         allowed = allowed | {"hashlib", "datetime"}
     if module_name == "strategy_health":
         allowed = allowed | {"pilots", "validation"}
+    if module_name == "symbols":
+        # shared.advice_label: the stdlib-only wording rule for a BUY with no
+        # measured edge, so every surface words a call the same way.
+        allowed = allowed | {"shared"}
+    if module_name == "advice_scorecard":
+        # Stdlib-only at import (copy/threading/time/datetime back its TTL cache).
+        # The store (SQLAlchemy + db_config), pandas and the scoring rules are
+        # function-local imports, loaded on the first scorecard request.
+        allowed = allowed | {"copy", "threading", "time", "datetime", "data", "shared", "sqlalchemy", "pandas"}
     if module_name == "cycle_steps":
         # file_age_seconds of cycle_steps.json (stdlib ``time`` only).
         allowed = allowed | {"time"}
