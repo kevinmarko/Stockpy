@@ -105,6 +105,12 @@ the regime gate — but both are required for full coverage of historical stress
 
 ---
 
+### 2026-12-28 stored re-run: FAIL (was pass)
+
+Window ends 2026-12-24, main `57a3cd3a`, live Mac. Sharpe 0.575 → **0.455** (gate > 0.50), DSR 0.995 → 0.980,
+PBO 0.000, MaxDD 8.6%. Likely cause, per `docs/VALIDATION_STRATEGY_FIX_LOG.md` (2026-12-28): trading cost is now
+charged on measured turnover (0.064 a day against 0.01 typed).
+
 ## Position-Level Notes
 
 The module scores the **entry** condition. Exit conditions are position-management rules:

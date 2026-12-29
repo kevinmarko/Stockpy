@@ -4677,13 +4677,70 @@ after `3acf7be3` are not included.
 All seven `signal_replay` strategies lost about 0.10 to 0.14 Sharpe, in line with the measured turnover of 0.174 a day
 against the registered 0.06. No threshold was changed.
 
+## 2026-12-28 — Stored re-run on the live Mac: 28 of 37 pass (27 before)
+
+The stored validations on the live Mac were re-run at `57a3cd3a` (the long-list $1M floor in, the 100-name floor below
+not in), 2 workers, 20:07 to 21:52 ET, no errors. **These are the stored results the app shows.** "Before" is the
+previous stored report (2026-12-12 to 2026-12-18), so a change reflects every code and data change since, not one fix.
+The window ends 2026-12-24: the first attempt, ending 2026-12-28, validated nothing because one of 644 tickers (`ET`)
+had no bar. The previous reports are kept on that Mac in `~/.stockpy_local/backups/validation_reports_before_20261228/`.
+
+| Strategy | Verdict | Net Sharpe | DSR | PBO | MaxDD |
+|---|---|---|---|---|---|
+| `aroon_trend` | pass → pass | .648 → .656 | .998 → .998 | .000 → .000 | .119 → .119 |
+| `coppock_momentum` | pass → pass | .593 → .600 | .989 → .989 | .178 → .156 | .157 → .156 |
+| `cross_sectional_momentum` | FAIL → FAIL | .971 → .931 | 1.000 → 1.000 | .822 → .556 | .164 → .155 |
+| `deep_value_edgar_pit` | FAIL → FAIL | .492 → .446 | .989 → .981 | .000 → .000 | .257 → .259 |
+| `dividend_yield_edgar_pit` | pass → pass | .575 → .528 | .996 → .993 | .000 → .000 | .185 → .190 |
+| `forecast_direction_arima_hw` | FAIL → FAIL | .606 → .129 | .916 → .613 | .000 → .000 | .127 → .180 |
+| `garch_vol_target` | pass → pass | .737 → .760 | .999 → 1.000 | .289 → .289 | .132 → .132 |
+| `lgbm_ranker` | FAIL → FAIL | .276 → .437 | .748 → .851 | .000 → .000 | .088 → .081 |
+| `macd_trend` | FAIL → FAIL | .526 → .495 | .932 → .898 | .044 → .044 | .152 → .155 |
+| `macro_regime_pit` | pass → pass | .764 → .762 | 1.000 → 1.000 | .000 → .000 | .129 → .127 |
+| `multifactor_lowvol_size` | pass → pass | .994 → 1.036 | 1.000 → 1.000 | .000 → .000 | .143 → .144 |
+| `pairs_trading` | FAIL → FAIL | -.830 → -.278 | .000 → .131 | .000 → .000 | .077 → .006 |
+| `paper_rules_family` | FAIL → pass | .844 → .858 | 1.000 → 1.000 | .533 → .311 | .089 → .092 |
+| `paper_rules_naive_sma200_vix` | pass → pass | .690 → .709 | .999 → .999 | .000 → .000 | .168 → .159 |
+| `paper_rules_no_regime` | pass → pass | .777 → .747 | 1.000 → .999 | .000 → .000 | .174 → .169 |
+| `paper_rules_v0_hmm_raw` | pass → pass | .756 → .769 | 1.000 → 1.000 | .000 → .000 | .123 → .123 |
+| `paper_rules_v0x_hmm_raw_runup` | pass → pass | .769 → .746 | 1.000 → .999 | .000 → .000 | .121 → .122 |
+| `paper_rules_v1_hmm_calibrated` | pass → pass | .719 → .759 | .999 → 1.000 | .000 → .000 | .164 → .145 |
+| `paper_rules_v2_caps` | pass → pass | .768 → .807 | 1.000 → 1.000 | .000 → .000 | .122 → .120 |
+| `paper_rules_v3_caps_stop` | pass → pass | .715 → .734 | .999 → .999 | .000 → .000 | .123 → .120 |
+| `paper_rules_v3r_raw_caps_stop` | pass → pass | .844 → .858 | 1.000 → 1.000 | .000 → .000 | .089 → .092 |
+| `paper_rules_v3rx_raw_caps_stop_runup` | pass → pass | .831 → .816 | 1.000 → 1.000 | .000 → .000 | .086 → .095 |
+| `paper_rules_v3x_caps_stop_runup` | pass → pass | .663 → .743 | .998 → .999 | .000 → .000 | .124 → .120 |
+| `relative_strength_xsec` | pass → pass | .908 → .804 | 1.000 → 1.000 | .000 → .000 | .158 → .167 |
+| `rsi14_extremes` | FAIL → FAIL | .436 → .451 | .937 → .949 | .000 → .000 | .125 → .124 |
+| `rsi2_mean_reversion` | pass → FAIL | .575 → .455 | .995 → .980 | .000 → .000 | .082 → .086 |
+| `sector_quality_rank` | pass → pass | .936 → .960 | 1.000 → 1.000 | .000 → .000 | .194 → .193 |
+| `signal_replay_balanced_blend` | pass → pass | .868 → .772 | 1.000 → 1.000 | .000 → .000 | .161 → .165 |
+| `signal_replay_weighting_ablate_xsec` | pass → pass | .838 → .726 | 1.000 → .999 | .000 → .000 | .165 → .170 |
+| `signal_replay_weighting_ablate_xsec_rs` | pass → pass | .852 → .713 | 1.000 → .999 | .000 → .000 | .160 → .169 |
+| `signal_replay_weighting_dynamic_ic` | pass → pass | .865 → .750 | 1.000 → 1.000 | .000 → .000 | .163 → .168 |
+| `signal_replay_weighting_family` | FAIL → pass | .868 → .772 | 1.000 → 1.000 | .844 → .200 | .161 → .165 |
+| `signal_replay_weighting_half_xsec` | pass → pass | .857 → .726 | 1.000 → .999 | .000 → .000 | .161 → .167 |
+| `signal_replay_weighting_static` | pass → pass | .868 → .772 | 1.000 → 1.000 | .000 → .000 | .161 → .165 |
+| `sortino_drawdown` | pass → pass | .646 → .643 | .971 → .972 | .068 → .068 | .174 → .175 |
+| `timeseries_momentum` | pass → FAIL | .502 → .493 | .988 → .987 | .000 → .000 | .170 → .174 |
+| `value_quality_edgar_pit` | FAIL → pass | .426 → .575 | .977 → .997 | .000 → .000 | .255 → .270 |
+
+- **`cross_sectional_momentum` fails here (PBO 0.556).** The offline floor run below read 0.467 and passed it as
+  borderline. The stored result is the one that counts: FAIL.
+- **`forecast_direction_arima_hw` fails on both, lower here (Sharpe 0.129 against 0.364).** The end date differs and
+  the universe includes the live watchlist; which of these explains the gap was not checked. Its
+  `liquidity floor blocks 1176857 of 1487570 name-days` log line counts the whole price history, while volume is loaded
+  for the five-year window only, so it does not measure how thinly the names trade.
+- Whether the latest SEC-row recompute had been applied on that Mac before this run was not checked, so the
+  `*_edgar_pit` numbers carry that doubt.
+
 ## 2026-12-28 — $1M floor extended to the 100-name S&P backtests: PENDING re-run
 
 Applies to `signal_replay_balanced_blend`, the six `signal_replay_weighting_*` entries, the eleven `paper_rules_*`
 entries, `sector_quality_rank` and `lgbm_ranker`. Same rule and code as the long-list floor below
 (`validation/liquidity_floor.py`); the paper-rules replay limits new buys only, and `lgbm_ranker` still trains on every
-row. No verdict has been re-measured under it, so no verdict is claimed here: stored results for these entries are on
-the old basis. The list is today's S&P 500 members, so a small effect is expected, but that is a guess until the
+row. No verdict has been re-measured under it, so no verdict is claimed here: the stored results for these entries (the
+2026-12-28 entry above) were measured without it. The list is today's S&P 500 members, so a small effect is expected, but that is a guess until the
 re-run.
 
 ## 2026-12-28 — $1M median dollar-volume floor on long-list backtests: one new FAIL, one new (borderline) PASS
@@ -4711,4 +4768,4 @@ every change below comes from the floor.
   live code downloads them. Effect not measured.
 - **Count:** 29 of 37 pass, assuming the other 32 are unaffected (their code did not change; not re-run). The 2026-12-28
   full-run entry counted 28 once `SEZL` was set aside.
-- Stored validations on the live Mac are still on the earlier basis until they are re-run there.
+- Stored validations on the live Mac were re-run later that evening (the stored re-run entry above).

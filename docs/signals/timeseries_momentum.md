@@ -219,6 +219,12 @@ registry re-validation remains a separate, explicitly out-of-scope task).
 
 ---
 
+### 2026-12-28 stored re-run: FAIL (was pass)
+
+Window ends 2026-12-24, main `57a3cd3a`, live Mac. Sharpe 0.502 → **0.493** (gate > 0.50), DSR 0.988 → 0.987,
+PBO 0.000, MaxDD 17.4%. It sat on the line. Likely cause, per `docs/VALIDATION_STRATEGY_FIX_LOG.md` (2026-12-28):
+trading cost is now charged on measured turnover (0.022 a day against 0.005 typed).
+
 ## Regime Interaction
 
 TSMOM does not have its own `is_active_in_regime()` override (it is always active).
