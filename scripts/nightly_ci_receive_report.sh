@@ -1,6 +1,6 @@
 #!/bin/bash
-# Receive another Mac's nightly result (scripts/nightly_ci_report.py) on stdin and save it
-# where pilots/testing_health.py looks for it. Runs on the Mac that serves the app, only as
+# Receive another Mac's nightly result (built by scripts/nightly_ci_report.py, sent by
+# scripts/nightly_ci_send_report.sh) on stdin and save it where pilots/testing_health.py looks for it. Runs on the Mac that serves the app, only as
 # the forced command of a dedicated key in ~/.ssh/authorized_keys (docs/RUNBOOK.md 5.1b):
 #
 #   restrict,command="/bin/bash /path/to/checkout/scripts/nightly_ci_receive_report.sh" ssh-ed25519 AAAA...

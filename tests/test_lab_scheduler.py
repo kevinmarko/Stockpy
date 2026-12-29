@@ -501,6 +501,17 @@ def test_main_holds_a_lock(sched, tmp_path, monkeypatch, capsys):
     assert sched["runner"].calls == []
 
 
+@pytest.mark.parametrize("injected", [True, False])
+def test_main_gives_a_wall_clock_only_to_a_real_start(sched, tmp_path, monkeypatch, injected):
+    """The sleeve stage's mark window needs the time now on a long pass; an
+    injected start time must stay the only time."""
+    seen = []
+    monkeypatch.setattr(ls.Scheduler, "run_pass", lambda self: seen.append(self.clock) or [])
+    ls.main(["--output-dir", str(sched["out"]), "--cache-dir", str(tmp_path / "c"), "--dry-run"],
+            runner=sched["runner"], notifier=lambda *a: None, now_utc=NOW if injected else None)
+    assert seen == [None if injected else ls._now_utc]
+
+
 def test_main_exit_code_reports_errors(sched, tmp_path):
     sched["runner"].fail = {"l3"}
     code = ls.main(["--output-dir", str(sched["out"]), "--cache-dir", str(tmp_path / "c"), "--json"],

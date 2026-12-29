@@ -158,6 +158,22 @@ def _signal(row: Mapping[str, Any]) -> Optional[str]:
     return value.strip().upper()
 
 
+def with_pre_macro_actions(rows: Iterable[Mapping[str, Any]]) -> List[Mapping[str, Any]]:
+    """``rows`` with a BUY that only the macro kill switch turned into HOLD put
+    back (``Action_Signal_Pre_Macro``), the main paper account's rule
+    (``main_orchestrator._paper_action_signal``). Only for arms that skip that
+    veto, on measured macro data: the caller decides. The heat-limit halt
+    rewrites both columns, so it stays."""
+    restored: List[Mapping[str, Any]] = []
+    for row in rows:
+        pre = row.get("Action_Signal_Pre_Macro")
+        if (_signal(row) == "HOLD" and isinstance(pre, str)
+                and pre.strip().upper() in BUY_SIGNALS):
+            row = {**row, "Action Signal": pre.strip().upper()}
+        restored.append(row)
+    return restored
+
+
 def _indicator(row: Mapping[str, Any], column: str) -> Optional[float]:
     for key in _COLUMN_ALIASES.get(column, (column,)):
         value = _pos(row.get(key)) if column in _POSITIVE_ONLY else _num(row.get(key))

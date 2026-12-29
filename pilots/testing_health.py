@@ -17,9 +17,9 @@ Sources (each degrades on its own; ``sources[<name>]`` says whether it was read)
   from the ``== summary`` block ``scripts/local_ci.py::print_summary`` prints at the end
   of the run's log (read only when the log is inside ``logs/nightly_ci/``; only its last
   256 KB). ``settings_artifacts`` is the wrapper's ``settings_artifacts_status`` line.
-  When a second Mac runs the suite, its result arrives in ``other_mac_report.json`` (sent by
-  ``scripts/nightly_ci_report.py``; every field validated here). ``_pick_nightly`` shows one
-  and puts the other, while recent, in ``other``. ``host`` is null for this Mac.
+  When a second Mac runs the suite, its result arrives in ``other_mac_report.json`` (built by
+  ``scripts/nightly_ci_report.py``, sent by ``scripts/nightly_ci_send_report.sh``; every field
+  validated here). ``_pick_nightly`` shows one, the other goes in ``other``; null ``host``: this Mac.
 * ``track_record`` -- ``pilots.readiness.cached_readiness()["freeze"]`` (the same count
   ``scripts/feature_freeze_status.py`` reports).
 * ``lab_scheduler`` -- ``OUTPUT_DIR/lab_studies/lab_scheduler_last_pass.json``, written

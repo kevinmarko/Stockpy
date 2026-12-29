@@ -3259,3 +3259,27 @@ class TestFmpBulkAdmission:
         monkeypatch.setattr(rv, "run_validations", lambda **kw: {})
         rv.main(["--force"])
         assert fmp_usage._PROC.get("force_daytime") is True
+
+
+# ---------------------------------------------------------------------------
+# A series that stopped updating is named, not silently carried
+# ---------------------------------------------------------------------------
+def test_reading_bars_names_a_ticker_that_stopped_updating(monkeypatch, caplog):
+    import logging
+
+    from data import eod_bar_store
+    from scripts import refresh_validations as rv
+
+    def _frame(last):
+        index = pd.bdate_range("2026-10-01", last)
+        return pd.DataFrame({"Close": 1.0, "Volume": 1.0}, index=index)
+
+    frames = {"STOP": _frame("2026-11-11"), "FRESH": _frame("2026-12-01")}
+    monkeypatch.setattr(eod_bar_store, "load_frames",
+                        lambda *a, **k: eod_bar_store.LoadResult(frames, {}, "2026-12-01", None))
+    with caplog.at_level(logging.WARNING, logger=rv.logger.name):
+        got = rv._read_store_bars(["STOP", "FRESH"], "2026-10-01", "2026-12-01", "dividend-adjusted",
+                                  need_ohlc=False, spy_rides_along=False)
+    assert sorted(got) == ["FRESH", "STOP"]  # its history is still used
+    warned = [r.getMessage() for r in caplog.records if "stopped updating" in r.getMessage()]
+    assert len(warned) == 1 and "STOP (last bar 2026-11-11)" in warned[0] and "FRESH" not in warned[0]

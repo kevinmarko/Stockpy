@@ -376,6 +376,9 @@ class Scheduler:
     output_dir: Path
     cache_dir: Path
     now_utc: datetime = field(default_factory=_now_utc)
+    #: The wall clock, when ``now_utc`` is the real start of a pass (``main``);
+    #: the sleeve builder's mark window needs it on a long pass. None otherwise.
+    clock: Optional[Callable[[], datetime]] = None
     cooling_days: int = 0
     runner: Runner = bt.main
     notifier: Optional[Notifier] = None
@@ -1443,6 +1446,7 @@ def main(argv: Optional[Sequence[str]] = None, *, runner: Optional[Runner] = Non
             print("another lab scheduler pass is running; nothing done")
             return 0
         sched = Scheduler(output_dir=Path(output_dir), cache_dir=Path(cache_dir), now_utc=now,
+                          clock=None if now_utc else _now_utc,
                           cooling_days=int(settings.LAB_COVERAGE_COOLING_DAYS),
                           runner=runner or bt.main, notifier=notifier, db=args.db,
                           exclude_file=args.exclude_file, dry_run=args.dry_run,

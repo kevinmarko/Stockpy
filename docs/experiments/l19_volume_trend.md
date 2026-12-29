@@ -135,3 +135,6 @@ the relevant figure. No L19 score, count, rank or return has been computed.
   volume from the 20 sessions before to the 20 from the split day on, as a share of the change the split alone would cause.
   It is refused, and retried, when the median share is under 50% or when there are fewer than 20 such splits. The share is
   reported.
+- 2026-12-29 (backtest read, frozen by scripts/lab_scheduler.py): `python -m scripts.lab_backtest --study l19 --freeze`, data 2005-01-01 to 2026-12-28, comparison from 2008-01-03. Frozen file: `/Users/kevinlee/.stockpy_local/output/lab_studies/l19_volume_trend_backtest.json`.
+  d_t mean 0.82%/yr, one-sided p 0.1621, n 4776; gate: falling_volume pass, ranked_pool pass.
+  Guards: Holm fail [provisional (2 of 3 frozen)], lottery fail (exploratory input, not an adoption).

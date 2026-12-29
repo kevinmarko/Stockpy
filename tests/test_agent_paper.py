@@ -1427,7 +1427,9 @@ def test_a_kill_switch_raised_mid_cycle_stops_everything(world, monkeypatch):
     assert rep.halted and len(rep.orders) == 1 and world.orders() == []
 
 
-def test_missing_macro_data_blocks_entries_in_both_arms(world):
+@pytest.mark.parametrize("gate_enabled", [True, False])
+def test_missing_macro_data_blocks_entries_in_both_arms(world, monkeypatch, gate_enabled):
+    monkeypatch.setattr(settings, "MACRO_REGIME_GATE_ENABLED", gate_enabled)
     world.run()
     world.decide(["AAA"])
     dto = SimpleNamespace(data_unavailable=True, killSwitch=True, kill_switch=True, vix=None,
@@ -1452,6 +1454,23 @@ def test_a_measured_risk_off_regime_does_not_veto_entries_but_the_kill_switch_do
     GlobalKillSwitch().deactivate()
     world.at(11, 30).run(macro_dto=dto)
     assert "AAA" in world.held(PICKS) and "AAA" in world.held(TWIN)
+
+
+@pytest.mark.parametrize("dto, expected", [
+    (SimpleNamespace(data_unavailable=False, killSwitch=True), ["AAA", "BBB"]),
+    (SimpleNamespace(data_unavailable=True, killSwitch=True), ["BBB"]),
+    (None, ["BBB"]),
+])
+def test_candidates_skip_the_regime_veto_only_on_measured_macro_data(world, dto, expected):
+    """AAA was BUY until the macro kill switch made it HOLD. CCC is a HOLD of
+    its own, and the heat limit rewrote both columns of DDD."""
+    world.rows = [row("AAA", 90, signal="HOLD"), row("BBB", 80),
+                  row("CCC", 70, signal="HOLD"), row("DDD", 60, signal="AVOID (HEAT LIMIT)")]
+    for r, pre in zip(world.rows, ["BUY", "BUY", "HOLD", "AVOID (HEAT LIMIT)"]):
+        r["Action_Signal_Pre_Macro"] = pre
+    world.run(macro_dto=dto)
+    assert [c["symbol"] for c in world.packet()["candidates"]] == expected
+    assert world.rows[0]["Action Signal"] == "HOLD"  # the cycle's rows are not edited
 
 
 def test_a_broken_ledger_never_raises(world, monkeypatch):

@@ -140,3 +140,6 @@ count, rank or return has been computed.
      cannot be seen, and with this group's wider cut-off (1.6) a 2-, 3- or 4-for-1 would pass as real issuance. A count
      whose cover date is before the name's first price is `no_split_data`.
   3. **Ties in the score** are ties in the exact sum of the two ranks, so floating-point noise never decides one.
+- 2026-12-29 (backtest read, frozen by scripts/lab_scheduler.py): `python -m scripts.lab_backtest --study l20 --freeze`, data 2005-01-01 to 2026-12-28, comparison from 2019-01-03. Frozen file: `/Users/kevinlee/.stockpy_local/output/lab_studies/l20_profitable_low_issuance_backtest.json`.
+  d_t mean -0.19%/yr, one-sided p 0.5702, n 2007; gate: profitable_low_issuance pass, ranked_pool pass.
+  Guards: Holm fail, lottery fail (exploratory input, not an adoption).
