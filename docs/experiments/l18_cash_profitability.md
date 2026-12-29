@@ -243,3 +243,6 @@ been computed.
   ranked names a quarter needed a new label, and every count of names ranked without one is unchanged. **So the window exists
   only because of this amendment**, which was written after the first counts; the read must say so. The nightly pass makes
   its own count, and that one is final.
+- 2026-12-29 (backtest read, frozen by scripts/lab_scheduler.py): `python -m scripts.lab_backtest --study l18 --freeze`, data 2005-01-01 to 2026-12-28, comparison from 2019-01-03. Frozen file: `/Users/kevinlee/.stockpy_local/output/lab_studies/l18_cash_profitability_backtest.json`.
+  d_t mean -0.38%/yr, one-sided p 0.5786, n 2007; gate: cash_profitable pass, ranked_pool pass.
+  Guards: Holm fail [provisional (1 of 3 frozen)], lottery fail (exploratory input, not an adoption).

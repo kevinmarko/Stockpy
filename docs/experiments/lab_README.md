@@ -185,10 +185,10 @@ README.md ledger.
 | L14 | Last week's biggest losers chosen by sector-adjusted return vs by raw return | backtest only | registered 2026-12-21; wave 3; runner and scheduler entry built 2026-12-21, read frozen 2026-12-23: no measurable difference, both guards fail, not adopted; no paper arm unless a later amendment after a pass says so | [l14_residual_reversal.md](l14_residual_reversal.md) |
 | L15 | Leaving a stock out 35 to 50 trading days after its last report vs always holding it | backtest only | registered 2026-12-21; wave 3; runner and scheduler entry built 2026-12-21, read frozen 2026-12-23: worse than its control after costs, both guards fail, not adopted; no paper arm unless a later amendment after a pass says so | [l15_earnings_cycle.md](l15_earnings_cycle.md) |
 | L16 | Dividend payers expected to go ex-dividend next month vs all payers | backtest only | registered 2026-12-21; wave 3; runner and scheduler entry built 2026-12-21, read frozen 2026-12-24: worse than its control after costs, both guards fail, not adopted; no paper arm unless a later amendment after a pass says so | [l16_dividend_month.md](l16_dividend_month.md) |
-| L17 | Selling last week's losers only once they recover vs replacing them all every week (L5's rule) | lab sleeve + backtest | registered 2026-12-23; own guard family (p below 0.01667); built 2026-12-23, not read yet; paper only if the gate passes | [l17_low_turnover_reversal.md](l17_low_turnover_reversal.md) |
-| L18 | Companies earning the most cash per dollar of assets, within sectors, vs all the companies it could rank | backtest only | registered 2026-12-26; wave 5; no paper arm unless a later amendment after a pass says so | [l18_cash_profitability.md](l18_cash_profitability.md) |
-| L19 | Stocks with steadily falling trading volume vs all the stocks it could rank | backtest only | registered 2026-12-26; wave 5; no paper arm unless a later amendment after a pass says so | [l19_volume_trend.md](l19_volume_trend.md) |
-| L20 | Profitable companies that issue few shares, within sectors, vs all the companies it could rank | backtest only | registered 2026-12-26; wave 5; circular by its own disclosure (L3 and L11 were read on the same years); no paper arm unless a later amendment after a pass says so | [l20_profitable_low_issuance.md](l20_profitable_low_issuance.md) |
+| L17 | Selling last week's losers only once they recover vs replacing them all every week (L5's rule) | lab sleeve + backtest | registered 2026-12-23; own guard family (p below 0.01667); built 2026-12-23; read frozen 2026-12-29: both arms pass the gate, both guards fail, not adopted; paper only if the gate passes (paper decision not yet made) | [l17_low_turnover_reversal.md](l17_low_turnover_reversal.md) |
+| L18 | Companies earning the most cash per dollar of assets, within sectors, vs all the companies it could rank | backtest only | registered 2026-12-26; wave 5; read frozen 2026-12-29: both guards fail, not adopted; no paper arm unless a later amendment after a pass says so | [l18_cash_profitability.md](l18_cash_profitability.md) |
+| L19 | Stocks with steadily falling trading volume vs all the stocks it could rank | backtest only | registered 2026-12-26; wave 5; read frozen 2026-12-29: both guards fail, not adopted; no paper arm unless a later amendment after a pass says so | [l19_volume_trend.md](l19_volume_trend.md) |
+| L20 | Profitable companies that issue few shares, within sectors, vs all the companies it could rank | backtest only | registered 2026-12-26; wave 5; circular by its own disclosure (L3 and L11 were read on the same years); read frozen 2026-12-29: both guards fail, not adopted; no paper arm unless a later amendment after a pass says so | [l20_profitable_low_issuance.md](l20_profitable_low_issuance.md) |
 
 F3 (does the forecast-alignment signal earn its weight) is not a lab study:
 it is answered by the forecast scoring work in PR #1376 (forecast scoring
@@ -1678,3 +1678,19 @@ on one bar series, with a re-score tool) once that lands.
       mark that day, at the next day both are marked. Without such a mark the read waits, so stale marks never decide a read.
   11. **An unavailable lottery guard makes the read wait** (items 3 and 4 above read together): when its input is missing or
       unreadable, the read is not frozen as inconclusive. A paper d_t that is significantly negative still drops the group.
+- 2026-12-29, the L17 and wave 5 (L18 to L20) reads are frozen (nothing above is edited other than the L17 to L20 index
+  rows' status; no rule, metric, guard or gate changes). The 02:30 ET pass's draft notes are copied into each study file.
+  **None of the four is adopted.**
+
+  | Group | d_t, net, per year | One-sided p | Gate | Holm | Lottery |
+  |---|---|---|---|---|---|
+  | L17 | +1.79% | 0.0665 | pass (both arms) | fail | fail |
+  | L18 | -0.38% | 0.5786 | pass (both arms) | fail | fail |
+  | L19 | +0.82% | 0.1621 | pass (both arms) | fail | fail |
+  | L20 | -0.19% | 0.5702 | pass (both arms) | fail | fail |
+
+  L18's and L19's notes call Holm "provisional" because wave 5 was not yet complete when each froze. The scheduler log
+  shows the family final once all three were frozen, with all three still failing.
+  L17 has its own family and needs p below 0.0167. Its lottery guard: patient_losers' alpha against equal weight is
+  -0.18%/yr against a 90th percentile of 2.67%/yr. Exploratory, decides nothing: before costs its d_t is -0.25%/yr, so
+  its net lead over losers is a saving in trading costs. No paper decision for L17 had been made when this was written.
