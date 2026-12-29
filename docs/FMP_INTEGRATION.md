@@ -806,7 +806,11 @@ complete, never `vendor_truncated`, and an empty audit window is not a mismatch.
 starts later than the stored history) alerts with its remedy: `python -m data.eod_bar_store
 clear-truncated <SYMBOL>` or the lab exclusion list. `checked_through` never claims a bar FMP has not
 published: when `end` is today's session and its bar is absent, coverage stops at the previous session
-and the next run retries. A store error (busy, locked) stops the job with an incomplete manifest.
+and the next run retries. That wait is skipped for a series that has stopped, meaning more than
+`STOPPED_AFTER_SESSIONS` (5) sessions up to `end` have no bar (`stopped_updating`): it is complete, its
+stored history is used up to its last bar, and `refresh_validations` names it in a WARNING
+(`docs/known_issues/eod_store_stopped_series_fails_todays_runs_2026_12.md`). SPY is still required to end
+on `end`. A store error (busy, locked) stops the job with an incomplete manifest.
 
 **The weekly audit.** Once a week per symbol-variant, one random 20-bar window of older history (~2.8 KB)
 is compared exactly; a mismatch is a full refetch.
