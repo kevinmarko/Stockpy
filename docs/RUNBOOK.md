@@ -2899,7 +2899,7 @@ the mini needs neither, and its own behaviour is unchanged.
 | Setting | What it does |
 |---|---|
 | `NIGHTLY_CI_UPDATE=1` | Before the suite, `scripts/nightly_ci_update.py` fast-forwards the checkout to `origin/main` and installs `requirements.txt` when it changed. The mini gets new code from deploys; without this, a second Mac would test the same old code forever. |
-| `NIGHTLY_CI_REPORT_TO=user@host` | After the run, `scripts/nightly_ci_report.py` sends the result to the Mac that serves the app, so the Testing health strip shows it. It also turns the update on: a Mac that reports must be current. |
+| `NIGHTLY_CI_REPORT_TO=user@host` | After the run, `scripts/nightly_ci_send_report.sh` sends the result to the Mac that serves the app, so the Testing health strip shows it. `scripts/nightly_ci_report.py` only builds it; the shell starts `ssh` (`docs/known_issues/nightly_report_no_route_from_python_2026_12.md`). It also turns the update on: a Mac that reports must be current. |
 
 *The update never guesses.* It refuses when the checkout is not on `main`, has uncommitted changes
 to tracked files or commits that are not on `origin/main`, or when `com.investyo.stack` is installed on that Mac (the live app's checkout is moved only by a deploy).

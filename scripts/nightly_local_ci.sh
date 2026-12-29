@@ -24,8 +24,10 @@
 #                                    fails, no test runs and the night is red. NEVER on the Mac
 #                                    that runs the daemon: its checkout is the live app.
 #   NIGHTLY_CI_REPORT_TO=user@host   after the run, send the result to the Mac that serves the
-#                                    app (scripts/nightly_ci_report.py). Never changes the exit code.
+#                                    app (scripts/nightly_ci_send_report.sh). Never changes the exit code.
 #                                    Implies NIGHTLY_CI_UPDATE=1: a Mac that reports must be current.
+#   NIGHTLY_CI_REPORT_TIMEOUT_SECONDS=60   how long that send may take before it is ended
+#                                    (default 60).
 #
 # Before the suite it refreshes the generated settings artifacts on main
 # (scripts/regenerate_settings_artifacts.py --push: a throwaway worktree of
@@ -132,7 +134,7 @@ notify() {
 report() {
     [ -n "${NIGHTLY_CI_REPORT_TO:-}" ] || return 0
     if [ -x "$PYTHON" ]; then
-        "$PYTHON" "$REPO_ROOT/scripts/nightly_ci_report.py" --to "$NIGHTLY_CI_REPORT_TO" >>"$1" 2>&1 || true
+        /bin/bash "$REPO_ROOT/scripts/nightly_ci_send_report.sh" "$PYTHON" "$NIGHTLY_CI_REPORT_TO" >>"$1" 2>&1 || true
     else
         echo "nightly report: not sent (no $PYTHON)" >>"$1"
     fi
