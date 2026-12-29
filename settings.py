@@ -1004,6 +1004,18 @@ class Settings(BaseSettings):
             "Default on (2026-11-23)."
         ),
     )
+    ADVICE_LOG_ENABLED: bool = Field(
+        default=True,
+        description=(
+            "Measurement only, never changes a call or an order: save every BUY, SELL "
+            "and HOLD the advisory engine makes, once per NYSE session, in the "
+            "advice_calls table (data/advice_call_store.py), with its price, size, "
+            "reasons, settings fingerprint and code version. "
+            "scripts/fill_advice_outcomes.py later fills what the stock and SPY did 5, "
+            "20 and 60 sessions on, which is the advice scorecard. Synthetic, abandoned "
+            "and dry-run cycles write nothing. Default on (2026-12-29)."
+        ),
+    )
     RISK_GATE_VALIDATION_OWNER_ENABLED: bool = Field(
         default=False,
         description=(

@@ -14,6 +14,7 @@ import { api } from "../api/client";
 import type { UniverseSymbol, SymbolSearchResult } from "../api/types";
 import { loadUniverse, getCachedUniverse } from "./universeCache";
 import { useSearchDefault } from "../context/SearchDefaultContext";
+import { shownAction } from "../utils/advice";
 
 /**
  * Shared symbol entry bar for the per-symbol research screens (Data Explorer,
@@ -247,7 +248,7 @@ export function SymbolInput({
   const suggestions = useMemo<SuggestionRow[]>(() => {
     const tracked: SuggestionRow[] = trackedSuggestions.map((u) => ({
       symbol: u.symbol,
-      action: u.action,
+      action: shownAction(u),
       tracked: true,
     }));
     if (!enableFmpSuggestions) return tracked;

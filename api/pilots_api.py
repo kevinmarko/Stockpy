@@ -157,6 +157,7 @@ from validation.thresholds import (
 
 # Pilot layer (pure, persisted-state readers).
 from pilots import (
+    advice_scorecard,
     agentic,
     alerts_feed,
     attribution,
@@ -2901,6 +2902,16 @@ def get_calibration_summary(
     recommendation-tracking look-forward window. Never raises (CONSTRAINT #6);
     never fabricates a metric (CONSTRAINT #4)."""
     return calibration.calibration_summary(horizon_days=horizon, snapshot=_load_snapshot())
+
+
+@app.get("/calibration/advice-scorecard", dependencies=[Depends(require_read_token)])
+def get_advice_scorecard() -> Dict[str, Any]:
+    """How often past BUY / SELL / HOLD calls were right against SPY, 5, 20 and
+    60 sessions on, with sample sizes and ranges (``pilots.advice_scorecard``).
+    ``actions`` is null with a ``reason`` when the log can't be read. Never 500s
+    (CONSTRAINT #6); an outcome that isn't due or can't be measured is counted,
+    never scored (CONSTRAINT #4)."""
+    return advice_scorecard.advice_scorecard_view()
 
 
 @app.get("/calibration/edge-by-strategy", dependencies=[Depends(require_read_token)])

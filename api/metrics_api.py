@@ -656,6 +656,8 @@ def get_symbol_signals(symbol: str) -> Dict[str, Any]:
 
     action: Optional[str] = None
     conviction: Optional[float] = None
+    headline: Optional[str] = None
+    evidence_note: Optional[str] = None
     try:
         rec = engine.advisory.evaluate(
             symbol=symbol,
@@ -668,6 +670,10 @@ def get_symbol_signals(symbol: str) -> Dict[str, Any]:
         )
         action = rec.action
         conviction = rec.conviction
+        # The words to show for the action (shared/advice_label.py); null for a
+        # stub/older recommendation that carries none.
+        headline = getattr(rec, "headline", None) or None
+        evidence_note = getattr(rec, "evidence_note", None) or None
     except Exception as exc:  # advisory.evaluate contractually never raises, but be safe
         logger.warning("metrics_api: advisory evaluate failed for %s: %s", symbol, exc)
 
@@ -677,6 +683,8 @@ def get_symbol_signals(symbol: str) -> Dict[str, Any]:
         {
             "symbol": symbol,
             "action": action,
+            "headline": headline,
+            "evidence_note": evidence_note,
             "conviction": conviction,
             "final_score": breakdown["final_score"],
             "modules": breakdown["modules"],

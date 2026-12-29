@@ -16,6 +16,7 @@ import { EmptyState, ErrorState, Loading, Select, Tile } from "./ui";
 import { chartAxisLine, chartAxisTick, chartGridProps, chartTooltipStyle } from "./charts";
 import { fmtNum } from "../format";
 import { theme } from "../theme";
+import { isWatchOnly, shownAction } from "../utils/advice";
 
 const FALLBACK_SYMBOLS = ["AAPL", "MSFT", "SPY"];
 const DASH = "—";
@@ -103,7 +104,7 @@ export function SignalBreakdownMiniWidget() {
           >
             <Tile
               label="Action"
-              value={<span style={{ color: actionColor(data.action) }}>{data.action ?? DASH}</span>}
+              value={<span style={{ color: isWatchOnly(data) ? theme.textSecondary : actionColor(data.action) }}>{shownAction(data) ?? DASH}</span>}
             />
             <Tile label="Conviction" value={data.conviction == null ? DASH : fmtNum(data.conviction, 2)} />
             <Tile label="Blended score" value={data.final_score == null ? DASH : fmtNum(data.final_score, 0)} />

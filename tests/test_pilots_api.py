@@ -494,7 +494,7 @@ def test_universe_shape_and_values(monkeypatch):
     assert symbols == sorted(symbols)
     assert set(symbols) == {"AAPL", "MSFT", "NVDA", "JPM", "XOM", "JNJ", "PG", "T"}
     for r in rows:
-        assert set(r) == {"symbol", "action"}
+        assert set(r) == {"symbol", "action", "headline"}
     aapl = next(r for r in rows if r["symbol"] == "AAPL")
     assert aapl["action"] == "BUY"
 
@@ -609,7 +609,8 @@ def test_recommendations_shape_and_ranking(monkeypatch):
     assert body["as_of"] == "2026-07-11T21:05:00+00:00"
     assert body["reason"] is None
     for r in body["recommendations"]:
-        assert set(r) == {"symbol", "action", "conviction", "score", "buy_range", "sector", "price"}
+        assert set(r) == {"symbol", "action", "headline", "evidence_note", "conviction", "score", "buy_range",
+                          "sector", "price"}
 
 
 def test_recommendations_limit_clamped(monkeypatch):

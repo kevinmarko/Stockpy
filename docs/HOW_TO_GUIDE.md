@@ -300,7 +300,8 @@ grouped as General, Data, Trading and Models & AI. Its main screens:
 - **Signal Breakdown** (`/signals`),
   **Symbol Screener**, **Forecasts** (`/forecast`; see [The Forecasts screen](#the-forecasts-screen-web-app)), and other research screens.
 - **Calibration** (`/strategies/calibration`) and **Attribution** (`/attribution`) — decision journal,
-  conviction calibration, and Brinson-Fachler attribution.
+  conviction calibration, and Brinson-Fachler attribution. Calibration opens with the **Advice
+  scorecard**: see [Was the advice right?](#was-the-advice-right-the-advice-scorecard).
 - **Search Attention** (`/research/trends`) — Google Trends search interest per ticker, with the stitching work shown; see [Reading the Search Attention screen](#reading-the-search-attention-screen).
 - **Report Library** (`/operations/reports`) — generated reports.
 - **Universe Transparency** (`/universe`) — tracked universe and coverage status.
@@ -478,6 +479,27 @@ The **Decision journal** section on the web app's **Calibration** tab (`/strateg
 For **"Acted"** entries only, the journal automatically looks up the nearest matching trade in `quant_platform.db` within ±24 h and records the `trade_id`. This allows the conviction calibration chart to filter to "decisions the operator actually endorsed."
 
 **Log file location:** `output/decision_log.jsonl` — append-only, never read by the signal pipeline. The Calibration screen lists recent entries.
+
+### Was the advice right? The advice scorecard
+
+**"Watch only: not proven"** replaces BUY when Stockpy can't back the call up: its own finished paper trades
+don't show an edge once luck is allowed for, or there are too few to tell. It is still the engine's BUY, just
+not one to act on. SELL and HOLD keep their words.
+
+The scorecard (Calibration screen) saves every call the day it is made and checks it 5, 20 and 60 trading days
+later. An example: Stockpy says BUY on Monday, and from Monday's close the stock gains 3% in 20 trading days while
+SPY gains 4%. That call counts as **wrong**, because buying SPY would have done better, but right against
+**doing nothing**.
+
+| Column | Meaning |
+|---|---|
+| Right | How often the call was right, with "13 of 24" underneath so you see the sample |
+| Any stock | How often every stock rated those days passed the same test. Your hit rate has to beat this |
+| Vs SPY | The average gap to SPY. A good SELL shows a minus here |
+| Verdict | "Not enough data yet" until there are 30 separate calls over 10 separate periods |
+
+A stock rated BUY every day for a month is about one 20-day result, not twenty, because the windows overlap. That is
+why the verdicts take a while: about 11 weeks for 5 days and 10 months for 20.
 
 ### Conviction Calibration (Reports tab)
 

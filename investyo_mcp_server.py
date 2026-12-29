@@ -3012,6 +3012,21 @@ def _forecast_display(rec: Any) -> str:
     return f"${forecast:,.2f}"
 
 
+def _advice_lines(rec) -> list[str]:
+    """The headline to say instead of the bare action, why, and how past calls of
+    this kind turned out (shared/advice_label.py, pilots/advice_scorecard.py)."""
+    lines = [f"- **Headline**: {getattr(rec, 'headline', None) or rec.action}"]
+    note = getattr(rec, "evidence_note", None)
+    if note:
+        lines.append(f"- **Evidence**: {note}")
+    from pilots.advice_scorecard import track_record_line
+
+    record = track_record_line(rec.action)
+    if record:
+        lines.append(f"- **Track record**: {record}")
+    return lines
+
+
 @mcp.tool()
 def trigger_forecasting(symbol: str) -> str:
     """
@@ -3038,6 +3053,7 @@ def trigger_forecasting(symbol: str) -> str:
         return (
             f"# Forecast: {sym}\n\n"
             f"- **30-day blended forecast**: {forecast_str}\n"
+            + "\n".join(_advice_lines(rec)) + "\n"
             f"- **Action**: {rec.action}\n"
             f"- **Conviction**: {rec.conviction:.2f}\n"
             f"- **Strategy**: {rec.strategy}\n"
@@ -3969,13 +3985,21 @@ def generate_daily_signals(top_n: int = 10) -> str:
         if not rows:
             return f"No signals found for date {latest_date}."
 
+        # A BUY reads as its headline ("Watch only: not proven") under the edge the
+        # latest cycle measured (shared/advice_label.py); the stored signal is unchanged.
+        from shared.advice_label import advice_headline
+
+        signals = (_load_state_snapshot() or {}).get("signals") or []
+        evidence = next((s["advisory_evidence_status"] for s in signals
+                         if isinstance(s, dict) and s.get("advisory_evidence_status")), None)
+
         lines = [f"# Daily Signals — {latest_date}\n"]
         lines.append("| Rank | Symbol | Score | Action | Conviction |")
         lines.append("|------|--------|-------|--------|------------|")
         for i, (sym, score, action, conviction) in enumerate(rows, 1):
             score_str = f"{score:.1f}" if score is not None else "N/A"
             conv_str = f"{conviction:.2f}" if conviction is not None else "N/A"
-            action_str = action or "HOLD"
+            action_str = advice_headline(action or "HOLD", evidence)
             lines.append(f"| {i} | `{sym}` | {score_str} | {action_str} | {conv_str} |")
 
         return "\n".join(lines)
@@ -4506,6 +4530,9 @@ def get_recommendation(symbol: str) -> str:
     read that intent's `context` in execution_queue.json. The JSON block's
     `evaluated_at` (UTC ISO) is when this evaluation ran.
 
+    `headline` is what to tell the person: a BUY whose edge isn't proven reads
+    "Watch only: not proven". `action` is the engine's raw call.
+
     READ-ONLY: no Robinhood login, no order code, and no forecast-ledger rows
     are written (persist_forecast=False).
     """
@@ -4545,6 +4572,7 @@ def get_recommendation(symbol: str) -> str:
 
         lines = [f"# Advisory Recommendation — {rec.symbol}\n"]
         lines.append(f"_Evaluated at: {evaluated_at}_\n")
+        lines.extend(_advice_lines(rec))
         lines.append(f"- **Action**: {rec.action}")
         lines.append(f"- **Strategy**: {rec.strategy}")
         lines.append(
@@ -4577,6 +4605,8 @@ def get_recommendation(symbol: str) -> str:
         payload = {
             "symbol": rec.symbol,
             "action": rec.action,
+            "headline": getattr(rec, "headline", None) or None,
+            "evidence_status": getattr(rec, "evidence_status", None),
             "strategy": rec.strategy,
             "conviction": conviction,
             "suggested_position_pct": pct,

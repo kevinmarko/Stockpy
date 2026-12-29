@@ -2662,3 +2662,11 @@ history. The threshold stays (naive is as good as or better than the models on t
 prints a `gate lock:` line per horizon (LOCKED/OPEN, symbols ready, best `n_eff`, earliest possible admission),
 and the setting description, help glossaries and the Forecasts screen say "non-overlapping outcomes" instead of
 "scored pairs". No forecast or paper behaviour changes. Detail: `docs/known_issues/forecast_review_2026_12_fixes.md`.
+
+### 2026-12-29 Advice scorecard
+
+Every BUY / SELL / HOLD the advisory engine makes is saved once per session (`advice_calls`) and scored against SPY 5, 20
+and 60 sessions later, with sample sizes, a comparison to every stock rated that day and an explicit "not enough data".
+A BUY with no proven edge reads "Watch only: not proven" and no longer fires high-conviction alerts. The stored action,
+sizing, orders, the paper pipeline and the studies are unchanged. New setting `ADVICE_LOG_ENABLED` (default on). Detail:
+`docs/architecture/simulation-eval-reporting.md`, `docs/RUNBOOK.md` §3.42.

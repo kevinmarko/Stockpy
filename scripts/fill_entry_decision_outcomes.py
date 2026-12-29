@@ -31,6 +31,8 @@ still unresolved more than 5 sessions past the 20-session horizon) or
 the calendar's range; a weekday session that only lacks a SPY bar stays pending). Stored horizon values are kept
 (COALESCE). Idempotent. Exit 0 on success.
 
+Afterwards it runs the advice scorecard's fill (``scripts/fill_advice_outcomes.py``).
+
 Usage: python scripts/fill_entry_decision_outcomes.py [--dry-run] [--no-fetch] [--json]
 """
 from __future__ import annotations
@@ -277,6 +279,20 @@ def run(*, dry_run: bool = False, fetch: bool = True, store=None, hist=None, fet
     return summary
 
 
+def _fill_advice(*, dry_run: bool, fetch: bool) -> Dict[str, Any]:
+    """The advice scorecard's daily fill (``scripts/fill_advice_outcomes.py``), run
+    here so the schedule already installed for this script covers it. Its failure
+    never fails this job."""
+    try:
+        from scripts.fill_advice_outcomes import run as run_advice, summary_line
+
+        advice = run_advice(dry_run=dry_run, fetch=fetch)
+        return {**advice, "line": summary_line(advice)}
+    except Exception as exc:  # noqa: BLE001
+        logger.error("advice outcome fill failed: %s", exc)
+        return {"error": str(exc)}
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--dry-run", action="store_true",
@@ -285,6 +301,8 @@ def main(argv=None) -> int:
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args(argv)
     summary = run(dry_run=args.dry_run, fetch=not args.no_fetch)
+    advice = _fill_advice(dry_run=args.dry_run, fetch=not args.no_fetch)
+    summary["advice"] = advice
     if args.json:
         print(json.dumps(summary, default=str, indent=2))
     else:
@@ -293,6 +311,7 @@ def main(argv=None) -> int:
               f"still_pending={summary['still_pending']} no_bars={summary['no_bars']} "
               f"not_a_session={summary['not_a_session']} updated={summary['updated']} errors={summary['errors']} "
               f"topped_up={len(summary['topped_up'])} top_up_failed={len(summary['top_up_failed'])}")
+        print(advice.get("line") or f"advice outcomes not filled: {advice.get('error')}")
         if args.dry_run:
             for r in summary["rows"]:
                 print(f"  id={r['id']} {r['symbol']} {r['trading_date']} -> {r['status']} fwd={r['fwd']} spy={r['spy']}")

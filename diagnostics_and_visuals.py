@@ -702,7 +702,7 @@ HTML_REPORT_TEMPLATE = """
                         <tbody>
                             {% for row in portfolio_rows %}
                             <tr class="data-row" onclick="toggleDetail('detail-{{ loop.index }}')"
-                                data-search="{{ (row.Symbol ~ ' ' ~ row.Action_Signal ~ ' ' ~ row.Rationale)|lower }}">
+                                data-search="{{ (row.Symbol ~ ' ' ~ row.Action_Signal ~ ' ' ~ (row.Headline or '') ~ ' ' ~ row.Rationale)|lower }}">
                                 <td><strong>{{ row.Symbol }}</strong>
                                     {% if row.DataQuality and row.DataQuality != 'OK' %}
                                         <span class="badge badge-yellow" style="margin-left:4px;">{{ row.DataQuality }}</span>
@@ -710,7 +710,7 @@ HTML_REPORT_TEMPLATE = """
                                     {% if row.CompanyName %}<br><span style="font-size:11px;color:var(--text-muted);">{{ row.CompanyName }}</span>{% endif %}
                                 </td>
                                 <td>
-                                    <span class="sig-{{ row.Action_Signal|replace(' ', '_') }}">{{ row.Action_Signal }}</span>
+                                    <span class="sig-{{ (row.Headline or row.Action_Signal)|replace(' ', '_') }}">{{ row.Headline or row.Action_Signal }}</span>
                                     {% if row.Conviction is not none and row.Conviction > 0 %}
                                         <span class="conv-meter" title="Conviction {{ "%.0f"|format(row.Conviction * 100) }}%">
                                             <span class="conv-fill" style="width: {{ "%.0f"|format(row.Conviction * 100) }}%;"></span>

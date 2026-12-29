@@ -58,6 +58,10 @@ import type { EntryDecisionComparison, EntryDecisionGroup, EntryDecisionsRespons
   BrokerageLoginPhase,
   BrokerageRefreshResult,
   BrokerageStatus,
+  AdviceAction,
+  AdviceActionRecord,
+  AdviceHorizonScore,
+  AdviceScorecard,
   CalibrationSummary,
   CircuitBreakerSummary,
   CircuitBreakerTrip,
@@ -8740,6 +8744,92 @@ function writeScanConfigs(cs: ScanConfig[]) {
 // 409 precedence branch is not simulated here (exercised in the Python tests). --
 const WATCHLIST_KEY = "stockpy.mock.watchlist";
 // Same conservative ticker shape as pilots/watchlist_writer.py's _SYMBOL_RE.
+// Mirrors shared/advice_label.py for an unproven edge (the mock's fixed state).
+const MOCK_EVIDENCE_NOTE =
+  "Stockpy's own last 41 paper trades don't show an edge once luck is allowed for.";
+function mockHeadline(action: string | null): string | null {
+  return action?.includes("BUY") ? "Watch only: not proven" : action;
+}
+
+// Mirrors shared/advice_scorecard.py::build_scorecard's shape and wording.
+function mockAdviceScorecard(): AdviceScorecard {
+  const row = (
+    horizon: number,
+    logged: number,
+    scored?: { n: number; right: number; base: number; vsSpy: number; ret: number; vsNothing: number | null },
+  ): AdviceHorizonScore => ({
+    horizon,
+    calls_logged: logged,
+    calls_measured: scored ? scored.n * 3 : 0,
+    calls_scored: scored?.n ?? 0,
+    periods: scored ? 2 : 0,
+    right: scored?.right ?? 0,
+    hit_rate: scored ? scored.right / scored.n : null,
+    hit_ci: null,
+    baseline_rate: scored?.base ?? null,
+    avg_vs_spy: scored?.vsSpy ?? null,
+    edge: null,
+    edge_ci: null,
+    right_vs_nothing: scored?.vsNothing ?? null,
+    avg_return: scored?.ret ?? null,
+    verdict: "not_enough_data",
+    verdict_text:
+      `Not enough data yet: ${Math.min(scored?.n ?? 0, 30)} of 30 separate calls, ` +
+      `${scored ? 2 : 0} of 10 separate ${horizon}-day periods.`,
+  });
+  const record = (
+    action: AdviceAction,
+    definition: string,
+    logged: number,
+    five: { n: number; right: number; base: number; vsSpy: number; ret: number; vsNothing: number | null },
+  ): AdviceActionRecord => ({
+    definition,
+    calls_logged: logged,
+    holding_unknown: action === "HOLD" ? 0 : null,
+    by_horizon: { "5": row(5, logged, five), "20": row(20, logged), "60": row(60, logged) },
+    summary:
+      `Past ${action} calls were right ${five.right} of ${five.n} times over 5 days ` +
+      `(${Math.round((100 * five.right) / five.n)}%). That's too few to judge: ` +
+      `${Math.min(five.n, 30)} of 30 separate calls, 2 of 10 separate 5-day periods.`,
+  });
+  return {
+    horizons: [5, 20, 60],
+    main_horizon: 20,
+    min_calls: 30,
+    min_periods: 10,
+    hold_margins: { "5": 0.02, "20": 0.04, "60": 0.07 },
+    calls_logged: 3120,
+    symbols: 268,
+    first_session: "2026-07-01",
+    last_session: "2026-07-16",
+    last_updated_at: "2026-07-16T22:16:00Z",
+    waiting: 3120,
+    unmeasurable: 0,
+    actions: {
+      BUY: record("BUY", "Right when the stock beat SPY.", 212, {
+        n: 24, right: 13, base: 0.48, vsSpy: 0.004, ret: 0.007, vsNothing: 14,
+      }),
+      SELL: record("SELL", "Right when the stock did worse than SPY.", 480, {
+        n: 61, right: 30, base: 0.52, vsSpy: 0.001, ret: 0.004, vsNothing: 27,
+      }),
+      HOLD: record(
+        "HOLD",
+        "Right when nothing was missed: a stock you own didn't trail SPY by more than the margin, " +
+          "and one you don't own didn't beat it by more. The margin is 2% over 5 days, 4% over 20 and 7% over 60.",
+        2428,
+        { n: 251, right: 168, base: 0.67, vsSpy: -0.001, ret: 0.002, vsNothing: null },
+      ),
+    },
+    caveats: [
+      "Trading costs and taxes are not counted.",
+      "Repeat calls on one stock count once per window, because their results overlap.",
+      "The verdict is looked at every day, so a narrow win can still be luck.",
+    ],
+    reason: null,
+    generated_at: "2026-07-16T22:20:00+00:00",
+  };
+}
+
 const MOCK_SYMBOL_RE = /^[A-Z]{1,6}([.\-][A-Z]{1,4})?$/;
 function readWatched(): string[] {
   try {
@@ -13778,7 +13868,11 @@ export const mockApi = {
     };
     const symbols: UniverseSymbol[] = [...SYMBOL_UNIVERSE]
       .sort()
-      .map((symbol) => ({ symbol, action: ACTIONS[symbol] ?? null }));
+      .map((symbol) => ({
+        symbol,
+        action: ACTIONS[symbol] ?? null,
+        headline: mockHeadline(ACTIONS[symbol] ?? null),
+      }));
     return delay({ symbols });
   },
 
@@ -14324,10 +14418,13 @@ export const mockApi = {
         sector: SECTOR_OF[sym] ?? null,
         price,
         action,
+        headline: mockHeadline(action),
         shares: held ? held.qty : null,
       },
       advisory: {
         action,
+        headline: mockHeadline(action),
+        evidence_note: MOCK_EVIDENCE_NOTE,
         conviction,
         position_pct,
         rationale: held_by_pilots.length
@@ -14420,6 +14517,7 @@ export const mockApi = {
           reason: "Not tracked in the latest snapshot.",
           score: null,
           action: null,
+          headline: null,
           kelly_target: null,
           conviction: null,
           garch_vol: null,
@@ -14465,6 +14563,7 @@ export const mockApi = {
         reason: null,
         score,
         action,
+        headline: mockHeadline(action),
         kelly_target,
         conviction,
         garch_vol: +(0.15 + rng() * 0.35).toFixed(3),
@@ -15129,6 +15228,12 @@ export const mockApi = {
     return delay(GRAVITY_AUDIT_STATUS_MOCK);
   },
 
+  // Early days on purpose: a few scored 5-day calls (too few to judge) and
+  // nothing due yet at 20 and 60 days, the state the real log starts in.
+  async getAdviceScorecard(): Promise<AdviceScorecard> {
+    return delay<AdviceScorecard>(mockAdviceScorecard());
+  },
+
   // ---- Recommendation Tracking & Calibration ----
   // Honest fixture: exercises EVERY null/empty branch the screen must handle —
   // an under-min calibration bin (win_rate: null), an incomplete rec-tracking
@@ -15770,7 +15875,11 @@ export const mockApi = {
         price: null,
       },
     ];
-    const recommendations = all.slice(0, Math.max(1, Math.min(limit, 200)));
+    const recommendations = all.map((r) => ({
+      ...r,
+      headline: mockHeadline(r.action),
+      evidence_note: MOCK_EVIDENCE_NOTE,
+    })).slice(0, Math.max(1, Math.min(limit, 200)));
     return delay<RecommendationsResponse>({
       recommendations,
       count: recommendations.length,
@@ -15836,6 +15945,8 @@ export const mockApi = {
       return delay<SignalBreakdown>({
         symbol: s,
         action: null,
+        headline: null,
+        evidence_note: null,
         conviction: null,
         final_score: null,
         modules: [],
@@ -15870,6 +15981,8 @@ export const mockApi = {
     return delay<SignalBreakdown>({
       symbol: s,
       action: "BUY",
+      headline: mockHeadline("BUY"),
+      evidence_note: MOCK_EVIDENCE_NOTE,
       conviction: 0.58,
       final_score: 20,
       modules,

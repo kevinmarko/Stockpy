@@ -1190,6 +1190,17 @@ def _isolate_entry_decision_db_in_tests(monkeypatch: pytest.MonkeyPatch, tmp_pat
 
 
 @pytest.fixture(autouse=True)
+def _isolate_advice_call_db_in_tests(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+    """The same redirect for a bare ``AdviceCallStore()``: every full cycle writes
+    the ``advice_calls`` log (``pipeline/advice_log_step.py``), and a test's fake
+    calls must never be scored beside real ones."""
+    import data.advice_call_store as _acs
+
+    isolated_url = f"sqlite:///{tmp_path / 'isolated_advice_calls.db'}"
+    monkeypatch.setattr(_acs, "resolve_database_url", _redirect_default_db_url(_acs, isolated_url))
+
+
+@pytest.fixture(autouse=True)
 def _isolate_rule_shadow_db_in_tests(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
     """Redirect every bare ``RuleShadowStore()`` (no explicit ``db_url``) to a
     private per-test temp file instead of the operator's real
@@ -1375,6 +1386,7 @@ def _session_baseline_store_isolation(tmp_path_factory) -> Any:
     import data.signal_score_panel_store as _ssp
     import data.rule_shadow_store as _rss
     import data.entry_decision_store as _eds
+    import data.advice_call_store as _acs
 
     base = tmp_path_factory.mktemp("session_store_isolation")
     mp = pytest.MonkeyPatch()
@@ -1399,6 +1411,8 @@ def _session_baseline_store_isolation(tmp_path_factory) -> Any:
         _rss, f"sqlite:///{base / 'session_rule_shadow.db'}"))
     mp.setattr(_eds, "resolve_database_url", _redirect_default_db_url(
         _eds, f"sqlite:///{base / 'session_entry_decisions.db'}"))
+    mp.setattr(_acs, "resolve_database_url", _redirect_default_db_url(
+        _acs, f"sqlite:///{base / 'session_advice_calls.db'}"))
     import data.rule_study_promotion_store as _rsp
     mp.setattr(_rsp, "resolve_database_url", _redirect_default_db_url(
         _rsp, f"sqlite:///{base / 'session_rule_study_promotion.db'}"))

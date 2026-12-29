@@ -4262,6 +4262,9 @@ def _write_state_snapshot(
                         signals[-1]["garch_vol"] = None
                         signals[-1]["suggested_exit_pct"] = None
                         signals[-1]["advisory_forecast_effects"] = None
+                        signals[-1]["advisory_headline"] = None
+                        signals[-1]["advisory_evidence_status"] = None
+                        signals[-1]["advisory_evidence_note"] = None
                     else:
                         _ki = getattr(_rec, "key_indicators", None) or {}
                         signals[-1]["garch_vol"] = _safe_float_or_none(_ki.get("garch_vol"))
@@ -4277,6 +4280,16 @@ def _write_state_snapshot(
                             [str(e) for e in _effects]
                             if isinstance(_effects, (list, tuple)) else None
                         )
+                        # The words to show for the action above and why
+                        # (shared/advice_label.py). Display only: the action
+                        # keys every decision reads are unchanged.
+                        for _key, _attr in (
+                            ("advisory_headline", "headline"),
+                            ("advisory_evidence_status", "evidence_status"),
+                            ("advisory_evidence_note", "evidence_note"),
+                        ):
+                            _text = getattr(_rec, _attr, None)
+                            signals[-1][_key] = _text if isinstance(_text, str) and _text else None
         snapshot = {
             "timestamp": datetime.now(timezone.utc).isoformat(),
             "tickers": tickers,
@@ -4626,6 +4639,7 @@ async def _main_body_impl(effective_dry_run: bool, strict: bool = False,
 
     from pipeline.context import RunContext
     from pipeline.runner import AsyncPipelineRunner
+    from pipeline.advice_log_step import AdviceLogStep
     from pipeline.production_steps import (
         AsyncDataFetchStep,
         RunPipelineStep,
@@ -4688,6 +4702,8 @@ async def _main_body_impl(effective_dry_run: bool, strict: bool = False,
             AgentPaperStep(),
             # After every trading step: a watchlist change applies next cycle.
             DiscoveryWatchlistStep(),
+            # Saves the cycle's calls for the advice scorecard; changes nothing above.
+            AdviceLogStep(),
             StateSnapshotStep(),
         ]
 

@@ -24,6 +24,7 @@ from pipeline.synthetic_gate import (
     synthetic_reason,
 )
 from pipeline.cycle_abandon import abandon_reason, is_cycle_abandoned, should_persist
+from shared.advice_label import advice_headline
 from numeric_utils import finite_or_nan as _finite_or_nan_price
 from settings import settings
 class TelemetryProxy:
@@ -7118,9 +7119,14 @@ class StateSnapshotStep(PipelineStep):
         # Jinja HTML report
         try:
             portfolio_dicts = ctx.dashboard_df.to_dict(orient="records")
+            # One measured edge covers the whole cycle (shared/advice_label.py), so
+            # any recommendation's evidence labels every row's raw signal.
+            evidence = next((e for e in (getattr(r, "evidence_status", None) for r in getattr(ctx, "recommendations", None) or [])
+                             if isinstance(e, str)), None)
             for row in portfolio_dicts:
                 if "Max Drawdown" in row:
                     row["Max_Drawdown"] = row["Max Drawdown"]
+                row["Headline"] = advice_headline(row.get("Action Signal"), evidence)
             # Same sourcing as the snapshot above: raw FRED readings unless
             # missing or fabricated, Sahm only when the DTO marks it real,
             # None otherwise -- the template renders None as "unavailable"

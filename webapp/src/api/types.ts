@@ -318,6 +318,8 @@ export interface SymbolHeldBy {
 export interface UniverseSymbol {
   symbol: string;
   action: string | null;
+  /** Words to show instead of `action` ("Watch only: not proven" for an unproven BUY). Null/absent: show `action`. */
+  headline?: string | null;
 }
 
 export interface UniverseResponse {
@@ -534,6 +536,10 @@ export type QuotesResponse = Record<string, Quote>;
 export interface Recommendation {
   symbol: string;
   action: string | null;
+  /** Words to show instead of `action` ("Watch only: not proven" for an unproven BUY). Null/absent: show `action`. */
+  headline?: string | null;
+  /** One sentence on why the call is, or isn't, proven. */
+  evidence_note?: string | null;
   conviction: number | null;
   score: number | null;
   buy_range: string | null;
@@ -652,10 +658,16 @@ export interface SymbolDetail {
     sector: string | null;
     price: number | null;
     action: string | null;
+    /** Words to show instead of `action` ("Watch only: not proven" for an unproven BUY). Null/absent: show `action`. */
+    headline?: string | null;
     shares: number | null;
   };
   advisory: {
     action: string | null;
+    /** Words to show instead of `action` ("Watch only: not proven" for an unproven BUY). Null/absent: show `action`. */
+    headline?: string | null;
+    /** One sentence on why the call is, or isn't, proven. */
+    evidence_note?: string | null;
     conviction: number | null;
     position_pct: number | null;
     rationale: string | null;
@@ -726,6 +738,8 @@ export interface SymbolCompareRow {
   reason: string | null;
   score: number | null;
   action: string | null;
+  /** Words to show instead of `action` ("Watch only: not proven" for an unproven BUY). Null/absent: show `action`. */
+  headline?: string | null;
   kelly_target: number | null;
   conviction: number | null;
   garch_vol: number | null;
@@ -2846,6 +2860,10 @@ export interface SignalModuleScore {
 export interface SignalBreakdown {
   symbol: string;
   action: "BUY" | "SELL" | "HOLD" | null;
+  /** Words to show instead of `action` ("Watch only: not proven" for an unproven BUY). Null/absent: show `action`. */
+  headline?: string | null;
+  /** One sentence on why the call is, or isn't, proven. */
+  evidence_note?: string | null;
   conviction: number | null;
   final_score: number | null;
   modules: SignalModuleScore[];
@@ -3247,6 +3265,65 @@ export interface EdgeByStrategyRow {
   mean_mae: number | null;
   /** Trades that never moved against entry (MAE 0): ratio +inf, kept in n/median/means. */
   n_zero_mae_trades: number;
+}
+
+export type AdviceAction = "BUY" | "SELL" | "HOLD";
+
+/**
+ * One action's record at one horizon. Rates are fractions; `null` means not
+ * measured (never 0). `calls_scored` counts non-overlapping calls only.
+ * `hit_ci` / `edge_ci` stay null until there is enough data to judge.
+ */
+export interface AdviceHorizonScore {
+  horizon: number;
+  calls_logged: number;
+  calls_measured: number;
+  calls_scored: number;
+  periods: number;
+  right: number;
+  hit_rate: number | null;
+  hit_ci: [number, number] | null;
+  baseline_rate: number | null;
+  avg_vs_spy: number | null;
+  edge: number | null;
+  edge_ci: [number, number] | null;
+  right_vs_nothing: number | null;
+  avg_return: number | null;
+  verdict: "not_enough_data" | "better" | "worse" | "unclear";
+  verdict_text: string;
+}
+
+export interface AdviceActionRecord {
+  definition: string;
+  calls_logged: number;
+  holding_unknown: number | null;
+  by_horizon: Record<string, AdviceHorizonScore>;
+  /** The sentence shown beside a new call of this kind. */
+  summary: string;
+}
+
+/**
+ * GET /calibration/advice-scorecard — how often past calls were right against
+ * SPY (shared/advice_scorecard.py). `actions` and `calls_logged` are null, with a
+ * `reason`, when the log couldn't be read; the other fields are then absent.
+ */
+export interface AdviceScorecard {
+  calls_logged: number | null;
+  actions: Record<AdviceAction, AdviceActionRecord> | null;
+  reason: string | null;
+  generated_at: string;
+  horizons?: number[];
+  main_horizon?: number;
+  min_calls?: number;
+  min_periods?: number;
+  hold_margins?: Record<string, number>;
+  symbols?: number;
+  first_session?: string | null;
+  last_session?: string | null;
+  last_updated_at?: string | null;
+  waiting?: number;
+  unmeasurable?: number;
+  caveats?: string[];
 }
 
 /** GET /calibration/edge-by-strategy — the heavier, lazy-loaded recompute. */

@@ -10,6 +10,7 @@ import type {
 } from "../api/types";
 import { useApi } from "../hooks/useApi";
 import { Button, EmptyState, ErrorState, InfoTip, Loading, Table, Tile } from "../components/ui";
+import { AdviceScorecard } from "../components/AdviceScorecard";
 import { DecisionModal } from "../components/DecisionModal";
 import { TabGuide } from "../components/TabGuide";
 import { fmtNum, fmtPct } from "../format";
@@ -631,6 +632,9 @@ export function Calibration({ embedded = false }: { embedded?: boolean } = {}) {
       </p>
 
       <TabGuide tabKey="calibration" />
+
+      <SectionHead title="Advice scorecard" sub="Were past BUY, SELL and HOLD calls right, against SPY and against doing nothing?" />
+      <AdviceScorecard />
 
       {loading && !data && <Loading lines={4} />}
       {!loading && error && <ErrorState message={error} status={status} onRetry={reload} />}

@@ -83,6 +83,8 @@ RESETTABLE: Tuple[ProcessCache, ...] = (
     # (today, output_dir) / (since), not by the DB or settings a test redirects.
     ProcessCache("pilots.rule_studies", "_cache", "container", None),
     ProcessCache("pilots.entry_decisions", "_cache", "container", None),
+    # The advice scorecard payload, built from whatever log the test pointed at.
+    ProcessCache("pilots.advice_scorecard", "_cache", "container", None),
     # GET /strategy/experiments: 30 s cache of M1's closed-trade rows, keyed by db_url only.
     # GET /readiness 60 s TTL cache (pilots.readiness.cached_readiness): the payload is
     # derived from the test-redirected paper DB, but the key (a single slot) does not
