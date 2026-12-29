@@ -184,6 +184,22 @@ def test_missing_quote_time_is_rejected(store):
     assert _run(store, provider=NoTime())["snapshot"] == "no_underlying_quote"
 
 
+@pytest.mark.parametrize("field, value", [("bid", 0.0), ("ask", None)])
+def test_a_rejected_quote_logs_the_values_yahoo_sent(store, caplog, field, value):
+    """2026-12-28: every SPY snapshot was rejected as incomplete and nothing said which field."""
+    class Broken(Provider):
+        def chain(self, text):
+            chain = super().chain(text)
+            chain.underlying[field] = value
+            chain.underlying["marketState"] = "REGULAR"
+            return chain
+
+    with caplog.at_level("WARNING"):
+        assert _run(store, provider=Broken())["snapshot"] == "underlying_quote_incomplete"
+    line = next(r.getMessage() for r in caplog.records if "SPY quote rejected" in r.getMessage())
+    assert f"{field}={value!r}" in line and "price=" in line and "REGULAR" in line
+
+
 def test_partial_chain_is_marked_and_listed(store):
     assert _run(store, provider=Provider(fail=(JAN15,)))["snapshot"] == "partial"
     snap = store.get_snapshot("SPY", date(2027, 1, 13))
