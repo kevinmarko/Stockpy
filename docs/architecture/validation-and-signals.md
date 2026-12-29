@@ -66,7 +66,11 @@
 An adapter in `scripts/refresh_validations.py` that declares a keyword-only `dollar_volume` argument is given as-traded
 close x volume from the FMP bar store (`non-split-adjusted`) and may hold a name only while the 20-session median is at
 least `MIN_MEDIAN_DOLLAR_VOLUME`. A new adapter that ranks or weights a long symbol list should take the argument and
-apply `_liquidity_mask` before it ranks. Background and what it does not cover:
+apply `_liquidity_mask` before it ranks (a test fails if an adapter on a long list lacks the argument). The 100-name
+tier follows it too: the signal replay and its weighting trials mask the score before the top-half book (the dynamic
+schedule's IC statistics still read every name), `sector_quality_rank` z-scores every peer but ranks only eligible
+names, `lgbm_ranker` trains on every row and drops ineligible rows from its long and short books, and the paper-rules
+replay limits new buys only (`ReplayMarket.eligible`, counter `skipped_thin`). Background and what it does not cover:
 [`../known_issues/thin_volume_bars_forecast_direction_2026_12.md`](../known_issues/thin_volume_bars_forecast_direction_2026_12.md).
 
 ## Dynamic signal weights (`signals/dynamic_weights.py`, 2026-11)

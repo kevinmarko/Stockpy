@@ -613,7 +613,7 @@ below comes from a defect found on 2026-11-22.
   Validation section) and `docs/VALIDATION_STRATEGY_FIX_LOG.md`. See the `strategy-validation` skill.
 - A backtest adapter that picks from a long symbol list takes `dollar_volume` and may hold a name only
   above the $1M median dollar-volume floor (`validation/liquidity_floor.py`; as-traded prices, fails
-  closed). The 100-name S&P tier does not apply it yet.
+  closed). The 100-name S&P tier applies it too; the paper-rules replay limits new buys only.
 - Every backtest shows the survivorship-bias warning (`simulation_engine.py`); new trading rules are
   optimized in `vectorbt` and validated in `backtrader` before reaching `strategy_engine.py`.
 - **Position sizing** has one source of truth: `StrategyEngine._calculate_kelly_sizing` →

@@ -4677,6 +4677,15 @@ after `3acf7be3` are not included.
 All seven `signal_replay` strategies lost about 0.10 to 0.14 Sharpe, in line with the measured turnover of 0.174 a day
 against the registered 0.06. No threshold was changed.
 
+## 2026-12-28 — $1M floor extended to the 100-name S&P backtests: PENDING re-run
+
+Applies to `signal_replay_balanced_blend`, the six `signal_replay_weighting_*` entries, the eleven `paper_rules_*`
+entries, `sector_quality_rank` and `lgbm_ranker`. Same rule and code as the long-list floor below
+(`validation/liquidity_floor.py`); the paper-rules replay limits new buys only, and `lgbm_ranker` still trains on every
+row. No verdict has been re-measured under it, so no verdict is claimed here: stored results for these entries are on
+the old basis. The list is today's S&P 500 members, so a small effect is expected, but that is a guess until the
+re-run.
+
 ## 2026-12-28 — $1M median dollar-volume floor on long-list backtests: one new FAIL, one new (borderline) PASS
 
 `forecast_direction_arima_hw`, `cross_sectional_momentum`, `relative_strength_xsec`, `multifactor_lowvol_size` and
