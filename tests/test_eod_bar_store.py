@@ -201,6 +201,52 @@ def test_halted_name_is_complete_without_an_end_bar(store, vendor, monkeypatch):
     assert store.read("HALT", DIV, START, "2026-12-01").index.max() == pd.Timestamp("2026-11-20")
 
 
+# ── A series that stopped weeks ago must not fail a run that ends today ──────
+# 2026-12-01 is a session; the sessions before it are 11-30, 11-27, 11-25, 11-24,
+# 11-23 and 11-20 (11-26 is Thanksgiving).
+
+
+def _run_ending_today(store, vendor, monkeypatch, last_bar, symbols=("SPY", "STOP")):
+    vendor.set(DIV, "STOP", make_bars(START, last_bar, seed=5))
+    vendor.set(DIV, "SPY", make_bars(START, "2026-12-01", seed=6))
+    pin_clock(monkeypatch, et(2026, 12, 1, 20))
+    return _ensure(store, list(symbols), end="2026-12-01")
+
+
+def test_a_series_that_stopped_weeks_ago_is_complete_on_a_run_ending_today(store, vendor, monkeypatch):
+    m = _run_ending_today(store, vendor, monkeypatch, "2026-11-11")
+    assert m.complete, m.incomplete
+    cov = store.coverage(DIV, "STOP")
+    assert cov.last_bar == "2026-11-11" and cov.checked_through == "2026-12-01"
+    assert store.read("STOP", DIV, START, "2026-12-01").index.max() == pd.Timestamp("2026-11-11")
+
+
+@pytest.mark.parametrize("last_bar, complete", [("2026-11-23", False), ("2026-11-20", True)])
+def test_only_more_than_five_missing_sessions_count_as_stopped(store, vendor, monkeypatch, last_bar, complete):
+    m = _run_ending_today(store, vendor, monkeypatch, last_bar)
+    assert m.complete is complete, m.incomplete
+
+
+@pytest.mark.parametrize("answers_nothing", [False, True])
+def test_a_stored_series_that_stopped_tops_up_as_complete_today(store, vendor, monkeypatch, answers_nothing):
+    vendor.set(DIV, "STOP", make_bars(START, "2026-11-11", seed=5))
+    pin_clock(monkeypatch, et(2026, 11, 12, 2, 30))
+    _ensure(store, ["STOP"], end="2026-11-11")
+    if answers_nothing:
+        vendor.set(DIV, "STOP", make_bars(START, "2026-11-11", seed=5).iloc[0:0])
+    pin_clock(monkeypatch, et(2026, 12, 1, 20))
+    m = _ensure(store, ["STOP"], end="2026-12-01")
+    assert m.complete, m.incomplete
+    assert store.coverage(DIV, "STOP").last_bar == "2026-11-11"
+
+
+def test_spy_stopped_still_fails_a_run_ending_today(store, vendor, monkeypatch):
+    vendor.set(DIV, "SPY", make_bars(START, "2026-11-11", seed=6))
+    pin_clock(monkeypatch, et(2026, 12, 1, 20))
+    m = _ensure(store, ["SPY"], end="2026-12-01")
+    assert not m.complete
+
+
 def test_failed_page_writes_nothing_and_never_sets_history_exhausted(store, vendor):
     vendor.set(DIV, "AAA", make_bars(START, "2026-11-30"))
     vendor.errors[(DIV, "AAA")] = RuntimeError("strict: page 2 failed")

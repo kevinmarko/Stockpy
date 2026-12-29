@@ -2479,6 +2479,12 @@ def _read_store_bars(
         sub = sub.dropna(how="all")
         if not sub.empty:
             out[ticker] = sub
+    served_through = res.served_through or end_date
+    stopped = [f"{t} (last bar {frame.index.max().date()})" for t, frame in out.items()
+               if eod_bar_store.stopped_updating(frame.index.max(), served_through)]
+    if stopped:
+        logger.warning("_read_store_bars: %d ticker(s) stopped updating before %s; their history is used up to "
+                       "the last bar and nothing after: %s", len(stopped), served_through, ", ".join(stopped))
     return out
 
 

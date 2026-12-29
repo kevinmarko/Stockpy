@@ -94,6 +94,10 @@ from data.fmp_usage import DEFAULT_REFETCH_ALLOWANCE_MB as REFETCH_ALLOWANCE_MB 
 from data import eod_jump_check  # noqa: E402
 #: Sessions of overlap a top-up / seam check re-reads (plan I6).
 OVERLAP_SESSIONS = 5
+#: A series with more than this many sessions missing has stopped, rather than
+#: published late (about a week; the same span ``historical_store`` alerts on for
+#: a frozen primary). See ``stopped_updating``.
+STOPPED_AFTER_SESSIONS = 5
 #: Bars in one weekly audit window (~2.8 KB).
 AUDIT_WINDOW_BARS = 20
 #: How often each symbol-variant is audited.
@@ -424,13 +428,26 @@ def effective_end(end: Any, now_et: Optional[datetime] = None) -> str:
     return session_on_or_before(min(_d(end), last_final_session(now_et).isoformat()))
 
 
-def _covered_through(end: str, frame: pd.DataFrame, now_et: datetime) -> str:
+def stopped_updating(newest_bar: Any, end: str) -> bool:
+    """True when more than ``STOPPED_AFTER_SESSIONS`` sessions up to ``end``
+    have no bar: a series that stopped (a halt, a delisting, a frozen vendor
+    feed), not one whose latest bar is merely late."""
+    return _d(newest_bar) < _shift_sessions(end, -STOPPED_AFTER_SESSIONS)
+
+
+def _covered_through(end: str, frame: pd.DataFrame, now_et: datetime, *, newest: Optional[str] = None) -> str:
     """How far a successful answer for a window ending on ``end`` definitively
     reaches. A past ``end`` with no bar is a definite answer (a halted or
     delisted name, B3). But ``end`` = today's session at/after 16:30 ET may
     simply not be published yet: without the bar, coverage stops at the
-    previous session, so a later run retries (review finding d)."""
+    previous session, so a later run retries (review finding d). That wait
+    does not apply to a series that stopped weeks ago (``stopped_updating``,
+    judged on the newest bar in the answer or ``newest``, the newest one
+    already stored): it would fail every run ending today."""
     if end == now_et.date().isoformat() and pd.Timestamp(end) not in frame.index:
+        known = [_d(x) for x in (frame.index.max() if not frame.empty else None, newest) if x is not None]
+        if known and stopped_updating(max(known), end):
+            return end
         return _shift_sessions(end, -1)
     return end
 
@@ -1295,7 +1312,7 @@ class EodBarStore:
             logger.info("eod bar store: %s %s: FMP answered no bars for %s..%s; stored rows kept, checked "
                         "through %s", cov.symbol, cov.variant, lo, end, end)
             with self._tx(conn):
-                cov.checked_through = _covered_through(end, fetched, ctx.now_et)
+                cov.checked_through = _covered_through(end, fetched, ctx.now_et, newest=cov.last_bar)
                 self._write_cov(conn, cov)
             return
         stored = self._stored(conn, cov.variant, cov.symbol, lo, cov.last_bar)
