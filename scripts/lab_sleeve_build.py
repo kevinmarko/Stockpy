@@ -855,6 +855,10 @@ class SleeveBuilder:
     cost_model: Any = None
     is_trading_day: Optional[le.TradingDayFn] = None
     dry_run: bool = False
+    #: The wall clock, for the mark window only: a pass can run for hours, so
+    #: ``now_utc`` (its start) says nothing about whether the next session has
+    #: opened since. None (tests with an injected ``now_utc``) = ``now_utc``.
+    clock: Optional[Callable[[], datetime]] = None
     #: Run the bar store's job outside bulk hours (CLI ``--force``; the ledger logs it).
     force: bool = False
     open_lab_store: Optional[Callable[..., Any]] = None
@@ -907,6 +911,10 @@ class SleeveBuilder:
             from execution import paper_lab_ledger
 
             self.open_lab_store = paper_lab_ledger.open_lab_store
+
+    def current_time(self) -> datetime:
+        """The later of the pass start and :attr:`clock`, for the mark window."""
+        return self.now_utc if self.clock is None else max(self.now_utc, self.clock())
 
     def emit(self, kind: str, subject: str, detail: str, path: Optional[Path] = None, push: bool = True) -> None:
         self.events.append(le.Event(kind, subject, detail, str(path) if path else None, push=push))
@@ -1189,7 +1197,7 @@ class SleeveBuilder:
                                     cache, match_end=True, job_name="lab_sleeve_build:l4", force=self.force)
         msg = (f"{', '.join(late)} {'has' if len(late) == 1 else 'have'} no finite {end} bar (adjusted and "
                f"as-traded): no L4 target built for either arm (never a smaller book)")
-        if marks_allowed(self.now_utc, nxt):
+        if marks_allowed(self.current_time(), nxt):
             self.emit("retry", "l4", msg + f"; retried on every pass until {nxt}'s session opens")
         else:
             self.emit("error", "l4", msg + f"; {nxt}'s session has opened, so the fill is missed and the "
@@ -1678,7 +1686,7 @@ class SleeveBuilder:
             n = lab_sleeve_store.insert_replay_days(replay_rows)
             if n is None:
                 self.emit("error", "lab", "replay rows not written (lab ledger unavailable)")
-        if not marks_allowed(self.now_utc, nxt):
+        if not marks_allowed(self.current_time(), nxt):
             self.emit("marks_skipped", "lab", f"the {nxt} session has opened, so the positions are no longer "
                                               f"the {e} closing book; no mark for {e}", push=False)
             return
@@ -1821,7 +1829,8 @@ def scheduler_stage(sched: Any, *, force: bool = False) -> List[le.Event]:
     (``force`` only from this CLI's ``--run --force``; the scheduler never forces)."""
     builder = SleeveBuilder(output_dir=sched.output_dir, cache_dir=sched.cache_dir, now_utc=sched.now_utc,
                             candidates_file=sched.candidates_file, exclusions_file=sched.exclusions_file,
-                            db=sched.db, dry_run=sched.dry_run, force=force, prune_caches=sched.prune_caches)
+                            db=sched.db, dry_run=sched.dry_run, force=force, prune_caches=sched.prune_caches,
+                            clock=sched.clock)
     return builder.run()
 
 

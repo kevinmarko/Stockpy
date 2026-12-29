@@ -258,6 +258,20 @@ def test_marks_only_before_the_next_session_opens():
     assert not sb.marks_allowed(datetime(2027, 1, 5, 14, 31, tzinfo=timezone.utc), nxt)   # 09:31 ET
 
 
+def test_the_mark_window_follows_the_wall_clock_on_a_long_pass(tmp_path):
+    """A pass that starts at 02:30 ET and reaches its repeat sleeve run after
+    the open must not mark the post-open book as yesterday's."""
+    start = datetime(2027, 1, 5, 7, 30, tzinfo=timezone.utc)          # 02:30 ET
+    b = sb.SleeveBuilder(output_dir=tmp_path, cache_dir=tmp_path / "c", now_utc=start,
+                         candidates_file=lambda: tmp_path, exclusions_file=lambda: tmp_path)
+    nxt = date(2027, 1, 5)
+    assert sb.marks_allowed(b.current_time(), nxt)                    # no clock: the pass start
+    b.clock = lambda: datetime(2027, 1, 5, 15, 0, tzinfo=timezone.utc)  # 10:00 ET
+    assert not sb.marks_allowed(b.current_time(), nxt)
+    b.clock = lambda: datetime(2000, 1, 1, tzinfo=timezone.utc)         # never earlier than the start
+    assert b.current_time() == start
+
+
 # ---------------------------------------------------------------------------
 # The builder pass (files, write-once, drift, replay, marks)
 # ---------------------------------------------------------------------------

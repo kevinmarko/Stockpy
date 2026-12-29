@@ -696,6 +696,20 @@ class TestMacroKillSwitchCheck:
         result = gate.macro_kill_switch_check(_buy(), RiskContext())
         assert result.passed
 
+    def test_gate_off_still_blocks_a_buy_on_missing_macro_data(self, monkeypatch):
+        """Turning the regime veto off is not permission to buy blind: the
+        paper sleeves rely on this check for missing macro data."""
+        monkeypatch.setattr(settings, "MACRO_REGIME_GATE_ENABLED", False)
+        gate = PreTradeRiskGate()
+        ctx = RiskContext(macro=_macro(kill_switch=True, data_unavailable=True,
+                                       market_regime="RECESSION"))
+        result = gate.macro_kill_switch_check(_buy(), ctx)
+        assert not result.passed
+        assert "macro data unavailable, failing closed" in result.reason
+        assert gate.macro_kill_switch_check(_sell(), ctx).passed
+        measured = RiskContext(macro=_macro(kill_switch=True, vix=35.0))
+        assert gate.macro_kill_switch_check(_buy(), measured).passed
+
     def test_fails_when_data_unavailable_even_with_otherwise_benign_macro(self):
         """End-to-end regression guard: a MacroEconomicDTO whose
         data_unavailable=True forces killSwitch=True by construction (see

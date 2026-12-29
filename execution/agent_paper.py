@@ -837,8 +837,13 @@ class _Cycle:
         # Built after the day's split checks (PaperCorporateActionsStep runs earlier in the cycle).
         held = (await self.books()).arms[PICKS].holdings
         unknown = [h.symbol for h in held if self.split_unknown(h)]
+        rows = packet_rows(dashboard, observe, (h.symbol for h in held))
+        # "No regime veto": candidates use the pre-veto action whenever the arms
+        # skip the macro check and the macro data was measured this cycle.
+        if self.macro is not None and "macro_kill_switch" in self.skip:
+            rows = rules.with_pre_macro_actions(rows)
         packet = await asyncio.to_thread(
-            rules.build_packet, packet_rows(dashboard, observe, (h.symbol for h in held)), held,
+            rules.build_packet, rows, held,
             session=self.session.isoformat(), generated_at=self.wall().astimezone(timezone.utc).isoformat(),
             split_unknown=unknown)
         self.check_go()

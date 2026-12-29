@@ -824,10 +824,12 @@ def test_deadline_passed_during_rate_wait_defers_the_order(paper_env):
 # sw111: missing macro data keeps the macro kill switch on for module orders
 # ---------------------------------------------------------------------------
 
-def test_missing_macro_data_keeps_the_macro_check_for_module_sleeves(paper_env, monkeypatch, tmp_path):
+@pytest.mark.parametrize("gate_enabled", [True, False])
+def test_missing_macro_data_keeps_the_macro_check_for_module_sleeves(
+        paper_env, monkeypatch, tmp_path, gate_enabled):
     from dto_models import MacroEconomicDTO
 
-    monkeypatch.setattr(settings, "MACRO_REGIME_GATE_ENABLED", True, raising=False)
+    monkeypatch.setattr(settings, "MACRO_REGIME_GATE_ENABLED", gate_enabled, raising=False)
     nan = float("nan")
     unavailable = MacroEconomicDTO(yield_curve_10y_2y=nan, high_yield_oas=nan, inflation_rate=nan,
                                    vix_value=nan, sahm_rule_indicator=nan, data_unavailable=True)

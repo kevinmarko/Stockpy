@@ -5359,7 +5359,8 @@ class Settings(BaseSettings):
         description=(
             "When True, MacroEconomicDTO.killSwitch vetoes new BUY orders during "
             "RECESSION/CREDIT EVENT regimes. Set False to let technical signals "
-            "run without macro override (idiosyncratic-volatility hybrid mode)."
+            "run without macro override (idiosyncratic-volatility hybrid mode). Missing "
+            "macro data still blocks."
         ),
     )
 
