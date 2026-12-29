@@ -5058,12 +5058,14 @@ export interface StrategyReportCardPredicted {
 }
 
 export interface StrategyReportCardActual {
+  /** Position round trips: one position closed in several partial fills is one trade. */
   trade_count: number;
-  /** Closed trades with no measurable realized_pnl (missing/NaN). Counted in
-   *  trade_count but excluded from win_rate's denominator and the P&L sums
-   *  (never coerced to a $0 non-win). */
+  /** Trades with no measurable realized_pnl (missing/NaN, on any part of the
+   *  position). Counted in trade_count but excluded from win_rate's denominator
+   *  (never coerced to a $0 non-win). The dollar total and drawdown still use
+   *  every measured close. */
   unmeasured_trade_count: number;
-  // Wins / MEASURED trades.
+  // Winning round trips / MEASURED round trips.
   win_rate: number | null;
   avg_realized_pnl_pct: number | null;
   /**
