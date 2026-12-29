@@ -259,6 +259,8 @@ def _fetch_snapshot(now: datetime, chain_provider: Any, quote_fn: Optional[Calla
                 bid, ask = underlying.get("bid"), underlying.get("ask")
             problem = rules.underlying_quote_problem(price, bid, ask)
             if problem is not None:
+                logger.warning("options shadow: SPY quote rejected (%s): price=%r bid=%r ask=%r marketState=%r",
+                               problem, price, bid, ask, underlying.get("marketState"))
                 return None, [], problem
             header = {
                 "underlying": rules.UNDERLYING, "session_date": today, "fetched_at": now,

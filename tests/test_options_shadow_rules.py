@@ -87,7 +87,7 @@ def test_pick_put_refusals():
         # no substitute strike is taken
         assert r.pick_put(snap([bad, priced(FEB, 695.0, day)]), day, RATE).reason == "unusable_short_quote"
     assert r.pick_put(snap([priced(FEB, 705.0, day)]), day, RATE).reason == "no_strike_at_or_below_spot"
-    assert r.pick_put(snap([priced(FEB, 700.0, day)], spot=None), day, RATE).reason == "no_underlying_price"
+    assert r.pick_put(snap([priced(FEB, 700.0, day)], bid=None), day, RATE).reason == "no_underlying_price"
 
 
 def _chain(today):
@@ -115,9 +115,10 @@ def test_pick_spread_refusals():
     chain = [x for x in _chain(day) if x["strike"] != short - 5]
     assert r.pick_spread(snap(chain), day, RATE).reason == "long_strike_missing"
     # at spot 704 the short strike is just under 0.30, so the long leg does not bracket it
-    short_704 = r.pick_spread(snap(_chain(day), spot=704.0), day, RATE).short_strike
+    at_704 = dict(spot=704.0, bid=703.9, ask=704.1)
+    short_704 = r.pick_spread(snap(_chain(day), **at_704), day, RATE).short_strike
     chain = [dict(x, bid=0.0) if x["strike"] == short_704 - 5 else x for x in _chain(day)]
-    assert r.pick_spread(snap(chain, spot=704.0), day, RATE).reason == "unusable_long_quote"
+    assert r.pick_spread(snap(chain, **at_704), day, RATE).reason == "unusable_long_quote"
     wide = [dict(x, ask=x["ask"] + 50) if x["strike"] == short - 5 else x for x in _chain(day)]
     assert r.pick_spread(snap(wide), day, RATE).reason in {"no_credit_after_fees", "delta_unsolvable"}
     far = [priced(FEB, float(k), day) for k in (625, 630)]
@@ -291,7 +292,27 @@ def test_snapshot_problem_no_two_sided_put_near_spot(quotes):
 
 
 def test_snapshot_problem_needs_an_underlying_price():
-    assert r.snapshot_problem(snap(_chain(SNAP_DAY), spot=None), SNAP_DAY, []) == "no_underlying_price"
+    assert r.snapshot_problem(snap(_chain(SNAP_DAY), ask=None), SNAP_DAY, []) == "no_underlying_price"
+
+
+@pytest.mark.parametrize("last", [690.0, 700.0, 710.0, None])
+def test_strike_and_delta_come_from_the_quote_mid_not_the_last_price(last):
+    """Yahoo's option quotes and SPY bid/ask are delayed, the last price is live (measured 2026-12-29)."""
+    day = date(2027, 1, 13)
+    quotes = _chain(day) + [priced(FEB, 705.0, day)]
+    same, moved = snap(quotes), snap(quotes, spot=last)
+    assert r.pick_put(moved, day, RATE) == r.pick_put(same, day, RATE)
+    assert r.pick_put(moved, day, RATE).short_strike == 700.0
+    assert r.pick_spread(moved, day, RATE) == r.pick_spread(same, day, RATE)
+    assert r.snapshot_problem(moved, day, []) == r.snapshot_problem(same, day, [])
+
+
+def test_quote_spot_keeps_a_strike_equal_to_the_mid():
+    assert r.quote_spot({"underlying_bid": 699.9, "underlying_ask": 700.1}) == pytest.approx(700.0)
+    assert r.quote_spot({"underlying_bid": 700.2, "underlying_ask": 700.1}) is None
+    day = date(2027, 1, 20)
+    pick = r.pick_put(snap([priced(FEB, 700.0, day)], bid=699.9999999999, ask=699.9999999999), day, RATE)
+    assert pick.short_strike == 700.0
 
 
 # -- dividends ----------------------------------------------------------------

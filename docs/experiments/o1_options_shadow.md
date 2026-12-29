@@ -17,7 +17,7 @@ A no-cash shadow book on recorded quotes. No order, no broker, no account, no co
 
 | Arm | Entry | Exit |
 |---|---|---|
-| `put` | Monthly expiry (third Friday, or the Thursday when that Friday is closed) nearest 30 days to expiry, within 21 to 45. Sell the highest strike at or below SPY. | Held to expiry. |
+| `put` | Monthly expiry (third Friday, or the Thursday when that Friday is closed) nearest 30 days to expiry, within 21 to 45. Sell the highest strike at or below SPY (the quote mid, see the 2026-12-29 note). | Held to expiry. |
 | `spread` | Monthly expiry within 30 to 45 days, nearest 37. Sell the put with absolute delta nearest 0.30 (must be 0.20 to 0.40); buy the put $5 lower. Credit after fees must be positive. | Checked once a session: at 21 days or fewer (`time_21dte`), else when the debit to close is at most half the credit (`profit_50`). |
 
 - One open trade per arm. A new one may open the next time the arm is free.
@@ -93,3 +93,16 @@ build would need its own plan and the operator's approval.
   once, when the 24th `put` trade is closed or on 2029-01-31, and covers trades exited up to that day.
 - 2026-12-27 (from a review, before any trade): the read also waits while a trade that expired on or before its cut-off day is
   still unsettled, so its numbers do not depend on the night it runs.
+- 2026-12-29: before any trade, a measurement of the Yahoo data (live Mac, 10:13 to 10:17 ET). SPY's chain `bid`/`ask`
+  and the option quotes ran about 11 to 20 minutes behind `regularMarketPrice`, which was live. Put-call parity on
+  three expiries implied SPY at 738.63 to 738.89 while the last price was 737.14 to 737.19 and Yahoo's bid/ask was
+  738.60/738.62. So the control's fills (SPY bid/ask) and the option fills (option bid/ask) describe the same delayed
+  moment, and no live fallback source for SPY's bid/ask is added: it would price one side of d later than the other.
+- 2026-12-29: rule change before any trade, from the measurement above. SPY for strike selection, the delta (and so
+  the control's share count), and the near-spot check of a snapshot is now the mid of the snapshot's own SPY bid and
+  ask, the same delayed moment as the option quotes, no longer the live last price. The last price is still stored and
+  still used to reject a quote far from it. With SPY 1.4 points apart, the live price moved a 30-day put delta by about
+  0.02 (2 control shares in 45). Picked by the project's coordinating session, not by the operator; it can be changed
+  until entries start on 2027-01-04.
+- 2026-12-29: every SPY snapshot on 2026-12-28 was rejected as `underlying_quote_incomplete` (Yahoo sent no usable bid or
+  ask; which one was not logged). The rejection now logs the price, bid, ask and market state.

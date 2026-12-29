@@ -90,6 +90,14 @@ def usable_sell(bid: Any, ask: Any) -> bool:
     return b is not None and a is not None and 0 < b <= a
 
 
+def quote_spot(snapshot: Mapping[str, Any]) -> Optional[float]:
+    """SPY as of the option quotes: the mid of the snapshot's own bid and ask, or
+    None. Yahoo's bid/ask and option quotes are delayed while its last price is
+    live, so the last price is never used to pick a strike or solve a delta."""
+    bid, ask = snapshot.get("underlying_bid"), snapshot.get("underlying_ask")
+    return (float(bid) + float(ask)) / 2.0 if usable_sell(bid, ask) else None
+
+
 def usable_buy_to_close(ask: Any) -> bool:
     """Buying a short leg back needs only a real ask."""
     a = _finite(ask)
@@ -170,8 +178,8 @@ def snapshot_problem(snapshot: Mapping[str, Any], today: date,
     """Why a fetched chain must not be stored (the caller retries), or None.
     A required (held) expiry before ``today`` is no longer listed and is not
     asked for."""
-    spot = _finite(snapshot.get("underlying_price"))
-    if spot is None or spot <= 0:
+    spot = quote_spot(snapshot)
+    if spot is None:
         return "no_underlying_price"
     listed = {q["expiry"] for q in snapshot.get("quotes", ())}
     if any(e >= today and e not in listed for e in required_expiries):
@@ -204,19 +212,19 @@ def _delta(snapshot: Mapping[str, Any], quote: Mapping[str, Any], today: date, r
     if not usable_sell(quote.get("bid"), quote.get("ask")):
         return None
     mid = (float(quote["bid"]) + float(quote["ask"])) / 2.0
-    return implied_delta(snapshot.get("underlying_price"), float(quote["strike"]),
+    return implied_delta(quote_spot(snapshot), float(quote["strike"]),
                          (quote["expiry"] - today).days / 365.0, mid, "P", r)
 
 
 def pick_put(snapshot: Mapping[str, Any], today: date, r: float) -> Union[Pick, Reason]:
-    spot = _finite(snapshot.get("underlying_price"))
-    if spot is None or spot <= 0:
+    spot = quote_spot(snapshot)
+    if spot is None:
         return Reason("no_underlying_price")
     expiry = _monthly_expiry(snapshot, today, PUT_DTE)
     if expiry is None:
         return Reason("no_monthly_expiry")
     puts = _puts(snapshot, expiry)
-    below = [k for k in puts if k <= spot]
+    below = [k for k in puts if k <= spot + _STRIKE_TOL]
     if not below:
         return Reason("no_strike_at_or_below_spot")
     quote = puts[max(below)]
@@ -256,7 +264,7 @@ def _unpriced_near_target(puts: Mapping[float, Mapping[str, Any]],
 
 
 def pick_spread(snapshot: Mapping[str, Any], today: date, r: float) -> Union[Pick, Reason]:
-    if (_finite(snapshot.get("underlying_price")) or 0) <= 0:
+    if quote_spot(snapshot) is None:
         return Reason("no_underlying_price")
     expiry = _monthly_expiry(snapshot, today, SPREAD_DTE)
     if expiry is None:
