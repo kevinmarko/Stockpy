@@ -73,7 +73,7 @@ def test_evidence_comes_from_the_number_that_sizes_the_buy(monkeypatch, edge, st
     from engine import advisory
 
     monkeypatch.setattr(advisory, "_aggregate_edge", lambda store: edge)
-    got, note = advisory._advice_evidence(_Store())
+    got, note = advisory._advice_evidence(advisory._read_edge(_Store()))
     assert got == status
     assert words in note
 
@@ -85,9 +85,10 @@ def test_an_unreadable_ledger_is_not_proof(monkeypatch):
         raise RuntimeError("ledger down")
 
     monkeypatch.setattr(advisory, "_aggregate_edge", boom)
-    assert advisory._advice_evidence(_Store())[0] == EVIDENCE_UNMEASURED
+    assert advisory._advice_evidence(advisory._read_edge(_Store()))[0] == EVIDENCE_UNMEASURED
 
 
+@pytest.mark.repo_guard
 def test_no_deciding_module_reads_the_headline():
     """Orders, sizing, the paper pipeline and the studies read ``action`` only."""
     from pathlib import Path

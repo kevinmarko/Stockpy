@@ -88,7 +88,7 @@ describe("refetch keeps content mounted / never shows the previous entity", () =
     );
     // Default symbol (AAPL) renders from the mock API.
     await screen.findByText("timeseries_momentum");
-    expect(screen.getByText("BUY")).toBeInTheDocument();
+    expect(screen.getByText("Watch only: not proven")).toBeInTheDocument();
 
     const pending = deferred<SignalBreakdownData>();
     const spy = vi.spyOn(api, "getSignalBreakdown").mockImplementation(() => pending.promise);
@@ -100,7 +100,7 @@ describe("refetch keeps content mounted / never shows the previous entity", () =
     await waitFor(() => expect(spy).toHaveBeenCalledWith("NVDA"));
 
     // In flight for NVDA: AAPL's numbers must be gone, not shown under NVDA.
-    expect(screen.queryByText("BUY")).not.toBeInTheDocument();
+    expect(screen.queryByText("Watch only: not proven")).not.toBeInTheDocument();
     expect(screen.queryByText("timeseries_momentum")).not.toBeInTheDocument();
 
     await act(async () => {
@@ -115,6 +115,6 @@ describe("refetch keeps content mounted / never shows the previous entity", () =
     });
     expect(await screen.findByText("SELL")).toBeInTheDocument();
     expect(screen.getByText("nvda_only_module")).toBeInTheDocument();
-    expect(screen.queryByText("BUY")).not.toBeInTheDocument();
+    expect(screen.queryByText("Watch only: not proven")).not.toBeInTheDocument();
   });
 });

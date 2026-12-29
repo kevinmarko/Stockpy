@@ -20,7 +20,7 @@ function renderScreen(initialEntry = "/signals") {
 describe("SignalBreakdown screen (real mock API)", () => {
   afterEach(() => vi.restoreAllMocks());
 
-  it("renders the module rows and the unproven BUY as "Watch only: not proven"", async () => {
+  it('renders the module rows and the unproven BUY as "Watch only: not proven"', async () => {
     renderScreen();
     expect(await screen.findByText("timeseries_momentum")).toBeInTheDocument();
     expect(screen.getByText("Watch only: not proven")).toBeInTheDocument();

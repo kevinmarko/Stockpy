@@ -248,6 +248,8 @@ def test_symbol_detail_shape_and_values(monkeypatch):
     }
     assert body["identity"] == {
         "sector": "Information Technology", "price": 224.15, "action": "BUY", "shares": 40.0,
+        # Older snapshots carry no wording fields: null, never a guessed headline.
+        "headline": None,
     }
     assert body["advisory"]["conviction"] == 0.72
     assert body["advisory"]["score"] == 96.8
@@ -314,7 +316,7 @@ def test_symbols_compare_shape_and_values(monkeypatch):
     assert [r["symbol"] for r in body["symbols"]] == ["AAPL", "MSFT"]
     aapl = body["symbols"][0]
     assert set(aapl) == {
-        "symbol", "found", "reason", "score", "action", "kelly_target",
+        "symbol", "found", "reason", "score", "action", "headline", "kelly_target",
         "conviction", "garch_vol", "meta_label_composite", "regime_multiplier",
         "score_components", "sector", "sector_pe", "sector_change_pct",
     }

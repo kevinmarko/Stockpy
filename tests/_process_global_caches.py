@@ -299,6 +299,7 @@ _BENIGN_BY_REASON: Dict[str, Tuple[str, ...]] = {
         "data.paper_account_store:_UNPRICED_WARNED",  # log-once per (ET date, symbol set)
     ),
     _PURE_MEMO: (
+        "pipeline.advice_log_step:running_code_version",  # git commit of this checkout, takes no input
         "data.edgar_fundamentals:_cik_cache",  # public SEC ticker map; tests that mock the fetch reset it
         # SQLAlchemy Table objects of the paper-lab sleeve tables: a fixed schema,
         # built once, holding no data and no engine (each call passes its own store).

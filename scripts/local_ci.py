@@ -212,6 +212,7 @@ PYTEST_FINISHED = (0, 1)
 #: maps to. Named here because collecting all of tests/ to select them costs minutes.
 #: tests/test_local_ci.py keeps this list equal to the marked files.
 REPO_GUARD_TESTS = (
+    "tests/test_advice_label.py",
     "tests/test_agent_docs_sync.py",
     "tests/test_claude_artifact_naming.py",
     "tests/test_cnn_lstm_archive_import_smoke.py",
