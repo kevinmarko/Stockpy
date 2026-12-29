@@ -2961,8 +2961,15 @@ with its own `.env` (copied by you; never by an agent):
    sed "s|__STOCKPY_REPO__|$PWD|g" scripts/com.investyo.nightly-local-ci.plist > "$P"
    /usr/libexec/PlistBuddy -c "Add :EnvironmentVariables:NIGHTLY_CI_UPDATE string 1" "$P"
    /usr/libexec/PlistBuddy -c "Add :EnvironmentVariables:NIGHTLY_CI_REPORT_TO string <you>@<mini>" "$P"
+   /usr/libexec/PlistBuddy -c "Delete :ProcessType" "$P"
+   /usr/libexec/PlistBuddy -c "Delete :LowPriorityIO" "$P"
    launchctl load "$P"
    ```
+
+   The two `Delete` lines matter. The template runs the job at macOS background priority so it
+   yields to the daemon on the live Mac. A test-only Mac has no daemon, and at background priority
+   downloads and tests slow down enough for the real-data tests to hit their 10-minute limit
+   (`docs/known_issues/nightly_background_priority_2026_12.md`). `Nice 10` stays.
 
 5. Try one run now, at a time when the mini is not running its own:
 

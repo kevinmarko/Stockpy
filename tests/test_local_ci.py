@@ -158,6 +158,9 @@ class TestStepTable:
         # Skip reasons must reach the log, and f/E must stay: -r replaces the default "fE",
         # and the notifier reads the FAILED/ERROR summary lines.
         assert "-rfEs" in nightly.cmd
+        # A per-test timeout kills the worker silently; the stack dump must fire before it.
+        options = dict(a.split("=", 1) for a in nightly.cmd if "=" in a)
+        assert 0 < int(options["faulthandler_timeout"]) < int(options["--timeout"])
 
     def test_xdist_steps_are_thread_capped_and_the_others_are_not(self):
         """LightGBM starts one OpenMP thread per core in EVERY xdist worker, and OpenBLAS/MKL one
