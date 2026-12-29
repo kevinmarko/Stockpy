@@ -303,9 +303,13 @@ def build_steps(*, python: str, coverage: bool, site_packages: str) -> list[Step
     # -rfEs adds skip reasons (e.g. "Yahoo returned 2 of 9 tickers") to the short summary.
     # Keep f and E: -r replaces pytest's default "fE", and nightly_ci_notify.py names failing
     # tests from the FAILED/ERROR lines.
+    # --timeout-method=thread ends the whole worker process, so a timed-out test reads only as
+    # "worker crashed" with no traceback. faulthandler_timeout prints every thread's stack to
+    # stderr shortly before that, so the log says where the test was stuck.
     nightly = [
         python, "-m", "pytest", "-q", "--tb=short", "-rfEs", "-n", WORKERS_TOKEN,
         "--dist", "loadgroup", "--timeout=600", "--timeout-method=thread",
+        "-o", "faulthandler_timeout=570",
     ]
     if coverage:
         measure = ["--cov", "--cov-report=", "--cov-fail-under=0"]
