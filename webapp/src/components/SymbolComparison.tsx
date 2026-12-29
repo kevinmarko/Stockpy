@@ -17,6 +17,7 @@ import { Toggle } from "./Toggle";
 import { chartAxisLine, chartAxisTick, chartGridProps, chartTooltipStyle } from "./charts";
 import { seriesColor, theme } from "../theme";
 import { fmtNum, fmtPct } from "../format";
+import { shownAction } from "../utils/advice";
 
 // Mirrors the legacy Streamlit Strategy Matrix's hard cap
 // (`gui/panels/strategy_matrix.py::_render_symbol_comparison`'s
@@ -295,7 +296,7 @@ export function SymbolComparison() {
                 <tr>
                   <td style={{ fontWeight: 700 }}>Action</td>
                   {compare.data.symbols.map((s) => (
-                    <td key={s.symbol}>{s.action ?? "—"}</td>
+                    <td key={s.symbol}>{shownAction(s) ?? "—"}</td>
                   ))}
                 </tr>
                 <tr>

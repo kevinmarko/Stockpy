@@ -115,6 +115,7 @@ from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 from settings import settings
 from shared import market_hours
+from shared.advice_label import is_watch_only
 
 try:  # POSIX only; the cross-process outbox lock degrades to the thread lock without it
     import fcntl
@@ -478,6 +479,12 @@ def _short_rationale(rationale: str, max_chars: int = _RATIONALE_MAX_CHARS) -> s
     return rationale[:max_chars].rstrip() + "…"
 
 
+def _shown_action(rec: Any) -> str:
+    """The headline of a watch-only call, else the upper-cased action."""
+    headline = getattr(rec, "headline", None)
+    return str(headline) if is_watch_only(headline) else str(rec.action or "").upper()
+
+
 def _build_action_change_alert(
     rec: Any,
     prev_action: str,
@@ -489,7 +496,10 @@ def _build_action_change_alert(
     score, suggested position size, and a brief rationale excerpt.
     """
     sym: str = rec.symbol
-    curr_action: str = str(rec.action or "").upper()
+    # The wording shown (shared/advice_label.py): an unproven BUY reads "Watch
+    # only: not proven". The watch STATE keeps the raw action, so what counts as
+    # a change is unchanged.
+    curr_action: str = _shown_action(rec)
     title = f"InvestYo 🔄 {sym}: {prev_action} → {curr_action}"
     body_lines = [
         f"{sym}: Action changed {prev_action} → {curr_action}",
@@ -498,6 +508,9 @@ def _build_action_change_alert(
             f"|  Position: {rec.suggested_position_pct * 100:.1f}%"
         ),
     ]
+    note = str(getattr(rec, "evidence_note", "") or "")
+    if note and is_watch_only(getattr(rec, "headline", None)):
+        body_lines.append(f"Why: {note}")
     rat = _short_rationale(getattr(rec, "rationale", "") or "")
     if rat:
         body_lines.append(f"Rationale: {rat}")
@@ -826,7 +839,13 @@ def _evaluate_conviction_above(
     """
     tkey = str(rule.threshold)
     was_above: bool = ps.alerted_conviction_above.get(tkey, False)
-    is_above: bool = float(rec.conviction) >= rule.threshold  # type: ignore[arg-type]
+    # A watch-only call (shared/advice_label.py: no proven edge, or sized at 0%)
+    # is never "high conviction". It is recorded as NOT above, so the alert
+    # still fires once on the day the same call becomes a real BUY.
+    is_above: bool = (
+        float(rec.conviction) >= rule.threshold  # type: ignore[operator]
+        and not is_watch_only(getattr(rec, "headline", None))
+    )
     if is_above and not was_above:
         alerts.append(_build_conviction_alert(rec, rule.threshold, "above", rule))  # type: ignore[arg-type]
     # Update new state regardless — tracks the current condition for next run.

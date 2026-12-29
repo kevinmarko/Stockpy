@@ -239,7 +239,9 @@ reads a gated execution queue the pipeline writes.
   before the study's read: `execution/agent_paper.py`, `docs/experiments/a1_agent_picks.md`,
   `docs/RUNBOOK.md` §3.40) → `DiscoveryWatchlistStep`
   (adds each new scan's candidates to `watchlist.txt` and trims only the names it added, effective
-  next cycle: `pilots/discovery_watchlist_sync.py`) → `StateSnapshotStep`.
+  next cycle: `pilots/discovery_watchlist_sync.py`) → `AdviceLogStep` (saves every BUY/SELL/HOLD
+  once per session to `advice_calls` for the advice scorecard; measurement only,
+  `docs/RUNBOOK.md` §3.42) → `StateSnapshotStep`.
   Two more **separate paper ledgers** sit beside the main account. The paper lab's sleeves trade the lab
   ledger: its own database file (`LOCAL_DATA_ROOT/paper_lab.db`) and cash ($100,000, $5,000 per
   arm), opened only through `execution/paper_lab_ledger.py`; the main store refuses `lab/` ids and

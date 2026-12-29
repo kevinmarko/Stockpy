@@ -2558,6 +2558,32 @@ once to `OUTPUT_DIR/lab_studies/f4_point_skill_replay.json`. Add it to the study
 the live ledger (about July or August 2027), compare the sign of each model's live gain with the replay's.
 A flip is a reason to look for a bug, not a new verdict. No script does this.
 
+### 3.42 The advice scorecard (2026-12-29)
+
+Every full cycle saves its BUY / SELL / HOLD calls once per session, and the weekday 18:15 job
+(`com.investyo.daily-rule-evidence`) fills what the stock and SPY did 5, 20 and 60 sessions later. No new schedule,
+package or key is needed. How it works: `docs/architecture/simulation-eval-reporting.md`, "Advice scorecard".
+
+**Check that it is logging** (after one full cycle):
+
+```bash
+sqlite3 ~/.stockpy_local/quant_platform.db \
+  "select session_date, action, headline, count(*) from advice_calls group by 1, 2, 3 order by 1 desc limit 12;"
+```
+
+**Check the outcomes** without writing anything: `python scripts/fill_advice_outcomes.py --dry-run`.
+
+| You see | Why | Do |
+|---|---|---|
+| No rows after a full cycle | `ADVICE_LOG_ENABLED` off, or a synthetic, dry-run or failed-advisory cycle | Look for `Advice log` in the daemon log |
+| `Advice log skipped: the NYSE calendar is unavailable` | The `holidays` package is missing | Reinstall `requirements.txt` |
+| `top_up_waiting` stays above 0 | More names than one run may fetch (80) left the universe | Nothing: the next runs take turns |
+| Every BUY reads "Watch only: not proven" | The paper trades show no edge yet, or there are too few | Nothing: that is the finding |
+
+**Turn it off:** `ADVICE_LOG_ENABLED=false` and restart the daemon. The headline has no switch.
+**Undo it:** revert the PR. The two tables are new and nothing else reads them; to remove them too, back up the
+database, then `drop table advice_calls; drop table advice_settings;`. **Size:** roughly 50 to 100 MB a year (an estimate).
+
 ## 4. Contacts
 
 | Role | Contact | Notes |

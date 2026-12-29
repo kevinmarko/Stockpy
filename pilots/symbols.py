@@ -34,6 +34,7 @@ import logging
 from typing import Any, Dict, List, Optional
 
 from settings import settings
+from shared.advice_label import advice_headline
 
 from pilots import catalog, scoring
 
@@ -68,6 +69,21 @@ def _clean_str(value: Any) -> Optional[str]:
         return None
     s = str(value).strip()
     return s or None
+
+
+def _headline(sig: dict, action: Optional[str]) -> Optional[str]:
+    """The words to show for ``action`` (``shared/advice_label.py``): the cycle's
+    own ``advisory_headline`` for the advisory action, the same rule applied to the
+    raw signal action otherwise. None when the snapshot carries no evidence (written
+    before the headline existed), so a reader falls back to ``action``."""
+    evidence = _clean_str(sig.get("advisory_evidence_status"))
+    if action is None or evidence is None:
+        return None
+    if action == _clean_str(sig.get("advisory_action")):
+        stored = _clean_str(sig.get("advisory_headline"))
+        if stored:
+            return stored
+    return advice_headline(action, evidence)
 
 
 def _clean_price(value: Any) -> Optional[float]:
@@ -122,7 +138,7 @@ def find_signal(snapshot: Any, ticker: str) -> Optional[dict]:
 # ---------------------------------------------------------------------------
 
 def list_universe(snapshot: Any) -> List[dict]:
-    """Return ``[{"symbol", "action"}]`` for every ticker the latest snapshot
+    """Return ``[{"symbol", "action", "headline"}]`` for every ticker the latest snapshot
     tracks, sorted by symbol.
 
     The tracked universe is exactly the snapshot's ``signals[]`` (held positions
@@ -130,7 +146,8 @@ def list_universe(snapshot: Any) -> List[dict]:
     symbol resolves to a real ``GET /symbols/{ticker}`` detail page (no dead-end
     suggestions). ``action`` is the holding-aware ``advisory_action`` when present,
     else the raw signal ``action``, else ``None`` (never fabricated — CONSTRAINT
-    #4); it only decorates the autocomplete row. Symbols are upper-cased and
+    #4); it only decorates the autocomplete row, shown as ``headline`` when there
+    is one (:func:`_headline`). Symbols are upper-cased and
     de-duplicated (first entry wins for ``action``). ``[]`` on a cold start (no
     snapshot) or a malformed snapshot. Never raises (CONSTRAINT #6).
     """
@@ -140,7 +157,7 @@ def list_universe(snapshot: Any) -> List[dict]:
         signals = snapshot.get("signals") or []
         if not isinstance(signals, list):
             return []
-        seen: Dict[str, Optional[str]] = {}
+        seen: Dict[str, dict] = {}
         for sig in signals:
             if not isinstance(sig, dict):
                 continue
@@ -148,8 +165,8 @@ def list_universe(snapshot: Any) -> List[dict]:
             if not symbol or symbol in seen:
                 continue
             action = _clean_str(sig.get("advisory_action")) or _clean_str(sig.get("action"))
-            seen[symbol] = action
-        return [{"symbol": s, "action": seen[s]} for s in sorted(seen)]
+            seen[symbol] = {"symbol": symbol, "action": action, "headline": _headline(sig, action)}
+        return [seen[s] for s in sorted(seen)]
     except Exception as exc:  # noqa: BLE001 — never raises (CONSTRAINT #6)
         logger.debug("list_universe failed: %s", exc)
         return []
@@ -209,6 +226,8 @@ def list_recommendations(snapshot: Any, limit: int = 25) -> List[dict]:
             picks.append({
                 "symbol": symbol,
                 "action": action,
+                "headline": _headline(sig, action),
+                "evidence_note": _clean_str(sig.get("advisory_evidence_note")),
                 "conviction": cf(sig.get("advisory_conviction")),
                 "score": cf(sig.get("score")),
                 "buy_range": _clean_str(sig.get("buy_range")),
@@ -310,10 +329,13 @@ def symbol_detail(
                 "sector": _clean_str(sig.get("sector")),
                 "price": _clean_price(sig.get("price")),  # non-positive → None
                 "action": _clean_str(sig.get("action")),  # raw signal action
+                "headline": _headline(sig, _clean_str(sig.get("action"))),
                 "shares": cf(sig.get("shares")),           # 0.0 kept (genuine "hold none")
             },
             "advisory": {
                 "action": _clean_str(sig.get("advisory_action")),  # holding-aware overlay
+                "headline": _headline(sig, _clean_str(sig.get("advisory_action"))),
+                "evidence_note": _clean_str(sig.get("advisory_evidence_note")),
                 "conviction": cf(sig.get("advisory_conviction")),
                 "position_pct": cf(sig.get("advisory_position_pct")),
                 "rationale": _clean_str(sig.get("advisory_rationale")),
@@ -462,6 +484,7 @@ def compare_symbols(snapshot: Any, tickers: List[str]) -> Dict[str, Any]:
                     ),
                     "score": None,
                     "action": None,
+                    "headline": None,
                     "kelly_target": None,
                     "conviction": None,
                     "garch_vol": None,
@@ -479,12 +502,14 @@ def compare_symbols(snapshot: Any, tickers: List[str]) -> Dict[str, Any]:
                 modules.update(components.keys())
             sector = _clean_str(sig.get("sector"))
             snap = sector_snapshots.get(sector) if sector else None
+            action = _clean_str(sig.get("advisory_action")) or _clean_str(sig.get("action"))
             rows.append({
                 "symbol": symbol,
                 "found": True,
                 "reason": None,
                 "score": cf(sig.get("score")),
-                "action": _clean_str(sig.get("advisory_action")) or _clean_str(sig.get("action")),
+                "action": action,
+                "headline": _headline(sig, action),
                 "kelly_target": cf(sig.get("kelly_target")),
                 "conviction": cf(sig.get("advisory_conviction")),
                 "garch_vol": cf(sig.get("garch_vol")),

@@ -83,6 +83,8 @@ RESETTABLE: Tuple[ProcessCache, ...] = (
     # (today, output_dir) / (since), not by the DB or settings a test redirects.
     ProcessCache("pilots.rule_studies", "_cache", "container", None),
     ProcessCache("pilots.entry_decisions", "_cache", "container", None),
+    # The advice scorecard payload, built from whatever log the test pointed at.
+    ProcessCache("pilots.advice_scorecard", "_cache", "container", None),
     # GET /strategy/experiments: 30 s cache of M1's closed-trade rows, keyed by db_url only.
     # GET /readiness 60 s TTL cache (pilots.readiness.cached_readiness): the payload is
     # derived from the test-redirected paper DB, but the key (a single slot) does not
@@ -297,6 +299,7 @@ _BENIGN_BY_REASON: Dict[str, Tuple[str, ...]] = {
         "data.paper_account_store:_UNPRICED_WARNED",  # log-once per (ET date, symbol set)
     ),
     _PURE_MEMO: (
+        "pipeline.advice_log_step:running_code_version",  # git commit of this checkout, takes no input
         "data.edgar_fundamentals:_cik_cache",  # public SEC ticker map; tests that mock the fetch reset it
         # SQLAlchemy Table objects of the paper-lab sleeve tables: a fixed schema,
         # built once, holding no data and no engine (each call passes its own store).

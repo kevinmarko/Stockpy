@@ -40,6 +40,7 @@ import type { DiagnosticCard, DiagnosticsIndex, ExperimentDetail, ExperimentsSna
   BrokerageLoginJob,
   BrokerageRefreshResult,
   BrokerageStatus,
+  AdviceScorecard,
   CalibrationSummary,
   ControlStatus,
   CronStatus,
@@ -563,6 +564,7 @@ const liveApi = {
   // ---- Recommendation Tracking & Calibration (default pilots base, :8602) ----
   getCalibrationSummary: (horizon = 30) =>
     http<CalibrationSummary>(`/calibration/summary?horizon=${horizon}`),
+  getAdviceScorecard: () => http<AdviceScorecard>("/calibration/advice-scorecard"),
   getEdgeByStrategy: () =>
     http<EdgeByStrategy>("/calibration/edge-by-strategy"),
   logDecision: (body: DecisionCreateRequest) =>

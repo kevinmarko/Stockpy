@@ -14,6 +14,7 @@ import { TabGuide } from "../components/TabGuide";
 import { fmtNum } from "../format";
 import { pnlColor, theme } from "../theme";
 import { exportCsv } from "../utils/csv";
+import { isWatchOnly, shownAction } from "../utils/advice";
 
 const DASH = "—";
 
@@ -84,11 +85,14 @@ function Breakdown({ d }: { d: SignalBreakdownData }) {
       <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(120px, 1fr))", gap: "var(--s-2-5)", marginBottom: "var(--s-4)" }}>
         <Tile
           label="Action"
-          value={<span style={{ color: actionColor(d.action) }}>{d.action ?? DASH}</span>}
+          value={<span style={{ color: isWatchOnly(d) ? theme.textSecondary : actionColor(d.action) }}>{shownAction(d) ?? DASH}</span>}
         />
         <Tile label="Conviction" value={d.conviction == null ? DASH : fmtNum(d.conviction, 2)} />
         <Tile label="Blended score" value={d.final_score == null ? DASH : fmtNum(d.final_score, 0)} />
       </div>
+      {d.evidence_note && isWatchOnly(d) && (
+        <p style={{ color: theme.textMuted, fontSize: "var(--t-caption)", margin: "0 0 var(--s-3)" }}>{d.evidence_note}</p>
+      )}
 
       {modules.length === 0 ? (
         <div className="empty" style={{ padding: "var(--s-6)" }}>

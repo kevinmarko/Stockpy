@@ -4,6 +4,7 @@ import { useApi } from "../hooks/useApi";
 import type { RiskGateBlockEntry, SymbolDetail } from "../api/types";
 import { Loading, Tile } from "./ui";
 import { fmtNum, fmtPct, timeAgo } from "../format";
+import { shownAction } from "../utils/advice";
 
 interface TickerDrawerProps {
   symbol: string;
@@ -119,7 +120,7 @@ export function TickerDrawer({ symbol, onClose }: TickerDrawerProps) {
                 Advisory Snapshot
               </h3>
               <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "var(--s-2)" }}>
-                <Tile label="Action" value={data.advisory.action ?? "—"} />
+                <Tile label="Action" value={shownAction(data.advisory) ?? "—"} />
                 <Tile label="Score" value={data.advisory.score == null ? "—" : fmtNum(data.advisory.score, 2)} />
                 <Tile label="Price" value={data.identity.price == null ? "—" : `$${fmtNum(data.identity.price, 2)}`} />
                 <Tile label="Conviction" value={data.advisory.conviction == null ? "—" : fmtNum(data.advisory.conviction, 2)} />

@@ -806,6 +806,7 @@ ALLOWED_KEYS: tuple[str, ...] = (
     "PAPER_PIPELINE_MAX_RUNUP_20D",  # float — withhold main_pipeline paper BUYs whose ROC_20 is above this, 0 = off
     "PAPER_PIPELINE_SKIP_REGIME_GATES",  # bool — main_pipeline paper orders skip the HMM/macro regime vetoes (2026-11-23)
     "ENTRY_DECISION_LOG_ENABLED",  # bool — record every main_pipeline paper BUY candidate (taken/skipped) to entry_decisions (2026-11-23)
+    "ADVICE_LOG_ENABLED",  # bool — save every BUY/SELL/HOLD call to advice_calls for the advice scorecard (2026-12-29)
     "RISK_GATE_VALIDATION_OWNER_ENABLED",  # bool — withhold main_pipeline paper BUYs unless the live config's validation passes (2026-11-21); DANGEROUS_KEYS member
     "PAPER_CORPORATE_ACTIONS_ENABLED",  # bool — paper splits/dividends ledger, once per ET session (2026-11-25)
     "PAPER_CA_SPLIT_CALENDAR_ENABLED",  # bool — paper-lab split calendar gate: skip redundant per-symbol /splits calls (2026-12-03)

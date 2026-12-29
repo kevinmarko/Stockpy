@@ -67,6 +67,7 @@ from pathlib import Path
 from typing import Any
 
 from settings import settings
+from shared.advice_label import is_watch_only
 
 logger = logging.getLogger(__name__)
 
@@ -376,6 +377,12 @@ def summarize_run(result: Any) -> str:
         f"Signals : BUY={buys}  HOLD={holds}  SELL={sells}",
     ]
 
+    # A BUY with no proven edge, or sized at 0%, is something to watch, not to act
+    # on (shared/advice_label.py), so it is counted here and left out of the top 3.
+    n_watch = sum(1 for r in recs if is_watch_only(getattr(r, "headline", None)))
+    if n_watch:
+        lines.append(f"Watch   : {n_watch} of the BUYs are watch only (not proven, or sized at 0%)")
+
     if errors:
         err_preview = ", ".join(
             f"{e.get('symbol', '?')} @ {e.get('stage', '?')}"
@@ -390,6 +397,7 @@ def summarize_run(result: Any) -> str:
     actionable = [
         r for r in recs
         if getattr(r, "action", "HOLD") in ("BUY", "SELL")
+        and not is_watch_only(getattr(r, "headline", None))
     ]
     actionable.sort(key=lambda r: getattr(r, "conviction", 0.0), reverse=True)
     top3 = actionable[:3]

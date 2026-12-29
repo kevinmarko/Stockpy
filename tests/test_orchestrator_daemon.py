@@ -1760,6 +1760,7 @@ class TestMainBodyStepSelection(unittest.TestCase):
                 "AgentPaperStep",
                 # Watchlist add/trim from the discovery scan; applies next cycle.
                 "DiscoveryWatchlistStep",
+                "AdviceLogStep",
                 "StateSnapshotStep",
             ],
         )

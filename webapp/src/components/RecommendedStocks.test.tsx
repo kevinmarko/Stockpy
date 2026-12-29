@@ -244,4 +244,53 @@ describe("RecommendedStocks (real mock API)", () => {
       screen.getByText(/No BUY-rated recommendations/)
     ).toBeInTheDocument();
   });
+
+  it("shows an unproven BUY as watch only, with why, and never as a BUY", async () => {
+    render(
+      <MemoryRouter>
+        <RecommendedStocks />
+      </MemoryRouter>
+    );
+    const row = await screen.findByTestId("rec-row-NVDA");
+    expect(row).toHaveTextContent("Watch only: not proven");
+    expect(row).not.toHaveTextContent("STRONG BUY");
+    expect(screen.getAllByTitle(/don't show an edge/).length).toBeGreaterThan(0);
+    expect(screen.getByText(/to watch, not to buy yet/)).toBeInTheDocument();
+    // How past calls did sits right above the list.
+    expect(await screen.findByTestId("advice-track-record")).toHaveTextContent(/right 13 of 24 times over 5 days/);
+  });
+
+  it("keeps saying BUY for a proven call and for an older snapshot with no headline", async () => {
+    const base = { conviction: 0.5, score: 50, buy_range: null, sector: null, price: null };
+    vi.spyOn(api, "getRecommendations").mockResolvedValue({
+      recommendations: [
+        { symbol: "AAPL", action: "BUY", headline: "BUY", ...base },
+        { symbol: "MSFT", action: "BUY", ...base },
+      ],
+      count: 2,
+      as_of: null,
+      reason: null,
+    });
+    render(
+      <MemoryRouter>
+        <RecommendedStocks />
+      </MemoryRouter>
+    );
+    expect(await screen.findByTestId("rec-row-AAPL")).toHaveTextContent("BUY");
+    expect(screen.getByTestId("rec-row-MSFT")).toHaveTextContent("BUY");
+    expect(screen.getByText(/current BUY picks/)).toBeInTheDocument();
+  });
+
+  it("shows no track record when the scorecard can't be read", async () => {
+    vi.spyOn(api, "getAdviceScorecard").mockResolvedValue({
+      calls_logged: null, actions: null, reason: "The advice log could not be read.", generated_at: "",
+    });
+    render(
+      <MemoryRouter>
+        <RecommendedStocks />
+      </MemoryRouter>
+    );
+    await screen.findByTestId("rec-row-NVDA");
+    expect(screen.queryByTestId("advice-track-record")).toBeNull();
+  });
 });

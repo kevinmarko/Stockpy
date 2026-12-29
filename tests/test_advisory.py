@@ -2078,3 +2078,63 @@ class TestUnknownCostBasis:
         rec = self._evaluate(average_cost=80.0, forecast=101.0)
         assert rec.key_indicators["unrealized_pl_pct"] == pytest.approx(25.0)
         assert rec.action == "HOLD"
+
+
+class TestAdviceHeadline:
+    """The words shown for a call (shared/advice_label.py) follow the measured edge
+    and never change the call."""
+
+    def _evaluate(self, signal, score, kelly):
+        from engine.advisory import evaluate
+        from transactions_store import TransactionsStore
+
+        with patch("engine.advisory.ProcessingEngine") as pe, \
+             patch("engine.advisory.ForecastingEngine") as fe, \
+             patch("engine.advisory.GarchVolatilityEstimator") as toe, \
+             patch("engine.advisory.StrategyEngine") as se, \
+             patch("engine.advisory.aggregate_kelly_lower_bound", return_value=kelly):
+            pe.return_value.calculate_technical_metrics.return_value = {"TEST": {**_MOCK_TECH}}
+            fe.return_value.generate_forecast.return_value = {"Forecast_30": 110.0}
+            toe.return_value.estimate_gjr_garch_volatility.return_value = 0.18
+            toe.return_value.estimate_gjr_garch_volatility_term_structure.return_value = {
+                h: 0.18 for h in (1, 10, 30, 60, 90)}
+            se.return_value.evaluate_security.return_value = {
+                "Action Signal": signal, "Score": score, "Kelly Target": 0.05,
+                "Regime_Multiplier": 1.0, "Meta_Label_Composite": 1.0,
+            }
+            return evaluate(
+                symbol="TEST", position=None, market=_make_market_provider(price=100.0, bars=_make_bars(252, 100.0)),
+                snapshot=_make_account_snapshot(), transactions_store=TransactionsStore(db_url="sqlite:///:memory:"),
+            )
+
+    def test_buy_with_a_proven_edge_says_buy(self):
+        rec = self._evaluate("STRONG BUY", 80, (0.04, 80, 80, "k"))
+        assert (rec.action, rec.headline, rec.evidence_status) == ("BUY", "BUY", "proven")
+        assert rec.suggested_position_pct > 0
+        assert rec.evaluated_price == pytest.approx(100.0)
+
+    @pytest.mark.parametrize("kelly, status", [
+        ((0.0, 80, 80, "k"), "no_edge"),
+        ((float("nan"), 12, 12, "k"), "unmeasured"),
+    ])
+    def test_buy_without_one_says_watch_only_and_stays_a_buy(self, kelly, status):
+        rec = self._evaluate("STRONG BUY", 80, kelly)
+        assert (rec.action, rec.headline, rec.evidence_status) == ("BUY", "Watch only: not proven", status)
+        assert rec.evidence_note
+
+    @pytest.mark.parametrize("signal, score", [("SELL", 20), ("HOLD", 50)])
+    def test_sell_and_hold_keep_their_words(self, signal, score):
+        rec = self._evaluate(signal, score, (0.0, 80, 80, "k"))
+        assert rec.headline == rec.action != "BUY"
+
+    @pytest.mark.parametrize("signal, score", [("STRONG BUY", 80), ("SELL", 20), ("HOLD", 50)])
+    def test_the_label_changes_no_other_field(self, signal, score):
+        import dataclasses
+
+        seen = []
+        for status in ("proven", "no_edge", "unmeasured"):
+            with patch("engine.advisory._advice_evidence", return_value=(status, status)):
+                rec = self._evaluate(signal, score, (0.04, 80, 80, "k"))
+            seen.append(repr({f.name: getattr(rec, f.name) for f in dataclasses.fields(rec)
+                              if f.name not in ("headline", "evidence_status", "evidence_note")}))
+        assert seen[0] == seen[1] == seen[2]

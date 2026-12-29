@@ -46,6 +46,14 @@ from sizing.kelly import (
     MIN_TRADES_REQUIRED,
     post_cutover_scale_in,
 )
+from shared.advice_label import (
+    EVIDENCE_UNMEASURED,
+    HEADLINE_NO_SIZE,
+    NO_SIZE_NOTE,
+    advice_headline,
+    classify_edge,
+    evidence_note,
+)
 from sizing.vol_target import KELLY_CAP_TAG_SUFFIX, cold_start_vol_target_weight
 
 # Advisory's own single-name ceiling (CONFIG["max_single_position_pct"]) is a
@@ -639,6 +647,17 @@ class Recommendation:
     # queue places only "live_quote", so the default must not claim it.
     price_source: str = "unavailable"
     price_as_of: Optional[str] = None
+    # Advice scorecard (2026-12-29): the words to SHOW for ``action``, and why
+    # (shared/advice_label.py). ``action`` itself is untouched and stays the only
+    # field any decision reads; these are display/record only. ``evidence_status``
+    # is "proven" | "no_edge" | "unmeasured", from the same Kelly lower bound
+    # Step 10 sizes with. ``evaluated_price`` is ``current_price`` as this call
+    # used it, for the advice log (deliberately NOT named ``current_price``:
+    # execution/queue_builder.py::_decision_price would start preferring it).
+    headline: str = ""
+    evidence_status: Optional[str] = None
+    evidence_note: str = ""
+    evaluated_price: Optional[float] = None
 
 
 # Stable tags for Recommendation.forecast_effects (forecasting rebuild F6a).
@@ -1748,12 +1767,15 @@ def evaluate(
     sizing_binding_constraint: Optional[str] = None
     advisory_size_pre_regime: float = float("nan")
     advisory_sizing_unmeasured: float = 0.0
+    # Read once: the BUY size here and the headline below use the same answer.
+    _edge = _read_edge(resolved_store)
     if final_action == "BUY":
         advisory_size_pre_regime, sizing_was_capped, sizing_binding_constraint = (
             _compute_kelly_sizing_detailed(
                 garch_vol=garch_vol,
                 transactions_store=resolved_store,
                 max_pct=CONFIG["max_single_position_pct"],
+                edge=_edge,
             )
         )
         # Compose through the paper pipeline's own sizing pipeline
@@ -2048,6 +2070,12 @@ def evaluate(
 
     strategy_name = _derive_strategy_name(raw_signal, score, macro_dto.market_regime, partial_flags)
 
+    # Display only (shared/advice_label.py): decided after, and read by, no rule above.
+    _evidence_status, _evidence_note = _advice_evidence(_edge)
+    _headline = advice_headline(final_action, _evidence_status, suggested_position_pct)
+    if _headline == HEADLINE_NO_SIZE:
+        _evidence_note = NO_SIZE_NOTE
+
     _score_components_raw = strategy_out.get("Score_Components")
     score_components_out: Optional[Dict[str, float]] = (
         {k: round(float(v), 6) for k, v in _score_components_raw.items()}
@@ -2085,6 +2113,10 @@ def evaluate(
         # fired above, built from the same flags (decision-neutral).
         price_source=price_source,
         price_as_of=price_as_of,
+        headline=_headline,
+        evidence_status=_evidence_status,
+        evidence_note=_evidence_note,
+        evaluated_price=float(current_price),
         forecast_effects=tuple(
             tag for tag, fired in (
                 (FORECAST_EFFECT_CASE_A_EXIT, _case_a_fired),
@@ -2112,6 +2144,7 @@ def _fallback_hold(symbol: str, reason: str) -> Recommendation:
         key_indicators={"score": float("nan")},
         data_quality="PARTIAL",
         price_source="unavailable",
+        headline="HOLD",
     )
 
 
@@ -2157,6 +2190,41 @@ def _default_fund_dto(symbol: str) -> FundamentalDataDTO:
     return FundamentalDataDTO.unavailable(symbol, company_name=symbol)
 
 
+def _aggregate_edge(transactions_store: Any) -> Tuple[float, int, int, str]:
+    """``aggregate_kelly_lower_bound`` with this path's own CONFIG fraction/cap,
+    memoized once per (store, inputs) inside ``sizing_cycle_cache()``."""
+    return cached_cycle_value(
+        transactions_store,
+        aggregate_kelly_memo_key(fraction=CONFIG["kelly_fraction"], cap=CONFIG["kelly_cap"]),
+        lambda: aggregate_kelly_lower_bound(
+            cached_closed_trades(transactions_store),
+            fraction=CONFIG["kelly_fraction"],
+            cap=CONFIG["kelly_cap"],
+        ),
+    )
+
+
+def _read_edge(transactions_store: Any) -> Optional[Tuple[float, int, int, str]]:
+    """``_aggregate_edge``, or None when the ledger cannot be read. Never raises
+    (CONSTRAINT #6). ``evaluate`` reads it once and hands the same answer to the
+    BUY size and the headline."""
+    try:
+        return _aggregate_edge(transactions_store)
+    except Exception as exc:  # noqa: BLE001 -- unknown evidence is not proof
+        logger.warning("advisory: the measured edge is unavailable -- %s", exc)
+        return None
+
+
+def _advice_evidence(edge: Optional[Tuple[float, int, int, str]]) -> Tuple[str, str]:
+    """``(evidence_status, evidence_note)`` for the headline. An unreadable
+    ledger (None) is "unmeasured", never "proven"."""
+    if edge is None:
+        return EVIDENCE_UNMEASURED, evidence_note(EVIDENCE_UNMEASURED)
+    lower, n_sample, _n_all, _tag = edge
+    status = classify_edge(lower)
+    return status, evidence_note(status, n_sample, MIN_TRADES_REQUIRED)
+
+
 def _compute_kelly_sizing(
     garch_vol: Optional[float],
     transactions_store: Optional[Any],
@@ -2194,9 +2262,11 @@ def _compute_kelly_sizing_detailed(
     garch_vol: Optional[float],
     transactions_store: Optional[Any],
     max_pct: float,
+    edge: Optional[Tuple[float, int, int, str]] = None,
 ) -> Tuple[float, bool, Optional[str]]:
     """Returns ``(final_pct, was_capped, binding_constraint)`` -- see
     ``_compute_kelly_sizing`` for the position-size contract and parameters.
+    ``edge`` is an already-read ``_aggregate_edge`` result; None reads it here.
 
     ``was_capped`` / ``binding_constraint`` are new guardrail telemetry
     (``Recommendation.sizing_was_capped`` / ``.sizing_binding_constraint``)
@@ -2237,14 +2307,8 @@ def _compute_kelly_sizing_detailed(
         # PAPER_PIPELINE_PROBE_FLOOR_AFTER_KELLY, lives in main_orchestrator's
         # paper order loop and never reaches this path.)
         # Computed once per (store, inputs) inside sizing_cycle_cache(), not per symbol.
-        raw, n_sample, n_all, kelly_tag = cached_cycle_value(
-            transactions_store,
-            aggregate_kelly_memo_key(fraction=CONFIG["kelly_fraction"], cap=CONFIG["kelly_cap"]),
-            lambda: aggregate_kelly_lower_bound(
-                cached_closed_trades(transactions_store),
-                fraction=CONFIG["kelly_fraction"],
-                cap=CONFIG["kelly_cap"],
-            ),
+        raw, n_sample, n_all, kelly_tag = (
+            edge if edge is not None else _aggregate_edge(transactions_store)
         )
         if not math.isnan(raw):
             return _clamp_and_report(raw, max_pct, path_tag=kelly_tag, kelly_cap=CONFIG["kelly_cap"])

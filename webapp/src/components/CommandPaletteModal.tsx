@@ -16,6 +16,7 @@ import { Button } from "./ui";
 import { api } from "../api/client";
 import { loadUniverse } from "./universeCache";
 import { useNavItems, HUB_SECTIONS, SECTION_LABEL, SECTION_ROUTE } from "../navigation";
+import { shownAction } from "../utils/advice";
 
 interface CommandPaletteModalProps {
   isOpen: boolean;
@@ -391,7 +392,7 @@ export function CommandPaletteModal({
                   <OmniRow
                     key={t.symbol}
                     label={t.symbol}
-                    sublabel={t.action ? `Tracked · ${t.action}` : "Inspect ticker details, signals & risk blocks"}
+                    sublabel={t.action ? `Tracked · ${shownAction(t)}` : "Inspect ticker details, signals & risk blocks"}
                     onClick={() => goTicker(t.symbol)}
                   />
                 ))}

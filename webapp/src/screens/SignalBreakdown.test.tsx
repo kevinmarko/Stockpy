@@ -20,10 +20,11 @@ function renderScreen(initialEntry = "/signals") {
 describe("SignalBreakdown screen (real mock API)", () => {
   afterEach(() => vi.restoreAllMocks());
 
-  it("renders the module rows and the BUY action for the default symbol", async () => {
+  it('renders the module rows and the unproven BUY as "Watch only: not proven"', async () => {
     renderScreen();
     expect(await screen.findByText("timeseries_momentum")).toBeInTheDocument();
-    expect(screen.getByText("BUY")).toBeInTheDocument();
+    expect(screen.getByText("Watch only: not proven")).toBeInTheDocument();
+    expect(screen.queryByText("BUY")).toBeNull();
   });
 
   it("a module with a null score renders '—', never a fabricated 0", async () => {

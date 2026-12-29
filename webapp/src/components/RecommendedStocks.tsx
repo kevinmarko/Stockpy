@@ -20,7 +20,9 @@ import { useApi } from "../hooks/useApi";
 import { EmptyState, ErrorState, Loading, Input, Select, Table } from "./ui";
 import { fmtNum, fmtPct, timeAgo } from "../format";
 import { theme } from "../theme";
+import { AdviceTrackRecord } from "./AdviceTrackRecord";
 import { ExplainTickerButton } from "./ExplainTickerButton";
+import { isWatchOnly, shownAction } from "../utils/advice";
 
 const features = tableFeatures({
   columnVisibilityFeature,
@@ -61,6 +63,9 @@ export function RecommendedStocks({
   const [globalFilter, setGlobalFilter] = useState("");
   const [sectorFilter, setSectorFilter] = useState<string>("All");
   const [minConviction, setMinConviction] = useState<string>("0");
+
+  const picks = data?.recommendations ?? [];
+  const allWatchOnly = picks.length > 0 && picks.every(isWatchOnly);
 
   const sectors = useMemo(() => {
     if (!data?.recommendations) return [];
@@ -113,17 +118,18 @@ export function RecommendedStocks({
               <ExplainTickerButton symbol={r.symbol} />
               {r.action && (
                 <span
+                  title={r.evidence_note ?? undefined}
                   style={{
                     fontSize: "var(--t-micro)",
                     fontWeight: 700,
-                    color: theme.growth,
-                    background: "rgba(16,185,129,0.12)",
+                    color: isWatchOnly(r) ? theme.textSecondary : theme.growth,
+                    background: isWatchOnly(r) ? theme.surface3 : "rgba(16,185,129,0.12)",
                     padding: "1px 6px",
                     borderRadius: "var(--r-2xs)",
                     whiteSpace: "nowrap",
                   }}
                 >
-                  {r.action}
+                  {shownAction(r)}
                 </span>
               )}
             </div>
@@ -233,9 +239,13 @@ export function RecommendedStocks({
       <div className="drag-handle" style={{ padding: "var(--s-3)", borderBottom: `1px solid rgba(255, 255, 255, 0.08)` }}>
         <h2 style={{ fontSize: "var(--t-subhead)", margin: "0 0 var(--s-1)" }}>Recommended stocks</h2>
         <p style={{ margin: "0", fontSize: "var(--t-body)", color: theme.textMuted }}>
-          The platform's current BUY picks, ranked by conviction. From the latest pipeline run
+          {allWatchOnly
+            ? "The stocks Stockpy rates highest, ranked by conviction: to watch, not to buy yet."
+            : "The platform's current BUY picks, ranked by conviction."}{" "}
+          From the latest pipeline run
           {data && ` (${timeAgo(data.as_of)})`}.
         </p>
+        <AdviceTrackRecord action="BUY" />
       </div>
       
       <div style={{ padding: "var(--s-3)", flex: 1, overflow: "auto" }}>

@@ -102,6 +102,10 @@ export const GLOSSARY: Record<string, GlossaryValue> = {
     "The platform recommends; you decide. It is in advisory mode by default — no order is ever sent to a broker automatically. Every action signal and size is informational.",
   "action signal":
     "The system's recommendation for each ticker: STRONG BUY, BUY, HOLD, RISK REDUCE, or AVOID. Purely informational — act on your own judgment.",
+  "watch only":
+    "What Stockpy shows instead of BUY when it can't back the call up. 'Watch only: not proven' means its own finished paper trades don't show an edge once luck is allowed for, or there are too few of them to tell. 'Watch only: sized at 0%' means the edge is there but this cycle's risk checks give the call no size. High-conviction alerts don't fire for either.",
+  "advice scorecard":
+    "The record of Stockpy's own advice. Every BUY, SELL and HOLD is saved the day it's made, then checked against SPY 5, 20 and 60 trading days later. A BUY is right when the stock beat SPY, a SELL when it did worse, a HOLD when nothing was missed. Repeat calls on one stock count once per window. Under 30 separate calls or 10 separate periods it reads 'not enough data yet'.",
   conviction:
     "A score between 0 and 1 for how confident the system is in a recommendation. A conviction of 0.80 is NOT a promise of an 80% win rate — it reflects certainty, which the Calibration screen lets you verify empirically.",
   calibration:
@@ -386,8 +390,10 @@ export const TAB_HELP: Record<string, TabHelp> = {
   calibration: {
     title: "Calibration",
     description:
-      "The 'did our actual calls work?' honesty surface: model confidence vs. real outcomes, your decisions vs. the model's baseline, and post-trade excursion quality. Under-populated bins read 'insufficient data' — never a fabricated win rate.",
+      "The 'did our actual calls work?' honesty surface: every past call scored against SPY, model confidence vs. real outcomes, your decisions vs. the model's baseline, and post-trade excursion quality. Under-populated bins read 'insufficient data' — never a fabricated win rate.",
     keyConcepts: [
+      "advice scorecard",
+      "watch only",
       "conviction",
       "calibration",
       "reliability diagram",

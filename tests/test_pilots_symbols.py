@@ -92,11 +92,12 @@ class TestSymbolDetail:
         assert symbol_detail(snapshot, "aapl")["symbol"] == "AAPL"
 
     def test_identity_group_exact(self, snapshot):
-        # identity carries EXACTLY these four keys (no score, no symbol).
+        # identity carries EXACTLY these keys (no score, no symbol).
         assert symbol_detail(snapshot, "AAPL")["identity"] == {
             "sector": "Information Technology",
             "price": pytest.approx(224.15),
             "action": "BUY",
+            "headline": None,  # the fixture predates the evidence fields
             "shares": pytest.approx(40.0),
         }
 
@@ -328,33 +329,33 @@ class TestListUniverse:
     def test_row_shape(self, snapshot):
         rows = list_universe(snapshot)
         for r in rows:
-            assert set(r) == {"symbol", "action"}
+            assert set(r) == {"symbol", "action", "headline"}
 
     def test_action_prefers_advisory_action_over_raw_action(self):
         # advisory_action and action disagree → advisory_action (holding-aware
         # overlay) wins, matching symbol_detail's precedence.
         snap = {"signals": [{"symbol": "AAPL", "advisory_action": "HOLD", "action": "BUY"}]}
-        assert list_universe(snap) == [{"symbol": "AAPL", "action": "HOLD"}]
+        assert list_universe(snap) == [{"symbol": "AAPL", "action": "HOLD", "headline": None}]
 
     def test_action_falls_back_to_raw_action(self):
         snap = {"signals": [{"symbol": "AAPL", "action": "BUY"}]}
-        assert list_universe(snap) == [{"symbol": "AAPL", "action": "BUY"}]
+        assert list_universe(snap) == [{"symbol": "AAPL", "action": "BUY", "headline": None}]
 
     def test_action_null_when_neither_present(self):
         # Honest null (CONSTRAINT #4) — never a fabricated default like "HOLD".
         snap = {"signals": [{"symbol": "AAPL"}]}
-        assert list_universe(snap) == [{"symbol": "AAPL", "action": None}]
+        assert list_universe(snap) == [{"symbol": "AAPL", "action": None, "headline": None}]
 
     def test_dedupes_symbol_first_entry_wins(self):
         snap = {"signals": [
             {"symbol": "AAPL", "action": "BUY"},
             {"symbol": "aapl", "action": "SELL"},  # case-insensitive dup, later entry
         ]}
-        assert list_universe(snap) == [{"symbol": "AAPL", "action": "BUY"}]
+        assert list_universe(snap) == [{"symbol": "AAPL", "action": "BUY", "headline": None}]
 
     def test_uppercases_and_strips(self):
         snap = {"signals": [{"symbol": "  nvda  ", "action": "BUY"}]}
-        assert list_universe(snap) == [{"symbol": "NVDA", "action": "BUY"}]
+        assert list_universe(snap) == [{"symbol": "NVDA", "action": "BUY", "headline": None}]
 
     def test_skips_blank_and_malformed_signal_entries(self):
         snap = {"signals": [
@@ -365,7 +366,7 @@ class TestListUniverse:
             123,
             {"symbol": "MSFT", "action": "HOLD"},
         ]}
-        assert list_universe(snap) == [{"symbol": "MSFT", "action": "HOLD"}]
+        assert list_universe(snap) == [{"symbol": "MSFT", "action": "HOLD", "headline": None}]
 
     def test_cold_start_empty(self):
         assert list_universe(None) == []
@@ -394,13 +395,16 @@ class TestListRecommendations:
         rows = list_recommendations(snapshot)
         assert rows, "fixture has BUYs"
         for r in rows:
-            assert set(r) == {"symbol", "action", "conviction", "score", "buy_range", "sector", "price"}
+            assert set(r) == {"symbol", "action", "headline", "evidence_note", "conviction", "score", "buy_range",
+                              "sector", "price"}
 
     def test_values_are_carried_through(self, snapshot):
         nvda = list_recommendations(snapshot)[0]
         assert nvda == {
             "symbol": "NVDA",
             "action": "BUY",
+            "headline": None,
+            "evidence_note": None,
             "conviction": 0.88,
             "score": 118.4,
             "buy_range": "Buy Zone: $118.00 - $126.00",
@@ -494,7 +498,7 @@ class TestCompareSymbols:
         assert len(result["symbols"]) == 2
         for row in result["symbols"]:
             assert set(row) == {
-                "symbol", "found", "reason", "score", "action", "kelly_target",
+                "symbol", "found", "reason", "score", "action", "headline", "kelly_target",
                 "conviction", "garch_vol", "meta_label_composite",
                 "regime_multiplier", "score_components",
                 "sector", "sector_pe", "sector_change_pct",

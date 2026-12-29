@@ -417,7 +417,8 @@ class TestMacroKillSwitchPassthrough:
 # daemon the primary agentic writer, the orchestrator writer emits them too --
 # but only when StateSnapshotStep passes the cycle's recommendations
 # (primary), so off/shadow snapshots are unchanged.
-PRIMARY_MODE_SIGNAL_FIELDS = ("garch_vol", "suggested_exit_pct", "advisory_forecast_effects")
+PRIMARY_MODE_SIGNAL_FIELDS = ("garch_vol", "suggested_exit_pct", "advisory_forecast_effects",
+                              "advisory_headline", "advisory_evidence_status", "advisory_evidence_note")
 
 
 class TestPrimaryModeAdvisoryFields:

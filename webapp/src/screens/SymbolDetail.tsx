@@ -32,6 +32,8 @@ import { seriesColor, theme } from "../theme";
 import { useState } from "react";
 import type { DecisionEntry } from "../api/types";
 import ActiveTraderLadder from "../components/ActiveTraderLadder";
+import { isWatchOnly, shownAction } from "../utils/advice";
+import { AdviceTrackRecord } from "../components/AdviceTrackRecord";
 
 /** News sentiment (FinBERT, ~[-1,1]) → colored bullish/neutral/bearish badge. */
 function NewsBadge({ value }: { value: number | null }) {
@@ -316,7 +318,7 @@ export function SymbolDetail() {
           </h1>
           <div style={{ display: "flex", gap: "var(--s-2)", alignItems: "center" }}>
             {identity.sector && <span className="chip">{identity.sector}</span>}
-            <ActionBadge action={identity.action} />
+            <ActionBadge action={shownAction(identity)} />
             <span style={{ fontSize: "var(--t-caption)", color: theme.textMuted }}>
               as of {timeAgo(data.as_of)}
             </span>
@@ -373,7 +375,7 @@ export function SymbolDetail() {
             </div>
             <div style={{ padding: "var(--s-3)", flex: 1, overflow: "auto" }}>
         <div className="list">
-          <StatRow label="Recommendation" value={<ActionBadge action={advisory.action} />} />
+          <StatRow label="Recommendation" value={<ActionBadge action={shownAction(advisory)} />} />
           <StatRow
             label="Conviction"
             value={fmtPct(advisory.conviction, 0, { fromFraction: true })}
@@ -388,6 +390,12 @@ export function SymbolDetail() {
           />
           <StatRow label="Score" value={fmtNum(advisory.score, 1)} />
         </div>
+            {advisory.evidence_note && isWatchOnly(advisory) && (
+              <p data-testid="advice-evidence-note" style={{ color: theme.textSecondary, fontSize: "var(--t-caption)", lineHeight: 1.5, margin: "var(--s-2) 0 0" }}>
+                {advisory.evidence_note}
+              </p>
+            )}
+            <AdviceTrackRecord action={advisory.action} />
             {advisory.rationale && (
               <p style={{ color: theme.textSecondary, fontSize: 13.5, lineHeight: 1.5, marginTop: "var(--s-3)" }}>
                 {advisory.rationale}
@@ -461,7 +469,7 @@ export function SymbolDetail() {
               <div className="list">
                 <StatRow label="Sector" value={identity.sector ?? "—"} />
                 <StatRow label="Price" value={fmtUsd(identity.price)} />
-                <StatRow label="Signal action" value={<ActionBadge action={identity.action} />} />
+                <StatRow label="Signal action" value={<ActionBadge action={shownAction(identity)} />} />
                 <StatRow
                   label="Shares held"
                   value={identity.shares == null ? "—" : fmtNum(identity.shares, 0)}
