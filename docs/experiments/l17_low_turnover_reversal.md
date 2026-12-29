@@ -163,3 +163,6 @@ De Groot, Huij and Zhou, "Another Look at Trading Costs and Short-Term Reversal 
      verdict): it keeps its positions and its days stay in the paper comparison, and L17 neither stops nor waits. On those days
      the control is not following its weekly rule, so a paper read that contains any must say how many.
   5. "Return, beta and alpha against `lab/control/random`" is computed for both arms, as against equal weight.
+- 2026-12-29 (backtest read, frozen by scripts/lab_scheduler.py): `python -m scripts.lab_backtest --study l17 --freeze`, data 2005-01-01 to 2026-12-28, comparison from 2005-04-05. Frozen file: `/Users/kevinlee/.stockpy_local/output/lab_studies/l17_low_turnover_reversal_backtest.json`.
+  d_t mean 1.79%/yr, one-sided p 0.0665, n 5468; gate: losers pass, patient_losers pass.
+  Guards: Holm fail, lottery fail (exploratory input, not an adoption).
