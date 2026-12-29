@@ -61,6 +61,8 @@ _REGISTRY_HEADER = """\
 # Lists production models with their paths, training metadata, and CPCV validation metrics.
 # Updated automatically by the monthly retraining job scripts/retrain_models.py
 # (scheduled via the launchd plist scripts/com.investyo.monthly-retrain.plist).
+# A row changes only when a retrain wins the champion/challenger check
+# (ml/model_promotion.py); a new model that loses is saved under ml_models/challengers/.
 #
 # Fields
 # ------

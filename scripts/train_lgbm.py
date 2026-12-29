@@ -50,7 +50,8 @@ if str(_REPO_ROOT) not in sys.path:
 
 from ml.feature_engineering import FEATURE_COLUMNS  # noqa: E402
 from ml.lgbm_ranker import LGBMCrossSectionalRanker  # noqa: E402
-from ml.registry_io import update_model_metrics  # noqa: E402
+from ml import model_promotion  # noqa: E402
+from ml.registry_io import compute_deployable, update_model_metrics  # noqa: E402
 from ml.training_data import build_training_panel as _shared_build_training_panel  # noqa: E402
 from validation.metrics import (  # noqa: E402
     deflated_sharpe_ratio,
@@ -581,13 +582,25 @@ def run_training(
     historical_store=None,
     confirm_shared_write: bool = False,
     force_admission: bool = False,
+    force_promote: bool = False,
 ) -> dict:
     """End-to-end: build panel, train, CPCV-validate, persist, update registry.
 
     ``force_admission`` runs the live path's FMP bar store job outside bulk
     hours (CLI ``--force``; FMP PR 4).
 
-    Returns a summary dict: {dsr, pbo, n_train, deployable, model_path}.
+    Champion/challenger check (``ml/model_promotion.py``, 2026-12-29): before
+    anything is written, the new model's CPCV DSR/PBO are compared with the
+    current ``lgbm_ranker`` registry row. When the new model loses, it is
+    saved under ``<models dir>/challengers/`` (never read by
+    ``load_latest()``) and the registry row is left untouched; when nothing
+    trained and a measured model is live, nothing is written at all. Every
+    decision is appended to ``<models dir>/promotion_log.jsonl``.
+    ``force_promote`` (CLI ``--force-promote``) puts the new model live anyway.
+
+    Returns a summary dict: {dsr, pbo, n_train, n_dates, deployable,
+    model_path, mean_oos_sharpe, promoted, promotion}. ``promoted`` says
+    whether this run's model went live; ``promotion`` is the decision.
     An explicit ``data_engine`` (any object with ``fetch_technical_raw``) can be
     injected for tests; otherwise ``offline`` selects the synthetic engine and
     the default selects the live ``DataEngine``.
@@ -696,16 +709,80 @@ def run_training(
     metrics = compute_cpcv_metrics(panel)
     dsr, pbo = metrics["dsr"], metrics["pbo"]
 
-    # 5. Persist model (only if it actually trained — no fabricated artifact)
+    # 5. Champion/challenger check (ml/model_promotion.py): decide BEFORE
+    # anything is written whether this run may replace the live model.
+    trained = ranker._model is not None
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d")
+    import ml.lgbm_ranker as _lgbm_mod
+
+    models_dir = save_path.parent if save_path is not None else Path(_lgbm_mod._MODELS_DIR)
+    file_name = save_path.name if save_path is not None else f"lgbm_{stamp}.pkl"
+    decision = model_promotion.evaluate(
+        _MODEL_KEY,
+        models_dir=models_dir,
+        registry_path=registry_path,
+        challenger_dsr=dsr if trained else None,
+        challenger_pbo=pbo if trained else None,
+        challenger_artifact=file_name if trained else None,
+        force=force_promote,
+    )
+    logger.info("Promotion check: %s", model_promotion.describe(_MODEL_KEY, decision))
+
+    if not trained and not decision.promote:
+        # Nothing trained and a measured champion is live: leave its pickle and
+        # registry row exactly as they are (this used to null the row while
+        # the old pickle stayed live).
+        logger.warning(
+            "Model did not train (empty/insufficient panel) — no artifact written; "
+            "the current model and its registry row are left unchanged."
+        )
+        model_promotion.append_promotion_log(models_dir, _MODEL_KEY, decision, saved_to=None)
+        return {
+            "dsr": dsr,
+            "pbo": pbo,
+            "n_train": 0,
+            "n_dates": panel.n_dates,
+            "deployable": False,
+            "model_path": None,
+            "mean_oos_sharpe": metrics.get("mean_oos_sharpe"),
+            "promoted": False,
+            "promotion": decision.as_dict(),
+        }
+
+    # 6. Persist model (only if it actually trained — no fabricated artifact).
+    # A challenger that lost goes to <models_dir>/challengers/, which the live
+    # loader never reads, and the registry row is left untouched.
     model_saved = False
-    if ranker._model is not None:
-        save_path = ranker.save(save_path)
+    if trained:
+        if decision.promote:
+            save_path = ranker.save(save_path)
+        else:
+            save_path = ranker.save(model_promotion.challenger_path(models_dir, file_name))
         model_saved = True
         logger.info("Model persisted to %s", save_path)
     else:
         logger.warning("Model did not train (empty/insufficient panel) — no artifact written.")
+    model_promotion.append_promotion_log(
+        models_dir, _MODEL_KEY, decision,
+        saved_to=str(save_path) if model_saved else None,
+    )
 
-    # 6. Update registry (deployable gate derived inside registry_io)
+    if not decision.promote:
+        return {
+            "dsr": dsr,
+            "pbo": pbo,
+            "n_train": len(panel.X),
+            "n_dates": panel.n_dates,
+            # The challenger's own verdict; the registry row still describes
+            # the champion that stays live.
+            "deployable": compute_deployable(dsr, pbo),
+            "model_path": str(save_path),
+            "mean_oos_sharpe": metrics.get("mean_oos_sharpe"),
+            "promoted": False,
+            "promotion": decision.as_dict(),
+        }
+
+    # 7. Update registry (deployable gate derived inside registry_io)
     trained_date = (
         datetime.now(timezone.utc).strftime("%Y-%m-%d") if model_saved else None
     )
@@ -742,6 +819,8 @@ def run_training(
         "deployable": entry["deployable"],
         "model_path": str(save_path) if model_saved else None,
         "mean_oos_sharpe": metrics.get("mean_oos_sharpe"),
+        "promoted": model_saved,
+        "promotion": decision.as_dict(),
     }
 
 
@@ -760,6 +839,9 @@ def _parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     p.add_argument("--force", action="store_true",
                    help="Run the FMP bar store's admitted job outside bulk hours "
                         "(20:00-04:00 ET weekdays).")
+    p.add_argument("--force-promote", action="store_true",
+                   help="Put the new model live even when the champion/challenger "
+                        "check would keep the current one (ml/model_promotion.py).")
     return p.parse_args(argv)
 
 
@@ -786,6 +868,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             # run_training()'s own docstring for why this guard exists).
             confirm_shared_write=True,
             force_admission=args.force,
+            force_promote=args.force_promote,
         )
     except NotAdmitted as exc:
         logger.error("FMP bar store job refused before any request (%s); nothing trained. "
@@ -806,6 +889,9 @@ def main(argv: Optional[list[str]] = None) -> int:
     print(f"  mean OOS Sharpe:{summary['mean_oos_sharpe']}")
     print(f"  deployable:     {summary['deployable']}")
     print(f"  model_path:     {summary['model_path']}")
+    promotion = summary.get("promotion") or {}
+    verdict = "promoted (now live)" if summary.get("promoted") else "kept the current model"
+    print(f"  promotion:      {verdict} ({promotion.get('reason')})")
     return 0
 
 

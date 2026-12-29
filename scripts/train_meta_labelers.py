@@ -80,6 +80,8 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
+import ml.meta_labeling as _meta_mod  # noqa: E402
+from ml import model_promotion  # noqa: E402
 from ml.meta_labeling import MetaLabeler, build_meta_label_target  # noqa: E402
 from ml.triple_barrier import apply_triple_barrier, cusum_filter, get_volatility  # noqa: E402
 from ml.meta_bootstrap import META_LABELED_SIGNAL_IDS, check_feature_compatibility  # noqa: E402
@@ -932,6 +934,20 @@ def compute_cpcv_metrics(
 # 3. Registry write — converged onto ml.registry_io.update_model_metrics
 # ---------------------------------------------------------------------------
 
+def _registry_target(registry_path: Optional[Path]) -> Optional[Path]:
+    """The registry file a row update (and the champion read) goes to.
+
+    An explicit ``registry_path`` wins; otherwise a test's monkeypatched
+    module-level ``_REGISTRY_PATH``; otherwise None (the shared, merged
+    registry resolved by ``ml.registry_io``).
+    """
+    if registry_path is not None:
+        return registry_path
+    if _REGISTRY_PATH != _DEFAULT_REGISTRY_PATH:
+        return _REGISTRY_PATH
+    return None
+
+
 def _update_registry_row(
     signal_id: str,
     *,
@@ -959,9 +975,7 @@ def _update_registry_row(
     at call time (so tests can monkeypatch it). Returns True on success, False
     (and a logged warning) on any failure — never raises (dead-letter).
     """
-    target_path: Optional[Path] = registry_path
-    if target_path is None and _REGISTRY_PATH != _DEFAULT_REGISTRY_PATH:
-        target_path = _REGISTRY_PATH
+    target_path = _registry_target(registry_path)
 
     model_key = f"meta_labeler_{signal_id}"
     try:
@@ -1001,8 +1015,18 @@ def train_signal(
     registry_path: Optional[Path] = None,
     models_dir: Optional[Path] = None,
     force_admission: bool = False,
+    force_promote: bool = False,
 ) -> Optional[Path]:
     """Train and persist a MetaLabeler for ``signal_id``.
+
+    Champion/challenger check (``ml/model_promotion.py``, 2026-12-29): when
+    ``update_registry`` is set, the new model's CPCV DSR/PBO are compared with
+    the current ``meta_labeler_<signal_id>`` row before anything is saved. A
+    new model that loses is saved under ``<models dir>/challengers/`` (never
+    read by ``MetaLabeler.load_latest``), the registry row is left untouched,
+    and that path is returned. Every decision is appended to
+    ``<models dir>/promotion_log.jsonl``. ``force_promote`` (CLI
+    ``--force-promote``) puts the new model live anyway.
 
     ``force_admission`` runs the FMP bar store's admitted job outside bulk
     hours (CLI ``--force``); a refusal raises ``NotAdmitted``.
@@ -1087,18 +1111,10 @@ def train_signal(
         )
         return None
 
-    try:
-        if models_dir is not None:
-            stamp = datetime.now(timezone.utc).strftime("%Y%m%d")
-            path = labeler.save(Path(models_dir) / f"meta_{signal_id}_{stamp}.pkl")
-        else:
-            path = labeler.save()
-    except Exception as exc:
-        logger.warning("Meta-labeler %r save failed (%s).", signal_id, exc)
-        return None
-
     # Real CPCV out-of-sample validation over the SAME event set the model was
     # fit on (dead-letter: honest None on failure/too-few-events → non-deployable).
+    # Computed BEFORE saving so the champion/challenger check below knows the
+    # outcome before any file lands in the live models dir.
     cpcv = compute_cpcv_metrics(
         X, y_primary, y_barrier,
         event_dates=event_times["date"], t1=event_times["t1"],
@@ -1108,6 +1124,52 @@ def train_signal(
         "Meta-labeler %r CPCV: dsr=%s pbo=%s mean_oos_sharpe=%s",
         signal_id, cpcv_dsr, pbo, cpcv.get("mean_oos_sharpe"),
     )
+
+    model_key = f"meta_labeler_{signal_id}"
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d")
+    file_name = f"meta_{signal_id}_{stamp}.pkl"
+    target_models_dir = Path(models_dir) if models_dir is not None else Path(_meta_mod._MODELS_DIR)
+
+    # Champion/challenger check (ml/model_promotion.py). Only a run that
+    # updates the registry is checked: the row is what describes the live
+    # champion, and a run that leaves it alone keeps its old behavior.
+    decision = None
+    if update_registry:
+        decision = model_promotion.evaluate(
+            model_key,
+            models_dir=target_models_dir,
+            registry_path=_registry_target(registry_path),
+            challenger_dsr=cpcv_dsr,
+            challenger_pbo=pbo,
+            challenger_artifact=file_name,
+            force=force_promote,
+        )
+        logger.info("Promotion check: %s", model_promotion.describe(model_key, decision))
+    promote = decision is None or decision.promote
+
+    try:
+        if not promote:
+            path = labeler.save(model_promotion.challenger_path(target_models_dir, file_name))
+        elif models_dir is not None:
+            path = labeler.save(Path(models_dir) / file_name)
+        else:
+            path = labeler.save()
+    except Exception as exc:
+        logger.warning("Meta-labeler %r save failed (%s).", signal_id, exc)
+        if decision is not None:
+            model_promotion.append_promotion_log(target_models_dir, model_key, decision, saved_to=None)
+        return None
+
+    if decision is not None:
+        model_promotion.append_promotion_log(
+            target_models_dir, model_key, decision, saved_to=str(path),
+        )
+    if not promote:
+        logger.info(
+            "Meta-labeler %r: the current model stays live; the new one was saved "
+            "to %s and the registry row is unchanged.", signal_id, path,
+        )
+        return path
 
     if update_registry:
         # Provenance: the training window spans the union of the price panel's
@@ -1181,6 +1243,12 @@ def main(argv: Optional[List[str]] = None) -> int:
         action="store_true",
         help="Run the FMP bar store's admitted job outside bulk hours (20:00-04:00 ET weekdays).",
     )
+    parser.add_argument(
+        "--force-promote",
+        action="store_true",
+        help="Put each new model live even when the champion/challenger check "
+             "would keep the current one (ml/model_promotion.py).",
+    )
     args = parser.parse_args(argv)
 
     logging.basicConfig(
@@ -1202,6 +1270,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 lookback_days=args.lookback_days,
                 seed=args.seed,
                 force_admission=args.force,
+                force_promote=args.force_promote,
             )
         except NotAdmitted as exc:
             logger.error("FMP bar store job refused before any request (%s); nothing trained. "

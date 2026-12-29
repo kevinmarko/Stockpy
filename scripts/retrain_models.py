@@ -71,6 +71,7 @@ from scripts._bootstrap import bootstrap  # noqa: E402
 bootstrap()
 
 from ml.meta_bootstrap import META_LABELED_SIGNAL_IDS  # noqa: E402
+from ml.model_promotion import CHALLENGER_DIRNAME  # noqa: E402
 from ml.registry_io import load_registry  # noqa: E402
 from scripts.train_lgbm import _DEFAULT_TICKERS, run_training  # noqa: E402
 from scripts.train_meta_labelers import train_signal  # noqa: E402
@@ -91,6 +92,10 @@ class ModelResult:
     model_key: str
     ok: bool
     error: Optional[str] = None
+    # Champion/challenger outcome (ml/model_promotion.py): True when the new
+    # model went live, False when the current one was kept, None when no new
+    # model was produced (skipped run or crash).
+    promoted: Optional[bool] = None
 
 
 @dataclass
@@ -178,7 +183,17 @@ def retrain_all(
             summary.get("dsr"), summary.get("pbo"),
             summary.get("n_train"), summary.get("deployable"),
         )
-        report.results.append(ModelResult(_LGBM_MODEL_KEY, ok=True))
+        # None when no model was produced (nothing to promote or keep).
+        promoted = summary.get("promoted") if summary.get("model_path") else None
+        if promoted is False:
+            logger.warning(
+                "LGBM ranker: the current model stays live (%s).",
+                (summary.get("promotion") or {}).get("reason"),
+            )
+        report.results.append(ModelResult(
+            _LGBM_MODEL_KEY, ok=True,
+            promoted=promoted,
+        ))
     except Exception as exc:  # noqa: BLE001 — dead-letter: record + continue
         logger.error("LGBM ranker retraining CRASHED (%s) — continuing.", exc,
                      exc_info=True)
@@ -199,14 +214,22 @@ def retrain_all(
                 models_dir=save_dir,
                 force_admission=True,  # FMP PR 4: see the LGBM call above
             )
+            promoted: Optional[bool] = None
             if path is None:
                 logger.warning(
                     "Meta-labeler %r not retrained (insufficient data / skipped) "
                     "— not an error.", signal_id,
                 )
+            elif Path(path).parent.name == CHALLENGER_DIRNAME:
+                promoted = False
+                logger.warning(
+                    "Meta-labeler %r: the current model stays live; the new one "
+                    "is at %s.", signal_id, path,
+                )
             else:
+                promoted = True
                 logger.info("Meta-labeler %r retrained → %s", signal_id, path)
-            report.results.append(ModelResult(model_key, ok=True))
+            report.results.append(ModelResult(model_key, ok=True, promoted=promoted))
         except Exception as exc:  # noqa: BLE001 — dead-letter: record + continue
             logger.error("Meta-labeler %r retraining CRASHED (%s) — continuing.",
                          signal_id, exc, exc_info=True)
@@ -224,8 +247,13 @@ def _print_summary(report: RetrainReport, registry_path: Optional[Path] = None) 
     for res in report.results:
         entry = models.get(res.model_key, {})
         if res.ok:
+            outcome = {
+                True: "new model promoted",
+                False: "kept the current model (new one in challengers/)",
+                None: "no new model",
+            }[res.promoted]
             print(
-                f"  {res.model_key}: "
+                f"  {res.model_key}: {outcome}; live row: "
                 f"trained_date={entry.get('trained_date')} "
                 f"dsr={entry.get('cpcv_dsr')} "
                 f"pbo={entry.get('pbo')} "
