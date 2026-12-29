@@ -1,7 +1,7 @@
 # The second Mac's nightly report got "No route to host" (2026-12-28)
 
-**Status: cause reproduced and the change is in place, not yet verified from the second Mac's
-launchd job. macOS's reason for blocking it is not confirmed.**
+**Status: fixed (#1844). On 2026-12-29 the new script, run from a launchd job on the second Mac,
+reported `nightly report: sent`. macOS's reason for blocking the old way is not confirmed.**
 
 ## Symptom
 
