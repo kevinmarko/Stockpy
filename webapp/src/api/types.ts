@@ -5444,6 +5444,8 @@ export interface RetrospectiveSnapshot {
   conviction?: number | null;
   macro_regime?: string | null;
   signal_score?: number | null;
+  // The 30-day forecast PRICE in dollars (execution/trade_context.py's
+  // Forecast_30), not a return.
   raw_forecast?: number | null;
   key_indicators_json?: string | null;
   // The real wire key is `decision_rationale` (pilots/retrospective_

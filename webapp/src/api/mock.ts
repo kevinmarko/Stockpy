@@ -9136,7 +9136,7 @@ export const MOCK_RETROSPECTIVE_TRADES: RetrospectiveTradeRecord[] = [
       conviction: 0.85,
       macro_regime: "BULLISH_TREND",
       signal_score: 0.78,
-      raw_forecast: 0.045,
+      raw_forecast: 156.75,
       key_indicators_json: JSON.stringify({ rsi: 58.2, macd: 1.45, adx: 28.6 }),
       decision_rationale: null,
     },

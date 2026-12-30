@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { Modal } from "./Modal";
 import { api } from "../api/client";
-import { fmtPct } from "../format";
+import { fmtPct, fmtUsd } from "../format";
 import { theme } from "../theme";
 import type { RetrospectiveTradeRecord } from "../api/types";
 import {
@@ -492,9 +492,7 @@ export function RetrospectiveDetailModal({
                     <div>
                       <div style={{ fontSize: 11, color: theme.textMuted }}>Horizon Forecast</div>
                       <div style={{ fontSize: 15, fontWeight: 600, color: theme.textPrimary, marginTop: 2 }}>
-                        {trade.snapshot.raw_forecast != null
-                          ? `${(trade.snapshot.raw_forecast * 100).toFixed(1)}%`
-                          : "—"}
+                        {fmtUsd(trade.snapshot.raw_forecast)}
                       </div>
                     </div>
                     <div>

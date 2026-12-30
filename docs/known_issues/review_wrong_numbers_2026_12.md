@@ -46,3 +46,12 @@ read-side rule, so rows already stored are repaired too and nothing is rewritten
 without an exact origin price and reference close stores the same post-split price in both columns, so
 it cannot be told apart. The price-return report (`convention_actual_sql`, `squared_error_raw`) still
 reads the raw value and has the same fault: not changed here.
+
+## 3. Trade detail showed the 30-day forecast price as a percent
+
+**What went wrong.** `raw_forecast` is a dollar price (`execution/trade_context.py`, `Forecast_30`). The
+trade detail pop-up multiplied it by 100 and added "%": $185.42 read "18542.0%". The mock data and the
+test used a fraction, so the test was green.
+
+**Fix.** `webapp/src/components/RetrospectiveDetailModal.tsx` shows it in dollars; the mock, the test and
+the type comment now say it is a price. Display only.
