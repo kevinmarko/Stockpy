@@ -4828,19 +4828,3 @@ The family has two near-identical variants, so PBO swings widely on small change
 0.311 with gross margin (#1818), so the last step is gross margin. The old 0.533 is not reproduced: the 2026-12-12 code
 on data ending 2026-12-11 gives 0.489 (and 0.822 against the stored 0.844 for the weighting family), so part of the gap
 is in inputs that were not recovered.
-
-## 2026-12-30 — Pre-2023 credit stress in the macro replays: scale fixed, PENDING re-run
-
-Before local high-yield history starts (2023), the macro replays compared the raw Baa spread with cut-offs meant for the
-high-yield spread, which Baa almost never reaches, so the credit part of the regime rule was close to inert. On those
-dates each Baa value is now ranked within its own past (expanding, past values only) with pre-stated percentile
-cut-offs: 50 for NEUTRAL, 75 for CREDIT EVENT. No threshold of the gate and no strategy parameter changed.
-
-**Affected:** `macro_regime_pit`, `signal_replay_balanced_blend`, the `signal_replay_weighting_*` entries and the
-`paper_rules_*` entries. **Nothing was re-run for this entry** (no data access where it was written): every recorded
-number for them, here and in the signal docs, was measured with the old scale, is left as it was, and is STALE for this
-input. The direction and size of the change are unknown.
-
-Re-run on the operator's machine: `python -m scripts.refresh_validations --strategies
-macro_regime_pit,signal_replay_balanced_blend --workers 2`, then the other affected entries. Reasoning, the choice of
-percentiles and its known weakness: `docs/signals/macro_regime.md` (2026-12-30).

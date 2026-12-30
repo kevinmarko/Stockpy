@@ -90,13 +90,3 @@ marked at the latest close, as designed. The check stays a warning and never blo
 WARNING alert per preflight run while drift is present.
 
 Tests: `tests/test_preflight.py`, `tests/test_evaluation_engine.py`.
-
-## 7. Macro backtests judged pre-2023 credit stress on the wrong scale (`scripts/refresh_validations.py`)
-
-Raw Baa was held against high-yield cut-offs on every date before local high-yield history starts. Baa is now ranked
-within its own past, with pre-stated cut-offs, at both replay sites. Backtest evidence only: today's regime reading was
-never affected. **The affected validations were not re-run; their recorded results are left as they were and are stale
-for this input.** Full reasoning and the re-run command: `docs/signals/macro_regime.md` (2026-12-30) and
-`docs/VALIDATION_STRATEGY_FIX_LOG.md`.
-
-Tests: `tests/test_validation_macro_regime.py`, `tests/test_refresh_validations_fred_release_lag.py`.

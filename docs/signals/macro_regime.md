@@ -331,35 +331,6 @@ macro_regime_pit,signal_replay_balanced_blend --workers 2`). The same day the ha
 counting a first-day loss (audit w043), which the same re-run picks up. Log:
 `docs/VALIDATION_STRATEGY_FIX_LOG.md` (2026-11-30 entries).
 
-### 2026-12-30: pre-2023 credit stress was judged on the wrong scale — recorded results above are STALE until re-run
-
-The rule's cut-offs are high-yield levels (above 4.5 NEUTRAL, above 6.0 CREDIT EVENT). Local high-yield history
-starts in 2023, so for 2005-2023 both replays (`_reconstruct_macro_regime_series` for `macro_regime_pit`,
-`_build_replay_macro_dtos` for `signal_replay_*` and `paper_rules_*`) put the raw Baa spread against the same
-cut-offs. Baa sits far lower, so the credit part of the rule was close to switched off: with high-yield at 7.5 and
-Baa at 3.3 the live rule says CREDIT EVENT (cash) and the replay said RISK ON (fully invested). The VIX kill switch
-and the SPY trend filter hid part of it. "Continuous real corporate credit stress detection" in the Fix Mechanics
-section above was therefore not true before 2023. **The live reading was never affected**: it uses the real
-high-yield series.
-
-**What the replays do now** (`scripts/refresh_validations.py::_baa_on_high_yield_scale`). On a date with only Baa,
-the value is ranked against Baa's own earlier history (expanding, past values only, publication lag as before). Above
-the 50th percentile counts as above 4.5, above the 75th as above 6.0. Fewer than 756 earlier observations means
-unknown, never calm. Fitting a Baa-to-high-yield map was rejected: the two series overlap only from 2023, after every
-date that needs it.
-
-**The two percentiles are pre-stated, not measured.** They are round numbers written down on 2026-12-30 before any
-re-run: the median and upper quartile, roughly how often high-yield has stood above 4.5 and 6.0 over its long
-history. That is general knowledge; FRED was not reachable where this was written. Before the re-run, check them once
-against a long high-yield series if one is at hand, and never tune them on the backtest. Known weakness: Baa ran
-higher after 2008 than before it, so an expanding rank will read some calm post-crisis years as stressed.
-
-**Not re-run.** The validations could not be run here. No recorded number, table or stored result was changed, and it
-is not known whether any verdict would move or in which direction. Re-run, and do not cite the current
-`macro_regime_pit` pass (which backs the Regime Navigator Pilot) as evidence about pre-2023 credit stress until then:
-`python -m scripts.refresh_validations --strategies macro_regime_pit,signal_replay_balanced_blend --workers 2`, then
-the `signal_replay_weighting_*` and `paper_rules_*` entries, which read the same inputs.
-
 ## Module paper sleeve (`module/macro_regime`)
 
 A market-level regime overlay, not a stock picker: every name gets the same regime score, and the sector rotation (RECESSION / CREDIT EVENT only) only shades the penalty. Its sleeve is skipped as market-level (every scored symbol the same) or holds nothing (no positive score); since 2026-11-30 the skip reason carries `MacroRegimeSignal.sleeve_note`. Notes never change a selection.

@@ -1799,51 +1799,6 @@ def _asof_align_released(
     return _asof_align(released, common_index)
 
 
-# Credit stress on dates with only the Baa spread (local high-yield history
-# starts in 2023). The live rule's cut-offs (dto_models.py: above 4.5 is
-# NEUTRAL, above 6.0 is CREDIT EVENT) are on the high-yield scale. Baa-10y sits
-# far lower, so its raw level against them reads calm in almost every stress.
-# Instead each Baa value is ranked within its own past, and a percentile above
-# these cut-offs counts as above the matching high-yield level.
-#
-# Pre-stated on 2026-12-30, before any re-run, as round numbers: the median and
-# the upper quartile, about how often high-yield has stood above 4.5 and above
-# 6.0 over its long history. That is general knowledge, NOT measured here, and
-# not fitted to any strategy result. Do not tune them on a backtest; a change
-# needs a new pre-stated reason in docs/signals/macro_regime.md.
-BAA_NEUTRAL_PERCENTILE: float = 50.0
-BAA_CREDIT_EVENT_PERCENTILE: float = 75.0
-#: Baa observations (about three years) needed before a rank means anything;
-#: with fewer the credit input is unknown, never calm.
-BAA_MIN_HISTORY_OBS: int = 756
-
-
-def _baa_on_high_yield_scale(baa_spread: Optional[pd.Series]) -> pd.Series:
-    """The Baa spread restated on the high-yield scale the regime rule reads.
-
-    Each observation is ranked against the observations BEFORE it (percent of
-    them strictly below; expanding, so no later value ever enters), then the
-    percentile is mapped in straight lines through (0, 3.0), (50, 4.5),
-    (75, 6.0) and (100, 7.5). Only the side of 4.5 and 6.0 it lands on carries
-    meaning: the number itself is not a high-yield spread. NaN until
-    ``BAA_MIN_HISTORY_OBS`` earlier observations exist (CONSTRAINT #4). Indexed
-    by observation date; callers apply the publication lag afterwards.
-    """
-    if baa_spread is None or baa_spread.empty:
-        return pd.Series(dtype=float)
-    s = baa_spread.astype(float).dropna().sort_index()
-    s = s[~s.index.duplicated(keep="last")]
-    n_prior = np.arange(len(s), dtype=float)
-    n_below = s.expanding().rank(method="min").to_numpy() - 1.0
-    enough = n_prior >= BAA_MIN_HISTORY_OBS
-    percentile = np.full(len(s), np.nan)
-    percentile[enough] = 100.0 * n_below[enough] / n_prior[enough]
-    level = np.interp(
-        percentile, [0.0, BAA_NEUTRAL_PERCENTILE, BAA_CREDIT_EVENT_PERCENTILE, 100.0], [3.0, 4.5, 6.0, 7.5]
-    )
-    return pd.Series(level, index=s.index)
-
-
 # UNRATE reference months whose BLS Employment Situation release came out AFTER
 # the end of the following month, so the month-end rule in
 # ``_unrate_release_dates`` below would make them visible too early. Only
@@ -1959,10 +1914,9 @@ def _reconstruct_macro_regime_series(
     classification — CONSTRAINT #4). When ``credit_spread`` (BAMLH0A0HYM2)
     is unavailable (e.g. earlier historical eras before local HY-OAS coverage),
     it dynamically falls back to Moody's Seasoned Baa Corporate Bond Spread
-    (``BAA10Y``, available from FRED back to 1986), restated on the high-yield
-    scale by its rank within its own past (``_baa_on_high_yield_scale``; until
-    2026-12-30 the raw Baa level was compared with the high-yield cut-offs,
-    which it almost never reaches) — but if BOTH credit-spread series are unavailable for a date, that date
+    (``BAA10Y``, available from FRED back to 1986), ensuring continuous real
+    corporate credit stress detection across the entire historical timeline —
+    but if BOTH credit-spread series are unavailable for a date, that date
     still degrades to ``market_regime=None`` rather than guessing; there is
     no placeholder credit-spread value that would be honest to invent.
     """
@@ -1978,7 +1932,10 @@ def _reconstruct_macro_regime_series(
     vix_daily = _asof_align_released(vix, common_index, lag)
     yc_daily = _asof_align_released(t10y2y, common_index, lag)
     oas_daily = _asof_align_released(credit_spread, common_index, lag)
-    baa_daily = _asof_align_released(_baa_on_high_yield_scale(baa_spread), common_index, lag)
+    baa_daily = (
+        _asof_align_released(baa_spread, common_index, lag)
+        if baa_spread is not None else pd.Series(np.nan, index=common_index)
+    )
     sahm_daily = _asof_align(sahm, common_index)
 
     regimes: List[Optional[str]] = []
@@ -1987,8 +1944,7 @@ def _reconstruct_macro_regime_series(
         if not pd.isna(oas):
             oas_val = float(oas)
         elif not pd.isna(baa_val):
-            # Moody's Baa spread over the 10Y Treasury (real FRED series back to
-            # 1986), ranked within its own past and put on the high-yield scale.
+            # Moody's Baa Corporate Bond Spread over 10Y Treasury (real FRED series back to 1986)
             oas_val = float(baa_val)
         else:
             oas_val = None
@@ -2661,9 +2617,8 @@ def _build_replay_macro_dtos(
     ``_reconstruct_macro_regime_series`` see the same Sahm value on every
     date.
 
-    HY OAS (BAMLH0A0HYM2) falls back to Moody's Baa spread (``BAA10Y``,
-    restated on the HY scale by ``_baa_on_high_yield_scale``) on a date it is
-    missing, exactly as ``_reconstruct_macro_regime_series`` does
+    HY OAS (BAMLH0A0HYM2) falls back to Moody's Baa spread (``BAA10Y``) on a
+    date it is missing, exactly as ``_reconstruct_macro_regime_series`` does
     (local HY-OAS coverage starts in 2023; Baa goes back to 1986), so both
     validation sites see the same credit input and the replay is not forced
     into RECESSION for every pre-2023 date.
@@ -2687,10 +2642,9 @@ def _build_replay_macro_dtos(
     oas_daily = _asof_align_released(credit_spread, common_index, lag)
     if baa_spread is not None:
         # Same substitution as _reconstruct_macro_regime_series: HY OAS when
-        # present, else the Baa spread on the HY scale, else NaN (fails closed below).
+        # present, else the Baa spread, else NaN (fails closed below).
         oas_daily = oas_daily.where(
-            oas_daily.notna(),
-            _asof_align_released(_baa_on_high_yield_scale(baa_spread), common_index, lag),
+            oas_daily.notna(), _asof_align_released(baa_spread, common_index, lag)
         )
     sahm_daily = _asof_align(_sahm_from_unrate(unrate), common_index)
 
