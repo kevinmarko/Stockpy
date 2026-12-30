@@ -306,6 +306,15 @@ def load_watch_rules(path: "str | Path" = "watch_rules.yaml") -> List[WatchRule]
         )
         return []
 
+    parsed = parse_watch_rules(raw_rules)
+    logger.info("Loaded %d watch rule(s) from '%s'.", len(parsed), p)
+    return parsed
+
+
+def parse_watch_rules(raw_rules: List[Any]) -> List[WatchRule]:
+    """Validate raw YAML rule mappings into ``WatchRule``s, skipping (with a
+    WARNING) every one the engine could not use. Shared with the MCP
+    ``update_watch_rules`` tool, so it never saves a rule this would skip."""
     parsed: List[WatchRule] = []
     for idx, r in enumerate(raw_rules):
         if not isinstance(r, dict):
@@ -377,7 +386,6 @@ def load_watch_rules(path: "str | Path" = "watch_rules.yaml") -> List[WatchRule]
             )
         )
 
-    logger.info("Loaded %d watch rule(s) from '%s'.", len(parsed), p)
     return parsed
 
 

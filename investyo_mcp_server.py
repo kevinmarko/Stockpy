@@ -412,6 +412,25 @@ def _load_state_snapshot() -> dict | None:
         return None
 
 
+def _snapshot_signals() -> tuple[list[dict], str | None]:
+    """The latest cycle's per-symbol rows and its UTC timestamp, from
+    state_snapshot.json: what the three tools that used to read only the
+    never-written DailySignals table read first. ``([], None)`` when there is
+    no usable snapshot (docs/known_issues/daily_signals_missing_table.md)."""
+    snapshot = _load_state_snapshot()
+    if not isinstance(snapshot, dict):
+        return [], None
+    rows = snapshot.get("signals")
+    rows = [r for r in rows if isinstance(r, dict) and r.get("symbol")] if isinstance(rows, list) else []
+    return rows, snapshot.get("timestamp")
+
+
+def _snapshot_signal(ticker: str) -> tuple[dict | None, str | None]:
+    """``ticker``'s row from ``_snapshot_signals`` (None when absent)."""
+    rows, as_of = _snapshot_signals()
+    return next((r for r in rows if str(r["symbol"]).upper() == ticker), None), as_of
+
+
 _REPO_ROOT = os.path.dirname(os.path.abspath(__file__))
 
 
@@ -2188,6 +2207,11 @@ def update_watch_rules(
     """
     Safely adds, updates, or removes watch rules in watch_rules.yaml.
 
+    'update' changes only the symbol's rule with that 'alert_on' and keeps its
+    other fields; with no such rule it changes the trigger of the symbol's only
+    rule, or adds one next to the others. 'remove' deletes all of the symbol's rules, or only those
+    with 'alert_on' when it is given.
+
     Args:
         action: 'add', 'update', or 'remove'.
         symbol: The ticker symbol (e.g. TSLA, or '*' for wildcard).
@@ -2212,26 +2236,34 @@ def update_watch_rules(
     symbol_upper = symbol.upper().strip()
     action_lower = action.lower().strip()
 
+    alert_on_lower = (alert_on or "").lower().strip()
+
+    def _matches(rule) -> bool:
+        """Same symbol and, when ``alert_on`` was given, the same trigger."""
+        if str(rule.get("symbol")).upper().strip() != symbol_upper:
+            return False
+        return not alert_on_lower or str(rule.get("alert_on")).lower().strip() == alert_on_lower
+
+    which = f"'{alert_on_lower}' watch rule" if alert_on_lower else "watch rule"
+
     if action_lower == "remove":
-        new_rules = [
-            r for r in rules if str(r.get("symbol")).upper().strip() != symbol_upper
-        ]
+        new_rules = [r for r in rules if not _matches(r)]
         if len(new_rules) == len(rules):
-            return f"No watch rules found for symbol: {symbol_upper}."
+            return f"No {which}s found for symbol: {symbol_upper}."
         data["rules"] = new_rules
         try:
             _write_watch_rules(yaml_path, data)
-            return f"Successfully removed all watch rules for {symbol_upper}."
+            return f"Successfully removed all {which}s for {symbol_upper}."
         except Exception as e:
             return f"Failed to write watch_rules.yaml: {e!s}"
 
     elif action_lower in ["add", "update"]:
-        if not alert_on:
+        if not alert_on_lower:
             return "Error: 'alert_on' is required to add or update a rule."
 
         new_rule = {
             "symbol": symbol_upper if symbol_upper != "*" else "*",
-            "alert_on": alert_on,
+            "alert_on": alert_on_lower,
         }
         if threshold is not None:
             new_rule["threshold"] = float(threshold)
@@ -2240,17 +2272,51 @@ def update_watch_rules(
         if label:
             new_rule["label"] = label
 
+        matches: list[int] = []
         if action_lower == "update":
-            rules = [
-                r for r in rules if str(r.get("symbol")).upper().strip() != symbol_upper
-            ]
+            # Only one rule changes; the symbol's other rules stay as they are.
+            matches = [i for i, r in enumerate(rules) if _matches(r)]
+            if len(matches) > 1:
+                return (
+                    f"Error: {len(matches)} {which}s exist for {symbol_upper}, so it is unclear "
+                    "which one to update. Nothing was changed; edit watch_rules.yaml, or "
+                    "remove them and add the ones you want."
+                )
+            if matches:  # same trigger: fields not passed keep their value
+                new_rule = {**rules[matches[0]], **new_rule}
+            else:
+                # The symbol's only rule may change trigger; otherwise this adds one.
+                own = [i for i, r in enumerate(rules) if str(r.get("symbol")).upper().strip() == symbol_upper]
+                matches = own if len(own) == 1 else []
 
-        rules.append(new_rule)
+        # The engine's own loader decides what is valid: it skips (only logging)
+        # a rule with an unknown trigger or without a usable threshold.
+        from watch_engine import _VALID_ALERT_TYPES, _VALID_PRIORITIES, parse_watch_rules
+
+        parsed = parse_watch_rules([new_rule])
+        if not parsed:
+            return (
+                "Error: rule not saved, because the watch engine would ignore it. 'alert_on' must be one "
+                f"of {', '.join(sorted(_VALID_ALERT_TYPES))}, and the conviction triggers need a "
+                "'threshold' between 0.0 and 1.0."
+            )
+        if priority and parsed[0].priority != priority.lower().strip():
+            return f"Error: rule not saved. 'priority' must be one of {', '.join(sorted(_VALID_PRIORITIES))}."
+
+        if matches:
+            replaced = rules[matches[0]].get("alert_on")
+            rules[matches[0]] = new_rule
+            done = f"Successfully updated watch rule for {symbol_upper}."
+            if replaced != alert_on_lower:
+                done += f" It replaced the symbol's only rule ('{replaced}')."
+        else:
+            rules.append(new_rule)
+            done = f"Successfully added watch rule for {symbol_upper}."
         data["rules"] = rules
 
         try:
             _write_watch_rules(yaml_path, data)
-            return f"Successfully {action_lower}ed watch rule for {symbol_upper}."
+            return done
         except Exception as e:
             return f"Failed to write watch_rules.yaml: {e!s}"
     else:
@@ -3956,42 +4022,56 @@ def trigger_model_retraining(model_name: str = "all") -> str:
 @mcp.tool()
 def generate_daily_signals(top_n: int = 10) -> str:
     """
-    Runs the full signal aggregation pipeline and returns the top N tickers
-    ranked by composite conviction score.
+    Returns the top N tickers of the latest pipeline cycle ranked by score,
+    with each one's action and conviction, from state_snapshot.json. Runs
+    nothing itself: trigger a cycle for fresher numbers. Falls back to the
+    legacy DailySignals table (no live writer) when no cycle has been saved.
 
     Args:
         top_n: Number of top signals to return (default: 10).
     """
     try:
-        # Get the latest date's signals. DailySignals has no dedicated
-        # trading-day column -- only a per-row insert "timestamp" -- so
-        # group by calendar day (DATE(timestamp)) rather than exact
-        # equality, which would splinter one cycle's rows across their
-        # slightly different insert times.
-        _, date_rows = _db_query("SELECT MAX(DATE(timestamp)) FROM DailySignals")
-        latest_date = date_rows[0][0] if date_rows else None
-        if not latest_date:
-            return "No signals in the database. Run the full pipeline first."
-
-        _, rows = _db_query(
-            """SELECT "Symbol", "Score", "Action Signal", "Advisory_Conviction"
-               FROM DailySignals
-               WHERE DATE(timestamp) = ?
-               ORDER BY "Score" DESC
-               LIMIT ?""",
-            (latest_date, top_n),
-        )
-
+        snapshot_rows, latest_date = _snapshot_signals()
+        rows = sorted(
+            (
+                (r["symbol"], r["score"], r.get("action"), r.get("advisory_conviction"))
+                for r in snapshot_rows
+                if isinstance(r.get("score"), (int, float))
+            ),
+            key=lambda r: r[1],
+            reverse=True,
+        )[: max(0, top_n)]
+        if not rows and snapshot_rows:
+            return f"The latest pipeline cycle ({latest_date}) scored no symbols."
         if not rows:
-            return f"No signals found for date {latest_date}."
+            # Get the latest date's signals. DailySignals has no dedicated
+            # trading-day column -- only a per-row insert "timestamp" -- so
+            # group by calendar day (DATE(timestamp)) rather than exact
+            # equality, which would splinter one cycle's rows across their
+            # slightly different insert times.
+            _, date_rows = _db_query("SELECT MAX(DATE(timestamp)) FROM DailySignals")
+            latest_date = date_rows[0][0] if date_rows else None
+            if not latest_date:
+                return "No signals in the database. Run the full pipeline first."
+
+            _, rows = _db_query(
+                """SELECT "Symbol", "Score", "Action Signal", "Advisory_Conviction"
+                   FROM DailySignals
+                   WHERE DATE(timestamp) = ?
+                   ORDER BY "Score" DESC
+                   LIMIT ?""",
+                (latest_date, top_n),
+            )
+
+            if not rows:
+                return f"No signals found for date {latest_date}."
 
         # A BUY reads as its headline ("Watch only: not proven") under the edge the
         # latest cycle measured (shared/advice_label.py); the stored signal is unchanged.
         from shared.advice_label import advice_headline
 
-        signals = (_load_state_snapshot() or {}).get("signals") or []
-        evidence = next((s["advisory_evidence_status"] for s in signals
-                         if isinstance(s, dict) and s.get("advisory_evidence_status")), None)
+        evidence = next((r["advisory_evidence_status"] for r in snapshot_rows
+                         if r.get("advisory_evidence_status")), None)
 
         lines = [f"# Daily Signals — {latest_date}\n"]
         lines.append("| Rank | Symbol | Score | Action | Conviction |")
@@ -4221,14 +4301,17 @@ def configure_alerts(
     pit_audit_failed: bool | None = None,
 ) -> str:
     """
-    Configures which events trigger notifications and which channels to use.
+    Configures which events trigger notifications and which channels this
+    server's own alerts (send_test_alert) go to. The pipeline's alerts keep
+    their own routes (ntfy, observability channels); only the event switches
+    apply to them.
 
     Args:
         channels: Comma-separated alert channels (e.g., "ntfy,email,slack"). Leave empty to keep current.
-        signal_fired: Enable/disable alerts when a signal exceeds conviction threshold.
-        model_stale: Enable/disable alerts when a model is > 30 days old.
-        pipeline_failed: Enable/disable alerts when the daily pipeline fails.
-        pit_audit_failed: Enable/disable alerts when a PIT audit returns FAIL.
+        signal_fired: Enable/disable the watch-rule alerts on a conviction threshold.
+        model_stale: Enable/disable alerts when a model is past its retrain window.
+        pipeline_failed: Enable/disable the push listing symbols that failed in a cycle.
+        pit_audit_failed: Saved, but no alert is sent for a PIT audit today.
     """
     try:
         from alerting_mcp.notifier import get_alert_config, save_alert_config
@@ -4254,11 +4337,12 @@ def configure_alerts(
         save_alert_config(config)
 
         lines = ["# Alert Configuration Updated\n"]
-        lines.append(f"**Active Channels**: {', '.join(config['channels'])}\n")
+        lines.append(f"**Active Channels** (send_test_alert): {', '.join(config['channels']) or 'none'}\n")
         lines.append("**Event Subscriptions**:")
         for event, enabled in config["events"].items():
             status = "✅ Enabled" if enabled else "❌ Disabled"
-            lines.append(f"- `{event}`: {status}")
+            note = " (no alert is sent for this event yet)" if event == "pit_audit_failed" else ""
+            lines.append(f"- `{event}`: {status}{note}")
 
         return "\n".join(lines)
     except Exception as e:
@@ -5925,10 +6009,10 @@ def get_factor_attributions(ticker: str) -> str:
     """
     Returns the real multifactor fundamental attribution (Value/Quality/
     LowVol/Size Z-scores and the combined Multifactor Composite) for a
-    ticker, read from its most recent row in the DailySignals table --
-    the exact cross-sectionally-computed scores signals/multifactor.py's
-    pre_compute() wrote for that cycle (see config.COLUMN_SCHEMA and
-    get_signal_breakdown, which queries the same table the same way).
+    ticker, read from the latest cycle's state_snapshot.json -- the exact
+    cross-sectionally-computed scores signals/multifactor.py's pre_compute()
+    wrote for that cycle. Falls back to the legacy DailySignals table (no
+    live writer) when the snapshot has none for the ticker.
     These z-scores are computed relative to the FULL universe scored that
     cycle, so they cannot be honestly recomputed for a single ticker in
     isolation -- this tool reads the persisted, real per-cycle values
@@ -5939,21 +6023,29 @@ def get_factor_attributions(ticker: str) -> str:
     """
     ticker = ticker.upper()
     try:
-        columns, rows = _db_query(
-            """SELECT "Value_Z", "Quality_Z", "LowVol_Z", "Size_Z",
-                      "Multifactor_Composite", timestamp
-               FROM DailySignals
-               WHERE "Symbol" = ?
-               ORDER BY timestamp DESC LIMIT 1""",
-            (ticker,),
-        )
-        if not rows:
-            return f"no recent factor score for {ticker}"
-
         # Named `row` (not `data`) so the risk-matrix widget payload built
         # below -- which predates this real-data rewrite and reads via
         # `row.get(...)` -- keeps working unchanged.
-        row = dict(zip(columns, rows[0]))
+        keys = ("Value_Z", "Quality_Z", "LowVol_Z", "Size_Z", "Multifactor_Composite")
+        signal, as_of = _snapshot_signal(ticker)
+        row = {k: (signal or {}).get(k.lower()) for k in keys}
+        if any(v is not None for v in row.values()):
+            row["timestamp"] = as_of
+        else:
+            columns, rows = _db_query(
+                """SELECT "Value_Z", "Quality_Z", "LowVol_Z", "Size_Z",
+                          "Multifactor_Composite", timestamp
+                   FROM DailySignals
+                   WHERE "Symbol" = ?
+                   ORDER BY timestamp DESC LIMIT 1""",
+                (ticker,),
+            )
+            if not rows:
+                return (
+                    f"no recent factor score for {ticker}: the latest cycle's snapshot has none "
+                    "(not in the tracked universe, or the multifactor step did not score it)"
+                )
+            row = dict(zip(columns, rows[0]))
 
         def _fmt(key: str) -> str:
             val = row.get(key)
@@ -6145,25 +6237,25 @@ def get_model_drift_report() -> str:
 
 
 _COMPLIANCE_VALID_SIDES = frozenset({"buy", "long", "sell"})
-# DailySignals is a daily table: > 5 calendar days old spans a long weekend plus
-# a missed cycle, so its Kelly Target is no longer the current sizing.
+# > 5 calendar days old spans a long weekend plus a missed cycle, so the row's
+# Kelly Target is no longer the current sizing.
 _COMPLIANCE_MAX_SIGNAL_AGE_DAYS = 5
 
 
 def _compliance_signal_staleness(row_data: dict) -> str | None:
-    """None when the DailySignals row is fresh; otherwise the UNAVAILABLE reason."""
+    """None when the signal row is fresh; otherwise the UNAVAILABLE reason."""
     from datetime import datetime
 
     raw = row_data.get("timestamp")
     try:
         ts = datetime.fromisoformat(str(raw).strip().replace("Z", ""))
     except (TypeError, ValueError):
-        return f"DailySignals timestamp {raw!r} is unparseable -- cannot judge row age"
+        return f"signal timestamp {raw!r} is unparseable -- cannot judge row age"
     now = datetime.now(ts.tzinfo) if ts.tzinfo is not None else datetime.now()
     age_days = (now - ts).total_seconds() / 86400.0
     if age_days > _COMPLIANCE_MAX_SIGNAL_AGE_DAYS:
         return (
-            f"latest DailySignals row is {age_days:.1f} days old "
+            f"latest pipeline sizing is {age_days:.1f} days old "
             f"(> {_COMPLIANCE_MAX_SIGNAL_AGE_DAYS}) -- Kelly cap not evaluated"
         )
     return None
@@ -6173,16 +6265,18 @@ def _compliance_signal_staleness(row_data: dict) -> str | None:
 def validate_order_compliance(ticker: str, side: str, size: float) -> str:
     """
     REAL, read-only pre-trade compliance check for a proposed order. Never
-    places or queues an order (advisory only), and never returns a blanket
-    PASSED regardless of input -- each check below degrades to an explicit
-    "unavailable" verdict when its underlying data is missing, and the
-    overall verdict is only PASSED when every evaluable check actually
-    passed (CONSTRAINT #4).
+    places or queues an order (advisory only). It is NOT the order gate and
+    never clears an order on its own: each check degrades to an explicit
+    "unavailable" verdict when its data is missing, and the overall verdict is
+    INCOMPLETE when some checks passed and others could not be made
+    (CONSTRAINT #4). ``size`` (shares) is never compared with the account, so
+    today that is the best verdict a valid order gets.
 
     Reuses the Kelly sizing cap (``settings.KELLY_CAP``) this codebase
     already computes elsewhere, rather than reimplementing risk-gate logic
-    from scratch -- read from the ticker's most recent ``DailySignals`` row
-    ("Kelly Target", "Sizing_Was_Capped", "Sizing_Binding_Constraint").
+    from scratch -- read from the ticker's row in the latest cycle's
+    state_snapshot.json (``kelly_target``), or from the legacy
+    ``DailySignals`` table (no live writer) when the snapshot has none.
     BUY-side only (a SELL reduces exposure, so the cap does not apply).
 
     The options-selling VRP regime gate this tool used to evaluate was
@@ -6207,7 +6301,7 @@ def validate_order_compliance(ticker: str, side: str, size: float) -> str:
         tuple[str, str, str]
     ] = []  # (name, "PASS"/"FAIL"/"UNAVAILABLE", detail)
 
-    # Input validation first. Only FAIL verdicts are appended here (never a
+    # Input validation first. Only FAIL or UNAVAILABLE is appended here (never a
     # PASS) so a bad input can fail the order but a good one cannot, on its own,
     # turn an otherwise UNAVAILABLE verdict into PASSED.
     if side_l not in _COMPLIANCE_VALID_SIDES:
@@ -6229,24 +6323,37 @@ def validate_order_compliance(ticker: str, side: str, size: float) -> str:
             )
         )
 
-    try:
-        columns, rows = _db_query(
-            """SELECT * FROM DailySignals
-               WHERE "Symbol" = ?
-               ORDER BY timestamp DESC LIMIT 1""",
-            (ticker_u,),
+    else:
+        checks.append(
+            (
+                "order_size",
+                "UNAVAILABLE",
+                f"{size_f:,.10g} shares not compared with the account: this tool has no equity or holdings",
+            )
         )
-    except Exception as e:
-        return f"compliance check unavailable: failed to query DailySignals for {ticker_u}: {e}"
 
-    row_data = dict(zip(columns, rows[0])) if rows else None
+    signal, as_of = _snapshot_signal(ticker_u)
+    if signal is not None:
+        row_data = {"Kelly Target": signal.get("kelly_target"), "timestamp": as_of}
+    else:
+        try:
+            columns, rows = _db_query(
+                """SELECT * FROM DailySignals
+                   WHERE "Symbol" = ?
+                   ORDER BY timestamp DESC LIMIT 1""",
+                (ticker_u,),
+            )
+        except Exception as e:
+            return f"compliance check unavailable: failed to query DailySignals for {ticker_u}: {e}"
+        row_data = dict(zip(columns, rows[0])) if rows else None
 
     if row_data is None:
         checks.append(
             (
                 "kelly_sizing_cap",
                 "UNAVAILABLE",
-                f"no DailySignals row found for {ticker_u} -- cannot evaluate Kelly cap",
+                f"no sizing for {ticker_u} in the latest cycle's snapshot and "
+                "no DailySignals row found -- cannot evaluate Kelly cap",
             )
         )
     elif (stale_reason := _compliance_signal_staleness(row_data)) is not None:
@@ -6274,7 +6381,12 @@ def validate_order_compliance(ticker: str, side: str, size: float) -> str:
             else:
                 capped = row_data.get("Sizing_Was_Capped")
                 constraint = row_data.get("Sizing_Binding_Constraint") or ""
-                telemetry = f" (pipeline Sizing_Was_Capped={capped!r}, Sizing_Binding_Constraint={constraint!r})"
+                telemetry = (
+                    f" (pipeline Sizing_Was_Capped={capped!r}, Sizing_Binding_Constraint={constraint!r})"
+                    if "Sizing_Was_Capped" in row_data else ""
+                )
+                if kelly <= 0:
+                    telemetry += "; the pipeline's own target for it is no position"
                 cap = _settings.KELLY_CAP
                 if abs(kelly) <= cap:
                     checks.append(
@@ -6297,7 +6409,7 @@ def validate_order_compliance(ticker: str, side: str, size: float) -> str:
     if "FAIL" in statuses:
         overall = "FAILED"
     elif "PASS" in statuses:
-        overall = "PASSED"
+        overall = "INCOMPLETE" if "UNAVAILABLE" in statuses else "PASSED"
     else:
         overall = "UNAVAILABLE"
 
@@ -6907,7 +7019,12 @@ def trace_webapp_network(route: str = "/", duration_seconds: int = 5) -> str:
     """
     import json
     import time
+    import urllib.error
     import urllib.request
+
+    headers = {"User-Agent": "StockpyNetworkTrace/1.0"}
+    if _settings.STATE_API_TOKEN:  # these read endpoints need it once it is set
+        headers["Authorization"] = f"Bearer {_settings.STATE_API_TOKEN}"
 
     endpoints_to_probe = [
         ("GET", "http://localhost:8602/pilots", "/pilots"),
@@ -6920,9 +7037,7 @@ def trace_webapp_network(route: str = "/", duration_seconds: int = 5) -> str:
     for method, url, name in endpoints_to_probe:
         t0 = time.time()
         try:
-            req = urllib.request.Request(
-                url, headers={"User-Agent": "StockpyNetworkTrace/1.0"}
-            )
+            req = urllib.request.Request(url, headers=headers)
             # Bandit B310: `url` comes from the hardcoded `endpoints_to_probe`
             # literal list above -- a fully static "http://localhost:8602/..."
             # URL, no dynamic component at all.
@@ -6937,6 +7052,16 @@ def trace_webapp_network(route: str = "/", duration_seconds: int = 5) -> str:
                         "parity": "OK",
                     }
                 )
+        except urllib.error.HTTPError as exc:  # it answered: not offline
+            requests_captured.append(
+                {
+                    "method": method,
+                    "url": name,
+                    "status": exc.code,
+                    "ms": round((time.time() - t0) * 1000, 1),
+                    "parity": "AUTH REJECTED" if exc.code in (401, 403) else "HTTP ERROR",
+                }
+            )
         except Exception:
             ms = round((time.time() - t0) * 1000, 1)
             requests_captured.append(

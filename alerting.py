@@ -287,7 +287,8 @@ def send_model_staleness_alert(model_key: str, days_old: int) -> None:
     is NOT routed through ``notify()`` above) with a per-model ``dedup_key``
     so a model that stays stale doesn't re-alert every time this is called.
 
-    No-op (never raises) when ``days_old`` is within the retrain window, or
+    No-op (never raises) when ``days_old`` is within the retrain window, when
+    the ``model_stale`` event is switched off (MCP ``configure_alerts``), or
     when the threshold constant can't be imported (dead-letter — a staleness
     check must never crash the caller).
     """
@@ -298,6 +299,12 @@ def send_model_staleness_alert(model_key: str, days_old: int) -> None:
         return
 
     if days_old <= MODEL_RETRAIN_WINDOW_DAYS:
+        return
+
+    from alerting_mcp.notifier import event_enabled
+
+    if not event_enabled("model_stale"):
+        logger.info("Model staleness alert for %s not sent: switched off in alert_config.json", model_key)
         return
 
     from observability.alerts import send_alert
