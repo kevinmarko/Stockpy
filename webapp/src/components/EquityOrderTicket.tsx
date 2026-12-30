@@ -111,8 +111,13 @@ export const EquityOrderTicket: React.FC<Props> = ({
   // pilots/paper_equity_order.py::execute_equity_order's fill math exactly
   // (dollar sizing -> fractional shares via calculate_stock_sizing;
   // commission $0.005/share, $1.00 minimum).
+  // An emptied or zero size is no order: the button is disabled and nothing is
+  // estimated (the backend refuses a zero size too).
+  const sizeMissing = sizingMode === 'dollar' ? !(dollarAmount > 0) : !(quantity > 0);
   let derivedQuantity: number | null;
-  if (sizingMode === 'dollar') {
+  if (sizeMissing) {
+    derivedQuantity = null;
+  } else if (sizingMode === 'dollar') {
     derivedQuantity =
       effectivePrice === null
         ? null
@@ -621,7 +626,7 @@ export const EquityOrderTicket: React.FC<Props> = ({
       <div style={{ display: 'flex', flexDirection: 'column', gap: 12, marginTop: 4 }}>
         <button
           onClick={handleSubmitClick}
-          disabled={isSubmitting || submitted || isInsufficientCash || priceUnavailable}
+          disabled={isSubmitting || submitted || isInsufficientCash || priceUnavailable || sizeMissing}
           style={{
             background: submitted ? theme.growth : (isLive ? theme.decline : theme.growth),
             color: '#000',
@@ -630,8 +635,8 @@ export const EquityOrderTicket: React.FC<Props> = ({
             padding: '14px',
             fontSize: 15,
             fontWeight: 700,
-            cursor: (isSubmitting || submitted || isInsufficientCash || priceUnavailable) ? 'not-allowed' : 'pointer',
-            opacity: (isSubmitting || isInsufficientCash) ? 0.6 : 1,
+            cursor: (isSubmitting || submitted || isInsufficientCash || priceUnavailable || sizeMissing) ? 'not-allowed' : 'pointer',
+            opacity: (isSubmitting || isInsufficientCash || sizeMissing) ? 0.6 : 1,
             transition: 'background 0.2s',
             width: '100%',
           }}

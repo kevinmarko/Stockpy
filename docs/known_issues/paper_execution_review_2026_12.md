@@ -23,3 +23,15 @@ store would then wait for the write lock.
 was lost.
 
 Tests: `tests/test_paper_account_store_concurrent_fills.py`.
+
+## 2. Quick Trade with an empty size traded one whole share (`pilots/paper_equity_order.py`)
+
+**Cause.** `quantity or 1.0`: a dollar amount of 0 counted as "not given" and fell back to one share. The
+ticket showed about $1 on the button while the order bought (or sold) a full share. Negative and missing
+sizes did the same. Paper account only.
+
+**Fix.** A size that is not a finite number above zero is refused with a message and nothing is written.
+The ticket's button is disabled while the size is empty or zero, and the mock refuses it too. A request that
+sends `dollar_amount: 0` together with a quantity is now refused; before, the quantity was used.
+
+Tests: `tests/test_paper_equity_order.py`, `webapp/src/components/EquityOrderTicket.test.tsx`.

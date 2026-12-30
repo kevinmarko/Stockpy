@@ -20157,11 +20157,18 @@ function applyMockStockFill(params: {
     }
   }
 
+  // Mirrors the backend: a zero, negative or missing size is refused, never
+  // turned into one share.
   let qty: number;
-  if (params.dollarAmount && params.dollarAmount > 0 && (!params.quantity || params.quantity <= 0)) {
+  if (params.dollarAmount !== undefined) {
+    if (!(params.dollarAmount > 0)) {
+      return { ok: false, order_id: null, message: "Dollar amount must be greater than zero." };
+    }
     qty = +(params.dollarAmount / fillPrice).toFixed(4);
+  } else if (params.quantity !== undefined && params.quantity > 0) {
+    qty = params.quantity;
   } else {
-    qty = params.quantity && params.quantity > 0 ? params.quantity : 1;
+    return { ok: false, order_id: null, message: "Enter a dollar amount or a share quantity greater than zero." };
   }
 
   if (qty <= 0) {

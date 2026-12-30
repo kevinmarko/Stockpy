@@ -82,6 +82,21 @@ def test_buy_then_sell_round_trip_against_real_store():
     assert PaperAccountStore().get_account().cash == pytest.approx(cash0 - 1001.0 + 1050.0 - 1.0)
 
 
+@pytest.mark.parametrize("side", ["buy", "sell"])
+@pytest.mark.parametrize("size", [
+    {"dollar_amount": 0}, {"dollar_amount": -50.0}, {"dollar_amount": float("nan")},
+    {"quantity": 0}, {"quantity": -2.0}, {"quantity": float("nan")}, {},
+])
+def test_no_usable_size_is_refused_and_never_one_share(side, size):
+    """An emptied dollar box posts 0: it used to trade one whole share."""
+    with patch("pilots.paper_equity_order.get_checked_quote", return_value=(700.0, None)), \
+         patch("pilots.paper_equity_order.PaperAccountStore") as store:
+        res = execute_equity_order("META", side=side, **size)
+    assert res["ok"] is False
+    assert "greater than zero" in res["message"]
+    store.return_value.apply_fill.assert_not_called()
+
+
 @patch("pilots.paper_equity_order.get_checked_quote", return_value=(400.0, None))
 def test_sell_without_inventory_is_rejected_not_shorted(_price):
     res = execute_equity_order("MSFT", side="sell", quantity=3.0)

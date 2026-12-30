@@ -127,10 +127,16 @@ def execute_equity_order(
                 ),
             }
 
-    if dollar_amount and dollar_amount > 0:
+    # A zero, negative or missing size is refused. It used to fall back to one
+    # whole share, so an emptied dollar box bought (or sold) a share.
+    if dollar_amount is not None:
+        if not (math.isfinite(dollar_amount) and dollar_amount > 0):
+            return {"ok": False, "order_id": order_id, "message": "Dollar amount must be greater than zero."}
         qty = calculate_stock_sizing(dollar_amount, fill_price, allow_fractional=True)
+    elif quantity is not None and math.isfinite(quantity) and quantity > 0:
+        qty = float(quantity)
     else:
-        qty = float(quantity or 1.0)
+        return {"ok": False, "order_id": order_id, "message": "Enter a dollar amount or a share quantity greater than zero."}
 
     if qty <= 0:
         return {"ok": False, "order_id": order_id, "message": "Calculated share quantity must be greater than zero."}

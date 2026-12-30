@@ -90,6 +90,18 @@ describe("EquityOrderTicket", () => {
     });
   });
 
+  it("cannot submit once the dollar amount is emptied", () => {
+    render(<EquityOrderTicket symbol="AGNC" spotPrice={10.0} onClear={vi.fn()} />);
+
+    fireEvent.change(screen.getByDisplayValue("500"), { target: { value: "" } });
+
+    const submitBtn = screen.getByRole("button", { name: /Paper Buy/i });
+    expect(submitBtn).toBeDisabled();
+    expect(submitBtn).not.toHaveTextContent("0.0001");
+    fireEvent.click(submitBtn);
+    expect(api.postPaperEquityOrder).not.toHaveBeenCalled();
+  });
+
   it("submits a paper LIMIT SELL order sized by shares with the right payload", async () => {
     vi.mocked(api.postPaperEquityOrder).mockResolvedValue({
       ok: true,
