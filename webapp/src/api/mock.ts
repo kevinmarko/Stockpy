@@ -9136,7 +9136,7 @@ export const MOCK_RETROSPECTIVE_TRADES: RetrospectiveTradeRecord[] = [
       conviction: 0.85,
       macro_regime: "BULLISH_TREND",
       signal_score: 0.78,
-      raw_forecast: 0.045,
+      raw_forecast: 156.75,
       key_indicators_json: JSON.stringify({ rsi: 58.2, macd: 1.45, adx: 28.6 }),
       decision_rationale: null,
     },
@@ -16668,11 +16668,11 @@ export const mockApi = {
           id: "anthropic",
           name: "Anthropic Claude",
           available: true,
-          default_model: "claude-3-5-sonnet-20241022",
+          default_model: "claude-sonnet-5-6",
           models: [
-            "claude-3-5-sonnet-20241022",
-            "claude-3-5-haiku-20241022",
-            "claude-3-opus-20240229",
+            "claude-sonnet-5-6",
+            "claude-haiku-5-5",
+            "claude-opus-5-6",
           ],
         },
         {
@@ -20157,11 +20157,18 @@ function applyMockStockFill(params: {
     }
   }
 
+  // Mirrors the backend: a zero, negative or missing size is refused, never
+  // turned into one share.
   let qty: number;
-  if (params.dollarAmount && params.dollarAmount > 0 && (!params.quantity || params.quantity <= 0)) {
+  if (params.dollarAmount !== undefined) {
+    if (!(params.dollarAmount > 0)) {
+      return { ok: false, order_id: null, message: "Dollar amount must be greater than zero." };
+    }
     qty = +(params.dollarAmount / fillPrice).toFixed(4);
+  } else if (params.quantity !== undefined && params.quantity > 0) {
+    qty = params.quantity;
   } else {
-    qty = params.quantity && params.quantity > 0 ? params.quantity : 1;
+    return { ok: false, order_id: null, message: "Enter a dollar amount or a share quantity greater than zero." };
   }
 
   if (qty <= 0) {

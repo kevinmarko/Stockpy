@@ -104,3 +104,26 @@ def test_numba_metrics_no_downside_is_nan_and_no_trades_hit_rate_is_nan():
     m = compute_numba_backtest_metrics(equity, trades)
     assert math.isnan(m["sortino"])  # was inf
     assert math.isnan(m["hit_rate"])  # was 0.0 with no closed trade
+
+
+def test_numba_metrics_unmeasured_figures_are_nan_not_zero():
+    """A flat equity curve has no volatility, so its Sharpe cannot be measured
+    and must not read 0.0 (a measured "no edge")."""
+    from numba_backtest_loop import compute_numba_backtest_metrics
+
+    equity = np.array([100.0, 100.0, 100.0, 100.0])
+    m = compute_numba_backtest_metrics(equity, np.zeros((0, 6)))
+    assert math.isnan(m["sharpe"])
+    assert m["ulcer_index"] == 0.0  # measured: there was no drawdown
+
+
+def test_numba_metrics_pass_nan_through(monkeypatch):
+    """Whatever the shared formulas cannot measure stays NaN in the result."""
+    import validation.metrics as vm
+    from numba_backtest_loop import compute_numba_backtest_metrics
+
+    for name in ("sharpe_ratio", "ulcer_index", "ulcer_performance_index", "profit_factor"):
+        monkeypatch.setattr(vm, name, lambda *a, **k: float("nan"))
+    m = compute_numba_backtest_metrics(np.array([100.0, 101.0, 99.0]), np.zeros((0, 6)))
+    for key in ("sharpe", "ulcer_index", "ulcer_performance_index", "profit_factor"):
+        assert math.isnan(m[key]), key

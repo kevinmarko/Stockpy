@@ -467,3 +467,21 @@ class TestSelfIndexing:
         # Pin the real pydantic default so the lookback window isn't a
         # test-only fiction.
         assert settings.RAG_INDEX_LOOKBACK_DAYS == 90
+
+
+def test_prompt_says_unknown_not_zero_percent_when_equity_is_unknown():
+    """Unknown equity must read "unknown of equity", never "0.0% of equity"."""
+    from engine.portfolio_context import _build_query_text, _format_context_user_prompt
+    from engine.portfolio_exposure import SectorExposure
+
+    exposure = {
+        "Technology": SectorExposure(
+            sector="Technology", net_market_value=5000.0, pct_of_equity=float("nan"),
+            symbols=["AAPL", "MSFT"], unpriced_symbols=["MSFT"],
+        )
+    }
+    prompt = _format_context_user_prompt(exposure, [])
+    assert "Technology: unknown of equity" in prompt
+    assert "no price, not counted: MSFT" in prompt
+    assert "0.0%" not in prompt and "nan" not in prompt
+    assert "unknown of equity" in _build_query_text(exposure)

@@ -56,6 +56,9 @@ export const EquityOrderTicket: React.FC<Props> = ({
   const [submitted, setSubmitted] = useState(false);
   const [showLiveModal, setShowLiveModal] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
+  // Set when the fill was not at a live price (market shut): shown with the
+  // confirmation so an old price never passes for a live one.
+  const [priceNote, setPriceNote] = useState<string | null>(null);
 
   const [availableCash, setAvailableCash] = useState<number | null>(null);
   const [watchlistAdded, setWatchlistAdded] = useState(false);
@@ -111,8 +114,13 @@ export const EquityOrderTicket: React.FC<Props> = ({
   // pilots/paper_equity_order.py::execute_equity_order's fill math exactly
   // (dollar sizing -> fractional shares via calculate_stock_sizing;
   // commission $0.005/share, $1.00 minimum).
+  // An emptied or zero size is no order: the button is disabled and nothing is
+  // estimated (the backend refuses a zero size too).
+  const sizeMissing = sizingMode === 'dollar' ? !(dollarAmount > 0) : !(quantity > 0);
   let derivedQuantity: number | null;
-  if (sizingMode === 'dollar') {
+  if (sizeMissing) {
+    derivedQuantity = null;
+  } else if (sizingMode === 'dollar') {
     derivedQuantity =
       effectivePrice === null
         ? null
@@ -151,8 +159,10 @@ export const EquityOrderTicket: React.FC<Props> = ({
     setIsSubmitting(true);
     setShowLiveModal(false);
     setSubmitError(null);
+    setPriceNote(null);
 
     let ok = false;
+    let note: string | null = null;
     try {
       const res = await api.postPaperEquityOrder({
         symbol,
@@ -166,6 +176,8 @@ export const EquityOrderTicket: React.FC<Props> = ({
       });
       console.log(`[Order Execution] ${isLive ? 'LIVE' : 'PAPER'} for ${symbol}:`, res);
       ok = res.ok;
+      note = res.price_note ?? null;
+      setPriceNote(note);
       if (!ok) setSubmitError(res.message || "Order was rejected.");
     } catch (e) {
       console.error("Order failed:", e);
@@ -186,7 +198,7 @@ export const EquityOrderTicket: React.FC<Props> = ({
         setTimeout(() => {
           setSubmitted(false);
           onClear();
-        }, 2000);
+        }, note ? 6000 : 2000); // longer when there is a price note to read
       } else {
         // Don't auto-clear: give the operator a chance to see and act on
         // the "not tracked yet" prompt below instead of it vanishing in 2s.
@@ -621,7 +633,7 @@ export const EquityOrderTicket: React.FC<Props> = ({
       <div style={{ display: 'flex', flexDirection: 'column', gap: 12, marginTop: 4 }}>
         <button
           onClick={handleSubmitClick}
-          disabled={isSubmitting || submitted || isInsufficientCash || priceUnavailable}
+          disabled={isSubmitting || submitted || isInsufficientCash || priceUnavailable || sizeMissing}
           style={{
             background: submitted ? theme.growth : (isLive ? theme.decline : theme.growth),
             color: '#000',
@@ -630,8 +642,8 @@ export const EquityOrderTicket: React.FC<Props> = ({
             padding: '14px',
             fontSize: 15,
             fontWeight: 700,
-            cursor: (isSubmitting || submitted || isInsufficientCash || priceUnavailable) ? 'not-allowed' : 'pointer',
-            opacity: (isSubmitting || isInsufficientCash) ? 0.6 : 1,
+            cursor: (isSubmitting || submitted || isInsufficientCash || priceUnavailable || sizeMissing) ? 'not-allowed' : 'pointer',
+            opacity: (isSubmitting || isInsufficientCash || sizeMissing) ? 0.6 : 1,
             transition: 'background 0.2s',
             width: '100%',
           }}
@@ -644,6 +656,12 @@ export const EquityOrderTicket: React.FC<Props> = ({
                 ? `Live ${stockAction} (Advisory Review)`
                 : `Paper ${stockAction} ${fmtUsd(estimatedTotal)} (${sharesLabel})`}
         </button>
+
+        {submitted && priceNote && (
+          <div data-testid="equity-ticket-price-note" style={{ fontSize: 12, color: theme.caution }}>
+            {priceNote}
+          </div>
+        )}
 
         {submitError && (
           <div style={{

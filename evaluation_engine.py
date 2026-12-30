@@ -1835,7 +1835,11 @@ def _empty_equity_metrics(n_snapshots: int = 0) -> Dict[str, float]:
 def calculate_equity_curve_metrics(
     equity_df: pd.DataFrame, risk_free_rate: float = 0.0
 ) -> Dict[str, float]:
-    """Rolling risk/performance statistics derived from an account equity curve.
+    """Rolling risk statistics derived from an account equity curve.
+
+    They describe the change in ACCOUNT VALUE. The curve carries no record of
+    money moved in or out, so a deposit reads as a gain and a withdrawal as a
+    loss; don't present the result of a real account as investment performance.
 
     Args:
         equity_df: Must contain ``fetched_at`` (parseable to datetime) and
@@ -1846,6 +1850,11 @@ def calculate_equity_curve_metrics(
             returns (vectorized, no ``.iterrows()``).
         risk_free_rate: Annualized risk-free rate used in the Sharpe
             calculation (default 0.0).
+
+    The Sharpe is annualized by the measured spacing (returns per year =
+    ``(n - 1) / years elapsed``), not a fixed 252: account snapshots are saved
+    only when a live fetch succeeds, so gaps are normal. One snapshot a week at
+    252 a year more than doubled it.
 
     Returns:
         Dict with keys ``sharpe_ratio``, ``calmar_ratio``, ``max_drawdown``,
@@ -1888,6 +1897,10 @@ def calculate_equity_curve_metrics(
 
         # ── Sharpe ratio ─────────────────────────────────────────────────
         returns = equity.pct_change().dropna()
+        # Whole days (>= 1 here: at least MIN_SNAPSHOTS_FOR_STATS distinct days),
+        # so the time of day of a snapshot doesn't move the Sharpe.
+        span_days = (df["_day"].iloc[-1] - df["_day"].iloc[0]).days
+        returns_per_year = (n_snapshots - 1) * 365.25 / span_days
         # A degenerate (flat/no-signal) returns series is mathematically
         # constant, but pandas' two-pass std() accumulates floating-point
         # rounding noise over many rows, so it lands near (not bit-identical
@@ -1901,7 +1914,8 @@ def calculate_equity_curve_metrics(
             sharpe_ratio = float("nan")
         else:
             sharpe_ratio = float(
-                (returns.mean() - risk_free_rate / 252.0) / returns.std(ddof=1) * math.sqrt(252)
+                (returns.mean() - risk_free_rate / returns_per_year)
+                / returns.std(ddof=1) * math.sqrt(returns_per_year)
             )
 
         # ── Max drawdown (negative fraction, matching processing_engine.py's
@@ -2053,12 +2067,14 @@ def recommendation_tracking_report(
     dict with keys
         rows                — ``list[dict]`` per-signal comparison
         model_return_30d    — conviction-weighted model return (completed signals)
-        operator_return_30d — simple mean actual return (acted + closed trades)
+        operator_return_30d — simple mean actual return (acted, closed or marked)
         delta               — operator_return_30d − model_return_30d
         n_signals           — total BUY signals in log
         n_acted             — signals where action_taken == "acted"
         n_completed         — model signals where horizon has elapsed
-        n_with_exit         — actual signals with a closed trade exit
+        n_with_exit         — acted signals with an actual return: a closed trade,
+                              or an open one marked at the latest close (its row has
+                              ``trade_open`` True)
         horizon_days        — the horizon used
     """
     from datetime import date
@@ -2199,6 +2215,7 @@ def recommendation_tracking_report(
             actual_entry = float("nan")
             actual_exit = float("nan")
             actual_return = float("nan")
+            trade_open = False
             days_held: Optional[int] = None
             trade_id = entry.trade_id
 
@@ -2220,6 +2237,7 @@ def recommendation_tracking_report(
                         elif not bars.empty:
                             # Trade still open — use latest bar close as surrogate exit
                             actual_exit = float(bars["Close"].iloc[-1])
+                            trade_open = True
 
                         if (
                             not math.isnan(actual_entry)
@@ -2227,6 +2245,8 @@ def recommendation_tracking_report(
                             and actual_entry > 0
                         ):
                             actual_return = (actual_exit - actual_entry) / actual_entry
+                            if str(trade.get("side") or "").strip().lower() == "short":
+                                actual_return = -actual_return
                             n_with_exit += 1
                             actual_returns.append(actual_return)
 
@@ -2255,6 +2275,7 @@ def recommendation_tracking_report(
                 "actual_entry_price": actual_entry,
                 "actual_exit_price": actual_exit,
                 "actual_return": actual_return,
+                "trade_open": trade_open,
                 "days_held": days_held,
                 "trade_id": trade_id,
                 "completed": completed,

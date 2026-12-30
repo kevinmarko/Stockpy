@@ -267,7 +267,7 @@ describe("Milestone 4 Adversarial UI State Testing (WP-H)", () => {
           provenance: "signal_driven",
           conviction: 0.90,
           macro_regime: "LOW_VOLATILITY",
-          raw_forecast: 0.035,
+          raw_forecast: 207.25,
           signal_score: 0.85,
         },
         bridge_status: "bridged",
@@ -313,7 +313,8 @@ describe("Milestone 4 Adversarial UI State Testing (WP-H)", () => {
       expect(screen.getByText("Snapshot: Captured")).toBeInTheDocument();
       expect(screen.getByText("90%")).toBeInTheDocument(); // Model Conviction
       expect(screen.getByText("LOW_VOLATILITY")).toBeInTheDocument();
-      expect(screen.getByText("3.5%")).toBeInTheDocument(); // Raw forecast
+      expect(screen.getByText("$207.25")).toBeInTheDocument(); // Raw forecast: a price in dollars
+      expect(screen.queryByText("20725.0%")).not.toBeInTheDocument();
       expect(screen.getByText("0.85")).toBeInTheDocument(); // Signal score
       expect(screen.getByText("-5.0%")).toBeInTheDocument(); // MAE
       expect(screen.getByText("+10.0%")).toBeInTheDocument(); // MFE

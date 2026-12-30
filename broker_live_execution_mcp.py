@@ -211,7 +211,13 @@ async def confirm_live_trade(confirmation_token: str) -> str:
 
     try:
         broker = _get_broker()
-    except RuntimeError as e:
+    except Exception as e:
+        # Claimed above, so close it out like every other failure below: left
+        # alone the proposal would read "executing" for good.
+        try:
+            store.mark_failed(confirmation_token, str(e))
+        except Exception:
+            pass
         return json.dumps({"status": "error", "message": str(e)})
     om = OrderManager(broker, dry_run=False, risk_gate=PreTradeRiskGate())
 

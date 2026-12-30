@@ -16,10 +16,11 @@ here use ``monkeypatch.setattr(settings, ...)`` rather than
 Coverage
 --------
 * ``_send_ntfy``: POSTs to ``https://ntfy.sh/{topic}`` with the right
-  headers; non-200 response and ``URLError``/``OSError`` both degrade to
+  headers; an unset topic posts nothing; non-200 response and ``URLError``/``OSError`` both degrade to
   ``False`` rather than raising.
 * ``_send_email``: sends via SMTP STARTTLS when ``ALERT_EMAIL_SMTP_PASSWORD``
-  is set; skips (returns ``False``, no SMTP call) when it is not; SMTP
+  and ``ALERT_EMAIL_TO`` are set; skips (returns ``False``, no SMTP call) when
+  either is not; SMTP
   exceptions are swallowed.
 * ``_send_slack``: POSTs the ``{"text": ...}`` payload with an emoji prefix
   keyed by priority; skips when ``ALERT_SLACK_WEBHOOK_URL`` is unset;
@@ -50,14 +51,33 @@ import pytest
 from alerting_mcp import notifier
 
 
+@pytest.fixture(autouse=True)
+def _no_saved_config(monkeypatch, tmp_path):
+    """send() honours alert_config.json: never this checkout's real one."""
+    monkeypatch.setattr(notifier, "_ALERT_CONFIG_PATH", str(tmp_path / "alert_config.json"))
+
+
 # ---------------------------------------------------------------------------
 # _send_ntfy
 # ---------------------------------------------------------------------------
 
 
 class TestSendNtfy:
-    def test_success_posts_expected_headers(self, monkeypatch):
+    @pytest.fixture(autouse=True)
+    def _topic(self, monkeypatch):
         monkeypatch.setattr(settings, "ALERT_NTFY_TOPIC", "my-topic")
+
+    @pytest.mark.parametrize("unset", [None, "", "  "])
+    def test_unset_topic_sends_nothing_and_is_not_delivered(self, monkeypatch, unset):
+        """It used to post to a fixed public topic and report success."""
+        monkeypatch.setattr(settings, "ALERT_NTFY_TOPIC", unset)
+        posted = []
+        monkeypatch.setattr(notifier, "urlopen", lambda req, timeout=None: posted.append(req.full_url))
+
+        assert notifier.send("t", "m", channels=["ntfy"]) == {"ntfy": False}
+        assert posted == []
+
+    def test_success_posts_expected_headers(self, monkeypatch):
         captured = {}
 
         class _Resp:
@@ -144,6 +164,17 @@ class TestSendEmail:
         assert ok is False
         smtp_cls.assert_not_called()
 
+    @pytest.mark.parametrize("unset", [None, "", "  "])
+    def test_skips_when_recipient_unset(self, monkeypatch, unset):
+        """There is no built-in recipient: unconfigured mail used to go to one."""
+        monkeypatch.setattr(settings, "ALERT_EMAIL_SMTP_PASSWORD", "app-password")
+        monkeypatch.setattr(settings, "ALERT_EMAIL_TO", unset)
+        smtp_cls = MagicMock()
+        monkeypatch.setattr(smtplib, "SMTP", smtp_cls)
+
+        assert notifier._send_email("t", "m") is False
+        smtp_cls.assert_not_called()
+
     def test_sends_via_starttls_when_configured(self, monkeypatch):
         monkeypatch.setattr(settings, "ALERT_EMAIL_SMTP_PASSWORD", "app-password")
         monkeypatch.setattr(settings, "ALERT_EMAIL_FROM", "from@example.com")
@@ -168,6 +199,7 @@ class TestSendEmail:
 
     def test_smtp_exception_swallowed(self, monkeypatch):
         monkeypatch.setattr(settings, "ALERT_EMAIL_SMTP_PASSWORD", "app-password")
+        monkeypatch.setattr(settings, "ALERT_EMAIL_TO", "to@example.com")
 
         def _raise(*a, **k):
             raise OSError("connection refused")
@@ -332,4 +364,6 @@ class TestAlertConfigStore:
         notifier.save_alert_config(written)
 
         assert json.loads(path.read_text(encoding="utf-8")) == written
-        assert notifier.get_alert_config() == written
+        loaded = notifier.get_alert_config()
+        assert loaded["channels"] == ["slack"]
+        assert loaded["events"] == {**notifier.DEFAULT_ALERT_EVENTS, "signal_fired": False}

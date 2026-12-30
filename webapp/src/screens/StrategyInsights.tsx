@@ -338,7 +338,9 @@ function SimulatePanel({ pilot }: { pilot: PilotSummary | null }) {
             />
           </div>
           <p style={{ color: theme.textMuted, fontSize: "var(--t-caption)", marginTop: "var(--s-2-5)" }}>
-            Coverage: {result.coverage.symbols_covered} / {result.coverage.symbols_total} symbols
+            Coverage: {result.coverage.symbols_covered} / {result.coverage.symbols_total} symbols. The
+            current Sharpe and drawdown measure your account value, deposits and withdrawals included;
+            the projected ones do not.
           </p>
         </div>
       )}

@@ -313,3 +313,41 @@ def test_pre_compute_keys_scores_by_symbol_on_a_range_indexed_universe(monkeypat
     assert ctx.lgbm_scores == {"AAPL": 0.9, "MSFT": 0.1}
     out = sig.compute(universe.iloc[0], ctx)
     assert out.score == pytest.approx(0.8)
+
+
+# ---------------------------------------------------------------------------
+# The real registry gate (not monkeypatched): a passing row must count for the
+# pickle it was measured on, and only for that one.
+# ---------------------------------------------------------------------------
+def _passing_registry(artifact_file):
+    return {"models": {"lgbm_ranker": {
+        "deployable": True, "cpcv_dsr": 0.98, "pbo": 0.1,
+        "artifact_file": artifact_file,
+    }}}
+
+
+def _point_gate_at(monkeypatch, tmp_path, registry):
+    import ml.lgbm_ranker as ranker_mod
+    import ml.registry_io as registry_io
+
+    monkeypatch.setattr(ranker_mod, "_MODELS_DIR", tmp_path)
+    monkeypatch.setattr(registry_io, "load_registry", lambda *a, **k: registry)
+    return __import__("signals.lgbm_ranker", fromlist=["x"])._registry_deployable
+
+
+def test_registry_gate_true_when_newest_pickle_is_the_measured_one(monkeypatch, tmp_path):
+    (tmp_path / "lgbm_20261201.pkl").write_bytes(b"x")
+    gate = _point_gate_at(monkeypatch, tmp_path, _passing_registry("lgbm_20261201.pkl"))
+    assert gate() is True
+
+
+def test_registry_gate_false_when_a_newer_unmeasured_pickle_exists(monkeypatch, tmp_path):
+    (tmp_path / "lgbm_20261201.pkl").write_bytes(b"x")
+    (tmp_path / "lgbm_20261215.pkl").write_bytes(b"x")
+    gate = _point_gate_at(monkeypatch, tmp_path, _passing_registry("lgbm_20261201.pkl"))
+    assert gate() is False
+
+
+def test_registry_gate_false_when_no_pickle(monkeypatch, tmp_path):
+    gate = _point_gate_at(monkeypatch, tmp_path, _passing_registry("lgbm_20261201.pkl"))
+    assert gate() is False

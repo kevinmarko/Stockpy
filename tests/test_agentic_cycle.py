@@ -7,6 +7,7 @@ subprocess runner and the ntfy notifier are injected fakes.
 from __future__ import annotations
 
 import json
+import os
 import plistlib
 import re
 import subprocess
@@ -926,6 +927,8 @@ class TestLaunch:
             assert cmd[3] == "--allowedTools" and set(cmd[4].split(",")) == set(ac.allowed_tools())
             assert cmd[5:] == ["--model", "opus"] and ac.COORDINATOR_MODEL == "opus"
             assert kw["timeout"] == ac.LAUNCH_TIMEOUT_SECONDS
+            # Marked unattended for the order guard, on top of the normal environment.
+            assert kw["env"][ac.LAUNCHED_ENV] == "1" and kw["env"]["PATH"] == os.environ["PATH"]
             # The coordinator ran the whole cycle.
             started(tmp_path)
             for s in ac.STAGES:

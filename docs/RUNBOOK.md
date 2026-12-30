@@ -3763,7 +3763,10 @@ run's preflight inputs were read from), `agentic_account_unknown` (no
 verified assembled account-scoped input: the Risk Manager had to hand-write
 `portfolio.json` etc. because `assemble` exited 2, so the account can't be
 proven; check `capture_errors.log`), `cycle_state_unknown` (the `agentic/`
-folder or a recent `cycle.json` can't be read; fix permissions), `guard_error: …`.
+folder or a recent `cycle.json` can't be read; fix permissions),
+`launched_session_no_running_cycle` (the timer-started session tried an order tool
+before its cycle began or after it was marked finished or failed; look at what it was doing),
+`guard_error: …`.
 The market-hours check is time-boxed: past 4 s of a slow FMP read the NYSE
 calendar decides (`market_closed: offline_calendar`). While a cycle runs an
 attended `/rh-execute` in another session can't place at all; wait for the

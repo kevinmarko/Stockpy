@@ -14,7 +14,9 @@ Center's "Observability / Mission Control" tab
    ``TransactionsStore``-derived *realized-trade* equity curve
    (``gui/panels/observability.py::_render_observability_equity_curve``); both
    are legitimate but answer different questions, and this endpoint
-   deliberately follows the account-level one per the task's brief.
+   deliberately follows the account-level one per the task's brief. It includes
+   deposits and withdrawals (no record of them is stored), so the screen labels
+   the figures as account value, not investment performance.
 1b. **Portfolio heat** — aggregate adverse open-position P&L / total account
    equity, against ``settings.MAX_PORTFOLIO_HEAT``, sourced from the latest
    ``data.historical_store.HistoricalStore.latest_account_snapshot()`` — the

@@ -1992,7 +1992,7 @@ class ChatMessageRequest(BaseModel):
     context: Optional[str] = None
     # Optional provider selection: 'auto', 'gemini', 'anthropic', 'openai', 'local'
     provider: Optional[str] = None
-    # Optional model slug (e.g. 'claude-3-5-sonnet-20241022', 'gpt-4o', 'deepseek-r1', 'llama3.3')
+    # Optional model slug (e.g. 'claude-sonnet-5-6', 'gpt-4o', 'deepseek-r1', 'llama3.3')
     model: Optional[str] = None
     # Deliberately NO client-supplied base_url field. The "local" provider's
     # outbound endpoint is always settings.LOCAL_LLM_BASE_URL (operator-set,
@@ -2213,6 +2213,28 @@ _CHAT_TOOLS = [
 ]
 
 
+#: Fallback when settings.ANTHROPIC_CHAT_MODEL is unset or blank.
+_ANTHROPIC_CHAT_MODEL_DEFAULT = "claude-sonnet-5-6"
+#: Claude ids offered in the chat's model menu. Keep to ids Anthropic lists as
+#: active: a retired id answers 404 and the chat can only say "something went
+#: wrong" (the three 2024 ids listed here before were all retired).
+_ANTHROPIC_CHAT_MODELS = ("claude-sonnet-5-6", "claude-haiku-5-5", "claude-opus-5-6")
+
+
+def _anthropic_chat_model() -> str:
+    """The default Claude chat model: settings.ANTHROPIC_CHAT_MODEL, the one
+    place it is chosen (the model list, its default and the chat route all
+    read it here)."""
+    name = str(getattr(settings, "ANTHROPIC_CHAT_MODEL", "") or "").strip()
+    return name or _ANTHROPIC_CHAT_MODEL_DEFAULT
+
+
+def _anthropic_chat_models() -> List[str]:
+    """The Claude menu: the configured default first, then the other presets."""
+    default = _anthropic_chat_model()
+    return [default] + [m for m in _ANTHROPIC_CHAT_MODELS if m != default]
+
+
 @app.get(
     "/data/ai/models",
     dependencies=[Depends(require_token)],
@@ -2236,12 +2258,8 @@ async def list_ai_models_endpoint():
             "id": "anthropic",
             "name": "Anthropic Claude",
             "available": bool(getattr(settings, "ANTHROPIC_API_KEY", None)),
-            "default_model": "claude-3-5-sonnet-20241022",
-            "models": [
-                "claude-3-5-sonnet-20241022",
-                "claude-3-5-haiku-20241022",
-                "claude-3-opus-20240229",
-            ],
+            "default_model": _anthropic_chat_model(),
+            "models": _anthropic_chat_models(),
         },
         {
             "id": "openai",
@@ -2395,7 +2413,7 @@ async def chat_endpoint(req: ChatMessageRequest):
                     yield "data: [DONE]\n\n"
                     return
 
-                model_name = req.model or "claude-3-5-sonnet-20241022"
+                model_name = req.model or _anthropic_chat_model()
                 yield _sse("THOUGHT", f"Routing to Claude ({model_name})...")
                 import anthropic
                 # 2026-08 fix: previously inherited the SDK's 10-minute

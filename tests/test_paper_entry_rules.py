@@ -1013,7 +1013,7 @@ def _earnings(monkeypatch, mapping, calls=None):
     """
     import data.historical_store as hs
 
-    def _read(self, symbols, on_or_after):
+    def _read(self, symbols, on_or_after, **_kwargs):
         syms = sorted(symbols)
         if calls is not None:
             calls.append((syms, on_or_after))

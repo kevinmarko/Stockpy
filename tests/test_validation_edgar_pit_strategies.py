@@ -271,6 +271,26 @@ class TestPitAlignmentIsLookaheadFree:
         assert (perturbed.loc[post_filing] == 999999.0).any()
 
 
+    def test_filing_is_not_usable_on_its_own_filing_date(self, tmp_path):
+        """A report filed on day t (often after the close) must not change the
+        value seen AT t; it shows from the next session on."""
+        from data.historical_store import HistoricalStore
+
+        common_index = pd.date_range("2020-01-01", "2020-03-31", freq="B")
+        store = HistoricalStore(db_path=str(tmp_path / "lag.db"))
+        for day, value in (("2020-01-15", 3.0), ("2020-02-12", 7.0)):
+            store.upsert_fundamentals_pit(
+                "AAPL", {"pb_ratio": value}, {"pb_ratio": value}, report_date=day, source="test",
+            )
+
+        pb = _pit_asof_frame(store, ["AAPL"], common_index)["AAPL"]["pb_ratio"]
+
+        assert pd.isna(pb.loc["2020-01-15"])          # first filing: nothing known yet at t
+        assert pb.loc["2020-01-16"] == 3.0
+        assert pb.loc["2020-02-12"] == 3.0            # second filing's day still shows the old one
+        assert pb.loc["2020-02-13"] == 7.0
+
+
 class TestEmptyStoreDeadLetter:
     """The real fresh-clone case: no EDGAR backfill has ever run."""
 

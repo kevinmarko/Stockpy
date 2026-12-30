@@ -62,3 +62,39 @@ def quote_staleness(quote: Any, cutoff: Optional[datetime]) -> Optional[str]:
     if ts < cutoff:
         return f"quote is from {ts.isoformat(timespec='minutes')}, before {cutoff.isoformat(timespec='minutes')}"
     return None
+
+
+def last_price_note(as_of: Optional[datetime], now_utc: Optional[datetime] = None) -> Optional[str]:
+    """How to label a fill at a quote that is not a live price, or ``None``
+    when it is one (market open by the clock, quote from today and no older
+    than ``PAPER_FILL_MAX_QUOTE_AGE_SECONDS``).
+
+    The staleness rule above accepts the last session's price on purpose, so a
+    manual paper trade on a holiday or before the open fills at it; this says
+    so. "last close" when the quote is the last print of a finished regular
+    session, else "last trade" with its time. Never blocks anything. No
+    network: a half day is caught by the quote's age, not a calendar."""
+    from settings import settings
+    from shared.market_hours import _ET, is_us_market_open
+
+    if not isinstance(as_of, datetime):
+        return "Filled at the last known price; the quote does not say when it is from."
+    now = now_utc if now_utc is not None else _now_utc()
+    if as_of.tzinfo is None:
+        as_of = as_of.replace(tzinfo=timezone.utc)
+    quote_et, now_et = as_of.astimezone(_ET), now.astimezone(_ET)
+    try:
+        max_age = float(getattr(settings, "PAPER_FILL_MAX_QUOTE_AGE_SECONDS", 900) or 0)
+    except (TypeError, ValueError):
+        max_age = 900.0
+    is_open = is_us_market_open(now)
+    if is_open and quote_et.date() == now_et.date() and (
+            max_age <= 0 or (now - as_of).total_seconds() <= max_age):
+        return None
+    day = f"{quote_et:%b} {quote_et.day}, {quote_et.year}"
+    minute = quote_et.hour * 60 + quote_et.minute
+    session_over = quote_et.date() < now_et.date() or (not is_open and now_et.hour >= 16)
+    # Vendors stamp the closing print up to a few minutes after 16:00.
+    if session_over and quote_et.weekday() < 5 and 9 * 60 + 30 <= minute <= 16 * 60 + 15:
+        return f"Filled at the last close, {day}."
+    return f"Filled at the last trade, {day}, {quote_et:%H:%M} ET."

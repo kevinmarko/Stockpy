@@ -2403,7 +2403,7 @@ class TestCalibrationDrift:
     def test_fast_path_skips_heavy_import_when_log_missing(self, monkeypatch, tmp_path):
         from scripts.preflight_check import check_calibration_drift
 
-        monkeypatch.chdir(tmp_path)  # no output/decision_log.jsonl here
+        monkeypatch.setattr("scripts.preflight_check.settings", _settings(tmp_path))  # no decision log here
         # Poison the import: if a future edit removes the fast path and this
         # check falls through to `from evaluation_engine import ...`, that
         # import now raises instead of silently succeeding — turning a
@@ -2425,15 +2425,74 @@ class TestCalibrationDrift:
         normally — the fast path must never trigger on a false positive."""
         from scripts.preflight_check import check_calibration_drift
 
-        monkeypatch.chdir(tmp_path)
-        (tmp_path / "output").mkdir()
-        (tmp_path / "output" / "decision_log.jsonl").write_text("")
+        monkeypatch.setattr("scripts.preflight_check.settings", _settings(tmp_path))
+        (tmp_path / "decision_log.jsonl").write_text("")
 
         r = check_calibration_drift()
 
         assert r.passed is True
         assert r.warning is True
         assert "Insufficient history" in r.reason
+
+    @staticmethod
+    def _run(monkeypatch, tmp_path, returns, *, open_trades=False):
+        """The whole check over a decision log in OUTPUT_DIR with one acted BUY
+        per value in ``returns`` (the trade's real result) and flat model prices."""
+        import pandas as pd
+
+        from scripts.preflight_check import check_calibration_drift
+
+        monkeypatch.setattr("scripts.preflight_check.settings", _settings(tmp_path))
+        days = pd.bdate_range("2025-01-02", periods=len(returns))
+        (tmp_path / "decision_log.jsonl").write_text("".join(json.dumps({
+            "symbol": "AAPL", "action_taken": "acted", "signal_action": "BUY", "conviction": 0.5,
+            "notes": "", "timestamp": f"{d.date()}T15:00:00Z", "signal_ts": f"{d.date()}T15:00:00Z",
+            "trade_id": i}) + "\n" for i, d in enumerate(days)))
+        trades = pd.DataFrame({
+            "trade_id": range(len(returns)), "side": "long", "entry_price": 100.0,
+            "exit_price": [None if open_trades else 100.0 * (1 + r) for r in returns],
+            "entry_ts": None, "exit_ts": None})
+        bars = pd.DataFrame({"Close": 100.0}, index=pd.bdate_range("2024-12-02", "2026-02-27"))
+
+        class _Trades:
+            def __init__(self, *, readonly):
+                assert readonly is True
+
+            def get_trade_history(self, symbol):
+                return trades
+
+        class _Bars:
+            def get_bars_bulk(self, symbols, lookback_days):
+                return {s: bars for s in symbols}
+
+        alerts = []
+        monkeypatch.setattr("transactions_store.TransactionsStore", _Trades)
+        monkeypatch.setattr("data.historical_store.HistoricalStore", _Bars)
+        monkeypatch.setattr("observability.alerts.send_alert", lambda *a, **k: alerts.append(a))
+        return check_calibration_drift(), alerts
+
+    def test_warns_on_a_real_shift_in_results(self, monkeypatch, tmp_path):
+        """Results fell from +10% to -20% halfway through 60 trades. The check
+        used to pass no trade store, see no result and report no drift."""
+        r, alerts = self._run(monkeypatch, tmp_path, [0.10] * 30 + [-0.20] * 30)
+        assert r.passed is True and r.warning is True
+        assert "drift detected" in r.reason
+        assert len(alerts) == 1
+
+    def test_steady_results_are_a_clean_pass(self, monkeypatch, tmp_path):
+        r, alerts = self._run(monkeypatch, tmp_path, [0.02, -0.01] * 30)
+        assert r.passed is True and not r.warning
+        assert "across 60 signal(s) with a result" in r.reason and alerts == []
+
+    @pytest.mark.parametrize("returns, open_trades, n", [
+        ([0.10] * 10 + [-0.20] * 10, False, 20),  # too short for the threshold to be reachable
+        ([0.10] * 60, True, 0),                    # open trades have no result yet
+    ])
+    def test_too_few_results_is_never_reported_as_no_drift(self, monkeypatch, tmp_path, returns, open_trades, n):
+        r, alerts = self._run(monkeypatch, tmp_path, returns, open_trades=open_trades)
+        assert r.passed is True and r.warning is True
+        assert f"{n} of {len(returns)} tracked" in r.reason and "No calibration drift" not in r.reason
+        assert alerts == []
 
     def test_included_in_all_checks(self):
         from scripts.preflight_check import ALL_CHECKS, check_calibration_drift

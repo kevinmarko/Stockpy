@@ -107,10 +107,10 @@ def _build_query_text(sector_exposure: Dict[str, SectorExposure]) -> str:
     concentration drives which documents get retrieved.
     """
     ranked = sorted(
-        sector_exposure.values(), key=lambda s: abs(s.pct_of_equity), reverse=True
+        sector_exposure.values(), key=lambda s: abs(s.net_market_value), reverse=True
     )
     parts = [
-        f"{s.sector} ({s.pct_of_equity * 100:.1f}% of equity, symbols: {', '.join(s.symbols)})"
+        f"{s.sector} ({s.pct_label} of equity, symbols: {', '.join(s.symbols)})"
         for s in ranked
     ]
     return "Current portfolio sector exposure: " + "; ".join(parts)
@@ -143,12 +143,16 @@ def _format_context_user_prompt(
 ) -> str:
     lines = ["Sector exposure breakdown:"]
     ranked = sorted(
-        sector_exposure.values(), key=lambda s: abs(s.pct_of_equity), reverse=True
+        sector_exposure.values(), key=lambda s: abs(s.net_market_value), reverse=True
     )
     for s in ranked:
         lines.append(
-            f"  - {s.sector}: {s.pct_of_equity * 100:.1f}% of equity "
+            f"  - {s.sector}: {s.pct_label} of equity "
             f"(net market value ${s.net_market_value:,.2f}; symbols: {', '.join(s.symbols)})"
+            + (
+                f" [no price, not counted: {', '.join(s.unpriced_symbols)}]"
+                if s.unpriced_symbols else ""
+            )
         )
     if documents:
         lines.append("\nRetrieved context documents (real, from the ingested sentiment corpus):")

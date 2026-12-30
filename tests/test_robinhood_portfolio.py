@@ -579,6 +579,9 @@ def _patch_robinhood(monkeypatch, holdings=None, dividends=None,
         "data.robinhood_portfolio.r.load_account_profile",
         lambda: account if account is not None else {"buying_power": "500.00"},
     )
+    # A readable fill history with no sale: every dividend counts. The sold-shares
+    # cases live in tests/test_robinhood_dividends_fetch.py.
+    monkeypatch.setattr("data.robinhood_portfolio._load_fills_by_symbol", lambda: {"OTHER": []})
 
 
 class TestDividendCorrelation:

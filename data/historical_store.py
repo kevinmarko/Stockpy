@@ -3968,8 +3968,16 @@ class HistoricalStore:
         after: Optional[str] = None,
         actuals_only: bool = False,
         limit: Optional[int] = None,
+        prefer_latest_fetch: bool = False,
     ) -> List[Dict[str, Any]]:
         """Return *symbol*'s stored earnings events, newest first.
+
+        ``prefer_latest_fetch`` (only with ``after``) puts the rows the
+        symbol's most recent fetch wrote first, so with ``limit=1`` a date the
+        company has since moved (an older row the vendor no longer lists) is
+        not returned as the next date. When that fetch listed no later date
+        (for example only the no-data sentinel) the stored date still comes
+        back. History reads leave it off: they need every row.
 
         The two date filters are deliberately separate rather than one
         as-of cutoff, because the two legitimate reads have OPPOSITE
@@ -4006,6 +4014,12 @@ class HistoricalStore:
                 clauses += " AND eps_actual IS NOT NULL"
 
             order = " ORDER BY event_date ASC" if after else " ORDER BY event_date DESC"
+            if after and prefer_latest_fetch:
+                order = (
+                    " ORDER BY (fetched_at = (SELECT MAX(e2.fetched_at) FROM "
+                    "earnings_events e2 WHERE e2.symbol = ?)) DESC, event_date ASC"
+                )
+                params.append(sym)
             limit_clause = ""
             if limit is not None:
                 limit_clause = " LIMIT ?"
@@ -4053,7 +4067,7 @@ class HistoricalStore:
         )
 
     def next_earnings_by_symbol(
-        self, symbols: Iterable[str], on_or_after: str
+        self, symbols: Iterable[str], on_or_after: str, *, prefer_latest_fetch: bool = False
     ) -> Dict[str, Dict[str, Optional[str]]]:
         """Next scheduled earnings date and last fetch time per symbol (strict).
 
@@ -4069,6 +4083,14 @@ class HistoricalStore:
         visible -- unlike the ``Days_To_Earnings`` column, which uses
         ``event_date > as_of``. A scheduled date is public, so this is not
         lookahead.
+
+        ``prefer_latest_fetch`` takes ``next_date`` from the rows the symbol's
+        most recent fetch wrote, so a date the company has since moved (an
+        older row the vendor no longer lists) is not read as still scheduled.
+        When that fetch listed no such date (for example only the sentinel)
+        the stored date is kept, as with the flag off: an empty vendor answer
+        must not drop a real date from the gate. Off by default, so existing
+        callers read exactly as before.
 
         Unlike :meth:`get_earnings_events`, a DB error RAISES instead of
         reading as "no rows": the caller fails closed on it. Symbols are
@@ -4091,12 +4113,17 @@ class HistoricalStore:
                     db_rows = conn.execute(
                         "SELECT symbol, "
                         "MIN(CASE WHEN event_date != '1900-01-01' AND event_date >= ? "
-                        "THEN event_date END), MAX(fetched_at) "
+                        "THEN event_date END), MAX(fetched_at), "
+                        "MIN(CASE WHEN event_date != '1900-01-01' AND event_date >= ? "
+                        "AND fetched_at = (SELECT MAX(e2.fetched_at) FROM earnings_events e2 "
+                        "WHERE e2.symbol = earnings_events.symbol) THEN event_date END) "
                         f"FROM earnings_events WHERE symbol IN ({placeholders}) "  # nosec B608
                         "GROUP BY symbol",
-                        (str(on_or_after), *chunk),
+                        (str(on_or_after), str(on_or_after), *chunk),
                     ).fetchall()
-                    for sym, next_date, fetched_at in db_rows:
+                    for sym, next_date, fetched_at, latest_next in db_rows:
+                        if prefer_latest_fetch and latest_next is not None:
+                            next_date = latest_next
                         out[str(sym).upper()] = {
                             "next_date": str(next_date) if next_date is not None else None,
                             "fetched_at": str(fetched_at) if fetched_at is not None else None,

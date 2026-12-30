@@ -25,9 +25,14 @@ def _serialize(proposal: Any) -> Dict[str, Any]:
     def _iso(value: Optional[Any]) -> Optional[str]:
         if value is None:
             return None
+        # The store keeps naive UTC (execution/live_trade_proposals_store._now).
+        # Sent without an offset, a browser reads it as local time: a 5-minute
+        # expiry showed as "in 5h" in New York.
+        # (Duck-typed, no datetime import: this module stays stdlib-light.)
         isoformat = getattr(value, "isoformat", None)
         if callable(isoformat):
-            return isoformat()
+            naive_datetime = hasattr(value, "hour") and getattr(value, "tzinfo", 0) is None
+            return isoformat() + ("+00:00" if naive_datetime else "")
         return value
 
     return {

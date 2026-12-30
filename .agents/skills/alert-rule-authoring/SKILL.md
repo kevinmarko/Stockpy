@@ -101,15 +101,16 @@ here.
   `ALERT_EMAIL_FROM`, `ALERT_EMAIL_SMTP_HOST`/`_PORT`/`_PASSWORD`,
   `ALERT_SLACK_WEBHOOK_URL`, `ALERT_CHANNELS`), so a value that exists only in
   `.env` is seen (CLAUDE.md's Settings rule "Read config via `settings.X`,
-  never `os.environ`"). Two things differ from `alerting.notify()` even though
-  both read `settings.ALERT_NTFY_TOPIC`: when it is unset the MCP notifier's
-  ntfy channel falls back to the literal topic `investyo-alerts` instead of
-  being a silent no-op, and it also has its own `ALERT_CHANNELS` selector
-  (default `ntfy`). `get_alert_config()`/
+  never `os.environ`"). Like `alerting.notify()` it reads `settings.ALERT_NTFY_TOPIC`
+  and sends nothing when that is unset (there is no default topic); unlike it,
+  it logs a warning, reports the channel as failed, and has its own
+  `ALERT_CHANNELS` selector (default `ntfy`). `get_alert_config()`/
   `save_alert_config(config)` persist the event-subscription config
   (`signal_fired`/`model_stale`/`pipeline_failed`/`pit_audit_failed`
   booleans + active `channels` list) to `alert_config.json` at the repo
-  root. `send(title, message, priority="default", channels=None)` dispatches
+  root. `send()` honours its channels; `event_enabled(name)` is asked by the
+  real senders (watch-rule conviction alerts, the cycle's error push, the model
+  staleness alert), so a new sender for one of those events must ask it too. `send(title, message, priority="default", channels=None)` dispatches
   to each active channel's `_send_*` handler and returns a `dict[str, bool]`
   of per-channel success — this is what `send_test_alert` reports back to
   the caller. This module is documented in

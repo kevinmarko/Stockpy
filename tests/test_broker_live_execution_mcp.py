@@ -654,6 +654,10 @@ async def test_confirm_live_trade_going_live_returns_json_error_and_submits_noth
     assert "Robinhood" in data["message"]
     mock_fmp_cls.assert_not_called()
     mock_om_cls.assert_not_called()
+    # The claim is closed out, never left "executing".
+    after = store.get_by_token(token)
+    assert after.status == "failed"
+    assert "Robinhood" in after.error_message
 
 
 def test_get_broker_uses_fmp_paper_when_not_going_live():

@@ -696,7 +696,7 @@ Paper trading = running with real market data and real logic, but simulated mone
   merges the same symbol across owners and sorts; the right pane shows the selected symbol's legs,
   entry date, holding days, the main pipeline's ATR stop and distance to it, a price chart since
   entry, and its orders and closed trades. **Buy** / **Sell** open the Trade tab with it quoted.
-- **Trade**: Quick Trade for any FMP-quotable symbol (manual, paper only).
+- **Trade**: Quick Trade for any FMP-quotable symbol (manual, paper only). While the market is shut it fills at the last price it can still trust, and the confirmation says so ("Filled at the last close, Dec 31, 2026.").
 - **Orders**, **Closed trades** (with the Autopsy link) and **Trade quality controls**.
 - **Lab ledger**: the paper lab's own, separate paper account (see below).
 
@@ -1025,7 +1025,7 @@ past the attention strip, portfolio risk, and equity chart are collapsed under a
 |-------|--------------|
 | Attention strip (top) | Items that need action: circuit-breaker trips, portfolio heat over limit, risk-gate blocks, sizing-cap escalations, a heartbeat older than 120 s, the macro gate being off. Shows "All clear" when nothing qualifies. |
 | Control · Macro regime gate | Toggle for `MACRO_REGIME_GATE_ENABLED`, plus regime, VIX, Sahm Rule, HY OAS, 10Y-2Y, HMM risk-on probability, and the snapshot's macro kill verdict (tripped / clear / unknown) |
-| Portfolio risk | Portfolio heat and exposure over the account equity history |
+| Portfolio risk | Sharpe, Calmar, drawdown and CAGR of the total account value (deposits and withdrawals count as gains and losses, so this is not investment performance), plus portfolio heat |
 | Equity & drawdown | Equity curve and drawdown |
 | Data integrity | Point-in-time fundamentals coverage and a one-symbol audit (see below) |
 | Forecast skill / Forecast skill by symbol | Portfolio-wide and per-symbol forecast reliability and weights |

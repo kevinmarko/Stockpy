@@ -267,13 +267,19 @@ def _public_progress(progress_json: Optional[str]) -> Optional[Dict[str, Any]]:
     return payload
 
 
+def _utc_iso(value: Optional[datetime]) -> Optional[str]:
+    """ISO text with the UTC offset. Rows store naive UTC; sent without an
+    offset, the browser reads the time as local (hours off outside UTC)."""
+    return value.replace(tzinfo=timezone.utc).isoformat() if value else None
+
+
 def _row_to_dict(row: PipelineRun) -> Dict[str, Any]:
     return {
         "run_id": row.run_id,
         "state": row.state,
         "mode": row.mode,
-        "started_at": row.started_at.isoformat() if row.started_at else None,
-        "finished_at": row.finished_at.isoformat() if row.finished_at else None,
+        "started_at": _utc_iso(row.started_at),
+        "finished_at": _utc_iso(row.finished_at),
         "duration_seconds": row.duration_seconds,
         "error": row.error,
         "reason": row.reason,

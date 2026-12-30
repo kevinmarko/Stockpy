@@ -471,6 +471,35 @@ class TestAiModelsEndpoint:
             assert "local" in providers_by_id
             assert providers_by_id["local"]["available"] is True
 
+            claude = providers_by_id["anthropic"]
+            assert claude["default_model"] == settings.ANTHROPIC_CHAT_MODEL
+            assert claude["models"][0] == claude["default_model"]
+            assert not set(claude["models"]) & _RETIRED_CLAUDE_IDS
+
+    def test_claude_default_and_list_come_from_one_setting(self, monkeypatch):
+        """No retired id is offered, and the default, the list and the chat
+        route's fallback all follow settings.ANTHROPIC_CHAT_MODEL."""
+        assert data_api._anthropic_chat_model() == "claude-sonnet-5-6"
+        models = data_api._anthropic_chat_models()
+        assert models == ["claude-sonnet-5-6", "claude-haiku-5-5", "claude-opus-5-6"]
+        assert not set(models) & _RETIRED_CLAUDE_IDS
+
+        monkeypatch.setattr(settings, "ANTHROPIC_CHAT_MODEL", "claude-haiku-5-5")
+        assert data_api._anthropic_chat_model() == "claude-haiku-5-5"
+        assert data_api._anthropic_chat_models() == [
+            "claude-haiku-5-5", "claude-sonnet-5-6", "claude-opus-5-6",
+        ]
+        # A blank value falls back to the built-in default, never to "".
+        monkeypatch.setattr(settings, "ANTHROPIC_CHAT_MODEL", "  ")
+        assert data_api._anthropic_chat_model() == "claude-sonnet-5-6"
+
+
+#: Ids Anthropic has retired (requests answer 404); none may be offered.
+_RETIRED_CLAUDE_IDS = {
+    "claude-3-5-sonnet-20241022", "claude-3-5-haiku-20241022", "claude-3-opus-20240229",
+    "claude-sonnet-4-5",
+}
+
 
 class TestMultiProviderRouting:
     """Tests for multi-provider routing (OpenAI, Local LLM, Claude, Gemini)."""

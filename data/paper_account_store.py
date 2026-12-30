@@ -2666,6 +2666,23 @@ class PaperAccountStore:
                 acc = PaperAccount(id=1, cash_balance=cash_value)
                 session.add(acc)
 
+    @staticmethod
+    def _lock_account(session) -> Optional["PaperAccount"]:
+        """The ``paper_account`` row, read under the account write lock (None
+        when there is no row). Every method that changes cash or a position
+        starts its transaction with this, before it reads anything it will
+        change.
+
+        ``with_for_update()`` alone locks nothing on SQLite (it has no row
+        locks, so SQLAlchemy drops it), and the driver opens the transaction
+        only at the first write. Two writers could therefore both read the same
+        cash, and the second one's fixed new balance wiped out the first one's
+        trade. The no-op UPDATE is that first write: it takes SQLite's write
+        lock (waiting up to ``busy_timeout``) before the row is read, and locks
+        the row on Postgres."""
+        session.execute(text("UPDATE paper_account SET id = id WHERE id = 1"))
+        return session.query(PaperAccount).filter_by(id=1).with_for_update().first()
+
     def _create_entry_snapshot(
         self,
         session,
@@ -2983,7 +3000,7 @@ class PaperAccountStore:
             return False
 
         with session_scope(self.Session) as session:
-            acc = session.query(PaperAccount).filter_by(id=1).with_for_update().first()
+            acc = self._lock_account(session)
             if not acc:
                 return False
             # Idempotency: a client_order_id that already FILLED is a no-op
@@ -3260,7 +3277,7 @@ class PaperAccountStore:
             return False
 
         with session_scope(self.Session) as session:
-            acc = session.query(PaperAccount).filter_by(id=1).with_for_update().first()
+            acc = self._lock_account(session)
             if not acc:
                 return False
             # Idempotency: a client_order_id that already FILLED is a no-op
@@ -3540,7 +3557,7 @@ class PaperAccountStore:
             net_cash_impact = leg_cash_sum - commission_and_fees
 
         with session_scope(self.Session) as session:
-            acc = session.query(PaperAccount).filter_by(id=1).with_for_update().first()
+            acc = self._lock_account(session)
             if not acc:
                 return False
             # Idempotency: a client_order_id that already FILLED is a no-op
@@ -4316,7 +4333,7 @@ class PaperAccountStore:
             fee_refund_unrecorded = False
             if excess > _QTY_EPSILON:
                 if acc is None:
-                    acc = session.query(PaperAccount).filter_by(id=1).with_for_update().first()
+                    acc = self._lock_account(session)
                 if old_comm is None or old_comm < 0.0:
                     # Never a guessed fee (CONSTRAINT #4): nothing recorded, nothing refunded.
                     fee_refund_unrecorded = True
@@ -4564,7 +4581,7 @@ class PaperAccountStore:
                 old_amt = float(eff.amount or 0.0)
                 if eff.status == CA_EFFECT_PAID:
                     if acc is None:
-                        acc = session.query(PaperAccount).filter_by(id=1).with_for_update().first()
+                        acc = self._lock_account(session)
                     cash_adj = new_amt - old_amt
                     if acc is not None:
                         acc.cash_balance = float(acc.cash_balance) + cash_adj
@@ -4939,9 +4956,9 @@ class PaperAccountStore:
         now = datetime.now(timezone.utc).replace(tzinfo=None)
         try:
             with session_scope(self.Session) as session:
-                # The account row lock serialises this with fills (SQLite
-                # serialises writers anyway); the event row is the real guard.
-                session.query(PaperAccount).filter_by(id=1).with_for_update().first()
+                # The account lock serialises this with fills; the event row
+                # is the real guard against applying it twice.
+                self._lock_account(session)
                 if session.get(PaperCorporateAction, (sym, ex, CORPORATE_ACTION_SPLIT)) is not None:
                     out["status"] = "already_applied"
                     return out
@@ -5050,7 +5067,7 @@ class PaperAccountStore:
         now = datetime.now(timezone.utc).replace(tzinfo=None)
         try:
             with session_scope(self.Session) as session:
-                session.query(PaperAccount).filter_by(id=1).with_for_update().first()
+                self._lock_account(session)
                 if session.get(PaperCorporateAction, (sym, ex, CORPORATE_ACTION_DIVIDEND)) is not None:
                     out["status"] = "already_applied"
                     return out
@@ -5121,7 +5138,7 @@ class PaperAccountStore:
         now = datetime.now(timezone.utc).replace(tzinfo=None)
         paid: List[Dict[str, Any]] = []
         with session_scope(self.Session) as session:
-            acc = session.query(PaperAccount).filter_by(id=1).with_for_update().first()
+            acc = self._lock_account(session)
             if acc is None:
                 return []
             due = (
@@ -6194,7 +6211,7 @@ class PaperAccountStore:
         settled_records = []
 
         with session_scope(self.Session) as session:
-            acc = session.query(PaperAccount).filter_by(id=1).with_for_update().first()
+            acc = self._lock_account(session)
             if not acc:
                 return []
 

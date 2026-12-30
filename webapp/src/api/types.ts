@@ -2257,7 +2257,8 @@ export interface GravityAuditStatus {
 // cannot compute is `null`, never a fabricated 0 (CONSTRAINT #4).
 // ---------------------------------------------------------------------------
 
-/** Sharpe/Calmar/MaxDD/MaxDD-duration/CAGR over the full account equity history. */
+/** Sharpe/Calmar/MaxDD/MaxDD-duration/CAGR of the total account value, deposits
+ * and withdrawals included: not investment performance. */
 export interface PortfolioRiskMetrics {
   sharpe_ratio: number | null;
   calmar_ratio: number | null;
@@ -5095,6 +5096,9 @@ export interface EquityOrderResult {
   ok: boolean;
   order_id: string | null;
   message: string;
+  /** Set on a fill that was not at a live price, e.g. "Filled at the last
+   *  close, Dec 31, 2026." (market shut). Null or absent otherwise. */
+  price_note?: string | null;
 }
 
 
@@ -5444,6 +5448,8 @@ export interface RetrospectiveSnapshot {
   conviction?: number | null;
   macro_regime?: string | null;
   signal_score?: number | null;
+  // The 30-day forecast PRICE in dollars (execution/trade_context.py's
+  // Forecast_30), not a return.
   raw_forecast?: number | null;
   key_indicators_json?: string | null;
   // The real wire key is `decision_rationale` (pilots/retrospective_

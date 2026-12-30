@@ -441,11 +441,13 @@ def adapt_recommendation_tracking_rows(
           resolvable model comparison). This is the natural per-signal
           judgment-edge stream: persistent drift here means the operator's
           real-world edge over/under the model is systematically changing.
+          A row whose trade is still open (``trade_open``) is skipped: its
+          return is today's mark, not a result.
         * ``"model_return"`` — the model's own paper-equivalent return per
           completed signal (drift here flags the *signal itself* degrading,
           independent of operator behavior).
         * ``"actual_return"`` — the operator's realized return per acted
-          signal.
+          signal (open trades skipped, as above).
 
     Returns
     -------
@@ -461,6 +463,8 @@ def adapt_recommendation_tracking_rows(
 
     for row in rows:
         try:
+            if metric != "model_return" and row.get("trade_open"):
+                continue  # marked at the latest close, not a result yet
             if metric == "calibration_error":
                 model_ret = row.get("model_return")
                 actual_ret = row.get("actual_return")

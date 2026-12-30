@@ -17,7 +17,10 @@ import numpy as np
 
 logger = logging.getLogger(__name__)
 
-USER_AGENT = "InvestYo_Quant_Platform (beforecoast@gmail.com)"
+# SEC's fair-access policy asks every client to identify itself. The operator's
+# own settings.EDGAR_USER_AGENT is sent when set; this names only the project,
+# so the public code carries nobody's address.
+USER_AGENT = "InvestYo_Quant_Platform (github.com/kevinmarko/stockpy)"
 SEC_TICKERS_URL = "https://www.sec.gov/files/company_tickers.json"
 SEC_FACTS_URL_TEMPLATE = "https://data.sec.gov/api/xbrl/companyfacts/CIK{cik}.json"
 SEC_SUBMISSIONS_URL_TEMPLATE = "https://data.sec.gov/submissions/CIK{cik}.json"
@@ -189,7 +192,8 @@ def _http_get(url: str) -> bytes:
     cooldown_seconds = float(getattr(_settings, "EDGAR_COOLDOWN_SECONDS", 300.0))
 
     _throttle()
-    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    user_agent = str(getattr(_settings, "EDGAR_USER_AGENT", "") or "").strip() or USER_AGENT
+    req = urllib.request.Request(url, headers={"User-Agent": user_agent})
     try:
         # Bandit B310: `url` is always an internally-built SEC EDGAR API URL
         # (fixed https:// base + resolved CIK/accession), never raw external

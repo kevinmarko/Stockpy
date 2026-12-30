@@ -728,6 +728,55 @@ class TestAnalyticsWidgetsSmoke:
         assert "requests" in payload
         assert isinstance(payload["requests"], list)
 
+    @pytest.mark.parametrize("server_token, my_token, status, parity", [
+        ("read-tok", "read-tok", 200, "OK"),
+        ("read-tok", "", 401, "AUTH REJECTED"),
+        ("", "", 200, "OK"),
+    ])
+    def test_trace_webapp_network_sends_the_token_and_reports_the_real_status(
+        self, monkeypatch, server_token, my_token, status, parity
+    ):
+        """With STATE_API_TOKEN set it sent no token and called the 401s "503 OFFLINE"."""
+        import urllib.error
+        import urllib.request
+
+        import investyo_mcp_server as srv
+
+        class _Resp:
+            status = 200
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        def _urlopen(req, timeout=None):
+            if server_token and req.get_header("Authorization") != f"Bearer {server_token}":
+                raise urllib.error.HTTPError(req.full_url, 401, "Unauthorized", {}, None)
+            return _Resp()
+
+        monkeypatch.setattr(srv._settings, "STATE_API_TOKEN", my_token)
+        monkeypatch.setattr(urllib.request, "urlopen", _urlopen)
+
+        result = srv.trace_webapp_network("/")
+
+        payload = json.loads(result.split("```json", 1)[1].split("```", 1)[0])
+        assert {(r["status"], r["parity"]) for r in payload["requests"]} == {(status, parity)}
+        assert "read-tok" not in result
+
+    def test_trace_webapp_network_no_server_is_offline(self, monkeypatch):
+        import urllib.error
+        import urllib.request
+
+        import investyo_mcp_server as srv
+
+        def _refused(req, timeout=None):
+            raise urllib.error.URLError("refused")
+
+        monkeypatch.setattr(urllib.request, "urlopen", _refused)
+        assert "503 | " in srv.trace_webapp_network("/") and "OFFLINE" in srv.trace_webapp_network("/")
+
     def test_tune_strategy_parameters_refuses_to_fabricate(self):
         """CONSTRAINT #4: this tool has no real backtest behind it, so it must
         raise rather than serve a fabricated Sharpe/MaxDD/win-rate derived

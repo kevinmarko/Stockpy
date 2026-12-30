@@ -20,6 +20,34 @@ def test_get_cik(mock_tickers):
     assert edgar_fundamentals.get_cik("MSFT") == "0000789019"
     assert edgar_fundamentals.get_cik("UNKNOWN") is None
 
+@pytest.mark.parametrize("configured, sent", [
+    ("Example Co admin@example.com", "Example Co admin@example.com"),
+    ("", edgar_fundamentals.USER_AGENT),
+])
+def test_user_agent_is_the_operators_setting_and_the_default_has_no_address(monkeypatch, configured, sent):
+    seen = []
+
+    class _Resp:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def read(self):
+            return b"{}"
+
+    monkeypatch.setattr(settings, "EDGAR_USER_AGENT", configured)
+    monkeypatch.setattr(edgar_fundamentals, "_edgar_in_cooldown", lambda: False)
+    monkeypatch.setattr(edgar_fundamentals.urllib.request, "urlopen",
+                        lambda req, timeout=10: seen.append(req.get_header("User-agent")) or _Resp())
+
+    edgar_fundamentals._http_get("https://x.test/y")
+
+    assert seen == [sent]
+    assert "@" not in edgar_fundamentals.USER_AGENT
+
+
 def _fy(val, filed="2020-01-15", start="2019-01-01", end="2019-12-31"):
     """A fiscal-year (10-K) duration point."""
     return {"val": val, "start": start, "end": end, "filed": filed, "form": "10-K", "fp": "FY"}

@@ -2823,6 +2823,7 @@ async def _execute_broker_orders(
                     earnings_info = await asyncio.to_thread(
                         lambda: HistoricalStore(readonly=True).next_earnings_by_symbol(
                             _buy_syms, on_or_after=_live_on_or_after,
+                            prefer_latest_fetch=True,
                         )
                     )
                 telemetry.info(
@@ -2866,6 +2867,10 @@ async def _execute_broker_orders(
                 if _buy_syms:
                     _on_or_after = earnings_today_et.isoformat()
                     # Off the event loop (a sync DB read inside async def).
+                    # Deliberately WITHOUT prefer_latest_fetch (the live read
+                    # above has it): arm H's rule stays as it was for the
+                    # length of the study, so a moved earnings date can still
+                    # read as its old date here.
                     earnings_info = await asyncio.to_thread(
                         lambda: HistoricalStore(readonly=True).next_earnings_by_symbol(
                             _buy_syms, on_or_after=_on_or_after,
@@ -4471,13 +4476,17 @@ def _validate_dashboard(final_df, *, strict: bool) -> bool:
         return False
 
 
-def _build_daily_summary(ctx) -> "tuple[dict, list]":
+def _build_daily_summary(ctx, now: "Optional[datetime]" = None) -> "tuple[dict, list]":
     """Build the ``(pnl_summary, warnings)`` pair for the end-of-cycle summary
     from state the just-completed cycle already produced.
 
     Both halves degrade to safe empties on any failure (CONSTRAINT #6) — the
     summary is a diagnostic, never a source of fabricated numbers (CONSTRAINT
-    #4). ``pnl_summary`` is realized P&L by strategy for trades CLOSED today
+    #4). ``pnl_summary`` is realized P&L by strategy for trades CLOSED today,
+    where "today" is the US/Eastern (market) date: stored exit times are naive
+    UTC, and on the UTC date an evening run (after 7 PM ET in winter) dropped
+    the session that had just ended. It is price difference times shares,
+    before trading costs (this store records none). ``now`` is for tests.
     (empty when no round-trip closed this session → the dispatcher renders a
     "no closed trades today" line). ``warnings`` surfaces macro-gate and
     empty-signal conditions read straight off ``ctx``.
@@ -4485,16 +4494,20 @@ def _build_daily_summary(ctx) -> "tuple[dict, list]":
     pnl_summary: dict = {}
     warnings: list = []
 
-    # --- Realized P&L by strategy, for trades closed today (UTC) ---
+    # --- Realized P&L by strategy, for trades closed today (US/Eastern) ---
     try:
         from transactions_store import TransactionsStore
 
         closed = TransactionsStore().closed_trades_df()
         if closed is not None and not closed.empty:
             closed = closed.copy()
-            closed["exit_ts"] = pd.to_datetime(closed["exit_ts"], errors="coerce")
-            today = pd.Timestamp(datetime.now(timezone.utc).date())
-            todays = closed[closed["exit_ts"].dt.normalize() == today]
+            exit_utc = pd.to_datetime(closed["exit_ts"], errors="coerce", utc=True)
+            closed["exit_ts"] = exit_utc
+            now_utc = pd.Timestamp(now or datetime.now(timezone.utc))
+            if now_utc.tzinfo is None:
+                now_utc = now_utc.tz_localize("UTC")
+            today_et = now_utc.tz_convert("America/New_York").date()
+            todays = closed[exit_utc.dt.tz_convert("America/New_York").dt.date == today_et]
             for tr in todays.to_dict("records"):
                 try:
                     entry = float(tr["entry_price"])

@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import csv
 import logging
+import math
 import os
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Dict, List
@@ -55,12 +56,26 @@ _SECTOR_MAP_LOADED = False
 
 @dataclass(frozen=True)
 class SectorExposure:
-    """Net exposure to one GICS-style sector across the current portfolio."""
+    """Net exposure to one GICS-style sector across the current portfolio.
+
+    ``pct_of_equity`` is NaN when account equity is unknown or zero: a share
+    of an unknown total is not 0% (CONSTRAINT #4). ``unpriced_symbols`` are
+    the holdings in ``symbols`` that had no market value; they add nothing to
+    ``net_market_value``, so the figure understates the sector by them.
+    """
 
     sector: str
     net_market_value: float
     pct_of_equity: float
     symbols: List[str] = field(default_factory=list)
+    unpriced_symbols: List[str] = field(default_factory=list)
+
+    @property
+    def pct_label(self) -> str:
+        """``"12.3%"``, or ``"unknown"`` when the share could not be measured."""
+        if not math.isfinite(self.pct_of_equity):
+            return "unknown"
+        return f"{self.pct_of_equity * 100:.1f}%"
 
 
 def _load_sector_map(csv_path: str = _TICKER_SECTORS_CSV) -> Dict[str, str]:
@@ -140,29 +155,41 @@ def compute_sector_exposure(
             return {}
 
         sector_map = _load_sector_map(csv_path)
-        total_equity = float(getattr(snapshot, "total_equity", 0.0) or 0.0)
+        raw_equity = getattr(snapshot, "total_equity", None)
+        total_equity = float(raw_equity) if raw_equity is not None else float("nan")
 
         buckets: Dict[str, Dict[str, object]] = {}
         for symbol, position in positions.items():
             sym = str(symbol).upper()
             sector = sector_map.get(sym, _UNKNOWN_SECTOR)
-            market_value = float(getattr(position, "market_value", 0.0) or 0.0)
+            raw_value = getattr(position, "market_value", None)
+            market_value = float(raw_value) if raw_value is not None else float("nan")
 
             bucket = buckets.setdefault(
-                sector, {"net_market_value": 0.0, "symbols": []}
+                sector, {"net_market_value": 0.0, "symbols": [], "unpriced": []}
             )
-            bucket["net_market_value"] += market_value  # type: ignore[operator]
+            if math.isfinite(market_value):
+                bucket["net_market_value"] += market_value  # type: ignore[operator]
+            else:
+                # No price: not $0. Kept in the sector, listed as unpriced.
+                bucket["unpriced"].append(sym)  # type: ignore[union-attr]
             bucket["symbols"].append(sym)  # type: ignore[union-attr]
 
         result: Dict[str, SectorExposure] = {}
         for sector, bucket in buckets.items():
             net_mv = float(bucket["net_market_value"])  # type: ignore[arg-type]
-            pct = (net_mv / total_equity) if total_equity else 0.0
+            # Unknown or zero equity: the share is unknown (NaN), never 0%.
+            pct = (
+                net_mv / total_equity
+                if math.isfinite(total_equity) and total_equity != 0.0
+                else float("nan")
+            )
             result[sector] = SectorExposure(
                 sector=sector,
                 net_market_value=net_mv,
                 pct_of_equity=pct,
                 symbols=sorted(bucket["symbols"]),  # type: ignore[arg-type]
+                unpriced_symbols=sorted(bucket["unpriced"]),  # type: ignore[arg-type]
             )
         return result
     except Exception as exc:

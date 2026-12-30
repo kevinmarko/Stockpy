@@ -84,6 +84,11 @@ function regimeColor(regime: string | null): string {
  * module-level cache dedups the extra fetch to nothing); omit it for a
  * heading with no `helpKey`.
  */
+/** The account history has no record of money moved in or out, so these figures
+ * can't be called performance (evaluation_engine.calculate_equity_curve_metrics). */
+const ACCOUNT_VALUE_NOTE =
+  "Change in total account value since the first snapshot. Deposits and withdrawals count as gains and losses, so this is not investment performance.";
+
 function SectionHeading({
   title,
   sub,
@@ -1203,7 +1208,7 @@ export function Observability() {
               <div key="portfolioRisk">
                 <section className="card card-pad" style={{ display: "flex", flexDirection: "column", height: "100%", padding: 0 }}>
                   <div className="drag-handle">
-                    <SectionHeading id="portfolio-risk" title="Portfolio risk" sub="Over the full account equity history" />
+                    <SectionHeading id="portfolio-risk" title="Portfolio risk" sub={ACCOUNT_VALUE_NOTE} />
                   </div>
                   <div style={{ padding: "0 var(--s-3) var(--s-3)", flex: 1, overflow: "auto" }}>
                     <div className="tiles" style={{ marginBottom: "var(--s-3)" }}>
@@ -1258,7 +1263,7 @@ export function Observability() {
               <div key="equity">
                 <section className="card card-pad" style={{ display: "flex", flexDirection: "column", height: "100%", padding: 0 }}>
                   <div className="drag-handle">
-                    <SectionHeading title="Equity & drawdown" />
+                    <SectionHeading title="Equity & drawdown" sub="Total account value, deposits and withdrawals included" />
                   </div>
                   <div style={{ padding: "0 var(--s-3) var(--s-3)", flex: 1, overflow: "auto" }}>
                     <div style={{ marginBottom: "var(--s-2-5)" }}>

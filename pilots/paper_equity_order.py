@@ -19,6 +19,7 @@ import uuid
 from typing import Any, Dict, Optional
 
 from data.paper_account_store import PaperAccountStore
+from data.quote_staleness import last_price_note
 from pilots.order_sizing import calculate_stock_sizing
 from pilots.price_provider import get_checked_quote
 
@@ -50,7 +51,10 @@ def execute_equity_order(
 ) -> Dict[str, Any]:
     """Fill one equity paper order against ``PaperAccountStore``.
 
-    Never raises. Returns ``{"ok", "order_id", "message"}``.
+    Never raises. Returns ``{"ok", "order_id", "message"}``; a filled order
+    adds ``price_note``: None for a live price, else what the fill price was
+    ("Filled at the last close, Dec 31, 2026."), also said in ``message``. A
+    trade while the market is shut is labelled, never blocked.
 
     Pricing: every order fills at the live quote from
     ``pilots.price_provider.get_checked_quote``; a missing or stale quote rejects the
@@ -98,7 +102,8 @@ def execute_equity_order(
 
     # sw219 (2026-11): the same staleness rule the paper marking path uses; a
     # frozen or undated quote rejects the order with the reason, never fills.
-    quote, quote_problem = get_checked_quote(symbol)
+    quote_details: Dict[str, Any] = {}
+    quote, quote_problem = get_checked_quote(symbol, details=quote_details)
     try:
         fill_price = float(quote) if quote is not None else 0.0
     except (TypeError, ValueError):
@@ -127,10 +132,16 @@ def execute_equity_order(
                 ),
             }
 
-    if dollar_amount and dollar_amount > 0:
+    # A zero, negative or missing size is refused. It used to fall back to one
+    # whole share, so an emptied dollar box bought (or sold) a share.
+    if dollar_amount is not None:
+        if not (math.isfinite(dollar_amount) and dollar_amount > 0):
+            return {"ok": False, "order_id": order_id, "message": "Dollar amount must be greater than zero."}
         qty = calculate_stock_sizing(dollar_amount, fill_price, allow_fractional=True)
+    elif quantity is not None and math.isfinite(quantity) and quantity > 0:
+        qty = float(quantity)
     else:
-        qty = float(quantity or 1.0)
+        return {"ok": False, "order_id": order_id, "message": "Enter a dollar amount or a share quantity greater than zero."}
 
     if qty <= 0:
         return {"ok": False, "order_id": order_id, "message": "Calculated share quantity must be greater than zero."}
@@ -157,8 +168,11 @@ def execute_equity_order(
             "message": f"Order rejected: Insufficient funds or inventory for {side.upper()} {qty:.2f} {symbol}.",
         }
 
+    price_note = last_price_note(quote_details["as_of"]) if "as_of" in quote_details else None
+    message = f"Paper stock order filled: {side.upper()} {qty:.2f} shares of {symbol} at ${fill_price:.2f} (Total: ${total_cost:.2f})."
     return {
         "ok": True,
         "order_id": order_id,
-        "message": f"Paper stock order filled: {side.upper()} {qty:.2f} shares of {symbol} at ${fill_price:.2f} (Total: ${total_cost:.2f}).",
+        "message": f"{message} {price_note}" if price_note else message,
+        "price_note": price_note,
     }
