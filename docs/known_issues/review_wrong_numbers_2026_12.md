@@ -55,3 +55,11 @@ test used a fraction, so the test was green.
 
 **Fix.** `webapp/src/components/RetrospectiveDetailModal.tsx` shows it in dollars; the mock, the test and
 the type comment now say it is a price. Display only.
+
+## 4. Pipeline run history was hours off
+
+**What went wrong.** `pipeline_runs` stores UTC without a zone and `GET /runs/history` sent it that way, so
+the browser read it as local time. In New York a run from 3 hours ago showed "just now".
+
+**Fix.** `desktop/run_history_store.py::_row_to_dict` adds the UTC offset to `started_at` and
+`finished_at`. The in-memory run list on the same screen already did.

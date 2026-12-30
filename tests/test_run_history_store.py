@@ -5,11 +5,12 @@ Mirrors tests/test_transactions_store.py's conventions (in-memory SQLite for
 CRUD, a tmp_path-backed file DB for readonly=True, missing-table degrade)."""
 
 from datetime import datetime, timezone
+from types import SimpleNamespace
 
 import pytest
 
 from desktop.daemon_runtime import RunRecord, RunState
-from desktop.run_history_store import RunHistoryStore
+from desktop.run_history_store import RunHistoryStore, _row_to_dict
 
 
 def _record(run_id="orch-1", state=RunState.SUCCEEDED, **overrides) -> RunRecord:
@@ -41,8 +42,21 @@ def test_record_and_get_recent_round_trip():
     assert row["reason"] == "manual"
     assert row["duration_seconds"] == 41.8
     assert row["error"] is None
-    assert row["started_at"] is not None
-    assert row["finished_at"] is not None
+    # The stored times are UTC and say so: without the offset the browser read
+    # them as local time and a 3-hour-old run showed "just now" in New York.
+    assert row["started_at"] == "2026-07-18T10:00:00+00:00"
+    assert row["finished_at"] == "2026-07-18T10:01:00+00:00"
+
+
+def test_row_times_carry_the_utc_offset_and_missing_ones_stay_none():
+    row = SimpleNamespace(
+        run_id="orch-1", state="running", mode="full", reason="manual", error=None,
+        started_at=datetime(2026, 7, 18, 10, 0), finished_at=None,
+        duration_seconds=None, progress_json=None,
+    )
+    out = _row_to_dict(row)
+    assert out["started_at"] == "2026-07-18T10:00:00+00:00"
+    assert out["finished_at"] is None
 
 
 def test_get_recent_most_recent_first():
