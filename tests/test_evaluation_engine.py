@@ -1659,6 +1659,7 @@ class TestRecommendationTrackingEdges:
         last = float(bars["Close"].iloc[-1])
         assert math.isclose(r1["actual_return"], (last - 110.0) / 110.0)
         assert r1["days_held"] is None and r1["conviction"] == 1.0
+        assert r0["trade_open"] is False and r1["trade_open"] is True
         assert r2["completed"] is False and math.isnan(r2["model_return"])
         e1 = float(bars.loc[:"2026-01-12", "Close"].iloc[-1])
         x1 = float(bars.loc[:"2026-02-11", "Close"].iloc[-1])
@@ -1668,6 +1669,15 @@ class TestRecommendationTrackingEdges:
         exp_op = np.mean([0.20, (last - 110.0) / 110.0])
         assert math.isclose(out["operator_return_30d"], exp_op)
         assert math.isclose(out["delta"], exp_op - exp_model)
+
+    def test_short_trade_gains_when_the_price_falls(self, tmp_path):
+        log = _write_log(tmp_path / "d.jsonl", [_entry(action="acted", trade_id=1)])
+        th = pd.DataFrame({"trade_id": [1], "side": ["short"], "entry_price": [100.0],
+                           "exit_price": [90.0], "entry_ts": [None], "exit_ts": [None]})
+        out = recommendation_tracking_report(
+            log, transactions_store=_FakeTradeStore({"AAPL": th}), _today=self.TODAY,
+            historical_store=_FakeHistoricalStore({"AAPL": self._bars()}))
+        assert math.isclose(out["rows"][0]["actual_return"], 0.10)
 
     def test_unknown_trade_store_error_and_no_store_stay_nan(self, tmp_path):
         bars = self._bars()

@@ -2067,12 +2067,14 @@ def recommendation_tracking_report(
     dict with keys
         rows                — ``list[dict]`` per-signal comparison
         model_return_30d    — conviction-weighted model return (completed signals)
-        operator_return_30d — simple mean actual return (acted + closed trades)
+        operator_return_30d — simple mean actual return (acted, closed or marked)
         delta               — operator_return_30d − model_return_30d
         n_signals           — total BUY signals in log
         n_acted             — signals where action_taken == "acted"
         n_completed         — model signals where horizon has elapsed
-        n_with_exit         — actual signals with a closed trade exit
+        n_with_exit         — acted signals with an actual return: a closed trade,
+                              or an open one marked at the latest close (its row has
+                              ``trade_open`` True)
         horizon_days        — the horizon used
     """
     from datetime import date
@@ -2213,6 +2215,7 @@ def recommendation_tracking_report(
             actual_entry = float("nan")
             actual_exit = float("nan")
             actual_return = float("nan")
+            trade_open = False
             days_held: Optional[int] = None
             trade_id = entry.trade_id
 
@@ -2234,6 +2237,7 @@ def recommendation_tracking_report(
                         elif not bars.empty:
                             # Trade still open — use latest bar close as surrogate exit
                             actual_exit = float(bars["Close"].iloc[-1])
+                            trade_open = True
 
                         if (
                             not math.isnan(actual_entry)
@@ -2241,6 +2245,8 @@ def recommendation_tracking_report(
                             and actual_entry > 0
                         ):
                             actual_return = (actual_exit - actual_entry) / actual_entry
+                            if str(trade.get("side") or "").strip().lower() == "short":
+                                actual_return = -actual_return
                             n_with_exit += 1
                             actual_returns.append(actual_return)
 
@@ -2269,6 +2275,7 @@ def recommendation_tracking_report(
                 "actual_entry_price": actual_entry,
                 "actual_exit_price": actual_exit,
                 "actual_return": actual_return,
+                "trade_open": trade_open,
                 "days_held": days_held,
                 "trade_id": trade_id,
                 "completed": completed,

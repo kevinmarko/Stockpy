@@ -2149,6 +2149,12 @@ def check_no_unexpected_risk_blocks(hours: float = 24.0) -> CheckResult:
         return CheckResult(name, False, f"Could not read block log: {exc}")
 
 
+#: Fewest signals with a real result before "no drift" means anything. With the
+#: default CUSUM threshold even a perfect step change cannot raise an alarm on
+#: fewer than 34 values, so a shorter stream is "not enough data", never a pass.
+_CALIBRATION_DRIFT_MIN_RESULTS = 40
+
+
 def check_calibration_drift() -> CheckResult:
     """WARNING-ONLY: run the CUSUM/Page-Hinkley drift detector over the most
     recent live-vs-recommendation tracking data (Tier 4.1) and flag when the
@@ -2161,8 +2167,12 @@ def check_calibration_drift() -> CheckResult:
     operator to re-run validation (``validation/harness.py``) or investigate,
     not halt the platform outright.
 
-    Degrades gracefully (never FAILs) in three cases, all treated as PASS:
-      * ``output/decision_log.jsonl`` (the Tier 1.3 decision log that feeds
+    Degrades gracefully (never FAILs) in four cases, all treated as PASS with a
+    warning:
+      * Fewer than ``_CALIBRATION_DRIFT_MIN_RESULTS`` signals have a closed trade
+        to compare: the detector could not have alarmed, so this is reported as
+        insufficient history, never as "no drift".
+      * ``OUTPUT_DIR/decision_log.jsonl`` (the Tier 1.3 decision log that feeds
         Tier 4.1 tracking) does not exist yet — a fresh deployment has no
         history to test, which is expected and not a problem.
       * ``evaluation_engine.recommendation_tracking_report()`` returns zero
@@ -2179,45 +2189,37 @@ def check_calibration_drift() -> CheckResult:
     """
     name = "calibration_drift"
     try:
-        # Fast path: recommendation_tracking_report() immediately returns
-        # zero rows whenever the decision log doesn't exist yet
-        # (shared.decision_log.read_decisions degrades a missing file to []
-        # rather than raising — see its own docstring) — the common state
-        # on a fresh deployment or CI sandbox with no live trading history.
-        # Importing evaluation_engine (which pulls in pandas transitively —
-        # ~300-400ms cold, measured the single largest cost in this whole
-        # script) only to immediately hit that same empty-rows branch is
-        # pure overhead in that case, so check for the file first and skip
-        # the heavy import entirely when it's absent. This literal must
-        # match evaluation_engine._DEFAULT_DECISION_LOG_PATH exactly
-        # (repo/cwd-relative "output/decision_log.jsonl", NOT
-        # settings.OUTPUT_DIR) — that's what recommendation_tracking_report()
-        # actually reads when called with no log_path argument, as it always
-        # is here — so this can only ever short-circuit into the identical
-        # empty-rows branch the real function would have taken; it never
-        # changes what this check reports, only how fast it gets there.
-        if not Path("output/decision_log.jsonl").exists():
-            return CheckResult(
-                name, True,
-                "Insufficient history — no live-vs-recommendation tracking rows "
-                "available yet (output/decision_log.jsonl empty or missing). "
-                "This is expected on a fresh deployment.",
-                warning=True,
-            )
+        # The same file the decision journal is written to (api/pilots_api.py,
+        # shared/decision_log.py) and the Calibration screen reads. It used to
+        # be a literal "output/decision_log.jsonl" under the current folder,
+        # which on a default install does not exist.
+        #
+        # Fast path: a missing log gives recommendation_tracking_report() zero
+        # rows (the common state on a fresh deployment), so check for the file
+        # first and skip importing evaluation_engine (pandas, ~300-400ms cold)
+        # just to reach the same answer.
+        log_path = settings.OUTPUT_DIR / "decision_log.jsonl"
+        no_rows = CheckResult(
+            name, True,
+            "Insufficient history — no live-vs-recommendation tracking rows "
+            f"available yet ({log_path} empty or missing). "
+            "This is expected on a fresh deployment.",
+            warning=True,
+        )
+        if not log_path.exists():
+            return no_rows
 
         from evaluation_engine import recommendation_tracking_report
+        from transactions_store import TransactionsStore
         from validation.drift import check_and_alert_recommendation_drift
 
-        report = recommendation_tracking_report()
+        # Without a trade store every actual return is NaN and the detector
+        # gets an empty stream: it could never warn.
+        report = recommendation_tracking_report(
+            log_path=log_path, transactions_store=TransactionsStore(readonly=True))
         rows = report.get("rows", [])
         if not rows:
-            return CheckResult(
-                name, True,
-                "Insufficient history — no live-vs-recommendation tracking rows "
-                "available yet (output/decision_log.jsonl empty or missing). "
-                "This is expected on a fresh deployment.",
-                warning=True,
-            )
+            return no_rows
 
         result = check_and_alert_recommendation_drift(rows, metric="calibration_error", method="cusum")
         if result.drift_detected:
@@ -2230,9 +2232,18 @@ def check_calibration_drift() -> CheckResult:
                 "validation/harness.py for the affected strategy.",
                 warning=True,
             )
+        n_results = int(result.details.get("n_samples") or 0)
+        if n_results < _CALIBRATION_DRIFT_MIN_RESULTS:
+            return CheckResult(
+                name, True,
+                f"Insufficient history — {n_results} of {len(rows)} tracked signal(s) have a "
+                f"closed trade to compare; a drift verdict needs at least "
+                f"{_CALIBRATION_DRIFT_MIN_RESULTS}. Not a clean result.",
+                warning=True,
+            )
         return CheckResult(
             name, True,
-            f"No calibration drift detected across {len(rows)} tracked signal(s).",
+            f"No calibration drift detected across {n_results} signal(s) with a result.",
         )
     except Exception as exc:
         # Never a blocking failure — a broken drift check must not gate go-live.

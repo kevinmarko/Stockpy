@@ -70,3 +70,23 @@ decline a made-up approval id (nothing real can match it), and look for the reas
 did not arrive, the guard behaves as before.
 
 Tests: `tests/test_agentic_order_guard.py`, `tests/test_agentic_cycle.py`.
+
+## 6. The calibration-drift check could never warn (`scripts/preflight_check.py`)
+
+**Cause.** Preflight's `calibration_drift` compares the results of trades the operator acted on with the model's.
+Three faults, all ending in a clean-looking line:
+1. It passed no trade store, so no signal had a result, and an empty stream read "No calibration drift
+   detected across 60 tracked signal(s)".
+2. It read `output/decision_log.jsonl` under the current folder. The journal is written to `OUTPUT_DIR`; the two
+   match only when `.env` sets `OUTPUT_DIR=./output`.
+3. The default threshold cannot be reached with fewer than 34 results, even by a perfect step change, yet 8 or
+   more counted as "no drift".
+
+**Fix.** The check reads `OUTPUT_DIR/decision_log.jsonl` with a read-only trade store, and says "insufficient
+history" with the number of results until there are 40. Two inputs were corrected first: a trade still open is
+no longer fed to the detector (the tracking report marks it at the latest close and now flags the row
+`trade_open`), and a short trade's return has the right sign. The Calibration screen still shows open trades
+marked at the latest close, as designed. The check stays a warning and never blocks. It can now send one
+WARNING alert per preflight run while drift is present.
+
+Tests: `tests/test_preflight.py`, `tests/test_evaluation_engine.py`.
