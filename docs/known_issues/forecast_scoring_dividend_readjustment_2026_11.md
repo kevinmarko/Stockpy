@@ -99,7 +99,8 @@ So every scored row now keeps both outcomes:
   since.
 * `band_actual_sql(cols)` is `COALESCE(actual_price_raw, actual_price)`. Rows scored before
   the column existed fall back to `actual_price`, which the scoring rule of that time
-  recorded as the plain due-date close.
+  recorded as the plain due-date close. Since 2026-12-30 a row whose two outcomes differ by more
+  than 0.80-1.25 (a split) uses `actual_price` too: `review_wrong_numbers_2026_12.md`, section 2.
 * `plan_actuals` returns `raw` and `update_actuals` writes it. `plan_rescore` returns
   `rescore_raw` (rows whose price score is missing or off) and `apply_raw_rescore` writes
   only that column. `scripts/rescore_forecast_ledger.py` reports `price score to fill`

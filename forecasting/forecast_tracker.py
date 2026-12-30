@@ -1584,6 +1584,12 @@ def ledger_columns(conn: sqlite3.Connection) -> "set[str]":
         return set()
 
 
+#: ``actual_price_raw / actual_price`` outside this is a different share scale (a
+#: split between the forecast and its due date), not an outcome. Same bounds as
+#: ``forecast_band_shadow.SCALE_RATIO_BOUNDS``.
+_BAND_SCALE_RATIO_BOUNDS = (0.80, 1.25)
+
+
 def band_actual_sql(columns: "Iterable[str]", alias: str = "") -> str:
     """SQL expression for the realized outcome a PREDICTION BAND is checked
     against: the plain share price ``actual_price_raw`` when the ledger has
@@ -1597,12 +1603,22 @@ def band_actual_sql(columns: "Iterable[str]", alias: str = "") -> str:
     total return would count every dividend as a miss and widen the
     calibrated band for no reason. Rows scored before the price column
     existed fall back to ``actual_price``, which the scoring rule of that
-    time recorded as the plain due-date close. Only fixed column names are
+    time recorded as the plain due-date close.
+
+    After a split the plain price is in new shares while the forecast is in old
+    ones ($16.53 against a $168 forecast, 10:1), and every such row reads as a
+    miss that widens the band up to its cap. ``actual_price`` is measured in the
+    forecast day's scale, so it is used when the two disagree by more than
+    ``_BAND_SCALE_RATIO_BOUNDS``. Only fixed column names and constants are
     interpolated -- never caller data.
     """
     pre = f"{alias}." if alias else ""
     if "actual_price_raw" in set(columns or ()):
-        return f"COALESCE({pre}actual_price_raw, {pre}actual_price)"
+        raw, total = f"{pre}actual_price_raw", f"{pre}actual_price"
+        lo, hi = _BAND_SCALE_RATIO_BOUNDS
+        # A NULL raw price makes the WHEN unknown, so it reaches the COALESCE.
+        return (f"CASE WHEN {total} > 0 AND ({raw} / {total} < {lo} OR {raw} / {total} > {hi}) "
+                f"THEN {total} ELSE COALESCE({raw}, {total}) END")
     return f"{pre}actual_price"
 
 

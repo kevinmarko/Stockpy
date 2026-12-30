@@ -30,3 +30,19 @@ login worker stores its fill, which happens after that login's snapshot, so the 
 between still shows the old sum. Before the first ingest every dividend payer reads "unknown".
 Record dates before 2024-05-28 (T+2 settlement) fall a day after the ex-date, so a sale on exactly
 that day is placed one step early.
+
+## 2. A stock split made the forecast bands up to 3x too wide
+
+**What went wrong.** A forecast made before a split was checked against the plain price quoted after
+it (`actual_price_raw`): a $168 forecast against $16.53 on a 10:1 split. Each such row read as a miss,
+so the band multiplier rose to its cap of 3.0 until the rows aged out of the window. Display and
+snapshots only; no order or size reads the bands.
+
+**Fix** (`forecasting/forecast_tracker.py::band_actual_sql`). When `actual_price_raw / actual_price` is
+outside 0.80-1.25, use `actual_price`, which is already in the forecast day's share scale. This is a
+read-side rule, so rows already stored are repaired too and nothing is rewritten.
+
+**Limits.** A 5:4 split (ratio 0.80) or smaller is inside the bounds and still counts as before. A row
+without an exact origin price and reference close stores the same post-split price in both columns, so
+it cannot be told apart. The price-return report (`convention_actual_sql`, `squared_error_raw`) still
+reads the raw value and has the same fault: not changed here.

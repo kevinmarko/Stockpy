@@ -104,11 +104,23 @@ class TestSchemaAndHelpers:
         assert _raw_due_price(None, {"2026-10-15": 10.5}, 9.975) == 9.975
         assert _raw_due_price(due, {"2026-10-15": -1.0}, 9.975) == 9.975
 
-    def test_band_actual_sql(self):
-        assert band_actual_sql({"actual_price", "actual_price_raw"}) == \
-            "COALESCE(actual_price_raw, actual_price)"
-        assert band_actual_sql({"actual_price", "actual_price_raw"}, alias="fe") == \
-            "COALESCE(fe.actual_price_raw, fe.actual_price)"
+    @pytest.mark.parametrize("alias", ["", "fe"])
+    @pytest.mark.parametrize("raw, total, expected", [
+        (100.0, 106.0, 100.0),    # a dividend payer: the plain price
+        (None, 106.0, 106.0),     # scored before the price column existed
+        (16.53, 165.31, 165.31),  # 10:1 split: the raw price is in new shares
+        (82.6, 165.31, 165.31),   # 2:1 split
+        (1653.1, 165.31, 165.31),  # 1:10 reverse split
+        (80.0, 0.0, 80.0),        # no usable total: nothing to compare with
+    ])
+    def test_band_actual_sql(self, alias, raw, total, expected):
+        expr = band_actual_sql({"actual_price", "actual_price_raw"}, alias=alias)
+        with closing(sqlite3.connect(":memory:")) as conn:
+            conn.execute("CREATE TABLE f (actual_price REAL, actual_price_raw REAL)")
+            conn.execute("INSERT INTO f VALUES (?, ?)", (total, raw))
+            assert conn.execute(f"SELECT {expr} FROM f {alias}").fetchone()[0] == expected
+
+    def test_band_actual_sql_without_the_price_column(self):
         assert band_actual_sql({"actual_price"}) == "actual_price"
         assert band_actual_sql(set()) == "actual_price"
 
@@ -204,6 +216,20 @@ class TestBandReadsThePriceScore:
         assert 1.0 <= k_price < 1.2
         # Rows with no price score fall back to actual_price (here total return).
         assert k_fallback > 1.35
+
+    @pytest.mark.parametrize("ratio", [2.0, 10.0, 0.1])
+    def test_a_split_does_not_widen_the_band(self, tmp_path, ratio):
+        """The last 30 rows were scored after a split: raw prices in new shares,
+        forecasts and ``actual_price`` in old ones. Same scale as without it."""
+        t = _tracker(tmp_path)
+        lo, hi = 100.0 * math.exp(-self.HALF), 100.0 * math.exp(self.HALF)
+        price = self._price_outcomes(150, seed=11)
+        split = price[:120] + [p / ratio for p in price[120:]]
+        _insert_mc(t._db_path, "PLAIN", _bdays(150), price, price, lo, hi)
+        _insert_mc(t._db_path, "SPLIT", _bdays(150), split, price, lo, hi)
+        scale = {s: t.mc_band_calibration(s, [10], as_of=self.AS_OF_CAL)["by_horizon"][10]["scale"]
+                 for s in ("PLAIN", "SPLIT")}
+        assert scale["SPLIT"] == pytest.approx(scale["PLAIN"])
 
     def test_coverage_report_uses_the_price_score(self, tmp_path):
         t = _tracker(tmp_path)
