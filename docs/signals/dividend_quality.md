@@ -84,6 +84,9 @@ hold bias:
 > composite score is below the BUY threshold, the advisory action is forced to HOLD
 > rather than SELL. The rationale explicitly cites the dividend income.
 
+`dividends_received` counts only income earned by the shares still held (since 2026-12-30);
+it is unknown (no $50 rule, no cost adjustment) when the fill history can't prove the split.
+
 This means a stock with a 5% sustainable yield will show `+10pts` from this module
 AND receive a HOLD floor from the overlay — two independent reinforcing mechanisms.
 

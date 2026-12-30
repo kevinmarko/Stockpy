@@ -122,7 +122,8 @@ class PortfolioPosition:
     market_value: Optional[float]       # qty * current_price (or RH's equity field); None = unpriced
     unrealized_pl: Optional[float]      # market_value - (qty * average_cost); None = unpriced/no basis
     unrealized_pl_pct: Optional[float]  # unrealized_pl / cost_basis * 100; None = unpriced/no basis
-    # Cumulative paid + reinvested dividends for this symbol. None = unknown
+    # Paid + reinvested dividends earned by the shares STILL HELD (income on
+    # shares already sold is left out: dividends_on_held_shares). None = unknown
     # (Agentic-account positions: the MCP reports no per-position dividends;
     # engine.advisory treats None as no dividend adjustment, never a fake $0).
     dividends_received: Optional[float]
@@ -229,6 +230,128 @@ def _fetch_dividend_records(session: Any = None) -> Optional[list]:
             "Dividends read failed (%s); dividends are unknown, not $0.", type(exc).__name__,
         )
         return None
+
+
+#: Share counts closer than this are the same count (Robinhood fractions have
+#: 6 decimals; the fill store keeps floats).
+_SHARE_TOLERANCE = 1e-4
+#: A dividend is paid some weeks after its record date. When a record gives only
+#: a payment date, a sale this many days before it may or may not have carried
+#: the dividend away, so the split is unknown.
+_DIVIDEND_PAY_LAG_DAYS = 60
+
+
+def _load_fills_by_symbol() -> Optional[dict[str, list]]:
+    """Every stored broker fill grouped by symbol, or ``None`` when the store is
+    unreadable or empty. ``BrokerFillsStore.all_fills()`` returns ``[]`` for a
+    failed read too, so ``[]`` can never be taken as "nothing was sold"
+    (CONSTRAINT #4). Never raises (CONSTRAINT #6)."""
+    try:
+        from data.broker_fills_store import BrokerFillsStore
+
+        fills = BrokerFillsStore(readonly=True).all_fills()
+    except Exception as exc:  # noqa: BLE001 - unreadable = unknown, never a crash
+        logger.warning("Broker fills unreadable (%s).", type(exc).__name__)
+        return None
+    if not fills:
+        return None
+    by_symbol: dict[str, list] = {}
+    for fill in fills:
+        by_symbol.setdefault(str(fill.symbol).upper(), []).append(fill)
+    return by_symbol
+
+
+def _dividend_day(record: dict) -> tuple[Optional[datetime], bool]:
+    """``(start of the dividend's day in US/Eastern, is it the record date)``.
+
+    The record date decides who earns a dividend, so it wins; the payment dates
+    (``payable_date``, ``paid_at``) are the fallback. Names as documented by
+    ``robin_stocks.robinhood.account.get_dividends``. ``(None, False)`` when none
+    of them can be read.
+    """
+    from zoneinfo import ZoneInfo
+
+    eastern = ZoneInfo("America/New_York")
+    for key in ("record_date", "payable_date", "paid_at"):
+        raw = str(record.get(key) or "").strip()
+        if not raw:
+            continue
+        try:
+            if key == "paid_at":  # an instant, not a calendar date
+                day = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+                if day.tzinfo is not None:
+                    day = day.astimezone(eastern)
+            else:
+                day = datetime.fromisoformat(raw[:10])
+        except ValueError:
+            continue
+        return datetime(day.year, day.month, day.day, tzinfo=eastern), key == "record_date"
+    return None, False
+
+
+def dividends_on_held_shares(
+    dividends: list[tuple[float, dict]], fills: Optional[list], quantity: float
+) -> Optional[float]:
+    """Dividends earned by the ``quantity`` shares still held, or ``None`` (unknown).
+
+    ``dividends`` is ``[(amount, record), ...]`` for one symbol; ``fills`` its
+    stored broker fills, ``None`` when the fill history is unreadable.
+
+    With no sell fill every dividend belongs to the shares still held, so the
+    plain sum stands. After a sale, fills and dividends are walked in date order:
+    a sale takes its pro-rata share of the income collected so far, and selling
+    out resets it to 0. The answer counts only when the walk ends on the share
+    count Robinhood reports: a split, shares transferred in or a sale not stored
+    yet breaks that match, and then the split is unknown, never a guess
+    (CONSTRAINT #4).
+    """
+    if not dividends:
+        return 0.0
+    if fills is None:
+        return None
+    sells = [f for f in fills if f.side == "sell"]
+    if not sells:
+        return sum(amount for amount, _ in dividends)
+
+    # (time, order within the same instant, kind, value). A dividend sorts first
+    # on its day: shares sold on the ex-date (the record date under T+1
+    # settlement) still earn it.
+    events: list[tuple[datetime, int, str, float]] = []
+    for amount, record in dividends:
+        day, is_record_date = _dividend_day(record)
+        if day is None:
+            return None
+        if not is_record_date and any(
+            0 <= (day - f.timestamp).total_seconds() <= _DIVIDEND_PAY_LAG_DAYS * 86400
+            for f in sells
+        ):
+            return None
+        events.append((day, 0, "dividend", amount))
+    for f in fills:
+        shares_traded = _opt_float(f.quantity)
+        if shares_traded is None or shares_traded <= 0 or f.side not in ("buy", "sell"):
+            return None
+        events.append((f.timestamp, 1 if f.side == "buy" else 2, f.side, shares_traded))
+    events.sort(key=lambda e: e[:2])
+
+    shares = 0.0
+    pool = 0.0
+    for _, _, kind, value in events:
+        if kind == "dividend":
+            if shares > 0.0:  # else it was earned by shares already sold
+                pool += value
+        elif kind == "buy":
+            shares += value
+        else:
+            left = shares - value
+            if left < -_SHARE_TOLERANCE:
+                return None
+            if left <= _SHARE_TOLERANCE:
+                shares = pool = 0.0
+            else:
+                pool *= left / shares
+                shares = left
+    return pool if abs(shares - quantity) <= _SHARE_TOLERANCE else None
 
 
 def position_values(
@@ -552,7 +675,10 @@ def _fetch_live_snapshot() -> AccountSnapshot:
     # record we cannot parse makes the affected sums unknown too, since
     # skipping it would undercount.
     # ------------------------------------------------------------------ #
-    dividends_by_symbol: dict[str, float] = {}
+    # Per symbol the (amount, record) pairs, not a sum: income on shares already
+    # sold is taken out below (dividends_on_held_shares). total_dividends stays
+    # the account's lifetime total.
+    dividends_by_symbol: dict[str, list[tuple[float, dict]]] = {}
     total_dividends: Optional[float] = 0.0
     unknown_dividend_symbols: set[str] = set()
 
@@ -584,7 +710,7 @@ def _fetch_live_snapshot() -> AccountSnapshot:
                 total_dividends = None
                 continue
             if sym:
-                dividends_by_symbol[sym] = dividends_by_symbol.get(sym, 0.0) + amount
+                dividends_by_symbol.setdefault(sym, []).append((amount, div))
             if total_dividends is not None:
                 total_dividends += amount
 
@@ -616,6 +742,7 @@ def _fetch_live_snapshot() -> AccountSnapshot:
     # Wrap each in try/except: one bad symbol must never abort the rest.
     # ------------------------------------------------------------------ #
     positions: dict[str, PortfolioPosition] = {}
+    fills_by_symbol = _load_fills_by_symbol() if dividends_by_symbol else None
     for symbol, data in holdings.items():
         try:
             raw_qty = data.get("quantity")
@@ -645,8 +772,17 @@ def _fetch_live_snapshot() -> AccountSnapshot:
             )
             divs = (
                 None if dividend_records is None or symbol in unknown_dividend_symbols
-                else dividends_by_symbol.get(symbol, 0.0)
+                else dividends_on_held_shares(
+                    dividends_by_symbol.get(symbol, []),
+                    None if fills_by_symbol is None else fills_by_symbol.get(symbol.upper(), []),
+                    qty,
+                )
             )
+            if divs is None and dividend_records is not None:
+                logger.warning(
+                    "Position %s: dividends on the shares still held are unknown "
+                    "(amount, date or fill history incomplete).", symbol,
+                )
 
             positions[symbol] = PortfolioPosition(
                 symbol=symbol,

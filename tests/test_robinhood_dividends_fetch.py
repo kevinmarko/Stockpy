@@ -13,16 +13,25 @@ later page fails it prints a message and returns the pages it had.
 * ``TestLiveSnapshotDividends`` runs the real ``_fetch_live_snapshot``
   aggregation with every robin_stocks call stubbed (the
   ``tests/test_account_snapshot_null_fields.py`` pattern).
+* ``TestDividendsOnHeldShares`` / ``TestHeldShareDividendsInTheSnapshot``: only
+  income earned by the shares still held counts (2026-12-30); dividends on shares
+  already sold used to be credited to the ones that were left.
 """
 from __future__ import annotations
 
 import logging
+from datetime import datetime, timezone
 
 import pytest
 import requests
 
 import data.robinhood_portfolio as rp
-from data.robinhood_portfolio import _fetch_dividend_records, _fetch_live_snapshot
+from data.robinhood_orders import OrderFill
+from data.robinhood_portfolio import (
+    _fetch_dividend_records,
+    _fetch_live_snapshot,
+    account_snapshot_to_robinhood_positions,
+)
 
 _URL = "https://api.robinhood.com/dividends/"
 
@@ -131,7 +140,17 @@ _HOLDINGS = {
 }
 
 
-def _patch(monkeypatch, records):
+def _fill(symbol, side, qty, day, price=10.0):
+    ts = datetime.fromisoformat(f"{day}T15:00:00").replace(tzinfo=timezone.utc)
+    return OrderFill(symbol=symbol, side=side, quantity=qty, price=price, timestamp=ts,
+                     order_id=f"{symbol}-{side}-{day}")
+
+
+_BUYS_ONLY = {"AAPL": [_fill("AAPL", "buy", 10, "2025-01-02")],
+              "KO": [_fill("KO", "buy", 5, "2025-01-02")]}
+
+
+def _patch(monkeypatch, records, fills=_BUYS_ONLY):
     monkeypatch.setenv("RH_LOGIN_WORKER", "1")
     monkeypatch.setattr("data.robinhood_portfolio._settings.RH_USERNAME", "user@example.com")
     monkeypatch.setattr("data.robinhood_portfolio._settings.RH_PASSWORD", "pw")
@@ -145,6 +164,7 @@ def _patch(monkeypatch, records):
                         lambda: {"equity": "2110.00"})
     monkeypatch.setattr("data.robinhood_portfolio.r.load_account_profile",
                         lambda: {"buying_power": "500.00"})
+    monkeypatch.setattr("data.robinhood_portfolio._load_fills_by_symbol", lambda: fills)
 
 
 class TestLiveSnapshotDividends:
@@ -206,3 +226,119 @@ class TestLiveSnapshotDividends:
         back = store.latest_account_snapshot()
         assert back.total_dividends is None
         assert all(p.dividends_received is None for p in back.positions.values())
+
+
+def _div(amount, day=None, key="record_date"):
+    return (amount, {key: day} if day else {})
+
+
+class TestDividendsOnHeldShares:
+    """``dividends_on_held_shares``: pro-rata income of the shares still held."""
+
+    def test_no_sale_keeps_the_plain_sum_even_without_dates(self):
+        fills = [_fill("T", "buy", 10, "2025-01-02"), _fill("T", "buy", 90, "2025-06-02")]
+        assert rp.dividends_on_held_shares([_div(6.0), _div(4.0)], fills, 100) == pytest.approx(10.0)
+
+    def test_partial_sale_takes_its_share_of_the_income(self):
+        fills = [_fill("T", "buy", 100, "2025-01-02"), _fill("T", "sell", 90, "2025-06-02")]
+        assert rp.dividends_on_held_shares([_div(50.0, "2025-03-03")], fills, 10) == pytest.approx(5.0)
+
+    def test_income_after_the_sale_is_kept_whole(self):
+        fills = [_fill("T", "buy", 100, "2025-01-02"), _fill("T", "sell", 90, "2025-06-02")]
+        divs = [_div(50.0, "2025-03-03"), _div(5.0, "2025-09-03")]
+        assert rp.dividends_on_held_shares(divs, fills, 10) == pytest.approx(10.0)
+
+    def test_selling_out_and_buying_back_starts_at_zero(self):
+        fills = [_fill("T", "buy", 100, "2025-01-02"), _fill("T", "sell", 100, "2025-06-02"),
+                 _fill("T", "buy", 100, "2025-07-02")]
+        assert rp.dividends_on_held_shares([_div(300.0, "2025-03-03")], fills, 100) == 0.0
+
+    def test_record_date_decides_not_the_payment_date(self):
+        """Earned before the sale, paid after it: 90% of it belongs to the sold shares."""
+        fills = [_fill("T", "buy", 100, "2025-01-02"), _fill("T", "sell", 90, "2025-06-02")]
+        record = {"record_date": "2025-05-20", "payable_date": "2025-06-10",
+                  "paid_at": "2025-06-11T02:00:00Z"}
+        assert rp.dividends_on_held_shares([(50.0, record)], fills, 10) == pytest.approx(5.0)
+
+    def test_a_sale_on_the_record_date_still_earned_the_dividend(self):
+        fills = [_fill("T", "buy", 100, "2025-01-02"), _fill("T", "sell", 90, "2025-06-02")]
+        assert rp.dividends_on_held_shares([_div(50.0, "2025-06-02")], fills, 10) == pytest.approx(5.0)
+
+    @pytest.mark.parametrize("key", ["payable_date", "paid_at"])
+    def test_payment_date_is_used_when_no_sale_falls_just_before_it(self, key):
+        fills = [_fill("T", "buy", 100, "2025-01-02"), _fill("T", "sell", 90, "2025-06-02")]
+        assert rp.dividends_on_held_shares([_div(50.0, "2025-03-03", key)], fills, 10) == pytest.approx(5.0)
+        # Paid 9 days after the sale: who earned it cannot be told.
+        assert rp.dividends_on_held_shares([_div(50.0, "2025-06-11", key)], fills, 10) is None
+
+    @pytest.mark.parametrize("record", [{}, {"record_date": None}, {"record_date": "soon"}])
+    def test_no_readable_date_is_unknown_once_there_is_a_sale(self, record):
+        fills = [_fill("T", "buy", 100, "2025-01-02"), _fill("T", "sell", 90, "2025-06-02")]
+        assert rp.dividends_on_held_shares([(50.0, record)], fills, 10) is None
+
+    @pytest.mark.parametrize("quantity", [20.0, 5.0])
+    def test_share_count_mismatch_is_unknown(self, quantity):
+        """A split, transferred-in shares, or a sale not stored yet."""
+        fills = [_fill("T", "buy", 100, "2025-01-02"), _fill("T", "sell", 90, "2025-06-02")]
+        assert rp.dividends_on_held_shares([_div(50.0, "2025-03-03")], fills, quantity) is None
+
+    def test_selling_more_than_was_bought_is_unknown(self):
+        fills = [_fill("T", "sell", 90, "2025-06-02"), _fill("T", "buy", 10, "2025-07-02")]
+        assert rp.dividends_on_held_shares([_div(50.0, "2025-03-03")], fills, 10) is None
+
+    def test_unreadable_fills_are_unknown_but_no_dividends_is_a_real_zero(self):
+        assert rp.dividends_on_held_shares([_div(50.0, "2025-03-03")], None, 10) is None
+        assert rp.dividends_on_held_shares([], None, 10) == 0.0
+
+
+class TestLoadFillsBySymbol:
+    def _store(self, monkeypatch, all_fills):
+        class _Store:
+            def __init__(self, *a, readonly=False, **k):
+                assert readonly is True
+
+            def all_fills(self):
+                return all_fills()
+
+        monkeypatch.setattr("data.broker_fills_store.BrokerFillsStore", _Store)
+
+    def test_groups_by_symbol(self, monkeypatch):
+        a, k = _fill("AAPL", "buy", 1, "2025-01-02"), _fill("KO", "buy", 2, "2025-01-02")
+        self._store(monkeypatch, lambda: [a, k])
+        assert rp._load_fills_by_symbol() == {"AAPL": [a], "KO": [k]}
+
+    def test_empty_store_is_unknown_not_no_sales(self, monkeypatch):
+        """``all_fills()`` answers [] for a failed read as well."""
+        self._store(monkeypatch, lambda: [])
+        assert rp._load_fills_by_symbol() is None
+
+    def test_a_raising_store_is_unknown(self, monkeypatch):
+        def _boom():
+            raise RuntimeError("db locked")
+
+        self._store(monkeypatch, _boom)
+        assert rp._load_fills_by_symbol() is None
+
+
+class TestHeldShareDividendsInTheSnapshot:
+    """End to end: Robinhood records -> position -> break-even price."""
+
+    def _rec(self, amount, day):
+        return {**_rec(amount), "record_date": day}
+
+    def test_sold_shares_income_leaves_the_position_not_the_account_total(self, monkeypatch):
+        fills = {"AAPL": [_fill("AAPL", "buy", 100, "2025-01-02"),
+                          _fill("AAPL", "sell", 90, "2025-06-02")]}
+        _patch(monkeypatch, [self._rec("50.00", "2025-03-03")], fills)
+        snap = _fetch_live_snapshot()
+        assert snap.positions["AAPL"].dividends_received == pytest.approx(5.0)
+        assert snap.total_dividends == pytest.approx(50.0)
+        dto = account_snapshot_to_robinhood_positions(snap)["AAPL"]
+        assert dto.true_break_even == pytest.approx(149.5)  # $150 - $5 / 10 shares; was $145
+
+    def test_unknown_fill_history_makes_only_payers_unknown(self, monkeypatch):
+        _patch(monkeypatch, [self._rec("50.00", "2025-03-03")], None)
+        snap = _fetch_live_snapshot()
+        assert snap.positions["AAPL"].dividends_received is None
+        assert snap.positions["KO"].dividends_received == 0.0
+        assert snap.total_dividends == pytest.approx(50.0)
