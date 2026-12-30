@@ -282,14 +282,16 @@ def compute_numba_backtest_metrics(
     ann_return = float(returns.mean() * freq)
     calmar = float(ann_return / max_dd) if max_dd > 1e-6 else np.nan
 
+    # An unmeasurable Sharpe, ulcer index, UPI or profit factor stays NaN, like
+    # Sortino and the hit rate: 0.0 would read as a measured "no edge".
     return {
-        "sharpe": float(sr) if not np.isnan(sr) else 0.0,
+        "sharpe": float(sr),
         "sortino": sortino,
         "calmar": calmar,
         "max_drawdown": float(max_dd),
-        "ulcer_index": float(ui) if not np.isnan(ui) else 0.0,
-        "ulcer_performance_index": float(upi) if not np.isnan(upi) else 0.0,
-        "profit_factor": float(pf) if not np.isnan(pf) else 0.0,
+        "ulcer_index": float(ui),
+        "ulcer_performance_index": float(upi),
+        "profit_factor": float(pf),
         "hit_rate": hit_rate,
         "total_trades": n_trades,
         "annualized_return": ann_return,
