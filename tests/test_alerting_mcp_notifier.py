@@ -16,7 +16,7 @@ here use ``monkeypatch.setattr(settings, ...)`` rather than
 Coverage
 --------
 * ``_send_ntfy``: POSTs to ``https://ntfy.sh/{topic}`` with the right
-  headers; non-200 response and ``URLError``/``OSError`` both degrade to
+  headers; an unset topic posts nothing; non-200 response and ``URLError``/``OSError`` both degrade to
   ``False`` rather than raising.
 * ``_send_email``: sends via SMTP STARTTLS when ``ALERT_EMAIL_SMTP_PASSWORD``
   is set; skips (returns ``False``, no SMTP call) when it is not; SMTP
@@ -56,8 +56,21 @@ from alerting_mcp import notifier
 
 
 class TestSendNtfy:
-    def test_success_posts_expected_headers(self, monkeypatch):
+    @pytest.fixture(autouse=True)
+    def _topic(self, monkeypatch):
         monkeypatch.setattr(settings, "ALERT_NTFY_TOPIC", "my-topic")
+
+    @pytest.mark.parametrize("unset", [None, "", "  "])
+    def test_unset_topic_sends_nothing_and_is_not_delivered(self, monkeypatch, unset):
+        """It used to post to a fixed public topic and report success."""
+        monkeypatch.setattr(settings, "ALERT_NTFY_TOPIC", unset)
+        posted = []
+        monkeypatch.setattr(notifier, "urlopen", lambda req, timeout=None: posted.append(req.full_url))
+
+        assert notifier.send("t", "m", channels=["ntfy"]) == {"ntfy": False}
+        assert posted == []
+
+    def test_success_posts_expected_headers(self, monkeypatch):
         captured = {}
 
         class _Resp:

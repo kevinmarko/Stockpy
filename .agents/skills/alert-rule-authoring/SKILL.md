@@ -101,11 +101,10 @@ here.
   `ALERT_EMAIL_FROM`, `ALERT_EMAIL_SMTP_HOST`/`_PORT`/`_PASSWORD`,
   `ALERT_SLACK_WEBHOOK_URL`, `ALERT_CHANNELS`), so a value that exists only in
   `.env` is seen (CLAUDE.md's Settings rule "Read config via `settings.X`,
-  never `os.environ`"). Two things differ from `alerting.notify()` even though
-  both read `settings.ALERT_NTFY_TOPIC`: when it is unset the MCP notifier's
-  ntfy channel falls back to the literal topic `investyo-alerts` instead of
-  being a silent no-op, and it also has its own `ALERT_CHANNELS` selector
-  (default `ntfy`). `get_alert_config()`/
+  never `os.environ`"). Like `alerting.notify()` it reads `settings.ALERT_NTFY_TOPIC`
+  and sends nothing when that is unset (there is no default topic); unlike it,
+  it logs a warning, reports the channel as failed, and has its own
+  `ALERT_CHANNELS` selector (default `ntfy`). `get_alert_config()`/
   `save_alert_config(config)` persist the event-subscription config
   (`signal_fired`/`model_stale`/`pipeline_failed`/`pit_audit_failed`
   booleans + active `channels` list) to `alert_config.json` at the repo

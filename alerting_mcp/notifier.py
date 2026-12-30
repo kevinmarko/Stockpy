@@ -5,7 +5,7 @@ Lightweight, multi-channel notification system for the cloud-hosted
 pipeline. Supports Ntfy.sh (free push), Email (SMTP), and Slack webhooks.
 
 Configuration lives in .env:
-    ALERT_NTFY_TOPIC=investyo-alerts
+    ALERT_NTFY_TOPIC=<random, unguessable topic>
     ALERT_EMAIL_TO=beforecoast@gmail.com
     ALERT_EMAIL_FROM=investyo-alerts@gmail.com
     ALERT_EMAIL_SMTP_HOST=smtp.gmail.com
@@ -33,7 +33,11 @@ logger = logging.getLogger(__name__)
 
 def _send_ntfy(title: str, message: str, priority: str = "default") -> bool:
     """Send a push notification via ntfy.sh (free, no account required)."""
-    topic = settings.ALERT_NTFY_TOPIC or "investyo-alerts"
+    # No default topic: anyone can read a topic whose name they can guess.
+    topic = (settings.ALERT_NTFY_TOPIC or "").strip()
+    if not topic:
+        logger.warning("ALERT_NTFY_TOPIC not set; skipping ntfy")
+        return False
     url = f"https://ntfy.sh/{topic}"
 
     priority_map = {"low": "2", "default": "3", "high": "4", "urgent": "5"}
