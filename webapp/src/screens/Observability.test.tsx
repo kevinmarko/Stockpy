@@ -306,6 +306,14 @@ describe("Observability (Mission Control) screen (real mock API)", () => {
     expect(screen.queryByTestId("circuit-breaker-row")).not.toBeInTheDocument();
   });
 
+  it("says the account figures include deposits and withdrawals", async () => {
+    renderScreen();
+    expect(
+      await screen.findByText(/Deposits and withdrawals count as gains and losses, so this is not investment performance/)
+    ).toBeInTheDocument();
+    expect(screen.getByText("Total account value, deposits and withdrawals included")).toBeInTheDocument();
+  });
+
   it("cold start: every section renders its honest reason, never a fabricated value", async () => {
     vi.spyOn(api, "getObservabilitySummary").mockResolvedValueOnce(COLD_START);
     renderScreen();

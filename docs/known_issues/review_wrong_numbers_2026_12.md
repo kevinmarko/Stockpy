@@ -63,3 +63,20 @@ the browser read it as local time. In New York a run from 3 hours ago showed "ju
 
 **Fix.** `desktop/run_history_store.py::_row_to_dict` adds the UTC offset to `started_at` and
 `finished_at`. The in-memory run list on the same screen already did.
+
+## 5. Account Sharpe assumed one snapshot per trading day, and the tiles read as performance
+
+**What went wrong.** `evaluation_engine.calculate_equity_curve_metrics` annualized by a fixed 252. Snapshots
+are saved only when a live Robinhood fetch succeeds, so gaps are normal; one snapshot a week turned a true
+Sharpe of 1.06 into 2.38. Separately, the account's raw total value includes money moved in and out: one
+$2,000 deposit on $20,000 turned a losing stretch (Sharpe -1.10) into 0.36.
+
+**Fix.** The Sharpe (and its risk-free rate) uses the measured spacing: returns per year =
+`(n - 1) / years elapsed`. `validation.metrics.infer_annualization_freq` was not used: it takes the median
+gap, so a daily series with holes still reads as 252. The Observability screen and the Pilot simulation now
+say the figures are account value, deposits and withdrawals included. No size, order or gate reads them.
+
+**Still open.** The figures are labelled, not corrected: no cash-flow data is stored or fetched, and
+guessing a flow from the size of a jump would be a made-up number. Correcting them needs a transfers feed.
+Weekday-only data counts about 261 returns a year instead of 252 when holidays are missing from it
+(Pilot simulation: under 2%).

@@ -1532,7 +1532,7 @@ class TestEquityCurveMetrics:
         vals[10], vals[11] = 105.0, 108.0      # peak 109 at day 9; under water days 10-11
         out = calculate_equity_curve_metrics(_equity_frame(vals))
         rets = np.diff(vals) / vals[:-1]
-        exp_sharpe = rets.mean() / rets.std(ddof=1) * math.sqrt(252)
+        exp_sharpe = rets.mean() / rets.std(ddof=1) * math.sqrt(365.25)  # one value every calendar day
         exp_dd = (105.0 - 109.0) / 109.0
         exp_cagr = (vals[-1] / vals[0]) ** (365.25 / 24.0) - 1.0
         assert math.isclose(out["sharpe_ratio"], exp_sharpe, rel_tol=1e-9)

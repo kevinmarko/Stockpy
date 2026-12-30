@@ -66,12 +66,46 @@ class TestKnownDrawdownAndSharpe:
         # Sharpe computed independently via numpy from the same equity array.
         eq_arr = np.array(equities, dtype=float)
         rets = eq_arr[1:] / eq_arr[:-1] - 1.0
-        expected_sharpe = (rets.mean() - 0.0) / rets.std(ddof=1) * math.sqrt(252)
+        # One snapshot every calendar day (weekends too) = 365.25 returns a year.
+        expected_sharpe = (rets.mean() - 0.0) / rets.std(ddof=1) * math.sqrt(365.25)
         assert result["sharpe_ratio"] == pytest.approx(expected_sharpe, abs=1e-6)
 
         # Calmar = cagr / abs(max_drawdown), computed independently.
         expected_calmar = expected_cagr / abs(expected_dd)
         assert result["calmar_ratio"] == pytest.approx(expected_calmar, abs=1e-6)
+
+
+class TestSharpeUsesTheMeasuredSpacing:
+    """Snapshots are saved only when a live fetch succeeds. The Sharpe of one and
+    the same path must not depend on how often it was saved (it was annualized
+    by a fixed 252 returns a year)."""
+
+    @staticmethod
+    def _paths(n_paths: int = 60, n_days: int = 520):
+        idx = pd.bdate_range("2024-01-01", periods=n_days, tz="UTC")
+        for seed in range(n_paths):
+            rets = np.random.default_rng(seed).normal(0.0007, 0.01, n_days)
+            yield pd.DataFrame({"fetched_at": idx, "total_equity": 10_000.0 * np.cumprod(1.0 + rets)})
+
+    def _mean_sharpe(self, pick, **kwargs) -> float:
+        return float(np.mean([calculate_equity_curve_metrics(pick(df), **kwargs)["sharpe_ratio"]
+                              for df in self._paths()]))
+
+    @pytest.mark.parametrize("risk_free_rate", [0.0, 0.04])
+    def test_weekly_and_gappy_saves_agree_with_daily_ones(self, risk_free_rate: float) -> None:
+        keep = np.sort(np.random.default_rng(1).choice(520, 200, replace=False))
+        daily = self._mean_sharpe(lambda df: df, risk_free_rate=risk_free_rate)
+        weekly = self._mean_sharpe(lambda df: df.iloc[::5], risk_free_rate=risk_free_rate)
+        gappy = self._mean_sharpe(lambda df: df.iloc[keep], risk_free_rate=risk_free_rate)
+        assert daily > 0.3
+        assert weekly == pytest.approx(daily, rel=0.12)
+        assert gappy == pytest.approx(daily, rel=0.12)
+
+    def test_trading_day_saves_stay_close_to_252_a_year(self) -> None:
+        df = next(self._paths(n_paths=1))
+        rets = df["total_equity"].pct_change().dropna()
+        at_252 = rets.mean() / rets.std(ddof=1) * math.sqrt(252)
+        assert calculate_equity_curve_metrics(df)["sharpe_ratio"] == pytest.approx(at_252, rel=0.02)
 
 
 class TestEmptyAndInsufficientData:

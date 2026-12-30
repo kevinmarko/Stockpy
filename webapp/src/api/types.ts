@@ -2257,7 +2257,8 @@ export interface GravityAuditStatus {
 // cannot compute is `null`, never a fabricated 0 (CONSTRAINT #4).
 // ---------------------------------------------------------------------------
 
-/** Sharpe/Calmar/MaxDD/MaxDD-duration/CAGR over the full account equity history. */
+/** Sharpe/Calmar/MaxDD/MaxDD-duration/CAGR of the total account value, deposits
+ * and withdrawals included: not investment performance. */
 export interface PortfolioRiskMetrics {
   sharpe_ratio: number | null;
   calmar_ratio: number | null;

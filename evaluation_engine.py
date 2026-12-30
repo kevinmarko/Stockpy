@@ -1835,7 +1835,11 @@ def _empty_equity_metrics(n_snapshots: int = 0) -> Dict[str, float]:
 def calculate_equity_curve_metrics(
     equity_df: pd.DataFrame, risk_free_rate: float = 0.0
 ) -> Dict[str, float]:
-    """Rolling risk/performance statistics derived from an account equity curve.
+    """Rolling risk statistics derived from an account equity curve.
+
+    They describe the change in ACCOUNT VALUE. The curve carries no record of
+    money moved in or out, so a deposit reads as a gain and a withdrawal as a
+    loss; don't present the result of a real account as investment performance.
 
     Args:
         equity_df: Must contain ``fetched_at`` (parseable to datetime) and
@@ -1846,6 +1850,11 @@ def calculate_equity_curve_metrics(
             returns (vectorized, no ``.iterrows()``).
         risk_free_rate: Annualized risk-free rate used in the Sharpe
             calculation (default 0.0).
+
+    The Sharpe is annualized by the measured spacing (returns per year =
+    ``(n - 1) / years elapsed``), not a fixed 252: account snapshots are saved
+    only when a live fetch succeeds, so gaps are normal. One snapshot a week at
+    252 a year more than doubled it.
 
     Returns:
         Dict with keys ``sharpe_ratio``, ``calmar_ratio``, ``max_drawdown``,
@@ -1888,6 +1897,10 @@ def calculate_equity_curve_metrics(
 
         # ── Sharpe ratio ─────────────────────────────────────────────────
         returns = equity.pct_change().dropna()
+        # Whole days (>= 1 here: at least MIN_SNAPSHOTS_FOR_STATS distinct days),
+        # so the time of day of a snapshot doesn't move the Sharpe.
+        span_days = (df["_day"].iloc[-1] - df["_day"].iloc[0]).days
+        returns_per_year = (n_snapshots - 1) * 365.25 / span_days
         # A degenerate (flat/no-signal) returns series is mathematically
         # constant, but pandas' two-pass std() accumulates floating-point
         # rounding noise over many rows, so it lands near (not bit-identical
@@ -1901,7 +1914,8 @@ def calculate_equity_curve_metrics(
             sharpe_ratio = float("nan")
         else:
             sharpe_ratio = float(
-                (returns.mean() - risk_free_rate / 252.0) / returns.std(ddof=1) * math.sqrt(252)
+                (returns.mean() - risk_free_rate / returns_per_year)
+                / returns.std(ddof=1) * math.sqrt(returns_per_year)
             )
 
         # ── Max drawdown (negative fraction, matching processing_engine.py's
