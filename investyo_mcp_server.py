@@ -2785,11 +2785,11 @@ def get_portfolio_context_note() -> str:
         lines.append("|--------|-------------|-------------------|---------|")
         for sector in sorted(
             result.sector_exposure.values(),
-            key=lambda s: abs(s.pct_of_equity),
+            key=lambda s: abs(s.pct_of_equity) if s.pct_of_equity == s.pct_of_equity else abs(s.net_market_value),
             reverse=True,
         ):
             lines.append(
-                f"| {sector.sector} | {sector.pct_of_equity * 100:.1f}% | "
+                f"| {sector.sector} | {sector.pct_label} | "
                 f"${sector.net_market_value:,.2f} | {', '.join(sector.symbols)} |"
             )
 
