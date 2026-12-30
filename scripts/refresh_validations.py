@@ -1524,6 +1524,9 @@ def _pit_asof_frame(
     alignment mechanism proven in
     ``tests/test_validation_multifactor.py::test_value_quality_proxy_validation_harness_runs``.
 
+    A row becomes visible one session AFTER its ``as_of`` (strictly-before
+    match), because the filing date carries no time of day.
+
     Reads ONLY through ``HistoricalStore.get_fundamentals_history(ticker)``.
     A ticker with no stored PIT rows yet (the EDGAR backfill hasn't reached
     it) returns an all-NaN-columns frame for that ticker — never fabricated
@@ -1541,12 +1544,17 @@ def _pit_asof_frame(
         hist = hist.copy()
         hist["as_of"] = pd.to_datetime(hist["as_of"])
         hist = hist.sort_values("as_of")
+        # allow_exact_matches=False: ``as_of`` is a filing DATE with no time of
+        # day, and most reports are filed after the close. A filing dated t is
+        # therefore first usable at the NEXT session; matching it on t itself
+        # let a book formed at t's close earn the market's reaction to it.
         daily = pd.merge_asof(
             pd.DataFrame(index=common_index),
             hist,
             left_index=True,
             right_on="as_of",
             direction="backward",
+            allow_exact_matches=False,
         )
         daily.index = common_index
         out[ticker] = daily
