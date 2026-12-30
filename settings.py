@@ -6118,6 +6118,16 @@ class Settings(BaseSettings):
             "text chat endpoint (POST /api/chat)."
         ),
     )
+    ANTHROPIC_CHAT_MODEL: str = Field(
+        default="claude-sonnet-5-6",
+        description=(
+            "Default Claude model for the text chat endpoint (POST /api/chat) "
+            "and the first entry of its Claude model list. The previous "
+            "hard-coded ids (claude-3-5-sonnet-20241022 and friends) are "
+            "retired and return 404, so every Claude choice failed. Change "
+            "this when Anthropic retires the model named here."
+        ),
+    )
     LOCAL_LLM_BASE_URL: Optional[str] = Field(
         default=None,
         description=(

@@ -16668,11 +16668,11 @@ export const mockApi = {
           id: "anthropic",
           name: "Anthropic Claude",
           available: true,
-          default_model: "claude-3-5-sonnet-20241022",
+          default_model: "claude-sonnet-5-6",
           models: [
-            "claude-3-5-sonnet-20241022",
-            "claude-3-5-haiku-20241022",
-            "claude-3-opus-20240229",
+            "claude-sonnet-5-6",
+            "claude-haiku-5-5",
+            "claude-opus-5-6",
           ],
         },
         {

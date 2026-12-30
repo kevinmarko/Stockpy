@@ -551,9 +551,10 @@ export default function AIChatInterface({ isOpen, onClose, contextText }: AIChat
                       <option value="gemini:gemini-1.5-pro">Gemini 1.5 Pro</option>
                     </optgroup>
                     <optgroup label="Anthropic Claude">
-                      <option value="anthropic:claude-3-5-sonnet-20241022">Claude 3.5 Sonnet</option>
-                      <option value="anthropic:claude-3-5-haiku-20241022">Claude 3.5 Haiku</option>
-                      <option value="anthropic:claude-3-opus-20240229">Claude 3 Opus</option>
+                      <option value="anthropic:default">Claude (server default)</option>
+                      <option value="anthropic:claude-sonnet-5-6">Claude Sonnet 5.6</option>
+                      <option value="anthropic:claude-haiku-5-5">Claude Haiku 5.5</option>
+                      <option value="anthropic:claude-opus-5-6">Claude Opus 5.6</option>
                     </optgroup>
                     <optgroup label="OpenAI ChatGPT">
                       <option value="openai:gpt-4o">GPT-4o</option>
