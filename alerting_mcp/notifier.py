@@ -6,7 +6,7 @@ pipeline. Supports Ntfy.sh (free push), Email (SMTP), and Slack webhooks.
 
 Configuration lives in .env:
     ALERT_NTFY_TOPIC=<random, unguessable topic>
-    ALERT_EMAIL_TO=beforecoast@gmail.com
+    ALERT_EMAIL_TO=you@example.com
     ALERT_EMAIL_FROM=investyo-alerts@gmail.com
     ALERT_EMAIL_SMTP_HOST=smtp.gmail.com
     ALERT_EMAIL_SMTP_PORT=587
@@ -72,10 +72,13 @@ def _send_email(title: str, message: str, priority: str = "default") -> bool:
     smtp_port = int(settings.ALERT_EMAIL_SMTP_PORT or 587)
     smtp_password = settings.ALERT_EMAIL_SMTP_PASSWORD
     email_from = settings.ALERT_EMAIL_FROM or "investyo-alerts@gmail.com"
-    email_to = settings.ALERT_EMAIL_TO or "beforecoast@gmail.com"
+    email_to = settings.ALERT_EMAIL_TO
 
     if not smtp_password:
         logger.warning("ALERT_EMAIL_SMTP_PASSWORD not set; skipping email")
+        return False
+    if not (email_to or "").strip():
+        logger.warning("ALERT_EMAIL_TO not set; skipping email")
         return False
 
     try:

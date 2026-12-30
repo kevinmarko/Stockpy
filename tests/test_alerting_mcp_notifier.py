@@ -19,7 +19,8 @@ Coverage
   headers; an unset topic posts nothing; non-200 response and ``URLError``/``OSError`` both degrade to
   ``False`` rather than raising.
 * ``_send_email``: sends via SMTP STARTTLS when ``ALERT_EMAIL_SMTP_PASSWORD``
-  is set; skips (returns ``False``, no SMTP call) when it is not; SMTP
+  and ``ALERT_EMAIL_TO`` are set; skips (returns ``False``, no SMTP call) when
+  either is not; SMTP
   exceptions are swallowed.
 * ``_send_slack``: POSTs the ``{"text": ...}`` payload with an emoji prefix
   keyed by priority; skips when ``ALERT_SLACK_WEBHOOK_URL`` is unset;
@@ -157,6 +158,17 @@ class TestSendEmail:
         assert ok is False
         smtp_cls.assert_not_called()
 
+    @pytest.mark.parametrize("unset", [None, "", "  "])
+    def test_skips_when_recipient_unset(self, monkeypatch, unset):
+        """There is no built-in recipient: unconfigured mail used to go to one."""
+        monkeypatch.setattr(settings, "ALERT_EMAIL_SMTP_PASSWORD", "app-password")
+        monkeypatch.setattr(settings, "ALERT_EMAIL_TO", unset)
+        smtp_cls = MagicMock()
+        monkeypatch.setattr(smtplib, "SMTP", smtp_cls)
+
+        assert notifier._send_email("t", "m") is False
+        smtp_cls.assert_not_called()
+
     def test_sends_via_starttls_when_configured(self, monkeypatch):
         monkeypatch.setattr(settings, "ALERT_EMAIL_SMTP_PASSWORD", "app-password")
         monkeypatch.setattr(settings, "ALERT_EMAIL_FROM", "from@example.com")
@@ -181,6 +193,7 @@ class TestSendEmail:
 
     def test_smtp_exception_swallowed(self, monkeypatch):
         monkeypatch.setattr(settings, "ALERT_EMAIL_SMTP_PASSWORD", "app-password")
+        monkeypatch.setattr(settings, "ALERT_EMAIL_TO", "to@example.com")
 
         def _raise(*a, **k):
             raise OSError("connection refused")
