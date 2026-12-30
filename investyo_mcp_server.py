@@ -6958,7 +6958,12 @@ def trace_webapp_network(route: str = "/", duration_seconds: int = 5) -> str:
     """
     import json
     import time
+    import urllib.error
     import urllib.request
+
+    headers = {"User-Agent": "StockpyNetworkTrace/1.0"}
+    if _settings.STATE_API_TOKEN:  # these read endpoints need it once it is set
+        headers["Authorization"] = f"Bearer {_settings.STATE_API_TOKEN}"
 
     endpoints_to_probe = [
         ("GET", "http://localhost:8602/pilots", "/pilots"),
@@ -6971,9 +6976,7 @@ def trace_webapp_network(route: str = "/", duration_seconds: int = 5) -> str:
     for method, url, name in endpoints_to_probe:
         t0 = time.time()
         try:
-            req = urllib.request.Request(
-                url, headers={"User-Agent": "StockpyNetworkTrace/1.0"}
-            )
+            req = urllib.request.Request(url, headers=headers)
             # Bandit B310: `url` comes from the hardcoded `endpoints_to_probe`
             # literal list above -- a fully static "http://localhost:8602/..."
             # URL, no dynamic component at all.
@@ -6988,6 +6991,16 @@ def trace_webapp_network(route: str = "/", duration_seconds: int = 5) -> str:
                         "parity": "OK",
                     }
                 )
+        except urllib.error.HTTPError as exc:  # it answered: not offline
+            requests_captured.append(
+                {
+                    "method": method,
+                    "url": name,
+                    "status": exc.code,
+                    "ms": round((time.time() - t0) * 1000, 1),
+                    "parity": "AUTH REJECTED" if exc.code in (401, 403) else "HTTP ERROR",
+                }
+            )
         except Exception:
             ms = round((time.time() - t0) * 1000, 1)
             requests_captured.append(
