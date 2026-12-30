@@ -15,6 +15,7 @@ opposite error turned a BUY into HOLD.
 **Fix** (`data/robinhood_portfolio.py::dividends_on_held_shares`, no database change):
 
 - No stored sell fill: the plain sum, as before (shares bought later spread it, which is right).
+  If the stored buys come to more shares than are held, some left without a stored sale: `None`.
 - A sell fill exists: walk fills and dividends by date; a sale takes its pro-rata share of the
   income so far, selling out resets it to 0.
 - `None` (unknown) unless the walk ends on the share count Robinhood reports. That catches splits,
@@ -25,9 +26,9 @@ The record date decides who earned a dividend, so it is used first; `payable_dat
 fallbacks, refused when a sale falls in the 60 days before the payment.
 
 **Not verified / limits.** The date field names come from robin_stocks' documentation
-(`account.get_dividends`); no real record was looked at. A first-ever sale is invisible until the
-login worker stores its fill, which happens after that login's snapshot, so the snapshot taken in
-between still shows the old sum. Before the first ingest every dividend payer reads "unknown".
+(`account.get_dividends`); no real record was looked at. A sale's fill is stored only after that
+login's snapshot, so the snapshot taken in between reads "unknown". So does a position with no sale whose
+share count fell in a reverse split, for good. Before the first ingest every dividend payer reads "unknown".
 Record dates before 2024-05-28 (T+2 settlement) fall a day after the ex-date, so a sale on exactly
 that day is placed one step early.
 

@@ -298,7 +298,8 @@ def dividends_on_held_shares(
     stored broker fills, ``None`` when the fill history is unreadable.
 
     With no sell fill every dividend belongs to the shares still held, so the
-    plain sum stands. After a sale, fills and dividends are walked in date order:
+    plain sum stands, unless the stored buys come to more shares than are held:
+    then some left without a stored sale, and the split is unknown. After a sale, fills and dividends are walked in date order:
     a sale takes its pro-rata share of the income collected so far, and selling
     out resets it to 0. The answer counts only when the walk ends on the share
     count Robinhood reports: a split, shares transferred in or a sale not stored
@@ -311,6 +312,11 @@ def dividends_on_held_shares(
         return None
     sells = [f for f in fills if f.side == "sell"]
     if not sells:
+        # More bought than is held: shares left with no stored sale (one made
+        # since the last ingest, or a cancelled order that had partly filled).
+        bought = sum(_opt_float(f.quantity) or 0.0 for f in fills if f.side == "buy")
+        if bought > quantity + _SHARE_TOLERANCE:
+            return None
         return sum(amount for amount, _ in dividends)
 
     # (time, order within the same instant, kind, value). A dividend sorts first

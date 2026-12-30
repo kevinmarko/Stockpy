@@ -239,6 +239,14 @@ class TestDividendsOnHeldShares:
         fills = [_fill("T", "buy", 10, "2025-01-02"), _fill("T", "buy", 90, "2025-06-02")]
         assert rp.dividends_on_held_shares([_div(6.0), _div(4.0)], fills, 100) == pytest.approx(10.0)
 
+    def test_shares_gone_without_a_stored_sale_are_unknown(self):
+        """The snapshot is taken before that login's fills are stored, so the
+        first one after a sale of 90 sees only the buy of 100."""
+        fills = [_fill("T", "buy", 100, "2025-01-02")]
+        assert rp.dividends_on_held_shares([_div(50.0, "2025-03-03")], fills, 10) is None
+        # Fewer bought than held (older buys not stored, shares moved in): the sum stands.
+        assert rp.dividends_on_held_shares([_div(50.0, "2025-03-03")], fills, 120) == 50.0
+
     def test_partial_sale_takes_its_share_of_the_income(self):
         fills = [_fill("T", "buy", 100, "2025-01-02"), _fill("T", "sell", 90, "2025-06-02")]
         assert rp.dividends_on_held_shares([_div(50.0, "2025-03-03")], fills, 10) == pytest.approx(5.0)
