@@ -12,10 +12,10 @@
     "This is a STATIC analysis of read SITES. It cannot see reflection, importlib-driven dispatch, or a value copied into another long-lived object by code that never names the settings field."
   ],
   "counts": {
-    "live_safe": 441,
+    "live_safe": 442,
     "no_op": 2,
     "restart_required": 91,
-    "total": 534
+    "total": 535
   },
   "dynamic_sites": [
     {
@@ -49,35 +49,35 @@
     {
       "expr": "getattr(settings, name, None)",
       "file": "api/pilots_api.py",
-      "line": 2135,
+      "line": 2136,
       "resolved_by_factory": null,
       "rules": []
     },
     {
       "expr": "getattr(settings, body.key)",
       "file": "api/pilots_api.py",
-      "line": 3859,
+      "line": 3870,
       "resolved_by_factory": null,
       "rules": []
     },
     {
       "expr": "getattr(settings, key, None)",
       "file": "api/pilots_api.py",
-      "line": 5205,
+      "line": 5216,
       "resolved_by_factory": null,
       "rules": []
     },
     {
       "expr": "getattr(settings, key, None)",
       "file": "api/pilots_api.py",
-      "line": 5310,
+      "line": 5321,
       "resolved_by_factory": null,
       "rules": []
     },
     {
       "expr": "getattr(settings, key, None)",
       "file": "api/pilots_api.py",
-      "line": 6307,
+      "line": 6318,
       "resolved_by_factory": null,
       "rules": []
     },
@@ -252,7 +252,7 @@
     {
       "expr": "getattr(settings, name, None)",
       "file": "pipeline/production_steps.py",
-      "line": 3459,
+      "line": 3460,
       "resolved_by_factory": null,
       "rules": []
     },
@@ -292,9 +292,10 @@
       "rules": []
     }
   ],
-  "files_scanned": 573,
+  "files_scanned": 579,
   "generator": "scripts/settings_liveness.py",
   "live_safe": [
+    "ADVICE_LOG_ENABLED",
     "ADVISORY_LIVE_QUOTE_CANDIDATES_ONLY",
     "ADVISORY_MACRO_SCORE_PENALTY",
     "ADVISORY_MAX_CONCURRENCY",
@@ -743,15 +744,15 @@
   ],
   "poisoned_dynamic_sites": [],
   "read_forms": {
-    "attr": 1110,
+    "attr": 1116,
     "factory_param": 4,
-    "getattr_const": 535,
+    "getattr_const": 536,
     "os_environ": 2
   },
   "read_forms_distinct_fields": {
     "attr": 302,
     "factory_param": 4,
-    "getattr_const": 288,
+    "getattr_const": 289,
     "os_environ": 2
   },
   "regenerate": "python3 scripts/settings_liveness.py --write",
@@ -774,7 +775,7 @@
         "rules": [
           "dynamic_name_literal_unattributable"
         ],
-        "site": "api/pilots_api.py:5808",
+        "site": "api/pilots_api.py:5819",
         "via": []
       },
       {
@@ -794,7 +795,7 @@
         "rules": [
           "dynamic_name_literal_unattributable"
         ],
-        "site": "api/pilots_api.py:4956",
+        "site": "api/pilots_api.py:4967",
         "via": []
       }
     ],
@@ -832,7 +833,7 @@
         "rules": [
           "module_level"
         ],
-        "site": "api/pilots_api.py:346",
+        "site": "api/pilots_api.py:347",
         "via": []
       },
       {
@@ -857,6 +858,15 @@
       }
     ],
     "DATABASE_URL": [
+      {
+        "discarded": false,
+        "form": "attr",
+        "rules": [
+          "cross_module_init_helper"
+        ],
+        "site": "data/advice_call_store.py:185",
+        "via": []
+      },
       {
         "discarded": false,
         "form": "attr",
@@ -1066,6 +1076,24 @@
       }
     ],
     "DB_MAX_OVERFLOW": [
+      {
+        "discarded": false,
+        "form": "attr",
+        "rules": [
+          "cross_module_init_helper"
+        ],
+        "site": "data/advice_call_store.py:190",
+        "via": []
+      },
+      {
+        "discarded": false,
+        "form": "attr",
+        "rules": [
+          "cross_module_init_helper"
+        ],
+        "site": "data/advice_call_store.py:192",
+        "via": []
+      },
       {
         "discarded": false,
         "form": "attr",
@@ -1392,6 +1420,24 @@
       }
     ],
     "DB_POOL_SIZE": [
+      {
+        "discarded": false,
+        "form": "attr",
+        "rules": [
+          "cross_module_init_helper"
+        ],
+        "site": "data/advice_call_store.py:190",
+        "via": []
+      },
+      {
+        "discarded": false,
+        "form": "attr",
+        "rules": [
+          "cross_module_init_helper"
+        ],
+        "site": "data/advice_call_store.py:192",
+        "via": []
+      },
       {
         "discarded": false,
         "form": "attr",
@@ -1735,7 +1781,7 @@
         "rules": [
           "dynamic_name_literal_unattributable"
         ],
-        "site": "api/pilots_api.py:5759",
+        "site": "api/pilots_api.py:5770",
         "via": []
       }
     ],
@@ -1746,7 +1792,7 @@
         "rules": [
           "dynamic_name_literal_unattributable"
         ],
-        "site": "api/pilots_api.py:5758",
+        "site": "api/pilots_api.py:5769",
         "via": []
       }
     ],
@@ -1832,7 +1878,7 @@
         "rules": [
           "dynamic_name_literal_unattributable"
         ],
-        "site": "api/pilots_api.py:5943",
+        "site": "api/pilots_api.py:5954",
         "via": []
       }
     ],
@@ -1843,7 +1889,7 @@
         "rules": [
           "dynamic_name_literal_unattributable"
         ],
-        "site": "api/pilots_api.py:5947",
+        "site": "api/pilots_api.py:5958",
         "via": []
       },
       {
@@ -1852,7 +1898,7 @@
         "rules": [
           "dynamic_name_literal_unattributable"
         ],
-        "site": "pipeline/production_steps.py:3528",
+        "site": "pipeline/production_steps.py:3529",
         "via": []
       }
     ],
@@ -1863,7 +1909,7 @@
         "rules": [
           "dynamic_name_literal_unattributable"
         ],
-        "site": "api/pilots_api.py:5946",
+        "site": "api/pilots_api.py:5957",
         "via": []
       },
       {
@@ -1872,7 +1918,7 @@
         "rules": [
           "dynamic_name_literal_unattributable"
         ],
-        "site": "pipeline/production_steps.py:3527",
+        "site": "pipeline/production_steps.py:3528",
         "via": []
       }
     ],
@@ -1937,7 +1983,7 @@
         "rules": [
           "dynamic_name_literal_unattributable"
         ],
-        "site": "api/pilots_api.py:6074",
+        "site": "api/pilots_api.py:6085",
         "via": []
       },
       {
@@ -1997,7 +2043,7 @@
         "rules": [
           "module_level"
         ],
-        "site": "api/pilots_api.py:640",
+        "site": "api/pilots_api.py:641",
         "via": []
       }
     ],
@@ -2357,7 +2403,7 @@
         "rules": [
           "init_body"
         ],
-        "site": "watch_engine.py:1246",
+        "site": "watch_engine.py:1265",
         "via": []
       }
     ],
@@ -2368,7 +2414,7 @@
         "rules": [
           "module_level"
         ],
-        "site": "alerting.py:76",
+        "site": "alerting.py:77",
         "via": []
       },
       {
@@ -2607,6 +2653,15 @@
         "rules": [
           "cross_module_init_helper"
         ],
+        "site": "data/advice_call_store.py:190",
+        "via": []
+      },
+      {
+        "discarded": false,
+        "form": "attr",
+        "rules": [
+          "cross_module_init_helper"
+        ],
         "site": "data/analyst_revisions.py:168",
         "via": []
       },
@@ -2773,7 +2828,7 @@
         "rules": [
           "module_level"
         ],
-        "site": "investyo_mcp_server.py:7093",
+        "site": "investyo_mcp_server.py:7123",
         "via": []
       }
     ],
@@ -2793,7 +2848,7 @@
         "rules": [
           "module_level"
         ],
-        "site": "investyo_mcp_server.py:7038",
+        "site": "investyo_mcp_server.py:7068",
         "via": []
       }
     ],
@@ -2833,7 +2888,7 @@
         "rules": [
           "module_level"
         ],
-        "site": "investyo_mcp_server.py:7046",
+        "site": "investyo_mcp_server.py:7076",
         "via": []
       }
     ],
@@ -3282,7 +3337,7 @@
         "rules": [
           "module_level"
         ],
-        "site": "api/pilots_api.py:635",
+        "site": "api/pilots_api.py:636",
         "via": []
       },
       {
@@ -3337,7 +3392,7 @@
     "STATE_API_TOKEN"
   ],
   "restart_required_reason_counts": {
-    "cross_module_init_helper": 118,
+    "cross_module_init_helper": 124,
     "dynamic_name_literal_unattributable": 24,
     "indirect_init_helper_d1": 7,
     "indirect_init_helper_d2": 3,
