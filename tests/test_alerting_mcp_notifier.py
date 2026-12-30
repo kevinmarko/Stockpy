@@ -51,6 +51,12 @@ import pytest
 from alerting_mcp import notifier
 
 
+@pytest.fixture(autouse=True)
+def _no_saved_config(monkeypatch, tmp_path):
+    """send() honours alert_config.json: never this checkout's real one."""
+    monkeypatch.setattr(notifier, "_ALERT_CONFIG_PATH", str(tmp_path / "alert_config.json"))
+
+
 # ---------------------------------------------------------------------------
 # _send_ntfy
 # ---------------------------------------------------------------------------
@@ -358,4 +364,6 @@ class TestAlertConfigStore:
         notifier.save_alert_config(written)
 
         assert json.loads(path.read_text(encoding="utf-8")) == written
-        assert notifier.get_alert_config() == written
+        loaded = notifier.get_alert_config()
+        assert loaded["channels"] == ["slack"]
+        assert loaded["events"] == {**notifier.DEFAULT_ALERT_EVENTS, "signal_fired": False}

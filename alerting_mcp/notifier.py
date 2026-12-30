@@ -160,12 +160,13 @@ def send(
         title: Short notification title (e.g. "Daily Pipeline Complete").
         message: Full notification body.
         priority: One of 'low', 'default', 'high', 'urgent'.
-        channels: Override active channels. If None, reads from .env.
+        channels: Override active channels. If None, the channels chosen with
+            the ``configure_alerts`` tool (alert_config.json), else .env's.
 
     Returns:
         Dict mapping channel name → bool (success/failure).
     """
-    active = channels or get_active_channels()
+    active = channels or get_alert_config()["channels"]
     results = {}
 
     for channel in active:
@@ -190,26 +191,49 @@ _ALERT_CONFIG_PATH = os.path.join(
 )
 
 
+# The events configure_alerts can switch. Each real sender asks event_enabled().
+DEFAULT_ALERT_EVENTS = {
+    "signal_fired": True,
+    "model_stale": True,
+    "pipeline_failed": True,
+    "pit_audit_failed": True,
+}
+
+
 def get_alert_config() -> dict:
-    """Load the current alert configuration from disk."""
+    """The current alert configuration: alert_config.json over the defaults
+    (.env's channels, every event on). A missing or corrupt file, or a missing
+    or malformed key in it, means the default."""
+    saved: dict = {}
     if os.path.exists(_ALERT_CONFIG_PATH):
         try:
             with open(_ALERT_CONFIG_PATH, "r") as f:
-                return json.load(f)
-        except Exception:
-            pass
+                loaded = json.load(f)
+            saved = loaded if isinstance(loaded, dict) else {}
+        except Exception as exc:
+            logger.warning("alert_config.json is unreadable (%s); using the defaults", exc)
+    channels = saved.get("channels")
+    events = saved.get("events")
     return {
-        "channels": get_active_channels(),
-        "events": {
-            "signal_fired": True,
-            "model_stale": True,
-            "pipeline_failed": True,
-            "pit_audit_failed": True,
-        },
+        "channels": channels if isinstance(channels, list) else get_active_channels(),
+        "events": {**DEFAULT_ALERT_EVENTS, **(events if isinstance(events, dict) else {})},
     }
 
 
 def save_alert_config(config: dict) -> None:
-    """Persist the alert configuration to disk."""
+    """Persist the alert configuration to disk. Channels that are simply
+    .env's are left out, so a later ALERT_CHANNELS edit still takes effect."""
+    config = dict(config)
+    if config.get("channels") == get_active_channels():
+        config.pop("channels", None)
     with open(_ALERT_CONFIG_PATH, "w") as f:
         json.dump(config, f, indent=2)
+
+
+def event_enabled(event: str) -> bool:
+    """False only when ``configure_alerts`` switched ``event`` off. Never raises."""
+    try:
+        return get_alert_config()["events"].get(event, True) is not False
+    except Exception as exc:  # noqa: BLE001 - a broken config must not mute an alert
+        logger.warning("alert event %s: config unreadable (%s); treated as on", event, exc)
+        return True

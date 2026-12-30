@@ -173,6 +173,7 @@ def run_watch_engine(
     (``None`` when the step no longer owned the queue). Never raises.
     """
     try:
+        from alerting_mcp.notifier import event_enabled  # noqa: PLC0415
         from watch_engine import (  # noqa: PLC0415
             background_alerts_active,
             digest_watch_alerts,
@@ -197,6 +198,10 @@ def run_watch_engine(
         # Pushes an earlier cycle failed go out again (as [Delayed]) before
         # this cycle's alerts; gated by the same ownership check (br004).
         retry_kept_watch_alerts()
+        # The MCP configure_alerts tool can switch the conviction alerts off
+        # (signal_fired). The state below is saved either way.
+        if not event_enabled("signal_fired"):
+            alerts = [a for a in alerts if not a.rule_type.startswith("conviction_")]
         # A burst (more than WATCH_ALERT_DIGEST_THRESHOLD) goes out as ONE
         # digest push: one-by-one, 60 pushes in seconds tripped ntfy's rate
         # limit (429, pushes lost) and made one LLM call each (2026-12-21).
@@ -286,6 +291,7 @@ def send_run_summary_push(
     global _clean_push_day
     try:
         from alerting import notify, summarize_run  # noqa: PLC0415
+        from alerting_mcp.notifier import event_enabled  # noqa: PLC0415
 
         started_utc = started_at.astimezone(timezone.utc)
         finished = finished_at or datetime.now(timezone.utc)
@@ -299,6 +305,9 @@ def send_run_summary_push(
             logger.warning("Run-summary push skipped: this cycle no longer owns the agentic queue.")
             return None
         if view.errors:
+            if not event_enabled("pipeline_failed"):
+                logger.info("Pipeline error push not sent: switched off in alert_config.json")
+                return None
             err_preview = ", ".join(
                 f"{e.get('symbol', '?')} ({e.get('stage', '?')})" for e in view.errors[:3]
             )

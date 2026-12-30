@@ -4268,14 +4268,17 @@ def configure_alerts(
     pit_audit_failed: bool | None = None,
 ) -> str:
     """
-    Configures which events trigger notifications and which channels to use.
+    Configures which events trigger notifications and which channels this
+    server's own alerts (send_test_alert) go to. The pipeline's alerts keep
+    their own routes (ntfy, observability channels); only the event switches
+    apply to them.
 
     Args:
         channels: Comma-separated alert channels (e.g., "ntfy,email,slack"). Leave empty to keep current.
-        signal_fired: Enable/disable alerts when a signal exceeds conviction threshold.
-        model_stale: Enable/disable alerts when a model is > 30 days old.
-        pipeline_failed: Enable/disable alerts when the daily pipeline fails.
-        pit_audit_failed: Enable/disable alerts when a PIT audit returns FAIL.
+        signal_fired: Enable/disable the watch-rule alerts on a conviction threshold.
+        model_stale: Enable/disable alerts when a model is past its retrain window.
+        pipeline_failed: Enable/disable the push listing symbols that failed in a cycle.
+        pit_audit_failed: Saved, but no alert is sent for a PIT audit today.
     """
     try:
         from alerting_mcp.notifier import get_alert_config, save_alert_config
@@ -4301,11 +4304,12 @@ def configure_alerts(
         save_alert_config(config)
 
         lines = ["# Alert Configuration Updated\n"]
-        lines.append(f"**Active Channels**: {', '.join(config['channels'])}\n")
+        lines.append(f"**Active Channels** (send_test_alert): {', '.join(config['channels']) or 'none'}\n")
         lines.append("**Event Subscriptions**:")
         for event, enabled in config["events"].items():
             status = "✅ Enabled" if enabled else "❌ Disabled"
-            lines.append(f"- `{event}`: {status}")
+            note = " (no alert is sent for this event yet)" if event == "pit_audit_failed" else ""
+            lines.append(f"- `{event}`: {status}{note}")
 
         return "\n".join(lines)
     except Exception as e:

@@ -4304,7 +4304,11 @@ class TestConfigureAlerts:
 
         assert saved["channels"] == ["ntfy", "slack"]
 
-    def test_import_resolves_without_error(self, monkeypatch):
+    def test_import_resolves_without_error(self, monkeypatch, tmp_path):
+        # Unstubbed it wrote alert_config.json into the checkout under test.
+        import alerting_mcp.notifier as notifier_mod
+
+        monkeypatch.setattr(notifier_mod, "_ALERT_CONFIG_PATH", str(tmp_path / "alert_config.json"))
         # Regression proof for the alerting.notifier -> alerting_mcp.notifier
         # fix: before the fix this call always raised ModuleNotFoundError
         # (caught, returning "Alert configuration failed: No module named

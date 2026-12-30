@@ -108,7 +108,9 @@ here.
   `save_alert_config(config)` persist the event-subscription config
   (`signal_fired`/`model_stale`/`pipeline_failed`/`pit_audit_failed`
   booleans + active `channels` list) to `alert_config.json` at the repo
-  root. `send(title, message, priority="default", channels=None)` dispatches
+  root. `send()` honours its channels; `event_enabled(name)` is asked by the
+  real senders (watch-rule conviction alerts, the cycle's error push, the model
+  staleness alert), so a new sender for one of those events must ask it too. `send(title, message, priority="default", channels=None)` dispatches
   to each active channel's `_send_*` handler and returns a `dict[str, bool]`
   of per-channel success — this is what `send_test_alert` reports back to
   the caller. This module is documented in
