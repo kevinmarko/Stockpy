@@ -208,7 +208,8 @@ def evaluate_state_performance(
         # Cumulative max drawdown within state slices
         cum_ret = np.cumprod(1.0 + rets)
         running_max = np.maximum.accumulate(cum_ret)
-        running_max_safe = np.maximum(running_max, 1e-12)
+        # Floor at the starting 1.0 so a loss on the state's first day counts.
+        running_max_safe = np.maximum(running_max, 1.0)
         drawdowns = (cum_ret - running_max_safe) / running_max_safe
         max_dd = _finite_or_none(float(np.min(drawdowns)))
         if max_dd is None:
