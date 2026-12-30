@@ -102,6 +102,22 @@ describe("EquityOrderTicket", () => {
     expect(api.postPaperEquityOrder).not.toHaveBeenCalled();
   });
 
+  it("says when the fill used the last close instead of a live price", async () => {
+    vi.mocked(api.postPaperEquityOrder).mockResolvedValue({
+      ok: true,
+      order_id: "eq_ord_125",
+      message: "Paper stock order filled: BUY 50.00 shares of AGNC at $10.00 (Total: $501.00). Filled at the last close, Dec 31, 2026.",
+      price_note: "Filled at the last close, Dec 31, 2026.",
+    });
+
+    render(<EquityOrderTicket symbol="AGNC" spotPrice={10.0} onClear={vi.fn()} />);
+    fireEvent.click(screen.getByRole("button", { name: /Paper Buy/i }));
+
+    expect(await screen.findByTestId("equity-ticket-price-note")).toHaveTextContent(
+      "Filled at the last close, Dec 31, 2026.",
+    );
+  });
+
   it("submits a paper LIMIT SELL order sized by shares with the right payload", async () => {
     vi.mocked(api.postPaperEquityOrder).mockResolvedValue({
       ok: true,

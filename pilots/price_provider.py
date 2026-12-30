@@ -326,8 +326,14 @@ def _fresh_fallback_mark(symbol: str, reason: str) -> Optional[float]:
     return price
 
 
-def get_checked_quote(symbol: str) -> Tuple[Optional[float], Optional[str]]:
+def get_checked_quote(
+    symbol: str, *, details: Optional[Dict[str, Any]] = None
+) -> Tuple[Optional[float], Optional[str]]:
     """``(price, None)`` for a CURRENT quote, else ``(None, reason)``.
+
+    ``details``, when given, gets ``details["as_of"]`` = the quote's own time
+    (None when it has none) if the price is the vendor quote's. Left empty for
+    a fallback price, which is a trade no older than the staleness limit.
 
     The fill price for a manual Quick Trade (``pilots/paper_equity_order.py``).
     Applies the same staleness rule the paper marking path uses
@@ -360,6 +366,8 @@ def get_checked_quote(symbol: str) -> Tuple[Optional[float], Optional[str]]:
         return None, "the quote has no positive price"
     reason = _quote_staleness(quote, _stale_quote_cutoff())
     if reason is None:
+        if details is not None:
+            details["as_of"] = getattr(quote, "timestamp", None)
         return price, None
     fallback = _fresh_fallback_mark(sym, reason)
     if fallback is not None and math.isfinite(fallback) and fallback > 0.0:

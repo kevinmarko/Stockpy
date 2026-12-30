@@ -696,7 +696,7 @@ Paper trading = running with real market data and real logic, but simulated mone
   merges the same symbol across owners and sorts; the right pane shows the selected symbol's legs,
   entry date, holding days, the main pipeline's ATR stop and distance to it, a price chart since
   entry, and its orders and closed trades. **Buy** / **Sell** open the Trade tab with it quoted.
-- **Trade**: Quick Trade for any FMP-quotable symbol (manual, paper only).
+- **Trade**: Quick Trade for any FMP-quotable symbol (manual, paper only). While the market is shut it fills at the last price it can still trust, and the confirmation says so ("Filled at the last close, Dec 31, 2026.").
 - **Orders**, **Closed trades** (with the Autopsy link) and **Trade quality controls**.
 - **Lab ledger**: the paper lab's own, separate paper account (see below).
 

@@ -56,6 +56,9 @@ export const EquityOrderTicket: React.FC<Props> = ({
   const [submitted, setSubmitted] = useState(false);
   const [showLiveModal, setShowLiveModal] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
+  // Set when the fill was not at a live price (market shut): shown with the
+  // confirmation so an old price never passes for a live one.
+  const [priceNote, setPriceNote] = useState<string | null>(null);
 
   const [availableCash, setAvailableCash] = useState<number | null>(null);
   const [watchlistAdded, setWatchlistAdded] = useState(false);
@@ -156,8 +159,10 @@ export const EquityOrderTicket: React.FC<Props> = ({
     setIsSubmitting(true);
     setShowLiveModal(false);
     setSubmitError(null);
+    setPriceNote(null);
 
     let ok = false;
+    let note: string | null = null;
     try {
       const res = await api.postPaperEquityOrder({
         symbol,
@@ -171,6 +176,8 @@ export const EquityOrderTicket: React.FC<Props> = ({
       });
       console.log(`[Order Execution] ${isLive ? 'LIVE' : 'PAPER'} for ${symbol}:`, res);
       ok = res.ok;
+      note = res.price_note ?? null;
+      setPriceNote(note);
       if (!ok) setSubmitError(res.message || "Order was rejected.");
     } catch (e) {
       console.error("Order failed:", e);
@@ -191,7 +198,7 @@ export const EquityOrderTicket: React.FC<Props> = ({
         setTimeout(() => {
           setSubmitted(false);
           onClear();
-        }, 2000);
+        }, note ? 6000 : 2000); // longer when there is a price note to read
       } else {
         // Don't auto-clear: give the operator a chance to see and act on
         // the "not tracked yet" prompt below instead of it vanishing in 2s.
@@ -649,6 +656,12 @@ export const EquityOrderTicket: React.FC<Props> = ({
                 ? `Live ${stockAction} (Advisory Review)`
                 : `Paper ${stockAction} ${fmtUsd(estimatedTotal)} (${sharesLabel})`}
         </button>
+
+        {submitted && priceNote && (
+          <div data-testid="equity-ticket-price-note" style={{ fontSize: 12, color: theme.caution }}>
+            {priceNote}
+          </div>
+        )}
 
         {submitError && (
           <div style={{

@@ -19,6 +19,7 @@ import uuid
 from typing import Any, Dict, Optional
 
 from data.paper_account_store import PaperAccountStore
+from data.quote_staleness import last_price_note
 from pilots.order_sizing import calculate_stock_sizing
 from pilots.price_provider import get_checked_quote
 
@@ -50,7 +51,10 @@ def execute_equity_order(
 ) -> Dict[str, Any]:
     """Fill one equity paper order against ``PaperAccountStore``.
 
-    Never raises. Returns ``{"ok", "order_id", "message"}``.
+    Never raises. Returns ``{"ok", "order_id", "message"}``; a filled order
+    adds ``price_note``: None for a live price, else what the fill price was
+    ("Filled at the last close, Dec 31, 2026."), also said in ``message``. A
+    trade while the market is shut is labelled, never blocked.
 
     Pricing: every order fills at the live quote from
     ``pilots.price_provider.get_checked_quote``; a missing or stale quote rejects the
@@ -98,7 +102,8 @@ def execute_equity_order(
 
     # sw219 (2026-11): the same staleness rule the paper marking path uses; a
     # frozen or undated quote rejects the order with the reason, never fills.
-    quote, quote_problem = get_checked_quote(symbol)
+    quote_details: Dict[str, Any] = {}
+    quote, quote_problem = get_checked_quote(symbol, details=quote_details)
     try:
         fill_price = float(quote) if quote is not None else 0.0
     except (TypeError, ValueError):
@@ -163,8 +168,11 @@ def execute_equity_order(
             "message": f"Order rejected: Insufficient funds or inventory for {side.upper()} {qty:.2f} {symbol}.",
         }
 
+    price_note = last_price_note(quote_details["as_of"]) if "as_of" in quote_details else None
+    message = f"Paper stock order filled: {side.upper()} {qty:.2f} shares of {symbol} at ${fill_price:.2f} (Total: ${total_cost:.2f})."
     return {
         "ok": True,
         "order_id": order_id,
-        "message": f"Paper stock order filled: {side.upper()} {qty:.2f} shares of {symbol} at ${fill_price:.2f} (Total: ${total_cost:.2f}).",
+        "message": f"{message} {price_note}" if price_note else message,
+        "price_note": price_note,
     }

@@ -5096,6 +5096,9 @@ export interface EquityOrderResult {
   ok: boolean;
   order_id: string | null;
   message: string;
+  /** Set on a fill that was not at a live price, e.g. "Filled at the last
+   *  close, Dec 31, 2026." (market shut). Null or absent otherwise. */
+  price_note?: string | null;
 }
 
 

@@ -35,3 +35,11 @@ The ticket's button is disabled while the size is empty or zero, and the mock re
 sends `dollar_amount: 0` together with a quantity is now refused; before, the quantity was used.
 
 Tests: `tests/test_paper_equity_order.py`, `webapp/src/components/EquityOrderTicket.test.tsx`.
+
+## 3. A Quick Trade while the market was shut looked like a live fill (`data/quote_staleness.py`)
+
+Quick Trade uses the looser marking rule on purpose: on a holiday or before the open it fills at the last
+session's price. That stays (operator's design). What was missing is that nothing said so. The response now
+carries `price_note` and the message and ticket show it: "Filled at the last close, Dec 31, 2026.", or
+"Filled at the last trade, ..., 13:00 ET." when the quote is not a closing print. No order is blocked. The
+label uses the quote's own time and the clock, so it needs no network and no holiday calendar.
