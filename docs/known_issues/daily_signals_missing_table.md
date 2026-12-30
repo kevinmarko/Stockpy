@@ -190,3 +190,18 @@ because the aggregator renormalizes over the modules active in the regime. It
 falls back to `DailySignals` only when the panel has nothing for the symbol,
 and a symbol outside the universe gets an explicit "not scored" message. A
 missing legacy table no longer errors.
+
+## Update 2026-12-30: the other three tools read `state_snapshot.json`
+
+`generate_daily_signals`, `get_factor_attributions` and
+`validate_order_compliance` still read only `DailySignals`, so they could never
+answer, and the first told the operator to run a pipeline that would not have
+helped. They now read the latest cycle's `signals` rows in
+`OUTPUT_DIR/state_snapshot.json` (`score`, `value_z`…, `kelly_target`, written
+every cycle by `main_orchestrator.py`) and fall back to `DailySignals` only when
+the snapshot has nothing for the symbol. The table itself still has no writer.
+
+With real data behind it, `validate_order_compliance` would have said `PASSED`
+for any share count, because it only compares the pipeline's own Kelly Target
+with `KELLY_CAP`. It now lists `order_size` as `UNAVAILABLE` and returns
+`INCOMPLETE` when some checks passed and others could not be made.

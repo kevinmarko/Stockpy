@@ -261,6 +261,18 @@ def _route_default_db_to_tmp_path(monkeypatch, tmp_path, filename="quant_platfor
         "db_config.resolve_database_url",
         lambda: f"sqlite:///{tmp_path / filename}",
     )
+    # The signal tools read OUTPUT_DIR/state_snapshot.json before the database.
+    from settings import settings
+
+    monkeypatch.setattr(settings, "OUTPUT_DIR", tmp_path / "output")
+
+
+def _write_snapshot(tmp_path, signals, timestamp=None):
+    """A state_snapshot.json with the keys main_orchestrator writes."""
+    (tmp_path / "output").mkdir(exist_ok=True)
+    (tmp_path / "output" / "state_snapshot.json").write_text(json.dumps({
+        "timestamp": timestamp or datetime.now(timezone.utc).isoformat(), "signals": signals,
+    }), encoding="utf-8")
 
 
 # ---------------------------------------------------------------------------
@@ -4809,6 +4821,30 @@ class TestGenerateDailySignals:
         assert "HOLD" in result  # None action defaults to HOLD elsewhere in the row, MSFT's real action
 
 
+    def test_reads_the_latest_cycles_snapshot(self, monkeypatch, tmp_path):
+        """DailySignals has no writer, so the tool never had an answer: it said
+        "Run the full pipeline first" however often the pipeline ran."""
+        _route_default_db_to_tmp_path(monkeypatch, tmp_path)  # no database at all
+        _write_snapshot(tmp_path, [
+            {"symbol": "TSLA", "score": 10.0, "action": "SELL", "advisory_conviction": 0.1},
+            {"symbol": "NOPE", "score": None, "action": "HOLD", "advisory_conviction": None},
+            {"symbol": "AAPL", "score": 90.0, "action": "HOLD", "advisory_conviction": 0.9},
+            {"symbol": "MSFT", "score": 50.0, "action": "HOLD", "advisory_conviction": None},
+        ], timestamp="2026-12-01T15:00:00+00:00")
+
+        result = srv.generate_daily_signals(top_n=2)
+
+        assert "2026-12-01T15:00:00+00:00" in result
+        assert "| 1 | `AAPL` | 90.0 | HOLD | 0.90 |" in result
+        assert "| 2 | `MSFT` | 50.0 | HOLD | N/A |" in result
+        assert "TSLA" not in result and "NOPE" not in result
+
+    def test_snapshot_without_scores_says_so(self, monkeypatch, tmp_path):
+        _route_default_db_to_tmp_path(monkeypatch, tmp_path)
+        _write_snapshot(tmp_path, [{"symbol": "AAPL", "score": None}])
+        assert "scored no symbols" in srv.generate_daily_signals()
+
+
 # ---------------------------------------------------------------------------
 # Pilots marketplace tools (list_pilots / get_pilot_detail /
 # get_pilot_performance / get_pilot_trades), plus the four retired
@@ -6116,6 +6152,30 @@ class TestGetFactorAttributions:
         # this is a real per-symbol DB read, not a hardcoded stub.
         assert res_aapl != res_msft
 
+    def test_reads_the_latest_cycles_snapshot(self, monkeypatch, tmp_path):
+        _route_default_db_to_tmp_path(monkeypatch, tmp_path)  # no database at all
+        _write_snapshot(tmp_path, [{
+            "symbol": "AAPL", "value_z": 1.5, "quality_z": -0.2, "lowvol_z": None, "size_z": -1.0,
+            "multifactor_composite": 0.42,
+        }], timestamp="2026-12-01T15:00:00+00:00")
+
+        res = srv.get_factor_attributions("aapl")
+
+        assert "2026-12-01T15:00:00+00:00" in res
+        assert "Value Z-Score: 1.5" in res
+        assert "LowVol Z-Score: N/A" in res
+        assert "Multifactor Composite: 0.42" in res
+
+    def test_symbol_the_cycle_did_not_score_is_not_scored(self, monkeypatch, tmp_path):
+        import database_setup
+
+        monkeypatch.chdir(tmp_path)
+        _route_default_db_to_tmp_path(monkeypatch, tmp_path)
+        database_setup.initialize_database("quant_platform.db")
+        _write_snapshot(tmp_path, [{"symbol": "AAPL", "value_z": None, "multifactor_composite": None}])
+        assert "no recent factor score for AAPL" in srv.get_factor_attributions("AAPL")
+
+
 class TestGetOrderExecutionHistory:
     """transactions_store.TransactionsStore.open_trades_df/closed_trades_df
     are plain METHODS, not properties -- the tool previously read them as
@@ -6307,7 +6367,7 @@ class TestValidateOrderCompliance:
         from investyo_mcp_server import validate_order_compliance
 
         result = validate_order_compliance("GOOD", "buy", 10.0)
-        assert "Overall verdict: PASSED" in result
+        assert "Overall verdict: INCOMPLETE" in result  # the size itself is not checked
         assert "kelly_sizing_cap**: PASS" in result
         # The options VRP regime gate was removed with the options desk.
         assert "vrp_premium_selling_regime" not in result
@@ -6340,6 +6400,29 @@ class TestValidateOrderCompliance:
         _route_default_db_to_tmp_path(monkeypatch, tmp_path)
         import database_setup
         database_setup.initialize_database("quant_platform.db")
+
+    def _snapshot_verdict(self, monkeypatch, tmp_path, kelly, side="buy", size=10.0, timestamp=None):
+        _route_default_db_to_tmp_path(monkeypatch, tmp_path)  # no database at all
+        _write_snapshot(tmp_path, [{"symbol": "NVDA", "kelly_target": kelly}], timestamp)
+        return srv.validate_order_compliance("nvda", side, size)
+
+    def test_reads_the_latest_cycles_snapshot(self, monkeypatch, tmp_path):
+        """DailySignals has no writer, so the Kelly check was always UNAVAILABLE."""
+        ok = self._snapshot_verdict(monkeypatch, tmp_path, 0.05)
+        assert "kelly_sizing_cap**: PASS" in ok and "Sizing_Was_Capped" not in ok
+        assert "Overall verdict: FAILED" in self._snapshot_verdict(monkeypatch, tmp_path, 0.35)
+        assert "Overall verdict: UNAVAILABLE" in self._snapshot_verdict(monkeypatch, tmp_path, None)
+        old = self._snapshot_verdict(monkeypatch, tmp_path, 0.05, timestamp="2026-01-01T00:00:00+00:00")
+        assert "Overall verdict: UNAVAILABLE" in old and "days old" in old
+
+    @pytest.mark.parametrize("side", ["buy", "sell"])
+    def test_a_huge_size_is_never_called_passed(self, monkeypatch, tmp_path, side):
+        result = self._snapshot_verdict(monkeypatch, tmp_path, 0.05, side, 1_000_000)
+        assert "PASSED" not in result
+        assert "order_size**: UNAVAILABLE -- 1,000,000 shares not compared" in result
+
+    def test_a_buy_the_pipeline_sizes_at_zero_says_so(self, monkeypatch, tmp_path):
+        assert "own target for it is no position" in self._snapshot_verdict(monkeypatch, tmp_path, 0.0)
 
     def test_unrecognized_side_fails_not_passes(self, monkeypatch, tmp_path):
         """f0349: a typo'd side used to skip the Kelly cap and PASS."""
@@ -6403,7 +6486,7 @@ class TestValidateOrderCompliance:
         from investyo_mcp_server import validate_order_compliance
 
         result = validate_order_compliance("PARTIAL", "buy", 10.0)
-        assert "Overall verdict: PASSED" in result
+        assert "Overall verdict: INCOMPLETE" in result  # the size itself is not checked
         assert "kelly_sizing_cap**: PASS" in result
         assert "vrp_premium_selling_regime" not in result
         assert "compliance check unavailable" not in result
