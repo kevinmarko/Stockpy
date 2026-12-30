@@ -2519,6 +2519,34 @@ class TestNextEarningsBySymbol:
         store = HistoricalStore(db_path=str(tmp_path / "e.db"))
         assert store.next_earnings_by_symbol([], on_or_after="2026-11-20") == {}
 
+    def test_moved_date_prefer_latest_fetch_reads_the_new_date(self, tmp_path, monkeypatch):
+        """A report moved from Feb 10 to Feb 18 leaves both rows; readers that
+        ask for the latest fetch get Feb 18, the default read is unchanged."""
+        store = HistoricalStore(db_path=str(tmp_path / "e.db"))
+        self._clock(monkeypatch, "2027-01-05T10:00:00+00:00")
+        store.upsert_earnings_events([{"symbol": "MOV", "event_date": "2027-02-10"}])
+        self._clock(monkeypatch, "2027-01-20T10:00:00+00:00")
+        store.upsert_earnings_events([{"symbol": "MOV", "event_date": "2027-02-18"}])
+
+        new = store.next_earnings_by_symbol(["MOV"], "2027-02-01", prefer_latest_fetch=True)
+        assert new["MOV"] == {"next_date": "2027-02-18", "fetched_at": "2027-01-20T10:00:00+00:00"}
+        rows = store.get_earnings_events("MOV", after="2027-02-01", limit=1, prefer_latest_fetch=True)
+        assert rows[0]["event_date"] == "2027-02-18"
+        # Default (study arm H's read) and history reads are as before.
+        assert store.next_earnings_by_symbol(["MOV"], "2027-02-01")["MOV"]["next_date"] == "2027-02-10"
+        assert len(store.get_earnings_events("MOV")) == 2
+
+    def test_prefer_latest_fetch_keeps_the_stored_date_after_an_empty_fetch(self, tmp_path, monkeypatch):
+        store = HistoricalStore(db_path=str(tmp_path / "e.db"))
+        self._clock(monkeypatch, "2027-01-05T10:00:00+00:00")
+        store.upsert_earnings_events([{"symbol": "KEP", "event_date": "2027-02-10"}])
+        self._clock(monkeypatch, "2027-01-20T10:00:00+00:00")
+        store.mark_earnings_fetched("KEP")  # vendor answered with nothing
+        out = store.next_earnings_by_symbol(["KEP"], "2027-02-01", prefer_latest_fetch=True)
+        assert out["KEP"]["next_date"] == "2027-02-10"
+        rows = store.get_earnings_events("KEP", after="2027-02-01", limit=1, prefer_latest_fetch=True)
+        assert rows[0]["event_date"] == "2027-02-10"
+
     def test_many_symbols_are_chunked(self, tmp_path, monkeypatch):
         store = HistoricalStore(db_path=str(tmp_path / "e.db"))
         self._clock(monkeypatch, "2026-11-20T00:00:00+00:00")

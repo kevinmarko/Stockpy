@@ -2823,6 +2823,7 @@ async def _execute_broker_orders(
                     earnings_info = await asyncio.to_thread(
                         lambda: HistoricalStore(readonly=True).next_earnings_by_symbol(
                             _buy_syms, on_or_after=_live_on_or_after,
+                            prefer_latest_fetch=True,
                         )
                     )
                 telemetry.info(
@@ -2866,6 +2867,10 @@ async def _execute_broker_orders(
                 if _buy_syms:
                     _on_or_after = earnings_today_et.isoformat()
                     # Off the event loop (a sync DB read inside async def).
+                    # Deliberately WITHOUT prefer_latest_fetch (the live read
+                    # above has it): arm H's rule stays as it was for the
+                    # length of the study, so a moved earnings date can still
+                    # read as its old date here.
                     earnings_info = await asyncio.to_thread(
                         lambda: HistoricalStore(readonly=True).next_earnings_by_symbol(
                             _buy_syms, on_or_after=_on_or_after,

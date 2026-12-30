@@ -3419,7 +3419,11 @@ def _apply_fmp_earnings(dashboard_df: pd.DataFrame, deadline: Optional[float] = 
 
             # Next scheduled date: rule 3 -- event_date > as_of. A publicly
             # announced future date is not lookahead; the RESULT would be.
-            future_rows = store.get_earnings_events(sym, after=as_of, limit=1)
+            # prefer_latest_fetch: a date the company moved leaves its old
+            # row behind; read the newest fetch's date, not the earliest row.
+            future_rows = store.get_earnings_events(
+                sym, after=as_of, limit=1, prefer_latest_fetch=True,
+            )
             if future_rows:
                 row = future_rows[0]
                 event_date = row.get("event_date")
