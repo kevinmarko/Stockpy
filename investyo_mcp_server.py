@@ -2188,6 +2188,11 @@ def update_watch_rules(
     """
     Safely adds, updates, or removes watch rules in watch_rules.yaml.
 
+    'update' changes only the symbol's rule with that 'alert_on' and keeps its
+    other fields; with no such rule it changes the trigger of the symbol's only
+    rule, or adds one next to the others. 'remove' deletes all of the symbol's rules, or only those
+    with 'alert_on' when it is given.
+
     Args:
         action: 'add', 'update', or 'remove'.
         symbol: The ticker symbol (e.g. TSLA, or '*' for wildcard).
@@ -2212,26 +2217,34 @@ def update_watch_rules(
     symbol_upper = symbol.upper().strip()
     action_lower = action.lower().strip()
 
+    alert_on_lower = (alert_on or "").lower().strip()
+
+    def _matches(rule) -> bool:
+        """Same symbol and, when ``alert_on`` was given, the same trigger."""
+        if str(rule.get("symbol")).upper().strip() != symbol_upper:
+            return False
+        return not alert_on_lower or str(rule.get("alert_on")).lower().strip() == alert_on_lower
+
+    which = f"'{alert_on_lower}' watch rule" if alert_on_lower else "watch rule"
+
     if action_lower == "remove":
-        new_rules = [
-            r for r in rules if str(r.get("symbol")).upper().strip() != symbol_upper
-        ]
+        new_rules = [r for r in rules if not _matches(r)]
         if len(new_rules) == len(rules):
-            return f"No watch rules found for symbol: {symbol_upper}."
+            return f"No {which}s found for symbol: {symbol_upper}."
         data["rules"] = new_rules
         try:
             _write_watch_rules(yaml_path, data)
-            return f"Successfully removed all watch rules for {symbol_upper}."
+            return f"Successfully removed all {which}s for {symbol_upper}."
         except Exception as e:
             return f"Failed to write watch_rules.yaml: {e!s}"
 
     elif action_lower in ["add", "update"]:
-        if not alert_on:
+        if not alert_on_lower:
             return "Error: 'alert_on' is required to add or update a rule."
 
         new_rule = {
             "symbol": symbol_upper if symbol_upper != "*" else "*",
-            "alert_on": alert_on,
+            "alert_on": alert_on_lower,
         }
         if threshold is not None:
             new_rule["threshold"] = float(threshold)
@@ -2240,17 +2253,51 @@ def update_watch_rules(
         if label:
             new_rule["label"] = label
 
+        matches: list[int] = []
         if action_lower == "update":
-            rules = [
-                r for r in rules if str(r.get("symbol")).upper().strip() != symbol_upper
-            ]
+            # Only one rule changes; the symbol's other rules stay as they are.
+            matches = [i for i, r in enumerate(rules) if _matches(r)]
+            if len(matches) > 1:
+                return (
+                    f"Error: {len(matches)} {which}s exist for {symbol_upper}, so it is unclear "
+                    "which one to update. Nothing was changed; edit watch_rules.yaml, or "
+                    "remove them and add the ones you want."
+                )
+            if matches:  # same trigger: fields not passed keep their value
+                new_rule = {**rules[matches[0]], **new_rule}
+            else:
+                # The symbol's only rule may change trigger; otherwise this adds one.
+                own = [i for i, r in enumerate(rules) if str(r.get("symbol")).upper().strip() == symbol_upper]
+                matches = own if len(own) == 1 else []
 
-        rules.append(new_rule)
+        # The engine's own loader decides what is valid: it skips (only logging)
+        # a rule with an unknown trigger or without a usable threshold.
+        from watch_engine import _VALID_ALERT_TYPES, _VALID_PRIORITIES, parse_watch_rules
+
+        parsed = parse_watch_rules([new_rule])
+        if not parsed:
+            return (
+                "Error: rule not saved, because the watch engine would ignore it. 'alert_on' must be one "
+                f"of {', '.join(sorted(_VALID_ALERT_TYPES))}, and the conviction triggers need a "
+                "'threshold' between 0.0 and 1.0."
+            )
+        if priority and parsed[0].priority != priority.lower().strip():
+            return f"Error: rule not saved. 'priority' must be one of {', '.join(sorted(_VALID_PRIORITIES))}."
+
+        if matches:
+            replaced = rules[matches[0]].get("alert_on")
+            rules[matches[0]] = new_rule
+            done = f"Successfully updated watch rule for {symbol_upper}."
+            if replaced != alert_on_lower:
+                done += f" It replaced the symbol's only rule ('{replaced}')."
+        else:
+            rules.append(new_rule)
+            done = f"Successfully added watch rule for {symbol_upper}."
         data["rules"] = rules
 
         try:
             _write_watch_rules(yaml_path, data)
-            return f"Successfully {action_lower}ed watch rule for {symbol_upper}."
+            return done
         except Exception as e:
             return f"Failed to write watch_rules.yaml: {e!s}"
     else:

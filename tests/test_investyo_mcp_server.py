@@ -1379,18 +1379,80 @@ class TestUpdateWatchRules:
 
         assert "'alert_on' is required" in srv.update_watch_rules("add", "AAPL")
 
-    def test_update_replaces_existing_rule_for_symbol(self, monkeypatch, tmp_path):
+    _TWO_TSLA_RULES = [
+        {"symbol": "TSLA", "alert_on": "action_change", "priority": "high"},
+        {"symbol": "TSLA", "alert_on": "conviction_above", "threshold": 0.7, "label": "TSLA strong"},
+        {"symbol": "*", "alert_on": "conviction_above", "threshold": 0.85},
+    ]
+
+    def _with_rules(self, monkeypatch, tmp_path, rules):
         monkeypatch.chdir(tmp_path)
-        (tmp_path / "watch_rules.yaml").write_text(
-            yaml.safe_dump({"rules": [{"symbol": "AAPL", "alert_on": "old_trigger"}]}),
-            encoding="utf-8",
-        )
+        path = tmp_path / "watch_rules.yaml"
+        path.write_text(yaml.safe_dump({"rules": rules}), encoding="utf-8")
+        return lambda: yaml.safe_load(path.read_text(encoding="utf-8"))["rules"]
 
-        srv.update_watch_rules("update", "AAPL", alert_on="new_trigger")
+    def test_update_changes_only_the_matching_trigger(self, monkeypatch, tmp_path):
+        """'update' used to delete every other rule of the symbol."""
+        read = self._with_rules(monkeypatch, tmp_path, self._TWO_TSLA_RULES)
 
-        data = yaml.safe_load((tmp_path / "watch_rules.yaml").read_text(encoding="utf-8"))
-        assert len(data["rules"]) == 1
-        assert data["rules"][0]["alert_on"] == "new_trigger"
+        result = srv.update_watch_rules("update", "tsla", alert_on="Conviction_Above", threshold=0.8)
+
+        assert "Successfully updated" in result
+        assert read() == [
+            self._TWO_TSLA_RULES[0],
+            {**self._TWO_TSLA_RULES[1], "threshold": 0.8},  # label kept
+            self._TWO_TSLA_RULES[2],
+        ]
+
+    def test_update_with_a_new_trigger_adds_next_to_the_others(self, monkeypatch, tmp_path):
+        read = self._with_rules(monkeypatch, tmp_path, self._TWO_TSLA_RULES)
+
+        srv.update_watch_rules("update", "TSLA", alert_on="conviction_below", threshold=0.3)
+
+        assert read() == self._TWO_TSLA_RULES + [
+            {"symbol": "TSLA", "alert_on": "conviction_below", "threshold": 0.3}
+        ]
+
+    def test_update_replacing_the_only_rule_says_so(self, monkeypatch, tmp_path):
+        read = self._with_rules(monkeypatch, tmp_path, self._TWO_TSLA_RULES[:1])
+
+        result = srv.update_watch_rules("update", "TSLA", alert_on="conviction_above", threshold=0.8)
+
+        assert "'action_change'" in result
+        assert read() == [{"symbol": "TSLA", "alert_on": "conviction_above", "threshold": 0.8}]
+
+    def test_update_refuses_when_several_rules_match(self, monkeypatch, tmp_path):
+        rules = [
+            {"symbol": "TSLA", "alert_on": "conviction_above", "threshold": 0.7},
+            {"symbol": "TSLA", "alert_on": "conviction_above", "threshold": 0.9},
+        ]
+        read = self._with_rules(monkeypatch, tmp_path, rules)
+
+        result = srv.update_watch_rules("update", "TSLA", alert_on="conviction_above", threshold=0.8)
+
+        assert result.startswith("Error: 2")
+        assert read() == rules
+
+    @pytest.mark.parametrize("kwargs", [
+        {"alert_on": "conviction_abov", "threshold": 0.8},
+        {"alert_on": "conviction_above"},
+        {"alert_on": "conviction_above", "threshold": 80},
+        {"alert_on": "action_change", "priority": "loud"},
+    ])
+    def test_rule_the_engine_would_ignore_is_not_saved(self, monkeypatch, tmp_path, kwargs):
+        read = self._with_rules(monkeypatch, tmp_path, [])
+
+        result = srv.update_watch_rules("add", "TSLA", **kwargs)
+
+        assert result.startswith("Error: rule not saved")
+        assert read() == []
+
+    def test_remove_with_alert_on_keeps_the_other_rules(self, monkeypatch, tmp_path):
+        read = self._with_rules(monkeypatch, tmp_path, self._TWO_TSLA_RULES)
+
+        srv.update_watch_rules("remove", "TSLA", alert_on="action_change")
+
+        assert read() == self._TWO_TSLA_RULES[1:]
 
     def test_remove_rule(self, monkeypatch, tmp_path):
         monkeypatch.chdir(tmp_path)
