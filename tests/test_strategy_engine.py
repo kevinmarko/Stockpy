@@ -572,6 +572,36 @@ class TestGenerateRobinhoodAdvice:
         out = eng._generate_robinhood_advice("RISK REDUCE", 104.5, self._pos())
         assert "trimming" in out.lower()
 
+    @pytest.mark.parametrize(
+        "signal,expected",
+        [("BUY", "Current position down 12.00%"), ("HOLD", "Down 12.00%"),
+         ("RISK REDUCE", "at a loss of 12.00%")],
+    )
+    def test_losing_position_reads_as_a_loss(self, signal, expected):
+        """A position 12% under break-even read "up -12.00%" / "lock in -12.00%"."""
+        eng = _engine()
+        out = eng._generate_robinhood_advice(signal, 88.0, self._pos(divs=0.0))
+        assert expected in out
+        assert "-12.00%" not in out and "lock in" not in out
+
+    def test_gain_wording_is_unchanged(self):
+        eng = _engine()
+        assert "Current position up 10.00%" in eng._generate_robinhood_advice("BUY", 110.0, self._pos(divs=0.0))
+        assert "to lock in 10.00%" in eng._generate_robinhood_advice("RISK REDUCE", 110.0, self._pos(divs=0.0))
+
+    @pytest.mark.parametrize(
+        "signal,expected",
+        [("BUY", "Accumulate more"), ("HOLD", "Maintain existing"), ("RISK REDUCE", "trimming")],
+    )
+    def test_cost_fully_paid_back_states_no_percentage(self, signal, expected):
+        """Dividends of $1,000 on a $1,000 cost: break-even is 0, so no percentage
+        exists. A made-up "0.00%" was printed (CONSTRAINT #4)."""
+        eng = _engine()
+        out = eng._generate_robinhood_advice(signal, 104.5, self._pos(divs=1000.0))
+        assert expected in out
+        assert "can't be measured" in out
+        assert "%" not in out
+
     def test_break_even_uses_dividend_adjusted_cost(self):
         eng = _engine()
         # With divs=0 -> break-even 100 -> price 100 is flat (~0.00%); with divs=50 -> break-even
