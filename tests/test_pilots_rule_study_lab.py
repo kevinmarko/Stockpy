@@ -996,3 +996,13 @@ def test_detail_endpoint_queued_study_is_200_not_404(_queued_out):
 def test_detail_endpoint_unknown_id_is_still_404(_queued_out):
     r = client.get("/strategy/rule-studies/s9_not_registered/detail")
     assert r.status_code == 404 and r.json()["detail"]["error"] == "unknown_study"
+
+
+def test_iso_sends_naive_store_times_as_utc():
+    """The rule-study tables hold naive UTC. Sent without an offset the Rule
+    Tests screen showed an entry at 10:31 ET as 3:31 PM."""
+    assert lab._iso(datetime(2026, 12, 30, 15, 31, 0)) == "2026-12-30T15:31:00+00:00"
+    assert lab._iso(pd.Timestamp("2026-12-30 15:31:00")) == "2026-12-30T15:31:00+00:00"
+    aware = datetime(2026, 12, 30, 15, 31, 0, tzinfo=timezone.utc)
+    assert lab._iso(aware) == "2026-12-30T15:31:00+00:00"
+    assert lab._iso(None) is None and lab._iso(pd.NaT) is None
