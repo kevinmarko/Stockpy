@@ -35,7 +35,8 @@ def _calm():
     vix = pd.Series(15.0, index=FULL)
     yc = pd.Series(1.0, index=FULL)
     oas = pd.Series(3.0, index=FULL)
-    baa = pd.Series(2.0, index=FULL)
+    # Years of history: a Baa value is ranked within its own past.
+    baa = pd.Series(2.0, index=pd.bdate_range("2020-01-02", FULL[-1]))
     return vix, yc, oas, baa
 
 

@@ -348,6 +348,8 @@ cached (`data_engine.FRED_MACRO_HISTORY_SERIES`).
 **It is not the same series.** Over their overlap, HY OAS and BAA10Y correlate 0.67 on 21-day
 changes but only 0.40 on levels: same direction of credit stress, different level. The feature's
 tier ranking is within one series, so the model is not mixing the two.
+The rules-based regime in the backtests did mix them until 2026-12-30: it held raw Baa against the high-yield
+cut-offs. It now ranks Baa within its own past (`docs/signals/macro_regime.md`, 2026-12-30).
 
 **Measured (2007–2026 replay, T = 64, floor 0.03, seed 42, 400-day window; scratch study, nothing
 written):**

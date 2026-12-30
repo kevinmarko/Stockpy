@@ -31,8 +31,10 @@ import pytest
 from dto_models import MacroEconomicDTO
 from settings import settings
 from scripts.refresh_validations import (
+    BAA_MIN_HISTORY_OBS,
     _asof_align,
     _asof_align_released,
+    _baa_on_high_yield_scale,
     _build_macro_regime_adapter,
     _build_replay_macro_dtos,
     _reconstruct_macro_regime_series,
@@ -286,11 +288,14 @@ class TestBuildReplayMacroDtos:
         flat = lambda v: pd.Series(v, index=pd.bdate_range("2024-07-01", "2024-08-15"))  # noqa: E731
         unrate = _unrate_2023_2024()
         hy_from_aug8 = pd.Series(4.0, index=days[days >= "2024-08-08"])
+        calm_baa = pd.Series(2.0, index=pd.bdate_range("2020-01-02", "2024-08-15"))
         dtos = _build_replay_macro_dtos(
-            days, flat(15.0), flat(1.0), hy_from_aug8, unrate, baa_spread=flat(2.0)
+            days, flat(15.0), flat(1.0), hy_from_aug8, unrate, baa_spread=calm_baa
         )
         early, late = dtos[pd.Timestamp("2024-08-01")], dtos[pd.Timestamp("2024-08-12")]
-        assert early.data_unavailable is False and early.credit_spread == 2.0
+        # A flat Baa has nothing below it: percentile 0, the calm end of the HY scale.
+        assert early.data_unavailable is False and early.credit_spread == 3.0
+        assert early.market_regime == "RISK ON"
         assert late.data_unavailable is False and late.credit_spread == 4.0
 
         no_credit = _build_replay_macro_dtos(
@@ -306,6 +311,75 @@ class TestBuildReplayMacroDtos:
             assert dtos[d].data_unavailable is True
             assert np.isnan(dtos[d].vix) and np.isnan(dtos[d].sahm_rule_indicator)
             assert dtos[d].killSwitch is True
+
+
+# ---------------------------------------------------------------------------
+# TestBaaOnHighYieldScale -- credit stress before local HY OAS coverage
+# ---------------------------------------------------------------------------
+
+class TestBaaOnHighYieldScale:
+    """The regime cut-offs are high-yield levels; Baa is ranked within its own
+    past instead of being compared with them raw."""
+
+    N = 1500
+    IDX = pd.bdate_range("2010-01-04", periods=N)
+    TAIL = IDX[-20:]
+
+    def _baa(self, last: float) -> pd.Series:
+        # A realistic calm range, 1.6 to 2.8, then the value under test.
+        s = pd.Series(1.6 + 1.2 * np.random.RandomState(5).rand(self.N), index=self.IDX)
+        s.loc[self.TAIL[0] - pd.offsets.BDay(1):] = last
+        return s
+
+    def _regimes(self, last: float, *, hy=None):
+        flat = lambda v: pd.Series(v, index=self.IDX)  # noqa: E731
+        unrate = pd.Series(5.0, index=pd.date_range("2008-01-01", self.IDX[-1], freq="MS"))
+        args = (self.TAIL, flat(26.0), flat(1.0), pd.Series(dtype=float) if hy is None else flat(hy), unrate)
+        pit = _reconstruct_macro_regime_series(*args, baa_spread=self._baa(last))["market_regime"]
+        dtos = _build_replay_macro_dtos(*args, baa_spread=self._baa(last))
+        replay = [dtos[d].market_regime for d in self.TAIL]
+        assert replay == pit.tolist()  # both sites read the same credit input
+        return set(replay)
+
+    def test_a_stressed_baa_is_a_credit_event_not_risk_on(self) -> None:
+        """Baa 3.3 is the widest in years; raw, it sits under the 4.5 cut-off."""
+        assert self._regimes(3.3) == {"CREDIT EVENT"}
+        assert self._regimes(3.3, hy=7.5) == {"CREDIT EVENT"}  # what high-yield says
+
+    def test_middle_and_calm_baa(self) -> None:
+        assert self._regimes(2.35) == {"NEUTRAL"}   # about the 62nd percentile
+        assert self._regimes(1.7) == {"RISK ON"}
+
+    def test_cut_offs_are_the_live_rules_and_strict(self) -> None:
+        s = pd.Series(np.arange(1000.0), index=pd.bdate_range("2010-01-04", periods=1000))
+        probe = {}
+        for pct in (50.0, 50.2, 75.0, 75.2):
+            probe[pct] = _baa_on_high_yield_scale(
+                pd.concat([s, pd.Series([10.0 * pct - 0.5], index=[s.index[-1] + pd.offsets.BDay(1)])])
+            ).iloc[-1]
+
+        def regime(oas):
+            return MacroEconomicDTO(yield_curve_10y_2y=1.0, high_yield_oas=oas, inflation_rate=2.0,
+                                    sahm_rule_indicator=0.0, vix_value=15.0,
+                                    hmm_risk_on_probability=None).market_regime
+
+        assert [regime(probe[p]) for p in (50.0, 50.2, 75.0, 75.2)] == [
+            "RISK ON", "NEUTRAL", "NEUTRAL", "CREDIT EVENT"]
+
+    def test_too_little_history_is_unknown_not_calm(self) -> None:
+        s = pd.Series(2.0, index=pd.bdate_range("2010-01-04", periods=BAA_MIN_HISTORY_OBS + 5))
+        out = _baa_on_high_yield_scale(s)
+        assert out.iloc[:BAA_MIN_HISTORY_OBS].isna().all()
+        assert out.iloc[BAA_MIN_HISTORY_OBS:].notna().all()
+        assert _baa_on_high_yield_scale(None).empty and _baa_on_high_yield_scale(pd.Series(dtype=float)).empty
+
+    def test_later_values_never_change_earlier_ones(self) -> None:
+        base = self._baa(2.0)
+        pert = base.copy()
+        pert.iloc[1200:] = 9.0
+        a, b = _baa_on_high_yield_scale(base), _baa_on_high_yield_scale(pert)
+        pd.testing.assert_series_equal(a.iloc[:1200], b.iloc[:1200])
+        assert not a.iloc[1200:].equals(b.iloc[1200:])
 
 
 # ---------------------------------------------------------------------------

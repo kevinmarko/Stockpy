@@ -350,6 +350,10 @@ PILOTS: List[Pilot] = [
         # classification at every historical date from real FRED series
         # (VIXCLS/T10Y2Y/BAMLH0A0HYM2/UNRATE persisted in HistoricalStore),
         # reusing the live DTO class directly -- not a re-implementation.
+        # Before 2023 only the Baa spread exists, so credit stress there is a
+        # stand-in (Baa's rank within its own past). The recorded pass was
+        # measured before that fix (2026-12-30), with raw Baa held against the
+        # high-yield cut-offs, and needs a re-run: docs/signals/macro_regime.md.
         # TWO documented v1 caveats (see scripts/refresh_validations.py's
         # _build_macro_regime_adapter docstring): (1) the HMM regime-downgrade
         # overlay is NOT replayed -- correctly replaying its calendar-gated
