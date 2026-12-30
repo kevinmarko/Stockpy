@@ -167,6 +167,32 @@ def test_no_cycle_allows_attended_placement_and_decline(tmp_path):
         assert decide(DECLINE, {"approval_id": "a"}, tmp_path) == (True, guard.ALLOW_NO_CYCLE)
 
 
+@pytest.mark.parametrize("status", [None, "completed", "failed"])
+@pytest.mark.parametrize("tool, tool_input", [(PLACE, buy_input()), (DECLINE, {"approval_id": "a"})])
+def test_launched_session_may_not_order_without_a_running_cycle(tmp_path, monkeypatch, status, tool, tool_input):
+    """The unattended session keeps its pre-approved order tools after it calls
+    finish or fail (and before begin); the guard used to allow them all then."""
+    if status is not None:
+        make_cycle(tmp_path)
+        path = tmp_path / "agentic" / RUN_ID / "cycle.json"
+        path.write_text(json.dumps({**json.loads(path.read_text()), "status": status}))
+    with env():
+        assert decide(tool, tool_input, tmp_path) == (True, guard.ALLOW_NO_CYCLE)  # attended
+        monkeypatch.setenv(guard.LAUNCHED_ENV, "1")
+        allow, reason = decide(tool, tool_input, tmp_path)
+        assert allow is False and code(reason) == guard.DENY_LAUNCHED_NO_CYCLE
+        # Tools that are not order tools stay out of scope.
+        assert decide("mcp__Robinhood__get_portfolio", {}, tmp_path)[0] is True
+
+
+def test_launched_session_keeps_the_normal_checks_while_its_cycle_runs(tmp_path, monkeypatch):
+    make_cycle(tmp_path)
+    monkeypatch.setenv(guard.LAUNCHED_ENV, "1")
+    with env():
+        assert decide(PLACE, buy_input(), tmp_path) == (True, guard.ALLOW_CHECKS_PASSED)
+        assert decide(DECLINE, {}, tmp_path)[0] is False
+
+
 def test_finished_cycle_is_not_running(tmp_path):
     make_cycle(tmp_path)
     path = tmp_path / "agentic" / RUN_ID / "cycle.json"

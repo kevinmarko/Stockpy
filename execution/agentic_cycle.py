@@ -102,6 +102,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Set, Tuple
 
+from execution.agentic_order_guard import LAUNCHED_ENV
 from execution.agentic_preflight import (
     DEFAULT_STALE_AFTER_MINUTES,
     NON_RISK_GATE_REASONS,
@@ -1904,8 +1905,10 @@ def launch(*, output_dir: Optional[Any] = None, now: Optional[datetime] = None,
         reason: Optional[str] = None
         proc: Any = None
         try:
+            # Marks the session as unattended for the order guard, which then
+            # denies order tools whenever no cycle of it is running.
             proc = runner(cmd, cwd=str(REPO_ROOT), timeout=LAUNCH_TIMEOUT_SECONDS,
-                          capture_output=True, text=True)
+                          capture_output=True, text=True, env={**os.environ, LAUNCHED_ENV: "1"})
             if getattr(proc, "returncode", 1) != 0:
                 reason = f"coordinator exited with code {getattr(proc, 'returncode', '?')}"
                 said = _said(proc)

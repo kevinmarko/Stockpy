@@ -25,7 +25,7 @@ Decision table (:func:`decide`; tool scope is by short name,
 ``tool_name.split("__")[-1]``, on a Robinhood server):
 
 ====================================  ====================  ==========================
-tool                                  no running cycle      running cycle
+tool                                  no running cycle [1]_ running cycle
 ====================================  ====================  ==========================
 not an order-power tool               allow                 allow
 ``decline_*``                         allow                 deny ``decline_forbidden_in_cycle``
@@ -33,6 +33,9 @@ other ``place_*`` / ``cancel_*`` /    allow                 deny ``order_tool_fo
 ``exercise_*``
 ``place_equity_order``                allow                 allow only if every check below passes
 ====================================  ====================  ==========================
+
+.. [1] In the session ``agentic_cycle.launch`` started, every in-scope tool is
+   denied while no cycle runs (``launched_session_no_running_cycle``).
 
 ``place_equity_order`` during a running cycle is allowed only when ALL hold
 (each failure has its own stable reason code): the caller is the ``rh-trader``
@@ -63,9 +66,14 @@ the guard denies an in-scope tool (``guard_error: ...``).
 
 What it does NOT cover (stated limits):
 
-* With no running cycle every call is allowed: an attended ``/rh-execute``
-  session keeps the skill's in-chat confirmation / phone-approval flow, and this
-  guard adds nothing there. A cycle whose ``cycle.json`` is older than
+* With no running cycle every call in an attended session is allowed: an
+  attended ``/rh-execute`` session keeps the skill's in-chat confirmation /
+  phone-approval flow, and this guard adds nothing there. The unattended
+  session is told apart by :data:`LAUNCHED_ENV`, which ``agentic_cycle.launch``
+  sets for it: before its cycle begins, and after it called ``finish`` or
+  ``fail``, every in-scope tool is denied (``launched_session_no_running_cycle``)
+  although order tools stay pre-approved for that session. This is a safety
+  net, not a wall: that session also has a shell. A cycle whose ``cycle.json`` is older than
   ``agentic_inputs.MAX_RUNNING_AGE`` counts as not running. An ``agentic/``
   folder that exists but can't be listed, or a recent run's ``cycle.json`` that
   can't be read, denies every in-scope tool (``cycle_state_unknown``) rather
@@ -92,6 +100,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -114,12 +123,18 @@ MARKET_CHECK_BUDGET_S = 4.0
 
 PLACE_EQUITY = "place_equity_order"
 
+#: Set (non-empty) in the environment of the unattended session by
+#: ``agentic_cycle.launch``; Claude Code passes its environment on to its hooks.
+#: Absent in every attended session.
+LAUNCHED_ENV = "STOCKPY_AGENTIC_LAUNCHED"
+
 # Allow reasons.
 ALLOW_OUT_OF_SCOPE = "out_of_scope"
 ALLOW_NO_CYCLE = "no_running_cycle"
 ALLOW_CHECKS_PASSED = "placement_checks_passed"
 
 # Deny reasons (stable codes; the runbook explains them).
+DENY_LAUNCHED_NO_CYCLE = "launched_session_no_running_cycle"
 DENY_DECLINE_IN_CYCLE = "decline_forbidden_in_cycle"
 DENY_TOOL_IN_CYCLE = "order_tool_forbidden_in_cycle"
 DENY_NOT_TRADER = "not_trader_agent"
@@ -509,6 +524,8 @@ def _decide(tool_name: Any, tool_input: Any, *, output_dir: Optional[Any], now: 
     if unknown is not None:
         return (*_deny(DENY_CYCLE_STATE_UNKNOWN, unknown), None)
     if run_dir is None:
+        if os.environ.get(LAUNCHED_ENV):
+            return (*_deny(DENY_LAUNCHED_NO_CYCLE, short_name(tool_name)), None)
         return True, ALLOW_NO_CYCLE, None
     short = short_name(tool_name)
     if short.startswith("decline_"):

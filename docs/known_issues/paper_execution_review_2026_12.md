@@ -51,3 +51,22 @@ no automated broker) it returned the error but left the proposal "executing" for
 "failed" with the reason. No order was or is placed on that path.
 
 Tests: `tests/test_broker_live_execution_mcp.py`.
+
+## 5. The Robinhood order guard stood down once the unattended cycle was marked finished (`execution/agentic_order_guard.py`)
+
+**Cause.** The guard reads "no running cycle" as "the operator is at the keyboard" and allows every order
+tool. The unattended session (`agentic_cycle.launch`) keeps its pre-approved order tools until it exits, so
+between its own `finish` or `fail` and that exit (and before `begin`) the guard checked nothing.
+
+**Fix (stricter only).** `launch` sets `STOCKPY_AGENTIC_LAUNCHED=1` for that session. With it set and no
+running cycle, every `place_*`, `decline_*`, `cancel_*` and `exercise_*` call is denied
+(`launched_session_no_running_cycle`). Attended sessions and all checks during a running cycle are unchanged.
+It does nothing when agentic trading is off.
+
+**Limits.** A safety net, not a wall: the session has a shell and could change files. Robinhood's own
+approval on the operator's phone stays the real gate. Not verified: that the hook process inherits the
+variable on the operator's Mac. To check, start any session with `STOCKPY_AGENTIC_LAUNCHED=1 claude`, ask it to
+decline a made-up approval id (nothing real can match it), and look for the reason in `OUTPUT_DIR/agentic/order_guard.jsonl`. If the variable
+did not arrive, the guard behaves as before.
+
+Tests: `tests/test_agentic_order_guard.py`, `tests/test_agentic_cycle.py`.
