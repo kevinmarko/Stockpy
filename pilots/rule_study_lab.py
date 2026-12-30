@@ -135,6 +135,10 @@ def _iso(value: Any) -> Optional[str]:
             return None
     except Exception:  # noqa: BLE001
         pass
+    # The rule-study tables hold naive UTC; without an offset a browser reads
+    # the time as local (an entry at 10:31 ET showed as 3:31 PM).
+    if isinstance(value, datetime) and value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
     iso = getattr(value, "isoformat", None)
     return iso() if callable(iso) else str(value)
 

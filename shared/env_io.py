@@ -388,6 +388,7 @@ ALLOWED_KEYS: tuple[str, ...] = (
     "GEMINI_LIVE_CHAT_MODEL",
     "GEMINI_LIVE_VOICE_NAME",
     "GEMINI_CHAT_MODEL",
+    "ANTHROPIC_CHAT_MODEL",
     # Multi-model & Local Open Source LLM tunables (non-secret). LOCAL_LLM_API_KEY is in SECRET_KEYS.
     "LOCAL_LLM_BASE_URL",
     "LOCAL_LLM_MODEL",

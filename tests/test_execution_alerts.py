@@ -263,7 +263,8 @@ def test_build_daily_summary_aggregates_todays_realized_pnl():
     """Closed trades dated today are aggregated by strategy with correct sign."""
     import main_orchestrator as mo
 
-    today = pd.Timestamp(datetime.now(timezone.utc).date())
+    # Naive UTC, as the store holds it; "today" is the US/Eastern date.
+    today = pd.Timestamp(datetime.now(timezone.utc).replace(tzinfo=None))
     closed = pd.DataFrame(
         [
             # long win: (110-100)*10 = +100 under "alpha"
@@ -291,3 +292,29 @@ def test_build_daily_summary_aggregates_todays_realized_pnl():
 
     assert pnl_summary["alpha"] == pytest.approx(100.0)
     assert pnl_summary["beta"] == pytest.approx(50.0)
+
+
+def test_build_daily_summary_evening_run_keeps_the_session_that_just_ended():
+    """Exit at 3:55 PM ET, summary at 7:30 PM ET (already tomorrow in UTC):
+    the trade belongs to today. Yesterday's 3:55 PM ET exit does not."""
+    import main_orchestrator as mo
+
+    closed = pd.DataFrame(
+        [
+            {"strategy": "alpha", "side": "long", "entry_price": 100.0, "exit_price": 110.0,
+             "shares": 10.0, "exit_ts": pd.Timestamp("2026-12-15 20:55:00")},  # 3:55 PM ET, naive UTC
+            {"strategy": "alpha", "side": "long", "entry_price": 100.0, "exit_price": 999.0,
+             "shares": 1.0, "exit_ts": pd.Timestamp("2026-12-14 20:55:00")},
+        ]
+    )
+    store = MagicMock()
+    store.closed_trades_df.return_value = closed
+    ctx = MagicMock()
+    ctx.macro_dto = None
+    ctx.dashboard_df = None
+
+    now = datetime(2026, 12, 16, 0, 30, tzinfo=timezone.utc)  # 7:30 PM ET on Dec 15
+    with mock.patch("transactions_store.TransactionsStore", return_value=store):
+        pnl_summary, _ = mo._build_daily_summary(ctx, now=now)
+
+    assert pnl_summary == {"alpha": pytest.approx(100.0)}

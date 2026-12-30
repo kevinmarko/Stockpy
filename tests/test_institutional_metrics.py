@@ -47,6 +47,10 @@ def test_ulcer_index_calculation():
     ui = ulcer_index(returns_drop)
     assert ui == pytest.approx(np.sqrt(75.0), abs=1e-4)
 
+    # The same 10% drop on the FIRST day is a drawdown from the starting 1.0:
+    # Equity = [0.90, 0.90] -> Drawdown = [-10%, -10%] -> UI = 10.0 (was 0.0).
+    assert ulcer_index(pd.Series([-0.10, 0.0])) == pytest.approx(10.0, abs=1e-6)
+
 
 def test_ulcer_performance_index():
     """Verify UPI (Martin Ratio) annualized return per unit of UI downside risk."""

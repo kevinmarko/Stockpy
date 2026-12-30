@@ -792,13 +792,29 @@ class StrategyEngine:
             else:
                 return f"Consider trimming {position.shares} shares. Return unknown (no cost basis)."
 
-        unrealized_return = (current_price / position.true_break_even) - 1.0 if position.true_break_even > 0 else 0.0
-        pct_str = f"{unrealized_return * 100:.2f}%"
-        
+        if position.true_break_even <= 0:
+            # Dividends have paid back the whole cost: there is no cost left to
+            # measure a percentage against (a made-up "0.00%" was printed here).
+            note = "Dividends have paid back the full cost, so a percentage return can't be measured"
+            if signal in ["STRONG BUY", "BUY"]:
+                return f"Accumulate more. {note}."
+            elif signal == "HOLD":
+                return f"Maintain existing {position.shares} shares. {note}."
+            else:
+                return f"Consider trimming {position.shares} shares. {note}."
+
+        unrealized_return = (current_price / position.true_break_even) - 1.0
+        pct_str = f"{abs(unrealized_return) * 100:.2f}%"
+        is_loss = unrealized_return < 0
+
         if signal in ["STRONG BUY", "BUY"]:
-            return f"Accumulate more. Current position up {pct_str} (adj. for divs)."
+            direction = "down" if is_loss else "up"
+            return f"Accumulate more. Current position {direction} {pct_str} (adj. for divs)."
         elif signal == "HOLD":
-            return f"Maintain existing {position.shares} shares. Up {pct_str}."
+            direction = "Down" if is_loss else "Up"
+            return f"Maintain existing {position.shares} shares. {direction} {pct_str}."
+        elif is_loss:
+            return f"Consider trimming {position.shares} shares. Position is at a loss of {pct_str}."
         else:
             return f"Consider trimming {position.shares} shares to lock in {pct_str}."
 

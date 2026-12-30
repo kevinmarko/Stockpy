@@ -47,14 +47,24 @@ def _registry_deployable() -> bool:
     """True only when ml/registry.yaml marks ``lgbm_ranker`` ``deployable: true``.
 
     Reuses the meta-labeler bootstrap's reader (``ml.meta_bootstrap._is_deployable``)
-    and fails CLOSED: an unreadable registry, a missing row or a non-bool flag all
+    and fails CLOSED: an unreadable registry, a missing row, a non-bool flag, no
+    saved pickle, or a newest pickle that is not the row's ``artifact_file`` all
     resolve to False.
     """
     try:
+        from ml.lgbm_ranker import _MODELS_DIR
         from ml.meta_bootstrap import _is_deployable
+        from ml.models.base import latest_dated_pickle
         from ml.registry_io import load_registry
 
-        return bool(_is_deployable(_NAME, load_registry())[0])
+        # The row's verdict covers only the pickle it was measured on, so
+        # name the pickle load_latest() will pick. Without it _is_deployable
+        # compared the row's artifact_file with None and a passing model
+        # could never contribute.
+        path = latest_dated_pickle(_MODELS_DIR, "lgbm")
+        if path is None:
+            return False
+        return bool(_is_deployable(_NAME, load_registry(), path.name)[0])
     except Exception as exc:  # noqa: BLE001 - fail closed
         logger.info("LGBMRankerSignal: registry unreadable (%s); treating as non-deployable.", exc)
         return False

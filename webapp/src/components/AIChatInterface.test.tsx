@@ -167,7 +167,7 @@ describe("AIChatInterface model selector", () => {
     render(<AIChatInterface isOpen={true} onClose={() => {}} />);
 
     const select = screen.getByLabelText("AI Model Selector");
-    fireEvent.change(select, { target: { value: "anthropic:claude-3-5-sonnet-20241022" } });
+    fireEvent.change(select, { target: { value: "anthropic:claude-sonnet-5-6" } });
 
     await sendMessage("Analyze risk");
 
@@ -175,7 +175,7 @@ describe("AIChatInterface model selector", () => {
     const [, init] = fetchMock.mock.calls[0];
     const body = JSON.parse((init as RequestInit).body as string);
     expect(body.provider).toBe("anthropic");
-    expect(body.model).toBe("claude-3-5-sonnet-20241022");
+    expect(body.model).toBe("claude-sonnet-5-6");
   });
 
   it("allows switching to custom model input", async () => {

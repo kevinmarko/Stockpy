@@ -971,7 +971,9 @@ def ulcer_index(returns: pd.Series) -> float:
 
     # Calculate cumulative compounding equity
     equity = (1.0 + valid).cumprod()
-    peaks = equity.cummax()
+    # The peak starts at the 1.0 the curve began from, so a loss on the first
+    # day is a drawdown (the same floor compute_max_drawdown uses).
+    peaks = equity.cummax().clip(lower=1.0)
     drawdown_pct = ((equity - peaks) / peaks) * 100.0
     squared_dd = drawdown_pct ** 2
     return float(np.sqrt(squared_dd.mean()))

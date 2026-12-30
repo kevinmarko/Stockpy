@@ -265,3 +265,10 @@ def test_model_selection_all_unmeasured_raises(monkeypatch):
         select_optimal_model(
             pd.DataFrame({"x": [0.0]}), max_states=3, criterion="bic", covariance_types=("diag",)
         )
+
+
+def test_state_performance_first_day_loss_is_a_drawdown():
+    """-10% then flat: the state's max drawdown is -10%, not 0 (the peak starts
+    at the 1.0 the slice began from, as compute_max_drawdown does)."""
+    perf = evaluate_state_performance(_wf([("risk_off", [-0.10, 0.0, 0.0])]))
+    assert perf["state_metrics"]["risk_off"]["max_drawdown"] == pytest.approx(-0.10)
