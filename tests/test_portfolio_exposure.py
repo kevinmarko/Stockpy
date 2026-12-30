@@ -19,6 +19,7 @@ Coverage
 from __future__ import annotations
 
 import csv
+import math
 from types import SimpleNamespace
 
 import pytest
@@ -168,7 +169,32 @@ class TestComputeSectorExposure:
 
         result = compute_sector_exposure(snapshot, csv_path=csv_path)
 
-        assert result["Technology"].pct_of_equity == 0.0
+        # A share of zero equity is unknown, not 0%.
+        assert math.isnan(result["Technology"].pct_of_equity)
+        assert result["Technology"].pct_label == "unknown"
+
+    def test_unknown_equity_gives_an_unknown_share_not_zero(self, tmp_path):
+        csv_path = _write_csv(tmp_path, [("AAPL", "Technology")])
+        snapshot = _snapshot({"AAPL": _position("AAPL", 5000.0)}, total_equity=None)
+
+        result = compute_sector_exposure(snapshot, csv_path=csv_path)
+
+        assert result["Technology"].net_market_value == pytest.approx(5000.0)
+        assert math.isnan(result["Technology"].pct_of_equity)
+        assert result["Technology"].pct_label == "unknown"
+
+    def test_unpriced_holding_is_listed_not_counted_as_zero(self, tmp_path):
+        csv_path = _write_csv(tmp_path, [("AAPL", "Technology"), ("MSFT", "Technology")])
+        positions = {"AAPL": _position("AAPL", 3000.0), "MSFT": _position("MSFT", None)}
+        snapshot = _snapshot(positions, total_equity=10000.0)
+
+        result = compute_sector_exposure(snapshot, csv_path=csv_path)
+
+        tech = result["Technology"]
+        assert tech.symbols == ["AAPL", "MSFT"]
+        assert tech.unpriced_symbols == ["MSFT"]
+        assert tech.net_market_value == pytest.approx(3000.0)
+        assert tech.pct_label == "30.0%"
 
     def test_multiple_symbols_same_sector_aggregate(self, tmp_path):
         csv_path = _write_csv(
