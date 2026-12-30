@@ -43,3 +43,11 @@ session's price. That stays (operator's design). What was missing is that nothin
 carries `price_note` and the message and ticket show it: "Filled at the last close, Dec 31, 2026.", or
 "Filled at the last trade, ..., 13:00 ET." when the quote is not a closing print. No order is blocked. The
 label uses the quote's own time and the clock, so it needs no network and no holiday calendar.
+
+## 4. An approved trade with no broker stayed "executing" (`broker_live_execution_mcp.py`)
+
+`confirm_live_trade` claims the proposal before it asks for a broker. When none was available (going live has
+no automated broker) it returned the error but left the proposal "executing" for good. It is now marked
+"failed" with the reason. No order was or is placed on that path.
+
+Tests: `tests/test_broker_live_execution_mcp.py`.
