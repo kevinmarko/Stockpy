@@ -613,6 +613,14 @@ pre-2024 history (#1274, #1326). The 11-21/11-23 per-variant FAILs, when the HMM
 from 2024-04, are superseded, not reversed. The live configuration stays unvalidated. Detail:
 `docs/VALIDATION_STRATEGY_FIX_LOG.md`, 2026-12-12 entry.
 
+### 2026-12-30 re-run with the $1M floor: `paper_rules_family` FAILs on PBO
+
+Stored re-run on the live Mac (`a33db331`, bars to 2026-12-30): Sharpe 0.809, DSR 1.000, MaxDD 9.6%, **PBO 0.800**
+(limit 0.50), so `deployable=False`; it was 0.311 on 2026-12-28. Each of the ten variants still passes its own Sharpe,
+DSR and drawdown limits. The change comes from the data (the S&P roster and three price histories), and the PBO swings
+on almost any small input change, so neither verdict says which variant is better. No threshold or setting changed.
+Detail: `docs/VALIDATION_STRATEGY_FIX_LOG.md`, 2026-12-30 entry.
+
 ## Module paper sleeve (`module/regime_multiplier`)
 
 A sizing overlay: its score is always 0.0 by design (the HMM multiplier rides in `confidence`), so its sleeve is skipped ("all scores zero or unmeasured"). Since 2026-11-30 the skip reason carries `RegimeMultiplierSignal.sleeve_note`.
