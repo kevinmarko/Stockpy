@@ -4828,3 +4828,66 @@ The family has two near-identical variants, so PBO swings widely on small change
 0.311 with gross margin (#1818), so the last step is gross margin. The old 0.533 is not reproduced: the 2026-12-12 code
 on data ending 2026-12-11 gives 0.489 (and 0.822 against the stored 0.844 for the weighting family), so part of the gap
 is in inputs that were not recovered.
+
+## 2026-12-30 — Stored re-run of the 100-name entries with the floor: `paper_rules_family` FAILs on PBO
+
+Run on the live Mac at `a33db331`, 20:06 to 21:09 ET, 2 workers, no errors, window ending 2026-12-30 (`lgbm_ranker`:
+2026-11-23). **These are the stored results the app shows.** The previous reports are kept on that Mac in
+`~/.stockpy_local/backups/validation_reports_before_20261230/`. "Before" is the 2026-12-28 stored run.
+**18 pass, `paper_rules_family` FAILs (it passed), `lgbm_ranker` still FAILs.**
+
+| Strategy | Verdict | Net Sharpe | DSR | PBO | MaxDD |
+|---|---|---|---|---|---|
+| `signal_replay_balanced_blend` | pass → pass | .772 → .776 | 1.000 → 1.000 | .000 → .000 | .165 → .164 |
+| `signal_replay_weighting_static` | pass → pass | .772 → .776 | 1.000 → 1.000 | .000 → .000 | .165 → .164 |
+| `signal_replay_weighting_dynamic_ic` | pass → pass | .750 → .760 | 1.000 → 1.000 | .000 → .000 | .168 → .168 |
+| `signal_replay_weighting_half_xsec` | pass → pass | .726 → .734 | .999 → .999 | .000 → .000 | .167 → .167 |
+| `signal_replay_weighting_ablate_xsec` | pass → pass | .726 → .720 | .999 → .999 | .000 → .000 | .170 → .168 |
+| `signal_replay_weighting_ablate_xsec_rs` | pass → pass | .713 → .722 | .999 → .999 | .000 → .000 | .169 → .169 |
+| `signal_replay_weighting_family` | pass → pass | .772 → .776 | 1.000 → 1.000 | .200 → .467 | .165 → .164 |
+| `paper_rules_family` | pass → **FAIL** | .858 → .809 | 1.000 → 1.000 | .311 → **.800** | .092 → .096 |
+| `paper_rules_naive_sma200_vix` | pass → pass | .709 → .728 | .999 → .999 | .000 → .000 | .159 → .156 |
+| `paper_rules_no_regime` | pass → pass | .747 → .787 | .999 → 1.000 | .000 → .000 | .169 → .164 |
+| `paper_rules_v0_hmm_raw` | pass → pass | .769 → .790 | 1.000 → 1.000 | .000 → .000 | .123 → .122 |
+| `paper_rules_v0x_hmm_raw_runup` | pass → pass | .746 → .781 | .999 → 1.000 | .000 → .000 | .122 → .121 |
+| `paper_rules_v1_hmm_calibrated` | pass → pass | .759 → .734 | 1.000 → .999 | .000 → .000 | .145 → .150 |
+| `paper_rules_v2_caps` | pass → pass | .807 → .787 | 1.000 → 1.000 | .000 → .000 | .120 → .121 |
+| `paper_rules_v3_caps_stop` | pass → pass | .734 → .721 | .999 → .999 | .000 → .000 | .120 → .117 |
+| `paper_rules_v3r_raw_caps_stop` | pass → pass | .858 → .809 | 1.000 → 1.000 | .000 → .000 | .092 → .096 |
+| `paper_rules_v3rx_raw_caps_stop_runup` | pass → pass | .816 → .787 | 1.000 → 1.000 | .000 → .000 | .095 → .095 |
+| `paper_rules_v3x_caps_stop_runup` | pass → pass | .743 → .721 | .999 → .999 | .000 → .000 | .120 → .118 |
+| `sector_quality_rank` | pass → pass | .960 → .972 | 1.000 → 1.000 | .000 → .000 | .193 → .196 |
+| `lgbm_ranker` | FAIL → FAIL | .437 → .454 | .851 → .866 | .000 → .000 | .081 → .079 |
+
+A single entry's PBO of .000 is the one-trial convention, not a measurement.
+
+### Why `paper_rules_family` fails: the data, and a PBO that does not hold still
+
+Offline, from copies in a scratch folder; nothing stored was touched. The newer end date and the floor are not the
+cause: on the live data it fails with the end date at 2026-12-24 or 2026-12-30, floor on (0.800) or off (0.844). The
+2026-12-28 code on the live data also gives 0.844. Starting from the 2026-12-28 frozen package (0.311), current code,
+floor off, data to 2026-12-18, one input changed at a time:
+
+| Change | PBO |
+|---|---|
+| none | 0.311 |
+| today's 100-name list | 0.844 |
+| drop `ARE` (99 names) | 0.756 |
+| add `CNP` (101 names) | 0.778 |
+| live `APH`, `BEN` and `AMT` price histories | 0.622 |
+| `APH` / `BEN` / `AMT` alone | 0.578 / 0.467 / 0.356 |
+| live macro series | 0.311 (identical) |
+
+- The universe is the **first 100 S&P 500 names alphabetically** of today's list. The list was refreshed on
+  2026-12-29: `ARE` left the index, so `CNP` moved into the first 100. The bar store found mismatches and re-downloaded
+  `APH`, `BEN` and `AMT` on 2026-12-29 and 30.
+- **Control:** dropping one of six other names (chosen by list position) gave 0.622, 0.578, 0.533, 0.533, 0.622 and
+  0.378. Five of the six turn the pass into a FAIL.
+- Across the same 13 changes Sharpe stayed between 0.81 and 0.87, MaxDD between 9.1% and 9.6% and DSR above 0.999.
+  The ten variants are small rule changes to one strategy, so tiny input changes reorder them. All 13 stock and price
+  changes scored above the package's 0.311, so that pass was not a solid one.
+- **Nothing was changed to get a verdict back.** The stored FAIL stands and the 0.50 limit is unchanged. No order path
+  reads this verdict (`RISK_GATE_VALIDATION_OWNER_ENABLED` is off), and the live paper settings match none of the
+  variants.
+- Possible follow-up (not built): have the report show how far PBO moves when single names are dropped.
+
